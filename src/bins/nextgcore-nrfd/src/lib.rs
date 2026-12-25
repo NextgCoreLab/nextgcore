@@ -7,6 +7,7 @@
 //! - NF status notifications
 //! - Subscription management
 
+pub mod access;
 pub mod cca_time;
 pub mod context;
 pub mod event;

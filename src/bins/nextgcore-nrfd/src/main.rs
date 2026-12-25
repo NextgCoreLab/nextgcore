@@ -10,11 +10,12 @@ mod retrieve_key;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_nrfd::access::{self, Access, Claims, Consumer};
 use nextgcore_nrfd::cca_time::{check_cca_times, CcaTimeFault, CCA_MAX_LIFETIME_SECS};
 use nextgcore_nrfd::nnrf_handler::{
     canonical_nf_instance_id, same_nf_instance_id, with_services_as, ConsumerInstance,
 };
-use nextgcore_nrfd::selection::{plmn_eq, served_slices};
+use nextgcore_nrfd::selection::served_slices;
 use nextgcore_nrfd::token_refusal_log::{InstanceIdProof, RefusedRequest, TokenRefusalLog};
 use nextgcore_nrfd::{
     apply_json_patch, discover_profiles, json_merge_patch, nf_manager, nrf_context_final,
@@ -475,6 +476,30 @@ impl NrfServerTls {
     }
 }
 
+/// The PLMNs of `nrf.serving`. An entry that cannot be read is left out with a warning:
+/// the NRF never needed the value before, so it does not refuse to start for it, and an
+/// unknown PLMN only makes the access rule stricter.
+fn serving_plmns(serving: &serde_yaml::Value) -> access::Networks {
+    use nextgcore_core::plmn::{config_digits, PlmnPart};
+    let entries = serving.as_sequence().into_iter().flatten().enumerate();
+    let read = |(n, entry): (usize, &serde_yaml::Value)| {
+        let digits = |part: PlmnPart| {
+            let value = entry.get("plmn_id").and_then(|id| id.get(part.key()));
+            let field = format!("nrf.serving[{n}].plmn_id.{}", part.key());
+            config_digits(&field, part, value.unwrap_or(&serde_yaml::Value::Null))
+        };
+        let plmn = digits(PlmnPart::Mcc).and_then(|mcc| Ok((mcc, digits(PlmnPart::Mnc)?)));
+        match plmn {
+            Ok((mcc, mnc)) => access::plmn_key(&serde_json::json!({"mcc": mcc, "mnc": mnc})),
+            Err(why) => {
+                log::warn!("{why}; the NRF goes on without this PLMN");
+                None
+            }
+        }
+    };
+    entries.filter_map(read).collect()
+}
+
 /// The config file, parsed (#1313 review). `None` when there is no file; a file
 /// that cannot be read or does not parse is an error, so a typo does not fall
 /// back silently to the defaults.
@@ -544,6 +569,9 @@ struct DiscoveryYaml {
 #[derive(Debug, Default, Deserialize)]
 struct NrfSection {
     sbi: Option<SbiYaml>,
+    /// The PLMNs of this NRF: `[{plmn_id: {mcc, mnc}}]`. An NF that registers neither
+    /// `plmnList` nor `snpnList` is of these (TS 29.510 Table 6.1.6.2.2-1).
+    serving: Option<serde_yaml::Value>,
     /// nrfd-03: NRF-preconfigured heartbeat default (seconds) used when the NF
     /// proposes none or proposes an out-of-range value.
     #[serde(rename = "heartBeatTimer")]
@@ -1796,6 +1824,10 @@ async fn main() -> Result<()> {
     // Read and parsed once (#1313 review); a file that is there but cannot be read
     // or parsed fails startup rather than falling back to loopback.
     let config_yaml = load_config(&args.config)?;
+    let nrf_section = config_yaml.as_ref().and_then(|y| y.nrf.as_ref());
+    if let Some(serving) = nrf_section.and_then(|nrf| nrf.serving.as_ref()) {
+        access::set_nrf_plmns(serving_plmns(serving));
+    }
     let listen = resolve_sbi_listen(
         args.sbi_addr.as_deref(),
         args.sbi_port,
@@ -3381,9 +3413,8 @@ async fn handle_subscription_create_under(
 
     // #1809: the verified identity this subscription is bound to, checked
     // before the body is read or anything is stored.
-    let owner = match RegistrantIdentity::of(request, nrf_policy())
-        .subscription_owner(subscriber_identity_required())
-    {
+    let identity = RegistrantIdentity::of(request, nrf_policy());
+    let owner = match identity.subscription_owner(subscriber_identity_required()) {
         Ok(owner) => owner,
         Err(refused) => return *refused,
     };
@@ -3557,6 +3588,23 @@ async fn handle_subscription_create_under(
         }
     };
 
+    // Who subscribes, for the `allowedXXX` lists (TS 29.510 §5.2.2.5.2: "reqNfType,
+    // reqNfFqdn, reqSnssais, reqPerPlmnSnssais, reqPlmnList, reqSnpnList"), as known now.
+    let list = |name: &str| {
+        let list = subscription.get(name).and_then(|v| v.as_array());
+        list.cloned().unwrap_or_default()
+    };
+    let text = |name: &str| subscription.get(name).and_then(|v| v.as_str());
+    let claims = Claims {
+        plmns: list("reqPlmnList"),
+        snpns: list("reqSnpnList"),
+        slices: list("reqSnssais"),
+        fqdn: text("reqNfFqdn").map(String::from),
+    };
+    let nf_type = text("reqNfType").unwrap_or_default();
+    let requester = identity.requester(text("reqNfInstanceId"), nf_type);
+    let consumer = requester.consumer(&claims);
+
     // Build subscription data
     let subscription_data = nextgcore_nrfd::SubscriptionData {
         id: subscription_id.clone(),
@@ -3579,6 +3627,7 @@ async fn handle_subscription_create_under(
             .get("requesterFeatures")
             .and_then(|v| v.as_str())
             .is_some_and(|f| has_feature(f, service_list::MANAGEMENT_SERVICE_MAP)),
+        consumer,
     };
 
     // nrfd-08: the NRF-assigned validityTime is an absolute RFC 3339 timestamp
@@ -3606,7 +3655,7 @@ async fn handle_subscription_create_under(
         return send_error(
             403,
             "Forbidden",
-            "the NF instance of subscrCond does not allow this subscriber's reqNfType",
+            "the NF instance of subscrCond does not allow this subscriber",
             Some("SUBSCRIPTION_NOT_ALLOWED"),
         );
     }
@@ -3923,7 +3972,9 @@ fn extract_patch_validity_time(patch: &serde_json::Value) -> Option<String> {
 /// Implements the query parameter matrix: target-nf-type + requester-nf-type
 /// (both mandatory per the OpenAPI, missing => 400 MANDATORY_QUERY_PARAM_MISSING),
 /// service-names (comma-separated), snssais / target-plmn-list (JSON in query),
-/// dnn, target-nf-instance-id, target-nf-fqdn, limit.
+/// dnn, target-nf-instance-id, target-nf-fqdn, limit, and of the requester its
+/// requester-snssais, requester-plmn-list, requester-snpn-list,
+/// requester-nf-instance-fqdn and requester-nf-instance-id.
 ///
 /// No match => 200 OK with an empty SearchResult (`nfInstances: []`): the
 /// SearchResult schema (TS 29.510 Table 6.2.6.2.2) requires the array but
@@ -3992,6 +4043,26 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         Err(e) => return send_bad_request(&e, Some("INVALID_QUERY_PARAM")),
     };
 
+    // Who asks, for the `allowedXXX` lists.
+    let requester = RegistrantIdentity::of(request, nrf_policy()).requester(
+        param("requester-nf-instance-id").as_deref(),
+        &requester_nf_type,
+    );
+    let claims = |plmns, snpns, slices| Claims {
+        plmns,
+        snpns,
+        slices,
+        fqdn: param("requester-nf-instance-fqdn"),
+    };
+    let lists = json_array_param("requester-plmn-list").and_then(|plmns| {
+        let snpns = json_array_param("requester-snpn-list")?;
+        Ok(claims(plmns, snpns, json_array_param("requester-snssais")?))
+    });
+    let consumer = match lists {
+        Ok(claims) => requester.consumer(&claims),
+        Err(e) => return send_bad_request(&e, Some("INVALID_QUERY_PARAM")),
+    };
+
     // nrfd-10: clamp the requested page size to the NRF default/maximum, and
     // page over the full match set in the handler (so discover_profiles still
     // returns everything matching). The generous defaults never truncate the
@@ -4040,6 +4111,7 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         ml_analytics_info_list,
         service_map: param("requester-features")
             .is_some_and(|f| has_feature(&f, service_list::DISCOVERY_SERVICE_MAP)),
+        consumer,
     };
 
     let all_matches = discover_profiles(&query);
@@ -4231,34 +4303,15 @@ fn token_error(error: &str, description: &str) -> SbiResponse {
         .with_body(body.to_string(), "application/json")
 }
 
-/// nrfd-04: does this producer satisfy the requester's PLMN and S-NSSAI
-/// restrictions (TS 29.510 Table 6.3.5.2.2-1 `requesterPlmnList` /
-/// `requesterSnssaiList`)? When the requester gives a list and the producer
-/// advertises that attribute, at least one must match; a producer that
-/// advertises none of an attribute "serves any" and stays eligible (mirrors
-/// the discovery filter semantics).
-fn producer_eligible(
-    producer: &NfProfile,
-    requester_plmns: &[serde_json::Value],
-    requester_snssais: &[serde_json::Value],
-) -> bool {
-    if !requester_plmns.is_empty() {
-        let pp = producer.plmns();
-        if !pp.is_empty()
-            && !pp
-                .iter()
-                .any(|x| requester_plmns.iter().any(|q| plmn_eq(x, q)))
-        {
-            return false;
-        }
-    }
-    if !requester_snssais.is_empty() {
-        let served = served_slices(&producer.attributes, requester_snssais, &[]);
-        if served.is_some_and(|s| s.is_empty()) {
-            return false;
-        }
-    }
-    true
+/// nrfd-04: does this producer serve one of the slices the requester says it has
+/// (`requesterSnssaiList`)? TS 33.501 §13.4.1.1.2: the NRF shall "verify the S-NSSAIs of
+/// the NF Service Consumer and check whether there are restrictions [...] depending on the
+/// slices for which they offer their services". A producer that lists no slice serves any,
+/// and one with `allowedNssais` says itself whom it allows.
+fn producer_eligible(producer: &NfProfile, requester_snssais: &[serde_json::Value]) -> bool {
+    access::has_list(&producer.attributes, "allowedNssais")
+        || served_slices(&producer.attributes, requester_snssais, &[])
+            .is_none_or(|served| !served.is_empty())
 }
 
 /// OAuth2 access-token authorization decision (TS 33.501 §13.4.1.1.2 step 2;
@@ -4307,8 +4360,11 @@ fn authorize_access_token(
         requested_scopes,
         producers,
         producers,
-        requester_plmns,
-        requester_snssais,
+        &Claims {
+            plmns: requester_plmns.to_vec(),
+            slices: requester_snssais.to_vec(),
+            ..Default::default()
+        },
         true,
     )
 }
@@ -4345,8 +4401,7 @@ fn authorize_access_token_for(
     requested_scopes: &[String],
     producers: &[NfProfile],
     acceptors: &[NfProfile],
-    requester_plmns: &[serde_json::Value],
-    requester_snssais: &[serde_json::Value],
+    claims: &Claims,
     instance_proven: bool,
 ) -> Result<Vec<String>, (&'static str, String)> {
     // (1) The asserted nfType must match the registered consumer profile.
@@ -4381,11 +4436,22 @@ fn authorize_access_token_for(
         ConsumerInstance::Claimed(&consumer.nf_instance_id)
     };
 
-    // (nrfd-04) Restrict to producers serving the requester's PLMN/slice set.
-    let eligible: Vec<&NfProfile> = producers
-        .iter()
-        .filter(|p| producer_eligible(p, requester_plmns, requester_snssais))
+    // #2709: what each producer allows, by the consumer's PLMN, slices and domain too.
+    let known = Consumer::new(Some(&consumer.to_json()), claims);
+    fn with_access<'a>(
+        producers: &'a [NfProfile],
+        nf_type: &'a str,
+        consumer: &'a Consumer,
+    ) -> impl Iterator<Item = (&'a NfProfile, Access<'a>)> {
+        let access = move |p: &'a NfProfile| (p, Access::new(&p.attributes, nf_type, consumer));
+        producers.iter().map(access)
+    }
+
+    // (nrfd-04) Restrict to producers serving the requester's slices.
+    let eligible: Vec<_> = with_access(producers, &consumer.nf_type, &known)
+        .filter(|(p, _)| producer_eligible(p, &claims.slices))
         .collect();
+    let acceptors: Vec<_> = with_access(acceptors, &consumer.nf_type, &known).collect();
 
     // (3) Per requested service-name: must be offered by AND permitted to the
     //     consumer by at least one ELIGIBLE producer of the target type.
@@ -4396,7 +4462,7 @@ fn authorize_access_token_for(
         // consumers the producer's allowedOperationsPerNf* name.
         let decisions: Vec<(bool, bool)> = eligible
             .iter()
-            .map(|p| p.authorizes_scope_for(&consumer.nf_type, instance, service))
+            .map(|(p, access)| p.authorizes_scope_for(access, instance, service))
             .collect();
         let offered = decisions.iter().any(|(o, _)| *o);
         let permitted = if service.contains(':') {
@@ -4412,7 +4478,7 @@ fn authorize_access_token_for(
             decisions.iter().any(|(_, perm)| *perm)
                 && acceptors
                     .iter()
-                    .map(|p| p.authorizes_scope_for(&consumer.nf_type, instance, service))
+                    .map(|(p, access)| p.authorizes_scope_for(access, instance, service))
                     .filter(|(o, _)| *o)
                     .all(|(_, perm)| perm)
         } else {
@@ -4431,12 +4497,12 @@ fn authorize_access_token_for(
     // Nothing authorized: distinguish "an eligible producer offers the service
     // but the consumer type is barred" (unauthorized_client) from "no eligible
     // producer offers the requested service at all" — which also covers a
-    // requester PLMN/S-NSSAI that no producer serves (invalid_scope).
+    // requester S-NSSAI that no producer serves (invalid_scope).
     if any_offered {
         Err((
             "unauthorized_client",
             format!(
-                "consumer nfType {:?} is not in allowedNfTypes of any {target_nf_type} producer \
+                "consumer (nfType {:?}) is not allowed by any {target_nf_type} producer \
                  offering the requested service(s)",
                 consumer.nf_type
             ),
@@ -4445,7 +4511,7 @@ fn authorize_access_token_for(
         Err((
             "invalid_scope",
             format!(
-                "no registered {target_nf_type} producer serving the requester's PLMN/slice offers \
+                "no registered {target_nf_type} producer serving the requester's slices offers \
                  the requested service(s) {requested_scopes:?}"
             ),
         ))
@@ -5448,7 +5514,43 @@ fn subscriber_identity_required() -> bool {
     nrf_policy().require_subscriber_identity
 }
 
+/// The consumer a discovery or a subscription is for.
+struct Requester {
+    profile: Option<NfProfile>,
+}
+
+impl Requester {
+    /// What is known of the consumer, by its registered profile and `claims`.
+    fn consumer(&self, claims: &Claims) -> Consumer {
+        let registered = self.profile.as_ref().map(NfProfile::to_json);
+        Consumer::new(registered.as_ref(), claims)
+    }
+}
+
 impl RegistrantIdentity {
+    /// The consumer of the request, which says it is of `nf_type` and has the ID `named`.
+    /// A proven identity of the caller counts before the ID it names. An SCP or a SEPP
+    /// that asks as another NF type asks for a consumer: then the ID it names counts.
+    fn requester(&self, named: Option<&str>, nf_type: &str) -> Requester {
+        let named = named.map(str::trim).filter(|id| !id.is_empty());
+        for (_, id) in &self.instance_ids {
+            let profile = nf_manager().get(id);
+            let asks_for_others = profile.as_ref().is_some_and(|p| {
+                ["SCP", "SEPP"]
+                    .iter()
+                    .any(|t| p.nf_type.eq_ignore_ascii_case(t))
+                    && !p.nf_type.eq_ignore_ascii_case(nf_type)
+            });
+            if !asks_for_others {
+                return Requester { profile };
+            }
+        }
+        // The profile of an SCP or a SEPP says nothing of a consumer it does not name.
+        Requester {
+            profile: named.and_then(|id| nf_manager().get(id)),
+        }
+    }
+
     /// #1809: the identity a new subscription is bound to. One rule for create
     /// and manage: every verified identity of the caller (certificate, trusted
     /// forwarded certificate, token `sub`) must name the same NF instance, so
@@ -5863,8 +5965,9 @@ struct TokenRequestParams {
     target_nf_type: String,
     target_nf_instance_id: String,
     scope: String,
-    requester_plmns: Vec<serde_json::Value>,
-    requester_snssais: Vec<serde_json::Value>,
+    /// `requesterPlmn` with the deprecated `requesterPlmnList`, `requesterSnpnList`,
+    /// `requesterSnssaiList` and `requesterFqdn`.
+    claims: Claims,
     cca: String,
 }
 
@@ -5892,8 +5995,16 @@ fn parse_token_request(body: &str) -> TokenRequestParams {
             target_nf_type: s("targetNfType"),
             target_nf_instance_id: s("targetNfInstanceId"),
             scope: s("scope"),
-            requester_plmns: json_array(parsed.get("requesterPlmnList")),
-            requester_snssais: json_array(parsed.get("requesterSnssaiList")),
+            claims: Claims {
+                plmns: {
+                    let mut plmns = json_array(parsed.get("requesterPlmnList"));
+                    plmns.extend(parsed.get("requesterPlmn").cloned());
+                    plmns
+                },
+                snpns: json_array(parsed.get("requesterSnpnList")),
+                slices: json_array(parsed.get("requesterSnssaiList")),
+                fqdn: Some(s("requesterFqdn")).filter(|f| !f.is_empty()),
+            },
             cca: s("cca"),
         }
     } else {
@@ -5920,8 +6031,11 @@ fn parse_token_request(body: &str) -> TokenRequestParams {
                     "targetNfType" => p.target_nf_type = value,
                     "targetNfInstanceId" => p.target_nf_instance_id = value,
                     "scope" => p.scope = value,
-                    "requesterPlmnList" => p.requester_plmns = parse_json_array(&value),
-                    "requesterSnssaiList" => p.requester_snssais = parse_json_array(&value),
+                    "requesterPlmn" => p.claims.plmns.extend(serde_json::from_str(&value).ok()),
+                    "requesterPlmnList" => p.claims.plmns.extend(parse_json_array(&value)),
+                    "requesterSnpnList" => p.claims.snpns = parse_json_array(&value),
+                    "requesterSnssaiList" => p.claims.slices = parse_json_array(&value),
+                    "requesterFqdn" => p.claims.fqdn = Some(value),
                     "cca" => p.cca = value,
                     _ => {}
                 }
@@ -6358,8 +6472,7 @@ fn grant_access_token(
         &requested_scopes,
         &producers,
         &acceptors,
-        &req.requester_plmns,
-        &req.requester_snssais,
+        &req.claims,
         authentication.is_authenticated(),
     )?;
     let scope = granted_scopes.join(" ");
@@ -6608,6 +6721,9 @@ mod profile_limit_tests;
 
 #[cfg(test)]
 mod registry_change_tests;
+
+#[cfg(test)]
+mod discovery_access_tests;
 
 #[cfg(test)]
 mod standard_oauth2_uri_tests;
@@ -7399,8 +7515,10 @@ mod tests {
             &requested,
             &all,
             &token_acceptors(&all, "UDR", None),
-            &[],
-            &slice,
+            &Claims {
+                slices: slice.to_vec(),
+                ..Default::default()
+            },
             true,
         )
         .expect("the service scope is granted");
@@ -7448,8 +7566,7 @@ mod tests {
             &requested,
             std::slice::from_ref(&permissive),
             &acceptors,
-            &[],
-            &[],
+            &Claims::default(),
             true,
         )
         .unwrap();
@@ -7463,8 +7580,7 @@ mod tests {
             &requested,
             std::slice::from_ref(&permissive),
             &pinned,
-            &[],
-            &[],
+            &Claims::default(),
             true,
         )
         .unwrap();
@@ -7587,8 +7703,7 @@ mod tests {
                 &["svc".to_string()],
                 &empty,
                 &empty,
-                &[],
-                &[],
+                &Claims::default(),
                 is_proven,
             );
             let code = answer.map_err(|(code, _)| code);
@@ -7648,8 +7763,7 @@ mod tests {
                     &["svc".to_string()],
                     &producer,
                     &producer,
-                    &[],
-                    &[],
+                    &Claims::default(),
                     is_proven,
                 );
                 match answer {
@@ -12710,6 +12824,7 @@ mod tests {
             validity_duration: 3600,
             req_notif_events: None,
             service_map: false,
+            consumer: Default::default(),
             notif_condition: None,
             owner: None,
         };
@@ -12909,6 +13024,7 @@ mod tests {
             validity_duration: 60,
             req_notif_events: None,
             service_map: false,
+            consumer: Default::default(),
             notif_condition: None,
             // #1809: a bound subscription, managed by its owner below.
             owner: Some("sub-68-owner".to_string()),
@@ -13029,6 +13145,7 @@ mod tests {
             validity_duration: 3600,
             req_notif_events: None,
             service_map: false,
+            consumer: Default::default(),
             notif_condition: None,
             owner: None,
         });
@@ -16548,6 +16665,7 @@ mod tests_nf_set_ids_1719 {
                 validity_duration: 3600,
                 req_notif_events: None,
                 service_map: false,
+                consumer: Default::default(),
                 notif_condition: None,
                 owner: None,
             });
@@ -16882,6 +17000,7 @@ mod unverified_registrant_tests_1617 {
             validity_duration: 3600,
             req_notif_events: None,
             service_map: false,
+            consumer: Default::default(),
             notif_condition: None,
             owner: None,
         });
@@ -17215,6 +17334,7 @@ mod subscription_owner_tests_1809 {
             validity_duration: TEN_DAYS,
             req_notif_events: None,
             service_map: false,
+            consumer: Default::default(),
             notif_condition: None,
             owner: owner.map(str::to_string),
         };
@@ -17287,6 +17407,7 @@ mod subscription_owner_tests_1809 {
             validity_duration: 600,
             req_notif_events: None,
             service_map: false,
+            consumer: Default::default(),
             notif_condition: None,
             owner: None,
         });

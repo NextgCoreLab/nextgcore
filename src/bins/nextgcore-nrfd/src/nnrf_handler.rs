@@ -2,6 +2,7 @@
 //!
 //! Port of src/nrf/nnrf-handler.c - Handlers for NF management and discovery
 
+use crate::access::{domain_patterns, Access, Consumer};
 use crate::json_limits::{
     json_bytes, json_depth, MAX_PATCH_OPERATIONS, MAX_PROFILE_BYTES, MAX_PROFILE_DEPTH,
 };
@@ -12,6 +13,7 @@ use crate::selection::{
 };
 use crate::timer::deadline_after;
 use nextgcore_sbi::service_list::{self, services_of, set_services};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -324,10 +326,10 @@ impl NfProfile {
     ///
     /// Returns `(offered, permitted)` where `offered` is whether the profile
     /// advertises the service at all, and `permitted` is whether the consumer
-    /// type passes the service's effective `allowedNfTypes`
-    /// (`effective_allows`, the rule discovery uses too), for at least one
-    /// registered NFService of that name.
-    pub fn authorizes_service(&self, consumer_nf_type: &str, service_name: &str) -> (bool, bool) {
+    /// type passes the service's effective `allowedXXX` lists
+    /// ([`Access`], the rule discovery uses too), for at least one
+    /// registered NFService of that name. `access` is the consumer's to this profile.
+    pub fn authorizes_service(&self, access: &Access<'_>, service_name: &str) -> (bool, bool) {
         let offered = self
             .nf_services
             .iter()
@@ -339,9 +341,9 @@ impl NfProfile {
         // The parsed list has the service but the document does not (a profile
         // built without one): only the profile level can restrict it.
         let permitted = if named.peek().is_none() {
-            effective_allows(&self.attributes, &serde_json::Value::Null, consumer_nf_type)
+            access.to_profile()
         } else {
-            named.any(|s| effective_allows(&self.attributes, s, consumer_nf_type))
+            named.any(|s| access.to_service(s))
         };
         (true, permitted)
     }
@@ -363,7 +365,7 @@ impl NfProfile {
     /// (`nudr-dr:subscription-data:authentication-subscription:read`)?
     ///
     /// The scope's service is the part before the first `:` (TS 29.500 §6.7.3),
-    /// and the consumer must first pass that service's `allowedNfTypes`
+    /// and the consumer must first pass that service's `allowedXXX` lists
     /// ([`Self::authorizes_service`]). Then TS 29.510 Table 6.1.6.2.3-1 NOTE 11
     /// decides, per NFService of that name:
     /// - neither `allowedOperationsPerNfType` nor `allowedOperationsPerNfInstance`
@@ -378,27 +380,15 @@ impl NfProfile {
     ///   instance".
     ///
     /// Returns `(offered, permitted)` like [`Self::authorizes_service`].
-    pub fn authorizes_scope(
-        &self,
-        consumer_nf_type: &str,
-        consumer_nf_instance_id: &str,
-        scope: &str,
-    ) -> (bool, bool) {
-        let consumer = ConsumerInstance::Proven(consumer_nf_instance_id);
-        self.authorizes_scope_for(consumer_nf_type, consumer, scope)
-    }
-
-    /// [`Self::authorizes_scope`] for a consumer whose NF Instance ID may be only
-    /// claimed (nextgsim#485): see [`ConsumerInstance`].
     pub fn authorizes_scope_for(
         &self,
-        consumer_nf_type: &str,
+        access: &Access<'_>,
         consumer: ConsumerInstance<'_>,
         scope: &str,
     ) -> (bool, bool) {
         let service_name = scope.split(':').next().unwrap_or(scope);
         let resource_level = service_name.len() != scope.len();
-        let (offered, permitted) = self.authorizes_service(consumer_nf_type, service_name);
+        let (offered, permitted) = self.authorizes_service(access, service_name);
         if !permitted {
             return (offered, false);
         }
@@ -407,11 +397,11 @@ impl NfProfile {
         // that does not admit the type grants it no scope either.
         for service in self
             .named_services(service_name)
-            .filter(|s| effective_allows(&self.attributes, s, consumer_nf_type))
+            .filter(|s| access.to_service(s))
         {
             matched = true;
-            if service_operation_allows(service, consumer_nf_type, consumer, scope, resource_level)
-            {
+            let nf_type = access.nf_type();
+            if service_operation_allows(service, nf_type, consumer, scope, resource_level) {
                 return (true, true);
             }
         }
@@ -420,47 +410,31 @@ impl NfProfile {
         // scope is grantable (NOTE 11's default).
         (true, !matched && !resource_level)
     }
+
+    /// [`Self::authorizes_scope_for`] for a proven instance of which only the type is known.
+    #[cfg(test)]
+    pub(crate) fn authorizes_scope(&self, nf_type: &str, id: &str, scope: &str) -> (bool, bool) {
+        let consumer = Consumer::default();
+        let access = Access::new(&self.attributes, nf_type, &consumer);
+        self.authorizes_scope_for(&access, ConsumerInstance::Proven(id), scope)
+    }
 }
 
-/// TS 29.510 Table 6.1.6.2.3-1 NOTE 5 (#2570): may a consumer of type
-/// `consumer_nf_type` access `service`, an NFService of `profile`? The service's
-/// `allowedNfTypes` prevails; without one the profile's applies; without either
-/// there is no restriction. An empty list counts as absent (`minItems: 1`).
-///
-/// The one rule for the access-token grant and for discovery by service name,
-/// so neither shows nor grants what the other does not.
-fn effective_allows(
-    profile: &serde_json::Value,
-    service: &serde_json::Value,
-    consumer_nf_type: &str,
-) -> bool {
-    let list = |v: &serde_json::Value| {
-        v.get("allowedNfTypes")
-            .and_then(|l| l.as_array())
-            .filter(|l| !l.is_empty())
-            .cloned()
-    };
-    list(service).or_else(|| list(profile)).is_none_or(|l| {
-        l.iter()
-            .filter_map(|t| t.as_str())
-            .any(|t| t.eq_ignore_ascii_case(consumer_nf_type))
-    })
-}
-
-/// Whether an NF of `consumer_nf_type` may see the profile when it asks for NFs that
+/// Whether a consumer with this access to the profile may see it when it asks for NFs that
 /// offer one of `service_names`, or, with none, for the NF itself (TS 33.501
-/// §13.3.1.3; NOTE 5, #2570). One rule for discovery and status notifications.
+/// §13.3.1.3; TS 29.510 Table 6.1.6.2.3-1 NOTE 5, #2570). One rule for discovery and
+/// status notifications.
 pub fn visible_to(
     profile: &serde_json::Value,
     service_names: &[&str],
-    consumer_nf_type: &str,
+    access: &Access<'_>,
 ) -> bool {
     if service_names.is_empty() {
-        return effective_allows(profile, &serde_json::Value::Null, consumer_nf_type);
+        return access.to_profile();
     }
     services_of(profile)
         .into_iter()
-        .any(|s| is_named(s, service_names) && effective_allows(profile, s, consumer_nf_type))
+        .any(|s| is_named(s, service_names) && access.to_service(s))
 }
 
 /// Whether `service` is one of `names`; without names, any is.
@@ -524,7 +498,7 @@ pub enum ConsumerInstance<'a> {
 
 /// TS 29.510 Table 6.1.6.2.3-1 NOTE 11 for one registered NFService document:
 /// whether `scope` may be granted to the consumer (#1811). See
-/// [`NfProfile::authorizes_scope`].
+/// [`NfProfile::authorizes_scope_for`].
 fn service_operation_allows(
     service: &serde_json::Value,
     consumer_nf_type: &str,
@@ -629,6 +603,9 @@ pub struct SubscriptionData {
     /// Whether the subscriber's `requesterFeatures` have "Service-Map" (TS 29.510 Table
     /// 6.1.9-1): it then gets the services of a profile as the map `nfServiceList`.
     pub service_map: bool,
+    /// What was known of the subscriber beside its NF type when it subscribed, for the
+    /// `allowedXXX` lists. Never echoed on the wire.
+    pub consumer: Consumer,
 }
 
 /// `NotifCondition` (TS 29.510 §5.2.2.5.2 / `NotifCondition` schema): the list
@@ -1554,6 +1531,11 @@ fn subscription_to_json(sub: &SubscriptionData) -> serde_json::Value {
     if sub.service_map {
         map.insert("serviceMap".into(), true.into());
     }
+    if sub.consumer != Consumer::default() {
+        if let Ok(consumer) = serde_json::to_value(&sub.consumer) {
+            map.insert("consumer".into(), consumer);
+        }
+    }
     obj
 }
 
@@ -1605,6 +1587,10 @@ fn subscription_from_json(v: &serde_json::Value) -> Option<SubscriptionData> {
         notif_condition,
         owner: str_at("owner"),
         service_map: v.get("serviceMap").and_then(|x| x.as_bool()) == Some(true),
+        consumer: v
+            .get("consumer")
+            .and_then(|x| Consumer::deserialize(x).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -2202,6 +2188,8 @@ pub struct DiscoveryQuery {
     /// Whether requester-features have "Service-Map" (TS 29.510 Table 6.2.9-1): the
     /// answer then has the services as the map `nfServiceList`.
     pub service_map: bool,
+    /// What is known of the requester beside its NF type, for the `allowedXXX` lists.
+    pub consumer: Consumer,
 }
 
 /// Two TS 29.571 `Tai`s match when plmnId, tac (hex, case-insensitive) and nid
@@ -2403,17 +2391,21 @@ fn too_many_range_patterns(profile: &serde_json::Value) -> bool {
     ranges.filter(|r| r.get("pattern").is_some()).count() > MAX_RANGE_PATTERNS_PER_PROFILE
 }
 
-/// Why a profile's range patterns are refused at NFRegister/NFUpdate (R32 on
-/// #1957), as (`invalidParams` pointer, reason): too many patterns, or one
+/// Why a profile's range patterns, or those of its `allowedNfDomains`, are refused at
+/// NFRegister/NFUpdate (R32 on #1957), as (`invalidParams` pointer, reason): too many patterns, or one
 /// longer than `MAX_RANGE_PATTERN_LEN`. A pattern this NRF cannot evaluate
 /// is still accepted (it excludes the candidate at discovery).
 pub fn range_pattern_violation(profile: &serde_json::Value) -> Option<(String, String)> {
-    let patterns = profile_range_patterns(profile);
+    pattern_violation("range", profile_range_patterns(profile))
+        .or_else(|| pattern_violation("allowedNfDomains", domain_patterns(profile)))
+}
+
+fn pattern_violation(what: &str, patterns: Vec<(String, String)>) -> Option<(String, String)> {
     if patterns.len() > MAX_RANGE_PATTERNS_PER_PROFILE {
         return Some((
             patterns[MAX_RANGE_PATTERNS_PER_PROFILE].0.clone(),
             format!(
-                "{} range patterns declared; this NRF accepts at most {MAX_RANGE_PATTERNS_PER_PROFILE} \
+                "{} {what} patterns declared; this NRF accepts at most {MAX_RANGE_PATTERNS_PER_PROFILE} \
                  per profile",
                 patterns.len()
             ),
@@ -2426,7 +2418,7 @@ pub fn range_pattern_violation(profile: &serde_json::Value) -> Option<(String, S
             (
                 at,
                 format!(
-                    "a {}-byte range pattern; this NRF accepts at most {MAX_RANGE_PATTERN_LEN}",
+                    "a {}-byte {what} pattern; this NRF accepts at most {MAX_RANGE_PATTERN_LEN}",
                     p.len()
                 ),
             )
@@ -2450,7 +2442,7 @@ const RANGE_PATTERN_CACHE_CAP: usize = 1024;
 /// `\s` are ASCII classes as in ECMA-262 (without the `u` flag), and matching
 /// is linear in the identity's length whatever the pattern: no catastrophic
 /// backtracking for a peer to trigger.
-fn range_pattern(pattern: &str) -> Option<std::sync::Arc<regex::bytes::Regex>> {
+pub(crate) fn range_pattern(pattern: &str) -> Option<std::sync::Arc<regex::bytes::Regex>> {
     use std::sync::{Arc, Mutex, OnceLock};
     type Cache = HashMap<String, Option<Arc<regex::bytes::Regex>>>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
@@ -2576,7 +2568,12 @@ fn identity_matches(info: &serde_json::Value, query: &DiscoveryQuery) -> bool {
 /// Per TS 29.510, an NF profile that omits an attribute (sNssais, plmnList,
 /// DNN info) is not disqualified by the corresponding filter — absence means
 /// "serves any".
-fn profile_matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery) -> bool {
+fn profile_matches(
+    doc: &serde_json::Value,
+    status: &str,
+    query: &DiscoveryQuery,
+    access: &Access<'_>,
+) -> bool {
     // target-nf-type and REGISTERED status are always required.
     if doc
         .get("nfType")
@@ -2626,7 +2623,7 @@ fn profile_matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery
     // least one requested service the requester may access (NOTE 5, #2570).
     // Without, the query asks about the NF instance: the profile's list decides.
     let names: Vec<&str> = query.service_names.iter().map(String::as_str).collect();
-    if !visible_to(doc, &names, &query.requester_nf_type) {
+    if !visible_to(doc, &names, access) {
         return false;
     }
 
@@ -2688,12 +2685,13 @@ pub(crate) fn discovery_answer(
     status: &str,
     query: &DiscoveryQuery,
 ) -> Option<serde_json::Value> {
-    if !profile_matches(doc, status, query) {
+    let access = Access::new(doc, &query.requester_nf_type, &query.consumer);
+    if !profile_matches(doc, status, query, &access) {
         return None;
     }
     let names: Vec<&str> = query.service_names.iter().map(String::as_str).collect();
     let mut services = services_of(doc);
-    services.retain(|s| is_named(s, &names) && effective_allows(doc, s, &query.requester_nf_type));
+    services.retain(|s| is_named(s, &names) && access.to_service(s));
     let offered = services.len();
     services.retain(|s| service_serves(s, &query.snssais, &query.target_plmn_list));
     if offered > 0 && services.is_empty() {
@@ -2777,6 +2775,12 @@ mod tests {
     }
 
     use super::*;
+
+    /// `profile_matches` for the requester of the query.
+    fn matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery) -> bool {
+        let access = Access::new(doc, &query.requester_nf_type, &query.consumer);
+        profile_matches(doc, status, query, &access)
+    }
 
     /// #1570: TS 29.510 Table 6.2.3.2.3.1-1 `ml-analytics-info-list`, the
     /// clause's own example (`29510-k00.txt:20715-20800`).
@@ -3007,6 +3011,7 @@ mod tests {
             validity_duration: 3600,
             req_notif_events: None,
             service_map: false,
+            consumer: Default::default(),
             notif_condition: None,
             owner: None,
         };
@@ -3205,8 +3210,11 @@ mod tests {
         let both = |doc: &serde_json::Value, requester: &str, name: &str| {
             let token = NfProfile::from_json(doc).expect("profile");
             (
-                token.authorizes_service(requester, name),
-                profile_matches(doc, "REGISTERED", &query(requester, &[name])),
+                token.authorizes_service(
+                    &Access::new(&token.attributes, requester, &Consumer::default()),
+                    name,
+                ),
+                matches(doc, "REGISTERED", &query(requester, &[name])),
             )
         };
         for (what, p, s, requester, want) in cases {
@@ -3235,22 +3243,18 @@ mod tests {
                 service("svc-b", json!(["AF"]))
             ]),
         );
-        assert!(profile_matches(
+        assert!(matches(
             &doc,
             "REGISTERED",
             &query("AF", &["svc-a", "svc-b"])
         ));
-        assert!(!profile_matches(
-            &doc,
-            "REGISTERED",
-            &query("AF", &["svc-a"])
-        ));
+        assert!(!matches(&doc, "REGISTERED", &query("AF", &["svc-a"])));
         // Without service-names the profile's list decides, as before.
-        assert!(profile_matches(&doc, "REGISTERED", &query("AF", &[])));
+        assert!(matches(&doc, "REGISTERED", &query("AF", &[])));
         let narrow = profile(json!(["AMF"]), json!([service("svc-b", json!(["AF"]))]));
-        assert!(!profile_matches(&narrow, "REGISTERED", &query("AF", &[])));
+        assert!(!matches(&narrow, "REGISTERED", &query("AF", &[])));
         let empty = profile(json!([]), json!([service("svc-b", none.clone())]));
-        assert!(profile_matches(&empty, "REGISTERED", &query("AF", &[])));
+        assert!(matches(&empty, "REGISTERED", &query("AF", &[])));
         // One name, two instances: either may admit. The scope comes from an
         // instance that does, never from the other.
         let mut open = service("svc-a", json!(["AMF"]));
@@ -3288,12 +3292,9 @@ mod tests {
             requester_nf_type: requester.to_string(),
             ..Default::default()
         };
+        assert!(matches(&nef, "REGISTERED", &query("UCMF")), "discovered");
         assert!(
-            profile_matches(&nef, "REGISTERED", &query("UCMF")),
-            "discovered"
-        );
-        assert!(
-            !profile_matches(&nef, "REGISTERED", &query("PCF")),
+            !matches(&nef, "REGISTERED", &query("PCF")),
             "a PCF does not"
         );
     }
@@ -3352,6 +3353,7 @@ mod tests {
             validity_duration: 3600,
             req_notif_events: None,
             service_map: false,
+            consumer: Default::default(),
             notif_condition: None,
             owner: None,
         };
@@ -3415,19 +3417,11 @@ mod tests {
         let mut wildcard = full_profile_doc("nf-wild", "SMF");
         wildcard["smfInfo"]["sNssaiSmfInfoList"][0]["dnnSmfInfoList"] =
             serde_json::json!([{ "dnn": "*" }]);
-        assert!(profile_matches(&wildcard, "REGISTERED", &query("internet")));
-        assert!(profile_matches(
-            &wildcard,
-            "REGISTERED",
-            &query("anything.else")
-        ));
+        assert!(matches(&wildcard, "REGISTERED", &query("internet")));
+        assert!(matches(&wildcard, "REGISTERED", &query("anything.else")));
         let named = full_profile_doc("nf-named", "SMF");
-        assert!(profile_matches(&named, "REGISTERED", &query("ims")));
-        assert!(!profile_matches(
-            &named,
-            "REGISTERED",
-            &query("anything.else")
-        ));
+        assert!(matches(&named, "REGISTERED", &query("ims")));
+        assert!(!matches(&named, "REGISTERED", &query("anything.else")));
     }
 
     #[test]
@@ -3965,13 +3959,13 @@ mod tests {
             supi: Some("imsi-0123".into()),
             ..Default::default()
         };
-        assert!(!profile_matches(&profile(cap + 1), "REGISTERED", &query));
-        assert!(profile_matches(&profile(cap), "REGISTERED", &query));
+        assert!(!matches(&profile(cap + 1), "REGISTERED", &query));
+        assert!(matches(&profile(cap), "REGISTERED", &query));
         // The entries of the map count together.
         let split = serde_json::json!({ "nfType": "UDM", "udmInfoList": {
             "a": { "supiRanges": ranges(cap) }, "b": { "supiRanges": ranges(1) }
         }});
-        assert!(!profile_matches(&split, "REGISTERED", &query));
+        assert!(!matches(&split, "REGISTERED", &query));
     }
 
     #[test]
@@ -4181,6 +4175,7 @@ mod tests {
                 validity_duration: 3600,
                 req_notif_events: None,
                 service_map: false,
+                consumer: Default::default(),
                 notif_condition: None,
                 owner: Some("amf-1-cert".to_string()),
             }));
