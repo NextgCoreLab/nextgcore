@@ -78,6 +78,24 @@ with open(path, 'r+') as f:
 print(status, end='')
 PY
     ;;
+  "${curl} -D - -w \\n%{http_code} -X "*" ${udr}/application-data/"*)
+    while [[ "$1" != -X ]]; do shift; done
+    method="$2"; body=""; path="${*: -1}"; path="${path#"${udr}"/application-data/}"
+    [[ " $* " == *" -d "* ]] && { while [[ "$1" != -d ]]; do shift; done; body="$2"; }
+    ue="$(grep -oE 'imsi-[0-9]+' <<<"${body}${path}" | head -1)"
+    case "${method} ${path}" in
+      "PUT serviceParamData/"*) if [[ "${body}" == *'"appId":"2"'* ]] && ! fault untold; then
+          echo "${ue}" >"${STUB}/gone"; fault all-told && echo all >>"${STUB}/gone"; fi
+        printf '\n201' ;;
+      "GET serviceParamData?supis=${ue}") printf '\n[{"supi":"%s"}%s]\n200' "${ue}" "$(fault unfiltered && echo ',{"supi":"imsi-999700000002970"}')" ;;
+      "GET serviceParamData?supis="*) fault ignores && printf '\n[]\n200' || printf '\n{}\n400' ;;
+      "POST subs-to-notify") if [[ "${body}" == *expiry* ]] && ! fault late; then printf '\n{}\n400'
+        elif fault unsubscribed && [[ "${body}" != *expiry* ]]; then printf '\n{}\n403'
+        else printf 'HTTP/2 201\r\nlocation: /nudr-dr/v2/application-data/subs-to-notify/of-%s\r\n\r\n%s\n201' "${ue}" "${body}"; fi ;;
+      "PUT subs-to-notify/"*) grep -qxE "${ue}|all" "${STUB}/gone" 2>/dev/null && printf '\n{}\n404' || printf '\n{}\n200' ;;
+      "DELETE "*) printf '\n204' ;;
+      *) echo "unexpected: ${method} ${path}" >&2; exit 1 ;;
+    esac ;;
   "get deployment udr -o json")
     [[ "${VOLUME}" == claim ]] && cat "${UDR_JSON}" \
       || sed 's/"persistentVolumeClaim": {[^}]*}/"emptyDir": {}/' "${UDR_JSON}" ;;
@@ -109,10 +127,11 @@ fails() { # FAULT CASES TEXT: with FAULT, on a claim, CASES fail and no other; T
   if [[ "$(sed -nE 's/^FAIL ([a-z]+): .*/\1/p' "${T}/fault-$1/log" | xargs)" == "$2" ]] \
     && grep -qF -- "$3" "${T}/fault-$1/log"; then ok "$1: fails${2:+ $2}"; else nok "$1"; cat "${T}/fault-$1/log"; fi
 }
-passes claim all claim '3 case(s), 0 skipped'
+passes claim all claim '4 case(s), 0 skipped'
 sed 's/^/# /' "${T}/claim/log"
-passes emptydir all emptyDir '2 case(s), 1 skipped'
+passes emptydir all emptyDir '3 case(s), 1 skipped'
 passes patch-alone patch claim '1 case(s), 0 skipped'
+passes subs-alone subs claim '1 case(s), 0 skipped'
 passes container-alone container claim '1 case(s), 0 skipped'
 passes pod-alone pod claim '1 case(s), 0 skipped'
 run memory-emptydir all emptyDir memory && nok "an emptyDir that keeps nothing" || ok "an emptyDir that keeps nothing fails"
@@ -124,6 +143,12 @@ loses|patch|nested=204 refused=400 lost=7 m1=100 m2=2
 top-level|patch|nested=400 refused=400 lost=none m1=1 m2=2
 silent|patch|refused=204 lost=none m1=100 m2=200
 in-part|patch|refused=400 lost=none m1=100 m2=200
+unfiltered|subs|found=imsi-999700000002967 imsi-999700000002970 unknown=400
+ignores|subs|unknown=200 expired=400
+late|subs|unknown=400 expired=201
+unsubscribed|subs|subscribed=403
+untold|subs|told=no other=200
+all-told|subs|told=yes other=404
 still-runs|container|restarts=0->0
 same-pod|pod|replaced=no
 refused||the policy data was not stored: 403

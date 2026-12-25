@@ -185,7 +185,7 @@ struct PeerState {
 pub const THR_SAMPLES: usize = 10;
 
 /// The monitor: what to probe, the outstanding probes, and the statistics.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PathQosMonitor {
     controls: Vec<PathQosControl>,
     state: HashMap<(usize, IpAddr), PeerState>,
