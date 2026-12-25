@@ -503,6 +503,71 @@ async fn a_request_relayed_by_another_scp_needs_a_verified_assertion() {
     net.assert_refused(&response, (0, 0, 0), "nothing to verify it with");
 }
 
+/// A SEPP is a relay when the consumer of a request is established, as another SCP is:
+/// also when the request is in its own name, and when its certificate has more NF types.
+#[tokio::test]
+async fn a_request_relayed_by_a_sepp_needs_a_verified_assertion() {
+    let net = Net::production(true).await;
+    for (cert, types) in [
+        ("sepp", &["SEPP"][..]),
+        ("mixed", &["SEPP", "AMF"]),
+        ("other", &["AMF", "sepp"]),
+        ("relay", &["SCP"]),
+    ] {
+        net.pki.issue(cert, Some((SMF, types)));
+        let before = net.seen.counts();
+        for (id, nf_type) in [(SMF, "SEPP"), (SMF, "AMF"), (SMF, "SCP"), (AMF, "AMF")] {
+            let response = net.send(cert, request(id, nf_type)).await;
+            net.assert_refused(&response, before, &format!("{types:?}, {id} as {nf_type}"));
+        }
+        let foreign = with_cca(request(SMF, "SEPP"), &Pki::new().cca(SMF));
+        let response = net.send(cert, foreign).await;
+        net.assert_refused(&response, before, "an assertion of another CA");
+    }
+
+    // The consumer's own assertion shows it, and the relay's certificate is not passed on.
+    let good = with_cca(request(AMF, "AMF"), &net.pki.cca(AMF));
+    Net::bearer(&net.send("sepp", good).await);
+    let tokens = net.seen.tokens.lock().unwrap().clone();
+    assert_eq!(tokens.len(), 1);
+    assert!(tokens[0].0.contains(&format!("nfInstanceId={AMF}")));
+    assert_eq!(tokens[0].1, None);
+
+    // A token that the consumer sent and that serves goes on, and none is requested.
+    use base64::Engine;
+    let claims = serde_json::json!({
+        "iss": "nrf", "sub": AMF, "aud": "UDM", "scope": "nudm-uecm", "exp": now() + 300,
+    });
+    let part = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+    let own = format!(
+        "Bearer {}.{}.c2ln",
+        part(r#"{"alg":"ES256"}"#),
+        part(&claims.to_string())
+    );
+    let sent = request(SMF, "SEPP").with_header("Authorization", own.as_str());
+    assert_eq!(Net::bearer(&net.send("sepp", sent).await), own);
+    assert_eq!(net.seen.tokens.lock().unwrap().len(), 1);
+}
+
+/// The certificate of a relay is no proof under the dev profile either.
+#[test]
+fn a_relays_certificate_is_no_proof_under_dev() {
+    for relay in ["SEPP", "SCP"] {
+        let mut request = request(SMF, relay);
+        request.peer_cert_present = true;
+        request.peer_cert_nf_instance_id = Some(SMF.to_string());
+        request.peer_cert_nf_types = vec![relay.to_string()];
+        let policy = Policy {
+            production: false,
+            cca_trust_anchors: None,
+        };
+        assert!(matches!(
+            identify(&request, policy, now()),
+            Err(Refusal::NotShown(_))
+        ));
+    }
+}
+
 /// The NRF gets the certificate this SCP verified on the consumer's connection.
 /// An `x-forwarded-client-cert` in the consumer's request reaches nobody.
 #[tokio::test]

@@ -285,3 +285,17 @@ fn seppd_refuses_to_start_with_an_unusable_rate_limit() {
         assert!(stderr.contains(wanted), "{flag}: {stderr}");
     }
 }
+
+/// An `--scp` that no request could go to is a start-up error.
+#[test]
+fn seppd_refuses_to_start_with_an_unusable_scp() {
+    for (flags, profile, wanted) in [
+        (&["--scp=scp.home.example"][..], "dev", "is no apiRoot"),
+        (&["--scp=ftp://scp.home.example"], "dev", "is no apiRoot"),
+        (&["--telescopic-fqdn"], "dev", "--sender"),
+    ] {
+        let (ok, stderr) = run(flags, profile).unwrap_or_else(|| panic!("{flags:?}: started"));
+        assert!(!ok, "{flags:?}: a non-zero exit");
+        assert!(stderr.contains(wanted), "{flags:?}: {stderr}");
+    }
+}

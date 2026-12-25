@@ -5,13 +5,14 @@
 //! `3gpp-Sbi-Discovery-requester-nf-instance-id` and `-requester-nf-type`, which
 //! are only a claim. [`identify`] accepts the claim when the client certificate of
 //! the connection or the consumer's Client Credentials Assertion (CCA,
-//! `3gpp-Sbi-Client-Credentials`) shows it, and refuses the request otherwise.
+//! `3gpp-Sbi-Client-Credentials`) shows it, and refuses the request otherwise. The
+//! certificate of an SCP or a SEPP shows no consumer: they are relays.
 
 use nextgcore_sbi::cca_x5c::{check_cca_claims, verify_cca};
 use nextgcore_sbi::constants::{custom_header, discovery_header};
 use nextgcore_sbi::message::SbiRequest;
 use nextgcore_sbi::oauth::TokenConsumer;
-use nextgcore_sbi::owner_binding::same_nf_instance_id;
+use nextgcore_sbi::owner_binding::{same_nf_instance_id, RELAY_NF_TYPES};
 use nextgcore_sbi::types::NfType;
 
 use crate::proxy::{forwarded_client_cert, nf_type_from_str};
@@ -77,6 +78,17 @@ fn header<'r>(request: &'r SbiRequest, name: &str) -> Option<&'r str> {
         .filter(|v| !v.is_empty())
 }
 
+/// Whether a certificate with these NF types is of an NF that relays requests of others.
+/// Stricter than `owner_binding::is_relay_certificate`: one relay type is enough, as the
+/// proof is for an access token.
+fn names_a_relay(nf_types: &[String]) -> bool {
+    nf_types.iter().any(|t| {
+        RELAY_NF_TYPES
+            .iter()
+            .any(|relay| relay.eq_ignore_ascii_case(t.trim()))
+    })
+}
+
 /// Establish which NF Service Consumer sent `request`, at time `now` (seconds
 /// since the epoch).
 pub fn identify(request: &SbiRequest, policy: Policy<'_>, now: u64) -> Result<Consumer, Refusal> {
@@ -116,6 +128,24 @@ pub fn identify(request: &SbiRequest, policy: Policy<'_>, now: u64) -> Result<Co
             .filter_map(|t| nf_type_from_str(t))
             .collect();
 
+        // An SCP or a SEPP relays the requests of others, so its certificate says nothing
+        // about the consumer (TS 33.501 §13.3.8.1), whatever else it names and also when
+        // the request claims to be from the relay: the CCA has to, and only one that this
+        // SCP verified counts.
+        if names_a_relay(&request.peer_cert_nf_types) {
+            let cca = cca.ok_or(not_shown(
+                "the request was relayed by another SCP or a SEPP without a client credentials \
+                 assertion",
+            ))?;
+            let anchors = policy.cca_trust_anchors.ok_or(not_shown(
+                "the request was relayed by another SCP or a SEPP and this SCP has no trust \
+                 anchors to verify the client credentials assertion",
+            ))?;
+            verify_cca(cca, id, CCA_AUDIENCE, anchors, now)
+                .map_err(|e| Refusal::NotShown(e.to_string()))?;
+            return accepted(Proof::Assertion);
+        }
+
         if same_nf_instance_id(cert_id, id) {
             if request.peer_cert_nf_types.is_empty() {
                 if policy.production {
@@ -131,8 +161,8 @@ pub fn identify(request: &SbiRequest, policy: Policy<'_>, now: u64) -> Result<Co
                 claims_name_consumer(cca)?;
             }
             // The NRF cannot see this certificate on the SCP's connection, so it
-            // goes with the token request. Only here: another SCP's certificate
-            // would name that SCP as the consumer.
+            // goes with the token request. Only here: a relay's certificate would
+            // name the relay as the consumer.
             return Ok(Consumer {
                 token: token
                     .clone()
@@ -141,21 +171,6 @@ pub fn identify(request: &SbiRequest, policy: Policy<'_>, now: u64) -> Result<Co
             });
         }
 
-        // Another SCP relays the request, so its certificate says nothing about
-        // the consumer (TS 33.501 §13.3.8.1): the CCA has to, and only one that
-        // this SCP verified counts.
-        if cert_types.contains(&NfType::Scp) {
-            let cca = cca.ok_or(not_shown(
-                "the request was relayed by another SCP without a client credentials assertion",
-            ))?;
-            let anchors = policy.cca_trust_anchors.ok_or(not_shown(
-                "the request was relayed by another SCP and this SCP has no trust anchors to \
-                 verify the client credentials assertion",
-            ))?;
-            verify_cca(cca, id, CCA_AUDIENCE, anchors, now)
-                .map_err(|e| Refusal::NotShown(e.to_string()))?;
-            return accepted(Proof::Assertion);
-        }
         return Err(not_shown(
             "the client certificate names another NF instance",
         ));
@@ -187,7 +202,7 @@ pub fn missing_trust_anchors_warning(production: bool, has_anchors: bool) -> Opt
         (true, _) => None,
         (false, true) => Some(
             "scp.sbi.oauth2.cca_trust_anchors is not set: Model D requests that show the consumer \
-             only by a client credentials assertion, as those relayed by another SCP do, will be \
+             only by a client credentials assertion, as those relayed by another SCP or a SEPP do, will be \
              refused",
         ),
         (false, false) => Some(

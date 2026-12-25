@@ -105,6 +105,9 @@ spec:
             - "7443"
             - "--n32f-target-port"
             - "7444"
+            # For requests that name no target NF; the target container answers them.
+            - "--scp"
+            - "https://udm.5gc.mnc070.mcc999.3gppnetwork.org:7444"
           ports:
             - containerPort: 7777
               name: sbi
