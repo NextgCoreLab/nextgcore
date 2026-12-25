@@ -1105,6 +1105,9 @@ async fn a_service_request_s_activating_is_not_held_behind_a_failing_serving_upd
     let (_udm, udm_port, _) = fake_activating_smf().await;
     let (_pcf, pcf_port, _) = fake_activating_smf().await;
     let _env = SmfEnvGuard::acquire(port).await;
+    // The SBI client would keep every request to this SMF back for the whole Retry-After
+    // (#2922). The AMF's own backoff, shorter in tests, is what is looked at here.
+    nextgcore_sbi::set_shed_policy_override(nextgcore_sbi::overload::ShedPolicy::Never);
     crate::context::amf_context_init(64, 1024, 4096);
     let (sr_id, tmsi, supi) = (13_290_603u64, 0x1329_0601u32, "imsi-001010001329601");
     let (mut after, original) = restarted_with(
@@ -1166,6 +1169,7 @@ async fn a_service_request_s_activating_is_not_held_behind_a_failing_serving_upd
         late < Duration::from_millis(150),
         "the ACTIVATING does not wait out the first backoff: {late:?} after the first update"
     );
+    nextgcore_sbi::reset_shed_policy_override();
     let ue = after.ue_auth_state.get(sr_id).expect("resumed");
     assert!(!ue.cm_idle, "CM-CONNECTED again");
     crash(&mut after, sr_id);

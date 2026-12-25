@@ -630,7 +630,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let ecs = spawn_stub_ecs(6, 204).await;
-        // The delays pass at once; the requests take their real time.
+        // The clock runs 50 times as fast. Left to itself a paused one jumps to the next
+        // deadline, also that of a request a busy machine has not answered yet.
         tokio::time::pause();
         let registration = start_ecs_registration(Some(&ecs.uri), "ees1", false, "10.0.0.5", 7814)
             .expect("started");
@@ -638,7 +639,11 @@ mod tests {
         let id = Arc::clone(&registration.registration_id);
         let started = std::time::Instant::now();
         while id.lock().unwrap().is_none() && started.elapsed() < Duration::from_secs(20) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            let step = std::time::Instant::now();
+            while step.elapsed() < Duration::from_millis(2) {
+                tokio::task::yield_now().await;
+            }
         }
         assert_eq!(id.lock().unwrap().as_deref(), Some("reg-7"));
         tokio::time::sleep(Duration::from_millis(1)).await;

@@ -246,9 +246,14 @@ pub async fn answer_query(
     }
 
     let ctx = easdf_self();
-    let (outcome, report, ctx_id) = {
+    let ((outcome, report, ctx_id), handling) = {
         match ctx.read() {
-            Ok(c) => c.resolve_for_source(source, &config.network, &question.name),
+            Ok(c) => {
+                let resolved = c.resolve_for_source(source, &config.network, &question.name);
+                let id = resolved.2.as_deref();
+                let handling = id.and_then(|id| c.dns_handling(id, &question.name));
+                (resolved, handling)
+            }
             Err(_) => {
                 log::error!("EASDF context lock poisoned; answering SERVFAIL");
                 return Some(build_error(
@@ -263,6 +268,11 @@ pub async fn answer_query(
         }
     };
 
+    // #3326: the DNS rules of TS 29.556 report a query before it is answered.
+    if let Some(handling) = &handling {
+        handling.report_query().await;
+    }
+
     let failure = |rcode| {
         build_error(
             message.id,
@@ -273,6 +283,7 @@ pub async fn answer_query(
             edns,
         )
     };
+    let mut answered = true;
     let (reply, addresses) = match &outcome {
         ResolveOutcome::Resolved(addresses) => (
             answer_records(
@@ -286,25 +297,32 @@ pub async fn answer_query(
         ),
         // #3046: the server the matched rule or pattern names; the configured upstream
         // is what the resolution returns when none of them matched.
-        ResolveOutcome::Forward(server) => {
-            let answer = match parse_dns_server(server) {
-                Some(upstream) => match config.limits.admit_forward() {
-                    Some(_socket) => forward(query, &message, upstream, transport).await,
-                    None => {
-                        metrics::REFUSED_QUERIES.inc(&["forward_limit"]);
-                        None
-                    }
-                },
-                None => None,
+        ResolveOutcome::Forward(_) | ResolveOutcome::ForwardToAny(_) => {
+            let servers = match &outcome {
+                ResolveOutcome::ForwardToAny(servers) => servers.as_slice(),
+                ResolveOutcome::Forward(server) => std::slice::from_ref(server),
+                _ => &[],
             };
-            match answer {
+            let upstreams = servers.iter().filter_map(|s| parse_dns_server(s));
+            match forward_to_any(query, &message, upstreams.collect(), transport, config).await {
                 Some(answer) => (answer.datagram, answer.addresses),
-                // Never NXDOMAIN: that would tell the UE that the name does not exist.
-                None => (failure(rcode::SERV_FAIL), Vec::new()),
+                None => {
+                    answered = false;
+                    // Never NXDOMAIN: that would tell the UE that the name does not exist.
+                    (failure(rcode::SERV_FAIL), Vec::new())
+                }
             }
         }
         ResolveOutcome::Miss => (failure(rcode::NX_DOMAIN), Vec::new()),
+        ResolveOutcome::Discard => return None,
     };
+
+    // #3326: and the rules for responses decide on what the UE gets.
+    if let Some(handling) = handling.filter(|_| answered) {
+        if !handling.on_response(&addresses).await {
+            return None;
+        }
+    }
 
     // TS 23.548 §6.2.3.2.2 DNS message reporting, on the UDP plane too: the SMF
     // needs to learn the resolved EAS to drive UL-CL insertion, and it needs to
@@ -394,6 +412,30 @@ struct UpstreamAnswer {
     addresses: Vec<String>,
 }
 
+/// [`forward`] to one server after the other until one answers. They share the time that one
+/// alone has: the resolver of the UE does not wait longer for a longer list.
+async fn forward_to_any(
+    query: &[u8],
+    message: &dns_wire::Message,
+    upstreams: Vec<SocketAddr>,
+    transport: Transport,
+    config: &DnsUdpConfig,
+) -> Option<UpstreamAnswer> {
+    let share = u32::try_from(upstreams.len()).ok()?;
+    let limit = FORWARD_TIMEOUT.checked_div(share)?;
+    let Some(_socket) = config.limits.admit_forward() else {
+        metrics::REFUSED_QUERIES.inc(&["forward_limit"]);
+        return None;
+    };
+    for upstream in upstreams {
+        let answer = forward(query, message, upstream, transport, limit).await;
+        if answer.is_some() {
+            return answer;
+        }
+    }
+    None
+}
+
 /// Relay a query to the upstream verbatim and return its reply verbatim.
 ///
 /// Verbatim in both directions on purpose: the transaction ID, the question, the
@@ -411,6 +453,7 @@ async fn forward(
     message: &dns_wire::Message,
     upstream: SocketAddr,
     transport: Transport,
+    limit: std::time::Duration,
 ) -> Option<UpstreamAnswer> {
     let bind: SocketAddr = if upstream.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
@@ -451,14 +494,14 @@ async fn forward(
             Transport::Tcp => over_tcp.await,
         }
     };
-    match tokio::time::timeout(FORWARD_TIMEOUT, exchange).await {
+    match tokio::time::timeout(limit, exchange).await {
         Ok(Ok(answer)) => Some(answer),
         Ok(Err(e)) => {
             log::warn!("EASDF DNS forward to {upstream} failed: {e}");
             None
         }
         Err(_) => {
-            log::warn!("EASDF DNS forward to {upstream} timed out after {FORWARD_TIMEOUT:?}");
+            log::warn!("EASDF DNS forward to {upstream} timed out after {limit:?}");
             None
         }
     }
@@ -1116,6 +1159,114 @@ mod tests {
 
         smf.stop().await.expect("stop");
         easdf_context_final();
+    }
+
+    /// #3326: with the rules of TS 29.556 the query and the response are reported in the
+    /// standard body before the UE has the answer, a response from the wrong range is dropped,
+    /// and a context that its SMF does not know any more is removed.
+    ///
+    /// REVERT-VERIFIED: without the rules for responses the response is not reported.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn standard_rules_report_and_drop_responses_3326() {
+        let _g = lock_globals();
+        let (upstream, _) = fake_upstream([203, 0, 113, 9]).await;
+        install_context(DnsMissBehavior::Forward(upstream.to_string()));
+        let (smf, uri, mut reports) = fake_smf().await;
+        let from: SocketAddr = ([10, 45, 0, 2], 40007).into();
+        let ends = |text: &str| {
+            serde_json::json!([{ "stringMatchingRule": { "stringMatchingConditions": [
+                { "matchingOperator": "ENDS_WITH", "matchingString": text }] } }])
+        };
+        let context = |uri: &str| {
+            let body = serde_json::json!({
+                "ueIpv4Addr": "10.45.0.2", "dnn": "internet", "sNssai": { "sst": 1 },
+                "notifyUri": uri,
+                "dnsRules": {
+                    "q": { "dnsRuleId": "1", "precedence": 1,
+                        "dnsQueryMdtList": { "m": { "mdtId": "m", "fqdnPatternList": ends(".net") } },
+                        "actionList": { "a": { "applyAction": "REPORT" }, "b": { "applyAction": "FORWARD" } } },
+                    "r": { "dnsRuleId": "two", "precedence": 2,
+                        "dnsRspMdtList": { "m": { "mdtId": "m", "fqdnPatternList": ends(".example.net"),
+                            "easIpv4AddrRanges": [{ "start": "203.0.113.0", "end": "203.0.113.255" }] } },
+                        "actionList": { "a": { "applyAction": "REPORT" }, "b": { "applyAction": "FORWARD" } } },
+                    "d": { "dnsRuleId": "3", "precedence": 3,
+                        "dnsRspMdtList": { "m": { "mdtId": "m", "fqdnPatternList": ends(".net") } },
+                        "actionList": { "a": { "applyAction": "DISCARD" } } },
+                },
+            });
+            crate::dns_rules::read_context(&body).expect("read")
+        };
+        let insert = |ctx: EasdfDnsContext| {
+            let id = ctx.id.clone();
+            let easdf = easdf_self();
+            let inserted = easdf.read().expect("context").dns_context_insert(ctx);
+            inserted.expect("insert");
+            id
+        };
+        insert(context(&uri));
+
+        let reply = ask(&query(9, "App.example.net", qtype::A), from).await;
+        let reply = reply.expect("an answer");
+        assert_eq!(
+            parse_message(&reply).expect("parses").answers,
+            v4([203, 0, 113, 9])
+        );
+        let mut report = || {
+            let mut body = reports.try_recv().expect("reported before the answer");
+            let report = &mut body["eventreportList"][0];
+            let time = report["timestamp"].take();
+            assert!(nextgcore_sbi::datetime::rfc3339_to_epoch(time.as_str().unwrap()).is_some());
+            body
+        };
+        assert_eq!(
+            report(),
+            serde_json::json!({ "eventreportList": [{ "timestamp": null, "dnsRuleId": 1,
+                "dnsQueryReport": { "fqdn": "app.example.net" } }] })
+        );
+        assert_eq!(
+            report(),
+            serde_json::json!({ "eventreportList": [{ "timestamp": null, "dnsRspReport": {
+                "fqdn": "app.example.net", "easIpv4Addresses": ["203.0.113.9"] } }] })
+        );
+        let dropped = ask(&query(10, "app.other.net", qtype::A), from).await;
+        assert_eq!(dropped, None, "the rule for responses discards it");
+
+        // An SMF that has no such context.
+        use nextgcore_sbi::{message, server};
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let gone = server::SbiServer::on_listener(server::SbiServerConfig::new(addr), listener);
+        gone.start(|_| async {
+            message::SbiResponse::with_status(404)
+                .with_json_body(&serde_json::json!({ "cause": "DNS_CONTEXT_NOT_FOUND" }))
+                .expect("json")
+        })
+        .await
+        .expect("smf start");
+        let id = insert(context(&format!("http://{addr}/report/t")));
+        ask(&query(11, "app.example.net", qtype::A), from).await;
+        let left = easdf_self().read().expect("context").dns_context_find(&id);
+        assert!(left.is_none(), "removed");
+
+        gone.stop().await.expect("stop");
+        smf.stop().await.expect("stop");
+        easdf_context_final();
+    }
+
+    /// #3326: of several servers in a rule the next one is asked when one does not answer.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn the_next_server_is_asked_3326() {
+        let _g = lock_globals();
+        let (good, _) = fake_upstream([203, 0, 113, 9]).await;
+        let silent = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let ask = query(12, "app.example.net", qtype::A);
+        let message = parse_message(&ask).expect("parses");
+        let servers = vec![silent.local_addr().expect("address"), good];
+        let started = std::time::Instant::now();
+        let answer = forward_to_any(&ask, &message, servers, Transport::Udp, &loopback()).await;
+        assert_eq!(answer.expect("an answer").addresses, ["203.0.113.9"]);
+        assert!(started.elapsed() < FORWARD_TIMEOUT);
     }
 
     /// A configured forward with an unreachable upstream must SERVFAIL, not hang

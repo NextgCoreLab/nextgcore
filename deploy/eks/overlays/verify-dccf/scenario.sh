@@ -13,6 +13,8 @@
 #                             the AMF. An instruction to format the data is refused.
 #   api         #3279         The two collections of TS 29.574, each with its own attributes:
 #                             update and unsubscribe work there, the names of before do not.
+#   shutdown    #2903         The DCCF gets a SIGTERM while it has a subscription at the AMF. It
+#                             deletes that before it stops. Its container starts again.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the DCCF.
@@ -20,7 +22,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="registered collect refused ends api"
+CASES="registered collect refused ends api shutdown"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 API=/ndccf-datamanagement/v1
@@ -133,6 +135,25 @@ api() {
   got="$(send POST "${API}/subscriptions" "${data}")"
   [[ "${got}" == "404 " ]] || wrong+="; the old path gave '${got}', want 404"
   seen="subscribe, update and unsubscribe in the data collection; old names 400, old path 404"
+}
+
+shutdown() {
+  local got ended=0
+  got="$(send POST "${SUBSCRIPTIONS}" "$(subscription s1 "$(location_of imsi-999700000000006)")")"
+  [[ "${got}" == "201 "?* ]] || wrong+="; subscribe gave '${got}', want 201"
+  "${K[@]}" exec deploy/dccf -c dccf -- sh -c 'kill -TERM 1' </dev/null >/dev/null 2>>"${S}/curl.err"
+  for _ in $(seq 30); do
+    "${K[@]}" logs deploy/dccf -c dccf --previous --tail=-1 >"${S}/dccf-before.log" 2>/dev/null
+    ! grep -q 'DCCF shutdown complete' "${S}/dccf-before.log" || { ended=1; break; }
+    sleep "${POLL_SECONDS:-2}"
+  done
+  [[ "${ended}" == 1 ]] || wrong+="; the DCCF did not stop"
+  got="$(sed -n '/DCCF shutting down/,$p' "${S}/dccf-before.log" \
+    | grep -c 'deleted producer subscription .*/namf-evts/v1/subscriptions/.* status=204')"
+  # More than one when a case before it failed and left its own.
+  [[ "${got}" -ge 1 ]] || wrong+="; nothing deleted at the AMF during the shutdown"
+  "${K[@]}" rollout status deployment/dccf --timeout=120s >/dev/null || wrong+="; the DCCF is not ready again"
+  seen="the subscription at the AMF is deleted before the DCCF stops"
 }
 
 "${K[@]}" rollout status deployment/dccf --timeout=180s >/dev/null || die "dccf did not become ready"

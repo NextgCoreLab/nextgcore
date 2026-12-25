@@ -6,6 +6,9 @@ use crate::context::GLOBAL_TEST_LOCK;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
+#[path = "state_tests.rs"]
+mod state_tests;
+
 const CONSUMER: &str = "c0c0c0c0-2897-4000-8000-0000000000c0";
 const DCCF: &str = "6b1d7e3c-0000-4000-8000-00000000dccf";
 

@@ -4,12 +4,10 @@
 //! Phase 1 (issue #21): a control-plane EASDF that registers with the NRF
 //! as `nfType: EASDF` advertising `neasdf-dnscontext`, and serves:
 //!
-//! - **Neasdf_DNSContext** (TS 29.556, minimal subset):
-//!   `POST /neasdf-dnscontext/v1/dns-contexts` (Create, 201 + Location),
-//!   `PUT /neasdf-dnscontext/v1/dns-contexts/{ctxId}` (Update as full
-//!   replace — the spec's json-patch Update is simplified, mirroring
-//!   udmd's `handle_ee_modify` stance), and
-//!   `DELETE /neasdf-dnscontext/v1/dns-contexts/{ctxId}` (204).
+//! - **Neasdf_DNSContext** (TS 29.556): `POST /neasdf-dnscontext/v1/dns-contexts`, and
+//!   `PUT`, `PATCH` and `DELETE /neasdf-dnscontext/v1/dns-contexts/{ctxId}`. See
+//!   [`dns_rules`] for the rules that are served. The body of earlier releases is still
+//!   accepted (#3326).
 //! - **Edge DNS resolution** over SBI:
 //!   `GET /neasdf-dnscontext/v1/dns-queries?fqdn=<name>` answers from a
 //!   static FQDN → EAS-address map loaded from the YAML config; a miss
@@ -57,6 +55,7 @@ mod data_network;
 #[cfg(feature = "dns-udp")]
 mod dns_limits;
 mod dns_report;
+mod dns_rules;
 #[cfg(feature = "dns-udp")]
 mod dns_tcp;
 #[cfg(feature = "dns-udp")]
@@ -189,6 +188,9 @@ struct DnsYaml {
     /// "forward" (report `upstream` on a miss) or "nxdomain" (default).
     miss_action: Option<String>,
     upstream: Option<String>,
+    /// #3326: where a UE reaches the DNS listener that has no address of its own, such as one
+    /// on `0.0.0.0`.
+    advertise_addresses: Option<Vec<std::net::IpAddr>>,
     /// How long a DNS answer waits for the report to the SMF (#3048).
     report_wait_ms: Option<u64>,
     /// How long an SMF is unknown to the NRF before its DNS contexts are removed (#3049).
@@ -231,6 +233,8 @@ struct DnsTlsYaml {
     cert: String,
     key: String,
     port: Option<u16>,
+    /// The name in the certificate, for the SMF to tell to the UE (#3326).
+    server_name: Option<String>,
     /// No listener for unprotected queries.
     #[serde(default)]
     only: bool,
@@ -323,6 +327,8 @@ struct DnsOverTls {
     acceptor: tokio_rustls::TlsAcceptor,
     port: u16,
     only: bool,
+    /// The `dnsSecurityInfo` for the SMF.
+    security_info: Vec<String>,
 }
 
 /// `easdf.dns.tls`. A certificate or key that cannot be used is a startup error.
@@ -333,9 +339,13 @@ fn dns_over_tls(dns: Option<&DnsYaml>) -> Result<Option<DnsOverTls>> {
     };
     let acceptor = dns_tls::acceptor(&tls.cert, &tls.key)
         .map_err(|e| anyhow::anyhow!("easdf.dns.tls: {e}"))?;
+    let port = tls.port.unwrap_or(dns_tls::DEFAULT_PORT);
+    let security_info = dns_tls::security_info(port, tls.server_name.as_deref())
+        .map_err(|e| anyhow::anyhow!("easdf.dns.tls: {e}"))?;
     Ok(Some(DnsOverTls {
         acceptor,
-        port: tls.port.unwrap_or(dns_tls::DEFAULT_PORT),
+        port,
+        security_info,
         only: tls.only,
     }))
 }
@@ -376,24 +386,38 @@ fn dns_listeners(
         .collect()
 }
 
+/// The addresses at which a UE reaches `listener`: its own, or the `advertised` ones for a
+/// wildcard address. A loopback address says nothing to a UE.
+fn ue_side_addresses(
+    listener: &SocketAddr,
+    advertised: &[std::net::IpAddr],
+) -> Vec<std::net::IpAddr> {
+    let ip = listener.ip().to_canonical();
+    if ip.is_unspecified() {
+        advertised.to_vec()
+    } else if ip.is_loopback() {
+        Vec::new()
+    } else {
+        vec![ip]
+    }
+}
+
 /// The `easdfInfoList` of the NF profile (TS 29.510 §6.1.6.2.77): for each listener its
 /// address, for the SMF to give to the UE as DNS server (#3059), its data network, and TLS.
-/// A wildcard or loopback address says nothing to a UE and is left out.
 #[cfg(feature = "dns-udp")]
 fn easdf_info_list(
     listeners: &[(SocketAddr, data_network::DataNetwork)],
+    advertised: &[std::net::IpAddr],
     tls: bool,
 ) -> Option<serde_json::Value> {
     let mut list = serde_json::Map::new();
     for (address, network) in listeners {
         let mut info = serde_json::Map::new();
-        let ip = address.ip().to_canonical();
-        if !ip.is_unspecified() && !ip.is_loopback() {
-            let kind = if ip.is_ipv4() { "ipv4Addr" } else { "ipv6Addr" };
-            info.insert(
-                "easdfN6IpAddressList".into(),
-                serde_json::json!([{ kind: ip }]),
-            );
+        let reached = ue_side_addresses(address, advertised);
+        if !reached.is_empty() {
+            let kind = |ip: &std::net::IpAddr| if ip.is_ipv4() { "ipv4Addr" } else { "ipv6Addr" };
+            let list = reached.iter().map(|ip| serde_json::json!({ kind(ip): ip }));
+            info.insert("easdfN6IpAddressList".into(), list.collect());
         }
         if tls {
             info.insert("dnsSecurityProtocols".into(), serde_json::json!(["TLS"]));
@@ -635,9 +659,33 @@ async fn main() -> Result<()> {
         &args.dns_udp_addr,
         args.dns_udp_port,
     )?;
-    #[cfg(feature = "dns-udp")]
+    #[cfg(not(feature = "dns-udp"))]
+    let dns_listeners = [(
+        SocketAddr::from(([0, 0, 0, 0], 53)),
+        data_network::DataNetwork::default(),
+    )];
+    let advertised = section
+        .and_then(|s| s.dns.as_ref()?.advertise_addresses.clone())
+        .unwrap_or_default();
     if let Ok(mut context) = easdf_self().write() {
-        context.set_info_list(easdf_info_list(&dns_listeners, dns_tls.is_some()));
+        #[cfg(feature = "dns-udp")]
+        context.set_info_list(easdf_info_list(
+            &dns_listeners,
+            &advertised,
+            dns_tls.is_some(),
+        ));
+        #[cfg(feature = "dns-udp")]
+        context.set_dns_security(
+            dns_tls
+                .as_ref()
+                .map(|tls| tls.security_info.clone())
+                .unwrap_or_default(),
+        );
+        let addresses = dns_listeners.iter().flat_map(|(listener, network)| {
+            let reached = ue_side_addresses(listener, &advertised);
+            reached.into_iter().map(|a| (a, network.clone()))
+        });
+        context.set_dns_addresses(addresses.collect());
     }
 
     // Register with NRF as nfType EASDF advertising neasdf-dnscontext
@@ -808,6 +856,7 @@ async fn easdf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         },
         ["neasdf-dnscontext", "v1", "dns-contexts", ctx_id] => match method {
             "PUT" => handle_dns_context_update(ctx_id, &request).await,
+            "PATCH" => handle_dns_context_patch(ctx_id, &request).await,
             "DELETE" => handle_dns_context_delete(ctx_id, &request).await,
             _ => send_method_not_allowed(method, "dns-contexts/{dnsContextId}"),
         },
@@ -833,60 +882,68 @@ async fn easdf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     }
 }
 
-/// Validate a DnsContext body (TS 29.556 DnsContextCreateData, minimal
-/// subset): mandatory `supi` (non-empty string) + `pduSessionId` (number).
-/// Returns the parsed body or a boxed SBI error response (boxed so the
-/// happy path does not pay for the large Err variant).
-fn parse_dns_context_body(
-    request: &SbiRequest,
-) -> Result<(serde_json::Value, String, u64), Box<SbiResponse>> {
-    let body = match &request.http.content {
-        Some(c) => c,
-        None => {
-            return Err(Box::new(send_bad_request(
-                "Missing request body",
-                Some("MISSING_BODY"),
-            )))
-        }
-    };
-    let data: serde_json::Value = match serde_json::from_str(body) {
-        Ok(p) => p,
-        Err(e) => {
-            return Err(Box::new(send_bad_request(
-                &format!("Invalid JSON: {e}"),
-                Some("INVALID_JSON"),
-            )))
-        }
-    };
-    if let Err(why) = check_forward_addresses(&data) {
-        return Err(Box::new(send_bad_request(
-            &why,
-            Some("OPTIONAL_IE_INCORRECT"),
-        )));
+/// The refusal of a DNS context body.
+fn refused_body(status: u16, detail: &str, cause: Option<&'static str>) -> Box<SbiResponse> {
+    Box::new(match status {
+        501 => send_error(501, "Not Implemented", detail, cause),
+        _ => send_bad_request(detail, cause),
+    })
+}
+
+/// Read the JSON body of `request`.
+fn parse_json_body(request: &SbiRequest) -> Result<serde_json::Value, Box<SbiResponse>> {
+    let body = request
+        .http
+        .content
+        .as_deref()
+        .ok_or_else(|| refused_body(400, "Missing request body", Some("MISSING_BODY")))?;
+    serde_json::from_str(body)
+        .map_err(|e| refused_body(400, &format!("Invalid JSON: {e}"), Some("INVALID_JSON")))
+}
+
+/// Read a DNS context body: a `DnsContextCreateData` (TS 29.556 §6.1.6.2.2), or the body of
+/// earlier releases, which has mandatory `supi` and `pduSessionId` (#3326).
+fn read_dns_context(data: &serde_json::Value) -> Result<EasdfDnsContext, Box<SbiResponse>> {
+    if dns_rules::is_standard(data) {
+        return dns_rules::read_context(data)
+            .map_err(|r| refused_body(r.status, &r.detail, r.cause));
     }
-    let supi = match data.get("supi").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => {
-            return Err(Box::new(send_bad_request(
-                "supi is mandatory",
-                Some("MANDATORY_IE_MISSING"),
-            )))
-        }
+    check_forward_addresses(data)
+        .map_err(|why| refused_body(400, &why, Some("OPTIONAL_IE_INCORRECT")))?;
+    let missing = |what: &str| {
+        let detail = format!("{what} is mandatory");
+        refused_body(400, &detail, Some("MANDATORY_IE_MISSING"))
     };
-    let pdu_session_id = match data.get("pduSessionId").and_then(|v| v.as_u64()) {
-        Some(id) => id,
-        None => {
-            return Err(Box::new(send_bad_request(
-                "pduSessionId is mandatory",
-                Some("MANDATORY_IE_MISSING"),
-            )))
-        }
-    };
-    Ok((data, supi, pdu_session_id))
+    let supi = data["supi"].as_str().filter(|s| !s.is_empty());
+    let supi = supi.ok_or_else(|| missing("supi"))?;
+    let pdu_session_id = data["pduSessionId"].as_u64();
+    let pdu_session_id = pdu_session_id.ok_or_else(|| missing("pduSessionId"))?;
+    // #114: the rules and the report callback are read too, or the context has no effect on
+    // what this EASDF answers.
+    Ok(EasdfDnsContext::new(supi, pdu_session_id, data.to_string()).with_parsed(data))
+}
+
+/// The answer body of the API of earlier releases: the request with the context ID.
+fn echoed_context(mut data: serde_json::Value, ctx_id: &str) -> serde_json::Value {
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("dnsContextId".to_string(), serde_json::json!(ctx_id));
+        obj.insert(
+            "self".to_string(),
+            serde_json::json!(format!("/neasdf-dnscontext/v1/dns-contexts/{ctx_id}")),
+        );
+    }
+    data
+}
+
+fn dns_context_not_found(ctx_id: &str) -> SbiResponse {
+    send_not_found(
+        &format!("DNS context {ctx_id} not found"),
+        Some("DNS_CONTEXT_NOT_FOUND"),
+    )
 }
 
 /// POST /neasdf-dnscontext/v1/dns-contexts — Neasdf_DNSContext_Create
-/// (TS 29.556 §5.2.2.2): validate, store, 201 + Location + echoed context.
+/// (TS 29.556 §5.2.2.2): validate, store, 201 + Location.
 async fn handle_dns_context_create(request: &SbiRequest) -> SbiResponse {
     // #1865: bound to the SMF this EASDF verified, refused before anything is
     // read or stored.
@@ -894,24 +951,22 @@ async fn handle_dns_context_create(request: &SbiRequest) -> SbiResponse {
         Ok(owner) => owner,
         Err(refused) => return *refused,
     };
-    let (data, supi, pdu_session_id) = match parse_dns_context_body(request) {
-        Ok(parsed) => parsed,
+    let read = parse_json_body(request).and_then(|data| Ok((read_dns_context(&data)?, data)));
+    let (dns_context, data) = match read {
+        Ok((context, data)) => (context.with_owner(owner), data),
         Err(response) => return *response,
     };
-
-    let raw = request.http.content.clone().unwrap_or_default();
-    // #114: parse the DNS message-handling rules and the report callback out of
-    // the body. They used to be stored only inside `raw` and never consulted, so
-    // the context had no effect on what this EASDF answered.
-    let dns_context = EasdfDnsContext::new(supi.clone(), pdu_session_id, raw)
-        .with_parsed(&data)
-        .with_owner(owner);
     let ctx_id = dns_context.id.clone();
+    let network = dns_context.network.clone();
 
     let ctx = easdf_self();
-    let insert = match ctx.read() {
-        Ok(c) => c.dns_context_insert(dns_context),
-        Err(_) => Err(EasdfContextError::LockPoisoned),
+    let (insert, addresses, security) = match ctx.read() {
+        Ok(c) => (
+            c.dns_context_insert(dns_context),
+            c.dns_addresses(&network),
+            c.dns_security(),
+        ),
+        Err(_) => (Err(EasdfContextError::LockPoisoned), Vec::new(), Vec::new()),
     };
     match insert {
         Ok(()) => {}
@@ -921,16 +976,24 @@ async fn handle_dns_context_create(request: &SbiRequest) -> SbiResponse {
         Err(err) => return send_internal_error(err.detail()),
     }
 
-    let location = format!("/neasdf-dnscontext/v1/dns-contexts/{ctx_id}");
-    log::info!("DNS context created: id={ctx_id}, supi={supi}, pduSessionId={pdu_session_id}");
-    let mut echoed = data;
-    if let Some(obj) = echoed.as_object_mut() {
-        obj.insert("dnsContextId".to_string(), serde_json::json!(ctx_id));
-        obj.insert("self".to_string(), serde_json::json!(location));
-    }
+    log::info!("DNS context created: id={ctx_id}");
+    let created = if dns_rules::is_standard(&data) {
+        if addresses.is_empty() {
+            log::warn!(
+                "DNS context {ctx_id}: the SMF gets no DNS server address for the UE. Give a DNS \
+                 listener a specific address, or set easdf.dns.advertise_addresses"
+            );
+        }
+        dns_rules::created_data(&data, &addresses, &security)
+    } else {
+        echoed_context(data, &ctx_id)
+    };
     SbiResponse::with_status(201)
-        .with_header("Location", location)
-        .with_json_body(&echoed)
+        .with_header(
+            "Location",
+            format!("/neasdf-dnscontext/v1/dns-contexts/{ctx_id}"),
+        )
+        .with_json_body(&created)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
 }
 
@@ -960,48 +1023,73 @@ fn refuse_non_owner_of_pattern(
     owner_binding::refuse_non_owner(owner.as_deref(), request, operation)
 }
 
-/// PUT /neasdf-dnscontext/v1/dns-contexts/{ctxId} — Update as full replace
-/// (the TS 29.556 json-patch Update is simplified in Phase 1).
+/// PUT /neasdf-dnscontext/v1/dns-contexts/{ctxId}: replace the whole context (TS 29.556
+/// §5.2.2.3.1).
 async fn handle_dns_context_update(ctx_id: &str, request: &SbiRequest) -> SbiResponse {
     // #1865: only the SMF that created it, before the body is read.
     if let Some(refused) = refuse_non_owner_of_dns_context(ctx_id, request, "DNS context Update") {
         return refused;
     }
-    let (data, supi, pdu_session_id) = match parse_dns_context_body(request) {
-        Ok(parsed) => parsed,
+    let read = parse_json_body(request).and_then(|data| Ok((read_dns_context(&data)?, data)));
+    let (replacement, data) = match read {
+        Ok(read) => read,
         Err(response) => return *response,
     };
-
-    let raw = request.http.content.clone().unwrap_or_default();
-    // #114: an update must REPARSE the rules; keeping the old ones while storing
-    // the new body is the shape of bug that passes a read-back assertion and
-    // changes nothing about what the EASDF answers.
-    let replacement = EasdfDnsContext::new(supi, pdu_session_id, raw).with_parsed(&data);
-
     let ctx = easdf_self();
     let replaced = match ctx.read() {
         Ok(c) => c.dns_context_replace(ctx_id, replacement),
         Err(_) => return send_internal_error("EASDF context lock poisoned"),
     };
     if !replaced {
-        return send_not_found(
-            &format!("DNS context {ctx_id} not found"),
-            Some("CONTEXT_NOT_FOUND"),
-        );
+        return dns_context_not_found(ctx_id);
     }
 
     log::info!("DNS context updated: id={ctx_id}");
-    let mut echoed = data;
-    if let Some(obj) = echoed.as_object_mut() {
-        obj.insert("dnsContextId".to_string(), serde_json::json!(ctx_id));
-        obj.insert(
-            "self".to_string(),
-            serde_json::json!(format!("/neasdf-dnscontext/v1/dns-contexts/{ctx_id}")),
-        );
+    if dns_rules::is_standard(&data) {
+        return SbiResponse::with_status(204);
     }
     SbiResponse::with_status(200)
-        .with_json_body(&echoed)
+        .with_json_body(&echoed_context(data, ctx_id))
         .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// PATCH /neasdf-dnscontext/v1/dns-contexts/{ctxId}: change a part of the context with a JSON
+/// Patch (TS 29.556 §5.2.2.3.1). All of it is applied, or nothing.
+async fn handle_dns_context_patch(ctx_id: &str, request: &SbiRequest) -> SbiResponse {
+    if let Some(refused) = refuse_non_owner_of_dns_context(ctx_id, request, "DNS context Update") {
+        return refused;
+    }
+    let patch = match parse_json_body(request) {
+        Ok(patch) => patch,
+        Err(response) => return *response,
+    };
+    let ctx = easdf_self();
+    // Again when another update came in between: the patch is for the context as it is then.
+    loop {
+        let found = ctx.read().ok().and_then(|c| c.dns_context_find(ctx_id));
+        let Some(before) = found else {
+            return dns_context_not_found(ctx_id);
+        };
+        let mut data = serde_json::from_str(&before.raw).unwrap_or_default();
+        if let Err(why) = nextgcore_sbi::json_patch::apply_patch(&mut data, &patch) {
+            return send_bad_request(
+                &format!("The patch cannot be applied: {why}"),
+                Some("INVALID_MSG_FORMAT"),
+            );
+        }
+        let replacement = match read_dns_context(&data) {
+            Ok(replacement) => replacement,
+            Err(response) => return *response,
+        };
+        let replaced = match ctx.read() {
+            Ok(c) => c.dns_context_replace_body(ctx_id, Some(&before.raw), replacement),
+            Err(_) => return send_internal_error("EASDF context lock poisoned"),
+        };
+        if replaced {
+            log::info!("DNS context modified: id={ctx_id}");
+            return SbiResponse::with_status(204);
+        }
+    }
 }
 
 /// DELETE /neasdf-dnscontext/v1/dns-contexts/{ctxId} — 204 / 404.
@@ -1027,10 +1115,7 @@ async fn handle_dns_context_delete(ctx_id: &str, request: &SbiRequest) -> SbiRes
         log::info!("DNS context removed: id={ctx_id}");
         SbiResponse::with_status(204)
     } else {
-        send_not_found(
-            &format!("DNS context {ctx_id} not found"),
-            Some("CONTEXT_NOT_FOUND"),
-        )
+        dns_context_not_found(ctx_id)
     }
 }
 
@@ -1079,13 +1164,28 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
         .cloned();
 
     let ctx = easdf_self();
-    let (outcome, report) = match ctx.read() {
+    let ((mut outcome, report), handling) = match ctx.read() {
         Ok(c) => match &ctx_id {
-            Some(id) => c.resolve_in_context(id, &fqdn),
-            None => (c.resolve_fqdn(&fqdn), false),
+            Some(id) => (c.resolve_in_context(id, &fqdn), c.dns_handling(id, &fqdn)),
+            None => ((c.resolve_fqdn(&fqdn), false), None),
         },
         Err(_) => return send_internal_error("EASDF context lock poisoned"),
     };
+    // #3326: a query that the caller forwards gets its response there, out of reach of the
+    // rules for responses.
+    if let Some(handling) = handling {
+        handling.report_query().await;
+        let addresses = match &outcome {
+            ResolveOutcome::Resolved(addresses) => Some(addresses.as_slice()),
+            ResolveOutcome::Miss => Some(&[][..]),
+            _ => None,
+        };
+        if let Some(addresses) = addresses {
+            if !handling.on_response(addresses).await {
+                outcome = ResolveOutcome::Discard;
+            }
+        }
+    }
 
     // TS 23.548 §6.2.3.2.2 DNS message reporting: a matching rule that asked for
     // a report gets one, sent to the callback the SMF supplied on create. The answer
@@ -1112,6 +1212,13 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
         }
     }
 
+    let outcome = match outcome {
+        // The caller has one server to ask; the first is the preferred one.
+        ResolveOutcome::ForwardToAny(servers) => {
+            ResolveOutcome::Forward(servers.into_iter().next().unwrap_or_default())
+        }
+        other => other,
+    };
     match outcome {
         ResolveOutcome::Resolved(addresses) => SbiResponse::with_status(200)
             .with_json_body(&serde_json::json!({
@@ -1127,6 +1234,9 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
                 "dnsServer": upstream,
             }))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
+        ResolveOutcome::ForwardToAny(_) | ResolveOutcome::Discard => SbiResponse::with_status(200)
+            .with_json_body(&serde_json::json!({ "fqdn": fqdn, "action": "DISCARD" }))
+            .unwrap_or_else(|_| SbiResponse::with_status(200)),
         ResolveOutcome::Miss => send_not_found(
             &format!("FQDN {fqdn} is not edge-served and no upstream DNS is configured"),
             Some("FQDN_NOT_FOUND"),
@@ -1138,8 +1248,9 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
 fn report_action(outcome: &ResolveOutcome) -> &'static str {
     match outcome {
         ResolveOutcome::Resolved(_) => "RESOLVE",
-        ResolveOutcome::Forward(_) => "FORWARD",
+        ResolveOutcome::Forward(_) | ResolveOutcome::ForwardToAny(_) => "FORWARD",
         ResolveOutcome::Miss => "MISS",
+        ResolveOutcome::Discard => "DISCARD",
     }
 }
 
@@ -1169,11 +1280,7 @@ async fn send_dns_message_report(
         "action": action,
         "easIpAddresses": addresses,
     });
-    let wait = easdf_self()
-        .read()
-        .map(|c| c.report_wait())
-        .unwrap_or_default();
-    dns_report::send(notify_uri, body, wait).await;
+    dns_report::send(notify_uri, ctx_id, body).await;
 }
 
 /// The client of a report: it follows the SBI security profile (#1666).
@@ -2403,10 +2510,17 @@ easdf:
         use serde_json::json;
         let info = |yaml: &str, tls| {
             let dns: DnsYaml = serde_yaml::from_str(yaml).expect("yaml");
-            easdf_info_list(&dns_listeners(Some(&dns), "0.0.0.0", 53).unwrap(), tls)
+            easdf_info_list(&dns_listeners(Some(&dns), "0.0.0.0", 53).unwrap(), &[], tls)
         };
         assert_eq!(info("{}", false), None);
         assert_eq!(info("{udp_address: 127.0.0.1}", false), None);
+        // #3326: a wildcard address stands for the advertised ones.
+        let advertised = ["10.0.0.9".parse().unwrap()];
+        let listeners = dns_listeners(None, "0.0.0.0", 53).unwrap();
+        assert_eq!(
+            easdf_info_list(&listeners, &advertised, false),
+            Some(json!({ "1": { "easdfN6IpAddressList": [{ "ipv4Addr": "10.0.0.9" }] } }))
+        );
         assert_eq!(
             info("{}", true),
             Some(json!({ "1": { "dnsSecurityProtocols": ["TLS"] } }))

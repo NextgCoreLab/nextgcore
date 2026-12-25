@@ -2823,9 +2823,6 @@ async fn handle_provisioned_data(
         };
 
     let response = match dataset {
-        "am-data" => build_am_data(&subscription_data),
-        "smf-selection-subscription-data" => build_smf_selection_data(&subscription_data),
-        "sm-data" => build_sm_data(&subscription_data),
         "" => {
             // Combined provisioned-data GET (TS 29.504 §6.1 / TS 29.505 §5.4.2.8).
             // When `dataset-names` is present, return only the requested members;
@@ -2854,10 +2851,13 @@ async fn handle_provisioned_data(
             }
             serde_json::Value::Object(combined)
         }
-        _ => {
-            log::warn!("[{supi}] Unknown dataset: {dataset}");
-            return send_not_found(&format!("Unknown dataset: {dataset}"), None);
-        }
+        _ => match provisioned_data_set(&subscription_data, dataset) {
+            Some(data) => data,
+            None => {
+                log::warn!("[{supi}] Unknown dataset: {dataset}");
+                return send_not_found(&format!("Unknown dataset: {dataset}"), None);
+            }
+        },
     };
 
     // TS 29.504 §6.1.4.2 partial retrieval via `fields` param (udrd-07).
@@ -3594,8 +3594,8 @@ async fn handle_subscription_data_subs(
                     );
                 }
                 ds.sub_set_body(&sub.id, stored_body.clone(), None);
-                // #1775: what a subscriber to am-data is told of is measured from
-                // the am-data as it is now, not from the first watch pass.
+                // #1775: what a subscriber to provisioned data is told of is measured
+                // from the data as it is now, not from the first watch pass.
                 am_data_watch_baseline(&sub.id).await;
                 SbiResponse::with_status(201)
                     .with_header(
@@ -3751,19 +3751,20 @@ fn check_subscription_data_member(
 }
 
 // ============================================================================
-// am-data provisioning watch (#1775)
+// The watch of provisioned data (#1775, #2783)
 // ============================================================================
 //
 // TS 23.502 §4.5.1 / §4.5.2: when a subscriber's profile changes in the UDR, the
 // UDR notifies the UDM (Nudr_DM_Notify, TS 29.505 §5.4.2.6) and the UDM notifies
-// the AMF (Nudm_SDM_Notification). The am-data this UDR serves is built from the
-// subscriber database, which an operator provisions directly (the WebUI writes
+// the AMF or the SMF (Nudm_SDM_Notification). The data sets this UDR serves are built
+// from the subscriber database, which an operator provisions directly (the WebUI writes
 // MongoDB, not this UDR), so no UDR write path sees the change. The watcher reads
-// the am-data of each UE a subscription-data subscription watches, every
+// the data of each UE a subscription-data subscription watches, every
 // `UDR_AM_DATA_WATCH_MS`, and tells each subscription what changed since the
-// am-data it was last told of.
+// data it was last told of. It was made for am-data and has kept its names; since #2783
+// it covers `data_store::WATCHED_DATA_SETS`, in one notification.
 //
-// Per-subscription state (`AM_DATA_NOTIFIED_COLLECTION`): the am-data the
+// Per-subscription state (`DATA_NOTIFIED_COLLECTION`): the data the
 // subscription was last told of, persisted with the store. It advances when the
 // subscriber answers 2xx, or a 4xx other than 404 (a refusal: the same change is
 // not resent, so a subscriber answering 400 is not sent it in a loop). A 404 means
@@ -3825,28 +3826,49 @@ fn spawn_am_data_watch() {
     });
 }
 
-/// `supi`'s am-data as this UDR serves it, or `None` when it cannot be read now.
-async fn read_am_data(supi: &str) -> Option<serde_json::Value> {
+/// `data_set` of provisioned data as this UDR serves it, or `None` if it has no such one.
+fn provisioned_data_set(
+    data: &nextgcore_dbi::types::NextgcoreSubscriptionData,
+    data_set: &str,
+) -> Option<serde_json::Value> {
+    match data_set {
+        "am-data" => Some(build_am_data(data)),
+        "smf-selection-subscription-data" => Some(build_smf_selection_data(data)),
+        "sm-data" => Some(build_sm_data(data)),
+        _ => None,
+    }
+}
+
+/// `supi`'s provisioned data, or `None` when it cannot be read now.
+async fn read_watched_data(
+    supi: &str,
+) -> Option<std::sync::Arc<nextgcore_dbi::types::NextgcoreSubscriptionData>> {
     match nextgcore_dbi::subscription::nextgcore_dbi_subscription_data_async(supi.to_string()).await
     {
-        Ok(data) => Some(build_am_data(&data)),
+        Ok(data) => Some(std::sync::Arc::new(data)),
         Err(e) => {
-            log::debug!("[{supi}] am-data watch: subscriber data not read: {e:?}");
+            log::debug!("[{supi}] provisioned data watch: subscriber data not read: {e:?}");
             None
         }
     }
 }
 
-/// Record the am-data subscription `sub_id` starts from, if it watches am-data.
+/// Record the data subscription `sub_id` starts from, if it watches provisioned data.
 async fn am_data_watch_baseline(sub_id: &str) {
-    let Some((supi, _)) = data_store::am_data_watchers()
+    let Some((supi, sub)) = data_store::provisioned_data_watchers()
         .into_iter()
         .find(|(_, s)| s.id == sub_id)
     else {
         return;
     };
-    if let Some(now) = read_am_data(&supi).await {
-        data_store::store().doc_put(data_store::AM_DATA_NOTIFIED_COLLECTION, sub_id, now);
+    let Some(data) = read_watched_data(&supi).await else {
+        return;
+    };
+    for set in data_store::watched_data_sets(&sub, &supi) {
+        if let Some(now) = provisioned_data_set(&data, set) {
+            let key = data_store::notified_key(sub_id, set);
+            data_store::store().doc_put(data_store::DATA_NOTIFIED_COLLECTION, &key, now);
+        }
     }
 }
 
@@ -3910,8 +3932,8 @@ fn am_data_backoff(count: u32) -> std::time::Duration {
 
 /// What one subscription's notification came to.
 enum WatchOutcome {
-    /// 2xx, or a refusal (4xx other than 404): the state advances to the am-data.
-    Advance(serde_json::Value, bool),
+    /// 2xx, or a refusal (4xx other than 404): the state advances to this data, by key.
+    Advance(Vec<(String, serde_json::Value)>, bool),
     /// 404: the subscription is gone at the subscriber.
     Gone,
     /// No answer, or 5xx: resent once its backoff has passed.
@@ -3919,7 +3941,7 @@ enum WatchOutcome {
 }
 
 /// One watch pass at monotonic time `now` and wall-clock `now_epoch` (seconds):
-/// tell each am-data subscription due now of a change since what it was last told.
+/// tell each subscription due now of a change since what it was last told.
 /// Returns how many notifications were answered 2xx.
 ///
 /// #1775 review MAJOR-2:
@@ -3927,7 +3949,7 @@ enum WatchOutcome {
 /// - at most [`am_data_watch_max`] subscriptions are served, round-robin;
 /// - a subscriber that failed is skipped until its backoff has passed, and removed
 ///   once it has failed for [`AM_DATA_DEAD_AFTER`];
-/// - the am-data reads, and then the notifications, run concurrently (at most
+/// - the reads, and then the notifications, run concurrently (at most
 ///   [`AM_DATA_WATCH_CONCURRENCY`] at once). Each subscription gets at most one
 ///   notification per pass, and the passes run one after another, so its changes
 ///   still arrive in order;
@@ -3939,22 +3961,29 @@ async fn am_data_watch_pass_at(now: std::time::Instant, now_epoch: i64) -> usize
 
 /// [`am_data_watch_pass_at`] serving at most `max` subscriptions.
 async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: usize) -> usize {
-    use data_store::AM_DATA_NOTIFIED_COLLECTION as NOTIFIED;
+    use data_store::DATA_NOTIFIED_COLLECTION as NOTIFIED;
     let ds = data_store::store();
     let mut dirty = false;
 
     remove_expired_subscriptions(now_epoch);
-    let watchers = data_store::am_data_watchers();
-    // State of a subscription that is gone, or no longer watches am-data, goes.
-    let live: std::collections::HashSet<String> =
-        watchers.iter().map(|(_, s)| s.id.clone()).collect();
-    for (id, _) in ds.doc_list(NOTIFIED) {
-        if !live.contains(&id) {
-            dirty |= ds.doc_remove_deferred(NOTIFIED, &id);
+    let watchers = data_store::provisioned_data_watchers();
+    // State of a subscription that is gone, or no longer watches the data set, goes.
+    let watched: std::collections::HashSet<String> = watchers
+        .iter()
+        .flat_map(|(ue, s)| {
+            let sets = data_store::watched_data_sets(s, ue).into_iter();
+            sets.map(|set| data_store::notified_key(&s.id, set))
+        })
+        .collect();
+    for (key, _) in ds.doc_list(NOTIFIED) {
+        if !watched.contains(&key) {
+            dirty |= ds.doc_remove_deferred(NOTIFIED, &key);
         }
     }
+    let live: std::collections::HashSet<&str> =
+        watchers.iter().map(|(_, s)| s.id.as_str()).collect();
     if let Some(f) = am_data_failures().as_mut() {
-        f.retain(|id, _| live.contains(id));
+        f.retain(|id, _| live.contains(id.as_str()));
     }
 
     // Round-robin from after the previous pass's last one; skip the backed-off.
@@ -3981,12 +4010,11 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
         let limit = limit.clone();
         reads.spawn(async move {
             let _permit = limit.acquire_owned().await.ok();
-            let now = read_am_data(&supi).await;
+            let now = read_watched_data(&supi).await;
             (supi, now)
         });
     }
-    let mut read: std::collections::HashMap<String, serde_json::Value> =
-        std::collections::HashMap::new();
+    let mut read = std::collections::HashMap::new();
     while let Some(done) = reads.join_next().await {
         if let Ok((supi, Some(now))) = done {
             read.insert(supi, now);
@@ -3996,31 +4024,42 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
     // One notification per changed subscription, concurrently.
     let mut sends = tokio::task::JoinSet::new();
     for (supi, sub) in due {
-        let Some(now_data) = read.get(&supi).cloned() else {
+        let Some(data) = read.get(&supi) else {
             continue;
         };
-        let Some(told) = ds.doc_get(NOTIFIED, &sub.id) else {
-            ds.doc_put_deferred(NOTIFIED, &sub.id, now_data);
-            dirty = true;
-            continue;
-        };
-        if told == now_data {
+        let mut changed = Vec::new();
+        let mut now_data = Vec::new();
+        for set in data_store::watched_data_sets(&sub, &supi) {
+            let Some(now) = provisioned_data_set(data, set) else {
+                continue;
+            };
+            let key = data_store::notified_key(&sub.id, set);
+            match ds.doc_get(NOTIFIED, &key) {
+                None => {
+                    ds.doc_put_deferred(NOTIFIED, &key, now);
+                    dirty = true;
+                }
+                Some(told) if told == now => {}
+                Some(told) => {
+                    changed.push((
+                        data_store::provisioned_data_path(&supi, set),
+                        data_store::provisioned_data_changes(&told, &now),
+                    ));
+                    now_data.push((key, now));
+                }
+            }
+        }
+        if changed.is_empty() {
             continue;
         }
         let limit = limit.clone();
         sends.spawn(async move {
             let _permit = limit.acquire_owned().await.ok();
-            let changes = data_store::am_data_changes(&told, &now_data);
-            let payload = data_store::data_change_notify(
-                &sub,
-                &supi,
-                &data_store::am_data_path(&supi),
-                changes,
-            );
+            let payload = data_store::data_change_notify(&sub, &supi, changed);
             let target = nextgcore_sbi::log_redact::redact_last_segment(&sub.notify_uri);
             let outcome = match data_store::deliver_notification(&sub.notify_uri, &payload).await {
                 Ok(status) if (200..300).contains(&status) => {
-                    log::info!("[{supi}] am-data change notified to {target}: {status}");
+                    log::info!("[{supi}] provisioned data change notified to {target}: {status}");
                     WatchOutcome::Advance(now_data, true)
                 }
                 Ok(404) => {
@@ -4031,9 +4070,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
                     WatchOutcome::Gone
                 }
                 Ok(status) if (400..500).contains(&status) => {
-                    log::warn!(
-                        "[{supi}] {target} refused the am-data change ({status}); not resent"
-                    );
+                    log::warn!("[{supi}] {target} refused the data change ({status}); not resent");
                     WatchOutcome::Advance(now_data, false)
                 }
                 Ok(status) => {
@@ -4055,7 +4092,9 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
         };
         match outcome {
             WatchOutcome::Advance(now_data, ok) => {
-                ds.doc_put_deferred(NOTIFIED, &id, now_data);
+                for (key, now) in now_data {
+                    ds.doc_put_deferred(NOTIFIED, &key, now);
+                }
                 dirty = true;
                 delivered += usize::from(ok);
                 if let Some(f) = am_data_failures().as_mut() {
@@ -4064,7 +4103,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             }
             WatchOutcome::Gone => {
                 ds.sub_remove(&id);
-                dirty |= ds.doc_remove_deferred(NOTIFIED, &id);
+                dirty |= forget_notified(&id);
                 if let Some(f) = am_data_failures().as_mut() {
                     f.remove(&id);
                 }
@@ -4088,12 +4127,12 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
                     failures.as_mut().map(|m| m.remove(&id));
                     drop(failures);
                     log::warn!(
-                        "am-data subscription {id}: no answer for {} s ({count} tries): the \
+                        "subscription {id}: no answer for {} s ({count} tries): the \
                          subscriber is gone, removed",
                         AM_DATA_DEAD_AFTER.as_secs()
                     );
                     ds.sub_remove(&id);
-                    dirty |= ds.doc_remove_deferred(NOTIFIED, &id);
+                    dirty |= forget_notified(&id);
                 }
             }
         }
@@ -4102,6 +4141,17 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
         let _ = tokio::task::spawn_blocking(|| data_store::store().persist_now()).await;
     }
     delivered
+}
+
+/// Remove what subscription `sub_id` was last told of: whether there was anything.
+fn forget_notified(sub_id: &str) -> bool {
+    let ds = data_store::store();
+    let mut any = false;
+    for set in data_store::WATCHED_DATA_SETS {
+        let key = data_store::notified_key(sub_id, set);
+        any |= ds.doc_remove_deferred(data_store::DATA_NOTIFIED_COLLECTION, &key);
+    }
+    any
 }
 
 /// The subscriptions a pass serves, out of `watchers` (sorted by id): at most `max`,
@@ -8821,7 +8871,7 @@ udr:
                 "/nudr-dr/v2/subscription-data/subs-to-notify",
                 &json!({
                     "callbackReference": "http://127.0.0.1:9/cb/a",
-                    "monitoredResourceUris": [data_store::am_data_path(supi)],
+                    "monitoredResourceUris": [data_store::provisioned_data_path(supi, "am-data")],
                 }),
             )
             .await
@@ -11543,7 +11593,7 @@ udr:
         let body = json!({
             "callbackReference":
                 format!("http://127.0.0.1:{port}/nudm-callback/v1/{supi}/udr-data-change/t"),
-            "monitoredResourceUris": [data_store::am_data_path(supi)],
+            "monitoredResourceUris": [data_store::provisioned_data_path(supi, "am-data")],
         });
         let resp = client
             .post_json("/nudr-dr/v2/subscription-data/subs-to-notify", &body)
@@ -11603,7 +11653,10 @@ udr:
         let n = &told[0];
         assert_eq!(n["ueId"], supi);
         let item = &n["notifyItems"][0];
-        assert_eq!(item["resourceId"], data_store::am_data_path(supi));
+        assert_eq!(
+            item["resourceId"],
+            data_store::provisioned_data_path(supi, "am-data")
+        );
         assert_eq!(
             item["changes"],
             json!([
@@ -11629,10 +11682,130 @@ udr:
         am_data_watch_pass().await;
         assert!(
             data_store::store()
-                .doc_get(data_store::AM_DATA_NOTIFIED_COLLECTION, &sub_id)
+                .doc_get(data_store::DATA_NOTIFIED_COLLECTION, &sub_id)
                 .is_none(),
             "a removed subscription's state goes with it"
         );
+        udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
+    }
+
+    /// #2783, TS 29.505 §5.4.2.6: a changed session AMBR is told to who watches sm-data, the
+    /// array whole, and with the slice selection data in one notification to who watches
+    /// both. Who watches am-data only is not told. What was told survives in the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_session_ambr_is_told_once_2783() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900027831", "001019900027831");
+        let provision = |dnn: &str, mbps: i32| {
+            let value = || nextgcore_dbi::mongodb::bson::doc! { "value": mbps, "unit": 2 };
+            let mut record = ambr_document(imsi, 1, 2);
+            let session = nextgcore_dbi::mongodb::bson::doc! {
+                "name": dnn, "type": 1, "ambr": { "uplink": value(), "downlink": value() }
+            };
+            let slice = nextgcore_dbi::mongodb::bson::doc! { "sst": 1, "session": [session] };
+            record.insert("slice", vec![slice]);
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        provision("internet", 1);
+        let (udm, port, mut rx) = status_listener(204).await;
+        let sets = [
+            vec!["sm-data"],
+            vec!["am-data"],
+            vec!["sm-data", "smf-selection-subscription-data"],
+        ];
+        let mut ids = Vec::new();
+        for (n, sets) in sets.iter().enumerate() {
+            let uris = sets
+                .iter()
+                .map(|s| data_store::provisioned_data_path(supi, s));
+            let body = json!({
+                "callbackReference": format!("http://127.0.0.1:{port}/{n}"),
+                "monitoredResourceUris": uris.collect::<Vec<_>>(),
+            });
+            let path = "/nudr-dr/v2/subscription-data/subs-to-notify";
+            let resp = client.post_json(path, &body).await.expect("POST");
+            assert_eq!(resp.status, 201);
+            ids.push(
+                json_of(&resp)["subscriptionId"]
+                    .as_str()
+                    .expect("id")
+                    .to_string(),
+            );
+        }
+        // The resources of each notification, by subscriber, and the changes to sm-data.
+        let mut told = || {
+            let mut told: Vec<(String, Vec<String>)> = Vec::new();
+            let mut sm_data = Vec::new();
+            for n in drain(&mut rx) {
+                let to = n["originalCallbackReference"][0]
+                    .as_str()
+                    .expect("callback");
+                let items = n["notifyItems"].as_array().expect("items");
+                let set = |i: &serde_json::Value| {
+                    let resource = i["resourceId"].as_str().expect("resource");
+                    resource.rsplit('/').next().expect("set").to_string()
+                };
+                told.push((
+                    to[to.len() - 1..].to_string(),
+                    items.iter().map(set).collect(),
+                ));
+                let of_sm = items.iter().find(|i| set(i) == "sm-data");
+                sm_data.push(of_sm.map(|i| i["changes"].clone()));
+            }
+            told.sort();
+            (told, sm_data)
+        };
+        am_data_watch_pass().await;
+        assert!(told().0.is_empty(), "measured from the subscribe");
+
+        let before = json_of(
+            &client
+                .get(&data_store::provisioned_data_path(supi, "sm-data"))
+                .await
+                .expect("GET"),
+        );
+        provision("internet", 5);
+        am_data_watch_pass().await;
+        let (who, changes) = told();
+        let sm_only = |n: &str| (n.to_string(), vec!["sm-data".to_string()]);
+        assert_eq!(who, [sm_only("0"), sm_only("2")]);
+        let change = &changes[0].as_ref().expect("sm-data")[0];
+        assert_eq!(
+            (&change["op"], &change["path"]),
+            (&json!("REPLACE"), &json!(""))
+        );
+        assert_eq!(change["origValue"], before);
+        assert_eq!(
+            change["newValue"][0]["dnnConfigurations"]["internet"]["sessionAmbr"],
+            json!({"uplink": "5 Mbps", "downlink": "5 Mbps"})
+        );
+        am_data_watch_pass().await;
+        assert!(told().0.is_empty(), "told once");
+
+        provision("ims", 5);
+        am_data_watch_pass().await;
+        let both = ["smf-selection-subscription-data", "sm-data"].map(String::from);
+        assert_eq!(told().0, [sm_only("0"), ("2".to_string(), both.to_vec())]);
+
+        let held = |key: String| {
+            let store = data_store::store();
+            store
+                .doc_get(data_store::DATA_NOTIFIED_COLLECTION, &key)
+                .is_some()
+        };
+        assert!(held(data_store::notified_key(&ids[0], "sm-data")));
+        assert!(!held(data_store::notified_key(&ids[0], "am-data")));
+        for id in &ids {
+            let path = format!("/nudr-dr/v2/subscription-data/subs-to-notify/{id}");
+            assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        }
+        am_data_watch_pass().await;
+        for set in data_store::WATCHED_DATA_SETS {
+            assert!(!ids.iter().any(|id| held(data_store::notified_key(id, set))));
+        }
         udm.stop().await.expect("stop");
         udr.stop().await.expect("stop");
     }
@@ -11691,7 +11864,7 @@ udr:
             "a removed subscription is not sent to"
         );
 
-        for id in data_store::am_data_watchers()
+        for id in data_store::provisioned_data_watchers()
             .into_iter()
             .filter(|(ue, _)| ue == supi)
             .map(|(_, s)| s.id)
@@ -11723,7 +11896,7 @@ udr:
 
     /// Remove every subscription watching `supi`'s am-data.
     fn remove_watchers_of(supi: &str) {
-        for id in data_store::am_data_watchers()
+        for id in data_store::provisioned_data_watchers()
             .into_iter()
             .filter(|(ue, _)| ue == supi)
             .map(|(_, s)| s.id)
@@ -11839,7 +12012,7 @@ udr:
         let body = |expiry: &str| {
             json!({
                 "callbackReference": format!("http://127.0.0.1:{port}/cb/1776"),
-                "monitoredResourceUris": [data_store::am_data_path(supi)],
+                "monitoredResourceUris": [data_store::provisioned_data_path(supi, "am-data")],
                 "expiry": expiry,
             })
         };
@@ -11899,7 +12072,7 @@ udr:
                 "/nudr-dr/v2/subscription-data/subs-to-notify",
                 &json!({
                     "callbackReference": "http://127.0.0.1:9/cb/1836",
-                    "monitoredResourceUris": [data_store::am_data_path(supi)],
+                    "monitoredResourceUris": [data_store::provisioned_data_path(supi, "am-data")],
                     "expiry": at(now + 60),
                 }),
             )
@@ -11991,7 +12164,7 @@ udr:
             });
             ds.sub_set_body(&sub.id, body.clone(), None);
             ds.doc_put(
-                data_store::AM_DATA_NOTIFIED_COLLECTION,
+                data_store::DATA_NOTIFIED_COLLECTION,
                 &sub.id,
                 json!({"gpsis": ["1"]}),
             );
@@ -12006,7 +12179,7 @@ udr:
             .expect("the leg survives the restart");
         assert_eq!(sub.body["expiry"], at(now + 900), "the refreshed expiry");
         assert_eq!(
-            restarted.doc_get(data_store::AM_DATA_NOTIFIED_COLLECTION, &id),
+            restarted.doc_get(data_store::DATA_NOTIFIED_COLLECTION, &id),
             Some(json!({"gpsis": ["1"]})),
             "and its baseline"
         );
@@ -12062,7 +12235,7 @@ udr:
         let old = json!({"gpsis": ["msisdn-1"], "mpsPriority": true, "a/b": 1, "same": 2});
         let new = json!({"mcsPriority": true, "mpsPriority": false, "a/b": 2, "same": 2});
         assert_eq!(
-            data_store::am_data_changes(&old, &new),
+            data_store::provisioned_data_changes(&old, &new),
             json!([
                 {"op": "REPLACE", "path": "/a~1b", "newValue": 2, "origValue": 1},
                 {"op": "REMOVE", "path": "/gpsis", "origValue": ["msisdn-1"]},

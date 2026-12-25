@@ -6,6 +6,7 @@
 //! - Fan-out state (which consumer URIs should receive a given notification)
 
 use nextgcore_sbi::callback_auth::CallbackToken;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,7 +19,7 @@ use crate::data_mgmt::{DataManagementSubsc, DataSource, SubscriptionScope};
 /// Before this it was `(id, notify_uri)` and nothing else: the correlation id was
 /// never stored, and neither was what the consumer had actually subscribed TO —
 /// which is why the fan-out could not be keyed on anything.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DccfSubscription {
     /// Subscription ID (UUID), the resource key.
     pub id: String,
@@ -29,13 +30,13 @@ pub struct DccfSubscription {
     /// #1909: the verified NF Instance ID of the consumer that created the
     /// subscription (`nextgcore_sbi::owner_binding`), the only one that may
     /// read, replace or delete it. Never the self-declared `nfId`. `None` when
-    /// created with no verified identity (`dev`). In memory only.
+    /// created with no verified identity (`dev`).
     pub owner: Option<String>,
 }
 
 /// A producer `EventExposure` subscription the DCCF created on consumers' behalf
 /// (#112, TS 23.288 §5A.2 — the coordination the DCCF exists to perform).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProducerSubscription {
     /// The data specification and target this producer subscription covers. Two
     /// consumers with the same one share the producer subscription, which is the
@@ -52,14 +53,24 @@ pub struct ProducerSubscription {
     pub notify_token: CallbackToken,
     /// Which claim created this entry (#1747 review): a late record or abandon of an
     /// earlier claim of the same scope never acts on it.
+    #[serde(skip)]
     pub claim_seq: u64,
     /// Told `true` once the producer has created it; dropped with the entry when
     /// the create fails (#2899). Consumers that joined in flight wait on it.
+    #[serde(skip)]
     pub created: Arc<watch::Sender<bool>>,
     /// Consumer subscription ids currently relying on it. The producer
     /// subscription is removed when this empties — refcounting, so one
     /// consumer's unsubscribe cannot cut off another's data.
     pub consumers: HashSet<String>,
+}
+
+/// Subscriptions with the producer subscriptions they rely on: what the state file has, and
+/// what a shutdown ends.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Held {
+    pub subscriptions: Vec<DccfSubscription>,
+    pub producers: Vec<ProducerSubscription>,
 }
 
 /// DCCF process-wide context
@@ -195,6 +206,8 @@ pub fn dccf_context_replace_subscription(
         Some(stored) if stored.scope != *seen => Replacement::Changed,
         Some(stored) => {
             *stored = sub;
+            drop(c);
+            crate::state::changed();
             Replacement::Done
         }
     }
@@ -209,7 +222,12 @@ pub fn dccf_context_get_subscription(sub_id: &str) -> Option<DccfSubscription> {
 pub fn dccf_context_remove_subscription(sub_id: &str) -> bool {
     let mut c = ctx().lock().unwrap();
     c.subscription_map.remove(sub_id);
-    c.subscriptions.remove(sub_id)
+    let removed = c.subscriptions.remove(sub_id);
+    drop(c);
+    if removed {
+        crate::state::changed();
+    }
+    removed
 }
 
 /// Remove the subscriptions whose time window is over at `now`, and return them (#2905).
@@ -221,7 +239,78 @@ pub fn dccf_context_take_ended(now: i64) -> Vec<DccfSubscription> {
         c.subscription_map.remove(&sub.id);
         c.subscriptions.remove(&sub.id);
     }
+    drop(c);
+    if !ended.is_empty() {
+        crate::state::changed();
+    }
     ended
+}
+
+/// What is to be kept: the producer subscriptions that were created, and the subscriptions
+/// that one of them serves. Another subscription is still being made, and its consumer has
+/// no answer yet.
+pub fn dccf_context_held() -> Held {
+    let c = ctx().lock().unwrap();
+    let created = |p: &&ProducerSubscription| p.resource_uri.is_some();
+    let producers: Vec<_> = c.producer_subs.values().filter(created).cloned().collect();
+    let served = |s: &&DccfSubscription| {
+        let mut own = producers.iter().filter(|p| p.scope == s.scope);
+        own.any(|p| p.consumers.contains(&s.id))
+    };
+    let subscriptions = c
+        .subscription_map
+        .values()
+        .filter(served)
+        .cloned()
+        .collect();
+    Held {
+        subscriptions,
+        producers,
+    }
+}
+
+/// Take back what [`dccf_context_held`] gave before a restart. Returned are the producer
+/// subscriptions that no subscription uses: an update was cut off.
+pub fn dccf_context_restore(held: Held) -> Held {
+    let mut c = ctx().lock().unwrap();
+    for sub in held.subscriptions {
+        c.subscriptions.insert(sub.id.clone());
+        c.subscription_map.insert(sub.id.clone(), sub);
+    }
+    let mut unused = Vec::new();
+    for mut producer in held.producers {
+        let subs = &c.subscription_map;
+        let scope = &producer.scope;
+        producer
+            .consumers
+            .retain(|id| subs.get(id).is_some_and(|sub| sub.scope == *scope));
+        if producer.consumers.is_empty() {
+            unused.push(producer);
+            continue;
+        }
+        producer.claim_seq = CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
+        producer.created.send_replace(true);
+        c.producer_subs.insert(scope_key(&producer.scope), producer);
+    }
+    log::info!(
+        "[DCCF] restored {} subscription(s) and {} at producers",
+        c.subscriptions.len(),
+        c.producer_subs.len()
+    );
+    Held {
+        subscriptions: Vec::new(),
+        producers: unused,
+    }
+}
+
+/// Remove everything and return it.
+pub fn dccf_context_take_all() -> Held {
+    let mut c = ctx().lock().unwrap();
+    c.subscriptions.clear();
+    Held {
+        subscriptions: c.subscription_map.drain().map(|(_, sub)| sub).collect(),
+        producers: c.producer_subs.drain().map(|(_, sub)| sub).collect(),
+    }
 }
 
 /// Returns true if the subscription exists.
@@ -343,10 +432,13 @@ pub fn dccf_context_claim_producer_sub(
                 existing.scope.events,
                 existing.consumers.len()
             );
-            ProducerClaim::Reused {
+            let reused = ProducerClaim::Reused {
                 producer_id: existing.producer_id.clone(),
                 created: existing.created.subscribe(),
-            }
+            };
+            drop(c);
+            crate::state::changed();
+            reused
         }
         None => {
             let Some(producer_id) = producer_id else {
@@ -393,7 +485,11 @@ pub fn dccf_context_record_producer_sub(
                 entry.scope.events
             );
             entry.resource_uri = Some(resource_uri);
-            entry.created.send_replace(true);
+            // Written before a consumer that waits for it gets its answer.
+            let created = entry.created.clone();
+            drop(c);
+            crate::state::changed();
+            created.send_replace(true);
             true
         }
         _ => false,
@@ -502,9 +598,15 @@ pub fn dccf_context_producer_for_token(token: &str) -> Option<String> {
 pub fn dccf_context_release_producer_subs(consumer_id: &str) -> Vec<ProducerSubscription> {
     let mut c = ctx().lock().unwrap();
     let keys: Vec<String> = c.producer_subs.keys().cloned().collect();
-    keys.iter()
+    let released: Vec<_> = keys
+        .iter()
         .filter_map(|key| c.release(key, consumer_id))
-        .collect()
+        .collect();
+    drop(c);
+    if !released.is_empty() {
+        crate::state::changed();
+    }
+    released
 }
 
 /// Release a consumer's claim of `scope`, unless its subscription has that scope
@@ -521,7 +623,12 @@ pub fn dccf_context_release_unused_claim(
     {
         return None;
     }
-    c.release(&scope_key(scope), consumer_id)
+    let released = c.release(&scope_key(scope), consumer_id);
+    drop(c);
+    if released.is_some() {
+        crate::state::changed();
+    }
+    released
 }
 
 impl DccfContext {

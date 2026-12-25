@@ -2582,6 +2582,7 @@ dependencies = [
  "nextgcore-sbi",
  "p256",
  "proptest",
+ "serde",
  "serde_json",
  "serde_yaml",
  "tokio",
@@ -2619,6 +2620,7 @@ name = "nextgcore-easdfd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "ctrlc",
  "env_logger 0.11.8",
@@ -2629,6 +2631,7 @@ dependencies = [
  "nextgcore-sbi",
  "proptest",
  "rcgen",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -7,10 +7,11 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 /// The collection a subscription is in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Collection {
     /// `NdccfAnalyticsSubscription`, collected from an NWDAF.
     #[default]
@@ -81,7 +82,7 @@ pub enum SubscError {
 }
 
 /// A subscription of either kind.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DataManagementSubsc {
     pub collection: Collection,
     /// `anaSub` or `dataSub`.
@@ -250,7 +251,7 @@ fn asks_for_muting(spec: &Value) -> bool {
 /// The NF a subscription's data is collected from, with the names its event
 /// exposure service uses (#2900). `anaSub` is an NWDAF subscription; `dataSub`
 /// names its source by its one attribute (`DataSubscription`, TS 29.575).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataSource {
     /// `Nnwdaf_EventsSubscription` (TS 29.520).
     Nwdaf,
@@ -470,7 +471,7 @@ fn specification_key(sub: &DataManagementSubsc) -> Result<(DataSource, String), 
 /// non-empty URI, so a consumer that populated the non-standard `notifyUri`
 /// received every other such consumer's collected data — no keying on event or
 /// target at all.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionScope {
     /// Event identifiers this subscription covers. Empty means the scope could
     /// not be determined — see [`Self::matches`] for what that implies.
