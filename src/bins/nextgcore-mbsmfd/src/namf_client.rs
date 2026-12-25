@@ -580,6 +580,18 @@ mod tests {
         }
     }
 
+    impl StandInNgap {
+        /// The only gNB asks for the release of the session (TS 38.413 §8.17.4). The AMF
+        /// then ends the context, and says so with `releasedInd`.
+        fn requires_release(&self, tmgi: &Tmgi) {
+            let (plmn, [a, b, c]) = crate::ngap_session_id_from(tmgi);
+            let tmgi =
+                nextgcore_amfd::ngap_mcast::Tmgi::new(u32::from_be_bytes([0, a, b, c]), plmn);
+            let mcast = nextgcore_amfd::context::amf_mcast();
+            assert!(mcast.broadcast_release_required(&tmgi, 1));
+        }
+    }
+
     fn stand_in_ngap() -> StandInNgap {
         use nextgcore_amfd::mbs_broadcast::{dispatch_notifies, BroadcastProcedure};
         let sent: SentPdus = std::sync::Arc::default();
@@ -598,8 +610,11 @@ mod tests {
                             BroadcastProcedure::Setup => {
                                 mcast.broadcast_setup_outcome(&send.tmgi, *assoc, true, None)
                             }
-                            BroadcastProcedure::Release => {
+                            BroadcastProcedure::Release | BroadcastProcedure::NodeRelease => {
                                 mcast.broadcast_release_outcome(&send.tmgi, *assoc, None)
+                            }
+                            BroadcastProcedure::Modification => {
+                                mcast.broadcast_modification_outcome(&send.tmgi, *assoc, true, None)
                             }
                         });
                     }
@@ -1820,7 +1835,7 @@ mod tests {
             .await;
     }
 
-    /// #1796, AMF -> MB-SMF: when the last gNB holding the session is lost, amfd
+    /// #1796, AMF -> MB-SMF: when the last gNB asks for the release, amfd
     /// releases the context and sends a token-less ContextStatusNotify with
     /// `releasedInd` to the `notifyUri` this MB-SMF minted; the MB-SMF's
     /// OAuth2-required listener admits it on the token and drops its record of
@@ -1863,7 +1878,7 @@ mod tests {
         let context_ref = crate::TEST_OAUTH2_CLIENT
             .scope(
                 oauth2,
-                crate::create_amf_mbs_context(session.id, tmgi, amf, leg()),
+                crate::create_amf_mbs_context(session.id, tmgi.clone(), amf, leg()),
             )
             .await
             .expect("created");
@@ -1880,8 +1895,7 @@ mod tests {
             .expect("answered");
         assert_eq!(forged.status, 401, "a token this MB-SMF never minted");
 
-        ngap.live.lock().unwrap().clear();
-        nextgcore_amfd::context::amf_mcast().broadcast_rescan();
+        ngap.requires_release(&tmgi);
         eventually("the MB-SMF drops the record the AMF released", || {
             ctx.read().unwrap().amf_contexts_of(session.id).is_empty()
         })
@@ -2156,8 +2170,7 @@ mod tests {
             "A's token is B's now"
         );
 
-        ngap.live.lock().unwrap().clear();
-        nextgcore_amfd::context::amf_mcast().broadcast_rescan();
+        ngap.requires_release(&tmgi);
         eventually("B is notified on A's token", || {
             ctx.read().unwrap().amf_contexts_of(b.id).is_empty()
         })
@@ -2462,8 +2475,7 @@ mod tests {
             "A's token is B's"
         );
 
-        ngap.live.lock().unwrap().clear();
-        nextgcore_amfd::context::amf_mcast().broadcast_rescan();
+        ngap.requires_release(&tmgi);
         eventually("B is notified on A's token", || {
             ctx.read().unwrap().amf_contexts_of(b).is_empty()
         })

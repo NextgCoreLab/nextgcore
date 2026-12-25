@@ -24,6 +24,11 @@
 #                      in a gap block and then takes it back (RFC 9260 section 6.2.1): within 90 s
 #                      the gNB sends it again, with the same TSN and the same bytes. Needs a gNB
 #                      whose sctp-proto is nextgcore f82b0bc4 or later.
+#   mbs         #3235  peer.pl is gNB 77 and sets a broadcast MBS session up that is made at the
+#               #3253  AMF for its cell. It goes and comes back: it gets the Setup Request again.
+#               #2838  An N2MessageTransfer reaches it as MULTICAST SESSION ACTIVATION REQUEST. It
+#                      answers, and asks for the release of the broadcast session: it gets the
+#                      Release Request, and the AMF has the session no more (404).
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. At the end no container may have restarted.
@@ -33,7 +38,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="no-setup handshake restart lost-gnb refused-gnb additional take-back"
+CASES="no-setup handshake restart lost-gnb refused-gnb additional take-back mbs"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -216,6 +221,53 @@ case_take-back() {
     return 1
   }
   seen+=" after=$(field take-back again= after)s"
+}
+
+# gNB 77 again, as an NG SETUP REQUEST, and what it says of the MBS session with the TMGI 003235.
+GNB_SETUP=00150025000003001b00080099f9071000004d0066000d00000000010099f907000000080015400140
+SET_UP=2044000e000001012b00070000323599f907
+ACTIVATED=2047000e000001012b40070000323599f907
+RELEASE_REQUIRED=004b0014000002012b00070000323599f907000f40020580
+RELEASED=2043000e000001012b00070000323599f907
+PLMN='"plmnId": {"mcc": "999", "mnc": "70"}'
+SESSION='"mbsSessionId": {"tmgi": {"mbsServiceId": "003235", '"${PLMN}"'}}'
+n2_info() { printf '"n2MbsSmInfo": {"ngapIeType": "%s", "ngapData": {"contentId": "n2"}}' "$1"; }
+# mbs_sbi PATH JSON [HEX]: POSTs JSON, and HEX as its N2 container. The answer, then its status.
+mbs_sbi() {
+  "${K[@]}" exec deploy/amf -c amf -- sh -c 'perl -e '\''
+      $h = "\r\nContent-Type: application/";
+      print "--b${h}json\r\n\r\n$ARGV[0]\r\n--b${h}vnd.3gpp.ngap\r\nContent-Id: n2\r\n\r\n", pack("H*", $ARGV[1]), "\r\n--b--\r\n"
+    '\'' "$2" "$3" | curl -s --http2-prior-knowledge --max-time 5 -w " %{http_code}" \
+      -H "Content-Type: multipart/related; boundary=b" --data-binary @- "http://127.0.0.1:7777/$1"' \
+    mbs-sbi "$1" "$2" "${3:-}" 2>/dev/null
+}
+# ngap NAME: the messages that peer.pl got, each as its type and procedure code.
+ngap() { awk '/^ngap=/ {printf "%s%s", (n++ ? "," : ""), substr($1, 6, 4)}' "${S}/$1.txt"; }
+got() { [[ ",$(ngap "$1")," == *",$2,"* ]]; }
+mbs_gone() { after="$(mbs_sbi "namf-mbs-bc/v1/mbs-contexts/$1/update" '{}')"; [[ "${after}" == *" 404" ]]; }
+case_mbs() {
+  local pid area created ref transfer node after=""
+  peer mbs-first gnb 60 "${GNB_SETUP}" "0044=${SET_UP},end" &
+  pid=$!
+  wait_for 30 got mbs-first 2015
+  # Cell 0 of gNB 77: the gNB of the demo base does not get the session.
+  area='"mbsServiceArea": {"ncgiList": [{"tai": {'"${PLMN}"', "tac": "000001"}, "cellList": [{'"${PLMN}"', "nrCellId": "00004d000"}]}]}'
+  created="$(mbs_sbi namf-mbs-bc/v1/mbs-contexts \
+    "{${SESSION}, ${area}, $(n2_info MBS_SES_REQ), \"notifyUri\": \"http://127.0.0.1:9/mbs\", \"snssai\": {\"sst\": 1}}" \
+    0000010129000700020000091c00 | tee "${S}/mbs-create.json")"
+  wait "${pid}"
+  ref="$(sed -nE 's/.*"mbsContextRef": ?"([^"]*)".*/\1/p' "${S}/mbs-create.json")"
+  peer mbs-again gnb 60 "${GNB_SETUP}" "0044=${SET_UP}" "0047=${ACTIVATED},${RELEASE_REQUIRED}" "0043=${RELEASED},end" &
+  pid=$!
+  wait_for 30 got mbs-again 0044
+  node='{'"${PLMN}"', "gNbId": {"bitLength": 24, "gNBValue": "00004D"}}'
+  transfer="$(mbs_sbi namf-mbs-comm/v1/n2-messages/transfer \
+    "{${SESSION}, $(n2_info MBS_SES_ACT_REQ), \"ranNodeIdList\": [${node}]}" 0000323599f907 | tee "${S}/mbs-transfer.json")"
+  wait "${pid}"
+  [[ -z "${ref}" ]] || wait_for 20 mbs_gone "${ref}"
+  seen="create=${created##* } first=$(ngap mbs-first) again=$(ngap mbs-again)"
+  seen+=" transfer=$(sed -nE 's/.*"result": ?"([^"]*)".*/\1/p' <<<"${transfer}") after=${after##* }"
+  [[ "${seen}" == "create=201 first=2015,0044 again=2015,0044,0047,0043 transfer=N2_INFO_TRANSFER_INITIATED after=404" ]]
 }
 
 "${K[@]}" rollout status deployment/n2-gnb --timeout=180s >/dev/null || die "n2-gnb did not become ready"
