@@ -17,8 +17,9 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::data_network::DataNetwork;
+use crate::dns_buffer::{HeldMessages, DEFAULT_BUFFER_WAIT};
 use crate::dns_report::DEFAULT_REPORT_WAIT;
-use crate::dns_rules::{Handling, RuleSet};
+use crate::dns_rules::{Act, Handling, Refused, RuleSet};
 use crate::metrics;
 
 /// One static FQDN → EAS mapping entry. An `fqdn` starting with `*.`
@@ -284,6 +285,11 @@ pub struct EasdfDnsContext {
     /// #3326: the rules of a `DnsContextCreateData` (TS 29.556). Such a context has no
     /// `supi`, `pdu_session_id` and `handling_rules`.
     pub rules: Option<Arc<RuleSet>>,
+    /// #3330: the messages that wait for the SMF.
+    pub held: Arc<HeldMessages>,
+    /// The one-time rules of the request, for [`EasdfContext::dns_context_replace_body`].
+    /// None in a stored context.
+    pub one_time: Vec<(String, Act)>,
 }
 
 impl EasdfDnsContext {
@@ -299,6 +305,8 @@ impl EasdfDnsContext {
             network: DataNetwork::default(),
             owner: None,
             rules: None,
+            held: HeldMessages::new(None),
+            one_time: Vec::new(),
         }
     }
 
@@ -474,6 +482,7 @@ pub struct EasdfContext {
     taken_over: Mutex<VecDeque<(String, Option<String>)>>,
     /// How long a DNS answer waits for the report to the SMF (#3048).
     report_wait: Duration,
+    buffer_wait: Duration,
     /// The `easdfInfoList` of the NF profile: the DNS listeners (#3054, #3059).
     info_list: Option<serde_json::Value>,
     /// The addresses a UE reaches the DNS listeners at, with their data network (#3326).
@@ -495,6 +504,7 @@ impl EasdfContext {
             ue_ip_index: RwLock::new(HashMap::new()),
             taken_over: Mutex::default(),
             report_wait: DEFAULT_REPORT_WAIT,
+            buffer_wait: DEFAULT_BUFFER_WAIT,
             info_list: None,
             dns_addresses: Vec::new(),
             dns_security: Vec::new(),
@@ -530,6 +540,7 @@ impl EasdfContext {
         self.eas_map.clear();
         self.miss_behavior = DnsMissBehavior::default();
         self.report_wait = DEFAULT_REPORT_WAIT;
+        self.buffer_wait = DEFAULT_BUFFER_WAIT;
         self.initialized.store(false, Ordering::SeqCst);
     }
 
@@ -545,6 +556,15 @@ impl EasdfContext {
 
     pub fn report_wait(&self) -> Duration {
         self.report_wait
+    }
+
+    /// `easdf.dns.buffer_wait_ms`: how long a DNS message waits for the SMF at most.
+    pub fn buffer_wait(&self) -> Duration {
+        self.buffer_wait
+    }
+
+    pub fn set_buffer_wait(&mut self, wait: Duration) {
+        self.buffer_wait = wait;
     }
 
     pub fn set_report_wait(&mut self, wait: Duration) {
@@ -727,6 +747,7 @@ impl EasdfContext {
             let Some(old) = contexts.remove(&id) else {
                 continue; // it had two of the addresses
             };
+            old.held.end();
             self.ue_ip_index_update(&id, &old.ue_addresses, None);
             metrics::CONTEXTS_REMOVED.inc(&["taken_over"]);
             log::warn!(
@@ -882,29 +903,40 @@ impl EasdfContext {
 
     /// Replace an existing DNS context (Neasdf_DNSContext Update). Returns
     /// false when the ID is unknown; the stored ID is preserved.
-    pub fn dns_context_replace(&self, id: &str, ctx: EasdfDnsContext) -> bool {
+    pub fn dns_context_replace(&self, id: &str, ctx: EasdfDnsContext) -> Result<bool, Refused> {
         self.dns_context_replace_body(id, None, ctx)
     }
 
     /// [`Self::dns_context_replace`], but with `body` only when the context still has that
     /// one: a PATCH changes the body it has read.
+    ///
+    /// The DNS messages that wait are told what `ctx` says of them (#3330). Refused, and
+    /// nothing is changed, when a one-time rule is for none of them.
     pub fn dns_context_replace_body(
         &self,
         id: &str,
         body: Option<&str>,
         mut ctx: EasdfDnsContext,
-    ) -> bool {
+    ) -> Result<bool, Refused> {
         let Ok(mut contexts) = self.dns_contexts.write() else {
-            return false;
+            return Ok(false);
         };
         let Some(before) = contexts.get(id) else {
-            return false;
+            return Ok(false);
         };
         if body.is_some_and(|body| body != before.raw) {
-            return false;
+            return Ok(false);
         }
         if let (Some(new), Some(old)) = (&ctx.rules, &before.rules) {
             new.keep_reported(old);
+            let one_time = std::mem::take(&mut ctx.one_time);
+            let told = before.held.update(new.clone(), &one_time);
+            told.map_err(crate::dns_rules::incorrect)?;
+            ctx.held = before.held.clone();
+        } else if !ctx.one_time.is_empty() {
+            return Err(crate::dns_rules::incorrect("no DNS message waits"));
+        } else {
+            before.held.end();
         }
         ctx.id = id.to_string();
         // #1865: a replace never rebinds the context; its creator still owns it.
@@ -915,7 +947,7 @@ impl EasdfContext {
         let old = contexts.get(id).map(|c| c.ue_addresses.clone());
         self.ue_ip_index_update(id, &old.unwrap_or_default(), Some(&ctx));
         contexts.insert(id.to_string(), ctx);
-        true
+        Ok(true)
     }
 
     /// Remove a DNS context by ID.
@@ -924,6 +956,7 @@ impl EasdfContext {
             let mut contexts = self.dns_contexts.write().ok()?;
             contexts.remove(id)?
         };
+        removed.held.end();
         self.ue_ip_index_update(id, &removed.ue_addresses, None);
         Some(removed)
     }
@@ -1152,14 +1185,14 @@ mod tests {
         context.dns_context_insert(original).expect("insert");
 
         let replacement = EasdfDnsContext::new("imsi-b", 9, r#"{"v":2}"#);
-        assert!(context.dns_context_replace(&id, replacement));
+        assert_eq!(context.dns_context_replace(&id, replacement), Ok(true));
         let stored = context.dns_context_find(&id).expect("still there");
         assert_eq!(stored.id, id, "stored ID must be preserved on replace");
         assert_eq!(stored.supi, "imsi-b");
         assert_eq!(stored.pdu_session_id, 9);
 
         assert!(
-            !context.dns_context_replace("absent", dns_ctx("imsi-c")),
+            context.dns_context_replace("absent", dns_ctx("imsi-c")) == Ok(false),
             "replacing an unknown ID must fail"
         );
         assert_eq!(context.dns_context_count(), 1);
@@ -1431,7 +1464,7 @@ mod tests {
 
         // An update that MOVES the UE address must release the old claim.
         let moved = ctx_for_ue(&["10.45.0.9"], "*.edge.example.com", "10.60.0.201");
-        assert!(context.dns_context_replace(&id, moved));
+        assert_eq!(context.dns_context_replace(&id, moved), Ok(true));
         assert_eq!(
             id_for(&context, "10.45.0.2".parse().expect("v4")),
             None,
@@ -1490,7 +1523,10 @@ mod tests {
         assert_eq!(id_for(&context, addr), Some(live_id.clone()));
 
         // An update to an address of another SMF's context removes nothing.
-        assert!(context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.3")));
+        assert_eq!(
+            context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.3")),
+            Ok(true)
+        );
         assert!(context.dns_context_find(&other_id).is_some());
 
         // An update to an address of an own context removes that one.
@@ -1498,7 +1534,10 @@ mod tests {
         let second = owned("smf-a", "10.45.0.4");
         let second_id = second.id.clone();
         context.dns_context_insert(second).expect("insert");
-        assert!(context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.4")));
+        assert_eq!(
+            context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.4")),
+            Ok(true)
+        );
         assert!(context.dns_context_find(&second_id).is_none());
         assert_eq!(context.dns_context_count(), 1);
     }

@@ -52,6 +52,7 @@ use std::time::Duration;
 
 mod context;
 mod data_network;
+mod dns_buffer;
 mod dns_ecs;
 #[cfg(feature = "dns-udp")]
 mod dns_limits;
@@ -194,6 +195,8 @@ struct DnsYaml {
     advertise_addresses: Option<Vec<std::net::IpAddr>>,
     /// How long a DNS answer waits for the report to the SMF (#3048).
     report_wait_ms: Option<u64>,
+    /// How long a DNS message that a rule holds waits for the SMF (#3330).
+    buffer_wait_ms: Option<u64>,
     /// How long an SMF is unknown to the NRF before its DNS contexts are removed (#3049).
     smf_lost_grace_s: Option<u64>,
     /// DNS/UDP listener overrides (#276). Present only with the `dns-udp`
@@ -560,6 +563,12 @@ async fn main() -> Result<()> {
                 .and_then(|d| d.report_wait_ms)
             {
                 context.set_report_wait(Duration::from_millis(ms));
+            }
+            if let Some(ms) = section
+                .and_then(|s| s.dns.as_ref())
+                .and_then(|d| d.buffer_wait_ms)
+            {
+                context.set_buffer_wait(Duration::from_millis(ms));
             }
         };
     }
@@ -954,6 +963,12 @@ async fn handle_dns_context_create(request: &SbiRequest) -> SbiResponse {
     };
     let read = parse_json_body(request).and_then(|data| Ok((read_dns_context(&data)?, data)));
     let (dns_context, data) = match read {
+        Ok((context, _)) if !context.one_time.is_empty() => {
+            return send_bad_request(
+                "a one-time rule is for a DNS message that waits, and a new context has none",
+                Some("OPTIONAL_IE_INCORRECT"),
+            )
+        }
         Ok((context, data)) => (context.with_owner(owner), data),
         Err(response) => return *response,
     };
@@ -1041,8 +1056,10 @@ async fn handle_dns_context_update(ctx_id: &str, request: &SbiRequest) -> SbiRes
         Ok(c) => c.dns_context_replace(ctx_id, replacement),
         Err(_) => return send_internal_error("EASDF context lock poisoned"),
     };
-    if !replaced {
-        return dns_context_not_found(ctx_id);
+    match replaced {
+        Ok(true) => {}
+        Ok(false) => return dns_context_not_found(ctx_id),
+        Err(refused) => return *refused_body(refused.status, &refused.detail, refused.cause),
     }
 
     log::info!("DNS context updated: id={ctx_id}");
@@ -1086,9 +1103,13 @@ async fn handle_dns_context_patch(ctx_id: &str, request: &SbiRequest) -> SbiResp
             Ok(c) => c.dns_context_replace_body(ctx_id, Some(&before.raw), replacement),
             Err(_) => return send_internal_error("EASDF context lock poisoned"),
         };
-        if replaced {
-            log::info!("DNS context modified: id={ctx_id}");
-            return SbiResponse::with_status(204);
+        match replaced {
+            Ok(true) => {
+                log::info!("DNS context modified: id={ctx_id}");
+                return SbiResponse::with_status(204);
+            }
+            Ok(false) => {}
+            Err(refused) => return *refused_body(refused.status, &refused.detail, refused.cause),
         }
     }
 }
@@ -1174,9 +1195,12 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
     };
     // #3326: a query that the caller forwards gets its response there, out of reach of the
     // rules for responses.
-    let subnet = handling.as_ref().and_then(|h| h.client_subnet());
-    if let Some(handling) = handling {
-        handling.report_query().await;
+    let mut subnet = None;
+    if let Some(mut handling) = handling {
+        if handling.on_query().await {
+            outcome = handling.outcome().unwrap_or_else(|| static_outcome(&fqdn));
+        }
+        subnet = handling.client_subnet();
         let addresses = match &outcome {
             ResolveOutcome::Resolved(addresses) => Some(addresses.as_slice()),
             ResolveOutcome::Miss => Some(&[][..]),
@@ -1250,6 +1274,13 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
             Some("FQDN_NOT_FOUND"),
         ),
     }
+}
+
+/// What a query gets that no DNS rule decides on.
+fn static_outcome(fqdn: &str) -> ResolveOutcome {
+    let context = easdf_self();
+    let outcome = context.read().map(|c| c.resolve_fqdn(fqdn));
+    outcome.unwrap_or(ResolveOutcome::Discard)
 }
 
 /// The `action` of a DNS message report.

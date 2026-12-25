@@ -4,22 +4,24 @@
 //! The body of earlier releases, with `supi` and `dnsHandlingRules`, is still accepted;
 //! [`is_standard`] tells the two apart.
 //!
-//! Not served, and refused with 501 rather than stored without effect: BUFFER and the
-//! one-time rules that end it, SEND_ANOTHER_DNS_QUERY, references to baseline DNS patterns,
+//! Not served, and refused with 501 rather than stored without effect:
+//! SEND_ANOTHER_DNS_QUERY, a report by a one-time rule, references to baseline DNS patterns,
 //! and the source address of a DNS server.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::context::{parse_dns_server, EasdfDnsContext, ResolveOutcome};
+use crate::dns_buffer::{End, HeldMessages, Hold, Message};
 use crate::dns_ecs::ClientSubnet;
+use crate::metrics;
 
 /// The most rules of a context, and the most FQDN patterns of all of them.
 const MAX_RULES: usize = 128;
@@ -37,7 +39,7 @@ pub struct Refused {
     pub detail: String,
 }
 
-fn incorrect(detail: impl Into<String>) -> Refused {
+pub fn incorrect(detail: impl Into<String>) -> Refused {
     Refused {
         status: 400,
         cause: Some("OPTIONAL_IE_INCORRECT"),
@@ -323,7 +325,7 @@ impl Template {
 
 /// What becomes of a message, beside the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Act {
+pub enum Act {
     /// Nothing is said: as without a rule.
     Default,
     /// A query to the first of these servers that answers, or to the configured one when
@@ -331,6 +333,109 @@ enum Act {
     Forward(Vec<String>, Option<ClientSubnet>),
     Respond(Vec<String>),
     Discard,
+    /// Hold it until the SMF says more.
+    Buffer,
+}
+
+impl Act {
+    /// Whether it can be applied to a response, too.
+    pub fn is_for_responses(&self) -> bool {
+        match self {
+            Self::Forward(servers, ecs) => servers.is_empty() && ecs.is_none(),
+            Self::Respond(_) => false,
+            Self::Default | Self::Discard | Self::Buffer => true,
+        }
+    }
+}
+
+/// The actions of a rule.
+struct Actions {
+    act: Act,
+    report: bool,
+    once: bool,
+    reset: bool,
+}
+
+impl Actions {
+    fn read(key: &str, list: BTreeMap<String, Action>) -> Result<Self, Refused> {
+        if list.is_empty() {
+            return Err(incorrect(format!("actionList is empty in rule {key}")));
+        }
+        let mut read = Self {
+            act: Act::Default,
+            report: false,
+            once: false,
+            reset: false,
+        };
+        for action in list.into_values() {
+            let next = match action.apply_action.as_str() {
+                "REPORT" => {
+                    read.report = true;
+                    read.once |= action.reporting_once_ind;
+                    read.reset |= action.reset_reporting_once_ind;
+                    continue;
+                }
+                "FORWARD" => {
+                    let (ecs, servers) = match action.fwd_paras {
+                        Some(p) => (p.ecs_option_info, p.dns_server_address_info),
+                        None => (None, None),
+                    };
+                    let ecs = ecs.map(client_subnet).transpose()?;
+                    Act::Forward(forward_servers(servers)?, ecs)
+                }
+                "RESPOND" => {
+                    let paras = action
+                        .resp_paras
+                        .ok_or_else(|| missing("respParas is missing for RESPOND"))?;
+                    let v4 = paras.eas_ipv4_addresses.iter().map(ToString::to_string);
+                    let v6 = paras.eas_ipv6_addresses.iter().map(ToString::to_string);
+                    let addresses: Vec<String> = v4.chain(v6).collect();
+                    if addresses.is_empty() {
+                        return Err(missing("respParas has no EAS address"));
+                    }
+                    Act::Respond(addresses)
+                }
+                "DISCARD" => Act::Discard,
+                "BUFFER" => Act::Buffer,
+                "SEND_ANOTHER_DNS_QUERY" => {
+                    return Err(unsupported("the action SEND_ANOTHER_DNS_QUERY"))
+                }
+                _ => return Err(unsupported("an applyAction of the request")),
+            };
+            if read.act != Act::Default {
+                return Err(incorrect(format!(
+                    "rule {key} has more than one of BUFFER, FORWARD, RESPOND and DISCARD"
+                )));
+            }
+            read.act = next;
+        }
+        Ok(read)
+    }
+}
+
+/// A one-time rule: the `dnsMsgId`, and what to do with that message.
+fn one_time(key: &str, id: String, rule: DnsRule) -> Result<(String, Act), Refused> {
+    if rule.dns_rule_id.is_some()
+        || rule.precedence.is_some()
+        || rule.dns_query_mdt_list.is_some()
+        || rule.dns_rsp_mdt_list.is_some()
+        || rule.base_dns_query_mdt_list.is_some()
+        || rule.base_dns_rsp_mdt_list.is_some()
+    {
+        return Err(incorrect(format!(
+            "the one-time rule {key} has a dnsRuleId, a precedence or a template"
+        )));
+    }
+    let actions = Actions::read(key, rule.action_list)?;
+    if actions.report {
+        return Err(unsupported("the action REPORT in a one-time rule"));
+    }
+    if actions.act == Act::Buffer {
+        return Err(incorrect(format!(
+            "the one-time rule {key} is for a message that waits already"
+        )));
+    }
+    Ok((id, actions.act))
 }
 
 #[derive(Debug)]
@@ -435,9 +540,6 @@ fn forward_servers(info: Option<DnsServerAddressInfo>) -> Result<Vec<String>, Re
 
 impl Rule {
     fn read(key: &str, rule: DnsRule, data: &UeAddresses) -> Result<Self, Refused> {
-        if rule.dns_msg_id.is_some() {
-            return Err(unsupported("a one-time DNS rule (dnsMsgId)"));
-        }
         if rule.base_dns_query_mdt_list.is_some() || rule.base_dns_rsp_mdt_list.is_some() {
             return Err(unsupported("a template of a baseline DNS pattern"));
         }
@@ -470,56 +572,16 @@ impl Rule {
             }
         };
 
-        if rule.action_list.is_empty() {
-            return Err(incorrect(format!("actionList is empty in rule {key}")));
-        }
-        let (mut act, mut report, mut once, mut reset) = (Act::Default, false, false, false);
-        for action in rule.action_list.into_values() {
-            let next = match action.apply_action.as_str() {
-                "REPORT" => {
-                    report = true;
-                    once |= action.reporting_once_ind;
-                    reset |= action.reset_reporting_once_ind;
-                    continue;
-                }
-                "FORWARD" => {
-                    let (ecs, servers) = match action.fwd_paras {
-                        Some(p) => (p.ecs_option_info, p.dns_server_address_info),
-                        None => (None, None),
-                    };
-                    let ecs = ecs.map(client_subnet).transpose()?;
-                    let servers = forward_servers(servers)?;
-                    if for_responses && (ecs.is_some() || !servers.is_empty()) {
-                        return Err(incorrect("a DNS response is forwarded to the UE as it is"));
-                    }
-                    Act::Forward(servers, ecs)
-                }
-                "RESPOND" if !for_responses => {
-                    let paras = action
-                        .resp_paras
-                        .ok_or_else(|| missing("respParas is missing for RESPOND"))?;
-                    let v4 = paras.eas_ipv4_addresses.iter().map(ToString::to_string);
-                    let v6 = paras.eas_ipv6_addresses.iter().map(ToString::to_string);
-                    let addresses: Vec<String> = v4.chain(v6).collect();
-                    if addresses.is_empty() {
-                        return Err(missing("respParas has no EAS address"));
-                    }
-                    Act::Respond(addresses)
-                }
-                "RESPOND" => return Err(incorrect("RESPOND is an action for a DNS query")),
-                "DISCARD" => Act::Discard,
-                "BUFFER" => return Err(unsupported("the action BUFFER")),
-                "SEND_ANOTHER_DNS_QUERY" => {
-                    return Err(unsupported("the action SEND_ANOTHER_DNS_QUERY"))
-                }
-                _ => return Err(unsupported("an applyAction of the request")),
-            };
-            if act != Act::Default {
-                return Err(incorrect(format!(
-                    "rule {key} has more than one of FORWARD, RESPOND and DISCARD"
-                )));
-            }
-            act = next;
+        let Actions {
+            act,
+            report,
+            once,
+            reset,
+        } = Actions::read(key, rule.action_list)?;
+        if for_responses && !act.is_for_responses() {
+            return Err(incorrect(format!(
+                "rule {key} for DNS responses has an action that is for a DNS query"
+            )));
         }
         Ok(Self {
             id,
@@ -613,8 +675,19 @@ pub fn read_context(body: &Value) -> Result<EasdfDnsContext, Refused> {
         )));
     }
     let mut rules = Vec::new();
-    for (key, rule) in data.dns_rules {
-        rules.push(Rule::read(&key, rule, &addresses)?);
+    let mut one_time_rules = Vec::new();
+    // A one-time rule is not stored (§5.2.3.2.4).
+    let mut one_time_keys = BTreeSet::new();
+    for (key, mut rule) in data.dns_rules {
+        if let Some(id) = rule.dns_msg_id.take() {
+            one_time_rules.push(one_time(&key, id, rule)?);
+            one_time_keys.insert(key);
+        } else {
+            rules.push(Rule::read(&key, rule, &addresses)?);
+        }
+    }
+    if rules.is_empty() {
+        return Err(missing("dnsRules has only one-time rules"));
     }
     let ids: BTreeSet<&str> = rules.iter().map(|r| r.id.as_str()).collect();
     if ids.len() != rules.len() {
@@ -635,6 +708,9 @@ pub fn read_context(body: &Value) -> Result<EasdfDnsContext, Refused> {
 
     // A reset is an instruction of this request and not part of the context.
     let mut stored = body.clone();
+    if let Some(rules) = stored.get_mut("dnsRules").and_then(Value::as_object_mut) {
+        rules.retain(|key, _| !one_time_keys.contains(key));
+    }
     for action in stored
         .get_mut("dnsRules")
         .and_then(Value::as_object_mut)
@@ -663,7 +739,10 @@ pub fn read_context(body: &Value) -> Result<EasdfDnsContext, Refused> {
         );
     }
     context.network = network;
-    context.rules = Some(Arc::new(RuleSet { rules }));
+    let rules = Arc::new(RuleSet { rules });
+    context.held = HeldMessages::new(Some(rules.clone()));
+    context.rules = Some(rules);
+    context.one_time = one_time_rules;
     Ok(context)
 }
 
@@ -697,6 +776,12 @@ impl RuleSet {
         })
     }
 
+    /// What becomes of `message`.
+    pub fn act_for(&self, message: &Message) -> Act {
+        let rule = self.first(message.response, &message.name, &message.addresses);
+        rule.map_or(Act::Default, |i| self.rules[i].act.clone())
+    }
+
     /// Keep what `old`, the rules these replace, has reported with `reportingOnceInd`, except
     /// for a rule that asks for one more report.
     pub fn keep_reported(&self, old: &Self) {
@@ -713,35 +798,47 @@ impl RuleSet {
 #[derive(Debug, Clone)]
 pub struct Handling {
     rules: Arc<RuleSet>,
+    held: Arc<HeldMessages>,
     context: String,
     notify_uri: Option<String>,
     /// The name asked for, in lower case and without a dot at its end.
     name: String,
-    matched: Option<usize>,
+    /// What becomes of the query.
+    act: Act,
+    /// How long the query and its response have waited for the SMF.
+    waited: Duration,
 }
 
 impl Handling {
     /// `None` when `context` has not the rules of TS 29.556.
     pub fn of(context: &EasdfDnsContext, name: &str) -> Option<Self> {
         let rules = context.rules.clone()?;
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
-        Some(Self {
-            matched: rules.first(false, &name, &[]),
+        let mut handling = Self {
+            held: context.held.clone(),
             context: context.id.clone(),
             notify_uri: context.notify_uri.clone(),
+            name: name.trim_end_matches('.').to_ascii_lowercase(),
+            act: Act::Default,
+            waited: Duration::ZERO,
             rules,
-            name,
-        })
+        };
+        handling.act = handling.rules.act_for(&handling.message(None));
+        Some(handling)
     }
 
-    fn query_rule(&self) -> Option<&Rule> {
-        self.rules.rules.get(self.matched?)
+    /// The query, or a response with these addresses.
+    fn message(&self, response: Option<Vec<IpAddr>>) -> Message {
+        Message {
+            response: response.is_some(),
+            name: self.name.clone(),
+            addresses: response.unwrap_or_default(),
+        }
     }
 
     /// What the rule says of the query; `None`: resolve it as without a rule.
     pub fn outcome(&self) -> Option<ResolveOutcome> {
-        match &self.query_rule()?.act {
-            Act::Default => None,
+        match &self.act {
+            Act::Default | Act::Buffer => None,
             Act::Forward(servers, _) if servers.is_empty() => None,
             Act::Forward(servers, _) => Some(ResolveOutcome::ForwardToAny(servers.clone())),
             Act::Respond(addresses) => Some(ResolveOutcome::Resolved(addresses.clone())),
@@ -751,47 +848,102 @@ impl Handling {
 
     /// The ECS option for the query when it is forwarded.
     pub fn client_subnet(&self) -> Option<ClientSubnet> {
-        match self.query_rule()?.act {
+        match self.act {
             Act::Forward(_, ecs) => ecs,
             _ => None,
         }
     }
 
-    /// Report the query, if its rule asks for it.
-    pub async fn report_query(&self) {
-        if let Some(rule) = self.query_rule().filter(|r| r.report_now()) {
-            let report = json!({ "dnsQueryReport": { "fqdn": self.name } });
-            self.send(rule, report).await;
-        }
+    /// Report the query, if its rule asks for it, and hold it, if its rule says so. Then
+    /// `outcome` has to be asked again: `true`.
+    pub async fn on_query(&mut self) -> bool {
+        let report = json!({ "dnsQueryReport": { "fqdn": self.name } });
+        let was = self.act.clone();
+        self.act = self.apply(self.message(None), report).await;
+        was == Act::Buffer
     }
 
     /// Apply the rules for responses to a response with `addresses` and maybe an ECS option,
     /// and report it if its rule asks for it. `false`: the UE does not get it.
     ///
     /// An answer that a rule for queries gave with RESPOND is no response from a DNS server.
-    pub async fn on_response(&self, addresses: &[String], ecs: Option<ClientSubnet>) -> bool {
-        if matches!(self.query_rule().map(|r| &r.act), Some(Act::Respond(_))) {
+    pub async fn on_response(&mut self, addresses: &[String], ecs: Option<ClientSubnet>) -> bool {
+        if matches!(self.act, Act::Respond(_)) {
             return true;
         }
         let addresses: Vec<IpAddr> = addresses.iter().filter_map(|a| a.parse().ok()).collect();
-        let rule = self.rules.first(true, &self.name, &addresses);
-        let Some(rule) = rule.and_then(|i| self.rules.rules.get(i)) else {
-            return true;
+        let mut report = json!({ "fqdn": self.name });
+        for (member, v4) in [("easIpv4Addresses", true), ("easIpv6Addresses", false)] {
+            let of_family: Vec<_> = addresses.iter().filter(|a| a.is_ipv4() == v4).collect();
+            if !of_family.is_empty() {
+                report[member] = json!(of_family);
+            }
+        }
+        if let Some(ecs) = ecs {
+            report["ecsOption"] = ecs.report();
+        }
+        let message = self.message(Some(addresses));
+        let act = self.apply(message, json!({ "dnsRspReport": report })).await;
+        act != Act::Discard
+    }
+
+    /// What becomes of `message`, after its report and after the SMF has decided, where the
+    /// rule asks for these.
+    async fn apply(&mut self, message: Message, mut report: Value) -> Act {
+        let rules = self.rules.clone();
+        let rule = rules.first(message.response, &message.name, &message.addresses);
+        let Some(rule) = rule.and_then(|i| rules.rules.get(i)) else {
+            return Act::Default;
         };
-        if rule.report_now() {
-            let mut report = json!({ "fqdn": self.name });
-            for (member, v4) in [("easIpv4Addresses", true), ("easIpv6Addresses", false)] {
-                let of_family: Vec<_> = addresses.iter().filter(|a| a.is_ipv4() == v4).collect();
-                if !of_family.is_empty() {
-                    report[member] = json!(of_family);
+        let report_now = rule.report_now();
+        let hold = (rule.act == Act::Buffer).then(|| self.held.hold(message));
+        if let Some(Hold::Waiting(waiting)) = &hold {
+            report["dnsMsgId"] = json!(waiting.id);
+        }
+        let send = async {
+            if report_now {
+                self.send(rule, report).await;
+            }
+        };
+        let (act, how) = match hold {
+            None => {
+                send.await;
+                return rule.act.clone();
+            }
+            Some(Hold::Waiting(waiting)) => {
+                let easdf = crate::easdf_self();
+                let limit = easdf.read().map(|c| c.buffer_wait()).unwrap_or_default();
+                let limit = limit.saturating_sub(self.waited);
+                let since = Instant::now();
+                let mut wait = std::pin::pin!(waiting.wait(limit));
+                // The SMF can decide before it has answered the report.
+                let end = tokio::select! {
+                    end = &mut wait => end,
+                    () = send => wait.await,
+                };
+                self.waited += since.elapsed();
+                match end {
+                    End::Instructed((act, rules)) => {
+                        self.rules = rules;
+                        (act, "instructed")
+                    }
+                    End::Ended => (Act::Discard, "context_gone"),
+                    End::Late => (Act::Default, "late"),
                 }
             }
-            if let Some(ecs) = ecs {
-                report["ecsOption"] = ecs.report();
+            Some(Hold::Now((act, rules))) => {
+                send.await;
+                self.rules = rules;
+                (act, "instructed")
             }
-            self.send(rule, json!({ "dnsRspReport": report })).await;
-        }
-        rule.act != Act::Discard
+            Some(Hold::Ended) => (Act::Discard, "context_gone"),
+            Some(Hold::Full) => {
+                send.await;
+                (Act::Default, "limit")
+            }
+        };
+        metrics::HELD_MESSAGES.inc(&[how]);
+        act
     }
 
     async fn send(&self, rule: &Rule, mut report: Value) {

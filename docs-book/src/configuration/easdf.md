@@ -19,7 +19,8 @@ edge DNS resolution over two transports:
 - **Rules:** the rule with the lowest `precedence` value whose templates fit is applied. A message that no rule fits is handled as without rules, see [How a query is resolved](#how-a-query-is-resolved).
 - **Templates:** `fqdnPatternList` (`regex`, or a `stringMatchingRule` with every operator), and for responses also `easIpv4AddrRanges` and `easIpv6PrefixRanges`. An answer from the EAS map or a baseline pattern counts as a response.
 - **Actions:** `REPORT` (also `reportingOnceInd` and its reset), `FORWARD`, `RESPOND` and `DISCARD`. The servers of a `FORWARD` are asked one after the other and share 2 s. `REPORT` alone changes nothing for the UE.
-- **Refused with 501:** `BUFFER` and one-time rules (`dnsMsgId`), `SEND_ANOTHER_DNS_QUERY`, references to baseline DNS patterns, and `dnsServerSrcAddrList`.
+- **Held for the SMF:** `BUFFER`, with one-time rules (`dnsMsgId`) to end it. See [below](#dns-messages-that-wait-for-the-smf-3330).
+- **Refused with 501:** `SEND_ANOTHER_DNS_QUERY`, `REPORT` in a one-time rule, references to baseline DNS patterns, and `dnsServerSrcAddrList`.
 - **Client subnet (ECS, RFC 7871):** `ecsOption` of a `FORWARD` goes into the query to the DNS server, and the response report has the one of the response. See [below](#the-client-subnet-of-a-forwarded-query-3329).
 - **Limits:** 128 rules, 1024 FQDN patterns, 32 of them with a `regex`.
 - **Answer to the create:** `easdfIpv4Addr` and `easdfIpv6Addr`, the address of the DNS listener for the session's data network. A listener on a wildcard address has none: set `advertise_addresses`, else the answer has no address and there is a warning. With DNS over TLS also `dnsSecurityInfo`.
@@ -85,6 +86,7 @@ easdf:
 | `easdf.dns.upstream` | *(none)* | Upstream DNS server for a name that no rule, map entry or pattern matched. Reported as `FORWARD` to SBI callers, and **dialled** by the UDP plane. A rule or pattern with its own `forwardTo` goes to that server instead. |
 | `easdf.dns.advertise_addresses[]` | *(none)* | The IP addresses at which the UEs reach a DNS listener that is bound to a wildcard address. For the answer to an SMF and the NRF profile. |
 | `easdf.dns.report_wait_ms` | `300` | How long a DNS answer waits for the report to the SMF. `0`: not at all. |
+| `easdf.dns.buffer_wait_ms` | `2000` | How long a DNS message that a rule holds (`BUFFER`) waits for the SMF. |
 | `easdf.dns.smf_lost_grace_s` | `300` | How long an SMF is unknown to the NRF before its DNS contexts are removed. |
 | `easdf.dns.udp_address` | `127.0.0.1` (loopback, #1308) | Bind address of the listener, UDP and TCP. `dns-udp` only; overrides `--dns-udp-addr`. |
 | `easdf.dns.udp_port` | `53` | Port of the listener, UDP and TCP. `dns-udp` only; overrides `--dns-udp-port`. |
@@ -288,6 +290,18 @@ The EDNS Client Subnet option (RFC 7871) tells a DNS server where the client is.
 - **Over SBI** the caller forwards the query: `ecsOption` is in the answer to `dns-queries`.
 
 A query with two OPT records, or with options that cannot be read, is answered `FORMERR` when it would be forwarded.
+
+## DNS messages that wait for the SMF (#3330)
+
+A rule with the action `BUFFER` holds a query or a response, and with `REPORT` the report has its `dnsMsgId`. The wait ends when the SMF
+
+- adds a **one-time rule** with that `dnsMsgId` and `FORWARD`, `RESPOND` (for a query) or `DISCARD`, in a PATCH or PUT of the context. The rule is not stored. If no message with that id waits, the request is refused with 400 and changes nothing;
+- **changes the rules** so that another action applies to the message;
+- deletes the context: the message is discarded.
+
+Two limits keep an SMF that hangs from stopping the DNS of its subscribers. After `buffer_wait_ms`, counted for a query and its response together, and above 32 waiting messages in one context, a message goes on as without the rule. The UE can then have the address before the user plane is ready. The metric `easdf_dns_held_messages_total` counts how the waits end.
+
+A held query keeps its place in the limits on queries in progress.
 
 ## DNS message reporting
 

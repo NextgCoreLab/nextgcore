@@ -247,7 +247,7 @@ pub async fn answer_query(
     }
 
     let ctx = easdf_self();
-    let ((outcome, report, ctx_id), handling) = {
+    let ((mut outcome, report, ctx_id), mut handling) = {
         match ctx.read() {
             Ok(c) => {
                 let resolved = c.resolve_for_source(source, &config.network, &question.name);
@@ -270,8 +270,12 @@ pub async fn answer_query(
     };
 
     // #3326: the DNS rules of TS 29.556 report a query before it is answered.
-    if let Some(handling) = &handling {
-        handling.report_query().await;
+    // #3330: and may hold it until the SMF decides.
+    if let Some(handling) = &mut handling {
+        if handling.on_query().await {
+            let decided = handling.outcome();
+            outcome = decided.unwrap_or_else(|| crate::static_outcome(&question.name));
+        }
     }
 
     let failure = |rcode| {
@@ -334,7 +338,7 @@ pub async fn answer_query(
     };
 
     // #3326: and the rules for responses decide on what the UE gets.
-    if let Some(handling) = handling.filter(|_| answered) {
+    if let Some(mut handling) = handling.filter(|_| answered) {
         if !handling.on_response(&addresses, received).await {
             return None;
         }
@@ -1265,6 +1269,71 @@ mod tests {
         assert!(left.is_none(), "removed");
 
         gone.stop().await.expect("stop");
+        smf.stop().await.expect("stop");
+        easdf_context_final();
+    }
+
+    /// #3330: the response waits in the EASDF until the SMF, which got its addresses and its
+    /// `dnsMsgId`, has it forwarded (TS 23.548 §6.2.3.2.2).
+    ///
+    /// REVERT-VERIFIED: when BUFFER does not hold the message, the report has no `dnsMsgId`.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_response_waits_for_the_smf_3330() {
+        let _g = lock_globals();
+        let (up_addr, _up) = fake_upstream([203, 0, 113, 9]).await;
+        install_context(DnsMissBehavior::Forward(up_addr.to_string()));
+        let (smf, uri, mut reports) = fake_smf().await;
+        let body = serde_json::json!({
+            "ueIpv4Addr": "10.45.0.2", "dnn": "internet", "sNssai": { "sst": 1 },
+            "notifyUri": uri,
+            "dnsRules": { "r": { "dnsRuleId": "2", "precedence": 2,
+                "dnsRspMdtList": { "m": { "mdtId": "m" } },
+                "actionList": { "a": { "applyAction": "REPORT" }, "b": { "applyAction": "BUFFER" } },
+            } },
+        });
+        let ctx = crate::dns_rules::read_context(&body).expect("read");
+        let id = ctx.id.clone();
+        let inserted = easdf_self()
+            .read()
+            .expect("context")
+            .dns_context_insert(ctx);
+        inserted.expect("insert");
+
+        let from: SocketAddr = ([10, 45, 0, 2], 40007).into();
+        let query = query(14, "app.example.net", qtype::A);
+        let mut asking = tokio::spawn(async move { ask(&query, from).await });
+        let report = tokio::time::timeout(crate::Duration::from_secs(1), reports.recv()).await;
+        let report = &report.expect("in time").expect("a report")["eventreportList"][0];
+        assert_eq!(report["dnsRspReport"]["easIpv4Addresses"][0], "203.0.113.9");
+        let msg = report["dnsMsgId"].as_str().expect("dnsMsgId").to_string();
+        let early = tokio::time::timeout(crate::Duration::from_millis(400), &mut asking).await;
+        assert!(
+            early.is_err(),
+            "the UE has the answer before the SMF decided"
+        );
+
+        let decide = |action: serde_json::Value| {
+            let mut body = body.clone();
+            body["dnsRules"]["t"] =
+                serde_json::json!({ "dnsMsgId": msg, "actionList": { "a": action } });
+            let ctx = crate::dns_rules::read_context(&body).expect("read");
+            let easdf = easdf_self();
+            let c = easdf.read().expect("context");
+            c.dns_context_replace(&id, ctx)
+        };
+        let respond = serde_json::json!({ "applyAction": "RESPOND",
+            "respParas": { "easIpv4Addresses": ["10.60.0.7"] } });
+        assert!(decide(respond).is_err(), "RESPOND is for a query");
+        assert_eq!(
+            decide(serde_json::json!({ "applyAction": "FORWARD" })),
+            Ok(true)
+        );
+        let reply = asking.await.expect("ask").expect("an answer");
+        assert_eq!(
+            parse_message(&reply).expect("parses").answers,
+            v4([203, 0, 113, 9])
+        );
         smf.stop().await.expect("stop");
         easdf_context_final();
     }
