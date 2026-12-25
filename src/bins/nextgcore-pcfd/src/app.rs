@@ -394,6 +394,11 @@ pub async fn run() -> Result<()> {
     let udr_required = crate::udr_required::from_config_root(&demo_config_root(&args.config)?)
         .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
     crate::udr_required::set(udr_required);
+    // #2848.
+    let five_qis = crate::ue_rules::from_config_root(&demo_config_root(&args.config)?)
+        .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
+    log::info!("pcf.policy.ue_requested_5qis = {five_qis:?}: what a UE may ask for");
+    crate::ue_rules::set(five_qis);
     // #2855: `pcf.policy.home_plmns`, which tells how a SUPI splits into its PLMN.
     let home_plmns = crate::home_plmn::from_config_root(&demo_config_root(&args.config)?)
         .map_err(|e| anyhow::anyhow!("configuration file {}: {e}", args.config))?;
@@ -4745,70 +4750,32 @@ pub async fn handle_sm_policy_update_notify(
             // Build updated policy decision based on triggers
             let mut pcc_rules = serde_json::Map::new();
             let mut qos_decs = serde_json::Map::new();
-            let mut chg_decs = serde_json::Map::new();
-            let mut tc_decs = serde_json::Map::new();
+            let chg_decs = serde_json::Map::new();
+            let tc_decs = serde_json::Map::new();
 
-            // If UE requested resource modification, generate new PCC rules
-            if let Some(ue_req) = update_data.get("ueInitResReq") {
-                let req_5qi = ue_req
-                    .get("reqQos")
-                    .and_then(|q| q.get("5qi"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(9);
-                let req_gbr_ul = ue_req
-                    .get("reqQos")
-                    .and_then(|q| q.get("gbrUl"))
-                    .and_then(|v| v.as_str());
-                let req_gbr_dl = ue_req
-                    .get("reqQos")
-                    .and_then(|q| q.get("gbrDl"))
-                    .and_then(|v| v.as_str());
-
-                let rule_id = format!("PccRule-ue-{}", sess.sm_policy_id);
-                let qos_ref = format!("QosDec-ue-{}", sess.sm_policy_id);
-                let chg_ref = format!("ChgDec-ue-{}", sess.sm_policy_id);
-                let tc_ref = format!("TcDec-ue-{}", sess.sm_policy_id);
-
-                chg_decs.insert(
-                    chg_ref.clone(),
-                    serde_json::json!({
-                        "chgId": chg_ref,
-                        "ratingGroup": 1,
-                        "meteringMethod": "VOLUME",
-                        "offline": true,
-                        "online": false,
-                    }),
-                );
-                tc_decs.insert(
-                    tc_ref.clone(),
-                    serde_json::json!({ "tcId": tc_ref, "flowStatus": "ENABLED" }),
-                );
-
-                pcc_rules.insert(
-                    rule_id.clone(),
-                    serde_json::json!({
-                        "pccRuleId": rule_id,
-                        "precedence": 100,
-                        "refQosData": [&qos_ref],
-                        "refChgData": [&chg_ref],
-                        "refTcData": [&tc_ref],
-                    }),
-                );
-
-                let mut qos_dec = serde_json::json!({
-                    // TS 29.512 Table 5.6.2.8-1: mandatory qosId (== map key).
-                    "qosId": qos_ref,
-                    "5qi": req_5qi,
+            // #2848: what the UE asks for (TS 29.512 §4.2.4.17).
+            if let Some(request) = update_data.get("ueInitResReq").filter(|r| !r.is_null()) {
+                let authorized = ctx.read().ok().and_then(|context| {
+                    context.sess_modify(sess.id, |s| crate::ue_rules::authorize(s, request))
                 });
-                if let Some(gbr_ul) = req_gbr_ul {
-                    qos_dec["gbrUl"] = serde_json::json!(gbr_ul);
+                match authorized {
+                    Some(Ok([rule, qos])) => {
+                        log::info!(
+                            "[sm_policy_id={sm_policy_id}] PCC rule {} of the UE",
+                            rule.0
+                        );
+                        pcc_rules.extend([rule]);
+                        qos_decs.extend([qos]);
+                    }
+                    Some(Err(refusal)) => {
+                        log::warn!(
+                            "[sm_policy_id={sm_policy_id}] the QoS the UE asks for is refused: \
+                             {refusal:?}"
+                        );
+                        return refusal.response();
+                    }
+                    None => {}
                 }
-                if let Some(gbr_dl) = req_gbr_dl {
-                    qos_dec["gbrDl"] = serde_json::json!(gbr_dl);
-                }
-                qos_decs.insert(qos_ref, qos_dec);
-
-                log::info!("Generated PCC rule for UE-initiated resource request: 5QI={req_5qi}");
             }
 
             // ---- SE_AMBR_CH: re-authorise the session AMBR (#310) ----
@@ -6817,7 +6784,11 @@ mod tests {
 
     // ----- Handler-level tests (validation, panic regression, routing) -----
 
-    fn make_request(method: &str, uri: &str, body: Option<serde_json::Value>) -> SbiRequest {
+    pub(super) fn make_request(
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> SbiRequest {
         // Every method mapped explicitly: this used to fold PUT and PATCH into
         // POST, so a test asking for one was silently routed as the other (#88).
         let req = match method {
@@ -15294,7 +15265,7 @@ mod tests {
 
     /// #1541: an SM policy create for a seeded subscriber with `suppFeat` and, if
     /// given, `vplmnQos`; answers (status, body, smPolicyId).
-    async fn sm_create_1541(
+    pub(super) async fn sm_create_1541(
         supi: &str,
         supp_feat: &str,
         vplmn_qos: Option<serde_json::Value>,
@@ -15481,17 +15452,12 @@ mod tests {
     /// the rule reports of an Npcf_SMPolicyControl_Update are read as smfd sends
     /// them, and a rule the SMF does not enforce is logged at WARN with why.
     ///
-    /// It also checks two things about the rules this PCF sends:
-    /// - the create answer's rules are recorded as sent, so a report can be checked
-    ///   against them;
-    /// - a UE-requested rule (`ueInitResReq`) that is reported failed is left out of
-    ///   the answer to the same request, along with the decisions only it refers to
-    ///   ([`crate::rule_status`]).
+    /// The create answer's rules are recorded as sent, so a report can be checked
+    /// against them.
     ///
     /// REVERT-VERIFIED: with the handler reading `repPccRuleStatusList` again, the
     /// WARN is not logged; with the create not recording its rules, "the create
-    /// answer's rule is on record as sent" fails; with the update answer not holding
-    /// rules back, the repeated request's answer carries `pccRules`.
+    /// answer's rule is on record as sent" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the process-global PCF context / NRF URI
     async fn an_update_s_rule_reports_are_read_2315() {
@@ -15558,23 +15524,6 @@ mod tests {
             failed(&default).is_some(),
             "the create answer's rule is on record as sent"
         );
-
-        // A UE-requested rule, reported failed, is not answered again to the same
-        // request, nor are the decisions only it refers to.
-        let ue_req = serde_json::json!({
-            "repPolicyCtrlReqTriggers": ["RES_MO_RE"],
-            "ueInitResReq": { "ruleOp": "CREATE_PCC_RULE", "reqQos": { "5qi": 9 } },
-        });
-        let ue_rule = format!("PccRule-ue-{id}");
-        let first = update(ue_req.clone()).await;
-        assert!(
-            first["pccRules"].get(&ue_rule).is_some(),
-            "control: {first}"
-        );
-        update(reported(&ue_rule)).await;
-        let again = update(ue_req).await;
-        assert!(again.get("pccRules").is_none(), "{again}");
-        assert!(again.get("qosDecs").is_none(), "{again}");
     }
 
     /// #2315 (rule status): the session's default PCC rule, whether the latest
@@ -18837,3 +18786,7 @@ mod qos_mon_app_tests;
 #[cfg(test)]
 #[path = "af_session_tests.rs"]
 mod af_session_tests;
+
+#[cfg(test)]
+#[path = "ue_rules_tests.rs"]
+mod ue_rules_tests;

@@ -3062,6 +3062,7 @@ dependencies = [
  "nextgcore-core",
  "nextgcore-dbi",
  "nextgcore-demo",
+ "nextgcore-ipfw",
  "nextgcore-metrics",
  "nextgcore-nas",
  "nextgcore-sbi",
