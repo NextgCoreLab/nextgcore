@@ -99,9 +99,15 @@ struct Args {
     #[arg(long, default_value = "")]
     pfcp_allowed_peers: String,
 
-    /// GTP-U address
+    /// GTP-U address the N3/N9 socket is bound to, and the one the F-TEIDs this UPF
+    /// chooses carry. With 0.0.0.0, `--gtpu-advertise-addr` is needed too.
     #[arg(long, default_value = "127.0.0.4")]
     gtpu_addr: String,
+
+    /// IPv4 address the GTP-U peers (gNBs, other UPFs) send to, when it is not
+    /// `--gtpu-addr`: the UPF binds 0.0.0.0, or is behind an address translation.
+    #[arg(long)]
+    gtpu_advertise_addr: Option<Ipv4Addr>,
 
     /// GTP-U port
     #[arg(long, default_value = "2152")]
@@ -152,6 +158,12 @@ struct Args {
     /// `UPF_GTPU_PATH_QOS_MONITORING=true` is read when the flag is not given.
     #[arg(long, default_value = "false")]
     gtpu_path_qos_monitoring: bool,
+
+    /// Seconds after the start in which a G-PDU on an unknown TEID is dropped without a
+    /// GTP-U Error Indication (TS 23.527 §4.3.2, #2746), so that an SMF can restore its
+    /// PFCP sessions before the 5G-AN releases theirs. 0 sends them from the start.
+    #[arg(long, default_value = "60")]
+    error_indication_holdoff_secs: u64,
 
     /// Interval between GTP-U path QoS probes, in milliseconds (with
     /// `--gtpu-path-qos-monitoring`).
@@ -229,6 +241,45 @@ fn allowed_peers_setting(
         flag.to_string()
     };
     nextgcore_pfcp::peer_policy::PeerAllowlist::parse(&list)
+}
+
+/// The IPv4 address of the F-TEIDs this UPF chooses, of its Error Indications and of
+/// its N3 interface in the NRF (#2742, TS 29.244 §5.5.3): `--gtpu-advertise-addr`,
+/// else the address the GTP-U socket is bound to. An error when neither is one a
+/// peer can send to, so the UPF refuses to start rather than lose all uplink.
+///
+/// Without a data plane no GTP-U socket exists and no uplink is lost: an unspecified
+/// `--gtpu-addr` then falls back to the N4 address.
+fn n3_ipv4_setting(
+    advertise: Option<Ipv4Addr>,
+    gtpu: std::net::IpAddr,
+    pfcp: std::net::IpAddr,
+    data_plane: bool,
+) -> Result<Ipv4Addr, String> {
+    use std::net::IpAddr;
+    if let Some(a) = advertise {
+        if a.is_unspecified() || a.is_multicast() || a.is_broadcast() {
+            return Err(format!(
+                "--gtpu-advertise-addr {a} is not an address a GTP-U peer can send to"
+            ));
+        }
+        return Ok(a);
+    }
+    match gtpu {
+        IpAddr::V4(a) if !a.is_unspecified() => Ok(a),
+        _ if !data_plane => Ok(match pfcp {
+            IpAddr::V4(a) => a,
+            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+        }),
+        IpAddr::V4(a) => Err(format!(
+            "--gtpu-addr {a} binds every interface, and is no address a GTP-U peer can send \
+             to: give the N3 address with --gtpu-advertise-addr, or bind it with --gtpu-addr"
+        )),
+        IpAddr::V6(a) => Err(format!(
+            "--gtpu-addr {a} is an IPv6 address: give the IPv4 one there, and this one with \
+             --gtpu-addr6"
+        )),
+    }
 }
 
 /// `--max-sessions` when it is not given and `UPF_MAX_SESSIONS` is unset or empty.
@@ -420,6 +471,21 @@ async fn main() -> Result<()> {
     process::init(max_sessions);
     log::info!("UPF context initialized (max_sessions={max_sessions}, from {max_sessions_from})");
 
+    // Parse PFCP and GTP-U addresses
+    let pfcp_addr: SocketAddr = format!("{}:{}", args.pfcp_addr, args.pfcp_port)
+        .parse()
+        .context("Invalid PFCP address")?;
+    let gtpu_addr: SocketAddr = format!("{}:{}", args.gtpu_addr, args.gtpu_port)
+        .parse()
+        .context("Invalid GTP-U address")?;
+    let n3_ipv4 = n3_ipv4_setting(
+        args.gtpu_advertise_addr,
+        gtpu_addr.ip(),
+        pfcp_addr.ip(),
+        !args.no_dataplane,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+
     // G2-2: opt-in NRF registration + heartbeat `/load` PATCH
     // (TS 29.510 §5.2.2.3.2). This is OFF by default: when `--nrf-uri` is
     // empty the UPF never touches the SBI/NRF plane, so the default
@@ -435,7 +501,7 @@ async fn main() -> Result<()> {
         sbi_ctx.set_nrf_uri(&args.nrf_uri).await;
         // #1482: a failed attempt is retried in the background (never blocking
         // the data plane), and the heartbeat starts after the one that succeeds.
-        let (pfcp, gtpu) = (args.pfcp_addr.clone(), args.gtpu_addr.clone());
+        let (pfcp, gtpu) = (args.pfcp_addr.clone(), n3_ipv4.to_string());
         nextgcore_sbi::heartbeat::register_or_retry(
             "UPF",
             Default::default(),
@@ -474,14 +540,6 @@ async fn main() -> Result<()> {
 
     // Initialize PFCP path context
     let mut pfcp_ctx = PfcpPathContext::new();
-
-    // Parse PFCP and GTP-U addresses
-    let pfcp_addr: SocketAddr = format!("{}:{}", args.pfcp_addr, args.pfcp_port)
-        .parse()
-        .context("Invalid PFCP address")?;
-    let gtpu_addr: SocketAddr = format!("{}:{}", args.gtpu_addr, args.gtpu_port)
-        .parse()
-        .context("Invalid GTP-U address")?;
     let tun_ip: Ipv4Addr = args.tun_ip.parse().context("Invalid TUN IP address")?;
 
     // Initialize legacy PFCP path context (for compatibility)
@@ -496,6 +554,8 @@ async fn main() -> Result<()> {
     // Initialize data plane (optional based on --no-dataplane flag)
     let mut data_plane = DataPlane::new(shutdown.clone());
     let data_plane_enabled = !args.no_dataplane;
+    data_plane.error_indication_holdoff =
+        std::time::Duration::from_secs(args.error_indication_holdoff_secs);
     // #1455: both refuse to start on a bad value rather than run with less than asked.
     data_plane.nat_exclude =
         nat_exclude::setting(&args.nat_exclude, std::env::var("UPF_NAT_EXCLUDE").ok())
@@ -525,6 +585,9 @@ async fn main() -> Result<()> {
         log::warn!("UPF running in control plane only mode - no user traffic forwarding");
     }
 
+    *data_plane.local_gtpu_addr.write().unwrap() = n3_ipv4;
+    log::info!("N3 address of the F-TEIDs this UPF chooses: {n3_ipv4}");
+
     // Transition to operational state
     let entry_event = UpfEvent::entry();
     upf_sm.dispatch(&entry_event);
@@ -538,9 +601,6 @@ async fn main() -> Result<()> {
     let pfcp_server = PfcpServer::new(pfcp_addr, shutdown.clone(), pfcp_session_tx)
         .await
         .context("Failed to create PFCP server")?;
-    // #985: a local F-TEID may carry the IPv6 N3 address only once the IPv6 GTP-U
-    // socket is bound, so uplink from an IPv6 gNB has somewhere to arrive.
-    pfcp_server.set_n3_ipv6(*data_plane.local_gtpu_addr6.read().unwrap());
     let allowed_peers = allowed_peers_setting(
         &args.pfcp_allowed_peers,
         std::env::var("UPF_PFCP_ALLOWED_PEERS").ok(),
@@ -958,6 +1018,39 @@ mod tests {
         assert_eq!(args.gtpu_port, 2153);
         assert_eq!(args.tun_ifname, "mytun");
         assert_eq!(args.max_sessions, Some(2048));
+    }
+
+    /// #2742: the N3 address is the GTP-U socket's, never the N4 one while there is a
+    /// data plane, and a UPF bound to every interface does not start without one.
+    #[test]
+    fn the_n3_address_is_the_gtpu_one_2742() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        let v4 = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let (n4, n3) = (ip("192.0.2.1"), ip("198.51.100.1"));
+        assert_eq!(n3_ipv4_setting(None, n3, n4, true), Ok(v4("198.51.100.1")));
+        assert_eq!(
+            n3_ipv4_setting(Some(v4("203.0.113.9")), ip("0.0.0.0"), n4, true),
+            Ok(v4("203.0.113.9"))
+        );
+        let refused = n3_ipv4_setting(None, ip("0.0.0.0"), n4, true).unwrap_err();
+        assert!(refused.contains("--gtpu-advertise-addr"), "{refused}");
+        let refused = n3_ipv4_setting(None, ip("2001:db8::1"), n4, true).unwrap_err();
+        assert!(refused.contains("--gtpu-addr6"), "{refused}");
+        for bad in ["0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+            assert!(
+                n3_ipv4_setting(Some(v4(bad)), n3, n4, true).is_err(),
+                "{bad}"
+            );
+        }
+        // Control plane only (`--no-dataplane`): no socket, so nothing is lost.
+        assert_eq!(
+            n3_ipv4_setting(None, ip("0.0.0.0"), ip("0.0.0.0"), false),
+            Ok(Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(
+            n3_ipv4_setting(None, ip("0.0.0.0"), n4, false),
+            Ok(v4("192.0.2.1"))
+        );
     }
 
     /// nextgsim#476: the ceiling comes from `--max-sessions`, else `UPF_MAX_SESSIONS`,

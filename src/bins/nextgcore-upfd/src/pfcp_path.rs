@@ -606,15 +606,16 @@ pub enum PfcpSessionEvent {
         /// Updated PDR rules: each the changes to merge into the stored PDR
         /// (#1673, TS 29.244 §5.6.3).
         updated_pdrs: Vec<crate::n4_build::ParsedUpdatePdr>,
-        /// Updated FAR rules
-        updated_fars: Vec<ParsedCreateFar>,
+        /// Updated FAR rules: each the changes to merge into the stored FAR
+        /// (#2743, TS 29.244 §5.6.3).
+        updated_fars: Vec<crate::n4_build::ParsedUpdateFar>,
         /// Updated QERs
         updated_qers: Vec<crate::n4_build::ParsedUpdateQer>,
         /// Updated URRs. Re-threshold in place: the volume already measured against
         /// the rule must survive (see `DataPlaneUrr::set_reporting`).
         updated_urrs: Vec<ParsedCreateUrr>,
-        /// Created/updated BARs
-        updated_bars: Vec<ParsedCreateBar>,
+        /// Created/updated BARs, each the changes to merge (#2743)
+        updated_bars: Vec<crate::n4_build::ParsedUpdateBar>,
         /// SMF requested End Marker packets on the old DL tunnel (SNDEM)
         send_end_marker: bool,
         /// SMF requested buffered packets to be dropped (DROBU)
@@ -912,10 +913,11 @@ impl TeidPool {
     /// configured tunnels.
     const FIRST: u32 = 0x10000;
 
-    fn new() -> Self {
+    /// A pool that hands out `first` first, or [`Self::FIRST`] when it is lower.
+    fn starting_at(first: u32) -> Self {
         Self {
             inner: std::sync::Mutex::new(TeidPoolInner {
-                next: Self::FIRST,
+                next: first.max(Self::FIRST),
                 in_use: std::collections::HashSet::new(),
             }),
         }
@@ -978,6 +980,17 @@ impl TeidPool {
             .in_use
             .len()
     }
+}
+
+/// #2747: the TEID and the UP SEID this run hands out first, at random. TS 23.527
+/// §4.3.2: "the UPF shall ensure that previously used F-TEID values [...] are not
+/// immediately reused after a UPF restart". Both used to start at a constant, so after
+/// a restart the uplink of a UE whose gNB still held the old tunnel went into a new
+/// session. The SEIDs stay below 2^49.
+fn first_ids() -> (u32, u64) {
+    let random = uuid::Uuid::new_v4().as_u128();
+    let seid = (random as u64) & 0xFFFF_FFFF_FFFF;
+    ((random >> 96) as u32, seid.max(1))
 }
 
 /// Async PFCP server for handling SMF requests
@@ -1077,6 +1090,8 @@ pub struct PfcpServer {
     /// The CP-function hosts an Association Setup is accepted from (security, #968).
     /// Fail closed: empty refuses every Setup.
     allowed_peers: std::sync::RwLock<PeerAllowlist>,
+    /// #2742: the N3 IPv4 address of a chosen local F-TEID ([`Self::set_n3_ipv4`]).
+    n3_ipv4: std::sync::RwLock<Option<Ipv4Addr>>,
     /// The IPv6 N3 GTP-U address, set once the IPv6 GTP-U socket is bound (#985).
     n3_ipv6: std::sync::RwLock<Option<Ipv6Addr>>,
     /// #1851: recent responses, so a retransmitted request is answered with the
@@ -1497,6 +1512,13 @@ pub(crate) fn own_tunnel_fars_established(
         .collect()
 }
 
+/// Whether `far` forwards toward the Core (N6 or N9).
+fn far_toward_core(far: &ParsedCreateFar) -> bool {
+    far.forwarding_parameters
+        .as_ref()
+        .is_some_and(|fp| fp.destination_interface == crate::data_plane::SRC_INTF_CORE)
+}
+
 /// The rule ids a session holds, by kind (TS 29.244 §7.5.4, #306).
 #[derive(Debug, Clone, Default)]
 pub struct SessionRuleIds {
@@ -1510,6 +1532,10 @@ pub struct SessionRuleIds {
     /// bearer's S5/S8-U tunnel (Core PDR, TS 23.401 §5.4.1). An Update FAR on one of
     /// these moves that FAR only, never the session's tunnel.
     pub own_tunnel_far_ids: std::collections::HashSet<u32>,
+    /// The FARs whose Destination Interface is Core, an I-UPF's N9 tunnel among
+    /// them. An Update FAR that carries no Destination Interface keeps it (#2743),
+    /// so this tells whether its Outer Header Creation moves the downlink tunnel.
+    pub core_far_ids: std::collections::HashSet<u32>,
     /// #1389 part 3: the SRRs the session holds (only with QFQM enabled).
     pub srr_ids: std::collections::HashSet<u8>,
     /// #1682: the local F-TEID (TEID) each PDR of the session detects on, from
@@ -1610,14 +1636,15 @@ impl PfcpServer {
 
         // #995: NTP-era seconds (TS 29.244 §8.2.65), not Unix seconds.
         let recovery_time_stamp = nextgcore_pfcp::recovery_time::now();
+        let (first_teid, first_seid) = first_ids();
 
         Ok(Self {
             socket: Arc::new(socket),
             _local_addr: local_addr,
             local_node_id,
             recovery_time_stamp,
-            next_seid: AtomicU64::new(1),
-            teids: TeidPool::new(),
+            next_seid: AtomicU64::new(first_seid),
+            teids: TeidPool::starting_at(first_teid),
             next_seq: AtomicU32::new(1),
             shutdown,
             session_tx,
@@ -1647,9 +1674,19 @@ impl PfcpServer {
             resolver: std::sync::RwLock::new(|list: &PeerAllowlist| {
                 list.resolve_hosts();
             }),
+            n3_ipv4: std::sync::RwLock::new(None),
             n3_ipv6: std::sync::RwLock::new(None),
             replies: std::sync::Mutex::new(crate::pfcp_dup::ResponseCache::default()),
         })
+    }
+
+    /// The IPv4 address the UPF's GTP-U peers send to (#2742), which a local F-TEID
+    /// carries. `runtime::start` takes it from the data plane. Not the N4 address
+    /// of the Node ID: N3 and N4 may be on different networks.
+    pub fn set_n3_ipv4(&self, addr: Option<Ipv4Addr>) {
+        if let Ok(mut a) = self.n3_ipv4.write() {
+            *a = addr;
+        }
     }
 
     /// The UPF's IPv6 N3 GTP-U address, once its IPv6 GTP-U socket is bound
@@ -1663,25 +1700,23 @@ impl PfcpServer {
     /// The addresses of a local F-TEID the UP function assigns (TS 29.244 §8.2.3,
     /// #985). With CH set, "the UP function shall assign an F-TEID with an IPv4 or an
     /// IPv6 address if the V4 or V6 bit is set respectively", and both may be set.
-    /// The IPv4 address is the Node ID's, as before. An IPv6 address is given only
+    /// Both are addresses of the GTP-U sockets (#2742, §5.5.3: the F-TEID is assigned
+    /// for the interface of the PDR's Source Interface). An IPv6 address is given only
     /// when the UPF has an IPv6 GTP-U socket. No flag at all (this tree's SMF asks
     /// with a zero TEID and no address) means IPv4.
     ///
-    /// `None` when IPv6 alone is asked for and the UPF has no IPv6 N3 address: the
+    /// `None` when the UPF has no address of a family that was asked for: the
     /// request cannot be met, so the caller refuses the rule rather than answering
-    /// with an IPv4 F-TEID the CP function did not ask for (#985 review). With V4 and
-    /// V6 both set, IPv4 alone meets it.
+    /// with an F-TEID the CP function did not ask for (#985 review). With V4 and
+    /// V6 both set, one of them meets it.
     fn local_f_teid_addrs(
         &self,
         req: &crate::n4_build::ParsedFTeid,
     ) -> Option<(Option<Ipv4Addr>, Option<Ipv6Addr>)> {
-        let node_v4 = match &self.local_node_id {
-            NodeId::Ipv4(addr) => Some(*addr),
-            _ => None,
-        };
+        let n3_v4 = self.n3_ipv4.read().ok().and_then(|a| *a);
         let n3_v6 = self.n3_ipv6.read().ok().and_then(|a| *a);
         let ipv6 = if req.v6 { n3_v6 } else { None };
-        let ipv4 = if req.v4 || !req.v6 { node_v4 } else { None };
+        let ipv4 = if req.v4 || !req.v6 { n3_v4 } else { None };
         if req.v6 && !req.v4 && ipv6.is_none() {
             log::warn!(
                 "F-TEID with IPv6 only requested, but the UPF has no IPv6 GTP-U socket \
@@ -1689,7 +1724,18 @@ impl PfcpServer {
             );
             return None;
         }
+        if ipv4.is_none() && ipv6.is_none() {
+            log::warn!("F-TEID requested, but the UPF has no GTP-U address: the PDR is refused");
+            return None;
+        }
         Some((ipv4, ipv6))
+    }
+
+    /// Tests: the UP SEID of the next session. One run does not repeat the SEIDs of the
+    /// last (#2747), so a test of a CP function facing a UPF that does sets it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_next_seid_for_test(&self, seid: u64) {
+        self.next_seid.store(seid, Ordering::SeqCst);
     }
 
     /// Allocate a new SEID
@@ -3307,6 +3353,11 @@ impl PfcpServer {
                     &parsed_fars,
                     (dl_teid, gnb_addr),
                 ),
+                core_far_ids: parsed_fars
+                    .iter()
+                    .filter(|f| far_toward_core(f))
+                    .map(|f| f.far_id)
+                    .collect(),
                 srr_ids: parsed_srrs.iter().map(|r| r.srr_id).collect(),
                 pdr_teids,
                 held_teids: chosen_teids.into_iter().collect(),
@@ -3683,7 +3734,8 @@ impl PfcpServer {
             &ies,
             pfcp_ie::UPDATE_FAR,
             RuleIdPresence::Conditional,
-            parse_create_far,
+            // #2743: only the changes it carries (TS 29.244 §5.6.3).
+            crate::n4_build::parse_update_far,
             &mut failure,
         );
         let created_qers = parse_rule_list(
@@ -3788,28 +3840,37 @@ impl PfcpServer {
         let own_tunnel_fars = own_tunnel_fars_created(&created_pdrs, &updated_pdrs, &created_fars);
         // #1450: and never a FAR toward the Core: that is an I-UPF's N9 tunnel to the
         // PSA, not a downlink.
-        let tunnel_of = |far: &crate::n4_build::ParsedCreateFar| {
-            far.forwarding_parameters
-                .as_ref()
-                .filter(|fp| fp.destination_interface != crate::data_plane::SRC_INTF_CORE)
-                .and_then(|fp| fp.outer_header_creation.as_ref())
-                .map(|ohc| (far.far_id, ohc.teid, ohc.ipv4))
-        };
+        // An Update FAR may leave the interface out (#2743): `core_far_ids` has it.
         let created_tunnels: Vec<(u32, u32, Option<Ipv4Addr>)> = created_fars
             .iter()
-            .filter(|f| !own_tunnel_fars.contains(&f.far_id))
-            .filter_map(tunnel_of)
+            .filter(|f| !own_tunnel_fars.contains(&f.far_id) && !far_toward_core(f))
+            .filter_map(|f| {
+                let ohc = f
+                    .forwarding_parameters
+                    .as_ref()?
+                    .outer_header_creation
+                    .as_ref()?;
+                Some((f.far_id, ohc.teid, ohc.ipv4))
+            })
             .collect();
-        let updated_tunnels: Vec<(u32, u32, Option<Ipv4Addr>)> =
-            mod_fars.iter().filter_map(tunnel_of).collect();
+        let updated_tunnels: Vec<(u32, u32, Option<Ipv4Addr>)> = mod_fars
+            .iter()
+            .filter_map(|f| {
+                let ohc = f.outer_header_creation.as_ref()?.as_ref()?;
+                Some((f.far_id, ohc.teid, ohc.ipv4))
+            })
+            .collect();
 
         // Parse Create/Update BARs
         let mut mod_bars = Vec::new();
-        for bar_ie in ParsedIe::find_all_ies(&ies, pfcp_ie::CREATE_BAR)
+        let created = ParsedIe::find_all_ies(&ies, pfcp_ie::CREATE_BAR)
             .into_iter()
-            .chain(ParsedIe::find_all_ies(&ies, pfcp_ie::UPDATE_BAR))
-        {
-            match parse_create_bar(&bar_ie.value) {
+            .map(|ie| parse_create_bar(&ie.value).map(crate::n4_build::ParsedUpdateBar::from));
+        let updated = ParsedIe::find_all_ies(&ies, pfcp_ie::UPDATE_BAR)
+            .into_iter()
+            .map(|ie| crate::n4_build::parse_update_bar(&ie.value));
+        for bar in created.chain(updated) {
+            match bar {
                 Ok(bar) => mod_bars.push(bar),
                 Err(e) => log::warn!("Failed to parse BAR: {e}"),
             }
@@ -4186,10 +4247,28 @@ impl PfcpServer {
                                 session.rules.own_tunnel_far_ids.remove(&f.far_id);
                             }
                         }
+                        // Which FARs forward toward the Core, in `held_after`'s order.
+                        let core = &mut session.rules.core_far_ids;
+                        core.retain(|id| !removed_far_ids.contains(id));
+                        for (id, toward_core) in created_fars
+                            .iter()
+                            .map(|f| (f.far_id, far_toward_core(f)))
+                            .chain(mod_fars.iter().filter_map(|f| {
+                                let to = f.destination_interface?;
+                                Some((f.far_id, to == crate::data_plane::SRC_INTF_CORE))
+                            }))
+                        {
+                            if toward_core {
+                                core.insert(id);
+                            } else {
+                                core.remove(&id);
+                            }
+                        }
                         for &(far_id, teid, ipv4) in created_tunnels.iter().chain(
-                            updated_tunnels
-                                .iter()
-                                .filter(|(id, ..)| !session.rules.own_tunnel_far_ids.contains(id)),
+                            updated_tunnels.iter().filter(|(id, ..)| {
+                                !session.rules.own_tunnel_far_ids.contains(id)
+                                    && !session.rules.core_far_ids.contains(id)
+                            }),
                         ) {
                             updated_dl_teid = Some(teid);
                             updated_gnb_addr = ipv4;
@@ -6203,6 +6282,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        server.set_n3_ipv4(Some(Ipv4Addr::LOCALHOST));
         // The test SMF's host and its Node ID address (fail closed, #968).
         server.set_allowed_peers(PeerAllowlist::parse("127.0.0.1, 127.0.0.9").unwrap());
         let server_addr = server.socket.local_addr().unwrap();
@@ -8746,7 +8826,7 @@ mod tests {
         let (server, smf, addr, _rx) = spawn_test_server().await;
         let assoc = build_association_setup_request_payload(Some(1));
         let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
-        let next = TeidPool::FIRST;
+        let next = server.teids.inner.lock().unwrap().next;
         let resp = exchange(
             &smf,
             addr,
@@ -8869,11 +8949,38 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
     }
 
+    /// #2747 (TS 23.527 §4.3.2): a UPF started again does not choose the TEIDs and UP
+    /// SEIDs of its last run again.
+    ///
+    /// REVERT-VERIFIED: with the constant start both servers choose the same ones.
+    #[tokio::test]
+    async fn a_restarted_upf_does_not_reuse_teids_and_seids_2747() {
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let (_server, smf, addr, _rx) = spawn_test_server().await;
+            let assoc = build_association_setup_request_payload(Some(1));
+            let _ = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+            let body = establishment_1834(0xA, &[None]);
+            let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &body)).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            let teid = created_teid_1834(&resp, 1).expect("a chosen F-TEID");
+            assert!(teid >= TeidPool::FIRST);
+            let (_, body) = ParsedPfcpHeader::parse(&resp).unwrap();
+            let ies = ParsedIe::parse_all(body);
+            let f_seid = ParsedIe::find_ie(&ies, pfcp_ie::F_SEID).unwrap();
+            let seid = u64::from_be_bytes(f_seid.value[1..9].try_into().unwrap());
+            assert_ne!(seid, 0);
+            runs.push((teid, seid));
+        }
+        assert_ne!(runs[0].0, runs[1].0, "the chosen TEIDs");
+        assert_ne!(runs[0].1, runs[1].1, "the UP SEIDs");
+    }
+
     /// **#1815.** The pool skips a TEID still held when its cursor wraps, and
     /// wraps to its first TEID, never to 0.
     #[test]
     fn the_teid_pool_wraps_past_held_teids_1815() {
-        let pool = TeidPool::new();
+        let pool = TeidPool::starting_at(0);
         let first = pool.alloc().unwrap();
         assert_eq!(first, TeidPool::FIRST);
         pool.inner.lock().unwrap().next = u32::MAX;
@@ -8946,6 +9053,51 @@ mod tests {
         }
     }
 
+    /// #2742 (TS 29.244 §5.5.3): a chosen F-TEID carries the GTP-U address, at an
+    /// establishment and in a modification, while the Node ID and the UP F-SEID keep
+    /// the N4 address. Without a GTP-U address the PDR is refused.
+    #[tokio::test]
+    async fn a_chosen_f_teid_carries_the_n3_address_not_the_n4_one_2742() {
+        let (server, smf, addr, _rx) = spawn_test_server().await;
+        let n3 = Ipv4Addr::new(198, 51, 100, 7);
+        server.set_n3_ipv4(Some(n3));
+        let assoc = build_association_setup_request_payload(Some(1));
+        let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &assoc)).await;
+        let (_, body) = ParsedPfcpHeader::parse(&resp).unwrap();
+        assert_eq!(
+            ParsedIe::find_ie(&ParsedIe::parse_all(body), pfcp_ie::NODE_ID)
+                .unwrap()
+                .value,
+            [0, 127, 0, 0, 1],
+            "the Node ID is the N4 address"
+        );
+        let est = establishment_choosing(&[0x05]);
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 2, &est)).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        assert_eq!(created_f_teid(&resp, 1).ipv4, Some(n3), "establishment");
+        let (_, body) = ParsedPfcpHeader::parse(&resp).unwrap();
+        let f_seid = ParsedIe::find_ie(&ParsedIe::parse_all(body), pfcp_ie::F_SEID)
+            .unwrap()
+            .value
+            .clone();
+        assert_eq!(
+            f_seid[9..],
+            [127, 0, 0, 1],
+            "the UP F-SEID is the N4 address"
+        );
+        let upf_seid = u64::from_be_bytes(f_seid[1..9].try_into().unwrap());
+        let resp = modify_creating_pdr(&smf, addr, upf_seid, 3, 0x70, &[0x05]).await;
+        assert_eq!(created_f_teid(&resp, 0x70).ipv4, Some(n3), "modification");
+
+        server.set_n3_ipv4(None);
+        let est = establishment_choosing(&[0x05]);
+        let resp = exchange(&smf, addr, &encode_pfcp(50, Some(0), 4, &est)).await;
+        assert_eq!(
+            response_cause(&resp),
+            PfcpCause::RuleCreationModificationFailure as u8
+        );
+    }
+
     /// #985: the establishment path assigns the same way: CH+V6 with an IPv6 GTP-U
     /// socket gives an IPv6-only local F-TEID in the Created PDR, and without one the
     /// establishment is refused (#985 review).
@@ -8995,9 +9147,14 @@ mod tests {
 
     /// A Session Establishment Request with one Access PDR whose F-TEID is CH+V6.
     fn establishment_ch_v6() -> Vec<u8> {
+        establishment_choosing(&[0x06])
+    }
+
+    /// A Session Establishment Request with one Access PDR whose F-TEID IE is `f_teid`.
+    fn establishment_choosing(f_teid: &[u8]) -> Vec<u8> {
         let mut pdi = crate::n4_build::PfcpMessageBuilder::new();
         pdi.add_u8(pfcp_ie::SOURCE_INTERFACE, 0);
-        pdi.add_tlv(pfcp_ie::F_TEID, &[0x06]); // CH + V6
+        pdi.add_tlv(pfcp_ie::F_TEID, f_teid);
         let mut pdr = crate::n4_build::PfcpMessageBuilder::new();
         pdr.add_pdr_id(1);
         pdr.add_u32(pfcp_ie::PRECEDENCE, 100);
@@ -9092,7 +9249,7 @@ mod tests {
                 v.extend_from_slice(&teid.to_be_bytes());
                 v.extend_from_slice(&addr);
                 fp.add_tlv(pfcp_ie::OUTER_HEADER_CREATION, &v);
-                far.add_u16(pfcp_ie::APPLY_ACTION, 0x02);
+                far.add_tlv(pfcp_ie::APPLY_ACTION, &[0x02, 0x00]); // FORW, octet 5
                 far.add_tlv(
                     if update {
                         pfcp_ie::UPDATE_FORWARDING_PARAMETERS
@@ -9103,10 +9260,167 @@ mod tests {
                 );
             }
             None => {
-                far.add_u16(pfcp_ie::APPLY_ACTION, 0x04);
+                far.add_tlv(pfcp_ie::APPLY_ACTION, &[0x04, 0x00]); // BUFF, octet 5
             }
         }
         far.build()
+    }
+
+    /// #2743 (TS 29.244 §5.6.3, Tables 7.5.4.3-1, 7.5.4.3-2 and 7.5.4.11-1): an Update
+    /// FAR and an Update BAR change only the IEs they carry, and a null IE removes its
+    /// value.
+    ///
+    /// REVERT-VERIFIED: with the update replacing the stored FAR, one of the BAR ID
+    /// alone loses the Apply Action and the tunnel.
+    #[tokio::test]
+    async fn an_update_far_changes_only_what_it_carries_2743() {
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        let far = |id: u32| {
+            let f = session.fars.read().unwrap()[&id].clone();
+            let to = f.ohc_teid.zip(f.ohc_addr.map(|a| a.to_string()));
+            (f.apply_action, f.destination_interface, to, f.bar_id)
+        };
+        let tunnel = |teid: u32| Some((teid, "127.0.0.1".to_string()));
+        let ies = |list: &[(u16, &[u8])]| {
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            for (t, v) in list {
+                b.add_tlv(*t, v);
+            }
+            b.build()
+        };
+        // An Update FAR of only an Outer Header Creation (GTP-U/UDP/IPv4).
+        let ohc_only = |far_id: u32, teid: u32| {
+            let mut ohc = vec![0x01, 0x00];
+            ohc.extend_from_slice(&teid.to_be_bytes());
+            ohc.extend_from_slice(&[127, 0, 0, 1]);
+            let ufp = ies(&[(pfcp_ie::OUTER_HEADER_CREATION, &ohc)]);
+            let id = far_id.to_be_bytes();
+            let body = ies(&[
+                (pfcp_ie::FAR_ID, &id),
+                (pfcp_ie::UPDATE_FORWARDING_PARAMETERS, &ufp),
+            ]);
+            ies(&[(pfcp_ie::UPDATE_FAR, &body)])
+        };
+        let action_only = |action: u16| ies(&[(pfcp_ie::UPDATE_FAR, &far_body(2, action))]);
+        let mut seq = 10;
+        let mut modify = |body: Vec<u8>| {
+            seq += 1;
+            encode_pfcp(52, Some(upf_seid), seq, &body)
+        };
+
+        // FAR 2 forwards to the gNB and has BAR 1; FAR 3 forwards on N9, toward Core.
+        let mut create = downlink_rule(2, 2, Some((0x0A0A, [127, 0, 0, 1])));
+        let n9 = {
+            let mut fp = vec![0, 42, 0, 1, 1, 0, 84, 0, 10, 1, 0];
+            fp.extend_from_slice(&0x0909u32.to_be_bytes());
+            fp.extend_from_slice(&[127, 0, 0, 1]);
+            ies(&[
+                (pfcp_ie::FAR_ID, &3u32.to_be_bytes()),
+                (pfcp_ie::APPLY_ACTION, &[0x02, 0]),
+                (pfcp_ie::FORWARDING_PARAMETERS, &fp),
+            ])
+        };
+        let bar = ies(&[
+            (pfcp_ie::BAR_ID, &[1]),
+            (pfcp_ie::DOWNLINK_DATA_NOTIFICATION_DELAY, &[3]),
+            (pfcp_ie::SUGGESTED_BUFFERING_PACKETS_COUNT, &[5]),
+        ]);
+        create.extend(ies(&[
+            (pfcp_ie::CREATE_FAR, &n9),
+            (pfcp_ie::CREATE_BAR, &bar),
+        ]));
+        let bar_id = ies(&[
+            (pfcp_ie::FAR_ID, &2u32.to_be_bytes()),
+            (pfcp_ie::BAR_ID, &[1]),
+        ]);
+        for body in [create, ies(&[(pfcp_ie::UPDATE_FAR, &bar_id)])] {
+            let resp = exchange(&smf, addr, &modify(body)).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+        }
+        assert_eq!(far(2), (0x02, 0, tunnel(0x0A0A), Some(1)), "BAR ID alone");
+
+        // BUFF with NOCP, then FORW, each with the Apply Action alone.
+        let resp = exchange(&smf, addr, &modify(action_only(0x0C))).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(far(2), (0x0C, 0, tunnel(0x0A0A), Some(1)));
+        assert_eq!(session.dl_buffer_capacity(Some(1)), 5);
+        session.buffer_dl_packet(vec![0x45; 20], Some(1));
+        let resp = exchange(&smf, addr, &modify(action_only(0x02))).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(far(2), (0x02, 0, tunnel(0x0A0A), Some(1)));
+        assert!(
+            session.dl_buffer.lock().unwrap().is_empty(),
+            "the buffered packet is flushed on the kept tunnel"
+        );
+
+        // The tunnel alone keeps the Apply Action and the interface. On the N9 FAR it
+        // does not move the session's downlink tunnel, though the update does not say
+        // that the FAR is toward the Core.
+        let before = server.sessions.read().await[&upf_seid].dl_teid;
+        for (far_id, teid, interface, bar) in [(2, 0x0B0B, 0, Some(1)), (3, 0x0C0C, 1, None)] {
+            let resp = exchange(&smf, addr, &modify(ohc_only(far_id, teid))).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            assert_eq!(far(far_id), (0x02, interface, tunnel(teid), bar));
+            // #2744: and an Error Indication for the new tunnel finds the session.
+            let peer = Ipv4Addr::LOCALHOST.into();
+            let found = dp.sessions.find_by_remote_tunnel(peer, teid);
+            assert_eq!(found.map(|s| s.upf_seid), Some(upf_seid));
+        }
+        assert_eq!(server.sessions.read().await[&upf_seid].dl_teid, before);
+        assert_eq!(session.dl_teid(), before);
+
+        // An Update BAR of the delay alone keeps the packet count; a null one removes it.
+        for (ie, value, capacity) in [
+            (
+                pfcp_ie::DOWNLINK_DATA_NOTIFICATION_DELAY,
+                &[9u8][..],
+                Some(5),
+            ),
+            (pfcp_ie::SUGGESTED_BUFFERING_PACKETS_COUNT, &[][..], None),
+        ] {
+            let bar = ies(&[(pfcp_ie::BAR_ID, &[1]), (ie, value)]);
+            let resp = exchange(&smf, addr, &modify(ies(&[(pfcp_ie::UPDATE_BAR, &bar)]))).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            let bars = session.bars.read().unwrap();
+            assert_eq!(bars[&1].suggested_buffering_packets_count, capacity);
+            assert_eq!(bars[&1].ddn_delay, Some(9), "kept, or set by the update");
+        }
+
+        // A null Outer Header Creation and a null BAR ID remove them; the Apply Action
+        // cannot be removed.
+        let ufp = ies(&[(pfcp_ie::OUTER_HEADER_CREATION, &[])]);
+        let removal = ies(&[
+            (pfcp_ie::FAR_ID, &2u32.to_be_bytes()),
+            (pfcp_ie::UPDATE_FORWARDING_PARAMETERS, &ufp),
+            (pfcp_ie::BAR_ID, &[]),
+        ]);
+        let resp = exchange(&smf, addr, &modify(ies(&[(pfcp_ie::UPDATE_FAR, &removal)]))).await;
+        assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+        apply_next(&mut rx, &dp).await;
+        assert_eq!(far(2), (0x02, 0, None, None));
+        let null_action = ies(&[
+            (pfcp_ie::FAR_ID, &2u32.to_be_bytes()),
+            (pfcp_ie::APPLY_ACTION, &[]),
+        ]);
+        let resp = exchange(
+            &smf,
+            addr,
+            &modify(ies(&[(pfcp_ie::UPDATE_FAR, &null_action)])),
+        )
+        .await;
+        assert_eq!(
+            cause_and_offending_1598(&resp),
+            (
+                PfcpCause::MandatoryIeIncorrect as u8,
+                Some(pfcp_ie::UPDATE_FAR)
+            )
+        );
     }
 
     /// #619: a dedicated EPS bearer's downlink tunnel is its own.
@@ -9199,8 +9513,9 @@ mod tests {
         );
         assert_eq!(session_tunnel().await, MOVED.0);
 
-        // The dedicated FAR buffers (no endpoint), then the session's tunnel moves
-        // back: the buffering FAR is not handed the default bearer's endpoint.
+        // The dedicated FAR buffers, by an update of the Apply Action alone, then the
+        // session's tunnel moves back: the buffering FAR keeps its own endpoint
+        // (#2743) and is not handed the default bearer's.
         let resp = exchange(&smf, addr, &modify(update_far(0x81, None))).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         apply_next(&mut rx, &dp).await;
@@ -9210,8 +9525,8 @@ mod tests {
         assert_eq!(far(2), at(DEFAULT));
         assert_eq!(
             far(0x81),
-            Some((None, None)),
-            "a buffering dedicated FAR keeps no endpoint across the session's move"
+            at(DEDICATED_MOVED),
+            "a buffering dedicated FAR keeps its own endpoint across the session's move"
         );
     }
 
@@ -15435,6 +15750,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        server.set_n3_ipv4(Some(Ipv4Addr::LOCALHOST));
         let smf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let smf_addr = smf.local_addr().unwrap();
         let (upf_seid, smf_seid) = (0x77u64, 0x1077u64);

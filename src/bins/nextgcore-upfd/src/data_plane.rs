@@ -2750,7 +2750,13 @@ pub struct DataPlaneSession {
     /// when its PDI carried one: what tells an NG-RAN preceding peer from a UPF
     /// (an I-UPF) for Transport Delay Reporting.
     pub pdr_source_types: RwLock<HashMap<u16, u8>>,
+    /// #2744: this session's keys in [`SessionManager::index_remote_tunnels`]'s index.
+    remote_tunnels: std::sync::Mutex<std::collections::HashSet<RemoteTunnel>>,
 }
+
+/// #2744: a GTP-U tunnel endpoint of a peer, `(address, TEID)`. Only the two together
+/// identify a tunnel: each peer numbers its TEIDs itself (TS 29.281 §7.3.1).
+type RemoteTunnel = (IpAddr, u32);
 
 impl DataPlaneSession {
     /// [`DataPlane::take_urr_reports`] of this session, which need not be in the
@@ -2841,6 +2847,7 @@ impl DataPlaneSession {
             ddn_sent: AtomicBool::new(false),
             pdr_teids: RwLock::new(HashMap::new()),
             pdr_source_types: RwLock::new(HashMap::new()),
+            remote_tunnels: Default::default(),
         }
     }
 
@@ -2927,6 +2934,8 @@ pub struct SessionManager {
     /// an indirect-forwarding tunnel). Keyed to the SEID rather than the session `Arc`,
     /// because `update_session_from_pfcp` replaces the `Arc`; dropped with the session.
     extra_ul_teids: RwLock<HashMap<u32, u64>>,
+    /// #2744: the SEID of the session that sends to each remote tunnel.
+    remote_tunnels: RwLock<HashMap<RemoteTunnel, u64>>,
     /// Next TEID to allocate
     next_teid: AtomicU64,
     /// Next SEID to allocate
@@ -2941,6 +2950,7 @@ impl SessionManager {
             ue_ip_map: RwLock::new(HashMap::new()),
             ue_ipv6_map: RwLock::new(Default::default()),
             extra_ul_teids: RwLock::new(HashMap::new()),
+            remote_tunnels: RwLock::new(HashMap::new()),
             next_teid: AtomicU64::new(1),
             next_seid: AtomicU64::new(1),
         }
@@ -2985,6 +2995,7 @@ impl SessionManager {
                 .or_default()
                 .insert(u128::from(p.prefix), session.clone());
         }
+        self.index_remote_tunnels(&session);
 
         log::info!(
             "Session added: SEID={:#x}, UL_TEID={:#x}, DL_TEID={:#x}, UE_IP={:?}, gNB={}",
@@ -3010,6 +3021,56 @@ impl SessionManager {
             return Some(s);
         }
         let seid = self.extra_ul_teids.read().unwrap().get(&teid).copied()?;
+        self.find_by_seid(seid)
+    }
+
+    /// #2744: bring the index of remote tunnels up to date with every tunnel `session`
+    /// sends to: that of each FAR with an Outer Header Creation (its own tunnels and an
+    /// I-UPF's N9 among them) and the session's downlink tunnel. Called when the
+    /// session is added and after each modification.
+    pub fn index_remote_tunnels(&self, session: &DataPlaneSession) {
+        let mut now: std::collections::HashSet<RemoteTunnel> = session
+            .fars
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(|f| Some((f.ohc_addr?, f.ohc_teid?)))
+            .collect();
+        let (teid, peer) = session.dl_tunnel();
+        now.insert((peer.ip(), teid));
+        // A session has these until the gNB's F-TEID is known.
+        now.retain(|(addr, teid)| !addr.is_unspecified() && *teid != 0);
+        let mut index = self.remote_tunnels.write().unwrap();
+        let mut held = session.remote_tunnels.lock().unwrap();
+        for gone in held.difference(&now) {
+            if index.get(gone) == Some(&session.upf_seid) {
+                index.remove(gone);
+            }
+        }
+        for new in now.difference(&held) {
+            index.insert(*new, session.upf_seid);
+        }
+        *held = now;
+    }
+
+    /// #2744: drop a removed session's remote tunnels from the index.
+    fn forget_remote_tunnels(&self, session: &DataPlaneSession) {
+        let mut index = self.remote_tunnels.write().unwrap();
+        for key in session.remote_tunnels.lock().unwrap().drain() {
+            if index.get(&key) == Some(&session.upf_seid) {
+                index.remove(&key);
+            }
+        }
+    }
+
+    /// #2744: the session that sends to TEID `teid` of the GTP-U peer `peer`.
+    pub fn find_by_remote_tunnel(&self, peer: IpAddr, teid: u32) -> Option<Arc<DataPlaneSession>> {
+        let seid = self
+            .remote_tunnels
+            .read()
+            .unwrap()
+            .get(&(peer, teid))
+            .copied()?;
         self.find_by_seid(seid)
     }
 
@@ -3257,6 +3318,7 @@ impl SessionManager {
             if let Some(p) = sess.ue_ipv6() {
                 Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, seid);
             }
+            self.forget_remote_tunnels(&sess);
 
             log::info!("Session removed: SEID={seid:#x}");
             true
@@ -3290,6 +3352,7 @@ impl SessionManager {
             if let Some(p) = sess.ue_ipv6() {
                 Self::forget_ipv6(&mut self.ue_ipv6_map.write().unwrap(), p, sess.upf_seid);
             }
+            self.forget_remote_tunnels(&sess);
         }
     }
 
@@ -3748,6 +3811,40 @@ impl DataPlaneSession {
         })
     }
 
+    /// #2745: the GTP-U tunnels the G-PDUs received on `teid` are forwarded on, each
+    /// once, whatever QoS flow or SDF their PDRs detect; and for an indirect forwarding
+    /// tunnel (Access to Access) the QFI its G-PDUs are given.
+    fn end_marker_tunnels(&self, teid: u32) -> Vec<(GtpuForward, Option<u8>)> {
+        let mut out: Vec<(GtpuForward, Option<u8>)> = Vec::new();
+        let tunnels = self.pdr_teids.read().unwrap().clone();
+        for pdr in self.pdrs.read().unwrap().iter() {
+            // As `match_tunnel_pdr`: a PDR on its own F-TEID, or an establishment
+            // uplink PDR on the session's.
+            let detects = match tunnels.get(&pdr.pdr_id) {
+                Some(own) => *own == teid,
+                None => pdr.source_interface == SRC_INTF_ACCESS && teid == self.ul_teid,
+            };
+            if !detects {
+                continue;
+            }
+            let from_core = pdr.source_interface == SRC_INTF_CORE;
+            let Some(far_id) = pdr.far_id else {
+                continue;
+            };
+            let onward = self.gtpu_forward(far_id, from_core).map(|f| (f, None));
+            let onward = onward.or_else(|| {
+                let relay = self.gtpu_forward(far_id, true).filter(|_| !from_core)?;
+                Some((relay, self.qer_marking(&pdr.qer_ids).qfi))
+            });
+            if let Some(onward) = onward {
+                if !out.iter().any(|(f, _)| *f == onward.0) {
+                    out.push(onward);
+                }
+            }
+        }
+        out
+    }
+
     /// Look up a FAR and derive the forwarding decision (TS 29.244 8.2.26).
     ///
     /// Unknown FAR IDs yield Drop: forwarding traffic that has no
@@ -4056,7 +4153,9 @@ pub struct DataPlane {
     pub stats: DataPlaneStats,
     /// Channel toward the PFCP layer for Session Report triggers
     pub report_tx: RwLock<Option<mpsc::Sender<UpfReportEvent>>>,
-    /// Local GTP-U address (used as GTP-U Peer Address in Error Indications)
+    /// The IPv4 address GTP-U peers send to: the bound one, or the advertised one
+    /// when the socket is bound to 0.0.0.0. It is the GTP-U Peer Address of Error
+    /// Indications and the address of the F-TEIDs this UPF chooses (#2742).
     pub local_gtpu_addr: RwLock<Ipv4Addr>,
     /// Local IPv6 GTP-U address, once the IPv6 socket is bound: the GTP-U Peer
     /// Address of an Error Indication for a G-PDU that arrived over IPv6 (#985).
@@ -4087,6 +4186,11 @@ pub struct DataPlane {
     /// Whether [`Self::transport_delay`] holds any PDR: read on every uplink
     /// G-PDU, so the forwarding path takes no lock while none does.
     transport_delay_active: AtomicBool,
+    /// #2746: when this UPF started.
+    started: std::time::Instant,
+    /// #2746: how long after the start a G-PDU on an unknown TEID gets no Error
+    /// Indication (TS 23.527 §4.3.2, §4.3.4). Zero: none is held back.
+    pub error_indication_holdoff: std::time::Duration,
 }
 
 /// Data plane statistics
@@ -4161,11 +4265,14 @@ pub enum DropReason {
     SendError,
     /// `write` to the TUN failed.
     TunWriteError,
+    /// Error Indication for no tunnel this UPF sends to, or not from the peer it names
+    /// (#2744, TS 29.281 §7.3.1).
+    UnmatchedErrorIndication,
 }
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 18;
 
     /// Every reason, in `as usize` order.
     pub const ALL: [DropReason; DropReason::COUNT] = [
@@ -4186,6 +4293,7 @@ impl DropReason {
         DropReason::NoGtpuSocket,
         DropReason::SendError,
         DropReason::TunWriteError,
+        DropReason::UnmatchedErrorIndication,
     ];
 
     /// The `reason` label in the stats line and on `/metrics`.
@@ -4208,6 +4316,7 @@ impl DropReason {
             DropReason::NoGtpuSocket => "no_gtpu_socket",
             DropReason::SendError => "send_error",
             DropReason::TunWriteError => "tun_write_error",
+            DropReason::UnmatchedErrorIndication => "unmatched_error_indication",
         }
     }
 }
@@ -4262,7 +4371,9 @@ impl DataPlaneStats {
         self.drops_by_reason[reason as usize].load(Ordering::Relaxed)
     }
 
-    /// Count one dropped packet against `reason` (#1345): the total, the reason, and
+    /// Count one dropped packet against `reason` (#1345), and log it. This is the only
+    /// log a dropped packet gets (#2762): a line of its own next to this call is one for
+    /// each packet anybody sends. Counted are the total, the reason, and
     /// the legacy `spoofed`/`oversize` counters for those two reasons.
     ///
     /// Logs the first drop of each reason at info (reason and count only) and later
@@ -4502,6 +4613,8 @@ impl DataPlane {
                 crate::transport_delay::TransportDelayMonitor::default(),
             ),
             transport_delay_active: AtomicBool::new(false),
+            started: std::time::Instant::now(),
+            error_indication_holdoff: std::time::Duration::ZERO,
         }
     }
 
@@ -4842,6 +4955,43 @@ impl DataPlane {
         Ok(())
     }
 
+    /// #2744: a peer has no context for a TEID this UPF sends to (TS 29.281 §7.3.1).
+    /// Report it to the SMF for the session it is about (TS 29.244 §5.10, TS 23.527
+    /// §5.3.2, §5.3.3.2).
+    ///
+    /// The TEID and the GTP-U Peer Address together identify the tunnel: the TEID alone
+    /// named whichever session came first when two gNBs number alike. One that names no
+    /// tunnel this UPF sends to, or that does not come from the peer it names, is
+    /// ignored and counted. Both IEs are mandatory (Table 7.3.1-1).
+    fn handle_error_indication(&self, ies: Option<&[u8]>, from: SocketAddr) {
+        let Some((teid, Some(peer))) = ies.and_then(parse_gtpu_error_indication) else {
+            self.stats.record_drop(DropReason::MalformedGtpu, || {
+                format!("Error Indication from {from} without a TEID or a GTP-U Peer Address")
+            });
+            return;
+        };
+        let session = (from.ip() == peer)
+            .then(|| self.sessions.find_by_remote_tunnel(peer, teid))
+            .flatten();
+        let Some(session) = session else {
+            self.stats
+                .record_drop(DropReason::UnmatchedErrorIndication, || {
+                    format!("Error Indication from {from} for TEID 0x{teid:x} of {peer}")
+                });
+            return;
+        };
+        log::debug!(
+            "GTP-U Error Indication from {from}: SEID {:#x} TEID 0x{teid:x}",
+            session.upf_seid
+        );
+        self.send_report_event(UpfReportEvent::ErrorIndicationReport {
+            upf_seid: session.upf_seid,
+            smf_seid: session.smf_seid,
+            remote_teid: teid,
+            peer: Some(peer),
+        });
+    }
+
     /// Handle uplink packet (from gNB via GTP-U, to TUN)
     pub(crate) async fn handle_uplink_packet(&self, pkt: &[u8], from: SocketAddr, tun_fd: RawFd) {
         // Parse GTP-U header
@@ -4868,34 +5018,7 @@ impl DataPlane {
                 return;
             }
             gtpu_msg_type::ERROR_INDICATION => {
-                // Peer reports it has no context for a TEID we send to
-                // (TS 29.281 7.3.1): identify the session by DL TEID and
-                // raise an Error Indication Report toward the SMF
-                // (TS 23.527 4.3.2).
-                if pkt.len() > header.header_len {
-                    if let Some((teid, peer)) =
-                        parse_gtpu_error_indication(&pkt[header.header_len..])
-                    {
-                        log::warn!(
-                            "GTP-U Error Indication from {from}: TEID=0x{teid:x}, peer={peer:?}"
-                        );
-                        // Find the session whose downlink tunnel matches
-                        let session = {
-                            let map = self.sessions.seid_map.read().unwrap();
-                            map.values().find(|s| s.dl_teid() == teid).cloned()
-                        };
-                        if let Some(sess) = session {
-                            self.send_report_event(UpfReportEvent::ErrorIndicationReport {
-                                upf_seid: sess.upf_seid,
-                                smf_seid: sess.smf_seid,
-                                remote_teid: teid,
-                                peer,
-                            });
-                        }
-                    } else {
-                        log::warn!("Malformed GTP-U Error Indication from {from}");
-                    }
-                }
+                self.handle_error_indication(pkt.get(header.header_len..), from);
                 return;
             }
             gtpu_msg_type::ECHO_RESPONSE => {
@@ -4943,9 +5066,7 @@ impl DataPlane {
                 return;
             }
             gtpu_msg_type::END_MARKER => {
-                // End Marker on the uplink tunnel: the old source stopped
-                // sending (handover). Nothing to forward (TS 29.281 7.3.2).
-                log::debug!("GTP-U End Marker from {from}, TEID=0x{:x}", header.teid);
+                self.forward_end_marker(pkt, header.teid, from).await;
                 return;
             }
             gtpu_msg_type::GPDU => {
@@ -5004,11 +5125,11 @@ impl DataPlane {
         let session = match session {
             Some(s) => s,
             None => {
-                if header.teid != 0 {
-                    log::warn!(
-                        "G-PDU for unknown TEID 0x{:x} from {from} — sending Error Indication",
-                        header.teid
-                    );
+                // #2746: after a restart the SMF needs time to restore its PFCP sessions,
+                // and an Error Indication makes the 5G-AN release the PDU session at
+                // once (TS 23.527 §5.3.3.1), so none is sent for a while (§4.3.2).
+                let held_back = self.started.elapsed() < self.error_indication_holdoff;
+                if header.teid != 0 && !held_back {
                     // §7.3.1: the destination address of the offending G-PDU, so
                     // the address of the socket it arrived on (#985).
                     let local = if from.is_ipv6() {
@@ -5027,8 +5148,9 @@ impl DataPlane {
                     }
                 } else {
                     log::trace!(
-                        "G-PDU with TEID=0 from {from} — dropped without Error Indication \
-                         (TS 29.281 §7.3.1)"
+                        "G-PDU with TEID 0x{:x} from {from} dropped without Error Indication \
+                         (TS 29.281 §7.3.1, TS 23.527 §4.3.2)",
+                        header.teid
                     );
                 }
                 self.stats.record_drop(DropReason::UnknownTeid, || {
@@ -5086,7 +5208,6 @@ impl DataPlane {
                             );
                         }
                         Err(e) => {
-                            log::warn!("GTP-U forward to {to} failed: {e}");
                             self.stats.record_drop(DropReason::SendError, || {
                                 format!(
                                     "relay from TEID 0x{:x} to {to} TEID 0x{teid:x}: {e}",
@@ -5124,13 +5245,10 @@ impl DataPlane {
                     ip_payload[15],
                 );
                 if src_ip != ue_ip {
-                    log::warn!(
-                        "UL source spoofing on TEID 0x{:x}: inner src {src_ip} != UE IP {ue_ip} — dropped",
-                        header.teid
-                    );
                     self.stats.record_drop(DropReason::Spoofed, || {
                         format!(
-                            "UL TEID 0x{:x} from {from}: {}",
+                            "UL TEID 0x{:x} from {from}: inner source is not the UE's \
+                             {ue_ip}: {}",
                             header.teid,
                             describe_tuple(pkt_tuple.as_ref())
                         )
@@ -5150,14 +5268,11 @@ impl DataPlane {
         // header and any other version are no packet of this UE either.
         if let Some(prefix) = session.ue_ipv6().filter(|_| !downlink) {
             if let Some(why) = ipv6_session_source_refusal(ip_payload, prefix, session.ue_ipv4()) {
-                log::warn!(
-                    "UL source spoofing on TEID 0x{:x}: {why} (UE prefix {}/{}) — dropped",
-                    header.teid,
-                    prefix.prefix,
-                    prefix.len
-                );
                 self.stats.record_drop(DropReason::Spoofed, || {
-                    format!("UL TEID 0x{:x} from {from}: {why}", header.teid)
+                    format!(
+                        "UL TEID 0x{:x} from {from}: {why} (UE prefix {}/{})",
+                        header.teid, prefix.prefix, prefix.len
+                    )
                 });
                 return;
             }
@@ -5333,7 +5448,6 @@ impl DataPlane {
 
         if ret < 0 {
             let err = io::Error::last_os_error();
-            log::error!("TUN write failed: {err}");
             self.stats.record_drop(DropReason::TunWriteError, || {
                 format!("UL TEID 0x{:x}: {err}", header.teid)
             });
@@ -5580,13 +5694,10 @@ impl DataPlane {
             match self.gtpu_socket6.as_deref() {
                 Some(s) => s,
                 None => {
-                    log::warn!(
-                        "DL G-PDU to IPv6 gNB {gnb_addr} dropped: no IPv6 GTP-U socket \
-                         (start upfd with --gtpu-addr6)"
-                    );
                     self.stats.record_drop(DropReason::NoGtpuSocket, || {
                         format!(
-                            "DL SEID 0x{:x} to {gnb_addr} TEID 0x{dl_teid:x}: {}",
+                            "DL SEID 0x{:x} to {gnb_addr} TEID 0x{dl_teid:x}, no IPv6 GTP-U \
+                             socket (--gtpu-addr6): {}",
                             session.upf_seid,
                             describe_tuple(dl_pkt_tuple.as_ref())
                         )
@@ -5617,7 +5728,6 @@ impl DataPlane {
                 );
             }
             Err(e) => {
-                log::error!("GTP-U send failed: {e}");
                 self.stats.record_drop(DropReason::SendError, || {
                     format!(
                         "DL SEID 0x{:x} to {gnb_addr} TEID 0x{dl_teid:x}: {e}",
@@ -5802,7 +5912,6 @@ impl DataPlane {
                     self.stats.dl_bytes.fetch_add(len, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    log::error!("GTP-U send failed while flushing DL buffer: {e}");
                     self.stats.record_drop(DropReason::SendError, || {
                         format!(
                             "DL buffer flush, SEID 0x{upf_seid:x} to {addr} TEID 0x{teid:x}: {e}"
@@ -6525,10 +6634,51 @@ impl DataPlane {
                 self.stats.ul_bytes.fetch_add(len, Ordering::Relaxed);
             }
             Err(e) => {
-                log::warn!("GTP-U forward to {to} failed: {e}");
                 self.stats.record_drop(DropReason::SendError, || {
                     format!("I-UPF forward to {to} TEID 0x{:x}: {e}", fwd.teid)
                 });
+            }
+        }
+    }
+
+    /// #2745: an End Marker on `teid`. When the tunnel's G-PDUs go on over GTP-U (an
+    /// I-UPF's N9 to N3 or N3 to N9, an indirect forwarding tunnel), it goes on too, once
+    /// on each tunnel they take (TS 23.501 §5.8.2.9.1), so the receiver learns that the
+    /// old path is empty. Packets are handled in the order they arrived, so it follows
+    /// the G-PDUs already accepted.
+    ///
+    /// Otherwise it is discarded silently: it ends here, at a PSA; its FAR buffers or
+    /// drops (TS 29.244 §5.2.3.1 NOTE 4); or `teid` has no context (TS 29.281
+    /// §7.3.2.1), for which no Error Indication is due either.
+    async fn forward_end_marker(&self, pkt: &[u8], teid: u32, from: SocketAddr) {
+        let onward = self
+            .sessions
+            .find_by_ul_teid(teid)
+            .map(|s| s.end_marker_tunnels(teid))
+            .unwrap_or_default();
+        log::debug!(
+            "GTP-U End Marker from {from}, TEID=0x{teid:x}: sent on to {} tunnel(s)",
+            onward.len()
+        );
+        for (fwd, qfi) in onward {
+            // The container it came with; toward the NG-RAN on a data forwarding tunnel
+            // the one its G-PDUs are given (TS 29.281 §7.3.2.3).
+            let made = qfi.map(|q| {
+                nextgcore_gtp::v1::types::PduSessionContainer::dl_with_marking(q, false, None)
+                    .encode_content()
+            });
+            let container = pdu_session_container_content(pkt).or(made.as_deref());
+            let Some(mut out) = build_relay_gpdu(fwd.teid, container, &[]) else {
+                continue;
+            };
+            out[1] = gtpu_msg_type::END_MARKER;
+            let to = SocketAddr::new(fwd.addr, GTPU_PORT);
+            let sent = match self.socket_for(&to) {
+                Some(sock) => sock.send_to(&out, to).await.map(|_| ()),
+                None => Err(io::ErrorKind::AddrNotAvailable.into()),
+            };
+            if let Err(e) = sent {
+                log::debug!("End Marker to {to} TEID 0x{:x} failed: {e}", fwd.teid);
             }
         }
     }
@@ -9001,6 +9151,20 @@ mod tests {
             "not an uplink"
         );
 
+        // #2745 (TS 29.281 §7.3.2.3): the End Marker follows its G-PDUs, with the QFI.
+        dp.handle_uplink_packet(&build_gtpu_end_marker(0x833), sgw, tun_fd)
+            .await;
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            target.recv_from(&mut buf),
+        )
+        .await
+        .expect("the End Marker is sent on")
+        .unwrap();
+        assert_eq!(buf[1], gtpu_msg_type::END_MARKER);
+        assert_eq!(buf[4..8], 0xF0Du32.to_be_bytes());
+        assert_eq!(extract_qfi_from_gtp_header(&buf[..n]), Some(5));
+
         // The session's own uplink tunnel is not taken by the forwarding PDR, although
         // that PDR is first in precedence order.
         let mut ul = make_ipv4_udp_packet(ue_ip.octets(), [8, 8, 8, 8], 1234, 53);
@@ -10450,6 +10614,90 @@ mod tests {
             }
             other => panic!("expected an Error Indication Report, got {other:?}"),
         }
+    }
+
+    /// #2744 (TS 29.281 §7.3.1): an Error Indication is matched by TEID and GTP-U Peer
+    /// Address, over every tunnel the UPF sends to, and only from that peer. Here two
+    /// gNBs gave two UEs the same TEID, one session has a tunnel of its own, and an
+    /// I-UPF's session sends uplink over N9.
+    ///
+    /// REVERT-VERIFIED: with the lookup by TEID alone, session 1 is reported for the
+    /// second gNB's Error Indication.
+    #[tokio::test]
+    async fn an_error_indication_is_matched_by_teid_and_peer_address_2744() {
+        let dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
+        let (tx, mut rx) = mpsc::channel(8);
+        dp.set_report_channel(tx);
+        let peer = |last: u8| SocketAddr::from(([198, 51, 100, last], GTPU_PORT));
+        let ue = |last: u8| Ipv4Addr::new(10, 45, 27, last);
+        const TEID: u32 = 1;
+        dp.add_session_from_pfcp(0x1, 0x11, ue(1), 0x101, TEID, peer(1), Some(1), Some(9));
+        dp.add_session_from_pfcp(0x2, 0x12, ue(2), 0x102, TEID, peer(2), Some(1), Some(9));
+        // Session 1 also sends on a FAR's own tunnel, session 2 uplink over N9.
+        for (seid, far_id, toward, to) in [
+            (0x1, 0x81, SRC_INTF_ACCESS, peer(3)),
+            (0x2, 0x82, SRC_INTF_CORE, peer(4)),
+        ] {
+            let session = dp.sessions.find_by_seid(seid).unwrap();
+            let far = DataPlaneFar {
+                far_id,
+                apply_action: FAR_ACTION_FORW,
+                destination_interface: toward,
+                ohc_teid: Some(TEID),
+                ohc_addr: Some(to.ip()),
+                bar_id: None,
+            };
+            session.fars.write().unwrap().insert(far_id, far);
+            dp.sessions.index_remote_tunnels(&session);
+        }
+        // Give the data plane an Error Indication: the SEID it reports, if any.
+        let mut reported = |about: u32, named: SocketAddr, from: SocketAddr| {
+            let ei = build_gtpu_error_indication(about, named.ip());
+            dp.handle_error_indication(ei.get(12..), from);
+            match rx.try_recv() {
+                Ok(UpfReportEvent::ErrorIndicationReport {
+                    upf_seid,
+                    remote_teid,
+                    peer,
+                    ..
+                }) => {
+                    assert_eq!((remote_teid, peer), (about, Some(named.ip())));
+                    Some(upf_seid)
+                }
+                Err(_) => None,
+                other => panic!("unexpected event {other:?}"),
+            }
+        };
+        for (gnb, seid) in [(1, 0x1), (2, 0x2), (3, 0x1), (4, 0x2)] {
+            let from = peer(gnb);
+            assert_eq!(reported(TEID, from, from), Some(seid), "peer {gnb}");
+        }
+
+        // Ignored and counted: another host naming a gNB, a TEID nobody has, and a peer
+        // no session sends to.
+        assert_eq!(reported(TEID, peer(1), peer(9)), None);
+        assert_eq!(reported(0x77, peer(1), peer(1)), None);
+        assert_eq!(reported(TEID, peer(9), peer(9)), None);
+        let unmatched = || dp.stats.drops(DropReason::UnmatchedErrorIndication);
+        assert_eq!(unmatched(), 3);
+
+        // A moved tunnel is found where it is now, and a removed session's not at all.
+        let session = dp.sessions.find_by_seid(0x1).unwrap();
+        dp.update_session_from_pfcp(0x1, Some(5), Some(peer(5)));
+        dp.sessions.index_remote_tunnels(&session);
+        assert_eq!(reported(TEID, peer(1), peer(1)), None);
+        assert_eq!(reported(5, peer(5), peer(5)), Some(0x1));
+        dp.remove_session_from_pfcp(0x2);
+        assert_eq!(reported(TEID, peer(2), peer(2)), None);
+        assert_eq!(reported(TEID, peer(4), peer(4)), None);
+        assert_eq!(unmatched(), 6);
+        assert_eq!(dp.sessions.remote_tunnels.read().unwrap().len(), 2);
+
+        // The GTP-U Peer Address is mandatory (Table 7.3.1-1).
+        let mut ei = build_gtpu_error_indication(5, peer(5).ip());
+        ei.truncate(12 + 5);
+        dp.handle_uplink_packet(&ei, peer(5), -1).await;
+        assert_eq!(dp.stats.drops(DropReason::MalformedGtpu), 1);
     }
 
     /// The outer marking actually applied to a socket, read back from the kernel.
@@ -12322,9 +12570,15 @@ mod tests {
     /// writes to `.1` can be read back from `.0`.
     fn n6_pipe() -> (std::fs::File, std::fs::File) {
         let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: a two-element array for pipe2 to fill.
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        assert_eq!(rc, 0, "pipe2: {}", io::Error::last_os_error());
+        // SAFETY: a two-element array for pipe to fill.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "pipe: {}", io::Error::last_os_error());
+        // Non-blocking by fcntl, not `pipe2`, which is Linux-only.
+        for fd in fds {
+            // SAFETY: a descriptor just created.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+            assert_eq!(rc, 0, "F_SETFL: {}", io::Error::last_os_error());
+        }
         // SAFETY: both fds were just created and are owned by nothing else.
         unsafe {
             (
@@ -12400,6 +12654,82 @@ mod tests {
             "the session's own TEID reaches N6"
         );
         assert_eq!(rig.dp.stats.ul_packets.load(Ordering::Relaxed), 1);
+    }
+
+    /// #2746 (TS 23.527 §4.3.2): for a configurable period after the start a G-PDU on
+    /// an unknown TEID is dropped and counted without an Error Indication; after it one
+    /// is sent.
+    ///
+    /// REVERT-VERIFIED: without the period the first G-PDU gets an Error Indication.
+    #[tokio::test]
+    async fn no_error_indication_is_sent_right_after_a_start_2746() {
+        let mut rig = drop_rig().await;
+        rig.dp.error_indication_holdoff = std::time::Duration::from_secs(3600);
+        let inner = make_ipv4_udp_packet(rig.ue_ip.octets(), [8, 8, 8, 8], 1234, 53);
+        let gpdu = encapsulate_dl_gpdu(&inner, 0x0002_2746, None);
+        rig.ul(&gpdu).await;
+        assert!(!rig.gnb_received(200).await, "within the period");
+        rig.assert_only(DropReason::UnknownTeid, 1);
+
+        rig.dp.error_indication_holdoff = rig.dp.started.elapsed();
+        rig.ul(&gpdu).await;
+        assert!(rig.gnb_received(1000).await, "after the period");
+        rig.assert_only(DropReason::UnknownTeid, 2);
+    }
+
+    /// #2762: dropped packets do not each write a log line. 1000 G-PDUs on an unknown
+    /// TEID, 1000 with another inner source and 1000 unmatched Error Indications give
+    /// one line for each reason, without an address; the counters stay exact.
+    ///
+    /// REVERT-VERIFIED: with the `log::warn!` for an unknown TEID back, 1003 lines.
+    #[tokio::test]
+    async fn dropped_packets_give_a_bounded_number_of_log_lines_2762() {
+        let rig = drop_rig().await;
+        let spoofed = rig.ul_gpdu(Ipv4Addr::new(10, 45, 99, 99));
+        let unknown = encapsulate_dl_gpdu(&[0x45; 20], 0x0002_2762, None);
+        let ei = build_gtpu_error_indication(0x0002_2762, rig.gnb_addr.ip());
+        LOGGED.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        // Fails when another logger is set, and the count of lines below then too.
+        let _ = log::set_logger(&ThreadLog);
+        log::set_max_level(log::LevelFilter::Info);
+        for _ in 0..1000 {
+            rig.ul(&unknown).await;
+            rig.ul(&spoofed).await;
+            rig.ul(&ei).await;
+        }
+        let lines = LOGGED.with(|l| l.borrow_mut().take()).unwrap();
+        assert_eq!(lines.len(), 3, "{:?}", &lines[..lines.len().min(5)]);
+        assert!(!lines.iter().any(|l| l.contains("10.45.")), "{lines:?}");
+        for reason in [
+            DropReason::UnknownTeid,
+            DropReason::Spoofed,
+            DropReason::UnmatchedErrorIndication,
+        ] {
+            assert_eq!(rig.dp.stats.drops(reason), 1000, "{reason:?}");
+        }
+    }
+
+    thread_local! {
+        /// The lines this thread logged, while a test collects them.
+        static LOGGED: std::cell::RefCell<Option<Vec<String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Collects a thread's own log lines, so that tests running beside it do not count.
+    struct ThreadLog;
+
+    impl log::Log for ThreadLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            LOGGED.with(|l| l.borrow().is_some())
+        }
+        fn log(&self, record: &log::Record) {
+            LOGGED.with(|l| {
+                if let Some(lines) = l.borrow_mut().as_mut() {
+                    lines.push(record.args().to_string());
+                }
+            });
+        }
+        fn flush(&self) {}
     }
 
     /// #2234: a G-PDU with TEID 0 carrying a UE's source address is discarded

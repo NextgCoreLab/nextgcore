@@ -63,6 +63,10 @@ pub fn start(
     shutdown: Arc<AtomicBool>,
     opts: RuntimeOptions,
 ) -> Runtime {
+    // #2742, #985: a local F-TEID the UPF chooses carries the address of the GTP-U
+    // socket, as the data plane has it, so uplink arrives where it is read.
+    pfcp_server.set_n3_ipv4(Some(*data_plane.local_gtpu_addr.read().unwrap()));
+    pfcp_server.set_n3_ipv6(*data_plane.local_gtpu_addr6.read().unwrap());
     // Let the PFCP server read final URR counters on session deletion
     pfcp_server.set_data_plane(data_plane.clone());
     // #2287: and know which session events are in effect, so it answers a Session
