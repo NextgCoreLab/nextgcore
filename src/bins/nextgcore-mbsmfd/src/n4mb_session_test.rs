@@ -267,7 +267,7 @@ async fn a_session_with_an_ssm_gets_a_tunnel_only_when_it_asks_for_one() {
 /// The session is released while the MB-UPF is still answering: its PFCP session is
 /// deleted, and the create does not answer 201 for a session that is gone.
 #[tokio::test]
-async fn a_release_during_the_create_leaves_nothing_on_the_mb_upf() {
+async fn a_delete_during_the_create_leaves_nothing_on_the_mb_upf() {
     let upf = TestUpf::start(Answer::Full).await;
     *upf.delay.lock().unwrap() = Duration::from_millis(200);
     TEST_N4MB_NODE
