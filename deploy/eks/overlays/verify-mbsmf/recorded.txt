@@ -1,6 +1,7 @@
 # What peer.pl said about a real MB-SMF on loopback: CASE, `now` or `before` the fixes, and the
 # line. `now` is the MB-SMF of #3108. `before` is nextgcore 2bc7885bc, which does not know the option
 # that the case expiry starts it with, and ends; for n4mb, no-mb-upf and ingress it is 005047f16.
+# For mb-upf-restart and deletion-retry `now` is the MB-SMF of #3113 and `before` is efbc539b4.
 # n4mb: the MB-SMF is real and the UPF is not. A small PFCP responder accepted the session without
 # an answer to the MBS IEs, and in a second run refused it with cause 73 and PDR 1; `now` was the
 # same. The UPF of the image has not been seen in this case yet.
@@ -42,11 +43,21 @@ ingress now create=201 tunnel=192.0.2.7:40007 establishments=1
 ingress now session=0131080100f110 flags=01 tunnels=05,05 qfis=01,02 actions=0008,0008
 ingress now start=200 ll_ssm=192.0.2.7/232.1.2.3 c_teid=16909060
 ingress now release=204 deletions=1
-ingress now refused=500/UNSPECIFIED_NF_FAILURE ignored=500/UNSPECIFIED_NF_FAILURE undeleted=500/UNSPECIFIED_NF_FAILURE silent=504/TARGET_NF_NOT_REACHABLE deletions=0,1,1,0 sessions=0
+ingress now refused=500/UNSPECIFIED_NF_FAILURE ignored=500/UNSPECIFIED_NF_FAILURE silent=504/TARGET_NF_NOT_REACHABLE undeleted=500/UNSPECIFIED_NF_FAILURE deletions=0,1,0,1 sessions=0
 ingress now again=201 action=0100 sessions=1
 ingress before create=201 tunnel=127.0.0.1:2152 establishments=0
 ingress before session=none flags=none tunnels=none qfis=none actions=none
 ingress before start=200 ll_ssm=127.0.0.1/239.1.98.227 c_teid=197787649
 ingress before release=204 deletions=0
-ingress before refused=201/none ignored=400/CREATION_FAILED undeleted=400/CREATION_FAILED silent=400/CREATION_FAILED deletions=0,0,0,0 sessions=1
+ingress before refused=201/none ignored=400/CREATION_FAILED silent=400/CREATION_FAILED undeleted=400/CREATION_FAILED deletions=0,0,0,0 sessions=1
 ingress before again=400 action=0200 sessions=1
+mb-upf-restart now create=201 heartbeat=yes associations=1
+mb-upf-restart now associations=2 establishments=2 flags=04 transport=000102030404e801020304c0000207 tunnel=019c47c0000207
+mb-upf-restart now start=200 ll_ssm=192.0.2.7/232.1.2.3 c_teid=16909060 new=201
+mb-upf-restart before create=201 heartbeat=no associations=1
+mb-upf-restart before associations=1 establishments=1 flags=none transport=none tunnel=none
+mb-upf-restart before start=200 ll_ssm=192.0.2.7/232.1.2.3 c_teid=16909060 new=201
+deletion-retry now release=204 sessions=0 deletions=1
+deletion-retry now deletions=2
+deletion-retry before release=204 sessions=0 deletions=1
+deletion-retry before deletions=1
