@@ -2567,13 +2567,12 @@ fn identity_matches(info: &serde_json::Value, query: &DiscoveryQuery) -> bool {
 /// Evaluates one full NFProfile document against the discovery query.
 /// Per TS 29.510, an NF profile that omits an attribute (sNssais, plmnList,
 /// DNN info) is not disqualified by the corresponding filter — absence means
-/// "serves any".
-fn profile_matches(
+/// "serves any". Returns the requester's access to a profile that matches.
+fn profile_matches<'a>(
     doc: &serde_json::Value,
     status: &str,
-    query: &DiscoveryQuery,
-    access: &Access<'_>,
-) -> bool {
+    query: &'a DiscoveryQuery,
+) -> Option<Access<'a>> {
     // target-nf-type and REGISTERED status are always required.
     if doc
         .get("nfType")
@@ -2581,10 +2580,10 @@ fn profile_matches(
         .map(str::to_uppercase)
         != Some(query.target_nf_type.to_uppercase())
     {
-        return false;
+        return None;
     }
     if status.to_uppercase() != "REGISTERED" {
-        return false;
+        return None;
     }
 
     if let Some(ref target_id) = query.target_nf_instance_id {
@@ -2593,13 +2592,13 @@ fn profile_matches(
             .and_then(|v| v.as_str())
             .is_some_and(|id| same_nf_instance_id(id, target_id))
         {
-            return false;
+            return None;
         }
     }
 
     if let Some(ref target_fqdn) = query.target_nf_fqdn {
         if doc.get("fqdn").and_then(|v| v.as_str()) != Some(target_fqdn.as_str()) {
-            return false;
+            return None;
         }
     }
 
@@ -2614,7 +2613,7 @@ fn profile_matches(
                     .any(|s| same_nf_set_id(s, want))
             });
         if !in_set {
-            return false;
+            return None;
         }
     }
 
@@ -2622,15 +2621,17 @@ fn profile_matches(
     // authorized to discover). With service-names, the profile must offer at
     // least one requested service the requester may access (NOTE 5, #2570).
     // Without, the query asks about the NF instance: the profile's list decides.
+    // It is made only for a profile that has passed the checks above.
+    let access = Access::new(doc, &query.requester_nf_type, &query.consumer);
     let names: Vec<&str> = query.service_names.iter().map(String::as_str).collect();
-    if !visible_to(doc, &names, access) {
-        return false;
+    if !visible_to(doc, &names, &access) {
+        return None;
     }
 
     // snssais: a profile that lists slices must serve one of those asked for.
     let slices = served_slices(doc, &query.snssais, &query.target_plmn_list);
     if slices.as_ref().is_some_and(Vec::is_empty) {
-        return false;
+        return None;
     }
 
     // target-plmn-list: when the profile advertises PLMNs, one must match.
@@ -2641,7 +2642,7 @@ fn profile_matches(
                     .iter()
                     .any(|p| query.target_plmn_list.iter().any(|q| plmn_eq(p, q)))
             {
-                return false;
+                return None;
             }
         }
     }
@@ -2649,7 +2650,7 @@ fn profile_matches(
     // dnn: a profile that lists DNNs must serve it, in a slice asked for if any is.
     if let Some(ref dnn) = query.dnn {
         if !serves_dnn(doc, dnn, slices.as_deref()) {
-            return false;
+            return None;
         }
     }
 
@@ -2657,7 +2658,7 @@ fn profile_matches(
     if !query.ml_analytics_info_list.is_empty()
         && !ml_analytics_list_matches(doc, &query.ml_analytics_info_list)
     {
-        return false;
+        return None;
     }
 
     // Identity selection (supi / gpsi / routing-indicator / group-id-list): one entry of
@@ -2665,15 +2666,15 @@ fn profile_matches(
     // profile without such data serves any.
     let infos = subscriber_infos(doc);
     if !infos.is_empty() && !infos.iter().any(|info| identity_matches(info, query)) {
-        return false;
+        return None;
     }
     // R32 on #1957: a profile over the pattern cap (one restored from before the cap) is
     // excluded rather than compiled.
     if (query.supi.is_some() || query.gpsi.is_some()) && too_many_range_patterns(doc) {
-        return false;
+        return None;
     }
 
-    true
+    Some(access)
 }
 
 /// The profile as the answer to `query` has it, or `None` when it does not match.
@@ -2685,10 +2686,7 @@ pub(crate) fn discovery_answer(
     status: &str,
     query: &DiscoveryQuery,
 ) -> Option<serde_json::Value> {
-    let access = Access::new(doc, &query.requester_nf_type, &query.consumer);
-    if !profile_matches(doc, status, query, &access) {
-        return None;
-    }
+    let access = profile_matches(doc, status, query)?;
     let names: Vec<&str> = query.service_names.iter().map(String::as_str).collect();
     let mut services = services_of(doc);
     services.retain(|s| is_named(s, &names) && access.to_service(s));
@@ -2776,10 +2774,9 @@ mod tests {
 
     use super::*;
 
-    /// `profile_matches` for the requester of the query.
+    /// Whether a profile matches the query.
     fn matches(doc: &serde_json::Value, status: &str, query: &DiscoveryQuery) -> bool {
-        let access = Access::new(doc, &query.requester_nf_type, &query.consumer);
-        profile_matches(doc, status, query, &access)
+        profile_matches(doc, status, query).is_some()
     }
 
     /// #1570: TS 29.510 Table 6.2.3.2.3.1-1 `ml-analytics-info-list`, the

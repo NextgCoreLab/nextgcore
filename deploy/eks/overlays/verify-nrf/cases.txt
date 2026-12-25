@@ -56,5 +56,5 @@ cut-not          cut            disc      target-nf-type=UDR&requester-nf-type=U
 token-some       token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-27&scope=ngmlc-loc  token for any-slice
 token-all        token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-28&scope=ngmlc-loc  token for all GMLC
 token-none       token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-27&scope=ngmlc-other  refused unauthorized_client
-token-slice      token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-28&scope=ngmlc-loc&requesterSnssaiList=[{"sst":27}]  refused unauthorized_client
+token-slice      token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-28&scope=ngmlc-loc&requesterSnssaiList=[{"sst":27}]  token for any-slice
 token-plmn       token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-28&scope=ngmlc-loc&requesterPlmn={"mcc":"001","mnc":"01"}  refused invalid_request

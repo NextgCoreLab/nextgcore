@@ -300,7 +300,7 @@ impl<'a> Access<'a> {
             consumer,
             same_plmn,
             same_snpn: snpns.iter().any(|s| held(snpn_key(s), &consumer.snpns)),
-            domains_readable: domain_patterns(profile).len() <= MAX_RANGE_PATTERNS_PER_PROFILE,
+            domains_readable: domain_pattern_count(profile) <= MAX_RANGE_PATTERNS_PER_PROFILE,
             of_profile: nothing,
         };
         access.of_profile = access.lists(profile);
@@ -392,6 +392,18 @@ pub(crate) fn domain_patterns(profile: &Value) -> Vec<(String, String)> {
         }
     }
     patterns
+}
+
+/// How many [`domain_patterns`] has, without copying them.
+fn domain_pattern_count(profile: &Value) -> usize {
+    let array = entries(profile, "nfServices").iter();
+    let map = profile.get("nfServiceList").and_then(Value::as_object);
+    let services = array.chain(map.into_iter().flat_map(|map| map.values()));
+    let lists = std::iter::once(profile).chain(services);
+    lists
+        .flat_map(|v| entries(v, "allowedNfDomains"))
+        .filter(|pattern| pattern.is_string())
+        .count()
 }
 
 /// Whether the profile or one of its services has the list `name`.

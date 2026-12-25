@@ -266,6 +266,16 @@ fn domain_patterns_match_whole_names_of_the_nrf_s_plmn() {
     };
     assert!(sees(&many(cap), &consumer));
     assert!(!sees(&many(cap + 1), &consumer));
+    for n in [1, cap] {
+        assert_eq!(
+            domain_pattern_count(&many(n)),
+            domain_patterns(&many(n)).len()
+        );
+    }
+    let mapped = json!({"nfServiceList": {"a": with(".*"), "b": with(".*")},
+                        "allowedNfDomains": [".*", 5]});
+    assert_eq!(domain_pattern_count(&mapped), 3);
+    assert_eq!(domain_patterns(&mapped).len(), 3);
     let violation = crate::nnrf_handler::range_pattern_violation;
     assert_eq!(violation(&many(cap)), None);
     let (at, _) = violation(&many(cap + 1)).expect("too many");

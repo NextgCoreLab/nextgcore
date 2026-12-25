@@ -73,10 +73,10 @@ fn stored_searches_are_bounded() {
         let matches = large(bytes);
         searches.store(Some(owner), &matches, 0..1, HOUR, at)
     };
-    assert_eq!(store("large", MAX_BYTES_PER_SEARCH, now), None);
-    let half = MAX_BYTES_PER_SEARCH / 2;
+    assert_eq!(store("large", MAX_BYTES_PER_CONSUMER, now), None);
+    let half = MAX_BYTES_PER_CONSUMER / 2;
     let stored = (0..20).filter(|n| store(&n.to_string(), half, now).is_some());
-    assert_eq!(stored.count(), MAX_BYTES / MAX_BYTES_PER_SEARCH * 2 - 1);
+    assert_eq!(stored.count(), MAX_BYTES / MAX_BYTES_PER_CONSUMER * 2 - 1);
     assert!(read(&other, "other"), "still there");
     assert!(
         store("late", half, now + HOUR * 2).is_some(),
@@ -84,6 +84,36 @@ fn stored_searches_are_bounded() {
     );
     let left = searches.by_id.lock().unwrap().len();
     assert_eq!(left, 1);
+}
+
+/// #2701: large results of one consumer take the place of its own oldest ones, as many as
+/// it needs, and leave room for the others.
+#[test]
+fn one_consumer_cannot_fill_the_store() {
+    let (searches, now) = (Searches::default(), Instant::now());
+    let store = |owner: &str, bytes: usize, n: u64| {
+        let matches = [json!({"nfInstanceId": "0", "x": "y".repeat(bytes)})];
+        let at = now + Duration::from_secs(n);
+        searches.store(Some(owner), &matches, 0..1, HOUR, at)
+    };
+    let quarter = MAX_BYTES_PER_CONSUMER / 4 - 100;
+    let own: Vec<String> = (0..20)
+        .map(|n| store("own", quarter, n).expect("stored"))
+        .collect();
+    let at = now + Duration::from_secs(60);
+    let left = |ids: &[String]| {
+        let read = |id: &&String| searches.read(id, Part::Answered, Some("own"), at).is_some();
+        ids.iter().filter(read).count()
+    };
+    assert_eq!((left(&own[..16]), left(&own[16..])), (0, 4));
+    let other = store("other", quarter * 4, 20);
+    assert!(other.is_some(), "there is room for another");
+    let next = store("own", quarter * 2, 21).expect("stored");
+    assert_eq!((left(&own[..18]), left(&own[18..])), (0, 2));
+    assert_eq!(left(&[next]), 1);
+    // One that cannot be stored at all takes no place.
+    assert_eq!(store("own", MAX_BYTES_PER_CONSUMER, 22), None);
+    assert_eq!(left(&own[18..]), 2);
 }
 
 #[test]

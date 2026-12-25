@@ -19,7 +19,8 @@
 #   cut            #2701  An answer cut by `limit` has the number of NFs that matched, and its
 #                         searchId gives them all, without one that fails the filter.
 #   token          #2709  A token for an NF type names the producers that allow the consumer when
-#                         others do not. A request beyond the registered profile gets none.
+#                         others do not. A slice that its registered profile does not have does not
+#                         count, and a PLMN that it does not have gets no token.
 #
 # cases.txt has the requests of each case and the answers. A case that fails does not stop
 # the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.

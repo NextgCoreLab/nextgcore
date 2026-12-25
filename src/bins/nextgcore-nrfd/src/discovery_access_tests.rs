@@ -127,8 +127,9 @@ async fn an_allowed_slice_decides_in_discovery_subscription_and_token() {
     gone(&[producer, in_slice, other, silent]);
 }
 
-/// #2709: a token request that names a PLMN or only slices its registered profile does
-/// not have is refused (TS 33.501 §13.4.1.1.2), though the producer allows everyone.
+/// #2709: a token request that names a PLMN its registered profile does not have is
+/// refused (TS 33.501 §13.4.1.1.2), though the producer allows everyone. Other slices than
+/// those of the profile only do not count, which matters to a producer with a list.
 #[tokio::test]
 async fn a_token_request_beyond_the_registered_profile_is_refused() {
     let producer = "27090002-0000-4000-8000-000000000001";
@@ -150,14 +151,7 @@ async fn a_token_request_beyond_the_registered_profile_is_refused() {
             json!({"requesterPlmnList": [plmn("70"), plmn("71")]}),
             Some("invalid_request"),
         ),
-        (
-            json!({"requesterSnssaiList": [{"sst": 27}, {"sst": 28}]}),
-            None,
-        ),
-        (
-            json!({"requesterSnssaiList": [{"sst": 28}]}),
-            Some("unauthorized_client"),
-        ),
+        (json!({"requesterSnssaiList": [{"sst": 28}]}), None),
     ] {
         let mut token = json!({
             "grant_type": "client_credentials", "nfInstanceId": consumer, "nfType": "PCF",

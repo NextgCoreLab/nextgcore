@@ -8,13 +8,14 @@ use std::ops::Range;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// The bytes of all stored results together, and of one. A result over them is not
-/// stored: the answer then has `numNfInstComplete` and no `searchId`. Our values.
+/// The bytes of all stored results together. A result for which there is no room is not
+/// stored: the answer then has `numNfInstComplete` and no `searchId`. Our value.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_BYTES_PER_SEARCH: usize = 8 * 1024 * 1024;
-/// How many results are stored for one consumer; the next takes the place of its oldest.
-/// The consumers without a proven identity count as one. Our value.
+/// How many results are stored for one consumer, and their bytes together; the next takes
+/// the place of its oldest ones. The consumers without a proven identity count as one. Our
+/// values.
 const MAX_SEARCHES_PER_CONSUMER: usize = 16;
+const MAX_BYTES_PER_CONSUMER: usize = 8 * 1024 * 1024;
 /// How many are stored in all. Our value.
 const MAX_SEARCHES: usize = 1024;
 
@@ -66,7 +67,7 @@ impl Searches {
         for profile in matches {
             let profile = profile.to_string().into_boxed_str();
             bytes += profile.len();
-            if bytes > MAX_BYTES_PER_SEARCH {
+            if bytes > MAX_BYTES_PER_CONSUMER {
                 return None;
             }
             profiles.push(profile);
@@ -74,22 +75,28 @@ impl Searches {
 
         let mut by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
         by_id.retain(|_, s| s.ends > now);
-        let (mut own, mut oldest, mut held) = (0, None, 0);
-        for (id, search) in by_id.iter() {
-            held += search.bytes;
-            if search.owner.as_deref() == owner {
-                own += 1;
-                if oldest.as_ref().is_none_or(|(at, _)| search.stored < *at) {
-                    oldest = Some((search.stored, id.clone()));
-                }
-            }
+        let mut held: usize = by_id.values().map(|s| s.bytes).sum();
+        let mut own: Vec<(Instant, usize, String)> = by_id
+            .iter()
+            .filter(|(_, s)| s.owner.as_deref() == owner)
+            .map(|(id, s)| (s.stored, s.bytes, id.clone()))
+            .collect();
+        own.sort_unstable();
+        let (mut left, mut own_bytes) = (own.len(), own.iter().map(|s| s.1).sum::<usize>());
+        let mut replaced = own.iter();
+        while left >= MAX_SEARCHES_PER_CONSUMER || own_bytes + bytes > MAX_BYTES_PER_CONSUMER {
+            let (_, freed, _) = replaced.next()?;
+            left -= 1;
+            own_bytes -= freed;
+            held -= freed;
         }
-        if own >= MAX_SEARCHES_PER_CONSUMER {
-            let replaced = oldest.and_then(|(_, id)| by_id.remove(&id));
-            held -= replaced.map_or(0, |s| s.bytes);
-        }
-        if by_id.len() >= MAX_SEARCHES || held + bytes > MAX_BYTES {
+        let kept = replaced.len();
+        let replaced = &own[..own.len() - kept];
+        if by_id.len() - replaced.len() >= MAX_SEARCHES || held + bytes > MAX_BYTES {
             return None;
+        }
+        for (_, _, id) in replaced {
+            by_id.remove(id);
         }
         let id = uuid::Uuid::new_v4().to_string();
         let search = Search {
