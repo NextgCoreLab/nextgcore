@@ -204,6 +204,19 @@ impl MovedResources {
         }
     }
 
+    /// `answer` (201) says that a request to `uri` at `root` created a resource. An entry
+    /// under its ID is about an earlier one, which ended without this client. With
+    /// `at_root` it is at the old place, and so is what `uri` itself is about.
+    pub(crate) fn forget_former(&self, root: &str, uri: &str, answer: &SbiResponse, at_root: bool) {
+        let location = answer.http.get_header("Location").map(|l| l.trim());
+        if let Some(resource) = location.and_then(|l| created_path(path_of(uri), l)) {
+            self.forget(root, &resource);
+        }
+        if at_root {
+            self.forget(root, uri);
+        }
+    }
+
     /// A request to `uri` at `root` was redirected to `new_uri` at `target`, where
     /// `producer` gave `answer`. Remember the new place of the resource it is about, or
     /// of the one it created.
@@ -270,10 +283,26 @@ fn created(
     } else {
         format!("{}{location}", target.base_uri())
     };
-    let id = path_of(&uri).trim_end_matches('/').rsplit('/').next()?;
+    Some((created_path(collection, &uri)?, uri))
+}
+
+/// The path in `collection` of the resource at `location`. `None` in a deeper collection
+/// than `/{api}/{version}/{collection}`.
+fn created_path(collection: &str, location: &str) -> Option<String> {
+    let id = path_of(location).trim_end_matches('/').rsplit('/').next()?;
     let resource = format!("{}/{id}", collection.trim_end_matches('/'));
-    // A collection such as `/{api}/{version}/{collection}`, no deeper one.
-    (split_resource(&resource)?.1.is_empty()).then_some((resource, uri))
+    split_resource(&resource)?.1.is_empty().then_some(resource)
+}
+
+/// Whether a success of `request` ends the resource it is about: `DELETE`, or the
+/// `release` of an SM context or PDU session (TS 29.502 §5.2.2.4, §5.2.2.9).
+pub(crate) fn ends_resource(request: &SbiRequest) -> bool {
+    let path = path_of(&request.header.uri).trim_end_matches('/');
+    match request.header.method.to_ascii_uppercase().as_str() {
+        "DELETE" => true,
+        "POST" => path.ends_with("/release"),
+        _ => false,
+    }
 }
 
 /// This process's moved resources: many NFs build a new client for each call.
@@ -347,6 +376,38 @@ mod tests {
         assert!(elsewhere.is_none());
         m.forget(ROOT, "/a/v1/c/7/x");
         assert_eq!(found(&m, "/a/v1/c/7"), None);
+    }
+
+    #[test]
+    fn a_creation_ends_what_is_known_of_the_same_id() {
+        let known = |uri: &str, location: Option<&str>, at_root| {
+            let m = MovedResources::default();
+            let done = SbiResponse::with_status(200);
+            learn(&m, "/a/v1/c/7", "http://new:80/a/v1/c/7", &done);
+            let answer = SbiResponse::with_status(201);
+            let answer = match location {
+                Some(l) => answer.with_header("Location", l),
+                None => answer,
+            };
+            m.forget_former(ROOT, uri, &answer, at_root);
+            found(&m, "/a/v1/c/7").is_some()
+        };
+        for at_root in [true, false] {
+            assert!(!known("/a/v1/c", Some("/a/v1/c/7"), at_root));
+            assert!(!known(
+                "/a/v1/c",
+                Some("https://public/x/a/v1/c/7/"),
+                at_root
+            ));
+            assert!(known("/a/v1/c", Some("/a/v1/c/8"), at_root));
+            assert!(known("/a/v1/d", Some("/a/v1/d/7"), at_root));
+            assert!(known("/a/v1/c", None, at_root));
+        }
+        // `PUT` of the resource, and a creation below it.
+        for (uri, location) in [("/a/v1/c/7", None), ("/a/v1/c/7/s", Some("/a/v1/c/7/s/1"))] {
+            assert!(!known(uri, location, true));
+            assert!(known(uri, location, false));
+        }
     }
 
     #[test]

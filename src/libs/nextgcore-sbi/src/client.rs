@@ -1744,6 +1744,8 @@ impl SbiClient {
         let mut led_to: Option<crate::redirect::Producer> = None;
         // The request as it is without what is known of the resource's new place.
         let mut unmoved: Option<SbiRequest> = None;
+        // The new place's answer that the resource is not there, while the old one is asked.
+        let mut not_there: Option<(SbiResponse, ConnectTarget)> = None;
         if let Some((uri, moved)) = own_rule
             .then(|| moved_resources().find(&root, &request))
             .flatten()
@@ -1767,10 +1769,30 @@ impl SbiClient {
                             target = None;
                             continue;
                         }
-                        None => return Err(e),
+                        None => {
+                            // The old place is out of service: the answer that there is stands.
+                            return match not_there.take().filter(|_| e.is_undelivered()) {
+                                Some((answer, from)) => {
+                                    *moved_to = Some(from);
+                                    Ok(answer)
+                                }
+                                None => Err(e),
+                            };
+                        }
                     }
                 }
             };
+
+            // Not at the place remembered. The resource can be at the old one, as one
+            // entry can cover several, and nothing was carried out.
+            if matches!(response.status, 404 | 410) {
+                if let Some(original) = unmoved.take() {
+                    moved_resources().forget(&root, &asked_uri);
+                    not_there = target.take().map(|from| (response, from));
+                    request = original;
+                    continue;
+                }
+            }
 
             // sbi-04: follow a 307/308 redirect when a budget remains.
             if self.follow_redirects && matches!(response.status, 307 | 308) {
@@ -1843,10 +1865,15 @@ impl SbiClient {
                 }
             }
 
+            if own_rule && response.status == 201 {
+                // What had this ID before is no more, wherever it was.
+                let at_root = led_to.is_none() && unmoved.is_none();
+                moved_resources().forget_former(&root, &asked_uri, &response, at_root);
+            }
             if let (true, Some(target)) = (own_rule, &target) {
                 let gone = matches!(response.status, 404 | 410)
-                    || (request.header.method.eq_ignore_ascii_case("DELETE")
-                        && (200..300).contains(&response.status));
+                    || ((200..300).contains(&response.status)
+                        && crate::redirect::ends_resource(&request));
                 match led_to {
                     Some(producer) if !gone => moved_resources().learn(
                         &root,

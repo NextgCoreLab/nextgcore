@@ -145,16 +145,122 @@ async fn a_moved_context_is_followed_and_then_asked_for_at_its_new_place() {
     old.client().send_request(modify("8")).await.expect("sent");
     assert_eq!(old.asked(), [format!("POST {CONTEXTS}/8/modify")]);
 
-    // The new producer does not have it any more: the next request asks the old one.
+    old.stop().await;
+    new.stop().await;
+}
+
+/// The place remembered does not have the resource: the old one has the last word, with
+/// the request as the caller made it.
+#[tokio::test]
+async fn a_resource_that_is_not_at_its_new_place_is_asked_for_at_the_old_one() {
+    let _turn = turn().await;
+    let new = Smf::start(|_| SbiResponse::with_status(200)).await;
+    let old = Smf::start(to_port(new.port)).await;
+    new.known_as("smf-new", SbiServiceType::NsmfPdusession)
+        .await;
+    let ask = || async { old.client().send_request(modify("7")).await.unwrap().status };
+    for (not_there, at_old) in [(404, 204), (410, 404), (404, 503)] {
+        new.now(|_| SbiResponse::with_status(200));
+        old.now(to_port(new.port));
+        assert_eq!(ask().await, 200);
+        (old.asked(), new.asked());
+        new.now(move |_| SbiResponse::with_status(not_there));
+        old.now(move |_| SbiResponse::with_status(at_old));
+        assert_eq!(ask().await, at_old);
+        assert_eq!(new.asked().len(), 1);
+        {
+            let seen = old.seen.lock().expect("seen");
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].header.uri, format!("{CONTEXTS}/7/modify"));
+            let body = seen[0].http.content.as_deref();
+            assert_eq!(body, Some(r#"{"upCnxState":"ACTIVATING"}"#));
+        }
+        // The new place is forgotten.
+        assert_eq!(ask().await, at_old);
+        assert_eq!(new.asked(), Vec::<String>::new());
+        old.asked();
+    }
+
+    // The old one leads there again: that answer counts, and there is no third round.
+    new.now(|_| SbiResponse::with_status(200));
+    old.now(to_port(new.port));
+    assert_eq!(ask().await, 200);
+    (old.asked(), new.asked());
     new.now(|_| SbiResponse::with_status(404));
-    let gone = old.client().send_request(modify("7")).await.expect("sent");
-    assert_eq!(gone.status, 404);
+    assert_eq!(ask().await, 404);
+    assert_eq!((old.asked().len(), new.asked().len()), (1, 2));
+
+    // The old one is out of service: the answer of the new one is all there is.
+    new.now(|_| SbiResponse::with_status(200));
+    assert_eq!(ask().await, 200);
+    new.now(|_| SbiResponse::with_status(404));
+    let (client, port) = (old.client(), old.port);
+    old.stop().await;
+    let answer = client.send_request(modify("7")).await.expect("an answer");
+    assert_eq!(answer.status, 404);
+    assert!(!global_context().endpoint_held_down("127.0.0.1", port));
+    new.stop().await;
+}
+
+/// The old producer gives the ID of a context that moved and ended to a new one, which is
+/// at the old producer.
+#[tokio::test]
+async fn an_id_that_the_old_producer_uses_again_is_asked_for_there() {
+    let _turn = turn().await;
+    let new = Smf::start(|_| SbiResponse::with_status(200)).await;
+    let old = Smf::start(to_port(new.port)).await;
+    new.known_as("smf-new", SbiServiceType::NsmfPdusession)
+        .await;
+    let send = |request: SbiRequest| {
+        let client = old.client();
+        async move { client.send_request(request).await.expect("sent").status }
+    };
+    let release = || SbiRequest::post(format!("{CONTEXTS}/1/release"));
+    let create = || SbiRequest::post(CONTEXTS).with_body("{}", "application/json");
+    let replace = || SbiRequest::put(format!("{CONTEXTS}/1")).with_body("{}", "application/json");
+    let port = old.port;
+    for (what, ends, creates) in [
+        ("released", Some(release()), None),
+        ("released, then created", Some(release()), Some(create())),
+        ("created", None, Some(create())),
+    ] {
+        old.now(to_port(new.port));
+        assert_eq!(send(modify("1")).await, 200);
+        assert_eq!(send(modify("1")).await, 200);
+        assert_eq!(old.asked().len(), 1, "{what}: it is remembered");
+        if let Some(release) = ends {
+            assert_eq!(send(release).await, 200);
+            assert_eq!(old.asked(), Vec::<String>::new());
+        }
+        new.asked();
+        old.now(move |req| match req.header.uri.as_str() {
+            CONTEXTS => SbiResponse::with_status(201)
+                .with_header("Location", format!("http://127.0.0.1:{port}{CONTEXTS}/1")),
+            _ => SbiResponse::with_status(204),
+        });
+        if let Some(create) = creates {
+            assert_eq!(send(create).await, 201);
+        }
+        assert_eq!(send(modify("1")).await, 204, "{what}");
+        assert_eq!(new.asked(), Vec::<String>::new(), "{what}");
+        old.asked();
+    }
+
+    // A release that is itself redirected leaves nothing to remember, a failed one does.
+    old.now(to_port(new.port));
+    assert_eq!(send(release()).await, 200);
+    assert_eq!(send(modify("1")).await, 200);
+    assert_eq!(old.asked().len(), 2);
+    new.now(|_| SbiResponse::with_status(503));
+    assert_eq!(send(release()).await, 503);
+    new.now(|_| SbiResponse::with_status(200));
+    assert_eq!(send(modify("1")).await, 200);
     assert_eq!(old.asked(), Vec::<String>::new());
-    old.now(|_| SbiResponse::with_status(204));
-    assert_eq!(
-        old.client().send_request(modify("7")).await.unwrap().status,
-        204
-    );
+    // Replaced at its new place: still there.
+    new.now(|_| SbiResponse::with_status(201));
+    assert_eq!(send(replace()).await, 201);
+    assert_eq!(send(modify("1")).await, 201);
+    assert_eq!(old.asked(), Vec::<String>::new());
     old.stop().await;
     new.stop().await;
 }
