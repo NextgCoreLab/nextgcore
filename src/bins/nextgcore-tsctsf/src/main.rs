@@ -68,6 +68,7 @@ use std::time::Duration;
 
 mod actuation; // #284: derivation + PCF actuation for stored TSC configurations
 mod context;
+mod notifier; // #3127: notifications, sent without holding up the answer
 mod reconcile; // #1817: PCF app-session Deletes that outlived their retry budget
 
 pub use context::*;
@@ -690,7 +691,7 @@ async fn handle_config_create(request: &SbiRequest) -> SbiResponse {
     // switch clear this is a no-op and the response below is byte-identical to
     // #113's.
     actuate_time_sync_create(&config_id, &config).await;
-    report_capability_change().await;
+    report_capability_change();
     SbiResponse::with_status(201)
         .with_header("Location", location.clone())
         .with_json_body(&config_body(&config_id, &data, &location))
@@ -785,55 +786,127 @@ fn owned_config(
     }
 }
 
+/// The JSON object in the body of an update.
+fn update_members(request: &SbiRequest) -> Result<serde_json::Value, Box<SbiResponse>> {
+    parse_typed_body::<serde_json::Value>(request).map(|(data, _)| data)
+}
+
+/// The lock of the resource `id`: its updates and its removal come one after the
+/// other, so what the PCF was told is what gets stored. Two resources can share
+/// one, which only makes the second wait.
+async fn resource_lock(id: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    use std::hash::{Hash, Hasher};
+    static LOCKS: [tokio::sync::Mutex<()>; 64] = [const { tokio::sync::Mutex::const_new(()) }; 64];
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut hasher);
+    LOCKS[(hasher.finish() % 64) as usize].lock().await
+}
+
+/// Run an update on a task of its own, so that a consumer that goes away does
+/// not leave the PCF with something else than the stored resource.
+async fn run_update(
+    update: impl std::future::Future<Output = SbiResponse> + Send + 'static,
+) -> SbiResponse {
+    spawn_detached(update)
+        .await
+        .unwrap_or_else(|_| send_internal_error("the update did not finish"))
+}
+
+/// #3124: the answer to an update that the PCF does not have. Nothing was
+/// stored.
+fn not_authorised(why: &actuation::NotAuthorised) -> SbiResponse {
+    use actuation::NotAuthorised;
+    match why {
+        NotAuthorised::Refused {
+            status: status @ (400 | 403),
+            cause,
+        } => send_error(
+            *status,
+            if *status == 400 {
+                "Bad Request"
+            } else {
+                "Forbidden"
+            },
+            "the PCF refused the update; the old values stay",
+            cause.as_deref(),
+        ),
+        NotAuthorised::Refused { status, .. } => send_internal_error(&format!(
+            "the PCF answered the update with {status}; the old values stay"
+        )),
+        NotAuthorised::Unreachable => send_error(
+            504,
+            "Gateway Timeout",
+            "the PCF did not take the update; the old values stay",
+            Some("TARGET_NF_NOT_REACHABLE"),
+        ),
+    }
+}
+
+/// Take a time-sync configuration to `updated`: at the PCF, in the store, and to
+/// its notification target. The caller holds its [`resource_lock`].
+async fn commit_config(updated: context::TimeSyncConfig) -> SbiResponse {
+    let ctx = tsctsf_self();
+    let id = updated.id.clone();
+    let gone = || {
+        send_not_found(
+            &format!("Configuration {id} not found"),
+            Some("CONFIG_NOT_FOUND"),
+        )
+    };
+    if actuation::enabled() {
+        let Some(before) = ctx.read().ok().and_then(|c| c.config_find(&id)) else {
+            return gone();
+        };
+        let (before, after) = (
+            time_sync_app_session(&before.config),
+            time_sync_app_session(&updated.config),
+        );
+        if let Err(why) = actuation::policy_authorization_update(&id, before, after).await {
+            return not_authorised(&why);
+        }
+    }
+    if !ctx.read().is_ok_and(|c| c.config_store(updated.clone())) {
+        return gone();
+    }
+    let self_link = format!("/ntsctsf-time-synchronization/v1/configuration/{id}");
+    let body = updated_config_body(&updated, &self_link);
+    // ConfigUpdateNotify (§5.2.27.2.5): the configuration changed, so tell whoever
+    // asked to be told.
+    notify_config_update(&updated, &body);
+    report_capability_change();
+    log::info!("Time-sync configuration updated: id={id}");
+    SbiResponse::with_status(200)
+        .with_json_body(&body)
+        .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
 async fn handle_config_update(config_id: &str, request: &SbiRequest) -> SbiResponse {
     if let Err(refused) = owned_config(config_id, request, "ConfigUpdate") {
         return *refused;
     }
-    let Some(body) = &request.http.content else {
-        return send_bad_request("Missing request body", Some("MISSING_BODY"));
+    let data = match update_members(request) {
+        Ok(data) => data,
+        Err(refused) => return *refused,
     };
-    let data: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(e) => {
-            return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_MSG_FORMAT"))
+    let config_id = config_id.to_string();
+    run_update(async move {
+        let _one_at_a_time = resource_lock(&config_id).await;
+        let updated = match tsctsf_self().read() {
+            Ok(c) => c.config_updated(&config_id, &data),
+            Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
+        };
+        match updated {
+            Some(Ok(updated)) => commit_config(updated).await,
+            // An update that blanks the notification target address, for example,
+            // would leave a configuration that can never notify.
+            Some(Err(err)) => send_bad_request(&err.detail(), Some(err.cause())),
+            None => send_not_found(
+                &format!("Configuration {config_id} not found"),
+                Some("CONFIG_NOT_FOUND"),
+            ),
         }
-    };
-    if !data.is_object() {
-        return send_bad_request(
-            "request body must be a JSON object",
-            Some("INVALID_MSG_FORMAT"),
-        );
-    }
-
-    let ctx = tsctsf_self();
-    let updated = match ctx.read() {
-        Ok(c) => c.config_update(config_id, &data),
-        Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
-    };
-    let Some(updated) = updated else {
-        return send_not_found(
-            &format!("Configuration {config_id} not found"),
-            Some("CONFIG_NOT_FOUND"),
-        );
-    };
-    // The merge must not be able to produce an invalid configuration: an update
-    // that blanks the notification target address would leave a configuration that
-    // can never notify, which is what the validation exists to prevent.
-    if let Err(err) = updated.config.validate() {
-        return send_bad_request(&err.detail(), Some(err.cause()));
-    }
-
-    let self_link = format!("/ntsctsf-time-synchronization/v1/configuration/{config_id}");
-    let body = updated_config_body(&updated, &self_link);
-    // ConfigUpdateNotify (§5.2.27.2.5): the configuration changed, so tell whoever
-    // asked to be told. Awaited so the notification is on the wire before the 200,
-    // which is what makes the test able to observe it without a sleep.
-    notify_config_update(&updated, &body).await;
-
-    log::info!("Time-sync configuration updated: id={config_id}");
-    SbiResponse::with_status(200)
-        .with_json_body(&body)
-        .unwrap_or_else(|_| SbiResponse::with_status(200))
+    })
+    .await
 }
 
 /// PUT /ntsctsf-time-synchronization/v1/configuration/{configId} — ConfigUpdate as
@@ -852,26 +925,22 @@ async fn handle_config_replace(config_id: &str, request: &SbiRequest) -> SbiResp
     let mut config = config;
     config.raw = data;
 
-    let ctx = tsctsf_self();
-    let updated = match ctx.read() {
-        Ok(c) => c.config_replace(config_id, config),
-        Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
-    };
-    let Some(updated) = updated else {
-        return send_not_found(
-            &format!("Configuration {config_id} not found"),
-            Some("CONFIG_NOT_FOUND"),
-        );
-    };
-
-    let self_link = format!("/ntsctsf-time-synchronization/v1/configuration/{config_id}");
-    let body = updated_config_body(&updated, &self_link);
-    notify_config_update(&updated, &body).await;
-
-    log::info!("Time-sync configuration replaced: id={config_id}");
-    SbiResponse::with_status(200)
-        .with_json_body(&body)
-        .unwrap_or_else(|_| SbiResponse::with_status(200))
+    let config_id = config_id.to_string();
+    run_update(async move {
+        let _one_at_a_time = resource_lock(&config_id).await;
+        let stored = match tsctsf_self().read() {
+            Ok(c) => c.config_find(&config_id),
+            Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
+        };
+        match stored {
+            Some(stored) => commit_config(context::TimeSyncConfig { config, ..stored }).await,
+            None => send_not_found(
+                &format!("Configuration {config_id} not found"),
+                Some("CONFIG_NOT_FOUND"),
+            ),
+        }
+    })
+    .await
 }
 
 /// Render a stored configuration, merging the typed members over the body as
@@ -925,9 +994,12 @@ async fn handle_config_delete(config_id: &str, request: &SbiRequest) -> SbiRespo
         return *refused;
     }
     let ctx = tsctsf_self();
-    let removed = match ctx.read() {
-        Ok(c) => c.config_remove(config_id),
-        Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
+    let removed = {
+        let _after_an_update = resource_lock(config_id).await;
+        match ctx.read() {
+            Ok(c) => c.config_remove(config_id),
+            Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
+        }
     };
     match removed {
         Some(_) => {
@@ -937,7 +1009,7 @@ async fn handle_config_delete(config_id: &str, request: &SbiRequest) -> SbiRespo
             if actuation::enabled() {
                 actuation::policy_authorization_delete(config_id).await;
             }
-            report_capability_change().await;
+            report_capability_change();
             SbiResponse::with_status(204)
         }
         None => send_not_found(
@@ -976,9 +1048,10 @@ async fn handle_caps_subscribe(request: &SbiRequest) -> SbiResponse {
     };
     let created = match created {
         Ok(sub) => sub,
-        Err(err @ TsctsfContextError::MaxConfigsReached) => {
-            return send_error(507, "Insufficient Storage", err.detail(), Some(err.cause()))
-        }
+        Err(
+            err @ (TsctsfContextError::MaxConfigsReached
+            | TsctsfContextError::MaxPerConsumerReached),
+        ) => return send_error(507, "Insufficient Storage", err.detail(), Some(err.cause())),
         Err(err) => return send_internal_error(err.detail()),
     };
 
@@ -1154,29 +1227,33 @@ async fn handle_asti_update(config_id: &str, request: &SbiRequest) -> SbiRespons
     if let Err(refused) = owned_asti(config_id, request, "ASTI_Update") {
         return *refused;
     }
-    let Some(body) = &request.http.content else {
-        return send_bad_request("Missing request body", Some("MISSING_BODY"));
+    let data = match update_members(request) {
+        Ok(data) => data,
+        Err(refused) => return *refused,
     };
-    let data: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(e) => {
-            return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_MSG_FORMAT"))
-        }
+    let _one_at_a_time = resource_lock(config_id).await;
+    let gone = || {
+        send_not_found(
+            &format!("ASTI configuration {config_id} not found"),
+            Some("CONFIG_NOT_FOUND"),
+        )
     };
     let ctx = tsctsf_self();
     let updated = match ctx.read() {
-        Ok(c) => c.asti_update(config_id, &data),
+        Ok(c) => c.asti_updated(config_id, &data),
         Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
     };
-    let Some(updated) = updated else {
-        return send_not_found(
-            &format!("ASTI configuration {config_id} not found"),
-            Some("CONFIG_NOT_FOUND"),
-        );
+    let updated = match updated {
+        Some(Ok(updated)) => updated,
+        Some(Err(err)) => return send_bad_request(&err.detail(), Some(err.cause())),
+        None => return gone(),
     };
+    if !ctx.read().is_ok_and(|c| c.asti_store(updated.clone())) {
+        return gone();
+    }
     // ASTI_UpdateNotify (§5.2.27.4, "UpdateNotify"): the configuration changed, so
     // tell the target the create registered, if any.
-    notify_asti_update(&updated).await;
+    notify_asti_update(&updated);
     log::info!("ASTI configuration updated: id={config_id}");
     SbiResponse::with_status(200)
         .with_json_body(&updated)
@@ -1248,10 +1325,10 @@ async fn handle_qos_tsc_create(request: &SbiRequest) -> SbiResponse {
         created.transaction_ref_id,
         created.af_id
     );
-    // #284: a QoS/TSC session carries a UE address as a mandated input, so its
-    // actuation is unconditional -- unlike a time-sync configuration's.
+    // #284: one without a UE address or a notification target (#3126) is not
+    // actuated.
     if actuation::enabled() {
-        match actuation::build_qos_tsc_app_session(&created, &qos_tsc_notif_uri(&created)) {
+        match qos_tsc_app_session(&created) {
             Ok(asc) => {
                 actuation::policy_authorization_create(
                     &created.transaction_ref_id,
@@ -1323,29 +1400,49 @@ async fn handle_qos_tsc_update(transaction_id: &str, request: &SbiRequest) -> Sb
     if let Err(refused) = owned_qos_tsc(transaction_id, request, "Update") {
         return *refused;
     }
-    let Some(body) = &request.http.content else {
-        return send_bad_request("Missing request body", Some("MISSING_BODY"));
+    let data = match update_members(request) {
+        Ok(data) => data,
+        Err(refused) => return *refused,
     };
-    let data: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(e) => {
-            return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_MSG_FORMAT"))
-        }
-    };
-    let ctx = tsctsf_self();
-    let updated = match ctx.read() {
-        Ok(c) => c.qos_tsc_update(transaction_id, &data),
-        Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
-    };
-    let Some(updated) = updated else {
-        return send_not_found(
+    let transaction_id = transaction_id.to_string();
+    run_update(async move { update_qos_tsc(&transaction_id, &data).await }).await
+}
+
+async fn update_qos_tsc(transaction_id: &str, data: &serde_json::Value) -> SbiResponse {
+    let _one_at_a_time = resource_lock(transaction_id).await;
+    let gone = || {
+        send_not_found(
             &format!("Transaction {transaction_id} not found"),
             Some("TRANSACTION_NOT_FOUND"),
-        );
+        )
     };
+    let ctx = tsctsf_self();
+    let (before, updated) = match ctx.read() {
+        Ok(c) => (
+            c.qos_tsc_find(transaction_id),
+            c.qos_tsc_updated(transaction_id, data),
+        ),
+        Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
+    };
+    let (before, updated) = match (before, updated) {
+        (Some(before), Some(Ok(updated))) => (before, updated),
+        (_, Some(Err(err))) => return send_bad_request(&err.detail(), Some(err.cause())),
+        _ => return gone(),
+    };
+    if actuation::enabled() {
+        let (before, after) = (qos_tsc_app_session(&before), qos_tsc_app_session(&updated));
+        if let Err(why) =
+            actuation::policy_authorization_update(transaction_id, before, after).await
+        {
+            return not_authorised(&why);
+        }
+    }
+    if !ctx.read().is_ok_and(|c| c.qos_tsc_store(updated.clone())) {
+        return gone();
+    }
     // Notify (§5.2.27.3): the authorised QoS changed, so tell the subscribers
     // this session is reported to.
-    notify_qos_tsc_subscribers(transaction_id, &updated).await;
+    notify_qos_tsc_subscribers(transaction_id, &updated);
     log::info!("QoS/TSC assistance session updated: transaction={transaction_id}");
     SbiResponse::with_status(200)
         .with_json_body(&updated)
@@ -1359,9 +1456,12 @@ async fn handle_qos_tsc_delete(transaction_id: &str, request: &SbiRequest) -> Sb
         return *refused;
     }
     let ctx = tsctsf_self();
-    let removed = match ctx.read() {
-        Ok(c) => c.qos_tsc_remove(transaction_id),
-        Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
+    let removed = {
+        let _after_an_update = resource_lock(transaction_id).await;
+        match ctx.read() {
+            Ok(c) => c.qos_tsc_remove(transaction_id),
+            Err(_) => return send_internal_error("TSCTSF context lock poisoned"),
+        }
     };
     match removed {
         Some(_) => {
@@ -1396,6 +1496,19 @@ fn time_sync_notif_uri(cfg: &context::TimeSyncExposureConfig) -> String {
 /// The same for a QoS/TSC session, which types its target as optional.
 fn qos_tsc_notif_uri(session: &context::QosTscSession) -> String {
     session.notification_target_addr.clone().unwrap_or_default()
+}
+
+/// The body for the PCF for a time-sync configuration, or why there is none.
+fn time_sync_app_session(
+    cfg: &context::TimeSyncExposureConfig,
+) -> Result<serde_json::Value, String> {
+    let derived = actuation::derive_tsn_management(cfg);
+    actuation::build_time_sync_app_session(cfg, &derived, &time_sync_notif_uri(cfg))
+}
+
+/// The same for a QoS/TSC session.
+fn qos_tsc_app_session(session: &context::QosTscSession) -> Result<serde_json::Value, String> {
+    actuation::build_qos_tsc_app_session(session, &qos_tsc_notif_uri(session))
 }
 
 /// Actuate a time-sync create: derive, then authorise with the PCF.
@@ -1435,7 +1548,7 @@ async fn actuate_time_sync_create(config_id: &str, cfg: &context::TimeSyncExposu
 /// This is the in-tree capability SOURCE that #113's `admin/capability-change`
 /// route stood in for. It fires on a change, not on every request: a create that
 /// alters nothing about the derived capabilities must not wake every subscriber.
-async fn report_capability_change() {
+fn report_capability_change() {
     if !actuation::enabled() {
         return;
     }
@@ -1445,7 +1558,7 @@ async fn report_capability_change() {
     };
     let caps = actuation::derive_capabilities(&configs);
     if actuation::capabilities_changed(&caps) {
-        let notified = notify_capability_change(&caps).await;
+        let notified = notify_capability_change(&caps);
         log::info!("CapsNotify (derived capability change): {notified} subscriber(s)");
     }
 }
@@ -1481,9 +1594,10 @@ async fn handle_qos_tsc_subscribe(request: &SbiRequest) -> SbiResponse {
     };
     let created = match created {
         Ok(s) => s,
-        Err(err @ TsctsfContextError::MaxConfigsReached) => {
-            return send_error(507, "Insufficient Storage", err.detail(), Some(err.cause()))
-        }
+        Err(
+            err @ (TsctsfContextError::MaxConfigsReached
+            | TsctsfContextError::MaxPerConsumerReached),
+        ) => return send_error(507, "Insufficient Storage", err.detail(), Some(err.cause())),
         Err(err) => return send_internal_error(err.detail()),
     };
 
@@ -1572,14 +1686,20 @@ async fn handle_qos_tsc_unsubscribe(subscription_id: &str, request: &SbiRequest)
 /// Best-effort: a failure is logged and never propagated to the consumer whose
 /// request triggered it. The alternative would let an unreachable AF fail the
 /// operation that changed the configuration, which is a worse outcome than a
-/// missed notification.
-async fn post_notification(target: &str, kind: &str, body: &serde_json::Value) {
+/// missed notification. True when the target answered, whatever its status.
+///
+/// The address is logged without its path, where a consumer puts a secret token
+/// (#3128).
+async fn post_notification(target: &str, kind: &str, body: &serde_json::Value) -> bool {
     use nextgcore_sbi::constants::content_type;
     use nextgcore_sbi::message::SbiRequest as SReq;
 
     let Some((host, port, path)) = split_target(target) else {
-        log::warn!("{kind}: notification target '{target}' is not a usable URI; not sent");
-        return;
+        log::warn!(
+            "{kind}: notification target {} is not a usable URI; not sent",
+            loggable_target(target)
+        );
+        return false;
     };
     let request = SReq::post(&path).with_body(body.to_string(), content_type::APPLICATION_JSON);
     let client = nextgcore_sbi::client::SbiClient::new(
@@ -1588,9 +1708,24 @@ async fn post_notification(target: &str, kind: &str, body: &serde_json::Value) {
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
     match client.send_request(request).await {
-        Ok(resp) => log::info!("{kind} → {host}:{port}{path}: status={}", resp.status),
-        Err(e) => log::warn!("{kind} → {host}:{port}{path} failed: {e}"),
+        Ok(resp) => {
+            log::info!(
+                "{kind} → {}: status={}",
+                loggable_target(target),
+                resp.status
+            );
+            true
+        }
+        Err(e) => {
+            log::warn!("{kind} → {} failed: {e}", loggable_target(target));
+            false
+        }
     }
+}
+
+/// #3128: a notification target as it may be logged.
+fn loggable_target(target: &str) -> String {
+    nextgcore_sbi::log_redact::target_origin(target)
 }
 
 /// Split a notification target address into (host, port, path).
@@ -1626,7 +1761,7 @@ fn split_target(target: &str) -> Option<(String, u16, String)> {
 
 /// ConfigUpdateNotify (§5.2.27.2.5): tell the configuration's notification target
 /// that it changed.
-async fn notify_config_update(stored: &context::TimeSyncConfig, body: &serde_json::Value) {
+fn notify_config_update(stored: &context::TimeSyncConfig, body: &serde_json::Value) {
     let target = stored.config.notification_target_addr.clone();
     if target.trim().is_empty() {
         return;
@@ -1638,12 +1773,12 @@ async fn notify_config_update(stored: &context::TimeSyncConfig, body: &serde_jso
     if let Some(id) = &stored.config.notification_correlation_id {
         notification["notifyCorrelationId"] = serde_json::json!(id);
     }
-    post_notification(&target, "ConfigUpdateNotify", &notification).await;
+    notifier::send(&target, "ConfigUpdateNotify", notification);
 }
 
 /// ASTI UpdateNotify (§5.2.27.4): tell the configuration's notification target, if
 /// one was registered, that the access-stratum time distribution changed.
-async fn notify_asti_update(cfg: &context::AstiConfig) {
+fn notify_asti_update(cfg: &context::AstiConfig) {
     let Some(target) = cfg
         .notification_target_addr
         .as_deref()
@@ -1658,7 +1793,7 @@ async fn notify_asti_update(cfg: &context::AstiConfig) {
     if let Some(id) = &cfg.notification_correlation_id {
         notification["notifyCorrelationId"] = serde_json::json!(id);
     }
-    post_notification(target, "ASTI UpdateNotify", &notification).await;
+    notifier::send(target, "ASTI UpdateNotify", notification);
 }
 
 /// Whether a consumer that subscribed as `subscriber` may be sent a QoS/TSC
@@ -1686,7 +1821,7 @@ fn subscriber_may_read(subscriber: Option<&str>, owner: Option<&str>, required: 
 /// those of other consumers: TS 23.502 §5.2.27.3.6 subscribes to events "about the
 /// AF session with requested QoS", and the notification carries the session. The
 /// owner is compared for a scoped subscription too, here as well as at Subscribe.
-async fn notify_qos_tsc_subscribers(transaction_id: &str, session: &context::QosTscSession) {
+fn notify_qos_tsc_subscribers(transaction_id: &str, session: &context::QosTscSession) {
     let ctx = tsctsf_self();
     let subs = match ctx.read() {
         Ok(c) => c.qos_tsc_sub_list(),
@@ -1711,12 +1846,11 @@ async fn notify_qos_tsc_subscribers(transaction_id: &str, session: &context::Qos
         if let Some(id) = &sub.notification_correlation_id {
             notification["notifyCorrelationId"] = serde_json::json!(id);
         }
-        post_notification(
+        notifier::send(
             &sub.notification_target_addr,
             "QoSandTSCAssistance Notify",
-            &notification,
-        )
-        .await;
+            notification,
+        );
     }
 }
 
@@ -1728,7 +1862,7 @@ async fn notify_qos_tsc_subscribers(transaction_id: &str, session: &context::Qos
 /// one is split out as its own issue. So this is called by the admin trigger below
 /// and by tests, and the absence of an in-tree producer is stated rather than left
 /// to be discovered.
-pub async fn notify_capability_change(capabilities: &serde_json::Value) -> usize {
+pub fn notify_capability_change(capabilities: &serde_json::Value) -> usize {
     let ctx = tsctsf_self();
     let subs = match ctx.read() {
         Ok(c) => c.caps_sub_list(),
@@ -1743,8 +1877,9 @@ pub async fn notify_capability_change(capabilities: &serde_json::Value) -> usize
         if let Some(id) = &sub.notification_correlation_id {
             notification["notifyCorrelationId"] = serde_json::json!(id);
         }
-        post_notification(&sub.notification_target_addr, "CapsNotify", &notification).await;
-        sent += 1;
+        if notifier::send(&sub.notification_target_addr, "CapsNotify", notification) {
+            sent += 1;
+        }
     }
     sent
 }
@@ -1776,7 +1911,7 @@ async fn handle_admin_capability_change(request: &SbiRequest) -> SbiResponse {
         },
         None => serde_json::json!({}),
     };
-    let notified = notify_capability_change(&capabilities).await;
+    let notified = notify_capability_change(&capabilities);
     log::info!("CapsNotify fan-out: {notified} subscriber(s)");
     SbiResponse::with_status(200)
         .with_json_body(&serde_json::json!({ "notified": notified }))
@@ -2287,7 +2422,7 @@ mod tests {
     async fn notified_on_update(
         who: Option<&str>,
         transaction: &str,
-        seen: &std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+        (target, seen): (&str, &std::sync::Mutex<Vec<(String, serde_json::Value)>>),
     ) -> Vec<String> {
         seen.lock().unwrap().clear();
         let mut request = patch(
@@ -2297,6 +2432,7 @@ mod tests {
         request.oauth2_subject = who.map(str::to_string);
         let updated = super::tsctsf_sbi_request_handler(request).await;
         assert_eq!(updated.status, 200, "{:?}", updated.http.content);
+        notifier::settled(target).await;
         let mut got: Vec<String> = seen
             .lock()
             .unwrap()
@@ -2333,11 +2469,15 @@ mod tests {
             assert_eq!(qos_subscribe(who, &target, name, None).await.status, 201);
         }
         assert_eq!(
-            notified_on_update(a, &of_a, &seen).await,
+            notified_on_update(a, &of_a, (&target, &seen)).await,
             ["a", "a-upper"],
             "A's session"
         );
-        assert_eq!(notified_on_update(b, &of_b, &seen).await, ["b"], "B's");
+        assert_eq!(
+            notified_on_update(b, &of_b, (&target, &seen)).await,
+            ["b"],
+            "B's"
+        );
         sink.stop().await.expect("stop");
     }
 
@@ -2416,7 +2556,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(notified_on_update(a, &of_a, &seen).await, ["a"]);
+        assert_eq!(notified_on_update(a, &of_a, (&target, &seen)).await, ["a"]);
         sink.stop().await.expect("stop");
     }
 
@@ -2436,7 +2576,7 @@ mod tests {
             }
         }
         assert_eq!(
-            notified_on_update(None, &ownerless, &seen).await,
+            notified_on_update(None, &ownerless, (&target, &seen)).await,
             ["a", "a", "anonymous", "anonymous"]
         );
         sink.stop().await.expect("stop");
@@ -3555,6 +3695,7 @@ mod tests {
             })))
             .await;
             assert_eq!(first.status, 201);
+            notifier::settled(&notif_uri).await;
             let after_first = seen.lock().unwrap_or_else(|e| e.into_inner()).len();
             assert_eq!(
                 after_first, 1,
@@ -3578,6 +3719,7 @@ mod tests {
             })))
             .await;
             assert_eq!(second.status, 201);
+            notifier::settled(&notif_uri).await;
             assert_eq!(
                 seen.lock().unwrap_or_else(|e| e.into_inner()).len(),
                 after_first,
@@ -3589,6 +3731,450 @@ mod tests {
             pcf.stop().await.expect("stop stub PCF");
             sink.stop().await.expect("stop sink");
         });
+    }
+
+    const QOS: &str = "/ntsctsf-qos-tsctsf/v1/tsc-qos-requests";
+    const APP_SESSIONS: &str = "/npcf-policyauthorization/v1/app-sessions";
+
+    fn json_of(response: &SbiResponse) -> serde_json::Value {
+        serde_json::from_str(response.http.content.as_deref().expect("body")).expect("json")
+    }
+
+    /// Create the resource `body` under `collection`; its path.
+    async fn created_at(collection: &str, body: serde_json::Value) -> String {
+        let created = tsctsf_sbi_request_handler(post(collection, body)).await;
+        assert_eq!(created.status, 201, "{:?}", created.http.content);
+        json_of(&created)["self"].as_str().unwrap().to_string()
+    }
+
+    async fn read(path: &str) -> serde_json::Value {
+        json_of(&tsctsf_sbi_request_handler(SbiRequest::get(path)).await)
+    }
+
+    fn qos_body(target: &str) -> serde_json::Value {
+        serde_json::json!({
+            "afId": "af-1",
+            "ueIpv4": "10.45.0.7",
+            "flowDescriptions": [
+                "permit out ip from 192.0.2.1 to 10.45.0.7",
+                "permit in ip from 10.45.0.7 to 192.0.2.1",
+            ],
+            "qosReference": "qos-1",
+            "periodicity": 500,
+            "notificationTargetAddr": target,
+        })
+    }
+
+    /// #3123: a refused update leaves the resource as it was, for each of the
+    /// three kinds, and a number that does not fit is refused.
+    #[test]
+    fn a_refused_update_changes_nothing_3123() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _g = lock_globals();
+        reset_context();
+        let too_big = u64::from(u32::MAX) + 7;
+        block_on(async {
+            let config = created_at(
+                "/ntsctsf-time-synchronization/v1/configuration",
+                valid_time_sync_body("http://127.0.0.1:9/notify"),
+            )
+            .await;
+            let asti = created_at(
+                "/ntsctsf-asti/v1/configurations",
+                serde_json::json!({ "afId": "af-1", "supi": "imsi-1", "uuErrorBudget": 900 }),
+            )
+            .await;
+            let qos = created_at(QOS, qos_body("http://127.0.0.1:9/notify")).await;
+            for (path, refused) in [
+                (
+                    &config,
+                    serde_json::json!({ "gmEnable": false, "notificationTargetAddr": "" }),
+                ),
+                (
+                    &config,
+                    serde_json::json!({ "gmEnable": false, "timeDomain": 256 }),
+                ),
+                (
+                    &config,
+                    serde_json::json!({ "gmEnable": false, "timeDomain": 65_560 }),
+                ),
+                (
+                    &config,
+                    serde_json::json!({ "gmEnable": false, "gmPriority": 300 }),
+                ),
+                (
+                    &config,
+                    serde_json::json!({ "gmEnable": false, "supis": "imsi-1" }),
+                ),
+                (
+                    &asti,
+                    serde_json::json!({ "asTimeDisEnabled": true, "uuErrorBudget": too_big }),
+                ),
+                (&asti, serde_json::json!([])),
+                (
+                    &qos,
+                    serde_json::json!({ "qosReference": "qos-2", "flowDescriptions": [] }),
+                ),
+                (
+                    &qos,
+                    serde_json::json!({ "qosReference": "qos-2", "flowDescriptions": [""] }),
+                ),
+                (
+                    &qos,
+                    serde_json::json!({ "qosReference": "qos-2", "periodicity": too_big }),
+                ),
+                (
+                    &qos,
+                    serde_json::json!({ "qosReference": "qos-2", "survivalTime": -1 }),
+                ),
+            ] {
+                let before = read(path).await;
+                let answer = tsctsf_sbi_request_handler(patch(path, refused.clone())).await;
+                assert_eq!(answer.status, 400, "{refused}");
+                assert_eq!(read(path).await, before, "{refused}");
+            }
+        });
+    }
+
+    /// A PCF that answers a Create with a new app session each time, and any
+    /// other request with `answer`.
+    async fn spawn_pcf_3124(
+        answer: std::sync::Arc<std::sync::atomic::AtomicU16>,
+    ) -> (
+        nextgcore_sbi::server::SbiServer,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>,
+    ) {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (sink, sessions) = (seen.clone(), std::sync::atomic::AtomicU32::new(0));
+        let sessions = std::sync::Arc::new(sessions);
+        let (server, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+                let (sink, sessions, answer) = (sink.clone(), sessions.clone(), answer.clone());
+                async move {
+                    let uri = req.header.uri.clone();
+                    let body = req.http.content.as_deref();
+                    let body = body.and_then(|b| serde_json::from_str(b).ok());
+                    sink.lock().unwrap().push((
+                        req.header.method.clone(),
+                        uri.clone(),
+                        body.unwrap_or(serde_json::Value::Null),
+                    ));
+                    if uri == APP_SESSIONS {
+                        let n = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                        return SbiResponse::with_status(201)
+                            .with_header("Location", format!("{APP_SESSIONS}/asc-{n}"));
+                    }
+                    let status = answer.load(Ordering::SeqCst);
+                    if status == 204 {
+                        return SbiResponse::with_status(204);
+                    }
+                    send_error(status, "Refused", "no", Some("TEST_CAUSE"))
+                }
+            })
+            .await;
+        reset_actuation(Some(addr.port()));
+        actuation::set_for_test(true);
+        (server, seen)
+    }
+
+    /// #3124, #3125: a create carries the flows, an update reaches the PCF as one
+    /// PATCH with the new values, and one that the PCF refuses changes nothing.
+    #[test]
+    fn an_update_of_a_qos_session_reaches_the_pcf_3124() {
+        let _g = lock_globals();
+        reset_context();
+        block_on(async {
+            let answer = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(204));
+            let (pcf, seen) = spawn_pcf_3124(answer.clone()).await;
+            let take = || std::mem::take(&mut *seen.lock().unwrap());
+
+            let path = created_at(QOS, qos_body("http://127.0.0.1:9/notify")).await;
+            let requests = take();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let media = &requests[0].2["ascReqData"]["medComponents"]["0"];
+            assert_eq!(
+                media["medSubComps"],
+                serde_json::json!({
+                    "1": { "fNum": 1, "fDescs": ["permit out ip from 192.0.2.1 to 10.45.0.7"] },
+                    "2": { "fNum": 2, "fDescs": ["permit in ip from 10.45.0.7 to 192.0.2.1"] },
+                })
+            );
+
+            let one_flow = serde_json::json!(["permit out ip from 192.0.2.9 to 10.45.0.7"]);
+            let updated = tsctsf_sbi_request_handler(patch(
+                &path,
+                serde_json::json!({ "maxBrDl": "5 Mbps", "flowDescriptions": one_flow }),
+            ))
+            .await;
+            assert_eq!(updated.status, 200);
+            let requests = take();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let (method, uri, body) = &requests[0];
+            assert_eq!(
+                (method.as_str(), uri),
+                ("PATCH", &format!("{APP_SESSIONS}/asc-1"))
+            );
+            let update = &body["ascReqData"];
+            assert_eq!(
+                update.get("ueIpv4"),
+                None,
+                "not in AppSessionContextUpdateData"
+            );
+            assert_eq!(
+                update.get("notifUri"),
+                None,
+                "not in AppSessionContextUpdateData"
+            );
+            let media = &update["medComponents"]["0"];
+            assert_eq!(media["marBwDl"], "5 Mbps");
+            assert_eq!(media["medSubComps"]["1"]["fDescs"], one_flow);
+            assert!(
+                media["medSubComps"].as_object().unwrap()["2"].is_null(),
+                "a flow that is gone is removed with null: {media}"
+            );
+
+            // A refusal, and a PCF in trouble: the old values stay.
+            for (pcf_status, status) in [(403, 403), (400, 400), (503, 500)] {
+                answer.store(pcf_status, Ordering::SeqCst);
+                let before = read(&path).await;
+                let refused = tsctsf_sbi_request_handler(patch(
+                    &path,
+                    serde_json::json!({ "qosReference": "qos-9" }),
+                ))
+                .await;
+                assert_eq!(refused.status, status, "{:?}", refused.http.content);
+                if status != 500 {
+                    assert_eq!(json_of(&refused)["cause"], "TEST_CAUSE");
+                }
+                assert_eq!(read(&path).await, before);
+            }
+
+            // The PCF lost the app session: a new one is made.
+            answer.store(404, Ordering::SeqCst);
+            take();
+            let updated = tsctsf_sbi_request_handler(patch(
+                &path,
+                serde_json::json!({ "qosReference": "qos-3" }),
+            ))
+            .await;
+            assert_eq!(updated.status, 200);
+            let requests = take();
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert_eq!(requests[1].1, APP_SESSIONS);
+            assert_eq!(
+                requests[1].2["ascReqData"]["medComponents"]["0"]["qosReference"],
+                "qos-3"
+            );
+            let id = path.rsplit('/').next().unwrap();
+            assert_eq!(actuation::app_session_for(id).as_deref(), Some("asc-2"));
+
+            // No PCF at all.
+            pcf.stop().await.expect("stop PCF");
+            let refused = tsctsf_sbi_request_handler(patch(
+                &path,
+                serde_json::json!({ "qosReference": "qos-4" }),
+            ))
+            .await;
+            assert_eq!(refused.status, 504);
+            assert_eq!(read(&path).await["qosReference"], "qos-3");
+
+            actuation::set_for_test(false);
+            reset_actuation(None);
+        });
+    }
+
+    /// #3124: a time-sync configuration that moves to another UE needs a new app
+    /// session, and the old one is deleted; one that has no UE address any more
+    /// has none.
+    #[test]
+    fn an_update_of_a_configuration_reaches_the_pcf_3124() {
+        let _g = lock_globals();
+        reset_context();
+        block_on(async {
+            let answer = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(204));
+            let (pcf, seen) = spawn_pcf_3124(answer).await;
+            let requests = || -> Vec<(String, String)> {
+                let all = std::mem::take(&mut *seen.lock().unwrap());
+                all.into_iter().map(|(m, u, _)| (m, u)).collect()
+            };
+            let expect = |all: &[(&str, &str)]| -> Vec<(String, String)> {
+                all.iter()
+                    .map(|(m, id)| (m.to_string(), format!("{APP_SESSIONS}{id}")))
+                    .collect()
+            };
+            let mut body = valid_time_sync_body("http://127.0.0.1:9/notify");
+            body["ueMac"] = serde_json::json!("00-11-22-33-44-55");
+            let path = created_at(
+                "/ntsctsf-time-synchronization/v1/configuration",
+                body.clone(),
+            )
+            .await;
+            assert_eq!(requests(), expect(&[("POST", "")]));
+
+            let change = serde_json::json!({ "gmEnable": false });
+            assert_eq!(
+                tsctsf_sbi_request_handler(patch(&path, change))
+                    .await
+                    .status,
+                200
+            );
+            assert_eq!(requests(), expect(&[("PATCH", "/asc-1")]));
+
+            body["ueMac"] = serde_json::json!("00-11-22-33-44-66");
+            assert_eq!(
+                tsctsf_sbi_request_handler(put(&path, body.clone()))
+                    .await
+                    .status,
+                200
+            );
+            assert_eq!(
+                requests(),
+                expect(&[("POST", ""), ("POST", "/asc-1/delete")])
+            );
+
+            body.as_object_mut().unwrap().remove("ueMac");
+            assert_eq!(
+                tsctsf_sbi_request_handler(put(&path, body)).await.status,
+                200
+            );
+            assert_eq!(requests(), expect(&[("POST", "/asc-2/delete")]));
+
+            actuation::set_for_test(false);
+            reset_actuation(None);
+            pcf.stop().await.expect("stop PCF");
+        });
+    }
+
+    /// #3126: without a notification target nothing is sent to the PCF.
+    #[test]
+    fn a_session_without_a_target_is_not_actuated_3126() {
+        let _g = lock_globals();
+        reset_context();
+        block_on(async {
+            let answer = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(204));
+            let (pcf, seen) = spawn_pcf_3124(answer).await;
+            let mut body = qos_body("");
+            created_at(QOS, body.clone()).await;
+            body.as_object_mut()
+                .unwrap()
+                .remove("notificationTargetAddr");
+            let path = created_at(QOS, body).await;
+            let change = serde_json::json!({ "qosReference": "qos-2" });
+            assert_eq!(
+                tsctsf_sbi_request_handler(patch(&path, change))
+                    .await
+                    .status,
+                200
+            );
+            assert_eq!(*seen.lock().unwrap(), []);
+
+            actuation::set_for_test(false);
+            reset_actuation(None);
+            pcf.stop().await.expect("stop PCF");
+        });
+    }
+
+    /// #3125: an application identifier goes into `afAppId`.
+    #[test]
+    fn an_application_identifier_reaches_the_pcf_3125() {
+        let session = context::QosTscSession {
+            ue_ipv4: Some("10.45.0.7".to_string()),
+            ext_app_id: Some("app-1".to_string()),
+            notification_target_addr: Some("http://af/notify".to_string()),
+            ..Default::default()
+        };
+        let body = qos_tsc_app_session(&session).unwrap();
+        assert_eq!(body["ascReqData"]["afAppId"], "app-1");
+        assert_eq!(
+            body["ascReqData"]["medComponents"]["0"].get("medSubComps"),
+            None,
+            "minProperties is 1"
+        );
+    }
+
+    /// #3127: the answer to an update does not wait for subscribers that do not
+    /// answer, and one that does answer gets its notification.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn silent_subscribers_do_not_hold_up_an_update_3127() {
+        let _g = lock_globals();
+        reset_context();
+        let (sink, target, seen) = spawn_notification_sink().await;
+        let path = created_at(QOS, qos_body("http://127.0.0.1:9/notify")).await;
+        // Each accepts a connection and never answers.
+        let mut silent = Vec::new();
+        for _ in 0..5 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            silent.push((listener.local_addr().unwrap(), listener));
+        }
+        let targets = silent.iter().map(|(a, _)| format!("http://{a}/notify"));
+        for target in targets.chain([target.clone()]) {
+            let body = serde_json::json!({ "notificationTargetAddr": target });
+            let sub =
+                tsctsf_sbi_request_handler(post("/ntsctsf-qos-tsctsf/v1/subscriptions", body));
+            assert_eq!(sub.await.status, 201);
+        }
+        let started = std::time::Instant::now();
+        let change = serde_json::json!({ "periodicity": 1000 });
+        assert_eq!(
+            tsctsf_sbi_request_handler(patch(&path, change))
+                .await
+                .status,
+            200
+        );
+        // One silent subscriber alone took 3 s.
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        notifier::settled(&target).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        sink.stop().await.expect("stop sink");
+    }
+
+    /// #3127: one consumer cannot take all subscriptions; another still can.
+    #[test]
+    fn a_consumer_has_a_share_of_the_subscriptions_3127() {
+        let mut ctx = TsctsfContext::new();
+        ctx.init(8);
+        let qos = |owner: &str| {
+            ctx.qos_tsc_sub_create(context::QosTscSubscription {
+                owner: Some(owner.to_string()),
+                ..Default::default()
+            })
+            .map(|_| ())
+        };
+        let caps = |owner: &str| {
+            ctx.caps_sub_create(context::CapsSubscription {
+                owner: Some(owner.to_string()),
+                ..Default::default()
+            })
+            .map(|_| ())
+        };
+        let full = Err(TsctsfContextError::MaxPerConsumerReached);
+        assert_eq!(
+            [qos("a"), qos("a"), qos("a"), qos("b")],
+            [Ok(()), Ok(()), full, Ok(())]
+        );
+        assert_eq!(
+            [caps("a"), caps("a"), caps("a"), caps("b")],
+            [Ok(()), Ok(()), full, Ok(())]
+        );
+    }
+
+    /// #3128: no part of the path of a target is logged, where the token is.
+    #[test]
+    fn a_target_is_logged_without_its_path_3128() {
+        for target in [
+            "http://af.example.com:8080/notify/s3cr3t-t0ken",
+            "https://af.example.com/s3cr3t-t0ken/notify?t=s3cr3t-t0ken",
+            "af.example.com/s3cr3t-t0ken",
+        ] {
+            assert!(!loggable_target(target).contains("s3cr3t"), "{target}");
+        }
+        assert_eq!(
+            loggable_target("http://af.example.com:8080/notify/s3cr3t-t0ken"),
+            "http://af.example.com:8080"
+        );
     }
 
     /// #113 criterion 1: PATCH updates a stored configuration and answers 200;
@@ -3771,6 +4357,7 @@ mod tests {
         .await;
         assert_eq!(updated.status, 200);
 
+        notifier::settled(&target).await;
         let notifications = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(
             notifications.len(),
@@ -3843,6 +4430,7 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_str(triggered.http.content.as_deref().expect("body")).expect("json");
         assert_eq!(body["notified"], serde_json::json!(1));
+        notifier::settled(&target).await;
 
         let notifications = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(notifications.len(), 1, "got {notifications:?}");
@@ -4046,6 +4634,7 @@ mod tests {
             "an update must not clear what it did not mention"
         );
 
+        notifier::settled(&target).await;
         let notifications = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(notifications.len(), 1, "got {notifications:?}");
         assert_eq!(

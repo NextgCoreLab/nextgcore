@@ -1,5 +1,5 @@
 #!/usr/bin/perl
-# Everything around one NSACF, for verify-nsacf: the NRF, the AMFs and the SMF, on the loopback of
+# Everything around one NSACF, for verify-nsacf: NRF, AMFs, SMF and NWDAF, on the loopback of
 # one pod. It starts the NSACF of the image itself, for each case. Core Perl only (perl-base), so it
 # runs in the stock NSACF image, without a privilege.
 #
@@ -330,7 +330,7 @@ sub again { run(1); kill TERM => $nsacf; waitpid $nsacf, 0; start(@_) } # with t
 
 # --- the NFs around it ----------------------------------------------------------------------------
 role(nrf => sub { my ($r) = @_; return $r->{method} eq 'PUT' ? [201, $r->{json}] : [204] });
-role(amf => sub { [204] });
+role($_ => sub { [204] }) for qw(amf nwdaf);
 my %ACCESS = (g => '3GPP_ACCESS', n => 'NON_3GPP_ACCESS');
 my %FLAG = ('+' => 'INCREASE', '-' => 'DECREASE', '=' => 'UPDATE');
 sub says { my ($r, $who) = @_; # ok, or the reason
@@ -399,6 +399,57 @@ sub case_new_limit {
         push @seen, "to_$_", "$status/" . modes($since);
     }
     show(at_first => (split /,/, modes(0))[0], @seen);
+}
+
+# The callback of a subscription is /NAME at the nwdaf; `max` is maxReports, `id` that of a PUT.
+sub subscribe { my ($name, $event, %o) = @_;
+    my $doc = { nfId => 'nwdaf', eventNotifyUri => at('nwdaf') . "/$name", $o{max} ? (maxReports => $o{max}) : (), $o{expiry} ? (expiry => $o{expiry}) : (),
+        event => { eventType => 'NUM_OF_REGD_UES', eventFilter => [{ sst => 1 }], %$event } };
+    return ask($o{id} ? 'PUT' : 'POST', '/nnsacf-slice-ee/v1/subscriptions' . ($o{id} ? "/$o{id}" : ''), $doc);
+}
+sub ues { return $_[0]{sliceStautsInfo}{reachedNumUes}{numericValNumUes} } # of a report
+sub told { my ($name) = @_; run(1); return join(',', map { ues($_->{json}{report}) } seen('nwdaf', qr{^/$name$})) || 'none' }
+sub is_there { my ($r) = @_; return ask('DELETE', "/nnsacf-slice-ee/v1/subscriptions/$r->{json}{subscriptionId}")->{status} }
+
+sub case_threshold {
+    begin('sst: 1, max_ues: 100');
+    ue('a', $_, '+g') for 3001 .. 3003;
+    subscribe('at', { eventTrigger => 'THRESHOLD', notifThreshold => { numericValNumUes => 3 } });
+    show(at_once => told('at'));
+    for (['-', 3003], ['-', 3002], ['+', 3002], ['+', 3003], ['+', 3004]) { ue('a', $_->[1], "$_->[0]g"); run(0.3) }
+    show(after_2_1_2_3_4 => told('at'));
+}
+
+sub case_periodic {
+    begin('sst: 1, max_ues: 100');
+    ue('a', 3001, '+g');
+    my %each = (eventTrigger => 'PERIODIC', notificationPeriod => 5);
+    my $two = subscribe('two', \%each, max => 2);
+    my $short = subscribe('short', \%each, expiry => POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(now + 7)));
+    run(17);
+    show(two => told('two'), then => is_there($two), expired => told('short'), then => is_there($short));
+}
+
+sub case_at_once {
+    begin('sst: 1, max_ues: 100');
+    ue('a', 3001, '+g');
+    my %now = (immediateFlag => \'true');
+    my $once = subscribe('once', \%now, max => 1);
+    show(answer => ues($once->{json}{report}), notified => told('once'), then => is_there($once));
+    my $more = subscribe('more', \%now, max => 5);
+    my $put = subscribe('more', \%now, max => 5, id => $more->{json}{subscriptionId});
+    show(answer => ues($more->{json}{report}), put => ues($put->{json}{report}), left => $put->{json}{report}{eventState}{remainReports}, notified => told('more'));
+}
+
+sub case_per_access {
+    begin('sst: 1, max_ues: 100');
+    ue('a', 3001, '+g'); ue('a', 3002, '+g'); ue('a', 3003, '+n');
+    for (qw(g n)) { subscribe($_, { accessTypeFilter => [$ACCESS{$_}], eventTrigger => 'THRESHOLD', notifThreshold => { numericValNumUes => 2 } }) }
+    show(at_once_3gpp => told('g'), at_once_non_3gpp => told('n'));
+    ue('a', 3004, '+n');
+    show(then_3gpp => told('g'), then_non_3gpp => told('n'), type => (map { $_->{json}{report}{accessType} } seen('nwdaf', qr{^/n$}))[0]);
+    my $area = subscribe('area', { serviceAreaFilter => ['a1'] });
+    show(service_area => $area->{status}, cause => $area->{json}{cause});
 }
 
 sub case_self_test {
