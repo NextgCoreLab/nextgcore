@@ -19,6 +19,8 @@ struct Consumer {
 
 impl Consumer {
     async fn start() -> Self {
+        // The consumer is plaintext, whichever test runs first.
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (tx, received) = mpsc::unbounded_channel();
         let (server, addr) = sbi_server_on_free_port(move |r: SbiRequest| {
             let tx = tx.clone();
