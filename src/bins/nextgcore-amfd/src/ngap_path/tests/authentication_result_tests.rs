@@ -191,8 +191,8 @@ async fn a_new_authentication_has_its_own_result_3162() {
     let mut n = 1600;
     for method in [Aka, Eap] {
         for at in [At::Connected, At::Idle] {
-            for completes in [false, true] {
-                let what = format!("{method:?}, idle {}, {completes}", at == At::Idle);
+            for how in ["reject", "association loss", "complete"] {
+                let what = format!("{method:?}, idle {}, {how}", at == At::Idle);
                 n += 1;
                 let x = registered(&mut rig, n, at, &[], 1);
                 let first = AuthenticationResult {
@@ -218,7 +218,7 @@ async fn a_new_authentication_has_its_own_result_3162() {
                 };
                 let keys = is_authenticated(&mut rig, ue, method).await;
                 assert!(!result_of(&rig, ue.0).expect("a result").secured, "{what}");
-                if completes {
+                if how == "complete" {
                     let complete = security_mode_complete(&keys);
                     uplink(&mut rig.server, ue.0, ue.1, &complete).await;
                     rig.server.settle_steps().await;
@@ -228,7 +228,10 @@ async fn a_new_authentication_has_its_own_result_3162() {
                     rig.server.forget_ue(ue.0);
                     assert_eq!(ausf.removed(0).await, [""; 0], "{what}: no purge");
                 } else {
-                    rejects_the_command(&mut rig, ue).await;
+                    match how {
+                        "reject" => rejects_the_command(&mut rig, ue).await,
+                        _ => end(&mut rig.server, how, ue.0, ue.1).await,
+                    }
                     assert_eq!(ausf.removed(1).await, [the_result(method)], "{what}");
                     assert_eq!(result_of(&rig, x.id), Some(first), "{what}");
                 }
