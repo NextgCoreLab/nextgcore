@@ -15,6 +15,7 @@
 
 use crate::service_info::MbsQosFlow;
 use nextgcore_ngap_gen::generated as g;
+use std::net::IpAddr;
 
 /// A TMGI as its two halves: the PLMN identity (TS 24.008 BCD) and the MBS
 /// Service ID.
@@ -95,20 +96,24 @@ fn tmgi_of(what: &str, id: &g::MBS_SessionID) -> Result<NgapTmgi, TransferError>
     }
 }
 
-fn ipv4_address(address: [u8; 4]) -> g::TransportLayerAddress {
+fn transport_layer_address(address: IpAddr) -> g::TransportLayerAddress {
+    let octets = match address {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    };
     g::TransportLayerAddress(
-        (0..32)
-            .map(|i| address[i / 8] & (0x80 >> (i % 8)) != 0)
+        (0..octets.len() * 8)
+            .map(|i| octets[i / 8] & (0x80 >> (i % 8)) != 0)
             .collect(),
     )
 }
 
 /// Shared NG-U Multicast TNL Information (TS 38.413 §9.3.2.16): the LL SSM
-/// (destination and source, IPv4) and the common GTP-TEID.
+/// (destination and source) and the common GTP-TEID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SharedMulticastTunnel {
-    pub multicast_address: [u8; 4],
-    pub source_address: [u8; 4],
+    pub multicast_address: IpAddr,
+    pub source_address: IpAddr,
     pub teid: u32,
 }
 
@@ -117,11 +122,11 @@ pub(crate) struct SharedMulticastTunnel {
 const MAX_QFI: u8 = 63;
 
 /// `MBS-DistributionSetupResponseTransfer` (TS 38.413 §9.3.5.8): no MBS Area
-/// Session ID, the shared multicast tunnel, the session's QoS flows, status
-/// activated.
+/// Session ID, the shared multicast tunnel if there is one, the session's QoS flows,
+/// status activated.
 pub(crate) fn setup_response_transfer(
     tmgi: NgapTmgi,
-    tunnel: SharedMulticastTunnel,
+    tunnel: Option<SharedMulticastTunnel>,
     flows: &[MbsQosFlow],
 ) -> Result<Vec<u8>, TransferError> {
     const WHAT: &str = "MBS-DistributionSetupResponseTransfer";
@@ -131,11 +136,13 @@ pub(crate) fn setup_response_transfer(
         &g::MBS_DistributionSetupResponseTransfer {
             mbs_session_id: session_id(tmgi),
             mbs_area_session_id: None,
-            shared_ngu_multicast_tnl_information: Some(g::SharedNGU_MulticastTNLInformation {
-                ip_multicast_address: ipv4_address(tunnel.multicast_address),
-                ip_source_address: ipv4_address(tunnel.source_address),
-                gtp_teid: g::GTP_TEID(tunnel.teid.to_be_bytes().to_vec()),
-                ie_extensions: None,
+            shared_ngu_multicast_tnl_information: tunnel.map(|tunnel| {
+                g::SharedNGU_MulticastTNLInformation {
+                    ip_multicast_address: transport_layer_address(tunnel.multicast_address),
+                    ip_source_address: transport_layer_address(tunnel.source_address),
+                    gtp_teid: g::GTP_TEID(tunnel.teid.to_be_bytes().to_vec()),
+                    ie_extensions: None,
+                }
             }),
             mbs_qo_s_flows_to_be_setup_list: flows,
             mbs_session_status: g::MBSSessionStatus(g::MBSSessionStatus::ACTIVATED),

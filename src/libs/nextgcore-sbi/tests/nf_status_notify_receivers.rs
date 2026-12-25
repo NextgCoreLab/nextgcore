@@ -230,12 +230,27 @@ const CHECK: &str = "nf_status_notify::refuse_notifier";
 /// One crate's non-test source: (file name, text up to its test module).
 type Sources = Vec<(String, String)>;
 
+/// `text` up to its first inline test module (`#[cfg(test)]`, then `mod name {`). Those sit
+/// at the end of each file in this tree. A declaration (`mod name;`) does not end the code:
+/// production code follows it.
 fn production_text(text: &str) -> &str {
-    // Test modules sit at the end of each file in this tree.
-    match text.find("#[cfg(test)]\nmod ") {
+    const START: &str = "#[cfg(test)]\nmod ";
+    let inline = |at: &usize| {
+        let line = text[at + START.len()..].lines().next().unwrap_or("");
+        line.trim_end().ends_with('{')
+    };
+    match text.match_indices(START).map(|(at, _)| at).find(inline) {
         Some(at) => &text[..at],
         None => text,
     }
+}
+
+#[test]
+fn a_declared_test_module_does_not_end_the_production_code() {
+    let declared = "#[cfg(test)]\nmod x_tests;\nfn route() {}\n";
+    assert_eq!(production_text(declared), declared);
+    let both = format!("{declared}#[cfg(test)]\nmod tests {{\n}}\n");
+    assert_eq!(production_text(&both), declared);
 }
 
 fn read_crate(dir: &std::path::Path, out: &mut Sources) {

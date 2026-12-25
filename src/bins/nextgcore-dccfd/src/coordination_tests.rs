@@ -207,11 +207,16 @@ where
     coordination::set_coordination_for_test(None);
 }
 
-async fn call(mut req: SbiRequest, body: Option<Value>) -> SbiResponse {
+async fn call(req: SbiRequest, body: Option<Value>) -> SbiResponse {
+    call_as(CONSUMER, req, body).await
+}
+
+/// A request whose verified consumer is `nf`.
+async fn call_as(nf: &str, mut req: SbiRequest, body: Option<Value>) -> SbiResponse {
     if let Some(body) = body {
         req = req.with_body(body.to_string(), "application/json");
     }
-    req.oauth2_subject = Some(CONSUMER.to_string());
+    req.oauth2_subject = Some(nf.to_string());
     dccf_request_handler(req).await
 }
 
@@ -648,7 +653,8 @@ fn a_registered_collection_profile_names_the_source() {
     let nfs = &[("nwdaf-1", "NWDAF"), ("nwdaf-2", "NWDAF")];
     with_network(nfs, |network| async move {
         let profile = |supi: &str| json!({"nwdafId": "nwdaf-2", "anaSub": mobility_of(supi)});
-        let resp = call(
+        let resp = call_as(
+            "nwdaf-2",
             SbiRequest::post(profiles::PROFILES_PATH),
             Some(profile("imsi-1")),
         )
@@ -669,7 +675,8 @@ fn a_registered_collection_profile_names_the_source() {
         assert_eq!(network.subscribed().len(), 1);
         assert_eq!(subscribe(unnamed("imsi-2")).await.status, 400);
 
-        let put = call(SbiRequest::put(resource), Some(profile("imsi-2"))).await;
+        let put = SbiRequest::put(resource);
+        let put = call_as("nwdaf-2", put, Some(profile("imsi-2"))).await;
         assert_eq!(put.status, 200);
         subscribed(unnamed("imsi-2")).await;
         assert_eq!(subscribe(unnamed("imsi-1")).await.status, 400);
@@ -728,8 +735,8 @@ fn the_profiles_of_a_departed_nf_are_dropped() {
     with_network(nfs, |network| async move {
         for nf in ["nwdaf-1", "nwdaf-2"] {
             let body = json!({"nwdafId": nf, "anaSub": mobility_of("imsi-1")});
-            let resp = call(SbiRequest::post(profiles::PROFILES_PATH), Some(body)).await;
-            assert_eq!(resp.status, 201);
+            let post = SbiRequest::post(profiles::PROFILES_PATH);
+            assert_eq!(call_as(nf, post, Some(body)).await.status, 201);
         }
         coordination::sweep_profiles().await;
         assert_eq!(profiles::registered_nfs().len(), 2);
@@ -813,5 +820,249 @@ fn an_update_that_lost_against_another_is_refused() {
         assert_eq!(slow.await.unwrap().status, 409);
         assert_eq!(dccf_context_producer_sub_count(), 1);
         assert!(eventually(|| network.deleted().len() == 2).await);
+    });
+}
+
+/// #3280: a request that ends by itself has a producer subscription of its own, so the
+/// second of two equal ones gets its report too; those without an end still share.
+#[test]
+fn requests_with_an_end_do_not_share_a_producer_subscription_3280() {
+    let ends = [
+        json!({"maxReportNbr": 1}),
+        json!({"notifMethod": "ONE_TIME"}),
+        json!({"monDur": "2050-01-01T00:00:00Z"}),
+    ];
+    for evt_req in ends {
+        with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+            let (server, uri, got) = consumer().await;
+            let mut spec = mobility_of("imsi-1");
+            spec["evtReq"] = evt_req;
+            for (n, corr) in ["first", "second"].into_iter().enumerate() {
+                let mut body = request(corr, spec.clone());
+                body["notificURI"] = json!(uri);
+                subscribed(body).await;
+                let sent = network.subscribed();
+                assert_eq!(sent.len(), n + 1, "one for each request");
+                let report = json!({"eventNotifications": [{"event": "UE_MOBILITY"}]});
+                assert_eq!(notify(&sent[n]["notificationURI"], report).await, 204);
+                assert!(eventually(|| got.lock().unwrap().len() == n + 1).await);
+                assert_eq!(got.lock().unwrap()[n]["notifCorrId"], corr);
+            }
+            server.stop().await.ok();
+        });
+    }
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        subscribed(request("a", mobility_of("imsi-1"))).await;
+        subscribed(request("b", mobility_of("imsi-1"))).await;
+        assert_eq!(network.subscribed().len(), 1, "no end: shared");
+    });
+}
+
+#[test]
+fn the_end_of_a_subscription_is_found_for_each_source_3280() {
+    use data_mgmt::ends_by_itself;
+    for spec in [
+        json!({"eventList": [{"type": "LOCATION_REPORT", "maxReports": 2}]}),
+        json!({"options": {"trigger": "ONE_TIME"}}),
+        json!({"options": {"trigger": "CONTINUOUS", "expiry": "2050-01-01T00:00:00Z"}}),
+        json!({"eventSubs": [{"event": "UP_PATH_CH"}], "notifMethod": "ONE_TIME"}),
+        json!({"expiry": "2050-01-01T00:00:00Z"}),
+    ] {
+        assert!(ends_by_itself(&spec), "{spec}");
+    }
+    for spec in [
+        json!({"options": {"trigger": "CONTINUOUS"}}),
+        json!({"evtReq": {"notifMethod": "PERIODIC", "repPeriod": 10, "monDur": null}}),
+        json!({"eventSubs": [{"event": "ONE_TIME"}]}),
+    ] {
+        assert!(!ends_by_itself(&spec), "{spec}");
+    }
+}
+
+/// #2905: what this DCCF does not do is refused by name, on POST and PUT, and nothing is
+/// asked of a producer.
+#[test]
+fn attributes_without_effect_are_refused_2905() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        let resource = subscribed(request("a", mobility_of("imsi-1"))).await;
+        for name in [
+            "formatInstruct",
+            "procInstruct",
+            "multiProcInstructs",
+            "notifEndpoints",
+            "adrfId",
+            "adrfSetId",
+            "storeHandl",
+        ] {
+            let mut body = request("b", mobility_of("imsi-2"));
+            body[name] = json!("x");
+            let put = call(SbiRequest::put(&resource), Some(body.clone())).await;
+            for resp in [subscribe(body).await, put] {
+                assert_eq!(resp.status, 501, "{name}");
+                assert!(resp.http.content.unwrap().contains(name), "{name}");
+            }
+        }
+        assert_eq!(network.subscribed().len(), 1);
+    });
+}
+
+fn window(from: i64, until: i64) -> Value {
+    let at = |secs: i64| nextgcore_sbi::datetime::epoch_to_rfc3339_signed(epoch_now() + secs);
+    json!({"startTime": at(from), "stopTime": at(until)})
+}
+
+#[test]
+fn a_time_window_that_cannot_be_served_is_refused_2905() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        for (period, status) in [
+            (window(-3600, -60), 501),
+            (window(-3600, 60), 501),
+            (window(60, 60), 400),
+            (json!({"startTime": "now"}), 400),
+            (json!("today"), 400),
+        ] {
+            let mut body = request("a", mobility_of("imsi-1"));
+            body["timePeriod"] = period.clone();
+            let resp = subscribe(body).await;
+            assert_eq!(resp.status, status, "{period}");
+            if status == 400 {
+                assert_eq!(cause(&resp).as_deref(), Some("OPTIONAL_IE_INCORRECT"));
+            }
+        }
+        assert!(network.subscribed().is_empty());
+    });
+}
+
+/// A PUT late in its own window is no request for old data. One that moves the start back
+/// is, and one after the end is refused.
+#[test]
+fn an_update_late_in_its_window_is_accepted_2905() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        let mut body = request("a", mobility_of("imsi-1"));
+        body["timePeriod"] = window(-30, 3600);
+        let resource = subscribed(body.clone()).await;
+        // As if the subscription were an hour old.
+        let id = resource.rsplit('/').next().unwrap();
+        let mut stored = dccf_context_get_subscription(id).unwrap();
+        let old = window(-3600, 3600);
+        stored.resource.time_period = Some(old.clone());
+        assert!(dccf_context_store_subscription(stored));
+
+        let put = |body: &Value| call(SbiRequest::put(&resource), Some(body.clone()));
+        body["timePeriod"] = old.clone();
+        assert_eq!(put(&body).await.status, 200, "the same window");
+        body["timePeriod"]["stopTime"] = window(0, 7200)["stopTime"].clone();
+        assert_eq!(put(&body).await.status, 200, "a later end");
+        body["timePeriod"] = window(-7200, 3600);
+        assert_eq!(put(&body).await.status, 501, "an earlier start");
+        body["timePeriod"] = old;
+        body["timePeriod"]["stopTime"] = window(0, -60)["stopTime"].clone();
+        assert_eq!(put(&body).await.status, 501, "an end in the past");
+        assert_eq!(network.subscribed().len(), 1);
+    });
+}
+
+/// A window that ends while the producer has not answered yet leaves no producer
+/// subscription, for a POST and for a PUT that asks for other data.
+#[test]
+fn a_window_that_ends_during_the_create_leaves_no_producer_subscription() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        network.state().delay = Duration::from_millis(300);
+        let mut body = request("a", mobility_of("imsi-1"));
+        body["timePeriod"] = window(-1, 100);
+        let post = tokio::spawn(subscribe(body.clone()));
+        assert!(eventually(|| network.subscribed().len() == 1).await);
+        end_windows(epoch_now() + 200);
+        assert_eq!(post.await.unwrap().status, 500);
+        assert_eq!(dccf_context_subscription_count(), 0);
+        assert_eq!(dccf_context_producer_sub_count(), 0);
+        assert!(eventually(|| network.deleted().len() == 1).await);
+
+        let resource = subscribed(body.clone()).await;
+        body["anaSub"] = request("a", mobility_of("imsi-2"))["anaSub"].clone();
+        let put = tokio::spawn(call(SbiRequest::put(resource), Some(body)));
+        assert!(eventually(|| network.subscribed().len() == 3).await);
+        end_windows(epoch_now() + 200);
+        assert_eq!(put.await.unwrap().status, 404);
+        assert_eq!(dccf_context_producer_sub_count(), 0);
+        assert!(eventually(|| network.deleted().len() == 3).await);
+    });
+}
+
+/// The window can also end between the storing of the subscription and the claim.
+#[test]
+fn a_claim_without_its_subscription_is_released() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        let sub: data_mgmt::DataManagementSubsc =
+            serde_json::from_value(request("a", mobility_of("imsi-1"))).unwrap();
+        let scope = coordination::resolve_scope(&sub).await.unwrap();
+        let claim = UnusedClaim::of("gone", &scope);
+        coordination::ensure_producer_subscription("gone", &scope, &sub)
+            .await
+            .unwrap();
+        assert_eq!(dccf_context_producer_sub_count(), 1);
+        drop(claim);
+        assert_eq!(dccf_context_producer_sub_count(), 0);
+        assert!(eventually(|| network.deleted().len() == 1).await);
+    });
+}
+
+/// #2905: data is sent inside the window only. At its end the consumer is told, and the
+/// producer subscription goes unless another consumer uses it.
+#[test]
+fn a_subscription_ends_with_its_time_window_2905() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        let (server, uri, got) = consumer().await;
+        let ask = |corr: &str, supi: &str, period: Value| {
+            let mut body = request(corr, mobility_of(supi));
+            body["notificURI"] = json!(uri);
+            body["timePeriod"] = period;
+            body
+        };
+        // Two equal requests, one without a window, and one whose window is not open yet.
+        let ending = subscribed(ask("ending", "imsi-1", window(-1, 100))).await;
+        let staying = subscribed(ask("staying", "imsi-1", Value::Null)).await;
+        let later = subscribed(ask("later", "imsi-2", window(50, 100))).await;
+        let sent = network.subscribed();
+        assert_eq!(sent.len(), 2);
+        let report = json!({"eventNotifications": [{"event": "UE_MOBILITY"}]});
+        for n in [0, 1] {
+            assert_eq!(
+                notify(&sent[n]["notificationURI"], report.clone()).await,
+                204
+            );
+        }
+        let corr_ids = || -> Vec<String> {
+            let got = got.lock().unwrap();
+            let mut all: Vec<_> = got
+                .iter()
+                .map(|n| n["notifCorrId"].as_str().unwrap().to_string())
+                .collect();
+            all.sort();
+            all
+        };
+        assert!(eventually(|| corr_ids() == ["ending", "staying"]).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(corr_ids(), ["ending", "staying"], "not before the window");
+
+        end_windows(epoch_now() + 60);
+        assert_eq!(got.lock().unwrap().len(), 2, "no window is over yet");
+        got.lock().unwrap().clear();
+        end_windows(epoch_now() + 200);
+        assert!(eventually(|| corr_ids() == ["ending", "later"]).await);
+        for told in got.lock().unwrap().iter() {
+            assert!(told["terminationReq"].is_string());
+            assert!(told.get("dataNotification").is_none());
+        }
+        assert!(eventually(|| network.deleted().len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(network.deleted().len(), 1, "the shared one is still in use");
+        let exists = |resource: &str| {
+            let id = resource.rsplit('/').next().unwrap().to_string();
+            dccf_context_get_subscription(&id).is_some()
+        };
+        assert!(!exists(&ending) && !exists(&later));
+        assert!(exists(&staying));
+        server.stop().await.ok();
     });
 }

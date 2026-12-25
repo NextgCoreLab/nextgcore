@@ -23,32 +23,32 @@
 //! }
 //! ```
 //!
-//! # Periodicity guard
+//! # When a report is sent
 //!
-//! The dispatcher checks `subscription.is_due_for_notification()` before
-//! POSTing.  After a successful delivery it calls
-//! `NwdafContext::update_subscription_last_notification()` so that
-//! `repetition_period_secs` is honoured on the next cycle.
+//! `crate::reporting` has the notification method and the period of each event. A
+//! periodic event is reported when its own period is over. The analytic of a threshold
+//! event is compared with its thresholds and `matchingDir` ([`threshold_crossed`]) after
+//! each load sample and on each tick, against the last level of the same NF instance, so
+//! a crossing is reported once. The level is kept as seen only when nothing was crossed
+//! or the consumer took the report (#2890).
 //!
-//! # Threshold conditions (nwafd-07)
+//! # Consumers that do not answer (#2891)
 //!
-//! When an event's `notificationMethod` is `THRESHOLD`, the dispatcher evaluates
-//! the computed analytic against the subscription's `load_level_threshold` and
-//! `matchingDir` ([`threshold_crossed`]) and only includes that event in the
-//! notification when the threshold is crossed. The previous level is held in the
-//! context per `(subscription, event)` so `ASCENDING`/`DESCENDING`/`CROSSED` are
-//! edge-triggered rather than re-firing every cycle. `PERIODIC` events are
-//! unaffected and always reported on their period.
+//! Each subscription is served by a task of its own, one at a time, up to
+//! [`MAX_IN_FLIGHT`] together and [`MAX_IN_FLIGHT_PER_CONSUMER`] to one consumer. After a
+//! failure the subscription waits, longer each time (`crate::reporting::Backoff`).
 
-use crate::analytics::{AnalyticsEngine, TargetPeriod};
+use crate::analytics::{AnalyticsEngine, NfProfileMeta, TargetPeriod};
 use crate::context::{
-    AnalyticsId, AnalyticsSubscription, EventSubscription, MatchingDirection, NotificationMethod,
-    NwdafContext,
+    unix_now, AnalyticsId, AnalyticsSubscription, EventSubscription, MatchingDirection,
+    NwdafContext, SNssai, SeenLevel,
 };
+use crate::reporting::Method;
 use nextgcore_sbi::client::SbiClient;
 use serde_json::{json, Map, Value};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 // ── connection timeouts (mirror the AMF pattern: namf_server.rs:693-698) ──
 const NOTIFY_CONNECT_TIMEOUT_SECS: u64 = 5;
@@ -58,6 +58,14 @@ const NOTIFY_REQUEST_TIMEOUT_SECS: u64 = 10;
 /// How often (seconds) the background dispatcher tick runs.
 /// Each tick: run analytics + check subscriptions + POST any due notifications.
 pub const DEFAULT_DISPATCH_INTERVAL_SECS: u64 = 30;
+
+/// How many subscriptions are notified at the same time (#2891), and how many of one
+/// consumer (host and port). Our numbers: no clause gives any.
+pub const MAX_IN_FLIGHT: usize = 64;
+pub const MAX_IN_FLIGHT_PER_CONSUMER: usize = 8;
+
+/// How often the dispatcher looks for a period that is over and for new load samples.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// How many ticks the termination notice of an ended subscription is tried (#2878)
 /// before the subscription is removed without it. No clause gives a number.
@@ -204,6 +212,10 @@ pub struct EventInfoFilter {
     pub nf_instance_ids: Vec<String>,
     /// Restrict to these NF types (`nfTypes`), when non-empty.
     pub nf_types: Vec<String>,
+    /// Restrict to the members of these NF sets (`nfSetIds`), when non-empty.
+    pub nf_set_ids: Vec<String>,
+    /// Restrict to the NFs that serve one of these slices (`snssais`), when non-empty.
+    pub snssais: Vec<SNssai>,
     /// The analytics target period, `None` for the default statistics period.
     pub period: Option<TargetPeriod>,
 }
@@ -214,20 +226,37 @@ impl EventInfoFilter {
         Self::default()
     }
 
-    /// Build the filter from a subscription's per-event
-    /// `nfInstanceIds`/`nfTypes` (TS 29.520 `EventSubscription`).
-    pub fn from_event_subscription(e: &EventSubscription) -> Self {
+    /// The filter of a subscribed event (TS 29.520 `EventSubscription`).
+    pub fn from_event_subscription(e: &EventSubscription, period: Option<TargetPeriod>) -> Self {
         Self {
             nf_instance_ids: e.nf_instance_ids.clone(),
             nf_types: e.nf_types.clone(),
-            period: None,
+            nf_set_ids: e.nf_set_ids.clone(),
+            snssais: e.snssais.clone(),
+            period,
         }
     }
 
-    fn matches(&self, nf_instance_id: &str, nf_type: &str) -> bool {
-        (self.nf_instance_ids.is_empty()
-            || self.nf_instance_ids.iter().any(|i| i == nf_instance_id))
+    /// Whether an NF instance is designated. The NF instance IDs and the NF set IDs are
+    /// two ways to name instances: either is enough (TS 23.288 §6.5.1).
+    fn matches(&self, nf_instance_id: &str, nf_type: &str, meta: Option<&NfProfileMeta>) -> bool {
+        let named = self.nf_instance_ids.iter().any(|i| i == nf_instance_id);
+        let in_set = meta.is_some_and(|m| m.nf_set_ids.iter().any(|s| self.nf_set_ids.contains(s)));
+        let not_limited = self.nf_instance_ids.is_empty() && self.nf_set_ids.is_empty();
+        (not_limited || named || in_set)
             && (self.nf_types.is_empty() || self.nf_types.iter().any(|t| t == nf_type))
+    }
+
+    /// The slices to report an NF instance for: `None` once without a slice filter, else
+    /// each slice of the filter that it serves.
+    fn slices(&self, meta: Option<&NfProfileMeta>) -> Vec<Option<&SNssai>> {
+        if self.snssais.is_empty() {
+            return vec![None];
+        }
+        let serves = |slice: &&SNssai| {
+            meta.is_some_and(|m| m.snssais.is_empty() || m.snssais.contains(slice))
+        };
+        self.snssais.iter().filter(serves).map(Some).collect()
     }
 }
 
@@ -284,13 +313,14 @@ pub fn compute_event_infos(
                 let Some(r) = engine.nf_load(&instance_id, filter.period, now) else {
                     continue;
                 };
-                if !filter.matches(&instance_id, &r.nf_type) {
+                let meta = engine.nf_meta(&instance_id);
+                if !filter.matches(&instance_id, &r.nf_type, meta) {
                     continue;
                 }
                 let mut obj = Map::new();
                 obj.insert("nfType".to_string(), json!(r.nf_type));
                 obj.insert("nfInstanceId".to_string(), json!(r.nf_instance_id));
-                if let Some(meta) = engine.nf_meta(&instance_id) {
+                if let Some(meta) = meta {
                     obj.insert("nfStatus".to_string(), nf_status_json(&meta.nf_status));
                 }
                 obj.insert("nfLoadLevelAverage".to_string(), percent(r.average));
@@ -298,7 +328,13 @@ pub fn compute_event_infos(
                 if let Some(confidence) = r.confidence {
                     obj.insert("confidence".to_string(), percent(confidence));
                 }
-                infos.push(Value::Object(obj));
+                for slice in filter.slices(meta) {
+                    let mut obj = obj.clone();
+                    if let Some(slice) = slice {
+                        obj.insert("snssai".to_string(), slice.to_wire());
+                    }
+                    infos.push(Value::Object(obj));
+                }
             }
             Value::Array(infos)
         }
@@ -332,101 +368,100 @@ fn notification_payload(event: AnalyticsId, infos: Value) -> Option<Value> {
     }
 }
 
-/// Build the TS 29.520 `eventNotifications[]` array for a subscription: one
-/// `EventNotification` per subscribed event, each carrying `event`,
-/// `start`/`expiry` and the event-specific payload member.
+/// What a look at a subscription found.
+#[derive(Default)]
+struct Look {
+    /// `eventNotifications[]`: one `EventNotification` per event to report.
+    notifications: Vec<Value>,
+    /// The places in `events` of the events reported.
+    reported: Vec<usize>,
+    /// Levels that crossed nothing: seen, whatever becomes of the report.
+    quiet: Vec<SeenLevel>,
+    /// Levels of the events reported: seen once the consumer took the report.
+    told: Vec<SeenLevel>,
+}
+
+/// Compute the events of `sub` that are due at `now`.
 ///
-/// nwafd-07: events whose `notificationMethod` is `THRESHOLD` are only emitted
-/// when their computed analytic crosses the configured threshold in the
-/// configured `matchingDir`; the previous level is read from / written back to
-/// `ctx` so the crossing is edge-triggered. `PERIODIC` (and unspecified) events
-/// are always emitted **when they have data**: G2-1 suppresses an event whose
-/// computed `*Infos` array is empty — nothing observed means nothing is
-/// reported, never an empty/fabricated entry.
+/// An event without data is not reported (G2-1), nor one that this NWDAF has no source
+/// for (G2-3): that one was declared failed in the answer to the subscription. For a
+/// threshold every reported instance is compared with every threshold (#108).
 ///
-/// G2-3: events not in `context::SUPPORTED_EVENTS` are skipped outright —
-/// they were declared failed (`failEventReports[]`/`UNAVAILABLE_DATA`) in the
-/// subscription response and must never appear in `eventNotifications[]`.
-fn build_event_notifications(
+/// With `immediate` every event with data is reported, due and crossed or not (#2884).
+fn look_at(
     ctx: &NwdafContext,
     engine: &AnalyticsEngine,
     sub: &AnalyticsSubscription,
-) -> Vec<Value> {
-    let now = chrono::Utc::now();
-    let start = now.to_rfc3339();
-    let expiry = (now + chrono::Duration::seconds(3600)).to_rfc3339();
+    now: u64,
+    immediate: bool,
+) -> Look {
+    let time = chrono::Utc::now();
+    let mut look = Look::default();
 
-    sub.events
-        .iter()
-        .filter_map(|e| {
-            // G2-3 (supported-events honesty): an event without a live
-            // collector was declared failed at subscription time
-            // (failEventReports[] / UNAVAILABLE_DATA in the 201/200 body) —
-            // it is never notified, not even as an empty-array entry.
-            // Derived from context::SUPPORTED_EVENTS.
-            if !e.event.is_supported() {
-                return None;
+    for (index, e) in sub.events.iter().enumerate() {
+        if !e.event.is_supported() || !(immediate || sub.event_is_due(index, now)) {
+            continue;
+        }
+        // #2885: `offsetPeriod` is relative to this report.
+        let period = crate::sbi_handler::reported_period(e, time);
+        let filter =
+            EventInfoFilter::from_event_subscription(e, period.map(|p| p.for_engine(time)));
+        let (start, expiry) = match period {
+            Some(p) => (p.start, p.end),
+            None => (time, time + chrono::Duration::seconds(3600)),
+        };
+        let infos = compute_event_infos(engine, e.event, &filter);
+        if infos.as_array().is_none_or(|a| a.is_empty()) {
+            continue;
+        }
+        if sub.method_of(e) == Method::Threshold {
+            let thresholds = e.load_level_thresholds();
+            let direction = e.matching_direction();
+            let mut crossed = false;
+            let mut levels = Vec::new();
+            for (instance, level) in extract_levels(e.event, &infos) {
+                let previous = ctx.get_event_level(&sub.subscription_id, e.event, &instance);
+                crossed |= thresholds
+                    .iter()
+                    .any(|th| threshold_crossed(previous, level, *th as f64, direction));
+                levels.push((e.event, instance, level));
             }
-
-            let filter = EventInfoFilter::from_event_subscription(e);
-            let infos = compute_event_infos(engine, e.event, &filter);
-
-            // G2-1: no data for this event → do not report it at all.
-            if infos.as_array().is_none_or(|a| a.is_empty()) {
-                return None;
+            if !crossed && !immediate {
+                look.quiet.extend(levels);
+                continue;
             }
+            look.told.extend(levels);
+        }
+        // Issue #172: the member name AND its shape come from `EventNotification`,
+        // not from the AnalyticsInfo `AnalyticsData` schema.
+        let Some(payload) = notification_payload(e.event, infos) else {
+            continue;
+        };
+        let mut obj = Map::new();
+        obj.insert("event".to_string(), json!(e.event.as_str()));
+        obj.insert("start".to_string(), json!(start.to_rfc3339()));
+        obj.insert("expiry".to_string(), json!(expiry.to_rfc3339()));
+        obj.insert(e.event.notification_infos_key().to_string(), payload);
+        look.notifications.push(Value::Object(obj));
+        look.reported.push(index);
+    }
+    look
+}
 
-            // THRESHOLD gate (nwafd-07, widened by issue #108).
-            //
-            // Every configured threshold is evaluated against every reported
-            // instance, and the notification fires if ANY (instance, threshold)
-            // pair crosses. Previously only `nfLoadLvlThds[0]` against
-            // `infos.first()` was checked, so additional thresholds and every
-            // instance after the first could cross unnoticed.
-            //
-            // Edge state is recorded for every instance regardless of whether it
-            // crossed: `threshold_crossed` is edge-triggered, so an instance
-            // whose level is not written back would re-fire on the next cycle.
-            if e.notification_method == Some(NotificationMethod::Threshold) {
-                let measured = extract_levels(e.event, &infos);
-                let thresholds = e.load_level_thresholds();
-                if measured.is_empty() || thresholds.is_empty() {
-                    // No computable metric or no configured threshold → the
-                    // THRESHOLD condition cannot be evaluated; suppress.
-                    return None;
-                }
-
-                let mut any_crossed = false;
-                for (instance, level) in &measured {
-                    let prev = ctx.get_event_level(&sub.subscription_id, e.event, instance);
-                    ctx.set_event_level(&sub.subscription_id, e.event, instance, *level);
-                    if thresholds.iter().any(|th| {
-                        threshold_crossed(prev, *level, *th as f64, e.matching_direction())
-                    }) {
-                        any_crossed = true;
-                    }
-                }
-                if !any_crossed {
-                    return None;
-                }
-            }
-
-            let mut obj = Map::new();
-            obj.insert("event".to_string(), json!(e.event.as_str()));
-            obj.insert("start".to_string(), json!(start));
-            obj.insert("expiry".to_string(), json!(expiry));
-            // Issue #172: the member name AND its shape come from
-            // `EventNotification`, not from the AnalyticsInfo `AnalyticsData`
-            // schema — the two disagree for four tokens. SLICE_LOAD_LEVEL's
-            // notify payload is a single object, so the computed array is
-            // unwrapped rather than emitted as-is.
-            obj.insert(
-                e.event.notification_infos_key().to_string(),
-                notification_payload(e.event, infos)?,
-            );
-            Some(Value::Object(obj))
-        })
-        .collect()
+/// #2884: the reports for the answer to a new subscription with `immRep`, and the levels
+/// they told. They count as one report of `sub`, which is not stored yet.
+pub(crate) fn first_reports(
+    ctx: &NwdafContext,
+    sub: &mut AnalyticsSubscription,
+) -> (Vec<Value>, Vec<SeenLevel>) {
+    let now = unix_now();
+    let look = look_at(ctx, &ctx.lock_engine(), sub, now, true);
+    if !look.notifications.is_empty() {
+        sub.last_notification_time = Some(now);
+        sub.reports_sent = 1;
+        sub.event_reports = look.reported.iter().map(|i| (*i, now)).collect();
+    }
+    (look.notifications, look.told)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -497,151 +532,216 @@ pub fn build_notify_callback_body(
 // Dispatcher entry point (called by the background task)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Run one dispatcher cycle:
-/// 1. Collect all active, non-expired subscriptions.
-/// 2. For each subscription that `is_due_for_notification()`:
-///    a. Compute analytics.
-///    b. POST the Notify body to `notificationUri`.
-///    c. On success, update `last_notification_time`.
-///
-/// Network errors are logged as warnings and do **not** abort the cycle for
-/// other subscriptions.  No `unwrap()` on any runtime-reachable path.
-pub async fn dispatch_notifications(ctx: Arc<RwLock<NwdafContext>>) {
-    // G2-1: keep the NRF NFStatusSubscribe channel alive (initial retry +
-    // validityTime renewal) on the existing dispatcher tick — no extra loop.
-    crate::nrf_collector::maybe_renew_nrf_subscription(&ctx).await;
+/// The notifications under way, so that no subscription has two and no consumer more
+/// than its share.
+#[derive(Default)]
+struct InFlight {
+    /// Subscription ID to consumer (host and port).
+    running: HashMap<String, String>,
+    /// The load samples there were when a subscription was last looked at.
+    looked: HashMap<String, u64>,
+}
 
-    let subscriptions: Vec<AnalyticsSubscription> = {
-        match ctx.read() {
-            Ok(guard) => guard.get_all_active_subscriptions(),
+/// Sends the reports and termination notices, each subscription in a task of its own.
+#[derive(Clone)]
+pub(crate) struct Reporter {
+    ctx: Arc<RwLock<NwdafContext>>,
+    in_flight: Arc<Mutex<InFlight>>,
+}
+
+/// Takes a subscription out of [`InFlight`] when its task ends, however it ends.
+struct Running(Arc<Mutex<InFlight>>, String);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        lock(&self.0).running.remove(&self.1);
+    }
+}
+
+fn lock(in_flight: &Mutex<InFlight>) -> std::sync::MutexGuard<'_, InFlight> {
+    in_flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Reporter {
+    pub(crate) fn new(ctx: Arc<RwLock<NwdafContext>>) -> Self {
+        Self {
+            ctx,
+            in_flight: Arc::default(),
+        }
+    }
+
+    /// Start what there is to do now. On a `tick` every subscription is looked at and the
+    /// ended ones get their notice, else only those with a period that is over or with a
+    /// threshold and a sample since their last look. One that finds no place is looked at
+    /// again the next time.
+    pub(crate) fn start_due(&self, tick: bool) -> Vec<tokio::task::JoinHandle<()>> {
+        let now = unix_now();
+        let (mut subs, samples) = match self.ctx.read() {
+            Ok(guard) => (guard.get_all_active_subscriptions(), guard.load_samples()),
             Err(e) => {
                 log::error!("dispatch_notifications: failed to read context: {e}");
-                return;
+                return Vec::new();
             }
+        };
+        let mut in_flight = lock(&self.in_flight);
+        if tick {
+            let held: std::collections::HashSet<&str> =
+                subs.iter().map(|s| s.subscription_id.as_str()).collect();
+            in_flight.looked.retain(|id, _| held.contains(id.as_str()));
+        }
+        // Consumers that answer go first.
+        subs.sort_by_key(|s| s.backoff.failures());
+        let mut started = Vec::new();
+        for sub in subs {
+            let id = sub.subscription_id.clone();
+            if in_flight.running.len() >= MAX_IN_FLIGHT {
+                break;
+            }
+            let new_sample = in_flight.looked.get(&id) != Some(&samples);
+            let retry = sub.backoff.failures() > 0;
+            let wanted = if sub.termination_cause().is_some() {
+                tick
+            } else {
+                sub.is_due_for_notification()
+                    && (tick || new_sample || retry || sub.has_due_period(now))
+            };
+            if !wanted || in_flight.running.contains_key(&id) {
+                continue;
+            }
+            let consumer = parse_notify_uri(&sub.notification_uri)
+                .map(|(host, port, _)| format!("{host}:{port}"))
+                .unwrap_or_default();
+            let of_consumer = in_flight.running.values().filter(|c| **c == consumer);
+            if of_consumer.count() >= MAX_IN_FLIGHT_PER_CONSUMER {
+                continue;
+            }
+            in_flight.looked.insert(id.clone(), samples);
+            in_flight.running.insert(id.clone(), consumer);
+            let running = Running(self.in_flight.clone(), id);
+            let ctx = self.ctx.clone();
+            started.push(tokio::spawn(async move {
+                let _running = running;
+                serve_subscription(&ctx, &sub).await;
+            }));
+        }
+        started
+    }
+}
+
+/// Send `sub` its termination notice or the report of what is due.
+async fn serve_subscription(ctx: &RwLock<NwdafContext>, sub: &AnalyticsSubscription) {
+    let id = &sub.subscription_id;
+    // Issue #108: a subscription that has hit a stop condition gets a termination
+    // notification carrying termCause, then nothing. #2878: once the consumer took it, or
+    // did not in TERMINATION_NOTICE_TRIES ticks, the subscription is removed.
+    if let Some(cause) = sub.termination_cause() {
+        let handled = notify_termination(sub, cause).await;
+        if let Ok(guard) = ctx.read() {
+            if handled {
+                guard.remove_ended_subscription(id);
+            } else if guard.note_termination_try(id) >= TERMINATION_NOTICE_TRIES {
+                log::warn!(
+                    "dispatch: termination notice for sub={id} given up after \
+                     {TERMINATION_NOTICE_TRIES} tries"
+                );
+                guard.remove_ended_subscription(id);
+            }
+        }
+        return;
+    }
+
+    // Lock order (nf-context-lock-deadlocks): context read → engine mutex.
+    let look = match ctx.read() {
+        Ok(guard) => {
+            let look = look_at(&guard, &guard.lock_engine(), sub, unix_now(), false);
+            guard.note_levels(sub, &look.quiet);
+            look
+        }
+        Err(e) => {
+            log::error!("dispatch_notifications: failed to read context: {e}");
+            return;
         }
     };
-
-    for sub in &subscriptions {
-        // Issue #108: a subscription that has hit a stop condition gets a
-        // termination notification carrying termCause, then nothing. #2878: once
-        // the consumer took it, or did not in TERMINATION_NOTICE_TRIES ticks, the
-        // subscription is removed.
-        if let Some(cause) = sub.termination_cause() {
-            let handled = notify_termination(sub, cause).await;
-            if let Ok(guard) = ctx.read() {
-                let id = &sub.subscription_id;
-                if handled {
-                    guard.remove_ended_subscription(id);
-                } else if guard.note_termination_try(id) >= TERMINATION_NOTICE_TRIES {
-                    log::warn!(
-                        "dispatch: termination notice for sub={id} given up after \
-                         {TERMINATION_NOTICE_TRIES} tries"
-                    );
-                    guard.remove_ended_subscription(id);
-                }
-            }
-            continue;
+    if look.notifications.is_empty() {
+        return;
+    }
+    let body = build_notify_callback_body(sub, look.notifications);
+    let outcome = post_report(sub, &body).await;
+    let Ok(guard) = ctx.read() else {
+        return;
+    };
+    match outcome {
+        Outcome::Taken => {
+            guard.note_levels(sub, &look.told);
+            guard.note_delivery(sub, &look.reported, unix_now());
         }
-
-        if !sub.is_due_for_notification() {
-            continue;
-        }
-
-        // Lock order (nf-context-lock-deadlocks): context read → engine mutex.
-        let event_notifications = match ctx.read() {
-            Ok(guard) => {
-                let engine = guard.lock_engine();
-                build_event_notifications(&guard, &engine, sub)
-            }
-            Err(e) => {
-                log::error!("dispatch_notifications: failed to read context: {e}");
-                continue;
-            }
-        };
-        if event_notifications.is_empty() {
-            log::debug!(
-                "dispatch: no events to report for subscription {}",
-                sub.subscription_id
-            );
-            continue;
-        }
-
-        let body = build_notify_callback_body(sub, event_notifications);
-
-        // Parse the notification URI
-        let (host, port, path) = match parse_notify_uri(&sub.notification_uri) {
-            Some(t) => t,
-            None => {
-                log::warn!(
-                    "dispatch: invalid notificationUri '{}' for sub={}",
-                    nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri),
-                    sub.subscription_id
-                );
-                continue;
-            }
-        };
-
-        let client = notify_client(&host, port);
-        match client.post_json(&path, &body).await {
-            Ok(resp) if resp.is_success() => {
-                log::debug!(
-                    "dispatch: notification delivered sub={} uri={} status={}",
-                    sub.subscription_id,
-                    nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri),
-                    resp.status
-                );
-                // Update last_notification_time so periodicity is enforced
-                if let Ok(guard) = ctx.read() {
-                    guard.update_subscription_last_notification(&sub.subscription_id);
-                }
-            }
-            Ok(resp) if notify_says_subscription_gone(&resp) => {
-                // #1571: the consumer no longer holds the subscription (its
-                // notificationUri answers 404, or 400 RESOURCE_CONTEXT_NOT_FOUND).
-                // TS 29.500 §6.2.3: terminate it rather than keep notifying until
-                // it expires. The removal is persisted, so a restart does not
-                // resurrect it.
-                let removed = ctx
-                    .read()
-                    .ok()
-                    .and_then(|guard| guard.remove_subscription(&sub.subscription_id));
-                if removed.is_some() {
-                    log::info!(
-                        "dispatch: subscription {} removed: its notificationUri answered {} \
-                         (the consumer no longer holds it, TS 29.500 §6.2.3)",
-                        sub.subscription_id,
-                        resp.status
-                    );
-                }
-            }
-            Ok(resp) => {
-                log::warn!(
-                    "dispatch: notify POST returned non-success status={} sub={}",
-                    resp.status,
-                    sub.subscription_id
+        // #1571: TS 29.500 §6.2.3: terminate it rather than keep notifying until it
+        // expires. The removal is persisted, so a restart does not resurrect it.
+        Outcome::Gone(status) => {
+            if guard.remove_subscription(id).is_some() {
+                log::info!(
+                    "dispatch: subscription {id} removed: its notificationUri answered {status} \
+                     (the consumer no longer holds it, TS 29.500 §6.2.3)"
                 );
             }
-            Err(e) => {
+        }
+        Outcome::Failed => {
+            if guard.note_failure(sub, unix_now()) && guard.remove_subscription(id).is_some() {
                 log::warn!(
-                    "dispatch: notify POST failed sub={} uri={}: {e}",
-                    sub.subscription_id,
-                    nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri)
+                    "dispatch: subscription {id} removed: its consumer took no notification \
+                     for {} s",
+                    crate::reporting::GIVE_UP_SECS
                 );
             }
         }
     }
+}
 
-    // nwafd-05: deliver pending Nnwdaf_MLModelProvision callbacks.
+enum Outcome {
+    Taken,
+    /// The consumer does not know the subscription; the status of its answer.
+    Gone(u16),
+    Failed,
+}
+
+async fn post_report(sub: &AnalyticsSubscription, body: &Value) -> Outcome {
+    let uri = nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri);
+    let id = &sub.subscription_id;
+    let Some((host, port, path)) = parse_notify_uri(&sub.notification_uri) else {
+        log::warn!("dispatch: invalid notificationUri '{uri}' for sub={id}");
+        return Outcome::Failed;
+    };
+    match notify_client(&host, port).post_json(&path, body).await {
+        Ok(resp) if resp.is_success() => {
+            log::debug!("dispatch: notification delivered sub={id} uri={uri}");
+            Outcome::Taken
+        }
+        Ok(resp) if notify_says_subscription_gone(&resp) => Outcome::Gone(resp.status),
+        Ok(resp) => {
+            log::warn!(
+                "dispatch: notify POST returned non-success status={} sub={id}",
+                resp.status
+            );
+            Outcome::Failed
+        }
+        Err(e) => {
+            log::warn!("dispatch: notify POST failed sub={id} uri={uri}: {e}");
+            Outcome::Failed
+        }
+    }
+}
+
+/// One whole tick, waiting for all it started: the NRF subscription, the reports, the
+/// ML-provision callbacks and the state file.
+#[cfg(test)]
+pub async fn dispatch_notifications(ctx: Arc<RwLock<NwdafContext>>) {
+    crate::nrf_collector::maybe_renew_nrf_subscription(&ctx).await;
+    for task in Reporter::new(ctx.clone()).start_due(true) {
+        task.await.expect("a report task");
+    }
     dispatch_ml_prov_notifications(ctx.clone()).await;
-
-    // Issue #66/#192: write the tick's bookkeeping ONCE.
-    //
-    // `update_subscription_last_notification`, `remove_ended_subscription`,
-    // `mark_ml_prov_notified` and `set_event_level` are all called per
-    // subscription above and only mark the context dirty; a snapshot rewrite per
-    // call would rewrite the whole store (with two fsyncs) up to
-    // `max_subscriptions` times per tick. A no-op when nothing changed, and when
-    // no state file is configured.
     if let Ok(guard) = ctx.read() {
         guard.flush_state_if_dirty();
     }
@@ -858,11 +958,44 @@ pub fn spawn_dispatcher(ctx: Arc<RwLock<NwdafContext>>, interval_secs: u64) {
             "NWDAF notification dispatcher started (interval={}s)",
             interval_secs
         );
-        loop {
-            tokio::time::sleep(tick).await;
-            dispatch_notifications(ctx.clone()).await;
-        }
+        run_dispatcher(ctx, tick, LOOK_EVERY).await;
     });
+}
+
+/// Look for due reports every `look_every`. On each `tick` also keep the NRF subscription
+/// alive, send the pending ML-provision callbacks, and write the state, none of which
+/// waits for a consumer (#2891).
+pub(crate) async fn run_dispatcher(
+    ctx: Arc<RwLock<NwdafContext>>,
+    tick: Duration,
+    look_every: Duration,
+) {
+    let reporter = Reporter::new(ctx.clone());
+    let mut last_tick = Instant::now();
+    let mut upkeep: Option<tokio::task::JoinHandle<()>> = None;
+    loop {
+        tokio::time::sleep(look_every.min(tick)).await;
+        let is_tick = last_tick.elapsed() >= tick;
+        reporter.start_due(is_tick);
+        if !is_tick {
+            continue;
+        }
+        last_tick = Instant::now();
+        if upkeep.as_ref().is_none_or(|task| task.is_finished()) {
+            let ctx = ctx.clone();
+            upkeep = Some(tokio::spawn(async move {
+                crate::nrf_collector::maybe_renew_nrf_subscription(&ctx).await;
+                // nwafd-05: deliver pending Nnwdaf_MLModelProvision callbacks.
+                dispatch_ml_prov_notifications(ctx).await;
+            }));
+        }
+        // Issue #66/#192: the bookkeeping of all reports is written ONCE per tick; a
+        // no-op when nothing changed, and without a state file. What a report changes
+        // after this is written on the next tick, or at the end of the process.
+        if let Ok(guard) = ctx.read() {
+            guard.flush_state_if_dirty();
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -872,10 +1005,22 @@ pub fn spawn_dispatcher(ctx: Arc<RwLock<NwdafContext>>, interval_secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{AnalyticsId, AnalyticsSubscription, NwdafContext};
+    use crate::context::{AnalyticsId, AnalyticsSubscription, NotificationMethod, NwdafContext};
     use std::sync::{Arc, RwLock};
 
     // ── helper ──────────────────────────────────────────────────────────────
+
+    /// What `sub` is told now, as if its consumer took it.
+    fn build_event_notifications(
+        ctx: &NwdafContext,
+        engine: &AnalyticsEngine,
+        sub: &AnalyticsSubscription,
+    ) -> Vec<Value> {
+        let look = look_at(ctx, engine, sub, unix_now(), false);
+        ctx.note_levels(sub, &look.quiet);
+        ctx.note_levels(sub, &look.told);
+        look.notifications
+    }
 
     fn make_ctx_with_sub(
         notification_uri: &str,
@@ -1068,7 +1213,7 @@ mod tests {
         // Record that a notification was just sent
         {
             let ctx = ctx_arc.read().unwrap();
-            ctx.update_subscription_last_notification(&sub_id);
+            ctx.note_delivery(&ctx.get_subscription(&sub_id).unwrap(), &[0], unix_now());
         }
 
         // Immediately check: must NOT be due (0 seconds < 60 second period)
@@ -1097,7 +1242,7 @@ mod tests {
         // Simulate notification sent
         {
             let ctx = ctx_arc.read().unwrap();
-            ctx.update_subscription_last_notification(&sub_id);
+            ctx.note_delivery(&ctx.get_subscription(&sub_id).unwrap(), &[0], unix_now());
         }
 
         {
@@ -1267,7 +1412,8 @@ mod tests {
     /// and their edge state must stay separate.
     #[test]
     fn test_thresholds_are_evaluated_per_instance() {
-        let ctx = NwdafContext::new("nwdaf-test".to_string());
+        let mut ctx = NwdafContext::new("nwdaf-test".to_string());
+        ctx.init(1);
         // Two instances of the same NF type: one quiet, one hot.
         ingest_loads(&ctx, "AMF", "amf-quiet", &[10, 10]);
         ingest_loads(&ctx, "AMF", "amf-hot", &[95, 95]);
@@ -1284,6 +1430,8 @@ mod tests {
             u64::MAX,
         );
         sub.events = vec![e];
+        ctx.add_subscription(sub).unwrap();
+        let sub = ctx.get_subscription("sub-per-instance").unwrap();
 
         let engine = ctx.lock_engine();
         assert_eq!(
@@ -1652,6 +1800,7 @@ mod tests {
                     nf_type: "AMF".to_string(),
                     nf_status: "REGISTERED".to_string(),
                     last_load: Some(30),
+                    ..Default::default()
                 },
             );
         }
@@ -1701,6 +1850,7 @@ mod tests {
                     nf_type: "SMF".to_string(),
                     nf_status: "SUSPENDED".to_string(),
                     last_load: Some(42),
+                    ..Default::default()
                 },
             );
         }
@@ -2105,7 +2255,7 @@ mod ml_prov_version_tests {
     }
 
     /// #1571: a 5xx or any other 4xx (429, 403, another 400) is not "gone": the
-    /// events subscription stays and the next tick notifies it again.
+    /// events subscription stays and is notified again, but not at once (#2891).
     #[tokio::test]
     async fn an_events_notify_answered_5xx_or_another_4xx_is_retried() {
         // #1666: the notification client follows the SBI profile, and this
@@ -2124,6 +2274,13 @@ mod ml_prov_version_tests {
             let (server, port, posts) = consumer_answering(status, body.clone()).await;
             let ctx = events_ctx(port, "sub-1571-kept", None);
             dispatch_notifications(ctx.clone()).await;
+            dispatch_notifications(ctx.clone()).await;
+            assert_eq!(*posts.lock().unwrap(), 1, "{status} {body:?}: it waits");
+            {
+                let guard = ctx.read().unwrap();
+                let sub = guard.get_subscription("sub-1571-kept").unwrap();
+                guard.with_revision(&sub, |held| held.backoff.end_wait());
+            }
             dispatch_notifications(ctx.clone()).await;
             assert_eq!(*posts.lock().unwrap(), 2, "{status} {body:?}: retried");
             assert!(

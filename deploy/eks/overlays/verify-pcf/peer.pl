@@ -1,0 +1,528 @@
+#!/usr/bin/perl
+# Everything around one PCF, for verify-pcf: the NRF, the UDR, the AMF and the UE behind it, on the
+# loopback of one pod. It starts the PCF of the image itself, for each case. Core Perl only
+# (perl-base), so it runs in the stock PCF image, without a privilege.
+#
+#   peer.pl CASE [KEY=VALUE...]     CASE is the name of a sub case_* below
+#
+#   pcf=PATH           the PCF (/usr/local/bin/nf-binary)
+#   dir=PATH           for its configuration and log (/tmp/verify-pcf)
+#   sbi=, metrics=PORT of the PCF (7813, 9090)
+#
+# It tells what it saw, `key=value` pairs on lines that are printed at once, and judges nothing:
+# scenario.sh does. Exit 1 if the PCF does not start or refuses what it must accept.
+use strict;
+use warnings;
+use IO::Socket::INET;
+use POSIX ();
+
+$| = 1;
+$SIG{PIPE} = 'IGNORE';
+my ($case, @rest) = @ARGV;
+die "usage: $0 CASE [KEY=VALUE...]\n" unless defined $case;
+my %arg = (pcf => '/usr/local/bin/nf-binary', dir => '/tmp/verify-pcf',
+    sbi => 7813, metrics => 9090,
+    map { split /=/, $_, 2 } @rest);
+
+# perl-base has no Time::HiRes, so on Linux it is a system call.
+my $clock_gettime = { 'Linux x86_64' => 228, 'Linux aarch64' => 113 }->{ join ' ', (POSIX::uname())[0, 4] };
+require Time::HiRes unless $clock_gettime;
+sub now() { # seconds, as a fraction
+    return Time::HiRes::time() unless $clock_gettime;
+    my $t = "\0" x 16;
+    syscall $clock_gettime, 0, $t;
+    my ($secs, $nanos) = unpack 'qq', $t;
+    return $secs + $nanos / 1e9;
+}
+
+my $pcf; # its process ID
+sub show { my @f; while (my ($k, $v) = splice @_, 0, 2) { push @f, "$k=" . ($v // 'none') } print "@f\n" }
+sub stop { print "error=", join('_', split ' ', $_[0]), "\n"; exit 1 }
+END { my $rc = $?; if ($pcf) { kill KILL => $pcf; waitpid $pcf, 0 } $? = $rc }
+
+# --- JSON (RFC 8259), what the PCF sends ----------------------------------------------------------
+sub json {
+    my ($text) = @_;
+    my $v = eval { local $_ = $text // ''; pos = 0; value() };
+    return $v;
+}
+sub string {
+    /\G"((?:[^"\\]|\\.)*)"/gc or die 'no string';
+    my $s = $1;
+    $s =~ s{\\(u(....)|.)}{ defined $2 ? chr hex $2 : { n => "\n", t => "\t", r => "\r", b => "\b", f => "\f" }->{$1} // $1 }ge;
+    return $s;
+}
+sub value {
+    /\G\s+/gc;
+    if (/\G\{\s*/gc) {
+        my %o;
+        until (/\G\s*\}/gc) { my $k = string(); /\G\s*:/gc or die; $o{$k} = value(); /\G\s*,\s*/gc }
+        return \%o;
+    }
+    if (/\G\[\s*/gc) {
+        my @a;
+        until (/\G\s*\]/gc) { push @a, value(); /\G\s*,\s*/gc }
+        return \@a;
+    }
+    return string() if /\G(?=")/gc;
+    return $1 if /\G(-?\d[\d.eE+-]*)/gc;
+    return { true => 1, false => 0, null => undef }->{$1} if /\G(true|false|null)/gc;
+    die 'no JSON';
+}
+sub text { # a Perl value as JSON; \N makes a number or a literal of a string
+    my ($v) = @_;
+    return '{' . join(',', map { "\"$_\":" . text($v->{$_}) } sort keys %$v) . '}' if ref $v eq 'HASH';
+    return '[' . join(',', map { text($_) } @$v) . ']' if ref $v eq 'ARRAY';
+    return $$v if ref $v;
+    return $v =~ /^(?:0|-?[1-9]\d{0,8})$/ ? $v : "\"$v\"";
+}
+
+# --- HTTP/2 (RFC 9113) with HPACK (RFC 7541), over cleartext with prior knowledge -----------------
+my @STATIC = map { [split /=/, $_, 2] } split ' ', ':authority= :method=GET :method=POST :path=/ '
+    . ':path=/index.html :scheme=http :scheme=https :status=200 :status=204 :status=206 :status=304 '
+    . ':status=400 :status=404 :status=500 accept-charset= accept-encoding=gzip,deflate accept-language= '
+    . 'accept-ranges= accept= access-control-allow-origin= age= allow= authorization= cache-control= '
+    . 'content-disposition= content-encoding= content-language= content-length= content-location= '
+    . 'content-range= content-type= cookie= date= etag= expect= expires= from= host= if-match= '
+    . 'if-modified-since= if-none-match= if-range= if-unmodified-since= last-modified= link= location= '
+    . 'max-forwards= proxy-authenticate= proxy-authorization= range= referer= refresh= retry-after= '
+    . 'server= set-cookie= strict-transport-security= transfer-encoding= user-agent= vary= via= '
+    . 'www-authenticate=';
+# The Huffman code is canonical: the length of each symbol's code says it all.
+my %HUFFMAN;
+{
+    my $lengths = 'mw|||||||x~||~||||||||~|||||||||fjjlmfhkjjhkhfffeeefffffffghofljmfgggggggggggggggggggggghghmsmnfoefefefffeggfffefgfeefgggggoknm|tvttvvvwvwwwwwxwxxvwxwwwwuvwvwwxvutvvwwuwvvxuvwwuuvuwvwwtvvvwvvwzztsvwvyzzz{{zxysuz{{z{xuuzz|{{{txtuvuuwvvyyxxzwz{zz{{{{{|{{{{{z';
+    my ($code, $length) = (0, 0);
+    for my $s (sort { substr($lengths, $a, 1) cmp substr($lengths, $b, 1) || $a <=> $b } 0 .. 255) {
+        my $l = ord(substr $lengths, $s, 1) - 96;
+        $code <<= $l - $length;
+        $length = $l;
+        $HUFFMAN{ sprintf "%0${l}b", $code++ } = chr $s;
+    }
+}
+sub integer { # DATA PREFIX: the integer at the front of $$data, which it takes off
+    my ($data, $prefix) = @_;
+    my $max = 2**$prefix - 1;
+    my $n = $max & ord substr $$data, 0, 1, '';
+    return $n if $n < $max;
+    for (my $shift = 0; ; $shift += 7) {
+        my $b = ord substr $$data, 0, 1, '';
+        $n += ($b & 127) << $shift;
+        return $n unless $b & 128;
+    }
+}
+sub literal {
+    my ($data) = @_;
+    my $huffman = 128 & ord $$data;
+    my $s = substr $$data, 0, integer($data, 7), '';
+    return $s unless $huffman;
+    my ($out, $code) = ('', '');
+    for (split //, unpack 'B*', $s) {
+        $code .= $_;
+        if (defined $HUFFMAN{$code}) { $out .= $HUFFMAN{$code}; $code = '' }
+    }
+    return $out;
+}
+sub headers { # CONNECTION BLOCK -> { name => value }
+    my ($c, $block) = @_;
+    my ($table, %h) = $c->{table} //= [];
+    while (length $block) {
+        my $b = ord $block;
+        if ($b & 128) {
+            my $n = integer(\$block, 7);
+            my $f = $n <= 61 ? $STATIC[$n - 1] : $table->[$n - 62];
+            $h{ $f->[0] } = $f->[1];
+        }
+        elsif (($b & 0xE0) == 0x20) { integer(\$block, 5) }
+        else {
+            my $keep = $b & 64;
+            my $n = integer(\$block, $keep ? 6 : 4);
+            my $name = !$n ? literal(\$block) : ($n <= 61 ? $STATIC[$n - 1] : $table->[$n - 62])->[0];
+            my $value = literal(\$block);
+            $h{$name} = $value;
+            next unless $keep;
+            unshift @$table, [$name, $value];
+            my $size = 0;
+            for my $i (0 .. $#$table) {
+                $size += 32 + length($table->[$i][0]) + length $table->[$i][1];
+                if ($size > 4096) { $#$table = $i - 1; last }
+            }
+        }
+    }
+    return \%h;
+}
+sub block { # headers, as literals
+    my $b = '';
+    while (my ($k, $v) = splice @_, 0, 2) {
+        $b .= "\0" . chr(length $k) . $k . (length $v < 127 ? chr length $v : "\x7F" . chr(128 | (length($v) - 127) & 127) . chr((length($v) - 127) >> 7)) . $v;
+    }
+    return $b;
+}
+sub frame { my ($type, $flags, $stream, $data) = @_; return substr(pack('N', length $data), 1) . pack('CCN', $type, $flags, $stream) . $data }
+# No more frames than 16384 octets, and windows that never close.
+my $OPEN = frame(4, 0, 0, pack 'nN', 4, 0x7FFFFFFF) . frame(8, 0, 0, pack 'N', 0x7FFF0000);
+sub message { my ($stream, $body, @headers) = @_;
+    return frame(1, 4, $stream, block(@headers)) . join '', map { frame(0, 0, $stream, $_) } ($body =~ /(.{1,16000})/gs);
+}
+
+my (%listener, %connection); # by file number
+my %role; # NAME => { port, answer => sub (REQUEST) -> [STATUS, BODY, HEADERS...] or undef, no answer }
+my @seen; # the requests of the PCF: { role, at, method, path, json, part }
+sub seen { my ($role, $path, $since) = @_;
+    return grep { $_->{role} eq $role && $_->{at} >= ($since // 0) && $_->{path} =~ $path } @seen;
+}
+
+sub role {
+    my ($name, $answer) = @_;
+    if (!$role{$name}) {
+        my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', Listen => 256, Proto => 'tcp') || stop("no listener: $!");
+        $role{$name} = { name => $name, port => $s->sockport, socket => $s };
+        $listener{ fileno $s } = $role{$name};
+    }
+    $role{$name}{answer} = $answer;
+}
+sub at { return "http://127.0.0.1:$role{$_[0]}{port}" }
+
+sub parts { # HEADERS BODY -> the JSON, and { Content-ID => data }
+    my ($h, $body) = @_;
+    my ($type) = $h->{'content-type'} // '';
+    return (json($body), {}) unless $type =~ /^multipart.*boundary="?([^";]+)/i;
+    my ($json, %part);
+    for (split /(?:^|\r\n)--\Q$1\E(?:--)?(?:\r\n|$)/, $body) {
+        my ($head, $data) = split /\r\n\r\n/, $_, 2;
+        next unless defined $data;
+        if ($head =~ /^content-id:\s*<?([^\s>]+)/im) { $part{$1} = $data }
+        $json //= json($data) if $head =~ /^content-type:\s*application\/(?:\S+\+)?json/im;
+    }
+    return ($json, \%part);
+}
+
+sub respond { my ($c, $stream, $status, $body, @headers) = @_;
+    return unless $connection{ fileno $c->{socket} // -1 }; # the PCF has given up
+    $body = defined $body ? ref $body ? text($body) : $body : '';
+    push @headers, 'content-type', 'application/json' if length $body;
+    syswrite $c->{socket}, message($stream, $body, ':status', $status, @headers) . frame(0, 1, $stream, '');
+}
+
+sub complete { # a request of the PCF, or the answer to one of ours
+    my ($c, $stream) = @_;
+    my $s = delete $c->{stream}{$stream};
+    my ($json, $part) = parts($s->{headers}, $s->{body});
+    if ($c->{call}) {
+        @{ $c->{call} }{qw(status json part headers done)} = ($s->{headers}{':status'}, $json, $part, $s->{headers}, now);
+        return hang_up($c);
+    }
+    my $r = { role => $c->{role}{name}, at => now, method => $s->{headers}{':method'},
+        path => $s->{headers}{':path'}, json => $json, part => $part, c => $c, stream => $stream };
+    push @seen, $r;
+    my $answer = $c->{role}{answer}->($r);
+    respond($c, $stream, @$answer) if $answer;
+}
+
+sub hang_up { my ($c) = @_; delete $connection{ fileno $c->{socket} }; close $c->{socket} }
+
+sub on_tcp {
+    my ($c) = @_;
+    my $n = sysread $c->{socket}, $c->{in}, 65536, length $c->{in};
+    if (!$n) {
+        $c->{call}{done} //= now if $c->{call};
+        return hang_up($c);
+    }
+    if ($c->{role} && !$c->{greeted}) {
+        return if length $c->{in} < 24;
+        substr $c->{in}, 0, 24, '';
+        $c->{greeted} = 1;
+        syswrite $c->{socket}, $OPEN;
+    }
+    while (length $c->{in} >= 9) {
+        my ($high, $low, $type, $flags, $stream) = unpack 'CnCCN', $c->{in};
+        my $length = $high << 16 | $low;
+        last if length $c->{in} < 9 + $length;
+        my $data = substr $c->{in}, 9, $length;
+        substr $c->{in}, 0, 9 + $length, '';
+        if ($type == 4 && !($flags & 1)) { syswrite $c->{socket}, frame(4, 1, 0, '') }
+        elsif ($type == 6 && !($flags & 1)) { syswrite $c->{socket}, frame(6, 1, 0, $data) }
+        elsif ($type == 3) { delete $c->{stream}{$stream} }
+        elsif ($type == 0 || $type == 1 || $type == 9) {
+            my $s = $c->{stream}{$stream} //= { body => '', block => '' };
+            if ($type != 9 && $flags & 8) { my $pad = ord substr $data, 0, 1, ''; substr $data, -$pad, $pad, '' if $pad }
+            substr $data, 0, 5, '' if $type == 1 && $flags & 0x20;
+            if ($type) {
+                $s->{block} .= $data;
+                $s->{end} = $flags & 1 if $type == 1;
+                next unless $flags & 4;
+                $s->{headers} = { %{ $s->{headers} || {} }, %{ headers($c, $s->{block}) } };
+                $s->{block} = '';
+            }
+            else { $s->{body} .= $data; $s->{end} = $flags & 1 }
+            if ($s->{end}) { complete($c, $stream); return unless $connection{ fileno $c->{socket} // -1 } }
+        }
+    }
+}
+
+my ($SBI, $METRICS) = @arg{qw(sbi metrics)};
+sub call { # METHOD PATH BODY PARTS -> the call; `answer` waits for it
+    my ($method, $path, $body, %part) = @_;
+    $path = $1 if $path =~ m{^http://[^/]+(/.*)};
+    my $type = $method eq 'PATCH' ? 'application/json-patch+json' : 'application/json';
+    $body = defined $body ? text($body) : '';
+    if (%part) {
+        $type = 'multipart/related; boundary=verify';
+        $body = join "\r\n", '--verify', 'Content-Type: application/json', '', $body,
+            (map { ('--verify', 'Content-Type: application/vnd.3gpp.5gnas', "Content-Id: $_", '', $part{$_}) } sort keys %part),
+            "--verify--\r\n";
+    }
+    my $call = { at => now };
+    my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $SBI, Proto => 'tcp') or return { %$call, done => now };
+    my $c = $connection{ fileno $s } = { socket => $s, in => '', call => $call };
+    my $out = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" . $OPEN . message(1, $body, ':method', $method, ':scheme', 'http',
+        ':path', $path, ':authority', "127.0.0.1:$SBI", length $body ? ('content-type', $type, 'content-length', length $body) : ());
+    syswrite $s, $out . frame(0, 1, 1, '');
+    return $call;
+}
+sub answer { my ($call, $secs) = @_; run($secs // 30, sub { $call->{done} }); $call->{status} //= 'none'; return $call }
+sub ask { return answer(call(@_)) }
+
+# --- the loop -------------------------------------------------------------------------------------
+sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
+    my ($secs, $until) = @_;
+    my $end = now + $secs;
+    while (1) {
+        return 1 if $until && $until->();
+        my $left = $end - now;
+        return 0 if $left <= 0;
+        my $bits = '';
+        vec($bits, $_, 1) = 1 for keys %listener, keys %connection;
+        next unless select($bits, undef, undef, $left < 0.1 ? $left : 0.1) > 0;
+        for my $fd (keys %connection) { on_tcp($connection{$fd}) if $connection{$fd} && vec $bits, $fd, 1 }
+        for my $fd (keys %listener) {
+            next unless vec $bits, $fd, 1;
+            my $s = $listener{$fd}{socket}->accept or next;
+            $connection{ fileno $s } = { socket => $s, in => '', role => $listener{$fd} };
+        }
+    }
+}
+
+# --- the PCF --------------------------------------------------------------------------------------
+sub start {
+    stop("something listens on port $SBI") if listening();
+    mkdir $arg{dir};
+    open my $f, '>', "$arg{dir}/pcf.yaml" or stop("$arg{dir}: $!");
+    print $f "pcf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n    client:\n      nrf:\n        - uri: ", at('nrf'), "\n";
+    close $f;
+    unlink "$arg{dir}/pcf.log";
+    $pcf = fork // stop("fork: $!");
+    if (!$pcf) {
+        delete $ENV{$_} for grep { /^(PCF|DB_|NRF|NEXTGCORE|RUST|OTEL)/ } keys %ENV;
+        # T3501 is one second here, and so is the first of the waits before a parked command.
+        %ENV = (%ENV, NEXTGCORE_SBI_PROFILE => 'dev', RUST_LOG => 'info', OTEL_EXPORTER_OTLP_ENDPOINT => 'http://127.0.0.1:1',
+            PCF_METRICS_PORT => $METRICS, NEXTGCORE_METRICS_BIND => '127.0.0.1', PCF_T3501_SECS => 1);
+        open STDOUT, '>>', "$arg{dir}/pcf.log";
+        open STDERR, '>&', \*STDOUT;
+        exec { $arg{pcf} } $arg{pcf}, '-c', "$arg{dir}/pcf.yaml" or POSIX::_exit(127);
+    }
+    run(30, sub { waitpid($pcf, POSIX::WNOHANG()) == 0 or stop('the PCF ended'); seen('nrf', qr{/nf-instances/}) && listening() })
+        || stop('the PCF did not start');
+}
+sub listening { my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $SBI) or return 0; return 1 }
+
+# --- the NFs around it ----------------------------------------------------------------------------
+my $VISITED = { mcc => \'"262"', mnc => \'"01"' }; # the UEs are of 001-01 and roam
+my %SERVICE = (AMF => ['namf-comm', 'namf-evts'], UDR => ['nudr-dr']);
+role(nrf => sub { my ($r) = @_;
+    return [201, $r->{json}] if $r->{method} eq 'PUT';
+    return [204] if $r->{method} ne 'GET';
+    my ($type) = $r->{path} =~ /target-nf-type=(\w+)/;
+    my $names = $SERVICE{ $type // '' } or return [200, { validityPeriod => 60, nfInstances => [] }];
+    return [200, { validityPeriod => 60, nfInstances => [{ nfInstanceId => '6b1d7e3c-0000-4000-8000-00000000284' . length $names->[0],
+        nfType => $type, nfStatus => 'REGISTERED', ipv4Addresses => ['127.0.0.1'], nfServices => [map { { serviceInstanceId => $_, serviceName => $_,
+            scheme => 'http', nfServiceStatus => 'REGISTERED', ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{ lc $type }{port} }] } } @$names] }] }];
+});
+
+my $dnn = 'internet'; # of the one URSP rule in the UDR; undef: the UDR answers 500
+my $rfsp = 1; # of the AM data in the UDR
+role(udr => sub { my ($r) = @_;
+    return [201, $r->{json}, 'location', at('udr') . '/nudr-dr/v2/policy-data/subs-to-notify/1'] if $r->{method} eq 'POST';
+    return [200, { rfspIndex => $rfsp }] if $r->{path} =~ m{/provisioned-data/am-data};
+    return [404, { status => 404, cause => 'DATA_NOT_FOUND' }] unless $r->{path} =~ m{/ue-policy-set};
+    return [500] unless defined $dnn;
+    return [200, { urspRules => [{ precedence => 10, trafficDescriptor => { dnn => $dnn }, routeSelectionDescriptors => [
+        { precedence => 10, sscMode => 1, snssai => { sst => 1 }, dnn => $dnn, pduSessionType => 'ipv4v6' }] }] }];
+});
+
+my %amf = (transfer => 202, subscribe => 201); # what it answers
+my %uri; # the callbacks that the PCF gave it: complete, failure and connected
+my @commands; # the MANAGE UE POLICY COMMANDs
+role(amf => sub { my ($r) = @_;
+    return [204] if $r->{method} eq 'DELETE';
+    if ($r->{path} =~ m{/n1-n2-messages/subscriptions$}) { $uri{complete} = $r->{json}{n1NotifyCallbackUri}; return [201, { n1n2NotifySubscriptionId => 'n1' }] }
+    if ($r->{path} =~ m{/n1-n2-messages$}) {
+        push @commands, values %{ $r->{part} };
+        $uri{failure} = $r->{json}{n1n2FailureTxfNotifURI} // $uri{failure};
+        return [$amf{transfer}, { cause => $amf{transfer} == 202 ? 'ATTEMPTING_TO_REACH_UE' : 'UE_NOT_REACHABLE' }];
+    }
+    if ($r->{path} =~ m{^/namf-evts}) { $uri{connected} = $r->{json}{subscription}{eventNotifyUri}; return [$amf{subscribe}, { subscriptionId => 'evt' }] }
+    return [204]; # a notification of the PCF
+});
+sub notified { return scalar(() = seen('amf', qr{^/callback})) }
+
+# --- the UE policy container (TS 24.501 Annex D) ----------------------------------------------------
+sub digits { my $d = unpack 'h*', $_[0]; return substr($d, 0, 3) . '-' . substr($d, 4, 2) . (substr($d, 3, 1) =~ s/f//r) } # a PLMN
+sub sections { # of a command: PLMN/UPSC:PARTS, where PARTS is `none` for a section to delete, or the DNNs in its rules
+    my (undef, undef, $list) = unpack 'CCn/a', $_[0];
+    my @out;
+    while (length $list) {
+        my ($sub) = unpack 'n/a', $list;
+        substr $list, 0, 2 + length $sub, '';
+        my $plmn = digits(substr $sub, 0, 3, '');
+        while (length $sub) {
+            my ($one) = unpack 'n/a', $sub;
+            substr $sub, 0, 2 + length $one, '';
+            my $upsc = unpack 'n', substr $one, 0, 2, '';
+            my @names = $one =~ /(internet|ims)/;
+            push @out, "$plmn/$upsc:" . (length $one ? $names[0] // 'other' : 'none');
+        }
+    }
+    return join(',', @out) || 'none';
+}
+sub base64 { my $s = pack 'u', $_[0]; $s =~ s/^.//mg; $s =~ s/\n//g; $s =~ tr{` -_}{AA-Za-z0-9+/}; my $pad = (3 - length($_[0]) % 3) % 3; substr $s, -$pad, $pad, '=' x $pad if $pad; return $s }
+sub holds { # a UE STATE INDICATION: the UE has these UPSCs of 001-01
+    my $upsi = @_ ? pack('n/a', pack 'H*n*', '00f110', @_) : '';
+    return base64(pack('CC', 0, 4) . pack('n/a', $upsi) . "\1\0");
+}
+
+# --- the AMF as the consumer ------------------------------------------------------------------------
+my $POLICIES = '/npcf-ue-policy-control/v1/policies';
+my $GUAMI = { plmnId => $VISITED, amfId => \'"020040"' };
+sub registers { # UE MEMBERS...: its UE policy association
+    my ($ue, %more) = @_;
+    my $r = ask('POST', $POLICIES, { notificationUri => at('amf') . '/callback', supi => "imsi-00101000000$ue", suppFeat => \'"20000000"',
+        servingPlmn => $VISITED, guami => $GUAMI, %more });
+    stop("no association: $r->{status}") unless $r->{status} eq '201';
+    return $r->{headers}{location};
+}
+sub updated { my $r = ask('POST', "$_[0]/update", $_[1]); return $r->{status} . '/' . join '+', @{ $r->{json}{triggers} || ['none'] } }
+sub commands { my ($n, $secs) = @_; run($secs // 10, sub { @commands >= $n }); run(0.3); return scalar @commands }
+sub accepts { # the UE carries out the last command
+    my $pdu = pack 'CC', unpack('C', $commands[-1] // "\0"), 2;
+    return ask('POST', $uri{complete} // '/none', { n1MessageContainer => { n1MessageClass => 'UPDP', n1MessageContent => { contentId => 'n1' } } }, n1 => $pdu)->{status};
+}
+sub connected { return ask('POST', $uri{connected} // '/none', { reportList => [{ type => 'CONNECTIVITY_STATE_REPORT',
+    cmInfoList => [{ cmState => 'CONNECTED', accessType => '3GPP_ACCESS' }] }] })->{status} }
+
+# --- the cases ------------------------------------------------------------------------------------
+sub case_changed_rules {
+    start();
+    my @steps = (['first', 'internet'], ['changed', 'ims', 1], ['unchanged', 'ims', 1], ['removed', 'ims', 1, 2]);
+    for (@steps) {
+        my ($step, $has, @held) = @$_;
+        ($dnn, my $before) = ($has, scalar @commands);
+        my $at = registers('2840', uePolReq => holds(@held));
+        my $new = commands($before + 1, 3) - $before;
+        show($step => $new ? sections($commands[-1]) : 'nothing', commands => $new, complete => $new ? accepts() : 'none');
+        ask('DELETE', $at);
+        run(0.3);
+    }
+}
+
+sub case_updates {
+    start();
+    my $at = registers('2857');
+    commands(1);
+    show(delivered => scalar @commands, complete => accepts());
+    my $told = notified();
+    my $answer = updated($at, { notificationUri => at('amf') . '/callback/2', guami => $GUAMI, servingNfId => '6b1d7e3c-0000-4000-8000-000000002857' });
+    show(new_amf => $answer, commands => commands(2, 2) - 1);
+    my $n = @commands;
+    show(reported => updated($at, { triggers => ['UE_POLICY'] }), commands => commands($n + 1, 3) - $n, told => notified() - $told);
+    accepts();
+    $told = notified();
+    $n = @commands;
+    show(ending => updated($at, { triggers => ['REQ_UE_POL_ASS_TERM'] }), told => do { run(1); notified() - $told }, commands => @commands - $n);
+    my ($last) = (seen('amf', qr{^/callback}))[-1];
+    show(terminate => $last ? $last->{path} : 'none', cause => $last ? $last->{json}{cause} : 'none');
+    $told = notified();
+    show(delete => ask('DELETE', $at)->{status}, told => do { run(1); notified() - $told });
+}
+
+sub case_no_answer {
+    start();
+    registers('2856');
+    my $n = commands(6, 9);
+    my %different = map { $_ => 1 } @commands;
+    show(commands => $n, different => scalar keys %different);
+}
+
+sub case_ue_away {
+    start();
+    @amf{qw(transfer subscribe)} = (504, 403);
+    registers('2860');
+    show(tries => commands(2, 5) >= 2 ? 'again' : 'once');
+    $amf{transfer} = 202;
+    my $n = @commands;
+    my $came = commands($n + 1, 10) > $n;
+    show(back => $came ? 'delivered' : 'nothing', complete => $came ? accepts() : 'none');
+}
+
+sub case_udr_down {
+    start();
+    undef $dnn;
+    registers('2861');
+    show(down => commands(1, 2));
+    $dnn = 'ims';
+    show(up => commands(1, 10) ? sections($commands[0]) : 'nothing');
+}
+
+sub case_failed_page {
+    start();
+    registers('2862');
+    commands(1);
+    show(page => ask('POST', $uri{failure} // '/none', { cause => 'UE_NOT_RESPONDING', n1n2MsgDataUri => at('amf') . '/x' })->{status},
+        more => commands(2, 3) - 1);
+    my $n = @commands;
+    show(connected => connected(), more => commands($n + 1, 3) - $n, complete => accepts());
+    $n = @commands;
+    show(later => connected(), more => commands($n + 1, 2) - $n);
+}
+
+sub case_registers_again {
+    start();
+    my $ue = 'imsi-001010000002841';
+    my @at = map { ask('POST', '/npcf-am-policy-control/v1/policies', { notificationUri => at('amf') . "/callback/$_", supi => $ue,
+        suppFeat => \'"0"', guami => $GUAMI, servingPlmn => $VISITED })->{headers}{location} // stop('no association') } 'old', 'new';
+    show(delete_old => ask('DELETE', $at[0])->{status});
+    run(0.5);
+    my ($subscribed) = seen('udr', qr{/subs-to-notify});
+    my ($path) = ($subscribed ? $subscribed->{json}{notificationUri} // '' : '') =~ m{^http://[^/]+(/.*)};
+    $rfsp = 7;
+    my $told = ask('POST', $path // '/none', { ueId => $ue })->{status};
+    run(1);
+    show(change => $told, new => join('+', map { $_->{json}{rfsp} // 'none' } seen('amf', qr{^/callback/new})) || 'none',
+        old => scalar(() = seen('amf', qr{^/callback/old})));
+}
+
+sub case_consumers {
+    start();
+    my ($profile) = grep { $_->{method} eq 'PUT' } seen('nrf', qr{/nf-instances/});
+    my ($service) = grep { $_->{serviceName} eq 'npcf-policyauthorization' } map { ref $_ eq 'HASH' ? $_ : () } @{ $profile->{json}{nfServices} };
+    show(policy_authorization => join '+', @{ $service->{allowedNfTypes} });
+}
+
+sub case_self_test {
+    my %c;
+    my $first = headers(\%c, pack 'H*', '828684418cf1e3c2e5f23a6ba0ab90f4ff'); # RFC 7541 C.4.1, C.4.2
+    my $second = headers(\%c, pack 'H*', '828684be5886a8eb10649cbf');
+    show(huffman => $first->{':authority'}, table => "$second->{':authority'},$second->{'cache-control'}");
+    my $j = json('{"a": [1, {"b": "x\\u002dy\\"z"}], "c": true, "d": null}');
+    show(json => "$j->{a}[1]{b},$j->{c}," . (defined $j->{d} ? 'set' : 'null'), text => text({ b => [1, 'x'], a => \'true', c => \'"0010"' }));
+    role(self => sub { my ($r) = @_; [201, { got => $r->{json}{much}, n2 => unpack 'H*', $r->{part}{n2} }, 'location', 'x' x 200] });
+    $SBI = $role{self}{port};
+    my $a = answer(call('POST', '/self', { much => 'y' x 40000 }, n2 => "\0\xf1\x10"), 5);
+    show(status => $a->{status}, body => length $a->{json}{got}, n2 => $a->{json}{n2}, header => length $a->{headers}{location}, path => (seen('self', qr/./))[0]{path});
+    # The state indication as TS 24.501 D.5.4 has it, and a command with a section of rules and one to delete.
+    show(base64 => join(',', map { base64($_) } 'a', 'ab', 'abc', "\0\xff\xfe"), holds => holds(1, 2));
+    show(sections => sections(pack 'H*', '80010019' . '0017' . '00f110' . '000e' . '0001' . '000a01' . unpack('H*', "\x08internet") . '0002' . '0002'));
+}
+
+my $run = main->can("case_" . $case =~ tr/-/_/r) or die "no case $case\n";
+$run->();

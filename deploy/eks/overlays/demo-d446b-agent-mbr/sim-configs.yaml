@@ -48,6 +48,7 @@ data:
     ignore_stream_ids: false
     upf_addr: upf.nextg-system.svc.cluster.local
     upf_port: 2152
+    as_security_enabled: true
     # --- D446B (nextgsim#484) ---
     # The two agents contest the UE's downlink QoS flow
     # (QosFlow:ue:<ue_ipv4>/dl). fair-1 wins on priority (8 against 5), and its

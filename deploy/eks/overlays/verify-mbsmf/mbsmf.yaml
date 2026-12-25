@@ -1,0 +1,74 @@
+# A pod that only waits. scenario.sh runs peer.pl in the container `mbsmf`, which starts the MB-SMF
+# for each case, and for the case n4mb a UPF in the other one. They talk over the pod's loopback.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: verify-mbsmf
+  labels:
+    app.kubernetes.io/name: verify-mbsmf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: verify-mbsmf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: verify-mbsmf
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: mbsmf
+          image: nextgcore-rust/mbsmf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: script
+              mountPath: /verify
+              readOnly: true
+        - name: upf
+          image: nextgcore-rust/upf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nextgcore/upf.yaml
+              subPath: upf.yaml
+              readOnly: true
+            - name: logs
+              mountPath: /var/log/nextgcore
+      volumes:
+        - name: script
+          configMap:
+            name: verify-mbsmf-peer
+        - name: config
+          configMap:
+            name: nextgcore-configs
+        - name: logs
+          emptyDir: {}
