@@ -133,9 +133,12 @@ NEXTGCORE_SBI_SCP=https://scp1:7777,https://scp2:7777
 - The scheme must be the one of the [SBI profile](#sbi-security-profile-issue-63): `https` under
   `production`. With a value that cannot be used an NF does not start, and it never goes past the SCP:
   when none can be connected to, the request fails.
-- When an SCP cannot be connected to or asks for less traffic, the next one is used. An error that the
-  SCP made itself (its `Server` header says so) does not count against the producer. If the SCP says that
-  the producer is not reachable, the NF selects another one, as without an SCP.
+- When an SCP cannot be connected to or asks for less traffic, the next one is used. One that could not
+  be connected to is left out for 30 seconds; then the requests go to the first of the list again.
+- An error that the SCP made itself (its `Server` header says so) does not count against the producer. If
+  the SCP says that the producer is not reachable, the NF selects another one for the requests that
+  follow. The request itself goes there too if its method is idempotent. A `POST` or `PATCH` fails: the
+  answer does not say that the first producer never got it.
 - Requests to the NRF go there directly. So do those of the NRF, the SCP and the SEPP, and those to an
   AF or an edge application server outside the core.
 - Producers see the SCP's certificate, and take the consumer from its access token.

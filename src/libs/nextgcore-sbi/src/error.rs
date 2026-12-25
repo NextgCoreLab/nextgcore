@@ -24,6 +24,12 @@ pub enum SbiError {
     #[error("no connection to an SCP: {0}")]
     ScpUnreachable(String),
 
+    /// The SCP does not reach the producer: 504 `TARGET_NF_NOT_REACHABLE` (TS 29.500
+    /// §6.10.8.2). Nothing there says that no part of the request got to the producer, so
+    /// another one gets it only when its method is idempotent ([`Self::may_go_elsewhere`]).
+    #[error("the SCP does not reach the producer: {0}")]
+    TargetNotReached(String),
+
     /// The request was handed to the peer and the exchange then failed: the
     /// stream or connection was reset, or the response was cut off. The peer may
     /// have processed the request, so it is not resent to another producer, and it
@@ -162,6 +168,13 @@ impl SbiError {
         matches!(self, Self::ConnectionError(_) | Self::ScpUnreachable(_))
     }
 
+    /// Whether a request with this HTTP method may now be sent to another producer (TS
+    /// 29.500 §5.2.8): it was not delivered, or an SCP reported the producer as not
+    /// reachable and the method is idempotent.
+    pub fn may_go_elsewhere(&self, method: &str) -> bool {
+        self.is_undelivered() || matches!(self, Self::TargetNotReached(_)) && idempotent(method)
+    }
+
     /// [`Self::is_retryable`] for a request with this HTTP method. A request that
     /// was sent and got no answer ([`Self::Timeout`]) or failed after it was sent
     /// ([`Self::SentButFailed`]) may have been processed, so it is retried only when
@@ -169,9 +182,9 @@ impl SbiError {
     /// connection that was never set up, a 503 or a 429 is retryable for any method.
     pub fn is_retryable_for(&self, method: &str) -> bool {
         match self {
-            Self::Timeout | Self::SentButFailed(_) => ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(method)),
+            Self::Timeout | Self::SentButFailed(_) | Self::TargetNotReached(_) => {
+                idempotent(method)
+            }
             _ => self.is_retryable(),
         }
     }
@@ -188,6 +201,13 @@ impl SbiError {
                 | Self::HttpError { status: 429, .. }
         )
     }
+}
+
+/// RFC 9110 §9.2.2.
+fn idempotent(method: &str) -> bool {
+    ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(method))
 }
 
 /// Result type for SBI operations

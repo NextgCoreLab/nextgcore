@@ -403,9 +403,10 @@ impl SendFailure {
         use crate::error::SbiError;
         match error {
             SbiError::InvalidUri(_) => Self::InvalidUri,
-            SbiError::ConnectionError(_) | SbiError::ScpUnreachable(_) | SbiError::TlsError(_) => {
-                Self::Connect
-            }
+            SbiError::ConnectionError(_)
+            | SbiError::ScpUnreachable(_)
+            | SbiError::TargetNotReached(_)
+            | SbiError::TlsError(_) => Self::Connect,
             SbiError::Timeout => Self::Timeout,
             SbiError::HttpError { status, .. } => Self::Status(*status),
             _ => Self::Transport,

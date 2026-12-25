@@ -183,8 +183,12 @@ async fn the_loss_of_an_scp_is_not_one_of_the_producer_2931() {
         assert_eq!(answer.unwrap().status, 200);
     }
     assert_eq!(alive.got().len(), 2);
+    // Not tried again at once, and first again after the hold-down.
     let scps = client.config().scps.clone().unwrap();
-    assert_eq!(scps.preferred.load(Ordering::Relaxed), 1, "used first now");
+    let first = |at| scps.in_order(24, at).unwrap()[0].origin.clone();
+    let now = Instant::now();
+    assert_eq!(first(now), alive.uri());
+    assert_eq!(first(now + ENDPOINT_HOLD_DOWN), dead);
 
     let client = through(&dead, "smf2.invalid");
     let error = client.send_request(SbiRequest::post(CONTEXTS)).await;
@@ -222,31 +226,41 @@ async fn an_error_of_the_scp_is_not_counted_for_the_producer_2931() {
         .is_none());
 }
 
-/// "Not reachable" of the SCP is a producer that cannot be connected to, so the caller
-/// selects another one. The same from anybody else, or another cause, is an answer.
+/// What an SCP says of the way to the producer: not reached, or sent and not answered. The
+/// same from anybody else, or another cause, is an answer.
 #[tokio::test]
-async fn a_producer_the_scp_cannot_reach_is_held_down_2931() {
+async fn an_answer_about_the_way_to_the_producer_is_an_error_2931() {
     let context = crate::context::global_context();
-    let gone = || problem(504, "TARGET_NF_NOT_REACHABLE");
-    let relay = Relay::start(vec![of_scp(gone())]).await;
-    let client = through(&relay.uri(), "smf6.invalid");
-    let error = client.send_request(SbiRequest::post(CONTEXTS)).await;
-    let error = error.expect_err("not reached");
-    assert!(matches!(error, SbiError::ConnectionError(_)), "{error}");
-    assert!(context.endpoint_held_down("smf6.invalid", 80));
-
-    for answer in [
-        gone(),
-        of_scp(problem(502, "TARGET_NF_NOT_REACHABLE")),
-        of_scp(problem(504, "NRF_NOT_REACHABLE")),
-        of_scp(SbiResponse::with_status(504)),
-    ] {
-        let status = answer.status;
+    let gone = |status| problem(status, "TARGET_NF_NOT_REACHABLE");
+    let bare = SbiResponse::with_status;
+    // The answer, the error it stands for, and whether the producer is held down.
+    for (n, (answer, wanted, held)) in [
+        (of_scp(gone(504)), "not reached", true),
+        (of_scp(bare(504)), "timeout", false),
+        (of_scp(bare(502)), "sent", false),
+        (of_scp(gone(502)), "sent", false),
+        (of_scp(problem(504, "NRF_NOT_REACHABLE")), "504", false),
+        (of_scp(gone(503)), "503", false),
+        (gone(504), "504", false),
+        (bare(502), "502", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let relay = Relay::start(vec![answer]).await;
-        let client = through(&relay.uri(), "smf7.invalid");
-        let answer = client.send_request(SbiRequest::post(CONTEXTS)).await;
-        assert_eq!(answer.unwrap().status, status);
-        assert!(!context.endpoint_held_down("smf7.invalid", 80));
+        let host = format!("smf6-{n}.invalid");
+        let client = through(&relay.uri(), &host);
+        let got = client.send_request(SbiRequest::post(CONTEXTS)).await;
+        let got = match got {
+            Ok(answer) => answer.status.to_string(),
+            Err(SbiError::TargetNotReached(_)) => "not reached".to_string(),
+            Err(SbiError::Timeout) => "timeout".to_string(),
+            Err(SbiError::SentButFailed(_)) => "sent".to_string(),
+            Err(e) => panic!("{n}: {e}"),
+        };
+        assert_eq!(got, wanted, "{n}");
+        assert_eq!(context.endpoint_held_down(&host, 80), held, "{n}");
+        assert_eq!(relay.got().len(), 1, "{n}");
     }
 }
 
@@ -345,8 +359,9 @@ async fn another_producer_that_the_scp_chose_is_named_2931() {
     assert_eq!(same.header.authority, None);
 }
 
-/// The producer selected first is gone. The SCP says so, and the same request goes to the
-/// other one that the NF discovered, through the SCP again.
+/// The producer selected first is gone, and the SCP says so. A request with an idempotent
+/// method goes to the other one that the NF discovered, through the SCP again. A POST fails,
+/// as the first producer may have it, and the next one goes to the other producer.
 #[tokio::test]
 async fn the_loss_of_a_producer_behind_the_scp_is_survived_2931() {
     use crate::context::{global_context, NfInstance, NfService, GLOBAL_FAILOVER_TEST_LOCK};
@@ -362,32 +377,41 @@ async fn the_loss_of_a_producer_behind_the_scp_is_survived_2931() {
         instance
     };
     let context = global_context();
-    let found = vec![
-        instance("smf-2931-gone", "192.0.2.1"),
-        instance("smf-2931-other", "192.0.2.2"),
-    ];
-    context
-        .replace_nf_instances(NfType::Smf, found, Duration::from_secs(60))
-        .await;
+    let target = |host: &str| Some(format!("http://{host}:80"));
+    for (method, first, resent) in [("PUT", "192.0.2.1", true), ("POST", "192.0.2.3", false)] {
+        let found = vec![
+            instance("smf-2931-gone", first),
+            instance("smf-2931-other", "192.0.2.2"),
+        ];
+        context
+            .replace_nf_instances(NfType::Smf, found, Duration::from_secs(60))
+            .await;
+        let gone = of_scp(problem(504, "TARGET_NF_NOT_REACHABLE"));
+        let relay = Relay::start(vec![gone, SbiResponse::with_status(201)]).await;
+        let client = through(&relay.uri(), first);
+        let answer = client.send_request(of_method(method, CONTEXTS)).await;
+        let targets: Vec<_> = relay.got().iter().map(|r| header(r, TARGET)).collect();
+        if resent {
+            let answer = answer.expect("resent");
+            assert_eq!(answer.status, 201);
+            assert_eq!(answer.header.authority.as_deref(), Some("192.0.2.2:80"));
+            assert_eq!(targets, [target(first), target("192.0.2.2")]);
+        } else {
+            assert!(matches!(answer, Err(SbiError::TargetNotReached(_))));
+            assert_eq!(targets, [target(first)]);
+        }
+        assert!(context.endpoint_held_down(first, 80));
+        let left = context
+            .find_nf_instances_by_service(SbiServiceType::NsmfPdusession)
+            .await;
+        assert_eq!(left.len(), 1, "the next request selects the other one");
+        assert_eq!(left[0].id, "smf-2931-other");
+        context.remove_nf_instance("smf-2931-other").await;
+    }
+}
 
-    let gone = of_scp(problem(504, "TARGET_NF_NOT_REACHABLE"));
-    let relay = Relay::start(vec![gone, SbiResponse::with_status(201)]).await;
-    let client = through(&relay.uri(), "192.0.2.1");
-    let answer = client.send_request(SbiRequest::post(CONTEXTS)).await;
-    let answer = answer.expect("resent");
-    assert_eq!(answer.status, 201);
-    assert_eq!(answer.header.authority.as_deref(), Some("192.0.2.2:80"));
-    let got = relay.got();
-    let targets: Vec<_> = got.iter().map(|r| header(r, TARGET)).collect();
-    assert_eq!(
-        targets,
-        [
-            Some("http://192.0.2.1:80".to_string()),
-            Some("http://192.0.2.2:80".to_string())
-        ]
-    );
-    assert!(got.iter().all(|r| r.header.uri == CONTEXTS));
-    assert!(context.endpoint_held_down("192.0.2.1", 80));
-    assert!(!context.endpoint_held_down("192.0.2.2", 80));
-    context.remove_nf_instance("smf-2931-other").await;
+fn of_method(method: &str, uri: &str) -> SbiRequest {
+    let mut request = SbiRequest::get(uri);
+    request.header.method = method.to_string();
+    request
 }

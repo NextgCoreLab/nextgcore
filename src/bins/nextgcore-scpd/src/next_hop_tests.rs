@@ -74,6 +74,18 @@ impl Peer {
     }
 }
 
+/// A server for `handler`, and its port.
+pub(crate) async fn serve<F, A>(handler: F) -> (SbiServer, u16)
+where
+    F: Fn(SbiRequest) -> A + Send + Sync + 'static,
+    A: std::future::Future<Output = SbiResponse> + Send + 'static,
+{
+    let (listener, addr) = bound_listener().into_parts();
+    let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+    server.start(handler).await.expect("start");
+    (server, addr.port())
+}
+
 /// An SCP in PLMN 999-70.
 pub(crate) async fn scp(
     name: &str,

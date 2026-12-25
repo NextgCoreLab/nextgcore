@@ -7,11 +7,11 @@
 //! AF or another host outside the SBA too: those clients have configurations of their own.
 
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use crate::client::{SbiClient, SbiClientConfig};
+use crate::context::ENDPOINT_HOLD_DOWN;
 use crate::error::SbiError;
 use crate::message::{SbiRequest, SbiResponse};
 use crate::overload::{Oci, SendDecision};
@@ -28,13 +28,13 @@ pub(crate) struct Hop {
     /// `scheme://host:port`, and the prefix of its apiRoot.
     pub(crate) origin: String,
     prefix: String,
+    /// When it could not be connected to, if that was the last thing that happened.
+    failed: Mutex<Option<Instant>>,
 }
 
 /// The SCPs that the requests of a client go through.
 pub struct Scps {
     hops: Vec<Hop>,
-    /// The one that worked last.
-    preferred: AtomicUsize,
 }
 
 impl fmt::Debug for Scps {
@@ -56,14 +56,11 @@ impl Scps {
     }
 
     fn of(hops: Vec<Hop>) -> Self {
-        Self {
-            hops,
-            preferred: AtomicUsize::new(0),
-        }
+        Self { hops }
     }
 
-    /// The SCPs in the order to try them: those that do not report overload first, and
-    /// among them the one that worked last. An error when a request of `priority` is not
+    /// The SCPs in the order to try them: those that do not report overload first, among them
+    /// those that did not just fail ([`ENDPOINT_HOLD_DOWN`]), then as configured. An error when a request of `priority` is not
     /// to be sent at all, as every SCP asks for less traffic (TS 29.500 §6.4.3).
     pub(crate) fn in_order(&self, priority: u8, now: Instant) -> Result<Vec<&Hop>, SbiError> {
         if self.hops.is_empty() {
@@ -76,11 +73,9 @@ impl Scps {
             let oci = oci.effective_oci(&hop.origin, now);
             oci.is_some_and(|oci| oci.reduction_metric > 0)
         };
-        let first = self.preferred.load(Ordering::Relaxed);
-        let from_first = |n: usize| (n + self.hops.len() - first) % self.hops.len();
-        let mut order: Vec<usize> = (0..self.hops.len()).collect();
-        order.sort_by_key(|n| (overloaded(&self.hops[*n]), from_first(*n)));
-        let best = &self.hops[order[0]];
+        let mut order: Vec<&Hop> = self.hops.iter().collect();
+        order.sort_by_key(|hop| (overloaded(hop), hop.just_failed(now)));
+        let best = order[0];
         if overloaded(best) {
             let registry = best.client.overload_registry();
             if let SendDecision::Shed(oci) = registry.decide_for(&best.origin, false, priority, now)
@@ -91,18 +86,22 @@ impl Scps {
                 )));
             }
         }
-        Ok(order.into_iter().map(|n| &self.hops[n]).collect())
-    }
-
-    /// `hop` took a request.
-    pub(crate) fn worked(&self, hop: &Hop) {
-        if let Some(n) = self.hops.iter().position(|h| std::ptr::eq(h, hop)) {
-            self.preferred.store(n, Ordering::Relaxed);
-        }
+        Ok(order)
     }
 }
 
 impl Hop {
+    /// Whether this SCP could be connected to.
+    pub(crate) fn connected(&self, is: bool) {
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        *failed = (!is).then(Instant::now);
+    }
+
+    fn just_failed(&self, now: Instant) -> bool {
+        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.is_some_and(|at| now.saturating_duration_since(at) < ENDPOINT_HOLD_DOWN)
+    }
+
     /// `request` for the producer at `origin` as this SCP gets it (TS 29.500 §6.10.2.2). A
     /// target that the caller named stays.
     pub(crate) fn relayed(&self, request: &SbiRequest, origin: &str) -> SbiRequest {
@@ -182,6 +181,7 @@ fn hop_of(uri: &str, profile: SbiProfile) -> Result<Hop, String> {
         origin: config.base_uri(),
         client: SbiClient::new(config),
         prefix: prefix.trim_end_matches('/').to_string(),
+        failed: Mutex::new(None),
     })
 }
 
@@ -193,15 +193,25 @@ pub fn made_by_relay(response: &SbiResponse) -> bool {
     nf_type.is_some_and(|t| t.eq_ignore_ascii_case("SCP") || t.eq_ignore_ascii_case("SEPP"))
 }
 
-/// Whether the relay that made this answer did not get the request to the producer: "not
-/// served as the target NF is not reachable" (TS 29.500 Table 5.2.7.2-1).
-pub(crate) fn target_not_reached(response: &SbiResponse) -> bool {
-    let cause = || {
-        let body = response.http.content.as_deref()?;
-        let body: serde_json::Value = serde_json::from_str(body).ok()?;
-        Some(body.get("cause")?.as_str()? == "TARGET_NF_NOT_REACHABLE")
-    };
-    response.status == 504 && made_by_relay(response) && cause().unwrap_or(false)
+/// What `response` of `scp` says of the way to the producer at `origin`. `None` is an answer
+/// for the caller.
+///
+/// A gateway that got no answer (504) or a broken one (502) sent the request, so that is not
+/// "not reached", whatever the 502 gives as its cause.
+pub(crate) fn failure(response: &SbiResponse, scp: &str, origin: &str) -> Option<SbiError> {
+    if !matches!(response.status, 502 | 504) || !made_by_relay(response) {
+        return None;
+    }
+    let body = response.http.content.as_deref().unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let cause = body.get("cause").and_then(|cause| cause.as_str());
+    let what = || format!("{origin}, by the SCP {scp}");
+    match (response.status, cause) {
+        (504, Some("TARGET_NF_NOT_REACHABLE")) => Some(SbiError::TargetNotReached(what())),
+        (504, None) => Some(SbiError::Timeout),
+        (502, None | Some("TARGET_NF_NOT_REACHABLE")) => Some(SbiError::SentButFailed(what())),
+        _ => None,
+    }
 }
 
 fn from_env() -> &'static Result<Option<Arc<Scps>>, String> {

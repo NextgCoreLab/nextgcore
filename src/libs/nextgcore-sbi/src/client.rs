@@ -1338,8 +1338,8 @@ impl SbiClient {
                 // procedure (TS 29.500 §6.5 reselection). Only for an endpoint
                 // that came from discovery: an env-var Service name has no
                 // profile to replace, and the NRF itself is not discovered.
-                if undelivered {
-                    if let Some(request) = failover_copy {
+                if let Some(request) = failover_copy {
+                    if err.may_go_elsewhere(&request.header.method) {
                         if let Some(alt) = self.failover_target(&request, &evicted).await {
                             log::warn!(
                                 "SBI peer {target_host}:{target_port} is unreachable ({err}); \
@@ -1590,7 +1590,7 @@ impl SbiClient {
     /// can tell ([`Self::send_through`]): a time-out can be its own.
     fn producer_failed(&self, error: &SbiError) -> bool {
         match error {
-            SbiError::ConnectionError(_) => true,
+            SbiError::ConnectionError(_) | SbiError::TargetNotReached(_) => true,
             SbiError::Timeout | SbiError::HyperError(_) | SbiError::SentButFailed(_) => {
                 self.config.scps.is_none()
             }
@@ -1834,7 +1834,8 @@ impl SbiClient {
                     if own_rule && target.is_some() {
                         moved_resources().forget(&root, &asked_uri);
                     }
-                    match unmoved.take().filter(|_| e.is_undelivered()) {
+                    let may_go = e.may_go_elsewhere(&request.header.method);
+                    match unmoved.take().filter(|_| may_go) {
                         Some(original) => {
                             request = original;
                             target = None;
@@ -1842,7 +1843,7 @@ impl SbiClient {
                         }
                         None => {
                             // The old place is out of service: the answer that there is stands.
-                            return match not_there.take().filter(|_| e.is_undelivered()) {
+                            return match not_there.take().filter(|_| may_go) {
                                 Some((answer, from)) => {
                                     *moved_to = Some(from);
                                     Ok(answer)
@@ -1993,8 +1994,8 @@ impl SbiClient {
     /// [`Self::send_once`] to the producer at `origin` through an SCP. The next one is
     /// tried when an SCP cannot be connected to.
     ///
-    /// The answer of an SCP that the producer is not reachable is a
-    /// [`SbiError::ConnectionError`], as without an SCP: the caller selects another one.
+    /// What an SCP says of the way to the producer is an error here, as without an SCP, and
+    /// not an answer of the producer ([`crate::scp::failure`]).
     async fn send_through(
         &self,
         scps: &crate::scp::Scps,
@@ -2018,18 +2019,16 @@ impl SbiClient {
                 Ok(response) => response,
                 Err(e @ (SbiError::ConnectionError(_) | SbiError::TlsError(_))) => {
                     log::warn!("the SCP {} cannot be used: {e}", hop.origin);
+                    hop.connected(false);
                     why = format!("{}: {e}", hop.origin);
                     continue;
                 }
                 Err(e) => return Err(e),
             };
-            scps.worked(hop);
+            hop.connected(true);
             hop.note_overload(&response, Instant::now());
-            if crate::scp::target_not_reached(&response) {
-                return Err(SbiError::ConnectionError(format!(
-                    "the SCP {} does not reach {origin}",
-                    hop.origin
-                )));
+            if let Some(failure) = crate::scp::failure(&response, &hop.origin, origin) {
+                return Err(failure);
             }
             // The SCP chose another producer: the resource is there (TS 29.500 §5.2.3.2.4).
             let other = response.http.target_apiroot();

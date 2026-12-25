@@ -1365,6 +1365,21 @@ pub enum NsacAdmission {
     NoAnswer,
 }
 
+/// The outcome of an admission request that got no answer. One that provably never left (the
+/// connection or the TLS handshake failed) changed no count. Anything later may have reached
+/// the NSACF and been applied, and so may one that an SCP says did not reach it (#2931).
+fn admission_unanswered(error: &nextgcore_sbi::SbiError) -> NsacAdmission {
+    use nextgcore_sbi::SbiError;
+    match error {
+        SbiError::ConnectionError(_)
+        | SbiError::ScpUnreachable(_)
+        | SbiError::TlsError(_)
+        | SbiError::InvalidUri(_)
+        | SbiError::SerializationError(_) => NsacAdmission::Unavailable,
+        _ => NsacAdmission::NoAnswer,
+    }
+}
+
 /// Query the NSACF whether a new PDU session may be established on `s_nssai`
 /// for `psi` (TS 29.536 §6.1.3.3, POST /nnsacf-nsac/v1/slices/pdus).
 ///
@@ -1408,17 +1423,7 @@ pub async fn nsac_pdu_session_admit(
             // #1150 review M1: a discovered NSACF that does not answer is
             // discovered again next time, not reused for its whole validity.
             forget_cached_nsacf(nsacf);
-            // #1072 review m2: a request that provably never left (the connect
-            // or the TLS handshake failed, #664) changed no count. Anything
-            // later may have reached the NSACF and been applied.
-            return match e {
-                nextgcore_sbi::SbiError::ConnectionError(_)
-                | nextgcore_sbi::SbiError::ScpUnreachable(_)
-                | nextgcore_sbi::SbiError::TlsError(_)
-                | nextgcore_sbi::SbiError::InvalidUri(_)
-                | nextgcore_sbi::SbiError::SerializationError(_) => NsacAdmission::Unavailable,
-                _ => NsacAdmission::NoAnswer,
-            };
+            return admission_unanswered(&e);
         }
     };
     client.close().await;
@@ -2826,6 +2831,25 @@ mod tests {
     use super::*;
 
     /// #1188, TS 24.501 §6.4.1.4.1: when the reject carries a Back-off timer.
+    /// Only a request that was not sent counts as "not counted at the NSACF".
+    #[test]
+    fn an_admission_an_scp_did_not_deliver_may_be_counted_2931() {
+        use nextgcore_sbi::SbiError;
+        let text = String::new;
+        for (error, outcome) in [
+            (
+                SbiError::ConnectionError(text()),
+                NsacAdmission::Unavailable,
+            ),
+            (SbiError::ScpUnreachable(text()), NsacAdmission::Unavailable),
+            (SbiError::TargetNotReached(text()), NsacAdmission::NoAnswer),
+            (SbiError::SentButFailed(text()), NsacAdmission::NoAnswer),
+            (SbiError::Timeout, NsacAdmission::NoAnswer),
+        ] {
+            assert_eq!(admission_unanswered(&error), outcome, "{error:?}");
+        }
+    }
+
     #[test]
     fn the_back_off_timer_is_left_out_where_the_spec_forbids_it() {
         let hpa = RejectTo {
