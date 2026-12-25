@@ -4355,6 +4355,16 @@ pub fn determine_location_input(
     if let Some(priority) = request_pos_info.get("priority") {
         input["priority"] = priority.clone();
     }
+    // #3090, TS 23.273 §6.1.1 step 7: the service operation includes the "UE unaware
+    // indication".
+    if let Some(unaware) = request_pos_info.get("ueUnawareInd") {
+        input["ueUnawareInd"] = unaware.clone();
+    }
+    // #3089, the same step: "an indication if UE supports LPP". Not sent for a UE
+    // whose 5GMM capability is not known.
+    if let Some(lpp) = ue.gmm_capability.lpp {
+        input["ueLcsCap"] = serde_json::json!({ "lppSupport": lpp });
+    }
     // The Nlmf names are not read from a RequestPosInfo: no tagged release read them,
     // and TS 29.518 has its own members for what they mean. A GMLC that still sends
     // them gets a WARN here, once per request, so its QoS or shapes are not ignored
@@ -10666,6 +10676,26 @@ mod determine_location_input_tests {
             "correlationID",
         ] {
             assert!(input.get(member).is_none(), "{member}: {input}");
+        }
+    }
+
+    /// #3089, #3090: the LMF is told whether the UE supports LPP, when that is
+    /// known, and that the UE must not notice.
+    #[test]
+    fn the_lpp_capability_and_the_ue_unaware_indication_go_to_the_lmf() {
+        let mut ue = ue();
+        let input = determine_location_input(&ue, "imsi-001010000030890", &json!({}));
+        assert!(input.get("ueLcsCap").is_none(), "not known: {input}");
+        assert!(input.get("ueUnawareInd").is_none(), "{input}");
+        for lpp in [true, false] {
+            ue.gmm_capability.lpp = Some(lpp);
+            let input = determine_location_input(
+                &ue,
+                "imsi-001010000030890",
+                &json!({ "ueUnawareInd": true }),
+            );
+            assert_eq!(input["ueLcsCap"], json!({ "lppSupport": lpp }));
+            assert_eq!(input["ueUnawareInd"], true);
         }
     }
 
