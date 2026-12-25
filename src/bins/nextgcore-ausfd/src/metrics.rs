@@ -12,7 +12,8 @@
 //!   cannot tell it;
 //! - the UE authentication contexts and stored KAUSF anchors at scrape time;
 //! - `ausf_authentications_dropped_total` and `ausf_kausf_evicted_total`: what the
-//!   two limits cost (#2642).
+//!   two limits cost (#2642);
+//! - `ausf_udm_reports_given_up_total{report}`: results the UDM was not told (#2649).
 
 use nextgcore_metrics::nf::{result_of, write_metric, CounterFamily};
 use nextgcore_sbi::message::SbiResponse;
@@ -30,6 +31,12 @@ static RESULTS: CounterFamily = CounterFamily::new(
     &["method", "result"],
 );
 
+static GIVEN_UP: CounterFamily = CounterFamily::new(
+    "ausf_udm_reports_given_up_total",
+    "Authentication results, and removals of one, that the UDM was not told after all tries",
+    &["report"],
+);
+
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static KAUSF_EVICTED: AtomicU64 = AtomicU64::new(0);
 
@@ -41,6 +48,16 @@ pub fn authentication_dropped() {
 /// #2642: a KAUSF removed because the store held `--max-kausf` of them.
 pub fn kausf_evicted() {
     KAUSF_EVICTED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// #2649: the UDM was not told a `result` or the `removal` of one.
+pub fn udm_report_given_up(report: &'static str) {
+    GIVEN_UP.inc(&[report]);
+}
+
+#[cfg(test)]
+pub(crate) fn udm_reports_given_up(report: &'static str) -> u64 {
+    GIVEN_UP.get(&[report])
 }
 
 /// Which Nausf operation `method` on `uri` is (TS 29.509 §6.1.3, §6.2, §6.3).
@@ -140,6 +157,7 @@ pub fn render_ausf_families(out: &mut String, census: &AusfCensus) {
     );
     OPERATIONS.render(out);
     RESULTS.render(out);
+    GIVEN_UP.render(out);
 }
 
 fn census() -> AusfCensus {
