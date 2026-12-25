@@ -337,12 +337,12 @@ fn holds(rec: &StoredUeContext, (set, pointer, tmsi): STmsi) -> bool {
 /// that wrote it, a number that grows with each start, and the `seq` of that write. A write or
 /// delete changes only what an earlier run wrote, or this one before.
 ///
-/// Such a write could also bring back a UE that was deleted meanwhile. For [`MAX_LATE`] after a
+/// Such a write could also bring back a UE that was deleted meanwhile. For `MAX_LATE` after a
 /// failed write, after the UE came from another AMF of the set, and after the start (the writes
 /// of the process before), deleting a UE therefore leaves a tombstone, a document without
 /// `record`, with which the late write collides. Any AMF of the set replaces the tombstone when
 /// it stores the UE, by its exact `run` and `seq`. Otherwise the server removes it after
-/// [`MAX_LATE`].
+/// `MAX_LATE`.
 pub struct MongoBackend {
     collection: Collection,
     run: i64,
