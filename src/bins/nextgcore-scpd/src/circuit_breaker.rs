@@ -1,7 +1,7 @@
 //! Per-endpoint circuit breaker for SCP forwarding (scpd-#102).
 //!
 //! The SCP keeps one breaker per producer authority (`scheme://host:port`) and
-//! consults it in [`crate::proxy::ScpProxy::forward`]: an Open circuit
+//! consults it in [`crate::proxy::ScpProxy::forward_once`]: an Open circuit
 //! short-circuits to `503` without contacting the producer, so a flapping or
 //! down backend cannot amplify latency across every consumer. A transport
 //! failure or an overload answer records a failure (see

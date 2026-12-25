@@ -41,12 +41,18 @@ SCP = 'http://127.0.0.1:7790'
 def sent(row):  # the arguments that the row of cases.txt must become
     name, _, _, way, nf, token, method = row.split()[:7]
     out = ['-X', method]
-    if way != 'target':
+    if nf != '-':
+        out += ['-A', nf + '-verify-scp']
+    if way.endswith('disc') or way == 'pinned':
         out += ['-H', '3gpp-Sbi-Discovery-target-nf-type: NRF',
                 '-H', f'3gpp-Sbi-Discovery-requester-nf-type: {nf}',
                 '-H', '3gpp-Sbi-Discovery-service-names: nnrf-nfm']
-    if way != 'disc':
-        out += ['-H', '3gpp-Sbi-Target-apiRoot: http://127.0.0.1:7801']
+    if way.endswith('bound'):
+        out += ['-H', '3gpp-Sbi-Routing-Binding: bl=nf-instance; '
+                'nfinst=6b1d7e3c-0000-4000-8000-000000306106; nfset=set1.nrfset.5gc.mnc001.mcc001']
+    if way in ('pinned', 'target') or way.startswith('down'):
+        port = {'down': 8, 'down-bound': 9, 'down-disc': 9}.get(way, 7801)
+        out += ['-H', f'3gpp-Sbi-Target-apiRoot: http://127.0.0.1:{port}']
     if token == 'own':
         out += ['-H', 'Authorization: Bearer verify-scp']
     if method == 'POST':
@@ -77,7 +83,7 @@ elif fault == 'forwarded':
 elif fault == 'one':
     answer = of[0]
 elif fault == 'producer':
-    answer = re.sub('nfinst=.*', 'nfinst=6b1d7e3c-0000-4000-8000-000000306105', answer)
+    answer = re.sub('nfinst=[^;\n]*', 'nfinst=6b1d7e3c-0000-4000-8000-000000306105', answer)
 elif fault == 'relative':
     answer = re.sub('location: http://[^/]*', 'location: ', answer)
 elif fault == 'silent':
@@ -90,10 +96,10 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" STUB_STATE="${T}/$1/state" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 5 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in query address share location token; do
+for c in query address share location token binding; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -116,6 +122,11 @@ token-own token refused
 token-none token forwarded
 token-disc token forwarded
 token-model-c token refused
+bound binding refused
+bound binding producer
+down-bound binding gone
+down-disc binding silent
+down binding forwarded
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
@@ -137,9 +148,12 @@ for name, c in containers.items():
     assert 'ports' not in c and '--sbi-addr 127.0.0.1' in ' '.join(c['args']), name
     assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}, name
 assert not any('hostPath' in v for v in pod['volumes'])
-# Each profile is a producer of the pod.
+# Each profile is a producer of the pod, but for the one that is down.
 for p in json.loads(text)['profiles']:
     port = p['nfServices'][0]['ipEndPoints'][0]['port']
+    if p['nfInstanceName'] == 'member-1':
+        assert port == 9
+        continue
     assert str(port) in containers[f'producer-{port}']['args'], p['nfInstanceName']
 labels = d['spec']['template']['metadata']['labels'].items()
 for s in docs:

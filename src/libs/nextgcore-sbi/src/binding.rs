@@ -20,6 +20,10 @@ pub struct BindingEntity {
     pub nfserviceset: Option<String>,
     /// `backupnf`: the NF instance ID of a backup NF.
     pub backupnf: Option<String>,
+    /// `backupamfinst`: the NF instance ID of a backup AMF.
+    pub backupamfinst: Option<String>,
+    /// `servname`: the services the binding is for. Empty: it does not say.
+    pub servnames: Vec<String>,
 }
 
 /// The parameters a Routing Binding Indication may carry (§5.2.3.2.5), besides `bl`.
@@ -38,10 +42,15 @@ const ROUTING_PARAMETERS: [&str; 8] = [
 /// comma-separated list of elements, each starting with `bl=`. A comma inside an
 /// element (an `nr` URI may hold one) does not start a new one.
 fn elements(value: &str) -> Vec<String> {
+    let starts_element = |piece: &str| {
+        piece
+            .split_once('=')
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("bl"))
+    };
     let mut out: Vec<String> = Vec::new();
     for piece in value.split(',') {
         match out.last_mut() {
-            Some(last) if !piece.trim_start().starts_with("bl=") => {
+            Some(last) if !starts_element(piece) => {
                 last.push(',');
                 last.push_str(piece);
             }
@@ -61,6 +70,11 @@ fn parameters(element: &str) -> Option<Vec<(String, String)>> {
         .map(|p| match p.split_once('=') {
             Some((n, v)) => (n.trim().to_ascii_lowercase(), v.trim().to_string()),
             None => (p.to_ascii_lowercase(), String::new()),
+        })
+        // The levels are literals of the ABNF, which have no case (RFC 5234 §2.3).
+        .map(|(n, v)| match n.as_str() {
+            "bl" => (n, v.to_ascii_lowercase()),
+            _ => (n, v),
         })
         .collect();
     let (name, level) = params.first()?;
@@ -107,7 +121,20 @@ pub fn routing_binding_of(binding: &str) -> Option<String> {
 /// The binding entity a `3gpp-Sbi-Routing-Binding` value names, `None` when it is not
 /// well formed.
 pub fn parse_routing_binding(value: &str) -> Option<BindingEntity> {
-    let params = parameters(elements(value).first()?)?;
+    entity_of(elements(value).first()?)
+}
+
+/// The binding entity of each well-formed element of `value`. The header has one, but a
+/// consumer can copy the list of a `3gpp-Sbi-Binding` into it.
+pub fn parse_routing_bindings(value: &str) -> Vec<BindingEntity> {
+    elements(value)
+        .iter()
+        .filter_map(|e| entity_of(e))
+        .collect()
+}
+
+fn entity_of(element: &str) -> Option<BindingEntity> {
+    let params = parameters(element)?;
     let get = |n: &str| {
         params
             .iter()
@@ -121,6 +148,12 @@ pub fn parse_routing_binding(value: &str) -> Option<BindingEntity> {
         nfservinst: get("nfservinst"),
         nfserviceset: get("nfserviceset"),
         backupnf: get("backupnf"),
+        backupamfinst: get("backupamfinst"),
+        servnames: params
+            .iter()
+            .filter(|(k, v)| k == "servname" && !v.is_empty())
+            .map(|(_, v)| v.clone())
+            .collect(),
     })
 }
 
@@ -208,6 +241,34 @@ mod tests {
             assert_eq!(routing_binding_of(bad), None, "{bad:?}");
             assert_eq!(parse_routing_binding(bad), None, "{bad:?}");
         }
+    }
+
+    /// nextgcore#3063: every element is read, whatever the case of the names, and one
+    /// that is malformed does not hide the others.
+    #[test]
+    fn each_element_of_a_list_gives_its_entity_3063() {
+        let entities = parse_routing_bindings(
+            "BL=NF-Set; NFSET=s1; recoverytime= \"Tue, 04 Feb 2020 08:49:37 GMT\", \
+             bl=nf-set, bl=nf-instance;nfinst=Ab;backupamfinst=c;servname=x;servname=y",
+        );
+        assert_eq!(
+            entities,
+            [
+                BindingEntity {
+                    level: "nf-set".to_string(),
+                    nfset: Some("s1".to_string()),
+                    ..BindingEntity::default()
+                },
+                BindingEntity {
+                    level: "nf-instance".to_string(),
+                    nfinst: Some("Ab".to_string()),
+                    backupamfinst: Some("c".to_string()),
+                    servnames: vec!["x".to_string(), "y".to_string()],
+                    ..BindingEntity::default()
+                },
+            ]
+        );
+        assert_eq!(parse_routing_bindings(""), []);
     }
 
     #[test]
