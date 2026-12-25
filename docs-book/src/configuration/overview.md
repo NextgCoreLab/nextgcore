@@ -114,6 +114,14 @@ before the NF closes it.
 That also means that such a probe does not show whether the NF still serves: set an alarm on
 `nextgcore_sbi_connections_refused_total`.
 
+### Redirects between NFs
+
+An NF follows a `307` or `308` answer to another host when a producer it knows from discovery serves the
+same API there. A client that uses `https` never follows one to `http`, and an access token goes along
+only when it is for that producer. Later requests about the same resource go to the new place at once,
+until that place answers `404` or `410` or cannot be reached. Any other redirect, one from the NRF
+included as a rule, is not followed, and the procedure fails; the log names the host and the reason.
+
 ### Durable state snapshots
 
 Ten NFs can persist their long-lived runtime state as a full-store JSON snapshot,

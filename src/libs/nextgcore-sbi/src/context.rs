@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-use crate::client::SbiClient;
+use crate::client::{canonical_host, SbiClient};
 use crate::client_cache::ClientCache;
 use crate::message::{PlmnId, SNssai};
 use crate::selection::{order_instances, Among, DEFAULT_CAPACITY, DEFAULT_PRIORITY};
@@ -208,6 +208,23 @@ impl NfInstance {
         let svc = self.find_service(service_type)?;
         // #1324: an IPv6-only instance is reachable too.
         Some((self.host_of(Some(svc))?.clone(), svc.port))
+    }
+
+    /// Whether this instance serves `service` at `host:port`, `host` in the spelling of
+    /// [`canonical_host`] (#2925).
+    fn serves_at(&self, service: SbiServiceType, host: &str, port: u16) -> bool {
+        self.services
+            .iter()
+            .filter(|s| s.service_type == service && s.port == port)
+            .any(|s| {
+                s.ip_addresses
+                    .iter()
+                    .chain(&self.ipv4_addresses)
+                    .chain(&self.ipv6_addresses)
+                    .chain(&s.fqdn)
+                    .chain(&self.fqdn)
+                    .any(|h| canonical_host(h) == host)
+            })
     }
 
     /// Every `(host, port)` this instance can be reached at, for any service.
@@ -761,6 +778,21 @@ impl SbiContext {
         };
         // Held-down instances last (#664), as in `find_nf_instances_by_type`.
         self.in_order(found, Some(service_type), among)
+    }
+
+    /// The known instances that serve `service` at `host:port` (#2925).
+    pub(crate) async fn producers_at(
+        &self,
+        service: SbiServiceType,
+        host: &str,
+        port: u16,
+    ) -> Vec<NfInstance> {
+        let instances = self.nf_instances.read().await;
+        instances
+            .values()
+            .filter(|c| !c.is_expired() && c.instance.serves_at(service, host, port))
+            .map(|c| c.instance.clone())
+            .collect()
     }
 
     /// The client configuration for dialling `host:port`.

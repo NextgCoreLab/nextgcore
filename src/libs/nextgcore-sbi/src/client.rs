@@ -136,17 +136,17 @@ impl RetryPolicy {
 /// `Some` is used only when following a 307/308 redirect to a different
 /// authority (sbi-04), where a fresh, non-pooled connection is made.
 #[derive(Debug, Clone)]
-struct ConnectTarget {
-    scheme: UriScheme,
-    host: String,
-    port: u16,
+pub(crate) struct ConnectTarget {
+    pub(crate) scheme: UriScheme,
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 impl ConnectTarget {
     /// `scheme://host:port` — the key overload state is recorded against, and
     /// the same spelling [`SbiClientConfig::base_uri`] produces for the primary,
     /// so an alternate and a primary naming the same producer share one entry.
-    fn base_uri(&self) -> String {
+    pub(crate) fn base_uri(&self) -> String {
         format!(
             "{}://{}",
             self.scheme,
@@ -567,6 +567,9 @@ impl SbiClient {
     /// never contacted: a redirect to it fails the request, an alternate is
     /// skipped. Applies after the built-in rule that `https` never redirects to
     /// `http`.
+    ///
+    /// Without a policy, a redirect to another origin is followed only to a producer
+    /// known from discovery (#2925); any other goes back to the caller.
     pub fn with_target_policy(mut self, policy: SbiTargetPolicy) -> Self {
         self.target_policy = Some(policy);
         self
@@ -1232,23 +1235,35 @@ impl SbiClient {
             }
         }
 
-        let target_key = match &reselected {
+        let mut target_key = match &reselected {
             Some(alt) => alt.base_uri(),
             None => primary.clone(),
         };
         // The endpoint this attempt actually dials, kept for #435's eviction below
         // (`reselected` moves into `dispatch`).
-        let (target_host, target_port) = match &reselected {
+        let (mut target_host, mut target_port) = match &reselected {
             Some(alt) => (alt.host.clone(), alt.port),
             None => (self.config.host.clone(), self.config.port),
         };
 
-        let counted = throttled.then(|| producer_key(&request, &target_host, target_port));
+        let mut counted = throttled.then(|| producer_key(&request, &target_host, target_port));
 
         // Kept for a #664 failover resend; cloned only when a failover is
         // possible at all (a primary attempt, not an overload reselection).
         let failover_copy = reselected.is_none().then(|| request.clone());
-        let mut result = self.dispatch(request, reselected, &target_key).await;
+        let mut moved_to = None;
+        let mut result = self
+            .dispatch(request, reselected, &target_key, &mut moved_to)
+            .await;
+        // #2925: after a redirect the outcome is that of the producer it led to.
+        if let Some(to) = moved_to.filter(|to| !self.same_origin(to)) {
+            counted = counted.map(|key| {
+                let service = key.rsplit_once(' ').map_or("other", |(_, service)| service);
+                format!("{}:{} {service}", to.host, to.port)
+            });
+            target_key = to.base_uri();
+            (target_host, target_port) = (to.host, to.port);
+        }
         if let Some(key) = counted {
             let outcome = match &result {
                 Ok(response) => Some(Outcome::of(response)),
@@ -1302,7 +1317,7 @@ impl SbiClient {
                             if !request.header.uri.starts_with("http") {
                                 request.header.uri = format!("{alt_key}{}", request.header.uri);
                             }
-                            result = self.dispatch(request, Some(alt), &alt_key).await;
+                            result = self.dispatch(request, Some(alt), &alt_key, &mut None).await;
                             match &result {
                                 Ok(_) => ctx.clear_endpoint_failure(&alt_host, alt_port),
                                 Err(
@@ -1418,11 +1433,13 @@ impl SbiClient {
     }
 
     /// Send via the retry/redirect stack, optionally against a reselected target.
+    /// `moved_to` is where a redirect led the last attempt, if one did.
     async fn dispatch(
         &self,
         request: SbiRequest,
         reselected: Option<ConnectTarget>,
         target_key: &str,
+        moved_to: &mut Option<ConnectTarget>,
     ) -> SbiResult<SbiResponse> {
         let mut request = request;
         // Echo a previously learned binding indication back to this producer
@@ -1450,9 +1467,9 @@ impl SbiClient {
             }
             None if self.retry.max_attempts <= 1 => {
                 // Fast path: a single attempt, no retry loop, no request clone.
-                self.send_following_redirects(request).await
+                self.send_following_redirects(request, moved_to).await
             }
-            None => self.send_with_retry(request).await,
+            None => self.send_with_retry(request, moved_to).await,
         }
     }
 
@@ -1632,13 +1649,20 @@ impl SbiClient {
     /// full redirect-following send on a retryable failure (connection error,
     /// timeout, 429/503) until the attempt budget is spent, with backoff
     /// honouring `Retry-After` when present.
-    async fn send_with_retry(&self, request: SbiRequest) -> SbiResult<SbiResponse> {
+    async fn send_with_retry(
+        &self,
+        request: SbiRequest,
+        moved_to: &mut Option<ConnectTarget>,
+    ) -> SbiResult<SbiResponse> {
         let max_attempts = self.retry.max_attempts.max(1);
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
             let last = attempt >= max_attempts;
-            match self.send_following_redirects(request.clone()).await {
+            match self
+                .send_following_redirects(request.clone(), moved_to)
+                .await
+            {
                 Ok(resp) => {
                     if !last && is_retryable_status(resp.status) {
                         if let Some(delay) = self.retry_delay(Some(&resp)) {
@@ -1685,7 +1709,16 @@ impl SbiClient {
     /// (honouring `3gpp-Sbi-Target-apiRoot`), preserving method + body, bounded
     /// by [`MAX_REDIRECTS`]. A normal (non-redirect) response takes a single
     /// `send_once` call against the pooled connection — identical to before.
-    async fn send_following_redirects(&self, mut request: SbiRequest) -> SbiResult<SbiResponse> {
+    ///
+    /// #2925: with no [`SbiTargetPolicy`], a redirect to another origin is followed to a
+    /// producer that [`crate::redirect::admit`] knows, and later requests about the same
+    /// resource go there at once (TS 29.500 §6.5.3.3 step 5).
+    async fn send_following_redirects(
+        &self,
+        mut request: SbiRequest,
+        moved_to: &mut Option<ConnectTarget>,
+    ) -> SbiResult<SbiResponse> {
+        use crate::redirect::{admit, moved_resources};
         self.prepare_request(&mut request).await?;
 
         // First attempt uses the pooled connection (target = None).
@@ -1694,29 +1727,75 @@ impl SbiClient {
         // #2920: one deadline for the wait for a connection, the answer and any
         // redirect that is followed.
         let deadline = self.request_deadline();
+
+        let root = self.config.base_uri();
+        let own_rule = self.follow_redirects && self.target_policy.is_none();
+        let asked_uri = request.header.uri.clone();
+        // The producer the last redirect led to, by this client's own rule.
+        let mut led_to: Option<crate::redirect::Producer> = None;
+        // The request as it is without what is known of the resource's new place.
+        let mut unmoved: Option<SbiRequest> = None;
+        if let Some((uri, moved)) = own_rule
+            .then(|| moved_resources().find(&root, &request))
+            .flatten()
+        {
+            unmoved = Some(request.clone());
+            request.header.uri = uri;
+            target = Some(moved.target);
+        }
         loop {
-            let response = self.send_once(&request, target.as_ref(), deadline).await?;
+            moved_to.clone_from(&target);
+            let response = match self.send_once(&request, target.as_ref(), deadline).await {
+                Ok(response) => response,
+                Err(e) => {
+                    // The new place is no better than the old one.
+                    if own_rule && target.is_some() {
+                        moved_resources().forget(&root, &asked_uri);
+                    }
+                    match unmoved.take().filter(|_| e.is_undelivered()) {
+                        Some(original) => {
+                            request = original;
+                            target = None;
+                            continue;
+                        }
+                        None => return Err(e),
+                    }
+                }
+            };
 
             // sbi-04: follow a 307/308 redirect when a budget remains.
             if self.follow_redirects && matches!(response.status, 307 | 308) {
                 match next_redirect(&response)? {
                     Some((new_uri, new_target)) => {
-                        // #1915, safe by default: with no caller policy only a
-                        // same-origin redirect is followed. A cross-origin one
-                        // goes back to the caller unfollowed, as with
-                        // `without_redirects`, so the request and its
-                        // Authorization never reach an origin nobody admitted
-                        // (credentials never cross origins, as in curl and
-                        // browsers). A caller that wants cross-origin redirects
-                        // (TS 29.500 §6.10.9) opts in with `with_target_policy`.
-                        if self.target_policy.is_none() && !self.same_origin(&new_target) {
-                            log::debug!(
-                                "not following a cross-origin {} redirect to {}: no target \
-                                 policy admits other origins",
-                                response.status,
-                                new_target.base_uri()
-                            );
-                            return Ok(response);
+                        // #1915: the request and its Authorization never reach an
+                        // origin nobody admitted. A caller's policy decides, or this
+                        // client's own rule (#2925); without either the redirect goes
+                        // back to the caller unfollowed.
+                        let mut producer = None;
+                        if own_rule && !self.same_origin(&new_target) {
+                            let admitted = tokio::time::timeout_at(
+                                deadline,
+                                Box::pin(admit(
+                                    &crate::context::global_context(),
+                                    &request,
+                                    &response,
+                                    &new_target,
+                                    self.target_nf_type,
+                                )),
+                            )
+                            .await
+                            .unwrap_or(Err("the search for the producer took too long"));
+                            match admitted {
+                                Ok(found) => producer = Some(found),
+                                Err(reason) => {
+                                    log::info!(
+                                        "not following a {} redirect to {}: {reason}",
+                                        response.status,
+                                        new_target.base_uri()
+                                    );
+                                    return Ok(response);
+                                }
+                            }
                         }
                         // #1915: the redirect target is checked before anything
                         // is sent there. Refused, it is never dialled, so the
@@ -1745,6 +1824,8 @@ impl SbiClient {
                         request.header.uri = new_uri;
                         request.http.params.clear();
                         target = Some(new_target);
+                        led_to = producer;
+                        unmoved = None;
                         continue;
                     }
                     // 307/308 without a usable Location: nothing to follow —
@@ -1753,6 +1834,24 @@ impl SbiClient {
                 }
             }
 
+            if let (true, Some(target)) = (own_rule, &target) {
+                let gone = matches!(response.status, 404 | 410)
+                    || (request.header.method.eq_ignore_ascii_case("DELETE")
+                        && (200..300).contains(&response.status));
+                match led_to {
+                    Some(producer) if !gone => moved_resources().learn(
+                        &root,
+                        &asked_uri,
+                        &request.header.uri,
+                        target,
+                        producer,
+                        &response,
+                    ),
+                    // Still where it was known to be.
+                    None if unmoved.is_some() && !gone => {}
+                    _ => moved_resources().forget(&root, &asked_uri),
+                }
+            }
             return Ok(response);
         }
     }
@@ -2191,7 +2290,7 @@ fn refusing_instance(request: &SbiRequest, response: &SbiResponse) -> String {
 /// #2031: the NF instance ID a (lowercased) header value names: the `nfinst`
 /// parameter of a `3gpp-Sbi-Producer-Id`-style value (`nfinst=<id>; nfset=...`),
 /// or the value itself when it carries no parameters.
-fn nf_instance_of(value: &str) -> Option<String> {
+pub(crate) fn nf_instance_of(value: &str) -> Option<String> {
     let id = if value.contains('=') {
         value.split(';').find_map(|p| {
             let (k, v) = p.split_once('=')?;
@@ -2289,7 +2388,7 @@ fn next_redirect(response: &SbiResponse) -> SbiResult<Option<(String, ConnectTar
 /// (`[::1]` with no port takes the default); and the host goes through
 /// [`canonical_host`], so `127.1`, `0x7f.1` and `2130706433` all become
 /// `127.0.0.1`.
-fn parse_connect_target(uri: &str) -> SbiResult<ConnectTarget> {
+pub(crate) fn parse_connect_target(uri: &str) -> SbiResult<ConnectTarget> {
     // #2576: the origin only; a redirect to a callback carries its token.
     let invalid = |why: &str| {
         let origin = crate::log_redact::target_origin(uri);
@@ -2351,7 +2450,7 @@ fn parse_connect_target(uri: &str) -> SbiResult<ConnectTarget> {
 /// resolver dials all of those as the same address. #1932: so is an
 /// IPv4-mapped IPv6 address (`::ffff:127.0.0.1`, RFC 4291 §2.5.5.2), which is
 /// unmapped to its IPv4 address.
-fn canonical_host(host: &str) -> String {
+pub(crate) fn canonical_host(host: &str) -> String {
     let host = host
         .trim_start_matches('[')
         .trim_end_matches(']')
