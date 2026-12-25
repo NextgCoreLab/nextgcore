@@ -15,6 +15,9 @@
 #   udr-down        #2860         Rules that could not be read are sent when the UDR is back.
 #   failed-page     #2861         The AMF paged the UE in vain: no retransmission until the UE is
 #                                 connected, then one more command.
+#   registers-again #2841         A UE registers again and the AMF deletes the old AM policy
+#                                 association: a change of the data still reaches the new one.
+#   consumers       #2871         A TSCTSF and a PCF may use the policy authorization service.
 #
 # cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
 # with what was seen; exit 0 only if all pass. At the end no container may have restarted.
@@ -23,7 +26,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="changed-rules updates no-answer ue-away udr-down failed-page"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

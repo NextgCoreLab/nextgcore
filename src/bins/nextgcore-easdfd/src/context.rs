@@ -145,10 +145,32 @@ impl DnsHandlingRule {
 
     /// Does this rule apply to `query` (already lowercased and dot-trimmed)?
     pub fn matches(&self, query: &str) -> bool {
+        self.exactness(query).is_some()
+    }
+
+    /// How exactly this rule names `query`, `None` when it does not: a full name is more
+    /// than a wildcard, and a longer wildcard more than a shorter one.
+    fn exactness(&self, query: &str) -> Option<(bool, usize)> {
         self.domain_patterns
             .iter()
-            .any(|pattern| fqdn_pattern_matches(pattern, query))
+            .filter(|pattern| fqdn_pattern_matches(pattern, query))
+            .map(|pattern| {
+                let pattern = pattern.trim_end_matches('.');
+                (!pattern.starts_with("*."), pattern.len())
+            })
+            .max()
     }
+}
+
+/// A baseline DNS pattern of the whole EASDF.
+#[derive(Debug, Clone)]
+struct BaselinePattern {
+    rule: DnsHandlingRule,
+    /// #1865: the verified consumer that created it, the only one that may read, replace
+    /// or delete it.
+    owner: Option<String>,
+    /// Larger than that of every pattern created before.
+    age: u64,
 }
 
 /// The accepted spellings of a rule's DNS server address.
@@ -432,11 +454,7 @@ pub struct EasdfContext {
     /// server-minted pattern id. EASDF-wide rather than per-session: these are
     /// the fallback a query falls through to when no session context rule and no
     /// static EAS-map entry matched.
-    baseline_patterns: RwLock<HashMap<String, DnsHandlingRule>>,
-    /// #1865: the verified consumer that created each baseline pattern, the
-    /// only one that may delete it. Entries live and die with
-    /// `baseline_patterns` (taken after it, in that order, at every write).
-    baseline_pattern_owners: RwLock<HashMap<String, String>>,
+    baseline_patterns: RwLock<HashMap<String, BaselinePattern>>,
     /// UE IP → the DNS contexts that claim it (#276, #3051), the index the UDP plane resolves
     /// through.
     ///
@@ -463,7 +481,6 @@ impl EasdfContext {
             miss_behavior: DnsMissBehavior::default(),
             max_dns_contexts: 0,
             baseline_patterns: RwLock::new(HashMap::new()),
-            baseline_pattern_owners: RwLock::new(HashMap::new()),
             ue_ip_index: RwLock::new(HashMap::new()),
             taken_over: Mutex::default(),
             report_wait: DEFAULT_REPORT_WAIT,
@@ -489,9 +506,6 @@ impl EasdfContext {
         }
         if let Ok(mut patterns) = self.baseline_patterns.write() {
             patterns.clear();
-        }
-        if let Ok(mut owners) = self.baseline_pattern_owners.write() {
-            owners.clear();
         }
         if let Ok(mut index) = self.ue_ip_index.write() {
             index.clear();
@@ -869,28 +883,37 @@ impl EasdfContext {
             .baseline_patterns
             .write()
             .map_err(|_| EasdfContextError::LockPoisoned)?;
-        let mut owners = self
-            .baseline_pattern_owners
-            .write()
-            .map_err(|_| EasdfContextError::LockPoisoned)?;
         if patterns.len() >= self.max_dns_contexts {
             return Err(EasdfContextError::MaxDnsContextsReached);
         }
         let id = Uuid::new_v4().to_string();
-        patterns.insert(id.clone(), rule);
-        if let Some(owner) = owner {
-            owners.insert(id.clone(), owner);
-        }
+        let newest = patterns.values().map(|p| p.age).max().unwrap_or(0);
+        let age = newest + 1;
+        patterns.insert(id.clone(), BaselinePattern { rule, owner, age });
         Ok(id)
+    }
+
+    /// Replace the rule of baseline pattern `id` in one step (#3057): a query gets the old
+    /// or the new answer. Its creator and its age stay. `false` when there is none.
+    pub fn baseline_pattern_replace(&self, id: &str, rule: DnsHandlingRule) -> bool {
+        let Ok(mut patterns) = self.baseline_patterns.write() else {
+            return false;
+        };
+        let Some(pattern) = patterns.get_mut(id) else {
+            return false;
+        };
+        pattern.rule = rule;
+        true
     }
 
     /// #1865: the verified consumer that created baseline pattern `id`.
     pub fn baseline_pattern_owner(&self, id: &str) -> Option<String> {
-        self.baseline_pattern_owners.read().ok()?.get(id).cloned()
+        self.baseline_patterns.read().ok()?.get(id)?.owner.clone()
     }
 
     pub fn baseline_pattern_find(&self, id: &str) -> Option<DnsHandlingRule> {
-        self.baseline_patterns.read().ok()?.get(id).cloned()
+        let patterns = self.baseline_patterns.read().ok()?;
+        patterns.get(id).map(|p| p.rule.clone())
     }
 
     pub fn baseline_pattern_ids(&self) -> Vec<String> {
@@ -902,11 +925,7 @@ impl EasdfContext {
 
     pub fn baseline_pattern_remove(&self, id: &str) -> Option<DnsHandlingRule> {
         let mut patterns = self.baseline_patterns.write().ok()?;
-        let removed = patterns.remove(id)?;
-        if let Ok(mut owners) = self.baseline_pattern_owners.write() {
-            owners.remove(id);
-        }
-        Some(removed)
+        patterns.remove(id).map(|p| p.rule)
     }
 
     pub fn baseline_pattern_count(&self) -> usize {
@@ -920,21 +939,26 @@ impl EasdfContext {
     /// after the session rules and the static map have both missed, which is the
     /// precedence order TS 23.548 implies: session-specific beats
     /// EASDF-configured, and explicit configuration beats a baseline default.
+    ///
+    /// Of several patterns that match, the most exact one answers, and of equal ones the
+    /// oldest (#3058). One that only asks for a report has no answer to give.
     pub fn resolve_baseline(&self, fqdn: &str) -> Option<ResolveOutcome> {
         let query = fqdn.trim_end_matches('.').to_ascii_lowercase();
         let patterns = self.baseline_patterns.read().ok()?;
-        for rule in patterns.values() {
-            if !rule.matches(&query) {
-                continue;
-            }
+        let outcome = |rule: &DnsHandlingRule| {
             if !rule.eas_addresses.is_empty() {
                 return Some(ResolveOutcome::Resolved(rule.eas_addresses.clone()));
             }
-            if let Some(upstream) = &rule.forward_to {
-                return Some(ResolveOutcome::Forward(upstream.clone()));
-            }
-        }
-        None
+            rule.forward_to.clone().map(ResolveOutcome::Forward)
+        };
+        patterns
+            .values()
+            .filter_map(|p| {
+                let rank = (p.rule.exactness(&query)?, std::cmp::Reverse(p.age));
+                Some((rank, outcome(&p.rule)?))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, outcome)| outcome)
     }
 }
 
@@ -1150,6 +1174,55 @@ mod tests {
     #[test]
     fn generated_ids_are_unique() {
         assert_ne!(dns_ctx("a").id, dns_ctx("a").id);
+    }
+
+    /// #3058: of several baseline patterns that match, the most exact one answers, in
+    /// whatever order they were created. Of equal ones it is the oldest, also after it was
+    /// replaced.
+    #[test]
+    fn the_most_exact_baseline_pattern_answers_3058() {
+        let pattern = |name: &str, eas: &str| DnsHandlingRule {
+            domain_patterns: vec![name.to_string()],
+            eas_addresses: vec![eas.to_string()],
+            ..Default::default()
+        };
+        let patterns = [
+            ("*.example.com", "10.0.0.1"),
+            ("*.edge.example.com", "10.0.0.2"),
+            ("app.edge.example.com.", "10.0.0.3"),
+        ];
+        let backwards: Vec<_> = patterns.iter().rev().copied().collect();
+        for order in [&patterns[..], &backwards[..]] {
+            let mut ctx = EasdfContext::new();
+            ctx.init(8);
+            for (name, eas) in order {
+                ctx.baseline_pattern_insert(pattern(name, eas)).unwrap();
+            }
+            for (query, eas) in [
+                ("app.edge.example.com", "10.0.0.3"),
+                ("other.edge.example.com", "10.0.0.2"),
+                ("www.example.com", "10.0.0.1"),
+            ] {
+                let expected = Some(ResolveOutcome::Resolved(vec![eas.to_string()]));
+                assert_eq!(ctx.resolve_baseline(query), expected, "{query}");
+            }
+        }
+
+        let mut ctx = EasdfContext::new();
+        ctx.init(32);
+        let first = ctx
+            .baseline_pattern_insert(pattern("*.example.com", "10.0.1.0"))
+            .unwrap();
+        for i in 1..20 {
+            let eas = format!("10.0.1.{i}");
+            ctx.baseline_pattern_insert(pattern("*.example.com", &eas))
+                .unwrap();
+        }
+        assert!(ctx.baseline_pattern_replace(&first, pattern("*.EXAMPLE.com", "10.0.2.0")));
+        assert_eq!(
+            ctx.resolve_baseline("www.example.com"),
+            Some(ResolveOutcome::Resolved(vec!["10.0.2.0".to_string()]))
+        );
     }
 
     // ---- #276: the UE-address index the UDP plane resolves through -----------

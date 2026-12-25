@@ -64,11 +64,15 @@ const PCF_SERVICES: &[(SbiServiceType, &[&str])] = &[
     (SbiServiceType::NpcfSmpolicycontrol, &["SMF"]),
     // TS 29.525 — consumed by the AMF.
     (SbiServiceType::NpcfUePolicyControl, &["AMF"]),
-    // TS 29.514 — consumed by the AF directly, or by the NEF on an AF's behalf.
+    // TS 29.514 §4.1.3.2 — consumed by the AF directly, by the NEF on an AF's
+    // behalf, by the TSCTSF and by the PCF for a UE (#2871).
     // The NEF is the reason the omission mattered in practice: without it here
     // the NRF issues no token scoped to this service, so northbound QoS-on-demand
     // cannot be onboarded at all.
-    (SbiServiceType::NpcfPolicyauthorization, &["AF", "NEF"]),
+    (
+        SbiServiceType::NpcfPolicyauthorization,
+        &["AF", "NEF", "TSCTSF", "PCF"],
+    ),
     // TS 29.523 — policy-control event feed; the NEF and AF subscribe on behalf
     // of northbound consumers, and the NWDAF consumes it for analytics.
     (SbiServiceType::NpcfEventexposure, &["NEF", "AF", "NWDAF"]),

@@ -340,8 +340,10 @@ role(nrf => sub { my ($r) = @_;
 });
 
 my $dnn = 'internet'; # of the one URSP rule in the UDR; undef: the UDR answers 500
+my $rfsp = 1; # of the AM data in the UDR
 role(udr => sub { my ($r) = @_;
     return [201, $r->{json}, 'location', at('udr') . '/nudr-dr/v2/policy-data/subs-to-notify/1'] if $r->{method} eq 'POST';
+    return [200, { rfspIndex => $rfsp }] if $r->{path} =~ m{/provisioned-data/am-data};
     return [404, { status => 404, cause => 'DATA_NOT_FOUND' }] unless $r->{path} =~ m{/ue-policy-set};
     return [500] unless defined $dnn;
     return [200, { urspRules => [{ precedence => 10, trafficDescriptor => { dnn => $dnn }, routeSelectionDescriptors => [
@@ -481,6 +483,29 @@ sub case_failed_page {
     show(connected => connected(), more => commands($n + 1, 3) - $n, complete => accepts());
     $n = @commands;
     show(later => connected(), more => commands($n + 1, 2) - $n);
+}
+
+sub case_registers_again {
+    start();
+    my $ue = 'imsi-001010000002841';
+    my @at = map { ask('POST', '/npcf-am-policy-control/v1/policies', { notificationUri => at('amf') . "/callback/$_", supi => $ue,
+        suppFeat => \'"0"', guami => $GUAMI, servingPlmn => $VISITED })->{headers}{location} // stop('no association') } 'old', 'new';
+    show(delete_old => ask('DELETE', $at[0])->{status});
+    run(0.5);
+    my ($subscribed) = seen('udr', qr{/subs-to-notify});
+    my ($path) = ($subscribed ? $subscribed->{json}{notificationUri} // '' : '') =~ m{^http://[^/]+(/.*)};
+    $rfsp = 7;
+    my $told = ask('POST', $path // '/none', { ueId => $ue })->{status};
+    run(1);
+    show(change => $told, new => join('+', map { $_->{json}{rfsp} // 'none' } seen('amf', qr{^/callback/new})) || 'none',
+        old => scalar(() = seen('amf', qr{^/callback/old})));
+}
+
+sub case_consumers {
+    start();
+    my ($profile) = grep { $_->{method} eq 'PUT' } seen('nrf', qr{/nf-instances/});
+    my ($service) = grep { $_->{serviceName} eq 'npcf-policyauthorization' } map { ref $_ eq 'HASH' ? $_ : () } @{ $profile->{json}{nfServices} };
+    show(policy_authorization => join '+', @{ $service->{allowedNfTypes} });
 }
 
 sub case_self_test {

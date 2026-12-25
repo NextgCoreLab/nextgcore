@@ -11,6 +11,10 @@
 #                     UEs, and is to those of 001-02.
 #   groups     #2989  Allowed slices have a group (NSSRG) in common, and a UE that does not know
 #                     groups is configured with those of the default slice.
+#   home-nssf  #2982 #2983 #2984 #2985
+#                     A home-routed session of 001-02 gets the NRF of its home slice from the
+#                     home NSSF, one for local breakout the NRF of the serving PLMN. Without a
+#                     home slice it is 403, without a home NSSF 504.
 #
 # cases.txt has the requests of each case and the answers. A case that fails does not stop
 # the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.
@@ -21,7 +25,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="ranges changes merged home-plmn groups"
+CASES="ranges changes merged home-plmn groups home-nssf"
 WAIT="${VERIFY_WAIT:-10}" # seconds for a notification
 RUN="run$(date -u +%H%M%S)$$"
 K=(kubectl -n "${NAMESPACE}")
