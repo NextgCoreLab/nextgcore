@@ -636,6 +636,17 @@ impl PfcpMessageBuilder {
         self.add_u8(pfcp_ie::SOURCE_INTERFACE, interface)
     }
 
+    /// Add Transport Level Marking IE (TS 29.244 §8.2.12), a null one for `None`: the
+    /// FAR then has none (§5.6.3).
+    pub fn add_transport_level_marking(&mut self, dscp: Option<u8>) -> &mut Self {
+        use nextgcore_pfcp::qos_monitoring::{TransportLevelMarking, TypedIe};
+        let mut value = bytes::BytesMut::new();
+        if let Some(dscp) = dscp {
+            TransportLevelMarking::from_dscp(dscp).encode_value(&mut value);
+        }
+        self.add_tlv(pfcp_ie::TRANSPORT_LEVEL_MARKING, &value)
+    }
+
     /// Add Destination Interface IE
     pub fn add_destination_interface(&mut self, interface: u8) -> &mut Self {
         self.add_u8(pfcp_ie::DESTINATION_INTERFACE, interface)
@@ -1130,6 +1141,9 @@ pub struct SessionModificationParams {
         Option<(u16, u32, Option<[u8; 4]>, Option<[u8; 16]>)>,
         bool,
     )>,
+    /// The DSCP of FARs, activated by this message or already there (far_id, DSCP), in
+    /// their Transport Level Marking (#2757, TS 29.244 §5.4.13). `None` removes it.
+    pub far_dscp: Vec<(u32, Option<u8>)>,
     /// FARs to update-deactivate
     pub update_fars_deactivate: Vec<u32>,
     /// FARs whose Apply Action alone is updated (far_id, [`apply_action`] flags):
@@ -1222,16 +1236,6 @@ pub fn build_update_pdr_transport_delay(
 pub fn build_session_modification_request(params: &SessionModificationParams) -> Vec<u8> {
     let mut builder = PfcpMessageBuilder::new();
 
-    // PFCPSMReq-Flags (TS 29.244 §8.2.31): SNDEM (0x02) when any updated FAR
-    // requires End Marker packets on the old tunnel. Message-level IE.
-    if params
-        .update_fars_activate
-        .iter()
-        .any(|(_, _, _, send_em)| *send_em)
-    {
-        builder.add_u8(pfcp_ie::PFCPSMREQ_FLAGS, 0x02);
-    }
-
     // Create PDRs
     for pdr in &params.create_pdrs {
         let pdr_bytes = build_create_pdr(pdr);
@@ -1263,14 +1267,27 @@ pub fn build_session_modification_request(params: &SessionModificationParams) ->
 
     // Create FARs
     for far in &params.create_fars {
-        let far_bytes = build_create_far(far);
+        let dscp = params.far_dscp.iter().find(|(id, _)| *id == far.far_id);
+        let far_bytes = build_create_far_marked(far, dscp.and_then(|(_, dscp)| *dscp));
         builder.add_tlv(pfcp_ie::CREATE_FAR, &far_bytes);
     }
 
     // Update FARs (activate)
     for (far_id, dst_if, ohc, send_em) in &params.update_fars_activate {
-        let far_bytes = build_update_far_activate(*far_id, *dst_if, *ohc, *send_em);
+        let dscp = params.far_dscp.iter().find(|(id, _)| id == far_id);
+        let dscp = dscp.map(|(_, dscp)| *dscp);
+        let far_bytes = build_update_far_activate(*far_id, *dst_if, *ohc, *send_em, dscp);
         builder.add_tlv(pfcp_ie::UPDATE_FAR, &far_bytes);
+    }
+
+    // Update FARs (Transport Level Marking only)
+    for (far_id, dscp) in &params.far_dscp {
+        let written = params.update_fars_activate.iter().any(|f| f.0 == *far_id)
+            || params.create_fars.iter().any(|f| f.far_id == *far_id);
+        if !written {
+            let far_bytes = build_update_far_dscp(*far_id, *dscp);
+            builder.add_tlv(pfcp_ie::UPDATE_FAR, &far_bytes);
+        }
     }
 
     // Update FARs (deactivate)
@@ -1619,6 +1636,11 @@ pub struct FarParams {
 
 /// Build Create FAR IE
 pub fn build_create_far(params: &FarParams) -> Vec<u8> {
+    build_create_far_marked(params, None)
+}
+
+/// [`build_create_far`], with the DSCP of its Transport Level Marking.
+fn build_create_far_marked(params: &FarParams, dscp: Option<u8>) -> Vec<u8> {
     let mut builder = PfcpMessageBuilder::new();
 
     // FAR ID
@@ -1646,11 +1668,18 @@ pub fn build_create_far(params: &FarParams) -> Vec<u8> {
             fp_builder.add_outer_header_creation(desc, teid, ipv4, ipv6);
         }
 
+        if dscp.is_some() {
+            fp_builder.add_transport_level_marking(dscp);
+        }
+
         builder.add_tlv(pfcp_ie::FORWARDING_PARAMETERS, &fp_builder.build());
     }
 
     builder.build()
 }
+
+/// SNDEM of the PFCPSMReq-Flags IE (TS 29.244 §8.2.31): send End Marker packets.
+pub const PFCPSMREQ_SNDEM: u8 = 0x02;
 
 /// Build Update FAR IE for activation
 pub fn build_update_far_activate(
@@ -1658,6 +1687,7 @@ pub fn build_update_far_activate(
     destination_interface: u8,
     outer_header_creation: Option<(u16, u32, Option<[u8; 4]>, Option<[u8; 16]>)>,
     send_end_marker: bool,
+    dscp: Option<Option<u8>>,
 ) -> Vec<u8> {
     let mut builder = PfcpMessageBuilder::new();
 
@@ -1678,11 +1708,15 @@ pub fn build_update_far_activate(
         ufp_builder.add_outer_header_creation(desc, teid, ipv4, ipv6);
     }
 
-    // NOTE: the End Marker request (SNDEM) is a message-level
-    // PFCPSMReq-Flags IE (type 49, bit 0x02), not part of Update
-    // Forwarding Parameters — it is added by
-    // build_session_modification_request().
-    let _ = send_end_marker;
+    if let Some(dscp) = dscp {
+        ufp_builder.add_transport_level_marking(dscp);
+    }
+
+    // SNDEM (#2761, TS 29.244 Table 7.5.4.3-2): End Markers toward the tunnel this
+    // FAR leaves. The PFCPSMReq-Flags of the message (Table 7.5.4.1-1) is not for it.
+    if send_end_marker {
+        ufp_builder.add_u8(pfcp_ie::PFCPSMREQ_FLAGS, PFCPSMREQ_SNDEM);
+    }
 
     builder.add_tlv(pfcp_ie::UPDATE_FORWARDING_PARAMETERS, &ufp_builder.build());
 
@@ -1699,6 +1733,16 @@ pub fn build_update_far_deactivate(far_id: u32) -> Vec<u8> {
     // Apply Action - BUFF | NOCP
     builder.add_apply_action(apply_action::BUFF | apply_action::NOCP);
 
+    builder.build()
+}
+
+/// Build an Update FAR IE that changes the Transport Level Marking only (#2757).
+pub fn build_update_far_dscp(far_id: u32, dscp: Option<u8>) -> Vec<u8> {
+    let mut ufp = PfcpMessageBuilder::new();
+    ufp.add_transport_level_marking(dscp);
+    let mut builder = PfcpMessageBuilder::new();
+    builder.add_far_id(far_id);
+    builder.add_tlv(pfcp_ie::UPDATE_FORWARDING_PARAMETERS, &ufp.build());
     builder.build()
 }
 
@@ -2573,6 +2617,7 @@ mod tests {
             interface::ACCESS,
             Some((0x0100, 0x12345678, Some([10, 0, 0, 1]), None)),
             true,
+            None,
         );
 
         assert!(!data.is_empty());
@@ -2976,6 +3021,67 @@ mod tests {
         let data = builder.build();
 
         assert!(!data.is_empty());
+    }
+
+    /// #2757 (TS 29.244 §5.4.13, §8.2.12): the marking goes in the FAR the message
+    /// activates or creates, else in an Update FAR of its own; a null IE removes it.
+    #[test]
+    fn a_marking_goes_in_the_far_it_is_for_2757() {
+        let ohc = Some((0x0100, 0x77, Some([10, 0, 0, 5]), None));
+        let body = build_session_modification_request(&SessionModificationParams {
+            create_fars: vec![FarParams {
+                far_id: 0x71,
+                apply_action: apply_action::FORW,
+                outer_header_creation: ohc,
+                ..Default::default()
+            }],
+            update_fars_activate: vec![(2, 0, ohc, false)],
+            far_dscp: vec![(2, Some(46)), (0x71, Some(34)), (3, Some(0)), (4, None)],
+            ..Default::default()
+        });
+        let ohc = [0, 84, 0, 10, 1, 0, 0, 0, 0, 0x77, 10, 0, 0, 5];
+        let far = |ie: u8, id: u8, action: &[u8], fp: u8, params: &[&[u8]]| {
+            let params = params.concat();
+            let id = [0, 108, 0, 4, 0, 0, 0, id];
+            let far = [&id[..], action, &[0, fp, 0, params.len() as u8], &params].concat();
+            [&[0, ie, 0, far.len() as u8][..], &far].concat()
+        };
+        let forw = [0, 44, 0, 2, 0x02, 0];
+        let expected = [
+            far(3, 0x71, &forw, 4, &[&ohc, &[0, 30, 0, 2, 0x88, 0xFC]]),
+            far(
+                10,
+                2,
+                &forw,
+                11,
+                &[&[0, 42, 0, 1, 0], &ohc, &[0, 30, 0, 2, 0xB8, 0xFC]],
+            ),
+            far(10, 3, &[], 11, &[&[0, 30, 0, 2, 0, 0xFC]]),
+            far(10, 4, &[], 11, &[&[0, 30, 0, 0]]),
+        ];
+        assert_eq!(body, expected.concat());
+    }
+
+    /// #2761 (TS 29.244 Tables 7.5.4.3-1 and 7.5.4.3-2): SNDEM is in the Update
+    /// Forwarding Parameters of the FAR whose tunnel changes, not in the message.
+    #[test]
+    fn sndem_is_in_the_update_forwarding_parameters_2761() {
+        let ohc = Some((0x0100, 0x77, Some([10, 0, 0, 5]), None));
+        let body = build_session_modification_request(&SessionModificationParams {
+            update_fars_activate: vec![(2, 0, ohc, true), (0x71, 0, ohc, false)],
+            ..Default::default()
+        });
+        let far = |id: u8, flags: &[u8]| {
+            let ohc = [0, 84, 0, 10, 1, 0, 0, 0, 0, 0x77, 10, 0, 0, 5];
+            let ufp = [&[0, 42, 0, 1, 0][..], &ohc, flags].concat();
+            let head = [0, 108, 0, 4, 0, 0, 0, id, 0, 44, 0, 2, 0x02, 0];
+            let far = [&head[..], &[0, 11, 0, ufp.len() as u8], &ufp].concat();
+            [&[0, 10, 0, far.len() as u8][..], &far].concat()
+        };
+        assert_eq!(
+            body,
+            [far(2, &[0, 49, 0, 1, 0x02]), far(0x71, &[])].concat()
+        );
     }
 
     #[test]

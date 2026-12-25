@@ -69,6 +69,7 @@ fn far(far_id: u32, destination_interface: u8, teid: u32, ip: Ipv4Addr) -> DataP
         ohc_teid: Some(teid),
         ohc_addr: Some(IpAddr::V4(ip)),
         bar_id: None,
+        dscp: None,
     }
 }
 
@@ -809,4 +810,31 @@ async fn an_i_upf_sends_the_end_marker_on_2745() {
     assert!(recv(&r.gnb).await.is_none());
     assert!(r._reports.try_recv().is_err());
     assert_eq!(r.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
+}
+
+/// #2757 (TS 29.244 §5.4.13): the I-UPF marks the outer header on N3 and on N9 with the
+/// DSCP of the FAR's Transport Level Marking, also an End Marker's, and with
+/// `--default-dscp` for a FAR without one.
+#[tokio::test]
+async fn an_i_upf_marks_n3_and_n9_as_the_far_says_2757() {
+    use super::tos_test_support::{enable_recv_marking, recv_marked};
+    let mut r = i_upf().await;
+    r.dp.default_dscp = 10;
+    let session = r.dp.sessions.find_by_seid(SEID).unwrap();
+    session.fars.write().unwrap().get_mut(&2).unwrap().dscp = Some(46);
+    for sock in [&r.gnb, &r.psa] {
+        enable_recv_marking(sock.as_raw_fd(), false);
+    }
+    let wait = std::time::Duration::from_secs(1);
+    let down = gpdu(N9_TEID, &PduSessionContainer::dl(QFI), &inner_ul());
+    r.send_as_psa(&down).await;
+    r.send_as_psa(&build_gtpu_end_marker(N9_TEID)).await;
+    for _ in 0..2 {
+        let (_, tos) = recv_marked(&r.gnb, wait).await.expect("on N3");
+        assert_eq!(tos, Some(46 << 2));
+    }
+    let up = gpdu(UL_TEID, &PduSessionContainer::ul(QFI), &inner_ul());
+    r.send_as_gnb(&up).await;
+    let (_, tos) = recv_marked(&r.psa, wait).await.expect("on N9");
+    assert_eq!(tos, Some(10 << 2), "the default");
 }

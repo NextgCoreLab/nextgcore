@@ -359,6 +359,7 @@ fn data_plane_far_from_parsed(f: &crate::n4_build::ParsedCreateFar) -> data_plan
         ohc_teid: ohc.map(|ohc| ohc.teid),
         ohc_addr: ohc.and_then(ohc_address),
         bar_id: f.bar_id,
+        dscp: f.forwarding_parameters.as_ref().and_then(|fp| fp.dscp),
     }
 }
 
@@ -384,6 +385,9 @@ fn apply_update_far(far: &mut data_plane::DataPlaneFar, u: &crate::n4_build::Par
     }
     if let Some(bar_id) = u.bar_id {
         far.bar_id = bar_id;
+    }
+    if let Some(dscp) = u.dscp {
+        far.dscp = dscp;
     }
 }
 
@@ -490,8 +494,8 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     }
                     if qer.is_xr {
                         log::info!(
-                            "Installed XR QER {} (5QI={:?}, DSCP={}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
-                            qer.qer_id, qer.qfi, qer.dscp, qer.ul_gbr, qer.dl_gbr
+                            "Installed XR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
+                            qer.qer_id, qer.qfi, qer.ul_gbr, qer.dl_gbr
                         );
                     }
                     dp_qers.insert(q.qer_id, qer);
@@ -616,25 +620,29 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             updated_qers,
             updated_urrs,
             updated_bars,
-            send_end_marker,
             drop_buffered,
-            old_dl_tunnel,
             refiltered_pdrs,
         } => {
             log::info!("PFCP Session Modified: UPF_SEID={upf_seid:#x}");
 
             let gnb_socket = gnb_addr.map(|addr| SocketAddr::new(IpAddr::V4(addr), GTPU_PORT));
 
-            // SNDEM (TS 29.244 8.2.50): send End Marker packets on the OLD
-            // DL tunnel before switching to the new endpoint
-            if send_end_marker {
-                if let Some((old_teid, old_ip)) = old_dl_tunnel {
-                    let old_addr = SocketAddr::new(IpAddr::V4(old_ip), GTPU_PORT);
-                    data_plane.send_end_marker(old_teid, old_addr).await;
-                } else {
-                    log::warn!("SNDEM set but no previous DL tunnel known for {upf_seid:#x}");
-                }
-            }
+            // SNDEM (#2761): the tunnel each such FAR sends to now and its marking, read
+            // before anything below moves it.
+            let end_marker_fars: Vec<(u32, (u32, SocketAddr), Option<u8>)> = data_plane
+                .sessions
+                .find_by_seid(upf_seid)
+                .map(|session| {
+                    updated_fars
+                        .iter()
+                        .filter(|u| u.send_end_marker)
+                        .filter_map(|u| {
+                            let dscp = session.far_dscp(Some(u.far_id));
+                            Some((u.far_id, session.far_tunnel(u.far_id)?, dscp))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
             // Update basic session info
             if dl_teid.is_some() || gnb_socket.is_some() {
@@ -1001,8 +1009,8 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         .filter(|q| q.is_xr)
                     {
                         log::info!(
-                            "Updated XR QER {} (5QI={:?}, DSCP={}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
-                            qer.qer_id, qer.qfi, qer.dscp, qer.ul_gbr, qer.dl_gbr
+                            "Updated XR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
+                            qer.qer_id, qer.qfi, qer.ul_gbr, qer.dl_gbr
                         );
                     }
                     log::info!(
@@ -1055,6 +1063,24 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 // #2744: an Error Indication is matched against the tunnels as they are now.
                 data_plane.sessions.index_remote_tunnels(&session);
                 warn_several_qfis(&session);
+            }
+
+            // After the switch: an End Marker is the last packet of the old tunnel
+            // (TS 23.501 §5.8.2.9.1). A FAR that kept its tunnel gets none.
+            if !end_marker_fars.is_empty() {
+                let mut left: Vec<((u32, SocketAddr), Option<u8>)> = Vec::new();
+                if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
+                    for (far_id, old, dscp) in end_marker_fars {
+                        if session.far_tunnel(far_id) != Some(old)
+                            && !left.iter().any(|(tunnel, _)| *tunnel == old)
+                        {
+                            left.push((old, dscp));
+                        }
+                    }
+                }
+                for ((teid, peer), dscp) in left {
+                    data_plane.send_end_marker(teid, peer, dscp).await;
+                }
             }
 
             // FAR switched to FORW → flush packets buffered under BUFF.
@@ -1118,6 +1144,7 @@ mod tests {
                     ipv6: v6,
                     port: None,
                 }),
+                dscp: None,
             }),
             bar_id: None,
         }
@@ -1132,6 +1159,8 @@ mod tests {
             destination_interface: fp.as_ref().map(|fp| fp.destination_interface),
             outer_header_creation: fp.and_then(|fp| fp.outer_header_creation).map(Some),
             bar_id: f.bar_id.map(Some),
+            send_end_marker: false,
+            dscp: None,
         }
     }
 
@@ -1163,6 +1192,7 @@ mod tests {
             destination_interface: 1, // Core
             network_instance: None,
             outer_header_creation: None,
+            dscp: None,
         });
         PfcpSessionEvent::SessionEstablished {
             upf_seid: seid,
@@ -1278,9 +1308,7 @@ mod tests {
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
             updated_bars: Vec::new(),
-            send_end_marker: false,
             drop_buffered: false,
-            old_dl_tunnel: None,
             refiltered_pdrs: Vec::new(),
         };
         handle_pfcp_session_event(&dp, modified).await;
@@ -1306,9 +1334,7 @@ mod tests {
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
             updated_bars: Vec::new(),
-            send_end_marker: false,
             drop_buffered: false,
-            old_dl_tunnel: None,
             refiltered_pdrs: Vec::new(),
         };
         handle_pfcp_session_event(&dp, removal).await;
@@ -1337,9 +1363,7 @@ mod tests {
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
             updated_bars: Vec::new(),
-            send_end_marker: false,
             drop_buffered: false,
-            old_dl_tunnel: None,
             refiltered_pdrs: Vec::new(),
         };
         handle_pfcp_session_event(&dp, remove_dl).await;
@@ -1601,9 +1625,7 @@ mod tests {
                 updated_qers: Vec::new(),
                 updated_urrs: Vec::new(),
                 updated_bars: Vec::new(),
-                send_end_marker: false,
                 drop_buffered: false,
-                old_dl_tunnel: None,
                 refiltered_pdrs: Vec::new(),
             },
         )
@@ -1674,9 +1696,7 @@ mod tests {
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
             updated_bars: Vec::new(),
-            send_end_marker: false,
             drop_buffered: false,
-            old_dl_tunnel: None,
             refiltered_pdrs: Vec::new(),
         };
         let first = |n: u8| session.buffer_dl_packet(vec![n], None).1;
@@ -1792,9 +1812,7 @@ mod tests {
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
             updated_bars: Vec::new(),
-            send_end_marker: false,
             drop_buffered,
-            old_dl_tunnel: None,
             refiltered_pdrs: Vec::new(),
         };
         let mut drain = || {
@@ -1897,9 +1915,7 @@ mod tests {
             updated_qers: Vec::new(),
             updated_urrs: vec![u],
             updated_bars: Vec::new(),
-            send_end_marker: false,
             drop_buffered: false,
-            old_dl_tunnel: None,
             refiltered_pdrs: Vec::new(),
         };
         handle_pfcp_session_event(&dp, modify(urr(false, false))).await;

@@ -165,6 +165,11 @@ struct Args {
     #[arg(long, default_value = "60")]
     error_indication_holdoff_secs: u64,
 
+    /// DSCP (0-63) of the outer header of the GTP-U packets of a FAR for which the SMF
+    /// gives no Transport Level Marking (TS 29.244 §5.4.13, #2757).
+    #[arg(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=63))]
+    default_dscp: u8,
+
     /// Interval between GTP-U path QoS probes, in milliseconds (with
     /// `--gtpu-path-qos-monitoring`).
     #[arg(long, default_value = "1000")]
@@ -556,6 +561,7 @@ async fn main() -> Result<()> {
     let data_plane_enabled = !args.no_dataplane;
     data_plane.error_indication_holdoff =
         std::time::Duration::from_secs(args.error_indication_holdoff_secs);
+    data_plane.default_dscp = args.default_dscp;
     // #1455: both refuse to start on a bad value rather than run with less than asked.
     data_plane.nat_exclude =
         nat_exclude::setting(&args.nat_exclude, std::env::var("UPF_NAT_EXCLUDE").ok())

@@ -75,6 +75,7 @@ mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5
 pub mod slicing; // Rel-17: per-slice QoS profiles
 mod smf_sm;
 mod timer;
+mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
 mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
@@ -878,6 +879,9 @@ struct PolicySection {
     /// ([`pcc_sdf`]). On unless configured `false` (#2507).
     #[serde(default = "pcc_sdf_enforcement_default")]
     pcc_sdf_enforcement: bool,
+    /// #2757: the DSCP by 5QI and ARP, before the standard one ([`transport_marking`]).
+    #[serde(default)]
+    transport_marking: Vec<transport_marking::Rule>,
 }
 
 /// #2507: TS 23.501 §5.7.1.5 has the SMF enforce them.
@@ -923,6 +927,8 @@ struct SmfConfig {
     intermediate_upf: Option<(pfcp_path::UpfPeerSpec, Vec<String>)>,
     /// #2315: `smf.policy.pcc_sdf_enforcement`, on unless configured `false` (#2507).
     pcc_sdf_enforcement: bool,
+    /// #2757: `smf.policy.transport_marking`, checked.
+    transport_marking: Vec<transport_marking::Rule>,
 }
 
 impl Default for SmfConfig {
@@ -946,6 +952,7 @@ impl Default for SmfConfig {
             qos_monitoring_pcc: false,
             intermediate_upf: None,
             pcc_sdf_enforcement: pcc_sdf_enforcement_default(),
+            transport_marking: Vec::new(),
         }
     }
 }
@@ -1026,6 +1033,7 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         }
         if let Some(policy) = smf.policy {
             config.pcc_sdf_enforcement = policy.pcc_sdf_enforcement;
+            config.transport_marking = transport_marking::checked(policy.transport_marking)?;
         }
         // #2208: an unusable I-UPF address fails startup.
         if let Some(i) = smf.intermediate_upf {
@@ -1214,6 +1222,7 @@ async fn main() -> Result<()> {
         config.qos_monitoring_method
     );
     // #2315: the posture, at every start.
+    transport_marking::configure(std::mem::take(&mut config.transport_marking));
     pcc_sdf::set_enabled(config.pcc_sdf_enforcement);
     log::info!(
         "smf.policy.pcc_sdf_enforcement={}: the PCF's PCC rules are {}enforced at the UPF",
@@ -3631,8 +3640,8 @@ async fn pfcp_session_establish_with(
     // Create QER 2 (XR delay-critical GBR, TS 23.501 §5.7.4 / TS 29.244 5.4.1):
     // when the authorized flow is an XR 5QI (82-85), install a dedicated QER
     // carrying the guaranteed bit rate so the UPF arms guaranteed-rate buckets
-    // and never starves the XR flow. The XR QFI tags the GTP-U packets for
-    // DSCP marking (EF/AF41) at the UPF. Gates open in both directions.
+    // and never starves the XR flow. The DSCP (EF/AF41) is
+    // the downlink FAR's (`transport_marking`). Gates open in both directions.
     let xr_qer_id: u32 = 2;
     if let Some(ref xr) = qos.xr_flow {
         let xr_qer = QerParams {
@@ -3966,12 +3975,26 @@ async fn pfcp_session_establish_with(
     })
 }
 
-/// Send PFCP Session Modification Request to UPF to activate DL FAR with gNB TEID
+/// Whether the node behind the downlink's present tunnel still serves a session whose
+/// user plane is in `state`, so that End Markers go there when the downlink moves (#2761,
+/// TS 23.501 §5.8.2.9.1). After an AN release the gNB has released its TEID and may have
+/// given it to another UE. With no state (a context restored without its session record)
+/// a path switch or a handover is itself the sign that the source was serving.
+fn an_tunnel_in_use(state: Option<context::UpCnxState>) -> bool {
+    state.is_none_or(|s| s == context::UpCnxState::Activated)
+}
+
+/// Send PFCP Session Modification Request to UPF to activate DL FAR with gNB TEID.
+/// `end_marker` asks for End Markers on the tunnel the downlink leaves: only when its
+/// receiver is still there ([`an_tunnel_in_use`]). `sm_context_ref` names the 5G session,
+/// whose default flow gives the downlink its marking (#2757); `None` for a PDN connection.
 async fn pfcp_session_modify(
     smf_n4_seid: u64,
     upf_seid: u64,
     gnb_teid: u32,
     gnb_addr: [u8; 4],
+    end_marker: bool,
+    sm_context_ref: Option<&str>,
 ) -> Result<()> {
     use n4_build::{build_session_modification_request, SessionModificationParams};
 
@@ -4001,8 +4024,13 @@ async fn pfcp_session_modify(
             2,                                              // FAR ID 2 (downlink)
             0,                                              // destination_interface: Access
             Some((0x0100, gnb_teid, Some(gnb_addr), None)), // outer header creation: GTP-U to gNB
-            true, // SNDEM: End Marker packets on the old tunnel
+            end_marker,                                     // SNDEM
         )],
+        far_dscp: sm_context_ref
+            .and_then(transport_marking::of_session)
+            .map(|dscp| (DL_FAR_ID, Some(dscp)))
+            .into_iter()
+            .collect(),
         ..Default::default()
     };
     // #619 review: a split session's additional tunnels collapse onto FAR 2.
@@ -4521,7 +4549,10 @@ async fn an_initiated_modification(sm_context_ref: &str, n2_bytes: &[u8]) -> Sbi
         .await
         .unwrap_or_else(|(cause, why)| fail(cause, &why));
     }
-    if let Err(e) = pfcp_session_modify(smf_n4_seid_for(sm_context_ref), upf_seid, teid, addr).await
+    let end_marker = an_tunnel_in_use(up_cnx_state_of(sm_context_ref));
+    let seid = smf_n4_seid_for(sm_context_ref);
+    if let Err(e) =
+        pfcp_session_modify(seid, upf_seid, teid, addr, end_marker, Some(sm_context_ref)).await
     {
         return fail(
             SmfCause::TransportResourceUnavailable,
@@ -4649,6 +4680,15 @@ async fn split_pdu_session_modification(
     let dedicated: Vec<(u8, Vec<String>)> =
         sess.as_ref().map(dedicated_dl_flows).unwrap_or_default();
 
+    let dedicated_qos: Vec<(u8, (u8, u8))> = sess
+        .as_ref()
+        .map(eps_to_5gs::session_bearers)
+        .unwrap_or_default()
+        .iter()
+        .map(|b| (b.ebi, (b.qos.index, b.qos.arp_priority_level)))
+        .collect();
+    let smf_n4_seid = smf_n4_seid_for(sm_context_ref);
+
     let mut default_tunnel = None;
     let mut placed: Vec<(u8, usize)> = Vec::new(); // (dedicated QFI, tunnel index)
     let mut confirmed = Vec::new();
@@ -4699,8 +4739,34 @@ async fn split_pdu_session_modification(
             .filter(|f| old_fars.contains(f))
             .map(|&far| (far, 0, ohc_of(far), false)),
     );
+    // #2757: each tunnel's FAR has the marking of the flows it carries: the default
+    // flow's on FAR 2, and on another the dedicated ones' when they agree on one.
+    let mut far_dscp: Vec<(u32, Option<u8>)> = transport_marking::of_session(sm_context_ref)
+        .map(|dscp| (2, Some(dscp)))
+        .into_iter()
+        .collect();
+    for &far in &new_fars {
+        let mut dscps = placed
+            .iter()
+            .filter(|&&(_, i)| far_of(i) == far)
+            .map(|(q, _)| {
+                let qos = dedicated_qos.iter().find(|(ebi, _)| ebi == q)?.1;
+                transport_marking::dscp(qos.0, qos.1)
+            });
+        let first = dscps.next().flatten();
+        let agreed = if dscps.all(|d| d == first) {
+            first
+        } else {
+            None
+        };
+        // An update of a FAR of the previous indication may have to remove one.
+        if agreed.is_some() || old_fars.contains(&far) {
+            far_dscp.push((far, agreed));
+        }
+    }
     let params = n4_build::SessionModificationParams {
         update_fars_activate,
+        far_dscp,
         remove_far_ids: old_fars
             .iter()
             .copied()
@@ -4729,7 +4795,6 @@ async fn split_pdu_session_modification(
             .collect(),
         ..Default::default()
     };
-    let smf_n4_seid = smf_n4_seid_for(sm_context_ref);
     // #1707: after any step 3c FAR change in flight (`dl_far_locks`).
     let far_lock = SmContextLock::acquire(dl_far_locks(), &smf_n4_seid.to_string()).await;
     let modified = pfcp_modify_with(smf_n4_seid, upf_seid, &params).await;
@@ -8200,13 +8265,15 @@ fn lookup_policy_binding(sm_context_ref: &str) -> Option<context::PolicyBinding>
     })
 }
 
-/// Send a PFCP QER modification carrying an authorized Session-AMBR.
+/// Send a PFCP QER modification carrying an authorized Session-AMBR, and the default
+/// flow's new marking when that changes ([`transport_marking::changed`]).
 async fn pfcp_update_session_qer(
     smf_n4_seid: u64,
     upf_seid: u64,
     qfi: u8,
     ambr_ul: u64,
     ambr_dl: u64,
+    dscp: Option<Option<u8>>,
 ) -> Result<()> {
     let client = pfcp_path::client_for_session(smf_n4_seid)
         .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?;
@@ -8218,6 +8285,7 @@ async fn pfcp_update_session_qer(
             gbr: None,
             qfi: Some(qfi),
         }],
+        far_dscp: dscp.map(|dscp| (DL_FAR_ID, dscp)).into_iter().collect(),
         ..Default::default()
     };
     let payload = n4_build::build_session_modification_request(&params);
@@ -8687,6 +8755,11 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         // new DL F-TEID that the UPF must forward to, but in different APER
         // transfer containers (TS 38.413 §9.3.4.2 vs §9.3.4.8).
         "PDU_RES_SETUP_RSP" | "PATH_SWITCH_REQ" => {
+            // #2761: End Markers only at a path switch of an active user plane. A setup
+            // response follows an AN release, or a re-activation that gave up the old
+            // tunnel. Read before the state changes.
+            let end_marker = n2_sm_info_type == "PATH_SWITCH_REQ"
+                && an_tunnel_in_use(up_cnx_state_of(sm_context_ref));
             // #540: the gNB holds the session's user plane again -- after
             // establishment, a Service Request re-activation or a path switch.
             mark_up_cnx_state(sm_context_ref, context::UpCnxState::Activated);
@@ -8743,6 +8816,8 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                 upf_seid,
                 gnb_teid,
                 gnb_addr,
+                end_marker,
+                Some(sm_context_ref),
             )
             .await
             {
@@ -8991,6 +9066,13 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     qfi,
                     ambr_ul,
                     ambr_dl,
+                    enforced.as_ref().and_then(|b| {
+                        transport_marking::changed(
+                            b,
+                            decision.def_five_qi,
+                            decision.arp_priority_level,
+                        )
+                    }),
                 )
                 .await
                 {
@@ -14449,6 +14531,7 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
             binding.qfi,
             dec.sess_ambr_ul_bps,
             dec.sess_ambr_dl_bps,
+            transport_marking::changed(&binding, dec.def_five_qi, dec.arp_priority_level),
         )
         .await
         {
@@ -15122,12 +15205,15 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     // decision, so there is one apply path rather than two.
     let mut pcc_sdf = PccSdfOutcome::default();
     if let Some(seid) = lookup_upf_seid(sm_context_ref) {
+        let enforced = sdm_sdf_binding.as_ref().unwrap_or(&binding);
         if let Err(e) = pfcp_update_session_qer(
             smf_n4_seid_for(sm_context_ref),
             seid,
             binding.qfi,
             decision.sess_ambr_ul_bps,
             decision.sess_ambr_dl_bps,
+            // The session keeps its ARP here, as in the write-back below.
+            transport_marking::changed(enforced, decision.def_five_qi, enforced.arp_priority_level),
         )
         .await
         {
@@ -26767,6 +26853,8 @@ mod tests {
             upf.upf_seid,
             0x99,
             [127, 0, 0, 9],
+            false,
+            None,
         )
         .await
         .expect("DL tunnel installed");
@@ -27125,7 +27213,7 @@ mod tests {
             (sess.id, sess.smf_n4_seid)
         };
         // The S5-U FAR toward the SGW-U at 127.0.0.9, learnt from the SMF's request.
-        pfcp_session_modify(smf_seid, upf.upf_seid, 0x5u32, [127, 0, 0, 9])
+        pfcp_session_modify(smf_seid, upf.upf_seid, 0x5u32, [127, 0, 0, 9], false, None)
             .await
             .expect("S5-U downlink installed");
         upf.clear_seen();
@@ -30293,7 +30381,8 @@ mod tests {
         }
 
         upf.answer_sessions_with(pfcp_path::pfcp_cause::SESSION_CONTEXT_NOT_FOUND);
-        let result = pfcp_session_modify(upf.upf_seid, seid, 0x1234, [10, 0, 0, 1]).await;
+        let result =
+            pfcp_session_modify(upf.upf_seid, seid, 0x1234, [10, 0, 0, 1], false, None).await;
 
         let still_live = {
             let global = smf_self();
@@ -39811,6 +39900,168 @@ mod tests {
         (ambr, flows)
     }
 
+    /// #2761 (TS 23.501 §5.8.2.9.1): SNDEM is asked for when an active downlink moves: a
+    /// path switch, an N2 handover. Not at the first activation, not when the UE comes back
+    /// after an AN release or by a re-activation, and not at a handover whose source has
+    /// already released the UE: the old TEID may be another UE's by then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_end_marker_is_asked_for_only_when_the_old_tunnel_is_in_use_2761() {
+        use base64::Engine as _;
+        use n2_transfer::golden;
+        use n4_build::pfcp_ie as ie;
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        smf_context_init(64, 256, 512);
+        let (upf, bodies, upf_task) = modification_recording_upf_1387().await;
+        let (_client, listener) = client_behind_the_real_listener(upf).await;
+        let reference = seed_notified_session_1387("imsi-001010000002761", 27, 0x2761);
+        assert!(up_cnx_state_of(&reference).is_some(), "a session record");
+
+        // For each FAR 2 that got a tunnel since the last look: (TEID, SNDEM asked for).
+        let moved = || -> Vec<(u32, bool)> {
+            std::mem::take(&mut *bodies.lock().unwrap())
+                .iter()
+                .filter_map(|b| pfcp_path::find_ie(b, ie::UPDATE_FAR))
+                .filter_map(|far| pfcp_path::find_ie(far, ie::UPDATE_FORWARDING_PARAMETERS))
+                .filter_map(|p| {
+                    let ohc = pfcp_path::find_ie(p, ie::OUTER_HEADER_CREATION)?;
+                    let flags = pfcp_path::find_ie(p, ie::PFCPSMREQ_FLAGS);
+                    let teid = u32::from_be_bytes(ohc[2..6].try_into().unwrap());
+                    Some((teid, flags.is_some_and(|f| f[0] & 0x02 != 0)))
+                })
+                .collect()
+        };
+        let update = |body: serde_json::Value| {
+            let reference = reference.clone();
+            async move {
+                let req =
+                    SbiRequest::post("/x/modify").with_body(body.to_string(), "application/json");
+                handle_sm_context_update(&reference, &req).await.status
+            }
+        };
+        let n2 = |kind: &str, octets: Vec<u8>| {
+            serde_json::json!({
+                "n2SmInfoType": kind,
+                "n2SmInfo": base64::engine::general_purpose::STANDARD.encode(octets),
+            })
+        };
+        let gnb = |teid: u32| (teid, [10, 0, 0, 5]);
+        let setup = |teid| {
+            let octets = golden::setup_response_octets(gnb(teid), &[1], &[]);
+            n2("PDU_RES_SETUP_RSP", octets)
+        };
+        let switch = |teid| {
+            let octets = golden::path_switch_request_octets(gnb(teid), &[1], false);
+            n2("PATH_SWITCH_REQ", octets)
+        };
+        let state = |s: &str| serde_json::json!({ "upCnxState": s });
+
+        assert_eq!(update(setup(0x71)).await, 200);
+        assert_eq!(moved(), [(0x71, false)], "the first activation");
+        assert_eq!(update(switch(0x72)).await, 200);
+        assert_eq!(moved(), [(0x72, true)], "a path switch");
+
+        assert_eq!(update(state("DEACTIVATED")).await, 200);
+        assert_eq!(update(setup(0x73)).await, 200);
+        assert_eq!(moved(), [(0x73, false)], "back after an AN release");
+
+        // TS 29.502 §5.2.2.3.2.2 step 2a: ACTIVATING gives up the present AN tunnel.
+        mark_up_cnx_state(&reference, context::UpCnxState::Activating);
+        assert_eq!(update(setup(0x74)).await, 200);
+        assert_eq!(moved(), [(0x74, false)], "a re-activation");
+
+        let handover = eps_to_5gs::handle_completed(&reference, Some(gnb(0x75))).await;
+        assert_eq!(handover.status, 200);
+        assert_eq!(moved(), [(0x75, true)], "an N2 handover");
+        assert_eq!(update(state("DEACTIVATED")).await, 200);
+        let handover = eps_to_5gs::handle_completed(&reference, Some(gnb(0x76))).await;
+        assert_eq!(handover.status, 200);
+        assert_eq!(moved(), [(0x76, false)], "its source released the UE first");
+
+        listener.abort();
+        upf_task.abort();
+    }
+
+    /// #2757 (TS 29.244 §5.4.13): the downlink FAR gets the DSCP of the flow's 5QI, not of
+    /// its QFI (1), when it is activated; again when the PCF changes the 5QI; and not
+    /// with a change that leaves the DSCP.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_downlink_far_is_marked_by_the_5qi_2757() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        smf_context_init(64, 256, 512);
+        let (upf, bodies, upf_task) = modification_recording_upf_1387().await;
+        let (_client, listener) = client_behind_the_real_listener(upf).await;
+        let (amf, amf_port, _posts) = n1n2_recording_amf_1385(false).await;
+        let sm_context_ref = seed_notified_session_1387("imsi-001010000002757", 27, 0x2757);
+        set_amf_1385(&sm_context_ref, amf_port);
+        // FAR 2's Transport Level Marking in each modification since the last look.
+        let marked = || -> Vec<Vec<u8>> {
+            std::mem::take(&mut *bodies.lock().unwrap())
+                .iter()
+                .filter_map(|b| pfcp_path::find_ie(b, n4_build::pfcp_ie::UPDATE_FAR))
+                .filter_map(|far| {
+                    pfcp_path::find_ie(far, n4_build::pfcp_ie::UPDATE_FORWARDING_PARAMETERS)
+                })
+                .filter_map(|p| pfcp_path::find_ie(p, n4_build::pfcp_ie::TRANSPORT_LEVEL_MARKING))
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+
+        let seid = smf_n4_seid_for(&sm_context_ref);
+        pfcp_session_modify(
+            seid,
+            0x2757,
+            0x77,
+            [10, 0, 0, 5],
+            false,
+            Some(&sm_context_ref),
+        )
+        .await
+        .unwrap();
+        assert_eq!(marked(), [[18 << 2, 0xFC]], "5QI 6: AF21");
+
+        for (rule, expected) in [
+            (
+                serde_json::json!({ "authSessAmbr": { "uplink": "40 Mbps", "downlink": "80 Mbps" } }),
+                vec![],
+            ),
+            (
+                serde_json::json!({ "authDefQos": { "5qi": 7, "arp": { "priorityLevel": 8 } } }),
+                vec![vec![10 << 2, 0xFC]],
+            ),
+        ] {
+            let decision = serde_json::json!({ "sessRules": { "SessRule-pol-1387": rule } });
+            let status = smf_sbi_request_handler(policy_notify_1387(&sm_context_ref, decision))
+                .await
+                .status;
+            assert_eq!(status, 204);
+            assert_eq!(marked(), expected);
+        }
+
+        // A session under an inherited CP SEID (#475) has its own marking too, and not the
+        // other session's.
+        let inherited = seed_notified_session_1387("imsi-001010000012757", 28, 0x2758);
+        if let Ok(ctx) = smf_self().read() {
+            let mut seids = ctx.cp_n4_seids.write().unwrap();
+            seids.insert(inherited.clone(), 0x1_2757);
+        }
+        assert_eq!(smf_n4_seid_for(&inherited), 0x1_2757);
+        for (reference, expected) in [(&inherited, 18 << 2), (&sm_context_ref, 10 << 2)] {
+            let done = eps_to_5gs::handle_completed(reference, Some((0x78, [10, 0, 0, 6]))).await;
+            assert_eq!(done.status, 200);
+            assert_eq!(marked(), [[expected, 0xFC]]);
+        }
+
+        amf.stop().await.unwrap();
+        listener.abort();
+        upf_task.abort();
+    }
+
     /// #1385 criteria 1-3, through the real SBI router, the real N4 listener and an AMF
     /// stand-in. A notify that changes the Session-AMBR sends the QER update AND one
     /// N1N2MessageTransfer:
@@ -41750,6 +42001,8 @@ mod tests {
             upf.upf_seid,
             0x98,
             [127, 0, 0, 10],
+            true,
+            None,
         )
         .await
         .expect("the new DL tunnel");

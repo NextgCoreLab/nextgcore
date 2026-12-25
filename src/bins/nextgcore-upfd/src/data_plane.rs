@@ -938,7 +938,6 @@ pub struct TunnelMatch {
 /// [`DataPlaneSession::qer_marking`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct QerMarking {
-    pub dscp: Option<u8>,
     pub qfi: Option<u8>,
     pub rqi: bool,
     pub ppi: Option<u8>,
@@ -958,6 +957,8 @@ pub struct DataPlaneFar {
     pub ohc_addr: Option<IpAddr>,
     /// Buffering Action Rule reference (TS 29.244 8.2.74)
     pub bar_id: Option<u8>,
+    /// The DSCP of the FAR's Transport Level Marking (#2757, TS 29.244 §5.4.13).
+    pub dscp: Option<u8>,
 }
 
 /// Buffering Action Rule (TS 29.244 7.5.2.6) — controls DL buffering
@@ -980,6 +981,8 @@ pub const DEFAULT_DL_BUFFER_PACKETS: usize = 512;
 pub struct GtpuForward {
     pub teid: u32,
     pub addr: IpAddr,
+    /// The FAR's Transport Level Marking.
+    pub dscp: Option<u8>,
 }
 
 /// Forwarding decision derived from a FAR's Apply Action (TS 29.244 8.2.26)
@@ -994,35 +997,6 @@ pub enum FarDecision {
     Drop,
     /// BUFF — buffer the packet; `nocp` requests a Downlink Data Report
     Buffer { nocp: bool, bar_id: Option<u8> },
-}
-
-// ============================================================================
-// Rel-18 QFI→DSCP Mapping (TS 29.281, TS 23.501)
-// ============================================================================
-
-/// Map QFI to DSCP value for outer IP header marking in GTP-U tunnel.
-///
-/// Per 3GPP TS 23.501 Table 5.7.4-1, each 5QI has standardized QoS
-/// characteristics that map to DiffServ DSCP values for transport-level
-/// QoS enforcement.
-pub fn qfi_to_dscp(qfi: u8) -> u8 {
-    match qfi {
-        1 => 46,    // EF: Conversational voice
-        2 => 34,    // AF41: Conversational video
-        3 => 26,    // AF31: Real-time gaming
-        4 => 24,    // AF21: Non-conversational video
-        5 => 0,     // BE: IMS signaling
-        6 => 18,    // AF21: Buffered streaming
-        7 => 10,    // AF11: Interactive gaming
-        8 | 9 => 0, // BE: Default
-        65 => 46,   // EF: Mission-critical user plane
-        66 => 26,   // AF31: Non-mission-critical user plane
-        82 => 46,   // EF: XR cloud rendering DL (Rel-18)
-        83 => 46,   // EF: XR pose/control UL (Rel-18)
-        84 => 34,   // AF41: XR split rendering DL (Rel-18)
-        85 => 46,   // EF: XR haptic feedback (Rel-18)
-        _ => 0,     // Unknown → Best Effort
-    }
 }
 
 /// Whether a 5QI/QFI is an XR delay-critical GBR type (82-85, Rel-18,
@@ -1248,8 +1222,6 @@ pub struct DataPlaneQer {
     pub rqi: bool,
     /// Paging Policy Indicator provisioned by the SMF (TS 29.244 §8.2.116).
     pub ppi: Option<u8>,
-    /// DSCP value for outer GTP-U IP header (computed from QFI)
-    pub dscp: u8,
     /// True when this QER carries an XR delay-critical GBR 5QI (82-85,
     /// TS 23.501 Table 5.7.4-1, Rel-18). XR flows are GBR-guaranteed and
     /// must never be silently gate-dropped on the guaranteed share.
@@ -1272,7 +1244,6 @@ impl Clone for DataPlaneQer {
         qer.qfi = self.qfi;
         qer.rqi = self.rqi;
         qer.ppi = self.ppi;
-        qer.dscp = self.dscp;
         qer.is_xr = self.is_xr;
         qer.set_mbr(self.ul_mbr, self.dl_mbr);
         qer.set_gbr(self.ul_gbr, self.dl_gbr);
@@ -1295,7 +1266,6 @@ impl DataPlaneQer {
             // policy are opt-in per QER (TS 29.244 §8.2.88, §8.2.116).
             rqi: false,
             ppi: None,
-            dscp: 0,
             is_xr: false,
             ul_mbr_bucket: std::sync::Mutex::new(None),
             dl_mbr_bucket: std::sync::Mutex::new(None),
@@ -1304,19 +1274,16 @@ impl DataPlaneQer {
         }
     }
 
-    /// Set QFI and automatically compute DSCP mapping. Also flags the QER as
-    /// XR when the QFI corresponds to an XR delay-critical GBR 5QI (82-85).
+    /// Set the QFI. It is a label, not a 5QI (TS 23.501 §5.7.1.1), so it gives no DSCP
+    /// (#2757): that is the FAR's Transport Level Marking. Flags the QER as XR when the
+    /// QFI corresponds to an XR delay-critical GBR 5QI (82-85).
     pub fn set_qfi(&mut self, qfi: u8) {
         self.qfi = Some(qfi);
-        self.dscp = qfi_to_dscp(qfi);
         // XR / delay-critical GBR flow: either the QFI maps to an XR 5QI (82-85)
         // or — since the XR 5QI cannot survive the 6-bit PFCP QFI field — the
         // QER carries a guaranteed bit rate. GBR presence is the wire-stable
-        // signal that this flow needs guaranteed buckets + priority DSCP.
+        // signal that this flow needs guaranteed buckets.
         self.is_xr = is_xr_5qi(qfi) || self.ul_gbr > 0 || self.dl_gbr > 0;
-        if self.is_xr && self.dscp == 0 {
-            self.dscp = 46; // EF (expedited forwarding) for delay-critical GBR
-        }
     }
 
     /// Set MBR (kbps) and arm the policing token buckets.
@@ -1371,8 +1338,8 @@ impl DataPlaneQer {
         if u.ppi.is_some() {
             self.ppi = u.ppi;
         }
-        // The XR flag and DSCP follow the QFI and the GBR (set_qfi), so they are
-        // recomputed when either changes.
+        // The XR flag follows the QFI and the GBR (set_qfi), so it is recomputed when
+        // either changes.
         if let Some(qfi) = u.qfi.or(self.qfi) {
             self.set_qfi(qfi);
         }
@@ -2796,6 +2763,27 @@ impl DataPlaneSession {
         *self.dl_tunnel.read().unwrap()
     }
 
+    /// The tunnel FAR `far_id` sends to, `(TEID, peer)`: its Outer Header Creation, or
+    /// toward the access side the session's downlink tunnel for what that lacks. `None`
+    /// for a FAR without a tunnel, or without one yet.
+    pub fn far_tunnel(&self, far_id: u32) -> Option<(u32, SocketAddr)> {
+        // Lock order `fars` -> `dl_tunnel`, as in `update_session_from_pfcp`.
+        let fars = self.fars.read().unwrap();
+        let far = fars.get(&far_id)?;
+        let session = (far.destination_interface == SRC_INTF_ACCESS).then(|| self.dl_tunnel());
+        let teid = far.ohc_teid.or(session.map(|(teid, _)| teid))?;
+        let peer = far
+            .ohc_addr
+            .map(|ip| SocketAddr::new(ip, GTPU_PORT))
+            .or(session.map(|(_, peer)| peer))?;
+        (teid != 0 && !peer.ip().is_unspecified()).then_some((teid, peer))
+    }
+
+    /// The DSCP that FAR `far_id`'s Transport Level Marking asks for (#2757).
+    pub fn far_dscp(&self, far_id: Option<u32>) -> Option<u8> {
+        self.fars.read().unwrap().get(&far_id?)?.dscp
+    }
+
     /// The DL TEID the UPF sends with.
     pub fn dl_teid(&self) -> u32 {
         self.dl_tunnel().0
@@ -3808,6 +3796,7 @@ impl DataPlaneSession {
         Some(GtpuForward {
             teid: f.ohc_teid?,
             addr: f.ohc_addr?,
+            dscp: f.dscp,
         })
     }
 
@@ -3959,17 +3948,13 @@ impl DataPlaneSession {
             .collect()
     }
 
-    /// The marking a PDR's QERs give a packet (#1672): the DSCP of the first QER
-    /// that sets one, and the QFI, RQI and PPI of the first QER that carries a
-    /// QFI (the QoS flow's QER; a session-AMBR QER carries none).
+    /// The marking a PDR's QERs give a packet (#1672): the QFI, RQI and PPI of the first
+    /// QER that carries a QFI (the QoS flow's QER; a session-AMBR QER carries none).
     pub fn qer_marking(&self, qer_ids: &[u32]) -> QerMarking {
         let qers = self.qers.read().unwrap();
         let mut m = QerMarking::default();
         for id in qer_ids {
             let Some(qer) = qers.get(id) else { continue };
-            if m.dscp.is_none() && qer.dscp != 0 {
-                m.dscp = Some(qer.dscp);
-            }
             if m.qfi.is_none() && qer.qfi.is_some() {
                 m.qfi = qer.qfi;
                 m.rqi = qer.rqi;
@@ -4191,6 +4176,9 @@ pub struct DataPlane {
     /// #2746: how long after the start a G-PDU on an unknown TEID gets no Error
     /// Indication (TS 23.527 §4.3.2, §4.3.4). Zero: none is held back.
     pub error_indication_holdoff: std::time::Duration,
+    /// `--default-dscp`: the DSCP of the outer header for a FAR without a Transport
+    /// Level Marking (#2757, TS 29.244 §5.4.13).
+    pub default_dscp: u8,
 }
 
 /// Data plane statistics
@@ -4615,6 +4603,7 @@ impl DataPlane {
             transport_delay_active: AtomicBool::new(false),
             started: std::time::Instant::now(),
             error_indication_holdoff: std::time::Duration::ZERO,
+            default_dscp: 0,
         }
     }
 
@@ -5290,7 +5279,7 @@ impl DataPlane {
             // #1450: where an I-UPF sends the packet on over N9 or N3, else `None`
             // (the PSA's uplink, toward the data network).
             let onward = far_id.and_then(|f| session.gtpu_forward(f, downlink));
-            // Every QER of the PDR gates the packet (#1672); DSCP for marking.
+            // Every QER of the PDR gates the packet (#1672).
             if let Some(qid) = session.check_qer_gates(&qer_ids, !downlink, payload_len) {
                 self.stats.record_drop(DropReason::QerGate, || {
                     format!(
@@ -5301,7 +5290,7 @@ impl DataPlane {
                 });
                 return;
             }
-            dscp_to_apply = session.qer_marking(&qer_ids).dscp;
+            dscp_to_apply = session.far_dscp(far_id);
 
             // Apply FAR
             if let Some(fid) = far_id {
@@ -5423,12 +5412,10 @@ impl DataPlane {
             return;
         }
 
-        // Apply DSCP marking to the inner IP packet before writing to TUN.
-        // apply_dscp_to_ip_packet recomputes the IPv4 header checksum so the
-        // packet stays valid for the data-network-side receiver. (Transport-
-        // level DSCP per TS 23.501 §5.7.4 is the outer header on N3; on the UL
-        // egress the TUN-written packet IS the transport, so inner marking is
-        // the correct place here.)
+        // Toward N6 the packet has no outer header. Its own DSCP is changed only
+        // when the uplink FAR carries a Transport Level Marking (#2757, TS 29.244
+        // §5.4.13); the ECN bits stay (§8.2.12 NOTE) and the IPv4 header checksum is
+        // recomputed.
         let ip_payload = if let Some(dscp) = dscp_to_apply {
             let mut marked = ip_payload.to_vec();
             apply_dscp_to_ip_packet(&mut marked, dscp);
@@ -5562,7 +5549,7 @@ impl DataPlane {
             }
         };
 
-        // Every QER of the PDR gates the packet (#1672); DSCP, QFI, RQI, PPI.
+        // Every QER of the PDR gates the packet (#1672); QFI, RQI, PPI.
         if let Some(qid) = session.check_qer_gates(&qer_ids, false, payload_len) {
             self.stats.record_drop(DropReason::QerGate, || {
                 format!(
@@ -5576,7 +5563,8 @@ impl DataPlane {
         // Reflective QoS / paging-policy markings for the PDU Session Container
         // come from the flow's QER (TS 38.415 §5.5.2).
         let marking = session.qer_marking(&qer_ids);
-        let dscp_to_apply = marking.dscp;
+        // #2757: the FAR's Transport Level Marking, else the configured DSCP.
+        let dscp = session.far_dscp(far_id).unwrap_or(self.default_dscp);
         let mut qfi_to_apply = marking.qfi;
         let rqi_to_apply = marking.rqi;
         let ppi_to_apply = marking.ppi;
@@ -5715,7 +5703,7 @@ impl DataPlane {
         // the outer ToS / Traffic Class from this datagram's own control
         // message (#2197: never the socket-wide option, which other workers
         // share); no per-flow DSCP sends 0.
-        match send_to_marked(sock, &gtpu_pkt, gnb_addr, dscp_to_apply.unwrap_or(0)).await {
+        match send_to_marked(sock, &gtpu_pkt, gnb_addr, dscp).await {
             Ok(_) => {
                 session.dl_packets.fetch_add(1, Ordering::Relaxed);
                 session.dl_bytes.fetch_add(payload_len, Ordering::Relaxed);
@@ -5840,13 +5828,13 @@ impl DataPlane {
                 if f.destination_interface == SRC_INTF_ACCESS
                     && f.apply_action & FAR_ACTION_FORW != 0
                 {
-                    Some((f.ohc_teid, f.ohc_addr))
+                    Some((f.ohc_teid, f.ohc_addr, f.dscp))
                 } else {
                     None
                 }
             })
         };
-        let (ohc_teid, ohc_addr) = match forward {
+        let (ohc_teid, ohc_addr, dscp) = match forward {
             Some(v) => v,
             None => return 0,
         };
@@ -5874,9 +5862,7 @@ impl DataPlane {
         // same reflective-QoS and paging-policy treatment. Without this the
         // packets that woke the UE would be the only ones stripped of their
         // markings, which is precisely when a paging policy matters.
-        // #2197: and the QER's outer DSCP, now that marking is per datagram (a
-        // flushed packet used to go out with whatever the socket last carried).
-        let (rqi, ppi, dscp) = match qfi {
+        let (rqi, ppi) = match qfi {
             Some(q) => session
                 .qers
                 .read()
@@ -5884,11 +5870,13 @@ impl DataPlane {
                 .and_then(|qers| {
                     qers.values()
                         .find(|qer| qer.qfi == Some(q))
-                        .map(|qer| (qer.rqi, qer.ppi, qer.dscp))
+                        .map(|qer| (qer.rqi, qer.ppi))
                 })
-                .unwrap_or((false, None, 0)),
-            None => (false, None, 0),
+                .unwrap_or((false, None)),
+            None => (false, None),
         };
+        // #2197, #2757: marked as the FAR's other packets are.
+        let dscp = dscp.unwrap_or(self.default_dscp);
         let mut sent = 0usize;
         for pkt in pkts {
             let len = pkt.len() as u64;
@@ -5924,13 +5912,14 @@ impl DataPlane {
         sent
     }
 
-    /// Send a GTP-U End Marker on the old DL tunnel after a tunnel endpoint
-    /// change (TS 23.502 handover, TS 29.281 7.3.2). Triggered by the SNDEM
-    /// flag in the PFCP Session Modification Request.
-    pub async fn send_end_marker(&self, old_teid: u32, old_addr: SocketAddr) {
+    /// Send a GTP-U End Marker on the tunnel a FAR has left (TS 23.501 §5.8.2.9.1,
+    /// TS 29.281 §7.3.2), asked for by SNDEM in the PFCP Session Modification Request.
+    /// Marked with `dscp` as the tunnel's G-PDUs were, so it does not overtake them.
+    pub async fn send_end_marker(&self, old_teid: u32, old_addr: SocketAddr, dscp: Option<u8>) {
         if let Some(gtpu) = self.socket_for(&old_addr) {
             let pkt = build_gtpu_end_marker(old_teid);
-            match gtpu.send_to(&pkt, old_addr).await {
+            let dscp = dscp.unwrap_or(self.default_dscp);
+            match send_to_marked(gtpu, &pkt, old_addr, dscp).await {
                 Ok(_) => log::info!("Sent GTP-U End Marker TEID=0x{old_teid:x} to {old_addr}"),
                 Err(e) => log::warn!("Failed to send End Marker: {e}"),
             }
@@ -5989,6 +5978,7 @@ impl DataPlane {
                 ohc_teid: None,
                 ohc_addr: None,
                 bar_id: None,
+                dscp: None,
             },
         );
         fars.insert(
@@ -6000,6 +5990,7 @@ impl DataPlane {
                 ohc_teid: Some(dl_teid),
                 ohc_addr: Some(gnb_addr.ip()),
                 bar_id: None,
+                dscp: None,
             },
         );
 
@@ -6619,7 +6610,8 @@ impl DataPlane {
             });
             return;
         };
-        match sock.send_to(&out, to).await {
+        let dscp = fwd.dscp.unwrap_or(self.default_dscp);
+        match send_to_marked(sock, &out, to, dscp).await {
             Ok(_) if payload.is_empty() => {}
             Ok(_) if downlink => {
                 session.dl_packets.fetch_add(1, Ordering::Relaxed);
@@ -6673,8 +6665,9 @@ impl DataPlane {
             };
             out[1] = gtpu_msg_type::END_MARKER;
             let to = SocketAddr::new(fwd.addr, GTPU_PORT);
+            let dscp = fwd.dscp.unwrap_or(self.default_dscp);
             let sent = match self.socket_for(&to) {
-                Some(sock) => sock.send_to(&out, to).await.map(|_| ()),
+                Some(sock) => send_to_marked(sock, &out, to, dscp).await.map(|_| ()),
                 None => Err(io::ErrorKind::AddrNotAvailable.into()),
             };
             if let Err(e) = sent {
@@ -8216,15 +8209,7 @@ mod tests {
             qers.insert(2, flow);
         }
         let m = session.qer_marking(&[1, 2]);
-        assert_eq!(
-            (m.qfi, m.rqi, m.ppi, m.dscp),
-            (
-                Some(9),
-                true,
-                Some(3),
-                Some(qfi_to_dscp(9)).filter(|d| *d != 0)
-            )
-        );
+        assert_eq!((m.qfi, m.rqi, m.ppi), (Some(9), true, Some(3)));
         assert_eq!(session.qer_marking(&[1]), QerMarking::default());
         assert_eq!(session.qer_marking(&[]), QerMarking::default());
     }
@@ -8405,6 +8390,7 @@ mod tests {
                 ohc_teid: None,
                 ohc_addr: None,
                 bar_id: None,
+                dscp: None,
             },
         );
         drop(fars);
@@ -8424,6 +8410,7 @@ mod tests {
                 ohc_teid: Some(0x1234),
                 ohc_addr: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
                 bar_id: None,
+                dscp: None,
             },
         );
         drop(fars);
@@ -8455,6 +8442,7 @@ mod tests {
                 ohc_teid: None,
                 ohc_addr: None,
                 bar_id: Some(1),
+                dscp: None,
             },
         );
         assert_eq!(
@@ -8499,6 +8487,7 @@ mod tests {
                 ohc_teid: Some(dl_teid),
                 ohc_addr: Some(IpAddr::V4(gnb)),
                 bar_id: None,
+                dscp: None,
             },
         );
 
@@ -8691,16 +8680,14 @@ mod tests {
     }
 
     #[test]
-    fn test_qer_xr_qfi_flags_and_dscp() {
-        // XR 5QI (82-85) flags the QER as XR and applies an EF/AF41 DSCP.
+    fn test_qer_xr_qfi_flags() {
+        // XR 5QI (82-85) flags the QER as XR.
         let mut xr = DataPlaneQer::new(2);
         xr.set_qfi(82);
         assert!(xr.is_xr);
-        assert_eq!(xr.dscp, 46); // EF
         let mut xr_split = DataPlaneQer::new(3);
         xr_split.set_qfi(84);
         assert!(xr_split.is_xr);
-        assert_eq!(xr_split.dscp, 34); // AF41
 
         // A non-XR 5QI is not flagged.
         let mut be = DataPlaneQer::new(1);
@@ -8890,6 +8877,7 @@ mod tests {
                 // gNB address (the test socket's ephemeral port)
                 ohc_addr: None,
                 bar_id: Some(1),
+                dscp: None,
             },
         );
         session.bars.write().unwrap().insert(
@@ -8930,13 +8918,13 @@ mod tests {
         }
         assert!(rx.try_recv().is_err(), "no duplicate DDN for 2nd packet");
 
-        // #2197: the flow's QER carries a DSCP; the flushed packets carry it on
+        // #2197: the FAR carries a DSCP; the flushed packets carry it on
         // their outer header (marking is per datagram now, so a flush that
         // marked nothing would go out at 0).
         let mut qer = DataPlaneQer::new(9);
         qer.set_qfi(9);
-        qer.dscp = 34; // AF41
         session.qers.write().unwrap().insert(9, qer);
+        session.fars.write().unwrap().get_mut(&2).unwrap().dscp = Some(34); // AF41
         crate::data_plane::tos_test_support::enable_recv_marking(gnb_sock.as_raw_fd(), false);
 
         // FAR switches to FORW → buffered packets flush to the gNB
@@ -8952,7 +8940,7 @@ mod tests {
         assert!(session.dl_buffer.lock().unwrap().is_empty());
 
         // Verify the gNB received both G-PDUs with the QFI extension header,
-        // marked with the QER's DSCP.
+        // marked with the FAR's DSCP.
         //
         // REVERT-VERIFIED (#2197): with the flush sending at DSCP 0, the TOS
         // assertion fails (`left: Some(0), right: Some(136)`).
@@ -8964,7 +8952,7 @@ mod tests {
             .await
             .expect("flushed packet must arrive");
             let len = buf.len();
-            assert_eq!(tos, Some(34 << 2), "outer DSCP AF41 from the flow's QER");
+            assert_eq!(tos, Some(34 << 2), "outer DSCP AF41 from the FAR");
             assert_eq!(buf[1], 255, "G-PDU");
             assert_eq!(
                 u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
@@ -9113,6 +9101,7 @@ mod tests {
                 ohc_teid: Some(0xF0D),
                 ohc_addr: Some(IpAddr::V4(target_ip)),
                 bar_id: None,
+                dscp: None,
             },
         );
         let mut qer = DataPlaneQer::new(0x55);
@@ -10646,6 +10635,7 @@ mod tests {
                 ohc_teid: Some(TEID),
                 ohc_addr: Some(to.ip()),
                 bar_id: None,
+                dscp: None,
             };
             session.fars.write().unwrap().insert(far_id, far);
             dp.sessions.index_remote_tunnels(&session);
@@ -10784,6 +10774,104 @@ mod tests {
         );
     }
 
+    /// #2761 (TS 29.244 Table 7.5.4.3-2, TS 23.501 §5.8.2.9.1): the End Marker goes to
+    /// the tunnel each flagged FAR leaves: an IPv6 gNB's, and that of a FAR with its
+    /// own tunnel. A FAR whose tunnel stays gets none, nor does one without the flag.
+    #[tokio::test]
+    async fn an_end_marker_goes_to_the_tunnel_each_far_leaves_2761() {
+        if ipv6_loopback_socket().await.is_none() {
+            return;
+        }
+        let gnb = TokioUdpSocket::bind(("::1", GTPU_PORT)).await.unwrap();
+        let mut dp = DataPlane::new(Arc::new(AtomicBool::new(false)));
+        dp.bind_gtpu6("[::1]:0".parse().unwrap()).await.unwrap();
+        let seid = 0x2761;
+        dp.add_session_from_pfcp(
+            seid,
+            0x12761,
+            Ipv4Addr::new(10, 45, 27, 61),
+            0x27611,
+            0x0A,
+            gnb.local_addr().unwrap(),
+            Some(1),
+            Some(9),
+        );
+        let session = dp.sessions.find_by_seid(seid).unwrap();
+        // FAR 2 follows the session's tunnel, FAR 0x71 has one of its own.
+        for (far_id, ohc_teid, ohc_addr) in [
+            (2, None, None),
+            (0x71, Some(0x0B), Some(IpAddr::V6(Ipv6Addr::LOCALHOST))),
+        ] {
+            session.fars.write().unwrap().insert(
+                far_id,
+                DataPlaneFar {
+                    far_id,
+                    apply_action: FAR_ACTION_FORW,
+                    destination_interface: SRC_INTF_ACCESS,
+                    ohc_teid,
+                    ohc_addr,
+                    bar_id: None,
+                    dscp: None,
+                },
+            );
+        }
+        let update = |far_id: u32, teid: u32, send_end_marker: bool| {
+            let mut ohc = vec![0x02, 0x00];
+            ohc.extend_from_slice(&teid.to_be_bytes());
+            ohc.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+            crate::n4_build::ParsedUpdateFar {
+                far_id,
+                outer_header_creation: Some(Some(
+                    crate::n4_build::ParsedOuterHeaderCreation::parse(&ohc).unwrap(),
+                )),
+                send_end_marker,
+                ..Default::default()
+            }
+        };
+        let mut left = Vec::new();
+        for updated_fars in [
+            vec![update(2, 0x1A, true), update(0x71, 0x1B, true)],
+            vec![update(2, 0x1A, true), update(0x71, 0x2B, false)], // no End Marker
+            vec![update(2, 0x3A, true)],
+        ] {
+            crate::handle_pfcp_session_event(
+                &dp,
+                crate::pfcp_path::PfcpSessionEvent::SessionModified {
+                    upf_seid: seid,
+                    dl_teid: None,
+                    gnb_addr: None,
+                    removed_pdr_ids: Vec::new(),
+                    removed_far_ids: Vec::new(),
+                    removed_qer_ids: Vec::new(),
+                    removed_urr_ids: Vec::new(),
+                    created_pdrs: Vec::new(),
+                    created_fars: Vec::new(),
+                    created_qers: Vec::new(),
+                    created_urrs: Vec::new(),
+                    updated_pdrs: Vec::new(),
+                    updated_fars,
+                    updated_qers: Vec::new(),
+                    updated_urrs: Vec::new(),
+                    updated_bars: Vec::new(),
+                    drop_buffered: false,
+                    refiltered_pdrs: Vec::new(),
+                },
+            )
+            .await;
+        }
+        let mut buf = [0u8; 64];
+        while left.len() < 3 {
+            let wait = std::time::Duration::from_secs(2);
+            let (n, _) = tokio::time::timeout(wait, gnb.recv_from(&mut buf))
+                .await
+                .expect("an End Marker for each tunnel left")
+                .unwrap();
+            assert_eq!((n >= 8, buf[1]), (true, gtpu_msg_type::END_MARKER));
+            left.push(u32::from_be_bytes(buf[4..8].try_into().unwrap()));
+        }
+        assert_eq!(left, [0x0A, 0x0B, 0x1A]);
+    }
+
     /// #985: downlink DSCP to an IPv6 gNB marks the outer IPv6 Traffic Class
     /// (IPV6_TCLASS, per datagram since #2197), and leaves the IPv4 socket's IP_TOS alone. Before, only IP_TOS on
     /// the IPv4 socket was set, so an IPv6 N3 path went out unmarked.
@@ -10810,10 +10898,10 @@ mod tests {
         let session = dp.sessions.find_by_seid(0x986).unwrap();
         let mut qer = DataPlaneQer::new(5);
         qer.set_qfi(9);
-        qer.dscp = 46; // EF
         session.qers.write().unwrap().insert(5, qer);
         for far in session.fars.write().unwrap().values_mut() {
             far.ohc_addr = None;
+            far.dscp = Some(46); // EF
         }
         for p in session.pdrs.write().unwrap().iter_mut() {
             if p.source_interface == SRC_INTF_CORE {
@@ -11364,10 +11452,10 @@ mod tests {
         let session = dp.sessions.find_by_seid(0x2234).unwrap();
         let mut qer = DataPlaneQer::new(5);
         qer.set_qfi(9);
-        qer.dscp = 46;
         session.qers.write().unwrap().insert(5, qer);
         for far in session.fars.write().unwrap().values_mut() {
             far.ohc_addr = None;
+            far.dscp = Some(46);
         }
         for p in session.pdrs.write().unwrap().iter_mut() {
             if p.source_interface == SRC_INTF_CORE {
@@ -11437,12 +11525,12 @@ mod tests {
         let session = dp.sessions.find_by_seid(0x66).unwrap();
         let mut qer = DataPlaneQer::new(5);
         qer.set_qfi(9);
-        qer.dscp = 46; // EF, forced non-zero for the marking assertion
         session.qers.write().unwrap().insert(5, qer);
         // Forward to the session's gNB address (the test socket's ephemeral
         // port), not the standard GTP-U port, by clearing the FAR's OHC addr.
         if let Some(far) = session.fars.write().unwrap().get_mut(&2) {
             far.ohc_addr = None;
+            far.dscp = Some(46); // EF
         }
         {
             let mut pdrs = session.pdrs.write().unwrap();
@@ -11538,10 +11626,10 @@ mod tests {
         let session = dp.sessions.find_by_seid(0x2197).unwrap();
         let mut qer = DataPlaneQer::new(5);
         qer.set_qfi(9);
-        qer.dscp = USER;
         session.qers.write().unwrap().insert(5, qer);
         for far in session.fars.write().unwrap().values_mut() {
             far.ohc_addr = None;
+            far.dscp = Some(USER);
         }
         for p in session.pdrs.write().unwrap().iter_mut() {
             if p.source_interface == SRC_INTF_CORE {
@@ -12545,6 +12633,67 @@ mod tests {
         assert_eq!(rig.dp.stats.ul_packets.load(Ordering::Relaxed), 1);
         assert_eq!(rig.dp.stats.dl_packets.load(Ordering::Relaxed), 1);
         assert_eq!(rig.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
+    }
+
+    /// #2757 (TS 29.244 §5.4.13): a QFI is a label. A flow with QFI 1 and a GBR is not
+    /// marked for it: on N3 the outer header has the FAR's Transport Level Marking, or
+    /// `--default-dscp`, and toward N6 the UE's own DSCP stays, unless the uplink FAR
+    /// has a marking.
+    #[tokio::test]
+    async fn the_dscp_is_the_fars_and_not_guessed_from_the_qfi_2757() {
+        let mut rig = drop_rig().await;
+        let session = rig.session();
+        let mut qer = DataPlaneQer::new(5);
+        qer.set_gbr(1000, 1000);
+        qer.set_qfi(1);
+        session.qers.write().unwrap().insert(5, qer);
+        for p in session.pdrs.write().unwrap().iter_mut() {
+            p.qer_ids = vec![5].into();
+        }
+        let ul_far = session
+            .pdrs
+            .read()
+            .unwrap()
+            .iter()
+            .find(|p| p.source_interface == SRC_INTF_ACCESS)
+            .and_then(|p| p.far_id)
+            .unwrap();
+        let mark = |far_id: u32, dscp: Option<u8>| {
+            session.fars.write().unwrap().get_mut(&far_id).unwrap().dscp = dscp;
+        };
+
+        // Uplink, toward N6: the UE marked its packet AF11, with ECT(0).
+        let (mut n6, tun) = n6_pipe();
+        let tun_fd = std::os::unix::io::AsRawFd::as_raw_fd(&tun);
+        let mut inner = make_ipv4_udp_packet(rig.ue_ip.octets(), [8, 8, 8, 8], 1234, 53);
+        inner[1] = (10 << 2) | 0b10;
+        finalize_ipv4(&mut inner);
+        let gpdu = encapsulate_dl_gpdu(&inner, RIG_UL_TEID, None);
+        rig.dp
+            .handle_uplink_packet(&gpdu, rig.gnb_addr, tun_fd)
+            .await;
+        assert_eq!(n6_written(&mut n6), inner, "the UE's packet as it is");
+        mark(ul_far, Some(46));
+        rig.dp
+            .handle_uplink_packet(&gpdu, rig.gnb_addr, tun_fd)
+            .await;
+        assert_eq!(n6_written(&mut n6)[1], (46 << 2) | 0b10, "ECN kept");
+
+        // Downlink, on N3.
+        crate::data_plane::tos_test_support::enable_recv_marking(rig.gnb.as_raw_fd(), false);
+        let pkt = rig.dl_to(rig.ue_ip);
+        for (default, far, expected) in [(0, None, 0), (10, None, 10), (10, Some(34), 34)] {
+            rig.dp.default_dscp = default;
+            mark(2, far);
+            rig.dl(&pkt).await;
+            let (_, tos) = crate::data_plane::tos_test_support::recv_marked(
+                &rig.gnb,
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .expect("the G-PDU");
+            assert_eq!(tos, Some(expected << 2), "default {default}, FAR {far:?}");
+        }
     }
 
     #[tokio::test]

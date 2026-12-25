@@ -1768,8 +1768,15 @@ async fn create_session(
     // the response claims the session exists.
     if let (teid, Some(addr)) = (bearer.sgw_s5u_teid, bearer.sgw_s5u_ip.ipv4) {
         if teid != 0 {
-            if let Err(e) =
-                crate::pfcp_session_modify(sess.smf_n4_seid, n4.upf_seid, teid, addr.octets()).await
+            if let Err(e) = crate::pfcp_session_modify(
+                sess.smf_n4_seid,
+                n4.upf_seid,
+                teid,
+                addr.octets(),
+                false,
+                None,
+            )
+            .await
             {
                 log::error!(
                     "S5/S8 Create Session Request from {peer}: the PGW-U downlink toward the \
@@ -2315,6 +2322,8 @@ async fn modify_bearer(
                         sess.upf_n4_seid,
                         teid_dl,
                         addr.octets(),
+                        end_marker,
+                        None,
                     )
                     .await
                     {

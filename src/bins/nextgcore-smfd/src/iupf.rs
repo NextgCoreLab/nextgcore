@@ -25,8 +25,10 @@
 //!   #1707's policy) goes to both: the PSA buffers and reports downlink data
 //!   (TS 23.502 §4.2.6, the PSA buffering because this tree's I-UPF does not),
 //!   and the I-UPF's NG-RAN tunnel stops;
-//! - PFCPSMReq-Flags (SNDEM) go with the tunnel change to the I-UPF, which sends
-//!   the End Markers toward the old NG-RAN;
+//! - SNDEM is in that Update FAR (#2761), so it goes to the I-UPF, which sends the
+//!   End Markers toward the old NG-RAN;
+//! - a Transport Level Marking (#2757) goes to both: the PSA marks N9 with it, and the
+//!   I-UPF marks N3, and N9 on its uplink FAR 1;
 //! - everything else (QERs, URRs, SRRs, TSC, the PSA's IE 271) stays at the PSA.
 //!
 //! A Session Deletion deletes the I-UPF's session first. The record of the I-UPF
@@ -627,7 +629,7 @@ pub fn establishment_body(client: &PfcpClient, psa_seid: u64, psa_ul: (u32, [u8;
     b.add_tlv(
         pfcp_ie::CREATE_FAR,
         &n4_build::build_create_far(&FarParams {
-            far_id: 1,
+            far_id: UL_FAR_ID,
             apply_action: n4_build::apply_action::FORW,
             destination_interface: Some(1),
             outer_header_creation: Some((0x0100, psa_ul.0, Some(psa_ul.1), None)),
@@ -795,6 +797,9 @@ pub enum Direction {
     /// FAR 2's Apply Action alone changes (AN release, BUFF|NOCP): the PSA
     /// first, so it buffers before the I-UPF stops, and nothing is lost between.
     ApplyAction(u16),
+    /// Only FAR 2's Transport Level Marking changes (#2757), at both: the PSA first,
+    /// and neither the I-UPF's tunnel nor its action changes.
+    Marking,
 }
 
 /// A Session Modification of a PSA session with an I-UPF, split (see the module
@@ -819,6 +824,7 @@ fn far2_to(tunnel: Option<(u32, [u8; 4])>, idle_action: Option<u16>) -> Vec<u8> 
             0,
             Some((0x0100, teid, Some(ip), None)),
             false,
+            None,
         ),
         None => n4_build::build_update_far_apply_action(
             crate::DL_FAR_ID,
@@ -830,17 +836,14 @@ fn far2_to(tunnel: Option<(u32, [u8; 4])>, idle_action: Option<u16>) -> Vec<u8> 
     b.build()
 }
 
-/// PFCPSMReq-Flags (TS 29.244 §8.2.31) bits: SNDEM (End Markers on the old
-/// tunnel) is the I-UPF's, which holds the NG-RAN tunnel; DROBU and QAURR are the
-/// PSA's, which holds the buffer and the URRs (R43 minor 2 on #2243).
-const SNDEM: u8 = 0x02;
+/// The I-UPF's uplink FAR, from N3 to N9 ([`establishment_body`]).
+const UL_FAR_ID: u32 = 1;
 
 /// Split a Session Modification Request `body` for the PSA session with I-UPF
 /// `leg` (see the module docs).
 pub fn split_modification(body: &[u8], leg: &IupfLeg) -> Split {
     let mut psa = Vec::new();
     let mut iupf = Vec::new();
-    let mut flags: u8 = 0;
     let mut direction = Direction::PsaOnly;
     let push = |out: &mut Vec<u8>, t: u16, v: &[u8]| {
         out.extend_from_slice(&t.to_be_bytes());
@@ -848,10 +851,8 @@ pub fn split_modification(body: &[u8], leg: &IupfLeg) -> Split {
         out.extend_from_slice(v);
     };
     for (t, v) in tlvs(body) {
-        if t == pfcp_ie::PFCPSMREQ_FLAGS {
-            flags |= v.first().copied().unwrap_or(0);
-            continue;
-        }
+        // The message's PFCPSMReq-Flags too: DROBU and QAURR are for the PSA, which
+        // holds the buffer and the URRs. SNDEM is in the Update FAR (#2761).
         if t != pfcp_ie::UPDATE_FAR {
             push(&mut psa, t, v);
             continue;
@@ -865,16 +866,24 @@ pub fn split_modification(body: &[u8], leg: &IupfLeg) -> Split {
             push(&mut psa, t, v);
             continue;
         }
-        let ohc = inner
-            .iter()
-            .find(|(t, _)| *t == pfcp_ie::UPDATE_FORWARDING_PARAMETERS)
-            .and_then(|(_, v)| {
-                tlvs(v)
-                    .into_iter()
-                    .find(|(t, _)| *t == pfcp_ie::OUTER_HEADER_CREATION)
-                    .map(|(_, o)| o.to_vec())
-            });
+        let param = |ie: u16| {
+            inner
+                .iter()
+                .find(|(t, _)| *t == pfcp_ie::UPDATE_FORWARDING_PARAMETERS)
+                .and_then(|(_, v)| {
+                    tlvs(v)
+                        .into_iter()
+                        .find(|(t, _)| *t == ie)
+                        .map(|(_, o)| o.to_vec())
+                })
+        };
+        let ohc = param(pfcp_ie::OUTER_HEADER_CREATION);
+        let dscp = param(pfcp_ie::TRANSPORT_LEVEL_MARKING).map(|v| v.first().map(|tos| tos >> 2));
         push(&mut iupf, t, v);
+        if let Some(dscp) = dscp {
+            let uplink = n4_build::build_update_far_dscp(UL_FAR_ID, dscp);
+            push(&mut iupf, pfcp_ie::UPDATE_FAR, &uplink);
+        }
         if let Some(o) = ohc {
             // The NG-RAN tunnel is the I-UPF's; the PSA forwards to the I-UPF.
             let tunnel = (o.len() >= 10).then(|| {
@@ -889,8 +898,14 @@ pub fn split_modification(body: &[u8], leg: &IupfLeg) -> Split {
                 0,
                 Some((0x0100, leg.n9.0, Some(leg.n9.1), None)),
                 false,
+                dscp,
             );
             push(&mut psa, pfcp_ie::UPDATE_FAR, &far);
+        } else if !inner.iter().any(|(t, _)| *t == pfcp_ie::APPLY_ACTION) {
+            if direction == Direction::PsaOnly {
+                direction = Direction::Marking;
+            }
+            push(&mut psa, t, v);
         } else {
             let action = inner
                 .iter()
@@ -906,24 +921,7 @@ pub fn split_modification(body: &[u8], leg: &IupfLeg) -> Split {
             push(&mut psa, t, v);
         }
     }
-    let psa_flags = flags & !SNDEM;
-    let iupf_flags = flags & SNDEM;
-    let with_flags = |f: u8, rest: Vec<u8>| {
-        if f == 0 {
-            return rest;
-        }
-        let mut out = Vec::new();
-        push(&mut out, pfcp_ie::PFCPSMREQ_FLAGS, &[f]);
-        out.extend_from_slice(&rest);
-        out
-    };
-    let iupf = if iupf.is_empty() {
-        None
-    } else {
-        Some(with_flags(iupf_flags, iupf))
-    };
-    // SNDEM with nothing for the I-UPF has no tunnel to send End Markers on.
-    let psa = with_flags(if iupf.is_none() { flags } else { psa_flags }, psa);
+    let iupf = (!iupf.is_empty()).then_some(iupf);
     if iupf.is_none() {
         direction = Direction::PsaOnly;
     }
