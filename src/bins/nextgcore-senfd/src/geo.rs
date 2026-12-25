@@ -121,6 +121,30 @@ impl GeoOrigin {
         })
     }
 
+    /// `senf.tracking.origin.geoid_height`: how far the geoid (mean sea level)
+    /// lies above the WGS-84 ellipsoid in the sensing area, metres (negative
+    /// where it lies below). A height above sea level is the height above the
+    /// ellipsoid less this. `Ok(None)` when absent: senfd then cannot tell a
+    /// height above sea level (#3101).
+    pub fn geoid_height_from_config(root: &serde_yaml::Value) -> Result<Option<f64>, String> {
+        let Some(v) = root
+            .get("senf")
+            .and_then(|s| s.get("tracking"))
+            .and_then(|t| t.get("origin"))
+            .and_then(|o| o.get("geoid_height"))
+        else {
+            return Ok(None);
+        };
+        // The geoid lies within -107..=86 m of the ellipsoid (EGM96).
+        v.as_f64()
+            .filter(|h| (-150.0..=150.0).contains(h))
+            .map(Some)
+            .ok_or_else(|| {
+                "senf.tracking.origin.geoid_height must be a number of metres within -150..=150"
+                    .into()
+            })
+    }
+
     /// `senf.tracking.origin`: `Ok(None)` when absent (the caller decides
     /// whether that is allowed: the tracking demo requires it). A value that is
     /// present but malformed, out of range, or carries an unknown key is an
@@ -134,12 +158,12 @@ impl GeoOrigin {
         else {
             return Ok(None);
         };
-        let map = origin
-            .as_mapping()
-            .ok_or_else(|| format!("{KEY} must be a mapping of lat, lon and height"))?;
+        let map = origin.as_mapping().ok_or_else(|| {
+            format!("{KEY} must be a mapping of lat, lon, height and geoid_height")
+        })?;
         if let Some(k) = map
             .keys()
-            .find(|k| !matches!(k.as_str(), Some("lat" | "lon" | "height")))
+            .find(|k| !matches!(k.as_str(), Some("lat" | "lon" | "height" | "geoid_height")))
         {
             return Err(format!("{KEY}: unknown key {k:?}"));
         }
@@ -576,6 +600,25 @@ mod tests {
             });
             let err = (back[0] - enu[0]).hypot(back[1] - enu[1]);
             assert!(err < 5e-3, "{enu:?}: {err} m");
+        }
+    }
+
+    #[test]
+    fn the_geoid_height_is_read_from_the_origin_3101() {
+        let read = |origin: &str| {
+            let root = serde_yaml::from_str(&format!(
+                "senf: {{tracking: {{origin: {{lat: 1.0, lon: 2.0{origin}}}}}}}"
+            ))
+            .unwrap();
+            assert!(GeoOrigin::from_config(&root).is_ok(), "{origin}");
+            GeoOrigin::geoid_height_from_config(&root)
+        };
+        assert_eq!(read(""), Ok(None));
+        assert_eq!(read(", geoid_height: 23.5"), Ok(Some(23.5)));
+        assert_eq!(read(", geoid_height: -106"), Ok(Some(-106.0)));
+        for bad in ["high", "151", ".nan", "null"] {
+            let e = read(&format!(", geoid_height: {bad}")).unwrap_err();
+            assert!(e.contains("geoid_height"), "{e}");
         }
     }
 }
