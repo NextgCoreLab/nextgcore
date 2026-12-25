@@ -220,7 +220,9 @@ pub async fn handle_datagram(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8
         // is what the resolution returns when none of them matched.
         ResolveOutcome::Forward(server) => {
             let reply = match parse_dns_server(&server) {
-                Some(upstream) => forward(datagram, upstream).await,
+                Some(upstream) => forward(datagram, &message, upstream)
+                    .await
+                    .map(|answer| answer.datagram),
                 None => None,
             };
             // Never NXDOMAIN: that would tell the UE that the name does not exist.
@@ -295,43 +297,54 @@ fn answer_records(
     })
 }
 
+/// An upstream's answer: the datagram as received, and the addresses in it.
+#[derive(Debug, PartialEq, Eq)]
+struct UpstreamAnswer {
+    datagram: Vec<u8>,
+    /// The `A` and `AAAA` records of the answer section. Empty when the datagram has
+    /// none, or cannot be decoded.
+    addresses: Vec<String>,
+}
+
 /// Relay a query to the upstream verbatim and return its reply verbatim.
 ///
 /// Verbatim in both directions on purpose: the transaction ID, the question, the
 /// EDNS OPT and any option we do not model all survive, which a parse-and-rebuild
 /// would quietly drop. This is a forwarder, not a resolver — it does no caching
 /// and no validation, and the answer the UE gets is the upstream's own.
-async fn forward(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
+///
+/// #3056: the socket is connected, so the kernel passes on only datagrams from the
+/// upstream's address and port, and each query has its own ephemeral port. A datagram
+/// that does not answer this query ([`answer_to`]) is skipped, and the wait goes on.
+async fn forward(
+    query: &[u8],
+    message: &dns_wire::Message,
+    upstream: SocketAddr,
+) -> Option<UpstreamAnswer> {
     let bind: SocketAddr = if upstream.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
     } else {
         (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let socket = match UdpSocket::bind(bind).await {
-        Ok(s) => s,
-        Err(e) => {
-            log::warn!("EASDF DNS forward: cannot bind an ephemeral socket: {e}");
-            return None;
+    let exchange = async {
+        let socket = UdpSocket::bind(bind).await?;
+        socket.connect(upstream).await?;
+        socket.send(query).await?;
+        let mut buf = vec![0u8; MAX_EDNS_PAYLOAD as usize];
+        loop {
+            let len = socket.recv(&mut buf).await?;
+            match answer_to(message, &buf[..len]) {
+                Some(answer) => return std::io::Result::Ok(answer),
+                None => log::debug!(
+                    "EASDF DNS forward: a datagram from {upstream} answers another query; skipped"
+                ),
+            }
         }
     };
-    if let Err(e) = socket.send_to(query, upstream).await {
-        log::warn!("EASDF DNS forward to {upstream} failed: {e}");
-        return None;
-    }
-    let mut buf = vec![0u8; MAX_EDNS_PAYLOAD as usize];
-    match tokio::time::timeout(FORWARD_TIMEOUT, socket.recv_from(&mut buf)).await {
-        Ok(Ok((len, from))) => {
-            // Only the address we asked answers for us; anything else is either a
-            // stray datagram or an off-path spoof attempt.
-            if from.ip() != upstream.ip() {
-                log::warn!("EASDF DNS forward: reply from {from}, expected {upstream}; dropped");
-                return None;
-            }
-            buf.truncate(len);
-            Some(buf)
-        }
+    match tokio::time::timeout(FORWARD_TIMEOUT, exchange).await {
+        Ok(Ok(answer)) => Some(answer),
         Ok(Err(e)) => {
-            log::warn!("EASDF DNS forward recv from {upstream} failed: {e}");
+            log::warn!("EASDF DNS forward to {upstream} failed: {e}");
             None
         }
         Err(_) => {
@@ -339,6 +352,36 @@ async fn forward(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+/// `datagram` as the answer to `query`, or `None` when it is not one (#3056): it must be
+/// a response with the query's ID and question. An error response may leave the question
+/// out. A response with the right ID whose records cannot be decoded is still the
+/// answer: the UE may understand what this codec does not.
+fn answer_to(query: &dns_wire::Message, datagram: &[u8]) -> Option<UpstreamAnswer> {
+    let head = datagram.get(..dns_wire::HEADER_LEN)?;
+    let is_response = head[2] & 0x80 != 0;
+    if !is_response || u16::from_be_bytes([head[0], head[1]]) != query.id {
+        return None;
+    }
+    let addresses = match parse_message(datagram) {
+        Ok(reply) => {
+            let same_question = reply.question_count == 1 && reply.question == query.question;
+            let bare_error = reply.question_count == 0 && reply.flags.rcode != rcode::NO_ERROR;
+            if !same_question && !bare_error {
+                return None;
+            }
+            reply.answers.iter().map(|r| r.address()).collect()
+        }
+        Err(e) => {
+            log::debug!("EASDF DNS forward: the answer cannot be decoded ({e:?}); relayed as is");
+            Vec::new()
+        }
+    };
+    Some(UpstreamAnswer {
+        datagram: datagram.to_vec(),
+        addresses: addresses.iter().map(IpAddr::to_string).collect(),
+    })
 }
 
 #[cfg(test)]
@@ -694,6 +737,48 @@ mod tests {
         assert!(answer.answers.is_empty());
         assert!(!answer.flags.recursion_available);
 
+        easdf_context_final();
+    }
+
+    /// #3056: a datagram from another port, with another ID or with another question
+    /// does not end the wait; the upstream's own answer after it does.
+    ///
+    /// REVERT-VERIFIED: without the ID check in `answer_to` the UE gets the datagram
+    /// with the wrong ID; without the question check, the one with the wrong question.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn only_the_answer_to_the_query_is_relayed_3056() {
+        let _g = lock_globals();
+        let any: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let upstream = UdpSocket::bind(any).await.expect("upstream");
+        let elsewhere = UdpSocket::bind(any).await.expect("another port");
+        install_context(DnsMissBehavior::Forward(
+            upstream.local_addr().expect("addr").to_string(),
+        ));
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            let (len, to) = upstream.recv_from(&mut buf).await.expect("recv");
+            let good = upstream_reply(&buf[..len], [203, 0, 113, 9]);
+            let mut other_id = upstream_reply(&buf[..len], [198, 51, 100, 1]);
+            other_id[0] ^= 0xff;
+            let other_question =
+                upstream_reply(&query(0x3056, "x.example.net", qtype::A), [198, 51, 100, 2]);
+            let other_port = upstream_reply(&buf[..len], [198, 51, 100, 3]);
+            elsewhere.send_to(&other_port, to).await.expect("send");
+            for datagram in [other_id, other_question, good] {
+                upstream.send_to(&datagram, to).await.expect("send");
+            }
+        });
+        let reply = handle_datagram(
+            &query(0x3056, "www.example.net", qtype::A),
+            ([127, 0, 0, 1], 40006).into(),
+        )
+        .await
+        .expect("an answer");
+        assert_eq!(
+            parse_message(&reply).expect("parses").answers,
+            v4([203, 0, 113, 9])
+        );
         easdf_context_final();
     }
 
