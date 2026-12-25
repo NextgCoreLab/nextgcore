@@ -412,6 +412,7 @@ impl NgapServer {
                     &uecm_mcc,
                     &uecm_mnc,
                     &uecm_amf_id,
+                    None,
                 )
             })
             .await;
