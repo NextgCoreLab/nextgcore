@@ -302,8 +302,8 @@ pub(crate) async fn peer_client(
 /// [`peer_client`] for an authority a peer supplied (#1659 review m2): a
 /// resource URI the producer handed back, such as an AMF subscription URI. With
 /// an outbound OAuth2 client it is a fresh, uncached tokened client, so a peer
-/// cannot fill the tokened-client cache; without one, the pooled client as
-/// before.
+/// cannot fill the tokened-client cache; without one, the client shared for such
+/// addresses (#2921).
 pub(crate) async fn uncached_peer_client(
     host: &str,
     port: u16,
@@ -318,7 +318,7 @@ pub(crate) async fn uncached_peer_client(
         ),
         None => {
             nextgcore_sbi::context::global_context()
-                .get_client(host, port)
+                .get_callback_client(host, port)
                 .await
         }
     }

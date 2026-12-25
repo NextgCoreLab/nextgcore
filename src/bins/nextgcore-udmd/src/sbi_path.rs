@@ -1046,7 +1046,7 @@ pub async fn udm_sbi_send_callback_notification(
             logged_uri()
         )
     })?;
-    let client = global_context().get_client(&host, port).await;
+    let client = global_context().get_callback_client(&host, port).await;
     client
         .post_json(&path, body)
         .await
