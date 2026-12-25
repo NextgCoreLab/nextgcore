@@ -107,7 +107,7 @@ STEPS = [
     ('an EEC without a ueId, by a consumer without an entry', 'provider', 'POST', EECREG, eec('eec-other'), 201, ''),
     # Nobody has a client yet: the EAS serves no UE.
     ('UE identifier of a UE that is no client of the EAS', 'provider', 'POST', UEID, {'ueId': UE, 'easIds': [EAS]}, 404, ''),
-    ('the EEC of the listed UE', 'client', 'POST', EECREG, eec(EEC, UE), 201, ''),
+    ('the EEC of the listed UE', 'client', 'POST', EECREG, eec(EEC, UE), 201, 'eecCntxId'),
     ('an eecId that another consumer holds', 'provider', 'POST', EECREG, eec(EEC), 403, ''),
     # The ACR operations.
     ('Determine, naming the EEC of another consumer', 'provider', 'POST', (RELOC, 'determine'), determine(EEC), 403, ''),

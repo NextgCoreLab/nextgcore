@@ -56,6 +56,11 @@ pub struct EecRegistration {
     /// makes a registration a relocation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eec_cntx_id: Option<String>,
+    /// Not on the wire: the `eecCntxId` the EEC registered with, of the context at
+    /// `srcEesId`. In the stored registration `eecCntxId` is the one this EES assigned
+    /// (#3042).
+    #[serde(skip)]
+    pub relocated_cntx_id: Option<String>,
     /// `srcEesId` — the S-EES holding that context.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub src_ees_id: Option<String>,

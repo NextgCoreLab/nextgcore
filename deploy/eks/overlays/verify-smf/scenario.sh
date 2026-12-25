@@ -15,6 +15,8 @@
 #                             release command, an idle one is not paged, and both sessions end.
 #   second-create      #2729  A create for a session that is there replaces it and the older AMF is
 #                             told. An emergency create waits for a hanging one 5 s at most.
+#   no-supi            #2730  The emergency session of a UE without an authenticated SUPI goes by its
+#                             PEI. The UDM hears nothing. Without a PEI it is refused.
 #   event-targets      #2718  Subscriptions by UE, DNN and slice hear of their sessions only.
 #   events             #2719  Three subscriptions of a consumer that never answers do not hold up a
 #                      #2720  session. ONE_TIME, ImmeRep and expiry.
@@ -53,8 +55,8 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="upf-away silent-upf stray-complete pcf-ends second-create event-targets events subscription admission"
-CASES+=" up-security modification failed-activation ran-refusal pcc-gate iupf-unanswered limits older-upf"
+CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
+CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate iupf-unanswered limits older-upf"
 CASES+=" state-file"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"

@@ -654,7 +654,8 @@ pub(crate) async fn nsac_admit_migrated_session(
         policy::NsacAdmission::Rejected => {
             log::warn!(
                 "[{supi}] NSACF rejected the EPS→5GS PDU session {psi} on S-NSSAI[SST:{sst} \
-                 SD:{sd:?}]; it is not transferred to 5GS"
+                 SD:{sd:?}]; it is not transferred to 5GS",
+                supi = crate::context::log_ue(&supi)
             );
             None
         }
@@ -806,7 +807,8 @@ pub(crate) async fn nsac_decrease_once(
             policy::NSAC_DECREASE_FAILURES.fetch_add(1, Ordering::Relaxed);
             log::warn!(
                 "[{supi}] no NSACF resolved for the DECREASE of PSI {psi}; the session stays \
-                 counted at the NSACF"
+                 counted at the NSACF",
+                supi = crate::context::log_ue(&supi)
             );
             false
         }
@@ -5356,8 +5358,27 @@ fn is_emergency_request(req_body: &serde_json::Value) -> bool {
     )
 }
 
+/// The UE of a create (#2730): its SUPI, or the PEI of an emergency registered UE that
+/// has no SUPI or an unauthenticated one (TS 29.502 Table 6.1.6.2.2-1, TS 23.502
+/// §4.3.2.2.1 step 3). Anyone can claim an unauthenticated SUPI, so it is not used.
+fn ue_of_create(req_body: &serde_json::Value) -> Option<&str> {
+    let supi = req_body["supi"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !context::is_pei(s))
+        .filter(|_| req_body["unauthenticatedSupi"] != true);
+    supi.or_else(|| {
+        // It goes into the AMF's resource paths.
+        let safe = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        req_body["pei"]
+            .as_str()
+            .filter(|pei| is_emergency_request(req_body) && context::is_pei(pei))
+            .filter(|pei| pei.len() <= 64 && pei.chars().all(safe))
+    })
+}
+
 /// Which PDU session a well-formed SmContextCreateData is for (#2729).
 struct SessionCreate {
+    /// The UE ([`ue_of_create`]).
     supi: String,
     psi: u8,
     emergency: bool,
@@ -5388,10 +5409,7 @@ impl SessionCreate {
             return None;
         }
         Some(Self {
-            supi: req_body["supi"]
-                .as_str()
-                .filter(|s| !s.is_empty())?
-                .to_string(),
+            supi: ue_of_create(req_body)?.to_string(),
             psi: req_body["pduSessionId"]
                 .as_u64()
                 .and_then(|p| u8::try_from(p).ok())
@@ -5650,7 +5668,7 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
                         "[{}] PSI {}: a newer session holds the pair; the abandoned create \
                          releases only its own N4 session, SM policy, address and DNS \
                          context",
-                        binding.supi,
+                        crate::context::log_ue(&binding.supi),
                         binding.psi
                     );
                     in_flight.entry.supersede();
@@ -5761,7 +5779,8 @@ async fn rollback_create_nsac(
         if held {
             log::info!(
                 "[{supi}] PSI {psi}: a newer session holds the NSACF entry; the failed \
-                 create sends no DECREASE"
+                 create sends no DECREASE",
+                supi = crate::context::log_ue(&supi)
             );
             return true;
         }
@@ -5899,25 +5918,27 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // UE is answered at once instead of running out T3580 (TS 24.501 §6.4.1.6). The
     // fault is the AMF's, not the UE's: 5GSM cause #31 "request rejected, unspecified",
     // which asks for no back-off. The PTI is the request's (octet 3).
-    if snssai_sd.as_deref().is_some_and(|sd| !policy::valid_sd(sd)) {
+    let refuse_request = |cause: &str, detail: &str| {
         let pti = resolve_binary_ref(request, &req_body["n1SmMsg"])
             .filter(|n1| n1.len() >= 4 && n1[0] == 0x2E)
             .map(|n1| n1[2]);
-        return match pti {
+        match pti {
             Some(pti) => sm_context_create_error(
                 400,
-                "INVALID_MSG_FORMAT",
+                cause,
                 pdu_session_id,
                 pti,
                 policy::gsm_cause::REQUEST_REJECTED_UNSPECIFIED,
                 reject_to,
             ),
-            None => eps_to_5gs::sm_context_error(
-                400,
-                "INVALID_MSG_FORMAT",
-                "sNssai.sd is not 6 hexadecimal digits",
-            ),
-        };
+            None => eps_to_5gs::sm_context_error(400, cause, detail),
+        }
+    };
+    if snssai_sd.as_deref().is_some_and(|sd| !policy::valid_sd(sd)) {
+        return refuse_request(
+            "INVALID_MSG_FORMAT",
+            "sNssai.sd is not 6 hexadecimal digits",
+        );
     }
     // Issue #73: `supi` is conditional-mandatory for a non-emergency session
     // (TS 29.502 §6.1.6.2.2), and it is now REJECTED when absent.
@@ -5932,15 +5953,24 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     //
     // Rejecting is the honest failure: a session the SMF cannot attribute is a
     // session it cannot charge, police or admit.
-    let Some(supi) = req_body["supi"].as_str().filter(|s| !s.is_empty()) else {
-        return eps_to_5gs::sm_context_error(
-            400,
+    //
+    // #2730: an emergency registered UE without an authenticated SUPI is named by its PEI.
+    let Some(supi) = ue_of_create(&req_body) else {
+        log::warn!(
+            "PSI {pdu_session_id}: refused, the create has neither an authenticated SUPI nor, \
+             for an emergency session, a PEI"
+        );
+        return refuse_request(
             "MANDATORY_IE_MISSING",
-            "supi is required for a non-emergency SmContextCreateData (TS 29.502 6.1.6.2.2)",
+            "supi is required, or pei for an emergency session (TS 29.502 6.1.6.2.2)",
         );
     };
     let supi = supi.to_string();
-    let gpsi = req_body["gpsi"].as_str().map(str::to_string);
+    let subscriber = !context::is_pei(&supi);
+    let gpsi = req_body["gpsi"]
+        .as_str()
+        .filter(|_| subscriber)
+        .map(str::to_string);
 
     // ---- DNN: the UE's, else the SUBSCRIBED DEFAULT (issue #204) ----
     // `dnn` is optional in SmContextCreateData; when the UE omits the DNN IE the
@@ -5956,15 +5986,26 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // and the cause names which of the four failure modes it was.
     let dnn = match req_body["dnn"].as_str().filter(|d| !d.is_empty()) {
         Some(d) => d.to_string(),
+        None if !subscriber => {
+            return refuse_request(
+                "MANDATORY_IE_MISSING",
+                "dnn is required for a UE without a subscription",
+            )
+        }
         None => {
             log::info!(
                 "[{supi}] SmContextCreateData carries no dnn — resolving the subscribed \
-                 default for SST {sst} (TS 23.501 §5.6.1)"
+                 default for SST {sst} (TS 23.501 §5.6.1)",
+                supi = crate::context::log_ue(&supi)
             );
             match fetch_subscribed_default_dnn(&supi, sst, snssai_sd.as_deref()).await {
                 Ok(d) => d,
                 Err(e) => {
-                    log::warn!("[{supi}] no DNN for this session: {}", e.detail());
+                    log::warn!(
+                        "[{supi}] no DNN for this session: {}",
+                        e.detail(),
+                        supi = crate::context::log_ue(&supi)
+                    );
                     return eps_to_5gs::sm_context_error(e.status(), e.cause(), &e.detail());
                 }
             }
@@ -5991,7 +6032,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     log::info!(
         "SM Context Create: SUPI={supi}, PSI={pdu_session_id}, SST={sst}, DNN={dnn}, \
          anType={an_type}, ratType={rat_type}, servingNfId={serving_nf_id}, \
-         guami={guami}, servingNetwork={serving_network}"
+         guami={guami}, servingNetwork={serving_network}",
+        supi = crate::context::log_ue(&supi)
     );
 
     // ---- N1 SM container: PDU Session Establishment Request (TS 24.501) ----
@@ -6127,7 +6169,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 log::error!(
                     "[{supi}] could not register an SM context (UE or session capacity \
                      reached): refusing the create rather than returning a reference no \
-                     Retrieve can resolve"
+                     Retrieve can resolve",
+                    supi = crate::context::log_ue(&supi)
                 );
                 return sm_context_create_error(
                     500,
@@ -6248,19 +6291,24 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             p["mnc"].as_str()?.to_string(),
         ))
     });
-    let nsac_admitted = match policy::resolve_nsacf_endpoint(
-        sst,
-        snssai_sd.as_deref(),
-        nsac_plmn
-            .as_ref()
-            .map(|(mcc, mnc)| (mcc.as_str(), mnc.as_str())),
-    )
-    .await
-    {
+    let nsacf = match subscriber {
+        true => {
+            policy::resolve_nsacf_endpoint(
+                sst,
+                snssai_sd.as_deref(),
+                nsac_plmn
+                    .as_ref()
+                    .map(|(mcc, mnc)| (mcc.as_str(), mnc.as_str())),
+            )
+            .await
+        }
+        false => None,
+    };
+    let nsac_admitted = match nsacf {
         // #1072 review m6: counted in already, by the released session it replaces.
         _ if nsac_carried => true,
         None => {
-            log::debug!("No NSACF configured/discoverable — skipping slice admission control");
+            log::debug!("No NSACF for this session — skipping slice admission control");
             false
         }
         Some(nsacf) => {
@@ -6404,14 +6452,16 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                          cannot parse ({} octets, neither a TS 29.274 Table 7.3.6-2 grouped IE \
                          nor #78's positional layout): the EPS bearer contexts it describes \
                          cannot be matched to this PDU session (TS 23.502 §4.11.1.2.2.2 step 4)",
-                        bytes.len()
+                        bytes.len(),
+                        supi = crate::context::log_ue(&supi)
                     );
                     None
                 }),
                 Err(e) => {
                     log::warn!(
                         "[{supi}] ueEpsPdnConnection is not valid base64 ({e}); \
-                         EpsPdnCnxContainer is a `string/byte` (TS 29.502 §6.1.6.2.2)"
+                         EpsPdnCnxContainer is a `string/byte` (TS 29.502 §6.1.6.2.2)",
+                        supi = crate::context::log_ue(&supi)
                     );
                     None
                 }
@@ -6431,7 +6481,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             pdn.bearer_fteids.len(),
             ho_preparation,
             data_forwarding.indirect,
-            data_forwarding.direct
+            data_forwarding.direct,
+            supi = crate::context::log_ue(&supi)
         );
         if pdn.pgw_c_control_fteid.is_none() {
             // The ceiling, stated where it bites rather than left to be inferred: #78's
@@ -6442,7 +6493,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 "[{supi}] the ueEpsPdnConnection for PDU session {pdu_session_id} carries NO \
                  PGW-C S5/S8 control-plane F-TEID, which TS 29.274 Table 7.3.6-2 makes \
                  mandatory. This is what #78's positional container omits; the session is \
-                 established but cannot address the PGW-C for a later S5/S8 procedure."
+                 established but cannot address the PGW-C for a later S5/S8 procedure.",
+                supi = crate::context::log_ue(&supi)
             );
         }
     }
@@ -6497,7 +6549,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         Err(why) => {
             log::warn!(
                 "[{supi}] PDU session {pdu_session_id} to DNN {dnn} on S-NSSAI[SST:{sst} \
-                 SD:{snssai_sd:?}] refused: {why:?}"
+                 SD:{snssai_sd:?}] refused: {why:?}",
+                supi = crate::context::log_ue(&supi)
             );
             fsm.transition_to(gsm_sm::GsmState::Exception);
             rollback();
@@ -7078,7 +7131,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         "[{supi}] PDU session {pdu_session_id} created with hoState=PREPARING: \
                          the uplink CN tunnel is allocated (UPF TEID 0x{upf_teid:08x}) and the \
                          downlink path is deliberately NOT switched (TS 23.502 \
-                         §4.11.1.2.2.2 step 4, 'to avoid switching the UP path')"
+                         §4.11.1.2.2.2 step 4, 'to avoid switching the UP path')",
+                        supi = crate::context::log_ue(&supi)
                     );
                 } else if ho_preparation == eps_iwk::HoPreparation::Other {
                     // Named rather than ignored: PREPARED / COMPLETED / CANCELLED are
@@ -7087,7 +7141,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         "[{supi}] SmContextCreateData for PDU session {pdu_session_id} carries \
                          an hoState that is neither absent, NONE nor PREPARING. Those are \
                          states of an existing handover (TS 29.502 §5.2.2.3.4.1) and a create \
-                         has none; treated as no handover in progress."
+                         has none; treated as no handover in progress.",
+                        supi = crate::context::log_ue(&supi)
                     );
                 }
             });
@@ -10570,7 +10625,8 @@ async fn await_release_in_flight_on(
             if entry.supersede_nsac(snssai) {
                 log::info!(
                     "[{supi}] PSI {psi}: a previous release's NSACF DECREASE had not been \
-                     sent; this session takes its admission over"
+                     sent; this session takes its admission over",
+                    supi = crate::context::log_ue(&supi)
                 );
                 carried = true;
             }
@@ -10584,7 +10640,8 @@ async fn await_release_in_flight_on(
         match entry.supersede() {
             None => log::info!(
                 "[{supi}] PSI {psi}: a previous release's UECM deregistration had not \
-                 started; superseded by this session"
+                 started; superseded by this session",
+                supi = crate::context::log_ue(&supi)
             ),
             Some(UdmReleaseStage::Done) => {}
             Some(_) => on_wire.push(entry),
@@ -10615,7 +10672,8 @@ async fn await_release_in_flight_on(
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 log::warn!(
                     "[{supi}] PSI {psi}: a previous release's UECM deregistration or NSACF \
-                     DECREASE is still running; proceeding anyway"
+                     DECREASE is still running; proceeding anyway",
+                    supi = crate::context::log_ue(&supi)
                 );
                 return carried;
             }
@@ -10727,7 +10785,7 @@ async fn release_nsac_admission(binding: &context::PolicyBinding, entry: Option<
             log::info!(
                 "[{}] PSI {}: NSACF DECREASE not sent; a re-establishment took the \
                  admission over",
-                binding.supi,
+                crate::context::log_ue(&binding.supi),
                 binding.psi
             );
             if let Some(e) = entry {
@@ -10754,7 +10812,7 @@ async fn release_nsac_admission(binding: &context::PolicyBinding, entry: Option<
             policy::NSAC_DECREASE_FAILURES.fetch_add(1, Ordering::Relaxed);
             log::warn!(
                 "[{}] NSACF DECREASE for PSI {} timed out; parked for the reconciler",
-                binding.supi,
+                crate::context::log_ue(&binding.supi),
                 binding.psi
             );
             reconcile::park(reconcile::Cleanup::nsac_of(binding));
@@ -10846,7 +10904,10 @@ async fn release_udm_cleanup(binding: &context::PolicyBinding, entry: Option<&Re
         )
         .await;
         if done.is_err() {
-            log::warn!("[{}] Nudm_SDM_Unsubscribe timed out", binding.supi);
+            log::warn!(
+                "[{}] Nudm_SDM_Unsubscribe timed out",
+                crate::context::log_ue(&binding.supi)
+            );
         }
         if !matches!(done, Ok(true)) && udm::enabled() {
             reconcile::park(reconcile::Cleanup::SdmUnsubscribe {
@@ -10859,7 +10920,7 @@ async fn release_udm_cleanup(binding: &context::PolicyBinding, entry: Option<&Re
         log::info!(
             "[{}] PSI {}: UECM deregistration skipped; a new session for this PSI \
              registered meanwhile",
-            binding.supi,
+            crate::context::log_ue(&binding.supi),
             binding.psi
         );
         return;
@@ -10872,7 +10933,7 @@ async fn release_udm_cleanup(binding: &context::PolicyBinding, entry: Option<&Re
     if done.is_err() {
         log::warn!(
             "[{}] Nudm_UECM_Deregistration (PSI {}) timed out",
-            binding.supi,
+            crate::context::log_ue(&binding.supi),
             binding.psi
         );
     }
@@ -10989,7 +11050,7 @@ pub(crate) async fn deactivate_up_toward_failed_path(a: &up_path::Affected, reas
             log::warn!(
                 "{reason}: ref={reference} (SUPI {}, PSI {}): user plane deactivated; N2 \
                  PDU Session Resource Release Command via the AMF",
-                binding.supi,
+                crate::context::log_ue(&binding.supi),
                 binding.psi
             );
             send_n2_release_transfer(amf_uri, &binding.supi, binding.psi, &n2).await;
@@ -11015,7 +11076,7 @@ pub(crate) async fn release_after_path_failure(a: &up_path::Affected, reason: &s
             Some(amf_uri) => {
                 log::warn!(
                     "{reason}: releasing ref={reference} (SUPI {}, PSI {}) with #39",
-                    binding.supi,
+                    crate::context::log_ue(&binding.supi),
                     binding.psi
                 );
                 release_for_reactivation(reference, amf_uri, &binding.supi, binding.psi).await;
@@ -11091,7 +11152,8 @@ async fn send_n2_release_transfer(amf_uri: &str, supi: &str, psi: u8, n2: &[u8])
         Ok(resp) => log::info!(
             "N1N2MessageTransfer (UP deactivation, SUPI {supi}, PSI {psi}) → {host}:{port}: \
              status={}",
-            resp.status
+            resp.status,
+            supi = crate::context::log_ue(&supi)
         ),
         Err(e) => log::warn!("N1N2MessageTransfer (UP deactivation) to {host}:{port} failed: {e}"),
     }
@@ -11825,7 +11887,8 @@ async fn send_n1_n2_paging_request(
             log::info!(
                 "N1N2MessageTransfer (paging, SUPI {supi}, PSI {psi}, QFI {qfi:?}) → \
                  {host}:{port}: status={}",
-                resp.status
+                resp.status,
+                supi = crate::context::log_ue(&supi)
             );
             match n1n2_paging_conflict_retry_after(&resp) {
                 Some(wait) => {
@@ -12527,7 +12590,8 @@ async fn send_n1_n2_message_transfer(
     let Some(uri) = amf_uri else {
         log::warn!(
             "No AMF callback URI for SUPI {supi} PSI {psi}: cannot transfer the \
-             5GSM message to the UE"
+             5GSM message to the UE",
+            supi = crate::context::log_ue(&supi)
         );
         return N1Delivery::Pending;
     };
@@ -13153,7 +13217,7 @@ async fn handle_easdf_dns_report(session: Option<&str>, request: &SbiRequest) ->
                     matched = true;
                     log::info!(
                         "[{}] EASDF reported {fqdn} -> {addresses:?} (context {ctx_id})",
-                        binding.supi
+                        crate::context::log_ue(&binding.supi)
                     );
                     break;
                 }
@@ -14560,7 +14624,8 @@ async fn send_n1_n2_modify_transfer(
         Ok(resp) => log::info!(
             "N1N2MessageTransfer (policy modification, SUPI {supi}, PSI {psi}) → \
              {host}:{port}: status={}",
-            resp.status
+            resp.status,
+            supi = crate::context::log_ue(&supi)
         ),
         Err(e) => {
             log::warn!("N1N2MessageTransfer (policy modification) to {host}:{port} failed: {e}")
@@ -15115,7 +15180,7 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
     log::warn!(
         "P-CSCF restoration for ref={sm_context_ref} (SUPI {}, PSI {}): releasing the PDU \
          session with #39 reactivation requested (TS 23.380; no P-CSCF list to update)",
-        binding.supi,
+        crate::context::log_ue(&binding.supi),
         binding.psi
     );
     spawn_sm_policy_delete(pol_id);
@@ -15242,7 +15307,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         log::warn!(
             "[{}] SM data changed but could not be re-read: ref={sm_context_ref} keeps \
              the QoS it was established with",
-            binding.supi
+            crate::context::log_ue(&binding.supi)
         );
         return SbiResponse::with_status(204);
     };
@@ -15260,7 +15325,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         log::info!(
             "[{}] SM data notification for ref={sm_context_ref} changes nothing this \
              session enforces",
-            binding.supi
+            crate::context::log_ue(&binding.supi)
         );
         return SbiResponse::with_status(204);
     }
@@ -15283,7 +15348,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
                 "[{}] SM data changed for PCF-authorised ref={sm_context_ref} \
                  (smPolicyId={sm_policy_id}) but no PCF is resolvable: the session keeps \
                  the QoS the PCF last authorised",
-                binding.supi
+                crate::context::log_ue(&binding.supi)
             );
             return SbiResponse::with_status(204);
         };
@@ -15292,7 +15357,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
              SE_AMBR_CH to the PCF (smPolicyId={sm_policy_id}) with subsSessAmbr \
              UL/DL {:?}/{:?} bps — TS 29.512 §4.2.2.5 makes the PCF the authority and \
              the subscribed value one of ITS inputs (TS 29.512 §4.2.4.4)",
-            binding.supi,
+            crate::context::log_ue(&binding.supi),
             subscribed.sess_ambr_ul_bps,
             subscribed.sess_ambr_dl_bps
         );
@@ -15317,7 +15382,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
                 log::error!(
                     "[{}] SE_AMBR_CH report to the PCF failed for ref={sm_context_ref}: \
                      {e} — the session keeps the QoS the PCF last authorised",
-                    binding.supi
+                    crate::context::log_ue(&binding.supi)
                 );
                 return SbiResponse::with_status(204);
             }
@@ -15326,7 +15391,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         log::info!(
             "[{}] applying changed SM data to ref={sm_context_ref}: AMBR UL/DL {}/{} -> \
              {}/{} bps, 5QI {} -> {}",
-            binding.supi,
+            crate::context::log_ue(&binding.supi),
             binding.ambr_ul_bps,
             binding.ambr_dl_bps,
             decision.sess_ambr_ul_bps,
@@ -15357,7 +15422,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         log::info!(
             "[{}] PCF re-authorised ref={sm_context_ref}: AMBR UL/DL {}/{} -> {}/{} bps, \
              5QI {} -> {}",
-            binding.supi,
+            crate::context::log_ue(&binding.supi),
             enforced.ambr_ul_bps,
             enforced.ambr_dl_bps,
             decision.sess_ambr_ul_bps,
@@ -15614,6 +15679,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 
 #[cfg(test)]
 mod tests {
+    mod emergency_without_supi;
     mod establishment_outcome;
     mod event_options;
     mod event_targets;

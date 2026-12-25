@@ -1726,6 +1726,23 @@ impl MbsSession {
 // SMF Context (Main)
 // ============================================================================
 
+/// Whether a UE identity is a PEI (TS 29.571 `Pei`) and not a SUPI (#2730): that UE is
+/// no subscriber, so the UDM, the NSACF and event consumers are not told of it by SUPI.
+pub fn is_pei(ue: &str) -> bool {
+    ["imei-", "imeisv-", "mac-", "eui-"]
+        .iter()
+        .any(|kind| ue.starts_with(kind))
+}
+
+/// A UE for a log line: its SUPI, or no more than that it has none. A PEI names a device
+/// for as long as it exists, so it is not logged.
+pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> &str {
+    match ue.as_ref() {
+        pei if is_pei(pei) => "UE without a SUPI",
+        supi => supi,
+    }
+}
+
 /// SMF Context - main context structure for SMF
 /// Port of smf_context_t from context.h
 /// Per-PDU-session policy binding: ties the SBI SM context to its PCF SM
@@ -1741,6 +1758,9 @@ impl MbsSession {
 pub struct PolicyBinding {
     /// smPolicyId returned by the PCF (None = config-default fallback)
     pub sm_policy_id: Option<String>,
+    /// The UE: its SUPI, or its PEI ([`is_pei`]) when it is emergency registered without
+    /// an authenticated SUPI (#2730). The AMF names the UE the same way (TS 29.518
+    /// §6.1.3.2.2).
     pub supi: String,
     /// The UE's GPSI, when the AMF sent one (#2718).
     pub gpsi: Option<String>,

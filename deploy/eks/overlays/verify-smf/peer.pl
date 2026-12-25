@@ -78,6 +78,7 @@ sub text { # a Perl value as JSON; \N makes a number or a literal of a string
     return '{' . join(',', map { text($_) . ':' . text($v->{$_}) } sort keys %$v) . '}' if ref $v eq 'HASH';
     return '[' . join(',', map { text($_) } @$v) . ']' if ref $v eq 'ARRAY';
     return $$v if ref $v;
+    return 'null' unless defined $v;
     return $v =~ /^-?\d{1,9}$/ ? $v : "\"$v\"";
 }
 
@@ -646,6 +647,26 @@ sub case_second_create {
     answer($older);
     run(2);
     show(emergency => outcome($emergency), after => sprintf('%.1f', $emergency->{done} - $emergency->{at}), older => outcome($older), upf => at_upf());
+}
+
+sub case_no_supi {
+    role(udm => sub { return [500] });
+    start('', with_udm());
+    my $pei = 'imeisv-3540910000027300';
+    my @emergency = (requestType => 'INITIAL_EMERGENCY_REQUEST', dnn => 'sos', pei => $pei);
+    my $asked = sub { my ($p) = @_; # what the PCF was told of the UE
+        my ($r) = (seen('pcf', qr{/sm-policies$}))[-1];
+        return join '/', map { $r->{json}{$_} // 'none' } qw(invalidSupi pei);
+    };
+    my $made = answer(create(1, 5, @emergency, supi => undef));
+    show(emergency => outcome($made), pcf => $asked->(), upf => at_upf());
+    # The next one of the same UE takes its place, and the gNB is reached by the PEI.
+    my $next = answer(create(1, 6, @emergency, unauthenticatedSupi => \'true'));
+    run(2);
+    show(claimed_supi => outcome($next), upf => at_upf(), to_the_pei => scalar(seen('amf', qr{/ue-contexts/$pei/n1-n2-messages$})),
+        to_the_supi => scalar(to_ue(1)), udm => scalar(seen('udm', qr{/})));
+    show(normal => outcome(answer(create(1, 7, supi => undef, pei => $pei))),
+        no_pei => outcome(answer(create(1, 7, requestType => 'INITIAL_EMERGENCY_REQUEST', dnn => 'sos', supi => undef))), upf => at_upf());
 }
 
 sub subscribe { my ($name, $body, $role) = @_;

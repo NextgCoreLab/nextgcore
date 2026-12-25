@@ -156,6 +156,7 @@ pub struct EventSubscription {
 /// The PDU session an event is about, as far as a subscription can select it.
 #[derive(Debug, Clone, Copy)]
 pub struct EventSession<'a> {
+    /// The UE, as in [`crate::context::PolicyBinding::supi`].
     pub supi: &'a str,
     pub gpsi: Option<&'a str>,
     pub psi: u8,
@@ -801,7 +802,7 @@ pub fn build_notification(
         }],
     });
     let entry = &mut notification["eventNotifs"][0];
-    if any_ue || sub.supi.is_some() {
+    if (any_ue || sub.supi.is_some()) && !crate::context::is_pei(session.supi) {
         entry["supi"] = serde_json::json!(session.supi);
     }
     if let Some(gpsi) = session.gpsi.filter(|_| any_ue || sub.gpsi.is_some()) {
