@@ -164,8 +164,12 @@ pub async fn authorised_app_layer_ids(gpsi: &str) -> Option<Vec<Vec<u8>>> {
         Mapped::To(back) if back == gpsi => Some(vec![id.into_bytes()]),
         other => {
             log::warn!(
-                "#2271: Application Layer ID {id:?} does not map back to the target's GPSI \
-                 ({other:?}); not authorised"
+                "#2271: an Application Layer ID does not map back to the target's GPSI ({}); \
+                 not authorised",
+                match other {
+                    Mapped::Nothing => "it maps to none",
+                    Mapped::To(_) => "it maps to another one",
+                }
             );
             Some(Vec::new())
         }

@@ -363,13 +363,12 @@ async fn a_body_crosses_byte_for_byte() {
 
 /// A context in PRINS mode with the peer SEPP.
 fn use_prins() {
-    let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
-    nextgcore_seppd::prins::set_local_signing_key(key);
     let ctx = sepp_self();
     let c = ctx.read().unwrap();
     let mut node = c.node_find_by_receiver(PEER).unwrap();
     node.negotiated_security_scheme = SecurityCapability::Prins;
     node.n32f_security = Some(N32fSecurityInfo {
+        seq: Default::default(),
         local_context_id: "0a".to_string(),
         peer_context_id: "0b".to_string(),
         key_material: derive_n32f_key_material(&[1; 64], "0a0b"),
@@ -377,7 +376,8 @@ fn use_prins() {
         kid: "0a0b".to_string(),
         jwe_cipher_suite: "A256GCM".to_string(),
         jws_cipher_suite: "ES256".to_string(),
-        enc_profiles: Vec::new(),
+        verifying_keys: Default::default(),
+        modifiable: Default::default(),
     });
     c.node_update(&node);
 }
@@ -416,6 +416,46 @@ async fn a_request_too_large_for_a_prins_message_is_not_sent() {
     // an answer.
     assert_eq!(post(500).await.unwrap().status, 502);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// #2963: in PRINS mode the request line has the scheme, the authority and the path
+/// of the target NF, with the prefix of its apiRoot, and there is no
+/// `3gpp-Sbi-Target-apiRoot` (TS 29.573 Table 6.2.5.2.6-1, TS 29.500 §6.1.4.3.4).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_request_line_of_a_prins_message_names_the_target_nf() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|_| SbiResponse::with_status(500)).await;
+    reset_home(&root);
+    use_prins();
+    let (_sbi, nf) = consumer().await;
+    for (prefix, port) in [("", ""), ("/a/b", ""), ("/a", ":8443"), ("/", "")] {
+        let mut request = SbiRequest::get("/nudm-sdm/v2/shared-data?x=1");
+        let target = format!("{REMOTE_NF}{port}{prefix}");
+        request.http.set_header("3gpp-Sbi-Target-apiRoot", target);
+        request.http.set_header("X-Other", "1");
+        assert_eq!(nf.send_request(request).await.unwrap().status, 502);
+        let sent = seen.lock().unwrap().pop().expect("the peer SEPP got it");
+        assert!(sent.http.get_header("3gpp-sbi-target-apiroot").is_none());
+        let body: serde_json::Value =
+            serde_json::from_slice(&sent.http.binary_content.unwrap()).unwrap();
+        let clear = body["reformattedData"]["aad"].as_str().unwrap();
+        let clear = nextgcore_seppd::jose::b64url_decode(clear).unwrap();
+        let clear: serde_json::Value = serde_json::from_slice(&clear).unwrap();
+        let line = &clear["requestLine"];
+        assert_eq!(line["scheme"], "https");
+        let host = REMOTE_NF.strip_prefix("https://").unwrap();
+        assert_eq!(line["authority"], format!("{host}{port}"));
+        let prefix = prefix.trim_end_matches('/');
+        assert_eq!(line["path"], format!("{prefix}/nudm-sdm/v2/shared-data"));
+        let names: Vec<String> = clear["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["header"].as_str().unwrap().to_ascii_lowercase())
+            .collect();
+        assert!(names.contains(&"x-other".to_string()), "{names:?}");
+        assert!(!names.contains(&"3gpp-sbi-target-apiroot".to_string()));
+    }
 }
 
 /// In PRINS mode a multipart body is refused when a part cannot be named, and not

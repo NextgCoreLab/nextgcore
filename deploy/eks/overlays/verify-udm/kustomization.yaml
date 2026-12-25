@@ -1,0 +1,15 @@
+# verify-udm: what the UDM answers its consumers, checked on the UDM of the demo base. Not a
+# demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-udm                     every case
+#   VERIFY_CASE=gpsi k8s/demo-check.sh verify-udm      one of them (scenario.sh lists them)
+#
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# It adds nothing to the base, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo

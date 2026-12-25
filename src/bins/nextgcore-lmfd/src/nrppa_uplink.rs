@@ -864,6 +864,45 @@ pub mod test_support {
         nextgcore_nrppa_gen::encode(&pdu).expect("generated encode")
     }
 
+    /// An E-CID Measurement Initiation Failure (TS 38.455 §9.1.2.3).
+    pub fn ecid_initiation_failure(txn: u16, lmf: u16) -> Vec<u8> {
+        use nrppa::E_CIDMeasurementInitiationFailureProtocolIEs_EntryValue as V;
+        let entry = |id: u16, criticality: u8, value: V| {
+            nrppa::E_CIDMeasurementInitiationFailureProtocolIEs_Entry {
+                id: nrppa::ProtocolIE_ID(id),
+                criticality: nrppa::Criticality(criticality),
+                value,
+            }
+        };
+        let ies = vec![
+            entry(
+                nrppa::ID_LMF_UE_MEASUREMENT_ID,
+                super::REJECT,
+                V::Id_LMF_UE_Measurement_ID(nrppa::UE_Measurement_ID(lmf)),
+            ),
+            entry(
+                nrppa::ID_CAUSE,
+                super::IGNORE,
+                V::Id_Cause(nrppa::Cause::RadioNetwork(nrppa::CauseRadioNetwork(
+                    nrppa::CauseRadioNetwork::REQUESTED_ITEM_NOT_SUPPORTED,
+                ))),
+            ),
+        ];
+        nextgcore_nrppa_gen::encode(&nrppa::NRPPA_PDU::UnsuccessfulOutcome(
+            nrppa::UnsuccessfulOutcome {
+                procedure_code: nrppa::ProcedureCode(nrppa::ID_E_CID_MEASUREMENT_INITIATION),
+                criticality: nrppa::Criticality(super::REJECT),
+                nrppatransaction_id: nrppa::NRPPATransactionID(txn),
+                value: nrppa::UnsuccessfulOutcomeValue::Id_e_CIDMeasurementInitiation(
+                    nrppa::E_CIDMeasurementInitiationFailure {
+                        protocol_i_es: nrppa::E_CIDMeasurementInitiationFailureProtocolIEs(ies),
+                    },
+                ),
+            },
+        ))
+        .expect("generated encode")
+    }
+
     /// An E-CID Measurement Initiation Response (TS 38.455 §9.1.2.2), the answer
     /// to an on-demand request, IEs in object-set order.
     pub fn ecid_initiation_response(

@@ -118,6 +118,9 @@ spec:
               value: /etc/nextgcore/pki/sepp.crt
             - name: NEXTGCORE_SBI_TLS_KEY
               value: /etc/nextgcore/pki/sepp.key
+            # 9090 is the NRF's in this pod.
+            - name: SEPP_METRICS_PORT
+              value: "9091"
             - name: NEXTGCORE_SBI_TLS_CA
               value: /etc/nextgcore/pki/home-ca.crt
             - name: NEXTGCORE_SBI_TLS_CLIENT_CERT

@@ -32,9 +32,8 @@
 //!
 //! # Scope
 //!
-//! Only SUPI-addressed subscriptions are forwarded. `anyUE` and group
-//! subscriptions would go to every AMF in the PLMN, and a GPSI one needs the
-//! identifier translation this UDM does not do (#85); they keep the fallback.
+//! Only the subscriptions for one UE are forwarded. An `anyUE` one would go to
+//! every AMF in the PLMN; it keeps the fallback.
 
 use crate::context::{udm_self, AmfEeLeg, UdmEeSubscription};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -313,7 +312,7 @@ pub(crate) fn subscribe_body_at(
         "eventNotifyUri": sub.callback_reference,
         "notifyCorrelationId": sub.id,
         "nfId": nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Udm).to_string(),
-        "supi": sub.ue_identity,
+        "supi": sub.supi,
     });
     // #2149 (R42 on #2144): the AMF leg lapses with the Nudm_EE subscription it
     // serves, so a UDM restart between the two cannot orphan it at the AMF
@@ -914,14 +913,15 @@ pub async fn reconcile(id: &str) {
         sub
     };
     let events = amf_event_types(&sub);
-    if events.is_empty() || !is_supi(&sub.ue_identity) {
+    let supi = sub.supi.clone().filter(|supi| is_supi(supi));
+    let (false, Some(supi)) = (events.is_empty(), supi) else {
         drop_leg(id, &sub, "no AMF-assisted event is subscribed").await;
         return;
-    }
+    };
     // A deregistered UE keeps its leg: the AMF subscription outlives the UE
     // context, and the UE most often returns to the same AMF. So does one whose
     // serving AMF the UDR cannot name now (#2769).
-    let Ok(Some(serving_amf)) = crate::uecm::serving_amf(&sub.ue_identity).await else {
+    let Ok(Some(serving_amf)) = crate::uecm::serving_amf(&supi).await else {
         return;
     };
     let fits = |leg: &AmfEeLeg| leg.notify_uri == sub.callback_reference && leg.events == events;
@@ -1038,7 +1038,7 @@ pub fn on_amf_registered(supi: &str) {
         context
             .ee_subscriptions_for_supi(supi)
             .into_iter()
-            .filter(|s| s.ue_identity == supi)
+            .filter(|s| s.supi.as_deref() == Some(supi))
             .map(|s| s.id)
             .collect()
     };

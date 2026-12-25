@@ -18,8 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nextgcore_sbi::types::UriScheme;
 
-use crate::context::NfType;
-
 /// SBI server configuration
 #[derive(Debug, Clone)]
 pub struct SbiServerConfig {
@@ -123,69 +121,45 @@ pub fn scp_sbi_is_running() -> bool {
 // NF Instance Selection & Request Routing
 // ============================================================================
 
-/// One `nfServices` entry of an NF profile, reduced to what endpoint selection
-/// needs (TS 29.510 §6.1.6.2.x).
-///
-/// An NF may register several services with **different** schemes, `apiPrefix`
-/// values and ports — a UDM registering `nudm-sdm`, `nudm-uecm` and `nudm-ueau`
-/// is the ordinary case. TS 29.510 §6.2.6.2 selects the endpoint from the
-/// service matching the requested service name and the API version in the URI,
-/// so those three fields must be kept *per service* rather than collapsed to
-/// the profile's first entry.
+/// One service instance of an NF profile, with the address to send its requests
+/// to (TS 29.510 Table 6.2.6.2.4-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NfServiceEndpoint {
-    /// `serviceName`, e.g. `nudm-sdm`.
-    pub service_name: String,
-    /// `versions[].apiVersionInUri` values, e.g. `["v1"]`. **Empty means the
-    /// profile declared none**, which is treated as "serves any version" rather
-    /// than "serves no version": a great many profiles omit `versions`, and
-    /// refusing them would turn a missing optional field into an outage.
+    /// `serviceName`, e.g. `nudm-sdm`. `None` for a profile without a service
+    /// list: its one endpoint takes every request, as there is nothing to compare.
+    pub service_name: Option<String>,
+    pub service_instance_id: Option<String>,
+    /// `nfServiceSetIdList`.
+    pub service_set_ids: Vec<String>,
+    /// `versions[].apiVersionInUri` values, e.g. `["v1"]`. Empty when the profile
+    /// declares none, which matches any version.
     pub versions: Vec<String>,
-    /// `scheme` (`https` → TLS), defaulting to `Http` when absent.
     pub scheme: UriScheme,
-    /// Port from this service's `ipEndPoints` (TCP entry preferred).
+    /// Host of the authority; an IPv6 address is in brackets.
+    pub host: String,
     pub port: u16,
-    /// `apiPrefix` for this service (empty when absent).
+    /// `apiPrefix`, empty when absent.
     pub prefix: String,
+    /// `priority` and `capacity` of the service, else of the NF.
+    pub priority: u16,
+    pub capacity: u16,
+    /// `load` in percent, of the service, else of the NF.
+    pub load: u16,
 }
 
-/// NF instance candidate for load-balanced routing
+/// An NF instance of a SearchResult, reduced to what selection needs.
 #[derive(Debug, Clone)]
 pub struct NfInstanceCandidate {
     pub nf_instance_id: String,
-    pub nf_type: NfType,
-    pub host: String,
-    pub port: u16,
-    pub priority: u16,
-    pub capacity: u16,
-    pub load: u16,
-    /// Whether the instance is considered healthy
-    pub healthy: bool,
-    /// URI scheme derived from `nfServices[].scheme` (TS 29.510 §6.1.6.2.x).
-    /// Defaults to `Http` when no TLS indicator is present in the NF profile.
-    pub scheme: UriScheme,
-    /// Optional deployment-specific API prefix from `nfServices[].apiPrefix`
-    /// (TS 29.501 §4.4.1 / TS 29.500 §6.10.2.5).
-    pub prefix: String,
-    /// Every `nfServices` entry of the profile, so the endpoint can be taken
-    /// from the *matching* service (TS 29.510 §6.2.6.2) instead of the first.
-    /// The `scheme`/`port`/`prefix` fields above remain the profile-level
-    /// fallback used when the profile declares no services at all.
+    /// Whether `nfStatus` is REGISTERED.
+    pub registered: bool,
+    /// The services that are REGISTERED and have an address.
     pub services: Vec<NfServiceEndpoint>,
-    /// `nfSetIdList[0]` — the producer's NF set, surfaced to the consumer in
-    /// `3gpp-Sbi-Producer-Id` as `nfset=` (TS 29.500 §5.2.3.2.8 / §6.10.3.4).
-    ///
-    /// Held on the **candidate** rather than read from the raw SearchResult at
-    /// selection time (scpd-#208). The candidates are what the discovery cache
-    /// stores; the raw JSON is not. Reading it from the JSON meant the set id was
-    /// present on a cache miss and absent on a hit, so the producer routing
-    /// metadata a consumer received depended on SCP cache state rather than on the
-    /// producer — and looked intermittent.
-    pub nf_set_id: Option<String>,
-    /// The producer's NF group id from whichever per-type info object the profile
-    /// carries (`{udm,udr,ausf,pcf}Info.groupId`, TS 29.510 §6.1.6.2.x), surfaced
-    /// as `3gpp-Sbi-Target-Nf-Group-Id`. Cached with the candidate for the same
-    /// reason as [`Self::nf_set_id`].
+    /// `nfSetIdList`. Held on the candidate, which the discovery cache stores, so
+    /// that a cache hit reports the same identifiers as the miss before it.
+    pub nf_set_ids: Vec<String>,
+    /// The NF group id of whichever info object the profile has, surfaced as
+    /// `3gpp-Sbi-Target-Nf-Group-Id`.
     pub nf_group_id: Option<String>,
 }
 
@@ -206,75 +180,38 @@ pub enum EndpointSelectionError {
     UnsupportedApiVersion,
 }
 
-/// A producer endpoint resolved from the *matching* `NFService` of the selected
-/// candidate. `scheme`/`port`/`prefix` are the matched service's, not the
-/// profile's first service's.
-#[derive(Debug, Clone)]
+/// A selected service instance and the NF instance it belongs to.
+#[derive(Debug, Clone, Copy)]
 pub struct SelectedEndpoint<'a> {
     pub candidate: &'a NfInstanceCandidate,
-    pub scheme: UriScheme,
-    pub port: u16,
-    pub prefix: String,
+    pub service: &'a NfServiceEndpoint,
 }
 
-/// Select the best NF instance from a list of candidates using weighted round-robin.
-///
-/// Supports health-check awareness (skips unhealthy instances) and
-/// weighted distribution based on NF load/priority.
-///
-/// Selection algorithm:
-/// 1. Filter to healthy instances only
-/// 2. Group by priority (lower = better)
-/// 3. Among same-priority, pick by available capacity (capacity - load)
-pub fn select_nf_instance(candidates: &[NfInstanceCandidate]) -> Option<&NfInstanceCandidate> {
-    select_best(candidates.iter().collect())
-}
-
-/// The health / priority / capacity ordering of [`select_nf_instance`], factored
-/// out so it can be applied *within* a service-and-version-matched subset
-/// (TS 29.510 §6.2.6.2) rather than only over a whole SearchResult. Behaviour is
-/// unchanged for the whole-list caller.
-fn select_best(pool: Vec<&NfInstanceCandidate>) -> Option<&NfInstanceCandidate> {
-    if pool.is_empty() {
-        return None;
+impl SelectedEndpoint<'_> {
+    /// The share of new requests this endpoint takes among those of the same
+    /// priority: its capacity less its load. One with a capacity that is fully
+    /// loaded keeps the smallest share, as the load is as old as the profile.
+    fn weight(&self) -> u32 {
+        let free = 100u32.saturating_sub(u32::from(self.service.load));
+        match u32::from(self.service.capacity) {
+            0 => 0,
+            capacity => (capacity * free / 100).max(1),
+        }
     }
-
-    // Filter to healthy instances only
-    let healthy: Vec<&NfInstanceCandidate> = pool.iter().copied().filter(|c| c.healthy).collect();
-
-    // Fall back to all candidates if none are marked healthy
-    let pool = if healthy.is_empty() { pool } else { healthy };
-
-    // Group by priority (lower is better)
-    let min_priority = pool.iter().map(|c| c.priority).min().unwrap_or(0);
-    let top_priority: Vec<&&NfInstanceCandidate> =
-        pool.iter().filter(|c| c.priority == min_priority).collect();
-
-    if top_priority.len() == 1 {
-        return Some(top_priority[0]);
-    }
-
-    // Among same-priority candidates, pick by available capacity (capacity - load)
-    top_priority
-        .iter()
-        .max_by_key(|c| c.capacity.saturating_sub(c.load) as u32)
-        .map(|c| **c)
 }
 
 /// True when `service` is the service the consumer asked for. A `None` request
 /// service name matches everything (the caller could not determine one).
 fn service_name_matches(service: &NfServiceEndpoint, requested: Option<&str>) -> bool {
-    match requested {
-        None => true,
-        Some(name) => service.service_name.eq_ignore_ascii_case(name),
+    match (requested, service.service_name.as_deref()) {
+        (Some(requested), Some(name)) => name.eq_ignore_ascii_case(requested),
+        _ => true,
     }
 }
 
 /// True when `service` serves the requested API major version. A service that
-/// declares **no** `versions` matches any version: the field is optional in
-/// TS 29.510 and most profiles in this tree omit it, so treating "unstated" as
-/// "unsupported" would reject conformant producers. A `None` requested version
-/// likewise matches everything.
+/// declares **no** `versions` matches any version, and so does a request without
+/// one.
 fn service_version_matches(service: &NfServiceEndpoint, requested: Option<&str>) -> bool {
     match requested {
         None => true,
@@ -288,199 +225,89 @@ fn service_version_matches(service: &NfServiceEndpoint, requested: Option<&str>)
     }
 }
 
-/// Select a producer endpoint by matching the requested **service name** and
-/// **API major version**, per TS 29.510 §6.2.6.2.
+/// Every endpoint for the requested service name and API major version (TS 29.510
+/// §6.2.6.2), in the order in which the SCP tries them.
 ///
-/// This is the selection TS 29.510 actually defines: an `NFService` is chosen by
-/// service name and by the API version in the URI, and the endpoint (scheme,
-/// `apiPrefix`, port) comes from *that* service. Taking the endpoint from
-/// `nfServices[0]` instead mis-addresses every multi-service producer — a UDM
-/// serving `nudm-uecm` on 8080 and `nudm-sdm` on 8443 resolves both to whichever
-/// entry the NRF happened to list first, and the failure then surfaces as a
-/// producer 404 that looks like a producer bug.
-///
-/// The existing priority / capacity / load ordering is applied **within** the
-/// matching set, so a single-service producer selects exactly as before.
-///
-/// A candidate whose profile declares no `nfServices` at all keeps the
-/// profile-level `scheme`/`port`/`prefix` and matches any request: there is no
-/// service list to contradict the request, and the alternative is refusing to
-/// route to a producer the NRF returned.
-pub fn select_nf_service_endpoint<'a>(
-    candidates: &'a [NfInstanceCandidate],
-    service_name: Option<&str>,
-    api_version: Option<&str>,
-) -> Result<SelectedEndpoint<'a>, EndpointSelectionError> {
-    rank_nf_service_endpoints(candidates, service_name, api_version)?
-        .into_iter()
-        .next()
-        .ok_or(EndpointSelectionError::NoCandidate)
-}
-
-/// Every producer endpoint matching the requested service and API version, in
-/// **selection order** — the head is exactly what [`select_nf_service_endpoint`]
-/// returns, and each subsequent entry is what it *would* return with all the
-/// preceding ones removed (scpd-#209).
-///
-/// The ranking is built by applying the same health / priority / capacity rule
-/// repeatedly rather than by sorting on a comparable key. That is deliberate:
-/// `select_best` breaks a capacity tie via `max_by_key`, which yields the **last**
-/// maximum, whereas a descending sort yields the first. Re-running the real rule
-/// makes head-equality true by construction instead of by reproducing a tie-break
-/// exactly — which is the sort of detail that drifts and then silently changes
-/// which producer every Model D request goes to.
-///
-/// The candidate lists here are a handful of entries, so the repeated pass is not
-/// a cost worth trading correctness for.
+/// The lowest `priority` value comes first. Within one priority the order is
+/// random in proportion to the capacity, as RFC 2782 chooses servers by weight
+/// (TS 29.510 Table 6.2.6.2.3-1 NOTE 2), so that equal producers share the
+/// requests and the alternates of a failed attempt follow the same rule.
 pub fn rank_nf_service_endpoints<'a>(
     candidates: &'a [NfInstanceCandidate],
     service_name: Option<&str>,
     api_version: Option<&str>,
 ) -> Result<Vec<SelectedEndpoint<'a>>, EndpointSelectionError> {
-    let matching = match_candidates(candidates, service_name, api_version)?;
-
-    // The pool rule is applied ONCE, up front, rather than left to emerge from
-    // `select_best`'s own fallback. It has to be: `select_best` falls back to "all
-    // candidates" when none are healthy, so re-running it until the pool empties
-    // would hand back every SUSPENDED instance as a last-resort alternate once the
-    // healthy ones were exhausted. A SUSPENDED NF must not be selected
-    // (TS 29.510 `nfStatus`), so that would trade a reachability problem for a
-    // conformance one. The existing leniency — use everything when the NRF reports
-    // nothing healthy at all — is preserved, because that is a different case.
-    let healthy: Vec<&NfInstanceCandidate> =
-        matching.iter().copied().filter(|c| c.healthy).collect();
-    let mut remaining = if healthy.is_empty() {
-        matching
-    } else {
-        healthy
-    };
-    let mut ranked = Vec::with_capacity(remaining.len());
-    while !remaining.is_empty() {
-        let Some(best) = select_best(remaining.clone()) else {
-            break;
-        };
-        remaining.retain(|c| !std::ptr::eq(*c, best));
-        ranked.push(resolve_endpoint(best, service_name, api_version));
-    }
-    if ranked.is_empty() {
-        return Err(EndpointSelectionError::NoCandidate);
-    }
-    Ok(ranked)
+    let matching = match_endpoints(candidates, service_name, api_version)?;
+    Ok(rank(matching, |total| rand::random_range(0..total)))
 }
 
-/// The candidates that match the requested service name and API version, in
-/// SearchResult order and before any priority ordering. Splitting this out is
-/// what lets the error variants stay distinct while both the single-pick and the
-/// ranked-list entry points share one definition of "matching".
-fn match_candidates<'a>(
+/// Order `endpoints` by priority and, within one, by weight. `draw(n)` gives a
+/// number below `n`.
+fn rank<'a>(
+    mut endpoints: Vec<SelectedEndpoint<'a>>,
+    mut draw: impl FnMut(u32) -> u32,
+) -> Vec<SelectedEndpoint<'a>> {
+    // A SUSPENDED NF is no alternate to a REGISTERED one (TS 29.510 `nfStatus`).
+    // Only when the NRF reports nothing REGISTERED at all, everything is tried.
+    if endpoints.iter().any(|e| e.candidate.registered) {
+        endpoints.retain(|e| e.candidate.registered);
+    }
+    let mut ranked = Vec::with_capacity(endpoints.len());
+    while let Some(best) = endpoints.iter().map(|e| e.service.priority).min() {
+        let of_best = || {
+            endpoints
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.service.priority == best)
+        };
+        let total: u32 = of_best().map(|(_, e)| e.weight()).sum();
+        // Endpoints without any capacity left are drawn with equal chances.
+        let weight = |e: &SelectedEndpoint<'_>| if total == 0 { 1 } else { e.weight() };
+        let mut left = draw(of_best().map(|(_, e)| weight(e)).sum());
+        let mut chosen = 0;
+        for (i, endpoint) in of_best() {
+            chosen = i;
+            match left.checked_sub(weight(endpoint)) {
+                Some(rest) => left = rest,
+                None => break,
+            }
+        }
+        ranked.push(endpoints.remove(chosen));
+    }
+    ranked
+}
+
+/// The endpoints for the requested service name and API version, in SearchResult
+/// order. "Offered in another version" and "not offered" are different answers to
+/// the consumer, so the two are matched one after the other.
+fn match_endpoints<'a>(
     candidates: &'a [NfInstanceCandidate],
     service_name: Option<&str>,
     api_version: Option<&str>,
-) -> Result<Vec<&'a NfInstanceCandidate>, EndpointSelectionError> {
+) -> Result<Vec<SelectedEndpoint<'a>>, EndpointSelectionError> {
     if candidates.is_empty() {
         return Err(EndpointSelectionError::NoCandidate);
     }
-
-    // Stage 1: candidates that offer the requested service at all. Kept separate
-    // from the version stage so "offered in another version" is distinguishable
-    // from "not offered", which are different answers to the consumer.
-    let offers_service: Vec<&NfInstanceCandidate> = candidates
+    let mut offered = candidates
         .iter()
-        .filter(|c| {
-            c.services.is_empty()
-                || c.services
-                    .iter()
-                    .any(|s| service_name_matches(s, service_name))
+        .flat_map(|candidate| {
+            candidate
+                .services
+                .iter()
+                .map(move |service| SelectedEndpoint { candidate, service })
         })
-        .collect();
-    if offers_service.is_empty() {
+        .filter(|e| service_name_matches(e.service, service_name))
+        .peekable();
+    if offered.peek().is_none() {
         return Err(EndpointSelectionError::ServiceNotOffered);
     }
-
-    // Stage 2: of those, the ones serving the requested API major version.
-    let serves_version: Vec<&NfInstanceCandidate> = offers_service
-        .iter()
-        .copied()
-        .filter(|c| {
-            c.services.is_empty()
-                || c.services.iter().any(|s| {
-                    service_name_matches(s, service_name) && service_version_matches(s, api_version)
-                })
-        })
+    let matching: Vec<SelectedEndpoint<'a>> = offered
+        .filter(|e| service_version_matches(e.service, api_version))
         .collect();
-    if serves_version.is_empty() {
+    if matching.is_empty() {
         return Err(EndpointSelectionError::UnsupportedApiVersion);
     }
-
-    Ok(serves_version)
-}
-
-/// Resolve `candidate` to its endpoint, taking scheme / port / `apiPrefix` from
-/// the **matching** service and falling back to the profile-level fields only
-/// when the profile declares no service list.
-fn resolve_endpoint<'a>(
-    candidate: &'a NfInstanceCandidate,
-    service_name: Option<&str>,
-    api_version: Option<&str>,
-) -> SelectedEndpoint<'a> {
-    let matched = candidate
-        .services
-        .iter()
-        .find(|s| service_name_matches(s, service_name) && service_version_matches(s, api_version));
-    match matched {
-        Some(service) => SelectedEndpoint {
-            candidate,
-            scheme: service.scheme,
-            port: service.port,
-            prefix: service.prefix.clone(),
-        },
-        None => SelectedEndpoint {
-            candidate,
-            scheme: candidate.scheme,
-            port: candidate.port,
-            prefix: candidate.prefix.clone(),
-        },
-    }
-}
-
-/// Round-robin index for distributing requests across equal-weight instances.
-static ROUND_ROBIN_INDEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Select an NF instance using round-robin among healthy, same-priority candidates.
-///
-/// Implements round-robin load balancing among NF instances with
-/// weighted distribution based on NF load/priority and health-check awareness.
-pub fn select_nf_instance_round_robin(
-    candidates: &[NfInstanceCandidate],
-) -> Option<&NfInstanceCandidate> {
-    if candidates.is_empty() {
-        return None;
-    }
-
-    // Filter to healthy instances
-    let healthy: Vec<&NfInstanceCandidate> = candidates.iter().filter(|c| c.healthy).collect();
-
-    let pool: Vec<&NfInstanceCandidate> = if healthy.is_empty() {
-        candidates.iter().collect()
-    } else {
-        healthy
-    };
-
-    // Group by best priority
-    let min_priority = pool.iter().map(|c| c.priority).min().unwrap_or(0);
-    let top_priority: Vec<&NfInstanceCandidate> = pool
-        .into_iter()
-        .filter(|c| c.priority == min_priority)
-        .collect();
-
-    if top_priority.is_empty() {
-        return None;
-    }
-
-    // Round-robin within the top-priority group
-    let idx = ROUND_ROBIN_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let selected_idx = (idx as usize) % top_priority.len();
-    Some(top_priority[selected_idx])
+    Ok(matching)
 }
 
 // ============================================================================
@@ -489,44 +316,46 @@ pub fn select_nf_instance_round_robin(
 
 /// Cached NF discovery result with TTL.
 #[derive(Debug, Clone)]
-pub struct DiscoveryCacheEntry {
-    pub candidates: Vec<NfInstanceCandidate>,
-    pub cached_at: std::time::Instant,
-    pub ttl: std::time::Duration,
+struct DiscoveryCacheEntry {
+    candidates: Vec<NfInstanceCandidate>,
+    cached_at: std::time::Instant,
+    ttl: std::time::Duration,
 }
 
 impl DiscoveryCacheEntry {
-    pub fn is_expired(&self) -> bool {
+    fn is_expired(&self) -> bool {
         self.cached_at.elapsed() >= self.ttl
     }
 }
 
-/// NF discovery result cache.
+/// NF discovery results by query, each for the `validityPeriod` of its
+/// SearchResult.
 ///
-/// Caches NF discovery results with TTL to avoid repeated NRF queries.
-/// The cache key is (target_nf_type, service_name, discriminator), where
-/// `discriminator` folds in every routing-relevant 3gpp-Sbi-Discovery-* factor
-/// (S-NSSAI, DNN, GUAMI, TAI, target-PLMN-list, target-NF-instance-id) so that
-/// two delegated requests for the same NF type + service but a different slice,
-/// DNN, area, or pinned instance are not served each other's producer set
-/// (TS 29.500 §6.10.3.2 / §6.10.3.4 NOTE 2).
+/// The key stands for the whole query to the NRF ([`discovery_cache_key`]): the
+/// answer depends on every factor in it, the requester's included.
 pub struct DiscoveryCache {
-    entries: std::sync::RwLock<HashMap<(String, String, String), DiscoveryCacheEntry>>,
-    /// Hard ceiling on cached SearchResults (scpd-#102). The discriminator is
-    /// header-influenced, so an unbounded map is a slow-memory-growth concern
-    /// (TS 33.522 §4.2.3.3). Unlike the other proxy caches this keeps its own
-    /// per-entry `validityPeriod` TTL, so only a size bound is added here.
+    entries: std::sync::RwLock<HashMap<String, DiscoveryCacheEntry>>,
+    /// Hard ceiling on cached SearchResults (scpd-#102): the key comes from
+    /// request headers, so without one the map grows with the traffic (TS 33.522
+    /// §4.2.3.3).
     max_entries: usize,
 }
 
-/// Default ceiling for the discovery cache when constructed with `new`.
-const DEFAULT_DISCOVERY_MAX_ENTRIES: usize = 4096;
+/// The cache key of a query with these `nnrf-disc` parameters: a hash, as a value
+/// can be long and can be a subscriber identifier. The map gives the parameters
+/// one order, and each name and value is hashed with its length.
+pub fn discovery_cache_key(params: &std::collections::BTreeMap<String, String>) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let mut hash = sha2::Sha256::new();
+    for text in params.iter().flat_map(|(name, value)| [name, value]) {
+        hash.update((text.len() as u64).to_be_bytes());
+        hash.update(text.as_bytes());
+    }
+    base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash.finalize())
+}
 
 impl DiscoveryCache {
-    pub fn new() -> Self {
-        Self::with_max_entries(DEFAULT_DISCOVERY_MAX_ENTRIES)
-    }
-
     /// Create a discovery cache bounded to `max_entries` (clamped to >= 1).
     pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
@@ -535,44 +364,18 @@ impl DiscoveryCache {
         }
     }
 
-    /// Look up a cached discovery result. `discriminator` must be built the same
-    /// way for lookup and store (see `DiscoveryCache` docs).
-    pub fn get(
-        &self,
-        target_nf_type: &str,
-        service_name: &str,
-        discriminator: &str,
-    ) -> Option<Vec<NfInstanceCandidate>> {
+    /// The result stored for `key`, if it is still valid.
+    pub fn get(&self, key: &str) -> Option<Vec<NfInstanceCandidate>> {
         let entries = self.entries.read().ok()?;
-        let key = (
-            target_nf_type.to_string(),
-            service_name.to_string(),
-            discriminator.to_string(),
-        );
-        entries.get(&key).and_then(|entry| {
-            if entry.is_expired() {
-                None
-            } else {
-                Some(entry.candidates.clone())
-            }
-        })
+        entries
+            .get(key)
+            .filter(|entry| !entry.is_expired())
+            .map(|entry| entry.candidates.clone())
     }
 
     /// Store a discovery result in the cache.
-    pub fn put(
-        &self,
-        target_nf_type: &str,
-        service_name: &str,
-        discriminator: &str,
-        candidates: Vec<NfInstanceCandidate>,
-        ttl: std::time::Duration,
-    ) {
+    pub fn put(&self, key: String, candidates: Vec<NfInstanceCandidate>, ttl: std::time::Duration) {
         if let Ok(mut entries) = self.entries.write() {
-            let key = (
-                target_nf_type.to_string(),
-                service_name.to_string(),
-                discriminator.to_string(),
-            );
             // Enforce the size bound (scpd-#102): when the key is new and the
             // cache is full, drop expired entries first and, failing that, evict
             // the oldest by insertion time so the ceiling is a hard bound.
@@ -606,60 +409,14 @@ impl DiscoveryCache {
         }
     }
 
-    /// Clear the entire cache.
-    pub fn clear(&self) {
-        if let Ok(mut entries) = self.entries.write() {
-            entries.clear();
-        }
-    }
-
     /// Number of cached entries (including any not-yet-purged expired ones).
-    /// For tests and observability.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.entries.read().map(|e| e.len()).unwrap_or(0)
     }
-
-    /// Whether the cache holds no entries.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
-impl Default for DiscoveryCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Global discovery cache
-static DISCOVERY_CACHE: std::sync::OnceLock<DiscoveryCache> = std::sync::OnceLock::new();
-
-/// Get the global discovery cache instance.
-pub fn discovery_cache() -> &'static DiscoveryCache {
-    DISCOVERY_CACHE.get_or_init(DiscoveryCache::new)
-}
-
-/// Parse NF discovery search result JSON into NfInstanceCandidate list.
-///
-/// Parses the SearchResult response from NRF discovery
-/// (TS 29.510 §6.2.3.2.3.1).  For each nfInstance the following fields are
-/// extracted per TS 29.510 §6.1.6.2.x and TS 29.500 §6.10.2.5:
-///
-/// - **scheme**: from `nfServices[0].scheme`; `https` → `UriScheme::Https`,
-///   absent/other → `UriScheme::Http` (backward-compat default).
-/// - **host**: `ipv4Addresses[0]` → `fqdn` → `ipv6Addresses[0]` (bracketed
-///   as `[addr]` so it is valid in an authority component).
-/// - **port**: from the first `ipEndPoints` entry whose `transport` is `TCP`
-///   (case-insensitive), falling back to `ipEndPoints[0]` if none specifies
-///   a transport.
-/// - **prefix**: from `nfServices[0].apiPrefix` (empty string when absent).
-///
-/// In addition **every** `nfServices` entry is retained in
-/// [`NfInstanceCandidate::services`] with its own scheme / port / `apiPrefix` and
-/// `versions[].apiVersionInUri`, so [`select_nf_service_endpoint`] can address
-/// the service the consumer actually asked for (TS 29.510 §6.2.6.2). The
-/// `nfServices[0]`-derived fields above are kept as the profile-level fallback
-/// for a profile that registers no services.
+/// The NF instances of a SearchResult (TS 29.510 Table 6.2.6.2.2-1).
 pub fn parse_search_result(body: &[u8]) -> Vec<NfInstanceCandidate> {
     let value: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -668,194 +425,174 @@ pub fn parse_search_result(body: &[u8]) -> Vec<NfInstanceCandidate> {
             return Vec::new();
         }
     };
-
-    let mut candidates = Vec::new();
-
-    if let Some(instances) = value.get("nfInstances").and_then(|v| v.as_array()) {
-        for inst in instances {
-            let nf_instance_id = inst
-                .get("nfInstanceId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let nf_type_str = inst
-                .get("nfType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("NULL");
-            let nf_status = inst
-                .get("nfStatus")
-                .and_then(|v| v.as_str())
-                .unwrap_or("REGISTERED");
-
-            // Host resolution: ipv4Addresses[0] → fqdn → ipv6Addresses[0].
-            // IPv6 literals are bracketed (e.g. `[2001:db8::1]`) so they are
-            // valid inside an HTTP authority component (RFC 3986 §3.2.2).
-            let host = inst
-                .get("ipv4Addresses")
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .or_else(|| {
-                    inst.get("fqdn")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                })
-                .or_else(|| {
-                    inst.get("ipv6Addresses")
-                        .and_then(|v| v.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|v| v.as_str())
-                        .map(|v6| format!("[{v6}]"))
-                })
-                .unwrap_or_else(|| "127.0.0.1".to_string());
-
-            // Service-level fields: scheme, port, and apiPrefix come from
-            // the first service.  Port is taken from the first ipEndPoints entry
-            // whose transport is TCP (case-insensitive); falls back to [0].
-            // The services come as a map when the consumer's requester-features, which
-            // the SCP passes on, have "Service-Map" (TS 29.510 Table 6.2.6.2.3-1 NOTE 10).
-            let registered = nextgcore_sbi::service_list::services_of(inst);
-            let first_service = registered.first().copied();
-
-            let scheme = service_scheme(first_service);
-            let prefix = service_prefix(first_service);
-            let port = service_port(first_service);
-
-            // Every registered service, with ITS OWN endpoint, so the SCP can
-            // address the requested one (TS 29.510 §6.2.6.2).
-            let services: Vec<NfServiceEndpoint> = registered
-                .iter()
-                .map(|svc| NfServiceEndpoint {
-                    service_name: svc
-                        .get("serviceName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    versions: service_versions(svc),
-                    scheme: service_scheme(Some(svc)),
-                    port: service_port(Some(svc)),
-                    prefix: service_prefix(Some(svc)),
-                })
-                .collect();
-
-            let priority = inst.get("priority").and_then(|v| v.as_u64()).unwrap_or(50) as u16;
-            let capacity = inst.get("capacity").and_then(|v| v.as_u64()).unwrap_or(100) as u16;
-            let load = inst.get("load").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-
-            candidates.push(NfInstanceCandidate {
-                nf_instance_id,
-                nf_type: NfType::from_string(nf_type_str),
-                host,
-                port,
-                priority,
-                capacity,
-                load,
-                healthy: nf_status == "REGISTERED",
-                scheme,
-                prefix,
-                services,
-                nf_set_id: nf_set_id_from_profile(inst),
-                nf_group_id: nf_group_id_from_profile(inst),
-            });
-        }
-    }
-
-    candidates
-}
-
-/// `nfServices[].scheme` → [`UriScheme`]; `Http` when absent or unrecognised
-/// (backward-compat default, TS 29.510 §6.1.6.2.x).
-fn service_scheme(service: Option<&serde_json::Value>) -> UriScheme {
-    service
-        .and_then(|svc| svc.get("scheme"))
-        .and_then(|v| v.as_str())
-        .map(|s| {
-            if s.eq_ignore_ascii_case("https") {
-                UriScheme::Https
-            } else {
-                UriScheme::Http
-            }
-        })
-        .unwrap_or(UriScheme::Http)
-}
-
-/// `nfServices[].apiPrefix`, empty string when absent (TS 29.501 §4.4.1).
-fn service_prefix(service: Option<&serde_json::Value>) -> String {
-    service
-        .and_then(|svc| svc.get("apiPrefix"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
-}
-
-/// Port from `nfServices[].ipEndPoints`, preferring an entry explicitly marked
-/// `transport: TCP` and falling back to the first entry, then to 7777.
-fn service_port(service: Option<&serde_json::Value>) -> u16 {
-    service
-        .and_then(|svc| svc.get("ipEndPoints"))
+    value
+        .get("nfInstances")
         .and_then(|v| v.as_array())
-        .and_then(|eps| {
-            // Prefer an endpoint explicitly marked as TCP.
-            eps.iter()
-                .find(|ep| {
-                    ep.get("transport")
-                        .and_then(|t| t.as_str())
-                        .map(|t| t.eq_ignore_ascii_case("TCP"))
-                        .unwrap_or(false)
-                })
-                .or_else(|| eps.first())
-        })
-        .and_then(|ep| ep.get("port"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(7777) as u16
+        .map(|instances| instances.iter().map(candidate_from_profile).collect())
+        .unwrap_or_default()
 }
 
-/// The producer's NF set id (`nfSetIdList[0]`, TS 29.510 §6.1.6.2.x).
-///
-/// Moved here from the proxy's `extract_set_and_group` (scpd-#208), which read it
-/// out of the raw SearchResult at selection time and so could not survive the
-/// discovery cache. Reading it during parsing makes the cache-hit and cache-miss
-/// paths identical **by construction** rather than by agreeing.
-fn nf_set_id_from_profile(inst: &serde_json::Value) -> Option<String> {
-    inst.get("nfSetIdList")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
+fn text<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    value
+        .get(name)
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn texts(value: &serde_json::Value, name: &str) -> Vec<String> {
+    value
+        .get(name)
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
         .map(str::to_string)
+        .collect()
+}
+
+fn candidate_from_profile(profile: &serde_json::Value) -> NfInstanceCandidate {
+    let nf_instance_id = text(profile, "nfInstanceId").unwrap_or_default();
+    // The services come as a map when the consumer's requester-features, which
+    // the SCP passes on, have "Service-Map" (TS 29.510 Table 6.2.6.2.3-1 NOTE 10).
+    let registered = nextgcore_sbi::service_list::services_of(profile);
+    let services: Vec<NfServiceEndpoint> = if registered.is_empty() {
+        endpoint_of(profile, &serde_json::Value::Null)
+            .into_iter()
+            .collect()
+    } else {
+        registered
+            .iter()
+            .filter(|service| {
+                text(service, "nfServiceStatus").is_none_or(|status| status == "REGISTERED")
+            })
+            .filter_map(|service| endpoint_of(profile, service))
+            .collect()
+    };
+    if services.is_empty() {
+        log::debug!("NF {nf_instance_id} has no registered service with an address");
+    }
+    NfInstanceCandidate {
+        nf_instance_id: nf_instance_id.to_string(),
+        registered: text(profile, "nfStatus").is_none_or(|status| status == "REGISTERED"),
+        services,
+        nf_set_ids: texts(profile, "nfSetIdList"),
+        nf_group_id: nf_group_id_from_profile(profile),
+    }
+}
+
+/// The endpoint of one service (`Null` for a profile without a service list).
+/// `None` when neither the service nor the NF has an address.
+fn endpoint_of(
+    profile: &serde_json::Value,
+    service: &serde_json::Value,
+) -> Option<NfServiceEndpoint> {
+    let scheme = match text(service, "scheme") {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => UriScheme::Https,
+        _ => UriScheme::Http,
+    };
+    let end_point = tcp_end_point(service);
+    let number = |name: &str| {
+        [service, profile]
+            .iter()
+            .find_map(|v| v.get(name).and_then(|v| v.as_u64()))
+            .map(|n| n.min(u64::from(u16::MAX)) as u16)
+    };
+    Some(NfServiceEndpoint {
+        service_name: text(service, "serviceName").map(str::to_string),
+        service_instance_id: text(service, "serviceInstanceId").map(str::to_string),
+        service_set_ids: texts(service, "nfServiceSetIdList"),
+        versions: service_versions(service),
+        scheme,
+        host: service_host(profile, service, end_point, scheme)?,
+        // Without a port the default one of the scheme applies (TS 29.510
+        // Table 6.1.6.2.3-1 NOTE 2).
+        port: end_point
+            .and_then(|ep| ep.get("port"))
+            .and_then(|v| v.as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(match scheme {
+                UriScheme::Https => 443,
+                UriScheme::Http => 80,
+            }),
+        prefix: text(service, "apiPrefix").unwrap_or_default().to_string(),
+        priority: number("priority").unwrap_or(50),
+        capacity: number("capacity").unwrap_or(100),
+        load: number("load").unwrap_or(0),
+    })
+}
+
+/// The `ipEndPoints` entry to use: one marked `transport: TCP`, else the first.
+fn tcp_end_point(service: &serde_json::Value) -> Option<&serde_json::Value> {
+    let end_points = service.get("ipEndPoints")?.as_array()?;
+    end_points
+        .iter()
+        .find(|ep| text(ep, "transport").is_some_and(|t| t.eq_ignore_ascii_case("TCP")))
+        .or_else(|| end_points.first())
+}
+
+/// The host of a service (TS 29.510 Table 6.2.6.2.4-1, `ipEndPoints` and NOTE 1).
+///
+/// With TLS the FQDN of the service, else that of the NF, as the certificate names
+/// it. Without TLS the addresses of `ipEndPoints` come before the FQDNs. The
+/// addresses of the NF are used when the service has nothing of its own.
+fn service_host(
+    profile: &serde_json::Value,
+    service: &serde_json::Value,
+    end_point: Option<&serde_json::Value>,
+    scheme: UriScheme,
+) -> Option<String> {
+    let own_address = || {
+        let end_point = end_point?;
+        text(end_point, "ipv4Address")
+            .map(str::to_string)
+            .or_else(|| text(end_point, "ipv6Address").map(bracketed))
+    };
+    let fqdn = |of: &serde_json::Value| text(of, "fqdn").map(str::to_string);
+    let nf_ipv4 = || texts(profile, "ipv4Addresses").into_iter().next();
+    let nf_ipv6 = || {
+        texts(profile, "ipv6Addresses")
+            .first()
+            .map(|a| bracketed(a))
+    };
+    match scheme {
+        UriScheme::Https => fqdn(service)
+            .or_else(|| fqdn(profile))
+            .or_else(own_address)
+            .or_else(nf_ipv4)
+            .or_else(nf_ipv6),
+        UriScheme::Http => own_address()
+            .or_else(|| fqdn(service))
+            .or_else(nf_ipv4)
+            .or_else(|| fqdn(profile))
+            .or_else(nf_ipv6),
+    }
+}
+
+/// An IPv6 address as host of an authority (RFC 3986 §3.2.2).
+fn bracketed(address: &str) -> String {
+    format!("[{}]", address.trim_matches(['[', ']']))
 }
 
 /// The producer's NF group id, from whichever per-type info object the profile
 /// carries (UDM/UDR/AUSF/PCF group membership, TS 29.510 §6.1.6.2.x).
-fn nf_group_id_from_profile(inst: &serde_json::Value) -> Option<String> {
-    for key in ["udmInfo", "udrInfo", "ausfInfo", "pcfInfo"] {
-        if let Some(g) = inst
-            .get(key)
-            .and_then(|x| x.get("groupId"))
-            .and_then(|x| x.as_str())
-        {
-            return Some(g.to_string());
-        }
-    }
-    None
+fn nf_group_id_from_profile(profile: &serde_json::Value) -> Option<String> {
+    ["udmInfo", "udrInfo", "ausfInfo", "pcfInfo"]
+        .iter()
+        .find_map(|info| text(profile.get(info)?, "groupId"))
+        .map(str::to_string)
 }
 
-/// `nfServices[].versions[].apiVersionInUri` values (TS 29.510 §6.1.6.2.12).
-/// Entries without an `apiVersionInUri` are skipped rather than guessed at from
-/// `apiFullVersion`; a profile whose whole `versions` array yields nothing is
-/// therefore indistinguishable from one that declared none, which
-/// [`service_version_matches`] treats as "serves any version".
+/// `versions[].apiVersionInUri` values (TS 29.510 §6.1.6.2.12). Entries without
+/// one are skipped rather than guessed at from `apiFullVersion`.
 fn service_versions(service: &serde_json::Value) -> Vec<String> {
     service
         .get("versions")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.get("apiVersionInUri").and_then(|x| x.as_str()))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| text(v, "apiVersionInUri"))
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -915,820 +652,509 @@ mod tests {
         scp_sbi_close();
     }
 
-    #[test]
-    fn test_select_nf_instance_empty() {
-        let result = select_nf_instance(&[]);
-        assert!(result.is_none());
+    // ------------------------------------------------------------------
+    // Reading a SearchResult (TS 29.510 §6.2.6.2)
+    // ------------------------------------------------------------------
+
+    fn search_result(instances: serde_json::Value) -> Vec<NfInstanceCandidate> {
+        parse_search_result(
+            &serde_json::to_vec(&serde_json::json!({ "nfInstances": instances })).expect("JSON"),
+        )
     }
 
-    #[test]
-    fn test_select_nf_instance_single() {
-        let candidates = vec![NfInstanceCandidate {
-            nf_instance_id: "nf-1".to_string(),
-            nf_type: NfType::Amf,
-            host: "amf.local".to_string(),
-            port: 7777,
-            priority: 10,
-            capacity: 100,
-            load: 50,
-            healthy: true,
-            scheme: UriScheme::Http,
-            prefix: String::new(),
-            services: Vec::new(),
-            nf_set_id: None,
-            nf_group_id: None,
-        }];
-        let selected = select_nf_instance(&candidates);
-        assert!(selected.is_some());
-        assert_eq!(selected.unwrap().nf_instance_id, "nf-1");
+    /// The candidate of one UDM with `profile` over the usual attributes.
+    fn udm(profile: serde_json::Value) -> NfInstanceCandidate {
+        let mut all = serde_json::json!({
+            "nfInstanceId": "udm-1", "nfType": "UDM", "nfStatus": "REGISTERED"
+        });
+        all.as_object_mut()
+            .expect("object")
+            .extend(profile.as_object().expect("object").clone());
+        search_result(serde_json::json!([all])).remove(0)
     }
 
-    #[test]
-    fn test_select_nf_instance_by_priority() {
-        let candidates = vec![
-            NfInstanceCandidate {
-                nf_instance_id: "nf-low".to_string(),
-                nf_type: NfType::Smf,
-                host: "smf1.local".to_string(),
-                port: 7777,
-                priority: 20,
-                capacity: 100,
-                load: 10,
-                healthy: true,
-                scheme: UriScheme::Http,
-                prefix: String::new(),
-                services: Vec::new(),
-                nf_set_id: None,
-                nf_group_id: None,
-            },
-            NfInstanceCandidate {
-                nf_instance_id: "nf-high".to_string(),
-                nf_type: NfType::Smf,
-                host: "smf2.local".to_string(),
-                port: 7777,
-                priority: 10,
-                capacity: 100,
-                load: 90,
-                healthy: true,
-                scheme: UriScheme::Http,
-                prefix: String::new(),
-                services: Vec::new(),
-                nf_set_id: None,
-                nf_group_id: None,
-            },
-        ];
-        let selected = select_nf_instance(&candidates);
-        assert_eq!(selected.unwrap().nf_instance_id, "nf-high");
+    /// The addresses of the services of a UDM with this profile, as apiRoots.
+    fn addresses(profile: serde_json::Value) -> Vec<String> {
+        udm(profile)
+            .services
+            .iter()
+            .map(|s| format!("{}://{}:{}{}", s.scheme, s.host, s.port, s.prefix))
+            .collect()
     }
 
+    /// Without TLS the address of the service comes first, then its FQDN, and only
+    /// then what the NF has (TS 29.510 Table 6.2.6.2.4-1, `ipEndPoints`, NOTE 1).
     #[test]
-    fn test_select_nf_instance_by_capacity() {
-        let candidates = vec![
-            NfInstanceCandidate {
-                nf_instance_id: "nf-loaded".to_string(),
-                nf_type: NfType::Udm,
-                host: "udm1.local".to_string(),
-                port: 7777,
-                priority: 10,
-                capacity: 100,
-                load: 90,
-                healthy: true,
-                scheme: UriScheme::Http,
-                prefix: String::new(),
-                services: Vec::new(),
-                nf_set_id: None,
-                nf_group_id: None,
-            },
-            NfInstanceCandidate {
-                nf_instance_id: "nf-idle".to_string(),
-                nf_type: NfType::Udm,
-                host: "udm2.local".to_string(),
-                port: 7777,
-                priority: 10,
-                capacity: 100,
-                load: 10,
-                healthy: true,
-                scheme: UriScheme::Http,
-                prefix: String::new(),
-                services: Vec::new(),
-                nf_set_id: None,
-                nf_group_id: None,
-            },
-        ];
-        let selected = select_nf_instance(&candidates);
-        assert_eq!(selected.unwrap().nf_instance_id, "nf-idle");
+    fn a_service_without_tls_is_reached_at_its_own_address() {
+        let nf = serde_json::json!({"ipv4Addresses": ["10.0.0.1"], "fqdn": "udm.example.org"});
+        let with = |service: serde_json::Value, nf: &serde_json::Value| {
+            let mut profile = nf.clone();
+            profile["nfServices"] = serde_json::json!([service]);
+            addresses(profile)
+        };
+        for (service, expected) in [
+            (
+                serde_json::json!({"serviceName": "nudm-sdm", "fqdn": "sdm.example.org",
+                    "ipEndPoints": [{"ipv4Address": "10.0.0.9", "port": 8080}]}),
+                "http://10.0.0.9:8080",
+            ),
+            (
+                serde_json::json!({"serviceName": "nudm-sdm",
+                    "ipEndPoints": [{"ipv6Address": "2001:db8::9", "port": 8080}]}),
+                "http://[2001:db8::9]:8080",
+            ),
+            (
+                serde_json::json!({"serviceName": "nudm-sdm", "fqdn": "sdm.example.org",
+                    "ipEndPoints": [{"port": 8080}]}),
+                "http://sdm.example.org:8080",
+            ),
+            (
+                serde_json::json!({"serviceName": "nudm-sdm", "ipEndPoints": [{"port": 8080}]}),
+                "http://10.0.0.1:8080",
+            ),
+            // No port: the default one of the scheme (NOTE 2).
+            (
+                serde_json::json!({"serviceName": "nudm-sdm"}),
+                "http://10.0.0.1:80",
+            ),
+        ] {
+            assert_eq!(with(service.clone(), &nf), [expected], "{service}");
+        }
+        for (nf, expected) in [
+            (
+                serde_json::json!({"fqdn": "udm.example.org", "ipv6Addresses": ["2001:db8::1"]}),
+                "http://udm.example.org:80",
+            ),
+            (
+                serde_json::json!({"ipv6Addresses": ["2001:db8::1"]}),
+                "http://[2001:db8::1]:80",
+            ),
+        ] {
+            let service = serde_json::json!({"serviceName": "nudm-sdm"});
+            assert_eq!(with(service, &nf), [expected], "{nf}");
+        }
     }
 
+    /// With TLS the name comes first, as the certificate has it: that of the
+    /// service, then that of the NF.
     #[test]
-    fn test_select_nf_instance_skips_unhealthy() {
-        let candidates = vec![
-            NfInstanceCandidate {
-                nf_instance_id: "nf-unhealthy".to_string(),
-                nf_type: NfType::Smf,
-                host: "smf1.local".to_string(),
-                port: 7777,
-                priority: 1,
-                capacity: 100,
-                load: 0,
-                healthy: false,
-                scheme: UriScheme::Http,
-                prefix: String::new(),
-                services: Vec::new(),
-                nf_set_id: None,
-                nf_group_id: None,
-            },
-            NfInstanceCandidate {
-                nf_instance_id: "nf-healthy".to_string(),
-                nf_type: NfType::Smf,
-                host: "smf2.local".to_string(),
-                port: 7777,
-                priority: 10,
-                capacity: 100,
-                load: 50,
-                healthy: true,
-                scheme: UriScheme::Http,
-                prefix: String::new(),
-                services: Vec::new(),
-                nf_set_id: None,
-                nf_group_id: None,
-            },
-        ];
-        let selected = select_nf_instance(&candidates);
-        assert_eq!(selected.unwrap().nf_instance_id, "nf-healthy");
+    fn a_service_with_tls_is_reached_by_its_name() {
+        let end_points = serde_json::json!([{"ipv4Address": "10.0.0.9", "port": 8443}]);
+        for (nf_fqdn, service_fqdn, expected) in [
+            (
+                Some("udm.example.org"),
+                Some("sdm.example.org"),
+                "https://sdm.example.org:8443",
+            ),
+            (
+                Some("udm.example.org"),
+                None,
+                "https://udm.example.org:8443",
+            ),
+            (None, None, "https://10.0.0.9:8443"),
+        ] {
+            let mut service = serde_json::json!({
+                "serviceName": "nudm-sdm", "scheme": "https", "ipEndPoints": end_points
+            });
+            let mut nf = serde_json::json!({"ipv4Addresses": ["10.0.0.1"]});
+            if let Some(name) = service_fqdn {
+                service["fqdn"] = name.into();
+            }
+            if let Some(name) = nf_fqdn {
+                nf["fqdn"] = name.into();
+            }
+            nf["nfServices"] = serde_json::json!([service]);
+            assert_eq!(addresses(nf), [expected]);
+        }
+        let only_ip = serde_json::json!({
+            "ipv4Addresses": ["10.0.0.1"],
+            "nfServices": [{"serviceName": "nudm-sdm", "scheme": "https"}]
+        });
+        assert_eq!(addresses(only_ip), ["https://10.0.0.1:443"]);
     }
 
+    /// The endpoint marked TCP is used, not an SCTP one before it.
     #[test]
-    fn test_round_robin_selection() {
-        let candidates = vec![
-            NfInstanceCandidate {
-                nf_instance_id: "nf-a".to_string(),
-                nf_type: NfType::Smf,
-                host: "smf1.local".to_string(),
-                port: 7777,
-                priority: 10,
-                capacity: 100,
-                load: 50,
-                healthy: true,
-                scheme: UriScheme::Http,
-                prefix: String::new(),
-                services: Vec::new(),
-                nf_set_id: None,
-                nf_group_id: None,
-            },
-            NfInstanceCandidate {
-                nf_instance_id: "nf-b".to_string(),
-                nf_type: NfType::Smf,
-                host: "smf2.local".to_string(),
-                port: 7777,
-                priority: 10,
-                capacity: 100,
-                load: 50,
-                healthy: true,
-                scheme: UriScheme::Http,
-                prefix: String::new(),
-                services: Vec::new(),
-                nf_set_id: None,
-                nf_group_id: None,
-            },
-        ];
-        // Call twice to see round-robin switching
-        let first = select_nf_instance_round_robin(&candidates)
-            .unwrap()
-            .nf_instance_id
-            .clone();
-        let second = select_nf_instance_round_robin(&candidates)
-            .unwrap()
-            .nf_instance_id
-            .clone();
-        // They should be different (round-robin)
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn test_discovery_cache() {
-        let cache = DiscoveryCache::new();
-
-        assert!(cache.get("SMF", "nsmf-pdusession", "").is_none());
-
-        let candidates = vec![NfInstanceCandidate {
-            nf_instance_id: "smf-1".to_string(),
-            nf_type: NfType::Smf,
-            host: "smf.local".to_string(),
-            port: 7777,
-            priority: 10,
-            capacity: 100,
-            load: 0,
-            healthy: true,
-            scheme: UriScheme::Http,
-            prefix: String::new(),
-            services: Vec::new(),
-            nf_set_id: None,
-            nf_group_id: None,
-        }];
-
-        cache.put(
-            "SMF",
-            "nsmf-pdusession",
-            "",
-            candidates.clone(),
-            std::time::Duration::from_secs(3600),
+    fn the_tcp_end_point_is_preferred() {
+        assert_eq!(
+            addresses(serde_json::json!({
+                "ipv4Addresses": ["10.0.0.3"],
+                "nfServices": [{"serviceName": "nudm-sdm", "ipEndPoints": [
+                    {"transport": "SCTP", "ipv4Address": "10.0.0.4", "port": 9999},
+                    {"transport": "TCP", "ipv4Address": "10.0.0.5", "port": 8888}
+                ]}]
+            })),
+            ["http://10.0.0.5:8888"]
         );
-
-        let cached = cache.get("SMF", "nsmf-pdusession", "");
-        assert!(cached.is_some());
-        assert_eq!(cached.unwrap().len(), 1);
-
-        assert!(cache.get("AMF", "nsmf-pdusession", "").is_none());
-        assert!(cache.get("SMF", "other", "").is_none());
-        // A different discriminator (e.g. a different S-NSSAI) must miss even
-        // for the same NF type + service (TS 29.500 §6.10.3.2).
-        assert!(cache
-            .get("SMF", "nsmf-pdusession", "sst=1,sd=000001")
-            .is_none());
     }
 
+    /// Nothing to connect to is no candidate: the SCP does not dial a guess.
     #[test]
-    fn test_parse_search_result() {
-        let json = serde_json::json!({
-            "validityPeriod": 3600,
-            "nfInstances": [
+    fn a_service_without_an_address_is_left_out() {
+        let candidate = udm(serde_json::json!({
+            "nfServices": [
+                {"serviceName": "nudm-uecm", "ipEndPoints": [{"port": 1}]},
+                {"serviceName": "nudm-sdm", "ipEndPoints": [{"ipv4Address": "10.0.0.9", "port": 2}]}
+            ]
+        }));
+        assert_eq!(candidate.services.len(), 1);
+        assert_eq!(
+            rank_nf_service_endpoints(&[candidate], Some("nudm-uecm"), None).unwrap_err(),
+            EndpointSelectionError::ServiceNotOffered
+        );
+        assert!(udm(serde_json::json!({})).services.is_empty());
+    }
+
+    /// A service that is SUSPENDED or UNDISCOVERABLE takes no new requests, also
+    /// when its NF is REGISTERED.
+    #[test]
+    fn a_service_that_is_not_registered_is_left_out() {
+        let service = |status: &str, port: u16| {
+            serde_json::json!({
+                "serviceName": "nudm-uecm", "nfServiceStatus": status,
+                "ipEndPoints": [{"port": port}]
+            })
+        };
+        let of = |services: serde_json::Value| {
+            addresses(serde_json::json!({
+                "ipv4Addresses": ["10.0.0.1"], "nfServices": services
+            }))
+        };
+        assert_eq!(
+            of(serde_json::json!([
+                service("SUSPENDED", 1),
+                service("UNDISCOVERABLE", 2),
+                service("REGISTERED", 3)
+            ])),
+            ["http://10.0.0.1:3"]
+        );
+        // All of them out is not the same as a profile without a service list.
+        assert!(of(serde_json::json!([service("SUSPENDED", 1)])).is_empty());
+        assert_eq!(of(serde_json::json!([])), ["http://10.0.0.1:80"]);
+    }
+
+    /// Two services of one NF, each with its own port, prefix, scheme and address.
+    /// Both have version v1, so that only the name tells them apart.
+    fn two_services() -> serde_json::Value {
+        serde_json::json!({
+            "nfInstanceId": "udm-multi",
+            "nfType": "UDM",
+            "nfStatus": "REGISTERED",
+            "ipv4Addresses": ["10.0.0.9"],
+            "nfServices": [
                 {
-                    "nfInstanceId": "smf-001",
-                    "nfType": "SMF",
-                    "nfStatus": "REGISTERED",
-                    "ipv4Addresses": ["10.0.0.1"],
-                    "priority": 10,
-                    "capacity": 100,
-                    "load": 30,
+                    "serviceInstanceId": "s0",
+                    "serviceName": "nudm-uecm",
+                    "apiPrefix": "/uecm",
+                    "versions": [{"apiVersionInUri": "v1"}],
+                    "ipEndPoints": [{"transport": "TCP", "port": 8080}]
                 },
                 {
-                    "nfInstanceId": "smf-002",
-                    "nfType": "SMF",
-                    "nfStatus": "SUSPENDED",
-                    "fqdn": "smf2.local",
-                }
-            ]
-        });
-        let body = serde_json::to_vec(&json).unwrap();
-        let candidates = parse_search_result(&body);
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].nf_instance_id, "smf-001");
-        assert_eq!(candidates[0].host, "10.0.0.1");
-        assert!(candidates[0].healthy);
-        // No scheme in the profile → defaults to Http (backward-compat).
-        assert_eq!(candidates[0].scheme, UriScheme::Http);
-        assert_eq!(candidates[0].prefix, "");
-        assert_eq!(candidates[1].nf_instance_id, "smf-002");
-        assert!(!candidates[1].healthy);
-    }
-
-    /// scpd-01 acceptance: an `https` profile with an IPv6 address and
-    /// apiPrefix yields `ApiRoot` `https://[v6]:port/prefix`.
-    #[test]
-    fn test_parse_search_result_https_ipv6_apiprefix() {
-        let json = serde_json::json!({
-            "validityPeriod": 3600,
-            "nfInstances": [{
-                "nfInstanceId": "udm-tls-1",
-                "nfType": "UDM",
-                "nfStatus": "REGISTERED",
-                "ipv6Addresses": ["2001:db8::1"],
-                "priority": 1,
-                "capacity": 100,
-                "load": 0,
-                "nfServices": [{
-                    "serviceInstanceId": "nudm-sdm-1",
+                    "serviceInstanceId": "s1",
                     "serviceName": "nudm-sdm",
                     "scheme": "https",
-                    "apiPrefix": "/nudm",
+                    "apiPrefix": "/sdm",
+                    "versions": [{"apiVersionInUri": "v1"}],
                     "ipEndPoints": [{"transport": "TCP", "port": 8443}]
-                }]
-            }]
-        });
-        let body = serde_json::to_vec(&json).unwrap();
-        let candidates = parse_search_result(&body);
-        assert_eq!(candidates.len(), 1);
-        let c = &candidates[0];
-        // IPv6 literal must be bracketed for use in an authority component.
-        assert_eq!(c.host, "[2001:db8::1]");
-        assert_eq!(c.port, 8443);
-        assert_eq!(c.scheme, UriScheme::Https);
-        assert_eq!(c.prefix, "/nudm");
+                }
+            ]
+        })
     }
 
-    /// scpd-01 acceptance: a plain http/ipv4 profile yields the current
-    /// default scheme and empty prefix (backward-compat).
+    /// The requested service's endpoint is used, for both services, from the array
+    /// and from the map `nfServiceList` (#2707).
     #[test]
-    fn test_parse_search_result_http_ipv4_default() {
-        let json = serde_json::json!({
-            "validityPeriod": 3600,
-            "nfInstances": [{
-                "nfInstanceId": "udm-plain-1",
-                "nfType": "UDM",
-                "nfStatus": "REGISTERED",
-                "ipv4Addresses": ["10.0.0.2"],
-                "priority": 1,
-                "capacity": 100,
-                "load": 0,
-                "nfServices": [{
-                    "serviceInstanceId": "nudm-uecm-1",
-                    "serviceName": "nudm-uecm",
-                    "ipEndPoints": [{"port": 7777}]
-                }]
-            }]
-        });
-        let body = serde_json::to_vec(&json).unwrap();
-        let candidates = parse_search_result(&body);
-        assert_eq!(candidates.len(), 1);
-        let c = &candidates[0];
-        assert_eq!(c.host, "10.0.0.2");
-        assert_eq!(c.port, 7777);
-        assert_eq!(c.scheme, UriScheme::Http);
-        assert_eq!(c.prefix, "");
-    }
-
-    /// scpd-01: when multiple ipEndPoints are present, the one with
-    /// `transport: TCP` is preferred over the first entry.
-    #[test]
-    fn test_parse_search_result_prefers_tcp_endpoint() {
-        let json = serde_json::json!({
-            "validityPeriod": 3600,
-            "nfInstances": [{
-                "nfInstanceId": "smf-multi-ep",
-                "nfType": "SMF",
-                "nfStatus": "REGISTERED",
-                "ipv4Addresses": ["10.0.0.3"],
-                "nfServices": [{
-                    "serviceName": "nsmf-pdusession",
-                    "ipEndPoints": [
-                        {"transport": "SCTP", "port": 9999},
-                        {"transport": "TCP",  "port": 8888}
-                    ]
-                }]
-            }]
-        });
-        let body = serde_json::to_vec(&json).unwrap();
-        let candidates = parse_search_result(&body);
-        assert_eq!(candidates.len(), 1);
-        // TCP endpoint (port 8888) wins over the first (SCTP, port 9999).
-        assert_eq!(candidates[0].port, 8888);
-    }
-
-    /// Build a one-instance candidate list for cache tests.
-    fn one_candidate(id: &str) -> Vec<NfInstanceCandidate> {
-        vec![NfInstanceCandidate {
-            nf_instance_id: id.to_string(),
-            nf_type: NfType::Smf,
-            host: "smf.local".to_string(),
-            port: 7777,
-            priority: 10,
-            capacity: 100,
-            load: 0,
-            healthy: true,
-            scheme: UriScheme::Http,
-            prefix: String::new(),
-            services: Vec::new(),
-            nf_set_id: None,
-            nf_group_id: None,
-        }]
-    }
-
-    /// scpd-#102: the discovery cache enforces its max-entry bound, evicting the
-    /// oldest entry when a new one is inserted at capacity.
-    #[test]
-    fn test_discovery_cache_bound_evicts_oldest() {
-        let cache = DiscoveryCache::with_max_entries(2);
-        let ttl = std::time::Duration::from_secs(3600);
-        cache.put("SMF", "svc", "d1", one_candidate("a"), ttl);
-        cache.put("SMF", "svc", "d2", one_candidate("b"), ttl);
-        assert_eq!(cache.len(), 2);
-        // Third insert at capacity evicts the oldest (d1).
-        cache.put("SMF", "svc", "d3", one_candidate("c"), ttl);
-        assert_eq!(cache.len(), 2, "the bound is a hard ceiling");
-        assert!(cache.get("SMF", "svc", "d1").is_none(), "oldest evicted");
-        assert!(cache.get("SMF", "svc", "d3").is_some(), "newest present");
-    }
-
-    /// scpd-#102: purge_expired removes entries past their per-entry TTL, so a
-    /// sweep from the main loop shrinks the map.
-    #[test]
-    fn test_discovery_cache_purge_expired_shrinks() {
-        let cache = DiscoveryCache::with_max_entries(8);
-        // ttl of zero => immediately expired (elapsed >= 0), deterministic.
-        cache.put(
-            "SMF",
-            "svc",
-            "d1",
-            one_candidate("a"),
-            std::time::Duration::ZERO,
-        );
-        assert_eq!(cache.len(), 1, "entry occupies a slot until purged");
-        assert!(
-            cache.get("SMF", "svc", "d1").is_none(),
-            "expired: get misses"
-        );
-        cache.purge_expired();
-        assert!(cache.is_empty(), "purge_expired reclaims the expired entry");
-    }
-
-    /// scpd-01: fqdn is chosen when ipv4Addresses is absent.
-    #[test]
-    fn test_parse_search_result_fqdn_fallback() {
-        let json = serde_json::json!({
-            "validityPeriod": 3600,
-            "nfInstances": [{
-                "nfInstanceId": "ausf-fqdn",
-                "nfType": "AUSF",
-                "nfStatus": "REGISTERED",
-                "fqdn": "ausf.5gc.example.org",
-                "nfServices": [{
-                    "serviceName": "nausf-auth",
-                    "ipEndPoints": [{"port": 8443}]
-                }]
-            }]
-        });
-        let body = serde_json::to_vec(&json).unwrap();
-        let candidates = parse_search_result(&body);
-        assert_eq!(candidates[0].host, "ausf.5gc.example.org");
-    }
-
-    // ------------------------------------------------------------------
-    // scpd-#207: endpoint selection matches serviceName AND API version
-    // (TS 29.510 §6.2.6.2)
-    // ------------------------------------------------------------------
-
-    /// A UDM registering two services on different ports / prefixes / schemes —
-    /// the ordinary shape TS 29.510 §6.2.6.2 exists for.
-    ///
-    /// Both services declare the SAME `v1`, deliberately: with different versions
-    /// the version filter alone would resolve the endpoint and
-    /// `test_select_endpoint_uses_the_requested_services_endpoint` would pass with
-    /// service-name matching disabled. It was written that way first and the
-    /// revert caught it. The name is now the only discriminator.
-    fn multi_service_udm() -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
-            "validityPeriod": 3600,
-            "nfInstances": [{
-                "nfInstanceId": "udm-multi",
-                "nfType": "UDM",
-                "nfStatus": "REGISTERED",
-                "ipv4Addresses": ["10.0.0.9"],
-                "priority": 1,
-                "capacity": 100,
-                "load": 0,
-                "nfServices": [
-                    {
-                        "serviceName": "nudm-uecm",
-                        "apiPrefix": "/uecm",
-                        "versions": [{"apiVersionInUri": "v1"}],
-                        "ipEndPoints": [{"transport": "TCP", "port": 8080}]
-                    },
-                    {
-                        "serviceName": "nudm-sdm",
-                        "scheme": "https",
-                        "apiPrefix": "/sdm",
-                        "versions": [{"apiVersionInUri": "v1"}],
-                        "ipEndPoints": [{"transport": "TCP", "port": 8443}]
-                    }
-                ]
-            }]
-        }))
-        .unwrap()
-    }
-
-    /// scpd-#207: `parse_search_result` retains EVERY service with its own
-    /// endpoint, not just `nfServices[0]`.
-    #[test]
-    fn test_parse_search_result_retains_every_service_endpoint() {
-        let candidates = parse_search_result(&multi_service_udm());
-        assert_eq!(candidates.len(), 1);
-        let services = &candidates[0].services;
-        assert_eq!(services.len(), 2, "both services retained");
-        assert_eq!(services[0].service_name, "nudm-uecm");
-        assert_eq!(services[0].port, 8080);
-        assert_eq!(services[0].prefix, "/uecm");
-        assert_eq!(services[0].scheme, UriScheme::Http);
-        assert_eq!(services[0].versions, vec!["v1".to_string()]);
-        assert_eq!(services[1].service_name, "nudm-sdm");
-        assert_eq!(services[1].port, 8443);
-        assert_eq!(services[1].prefix, "/sdm");
-        assert_eq!(services[1].scheme, UriScheme::Https);
-        assert_eq!(services[1].versions, vec!["v1".to_string()]);
-        // The profile-level fallback fields still mirror nfServices[0].
-        assert_eq!(candidates[0].port, 8080);
-        assert_eq!(candidates[0].prefix, "/uecm");
-    }
-
-    /// #2707: the NRF answers with the map `nfServiceList` alone when the consumer's
-    /// requester-features have "Service-Map". Each service keeps its own endpoint.
-    #[test]
-    fn a_service_map_gives_the_same_endpoints_as_the_array() {
-        let array = multi_service_udm();
-        let mut map: serde_json::Value = serde_json::from_slice(&array).expect("JSON");
-        let profile = &mut map["nfInstances"][0];
-        let mut services = profile["nfServices"].as_array().expect("array").clone();
-        for (i, service) in services.iter_mut().enumerate() {
-            service["serviceInstanceId"] = serde_json::json!(format!("s{i}"));
+    fn the_endpoint_of_the_requested_service_is_used() {
+        let array = two_services();
+        let mut map = array.clone();
+        let services = map["nfServices"].as_array().expect("array").clone();
+        nextgcore_sbi::service_list::set_services(&mut map, services, true);
+        assert!(map.get("nfServices").is_none());
+        for profile in [array, map] {
+            let candidates = search_result(serde_json::json!([profile]));
+            for (name, root) in [
+                ("nudm-uecm", (UriScheme::Http, 8080, "/uecm")),
+                ("nudm-sdm", (UriScheme::Https, 8443, "/sdm")),
+            ] {
+                let ranked = rank_nf_service_endpoints(&candidates, Some(name), Some("v1"))
+                    .expect("offered");
+                assert_eq!(ranked.len(), 1, "{name}");
+                let service = ranked[0].service;
+                assert_eq!(
+                    (service.scheme, service.port, service.prefix.as_str()),
+                    root,
+                    "{name}"
+                );
+            }
         }
-        nextgcore_sbi::service_list::set_services(profile, services, true);
-        assert!(profile.get("nfServices").is_none());
-        let candidates = parse_search_result(map.to_string().as_bytes());
-        for (name, scheme, port, prefix) in [
-            ("nudm-uecm", UriScheme::Http, 8080, "/uecm"),
-            ("nudm-sdm", UriScheme::Https, 8443, "/sdm"),
+    }
+
+    /// "Not offered", "offered in another version" and "nothing found" are three
+    /// answers to the consumer.
+    #[test]
+    fn a_version_mismatch_is_not_a_missing_service() {
+        let candidates = search_result(serde_json::json!([two_services()]));
+        for (found, name, version, error) in [
+            (
+                &candidates[..],
+                "nudm-uecm",
+                "v2",
+                EndpointSelectionError::UnsupportedApiVersion,
+            ),
+            (
+                &candidates[..],
+                "nudm-ueau",
+                "v1",
+                EndpointSelectionError::ServiceNotOffered,
+            ),
+            (&[], "nudm-uecm", "v1", EndpointSelectionError::NoCandidate),
         ] {
-            let chosen =
-                select_nf_service_endpoint(&candidates, Some(name), Some("v1")).expect("selected");
             assert_eq!(
-                (chosen.scheme, chosen.port, chosen.prefix.as_str()),
-                (scheme, port, prefix),
-                "{name}"
+                rank_nf_service_endpoints(found, Some(name), Some(version)).unwrap_err(),
+                error
             );
         }
     }
 
-    /// scpd-#207 acceptance: with a two-service producer on differing ports and
-    /// prefixes, the REQUESTED service's endpoint is used — for both services, so
-    /// the test cannot pass by always returning the first (or the last) entry.
+    /// A service without `versions` serves any version, and a profile without a
+    /// service list any service.
     #[test]
-    fn test_select_endpoint_uses_the_requested_services_endpoint() {
-        let candidates = parse_search_result(&multi_service_udm());
-
-        let uecm = select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some("v1"))
-            .expect("uecm selected");
-        assert_eq!(uecm.candidate.nf_instance_id, "udm-multi");
-        assert_eq!(uecm.port, 8080);
-        assert_eq!(uecm.prefix, "/uecm");
-        assert_eq!(uecm.scheme, UriScheme::Http);
-
-        let sdm = select_nf_service_endpoint(&candidates, Some("nudm-sdm"), Some("v1"))
-            .expect("sdm selected");
-        assert_eq!(sdm.port, 8443, "the second service's port, not the first's");
-        assert_eq!(sdm.prefix, "/sdm");
-        assert_eq!(sdm.scheme, UriScheme::Https);
-    }
-
-    /// scpd-#207 acceptance: an API version the producer does not declare for the
-    /// requested service is `UnsupportedApiVersion` — distinct from
-    /// `ServiceNotOffered`, because the two owe the consumer different answers.
-    #[test]
-    fn test_select_endpoint_distinguishes_version_from_service_mismatch() {
-        let candidates = parse_search_result(&multi_service_udm());
-
-        // nudm-uecm exists, but only at v1.
-        assert_eq!(
-            select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some("v2")).unwrap_err(),
-            EndpointSelectionError::UnsupportedApiVersion
-        );
-        // nudm-ueau is not registered at all.
-        assert_eq!(
-            select_nf_service_endpoint(&candidates, Some("nudm-ueau"), Some("v1")).unwrap_err(),
-            EndpointSelectionError::ServiceNotOffered
-        );
-        // An empty SearchResult is neither.
-        assert_eq!(
-            select_nf_service_endpoint(&[], Some("nudm-uecm"), Some("v1")).unwrap_err(),
-            EndpointSelectionError::NoCandidate
-        );
-    }
-
-    /// scpd-#207: a profile that declares NO `versions` serves any version, and a
-    /// profile with no `nfServices` at all keeps its profile-level endpoint. Both
-    /// are the backward-compatibility cases: refusing them would turn a missing
-    /// optional field into an outage.
-    #[test]
-    fn test_select_endpoint_is_lenient_where_the_profile_is_silent() {
-        let versionless = serde_json::to_vec(&serde_json::json!({
-            "nfInstances": [{
-                "nfInstanceId": "udm-versionless",
-                "nfType": "UDM",
-                "nfStatus": "REGISTERED",
-                "ipv4Addresses": ["10.0.0.10"],
-                "nfServices": [{
-                    "serviceName": "nudm-uecm",
-                    "ipEndPoints": [{"port": 7777}]
-                }]
-            }]
-        }))
-        .unwrap();
-        let candidates = parse_search_result(&versionless);
-        for version in ["v1", "v2", "v9"] {
-            let selected =
-                select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some(version))
-                    .unwrap_or_else(|e| panic!("versionless profile must serve {version}: {e:?}"));
-            assert_eq!(selected.port, 7777);
+    fn a_silent_profile_matches() {
+        for profile in [
+            serde_json::json!({"ipv4Addresses": ["10.0.0.1"],
+                "nfServices": [{"serviceName": "nudm-uecm"}]}),
+            serde_json::json!({"ipv4Addresses": ["10.0.0.1"]}),
+        ] {
+            let candidates = [udm(profile)];
+            for version in ["v1", "v9"] {
+                assert_eq!(
+                    rank_nf_service_endpoints(&candidates, Some("nudm-uecm"), Some(version))
+                        .expect("matches")
+                        .len(),
+                    1
+                );
+            }
         }
-
-        let serviceless = serde_json::to_vec(&serde_json::json!({
-            "nfInstances": [{
-                "nfInstanceId": "udm-serviceless",
-                "nfType": "UDM",
-                "nfStatus": "REGISTERED",
-                "ipv4Addresses": ["10.0.0.11"]
-            }]
-        }))
-        .unwrap();
-        let candidates = parse_search_result(&serviceless);
-        let selected = select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some("v1"))
-            .expect("a profile with no service list is still routable");
-        assert_eq!(selected.port, 7777, "profile-level fallback port");
-        assert_eq!(selected.scheme, UriScheme::Http);
     }
 
-    /// scpd-#207: the priority / capacity ordering is applied WITHIN the matching
-    /// set. The best-priority instance here does not offer the requested service,
-    /// so the worse-priority one that does must win — a test that only ever had
-    /// matching candidates could not tell the filter from the ordering.
     #[test]
-    fn test_select_endpoint_orders_within_the_matching_set_only() {
-        let mixed = serde_json::to_vec(&serde_json::json!({
-            "nfInstances": [
-                {
-                    "nfInstanceId": "udm-sdm-only",
-                    "nfType": "UDM",
-                    "nfStatus": "REGISTERED",
-                    "ipv4Addresses": ["10.0.0.12"],
-                    "priority": 1,
-                    "nfServices": [{
-                        "serviceName": "nudm-sdm",
-                        "ipEndPoints": [{"port": 1111}]
-                    }]
-                },
-                {
-                    "nfInstanceId": "udm-uecm-only",
-                    "nfType": "UDM",
-                    "nfStatus": "REGISTERED",
-                    "ipv4Addresses": ["10.0.0.13"],
-                    "priority": 90,
-                    "nfServices": [{
-                        "serviceName": "nudm-uecm",
-                        "ipEndPoints": [{"port": 2222}]
-                    }]
-                }
-            ]
-        }))
-        .unwrap();
-        let candidates = parse_search_result(&mixed);
-        // Whole-list selection still prefers priority 1 (unchanged behaviour).
-        assert_eq!(
-            select_nf_instance(&candidates)
-                .expect("selected")
-                .nf_instance_id,
-            "udm-sdm-only"
-        );
-        // Service-matched selection must skip it: it does not serve nudm-uecm.
-        let selected = select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some("v1"))
-            .expect("the matching instance is selected despite worse priority");
-        assert_eq!(selected.candidate.nf_instance_id, "udm-uecm-only");
-        assert_eq!(selected.port, 2222);
+    fn a_malformed_search_result_has_no_candidates() {
+        for body in ["", "{", "[]", r#"{"nfInstances": 7}"#, "{}"] {
+            assert!(parse_search_result(body.as_bytes()).is_empty(), "{body}");
+        }
     }
 
     // ------------------------------------------------------------------
-    // scpd-#209: the ranked candidate list reselection walks
+    // The order of the candidates
     // ------------------------------------------------------------------
 
-    /// scpd-#209: the ranked list's **head is exactly** what the single-pick entry
-    /// point returns, and each tail entry is the same rule with the preceding ones
-    /// removed. That equality is the whole reason `rank_nf_service_endpoints`
-    /// re-runs `select_best` instead of sorting on a key.
-    ///
-    /// The fixture contains a deliberate **capacity tie** between `udm-a` and
-    /// `udm-b`: `select_best` resolves it with `max_by_key`, which yields the LAST
-    /// maximum, so the head is `udm-b`. A descending sort would have produced
-    /// `udm-a` and silently changed which producer every Model D request goes to.
-    #[test]
-    fn test_ranked_endpoints_head_matches_the_single_pick() {
-        let tied = serde_json::to_vec(&serde_json::json!({
-            "nfInstances": [
-                {
-                    "nfInstanceId": "udm-a",
-                    "nfType": "UDM", "nfStatus": "REGISTERED",
-                    "ipv4Addresses": ["10.0.0.20"],
-                    "priority": 10, "capacity": 100, "load": 50,
-                    "nfServices": [{"serviceName": "nudm-uecm",
-                                    "ipEndPoints": [{"port": 1001}]}]
-                },
-                {
-                    "nfInstanceId": "udm-b",
-                    "nfType": "UDM", "nfStatus": "REGISTERED",
-                    "ipv4Addresses": ["10.0.0.21"],
-                    "priority": 10, "capacity": 100, "load": 50,
-                    "nfServices": [{"serviceName": "nudm-uecm",
-                                    "ipEndPoints": [{"port": 1002}]}]
-                },
-                {
-                    "nfInstanceId": "udm-c",
-                    "nfType": "UDM", "nfStatus": "REGISTERED",
-                    "ipv4Addresses": ["10.0.0.22"],
-                    "priority": 20, "capacity": 100, "load": 0,
-                    "nfServices": [{"serviceName": "nudm-uecm",
-                                    "ipEndPoints": [{"port": 1003}]}]
-                }
-            ]
-        }))
-        .unwrap();
-        let candidates = parse_search_result(&tied);
+    /// A producer of `nudm-uecm` with these selection attributes.
+    fn producer(id: &str, status: &str, attributes: serde_json::Value) -> serde_json::Value {
+        let mut profile = serde_json::json!({
+            "nfInstanceId": id, "nfType": "UDM", "nfStatus": status,
+            "ipv4Addresses": ["10.0.0.1"],
+            "nfServices": [{"serviceName": "nudm-uecm"}]
+        });
+        profile
+            .as_object_mut()
+            .expect("object")
+            .extend(attributes.as_object().expect("object").clone());
+        profile
+    }
 
-        let single = select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some("v1"))
-            .expect("single pick");
-        let ranked =
-            rank_nf_service_endpoints(&candidates, Some("nudm-uecm"), Some("v1")).expect("ranked");
-
-        assert_eq!(
-            ranked.len(),
-            3,
-            "every matching candidate is available as an alternate"
-        );
-        assert_eq!(
-            ranked[0].candidate.nf_instance_id, single.candidate.nf_instance_id,
-            "the ranked head must BE the single pick, or reselection would start \
-             somewhere other than where selection did"
-        );
-        let order: Vec<&str> = ranked
+    /// The instance IDs in the order for `draw`.
+    fn order(candidates: &[NfInstanceCandidate], draw: impl FnMut(u32) -> u32) -> Vec<&str> {
+        let matching = match_endpoints(candidates, Some("nudm-uecm"), None).expect("matching");
+        rank(matching, draw)
             .iter()
             .map(|e| e.candidate.nf_instance_id.as_str())
-            .collect();
-        assert_eq!(order, vec!["udm-b", "udm-a", "udm-c"]);
-        // Each entry still carries its own matched endpoint.
-        assert_eq!(ranked[0].port, 1002);
-        assert_eq!(ranked[1].port, 1001);
-        assert_eq!(ranked[2].port, 1003);
+            .collect()
     }
 
-    /// scpd-#209: an unhealthy instance is **not** offered as an alternate while a
-    /// healthy one exists, mirroring `select_best`'s pool rule. A `SUSPENDED` NF
-    /// must not be selected (TS 29.510), so failing over onto one would trade a
-    /// reachability problem for a conformance one — the ranked list therefore
-    /// stops at the healthy set rather than appending the rest as a last resort.
-    #[test]
-    fn test_ranked_endpoints_exclude_unhealthy_while_a_healthy_one_exists() {
-        let mixed = serde_json::to_vec(&serde_json::json!({
-            "nfInstances": [
-                {
-                    "nfInstanceId": "udm-suspended",
-                    "nfType": "UDM", "nfStatus": "SUSPENDED",
-                    "ipv4Addresses": ["10.0.0.30"],
-                    "priority": 1,
-                    "nfServices": [{"serviceName": "nudm-uecm",
-                                    "ipEndPoints": [{"port": 2001}]}]
-                },
-                {
-                    "nfInstanceId": "udm-registered",
-                    "nfType": "UDM", "nfStatus": "REGISTERED",
-                    "ipv4Addresses": ["10.0.0.31"],
-                    "priority": 50,
-                    "nfServices": [{"serviceName": "nudm-uecm",
-                                    "ipEndPoints": [{"port": 2002}]}]
+    /// How often each producer comes first when every number is drawn once.
+    fn shares(candidates: &[NfInstanceCandidate], total: u32) -> HashMap<String, u32> {
+        let mut shares = HashMap::new();
+        for number in 0..total {
+            let mut first = Some(number);
+            let head = order(candidates, |n| match first.take() {
+                Some(number) => {
+                    assert_eq!(n, total, "the sum of the weights");
+                    number
                 }
-            ]
-        }))
-        .unwrap();
-        let candidates = parse_search_result(&mixed);
-        let ranked =
-            rank_nf_service_endpoints(&candidates, Some("nudm-uecm"), Some("v1")).expect("ranked");
-        assert_eq!(
-            ranked.len(),
-            1,
-            "the SUSPENDED instance is not an alternate"
+                None => 0,
+            })[0]
+                .to_string();
+            *shares.entry(head).or_insert(0) += 1;
+        }
+        shares
+    }
+
+    /// The lowest priority value first, whatever is drawn. The priority of the
+    /// service prevails over that of the NF.
+    #[test]
+    fn the_lowest_priority_comes_first() {
+        let mut of_service = producer(
+            "service-1",
+            "REGISTERED",
+            serde_json::json!({"priority": 9}),
         );
-        assert_eq!(ranked[0].candidate.nf_instance_id, "udm-registered");
+        of_service["nfServices"][0]["priority"] = 1.into();
+        let candidates = search_result(serde_json::json!([
+            producer(
+                "nf-5",
+                "REGISTERED",
+                serde_json::json!({"priority": 5, "capacity": 1000})
+            ),
+            of_service,
+            producer(
+                "nf-3",
+                "REGISTERED",
+                serde_json::json!({"priority": 3, "load": 99})
+            ),
+        ]));
+        for last in [false, true] {
+            assert_eq!(
+                order(&candidates, |n| if last { n - 1 } else { 0 }),
+                ["service-1", "nf-3", "nf-5"]
+            );
+        }
     }
 
-    /// scpd-#207: an unhealthy instance is still skipped inside the matching set,
-    /// so the version/name filter does not defeat the health filter.
+    /// Equal priorities share the requests by capacity, less the load.
     #[test]
-    fn test_select_endpoint_still_skips_unhealthy_within_the_match() {
-        let mixed = serde_json::to_vec(&serde_json::json!({
-            "nfInstances": [
-                {
-                    "nfInstanceId": "udm-down",
-                    "nfType": "UDM",
-                    "nfStatus": "SUSPENDED",
-                    "ipv4Addresses": ["10.0.0.14"],
-                    "priority": 1,
-                    "nfServices": [{
-                        "serviceName": "nudm-uecm",
-                        "ipEndPoints": [{"port": 3333}]
-                    }]
-                },
-                {
-                    "nfInstanceId": "udm-up",
-                    "nfType": "UDM",
-                    "nfStatus": "REGISTERED",
-                    "ipv4Addresses": ["10.0.0.15"],
-                    "priority": 50,
-                    "nfServices": [{
-                        "serviceName": "nudm-uecm",
-                        "ipEndPoints": [{"port": 4444}]
-                    }]
-                }
-            ]
-        }))
-        .unwrap();
-        let candidates = parse_search_result(&mixed);
-        let selected = select_nf_service_endpoint(&candidates, Some("nudm-uecm"), Some("v1"))
-            .expect("healthy");
-        assert_eq!(selected.candidate.nf_instance_id, "udm-up");
-        assert_eq!(selected.port, 4444);
+    fn equal_priorities_share_by_free_capacity() {
+        let candidates = search_result(serde_json::json!([
+            producer("one", "REGISTERED", serde_json::json!({"capacity": 10})),
+            producer("three", "REGISTERED", serde_json::json!({"capacity": 30})),
+            producer(
+                "busy",
+                "REGISTERED",
+                serde_json::json!({"capacity": 100, "load": 80})
+            ),
+            producer(
+                "full",
+                "REGISTERED",
+                serde_json::json!({"capacity": 100, "load": 100})
+            ),
+            producer("none", "REGISTERED", serde_json::json!({"capacity": 0})),
+        ]));
+        let shares = shares(&candidates, 61);
+        for (id, share) in [("one", 10), ("three", 30), ("busy", 20), ("full", 1)] {
+            assert_eq!(shares.get(id), Some(&share), "{id}");
+        }
+        assert_eq!(shares.get("none"), None);
+        // But it is an alternate, after all the others.
+        assert_eq!(order(&candidates, |_| 0).last(), Some(&"none"));
+    }
+
+    /// Producers without any capacity are still used when there are no others.
+    #[test]
+    fn producers_without_capacity_share_evenly() {
+        let zero = serde_json::json!({"capacity": 0});
+        let candidates = search_result(serde_json::json!([
+            producer("a", "REGISTERED", zero.clone()),
+            producer("b", "REGISTERED", zero),
+        ]));
+        let shares = shares(&candidates, 2);
+        assert_eq!((shares["a"], shares["b"]), (1, 1));
+    }
+
+    /// The public entry point draws: two equal producers both come first.
+    #[test]
+    fn equal_producers_both_get_requests() {
+        let candidates = search_result(serde_json::json!([
+            producer("a", "REGISTERED", serde_json::json!({})),
+            producer("b", "REGISTERED", serde_json::json!({})),
+        ]));
+        let mut heads = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let ranked =
+                rank_nf_service_endpoints(&candidates, Some("nudm-uecm"), None).expect("ranked");
+            assert_eq!(ranked.len(), 2);
+            heads.insert(ranked[0].candidate.nf_instance_id.clone());
+        }
+        assert_eq!(heads.len(), 2);
+    }
+
+    /// A SUSPENDED NF is neither chosen nor an alternate while a REGISTERED one
+    /// matches; without any it is tried.
+    #[test]
+    fn a_suspended_nf_is_no_alternate_to_a_registered_one() {
+        let suspended = producer("down", "SUSPENDED", serde_json::json!({"priority": 1}));
+        let up = producer("up", "REGISTERED", serde_json::json!({"priority": 50}));
+        let both = search_result(serde_json::json!([suspended, up]));
+        assert_eq!(order(&both, |_| 0), ["up"]);
+        let one = search_result(serde_json::json!([suspended]));
+        assert_eq!(order(&one, |_| 0), ["down"]);
+    }
+
+    /// An NF with a better priority that does not offer the service is no candidate.
+    #[test]
+    fn only_producers_of_the_service_are_ranked() {
+        let mut other = producer("other", "REGISTERED", serde_json::json!({"priority": 1}));
+        other["nfServices"][0]["serviceName"] = "nudm-sdm".into();
+        let candidates = search_result(serde_json::json!([
+            other,
+            producer("this", "REGISTERED", serde_json::json!({"priority": 90})),
+        ]));
+        assert_eq!(order(&candidates, |_| 0), ["this"]);
+    }
+
+    // ------------------------------------------------------------------
+    // The discovery cache
+    // ------------------------------------------------------------------
+
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    fn key(factors: &[(&str, &str)]) -> String {
+        discovery_cache_key(
+            &factors
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        )
+    }
+
+    /// A query that differs in one parameter, whichever, has another key.
+    #[test]
+    fn the_cache_key_covers_every_parameter() {
+        let query = [("target-nf-type", "UDM"), ("requester-nf-type", "AMF")];
+        let base = key(&query);
+        assert_eq!(base, key(&[query[1], query[0]]), "the order does not count");
+        for (name, value) in [
+            ("requester-nf-type", "SMF"),
+            ("requester-nf-instance-id", "amf-1"),
+            ("supi", "imsi-1"),
+            ("target-nf-set-id", "set1"),
+            ("a-parameter-of-a-later-release", ""),
+        ] {
+            assert_ne!(base, key(&[query[0], query[1], (name, value)]), "{name}");
+        }
+        // A value cannot pass for the next name.
+        assert_ne!(key(&[("a", "bc")]), key(&[("ab", "c")]));
+        assert!(!key(&[("supi", "imsi-001010000000001")]).contains("imsi"));
+    }
+
+    /// The bound is a hard one: the oldest entry makes room (scpd-#102).
+    #[test]
+    fn a_full_cache_evicts_the_oldest() {
+        let cache = DiscoveryCache::with_max_entries(2);
+        for key in ["1", "2", "3"] {
+            cache.put(key.to_string(), Vec::new(), HOUR);
+        }
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("1").is_none());
+        assert!(cache.get("2").is_some() && cache.get("3").is_some());
+    }
+
+    /// An entry past its validity is not served, and the purge frees its place.
+    #[test]
+    fn an_expired_entry_is_not_served() {
+        let cache = DiscoveryCache::with_max_entries(8);
+        cache.put("1".to_string(), Vec::new(), std::time::Duration::ZERO);
+        assert!(cache.get("1").is_none());
+        assert_eq!(cache.len(), 1);
+        cache.purge_expired();
+        assert_eq!(cache.len(), 0);
     }
 }
