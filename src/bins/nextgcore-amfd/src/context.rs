@@ -482,6 +482,9 @@ pub struct AmfContext {
     pub num_of_plmn_support: usize,
     /// PLMN support list
     pub plmn_support: Vec<PlmnSupport>,
+    /// `amf.allow_all_subscribed_nssai` (#2794): local policy adds every Subscribed S-NSSAI
+    /// served here to the Allowed NSSAI (TS 23.501 §5.15.5.2.1).
+    pub allow_all_subscribed_nssai: bool,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
     /// §5.16.4.1: it "contains the S-NSSAI and Emergency DNN"), `amf.emergency.s_nssai`.
     /// `None`: the [default S-NSSAI](Self::default_s_nssai).
@@ -1606,6 +1609,7 @@ impl AmfContext {
             served_tai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SUPPORTED_TA),
             num_of_plmn_support: 0,
             plmn_support: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_PLMN),
+            allow_all_subscribed_nssai: false,
             emergency_s_nssai: None,
             default_reject_cause: 0,
             num_of_access_control: 0,
@@ -5140,8 +5144,11 @@ pub struct AmfUe {
     pub requested_nssai: Vec<SNssai>,
     /// Allowed NSSAI
     pub allowed_nssai: Vec<SNssai>,
-    /// Rejected NSSAI
+    /// Rejected NSSAI: not available in the current registration area
     pub rejected_nssai: Vec<SNssai>,
+    /// Rejected NSSAI: not available in the current PLMN. Like [`Self::rejected_nssai`] it
+    /// belongs to one registration procedure; it is not stored.
+    pub rejected_nssai_in_plmn: Vec<SNssai>,
     /// Policy association
     pub policy_association: PolicyAssociation,
     /// UE Policy Association (Npcf_UEPolicyControl, TS 29.525 §4.2.2 —
@@ -5385,6 +5392,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("requested_nssai", &self.requested_nssai);
         d.field("allowed_nssai", &self.allowed_nssai);
         d.field("rejected_nssai", &self.rejected_nssai);
+        d.field("rejected_nssai_in_plmn", &self.rejected_nssai_in_plmn);
         d.field("policy_association", &self.policy_association);
         d.field("ue_policy_association", &self.ue_policy_association);
         d.field("gmm_capability", &self.gmm_capability);
@@ -5955,6 +5963,7 @@ impl AmfUe {
             requested_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             allowed_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
+            rejected_nssai_in_plmn: Vec::new(),
             policy_association: PolicyAssociation::default(),
             ue_policy_association: PolicyAssociation::default(),
             gmm_capability: GmmCapability::default(),
