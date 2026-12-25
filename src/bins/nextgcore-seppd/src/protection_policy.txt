@@ -1,6 +1,7 @@
 # The IEs of the services that cross between two networks, for the protection
 # policy (TS 29.573 Tables 6.1.5.2.7-1 and 6.1.5.2.8-1). From the OpenAPI files of
-# Release 19: TS 29.502, 29.503, 29.509, 29.510, 29.518, 29.525, 29.531, 29.571.
+# Release 19: TS 29.502, 29.503, 29.509, 29.510, 29.518, 29.520, 29.525, 29.531,
+# 29.571, 29.572.
 #
 # A line without a space in front is an operation: its method, and its URI or its
 # callback type (TS 29.500 Annex B). The lines below it are its IEs: `req`, `rsp`
@@ -19,9 +20,16 @@
 # Not in the list, because they stay in one network: the creation of SM contexts and
 # their MO data in nsmf-pdusession, the registrations of the IP-SM-GW and the NWDAF in
 # nudm-uecm, SCP domain routing in nnrf-disc, registration and shared data of NFs in
-# nnrf-nfm, the key retrieval of the NRF, and in namf-comm the non-UE N2 messages and
-# the AMF status subscriptions. The bodies of nnrf-disc and nnrf-nfm describe NFs and
-# have no entries.
+# nnrf-nfm, the key retrieval of the NRF, in namf-comm the non-UE N2 messages and the
+# AMF status subscriptions, in namf-evts the subscriptions of an AMF set, and in
+# nudm-pp all but the update by an AMF (TS 23.273 6.1.2, 6.12). The bodies of nnrf-disc
+# and nnrf-nfm describe NFs and have no entries.
+#
+# Not in the list, because their OpenAPI files were not at hand: Ngmlc_Location (TS
+# 29.515: a GMLC sends locations to the GMLC of another network), Nnssaaf_NSSAA (TS
+# 29.526: EAP messages), Npkmf (TS 33.503: keys of ProSe), N5g-ddnmf_Discovery (TS
+# 29.555), Nsmsf_SMService and Nchf_ConvergedCharging. Nnsacf_NSAC, Nnef_UEId and
+# Namf_MT cross with identities of UEs, but without a location or a key.
 
 @UserLocation
   LOCATION /eutraLocation/tai/plmnId/mcc /eutraLocation/tai/plmnId/mnc /eutraLocation/tai/tac
@@ -63,6 +71,73 @@
   LOCATION /geraLocation/lai/lac /geraLocation/rai/plmnId/mcc /geraLocation/rai/plmnId/mnc
   LOCATION /geraLocation/rai/lac /geraLocation/rai/rac /geraLocation/vlrNumber /geraLocation/mscNumber
   LOCATION /geraLocation/geographicalInformation /geraLocation/geodeticInformation
+@GeographicArea
+  LOCATION /shape /point/lon /point/lat /uncertainty /uncertaintyEllipse/semiMajor
+  LOCATION /uncertaintyEllipse/semiMinor /uncertaintyEllipse/orientationMajor /confidence /pointList /altitude
+  LOCATION /uncertaintyAltitude /vConfidence /innerRadius /uncertaintyRadius /offsetAngle /includedAngle
+@LocationEstimate
+  LOCATION /locationEstimate/shape /locationEstimate/point/lon /locationEstimate/point/lat
+  LOCATION /locationEstimate/uncertainty /locationEstimate/uncertaintyEllipse/semiMajor
+  LOCATION /locationEstimate/uncertaintyEllipse/semiMinor
+  LOCATION /locationEstimate/uncertaintyEllipse/orientationMajor /locationEstimate/confidence
+  LOCATION /locationEstimate/pointList /locationEstimate/altitude /locationEstimate/uncertaintyAltitude
+  LOCATION /locationEstimate/vConfidence /locationEstimate/innerRadius /locationEstimate/uncertaintyRadius
+  LOCATION /locationEstimate/offsetAngle /locationEstimate/includedAngle /civicAddress/country
+  LOCATION /civicAddress/A1 /civicAddress/A2 /civicAddress/A3 /civicAddress/A4 /civicAddress/A5
+  LOCATION /civicAddress/A6 /civicAddress/PRD /civicAddress/POD /civicAddress/STS /civicAddress/HNO
+  LOCATION /civicAddress/HNS /civicAddress/LMK /civicAddress/LOC /civicAddress/NAM /civicAddress/PC
+  LOCATION /civicAddress/BLD /civicAddress/UNIT /civicAddress/FLR /civicAddress/ROOM /civicAddress/PLC
+  LOCATION /civicAddress/PCN /civicAddress/POBOX /civicAddress/ADDCODE /civicAddress/SEAT /civicAddress/RD
+  LOCATION /civicAddress/RDSEC /civicAddress/RDBR /civicAddress/RDSUBBR /civicAddress/PRM /civicAddress/POM
+  LOCATION /civicAddress/usageRules /civicAddress/method /civicAddress/providedBy /localLocationEstimate/shape
+  LOCATION /localLocationEstimate/localOrigin/coordinateId /localLocationEstimate/localOrigin/point/lon
+  LOCATION /localLocationEstimate/localOrigin/point/lat /localLocationEstimate/localOrigin/area/shape
+  LOCATION /localLocationEstimate/localOrigin/area/point/lon /localLocationEstimate/localOrigin/area/point/lat
+  LOCATION /localLocationEstimate/localOrigin/area/uncertainty
+  LOCATION /localLocationEstimate/localOrigin/area/uncertaintyEllipse/semiMajor
+  LOCATION /localLocationEstimate/localOrigin/area/uncertaintyEllipse/semiMinor
+  LOCATION /localLocationEstimate/localOrigin/area/uncertaintyEllipse/orientationMajor
+  LOCATION /localLocationEstimate/localOrigin/area/confidence
+  LOCATION /localLocationEstimate/localOrigin/area/pointList /localLocationEstimate/localOrigin/area/altitude
+  LOCATION /localLocationEstimate/localOrigin/area/uncertaintyAltitude
+  LOCATION /localLocationEstimate/localOrigin/area/vConfidence
+  LOCATION /localLocationEstimate/localOrigin/area/innerRadius
+  LOCATION /localLocationEstimate/localOrigin/area/uncertaintyRadius
+  LOCATION /localLocationEstimate/localOrigin/area/offsetAngle
+  LOCATION /localLocationEstimate/localOrigin/area/includedAngle
+  LOCATION /localLocationEstimate/localOrigin/horizAxesOrientation /localLocationEstimate/point/x
+  LOCATION /localLocationEstimate/point/y /localLocationEstimate/point/z
+  LOCATION /localLocationEstimate/uncertaintyEllipse/semiMajor
+  LOCATION /localLocationEstimate/uncertaintyEllipse/semiMinor
+  LOCATION /localLocationEstimate/uncertaintyEllipse/orientationMajor /localLocationEstimate/confidence
+  LOCATION /localLocationEstimate/uncertaintyEllipsoid/semiMajor
+  LOCATION /localLocationEstimate/uncertaintyEllipsoid/semiMinor
+  LOCATION /localLocationEstimate/uncertaintyEllipsoid/vertical
+  LOCATION /localLocationEstimate/uncertaintyEllipsoid/orientationMajor /localLocationEstimate/vConfidence
+  LOCATION /velocityEstimate/hSpeed /velocityEstimate/bearing /velocityEstimate/vSpeed
+  LOCATION /velocityEstimate/vDirection /velocityEstimate/hUncertainty /velocityEstimate/vUncertainty
+  LOCATION /velocityEstimate/rVelocity/unitsRadialVelocity /velocityEstimate/rVelocity/radialVelocity
+  LOCATION /velocityEstimate/rVelocity/rVelocityUncertainty
+  LOCATION /velocityEstimate/aTransverseVelocity/unitsAngularVelocity
+  LOCATION /velocityEstimate/aTransverseVelocity/angularVelocity
+  LOCATION /velocityEstimate/aTransverseVelocity/aVelocityUncertainty
+  LOCATION /velocityEstimate/eTransverseVelocity/unitsAngularVelocity
+  LOCATION /velocityEstimate/eTransverseVelocity/angularVelocity
+  LOCATION /velocityEstimate/eTransverseVelocity/aVelocityUncertainty /altitude /indoorOutdoorInd
+  LOCATION /distanceDirection/distance /distanceDirection/azimuthDirection
+  LOCATION /distanceDirection/elevationDirection /2dRelativeLocation/semiMinor /2dRelativeLocation/semiMajor
+  LOCATION /2dRelativeLocation/orientationAngle /3dRelativeLocation/semiMinor /3dRelativeLocation/semiMajor
+  LOCATION /3dRelativeLocation/verticalUncertainty /3dRelativeLocation/orientationAngle
+  LOCATION /relativeVelocity/hSpeed /relativeVelocity/bearing /relativeVelocity/vSpeed
+  LOCATION /relativeVelocity/vDirection /relativeVelocity/hUncertainty /relativeVelocity/vUncertainty
+  LOCATION /relativeVelocity/rVelocity/unitsRadialVelocity /relativeVelocity/rVelocity/radialVelocity
+  LOCATION /relativeVelocity/rVelocity/rVelocityUncertainty
+  LOCATION /relativeVelocity/aTransverseVelocity/unitsAngularVelocity
+  LOCATION /relativeVelocity/aTransverseVelocity/angularVelocity
+  LOCATION /relativeVelocity/aTransverseVelocity/aVelocityUncertainty
+  LOCATION /relativeVelocity/eTransverseVelocity/unitsAngularVelocity
+  LOCATION /relativeVelocity/eTransverseVelocity/angularVelocity
+  LOCATION /relativeVelocity/eTransverseVelocity/aVelocityUncertainty
 @SubscriptionDataSets
   KEY_MATERIAL /amData/sorInfo/steeringContainer /amData/sorInfo/sorMacIausf /amData/sorInfo/countersor
   KEY_MATERIAL /amData/sorInfo/sorTransparentContainer /amData/sorInfo/sorCmci /amData/upuInfo/upuDataList
@@ -535,6 +610,55 @@ POST {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages/subscriptio
   req UEID {ueContextId}
 DELETE {apiRoot}/namf-comm/v1/ue-contexts/{ueContextId}/n1-n2-messages/subscriptions/{subscriptionId}
   req UEID {ueContextId}
+POST {apiRoot}/namf-loc/v1/{ueContextId}/provide-pos-info
+  rsp @LocationEstimate
+  req KEY_MATERIAL /upLocRepInfoAf
+  req LOCATION /areaEventInfo/areaDefinition /evtRptAllowedAreas
+  rsp LOCATION /ecgi/plmnId/mcc /ecgi/plmnId/mnc /ecgi/eutraCellId /ecgi/nid /ncgi/plmnId/mcc /ncgi/plmnId/mnc
+  rsp LOCATION /ncgi/nrCellId /ncgi/nid /barometricPressure /addProvidePosInfos
+  req UEID {ueContextId} /supi /gpsi /relatedUes /pei
+  rsp UEID /relatedApplicationlayerId
+  req OTHER /externalClientIdentification /codeWord
+POST {apiRoot}/namf-loc/v1/{ueContextId}/provide-loc-info
+  rsp /additionalLocation@UserLocation
+  rsp /location@UserLocation
+  rsp /geoInfo@GeographicArea
+  req UEID {ueContextId}
+POST {apiRoot}/namf-loc/v1/{ueContextId}/cancel-pos-info
+  req UEID {ueContextId} /supi
+POST {apiRoot}/namf-evts/v1/subscriptions
+  both LOCATION /subscription/eventList
+  rsp LOCATION /reportList
+  both UEID /subscription/supi /subscription/excludeSupiList /subscription/excludeGpsiList
+  both UEID /subscription/includeSupiList /subscription/includeGpsiList /subscription/gpsi /subscription/pei
+PATCH {apiRoot}/namf-evts/v1/subscriptions/{subscriptionId}
+  req LOCATION -
+  rsp LOCATION /subscription/eventList /reportList
+  rsp UEID /subscription/supi /subscription/excludeSupiList /subscription/excludeGpsiList
+  rsp UEID /subscription/includeSupiList /subscription/includeGpsiList /subscription/gpsi /subscription/pei
+DELETE {apiRoot}/namf-evts/v1/subscriptions/{subscriptionId}
+PATCH {apiRoot}/nudm-pp/v1/{ueId}/pp-data
+  req /lcsPrivacy/evtRptExpectedArea@GeographicArea
+  req KEY_MATERIAL /sorInfo/steeringContainer /sorInfo/sorMacIausf /sorInfo/countersor
+  req KEY_MATERIAL /sorInfo/sorTransparentContainer /sorInfo/sorCmci
+  req LOCATION /expectedUeBehaviourParameters/expectedUmts
+  req LOCATION /expectedUeBehaviourExtension/expectedUeBehaviourData /dnnSnssaiSpecificGroup/afReqServArea
+  req UEID {ueId} /mbsAssistanceInfo/assistanceInfo
+  req OTHER /staticUeIpAddressParams
+POST {apiRoot}/nnwdaf-roaminganalytics/v1/subscriptions
+  both LOCATION /roamEventSubs /roamEventNotifs
+PUT {apiRoot}/nnwdaf-roaminganalytics/v1/subscriptions/{subscriptionId}
+  both LOCATION /roamEventSubs /roamEventNotifs
+DELETE {apiRoot}/nnwdaf-roaminganalytics/v1/subscriptions/{subscriptionId}
+POST {apiRoot}/nnwdaf-roamingdata/v1/subscriptions
+  both LOCATION /dataSub /anaSub/eventSubscriptions /anaSub/eventNotifications /anaSub/consNfInfo/taiList
+  both LOCATION /immReport/dataNotification /immReport/dataReports
+  both UEID /anaSub/prevSub/ueAnaEvents
+PUT {apiRoot}/nnwdaf-roamingdata/v1/subscriptions/{subscriptionId}
+  both LOCATION /dataSub /anaSub/eventSubscriptions /anaSub/eventNotifications /anaSub/consNfInfo/taiList
+  both LOCATION /immReport/dataNotification /immReport/dataReports
+  both UEID /anaSub/prevSub/ueAnaEvents
+DELETE {apiRoot}/nnwdaf-roamingdata/v1/subscriptions/{subscriptionId}
 POST Nsmf_PDUSession_Update
   rsp /addUeLocation@UserLocation
   rsp /ueLocation@UserLocation
@@ -557,3 +681,20 @@ POST Npcf_UEPolicyControl_UpdateNotify
   req OTHER /uePolicy
   req part OTHER /n2Pc5Pol/ngapData/data /n2Pc5PolA2x/ngapData/data /n2Pc5ProSePol/ngapData/data
   req part OTHER /n2Pc5RsppPol/ngapData/data
+POST Namf_Location_onUELocationNotification
+  req @LocationEstimate
+  req LOCATION /ecgi/plmnId/mcc /ecgi/plmnId/mnc /ecgi/eutraCellId /ecgi/nid /ncgi/plmnId/mcc /ncgi/plmnId/mnc
+  req LOCATION /ncgi/nrCellId /ncgi/nid /barometricPressure /addProvidePosInfos
+  req UEID /supi /gpsi /pei /relatedApplicationlayerId
+POST Nlmf_Location_EventNotify
+  req @LocationEstimate
+  req LOCATION /addEventNotifyDatas
+  req UEID /supi /gpsi /relatedApplicationlayerId
+POST Namf_EventExposure_Notify
+  req LOCATION /reportList
+POST Namf_EventExposure_onSubscriptionIdChangeEvtReport
+  req LOCATION /reportList
+POST Nnwdaf_RoamingAnalytics_myNotification
+  req LOCATION -
+POST Nnwdaf_RoamingData_myNotification
+  req LOCATION /dataNotification /dataReports

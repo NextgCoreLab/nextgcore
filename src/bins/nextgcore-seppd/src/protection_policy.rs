@@ -364,6 +364,25 @@ mod tests {
                 "/serviceAreaRestriction/areas",
                 IeType::Location,
             ),
+            // Positions, and what the events of an AMF tell of them.
+            (
+                "/provide-pos-info",
+                "/locationEstimate/point/lat",
+                IeType::Location,
+            ),
+            (
+                "Namf_Location_onUELocationNotification",
+                "/civicAddress/A1",
+                IeType::Location,
+            ),
+            (
+                "Nlmf_Location_EventNotify",
+                "/velocityEstimate/hSpeed",
+                IeType::Location,
+            ),
+            ("Namf_EventExposure_Notify", "/reportList", IeType::Location),
+            // With the security information for the LCS client (TS 23.273).
+            ("/provide-pos-info", "/upLocRepInfoAf", IeType::KeyMaterial),
             ("/prose-authentications", "/knrProSe", IeType::KeyMaterial),
             (
                 "/prose-authentications",
