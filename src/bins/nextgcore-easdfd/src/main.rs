@@ -201,7 +201,15 @@ fn load_config(path: &str) -> Option<EasdfYaml> {
 fn miss_behavior_from(dns: Option<&DnsYaml>) -> DnsMissBehavior {
     match dns {
         Some(dns) if dns.miss_action.as_deref() == Some("forward") => match &dns.upstream {
-            Some(upstream) if !upstream.is_empty() => DnsMissBehavior::Forward(upstream.clone()),
+            Some(upstream) if !upstream.is_empty() => {
+                if parse_dns_server(upstream).is_none() {
+                    log::warn!(
+                        "dns.upstream '{upstream}' is not an IP address or address:port: a DNS \
+                         query it is meant for is answered SERVFAIL"
+                    );
+                }
+                DnsMissBehavior::Forward(upstream.clone())
+            }
             _ => {
                 log::warn!(
                     "dns.miss_action=forward without dns.upstream; falling back to nxdomain"
@@ -444,10 +452,7 @@ async fn main() -> Result<()> {
             &bind,
             "--dns-udp-addr (or easdf.dns.udp_address in the config file)",
         );
-        let upstream = dns
-            .and_then(|d| d.upstream.as_deref())
-            .and_then(dns_udp::parse_upstream);
-        let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig { bind, upstream })
+        let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig { bind })
             .await
             .with_context(|| {
                 format!(
@@ -553,6 +558,12 @@ fn parse_dns_context_body(
             )))
         }
     };
+    if let Err(why) = check_forward_addresses(&data) {
+        return Err(Box::new(send_bad_request(
+            &why,
+            Some("OPTIONAL_IE_INCORRECT"),
+        )));
+    }
     let supi = match data.get("supi").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => {
@@ -914,6 +925,9 @@ async fn handle_baseline_pattern_create(request: &SbiRequest) -> SbiResponse {
         Ok(v) => v,
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
+    if let Err(why) = check_forward_address(&data) {
+        return send_bad_request(&why, Some("OPTIONAL_IE_INCORRECT"));
+    }
     let Some(rule) = context::DnsHandlingRule::from_json(&data) else {
         return send_bad_request(
             "A baseline DNS pattern needs a domain pattern (domainNames / dnsQueryMdt / fqdn) \
@@ -1921,6 +1935,64 @@ easdf:
             None,
             "a removed pattern's owner is forgotten"
         );
+    }
+
+    /// #3046: a DNS server address that cannot be used is refused when the rule is
+    /// created or updated, and nothing is stored.
+    ///
+    /// REVERT-VERIFIED: without the check the create is answered 201.
+    #[test]
+    fn a_rule_with_an_unusable_dns_server_is_refused_3046() {
+        let _g = lock_globals();
+        reset_context(DnsMissBehavior::NxDomain);
+        let body = |server: serde_json::Value| {
+            serde_json::json!({
+                "supi": "imsi-001010000000001",
+                "pduSessionId": 5,
+                "dnsHandlingRules": [
+                    {"domainNames": ["a.example.com"], "reportInd": true},
+                    {"domainNames": ["b.example.com"], "forwardTo": server},
+                ],
+            })
+        };
+        let post = |b| block_on(easdf_sbi_request_handler(create_request(b)));
+        for bad in [
+            serde_json::json!("dns.example.com"),
+            serde_json::json!("10.0.0.300"),
+            serde_json::json!(53),
+        ] {
+            let resp = post(body(bad.clone()));
+            assert_eq!(resp.status, 400, "{bad}");
+            assert!(resp
+                .http
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("OPTIONAL_IE_INCORRECT") && c.contains("forwardTo")));
+        }
+        let count = || easdf_self().read().map(|c| c.dns_context_count()).ok();
+        assert_eq!(count(), Some(0));
+
+        let created = post(body(serde_json::json!("10.0.0.53:5353")));
+        assert_eq!(created.status, 201);
+        let location = created
+            .http
+            .get_header("Location")
+            .cloned()
+            .expect("Location");
+        let mut put = create_request(body(serde_json::json!("not-an-address")));
+        put.header.method = "PUT".into();
+        put.header.uri = location;
+        assert_eq!(block_on(easdf_sbi_request_handler(put)).status, 400);
+
+        let pattern = as_smf(
+            SbiRequest::post(BASELINE_PATTERNS_PATH)
+                .with_json_body(&serde_json::json!({
+                    "domainNames": ["c.example.com"], "forwardTo": "dns.example.com"
+                }))
+                .expect("body"),
+        );
+        assert_eq!(block_on(easdf_sbi_request_handler(pattern)).status, 400);
+        easdf_context_final();
     }
 
     // ── Router ───────────────────────────────────────────────────────────────

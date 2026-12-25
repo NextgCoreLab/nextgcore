@@ -10,7 +10,7 @@
 //! from the YAML config.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
@@ -112,7 +112,7 @@ impl DnsHandlingRule {
             .iter()
             .find_map(|k| obj.get(*k).and_then(|v| v.as_bool()))
             .unwrap_or(false);
-        let forward_to = ["forwardTo", "dnsServerAddress", "upstreamDns"]
+        let forward_to = FORWARD_KEYS
             .iter()
             .find_map(|k| obj.get(*k).and_then(|v| v.as_str()))
             .filter(|s| !s.is_empty())
@@ -144,6 +144,60 @@ impl DnsHandlingRule {
             .iter()
             .any(|pattern| fqdn_pattern_matches(pattern, query))
     }
+}
+
+/// The accepted spellings of a rule's DNS server address.
+const FORWARD_KEYS: [&str; 3] = ["forwardTo", "dnsServerAddress", "upstreamDns"];
+
+/// The accepted spellings of a DNS context's rule list.
+const RULE_LIST_KEYS: [&str; 3] = [
+    "dnsHandlingRules",
+    "dnsMessageHandlingRules",
+    "handlingRules",
+];
+
+/// Parse a DNS server address: an IP address (port 53) or `address:port`.
+///
+/// A host name is refused: the EASDF would have to ask a resolver to find its own
+/// resolver. So are the unspecified and multicast addresses and port 0, to which no
+/// query can be sent.
+pub fn parse_dns_server(raw: &str) -> Option<SocketAddr> {
+    let raw = raw.trim();
+    let addr = raw
+        .parse::<SocketAddr>()
+        .ok()
+        .or_else(|| raw.parse::<IpAddr>().ok().map(|ip| (ip, 53).into()))?;
+    let usable = addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast();
+    usable.then_some(addr)
+}
+
+/// #3046: refuse a rule whose DNS server address cannot be used, when the rule is
+/// created. Otherwise the fault shows only as failed queries of a UE. `Err` names
+/// the member.
+pub fn check_forward_address(rule: &serde_json::Value) -> Result<(), String> {
+    for key in FORWARD_KEYS {
+        match rule.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) if s.is_empty() || parse_dns_server(s).is_some() => {
+            }
+            Some(_) => {
+                return Err(format!(
+                    "{key} must be an IP address or address:port of a DNS server"
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`check_forward_address`] for every rule of a DNS context body.
+pub fn check_forward_addresses(body: &serde_json::Value) -> Result<(), String> {
+    RULE_LIST_KEYS
+        .iter()
+        .find_map(|k| body.get(*k).and_then(|v| v.as_array()))
+        .into_iter()
+        .flatten()
+        .try_for_each(check_forward_address)
 }
 
 /// Shared FQDN pattern match, used by both the EAS map and the handling rules so
@@ -225,13 +279,9 @@ impl EasdfDnsContext {
     /// As with the rule members, several spellings of each container key are
     /// accepted because TS 29.556 is not vendored here.
     pub fn with_parsed(mut self, body: &serde_json::Value) -> Self {
-        let rules = [
-            "dnsHandlingRules",
-            "dnsMessageHandlingRules",
-            "handlingRules",
-        ]
-        .iter()
-        .find_map(|k| body.get(*k).and_then(|v| v.as_array()));
+        let rules = RULE_LIST_KEYS
+            .iter()
+            .find_map(|k| body.get(*k).and_then(|v| v.as_array()));
         if let Some(rules) = rules {
             self.handling_rules = rules
                 .iter()
@@ -424,6 +474,11 @@ impl EasdfContext {
     pub fn set_dns_config(&mut self, eas_map: Vec<EasMapEntry>, miss_behavior: DnsMissBehavior) {
         self.eas_map = eas_map;
         self.miss_behavior = miss_behavior;
+    }
+
+    /// Whether a name nobody serves here is forwarded (the `RA` bit of an answer).
+    pub fn forwards_misses(&self) -> bool {
+        matches!(self.miss_behavior, DnsMissBehavior::Forward(_))
     }
 
     pub fn eas_map_len(&self) -> usize {
@@ -1120,5 +1175,21 @@ mod tests {
         );
         assert!(!report);
         assert!(id.is_none());
+    }
+
+    #[test]
+    fn a_dns_server_address_gets_the_default_port_and_a_bad_one_is_refused() {
+        assert_eq!(parse_dns_server("8.8.8.8"), Some(([8, 8, 8, 8], 53).into()));
+        assert_eq!(
+            parse_dns_server("127.0.0.1:5353"),
+            Some(([127, 0, 0, 1], 5353).into())
+        );
+        assert_eq!(
+            parse_dns_server("[2001:db8::1]:5353").map(|a| a.to_string()),
+            Some("[2001:db8::1]:5353".to_string())
+        );
+        for bad in ["", "dns.example.com", "8.8.8.8:0", "0.0.0.0", "224.0.0.1"] {
+            assert_eq!(parse_dns_server(bad), None, "{bad:?}");
+        }
     }
 }

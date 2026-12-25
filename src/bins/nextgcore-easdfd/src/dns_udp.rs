@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 use tokio::net::UdpSocket;
 
-use crate::context::{easdf_self, ResolveOutcome};
+use crate::context::{easdf_self, parse_dns_server, ResolveOutcome};
 use crate::dns_wire::{
     self, build_error, build_response, parse_message, qtype, rcode, Question, Record, Response,
     CLASS_IN, MAX_EDNS_PAYLOAD,
@@ -64,37 +64,6 @@ const RECV_BUF: usize = 4096;
 #[derive(Debug, Clone)]
 pub struct DnsUdpConfig {
     pub bind: SocketAddr,
-    /// Where to forward a query the EASDF does not serve. `None` means a miss is
-    /// answered `NXDOMAIN` locally.
-    ///
-    /// Kept separate from the resolution engine's `DnsMissBehavior::Forward`
-    /// rather than derived from it: the engine's value is what it *reports* to an
-    /// SBI caller (a "you should ask this server" answer), while this is the
-    /// address this process dials itself. They come from the same YAML key today,
-    /// and conflating the two would make a forward-on-the-wire silently impossible
-    /// to configure independently later.
-    pub upstream: Option<SocketAddr>,
-}
-
-/// Parse an upstream from config: a bare address gets the default DNS port.
-pub fn parse_upstream(raw: &str) -> Option<SocketAddr> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Ok(addr) = raw.parse::<SocketAddr>() {
-        return Some(addr);
-    }
-    match raw.parse::<IpAddr>() {
-        Ok(ip) => Some(SocketAddr::new(ip, 53)),
-        Err(_) => {
-            log::warn!(
-                "dns.upstream '{raw}' is not an IP address or address:port; \
-                 UDP forwarding is disabled and a miss will answer NXDOMAIN"
-            );
-            None
-        }
-    }
 }
 
 /// Bind the socket and serve until the task is dropped.
@@ -106,18 +75,12 @@ pub async fn spawn(
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let socket = Arc::new(UdpSocket::bind(config.bind).await?);
     let local = socket.local_addr()?;
-    log::info!(
-        "EASDF DNS/UDP listener bound on {local} (upstream: {})",
-        config
-            .upstream
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "none, a miss answers NXDOMAIN".to_string())
-    );
-    let handle = tokio::spawn(async move { serve(socket, config).await });
+    log::info!("EASDF DNS/UDP listener bound on {local}");
+    let handle = tokio::spawn(serve(socket));
     Ok((local, handle))
 }
 
-async fn serve(socket: Arc<UdpSocket>, config: DnsUdpConfig) {
+async fn serve(socket: Arc<UdpSocket>) {
     let mut buf = vec![0u8; RECV_BUF];
     loop {
         let (len, from) = match socket.recv_from(&mut buf).await {
@@ -129,12 +92,11 @@ async fn serve(socket: Arc<UdpSocket>, config: DnsUdpConfig) {
         };
         let datagram = buf[..len].to_vec();
         let socket = socket.clone();
-        let config = config.clone();
         // One task per datagram: a forward waits up to FORWARD_TIMEOUT on an
         // upstream, and doing that inline would stall every other UE's query
         // behind one slow forward.
         tokio::spawn(async move {
-            if let Some(reply) = handle_datagram(&datagram, from, &config).await {
+            if let Some(reply) = handle_datagram(&datagram, from).await {
                 if let Err(e) = socket.send_to(&reply, from).await {
                     log::warn!("EASDF DNS/UDP reply to {from} failed: {e}");
                 }
@@ -149,11 +111,7 @@ async fn serve(socket: Arc<UdpSocket>, config: DnsUdpConfig) {
 /// Separated from the socket loop so every decision below is testable without a
 /// network, and so the UDP test asserts the socket wiring rather than re-testing
 /// the logic.
-pub async fn handle_datagram(
-    datagram: &[u8],
-    from: SocketAddr,
-    config: &DnsUdpConfig,
-) -> Option<Vec<u8>> {
+pub async fn handle_datagram(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
     let message = match parse_message(datagram) {
         Ok(m) => m,
         Err(e) => {
@@ -177,7 +135,10 @@ pub async fn handle_datagram(
     }
 
     let edns = message.edns;
-    let recursion_available = config.upstream.is_some();
+    let recursion_available = easdf_self()
+        .read()
+        .map(|c| c.forwards_misses())
+        .unwrap_or(false);
 
     // Only standard QUERY, exactly one question, class IN.
     if message.flags.opcode != 0 || message.question_count != 1 {
@@ -255,39 +216,24 @@ pub async fn handle_datagram(
             &addresses,
             recursion_available,
         )),
-        ResolveOutcome::Forward(reported) => {
-            // The engine names an upstream; this plane dials the one it was
-            // configured with. They are the same value in practice -- both come
-            // from `easdf.dns.upstream` -- and when the plane has none, a
-            // reported forward becomes a local NXDOMAIN rather than a lie.
-            match config.upstream {
-                Some(upstream) => match forward(datagram, upstream).await {
-                    Some(reply) => Some(reply),
-                    None => Some(build_error(
-                        message.id,
-                        Some(&question),
-                        rcode::SERV_FAIL,
-                        message.flags.recursion_desired,
-                        recursion_available,
-                        edns,
-                    )),
-                },
-                None => {
-                    log::debug!(
-                        "resolution reported a forward to {reported} but no UDP upstream is \
-                         configured; answering NXDOMAIN for {}",
-                        question.name
-                    );
-                    Some(build_error(
-                        message.id,
-                        Some(&question),
-                        rcode::NX_DOMAIN,
-                        message.flags.recursion_desired,
-                        false,
-                        edns,
-                    ))
-                }
-            }
+        // #3046: the server the matched rule or pattern names; the configured upstream
+        // is what the resolution returns when none of them matched.
+        ResolveOutcome::Forward(server) => {
+            let reply = match parse_dns_server(&server) {
+                Some(upstream) => forward(datagram, upstream).await,
+                None => None,
+            };
+            // Never NXDOMAIN: that would tell the UE that the name does not exist.
+            reply.or_else(|| {
+                Some(build_error(
+                    message.id,
+                    Some(&question),
+                    rcode::SERV_FAIL,
+                    message.flags.recursion_desired,
+                    recursion_available,
+                    edns,
+                ))
+            })
         }
         ResolveOutcome::Miss => Some(build_error(
             message.id,
@@ -468,11 +414,101 @@ mod tests {
         out
     }
 
-    fn no_upstream(bind: SocketAddr) -> DnsUdpConfig {
+    fn loopback() -> DnsUdpConfig {
         DnsUdpConfig {
-            bind,
-            upstream: None,
+            bind: ([127, 0, 0, 1], 0).into(),
         }
+    }
+
+    /// A DNS server on loopback that answers every query with `address`, and counts.
+    async fn fake_upstream(address: [u8; 4]) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let socket = UdpSocket::bind::<SocketAddr>(([127, 0, 0, 1], 0).into())
+            .await
+            .expect("upstream socket");
+        let addr = socket.local_addr().expect("addr");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            while let Ok((len, from)) = socket.recv_from(&mut buf).await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = upstream_reply(&buf[..len], address);
+                let _ = socket.send_to(&reply, from).await;
+            }
+        });
+        (addr, asked)
+    }
+
+    fn upstream_reply(query: &[u8], address: [u8; 4]) -> Vec<u8> {
+        let request = parse_message(query).expect("a valid DNS query");
+        build_response(&Response {
+            id: request.id,
+            question: request.question.as_ref(),
+            recursion_desired: request.flags.recursion_desired,
+            authoritative: false,
+            recursion_available: true,
+            rcode: rcode::NO_ERROR,
+            records: &[Record::A(address.into())],
+            ttl: 60,
+            edns: request.edns,
+        })
+    }
+
+    fn v4(address: [u8; 4]) -> Vec<Record> {
+        vec![Record::A(address.into())]
+    }
+
+    /// #3046: a query under a rule that names a DNS server goes to that server, with
+    /// another configured upstream and with none. A baseline pattern's server too.
+    ///
+    /// REVERT-VERIFIED: with the forward dialling the configured upstream, the rule's
+    /// server is never asked and the first case gets the other server's address.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_rules_own_dns_server_is_asked_3046() {
+        let _g = lock_globals();
+        let (rule_server, rule_asked) = fake_upstream([203, 0, 113, 1]).await;
+        let (global, global_asked) = fake_upstream([203, 0, 113, 2]).await;
+        let from: SocketAddr = ([10, 45, 0, 2], 40000).into();
+
+        for miss in [
+            DnsMissBehavior::Forward(global.to_string()),
+            DnsMissBehavior::NxDomain,
+        ] {
+            install_context(miss);
+            let mut ctx = EasdfDnsContext::new("imsi-001010000000001", 5, "{}");
+            ctx.handling_rules = vec![DnsHandlingRule {
+                domain_patterns: vec!["*.rule.example.net".into()],
+                forward_to: Some(rule_server.to_string()),
+                ..Default::default()
+            }];
+            ctx.ue_addresses = vec![from.ip()];
+            {
+                let easdf = easdf_self();
+                let c = easdf.read().expect("context");
+                c.dns_context_insert(ctx).expect("insert");
+                c.baseline_pattern_insert(DnsHandlingRule {
+                    domain_patterns: vec!["*.pattern.example.net".into()],
+                    forward_to: Some(rule_server.to_string()),
+                    ..Default::default()
+                })
+                .expect("pattern");
+            }
+            for name in ["a.rule.example.net", "a.pattern.example.net"] {
+                let reply = handle_datagram(&query(7, name, qtype::A), from)
+                    .await
+                    .expect("an answer");
+                assert_eq!(
+                    parse_message(&reply).expect("parses").answers,
+                    v4([203, 0, 113, 1]),
+                    "{name}: answered by the server the rule names"
+                );
+            }
+        }
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(rule_asked.load(SeqCst), 4);
+        assert_eq!(global_asked.load(SeqCst), 0);
+        easdf_context_final();
     }
 
     /// #276 criterion 2: a real UDP DNS query gets an A-record answer for an edge
@@ -489,9 +525,7 @@ mod tests {
         let _g = lock_globals();
         install_context(DnsMissBehavior::NxDomain);
 
-        let (bound, listener) = spawn(no_upstream(([127, 0, 0, 1], 0).into()))
-            .await
-            .expect("bind an ephemeral DNS port");
+        let (bound, listener) = spawn(loopback()).await.expect("bind an ephemeral DNS port");
 
         let client = UdpSocket::bind::<SocketAddr>(([127, 0, 0, 1], 0).into())
             .await
@@ -545,16 +579,11 @@ mod tests {
     async fn family_and_type_selection_answers_nodata_rather_than_nxdomain() {
         let _g = lock_globals();
         install_context(DnsMissBehavior::NxDomain);
-        let config = no_upstream(([127, 0, 0, 1], 0).into());
         let from: SocketAddr = ([127, 0, 0, 1], 40000).into();
 
-        let aaaa = handle_datagram(
-            &query(1, "app.edge.example.com", qtype::AAAA),
-            from,
-            &config,
-        )
-        .await
-        .expect("an answer");
+        let aaaa = handle_datagram(&query(1, "app.edge.example.com", qtype::AAAA), from)
+            .await
+            .expect("an answer");
         let aaaa = parse_message(&aaaa).expect("parses");
         assert_eq!(
             aaaa.answers,
@@ -562,7 +591,7 @@ mod tests {
         );
 
         const MX: u16 = 15;
-        let mx = handle_datagram(&query(2, "app.edge.example.com", MX), from, &config)
+        let mx = handle_datagram(&query(2, "app.edge.example.com", MX), from)
             .await
             .expect("an answer");
         let mx = parse_message(&mx).expect("parses");
@@ -592,8 +621,6 @@ mod tests {
     #[tokio::test]
     async fn a_miss_forwards_to_the_upstream_and_nxdomains_without_one() {
         let _g = lock_globals();
-        install_context(DnsMissBehavior::Forward("127.0.0.1".to_string()));
-
         // A fake upstream resolver: answers every query with 203.0.113.9.
         let upstream = UdpSocket::bind::<SocketAddr>(([127, 0, 0, 1], 0).into())
             .await
@@ -619,14 +646,10 @@ mod tests {
             (request.id, question.name)
         });
 
-        let forwarding = DnsUdpConfig {
-            bind: ([127, 0, 0, 1], 0).into(),
-            upstream: Some(upstream_addr),
-        };
+        install_context(DnsMissBehavior::Forward(upstream_addr.to_string()));
         let answer = handle_datagram(
             &query(0xbbbb, "www.elsewhere.example.net", qtype::A),
             ([127, 0, 0, 1], 40001).into(),
-            &forwarding,
         )
         .await
         .expect("a forwarded answer");
@@ -663,7 +686,6 @@ mod tests {
         let answer = handle_datagram(
             &query(0xcccc, "www.elsewhere.example.net", qtype::A),
             ([127, 0, 0, 1], 40002).into(),
-            &no_upstream(([127, 0, 0, 1], 0).into()),
         )
         .await
         .expect("an answer");
@@ -682,20 +704,14 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_upstream_servfails() {
         let _g = lock_globals();
-        install_context(DnsMissBehavior::Forward("127.0.0.1".to_string()));
-
         // UDP port 1 on loopback: privileged, so no test's `bind(:0)` can be handed it
         // and answer (#1316). A bound-then-dropped port could be, for example by
         // another test's fake upstream.
-        let dead: SocketAddr = ([127, 0, 0, 1], 1).into();
+        install_context(DnsMissBehavior::Forward("127.0.0.1:1".to_string()));
 
         let answer = handle_datagram(
             &query(0xdddd, "www.elsewhere.example.net", qtype::A),
             ([127, 0, 0, 1], 40003).into(),
-            &DnsUdpConfig {
-                bind: ([127, 0, 0, 1], 0).into(),
-                upstream: Some(dead),
-            },
         )
         .await
         .expect("an answer");
@@ -726,15 +742,12 @@ mod tests {
         install_ue_context("10.45.0.2", "app.edge.example.com", "10.60.0.201");
         install_ue_context("10.45.0.3", "app.edge.example.com", "10.60.0.202");
 
-        let config = no_upstream(([127, 0, 0, 1], 0).into());
         let ask = |source: &str| {
-            let config = config.clone();
             let source: SocketAddr = format!("{source}:40000").parse().expect("source");
             async move {
-                let bytes =
-                    handle_datagram(&query(7, "app.edge.example.com", qtype::A), source, &config)
-                        .await
-                        .expect("an answer");
+                let bytes = handle_datagram(&query(7, "app.edge.example.com", qtype::A), source)
+                    .await
+                    .expect("an answer");
                 parse_message(&bytes).expect("parses").answers
             }
         };
@@ -765,12 +778,11 @@ mod tests {
     async fn malformed_datagrams_are_answered_or_dropped_deliberately() {
         let _g = lock_globals();
         install_context(DnsMissBehavior::NxDomain);
-        let config = no_upstream(([127, 0, 0, 1], 0).into());
         let from: SocketAddr = ([127, 0, 0, 1], 40004).into();
 
         // Too short to hold an ID: nothing to answer, so nothing is sent.
         assert!(
-            handle_datagram(&[0u8; 4], from, &config).await.is_none(),
+            handle_datagram(&[0u8; 4], from).await.is_none(),
             "a datagram with no readable ID gets no reply"
         );
 
@@ -781,7 +793,7 @@ mod tests {
         stub.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT lies
         stub.extend_from_slice(&[0u8; 6]);
         assert_eq!(stub.len(), HEADER_LEN);
-        let reply = handle_datagram(&stub, from, &config)
+        let reply = handle_datagram(&stub, from)
             .await
             .expect("FORMERR is sendable");
         let reply = parse_message(&reply).expect("parses");
@@ -793,16 +805,14 @@ mod tests {
         let mut response = query(0xffff, "app.edge.example.com", qtype::A);
         response[2] |= 0x80; // set QR
         assert!(
-            handle_datagram(&response, from, &config).await.is_none(),
+            handle_datagram(&response, from).await.is_none(),
             "a DNS response received on the listener is dropped"
         );
 
         // A non-QUERY opcode (here: STATUS = 2) is NOTIMP, not FORMERR.
         let mut status = query(0x1111, "app.edge.example.com", qtype::A);
         status[2] |= 2 << 3; // OPCODE occupies bits 11..14 of the flags word
-        let reply = handle_datagram(&status, from, &config)
-            .await
-            .expect("an answer");
+        let reply = handle_datagram(&status, from).await.expect("an answer");
         let reply = parse_message(&reply).expect("parses");
         assert_eq!(reply.flags.rcode, rcode::NOT_IMP);
 
@@ -821,40 +831,15 @@ mod tests {
         let len = wire.len();
         wire[len - 2..].copy_from_slice(&3u16.to_be_bytes()); // CLASS CH
 
-        let reply = handle_datagram(
-            &wire,
-            ([127, 0, 0, 1], 40005).into(),
-            &no_upstream(([127, 0, 0, 1], 0).into()),
-        )
-        .await
-        .expect("an answer");
+        let reply = handle_datagram(&wire, ([127, 0, 0, 1], 40005).into())
+            .await
+            .expect("an answer");
         assert_eq!(
             parse_message(&reply).expect("parses").flags.rcode,
             rcode::NOT_IMP
         );
 
         easdf_context_final();
-    }
-
-    #[test]
-    fn an_upstream_gets_the_default_dns_port_and_a_bad_one_is_refused() {
-        assert_eq!(
-            parse_upstream("8.8.8.8"),
-            Some(([8, 8, 8, 8], 53).into()),
-            "a bare address gets port 53"
-        );
-        assert_eq!(
-            parse_upstream("127.0.0.1:5353"),
-            Some(([127, 0, 0, 1], 5353).into()),
-            "an explicit port is honoured"
-        );
-        assert_eq!(parse_upstream(""), None);
-        assert_eq!(
-            parse_upstream("dns.example.com"),
-            None,
-            "a hostname is refused rather than resolved: the EASDF would have to \
-             ask a resolver to find its own resolver"
-        );
     }
 
     /// Flags are read from the right bits. Cheap, and the kind of thing that is
