@@ -22,7 +22,7 @@ expiry subscribe=201,201 without=max short=STATUS_INFO:ACTIVE long=STATUS_INFO:A
 session-restart lost=204 updates=0
 session-restart restarted=204 updates=2 nodes=000001/000001 kind=MBS_SES_REQ/MBS_SES_REQ
 # transport-request (#3119): the transfer has the TMGI of the request and a transport cause.
-transport-request answer=200 kinds=BC_TRA_FAIL nodes=000001 transfer=0000f11031190120
+transport-request answer=200 kinds=BC_TRA_FAIL nodes=000001 transfer=0031190100f11020
 transport-request other_tmgi=400
 # n4mb (#3108): the UPF has no MB-UPF function (#3252).
 n4mb create=500/UNSPECIFIED_NF_FAILURE sessions=0 upf=0,0 again=500 named=yes

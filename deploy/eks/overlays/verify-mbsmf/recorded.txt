@@ -32,7 +32,7 @@ session-restart now lost=204 updates=0
 session-restart now restarted=204 updates=2 nodes=000001/000001 kind=MBS_SES_REQ/MBS_SES_REQ
 session-restart before lost=204 updates=0
 session-restart before restarted=204 updates=0 nodes=none kind=none
-transport-request now answer=200 kinds=BC_TRA_FAIL nodes=000001 transfer=0000f11031190120
+transport-request now answer=200 kinds=BC_TRA_FAIL nodes=000001 transfer=0031190100f11020
 transport-request now other_tmgi=400
 transport-request before answer=204 kinds=none nodes=none transfer=none
 transport-request before other_tmgi=204

@@ -9550,19 +9550,26 @@ fn parse_mbs_n2_message_transfer(
 /// `POST /namf-mbs-comm/v1/n2-messages/transfer`: Namf_MBSCommunication N2MessageTransfer
 /// (TS 29.518 §5.7.2.2, #2838). The NGAP task puts the MB-SMF's container into the
 /// multicast session procedure that `ngapIeType` names and sends it to the nodes of
-/// `ranNodeIdList`. A node that fails later is reported to `notifyUri`.
+/// `ranNodeIdList`, or to those with shared delivery. A node that fails later is reported
+/// to `notifyUri`.
 async fn handle_mbs_n2_message_transfer(request: &SbiRequest) -> SbiResponse {
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
-    let transfer = match parse_mbs_n2_message_transfer(request, &body) {
+    let mut transfer = match parse_mbs_n2_message_transfer(request, &body) {
         Ok(t) => t,
         Err(resp) => return *resp,
     };
     let (tmgi_svc, procedure) = (transfer.tmgi.service_id_u32(), transfer.procedure);
     if transfer.nodes.is_empty() {
-        // Without a list it is for the nodes with shared delivery that the AMF stores. It
-        // stores none: it does not serve the Distribution Setup (TS 38.413 §8.18.1).
+        // TS 23.527 §8.4.1.2 step 3: without a list it is for the nodes with shared
+        // delivery that the AMF stores (#3412).
+        let mcast = crate::context::amf_mcast();
+        transfer.nodes = mcast
+            .distribution
+            .nodes(&transfer.tmgi, transfer.area_session_id);
+    }
+    if transfer.nodes.is_empty() {
         return send_not_found(
             "the AMF knows no NG-RAN node with shared delivery of this MBS session",
             Some("MBS_SESSION_NOT_FOUND"),

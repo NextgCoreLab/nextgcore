@@ -164,6 +164,8 @@ pub struct NgapMcastContext {
     pub(crate) broadcast: crate::mbs_broadcast::BroadcastState,
     /// N2MessageTransfers of multicast MBS sessions (#2838).
     pub(crate) transfers: crate::mbs_transfer::McastTransfers,
+    /// The shared delivery of multicast MBS sessions (#3412).
+    pub distribution: crate::mbs_distribution::DistributionState,
 }
 
 impl NgapMcastContext {
@@ -174,6 +176,7 @@ impl NgapMcastContext {
             next_session_id: AtomicU64::new(1),
             broadcast: crate::mbs_broadcast::BroadcastState::default(),
             transfers: crate::mbs_transfer::McastTransfers::default(),
+            distribution: crate::mbs_distribution::DistributionState::default(),
         }
     }
 

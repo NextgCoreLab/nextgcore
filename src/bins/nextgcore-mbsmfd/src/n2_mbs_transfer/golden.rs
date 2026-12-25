@@ -49,8 +49,8 @@ pub(crate) fn setup_response_octets(
     five_qi: u8,
 ) -> Vec<u8> {
     let mut o = vec![0x20];
-    o.extend_from_slice(&plmn);
     o.extend_from_slice(&service);
+    o.extend_from_slice(&plmn);
     o.extend_from_slice(&[0x03, 0xe0]);
     o.extend_from_slice(&v4_octets(tunnel.multicast_address));
     o.extend_from_slice(&[0x0f, 0x80]);
@@ -70,8 +70,8 @@ pub(crate) fn setup_response_octets(
 ///   CauseTransport ext `0`, transport-resource-unavailable `0` -> `20`.
 pub(crate) fn setup_unsuccessful_octets((plmn, service): NgapTmgi) -> Vec<u8> {
     let mut o = vec![0x00];
-    o.extend_from_slice(&plmn);
     o.extend_from_slice(&service);
+    o.extend_from_slice(&plmn);
     o.push(0x20);
     o
 }
@@ -81,8 +81,8 @@ pub(crate) fn setup_unsuccessful_octets((plmn, service): NgapTmgi) -> Vec<u8> {
 /// TMGI.
 pub(crate) fn setup_request_minimal_octets((plmn, service): NgapTmgi) -> Vec<u8> {
     let mut o = vec![0x00];
-    o.extend_from_slice(&plmn);
     o.extend_from_slice(&service);
+    o.extend_from_slice(&plmn);
     o
 }
 
@@ -103,8 +103,8 @@ pub(crate) fn setup_request_area_tunnel_octets(
     teid: u32,
 ) -> Vec<u8> {
     let mut o = vec![0x60];
-    o.extend_from_slice(&plmn);
     o.extend_from_slice(&service);
+    o.extend_from_slice(&plmn);
     o.push(0x00);
     o.extend_from_slice(&area.to_be_bytes());
     o.extend_from_slice(&[0x01, 0xf0]);
@@ -124,8 +124,8 @@ pub(crate) fn setup_request_area_tunnel_octets(
 pub(crate) const NID: u64 = 0x123_4567_89ab;
 pub(crate) fn setup_request_with_nid_octets((plmn, service): NgapTmgi) -> Vec<u8> {
     let mut o = vec![0x64];
-    o.extend_from_slice(&plmn);
     o.extend_from_slice(&service);
+    o.extend_from_slice(&plmn);
     o.extend_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9a, 0xb0, 0x00, 0x01]);
     o.extend_from_slice(&[0x01, 0xf0, 0x0a, 0x01, 0x02, 0x03, 0x00, 0x00, 0x30, 0x39]);
     o
@@ -151,8 +151,8 @@ pub(crate) fn setup_request_with_extension_octets(
     criticality: u8,
 ) -> Vec<u8> {
     let mut o = vec![0x10];
-    o.extend_from_slice(&plmn);
     o.extend_from_slice(&service);
+    o.extend_from_slice(&plmn);
     o.extend_from_slice(&[0x00, 0x00]);
     o.extend_from_slice(&id.to_be_bytes());
     o.extend_from_slice(&[criticality << 6, 0x01, 0x00]);
@@ -178,8 +178,8 @@ pub(crate) fn release_request_minimal_octets(
     cause_octet: u8,
 ) -> Vec<u8> {
     let mut o = vec![0x00];
-    o.extend_from_slice(&plmn);
     o.extend_from_slice(&service);
+    o.extend_from_slice(&plmn);
     o.push(cause_octet);
     o
 }
