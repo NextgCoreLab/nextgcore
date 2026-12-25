@@ -610,6 +610,7 @@ pub async fn register_as_serving_smf(
     sd: Option<&str>,
     plmn: Option<(&str, &str)>,
     eps_interworking: EpsInterworkingInd,
+    dereg_callback_uri: Option<&str>,
 ) -> bool {
     if !enabled() || crate::context::is_pei(supi) {
         return false;
@@ -643,6 +644,9 @@ pub async fn register_as_serving_smf(
     });
     if let Some(sd) = sd {
         body["singleNssai"]["sd"] = serde_json::json!(sd);
+    }
+    if let Some(uri) = dereg_callback_uri {
+        body["deregCallbackUri"] = serde_json::json!(uri);
     }
 
     // `pgwFqdn` (TS 29.503 `SmfRegistration`, optional) — the non-N26 interworking
@@ -1243,7 +1247,8 @@ mod tests {
                 1,
                 None,
                 Some(("001", "01")),
-                EpsInterworkingInd::None
+                EpsInterworkingInd::None,
+                None
             )
             .await
         );
@@ -1322,7 +1327,8 @@ mod tests {
                 1,
                 Some("010203"),
                 Some(("001", "01")),
-                EpsInterworkingInd::None
+                EpsInterworkingInd::None,
+                None
             )
             .await,
             "the UECM registration must succeed against a 201"
@@ -1387,8 +1393,17 @@ mod tests {
         // inventing one would record the session as served somewhere it is not.
         seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert!(
-            !register_as_serving_smf(supi, 6, "internet", 1, None, None, EpsInterworkingInd::None)
-                .await
+            !register_as_serving_smf(
+                supi,
+                6,
+                "internet",
+                1,
+                None,
+                None,
+                EpsInterworkingInd::None,
+                None
+            )
+            .await
         );
         let after = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert!(
@@ -1544,7 +1559,8 @@ mod tests {
                 1,
                 None,
                 Some(("001", "01")),
-                EpsInterworkingInd::WithoutN26
+                EpsInterworkingInd::WithoutN26,
+                None
             )
             .await
         );
@@ -1575,7 +1591,8 @@ mod tests {
                 1,
                 None,
                 Some(("001", "01")),
-                EpsInterworkingInd::None
+                EpsInterworkingInd::None,
+                None
             )
             .await
         );
@@ -1601,7 +1618,8 @@ mod tests {
                 1,
                 None,
                 Some(("001", "01")),
-                EpsInterworkingInd::WithN26
+                EpsInterworkingInd::WithN26,
+                None
             )
             .await
         );

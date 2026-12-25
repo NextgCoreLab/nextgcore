@@ -402,6 +402,26 @@ impl UdrClient {
             }
         }
     }
+
+    /// The same for the SMF that had the PDU session (#2777).
+    fn tell_old_smf(&self, supi: &str, pdu_session_id: &str, callback_uri: &str, body: Value) {
+        match self {
+            UdrClient::Live => {
+                let wanted = pdu_session_id.to_string();
+                crate::notify_queue::send(crate::notify_queue::Notification {
+                    supi: supi.to_string(),
+                    callback: callback_uri.to_string(),
+                    body,
+                    what: "Deregistration notification to the SMF".to_string(),
+                    wanted: crate::notify_queue::Wanted::SessionNotRegisteredHere(wanted),
+                });
+            }
+            #[cfg(test)]
+            UdrClient::Mock(m) => {
+                m.send_dereg_notification(callback_uri, &body);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1096,6 +1116,53 @@ async fn registration_to_delete(
     }
 }
 
+/// Tell the SMF of the registration `prior` that the one in `new` has the PDU session now
+/// (#2777, TS 29.503 §5.3.2.2.4 step 2b), unless it is the same SMF or one of its set.
+async fn tell_old_smf(
+    supi: &str,
+    pdu_session_id: &str,
+    prior: &Value,
+    new: &Value,
+    client: &UdrClient,
+) {
+    let of = |doc: &Value| nf_of(doc, "smfInstanceId");
+    let (Some(old), Some(new_smf)) = (of(prior), of(new)) else {
+        return;
+    };
+    let callback = nf_of(prior, "deregCallbackUri").filter(|uri| !uri.is_empty());
+    let Some(callback) =
+        callback.filter(|_| !nextgcore_sbi::owner_binding::same_nf_instance_id(&old, &new_smf))
+    else {
+        return;
+    };
+    if consumer_gate::in_one_smf_set(prior, new).await {
+        return;
+    }
+    // §5.3.2.3.2 step 1.
+    let reason = if new["registrationReason"] == "SMF_CONTEXT_TRANSFERRED" {
+        "SMF_CONTEXT_TRANSFERRED"
+    } else if new["epdgInd"] == true {
+        "DUPLICATE_PDU_SESSION_EPDG"
+    } else {
+        "DUPLICATE_PDU_SESSION"
+    };
+    let mut body = json!({ "deregReason": reason, "newSmfInstanceId": new_smf });
+    if let Ok(psi) = pdu_session_id.parse::<u8>() {
+        body["pduSessionId"] = json!(psi);
+    }
+    client.tell_old_smf(supi, pdu_session_id, &callback, body);
+}
+
+/// The `deregCallbackUri` of the registration for the PDU session, as the UDR has it.
+pub(crate) async fn session_callback(
+    supi: &str,
+    pdu_session_id: &str,
+) -> Result<Option<String>, SbiResponse> {
+    let resource = smf_registration_resource(pdu_session_id);
+    let stored = read_context_resource(supi, &UdrClient::Live, &resource).await?;
+    Ok(stored.and_then(|doc| nf_of(&doc, "deregCallbackUri")))
+}
+
 /// Process an SMF registration PUT (udmd-03/01/06).
 pub async fn process_smf_registration(
     supi: &str,
@@ -1127,6 +1194,9 @@ pub async fn process_smf_registration(
         return resp;
     }
     drop(one_at_a_time);
+    if let Some(prior) = &prior {
+        tell_old_smf(supi, pdu_session_id, prior, body, client).await;
+    }
     // #2770: another SMF took over the PDU session; it may have been the old one's last.
     note_registered(supi, body, "smfInstanceId").await;
     if replaced.is_some() {

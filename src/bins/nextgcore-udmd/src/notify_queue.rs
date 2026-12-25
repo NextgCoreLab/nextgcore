@@ -33,6 +33,9 @@ pub(crate) enum Wanted {
     /// The AMF does not serve the UE over this access. It may have come back since: a
     /// late deregistration would end the new registration. Tried again when it fails.
     NotServedBy(String, UecmAccess),
+    /// The registration for this PDU session has another `deregCallbackUri`: the one told
+    /// has not registered it again. Tried again when it fails.
+    SessionNotRegisteredHere(String),
 }
 
 #[derive(Debug)]
@@ -137,7 +140,7 @@ async fn deliver(n: &Notification) -> bool {
     let what = &n.what;
     let target = nextgcore_sbi::log_redact::redact_last_segment(&n.callback);
     let tries = match n.wanted {
-        Wanted::NotServedBy(..) => TRIES,
+        Wanted::NotServedBy(..) | Wanted::SessionNotRegisteredHere(_) => TRIES,
         _ => 1,
     };
     for attempt in 1..=tries {
@@ -157,7 +160,7 @@ async fn deliver(n: &Notification) -> bool {
                 log::info!("{what} to {target} is not wanted any more: not sent");
                 return false;
             }
-            None => "the UDR does not say which AMF serves the UE".to_string(),
+            None => "the UDR does not say who serves the UE".to_string(),
         };
         log::warn!("{what} to {target} failed (try {attempt} of {tries}): {problem}");
     }
@@ -182,6 +185,10 @@ async fn is_wanted(n: &Notification, attempt: u32) -> Option<bool> {
             // may have stored one, so the UDR is asked.
             let serving = crate::uecm::registered_amf(&n.supi, *access, attempt > 1).await;
             Some(serving.ok()?.as_deref() != Some(amf.as_str()))
+        }
+        Wanted::SessionNotRegisteredHere(pdu_session_id) => {
+            let serving = crate::uecm::session_callback(&n.supi, pdu_session_id).await;
+            Some(serving.ok()?.as_ref() != Some(&n.callback))
         }
     }
 }
@@ -391,6 +398,50 @@ mod tests {
         assert_eq!(nextgcore_core::test_log::captured("tok-2776").len(), 0);
         std::env::remove_var("UDR_SBI_ADDR");
         std::env::remove_var("UDR_SBI_PORT");
+    }
+
+    /// #2777: an SMF that is busy is told again, unless it registered the session again
+    /// with the same callback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // serializes the global UDM state
+    async fn the_old_smf_is_told_until_it_answers_2777() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let supi = "imsi-001010000027765";
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let stored = Arc::new(Mutex::new("http://127.0.0.1:9/new".to_string()));
+        let serving = Arc::clone(&stored);
+        let (udr, udr_addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+                assert!(req.header.uri.ends_with("/smf-registrations/5"));
+                let doc = json!({ "deregCallbackUri": *serving.lock().unwrap() });
+                async move {
+                    SbiResponse::with_status(200).with_body(doc.to_string(), "application/json")
+                }
+            })
+            .await;
+        std::env::set_var("UDR_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDR_SBI_PORT", udr_addr.port().to_string());
+        let _short = crate::sdm_udr::RetryBaseForTest::set(200);
+        let (_smf, uri, seen, status) = consumer(503).await;
+        let gone = Wanted::SessionNotRegisteredHere("5".to_string());
+        let told = send(to(supi, &uri, 1, gone.clone()));
+        wait_until("a second try", || seen.lock().unwrap().len() >= 2).await;
+        status.store(204, Ordering::SeqCst);
+        assert_eq!(told.await, Ok(true));
+
+        status.store(503, Ordering::SeqCst);
+        seen.lock().unwrap().clear();
+        let told = send(to(supi, &uri, 2, gone));
+        wait_until("a first try", || !seen.lock().unwrap().is_empty()).await;
+        *stored.lock().unwrap() = uri.clone();
+        assert_eq!(told.await, Ok(false), "it has the session again");
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+        udr.stop().await.expect("stop");
     }
 
     #[tokio::test]
