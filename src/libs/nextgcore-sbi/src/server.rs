@@ -1044,10 +1044,15 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                 let resource_scope = verifier.resource_scopes.and_then(|scope_for| {
                     scope_for(&sbi_request.header.method, &sbi_request.header.uri)
                 });
-                match verifier
+                // #2912: and the token is the one of the NF at the other end.
+                let authorized = verifier
                     .authorize(auth, required_scope, resource_scope)
                     .await
-                {
+                    .and_then(|(sub, scope)| {
+                        crate::owner_binding::check_token_holder(&sbi_request, &sub)
+                            .map(|()| (sub, scope))
+                    });
+                match authorized {
                     // Record the identity THIS PROCESS verified, so a producer can
                     // bind authorization to the caller (issue #94).
                     Ok((sub, scope)) => {
