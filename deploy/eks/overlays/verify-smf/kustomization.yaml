@@ -1,0 +1,26 @@
+# verify-smf: one SMF, checked from all its interfaces. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-smf                           every case
+#   VERIFY_CASE=events k8s/demo-check.sh verify-smf        one of them (scenario.sh lists them)
+#
+#   smf.yaml           verify-smf, a pod with the stock SMF image that only waits, and a volume
+#   peer.pl            starts the SMF in it, and is the NFs, the UEs and the gNB around it
+#   scenario.sh        the run; see its header
+#   cases.txt          what each case must give
+#   recorded.txt       what a real SMF gave, before and after the fixes, for test-scenario.sh
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The base core is that of the demo base and is not touched. No Service, no port, no privilege,
+# no host path and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - smf.yaml
+configMapGenerator:
+  - name: verify-smf-peer
+    files:
+      - peer.pl
+generatorOptions:
+  disableNameSuffixHash: true

@@ -107,30 +107,116 @@ pub fn normalize_mnc3(mnc: &str) -> String {
     }
 }
 
-/// Check that the serving network name is entitled to the requesting consumer
-/// (AMF/SEAF) identity (ausfd-05).
-///
-/// TS 33.501 §6.1.2: "the AUSF shall check that the serving network name … is
-/// allowed for the requesting [AMF/SEAF]." TS 29.509 §6.1.7.3 maps a failure to
-/// 403 `SERVING_NETWORK_NOT_AUTHORIZED`.
-///
-/// DEFAULT-PERMISSIVE: when the consumer's PLMN set cannot be resolved (no
-/// OAuth2 access token / no NF profile) `consumer_plmns` is empty and the SNN
-/// is allowed. This preserves interop with peers that do not (yet) carry a
-/// token. Once the consumer PLMN set is known, the SNN's PLMN must be a member.
-pub fn snn_authorized_for_consumer(snn: &str, consumer_plmns: &[(String, String)]) -> bool {
-    if consumer_plmns.is_empty() {
-        // Consumer PLMN unknown -> permissive (do not break token-less peers).
-        return true;
+/// A PLMN or, with a NID, an SNPN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Network {
+    mcc: String,
+    /// 3 digits, as in a serving network name
+    mnc: String,
+    /// In lower case
+    nid: Option<String>,
+}
+
+impl Network {
+    fn new(mcc: &str, mnc: &str, nid: Option<&str>) -> Option<Self> {
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let valid = mcc.len() == 3 && matches!(mnc.len(), 2 | 3) && digits(mcc) && digits(mnc);
+        valid.then(|| Self {
+            mcc: mcc.to_string(),
+            mnc: normalize_mnc3(mnc),
+            nid: nid.map(str::to_ascii_lowercase),
+        })
     }
-    let (snn_mcc, snn_mnc) = match parse_snn_plmn(snn) {
-        Some(p) => p,
-        // Format already validated upstream; if it does not parse, stay permissive.
-        None => return true,
+
+    /// The network a serving network name names (TS 24.501 §9.12.1).
+    fn of_serving_network_name(snn: &str) -> Option<Self> {
+        let (mcc, mnc) = parse_snn_plmn(snn)?;
+        let nid = snn.split_once("3gppnetwork.org:").map(|(_, nid)| nid);
+        Self::new(&mcc, &mnc, nid)
+    }
+
+    /// `MCC-MNC` or `MCC-MNC-NID`, the NID 11 hexadecimal digits.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split('-');
+        let (mcc, mnc, nid) = (parts.next()?, parts.next()?, parts.next());
+        let nid_ok =
+            nid.is_none_or(|nid| nid.len() == 11 && nid.bytes().all(|b| b.is_ascii_hexdigit()));
+        if parts.next().is_some() || !nid_ok {
+            return None;
+        }
+        Self::new(mcc, mnc, nid)
+    }
+
+    /// The value of a `3gpp-Sbi-Originating-Network-Id` header (TS 29.500
+    /// §5.2.3.2.15). A list of values names no single network.
+    fn of_header(value: &str) -> Option<Self> {
+        if value.contains(',') {
+            return None;
+        }
+        Self::parse(value.split(';').next()?.trim())
+    }
+
+    /// A `PlmnId` or `PlmnIdNid` claim.
+    fn of_claim(claim: &serde_json::Value) -> Option<Self> {
+        let nid = match claim.get("nid") {
+            Some(nid) => Some(nid.as_str()?),
+            None => None,
+        };
+        Self::new(
+            claim.get("mcc")?.as_str()?,
+            claim.get("mnc")?.as_str()?,
+            nid,
+        )
+    }
+
+    fn same_plmn(&self, other: &Self) -> bool {
+        self.mcc == other.mcc && self.mnc == other.mnc
+    }
+}
+
+/// What tells the network of the AMF that asks for an authentication.
+#[derive(Debug, Default)]
+pub struct Requester<'a> {
+    /// The `3gpp-Sbi-Originating-Network-Id` header
+    pub header: Option<&'a str>,
+    /// The claims of its access token, which was verified
+    pub claims: Option<&'a serde_json::Value>,
+}
+
+/// Why the AMF may not use the serving network name `snn` (TS 33.501 §6.1.2).
+/// `None`: it may.
+///
+/// Everything that tells its network must fit the name. An access token tells
+/// the PLMN in `consumerPlmnId` and the SNPN in `consumerSnpnId` (TS 29.510
+/// §6.3.5.2.4); the first says nothing about a NID. Without any of them the
+/// name must be one of `configured`, if there are any.
+pub fn refuse_serving_network(
+    snn: &str,
+    requester: &Requester<'_>,
+    configured: &[Network],
+) -> Option<&'static str> {
+    let Some(named) = Network::of_serving_network_name(snn) else {
+        return Some("the serving network name names no network");
     };
-    consumer_plmns
-        .iter()
-        .any(|(mcc, mnc)| *mcc == snn_mcc && normalize_mnc3(mnc) == snn_mnc)
+    let claim = |name: &str| requester.claims.and_then(|claims| claims.get(name));
+    let (plmn, snpn) = (claim("consumerPlmnId"), claim("consumerSnpnId"));
+    if requester
+        .header
+        .is_some_and(|value| Network::of_header(value).as_ref() != Some(&named))
+    {
+        return Some("3gpp-Sbi-Originating-Network-Id names another network");
+    }
+    if plmn.is_some_and(|claim| !Network::of_claim(claim).is_some_and(|p| p.same_plmn(&named))) {
+        return Some("consumerPlmnId of the access token names another PLMN");
+    }
+    if snpn.is_some_and(|claim| Network::of_claim(claim).as_ref() != Some(&named)) {
+        return Some("consumerSnpnId of the access token names another SNPN");
+    }
+    let told = requester.header.is_some() || plmn.is_some() || snpn.is_some();
+    if !told && !configured.is_empty() && !configured.contains(&named) {
+        return Some("it is not one of ausf.serving_networks");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -270,23 +356,105 @@ mod tests {
         assert_eq!(parse_snn_plmn(""), None);
     }
 
+    /// #2650: each source of the AMF's network, alone and with the others.
     #[test]
-    fn test_snn_authorized_for_consumer() {
-        // ausfd-05: matching PLMN is authorized.
-        let snn = "5G:mnc093.mcc208.3gppnetwork.org";
-        let allowed = vec![("208".to_string(), "093".to_string())];
-        assert!(snn_authorized_for_consumer(snn, &allowed));
-
-        // 2-digit MNC in the consumer profile is normalized to the SNN's 3-digit form.
-        let snn2 = "5G:mnc093.mcc208.3gppnetwork.org";
-        let allowed2 = vec![("208".to_string(), "93".to_string())];
-        assert!(snn_authorized_for_consumer(snn2, &allowed2));
-
-        // Foreign PLMN is rejected.
-        let foreign = vec![("001".to_string(), "001".to_string())];
-        assert!(!snn_authorized_for_consumer(snn, &foreign));
-
-        // Empty consumer set -> default-permissive (token-less peers not broken).
-        assert!(snn_authorized_for_consumer(snn, &[]));
+    fn the_serving_network_name_fits_the_requester_2650() {
+        const PLMN: &str = "5G:mnc070.mcc999.3gppnetwork.org";
+        const SNPN: &str = "5G:mnc070.mcc999.3gppnetwork.org:000007ed9d5";
+        let list = |names: &[&str]| -> Vec<Network> {
+            names.iter().map(|n| Network::parse(n).unwrap()).collect()
+        };
+        let plmn =
+            |mcc: &str, mnc: &str| serde_json::json!({"consumerPlmnId": {"mcc": mcc, "mnc": mnc}});
+        let snpn = |nid: &str| serde_json::json!({"consumerSnpnId": {"mcc": "999", "mnc": "70", "nid": nid}});
+        let none = serde_json::json!({});
+        // name, header, claims, allowed
+        let cases = [
+            // both absent
+            (PLMN, None, none.clone(), true),
+            // the header: 2 or 3 digits of MNC, and what a SEPP adds
+            (PLMN, Some("999-70"), none.clone(), true),
+            (PLMN, Some("999-070"), none.clone(), true),
+            (
+                PLMN,
+                Some("999-70; src: SEPP-sepp.example.org"),
+                none.clone(),
+                true,
+            ),
+            (PLMN, Some("999-71"), none.clone(), false),
+            (PLMN, Some("999-700"), none.clone(), false),
+            (PLMN, Some("001-70"), none.clone(), false),
+            // malformed, repeated
+            (PLMN, Some(""), none.clone(), false),
+            (PLMN, Some("999"), none.clone(), false),
+            (PLMN, Some("999-7"), none.clone(), false),
+            (PLMN, Some("999-70-"), none.clone(), false),
+            (PLMN, Some("99970"), none.clone(), false),
+            (PLMN, Some("999-70, 001-01"), none.clone(), false),
+            (
+                PLMN,
+                Some("999-70; src: SCP-a.b, 001-01"),
+                none.clone(),
+                false,
+            ),
+            // an SNPN is not the PLMN it takes its ID from
+            (SNPN, Some("999-70-000007ed9d5"), none.clone(), true),
+            (SNPN, Some("999-70-000007ED9D5"), none.clone(), true),
+            (SNPN, Some("999-70-000007ed9d6"), none.clone(), false),
+            (SNPN, Some("999-70"), none.clone(), false),
+            (PLMN, Some("999-70-000007ed9d5"), none.clone(), false),
+            // the token
+            (PLMN, None, plmn("999", "70"), true),
+            (PLMN, None, plmn("999", "070"), true),
+            (PLMN, None, plmn("999", "71"), false),
+            (PLMN, None, plmn("", ""), false),
+            (
+                PLMN,
+                None,
+                serde_json::json!({"consumerPlmnId": "99970"}),
+                false,
+            ),
+            (SNPN, None, plmn("999", "70"), true),
+            (SNPN, None, snpn("000007ed9d5"), true),
+            (SNPN, None, snpn("000007ed9d6"), false),
+            (PLMN, None, snpn("000007ed9d5"), false),
+            // both: each must fit
+            (PLMN, Some("999-70"), plmn("999", "70"), true),
+            (PLMN, Some("999-70"), plmn("001", "01"), false),
+            (PLMN, Some("001-01"), plmn("999", "70"), false),
+            // not a claim of an access token
+            (
+                PLMN,
+                None,
+                serde_json::json!({"plmnList": [{"mcc": "001", "mnc": "01"}]}),
+                true,
+            ),
+        ];
+        for (snn, header, claims, allowed) in &cases {
+            let requester = Requester {
+                header: *header,
+                claims: Some(claims),
+            };
+            let refused = refuse_serving_network(snn, &requester, &[]);
+            assert_eq!(refused.is_none(), *allowed, "{snn} {header:?} {claims}");
+            // The configured list counts only when nothing tells the network.
+            let told = header.is_some() || claims.get("plmnList").is_none() && *claims != none;
+            let refused = refuse_serving_network(snn, &requester, &list(&["001-01"]));
+            assert_eq!(
+                refused.is_none(),
+                told && *allowed,
+                "{snn} {header:?} {claims}"
+            );
+        }
+        let nobody = Requester::default();
+        for (snn, names, allowed) in [
+            (PLMN, &["001-01", "999-70"][..], true),
+            (SNPN, &["999-70"], false),
+            (SNPN, &["999-70-000007ed9d5"], true),
+            (PLMN, &["999-70-000007ed9d5"], false),
+        ] {
+            let refused = refuse_serving_network(snn, &nobody, &list(names));
+            assert_eq!(refused.is_none(), allowed, "{snn} {names:?}");
+        }
     }
 }

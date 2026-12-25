@@ -1,0 +1,11 @@
+# The configuration of the AUSF of ausf-verify. No NRF: it registers nowhere and knows its UDM
+# from UDM_SBI_ADDR only. scenario.sh has no token, hence `require: false`; the listener is on
+# loopback.
+ausf:
+  serving_networks: ["999-70"]
+  sbi:
+    server:
+      - address: 127.0.0.1
+        port: 7777
+    oauth2:
+      require: false

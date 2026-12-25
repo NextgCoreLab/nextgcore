@@ -1,0 +1,49 @@
+# The requests of verify-nssf and what the NSSF must answer, given nssf.yaml.
+#
+#   name    of the request
+#   case    the VERIFY_CASE that sends it
+#   method  GET: a slice selection (TS 29.531 §6.1.3.2.3.1). PUT: an availability document
+#           (§6.2.3.2.3.1). POST: a subscription (§6.2.3.3.3.1). TOLD: no request, the number
+#           of notifications that were tried for a subscription
+#   of      the AMF whose document it is, or the subscription
+#   body    or the parameters of a GET; scenario.sh percent-encodes the values. @RUN@ is
+#           different in each run
+#   answer  the status, then the cause, or:
+#           of a selection the allowed, rejected and configured SSTs, and nrf= with the NRF
+#           if it is not the one of the serving PLMN;
+#           of availability data each entry as its TACs and TAC ranges = its SSTs, and closed=
+#           with the restricted SSTs of each home PLMN
+#
+# name  case  method  of  body  answer
+range-put  ranges  PUT  amf-ranges  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000101"},"supportedSnssaiList":[{"sst":1}],"taiRangeList":[{"plmnId":{"mcc":"999","mnc":"70"},"tacRangeList":[{"start":"000110","end":"00011f"},{"pattern":"^0002[0-9a-fA-F]{2}$"}]}]}]}  200 000101+000110-00011f+000200-0002ff=1 closed=001-01:2
+range-first  ranges  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}]}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000110"}  200 allowed=1 configured=1
+range-last  ranges  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}]}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"00011f"}  200 allowed=1 configured=1
+range-pattern  ranges  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}]}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"0002ff"}  200 allowed=1 configured=1
+range-outside  ranges  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true}],"requestedNssai":[{"sst":1}]}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000120"}  403 SNSSAI_NOT_SUPPORTED
+range-session  ranges  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":1},"roamingIndication":"LOCAL_BREAKOUT"}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000118"}  200 allowed=1
+range-wrong  ranges  PUT  amf-ranges  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000101"},"supportedSnssaiList":[{"sst":1}],"taiRangeList":[{"plmnId":{"mcc":"999","mnc":"70"},"tacRangeList":[{"start":"00011f","end":"000110"}]}]}]}  400 OPTIONAL_IE_INCORRECT
+change-first  changes  PUT  amf-changes  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000301"},"supportedSnssaiList":[{"sst":1}]},{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000302"},"supportedSnssaiList":[{"sst":1}]}]}  200 000301=1 closed=001-01:2 + 000302=1 closed=001-01:2
+change-sub-stays  changes  POST  -  {"nfNssaiAvailabilityUri":"http://127.0.0.1:9/@RUN@-stays/cb","event":"SNSSAI_STATUS_CHANGE_REPORT","supportedFeatures":"1","taiList":[{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000301"}]}  201 000301=1 closed=001-01:2
+change-sub-goes  changes  POST  -  {"nfNssaiAvailabilityUri":"http://127.0.0.1:9/@RUN@-goes/cb","event":"SNSSAI_STATUS_CHANGE_REPORT","supportedFeatures":"1","taiList":[{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000302"}]}  201 000302=1 closed=001-01:2
+change-same  changes  PUT  amf-changes  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000301"},"supportedSnssaiList":[{"sst":1}]},{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000302"},"supportedSnssaiList":[{"sst":1}]}]}  200 000301=1 closed=001-01:2 + 000302=1 closed=001-01:2
+change-quiet  changes  TOLD  goes  -  0
+change-gone  changes  PUT  amf-changes  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000301"},"supportedSnssaiList":[{"sst":1}]}]}  200 000301=1 closed=001-01:2
+change-told-goes  changes  TOLD  goes  -  1
+change-told-stays  changes  TOLD  stays  -  0
+merge-one  merged  PUT  amf-merged-1  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000401"},"supportedSnssaiList":[{"sst":1}]}]}  200 000401=1 closed=001-01:2
+merge-two  merged  PUT  amf-merged-2  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000401"},"supportedSnssaiList":[{"sst":1},{"sst":2}]}]}  200 000401=1,2 closed=001-01:2
+merge-sub  merged  POST  -  {"nfNssaiAvailabilityUri":"http://127.0.0.1:9/@RUN@-merged/cb","event":"SNSSAI_STATUS_CHANGE_REPORT","supportedFeatures":"1","taiList":[{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000401"}]}  201 000401=1,2 closed=001-01:2
+home-put  home-plmn  PUT  amf-home  {"supportedNssaiAvailabilityData":[{"tai":{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000501"},"supportedSnssaiList":[{"sst":1},{"sst":2}]}]}  200 000501=1,2 closed=001-01:2
+home-closed  home-plmn  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true},{"subscribedSnssai":{"sst":2},"defaultIndication":false}],"requestedNssai":[{"sst":1},{"sst":2}]}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000501"}&home-plmn-id={"mcc":"001","mnc":"01"}  200 allowed=1 rejected=2 configured=1
+home-open  home-plmn  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true},{"subscribedSnssai":{"sst":2},"defaultIndication":false}],"requestedNssai":[{"sst":1},{"sst":2}]}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000501"}&home-plmn-id={"mcc":"001","mnc":"02"}  200 allowed=1,2 configured=1,2
+home-closed-session  home-plmn  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":2},"roamingIndication":"LOCAL_BREAKOUT"}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000501"}&home-plmn-id={"mcc":"001","mnc":"01"}  403 SNSSAI_NOT_SUPPORTED
+home-open-session  home-plmn  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":2},"roamingIndication":"LOCAL_BREAKOUT"}&tai={"plmnId":{"mcc":"999","mnc":"70"},"tac":"000501"}&home-plmn-id={"mcc":"001","mnc":"02"}  200 allowed=2
+group-in-common  groups  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true,"subscribedNsSrgList":["a","b"]},{"subscribedSnssai":{"sst":2},"defaultIndication":false,"subscribedNsSrgList":["b"]},{"subscribedSnssai":{"sst":3},"defaultIndication":false,"subscribedNsSrgList":["a"]}],"requestedNssai":[{"sst":1},{"sst":2}],"ueSupNssrgInd":true}  200 allowed=1,2 configured=1,2,3
+group-of-two  groups  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true,"subscribedNsSrgList":["a","b"]},{"subscribedSnssai":{"sst":2},"defaultIndication":false,"subscribedNsSrgList":["b"]},{"subscribedSnssai":{"sst":3},"defaultIndication":false,"subscribedNsSrgList":["a"]}],"requestedNssai":[{"sst":1},{"sst":2},{"sst":3}],"ueSupNssrgInd":true}  200 allowed=1,2 configured=1,2,3
+group-none  groups  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true,"subscribedNsSrgList":["a","b"]},{"subscribedSnssai":{"sst":2},"defaultIndication":false,"subscribedNsSrgList":["b"]},{"subscribedSnssai":{"sst":3},"defaultIndication":false,"subscribedNsSrgList":["a"]}],"requestedNssai":[{"sst":3},{"sst":2}],"ueSupNssrgInd":true}  200 allowed=3 configured=1,2,3
+group-unknown  groups  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true,"subscribedNsSrgList":["a","b"]},{"subscribedSnssai":{"sst":2},"defaultIndication":false,"subscribedNsSrgList":["b"]},{"subscribedSnssai":{"sst":3},"defaultIndication":false,"subscribedNsSrgList":["a"]}],"requestedNssai":[{"sst":1}]}  200 allowed=1 configured=1
+group-absent  groups  GET  -  slice-info-request-for-registration={"subscribedNssai":[{"subscribedSnssai":{"sst":1},"defaultIndication":true},{"subscribedSnssai":{"sst":2},"defaultIndication":false},{"subscribedSnssai":{"sst":3},"defaultIndication":false}],"requestedNssai":[{"sst":3},{"sst":2}]}  200 allowed=3,2 configured=1,2,3
+home-routed  home-nssf  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":1},"homeSnssai":{"sst":5},"roamingIndication":"HOME_ROUTED_ROAMING"}&home-plmn-id={"mcc":"001","mnc":"02"}  200 allowed=1 nrf=https://slice5.home:7777
+home-breakout  home-nssf  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":1},"homeSnssai":{"sst":5},"roamingIndication":"LOCAL_BREAKOUT"}&home-plmn-id={"mcc":"001","mnc":"02"}  200 allowed=1
+home-no-slice  home-nssf  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":1},"homeSnssai":{"sst":4},"roamingIndication":"HOME_ROUTED_ROAMING"}&home-plmn-id={"mcc":"001","mnc":"02"}  403 SNSSAI_NOT_SUPPORTED
+home-no-nssf  home-nssf  GET  -  slice-info-request-for-pdu-session={"sNssai":{"sst":1},"homeSnssai":{"sst":5},"roamingIndication":"HOME_ROUTED_ROAMING"}&home-plmn-id={"mcc":"001","mnc":"03"}  504 TARGET_NF_NOT_REACHABLE

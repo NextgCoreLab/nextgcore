@@ -8,8 +8,8 @@
 //!   [`AcrDetermReq`] (§6.5.5.2.2), [`AcrInitReq`] (§6.5.5.2.3) and
 //!   [`AcrDecReq`] (§6.5.5.2.4). Success is **204 No Content** (no response
 //!   body) per the API tables (§8.x), so there are no `*Resp` body types.
-//! * `eees-eelmanagedacr` (**TS 29.558 §8.8**): [`EELACRReq`] (§8.8.6.2.2) /
-//!   [`EELACRResp`] (§8.8.6.2.3).
+//! * `eees-eelmanagedacr` (**TS 29.558 §8.8**): [`EELACRReq`] (§8.8.6.2.2), which is
+//!   checked and answered 501 (#3037).
 //! * `eees-acrstatus-update` (**TS 29.558 §8.9**): [`ACRUpdateData`]
 //!   (§8.9.6.2.2), with [`ACRDataStatus`] (§8.9.6.2.3) as the optional
 //!   response body.
@@ -67,11 +67,13 @@ pub struct EecCtxtReloc {
     pub eec_ctxt_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub s_ees_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `sEecEndpoint` in the OpenAPI file, `sEesEndpoint` in Table 6.5.5.2.5-1.
+    #[serde(alias = "sEesEndpoint", skip_serializing_if = "Option::is_none")]
     pub s_eec_endpoint: Option<EndPoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub t_ees_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// `tEecEndpoint` in the OpenAPI file, `tEesEndpoint` in the table.
+    #[serde(alias = "tEesEndpoint", skip_serializing_if = "Option::is_none")]
     pub t_eec_endpoint: Option<EndPoint>,
 }
 
@@ -259,20 +261,6 @@ pub struct EELACRReq {
     pub supp_feat: Option<String>,
 }
 
-/// `EELACRResp` (TS 29.558 §8.8.6.2.3) — response body of
-/// `Eees_EELManagedACR_Request`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct EELACRResp {
-    /// URI via which the Application Context can be accessed for ACT
-    /// (included if not received in the request).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub app_ctxt_store_addr: Option<String>,
-    /// Negotiated supported features.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub supp_feat: Option<String>,
-}
-
 /// `ACTStatusSubsc` (`TS29558_Eees_EELManagedACR.yaml`, `ACTStatusSubsc`) — a
 /// subscription to ACT status reporting (#106, TS 29.558 §5.11).
 ///
@@ -433,7 +421,7 @@ pub struct AcrState {
     /// change): no context was transferred to it, so it has none to remove.
     pub transferred_cntx_ids: Option<Vec<String>>,
     /// The `cntxId`s of the UE's EEC contexts this EES held when it ran this
-    /// ACR as its S-EES (determine, initiate, declare or EEL-managed ACR).
+    /// ACR as its S-EES (determine, initiate or declare).
     /// They are the UE's live contexts, the source of this ACR, so they
     /// cannot be the transferred context of an ACR reported later (R4 sweep:
     /// a retransmitted S-EAS report in a ping-pong A->B->A would otherwise
@@ -447,6 +435,12 @@ pub struct AcrState {
     /// When the ACR got its result, as an EES-wide sequence number (0 while
     /// in progress): the oldest finished records are the first pruned.
     pub finished_seq: u64,
+    /// #3038: the verified consumer whose request made this record, for its share of the
+    /// store. `None` without a verified identity.
+    pub stored_by: Option<String>,
+    /// When the record was last written, in seconds of the epoch: its lifetime counts
+    /// from here.
+    pub stored_at: i64,
 }
 
 /// Error outcomes from ACR context operations.
@@ -456,6 +450,8 @@ pub enum AcrContextError {
     SEasNotFound,
     /// No eligible T-EAS found in the registered pool → 503.
     NoTEasAvailable,
+    /// No place for another ACR record (#3038) → 507.
+    Capacity,
     /// Internal lock failure → 500.
     Internal,
 }

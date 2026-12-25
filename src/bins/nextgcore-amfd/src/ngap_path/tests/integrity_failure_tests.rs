@@ -42,7 +42,7 @@ fn hxres_star() -> [u8; 16] {
     out
 }
 
-async fn authenticating_ausf() -> (nextgcore_sbi::server::SbiServer, u16) {
+pub(super) async fn authenticating_ausf() -> (nextgcore_sbi::server::SbiServer, u16) {
     let (server, port, _) = recording_ausf().await;
     (server, port)
 }
@@ -68,11 +68,7 @@ async fn recording_ausf() -> (
         },
     })
     .to_string();
-    let confirmation = serde_json::json!({
-        "authResult": "AUTHENTICATION_SUCCESS",
-        "kseaf": hex::encode([0x77u8; 32]),
-    })
-    .to_string();
+    let authentications = super::plain_5gmm_gate_tests::Authentications::default();
     let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
     let server = nextgcore_sbi::server::SbiServer::on_listener(
         nextgcore_sbi::server::SbiServerConfig::new(addr),
@@ -80,7 +76,7 @@ async fn recording_ausf() -> (
     );
     server
         .start(move |req: SReq| {
-            let (vector, confirmation) = (vector.clone(), confirmation.clone());
+            let (vector, authentications) = (vector.clone(), authentications.clone());
             let sink = Arc::clone(&sink);
             async move {
                 if req.header.uri.ends_with("/ue-authentications") {
@@ -93,14 +89,12 @@ async fn recording_ausf() -> (
                     sink.lock().expect("sink").push(body);
                 }
                 if req.header.uri.ends_with("/5g-aka-confirmation") {
-                    SResp::with_status(200).with_body(confirmation, "application/json")
+                    SResp::with_status(200)
+                        .with_body(authentications.confirm(&req.header.uri), "application/json")
                 } else if req.header.uri.ends_with("/ue-authentications") {
                     SResp::with_status(201)
                         .with_body(vector, "application/json")
-                        .with_header(
-                            "location",
-                            "http://127.0.0.1/nausf-auth/v1/ue-authentications/ctx-2370",
-                        )
+                        .with_header("location", authentications.start(&req))
                 } else {
                     SResp::with_status(404)
                 }
@@ -167,7 +161,7 @@ pub(super) fn initial_ue_message(ran_ue_ngap_id: u32, nas: Vec<u8>) -> Vec<u8> {
     })
 }
 
-fn authentication_response() -> Vec<u8> {
+pub(super) fn authentication_response() -> Vec<u8> {
     let mut nas = vec![
         0x7E,
         security_header::PLAIN_NAS_MESSAGE,
@@ -243,7 +237,7 @@ fn sent(server: &mut NgapServer) -> Vec<Sent> {
         .collect()
 }
 
-fn downlink_nas(server: &mut NgapServer) -> Vec<Vec<u8>> {
+pub(super) fn downlink_nas(server: &mut NgapServer) -> Vec<Vec<u8>> {
     sent(server)
         .into_iter()
         .filter_map(|s| match s {
@@ -253,7 +247,7 @@ fn downlink_nas(server: &mut NgapServer) -> Vec<Vec<u8>> {
         .collect()
 }
 
-async fn uplink(server: &mut NgapServer, id: u64, ran: u32, nas: &[u8]) {
+pub(super) async fn uplink(server: &mut NgapServer, id: u64, ran: u32, nas: &[u8]) {
     server
         .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(id, ran, nas))
         .await
@@ -275,7 +269,7 @@ fn secure_exchange(server: &NgapServer, id: u64) -> bool {
 }
 
 /// Build a plain GUTI REGISTRATION REQUEST matching `super::local_guami()`.
-fn local_guti_registration_request(reg_type: u8, tmsi: u32) -> Vec<u8> {
+pub(super) fn local_guti_registration_request(reg_type: u8, tmsi: u32) -> Vec<u8> {
     let g = super::local_guami();
     let set_hi = (g.amf_id.set >> 2) as u8;
     let set_lo_ptr = (((g.amf_id.set & 0x03) as u8) << 6) | (g.amf_id.pointer & 0x3F);
@@ -301,7 +295,7 @@ fn local_guti_registration_request(reg_type: u8, tmsi: u32) -> Vec<u8> {
 /// Seed a registered UE with a real 5G NAS security context (NIA2/NEA2) whose
 /// `secure_exchange` flag is `established`, and whose `current_guti` matches
 /// `local_guti_registration_request(_, tmsi)`.
-fn seed_secured_ue(
+pub(super) fn seed_secured_ue(
     server: &mut NgapServer,
     id: u64,
     ran: u32,
@@ -1900,7 +1894,7 @@ async fn reauthentication_without_a_suci_authenticates_the_supi() {
 
 /// The plain SERVICE REQUEST of UE `tmsi` (TS 24.501 §8.2.16): service type "data" (1),
 /// ngKSI 0, its 5G-S-TMSI under `super::local_guami()`, then `ies`.
-fn service_request_for(tmsi: u32, ies: &[u8]) -> Vec<u8> {
+pub(super) fn service_request_for(tmsi: u32, ies: &[u8]) -> Vec<u8> {
     let g = super::local_guami();
     let set_hi = (g.amf_id.set >> 2) as u8;
     let set_lo_ptr = (((g.amf_id.set & 0x03) as u8) << 6) | (g.amf_id.pointer & 0x3F);
@@ -2331,22 +2325,27 @@ fn emergency_only_session_ies_keep_the_emergency_session_at_most() {
     };
     // No IEs of the UE's own: the status still goes out, with the emergency session.
     assert_eq!(
-        emergency_only_session_ies(ies(None, None), 5),
+        emergency_only_session_ies(ies(None, None), Some(5)),
         ies(None, Some(1 << 5))
     );
     assert_eq!(
-        emergency_only_session_ies(ies(Some(0b110_0000), Some(0b110_0000)), 5),
+        emergency_only_session_ies(ies(Some(0b110_0000), Some(0b110_0000)), Some(5)),
         ies(Some(1 << 5), Some(1 << 5))
     );
     // An emergency session the UE reports inactive is not kept.
     assert_eq!(
-        emergency_only_session_ies(ies(None, Some(1 << 6)), 5),
+        emergency_only_session_ies(ies(None, Some(1 << 6)), Some(5)),
         ies(None, Some(0))
+    );
+    // Without an emergency session none is kept.
+    assert_eq!(
+        emergency_only_session_ies(ies(Some(1 << 6), Some(1 << 6)), None),
+        ies(Some(0), Some(0))
     );
     // And the plan releases every other held session.
     let plan = plan_service_request_sessions(
         &[5, 6, 7],
-        emergency_only_session_ies(ies(Some(1 << 6), None), 5),
+        emergency_only_session_ies(ies(Some(1 << 6), None), Some(5)),
         &[],
     );
     assert_eq!(plan.release, vec![6, 7]);
@@ -3766,7 +3765,7 @@ async fn updates_to_the_stored_context_during_the_authentication_are_kept() {
 // ---------------------------------------------------------------------------
 
 /// The K_gNB of TS 33.501 Annex A.9 for 3GPP access: KDF(K_AMF, uplink NAS COUNT).
-fn kgnb_from(kamf: &[u8; 32], ul_count: u32) -> [u8; 32] {
+pub(super) fn kgnb_from(kamf: &[u8; 32], ul_count: u32) -> [u8; 32] {
     nextgcore_crypt::kdf::nextgcore_kdf_kgnb_and_kn3iwf(kamf, ul_count, ACCESS_TYPE_3GPP)
 }
 

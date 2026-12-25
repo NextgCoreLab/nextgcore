@@ -108,9 +108,7 @@ pub fn build_udm_nf_profile(
             });
             // #1866: the NRF grants this service's token only to these types
             // (TS 29.510 Table 6.1.6.2.3-1), narrowed to the profile's below.
-            if let Some(types) = crate::consumer_gate::service_allowed_nf_types(name) {
-                service["allowedNfTypes"] = serde_json::json!(types);
-            }
+            service["allowedNfTypes"] = crate::consumer_gate::service_consumers(name).into();
             service
         })
         .collect();
@@ -130,10 +128,6 @@ pub fn build_udm_nf_profile(
     // `allowed_nf_types` has to reach each service.
     for name in nextgcore_sbi::nf_profiles::narrow_services_to_profile(&mut profile) {
         log::warn!("{name} is not registered: allowed_nf_types admits none of its consumers");
-    }
-    // A list that differs from the default is the operator's own: registered as it is.
-    if config.allowed_nf_types == NfProfileConfig::default().allowed_nf_types {
-        profile = nextgcore_sbi::nf_profiles::visible_to_nwdaf(profile);
     }
     profile
 }
@@ -975,18 +969,32 @@ pub async fn udm_amf_send_mt_ue_context_info(
         .map_err(|e| format!("Namf_MT request to AMF failed: {e}"))
 }
 
-/// DELETE the UDR authentication-status resource for a SUPI (#84 `DeleteAuth`).
+fn auth_status_path(supi: &str, serving_network_name: &str) -> String {
+    format!(
+        "/nudr-dr/v2/subscription-data/{supi}/authentication-data/authentication-status/\
+         {serving_network_name}"
+    )
+}
+
+/// GET the authentication status of `supi` in one serving network (TS 29.505 §5.2.24A).
+pub async fn udm_nudr_dr_query_auth_status(
+    supi: &str,
+    serving_network_name: &str,
+) -> Result<SbiResponse, String> {
+    let path = auth_status_path(supi, serving_network_name);
+    udm_sbi_discover_and_send_nudr_dr(0, 0, SbiRequest::get(&path)).await
+}
+
+/// DELETE the authentication status of `supi` in one serving network (TS 29.505
+/// §5.2.24A), which `DeleteAuth` ends (TS 29.503 §5.4.2.3.3). That of another serving
+/// network stays (#2787).
 ///
-/// TS 29.503 §5.4.2.3.3: `DeleteAuth` removes the authentication result the UDM
-/// stored on `ConfirmAuth`, which lives in the UDR
-/// (`authentication-data/authentication-status`, TS 29.505 §6.3.3). The
-/// collection form is addressed because the UDM stores one status per serving
-/// network and an `authEventId` names the UDM's own resource, not a network.
-///
-/// Builds: `DELETE /nudr-dr/v2/subscription-data/{supi}/authentication-data/authentication-status`
-pub async fn udm_nudr_dr_send_auth_status_delete(supi: &str) -> Result<SbiResponse, String> {
-    let path =
-        format!("/nudr-dr/v2/subscription-data/{supi}/authentication-data/authentication-status");
+/// Builds: `DELETE /nudr-dr/v2/subscription-data/{supi}/authentication-data/authentication-status/{snn}`
+pub async fn udm_nudr_dr_send_auth_status_delete(
+    supi: &str,
+    serving_network_name: &str,
+) -> Result<SbiResponse, String> {
+    let path = auth_status_path(supi, serving_network_name);
     udm_sbi_discover_and_send_nudr_dr(0, 0, SbiRequest::delete(&path)).await
 }
 
@@ -1014,16 +1022,6 @@ fn parse_callback_uri(uri: &str) -> Option<(String, u16, String)> {
         None => (authority.to_string(), default_port),
     };
     Some((host, port, path))
-}
-
-/// POST a `DeregistrationData` to an old AMF's deregistration callback URI
-/// (udmd-02, TS 29.503 §5.3.2.3.2). Best-effort: the caller logs failures and
-/// does not fail the new registration.
-pub async fn udm_sbi_send_dereg_notification(
-    callback_uri: &str,
-    body: &serde_json::Value,
-) -> Result<SbiResponse, String> {
-    udm_sbi_send_callback_notification(callback_uri, body).await
 }
 
 /// POST a notification body to an absolute `callbackReference` supplied by a

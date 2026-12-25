@@ -135,6 +135,27 @@ A **directive** (§5), the same shape every SEN2 success response has:
   `500 INSUFFICIENT_RESOURCES` (the TS 29.500 Table 5.2.7.2-1 pairing).
 - senfd may restrict which `seneId`s may set up (`senf.sen2.sene_ids`
   in its configuration). A refused `seneId` gets `403 SENE_NOT_ALLOWED`.
+- **A session belongs to the caller that set it up**: the verified subject
+  of its access token, else the identity of its client certificate (NF
+  instance id, URI SAN or DNS SAN). A report or a new setup for that
+  `seneId` from any other caller gets `403 SENE_NOT_ALLOWED`, changes
+  nothing and spends none of the SenE's request rate, until the session
+  expires. A gNB therefore keeps its identity across a restart. A session
+  set up without a token and a certificate (the development profile) has no
+  owner.
+- `senf.sen2.sene_identities` maps each `seneId` to the one identity that may
+  use it, and refuses a `seneId` it does not name. senfd does not start
+  without it under the production SBI profile.
+
+### 3.4 Which SenEs are ACTIVE
+
+While the sensing window of a subscription is open, senfd keeps every SenE
+ACTIVE whose sensing range reaches one of the requested areas (the target
+area and the areas of the event conditions), whatever is tracked. A tracked
+object adds the SenEs it is near or heading for. A SenE that is needed for
+neither is IDLE. Without `senf.tracking.origin` senfd cannot place the areas,
+and every SenE is ACTIVE. The demos `d442a-senf-tracking` and
+`d442s-sense-to-connect` select by the tracked objects only.
 
 ## 4. `POST /sen2/v0/reports`
 
@@ -223,7 +244,8 @@ tracker sees nothing, and only the refusal counter
 3. JSON syntax, member types, mandatory and conditional members
    (`sigma.dopplerMps` if and only if `dopplerMps`), string patterns
    (`seneId`, `nci`), no unknown members: `400 INVALID_MSG_FORMAT`.
-4. Rate (§7): `429 REPORT_RATE_EXCEEDED`.
+4. The caller may use the `seneId` (§3.3): `403 SENE_NOT_ALLOWED`; then the
+   rate (§7): `429 REPORT_RATE_EXCEEDED`.
 5. Session: `409 SETUP_REQUIRED`.
 6. `detections` length: `400 TOO_MANY_DETECTIONS`.
 7. Value ranges: `400 VALUE_OUT_OF_RANGE`.
@@ -399,7 +421,7 @@ the rest of this page:
 | 400 | `DUPLICATE_SEQ` | `seq` already accepted in this session | As above |
 | 401 | (security policy) | No token under `oauth2_required` | Get a token, retry the setup |
 | 403 | `insufficient_scope` / (policy) | Wrong audience or scope | Fix configuration; bounded retry |
-| 403 | `SENE_NOT_ALLOWED` | Setup from a `seneId` senfd refuses | Bounded retry of the setup |
+| 403 | `SENE_NOT_ALLOWED` | Setup from a `seneId` senfd refuses, or a setup or report from another caller than the `seneId`'s (§3.3) | Bounded retry of the setup |
 | 409 | `SETUP_REQUIRED` | Report with no live session (never set up, expired, senfd restarted) | Send a setup; `seq` restarts at 0 |
 | 413 | `MAX_JSON_SIZE_EXCEEDED` | Body over 64 KiB | Drop the report |
 | 429 | `REPORT_RATE_EXCEEDED` | Over the rate in §7; `Retry-After: 1` | Drop the report (sensing data is perishable), resume at the next period |

@@ -4,7 +4,8 @@
 #
 #   k8s/demo-check.sh verify-n32                      every case
 #   VERIFY_CASE=redirect k8s/demo-check.sh verify-n32    one of them (cases.txt)
-#   VERIFY_CASE=tls k8s/demo-check.sh verify-n32         every case but prins
+#   VERIFY_CASE=tls k8s/demo-check.sh verify-n32         every case but prins and recovery
+#   VERIFY_CASE=recovery k8s/demo-check.sh verify-n32    a SEPP that starts late or again
 #
 #   sepp.yaml          the home SEPP (PLMN 999-70) with two home NFs beside it, the
 #                      visited SEPP (001-01), and n32-peer, a pod with curl and the

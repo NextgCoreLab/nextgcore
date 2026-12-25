@@ -324,7 +324,8 @@ async fn release_one_unrecoverable(sm_context_ref: &str, status_uri: &str, reaso
             log::warn!(
                 "releasing sm_context_ref={sm_context_ref} after {reason}: PDU Session \
                  Release Command #39 (reactivation requested) to {supi} PSI {psi} via {status_uri}",
-                status_uri = nextgcore_sbi::log_redact::redact_last_segment(status_uri)
+                status_uri = nextgcore_sbi::log_redact::redact_last_segment(status_uri),
+                supi = crate::context::log_ue(&supi)
             );
             crate::release_for_reactivation(sm_context_ref, status_uri, &supi, psi).await;
         }

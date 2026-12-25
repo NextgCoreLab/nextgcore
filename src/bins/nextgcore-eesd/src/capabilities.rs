@@ -49,21 +49,21 @@ use crate::types::{EasProfile, EndPoint};
 /// * `EEC_INITIATED` — `eees-appctxtreloc` determine / initiate / declare.
 /// * `EEC_EXECUTED_VIA_TARGET_EES` — this EES can act as the **target** EES: the
 ///   TS 29.558 §5.10 EEC-context pull landed in #105.
+/// * `EEC_EXECUTED_VIA_SOURCE_EES` — this EES pushes the EEC context to the T-EES when
+///   an ACR Initiate names one (#3036).
 /// * `SOURCE_EAS_DECIDED` — `eees-acr-param` and `eees-acrstatus-update` accept
 ///   the S-EAS's decision and its outcome.
-/// * `EEL_MANAGED_ACR` — `eees-eel-acr/request-eelacr`.
 ///
-/// Deliberately **absent**: `EEC_EXECUTED_VIA_SOURCE_EES` and
-/// `SOURCE_EES_EXECUTED`. Both require this EES to act as the *source* and push
-/// an EEC context to a target EES, and only the pull half exists — the push
-/// counterpart is a known open gap. Advertising them would make an EES claim a
-/// scenario it would then fail to execute, which is worse than advertising
-/// fewer.
+/// Deliberately **absent**: `EEL_MANAGED_ACR` (#3037), since this EES has no store for
+/// the application context and no transfer of it to a T-EAS (TS 23.558 §8.8.3.6); and
+/// `SOURCE_EES_EXECUTED`, in which the S-EES itself detects the need of an ACR and decides
+/// on it: this EES does not. Advertising them would make an EES claim a scenario it
+/// would then fail to execute, which is worse than advertising fewer.
 pub const EES_SUPPORTED_ACR_SCENARIOS: &[&str] = &[
     "EEC_INITIATED",
+    "EEC_EXECUTED_VIA_SOURCE_EES",
     "EEC_EXECUTED_VIA_TARGET_EES",
     "SOURCE_EAS_DECIDED",
-    "EEL_MANAGED_ACR",
 ];
 
 /// `EasInfoProvReqType` value: the EEC announces the ACR scenarios it selected.
@@ -420,10 +420,13 @@ mod tests {
         // The EEC's order is preserved.
         assert_eq!(
             select_acr_scenarios(Some(&[
-                "EEL_MANAGED_ACR".to_string(),
+                "SOURCE_EAS_DECIDED".to_string(),
                 "EEC_INITIATED".to_string()
             ])),
-            vec!["EEL_MANAGED_ACR".to_string(), "EEC_INITIATED".to_string()]
+            vec![
+                "SOURCE_EAS_DECIDED".to_string(),
+                "EEC_INITIATED".to_string()
+            ]
         );
         // A scenario needing the source-side context push is dropped.
         assert_eq!(
@@ -448,13 +451,9 @@ mod tests {
     /// whole enumeration.
     #[test]
     fn unsupported_acr_scenarios_are_not_advertised() {
-        for never in ["EEC_EXECUTED_VIA_SOURCE_EES", "SOURCE_EES_EXECUTED"] {
-            assert!(
-                !EES_SUPPORTED_ACR_SCENARIOS.contains(&never),
-                "{never} needs a source-side EEC-context push, which this EES does not have"
-            );
-        }
-        assert!(EES_SUPPORTED_ACR_SCENARIOS.contains(&"EEL_MANAGED_ACR"));
+        // It needs an S-EES that detects the need of an ACR itself.
+        assert!(!EES_SUPPORTED_ACR_SCENARIOS.contains(&"SOURCE_EES_EXECUTED"));
+        assert!(!EES_SUPPORTED_ACR_SCENARIOS.contains(&"EEL_MANAGED_ACR"));
     }
 
     /// The request body parses from the spec spelling, including members this

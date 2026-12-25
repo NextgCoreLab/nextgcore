@@ -1521,6 +1521,9 @@ pub struct PdrParams {
     pub source_interface_type: Option<u8>,
 }
 
+/// [`PdrParams::f_teid`] for an IPv4 F-TEID that the UPF chooses, for this PDR alone.
+pub const CHOOSE_F_TEID: (u32, Option<[u8; 4]>, Option<[u8; 16]>) = (0, None, None);
+
 /// Build Create PDR IE
 pub fn build_create_pdr(params: &PdrParams) -> Vec<u8> {
     let mut builder = PfcpMessageBuilder::new();
@@ -1540,6 +1543,9 @@ pub fn build_create_pdr(params: &PdrParams) -> Vec<u8> {
     // F-TEID
     if let Some(id) = params.f_teid_choose {
         pdi_builder.add_f_teid(0, Some([0; 4]), None, Some(id));
+    } else if params.f_teid == Some(CHOOSE_F_TEID) {
+        // V4 and CH (TS 29.244 §8.2.3), and nothing after them.
+        pdi_builder.add_tlv(pfcp_ie::F_TEID, &[0x05]);
     } else if let Some((teid, ipv4, ipv6)) = params.f_teid {
         pdi_builder.add_f_teid(teid, ipv4, ipv6, None);
     }
@@ -2323,7 +2329,7 @@ mod tests {
     /// CH, CHID) and the CHOOSE ID, with no TEID or address -- the shape upfd's parser
     /// reads, so PDRs sharing the CHOOSE ID get one F-TEID.
     #[test]
-    fn a_choose_f_teid_with_a_choose_id_carries_no_teid_or_address() {
+    fn a_choose_f_teid_carries_no_teid_or_address() {
         let mut b = PfcpMessageBuilder::new();
         b.add_f_teid(0, Some([0; 4]), None, Some(0x82));
         assert_eq!(b.build(), vec![0, 21, 0, 2, 0x0D, 0x82]);
@@ -2338,6 +2344,16 @@ mod tests {
             crate::pfcp_path::find_ie(pdi, pfcp_ie::F_TEID),
             Some(&[0x0D, 7][..]),
             "the CHOOSE wins over a fixed F-TEID"
+        );
+        // #3259: for one PDR alone, V4 and CH and nothing else.
+        let pdr = build_create_pdr(&PdrParams {
+            f_teid: Some(CHOOSE_F_TEID),
+            ..Default::default()
+        });
+        let pdi = crate::pfcp_path::find_ie(&pdr, pfcp_ie::PDI).expect("PDI");
+        assert_eq!(
+            crate::pfcp_path::find_ie(pdi, pfcp_ie::F_TEID),
+            Some(&[0x05][..])
         );
     }
 
@@ -2481,8 +2497,8 @@ mod tests {
         let ul_pdr = PdrParams {
             pdr_id: 1,
             precedence: 100,
-            source_interface: 0,                                     // Access
-            f_teid: Some((0, None, None)),                           // teid=0: UPF allocates
+            source_interface: 0, // Access
+            f_teid: Some(CHOOSE_F_TEID),
             ue_ip_address: Some((Some([10, 45, 0, 2]), None, true)), // source
             outer_header_removal: Some(0),                           // GTP-U/UDP/IPv4
             far_id: Some(1),
@@ -2493,17 +2509,17 @@ mod tests {
         let data = build_create_pdr(&ul_pdr);
 
         #[rustfmt::skip]
-        let expected: [u8; 67] = [
+        let expected: [u8; 63] = [
             // PDR ID (type 56, len 2): 1
             0x00, 0x38, 0x00, 0x02, 0x00, 0x01,
             // Precedence (type 29, len 4): 100
             0x00, 0x1D, 0x00, 0x04, 0x00, 0x00, 0x00, 0x64,
-            // PDI (type 2, grouped, len 28)
-            0x00, 0x02, 0x00, 0x1C,
+            // PDI (type 2, grouped, len 24)
+            0x00, 0x02, 0x00, 0x18,
             //   Source Interface (type 20, len 1): 0 = Access (§8.2.2)
             0x00, 0x14, 0x00, 0x01, 0x00,
-            //   F-TEID (type 21, len 5): flags 0x00, TEID 0 (§8.2.3)
-            0x00, 0x15, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
+            //   F-TEID (type 21, len 1): flags CH and V4 (§8.2.3)
+            0x00, 0x15, 0x00, 0x01, 0x05,
             //   UE IP Address (type 93, len 5): flags 0x02 = V4, S/D=0
             //   (SOURCE, §8.2.62) + 10.45.0.2
             0x00, 0x5D, 0x00, 0x05, 0x02, 0x0A, 0x2D, 0x00, 0x02,
@@ -2523,12 +2539,12 @@ mod tests {
 
         // Explicit anchor on the full UE IP Address IE TLV and its flags byte:
         assert_eq!(
-            &data[32..41],
+            &data[28..37],
             &[0x00, 0x5D, 0x00, 0x05, 0x02, 0x0A, 0x2D, 0x00, 0x02],
             "UL UE IP Address IE TLV must advertise S/D=0 (Source)"
         );
         assert_eq!(
-            data[36], 0x02,
+            data[32], 0x02,
             "UL UE IP Address value[0] must be 0x02 (V4, S/D=0)"
         );
     }

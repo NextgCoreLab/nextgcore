@@ -429,7 +429,7 @@ pub struct AcrMgntEventReport {
     pub ue_id: Option<serde_json::Value>,
     /// Selected ACR scenarios (`SelectedACRScenarios`, yaml:576-580, minItems 1;
     /// passthrough).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "selACRScen", skip_serializing_if = "Option::is_none")]
     pub sel_acr_scen: Option<Vec<serde_json::Value>>,
     /// EAS-in-bundle information (`EasInBundleInfo`, yaml:581-586, minItems 1;
     /// passthrough).
@@ -541,6 +541,13 @@ pub struct EECContext {
     /// EAS may report the ACT result that ties this context to its ACR.
     #[serde(skip)]
     pub pushed_tgt_eas: Option<crate::types::EndPoint>,
+    /// Not on the wire: the EES it came from (#3038).
+    #[serde(skip)]
+    pub pushed_by: Option<String>,
+    /// Not on the wire: when it was stored, or its EEC last seen registered here, in
+    /// seconds of the epoch (#3038).
+    #[serde(skip)]
+    pub seen_at: i64,
 }
 
 /// `SessionContexts` (TS29558_Eees_EECContextRelocation.yaml:140-151).
@@ -1136,6 +1143,8 @@ mod tests {
                 eec_srv_cont_supp: None,
                 ue_mob_supp_ind: None,
                 pushed_tgt_eas: None,
+                pushed_by: None,
+                seen_at: 0,
             },
             tgt_eas: None,
             acr_scenarios_sel_req: None,

@@ -2,7 +2,7 @@
 
 The NRF (Network Repository Function, `nextgcore-nrfd`) handles NF registration, discovery, status notifications, and acts as the OAuth2 Authorization Server for the SBI (per code comments citing 3GPP TS 29.510 and TS 33.501). It reads a YAML file whose path defaults to `/etc/nextgcore/nrf.yaml` (override with `-c/--config`).
 
-**Important:** the NRF's typed config (`NrfYaml` in `src/bins/nextgcore-nrfd/src/main.rs`) only parses the `nrf:` section. The `logger:`, `global:` and `nrf.serving:` blocks in the shipped example are accepted but **not consumed by nrfd**. Of `nrf.sbi.server[0]`, nrfd reads `address`, `port` and `advertise` (#1311) and the `tls` block (#1617, below); the CLI flags (`--sbi-addr`, `--sbi-port`, `--tls`, `--tls-cert`, `--tls-key`, `--mtls`, `--tls-ca-cert`) win over them. An absent file means the built-in defaults; a file that cannot be read or parsed fails startup.
+**Important:** the NRF's typed config (`NrfYaml` in `src/bins/nextgcore-nrfd/src/main.rs`) only parses the `nrf:` section. The `logger:` and `global:` blocks in the shipped example are accepted but **not consumed by nrfd**. Of `nrf.sbi.server[0]`, nrfd reads `address`, `port` and `advertise` (#1311) and the `tls` block (#1617, below); the CLI flags (`--sbi-addr`, `--sbi-port`, `--tls`, `--tls-cert`, `--tls-key`, `--mtls`, `--tls-ca-cert`) win over them. An absent file means the built-in defaults; a file that cannot be read or parsed fails startup.
 
 ## Example (`docker/rust/configs/5gc/nrf.yaml`)
 
@@ -20,8 +20,8 @@ global:
 nrf:
   serving:
     - plmn_id:
-        mcc: 999
-        mnc: 70
+        mcc: "999"
+        mnc: "70"
   sbi:
     server:
       - address: 0.0.0.0
@@ -45,8 +45,9 @@ Defaults below are the real values from `NrfPolicy::default()` and its constants
 | `nrf.heartBeatTimer` | u32 (seconds) | `10` | NRF-preconfigured heartbeat default, used when an NF proposes no `heartBeatTimer` or an out-of-range one (code cites TS 29.510 Table 6.1.6.2.2-1). |
 | `nrf.heartBeatTimerMin` | u32 (seconds) | `1` | Lower bound of accepted heartbeat proposals; proposals below are overridden to the default. |
 | `nrf.heartBeatTimerMax` | u32 (seconds) | `3600` | Upper bound of accepted heartbeat proposals. The no-heartbeat supervision timer fires at 2x the negotiated interval. |
-| `nrf.discovery.validity_period` | u32 (seconds) | `3600` | `validityPeriod` stamped into discovery SearchResults. |
-| `nrf.discovery.default_page_size` | usize | `100` | Discovery page size when the consumer specifies none (values ≤ 0 ignored). |
+| `nrf.serving[].plmn_id` | `mcc`, `mnc` as quoted digits | none | The PLMNs of this NRF (#2709). An NF that registers neither `plmnList` nor `snpnList` is of these, as a consumer and as a producer (TS 29.510 Table 6.1.6.2.2-1), and `allowedNfDomains` is for consumers of these. An entry with an unquoted number is left out with a WARN. Without the setting the PLMN of such an NF is not known, so a producer with `allowedPlmns` refuses it. |
+| `nrf.discovery.validity_period` | u32 (seconds) | `3600` | `validityPeriod` stamped into discovery SearchResults, and how long a cut result can be read by its `searchId`. |
+| `nrf.discovery.default_page_size` | usize | `100` | Discovery page size when the consumer specifies none (values ≤ 0 ignored). A cut result has `numNfInstComplete`, and `searchId` for `/nnrf-disc/v1/searches/{searchId}/complete` (#2701). The NRF stores at most 16 results and 8 MiB per consumer, whose oldest results make room for its next, and 1024 results and 32 MiB in all, where the oldest go too. A single result over 8 MiB has no `searchId`. Only the consumer that a search was made for can read it. |
 | `nrf.discovery.max_page_size` | usize | `1000` | Cap on consumer-requested discovery page size. |
 | `nrf.nf_set_allowlist` | list | absent | Entries of `nf_set_id` plus optional `nf_types` and `nf_instance_ids` (#1719). Absent: a registrant's `nfSetIdList` is accepted as sent, with a startup WARN. Present, even empty: NFRegister is refused `403` when it claims an NF Set that no entry admits for its `nfType` and instance. NFUpdate is refused `403` when a patch adds such a set, or changes `nfType` while the profile holds one. Nothing is stored on a refusal. NF Set IDs compare case-insensitively (TS 23.003 §28.12). An entry with no `nf_types` admits any type, and an entry with no `nf_instance_ids` admits any instance. The set ID names its PLMN, so an entry per set is per PLMN. At startup, a profile restored from the state file is held to the allowlist too: each set it may not claim is removed from its stored profile (WARN, and NF_PROFILE_CHANGED to subscribers). The NF stays registered for its services, and re-adding the set is refused. `nfServices[].nfServiceSetIdList` is not allowlisted; no consumer authorises on it today. An instance ID is only as trustworthy as the registrant identity behind it: pair this with mTLS (#1611). |
 | `nrf.sbi.oauth2.require` | bool | `false` | Client-side: the NRF attaches NRF-issued Bearer tokens to its own outbound calls (status notifications). |
@@ -90,6 +91,10 @@ The three files must exist at startup, or nrfd exits naming the missing one. `--
 
 `GET /bootstrapping` names the first two. Both token URIs authenticate the client in the same way.
 
+A request is checked against the registered profile of its consumer (TS 33.501 §13.4.1.1.2). A PLMN or SNPN the profile does not have is refused with `invalid_request`. Of `requesterSnssaiList` only the S-NSSAIs of the profile count against an `allowedNssais` list.
+
+`aud` is the target NF type when every registered producer of the type that offers the service allows it to the consumer. When only some do, or the token has a resource-level scope, it is the list of their instance IDs. A consumer that uses such a token at another producer gets a 403 with `invalid_token`; NFs of nextgcore then ask for a new token once.
+
 `retrieve-key` takes the `issuer` of the token (its `iss`) and its `headerParameters`, of which `kid` must be there and `alg` is compared when it is. The answer is `rawPubKey`: the DER SubjectPublicKeyInfo of the key in base64, as RFC 7250 has a raw public key. TS 29.510 does not name the encoding, so this is our reading of it. An issuer that is not this NRF is answered 404 `UNKNOWN_ISSUER`, a key it does not have 400 `KEY_IDENTIFICATION_FAIL`.
 
 ## NF profile limits
@@ -124,7 +129,7 @@ copies, and the queues. `nrf_status_notifications_dropped_total` counts what a s
 
 ## Parsed-but-inert / non-YAML settings
 
-- `logger`, `global.max.{ue,peer}` and `nrf.serving[].plmn_id` are present in the example YAML but ignored by nrfd's config structs. Equivalent runtime behavior comes from CLI flags: `--max-ue` (default `1024`), `--log-level` (default `info`) and `--log-file`. The listen address (`--sbi-addr`, else `nrf.sbi.server[0].address`, else `127.0.0.1`, loopback since #1308), port (`--sbi-port`, else the YAML, else `7777`) and TLS (above) are read.
+- `logger` and `global.max.{ue,peer}` are present in the example YAML but ignored by nrfd's config structs. Equivalent runtime behavior comes from CLI flags: `--max-ue` (default `1024`), `--log-level` (default `info`) and `--log-file`. The listen address (`--sbi-addr`, else `nrf.sbi.server[0].address`, else `127.0.0.1`, loopback since #1308), port (`--sbi-port`, else the YAML, else `7777`) and TLS (above) are read.
 - The token endpoint compares NF Instance IDs as the registry keys them (#1633): a UUID case-insensitively (TS 29.510 §5.2.2.2.2), any other ID exactly. This covers the CCA `sub`/`iss`, the `x5c` certificate binding, the mTLS certificate binding and the `cca_trusted_keys`/`cca_trusted_keys_dir` lookup; the token `sub` is the lower-case UUID, with or without a proven identity. Two trust-store entries (inline, or files in `cca_trusted_keys_dir`) that spell one UUID in different case and hold different keys mean that NF has no trusted key at all: neither entry, nor a key for it from the other source, nor one in a file published later (for the NRF's life), so its CCA is refused until the stale entry is removed and the NRF restarted. The conflict is logged once as an ERROR and counted by `nrf_cca_trusted_key_conflicts_total`. A key published after start is looked up across every file whose name is that NF's ID in any case, and two different keys among them are refused the same way. The same key twice is kept.
 - `--signing-key-file <path>` holds the ES256 access-token signing key: generated on first start if absent, then reused. Mount the same file into every NRF replica, or restarts and scale-out invalidate outstanding tokens (#64). `--token-expires-in` sets the access-token lifetime in seconds (default `3600`).
 - `-k/--kill` is not supported and exits with an error; stop the NRF through its supervisor. `-m/--no-color` disables colored logs.

@@ -324,25 +324,26 @@ pub fn build_n1n2_subscription_request(
 // NRF discovery (TS 29.510; pattern cloned from pcfd sbi_path).
 // ---------------------------------------------------------------------------
 
-/// Parse an NRF SearchResult for AMF `namf-comm` endpoints. Prefers the
-/// instance whose `nfInstanceId` equals `preferred_amf_id` (InputData.amfId);
-/// otherwise the first instance exposing the service.
-pub fn parse_amf_search_result(
-    json: &Value,
-    preferred_amf_id: Option<&str>,
-) -> Option<DiscoveredAmf> {
+/// Parse an NRF SearchResult for AMF `namf-comm` endpoints: the instance whose
+/// `nfInstanceId` is `amf_id` (InputData.amfId), or the first instance exposing
+/// the service when the request named none. No other AMF stands in for a named
+/// one: it does not know the UE (#3087).
+pub fn parse_amf_search_result(json: &Value, amf_id: Option<&str>) -> Option<DiscoveredAmf> {
     let instances = json.get("nfInstances")?.as_array()?;
-    if let Some(pref) = preferred_amf_id {
-        if let Some(amf) = instances
-            .iter()
-            .filter(|nf| nf.get("nfInstanceId").and_then(Value::as_str) == Some(pref))
-            .find_map(instance_endpoint)
-        {
-            return Some(amf);
-        }
-        log::warn!("InputData.amfId '{pref}' not discoverable; falling back to any AMF");
+    let found = instances
+        .iter()
+        .filter(|nf| {
+            amf_id.is_none_or(|id| {
+                nf.get("nfInstanceId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|found| found.eq_ignore_ascii_case(id))
+            })
+        })
+        .find_map(instance_endpoint);
+    if let (None, Some(id)) = (&found, amf_id) {
+        log::warn!("the NRF lists no AMF '{id}' with namf-comm");
     }
-    instances.iter().find_map(instance_endpoint)
+    found
 }
 
 /// Extract the `namf-comm` service endpoint from one NF instance.
@@ -380,7 +381,9 @@ fn instance_endpoint(nf: &Value) -> Option<DiscoveredAmf> {
 /// (`GET /nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=LMF&service-names=namf-comm`).
 /// `None` on ANY failure (no NRF configured, transport error, no instance) —
 /// the caller fail-closes with 504 UNREACHABLE_USER.
-pub async fn discover_amf(preferred_amf_id: Option<&str>) -> Option<DiscoveredAmf> {
+///
+/// With `amf_id`, only that AMF instance is asked for and returned.
+pub async fn discover_amf(amf_id: Option<&str>) -> Option<DiscoveredAmf> {
     let ctx = global_context();
     let Some(nrf_uri) = ctx.get_nrf_uri().await else {
         log::warn!("A2: no NRF URI configured; cannot discover the serving AMF");
@@ -388,8 +391,12 @@ pub async fn discover_amf(preferred_amf_id: Option<&str>) -> Option<DiscoveredAm
     };
     let (nrf_host, nrf_port) = crate::parse_host_port(&nrf_uri)?;
     let client = ctx.get_client(&nrf_host, nrf_port).await;
-    let path = "/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=LMF&service-names=namf-comm";
-    let response = match client.get(path).await {
+    let mut path = "/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=LMF&service-names=namf-comm".to_string();
+    if let Some(id) = amf_id {
+        path.push_str("&target-nf-instance-id=");
+        path.push_str(&nextgcore_sbi::uri_encode::encode_query_value(id));
+    }
+    let response = match client.get(&path).await {
         Ok(r) => r,
         Err(e) => {
             log::warn!("A2: NRF discovery failed: {e}");
@@ -408,7 +415,7 @@ pub async fn discover_amf(preferred_amf_id: Option<&str>) -> Option<DiscoveredAm
             return None;
         }
     };
-    parse_amf_search_result(&json, preferred_amf_id)
+    parse_amf_search_result(&json, amf_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -504,8 +511,9 @@ async fn create_n1n2_subscription(
         }
         Ok(resp) => {
             log::warn!(
-                "A2: N1N2 subscription create for [{ue_context_id}] returned {}",
-                resp.status
+                "A2: N1N2 subscription create for [{ue}] returned {}",
+                resp.status,
+                ue = crate::log_ue::ue_ref(ue_context_id)
             );
             None
         }
@@ -516,7 +524,10 @@ async fn create_n1n2_subscription(
     };
     match created {
         Some(id) => {
-            log::info!("A2: N1N2 subscription created on AMF for [{ue_context_id}]: {id}");
+            log::info!(
+                "A2: N1N2 subscription created on AMF for [{ue}]: {id}",
+                ue = crate::log_ue::ue_ref(ue_context_id)
+            );
             in_flight.committed(id);
         }
         None => drop(in_flight),
@@ -1111,7 +1122,7 @@ mod tests {
         assert_ne!(n1.as_str(), n2.as_str());
     }
 
-    // -- NRF SearchResult parsing: amfId preference + fallback ---------------
+    // -- NRF SearchResult parsing: the AMF of amfId, else the first ----------
     #[test]
     fn parse_amf_search_result_prefers_input_amf_id() {
         let search = json!({
@@ -1142,9 +1153,8 @@ mod tests {
         // No preference → first namf-comm instance.
         let amf = parse_amf_search_result(&search, None).expect("amf");
         assert_eq!(amf.host, "10.0.0.1");
-        // Unknown preference → WARN + fallback (never a hard failure).
-        let amf = parse_amf_search_result(&search, Some("amf-zzz")).expect("amf");
-        assert_eq!(amf.host, "10.0.0.1");
+        // #3087: no other AMF stands in for the one the request names.
+        assert!(parse_amf_search_result(&search, Some("amf-zzz")).is_none());
     }
 
     #[test]

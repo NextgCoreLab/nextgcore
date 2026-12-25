@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# The run of verify-pcf, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
+# In the pod verify-pcf, peer.pl starts the PCF of the image and is everything around it: the NRF,
+# the UDR, and the AMF with a UE behind it. VERIFY_CASE is one of these cases, or `all`, in this order:
+#
+#   changed-rules   #2840, #2855  A UE that registers again gets the rules that changed, nothing when
+#                                 nothing did, and the deletion of a section the policy has no more.
+#                                 The sections are filed under the home PLMN although the UE roams.
+#   updates         #2857, #2858, #2859  An update with only a new AMF sends the UE nothing, the
+#                                 answers name the PCF's own triggers, and no update or delete of the
+#                                 AMF is notified back. The PCF ends the association when asked to.
+#   no-answer       #2856         A UE that does not answer gets the command five times, the same one.
+#   ue-away         #2860         The AMF cannot reach the UE and takes no subscription: the PCF tries
+#                                 again by itself.
+#   udr-down        #2860         Rules that could not be read are sent when the UDR is back.
+#   failed-page     #2861         The AMF paged the UE in vain: no retransmission until the UE is
+#                                 connected, then one more command.
+#   registers-again #2841         A UE registers again and the AMF deletes the old AM policy
+#                                 association: a change of the data still reaches the new one.
+#   consumers       #2871         A TSCTSF and a PCF may use the policy authorization service.
+#
+# cases.txt has the answers. A case that fails does not stop the others. Each prints PASS or FAIL
+# with what was seen; exit 0 only if all pass. At the end no container may have restarted.
+#
+# All of it is on the loopback of one pod. T3501 is one second. Captures under $OUT/scenario/.
+set -uo pipefail
+: "${NAMESPACE:?}" "${OUT:?}"
+CASE="${VERIFY_CASE:-all}"
+CASES="changed-rules updates no-answer ue-away udr-down failed-page registers-again consumers"
+K=(kubectl -n "${NAMESPACE}")
+S="${OUT}/scenario"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+say() { printf '[scenario] %s\n' "$*"; }
+die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
+[[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
+mkdir -p "${S}" || die "cannot write ${S}"
+in_pod() { "${K[@]}" exec deploy/verify-pcf -c pcf -- "$@" </dev/null; }
+
+# judge CASE: `wrong` is empty if $S/CASE.txt has the lines of CASE in cases.txt and no others.
+judge() {
+  local want line n=0
+  wrong=""
+  exec 3<"${S}/$1.txt"
+  while read -r want; do
+    n=$((n + 1))
+    IFS= read -r line <&3 || line="no line ${n}"
+    [[ "${line}" =~ ^${want}$ ]] || wrong+="; got '${line}', want '${want}'"
+  done < <(sed -n "s/^$1 //p" "${here}/cases.txt")
+  while IFS= read -r line <&3; do wrong+="; got '${line}' too"; done
+  exec 3<&-
+  ((n > 0)) || wrong="; nothing about it in cases.txt"
+}
+
+"${K[@]}" rollout status deployment/verify-pcf --timeout=180s >/dev/null || die "verify-pcf did not become ready"
+: >"${S}/results.txt"
+failed=""
+for c in ${CASES}; do
+  [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
+  in_pod perl /verify/peer.pl "${c}" dir=/tmp/verify-pcf >"${S}/${c}.txt" 2>"${S}/${c}.err"
+  rc=$?
+  in_pod cat /tmp/verify-pcf/pcf.log >"${S}/${c}.pcf.log" 2>/dev/null
+  judge "${c}"
+  ((rc == 0)) || wrong+="; peer.pl ended with ${rc}"
+  if [[ -z "${wrong}" ]]; then
+    v="PASS ${c}: $(paste -sd '|' "${S}/${c}.txt" | sed 's/|/ | /g')"
+  else
+    v="FAIL ${c}: ${wrong#; }" failed+=" ${c}"
+  fi
+  printf '%s\n' "${v}" | tee -a "${S}/results.txt"
+done
+restarts="$("${K[@]}" get pods -l app.kubernetes.io/name=verify-pcf \
+  -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.restartCount} {end}{end}' | tr ' ' '\n' | sort -u | xargs)"
+[[ "${restarts}" == "pcf=0" ]] || die "containers restarted, or are not there: ${restarts}"
+[[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
+say "PASS: $(grep -c . "${S}/results.txt") case(s)"

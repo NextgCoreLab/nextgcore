@@ -482,6 +482,9 @@ pub struct AmfContext {
     pub num_of_plmn_support: usize,
     /// PLMN support list
     pub plmn_support: Vec<PlmnSupport>,
+    /// `amf.allow_all_subscribed_nssai` (#2794): local policy adds every Subscribed S-NSSAI
+    /// served here to the Allowed NSSAI (TS 23.501 §5.15.5.2.1).
+    pub allow_all_subscribed_nssai: bool,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
     /// §5.16.4.1: it "contains the S-NSSAI and Emergency DNN"), `amf.emergency.s_nssai`.
     /// `None`: the [default S-NSSAI](Self::default_s_nssai).
@@ -873,6 +876,31 @@ pub struct PendingNetworkDereg {
     /// value to keep this container decoupled from `gmm_build::GmmCause`. The
     /// UDM-triggered path passes `None` per TS 23.502 §4.2.2.3.3.
     pub gmm_cause: Option<u8>,
+    /// The UE moved to another AMF with its context: nothing is deregistered, and only what
+    /// this names is ended. The rest of the item is not used then.
+    pub moved: Option<MovedAway>,
+}
+
+/// What a UE context transfer to another AMF left open (TS 29.518 §5.2.2.2.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MovingAway {
+    /// The PDU sessions the other AMF was given.
+    pub sessions: Vec<u8>,
+    /// The UDM has another serving AMF: when it said so. The context is kept for the
+    /// other AMF's RegistrationStatusUpdate, for a limited time.
+    pub other_amf_registered: Option<std::time::Instant>,
+}
+
+/// The UE is registered at another AMF, which has its context (TS 29.518 §5.2.2.2.2.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MovedAway {
+    /// The PDU sessions that go on there. Every other one is released.
+    pub taken_over: Vec<u8>,
+    /// The PDU sessions with another I-SMF or V-SMF, or none, there: only the SM context at
+    /// the one this AMF used is released.
+    pub smf_changed: Vec<u8>,
+    /// The other AMF does not go on with the policy associations.
+    pub end_policies: bool,
 }
 
 /// Which RAT the `ratSelector` IE selected (TS 29.518, `RatSelector` at
@@ -1606,6 +1634,7 @@ impl AmfContext {
             served_tai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SUPPORTED_TA),
             num_of_plmn_support: 0,
             plmn_support: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_PLMN),
+            allow_all_subscribed_nssai: false,
             emergency_s_nssai: None,
             default_reject_cause: 0,
             num_of_access_control: 0,
@@ -3720,10 +3749,16 @@ impl AmfContext {
     /// Find the live UE whose PEI is `pei` (#74 criterion 4).
     pub fn amf_ue_find_by_pei(&self, pei: &str) -> Option<AmfUe> {
         // #1641 review (m5): the live store first, as for the GPSI.
-        if let Some((_, ue)) = self
-            .ue_store
-            .find_matching(|ue| !ue.is_provisional() && ue.amf_ue().pei.as_deref() == Some(pei))
-        {
+        // Anyone can claim a PEI in an emergency registration without authentication, so an
+        // authenticated UE goes before such a one.
+        let find = |unauthenticated: bool| {
+            self.ue_store.find_matching(|ue| {
+                !ue.is_provisional()
+                    && ue.amf_ue().unauthenticated_emergency == unauthenticated
+                    && ue.amf_ue().pei.as_deref() == Some(pei)
+            })
+        };
+        if let Some((_, ue)) = find(false).or_else(|| find(true)) {
             return Some(ue.amf_ue);
         }
         let amf_ue_list = self.amf_ue_list.read().ok()?;
@@ -4860,8 +4895,10 @@ pub struct NasState {
 /// GMM capability
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GmmCapability {
-    /// LTE positioning protocol capability
-    pub lte_positioning_protocol_capability: bool,
+    /// Whether the UE supports LPP in N1 mode (TS 24.501 §9.11.3.1 octet 3 bit 3).
+    /// `None` until a registration carried the 5GMM capability IE (#3089).
+    #[serde(default)]
+    pub lpp: Option<bool>,
     /// Handover attach
     pub ho_attach: bool,
     /// S1 mode
@@ -5112,6 +5149,8 @@ pub struct AmfUe {
     /// now serves them; NOT_TRANSFERRED keeps them and clears this list
     /// (TS 29.518 §5.2.2.2.1.1, §5.2.2.2.2).
     pub handed_over_event_subscriptions: Vec<String>,
+    /// Another AMF was given this context and has not said yet whether the UE is there.
+    pub moving_away: Option<MovingAway>,
     /// Set on a context another AMF prepared here over Namf_Communication, and what it
     /// takes to undo that. `None` for every UE that registered here.
     pub prepared_by_peer: Option<PreparedByPeer>,
@@ -5140,8 +5179,11 @@ pub struct AmfUe {
     pub requested_nssai: Vec<SNssai>,
     /// Allowed NSSAI
     pub allowed_nssai: Vec<SNssai>,
-    /// Rejected NSSAI
+    /// Rejected NSSAI: not available in the current registration area
     pub rejected_nssai: Vec<SNssai>,
+    /// Rejected NSSAI: not available in the current PLMN. Like [`Self::rejected_nssai`] it
+    /// belongs to one registration procedure; it is not stored.
+    pub rejected_nssai_in_plmn: Vec<SNssai>,
     /// Policy association
     pub policy_association: PolicyAssociation,
     /// UE Policy Association (Npcf_UEPolicyControl, TS 29.525 §4.2.2 —
@@ -5176,6 +5218,9 @@ pub struct AmfUe {
     pub hxres_star: [u8; NEXTGCORE_MAX_RES_LEN],
     /// Key for AMF
     pub kamf: [u8; NEXTGCORE_SHA256_DIGEST_SIZE],
+    /// The K_AMF that `kgnb` and `nh` are of, while it is not `kamf` any more
+    /// ([`Self::replace_kamf`]).
+    pub as_kamf: Option<[u8; NEXTGCORE_SHA256_DIGEST_SIZE]>,
     /// Auth result
     pub auth_result: AuthResult,
     /// Integrity key
@@ -5375,6 +5420,7 @@ impl std::fmt::Debug for AmfUe {
             "handed_over_event_subscriptions",
             &self.handed_over_event_subscriptions,
         );
+        d.field("moving_away", &self.moving_away);
         d.field("prepared_by_peer", &self.prepared_by_peer);
         d.field("guami_index", &self.guami_index);
         d.field("gnb_ostream_id", &self.gnb_ostream_id);
@@ -5385,6 +5431,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("requested_nssai", &self.requested_nssai);
         d.field("allowed_nssai", &self.allowed_nssai);
         d.field("rejected_nssai", &self.rejected_nssai);
+        d.field("rejected_nssai_in_plmn", &self.rejected_nssai_in_plmn);
         d.field("policy_association", &self.policy_association);
         d.field("ue_policy_association", &self.ue_policy_association);
         d.field("gmm_capability", &self.gmm_capability);
@@ -5404,6 +5451,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("abba_len", &self.abba_len);
         d.field("hxres_star", &"<redacted>");
         d.field("kamf", &"<redacted>");
+        d.field("as_kamf", &self.as_kamf.as_ref().map(|_| "<redacted>"));
         d.field("auth_result", &self.auth_result);
         d.field("knas_int", &"<redacted>");
         d.field("knas_enc", &"<redacted>");
@@ -5593,6 +5641,7 @@ impl AmfUe {
         self.knas_enc.zeroize();
         self.kgnb.zeroize();
         self.nh.zeroize();
+        self.as_kamf.zeroize();
         // The authentication challenge and expected-response material. Not keys, but
         // retaining them beside cleared keys still leaves something to verify against.
         self.rand.zeroize();
@@ -5882,8 +5931,32 @@ impl AmfUe {
     /// who logged KgNB — can reproduce, which is precisely the forward security
     /// the NH chain exists to provide.
     pub fn init_next_hop_chain(&mut self) {
+        use zeroize::Zeroize;
         self.nh = nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(&self.kamf, &self.kgnb);
         self.nhcc = 1;
+        self.as_kamf.zeroize();
+    }
+
+    /// A new authentication gave `kamf`. The AS keys at the gNB and the UE are of the K_AMF
+    /// of before until the gNB gets a new one, and so is the {NH, NCC} chain (TS 33.501
+    /// §6.9.4.4).
+    pub fn replace_kamf(&mut self, kamf: [u8; NEXTGCORE_SHA256_DIGEST_SIZE]) {
+        let before = std::mem::replace(&mut self.kamf, kamf);
+        let of_as_keys = self.as_kamf.unwrap_or(before);
+        self.as_kamf = (of_as_keys != kamf).then_some(of_as_keys);
+    }
+
+    /// The gNB took `kgnb`, derived from `kamf`: the {NH, NCC} chain starts from it.
+    pub fn take_as_key(
+        &mut self,
+        kamf: &[u8; NEXTGCORE_SHA256_DIGEST_SIZE],
+        kgnb: &[u8; NEXTGCORE_SHA256_DIGEST_SIZE],
+    ) {
+        self.kgnb = *kgnb;
+        self.nh = nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(kamf, kgnb);
+        self.nhcc = 1;
+        // Another authentication can have replaced K_AMF since the key was sent.
+        self.as_kamf = (*kamf != self.kamf).then_some(*kamf);
     }
 
     /// Advance the {NH, NCC} chain one step and return the pair to convey to the
@@ -5903,13 +5976,15 @@ impl AmfUe {
     pub fn next_hop_preview(&self) -> (u8, [u8; NEXTGCORE_SHA256_DIGEST_SIZE]) {
         (
             self.nhcc.wrapping_add(1) & 0x07,
-            nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(&self.kamf, &self.nh),
+            nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(
+                self.as_kamf.as_ref().unwrap_or(&self.kamf),
+                &self.nh,
+            ),
         )
     }
 
     pub fn advance_next_hop(&mut self) -> (u8, [u8; NEXTGCORE_SHA256_DIGEST_SIZE]) {
-        self.nh = nextgcore_crypt::kdf::nextgcore_kdf_nh_gnb(&self.kamf, &self.nh);
-        self.nhcc = self.nhcc.wrapping_add(1) & 0x07;
+        (self.nhcc, self.nh) = self.next_hop_preview();
         (self.nhcc, self.nh)
     }
 
@@ -5944,6 +6019,7 @@ impl AmfUe {
             mapped_eps_guti: None,
             amf_ue_context_transfer_state: UeContextTransferState::Initial,
             handed_over_event_subscriptions: Vec::new(),
+            moving_away: None,
             prepared_by_peer: None,
             guami_index: None,
             gnb_ostream_id: 0,
@@ -5955,6 +6031,7 @@ impl AmfUe {
             requested_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             allowed_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
+            rejected_nssai_in_plmn: Vec::new(),
             policy_association: PolicyAssociation::default(),
             ue_policy_association: PolicyAssociation::default(),
             gmm_capability: GmmCapability::default(),
@@ -5971,6 +6048,7 @@ impl AmfUe {
             abba_len: 0,
             hxres_star: [0u8; NEXTGCORE_MAX_RES_LEN],
             kamf: [0u8; NEXTGCORE_SHA256_DIGEST_SIZE],
+            as_kamf: None,
             auth_result: AuthResult::default(),
             knas_int: [0u8; NEXTGCORE_SHA256_DIGEST_SIZE / 2],
             knas_enc: [0u8; NEXTGCORE_SHA256_DIGEST_SIZE / 2],

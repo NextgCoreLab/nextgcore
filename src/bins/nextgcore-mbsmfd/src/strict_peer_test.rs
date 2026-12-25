@@ -101,14 +101,14 @@ fn seed_session(svc: [u8; 3]) {
     };
     let ctx = crate::mbsmf_self();
     let guard = ctx.read().expect("context read");
-    guard
+    let session = guard
         .session_add(tmgi, crate::MbsSessionType::Multicast)
         .expect("session added");
+    guard.seed_n4mb(session.id);
 }
 
-/// The stored session's downlink C-TEID for a given MBS Service ID, or None if
-/// no shared N4mb transport is established. Context API only.
-fn session_c_teid(svc: [u8; 3]) -> Option<u32> {
+/// The stored session for a given MBS Service ID. Context API only.
+fn stored(svc: [u8; 3]) -> Option<crate::context::MbsSession> {
     let tmgi = crate::Tmgi {
         mbs_service_id: svc,
         plmn_id: crate::PlmnId {
@@ -118,13 +118,17 @@ fn session_c_teid(svc: [u8; 3]) -> Option<u32> {
     };
     let ctx = crate::mbsmf_self();
     let guard = ctx.read().expect("context read");
-    let session = guard.session_find_by_tmgi(&tmgi)?;
-    session.n4mb_session.as_ref().map(|n| n.dl_teid)
+    guard.session_find_by_tmgi(&tmgi)
 }
 
-/// Whether the stored session still has an established shared N4mb transport.
-fn session_transport_present(svc: [u8; 3]) -> bool {
-    session_c_teid(svc).is_some()
+/// The C-TEID the MB-UPF allocated for the stored session.
+fn session_c_teid(svc: [u8; 3]) -> Option<u32> {
+    Some(stored(svc)?.n4mb_session?.transport?.c_teid)
+}
+
+/// Whether something receives the stored session.
+fn session_receiving(svc: [u8; 3]) -> bool {
+    stored(svc).is_some_and(|s| s.state == crate::context::MbsSessionState::Active)
 }
 
 /// Build a spec-shaped `ContextUpdateReqData` JSON body (field names typed
@@ -268,10 +272,7 @@ async fn mbs_context_update_strict_peer_corrupt_container_4xx() {
         rsp.status, 400,
         "corrupt container is fail-closed 400, not passed through as 200"
     );
-    assert!(
-        !session_transport_present(SVC),
-        "a refused setup establishes no shared transport"
-    );
+    assert!(!session_receiving(SVC), "a refused setup starts nothing");
     assert!(
         rsp.http
             .content
@@ -324,10 +325,7 @@ async fn mbs_context_update_strict_peer_release_204() {
     )
     .await;
     assert_eq!(setup_rsp.status, 200, "setup leg established");
-    assert!(
-        session_transport_present(SVC),
-        "shared N4mb transport established by the setup leg"
-    );
+    assert!(session_receiving(SVC), "started by the setup leg");
 
     // Release with the hand-derived §9.3.5.10 container.
     let rel_json = amf_ctx_update_json("0000c5", "MBS_DIS_REL_REQ", "binaryDataN2Information");
@@ -336,7 +334,7 @@ async fn mbs_context_update_strict_peer_release_204() {
     assert_eq!(rel_rsp.status, 204, "release leg → 204 (nothing to return)");
 
     assert!(
-        !session_transport_present(SVC),
-        "shared transport released by MBS_DIS_REL_REQ"
+        !session_receiving(SVC),
+        "suspended by the MBS_DIS_REL_REQ of its last node"
     );
 }

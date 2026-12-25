@@ -724,6 +724,58 @@ pub(crate) fn find_ue_by_context_id(ue_context_id: &str) -> Option<AmfUe> {
     }
 }
 
+/// Whether `ue_context_id` is a PEI (TS 29.571 `Pei`), as the SMF names a UE without an
+/// authenticated SUPI (#2730).
+fn is_pei(ue_context_id: &str) -> bool {
+    ["imei-", "imeisv-"]
+        .iter()
+        .any(|prefix| ue_context_id.starts_with(prefix))
+}
+
+/// `ue_context_id` for a log line: not a PEI.
+fn shown(ue_context_id: &str) -> &str {
+    if is_pei(ue_context_id) {
+        "a UE without a SUPI"
+    } else {
+        ue_context_id
+    }
+}
+
+/// The unauthenticated emergency UEs whose PEI is `pei` and that have PDU session `psi`, the
+/// newest first, with that session. Anyone can claim a PEI, so there can be more than one,
+/// and an authenticated UE is never among them.
+fn emergency_sessions_of_pei(pei: &str, psi: u8) -> Vec<(AmfUe, crate::context::AmfSess)> {
+    let ctx = amf_self();
+    let Ok(guard) = ctx.read() else {
+        return Vec::new();
+    };
+    let store = guard.ue_store();
+    let ids = store.unauthenticated_emergency_ids();
+    ids.into_iter()
+        .rev()
+        .filter_map(|id| store.get(id))
+        .map(|state| state.amf_ue)
+        .filter(|ue| ue.unauthenticated_emergency && ue.pei.as_deref() == Some(pei))
+        .filter_map(|ue| Some((guard.sess_find_by_psi(ue.id, psi)?, ue)))
+        .map(|(sess, ue)| (ue, sess))
+        .collect()
+}
+
+/// The UE of a request that is about the PDU session its body names: by the ueContextId, or
+/// for a PEI the UE that has the session.
+fn find_ue_of_session_request(ue_context_id: &str, request: &SbiRequest) -> Option<AmfUe> {
+    if !is_pei(ue_context_id) {
+        return find_ue_by_context_id(ue_context_id);
+    }
+    let body = parse_json_body(request)?;
+    let psi = body
+        .get("pduSessionId")
+        .or_else(|| body.pointer("/n2InfoContainer/smInfo/pduSessionId"))?
+        .as_u64()?;
+    let sessions = emergency_sessions_of_pei(ue_context_id, u8::try_from(psi).ok()?);
+    sessions.into_iter().next().map(|(ue, _)| ue)
+}
+
 /// CM-IDLE as the NGAP layer knows it: the N1 signalling connection was released
 /// and mobile-reachable supervision runs until the UE comes back (TS 24.501
 /// §5.3.7) -- the record the paging procedure (#512) acts on.
@@ -966,6 +1018,13 @@ fn handle_dereg_notify_callback(
         return SbiResponse::no_content();
     }
 
+    if access_type == AccessType::ThreeGppAccess
+        && namf_handler::dereg_reason_is_local(dereg_reason)
+        && wait_for_status_update(ue.id)
+    {
+        return SbiResponse::no_content();
+    }
+
     let data = DeregistrationData {
         dereg_reason,
         access_type,
@@ -1027,13 +1086,15 @@ fn handle_sm_context_status_callback(
     token: Option<&str>,
     request: &SbiRequest,
 ) -> SbiResponse {
-    let admitted = match token {
-        Some(token) => holds_sm_context_status_token(supi, psi, token),
-        None => serves_tokenless_session(supi, psi),
+    let ue = match token {
+        Some(token) => ue_of_sm_context_status_token(supi, psi, token),
+        None => serves_tokenless_session(supi, psi)
+            .then(|| find_ue_by_context_id(supi))
+            .flatten(),
     };
-    if !admitted {
+    let Some(ue) = ue else {
         return unknown_callback_token(supi, "SM context status");
-    }
+    };
     let state = parse_json_body(request)
         .and_then(|b| {
             b.pointer("/statusInfo/resourceStatus")
@@ -1041,23 +1102,27 @@ fn handle_sm_context_status_callback(
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    log::info!("[{supi}] SM context status for PSI {psi}: {state}");
+    log::info!("[{}] SM context status for PSI {psi}: {state}", shown(supi));
     // #2385: an SMF that took the context over (TS 29.502 §5.2.2.5.1, "UPDATED" with
     // "CHANGED_ANCHOR_SMF") may "carry an updated binding indication in the HTTP
     // headers"; the session's later exchanges are routed by it (TS 29.500 §6.12.1).
     if let (Some(binding), Ok(psi)) = (request.http.binding(), psi.parse::<u8>()) {
         if state != "RELEASED" {
             crate::sbi_path::note_sm_context_binding(crate::sbi_path::SmContextBinding {
-                of: crate::sbi_path::BindingOf::Session {
-                    supi: supi.to_string(),
-                    psi,
+                of: if is_pei(supi) {
+                    crate::sbi_path::BindingOf::EmergencySession { ue: ue.id, psi }
+                } else {
+                    crate::sbi_path::BindingOf::Session {
+                        supi: supi.to_string(),
+                        psi,
+                    }
                 },
                 binding: binding.clone(),
             });
         }
     }
     if state == "RELEASED" {
-        if let (Ok(psi), Some(ue)) = (psi.parse::<u8>(), find_ue_by_context_id(supi)) {
+        if let Ok(psi) = psi.parse::<u8>() {
             if let Ok(guard) = amf_self().read() {
                 if let Some(sess) = guard.sess_find_by_psi(ue.id, psi) {
                     guard.sess_remove(sess.id);
@@ -1274,26 +1339,32 @@ fn holds_callback_token(
 /// session `psi` of the UE `supi` (its key and the session's nonce), compared in
 /// constant time. `false` for a session this AMF does not hold.
 fn holds_sm_context_status_token(supi: &str, psi: &str, token: &str) -> bool {
-    let Ok(psi) = psi.parse::<u8>() else {
-        return false;
+    ue_of_sm_context_status_token(supi, psi, token).is_some()
+}
+
+/// The UE that [`holds_sm_context_status_token`]. For a PEI (#2730) the token decides which
+/// of the UEs that claim it is meant.
+fn ue_of_sm_context_status_token(ue_id: &str, psi: &str, token: &str) -> Option<AmfUe> {
+    let psi = psi.parse::<u8>().ok()?;
+    let sessions = if is_pei(ue_id) {
+        emergency_sessions_of_pei(ue_id, psi)
+    } else {
+        let ue = find_ue_by_context_id(ue_id)?;
+        let sess = amf_self().read().ok()?.sess_find_by_psi(ue.id, psi)?;
+        vec![(ue, sess)]
     };
-    let Some(ue) = find_ue_by_context_id(supi) else {
-        return false;
+    let held = |(ue, sess): &(AmfUe, crate::context::AmfSess)| {
+        ue.sm_context_status_key
+            .as_deref()
+            .zip(sess.sm_context_status_nonce.as_deref())
+            .is_some_and(|(key, nonce)| {
+                nextgcore_sbi::callback_auth::token_eq(
+                    &crate::sbi_path::sm_context_status_token(key, psi, nonce),
+                    token,
+                )
+            })
     };
-    let Some(key) = ue.sm_context_status_key.as_deref() else {
-        return false;
-    };
-    let nonce = amf_self()
-        .read()
-        .ok()
-        .and_then(|guard| guard.sess_find_by_psi(ue.id, psi))
-        .and_then(|sess| sess.sm_context_status_nonce);
-    nonce.is_some_and(|nonce| {
-        nextgcore_sbi::callback_auth::token_eq(
-            &crate::sbi_path::sm_context_status_token(key, psi, &nonce),
-            token,
-        )
-    })
+    sessions.into_iter().find(held).map(|(ue, _)| ue)
 }
 
 /// #1518: whether the token-less callback URI of before #1518 is still served for
@@ -1326,7 +1397,8 @@ fn serves_tokenless_session(supi: &str, psi: &str) -> bool {
 /// #1518: 404 for a notification to a callback URI whose token this AMF does not
 /// hold for the UE. It names no resource of this AMF.
 fn unknown_callback_token(supi: &str, what: &str) -> SbiResponse {
-    log::warn!("[{supi}] {what} notification on a callback token the UE does not hold; refused");
+    let ue = shown(supi);
+    log::warn!("[{ue}] {what} notification on a callback token the UE does not hold; refused");
     send_error(
         404,
         "Not Found",
@@ -6377,9 +6449,10 @@ pub fn handle_n1_n2_message_transfer_request(
     ue_context_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_of_session_request(ue_context_id, request) else {
         return context_not_found(ue_context_id);
     };
+    let shown_ue = shown(ue_context_id);
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -6410,7 +6483,7 @@ pub fn handle_n1_n2_message_transfer_request(
         .filter(|&len| len > crate::gmm_build::MAX_PAYLOAD_CONTAINER_LEN)
     {
         log::warn!(
-            "[{ue_context_id}] N1N2MessageTransfer refused: an N1 of {len} bytes is longer \
+            "[{shown_ue}] N1N2MessageTransfer refused: an N1 of {len} bytes is longer \
              than a payload container can carry"
         );
         return send_error(
@@ -6449,7 +6522,7 @@ pub fn handle_n1_n2_message_transfer_request(
             None => return mandatory_ie_missing("n1MessageContainer.n1MessageClass"),
             Some(class) => {
                 log::warn!(
-                    "[{ue_context_id}] N1N2MessageTransfer refused: no relay for \
+                    "[{shown_ue}] N1N2MessageTransfer refused: no relay for \
                      n1MessageClass '{class}'"
                 );
                 return send_error(
@@ -6645,7 +6718,7 @@ pub fn handle_n1_n2_message_transfer_request(
         Err(namf_handler::NamfHandlerError::MissingField(f)) => mandatory_ie_missing(&f),
         Err(namf_handler::NamfHandlerError::PagingOngoing) => {
             log::info!(
-                "[{ue_context_id}] N1N2 transfer for PSI {psi} refused: the UE is already being \
+                "[{shown_ue}] N1N2 transfer for PSI {psi} refused: the UE is already being \
                  paged (409 HIGHER_PRIORITY_REQUEST_ONGOING, retry after {}s)",
                 namf_handler::PAGING_ONGOING_RETRY_AFTER_S
             );
@@ -6880,6 +6953,11 @@ fn event_subscriptions_handed_over(ue: &AmfUe) -> Vec<crate::context::EventSubsc
 /// Build the UeContext JSON for UEContextTransfer responses
 /// (TS 29.518 Table 6.1.6.2.50-1)
 fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
+    use crate::slice_selection::snssai_to_json;
+    use base64::Engine as _;
+    // The UE security capability IE from its first octet, the IEI (TS 24.501 §9.11.3.54).
+    let caps = &ue.ue_security_capability;
+    let caps = [0x2e, 4, caps.ea, caps.ia, caps.eea, caps.eia];
     let mut ue_context = json!({
         "mmContextList": [{
             "accessType": "3GPP_ACCESS",
@@ -6889,15 +6967,13 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
             },
             "nasDownlinkCount": ue.dl_count,
             "nasUplinkCount": ue.ul_count,
-            "ueSecurityCapability": format!(
-                "{:02X}{:02X}{:02X}{:02X}",
-                ue.ue_security_capability.ea,
-                ue.ue_security_capability.ia,
-                ue.ue_security_capability.eea,
-                ue.ue_security_capability.eia,
-            ),
+            "ueSecurityCapability": base64::engine::general_purpose::STANDARD.encode(caps),
         }],
     });
+    if !ue.allowed_nssai.is_empty() {
+        ue_context["mmContextList"][0]["allowedNssai"] =
+            ue.allowed_nssai.iter().map(snssai_to_json).collect();
+    }
     if let Some(supi) = &ue.supi {
         ue_context["supi"] = json!(supi);
     }
@@ -6905,10 +6981,26 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
         ue_context["pei"] = json!(pei);
     }
     if ue.ue_ambr.uplink > 0 || ue.ue_ambr.downlink > 0 {
-        ue_context["ueAmbr"] = json!({
+        ue_context["subUeAmbr"] = json!({
             "uplink": format!("{} bps", ue.ue_ambr.uplink),
             "downlink": format!("{} bps", ue.ue_ambr.downlink),
         });
+    }
+    if let Some(gpsi) = &ue.gpsi {
+        ue_context["gpsiList"] = json!([gpsi]);
+    }
+    for (attribute, service, held) in [
+        ("pcfAmPolicyUri", AM_POLICY_SERVICE, &ue.policy_association),
+        (
+            "pcfUePolicyUri",
+            UE_POLICY_SERVICE,
+            &ue.ue_policy_association,
+        ),
+    ] {
+        if let (Some(id), Some((host, port))) = (&held.id, &held.pcf) {
+            let pcf = nextgcore_sbi::security::sbi_peer_client_config(host, *port).base_uri();
+            ue_context[attribute] = json!(format!("{pcf}/{service}/v1/policies/{id}"));
+        }
     }
 
     // PduSessionContext mandatory attrs: pduSessionId, smContextRef, sNssai,
@@ -6919,10 +7011,6 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
         .filter_map(|sess| {
             let sm_context_ref = sess.sm_context_ref.as_ref()?;
             let dnn = sess.dnn.as_ref()?;
-            let mut snssai = json!({ "sst": sess.s_nssai.sst });
-            if let Some(sd) = sess.s_nssai.sd {
-                snssai["sd"] = json!(format!("{sd:06X}"));
-            }
             // #2385: `smContextRef` is the context's resource URI, apiRoot included
             // (TS 29.518 Table 6.1.6.2.19-1, "Uri"), with the SMF instance and the
             // context's Binding Indication, so the target AMF reaches the SMF that
@@ -6934,10 +7022,19 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
                     .sm_context_resource_uri
                     .as_deref()
                     .unwrap_or(sm_context_ref),
-                "sNssai": snssai,
+                "sNssai": snssai_to_json(&sess.s_nssai),
                 "dnn": dnn,
                 "accessType": "3GPP_ACCESS",
             });
+            let ebis: Vec<Value> = ue
+                .assigned_ebis
+                .iter()
+                .filter(|e| e.pdu_session_id == sess.psi)
+                .map(ebi_arp_mapping_json)
+                .collect();
+            if !ebis.is_empty() {
+                context["allocatedEbiList"] = json!(ebis);
+            }
             if let Some(id) = &sess.smf_instance_id {
                 context["hsmfId"] = json!(id);
             }
@@ -6955,6 +7052,28 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
     }
 
     ue_context
+}
+
+const AM_POLICY_SERVICE: &str = "npcf-am-policy-control";
+const UE_POLICY_SERVICE: &str = "npcf-ue-policy-control";
+
+/// The EPS bearer identities another AMF assigned to PDU session `psi`
+/// (`allocatedEbiList`, TS 29.518 §6.1.6.2.37). One that is not usable is left out.
+pub(crate) fn allocated_ebis(psi: u8, list: &Value) -> Vec<AssignedEbi> {
+    let entries = list.as_array().into_iter().flatten();
+    entries
+        .filter_map(|entry| {
+            let ebi = entry["epsBearerId"]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|ebi| EBI_ASSIGNABLE.contains(ebi))?;
+            Some(AssignedEbi {
+                ebi,
+                pdu_session_id: psi,
+                arp: parse_arp(entry.get("arp")?, "arp").ok()?,
+            })
+        })
+        .collect()
 }
 
 /// #2385: the `SbiBindingLevel` (TS 29.518 §6.1.6.3.14) of a Binding Indication: its
@@ -7094,9 +7213,10 @@ pub(crate) fn release_all_ebis_on_deregistration(supi: &str) -> usize {
 /// out. Doing it the other way round would fail an assignment that the release in
 /// the same request had just made possible.
 fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
+    let Some(ue) = find_ue_of_session_request(ue_context_id, request) else {
         return context_not_found(ue_context_id);
     };
+    let shown_ue = shown(ue_context_id);
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -7249,7 +7369,7 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
     }
 
     log::info!(
-        "[{ue_context_id}] EBI assignment psi={pdu_session_id}: assigned {:?}, failed {}, \
+        "[{shown_ue}] EBI assignment psi={pdu_session_id}: assigned {:?}, failed {}, \
          released {:?}, modified {:?} ({} of {} EBIs now held)",
         assigned_now.iter().map(|a| a.ebi).collect::<Vec<_>>(),
         failed.len(),
@@ -7481,6 +7601,13 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
         };
         guard.sess_list_for_ue(ue.id)
     };
+    // §5.2.2.2.1.1: an initial registration gets no session of the access it is for. All of
+    // this AMF's are of 3GPP access.
+    let sessions = if reason == "INIT_REG" && access_type == "3GPP_ACCESS" {
+        Vec::new()
+    } else {
+        sessions
+    };
 
     // #1727 review M2: what is handed over is recorded, so a RegistrationStatusUpdate
     // TRANSFERRED releases exactly these and NOT_TRANSFERRED keeps them. A retried
@@ -7496,6 +7623,8 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
         };
         let marked = guard.amf_ue_with_mut(ue.id, |ue| {
             ue.handed_over_event_subscriptions = handed_over_ids;
+            // A repeated transfer does not undo what the UDM has said since.
+            ue.moving_away.get_or_insert_default();
             ue.amf_ue_context_transfer_state = UeContextTransferState::TransferOldAmf;
             ue.clone()
         });
@@ -7506,6 +7635,15 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
     };
 
     let mut ue_context = build_ue_context_json(&ue, &sessions);
+    // Only what the answer names can go on at the other AMF.
+    let given = transferred_psis(&ue_context);
+    if let Ok(guard) = ctx.read() {
+        guard.amf_ue_with_mut(ue.id, |ue| {
+            if let Some(moving) = ue.moving_away.as_mut() {
+                moving.sessions = given;
+            }
+        });
+    }
     // #1727: the event subscriptions targeting the UE go with its context (TS 29.518
     // §6.1.6.2.25 `eventSubscriptionList`, `29518-k00.txt:13606-13614`: "shall be
     // present if available"), each as its AmfEventSubscription echo. That echo
@@ -7564,79 +7702,250 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
         }
     }
 
-    let ctx = amf_self();
-    if transfer_status == "TRANSFERRED" {
-        // #1727 review M2: the new AMF has created the UE-specific event
-        // subscriptions this AMF handed over (TS 29.518 §5.2.2.2.1.1) and serves
-        // them now, so they are released here; left in place, they would report
-        // on a UE this AMF no longer serves, beside the new AMF's copies. Only
-        // what was handed over: a group subscription is not (it was never
-        // carried, `event_subscriptions_targeting_ue`), and §5.2.2.2.1.1 keeps it
-        // until its expiry (`29518-k00.txt:2446-2449`).
-        {
-            let Ok(guard) = ctx.read() else {
-                return send_error(500, "Internal Server Error", "context lock poisoned", None);
-            };
-            let released = guard
-                .amf_ue_with_mut(ue.id, |ue| {
-                    ue.amf_ue_context_transfer_state =
-                        UeContextTransferState::RegistrationStatusUpdateOldAmf;
-                    std::mem::take(&mut ue.handed_over_event_subscriptions)
-                })
-                .unwrap_or_default();
-            for id in &released {
-                // R27: and its PERIODIC timer with it.
-                cancel_periodic_location_reports(id);
-                if guard.event_subscription_remove(id).is_some() {
-                    log::info!(
-                        "[{ue_context_id}] event subscription {id} released: transferred to \
-                         the new AMF"
-                    );
-                }
-            }
-        }
+    let to_release = match sessions_to_release(&body) {
+        Ok(psis) => psis,
+        Err(refused) => return *refused,
+    };
+    let smf_changed = match sessions_with_another_smf(&body) {
+        Ok(psis) => psis,
+        Err(refused) => return *refused,
+    };
+    let pcf_reselected = match body.get("pcfReselectedInd") {
+        None => false,
+        Some(Value::Bool(reselected)) => *reselected,
+        Some(_) => return optional_ie_incorrect("pcfReselectedInd", "not a boolean"),
+    };
 
-        // toReleaseSessionList: PDU sessions the new AMF could not accept
-        if let Some(to_release) = body.get("toReleaseSessionList").and_then(Value::as_array) {
-            for psi_val in to_release {
-                let Some(psi) = psi_val.as_u64().and_then(|v| u8::try_from(v).ok()) else {
-                    continue;
-                };
-                // Copy out, mutate, write back — never hold a lock across
-                // a second context call (the documented lock-order rule)
-                let sess = {
-                    let Ok(guard) = ctx.read() else {
-                        break;
-                    };
-                    guard.sess_find_by_psi(ue.id, psi)
-                };
-                if let Some(mut sess) = sess {
-                    sess.n1_released = true;
-                    sess.n2_released = true;
-                    if let Ok(guard) = ctx.read() {
-                        guard.sess_update(&sess);
-                    }
-                }
-            }
-        }
+    let completed = if transfer_status == "TRANSFERRED" {
+        complete_move(
+            ue.id,
+            &to_release,
+            crate::context::MovedAway {
+                taken_over: Vec::new(),
+                smf_changed,
+                end_policies: pcf_reselected,
+            },
+        )
     } else {
-        // NOT_TRANSFERRED: registration at the new AMF failed; keep the
-        // context and clear any transfer state. The event subscriptions handed
-        // over stay here (#1727 review M2): this AMF goes on serving the UE.
-        if let Ok(guard) = ctx.read() {
-            guard.amf_ue_with_mut(ue.id, |ue| {
-                ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
-                ue.handed_over_event_subscriptions.clear();
-            });
-        }
+        keep_after_transfer(ue.id);
+        true
+    };
+    if !completed {
+        // Its context was given to no AMF, so none can say that the UE is there.
+        log::warn!(
+            "RegistrationStatusUpdate TRANSFERRED for UE {} with no context transfer before it: \
+             nothing is changed",
+            ue.id
+        );
     }
 
-    log::info!("[{ue_context_id}] RegistrationStatusUpdate: {transfer_status}");
-    let response_body = json!({ "regStatusTransferComplete": true });
+    log::info!("UE {}: RegistrationStatusUpdate: {transfer_status}", ue.id);
+    let response_body = json!({ "regStatusTransferComplete": completed });
     match SbiResponse::ok().with_json_body(&response_body) {
         Ok(resp) => resp,
         Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
     }
+}
+
+/// The PDU session IDs in the array `list`, the attribute `attr`, which has at least one.
+fn pdu_session_ids(list: &Value, attr: &str) -> Result<Vec<u8>, Box<SbiResponse>> {
+    let refused = |detail: &str| Err(Box::new(optional_ie_incorrect(attr, detail)));
+    let Some(list) = list.as_array().filter(|list| !list.is_empty()) else {
+        return refused("not an array with at least one entry");
+    };
+    let ids: Option<Vec<u8>> = list
+        .iter()
+        .map(|id| id.as_u64().and_then(|id| u8::try_from(id).ok()))
+        .collect();
+    match ids {
+        Some(ids) => Ok(ids),
+        None => refused("an entry is not a PduSessionId (0..=255)"),
+    }
+}
+
+/// The PDU sessions a RegistrationStatusUpdate asks to release: `toReleaseSessionList` and
+/// `toReleaseSessionInfo`.
+fn sessions_to_release(body: &Value) -> Result<Vec<u8>, Box<SbiResponse>> {
+    let mut psis = match body.get("toReleaseSessionList") {
+        Some(list) => pdu_session_ids(list, "toReleaseSessionList")?,
+        None => Vec::new(),
+    };
+    if let Some(info) = body.get("toReleaseSessionInfo") {
+        let attr = "toReleaseSessionInfo";
+        let Some(info) = info.as_array().filter(|info| !info.is_empty()) else {
+            let detail = "not an array with at least one entry";
+            return Err(Box::new(optional_ie_incorrect(attr, detail)));
+        };
+        for entry in info {
+            psis.extend(pdu_session_ids(&entry["releaseSessionList"], attr)?);
+        }
+    }
+    Ok(psis)
+}
+
+/// The PDU sessions whose I-SMF or V-SMF was changed or removed (`smfChangeInfoList`).
+fn sessions_with_another_smf(body: &Value) -> Result<Vec<u8>, Box<SbiResponse>> {
+    let attr = "smfChangeInfoList";
+    let Some(list) = body.get(attr) else {
+        return Ok(Vec::new());
+    };
+    let Some(list) = list.as_array().filter(|list| !list.is_empty()) else {
+        let detail = "not an array with at least one entry";
+        return Err(Box::new(optional_ie_incorrect(attr, detail)));
+    };
+    let mut psis = Vec::new();
+    for entry in list {
+        let ids = pdu_session_ids(&entry["pduSessionIdList"], attr)?;
+        match entry["smfChangeInd"].as_str() {
+            Some("CHANGED" | "REMOVED") => psis.extend(ids),
+            // The enumeration can be extended (TS 29.501 §5.3.12.3).
+            Some(_) => {}
+            None => {
+                return Err(Box::new(optional_ie_incorrect(
+                    attr,
+                    "an entry without smfChangeInd",
+                )))
+            }
+        }
+    }
+    Ok(psis)
+}
+
+/// The PDU sessions named in a `UeContext`.
+fn transferred_psis(ue_context: &Value) -> Vec<u8> {
+    ue_context["sessionContextList"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            s["pduSessionId"]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+        })
+        .collect()
+}
+
+/// UE `ue_id` is registered at the AMF its context was given to: end the event subscriptions
+/// that went with it, and have the NGAP task drop the UE ([`crate::ngap_path`]). `moved` is
+/// what that AMF said, `to_release` the PDU sessions it does not have. False when the
+/// context was given to none.
+fn complete_move(ue_id: u64, to_release: &[u8], mut moved: crate::context::MovedAway) -> bool {
+    let ctx = amf_self();
+    let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let given = guard
+        .amf_ue_with_mut(ue_id, |ue| {
+            let moving = ue.moving_away.take()?;
+            ue.amf_ue_context_transfer_state =
+                UeContextTransferState::RegistrationStatusUpdateOldAmf;
+            Some((
+                moving,
+                std::mem::take(&mut ue.handed_over_event_subscriptions),
+            ))
+        })
+        .flatten();
+    let Some((moving, subscriptions)) = given else {
+        return false;
+    };
+    // #1727 review M2: the new AMF has created the UE-specific event subscriptions this AMF
+    // handed over (TS 29.518 §5.2.2.2.1.1) and serves them now. Only what was handed over: a
+    // group subscription is not, and §5.2.2.2.1.1 keeps it until its expiry.
+    for id in &subscriptions {
+        // R27: and its PERIODIC timer with it.
+        cancel_periodic_location_reports(id);
+        if guard.event_subscription_remove(id).is_some() {
+            log::info!("event subscription {id} released: transferred to the new AMF");
+        }
+    }
+    moved.taken_over = moving.sessions;
+    moved.taken_over.retain(|psi| !to_release.contains(psi));
+    guard.network_dereg_add(crate::context::PendingNetworkDereg {
+        amf_ue_ngap_id: ue_id,
+        reregistration_required: false,
+        local: true,
+        gmm_cause: None,
+        moved: Some(moved),
+    });
+    true
+}
+
+/// The registration at the other AMF failed: UE `ue_id` stays here as if its context had not
+/// been transferred, event subscriptions included (#1727 review M2). Unless the UDM has said
+/// that the other AMF serves it: then the UE is registered nowhere, and is dropped.
+fn keep_after_transfer(ue_id: u64) {
+    let ctx = amf_self();
+    let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let lost = guard
+        .amf_ue_with_mut(ue_id, |ue| {
+            ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
+            ue.handed_over_event_subscriptions.clear();
+            ue.moving_away
+                .take()
+                .is_some_and(|moving| moving.other_amf_registered.is_some())
+        })
+        .unwrap_or(false);
+    if lost {
+        guard.network_dereg_add(crate::context::PendingNetworkDereg {
+            amf_ue_ngap_id: ue_id,
+            reregistration_required: false,
+            local: true,
+            gmm_cause: None,
+            moved: None,
+        });
+    }
+}
+
+/// How long the context of a UE that another AMF serves is kept for that AMF's
+/// RegistrationStatusUpdate (TS 23.502 §4.2.2.2.2 steps 5 and 14d). A registration takes
+/// 15 s at most (T3510).
+#[cfg(not(test))]
+const MOVED_UE_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const MOVED_UE_GUARD: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The UDM says that another AMF serves UE `ue_id`. When that AMF was given the context, it
+/// says itself which PDU sessions go on there, so nothing is ended before it has: a session
+/// released now would be one the UE uses. True when the notification is dealt with here.
+fn wait_for_status_update(ue_id: u64) -> bool {
+    let ctx = amf_self();
+    let now = std::time::Instant::now();
+    let waits = ctx
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .amf_ue_with_mut(ue_id, |ue| match ue.moving_away.as_mut() {
+            Some(moving) => {
+                moving.other_amf_registered = Some(now);
+                true
+            }
+            None => false,
+        })
+        .unwrap_or(false);
+    if waits {
+        log::info!("UE {ue_id}: another AMF serves it: waiting for its RegistrationStatusUpdate");
+        tokio::spawn(async move {
+            tokio::time::sleep(MOVED_UE_GUARD).await;
+            let still = amf_self()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .amf_ue_with_mut(ue_id, |ue| {
+                    ue.moving_away
+                        .as_ref()
+                        .is_some_and(|m| m.other_amf_registered == Some(now))
+                })
+                .unwrap_or(false);
+            if still {
+                log::warn!(
+                    "UE {ue_id}: no RegistrationStatusUpdate from the AMF that serves it: its \
+                     context is removed; the PDU sessions that AMF was given stay"
+                );
+                let moved = crate::context::MovedAway {
+                    end_policies: true,
+                    ..Default::default()
+                };
+                complete_move(ue_id, &[], moved);
+            }
+        });
+    }
+    waits
 }
 
 // ============================================================================
@@ -7670,10 +7979,58 @@ fn apply_ue_context_json(ue: &mut AmfUe, ue_context: &Value) -> Option<String> {
     if let Some(pei) = ue_context.get("pei").and_then(Value::as_str) {
         ue.pei = Some(pei.to_string());
     }
-    if let Some(gpsi) = ue_context.get("gpsi").and_then(Value::as_str) {
+    if let Some(gpsi) = ue_context.pointer("/gpsiList/0").and_then(Value::as_str) {
         ue.gpsi = Some(gpsi.to_string());
     }
+    let ambr = |direction: &str| {
+        ue_context["subUeAmbr"][direction]
+            .as_str()
+            .and_then(crate::ngap_path::parse_bitrate_bps)
+    };
+    if let (Some(uplink), Some(downlink)) = (ambr("uplink"), ambr("downlink")) {
+        ue.ue_ambr.uplink = uplink;
+        ue.ue_ambr.downlink = downlink;
+    }
+    for (attribute, service, held) in [
+        (
+            "pcfAmPolicyUri",
+            AM_POLICY_SERVICE,
+            &mut ue.policy_association,
+        ),
+        (
+            "pcfUePolicyUri",
+            UE_POLICY_SERVICE,
+            &mut ue.ue_policy_association,
+        ),
+    ] {
+        if let Some((pcf, id)) = ue_context[attribute]
+            .as_str()
+            .and_then(|uri| policy_association_of(uri, service))
+        {
+            held.id = Some(id);
+            held.pcf = Some(pcf);
+        }
+    }
     supi
+}
+
+/// The PCF and the ID of the policy association at `uri`, an individual policy association
+/// of `service`.
+fn policy_association_of(uri: &str, service: &str) -> Option<((String, u16), String)> {
+    let (scheme, rest) = uri.split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let id = path.strip_prefix(service)?.strip_prefix("/v1/policies/")?;
+    if id.is_empty() || id.contains(['/', '?', '#']) {
+        return None;
+    }
+    let pcf = crate::sbi_path::split_authority(authority).or_else(|| {
+        let port = match scheme {
+            "https" => 443,
+            _ => 80,
+        };
+        crate::sbi_path::split_authority(&format!("{authority}:{port}"))
+    })?;
+    Some((pcf, id.to_string()))
 }
 
 /// Record the PDU sessions a peer AMF transferred, with the SM context reference each
@@ -7780,7 +8137,7 @@ fn record_transferred_sessions(ue_id: u64, ue_context: &Value, ue_context_id: &s
 /// #2385: the SM context reference of a transferred `smContextRef` that is an SM
 /// context resource URI (TS 29.502 Table 6.1.3.2.3.1-4); `None` for anything else, a
 /// bare reference included.
-fn transferred_sm_context_ref(sm_context_ref: &str) -> Option<&str> {
+pub(crate) fn transferred_sm_context_ref(sm_context_ref: &str) -> Option<&str> {
     let bare = sm_context_ref.rsplit('/').next()?;
     crate::sbi_path::SmContextApiRoot::of_location(sm_context_ref, bare, None)
         .filter(|_| sm_context_ref.contains("://"))
@@ -8660,7 +9017,19 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
         return mandatory_ie_missing("lcsLocation");
     }
 
-    if crate::sbi_path::namf_loc_lmf_enabled() {
+    // #3090, TS 23.273 §6.1.1 step 5: "If UE unaware indication is received by AMF, and
+    // the UE is in CM_IDLE state [...], the steps 6 - 9 are skipped": the LMF is not
+    // asked, and the last known location answers (step 10).
+    let must_not_page =
+        body.get("ueUnawareInd").and_then(Value::as_bool) == Some(true) && !ue_ng_connected(&ue);
+    if must_not_page {
+        log::info!(
+            "[{ue_context_id}] ProvidePositioningInfo: UE unaware positioning of a CM-IDLE UE; \
+             answering with the stored NGAP location"
+        );
+    }
+
+    if !must_not_page && crate::sbi_path::namf_loc_lmf_enabled() {
         match crate::sbi_path::call_lmf_determine_location(&ue, &body).await {
             Ok(mut location_data) => {
                 // The serving cell is added to whatever the LMF computed: it is the
@@ -12673,59 +13042,380 @@ mod tests {
         assert_eq!(problem_cause(&resp), "INTEGRITY_CHECK_FAIL");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_registration_status_update() {
-        let supi = "imsi-001010000060032";
-        let ue = setup_ue(supi, true, true);
-        let _sess = setup_sess(&ue, 10);
-
-        // TRANSFERRED with a session to release
-        let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer-update"))
-            .with_json_body(&json!({
-                "transferStatus": "TRANSFERRED",
-                "toReleaseSessionList": [10],
-            }))
+    /// The transfer of UE `supi`'s context to another AMF, for `reason`.
+    async fn transfer(supi: &str, reason: &str) -> Value {
+        let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer"))
+            .with_json_body(&json!({ "reason": reason, "accessType": "3GPP_ACCESS" }))
             .expect("json");
         let resp = namf_request_handler(req).await;
         assert_eq!(resp.status, 200);
+        body_json(&resp)["ueContext"].clone()
+    }
+
+    async fn status_update(supi: &str, body: Value) -> SbiResponse {
+        let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer-update"))
+            .with_json_body(&body)
+            .expect("json");
+        namf_request_handler(req).await
+    }
+
+    async fn other_amf_registered(supi: &str, reason: &str) -> u16 {
+        let req = SbiRequest::post(format!("/namf-callback/v1/{supi}/dereg-notify/tok-{supi}"))
+            .with_json_body(&json!({ "deregReason": reason, "accessType": "3GPP_ACCESS" }))
+            .expect("json");
+        namf_request_handler(req).await.status
+    }
+
+    fn moved_of(queued: &[crate::context::PendingNetworkDereg]) -> crate::context::MovedAway {
+        assert_eq!(queued.len(), 1, "one item: {queued:?}");
+        assert!(queued[0].local, "nothing is sent to the UE");
+        queued[0].moved.clone().expect("a UE that moved")
+    }
+
+    /// #2820: TRANSFERRED ends the UE here, with the sessions the new AMF names. Without a
+    /// transfer before it, it changes nothing and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_registration_status_update() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let supi = "imsi-001010000060032";
+        let ue = setup_ue(supi, true, true);
+        let _sessions = [10, 11, 12].map(|psi| setup_sess(&ue, psi));
+        let done = |resp: &SbiResponse| body_json(resp)["regStatusTransferComplete"].as_bool();
+        let update = json!({
+            "transferStatus": "TRANSFERRED",
+            "toReleaseSessionList": [10],
+            "toReleaseSessionInfo": [{
+                "releaseSessionList": [11],
+                "releaseCause": "REL_DUE_TO_SLICE_NOT_AVAILABLE",
+            }],
+            "smfChangeInfoList": [{ "pduSessionIdList": [12], "smfChangeInd": "REMOVED" }],
+            "pcfReselectedInd": true,
+        });
+
+        let resp = status_update(supi, update.clone()).await;
+        assert_eq!((resp.status, done(&resp)), (200, Some(false)));
+        assert!(drain_network_deregs_for(ue.id).is_empty(), "no transfer");
+
+        transfer(supi, "MOBI_REG_UE_VALIDATED").await;
+        let resp = status_update(supi, update.clone()).await;
+        assert_eq!((resp.status, done(&resp)), (200, Some(true)));
         assert_eq!(
-            body_json(&resp)["regStatusTransferComplete"].as_bool(),
-            Some(true)
+            moved_of(&drain_network_deregs_for(ue.id)),
+            crate::context::MovedAway {
+                taken_over: vec![12],
+                smf_changed: vec![12],
+                end_policies: true,
+            }
         );
-        let ctx = amf_self();
-        {
-            let guard = ctx.read().unwrap();
-            let stored = guard.amf_ue_find_by_supi(supi).unwrap();
-            assert_eq!(
-                stored.amf_ue_context_transfer_state,
-                UeContextTransferState::RegistrationStatusUpdateOldAmf
-            );
-            let sess = guard.sess_find_by_psi(ue.id, 10).unwrap();
-            assert!(sess.n1_released && sess.n2_released);
-        }
+        // The same again, sent by an AMF that did not get the answer.
+        let resp = status_update(supi, update).await;
+        assert_eq!((resp.status, done(&resp)), (200, Some(false)));
+        assert!(drain_network_deregs_for(ue.id).is_empty(), "once");
 
         // Missing mandatory transferStatus
-        let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer-update"))
-            .with_json_body(&json!({}))
-            .expect("json");
-        let resp = namf_request_handler(req).await;
+        let resp = status_update(supi, json!({})).await;
         assert_eq!(resp.status, 400);
         assert_eq!(problem_cause(&resp), "MANDATORY_IE_MISSING");
-
         // Invalid enum value
-        let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/transfer-update"))
-            .with_json_body(&json!({ "transferStatus": "MAYBE" }))
-            .expect("json");
-        let resp = namf_request_handler(req).await;
+        let resp = status_update(supi, json!({ "transferStatus": "MAYBE" })).await;
         assert_eq!(resp.status, 400);
         assert_eq!(problem_cause(&resp), "MANDATORY_IE_INCORRECT");
-
         // Unknown UE
-        let req = SbiRequest::post("/namf-comm/v1/ue-contexts/imsi-00101777/transfer-update")
-            .with_json_body(&json!({ "transferStatus": "TRANSFERRED" }))
-            .expect("json");
-        let resp = namf_request_handler(req).await;
+        let resp = status_update("imsi-00101777", json!({ "transferStatus": "TRANSFERRED" })).await;
         assert_eq!(resp.status, 404);
+    }
+
+    /// #2820: a member that cannot be read refuses the update before anything is done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_status_update_that_cannot_be_read_changes_nothing() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let supi = "imsi-001010000282001";
+        let ue = setup_ue(supi, true, true);
+        let _session = setup_sess(&ue, 5);
+        transfer(supi, "MOBI_REG_UE_VALIDATED").await;
+        for (member, value) in [
+            ("toReleaseSessionList", json!([])),
+            ("toReleaseSessionList", json!(5)),
+            ("toReleaseSessionList", json!([256])),
+            ("toReleaseSessionList", json!([5, "6"])),
+            ("toReleaseSessionInfo", json!([])),
+            ("toReleaseSessionInfo", json!([{}])),
+            (
+                "toReleaseSessionInfo",
+                json!([{ "releaseSessionList": [] }]),
+            ),
+            ("smfChangeInfoList", json!({})),
+            ("smfChangeInfoList", json!([{ "pduSessionIdList": [5] }])),
+            ("smfChangeInfoList", json!([{ "smfChangeInd": "CHANGED" }])),
+            ("pcfReselectedInd", json!("true")),
+        ] {
+            let mut body = json!({ "transferStatus": "TRANSFERRED" });
+            body[member] = value.clone();
+            let resp = status_update(supi, body).await;
+            assert_eq!(resp.status, 400, "{member}: {value}");
+            assert_eq!(problem_cause(&resp), "OPTIONAL_IE_INCORRECT", "{member}");
+            assert!(drain_network_deregs_for(ue.id).is_empty(), "{member}");
+        }
+        // The new AMF can still say it right. A PDU session the UE does not have is no error.
+        let resp = status_update(
+            supi,
+            json!({ "transferStatus": "TRANSFERRED", "toReleaseSessionList": [9] }),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        let moved = moved_of(&drain_network_deregs_for(ue.id));
+        assert_eq!(moved.taken_over, [5]);
+        assert!(!moved.end_policies, "the new AMF uses them");
+    }
+
+    /// #2820: the UDM tells this AMF that another one serves the UE, before or after that
+    /// AMF says which sessions it has. No session is ended before that is known.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_udm_and_the_new_amf_speak_in_either_order() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let transferred = json!({ "transferStatus": "TRANSFERRED", "pcfReselectedInd": true });
+        for (n, reason) in [
+            (1, "UE_INITIAL_REGISTRATION"),
+            (2, "UE_REGISTRATION_AREA_CHANGE"),
+        ] {
+            let supi = format!("imsi-00101000028202{n}");
+            let ue = setup_ue(&supi, true, true);
+            let _session = setup_sess(&ue, 5);
+            transfer(&supi, "MOBI_REG_UE_VALIDATED").await;
+            assert_eq!(other_amf_registered(&supi, reason).await, 204);
+            assert!(
+                drain_network_deregs_for(ue.id).is_empty(),
+                "{reason}: waits"
+            );
+            // A transfer repeated now does not undo it.
+            transfer(&supi, "MOBI_REG_UE_VALIDATED").await;
+            assert_eq!(status_update(&supi, transferred.clone()).await.status, 200);
+            let moved = moved_of(&drain_network_deregs_for(ue.id));
+            assert_eq!(moved.taken_over, [5], "{reason}");
+            // The other order: the UE is on its way out, and the notice adds a local end
+            // that finds nothing.
+            assert_eq!(other_amf_registered(&supi, reason).await, 204);
+            let queued = drain_network_deregs_for(ue.id);
+            assert!(queued.iter().all(|q| q.local), "{reason}: {queued:?}");
+        }
+    }
+
+    /// #2820: the new AMF never says anything. The context goes after the guard time, and the
+    /// sessions it was given are left alone: they are the ones the UE uses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_moved_ue_does_not_stay_for_an_amf_that_says_nothing() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let supi = "imsi-001010000282031";
+        let ue = setup_ue(supi, true, true);
+        let _session = setup_sess(&ue, 5);
+        transfer(supi, "MOBI_REG_UE_VALIDATED").await;
+        assert_eq!(
+            other_amf_registered(supi, "UE_INITIAL_REGISTRATION").await,
+            204
+        );
+        tokio::time::sleep(MOVED_UE_GUARD * 2).await;
+        let moved = moved_of(&drain_network_deregs_for(ue.id));
+        assert_eq!(moved.taken_over, [5]);
+        assert!(moved.end_policies);
+        // Too late.
+        let late = status_update(supi, json!({ "transferStatus": "TRANSFERRED" })).await;
+        assert_eq!(body_json(&late)["regStatusTransferComplete"], json!(false));
+    }
+
+    /// #2820: NOT_TRANSFERRED leaves the UE as it was, and a TRANSFERRED after it has no
+    /// effect. When the UDM had already moved the UE, nobody serves it: it is dropped here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_move_keeps_the_ue_unless_the_udm_moved_it() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let supi = "imsi-001010000282041";
+        let ue = setup_ue(supi, true, true);
+        let _session = setup_sess(&ue, 5);
+        let failed = json!({ "transferStatus": "NOT_TRANSFERRED" });
+        transfer(supi, "MOBI_REG_UE_VALIDATED").await;
+        assert_eq!(status_update(supi, failed.clone()).await.status, 200);
+        assert!(drain_network_deregs_for(ue.id).is_empty());
+        let late = status_update(supi, json!({ "transferStatus": "TRANSFERRED" })).await;
+        assert_eq!(body_json(&late)["regStatusTransferComplete"], json!(false));
+        assert!(drain_network_deregs_for(ue.id).is_empty());
+
+        transfer(supi, "MOBI_REG_UE_VALIDATED").await;
+        other_amf_registered(supi, "UE_INITIAL_REGISTRATION").await;
+        assert_eq!(status_update(supi, failed).await.status, 200);
+        let queued = drain_network_deregs_for(ue.id);
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].local && queued[0].moved.is_none(), "{queued:?}");
+    }
+
+    /// #2819: the transferred context has the members of the `UeContext`, `MmContext` and
+    /// `PduSessionContext` of TS 29.518 and no other, with their types, and what this AMF
+    /// reads from it is what it was built from.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transferred_context_is_what_the_other_side_reads() {
+        use base64::Engine as _;
+        let supi = "imsi-001010000281901";
+        let mut ue = setup_ue(supi, true, true);
+        ue.gpsi = Some("msisdn-001010000281901".to_string());
+        ue.ue_ambr.uplink = 1_500_000_000;
+        ue.ue_ambr.downlink = 2_000_000_001;
+        ue.ue_security_capability = crate::context::UeSecurityCapability {
+            ea: 0xF0,
+            ia: 0x70,
+            eea: 0xE0,
+            eia: 0x60,
+        };
+        ue.allowed_nssai = vec![
+            crate::context::SNssai { sst: 1, sd: None },
+            crate::context::SNssai {
+                sst: 2,
+                sd: Some(0xABCDEF),
+            },
+        ];
+        ue.policy_association.id = Some("am-1".to_string());
+        ue.policy_association.pcf = Some(("192.0.2.7".to_string(), 7777));
+        ue.ue_policy_association.id = Some("ue-1".to_string());
+        ue.ue_policy_association.pcf = Some(("2001:db8::7".to_string(), 8080));
+        let arp = crate::context::EbiArp {
+            priority_level: 3,
+            preempt_cap: "NOT_PREEMPT".to_string(),
+            preempt_vuln: "PREEMPTABLE".to_string(),
+        };
+        ue.assigned_ebis = vec![
+            AssignedEbi {
+                ebi: 5,
+                pdu_session_id: 7,
+                arp: arp.clone(),
+            },
+            AssignedEbi {
+                ebi: 6,
+                pdu_session_id: 8,
+                arp,
+            },
+        ];
+        amf_self().read().unwrap().amf_ue_update(&ue);
+        let _session = setup_sess(&ue, 7);
+        let context = transfer(supi, "MOBI_REG_UE_VALIDATED").await;
+
+        let only = |object: &Value, names: &[&str]| {
+            for name in object.as_object().expect("an object").keys() {
+                assert!(names.contains(&name.as_str()), "{name} is no member");
+            }
+        };
+        only(
+            &context,
+            &[
+                "supi",
+                "pei",
+                "gpsiList",
+                "subUeAmbr",
+                "pcfAmPolicyUri",
+                "pcfUePolicyUri",
+                "mmContextList",
+                "sessionContextList",
+                "eventSubscriptionList",
+                "seafData",
+            ],
+        );
+        only(
+            &context["mmContextList"][0],
+            &[
+                "accessType",
+                "nasSecurityMode",
+                "nasDownlinkCount",
+                "nasUplinkCount",
+                "ueSecurityCapability",
+                "allowedNssai",
+            ],
+        );
+        let session = &context["sessionContextList"][0];
+        only(
+            session,
+            &[
+                "pduSessionId",
+                "smContextRef",
+                "sNssai",
+                "dnn",
+                "accessType",
+                "allocatedEbiList",
+                "hsmfId",
+                "smfBindingInfo",
+                "smfBinding",
+            ],
+        );
+        assert_eq!(context["gpsiList"], json!(["msisdn-001010000281901"]));
+        assert_eq!(
+            context["subUeAmbr"],
+            json!({ "uplink": "1500000000 bps", "downlink": "2000000001 bps" })
+        );
+        assert_eq!(
+            context["mmContextList"][0]["allowedNssai"],
+            json!([{ "sst": 1 }, { "sst": 2, "sd": "abcdef" }])
+        );
+        let capability = context["mmContextList"][0]["ueSecurityCapability"].as_str();
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(capability.expect("a string"))
+                .expect("Bytes are base64"),
+            [0x2E, 4, 0xF0, 0x70, 0xE0, 0x60]
+        );
+        assert_eq!(
+            allocated_ebis(7, &session["allocatedEbiList"]),
+            ue.assigned_ebis[..1]
+        );
+        let am = context["pcfAmPolicyUri"].as_str().expect("AM policy");
+        assert!(
+            am.ends_with("://192.0.2.7:7777/npcf-am-policy-control/v1/policies/am-1"),
+            "{am}"
+        );
+
+        let mut read = AmfUe::default();
+        assert_eq!(
+            apply_ue_context_json(&mut read, &context).as_deref(),
+            Some(supi)
+        );
+        assert_eq!(read.gpsi, ue.gpsi);
+        assert_eq!(
+            (read.ue_ambr.uplink, read.ue_ambr.downlink),
+            (ue.ue_ambr.uplink, ue.ue_ambr.downlink)
+        );
+        for (read, sent) in [
+            (&read.policy_association, &ue.policy_association),
+            (&read.ue_policy_association, &ue.ue_policy_association),
+        ] {
+            assert_eq!((&read.id, &read.pcf), (&sent.id, &sent.pcf));
+        }
+        amf_self().read().unwrap().amf_ue_unpublish(ue.id);
+    }
+
+    /// #2819: what cannot be read of a transferred context is left out.
+    #[test]
+    fn unusable_members_of_a_transferred_context_are_left_out() {
+        let mut ue = AmfUe::default();
+        apply_ue_context_json(
+            &mut ue,
+            &json!({
+                "gpsiList": [],
+                "subUeAmbr": { "uplink": "1 Gbps" },
+                "pcfAmPolicyUri": "http://192.0.2.7:7777/npcf-ue-policy-control/v1/policies/x",
+                "pcfUePolicyUri": "http://192.0.2.7:7777/npcf-ue-policy-control/v1/policies/",
+            }),
+        );
+        assert_eq!(ue.gpsi, None);
+        assert_eq!(ue.ue_ambr.uplink, AmfUe::default().ue_ambr.uplink);
+        assert_eq!(ue.policy_association.id, None, "of another service");
+        assert_eq!(ue.ue_policy_association.id, None, "no ID");
+        let arp = json!({ "priorityLevel": 3, "preemptCap": "NOT_PREEMPT", "preemptVuln": "PREEMPTABLE" });
+        let ebis = allocated_ebis(
+            7,
+            &json!([
+                { "epsBearerId": 5, "arp": arp },
+                { "epsBearerId": 99, "arp": arp },
+                { "epsBearerId": 6 },
+                { "arp": arp },
+                "7",
+            ]),
+        );
+        assert_eq!(ebis.iter().map(|e| e.ebi).collect::<Vec<_>>(), [5]);
+        assert!(allocated_ebis(7, &json!(null)).is_empty());
     }
 
     /// **#1832**, through the UEContextTransfer answer: a handed-over subscription
@@ -12932,6 +13622,7 @@ mod tests {
     /// removed, "the handed-over subscription is released" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transferred_status_update_releases_the_handed_over_subscriptions_1727() {
+        let _serial = dereg_queue_test_lock().lock().await;
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let (ue_sub, any) =
             handed_over_subscriptions_after("imsi-001010000172711", "TRANSFERRED").await;
@@ -13111,6 +13802,7 @@ mod tests {
     /// path a real consumer takes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_registration_status_update_addressed_by_5g_guti_resolves_the_ue() {
+        let _serial = dereg_queue_test_lock().lock().await;
         // Distinct SUPI and 5G-TMSI from every sibling, for the process-global
         // reason documented on the transfer test above.
         let supi = "imsi-001010000060353";
@@ -13123,6 +13815,7 @@ mod tests {
             tmsi: 0x0353_0001,
         };
         ue.current_guti = guti.clone();
+        ue.moving_away = Some(crate::context::MovingAway::default());
         {
             let ctx = amf_self();
             let guard = ctx.read().expect("ctx lock");
@@ -14555,7 +15248,7 @@ mod tests {
         let table = [
             ("UE_INITIAL_REGISTRATION", false, true),
             ("REREGISTRATION_REQUIRED", true, false),
-            ("UE_REGISTRATION_AREA_CHANGE", false, false),
+            ("UE_REGISTRATION_AREA_CHANGE", false, true),
             ("SUBSCRIPTION_WITHDRAWN", false, false),
             ("5GS_TO_EPS_MOBILITY", false, false),
             ("5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION", false, false),
@@ -18359,6 +19052,54 @@ mod tests {
             "and the GMLC's client type carried through, not dropped"
         );
 
+        lmf.stop().await.expect("LMF stop");
+    }
+
+    /// #3090, TS 23.273 §6.1.1 step 5: for a CM-IDLE UE that must not notice, the LMF
+    /// is not asked and the stored location answers; for a connected one the LMF is
+    /// asked and told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ue_unaware_positioning_of_an_idle_ue_does_not_ask_the_lmf_3090() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let lmf = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        lmf.start(move |req: SbiRequest| {
+            let _ = tx.send(req.http.content.clone().unwrap_or_default());
+            async move { SbiResponse::with_status(500) }
+        })
+        .await
+        .expect("stand-in LMF start");
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        std::env::set_var("LMF_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("LMF_SBI_PORT", addr.port().to_string());
+        let mut asked = Vec::new();
+        for (supi, connected) in [
+            ("imsi-001010000309001", true),
+            ("imsi-001010000309002", false),
+        ] {
+            let ue = setup_ue(supi, connected, true);
+            assert_eq!(ue_ng_connected(&ue), connected);
+            let resp = namf_request_handler(
+                SbiRequest::post(format!("/namf-loc/v1/{supi}/provide-pos-info"))
+                    .with_json_body(&json!({
+                        "lcsClientType": "LAWFUL_INTERCEPT_SERVICES",
+                        "lcsLocation": "CURRENT_LOCATION",
+                        "ueUnawareInd": true,
+                    }))
+                    .expect("json"),
+            )
+            .await;
+            assert_eq!(resp.status, 200);
+            assert!(body_json(&resp)["ncgi"].is_object(), "the stored location");
+            asked.push(rx.try_recv().ok());
+        }
+        std::env::remove_var("LMF_SBI_ADDR");
+        std::env::remove_var("LMF_SBI_PORT");
+        let input: Value =
+            serde_json::from_str(asked[0].as_deref().expect("the LMF was asked")).unwrap();
+        assert_eq!(input["ueUnawareInd"], true);
+        assert_eq!(asked[1], None, "the LMF was not asked");
         lmf.stop().await.expect("LMF stop");
     }
 

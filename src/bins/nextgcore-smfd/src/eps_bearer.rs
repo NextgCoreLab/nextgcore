@@ -694,8 +694,8 @@ pub async fn activate(
             // Not #2314's match-all: it detects on its own S5/S8-U F-TEID, so it takes
             // only this bearer's tunnel, ahead of the default bearer's PDR 1.
             precedence: 100,
-            source_interface: 0,           // Access: from the SGW-U
-            f_teid: Some((0, None, None)), // CHOOSE
+            source_interface: 0, // Access: from the SGW-U
+            f_teid: Some(crate::n4_build::CHOOSE_F_TEID),
             outer_header_removal: Some(0), // GTP-U/UDP/IPv4
             far_id: Some(1),               // the session's uplink FAR, to the PDN
             qer_id: Some(u32::from(ul)),

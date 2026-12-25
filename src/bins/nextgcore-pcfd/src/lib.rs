@@ -29,6 +29,8 @@ pub mod event;
 /// nextgsim#798: the geofence Session-AMBR policy (demo-only).
 #[cfg(feature = "demo-d442f-geofence-policy")]
 pub mod geofence_policy;
+/// #2855: the home PLMN of a subscriber, and the setting `pcf.policy.home_plmns`.
+pub mod home_plmn;
 /// Issue #24: intent-driven closed-loop policy controller (non-normative 6G
 /// research spike, off by default). Crate-internal like `intent_policy`; the
 /// `pcf.intent` YAML block + `--features intent-loop` activate it.

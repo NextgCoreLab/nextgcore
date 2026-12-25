@@ -7,41 +7,29 @@
 //!
 //! # Flow
 //!
-//! On a consumer subscribe, when a producer subscription for the same
-//! `(events, target)` scope already exists it is **reused** (the whole point);
-//! otherwise the DCCF:
+//! On a consumer subscribe:
 //!
-//! 1. resolves the named NF instance — `GET
-//!    {nrf}/nnrf-nfm/v1/nf-instances/{targetNfId}` (TS 29.510 NF profile
-//!    retrieval);
-//! 2. picks that profile's event-exposure service and builds its apiRoot;
-//! 3. POSTs the **consumer's own** subscription body with `notificationURI` and
-//!    `notifCorrId` rewritten to point at this DCCF, so the producer's data
-//!    arrives here;
-//! 4. records the resource URI, refcounted by consumer, so the last consumer to
-//!    unsubscribe deletes it.
+//! 1. the source is the NF the consumer names (`targetNfId`); without one, an
+//!    NWDAF that registered the same analytics with `Ndccf_ContextManagement`,
+//!    else the only NF of the source type the NRF knows ([`resolve_scope`]);
+//! 2. a producer subscription with an equal data specification at that source is
+//!    **reused** (the whole point, TS 23.288 §5A.2);
+//! 3. otherwise the DCCF subscribes at the source's event exposure service with
+//!    the consumer's data specification and its own callback, and records the
+//!    resource URI, refcounted by consumer, so the last consumer to unsubscribe
+//!    deletes it.
+//!
+//! A subscription no source serves is refused, never answered 201 (#2899).
 //!
 //! # Off by default
 //!
-//! Gated behind `--coordination` / `DCCF_COORDINATION`, default **off**, because
-//! it makes `subscribe` perform outbound signalling that can fail or stall — a
-//! behaviour change in an NF nothing in this stack exercises end to end yet. The
-//! issue asked for a *cargo feature*; a runtime switch is used instead so CI
-//! **compiles and tests both states in one run**. A cargo feature would leave the
-//! coordination path uncompiled in CI (which builds default features), where it
-//! would rot unnoticed.
-//!
-//! # What is deliberately not implemented
-//!
-//! Coordination requires the consumer to name its producer (`targetNfId`). A
-//! consumer that names none would need an event→producer-NF-type table (TS 23.288
-//! §6.2), and for most NWDAF events that mapping is genuinely ambiguous —
-//! `SERVICE_EXPERIENCE` can come from an AF or the NEF, `NF_LOAD` from OAM or the
-//! NRF. Guessing would create producer subscriptions on the wrong NF. Such a
-//! subscription is accepted and served by the consumer-facing contract; only the
-//! coordination step is skipped, with a log line saying so.
+//! Gated behind `--coordination` / `DCCF_COORDINATION` / `dccf.coordination`,
+//! default **off** (#2897). While it is off the DCCF has nothing to deliver: its
+//! services are not registered at the NRF and requests for them are answered 501.
+//! A runtime switch, not a cargo feature, so CI compiles and tests both states.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use nextgcore_sbi::client::SbiClient;
 
@@ -51,7 +39,12 @@ use crate::context::{
     dccf_context_abandon_producer_sub, dccf_context_claim_producer_sub,
     dccf_context_record_producer_sub, ProducerClaim,
 };
-use crate::data_mgmt::{DataManagementSubsc, SubscriptionScope};
+use crate::data_mgmt::{
+    data_specification, ends_by_itself, DataManagementSubsc, DataSource, SourceError,
+    SubscriptionScope,
+};
+use nextgcore_sbi::message::SbiResponse;
+use nextgcore_sbi::server::send_error;
 
 /// Is coordination enabled for this process?
 static COORDINATION_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -83,6 +76,8 @@ pub struct CoordinationConfig {
     /// `notificationURI`s under it, each with its subscription's token (#1518), so
     /// their data arrives here rather than at the consumer.
     pub own_api_root: String,
+    /// This DCCF's NF instance ID, which the AMF and the SMF want in a subscription.
+    pub nf_instance_id: String,
 }
 
 /// Enable coordination with the given config (called once at startup).
@@ -92,6 +87,16 @@ pub fn enable_coordination(config: CoordinationConfig) {
         .unwrap_or_else(|e| e.into_inner()) = Some(config);
     COORDINATION_ENABLED.store(true, Ordering::SeqCst);
     log::info!("[DCCF] producer-subscription coordination ENABLED (TS 23.288 §5A.2)");
+}
+
+/// Coordinate nothing more: the shutdown has begun.
+pub fn disable() {
+    COORDINATION_ENABLED.store(false, Ordering::SeqCst);
+}
+
+/// The apiRoot producers send to, while coordination is on.
+pub fn own_api_root() -> Option<String> {
+    config().map(|c| c.own_api_root)
 }
 
 /// Whether coordination is enabled.
@@ -122,6 +127,32 @@ pub fn set_coordination_for_test(config: Option<CoordinationConfig>) {
         }
         None => COORDINATION_ENABLED.store(false, Ordering::SeqCst),
     }
+    WITHOUT_PRODUCER.store(false, Ordering::SeqCst);
+}
+
+/// Test-only: accept subscriptions without signalling a producer, for the tests of
+/// the consumer's side. Until the next [`set_coordination_for_test`].
+#[cfg(test)]
+static WITHOUT_PRODUCER: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+#[track_caller]
+pub fn accept_without_producer_for_test() {
+    set_coordination_for_test(None);
+    WITHOUT_PRODUCER.store(true, Ordering::SeqCst);
+}
+
+/// Whether subscriptions are taken without a producer: never outside tests.
+fn without_producer() -> bool {
+    #[cfg(test)]
+    return WITHOUT_PRODUCER.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    false
+}
+
+/// Whether this DCCF takes subscriptions and data collection profiles.
+pub fn accepting() -> bool {
+    coordination_enabled() || without_producer()
 }
 
 /// The current coordination config, when enabled.
@@ -136,55 +167,128 @@ fn config() -> Option<CoordinationConfig> {
         .flatten()
 }
 
-/// Outcome of the coordination step, so the caller (and the tests) can see what
-/// happened rather than inferring it from logs.
-#[derive(Debug, PartialEq, Eq)]
-pub enum CoordinationOutcome {
+/// Why a subscription is refused (TS 23.288 §8.2.2: "When the subscription is not
+/// accepted: An error response").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
     /// Coordination is switched off.
     Disabled,
-    /// The subscription named no `targetNfId`, so no producer could be resolved
-    /// without guessing.
-    NoProducerNamed,
-    /// An existing producer subscription was reused — the de-duplication.
-    Reused { producer_id: String },
-    /// A new producer subscription was created.
-    Created { producer_id: String },
-    /// Something failed; the consumer subscription still stands.
-    Failed(String),
+    /// No service of this DCCF collects from the source of the request.
+    Unsupported(String),
+    /// The request does not lead to one source: none is registered or named, there is more
+    /// than one, or it offers no event exposure.
+    NoProducer(String),
+    /// The source or the NRF did not answer, or refused.
+    ProducerFailed(String),
+}
+
+impl Refusal {
+    /// The error answer to the consumer.
+    pub fn response(&self) -> SbiResponse {
+        match self {
+            Self::Disabled => send_error(
+                501,
+                "Not Implemented",
+                "Data collection coordination is not enabled at this DCCF",
+                None,
+            ),
+            Self::Unsupported(why) => send_error(501, "Not Implemented", why, None),
+            // TS 29.574 Table 5.1.7.3-1.
+            Self::NoProducer(why) => send_error(
+                400,
+                "Bad Request",
+                why,
+                Some("SUBSCRIPTION_CANNOT_BE_SERVED"),
+            ),
+            Self::ProducerFailed(why) => send_error(502, "Bad Gateway", why, None),
+        }
+    }
+}
+
+impl From<SourceError> for Refusal {
+    fn from(error: SourceError) -> Self {
+        match error {
+            SourceError::NotSupported(name) => {
+                Self::Unsupported(format!("this DCCF does not collect the data of {name}"))
+            }
+            SourceError::Unclear => {
+                Self::NoProducer("dataSub must have the subscription for one source".to_string())
+            }
+        }
+    }
+}
+
+/// The scope of `sub` with the source its data is collected from (TS 23.288 §5A.2:
+/// the DCCF determines it when the request does not name it).
+pub async fn resolve_scope(sub: &DataManagementSubsc) -> Result<SubscriptionScope, Refusal> {
+    let mut scope = SubscriptionScope::from_subsc(sub);
+    let (source, spec) = data_specification(sub)?;
+    // A notification reaches a consumer by its event.
+    if scope.events.is_empty() {
+        let why = "the subscription names no event";
+        return Err(Refusal::NoProducer(why.to_string()));
+    }
+    if without_producer() {
+        return Ok(scope);
+    }
+    let cfg = config().ok_or(Refusal::Disabled)?;
+    if ends_by_itself(&spec) {
+        scope.own = Some(uuid::Uuid::new_v4().to_string());
+    }
+    if sub.target_nf_id.is_some() {
+        return Ok(scope);
+    }
+    let set = sub.target_nf_set_id.as_deref();
+    let collecting = match set {
+        None => crate::profiles::collector_of(&scope.spec),
+        Some(_) => None,
+    };
+    scope.target = Some(match collecting {
+        Some(nwdaf) => nwdaf,
+        None => discover_producer(&cfg.nrf_uri, source, set).await?,
+    });
+    Ok(scope)
 }
 
 /// Ensure a producer subscription exists for `scope`, creating one only if no
-/// existing subscription already covers it.
+/// existing subscription already covers it. Returns once the producer has it, or
+/// with the reason why the consumer gets no data (#2899).
 pub async fn ensure_producer_subscription(
     consumer_id: &str,
     scope: &SubscriptionScope,
     sub: &DataManagementSubsc,
-) -> CoordinationOutcome {
-    let Some(cfg) = config() else {
-        return CoordinationOutcome::Disabled;
-    };
+) -> Result<(), Refusal> {
+    if without_producer() {
+        return Ok(());
+    }
+    let cfg = config().ok_or(Refusal::Disabled)?;
+    let (source, spec) = data_specification(sub)?;
     // Reuse first: this is the whole point of the DCCF, so it must be checked
     // before any producer signalling. A claim that needs a create holds the
     // subscription in flight, so a concurrent consumer of the same scope reuses it.
-    let target = sub.target_nf_id.as_deref();
+    let target = scope.target.clone();
     let (notify_token, claim_seq) =
-        match dccf_context_claim_producer_sub(consumer_id, scope, target) {
-            ProducerClaim::Reused { producer_id } => {
-                return CoordinationOutcome::Reused { producer_id }
+        match dccf_context_claim_producer_sub(consumer_id, scope, target.as_deref()) {
+            ProducerClaim::Reused {
+                producer_id,
+                mut created,
+            } => {
+                // Still in flight: this consumer gets the outcome of that create.
+                return match created.wait_for(|created| *created).await {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(Refusal::ProducerFailed(format!(
+                        "NF {producer_id} did not accept the subscription"
+                    ))),
+                };
             }
             ProducerClaim::NoProducer => {
-                log::info!(
-                    "[DCCF] consumer subscription {consumer_id} names no targetNfId; skipping \
-                 producer coordination (an event-to-producer mapping is deliberately not guessed)"
-                );
-                return CoordinationOutcome::NoProducerNamed;
+                return Err(Refusal::NoProducer("no data source is named".to_string()));
             }
             ProducerClaim::NeedsCreate {
                 notify_token,
                 claim_seq,
             } => (notify_token, claim_seq),
         };
-    let target = target.unwrap_or_default().to_string();
     // From here every exit, an await cancelled included, records or abandons this
     // claim.
     let claim = InFlightClaim {
@@ -202,14 +306,17 @@ pub async fn ensure_producer_subscription(
     let task = crate::spawn_detached(create_producer_subscription(
         cfg,
         claim,
-        target,
+        target.unwrap_or_default(),
         consumer_id.to_string(),
         notify_token,
-        sub.clone(),
+        source,
+        spec,
     ));
     match task.await {
         Ok(outcome) => outcome,
-        Err(e) => CoordinationOutcome::Failed(format!("producer coordination task failed: {e}")),
+        Err(e) => Err(Refusal::ProducerFailed(format!(
+            "producer coordination task failed: {e}"
+        ))),
     }
 }
 
@@ -220,54 +327,37 @@ async fn create_producer_subscription(
     claim: InFlightClaim,
     target: String,
     consumer_id: String,
-    notify_token: nextgcore_sbi::callback_auth::CallbackToken,
-    sub: DataManagementSubsc,
-) -> CoordinationOutcome {
-    let target = target.as_str();
-    let failed = CoordinationOutcome::Failed;
-
-    let profile = match fetch_nf_profile(&cfg.nrf_uri, target).await {
-        Ok(p) => p,
-        Err(e) => {
-            log::warn!("[DCCF] producer discovery for {target} failed: {e}");
-            return failed(e);
-        }
-    };
-    let Some((api_root, service_name)) = event_exposure_endpoint(&profile) else {
-        let detail = format!("NF {target} advertises no event-exposure service");
-        log::warn!("[DCCF] {detail}");
-        return failed(detail);
-    };
-
-    // Forward the CONSUMER'S own subscription body, with the callback rewritten
-    // to this DCCF. Rewriting rather than synthesising a body means the producer
-    // receives exactly what the consumer asked for -- the DCCF is subscribing on
-    // its behalf, not inventing a subscription.
-    let mut producer_body = match sub.ana_sub.clone().or_else(|| sub.data_sub.clone()) {
-        Some(b) => b,
-        None => return failed("no anaSub/dataSub to forward".to_string()),
-    };
-    if let Some(obj) = producer_body.as_object_mut() {
-        obj.insert(
-            "notificationURI".to_string(),
-            serde_json::Value::String(producer_notify_uri(&cfg.own_api_root, &notify_token)),
+    notify_token: CallbackToken,
+    source: DataSource,
+    spec: serde_json::Value,
+) -> Result<(), Refusal> {
+    let created = async {
+        let profile = fetch_nf_profile(&cfg.nrf_uri, &target).await?;
+        let service = source.service_name();
+        let api_root = event_exposure_endpoint(&profile, service).ok_or_else(|| {
+            Refusal::NoProducer(format!("NF {target} offers no {service} service"))
+        })?;
+        // The consumer's own data specification under this DCCF's callback: the DCCF
+        // subscribes on its behalf, it does not invent a subscription.
+        let body = source.subscribe_body(
+            spec,
+            &producer_notify_uri(&cfg.own_api_root, &notify_token),
+            &format!("dccf-{consumer_id}"),
+            &cfg.nf_instance_id,
         );
-        obj.insert(
-            "notifCorrId".to_string(),
-            serde_json::Value::String(format!("dccf-{consumer_id}")),
-        );
+        post_producer_subscription(&api_root, service, &body)
+            .await
+            .map_err(Refusal::ProducerFailed)
     }
-
-    match post_producer_subscription(&api_root, &service_name, &producer_body).await {
+    .await;
+    match created {
         Ok(resource_uri) => {
             claim.committed(resource_uri);
-            CoordinationOutcome::Created {
-                producer_id: target.to_string(),
-            }
+            Ok(())
         }
-        Err(e) => {
-            log::warn!("[DCCF] creating a producer subscription on {target} failed: {e}");
-            failed(e)
+        Err(refusal) => {
+            log::warn!("[DCCF] no producer subscription on {target}: {refusal:?}");
+            Err(refusal)
         }
     }
 }
@@ -308,29 +398,162 @@ impl Drop for InFlightClaim {
         let left = dccf_context_abandon_producer_sub(&self.scope, self.claim_seq);
         if !left.is_empty() {
             log::warn!(
-                "[DCCF] producer subscription for {} consumer(s) {left:?} not created; no \
-                 producer data reaches them until a later subscription of the same scope \
-                 creates one",
+                "[DCCF] producer subscription for {} consumer(s) {left:?} not created; they \
+                 are refused",
                 left.len()
             );
         }
     }
 }
 
-/// Delete a producer subscription that has lost its last consumer.
+/// The waits before a DELETE at the producer is tried again (#2901).
+const DELETE_RETRIES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+
+/// Delete a producer subscription that has lost its last consumer. One that fails
+/// for now is tried again in the background.
 pub async fn delete_producer_subscription(resource_uri: &str) {
+    if try_delete(resource_uri).await {
+        return;
+    }
+    let resource_uri = resource_uri.to_string();
+    crate::spawn_detached(async move {
+        for wait in DELETE_RETRIES {
+            tokio::time::sleep(wait).await;
+            if try_delete(&resource_uri).await {
+                return;
+            }
+        }
+        log::error!("[DCCF] producer subscription {resource_uri} stays at the producer");
+    });
+}
+
+/// One DELETE. `false` when it is worth another try: no answer, or a 5xx.
+async fn try_delete(resource_uri: &str) -> bool {
     let Some((host, port, path)) = split_uri(resource_uri) else {
         log::warn!("[DCCF] cannot delete producer subscription: unparseable URI {resource_uri}");
-        return;
+        return true;
     };
     let client = producer_client(&host, port, path.trim_start_matches('/'));
     match client.delete(&path).await {
-        Ok(resp) => log::info!(
-            "[DCCF] deleted producer subscription {resource_uri} -> status={}",
-            resp.status
-        ),
-        Err(e) => log::warn!("[DCCF] deleting producer subscription {resource_uri} failed: {e}"),
+        Ok(resp) => {
+            log::info!(
+                "[DCCF] deleted producer subscription {resource_uri} -> status={}",
+                resp.status
+            );
+            resp.status < 500
+        }
+        Err(e) => {
+            log::warn!("[DCCF] deleting producer subscription {resource_uri} failed: {e}");
+            false
+        }
     }
+}
+
+/// `GET {nrf}{path}` as JSON, with the status when it is not 200.
+async fn nrf_get(nrf_uri: &str, path: &str) -> Result<serde_json::Value, NrfError> {
+    // #1617: the NRF client TLS (https + this NF's certificate) for an https
+    // NRF URI or the production profile.
+    let client = SbiClient::for_nrf_uri(nrf_uri)
+        .ok_or_else(|| NrfError::Failed(format!("unparseable NRF URI {nrf_uri}")))?;
+    let resp = client
+        .get(path)
+        .await
+        .map_err(|e| NrfError::Failed(format!("the NRF did not answer: {e}")))?;
+    match resp.status {
+        200 => serde_json::from_str(resp.http.content.as_deref().unwrap_or("{}"))
+            .map_err(|e| NrfError::Failed(format!("unparseable answer of the NRF: {e}"))),
+        404 => Err(NrfError::NotFound),
+        status => Err(NrfError::Failed(format!("the NRF answered {status}"))),
+    }
+}
+
+enum NrfError {
+    NotFound,
+    Failed(String),
+}
+
+/// The one NF of `source`'s type at the NRF, or one of the NF set `set`: the members
+/// of a set are interchangeable (TS 23.501 §5.21.3), other instances are not.
+async fn discover_producer(
+    nrf_uri: &str,
+    source: DataSource,
+    set: Option<&str>,
+) -> Result<String, Refusal> {
+    let nf_type = source.nf_type();
+    let mut path = format!(
+        "/nnrf-disc/v1/nf-instances?target-nf-type={nf_type}&requester-nf-type=DCCF\
+         &service-names={}",
+        source.service_name()
+    );
+    if let Some(set) = set {
+        path.push_str("&target-nf-set-id=");
+        path.push_str(&nextgcore_sbi::uri_encode::encode_query_value(set));
+    }
+    let found = match nrf_get(nrf_uri, &path).await {
+        Ok(found) => found,
+        Err(NrfError::NotFound) => serde_json::Value::Null,
+        Err(NrfError::Failed(why)) => return Err(Refusal::ProducerFailed(why)),
+    };
+    let ids: Vec<&str> = found
+        .get("nfInstances")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|nf| nf.get("nfInstanceId")?.as_str())
+        .collect();
+    match (ids.as_slice(), set) {
+        ([], _) => Err(Refusal::NoProducer(format!(
+            "the NRF knows no {nf_type} for this request"
+        ))),
+        ([one], _) | ([one, ..], Some(_)) => Ok((*one).to_string()),
+        (_, None) => Err(Refusal::NoProducer(format!(
+            "there is more than one {nf_type}: targetNfId or targetNfSetId is needed"
+        ))),
+    }
+}
+
+/// How often the NFs that registered a data collection profile are looked up.
+const PROFILE_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Drop the data collection profiles of NFs that have left the network (#2909).
+pub async fn sweep_profiles_forever() {
+    loop {
+        tokio::time::sleep(PROFILE_SWEEP_INTERVAL).await;
+        sweep_profiles().await;
+    }
+}
+
+/// One round: only an NF the NRF does not know has left; an NRF that does not answer
+/// says nothing about it.
+pub async fn sweep_profiles() {
+    let Some(cfg) = config() else {
+        return;
+    };
+    for nf in crate::profiles::registered_nfs() {
+        let path = format!("/nnrf-nfm/v1/nf-instances/{nf}");
+        match nrf_get(&cfg.nrf_uri, &path).await {
+            Ok(_) => {}
+            Err(NrfError::NotFound) => {
+                let dropped = crate::profiles::drop_of(&nf);
+                log::info!(
+                    "[DCCF] NF {nf} left the network: {dropped} collection profile(s) dropped"
+                );
+            }
+            Err(NrfError::Failed(why)) => {
+                log::warn!("[DCCF] collection profiles not checked: {why}");
+                return;
+            }
+        }
+    }
+}
+
+/// Whether an id of a consumer's request can be used as one path segment at the NRF.
+pub fn is_nf_instance_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// `GET {nrf}/nnrf-nfm/v1/nf-instances/{nfInstanceId}` — TS 29.510 NF profile
@@ -338,41 +561,32 @@ pub async fn delete_producer_subscription(resource_uri: &str) {
 async fn fetch_nf_profile(
     nrf_uri: &str,
     nf_instance_id: &str,
-) -> Result<serde_json::Value, String> {
-    // #1617: the NRF client TLS (https + this NF's certificate) for an https
-    // NRF URI or the production profile.
-    let Some(client) = SbiClient::for_nrf_uri(nrf_uri) else {
-        return Err(format!("unparseable NRF URI {nrf_uri}"));
-    };
-    let path = format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}");
-    let resp = client.get(&path).await.map_err(|e| e.to_string())?;
-    if resp.status != 200 {
-        return Err(format!("NRF answered {} for {path}", resp.status));
+) -> Result<serde_json::Value, Refusal> {
+    if !is_nf_instance_id(nf_instance_id) {
+        return Err(Refusal::NoProducer(
+            "targetNfId is not an NF instance ID".to_string(),
+        ));
     }
-    serde_json::from_str(resp.http.content.as_deref().unwrap_or("{}"))
-        .map_err(|e| format!("unparseable NF profile: {e}"))
+    match nrf_get(
+        nrf_uri,
+        &format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}"),
+    )
+    .await
+    {
+        Ok(profile) => Ok(profile),
+        Err(NrfError::NotFound) => Err(Refusal::NoProducer(format!(
+            "NF {nf_instance_id} is not registered"
+        ))),
+        Err(NrfError::Failed(why)) => Err(Refusal::ProducerFailed(why)),
+    }
 }
 
-/// Pick an event-exposure service from an NF profile and build its apiRoot.
-///
-/// A service is taken to be event exposure when its `serviceName` contains
-/// `eventexposure` or `evts` — the two spellings 3GPP uses
-/// (`namf-evts`, `nsmf-event-exposure`, `nnwdaf-eventssubscription`,
-/// `npcf-eventexposure`). Matching on the name rather than a hardcoded list means
-/// a producer family this DCCF has never heard of still works.
-fn event_exposure_endpoint(profile: &serde_json::Value) -> Option<(String, String)> {
+/// The apiRoot of `service_name` in an NF profile.
+fn event_exposure_endpoint(profile: &serde_json::Value, service_name: &str) -> Option<String> {
     let services = profile.get("nfServices").and_then(|v| v.as_array())?;
-    let service = services.iter().find(|s| {
-        s.get("serviceName")
-            .and_then(|n| n.as_str())
-            .is_some_and(|n| {
-                let n = n.to_ascii_lowercase();
-                n.contains("eventexposure")
-                    || n.contains("evts")
-                    || n.contains("eventssubscription")
-            })
-    })?;
-    let service_name = service.get("serviceName")?.as_str()?.to_string();
+    let service = services
+        .iter()
+        .find(|s| s.get("serviceName").and_then(|n| n.as_str()) == Some(service_name))?;
 
     // apiRoot: prefer the service's own ipEndPoints, then the profile's
     // addresses. A profile with neither is not reachable and is skipped rather
@@ -385,17 +599,15 @@ fn event_exposure_endpoint(profile: &serde_json::Value) -> Option<(String, Strin
     // (IPv4, IPv6, FQDN); an IPv6 host is bracketed in the URI.
     let addr = nextgcore_sbi::nf_addressing::service_host(profile, Some(service))?;
     let port = nextgcore_sbi::nf_addressing::service_port(Some(service)).unwrap_or(80);
-    Some((
-        format!(
-            "{scheme}://{}",
-            nextgcore_sbi::uri_encode::uri_authority(&addr, port)
-        ),
-        service_name,
+    Some(format!(
+        "{scheme}://{}",
+        nextgcore_sbi::uri_encode::uri_authority(&addr, port)
     ))
 }
 
 /// POST the subscription to the producer's event-exposure service. Returns the
-/// created resource URI, taken from `Location` when the producer supplies one.
+/// created resource as an absolute URI: a relative `Location` is under `api_root`
+/// (#2901). A 201 without one is an error, since nothing could delete it.
 async fn post_producer_subscription(
     api_root: &str,
     service_name: &str,
@@ -413,11 +625,17 @@ async fn post_producer_subscription(
     if resp.status != 201 && resp.status != 200 {
         return Err(format!("producer answered {} for {path}", resp.status));
     }
-    Ok(resp
+    let location = resp
         .http
         .get_header("location")
-        .cloned()
-        .unwrap_or_else(|| format!("{api_root}{path}")))
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .ok_or_else(|| format!("producer answered {} without a Location", resp.status))?;
+    Ok(if location.contains("://") {
+        location.to_string()
+    } else {
+        format!("{api_root}/{}", location.trim_start_matches('/'))
+    })
 }
 
 /// The client for a service request to the producer at `host:port` (#1663):
@@ -497,52 +715,55 @@ mod tests {
         assert_eq!(split_uri("http://"), None);
     }
 
-    /// The event-exposure service is found by name across the spellings 3GPP
-    /// uses, and its own `ipEndPoints` win over the profile-level address.
+    /// Each source's service is found by its name, `nsmf-event-exposure` included
+    /// (#2900), and its own `ipEndPoints` win over the profile-level address.
     #[test]
-    fn event_exposure_endpoint_prefers_the_service_endpoint() {
+    fn the_endpoint_is_that_of_the_sources_service() {
         let profile = serde_json::json!({
-            "nfInstanceId": "amf-1",
-            "nfType": "AMF",
             "ipv4Addresses": ["10.0.0.9"],
             "nfServices": [
                 {"serviceName": "namf-comm", "scheme": "http"},
                 {"serviceName": "namf-evts", "scheme": "http",
-                 "ipEndPoints": [{"ipv4Address": "10.0.0.10", "port": 8080}]}
+                 "ipEndPoints": [{"ipv4Address": "10.0.0.10", "port": 8080}]},
+                {"serviceName": "nsmf-event-exposure", "scheme": "http"}
             ]
         });
+        let at = |source: DataSource| event_exposure_endpoint(&profile, source.service_name());
         assert_eq!(
-            event_exposure_endpoint(&profile),
-            Some(("http://10.0.0.10:8080".to_string(), "namf-evts".to_string()))
+            at(DataSource::Amf).as_deref(),
+            Some("http://10.0.0.10:8080")
         );
+        assert_eq!(at(DataSource::Smf).as_deref(), Some("http://10.0.0.9:80"));
+        assert_eq!(at(DataSource::Nwdaf), None, "not offered");
+        assert_eq!(
+            event_exposure_endpoint(
+                &serde_json::json!({ "nfServices": [{"serviceName": "namf-evts"}] }),
+                "namf-evts"
+            ),
+            None,
+            "no address: not dialled at a guessed one"
+        );
+    }
 
-        // Falls back to the profile address when the service has no endpoint.
-        let profile = serde_json::json!({
-            "ipv4Addresses": ["10.0.0.9"],
-            "nfServices": [{"serviceName": "npcf-eventexposure", "scheme": "http"}]
-        });
-        assert_eq!(
-            event_exposure_endpoint(&profile),
-            Some((
-                "http://10.0.0.9:80".to_string(),
-                "npcf-eventexposure".to_string()
-            ))
-        );
-
-        // A profile with no event-exposure service, and one with no address at
-        // all, are both skipped rather than dialled at a guessed port.
-        assert_eq!(
-            event_exposure_endpoint(&serde_json::json!({
-                "nfServices": [{"serviceName": "namf-comm"}]
-            })),
-            None
-        );
-        assert_eq!(
-            event_exposure_endpoint(&serde_json::json!({
-                "nfServices": [{"serviceName": "namf-evts"}]
-            })),
-            None
-        );
+    /// #2899: each reason has its own answer, and none is a success.
+    #[test]
+    fn every_refusal_is_an_error_answer() {
+        for (refusal, status, cause) in [
+            (Refusal::Disabled, 501, None),
+            (Refusal::Unsupported("x".into()), 501, None),
+            (
+                Refusal::NoProducer("x".into()),
+                400,
+                Some("SUBSCRIPTION_CANNOT_BE_SERVED"),
+            ),
+            (Refusal::ProducerFailed("x".into()), 502, None),
+        ] {
+            let resp = refusal.response();
+            assert_eq!(resp.status, status, "{refusal:?}");
+            let problem: serde_json::Value =
+                serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+            assert_eq!(problem["cause"].as_str(), cause, "{refusal:?}");
+        }
     }
 
     /// #1663: the producer NF type comes from the service name, and an unknown
@@ -654,9 +875,7 @@ mod tests {
         crate::TEST_OAUTH2_CLIENT
             .scope(
                 oauth2,
-                delete_producer_subscription(&format!(
-                    "{api_root}/namf-evts/v1/subscriptions/s-1663"
-                )),
+                delete_producer_subscription(with.as_deref().unwrap_or_default()),
             )
             .await;
 
@@ -664,7 +883,11 @@ mod tests {
             without.as_ref().is_err_and(|e| e.contains("401")),
             "refused without a token: {without:?}"
         );
-        assert_eq!(with, Ok("/namf-evts/v1/subscriptions/s-1663".to_string()));
+        assert_eq!(
+            with,
+            Ok(format!("{api_root}/namf-evts/v1/subscriptions/s-1663")),
+            "a relative Location is under the producer's apiRoot"
+        );
         assert_eq!(
             stand_in::bearer_requests(&seen, "POST", "/namf-evts/v1/subscriptions"),
             1
@@ -695,7 +918,7 @@ mod tests {
                 &SubscriptionScope::default(),
                 &DataManagementSubsc::default(),
             ));
-        assert_eq!(outcome, CoordinationOutcome::Disabled);
+        assert_eq!(outcome, Err(Refusal::Disabled));
     }
 }
 
@@ -710,7 +933,8 @@ mod tests_peer_host_kind_1324 {
     fn a_peer_at_any_host_type_is_resolved() {
         for host in SAMPLE_HOSTS {
             let r = sample_search_result("NWDAF", "nnwdaf-eventssubscription", host, 7799);
-            let (uri, _) = event_exposure_endpoint(&r["nfInstances"][0]).expect("an endpoint");
+            let uri = event_exposure_endpoint(&r["nfInstances"][0], "nnwdaf-eventssubscription")
+                .expect("an endpoint");
             let want = format!(
                 "http://{}",
                 nextgcore_sbi::uri_encode::uri_authority(&dialled_host(host), 7799)

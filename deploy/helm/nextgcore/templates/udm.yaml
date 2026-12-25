@@ -1,5 +1,5 @@
 {{- if .Values.udm.enabled }}
-{{- include "nextgcore.udmStateCheck" . }}
+{{- include "nextgcore.stateCheck" (dict "root" . "nf" "udm") }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -60,7 +60,7 @@ spec:
               mountPath: /etc/nextgcore/hnet
               readOnly: true
             {{- if .Values.udm.durableState.enabled }}
-            {{- include "nextgcore.udmStateMount" . | trim | nindent 12 }}
+            {{- include "nextgcore.stateMount" (dict "root" . "nf" "udm") | nindent 12 }}
             {{- end }}
           env:
             {{- include "nextgcore.nrfTlsEnv" (dict "root" . "nf" "udm") | nindent 12 }}
@@ -93,7 +93,7 @@ spec:
             - name: UDR_SBI_PORT
               value: "{{ .Values.udr.service.port }}"
             {{- if .Values.udm.durableState.enabled }}
-            {{- include "nextgcore.udmStateEnv" . | trim | nindent 12 }}
+            {{- include "nextgcore.stateEnv" (dict "root" . "nf" "udm") | nindent 12 }}
             {{- end }}
       volumes:
         {{- include "nextgcore.nrfTlsVolume" (dict "root" . "nf" "udm") | nindent 8 }}
@@ -103,7 +103,7 @@ spec:
             secretName: {{ .Values.hnetKeys.existingSecret | default (printf "%s-udm-hnet-keys" .Release.Name) }}
             optional: true
         {{- if .Values.udm.durableState.enabled }}
-        {{- include "nextgcore.udmStateVolume" . | trim | nindent 8 }}
+        {{- include "nextgcore.stateVolume" (dict "root" . "nf" "udm") | nindent 8 }}
         {{- end }}
 ---
 apiVersion: v1
@@ -129,26 +129,5 @@ spec:
   selector:
     app.kubernetes.io/name: udm
     app.kubernetes.io/instance: {{ .Release.Name }}-udm
-{{- with .Values.udm.durableState }}
-{{- if and .enabled (eq .type "pvc") (not .persistence.existingClaim) }}
----
-# udmd's state file (#1885). ReadWriteOnce and one Recreate replica: one writer.
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: {{ include "nextgcore.udmStateClaim" $ }}
-  labels:
-    app.kubernetes.io/name: udm
-    app.kubernetes.io/component: control-plane
-    {{- include "nextgcore.labels" $ | nindent 4 }}
-spec:
-  accessModes: [{{ .persistence.accessMode | quote }}]
-  {{- with .persistence.storageClass }}
-  storageClassName: {{ . | quote }}
-  {{- end }}
-  resources:
-    requests:
-      storage: {{ .persistence.size | quote }}
-{{- end }}
-{{- end }}
+{{- include "nextgcore.statePvc" (dict "root" . "nf" "udm") }}
 {{- end }}

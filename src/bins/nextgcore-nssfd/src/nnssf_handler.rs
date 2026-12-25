@@ -3,7 +3,7 @@
 //! Port of src/nssf/nnssf-handler.c - NSSF NS selection request handlers
 
 use crate::context::{nssf_self, PlmnId, RoamingIndication, SNssai, Tai};
-use crate::event::SbiMessage;
+use crate::home_nssf::NsiInformation;
 
 /// Parameters for NS selection request
 #[derive(Debug, Clone, Default)]
@@ -24,13 +24,6 @@ pub struct SliceInfoForPduSession {
     pub roaming_indication: RoamingIndication,
 }
 
-/// NSI Information response
-#[derive(Debug, Clone)]
-pub struct NsiInformation {
-    pub nrf_id: String,
-    pub nsi_id: String,
-}
-
 /// Authorized Network Slice Info response
 #[derive(Debug, Clone)]
 pub struct AuthorizedNetworkSliceInfo {
@@ -42,8 +35,8 @@ pub struct AuthorizedNetworkSliceInfo {
 pub enum NsSelectionResult {
     /// Success with authorized slice info
     Success(AuthorizedNetworkSliceInfo),
-    /// Need to query H-NSSF (returns home context ID)
-    NeedHnssf(u64),
+    /// The NSSF of this home PLMN has to be asked for this S-NSSAI of it
+    NeedHnssf(PlmnId, SNssai),
     /// Error with status code and message
     Error(u16, String),
 }
@@ -74,16 +67,6 @@ pub fn nssf_nnssf_nsselection_handle_get_from_amf_or_vnssf(
         }
     };
 
-    if param.slice_info_for_pdu_session.roaming_indication == RoamingIndication::NonRoaming
-        && param.slice_info_for_pdu_session.roaming_indication == RoamingIndication::default()
-    {
-        // Check if roaming indication is actually set
-        log::debug!(
-            "Roaming indication: {:?}",
-            param.slice_info_for_pdu_session.roaming_indication
-        );
-    }
-
     // Find NSI by S-NSSAI
     let ctx = nssf_self();
     let context = match ctx.read() {
@@ -110,145 +93,24 @@ pub fn nssf_nnssf_nsselection_handle_get_from_amf_or_vnssf(
     // operations). The NSI entry is shared by every UE selecting this S-NSSAI,
     // so the request's TAI and roaming indication are per-request inputs, read
     // from `param` where needed, and never written into it.
-    drop(context);
 
-    // Check if this is a roaming scenario requiring H-NSSF query
-    if let (Some(ref home_plmn_id), Some(ref home_snssai)) =
-        (&param.home_plmn_id, &param.home_snssai)
-    {
-        let ctx = nssf_self();
-        let context = match ctx.read() {
-            Ok(c) => c,
-            Err(_) => {
-                return NsSelectionResult::Error(500, "Internal server error".to_string());
-            }
-        };
-
-        // Find or create home context
-        let home = context.home_find(home_plmn_id, home_snssai);
-        drop(context);
-
-        let home = match home {
-            Some(h) => h,
-            None => {
-                // Create new home context
-                let ctx = nssf_self();
-                let context = match ctx.read() {
-                    Ok(c) => c,
-                    Err(_) => {
-                        return NsSelectionResult::Error(500, "Internal server error".to_string());
-                    }
-                };
-                match context.home_add(home_plmn_id, home_snssai) {
-                    Some(h) => h,
-                    None => {
-                        return NsSelectionResult::Error(
-                            500,
-                            format!(
-                                "Cannot allocate Home Network by PLMN-ID({}{}) S-NSSAI[SST:{} SD:{:?}]",
-                                home_plmn_id.mcc, home_plmn_id.mnc, home_snssai.sst, home_snssai.sd
-                            ),
-                        );
-                    }
-                }
-            }
-        };
-
-        // Check if we already have NRF info for this home network
-        if !home.has_nrf_info() {
-            // Need to query H-NSSF
-            log::debug!(
-                "Need to query H-NSSF for home network (stream_id={}, home_id={})",
-                stream_id,
-                home.id
-            );
-            return NsSelectionResult::NeedHnssf(home.id);
+    // #2985: only a home-routed session is for the NSSF of the home PLMN. For local
+    // breakout the SMF is in the serving PLMN, also when the home S-NSSAI is given.
+    if param.slice_info_for_pdu_session.roaming_indication == RoamingIndication::HomeRouted {
+        if let (Some(plmn), Some(home)) = (&param.home_plmn_id, &param.home_snssai) {
+            let Some(info) = context.home_answer(plmn, home) else {
+                log::debug!("The home NSSF is needed (stream_id={stream_id})");
+                return NsSelectionResult::NeedHnssf(plmn.clone(), home.clone());
+            };
+            return NsSelectionResult::Success(AuthorizedNetworkSliceInfo {
+                nsi_information: Some(info),
+            });
         }
-
-        // Return home network NSI information
-        return NsSelectionResult::Success(AuthorizedNetworkSliceInfo {
-            nsi_information: Some(NsiInformation {
-                nrf_id: home.nrf_id.clone().expect("value expected"),
-                nsi_id: home.nsi_id.clone().expect("value expected"),
-            }),
-        });
     }
 
     // Return serving network NSI information
     NsSelectionResult::Success(AuthorizedNetworkSliceInfo {
-        nsi_information: Some(NsiInformation {
-            nrf_id: nsi.nrf_id.clone(),
-            nsi_id: nsi.nsi_id.clone(),
-        }),
-    })
-}
-
-/// Handle NS selection response from H-NSSF
-/// Port of nssf_nnrf_nsselection_handle_get_from_hnssf
-pub fn nssf_nnssf_nsselection_handle_get_from_hnssf(
-    home_id: u64,
-    _message: &SbiMessage,
-    res_status: u16,
-    nrf_id: Option<&str>,
-    nsi_id: Option<&str>,
-) -> NsSelectionResult {
-    // Check response status
-    if res_status != 200 {
-        return NsSelectionResult::Error(res_status, format!("HTTP response error [{res_status}]"));
-    }
-
-    // Validate response
-    let nrf_id = match nrf_id {
-        Some(id) => id,
-        None => {
-            return NsSelectionResult::Error(400, "No nrfId".to_string());
-        }
-    };
-
-    let nsi_id = match nsi_id {
-        Some(id) => id,
-        None => {
-            return NsSelectionResult::Error(400, "No nsiId".to_string());
-        }
-    };
-
-    // Update home context with NRF info
-    let ctx = nssf_self();
-    let context = match ctx.read() {
-        Ok(c) => c,
-        Err(_) => {
-            return NsSelectionResult::Error(500, "Internal server error".to_string());
-        }
-    };
-
-    let mut home = match context.home_find_by_id(home_id) {
-        Some(h) => h,
-        None => {
-            return NsSelectionResult::Error(
-                500,
-                "Home Network Context has already been removed".to_string(),
-            );
-        }
-    };
-
-    home.set_nrf_info(nrf_id, nsi_id);
-    context.home_update(&home);
-
-    log::debug!(
-        "H-NSSF response: nrf_id={}, nsi_id={} for home (plmn={}{}, sst={})",
-        nrf_id,
-        nsi_id,
-        home.plmn_id.mcc,
-        home.plmn_id.mnc,
-        home.s_nssai.sst
-    );
-
-    // Return authorized slice info
-    NsSelectionResult::Success(AuthorizedNetworkSliceInfo {
-        nsi_information: Some(NsiInformation {
-            nrf_id: nrf_id.to_string(),
-            nsi_id: nsi_id.to_string(),
-        }),
+        nsi_information: Some(NsiInformation::own(&nsi.nrf_id, &nsi.nsi_id)),
     })
 }
 
@@ -267,6 +129,13 @@ pub struct RegistrationSliceInfo {
     pub default_configured_ind: bool,
     /// mappingOfNssai: (servingSnssai, homeSnssai)
     pub mapping_of_nssai: Vec<(SNssai, SNssai)>,
+    /// `subscribedNsSrgList` of each subscribed S-NSSAI that has one (TS 23.501 §5.15.12).
+    pub nssrg: Vec<(SNssai, Vec<String>)>,
+    /// `ueSupNssrgInd`: the UE knows the groups itself.
+    pub ue_supports_nssrg: bool,
+    /// `suppressNssrgInd`: the UDM wants a UE that does not know them to have all of its
+    /// subscribed S-NSSAIs in the Configured NSSAI.
+    pub suppress_nssrg: bool,
     /// `allowedNssaiCurrentAccess.accessType` from the request, i.e. the access
     /// the UE is currently on (TS 29.531 `SliceInfoForRegistration`).
     ///
@@ -298,6 +167,8 @@ pub struct RegistrationContextSnapshot {
     /// answer to "supported in the serving PLMN"; `per_nf_support` is not (see
     /// the `configuredNssai` derivation below).
     pub plmn_snssai_restriction: Option<Vec<SNssai>>,
+    /// S-NSSAIs of this PLMN that are closed for the home PLMN of the UE.
+    pub restricted_for_home: Vec<SNssai>,
 }
 
 /// Result of registration-scenario slice authorization
@@ -335,6 +206,11 @@ pub struct RegistrationSelection {
 ///   by what individual AMFs happen to have reported as available.
 /// - requested-but-unsubscribed -> rejectedNssaiInPlmn;
 ///   subscribed-but-unavailable-in-TA -> rejectedNssaiInTa.
+/// - an S-NSSAI that is closed for the home PLMN of the UE is rejected in the PLMN and is
+///   not configured (TS 23.501 §5.15.8, #2993). The operator closes it in the whole PLMN.
+/// - with NSSRG information the allowed S-NSSAIs have a group in common, the ones the UE
+///   named first going first (TS 23.501 §5.15.12.1, #2989). One that does not fit is in no
+///   rejected list: it can be had alone, and the UE learns from the Configured NSSAI.
 /// - If the requesting AMF (nf-id) reported availability that cannot serve
 ///   the allowed NSSAI while other AMFs can, targetAmfSet/candidateAmfList
 ///   are populated for AMF re-selection.
@@ -403,13 +279,45 @@ pub fn nssf_nsselection_handle_registration(
         .map(|(s, _)| s.clone())
         .collect();
 
-    // One pass of the two authorization filters over a candidate set:
+    // The groups of an S-NSSAI, by either of its two spellings; `None` when it has none.
+    let groups_of = |s: &SNssai| -> Option<&Vec<String>> {
+        let find = |s: &SNssai| info.nssrg.iter().find(|(n, _)| n == s).map(|(_, g)| g);
+        mapped(s).and_then(|home| find(&home)).or_else(|| find(s))
+    };
+    // TS 23.501 §5.15.12.1: with NSSRG information "the Allowed NSSAI for the UE can only
+    // include S-NSSAIs which share a common NSSRG". A subscribed S-NSSAI without a group
+    // next to others that have one is against the same clause and shares none.
+    let with_common_group = |candidates: Vec<SNssai>| -> Vec<SNssai> {
+        if info.nssrg.is_empty() {
+            return candidates;
+        }
+        let mut common: Option<Vec<String>> = None;
+        candidates
+            .into_iter()
+            .filter(|s| {
+                let Some(groups) = groups_of(s) else {
+                    return false;
+                };
+                let shared: Vec<String> = match &common {
+                    None => groups.clone(),
+                    Some(c) => c.iter().filter(|g| groups.contains(g)).cloned().collect(),
+                };
+                let fits = !shared.is_empty();
+                if fits {
+                    common = Some(shared);
+                }
+                fits
+            })
+            .collect()
+    };
+
+    // One pass of the authorization filters over a candidate set:
     // (allowed, rejected in the PLMN = not subscribed, rejected in the TA).
     let permit = |candidates: &[SNssai]| -> (Vec<SNssai>, Vec<SNssai>, Vec<SNssai>) {
         let mut allowed: Vec<SNssai> = Vec::new();
         let mut rejected_in_plmn: Vec<SNssai> = Vec::new();
         for c in candidates {
-            if is_subscribed(c) {
+            if is_subscribed(c) && !snapshot.restricted_for_home.contains(c) {
                 if !allowed.contains(c) {
                     allowed.push(c.clone());
                 }
@@ -425,7 +333,7 @@ pub fn nssf_nsselection_handle_registration(
             allowed = in_ta;
             rejected_in_ta = out_of_ta;
         }
-        (allowed, rejected_in_plmn, rejected_in_ta)
+        (with_common_group(allowed), rejected_in_plmn, rejected_in_ta)
     };
 
     // Candidate set: the Requested NSSAI, or the default-marked Subscribed
@@ -480,7 +388,27 @@ pub fn nssf_nsselection_handle_registration(
     // (TS 24.501 Annex C.1), so that consequence outlives the report that caused
     // it. It is also what made a passing nssfd suite order-dependent: a sibling
     // test's availability document decided this member.
+    //
+    // #2989: a UE that does not know the groups gets only "the S-NSSAIs sharing all the
+    // NSSRG values of the default S-NSSAI(s)" (TS 23.501 §5.15.12.2), unless the UDM says
+    // otherwise.
+    let required_groups: Vec<&String> = if info.ue_supports_nssrg || info.suppress_nssrg {
+        Vec::new()
+    } else {
+        default_marked
+            .iter()
+            .filter_map(groups_of)
+            .flatten()
+            .collect()
+    };
     for s in &subscribed {
+        let fits_default = default_marked.contains(s)
+            || required_groups
+                .iter()
+                .all(|g| groups_of(s).is_some_and(|groups| groups.contains(g)));
+        if !fits_default || snapshot.restricted_for_home.contains(s) {
+            continue;
+        }
         let applicable_in_plmn = match &snapshot.plmn_snssai_restriction {
             Some(configured) => configured.contains(s),
             None => true,
@@ -762,7 +690,7 @@ mod tests {
                 NsSelectionResult::Success(info) => {
                     let got = info.nsi_information.expect("nsiInformation");
                     assert_eq!(got.nrf_id, expected_nsi.nrf_id);
-                    assert_eq!(got.nsi_id, expected_nsi.nsi_id);
+                    assert_eq!(got.nsi_id.as_ref(), Some(&expected_nsi.nsi_id));
                 }
                 _ => panic!("expected a 200 from the configured NSI"),
             }

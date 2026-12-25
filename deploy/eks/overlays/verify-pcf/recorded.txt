@@ -1,0 +1,43 @@
+# What peer.pl printed for a real PCF, before and after the fixes: CASE before|now LINE.
+changed-rules before first=262-01/1:internet commands=1 complete=204
+changed-rules before changed=262-01/1:ims commands=1 complete=204
+changed-rules before unchanged=262-01/1:ims commands=1 complete=204
+changed-rules before removed=262-01/1:ims commands=1 complete=204
+updates before delivered=1 complete=204
+updates before new_amf=200/UE_POLICY commands=1
+updates before reported=200/UE_POLICY commands=1 told=2
+updates before ending=200/REQ_UE_POL_ASS_TERM told=1 commands=0
+updates before terminate=/callback/2/update cause=none
+updates before delete=204 told=1
+no-answer before commands=2 different=1
+ue-away before tries=once
+ue-away before back=nothing complete=none
+udr-down before down=0
+udr-down before up=nothing
+failed-page before page=204 more=1
+failed-page before connected=404 more=0 complete=204
+failed-page before later=404 more=0
+changed-rules now first=001-01/1:internet commands=1 complete=204
+changed-rules now changed=001-01/1:ims commands=1 complete=204
+changed-rules now unchanged=nothing commands=0 complete=none
+changed-rules now removed=001-01/2:none commands=1 complete=204
+updates now delivered=1 complete=204
+updates now new_amf=200/UE_POLICY commands=0
+updates now reported=200/UE_POLICY commands=1 told=0
+updates now ending=200/UE_POLICY told=1 commands=0
+updates now terminate=/callback/2/terminate cause=UE_SUBSCRIPTION
+updates now delete=204 told=0
+no-answer now commands=5 different=1
+ue-away now tries=again
+ue-away now back=delivered complete=204
+udr-down now down=0
+udr-down now up=001-01/1:ims
+failed-page now page=204 more=0
+failed-page now connected=204 more=1 complete=204
+failed-page now later=204 more=0
+registers-again before delete_old=204
+registers-again before change=204 new=none old=0
+registers-again now delete_old=204
+registers-again now change=204 new=7 old=0
+consumers before policy_authorization=AF+NEF
+consumers now policy_authorization=AF+NEF+TSCTSF+PCF

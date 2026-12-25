@@ -38,6 +38,10 @@ static OAUTH2_ENABLED: AtomicBool = AtomicBool::new(false);
 /// only via `--trust-caller-supi-header` for mutually-authenticated intra-core
 /// transports (PIND-10).
 static TRUST_CALLER_SUPI_HEADER: AtomicBool = AtomicBool::new(false);
+/// Whether the SBI profile is `production`. The `dev` lab profile lets a caller
+/// without an identity add a regular element to a PIN (#3138) and takes any
+/// notification address (#3136). Main sets it; until then the strict rules hold.
+static PRODUCTION: AtomicBool = AtomicBool::new(true);
 
 /// #1849: `--trust-caller-supi-header` takes the caller's SUPI from a request
 /// header nobody verified, so under the `production` SBI profile starting with
@@ -69,6 +73,7 @@ fn trust_caller_supi_header() -> bool {
 }
 
 mod context;
+mod notify;
 
 pub use context::*;
 
@@ -146,11 +151,24 @@ struct Args {
     #[arg(long, default_value = "false")]
     require_pegc_at_create: bool,
 
-    /// PIND-09: liveness reaper interval (seconds). The background reaper
-    /// deregisters elements that miss their heartbeat timer and deletes PINs
-    /// past expiration. Set to 0 to disable the reaper.
+    /// PIND-09: liveness reaper interval (seconds). The background reaper marks
+    /// PEMCs that miss their heartbeat timer as not available, and deactivates or
+    /// deletes PINs past expiration. Set to 0 to disable the reaper.
     #[arg(long, default_value = "30")]
     reaper_interval_secs: u64,
+
+    /// #3139: the most PINs one owner may have.
+    #[arg(long, default_value_t = DEFAULT_MAX_PINS_PER_OWNER)]
+    max_pins_per_owner: usize,
+
+    /// #3138: the most elements one PIN may have.
+    #[arg(long, default_value_t = DEFAULT_MAX_ELEMENTS_PER_PIN)]
+    max_elements_per_pin: usize,
+
+    /// #3135: remove an element that was not available for this long (seconds).
+    /// 0 keeps it until it is deregistered or its PIN is deleted.
+    #[arg(long, default_value = "0")]
+    element_removal_secs: u64,
 }
 
 fn init_logging(level: &str) {
@@ -232,6 +250,11 @@ async fn main() -> Result<()> {
         let ctx = pin_self();
         if let Ok(mut context) = ctx.write() {
             context.set_require_pegc_at_create(args.require_pegc_at_create);
+            context.set_limits(
+                args.max_pins_per_owner,
+                args.max_elements_per_pin,
+                args.element_removal_secs,
+            );
         };
     }
 
@@ -242,6 +265,10 @@ async fn main() -> Result<()> {
         args.trust_caller_supi_header,
     )
     .map_err(|e| anyhow::anyhow!(e))?;
+    PRODUCTION.store(
+        nextgcore_sbi::security::SbiProfile::resolve().is_production(),
+        Ordering::Relaxed,
+    );
     OAUTH2_ENABLED.store(args.require_oauth2, Ordering::Relaxed);
     TRUST_CALLER_SUPI_HEADER.store(args.trust_caller_supi_header, Ordering::Relaxed);
 
@@ -309,9 +336,8 @@ async fn main() -> Result<()> {
 
     log::info!("NextGCore PIN application server ready (instance: {nf_instance_id})");
 
-    // PIND-09: background liveness reaper. Periodically deregisters elements
-    // that miss their heartbeat timer and deletes PINs past expiration, firing
-    // the PIND-07 role take-over on primary/default loss.
+    // PIND-09: background liveness reaper: PEMCs that miss their heartbeat, and
+    // PINs past expiration, whose PEMCs are told.
     if args.reaper_interval_secs > 0 {
         let reaper_shutdown = shutdown.clone();
         let interval = Duration::from_secs(args.reaper_interval_secs);
@@ -330,13 +356,17 @@ async fn main() -> Result<()> {
                     Ok(context) => context.reap_now(),
                     Err(_) => continue,
                 };
-                if stats.reaped_elements > 0 || stats.deleted_pins > 0 {
+                if stats != ReapStats::default() {
                     log::info!(
-                        "PIN reaper pass: {} element(s) reaped, {} PIN(s) deleted",
-                        stats.reaped_elements,
+                        "PIN reaper pass: {} PEMC(s) not available, {} element(s) removed, \
+                         {} PIN(s) deactivated, {} deleted",
+                        stats.unavailable_pemcs,
+                        stats.removed_elements,
+                        stats.deactivated_pins,
                         stats.deleted_pins
                     );
                 }
+                notify::dispatch(stats.notices);
             }
             log::info!("PIN liveness reaper stopped");
         });
@@ -477,6 +507,7 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         },
         ["pinapp", "v1", "pins", pin_id] => match method {
             "GET" => handle_pin_get(pin_id, &request).await,
+            "PATCH" => handle_pin_update(pin_id, &request).await,
             "DELETE" => handle_pin_delete(pin_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}"),
         },
@@ -496,6 +527,11 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "PUT" => handle_element_heartbeat(pin_id, element_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}/elements/{eid}/heartbeat"),
         },
+        // #3135: a PEMC tells that an element is gone or back (§8.5.12.1).
+        ["pinapp", "v1", "pins", pin_id, "elements", element_id, "availability"] => match method {
+            "PUT" => handle_element_availability(pin_id, element_id, &request).await,
+            _ => send_method_not_allowed(method, "pins/{id}/elements/{eid}/availability"),
+        },
         // PIN Element Relay (PIN-7)
         ["pinapp", "v1", "elements", element_id, "relay"] => match method {
             "PUT" => handle_element_relay(element_id, &request).await,
@@ -503,6 +539,92 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         },
         _ => send_not_found(&format!("Resource not found: {path}"), None),
     }
+}
+
+/// The longest list of allowed UEs, and the longest name, of a PIN profile.
+const MAX_ALLOWED_UES: usize = 256;
+const MAX_NAME_LEN: usize = 256;
+
+/// A member that the PIN server cannot use.
+fn bad_member(member: &str, wanted: &str) -> Box<SbiResponse> {
+    Box::new(send_bad_request(
+        &format!("{member} is not {wanted}"),
+        Some("OPTIONAL_IE_INCORRECT"),
+    ))
+}
+
+/// `notificationUri` of a request: `Some(None)` for null.
+fn notification_uri(data: &serde_json::Value) -> Result<Option<Option<String>>, Box<SbiResponse>> {
+    match data.get("notificationUri") {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Ok(Some(None)),
+        Some(v) => v
+            .as_str()
+            .filter(|uri| notify::uri_is_usable(uri, PRODUCTION.load(Ordering::Relaxed)))
+            .map(|uri| Some(Some(uri.to_string())))
+            .ok_or_else(|| bad_member("notificationUri", "an address that this server sends to")),
+    }
+}
+
+/// The members of a PIN profile in a create request or a change (#3136, #3138).
+fn pin_profile(data: &serde_json::Value) -> Result<PinProfileChange, Box<SbiResponse>> {
+    let name = match data.get("name") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|name| name.len() <= MAX_NAME_LEN)
+                .ok_or_else(|| bad_member("name", "a string of at most 256 bytes"))?
+                .to_string(),
+        ),
+    };
+    let allowed_ue_ids = match data.get("allowedUeIds") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(Vec::new()),
+        Some(v) => Some(
+            v.as_array()
+                .filter(|ids| ids.len() <= MAX_ALLOWED_UES)
+                .and_then(|ids| {
+                    ids.iter()
+                        .map(|id| id.as_str().map(str::trim).filter(|id| !id.is_empty()))
+                        .map(|id| id.map(str::to_string))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or_else(|| {
+                    bad_member("allowedUeIds", "an array of at most 256 UE identifiers")
+                })?,
+        ),
+    };
+    let validity_duration = match data.get("validityDuration") {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(v) => Some(Some(v.as_u64().filter(|seconds| *seconds > 0).ok_or_else(
+            || bad_member("validityDuration", "a positive number of seconds"),
+        )?)),
+    };
+    Ok(PinProfileChange {
+        name,
+        notification_uri: notification_uri(data)?,
+        allowed_ue_ids,
+        validity_duration,
+    })
+}
+
+/// A PIN as its owner and its PEMCs read it.
+fn pin_json(pin: &PersonalIotNetwork) -> serde_json::Value {
+    serde_json::json!({
+        "pinId": pin.pin_id,
+        "name": pin.name,
+        "ownerSupi": pin.owner_supi,
+        "primaryPemcId": pin.primary_pemc_id,
+        "defaultPegcId": pin.default_pegc_id,
+        "memberIds": pin.member_ids,
+        "active": pin.active,
+        "expirationTime": pin.expiration_time,
+        "validityEndTime": pin.validity_end,
+        "heartbeatTimer": pin.heartbeat_timer,
+        "notificationUri": pin.notification_uri,
+        "allowedUeIds": pin.allowed_ue_ids,
+    })
 }
 
 async fn handle_pin_create(request: &SbiRequest) -> SbiResponse {
@@ -553,16 +675,15 @@ async fn handle_pin_create(request: &SbiRequest) -> SbiResponse {
         );
     }
 
-    let name = data
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Unnamed PIN");
-
+    let profile = match pin_profile(&data) {
+        Ok(profile) => profile,
+        Err(refusal) => return *refusal,
+    };
     let ctx = pin_self();
     let result = if let Ok(context) = ctx.read() {
         // PIND-03: lifecycle defaults assigned inside pin_create.
         // PIND-08: PEGC candidate selection / NO_PEGC_AVAILABLE inside pin_create.
-        context.pin_create(name, &caller)
+        context.pin_create(&caller, profile)
     } else {
         Err(PinContextError::NotFound)
     };
@@ -589,6 +710,7 @@ async fn handle_pin_create(request: &SbiRequest) -> SbiResponse {
                     "ueId": ue_id,
                     "active": pin.active,
                     "expirationTime": pin.expiration_time,
+                    "validityEndTime": pin.validity_end,
                     "heartbeatTimer": pin.heartbeat_timer,
                     "defaultPegcId": pin.default_pegc_id,
                     "pegcInfo": pegc_info,
@@ -608,7 +730,65 @@ async fn handle_pin_create(request: &SbiRequest) -> SbiResponse {
             PinContextError::MaxPinsReached.detail(),
             Some(PinContextError::MaxPinsReached.cause()),
         ),
+        Err(PinContextError::MaxPinsPerOwnerReached) => send_forbidden(
+            PinContextError::MaxPinsPerOwnerReached.detail(),
+            Some(PinContextError::MaxPinsPerOwnerReached.cause()),
+        ),
         Err(_) => send_bad_request("Failed to create PIN", Some("CREATION_FAILED")),
+    }
+}
+
+/// #3136: change a PIN (TS 23.542 §8.5.10): its name, notification address,
+/// allowed UEs and validity, its expiration time, and whether it is active
+/// (§8.5.13). Null removes a member of the profile. The answer has the
+/// expiration time that the server granted.
+async fn handle_pin_update(pin_id: &str, request: &SbiRequest) -> SbiResponse {
+    let data: serde_json::Value = match &request.http.content {
+        Some(c) => match serde_json::from_str(c) {
+            Ok(p) => p,
+            Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
+        },
+        None => return send_bad_request("Missing request body", Some("MISSING_BODY")),
+    };
+    if !data.is_object() {
+        return send_bad_request("The body is not an object", Some("INVALID_JSON"));
+    }
+    let profile = match pin_profile(&data) {
+        Ok(profile) => profile,
+        Err(refusal) => return *refusal,
+    };
+    let active = match data.get("active") {
+        None => None,
+        Some(v) => match v.as_bool() {
+            Some(active) => Some(active),
+            None => return *bad_member("active", "a boolean"),
+        },
+    };
+    let expiration_time = match data.get("expirationTime") {
+        None => None,
+        Some(v) => match v.as_u64().filter(|t| *t > now_epoch_secs()) {
+            Some(time) => Some(time),
+            None => return *bad_member("expirationTime", "a time in the future"),
+        },
+    };
+    let change = PinChange {
+        profile,
+        active,
+        expiration_time,
+    };
+    let caller = caller_supi(request);
+    let result = pin_self()
+        .read()
+        .map_err(|_| PinContextError::NotFound)
+        .and_then(|c| c.pin_update(pin_id, change, caller.as_deref()));
+    match result {
+        Ok(pin) => SbiResponse::with_status(200)
+            .with_json_body(&pin_json(&pin))
+            .unwrap_or_else(|_| SbiResponse::with_status(200)),
+        Err(e @ PinContextError::PemcRequiresOwner) => {
+            send_pin_forbidden(&e, "urn:nextgcore:pin:update-authorization-failed")
+        }
+        Err(_) => send_not_found(&format!("PIN {pin_id} not found"), Some("PIN_NOT_FOUND")),
     }
 }
 
@@ -675,17 +855,7 @@ async fn handle_pin_get(pin_id: &str, request: &SbiRequest) -> SbiResponse {
 
     match pin {
         Some(p) => SbiResponse::with_status(200)
-            .with_json_body(&serde_json::json!({
-                "pinId": p.pin_id,
-                "name": p.name,
-                "ownerSupi": p.owner_supi,
-                "primaryPemcId": p.primary_pemc_id,
-                "defaultPegcId": p.default_pegc_id,
-                "memberIds": p.member_ids,
-                "active": p.active,
-                "expirationTime": p.expiration_time,
-                "heartbeatTimer": p.heartbeat_timer,
-            }))
+            .with_json_body(&pin_json(&p))
             .unwrap_or_else(|_| SbiResponse::with_status(200)),
         None => send_not_found(&format!("PIN {pin_id} not found"), Some("PIN_NOT_FOUND")),
     }
@@ -795,9 +965,19 @@ async fn handle_element_register(pin_id: &str, request: &SbiRequest) -> SbiRespo
     // the match key, so any client could register an element "hosted" by
     // another subscriber. With a verified caller, a `hostSupi` naming anyone
     // else is refused. A PEMC registering a non-3GPP PINE on its behalf hosts
-    // it, so it heartbeats for it. With no verified caller (the `dev` lab
-    // stack), the body value is kept as before.
+    // it, so it heartbeats for it. With no verified caller, which only the `dev`
+    // lab profile admits (#3138; TS 23.542 §6.3.5), the body value is kept.
     let caller = caller_supi(request);
+    if caller.is_none() && PRODUCTION.load(Ordering::Relaxed) {
+        return send_forbidden(
+            "Unauthenticated element registration: no verified caller identity",
+            Some("AUTHENTICATION_REQUIRED"),
+        );
+    }
+    let notification_uri = match notification_uri(&data) {
+        Ok(uri) => uri.flatten(),
+        Err(refusal) => return *refusal,
+    };
     let body_host = data
         .get("hostSupi")
         .and_then(|v| v.as_str())
@@ -825,6 +1005,7 @@ async fn handle_element_register(pin_id: &str, request: &SbiRequest) -> SbiRespo
         mac_address: string_field("macAddress"),
         vendor_name: string_field("vendorName"),
         device_description: string_field("deviceDescription"),
+        notification_uri,
         ..registration
     };
 
@@ -855,10 +1036,14 @@ async fn handle_element_register(pin_id: &str, request: &SbiRequest) -> SbiRespo
         Err(PinContextError::NotFound) => {
             send_not_found(&format!("PIN {pin_id} not found"), Some("PIN_NOT_FOUND"))
         }
-        Err(PinContextError::PemcRequiresOwner) => send_pin_forbidden(
-            &PinContextError::PemcRequiresOwner,
-            "urn:nextgcore:pin:element-authorization-failed",
-        ),
+        Err(
+            e @ (PinContextError::PemcRequiresOwner
+            | PinContextError::ElementNotAllowed
+            | PinContextError::MaxElementsReached),
+        ) => send_pin_forbidden(&e, "urn:nextgcore:pin:element-authorization-failed"),
+        Err(e @ PinContextError::PinNotActive) => {
+            send_error(409, "Conflict", e.detail(), Some(e.cause()))
+        }
         Err(_) => {
             // Other variants are logically impossible on register; satisfy match.
             send_forbidden("Unexpected role violation", Some("ROLE_VIOLATION"))
@@ -901,6 +1086,7 @@ async fn handle_element_discover(pin_id: &str, request: &SbiRequest) -> SbiRespo
                     "role": format!("{:?}", e.role),
                     "capabilities": e.capabilities,
                     "status": format!("{:?}", e.status),
+                    "available": e.is_available(),
                     "gatewayId": e.gateway_id,
                     "pineAddress": e.pine_address,
                     "port": e.port,
@@ -948,6 +1134,8 @@ async fn handle_element_get(element_id: &str, request: &SbiRequest) -> SbiRespon
                 "pinId": e.pin_id,
                 "capabilities": e.capabilities,
                 "status": format!("{:?}", e.status),
+                "available": e.is_available(),
+                "gatewayId": e.gateway_id,
                 "relayPath": e.relay_path,
                 "pineAddress": e.pine_address,
                 "port": e.port,
@@ -967,9 +1155,42 @@ async fn handle_element_get(element_id: &str, request: &SbiRequest) -> SbiRespon
     }
 }
 
+/// #3135: a PEMC, which gets the heartbeats of the elements and gateways of its
+/// PIN, tells that one is gone or back (`{"available": false}`). A default PEGC
+/// that is gone is replaced by another one.
+async fn handle_element_availability(
+    pin_id: &str,
+    element_id: &str,
+    request: &SbiRequest,
+) -> SbiResponse {
+    let available = request
+        .http
+        .content
+        .as_deref()
+        .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
+        .and_then(|v| v.get("available")?.as_bool());
+    let Some(available) = available else {
+        return send_bad_request("Missing available", Some("MANDATORY_IE_MISSING"));
+    };
+    let caller = caller_supi(request);
+    let result = pin_self()
+        .read()
+        .map_err(|_| PinContextError::NotFound)
+        .and_then(|c| c.element_set_available(pin_id, element_id, available, caller.as_deref()));
+    match result {
+        Ok(()) => SbiResponse::with_status(204),
+        Err(e @ PinContextError::PemcRequiresOwner) => {
+            send_pin_forbidden(&e, "urn:nextgcore:pin:element-authorization-failed")
+        }
+        Err(_) => send_not_found(
+            &format!("Element {element_id} not found"),
+            Some("ELEMENT_NOT_FOUND"),
+        ),
+    }
+}
+
 /// PIND-09: handle a per-element keep-alive (PUT
-/// `.../elements/{id}/heartbeat`). Resets the element's liveness deadline so
-/// the background reaper does not deregister it.
+/// `.../elements/{id}/heartbeat`): the element is available.
 /// PIND-09 keep-alive. #1873: honours `{pinId}` and the caller (the element
 /// itself, or the PIN owner / a PEMC), so a stale or foreign PINE cannot keep
 /// another owner's element alive.
@@ -1071,6 +1292,9 @@ async fn handle_element_relay(element_id: &str, request: &SbiRequest) -> SbiResp
             &PinContextError::RelayOnlyForPegc,
             "urn:nextgcore:pin:relay-authorization-failed",
         ),
+        Err(e @ PinContextError::PinNotActive) => {
+            send_error(409, "Conflict", e.detail(), Some(e.cause()))
+        }
         // #1873: the caller is neither the PEGC nor the PIN's owner/PEMC.
         Err(PinContextError::PemcRequiresOwner) => send_pin_forbidden(
             &PinContextError::PemcRequiresOwner,
@@ -1418,7 +1642,7 @@ mod tests {
             let ctx = pin_self();
             let guard = ctx.read().expect("ctx read");
             guard
-                .pin_create("Home", "imsi-real-owner-del")
+                .pin_create("imsi-real-owner-del", PinProfileChange::default())
                 .expect("seed pin")
                 .pin_id
         };
@@ -1453,7 +1677,7 @@ mod tests {
             let ctx = pin_self();
             let guard = ctx.read().expect("ctx read");
             let pin = guard
-                .pin_create("Home", "imsi-owner-dereg")
+                .pin_create("imsi-owner-dereg", PinProfileChange::default())
                 .expect("seed pin");
             guard
                 .element_register(
@@ -1480,10 +1704,24 @@ mod tests {
             .expect("serialize test body")
     }
 
+    /// A PIN of `owner` that also takes the elements of `imsi-member`s of the tests.
     fn seed_pin(owner: &str) -> String {
         let ctx = pin_self();
         let guard = ctx.read().expect("ctx read");
-        guard.pin_create("Home", owner).expect("seed pin").pin_id
+        let allowed = PinProfileChange {
+            allowed_ue_ids: Some(
+                [
+                    "imsi-member-r1953",
+                    "imsi-pine-1953",
+                    "imsi-pine-g1953",
+                    "imsi-reg-attacker",
+                ]
+                .map(String::from)
+                .into(),
+            ),
+            ..Default::default()
+        };
+        guard.pin_create(owner, allowed).expect("seed pin").pin_id
     }
 
     /// #1953 (R32 on #1967 M1): a PIN (with its owner's SUPI) and its element
@@ -1866,7 +2104,9 @@ mod tests {
         let (pin_id, elem_id) = {
             let ctx = pin_self();
             let guard = ctx.read().expect("ctx read");
-            let pin = guard.pin_create("Home", "imsi-hb-owner").expect("seed pin");
+            let pin = guard
+                .pin_create("imsi-hb-owner", PinProfileChange::default())
+                .expect("seed pin");
             let elem = guard
                 .element_register(
                     &pin.pin_id,
@@ -1902,6 +2142,204 @@ mod tests {
             404
         );
         TRUST_CALLER_SUPI_HEADER.store(false, Ordering::Relaxed);
+    }
+
+    /// Handler tests of the PIN's life and of who may join it: over the router, with
+    /// the lab header as identity.
+    fn call(
+        method: &str,
+        path: &str,
+        caller: Option<&str>,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let mut request = SbiRequest::get(format!("/pinapp/v1/{path}"));
+        request.header.method = method.into();
+        if let Some(caller) = caller {
+            request = request.with_header("x-caller-supi", caller);
+        }
+        let request = request.with_json_body(&body).unwrap();
+        let answer = block_on(pin_sbi_request_handler(request));
+        let body = answer.http.content.as_deref().unwrap_or("null");
+        (answer.status, serde_json::from_str(body).unwrap())
+    }
+
+    struct Lab<'a> {
+        _globals: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl Lab<'_> {
+        fn new() -> Self {
+            let lab = Self {
+                _globals: lock_globals(),
+            };
+            pin_context_init(1024, 86_400, 30);
+            TRUST_CALLER_SUPI_HEADER.store(true, Ordering::Relaxed);
+            lab
+        }
+    }
+
+    impl Drop for Lab<'_> {
+        fn drop(&mut self) {
+            TRUST_CALLER_SUPI_HEADER.store(false, Ordering::Relaxed);
+            PRODUCTION.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn create(owner: &str, extra: serde_json::Value) -> (u16, serde_json::Value) {
+        let mut body = serde_json::json!({"ueId": owner, "securityCredentials": "tok"});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        call("POST", "pins", Some(owner), body)
+    }
+
+    /// #3138: outside `dev` nobody joins without an identity, and a verified one
+    /// joins only where the PIN allows it.
+    #[test]
+    fn an_unknown_caller_adds_no_element_3138() {
+        let _lab = Lab::new();
+        let (status, pin) = create(
+            "imsi-owner-3138",
+            serde_json::json!({"allowedUeIds": ["imsi-friend-3138"]}),
+        );
+        assert_eq!(status, 201);
+        let path = format!("pins/{}/elements", pin["pinId"].as_str().unwrap());
+        let join = |caller| {
+            let (status, answer) = call(
+                "POST",
+                &path,
+                caller,
+                full_registration(serde_json::json!({})),
+            );
+            (status, answer["cause"].as_str().unwrap_or("").to_string())
+        };
+        assert_eq!(join(None), (403, "AUTHENTICATION_REQUIRED".into()));
+        assert_eq!(
+            join(Some("imsi-stranger-3138")),
+            (403, "ELEMENT_NOT_ALLOWED".into())
+        );
+        assert_eq!(join(Some("imsi-friend-3138")).0, 201);
+        assert_eq!(join(Some("imsi-owner-3138")).0, 201);
+        PRODUCTION.store(false, Ordering::Relaxed);
+        assert_eq!(join(None).0, 201, "the lab profile");
+
+        let limits = |elements| {
+            pin_self()
+                .write()
+                .unwrap()
+                .set_limits(DEFAULT_MAX_PINS_PER_OWNER, elements, 0)
+        };
+        limits(3);
+        let full = join(Some("imsi-owner-3138"));
+        limits(DEFAULT_MAX_ELEMENTS_PER_PIN);
+        assert_eq!(full, (403, "MAX_ELEMENTS_REACHED".into()));
+    }
+
+    /// #3139
+    #[test]
+    fn an_owner_with_too_many_pins_gets_403_3139() {
+        let _lab = Lab::new();
+        let none = || serde_json::json!({});
+        for _ in 0..DEFAULT_MAX_PINS_PER_OWNER {
+            assert_eq!(create("imsi-owner-3139", none()).0, 201);
+        }
+        let (status, answer) = create("imsi-owner-3139", none());
+        assert_eq!(status, 403);
+        assert_eq!(answer["cause"], "MAX_PINS_PER_OWNER_REACHED");
+        assert_eq!(create("imsi-other-3139", none()).0, 201);
+    }
+
+    /// #3136: PATCH changes the PIN and answers with what holds now.
+    #[test]
+    fn a_pin_is_changed_by_its_owner_3136() {
+        let _lab = Lab::new();
+        let owner = Some("imsi-owner-3136");
+        let (status, pin) = create(
+            "imsi-owner-3136",
+            serde_json::json!({
+                "notificationUri": "https://pemc.example/n",
+                "validityDuration": 172_800,
+            }),
+        );
+        assert_eq!(status, 201);
+        let expiry = pin["expirationTime"].as_u64().unwrap();
+        let validity_end = pin["validityEndTime"].as_u64().unwrap();
+        assert!((86_398..=86_402).contains(&(validity_end - expiry)));
+        let path = format!("pins/{}", pin["pinId"].as_str().unwrap());
+        let patch = |caller, body| call("PATCH", &path, caller, body);
+
+        let sooner = expiry - 1000;
+        let (status, changed) = patch(
+            owner,
+            serde_json::json!({
+                "name": "Cabin",
+                "active": false,
+                "expirationTime": sooner,
+                "validityDuration": null,
+                "allowedUeIds": ["imsi-friend-3136"],
+            }),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(changed["name"], "Cabin");
+        assert_eq!(changed["active"], false);
+        assert_eq!(changed["expirationTime"], sooner);
+        assert_eq!(changed["validityEndTime"], serde_json::Value::Null);
+        assert_eq!(changed["notificationUri"], "https://pemc.example/n");
+        assert_eq!(call("GET", &path, owner, serde_json::json!({})).1, changed);
+        let elements = format!("{path}/elements");
+        let (status, answer) = call(
+            "POST",
+            &elements,
+            owner,
+            full_registration(serde_json::json!({})),
+        );
+        assert_eq!((status, &answer["cause"]), (409, &"PIN_NOT_ACTIVE".into()));
+
+        for caller in [None, Some("imsi-friend-3136")] {
+            assert_eq!(patch(caller, serde_json::json!({"active": true})).0, 403);
+        }
+        for bad in [
+            serde_json::json!({"active": "yes"}),
+            serde_json::json!({"expirationTime": 1}),
+            serde_json::json!({"expirationTime": -5}),
+            serde_json::json!({"validityDuration": 0}),
+            serde_json::json!({"allowedUeIds": [7]}),
+            serde_json::json!({"allowedUeIds": vec!["imsi-x"; MAX_ALLOWED_UES + 1]}),
+            serde_json::json!({"name": "n".repeat(MAX_NAME_LEN + 1)}),
+            serde_json::json!({"notificationUri": "https://127.0.0.1/n"}),
+            serde_json::json!({"notificationUri": 7}),
+            serde_json::json!([]),
+        ] {
+            assert_eq!(patch(owner, bad.clone()).0, 400, "{bad}");
+        }
+        assert_eq!(call("GET", &path, owner, serde_json::json!({})).1, changed);
+        let gone = call("PATCH", "pins/pin-none", owner, serde_json::json!({}));
+        assert_eq!(gone.0, 404);
+    }
+
+    /// #3135: the report of a PEMC over HTTP.
+    #[test]
+    fn an_element_is_reported_gone_3135() {
+        let _lab = Lab::new();
+        let owner = Some("imsi-owner-3135");
+        let (_, pin) = create("imsi-owner-3135", serde_json::json!({}));
+        let elements = format!("pins/{}/elements", pin["pinId"].as_str().unwrap());
+        let gateway = full_registration(serde_json::json!({"elementType": "GATEWAY"}));
+        let (status, element) = call("POST", &elements, owner, gateway);
+        assert_eq!(status, 201);
+        let element = format!("{elements}/{}", element["elementId"].as_str().unwrap());
+        let report = |caller, body| call("PUT", &format!("{element}/availability"), caller, body).0;
+        let gone = || serde_json::json!({"available": false});
+        assert_eq!(report(None, gone()), 403);
+        assert_eq!(report(owner, serde_json::json!({})), 400);
+        assert_eq!(report(owner, gone()), 204);
+        let read = || call("GET", &element, owner, serde_json::json!({})).1;
+        assert_eq!(read()["available"], false);
+        let heartbeat = format!("{element}/heartbeat");
+        assert_eq!(call("PUT", &heartbeat, owner, serde_json::json!({})).0, 200);
+        assert_eq!(read()["available"], true);
+        let unknown = format!("{elements}/pe-none/availability");
+        assert_eq!(call("PUT", &unknown, owner, gone()).0, 404);
     }
 }
 

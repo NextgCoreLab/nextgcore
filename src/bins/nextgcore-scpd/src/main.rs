@@ -12,12 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod access_token;
 mod cache;
 mod circuit_breaker;
 mod config;
 mod consumer_identity;
 mod context;
 mod event;
+mod location;
 mod proxy;
 mod sbi_path;
 mod sbi_response;
@@ -30,9 +32,8 @@ pub use proxy::{
     forwardable_request_headers, relayable_response_headers, ApiRoot, ScpProxy, ScpProxyConfig,
 };
 pub use sbi_path::{
-    discovery_cache, headers, parse_search_result, scp_sbi_close, scp_sbi_is_running, scp_sbi_open,
-    select_nf_instance, select_nf_instance_round_robin, DiscoveryCache, NfInstanceCandidate,
-    SbiServerConfig,
+    headers, parse_search_result, scp_sbi_close, scp_sbi_is_running, scp_sbi_open, DiscoveryCache,
+    NfInstanceCandidate, SbiServerConfig,
 };
 pub use scp_sm::{ScpSmContext, ScpState};
 pub use timer::{timer_manager, ScpTimerManager};
@@ -404,7 +405,8 @@ async fn main() -> Result<()> {
         &nextgcore_sbi::security::SbiSecurityPolicy::for_profile(sbi_profile),
     )
     .map_err(|e| anyhow::anyhow!("SBI security profile: {e}"))?;
-    let http_server = nextgcore_sbi::server::SbiServer::new(http_config);
+    let http_server =
+        nextgcore_sbi::server::SbiServer::new(proxy::unread_request_bodies(http_config));
     let handler_proxy = scp_proxy.clone();
     http_server
         .start(move |request: nextgcore_sbi::message::SbiRequest| {

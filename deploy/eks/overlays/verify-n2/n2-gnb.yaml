@@ -18,3 +18,4 @@ gtp_ip: 127.0.0.1
 ignore_stream_ids: false
 upf_addr: null
 upf_port: 2152
+as_security_enabled: true

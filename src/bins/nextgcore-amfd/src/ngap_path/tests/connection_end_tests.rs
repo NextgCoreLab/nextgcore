@@ -178,7 +178,7 @@ async fn a_registered_ue_keeps_the_context_of_before_an_unfinished_authenticatio
         running.retx = retransmitting(NasProcTimer::T3560);
         running.reauth_rollback = Some(Box::new(ReauthRollback {
             context: kept,
-            had_emergency_context: false,
+            emergency: None,
             requested_capability_id: None,
             authenticated: false,
         }));

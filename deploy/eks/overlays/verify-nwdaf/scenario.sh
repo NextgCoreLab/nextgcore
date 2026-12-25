@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# The run of verify-nwdaf, called by k8s/demo-check.sh with NAMESPACE, VERIFY_CASE and OUT set.
+# VERIFY_CASE is one of these cases, or `all`, in this order:
+#
+#   statistics  #2887, #2888  The load of the AMF in a past period in which it did not change
+#                             is the one that held. No confidence, no CPU usage.
+#   prediction  #2886         For a period in the future the answer has a confidence. A day
+#                             ahead is further than the NWDAF has seen: 204.
+#   thresholds  #2888         A threshold on the CPU usage, which is not collected, is
+#                             reported as failed in the answer to the subscription.
+#   reporting   #2880 to #2882  A subscription without a method and a threshold gets 400. The
+#                             answer to one with a method, a period and an end has them.
+#   scope       #2883 #2885 #2892  The answer has the NF set, the slice and the offset asked
+#                             for. A period from the past into the future gets 400.
+#   immediate   #2884         With immRep the answer to the subscription has the load.
+#
+# A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
+# exit 0 only if all pass. The requests are sent in the pod of the NWDAF.
+# Captures under $OUT/scenario/.
+set -uo pipefail
+: "${NAMESPACE:?}" "${OUT:?}"
+CASE="${VERIFY_CASE:-all}"
+CASES="statistics prediction thresholds reporting scope immediate"
+K=(kubectl -n "${NAMESPACE}")
+S="${OUT}/scenario"
+BASE=http://127.0.0.1:7777
+SUBSCRIPTIONS=/nnwdaf-eventssubscription/v1/subscriptions
+say() { printf '[scenario] %s\n' "$*"; }
+die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
+[[ "${CASE}" == all || " ${CASES} " == *" ${CASE} "* ]] || die "no case '${CASE}': all ${CASES}"
+mkdir -p "${S}" || die "cannot write ${S}"
+
+# send CURL-ARGS...: the body, then the status on a line of its own.
+send() {
+  "${K[@]}" exec deploy/nwdaf -c nwdaf -- curl -sS --max-time 20 --http2-prior-knowledge \
+    -w '\n%{http_code}\n' "$@" </dev/null 2>>"${S}/curl.err"
+}
+# load OFFSET: "<status> <attributes>" of the AMF's load for that period (ana-req.offsetPeriod).
+load() {
+  send -G "${BASE}/nnwdaf-analyticsinfo/v1/analytics" --data-urlencode event-id=NF_LOAD \
+    --data-urlencode 'event-filter={"nfTypes":["AMF"]}' \
+    --data-urlencode "ana-req={\"offsetPeriod\":$1}" | tee "${S}/load$1.txt" | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+infos = json.loads(body)["nfLoadLevelInfos"] if status == "200" else []
+names = sorted(set(infos[0]) & {"confidence", "nfCpuUsage", "nfLoadLevelAverage"}) if infos else []
+print(status, ",".join(names))' 2>/dev/null
+}
+# load_when_seen OFFSET: load, once the NWDAF has seen the AMF long enough for an answer.
+load_when_seen() {
+  local got=""
+  for _ in $(seq 40); do
+    got="$(load "$1")"
+    [[ "${got}" != 200* ]] || break
+    sleep "${POLL_SECONDS:-5}"
+  done
+  printf '%s' "${got}"
+}
+
+statistics() {
+  local got
+  # The NWDAF has seen the AMF for a minute then, so nothing new comes in the 10 s asked for
+  # unless the load of the AMF changes.
+  load_when_seen 60 >/dev/null
+  got="$(load -10)"
+  [[ "${got}" == "200 nfLoadLevelAverage" ]] || wrong+="; the last 10 s gave '${got}', want 200 and the load only"
+  seen="the load alone"
+}
+
+prediction() {
+  local got
+  got="$(load_when_seen 60)"
+  [[ "${got}" == "200 confidence,nfLoadLevelAverage" ]] || wrong+="; the next minute gave '${got}', want 200, a load and a confidence"
+  got="$(load 86400)"
+  [[ "${got}" == "204 " ]] || wrong+="; the next day gave '${got}', want 204"
+  seen="the next minute with a confidence, the next day 204"
+}
+
+thresholds() {
+  local got id
+  got="$(send -X POST -H 'content-type: application/json' "${BASE}${SUBSCRIPTIONS}" --data-raw \
+    '{"notificationURI":"http://127.0.0.1:9/n","eventSubscriptions":[{"event":"NF_LOAD","notificationMethod":"THRESHOLD","nfLoadLvlThds":[{"nfCpuUsage":50}]}]}' \
+    | tee "${S}/subscription.txt" | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+sub = json.loads(body)
+failed = ",".join(f["event"] for f in sub.get("failEventReports", [])) or "-"
+print(status, failed, sub["subscriptionId"])' 2>/dev/null)"
+  id="${got##* }"
+  [[ "${got% *}" == "201 NF_LOAD" ]] || wrong+="; the subscription gave '${got% *}', want 201 with NF_LOAD failed"
+  [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
+  seen="NF_LOAD is reported as failed"
+}
+
+# subscribe EVENT EVT_REQ: the status, and evtReq of the answer or the cause.
+subscribe() {
+  send -X POST -H 'content-type: application/json' "${BASE}${SUBSCRIPTIONS}" --data-raw \
+    "{\"notificationURI\":\"http://127.0.0.1:9/n\",\"eventSubscriptions\":[$1],\"evtReq\":$2}" \
+    | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+sub = json.loads(body)
+print(status, sub.get("cause") or json.dumps(sub.get("evtReq"), sort_keys=True), sub.get("subscriptionId", "-"))' 2>/dev/null
+}
+
+reporting() {
+  local got id req='{"monDur": "2050-01-01T00:00:00Z", "notifMethod": "PERIODIC", "repPeriod": 2}'
+  got="$(subscribe '{"event":"NF_LOAD"}' '{}')"
+  [[ "${got% *}" == "400 MANDATORY_IE_MISSING" ]] || wrong+="; no threshold and no method gave '${got% *}', want 400"
+  got="$(subscribe '{"event":"NF_LOAD"}' "${req}")"
+  id="${got##* }"
+  [[ "${got% *}" == "201 ${req}" ]] || wrong+="; a period of 2 s gave '${got% *}', want 201 with the same evtReq"
+  [[ -z "${id}" || "${id}" == - ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
+  seen="a threshold is asked for, and evtReq is in the answer"
+}
+
+scope() {
+  local got id out="${S}/scope.txt" req='{"notifMethod": "PERIODIC", "repPeriod": 60}'
+  got="$(subscribe '{"event":"NF_LOAD","extraReportReq":{"startTs":"2020-01-01T00:00:00Z","endTs":"2050-01-01T00:00:00Z"}}' "${req}")"
+  [[ "${got% *}" == "400 BOTH_STAT_PRED_NOT_ALLOWED" ]] || wrong+="; a period over the present gave '${got% *}', want 400"
+  send -X POST -H 'content-type: application/json' "${BASE}${SUBSCRIPTIONS}" --data-raw \
+    "{\"notificationURI\":\"http://127.0.0.1:9/n\",\"evtReq\":${req},\"eventSubscriptions\":[{\"event\":\"NF_LOAD\",\"nfSetIds\":[\"none\"],\"snssais\":[{\"sst\":1,\"sd\":\"00000a\"}],\"extraReportReq\":{\"offsetPeriod\":-60}}]}" >"${out}"
+  got="$(python3 - "${out}" <<'PY' 2>/dev/null
+import json, sys
+body, status = open(sys.argv[1]).read().rstrip("\n").rsplit("\n", 1)
+sub = json.loads(body)
+e = sub["eventSubscriptions"][0]
+print(status, json.dumps([e.get("nfSetIds"), e.get("snssais"), e.get("extraReportReq")]).replace(" ", ""), sub["subscriptionId"])
+PY
+)"
+  id="${got##* }"
+  [[ "${got% *}" == '201 [["none"],[{"sst":1,"sd":"00000a"}],{"offsetPeriod":-60}]' || "${got% *}" == '201 [["none"],[{"sd":"00000a","sst":1}],{"offsetPeriod":-60}]' ]] \
+    || wrong+="; the subscription gave '${got% *}', want 201 with the set, the slice and the offset"
+  [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
+  seen="the answer has the set, the slice and the offset; a mixed period is refused"
+}
+
+immediate() {
+  local got id
+  got="$(send -X POST -H 'content-type: application/json' "${BASE}${SUBSCRIPTIONS}" --data-raw \
+    '{"notificationURI":"http://127.0.0.1:9/n","eventSubscriptions":[{"event":"NF_LOAD","nfTypes":["AMF"]}],"evtReq":{"notifMethod":"PERIODIC","repPeriod":600,"immRep":true}}' \
+    | tee "${S}/immediate.txt" | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+sub = json.loads(body)
+reports = [len(n.get("nfLoadLevelInfos", [])) > 0 for n in sub.get("eventNotifications", [])]
+print(status, reports, sub["subscriptionId"])' 2>/dev/null)"
+  id="${got##* }"
+  [[ "${got% *}" == "201 [True]" ]] || wrong+="; the subscription gave '${got% *}', want 201 with one report of the load"
+  [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
+  seen="the answer has the load of the AMF"
+}
+
+"${K[@]}" rollout status deployment/nwdaf --timeout=180s >/dev/null || die "nwdaf did not become ready"
+: >"${S}/results.txt"
+failed=""
+for c in ${CASES}; do
+  [[ "${CASE}" == all || "${CASE}" == "${c}" ]] || continue
+  wrong="" seen=""
+  "${c}"
+  if [[ -z "${wrong}" ]]; then v="PASS ${c}: ${seen}"
+  else v="FAIL ${c}: ${wrong#; }" failed+=" ${c}"; fi
+  printf '%s\n' "${v}" | tee -a "${S}/results.txt"
+done
+"${K[@]}" logs deploy/nwdaf -c nwdaf >"${S}/nwdaf.log" 2>/dev/null
+[[ -z "${failed}" ]] || die "not every case gave what it must:${failed}"
+say "PASS: $(grep -c . "${S}/results.txt") case(s)"

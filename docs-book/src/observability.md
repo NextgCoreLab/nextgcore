@@ -13,7 +13,7 @@ NextGCore ships a Docker-based observability stack (Prometheus, Grafana, Jaeger)
 | NF daemon | Metrics served on `/metrics` | Port |
 |---|---|---|
 | `nextgcore-smfd` | the shared SBI, NRF-client and process families, the PDU session establishment counters (below), `smf_n4_associations`, `smf_n4_peers`, `smf_sessions`, `smf_up` (and the PGW-C S5/S8 binding) | 9090, or `SMF_METRICS_PORT` |
-| `nextgcore-upfd` | the shared NRF-client and process families (#1368), `upf_pfcp_associations`, `upf_pfcp_sessions`, `upf_pfcp_unauthorized_messages_total`, `upf_up`, `upf_dataplane_{ul,dl}_{packets,bytes}_total` and dropped/oversize/spoofed packet counters, and (#2287) `upf_pfcp_apply_wait_seconds`, a histogram of how long a Session Establishment, Modification or Deletion Response waited for the data plane to apply its change (it is sent only once the change is in effect, TS 29.244 §6.3.2.3/§6.3.3.3/§6.3.4.3), with `upf_pfcp_responses_awaiting_apply`, the responses waiting now; waits near the CP function's T1 (3 s) mean it is retransmitting | 9090, or `UPF_METRICS_PORT` |
+| `nextgcore-upfd` | the shared NRF-client and process families (#1368), `upf_pfcp_associations` (the number of associated CP functions), `upf_pfcp_sessions`, `upf_pfcp_unauthorized_messages_total`, `upf_pfcp_session_reports_refused_total`, `upf_pfcp_unknown_sessions_deleted_total`, `upf_dataplane_dl_buffered_bytes` (the memory held by downlink packets waiting under BUFF, limited by `--dl-buffer-max-bytes`), `upf_dataplane_queued_bytes` and `upf_dataplane_queue_limit_bytes` (the memory held by packets waiting for a forwarding worker, and the most it can be, #2766), `upf_gtpu_socket_dropped_packets_total` and `upf_tun_dropped_packets_total` (packets the kernel dropped before upfd read them, #2766; Linux only, the first from 4.12 on; a missing series means the system does not have the counter, not zero drops), `upf_dataplane_reports_without_room_total{report}` (reports to the CP function that found no room to wait in the UPF, by kind, #3242), `upf_up`, `upf_dataplane_{ul,dl}_{packets,bytes}_total` and dropped/oversize/spoofed packet counters, and (#2287) `upf_pfcp_apply_wait_seconds`, a histogram of how long a Session Establishment, Modification or Deletion Response waited for the data plane to apply its change (it is sent only once the change is in effect, TS 29.244 §6.3.2.3/§6.3.3.3/§6.3.4.3), with `upf_pfcp_responses_awaiting_apply`, the responses waiting now; waits near the CP function's T1 (3 s) mean it is retransmitting | 9090, or `UPF_METRICS_PORT` |
 | `nextgcore-sgwud` | `sgwu_pfcp_sessions`, `sgwu_pfcp_associations`, `sgwu_pfcp_unauthorized_messages_total`, `sgwu_up` | 9090, or `SGWU_METRICS_PORT` |
 | `nextgcore-amfd` | the shared SBI, NRF-client and process families (below), and the AMF families (below) | 9090, or `AMF_METRICS_PORT` |
 | `nextgcore-nrfd` | the shared SBI and process families (it is no NRF client), and the NRF families (below) | 9090, or `NRF_METRICS_PORT` |
@@ -22,7 +22,9 @@ NextGCore ships a Docker-based observability stack (Prometheus, Grafana, Jaeger)
 | `nextgcore-udmd` | the shared SBI, NRF-client and process families, and the UDM families (below) | 9090, or `UDM_METRICS_PORT` |
 | `nextgcore-udrd` | the shared SBI, NRF-client and process families, and the UDR families (below) | 9090, or `UDR_METRICS_PORT` |
 | `nextgcore-bsfd` | the shared SBI, NRF-client and process families, and the BSF families (below) | 9090, or `BSF_METRICS_PORT` |
+| `nextgcore-seppd` | the shared SBI and process families (it is no NRF client), and `sepp_n32_peer_established` for each peer SEPP | 9090, or `SEPP_METRICS_PORT` |
 | `nextgcore-nssfd` | the shared SBI, NRF-client and process families, and the NSSF families (below) | 9090, or `NSSF_METRICS_PORT` |
+| `nextgcore-easdfd` | the shared SBI, NRF-client and process families, and the DNS context, query and report families ([EASDF](configuration/easdf.md#metrics)) | 9090, or `EASDF_METRICS_PORT` |
 | `nextgcore-udmd` (NES) | NES energy gauges, only with `--features nes`: served on the UDM endpoint above, and on their own listener only when NES `metrics_port` differs from `UDM_METRICS_PORT` | NES `metrics_port` (default 9090) |
 | `nextgcore-nsacfd` | slice-SLA observe gauges, only with `--features sla-observe` | its `metrics_port` when > 0 |
 
@@ -52,9 +54,8 @@ The other NF daemons serve **no** Prometheus metrics over HTTP:
 | `nextgcore-pcrfd` | none | Same. |
 | `nextgcore-pind` | none | Same. |
 | `nextgcore-scpd` | none | Same. |
-| `nextgcore-seppd` | none | Same. |
 | `nextgcore-sgwcd` | none | Same. |
-| `nextgcore-easdfd`, `nextgcore-nefd`, `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | Same. |
+| `nextgcore-nefd`, `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | Same. |
 
 Apart from the `serve_metrics` callers above, the NF crates use `nextgcore-metrics` only for the `init_otel` call (see Tracing).
 
@@ -125,6 +126,7 @@ Counted at the Nsmf_PDUSession_CreateSMContext answer (TS 29.502 §5.2.2.2), mod
 | `smf_session_abandoned_total` | counter | | establishments whose caller (the AMF's request) went away before the answer, e.g. a stream reset or timeout (#1874). Not in the request/success/failure counts, which count answers. The establishment still runs to completion on its own task, or to its rollback |
 | `smf_session_abandoned_released_total` | counter | | of those, the ones that had established a session: released (N4 session, SM policy, address, NSACF, UECM, SDM, EASDF) because the AMF never received its `smContextRef` |
 | `smf_session_failure_cause_total` | counter | `cause`: the 5GSM cause of the PDU SESSION ESTABLISHMENT REJECT (0..255, TS 24.501 §9.11.4.2), or `none` when the answer carries no N1 reject | refusals by cause |
+| `smf_limit_refusals_total` | counter | `limit` (`ue`, `session`) | sessions refused because the SMF holds as many as `global.max.ue` allows |
 
 ### SMF release-cleanup reconciler (`src/bins/nextgcore-smfd/src/reconcile.rs`, #1875)
 
@@ -135,6 +137,8 @@ Release-side cleanups (NSACF DECREASE, SM policy delete, UECM deregistration, SD
 | `smf_release_cleanups_pending` | gauge | `kind` | cleanups parked now |
 | `smf_release_cleanups_parked_total` | counter | `kind` | cleanups that failed and were parked |
 | `smf_event_notifications_total` | counter | `result` | Nsmf_EventExposure notifications: `delivered`, `refused` (another answer, not sent again), `failed` (one attempt: no answer, 429 or 5xx), `dropped` (given up after 5 attempts, or more than 256 waiting for one subscription) |
+| `smf_state_write_duration_seconds` | histogram | | Time of one write of the state file, with its snapshot; an establishment waits for up to four |
+| `smf_state_write_failures_total` | counter | | Writes of the state file that failed: the changes are in memory only until one succeeds |
 | `smf_release_cleanups_reconciled_total` | counter | `kind`, `result` (`delivered`, `superseded`, `refused`, `abandoned`) | parked cleanups the reconciler ended |
 
 ### SMF unconfirmed session deletions (`src/bins/nextgcore-smfd/src/n4_release.rs`, #2658)
@@ -181,6 +185,7 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `ausf_ue_authentication_contexts`, `ausf_kausf_anchors` | gauge | | contexts held, KAUSF anchors stored |
 | `ausf_authentications_dropped_total` | counter | | running authentications dropped, the oldest first, because the limit `--max-ue` was reached (#2642) |
 | `ausf_kausf_evicted_total` | counter | | KAUSF anchors of the oldest authentications removed because `--max-kausf` were stored (#2642) |
+| `ausf_udm_reports_given_up_total` | counter | `report` (`result`, `removal`) | authentication results, and removals of one, that the UDM was not told after all tries (#2645, #2649) |
 | `udm_operations_total` | counter | `service` (a TS 29.503 Nudm service), `operation` (`generate_auth_data`, `auth_event`, `auth_event_cancel`, `amf_registration`, `amf_registration_update`, `amf_deregistration`, `smf_registration`, `smf_deregistration`, `get_registrations`, `get`, `subscribe`, `unsubscribe`, `modify_subscription`, `other`), `result` | Nudm operations answered |
 | `udm_ue_contexts`, `udm_amf_registered_ues`, `udm_pdu_sessions`, `udm_sdm_subscriptions` | gauge | | UE contexts, UEs with an AMF registered for 3GPP access, SMF-registered PDU sessions, SDM subscriptions |
 | `udm_ue_contexts_dropped_total` | counter | | UE contexts dropped, the longest idle first, because the limit `global.max.ue` was reached (#2769) |
@@ -196,7 +201,7 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `bsf_pcf_bindings_unanswered` | gauge | | PDU-session bindings whose PCF was asked whether they are valid and has not confirmed them for an hour (#3009): a PCF that is gone, or that came back with another NF instance ID |
 | `bsf_subscriptions` | gauge | | event subscriptions held |
 | `nssf_selections_total` | counter | `result` | Nnssf_NSSelection_Get answered (TS 29.531 §5.2) |
-| `nssf_selection_refusals_total` | counter | `reason` | Nnssf_NSSelection_Get refusals: every 403 `SNSSAI_NOT_SUPPORTED` (each scenario's TS 29.531 step 2b) and every 400 for a missing or incorrect `subscribedNssai`, `requestedNssai`, `sNssaiForMapping` or `supi`, by reason (`subscribed_nssai_missing`, `subscribed_nssai_incorrect`, `requested_nssai_incorrect`, `snssai_for_mapping_missing`, `supi_incorrect`, `no_permitted_snssai`, `subscription_unconfirmed`, `unavailable_in_ta`, `no_nsi_for_snssai`, `no_snssai_mapping`). Generic request errors are in `nssf_selections_total` only |
+| `nssf_selection_refusals_total` | counter | `reason` | Nnssf_NSSelection_Get refusals: every 403 `SNSSAI_NOT_SUPPORTED` (each scenario's TS 29.531 step 2b) and every 400 for a missing or incorrect `subscribedNssai`, `requestedNssai`, `sNssaiForMapping` or `supi`, by reason (`subscribed_nssai_missing`, `subscribed_nssai_incorrect`, `requested_nssai_incorrect`, `snssai_for_mapping_missing`, `supi_incorrect`, `no_permitted_snssai`, `subscription_unconfirmed`, `restricted_for_home_plmn`, `unavailable_in_ta`, `no_nsi_for_snssai`, `refused_by_home_nssf`, `no_snssai_mapping`). Generic request errors are in `nssf_selections_total` only |
 | `nssf_availability_operations_total` | counter | `operation` (`update`, `patch`, `delete`, `subscribe`, `unsubscribe`, `modify_subscription`), `result` | Nnssf_NSSAIAvailability operations (§5.3) |
 | `nssf_nssai_availability_nfs`, `nssf_subscriptions`, `nssf_network_slice_instances` | gauge | | stored availability documents, subscriptions, configured slice instances |
 
@@ -215,7 +220,7 @@ The parked set is in memory: neither daemon has a durable store, so a restart fo
 
 ### No `metrics.server` in the YAML (#1312)
 
-No daemon reads a `metrics.server` block, and several have no metrics listener at all (hssd, pcrfd). The shipped configs used to carry one anyway (docker `5gc` amf/pcf/smf/upf, `epc` mme/hss/pcrf/pgwc/pgwu, and the k8s and Helm ConfigMaps). A key that is documented but has no effect is misleading, so the blocks were removed rather than wired up: a daemon's metrics listener is set by its environment variable, `MME_METRICS_ADDR`, `NEXTGCORE_METRICS_BIND` (loopback by default, #1308), `SMF_METRICS_PORT`, `AMF_METRICS_PORT`, `NRF_METRICS_PORT`, `PCF_METRICS_PORT`, `AUSF_METRICS_PORT`, `UDM_METRICS_PORT`, `UDR_METRICS_PORT`, `BSF_METRICS_PORT`, `NSSF_METRICS_PORT`, `UPF_METRICS_PORT`, `SGWC_METRICS_PORT`, `SGWU_METRICS_PORT`, `TSCTSF_METRICS_PORT`, `MBSMF_METRICS_PORT` (#1817) or `UCMF_METRICS_ADDR`, and nothing else.
+No daemon reads a `metrics.server` block, and several have no metrics listener at all (hssd, pcrfd). The shipped configs used to carry one anyway (docker `5gc` amf/pcf/smf/upf, `epc` mme/hss/pcrf/pgwc/pgwu, and the k8s and Helm ConfigMaps). A key that is documented but has no effect is misleading, so the blocks were removed rather than wired up: a daemon's metrics listener is set by its environment variable, `MME_METRICS_ADDR`, `NEXTGCORE_METRICS_BIND` (loopback by default, #1308), `SMF_METRICS_PORT`, `AMF_METRICS_PORT`, `NRF_METRICS_PORT`, `PCF_METRICS_PORT`, `AUSF_METRICS_PORT`, `UDM_METRICS_PORT`, `UDR_METRICS_PORT`, `BSF_METRICS_PORT`, `NSSF_METRICS_PORT`, `UPF_METRICS_PORT`, `EASDF_METRICS_PORT`, `SGWC_METRICS_PORT`, `SGWU_METRICS_PORT`, `TSCTSF_METRICS_PORT`, `MBSMF_METRICS_PORT` (#1817) or `UCMF_METRICS_ADDR`, and nothing else.
 
 ### MongoDB exporter (#1369)
 

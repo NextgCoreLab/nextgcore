@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Answers {
+pub(super) enum Answers {
     Now,
     /// Applied, and the answer kept for the test to send.
     Later,
@@ -31,7 +31,7 @@ struct State {
     seen: Vec<u8>,
 }
 
-struct Upf {
+pub(super) struct Upf {
     client: Arc<PfcpClient>,
     socket: Arc<tokio::net::UdpSocket>,
     smf: std::net::SocketAddr,
@@ -89,7 +89,7 @@ impl State {
 
 impl Upf {
     /// An associated UPF. An establishment is given up after `t1`.
-    async fn start(t1: Duration) -> Self {
+    pub(super) async fn start(t1: Duration) -> Self {
         let n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
         let upf = Self::another(t1, Some(n4)).await;
@@ -156,7 +156,7 @@ impl Upf {
         }
     }
 
-    fn set(&self, answers: Answers, replaces: bool) {
+    pub(super) fn set(&self, answers: Answers, replaces: bool) {
         let mut state = self.state.lock().unwrap();
         (state.answers, state.replaces) = (answers, replaces);
     }
@@ -179,7 +179,7 @@ impl Upf {
     }
 
     /// Associated again, its sessions kept.
-    async fn associated_again(&self) {
+    pub(super) async fn associated_again(&self) {
         self.client.set_assoc_state_for_test(true, None, None).await;
     }
 }
@@ -209,7 +209,7 @@ fn held() -> usize {
 }
 
 /// A create the UPF does not answer in time.
-async fn unanswered_create(supi: &str) {
+pub(super) async fn unanswered_create(supi: &str) {
     let request = create(supi, 5, 1, 1, "s", "INITIAL_REQUEST");
     let resp = handle_sm_context_create(&request).await;
     assert_eq!(resp.status, 504);

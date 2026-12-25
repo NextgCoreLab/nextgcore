@@ -11,8 +11,9 @@ use base64::Engine;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use nextgcore_core::state_store::{Loaded, StateStore};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// TS 29.673 §6.1.6.3.4 `RacFormat`.
@@ -64,6 +65,62 @@ impl Capabilities {
         self.has_any()
             && agrees(&self.cap_5gs, &stored.cap_5gs)
             && agrees(&self.cap_eps, &stored.cap_eps)
+    }
+
+    /// [`Self::matches`] for a provisioned entry, which was built from a list
+    /// of RAT containers: the containers are compared, not the octets around
+    /// them (#3129).
+    fn matches_provisioned(&self, stored: &Capabilities) -> bool {
+        let agrees =
+            |p: &Option<Vec<u8>>, s: &Option<Vec<u8>>, same: fn(&[u8], &[u8]) -> bool| match (p, s)
+            {
+                (None, _) => true,
+                (Some(p), Some(s)) => p == s || same(p, s),
+                (Some(_), None) => false,
+            };
+        self.has_any()
+            && agrees(
+                &self.cap_5gs,
+                &stored.cap_5gs,
+                crate::rac::same_containers_5gs,
+            )
+            && agrees(
+                &self.cap_eps,
+                &stored.cap_eps,
+                crate::rac::same_containers_eps,
+            )
+    }
+
+    /// A provisioned capability of a state file written before #3129 holds the
+    /// container list as the AF sent it. Put it into the form the dictionary
+    /// holds and derive the rest. `true` when something changed.
+    fn wrap_provisioned_lists(&mut self) -> bool {
+        let mut changed = false;
+        for (cap, known, wrap) in [
+            (
+                &mut self.cap_5gs,
+                crate::rac::is_5gs as fn(&[u8]) -> bool,
+                crate::rac::wrap_list_5gs as fn(&[u8]) -> Result<Vec<u8>, crate::rac::RacError>,
+            ),
+            (
+                &mut self.cap_eps,
+                crate::rac::is_eps,
+                crate::rac::wrap_list_eps,
+            ),
+        ] {
+            let wrapped = cap
+                .as_deref()
+                .filter(|c| !known(c))
+                .and_then(|c| wrap(c).ok());
+            if wrapped.is_some() {
+                *cap = wrapped;
+                changed = true;
+            }
+        }
+        if changed {
+            self.complete();
+        }
+        changed
     }
 
     /// Fill what this capability lacks from what it has (TS 23.501 §5.4.4.1a, #585):
@@ -222,8 +279,18 @@ pub struct Provisioning {
     pub owner: Option<String>,
 }
 
+/// What a PUT or PATCH of a provisioning gives: the resource, the RACS IDs that
+/// failed and the notifications to send, or, when none of the new
+/// configurations could be provisioned, only the failures.
+pub type UpdateOutcome = Result<
+    (Provisioning, Vec<(String, &'static str)>, Vec<Notification>),
+    Vec<(String, &'static str)>,
+>;
+
 /// TS 29.122 Table 5.16.2.2.3-1 `RacsFailureCode`.
 pub const RACS_ID_DUPLICATED: &str = "RACS_ID_DUPLICATED";
+/// TS 29.122 Table 5.16.2.2.3-1: no room for the data, which itself is in order (#3133).
+pub const RACS_RESOURCE_LIMITATION: &str = "RESOURCE_LIMITATION";
 pub const RACS_OTHER_REASON: &str = "OTHER_REASON";
 
 /// Resolve failures (TS 29.673 Table 6.1.7.3-1).
@@ -254,6 +321,8 @@ pub enum AssignError {
     /// handed out (#843 review): one handed out above what is on disk could be
     /// issued again after a restart.
     StateNotPersisted,
+    /// UEs of this type use manufacturer-assigned IDs (#3132).
+    ManufacturerAssigned,
 }
 
 /// Subscribe failures (#786).
@@ -444,7 +513,22 @@ impl Default for Limits {
     }
 }
 
+/// What a [`Ucmf::set_manufacturer_tacs`] notification names (TS 29.673
+/// `ManAssOpRequestlist`): one of the two in a PLMN (TS 23.501 §5.4.4.1a NOTE 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SwitchForm {
+    /// The UE types.
+    #[default]
+    Tacs,
+    /// The PLMN-assigned IDs that UEs of these types have.
+    Ids,
+}
+
 pub struct Ucmf {
+    /// The UE types that use manufacturer-assigned IDs (#3132, TS 23.501
+    /// §5.4.4.1a), by type allocation code.
+    manufacturer_tacs: BTreeSet<String>,
+    switch_form: SwitchForm,
     /// #1939: who may provision what (Nucmf_Provisioning).
     provisioning_policy: ProvisioningPolicy,
     version_id: u8,
@@ -487,6 +571,7 @@ const ID_RESERVATION: u64 = 1024;
 #[derive(Debug, Clone)]
 pub struct SnapshotSource {
     version_id: u8,
+    manufacturer_tacs: BTreeSet<String>,
     counters: Counters,
     entries: Vec<Arc<DicEntry>>,
     subscriptions: Vec<Subscription>,
@@ -498,6 +583,7 @@ impl SnapshotSource {
         let opt_b64 = |b: &Option<Vec<u8>>| b.as_ref().map(|v| B64.encode(v));
         json!({
             "versionId": self.version_id,
+            "manufacturerTacs": self.manufacturer_tacs,
             "nextEntryId": self.counters.entry_id,
             "nextRci": self.counters.rci,
             "nextSubSeq": self.counters.sub_seq,
@@ -539,9 +625,23 @@ impl SnapshotSource {
 pub struct Persister {
     store: StateStore,
     written: std::sync::Mutex<u64>,
+    /// The last write failed. Only the first failure in a row is logged: the
+    /// flusher repeats a write until it succeeds (#3131).
+    failing: AtomicBool,
 }
 
 impl Persister {
+    /// Whether to repeat the write of `generation` that failed: not when a newer
+    /// one was written since, and not when the file could not be read at the
+    /// start, which refuses every write.
+    fn is_wanted(&self, generation: u64) -> bool {
+        let written = self
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *written < generation && !self.store.is_poisoned()
+    }
+
     /// Write `doc` unless a newer generation is already on disk. `Err` when the
     /// write failed (#843 review): a caller that needs the write to have happened
     /// (an ID reservation) must not proceed.
@@ -556,10 +656,15 @@ impl Persister {
         match self.store.persist(doc) {
             Ok(()) => {
                 *written = generation;
+                if self.failing.swap(false, Ordering::Relaxed) {
+                    log::info!("UCMF state is persisted again");
+                }
                 Ok(())
             }
             Err(e) => {
-                log::error!("UCMF state not persisted: {e}");
+                if !self.failing.swap(true, Ordering::Relaxed) {
+                    log::error!("UCMF state not persisted: {e}");
+                }
                 Err(e.to_string())
             }
         }
@@ -570,6 +675,8 @@ impl Ucmf {
     pub fn new(version_id: u8, mode: ModeOfOperation) -> Self {
         Self {
             provisioning_policy: ProvisioningPolicy::default(),
+            manufacturer_tacs: BTreeSet::new(),
+            switch_form: SwitchForm::default(),
             version_id,
             mode,
             next_entry_id: 1,
@@ -685,10 +792,19 @@ impl Ucmf {
         if !caps.has_any() {
             return Err(AssignError::NoCapability);
         }
+        if self.manufacturer_tacs.contains(tac) {
+            return Err(AssignError::ManufacturerAssigned);
+        }
         let matched = self
             .entries
             .with_tac(tac)
-            .find(|e| caps.matches(&e.caps))
+            .find(|e| {
+                if e.provisioning_id.is_some() {
+                    caps.matches_provisioned(&e.caps)
+                } else {
+                    caps.matches(&e.caps)
+                }
+            })
             .map(|e| (e.id, e.plmn_id));
 
         if let Some((entry_id, existing)) = matched {
@@ -798,28 +914,12 @@ impl Ucmf {
     /// Entries left with neither ID are removed.
     pub fn purge_outdated_plmn_ids(&mut self, now: DateTime<Utc>) -> Option<Notification> {
         let current = self.version_id;
-        let outdated: Vec<(u32, RacsId, bool)> = self
-            .entries
-            .values()
-            .filter_map(|e| match e.plmn_id {
-                Some(id @ RacsId::PlmnAssigned { version_id, .. }) if version_id != current => {
-                    Some((e.id, id, e.man_id.is_some()))
-                }
-                _ => None,
-            })
-            .collect();
-        if outdated.is_empty() {
+        let deleted = self.delete_plmn_ids(|e| {
+            matches!(e.plmn_id,
+                Some(RacsId::PlmnAssigned { version_id, .. }) if version_id != current)
+        });
+        if deleted.is_empty() {
             return None;
-        }
-        let mut deleted = Vec::with_capacity(outdated.len());
-        for (entry_id, id, has_man_id) in outdated {
-            deleted.push(id.to_nucmf());
-            // An entry left with neither ID is removed.
-            if has_man_id {
-                self.entries.set_plmn_id(entry_id, None);
-            } else {
-                self.entries.remove(entry_id);
-            }
         }
         self.persist();
         self.notification(
@@ -830,6 +930,84 @@ impl Ucmf {
                 "manAssOpRequestlist": { "plmnAssiUeRadioCapId": deleted },
             }),
         )
+    }
+
+    /// Delete the PLMN-assigned IDs of the entries that `which` picks. An entry
+    /// left with neither ID is removed. The deleted IDs.
+    fn delete_plmn_ids(&mut self, which: impl Fn(&DicEntry) -> bool) -> Vec<String> {
+        let picked: Vec<(u32, RacsId, bool)> = self
+            .entries
+            .values()
+            .filter(|e| which(e))
+            .filter_map(|e| Some((e.id, e.plmn_id?, e.man_id.is_some())))
+            .collect();
+        let mut deleted = Vec::with_capacity(picked.len());
+        for (entry_id, id, has_man_id) in picked {
+            deleted.push(id.to_nucmf());
+            if has_man_id {
+                self.entries.set_plmn_id(entry_id, None);
+            } else {
+                self.entries.remove(entry_id);
+            }
+        }
+        deleted
+    }
+
+    // ------------------------------------------ Manufacturer-assigned UE types
+
+    /// Install the UE types that use manufacturer-assigned IDs (operator
+    /// configuration, TS 23.501 §5.4.4.1a): they get no PLMN-assigned ID any
+    /// more, and the ones that they have are deleted. Returns the notification
+    /// for the UE types that are new in `tacs`.
+    ///
+    /// An entry can be for several UE types. The AMF learns of the deletion of its
+    /// ID by the ID itself, or by the types when all of them are switched, so in
+    /// the form [`SwitchForm::Tacs`] the ID stays until then.
+    pub fn set_manufacturer_tacs(
+        &mut self,
+        tacs: BTreeSet<String>,
+        form: SwitchForm,
+        now: DateTime<Utc>,
+    ) -> Option<Notification> {
+        self.switch_form = form;
+        let added: Vec<String> = tacs.difference(&self.manufacturer_tacs).cloned().collect();
+        let changed = tacs != self.manufacturer_tacs;
+        let deleted = self.delete_plmn_ids(|e| match form {
+            SwitchForm::Tacs => !e.tacs.is_empty() && e.tacs.iter().all(|t| tacs.contains(t)),
+            SwitchForm::Ids => e.tacs.iter().any(|t| tacs.contains(t)),
+        });
+        self.manufacturer_tacs = tacs;
+        if changed || !deleted.is_empty() {
+            self.persist();
+        }
+        let list = match form {
+            SwitchForm::Tacs if !added.is_empty() => json!({ "typeAllocationCode": added }),
+            SwitchForm::Ids if !deleted.is_empty() => json!({ "plmnAssiUeRadioCapId": deleted }),
+            _ => return None,
+        };
+        let body = self.deletion_body(list);
+        self.notification(now, body)
+    }
+
+    /// The UE types for a new subscriber: AMF and UCMF have the same list at all
+    /// times (TS 23.501 §5.4.4.1a). None when IDs are notified and not types.
+    pub fn manufacturer_tacs_for(&self, uri: &str) -> Option<Notification> {
+        if self.switch_form != SwitchForm::Tacs || self.manufacturer_tacs.is_empty() {
+            return None;
+        }
+        let list = json!({ "typeAllocationCode": self.manufacturer_tacs });
+        Some(Notification {
+            uris: vec![uri.to_string()],
+            body: self.deletion_body(list),
+        })
+    }
+
+    fn deletion_body(&self, list: Value) -> Value {
+        json!({
+            "dicEntryId": self.highest_entry_id(),
+            "eventType": "DELETION_OF_PLMN_ASSIGNED_IDS",
+            "manAssOpRequestlist": list,
+        })
     }
 
     // ---------------------------------------------------------- Subscriptions
@@ -995,12 +1173,12 @@ impl Ucmf {
             log::error!("Provisioning refused: the provisioning ID space is used up");
             let failed = racs_configs
                 .keys()
-                .map(|k| (k.clone(), RACS_OTHER_REASON))
+                .map(|k| (k.clone(), RACS_RESOURCE_LIMITATION))
                 .collect();
             return (None, failed, None);
         };
         let prov_id = self.next_prov_seq.to_string();
-        let (ok, failed) = self.provision_entries(&prov_id, racs_configs, None);
+        let (ok, failed) = self.provision_entries(&prov_id, racs_configs);
         if ok.is_empty() {
             return (None, failed, None);
         }
@@ -1021,85 +1199,140 @@ impl Ucmf {
         self.provisionings.get(id)
     }
 
-    /// TS 29.675 §5.2.2.3 (PUT): replace a provisioning's RACS configurations.
+    /// TS 29.675 §4.2.3.2 (PUT): replace a provisioning's RACS configurations.
     /// `None` when no such resource; `Err(reports)` when nothing in the new
     /// set could be provisioned, in which case the resource is left unchanged.
-    #[allow(clippy::type_complexity)]
+    ///
+    /// A RACS ID whose configuration stays the same keeps its dictionary
+    /// entry, and with it the PLMN-assigned ID. One whose new configuration
+    /// fails keeps its old one (#3130).
     pub fn replace_provisioning(
         &mut self,
         id: &str,
         racs_configs: &Map<String, Value>,
         supp_feat: Option<String>,
         now: DateTime<Utc>,
-    ) -> Option<
-        Result<
-            (Provisioning, Vec<(String, &'static str)>, Vec<Notification>),
-            Vec<(String, &'static str)>,
-        >,
-    > {
-        // A replace keeps the creator as the owner (#1916).
-        let owner = self.provisionings.get(id)?.owner.clone();
-        let removed: Vec<DicEntry> = self.take_entries_of(id);
-        let (ok, failed) = self.provision_entries(id, racs_configs, Some(id));
-        if ok.is_empty() {
-            // Put the previous entries back: a failed replace changes nothing.
-            for e in removed {
-                self.entries.insert(e);
-            }
-            return Some(Err(failed));
-        }
-        let prov = Provisioning {
-            id: id.to_string(),
-            configs: ok,
-            supp_feat,
-            owner,
-        };
-        self.provisionings.insert(prov.id.clone(), prov.clone());
-        self.persist();
-        // The replaced entries are gone, and with them any PLMN-assigned ID an Assign
-        // had added to one: those IDs no longer resolve, so subscribers are told
-        // before they are told about the new entries (#585).
-        let notes = self
-            .plmn_id_deletion_notification(&removed, now)
-            .into_iter()
-            .chain(self.creation_notification(now))
+    ) -> Option<UpdateOutcome> {
+        let current = self.provisionings.get(id)?;
+        let mut changes: Vec<(String, Option<Value>)> = current
+            .configs
+            .keys()
+            .filter(|k| !racs_configs.contains_key(*k))
+            .map(|k| (k.clone(), None))
             .collect();
-        Some(Ok((prov, failed, notes)))
+        // The removed ones first: they make room in the dictionary.
+        changes.extend(
+            racs_configs
+                .iter()
+                .map(|(k, v)| (k.clone(), Some(v.clone()))),
+        );
+        Some(self.update_provisioning(id, changes, supp_feat, now))
     }
 
-    /// TS 29.675 §5.2.2.3 (PATCH, RFC 7396): merge `RacsDataPatch.racsConfigs`
-    /// into the stored configurations — `null` removes a RACS ID, an object is
-    /// merged into (or adds) it — then re-provision.
-    #[allow(clippy::type_complexity)]
+    /// TS 29.675 §4.2.3.2 (PATCH, RFC 7396): only the RACS IDs that
+    /// `RacsDataPatch.racsConfigs` names change. `null` removes one, an object
+    /// is merged into (or adds) one. Removing the last one leaves the resource
+    /// with no RACS ID; its creator adds some again or deletes it.
     pub fn patch_provisioning(
         &mut self,
         id: &str,
         patch: &Map<String, Value>,
         now: DateTime<Utc>,
-    ) -> Option<
-        Result<
-            (Provisioning, Vec<(String, &'static str)>, Vec<Notification>),
-            Vec<(String, &'static str)>,
-        >,
-    > {
-        let current = self.provisionings.get(id)?.clone();
-        let mut merged = current.configs.clone();
-        for (racs_id, change) in patch {
-            match change {
-                Value::Null => {
-                    merged.remove(racs_id);
-                }
-                Value::Object(_) => {
-                    let mut base = merged.get(racs_id).cloned().unwrap_or_else(|| json!({}));
+    ) -> Option<UpdateOutcome> {
+        let current = self.provisionings.get(id)?;
+        let changes = patch
+            .iter()
+            .map(|(racs_id, change)| {
+                let new = (!change.is_null()).then(|| {
+                    let mut base = current
+                        .configs
+                        .get(racs_id)
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    // Anything but an object replaces the base and is then
+                    // refused as a configuration.
                     merge_patch(&mut base, change);
-                    merged.insert(racs_id.clone(), base);
+                    base
+                });
+                (racs_id.clone(), new)
+            })
+            .collect();
+        let supp_feat = current.supp_feat.clone();
+        Some(self.update_provisioning(id, changes, supp_feat, now))
+    }
+
+    /// Apply `changes` (a RACS ID and its new configuration, or `None` to
+    /// remove it) to provisioning `id`, which exists. When every new
+    /// configuration fails, nothing changes at all.
+    fn update_provisioning(
+        &mut self,
+        id: &str,
+        changes: Vec<(String, Option<Value>)>,
+        supp_feat: Option<String>,
+        now: DateTime<Utc>,
+    ) -> UpdateOutcome {
+        let mut prov = self.provisionings[id].clone();
+        let mut removed: Vec<DicEntry> = Vec::new();
+        let mut failed = Vec::new();
+        let (mut provisioned, mut created) = (0, false);
+        for (key, config) in changes {
+            let Some(config) = config else {
+                prov.configs.remove(&key);
+                removed.extend(self.take_entry(id, &key));
+                continue;
+            };
+            if prov.configs.get(&key) == Some(&config) {
+                provisioned += 1;
+                continue;
+            }
+            let old = self.take_entry(id, &key);
+            match self.provision_entry(id, &key, &config) {
+                Ok(()) => {
+                    removed.extend(old);
+                    prov.configs.insert(key, config);
+                    provisioned += 1;
+                    created = true;
                 }
-                _ => {
-                    return Some(Err(vec![(racs_id.clone(), RACS_OTHER_REASON)]));
+                Err(code) => {
+                    if let Some(old) = old {
+                        self.entries.insert(old);
+                    }
+                    failed.push((key, code));
                 }
             }
         }
-        self.replace_provisioning(id, &merged, current.supp_feat, now)
+        if provisioned == 0 && !failed.is_empty() {
+            for e in removed {
+                self.entries.insert(e);
+            }
+            return Err(failed);
+        }
+        prov.supp_feat = supp_feat;
+        self.provisionings.insert(prov.id.clone(), prov.clone());
+        self.persist();
+        // The removed entries are gone, and with them any PLMN-assigned ID an Assign
+        // had added to one: those IDs no longer resolve, so subscribers are told
+        // before they are told about the new entries (#585).
+        let mut notes: Vec<Notification> = self
+            .plmn_id_deletion_notification(&removed, now)
+            .into_iter()
+            .collect();
+        if created {
+            notes.extend(self.creation_notification(now));
+        }
+        Ok((prov, failed, notes))
+    }
+
+    /// Take the dictionary entry of RACS ID `racs_key` of provisioning `prov_id`
+    /// out of the dictionary.
+    fn take_entry(&mut self, prov_id: &str, racs_key: &str) -> Option<DicEntry> {
+        let man_id = RacsId::from_digit_str(racs_key).ok()?;
+        let entry = self.entries.by_racs_id(&man_id)?;
+        if entry.provisioning_id.as_deref() != Some(prov_id) {
+            return None;
+        }
+        let entry_id = entry.id;
+        self.entries.remove(entry_id)
     }
 
     /// TS 29.675 §4.2.4: remove the resource and its dictionary entries. `None`
@@ -1160,56 +1393,65 @@ impl Ucmf {
             .collect()
     }
 
-    /// Create one entry per valid RACS configuration. A RACS ID already in the
-    /// dictionary is `RACS_ID_DUPLICATED` (TS 29.675 §5.2.2.2.2); an unusable
-    /// key or configuration is `OTHER_REASON`.
+    /// Create one entry per valid RACS configuration.
     fn provision_entries(
         &mut self,
         prov_id: &str,
         racs_configs: &Map<String, Value>,
-        _replacing: Option<&str>,
     ) -> (Map<String, Value>, Vec<(String, &'static str)>) {
         let mut ok = Map::new();
         let mut failed = Vec::new();
         for (racs_key, config) in racs_configs {
-            let Ok(man_id @ RacsId::ManufacturerAssigned { .. }) = RacsId::from_digit_str(racs_key)
-            else {
-                failed.push((racs_key.clone(), RACS_OTHER_REASON));
-                continue;
-            };
-            let Some((tacs, mut caps)) = parse_racs_configuration(config) else {
-                failed.push((racs_key.clone(), RACS_OTHER_REASON));
-                continue;
-            };
-            if self.entries.by_racs_id(&man_id).is_some() {
-                failed.push((racs_key.clone(), RACS_ID_DUPLICATED));
-                continue;
+            match self.provision_entry(prov_id, racs_key, config) {
+                Ok(()) => {
+                    ok.insert(racs_key.clone(), config.clone());
+                }
+                Err(code) => failed.push((racs_key.clone(), code)),
             }
-            if self.entries.len() >= self.limits.max_dic_entries {
-                log::warn!(
-                    "Provisioning of {racs_key} refused: the dictionary holds the configured \
-                     maximum of {} entries",
-                    self.limits.max_dic_entries
-                );
-                failed.push((racs_key.clone(), RACS_OTHER_REASON));
-                continue;
-            }
-            let Ok(entry_id) = self.allocate_entry_id() else {
-                failed.push((racs_key.clone(), RACS_OTHER_REASON));
-                continue;
-            };
-            caps.complete();
-            self.entries.insert(DicEntry {
-                id: entry_id,
-                tacs,
-                plmn_id: None,
-                man_id: Some(man_id),
-                caps,
-                provisioning_id: Some(prov_id.to_string()),
-            });
-            ok.insert(racs_key.clone(), config.clone());
         }
         (ok, failed)
+    }
+
+    /// Create the entry of one RACS configuration. A RACS ID already in the
+    /// dictionary is `RACS_ID_DUPLICATED` (TS 29.675 §5.2.2.2.2); no room for
+    /// one more is `RESOURCE_LIMITATION`; an unusable key or configuration is
+    /// `OTHER_REASON`.
+    fn provision_entry(
+        &mut self,
+        prov_id: &str,
+        racs_key: &str,
+        config: &Value,
+    ) -> Result<(), &'static str> {
+        let Ok(man_id @ RacsId::ManufacturerAssigned { .. }) = RacsId::from_digit_str(racs_key)
+        else {
+            return Err(RACS_OTHER_REASON);
+        };
+        let (tacs, mut caps) = parse_racs_configuration(config).ok_or(RACS_OTHER_REASON)?;
+        if self.entries.by_racs_id(&man_id).is_some() {
+            return Err(RACS_ID_DUPLICATED);
+        }
+        if self.entries.len() >= self.limits.max_dic_entries {
+            log::warn!(
+                "Provisioning of {racs_key} refused: the dictionary holds the configured \
+                 maximum of {} entries",
+                self.limits.max_dic_entries
+            );
+            return Err(RACS_RESOURCE_LIMITATION);
+        }
+        let entry_id = self.allocate_entry_id().map_err(|e| match e {
+            AssignError::IdSpaceExhausted => RACS_RESOURCE_LIMITATION,
+            _ => RACS_OTHER_REASON,
+        })?;
+        caps.complete();
+        self.entries.insert(DicEntry {
+            id: entry_id,
+            tacs,
+            plmn_id: None,
+            man_id: Some(man_id),
+            caps,
+            provisioning_id: Some(prov_id.to_string()),
+        });
+        Ok(())
     }
 
     // ------------------------------------------------------------ Persistence
@@ -1223,6 +1465,7 @@ impl Ucmf {
         self.persister = Arc::new(Persister {
             store,
             written: std::sync::Mutex::new(0),
+            failing: AtomicBool::new(false),
         });
         match loaded {
             Ok(Loaded::Absent) => Ok(false),
@@ -1269,10 +1512,18 @@ impl Ucmf {
         self.generation += 1;
         self.dirty = false;
         let doc = self.snapshot();
-        // Outside write-behind mode a failed write is logged by the persister and
-        // the change stays in memory, as before #786; the reservation path below
-        // is the one that must not proceed on failure.
-        let _ = self.persister.write(self.generation, &doc);
+        // A failed write is logged by the persister and the change stays in memory,
+        // for the flusher once there is one; the reservation path below is the one
+        // that must not proceed on failure.
+        if self.persister.write(self.generation, &doc).is_err() {
+            self.write_failed(self.generation);
+        }
+    }
+
+    /// The write of `generation` failed: the next flush repeats it, with what has
+    /// changed since (#3131).
+    pub fn write_failed(&mut self, generation: u64) {
+        self.dirty |= self.persister.is_wanted(generation);
     }
 
     /// In write-behind mode, make sure every counter is below what the written
@@ -1351,6 +1602,7 @@ impl Ucmf {
     fn snapshot_source(&self) -> SnapshotSource {
         SnapshotSource {
             version_id: self.version_id,
+            manufacturer_tacs: self.manufacturer_tacs.clone(),
             // In write-behind mode the reservations, so a restart after a crash
             // continues above every ID handed out (#786).
             counters: if self.write_behind {
@@ -1365,7 +1617,8 @@ impl Ucmf {
     }
 
     /// Install the snapshot `doc`. `true` when restoring changed a record
-    /// relative to `doc` (a capped ownerless expiry, #1937), so the caller must
+    /// relative to `doc` (a capped ownerless expiry, #1937, or a provisioned
+    /// container list put into its dictionary form, #3129), so the caller must
     /// write the state back.
     fn restore(&mut self, doc: &Value) -> bool {
         let mut changed = false;
@@ -1373,6 +1626,13 @@ impl Ucmf {
         if let Some(v) = u64_of("versionId") {
             self.version_id = v as u8;
         }
+        self.manufacturer_tacs = doc
+            .get("manufacturerTacs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect();
         if let Some(v) = u64_of("nextEntryId") {
             self.next_entry_id = u32::try_from(v).unwrap_or(u32::MAX);
         }
@@ -1413,17 +1673,21 @@ impl Ucmf {
                         .collect()
                 })
                 .unwrap_or_default();
+            let mut caps = Capabilities {
+                cap_5gs: b64(e, "cap5gs"),
+                cap_eps: b64(e, "capEps"),
+                paging_5gs: b64(e, "paging5gs"),
+                paging_eps: b64(e, "pagingEps"),
+            };
+            if e.get("provisioningId").is_some_and(Value::is_string) {
+                changed |= caps.wrap_provisioned_lists();
+            }
             self.entries.insert(DicEntry {
                 id: entry_id as u32,
                 tacs,
                 plmn_id: id(e, "plmnId"),
                 man_id: id(e, "manId"),
-                caps: Capabilities {
-                    cap_5gs: b64(e, "cap5gs"),
-                    cap_eps: b64(e, "capEps"),
-                    paging_5gs: b64(e, "paging5gs"),
-                    paging_eps: b64(e, "pagingEps"),
-                },
+                caps,
                 provisioning_id: e
                     .get("provisioningId")
                     .and_then(Value::as_str)
@@ -1540,8 +1804,11 @@ pub fn is_tac(s: &str) -> bool {
 }
 
 /// TS 29.122 `RacsConfiguration`: `imeiTacs` (at least one TAC) and the
-/// capability in `racsParamEps` and/or `racsParam5Gs`. The parameters are
-/// taken as hexadecimal octet strings (see the module gaps note in `main.rs`).
+/// capability in `racsParamEps` and/or `racsParam5Gs`. Each is a
+/// `UE-CapabilityRAT-ContainerList` of TS 36.331 §6.3.6 or TS 38.331 §6.3.3, as a
+/// hexadecimal octet string (see the module gaps note in `main.rs`). It is put
+/// into the form the dictionary holds, the S1AP or NGAP UE Radio Capability
+/// (#3129).
 fn parse_racs_configuration(config: &Value) -> Option<(Vec<String>, Capabilities)> {
     let tacs: Vec<String> = config
         .get("imeiTacs")?
@@ -1552,16 +1819,21 @@ fn parse_racs_configuration(config: &Value) -> Option<(Vec<String>, Capabilities
     if tacs.is_empty() {
         return None;
     }
-    let param = |k: &str| -> Option<Option<Vec<u8>>> {
-        match config.get(k) {
-            None | Some(Value::Null) => Some(None),
-            Some(Value::String(s)) => decode_hex(s).map(Some),
-            Some(_) => None,
-        }
+    type Wrap = fn(&[u8]) -> Result<Vec<u8>, crate::rac::RacError>;
+    let param = |member: &str, wrap: Wrap| -> Option<Option<Vec<u8>>> {
+        let octets = match config.get(member) {
+            None | Some(Value::Null) => return Some(None),
+            Some(Value::String(s)) => decode_hex(s)?,
+            Some(_) => return None,
+        };
+        wrap(&octets)
+            .map_err(|e| log::debug!("provisioned {member} refused: {e}"))
+            .ok()
+            .map(Some)
     };
     let caps = Capabilities {
-        cap_eps: param("racsParamEps")?,
-        cap_5gs: param("racsParam5Gs")?,
+        cap_eps: param("racsParamEps", crate::rac::wrap_list_eps)?,
+        cap_5gs: param("racsParam5Gs", crate::rac::wrap_list_5gs)?,
         paging_5gs: None,
         paging_eps: None,
     };
@@ -1928,11 +2200,12 @@ mod tests {
         );
     }
 
+    /// One RACS ID with an NR container of the octets `nr_hex`.
     fn racs(key: &str, nr_hex: &str) -> Map<String, Value> {
         let mut m = Map::new();
         m.insert(
             key.into(),
-            json!({"imeiTacs": ["35123456"], "racsParam5Gs": nr_hex}),
+            json!({"imeiTacs": ["35123456"], "racsParam5Gs": nr_list(nr_hex)}),
         );
         m
     }
@@ -1951,7 +2224,7 @@ mod tests {
                 .unwrap()
                 .caps
                 .cap_5gs,
-            Some(vec![0x0a, 0x0b])
+            Some(nr_cap("0a0b"))
         );
         // The same RACS ID again → RACS_ID_DUPLICATED, and no resource.
         let (none, failed, _) = u.create_provisioning(&racs(MAN, "0c"), None, now());
@@ -1961,7 +2234,7 @@ mod tests {
         let (_, failed, _) = u.create_provisioning(&racs("10500000000001", "0c"), None, now());
         assert_eq!(failed, [("10500000000001".to_string(), RACS_OTHER_REASON)]);
         // Assign over the provisioned entry adds a PLMN-assigned ID to it.
-        let (eid, plmn, _) = u.assign("35123456", caps(&[0x0a, 0x0b]), now()).unwrap();
+        let (eid, plmn, _) = u.assign("35123456", caps(&nr_cap("0a0b")), now()).unwrap();
         assert_eq!(u.entry(eid).unwrap().man_id, Some(man));
         assert_eq!(u.entry(eid).unwrap().plmn_id, Some(plmn));
         assert!(u.delete_provisioning(&prov.id, now()).is_some());
@@ -1975,30 +2248,34 @@ mod tests {
         let (prov, _, _) = u.create_provisioning(&racs(MAN, "0a"), None, now());
         let pid = prov.unwrap().id;
         let mut patch = Map::new();
-        patch.insert(MAN.into(), json!({"racsParam5Gs": "ff"}));
+        patch.insert(MAN.into(), json!({"racsParam5Gs": nr_list("ff")}));
         let (p, _, _) = u.patch_provisioning(&pid, &patch, now()).unwrap().unwrap();
-        assert_eq!(p.configs[MAN]["racsParam5Gs"], "ff");
+        assert_eq!(p.configs[MAN]["racsParam5Gs"], nr_list("ff"));
         assert_eq!(p.configs[MAN]["imeiTacs"], json!(["35123456"]));
         let man = RacsId::from_digit_str(MAN).unwrap();
         assert_eq!(
             u.resolve(&man, None).unwrap().caps.cap_5gs,
-            Some(vec![0xff])
+            Some(nr_cap("ff"))
         );
-        // Removing the only RACS ID leaves nothing to provision: refused, unchanged.
+        // Removing the only RACS ID leaves an empty resource, which its creator
+        // can fill again (#3130).
         let mut remove = Map::new();
         remove.insert(MAN.into(), Value::Null);
-        assert!(u.patch_provisioning(&pid, &remove, now()).unwrap().is_err());
+        let (p, failed, _) = u.patch_provisioning(&pid, &remove, now()).unwrap().unwrap();
+        assert!(p.configs.is_empty() && failed.is_empty());
+        assert!(u.resolve(&man, None).is_err());
+        assert_eq!(u.entry_count(), 0);
+        assert!(u
+            .patch_provisioning(&pid, &racs(MAN, "0a"), now())
+            .unwrap()
+            .is_ok());
         assert!(u.resolve(&man, None).is_ok());
         assert!(u.patch_provisioning("nope", &remove, now()).is_none());
     }
 
     // ----------------------------------------------------------------- #585
 
-    use crate::rac::tests::{cap_5gs, cap_eps};
-
-    fn hex(b: &[u8]) -> String {
-        b.iter().map(|x| format!("{x:02x}")).collect()
-    }
+    use crate::rac::tests::{cap_5gs, cap_eps, hex, list_of_5gs, list_of_eps, nr_cap, nr_list};
 
     /// TS 23.501 §5.4.4.1a, Mode of operation B: the AMF sends the TS 38.331 format
     /// only, and the UCMF holds the TS 36.331 format and both paging capabilities.
@@ -2050,7 +2327,7 @@ mod tests {
         let mut m = Map::new();
         m.insert(
             MAN.into(),
-            json!({"imeiTacs": ["35123456"], "racsParamEps": hex(&eps)}),
+            json!({"imeiTacs": ["35123456"], "racsParamEps": hex(&list_of_eps(&eps))}),
         );
         let (prov, failed, _) = u.create_provisioning(&m, None, now());
         assert!(prov.is_some() && failed.is_empty());
@@ -2060,10 +2337,7 @@ mod tests {
             e.caps.cap_5gs,
             Some(crate::rac::transcode_eps_to_5gs(&eps).unwrap())
         );
-        assert_eq!(
-            e.caps.paging_eps,
-            Some(crate::rac::derive_paging_eps(&eps).unwrap())
-        );
+        assert!(e.caps.paging_eps.is_some());
     }
 
     /// TS 29.675 §4.2.4 removes the entries; TS 29.673 notifies what it can express of
@@ -2076,7 +2350,7 @@ mod tests {
         let (prov, _, _) = u.create_provisioning(&racs(MAN, "0a0b"), None, now());
         let pid = prov.unwrap().id;
         // An AMF assigns over the provisioned entry: it now also has a PLMN ID.
-        let (_, plmn, _) = u.assign("35123456", caps(&[0x0a, 0x0b]), now()).unwrap();
+        let (_, plmn, _) = u.assign("35123456", caps(&nr_cap("0a0b")), now()).unwrap();
 
         let note = u
             .delete_provisioning(&pid, now())
@@ -2109,7 +2383,7 @@ mod tests {
             .unwrap();
         let (prov, _, _) = u.create_provisioning(&racs(MAN, "0a0b"), None, now());
         let pid = prov.unwrap().id;
-        let (_, plmn, _) = u.assign("35123456", caps(&[0x0a, 0x0b]), now()).unwrap();
+        let (_, plmn, _) = u.assign("35123456", caps(&nr_cap("0a0b")), now()).unwrap();
         let (_, _, notes) = u
             .replace_provisioning(&pid, &racs(MAN, "0c"), None, now())
             .unwrap()
@@ -2189,7 +2463,7 @@ mod tests {
         let other = "000007ed900000000abd";
         let (prov, failed, _) = u.create_provisioning(&racs(other, "0b"), None, now());
         assert!(prov.is_none());
-        assert_eq!(failed, [(other.to_string(), RACS_OTHER_REASON)]);
+        assert_eq!(failed, [(other.to_string(), RACS_RESOURCE_LIMITATION)]);
     }
 
     /// The Dictionary Entry ID counter refuses at u32::MAX instead of
@@ -2206,7 +2480,7 @@ mod tests {
         );
         let (prov, failed, _) = u.create_provisioning(&racs(MAN, "0a"), None, now());
         assert!(prov.is_none());
-        assert_eq!(failed, [(MAN.to_string(), RACS_OTHER_REASON)]);
+        assert_eq!(failed, [(MAN.to_string(), RACS_RESOURCE_LIMITATION)]);
         // An out-of-range stored value is clamped, not truncated to a low ID.
         let mut v = Ucmf::new(1, ModeOfOperation::B);
         v.restore(&json!({"nextEntryId": u64::from(u32::MAX) + 5}));
@@ -2382,8 +2656,141 @@ mod tests {
         // Provisioning counts against the same cap.
         let (prov, failed, _) = u.create_provisioning(&racs(MAN, "0a"), None, now());
         assert!(prov.is_none());
-        assert_eq!(failed, [(MAN.to_string(), RACS_OTHER_REASON)]);
+        assert_eq!(failed, [(MAN.to_string(), RACS_RESOURCE_LIMITATION)]);
         assert_eq!(u.entry_count(), 2);
+    }
+
+    /// #3133: of several RACS IDs, those that do not fit are named, with the reason.
+    #[test]
+    fn provisioning_over_the_limit_names_the_ids_that_did_not_fit() {
+        let mut u = limited(1, 10, 10);
+        let mut both = racs(MAN, "0a");
+        both.extend(racs("000007ed900000000abd", "0b"));
+        let (prov, failed, _) = u.create_provisioning(&both, None, now());
+        assert_eq!(prov.unwrap().configs.len(), 1);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].1, "RESOURCE_LIMITATION");
+        assert_eq!(u.entry_count(), 1);
+    }
+
+    // ---------------------------------------------------------------- #3132
+
+    const TAC_A: &str = "35123456";
+    const TAC_B: &str = "35999999";
+
+    fn tacs(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(|t| t.to_string()).collect()
+    }
+
+    fn subscribed() -> Ucmf {
+        let mut u = Ucmf::new(1, ModeOfOperation::B);
+        u.subscribe(None, "http://amf/n".into(), None, now())
+            .unwrap();
+        u
+    }
+
+    #[test]
+    fn a_switched_ue_type_is_notified_and_gets_no_plmn_assigned_id() {
+        let mut u = subscribed();
+        u.assign(TAC_A, caps(&[1]), now()).unwrap();
+        let (_, kept, _) = u.assign(TAC_B, caps(&[2]), now()).unwrap();
+        let n = u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Tacs, now())
+            .unwrap();
+        assert_eq!(n.uris, ["http://amf/n"]);
+        assert_eq!(n.body["eventType"], "DELETION_OF_PLMN_ASSIGNED_IDS");
+        assert_eq!(
+            n.body["manAssOpRequestlist"],
+            json!({ "typeAllocationCode": [TAC_A] })
+        );
+        assert_eq!(u.entry_count(), 1, "the entry of the other type stays");
+        // Neither an old nor a new capability gets this type an ID.
+        for c in [1, 2, 3] {
+            assert_eq!(
+                u.assign(TAC_A, caps(&[c]), now()),
+                Err(AssignError::ManufacturerAssigned)
+            );
+        }
+        assert_eq!(u.assign(TAC_B, caps(&[2]), now()).unwrap().1, kept);
+        // The same list again says nothing, one more type says only that one.
+        assert!(u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Tacs, now())
+            .is_none());
+        let n = u
+            .set_manufacturer_tacs(tacs(&[TAC_A, TAC_B]), SwitchForm::Tacs, now())
+            .unwrap();
+        assert_eq!(
+            n.body["manAssOpRequestlist"],
+            json!({ "typeAllocationCode": [TAC_B] })
+        );
+        assert_eq!(u.entry_count(), 0);
+        // A type that is no longer in the list gets IDs again.
+        u.set_manufacturer_tacs(tacs(&[TAC_B]), SwitchForm::Tacs, now());
+        assert!(u.assign(TAC_A, caps(&[1]), now()).is_ok());
+    }
+
+    #[test]
+    fn a_switch_can_be_notified_by_the_deleted_ids() {
+        let mut u = subscribed();
+        let (_, id, _) = u.assign(TAC_A, caps(&[1]), now()).unwrap();
+        u.assign(TAC_B, caps(&[2]), now()).unwrap();
+        let n = u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Ids, now())
+            .unwrap();
+        assert_eq!(
+            n.body["manAssOpRequestlist"],
+            json!({ "plmnAssiUeRadioCapId": [id.to_nucmf()] })
+        );
+        assert_eq!(u.entry_count(), 1);
+        // The deleted ID is not given to another UE type (§5.4.4.1a).
+        assert_ne!(u.assign(TAC_B, caps(&[1]), now()).unwrap().1, id);
+        assert!(u.manufacturer_tacs_for("http://amf2/n").is_none());
+    }
+
+    /// An ID that UEs of two types have goes with the second type when types are
+    /// notified, and at once when IDs are.
+    #[test]
+    fn an_id_of_two_ue_types_is_deleted_when_the_amf_learns_of_it() {
+        for (form, left) in [(SwitchForm::Tacs, 1), (SwitchForm::Ids, 0)] {
+            let mut u = subscribed();
+            u.entries.insert(DicEntry {
+                id: 1,
+                tacs: vec![TAC_A.into(), TAC_B.into()],
+                plmn_id: Some(RacsId::plmn_assigned(1, 0).unwrap()),
+                man_id: None,
+                caps: caps(&[1]),
+                provisioning_id: None,
+            });
+            u.set_manufacturer_tacs(tacs(&[TAC_A]), form, now());
+            assert_eq!(u.entry_count(), left, "{form:?}");
+            u.set_manufacturer_tacs(tacs(&[TAC_A, TAC_B]), form, now());
+            assert_eq!(u.entry_count(), 0, "{form:?}");
+        }
+    }
+
+    #[test]
+    fn a_restart_does_not_notify_the_same_switch_again() {
+        let dir = std::env::temp_dir().join(format!("ucmf-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ucmf.json");
+        let mut u = Ucmf::new(1, ModeOfOperation::B);
+        u.attach_store(Some(path.clone())).unwrap();
+        u.subscribe(None, "http://amf/n".into(), None, now())
+            .unwrap();
+        assert!(u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Tacs, now())
+            .is_some());
+        let mut u = Ucmf::new(1, ModeOfOperation::B);
+        assert_eq!(u.attach_store(Some(path)), Ok(true));
+        assert!(u
+            .set_manufacturer_tacs(tacs(&[TAC_A]), SwitchForm::Tacs, now())
+            .is_none());
+        assert_eq!(
+            u.assign(TAC_A, caps(&[1]), now()),
+            Err(AssignError::ManufacturerAssigned)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2550,7 +2957,7 @@ mod tests {
             let mut configs = Map::new();
             configs.insert(
                 "01ABCDEF".into(),
-                json!({ "imeiTacs": ["35123456"], "racsParam5Gs": "0102" }),
+                json!({ "imeiTacs": ["35123456"], "racsParam5Gs": nr_list("0102") }),
             );
             let (prov, failed, _) = u.create_provisioning(&configs, None, now());
             assert!(prov.is_none());
@@ -2615,12 +3022,12 @@ mod tests {
                         Op::Assign(t, c) => { let _ = u.assign(&tac(t), caps(&[c]), now()); }
                         Op::Provision(m, c) => {
                             let mut cfg = Map::new();
-                            cfg.insert(man(m), json!({"imeiTacs": [tac(m)], "racsParam5Gs": format!("0{c}")}));
+                            cfg.insert(man(m), json!({"imeiTacs": [tac(m)], "racsParam5Gs": nr_list(&format!("0{c}"))}));
                             u.create_provisioning(&cfg, None, now());
                         }
                         Op::Replace(m, c) => {
                             let mut cfg = Map::new();
-                            cfg.insert(man(m), json!({"imeiTacs": [tac(c % 3)], "racsParam5Gs": format!("1{c}")}));
+                            cfg.insert(man(m), json!({"imeiTacs": [tac(c % 3)], "racsParam5Gs": nr_list(&format!("1{c}"))}));
                             u.replace_provisioning("1", &cfg, None, now());
                         }
                         Op::Delete => { u.delete_provisioning("1", now()); }
@@ -2637,5 +3044,224 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------- #3129 and #3130
+
+    /// #3129: an AF provisions the container list of a UE type (TS 29.122
+    /// §5.16.2.1.4). The dictionary holds the RAN's form of it, both formats and
+    /// the paging parts, and the Assign of a UE with that capability finds the
+    /// entry in either format.
+    #[test]
+    fn a_provisioned_container_list_resolves_as_the_rans_capability_3129() {
+        let nr = cap_5gs();
+        let eps = crate::rac::transcode_5gs_to_eps(&nr).unwrap();
+        // The UE's own message, with another transaction and paging information.
+        let ue_eps = cap_eps(true);
+        for (member, list, ue) in [
+            ("racsParam5Gs", list_of_5gs(&nr), caps(&nr)),
+            (
+                "racsParamEps",
+                list_of_eps(&eps),
+                Capabilities {
+                    cap_eps: Some(eps.clone()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "racsParamEps",
+                list_of_eps(&ue_eps),
+                Capabilities {
+                    cap_eps: Some(ue_eps),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut u = Ucmf::new(1, ModeOfOperation::B);
+            let mut m = Map::new();
+            m.insert(
+                MAN.into(),
+                json!({"imeiTacs": ["35123456"], member: hex(&list)}),
+            );
+            let (prov, failed, _) = u.create_provisioning(&m, None, now());
+            assert!(failed.is_empty(), "{member}");
+            assert_eq!(prov.unwrap().configs, m, "the AF reads what it sent");
+            let man = RacsId::from_digit_str(MAN).unwrap();
+            let e = u.resolve(&man, None).unwrap().clone();
+            assert!(crate::rac::is_5gs(e.caps.cap_5gs.as_deref().unwrap()));
+            assert!(crate::rac::is_eps(e.caps.cap_eps.as_deref().unwrap()));
+            assert!(e.caps.paging_5gs.is_some() && e.caps.paging_eps.is_some());
+            let (entry, _, note) = u.assign("35123456", ue, now()).unwrap();
+            assert_eq!((entry, note), (e.id, None), "{member}: the same entry");
+            // Another capability of that TAC is another entry.
+            let (other, _, _) = u.assign("35123456", caps(&nr_cap("01")), now()).unwrap();
+            assert_ne!(other, e.id);
+        }
+    }
+
+    /// #3129: a state file from before holds the bare list of a provisioned
+    /// entry. It is put into the dictionary form once, at the restore; an
+    /// assigned entry and one that is right already are left alone.
+    #[test]
+    fn a_restored_bare_list_is_wrapped_3129() {
+        let mut u = Ucmf::new(1, ModeOfOperation::B);
+        let nr = cap_5gs();
+        let mut m = Map::new();
+        m.insert(
+            MAN.into(),
+            json!({"imeiTacs": ["35123456"], "racsParam5Gs": hex(&list_of_5gs(&nr))}),
+        );
+        u.create_provisioning(&m, None, now());
+        u.assign("35123457", caps(&[7, 7]), now()).unwrap();
+        let right = u.snapshot();
+        let mut old = right.clone();
+        for e in old["entries"].as_array_mut().unwrap() {
+            if e["provisioningId"].is_string() {
+                e["cap5gs"] = json!(B64.encode(list_of_5gs(&nr)));
+                for k in ["capEps", "paging5gs", "pagingEps"] {
+                    e[k] = Value::Null;
+                }
+            }
+        }
+        assert_ne!(old["entries"], right["entries"]);
+        let mut restored = Ucmf::new(1, ModeOfOperation::B);
+        assert!(restored.restore(&old), "written back");
+        assert_eq!(restored.snapshot()["entries"], right["entries"]);
+        let mut again = Ucmf::new(1, ModeOfOperation::B);
+        assert!(!again.restore(&right), "nothing to change");
+        assert_eq!(again.snapshot()["entries"], right["entries"]);
+    }
+
+    const MAN2: &str = "000007ed900000000abd";
+    const MAN3: &str = "000007ed900000000abe";
+
+    /// MAN, MAN2 and MAN3 provisioned with TAC 35123456 and the containers 01,
+    /// 02 and 03, each with a PLMN-assigned ID, and one subscriber.
+    fn three() -> (Ucmf, String, Vec<(u32, RacsId)>) {
+        let mut u = Ucmf::new(1, ModeOfOperation::B);
+        u.subscribe(None, "http://amf/n".into(), None, now())
+            .unwrap();
+        let mut m = racs(MAN, "01");
+        m.extend(racs(MAN2, "02"));
+        m.extend(racs(MAN3, "03"));
+        let id = u.create_provisioning(&m, None, now()).0.unwrap().id;
+        let ids = ["01", "02", "03"]
+            .map(|c| {
+                let (e, p, note) = u.assign("35123456", caps(&nr_cap(c)), now()).unwrap();
+                assert!(note.is_none(), "{c}: the provisioned entry");
+                (e, p)
+            })
+            .to_vec();
+        (u, id, ids)
+    }
+
+    fn holds(u: &Ucmf, (entry, plmn): (u32, RacsId)) -> bool {
+        u.entry(entry).and_then(|e| e.plmn_id) == Some(plmn)
+    }
+
+    fn deleted(note: &Notification) -> Value {
+        assert_eq!(note.body["eventType"], "DELETION_OF_PLMN_ASSIGNED_IDS");
+        note.body["manAssOpRequestlist"]["plmnAssiUeRadioCapId"].clone()
+    }
+
+    /// #3130: a PATCH changes the RACS IDs it names: one removed, one replaced
+    /// and one added leave the third with its entry and its PLMN-assigned ID,
+    /// and the subscribers hear of the two that are gone.
+    #[test]
+    fn a_patch_changes_only_the_racs_ids_it_names_3130() {
+        let (mut u, id, ids) = three();
+        let added = "000007ed900000000abf";
+        let mut patch = racs(added, "05");
+        patch.insert(MAN.into(), Value::Null);
+        patch.insert(MAN2.into(), json!({"racsParam5Gs": nr_list("04")}));
+        let (p, failed, notes) = u.patch_provisioning(&id, &patch, now()).unwrap().unwrap();
+        assert!(failed.is_empty());
+        let keys: std::collections::BTreeSet<&str> = p.configs.keys().map(String::as_str).collect();
+        assert_eq!(keys.into_iter().collect::<Vec<_>>(), [MAN2, MAN3, added]);
+        assert_eq!(u.provisioning(&id), Some(&p));
+        assert!(holds(&u, ids[2]));
+        assert!(u.entry(ids[0].0).is_none() && u.entry(ids[1].0).is_none());
+        assert_eq!(notes.len(), 2);
+        assert_eq!(
+            deleted(&notes[0]),
+            json!([ids[0].1.to_nucmf(), ids[1].1.to_nucmf()])
+        );
+        assert_eq!(notes[1].body["eventType"], "CREATION_OF_DICTIONARY_ENTRY");
+        u.entries.assert_consistent();
+
+        // Only a removal, and one of an ID that is not there: no new entry.
+        let mut patch = Map::new();
+        patch.insert(MAN2.into(), Value::Null);
+        patch.insert(MAN.into(), Value::Null);
+        let (_, _, notes) = u.patch_provisioning(&id, &patch, now()).unwrap().unwrap();
+        assert!(notes.is_empty(), "MAN2 had no PLMN-assigned ID any more");
+        assert!(holds(&u, ids[2]));
+    }
+
+    /// #3130: a RACS ID that fails keeps its old entry, whether another one
+    /// succeeds or not, and so do all when none succeeds.
+    #[test]
+    fn a_racs_id_that_fails_keeps_its_entry_3130() {
+        let (mut u, id, ids) = three();
+        let mut patch = Map::new();
+        patch.insert(MAN.into(), json!({"racsParam5Gs": "0c"}));
+        patch.insert(MAN2.into(), json!({"imeiTacs": ["35123456", "35123457"]}));
+        let (p, failed, notes) = u.patch_provisioning(&id, &patch, now()).unwrap().unwrap();
+        assert_eq!(failed, [(MAN.to_string(), RACS_OTHER_REASON)]);
+        assert_eq!(p.configs[MAN], racs(MAN, "01")[MAN]);
+        assert!(holds(&u, ids[0]) && holds(&u, ids[2]));
+        assert_eq!(deleted(&notes[0]), json!([ids[1].1.to_nucmf()]));
+
+        let before = u.snapshot();
+        for bad in [json!({"racsParam5Gs": "0c"}), json!("text"), json!([])] {
+            let mut patch = Map::new();
+            patch.insert(MAN.into(), bad);
+            patch.insert(MAN3.into(), Value::Null);
+            let failed = u
+                .patch_provisioning(&id, &patch, now())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(failed, [(MAN.to_string(), RACS_OTHER_REASON)]);
+        }
+        let mut put = Map::new();
+        put.insert(MAN.into(), json!({"imeiTacs": [], "racsParam5Gs": "0c"}));
+        assert!(u
+            .replace_provisioning(&id, &put, None, now())
+            .unwrap()
+            .is_err());
+        assert_eq!(u.snapshot(), before, "nothing changed");
+        u.entries.assert_consistent();
+    }
+
+    /// #3130: a PUT keeps the entry of a RACS ID whose configuration is the
+    /// same, removes the ones it does not name, and can use their room.
+    #[test]
+    fn a_put_keeps_the_entries_that_stay_the_same_3130() {
+        let (mut u, id, ids) = three();
+        u.set_limits(Limits {
+            max_dic_entries: 3,
+            ..Limits::default()
+        });
+        let added = "000007ed900000000abf";
+        let mut put = racs(MAN, "01");
+        put.extend(racs(MAN3, "03"));
+        put.extend(racs(added, "05"));
+        let (p, failed, notes) = u
+            .replace_provisioning(&id, &put, None, now())
+            .unwrap()
+            .unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(p.configs, put);
+        assert!(holds(&u, ids[0]) && holds(&u, ids[2]));
+        assert!(u.entry(ids[1].0).is_none());
+        assert_eq!(deleted(&notes[0]), json!([ids[1].1.to_nucmf()]));
+        assert_eq!(notes.len(), 2);
+        // The same set again: nothing to tell.
+        let (_, _, notes) = u
+            .replace_provisioning(&id, &put, None, now())
+            .unwrap()
+            .unwrap();
+        assert!(notes.is_empty());
+        assert!(holds(&u, ids[0]) && holds(&u, ids[2]));
     }
 }
