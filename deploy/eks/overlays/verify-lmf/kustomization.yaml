@@ -1,0 +1,18 @@
+# verify-lmf: what the LMF answers to an AMF and to another LMF. Not a demo, so no mode and
+# no toggles:
+#
+#   k8s/demo-check.sh verify-lmf                       every case
+#   VERIFY_CASE=cell k8s/demo-check.sh verify-lmf      one of them (scenario.sh)
+#
+#   lmf.yaml           lmfd of the stock image, with one configured cell
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# No Service, no published port, no privilege, no host path and no node change, so EKS,
+# kind and OpenShift run the same render. The AMF reaches the LMF at its pod address.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - lmf.yaml

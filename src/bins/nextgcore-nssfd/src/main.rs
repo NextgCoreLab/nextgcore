@@ -25,6 +25,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+mod availability;
+#[cfg(test)]
+mod availability_tests;
 mod context;
 mod event;
 mod metrics;
@@ -1059,6 +1062,26 @@ async fn handle_ns_selection(request: &SbiRequest) -> SbiResponse {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| context::tai_from_json(&v));
 
+    // #2993: the PLMN of the SUPI, sent for a roaming UE. One that cannot be read is
+    // refused: the slices that are closed for that PLMN could not be found.
+    let home_plmn_id = match get_param("home-plmn-id") {
+        None => None,
+        Some(raw) => match serde_json::from_str(&raw)
+            .ok()
+            .and_then(|v| plmn_id_from_json(&v))
+        {
+            Some(plmn) => Some(plmn),
+            None => {
+                return problem_details(
+                    400,
+                    "Bad Request",
+                    "home-plmn-id is not a valid PlmnId",
+                    Some("INVALID_QUERY_PARAM"),
+                )
+            }
+        },
+    };
+
     // Exactly one slice-info-request-for-* parameter drives the scenario
     let sir = get_param("slice-info-request-for-registration");
     let sip = get_param("slice-info-request-for-pdu-session");
@@ -1080,6 +1103,7 @@ async fn handle_ns_selection(request: &SbiRequest) -> SbiResponse {
             &nf_id,
             &info_json,
             tai.as_ref(),
+            home_plmn_id.as_ref(),
             NsSelectionScenario::Registration,
         );
     }
@@ -1099,7 +1123,7 @@ async fn handle_ns_selection(request: &SbiRequest) -> SbiResponse {
                 )
             }
         };
-        return handle_ns_selection_ue_cu(&nf_id, &info_json, tai.as_ref());
+        return handle_ns_selection_ue_cu(&nf_id, &info_json, tai.as_ref(), home_plmn_id.as_ref());
     }
 
     if let Some(raw) = sip {
@@ -1120,7 +1144,7 @@ async fn handle_ns_selection(request: &SbiRequest) -> SbiResponse {
             &info_json,
             tai.as_ref(),
             get_param("supi"),
-            get_param("home-plmn-id"),
+            home_plmn_id,
         )
         .await;
     }
@@ -1144,6 +1168,31 @@ async fn handle_ns_selection(request: &SbiRequest) -> SbiResponse {
          slice-info-request-for-other-purpose is required",
         Some("MANDATORY_QUERY_PARAM_MISSING"),
     )
+}
+
+/// A TS 29.571 `PlmnId`: a 3-digit `mcc` and a 2 or 3-digit `mnc`.
+fn plmn_id_from_json(v: &serde_json::Value) -> Option<context::PlmnId> {
+    let digits = |key: &str, lengths: &[usize]| {
+        let s = v.get(key)?.as_str()?;
+        (lengths.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())).then_some(s)
+    };
+    Some(context::PlmnId::new(
+        digits("mcc", &[3])?,
+        digits("mnc", &[2, 3])?,
+    ))
+}
+
+/// The S-NSSAIs that the operator closed for the home PLMN of the UE (TS 23.501 §5.15.8,
+/// #2993). Without a `home-plmn-id` the UE is at home, in the PLMN of its tracking area.
+fn restricted_for_ue(
+    context: &NssfContext,
+    home_plmn_id: Option<&context::PlmnId>,
+    tai: Option<&context::Tai>,
+) -> Vec<context::SNssai> {
+    home_plmn_id
+        .or(tai.map(|t| &t.plmn_id))
+        .map(|home| context.restricted_snssais_for_home(home))
+        .unwrap_or_default()
 }
 
 /// Whether a `supi` query parameter is a syntactically valid SUPI.
@@ -1245,6 +1294,17 @@ fn parse_registration_slice_info(v: &serde_json::Value) -> nnssf_handler::Regist
                     .get("defaultIndication")
                     .and_then(|d| d.as_bool())
                     .unwrap_or(false);
+                // #2989: TS 23.501 §5.15.12, the groups this S-NSSAI belongs to.
+                let groups: Vec<String> = s
+                    .get("subscribedNsSrgList")
+                    .and_then(|l| l.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|g| g.as_str().map(String::from))
+                    .collect();
+                if !groups.is_empty() {
+                    info.nssrg.push((snssai.clone(), groups));
+                }
                 info.subscribed.push((snssai, default_ind));
             }
         }
@@ -1252,6 +1312,9 @@ fn parse_registration_slice_info(v: &serde_json::Value) -> nnssf_handler::Regist
     if let Some(req) = v.get("requestedNssai").and_then(|x| x.as_array()) {
         info.requested = req.iter().filter_map(context::snssai_from_json).collect();
     }
+    let flag = |key: &str| v.get(key).and_then(|x| x.as_bool()).unwrap_or(false);
+    info.ue_supports_nssrg = flag("ueSupNssrgInd");
+    info.suppress_nssrg = flag("suppressNssrgInd");
     info.default_configured_ind = v
         .get("defaultConfiguredSnssaiInd")
         .and_then(|x| x.as_bool())
@@ -1325,6 +1388,7 @@ mod refusal {
     pub const SUPI_INCORRECT: &str = "supi_incorrect";
     pub const NO_PERMITTED_SNSSAI: &str = "no_permitted_snssai";
     pub const SUBSCRIPTION_UNCONFIRMED: &str = "subscription_unconfirmed";
+    pub const RESTRICTED_FOR_HOME_PLMN: &str = "restricted_for_home_plmn";
     pub const UNAVAILABLE_IN_TA: &str = "unavailable_in_ta";
     pub const NO_NSI_FOR_SNSSAI: &str = "no_nsi_for_snssai";
     pub const NO_SNSSAI_MAPPING: &str = "no_snssai_mapping";
@@ -1359,10 +1423,11 @@ fn handle_ns_selection_registration(
     nf_id: &str,
     info_json: &serde_json::Value,
     tai: Option<&context::Tai>,
+    home_plmn_id: Option<&context::PlmnId>,
     scenario: NsSelectionScenario,
 ) -> SbiResponse {
     let info = parse_registration_slice_info(info_json);
-    select_for_registration(nf_id, info_json, &info, tai, scenario)
+    select_for_registration(nf_id, info_json, &info, tai, home_plmn_id, scenario)
 }
 
 /// [`handle_ns_selection_registration`] over an already-parsed `info`, so the
@@ -1372,6 +1437,7 @@ fn select_for_registration(
     info_json: &serde_json::Value,
     info: &nnssf_handler::RegistrationSliceInfo,
     tai: Option<&context::Tai>,
+    home_plmn_id: Option<&context::PlmnId>,
     scenario: NsSelectionScenario,
 ) -> SbiResponse {
     // The Allowed NSSAI is the set of requested S-NSSAIs permitted by the
@@ -1513,6 +1579,7 @@ fn select_for_registration(
             supported_for_tai,
             per_nf_support: context.per_nf_supported_snssais(),
             plmn_snssai_restriction,
+            restricted_for_home: restricted_for_ue(&context, home_plmn_id, tai),
             nsi_info: context
                 .nsi_get_all()
                 .iter()
@@ -1757,6 +1824,7 @@ fn handle_ns_selection_ue_cu(
     nf_id: &str,
     info_json: &serde_json::Value,
     tai: Option<&context::Tai>,
+    home_plmn_id: Option<&context::PlmnId>,
 ) -> SbiResponse {
     // The same definition the registration algorithm's step-2b gate uses: a
     // valid S-NSSAI in it. A present IE without one is refused 400 by that
@@ -1771,6 +1839,7 @@ fn handle_ns_selection_ue_cu(
         info_json,
         &info,
         tai,
+        home_plmn_id,
         NsSelectionScenario::UeConfigurationUpdate,
     );
 
@@ -2112,7 +2181,7 @@ async fn handle_ns_selection_pdu_session(
     si_json: &serde_json::Value,
     tai: Option<&context::Tai>,
     supi: Option<String>,
-    home_plmn_id: Option<String>,
+    home_plmn_id: Option<context::PlmnId>,
 ) -> SbiResponse {
     // sNssai and roamingIndication are mandatory in SliceInfoForPDUSession
     let snssai = match si_json.get("sNssai").and_then(context::snssai_from_json) {
@@ -2179,17 +2248,8 @@ async fn handle_ns_selection_pdu_session(
         ..Default::default()
     };
 
-    if let Some(hp) = home_plmn_id
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .or_else(|| si_json.get("homePlmnId").cloned())
-    {
-        if let (Some(mcc), Some(mnc)) = (
-            hp.get("mcc").and_then(|v| v.as_str()),
-            hp.get("mnc").and_then(|v| v.as_str()),
-        ) {
-            param.home_plmn_id = Some(context::PlmnId::new(mcc, mnc));
-        }
-    }
+    param.home_plmn_id =
+        home_plmn_id.or_else(|| si_json.get("homePlmnId").and_then(plmn_id_from_json));
     if let Some(hs) = si_json
         .get("homeSnssai")
         .and_then(context::snssai_from_json)
@@ -2211,7 +2271,7 @@ async fn handle_ns_selection_pdu_session(
     //
     // Snapshot the availability data into OWNED values and drop the read-lock
     // BEFORE the async subscription read (DANGER-ZONES B1).
-    let supported_for_tai: Option<Vec<context::SNssai>> = {
+    let (supported_for_tai, restricted): (Option<Vec<context::SNssai>>, Vec<context::SNssai>) = {
         let ctx = nssf_self();
         let context = match ctx.read() {
             Ok(c) => c,
@@ -2225,12 +2285,14 @@ async fn handle_ns_selection_pdu_session(
         // case out would skip the check for precisely the unknown TAI, which is
         // the same "no answer means yes" shape this path exists to remove; the
         // registration path reads the same input the same way.
-        match tai {
+        let supported = match tai {
             Some(t) if context.has_availability_data() => {
                 Some(context.get_supported_snssai_for_tai(t))
             }
             _ => None,
-        }
+        };
+        let restricted = restricted_for_ue(&context, param.home_plmn_id.as_ref(), tai);
+        (supported, restricted)
     }; // <- context read-lock released here, before any await
 
     // Subscription confirmation (extension): when the consumer passes a `supi`,
@@ -2248,6 +2310,14 @@ async fn handle_ns_selection_pdu_session(
                 "The requested S-NSSAI is not among the subscriber's Subscribed S-NSSAIs",
             );
         }
+    }
+
+    // #2993: closed for the home PLMN of the UE.
+    if restricted.contains(&snssai) {
+        return snssai_not_supported(
+            refusal::RESTRICTED_FOR_HOME_PLMN,
+            "The requested S-NSSAI is not available to UEs of this home PLMN",
+        );
     }
 
     // NSSAI availability in the UE's TA (TS 29.531 §6.1.3.2.3.1 `tai`).
@@ -2356,45 +2426,75 @@ async fn handle_ns_selection_pdu_session(
 // NSSAI Availability (TS 29.531 §5.3: Nnssf_NSSAIAvailability v1)
 // ---------------------------------------------------------------------------
 
-/// Validate a NssaiAvailabilityInfo doc; returns affected TAIs on success.
-fn validate_availability_doc(doc: &serde_json::Value) -> Result<Vec<context::Tai>, String> {
+/// Why a request body is refused with 400: the detail and the cause.
+#[derive(Debug)]
+struct BadIe {
+    detail: String,
+    cause: &'static str,
+}
+
+impl BadIe {
+    fn missing(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            cause: "MANDATORY_IE_MISSING",
+        }
+    }
+
+    /// An optional IE that is there and wrong (TS 29.500 §5.2.7.2).
+    fn optional(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            cause: "OPTIONAL_IE_INCORRECT",
+        }
+    }
+
+    fn into_response(self) -> SbiResponse {
+        problem_details(400, "Bad Request", &self.detail, Some(self.cause))
+    }
+}
+
+/// Validate a NssaiAvailabilityInfo doc.
+fn validate_availability_doc(doc: &serde_json::Value) -> Result<(), BadIe> {
     let entries = doc
         .get("supportedNssaiAvailabilityData")
         .and_then(|v| v.as_array())
-        .ok_or("Missing mandatory attribute supportedNssaiAvailabilityData")?;
+        .ok_or_else(|| {
+            BadIe::missing("Missing mandatory attribute supportedNssaiAvailabilityData")
+        })?;
     if entries.is_empty() {
-        return Err("supportedNssaiAvailabilityData must contain at least one entry".to_string());
+        return Err(BadIe::missing(
+            "supportedNssaiAvailabilityData must contain at least one entry",
+        ));
     }
-    let mut tais = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
-        let tai = entry
-            .get("tai")
-            .and_then(context::tai_from_json)
-            .ok_or_else(|| {
-                format!("supportedNssaiAvailabilityData[{i}]: missing/invalid mandatory tai")
-            })?;
+        let at = format!("supportedNssaiAvailabilityData[{i}]");
+        if entry.get("tai").and_then(context::tai_from_json).is_none() {
+            return Err(BadIe::missing(format!(
+                "{at}: missing/invalid mandatory tai"
+            )));
+        }
         let snssai_list = entry
             .get("supportedSnssaiList")
             .and_then(|v| v.as_array())
             .filter(|a| !a.is_empty())
             .ok_or_else(|| {
-                format!(
-                    "supportedNssaiAvailabilityData[{i}]: missing mandatory supportedSnssaiList"
-                )
+                BadIe::missing(format!("{at}: missing mandatory supportedSnssaiList"))
             })?;
         for (j, s) in snssai_list.iter().enumerate() {
-            context::snssai_from_json(s).ok_or_else(|| {
-                format!(
-                    "supportedNssaiAvailabilityData[{i}].supportedSnssaiList[{j}]: invalid S-NSSAI"
-                )
-            })?;
+            if context::snssai_from_json(s).is_none() {
+                return Err(BadIe::missing(format!(
+                    "{at}.supportedSnssaiList[{j}]: invalid S-NSSAI"
+                )));
+            }
         }
-        tais.push(tai);
-        if let Some(extra) = entry.get("taiList").and_then(|v| v.as_array()) {
-            tais.extend(extra.iter().filter_map(context::tai_from_json));
+        // #2988: an area that cannot be read is refused. It used to be stored and
+        // echoed, so the AMF was told that it counts.
+        if let Some(why) = availability::area_errors(entry).into_iter().next() {
+            return Err(BadIe::optional(format!("{at}: {why}")));
         }
     }
-    Ok(tais)
+    Ok(())
 }
 
 /// Outcome of the NSSAIAvailability authorization / PLMN-support cross-check
@@ -2455,8 +2555,8 @@ fn authorize_availability_doc(
         // No restriction configured -> allow all (default-allow, see above).
         return Ok(());
     };
-    for (_tais, snssais) in context::availability_entries(doc) {
-        for s in &snssais {
+    for entry in availability::entries(doc) {
+        for s in &entry.snssais {
             if !allowed.contains(s) {
                 let sd =
                     s.sd.map(|v| format!("{v:06x}"))
@@ -2477,10 +2577,8 @@ fn authorize_availability_doc(
 fn check_availability_authorization(
     nf_id: &str,
     doc: &serde_json::Value,
-    affected_tais: &[context::Tai],
     request: &SbiRequest,
 ) -> Option<SbiResponse> {
-    let _ = affected_tais;
     let restriction = with_nssf_context(|context| {
         if context.has_plmn_snssai_restriction() {
             Some(context.plmn_supported_snssais())
@@ -2585,92 +2683,87 @@ fn set_strict_availability_authz(strict: bool) {
     STRICT_AVAILABILITY_AUTHZ.store(strict, Ordering::SeqCst);
 }
 
-/// Build the AuthorizedNssaiAvailabilityInfo response for a stored doc
-/// (TS 29.531 §5.3.2.2 / §6.2.6.2.4).
+/// Whether an AMF that sent `v` has the ONSSAI feature, bit 1 of `supportedFeatures`
+/// (TS 29.531 §6.2.8). One that uses its attributes has it, whatever it announces.
+fn consumer_has_onssai(v: &serde_json::Value) -> bool {
+    let announced = v
+        .get("supportedFeatures")
+        .and_then(|x| x.as_str())
+        .and_then(|s| s.chars().last())
+        .and_then(|c| c.to_digit(16))
+        .is_some_and(|bits| bits & 1 != 0);
+    announced || v.get("taiRangeList").is_some()
+}
+
+/// The answer to an availability update (TS 29.531 §5.3.2.2.2): what the NSSF authorizes
+/// of the AMF's own document, with the S-NSSAIs that are restricted per home PLMN.
 ///
-/// nssfd-02: For each TA entry, include `restrictedSnssaiList` when the
-/// NSSF configuration restricts S-NSSAIs per home PLMN (§6.2.6.2.4
-/// RestrictedSnssai). Default empty map → field absent (matched-sim
-/// back-compat: the matched-sim AMF does not expect this field).
-///
-/// nssfd-03: Return `204 No Content` when no S-NSSAIs remain
-/// authorized/supported across all TAs ("No supported slices after
-/// Successful update", TS 29.531 §6.2.3.2.3.1 Table 6.2.3.2.3.1-2).
-/// Notifications are NOT affected (storage is already committed by callers
-/// before this function is invoked).
+/// `204 No Content` when nothing is left (Table 6.2.3.2.3.1-2, "No supported slices after
+/// Successful update"). The caller has stored the document by then.
 fn authorized_availability_response(doc: &serde_json::Value) -> SbiResponse {
-    let entries = doc
-        .get("supportedNssaiAvailabilityData")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    let mut authorized_entries: Vec<serde_json::Value> = Vec::new();
-    for entry in &entries {
-        let tai = entry.get("tai").and_then(context::tai_from_json);
-
-        // nssfd-02: lookup per-home-PLMN restrictions from NSSF config for
-        // this TAI (TS 29.531 §6.2.6.2.4 RestrictedSnssai per home PLMN).
-        let restrictions: Vec<(context::PlmnId, Vec<context::SNssai>)> = tai
-            .as_ref()
-            .and_then(|t| with_nssf_context(|c| c.restricted_snssais_for_tai(t)))
-            .unwrap_or_default();
-
-        let mut out = serde_json::json!({});
-        if let Some(tai_val) = entry.get("tai") {
-            out["tai"] = tai_val.clone();
-        }
-        if let Some(snssai_list) = entry.get("supportedSnssaiList") {
-            out["supportedSnssaiList"] = snssai_list.clone();
-        }
-        // #94 criterion 7: carry the locality/scoping members through. These were
-        // dropped, so an availability entry scoped by a TAI RANGE (or carrying NSAG
-        // information) came back scoped by nothing — the consumer could not tell
-        // which TAIs the authorization actually covered.
-        for member in ["taiList", "taiRangeList", "nsagInfos"] {
-            if let Some(v) = entry.get(member) {
-                out[member] = v.clone();
-            }
-        }
-        if !restrictions.is_empty() {
-            out["restrictedSnssaiList"] = serde_json::json!(restrictions
-                .iter()
-                .map(|(plmn, snssais)| {
-                    serde_json::json!({
-                        "homePlmnId": { "mcc": plmn.mcc, "mnc": plmn.mnc },
-                        // #94: `sNssaiList`, not `sNssais`. TS 29.531
-                        // RestrictedSnssai has `required: [homePlmnId, sNssaiList]`,
-                        // so the old key made the object fail schema validation at
-                        // any strict consumer -- latent only because nothing could
-                        // configure a restriction in production until now.
-                        "sNssaiList": snssais.iter().map(context::snssai_to_json).collect::<Vec<_>>()
-                    })
-                })
-                .collect::<Vec<_>>());
-        }
-        authorized_entries.push(out);
-    }
-
-    // nssfd-03: 204 No Content when no S-NSSAIs remain authorized/supported
-    // across all TAs (TS 29.531 §6.2.3.2.3.1 Table 6.2.3.2.3.1-2 "No
-    // supported slices after Successful update").
-    let any_supported = authorized_entries.iter().any(|e| {
-        e.get("supportedSnssaiList")
+    let entries = availability::entries(doc);
+    let onssai = consumer_has_onssai(doc)
+        || doc
+            .get("supportedNssaiAvailabilityData")
             .and_then(|v| v.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false)
-    });
-    if !any_supported {
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|e| e.get("taiList").is_some() || e.get("taiRangeList").is_some())
+            });
+    let data = authorized_data(
+        &entries.iter().collect::<Vec<_>>(),
+        &availability::Area::default(),
+        onssai,
+    );
+    if data.is_empty() {
         return SbiResponse::with_status(204);
     }
-
     let response = serde_json::json!({
-        "authorizedNssaiAvailabilityData": authorized_entries,
+        "authorizedNssaiAvailabilityData": data,
         "supportedFeatures": "1"
     });
     SbiResponse::with_status(200)
         .with_json_body(&response)
         .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// The one place where `authorizedNssaiAvailabilityData` is made (#2991): the update
+/// answer, the subscription answer and the notification.
+fn authorized_data(
+    entries: &[&availability::Entry],
+    scope: &availability::Area,
+    onssai: bool,
+) -> Vec<serde_json::Value> {
+    let configured = with_nssf_context(|c| {
+        (
+            c.has_plmn_snssai_restriction()
+                .then(|| c.plmn_supported_snssais()),
+            c.plmn_snssai_restrictions(),
+        )
+    });
+    let Some((plmn_snssais, restrictions)) = configured else {
+        log::error!("NSSF context lock poisoned; no availability data is authorized");
+        return Vec::new();
+    };
+    availability::authorized_data(
+        entries,
+        &availability::Authorization {
+            scope,
+            onssai,
+            plmn_snssais,
+            restrictions,
+        },
+    )
+}
+
+/// Stores the document of `nf_id` and notifies the subscribers of the areas in which it
+/// differs from the one before.
+fn store_availability(nf_id: &str, doc: &serde_json::Value) {
+    let info = context::availability_info_from_doc(nf_id, doc.clone());
+    let new = info.entries.clone();
+    let old = with_nssf_context(|context| context.set_nssai_availability(nf_id, info)).flatten();
+    let old = old.map(|o| o.entries).unwrap_or_default();
+    spawn_availability_notifications(&availability::changed_area(&old, &new), nf_id);
 }
 
 async fn handle_nssai_availability_update(nf_id: &str, request: &SbiRequest) -> SbiResponse {
@@ -2700,28 +2793,20 @@ async fn handle_nssai_availability_update(nf_id: &str, request: &SbiRequest) -> 
         }
     };
 
-    let affected_tais = match validate_availability_doc(&doc) {
-        Ok(t) => t,
-        Err(e) => return problem_details(400, "Bad Request", &e, Some("MANDATORY_IE_MISSING")),
-    };
+    if let Err(e) = validate_availability_doc(&doc) {
+        return e.into_response();
+    }
 
     // nssfd-01: authorize the consumer + cross-check every reported S-NSSAI
     // against the PLMN-supported set BEFORE storing or notifying (TS 29.531
     // §6.2.3.2.3.1, TS 33.521). On failure the 403 returns here, so nothing is
     // stored and no notification is spawned.
-    if let Some(resp) = check_availability_authorization(nf_id, &doc, &affected_tais, request) {
+    if let Some(resp) = check_availability_authorization(nf_id, &doc, request) {
         return resp;
     }
 
-    let info = context::availability_info_from_doc(nf_id, doc.clone());
-    with_nssf_context(|context| context.set_nssai_availability(nf_id, info));
-
-    log::info!(
-        "Stored NSSAI availability for NF {nf_id} ({} TA entries)",
-        affected_tais.len()
-    );
-
-    spawn_availability_notifications(affected_tais, Some(nf_id.to_string()));
+    store_availability(nf_id, &doc);
+    log::info!("Stored NSSAI availability for NF {nf_id}");
 
     authorized_availability_response(&doc)
 }
@@ -2797,32 +2882,24 @@ async fn handle_nssai_availability_patch(nf_id: &str, request: &SbiRequest) -> S
         );
     }
 
-    let affected_tais = match validate_availability_doc(&patched) {
-        Ok(t) => t,
-        Err(e) => {
-            return problem_details(
-                400,
-                "Bad Request",
-                &format!("Patched document is not a valid NssaiAvailabilityInfo: {e}"),
-                Some("MANDATORY_IE_MISSING"),
-            )
-        }
-    };
+    if let Err(mut e) = validate_availability_doc(&patched) {
+        e.detail = format!(
+            "Patched document is not a valid NssaiAvailabilityInfo: {}",
+            e.detail
+        );
+        return e.into_response();
+    }
 
     // nssfd-01: apply the identical authorization + PLMN-support cross-check to
     // the POST-PATCH document before committing (TS 29.531 §6.2.3.2.3.1). A
     // patch that introduces an S-NSSAI unsupported in the PLMN is rejected with
     // 403 and the previously stored document is left unchanged.
-    if let Some(resp) = check_availability_authorization(nf_id, &patched, &affected_tais, request) {
+    if let Some(resp) = check_availability_authorization(nf_id, &patched, request) {
         return resp;
     }
 
-    let info = context::availability_info_from_doc(nf_id, patched.clone());
-    with_nssf_context(|context| context.set_nssai_availability(nf_id, info));
-
+    store_availability(nf_id, &patched);
     log::info!("Patched NSSAI availability for NF {nf_id}");
-
-    spawn_availability_notifications(affected_tais, Some(nf_id.to_string()));
 
     authorized_availability_response(&patched)
 }
@@ -2837,23 +2914,17 @@ async fn handle_nssai_availability_delete(nf_id: &str, request: &SbiRequest) -> 
         return problem_details(403, "Forbidden", &why, Some("NOT_AUTHORIZED"));
     }
 
-    let (removed, affected_tais) = with_nssf_context(|context| {
-        let old = context.get_nssai_availability(nf_id);
-        let removed = context.remove_nssai_availability(nf_id);
-        (removed, old.map(|o| o.tai_list).unwrap_or_default())
-    })
-    .unwrap_or((false, Vec::new()));
-
-    if !removed {
+    let removed = with_nssf_context(|context| context.remove_nssai_availability(nf_id)).flatten();
+    let Some(removed) = removed else {
         return problem_details(
             404,
             "Not Found",
             &format!("No NSSAI availability stored for NF {nf_id}"),
             Some("RESOURCE_NOT_FOUND"),
         );
-    }
+    };
 
-    spawn_availability_notifications(affected_tais, Some(nf_id.to_string()));
+    spawn_availability_notifications(&availability::changed_area(&removed.entries, &[]), nf_id);
 
     SbiResponse::with_status(204)
 }
@@ -2895,7 +2966,7 @@ const REPORTABLE_EVENTS: &[&str] = &["SNSSAI_STATUS_CHANGE_REPORT"];
 fn subscription_from_json(
     subscription_id: &str,
     v: &serde_json::Value,
-) -> Result<context::NssfSubscription, String> {
+) -> Result<context::NssfSubscription, BadIe> {
     let mut missing = Vec::new();
     let uri = v.get("nfNssaiAvailabilityUri").and_then(|x| x.as_str());
     if uri.is_none() {
@@ -2906,21 +2977,18 @@ fn subscription_from_json(
         missing.push("event");
     }
     if !missing.is_empty() {
-        return Err(format!(
+        return Err(BadIe::missing(format!(
             "Missing mandatory attribute(s): {}",
             missing.join(", ")
-        ));
+        )));
     }
 
-    // Optional; absent => no TAI scoping => all TAIs.
-    let mut tai_list = Vec::new();
-    if let Some(arr) = v.get("taiList").and_then(|x| x.as_array()) {
-        for (i, t) in arr.iter().enumerate() {
-            tai_list.push(
-                context::tai_from_json(t)
-                    .ok_or_else(|| format!("taiList[{i}] is not a valid Tai"))?,
-            );
-        }
+    // `taiList` and `taiRangeList` are optional, and naming no area means all of them.
+    // #2988: a range that cannot be read is refused, or the consumer would get either
+    // everything or nothing without a word.
+    let (area, wrong) = availability::Area::from_json(v);
+    if let Some(why) = wrong.into_iter().next() {
+        return Err(BadIe::optional(why));
     }
 
     // `additionalEvents` alongside `event` (Table 6.2.6.2.8-1). `NssfEventType`
@@ -2937,7 +3005,11 @@ fn subscription_from_json(
                         requested.push(s.to_string());
                     }
                 }
-                _ => return Err("additionalEvents members must be non-empty strings".to_string()),
+                _ => {
+                    return Err(BadIe::optional(
+                        "additionalEvents members must be non-empty strings",
+                    ))
+                }
             }
         }
     }
@@ -2951,10 +3023,10 @@ fn subscription_from_json(
         // consumer waiting forever. Unlike the Npcf_EventExposure case, TS 29.531
         // DOES give a conformant way to report partial acceptance
         // (`acceptedEvents`), which is why only the empty intersection is refused.
-        return Err(format!(
+        return Err(BadIe::missing(format!(
             "none of the requested event(s) {requested:?} can be reported by this NSSF; \
              reportable events are {REPORTABLE_EVENTS:?}"
-        ));
+        )));
     }
 
     // TS 29.531 Table 6.2.6.2.9-1: the NSSF assigns the expiry. A
@@ -2975,7 +3047,8 @@ fn subscription_from_json(
     Ok(context::NssfSubscription {
         subscription_id: subscription_id.to_string(),
         nf_nssai_availability_uri: uri.expect("checked above").to_string(),
-        tai_list,
+        area,
+        onssai: consumer_has_onssai(v),
         event,
         expiry: Some(nextgcore_sbi::datetime::epoch_to_rfc3339(deadline)),
         accepted_events,
@@ -2986,62 +3059,33 @@ fn subscription_from_json(
     })
 }
 
-/// Collect AuthorizedNssaiAvailabilityData entries matching a subscription's
-/// TAI list (empty list = all entries) from all stored availability docs.
-fn collect_authorized_data_for(sub_tais: &[context::Tai]) -> Vec<serde_json::Value> {
-    let infos = with_nssf_context(|context| context.all_nssai_availability()).unwrap_or_default();
-    let mut result = Vec::new();
-    for info in infos {
-        let Some(entries) = info
-            .doc
-            .get("supportedNssaiAvailabilityData")
-            .and_then(|v| v.as_array())
-        else {
-            continue;
-        };
-        for entry in entries {
-            let entry_tais: Vec<context::Tai> = {
-                let mut t = Vec::new();
-                if let Some(tai) = entry.get("tai").and_then(context::tai_from_json) {
-                    t.push(tai);
-                }
-                if let Some(extra) = entry.get("taiList").and_then(|v| v.as_array()) {
-                    t.extend(extra.iter().filter_map(context::tai_from_json));
-                }
-                t
-            };
-            let matches = sub_tais.is_empty()
-                || entry_tais.iter().any(|et| {
-                    sub_tais.iter().any(|st| {
-                        st.plmn_id.mcc == et.plmn_id.mcc
-                            && st.plmn_id.mnc == et.plmn_id.mnc
-                            && st.tac == et.tac
-                    })
-                });
-            if matches {
-                result.push(entry.clone());
-            }
-        }
-    }
-    result
+/// What a subscription is told: the current status of every area it names, from the
+/// documents of all AMFs (TS 29.531 Table 6.2.6.2.10-1).
+fn authorized_data_for(sub: &context::NssfSubscription) -> Vec<serde_json::Value> {
+    let mut infos =
+        with_nssf_context(|context| context.all_nssai_availability()).unwrap_or_default();
+    infos.sort_by(|a, b| a.nf_id.cmp(&b.nf_id));
+    let entries: Vec<&availability::Entry> = infos.iter().flat_map(|i| &i.entries).collect();
+    authorized_data(&entries, &sub.area, sub.onssai)
 }
 
-/// Fire NssfEventNotification POSTs to all subscriptions matching the
-/// affected TAIs. Runs each delivery on its own task with bounded timeouts.
-fn spawn_availability_notifications(affected_tais: Vec<context::Tai>, changed_by: Option<String>) {
-    let subs = with_nssf_context(|context| context.subscriptions_matching(&affected_tais))
-        .unwrap_or_default();
+/// Fire NssfEventNotification POSTs to the subscriptions of the areas that changed, if
+/// any did. Runs each delivery on its own task with bounded timeouts.
+fn spawn_availability_notifications(changed: &availability::Area, changed_by: &str) {
+    if changed.is_empty() {
+        return;
+    }
+    let subs =
+        with_nssf_context(|context| context.subscriptions_matching(changed)).unwrap_or_default();
 
     for sub in subs {
         // Don't notify the AMF whose own update caused the change; it gets
         // the AuthorizedNssaiAvailabilityInfo in the direct response.
-        if let (Some(ref changed), Some(ref amf_id)) = (&changed_by, &sub.amf_id) {
-            if *changed == *amf_id {
-                continue;
-            }
+        if sub.amf_id.as_deref() == Some(changed_by) {
+            continue;
         }
 
-        let data = collect_authorized_data_for(&sub.tai_list);
+        let data = authorized_data_for(&sub);
         tokio::spawn(async move {
             send_availability_notification(sub, data).await;
         });
@@ -3140,12 +3184,12 @@ async fn handle_subscription_create(request: &SbiRequest) -> SbiResponse {
     let subscription_id = uuid::Uuid::new_v4().to_string();
     let mut sub = match subscription_from_json(&subscription_id, &subscription_data) {
         Ok(s) => s,
-        Err(e) => return problem_details(400, "Bad Request", &e, Some("MANDATORY_IE_MISSING")),
+        Err(e) => return e.into_response(),
     };
     sub.owner = owner;
 
     let mut created = sub.to_created_json();
-    let authorized = collect_authorized_data_for(&sub.tai_list);
+    let authorized = authorized_data_for(&sub);
     if !authorized.is_empty() {
         created["authorizedNssaiAvailabilityData"] = serde_json::json!(authorized);
     }
@@ -3247,9 +3291,12 @@ async fn handle_subscription_patch(subscription_id: &str, request: &SbiRequest) 
     // re-validate the mandatory attributes.
     let mut doc = serde_json::json!({
         "nfNssaiAvailabilityUri": existing.nf_nssai_availability_uri,
-        "taiList": existing.tai_list.iter().map(context::tai_to_json).collect::<Vec<_>>(),
         "event": existing.event,
     });
+    existing.area.put_into(&mut doc);
+    if existing.onssai {
+        doc["supportedFeatures"] = serde_json::json!("1");
+    }
     if let Some(ref e) = existing.expiry {
         doc["expiry"] = serde_json::json!(e);
     }
@@ -3271,18 +3318,14 @@ async fn handle_subscription_patch(subscription_id: &str, request: &SbiRequest) 
 
     let mut updated = match subscription_from_json(subscription_id, &doc) {
         Ok(s) => s,
-        Err(e) => {
-            return problem_details(
-                400,
-                "Bad Request",
-                &format!("Patched subscription is invalid: {e}"),
-                Some("MANDATORY_IE_MISSING"),
-            )
+        Err(mut e) => {
+            e.detail = format!("Patched subscription is invalid: {}", e.detail);
+            return e.into_response();
         }
     };
 
     let mut created = updated.to_created_json();
-    let authorized = collect_authorized_data_for(&updated.tai_list);
+    let authorized = authorized_data_for(&updated);
     if !authorized.is_empty() {
         created["authorizedNssaiAvailabilityData"] = serde_json::json!(authorized);
     }
@@ -5039,7 +5082,7 @@ mod tests {
             ]
             // requestedNssai deliberately absent
         });
-        let resp = handle_ns_selection_ue_cu("nf-ue-cu-1", &info_json, None);
+        let resp = handle_ns_selection_ue_cu("nf-ue-cu-1", &info_json, None, None);
         assert_eq!(resp.status, 200);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
@@ -5112,7 +5155,7 @@ mod tests {
                 {"subscribedSnssai": {"sst": 1}, "defaultIndication": true}
             ]
         });
-        let resp = handle_ns_selection_ue_cu("nf-ue-cu-346", &info_json, None);
+        let resp = handle_ns_selection_ue_cu("nf-ue-cu-346", &info_json, None, None);
         assert_eq!(resp.status, 200);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
@@ -5144,7 +5187,7 @@ mod tests {
                 {"subscribedSnssai": {"sst": 2}}
             ]
         });
-        let resp = handle_ns_selection_ue_cu("nf-ue-cu-346b", &info_json, None);
+        let resp = handle_ns_selection_ue_cu("nf-ue-cu-346b", &info_json, None, None);
         assert_eq!(resp.status, 200);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
@@ -5225,7 +5268,7 @@ mod tests {
             ],
             "requestedNssai": [{"sst": 1}]
         });
-        let resp = handle_ns_selection_ue_cu("nf-ue-cu-2", &info_json, None);
+        let resp = handle_ns_selection_ue_cu("nf-ue-cu-2", &info_json, None, None);
         assert_eq!(resp.status, 200);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
@@ -5256,6 +5299,7 @@ mod tests {
         let resp = handle_ns_selection_registration(
             "nf-reg-7a",
             &info_json,
+            None,
             None,
             NsSelectionScenario::Registration,
         );
@@ -5291,6 +5335,7 @@ mod tests {
         let resp = handle_ns_selection_registration(
             "nf-reg-7b",
             &info_json,
+            None,
             None,
             NsSelectionScenario::Registration,
         );
@@ -5709,6 +5754,7 @@ nssf:
             "amf-93",
             &info,
             Some(&tai),
+            None,
             NsSelectionScenario::Registration,
         );
         assert_eq!(resp.status, 200);
@@ -5743,6 +5789,7 @@ nssf:
             "amf-93b",
             &info,
             None,
+            None,
             NsSelectionScenario::Registration,
         );
         assert_eq!(resp.status, 200);
@@ -5766,6 +5813,7 @@ nssf:
             "amf-93c",
             &info,
             None,
+            None,
             NsSelectionScenario::Registration,
         );
         let body: serde_json::Value =
@@ -5783,6 +5831,7 @@ nssf:
         let resp = handle_ns_selection_registration(
             "amf-93d",
             &info,
+            None,
             None,
             NsSelectionScenario::Registration,
         );
@@ -6369,7 +6418,9 @@ nssf:
         expired.subscription_id = "sub-94-dead".to_string();
         expired.expiry = Some(nextgcore_sbi::datetime::epoch_to_rfc3339(now - 10));
         with_nssf_context(|c| c.subscription_add(expired.clone()));
-        let matching = with_nssf_context(|c| c.subscriptions_matching(&[])).unwrap_or_default();
+        let matching =
+            with_nssf_context(|c| c.subscriptions_matching(&availability::Area::default()))
+                .unwrap_or_default();
         assert!(
             !matching.iter().any(|s| s.subscription_id == "sub-94-dead"),
             "an expired subscription must not be notified"
@@ -6411,7 +6462,7 @@ nssf:
             }),
         )
         .expect("taiList is OPTIONAL per TS 29.531 Table 6.2.6.2.8-1");
-        assert!(sub.tai_list.is_empty(), "absent taiList means all TAIs");
+        assert!(sub.area.is_empty(), "absent taiList means all TAIs");
         assert_eq!(sub.accepted_events, vec!["SNSSAI_STATUS_CHANGE_REPORT"]);
 
         // acceptedEvents reaches the wire.
@@ -6433,7 +6484,7 @@ nssf:
             }),
         )
         .expect("an empty taiList is legal");
-        assert!(sub.tai_list.is_empty());
+        assert!(sub.area.is_empty());
 
         // additionalEvents: reportable ones are accepted, unreportable ones are
         // simply absent from acceptedEvents rather than rejected.
@@ -6461,7 +6512,7 @@ nssf:
             }),
         )
         .expect_err("a subscription with no reportable event must be refused");
-        assert!(err.contains("can be reported"), "got: {err}");
+        assert!(err.detail.contains("can be reported"), "got: {err:?}");
 
         // The two genuinely-mandatory members are still enforced.
         for body in [
@@ -6750,6 +6801,7 @@ mod tests_allowed_nssai_derivation {
             "amf-requester",
             &info,
             Some(&tai),
+            None,
             NsSelectionScenario::Registration,
         );
         assert_eq!(resp.status, 200);
@@ -6812,9 +6864,10 @@ mod tests_allowed_nssai_derivation {
                     "amf-1515",
                     &info,
                     None,
+                    None,
                     NsSelectionScenario::Registration,
                 ),
-                handle_ns_selection_ue_cu("amf-1515", &info, None),
+                handle_ns_selection_ue_cu("amf-1515", &info, None, None),
             ] {
                 let body = body_of(&resp);
                 assert_eq!(resp.status, 400, "{info} -> {body}");
@@ -6832,12 +6885,13 @@ mod tests_allowed_nssai_derivation {
                 "amf-1515",
                 &info,
                 None,
+                None,
                 NsSelectionScenario::Registration,
             );
             let body = body_of(&reg);
             assert_eq!(reg.status, 200, "{info} -> {body}");
             assert_eq!(allowed(&body), vec![1], "{info} -> {body}");
-            let cu = handle_ns_selection_ue_cu("amf-1515", &info, None);
+            let cu = handle_ns_selection_ue_cu("amf-1515", &info, None, None);
             let body = body_of(&cu);
             assert_eq!(cu.status, 200, "{info} -> {body}");
             assert!(body.get("allowedNssaiList").is_none(), "{info} -> {body}");
@@ -6862,9 +6916,10 @@ mod tests_allowed_nssai_derivation {
                     "amf-1515",
                     &info,
                     None,
+                    None,
                     NsSelectionScenario::Registration,
                 ),
-                handle_ns_selection_ue_cu("amf-1515", &info, None),
+                handle_ns_selection_ue_cu("amf-1515", &info, None, None),
             ] {
                 let body = body_of(&resp);
                 assert_eq!(resp.status, 400, "{info} -> {body}");
@@ -6881,6 +6936,7 @@ mod tests_allowed_nssai_derivation {
             "amf-1515",
             &mapping,
             None,
+            None,
             NsSelectionScenario::Registration,
         );
         assert_eq!(reference.status, 403, "{}", body_of(&reference));
@@ -6890,6 +6946,7 @@ mod tests_allowed_nssai_derivation {
             let resp = handle_ns_selection_registration(
                 "amf-1515",
                 &info,
+                None,
                 None,
                 NsSelectionScenario::Registration,
             );
@@ -6910,9 +6967,10 @@ mod tests_allowed_nssai_derivation {
                     "amf-1515",
                     &info,
                     None,
+                    None,
                     NsSelectionScenario::Registration,
                 ),
-                handle_ns_selection_ue_cu("amf-1515", &info, None),
+                handle_ns_selection_ue_cu("amf-1515", &info, None, None),
             ] {
                 let body = body_of(&resp);
                 assert_eq!(resp.status, 200, "{info} -> {body}");
@@ -6935,9 +6993,10 @@ mod tests_allowed_nssai_derivation {
                 "amf-no-sub",
                 &info,
                 None,
+                None,
                 NsSelectionScenario::Registration,
             ),
-            handle_ns_selection_ue_cu("amf-no-sub", &info, None),
+            handle_ns_selection_ue_cu("amf-no-sub", &info, None, None),
         ] {
             let body = body_of(&resp);
             assert_eq!(resp.status, 400, "{info} -> {body}");
@@ -6956,6 +7015,7 @@ mod tests_allowed_nssai_derivation {
             let resp = handle_ns_selection_registration(
                 "amf-bad-sub",
                 &info,
+                None,
                 None,
                 NsSelectionScenario::Registration,
             );
@@ -6991,6 +7051,7 @@ mod tests_allowed_nssai_derivation {
             "amf-n26",
             &info,
             None,
+            None,
             NsSelectionScenario::Registration,
         );
         let body = body_of(&resp);
@@ -7016,6 +7077,7 @@ mod tests_allowed_nssai_derivation {
         let resp = handle_ns_selection_registration(
             "amf-n26b",
             &info,
+            None,
             None,
             NsSelectionScenario::Registration,
         );
@@ -7043,6 +7105,7 @@ mod tests_allowed_nssai_derivation {
                 "amf-not-mapping",
                 &info,
                 None,
+                None,
                 NsSelectionScenario::Registration,
             );
             let body = body_of(&resp);
@@ -7067,6 +7130,7 @@ mod tests_allowed_nssai_derivation {
             "amf-n26-null",
             &info,
             None,
+            None,
             NsSelectionScenario::Registration,
         );
         let body = body_of(&resp);
@@ -7084,7 +7148,7 @@ mod tests_allowed_nssai_derivation {
         // SliceInfoForUEConfigurationUpdate), so the IE stays mandatory there.
         let info =
             json!({"requestMapping": true, "sNssaiForMapping": [{"sst": 9, "sd": "0b0b0b"}]});
-        let resp = handle_ns_selection_ue_cu("amf-n26c", &info, None);
+        let resp = handle_ns_selection_ue_cu("amf-n26c", &info, None, None);
         assert_eq!(body_of(&resp)["cause"], "MANDATORY_IE_MISSING");
 
         set_nssai_mapping(Vec::new());
@@ -7111,6 +7175,7 @@ mod tests_allowed_nssai_derivation {
             "amf-none",
             &info,
             None,
+            None,
             NsSelectionScenario::Registration,
         );
         let body = body_of(&resp);
@@ -7120,7 +7185,7 @@ mod tests_allowed_nssai_derivation {
         // The same input through UE-CU: it carries a Requested NSSAI, so it is
         // asking for an Allowed NSSAI and nothing is permitted -- 403 by
         // §5.2.2.2.4 step 2b.
-        let resp = handle_ns_selection_ue_cu("amf-none-cu", &info, None);
+        let resp = handle_ns_selection_ue_cu("amf-none-cu", &info, None, None);
         let body = body_of(&resp);
         assert_eq!(resp.status, 403, "{body}");
         assert_eq!(body["cause"], "SNSSAI_NOT_SUPPORTED", "{body}");
@@ -7129,7 +7194,7 @@ mod tests_allowed_nssai_derivation {
         // so the Configured NSSAI is the answer -- even with no default-marked
         // S-NSSAI from which an Allowed NSSAI could have been derived.
         let info = json!({"subscribedNssai": [{"subscribedSnssai": {"sst": 1}}]});
-        let resp = handle_ns_selection_ue_cu("amf-none-cu-2", &info, None);
+        let resp = handle_ns_selection_ue_cu("amf-none-cu-2", &info, None, None);
         let body = body_of(&resp);
         assert_eq!(resp.status, 200, "{body}");
         assert_eq!(body["configuredNssai"][0]["configuredSnssai"]["sst"], 1);
@@ -7498,6 +7563,7 @@ mod tests_allowed_nssai_derivation {
                         "amf-m",
                         &json!({"subscribedNssai": "x"}),
                         None,
+                        None,
                         NsSelectionScenario::Registration,
                     )
                 }),
@@ -7512,6 +7578,7 @@ mod tests_allowed_nssai_derivation {
                             "requestedNssai": []
                         }),
                         None,
+                        None,
                         NsSelectionScenario::Registration,
                     )
                 }),
@@ -7522,6 +7589,7 @@ mod tests_allowed_nssai_derivation {
                     handle_ns_selection_registration(
                         "amf-m",
                         &json!({"requestMapping": true}),
+                        None,
                         None,
                         NsSelectionScenario::Registration,
                     )
@@ -7638,6 +7706,7 @@ mod tests_allowed_nssai_derivation {
         let resp = handle_ns_selection_registration(
             "amf-sd",
             &info,
+            None,
             None,
             NsSelectionScenario::Registration,
         );

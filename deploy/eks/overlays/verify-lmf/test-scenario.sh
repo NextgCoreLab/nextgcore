@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Self-tests of verify-lmf, no cluster (CI runs every overlay's):
+#   1. scenario.sh against a stub kubectl whose LMF answers as lmfd does. It passes, each
+#      case can be run alone, and each fault fails its case;
+#   2. the render: the LMF has no Service and no privilege, its own certificate, and the cell
+#      that scenario.sh asks for.
+# Needs kubectl (kustomize only) and python3 with PyYAML.
+# shellcheck disable=SC2015  # ok and nok never fail
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_KUBECTL="$(command -v kubectl)" || { echo "kubectl is needed" >&2; exit 1; }
+T="$(mktemp -d)" || exit 1
+trap 'rm -rf "${T}"' EXIT
+n=0 bad=0
+ok() { n=$((n + 1)); echo "ok ${n} - $*"; }
+nok() { n=$((n + 1)); bad=$((bad + 1)); echo "not ok ${n} - $*"; }
+
+mkdir -p "${T}/bin"
+cat >"${T}/bin/kubectl" <<'STUB'
+#!/usr/bin/env python3
+"""kubectl of the self-test. STUB_BREAK: rollout, or how the LMF is wrong: no-cell-id (no
+position without measurements), lenient (ASSURED does not count), pages (sends LPP whatever
+the request says), leftover (a failed periodic request stays), takes-all (any transfer)."""
+import json, os, sys
+STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
+assert sys.argv[1:3] == ['-n', 't'], sys.argv
+args = sys.argv[3:]
+if args[0] == 'rollout':
+    sys.exit(BREAK == 'rollout')
+if args[0] == 'logs':
+    sys.exit()
+assert args[:6] == ['exec', 'deploy/lmf', '-c', 'lmf', '--', 'curl'], args
+def answer(status, cause=None, body=None):
+    print(json.dumps(body or ({'cause': cause} if cause else None)) if body or cause else '')
+    print(status)
+    sys.exit()
+operation = args[-1].removeprefix('http://127.0.0.1:7777/nlmf-loc/v1/')
+b = json.loads(args[args.index('--data-raw') + 1])
+if operation == 'cancel-location':
+    if os.path.exists(STATE):
+        answer(204)
+    answer(403, 'LOCATION_SESSION_UNKNOWN')
+if operation == 'location-context-transfer':
+    if BREAK == 'takes-all':
+        answer(204)
+    if b['ldrType'] != 'PERIODIC':
+        answer(403, 'LOCATION_TRANSFER_NOT_SUPPORTED')
+    assert 'periodicEventInfo' not in b
+    answer(400, 'MANDATORY_IE_MISSING')
+assert operation == 'determine-location', operation
+if 'ldrType' in b:
+    assert b['periodicEventInfo'] and b['hgmlcCallBackURI']
+    if BREAK == 'leftover':
+        open(STATE, 'w').close()
+    answer(504, 'UNREACHABLE_USER')
+unaware = b.get('ueUnawareInd', False)
+assert unaware or b['ueLcsCap'] == {'lppSupport': False}
+if BREAK == 'pages':
+    answer(504, 'UNREACHABLE_USER')
+if b['ncgi']['nrCellId'] != '000003085' or BREAK == 'no-cell-id':
+    answer(403 if unaware else 500, 'PAGING_NOT_ALLOWED' if unaware else 'POSITIONING_FAILED')
+if b.get('locationQoS', {}).get('lcsQosClass') == 'ASSURED' and BREAK != 'lenient':
+    answer(500, 'POSITIONING_FAILED')
+answer(200, body={'locationEstimate': {'shape': 'POINT_UNCERTAINTY_CIRCLE', 'uncertainty': 800.0},
+                  'positioningDataList': [{'method': 'CELLID'}]})
+STUB
+chmod +x "${T}/bin/kubectl"
+run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
+  mkdir -p "${T}/$1"
+  PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
+    OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
+}
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 3 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in cell periodic transfer; do
+  run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
+done
+run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
+run rollout all rollout && nok "an LMF that does not start" || ok "an LMF that does not start fails the run"
+while read -r fault cases; do
+  run "bad-${fault}" all "${fault}" && { nok "${fault} fails the run"; continue; }
+  [[ "$(sed -n 's/^FAIL \([a-z]*\):.*/\1/p' "${T}/bad-${fault}/log" | xargs)" == "${cases}" ]] \
+    && ok "${fault} fails ${cases}" || { nok "${fault} fails ${cases}"; cat "${T}/bad-${fault}/log"; }
+done <<'FAULTS'
+no-cell-id cell
+lenient cell
+pages cell
+leftover periodic
+takes-all transfer
+FAULTS
+
+"${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
+python3 - "${T}/render.yaml" "${here}/scenario.sh" <<'PY' && ok "the render" || nok "the render"
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
+d = get('Deployment', 'lmf')
+pod = d['spec']['template']['spec']
+assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')
+(c,) = pod['containers']
+assert c['image'].startswith('nextgcore-rust/lmf')
+assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
+assert [v['secret']['secretName'] for v in pod['volumes'] if 'secret' in v] == ['nf-tls-lmf']
+(cell,) = yaml.safe_load(get('ConfigMap', 'verify-lmf-config')['data']['lmf.yaml'])['lmf']['positioning']['cells']
+mcc, mnc, nci = cell['nrCgi'].split('-')
+assert f'located {nci} ' in open(sys.argv[2]).read() and (mcc, mnc) == ('999', '70')
+labels = d['spec']['template']['metadata']['labels'].items()
+for s in docs:
+    selector = s['spec'].get('selector') if s['kind'] == 'Service' else None
+    assert not selector or not selector.items() <= labels, s['metadata']['name']
+assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
+PY
+
+echo "1..${n}"
+[[ "${bad}" == 0 ]] || { echo "${bad} self-test(s) failed"; exit 1; }

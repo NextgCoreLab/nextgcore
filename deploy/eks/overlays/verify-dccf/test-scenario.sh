@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Self-tests of verify-dccf, no cluster (CI runs every overlay's):
+#   1. scenario.sh against a stub kubectl whose DCCF answers and logs as dccfd does. It
+#      passes, each case can be run alone, and each fault fails its case;
+#   2. the render: the DCCF has no Service and no privilege, and its own certificate.
+# Needs kubectl (kustomize only) and python3 with PyYAML.
+# shellcheck disable=SC2015  # ok and nok never fail
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_KUBECTL="$(command -v kubectl)" || { echo "kubectl is needed" >&2; exit 1; }
+T="$(mktemp -d)" || exit 1
+trap 'rm -rf "${T}"' EXIT
+n=0 bad=0
+ok() { n=$((n + 1)); echo "ok ${n} - $*"; }
+nok() { n=$((n + 1)); bad=$((bad + 1)); echo "not ok ${n} - $*"; }
+
+mkdir -p "${T}/bin"
+cat >"${T}/bin/kubectl" <<'STUB'
+#!/usr/bin/env python3
+"""kubectl of the self-test. STUB_BREAK: rollout, or how the DCCF is wrong: off (coordination
+off), accepts (201 whatever the source), shares (by event only), alone (never shares), leaks
+(no DELETE at the AMF), old-name (of the context service), old-list (of the consumers)."""
+import json, os, sys
+STATE, BREAK = os.environ['STUB_STATE'], os.environ['STUB_BREAK']
+state = json.load(open(STATE)) if os.path.exists(STATE) else {
+    'log': ['DCCF registered with NRF successfully (id=d)'], 'subs': {}, 'made': 0}
+def end(code=0):
+    json.dump(state, open(STATE, 'w'))
+    sys.exit(code)
+assert sys.argv[1:3] == ['-n', 't'], sys.argv
+args = sys.argv[3:]
+if args[0] == 'rollout':
+    end(BREAK == 'rollout')
+if args[0] == 'logs':
+    print('\n'.join(state['log']))
+    end()
+assert args[:6] == ['exec', 'deploy/dccf', '-c', 'dccf', '--', 'curl'], args
+url = args[-1]
+if url.startswith('https://nrf:7777/nnrf-disc/'):
+    asked = [a.partition('=')[2] for a in args if a.startswith('requester-nf-type=')]
+    context = 'ndccf-context' + ('document' if BREAK == 'old-name' else 'management')
+    services = {'ADRF': ['ndccf-datamanagement', context], 'AF': ['ndccf-datamanagement']}[asked[0]]
+    if BREAK in ('old-list', 'off'):
+        services = []
+    print(json.dumps({'nfInstances': [{'nfServices': [{'serviceName': s} for s in services]}] if services else []}))
+    end()
+def answer(status, location=None):
+    print(f'HTTP/2 {status}\r' + (f'\nlocation: {location}\r' if location else ''))
+    end()
+base = 'http://127.0.0.1:7777/ndccf-datamanagement/v1/subscriptions'
+assert url.startswith(base), url
+if args[args.index('-X') + 1] == 'DELETE':
+    key = state['subs'].pop(url[len(base) + 1:])
+    if key not in state['subs'].values() and BREAK != 'leaks':
+        state['log'].append(f'[DCCF] deleted producer subscription http://amf:7777/namf-evts/v1/subscriptions/{key} -> status=204')
+    answer(204)
+body = json.loads(args[args.index('--data-raw') + 1])
+if BREAK == 'off':
+    answer(501)
+if BREAK != 'accepts':
+    if 'amfDataSub' not in body['dataSub']:
+        answer(501)
+    if 'targetNfId' in body:
+        answer(400)
+state['made'] += 1
+key = {'shares': 'one', 'alone': str(state['made'])}.get(BREAK) or body['dataSub'].get('amfDataSub', {}).get('supi', '')
+state['log'].append('[DCCF] ' + ('reusing' if key in state['subs'].values() else 'created') + ' producer subscription on amf for {"LOCATION_REPORT"}')
+state['subs'][str(state['made'])] = key
+answer(201, f'/ndccf-datamanagement/v1/subscriptions/{state["made"]}')
+STUB
+chmod +x "${T}/bin/kubectl"
+run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
+  mkdir -p "${T}/$1"
+  PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
+    OUT="${T}/$1" POLL_SECONDS=0 "${here}/scenario.sh" >"${T}/$1/log" 2>&1
+}
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 3 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+for c in registered collect refused; do
+  run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
+done
+run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
+run rollout all rollout && nok "a DCCF that does not start" || ok "a DCCF that does not start fails the run"
+while read -r fault cases; do
+  run "bad-${fault}" all "${fault}" && { nok "${fault} fails the run"; continue; }
+  [[ "$(sed -n 's/^FAIL \([a-z]*\):.*/\1/p' "${T}/bad-${fault}/log" | xargs)" == "${cases}" ]] \
+    && ok "${fault} fails ${cases}" || { nok "${fault} fails ${cases}"; cat "${T}/bad-${fault}/log"; }
+done <<'FAULTS'
+off registered collect refused
+accepts refused
+shares collect
+alone collect
+leaks collect
+old-name registered
+old-list registered
+FAULTS
+
+"${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
+python3 - "${T}/render.yaml" <<'PY' && ok "the render" || nok "the render"
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+get = lambda kind, name: next(d for d in docs if d['kind'] == kind and d['metadata']['name'] == name)
+d = get('Deployment', 'dccf')
+pod = d['spec']['template']['spec']
+assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')
+(c,) = pod['containers']
+assert '--coordination' in c['args'] and c['image'].startswith('nextgcore-rust/dccf')
+assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
+assert [v.get('secret', {}).get('secretName') for v in pod['volumes']] == ['nf-tls-dccf']
+labels = d['spec']['template']['metadata']['labels'].items()
+for s in docs:
+    selector = s['spec'].get('selector') if s['kind'] == 'Service' else None
+    assert not selector or not selector.items() <= labels, s['metadata']['name']
+assert not any(d['metadata']['name'] == 'nextg-demo-toggles' for d in docs)
+PY
+
+echo "1..${n}"
+[[ "${bad}" == 0 ]] || { echo "${bad} self-test(s) failed"; exit 1; }

@@ -2290,13 +2290,14 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
         params.insert("dataset-names".to_string(), provisioned.join(","));
         match crate::udm_nudr_dr_send_provisioned_data_get_with_params(supi, "", &params).await {
             Ok(resp) if resp.is_success() => {
-                if let Some(body) = resp.http.content.as_deref() {
-                    if let Ok(serde_json::Value::Object(map)) =
-                        serde_json::from_str::<serde_json::Value>(body)
-                    {
-                        for (k, v) in map {
-                            sets.insert(k, v);
-                        }
+                let body = resp.http.content.as_deref().unwrap_or_default();
+                match serde_json::from_str(body) {
+                    Ok(serde_json::Value::Object(map)) => sets.extend(map),
+                    _ => {
+                        log::error!("[{supi}] UDR combined provisioned-data is not an object");
+                        return nextgcore_sbi::server::send_service_unavailable(
+                            "UDR response invalid",
+                        );
                     }
                 }
             }
@@ -2314,7 +2315,7 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
                     "[{supi}] UDR combined provisioned-data returned {}",
                     resp.status
                 );
-                return SbiResponse::with_status(resp.status);
+                return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
             }
             Err(e) => {
                 log::warn!("[{supi}] UDR combined provisioned-data query failed: {e}");
@@ -2326,10 +2327,14 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
     // `uecAmfData` comes from context-data, so it is a separate read. Absence is
     // NOT an error here: a UE with no AMF registration legitimately has no such
     // data set, and failing the whole multi-set retrieval for it would deny the
-    // consumer the members that are available.
+    // consumer the members that are available. A read that failed is (#3163).
     if wants("UEC_AMF") {
-        if let Some(value) = read_ue_context_in_amf_data(supi).await {
-            sets.insert("uecAmfData".to_string(), value);
+        match crate::uecm::ue_context_in_amf_data(supi, &crate::uecm::UdrClient::Live).await {
+            Ok(Some(value)) => {
+                sets.insert("uecAmfData".to_string(), value);
+            }
+            Ok(None) => {}
+            Err(unavailable) => return unavailable,
         }
     }
 
@@ -2340,42 +2345,21 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
         })
 }
 
-/// The stored `amf-3gpp-access` registration as the `uecAmfData` data set, or
-/// `None` when the UE has no registration (or the UDR is unreachable).
-///
-/// Shared by the individual `ue-context-in-amf-data` GET and the multi-data-set
-/// retrieval so the two cannot answer differently for the same UE.
-async fn read_ue_context_in_amf_data(supi: &str) -> Option<serde_json::Value> {
-    match crate::udm_nudr_dr_send_context_get(supi, "amf-3gpp-access").await {
-        Ok(resp) if resp.is_success() => resp
-            .http
-            .content
-            .as_deref()
-            .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()),
-        Ok(resp) => {
-            log::debug!("[{supi}] UDR amf-3gpp-access read returned {}", resp.status);
-            None
-        }
-        Err(e) => {
-            log::warn!("[{supi}] UDR amf-3gpp-access read failed: {e}");
-            None
-        }
-    }
-}
-
 /// `GET /nudm-sdm/v2/{supi}/ue-context-in-amf-data` (#226 criterion 2).
 ///
 /// 404 `DATA_NOT_FOUND` when the UE has no AMF registration — the data set does
 /// not exist for that UE, which is different from the operation not existing.
 pub async fn handle_get_ue_context_in_amf_data(supi: &str, _request: &SbiRequest) -> SbiResponse {
     log::info!("Get UE context in AMF data: SUPI={supi}");
-    match read_ue_context_in_amf_data(supi).await {
-        Some(value) => SbiResponse::with_status(200)
+    let stored = crate::uecm::ue_context_in_amf_data(supi, &crate::uecm::UdrClient::Live).await;
+    match stored {
+        Err(unavailable) => unavailable,
+        Ok(Some(value)) => SbiResponse::with_status(200)
             .with_json_body(&value)
             .unwrap_or_else(|_| {
                 nextgcore_sbi::server::send_internal_error("failed to serialise uecAmfData")
             }),
-        None => nextgcore_sbi::server::send_not_found(
+        Ok(None) => nextgcore_sbi::server::send_not_found(
             &format!("no ue-context-in-amf-data for {supi}"),
             Some("DATA_NOT_FOUND"),
         ),
@@ -2941,6 +2925,82 @@ pub async fn handle_sdm_unsubscribe(
     SbiResponse::with_status(204)
 }
 
+const UNSUPPORTED_EVENT_TYPE: &str = "UNSUPPORTED_MONITORING_EVENT_TYPE";
+
+/// Take the configurations of events this UDM does not report out of `ee_sub`, whose
+/// `monitoringConfigurations` is a valid map. `Err`: no other one is in it (TS 29.503
+/// Table 6.4.3.2.3.1-3, 501).
+fn take_unsupported_events(
+    ee_sub: &mut serde_json::Value,
+) -> Result<serde_json::Map<String, serde_json::Value>, Box<SbiResponse>> {
+    let supported = |config: &serde_json::Value| {
+        let event = config["eventType"].as_str().unwrap_or_default();
+        crate::notify::EE_EVENT_TYPES.contains(&event)
+    };
+    let mut unsupported = serde_json::Map::new();
+    if let Some(configs) = ee_sub["monitoringConfigurations"].as_object_mut() {
+        for (reference_id, config) in std::mem::take(configs) {
+            let list = if supported(&config) {
+                &mut *configs
+            } else {
+                &mut unsupported
+            };
+            list.insert(reference_id, config);
+        }
+        if configs.is_empty() {
+            return Err(Box::new(send_problem(
+                501,
+                UNSUPPORTED_EVENT_TYPE,
+                &format!(
+                    "this UDM reports {}",
+                    crate::notify::EE_EVENT_TYPES.join(", ")
+                ),
+            )));
+        }
+    }
+    Ok(unsupported)
+}
+
+/// #2789: the UE an EE subscription for `ue_identity` is about, `None` for any UE. A
+/// GPSI is translated at the UDR. A group is refused: its members are not known here.
+async fn ee_subscribed_supi(ue_identity: &str) -> Result<Option<String>, Box<SbiResponse>> {
+    let unknown = || Box::new(send_problem(404, "USER_NOT_FOUND", "no such UE"));
+    if ue_identity == "anyUE" {
+        return Ok(None);
+    }
+    if ue_identity.starts_with("extgroupid-") {
+        let detail = "event exposure for a group of UEs is not supported";
+        return Err(Box::new(send_problem(501, "NOT_SUPPORTED", detail)));
+    }
+    if !crate::notify::is_gpsi(ue_identity) {
+        let supi = ["imsi-", "nai-", "gci-", "gli-"];
+        let is_supi = supi.iter().any(|form| ue_identity.starts_with(form));
+        return is_supi
+            .then(|| Some(ue_identity.to_string()))
+            .ok_or_else(unknown);
+    }
+    let unavailable = |why: String| {
+        log::error!("EE Subscribe: UDR identity-data GET: {why}");
+        Box::new(nextgcore_sbi::server::send_service_unavailable(
+            "the UDR did not translate the GPSI",
+        ))
+    };
+    match crate::udm_nudr_dr_send_subscription_data_get(ue_identity, "identity-data").await {
+        Ok(resp) if resp.is_success() => {
+            let body = resp.http.content.as_deref().unwrap_or_default();
+            let data: serde_json::Value =
+                serde_json::from_str(body).map_err(|e| unavailable(e.to_string()))?;
+            match data["supiList"][0].as_str() {
+                Some(supi) => Ok(Some(supi.to_string())),
+                None => Err(unknown()),
+            }
+        }
+        Ok(resp) if [400, 404].contains(&resp.status) => Err(unknown()),
+        Ok(resp) => Err(unavailable(format!("status {}", resp.status))),
+        Err(e) => Err(unavailable(e)),
+    }
+}
+
 /// udmd#0: Nudm_EE CreateEeSubscription (TS 29.503 5.5.2.2 / 6.4).
 pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("EE Subscribe: ueIdentity={ue_identity}");
@@ -2965,7 +3025,6 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
     {
         return send_bad_request(&detail, Some("MANDATORY_IE_INCORRECT"));
     }
-    let body = &ee_sub.to_string();
     // EeSubscription mandatory IEs: callbackReference + monitoringConfigurations (TS29503_Nudm_EE.yaml:472-474).
     let callback_reference = match ee_sub.get("callbackReference").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
@@ -2982,14 +3041,33 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
     if let Err(detail) = crate::context::ee_monitoring_configurations(&ee_sub) {
         return send_bad_request(&detail, Some("MANDATORY_IE_MISSING"));
     }
-    let mut sub = UdmEeSubscription::for_ue(ue_identity, callback_reference, body.clone());
+    // #2792: only what this UDM can report is subscribed.
+    let unsupported = match take_unsupported_events(&mut ee_sub) {
+        Ok(unsupported) => unsupported,
+        Err(refused) => return *refused,
+    };
+    let supi = match ee_subscribed_supi(ue_identity).await {
+        Ok(supi) => supi,
+        Err(refused) => return *refused,
+    };
+    let mut sub = UdmEeSubscription::for_ue(ue_identity, callback_reference, ee_sub.to_string());
+    sub.supi = supi;
     sub.owner = owner;
     let subscription_id = sub.id.clone();
-    {
-        let ctx = udm_self();
-        if let Ok(context) = ctx.read() {
-            context.ee_subscription_insert(sub);
-        };
+    let stored = udm_self()
+        .read()
+        .ok()
+        .and_then(|context| context.ee_subscription_store(sub));
+    let Some(lapsed) = stored else {
+        // TS 29.500 Table 5.2.7.2-1 (#2788).
+        return send_problem(
+            500,
+            "INSUFFICIENT_RESOURCES",
+            "the EE subscription could not be stored",
+        );
+    };
+    for sub in lapsed {
+        crate::ee_amf::release_with(&sub, false).await;
     }
     // #1440 (TS 23.502 §4.15.3.2.3 step 3a): an AMF-detected event is subscribed
     // at the UE's serving AMF, after this answers, so the consumer's timeout is
@@ -3003,12 +3081,24 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
             serde_json::json!(subscription_id),
         );
     }
+    let mut created = serde_json::json!({ "eeSubscription": echoed });
+    if !unsupported.is_empty() {
+        // FailedMonitoringConfiguration (TS 29.503 Table 6.4.6.2.10-1).
+        let failed = unsupported.into_iter().map(|(reference_id, config)| {
+            let failed = serde_json::json!({
+                "eventType": config["eventType"],
+                "failedCause": UNSUPPORTED_EVENT_TYPE,
+            });
+            (reference_id, failed)
+        });
+        created["failedMonitoringConfigs"] = failed.collect::<serde_json::Map<_, _>>().into();
+    }
     SbiResponse::with_status(201)
         .with_header(
             "Location",
             format!("/nudm-ee/v1/{ue_identity}/ee-subscriptions/{subscription_id}"),
         )
-        .with_json_body(&serde_json::json!({ "eeSubscription": echoed }))
+        .with_json_body(&created)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
 }
 
@@ -3255,6 +3345,7 @@ pub async fn handle_ee_modify(
         }
     };
 
+    let before = stored["monitoringConfigurations"].clone();
     if let Err(detail) = apply_ee_patch(&mut stored, &patch) {
         return send_bad_request(&detail, Some("INVALID_MSG_FORMAT"));
     }
@@ -3283,6 +3374,16 @@ pub async fn handle_ee_modify(
     if let Err(detail) = crate::context::ee_monitoring_configurations(&stored) {
         return send_bad_request(&detail, Some("MANDATORY_IE_MISSING"));
     }
+    // #2792: as on create. A configuration that cannot be monitored stays as it was.
+    let unsupported = match take_unsupported_events(&mut stored) {
+        Ok(unsupported) => unsupported,
+        Err(refused) => return *refused,
+    };
+    for reference_id in unsupported.keys() {
+        if let Some(config) = before.get(reference_id) {
+            stored["monitoringConfigurations"][reference_id] = config.clone();
+        }
+    }
     sub.set_raw(stored.to_string());
 
     let updated = {
@@ -3298,7 +3399,7 @@ pub async fn handle_ee_modify(
     // #1440: the patch may add or drop an AMF-detected event, or move the
     // callback the AMF notifies. #2149: or move the expiry its AMF leg carries.
     crate::ee_amf::spawn_reconcile(subscription_id);
-    ee_modify_answer(asked, granted)
+    ee_modify_answer(asked, granted, unsupported.keys())
 }
 
 /// #2149 (R42 on #2144): the answer to a Nudm_EE modify. 204 when the patch was
@@ -3307,25 +3408,36 @@ pub async fn handle_ee_modify(
 /// UpdateEeSubscription 200 body) whose ReportItem names
 /// `/reportingOptions/expiry` and, as its `reason`, the granted DateTime: the
 /// patch was only partly applied, and a consumer refreshing on its own
-/// schedule must learn when the subscription now lapses.
-fn ee_modify_answer(asked: Option<u64>, granted: Option<u64>) -> SbiResponse {
-    match (asked, granted) {
-        (Some(asked), Some(granted)) if granted < asked => {
-            let body = serde_json::json!({
-                "report": [{
-                    "path": "/reportingOptions/expiry",
-                    "reason": format!(
-                        "granted {}",
-                        nextgcore_sbi::datetime::epoch_to_rfc3339(granted)
-                    ),
-                }]
-            });
-            SbiResponse::with_status(200)
-                .with_json_body(&body)
-                .unwrap_or_else(|_| SbiResponse::with_status(204))
+/// schedule must learn when the subscription now lapses. So is a configuration in
+/// `unsupported`, by its referenceId, that was not taken (#2792).
+fn ee_modify_answer<'a>(
+    asked: Option<u64>,
+    granted: Option<u64>,
+    unsupported: impl Iterator<Item = &'a String>,
+) -> SbiResponse {
+    let mut report: Vec<serde_json::Value> = unsupported
+        .map(|reference_id| {
+            serde_json::json!({
+                "path": format!("/monitoringConfigurations/{reference_id}"),
+                "reason": UNSUPPORTED_EVENT_TYPE,
+            })
+        })
+        .collect();
+    if let (Some(asked), Some(granted)) = (asked, granted) {
+        if granted < asked {
+            let at = nextgcore_sbi::datetime::epoch_to_rfc3339(granted);
+            report.push(serde_json::json!({
+                "path": "/reportingOptions/expiry",
+                "reason": format!("granted {at}"),
+            }));
         }
-        _ => SbiResponse::with_status(204),
     }
+    if report.is_empty() {
+        return SbiResponse::with_status(204);
+    }
+    SbiResponse::with_status(200)
+        .with_json_body(&serde_json::json!({ "report": report }))
+        .unwrap_or_else(|_| SbiResponse::with_status(204))
 }
 
 /// Apply an `EeSubscription` patch in place.
@@ -7222,24 +7334,246 @@ mod tests {
         assert_eq!(resp.status, 200, "the stored registration must be readable");
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).expect("JSON body");
+        // #2784: `amfInfo`, and nothing else of the registration.
+        let guami = serde_json::json!({"plmnId": {"mcc": "001", "mnc": "01"}, "amfId": "cafe00"});
+        let amf_info = |id: &str, access: &str| serde_json::json!({"amfInstanceId": id, "guami": guami, "accessType": access});
+        let over_3gpp = amf_info("amf-226", "3GPP_ACCESS");
+        assert_eq!(body, serde_json::json!({ "amfInfo": [over_3gpp] }));
+
+        // Over both accesses, also in the multi-data-set retrieval.
+        let mut non_3gpp = amf_reg_body("amf-227", "WLAN");
+        non_3gpp["purgeFlag"] = false.into();
+        let resp = client
+            .put_json(
+                &format!("/nudm-uecm/v1/{supi}/registrations/amf-non-3gpp-access"),
+                &non_3gpp,
+            )
+            .await
+            .expect("UECM registration");
+        assert_eq!(resp.status, 201);
+        let over_non_3gpp = amf_info("amf-227", "NON_3GPP_ACCESS");
+        let sets = format!("/nudm-sdm/v2/{supi}?dataset-names=UEC_AMF");
+        let read = |uri: String| {
+            let client = &client;
+            async move {
+                let resp = client.get(&uri).await.expect("an answer");
+                let body = resp.http.content.unwrap_or_default();
+                let body = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                (resp.status, body)
+            }
+        };
+        let both = serde_json::json!({ "amfInfo": [over_3gpp, over_non_3gpp] });
+        assert_eq!(read(sdm.clone()).await, (200, both.clone()));
         assert_eq!(
-            body["amfInstanceId"], "amf-226",
-            "the data set is the stored registration, not an empty object: {body}"
+            read(sets.clone()).await,
+            (200, serde_json::json!({ "uecAmfData": both }))
         );
 
-        // And it appears in the multi-data-set retrieval under `uecAmfData`.
-        let resp = client
-            .get(&format!("/nudm-sdm/v2/{supi}?dataset-names=UEC_AMF"))
-            .await
-            .expect("multi-data-set GET for UEC_AMF");
-        assert_eq!(resp.status, 200);
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).expect("JSON body");
-        assert_eq!(body["uecAmfData"]["amfInstanceId"], "amf-226");
+        // Over non-3GPP access alone.
+        store.lock().unwrap().remove(&format!(
+            "/nudr-dr/v2/subscription-data/{supi}/context-data/amf-3gpp-access"
+        ));
+        let one = serde_json::json!({ "amfInfo": [over_non_3gpp] });
+        assert_eq!(read(sdm.clone()).await, (200, one));
+
+        // #3163: a UDR that fails, and one that is gone, are not "no registration".
+        udr_server.stop().await.expect("udr stops");
+        for udr_answers in [true, false] {
+            let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+            std::env::set_var("UDR_SBI_PORT", addr.port().to_string());
+            let failing = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+            if udr_answers {
+                failing
+                    .start(|_| async { SbiResponse::with_status(503) })
+                    .await
+                    .expect("the UDR listens");
+            } else {
+                drop(failing);
+            }
+            for uri in [
+                &sdm,
+                &sets,
+                &format!("/nudm-sdm/v2/{supi}?dataset-names=AM"),
+            ] {
+                assert_eq!(read(uri.clone()).await.0, 503, "{uri} {udr_answers}");
+            }
+        }
 
         std::env::remove_var("UDM_NOTIFY_DISABLE");
         udm_server.stop().await.expect("udm stops");
+    }
+
+    /// `(status, body)` of an EE subscription for `ue` that `consumer` asks for.
+    async fn ee_create(ue: &str, consumer: &str, events: &[&str]) -> (u16, serde_json::Value) {
+        let configs: serde_json::Map<_, _> = events
+            .iter()
+            .enumerate()
+            .map(|(i, event)| (i.to_string(), serde_json::json!({ "eventType": event })))
+            .collect();
+        let mut req = SbiRequest::post(format!("/nudm-ee/v1/{ue}/ee-subscriptions"));
+        req.oauth2_subject = Some(consumer.to_string());
+        req.http.content = Some(
+            serde_json::json!({
+                "callbackReference": "http://127.0.0.1:1/ee",
+                "monitoringConfigurations": configs,
+            })
+            .to_string(),
+        );
+        let resp = handle_ee_subscribe(ue, &req).await;
+        let body = resp.http.content.unwrap_or_default();
+        (resp.status, serde_json::from_str(&body).unwrap_or_default())
+    }
+
+    /// #2792: an event this UDM does not report is refused, on create and on PATCH.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_event_that_is_not_reported_is_not_subscribed() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let ue = "imsi-001010000002792";
+        let of_ue = || {
+            let ctx = udm_self();
+            let context = ctx.read().unwrap();
+            context.ee_subscriptions_for_supi(ue)
+        };
+        let unsupported = "UNSUPPORTED_MONITORING_EVENT_TYPE";
+        let events = ["LOCATION_REPORTING", "LOSS_OF_CONECTIVITY"];
+        let (status, body) = ee_create(ue, "nef", &events).await;
+        assert_eq!((status, &body["cause"]), (501, &unsupported.into()));
+        assert!(of_ue().is_empty());
+
+        let events = ["PDN_CONNECTIVITY_STATUS", "ROAMING_STATUS"];
+        let (status, body) = ee_create(ue, "nef", &events).await;
+        assert_eq!(status, 201);
+        let monitored = &body["eeSubscription"]["monitoringConfigurations"];
+        let pdn = serde_json::json!({"0": {"eventType": "PDN_CONNECTIVITY_STATUS"}});
+        assert_eq!(*monitored, pdn);
+        let failed = serde_json::json!({
+            "1": {"eventType": "ROAMING_STATUS", "failedCause": unsupported}
+        });
+        assert_eq!(body["failedMonitoringConfigs"], failed);
+        let id = of_ue()[0].id.clone();
+
+        let patch = |body: serde_json::Value| {
+            let uri = format!("/nudm-ee/v1/{ue}/ee-subscriptions/{id}");
+            let mut req = SbiRequest::patch(uri);
+            req.oauth2_subject = Some("nef".to_string());
+            req.http.content = Some(body.to_string());
+            let id = &id;
+            async move {
+                let resp = handle_ee_modify(ue, id, &req).await;
+                let body = resp.http.content.unwrap_or_default();
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                (resp.status, body)
+            }
+        };
+        let stored = || {
+            let raw: serde_json::Value = serde_json::from_str(&of_ue()[0].raw).unwrap();
+            raw["monitoringConfigurations"].clone()
+        };
+        // One more, and one in place of the one that is there: both stay out.
+        for reference_id in ["2", "0"] {
+            let path = format!("/monitoringConfigurations/{reference_id}");
+            let (status, body) = patch(serde_json::json!([
+                {"op": "add", "path": "/monitoringConfigurations/3",
+                    "value": {"eventType": "LOSS_OF_CONNECTIVITY"}},
+                {"op": "add", "path": path, "value": {"eventType": "CN_TYPE_CHANGE"}},
+            ]))
+            .await;
+            let report = serde_json::json!([{"path": path, "reason": unsupported}]);
+            assert_eq!((status, &body["report"]), (200, &report));
+            let both = serde_json::json!({
+                "0": {"eventType": "PDN_CONNECTIVITY_STATUS"},
+                "3": {"eventType": "LOSS_OF_CONNECTIVITY"},
+            });
+            assert_eq!(stored(), both);
+        }
+        let before = stored();
+        let (status, body) = patch(serde_json::json!({
+            "monitoringConfigurations": {"0": {"eventType": "CN_TYPE_CHANGE"}}
+        }))
+        .await;
+        assert_eq!((status, &body["cause"]), (501, &unsupported.into()));
+        assert_eq!(stored(), before);
+        clear_ee_subscription(&id);
+    }
+
+    /// #2789: a GPSI stands for its UE; an unknown one and a group are refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_ee_subscription_for_a_gpsi_is_for_its_ue() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr_server, store) = start_mock_udr_context_data().await;
+        let (supi, gpsi) = ("imsi-001010000002789", "msisdn-4912789");
+        store.lock().unwrap().insert(
+            format!("/nudr-dr/v2/subscription-data/{gpsi}/identity-data"),
+            serde_json::json!({"supiList": [supi], "gpsiList": [gpsi]}),
+        );
+        let loss = ["LOSS_OF_CONNECTIVITY"];
+        let (status, body) = ee_create(gpsi, "nef", &loss).await;
+        assert_eq!(status, 201);
+        let of_ue = |supi: &str| {
+            let ctx = udm_self();
+            let context = ctx.read().unwrap();
+            context.ee_subscriptions_for_supi(supi)
+        };
+        let subs = of_ue(supi);
+        let id = body["eeSubscription"]["subscriptionId"].as_str().unwrap();
+        assert_eq!(subs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [id]);
+        assert!(of_ue("imsi-001010000002790").is_empty());
+        clear_ee_subscription(id);
+
+        for (ue, want) in [
+            ("extid-nobody@example.org", (404, "USER_NOT_FOUND")),
+            ("4912789", (404, "USER_NOT_FOUND")),
+            ("extgroupid-fleet@example.org", (501, "NOT_SUPPORTED")),
+        ] {
+            let (status, body) = ee_create(ue, "nef", &loss).await;
+            assert_eq!((status, body["cause"].as_str().unwrap()), want, "{ue}");
+        }
         udr_server.stop().await.expect("udr stops");
+        assert_eq!(ee_create(gpsi, "nef", &loss).await.0, 503);
+        assert!(of_ue(supi).is_empty());
+    }
+
+    /// #2788: the request over the limit is refused, for the consumer that is at it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn ee_subscriptions_are_limited() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        udm_self().write().unwrap().set_max_ue(1);
+        let ue = "imsi-001010000002788";
+        let event = ["PDN_CONNECTIVITY_STATUS"];
+        for (consumer, status) in [("a", 201), ("a", 201), ("a", 500), ("b", 201)] {
+            assert_eq!(
+                ee_create(ue, consumer, &event).await.0,
+                status,
+                "{consumer}"
+            );
+        }
+        assert_eq!(
+            ee_create(ue, "a", &event).await.1["cause"],
+            "INSUFFICIENT_RESOURCES"
+        );
+        let held = udm_self().read().unwrap().ee_subscriptions_for_supi(ue);
+        assert_eq!(held.len(), 3);
+        for sub in held {
+            clear_ee_subscription(&sub.id);
+        }
+        udm_context_init(64, 64);
+        udm_self().write().unwrap().set_max_ue(64);
     }
 
     /// Criterion 3: every remaining TS 29.503 per-SUPI SDM data set is ROUTED, and

@@ -1,16 +1,17 @@
-//! DCCF global context and subscription/analytics-context registry
+//! DCCF global context and subscription registry
 //!
 //! Tracks:
 //! - Data subscriptions (consumers subscribing to network events)
-//! - Analytics context bindings (pairing subscriptions with analytics consumers)
+//! - Producer subscriptions held on their behalf
 //! - Fan-out state (which consumer URIs should receive a given notification)
 
 use nextgcore_sbi::callback_auth::CallbackToken;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::watch;
 
-use crate::data_mgmt::{DataManagementSubsc, SubscriptionScope};
+use crate::data_mgmt::{DataManagementSubsc, DataSource, SubscriptionScope};
 
 /// A registered data-management subscription (#112).
 ///
@@ -44,9 +45,9 @@ pub struct DccfSubscription {
 /// (#112, TS 23.288 §5A.2 — the coordination the DCCF exists to perform).
 #[derive(Debug, Clone)]
 pub struct ProducerSubscription {
-    /// The `(events, target)` scope this producer subscription covers. Two
-    /// consumers with the same scope share one producer subscription, which is
-    /// the de-duplication that reduces producer load.
+    /// The data specification and target this producer subscription covers. Two
+    /// consumers with the same one share the producer subscription, which is the
+    /// de-duplication that reduces producer load.
     pub scope: SubscriptionScope,
     /// Producer NF instance the subscription was created on.
     pub producer_id: String,
@@ -60,6 +61,9 @@ pub struct ProducerSubscription {
     /// Which claim created this entry (#1747 review): a late record or abandon of an
     /// earlier claim of the same scope never acts on it.
     pub claim_seq: u64,
+    /// Told `true` once the producer has created it; dropped with the entry when
+    /// the create fails (#2899). Consumers that joined in flight wait on it.
+    pub created: Arc<watch::Sender<bool>>,
     /// Consumer subscription ids currently relying on it. The producer
     /// subscription is removed when this empties — refcounting, so one
     /// consumer's unsubscribe cannot cut off another's data.
@@ -72,9 +76,6 @@ struct DccfContext {
     subscriptions: HashSet<String>,
     /// Subscription metadata (ID -> callback URI)
     subscription_map: HashMap<String, DccfSubscription>,
-    /// Active analytics context IDs (Ndccf_ContextDocument) -> the verified
-    /// consumer that created it (#1909), `None` when created anonymously (`dev`).
-    analytics_contexts: HashMap<String, Option<String>>,
     /// Producer subscriptions the DCCF holds on consumers' behalf, keyed by a
     /// canonical form of their scope (#112).
     producer_subs: HashMap<String, ProducerSubscription>,
@@ -119,7 +120,6 @@ pub fn dccf_context_init(max_subscriptions: usize) {
         Mutex::new(DccfContext {
             subscriptions: HashSet::new(),
             subscription_map: HashMap::new(),
-            analytics_contexts: HashMap::new(),
             producer_subs: HashMap::new(),
             max_subscriptions,
             fanout_count: 0,
@@ -140,7 +140,7 @@ pub fn dccf_context_add_subscription(sub_id: String) -> bool {
 /// Registers a new subscription with a consumer callback URI.
 /// Returns false if capacity is exhausted.
 ///
-/// Kept for the `Ndccf_ContextDocument` side and the pre-#112 tests. A
+/// Kept for the pre-#112 tests. A
 /// subscription registered this way has an EMPTY scope, so it receives nothing
 /// from the keyed fan-out — see `dccf_context_fanout_notify`.
 pub fn dccf_context_add_subscription_with_uri(sub_id: String, notify_uri: String) -> bool {
@@ -155,8 +155,7 @@ pub fn dccf_context_add_subscription_with_uri(sub_id: String, notify_uri: String
 }
 
 /// Store a fully-populated subscription record (#112). Returns false when
-/// capacity is exhausted; replaces an existing record with the same id, which is
-/// what `PUT` needs.
+/// capacity is exhausted. A `PUT` goes through [`dccf_context_replace_subscription`].
 pub fn dccf_context_store_subscription(sub: DccfSubscription) -> bool {
     let mut c = ctx().lock().unwrap();
     let replacing = c.subscriptions.contains(&sub.id);
@@ -182,6 +181,34 @@ pub fn dccf_context_store_subscription(sub: DccfSubscription) -> bool {
     c.subscription_map.insert(sub.id.clone(), sub.clone());
     c.subscriptions.insert(sub.id);
     true
+}
+
+/// What became of a replacement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Replacement {
+    /// The record is the new one.
+    Done,
+    /// The subscription was deleted meanwhile.
+    Gone,
+    /// Another update was applied meanwhile.
+    Changed,
+}
+
+/// Replace a subscription that still exists with the scope `seen`, in one step
+/// (#2908): a `PUT` never brings a deleted subscription back.
+pub fn dccf_context_replace_subscription(
+    seen: &SubscriptionScope,
+    sub: DccfSubscription,
+) -> Replacement {
+    let mut c = ctx().lock().unwrap();
+    match c.subscription_map.get_mut(&sub.id) {
+        None => Replacement::Gone,
+        Some(stored) if stored.scope != *seen => Replacement::Changed,
+        Some(stored) => {
+            *stored = sub;
+            Replacement::Done
+        }
+    }
 }
 
 /// The stored record for a subscription id.
@@ -223,57 +250,13 @@ pub fn dccf_context_subscription_count() -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Analytics context management (Ndccf_ContextDocument_Create)
-// ---------------------------------------------------------------------------
-
-/// Registers an analytics context binding.
-#[cfg(test)]
-pub fn dccf_context_add_analytics_context(ctx_id: String) {
-    dccf_context_add_analytics_context_owned(ctx_id, None);
-}
-
-/// Registers an analytics context binding created by `owner` (#1909).
-pub fn dccf_context_add_analytics_context_owned(ctx_id: String, owner: Option<String>) {
-    ctx()
-        .lock()
-        .unwrap()
-        .analytics_contexts
-        .insert(ctx_id, owner);
-}
-
-/// Returns true if the analytics context exists.
-pub fn dccf_context_has_analytics_context(ctx_id: &str) -> bool {
-    ctx()
-        .lock()
-        .unwrap()
-        .analytics_contexts
-        .contains_key(ctx_id)
-}
-
-/// The consumer an analytics context was created by: `None` when it does not
-/// exist, `Some(owner)` when it does (#1909).
-pub fn dccf_context_analytics_context_owner(ctx_id: &str) -> Option<Option<String>> {
-    ctx()
-        .lock()
-        .unwrap()
-        .analytics_contexts
-        .get(ctx_id)
-        .cloned()
-}
-
-/// Removes an analytics context binding.
-pub fn dccf_context_remove_analytics_context(ctx_id: &str) {
-    ctx().lock().unwrap().analytics_contexts.remove(ctx_id);
-}
-
-// ---------------------------------------------------------------------------
 // Fan-out (Ndccf_DataManagement_Notify)
 // ---------------------------------------------------------------------------
 
 // The notify path fans out with [`dccf_context_fanout_for_token`], below.
 
-/// Pre-#112 unkeyed fan-out, retained only for the `Ndccf_ContextDocument`
-/// tests that predate scoping. Returns every subscriber with a callback URI.
+/// Pre-#112 unkeyed fan-out, retained only for the tests that
+/// predate scoping. Returns every subscriber with a callback URI.
 ///
 /// Not used by the `Ndccf_DataManagement` notify path any more — that is
 /// [`dccf_context_fanout_for_token`]. Left as `cfg(test)` so it cannot be
@@ -302,17 +285,11 @@ pub fn dccf_context_fanout_notify(body: &str) -> Vec<(String, String)> {
 // #112: producer-subscription coordination (TS 23.288 §5A.2)
 // ---------------------------------------------------------------------------
 
-/// Canonical key for a scope, so two consumers asking for the same
-/// `(events, target)` map to one producer subscription.
-///
-/// The events are a `BTreeSet`, so the key is order-independent: two consumers
-/// naming the same events in a different order must share, not duplicate.
-pub fn scope_key(scope: &SubscriptionScope) -> String {
-    format!(
-        "{}|{}",
-        scope.events.iter().cloned().collect::<Vec<_>>().join(","),
-        scope.target.as_deref().unwrap_or("")
-    )
+/// The key of a producer subscription: the target and the whole data
+/// specification (#2898). Keyed on the events and the target alone, a consumer got
+/// the data of the UE another one had asked for. It names UEs: never log it.
+fn scope_key(scope: &SubscriptionScope) -> String {
+    format!("{}|{}", scope.target.as_deref().unwrap_or(""), scope.spec)
 }
 
 /// Outcome of claiming a producer subscription for a consumer.
@@ -324,6 +301,8 @@ pub enum ProducerClaim {
     Reused {
         /// The producer NF instance already subscribed to.
         producer_id: String,
+        /// `true` once the producer has created it; closed when the create fails.
+        created: watch::Receiver<bool>,
     },
     /// No producer subscription covered this scope. One is now held in flight for
     /// it, with this token (#1518), so a concurrent claim for the same scope reuses
@@ -356,12 +335,14 @@ pub fn dccf_context_claim_producer_sub(
         Some(existing) => {
             existing.consumers.insert(consumer_id.to_string());
             log::info!(
-                "[DCCF] reusing producer subscription on {} for scope {key} ({} consumers)",
+                "[DCCF] reusing producer subscription on {} for {:?} ({} consumers)",
                 existing.producer_id,
+                existing.scope.events,
                 existing.consumers.len()
             );
             ProducerClaim::Reused {
                 producer_id: existing.producer_id.clone(),
+                created: existing.created.subscribe(),
             }
         }
         None => {
@@ -378,6 +359,7 @@ pub fn dccf_context_claim_producer_sub(
                     resource_uri: None,
                     notify_token: notify_token.clone(),
                     claim_seq,
+                    created: Arc::new(watch::Sender::new(false)),
                     consumers: HashSet::from([consumer_id.to_string()]),
                 },
             );
@@ -403,10 +385,12 @@ pub fn dccf_context_record_producer_sub(
     match c.producer_subs.get_mut(&key) {
         Some(entry) if entry.claim_seq == claim_seq && entry.resource_uri.is_none() => {
             log::info!(
-                "[DCCF] created producer subscription on {} for scope {key}",
-                entry.producer_id
+                "[DCCF] created producer subscription on {} for {:?}",
+                entry.producer_id,
+                entry.scope.events
             );
             entry.resource_uri = Some(resource_uri);
+            entry.created.send_replace(true);
             true
         }
         _ => false,
@@ -414,10 +398,9 @@ pub fn dccf_context_record_producer_sub(
 }
 
 /// The create of claim `claim_seq` for `scope` failed or was cancelled: forget the
-/// entry, its token with it, if it is still that claim's and still in flight. Its
-/// consumers keep their own subscriptions, but no producer data comes for them
-/// until a later consumer's claim of the scope creates one (a Limit). Returns the
-/// consumer ids that relied on it.
+/// entry, its token with it, if it is still that claim's and still in flight. The
+/// consumers that wait for it are refused (#2899). Returns the consumer ids that
+/// relied on it.
 pub fn dccf_context_abandon_producer_sub(scope: &SubscriptionScope, claim_seq: u64) -> Vec<String> {
     let key = scope_key(scope);
     let mut c = ctx().lock().unwrap();
@@ -483,6 +466,18 @@ pub fn dccf_context_fanout_for_token(
     Some(targets)
 }
 
+/// The kind of source of the producer subscription holding `token`.
+pub fn dccf_context_source_for_token(token: &str) -> Option<DataSource> {
+    let c = ctx().lock().unwrap();
+    let mut found = None;
+    for p in c.producer_subs.values() {
+        if p.notify_token.matches(token) {
+            found = p.scope.source;
+        }
+    }
+    found
+}
+
 /// The producer NF instance of the producer subscription holding `token` (#1518).
 pub fn dccf_context_producer_for_token(token: &str) -> Option<String> {
     let c = ctx().lock().unwrap();
@@ -495,27 +490,49 @@ pub fn dccf_context_producer_for_token(token: &str) -> Option<String> {
     found
 }
 
-/// Release a consumer's claim. Returns the producer subscription to DELETE when
-/// this was its last consumer — refcounted, so one consumer's unsubscribe cannot
-/// cut off another's data.
-pub fn dccf_context_release_producer_sub(consumer_id: &str) -> Option<ProducerSubscription> {
+/// Release every claim of a consumer whose subscription ended. Returns the producer
+/// subscriptions to DELETE, those it was the last consumer of: refcounted, so one
+/// consumer's unsubscribe cannot cut off another's data. More than one while a
+/// `PUT` moves the consumer to another.
+pub fn dccf_context_release_producer_subs(consumer_id: &str) -> Vec<ProducerSubscription> {
     let mut c = ctx().lock().unwrap();
-    let mut orphaned_key = None;
-    for (key, sub) in c.producer_subs.iter_mut() {
-        if sub.consumers.remove(consumer_id) && sub.consumers.is_empty() {
-            orphaned_key = Some(key.clone());
-            break;
+    let keys: Vec<String> = c.producer_subs.keys().cloned().collect();
+    keys.iter()
+        .filter_map(|key| c.release(key, consumer_id))
+        .collect()
+}
+
+/// Release a consumer's claim of `scope`, unless its subscription has that scope
+/// (#2902). Returns the producer subscription to DELETE, as
+/// [`dccf_context_release_producer_subs`] does.
+pub fn dccf_context_release_unused_claim(
+    consumer_id: &str,
+    scope: &SubscriptionScope,
+) -> Option<ProducerSubscription> {
+    let mut c = ctx().lock().unwrap();
+    if c.subscription_map
+        .get(consumer_id)
+        .is_some_and(|sub| sub.scope == *scope)
+    {
+        return None;
+    }
+    c.release(&scope_key(scope), consumer_id)
+}
+
+impl DccfContext {
+    fn release(&mut self, key: &str, consumer_id: &str) -> Option<ProducerSubscription> {
+        let entry = self.producer_subs.get_mut(key)?;
+        if !entry.consumers.remove(consumer_id) || !entry.consumers.is_empty() {
+            return None;
         }
-    }
-    let key = orphaned_key?;
-    let removed = c.producer_subs.remove(&key);
-    if let Some(sub) = &removed {
+        let removed = self.producer_subs.remove(key)?;
         log::info!(
-            "[DCCF] last consumer for scope {key} released; deleting producer subscription {:?}",
-            sub.resource_uri
+            "[DCCF] last consumer for {:?} on {} released",
+            removed.scope.events,
+            removed.producer_id
         );
+        Some(removed)
     }
-    removed
 }
 
 /// Test-only (#1755): the producer resource URI recorded for `scope`, once the
@@ -545,9 +562,8 @@ pub fn dccf_context_final() {
     if let Some(ctx) = CONTEXT.get() {
         let c = ctx.lock().unwrap();
         log::info!(
-            "[DCCF] final stats: subscriptions={} analytics_contexts={} fanout_count={}",
+            "[DCCF] final stats: subscriptions={} fanout_count={}",
             c.subscriptions.len(),
-            c.analytics_contexts.len(),
             c.fanout_count,
         );
     }
@@ -571,7 +587,6 @@ mod tests {
             Mutex::new(DccfContext {
                 subscriptions: HashSet::new(),
                 subscription_map: HashMap::new(),
-                analytics_contexts: HashMap::new(),
                 producer_subs: HashMap::new(),
                 max_subscriptions: 16,
                 fanout_count: 0,
@@ -588,16 +603,6 @@ mod tests {
         assert!(dccf_context_remove_subscription("sub-1"));
         assert!(!dccf_context_has_subscription("sub-1"));
         assert!(!dccf_context_remove_subscription("sub-1")); // already gone
-    }
-
-    #[test]
-    fn test_analytics_context_lifecycle() {
-        let _g = TEST_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-        init();
-        dccf_context_add_analytics_context("ctx-1".into());
-        assert!(dccf_context_has_analytics_context("ctx-1"));
-        dccf_context_remove_analytics_context("ctx-1");
-        assert!(!dccf_context_has_analytics_context("ctx-1"));
     }
 
     #[test]

@@ -371,6 +371,36 @@ async fn read_prior_amf_registration(
         .or_else(|| cached_prior_amf_registration(supi, access)))
 }
 
+/// The `UeContextInAmfData` of `supi` (TS 29.503 §6.1.6.2, `amfInfo` and
+/// `epsInterworkingInfo`), from both access registrations; `None` without one. Of a
+/// registration nothing else leaves the UDM here, its callback URIs least of all
+/// (#2784). `Err`: the UDR could not answer, so it is not known (#3163).
+pub(crate) async fn ue_context_in_amf_data(
+    supi: &str,
+    client: &UdrClient,
+) -> Result<Option<Value>, SbiResponse> {
+    let mut data = json!({});
+    let mut amfs = Vec::new();
+    for access in [UecmAccess::ThreeGpp, UecmAccess::Non3Gpp] {
+        let Some(stored) = read_context_resource(supi, client, access.amf_resource()).await? else {
+            continue;
+        };
+        amfs.push(json!({
+            "amfInstanceId": stored["amfInstanceId"],
+            "guami": stored["guami"],
+            "accessType": access.access_type(),
+        }));
+        if let Some(info) = stored.get("epsInterworkingInfo") {
+            data["epsInterworkingInfo"] = info.clone();
+        }
+    }
+    if amfs.is_empty() {
+        return Ok(None);
+    }
+    data["amfInfo"] = json!(amfs);
+    Ok(Some(data))
+}
+
 /// The AMF registered for `supi` over 3GPP access: from its context, else from
 /// the UDR, since the context may have gone (#2769). `Err`: the UDR could not
 /// answer, so it is not known whether there is one.

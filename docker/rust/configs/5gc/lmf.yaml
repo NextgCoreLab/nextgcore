@@ -22,6 +22,8 @@ lmf:
   #       lat: 37.5665
   #       lon: 126.9780
   #       height: 38.0      # optional, metres above the WGS-84 ellipsoid
+  #       nrCgi: 001-01-000000010   # with coverageRadius: lets Cell ID use the cell
+  #       coverageRadius: 800       # metres
   #   trps:
   #     - id: trp-1
   #       lat: 37.5670

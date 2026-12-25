@@ -28,6 +28,8 @@ pub mod cause {
     /// positioning procedure."
     pub const UNREACHABLE_USER: &str = "UNREACHABLE_USER";
     pub const POSITIONING_DENIED: &str = "POSITIONING_DENIED";
+    /// 403: "The UE cannot be paged during the UE Unaware Positioning procedure."
+    pub const PAGING_NOT_ALLOWED: &str = "PAGING_NOT_ALLOWED";
     /// TS 29.572 Table 6.1.7.3-1 (specs/29572-j60.txt:7643): 500 Internal
     /// Server Error — "The positioning procedure failed."
     pub const POSITIONING_FAILED: &str = "POSITIONING_FAILED";
@@ -153,6 +155,42 @@ pub struct InputData {
     /// #557: the UEs the result is relative to (yaml:579-583, `RelatedUe`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub related_ues: Option<Vec<RelatedUe>>,
+    /// The LCS capability of the UE (`UeLcsCapability`), #3089.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ue_lcs_cap: Option<UeLcsCapability>,
+    /// UE Unaware Positioning is required (TS 23.273 §5.12), #3090.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ue_unaware_ind: Option<bool>,
+}
+
+/// `UeLcsCapability` (TS 29.572 §6.1.6.2.23): the member this LMF acts on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UeLcsCapability {
+    /// Whether the UE supports LPP; `true` when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lpp_support: Option<bool>,
+}
+
+impl InputData {
+    /// Whether LPP messages may be sent to the UE. TS 29.572 §5.2.2.2.2: "If UE
+    /// LCS Capability is received in the request indicating LPP is not supported
+    /// by the UE, the LMF shall not send LPP messages to the UE in subsequent
+    /// positioning procedures." Nor is a UE that must not notice (#3090).
+    pub fn lpp_allowed(&self) -> bool {
+        let supported = self
+            .ue_lcs_cap
+            .as_ref()
+            .and_then(|c| c.lpp_support)
+            .unwrap_or(true);
+        supported && !self.ue_unaware()
+    }
+
+    /// Whether the UE must not take part in, or be paged for, its positioning
+    /// (`ueUnawareInd`; TS 23.273 §5.12).
+    pub fn ue_unaware(&self) -> bool {
+        self.ue_unaware_ind == Some(true)
+    }
 }
 
 impl InputData {
@@ -436,8 +474,9 @@ pub struct EventReportMessage {
     pub event_content: serde_json::Value,
 }
 
-/// `LocContextData` — POST /location-context-transfer request body (TS 29.572 §6.1.4.5.2).
-/// M: amfId, ldrType, hgmlcCallBackURI, ldrReference, eventReportMessage.
+/// `LocContextData` — POST /location-context-transfer request body (TS 29.572
+/// §6.1.6.2.30). M: amfId, ldrType, hgmlcCallBackURI, ldrReference,
+/// eventReportMessage. Only the IEs lmfd uses are typed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocContextData {
@@ -447,10 +486,20 @@ pub struct LocContextData {
     pub hgmlc_call_back_uri: String,
     pub ldr_reference: String,
     pub event_report_message: EventReportMessage,
+    #[serde(rename = "locationQoS", skip_serializing_if = "Option::is_none")]
+    pub location_qos: Option<LocationQoS>,
+    #[serde(rename = "supportedGADShapes", skip_serializing_if = "Option::is_none")]
+    pub supported_gad_shapes: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supi: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpsi: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub periodic_event_info: Option<PeriodicEventInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecgi: Option<Ecgi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ncgi: Option<Ncgi>,
 }
 
 /// `LocMeasurementReq` — POST /measure-location request body (TS 29.572 §6.1.4.6.2).

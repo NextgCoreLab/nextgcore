@@ -204,6 +204,16 @@ pub struct NefMonitoringSubscription {
     /// made at TA level.
     #[serde(default)]
     pub cell_location: bool,
+    /// #3018: `monitorExpireTime` in UNIX seconds: the subscription ends then.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// #3018: how many more reports the AF gets, with a `maximumNumberOfReports`.
+    #[serde(default)]
+    pub reports_left: Option<u32>,
+    /// Stored while its southbound subscribe is still on the way, so that a report which
+    /// arrives before the answer is not lost. Not persisted until the answer is there.
+    #[serde(skip)]
+    pub establishing: bool,
 }
 
 impl NefMonitoringSubscription {
@@ -247,7 +257,22 @@ impl NefMonitoringSubscription {
             southbound_expiry: None,
             northbound_api: crate::NorthboundApi::default(),
             cell_location: false,
+            expires_at: None,
+            reports_left: None,
+            establishing: false,
         }
+    }
+
+    /// Record when it ends by itself (#3018).
+    pub fn with_limits(mut self, limits: crate::report_limits::ReportLimits) -> Self {
+        self.expires_at = limits.expires_at;
+        self.reports_left = limits.max_reports;
+        self
+    }
+
+    /// Whether its `monitorExpireTime` has passed (#3018).
+    pub fn has_expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
     }
 
     /// Record that the leg asks for cell changes (#2323).
@@ -600,7 +625,7 @@ impl NefContext {
         let subs: Vec<NefMonitoringSubscription> = self
             .subscriptions
             .read()
-            .map(|m| m.values().cloned().collect())
+            .map(|m| m.values().filter(|s| !s.establishing).cloned().collect())
             .unwrap_or_default();
         let txns: Vec<NefTriggerTransaction> = self
             .transactions
@@ -806,6 +831,56 @@ impl NefContext {
         removed
     }
 
+    /// The southbound subscribe of `id` is deferred, or it needs none: keep `pending` for
+    /// the reconciler.
+    pub fn subscription_defer(&self, id: &str, pending: Option<PendingSouthbound>) {
+        if let Some(sub) = self
+            .subscriptions
+            .write()
+            .ok()
+            .as_mut()
+            .and_then(|subs| subs.get_mut(id))
+        {
+            sub.pending = pending;
+            sub.establishing = false;
+        }
+        self.persist();
+    }
+
+    /// #3018: take up to `reports` of the reports subscription `id` has left. Returns how
+    /// many may go to the AF, and whether they are the last. A subscription without a
+    /// maximum gives all of them.
+    pub fn subscription_claim_reports(&self, id: &str, reports: usize) -> (usize, bool) {
+        let claimed = {
+            let Ok(mut subs) = self.subscriptions.write() else {
+                return (0, false);
+            };
+            let Some(sub) = subs.get_mut(id) else {
+                return (0, false);
+            };
+            let Some(left) = sub.reports_left.as_mut().filter(|_| reports > 0) else {
+                return (reports, false);
+            };
+            let granted = reports.min(*left as usize);
+            *left -= granted as u32;
+            (granted, granted > 0 && *left == 0)
+        };
+        self.persist();
+        claimed
+    }
+
+    /// #3018: the subscriptions that are over at `now`: expired, or with no report left (a
+    /// stop between the last report and the removal).
+    pub fn subscriptions_over(&self, now: u64) -> Vec<NefMonitoringSubscription> {
+        let Ok(subs) = self.subscriptions.read() else {
+            return Vec::new();
+        };
+        subs.values()
+            .filter(|s| s.has_expired(now) || s.reports_left == Some(0))
+            .cloned()
+            .collect()
+    }
+
     /// Every subscription whose southbound leg is still deferred, oldest first
     /// (issue #111). The reconciler's work list.
     ///
@@ -845,6 +920,7 @@ impl NefContext {
                     sub.southbound = Some(southbound);
                     sub.southbound_expiry = expiry;
                     sub.pending = None;
+                    sub.establishing = false;
                     true
                 }
                 None => false,
