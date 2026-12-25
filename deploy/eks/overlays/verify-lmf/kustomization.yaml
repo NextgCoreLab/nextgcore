@@ -5,7 +5,8 @@
 #   VERIFY_CASE=cell k8s/demo-check.sh verify-lmf      one of them (scenario.sh)
 #
 #   lmf.yaml           lmfd of the stock image, with one configured cell
-#   scenario.sh        the run; see its header
+#   scenario.sh        the run; see its header. Case `event` uses the gNB and the UE of the demo
+#                      base; the UE needs nextgsim#974
 #   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
 #
 # No Service, no published port, no privilege, no host path and no node change, so EKS,
