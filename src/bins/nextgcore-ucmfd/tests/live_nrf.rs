@@ -48,11 +48,12 @@ fn nrfd_bin() -> Option<PathBuf> {
     nrfd.exists().then_some(nrfd)
 }
 
-/// The UCMF profiles the NRF returns for an AMF's discovery, once there is one.
-async fn discover_ucmf(nrf: &SbiClient, deadline: Instant) -> Vec<Value> {
+/// The UCMF profiles the NRF returns for a discovery by `requester`, once there is one.
+async fn discover_ucmf(nrf: &SbiClient, requester: &str, deadline: Instant) -> Vec<Value> {
     loop {
-        let uri = "/nnrf-disc/v1/nf-instances?target-nf-type=UCMF&requester-nf-type=AMF";
-        if let Ok(r) = nrf.send_request(SbiRequest::get(uri)).await {
+        let uri =
+            format!("/nnrf-disc/v1/nf-instances?target-nf-type=UCMF&requester-nf-type={requester}");
+        if let Ok(r) = nrf.send_request(SbiRequest::get(&uri)).await {
             if r.status == 200 {
                 let body: Value = r
                     .http
@@ -114,16 +115,19 @@ async fn ucmfd_registers_with_a_live_nrfd_and_serves_a_transcoded_resolve() {
         .await;
     let ucmf_port = ucmf_proc.port();
 
-    let profiles = discover_ucmf(&nrf, Instant::now() + Duration::from_secs(20)).await;
+    // Each consumer finds the service whose `allowedNfTypes` has it, and not the other
+    // (TS 29.510 ServiceName values; the URI api name of the first is `nucmf-uecm`).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let services = |profile: &Value| -> Vec<Value> {
+        let services = profile["nfServices"].as_array().expect("nfServices");
+        services.iter().map(|s| s["serviceName"].clone()).collect()
+    };
+    let for_nef = discover_ucmf(&nrf, "NEF", deadline).await;
+    assert_eq!(services(&for_nef[0]), ["nucmf-provisioning"]);
+    let profiles = discover_ucmf(&nrf, "AMF", deadline).await;
     let profile = &profiles[0];
     assert_eq!(profile["nfType"], "UCMF");
-    let services = profile["nfServices"].to_string();
-    assert!(
-        // TS 29.510 ServiceName values (the URI api name is `nucmf-uecm`).
-        services.contains("\"nucmf-uecapabilitymanagement\"")
-            && services.contains("\"nucmf-provisioning\""),
-        "both UCMF services are registered: {services}"
-    );
+    assert_eq!(services(profile), ["nucmf-uecapabilitymanagement"]);
     // Drive the UCMF where the NRF says it is.
     let port = profile["nfServices"]
         .as_array()
