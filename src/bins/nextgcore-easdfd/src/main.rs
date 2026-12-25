@@ -59,6 +59,7 @@ mod dns_report;
 mod dns_udp;
 mod dns_wire;
 mod metrics;
+mod smf_watch;
 
 pub use context::*;
 
@@ -167,6 +168,8 @@ struct DnsYaml {
     upstream: Option<String>,
     /// How long a DNS answer waits for the report to the SMF (#3048).
     report_wait_ms: Option<u64>,
+    /// How long an SMF is unknown to the NRF before its DNS contexts are removed (#3049).
+    smf_lost_grace_s: Option<u64>,
     /// DNS/UDP listener overrides (#276). Present only with the `dns-udp`
     /// feature; on a default build these keys are simply ignored, since the
     /// config structs do not deny unknown fields.
@@ -502,6 +505,15 @@ async fn main() -> Result<()> {
         Err(e) => log::warn!("NRF registration not attempted (will operate without NRF): {e}"),
     }
 
+    // #3049: remove the DNS contexts of an SMF that is gone.
+    let _smf_watch = tokio::spawn(smf_watch::run(
+        nrf_uri.clone(),
+        section
+            .and_then(|s| s.dns.as_ref())
+            .and_then(|d| d.smf_lost_grace_s)
+            .map_or(smf_watch::DEFAULT_GRACE, Duration::from_secs),
+    ));
+
     // ---- #276: the DNS/UDP plane ----
     //
     // Started AFTER the SBI server and the NRF registration, so a DNS query can
@@ -720,8 +732,8 @@ fn refuse_non_owner_of_dns_context(
     request: &SbiRequest,
     operation: &str,
 ) -> Option<SbiResponse> {
-    let stored = easdf_self().read().ok()?.dns_context_find(ctx_id)?;
-    owner_binding::refuse_non_owner(stored.owner.as_deref(), request, operation)
+    let owner = easdf_self().read().ok()?.dns_context_owner(ctx_id)?;
+    owner_binding::refuse_non_owner(owner.as_deref(), request, operation)
 }
 
 /// #1865: [`refuse_non_owner_of_dns_context`] for a baseline DNS pattern.
@@ -791,18 +803,25 @@ async fn handle_dns_context_delete(ctx_id: &str, request: &SbiRequest) -> SbiRes
     }
     let ctx = easdf_self();
     let removed = match ctx.read() {
-        Ok(c) => c.dns_context_remove(ctx_id),
+        Ok(c) => {
+            let removed = c.dns_context_remove(ctx_id).is_some();
+            if removed {
+                metrics::CONTEXTS_REMOVED.inc(&["deleted"]);
+            }
+            // #3049: a context removed because its UE address was taken over is gone, as
+            // its SMF wants it to be.
+            removed || c.forget_taken_over(ctx_id)
+        }
         Err(_) => return send_internal_error("EASDF context lock poisoned"),
     };
-    match removed {
-        Some(_) => {
-            log::info!("DNS context removed: id={ctx_id}");
-            SbiResponse::with_status(204)
-        }
-        None => send_not_found(
+    if removed {
+        log::info!("DNS context removed: id={ctx_id}");
+        SbiResponse::with_status(204)
+    } else {
+        send_not_found(
             &format!("DNS context {ctx_id} not found"),
             Some("CONTEXT_NOT_FOUND"),
-        ),
+        )
     }
 }
 
@@ -1753,6 +1772,40 @@ easdf:
             block_on(handle_dns_context_delete(&ctx_id, &delete)).status,
             404
         );
+    }
+
+    #[test]
+    fn a_late_delete_of_a_taken_over_context_is_204_3049() {
+        let _g = lock_globals();
+        reset_context(DnsMissBehavior::NxDomain);
+        let create = || {
+            let mut body = valid_body();
+            body["ueIpv4Address"] = "10.45.0.2".into();
+            let resp = block_on(easdf_sbi_request_handler(create_request(body)));
+            assert_eq!(resp.status, 201);
+            resp.http.get_header("Location").cloned().expect("Location")
+        };
+        let (stale, live) = (create(), create());
+        let delete = |location: &str, smf: &str| {
+            let mut request = SbiRequest::delete(location);
+            request.oauth2_subject = Some(smf.to_string());
+            block_on(easdf_sbi_request_handler(request)).status
+        };
+        assert_eq!(delete(&stale, "5mf00000-3049-4000-8000-00000000000b"), 403);
+        assert_eq!(delete(&stale, TEST_SMF), 204);
+        assert_eq!(delete(&stale, TEST_SMF), 404, "known once");
+        assert_eq!(delete(&live, TEST_SMF), 204);
+
+        let page = metrics::render_prometheus();
+        for name in [
+            "easdf_dns_contexts",
+            "easdf_dns_contexts_limit",
+            "easdf_dns_context_creates_total",
+            "easdf_dns_contexts_removed_total",
+        ] {
+            assert!(nextgcore_metrics::nf::has_series(&page, name), "{name}");
+        }
+        easdf_context_final();
     }
 
     #[test]

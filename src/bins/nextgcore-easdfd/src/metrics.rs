@@ -1,7 +1,7 @@
 //! The EASDF's Prometheus exposition: the families every NF shares
 //! (`nextgcore_metrics::nf`), then the EASDF's own.
 
-use nextgcore_metrics::nf::CounterFamily;
+use nextgcore_metrics::nf::{write_metric, CounterFamily};
 
 /// DNS message reports by result.
 pub static REPORTS: CounterFamily = CounterFamily::new(
@@ -27,7 +27,42 @@ pub static REFUSED_QUERIES: CounterFamily = CounterFamily::new(
     &["reason"],
 );
 
+/// `Neasdf_DNSContext_Create` requests that reached the store.
+pub static CONTEXT_CREATES: CounterFamily = CounterFamily::new(
+    "easdf_dns_context_creates_total",
+    "DNS context creates (TS 29.556), by result: created, refused_full (507)",
+    &["result"],
+);
+
+/// DNS contexts removed, and why.
+pub static CONTEXTS_REMOVED: CounterFamily = CounterFamily::new(
+    "easdf_dns_contexts_removed_total",
+    "DNS contexts removed, by reason: deleted (by the SMF), taken_over (a newer context has \
+     its UE address), smf_lost (its SMF is no longer registered)",
+    &["reason"],
+);
+
 fn render_easdf_families(out: &mut String) {
+    let (contexts, limit) = crate::context::easdf_self()
+        .read()
+        .map(|c| (c.dns_context_count(), c.max_dns_contexts()))
+        .unwrap_or_default();
+    write_metric(
+        out,
+        "easdf_dns_contexts",
+        "gauge",
+        "DNS contexts stored",
+        contexts,
+    );
+    write_metric(
+        out,
+        "easdf_dns_contexts_limit",
+        "gauge",
+        "DNS contexts the EASDF can store (--max-dns-contexts)",
+        limit,
+    );
+    CONTEXT_CREATES.render(out);
+    CONTEXTS_REMOVED.render(out);
     REFUSED_QUERIES.render(out);
     REPORTS.render(out);
     REPORT_WAITS.render(out);

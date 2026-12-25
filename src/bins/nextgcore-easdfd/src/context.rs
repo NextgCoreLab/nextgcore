@@ -9,14 +9,15 @@
 //! NFs (pind, nefd); the EAS map and miss behavior are set once at startup
 //! from the YAML config.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
 
 use crate::dns_report::DEFAULT_REPORT_WAIT;
+use crate::metrics;
 
 /// One static FQDN → EAS mapping entry. An `fqdn` starting with `*.`
 /// matches any subdomain of the remainder (e.g. `*.edge.example.com`
@@ -421,6 +422,9 @@ pub struct EasdfContext {
     /// carries no context id and a linear scan of the context map per query would
     /// put the cost of every DNS answer on the number of live sessions.
     ue_ip_index: RwLock<HashMap<IpAddr, String>>,
+    /// The ID and owner of contexts removed because their UE address was taken over
+    /// (#3049), oldest first, at most `max_dns_contexts`.
+    taken_over: Mutex<VecDeque<(String, Option<String>)>>,
     /// How long a DNS answer waits for the report to the SMF (#3048).
     report_wait: Duration,
     /// Context initialized flag
@@ -437,6 +441,7 @@ impl EasdfContext {
             baseline_patterns: RwLock::new(HashMap::new()),
             baseline_pattern_owners: RwLock::new(HashMap::new()),
             ue_ip_index: RwLock::new(HashMap::new()),
+            taken_over: Mutex::default(),
             report_wait: DEFAULT_REPORT_WAIT,
             initialized: AtomicBool::new(false),
         }
@@ -466,6 +471,9 @@ impl EasdfContext {
         }
         if let Ok(mut index) = self.ue_ip_index.write() {
             index.clear();
+        }
+        if let Ok(mut taken_over) = self.taken_over.lock() {
+            taken_over.clear();
         }
         self.eas_map.clear();
         self.miss_behavior = DnsMissBehavior::default();
@@ -566,32 +574,123 @@ impl EasdfContext {
     }
 
     /// Insert a DNS context, enforcing the capacity cap.
+    ///
+    /// #3049: first removes the contexts whose UE address the new one takes over
+    /// ([`Self::remove_taken_over`]), so those cannot fill the store.
     pub fn dns_context_insert(&self, ctx: EasdfDnsContext) -> Result<(), EasdfContextError> {
         let mut contexts = self
             .dns_contexts
             .write()
             .map_err(|_| EasdfContextError::LockPoisoned)?;
+        self.remove_taken_over(&mut contexts, &ctx);
         if contexts.len() >= self.max_dns_contexts {
+            metrics::CONTEXT_CREATES.inc(&["refused_full"]);
             return Err(EasdfContextError::MaxDnsContextsReached);
         }
         let id = ctx.id.clone();
         let addresses = ctx.ue_addresses.clone();
         contexts.insert(id.clone(), ctx);
         self.ue_ip_index_add(&id, &addresses);
+        metrics::CONTEXT_CREATES.inc(&["created"]);
         log::debug!("EASDF DNS context inserted (id={id})");
         Ok(())
     }
 
+    /// Remove the contexts whose UE address `newer` claims (#3049).
+    ///
+    /// An SMF gives a UE address to one live session at a time, so the older context is
+    /// that of a session that ended, and its DELETE was lost. Only a context of the same
+    /// SMF is removed: a consumer may not remove another one's (#1865). The IDs are
+    /// remembered, so that a DELETE that comes after all is answered 204.
+    fn remove_taken_over(
+        &self,
+        contexts: &mut HashMap<String, EasdfDnsContext>,
+        newer: &EasdfDnsContext,
+    ) {
+        let stale: Vec<String> = newer
+            .ue_addresses
+            .iter()
+            .filter_map(|a| self.dns_context_id_for_source(*a))
+            .filter(|id| *id != newer.id)
+            .filter(|id| contexts.get(id).is_some_and(|c| c.owner == newer.owner))
+            .collect();
+        for id in stale {
+            let Some(old) = contexts.remove(&id) else {
+                continue; // it had two of the addresses
+            };
+            self.ue_ip_index_remove(&id, &old.ue_addresses);
+            metrics::CONTEXTS_REMOVED.inc(&["taken_over"]);
+            log::warn!(
+                "DNS context {id} removed: its UE address now belongs to {}, so its DELETE was \
+                 lost",
+                newer.id
+            );
+            if let Ok(mut taken_over) = self.taken_over.lock() {
+                while taken_over.len() >= self.max_dns_contexts.max(1) {
+                    taken_over.pop_front();
+                }
+                taken_over.push_back((id, old.owner));
+            }
+        }
+    }
+
+    /// The SMF that created DNS context `id`, also when the context was taken over.
+    /// `None` for an ID that is not known.
+    pub fn dns_context_owner(&self, id: &str) -> Option<Option<String>> {
+        if let Some(ctx) = self.dns_context_find(id) {
+            return Some(ctx.owner);
+        }
+        let taken_over = self.taken_over.lock().ok()?;
+        let found = taken_over.iter().find(|(known, _)| known == id);
+        found.map(|(_, owner)| owner.clone())
+    }
+
+    /// Forget a context that was taken over. True when `id` was one.
+    pub fn forget_taken_over(&self, id: &str) -> bool {
+        let Ok(mut taken_over) = self.taken_over.lock() else {
+            return false;
+        };
+        let before = taken_over.len();
+        taken_over.retain(|(known, _)| known != id);
+        taken_over.len() < before
+    }
+
+    /// The SMFs that own a DNS context, each once (#3049).
+    pub fn dns_context_owners(&self) -> Vec<String> {
+        let Ok(contexts) = self.dns_contexts.read() else {
+            return Vec::new();
+        };
+        let owners: std::collections::BTreeSet<&String> =
+            contexts.values().filter_map(|c| c.owner.as_ref()).collect();
+        owners.into_iter().cloned().collect()
+    }
+
+    /// Remove every DNS context of the SMF `owner`; returns how many.
+    pub fn dns_contexts_remove_owned_by(&self, owner: &str) -> usize {
+        let ids: Vec<String> = self
+            .dns_contexts
+            .read()
+            .map(|contexts| {
+                contexts
+                    .values()
+                    .filter(|c| c.owner.as_deref() == Some(owner))
+                    .map(|c| c.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let removed = ids.iter().filter_map(|id| self.dns_context_remove(id));
+        let removed = removed.count();
+        for _ in 0..removed {
+            metrics::CONTEXTS_REMOVED.inc(&["smf_lost"]);
+        }
+        removed
+    }
+
     /// Point every one of `addresses` at `id` (#276).
     ///
-    /// A collision means two contexts claim one UE address. The NEWER one wins
-    /// and the older mapping is dropped with a warn naming both ids: an SMF
-    /// assigns a UE address to exactly one live session at a time, so a collision
-    /// means the earlier context is stale (its delete was lost), and steering the
-    /// live session with a dead session's rules is the worse of the two errors.
-    /// The stale context itself is left in the map — only its claim on the address
-    /// is released — because removing a resource the SMF did not delete would make
-    /// its eventual DELETE 404.
+    /// An address can still have the context of another SMF here
+    /// ([`Self::remove_taken_over`] removed those of the same one). The newer context wins,
+    /// with a warning that names both.
     fn ue_ip_index_add(&self, id: &str, addresses: &[IpAddr]) {
         if addresses.is_empty() {
             return;
@@ -603,9 +702,8 @@ impl EasdfContext {
             if let Some(previous) = index.insert(*addr, id.to_string()) {
                 if previous != id {
                     log::warn!(
-                        "UE address {addr} was claimed by DNS context {previous} and is now \
-                         claimed by {id}; the newer context wins. The older one is stale -- \
-                         its DELETE was lost."
+                        "a UE address was claimed by DNS context {previous} and is now claimed by \
+                         {id} of another SMF; the newer context wins"
                     );
                 }
             }
@@ -684,6 +782,7 @@ impl EasdfContext {
         ctx.id = id.to_string();
         // #1865: a replace never rebinds the context; its creator still owns it.
         ctx.owner = contexts.get(id).and_then(|c| c.owner.clone());
+        self.remove_taken_over(&mut contexts, &ctx);
         let addresses = ctx.ue_addresses.clone();
         let superseded = contexts.insert(id.to_string(), ctx);
         // #276: an update that CHANGES the UE address must release the old claim,
@@ -710,6 +809,11 @@ impl EasdfContext {
         };
         self.ue_ip_index_remove(id, &removed.ue_addresses);
         Some(removed)
+    }
+
+    /// The most DNS contexts stored.
+    pub fn max_dns_contexts(&self) -> usize {
+        self.max_dns_contexts
     }
 
     /// Number of stored DNS contexts (NRF `/load` gauge source).
@@ -1119,37 +1223,60 @@ mod tests {
         );
     }
 
-    /// Two contexts claiming one UE address: the newer wins, and removing the
-    /// STALE one must not un-map the live one.
+    /// #3049: a context whose UE address a newer one of the same SMF claims is removed,
+    /// on create and on update, also when the store is full. Its late DELETE is known, and
+    /// does not touch the live context. A context of another SMF is not removed.
     ///
-    /// That second half is the subtle one. An unconditional `index.remove(addr)`
-    /// on delete would pass every other test here and silently break the live
-    /// session the moment the SMF got round to deleting the context whose delete
-    /// had been lost.
+    /// REVERT-VERIFIED: without `remove_taken_over` the second insert is refused as full.
     #[test]
-    fn a_colliding_ue_address_goes_to_the_newer_context_and_survives_the_stale_delete() {
-        let context = ctx_with_map(8);
-        let stale = ctx_for_ue(&["10.45.0.2"], "*.edge.example.com", "10.60.0.111");
-        let live = ctx_for_ue(&["10.45.0.2"], "*.edge.example.com", "10.60.0.222");
-        let stale_id = stale.id.clone();
-        let live_id = live.id.clone();
+    fn a_context_whose_ue_address_is_taken_over_is_removed_3049() {
+        let context = ctx_with_map(2);
+        let owned = |owner: &str, ue: &str| {
+            ctx_for_ue(&[ue], "*.edge.example.com", "10.60.0.111")
+                .with_owner(Some(owner.to_string()))
+        };
+        let (stale, other) = (owned("smf-a", "10.45.0.2"), owned("smf-b", "10.45.0.3"));
+        let (stale_id, other_id) = (stale.id.clone(), other.id.clone());
         context.dns_context_insert(stale).expect("insert");
-        context.dns_context_insert(live).expect("insert");
+        context.dns_context_insert(other).expect("insert");
 
+        let live = owned("smf-a", "10.45.0.2");
+        let live_id = live.id.clone();
+        context
+            .dns_context_insert(live)
+            .expect("makes its own room");
         let addr: IpAddr = "10.45.0.2".parse().expect("v4");
+        assert!(context.dns_context_find(&stale_id).is_none());
+        assert_eq!(context.dns_context_count(), 2);
         assert_eq!(
             context.dns_context_id_for_source(addr),
-            Some(live_id.clone()),
-            "the newer context wins the address"
+            Some(live_id.clone())
         );
 
-        // The SMF finally deletes the stale context.
-        assert!(context.dns_context_remove(&stale_id).is_some());
+        assert_eq!(
+            context.dns_context_owner(&stale_id),
+            Some(Some("smf-a".into()))
+        );
+        assert!(context.forget_taken_over(&stale_id));
+        assert!(!context.forget_taken_over(&stale_id), "known once");
+        assert_eq!(context.dns_context_owner(&stale_id), None);
         assert_eq!(
             context.dns_context_id_for_source(addr),
-            Some(live_id),
-            "deleting the STALE context must not un-map the live session"
+            Some(live_id.clone())
         );
+
+        // An update to an address of another SMF's context removes nothing.
+        assert!(context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.3")));
+        assert!(context.dns_context_find(&other_id).is_some());
+
+        // An update to an address of an own context removes that one.
+        assert!(context.dns_context_remove(&other_id).is_some());
+        let second = owned("smf-a", "10.45.0.4");
+        let second_id = second.id.clone();
+        context.dns_context_insert(second).expect("insert");
+        assert!(context.dns_context_replace(&live_id, owned("smf-a", "10.45.0.4")));
+        assert!(context.dns_context_find(&second_id).is_none());
+        assert_eq!(context.dns_context_count(), 1);
     }
 
     /// End to end through the resolution entry point the UDP plane calls: the
