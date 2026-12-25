@@ -6085,8 +6085,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let redcap_indication = req_body["redcapIndication"].as_bool().unwrap_or(false);
     let guami = &req_body["guami"];
     let serving_network = &req_body["servingNetwork"];
+    if !crate::context::is_pei(&supi) {
+        log::debug!("{} is {supi}", crate::context::log_ue(&supi));
+    }
     log::info!(
-        "SM Context Create: SUPI={supi}, PSI={pdu_session_id}, SST={sst}, DNN={dnn}, \
+        "SM Context Create: UE={supi}, PSI={pdu_session_id}, SST={sst}, DNN={dnn}, \
          anType={an_type}, ratType={rat_type}, servingNfId={serving_nf_id}, \
          guami={guami}, servingNetwork={serving_network}",
         supi = crate::context::log_ue(&supi)
@@ -8017,7 +8020,7 @@ fn record_serving_amf(sm_context_ref: &str, serving_nf_id: &str, status_uri: &st
     log::info!(
         "SM Context Update for ref={sm_context_ref}: serving AMF is now {serving_nf_id} \
          (status notifications to {})",
-        nextgcore_sbi::log_redact::redact_last_segment(status_uri)
+        nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
     );
 }
 
@@ -11193,7 +11196,7 @@ pub(crate) async fn deactivate_up_toward_failed_path(a: &up_path::Affected, reas
             )
             .unwrap_or_default();
             log::warn!(
-                "{reason}: ref={reference} (SUPI {}, PSI {}): user plane deactivated; N2 \
+                "{reason}: ref={reference} (UE {}, PSI {}): user plane deactivated; N2 \
                  PDU Session Resource Release Command via the AMF",
                 crate::context::log_ue(&binding.supi),
                 binding.psi
@@ -11220,7 +11223,7 @@ pub(crate) async fn release_after_path_failure(a: &up_path::Affected, reason: &s
         match binding.sm_context_status_uri.as_deref() {
             Some(amf_uri) => {
                 log::warn!(
-                    "{reason}: releasing ref={reference} (SUPI {}, PSI {}) with #39",
+                    "{reason}: releasing ref={reference} (UE {}, PSI {}) with #39",
                     crate::context::log_ue(&binding.supi),
                     binding.psi
                 );
@@ -11263,7 +11266,10 @@ async fn send_n2_release_transfer(amf_uri: &str, supi: &str, psi: u8, n2: &[u8])
     use nextgcore_sbi::message::{SbiPart, SbiRequest as SReq};
 
     let Some((host, port)) = policy::split_host_port(amf_uri) else {
-        log::warn!("AMF URI '{amf_uri}' is not a valid URI — skipping N1N2MessageTransfer");
+        log::warn!(
+            "AMF URI '{amf_uri}' is not a valid URI — skipping N1N2MessageTransfer",
+            amf_uri = nextgcore_sbi::log_redact::redact_callback_uri(amf_uri)
+        );
         return;
     };
     let path = format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages");
@@ -11295,7 +11301,7 @@ async fn send_n2_release_transfer(amf_uri: &str, supi: &str, psi: u8, n2: &[u8])
     let _ = state_writer::written().await;
     match client.send_request(request).await {
         Ok(resp) => log::info!(
-            "N1N2MessageTransfer (UP deactivation, SUPI {supi}, PSI {psi}) → {host}:{port}: \
+            "N1N2MessageTransfer (UP deactivation, UE {supi}, PSI {psi}) → {host}:{port}: \
              status={}",
             resp.status,
             supi = crate::context::log_ue(&supi)
@@ -11480,7 +11486,10 @@ async fn send_n1_n2_release_transfer(
     use nextgcore_sbi::message::{SbiPart, SbiRequest as SReq};
 
     let Some((host, port)) = policy::split_host_port(amf_uri) else {
-        log::warn!("AMF URI '{amf_uri}' is not a valid URI — skipping N1N2MessageTransfer");
+        log::warn!(
+            "AMF URI '{amf_uri}' is not a valid URI — skipping N1N2MessageTransfer",
+            amf_uri = nextgcore_sbi::log_redact::redact_callback_uri(amf_uri)
+        );
         return N1Delivery::Pending;
     };
     let path = format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages");
@@ -11956,7 +11965,10 @@ async fn send_n1_n2_paging_request(
     use nextgcore_sbi::message::SbiRequest as SReq;
 
     let Some((host, port)) = policy::split_host_port(amf_uri) else {
-        log::warn!("AMF URI '{amf_uri}' is not a valid URI — skipping the paging request");
+        log::warn!(
+            "AMF URI '{amf_uri}' is not a valid URI — skipping the paging request",
+            amf_uri = nextgcore_sbi::log_redact::redact_callback_uri(amf_uri)
+        );
         return;
     };
 
@@ -12030,7 +12042,7 @@ async fn send_n1_n2_paging_request(
     {
         Ok(resp) => {
             log::info!(
-                "N1N2MessageTransfer (paging, SUPI {supi}, PSI {psi}, QFI {qfi:?}) → \
+                "N1N2MessageTransfer (paging, UE {supi}, PSI {psi}, QFI {qfi:?}) → \
                  {host}:{port}: status={}",
                 resp.status,
                 supi = crate::context::log_ue(&supi)
@@ -12734,14 +12746,17 @@ async fn send_n1_n2_message_transfer(
 
     let Some(uri) = amf_uri else {
         log::warn!(
-            "No AMF callback URI for SUPI {supi} PSI {psi}: cannot transfer the \
+            "No AMF callback URI for UE {supi} PSI {psi}: cannot transfer the \
              5GSM message to the UE",
             supi = crate::context::log_ue(&supi)
         );
         return N1Delivery::Pending;
     };
     let Some((host, port)) = policy::split_host_port(uri) else {
-        log::warn!("AMF URI '{uri}' is not a valid URI — skipping N1N2MessageTransfer");
+        log::warn!(
+            "AMF URI '{uri}' is not a valid URI — skipping N1N2MessageTransfer",
+            uri = nextgcore_sbi::log_redact::redact_callback_uri(uri)
+        );
         return N1Delivery::Pending;
     };
 
@@ -13310,7 +13325,7 @@ async fn send_sm_context_status_notification(
     let Some((host, port)) = policy::split_host_port(status_uri) else {
         log::warn!(
             "smContextStatusUri '{status_uri}' is not a valid URI — skipping notification",
-            status_uri = nextgcore_sbi::log_redact::redact_last_segment(status_uri)
+            status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
         );
         return;
     };
@@ -13326,11 +13341,11 @@ async fn send_sm_context_status_notification(
         Ok(resp) => log::info!(
             "SmContextStatusNotification ({resource_status}) → {status_uri}: status={}",
             resp.status,
-            status_uri = nextgcore_sbi::log_redact::redact_last_segment(status_uri)
+            status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
         ),
         Err(e) => log::warn!(
             "SmContextStatusNotification to {status_uri} failed: {e}",
-            status_uri = nextgcore_sbi::log_redact::redact_last_segment(status_uri)
+            status_uri = nextgcore_sbi::log_redact::redact_callback_uri(status_uri)
         ),
     }
 }
@@ -14162,7 +14177,7 @@ async fn handle_event_subscribe(request: &SbiRequest) -> SbiResponse {
     log::info!(
         "Event subscription {id} created: events={:?} notifUri={} ({} stored)",
         qos_mon_sub.events,
-        nextgcore_sbi::log_redact::redact_last_segment(&qos_mon_sub.notif_uri),
+        nextgcore_sbi::log_redact::redact_callback_uri(&qos_mon_sub.notif_uri),
         event_exposure::count()
     );
     // #2719: `ImmeRep`, the sessions that exist now.
@@ -14773,7 +14788,10 @@ async fn send_n1_n2_modify_transfer(
     use nextgcore_sbi::message::{SbiPart, SbiRequest as SReq};
 
     let Some((host, port)) = policy::split_host_port(amf_uri) else {
-        log::warn!("AMF URI '{amf_uri}' is not a valid URI — skipping N1N2MessageTransfer");
+        log::warn!(
+            "AMF URI '{amf_uri}' is not a valid URI — skipping N1N2MessageTransfer",
+            amf_uri = nextgcore_sbi::log_redact::redact_callback_uri(amf_uri)
+        );
         return;
     };
     let path = format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages");
@@ -14823,7 +14841,7 @@ async fn send_n1_n2_modify_transfer(
         .await
     {
         Ok(resp) => log::info!(
-            "N1N2MessageTransfer (policy modification, SUPI {supi}, PSI {psi}) → \
+            "N1N2MessageTransfer (policy modification, UE {supi}, PSI {psi}) → \
              {host}:{port}: status={}",
             resp.status,
             supi = crate::context::log_ue(&supi)
@@ -15438,7 +15456,7 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
         return false;
     };
     log::warn!(
-        "P-CSCF restoration for ref={sm_context_ref} (SUPI {}, PSI {}): releasing the PDU \
+        "P-CSCF restoration for ref={sm_context_ref} (UE {}, PSI {}): releasing the PDU \
          session with #39 reactivation requested (TS 23.380; no P-CSCF list to update)",
         crate::context::log_ue(&binding.supi),
         binding.psi
@@ -15926,6 +15944,7 @@ mod tests {
     mod event_options;
     mod event_targets;
     mod limits;
+    mod log_identities;
     mod pcc_rules;
     mod policy_triggers;
     mod qos_flows;

@@ -1202,6 +1202,25 @@ sub case_state_file {
     show(path_switch => $r->{status}, tunnel => $n4->{far}{2}{peer}, state_file => $state =~ /\b127\.0\.0\.3\b/ ? 'new' : 'old');
 }
 
+# Two UEs come and go, one with a SUPI and one with a PEI only. What the log has of them.
+sub case_log_identities {
+    my $log = "$arg{dir}/smf.log";
+    my $from = -s $log // 0;
+    start();
+    my $s = session(3323, 5);
+    pcf_notifies($s, 'terminate', { resourceUri => 'http://pcf/x', cause => 'UNSPECIFIED' });
+    run(2);
+    my $gone = release(session(3324, 5))->{status};
+    my $emergency = answer(create(1, 5, requestType => 'INITIAL_EMERGENCY_REQUEST', dnn => 'sos', pei => 'imeisv-3540910000033230', supi => undef));
+    run(1);
+    open my $f, '<', $log or stop("no log: $!");
+    seek $f, $from, 0;
+    my @lines = <$f>;
+    my %name = map { $_ => 1 } map { /\b(ue-[0-9a-f]{8})\b/g } @lines;
+    show(released => $gone, emergency => outcome($emergency), supi => scalar(grep { /00101000000332[34]/ } @lines),
+        pei => scalar(grep { /3540910000033230/ } @lines), names => scalar keys %name);
+}
+
 # The stand-ins against each other, without an SMF, for test-scenario.sh.
 sub case_self_test {
     my %c;

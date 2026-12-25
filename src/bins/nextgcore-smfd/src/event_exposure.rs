@@ -968,7 +968,7 @@ pub(crate) async fn post(uri: &str, body: &str) -> Result<u16, String> {
     let (host, port) = crate::policy::split_host_port(uri).ok_or_else(|| {
         format!(
             "unusable notification URI '{}'",
-            nextgcore_sbi::log_redact::redact_last_segment(uri)
+            nextgcore_sbi::log_redact::redact_callback_uri(uri)
         )
     })?;
     let request = nextgcore_sbi::message::SbiRequest::post(notify_path(uri)).with_body(

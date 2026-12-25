@@ -8,6 +8,7 @@
 #![allow(unused_variables)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Write back the fields of a working copy that the caller changed (#2291). For each
@@ -76,7 +77,7 @@ impl Drop for InterleaveGuard {
     }
 }
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The SMF context's lock type: every map of [`SmfContext`], and the global context
 /// itself (#1178 follow-up 3).
@@ -1736,13 +1737,17 @@ pub fn is_pei(ue: &str) -> bool {
         .any(|kind| ue.starts_with(kind))
 }
 
-/// A UE for a log line: its SUPI, or no more than that it has none. A PEI names a device
-/// for as long as it exists, so it is not logged.
-pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> &str {
-    match ue.as_ref() {
-        pei if is_pei(pei) => "UE without a SUPI",
-        supi => supi,
-    }
+/// A UE for a log line at info or above (#3323): a name that is the same for a SUPI in all
+/// lines of one run of the SMF, and says nothing of it. The key is random and not kept, so
+/// nobody can try the SUPIs one after the other. The line `SM Context Create` at debug
+/// level has the SUPI that belongs to a name.
+pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> String {
+    static KEY: OnceLock<std::hash::RandomState> = OnceLock::new();
+    // The EPC side has the digits only.
+    let ue = ue.as_ref();
+    let ue = ue.strip_prefix("imsi-").unwrap_or(ue);
+    let name = KEY.get_or_init(Default::default).hash_one(ue);
+    format!("ue-{:08x}", name as u32)
 }
 
 /// SMF Context - main context structure for SMF

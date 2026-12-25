@@ -208,14 +208,17 @@ pub async fn create_dns_context(
             match id {
                 Some(id) => {
                     log::info!(
-                        "[{supi}] EASDF DNS context created: id={id} psi={pdu_session_id} dnn={dnn}"
+                        "[{supi}] EASDF DNS context created: id={id} psi={pdu_session_id} \
+                         dnn={dnn}",
+                        supi = crate::context::log_ue(&supi)
                     );
                     Some(id)
                 }
                 None => {
                     log::warn!(
                         "[{supi}] EASDF answered 201 with neither dnsContextId nor a usable \
-                         Location: the context cannot be deleted at release, so it is not recorded"
+                         Location: the context cannot be deleted at release, so it is not recorded",
+                        supi = crate::context::log_ue(&supi)
                     );
                     None
                 }
@@ -225,14 +228,16 @@ pub async fn create_dns_context(
             log::warn!(
                 "[{supi}] EASDF refused the DNS context ({}); the session proceeds without edge \
                  DNS steering",
-                resp.status
+                resp.status,
+                supi = crate::context::log_ue(&supi)
             );
             None
         }
         Err(e) => {
             log::warn!(
                 "[{supi}] EASDF DNS context create failed: {e}; the session proceeds without \
-                 edge DNS steering"
+                 edge DNS steering",
+                supi = crate::context::log_ue(&supi)
             );
             None
         }
@@ -263,7 +268,10 @@ fn easdf_client(host: &str, port: u16) -> std::sync::Arc<SbiClient> {
 pub async fn delete_dns_context(supi: &str, ctx_id: &str) {
     let Some(cfg) = config() else { return };
     let Some((host, port)) = discover_easdf(&cfg.nrf_uri).await else {
-        log::warn!("[{supi}] cannot delete EASDF DNS context {ctx_id}: no EASDF discoverable");
+        log::warn!(
+            "[{supi}] cannot delete EASDF DNS context {ctx_id}: no EASDF discoverable",
+            supi = crate::context::log_ue(&supi)
+        );
         return;
     };
     let client = easdf_client(&host, port);
@@ -271,9 +279,13 @@ pub async fn delete_dns_context(supi: &str, ctx_id: &str) {
     match client.delete(&path).await {
         Ok(resp) => log::info!(
             "[{supi}] EASDF DNS context {ctx_id} deleted (status {})",
-            resp.status
+            resp.status,
+            supi = crate::context::log_ue(&supi)
         ),
-        Err(e) => log::warn!("[{supi}] EASDF DNS context {ctx_id} delete failed: {e}"),
+        Err(e) => log::warn!(
+            "[{supi}] EASDF DNS context {ctx_id} delete failed: {e}",
+            supi = crate::context::log_ue(&supi)
+        ),
     }
 }
 
