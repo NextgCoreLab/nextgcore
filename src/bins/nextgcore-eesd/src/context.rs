@@ -27,7 +27,7 @@ use crate::types::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use uuid::Uuid;
 
 /// Resource collection path for `eees-acrmgntevent` subscriptions (D7); used to
@@ -564,6 +564,8 @@ pub struct EesContext {
     /// EEC contexts (`eees-eeccontextreloc`, TS 29.558 §8.7.2), keyed by the
     /// spec pull key `cntxId` (the `eec-cntx-id` query parameter).
     eec_contexts: RwLock<HashMap<String, EECContext>>,
+    /// #3042: the contexts of EECs that left during an ACR (`crate::eec_context`).
+    left_eec_contexts: Mutex<HashMap<String, EECContext>>,
     /// ACT status subscriptions (`eees-eel-acr/v1/subscriptions`, TS 29.558
     /// §5.11, #106), keyed by the server-minted `subscriptionId`. The spec
     /// `ACTStatusSubsc` body carries no id member, so the key lives only here and
@@ -596,6 +598,7 @@ impl EesContext {
             acr_mgnt_subscriptions: RwLock::new(HashMap::new()),
             acrevents_subscriptions: RwLock::new(HashMap::new()),
             eec_contexts: RwLock::new(HashMap::new()),
+            left_eec_contexts: Mutex::new(HashMap::new()),
             act_status_subscriptions: RwLock::new(HashMap::new()),
             owners: RwLock::new(HashMap::new()),
             max_eas: 0,
@@ -648,6 +651,7 @@ impl EesContext {
         if let Ok(mut ctxs) = self.eec_contexts.write() {
             ctxs.clear();
         }
+        self.left_eec_contexts().clear();
         if let Ok(mut subs) = self.act_status_subscriptions.write() {
             subs.clear();
         }
@@ -888,6 +892,30 @@ impl EesContext {
         let mut regs = self.eec_list();
         regs.retain(|r| !is_expired(r.exp_time.as_deref(), now));
         regs
+    }
+
+    pub(crate) fn left_eec_contexts(&self) -> MutexGuard<'_, HashMap<String, EECContext>> {
+        self.left_eec_contexts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn relocation_limits(&self) -> RelocationLimits {
+        self.limits
+    }
+
+    /// The discovery and ACR events subscriptions for the EEC `eec_id`.
+    pub(crate) fn eec_subscriptions(&self, eec_id: &str) -> Vec<(Owned, String)> {
+        let mut found = Vec::new();
+        if let Ok(subs) = self.disc_subscriptions.read() {
+            let of_eec = subs.iter().filter(|(_, s)| s.eec_id == eec_id);
+            found.extend(of_eec.map(|(id, _)| (Owned::DiscoverySubscription, id.clone())));
+        }
+        if let Ok(subs) = self.acrevents_subscriptions.read() {
+            let of_eec = subs.iter().filter(|(_, s)| s.eec_id == eec_id);
+            found.extend(of_eec.map(|(id, _)| (Owned::AcrEventsSubscription, id.clone())));
+        }
+        found
     }
 
     /// Whether an EEC context held here satisfies `wanted`.
@@ -1133,6 +1161,7 @@ impl EesContext {
         }
         let registration_id = Uuid::new_v4().to_string();
         reg.registration_id = Some(registration_id.clone());
+        crate::eec_context::assign_id(&mut reg);
         // Under the store's lock, so that a second registration sees the holder.
         self.set_owner(Owned::EecRegistration, &registration_id, owner);
         eecs.insert(registration_id.clone(), reg.clone());
@@ -1159,6 +1188,9 @@ impl EesContext {
     }
 
     pub fn eec_deregister(&self, registration_id: &str) -> Option<EecRegistration> {
+        if let Some(reg) = self.eec_find(registration_id) {
+            self.keep_context_for_acr(&reg);
+        }
         let removed = self.eec_registrations.write().ok()?.remove(registration_id);
         if removed.is_some() {
             self.forget_owner(Owned::EecRegistration, registration_id);
@@ -1181,6 +1213,7 @@ impl EesContext {
         if existing.eec_id != reg.eec_id {
             return Err(UpdateError::IdImmutable);
         }
+        crate::eec_context::keep_id(&mut reg, existing);
         reg.registration_id = Some(registration_id.to_string());
         eecs.insert(registration_id.to_string(), reg.clone());
         Ok(reg)
@@ -1214,6 +1247,7 @@ impl EesContext {
         if !may_register(&updated) {
             return Err(UpdateError::EecNotAuthorized);
         }
+        crate::eec_context::keep_id(&mut updated, stored);
         updated.registration_id = Some(registration_id.to_string());
         eecs.insert(registration_id.to_string(), updated.clone());
         Ok(updated)
@@ -1472,6 +1506,9 @@ impl EesContext {
             }
         }
 
+        for reg in self.lapsed_eec(now_epoch) {
+            self.keep_context_for_acr(&reg);
+        }
         if let Ok(mut eecs) = self.eec_registrations.write() {
             let expired: Vec<String> = eecs
                 .iter()
@@ -1550,7 +1587,7 @@ impl EesContext {
             .read()
             .map(|eecs| eecs.values().map(|r| r.eec_id.clone()).collect())
             .unwrap_or_default();
-        let mut removed = 0;
+        let mut removed = self.sweep_left_contexts(now);
         if let Ok(mut ctxs) = self.eec_contexts.write() {
             removed += self.drop_lapsed_contexts(&mut ctxs, &registered, now);
         }
@@ -2645,9 +2682,16 @@ impl EesContext {
         Ok(())
     }
 
-    /// Pull a stored EEC context by its `cntxId` (the `eec-cntx-id` query
-    /// parameter of `PullEecContexts`, yaml:87-92).
+    /// The EEC context `cntxId` (the `eec-cntx-id` query parameter of
+    /// `PullEecContexts`, yaml:87-92): of an EEC registered here (#3042), or one that
+    /// came from another EES.
     pub fn eec_context_pull(&self, cntx_id: &str) -> Option<EECContext> {
+        self.own_eec_context(cntx_id)
+            .or_else(|| self.relocated_eec_context(cntx_id))
+    }
+
+    /// The context `cntxId` that came from another EES.
+    pub(crate) fn relocated_eec_context(&self, cntx_id: &str) -> Option<EECContext> {
         self.eec_contexts.read().ok()?.get(cntx_id).cloned()
     }
 

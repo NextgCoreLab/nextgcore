@@ -125,6 +125,9 @@ mod ecs_role; // #107: the ECS role (EDGE-4 provisioning, EDGE-6 registration, d
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod edge_budget; // nextgsim#471: demo d443a-edge-budget (QOS_MON consumer, budget ranking)
 mod eec;
+mod eec_context; // #3042: the EEC context of a registration
+#[cfg(test)]
+mod eec_context_tests;
 mod eec_policy; // ees.eec_policy: which consumer registers for which UE
 #[cfg(feature = "demo-d443b-eas-lifecycle")]
 mod instantiation; // nextgsim#472: demo d443b-eas-lifecycle (Act 1, instantiation on a discovery miss)
