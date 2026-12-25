@@ -2027,6 +2027,16 @@ impl SbiClient {
                     }
                 }
             }
+            if crate::json_limits::body_nests_too_deeply(&sbi_response.http) {
+                // A file is left to the caller, which reads its bytes.
+                if sbi_response.http.binary_content.is_none() {
+                    return Err(SbiError::InvalidResponse(format!(
+                        "the JSON body has more than {} levels",
+                        crate::json_limits::MAX_JSON_DEPTH
+                    )));
+                }
+                sbi_response.http.content = None;
+            }
         }
 
         Ok(sbi_response)
