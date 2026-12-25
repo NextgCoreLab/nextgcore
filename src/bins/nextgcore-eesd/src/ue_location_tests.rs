@@ -1,0 +1,441 @@
+//! [`crate::ue_location`] over the router, with a NEF that listens on a real socket (#3044).
+
+use super::served_tests::{Rig, APP, EAS, OTHER, UE};
+use super::tests::{bearer_sub, signing_key};
+use super::*;
+use nextgcore_sbi::server::SbiServerConfig;
+use serde_json::{json, Value};
+use std::sync::Mutex;
+
+const API: &str = "eees-uelocation";
+const CB: &str = "http://eas-3044.example/location";
+
+/// What the NEF was asked, and how it answers.
+#[derive(Default)]
+struct NefState {
+    created: Vec<Value>,
+    deleted: Vec<String>,
+    /// Instead of 201.
+    refuse: Option<u16>,
+    /// Reported at once, before the 201.
+    location: Option<Value>,
+}
+
+struct Stack {
+    rig: Rig,
+    rt: tokio::runtime::Runtime,
+    nef: Arc<Mutex<NefState>>,
+    _server: SbiServer,
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        ue_location::clear_for_test();
+        auth::set_callback_exemptions(Vec::new());
+    }
+}
+
+fn cell(id: &str) -> Value {
+    json!({"cellId": id, "trackingAreaId": "00101-1"})
+}
+
+/// The report of the NEF, over the router and without a bearer.
+async fn report(token: &str, body: Value) -> u16 {
+    let path = format!("/{}/{token}", ue_location::ROUTE_ROOT);
+    let request = SbiRequest::post(path).with_body(body.to_string(), "application/json");
+    ees_sbi_request_handler(request).await.status
+}
+
+fn located(location: Value) -> Value {
+    json!({
+        "subscription": "/3gpp-monitoring-event/v1/ees/subscriptions/1",
+        "monitoringEventReports": [
+            {"monitoringType": "LOCATION_REPORTING", "locationInfo": location},
+        ],
+    })
+}
+
+fn token_in(asked: &Value) -> String {
+    let destination = asked["notificationDestination"].as_str().unwrap();
+    let base = "http://ees.example:7777/ees-ue-location-notify/";
+    destination.strip_prefix(base).unwrap().to_string()
+}
+
+async fn answer_as_nef(nef: Arc<Mutex<NefState>>, request: SbiRequest) -> SbiResponse {
+    let path = request.header.uri.clone();
+    let collection = "/3gpp-monitoring-event/v1/ees/subscriptions";
+    if request.header.method == "DELETE" {
+        nef.lock().unwrap().deleted.push(path);
+        return SbiResponse::with_status(204);
+    }
+    assert!(path.ends_with(collection), "{path}");
+    let asked: Value = serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
+    let (n, refuse, location) = {
+        let mut nef = nef.lock().unwrap();
+        nef.created.push(asked.clone());
+        (nef.created.len(), nef.refuse, nef.location.clone())
+    };
+    if let Some(status) = refuse {
+        return SbiResponse::with_status(status);
+    }
+    if let Some(location) = location {
+        assert_eq!(report(&token_in(&asked), located(location)).await, 204);
+    }
+    SbiResponse::with_status(201)
+        .with_header("Location", format!("https://nef.example{collection}/{n}"))
+}
+
+impl Stack {
+    fn new() -> Self {
+        let rig = Rig::new();
+        ue_location::clear_for_test();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let nef: Arc<Mutex<NefState>> = Arc::default();
+        let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        let state = nef.clone();
+        rt.block_on(server.start(move |request| answer_as_nef(state.clone(), request)))
+            .unwrap();
+        let config = format!("ees: {{ue_location: {{nef_uri: 'http://{addr}/exposed'}}}}");
+        let config = ue_location::Config::from_root(&serde_yaml::from_str(&config).unwrap());
+        ue_location::set_config(config.unwrap());
+        ue_location::start(false, "ees.example", 7777);
+        auth::set_callback_exemptions(oauth2_callback_exemptions());
+        notifier::notifier().drain();
+        Self {
+            rig,
+            rt,
+            nef,
+            _server: server,
+        }
+    }
+
+    fn call(&self, who: &str, method: &str, path: &str, body: Value) -> (SbiResponse, Value) {
+        let mut request = SbiRequest::get(format!("/{API}/v1/{path}"))
+            .with_header("Authorization", bearer_sub(&signing_key(), "k1", API, who))
+            .with_body(body.to_string(), "application/json");
+        request.header.method = method.into();
+        let answer = self.rt.block_on(ees_sbi_request_handler(request));
+        let body = answer.http.content.as_deref().unwrap_or("null");
+        let body = serde_json::from_str(body).unwrap();
+        (answer, body)
+    }
+
+    fn subscribe(&self, extra: Value) -> String {
+        let mut body = json!({"easId": APP, "ueId": UE, "notificationDestination": CB});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (answer, stored) = self.call(EAS, "POST", "subscriptions", body.clone());
+        assert_eq!(answer.status, 201, "{stored}");
+        assert_eq!(stored, body);
+        let location = answer.http.get_header("location").unwrap();
+        let id = location.strip_prefix("/eees-uelocation/v1/").unwrap();
+        id.to_string()
+    }
+
+    fn report(&self, token: &str, location: Value) -> u16 {
+        self.rt.block_on(report(token, located(location)))
+    }
+
+    fn sweep(&self) {
+        self.rt.block_on(ue_location::sweep());
+    }
+
+    fn token(&self, n: usize) -> String {
+        token_in(&self.nef.lock().unwrap().created[n])
+    }
+
+    /// The places that the EAS was told since the last call.
+    fn told(&self) -> Vec<Value> {
+        let sent = notifier::notifier().drain().into_iter();
+        sent.filter(|n| n.kind == "LocationNotification" && n.callback_uri == CB)
+            .map(|n| {
+                let events = n.body["locEvs"].as_array().unwrap();
+                assert_eq!(events.len(), 1);
+                assert!(n.body["subId"].is_string());
+                events[0]["locInf"]["cellId"].clone()
+            })
+            .collect()
+    }
+
+    /// The paths deleted at the NEF, once there are `n`.
+    fn deleted(&self, n: usize) -> Vec<String> {
+        for _ in 0..500 {
+            let deleted = self.nef.lock().unwrap().deleted.clone();
+            if deleted.len() >= n {
+                return deleted;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("not deleted at the NEF");
+    }
+}
+
+#[test]
+fn an_eas_reads_where_its_ue_is_3044() {
+    let stack = Stack::new();
+    stack.nef.lock().unwrap().location = Some(cell("c1"));
+    let (answer, body) = stack.call(
+        EAS,
+        "POST",
+        "fetch",
+        json!({"ueId": UE, "gran": "CGI_ECGI", "suppFeat": "1"}),
+    );
+    assert_eq!(answer.status, 200, "{body}");
+    assert_eq!(body, json!({"ueLocation": cell("c1"), "suppFeat": "0"}));
+    let asked = stack.nef.lock().unwrap().created[0].clone();
+    assert_eq!(asked["msisdn"], "served");
+    assert_eq!(asked["monitoringType"], "LOCATION_REPORTING");
+    assert_eq!(asked["accuracy"], "CGI_ECGI");
+    assert_eq!(asked["maximumNumberOfReports"], 1);
+    assert!(asked["monitorExpireTime"].is_string());
+    // The token was for this one report.
+    assert_eq!(stack.report(&token_in(&asked), cell("c2")), 401);
+
+    // The edgeUeId that this EES gave the EAS names the UE too.
+    let id = edge_ue_id::key().unwrap().id(UE, APP);
+    let (answer, _) = stack.call(EAS, "POST", "fetch", json!({"ueId": id}));
+    assert_eq!(answer.status, 200);
+    let other = edge_ue_id::key().unwrap().id(UE, "app.other.example.com");
+    let (answer, _) = stack.call(EAS, "POST", "fetch", json!({"ueId": other}));
+    assert_eq!(answer.status, 403);
+}
+
+#[test]
+fn a_location_is_only_for_the_eas_that_serves_the_ue_3044() {
+    let stack = Stack::new();
+    stack.nef.lock().unwrap().location = Some(cell("c1"));
+    let other_ue = "msisdn-491700000009";
+    for (who, ue) in [(OTHER, UE), (EAS, other_ue)] {
+        let (answer, _) = stack.call(who, "POST", "fetch", json!({"ueId": ue}));
+        assert_eq!(answer.status, 403);
+        let body = json!({"easId": APP, "ueId": ue, "notificationDestination": CB});
+        let (answer, _) = stack.call(who, "POST", "subscriptions", body);
+        assert_eq!(answer.status, 403);
+    }
+    assert!(stack.nef.lock().unwrap().created.is_empty(), "not asked");
+
+    let id = stack.subscribe(json!({}));
+    for method in ["GET", "PUT", "PATCH", "DELETE"] {
+        assert_eq!(stack.call(OTHER, method, &id, json!({})).0.status, 403);
+    }
+    assert_eq!(stack.told(), ["c1"]);
+
+    // Its registration is gone: no report goes out, and the NEF is told.
+    {
+        let ctx = ees_self();
+        let ctx = ctx.read().unwrap();
+        for (registration, _, _) in ctx.live_eas() {
+            ctx.eas_deregister(&registration);
+        }
+    }
+    assert_eq!(stack.report(&stack.token(0), cell("c2")), 204);
+    assert!(stack.told().is_empty());
+    stack.sweep();
+    assert_eq!(stack.deleted(1).len(), 1);
+    assert_eq!(stack.call(EAS, "GET", &id, json!({})).0.status, 404);
+}
+
+#[test]
+fn the_failures_of_the_nef_are_told_3044() {
+    let stack = Stack::new();
+    let subscription = json!({"easId": APP, "ueId": UE, "notificationDestination": CB});
+    for (nef, eas) in [(403, 403), (404, 404), (400, 503), (503, 503)] {
+        stack.nef.lock().unwrap().refuse = Some(nef);
+        let (answer, _) = stack.call(EAS, "POST", "fetch", json!({"ueId": UE}));
+        assert_eq!(answer.status, eas);
+        let (answer, _) = stack.call(EAS, "POST", "subscriptions", subscription.clone());
+        assert_eq!(answer.status, eas);
+        assert!(answer.http.get_header("location").is_none());
+    }
+    // It accepts, but no report comes.
+    stack.nef.lock().unwrap().refuse = None;
+    let (answer, _) = stack.call(EAS, "POST", "fetch", json!({"ueId": UE}));
+    assert_eq!(answer.status, 503);
+}
+
+#[test]
+fn a_subscription_reports_each_new_place_once_3044() {
+    let stack = Stack::new();
+    stack.nef.lock().unwrap().location = Some(cell("c1"));
+    let id = stack.subscribe(json!({"locGran": "CGI_ECGI"}));
+    assert_eq!(stack.told(), ["c1"], "where the UE is now");
+    let token = stack.token(0);
+    let mut aged = cell("c1");
+    aged["ageOfLocationInfo"] = json!(3);
+    assert_eq!(stack.report(&token, aged), 204);
+    assert_eq!(stack.report(&token, cell("c2")), 204);
+    assert_eq!(stack.told(), ["c2"]);
+    let without_a_place = json!({"monitoringEventReports": [
+        {"monitoringType": "UE_REACHABILITY"},
+        {"monitoringType": "LOCATION_REPORTING"},
+    ]});
+    assert_eq!(stack.rt.block_on(report(&token, without_a_place)), 204);
+    assert!(stack.told().is_empty());
+    let unknown = "0".repeat(32);
+    assert_eq!(stack.report(&unknown, cell("c9")), 401);
+
+    // A fetch of the same accuracy needs no NEF.
+    let (answer, body) = stack.call(
+        EAS,
+        "POST",
+        "fetch",
+        json!({"ueId": UE, "gran": "CGI_ECGI"}),
+    );
+    assert_eq!((answer.status, &body["ueLocation"]), (200, &cell("c2")));
+    assert_eq!(stack.nef.lock().unwrap().created.len(), 1);
+
+    // The NEF ended it: the next sweep asks again, and the same place is not told again.
+    stack.nef.lock().unwrap().location = Some(cell("c2"));
+    let ended = json!({"cancelInd": true});
+    assert_eq!(stack.rt.block_on(report(&token, ended)), 204);
+    stack.sweep();
+    assert_eq!(stack.nef.lock().unwrap().created.len(), 2);
+    assert!(stack.told().is_empty());
+    assert_eq!(stack.report(&token, cell("c3")), 401, "the old token");
+    assert_eq!(stack.report(&stack.token(1), cell("c3")), 204);
+    assert_eq!(stack.told(), ["c3"]);
+
+    assert_eq!(stack.call(EAS, "DELETE", &id, json!({})).0.status, 204);
+    let deleted = stack.deleted(1);
+    assert_eq!(
+        deleted,
+        ["/exposed/3gpp-monitoring-event/v1/ees/subscriptions/2"]
+    );
+    assert_eq!(stack.call(EAS, "DELETE", &id, json!({})).0.status, 404);
+}
+
+#[test]
+fn a_subscription_ends_as_it_asks_3044() {
+    let stack = Stack::new();
+    let id = stack.subscribe(json!({"eventReq": {"maxReportNbr": 2}}));
+    for place in ["c1", "c2", "c3"] {
+        stack.report(&stack.token(0), cell(place));
+    }
+    assert_eq!(stack.told(), ["c1", "c2"]);
+    assert_eq!(stack.call(EAS, "GET", &id, json!({})).0.status, 404);
+    assert_eq!(stack.deleted(1).len(), 1);
+
+    let once = stack.subscribe(json!({"eventReq": {"notifMethod": "ONE_TIME"}}));
+    for place in ["c1", "c2"] {
+        stack.report(&stack.token(1), cell(place));
+    }
+    assert_eq!(stack.told(), ["c1"]);
+    assert_eq!(stack.call(EAS, "GET", &once, json!({})).0.status, 404);
+
+    let past = types::epoch_to_rfc3339(types::now_epoch() - 5);
+    for (n, end) in [
+        json!({"expTime": past}),
+        json!({"eventReq": {"monDur": past}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = stack.subscribe(end);
+        assert_eq!(stack.report(&stack.token(2 + n), cell("c1")), 204);
+        assert!(stack.told().is_empty());
+        assert_eq!(stack.call(EAS, "GET", &id, json!({})).0.status, 404);
+        stack.sweep();
+        assert_eq!(stack.deleted(3 + n).len(), 3 + n);
+    }
+}
+
+#[test]
+fn a_subscription_is_changed_3044() {
+    let stack = Stack::new();
+    let id = stack.subscribe(json!({"eventReq": {"maxReportNbr": 2}}));
+    stack.report(&stack.token(0), cell("c1"));
+    let later = types::epoch_to_rfc3339(types::now_epoch() + 500);
+    let patch = json!({"expTime": later, "ueId": "msisdn-1"});
+    let (answer, body) = stack.call(EAS, "PATCH", &id, patch);
+    assert_eq!((answer.status, &body["expTime"]), (200, &json!(later)));
+    assert_eq!(body["ueId"], UE, "no member of the patch");
+    assert_eq!(stack.nef.lock().unwrap().created.len(), 1);
+
+    // Another accuracy is another request at the NEF; the reports are still counted.
+    let (answer, body) = stack.call(EAS, "PATCH", &id, json!({"locGran": "TA_RA"}));
+    assert_eq!((answer.status, &body["locGran"]), (200, &json!("TA_RA")));
+    assert_eq!(stack.nef.lock().unwrap().created[1]["accuracy"], "TA_RA");
+    assert_eq!(stack.deleted(1).len(), 1);
+    assert_eq!(stack.call(EAS, "GET", &id, json!({})).1, body);
+
+    // The NEF refuses: nothing has changed.
+    stack.nef.lock().unwrap().refuse = Some(403);
+    let refused = stack.call(EAS, "PATCH", &id, json!({"locGran": "CGI_ECGI"}));
+    assert_eq!(refused.0.status, 403);
+    assert_eq!(stack.call(EAS, "GET", &id, json!({})).1, body);
+    stack.nef.lock().unwrap().refuse = None;
+
+    let put = json!({"easId": APP, "ueId": UE, "notificationDestination": CB, "locGran": "TA_RA"});
+    let (answer, body) = stack.call(EAS, "PUT", &id, put.clone());
+    assert_eq!((answer.status, &body), (200, &put));
+    for place in ["c2", "c3", "c4"] {
+        stack.report(&stack.token(1), cell(place));
+    }
+    assert_eq!(stack.told(), ["c1", "c2", "c3", "c4"], "no limit any more");
+
+    let mut other_ue = put;
+    other_ue["ueId"] = json!("msisdn-2");
+    stack.rig.eec(
+        "eec-2",
+        Some("msisdn-2"),
+        APP,
+        "6b1d7e3c-0000-4000-8000-00000000a009",
+    );
+    let (answer, body) = stack.call(EAS, "PUT", &id, other_ue);
+    assert_eq!(answer.status, 403);
+    assert_eq!(body["cause"], "MODIFICATION_NOT_ALLOWED");
+}
+
+#[test]
+fn a_wrong_request_is_refused_3044() {
+    let stack = Stack::new();
+    let good = json!({"easId": APP, "ueId": UE, "notificationDestination": CB});
+    for (member, value, status) in [
+        ("easId", Value::Null, 400),
+        ("ueId", Value::Null, 400),
+        ("notificationDestination", Value::Null, 400),
+        ("notificationDestination", json!("eas/cb"), 400),
+        ("expTime", json!("tomorrow"), 400),
+        ("locGran", json!(7), 400),
+        ("eventReq", json!({"maxReportNbr": 0}), 400),
+        ("eventReq", json!({"monDur": 5}), 400),
+        ("eventReq", json!({"notifMethod": "PERIODIC"}), 501),
+        ("extGrpId", json!("g@example.com"), 501),
+    ] {
+        let mut bad = good.clone();
+        bad[member] = value;
+        let (answer, _) = stack.call(EAS, "POST", "subscriptions", bad.clone());
+        assert_eq!(answer.status, status, "{bad}");
+    }
+    assert_eq!(stack.call(EAS, "POST", "fetch", json!({})).0.status, 400);
+    assert_eq!(stack.call(EAS, "GET", "fetch", json!({})).0.status, 405);
+    assert_eq!(
+        stack.call(EAS, "POST", "elsewhere", json!({})).0.status,
+        404
+    );
+    let unknown = stack.call(EAS, "GET", "subscriptions/none", json!({}));
+    assert_eq!(unknown.0.status, 404);
+    assert!(stack.nef.lock().unwrap().created.is_empty());
+}
+
+#[test]
+fn the_nef_is_configured_3044() {
+    let read = |text: &str| ue_location::Config::from_root(&serde_yaml::from_str(text).unwrap());
+    assert_eq!(read("ees: {}"), Ok(None));
+    assert!(read("ees: {ue_location: {nef_uri: 'https://nef:7777', scs_as_id: ees-1}}").is_ok());
+    for bad in [
+        "ees: {ue_location: [nef]}",
+        "ees: {ue_location: {scs_as_id: ees-1}}",
+        "ees: {ue_location: {nef_uri: nef}}",
+        "ees: {ue_location: {nef_uri: 'https://nef', scs_as_id: a/b}}",
+        "ees: {ue_location: {nef_uri: 'https://nef', nef: x}}",
+    ] {
+        assert!(read(bad).is_err(), "{bad}");
+    }
+}

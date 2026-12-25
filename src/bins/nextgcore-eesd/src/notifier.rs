@@ -724,7 +724,7 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 /// Split an absolute callback URI into `(scheme, host, port, path)` for the
 /// [`SbiClient`]. Defaults the port per scheme (80/443) and the path to `/`.
 /// Returns `None` for a relative or non-http(s) URI (dropped fail-open).
-fn parse_callback_uri(uri: &str) -> Option<(UriScheme, String, u16, String)> {
+pub(crate) fn parse_callback_uri(uri: &str) -> Option<(UriScheme, String, u16, String)> {
     let (scheme, rest) = if let Some(r) = uri.strip_prefix("https://") {
         (UriScheme::Https, r)
     } else if let Some(r) = uri.strip_prefix("http://") {
