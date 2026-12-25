@@ -1,0 +1,26 @@
+# verify-tsctsf: one TSCTSF, checked from its interfaces. Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-tsctsf                       every case
+#   VERIFY_CASE=refused k8s/demo-check.sh verify-tsctsf   one of them (scenario.sh lists them)
+#
+#   tsctsf.yaml        verify-tsctsf, a pod with the stock TSCTSF image that only waits
+#   peer.pl            starts the TSCTSF in it, and is the NFs around it
+#   scenario.sh        the run; see its header
+#   cases.txt          what each case must give
+#   recorded.txt       what a real TSCTSF gave, before and after the fixes, for test-scenario.sh
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# The base core is that of the demo base and is not touched. No Service, no port, no privilege,
+# no host path and no node change, so EKS, kind and OpenShift run the same render.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - tsctsf.yaml
+configMapGenerator:
+  - name: verify-tsctsf-peer
+    files:
+      - peer.pl
+generatorOptions:
+  disableNameSuffixHash: true

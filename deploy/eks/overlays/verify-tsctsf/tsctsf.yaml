@@ -1,0 +1,47 @@
+# A pod that only waits. scenario.sh runs peer.pl in it, which starts the TSCTSF for each case and
+# talks to it over the pod's loopback.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: verify-tsctsf
+  labels:
+    app.kubernetes.io/name: verify-tsctsf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: verify-tsctsf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: verify-tsctsf
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: tsctsf
+          image: nextgcore-rust/tsctsf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: verify-tsctsf-peer

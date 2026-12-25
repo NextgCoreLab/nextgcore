@@ -1,0 +1,47 @@
+# A pod that only waits. scenario.sh runs peer.pl in it, which starts the BSF for each case and
+# talks to it over the pod's loopback.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: verify-bsf
+  labels:
+    app.kubernetes.io/name: verify-bsf
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: verify-bsf
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: verify-bsf
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: bsf
+          image: nextgcore-rust/bsf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sleep", "infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 256Mi
+          volumeMounts:
+            - name: script
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: verify-bsf-peer
