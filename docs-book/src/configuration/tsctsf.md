@@ -8,14 +8,11 @@ the NRF as `nfType: TSCTSF` and serves all three services TS 23.501
 Table 7.2.26-1 mandates.
 
 > **Honesty note — read this before deploying it.** The TSCTSF's **control plane**
-> is complete; its **actuation** is not. A stored configuration has no policy or
-> user-plane effect: there is no PCF client, no PMIC/UMIC/TSCAI derivation, and the
-> UPF's `tsn_bridge` scaffolding is never driven. So (g)PTP domains are not
-> distributed, DS-TT/NW-TT ports are not managed, and no QoS/TSC assistance reaches
-> the SMF or UPF. That work is tracked as **#284**, split out of #113 at the issue
-> author's own suggestion because it is cross-NF and cannot be verified end-to-end in
-> this tree. An AF that gets a `201` here has had its request *recorded*, not
-> *actuated*.
+> is complete; its **actuation** is off by default and reaches the PCF only (see
+> [Actuation](#actuation-284--off-by-default)). With it off, an AF that gets a `201`
+> here has had its request *recorded*, not *actuated*. The UPF's `tsn_bridge`
+> scaffolding is never driven, so (g)PTP domains are not distributed and DS-TT/NW-TT
+> ports are not managed.
 >
 > Separately: `TS29565_Ntsctsf_*.yaml` is **not** vendored in this repo, so the
 > resource paths and JSON member names below are derived from the Stage-2 parameter
@@ -46,6 +43,9 @@ flag", not "clear everything else". PUT is offered for a consumer that wants to 
 the whole configuration. A merge that would leave the configuration invalid (e.g.
 blanking `notificationTargetAddr`) is refused, because that configuration could never
 notify again.
+
+**A refused update changes nothing (#3123).** This holds for all three services. The
+update is made on a copy, checked as a create is, and stored only when it is valid.
 
 **SUPI add/remove lists apply in that order**, so a SUPI in both is removed: a
 consumer asking for both cannot have meant "keep".
@@ -105,6 +105,7 @@ incomplete — two different fixes on its side:
 |---|---|---|
 | `MANDATORY_IE_MISSING` | a required member is absent **or present-but-empty** | names the member |
 | `MANDATORY_IE_INCORRECT` | a member is out of range (e.g. `timeDomain > 255`) | names the member |
+| `OPTIONAL_IE_INCORRECT` | a member of an update has the wrong type or does not fit, e.g. a `periodicity` above 32 bits (#3123) | names the member |
 | `INVALID_MSG_FORMAT` | the body is not JSON, not an object, or a member has the wrong **type** | the serde error |
 
 Present-but-empty is refused alongside absent because serde accepts `""` for a
@@ -132,7 +133,7 @@ From the clap `Args` struct in `src/bins/nextgcore-tsctsf/src/main.rs`:
 | `--admin-port` | unset | Port of the admin listener serving `admin/capability-change` (#1971). Unset: no admin listener. |
 | `--admin-addr` | `127.0.0.1` | Address of the admin listener; anything but loopback refuses to start (#1971). |
 | `--nf-instance-id` | generated UUID | NF Instance ID. |
-| `--max-configs` | `4096` | Capacity cap, applied **per collection** (configurations, capability subscriptions, ASTI configurations, QoS/TSC sessions and their subscriptions). Exhaustion answers `507`. |
+| `--max-configs` | `4096` | Capacity cap, applied **per collection** (configurations, capability subscriptions, ASTI configurations, QoS/TSC sessions and their subscriptions). Exhaustion answers `507`. One consumer with a verified identity can have a quarter of the subscriptions of a collection; beyond that `507` with the cause `MAX_SUBSCRIPTIONS_PER_CONSUMER_REACHED` (#3127). |
 
 ## Behavior notes
 
@@ -157,6 +158,14 @@ From the clap `Args` struct in `src/bins/nextgcore-tsctsf/src/main.rs`:
   fail the operation that changed the configuration would be a worse outcome than a
   missed notification. A notification target with no usable host is refused rather
   than guessed at, because notifying the wrong node is worse than not notifying.
+- **The answer does not wait for notifications (#3127).** Each target has a queue of
+  its own, sent in order, and at most 32 requests are under way for all of them. A
+  target that did not answer three times in a row (2 s to connect, 3 s for the answer)
+  gets nothing for 60 s: what is due to it in that time is dropped, not sent later. At
+  most 1024 notifications wait for one target, and the oldest is dropped beyond it.
+  The `notified` count of the administrative route is of those queued.
+- **A target is logged without its path (#3128)**, because a consumer can have a secret
+  token there.
 - **OAuth2** producer enforcement mirrors dccfd: enable with
   `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` or `tsctsf.sbi.oauth2.require: true`; tokens are
   verified against the NRF JWKS with audience `TSCTSF`.
@@ -184,7 +193,24 @@ response `Location`; the matching delete issues `POST
 an HTTP DELETE). A time-sync body carries the derived containers:
 `tsnBridgeManCont` (the UMIC), `tsnPortManContDstt` and `tsnPortManContNwtts`. A
 QoS/TSC body carries one media component with `tscaiInputUl`/`tscaiInputDl` and
-`tscaiTimeDom`.
+`tscaiTimeDom`. Its flow descriptions are the `medSubComps`, with `fNum` from 1, and
+`extAppId` is the `afAppId` (#3125).
+
+**An update reaches the PCF before it is stored (#3124, TS 23.502 §4.15.6.6a).** It is
+an `Npcf_PolicyAuthorization_Update` (`PATCH .../app-sessions/{appSessionId}`), or a
+create when there is no app session or the PCF does not know it any more. What an
+update cannot change, such as the UE address or the notification target, takes a new app
+session, and the old one is deleted after that. When the PCF does not take it, the old
+values stay, nobody is notified, and the consumer gets:
+
+| The PCF | Answer to the update |
+|---|---|
+| answered 400 or 403 | the same status, with the PCF's cause |
+| answered another error | `500` |
+| is not known or did not answer | `504`, `TARGET_NF_NOT_REACHABLE` |
+
+A *create* that the PCF does not take is still stored and answered with 201, as before,
+and the failure is logged.
 
 **A time-sync create needs a UE address that TS 23.502 does not require.**
 TS 29.514's `AppSessionContextReqData` requires `oneOf [ueIpv4, ueIpv6, ueMac]`,
@@ -194,8 +220,9 @@ and a `upNodeId` — no UE address. So the configuration accepts optional `ueMac
 session has one, the TS 23.501 §5.28 case), and with none of them present the
 actuation is **declined with the reason logged at warn** rather than a body being
 sent that violates the schema. The 201 and the stored record are unaffected either
-way. A QoS/TSC session needs no such member: §5.2.27.3.2 makes a UE address a
-required input.
+way. A QoS/TSC session that names its UE only by GPSI or group is declined in the same
+way, and so is one without a `notificationTargetAddr`: `notifUri` is a required URI at
+the PCF (#3126).
 
 **Clock-quality criteria that can never be met are declined.** The derivation
 statically checks the stated criteria against what IEEE 1588-2019 can report — a

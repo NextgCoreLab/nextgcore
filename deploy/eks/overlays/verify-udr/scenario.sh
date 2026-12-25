@@ -4,6 +4,15 @@
 # The UDR holds the AMF registration of the first UE, and policy data that this run stores.
 # VERIFY_CASE is one of these cases, or `all`, in this order:
 #
+#   patch      #2971 #2972  Twelve PATCH requests at the same time, each adding a member to
+#                     one document, are all there afterwards; a member inside another one is
+#                     changed; a PATCH whose last instruction cannot be applied is refused
+#                     and nothing of it is stored.
+#   subs       #2967 #2969 #2970  A query for one subscriber finds the service parameters of that
+#                     one only, and an unknown query parameter is refused. A subscription that has
+#                     expired already is refused. Of two subscriptions, each for one subscriber,
+#                     only that of the changed subscriber is told: its callback answers 404, so
+#                     the UDR removes it, and the other one stays.
 #   container  #2965  Both are there after the container of the UDR was stopped and started
 #                     again.
 #   pod        #2965  Both are there after the pod was replaced, when the state is on a
@@ -18,7 +27,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="container pod"
+CASES="patch subs container pod"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 POLL="${VERIFY_POLL:-3}"
@@ -73,6 +82,56 @@ print("claim" if "persistentVolumeClaim" in v else "emptyDir" if "emptyDir" in v
 
 # --- the cases -------------------------------------------------------------------------------
 # Each case_* sets `seen`, and returns 0 if that is what must be seen, 2 if it cannot be asked.
+patch_policy() { # PATCH-ITEMS: prints the status
+  curl_udr -o /dev/null -w '%{http_code}' -X PATCH -H 'content-type: application/json-patch+json' -d "$1" "${UDR}/${POLICY}"
+}
+case_patch() {
+  local i nested refused
+  for i in {1..12}; do
+    patch_policy "[{\"op\":\"add\",\"path\":\"/m${i}\",\"value\":{\"n\":${i}}}]" >"${S}/patch-${i}.txt" &
+  done
+  wait
+  nested="$(patch_policy '[{"op":"replace","path":"/m1/n","value":100}]')"
+  refused="$(patch_policy '[{"op":"replace","path":"/m2/n","value":200},{"op":"remove","path":"/absent"}]')"
+  read_policy patch >/dev/null
+  seen="answers=$(for i in {1..12}; do cat "${S}/patch-${i}.txt"; echo; done | sort | uniq -c | awk '{printf "%s%sx%s", s, $1, $2; s=","}')"
+  seen+=" nested=${nested} refused=${refused} $(python3 - "${S}/patch-policy.json" <<'PY'
+import json, sys
+try:
+    held = json.load(open(sys.argv[1]))
+except ValueError:
+    held = {}
+n = {i: (held.get(f'm{i}') or {}).get('n') for i in range(1, 13)}
+print('lost=' + (','.join(str(i) for i in n if n[i] is None) or 'none'), f'm1={n[1]} m2={n[2]}')
+PY
+)"
+  [[ "${seen}" == "answers=12x204 nested=204 refused=400 lost=none m1=100 m2=2" ]]
+}
+send() { # METHOD PATH [BODY]: the answer into $S/subs.txt, its status printed
+  curl_udr -D - -w '\n%{http_code}' -X "$1" -H 'content-type: application/json' ${3:+-d "$3"} "${UDR}/application-data/$2" >"${S}/subs.txt"
+  tail -1 "${S}/subs.txt"
+}
+case_subs() {
+  local a=imsi-999700000002967 b=imsi-999700000002970 subs="" ue id sub=()
+  # The UDR itself is the consumer: it answers 404 to a POST of a resource it does not know.
+  filter() { echo "{\"notificationUri\":\"http://udr:7777/nudr-dr/v2/verify\",\"dataFilters\":[{\"dataInd\":\"SVC_PARAM\",\"supis\":[\"$1\"]}]${2:-}}"; }
+  for ue in "${a}" "${b}"; do send PUT "serviceParamData/${ue}" "{\"supi\":\"${ue}\",\"appId\":\"1\"}" >/dev/null; done
+  send GET "serviceParamData?supis=${a}" >/dev/null
+  seen="found=$(grep -oE 'imsi-[0-9]+' "${S}/subs.txt" | xargs)"
+  seen+=" unknown=$(send GET "serviceParamData?supis=${a}&nobody=1")"
+  seen+=" expired=$(send POST subs-to-notify "$(filter "${a}" ',"expiry":"2020-01-01T00:00:00Z"')")"
+  for ue in "${a}" "${b}"; do
+    subs+=" $(send POST subs-to-notify "$(filter "${ue}")")"
+    id="$(tr -d '\r' <"${S}/subs.txt" | sed -nE 's|^[Ll]ocation: .*/(subs-to-notify/[^/]+)$|\1|p')"
+    [[ -n "${id}" ]] || { seen+=" subscribed=${subs# }"; return 1; }
+    sub+=("${id}")
+  done
+  send PUT "serviceParamData/${a}" "{\"supi\":\"${a}\",\"appId\":\"2\"}" >/dev/null
+  told() { [[ "$(send PUT "${sub[0]}" "$(filter "${a}")")" == 404 ]]; }
+  seen+=" told=$(wait_for 30 told && echo yes || echo no) other=$(send PUT "${sub[1]}" "$(filter "${b}")")"
+  for id in "${sub[@]}" "serviceParamData/${a}" "serviceParamData/${b}"; do send DELETE "${id}" >/dev/null; done
+  [[ "${seen}" == "found=${a} unknown=400 expired=400 told=yes other=200" ]]
+}
 case_container() {
   local was now
   was="$(restarts)"

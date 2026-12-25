@@ -91,8 +91,9 @@ struct Args {
     /// CP functions (SMF / PGW-C) allowed to set up a PFCP association: IP addresses,
     /// CIDR prefixes or host names, comma-separated (e.g. `172.23.0.4`, `10.0.0.0/8`,
     /// `smf-pfcp.nextg-system.svc.cluster.local`; names are re-resolved every 10 s).
-    /// Only the source IP is compared, never the port. A listed host may also replace
-    /// or move a live association (CP failover). FAIL CLOSED: unset refuses every
+    /// Only the source IP is compared, never the port. Each CP function (Node ID) gets
+    /// an association of its own; a listed host may also move the live association of
+    /// its Node ID (CP failover). FAIL CLOSED: unset refuses every
     /// Association Setup; `0.0.0.0/0` / `::/0` admit any host (labs only). Security,
     /// TS 29.244 §6.2.6 / TS 33.501 §9.9. `UPF_PFCP_ALLOWED_PEERS` is read when this
     /// flag is not given.
@@ -138,6 +139,12 @@ struct Args {
     #[arg(long)]
     max_sessions: Option<usize>,
 
+    /// How many tasks forward packets (#2766) [default: 1]. The packets of one tunnel, and
+    /// the downlink packets of one UE, stay on one of them. `UPF_WORKERS` is read when the
+    /// flag is not given.
+    #[arg(long)]
+    workers: Option<usize>,
+
     /// Disable data plane (TUN device) - useful for control plane testing
     #[arg(long, default_value = "false")]
     no_dataplane: bool,
@@ -169,6 +176,17 @@ struct Args {
     /// gives no Transport Level Marking (TS 29.244 §5.4.13, #2757).
     #[arg(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=63))]
     default_dscp: u8,
+
+    /// The most memory for downlink packets waiting under BUFF, over all sessions, in
+    /// bytes (#2751); each packet counts 256 more than its length. Beyond it the oldest
+    /// packets are dropped.
+    #[arg(long, default_value = "268435456", value_parser = clap::value_parser!(u64).range(1..))]
+    dl_buffer_max_bytes: u64,
+
+    /// The longest a downlink packet waits under BUFF, in seconds (#2751). A later
+    /// packet for the UE is then reported to the SMF anew.
+    #[arg(long, default_value = "60", value_parser = clap::value_parser!(u64).range(1..))]
+    dl_buffer_max_age_secs: u64,
 
     /// Interval between GTP-U path QoS probes, in milliseconds (with
     /// `--gtpu-path-qos-monitoring`).
@@ -315,6 +333,23 @@ fn max_sessions_setting(
     }
 }
 
+/// The number of forwarding workers (#2766): `--workers`, else `UPF_WORKERS` (a wrapper
+/// that execs a fixed command line can set it), else 1. A value
+/// outside 1 to 64 is an error.
+fn workers_setting(flag: Option<usize>, env: Option<String>) -> Result<usize, String> {
+    let value = match (flag, env.as_deref().map(str::trim)) {
+        (Some(n), _) => n.to_string(),
+        (None, None | Some("")) => return Ok(1),
+        (None, Some(v)) => v.to_string(),
+    };
+    match value.parse() {
+        Ok(n @ 1..=64) => Ok(n),
+        _ => Err(format!(
+            "--workers / UPF_WORKERS {value:?}: a number from 1 to 64 is needed"
+        )),
+    }
+}
+
 /// Global shutdown flag
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -323,7 +358,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// Handles rather than values: both are owned by the `PfcpServer`, and a copy here would
 /// be the second store #325 rejected. Installed once, after the server exists.
 struct MetricsSources {
-    associated: Arc<AtomicBool>,
+    associations: Arc<std::sync::atomic::AtomicUsize>,
     sessions: Arc<std::sync::atomic::AtomicUsize>,
     /// The forwarding data plane whose `stats` are rendered as the
     /// `upf_dataplane_*_total` counters (#581). The same `Arc` the forwarding task runs.
@@ -353,26 +388,33 @@ fn metrics_addr() -> SocketAddr {
 /// association, so a UPF whose N4/Sxb association never came up cannot carry a single
 /// session — and `kill -0 1` reports it healthy anyway.
 ///
-/// 0 or 1, not a count: this UPF holds at most ONE association
-/// (`PfcpServer::association` is an `Option`, not a map), which is the TS 29.244 §6.2.6
-/// one-association-per-CP/UP-function-pair model. Rendered as a gauge rather than under a
-/// boolean name so the assertion reads identically to the SGW-U's.
+/// A count: one association for each CP function (#2760, TS 29.244 §5.8.1).
 fn render_metrics() -> String {
     let (associations, sessions) = match METRICS_SOURCES.get() {
         Some(src) => (
-            u8::from(src.associated.load(Ordering::Relaxed)),
+            src.associations.load(Ordering::Relaxed),
             src.sessions.load(Ordering::Relaxed),
         ),
         // Before the PFCP server exists there is genuinely no association and no
         // session; reporting zero is accurate rather than a placeholder.
         None => (0, 0),
     };
+    let kernel_drops = METRICS_SOURCES
+        .get()
+        .map(|src| src.data_plane.render_kernel_drops())
+        .unwrap_or_default();
     // #581: the user-plane counters. Before install there is no data plane and no
     // packet has been forwarded, so a zeroed set is the accurate rendering.
     let dataplane = match METRICS_SOURCES.get() {
         Some(src) => src.data_plane.stats.render_prometheus(),
         None => data_plane::DataPlaneStats::default().render_prometheus(),
     };
+    let buffered = METRICS_SOURCES
+        .get()
+        .map_or(0, |src| src.data_plane.dl_buffers.bytes());
+    let (queued, queue_limit) = METRICS_SOURCES
+        .get()
+        .map_or((0, 0), |src| src.data_plane.queued_bytes());
     // #1455: the per-session families, only when `--session-metrics` asks for them.
     let per_session = match (session_metrics::mode(), METRICS_SOURCES.get()) {
         (session_metrics::Mode::Off, _) | (_, None) => String::new(),
@@ -386,6 +428,8 @@ fn render_metrics() -> String {
         None => pfcp_path::ApplyWaitStats::default().render_prometheus(),
     };
     let unauthorized = pfcp_path::PFCP_UNAUTHORIZED.load(Ordering::Relaxed);
+    let refused = pfcp_path::SESSION_REPORTS_REFUSED.load(Ordering::Relaxed);
+    let unknown = pfcp_path::UNKNOWN_SESSIONS_DELETED.load(Ordering::Relaxed);
     // #1368: the families every NF serves first (NRF client, process; the UPF serves
     // no SBI, so its SBI families stay empty), then the UPF's own.
     let mut body = nextgcore_metrics::nf::render_common(&nextgcore_metrics::nf::NfIdentity {
@@ -394,21 +438,37 @@ fn render_metrics() -> String {
         nrf_client: true,
     });
     body.push_str(&format!(
-        "# HELP upf_pfcp_associations Associated CP peers on N4/Sxb (0 or 1: TS 29.244 6.2.6 scopes an association to one CP/UP function pair)\n\
+        "# HELP upf_pfcp_associations CP functions associated on N4/Sxb\n\
          # TYPE upf_pfcp_associations gauge\n\
          upf_pfcp_associations {associations}\n\
          # HELP upf_pfcp_sessions Number of PFCP sessions held on N4/Sxb\n\
          # TYPE upf_pfcp_sessions gauge\n\
          upf_pfcp_sessions {sessions}\n\
-         # HELP upf_pfcp_unauthorized_messages_total PFCP messages refused for not coming from the associated CP function\n\
+         # HELP upf_pfcp_unauthorized_messages_total PFCP messages refused for not coming from an associated CP function, or not from the one that controls the session\n\
          # TYPE upf_pfcp_unauthorized_messages_total counter\n\
          upf_pfcp_unauthorized_messages_total {unauthorized}\n\
+         # HELP upf_pfcp_session_reports_refused_total Session Reports the CP function answered with a cause other than success\n\
+         # TYPE upf_pfcp_session_reports_refused_total counter\n\
+         upf_pfcp_session_reports_refused_total {refused}\n\
+         # HELP upf_pfcp_unknown_sessions_deleted_total Sessions deleted because the CP function does not know them (cause 65)\n\
+         # TYPE upf_pfcp_unknown_sessions_deleted_total counter\n\
+         upf_pfcp_unknown_sessions_deleted_total {unknown}\n\
+         # HELP upf_dataplane_dl_buffered_bytes Memory held by downlink packets waiting under BUFF, over all sessions\n\
+         # TYPE upf_dataplane_dl_buffered_bytes gauge\n\
+         upf_dataplane_dl_buffered_bytes {buffered}\n\
+         # HELP upf_dataplane_queued_bytes Memory held by packets waiting for a forwarding worker\n\
+         # TYPE upf_dataplane_queued_bytes gauge\n\
+         upf_dataplane_queued_bytes {queued}\n\
+         # HELP upf_dataplane_queue_limit_bytes The most upf_dataplane_queued_bytes can be; packets beyond the limit of their queue are dropped as queue_full\n\
+         # TYPE upf_dataplane_queue_limit_bytes gauge\n\
+         upf_dataplane_queue_limit_bytes {queue_limit}\n\
          # HELP upf_up 1 when the UPF runtime is serving\n\
          # TYPE upf_up gauge\n\
          upf_up 1\n"
     ));
     body.push_str(&apply_wait);
     body.push_str(&dataplane);
+    body.push_str(&kernel_drops);
     body.push_str(&per_session);
     // nextgsim#476: nothing unless the d443f demo is on.
     #[cfg(feature = "demo-d443f-compute-upf")]
@@ -562,6 +622,12 @@ async fn main() -> Result<()> {
     data_plane.error_indication_holdoff =
         std::time::Duration::from_secs(args.error_indication_holdoff_secs);
     data_plane.default_dscp = args.default_dscp;
+    data_plane.workers = workers_setting(args.workers, std::env::var("UPF_WORKERS").ok())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    data_plane.dl_buffers.set_limits(dl_buffer::Limits {
+        max_bytes: usize::try_from(args.dl_buffer_max_bytes).unwrap_or(usize::MAX),
+        max_age: std::time::Duration::from_secs(args.dl_buffer_max_age_secs),
+    });
     // #1455: both refuse to start on a bad value rather than run with less than asked.
     data_plane.nat_exclude =
         nat_exclude::setting(&args.nat_exclude, std::env::var("UPF_NAT_EXCLUDE").ok())
@@ -671,7 +737,7 @@ async fn main() -> Result<()> {
     // of the very `DataPlane` the forwarding task below increments. A scrape before this
     // point renders honest zeros.
     let _ = METRICS_SOURCES.set(MetricsSources {
-        associated: pfcp_server.associated_handle(),
+        associations: pfcp_server.association_count_handle(),
         sessions: pfcp_server.session_count_handle(),
         data_plane: data_plane.clone(),
         apply_wait: pfcp_server.apply_wait_handle(),
@@ -679,7 +745,7 @@ async fn main() -> Result<()> {
 
     // #2208: the UPF's tasks, started by the library so an in-process test runs the
     // same ones.
-    let runtime = runtime::start(
+    let mut runtime = runtime::start(
         pfcp_server.clone(),
         data_plane.clone(),
         pfcp_session_rx,
@@ -707,7 +773,11 @@ async fn main() -> Result<()> {
         },
     );
 
-    run_async_event_loop(&mut upf_sm, &mut pfcp_ctx, shutdown.clone()).await?;
+    // #3142: `Err` when a task the UPF cannot serve without has ended: the UPF then
+    // shuts down in the same order, and exits with a failure for its supervisor.
+    let served =
+        run_async_event_loop(&mut upf_sm, &mut pfcp_ctx, shutdown.clone(), &mut runtime).await;
+    shutdown.store(true, Ordering::SeqCst);
 
     // Stop all tasks, the data plane among them
     runtime.abort();
@@ -742,7 +812,7 @@ async fn main() -> Result<()> {
     log::info!("UPF context finalized");
 
     log::info!("NextGCore UPF stopped");
-    Ok(())
+    served
 }
 
 // ---------------------------------------------------------------------------
@@ -887,6 +957,7 @@ async fn run_async_event_loop(
     upf_sm: &mut UpfSmContext,
     pfcp_ctx: &mut PfcpPathContext,
     shutdown: Arc<AtomicBool>,
+    runtime: &mut runtime::Runtime,
 ) -> Result<()> {
     log::debug!("Entering async event loop");
 
@@ -896,6 +967,11 @@ async fn run_async_event_loop(
 
     loop {
         tokio::select! {
+            ended = runtime.task_ended() => {
+                log::error!("{ended}; the UPF shuts down");
+                return Err(ended.into());
+            }
+
             // Periodic heartbeat and transaction maintenance
             _ = heartbeat_interval.tick() => {
                 if shutdown.load(Ordering::SeqCst) || SHUTDOWN.load(Ordering::SeqCst) {
@@ -975,6 +1051,54 @@ async fn update_session_stats() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the main loop over one watched task `work`, with the shutdown requested
+    /// or not.
+    async fn main_loop_over_3142(
+        shutdown: bool,
+        work: impl std::future::Future<Output = std::io::Result<()>> + Send + 'static,
+    ) -> Result<()> {
+        let shutdown = Arc::new(AtomicBool::new(shutdown));
+        let mut runtime = runtime::Runtime::new(shutdown.clone());
+        runtime.spawn_watched("data plane", work);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_async_event_loop(
+                &mut UpfSmContext::new(),
+                &mut PfcpPathContext::new(),
+                shutdown,
+                &mut runtime,
+            ),
+        )
+        .await
+        .expect("the main loop ends")
+    }
+
+    /// **#3142.** A data plane task that returns an error, or panics, ends the main
+    /// loop with an error, which `main` returns after the ordered shutdown. Before,
+    /// the UPF went on answering PFCP and forwarded nothing.
+    #[tokio::test]
+    async fn an_ended_task_ends_the_main_loop_3142() {
+        let failed = main_loop_over_3142(false, async { Err(std::io::Error::other("no TUN")) });
+        let e = failed.await.unwrap_err().to_string();
+        assert_eq!(e, "the data plane task ended: no TUN");
+        let e = main_loop_over_3142(false, async { panic!("bad packet") })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "the data plane task ended: panic: bad packet");
+        let e = main_loop_over_3142(false, async { Ok(()) })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "the data plane task ended: it returned");
+    }
+
+    /// **#3142.** A requested shutdown, on which the tasks end, is still no error.
+    #[tokio::test]
+    async fn a_requested_shutdown_is_no_error_3142() {
+        assert!(main_loop_over_3142(true, async { Ok(()) }).await.is_ok());
+    }
 
     #[test]
     fn test_args_default() {
@@ -1057,6 +1181,21 @@ mod tests {
             n3_ipv4_setting(None, ip("0.0.0.0"), n4, false),
             Ok(v4("192.0.2.1"))
         );
+    }
+
+    /// **#2766**: the flag, else the environment, else the default; no other number.
+    #[test]
+    fn the_workers_come_from_the_flag_then_the_environment_2766() {
+        let env = |v: &str| Some(v.to_string());
+        assert_eq!(workers_setting(Some(2), env("7")), Ok(2));
+        assert_eq!(workers_setting(None, env(" 7 ")), Ok(7));
+        for unset in [None, env("")] {
+            assert_eq!(workers_setting(None, unset), Ok(1));
+        }
+        assert!(workers_setting(Some(0), None).is_err());
+        for bad in ["0", "65", "-1", "four"] {
+            assert!(workers_setting(None, env(bad)).is_err(), "{bad}");
+        }
     }
 
     /// nextgsim#476: the ceiling comes from `--max-sessions`, else `UPF_MAX_SESSIONS`,
@@ -1213,24 +1352,37 @@ mod tests {
             );
         }
 
-        let associated = Arc::new(AtomicBool::new(true));
+        let associations = Arc::new(std::sync::atomic::AtomicUsize::new(2));
         let sessions = Arc::new(std::sync::atomic::AtomicUsize::new(7));
         // #581: the data-plane counters come from the installed `DataPlane`, not a copy.
         let dp = Arc::new(DataPlane::new(Arc::new(AtomicBool::new(false))));
         dp.stats.ul_packets.store(20, Ordering::Relaxed);
         dp.stats.ul_bytes.store(1680, Ordering::Relaxed);
         dp.stats.dl_packets.store(19, Ordering::Relaxed);
+        // #2751: 4 bytes and what is kept about the packet.
+        dp.dl_buffers
+            .push(1, (2, None), &[1; 4], 8, std::time::Instant::now());
         let apply_wait = Arc::new(pfcp_path::ApplyWaitStats::default());
         let _ = METRICS_SOURCES.set(MetricsSources {
-            associated: associated.clone(),
+            associations: associations.clone(),
             sessions,
             data_plane: dp.clone(),
             apply_wait: apply_wait.clone(),
         });
         let body = render_metrics();
         assert!(
-            body.contains("upf_pfcp_associations 1"),
-            "an installed association must be reported, in:\n{body}"
+            body.contains("\nupf_dataplane_dl_buffered_bytes 260\n"),
+            "{body}"
+        );
+        // #2766: no worker runs here.
+        assert!(
+            body.contains("\nupf_dataplane_queued_bytes 0\n")
+                && body.contains("\nupf_dataplane_queue_limit_bytes 0\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains("upf_pfcp_associations 2"),
+            "every association must be reported (#2760), in:\n{body}"
         );
         assert!(
             body.contains("upf_pfcp_sessions 7"),
@@ -1239,7 +1391,7 @@ mod tests {
 
         // And it must come back down: a render that ignored the handle would pass the
         // assertion above and still report a dead association as up forever.
-        associated.store(false, Ordering::Relaxed);
+        associations.store(0, Ordering::Relaxed);
         assert!(
             render_metrics().contains("upf_pfcp_associations 0"),
             "the render must re-read the handle on every scrape"

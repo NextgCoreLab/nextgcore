@@ -6,8 +6,8 @@
 //! - `context-data/amf-3gpp-access` (full Amf3GppAccessRegistration, TS 29.505)
 //! - `exposure-data/*` (TS 29.519 AccessAndMobilityData / PduSessionManagementData)
 //! - `application-data/*` (TS 29.519 PfdDataForAppExt / TrafficInfluData)
-//! - `*/subs-to-notify` subscriptions with real HTTP POST change notifications
-//!   to the registered notification URI (bounded timeouts, fire-and-forget).
+//! - `*/subs-to-notify` subscriptions; the consumer of each is told of the changes one
+//!   after the other, and again when it does not answer.
 //!
 //! Locking: every accessor copies data out and drops the guard before any
 //! other lock or any `.await` (no guard is ever held across an await or a
@@ -16,8 +16,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
+
+use crate::app_data::{subscription_asks_for, DataSet};
+use crate::notify_queue;
 
 use nextgcore_sbi::client::SbiClient;
 use serde_json::Value;
@@ -81,6 +84,45 @@ pub struct StoredSub {
     /// §13.4.1). `None` when it was created with no verified identity (the `dev`
     /// profile) or restored from a state file written before #1861.
     pub owner: Option<String>,
+}
+
+/// Where one stored document lives, for [`UdrDataStore::update`].
+#[derive(Debug, Clone, Copy)]
+pub enum DocRef<'a> {
+    /// supi
+    Amf3gpp(&'a str),
+    /// supi, pduSessionId
+    SmfRegistration(&'a str, &'a str),
+    /// supi
+    PolicyAm(&'a str),
+    /// supi
+    PolicySm(&'a str),
+    /// supi
+    PolicyUe(&'a str),
+    /// ueId
+    ExposureAm(&'a str),
+    /// influenceId
+    Influence(&'a str),
+    /// collection, key
+    Doc(&'a str, &'a str),
+}
+
+/// Change the document at `key` while no other request can read or write the map
+/// (#2971). `change` gets the stored document and returns the new one; `Err` stores
+/// nothing. Returns the new document and whether it differs from the stored one.
+fn update_in<K: std::hash::Hash + Eq, E>(
+    map: &RwLock<HashMap<K, Value>>,
+    key: K,
+    change: impl FnOnce(Option<&Value>) -> Result<Value, E>,
+) -> Result<(Value, bool), E> {
+    let mut map = map.write().expect("lock");
+    let stored = map.get(&key);
+    let new = change(stored)?;
+    let changed = stored != Some(&new);
+    if changed {
+        map.insert(key, new.clone());
+    }
+    Ok((new, changed))
 }
 
 /// In-memory UDR data store for non-subscriber-DB resource trees.
@@ -406,6 +448,36 @@ impl UdrDataStore {
         }
     }
 
+    /// Read, change and write the document at `at` as one step (#2971): a PUT, PATCH
+    /// or DELETE of it comes before or after, never between. `change` runs with the
+    /// lock held, so it must not call this store. `Err` stores
+    /// nothing. Returns the new document and whether it differs from the stored one.
+    pub fn update<E>(
+        &self,
+        at: DocRef<'_>,
+        change: impl FnOnce(Option<&Value>) -> Result<Value, E>,
+    ) -> Result<(Value, bool), E> {
+        let own = str::to_string;
+        let done = match at {
+            DocRef::Amf3gpp(supi) => update_in(&self.amf_3gpp, own(supi), change),
+            DocRef::SmfRegistration(supi, psi) => {
+                update_in(&self.smf_registrations, (own(supi), own(psi)), change)
+            }
+            DocRef::PolicyAm(supi) => update_in(&self.policy_am, own(supi), change),
+            DocRef::PolicySm(supi) => update_in(&self.policy_sm, own(supi), change),
+            DocRef::PolicyUe(supi) => update_in(&self.policy_ue, own(supi), change),
+            DocRef::ExposureAm(ue_id) => update_in(&self.exposure_am, own(ue_id), change),
+            DocRef::Influence(id) => update_in(&self.influence, own(id), change),
+            DocRef::Doc(collection, key) => {
+                update_in(&self.docs, (own(collection), own(key)), change)
+            }
+        }?;
+        if done.1 {
+            self.persist();
+        }
+        Ok(done)
+    }
+
     // -- generic resource documents (#87) ----------------------------------
 
     /// Store `doc` under `(collection, key)`; returns true when newly created.
@@ -673,13 +745,9 @@ impl UdrDataStore {
         removed
     }
 
-    /// List PFD data, optionally filtered by a set of application ids.
-    pub fn pfd_list(&self, app_ids: Option<&[String]>) -> Vec<Value> {
-        let map = self.pfds.read().expect("lock");
-        map.iter()
-            .filter(|(k, _)| app_ids.is_none_or(|ids| ids.iter().any(|id| id == *k)))
-            .map(|(_, v)| v.clone())
-            .collect()
+    /// Every application ID with its PFD data, ordered by ID.
+    pub fn pfd_list(&self) -> Vec<(String, Value)> {
+        ordered(&self.pfds.read().expect("lock"))
     }
 
     pub fn influence_put(&self, influence_id: &str, doc: Value) -> bool {
@@ -705,31 +773,9 @@ impl UdrDataStore {
         removed
     }
 
-    /// List influence data filtered by the TS 29.519 ReadInfluenceData query
-    /// parameters (each filter, when present, must match).
-    pub fn influence_list(
-        &self,
-        influence_ids: Option<&[String]>,
-        dnns: Option<&[String]>,
-        supis: Option<&[String]>,
-    ) -> Vec<Value> {
-        let map = self.influence.read().expect("lock");
-        map.iter()
-            .filter(|(id, v)| {
-                influence_ids.is_none_or(|ids| ids.iter().any(|i| i == *id))
-                    && dnns.is_none_or(|d| {
-                        v.get("dnn")
-                            .and_then(Value::as_str)
-                            .is_some_and(|dnn| d.iter().any(|x| x == dnn))
-                    })
-                    && supis.is_none_or(|s| {
-                        v.get("supi")
-                            .and_then(Value::as_str)
-                            .is_some_and(|supi| s.iter().any(|x| x == supi))
-                    })
-            })
-            .map(|(_, v)| v.clone())
-            .collect()
+    /// Every influence ID with its traffic influence data, ordered by ID.
+    pub fn influence_list(&self) -> Vec<(String, Value)> {
+        ordered(&self.influence.read().expect("lock"))
     }
 
     // -- smf-registrations (TS 29.505 context-data) ------------------------
@@ -926,6 +972,29 @@ impl UdrDataStore {
         updated
     }
 
+    /// Read, change and write a subscription's body as one step (#2971). `None` when
+    /// there is no such subscription; `change` runs with the lock held.
+    pub fn sub_update<E>(
+        &self,
+        sub_id: &str,
+        change: impl FnOnce(&StoredSub) -> Result<Value, E>,
+    ) -> Option<Result<(), E>> {
+        {
+            let mut map = self.subs.write().expect("lock");
+            let sub = map.get_mut(sub_id)?;
+            let body = match change(sub) {
+                Ok(body) => body,
+                Err(e) => return Some(Err(e)),
+            };
+            if let Some(uri) = body.get("callbackReference").and_then(Value::as_str) {
+                sub.notify_uri = uri.to_string();
+            }
+            sub.body = body;
+        }
+        self.persist();
+        Some(Ok(()))
+    }
+
     pub fn sub_remove(&self, sub_id: &str) -> Option<StoredSub> {
         let removed = self.subs.write().expect("lock").remove(sub_id);
         self.persist();
@@ -945,6 +1014,22 @@ impl UdrDataStore {
             .filter(|s| s.kind == kind && pred(s))
             .cloned()
             .collect()
+    }
+
+    /// Remove every subscription that has expired at `now_epoch`; returns their IDs.
+    pub fn subs_remove_expired(&self, now_epoch: i64) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.subs.write().expect("lock").retain(|id, s| {
+            let expired = sub_expired(s, now_epoch);
+            if expired {
+                removed.push(id.clone());
+            }
+            !expired
+        });
+        if !removed.is_empty() {
+            self.persist();
+        }
+        removed
     }
 
     /// Remove all SubscriptionData subscriptions for a ue-id; returns count.
@@ -1123,46 +1208,24 @@ pub fn uri_covers(monitored: &str, changed_path: &str) -> bool {
     c.starts_with(&m) || m.starts_with(&c)
 }
 
-/// POST a JSON notification to a notify URI as a detached task with bounded
-/// connect/request timeouts. Failures are logged, never propagated.
-pub fn post_notification(notify_uri: String, payload: Value) {
-    let Some((host, port, path)) = parse_notify_uri(&notify_uri) else {
-        log::warn!(
-            "Invalid notification URI, dropping notification: {notify_uri}",
-            notify_uri = nextgcore_sbi::log_redact::redact_last_segment(&notify_uri)
-        );
-        return;
-    };
-    tokio::spawn(async move {
-        let client = SbiClient::new(
-            nextgcore_sbi::security::sbi_peer_client_config(&host, port)
-                .with_connect_timeout(Duration::from_secs(2))
-                .with_request_timeout(Duration::from_secs(3)),
-        );
-        match client.post_json(&path, &payload).await {
-            Ok(resp) if (200..300).contains(&resp.status) => {
-                log::debug!(
-                    "Notification delivered to {notify_uri} ({})",
-                    resp.status,
-                    notify_uri = nextgcore_sbi::log_redact::redact_last_segment(&notify_uri)
-                );
-            }
-            Ok(resp) => {
-                log::warn!(
-                    "Notification to {notify_uri} rejected: {}",
-                    resp.status,
-                    notify_uri = nextgcore_sbi::log_redact::redact_last_segment(&notify_uri)
-                );
-            }
-            Err(e) => {
-                log::warn!(
-                    "Notification to {notify_uri} failed: {e}",
-                    notify_uri = nextgcore_sbi::log_redact::redact_last_segment(&notify_uri)
-                );
-            }
-        }
-        client.close().await;
-    });
+/// The entries of `map`, ordered by key.
+fn ordered(map: &HashMap<String, Value>) -> Vec<(String, Value)> {
+    let mut out: Vec<_> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Held by a handler from its write until the notifications of it are queued, so that
+/// two changes of one document are queued in the order they were stored (#2975).
+pub fn change_in_order() -> MutexGuard<'static, ()> {
+    static CHANGE: Mutex<()> = Mutex::new(());
+    CHANGE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The subscriptions of `kind` that `pred` selects and that have not expired.
+pub fn live_subs(kind: SubKind, pred: impl Fn(&StoredSub) -> bool) -> Vec<StoredSub> {
+    let now = now_epoch();
+    store().subs_matching(kind, |s| !sub_expired(s, now) && pred(s))
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,12 +1398,12 @@ pub fn subscription_data_change_notify(
 /// changed resource (`subscription_data_sub_covers`), built by
 /// [`subscription_data_change_notify`].
 pub fn notify_subscription_data_change(ue_id: &str, changed_path: &str, new_value: Option<&Value>) {
-    let subs = store().subs_matching(SubKind::SubscriptionData, |s| {
+    let subs = live_subs(SubKind::SubscriptionData, |s| {
         subscription_data_sub_covers(s, ue_id, changed_path)
     });
     for sub in subs {
         let payload = subscription_data_change_notify(&sub, ue_id, changed_path, new_value);
-        post_notification(sub.notify_uri.clone(), payload);
+        notify_queue::tell(&sub, changed_path, payload);
     }
 }
 
@@ -1442,6 +1505,11 @@ pub fn sub_expiry_epoch(s: &StoredSub) -> Option<i64> {
         .and_then(nextgcore_sbi::datetime::rfc3339_to_epoch_signed)
 }
 
+/// The seconds since the epoch.
+pub fn now_epoch() -> i64 {
+    nextgcore_sbi::datetime::now_epoch_secs() as i64
+}
+
 /// Whether subscription `s` has expired at `now_epoch` (seconds since the epoch).
 pub fn sub_expired(s: &StoredSub, now_epoch: i64) -> bool {
     sub_expiry_epoch(s).is_some_and(|e| e <= now_epoch)
@@ -1468,7 +1536,7 @@ pub async fn deliver_notification(notify_uri: &str, payload: &Value) -> Result<u
 /// TS 29.519 ExposureDataChangeNotification (array) to exposure-data
 /// subscribers whose monitoredResourceUris cover the changed resource.
 pub fn notify_exposure_data_change(ue_id: &str, changed_path: &str, notification: Value) {
-    let subs = store().subs_matching(SubKind::ExposureData, |s| {
+    let subs = live_subs(SubKind::ExposureData, |s| {
         s.body
             .get("monitoredResourceUris")
             .and_then(Value::as_array)
@@ -1483,17 +1551,51 @@ pub fn notify_exposure_data_change(ue_id: &str, changed_path: &str, notification
         if let Some(obj) = item.as_object_mut() {
             obj.insert("ueId".to_string(), Value::String(ue_id.to_string()));
         }
-        post_notification(sub.notify_uri.clone(), Value::Array(vec![item]));
+        notify_queue::tell(&sub, changed_path, Value::Array(vec![item]));
     }
+}
+
+/// A change of one application data document: what it was, and what it is now. Either
+/// is `None` when the document was not there.
+#[derive(Debug, Clone, Copy)]
+pub struct DocChange<'a> {
+    pub old: Option<&'a Value>,
+    pub new: Option<&'a Value>,
+}
+
+impl<'a> DocChange<'a> {
+    /// What a subscription is told that asks for the documents `asked` selects. `None`:
+    /// nothing. `Some(None)`: the document it asked for is gone, because it was deleted or
+    /// because it is another UE's, DNN's or slice's now; the subscription did not ask for
+    /// what it holds then.
+    fn told(self, asked: impl Fn(&Value) -> bool) -> Option<Option<&'a Value>> {
+        match self.new.filter(|new| asked(new)) {
+            Some(new) => Some(Some(new)),
+            None => self.old.is_some_and(asked).then_some(None),
+        }
+    }
+}
+
+/// The notification of TS 29.519 §6.4.2.11 and §6.4.2.14: an array with one entry, which
+/// has `member` with the document, or for a deletion no more than `resUri`. `notifId` is
+/// what tells the consumer which of its subscriptions it is for.
+fn application_notif(sub: &StoredSub, res_uri: &str, member: &str, doc: Option<&Value>) -> Value {
+    let mut item = serde_json::Map::new();
+    item.insert("resUri".to_string(), Value::from(res_uri));
+    if let Some(doc) = doc {
+        item.insert(member.to_string(), doc.clone());
+        if let Some(id) = sub.body.get("notifId") {
+            item.insert("notifId".to_string(), id.clone());
+        }
+    }
+    Value::Array(vec![Value::Object(item)])
 }
 
 /// TS 29.519 TrafficInfluDataNotif (array) to influenceData subscribers whose
 /// TrafficInfluSub filters (dnns/snssais/supis/internalGroupIds) match.
-pub fn notify_influence_data_change(res_uri: &str, data: Option<&Value>) {
-    let subs = store().subs_matching(SubKind::AppInfluence, |s| {
-        // Deleted data matches every subscription (subscribers must learn of
-        // removals); otherwise at least one provided filter array must match.
-        let Some(d) = data else { return true };
+pub fn notify_influence_data_change(res_uri: &str, change: DocChange<'_>) {
+    // At least one provided filter array must match.
+    let asked = |s: &StoredSub, d: &Value| {
         let arr_match = |filter: &str, field: &str| {
             s.body
                 .get(filter)
@@ -1504,17 +1606,12 @@ pub fn notify_influence_data_change(res_uri: &str, data: Option<&Value>) {
             || arr_match("snssais", "snssai")
             || arr_match("supis", "supi")
             || arr_match("internalGroupIds", "interGroupId")
-    });
-    for sub in subs {
-        let mut item = serde_json::Map::new();
-        item.insert("resUri".to_string(), Value::String(res_uri.to_string()));
-        if let Some(d) = data {
-            item.insert("trafficInfluData".to_string(), d.clone());
+    };
+    for sub in live_subs(SubKind::AppInfluence, |_| true) {
+        if let Some(doc) = change.told(|d| asked(&sub, d)) {
+            let payload = application_notif(&sub, res_uri, "trafficInfluData", doc);
+            notify_queue::tell(&sub, res_uri, payload);
         }
-        post_notification(
-            sub.notify_uri.clone(),
-            Value::Array(vec![Value::Object(item)]),
-        );
     }
 }
 
@@ -1527,7 +1624,7 @@ pub fn notify_influence_data_change(res_uri: &str, data: Option<&Value>) {
 /// carries the changed document inline, because TS 29.519's notification is
 /// defined to let a consumer refresh without a second GET.
 pub fn notify_policy_data_change(ue_id: &str, changed_path: &str, doc: Option<&Value>) {
-    let subs = store().subs_matching(SubKind::PolicyData, |s| {
+    let subs = live_subs(SubKind::PolicyData, |s| {
         s.body
             .get("monitoredResourceUris")
             .and_then(Value::as_array)
@@ -1554,28 +1651,32 @@ pub fn notify_policy_data_change(ue_id: &str, changed_path: &str, doc: Option<&V
                 serde_json::json!([changed_path]),
             );
         }
-        post_notification(sub.notify_uri.clone(), Value::Object(payload));
+        notify_queue::tell(&sub, changed_path, Value::Object(payload));
     }
 }
 
-/// TS 29.519 ApplicationDataChangeNotif (array) to application-data
-/// subscribers (PFD changes).
-pub fn notify_application_data_change(res_uri: &str, app_id: &str, removed: bool) {
-    let subs = store().subs_matching(SubKind::AppData, |_| true);
-    for sub in subs {
-        let mut pfd_change = serde_json::Map::new();
-        pfd_change.insert(
-            "applicationId".to_string(),
-            Value::String(app_id.to_string()),
-        );
-        if removed {
-            pfd_change.insert("removalFlag".to_string(), Value::Bool(true));
+/// TS 29.519 ApplicationDataChangeNotif (array) to the application-data subscribers whose
+/// `dataFilters` select the document `id` of `set` at `res_uri` (#2967, #2968).
+pub fn notify_application_data_change(
+    set: DataSet,
+    id: &str,
+    res_uri: &str,
+    change: DocChange<'_>,
+) {
+    let Some((_, member)) = set.reported_as() else {
+        return;
+    };
+    // A PfdChangeNotification (TS 29.551) has the PFDs, and not the rest of what is stored.
+    let pfds = change
+        .new
+        .filter(|_| set == DataSet::Pfd)
+        .map(|doc| serde_json::json!({"applicationId": id, "pfds": doc["pfds"]}));
+    for sub in live_subs(SubKind::AppData, |_| true) {
+        if let Some(doc) = change.told(|d| subscription_asks_for(&sub.body, set, id, d)) {
+            let doc = doc.map(|doc| pfds.as_ref().unwrap_or(doc));
+            let payload = application_notif(&sub, res_uri, member, doc);
+            notify_queue::tell(&sub, res_uri, payload);
         }
-        let payload = serde_json::json!([{
-            "resUri": res_uri,
-            "pfdData": Value::Object(pfd_change)
-        }]);
-        post_notification(sub.notify_uri.clone(), payload);
     }
 }
 
@@ -1728,35 +1829,6 @@ mod tests {
         ));
         assert_eq!(s.subs_remove_by_ue("imsi-1"), 1);
         assert!(s.sub_get(&sub.id).is_none());
-    }
-
-    #[test]
-    fn test_influence_list_filters() {
-        let s = UdrDataStore::default();
-        s.influence_put(
-            "inf-1",
-            json!({"afAppId": "app1", "dnn": "internet", "supi": "imsi-1"}),
-        );
-        s.influence_put(
-            "inf-2",
-            json!({"afAppId": "app2", "dnn": "ims", "supi": "imsi-2"}),
-        );
-        assert_eq!(s.influence_list(None, None, None).len(), 2);
-        assert_eq!(
-            s.influence_list(None, Some(&["internet".to_string()]), None)
-                .len(),
-            1
-        );
-        assert_eq!(
-            s.influence_list(None, None, Some(&["imsi-2".to_string()]))
-                .len(),
-            1
-        );
-        assert_eq!(
-            s.influence_list(Some(&["inf-1".to_string()]), None, None)
-                .len(),
-            1
-        );
     }
 
     // ------------------------------------------------------------------

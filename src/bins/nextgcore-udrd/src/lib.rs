@@ -4,10 +4,12 @@
 //! UDR provides data repository services for subscriber data, policy data,
 //! and application data to other network functions like UDM and PCF.
 
+pub mod app_data;
 pub mod context;
 pub mod data_store;
 pub mod event;
 pub mod metrics;
+mod notify_queue;
 /// Non-serving legacy handler/state-machine path (udrd-09).
 ///
 /// `nudr_handler` (and the sibling `udr_sm`/`ue_sm`/`sess_sm` state machines)
@@ -17,6 +19,7 @@ pub mod metrics;
 /// re-exported as part of the public crate API.  No handler in this module
 /// is reachable from `udr_sbi_request_handler`.
 mod nudr_handler;
+pub mod patch;
 pub use nextgcore_sbi::owner_binding; // #1861, on the shared #1865 helper
 pub mod sbi_path;
 pub mod sess_sm;

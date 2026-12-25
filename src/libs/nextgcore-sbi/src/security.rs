@@ -1404,7 +1404,8 @@ mod mtls_oauth2_e2e {
     /// accept site makes the identity `None` and fails this.
     #[tokio::test]
     async fn direct_mtls_surfaces_the_peer_nf_instance_id() {
-        let pki = pki_with_uri_san("peercert", "urn:uuid:consumer-42");
+        // The NF the token is issued to (#2912).
+        let pki = pki_with_uri_san("peercert", "urn:uuid:consumer-1");
         let signing = crate::oauth::generate_es256_key();
 
         let (listener, addr) = crate::test_support::bound_listener().into_parts();
@@ -1461,7 +1462,7 @@ mod mtls_oauth2_e2e {
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).expect("json");
         assert_eq!(
-            body["peer"], "consumer-42",
+            body["peer"], "consumer-1",
             "the server must see the client NF Instance ID from its verified certificate, \
              with the urn:uuid: prefix stripped"
         );

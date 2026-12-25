@@ -9,6 +9,8 @@
 #                             for each UE, and deletes both at the AMF when the consumers left.
 #   refused     #2899, #2900  A source that is not registered and one the DCCF cannot collect
 #                             from are refused, not answered 201.
+#   ends        #3280, #2905  Two equal requests for one report have a subscription each at
+#                             the AMF. An instruction to format the data is refused.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the DCCF.
@@ -16,7 +18,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="registered collect refused"
+CASES="registered collect refused ends"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 SUBSCRIPTIONS=/ndccf-datamanagement/v1/subscriptions
@@ -90,6 +92,22 @@ refused() {
   got="$(send POST "${SUBSCRIPTIONS}" "$(subscription r2 '{"udmDataSub":{}}')")"
   [[ "${got}" == "501 " ]] || wrong+="; a UDM as the source gave '${got}', want 501"
   seen="an unknown AMF 400, a UDM 501"
+}
+
+ends() {
+  local created n got uris=() uri one
+  one='{"amfDataSub":{"eventList":[{"type":"LOCATION_REPORT"}],"supi":"imsi-999700000000003","options":{"trigger":"CONTINUOUS","maxReports":1}}}'
+  created="$(logged 'created producer subscription on')"
+  for n in 1 2; do
+    got="$(send POST "${SUBSCRIPTIONS}" "$(subscription "e${n}" "${one}")")"
+    [[ "${got}" == "201 "?* ]] && uris+=("${got#* }") || wrong+="; subscribe ${n} gave '${got}', want 201 and a Location"
+  done
+  created=$(($(logged 'created producer subscription on') - created))
+  [[ "${created}" == 2 ]] || wrong+="; ${created} subscriptions at the AMF, want 2"
+  for uri in ${uris[@]+"${uris[@]}"}; do send DELETE "${uri}" >/dev/null; done
+  got="$(send POST "${SUBSCRIPTIONS}" "$(subscription e3 "$(location_of imsi-999700000000003)" ',"formatInstruct":{}')")"
+  [[ "${got}" == "501 " ]] || wrong+="; formatInstruct gave '${got}', want 501"
+  seen="2 subscriptions at the AMF for 2 single reports, formatInstruct 501"
 }
 
 "${K[@]}" rollout status deployment/dccf --timeout=180s >/dev/null || die "dccf did not become ready"

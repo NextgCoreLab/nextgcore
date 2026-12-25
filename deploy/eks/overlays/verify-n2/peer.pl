@@ -1,13 +1,16 @@
 #!/usr/bin/perl
 # An SCTP peer for verify-n2: SCTP in UDP, as the AMF's `userspace` backend speaks it. It sets
-# associations up and answers what an SCTP peer must answer, but sends no NGAP. Core Perl only
-# (perl-base), so it runs in the stock AMF image.
+# associations up and answers what an SCTP peer must answer. The only NGAP it sends is what
+# `message` is given. Core Perl only (perl-base), so it runs in the stock AMF image.
 #
 #   peer.pl HOST PORT wait SECS       one association: how does it end, and when?
 #   peer.pl HOST PORT restart         one association, then another from the same address and
 #                                     port with a new tag, as after a restart of the peer
 #   peer.pl HOST PORT handshake N AGE N INITs without a COOKIE ECHO, then three cookies: an
 #                                     altered one, one that is AGE seconds old, and a fresh one
+#   peer.pl HOST PORT message HEX SECS
+#                                     one association, on which it sends one NGAP message: what
+#                                     is the answer?
 #   peer.pl ADDRESS PORT take-back SECS
 #                                     the other side: an AMF for one gNB. It reports the gNB's
 #                                     second message in a gap block, then takes it back (RFC
@@ -21,7 +24,7 @@ use IO::Socket::INET;
 
 $| = 1;
 my ($host, $port, $mode, @args) = @ARGV;
-die "usage: $0 HOST PORT wait|restart|handshake|take-back ...\n" unless defined $mode;
+die "usage: $0 HOST PORT wait|restart|handshake|message|take-back ...\n" unless defined $mode;
 
 my @crc = map { my $c = $_; $c = $c & 1 ? ($c >> 1) ^ 0x82F63B78 : $c >> 1 for 1 .. 8; $c } 0 .. 255;
 sub crc32c {
@@ -190,6 +193,28 @@ if ($mode eq 'take-back') {
     my $complete = $end eq 'SHUTDOWN' && grep({ $_->[0] == 14 } receive($e, 5)) ? 'yes' : 'no';
     transmit($e, $e->{peer}, chunk(6, '')) unless $end;
     printf "end=%s after=%d complete=%s heartbeats=%d\n", $end || 'none', $after, $complete, $heartbeats;
+} elsif ($mode eq 'message') {
+    my ($hex, $secs) = @args;
+    my $e = endpoint();
+    connected($e);
+    print "connect=COOKIE-ACK port=$e->{port}\n";
+    # The first TSN is that of the INIT, 1. PPID 60 is NGAP. Flags: a whole message.
+    my $data = pack('NnnN', 1, 0, 0, 60) . pack 'H*', $hex;
+    $data = pack('CCn', 0, 3, 4 + length $data) . $data . "\0" x (-length($data) % 4);
+    my ($start, $sent, $taken, $answer) = (time, 0, 0, '');
+    while (!$answer and time - $start < $secs) {
+        if (!$taken and time - $sent >= 3) { transmit($e, $e->{peer}, $data); $sent = time; }
+        for my $c (receive($e, 1)) {
+            my ($type, $value) = @$c;
+            if ($type == 3 and length $value >= 4) { $taken = 1 if unpack('N', $value) == 1; }
+            elsif ($type == 4) { transmit($e, $e->{peer}, chunk(5, $value)); }
+            elsif ($type == 6) { $answer = 'ABORT'; }
+            elsif ($type == 7) { $answer = 'SHUTDOWN'; }
+            elsif ($type == 0 and length $value > 12) { $answer = unpack 'x12H*', $value; }
+        }
+    }
+    printf "answer=%s taken=%s\n", $answer || 'none', $taken ? 'yes' : 'no';
+    transmit($e, $e->{peer}, chunk(6, ''));
 } elsif ($mode eq 'restart') {
     my $e = endpoint();
     for (1, 2) {

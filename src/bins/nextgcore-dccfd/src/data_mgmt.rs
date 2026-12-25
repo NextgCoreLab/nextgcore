@@ -138,6 +138,41 @@ impl SubscValidationError {
 }
 
 impl DataManagementSubsc {
+    /// `timePeriod` (`TimeWindow`, TS 29.122) in seconds of the epoch: from, until.
+    pub fn time_window(&self) -> Result<Option<(i64, i64)>, WindowError> {
+        let Some(period) = self.time_period.as_ref().filter(|p| !p.is_null()) else {
+            return Ok(None);
+        };
+        let at = |name: &str| {
+            let text = period.get(name).and_then(|v| v.as_str());
+            text.and_then(nextgcore_sbi::datetime::rfc3339_to_epoch_signed)
+                .ok_or(WindowError::Incorrect)
+        };
+        let (start, stop) = (at("startTime")?, at("stopTime")?);
+        if stop <= start {
+            return Err(WindowError::Incorrect);
+        }
+        Ok(Some((start, stop)))
+    }
+
+    /// Check `timePeriod` of a request that came at `now`. `stored` is the subscription
+    /// that it replaces: a window that keeps its start asks for no old data.
+    pub fn check_window(&self, now: i64, stored: Option<&Self>) -> Result<(), WindowError> {
+        let Some((start, stop)) = self.time_window()? else {
+            return Ok(());
+        };
+        let kept = matches!(stored.map(Self::time_window), Some(Ok(Some((s, _)))) if s == start);
+        if stop <= now || (start < now - WINDOW_START_TOLERANCE_SECS && !kept) {
+            return Err(WindowError::Past);
+        }
+        Ok(())
+    }
+
+    /// Whether data of `now` is asked for.
+    pub fn wants_data_of(&self, now: i64) -> bool {
+        !matches!(self.time_window(), Ok(Some((start, stop))) if now < start || now >= stop)
+    }
+
     /// Enforce the yaml's `required` and `oneOf` constraints.
     ///
     /// Empty strings count as absent. serde deserialises `{"notifCorrId": ""}`
@@ -183,6 +218,9 @@ pub struct DataManagementNotif {
     /// Instruction to fetch the data from elsewhere (passthrough).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetch_instruct: Option<serde_json::Value>,
+    /// Says that the subscription has ended at the DCCF.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub termination_req: Option<String>,
 }
 
 impl DataManagementNotif {
@@ -199,6 +237,20 @@ impl DataManagementNotif {
             data_notification: Some(data),
             data_reports: None,
             fetch_instruct: None,
+            termination_req: None,
+        }
+    }
+
+    /// The last notification of a subscription that the DCCF ends (TS 23.288 §8.2.4).
+    pub fn termination(
+        notif_corr_id: impl Into<String>,
+        notif_timestamp: impl Into<String>,
+        why: &str,
+    ) -> Self {
+        Self {
+            data_notification: None,
+            termination_req: Some(why.to_string()),
+            ..Self::with_data(notif_corr_id, notif_timestamp, serde_json::Value::Null)
         }
     }
 }
@@ -304,6 +356,53 @@ impl DataSource {
     }
 }
 
+/// Whether the source ends the subscription `spec` without being asked: after a number of
+/// reports, after one, or at a time (#3280). A consumer that joined it later would get
+/// fewer reports than it asked for, or none. The attributes are looked for at any depth,
+/// as an AMF event has its own.
+pub fn ends_by_itself(spec: &serde_json::Value) -> bool {
+    const ENDS: &[&str] = &["maxReportNbr", "maxReports", "monDur", "expiry"];
+    const METHODS: &[&str] = &["trigger", "notifMethod"];
+    match spec {
+        serde_json::Value::Object(map) => map.iter().any(|(name, value)| {
+            (ENDS.contains(&name.as_str()) && !value.is_null())
+                || (METHODS.contains(&name.as_str()) && value == "ONE_TIME")
+                || ends_by_itself(value)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(ends_by_itself),
+        _ => false,
+    }
+}
+
+/// Attributes of a subscription that ask for something this DCCF does not do (#2905).
+const NOT_SUPPORTED: &[&str] = &[
+    "formatInstruct",
+    "procInstruct",
+    "multiProcInstructs",
+    "notifEndpoints",
+    "adrfId",
+    "adrfSetId",
+    "storeHandl",
+];
+
+/// The first attribute of `body` that this DCCF cannot act on.
+pub fn unsupported_attribute(body: &serde_json::Value) -> Option<&'static str> {
+    let given = |name: &str| body.get(name).is_some_and(|v| !v.is_null());
+    NOT_SUPPORTED.iter().copied().find(|name| given(name))
+}
+
+/// How far `timePeriod` may start in the past: the way of the request, and clocks.
+const WINDOW_START_TOLERANCE_SECS: i64 = 60;
+
+/// Why a `timePeriod` cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowError {
+    /// Not a `TimeWindow`, or it ends before it starts.
+    Incorrect,
+    /// It starts in the past, and there is no source of old data.
+    Past,
+}
+
 /// The data source of `sub` and what is asked of it, without the attributes that
 /// belong to the consumer. The error says why no source can serve it.
 pub fn data_specification(
@@ -403,6 +502,9 @@ pub struct SubscriptionScope {
     /// share a producer subscription (TS 23.288 §5A.2). It names UEs, so it is
     /// never logged. Empty for a notification.
     pub spec: String,
+    /// Set for a request that ends by itself ([`ends_by_itself`]): no other request has
+    /// this scope, so its producer subscription is its own (#3280).
+    pub own: Option<String>,
 }
 
 impl SubscriptionScope {
@@ -444,6 +546,7 @@ impl SubscriptionScope {
                 .or_else(|| sub.target_nf_set_id.clone()),
             source,
             spec,
+            own: None,
         }
     }
 
@@ -475,6 +578,7 @@ impl SubscriptionScope {
                 .map(str::to_string),
             source: None,
             spec: String::new(),
+            own: None,
         }
     }
 

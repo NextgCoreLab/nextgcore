@@ -82,7 +82,7 @@ pub fn subscribed_from_json(nssai: &serde_json::Value) -> Vec<Subscribed> {
 
 /// A TS 29.571 `Snssai`. An SD that is not a hex string makes it no S-NSSAI: without its SD
 /// it would be another slice.
-fn snssai_from_json(v: &serde_json::Value) -> Option<SNssai> {
+pub(crate) fn snssai_from_json(v: &serde_json::Value) -> Option<SNssai> {
     let sst = u8::try_from(v["sst"].as_u64()?).ok()?;
     let sd = match v.get("sd").filter(|sd| !sd.is_null()) {
         Some(sd) => Some(u32::from_str_radix(sd.as_str()?, 16).ok()?),
@@ -91,7 +91,8 @@ fn snssai_from_json(v: &serde_json::Value) -> Option<SNssai> {
     Some(normal(&SNssai { sst, sd }))
 }
 
-fn snssai_to_json(s: &SNssai) -> serde_json::Value {
+/// The same, to be sent.
+pub(crate) fn snssai_to_json(s: &SNssai) -> serde_json::Value {
     match normal(s).sd {
         Some(sd) => serde_json::json!({ "sst": s.sst, "sd": format!("{sd:06x}") }),
         None => serde_json::json!({ "sst": s.sst }),

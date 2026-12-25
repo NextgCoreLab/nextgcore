@@ -87,7 +87,7 @@
 <tr><td>NRF registration (opt-in SBI client)</td><td>NFRegister PUT nf-instances, heartbeat PATCH /load; off by default, no SBI server</td><td>TS 29.510</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>ARP/ND proxy</td><td>ARP reply, IPv6 neighbor advertisement for TAP devices (module unwired to data path)</td><td>(no spec cited; Open5GS port)</td><td><span class="fm-status fm-partial">partial</span></td></tr>
 <tr><td>TSN bridge (Rel-17/18)</td><td>QFI-&gt;PCP mapping, bridge port mgmt; CNC/PSFP are stubs</td><td>TS 23.501 5.28</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
-<tr><td>MBS multicast forwarding (N4mb)</td><td>Mcast session activate/deactivate, 1-to-many GTP-U fan-out; not wired into dispatch</td><td>TS 23.247</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
+<tr><td>MBS multicast forwarding (N4mb)</td><td>upfd sends the session's G-PDUs on to the one tunnel its FAR names (a multicast group or one gNB); the 1-to-many GTP-U fan-out is not wired into dispatch</td><td>TS 23.247</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 <tr><td>Programmable plane / energy-aware 6G</td><td>P4/eBPF-style match-action tables, energy-aware forwarding, ISAC mirror; unwired</td><td>non-normative (item #193)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 </table></div>
 <p class="fm-notes">UPF serves no SBI server; only surfaces are PFCP (N4), GTP-U (N3/N9), and an opt-in NRF client. All files under nextgcore/src/bins/nextgcore-upfd/src.</p>
@@ -272,7 +272,7 @@
 <tr><td>Nmbsmf_TMGI</td><td>TMGI Allocate (POST) and Deallocate (DELETE)</td><td>TS 29.532 §5.2.2.2-3</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>N4mb PFCP toward MB-UPF</td><td>PFCP association, session establishment/release, T1/N1 retransmission</td><td>TS 29.244, TS 23.247 §7.3</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
 <tr><td>NRF registration</td><td>NF register with load metric (active MBS sessions); optional OAuth2 token verify</td><td>TS 29.510, TS 33.501 §13.4.1</td><td><span class="fm-status fm-implemented">implemented</span></td></tr>
-<tr><td>Debug routes (non-spec)</td><td>Session activate + group members add/remove; gated on MBSMF_DEBUG_ROUTES env</td><td>TS 23.247 7.3 (off-spec alias)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
+<tr><td>Debug routes (non-spec)</td><td>Group members add/remove; gated on MBSMF_DEBUG_ROUTES env</td><td>TS 23.247 7.3 (off-spec alias)</td><td><span class="fm-status fm-prototype">prototype</span></td></tr>
 </table></div>
 <h3 class="group-heading">NSACF</h3>
 <div class="fm-wrap"><table class="fm-table">

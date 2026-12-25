@@ -2423,7 +2423,11 @@ impl PcfContext {
         let mut association_id_hash = write_through_poison(&self.association_id_hash);
 
         if let Some(ue_am) = ue_am_list.remove(&id) {
-            supi_am_hash.remove(&ue_am.supi);
+            // #2841: at a re-registration the AMF makes the new association first
+            // and deletes the old one afterwards, so the SUPI may name another.
+            if supi_am_hash.get(&ue_am.supi) == Some(&id) {
+                supi_am_hash.remove(&ue_am.supi);
+            }
             association_id_hash.remove(&ue_am.association_id);
             log::debug!("[{}] PCF UE AM removed (id={})", ue_am.supi, id);
             // Guards dropped before persisting (see ue_am_add). Removals are
@@ -3746,6 +3750,20 @@ mod tests {
         assert!(ctx.is_initialized());
         ctx.fini();
         assert!(!ctx.is_initialized());
+    }
+
+    /// #2841: a re-registration makes the new association before it deletes the old.
+    #[test]
+    fn deleting_a_replaced_am_association_keeps_the_new_one_2841() {
+        let mut ctx = PcfContext::new();
+        ctx.init(16, 16);
+        let supi = "imsi-001010000002841";
+        let old = ctx.ue_am_add(supi).expect("old");
+        let new = ctx.ue_am_add(supi).expect("new");
+        ctx.ue_am_remove(old.id).expect("removed");
+        assert_eq!(ctx.ue_am_find_by_supi(supi).map(|a| a.id), Some(new.id));
+        ctx.ue_am_remove(new.id).expect("removed");
+        assert!(ctx.ue_am_find_by_supi(supi).is_none());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! twice for the same slice. Counters survive restarts when a state file is
 //! configured (`--state-file`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -86,6 +86,15 @@ impl AccessType {
         match s {
             Some("NON_3GPP_ACCESS") => AccessType::NonThreeGpp,
             _ => AccessType::ThreeGpp,
+        }
+    }
+
+    /// Exactly one of the two TS 29.571 names.
+    pub fn parse(s: &str) -> Option<AccessType> {
+        match s {
+            "3GPP_ACCESS" => Some(AccessType::ThreeGpp),
+            "NON_3GPP_ACCESS" => Some(AccessType::NonThreeGpp),
+            _ => None,
         }
     }
 
@@ -189,6 +198,14 @@ impl AccessSet {
         }
     }
 
+    /// The accesses in both.
+    pub fn intersection(&self, other: AccessSet) -> AccessSet {
+        Self {
+            three_gpp: self.three_gpp && other.three_gpp,
+            non_3gpp: self.non_3gpp && other.non_3gpp,
+        }
+    }
+
     /// Iterate the accesses present, 3GPP first (stable order, so persisted state
     /// and log lines do not vary run to run).
     pub fn iter(&self) -> impl Iterator<Item = AccessType> + '_ {
@@ -239,6 +256,9 @@ pub struct AccessLimits {
     pub max_ues_n3gpp: Option<u64>,
     pub max_pdu_3gpp: Option<u64>,
     pub max_pdu_n3gpp: Option<u64>,
+    /// The access types that are counted and limited (#3004). `None` keeps those of
+    /// an existing quota, and is all of them for a new one.
+    pub access_types: Option<AccessSet>,
 }
 
 /// Outcome of a DECREASE (release) operation (nsacf-10). Distinguishes a clean
@@ -264,10 +284,13 @@ pub enum ReleaseOutcome {
 }
 
 /// Outcome of an UPDATE (access-type move) operation (nsacf-06).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {
-    /// Entry located; its access type is now `new_access` (idempotent).
-    Updated,
+    /// The entry has the new access types now, or is gone when the slice does not
+    /// count them (#3004); then with the EAC mode transition, if any.
+    Updated(Option<EacTransition>),
+    /// The new access type is full (#3003). The entry keeps its old one.
+    Rejected(AdmissionResult),
     /// S-NSSAI not NSAC-subject, or the member/session is not present.
     NotFound,
 }
@@ -301,8 +324,60 @@ pub struct EacTransition {
     pub activated: bool,
 }
 
+/// The entries of one UE in the registration list, one per requester NF (#2995,
+/// TS 29.536 §5.2.2.2.2). At an AMF change the UE is registered by the new AMF
+/// before the old one takes it out; it counts once, and until its last entry goes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UeEntries(Vec<(String, AccessSet)>);
+
+/// The requester of an entry from a state file that did not name it.
+const UNKNOWN_NF: &str = "";
+
+impl UeEntries {
+    /// The access types of all entries together.
+    pub fn accesses(&self) -> AccessSet {
+        let mut all = AccessSet::empty();
+        for access in self.0.iter().flat_map(|(_, set)| set.iter()) {
+            all.insert(access);
+        }
+        all
+    }
+
+    /// The entry of `nf_id`, made if it has none. An entry of an unknown NF becomes
+    /// that of the first NF that asks.
+    fn entry(&mut self, nf_id: &str) -> &mut AccessSet {
+        let own = self.0.iter().position(|(nf, _)| nf == nf_id);
+        let index = own.or_else(|| self.0.iter().position(|(nf, _)| nf == UNKNOWN_NF));
+        let index = index.unwrap_or_else(|| {
+            self.0.push((nf_id.to_string(), AccessSet::empty()));
+            self.0.len() - 1
+        });
+        let (nf, set) = &mut self.0[index];
+        *nf = nf_id.to_string();
+        set
+    }
+
+    /// The entry a DECREASE of `nf_id` is about: "If there are two or more UE
+    /// registration entries associated with the UE ID, the NSACF shall only remove
+    /// the entry associated with the requester NF", and a single one is removed
+    /// whoever asks.
+    fn entry_to_release(&mut self, nf_id: &str) -> Option<&mut AccessSet> {
+        let single = self.0.len() == 1;
+        self.0
+            .iter_mut()
+            .find(|(nf, _)| single || nf == nf_id)
+            .map(|(_, set)| set)
+    }
+
+    /// Drop the entries without an access type; whether any is left.
+    fn prune(&mut self) -> bool {
+        self.0.retain(|(_, set)| !set.is_empty());
+        !self.0.is_empty()
+    }
+}
+
 /// Slice quota configuration with membership-based counters
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SliceQuota {
     /// Unique ID
     pub id: u64,
@@ -320,19 +395,14 @@ pub struct SliceQuota {
     pub max_pdu_3gpp: Option<u64>,
     /// Optional per-access-type PDU-session ceiling for non-3GPP access
     pub max_pdu_n3gpp: Option<u64>,
-    /// Registered UE identities (SUPIs)
-    pub(crate) ues: HashSet<String>,
-    /// Established PDU session keys (`{supi}:{pduSessionId}`)
-    pub(crate) pdu_sessions: HashSet<String>,
-    /// Per-member access type **set** for registered UEs (nsacf-05/06, #95).
-    /// Always kept in sync with `ues` — every SUPI in `ues` has a non-empty entry
-    /// here and vice versa. Lets per-access counts be derived, lets UPDATE move a
-    /// UE between 3GPP/N3GPP buckets without changing the aggregate count, and
-    /// lets a dual-access UE survive a DECREASE on one access
-    /// (TS 29.536 §5.2.2.2.2).
-    pub(crate) ue_access: HashMap<String, AccessSet>,
-    /// Per-session access type for established PDU sessions (nsacf-05/06).
-    pub(crate) pdu_access: HashMap<String, AccessType>,
+    /// The access types that admission control applies to (#3004). Another one is
+    /// neither counted nor limited.
+    pub access_types: AccessSet,
+    /// The registered UEs, by SUPI. Each has an entry, and each entry an access type.
+    pub(crate) ues: HashMap<String, UeEntries>,
+    /// The established PDU sessions, by key (`{supi}:{pduSessionId}`), with the
+    /// access types of their legs (#2997), at least one.
+    pub(crate) pdu_sessions: HashMap<String, AccessSet>,
     /// Whether EAC mode is currently active for this slice
     pub(crate) eac_active: bool,
 }
@@ -348,21 +418,11 @@ impl SliceQuota {
             max_ues_n3gpp: None,
             max_pdu_3gpp: None,
             max_pdu_n3gpp: None,
-            ues: HashSet::new(),
-            pdu_sessions: HashSet::new(),
-            ue_access: HashMap::new(),
-            pdu_access: HashMap::new(),
+            access_types: AccessSet::all(),
+            ues: HashMap::new(),
+            pdu_sessions: HashMap::new(),
             eac_active: false,
         }
-    }
-
-    /// Apply optional per-access-type ceilings (nsacf-05).
-    pub fn with_access_limits(mut self, limits: AccessLimits) -> Self {
-        self.max_ues_3gpp = limits.max_ues_3gpp;
-        self.max_ues_n3gpp = limits.max_ues_n3gpp;
-        self.max_pdu_3gpp = limits.max_pdu_3gpp;
-        self.max_pdu_n3gpp = limits.max_pdu_n3gpp;
-        self
     }
 
     pub fn current_ues(&self) -> u64 {
@@ -381,20 +441,26 @@ impl SliceQuota {
     /// UEs, the per-access buckets count registrations per access — and it is why
     /// the aggregate is kept as its own set rather than derived by summing.
     pub fn current_ues_access(&self, access: AccessType) -> u64 {
-        self.ue_access
+        self.ues
             .values()
-            .filter(|set| set.contains(access))
+            .filter(|entries| entries.accesses().contains(access))
             .count() as u64
     }
 
     /// The access set a registered UE currently holds; empty when not a member.
     pub fn ue_access_set(&self, supi: &str) -> AccessSet {
-        self.ue_access.get(supi).copied().unwrap_or_default()
+        self.ues
+            .get(supi)
+            .map(UeEntries::accesses)
+            .unwrap_or_default()
     }
 
     /// Established PDU-session count for a single access type (nsacf-05).
     pub fn current_pdu_access(&self, access: AccessType) -> u64 {
-        self.pdu_access.values().filter(|a| **a == access).count() as u64
+        self.pdu_sessions
+            .values()
+            .filter(|legs| legs.contains(access))
+            .count() as u64
     }
 
     /// The configured per-access UE ceiling for `access`, if any.
@@ -411,6 +477,111 @@ impl SliceQuota {
             AccessType::ThreeGpp => self.max_pdu_3gpp,
             AccessType::NonThreeGpp => self.max_pdu_n3gpp,
         }
+    }
+
+    /// The first of `accesses` whose UE ceiling is reached.
+    fn ue_access_full(&self, accesses: AccessSet) -> Option<AccessType> {
+        accesses.iter().find(|a| {
+            self.max_ues_for(*a)
+                .is_some_and(|max| self.current_ues_access(*a) >= max)
+        })
+    }
+
+    /// The first of `accesses` whose PDU session ceiling is reached.
+    fn pdu_access_full(&self, accesses: AccessSet) -> Option<AccessType> {
+        accesses.iter().find(|a| {
+            self.max_pdu_for(*a)
+                .is_some_and(|max| self.current_pdu_access(*a) >= max)
+        })
+    }
+
+    /// Put `limits` in force and forget what they do not count. Memberships stay.
+    fn configure(&mut self, max_ues: u64, max_pdu_sessions: u64, limits: AccessLimits) {
+        self.max_ues = max_ues;
+        self.max_pdu_sessions = max_pdu_sessions;
+        self.max_ues_3gpp = limits.max_ues_3gpp;
+        self.max_ues_n3gpp = limits.max_ues_n3gpp;
+        self.max_pdu_3gpp = limits.max_pdu_3gpp;
+        self.max_pdu_n3gpp = limits.max_pdu_n3gpp;
+        if let Some(access_types) = limits.access_types {
+            self.access_types = access_types;
+        }
+        let counted = self.access_types;
+        self.ues.retain(|_, entries| {
+            for (_, set) in &mut entries.0 {
+                *set = set.intersection(counted);
+            }
+            entries.prune()
+        });
+        self.pdu_sessions.retain(|_, legs| {
+            *legs = legs.intersection(counted);
+            !legs.is_empty()
+        });
+    }
+
+    /// Take over the members of `other`, a second quota of the same S-NSSAI.
+    fn join(&mut self, other: SliceQuota) {
+        for (supi, entries) in other.ues {
+            let mine = self.ues.entry(supi).or_default();
+            for (nf, set) in entries.0 {
+                let own = mine.entry(&nf);
+                for access in set.iter() {
+                    own.insert(access);
+                }
+            }
+        }
+        for (key, legs) in other.pdu_sessions {
+            let mine = self.pdu_sessions.entry(key).or_default();
+            for access in legs.iter() {
+                mine.insert(access);
+            }
+        }
+    }
+
+    /// The numbers to report of this slice as `s_nssai` (TS 29.536
+    /// §6.2.6.2.5, #3001): for each access type in `filter`; without one, for each
+    /// access type when admission control is configured per access type, else for
+    /// all together.
+    pub fn statuses(&self, s_nssai: &SNssai, filter: Option<AccessSet>) -> Vec<SliceStatus> {
+        let per_access = self.access_types != AccessSet::all()
+            || [
+                self.max_ues_3gpp,
+                self.max_ues_n3gpp,
+                self.max_pdu_3gpp,
+                self.max_pdu_n3gpp,
+            ]
+            .iter()
+            .any(Option::is_some);
+        // The spec's 0..100 integer of current/max.
+        let percent = |count: u64, max: u64| (count * 100).checked_div(max).unwrap_or(0).min(100);
+        let status = |access: Option<AccessType>| {
+            let (num_ues, num_pdu) = match access {
+                Some(access) => (
+                    self.current_ues_access(access),
+                    self.current_pdu_access(access),
+                ),
+                None => (self.current_ues(), self.current_pdu_sessions()),
+            };
+            let limit = |own: Option<u64>, all: u64| own.map_or(all, |own| own.min(all));
+            let own_ues = access.and_then(|a| self.max_ues_for(a));
+            let own_pdu = access.and_then(|a| self.max_pdu_for(a));
+            SliceStatus {
+                s_nssai: s_nssai.clone(),
+                access,
+                num_ues,
+                perc_ues: percent(num_ues, limit(own_ues, self.max_ues)),
+                num_pdu,
+                perc_pdu: percent(num_pdu, limit(own_pdu, self.max_pdu_sessions)),
+            }
+        };
+        if filter.is_none() && !per_access {
+            return vec![status(None)];
+        }
+        [AccessType::ThreeGpp, AccessType::NonThreeGpp]
+            .into_iter()
+            .filter(|a| self.access_types.contains(*a) && filter.is_none_or(|f| f.contains(*a)))
+            .map(|a| status(Some(a)))
+            .collect()
     }
 
     /// Get UE utilization percentage
@@ -434,26 +605,6 @@ impl SliceQuota {
     }
 }
 
-impl Clone for SliceQuota {
-    fn clone(&self) -> Self {
-        Self {
-            id: self.id,
-            s_nssai: self.s_nssai.clone(),
-            max_ues: self.max_ues,
-            max_pdu_sessions: self.max_pdu_sessions,
-            max_ues_3gpp: self.max_ues_3gpp,
-            max_ues_n3gpp: self.max_ues_n3gpp,
-            max_pdu_3gpp: self.max_pdu_3gpp,
-            max_pdu_n3gpp: self.max_pdu_n3gpp,
-            ues: self.ues.clone(),
-            pdu_sessions: self.pdu_sessions.clone(),
-            ue_access: self.ue_access.clone(),
-            pdu_access: self.pdu_access.clone(),
-            eac_active: self.eac_active,
-        }
-    }
-}
-
 /// SliceEventExposure subscription (TS 29.536 Nnsacf_SliceEventExposure)
 #[derive(Debug, Clone)]
 pub struct SacSubscription {
@@ -463,7 +614,7 @@ pub struct SacSubscription {
     /// Subscribed events (mandatory), e.g. NUM_OF_REGISTERED_UES,
     /// NUM_OF_ESTABLISHED_PDU_SESSIONS
     pub events: Vec<String>,
-    /// S-NSSAIs of interest (empty = all slices)
+    /// S-NSSAIs of interest, at least one
     pub snssais: Vec<SNssai>,
     pub expiry: Option<String>,
     /// `event.eventTrigger` — `THRESHOLD` or `PERIODIC` (TS 29.536
@@ -477,8 +628,8 @@ pub struct SacSubscription {
     pub notif_threshold: Option<serde_json::Value>,
     /// `event.notificationPeriod` in seconds, for PERIODIC triggers.
     pub notification_period: Option<u64>,
-    /// `event.immediateFlag` — send one report at subscribe time
-    /// (TS 29.536 §5.3.2.2.2).
+    /// `event.immediateFlag` — put the current numbers into the answer
+    /// (TS 29.536 §5.3.2.2.2, #3000).
     pub immediate_flag: bool,
     /// `maxReports` — the total number of reports this subscription may ever
     /// receive. `None` is unlimited.
@@ -489,17 +640,15 @@ pub struct SacSubscription {
     /// `notifyCorrelationId` — echoed in every notification so the consumer can
     /// correlate it with the subscription that produced it.
     pub notify_correlation_id: Option<String>,
-    /// Whether this subscription was over its threshold at the last evaluation.
-    ///
-    /// This is what makes a THRESHOLD trigger an EDGE rather than a level: a
-    /// report is emitted when the state CHANGES, so sub-threshold churn is silent
-    /// and a sustained over-threshold condition reports once rather than on every
-    /// admit. Not persisted as "true" across a restart would suppress the first
-    /// report after boot; it restores false so the first crossing after a restart
-    /// is reported.
-    pub over_threshold: bool,
-    /// Unix seconds of the last report, for PERIODIC pacing. Not persisted, so a
-    /// restart reports at the next event rather than waiting out the old period.
+    /// `event.accessTypeFilter` (#3001): the access types to report on. `None` is
+    /// all that apply to the slice.
+    pub access_filter: Option<AccessSet>,
+    /// Which of the numbers it watches were at or above the threshold when it was
+    /// last evaluated, by slice and access type. A threshold is reported when that
+    /// changes, in either direction (TS 29.536 §5.3.2.4.1, #2998).
+    pub over_threshold: HashMap<(SNssai, Option<AccessType>), bool>,
+    /// Unix seconds from which the current period of a PERIODIC subscription
+    /// runs: its last report, or its creation (#2999).
     pub last_report_at: u64,
     /// #1865: the verified NF Instance ID of the consumer that subscribed, the
     /// only one that may modify or unsubscribe (TS 33.501 §13.4.1). Never the
@@ -508,117 +657,133 @@ pub struct SacSubscription {
     pub owner: Option<String>,
 }
 
-/// Why a subscription is (or is not) reporting right now.
+/// The most subscriptions held (#2999), so that a consumer cannot grow the set
+/// without limit.
+pub const MAX_SUBSCRIPTIONS: usize = 4096;
+
+/// The shortest `notificationPeriod` in seconds (#2999). A shorter one is raised
+/// to it, which the answer shows.
+pub const MIN_NOTIFICATION_PERIOD: u64 = 5;
+
+/// The numbers of a slice that one report item has: those of one access type, or
+/// of all together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliceStatus {
+    pub s_nssai: SNssai,
+    pub access: Option<AccessType>,
+    pub num_ues: u64,
+    pub perc_ues: u64,
+    pub num_pdu: u64,
+    pub perc_pdu: u64,
+}
+
+/// What a subscription is evaluated for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReportDecision {
-    /// Emit a report.
-    Emit,
-    /// Do not emit; the trigger condition is not met.
-    Suppress,
-    /// Do not emit, and the subscription is spent (maxReports reached or expiry
-    /// passed) so the caller should remove it.
-    Exhausted,
+pub enum ReportCause {
+    /// The counts or the limits of a slice changed.
+    Change,
+    /// It was made or modified.
+    Subscribed,
+    /// Time passed.
+    Tick,
+}
+
+/// The reports that are due to one subscription.
+#[derive(Debug, Clone)]
+pub struct DueReports {
+    pub notification_uri: String,
+    pub notify_correlation_id: Option<String>,
+    pub event_type: String,
+    pub items: Vec<SliceStatus>,
+    /// How many more may follow, with `maxReports`. At 0 the subscription is over.
+    pub remaining: Option<u32>,
 }
 
 impl SacSubscription {
-    pub fn matches_snssai(&self, s_nssai: &SNssai) -> bool {
-        self.snssais.is_empty() || self.snssais.contains(s_nssai)
+    /// Whether it has expired. An expiry that cannot be read counts as passed
+    /// (#856 review), so that no subscription lives for ever by mistake.
+    pub fn is_expired(&self, now_secs: u64) -> bool {
+        self.expiry.as_deref().is_some_and(|e| {
+            nextgcore_sbi::datetime::rfc3339_to_epoch(e).is_none_or(|deadline| now_secs >= deadline)
+        })
     }
 
-    /// Whether `perc_ues`/`perc_pdu` (and their absolute counts) are at or above
-    /// this subscription's `notifThreshold`.
-    ///
-    /// A threshold with no member set is NOT a threshold — it reads as "over"
-    /// always, which is the honest reading of "the consumer asked for THRESHOLD
-    /// but gave none": it degenerates to reporting each change rather than
-    /// silently never reporting.
-    pub fn over_threshold_now(
-        &self,
-        num_ues: u32,
-        perc_ues: u32,
-        num_pdu: u32,
-        perc_pdu: u32,
-    ) -> bool {
-        let Some(ref th) = self.notif_threshold else {
-            return true;
-        };
-        let mut any = false;
-        let mut met = false;
-        for (key, actual) in [
-            ("numericValNumUes", num_ues),
-            ("percValueNumUes", perc_ues),
-            ("numericValNumPduSess", num_pdu),
-            ("percValueNumPduSess", perc_pdu),
-        ] {
-            if let Some(limit) = th.get(key).and_then(|v| v.as_u64()) {
-                any = true;
-                // ANY member being met crosses the threshold: the members are
-                // alternative ways to express the same "slice is getting full"
-                // condition, so requiring all of them would silence a
-                // subscription that set two.
-                if u64::from(actual) >= limit {
-                    met = true;
-                }
-            }
-        }
-        if !any {
-            return true;
-        }
-        met
+    /// Whether `maxReports` is used up.
+    pub fn is_spent(&self) -> bool {
+        self.max_reports.is_some_and(|max| self.report_count >= max)
     }
 
-    /// Decide whether to report, given the current occupancy and clock.
+    /// Whether `status` is at or above `notifThreshold`. `None` without a
+    /// threshold.
     ///
-    /// Pure so the trigger semantics are testable without a store, a socket or a
-    /// sleep — the periodic case is otherwise only observable by waiting.
-    pub fn report_decision(
-        &self,
-        num_ues: u32,
-        perc_ues: u32,
-        num_pdu: u32,
-        perc_pdu: u32,
+    /// ANY member being met reaches it: the members are alternative ways to
+    /// express the same "slice is getting full" condition, so requiring all of
+    /// them would silence a subscription that set two.
+    pub fn reaches_threshold(&self, status: &SliceStatus) -> Option<bool> {
+        let threshold = self.notif_threshold.as_ref()?;
+        let limits: Vec<bool> = [
+            ("numericValNumUes", status.num_ues),
+            ("percValueNumUes", status.perc_ues),
+            ("numericValNumPduSess", status.num_pdu),
+            ("percValueNumPduSess", status.perc_pdu),
+        ]
+        .into_iter()
+        .filter_map(|(name, actual)| {
+            let limit = threshold.get(name)?.as_u64()?;
+            Some(actual >= limit)
+        })
+        .collect();
+        (!limits.is_empty()).then(|| limits.contains(&true))
+    }
+
+    /// The items of `statuses` that are due to be reported for `cause`, and the
+    /// threshold state after it. Nothing is charged: see [`Self::charge`].
+    ///
+    /// Pure of any clock or store, so the trigger semantics can be tested alone.
+    pub fn due(
+        &mut self,
+        cause: ReportCause,
+        statuses: Vec<SliceStatus>,
         now_secs: u64,
-    ) -> ReportDecision {
-        // Expiry and maxReports first: a spent subscription is spent whatever the
-        // trigger says, and both mean "remove me" rather than "not now".
-        if let Some(ref e) = self.expiry {
-            // Fail closed (#856 review): an expiry that cannot be read (stored
-            // before create validated it, or restored from older state) ends the
-            // subscription rather than making it immortal.
-            match nextgcore_sbi::datetime::rfc3339_to_epoch(e) {
-                Some(deadline) if now_secs < deadline => {}
-                _ => return ReportDecision::Exhausted,
-            }
+    ) -> Vec<SliceStatus> {
+        if self.event_trigger.as_deref() == Some("PERIODIC") {
+            let period = self
+                .notification_period
+                .unwrap_or(0)
+                .max(MIN_NOTIFICATION_PERIOD);
+            let due = cause == ReportCause::Tick
+                && now_secs.saturating_sub(self.last_report_at) >= period;
+            return if due { statuses } else { Vec::new() };
         }
-        if let Some(max) = self.max_reports {
-            if self.report_count >= max {
-                return ReportDecision::Exhausted;
-            }
-        }
+        // THRESHOLD, an unrecognised (forward-compatible) token, or none:
+        // `SACEventTrigger` is an anyOf over the enum plus a free-form string, so an
+        // unknown token must not be rejected.
+        statuses
+            .into_iter()
+            .filter(|status| {
+                let Some(over) = self.reaches_threshold(status) else {
+                    // It gave no threshold: each change is reported.
+                    return cause == ReportCause::Change;
+                };
+                let number = (status.s_nssai.clone(), status.access);
+                self.over_threshold.insert(number, over).unwrap_or(false) != over
+            })
+            .collect()
+    }
 
-        match self.event_trigger.as_deref() {
-            Some("PERIODIC") => {
-                let period = self.notification_period.unwrap_or(0);
-                // A PERIODIC subscription with no period cannot be paced, so it
-                // reports on each event rather than never.
-                if period == 0 || now_secs.saturating_sub(self.last_report_at) >= period {
-                    ReportDecision::Emit
-                } else {
-                    ReportDecision::Suppress
-                }
-            }
-            // THRESHOLD, an unrecognised (forward-compatible) token, or none:
-            // report on the EDGE. `SACEventTrigger` is an anyOf over the enum
-            // plus a free-form string, so an unknown token must not be rejected;
-            // edge-triggering is the safer default for one.
-            _ => {
-                let now_over = self.over_threshold_now(num_ues, perc_ues, num_pdu, perc_pdu);
-                if now_over && !self.over_threshold {
-                    ReportDecision::Emit
-                } else {
-                    ReportDecision::Suppress
-                }
-            }
+    /// Charge one report, before it is sent: delivery is a task of its own, and a
+    /// burst of admissions would each pass the `maxReports` check meanwhile.
+    fn charge(&mut self, items: Vec<SliceStatus>, now_secs: u64) -> DueReports {
+        self.report_count = self.report_count.saturating_add(1);
+        self.last_report_at = now_secs;
+        DueReports {
+            notification_uri: self.notification_uri.clone(),
+            notify_correlation_id: self.notify_correlation_id.clone(),
+            event_type: self.events.first().cloned().unwrap_or_default(),
+            items,
+            remaining: self
+                .max_reports
+                .map(|max| max.saturating_sub(self.report_count)),
         }
     }
 }
@@ -777,9 +942,8 @@ impl NsacfContext {
         self.quota_add_with_limits(s_nssai, max_ues, max_pdu_sessions, AccessLimits::default())
     }
 
-    /// Add a slice quota carrying optional per-access-type ceilings (nsacf-05).
-    /// `AccessLimits::default()` (all `None`) yields the legacy aggregate-only
-    /// quota, so `quota_add` is just the no-per-access spelling of this.
+    /// Configure the quota of `s_nssai` with optional per-access-type ceilings
+    /// (nsacf-05); see [`Self::quota_configure`].
     pub fn quota_add_with_limits(
         &self,
         s_nssai: SNssai,
@@ -787,22 +951,47 @@ impl NsacfContext {
         max_pdu_sessions: u64,
         limits: AccessLimits,
     ) -> Option<SliceQuota> {
-        let quota = {
+        self.quota_configure(s_nssai, max_ues, max_pdu_sessions, limits)
+            .map(|(quota, _)| quota)
+    }
+
+    /// Put the limits of exactly this S-NSSAI, SST and SD, in force (#2996). An
+    /// existing quota keeps its members, so a restart that loads the state file and
+    /// then the configuration goes on with the counts it had. Otherwise a new quota
+    /// is made: that of the whole SST is not touched for an S-NSSAI with an SD.
+    ///
+    /// With the EAC mode transition that the new limits cause (#3007).
+    pub fn quota_configure(
+        &self,
+        s_nssai: SNssai,
+        max_ues: u64,
+        max_pdu_sessions: u64,
+        limits: AccessLimits,
+    ) -> Option<(SliceQuota, Option<EacTransition>)> {
+        let threshold = self.eac_threshold();
+        let (quota, eac) = {
             let mut quota_list = self.quota_list.write().ok()?;
-
-            if quota_list.len() >= self.max_quotas {
-                log::error!(
-                    "Maximum number of slice quotas [{}] reached",
-                    self.max_quotas
-                );
-                return None;
-            }
-
-            let id = self.next_quota_id.fetch_add(1, Ordering::SeqCst) as u64;
-            let quota = SliceQuota::new(id, s_nssai.clone(), max_ues, max_pdu_sessions)
-                .with_access_limits(limits);
-            quota_list.insert(id, quota.clone());
-            quota
+            let id = quota_list
+                .values()
+                .find(|q| q.s_nssai == s_nssai)
+                .map(|q| q.id);
+            let id = match id {
+                Some(id) => id,
+                None if quota_list.len() >= self.max_quotas => {
+                    log::error!(
+                        "Maximum number of slice quotas [{}] reached",
+                        self.max_quotas
+                    );
+                    return None;
+                }
+                None => self.next_quota_id.fetch_add(1, Ordering::SeqCst) as u64,
+            };
+            let quota = quota_list
+                .entry(id)
+                .or_insert_with(|| SliceQuota::new(id, s_nssai.clone(), max_ues, max_pdu_sessions));
+            quota.configure(max_ues, max_pdu_sessions, limits);
+            let eac = update_eac(quota, threshold);
+            (quota.clone(), eac)
         }; // quota_list guard dropped before taking snssai_hash (no two-map hold)
 
         if let Ok(mut snssai_hash) = self.snssai_hash.write() {
@@ -810,42 +999,17 @@ impl NsacfContext {
         }
 
         log::info!(
-            "Slice quota added: S-NSSAI[SST:{} SD:{:?}] max_ues={} max_pdu={}",
+            "Slice quota configured: S-NSSAI[SST:{} SD:{:?}] max_ues={} max_pdu={} with {} UE(s) \
+             and {} PDU session(s)",
             s_nssai.sst,
             s_nssai.sd,
             max_ues,
-            max_pdu_sessions
+            max_pdu_sessions,
+            quota.current_ues(),
+            quota.current_pdu_sessions()
         );
         self.save_state();
-        Some(quota)
-    }
-
-    /// Update an existing quota's ceilings in place (preserving memberships),
-    /// or create it if absent (nsacf-08 LocalConfigurations update).
-    pub fn quota_update_or_add(
-        &self,
-        s_nssai: SNssai,
-        max_ues: u64,
-        max_pdu_sessions: u64,
-        limits: AccessLimits,
-    ) -> Option<SliceQuota> {
-        if let Some(id) = self.quota_id_for(&s_nssai) {
-            let updated = {
-                let mut quota_list = self.quota_list.write().ok()?;
-                let quota = quota_list.get_mut(&id)?;
-                quota.max_ues = max_ues;
-                quota.max_pdu_sessions = max_pdu_sessions;
-                quota.max_ues_3gpp = limits.max_ues_3gpp;
-                quota.max_ues_n3gpp = limits.max_ues_n3gpp;
-                quota.max_pdu_3gpp = limits.max_pdu_3gpp;
-                quota.max_pdu_n3gpp = limits.max_pdu_n3gpp;
-                quota.clone()
-            };
-            self.save_state();
-            Some(updated)
-        } else {
-            self.quota_add_with_limits(s_nssai, max_ues, max_pdu_sessions, limits)
-        }
+        Some((quota, eac))
     }
 
     fn quota_id_for(&self, s_nssai: &SNssai) -> Option<u64> {
@@ -919,9 +1083,13 @@ impl NsacfContext {
     /// Before this, the whole request was swallowed as idempotent the moment the
     /// SUPI was known, so a UE that later attached over non-3GPP was never
     /// recorded on it and the eventual DECREASE deregistered it entirely.
+    ///
+    /// `nf_id` is the requester: each NF has an entry of its own (#2995). An access
+    /// type that the slice does not count is admitted and not recorded (#3004).
     pub fn admit_ue(
         &self,
         s_nssai: &SNssai,
+        nf_id: &str,
         supi: &str,
         accesses: AccessSet,
     ) -> (AdmissionResult, Option<EacTransition>) {
@@ -942,23 +1110,18 @@ impl NsacfContext {
             let Some(quota) = quota_list.get_mut(&id) else {
                 return (AdmissionResult::RejectedSliceNotAvailable, None);
             };
-            let held = quota.ue_access.get(supi).copied().unwrap_or_default();
-            let to_add = accesses.difference(held);
-            let already_member = quota.ues.contains(supi);
+            let accesses = accesses.intersection(quota.access_types);
+            let already_member = quota.ues.contains_key(supi);
+            let new = accesses.difference(quota.ue_access_set(supi));
 
-            if to_add.is_empty() && already_member {
-                // Every named access is already recorded: idempotent per TS 29.536.
+            if accesses.is_empty() {
                 (AdmissionResult::Admitted, None)
             } else if !already_member && quota.current_ues() >= quota.max_ues {
                 // Aggregate is checked first so it keeps the plain reason; it
                 // applies only to a NEW member, because adding an access to an
                 // existing one does not change the aggregate count.
                 (AdmissionResult::RejectedQuotaExceeded, None)
-            } else if let Some(breached) = to_add.iter().find(|a| {
-                quota
-                    .max_ues_for(*a)
-                    .is_some_and(|max| quota.current_ues_access(*a) >= max)
-            }) {
+            } else if let Some(breached) = quota.ue_access_full(new) {
                 // Per-access ceiling breached for one of the accesses being added
                 // (only when a ceiling is configured for it): selects the
                 // _3GPP/_N3GPP reason. The whole operation is rejected rather
@@ -969,20 +1132,11 @@ impl NsacfContext {
                     None,
                 )
             } else {
-                quota.ues.insert(supi.to_string());
-                let mut set = held;
-                for a in to_add.iter() {
-                    set.insert(a);
+                let own = quota.ues.entry(supi.to_string()).or_default().entry(nf_id);
+                for access in accesses.iter() {
+                    own.insert(access);
                 }
-                quota.ue_access.insert(supi.to_string(), set);
-                // Only a NEW member can move the aggregate count, so only then can
-                // the EAC threshold be crossed.
-                let eac = if already_member {
-                    None
-                } else {
-                    update_eac(quota, threshold)
-                };
-                (AdmissionResult::Admitted, eac)
+                (AdmissionResult::Admitted, update_eac(quota, threshold))
             }
         };
         if result.0 == AdmissionResult::Admitted {
@@ -1001,41 +1155,51 @@ impl NsacfContext {
     ///
     /// Distinguishes a clean release from an idempotent no-op and from an S-NSSAI
     /// that is not NSAC-subject (nsacf-10).
-    pub fn release_ue(&self, s_nssai: &SNssai, supi: &str, accesses: AccessSet) -> ReleaseOutcome {
+    ///
+    /// Of a UE with several entries only that of `nf_id` is released (#2995).
+    pub fn release_ue(
+        &self,
+        s_nssai: &SNssai,
+        nf_id: &str,
+        supi: &str,
+        accesses: AccessSet,
+    ) -> ReleaseOutcome {
+        let threshold = self.eac_threshold();
+        let release = |quota: &mut SliceQuota| {
+            let entries = quota.ues.get_mut(supi)?;
+            let own = entries.entry_to_release(nf_id)?;
+            own.remove_all(accesses);
+            if entries.prune() {
+                return Some(ReleaseOutcome::AccessReleased);
+            }
+            quota.ues.remove(supi);
+            Some(ReleaseOutcome::Released(update_eac(quota, threshold)))
+        };
+        self.release(s_nssai, release)
+    }
+
+    /// Run `release` on the quota of `s_nssai`; `None` of it is an absent member.
+    fn release(
+        &self,
+        s_nssai: &SNssai,
+        release: impl FnOnce(&mut SliceQuota) -> Option<ReleaseOutcome>,
+    ) -> ReleaseOutcome {
         let Some(id) = self.quota_id_for(s_nssai) else {
             return ReleaseOutcome::SliceNotFound;
         };
-        let threshold = self.eac_threshold();
         let outcome = {
-            let mut quota_list = match self.quota_list.write() {
-                Ok(l) => l,
-                Err(_) => return ReleaseOutcome::SliceNotFound,
+            let Ok(mut quota_list) = self.quota_list.write() else {
+                return ReleaseOutcome::SliceNotFound;
             };
             let Some(quota) = quota_list.get_mut(&id) else {
                 return ReleaseOutcome::SliceNotFound;
             };
-            if !quota.ues.contains(supi) {
-                ReleaseOutcome::MemberAbsent
-            } else {
-                let mut remaining = quota.ue_access.get(supi).copied().unwrap_or_default();
-                remaining.remove_all(accesses);
-                if remaining.is_empty() {
-                    quota.ues.remove(supi);
-                    quota.ue_access.remove(supi);
-                    ReleaseOutcome::Released(update_eac(quota, threshold))
-                } else {
-                    quota.ue_access.insert(supi.to_string(), remaining);
-                    ReleaseOutcome::AccessReleased
-                }
-            }
+            release(quota)
         };
-        if matches!(
-            outcome,
-            ReleaseOutcome::Released(_) | ReleaseOutcome::AccessReleased
-        ) {
+        if outcome.is_some() {
             self.save_state();
         }
-        outcome
+        outcome.unwrap_or(ReleaseOutcome::MemberAbsent)
     }
 
     /// Set a registered UE's access set to exactly `accesses` (updateFlag UPDATE,
@@ -1049,9 +1213,14 @@ impl NsacfContext {
     /// current access, and treating that as an addition would leave a stale 3GPP
     /// registration nothing could ever clear. An empty `accesses` is refused for
     /// the same reason a release is not an update: it would silently deregister.
+    ///
+    /// #3003: the new access is taken first, and the old one is kept when that is
+    /// full. #3004: a move out of the access types that the slice counts ends the
+    /// entry, and a move into them is an admission.
     pub fn update_ue_access(
         &self,
         s_nssai: &SNssai,
+        nf_id: &str,
         supi: &str,
         accesses: AccessSet,
     ) -> UpdateOutcome {
@@ -1061,34 +1230,53 @@ impl NsacfContext {
         let Some(id) = self.quota_id_for(s_nssai) else {
             return UpdateOutcome::NotFound;
         };
-        let changed = {
-            let mut quota_list = match self.quota_list.write() {
-                Ok(l) => l,
-                Err(_) => return UpdateOutcome::NotFound,
+        let threshold = self.eac_threshold();
+        {
+            let Ok(mut quota_list) = self.quota_list.write() else {
+                return UpdateOutcome::NotFound;
             };
             let Some(quota) = quota_list.get_mut(&id) else {
                 return UpdateOutcome::NotFound;
             };
-            if !quota.ues.contains(supi) {
+            let accesses = accesses.intersection(quota.access_types);
+            if quota.ues.contains_key(supi) {
+                let new = accesses.difference(quota.ue_access_set(supi));
+                if let Some(full) = quota.ue_access_full(new) {
+                    return UpdateOutcome::Rejected(
+                        AdmissionResult::RejectedQuotaExceededPerAccess(full),
+                    );
+                }
+                let entries = quota.ues.entry(supi.to_string()).or_default();
+                *entries.entry(nf_id) = accesses;
+                if !entries.prune() {
+                    quota.ues.remove(supi);
+                }
+                let eac = update_eac(quota, threshold);
+                drop(quota_list);
+                self.save_state();
+                return UpdateOutcome::Updated(eac);
+            }
+            if quota.access_types == AccessSet::all() {
                 return UpdateOutcome::NotFound;
             }
-            quota.ue_access.insert(supi.to_string(), accesses) != Some(accesses)
-        };
-        if changed {
-            self.save_state();
         }
-        UpdateOutcome::Updated
+        match self.admit_ue(s_nssai, nf_id, supi, accesses) {
+            (AdmissionResult::Admitted, eac) => UpdateOutcome::Updated(eac),
+            (rejected, _) => UpdateOutcome::Rejected(rejected),
+        }
     }
 
     // ------------------------------------------------------------------
     // PDU session admission control (TS 29.536 NumOfPDUsUpdate)
     // ------------------------------------------------------------------
 
+    /// Admit a PDU session, or a further leg of a multi-access one (#2997): the
+    /// session counts once, and each leg against the ceiling of its access type.
     pub fn admit_pdu_session(
         &self,
         s_nssai: &SNssai,
         session_key: &str,
-        an_type: AccessType,
+        accesses: AccessSet,
     ) -> AdmissionResult {
         let Some(id) = self.quota_id_for(s_nssai) else {
             return AdmissionResult::RejectedSliceNotAvailable;
@@ -1101,18 +1289,23 @@ impl NsacfContext {
             let Some(quota) = quota_list.get_mut(&id) else {
                 return AdmissionResult::RejectedSliceNotAvailable;
             };
-            let over_per_access = quota
-                .max_pdu_for(an_type)
-                .is_some_and(|max| quota.current_pdu_access(an_type) >= max);
-            if quota.pdu_sessions.contains(session_key) {
+            let accesses = accesses.intersection(quota.access_types);
+            let held = quota.pdu_sessions.get(session_key).copied();
+            let new = accesses.difference(held.unwrap_or_default());
+            if accesses.is_empty() {
                 AdmissionResult::Admitted
-            } else if quota.current_pdu_sessions() >= quota.max_pdu_sessions {
+            } else if held.is_none() && quota.current_pdu_sessions() >= quota.max_pdu_sessions {
                 AdmissionResult::RejectedQuotaExceeded
-            } else if over_per_access {
-                AdmissionResult::RejectedQuotaExceededPerAccess(an_type)
+            } else if let Some(full) = quota.pdu_access_full(new) {
+                AdmissionResult::RejectedQuotaExceededPerAccess(full)
             } else {
-                quota.pdu_sessions.insert(session_key.to_string());
-                quota.pdu_access.insert(session_key.to_string(), an_type);
+                let legs = quota
+                    .pdu_sessions
+                    .entry(session_key.to_string())
+                    .or_default();
+                for access in accesses.iter() {
+                    legs.insert(access);
+                }
                 AdmissionResult::Admitted
             }
         };
@@ -1122,60 +1315,72 @@ impl NsacfContext {
         result
     }
 
-    /// Release a PDU session (DECREASE). Mirrors `release_ue` (nsacf-10):
-    /// clean release vs idempotent member-absent vs slice-not-NSAC-subject.
-    pub fn release_pdu_session(&self, s_nssai: &SNssai, session_key: &str) -> ReleaseOutcome {
-        let Some(id) = self.quota_id_for(s_nssai) else {
-            return ReleaseOutcome::SliceNotFound;
-        };
-        let outcome = {
-            let mut quota_list = match self.quota_list.write() {
-                Ok(l) => l,
-                Err(_) => return ReleaseOutcome::SliceNotFound,
-            };
-            let Some(quota) = quota_list.get_mut(&id) else {
-                return ReleaseOutcome::SliceNotFound;
-            };
-            if quota.pdu_sessions.remove(session_key) {
-                quota.pdu_access.remove(session_key);
-                ReleaseOutcome::Released(None)
-            } else {
-                ReleaseOutcome::MemberAbsent
+    /// Release the legs of a PDU session on `accesses` (DECREASE). Mirrors
+    /// `release_ue` (nsacf-10): "The NSACF shall remove the PDU registration entry
+    /// when the PDU session is released from all access types" (TS 29.536
+    /// §5.2.2.4.2, #2997).
+    pub fn release_pdu_session(
+        &self,
+        s_nssai: &SNssai,
+        session_key: &str,
+        accesses: AccessSet,
+    ) -> ReleaseOutcome {
+        self.release(s_nssai, |quota| {
+            let legs = quota.pdu_sessions.get_mut(session_key)?;
+            legs.remove_all(accesses);
+            if !legs.is_empty() {
+                return Some(ReleaseOutcome::AccessReleased);
             }
-        };
-        if matches!(outcome, ReleaseOutcome::Released(_)) {
-            self.save_state();
-        }
-        outcome
+            quota.pdu_sessions.remove(session_key);
+            Some(ReleaseOutcome::Released(None))
+        })
     }
 
-    /// Move a PDU session between access-type buckets (UPDATE, nsacf-06).
+    /// Move a PDU session between access-type buckets (UPDATE, nsacf-06): "the NSACF
+    /// shall first increase the number of PDU sessions for the new access type, and if
+    /// successful then decrease the number of PDU sessions for the old access type"
+    /// (TS 29.536 §5.2.2.4.2, #3003). As [`Self::update_ue_access`] for a slice that
+    /// does not count both access types (#3004).
     pub fn update_pdu_access(
         &self,
         s_nssai: &SNssai,
         session_key: &str,
-        new_access: AccessType,
+        accesses: AccessSet,
     ) -> UpdateOutcome {
         let Some(id) = self.quota_id_for(s_nssai) else {
             return UpdateOutcome::NotFound;
         };
-        let changed = {
-            let mut quota_list = match self.quota_list.write() {
-                Ok(l) => l,
-                Err(_) => return UpdateOutcome::NotFound,
+        {
+            let Ok(mut quota_list) = self.quota_list.write() else {
+                return UpdateOutcome::NotFound;
             };
             let Some(quota) = quota_list.get_mut(&id) else {
                 return UpdateOutcome::NotFound;
             };
-            if !quota.pdu_sessions.contains(session_key) {
+            let accesses = accesses.intersection(quota.access_types);
+            if let Some(held) = quota.pdu_sessions.get(session_key).copied() {
+                if let Some(full) = quota.pdu_access_full(accesses.difference(held)) {
+                    return UpdateOutcome::Rejected(
+                        AdmissionResult::RejectedQuotaExceededPerAccess(full),
+                    );
+                }
+                if accesses.is_empty() {
+                    quota.pdu_sessions.remove(session_key);
+                } else {
+                    quota.pdu_sessions.insert(session_key.to_string(), accesses);
+                }
+                drop(quota_list);
+                self.save_state();
+                return UpdateOutcome::Updated(None);
+            }
+            if quota.access_types == AccessSet::all() {
                 return UpdateOutcome::NotFound;
             }
-            quota.pdu_access.insert(session_key.to_string(), new_access) != Some(new_access)
-        };
-        if changed {
-            self.save_state();
         }
-        UpdateOutcome::Updated
+        match self.admit_pdu_session(s_nssai, session_key, accesses) {
+            AdmissionResult::Admitted => UpdateOutcome::Updated(None),
+            rejected => UpdateOutcome::Rejected(rejected),
+        }
     }
 
     pub fn quota_count(&self) -> usize {
@@ -1206,10 +1411,128 @@ impl NsacfContext {
     // SliceEventExposure subscriptions (TS 29.536)
     // ------------------------------------------------------------------
 
-    pub fn subscription_add(&self, sub: SacSubscription) {
-        if let Ok(mut subs) = self.subscriptions.write() {
-            subs.insert(sub.subscription_id.clone(), sub);
+    /// Store a new subscription. False when [`MAX_SUBSCRIPTIONS`] are held.
+    pub fn subscription_add(&self, sub: SacSubscription) -> bool {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if subs.len() >= MAX_SUBSCRIPTIONS {
+            return false;
         }
+        subs.insert(sub.subscription_id.clone(), sub);
+        true
+    }
+
+    /// Put `sub` in the place of the subscription with its ID. The reports it has
+    /// had, its threshold state and its owner stay: a modification is not a new
+    /// subscription, and does not give a new `maxReports`. False when it is gone.
+    pub fn subscription_replace(&self, sub: SacSubscription) -> bool {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(held) = subs.get_mut(&sub.subscription_id) else {
+            return false;
+        };
+        *held = SacSubscription {
+            report_count: held.report_count,
+            last_report_at: held.last_report_at,
+            over_threshold: std::mem::take(&mut held.over_threshold),
+            owner: held.owner.take(),
+            ..sub
+        };
+        true
+    }
+
+    /// The numbers of the slices `sub` is for; only of those that share a quota
+    /// with `of`, if given.
+    fn statuses_for(&self, sub: &SacSubscription, of: Option<u64>) -> Vec<SliceStatus> {
+        let quotas = self.quota_list.read().unwrap_or_else(|e| e.into_inner());
+        sub.snssais
+            .iter()
+            .filter_map(|s_nssai| {
+                let id = self.quota_id_for(s_nssai)?;
+                let quota = quotas.get(&id).filter(|_| of.is_none_or(|of| of == id))?;
+                Some(quota.statuses(s_nssai, sub.access_filter))
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// The reports that are due after a change of the slice `s_nssai`.
+    pub fn reports_after_change(&self, s_nssai: &SNssai, now_secs: u64) -> Vec<DueReports> {
+        let Some(quota) = self.quota_id_for(s_nssai) else {
+            return Vec::new();
+        };
+        self.reports(ReportCause::Change, Some(quota), now_secs)
+    }
+
+    /// The periodic reports that are due at `now_secs`. Subscriptions that have
+    /// expired are removed (#2999).
+    pub fn reports_after_time(&self, now_secs: u64) -> Vec<DueReports> {
+        self.reports(ReportCause::Tick, None, now_secs)
+    }
+
+    /// Evaluate every subscription, under one lock from the counts to the
+    /// threshold state, so that of two changes the later one decides the state.
+    /// One that is over goes with its last report.
+    fn reports(&self, cause: ReportCause, of: Option<u64>, now_secs: u64) -> Vec<DueReports> {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut all = Vec::new();
+        subs.retain(|id, sub| {
+            if sub.is_expired(now_secs) || sub.is_spent() {
+                log::info!("SliceEventExposure subscription {id} is over; removed");
+                return false;
+            }
+            // The clock matters to a periodic one only: do not count for the others.
+            let periodic = sub.event_trigger.as_deref() == Some("PERIODIC");
+            if periodic != (cause == ReportCause::Tick) {
+                return true;
+            }
+            let statuses = self.statuses_for(sub, of);
+            let items = sub.due(cause, statuses, now_secs);
+            if !items.is_empty() {
+                all.push(sub.charge(items, now_secs));
+            }
+            !sub.is_spent()
+        });
+        all
+    }
+
+    /// Evaluate the subscription `id` that was just made or modified (TS 29.536
+    /// §5.3.2.2.2, §5.3.2.4.1).
+    ///
+    /// With `immediate`, first the report for the answer, with the numbers of
+    /// every slice; otherwise the threshold that is reached already, for a
+    /// notification. Then the subscription goes if it is over.
+    pub fn reports_after_subscribe(
+        &self,
+        id: &str,
+        immediate: bool,
+        now_secs: u64,
+    ) -> Option<DueReports> {
+        let mut subs = self
+            .subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let sub = subs.get_mut(id)?;
+        if sub.is_expired(now_secs) || sub.is_spent() {
+            subs.remove(id);
+            return None;
+        }
+        let statuses = self.statuses_for(sub, None);
+        // Also with `immediate`, for the threshold state: the answer says it.
+        let due = sub.due(ReportCause::Subscribed, statuses.clone(), now_secs);
+        let items = if immediate { statuses } else { due };
+        let report = (!items.is_empty()).then(|| sub.charge(items, now_secs));
+        if sub.is_spent() {
+            subs.remove(id);
+        }
+        report
     }
 
     pub fn subscription_remove(&self, id: &str) -> bool {
@@ -1224,49 +1547,15 @@ impl NsacfContext {
         sub
     }
 
+    /// The callbacks of all subscriptions, for tests.
+    #[cfg(test)]
+    pub fn subscription_uris(&self) -> Vec<String> {
+        let subs = self.subscriptions.read().unwrap_or_else(|e| e.into_inner());
+        subs.values().map(|s| s.notification_uri.clone()).collect()
+    }
+
     pub fn subscription_count(&self) -> usize {
         self.subscriptions.read().map(|s| s.len()).unwrap_or(0)
-    }
-
-    /// Record that a report was emitted: charge it against `maxReports`, and
-    /// update the threshold edge and periodic pacing state.
-    ///
-    /// One method rather than three so a caller cannot charge the report and
-    /// forget the edge — which would make a sustained over-threshold condition
-    /// report on every single admit.
-    pub fn subscription_note_report(&self, id: &str, over_threshold: bool, now_secs: u64) {
-        if let Ok(mut subs) = self.subscriptions.write() {
-            if let Some(sub) = subs.get_mut(id) {
-                sub.report_count = sub.report_count.saturating_add(1);
-                sub.over_threshold = over_threshold;
-                sub.last_report_at = now_secs;
-            }
-        }
-    }
-
-    /// Record the current threshold state WITHOUT charging a report.
-    ///
-    /// Needed on the suppressed path: when occupancy falls back below the
-    /// threshold the edge has to re-arm, or the next genuine crossing is silent.
-    pub fn subscription_note_threshold(&self, id: &str, over_threshold: bool) {
-        if let Ok(mut subs) = self.subscriptions.write() {
-            if let Some(sub) = subs.get_mut(id) {
-                sub.over_threshold = over_threshold;
-            }
-        }
-    }
-
-    /// Subscriptions interested in `s_nssai`
-    pub fn subscriptions_matching(&self, s_nssai: &SNssai) -> Vec<SacSubscription> {
-        self.subscriptions
-            .read()
-            .map(|subs| {
-                subs.values()
-                    .filter(|s| s.matches_snssai(s_nssai))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     // ------------------------------------------------------------------
@@ -1319,16 +1608,26 @@ impl NsacfContext {
                     // may hold both. `AccessSet::from_json` still accepts the bare
                     // string this wrote before, so an older state file loads.
                     let ues_access: serde_json::Map<String, serde_json::Value> = q
-                        .ue_access
+                        .ues
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.accesses().to_json()))
+                        .collect();
+                    // #2995: the entries of each UE, `[nfId, [accessType]]`.
+                    let ues_by_nf: serde_json::Map<String, serde_json::Value> = q
+                        .ues
+                        .iter()
+                        .map(|(supi, entries)| {
+                            let entries = entries.0.iter();
+                            let entries =
+                                entries.map(|(nf, set)| serde_json::json!([nf, set.to_json()]));
+                            (supi.clone(), serde_json::Value::Array(entries.collect()))
+                        })
+                        .collect();
+                    // #2997: an array too; a file from before has one string.
+                    let pdu_access: serde_json::Map<String, serde_json::Value> = q
+                        .pdu_sessions
                         .iter()
                         .map(|(k, v)| (k.clone(), v.to_json()))
-                        .collect();
-                    let pdu_access: serde_json::Map<String, serde_json::Value> = q
-                        .pdu_access
-                        .iter()
-                        .map(|(k, v)| {
-                            (k.clone(), serde_json::Value::String(v.as_str().to_string()))
-                        })
                         .collect();
                     serde_json::json!({
                         "id": q.id,
@@ -1340,9 +1639,11 @@ impl NsacfContext {
                         "maxUesN3gpp": q.max_ues_n3gpp,
                         "maxPdu3gpp": q.max_pdu_3gpp,
                         "maxPduN3gpp": q.max_pdu_n3gpp,
-                        "ues": q.ues.iter().collect::<Vec<_>>(),
-                        "pduSessions": q.pdu_sessions.iter().collect::<Vec<_>>(),
+                        "accessTypes": q.access_types.to_json(),
+                        "ues": q.ues.keys().collect::<Vec<_>>(),
+                        "pduSessions": q.pdu_sessions.keys().collect::<Vec<_>>(),
                         "uesAccess": serde_json::Value::Object(ues_access),
+                        "uesByNf": serde_json::Value::Object(ues_by_nf),
                         "pduSessionsAccess": serde_json::Value::Object(pdu_access),
                         "eacActive": q.eac_active,
                     })
@@ -1424,52 +1725,67 @@ impl NsacfContext {
                 quota.max_ues_n3gpp = q.get("maxUesN3gpp").and_then(|v| v.as_u64());
                 quota.max_pdu_3gpp = q.get("maxPdu3gpp").and_then(|v| v.as_u64());
                 quota.max_pdu_n3gpp = q.get("maxPduN3gpp").and_then(|v| v.as_u64());
-                if let Some(ues) = q.get("ues").and_then(|v| v.as_array()) {
-                    quota.ues = ues
-                        .iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect();
-                }
-                if let Some(pdus) = q.get("pduSessions").and_then(|v| v.as_array()) {
-                    quota.pdu_sessions = pdus
-                        .iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect();
-                }
-                // Reconcile per-access membership maps with the aggregate sets.
-                // Legacy state files have no `uesAccess`/`pduSessionsAccess`, so
-                // every member defaults to 3GPP access (backward-compatible).
-                let ues_access = q.get("uesAccess").and_then(|v| v.as_object());
-                for supi in quota.ues.iter().cloned().collect::<Vec<_>>() {
-                    // #95: an entry may be an array (this build) or a bare string
-                    // (pre-#95 files); `AccessSet::from_json` handles both. A
-                    // member with no decodable entry defaults to 3GPP access, as
-                    // it did before — never to the empty set, which would break
-                    // the `ues` <-> `ue_access` invariant and make the next
-                    // DECREASE deregister a UE it should not.
-                    let set = ues_access
-                        .and_then(|m| m.get(&supi))
+                quota.access_types = q
+                    .get("accessTypes")
+                    .and_then(AccessSet::from_json)
+                    .unwrap_or_else(AccessSet::all);
+                // Legacy state files have no `uesByNf`, or no `uesAccess` and
+                // `pduSessionsAccess` either: an entry is then of an unknown NF,
+                // and every member defaults to 3GPP access, never to none, which
+                // would make the next DECREASE deregister a UE it should not.
+                // #95, #2997: an access may be an array or, before, a bare string.
+                let names = |member: &str| -> Vec<String> {
+                    let list = q.get(member).and_then(|v| v.as_array());
+                    let names = list.into_iter().flatten().filter_map(|v| v.as_str());
+                    names.map(String::from).collect()
+                };
+                let access_of = |member: &str, key: &str| {
+                    q.get(member)
+                        .and_then(|m| m.get(key))
                         .and_then(AccessSet::from_json)
-                        .unwrap_or_else(|| AccessSet::single(AccessType::ThreeGpp));
-                    quota.ue_access.insert(supi, set);
+                        .unwrap_or_else(|| AccessSet::single(AccessType::ThreeGpp))
+                };
+                for supi in names("ues") {
+                    let by_nf = q.get("uesByNf").and_then(|m| m.get(&supi));
+                    let by_nf = by_nf.and_then(|v| v.as_array()).into_iter().flatten();
+                    let mut entries: Vec<(String, AccessSet)> = by_nf
+                        .filter_map(|e| {
+                            let nf = e.get(0)?.as_str()?;
+                            Some((nf.to_string(), AccessSet::from_json(e.get(1)?)?))
+                        })
+                        .collect();
+                    if entries.is_empty() {
+                        entries.push((UNKNOWN_NF.to_string(), access_of("uesAccess", &supi)));
+                    }
+                    quota.ues.insert(supi, UeEntries(entries));
                 }
-                let pdu_access = q.get("pduSessionsAccess").and_then(|v| v.as_object());
-                for key in quota.pdu_sessions.iter().cloned().collect::<Vec<_>>() {
-                    let at = pdu_access
-                        .and_then(|m| m.get(&key))
-                        .and_then(|v| v.as_str())
-                        .map(|s| AccessType::from_an_type(Some(s)))
-                        .unwrap_or(AccessType::ThreeGpp);
-                    quota.pdu_access.insert(key, at);
+                for key in names("pduSessions") {
+                    let legs = access_of("pduSessionsAccess", &key);
+                    quota.pdu_sessions.insert(key, legs);
                 }
                 quota.eac_active = q
                     .get("eacActive")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                if let Ok(mut list) = self.quota_list.write() {
-                    list.insert(id, quota);
-                }
+                // #2996: earlier versions wrote one more quota of a configured
+                // S-NSSAI at each restart. They are one, with the members of all.
+                let id = match self.quota_list.write() {
+                    Ok(mut list) => {
+                        let twin = list.values_mut().find(|other| other.s_nssai == s_nssai);
+                        match twin {
+                            Some(twin) => {
+                                twin.join(quota);
+                                twin.id
+                            }
+                            None => {
+                                list.insert(id, quota);
+                                id
+                            }
+                        }
+                    }
+                    Err(_) => continue,
+                };
                 if let Ok(mut hash) = self.snssai_hash.write() {
                     hash.insert((s_nssai.sst, s_nssai.sd), id);
                 }
@@ -1489,10 +1805,9 @@ impl NsacfContext {
 /// Update the quota's EAC flag against the threshold; returns the transition
 /// (if any). Must be called with the quota mutably borrowed.
 fn update_eac(quota: &mut SliceQuota, threshold_percent: u8) -> Option<EacTransition> {
-    if quota.max_ues == 0 {
-        return None;
-    }
-    let should_be_active = quota.current_ues() * 100 >= quota.max_ues * threshold_percent as u64;
+    // u128: a slice without a limit has u64::MAX. One with the limit 0 is full.
+    let should_be_active = u128::from(quota.current_ues()) * 100
+        >= u128::from(quota.max_ues) * u128::from(threshold_percent);
     if should_be_active != quota.eac_active {
         quota.eac_active = should_be_active;
         Some(EacTransition {
@@ -1580,10 +1895,20 @@ mod tests {
         let s_nssai = SNssai::new(1, None);
         ctx.quota_add(s_nssai.clone(), 100, 500);
 
-        let (result, _) = ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp));
+        let (result, _) = ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
         assert_eq!(result, AdmissionResult::Admitted);
         // Same SUPI again: idempotent, still counted once
-        let (result, _) = ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp));
+        let (result, _) = ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
         assert_eq!(result, AdmissionResult::Admitted);
         assert_eq!(ctx.quota_find_by_snssai(&s_nssai).unwrap().current_ues(), 1);
     }
@@ -1597,24 +1922,44 @@ mod tests {
         ctx.quota_add(s_nssai.clone(), 2, 10);
 
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-1",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::Admitted
         );
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-2", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-2",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::Admitted
         );
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-3", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-3",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::RejectedQuotaExceeded
         );
         // imsi-1 was already admitted: not rejected
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-1",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::Admitted
         );
     }
@@ -1632,12 +1977,20 @@ mod tests {
         // Request carries SD=0 → falls back to the SST-wide quota → admitted.
         let with_sd = SNssai::new(1, Some(0));
         assert_eq!(
-            ctx.admit_pdu_session(&with_sd, "imsi-1:1", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &with_sd,
+                "imsi-1:1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::Admitted
         );
         // A genuinely unconfigured SST is still rejected (not-subject semantic).
         assert_eq!(
-            ctx.admit_pdu_session(&SNssai::new(99, Some(0)), "imsi-1:2", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &SNssai::new(99, Some(0)),
+                "imsi-1:2",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::RejectedSliceNotAvailable
         );
     }
@@ -1648,7 +2001,12 @@ mod tests {
         ctx.init(64);
 
         let s_nssai = SNssai::new(99, None);
-        let (result, _) = ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp));
+        let (result, _) = ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
         assert_eq!(result, AdmissionResult::RejectedSliceNotAvailable);
     }
 
@@ -1660,23 +2018,43 @@ mod tests {
         let s_nssai = SNssai::new(3, None);
         ctx.quota_add(s_nssai.clone(), 2, 10);
 
-        ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp));
-        ctx.admit_ue(&s_nssai, "imsi-2", AccessSet::single(AccessType::ThreeGpp));
+        ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
+        ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-2",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-3", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-3",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::RejectedQuotaExceeded
         );
 
         // Releasing imsi-2 frees a slot (the EAC transition, if any, is
         // incidental to this test).
         assert!(matches!(
-            ctx.release_ue(&s_nssai, "imsi-2", AccessSet::all()),
+            ctx.release_ue(&s_nssai, "amf-1", "imsi-2", AccessSet::all()),
             ReleaseOutcome::Released(_)
         ));
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-3", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-3",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::Admitted
         );
     }
@@ -1690,28 +2068,48 @@ mod tests {
         ctx.quota_add(s_nssai.clone(), 10, 2);
 
         assert_eq!(
-            ctx.admit_pdu_session(&s_nssai, "imsi-1:1", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &s_nssai,
+                "imsi-1:1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::Admitted
         );
         // idempotent
         assert_eq!(
-            ctx.admit_pdu_session(&s_nssai, "imsi-1:1", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &s_nssai,
+                "imsi-1:1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::Admitted
         );
         assert_eq!(
-            ctx.admit_pdu_session(&s_nssai, "imsi-1:2", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &s_nssai,
+                "imsi-1:2",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::Admitted
         );
         assert_eq!(
-            ctx.admit_pdu_session(&s_nssai, "imsi-2:1", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &s_nssai,
+                "imsi-2:1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::RejectedQuotaExceeded
         );
         assert_eq!(
-            ctx.release_pdu_session(&s_nssai, "imsi-1:2"),
+            ctx.release_pdu_session(&s_nssai, "imsi-1:2", AccessSet::all()),
             ReleaseOutcome::Released(None)
         );
         assert_eq!(
-            ctx.admit_pdu_session(&s_nssai, "imsi-2:1", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &s_nssai,
+                "imsi-2:1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::Admitted
         );
     }
@@ -1744,13 +2142,19 @@ mod tests {
         for i in 1..=7 {
             let (_, eac) = ctx.admit_ue(
                 &s_nssai,
+                "amf-1",
                 &format!("imsi-{i}"),
                 AccessSet::single(AccessType::ThreeGpp),
             );
             assert!(eac.is_none(), "no EAC transition expected at {i}/10");
         }
         // 8th admission: 80% reached -> EAC activated
-        let (_, eac) = ctx.admit_ue(&s_nssai, "imsi-8", AccessSet::single(AccessType::ThreeGpp));
+        let (_, eac) = ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-8",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
         assert_eq!(
             eac,
             Some(EacTransition {
@@ -1759,18 +2163,23 @@ mod tests {
             })
         );
         // 9th: still active, no new transition
-        let (_, eac) = ctx.admit_ue(&s_nssai, "imsi-9", AccessSet::single(AccessType::ThreeGpp));
+        let (_, eac) = ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-9",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
         assert!(eac.is_none());
         // release back below threshold -> deactivated. A clean release that does
         // NOT cross the threshold is Released(None); the crossing carries the
         // EacTransition.
-        let out = ctx.release_ue(&s_nssai, "imsi-9", AccessSet::all());
+        let out = ctx.release_ue(&s_nssai, "amf-1", "imsi-9", AccessSet::all());
         assert_eq!(
             out,
             ReleaseOutcome::Released(None),
             "8/10 still at threshold"
         );
-        let out = ctx.release_ue(&s_nssai, "imsi-8", AccessSet::all());
+        let out = ctx.release_ue(&s_nssai, "amf-1", "imsi-8", AccessSet::all());
         assert_eq!(
             out,
             ReleaseOutcome::Released(Some(EacTransition {
@@ -1846,8 +2255,13 @@ mod tests {
 
         // Register on 3GPP only.
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-1",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::Admitted
         );
         let q = ctx.quota_find_by_snssai(&s_nssai).unwrap();
@@ -1860,6 +2274,7 @@ mod tests {
         assert_eq!(
             ctx.admit_ue(
                 &s_nssai,
+                "amf-1",
                 "imsi-1",
                 AccessSet::single(AccessType::NonThreeGpp)
             )
@@ -1874,14 +2289,20 @@ mod tests {
 
         // Fully-idempotent INCREASE: nothing left to add.
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::all()).0,
+            ctx.admit_ue(&s_nssai, "amf-1", "imsi-1", AccessSet::all())
+                .0,
             AdmissionResult::Admitted
         );
         assert_eq!(ctx.quota_find_by_snssai(&s_nssai).unwrap().current_ues(), 1);
 
         // First DECREASE: 3GPP released, entry KEPT.
         assert_eq!(
-            ctx.release_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp)),
+            ctx.release_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             ReleaseOutcome::AccessReleased
         );
         let q = ctx.quota_find_by_snssai(&s_nssai).unwrap();
@@ -1893,6 +2314,7 @@ mod tests {
         assert!(matches!(
             ctx.release_ue(
                 &s_nssai,
+                "amf-1",
                 "imsi-1",
                 AccessSet::single(AccessType::NonThreeGpp)
             ),
@@ -1904,7 +2326,7 @@ mod tests {
 
         // And now it is absent, not "released again".
         assert_eq!(
-            ctx.release_ue(&s_nssai, "imsi-1", AccessSet::all()),
+            ctx.release_ue(&s_nssai, "amf-1", "imsi-1", AccessSet::all()),
             ReleaseOutcome::MemberAbsent
         );
     }
@@ -1930,6 +2352,7 @@ mod tests {
         assert_eq!(
             ctx.admit_ue(
                 &s_nssai,
+                "amf-1",
                 "imsi-a",
                 AccessSet::single(AccessType::NonThreeGpp)
             )
@@ -1938,13 +2361,19 @@ mod tests {
         );
         // imsi-b registers on 3GPP (no ceiling there), then tries to ADD non-3GPP.
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-b", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-b",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::Admitted
         );
         assert_eq!(
             ctx.admit_ue(
                 &s_nssai,
+                "amf-1",
                 "imsi-b",
                 AccessSet::single(AccessType::NonThreeGpp)
             )
@@ -1970,17 +2399,18 @@ mod tests {
         ctx.init(64);
         let s_nssai = SNssai::new(43, None);
         ctx.quota_add(s_nssai.clone(), 10, 100);
-        ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::all());
+        ctx.admit_ue(&s_nssai, "amf-1", "imsi-1", AccessSet::all());
 
         // Replace both-accesses with non-3GPP only: the stale 3GPP registration is
         // cleared, which an add-only UPDATE could never do.
         assert_eq!(
             ctx.update_ue_access(
                 &s_nssai,
+                "amf-1",
                 "imsi-1",
                 AccessSet::single(AccessType::NonThreeGpp)
             ),
-            UpdateOutcome::Updated
+            UpdateOutcome::Updated(None)
         );
         let q = ctx.quota_find_by_snssai(&s_nssai).unwrap();
         assert_eq!(q.current_ues(), 1, "the aggregate never moves on UPDATE");
@@ -1989,7 +2419,7 @@ mod tests {
 
         // An empty set is refused: a release is not an update.
         assert_eq!(
-            ctx.update_ue_access(&s_nssai, "imsi-1", AccessSet::empty()),
+            ctx.update_ue_access(&s_nssai, "amf-1", "imsi-1", AccessSet::empty()),
             UpdateOutcome::NotFound
         );
         assert_eq!(
@@ -2056,7 +2486,7 @@ mod tests {
         ctx.set_state_file(Some(path.clone()));
         let s_nssai = SNssai::new(45, None);
         ctx.quota_add(s_nssai.clone(), 10, 100);
-        ctx.admit_ue(&s_nssai, "imsi-dual", AccessSet::all());
+        ctx.admit_ue(&s_nssai, "amf-1", "imsi-dual", AccessSet::all());
 
         let mut restarted = NsacfContext::new();
         restarted.init(64);
@@ -2090,15 +2520,21 @@ mod tests {
         ctx.quota_add(s_nssai.clone(), 5, 10);
         ctx.admit_ue(
             &s_nssai,
+            "amf-1",
             "imsi-100",
             AccessSet::single(AccessType::ThreeGpp),
         );
         ctx.admit_ue(
             &s_nssai,
+            "amf-1",
             "imsi-101",
             AccessSet::single(AccessType::NonThreeGpp),
         );
-        ctx.admit_pdu_session(&s_nssai, "imsi-100:1", AccessType::ThreeGpp);
+        ctx.admit_pdu_session(
+            &s_nssai,
+            "imsi-100:1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
 
         // Simulate restart: fresh context restores from the state file
         let mut ctx2 = NsacfContext::new();
@@ -2118,6 +2554,7 @@ mod tests {
         assert_eq!(
             ctx2.admit_ue(
                 &s_nssai,
+                "amf-1",
                 "imsi-100",
                 AccessSet::single(AccessType::ThreeGpp)
             )
@@ -2172,52 +2609,6 @@ mod tests {
     }
 
     #[test]
-    fn test_subscription_store_and_matching() {
-        let mut ctx = NsacfContext::new();
-        ctx.init(64);
-
-        ctx.subscription_add(SacSubscription {
-            subscription_id: "s1".to_string(),
-            notification_uri: "http://127.0.0.1:1/cb".to_string(),
-            events: vec!["NUM_OF_REGISTERED_UES".to_string()],
-            snssais: vec![SNssai::new(1, None)],
-            expiry: None,
-            event_trigger: None,
-            notif_threshold: None,
-            notification_period: None,
-            immediate_flag: false,
-            max_reports: None,
-            report_count: 0,
-            notify_correlation_id: None,
-            over_threshold: false,
-            last_report_at: 0,
-            owner: None,
-        });
-        ctx.subscription_add(SacSubscription {
-            subscription_id: "s2".to_string(),
-            notification_uri: "http://127.0.0.1:1/cb".to_string(),
-            events: vec![],
-            snssais: vec![], // all slices
-            expiry: None,
-            event_trigger: None,
-            notif_threshold: None,
-            notification_period: None,
-            immediate_flag: false,
-            max_reports: None,
-            report_count: 0,
-            notify_correlation_id: None,
-            over_threshold: false,
-            last_report_at: 0,
-            owner: None,
-        });
-
-        assert_eq!(ctx.subscriptions_matching(&SNssai::new(1, None)).len(), 2);
-        assert_eq!(ctx.subscriptions_matching(&SNssai::new(2, None)).len(), 1);
-        assert!(ctx.subscription_remove("s1"));
-        assert!(!ctx.subscription_remove("s1"));
-    }
-
-    #[test]
     fn test_snssai_path_segment() {
         assert_eq!(SNssai::from_path_segment("1"), Some(SNssai::new(1, None)));
         assert_eq!(
@@ -2233,8 +2624,8 @@ mod tests {
         let mut quota = SliceQuota::new(1, SNssai::new(1, None), 100, 500);
         assert_eq!(quota.ue_utilization(), 0.0);
 
-        quota.ues.insert("imsi-1".to_string());
-        quota.ues.insert("imsi-2".to_string());
+        quota.ues.insert("imsi-1".to_string(), UeEntries::default());
+        quota.ues.insert("imsi-2".to_string(), UeEntries::default());
         assert!((quota.ue_utilization() - 2.0).abs() < 0.01);
     }
 
@@ -2262,21 +2653,32 @@ mod tests {
 
         // First 3GPP UE admits; the 3GPP bucket is now full.
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-a", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-a",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::Admitted
         );
         // Second 3GPP UE: aggregate has room (1/10) but the 3GPP ceiling is hit
         // -> per-access rejection drives the _3GPP reason (nsacf-05).
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-b", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-b",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::RejectedQuotaExceededPerAccess(AccessType::ThreeGpp)
         );
         // An N3GPP UE for the same slice still admits (separate bucket).
         assert_eq!(
             ctx.admit_ue(
                 &s_nssai,
+                "amf-1",
                 "imsi-c",
                 AccessSet::single(AccessType::NonThreeGpp)
             )
@@ -2299,13 +2701,19 @@ mod tests {
         let s_nssai = SNssai::new(12, None);
         ctx.quota_add(s_nssai.clone(), 1, 50);
         assert_eq!(
-            ctx.admit_ue(&s_nssai, "imsi-a", AccessSet::single(AccessType::ThreeGpp))
-                .0,
+            ctx.admit_ue(
+                &s_nssai,
+                "amf-1",
+                "imsi-a",
+                AccessSet::single(AccessType::ThreeGpp)
+            )
+            .0,
             AdmissionResult::Admitted
         );
         assert_eq!(
             ctx.admit_ue(
                 &s_nssai,
+                "amf-1",
                 "imsi-b",
                 AccessSet::single(AccessType::NonThreeGpp)
             )
@@ -2331,16 +2739,28 @@ mod tests {
             },
         );
         assert_eq!(
-            ctx.admit_pdu_session(&s_nssai, "imsi-a:1", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &s_nssai,
+                "imsi-a:1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::Admitted
         );
         assert_eq!(
-            ctx.admit_pdu_session(&s_nssai, "imsi-b:1", AccessType::ThreeGpp),
+            ctx.admit_pdu_session(
+                &s_nssai,
+                "imsi-b:1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             AdmissionResult::RejectedQuotaExceededPerAccess(AccessType::ThreeGpp)
         );
         // N3GPP unconstrained -> admits.
         assert_eq!(
-            ctx.admit_pdu_session(&s_nssai, "imsi-c:1", AccessType::NonThreeGpp),
+            ctx.admit_pdu_session(
+                &s_nssai,
+                "imsi-c:1",
+                AccessSet::single(AccessType::NonThreeGpp)
+            ),
             AdmissionResult::Admitted
         );
     }
@@ -2357,7 +2777,12 @@ mod tests {
         let s_nssai = SNssai::new(14, None);
         ctx.quota_add(s_nssai.clone(), 10, 50);
 
-        ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp));
+        ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
         let q = ctx.quota_find_by_snssai(&s_nssai).unwrap();
         assert_eq!(q.current_ues_access(AccessType::ThreeGpp), 1);
         assert_eq!(q.current_ues_access(AccessType::NonThreeGpp), 0);
@@ -2367,10 +2792,11 @@ mod tests {
         assert_eq!(
             ctx.update_ue_access(
                 &s_nssai,
+                "amf-1",
                 "imsi-1",
                 AccessSet::single(AccessType::NonThreeGpp)
             ),
-            UpdateOutcome::Updated
+            UpdateOutcome::Updated(None)
         );
         let q = ctx.quota_find_by_snssai(&s_nssai).unwrap();
         assert_eq!(q.current_ues_access(AccessType::ThreeGpp), 0);
@@ -2381,16 +2807,18 @@ mod tests {
         assert_eq!(
             ctx.update_ue_access(
                 &s_nssai,
+                "amf-1",
                 "imsi-1",
                 AccessSet::single(AccessType::NonThreeGpp)
             ),
-            UpdateOutcome::Updated
+            UpdateOutcome::Updated(None)
         );
 
         // UPDATE for an unknown SUPI -> NotFound (becomes SLICE_NOT_FOUND).
         assert_eq!(
             ctx.update_ue_access(
                 &s_nssai,
+                "amf-1",
                 "imsi-unknown",
                 AccessSet::single(AccessType::ThreeGpp)
             ),
@@ -2400,6 +2828,7 @@ mod tests {
         assert_eq!(
             ctx.update_ue_access(
                 &SNssai::new(97, None),
+                "amf-1",
                 "imsi-1",
                 AccessSet::single(AccessType::ThreeGpp)
             ),
@@ -2414,11 +2843,19 @@ mod tests {
 
         let s_nssai = SNssai::new(15, None);
         ctx.quota_add(s_nssai.clone(), 50, 10);
-        ctx.admit_pdu_session(&s_nssai, "imsi-1:1", AccessType::ThreeGpp);
+        ctx.admit_pdu_session(
+            &s_nssai,
+            "imsi-1:1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
 
         assert_eq!(
-            ctx.update_pdu_access(&s_nssai, "imsi-1:1", AccessType::NonThreeGpp),
-            UpdateOutcome::Updated
+            ctx.update_pdu_access(
+                &s_nssai,
+                "imsi-1:1",
+                AccessSet::single(AccessType::NonThreeGpp)
+            ),
+            UpdateOutcome::Updated(None)
         );
         let q = ctx.quota_find_by_snssai(&s_nssai).unwrap();
         assert_eq!(q.current_pdu_access(AccessType::ThreeGpp), 0);
@@ -2426,7 +2863,11 @@ mod tests {
         assert_eq!(q.current_pdu_sessions(), 1);
 
         assert_eq!(
-            ctx.update_pdu_access(&s_nssai, "imsi-unknown:1", AccessType::ThreeGpp),
+            ctx.update_pdu_access(
+                &s_nssai,
+                "imsi-unknown:1",
+                AccessSet::single(AccessType::ThreeGpp)
+            ),
             UpdateOutcome::NotFound
         );
     }
@@ -2442,36 +2883,45 @@ mod tests {
 
         let s_nssai = SNssai::new(16, None);
         ctx.quota_add(s_nssai.clone(), 10, 50);
-        ctx.admit_ue(&s_nssai, "imsi-1", AccessSet::single(AccessType::ThreeGpp));
+        ctx.admit_ue(
+            &s_nssai,
+            "amf-1",
+            "imsi-1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
 
         // Clean release of a present member.
         assert_eq!(
-            ctx.release_ue(&s_nssai, "imsi-1", AccessSet::all()),
+            ctx.release_ue(&s_nssai, "amf-1", "imsi-1", AccessSet::all()),
             ReleaseOutcome::Released(None)
         );
         // Releasing again: slice known, member absent -> idempotent.
         assert_eq!(
-            ctx.release_ue(&s_nssai, "imsi-1", AccessSet::all()),
+            ctx.release_ue(&s_nssai, "amf-1", "imsi-1", AccessSet::all()),
             ReleaseOutcome::MemberAbsent
         );
         // Release on a slice that is not NSAC-subject -> SliceNotFound.
         assert_eq!(
-            ctx.release_ue(&SNssai::new(96, None), "imsi-1", AccessSet::all()),
+            ctx.release_ue(&SNssai::new(96, None), "amf-1", "imsi-1", AccessSet::all()),
             ReleaseOutcome::SliceNotFound
         );
 
         // PDU mirror.
-        ctx.admit_pdu_session(&s_nssai, "imsi-1:1", AccessType::ThreeGpp);
+        ctx.admit_pdu_session(
+            &s_nssai,
+            "imsi-1:1",
+            AccessSet::single(AccessType::ThreeGpp),
+        );
         assert_eq!(
-            ctx.release_pdu_session(&s_nssai, "imsi-1:1"),
+            ctx.release_pdu_session(&s_nssai, "imsi-1:1", AccessSet::all()),
             ReleaseOutcome::Released(None)
         );
         assert_eq!(
-            ctx.release_pdu_session(&s_nssai, "imsi-1:1"),
+            ctx.release_pdu_session(&s_nssai, "imsi-1:1", AccessSet::all()),
             ReleaseOutcome::MemberAbsent
         );
         assert_eq!(
-            ctx.release_pdu_session(&SNssai::new(96, None), "imsi-1:1"),
+            ctx.release_pdu_session(&SNssai::new(96, None), "imsi-1:1", AccessSet::all()),
             ReleaseOutcome::SliceNotFound
         );
     }
@@ -2499,5 +2949,289 @@ mod tests {
             SNssai::from_path_segment(&SNssai::new(2, Some(0x0A0B0C)).to_key()),
             Some(SNssai::new(2, Some(0x0A0B0C)))
         );
+    }
+
+    // ── the counts of a slice: #2995, #2996, #2997, #3003, #3004, #3007 ──────
+
+    const G: AccessType = AccessType::ThreeGpp;
+    const N: AccessType = AccessType::NonThreeGpp;
+
+    fn one(access: AccessType) -> AccessSet {
+        AccessSet::single(access)
+    }
+
+    fn context() -> NsacfContext {
+        let mut ctx = NsacfContext::new();
+        ctx.init(64);
+        ctx
+    }
+
+    fn quota(ctx: &NsacfContext, s_nssai: &SNssai) -> SliceQuota {
+        ctx.quota_find_by_snssai(s_nssai).expect("quota")
+    }
+
+    /// #2995: "the NSACF shall create a new entry for the UE registration associated
+    /// with the requester NF and shall also maintain the existing UE registration
+    /// entries", and the UE counts until its last entry is gone.
+    #[test]
+    fn a_ue_that_changes_the_amf_stays_counted_2995() {
+        let ctx = context();
+        let slice = SNssai::new(1, None);
+        ctx.quota_add(slice.clone(), 1, 10);
+        assert_eq!(
+            ctx.admit_ue(&slice, "a", "imsi-1", AccessSet::all()).0,
+            AdmissionResult::Admitted
+        );
+        // The slice is full, but the UE is in it.
+        assert_eq!(
+            ctx.admit_ue(&slice, "b", "imsi-1", one(G)).0,
+            AdmissionResult::Admitted
+        );
+        assert_eq!(quota(&ctx, &slice).current_ues(), 1);
+        assert_eq!(
+            ctx.release_ue(&slice, "a", "imsi-1", AccessSet::all()),
+            ReleaseOutcome::AccessReleased
+        );
+        assert_eq!(quota(&ctx, &slice).current_ues_access(G), 1);
+        assert_eq!(quota(&ctx, &slice).current_ues_access(N), 0);
+        // The last entry goes, whoever asks: an AMF may come back with a new ID.
+        assert!(matches!(
+            ctx.release_ue(&slice, "c", "imsi-1", one(G)),
+            ReleaseOutcome::Released(_)
+        ));
+        assert_eq!(quota(&ctx, &slice).current_ues(), 0);
+
+        // Two entries, and neither is of the requester.
+        ctx.admit_ue(&slice, "a", "imsi-1", one(G));
+        ctx.admit_ue(&slice, "b", "imsi-1", one(G));
+        assert_eq!(
+            ctx.release_ue(&slice, "c", "imsi-1", one(G)),
+            ReleaseOutcome::MemberAbsent
+        );
+        // The old AMF first.
+        let slice = SNssai::new(2, None);
+        ctx.quota_add(slice.clone(), 1, 10);
+        ctx.admit_ue(&slice, "a", "imsi-1", one(G));
+        ctx.release_ue(&slice, "a", "imsi-1", one(G));
+        ctx.admit_ue(&slice, "b", "imsi-1", one(G));
+        assert_eq!(quota(&ctx, &slice).current_ues(), 1);
+    }
+
+    /// #2995, #2996: a state file has the entries of each NF, and the configuration
+    /// that is applied after it, at each start, keeps them.
+    #[test]
+    fn a_configured_quota_keeps_the_restored_counts_2996() {
+        let path = std::env::temp_dir().join(format!("nsacf-2996-{}.json", uuid::Uuid::new_v4()));
+        let (wide, own) = (SNssai::new(1, None), SNssai::new(1, Some(7)));
+        let start = |max_ues: u64| {
+            let ctx = context();
+            ctx.set_state_file(Some(path.clone()));
+            ctx.load_state();
+            ctx.quota_add(wide.clone(), 100, 100);
+            ctx.quota_add(own.clone(), max_ues, 10);
+            ctx
+        };
+        let ctx = start(2);
+        ctx.admit_ue(&wide, "a", "imsi-1", one(G));
+        ctx.admit_ue(&own, "a", "imsi-2", one(G));
+        ctx.admit_ue(&own, "b", "imsi-2", one(N));
+        ctx.admit_ue(&own, "a", "imsi-3", one(G));
+        ctx.admit_pdu_session(&own, "imsi-2:1", AccessSet::all());
+
+        for max_ues in [2, 3] {
+            let ctx = start(max_ues);
+            assert_eq!(ctx.quota_count(), 2);
+            assert_eq!(quota(&ctx, &wide).current_ues(), 1);
+            let q = quota(&ctx, &own);
+            assert_eq!((q.max_ues, q.current_ues()), (max_ues, 2));
+            assert_eq!(q.pdu_sessions["imsi-2:1"], AccessSet::all());
+        }
+        let ctx = start(2);
+        assert_eq!(
+            ctx.admit_ue(&own, "a", "imsi-4", one(G)).0,
+            AdmissionResult::RejectedQuotaExceeded
+        );
+        assert_eq!(
+            ctx.release_ue(&own, "a", "imsi-2", one(G)),
+            ReleaseOutcome::AccessReleased,
+            "the entry of the other AMF was restored"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2996: a file in which earlier restarts left a slice twice.
+    #[test]
+    fn the_twins_of_a_state_file_are_joined_2996() {
+        let path = std::env::temp_dir().join(format!("nsacf-twin-{}.json", uuid::Uuid::new_v4()));
+        let twin = |id: u64, ue: &str| {
+            serde_json::json!({
+                "id": id, "sst": 1, "sd": null, "maxUes": 3, "maxPduSessions": 9,
+                "ues": [ue, "imsi-0"], "pduSessions": [format!("{ue}:1")],
+            })
+        };
+        let state =
+            serde_json::json!({"nextQuotaId": 9, "quotas": [twin(1, "imsi-1"), twin(2, "imsi-2")]});
+        std::fs::write(&path, state.to_string()).unwrap();
+        let ctx = context();
+        ctx.set_state_file(Some(path.clone()));
+        assert!(ctx.load_state());
+        assert_eq!(ctx.quota_count(), 1);
+        let slice = SNssai::new(1, None);
+        let q = quota(&ctx, &slice);
+        assert_eq!((q.current_ues(), q.current_pdu_sessions()), (3, 2));
+        // An entry without an NF is that of the first one that asks.
+        ctx.admit_ue(&slice, "a", "imsi-1", one(G));
+        assert!(matches!(
+            ctx.release_ue(&slice, "a", "imsi-1", one(G)),
+            ReleaseOutcome::Released(_)
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2997: "The NSACF shall remove the PDU registration entry when the PDU session
+    /// is released from all access types."
+    #[test]
+    fn a_multi_access_session_counts_until_its_last_leg_2997() {
+        let ctx = context();
+        let slice = SNssai::new(1, None);
+        ctx.quota_add(slice.clone(), 10, 1);
+        // Two legs in one request, then in two.
+        for legs in [&[AccessSet::all()][..], &[one(G), one(N)]] {
+            for leg in legs {
+                assert_eq!(
+                    ctx.admit_pdu_session(&slice, "imsi-1:1", *leg),
+                    AdmissionResult::Admitted
+                );
+            }
+            let q = quota(&ctx, &slice);
+            assert_eq!(q.current_pdu_sessions(), 1);
+            assert_eq!((q.current_pdu_access(G), q.current_pdu_access(N)), (1, 1));
+            for _ in 0..2 {
+                assert_eq!(
+                    ctx.release_pdu_session(&slice, "imsi-1:1", one(N)),
+                    ReleaseOutcome::AccessReleased,
+                    "a repeated release does not end the other leg"
+                );
+            }
+            assert_eq!(
+                ctx.release_pdu_session(&slice, "imsi-1:1", one(G)),
+                ReleaseOutcome::Released(None)
+            );
+            assert_eq!(quota(&ctx, &slice).current_pdu_sessions(), 0);
+        }
+    }
+
+    /// #3003: a move needs room in the new access type, and loses nothing without.
+    #[test]
+    fn a_move_respects_the_limit_of_the_new_access_3003() {
+        let ctx = context();
+        let slice = SNssai::new(1, None);
+        let limits = AccessLimits {
+            max_ues_3gpp: Some(1),
+            max_pdu_3gpp: Some(1),
+            ..Default::default()
+        };
+        ctx.quota_add_with_limits(slice.clone(), 10, 10, limits);
+        let full = UpdateOutcome::Rejected(AdmissionResult::RejectedQuotaExceededPerAccess(G));
+        for (id, access) in [("imsi-1:1", G), ("imsi-2:1", N)] {
+            ctx.admit_ue(&slice, "a", id, one(access));
+            ctx.admit_pdu_session(&slice, id, one(access));
+        }
+        assert_eq!(ctx.update_ue_access(&slice, "a", "imsi-2:1", one(G)), full);
+        assert_eq!(ctx.update_pdu_access(&slice, "imsi-2:1", one(G)), full);
+        let q = quota(&ctx, &slice);
+        assert_eq!((q.current_ues_access(G), q.current_ues_access(N)), (1, 1));
+        assert_eq!((q.current_pdu_access(G), q.current_pdu_access(N)), (1, 1));
+        // To the same access, and away from the full one; then there is room.
+        let done = UpdateOutcome::Updated(None);
+        for access in [G, N] {
+            let set = one(access);
+            assert_eq!(ctx.update_ue_access(&slice, "a", "imsi-1:1", set), done);
+            assert_eq!(ctx.update_pdu_access(&slice, "imsi-1:1", set), done);
+        }
+        assert_eq!(ctx.update_ue_access(&slice, "a", "imsi-2:1", one(G)), done);
+        assert_eq!(ctx.update_pdu_access(&slice, "imsi-2:1", one(G)), done);
+    }
+
+    /// #3004: "If the access type is not configured for NSAC for the indicated
+    /// S-NSSAI, the NSACF shall skip the above handling [...] and return successful
+    /// handling for this S-NSSAI."
+    #[test]
+    fn an_access_type_outside_the_quota_is_not_counted_3004() {
+        let ctx = context();
+        let slice = SNssai::new(1, None);
+        let limits = AccessLimits {
+            access_types: Some(one(G)),
+            ..Default::default()
+        };
+        ctx.quota_add_with_limits(slice.clone(), 1, 1, limits);
+        let counts = || {
+            let q = quota(&ctx, &slice);
+            (q.current_ues(), q.current_pdu_sessions())
+        };
+        let admit = |id: &str, set: AccessSet| {
+            let ue = ctx.admit_ue(&slice, "a", id, set).0;
+            assert_eq!(ue == AdmissionResult::Admitted, {
+                ctx.admit_pdu_session(&slice, id, set) == AdmissionResult::Admitted
+            });
+            ue == AdmissionResult::Admitted
+        };
+        assert!(admit("1", AccessSet::all()));
+        assert_eq!(quota(&ctx, &slice).ue_access_set("1"), one(G));
+        assert!(!admit("2", one(G)));
+        assert!(admit("2", one(N)), "a full slice for 3GPP access only");
+        assert_eq!(counts(), (1, 1));
+        ctx.release_ue(&slice, "a", "1", one(N));
+        ctx.release_pdu_session(&slice, "1", one(N));
+        assert_eq!(counts(), (1, 1));
+
+        // A move into the counted access is an admission, one out of it a release.
+        let into = |id: &str, set: AccessSet| {
+            let ue = ctx.update_ue_access(&slice, "a", id, set);
+            let pdu = ctx.update_pdu_access(&slice, id, set);
+            assert_eq!(
+                matches!(ue, UpdateOutcome::Updated(_)),
+                matches!(pdu, UpdateOutcome::Updated(_))
+            );
+            matches!(ue, UpdateOutcome::Updated(_))
+        };
+        assert!(!into("2", one(G)));
+        assert!(into("1", one(N)));
+        assert_eq!(counts(), (0, 0));
+        assert!(into("2", one(G)));
+        assert_eq!(counts(), (1, 1));
+
+        // A quota that stops to count an access forgets it.
+        let other = SNssai::new(2, None);
+        ctx.quota_add(other.clone(), 9, 9);
+        ctx.admit_ue(&other, "a", "1", one(N));
+        ctx.admit_ue(&other, "a", "2", AccessSet::all());
+        ctx.quota_add_with_limits(other.clone(), 9, 9, limits);
+        assert_eq!(quota(&ctx, &other).current_ues(), 1);
+    }
+
+    /// #3007: a new limit sets the EAC mode at once, also for a slice that is closed
+    /// or has no limit.
+    #[test]
+    fn a_new_limit_sets_the_eac_mode_3007() {
+        let ctx = context();
+        let slice = SNssai::new(1, None);
+        ctx.quota_add(slice.clone(), 100, 10);
+        for ue in ["1", "2", "3", "4"] {
+            ctx.admit_ue(&slice, "a", ue, one(G));
+        }
+        let mode = |max_ues: u64| {
+            let limits = AccessLimits::default();
+            let (_, eac) = ctx
+                .quota_configure(slice.clone(), max_ues, 10, limits)
+                .unwrap();
+            eac.map(|eac| eac.activated)
+        };
+        assert_eq!(mode(50), None);
+        assert_eq!(mode(5), Some(true));
+        assert_eq!(mode(4), None);
+        assert_eq!(mode(u64::MAX), Some(false));
+        assert_eq!(mode(0), Some(true));
+        assert_eq!(quota(&ctx, &slice).current_ues(), 4);
     }
 }
