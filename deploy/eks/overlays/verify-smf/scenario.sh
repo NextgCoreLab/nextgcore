@@ -40,6 +40,10 @@
 #                             third at once is refused, until one of the others has left.
 #   older-upf          #3259  A UPF with a short UP Function Features IE is used, and is asked for
 #                      #3260  an F-TEID with the CH and V4 flags alone.
+#   two-pcfs           #2724  The NRF lists the PCFs in another order after the sessions are there:
+#                      #3266  their requests still go to the PCF that has the policy association.
+#                             Without it they wait for it, or go to a PCF of the same set. 20
+#                             sessions share its connections.
 #   state-file         #3232  100 creates at once with 1000 and with 10,000 sessions, the state file
 #                      #3237  on a cluster volume: 95 % take less than 0.5 s. p95_without is the
 #                      #3261  same without a state file; if that takes 0.5 s, nothing was measured.
@@ -57,7 +61,7 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate iupf-unanswered limits older-upf"
-CASES+=" state-file"
+CASES+=" two-pcfs state-file"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

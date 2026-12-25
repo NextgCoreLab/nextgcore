@@ -186,6 +186,17 @@ sub role {
     }
     $role{$name}{answer} = $answer;
 }
+sub gone { my ($name) = @_; # nothing listens at its address any more
+    my $r = $role{$name};
+    delete $listener{ fileno $r->{socket} };
+    close $r->{socket};
+    hang_up($_) for grep { ($_->{role} // 0) == $r } values %connection;
+}
+sub back { my ($name) = @_;
+    my $r = $role{$name};
+    $r->{socket} = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $r->{port}, ReuseAddr => 1, Listen => 256, Proto => 'tcp') || stop("no listener: $!");
+    $listener{ fileno $r->{socket} } = $r;
+}
 sub at { return "http://127.0.0.1:$role{$_[0]}{port}" }
 
 sub parts { # HEADERS BODY -> the JSON, and { Content-ID => data }
@@ -430,6 +441,7 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
         for my $fd (keys %listener) {
             next unless vec $bits, $fd, 1;
             my $s = $listener{$fd}{socket}->accept or next;
+            ++$listener{$fd}{connections};
             $connection{ fileno $s } = { socket => $s, in => '', role => $listener{$fd} };
         }
     }
@@ -444,6 +456,7 @@ sub start { # YAML under `smf:`, ENVIRONMENT, more arguments in $env{ARGS}
         NEXTGCORE_SBI_PROFILE => 'dev', RUST_LOG => 'info', OTEL_EXPORTER_OTLP_ENDPOINT => 'http://127.0.0.1:1',
         SMF_PFCP_ADDR => '127.0.0.1', SMF_PFCP_PORT => $arg{pfcp}, SMF_METRICS_PORT => $METRICS, NEXTGCORE_METRICS_BIND => '127.0.0.1',
         UPF_PFCP_ADDR => "127.0.0.1:$upf{psa}{port}", PCF_URI => at('pcf'), ARGS => [], %more);
+    delete @env{ grep { !defined $env{$_} } keys %env };
     open my $f, '>', "$arg{dir}/smf.yaml" or stop("$arg{dir}: $!");
     print $f "smf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n        port: $SBI\n", $yaml // '';
     close $f;
@@ -938,6 +951,56 @@ sub case_older_upf {
     my ($n4) = got('psa', 50);
     my @asked = $n4 ? map { ies(ies($_)->{2}[0])->{21} || () } @{ $n4->{ie}{1} } : ();
     show(associations => scalar(got('psa', 5)), create => outcome($made), f_teid => join(',', map { unpack 'H*', $_->[0] } @asked) || 'none');
+}
+
+# The NRF gives the PCFs in another order after the sessions are there, and then the PCF of the
+# sessions goes away.
+sub case_two_pcfs {
+    my %set = (pcf => ['set1.pcfset.5gc.mnc001.mcc001'], pcf2 => [], pcf3 => ['set1.pcfset.5gc.mnc001.mcc001']);
+    my @listed = qw(pcf pcf2);
+    role($_ => sub { [404, { status => 404 }] }) for qw(pcf2);
+    role(pcf3 => sub { [204] });
+    role(nrf => sub { my ($r) = @_;
+        return [201, $r->{json}] if $r->{method} eq 'PUT';
+        return [204] unless $r->{path} =~ m{/nf-instances\?};
+        my @pcfs = $r->{path} =~ /target-nf-type=PCF/ ? @listed : ();
+        return [200, { validityPeriod => 1, nfInstances => [map { {
+            nfInstanceId => "27240000-0000-4000-8000-00000000000" . (/(\d)/ ? $1 : 1), nfType => 'PCF', nfStatus => 'REGISTERED',
+            ipv4Addresses => ['127.0.0.1'], nfSetIdList => $set{$_}, nfServices => [{ serviceInstanceId => 'a',
+                serviceName => 'npcf-smpolicycontrol', scheme => 'http', nfServiceStatus => 'REGISTERED',
+                versions => [{ apiVersionInUri => 'v1', apiFullVersion => '1.0.0' }],
+                ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$_}{port} }] }] } } @pcfs] }];
+    });
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n", PCF_URI => undef);
+    my @s = map { session($_, 5) } 1 .. 20;
+    my $connections = $role{pcf}{connections};
+    show(sessions => scalar(seen('pcf', qr{/sm-policies$})), connections => $connections <= 4 ? 'kept' : $connections);
+    @listed = reverse @listed;
+    my $ends = sub { my ($op, $since) = @_; # where such a request went
+        return join(',', map { my $n = $_; map { $n } seen($n, qr{/$op$}, $since) } qw(pcf pcf2 pcf3)) || 'none';
+    };
+    my $since = now;
+    my $r = ue_sends($s[0]{ref}, 5, 9, 0xC9);
+    show(modification => outcome($r), update => $ends->('update', $since));
+    release($s[1]);
+    run(5, sub { $ends->('delete', $since) ne 'none' });
+    show(delete => $ends->('delete', $since));
+    # Its PCF is gone, and the other one does not have the association.
+    gone('pcf');
+    $since = now;
+    release($s[2]);
+    run(6);
+    show(gone => $ends->('delete', $since));
+    back('pcf');
+    run(150, sub { $ends->('delete', $since) ne 'none' });
+    show(back => $ends->('delete', $since));
+    # The third PCF is of the same set.
+    gone('pcf');
+    push @listed, 'pcf3';
+    $since = now;
+    release($s[3]);
+    run(15, sub { $ends->('delete', $since) ne 'none' });
+    show(same_set => $ends->('delete', $since));
 }
 
 sub case_state_file {

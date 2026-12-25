@@ -1758,6 +1758,9 @@ pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> &str {
 pub struct PolicyBinding {
     /// smPolicyId returned by the PCF (None = config-default fallback)
     pub sm_policy_id: Option<String>,
+    /// The association's resource URI at its PCF (#2724, TS 29.512 §4.2.2.2). `None`
+    /// without an association, and in a snapshot of an older build.
+    pub sm_policy_uri: Option<String>,
     /// The UE: its SUPI, or its PEI ([`is_pei`]) when it is emergency registered without
     /// an authenticated SUPI (#2730). The AMF names the UE the same way (TS 29.518
     /// §6.1.3.2.2).
@@ -2030,6 +2033,16 @@ pub enum SessionCallback {
 }
 
 impl PolicyBinding {
+    /// The session's SM policy association, with the PCF it is at (#2724).
+    pub fn sm_policy(&self) -> Option<crate::sm_policy_association::SmPolicyAssociation> {
+        let sm_policy_id = self.sm_policy_id.clone()?;
+        Some(crate::sm_policy_association::SmPolicyAssociation {
+            sm_policy_id,
+            sm_policy_uri: self.sm_policy_uri.clone(),
+            pcf: self.sm_policy_pcf.clone(),
+        })
+    }
+
     /// Whether a notification of `kind` to this session may be acted on (#1518).
     /// `presented` is the token in the request's path, `None` for the token-less URI
     /// of before #1518:
@@ -2082,6 +2095,7 @@ impl PolicyBinding {
     pub(crate) fn snapshot_default() -> Self {
         Self {
             sm_policy_id: None,
+            sm_policy_uri: None,
             supi: String::new(),
             gpsi: None,
             psi: 0,

@@ -37,6 +37,7 @@
 
 use crate::context::PolicyBinding;
 use crate::policy;
+use crate::sm_policy_association::SmPolicyAssociation;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -74,8 +75,7 @@ pub enum Cleanup {
         plmn: Option<(String, String)>,
     },
     /// Npcf_SMPolicyControl_Delete of the SM Policy Association.
-    #[serde(rename_all = "camelCase")]
-    SmPolicyDelete { sm_policy_id: String },
+    SmPolicyDelete(SmPolicyAssociation),
     /// Nudm_UECM_Deregistration of the serving-SMF record for (SUPI, PSI).
     #[serde(rename_all = "camelCase")]
     UecmDeregister { supi: String, psi: u8 },
@@ -92,7 +92,7 @@ impl Cleanup {
     pub fn kind(&self) -> &'static str {
         match self {
             Cleanup::NsacDecrease { .. } => "nsac_decrease",
-            Cleanup::SmPolicyDelete { .. } => "sm_policy_delete",
+            Cleanup::SmPolicyDelete(_) => "sm_policy_delete",
             Cleanup::UecmDeregister { .. } => "uecm_deregister",
             Cleanup::SdmUnsubscribe { .. } => "sdm_unsubscribe",
         }
@@ -118,8 +118,8 @@ impl Cleanup {
             } => {
                 format!("[{supi}] NSACF DECREASE for PSI {psi} S-NSSAI[SST:{sst} SD:{sd:?}]")
             }
-            Cleanup::SmPolicyDelete { sm_policy_id } => {
-                format!("SM policy association {sm_policy_id} delete")
+            Cleanup::SmPolicyDelete(association) => {
+                format!("SM policy association {} delete", association.sm_policy_id)
             }
             Cleanup::UecmDeregister { supi, psi } => {
                 format!("[{supi}] Nudm_UECM_Deregistration for PSI {psi}")
@@ -214,7 +214,7 @@ fn peer_of(c: &Cleanup) -> String {
     match c {
         Cleanup::NsacDecrease { nsacf: Some(e), .. } => format!("nsacf {}:{}", e.host, e.port),
         Cleanup::NsacDecrease { nsacf: None, .. } => "nsacf".to_string(),
-        Cleanup::SmPolicyDelete { .. } => "pcf".to_string(),
+        Cleanup::SmPolicyDelete(association) => association.peer(),
         Cleanup::UecmDeregister { .. } | Cleanup::SdmUnsubscribe { .. } => "udm".to_string(),
     }
 }
@@ -412,12 +412,10 @@ async fn attempt(c: &Cleanup) -> Attempt {
                 Attempt::Failed
             }
         }
-        Cleanup::SmPolicyDelete { sm_policy_id } => {
-            let Some(pcf) = policy::resolve_pcf_endpoint().await else {
-                return Attempt::Failed;
-            };
-            match policy::sm_policy_delete(&pcf, sm_policy_id).await {
+        Cleanup::SmPolicyDelete(association) => {
+            match policy::sm_policy_delete(association).await {
                 Ok(()) => Attempt::Delivered,
+                // From its own PCF or its set (#2724), so the association is gone.
                 Err(policy::PolicyError::Rejected { status: 404, .. }) => Attempt::Delivered,
                 Err(policy::PolicyError::Rejected { status, .. }) if status < 500 => {
                     Attempt::Refused
@@ -613,9 +611,7 @@ mod tests {
     use super::*;
 
     fn policy_delete(n: usize) -> Cleanup {
-        Cleanup::SmPolicyDelete {
-            sm_policy_id: format!("pol-bound-1875-{n}"),
-        }
+        Cleanup::SmPolicyDelete(SmPolicyAssociation::by_id(&format!("pol-bound-1875-{n}")))
     }
 
     /// #1875: the set is bounded. Parking past [`MAX_PENDING`] evicts the OLDEST,
@@ -913,9 +909,14 @@ mod tests {
                 }),
                 plmn: Some(("001".into(), "01".into())),
             },
-            Cleanup::SmPolicyDelete {
+            Cleanup::SmPolicyDelete(SmPolicyAssociation {
                 sm_policy_id: "pol-1".into(),
-            },
+                sm_policy_uri: Some("http://pcf.example:7777/a/sm-policies/pol-1".into()),
+                pcf: policy::PcfIdentity {
+                    nf_instance_id: Some("pcf-1".into()),
+                    nf_set_ids: vec!["set1.pcfset.5gc.mnc001.mcc001".into()],
+                },
+            }),
             Cleanup::UecmDeregister {
                 supi: "imsi-1".into(),
                 psi: 5,
@@ -930,5 +931,14 @@ mod tests {
         assert_eq!(json[3]["subscriptionId"], "sub-1");
         let back: Vec<Cleanup> = serde_json::from_value(json).unwrap();
         assert_eq!(back, all);
+        // #2724: a snapshot of an older build has the ID alone.
+        let old: Cleanup = serde_json::from_value(
+            serde_json::json!({ "kind": "smPolicyDelete", "smPolicyId": "pol-1" }),
+        )
+        .unwrap();
+        assert_eq!(
+            old,
+            Cleanup::SmPolicyDelete(SmPolicyAssociation::by_id("pol-1"))
+        );
     }
 }

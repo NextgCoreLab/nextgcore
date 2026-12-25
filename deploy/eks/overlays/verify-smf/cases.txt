@@ -68,6 +68,13 @@ limits third=500/EST-REJECT-26 refused=1 upf=2
 limits after_release=201/EST-ACCEPT refused=1 other=200
 # older-upf (#3259 #3260): UP Function Features of two octets.
 older-upf associations=1 create=201/EST-ACCEPT f_teid=05(,05)*
+# two-pcfs (#2724 #3266): the NRF changes the order of the PCFs, then the sessions' own is gone.
+two-pcfs sessions=20 connections=kept
+two-pcfs modification=200/MOD-COMMAND update=pcf
+two-pcfs delete=pcf
+two-pcfs gone=none
+two-pcfs back=pcf
+two-pcfs same_set=pcf3
 # state-file (#3232 #3237 #3261): 100 creates at once with so many sessions, then two times SIGKILL.
 state-file sessions=1000 creates=100 control=valid p95_without=[0-9.]+ p95=0\.[0-4][0-9]* median=0\.[0-9]+ write=[0-9.]+ failures=0
 state-file sessions=10000 creates=100 control=valid p95_without=[0-9.]+ p95=0\.[0-4][0-9]* median=0\.[0-9]+ write=[0-9.]+ failures=0

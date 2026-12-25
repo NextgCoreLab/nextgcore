@@ -161,10 +161,10 @@ async fn restore(sm_context_ref: &str, before: &DefaultQos) {
         pcc_sdf = apply_pcc_sdf(sm_context_ref, &binding, &decision, seid).await;
     }
     store_decision(sm_context_ref, &decision, &mut pcc_sdf, &binding);
-    if let Some(pol_id) = binding.sm_policy_id.as_deref() {
+    if let Some(association) = binding.sm_policy() {
         spawn_pcc_rule_report(
             sm_context_ref,
-            pol_id,
+            association,
             pcc_sdf.rule_reports,
             pcc_sdf.allocated,
         );

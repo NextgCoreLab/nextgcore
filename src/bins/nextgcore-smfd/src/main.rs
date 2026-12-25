@@ -61,6 +61,7 @@ mod n4_release; // #2658: N4 session deletions until the UPF confirms them
 mod n6_delay; // #1502: N6 delay measurement, provisioned over N4 association (TS 29.244 §5.33.8)
 use nextgcore_sbi::owner_binding; // #1860, on the shared #1865 helper
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
+mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
 mod pcc_sdf; // #2315: the PCF's PCC rules enforced at the UPF (SDF PDRs and QERs)
 mod pfcp_path;
@@ -75,6 +76,7 @@ mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
 mod session_modification;
 pub mod slicing; // Rel-17: per-slice QoS profiles
+mod sm_policy_association; // #2724: an SM policy association and the PCF it is at
 mod smf_sm;
 mod state_writer; // #3232: the durable state is written off the request path
 mod timer;
@@ -85,6 +87,7 @@ mod up_path; // #994: PFCP Node Report, user plane path failure and recovery
 mod up_security; // #2666: the User Plane Security Enforcement information
 
 use context::{smf_context_final, smf_context_init, smf_self};
+use sm_policy_association::SmPolicyAssociation;
 use smf_sm::SmfFsm;
 
 /// Global shutdown flag
@@ -6953,14 +6956,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             log::error!("PFCP session establishment failed: {e} — rejecting SM context");
             fsm.transition_to(gsm_sm::GsmState::Exception);
             // Roll back the PCF SM policy association (TS 29.512 §4.2.5)
-            if let Some(ref pol_id) =
-                (!decision.is_config_default).then_some(decision.sm_policy_id.clone())
-            {
-                let deleted = match policy::resolve_pcf_endpoint().await {
-                    Some(pcf) => policy::sm_policy_delete(&pcf, pol_id).await,
-                    None => Err(policy::PolicyError::Transport("PCF unresolved".into())),
-                };
-                match deleted {
+            if let Some(association) = SmPolicyAssociation::created(&decision, &sm_policy_pcf) {
+                match policy::sm_policy_delete(&association).await {
                     Ok(()) | Err(policy::PolicyError::Rejected { status: 404, .. }) => {}
                     Err(policy::PolicyError::Rejected { status, detail }) if status < 500 => {
                         log::warn!("SM policy rollback delete refused: {status} {detail}");
@@ -6968,9 +6965,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     Err(e) => {
                         // #1875: retried until the PCF takes it.
                         log::warn!("SM policy rollback delete failed: {e}; parked");
-                        reconcile::park(reconcile::Cleanup::SmPolicyDelete {
-                            sm_policy_id: pol_id.clone(),
-                        });
+                        reconcile::park(reconcile::Cleanup::SmPolicyDelete(association));
                     }
                 }
             }
@@ -7180,6 +7175,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 context::PolicyBinding {
                     sm_policy_id: (!decision.is_config_default)
                         .then_some(decision.sm_policy_id.clone()),
+                    sm_policy_uri: decision.sm_policy_uri.clone(),
                     supi: supi.clone(),
                     gpsi: gpsi.clone(),
                     psi: pdu_session_id,
@@ -7259,10 +7255,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // establishment succeeded, or a rule is not enforced (R2 m6), report the
     // un-installed rules to the PCF (TS 29.512 §4.2.4.15), off the request path (R2
     // m5), and apply its answer (R2 MAJOR 2).
-    if !decision.is_config_default {
+    if let Some(association) = SmPolicyAssociation::created(&decision, &sm_policy_pcf) {
         spawn_pcc_rule_report(
             &sm_context_ref,
-            &decision.sm_policy_id,
+            association,
             establish_rule_reports,
             allocated_rules,
         );
@@ -8061,40 +8057,30 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
     let (decision, enforced) = match binding.as_ref() {
         Some(b) => {
             let mut answer = None;
-            if let Some(ref pol_id) = b.sm_policy_id {
-                match policy::resolve_pcf_endpoint().await {
-                    Some(pcf) => {
-                        // #310: no `subsSessAmbr`. A UE-initiated resource
-                        // modification reports no subscription change, and
-                        // restating an unchanged subscribed value would have
-                        // the PCF re-evaluate a bound that did not move.
-                        match policy::sm_policy_update(&pcf, pol_id, &["RES_MO_RE"], None, None)
-                            .await
-                        {
-                            Ok(json) => answer = Some(json),
-                            Err(policy::PolicyError::Rejected { status, detail }) => {
-                                // Abnormal path: PCF rejects the
-                                // modification → 403 + 5GSM cause 29, in a
-                                // PDU SESSION MODIFICATION REJECT (#1590,
-                                // TS 24.501 §6.4.2.4.1). Before, an
-                                // ESTABLISHMENT REJECT (0xC3) answered it.
-                                log::error!(
-                                    "PCF rejected SM policy update (status={status}): {detail}"
-                                );
-                                return sm_context_modification_reject(
-                                    403,
-                                    "SUBSCRIPTION_DENIED",
-                                    psi,
-                                    pti,
-                                    policy::gsm_cause::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED,
-                                );
-                            }
-                            Err(e) => {
-                                log::warn!("SM policy update failed ({e}) — keeping current QoS");
-                            }
-                        }
+            if let Some(association) = b.sm_policy() {
+                // #310: no `subsSessAmbr`. A UE-initiated resource modification
+                // reports no subscription change, and restating an unchanged
+                // subscribed value would have the PCF re-evaluate a bound that did
+                // not move.
+                match policy::sm_policy_update(&association, &["RES_MO_RE"], None, None).await {
+                    Ok(json) => answer = Some(json),
+                    Err(policy::PolicyError::Rejected { status, detail }) => {
+                        // Abnormal path: PCF rejects the modification → 403 + 5GSM
+                        // cause 29, in a PDU SESSION MODIFICATION REJECT (#1590, TS
+                        // 24.501 §6.4.2.4.1). Before, an ESTABLISHMENT REJECT (0xC3)
+                        // answered it.
+                        log::error!("PCF rejected SM policy update (status={status}): {detail}");
+                        return sm_context_modification_reject(
+                            403,
+                            "SUBSCRIPTION_DENIED",
+                            psi,
+                            pti,
+                            policy::gsm_cause::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED,
+                        );
                     }
-                    None => log::warn!("PCF unresolved — keeping current QoS"),
+                    Err(e) => {
+                        log::warn!("SM policy update failed ({e}) — keeping current QoS");
+                    }
                 }
             }
             // #1565 review: on every arm, the answer, a PCF failure or no
@@ -8148,10 +8134,10 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
         session_modification::store_decision(sm_context_ref, &decision, &mut pcc_sdf, enforced);
     }
     drop(_applying);
-    if let Some(pol_id) = enforced.as_ref().and_then(|b| b.sm_policy_id.as_deref()) {
+    if let Some(association) = enforced.as_ref().and_then(|b| b.sm_policy()) {
         spawn_pcc_rule_report(
             sm_context_ref,
-            pol_id,
+            association,
             pcc_sdf.rule_reports,
             pcc_sdf.allocated,
         );
@@ -9982,16 +9968,19 @@ const SM_POLICY_DELETE_RETRY_PAUSE: std::time::Duration = std::time::Duration::f
 /// The longest Retry-After an overloaded PCF can make a termination wait (#874).
 const SM_POLICY_DELETE_MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Take the SM policy id out of `sm_context_ref`'s binding, so whichever release
+/// Take the SM policy association out of `sm_context_ref`'s binding, so whichever release
 /// step reaches the termination first is the only one that sends it (#719).
 /// Persisted at once (#719 review m3): an SMF restarted between the step that took
 /// it and the end of the release must not restore it and send a second DELETE.
-fn take_sm_policy_id(sm_context_ref: &str) -> Option<String> {
+fn take_sm_policy(sm_context_ref: &str) -> Option<SmPolicyAssociation> {
     let ctx = smf_self();
     let ctx = ctx.read().ok()?;
     let taken = ctx.policy_bindings.write().ok().and_then(|mut b| {
-        b.get_mut(sm_context_ref)
-            .and_then(|b| b.sm_policy_id.take())
+        let b = b.get_mut(sm_context_ref)?;
+        let association = b.sm_policy();
+        b.sm_policy_id = None;
+        b.sm_policy_uri = None;
+        association
     });
     if taken.is_some() {
         // After the write guard drops (see `SmfContext::persist`).
@@ -10000,7 +9989,7 @@ fn take_sm_policy_id(sm_context_ref: &str) -> Option<String> {
     taken
 }
 
-/// Npcf_SMPolicyControl_Delete for `pol_id` (TS 29.512 §4.2.5.2), at most
+/// Npcf_SMPolicyControl_Delete of `association` (TS 29.512 §4.2.5.2), at most
 /// [`SM_POLICY_DELETE_ATTEMPTS`] times. A 4xx is final: the PCF has answered, and
 /// a 404 means the association is already gone. A transport error, a 5xx, or an
 /// overload answer (429, or 503 with Retry-After; #874) is tried again once.
@@ -10010,13 +9999,10 @@ fn take_sm_policy_id(sm_context_ref: &str) -> Option<String> {
 /// the RAN-NAS-Cause feature, which this SMF does not negotiate (its `suppFeat`
 /// offers only PCSCF-Restoration-Enhancement); sending them unnegotiated is not
 /// allowed.
-async fn delete_sm_policy(pol_id: &str) {
+async fn delete_sm_policy(association: SmPolicyAssociation) {
+    let pol_id = &association.sm_policy_id;
     for attempt in 1..=SM_POLICY_DELETE_ATTEMPTS {
-        let result = match policy::resolve_pcf_endpoint().await {
-            Some(pcf) => policy::sm_policy_delete(&pcf, pol_id).await,
-            None => Err(policy::PolicyError::Transport("PCF unresolved".to_string())),
-        };
-        match result {
+        match policy::sm_policy_delete(&association).await {
             Ok(()) => {
                 log::info!("SM policy association {pol_id} deleted at PCF");
                 return;
@@ -10060,9 +10046,7 @@ async fn delete_sm_policy(pol_id: &str) {
                 );
                 SM_POLICY_DELETE_FAILURES.fetch_add(1, Ordering::Relaxed);
                 // #1875: retried until the PCF takes it, rather than left at the PCF.
-                reconcile::park(reconcile::Cleanup::SmPolicyDelete {
-                    sm_policy_id: pol_id.to_string(),
-                });
+                reconcile::park(reconcile::Cleanup::SmPolicyDelete(association.clone()));
             }
         }
     }
@@ -10075,7 +10059,7 @@ async fn delete_sm_policy(pol_id: &str) {
 /// 5GSM timer tick for a T3592 exhaustion, which owns every T3591/T3592 and the
 /// shutdown check, so N sessions times a blackholed PCF stalled all of them. The
 /// handle is for tests; production drops it.
-fn spawn_sm_policy_delete(pol_id: String) -> tokio::task::JoinHandle<()> {
+fn spawn_sm_policy_delete(association: SmPolicyAssociation) -> tokio::task::JoinHandle<()> {
     // #874: bounded, and tracked, so a graceful shutdown drains what is in flight.
     // The guard moves into the task, so the count drops however the task ends:
     // finished, aborted, or dropped unpolled with its runtime.
@@ -10093,7 +10077,7 @@ fn spawn_sm_policy_delete(pol_id: String) -> tokio::task::JoinHandle<()> {
             return;
         };
         let _ = state_writer::written().await;
-        delete_sm_policy(&pol_id).await
+        delete_sm_policy(association).await
     });
     if let Ok(mut tasks) = sm_policy_delete_tasks().lock() {
         tasks.retain(|t| !t.is_finished());
@@ -10174,7 +10158,7 @@ async fn drain_sm_policy_deletes(budget: std::time::Duration) -> u64 {
 /// DELETE however many release steps reach this) and sends it from its own task.
 /// `None` when the binding has no association left to terminate.
 fn terminate_sm_policy_association(sm_context_ref: &str) -> Option<tokio::task::JoinHandle<()>> {
-    take_sm_policy_id(sm_context_ref).map(spawn_sm_policy_delete)
+    take_sm_policy(sm_context_ref).map(spawn_sm_policy_delete)
 }
 
 /// Finish a network-initiated release that the SMF completes on its own: the UE's
@@ -10190,10 +10174,10 @@ fn terminate_sm_policy_association(sm_context_ref: &str) -> Option<tokio::task::
 /// release only through here, and before this it never told the PCF: every UPF
 /// restart left one dead SM policy association, and its BSF binding, per session.
 fn complete_sm_context_release(sm_context_ref: &str) -> Option<String> {
-    let pol_id = take_sm_policy_id(sm_context_ref);
+    let association = take_sm_policy(sm_context_ref);
     let status_uri = release_sm_context_locally(sm_context_ref);
-    if let Some(pol_id) = pol_id {
-        spawn_sm_policy_delete(pol_id);
+    if let Some(association) = association {
+        spawn_sm_policy_delete(association);
     }
     status_uri
 }
@@ -13379,8 +13363,8 @@ async fn release_context(sm_context_ref: &str, replaced_by: Option<Option<&str>>
 
     // Step 12: SM Policy Association Termination, in its own task with the bounded
     // retry and failure metric every release path uses (#719 review m6).
-    if let Some(pol_id) = binding.as_ref().and_then(|b| b.sm_policy_id.clone()) {
-        spawn_sm_policy_delete(pol_id);
+    if let Some(association) = binding.as_ref().and_then(|b| b.sm_policy()) {
+        spawn_sm_policy_delete(association);
     }
 
     // Steps 14-15 and the rest at other NFs (EASDF, UDM, the EBI at the AMF, the
@@ -14649,19 +14633,16 @@ fn apply_qos_monitoring_policy(r: &str, dec: &policy::PolicyDecision) {
 /// applied through the same path as an UpdateNotify ([`handle_sm_policy_notify`]),
 /// so one function decides what a PCF decision does to a session.
 pub(crate) async fn report_qos_monitoring_to_pcf(r: &str, report: serde_json::Value) {
-    let Some(sm_policy_id) = lookup_policy_binding(r).and_then(|b| b.sm_policy_id) else {
+    let Some(association) = lookup_policy_binding(r).and_then(|b| b.sm_policy()) else {
         log::info!("ref={r}: QoS monitoring report for the PCF, but no SM policy association");
         return;
     };
-    let Some(pcf) = policy::resolve_pcf_endpoint().await else {
-        log::warn!("ref={r}: QoS monitoring report for the PCF, but no PCF is resolvable");
-        return;
-    };
-    match policy::sm_policy_update_qos_mon_reports(&pcf, &sm_policy_id, vec![report]).await {
+    match policy::sm_policy_update_qos_mon_reports(&association, vec![report]).await {
         Ok(answer) => {
             log::info!(
-                "ref={r}: QoS monitoring reported to the PCF (smPolicyId={sm_policy_id}, \
-                 QOS_MONITORING, TS 29.512 §4.2.4.24)"
+                "ref={r}: QoS monitoring reported to the PCF (smPolicyId={}, \
+                 QOS_MONITORING, TS 29.512 §4.2.4.24)",
+                association.sm_policy_id
             );
             apply_pcf_update_answer(r, answer, "QoS monitoring report").await;
         }
@@ -14834,10 +14815,10 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
     signal_policy_change(sm_context_ref, &binding);
 
     // #3155: the failures go in this answer, the allocated rules in an Update.
-    if let Some(pol_id) = binding.sm_policy_id.as_deref() {
+    if let Some(association) = binding.sm_policy() {
         spawn_pcc_rule_report(
             sm_context_ref,
-            pol_id,
+            association,
             Vec::new(),
             std::mem::take(&mut pcc_sdf.allocated),
         );
@@ -14937,29 +14918,20 @@ impl PccSdfOutcome {
 /// [`RULE_REPORT_ATTEMPTS`] times, and as long as the session has that SM policy.
 fn spawn_pcc_rule_report(
     sm_context_ref: &str,
-    sm_policy_id: &str,
+    association: SmPolicyAssociation,
     failures: Vec<serde_json::Value>,
     allocated: Vec<String>,
 ) {
     if failures.is_empty() && allocated.is_empty() {
         return;
     }
-    let (r, sm_policy_id) = (sm_context_ref.to_string(), sm_policy_id.to_string());
+    let r = sm_context_ref.to_string();
     tokio::spawn(async move {
+        let sm_policy_id = &association.sm_policy_id;
         let mut wait = RULE_REPORT_WAIT;
         for attempt in 1..=RULE_REPORT_ATTEMPTS {
-            let sent = match policy::resolve_pcf_endpoint().await {
-                Some(pcf) => {
-                    policy::sm_policy_update_rule_reports(
-                        &pcf,
-                        &sm_policy_id,
-                        &failures,
-                        &allocated,
-                    )
-                    .await
-                }
-                None => Err(policy::PolicyError::Transport("no PCF found".into())),
-            };
+            let sent =
+                policy::sm_policy_update_rule_reports(&association, &failures, &allocated).await;
             let e = match sent {
                 Ok(answer) => {
                     log::info!(
@@ -15170,7 +15142,7 @@ async fn apply_pcc_sdf(
 /// notify (TS 29.500 §6.10) finds it gone and starts no second release. Returns
 /// whether this call started the release.
 fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool {
-    let Some(pol_id) = take_sm_policy_id(sm_context_ref) else {
+    let Some(association) = take_sm_policy(sm_context_ref) else {
         log::info!(
             "P-CSCF restoration for ref={sm_context_ref}: already released, or no SM policy \
              association; nothing more to do"
@@ -15183,7 +15155,7 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
         crate::context::log_ue(&binding.supi),
         binding.psi
     );
-    spawn_sm_policy_delete(pol_id);
+    spawn_sm_policy_delete(association);
     let reference = sm_context_ref.to_string();
     let (amf_uri, supi, psi) = (
         binding.sm_context_status_uri.clone(),
@@ -15338,55 +15310,38 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     // may now authorise more) and the PCF is free to answer with the same decision.
     // That judgement is the PCF's to make, which is the whole point of reporting.
     let mut answer = None;
-    if let Some(sm_policy_id) = binding.sm_policy_id.clone() {
-        let Some(pcf) = policy::resolve_pcf_endpoint().await else {
-            // A session with an sm_policy_id and no resolvable PCF: the PCF this
-            // session was authorised by is gone. Applying the subscription instead
-            // would have the SMF enforce something no PCF authorised, so the session
-            // keeps what it has.
-            log::warn!(
-                "[{}] SM data changed for PCF-authorised ref={sm_context_ref} \
-                 (smPolicyId={sm_policy_id}) but no PCF is resolvable: the session keeps \
-                 the QoS the PCF last authorised",
-                crate::context::log_ue(&binding.supi)
-            );
-            return SbiResponse::with_status(204);
-        };
+    if let Some(association) = binding.sm_policy() {
         log::info!(
             "[{}] SM data changed for PCF-authorised ref={sm_context_ref}: reporting \
-             SE_AMBR_CH to the PCF (smPolicyId={sm_policy_id}) with subsSessAmbr \
+             SE_AMBR_CH to the PCF (smPolicyId={}) with subsSessAmbr \
              UL/DL {:?}/{:?} bps — TS 29.512 §4.2.2.5 makes the PCF the authority and \
              the subscribed value one of ITS inputs (TS 29.512 §4.2.4.4)",
             crate::context::log_ue(&binding.supi),
+            association.sm_policy_id,
             subscribed.sess_ambr_ul_bps,
             subscribed.sess_ambr_dl_bps
         );
-        answer = match policy::sm_policy_update(
-            &pcf,
-            &sm_policy_id,
-            &["SE_AMBR_CH"],
-            None,
-            Some(&subscribed),
-        )
-        .await
-        {
-            Ok(json) => Some(json),
-            Err(e) => {
-                // 204, not 5xx: the notification WAS understood, and a retry would
-                // re-drive a leg whose failure the UDM cannot see. Nothing was
-                // applied, so there is nothing to roll back, and the value the
-                // session still enforces is one the PCF authorised -- the safe
-                // state. Falling back to the subscribed value here is exactly the
-                // "SMF enforces what the PCF never authorised" defect this arm
-                // exists to avoid.
-                log::error!(
-                    "[{}] SE_AMBR_CH report to the PCF failed for ref={sm_context_ref}: \
+        answer =
+            match policy::sm_policy_update(&association, &["SE_AMBR_CH"], None, Some(&subscribed))
+                .await
+            {
+                Ok(json) => Some(json),
+                Err(e) => {
+                    // 204, not 5xx: the notification WAS understood, and a retry would
+                    // re-drive a leg whose failure the UDM cannot see. Nothing was
+                    // applied, so there is nothing to roll back, and the value the
+                    // session still enforces is one the PCF authorised -- the safe
+                    // state. Falling back to the subscribed value here is exactly the
+                    // "SMF enforces what the PCF never authorised" defect this arm
+                    // exists to avoid.
+                    log::error!(
+                        "[{}] SE_AMBR_CH report to the PCF failed for ref={sm_context_ref}: \
                      {e} — the session keeps the QoS the PCF last authorised",
-                    crate::context::log_ue(&binding.supi)
-                );
-                return SbiResponse::with_status(204);
-            }
-        };
+                        crate::context::log_ue(&binding.supi)
+                    );
+                    return SbiResponse::with_status(204);
+                }
+            };
     } else {
         log::info!(
             "[{}] applying changed SM data to ref={sm_context_ref}: AMBR UL/DL {}/{} -> \
@@ -15491,10 +15446,10 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         ctx.persist();
     }
     drop(_applying);
-    if let Some(ref pol_id) = binding.sm_policy_id {
+    if let Some(association) = binding.sm_policy() {
         spawn_pcc_rule_report(
             sm_context_ref,
-            pol_id,
+            association,
             pcc_sdf.rule_reports,
             pcc_sdf.allocated,
         );
@@ -21308,6 +21263,7 @@ mod tests {
                     sm_context_ref.to_string(),
                     context::PolicyBinding {
                         sm_policy_id: None,
+                        sm_policy_uri: None,
                         supi: "imsi-001010000000001".to_string(),
                         gpsi: None,
                         psi,
@@ -21836,6 +21792,13 @@ mod tests {
             .to_string();
         let binding = lookup_policy_binding(&r).expect("the binding");
         assert_eq!(binding.sm_policy_id.as_deref(), Some("pol-1518"));
+        assert_eq!(
+            binding.sm_policy_uri,
+            Some(format!(
+                "http://127.0.0.1:{port}/npcf-smpolicycontrol/v1/sm-policies/pol-1518"
+            )),
+            "#2724: its resource, at the PCF that created it"
+        );
         assert_eq!(
             binding.sm_policy_pcf,
             policy::PcfIdentity {
@@ -26327,9 +26290,9 @@ mod tests {
         reconcile::clear_for_test();
         let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(503));
         let (peer, seen) = flaky_peer_1875(status.clone()).await;
-        let is_ours = |c: &reconcile::Cleanup| matches!(c, reconcile::Cleanup::SmPolicyDelete { sm_policy_id } if sm_policy_id == "pol-1875");
+        let is_ours = |c: &reconcile::Cleanup| matches!(c, reconcile::Cleanup::SmPolicyDelete(a) if a.sm_policy_id == "pol-1875");
 
-        let _ = spawn_sm_policy_delete("pol-1875".to_string()).await;
+        let _ = spawn_sm_policy_delete(SmPolicyAssociation::by_id("pol-1875")).await;
         let parked_at_release = parked_1875(is_ours);
         status.store(204, Ordering::SeqCst);
         reconcile::reconcile_once().await;
@@ -28327,7 +28290,7 @@ mod tests {
         std::env::set_var("PCF_URI", format!("http://127.0.0.1:{}", addr.port()));
         let failures = SM_POLICY_DELETE_FAILURES.load(Ordering::SeqCst);
 
-        delete_sm_policy("pol-874-429").await;
+        delete_sm_policy(SmPolicyAssociation::by_id("pol-874-429")).await;
         let hits = hits.lock().unwrap().clone();
         std::env::remove_var("PCF_URI");
         pcf.stop().await.ok();
@@ -28370,11 +28333,15 @@ mod tests {
             .await;
         std::env::set_var("PCF_URI", format!("http://127.0.0.1:{}", addr.port()));
 
-        drop(spawn_sm_policy_delete("pol-874-slow".to_string()));
+        drop(spawn_sm_policy_delete(SmPolicyAssociation::by_id(
+            "pol-874-slow",
+        )));
         let waited = drain_sm_policy_deletes(std::time::Duration::from_secs(5)).await;
         let landed = answered.load(Ordering::SeqCst);
         let failures = SM_POLICY_DELETE_FAILURES.load(Ordering::SeqCst);
-        drop(spawn_sm_policy_delete("pol-874-stuck".to_string()));
+        drop(spawn_sm_policy_delete(SmPolicyAssociation::by_id(
+            "pol-874-stuck",
+        )));
         let abandoned = drain_sm_policy_deletes(std::time::Duration::from_millis(200)).await;
         let counted = SM_POLICY_DELETE_FAILURES.load(Ordering::SeqCst) - failures;
         std::env::remove_var("PCF_URI");
