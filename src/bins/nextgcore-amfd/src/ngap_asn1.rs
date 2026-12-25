@@ -30,6 +30,8 @@ use crate::ngap_types::{
 
 use nextgcore_ngap_gen::generated as ngap_gen;
 
+pub(crate) mod location_reporting;
+
 use crate::context::AmfContext;
 
 /// Build an NG Setup Response PDU with proper ASN.1 APER encoding

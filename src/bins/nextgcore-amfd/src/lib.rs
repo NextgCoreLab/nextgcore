@@ -19,6 +19,7 @@ pub mod event;
 pub mod gmm_build;
 pub mod gmm_handler;
 pub mod gmm_sm;
+pub mod location_reporting; // TS 23.502 §4.10: the location reports needed from the gNBs
 pub mod mbs_broadcast; // #1796: Namf_MBSBroadcast contexts + NGAP Broadcast Session Setup/Release
 pub mod mbs_distribution; // #3412: shared delivery of multicast MBS sessions
 pub mod mbs_transfer; // #2838: Namf_MBSCommunication N2MessageTransfer to the multicast session procedures

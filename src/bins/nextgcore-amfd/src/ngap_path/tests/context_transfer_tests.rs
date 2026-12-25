@@ -392,10 +392,11 @@ async fn a_failed_move_leaves_the_sessions_alone() {
 /// UE `id` with PDU sessions 1 to 3 has moved to another AMF, which said `moved`. Returns
 /// what the peers were asked, and whether anything of the UE is left.
 async fn move_away(id: u64, moved: crate::context::MovedAway) -> (Vec<(String, Value)>, bool) {
-    let _serial = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_peers, port, calls) = peers(false).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
+    // After the SMF environment, as everywhere.
+    let _serial = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
     let _pcf = PcfEnv::set(port);
     let mut server = capturing_ngap_server().await;
     server.udm_override = Some(("127.0.0.1".to_string(), port));
@@ -495,10 +496,11 @@ async fn a_policy_association_the_new_amf_uses_stays() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ue_that_came_back_is_not_dropped_by_a_late_status_update() {
     use nextgcore_sbi::message::SbiRequest;
-    let _serial = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_peers, port, calls) = peers(false).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
+    // After the SMF environment, as everywhere.
+    let _serial = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
     let _pcf = PcfEnv::set(port);
     crate::context::amf_context_init(64, 1024, 4096);
     let _guamis = super::serve_only_local_guami();
