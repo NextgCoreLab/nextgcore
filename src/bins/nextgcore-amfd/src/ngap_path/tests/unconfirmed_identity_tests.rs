@@ -251,17 +251,36 @@ impl Rig {
 
     /// A new connection sends `nas` in an INITIAL UE MESSAGE on `assoc`; its UE id.
     pub(super) async fn connect(&mut self, assoc: u64, n: u32, nas: Vec<u8>) -> (u64, u32) {
+        let location = test_user_location(0x74, 0x0005_1200);
+        self.connect_from(assoc, n, nas, location, false).await
+    }
+
+    /// [`Self::connect`] from `location`, with the RedCap Indication IE when `redcap`.
+    pub(super) async fn connect_from(
+        &mut self,
+        assoc: u64,
+        n: u32,
+        nas: Vec<u8>,
+        location: crate::ngap_types::UserLocationInformation,
+        redcap: bool,
+    ) -> (u64, u32) {
         let (id, ran) = (27_500_000 + u64::from(n), 2_750_000 + n);
         self.sent();
         self.server.forced_amf_ue_ngap_id = Some(id);
-        let msg = crate::gnb_pdus::initial_ue_message(&crate::ngap_types::InitialUeMessage {
+        let msg = crate::ngap_types::InitialUeMessage {
             ran_ue_ngap_id: ran,
             nas_pdu: nas,
-            user_location_info: test_user_location(0x74, 0x0005_1200),
+            user_location_info: location,
             rrc_establishment_cause: crate::ngap_types::RrcEstablishmentCause::MoSignalling,
             ue_context_request: None,
             allowed_nssai: Vec::new(),
-        });
+        };
+        let more = if redcap {
+            vec![crate::gnb_pdus::REDCAP_INDICATION]
+        } else {
+            Vec::new()
+        };
+        let msg = crate::gnb_pdus::initial_ue_message_with(&msg, &more);
         self.server
             .handle_initial_ue_message(assoc, &msg)
             .await

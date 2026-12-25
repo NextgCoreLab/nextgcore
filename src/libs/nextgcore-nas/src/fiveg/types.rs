@@ -584,6 +584,9 @@ pub struct RegistrationResult {
     /// this codec, so the one registration outcome that changes what the UE may ask for
     /// next could not be signalled at all.
     pub emergency_registered: bool,
+    /// Request for registration for disaster roaming service accepted as registration not
+    /// for disaster roaming service (octet 3 bit 7).
+    pub disaster_roaming_as_normal: bool,
     /// Registration result value
     pub value: RegistrationResultValue,
 }
@@ -606,9 +609,14 @@ impl RegistrationResult {
         buf.put_u8(1); // Length
         let sms_bit = if self.sms_allowed { 0x08 } else { 0 };
         // Emergency registered is bit 6, i.e. 0x20 (TS 24.501 Table 9.11.3.6.1). NSSAA
-        // (bit 5) and disaster roaming (bit 7) are not modelled here and encode as 0.
+        // (bit 5) is not modelled here and encodes as 0.
         let emergency_bit = if self.emergency_registered { 0x20 } else { 0 };
-        buf.put_u8(emergency_bit | sms_bit | (self.value as u8 & 0x07));
+        let disaster_bit = if self.disaster_roaming_as_normal {
+            0x40
+        } else {
+            0
+        };
+        buf.put_u8(disaster_bit | emergency_bit | sms_bit | (self.value as u8 & 0x07));
     }
 
     /// Decode from bytes
@@ -635,6 +643,7 @@ impl RegistrationResult {
         Ok(Self {
             sms_allowed,
             emergency_registered,
+            disaster_roaming_as_normal: (byte & 0x40) != 0,
             value,
         })
     }

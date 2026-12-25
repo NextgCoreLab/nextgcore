@@ -33,6 +33,8 @@ mod sbi_path;
 mod sbi_response;
 mod sepp_sm;
 mod telescopic;
+#[cfg(test)]
+mod test_dir;
 mod timer;
 
 // Re-export specific items to avoid ambiguous glob re-exports
@@ -207,7 +209,8 @@ struct Args {
     /// or a directory of them, read again when it changes. A peer is refused when
     /// its certificate is revoked, and when the check cannot be made: a list that
     /// cannot be read or is past its nextUpdate, or none from the peer's CA.
-    /// Without this option nothing is checked for revocation.
+    /// The `production` SBI profile does not start without this option; under `dev`
+    /// nothing is checked for revocation then.
     #[arg(long)]
     n32_crl: Option<String>,
 
@@ -330,6 +333,7 @@ fn refuse_lab_flags_under_production(
 /// - the peer is verified against `--n32-ca-cert`, else the profile's CA,
 ///   and only that CA: with a CA configured the client never falls back to
 ///   the public web roots;
+/// - the peer is checked for revocation, so `--n32-crl` is set (#3340);
 /// - each of those files must exist, named when one does not.
 ///
 /// `Ok(Some)` is the TLS to dial with (whatever `--tls` says, which governs the
@@ -379,6 +383,26 @@ fn n32_peer_client_tls(
                      peer SEPPs could not be dialled with mutual TLS"
                 ))
             }
+        }
+    }
+    // TS 33.310 §5.2.2.2: a TLS peer that cannot make the revocation check aborts the
+    // handshake, so without lists there is no N32.
+    match &tls.revocation.path {
+        Some(p) if std::path::Path::new(p).exists() => {}
+        Some(p) => {
+            return Err(format!(
+                "the SBI profile is production and the N32 revocation lists (--n32-crl) {p} do \
+                 not exist"
+            ))
+        }
+        None => {
+            return Err(
+                "the SBI profile is production and no revocation lists for N32 are configured: \
+                 the certificate of a peer SEPP must be checked for revocation (TS 33.310 \
+                 §5.2.2.2). Set --n32-crl to a file or a directory with a list of the CA of \
+                 every peer"
+                    .to_string(),
+            )
         }
     }
     Ok(Some(tls))
@@ -1038,15 +1062,7 @@ mod lab_flag_tests_1848 {
     use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 
     fn files() -> (std::path::PathBuf, TlsPaths) {
-        let dir = std::env::temp_dir().join(format!(
-            "seppd-1848-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_dir::test_dir("seppd-1848");
         let file = |n: &str| {
             let p = dir.join(n);
             std::fs::write(&p, "pem").unwrap();
@@ -1062,19 +1078,64 @@ mod lab_flag_tests_1848 {
         (dir, paths)
     }
 
+    /// N32 settings with revocation lists, which production needs.
+    fn with_lists(dir: &std::path::Path) -> N32TlsConfig {
+        let list = dir.join("peers.crl");
+        std::fs::write(&list, "crl").unwrap();
+        N32TlsConfig {
+            revocation: lists_at(&list),
+            ..Default::default()
+        }
+    }
+
+    fn lists_at(path: &std::path::Path) -> nextgcore_sbi::revocation::Revocation {
+        nextgcore_sbi::revocation::Revocation {
+            path: Some(path.display().to_string()),
+            lenient: false,
+        }
+    }
+
+    /// #3340, TS 33.310 §5.2.2.2: production has no N32 without a revocation check,
+    /// with a configured peer and without one. A file and a directory will do.
+    #[test]
+    fn production_needs_the_revocation_lists_3340() {
+        let (dir, paths) = files();
+        let peer = vec!["sepp.peer.example=https://10.0.0.9:443".to_string()];
+        let tls = |peers: &[String], given: &N32TlsConfig, profile| {
+            n32_peer_client_tls(profile, peers, given, &paths)
+        };
+        let without = N32TlsConfig::default();
+        for peers in [&[][..], &peer[..]] {
+            let err = tls(peers, &without, SbiProfile::Production)
+                .expect_err("no N32 without a revocation check");
+            assert!(err.contains("--n32-crl"), "{err}");
+            assert!(tls(peers, &without, SbiProfile::Dev).unwrap().is_none());
+        }
+        let mut given = with_lists(&dir);
+        for path in [dir.join("peers.crl"), dir.clone()] {
+            given.revocation = lists_at(&path);
+            let used = tls(&peer, &given, SbiProfile::Production).unwrap().unwrap();
+            assert_eq!(used.revocation, given.revocation);
+        }
+        given.revocation = lists_at(&dir.join("absent.crl"));
+        let err = tls(&peer, &given, SbiProfile::Production).expect_err("no such file");
+        assert!(err.contains("absent.crl do not exist"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1870: with no `--peer-sepp` (a receiving SEPP), production still
     /// yields the SEPP's own client certificate and the profile CA, which the
     /// n32f-error report and the SBI-side forward are dialled with.
     #[test]
     fn production_peer_tls_applies_without_a_configured_peer_1870() {
         let (dir, paths) = files();
-        let tls = n32_peer_client_tls(SbiProfile::Production, &[], &Default::default(), &paths)
+        let tls = n32_peer_client_tls(SbiProfile::Production, &[], &with_lists(&dir), &paths)
             .expect("files exist")
             .expect("production always has peer TLS");
         assert_eq!(tls.client_cert, paths.client_cert);
         assert_eq!(tls.ca_cert.as_deref(), Some(paths.ca_cert.as_str()));
         assert!(
-            n32_peer_client_tls(SbiProfile::Dev, &[], &Default::default(), &paths)
+            n32_peer_client_tls(SbiProfile::Dev, &[], &with_lists(&dir), &paths)
                 .unwrap()
                 .is_none()
         );
@@ -1087,11 +1148,11 @@ mod lab_flag_tests_1848 {
     fn production_refuses_a_cleartext_peer_sepp_1848() {
         let (dir, paths) = files();
         let peers = vec!["sepp.peer.example=http://10.0.0.9:7777".to_string()];
-        let err = n32_peer_client_tls(SbiProfile::Production, &peers, &Default::default(), &paths)
+        let err = n32_peer_client_tls(SbiProfile::Production, &peers, &with_lists(&dir), &paths)
             .expect_err("no cleartext N32 under production");
         assert!(err.contains("is not https"), "{err}");
         assert!(
-            n32_peer_client_tls(SbiProfile::Dev, &peers, &Default::default(), &paths)
+            n32_peer_client_tls(SbiProfile::Dev, &peers, &with_lists(&dir), &paths)
                 .unwrap()
                 .is_none(),
             "dev dials as before"
@@ -1106,7 +1167,7 @@ mod lab_flag_tests_1848 {
     fn production_dials_peers_with_its_own_certificate_and_a_configured_ca_1848() {
         let (dir, paths) = files();
         let peers = vec!["sepp.peer.example=https://10.0.0.9:443".to_string()];
-        let tls = n32_peer_client_tls(SbiProfile::Production, &peers, &Default::default(), &paths)
+        let tls = n32_peer_client_tls(SbiProfile::Production, &peers, &with_lists(&dir), &paths)
             .unwrap()
             .expect("production dials with TLS whatever --tls says");
         assert_eq!(
@@ -1125,7 +1186,7 @@ mod lab_flag_tests_1848 {
         std::fs::write(&n32_ca, "pem").unwrap();
         let given = N32TlsConfig {
             ca_cert: Some(n32_ca.display().to_string()),
-            ..Default::default()
+            ..with_lists(&dir)
         };
         let tls = n32_peer_client_tls(SbiProfile::Production, &peers, &given, &paths)
             .unwrap()
@@ -1137,7 +1198,7 @@ mod lab_flag_tests_1848 {
             ca_cert: dir.join("absent-ca.crt").display().to_string(),
             ..paths.clone()
         };
-        let err = n32_peer_client_tls(SbiProfile::Production, &peers, &Default::default(), &absent)
+        let err = n32_peer_client_tls(SbiProfile::Production, &peers, &with_lists(&dir), &absent)
             .expect_err("a missing CA is refused");
         assert!(err.contains("absent-ca.crt"), "{err}");
         let no_client = TlsPaths {
@@ -1147,7 +1208,7 @@ mod lab_flag_tests_1848 {
         let err = n32_peer_client_tls(
             SbiProfile::Production,
             &peers,
-            &Default::default(),
+            &with_lists(&dir),
             &no_client,
         )
         .expect_err("no client certificate is refused");

@@ -197,17 +197,26 @@ fn cause_value(c: &t::Cause) -> Vec<u8> {
 /// extensible) userLocationInformationNR `01`; UserLocationInformationNR
 /// extension `0`, timeStamp `0`, iE-Extensions `0`; the NR-CGI; TAI extension
 /// `0`, iE-Extensions `0`, the PLMN and TAC `OCTET STRING (SIZE(3))`, aligned.
+/// With a NID, iE-Extensions `1`: `SIZE (1..65535)` of one entry, id-NID 263,
+/// criticality reject, and the open type of a `BIT STRING (SIZE(44))`, six octets.
 pub(crate) fn user_location(loc: &t::UserLocationInformation) -> Vec<u8> {
     let t::UserLocationInformation::Nr {
         nr_cgi_plmn,
         nr_cell_identity,
         tai_plmn,
         tai_tac,
+        nid,
     } = loc;
     let mut b = Bits::default();
-    b.field(1, 2).field(0, 3);
+    b.field(1, 2).field(0, 2).bit(nid.is_some());
     nr_cgi(&mut b, *nr_cgi_plmn, *nr_cell_identity);
     b.field(0, 2).octets(tai_plmn).octets(tai_tac);
+    if let Some(nid) = nid {
+        let digits = format!("{nid}0");
+        let nid = (0..6).map(|i| u8::from_str_radix(&digits[2 * i..2 * i + 2], 16));
+        let nid: Vec<u8> = nid.collect::<Result<_, _>>().expect("hexadecimal digits");
+        b.octets(&[0x00, 0x00, 0x01, 0x07, 0x00, 0x06]).octets(&nid);
+    }
     b.finish()
 }
 
@@ -220,6 +229,17 @@ pub(crate) fn user_location(loc: &t::UserLocationInformation) -> Vec<u8> {
 /// id 112 UEContextRequest (ignore) when requested: `ENUMERATED {requested,
 /// ...}`, one extension bit, `00`.
 pub(crate) fn initial_ue_message(m: &t::InitialUeMessage) -> Vec<u8> {
+    initial_ue_message_with(m, &[])
+}
+
+/// id 333 RedCapIndication (ignore): `ENUMERATED {redcap, ...}`, one extension bit.
+pub(crate) const REDCAP_INDICATION: (u16, u8, [u8; 1]) = (333, 1, [0x00]);
+
+/// [`initial_ue_message`] with `more` IEs: id, criticality and value.
+pub(crate) fn initial_ue_message_with(
+    m: &t::InitialUeMessage,
+    more: &[(u16, u8, [u8; 1])],
+) -> Vec<u8> {
     assert!(
         m.allowed_nssai.is_empty(),
         "Allowed NSSAI is not derived here"
@@ -253,6 +273,10 @@ pub(crate) fn initial_ue_message(m: &t::InitialUeMessage) -> Vec<u8> {
     if m.ue_context_request == Some(true) {
         ies.push((112, 1, vec![0x00]));
     }
+    ies.extend(
+        more.iter()
+            .map(|(id, crit, value)| (*id, *crit, value.to_vec())),
+    );
     pdu(0, 15, 1, &ies)
 }
 
@@ -1200,6 +1224,7 @@ mod tests {
             nr_cell_identity: 1,
             tai_plmn: [0x00, 0xF1, 0x10],
             tai_tac: [0x00, 0x00, 0x01],
+            nid: None,
         }
     }
 

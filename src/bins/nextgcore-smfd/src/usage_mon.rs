@@ -187,7 +187,7 @@ pub struct UsageMonitoring {
     pub unsure: bool,
     /// Measured, and not taken by the PCF yet.
     pub pending: UsageByLimit,
-    /// The part of `pending` in an update that got no answer.
+    /// The part of `pending` in an update that has no answer yet, or got none.
     pub unanswered: Option<Unanswered>,
 }
 
@@ -784,6 +784,17 @@ async fn report(smf_seid: u64) {
             "accuUsageReports": accumulated(&next.usage),
         });
         let limits: Vec<&String> = next.usage.keys().collect();
+        if !next.again {
+            // On disk before it is sent, for a stop of the SMF before the answer.
+            with_usage(smf_seid, |u| {
+                u.unanswered = Some(Unanswered {
+                    idempotency_key: next.idempotency_key.clone(),
+                    usage: next.usage.clone(),
+                });
+            });
+            // One that fails is logged; the report goes out all the same.
+            let _ = crate::state_writer::written().await;
+        }
         let mut info = RequestInfo {
             idempotency_key: &next.idempotency_key,
             sent: next.again,
@@ -813,13 +824,8 @@ async fn report(smf_seid: u64) {
                 );
             }
             Err(e) => {
-                if sent && !next.again {
-                    with_usage(smf_seid, |u| {
-                        u.unanswered = Some(Unanswered {
-                            idempotency_key: next.idempotency_key.clone(),
-                            usage: next.usage.clone(),
-                        });
-                    });
+                if !sent {
+                    with_usage(smf_seid, |u| u.unanswered = None);
                 }
                 set_posting(smf_seid, false);
                 log::warn!(

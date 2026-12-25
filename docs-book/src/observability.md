@@ -90,7 +90,7 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `nextgcore_amf_active_sessions` | gauge | | PDU sessions the AMF holds |
 | `amf_gnb_count` | gauge | | NG-RAN nodes whose NG Setup succeeded |
 | `amf_gnb_associations` | gauge | | SCTP associations from NG-RAN nodes |
-| `amf_registration_requests_total` | counter | `type` (`initial`, `mobility`, `periodic`, `emergency`, `snpn_onboarding`, `reserved`) | Registration Requests received |
+| `amf_registration_requests_total` | counter | `type` (`initial`, `mobility`, `periodic`, `emergency`, `snpn_onboarding`, `disaster_roaming_mobility`, `disaster_roaming_initial`, `reserved`) | Registration Requests received |
 | `amf_registration_success_total` | counter | | Registration Accepts sent |
 | `amf_registration_failure_total` | counter | | Registration Rejects sent |
 | `amf_registration_reject_cause_total` | counter | `cause` (5GMM cause value) | Registration Rejects by cause |

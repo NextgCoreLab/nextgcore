@@ -6,7 +6,8 @@
 #             home   straight to the N32 listener of the home SEPP
 #   cert      whose client certificate the connection has: nf (an NF of 001-01), visited
 #             (the visited SEPP), other (the SEPP of 002-02), wrong-ca (it names the
-#             visited SEPP, but is of the CA of 002-02)
+#             visited SEPP, but is of the CA of 002-02), revoked (an earlier one of the
+#             SEPP of 002-02, on the revocation list of its CA)
 #   status    the HTTP status; tls: the server ended the TLS handshake
 #   cause     the cause of the ProblemDetails
 #   via       the SEPPs in the Via header of the answer: both, home, visited
@@ -44,6 +45,7 @@ direct              forward      home   visited   201     -                     
 register            forward      sepps  nf        400     INVALID_CLIENT                   both  -         -        0       NFRegister: the requester has no verified client certificate identity
 other-cert          certificate  home   other     403     CONTEXT_NOT_FOUND                -     -         -        0       No established N32-c context
 wrong-ca            certificate  home   wrong-ca  tls     -                                -     -         -        0       ["sepp.5gc.mnc001.mcc001.3gppnetwork.org"]: against the CA of that name
+revoked             certificate  home   revoked   tls     -                                -     -         -        0       ["sepp.5gc.mnc002.mcc002.3gppnetwork.org"]: against the CA of that name: invalid peer certificate: Revoked
 token-plmn          token        home   visited   403     PLMNID_MISMATCH                  -     -         -        0       consumerPlmnId
 origin-plmn         origin       home   visited   403     ORIGINATING_NETWORK_ID_MISMATCH  -     -         -        0       3gpp-Sbi-Originating-Network-Id
 handshake-name      handshake    home   other     403     -                                -     -         -        0       the peer certificate does not name SEPP

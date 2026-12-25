@@ -21,6 +21,17 @@ ca() { # NAME
     '[v3]' 'basicConstraints=critical,CA:TRUE,pathlen:0' 'keyUsage=critical,keyCertSign,cRLSign' \
     'subjectKeyIdentifier=hash' >ca/req.cnf
   openssl req -new -x509 -sha256 -days 2 -key "ca/$1.key" -out "ca/$1.crt" -config ca/req.cnf
+  : >"ca/$1.index"
+  echo 01 >"ca/$1.number"
+  printf '%s\n' '[ca]' 'default_ca=ca' "database=ca/$1.index" "crlnumber=ca/$1.number" 'default_md=sha256' \
+    'default_crl_days=2' 'crl_extensions=ext' '[ext]' 'authorityKeyIdentifier=keyid' >"ca/$1.cnf"
+}
+revoke() { # CA FILE
+  openssl ca -config "ca/$1.cnf" -cert "ca/$1.crt" -keyfile "ca/$1.key" -revoke "$2.crt" 2>/dev/null
+}
+# The revocation list of a CA, on stdout.
+crl() { # CA
+  openssl ca -config "ca/$1.cnf" -cert "ca/$1.crt" -keyfile "ca/$1.key" -gencrl 2>/dev/null
 }
 
 # cert FILE CA DNS-NAME UUID [NF-TYPE]: FILE.key and FILE.crt, for a TLS client and server.
@@ -64,6 +75,13 @@ cp sepp-visited/sepp.key n32-peer/visited.key
 cert n32-peer/other other "sepp.${other}" "${id}04"
 cert n32-peer/wrong-ca other "sepp.${visited}" "${id}05"
 cert n32-peer/nf visited "amf.${visited}" "${id}06"
+# An earlier certificate of the SEPP of 002-02, which its CA has revoked.
+cert n32-peer/revoked other "sepp.${other}" "${id}08"
+revoke other n32-peer/revoked
+# For --n32-crl: the lists of the CAs of the peers of each SEPP, in one file.
+crl visited >sepp-home/peer-crls.pem
+crl other >>sepp-home/peer-crls.pem
+crl home >sepp-visited/peer-crls.pem
 cp ca/home.crt n32-peer/home-ca.crt
 cp ca/visited.crt n32-peer/visited-ca.crt
 

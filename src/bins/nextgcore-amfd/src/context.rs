@@ -5429,8 +5429,13 @@ pub struct AmfUe {
     /// #1222: the UDM's AM data marks the subscriber for MPS (`mpsPriority`) or MCX
     /// (`mcsPriority`) (TS 29.503 §6.1.6.2.4).
     pub priority_subscription: bool,
-    /// SNPN NID if UE is registering via SNPN
+    /// The NID of the SNPN that serves the UE, from the gNB and written with `nr_tai`, whose
+    /// PLMN belongs to it. `None` in a PLMN.
     pub snpn_nid: Option<String>,
+    /// The latest registration request was for disaster roaming (TS 23.501 §5.40). This AMF has
+    /// no information about disaster conditions, so it serves such a UE like any other or not
+    /// at all, and says so in the Registration Accept (TS 24.501 §5.5.1.2.4).
+    pub disaster_roaming: bool,
     /// CAG (Closed Access Group) ID for SNPN
     pub cag_id: Option<u32>,
     /// Slice admission control result (from NSACF)
@@ -5585,6 +5590,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("emergency_access_cause", &self.emergency_access_cause);
         d.field("priority_subscription", &self.priority_subscription);
         d.field("snpn_nid", &self.snpn_nid);
+        d.field("disaster_roaming", &self.disaster_roaming);
         d.field("cag_id", &self.cag_id);
         d.field("slice_admission_granted", &self.slice_admission_granted);
         d.field("ursp_rules", &self.ursp_rules);
@@ -5608,64 +5614,6 @@ pub struct UrspPolicyRule {
     pub preferred_sst: Option<u8>,
     /// Preferred DNN
     pub preferred_dnn: Option<String>,
-}
-
-// ============================================================================
-// Rel-17 SNPN Authentication (TS 23.501, TS 33.501)
-// ============================================================================
-
-/// SNPN Authentication Context
-#[derive(Debug, Clone, Default)]
-pub struct SnpnAuthContext {
-    /// NID (Network Identifier) - identifies the SNPN
-    pub nid: String,
-    /// Subscription credentials for SNPN authentication
-    pub subscription_credentials: Option<SnpnSubscriptionCredentials>,
-    /// Onboarding state
-    pub onboarding_state: SnpnOnboardingState,
-    /// Timestamp of last authentication
-    pub last_auth_time: u64,
-}
-
-/// SNPN subscription credentials
-#[derive(Clone, Default)]
-pub struct SnpnSubscriptionCredentials {
-    /// K (128-bit authentication key)
-    pub k: [u8; 16],
-    /// OPc (128-bit operator variant key)
-    pub opc: [u8; 16],
-    /// AMF value (2 bytes)
-    pub amf: [u8; 2],
-    /// SQN (6 bytes)
-    pub sqn: [u8; 6],
-}
-
-/// Manual `Debug` (no-auth-material-in-logs): the authentication material in
-/// this type (k, opc, sqn) prints as `<redacted>`, so a future
-/// `{:?}` in a log line cannot leak it.
-impl std::fmt::Debug for SnpnSubscriptionCredentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut d = f.debug_struct("SnpnSubscriptionCredentials");
-        d.field("k", &"<redacted>");
-        d.field("opc", &"<redacted>");
-        d.field("amf", &self.amf);
-        d.field("sqn", &"<redacted>");
-        d.finish()
-    }
-}
-
-/// SNPN onboarding state
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SnpnOnboardingState {
-    /// Not onboarded
-    #[default]
-    NotOnboarded,
-    /// Onboarding in progress
-    OnboardingInProgress,
-    /// Onboarded (credentials provisioned)
-    Onboarded,
-    /// Onboarding failed
-    OnboardingFailed,
 }
 
 impl AmfUe {
@@ -5724,40 +5672,6 @@ impl AmfUe {
         self.autn.zeroize();
         self.xres_star.zeroize();
         self.hxres_star.zeroize();
-    }
-
-    /// Start SNPN-specific authentication
-    /// Returns true if SNPN authentication should proceed
-    pub fn start_snpn_auth(&mut self, nid: &str) -> bool {
-        if self.snpn_nid.is_none() {
-            self.snpn_nid = Some(nid.to_string());
-            log::info!("[SNPN Auth] Starting SNPN authentication for UE with NID={nid}");
-            return true;
-        }
-        false
-    }
-
-    /// Handle SNPN onboarding process
-    /// This provisions initial credentials for a new SNPN UE
-    pub fn handle_snpn_onboarding(
-        &mut self,
-        nid: &str,
-        _credentials: SnpnSubscriptionCredentials,
-    ) -> bool {
-        self.snpn_nid = Some(nid.to_string());
-        log::info!("[SNPN Onboarding] Provisioning credentials for UE in SNPN NID={nid}");
-        // In production, this would contact DCS (Default Credential Server)
-        // and provision initial K/OPc for the UE
-        true
-    }
-
-    /// Validate NID (Network Identifier) against allowed SNPN list
-    pub fn validate_nid(&self, nid: &str, allowed_nids: &[String]) -> bool {
-        if allowed_nids.is_empty() {
-            // If no NID restriction, accept all
-            return true;
-        }
-        allowed_nids.iter().any(|allowed| allowed == nid)
     }
 }
 
@@ -6174,6 +6088,7 @@ impl AmfUe {
             emergency_access_cause: false,
             priority_subscription: false,
             snpn_nid: None,
+            disaster_roaming: false,
             cag_id: None,
             // Default deny: slice admission is granted only by an explicit
             // Nnsacf_NSAC admittedFlag=true response (TS 29.536), never assumed.

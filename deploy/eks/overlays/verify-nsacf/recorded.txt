@@ -41,3 +41,17 @@ per-access before service_area=201 cause=none
 per-access now at_once_3gpp=2 at_once_non_3gpp=none
 per-access now then_3gpp=2 then_non_3gpp=2 type=NON_3GPP_ACCESS
 per-access now service_area=403 cause=UNSPECIFIED
+smf-change before old=ok new=ok old_leaves=ok other=ok
+smf-change before new_leaves=ok then=ok ends=ok
+smf-change before old=ok new=ok new_leaves=ok then=ok
+smf-change now old=ok new=ok old_leaves=ok other=ALL_SLICE_FAILED
+smf-change now new_leaves=ok then=ok ends=ok
+smf-change now old=ok new=ok new_leaves=ok then=ok
+roaming before ues=1000/18446744073709551615 pdus=1000/18446744073709551615 both=1000/18446744073709551615
+roaming before few=1000/18446744073709551615 no_plmn=1000/18446744073709551615
+roaming before limit_of_an_sd=204 roaming=50/18446744073709551615
+roaming before restarted=50/18446744073709551615
+roaming now ues=100/none pdus=none/200 both=100/200
+roaming now few=5/none no_plmn=QUOTA_NOT_FOUND
+roaming now limit_of_an_sd=204 roaming=100/200
+roaming now restarted=100/200

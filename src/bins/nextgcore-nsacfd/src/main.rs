@@ -38,6 +38,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 mod context;
+mod registrations;
 #[cfg(feature = "sla-observe")]
 mod sla_observe; // issue #27: observe-only slice-SLA loop (off by default)
 
@@ -87,9 +88,61 @@ struct SliceQuotaYaml {
     /// §5.15.11.0), as TS 29.571 names them. Absent: both. Strings and not an enum,
     /// so that a wrong one is an error of its own: see [`Self::access_limits`].
     access_types: Option<Vec<String>>,
+    /// The quotas of the visited PLMNs (#3002).
+    #[serde(default)]
+    roaming_quotas: Vec<RoamingQuotaYaml>,
+}
+
+/// One of `nsacf.slice_quotas[].roaming_quotas[]`: what `roaming-quotas/query` answers for a
+/// visited PLMN (TS 29.536 §5.2.2.6.2).
+#[derive(Debug, Deserialize)]
+struct RoamingQuotaYaml {
+    /// Text or a number: YAML reads `01` as text, and 70 as a number.
+    mcc: serde_yaml::Value,
+    mnc: serde_yaml::Value,
+    max_ues: Option<u64>,
+    max_pdu_sessions: Option<u64>,
 }
 
 impl SliceQuotaYaml {
+    /// The quotas of the visited PLMNs, or why the setting is wrong.
+    fn roaming(&self) -> Result<Vec<RoamingQuota>> {
+        let digits = |name: &str, value: &serde_yaml::Value, lengths: &[usize]| {
+            let text = match value {
+                serde_yaml::Value::String(text) => text.clone(),
+                serde_yaml::Value::Number(number) => number.to_string(),
+                _ => String::new(),
+            };
+            if !lengths.contains(&text.len()) || !text.chars().all(|c| c.is_ascii_digit()) {
+                anyhow::bail!(
+                    "nsacf.slice_quotas: the {name} {text:?} of a roaming quota does not have \
+                     {lengths:?} digits"
+                );
+            }
+            Ok(text)
+        };
+        let mut all: Vec<RoamingQuota> = Vec::new();
+        for quota in &self.roaming_quotas {
+            let plmn = PlmnId {
+                mcc: digits("mcc", &quota.mcc, &[3])?,
+                mnc: digits("mnc", &quota.mnc, &[2, 3])?,
+            };
+            let PlmnId { mcc, mnc } = &plmn;
+            if quota.max_ues.is_none() && quota.max_pdu_sessions.is_none() {
+                anyhow::bail!("nsacf.slice_quotas: the roaming quota of {mcc}-{mnc} has no limit");
+            }
+            if all.iter().any(|other| other.plmn == plmn) {
+                anyhow::bail!("nsacf.slice_quotas: two roaming quotas of {mcc}-{mnc}");
+            }
+            all.push(RoamingQuota {
+                plmn,
+                max_ues: quota.max_ues,
+                max_pdu_sessions: quota.max_pdu_sessions,
+            });
+        }
+        Ok(all)
+    }
+
     /// The limits per access type, or why the setting is wrong.
     fn access_limits(&self) -> Result<AccessLimits> {
         let access_types = match self.access_types.as_deref() {
@@ -398,7 +451,9 @@ async fn main() -> Result<()> {
                     let max_ues = q.max_ues.unwrap_or(u64::MAX);
                     let max_pdu = q.max_pdu_sessions.unwrap_or(u64::MAX);
                     let limits = q.access_limits()?;
+                    let roaming = q.roaming()?;
                     let added = with_nsacf_context(|c| {
+                        c.configure_roaming(&s_nssai, roaming);
                         c.quota_add_with_limits(s_nssai.clone(), max_ues, max_pdu, limits)
                             .is_some()
                     })
@@ -578,6 +633,10 @@ async fn main() -> Result<()> {
     sla_observe::spawn_if_enabled(sla_raw);
 
     tokio::spawn(run_periodic_reports());
+    if let Some(changed) = with_nsacf_context(|c| c.state_writer()).flatten() {
+        let save = || with_nsacf_context(|c| c.save_state()).unwrap_or_default();
+        tokio::spawn(run_state_writer(changed, save));
+    }
 
     log::info!("NextGCore NSACF ready (instance: {nf_instance_id})");
 
@@ -1190,6 +1249,32 @@ fn parse_request_body<T: for<'de> Deserialize<'de>>(
     })
 }
 
+/// The owner to record for the EAC callback of `nf_id`, or the 403 when `request` is not of
+/// that NF (#3005). TS 29.536 §5.2.2.2.2: the `nfId` is "the NF Instance ID, identifying the
+/// requester NF", so it has to be the instance the client certificate or token names.
+fn eac_owner(request: &SbiRequest, nf_id: &str) -> Result<Option<String>, Box<SbiResponse>> {
+    const OPERATION: &str = "EAC notification subscription";
+    let caller = owner_binding::owner_for_new_resource(request, OPERATION)?;
+    if let Some(caller) = &caller {
+        if !owner_binding::same_nf_instance_id(caller, nf_id) {
+            log::debug!("{OPERATION} refused: nfId {nf_id} is not the requester ({caller})");
+            return Err(Box::new(problem_details(
+                403,
+                "Forbidden",
+                "eacNotificationUri: the nfId is not the NF instance of the requester",
+                None,
+            )));
+        }
+    }
+    let held = with_nsacf_context(|c| c.eac_subscription_owner(nf_id)).flatten();
+    if let Some(refused) =
+        held.and_then(|owner| owner_binding::refuse_non_owner(owner.as_deref(), request, OPERATION))
+    {
+        return Err(Box::new(refused));
+    }
+    Ok(caller)
+}
+
 /// POST /nnsacf-nsac/v1/slices/ues  (NumOfUEsUpdate, TS 29.536 §6.1.3.2)
 async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
     let req: UeACRequestData = match parse_request_body(request) {
@@ -1219,6 +1304,13 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
     }
 
     log::debug!("UE AC request from nfId={}", req.nf_id);
+    let eac_owner = match &req.eac_notification_uri {
+        Some(_) => match eac_owner(request, &req.nf_id) {
+            Ok(owner) => owner,
+            Err(refused) => return *refused,
+        },
+        None => None,
+    };
     // EAC implicit subscription (TS 29.536 §5.2.2.3.2): a value registers the
     // callback keyed by AMF nfId; an explicit null unsubscribes; absent = no change.
     match &req.eac_notification_uri {
@@ -1235,8 +1327,15 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
             // every NumOfUEsUpdate must not be re-notified each time.
             let first =
                 !with_nsacf_context(|c| c.eac_subscription_exists(&req.nf_id)).unwrap_or(false);
-            with_nsacf_context(|c| c.eac_subscription_set(&req.nf_id, uri));
-            if first {
+            let held = with_nsacf_context(|c| c.eac_subscription_set(&req.nf_id, uri, eac_owner));
+            if held != Some(true) {
+                // The UEs of the request are counted all the same.
+                log::warn!(
+                    "EAC callback of nfId={} not kept: {} are held",
+                    req.nf_id,
+                    context::MAX_EAC_SUBSCRIPTIONS
+                );
+            } else if first {
                 let modes = with_nsacf_context(|c| c.eac_mode_list()).unwrap_or_default();
                 // An NSACF with no configured slice quotas has no modes to report;
                 // sending an empty eacModeList would assert "no slices" rather than
@@ -1249,11 +1348,7 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                         modes.len()
                     );
                     let body = serde_json::json!({ "eacModeList": modes });
-                    tokio::spawn(deliver_notification(
-                        nextgcore_sbi::callback::Callback::NNSACF_EAC,
-                        uri.clone(),
-                        body,
-                    ));
+                    tokio::spawn(notify_eac(req.nf_id.clone(), uri.clone(), body));
                 }
             }
         }
@@ -1366,11 +1461,9 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                              (TS 29.536 §5.2.2.2.2)",
                             info.supi,
                             access_set_str(accesses),
-                            with_nsacf_context(|c| c
-                                .quota_find_by_snssai(s_nssai)
-                                .map(|q| access_set_str(q.ue_access_set(&info.supi))))
-                            .flatten()
-                            .unwrap_or_else(|| "<unknown>".to_string())
+                            with_nsacf_context(|c| c.ue_accesses(s_nssai, &info.supi))
+                                .map(access_set_str)
+                                .unwrap_or_default()
                         );
                         spawn_event_reports(s_nssai);
                     }
@@ -1424,6 +1517,7 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
         req.nsac_service_area,
         req.supported_features
     );
+    let nf_id = req.nf_id.as_deref().unwrap_or_default();
     let mut failures: Vec<AcFailure> = Vec::new();
     let mut total_ops = 0usize;
     for info in &req.pdu_ac_request_info {
@@ -1445,7 +1539,7 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
             match op.update_flag.as_str() {
                 "INCREASE" => {
                     let result = with_nsacf_context(|c| {
-                        c.admit_pdu_session(s_nssai, &session_key, accesses)
+                        c.admit_pdu_session(s_nssai, nf_id, &session_key, accesses)
                     })
                     .unwrap_or(AdmissionResult::RejectedSliceNotAvailable);
                     match result {
@@ -1460,7 +1554,7 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                 }
                 "UPDATE" => {
                     match with_nsacf_context(|c| {
-                        c.update_pdu_access(s_nssai, &session_key, accesses)
+                        c.update_pdu_access(s_nssai, nf_id, &session_key, accesses)
                     })
                     .unwrap_or(UpdateOutcome::NotFound)
                     {
@@ -1481,7 +1575,7 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
                 }
                 // DECREASE (nsacf-10).
                 _ => match with_nsacf_context(|c| {
-                    c.release_pdu_session(s_nssai, &session_key, release_set(first, second))
+                    c.release_pdu_session(s_nssai, nf_id, &session_key, release_set(first, second))
                 })
                 .unwrap_or(ReleaseOutcome::SliceNotFound)
                 {
@@ -1920,7 +2014,8 @@ async fn handle_local_configs_update(request: &SbiRequest) -> SbiResponse {
 ///
 /// Request: `QuotaUpdateRequestData` — `snssai`, `plmnId` and `quotaType` all
 /// **required**. Response: `200` + `QuotaUpdateResponseData`
-/// `{snssai, maxUesNumber, maxPdusNumber}` (TS 29.536 §5.2.2.6.2 / §5.3.2.4.1).
+/// `{snssai, maxUesNumber, maxPdusNumber}` (TS 29.536 §5.2.2.6.2), the numbers that
+/// `quotaType` asks for and that are configured for the PLMN; without any, 404.
 ///
 /// #95 replaced a bespoke wire: the body was optional, the three mandatory IEs
 /// were ignored, a non-spec `snssais` **array** acted as a filter, and the
@@ -1957,16 +2052,7 @@ async fn handle_roaming_quotas_query(request: &SbiRequest) -> SbiResponse {
             )
         }
     };
-    // `quotaType` presence is mandated and enforced; its VALUE is not constrained.
-    // TS 29.536's `QuotaType` enumeration is not in the vendored OpenAPI set (see
-    // the module header), and inventing an allowed-value list would risk rejecting
-    // a conformant peer -- which is gap 1 of this very issue committed in a new
-    // place. So: reject absent or empty, accept and log any spelling.
-    let Some(quota_type) = data
-        .get("quotaType")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(quota_type) = data.get("quotaType").and_then(|v| v.as_str()) else {
         return problem_details(
             400,
             "Bad Request",
@@ -1974,33 +2060,54 @@ async fn handle_roaming_quotas_query(request: &SbiRequest) -> SbiResponse {
             Some("MANDATORY_IE_MISSING"),
         );
     };
-
-    let Some(quota) = with_nsacf_context(|c| c.quota_find_by_snssai(&s_nssai)).flatten() else {
-        return problem_details(
-            404,
-            "Not Found",
-            "No NSAC quota is configured for the requested S-NSSAI",
-            Some("QUOTA_NOT_FOUND"),
-        );
+    // TS 29.536 Table 6.1.6.3.6-1.
+    let (ues, pdus) = match quota_type {
+        "MAX_UE_NUM" => (true, false),
+        "MAX_PDU_NUM" => (false, true),
+        "BOTH" => (true, true),
+        _ => {
+            return problem_details(
+                400,
+                "Bad Request",
+                "quotaType is not MAX_UE_NUM, MAX_PDU_NUM or BOTH",
+                Some("MANDATORY_IE_INCORRECT"),
+            )
+        }
     };
 
+    let not_found =
+        |detail: &str| problem_details(404, "Not Found", detail, Some("QUOTA_NOT_FOUND"));
+    let Some((s_nssai, roaming)) =
+        with_nsacf_context(|c| c.roaming_quota(&s_nssai, &plmn_id)).flatten()
+    else {
+        return not_found("No NSAC quota is configured for the requested S-NSSAI");
+    };
+    // #3002: never the limit of the whole slice, which every partner would then use.
+    let max_ues = roaming.as_ref().and_then(|r| r.max_ues).filter(|_| ues);
+    let max_pdus = roaming
+        .as_ref()
+        .and_then(|r| r.max_pdu_sessions)
+        .filter(|_| pdus);
     log::info!(
-        "RoamingQuotas: S-NSSAI[SST:{} SD:{:?}] plmn={}-{} quotaType={} -> maxUes={} maxPdus={}",
+        "RoamingQuotas: S-NSSAI[SST:{} SD:{:?}] plmn={}-{} quotaType={quota_type} -> \
+         maxUes={max_ues:?} maxPdus={max_pdus:?}",
         s_nssai.sst,
         s_nssai.sd,
         plmn_id.mcc,
         plmn_id.mnc,
-        quota_type,
-        quota.max_ues,
-        quota.max_pdu_sessions
     );
-
+    if max_ues.is_none() && max_pdus.is_none() {
+        return not_found("No roaming quota of this type is configured for the requested PLMN");
+    }
+    let mut answer = serde_json::json!({ "snssai": s_nssai.to_json() });
+    if let Some(max) = max_ues {
+        answer["maxUesNumber"] = max.into();
+    }
+    if let Some(max) = max_pdus {
+        answer["maxPdusNumber"] = max.into();
+    }
     SbiResponse::with_status(200)
-        .with_json_body(&serde_json::json!({
-            "snssai": quota.s_nssai.to_json(),
-            "maxUesNumber": quota.max_ues,
-            "maxPdusNumber": quota.max_pdu_sessions,
-        }))
+        .with_json_body(&answer)
         .unwrap_or_else(|_| SbiResponse::with_status(200))
 }
 
@@ -2568,18 +2675,19 @@ fn split_uri(uri: &str) -> Option<(String, u16, String)> {
     }
 }
 
-/// POST one notification body to a subscriber with bounded timeouts.
+/// POST one notification body to a subscriber with bounded timeouts. Whether it was
+/// taken.
 async fn deliver_notification(
     callback: nextgcore_sbi::callback::Callback,
     notification_uri: String,
     body: serde_json::Value,
-) {
+) -> bool {
     let Some((host, port, path)) = split_uri(&notification_uri) else {
         log::warn!(
             "Invalid notificationUri '{notification_uri}'",
             notification_uri = nextgcore_sbi::log_redact::redact_last_segment(&notification_uri)
         );
-        return;
+        return false;
     };
     let client = SbiClient::new(
         nextgcore_sbi::security::sbi_peer_client_config(&host, port)
@@ -2589,13 +2697,14 @@ async fn deliver_notification(
     // Slice-event-exposure notifications are consumed by AMFs; attach an
     // NRF-issued token when OAuth2 enforcement is on (no-op otherwise).
     let client = attach_oauth2(client, NfType::Amf);
-    match client.notify_json(callback, &path, &body).await {
+    let taken = match client.notify_json(callback, &path, &body).await {
         Ok(resp) if resp.status == 204 || resp.is_success() => {
             log::debug!(
                 "Notification delivered to {notification_uri}",
                 notification_uri =
                     nextgcore_sbi::log_redact::redact_last_segment(&notification_uri)
             );
+            true
         }
         Ok(resp) => {
             log::warn!(
@@ -2604,6 +2713,7 @@ async fn deliver_notification(
                 notification_uri =
                     nextgcore_sbi::log_redact::redact_last_segment(&notification_uri)
             );
+            false
         }
         Err(e) => {
             log::warn!(
@@ -2611,9 +2721,23 @@ async fn deliver_notification(
                 notification_uri =
                     nextgcore_sbi::log_redact::redact_last_segment(&notification_uri)
             );
+            false
         }
-    }
+    };
     client.close().await;
+    taken
+}
+
+/// [`deliver_notification`] to the EAC callback `uri` of the AMF `nf_id`.
+async fn notify_eac(nf_id: String, uri: String, body: serde_json::Value) {
+    let taken = deliver_notification(
+        nextgcore_sbi::callback::Callback::NNSACF_EAC,
+        uri.clone(),
+        body,
+    )
+    .await;
+    let now = nextgcore_sbi::datetime::now_epoch_secs();
+    with_nsacf_context(|c| c.eac_notified(&nf_id, &uri, taken, now));
 }
 
 /// Fire EAC (early admission control) mode notifications to subscribers
@@ -2627,8 +2751,8 @@ fn spawn_eac_notifications(eac: EacTransition) {
     // EAC is an IMPLICIT subscription (TS 29.536 §5.2.2.3.2): the AMF supplies
     // eacNotificationUri in NumOfUEsUpdate; deliver to every registered EAC
     // callback URI, keyed by AMF nfId at subscription time.
-    let uris = with_nsacf_context(|c| c.eac_notification_uris()).unwrap_or_default();
-    if uris.is_empty() {
+    let callbacks = with_nsacf_context(|c| c.eac_callbacks()).unwrap_or_default();
+    if callbacks.is_empty() {
         return;
     }
     let mode = if eac.activated { "ACTIVE" } else { "DEACTIVE" };
@@ -2637,7 +2761,7 @@ fn spawn_eac_notifications(eac: EacTransition) {
         mode,
         eac.s_nssai.sst,
         eac.s_nssai.sd,
-        uris.len()
+        callbacks.len()
     );
     let mut eac_mode_list = serde_json::Map::new();
     eac_mode_list.insert(
@@ -2646,12 +2770,8 @@ fn spawn_eac_notifications(eac: EacTransition) {
     );
     // Bare EacNotification (TS 29.536 §6.1.6.2.4): { eacModeList: map(EACMode) }.
     let body = serde_json::json!({ "eacModeList": eac_mode_list });
-    for uri in uris {
-        tokio::spawn(deliver_notification(
-            nextgcore_sbi::callback::Callback::NNSACF_EAC,
-            uri,
-            body.clone(),
-        ));
+    for (nf_id, uri) in callbacks {
+        tokio::spawn(notify_eac(nf_id, uri, body.clone()));
     }
 }
 
@@ -2661,6 +2781,28 @@ fn spawn_event_reports(s_nssai: &SNssai) {
     let now = nextgcore_sbi::datetime::now_epoch_secs();
     let due = with_nsacf_context(|c| c.reports_after_change(s_nssai, now)).unwrap_or_default();
     due.into_iter().for_each(spawn_reports);
+}
+
+/// The shortest time from one write of the state file to the next.
+const STATE_WRITE_PAUSE: Duration = Duration::from_secs(1);
+
+/// Write the state file after a change, for all changes since the last write together (#3006).
+/// The pause is ten times what the write took, if that is longer. Never ends.
+async fn run_state_writer(
+    changed: Arc<tokio::sync::Notify>,
+    save: impl Fn() + Clone + Send + 'static,
+) {
+    loop {
+        changed.notified().await;
+        let save = save.clone();
+        let write = tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            save();
+            started.elapsed()
+        });
+        let took = write.await.unwrap_or_default();
+        tokio::time::sleep(STATE_WRITE_PAUSE.max(took * 10)).await;
+    }
 }
 
 /// Send the periodic reports as they are due, and remove expired subscriptions
@@ -2906,6 +3048,7 @@ fn parse_host_port(uri: &str) -> Option<(String, u16)> {
 
 #[cfg(test)]
 mod tests {
+    mod requester;
     /// #1865: the verified subscriber the handler-level tests act as, so they
     /// pass under both SBI profiles (production refuses an anonymous
     /// subscribe and freezes an ownerless subscription).
@@ -3226,27 +3369,17 @@ nsacf:
         };
         let update = "/nnsacf-nsac/v1/slices/local-configs/update";
         let full = "nnsacf-nsac nnsacf-nsac:local-configs-update";
-        let ceiling = |scope: &'static str| {
-            let send = &send;
-            async move {
-                let resp = send(
-                    scope,
-                    "/nnsacf-nsac/v1/slices/roaming-quotas/query",
-                    quota_update_request(92),
-                )
-                .await;
-                assert_eq!(resp.status, 200, "{:?}", resp.http.content);
-                let v: serde_json::Value =
-                    serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-                v["maxUesNumber"].clone()
-            }
+        let ceiling = || {
+            let slice = SNssai::new(92, None);
+            let quota = with_nsacf_context(|c| c.quota_find_by_snssai(&slice)).flatten();
+            quota.unwrap().max_ues
         };
 
         assert_eq!(
             send(full, update, ac_update_data(92, 7, 9)).await.status,
             204
         );
-        assert_eq!(ceiling(full).await, 7);
+        assert_eq!(ceiling(), 7);
 
         let resp = send("nnsacf-nsac", update, ac_update_data(92, 1000, 1000)).await;
         assert_eq!(resp.status, 403, "{:?}", resp.http.content);
@@ -3256,7 +3389,7 @@ nsacf:
             problem.to_string().contains("local-configs-update"),
             "the refusal names the missing scope: {problem}"
         );
-        assert_eq!(ceiling(full).await, 7, "the refused update changed nothing");
+        assert_eq!(ceiling(), 7, "the refused update changed nothing");
 
         // #1934 review M1: no other spelling of the route reaches it with the
         // service scope alone. nsacfd's router drops empty segments where the scope
@@ -3284,7 +3417,7 @@ nsacf:
         )
         .await;
         assert_eq!(resp.status, 404, "{:?}", resp.http.content);
-        assert_eq!(ceiling(full).await, 7, "no spelling changed the ceiling");
+        assert_eq!(ceiling(), 7, "no spelling changed the ceiling");
 
         // The service scope alone still serves an AMF's NSAC operation.
         let resp = send(
@@ -3626,7 +3759,7 @@ nsacf:
         json!({
             "snssai": {"sst": sst},
             "plmnId": {"mcc": "262", "mnc": "01"},
-            "quotaType": "NUM_OF_UES",
+            "quotaType": "BOTH",
         })
     }
 
@@ -4807,19 +4940,11 @@ nsacf:
             resp.http.content
         );
 
-        // The update really applied: read it back through the spec query.
-        let resp = client
-            .post_json(
-                "/nnsacf-nsac/v1/slices/roaming-quotas/query",
-                &quota_update_request(65),
-            )
-            .await
-            .expect("response");
-        assert_eq!(resp.status, 200);
-        let v: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(v["maxUesNumber"], 7);
-        assert_eq!(v["maxPdusNumber"], 9);
+        // The update really applied: read it back.
+        let slice = SNssai::new(65, None);
+        let quota = with_nsacf_context(|c| c.quota_find_by_snssai(&slice).unwrap()).unwrap();
+        assert_eq!(quota.max_ues, 7);
+        assert_eq!(quota.max_pdu_sessions, 9);
 
         // `snssai` is the only mandatory member -> its absence is 400
         // MANDATORY_IE_MISSING. The bespoke `localConfigurations` envelope is now
@@ -4852,17 +4977,10 @@ nsacf:
             .await
             .expect("response");
         assert_eq!(resp.status, 204);
-        let resp = client
-            .post_json(
-                "/nnsacf-nsac/v1/slices/roaming-quotas/query",
-                &quota_update_request(65),
-            )
-            .await
-            .expect("response");
-        let v: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(v["maxUesNumber"], 7, "the omitted UE ceiling must be KEPT");
-        assert_eq!(v["maxPdusNumber"], 11);
+        let slice = SNssai::new(65, None);
+        let quota = with_nsacf_context(|c| c.quota_find_by_snssai(&slice).unwrap()).unwrap();
+        assert_eq!(quota.max_ues, 7, "the omitted UE ceiling must be KEPT");
+        assert_eq!(quota.max_pdu_sessions, 11);
 
         // And the per-access ceilings survive an update that names none of them.
         // `ACUpdateData` is a single OBJECT rather than the old full-configuration
@@ -4938,7 +5056,18 @@ nsacf:
     async fn test_http_roaming_quotas_is_quota_update_data() {
         let (server, port, _ctx_guard) = start_nsacf_server().await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
-        create_quota(&client, 63, 7, 9).await;
+        create_quota(&client, 63, 100, 100).await;
+        with_nsacf_context(|c| {
+            let quota = RoamingQuota {
+                plmn: PlmnId {
+                    mcc: "262".into(),
+                    mnc: "01".into(),
+                },
+                max_ues: Some(7),
+                max_pdu_sessions: Some(9),
+            };
+            c.configure_roaming(&SNssai::new(63, None), vec![quota]);
+        });
 
         let resp = client
             .post_json(
@@ -6045,7 +6174,7 @@ nsacf:
         // First-subscription detection: false before, true after.
         const AMF: &str = "amf-2196-eac";
         assert!(!with_nsacf_context(|c| c.eac_subscription_exists(AMF)).unwrap());
-        with_nsacf_context(|c| c.eac_subscription_set(AMF, "http://127.0.0.1:9/eac"));
+        with_nsacf_context(|c| c.eac_subscription_set(AMF, "http://127.0.0.1:9/eac", None));
         assert!(
             with_nsacf_context(|c| c.eac_subscription_exists(AMF)).unwrap(),
             "a re-registering AMF must be recognised as already subscribed, so it \

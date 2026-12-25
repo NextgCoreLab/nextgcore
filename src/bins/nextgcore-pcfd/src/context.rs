@@ -696,9 +696,9 @@ pub struct PcfSess {
     /// #2873: the usage monitoring of the session. `#[serde(default)]` for older snapshots.
     #[serde(default)]
     pub usage: crate::usage_mon::SessionUsage,
-    /// The idempotency keys of the last updates with usage (#3157, TS 29.500 §5.2.8).
+    /// The last updates with usage that had an idempotency key (#3157, TS 29.500 §5.2.8).
     #[serde(default)]
-    pub usage_requests: Vec<String>,
+    pub usage_updates: Vec<crate::usage_mon::UsageRequest>,
     /// The TSC management containers an AF (in practice the TSCTSF) supplied for
     /// this PDU session over `Npcf_PolicyAuthorization`, held for onward delivery
     /// to the SMF in the SM policy decision (#321, TS 23.502 Annex F.1).
@@ -840,7 +840,7 @@ impl PcfSess {
             serving_network: None,
             policy_dnn_data: None,
             usage: Default::default(),
-            usage_requests: Vec::new(),
+            usage_updates: Vec::new(),
             tsc_containers: Default::default(),
             origination_ms: None,
             authorised_session_data: None,

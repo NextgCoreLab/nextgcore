@@ -317,6 +317,7 @@ fn gmm_registration_accept() {
         registration_result: RegistrationResult {
             sms_allowed: true,
             emergency_registered: false,
+            disaster_roaming_as_normal: false,
             value: RegistrationResultValue::ThreeGppAccess,
         },
         guti: Some(MobileIdentity::FiveGGuti(test_5g_guti())),
@@ -351,6 +352,7 @@ fn gmm_registration_accept_emergency_registered() {
         registration_result: RegistrationResult {
             sms_allowed: false,
             emergency_registered: true,
+            disaster_roaming_as_normal: false,
             value: RegistrationResultValue::ThreeGppAccess,
         },
         // No Allowed NSSAI: TS 23.502 §4.12.2.3 forbids sending one on an unauthenticated
@@ -395,6 +397,7 @@ fn gmm_registration_accept_new_ie_bytes() {
         registration_result: RegistrationResult {
             sms_allowed: true,
             emergency_registered: false,
+            disaster_roaming_as_normal: false,
             value: RegistrationResultValue::ThreeGppAccess,
         },
         equivalent_plmns: Some(vec![test_plmn()]),
@@ -420,6 +423,7 @@ fn gmm_registration_accept_full_ie_roundtrip() {
         registration_result: RegistrationResult {
             sms_allowed: true,
             emergency_registered: false,
+            disaster_roaming_as_normal: false,
             value: RegistrationResultValue::ThreeGppAccess,
         },
         presencemask: 0,
@@ -457,6 +461,7 @@ fn gmm_registration_accept_network_feature_support_bytes() {
         registration_result: RegistrationResult {
             sms_allowed: true,
             emergency_registered: false,
+            disaster_roaming_as_normal: false,
             value: RegistrationResultValue::ThreeGppAccess,
         },
         network_feature_support: Some(nextgcore_nas::interworking::FiveGsNetworkFeatureSupport {
@@ -483,6 +488,7 @@ fn gmm_registration_accept_network_feature_support_bytes() {
         registration_result: RegistrationResult {
             sms_allowed: true,
             emergency_registered: false,
+            disaster_roaming_as_normal: false,
             value: RegistrationResultValue::ThreeGppAccess,
         },
         rejected_nssai: Some(vec![0x01]),

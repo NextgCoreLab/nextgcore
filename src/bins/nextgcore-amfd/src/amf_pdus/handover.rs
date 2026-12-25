@@ -823,6 +823,7 @@ mod tests {
                 nr_cell_identity: 1,
                 tai_plmn: [0x99, 0xf9, 0x07],
                 tai_tac: [0, 0, 7],
+                nid: None,
             },
             ue_security_capabilities: t::UeSecurityCapabilities {
                 nr_encryption_algorithms: 0xe000,

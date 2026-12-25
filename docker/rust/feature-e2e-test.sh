@@ -147,14 +147,13 @@ scn_redcap() {
     export FEATURE_UE_CONFIG="$FEATURE_CFG/ue-redcap.yaml"
     recreate gnb ue
     wait_for_log nextgcore-smf "RedCap UE: session-AMBR reduced from UL/DL"
-    # RedCap rides the NAS Registration Request (IEI 0xA9) in the simulator's
-    # runtime path. The RRCSetupComplete AS signalling + gNB scheduler
+    # The gNB tells the AMF in the RedCap Indication IE of the INITIAL UE MESSAGE
+    # (TS 38.413 9.2.5.1). The RRCSetupComplete AS signalling + gNB scheduler
     # bandwidth restriction live only in the library RrcTask, which the runtime
     # binary's inline run_rrc_task() does not exercise (it sends raw NAS on
     # UL-DCCH) — so the gNB BW-restriction is a documented architectural gap,
     # not asserted here.
-    assert_log nextgsim-ue   "RedCap registration: including reduced-capability indication" "UE signals RedCap (NAS Reg Request, IEI 0xA9)"
-    assert_log nextgcore-amf "UE indicates RedCap (Reduced Capability) device"               "AMF parses RedCap indication"
+    assert_log nextgcore-amf "UE indicates RedCap (Reduced Capability) device"               "AMF takes the RedCap Indication of the gNB"
     assert_log nextgcore-amf "redcap=true"                                                   "AMF forwards redcap=true to SMF (N11)"
     assert_log nextgcore-smf "RedCap UE: session-AMBR reduced from UL/DL"                     "SMF applies reduced session-AMBR"
     log_warn "RedCap gNB bandwidth restriction (RRC-layer) is NOT exercised by the runtime RRC path — documented limitation"
@@ -203,7 +202,7 @@ scn_mint() {
     wait_for_log nextgcore-amf "MINT disaster-roaming indication present"
     assert_log nextgsim-ue   "MINT task spawned"                                       "UE spawns MINT task (Rel-18)"
     assert_log nextgsim-ue   "MINT enabled:"                                           "UE MINT secondary subscription active"
-    assert_log nextgsim-ue   "MINT registration: including disaster-roaming indication" "UE sets disaster-roaming (IEI 0xA7)"
+    assert_log nextgsim-ue   "MINT registration: including disaster-roaming indication" "UE registers for disaster roaming (registration type 7)"
     assert_log nextgcore-amf "MINT disaster-roaming indication present"                 "AMF accepts disaster-roaming registration"
     assert_log nextgcore-udm "AMF Registration: SUPI=imsi-999700000000002"              "UDM registers secondary SUPI (UECM)"
 }
@@ -220,7 +219,7 @@ scn_snpn_accept() {
     wait_for_log nextgcore-amf "NG Setup"
     recreate ue
     wait_for_log nextgcore-amf "SNPN registration authorized for NID="
-    assert_log nextgsim-ue   "SNPN registration: including NID=7AB01234567" "UE includes served NID (IEI 0xA6)"
+    assert_log nextgsim-ue   "SNPN registration: NID=7AB01234567, named to the AMF by the gNB" "UE registers in the served SNPN"
     assert_log nextgcore-amf "SNPN registration authorized for NID=7AB01234567" "AMF authorizes the served NID"
 }
 
@@ -236,7 +235,7 @@ scn_snpn_reject() {
     wait_for_log nextgcore-amf "NG Setup"
     recreate ue
     wait_for_log nextgcore-amf "SNPN registration rejected: NID="
-    assert_log nextgsim-ue   "SNPN registration: including NID=00000000000" "UE includes unknown NID (IEI 0xA6)"
+    assert_log nextgsim-ue   "SNPN registration: NID=00000000000, named to the AMF by the gNB" "UE registers in an SNPN that is not served"
     assert_log nextgcore-amf "SNPN registration rejected: NID=00000000000"  "AMF rejects the unknown NID (cause #75)"
 }
 
