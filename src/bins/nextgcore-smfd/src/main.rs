@@ -1146,11 +1146,23 @@ static EPCO_CONFIG: std::sync::OnceLock<(Vec<std::net::Ipv4Addr>, Option<u16>)> 
 
 /// The configured ePCO inputs, or `(&[], None)` before startup has resolved them
 /// (in which case no ePCO IE is emitted — the previous behaviour).
+///
+/// [`dns_servers_for_ue`] puts the EASDF of a session before them.
 fn epco_config() -> (&'static [std::net::Ipv4Addr], Option<u16>) {
     match EPCO_CONFIG.get() {
         Some((dns, mtu)) => (dns.as_slice(), *mtu),
         None => (&[], None),
     }
+}
+
+/// The DNS servers for the UE: the EASDF that holds a DNS context for the session, which is
+/// of no use when the UE asks another server (TS 23.501 §6.2.2, #3059), then `smf.dns`.
+fn dns_servers_for_ue(
+    easdf: Option<std::net::Ipv4Addr>,
+    configured: &[std::net::Ipv4Addr],
+) -> Vec<std::net::Ipv4Addr> {
+    let others = configured.iter().copied().filter(|a| Some(*a) != easdf);
+    easdf.into_iter().chain(others).collect()
 }
 
 /// The demos this build can run: `d443a-edge-budget` and `d443f-compute-upf`,
@@ -2949,9 +2961,14 @@ fn callback_not_admitted(sm_context_ref: &str, kind: context::SessionCallback) -
         "{kind:?} notification for ref={sm_context_ref} without the session's current \
          callback token: refused, nothing changed"
     );
+    // The EASDF removes a DNS context for its own cause (TS 29.556 Table 6.1.7.3-1).
+    let cause = match kind {
+        context::SessionCallback::EasdfDnsReport => "DNS_CONTEXT_NOT_FOUND",
+        _ => "CONTEXT_NOT_FOUND",
+    };
     send_not_found(
         &format!("No SM context for ref={sm_context_ref}"),
-        Some("CONTEXT_NOT_FOUND"),
+        Some(cause),
     )
 }
 
@@ -2986,10 +3003,10 @@ fn callback_not_admitted(sm_context_ref: &str, kind: context::SessionCallback) -
 /// to. A UE context transfer hands the UE's event subscriptions, URI included, to
 /// the next AMF (`eventSubscriptionList`, TS 29.518 §6.1.6.2.25, #1727).
 ///
-/// `{ref}/easdf-dns-report/{token}` (the DNS context's `notificationUri`) is admitted
+/// `{ref}/easdf-dns-report/{token}` (the DNS context's `notifyUri`) is admitted
 /// on its token alone too: only the EASDF the context was created on holds it.
 /// Neasdf_DNSContext has no read of a context (easdfd serves POST, PUT and DELETE on
-/// it, and its create echoes the body to the creating SMF only), and easdfd reports
+/// it, and the answer to its create is for the creating SMF only), and easdfd reports
 /// over plaintext with no client certificate, so a verified-peer exemption would
 /// admit nothing.
 ///
@@ -3223,7 +3240,7 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
         // =====================================================================
 
         // #114: EASDF DNS-message report sink. The SMF advertises this URI as
-        // the DNS context's notificationUri, so it must exist -- advertising a
+        // the DNS context's notifyUri, so it must exist -- advertising a
         // callback that 404s is the emit-side-without-a-sink defect this repo has
         // been bitten by before.
         //
@@ -5606,6 +5623,7 @@ async fn adopt_existing_session(
         .requested_pdu_session_type
         .unwrap_or(binding.pdu_session_type);
     let (epco_dns, epco_mtu) = epco_config();
+    let epco_dns = dns_servers_for_ue(binding.easdf_dns_server, epco_dns);
     let n1 = policy::build_establishment_accept(
         binding.psi,
         create.n1.pti,
@@ -5625,7 +5643,7 @@ async fn adopt_existing_session(
         &binding.dnn,
         (requested != binding.pdu_session_type)
             .then_some(policy::gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
-        epco_dns,
+        &epco_dns,
         epco_mtu,
         binding.mapped_eps_bearer_id,
     );
@@ -7074,17 +7092,20 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // query with a session without it: a DNS datagram carries no context id, so
     // the source address is the only correlator (#276).
     //
-    // #1518: the context's notificationUri names this session and carries a token
+    // #1518: the context's notifyUri names this session and carries a token
     // minted for it, which the report route checks.
     let easdf_report_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
-    let easdf_dns_context_id: Option<String> = easdf::create_dns_context(
+    let easdf_context = easdf::create_dns_context(
         &supi,
         pdu_session_id,
         &dnn,
+        (sst, snssai_sd.as_deref()),
         std::net::Ipv4Addr::from(ue_ip_octets),
         &easdf_report_uri(&sm_context_ref, &easdf_report_token),
     )
     .await;
+    let easdf_dns_server = easdf_context.as_ref().and_then(|c| c.dns_server);
+    let easdf_dns_context_id = easdf_context.map(|c| c.id);
 
     // ---- #117: 5GS↔EPS interworking, EBI assignment (TS 23.502 §4.11.1.4.1) ----
     //
@@ -7272,6 +7293,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     serving_amf_writer: 0,
                     fsm: fsm.clone(),
                     easdf_dns_context_id: easdf_dns_context_id.clone(),
+                    easdf_dns_server,
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
                     sst,
@@ -7349,6 +7371,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let est_5gsm_cause = (requested_type != selected_type)
         .then_some(policy::gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED);
     let (epco_dns, epco_mtu) = epco_config();
+    let epco_dns = dns_servers_for_ue(easdf_dns_server, epco_dns);
     let n1_sm_msg = policy::build_establishment_accept_with(
         pdu_session_id,
         pti,
@@ -7364,7 +7387,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         snssai_sd_u32,
         &dnn,
         est_5gsm_cause,
-        epco_dns,
+        &epco_dns,
         epco_mtu,
         mapped_eps_bearer_id,
         qos_flow::all_for_ue(&sdf_rules, &qos_flows),
@@ -13371,8 +13394,10 @@ async fn send_sm_context_status_notification(
 /// read from.
 ///
 /// #1518: on the tokened route (`session` is the `{ref}` the router checked the
-/// token for), the report is applied only to that session, and only when its
-/// `dnsContextId` is that session's DNS context; otherwise 404 and nothing changes.
+/// token for), the report is applied only to that session, and only when it has a DNS
+/// context; otherwise 404 and nothing changes. A `DnsContextNotification` (#3326) names no
+/// context; the report of an EASDF of an earlier release does, and it has to be that one.
+/// One that has no EAS address changes nothing.
 /// On the token-less route of before (`session` None) it is applied only to a
 /// session whose DNS context was created before #1518 (no report token): that is
 /// the one context the EASDF holds the token-less URI for. Anything else is
@@ -13389,39 +13414,39 @@ async fn handle_easdf_dns_report(session: Option<&str>, request: &SbiRequest) ->
         Ok(v) => v,
         Err(e) => return problem_400("INVALID_MSG_FORMAT", &format!("unparseable report: {e}")),
     };
-    let ctx_id = report
-        .get("dnsContextId")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let fqdn = report.get("fqdn").and_then(|v| v.as_str()).unwrap_or("");
-    let addresses: Vec<String> = report
-        .get("easIpAddresses")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let easdf::DnsReport {
+        context_id,
+        names,
+        addresses,
+    } = match easdf::DnsReport::read(&report) {
+        Ok(report) => report,
+        Err((cause, detail)) => return problem_400(cause, &detail),
+    };
 
     // Attribute the report to the session that owns the DNS context.
     let mut matched = false;
     if let Ok(ctx) = smf_self().read() {
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
             for (reference, binding) in bindings.iter_mut() {
-                let owns = !ctx_id.is_empty()
-                    && binding.easdf_dns_context_id.as_deref() == Some(ctx_id)
-                    && match session {
-                        Some(r) => r == reference.as_str(),
-                        None => binding.easdf_report_token.is_none(),
-                    };
+                let held = binding.easdf_dns_context_id.as_deref();
+                let named = context_id.is_some() && context_id.as_deref() == held;
+                let owns = match session {
+                    Some(r) => {
+                        r == reference.as_str()
+                            && (named || (context_id.is_none() && held.is_some()))
+                    }
+                    None => named && binding.easdf_report_token.is_none(),
+                };
                 if owns {
-                    binding.easdf_reported_eas = addresses.clone();
                     matched = true;
                     log::info!(
-                        "[{}] EASDF reported {fqdn} -> {addresses:?} (context {ctx_id})",
-                        crate::context::log_ue(&binding.supi)
+                        "[{}] EASDF reported {names:?} -> {addresses:?} (context {})",
+                        crate::context::log_ue(&binding.supi),
+                        held.unwrap_or_default()
                     );
+                    if !addresses.is_empty() {
+                        binding.easdf_reported_eas = addresses.clone();
+                    }
                     break;
                 }
             }
@@ -13434,7 +13459,7 @@ async fn handle_easdf_dns_report(session: Option<&str>, request: &SbiRequest) ->
     }
     if !matched {
         log::warn!(
-            "EASDF DNS report for context {ctx_id:?} ({fqdn:?}) matches no session it may \
+            "EASDF DNS report for context {context_id:?} ({names:?}) matches no session it may \
              name: the context outlived its PDU session, was created by another SMF, or \
              belongs to another session than its URI"
         );
@@ -15939,6 +15964,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 
 #[cfg(test)]
 mod tests {
+    mod easdf_context;
     mod emergency_without_supi;
     mod establishment_outcome;
     mod event_options;
@@ -21389,10 +21415,11 @@ mod tests {
         let supi = "imsi-001010016480003";
         TEST_OAUTH2_CLIENT
             .scope(smf_oauth2_client_1648(nrf_port), async {
-                let id = easdf::create_dns_context(
+                let context = easdf::create_dns_context(
                     supi,
                     5,
                     "internet",
+                    (1, None),
                     std::net::Ipv4Addr::new(10, 45, 0, 2),
                     "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef",
                 )
@@ -21403,7 +21430,7 @@ mod tests {
                     1,
                     "the DNS context create carries the token"
                 );
-                easdf::delete_dns_context(supi, &id).await;
+                easdf::delete_dns_context(supi, &context.id).await;
                 assert_eq!(
                     bearer_requests_1648(
                         &seen,
@@ -21633,6 +21660,7 @@ mod tests {
                         // #114: no EASDF DNS context by default, so the release
                         // path has nothing to delete.
                         easdf_dns_context_id: None,
+                        easdf_dns_server: None,
                         mapped_eps_bearer_id: None,
                         easdf_reported_eas: Vec::new(),
                         sst: 1,
@@ -22349,7 +22377,9 @@ mod tests {
     /// #114: the EASDF DNS-message report sink exists and attributes the report
     /// to the session that owns the DNS context.
     ///
-    /// The SMF advertises this URI as the context's `notificationUri`, so a 404
+    /// The report is that of an EASDF of an earlier release, which names the context.
+    ///
+    /// The SMF advertises this URI as the context's `notifyUri`, so a 404
     /// here would mean every report the EASDF sends is dropped — the emit-side-
     /// without-a-sink defect. Asserts the route answers 204 AND that the reported
     /// EAS address landed on the right binding: a 204 alone would pass against a
@@ -22554,11 +22584,11 @@ mod tests {
                 panic!("the create handler must POST a DNS context, got {requests:?}")
             });
         assert!(
-            create.2.contains("imsi-001010000000289"),
-            "the DNS context must name the subscriber it belongs to, got {}",
+            !create.2.contains("001010000000289"),
+            "a DnsContextCreateData has no subscriber, got {}",
             create.2
         );
-        // #1518: its notificationUri is the session's own, with the binding's token.
+        // #1518: its notifyUri is the session's own, with the binding's token.
         let sm_context_ref = serde_json::from_str::<serde_json::Value>(
             resp.http.content.as_deref().expect("JSON root"),
         )
@@ -22570,7 +22600,14 @@ mod tests {
             .and_then(|b| b.easdf_report_token)
             .expect("the binding holds the report token");
         let body: serde_json::Value = serde_json::from_str(&create.2).expect("json");
-        let uri = body["notificationUri"].as_str().unwrap_or_default();
+        assert_eq!(
+            body["sNssai"],
+            serde_json::json!({ "sst": 1, "sd": "010203" })
+        );
+        let ue_ip = lookup_policy_binding(&sm_context_ref).unwrap().ue_ip;
+        let ue_ip = std::net::Ipv4Addr::from(ue_ip).to_string();
+        assert_eq!(body["ueIpv4Addr"], serde_json::json!(ue_ip));
+        let uri = body["notifyUri"].as_str().unwrap_or_default();
         assert!(
             uri.ends_with(&format!(
                 "/nsmf-callback/v1/{sm_context_ref}/easdf-dns-report/{}",
