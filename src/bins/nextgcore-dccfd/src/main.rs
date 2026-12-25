@@ -12,6 +12,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use data_mgmt::Collection;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -27,6 +28,7 @@ mod coordination;
 mod coordination_tests;
 mod data_mgmt;
 mod profiles;
+mod state;
 
 pub use context::*;
 
@@ -96,6 +98,22 @@ struct Args {
     /// no service.
     #[arg(long)]
     coordination: bool,
+
+    /// JSON file that keeps the subscriptions and the collection profiles over a restart
+    /// (#2903). Without it, `NEXTGCORE_DCCF_STATE_FILE`; empty is not set. Without both, a
+    /// planned shutdown ends the subscriptions. One that cannot be read fails startup.
+    #[arg(long)]
+    state_file: Option<String>,
+}
+
+/// The path of the state file: the flag, else the environment variable (`env`).
+fn resolve_state_file(flag: Option<&str>, env: Option<&str>) -> Option<std::path::PathBuf> {
+    let set = |path: Option<&str>| {
+        path.map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(Into::into)
+    };
+    set(flag).or_else(|| set(env))
 }
 
 /// Whether coordination is on (#2897): the flag, else `DCCF_COORDINATION` (`env`),
@@ -190,7 +208,7 @@ async fn dccf_request_handler(req: SbiRequest) -> SbiResponse {
 
     // #2897: without coordination there is nothing to deliver, so nothing is accepted.
     if method == "POST" && !coordination::accepting() {
-        if let ["ndccf-datamanagement", "v1", "subscriptions"]
+        if let ["ndccf-datamanagement", "v1", "analytics-subscriptions" | "data-subscriptions"]
         | ["ndccf-contextmanagement", "v1", "data-collection-profiles"] = parts.as_slice()
         {
             return coordination::Refusal::Disabled.response();
@@ -206,45 +224,37 @@ async fn dccf_request_handler(req: SbiRequest) -> SbiResponse {
         // ----------------------------------------------------------------
         // Ndccf_DataManagement (TS 29.574 §5.2)
         // ----------------------------------------------------------------
-
-        // POST /ndccf-datamanagement/v1/subscriptions
-        ["ndccf-datamanagement", "v1", "subscriptions"] => match method {
-            "POST" => handle_dm_subscribe(&req).await,
-            _ => send_method_not_allowed(method, "subscriptions"),
+        // An individual subscription has PUT and DELETE only (Table 5.1.3.1-1).
+        ["ndccf-datamanagement", "v1", "analytics-subscriptions"] => match method {
+            "POST" => handle_dm_subscribe(Collection::Analytics, &req).await,
+            _ => send_method_not_allowed(method, "analytics-subscriptions"),
         },
-
-        // GET/PUT/DELETE /ndccf-datamanagement/v1/subscriptions/{subscriptionId}
-        ["ndccf-datamanagement", "v1", "subscriptions", sub_id] => match method {
-            "GET" => match dccf_context_get_subscription(sub_id) {
-                // #1909: only the consumer that created it reads it back.
-                Some(stored) => {
-                    if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
-                        stored.owner.as_deref(),
-                        &req,
-                        "DataManagement read",
-                    ) {
-                        return refused;
-                    }
-                    // #112: echo the stored resource, not a bespoke
-                    // `{"subscriptionId":..,"status":"ACTIVE"}` body that no schema
-                    // defines and that a consumer cannot deserialise.
-                    SbiResponse::ok()
-                        .with_json_body(&stored.resource)
-                        .unwrap_or_else(|_| SbiResponse::ok())
-                }
-                None => send_not_found("subscription not found", None),
-            },
-            // #112: `UpdateNWDAFDataSubscription` was absent and PUT answered 405.
-            "PUT" => handle_dm_update(sub_id, &req).await,
-            "DELETE" => handle_dm_unsubscribe(sub_id, &req).await,
-            _ => send_method_not_allowed(method, "subscriptions/{id}"),
+        ["ndccf-datamanagement", "v1", "analytics-subscriptions", sub_id] => match method {
+            "PUT" => handle_dm_update(Collection::Analytics, sub_id, &req).await,
+            "DELETE" => handle_dm_unsubscribe(Collection::Analytics, sub_id, &req).await,
+            _ => send_method_not_allowed(method, "analytics-subscriptions/{id}"),
+        },
+        ["ndccf-datamanagement", "v1", "data-subscriptions"] => match method {
+            "POST" => handle_dm_subscribe(Collection::Data, &req).await,
+            _ => send_method_not_allowed(method, "data-subscriptions"),
+        },
+        ["ndccf-datamanagement", "v1", "data-subscriptions", sub_id] => match method {
+            "PUT" => handle_dm_update(Collection::Data, sub_id, &req).await,
+            "DELETE" => handle_dm_unsubscribe(Collection::Data, sub_id, &req).await,
+            _ => send_method_not_allowed(method, "data-subscriptions/{id}"),
+        },
+        // The feature SubscriptionTransfer.
+        ["ndccf-datamanagement", "v1", "transfer-data-sub"] => match method {
+            "POST" => coordination::Refusal::Unsupported(
+                "SubscriptionTransfer is not supported by this DCCF".to_string(),
+            )
+            .response(),
+            _ => send_method_not_allowed(method, "transfer-data-sub"),
         },
 
         // POST /ndccf-datamanagement/v1/notify/dccf-data-notify/{token} — inbound
         // data from a producer, on the token of the producer subscription it is for
-        // (#1518). The token-less `/notify` of before is gone: producer
-        // subscriptions are held in memory only, so none made before a restart is
-        // honoured anyway.
+        // (#1518). The token-less `/notify` of before is gone.
         ["ndccf-datamanagement", "v1", "notify", PRODUCER_NOTIFY_SEGMENT, token] => match method {
             "POST" => handle_dm_notify(token, &req).await,
             _ => send_method_not_allowed(method, "notify"),
@@ -516,6 +526,18 @@ async fn main() -> Result<()> {
              DCCF registers no service and refuses subscriptions"
         ),
     }
+    // #2903: before a request can find a subscription missing.
+    let state_file = resolve_state_file(
+        args.state_file.as_deref(),
+        std::env::var("NEXTGCORE_DCCF_STATE_FILE").ok().as_deref(),
+    );
+    let lost = match state_file {
+        Some(path) => state::attach(path).map_err(|e| anyhow::anyhow!("state file: {e}"))?,
+        None => {
+            log::info!("no state file (--state-file, NEXTGCORE_DCCF_STATE_FILE): a shutdown ends the subscriptions");
+            context::Held::default()
+        }
+    };
     sbi_server
         .start(dccf_request_handler)
         .await
@@ -557,6 +579,8 @@ async fn main() -> Result<()> {
         Err(e) => log::warn!("NRF registration not attempted (will operate without NRF): {e}"),
     }
 
+    tokio::spawn(state::end(lost));
+
     log::info!("NextGCore DCCF ready (instance: {nf_instance_id})");
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -564,6 +588,8 @@ async fn main() -> Result<()> {
     }
 
     log::info!("DCCF shutting down");
+    // #2903: while the NRF still knows this DCCF, whose requests need its access tokens.
+    state::shut_down().await;
 
     // #235: NFDeregister (TS 29.510 5.2.2.2.3) BEFORE the listener goes away, so
     // the NRF stops handing this profile to consumers instead of waiting out its
@@ -788,78 +814,75 @@ async fn register_with_nrf(
 }
 
 // ---------------------------------------------------------------------------
-// #112: Ndccf_DataManagement handlers (TS 29.574, schema-mirrored from
-// TS29520_Nnwdaf_DataManagement.yaml)
+// Ndccf_DataManagement handlers (TS 29.574, #112, #3279)
 // ---------------------------------------------------------------------------
 
-/// Resource collection path for data-management subscriptions; the `Location`
-/// header of a created subscription is built from it.
-const DM_SUBSCRIPTIONS_PATH: &str = "/ndccf-datamanagement/v1/subscriptions";
-
 /// A `400` with a conformant `application/problem+json` body (TS 29.500 §5.2.7).
-///
-/// The old subscribe path parsed the body with `unwrap_or_default()`, so a
-/// missing or unparseable body still answered `201` for a subscription that could
-/// never work.
 fn bad_request(detail: &str, cause: &str) -> SbiResponse {
     nextgcore_sbi::server::send_bad_request(detail, Some(cause))
 }
 
-/// Parse and validate a subscribe body, or an update body of the subscription `stored`.
+/// Parse and validate the body of a create in `collection`, or of an update of `stored`.
 ///
-/// The error is boxed: `SbiResponse` is ~300 bytes, and a `Result` whose `Err`
-/// dwarfs its `Ok` makes every caller pay for the failure path
-/// (`clippy::result_large_err`). Same shape as eesd's `parse_json_body`.
-#[allow(clippy::result_large_err)]
+/// The error is boxed: `SbiResponse` is ~300 bytes (`clippy::result_large_err`).
 fn parse_subsc(
+    collection: Collection,
     req: &SbiRequest,
     stored: Option<&data_mgmt::DataManagementSubsc>,
 ) -> Result<data_mgmt::DataManagementSubsc, Box<SbiResponse>> {
+    use data_mgmt::{SubscError, WindowError};
     let Some(body) = req.http.content.as_deref().filter(|b| !b.trim().is_empty()) else {
         return Err(Box::new(bad_request(
-            "A request body is required (NnwdafDataManagementSubsc)",
+            "A request body is required",
             "MANDATORY_IE_MISSING",
         )));
     };
-    let unparseable = |e: serde_json::Error| {
+    // The error does not quote the body.
+    let body = serde_json::from_str(body).map_err(|e| {
         Box::new(bad_request(
-            &format!("Unparseable NnwdafDataManagementSubsc: {e}"),
+            &format!("Unparseable request body: {e}"),
             "INVALID_MSG_FORMAT",
         ))
-    };
-    let raw: serde_json::Value = serde_json::from_str(body).map_err(unparseable)?;
-    let unsupported = data_mgmt::unsupported_attribute(&raw);
-    let sub: data_mgmt::DataManagementSubsc = serde_json::from_value(raw).map_err(unparseable)?;
-    sub.validate()
-        .map_err(|e| Box::new(bad_request(e.detail(), "MANDATORY_IE_MISSING")))?;
-    // #2905: a 201 would tell the consumer that these are done.
-    if let Some(name) = unsupported {
-        let why = format!("{name} is not supported by this DCCF");
-        return Err(Box::new(coordination::Refusal::Unsupported(why).response()));
-    }
+    })?;
+    // #2905: a 201 would tell the consumer that this is done.
+    let not_done = |why: String| coordination::Refusal::Unsupported(why).response();
+    let sub = data_mgmt::DataManagementSubsc::parse(collection, &body).map_err(|e| {
+        Box::new(match e {
+            SubscError::Missing(name) => {
+                bad_request(&format!("{name} is missing"), "MANDATORY_IE_MISSING")
+            }
+            SubscError::Incorrect(name) => {
+                bad_request(&format!("{name} is incorrect"), "MANDATORY_IE_INCORRECT")
+            }
+            SubscError::OptionalIncorrect(name) => {
+                bad_request(&format!("{name} is incorrect"), "OPTIONAL_IE_INCORRECT")
+            }
+            SubscError::NotSupported(name) => {
+                not_done(format!("{name} is not supported by this DCCF"))
+            }
+            // TS 29.574 clause 4.2.2.2.4.
+            SubscError::Muting => nextgcore_sbi::server::send_error(
+                403,
+                "Forbidden",
+                "This DCCF does not store notifications: notifFlag can only be ACTIVATE",
+                Some("MUTING_INSTR_NOT_ACCEPTED"),
+            ),
+        })
+    })?;
     match sub.check_window(epoch_now(), stored) {
         Ok(()) => Ok(sub),
-        Err(data_mgmt::WindowError::Past) => {
-            let why = "timePeriod is in the past, and this DCCF has no source of old data";
-            Err(Box::new(
-                coordination::Refusal::Unsupported(why.to_string()).response(),
-            ))
-        }
-        Err(data_mgmt::WindowError::Incorrect) => Err(Box::new(bad_request(
+        Err(WindowError::Past) => Err(Box::new(not_done(
+            "timePeriod is in the past, and this DCCF has no source of old data".to_string(),
+        ))),
+        Err(WindowError::Incorrect) => Err(Box::new(bad_request(
             "timePeriod needs a startTime and a later stopTime",
             "OPTIONAL_IE_INCORRECT",
         ))),
     }
 }
 
-/// `POST /ndccf-datamanagement/v1/subscriptions` — subscribe (#112).
-///
-/// Four defects fixed here at once: the callback is read from `notificURI`
-/// (not the bespoke `notifyUri`), the body is validated with a `400` +
-/// ProblemDetails instead of `unwrap_or_default()`, the `201` carries the
-/// mandatory `Location` header and echoes the resource, and the subscription's
-/// scope is recorded so the fan-out can be keyed on it.
-async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
+/// `POST` to a collection: subscribe (TS 29.574 clauses 4.2.2.2.2 and 4.2.2.2.4).
+async fn handle_dm_subscribe(collection: Collection, req: &SbiRequest) -> SbiResponse {
     // #1909: bound to the consumer's verified identity, before anything is
     // read or stored.
     let owner =
@@ -868,7 +891,7 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
             Ok(owner) => owner,
             Err(refused) => return *refused,
         };
-    let sub = match parse_subsc(req, None) {
+    let sub = match parse_subsc(collection, req, None) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
@@ -878,16 +901,15 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
     };
     let sub_id = uuid::Uuid::new_v4().to_string();
     log::info!(
-        "[DCCF] DataManagement subscribe sub_id={sub_id} notifCorrId={} notificURI={} events={:?}",
+        "[DCCF] {} subscribe sub_id={sub_id} notifCorrId={} notifUri={} events={:?}",
+        collection.segment(),
         sub.notif_corr_id,
-        nextgcore_sbi::log_redact::redact_last_segment(&sub.notific_uri),
+        nextgcore_sbi::log_redact::redact_last_segment(&sub.notif_uri),
         scope.events
     );
 
     let stored = dccf_context_store_subscription(context::DccfSubscription {
         id: sub_id.clone(),
-        notify_uri: sub.notific_uri.clone(),
-        notif_corr_id: sub.notif_corr_id.clone(),
         scope: scope.clone(),
         resource: sub.clone(),
         owner,
@@ -931,8 +953,8 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
         );
     }
     SbiResponse::created()
-        .with_header("Location", format!("{DM_SUBSCRIPTIONS_PATH}/{sub_id}"))
-        .with_json_body(&sub)
+        .with_header("Location", format!("{}/{sub_id}", collection.path()))
+        .with_json_body(&sub.to_json())
         .unwrap_or_else(|_| SbiResponse::created())
 }
 
@@ -970,16 +992,20 @@ impl Drop for SubscribeRollback {
     }
 }
 
-/// `PUT /ndccf-datamanagement/v1/subscriptions/{subscriptionId}` —
-/// `UpdateNWDAFDataSubscription` (#112). Previously answered `405`.
+/// The subscription `sub_id`, if it is in `collection`.
+fn subscription_in(collection: Collection, sub_id: &str) -> Option<context::DccfSubscription> {
+    dccf_context_get_subscription(sub_id).filter(|s| s.resource.collection == collection)
+}
+
+/// `PUT` of an individual subscription (TS 29.574 clauses 4.2.2.2.3 and 4.2.2.2.5).
 ///
 /// A full replace, which is what PUT means: the new body is validated exactly as
 /// on create. When it asks for other data, the producer subscription for that is
 /// made first and the old one is released after it (#2902); if the new one cannot
 /// be made, the subscription stays as it was and the PUT is refused. `404` when the
 /// resource does not exist, or was deleted meanwhile (#2908).
-async fn handle_dm_update(sub_id: &str, req: &SbiRequest) -> SbiResponse {
-    let Some(existing) = dccf_context_get_subscription(sub_id) else {
+async fn handle_dm_update(collection: Collection, sub_id: &str, req: &SbiRequest) -> SbiResponse {
+    let Some(existing) = subscription_in(collection, sub_id) else {
         return send_not_found("subscription not found", None);
     };
     // #1909: only the consumer that created it, before the body is read.
@@ -990,7 +1016,7 @@ async fn handle_dm_update(sub_id: &str, req: &SbiRequest) -> SbiResponse {
     ) {
         return refused;
     }
-    let sub = match parse_subsc(req, Some(&existing.resource)) {
+    let sub = match parse_subsc(collection, req, Some(&existing.resource)) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
@@ -1013,8 +1039,6 @@ async fn handle_dm_update(sub_id: &str, req: &SbiRequest) -> SbiResponse {
         &existing.scope,
         context::DccfSubscription {
             id: sub_id.to_string(),
-            notify_uri: sub.notific_uri.clone(),
-            notif_corr_id: sub.notif_corr_id.clone(),
             scope,
             resource: sub.clone(),
             // #1909: a replacement keeps its creator.
@@ -1023,7 +1047,7 @@ async fn handle_dm_update(sub_id: &str, req: &SbiRequest) -> SbiResponse {
     );
     match replaced {
         Replacement::Done => SbiResponse::ok()
-            .with_json_body(&sub)
+            .with_json_body(&sub.to_json())
             .unwrap_or_else(|_| SbiResponse::ok()),
         Replacement::Gone => send_not_found("subscription not found", None),
         Replacement::Changed => nextgcore_sbi::server::send_error(
@@ -1064,22 +1088,27 @@ impl Drop for UnusedClaim {
     }
 }
 
-/// `DELETE /ndccf-datamanagement/v1/subscriptions/{subscriptionId}` (#112).
+/// `DELETE` of an individual subscription (#112).
 ///
 /// Releases this consumer's claim on its producer subscription, and deletes that
 /// producer subscription when it was the last consumer — refcounted, so one
 /// consumer unsubscribing cannot cut off another's data.
-async fn handle_dm_unsubscribe(sub_id: &str, req: &SbiRequest) -> SbiResponse {
+async fn handle_dm_unsubscribe(
+    collection: Collection,
+    sub_id: &str,
+    req: &SbiRequest,
+) -> SbiResponse {
+    let Some(existing) = subscription_in(collection, sub_id) else {
+        return send_not_found("subscription not found", None);
+    };
     // #1909: only the consumer that created it, before its producer claim is
     // released.
-    if let Some(existing) = dccf_context_get_subscription(sub_id) {
-        if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
-            existing.owner.as_deref(),
-            req,
-            "DataManagement unsubscribe",
-        ) {
-            return refused;
-        }
+    if let Some(refused) = nextgcore_sbi::owner_binding::refuse_non_owner(
+        existing.owner.as_deref(),
+        req,
+        "DataManagement unsubscribe",
+    ) {
+        return refused;
     }
     if !remove_consumer_subscription(sub_id).await {
         return send_not_found("subscription not found", None);
@@ -1147,13 +1176,8 @@ const PRODUCER_NOTIFY_SEGMENT: &str = "dccf-data-notify";
 /// admitted the request, and fanned out only to that subscription's consumers.
 /// Any other token is 404, and nothing is sent.
 ///
-/// Two defects fixed: the fan-out is keyed on `(events, target)` instead of
-/// going to every subscriber with a callback URI, and each consumer receives a
-/// conformant `NnwdafDataManagementNotif` echoing **its own** `notifCorrId`
-/// instead of a bespoke `{"data": "<stringified body>"}` envelope.
-///
-/// Because each consumer's body differs (its own correlation id), the
-/// notification is built per target rather than once and broadcast.
+/// The fan-out is keyed on `(events, target)`, and each consumer gets a notification of
+/// the kind of its subscription with its own correlation ID.
 async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
     if dccf_context_producer_for_token(token).is_none() {
         return send_not_found(
@@ -1190,25 +1214,25 @@ async fn handle_dm_notify(token: &str, req: &SbiRequest) -> SbiResponse {
         Some(source) => source.notification(body),
         None => body,
     };
-    for (sub_id, notify_uri, notif_corr_id) in targets {
-        let notif = data_mgmt::DataManagementNotif::with_data(
-            notif_corr_id,
-            timestamp.clone(),
-            body.clone(),
-        );
-        send_to_consumer(sub_id, &notify_uri, notif);
+    for sub in targets {
+        let notif = sub.resource.notification(&timestamp, body.clone());
+        send_to_consumer(sub, notif);
     }
     SbiResponse::no_content()
 }
 
-/// POST `notif` to the consumer of `sub_id`, on a task of its own.
-fn send_to_consumer(sub_id: String, notify_uri: &str, notif: data_mgmt::DataManagementNotif) {
+/// POST `notif` to the consumer of `sub`, on a task of its own.
+fn send_to_consumer(
+    sub: context::DccfSubscription,
+    notif: serde_json::Value,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let (sub_id, notify_uri) = (sub.id, sub.resource.notif_uri.as_str());
     let Some((host, port)) = parse_host_port(notify_uri) else {
         log::warn!(
-            "[DCCF] subscriber {sub_id} has unparseable notificURI: {}",
+            "[DCCF] subscriber {sub_id} has an unparseable callback URI: {}",
             nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
         );
-        return;
+        return None;
     };
     let path = notify_uri
         .trim_start_matches("https://")
@@ -1218,7 +1242,7 @@ fn send_to_consumer(sub_id: String, notify_uri: &str, notif: data_mgmt::DataMana
         .map(|i| path[i..].to_string())
         .unwrap_or_else(|| "/".to_string());
     let client = SbiClient::for_peer(&host, port);
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         match client.post_json(&path_owned, &notif).await {
             // The consumer no longer has the subscription (TS 29.500 §6.2.3: a
             // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
@@ -1232,7 +1256,7 @@ fn send_to_consumer(sub_id: String, notify_uri: &str, notif: data_mgmt::DataMana
             }
             Err(e) => log::warn!("[DCCF] fanout POST {sub_id} failed: {e}"),
         }
-    });
+    }))
 }
 
 /// How often the subscriptions are looked at for the end of their time window. No data of
@@ -1243,6 +1267,7 @@ async fn end_windows_forever() {
     loop {
         tokio::time::sleep(WINDOW_SWEEP_INTERVAL).await;
         end_windows(epoch_now());
+        state::retry();
     }
 }
 
@@ -1251,14 +1276,11 @@ async fn end_windows_forever() {
 fn end_windows(now: i64) {
     for sub in context::dccf_context_take_ended(now) {
         log::info!("[DCCF] the time window of {} is over", sub.id);
-        let notif = data_mgmt::DataManagementNotif::termination(
-            sub.notif_corr_id,
-            rfc3339_now(),
-            "The time window of the subscription is over",
-        );
-        send_to_consumer(sub.id.clone(), &sub.notify_uri, notif);
+        let notif = sub.resource.termination(&rfc3339_now());
+        let released = dccf_context_release_producer_subs(&sub.id);
+        send_to_consumer(sub, notif);
         // A task for each: a producer that does not answer delays no other one.
-        for orphaned in dccf_context_release_producer_subs(&sub.id) {
+        for orphaned in released {
             if let Some(uri) = orphaned.resource_uri {
                 spawn_detached(
                     async move { coordination::delete_producer_subscription(&uri).await },
@@ -1268,7 +1290,7 @@ fn end_windows(now: i64) {
     }
 }
 
-/// Current time as an RFC 3339 UTC timestamp, for `notifTimestamp`.
+/// Current time as an RFC 3339 UTC timestamp, for `timeStamp`.
 ///
 /// Delegates to the shared SBI formatter rather than hand-rolling one: the
 /// per-daemon copies of this were consolidated for a reason (a copy that
@@ -1397,7 +1419,7 @@ mod oauth2_h8_tests {
         let client = SbiClient::with_host_port("127.0.0.1", port);
         let resp = tokio::time::timeout(
             Duration::from_secs(5),
-            client.get("/ndccf-datamanagement/v1/subscriptions"),
+            client.get("/ndccf-datamanagement/v1/analytics-subscriptions"),
         )
         .await
         .expect("bounded")
@@ -1412,7 +1434,7 @@ mod oauth2_h8_tests {
         let (server, port) = start_server(jwks_for(&sk, "nrf-es256")).await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
         let token = build_es256_token(&sk, "nrf-es256", "AMF", "ndccf-datamanagement");
-        let req = SbiRequest::get("/ndccf-datamanagement/v1/subscriptions")
+        let req = SbiRequest::get("/ndccf-datamanagement/v1/analytics-subscriptions")
             .with_header("Authorization", format!("Bearer {token}"));
         let resp = tokio::time::timeout(Duration::from_secs(5), client.send_request(req))
             .await
@@ -1433,8 +1455,9 @@ mod oauth2_h8_tests {
         let (server, port) = start_server(jwks_for(&sk, "nrf-es256")).await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
         let token = build_es256_token(&sk, "nrf-es256", "DCCF", "ndccf-datamanagement");
-        let req = SbiRequest::get("/ndccf-datamanagement/v1/subscriptions/does-not-exist")
-            .with_header("Authorization", format!("Bearer {token}"));
+        let req =
+            SbiRequest::get("/ndccf-datamanagement/v1/analytics-subscriptions/does-not-exist")
+                .with_header("Authorization", format!("Bearer {token}"));
         let resp = tokio::time::timeout(Duration::from_secs(5), client.send_request(req))
             .await
             .expect("bounded")
@@ -1507,13 +1530,15 @@ mod data_management_tests {
         }
     }
 
+    const ANALYTICS: &str = "/ndccf-datamanagement/v1/analytics-subscriptions";
+
     /// This DCCF's instance ID in these tests.
     const DCCF_ID: &str = "6b1d7e3c-0000-4000-8000-00000000dccf";
 
     fn subscribe_body(corr: &str, uri: &str, event: &str) -> String {
         serde_json::json!({
-            "notifCorrId": corr,
-            "notificURI": uri,
+            "anaNotifCorrId": corr,
+            "anaNotifUri": uri,
             "anaSub": {"eventSubscriptions": [{"event": event}]}
         })
         .to_string()
@@ -1696,14 +1721,8 @@ mod data_management_tests {
         assert_eq!(from_instance.len(), DCCF_SERVICES.len());
     }
 
-    /// #112 acceptance: a subscription supplying `notificURI` receives its
-    /// notifications.
-    ///
-    /// The anchor defect: the handler read `notifyUri`, so a conformant
-    /// consumer's URI was never stored, the empty-URI filter dropped it from
-    /// every fan-out, and it was never notified — with no error surface at all.
-    /// End to end over a real connection, because that is the only place the
-    /// whole chain (parse → store → key → deliver) is exercised.
+    /// #112 acceptance: a conformant subscription receives its notifications, over a
+    /// real connection: parse, store, key and deliver.
     #[test]
     fn a_conformant_subscription_receives_its_notifications() {
         // #1666: the notification client follows the SBI profile, and this
@@ -1716,12 +1735,10 @@ mod data_management_tests {
         futures_lite_block_on(async {
             let (consumer, port, seen) = spawn_consumer().await;
 
-            let resp = dccf_request_handler(
-                SbiRequest::post("/ndccf-datamanagement/v1/subscriptions").with_body(
-                    subscribe_body("corr-A", &format!("http://127.0.0.1:{port}/cb"), "NF_LOAD"),
-                    "application/json",
-                ),
-            )
+            let resp = dccf_request_handler(SbiRequest::post(ANALYTICS).with_body(
+                subscribe_body("corr-A", &format!("http://127.0.0.1:{port}/cb"), "NF_LOAD"),
+                "application/json",
+            ))
             .await;
             assert_eq!(resp.status, 201);
             let token = claim_producer_token(&created_id(&resp), "amf-1");
@@ -1755,18 +1772,17 @@ mod data_management_tests {
                 "the conformant consumer must be notified exactly once, got {delivered:?}"
             );
 
-            // #112 acceptance: the body is an NnwdafDataManagementNotif echoing
-            // this consumer's notifCorrId, not a bespoke {"data": "..."} envelope.
-            let notif: data_mgmt::DataManagementNotif =
-                serde_json::from_value(delivered[0].clone()).expect("parses as the spec type");
-            assert_eq!(notif.notif_corr_id, "corr-A", "the subscription's own id");
-            assert!(!notif.notif_timestamp.is_empty());
-            assert!(notif.data_notification.is_some());
-            assert!(
-                delivered[0].get("data").is_none(),
-                "the old bespoke envelope must be gone: {:?}",
-                delivered[0]
+            // #3279: an NdccfAnalyticsSubscriptionNotification with the consumer's own ID.
+            let notif = &delivered[0];
+            assert_eq!(notif["anaNotifCorrId"], "corr-A");
+            assert!(notif["timeStamp"].is_string());
+            assert_eq!(
+                notif["anaNotifications"],
+                serde_json::json!([{
+                    "subscriptionId": "prod-1", "eventNotifications": [{"event": "NF_LOAD"}]
+                }])
             );
+            assert_eq!(notif.as_object().unwrap().len(), 3);
 
             consumer.stop().await.expect("stop");
         });
@@ -1796,12 +1812,10 @@ mod data_management_tests {
                 ("corr-A", port_a, "NF_LOAD"),
                 ("corr-B", port_b, "UE_MOBILITY"),
             ] {
-                let resp = dccf_request_handler(
-                    SbiRequest::post("/ndccf-datamanagement/v1/subscriptions").with_body(
-                        subscribe_body(corr, &format!("http://127.0.0.1:{port}/cb"), event),
-                        "application/json",
-                    ),
-                )
+                let resp = dccf_request_handler(SbiRequest::post(ANALYTICS).with_body(
+                    subscribe_body(corr, &format!("http://127.0.0.1:{port}/cb"), event),
+                    "application/json",
+                ))
                 .await;
                 assert_eq!(resp.status, 201);
                 tokens.push(claim_producer_token(&created_id(&resp), "amf-1"));
@@ -1850,30 +1864,33 @@ mod data_management_tests {
         init();
         clear_subscriptions();
 
-        let cases: &[(&str, &str)] = &[
-            ("", "no body at all"),
-            ("not json", "unparseable"),
-            (r#"{}"#, "no members"),
+        let sub = r#""anaSub":{"eventSubscriptions":[{"event":"NF_LOAD"}]}"#;
+        let named = r#""anaNotifCorrId":"c","anaNotifUri":"http://c/cb""#;
+        let cases = [
+            (String::new(), "no body at all"),
+            ("not json".to_string(), "unparseable"),
+            ("{}".to_string(), "no attributes"),
             (
-                r#"{"notificURI":"http://c/cb","anaSub":{}}"#,
-                "missing notifCorrId",
-            ),
-            (r#"{"notifCorrId":"c","anaSub":{}}"#, "missing notificURI"),
-            (
-                r#"{"notifCorrId":"c","notifyUri":"http://c/cb","anaSub":{}}"#,
-                "the OLD bespoke key does not satisfy notificURI",
+                format!(r#"{{"anaNotifUri":"http://c/cb",{sub}}}"#),
+                "no anaNotifCorrId",
             ),
             (
-                r#"{"notifCorrId":"c","notificURI":"http://c/cb"}"#,
-                "neither anaSub nor dataSub",
+                format!(r#"{{"anaNotifCorrId":"c",{sub}}}"#),
+                "no anaNotifUri",
             ),
             (
-                r#"{"notifCorrId":"c","notificURI":"http://c/cb","anaSub":{},"dataSub":{}}"#,
-                "both anaSub and dataSub (oneOf)",
+                format!(r#"{{"notifCorrId":"c","notificURI":"http://c/cb",{sub}}}"#),
+                "the names of Nnwdaf_DataManagement",
+            ),
+            (format!("{{{named}}}"), "no anaSub"),
+            (format!(r#"{{{named},"anaSub":{{}}}}"#), "no event"),
+            (
+                format!(r#"{{{named},"dataSub":{{"amfDataSub":{{}}}}}}"#),
+                "a data subscription in the analytics collection",
             ),
         ];
         for (body, why) in cases {
-            let resp = post("/ndccf-datamanagement/v1/subscriptions", body);
+            let resp = post(ANALYTICS, &body);
             assert_eq!(resp.status, 400, "must be 400 for: {why}");
             assert_eq!(
                 resp.http.get_header("content-type").map(String::as_str),
@@ -1889,8 +1906,7 @@ mod data_management_tests {
     }
 
     /// #112 acceptance: the `201` carries the mandatory `Location` header and a
-    /// body that round-trips as the spec resource; `GET` returns the same
-    /// resource rather than a bespoke status object.
+    /// body that is the resource.
     #[test]
     fn create_returns_location_and_the_spec_resource() {
         let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
@@ -1898,7 +1914,7 @@ mod data_management_tests {
         clear_subscriptions();
 
         let resp = post(
-            "/ndccf-datamanagement/v1/subscriptions",
+            ANALYTICS,
             &subscribe_body("corr-1", "http://consumer/cb", "NF_LOAD"),
         );
         assert_eq!(resp.status, 201);
@@ -1908,31 +1924,22 @@ mod data_management_tests {
             .cloned()
             .expect("Location is required: true in the yaml");
         assert!(
-            location.starts_with(DM_SUBSCRIPTIONS_PATH),
+            location.starts_with(ANALYTICS),
             "Location must point at the individual resource, got {location}"
         );
-        let sub_id = location.rsplit('/').next().unwrap().to_string();
-        assert!(!sub_id.is_empty());
-
-        let created: data_mgmt::DataManagementSubsc =
-            serde_json::from_str(resp.http.content.as_deref().unwrap())
-                .expect("the 201 body round-trips as NnwdafDataManagementSubsc");
-        assert_eq!(created.notif_corr_id, "corr-1");
-        assert_eq!(created.notific_uri, "http://consumer/cb");
-
-        // GET returns the resource, not {"subscriptionId":..,"status":"ACTIVE"}.
-        let req = SbiRequest::get(format!("{DM_SUBSCRIPTIONS_PATH}/{sub_id}"));
-        let resp = futures_lite_block_on(dccf_request_handler(req));
-        assert_eq!(resp.status, 200);
-        let fetched: data_mgmt::DataManagementSubsc =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).expect("spec resource");
-        assert_eq!(fetched, created);
+        assert!(!location.rsplit('/').next().unwrap().is_empty());
+        let created: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(&subscribe_body("corr-1", "http://consumer/cb", "NF_LOAD"))
+                .unwrap();
+        assert_eq!(created, sent);
         clear_subscriptions();
     }
 
     /// #112 acceptance: `PUT` updates the subscription (no longer `405`), and the
-    /// change is observable on a later `GET` **and** in what the consumer
-    /// receives — the scope must be recomputed, not just the stored body.
+    /// change is seen in what the consumer receives: the scope is recomputed, not just
+    /// the stored body.
     #[test]
     fn put_updates_the_subscription_and_its_scope() {
         let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
@@ -1940,7 +1947,7 @@ mod data_management_tests {
         clear_subscriptions();
 
         let resp = post(
-            "/ndccf-datamanagement/v1/subscriptions",
+            ANALYTICS,
             &subscribe_body("corr-1", "http://consumer/cb", "NF_LOAD"),
         );
         let sub_id = resp
@@ -1952,7 +1959,7 @@ mod data_management_tests {
             .unwrap()
             .to_string();
 
-        let put = SbiRequest::put(format!("{DM_SUBSCRIPTIONS_PATH}/{sub_id}")).with_body(
+        let put = SbiRequest::put(format!("{ANALYTICS}/{sub_id}")).with_body(
             subscribe_body("corr-2", "http://consumer/other", "UE_MOBILITY"),
             "application/json",
         );
@@ -1960,28 +1967,19 @@ mod data_management_tests {
         assert_ne!(resp.status, 405, "PUT must be implemented");
         assert_eq!(resp.status, 200);
 
-        // Observable on GET.
-        let resp = futures_lite_block_on(dccf_request_handler(SbiRequest::get(format!(
-            "{DM_SUBSCRIPTIONS_PATH}/{sub_id}"
-        ))));
-        let fetched: data_mgmt::DataManagementSubsc =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(fetched.notif_corr_id, "corr-2");
-        assert_eq!(fetched.notific_uri, "http://consumer/other");
-
-        // ...and the SCOPE moved with it: the subscription now matches
-        // UE_MOBILITY and no longer matches NF_LOAD. Storing the new body while
-        // leaving the old scope in place would pass the GET assertion above.
+        // The scope moved with it: the subscription now matches UE_MOBILITY and no longer
+        // NF_LOAD.
         let stored = dccf_context_get_subscription(&sub_id).expect("stored");
         assert!(stored.scope.events.contains("UE_MOBILITY"));
         assert!(
             !stored.scope.events.contains("NF_LOAD"),
             "the old event must not linger in the recomputed scope"
         );
-        assert_eq!(stored.notif_corr_id, "corr-2");
+        assert_eq!(stored.resource.notif_corr_id, "corr-2");
+        assert_eq!(stored.resource.notif_uri, "http://consumer/other");
 
         // PUT on an unknown id is 404, not a create at a consumer-chosen id.
-        let put = SbiRequest::put(format!("{DM_SUBSCRIPTIONS_PATH}/no-such-id")).with_body(
+        let put = SbiRequest::put(format!("{ANALYTICS}/no-such-id")).with_body(
             subscribe_body("c", "http://c/cb", "NF_LOAD"),
             "application/json",
         );
@@ -2082,8 +2080,8 @@ mod data_management_tests {
             // Two consumers, same event and same target NF.
             let body = |corr: &str| {
                 serde_json::json!({
-                    "notifCorrId": corr,
-                    "notificURI": "http://consumer/cb",
+                    "anaNotifCorrId": corr,
+                    "anaNotifUri": "http://consumer/cb",
                     "targetNfId": "amf-1",
                     "anaSub": {"eventSubscriptions": [{"event": "UE_MOBILITY"}]}
                 })
@@ -2091,8 +2089,7 @@ mod data_management_tests {
             };
             for corr in ["corr-1", "corr-2"] {
                 let resp = dccf_request_handler(
-                    SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
-                        .with_body(body(corr), "application/json"),
+                    SbiRequest::post(ANALYTICS).with_body(body(corr), "application/json"),
                 )
                 .await;
                 assert_eq!(resp.status, 201);
@@ -2152,7 +2149,11 @@ mod data_management_tests {
         init();
         clear_subscriptions();
         coordination::set_coordination_for_test(None);
-        for path in [DM_SUBSCRIPTIONS_PATH, profiles::PROFILES_PATH] {
+        for path in [
+            ANALYTICS,
+            "/ndccf-datamanagement/v1/data-subscriptions",
+            profiles::PROFILES_PATH,
+        ] {
             assert_eq!(post(path, &targeted_body("corr-1")).status, 501, "{path}");
         }
         assert_eq!(dccf_context_subscription_count(), 0);
@@ -2187,12 +2188,10 @@ mod data_management_tests {
 
         futures_lite_block_on(async {
             let (consumer, port, seen) = spawn_consumer().await;
-            let resp = dccf_request_handler(
-                SbiRequest::post("/ndccf-datamanagement/v1/subscriptions").with_body(
-                    subscribe_body("corr-A", &format!("http://127.0.0.1:{port}/cb"), "NF_LOAD"),
-                    "application/json",
-                ),
-            )
+            let resp = dccf_request_handler(SbiRequest::post(ANALYTICS).with_body(
+                subscribe_body("corr-A", &format!("http://127.0.0.1:{port}/cb"), "NF_LOAD"),
+                "application/json",
+            ))
             .await;
             assert_eq!(resp.status, 201);
             let token = claim_producer_token(&created_id(&resp), "amf-1");
@@ -2303,8 +2302,7 @@ mod data_management_tests {
 
     async fn post_async(body: &str) -> SbiResponse {
         let resp = dccf_request_handler(
-            SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
-                .with_body(body.to_string(), "application/json"),
+            SbiRequest::post(ANALYTICS).with_body(body.to_string(), "application/json"),
         )
         .await;
         assert_eq!(resp.status, 201);
@@ -2328,7 +2326,7 @@ mod data_management_tests {
 
         let producer = "4e3c1518-0000-4000-8000-0000000000dc";
         let resp = post(
-            "/ndccf-datamanagement/v1/subscriptions",
+            ANALYTICS,
             &subscribe_body("corr-1", "http://consumer/cb", "NF_LOAD"),
         );
         let token = claim_producer_token(&created_id(&resp), producer);
@@ -2391,7 +2389,7 @@ mod data_management_tests {
                     notify_path(&token),
                     notify_path("0123456789abcdef0123456789abcdef"),
                     "/ndccf-datamanagement/v1/notify".to_string(),
-                    "/ndccf-datamanagement/v1/subscriptions".to_string(),
+                    ANALYTICS.to_string(),
                 ] {
                     let req = SbiRequest::post(path.clone())
                         .with_body("{}".to_string(), "application/json");
@@ -2428,7 +2426,7 @@ mod data_management_tests {
     /// scope.
     fn consumer() -> (String, data_mgmt::SubscriptionScope) {
         let resp = post(
-            "/ndccf-datamanagement/v1/subscriptions",
+            ANALYTICS,
             &subscribe_body("corr-1", "http://consumer/cb", "NF_LOAD"),
         );
         let id = created_id(&resp);
@@ -2616,8 +2614,8 @@ mod data_management_tests {
     /// A consumer subscription naming producer amf-1, so coordination claims.
     fn targeted_body(corr: &str) -> String {
         serde_json::json!({
-            "notifCorrId": corr,
-            "notificURI": "http://consumer/cb",
+            "anaNotifCorrId": corr,
+            "anaNotifUri": "http://consumer/cb",
             "targetNfId": "amf-1",
             "anaSub": {"eventSubscriptions": [{"event": "UE_MOBILITY"}]}
         })
@@ -2625,8 +2623,8 @@ mod data_management_tests {
     }
 
     fn targeted_scope() -> data_mgmt::SubscriptionScope {
-        let sub: data_mgmt::DataManagementSubsc =
-            serde_json::from_str(&targeted_body("c")).expect("body");
+        let body = serde_json::from_str(&targeted_body("c")).expect("body");
+        let sub = data_mgmt::DataManagementSubsc::parse(Collection::Analytics, &body).unwrap();
         data_mgmt::SubscriptionScope::from_subsc(&sub)
     }
 
@@ -2660,8 +2658,7 @@ mod data_management_tests {
             });
             coordinate_via(nrf_port);
             let task = tokio::spawn(dccf_request_handler(
-                SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
-                    .with_body(targeted_body("corr-1"), "application/json"),
+                SbiRequest::post(ANALYTICS).with_body(targeted_body("corr-1"), "application/json"),
             ));
             let scope = targeted_scope();
             for _ in 0..100 {
@@ -2742,8 +2739,7 @@ mod data_management_tests {
     /// create: the consumer's client went away mid-POST. Returns the consumer's id.
     async fn subscribe_then_cancel_mid_post(arrived: &tokio::sync::Notify) -> String {
         let task = tokio::spawn(dccf_request_handler(
-            SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
-                .with_body(targeted_body("corr-1755"), "application/json"),
+            SbiRequest::post(ANALYTICS).with_body(targeted_body("corr-1755"), "application/json"),
         ));
         tokio::time::timeout(Duration::from_secs(5), arrived.notified())
             .await
@@ -2842,8 +2838,7 @@ mod data_management_tests {
 
             // Consumer A claims the scope; the producer holds its create.
             let a = tokio::spawn(dccf_request_handler(
-                SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
-                    .with_body(targeted_body("corr-a"), "application/json"),
+                SbiRequest::post(ANALYTICS).with_body(targeted_body("corr-a"), "application/json"),
             ));
             tokio::time::timeout(Duration::from_secs(5), arrived.notified())
                 .await
@@ -2852,8 +2847,7 @@ mod data_management_tests {
 
             // Consumer B reuses the in-flight claim.
             let b = tokio::spawn(dccf_request_handler(
-                SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
-                    .with_body(targeted_body("corr-b"), "application/json"),
+                SbiRequest::post(ANALYTICS).with_body(targeted_body("corr-b"), "application/json"),
             ));
             assert!(eventually(|| dccf_context_subscription_count() == 2).await);
             let b_id = context::dccf_context_subscription_ids()
@@ -2910,7 +2904,7 @@ mod data_management_tests {
             let (nrf, nrf_port) = nrf_for(producer_port).await;
             coordinate_via(nrf_port);
             let resp = dccf_request_handler(
-                SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
+                SbiRequest::post(ANALYTICS)
                     .with_body(targeted_body("corr-1808"), "application/json"),
             )
             .await;
@@ -2961,7 +2955,7 @@ mod data_management_tests {
             ] {
                 coordinate_via(nrf_port);
                 let resp = dccf_request_handler(
-                    SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
+                    SbiRequest::post(ANALYTICS)
                         .with_body(targeted_body("corr-1"), "application/json"),
                 )
                 .await;
@@ -3021,8 +3015,7 @@ mod data_management_tests {
             coordinate_via(nrf_port);
             let scope = targeted_scope();
             let task = tokio::spawn(dccf_request_handler(
-                SbiRequest::post("/ndccf-datamanagement/v1/subscriptions")
-                    .with_body(targeted_body("corr-1"), "application/json"),
+                SbiRequest::post(ANALYTICS).with_body(targeted_body("corr-1"), "application/json"),
             ));
             for _ in 0..100 {
                 if context::dccf_context_holds_producer_sub(&scope) {
@@ -3071,12 +3064,10 @@ mod data_management_tests {
         futures_lite_block_on(async {
             let (gone, port, seen) =
                 stub(|_req| async move { send_not_found("no such subscription", None) }).await;
-            let resp = dccf_request_handler(
-                SbiRequest::post("/ndccf-datamanagement/v1/subscriptions").with_body(
-                    subscribe_body("corr-A", &format!("http://127.0.0.1:{port}/cb"), "NF_LOAD"),
-                    "application/json",
-                ),
-            )
+            let resp = dccf_request_handler(SbiRequest::post(ANALYTICS).with_body(
+                subscribe_body("corr-A", &format!("http://127.0.0.1:{port}/cb"), "NF_LOAD"),
+                "application/json",
+            ))
             .await;
             let id = created_id(&resp);
             let token = claim_producer_token(&id, "amf-1");
@@ -3142,9 +3133,9 @@ mod data_management_tests {
         );
     }
 
-    /// #1909: a data-management subscription is read, replaced and deleted only
+    /// #1909: a data-management subscription is replaced and deleted only
     /// by the consumer that created it; a mismatched create stores nothing.
-    /// REVERT-VERIFIED: each of the read, update and unsubscribe checks replaced
+    /// REVERT-VERIFIED: each of the update and unsubscribe checks replaced
     /// by `None` makes the matching intruder assertion fail; the create binding
     /// dropped (owner `None`) fails the owner assertion.
     #[test]
@@ -3154,9 +3145,7 @@ mod data_management_tests {
         clear_subscriptions();
         futures_lite_block_on(async {
             let body = subscribe_body("corr-1909", "http://127.0.0.1:9/cb-1909", "NF_LOAD");
-            let create = || {
-                SbiRequest::post(DM_SUBSCRIPTIONS_PATH).with_body(body.clone(), "application/json")
-            };
+            let create = || SbiRequest::post(ANALYTICS).with_body(body.clone(), "application/json");
             // A certificate and token that disagree create nothing.
             let before = context::dccf_context_subscription_count();
             let resp =
@@ -3174,9 +3163,8 @@ mod data_management_tests {
                 Some(OWNER_1909),
                 "bound to the verified certificate"
             );
-            let uri = format!("{DM_SUBSCRIPTIONS_PATH}/{id}");
+            let uri = format!("{ANALYTICS}/{id}");
             let replacement = subscribe_body("corr-1909", "http://127.0.0.1:9/hijack", "NF_LOAD");
-            intruders_get_403(|| SbiRequest::get(uri.clone()), "GET").await;
             intruders_get_403(
                 || SbiRequest::put(uri.clone()).with_body(replacement.clone(), "application/json"),
                 "PUT",
@@ -3185,7 +3173,7 @@ mod data_management_tests {
             intruders_get_403(|| SbiRequest::delete(uri.clone()), "DELETE").await;
             let held = dccf_context_get_subscription(&id).expect("still stored");
             assert_eq!(
-                held.notify_uri, "http://127.0.0.1:9/cb-1909",
+                held.resource.notif_uri, "http://127.0.0.1:9/cb-1909",
                 "nothing applied"
             );
 
@@ -3203,8 +3191,6 @@ mod data_management_tests {
                 Some(OWNER_1909),
                 "a replacement keeps its creator"
             );
-            let get = with_1909(SbiRequest::get(uri.clone()), None, Some(OWNER_1909));
-            assert_eq!(dccf_request_handler(get).await.status, 200);
             let delete = with_1909(SbiRequest::delete(uri.clone()), None, Some(OWNER_1909));
             assert_eq!(dccf_request_handler(delete).await.status, 204);
             assert!(dccf_context_get_subscription(&id).is_none());

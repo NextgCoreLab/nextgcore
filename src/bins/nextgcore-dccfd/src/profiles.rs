@@ -99,12 +99,32 @@ pub fn registered_nfs() -> BTreeSet<String> {
         .collect()
 }
 
+/// The profiles for the state file: ID, owner, resource.
+pub fn stored() -> Vec<(String, Option<String>, Value)> {
+    store()
+        .profiles
+        .iter()
+        .map(|(id, p)| (id.clone(), p.owner.clone(), p.resource.clone()))
+        .collect()
+}
+
+/// Take back what [`stored`] gave before a restart.
+pub fn restore(stored: Vec<(String, Option<String>, Value)>) {
+    let read = |(id, owner, resource)| (id, StoredProfile::new(owner, resource));
+    store().profiles.extend(stored.into_iter().map(read));
+}
+
 /// Drop the profiles of the NF instance `nf`; returns how many.
 pub fn drop_of(nf: &str) -> usize {
     let mut store = store();
     let before = store.profiles.len();
     store.profiles.retain(|_, p| p.nf_instance() != Some(nf));
-    before - store.profiles.len()
+    let dropped = before - store.profiles.len();
+    drop(store);
+    if dropped > 0 {
+        crate::state::changed();
+    }
+    dropped
 }
 
 /// Read and check an `NdccfDataCollectionProfile`.
@@ -199,6 +219,7 @@ pub fn handle_register(req: &SbiRequest) -> SbiResponse {
             Some("INSUFFICIENT_RESOURCES"),
         );
     }
+    crate::state::changed();
     log::info!("[DCCF] data collection profile {id} registered");
     SbiResponse::created()
         .with_header("Location", format!("{PROFILES_PATH}/{id}"))
@@ -232,6 +253,8 @@ pub fn handle_update(id: &str, req: &SbiRequest) -> SbiResponse {
         }
         *stored = new;
     }
+    drop(store);
+    crate::state::changed();
     SbiResponse::ok()
         .with_json_body(&profile)
         .unwrap_or_else(|_| SbiResponse::ok())
@@ -244,6 +267,8 @@ pub fn handle_deregister(id: &str, req: &SbiRequest) -> SbiResponse {
         return refused;
     }
     store.profiles.remove(id);
+    drop(store);
+    crate::state::changed();
     log::info!("[DCCF] data collection profile {id} deregistered");
     SbiResponse::no_content()
 }

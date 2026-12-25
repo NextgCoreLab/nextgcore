@@ -25,7 +25,17 @@ resolve() { # RACS ID as TS 29.571 Bytes, FORMAT: the status
 }
 entry() { sed -n 's/.*"dicEntryId":\([0-9]*\).*/\1/p' /tmp/verify-ucmf; }
 nas_one=ZwoAAHDeCQAAAKDL nas_two=ZwoAAHDeCQAAAKDb
+assign() { # TAC: the status of an Assign for a UE of this type
+  type='multipart/related; boundary=part'
+  meta="{\"typeAllocationCode\":\"$1\",\"ueRadioCapability5GS\":{\"contentId\":\"nr\"}}"
+  send POST /nucmf-uecm/v1/dic-entries "$(printf '%s\r\n' --part 'Content-Type: application/json' '' "$meta" \
+    --part 'Content-Type: application/vnd.3gpp.ngap' 'Content-Id: nr' '' capability --part--)"
+}
 case "$1" in
+  switch)
+    echo "switched $(assign 35999999)"
+    echo "normal $(assign 35123457)"
+    ;;
   list)
     echo "wrong $(provision "$(config "$one" 0c)")"
     echo "right $(provision "$(config "$one" 100202)")"
