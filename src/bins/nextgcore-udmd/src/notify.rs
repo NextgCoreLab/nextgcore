@@ -18,6 +18,7 @@
 //! [`notify_ue_context_change`] is the entry point, and is deliberately shaped so
 //! any future data-set write can call it without knowing about subscriptions.
 
+use crate::notify_queue::{Notification, Wanted};
 use serde_json::{json, Value};
 
 /// Env switch to silence both producers.
@@ -168,17 +169,37 @@ pub fn build_monitoring_report(
 // the emitted timestamp changed.
 pub use nextgcore_sbi::datetime::epoch_to_rfc3339;
 
-/// Deliver SDM and EE notifications for a UECM transition.
+/// The notifications that were queued for a transition.
+#[derive(Default)]
+pub struct Told {
+    sdm: Vec<tokio::sync::oneshot::Receiver<bool>>,
+    ee: Vec<tokio::sync::oneshot::Receiver<bool>>,
+}
+
+impl Told {
+    /// Wait until each was answered or given up: how many SDM and how many EE
+    /// notifications were answered.
+    pub async fn delivered(self) -> (usize, usize) {
+        let (mut sdm, mut ee) = (0, 0);
+        for answered in self.sdm {
+            sdm += usize::from(answered.await.unwrap_or(false));
+        }
+        for answered in self.ee {
+            ee += usize::from(answered.await.unwrap_or(false));
+        }
+        (sdm, ee)
+    }
+}
+
+/// Queue the SDM and EE notifications for a UECM transition (`notify_queue`).
 ///
-/// Best-effort by design: a subscriber that is down must not fail the UECM
-/// operation that triggered the notification, so every delivery failure is logged
-/// and the next subscriber is still attempted. Returns
-/// `(sdm_delivered, ee_delivered)` so a caller — and a test — can see what
-/// actually went out rather than assuming.
-pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usize, usize) {
+/// Called after the UDR took the write, so a consumer that reads the data set on a
+/// notification finds what it is about. It does not wait for the consumers (#2776): one
+/// that is down delays neither the UECM operation nor another consumer.
+pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> Told {
     if !notifications_enabled() {
         log::debug!("{NOTIFY_DISABLE_ENV} is set; not notifying for {supi} ({event:?})");
-        return (0, 0);
+        return Told::default();
     }
 
     let ctx = crate::context::udm_self();
@@ -192,7 +213,7 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
         ),
         Err(_) => {
             log::error!("UDM context lock poisoned; cannot notify for {supi}");
-            return (0, 0);
+            return Told::default();
         }
     };
     // The guard is dropped here, before any `.await`: holding the context lock
@@ -210,7 +231,7 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
         serving_amf
     };
 
-    let mut sdm_delivered = 0usize;
+    let mut told = Told::default();
     let changed = event.changed_data_set();
     for sub in &sdm_subs {
         // TS 29.503 §5.2.2.5.2: notify only the resources the subscriber asked
@@ -233,25 +254,15 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
             log::warn!("SDM subscription {} has no callbackReference", sub.id);
             continue;
         };
-        // #2770: it may have ended while the ones before it were told.
-        if !crate::sdm_udr::is_held(&sub.id) {
-            continue;
-        }
         let body = build_modification_notification(supi, event);
-        match crate::sbi_path::udm_sbi_send_callback_notification(callback, &body).await {
-            Ok(resp) => {
-                log::info!(
-                    "SDM ModificationNotification for {supi} ({changed}) -> {}: status={}",
-                    nextgcore_sbi::log_redact::redact_last_segment(callback),
-                    resp.status
-                );
-                sdm_delivered += 1;
-            }
-            Err(e) => log::warn!(
-                "SDM ModificationNotification to {} failed: {e}",
-                nextgcore_sbi::log_redact::redact_last_segment(callback)
-            ),
-        }
+        told.sdm.push(crate::notify_queue::send(Notification {
+            supi: supi.to_string(),
+            callback: callback.to_string(),
+            body,
+            what: format!("SDM ModificationNotification ({changed})"),
+            // #2770: it may end before its turn comes.
+            wanted: Wanted::SdmSubscription(sub.id.clone()),
+        }));
     }
 
     let now = std::time::SystemTime::now()
@@ -259,7 +270,6 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let timestamp = epoch_to_rfc3339(now);
-    let mut ee_delivered = 0usize;
     for sub in &ee_subs {
         // #1438 (TS 29.503 §5.5.2.2): a subscriber is sent only the events it
         // configured. This loop used to post every event to every subscription,
@@ -296,26 +306,16 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> (usi
             supi
         };
         let body = build_monitoring_report(ue, &reference_ids, event, &timestamp);
-        match crate::sbi_path::udm_sbi_send_callback_notification(&sub.callback_reference, &body)
-            .await
-        {
-            Ok(resp) => {
-                log::info!(
-                    "EE MonitoringReport ({}) for {supi} -> {}: status={}",
-                    event.ee_event_type(),
-                    nextgcore_sbi::log_redact::redact_last_segment(&sub.callback_reference),
-                    resp.status
-                );
-                ee_delivered += 1;
-            }
-            Err(e) => log::warn!(
-                "EE MonitoringReport to {} failed: {e}",
-                nextgcore_sbi::log_redact::redact_last_segment(&sub.callback_reference)
-            ),
-        }
+        told.ee.push(crate::notify_queue::send(Notification {
+            supi: supi.to_string(),
+            callback: sub.callback_reference.clone(),
+            body,
+            what: format!("EE MonitoringReport ({})", event.ee_event_type()),
+            wanted: Wanted::EeSubscription(sub.id.clone()),
+        }));
     }
 
-    (sdm_delivered, ee_delivered)
+    told
 }
 
 #[cfg(test)]
@@ -557,7 +557,10 @@ mod tests {
             ));
         }
 
-        let (sdm, ee) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered).await;
+        let (sdm, ee) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered)
+            .await
+            .delivered()
+            .await;
         assert_eq!(sdm, 1, "the SDM subscriber must be notified");
         assert_eq!(ee, 1, "the EE subscriber must be notified");
 
@@ -602,7 +605,10 @@ mod tests {
         }
 
         // An AMF transition must not reach it...
-        let (sdm, _) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered).await;
+        let (sdm, _) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered)
+            .await
+            .delivered()
+            .await;
         assert_eq!(
             sdm, 0,
             "a subscriber monitoring smf-data must not be woken by an AMF change"
@@ -610,7 +616,10 @@ mod tests {
         assert!(seen.lock().expect("sink").is_empty());
 
         // ...but an SMF transition must.
-        let (sdm, _) = notify_ue_context_change(supi, UeContextEvent::SmfRegistered).await;
+        let (sdm, _) = notify_ue_context_change(supi, UeContextEvent::SmfRegistered)
+            .await
+            .delivered()
+            .await;
         assert_eq!(sdm, 1);
         assert_eq!(wait_for(&seen, 1).await.len(), 1);
     }
@@ -647,7 +656,10 @@ mod tests {
         }
 
         let (sdm, ee) =
-            notify_ue_context_change("imsi-001010000000085", UeContextEvent::AmfRegistered).await;
+            notify_ue_context_change("imsi-001010000000085", UeContextEvent::AmfRegistered)
+                .await
+                .delivered()
+                .await;
         assert_eq!(sdm, 0, "another UE's SDM subscription must not be notified");
         assert_eq!(ee, 1, "an anyUE EE subscription covers every UE");
         // #1357: an `anyUE` subscription covers EVERY SUPI, so a UECM operation any
@@ -662,7 +674,10 @@ mod tests {
         // subscription is reported it too, which is right, and must not change the
         // count for this UE.
         let (_, other_ee) =
-            notify_ue_context_change("imsi-001010000000086", UeContextEvent::AmfRegistered).await;
+            notify_ue_context_change("imsi-001010000000086", UeContextEvent::AmfRegistered)
+                .await
+                .delivered()
+                .await;
         assert_eq!(other_ee, 1, "anyUE covers the other UE as well");
         let all = wait_for(&seen, 2).await;
         assert_eq!(
@@ -699,7 +714,10 @@ mod tests {
                 Vec::new(),
             ));
         }
-        let (sdm, _) = notify_ue_context_change(supi, UeContextEvent::SmfRegistered).await;
+        let (sdm, _) = notify_ue_context_change(supi, UeContextEvent::SmfRegistered)
+            .await
+            .delivered()
+            .await;
         assert_eq!(sdm, 1);
         assert_eq!(wait_for(&seen, 1).await.len(), 1);
     }
@@ -738,7 +756,10 @@ mod tests {
 
         std::env::set_var("UDM_NOTIFY_DISABLE", "1");
         assert!(!notifications_enabled());
-        let (sdm, ee) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered).await;
+        let (sdm, ee) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered)
+            .await
+            .delivered()
+            .await;
         assert_eq!((sdm, ee), (0, 0));
         assert!(
             seen.lock().expect("sink").is_empty(),
@@ -747,7 +768,7 @@ mod tests {
         std::env::remove_var("UDM_NOTIFY_DISABLE");
     }
 
-    /// #2770: a subscription that ended while another consumer was told is not told.
+    /// #2770: a subscription that ended is not told of what waited for it.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
     async fn a_subscription_that_ended_meanwhile_is_not_told_2770() {
@@ -757,7 +778,7 @@ mod tests {
         udm_context_init(64, 64);
         let supi = "imsi-001010000027720";
         clear_subscriptions_for(supi);
-        // Whoever is told first, both subscriptions end then.
+        // The subscription ends when it is told of the first change.
         let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
         server
@@ -767,14 +788,13 @@ mod tests {
             })
             .await
             .expect("consumer starts");
-        for nf in ["nf-a", "nf-b"] {
-            let callback = format!("http://127.0.0.1:{}/{nf}", addr.port());
-            let sub =
-                UdmSdmSubscription::for_supi(supi, Some(nf.into()), Some(callback), Vec::new());
-            assert!(udm_self().read().expect("ctx").sdm_subscription_insert(sub));
-        }
-        let (told, _) = notify_ue_context_change(supi, UeContextEvent::AmfRegistered).await;
-        assert_eq!(told, 1);
+        let callback = format!("http://127.0.0.1:{}/cb", addr.port());
+        let sub = UdmSdmSubscription::for_supi(supi, None, Some(callback), Vec::new());
+        assert!(udm_self().read().expect("ctx").sdm_subscription_insert(sub));
+        let first = notify_ue_context_change(supi, UeContextEvent::AmfRegistered).await;
+        let second = notify_ue_context_change(supi, UeContextEvent::SmfRegistered).await;
+        assert_eq!(first.delivered().await, (1, 0));
+        assert_eq!(second.delivered().await, (0, 0));
     }
 
     #[test]
