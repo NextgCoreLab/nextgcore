@@ -123,8 +123,9 @@ fn the_context_stays_for_an_acr_in_progress_3042() {
 /// as the source: the second has the context, under its own new ID as well.
 #[test]
 fn the_context_arrives_at_the_second_ees_3042() {
-    let _hook = relocation::lock_pull_hook();
+    // The global lock first, as in every test that takes both.
     let rig = Rig::new();
+    let _hook = relocation::lock_pull_hook();
     relocation::set_peers(relocation::test_peers());
     let (path, at_first) = register(json!({}));
     let session = json!({"easId": APP, "endPt": {"fqdn": "s-eas"}});
