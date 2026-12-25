@@ -9,7 +9,7 @@
 //! - Routes responses back to original requesters
 //!
 //! The actual HTTP/2 forwarding data path (Model C / Model D per TS 29.500
-//! §6.10, binding stickiness per §6.12, ProblemDetails error semantics) lives
+//! §6.10, routing by a binding per §6.12, ProblemDetails error semantics) lives
 //! in [`crate::proxy::ScpProxy`]; this module keeps the parsing and
 //! producer-selection helpers it builds on.
 
