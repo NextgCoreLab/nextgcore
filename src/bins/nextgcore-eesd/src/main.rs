@@ -4201,6 +4201,8 @@ mod tests {
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
     pub(super) fn signing_key() -> SigningKey {
+        // Dev, whichever test runs first: the callback URIs in these tests are plain.
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         SigningKey::from_slice(&[9u8; 32]).unwrap()
     }
 
