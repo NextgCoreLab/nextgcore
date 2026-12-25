@@ -7500,8 +7500,11 @@ mod tests {
         );
         assert_eq!(
             nextgcore_sbi::log_redact::redact_callback_tokens(cb),
-            sdm_callback_reference(supi, Some(nextgcore_sbi::log_redact::REDACTED)),
-            "the token is redacted in a log line"
+            sdm_callback_reference(
+                nextgcore_sbi::log_redact::REDACTED,
+                Some(nextgcore_sbi::log_redact::REDACTED)
+            ),
+            "the SUPI and the token are redacted in a log line"
         );
     }
 
