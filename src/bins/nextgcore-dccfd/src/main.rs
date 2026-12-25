@@ -805,13 +805,16 @@ fn bad_request(detail: &str, cause: &str) -> SbiResponse {
     nextgcore_sbi::server::send_bad_request(detail, Some(cause))
 }
 
-/// Parse and validate a subscribe/update body.
+/// Parse and validate a subscribe body, or an update body of the subscription `stored`.
 ///
 /// The error is boxed: `SbiResponse` is ~300 bytes, and a `Result` whose `Err`
 /// dwarfs its `Ok` makes every caller pay for the failure path
 /// (`clippy::result_large_err`). Same shape as eesd's `parse_json_body`.
 #[allow(clippy::result_large_err)]
-fn parse_subsc(req: &SbiRequest) -> Result<data_mgmt::DataManagementSubsc, Box<SbiResponse>> {
+fn parse_subsc(
+    req: &SbiRequest,
+    stored: Option<&data_mgmt::DataManagementSubsc>,
+) -> Result<data_mgmt::DataManagementSubsc, Box<SbiResponse>> {
     let Some(body) = req.http.content.as_deref().filter(|b| !b.trim().is_empty()) else {
         return Err(Box::new(bad_request(
             "A request body is required (NnwdafDataManagementSubsc)",
@@ -830,16 +833,18 @@ fn parse_subsc(req: &SbiRequest) -> Result<data_mgmt::DataManagementSubsc, Box<S
     sub.validate()
         .map_err(|e| Box::new(bad_request(e.detail(), "MANDATORY_IE_MISSING")))?;
     // #2905: a 201 would tell the consumer that these are done.
-    let not_done =
-        |why: &str| Box::new(coordination::Refusal::Unsupported(why.to_string()).response());
     if let Some(name) = unsupported {
-        return Err(not_done(&format!("{name} is not supported by this DCCF")));
+        let why = format!("{name} is not supported by this DCCF");
+        return Err(Box::new(coordination::Refusal::Unsupported(why).response()));
     }
-    match sub.check_window(epoch_now()) {
+    match sub.check_window(epoch_now(), stored) {
         Ok(()) => Ok(sub),
-        Err(data_mgmt::WindowError::Past) => Err(not_done(
-            "timePeriod is in the past, and this DCCF has no source of old data",
-        )),
+        Err(data_mgmt::WindowError::Past) => {
+            let why = "timePeriod is in the past, and this DCCF has no source of old data";
+            Err(Box::new(
+                coordination::Refusal::Unsupported(why.to_string()).response(),
+            ))
+        }
         Err(data_mgmt::WindowError::Incorrect) => Err(Box::new(bad_request(
             "timePeriod needs a startTime and a later stopTime",
             "OPTIONAL_IE_INCORRECT",
@@ -863,7 +868,7 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
             Ok(owner) => owner,
             Err(refused) => return *refused,
         };
-    let sub = match parse_subsc(req) {
+    let sub = match parse_subsc(req, None) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
@@ -903,6 +908,10 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
         sub_id: Some(sub_id.clone()),
     };
 
+    // The time window can end from here on, also before the claim is made. A claim
+    // that no subscription uses is then released.
+    let _claim = UnusedClaim::of(&sub_id, &scope);
+
     // TS 23.288 §5A.2: collect once, share to many. A subscription that no data can
     // come for is not kept (#2899): the consumer could not tell it from a source
     // with nothing to say.
@@ -913,6 +922,14 @@ async fn handle_dm_subscribe(req: &SbiRequest) -> SbiResponse {
     }
 
     rollback.disarm();
+    if !dccf_context_has_subscription(&sub_id) {
+        return nextgcore_sbi::server::send_error(
+            500,
+            "Internal Server Error",
+            "The subscription ended while the producer was asked",
+            Some("UNSPECIFIED_NF_FAILURE"),
+        );
+    }
     SbiResponse::created()
         .with_header("Location", format!("{DM_SUBSCRIPTIONS_PATH}/{sub_id}"))
         .with_json_body(&sub)
@@ -973,7 +990,7 @@ async fn handle_dm_update(sub_id: &str, req: &SbiRequest) -> SbiResponse {
     ) {
         return refused;
     }
-    let sub = match parse_subsc(req) {
+    let sub = match parse_subsc(req, Some(&existing.resource)) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
@@ -3013,10 +3030,10 @@ mod data_management_tests {
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // The consumer unsubscribes while the create is in flight.
+            // The subscription goes while the create is in flight: no 201 for it.
             let id = context::dccf_context_subscription_ids()[0].clone();
             assert!(remove_consumer_subscription(&id).await);
-            assert_eq!(task.await.expect("joined").status, 201);
+            assert_eq!(task.await.expect("joined").status, 500);
             let mut deleted = false;
             for _ in 0..100 {
                 deleted = seen

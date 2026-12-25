@@ -933,6 +933,80 @@ fn a_time_window_that_cannot_be_served_is_refused_2905() {
     });
 }
 
+/// A PUT late in its own window is no request for old data. One that moves the start back
+/// is, and one after the end is refused.
+#[test]
+fn an_update_late_in_its_window_is_accepted_2905() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        let mut body = request("a", mobility_of("imsi-1"));
+        body["timePeriod"] = window(-30, 3600);
+        let resource = subscribed(body.clone()).await;
+        // As if the subscription were an hour old.
+        let id = resource.rsplit('/').next().unwrap();
+        let mut stored = dccf_context_get_subscription(id).unwrap();
+        let old = window(-3600, 3600);
+        stored.resource.time_period = Some(old.clone());
+        assert!(dccf_context_store_subscription(stored));
+
+        let put = |body: &Value| call(SbiRequest::put(&resource), Some(body.clone()));
+        body["timePeriod"] = old.clone();
+        assert_eq!(put(&body).await.status, 200, "the same window");
+        body["timePeriod"]["stopTime"] = window(0, 7200)["stopTime"].clone();
+        assert_eq!(put(&body).await.status, 200, "a later end");
+        body["timePeriod"] = window(-7200, 3600);
+        assert_eq!(put(&body).await.status, 501, "an earlier start");
+        body["timePeriod"] = old;
+        body["timePeriod"]["stopTime"] = window(0, -60)["stopTime"].clone();
+        assert_eq!(put(&body).await.status, 501, "an end in the past");
+        assert_eq!(network.subscribed().len(), 1);
+    });
+}
+
+/// A window that ends while the producer has not answered yet leaves no producer
+/// subscription, for a POST and for a PUT that asks for other data.
+#[test]
+fn a_window_that_ends_during_the_create_leaves_no_producer_subscription() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        network.state().delay = Duration::from_millis(300);
+        let mut body = request("a", mobility_of("imsi-1"));
+        body["timePeriod"] = window(-1, 100);
+        let post = tokio::spawn(subscribe(body.clone()));
+        assert!(eventually(|| network.subscribed().len() == 1).await);
+        end_windows(epoch_now() + 200);
+        assert_eq!(post.await.unwrap().status, 500);
+        assert_eq!(dccf_context_subscription_count(), 0);
+        assert_eq!(dccf_context_producer_sub_count(), 0);
+        assert!(eventually(|| network.deleted().len() == 1).await);
+
+        let resource = subscribed(body.clone()).await;
+        body["anaSub"] = request("a", mobility_of("imsi-2"))["anaSub"].clone();
+        let put = tokio::spawn(call(SbiRequest::put(resource), Some(body)));
+        assert!(eventually(|| network.subscribed().len() == 3).await);
+        end_windows(epoch_now() + 200);
+        assert_eq!(put.await.unwrap().status, 404);
+        assert_eq!(dccf_context_producer_sub_count(), 0);
+        assert!(eventually(|| network.deleted().len() == 3).await);
+    });
+}
+
+/// The window can also end between the storing of the subscription and the claim.
+#[test]
+fn a_claim_without_its_subscription_is_released() {
+    with_network(&[("nwdaf-1", "NWDAF")], |network| async move {
+        let sub: data_mgmt::DataManagementSubsc =
+            serde_json::from_value(request("a", mobility_of("imsi-1"))).unwrap();
+        let scope = coordination::resolve_scope(&sub).await.unwrap();
+        let claim = UnusedClaim::of("gone", &scope);
+        coordination::ensure_producer_subscription("gone", &scope, &sub)
+            .await
+            .unwrap();
+        assert_eq!(dccf_context_producer_sub_count(), 1);
+        drop(claim);
+        assert_eq!(dccf_context_producer_sub_count(), 0);
+        assert!(eventually(|| network.deleted().len() == 1).await);
+    });
+}
+
 /// #2905: data is sent inside the window only. At its end the consumer is told, and the
 /// producer subscription goes unless another consumer uses it.
 #[test]

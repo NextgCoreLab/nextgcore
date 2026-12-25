@@ -155,20 +155,24 @@ impl DataManagementSubsc {
         Ok(Some((start, stop)))
     }
 
-    /// Check `timePeriod` of a request that came at `now`.
-    pub fn check_window(&self, now: i64) -> Result<(), WindowError> {
-        match self.time_window()? {
-            Some((start, stop)) if start < now - WINDOW_START_TOLERANCE_SECS || stop <= now => {
-                Err(WindowError::Past)
-            }
-            _ => Ok(()),
+    /// Check `timePeriod` of a request that came at `now`. `stored` is the subscription
+    /// that it replaces: a window that keeps its start asks for no old data.
+    pub fn check_window(&self, now: i64, stored: Option<&Self>) -> Result<(), WindowError> {
+        let Some((start, stop)) = self.time_window()? else {
+            return Ok(());
+        };
+        let kept = matches!(stored.map(Self::time_window), Some(Ok(Some((s, _)))) if s == start);
+        if stop <= now || (start < now - WINDOW_START_TOLERANCE_SECS && !kept) {
+            return Err(WindowError::Past);
         }
+        Ok(())
     }
 
     /// Whether data of `now` is asked for.
     pub fn wants_data_of(&self, now: i64) -> bool {
         !matches!(self.time_window(), Ok(Some((start, stop))) if now < start || now >= stop)
     }
+
     /// Enforce the yaml's `required` and `oneOf` constraints.
     ///
     /// Empty strings count as absent. serde deserialises `{"notifCorrId": ""}`
