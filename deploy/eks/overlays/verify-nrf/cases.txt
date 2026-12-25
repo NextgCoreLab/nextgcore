@@ -3,13 +3,15 @@
 #   name     of the request
 #   case     the VERIFY_CASE that sends it
 #   resource disc: NF discovery (TS 29.510 §6.2.3.2.3.1); rest:<name>: the whole result of
-#            the search of that request, by its searchId (§6.2.3.4.2.1); otherwise the name
+#            the search of that request, by its searchId (§6.2.3.4.2.1); token: an access token
+#            request (§6.3.5.2.2), its query is the form; otherwise the name
 #            of the NF whose profile is read (§6.1.3.3.3.1)
 #   query    its parameters; scenario.sh percent-encodes the values
 #   answer   each NF in the answer by its nfInstanceName, sorted. After it, its services by
 #            the attribute that has them (array: nfServices, map: nfServiceList), and the
 #            slices of the profile as sst or sst-sd; - is an empty answer. "of N" is
-#            numNfInstComplete
+#            numNfInstComplete. For a token its audience, all of a type or NFs by name, or
+#            the error
 #
 # name           case           resource  query  answer
 map-as-array     service-map    disc      target-nf-type=AUSF&requester-nf-type=AMF&service-names=nausf-auth  array-only array=nausf-auth + map-only array=nausf-auth
@@ -51,3 +53,8 @@ access-claimed   access         disc      target-nf-type=BSF&requester-nf-type=N
 cut-first        cut            disc      target-nf-type=UDR&requester-nf-type=UDM&snssais=[{"sst":27}]&limit=2  kept-1 slices=27 + kept-2 slices=27 of 3
 cut-rest         cut            rest:cut-first -  kept-1 slices=27 + kept-2 slices=27 + kept-3 slices=27
 cut-not          cut            disc      target-nf-type=UDR&requester-nf-type=UDM&snssais=[{"sst":27}]  kept-1 slices=27 + kept-2 slices=27 + kept-3 slices=27
+token-some       token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-27&scope=ngmlc-loc  token for any-slice
+token-all        token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-28&scope=ngmlc-loc  token for all GMLC
+token-none       token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-27&scope=ngmlc-other  refused unauthorized_client
+token-slice      token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-28&scope=ngmlc-loc&requesterSnssaiList=[{"sst":27}]  refused unauthorized_client
+token-plmn       token          token     grant_type=client_credentials&nfType=NSSF&targetNfType=GMLC&nfInstanceId=in-28&scope=ngmlc-loc&requesterPlmn={"mcc":"001","mnc":"01"}  refused invalid_request

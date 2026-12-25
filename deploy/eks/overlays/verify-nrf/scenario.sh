@@ -18,6 +18,8 @@
 #                         registered requester count before those it sends.
 #   cut            #2701  An answer cut by `limit` has the number of NFs that matched, and its
 #                         searchId gives them all, without one that fails the filter.
+#   token          #2709  A token for an NF type names the producers that allow the consumer when
+#                         others do not. A request beyond the registered profile gets none.
 #
 # cases.txt has the requests of each case and the answers. A case that fails does not stop
 # the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.
@@ -27,7 +29,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="service-map allowed-types slices dnn subscribers access cut"
+CASES="service-map allowed-types slices dnn subscribers access cut token"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,23 +54,25 @@ try:
 except (OSError, ValueError, KeyError, TypeError):
     print("none")' "${S}/$1.json"
 }
-# ask NAME RESOURCE QUERY: the answer into $S/NAME.json.
+# ask NAME RESOURCE QUERY: the answer into $S/NAME.json. Of an access token only its claims.
 ask() {
-  local path=/nnrf-disc/v1/nf-instances parts part args=()
+  local path=/nnrf-disc/v1/nf-instances parts part args=() get=-G
   case "$2" in
     disc) ;;
+    token) path=/oauth2/token get="" ;;
     rest:*) path="/nnrf-disc/v1/searches/$(search_id "${2#*:}")/complete" ;;
     *) path="/nnrf-nfm/v1/nf-instances/$(id "$2")" ;;
   esac
   if [[ "$3" != - ]]; then
     IFS='&' read -ra parts <<<"$3"
     for part in "${parts[@]}"; do
-      [[ "${part}" != *-nf-instance-id=* ]] || part="${part%%=*}=$(id "${part#*=}")"
+      [[ "${part}" != *-nf-instance-id=* && "${part}" != nfInstanceId=* ]] || part="${part%%=*}=$(id "${part#*=}")"
       args+=(--data-urlencode "${part}")
     done
   fi
-  "${K[@]}" exec deploy/nrf-verify -c nrf -- curl -sS --http2-prior-knowledge --max-time 10 -G \
-    ${args[@]+"${args[@]}"} "http://127.0.0.1:7777${path}" >"${S}/$1.json" 2>"${S}/$1.err" </dev/null
+  "${K[@]}" exec deploy/nrf-verify -c nrf -- curl -sS --http2-prior-knowledge --max-time 10 ${get:+"${get}"} \
+    ${args[@]+"${args[@]}"} "http://127.0.0.1:7777${path}" 2>"${S}/$1.err" </dev/null \
+    | sed -E 's/("access_token":")[^".]*\.([^".]*)\.[^"]*/\1-.\2.-/' >"${S}/$1.json"
 }
 
 "${K[@]}" rollout status deployment/nrf-verify --timeout=180s >/dev/null || die "nrf-verify did not become ready"
