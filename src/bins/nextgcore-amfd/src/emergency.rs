@@ -429,6 +429,14 @@ impl EmergencyHandler {
         self.active_contexts.remove(&amf_ue_ngap_id).is_some()
     }
 
+    /// The emergency context of `amf_ue_ngap_id` is `context` again, or there is none again.
+    pub fn put_back(&mut self, amf_ue_ngap_id: u64, context: Option<EmergencyContext>) {
+        match context {
+            Some(context) => self.active_contexts.insert(amf_ue_ngap_id, context),
+            None => self.active_contexts.remove(&amf_ue_ngap_id),
+        };
+    }
+
     /// Move the emergency context recorded for `old_id` to `new_id`, the AMF-UE-NGAP-ID
     /// the UE's context moved to (a return from CM-IDLE on a new NG connection). Nothing
     /// is recorded for `old_id`: nothing changes, and a context under `new_id` stays.

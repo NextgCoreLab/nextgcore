@@ -9,18 +9,23 @@
 #             visited SEPP, but is of the CA of 002-02)
 #   status    the HTTP status; tls: the server ended the TLS handshake
 #   cause     the cause of the ProblemDetails
-#   via       the SEPPs in the Via header of the answer: both, home
+#   via       the SEPPs in the Via header of the answer: both, home, visited
 #   location  nrf: the subscription that the NRF created; redirect: the URI that the NF
 #             redirects to, unchanged
-#   arrived   what the home NF got unchanged: the query, the body
+#   arrived   what the home NF got unchanged: the query, the body, or the path, which has a
+#             SUPI in it
 #   target    how many requests the home NFs got
 #   why       a part of the answer's detail or of the home SEPP's log
 #
 # - is none. After each request the visited SEPP's own subscription is sent (direct),
 # which must be accepted: a refused request differs from it in one thing.
 #
-# The case prins has the SEPPs in PRINS mode; `all` runs it last, with new pods. There the
-# subscription after each request is one of an NF through both SEPPs (prins-post).
+# The case prins has the SEPPs in PRINS mode, with new pods. There the subscription after
+# each request is one of an NF through both SEPPs (prins-post).
+#
+# In the cases recovery-* the visited SEPP starts first. The home SEPP is replaced by a new
+# pod after *-late. In TLS mode the next request gets its refusal, and the one after it
+# goes through; in PRINS mode the visited SEPP sends the refused request again itself.
 #
 # name              case         to     cert      status  cause                            via   location  arrived  target  why
 get                 forward      sepps  nf        200     -                                both  -         query    1       -
@@ -36,9 +41,15 @@ redirect-307        redirect     sepps  nf        307     -                     
 redirect-308        redirect     sepps  nf        308     -                                both  redirect  body     1       -
 multipart           multipart    sepps  nf        204     -                                both  -         body     1       -
 prins-get           prins        sepps  nf        200     -                                both  -         query    1       N32-f PRINS request verified: GET
+prins-path          prins        sepps  nf        404     NF_NOT_FOUND                     both  -         path     1       N32-f PRINS request verified: GET nnrf-nfm
 prins-post          prins        sepps  nf        201     -                                both  nrf       body     1       N32-f PRINS request verified: POST
 prins-redirect-307  prins        sepps  nf        307     -                                both  redirect  body     1       N32-f PRINS request verified: POST
 prins-redirect-308  prins        sepps  nf        308     -                                both  redirect  body     1       N32-f PRINS request verified: POST
 prins-multipart     prins        sepps  nf        204     -                                both  -         body     1       N32-f PRINS request verified: POST nudm-uecm
 prins-direct        prins        home   visited   403     CONTEXT_NOT_FOUND                -     -         -        0       No established N32-c context with TLS
 prins-tls-offer     prins        home   visited   403     NEGOTIATION_NOT_ALLOWED          -     -         -        0       No mutually supported security capability
+recovery-tls-late     recovery-tls    sepps  nf  201  -                  both  nrf  body  1  -
+recovery-tls-gone     recovery-tls    sepps  nf  403  CONTEXT_NOT_FOUND  visited  -  -  0  No established N32-c context
+recovery-tls-again    recovery-tls    sepps  nf  201  -                  both  nrf  body  1  -
+recovery-prins-late   recovery-prins  sepps  nf  201  -                  both  nrf  body  1  N32-f PRINS request verified: POST
+recovery-prins-again  recovery-prins  sepps  nf  201  -                  both  nrf  body  1  N32-f PRINS request verified: POST

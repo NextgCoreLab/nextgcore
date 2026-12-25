@@ -1,0 +1,166 @@
+# The SCP of verify-scp and all that it talks to, in one pod. Everything listens on the
+# pod's loopback and without TLS, the NRFs too: they belong to this test alone and serve
+# no other pod. scenario.sh runs curl in the pod. The producers are NRFs because an NRF
+# needs no other NF, and answers a creation, a read and a deletion.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scp-verify
+  labels:
+    app.kubernetes.io/name: scp-verify
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: scp-verify
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: scp-verify
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      containers:
+        - name: scp
+          image: nextgcore-rust/scp:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--sbi-addr"
+            - "127.0.0.1"
+            - "--sbi-port"
+            - "7790"
+            - "--nrf-uri"
+            - "http://127.0.0.1:7777"
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: NF_HEALTH_PORT
+              value: "7790"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+        # The NRF of the SCP.
+        - name: nrf
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c"]
+          # A copy, as the NRF writes its state file.
+          args:
+            - >-
+              cp /verify/profiles.json /state/nrf.json &&
+              exec nf-binary --sbi-addr 127.0.0.1
+              --state-file /state/nrf.json
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: NF_HEALTH_PORT
+              value: "7777"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: profiles
+              mountPath: /verify
+              readOnly: true
+            - name: state
+              mountPath: /state
+        - name: producer-7801
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--sbi-addr"
+            - "127.0.0.1"
+            - "--sbi-port"
+            - "7801"
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: NF_HEALTH_PORT
+              value: "7801"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+        - name: producer-7802
+          image: nextgcore-rust/nrf:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--sbi-addr"
+            - "127.0.0.1"
+            - "--sbi-port"
+            - "7802"
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: NF_HEALTH_PORT
+              value: "7802"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      volumes:
+        - name: profiles
+          configMap:
+            name: verify-scp-profiles
+        - name: state
+          emptyDir: {}

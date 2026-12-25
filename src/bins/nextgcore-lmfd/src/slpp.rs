@@ -383,6 +383,20 @@ pub enum Uplink {
 }
 
 impl Uplink {
+    /// What the message is, for a log line: without the Application Layer IDs, which
+    /// identify the user (#3096).
+    pub fn kind(&self) -> String {
+        match self {
+            Self::Capabilities { .. } => "ProvideCapabilities".to_string(),
+            Self::Location { sl_rtt_error, .. } => {
+                format!("ProvideLocationInformation, SL-RTT error {sl_rtt_error:?}")
+            }
+            Self::AssistanceRequest { .. } => "RequestAssistanceData".to_string(),
+            Self::Ended { what, .. } => what.to_string(),
+            Self::Other { .. } => "another message".to_string(),
+        }
+    }
+
     /// The transaction the message belongs to.
     pub fn transaction(&self) -> Option<u8> {
         match self {
@@ -666,8 +680,9 @@ impl SlRttStore {
 pub fn range_for(target: &str, reporter: &[u8], peer: &[u8]) -> Option<f64> {
     if !app_id_bindings().is_bound_to(reporter, target) {
         log::warn!(
-            "SLPP ranging for {target}: its report names an applicationLayerID the network \
-             does not map to it; no range"
+            "SLPP ranging for {ue}: its report names an applicationLayerID the network \
+             does not map to it; no range",
+            ue = crate::log_ue::ue_ref(target)
         );
         return None;
     }

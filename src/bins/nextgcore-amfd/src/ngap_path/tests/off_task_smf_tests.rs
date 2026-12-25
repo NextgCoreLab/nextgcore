@@ -2377,7 +2377,7 @@ async fn a_release_before_the_connected_report_reports_no_idle_1645() {
         server
             .handle_initial_ue_message(
                 1,
-                &service_request_initial_ue(protected_service_request([0; 4], old as u32)),
+                &service_request_initial_ue(next_service_request(1, old as u32)),
             )
             .await
             .expect("handled");

@@ -294,21 +294,34 @@ pub fn forward_n32f_request(
     })
 }
 
-/// Build a PRINS protection context for a peer node from the N32-f
-/// security material established during the N32-c handshake.
-/// Copies the data out of the context locks (no guard is held afterwards).
+/// The PRINS context to protect the next request to a peer node with.
 pub fn build_prins_context(node_id: u64) -> Option<crate::prins::PrinsContext> {
+    prins_context_of(node_id, |node| node.sending_context().cloned())
+}
+
+/// The PRINS context of a peer node with the ID that this SEPP gave it.
+pub fn prins_context_with_id(node_id: u64, id: &str) -> Option<crate::prins::PrinsContext> {
+    prins_context_of(node_id, |node| node.context_with_id(id).cloned())
+}
+
+/// The PRINS context from the N32-f security material that `choose` takes from a
+/// peer node, established during the N32-c handshake. No guard is held
+/// afterwards; the SEQ counters and replay windows are shared, not copied.
+fn prins_context_of(
+    node_id: u64,
+    choose: impl Fn(&crate::context::SeppNode) -> Option<crate::context::N32fSecurityInfo>,
+) -> Option<crate::prins::PrinsContext> {
     let ctx = sepp_self();
-    let (security, local_fqdn, local_plmns, peer_plmns) = {
+    let (security, own_side, local_fqdn, local_plmns, peer_plmns) = {
         let context = ctx.read().ok()?;
         let node = context.node_find(node_id)?;
-        let security = node.n32f_security.clone()?;
+        let security = choose(&node)?;
         let local_fqdn = context.sender.clone().unwrap_or_default();
         let local_plmns = context.serving_plmn_ids.clone();
         let peer_plmns = node.plmn_ids.clone();
-        (security, local_fqdn, local_plmns, peer_plmns)
+        let own_side = context.peer_policy.intermediaries_of(&node.receiver);
+        (security, own_side, local_fqdn, local_plmns, peer_plmns)
     };
-    let enc_profiles = security.enc_profiles;
     // sepp-12: the negotiated JWE enc profile (A128GCM/A256GCM) selects the
     // session-key length used for the JWE.
     let jwe_enc = crate::jose::JweEnc::from_name(&security.jwe_cipher_suite)
@@ -321,24 +334,16 @@ pub fn build_prins_context(node_id: u64) -> Option<crate::prins::PrinsContext> {
         security.kid,
         local_fqdn,
     );
+    prins_ctx.seq = security.seq;
     prins_ctx.jwe_enc = jwe_enc;
     // sepp-09: stamp our serving PLMN-IDs on messages we originate, and verify
     // received messages against the peer's PLMN-IDs bound to this N32-f context.
     prins_ctx.local_plmn_ids = local_plmns;
     prins_ctx.peer_plmn_ids = peer_plmns;
-    // Drive the encryption profile set from the NEGOTIATED data-type policy
-    // (TS 29.573 §6.1.5.2); the constructor's default profiles are only the
-    // local capability advertisement. An empty set (no policy negotiated)
-    // keeps the defaults for backward compatibility.
-    if !enc_profiles.is_empty() {
-        prins_ctx.profiles = enc_profiles;
-    }
-    // Install our asymmetric signing identity (for the first modificationsBlock
-    // entry) and the registered peer/IPX verifying keys (TS 33.501 §13.2.4.6).
-    if let Some(key) = crate::prins::local_signing_key() {
-        prins_ctx.local_signing_key = Some(key);
-    }
-    prins_ctx.peer_verifying_keys = crate::prins::all_verifying_keys();
+    // The keys that came with this context (TS 33.501 §13.2.4.7).
+    prins_ctx.peer_verifying_keys = security.verifying_keys;
+    prins_ctx.peer_modifiable = security.modifiable;
+    prins_ctx.own_side = own_side;
     Some(prins_ctx)
 }
 

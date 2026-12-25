@@ -7,7 +7,8 @@ DIR has, of the request NAME and the subscription sent after it (NAME.after):
 
   NAME.txt, NAME.after.txt   the answer with its headers and curl's own line
   NAME.sent                  what identifies the body that was sent: the callback URI of
-                             a subscription, or sha256=<hash> or parts=<hash>
+                             a subscription, or sha256=<hash> or parts=<hash>; or
+                             path=<the last segment of the path>
   NAME.nrf, NAME.target      what the two home NFs logged in the meantime
   NAME.sepp                  what the home SEPP logged in the meantime
 
@@ -22,7 +23,7 @@ import sys
 
 SEPP = '2.0 SEPP-sepp.5gc.mnc{}.mcc{}.3gppnetwork.org'
 HOME, VISITED = SEPP.format('070', '999'), SEPP.format('001', '001')
-VIA = {f'{HOME}, {VISITED}': 'both', HOME: 'home', None: '-'}
+VIA = {f'{HOME}, {VISITED}': 'both', HOME: 'home', VISITED: 'visited', None: '-'}
 SUBSCRIPTIONS = '/nnrf-nfm/v1/subscriptions'
 REDIRECT = 'https://udm2.5gc.mnc070.mcc999.3gppnetwork.org:7444' + SUBSCRIPTIONS
 # curl's exit codes for a connection that the server ends in the TLS handshake. With
@@ -83,6 +84,9 @@ def seen(directory, name, why):
         arrived = 'query'
     elif sent and (body.get('nfStatusNotificationUri') == sent or sent in target.split()):
         arrived = 'body'
+    elif sent.startswith('path=') and body.get('detail') == f'NF instance {sent[5:]} not found':
+        # Only the NRF writes this; it logs such a request at debug level.
+        arrived, requests = 'path', requests + 1
     detail = str(body.get('detail', '-'))
     if why != '-' and why in detail + '\n' + read(directory, f'{name}.sepp'):
         detail = why

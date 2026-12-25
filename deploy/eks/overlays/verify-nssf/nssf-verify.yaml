@@ -1,0 +1,56 @@
+# The NSSF that verify-nssf asks. It listens on the pod's loopback only: scenario.sh runs
+# curl in the pod.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nssf-verify
+  labels:
+    app.kubernetes.io/name: nssf-verify
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nssf-verify
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nssf-verify
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      containers:
+        - name: nssf
+          image: nextgcore-rust/nssf:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/verify/nssf.yaml"]
+          env:
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/nf-healthcheck"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /verify
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: verify-nssf-config
