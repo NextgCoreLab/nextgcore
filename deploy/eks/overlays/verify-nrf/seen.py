@@ -28,6 +28,7 @@ body = sys.stdin.read()
 try:
     answer = json.loads(body)
     found = answer['nfInstances'] if 'nfInstances' in answer else [answer]
-    print(' + '.join(sorted(map(tell, found))) or '-')
+    told = ' + '.join(sorted(map(tell, found))) or '-'
+    print(told + (f" of {answer['numNfInstComplete']}" if 'numNfInstComplete' in answer else ''))
 except (ValueError, KeyError, TypeError, AttributeError):
     print('none:', ' '.join(body.split())[:200])

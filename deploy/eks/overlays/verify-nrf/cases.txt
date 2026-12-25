@@ -2,12 +2,14 @@
 #
 #   name     of the request
 #   case     the VERIFY_CASE that sends it
-#   resource disc: NF discovery (TS 29.510 §6.2.3.2.3.1); otherwise the name of the NF
-#            whose profile is read (§6.1.3.3.3.1)
+#   resource disc: NF discovery (TS 29.510 §6.2.3.2.3.1); rest:<name>: the whole result of
+#            the search of that request, by its searchId (§6.2.3.4.2.1); otherwise the name
+#            of the NF whose profile is read (§6.1.3.3.3.1)
 #   query    its parameters; scenario.sh percent-encodes the values
 #   answer   each NF in the answer by its nfInstanceName, sorted. After it, its services by
 #            the attribute that has them (array: nfServices, map: nfServiceList), and the
-#            slices of the profile as sst or sst-sd; - is an empty answer
+#            slices of the profile as sst or sst-sd; - is an empty answer. "of N" is
+#            numNfInstComplete
 #
 # name           case           resource  query  answer
 map-as-array     service-map    disc      target-nf-type=AUSF&requester-nf-type=AMF&service-names=nausf-auth  array-only array=nausf-auth + map-only array=nausf-auth
@@ -38,3 +40,14 @@ chf-other-supi   subscribers    disc      target-nf-type=CHF&requester-nf-type=S
 chf-other-gpsi   subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&gpsi=msisdn-99123  -
 pcf-supi         subscribers    disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=policy&supi=imsi-999700000000150  policy
 pcf-other-supi   subscribers    disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=policy&supi=imsi-999700000000200  -
+access-unknown   access         disc      target-nf-type=BSF&requester-nf-type=NSSF  -
+access-slice     access         disc      target-nf-type=BSF&requester-nf-type=NSSF&requester-snssais=[{"sst":27}]  for-slice + two-levels
+access-plmn      access         disc      target-nf-type=BSF&requester-nf-type=NSSF&requester-plmn-list=[{"mcc":"001","mnc":"01"}]  for-plmn
+access-own-plmn  access         disc      target-nf-type=BSF&requester-nf-type=NSSF&requester-plmn-list=[{"mcc":"999","mnc":"70"}]  for-plmn
+access-domain    access         disc      target-nf-type=BSF&requester-nf-type=NSSF&requester-nf-instance-fqdn=nssf1.core.example.org  for-domain
+access-service   access         disc      target-nf-type=BSF&requester-nf-type=NSSF&service-names=nbsf-management&requester-snssais=[{"sst":28}]  two-levels array=nbsf-management
+access-by-id     access         disc      target-nf-type=BSF&requester-nf-type=NSSF&requester-nf-instance-id=in-27  for-slice + two-levels
+access-claimed   access         disc      target-nf-type=BSF&requester-nf-type=NSSF&requester-nf-instance-id=in-28&requester-snssais=[{"sst":27}]  -
+cut-first        cut            disc      target-nf-type=UDR&requester-nf-type=UDM&snssais=[{"sst":27}]&limit=2  kept-1 slices=27 + kept-2 slices=27 of 3
+cut-rest         cut            rest:cut-first -  kept-1 slices=27 + kept-2 slices=27 + kept-3 slices=27
+cut-not          cut            disc      target-nf-type=UDR&requester-nf-type=UDM&snssais=[{"sst":27}]  kept-1 slices=27 + kept-2 slices=27 + kept-3 slices=27
