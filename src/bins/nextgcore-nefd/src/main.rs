@@ -1344,6 +1344,7 @@ async fn handle_monitoring_subscription_create_inner(
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
+    let offered = data.clone();
     // #2636, #3020, TS 29.122 §5.2.7: the features common to the AF and this NEF,
     // and only what this NEF does, are what the 201 says, what is stored and what
     // the notifications follow.
@@ -1388,12 +1389,20 @@ async fn handle_monitoring_subscription_create_inner(
         Some(s) if !s.is_empty() => s.to_string(),
         _ => return send_bad_request("monitoringType is mandatory", Some("MANDATORY_IE_MISSING")),
     };
+    // #3021, TS 29.122 §4.4.2.2.1. The enumeration is open, so a type that this NEF does
+    // not know is one that it does not serve.
     if !SUPPORTED_MONITORING_TYPES.contains(&monitoring_type.as_str()) {
+        return send_error(
+            500,
+            "Internal Server Error",
+            &format!("this NEF serves the monitoring types {SUPPORTED_MONITORING_TYPES:?}"),
+            Some("EVENT_UNSUPPORTED"),
+        );
+    }
+    if !t8_features::has_event_feature(&offered, &monitoring_type).unwrap_or_default() {
         return send_bad_request(
-            &format!(
-                "unsupported monitoringType '{monitoring_type}' (supported: {SUPPORTED_MONITORING_TYPES:?})"
-            ),
-            Some("MANDATORY_IE_INCORRECT"),
+            &format!("supportedFeatures has not the feature of {monitoring_type}"),
+            Some("EVENT_FEATURE_MISMATCH"),
         );
     }
 
@@ -5222,22 +5231,59 @@ mod tests {
         assert_eq!(response.status, 400, "missing monitoringType must be 400");
     }
 
+    /// #3021, TS 29.122 §4.4.2.2.1: an event that this NEF does not serve is a 500, and
+    /// one whose feature the AF leaves out of its `supportedFeatures` a 400.
     #[test]
-    fn monitoring_create_unsupported_monitoring_type_returns_400() {
-        let request = monitoring_request(serde_json::json!({
-            "monitoringType": "AVAILABILITY_AFTER_DDN_FAILURE",
-            "monitorExpireTime": "2099-01-01T00:00:00Z",
-            "notificationDestination": "http://af.example.com/cb",
-        }));
-        let response = block_on(handle_monitoring_subscription_create(
-            "af1",
-            &request,
-            NorthboundApi::T8MonitoringEvent,
-        ));
-        assert_eq!(response.status, 400);
-        let body: serde_json::Value =
-            serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
-        assert_eq!(body["cause"], "MANDATORY_IE_INCORRECT");
+    fn monitoring_create_tells_an_unserved_event_from_a_missing_feature_3021() {
+        let refusal = |monitoring_type: &str, features: Option<&str>| {
+            let mut body = serde_json::json!({
+                "monitoringType": monitoring_type,
+                "monitorExpireTime": "2099-01-01T00:00:00Z",
+                "notificationDestination": "http://af.example.com/cb",
+                "supi": "no/identity",
+            });
+            if let Some(features) = features {
+                body["supportedFeatures"] = serde_json::json!(features);
+            }
+            let response = block_on(handle_monitoring_subscription_create(
+                "af1",
+                &monitoring_request(body),
+                NorthboundApi::T8MonitoringEvent,
+            ));
+            let body: serde_json::Value =
+                serde_json::from_str(response.http.content.as_deref().unwrap()).unwrap();
+            (response.status, body["cause"].as_str().unwrap().to_string())
+        };
+        for unserved in ["ROAMING_STATUS", "NUM_OF_REGD_UES", "SOMETHING_NEW"] {
+            for features in [None, Some("10"), Some("FFFFFFFFFFFF")] {
+                let (status, cause) = refusal(unserved, features);
+                assert_eq!((status, cause.as_str()), (500, "EVENT_UNSUPPORTED"));
+            }
+        }
+        for (event, others) in [
+            ("LOSS_OF_CONNECTIVITY", "FFFFFFFE"),
+            ("UE_REACHABILITY", "FFFFFFFD"),
+            ("LOCATION_REPORTING", "FFFDFFFB"),
+            ("LOCATION_REPORTING", "0"),
+        ] {
+            let (status, cause) = refusal(event, Some(others));
+            assert_eq!(
+                (status, cause.as_str()),
+                (400, "EVENT_FEATURE_MISMATCH"),
+                "{event} {others}"
+            );
+        }
+        // These get past it, to the check of the identity.
+        for (event, features) in [
+            ("LOSS_OF_CONNECTIVITY", Some("1")),
+            ("UE_REACHABILITY", Some("2")),
+            ("LOCATION_REPORTING", Some("4")),
+            ("LOCATION_REPORTING", Some("20000")),
+            ("LOCATION_REPORTING", None),
+        ] {
+            let (status, cause) = refusal(event, features);
+            assert_eq!((status, cause.as_str()), (400, "MANDATORY_IE_INCORRECT"));
+        }
     }
 
     #[test]
@@ -6005,7 +6051,7 @@ mod tests {
                 body["supportedFeatures"] = features;
                 nef_sbi_request_handler(monitoring_request(body))
             };
-            for (offered, common) in [("C0000004", "40000004"), ("80000000", "0")] {
+            for (offered, common) in [("C0000004", "40000004"), ("80000004", "4")] {
                 let created = create(serde_json::json!(offered)).await;
                 assert_eq!(created.status, 201);
                 assert_eq!(json_of_2637(&created)["supportedFeatures"], common);
@@ -6016,7 +6062,7 @@ mod tests {
                     .subscription_find(&id)
                     .unwrap()
                     .raw;
-                assert_eq!(location_info::en_nb1(&raw), common != "0", "{raw}");
+                assert_eq!(location_info::en_nb1(&raw), common != "4", "{raw}");
             }
             let before = requests_2102(&seen, "POST").len();
             assert_eq!(create(serde_json::json!("xyz")).await.status, 400);

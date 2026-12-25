@@ -6,6 +6,8 @@
 #                    refuses it.
 #   areas     #3100  With an object tracked in front of one SenE, the other SenE that covers
 #                    the requested area stays active. A SenE far from the area is idle.
+#   notch     #3103  An area in the opening of a U-shaped allowed area is refused, one in
+#                    an arm of the U is accepted.
 #
 # A case that fails does not stop the other. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. in-pod.sh sends the requests in the pod of the SenF.
@@ -14,7 +16,7 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CASE="${VERIFY_CASE:-all}"
-CASES="altitude areas"
+CASES="altitude areas notch"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 say() { printf '[scenario] %s\n' "$*"; }
@@ -38,6 +40,12 @@ areas() {
   want out IDLE
   want tracked 1
   seen="one object tracked, both SenEs of the area active, the far one idle"
+}
+notch() {
+  want notch 403
+  want cause AREA_NOT_ALLOWED
+  want arm 201
+  seen="the opening of the U is refused, its arm is accepted"
 }
 
 "${K[@]}" rollout status deployment/senf --timeout=180s >/dev/null || die "senf did not become ready"

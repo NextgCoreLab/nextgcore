@@ -290,11 +290,32 @@ fn update_unsynced(sm_context_ref: &str, change: impl FnOnce(&mut qos_flow::Unsy
     }
 }
 
-/// The UE has the QoS rules and flow descriptions of the last command (#2665).
-pub(crate) fn confirmed_by_ue(sm_context_ref: &str) {
-    update_unsynced(sm_context_ref, |u| {
-        u.ue_rules.clear();
-        u.ue_flows.clear();
+impl AnsweredModification {
+    /// The QoS rules and flow descriptions the answer settles: those no later command has too.
+    fn settled(&self) -> qos_flow::InCommand {
+        let mut settled = qos_flow::InCommand::of(&self.command);
+        for later in &self.later {
+            let later = qos_flow::InCommand::of(later);
+            settled.rules.retain(|id, _| !later.rules.contains_key(id));
+            settled.flows.retain(|id, _| !later.flows.contains_key(id));
+        }
+        settled
+    }
+}
+
+/// The UE has the QoS rules and flow descriptions of the `answered` command (#2665). One that
+/// changed since is still to be sent.
+pub(crate) fn confirmed_by_ue(sm_context_ref: &str, answered: &AnsweredModification) {
+    let settled = answered.settled();
+    if lookup_policy_binding(sm_context_ref).is_none_or(|b| b.qos_unsynced.is_empty()) {
+        return;
+    }
+    update_binding(sm_context_ref, |b| {
+        let changes = qos_flow::changes_for_ue(&b.qos_unsynced, &b.pcc_sdf, &b.qos_flows);
+        let now = qos_flow::InCommand::with(&changes);
+        let u = &mut b.qos_unsynced;
+        (u.ue_rules).retain(|id| settled.rules.get(id) != now.rules.get(id));
+        (u.ue_flows).retain(|id| settled.flows.get(id) != now.flows.get(id));
     });
 }
 
@@ -357,16 +378,19 @@ fn modification_out(sm_context_ref: &str) -> bool {
     })
 }
 
-/// The UE rejected the command: it has none of its QoS rules and flow descriptions (TS 24.501
-/// §6.3.2.4 NOTE 4), so their PCC rules go, also from the NG-RAN (#2665).
-pub(crate) fn refused_by_ue(sm_context_ref: &str) {
+/// The UE rejected the `answered` command: it has none of its QoS rules and flow descriptions
+/// (TS 24.501 §6.3.2.4 NOTE 4), so their PCC rules go, also from the NG-RAN (#2665).
+pub(crate) fn refused_by_ue(sm_context_ref: &str, answered: &AnsweredModification) {
     let Some(binding) = lookup_policy_binding(sm_context_ref) else {
         return;
     };
-    let unsynced = binding.qos_unsynced;
+    let (settled, unsynced) = (answered.settled(), binding.qos_unsynced);
     let affected = move |r: &pcc_sdf::SdfRule| {
-        r.flow.is_some_and(|f| unsynced.ue_flows.contains(&f.qfi))
-            || (r.ue.as_ref()).is_some_and(|u| unsynced.ue_rules.contains(&u.qri))
+        r.flow.is_some_and(|f| {
+            settled.flows.contains_key(&f.qfi) && unsynced.ue_flows.contains(&f.qfi)
+        }) || (r.ue.as_ref()).is_some_and(|u| {
+            settled.rules.contains_key(&u.qri) && unsynced.ue_rules.contains(&u.qri)
+        })
     };
     if binding.pcc_sdf.iter().any(&affected) {
         spawn_flows_gone(sm_context_ref, affected);

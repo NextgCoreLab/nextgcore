@@ -4581,6 +4581,8 @@ pub async fn resolve_lmf_by_identification(lmf_identification: &str) -> Option<(
 pub enum LmfDefaultNotification {
     /// `N1_MESSAGES`, `n1MessageClass` "LPP" (TS 29.518 §5.2.2.3.5.3 step 1).
     N1Lpp,
+    /// `N1_MESSAGES`, `n1MessageClass` "LCS" (#3328).
+    N1Lcs,
     /// `N2_INFORMATION`, `n2InformationClass` "NRPPa" (TS 29.518 §5.2.2.3.6.3
     /// step 1).
     N2Nrppa,
@@ -4592,6 +4594,7 @@ impl LmfDefaultNotification {
     fn matches(self, subscription: &serde_json::Value) -> bool {
         let (kind, field, class) = match self {
             Self::N1Lpp => ("N1_MESSAGES", "n1MessageClass", "LPP"),
+            Self::N1Lcs => ("N1_MESSAGES", "n1MessageClass", "LCS"),
             Self::N2Nrppa => ("N2_INFORMATION", "n2InformationClass", "NRPPa"),
         };
         subscription
@@ -5160,6 +5163,11 @@ pub fn ue_policy_notification_uri(supi: &str, token: Option<&str>) -> String {
 
 /// Nudm_UECM_Registration (amf3gpp-access):
 /// PUT /nudm-uecm/v1/{supi}/registrations/amf-3gpp-access (TS 29.503 5.3.2.2.2)
+///
+/// `registration_type` is the 5GS registration type of the UE's registration, `None` when
+/// the UE does not register. For an initial one the UDM tells the old AMF to release the
+/// PDU sessions (TS 23.502 §4.2.2.2.2 step 14d, #2771). An emergency registration is an
+/// initial one too (TS 24.501 §5.5.1.2.2).
 pub async fn call_udm_uecm_registration(
     udm_host: &str,
     udm_port: u16,
@@ -5169,10 +5177,12 @@ pub async fn call_udm_uecm_registration(
     guami_plmn_mcc: &str,
     guami_plmn_mnc: &str,
     amf_id_hex: &str,
+    registration_type: Option<u8>,
 ) -> SbiResult<()> {
+    use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
     let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "amfInstanceId": amf_instance_id,
         // WSB-4: absolute URI (was relative) so udmd can POST the
         // DeregistrationNotification back (TS 29.503 §5.3.2.3.2).
@@ -5183,6 +5193,12 @@ pub async fn call_udm_uecm_registration(
         },
         "ratType": "NR"
     });
+    if matches!(registration_type, Some(INITIAL | EMERGENCY)) {
+        body["initialRegistrationInd"] = true.into();
+    }
+    if registration_type == Some(EMERGENCY) {
+        body["emergencyRegistrationInd"] = true.into();
+    }
 
     let path = format!("/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access");
     let response = client
@@ -7317,6 +7333,7 @@ mod tests {
             "001",
             "01",
             "020040",
+            None,
         )
         .await
         .expect("registered");
@@ -9451,6 +9468,7 @@ mod body_cap_tests {
                 "001",
                 "01",
                 "020040",
+                None,
             )
             .await)
         })

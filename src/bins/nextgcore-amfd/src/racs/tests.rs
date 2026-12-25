@@ -589,7 +589,7 @@ fn a_creation_notice_that_names_no_id_clears_every_negative() {
 
 /// #748: a deletion keyed on TACs (TS 29.673 `ManAssOpRequestlist.typeAllocationCode`)
 /// retires every PLMN-assigned ID cached under them, and only those, and asks
-/// the NGAP task for a re-assignment naming the TACs.
+/// the NGAP task to look at the UEs. The TACs stay in the list (#3344).
 #[test]
 fn a_deletion_by_tac_retires_the_ids_under_it() {
     let _g = guard();
@@ -600,7 +600,7 @@ fn a_deletion_by_tac_retires_the_ids_under_it() {
     cache_put_with_tac(&ID, &[0xAA], "35693803");
     cache_put_with_tac(&other, &[0xBB], "86000000");
     cache_put_with_tac(&manufacturer, &[0xCC], "35693803");
-    assert_eq!(take_reassignment(), None, "nothing retired yet");
+    assert!(!take_reassignment(), "nothing retired yet");
     let retired = apply_notification(&serde_json::json!({
         "eventType": "DELETION_OF_PLMN_ASSIGNED_IDS",
         "dicEntryId": 1,
@@ -613,8 +613,10 @@ fn a_deletion_by_tac_retires_the_ids_under_it() {
     assert_eq!(cache_get(&other), Some(vec![0xBB]));
     assert!(!is_retired(&manufacturer));
     assert_eq!(cache_get(&manufacturer), Some(vec![0xCC]));
-    assert_eq!(take_reassignment(), Some(vec!["35693803".to_string()]));
-    assert_eq!(take_reassignment(), None, "taken once");
+    assert!(take_reassignment());
+    assert!(!take_reassignment(), "taken once");
+    assert!(uses_manufacturer_ids("35693803"));
+    assert!(!uses_manufacturer_ids("86000000"));
 }
 
 /// #748: an ID deletion and a Version ID change both ask for a re-assignment.
@@ -626,10 +628,88 @@ fn a_retiring_notification_asks_for_a_reassignment() {
         "dicEntryId": 1,
         "manAssOpRequestlist": { "plmnAssiUeRadioCapId": [to_nucmf(&ID).unwrap()] },
     }));
-    assert_eq!(take_reassignment(), Some(vec![]));
+    assert!(take_reassignment());
     apply_notification(&serde_json::json!({
         "eventType": "NEW_VERSION_ID_OF_PLMN_ASSIGNED_IDs",
         "versionId": 6,
     }));
-    assert_eq!(take_reassignment(), Some(vec![]));
+    assert!(take_reassignment());
+}
+
+/// #3344: a UE that registers with a PLMN-assigned ID of a listed type is
+/// requested to delete it, once. The ID stays valid for a UE of another type, and
+/// a manufacturer-assigned one stays with the UE.
+#[test]
+fn a_listed_type_is_requested_to_delete_its_plmn_assigned_id_3344() {
+    let _g = guard();
+    let notice = |tacs: serde_json::Value| {
+        apply_notification(&serde_json::json!({
+            "eventType": "DELETION_OF_PLMN_ASSIGNED_IDS",
+            "dicEntryId": 1,
+            "manAssOpRequestlist": { "typeAllocationCode": tacs },
+        }))
+    };
+    // Nothing usable in the list: no type is switched.
+    notice(serde_json::json!([]));
+    notice(serde_json::json!("35693803"));
+    notice(serde_json::json!([35693803]));
+    assert!(!uses_manufacturer_ids("35693803"));
+    // Named twice, and again in a second notice.
+    notice(serde_json::json!(["35693803", "35693803"]));
+    notice(serde_json::json!(["35693803"]));
+
+    let holding = |pei: Option<&str>, id: &[u8]| {
+        let mut ue = racs_ue();
+        ue.pei = pei.map(str::to_string);
+        ue.ue_radio_capability_id = Some(id.to_vec());
+        ue.ue_radio_capability_id_known_to_ue = true;
+        ue
+    };
+    let mut ue = holding(Some("imeisv-3569380356438091"), &ID);
+    assert!(is_withdrawn(&ue));
+    assert_eq!(
+        nas_ies_for(&mut ue, NasMessage::RegistrationAccept),
+        vec![0xE1]
+    );
+    assert_eq!(ue.ue_radio_capability_id, None);
+    arm_in_flight(&mut ue);
+    commit_in_flight(&mut ue);
+    assert!(nas_ies_for(&mut ue, NasMessage::RegistrationAccept).is_empty());
+
+    let manufacturer = [0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x40];
+    for mut other in [
+        holding(Some("imeisv-8600000056438091"), &ID),
+        holding(None, &ID),
+        holding(Some("imeisv-3569380356438091"), &manufacturer),
+    ] {
+        assert!(!is_withdrawn(&other));
+        assert!(nas_ies_for(&mut other, NasMessage::RegistrationAccept).is_empty());
+        assert!(other.ue_radio_capability_id.is_some());
+    }
+}
+
+/// #3344: the type leaves the list when the UCMF assigns an ID to it again. An
+/// entry with a manufacturer-assigned ID, or of another type, leaves it there.
+#[test]
+fn a_type_leaves_the_list_when_the_ucmf_assigns_to_it_again_3344() {
+    let _g = guard();
+    let created = |entry: serde_json::Value| {
+        apply_notification(&serde_json::json!({
+            "eventType": "CREATION_OF_DICTIONARY_ENTRY",
+            "dicEntryId": 2,
+            "newDicEntries": [entry],
+        }))
+    };
+    apply_notification(&serde_json::json!({
+        "eventType": "DELETION_OF_PLMN_ASSIGNED_IDS",
+        "dicEntryId": 1,
+        "manAssOpRequestlist": { "typeAllocationCode": ["35693803"] },
+    }));
+    let id = to_nucmf(&ID).unwrap();
+    created(serde_json::json!({ "typeAllocationCode": "35693803", "manAssiUeRadioCapId": id }));
+    created(serde_json::json!({ "typeAllocationCode": "86000000", "plmnAssiUeRadioCapId": id }));
+    created(serde_json::json!({ "plmnAssiUeRadioCapId": id }));
+    assert!(uses_manufacturer_ids("35693803"));
+    created(serde_json::json!({ "typeAllocationCode": "35693803", "plmnAssiUeRadioCapId": id }));
+    assert!(!uses_manufacturer_ids("35693803"));
 }

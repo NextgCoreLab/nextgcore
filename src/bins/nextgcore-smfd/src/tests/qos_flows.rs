@@ -101,12 +101,26 @@ impl Session {
             .status
     }
 
-    /// The NG-RAN and the UE take the last command.
+    /// The modifications the NG-RAN, and the commands the UE, have yet to answer.
+    fn unanswered(&self) -> (usize, usize) {
+        let timers = gsm_procedure_timers().lock().unwrap();
+        timers.get(&self.rig.reference).map_or((0, 0), |t| {
+            let n2 = t.n2.as_ref().map_or(0, |n2| n2.before.len());
+            (n2, t.earlier.len() + 1)
+        })
+    }
+
+    /// The NG-RAN and the UE take all commands that are out.
     pub(super) async fn confirmed(&self) {
+        let (n2, n1) = self.unanswered();
         let taken = modify_response(&[]);
-        assert_eq!(self.ran_sends("PDU_RES_MOD_RSP", &taken).await, 200);
+        for _ in 0..n2.max(1) {
+            assert_eq!(self.ran_sends("PDU_RES_MOD_RSP", &taken).await, 200);
+        }
         let complete = mt::PDU_SESSION_MODIFICATION_COMPLETE;
-        assert_eq!(self.ue_answers(complete, &[]).await, 204);
+        for _ in 0..n1.max(1) {
+            assert_eq!(self.ue_answers(complete, &[]).await, 204);
+        }
         assert!(self.rig.binding().qos_unsynced.is_empty());
     }
 
@@ -380,6 +394,73 @@ async fn a_flow_the_ue_refuses_is_gone_2665() {
     assert_eq!(s.rules(), ["A"]);
     let updates = s.rig.updates(1).await;
     assert_eq!(updates[0]["ruleReports"][0]["pccRuleIds"], json!(["B"]));
+    s.end().await;
+}
+
+/// Two commands are out: the answer to the first says nothing of what only the second has, nor
+/// of what the second changes, and T3591 runs until the second is answered. Both have PTI 0.
+#[tokio::test]
+async fn an_answer_is_to_the_oldest_command_2665() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let complete = mt::PDU_SESSION_MODIFICATION_COMPLETE;
+    let reject = mt::PDU_SESSION_MODIFICATION_COMMAND_REJECT;
+    let s = Session::new(56).await;
+    let unsynced = || s.rig.binding().qos_unsynced.ue_flows;
+    let running = || gsm_timer_armed(&s.rig.reference, timer::SmfTimerId::T3591);
+
+    // The UE takes the first and refuses the second.
+    s.notify(own("A", 101, "BIDIRECTIONAL", 7, json!({}))).await;
+    s.notify(own("B", 102, "BIDIRECTIONAL", 5, json!({}))).await;
+    let (a, b) = (s.qfis()[0], s.qfis()[1]);
+    assert_eq!(s.ue_answers(complete, &[]).await, 204);
+    assert!(running() && unsynced().contains(&b));
+    assert_eq!(s.ue_answers(reject, &[0x53]).await, 204);
+    assert!(!running());
+    s.next_transfer().await;
+    // The second had A again, so the UE has neither.
+    assert!(s.rules().is_empty(), "{:?}", s.rules());
+    assert!(!s.qfis().contains(&a));
+    s.confirmed().await;
+
+    // It refuses the first and takes the second, which has all of the first.
+    s.notify(own("A", 101, "BIDIRECTIONAL", 7, json!({}))).await;
+    s.notify(own("B", 102, "BIDIRECTIONAL", 5, json!({}))).await;
+    assert_eq!(s.ue_answers(reject, &[0x53]).await, 204);
+    assert_eq!(s.unanswered(), (2, 1));
+    s.confirmed().await;
+    assert_eq!(s.rules(), ["A", "B"]);
+
+    // The first is lost: the second goes again, and its answer counts.
+    s.notify(own("A", 101, "BIDIRECTIONAL", 6, json!({}))).await;
+    s.notify(own("B", 102, "BIDIRECTIONAL", 6, json!({}))).await;
+    assert_eq!(s.unanswered().1, 2);
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(17);
+    let due = expire_gsm_timers(later);
+    assert!(due.iter().any(|(r, ..)| *r == s.rig.reference));
+    assert_eq!(s.unanswered().1, 1);
+    s.confirmed().await;
+    assert!(!running());
+    s.end().await;
+}
+
+/// A command without them does not confirm the QoS rules of the one it replaced.
+#[tokio::test]
+async fn a_command_confirms_only_what_it_has_2665() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let s = Session::new(57).await;
+    s.notify(own("A", 101, "BIDIRECTIONAL", 7, json!({}))).await;
+    let before = s.rig.binding().qos_unsynced;
+    let b = s.rig.binding();
+    // T3591 has run out, and a command with the Session-AMBR alone follows.
+    cancel_gsm_timer_for_test(&s.rig.reference);
+    let n1 = policy::build_modification_command(b.psi, 0, b.ambr_dl_bps, b.ambr_ul_bps);
+    let id = timer::SmfTimerId::T3591;
+    arm_gsm_timer(&s.rig.reference, id, &n1, &b.supi, b.psi, None);
+    let complete = mt::PDU_SESSION_MODIFICATION_COMPLETE;
+    assert_eq!(s.ue_answers(complete, &[]).await, 204);
+    assert_eq!(s.rig.binding().qos_unsynced, before);
     s.end().await;
 }
 

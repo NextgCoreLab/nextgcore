@@ -116,6 +116,16 @@ fn optional_ie(n1: &[u8], iei: u8) -> Result<Option<&[u8]>, ()> {
     Ok(None)
 }
 
+/// The QoS rules and the QoS flow descriptions IE of a PDU SESSION MODIFICATION COMMAND, which
+/// have the IEIs of the request's (TS 24.501 §8.3.9); empty without.
+pub(crate) fn qos_ies(command: &[u8]) -> (&[u8], &[u8]) {
+    let ie = |iei| optional_ie(command, iei).ok().flatten().unwrap_or_default();
+    (
+        ie(IEI_REQUESTED_QOS_RULES),
+        ie(IEI_REQUESTED_QOS_FLOW_DESCRIPTIONS),
+    )
+}
+
 /// The Requested QoS rules (TS 24.501 §9.11.4.13), or the 5GSM cause of the error.
 fn rules(value: &[u8]) -> Result<Vec<Rule>, u8> {
     const SYNTAX: u8 = gsm_cause::SYNTACTICAL_ERROR_IN_QOS_OPERATION;

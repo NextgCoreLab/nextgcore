@@ -109,7 +109,13 @@ const Subscriber = new Schema({
   subscribed_rau_tau_timer: {
     $type: Number,
     default: 12 // minites
-  }
+  },
+  // User consent by purpose (TS 29.503 UcSubscriptionData). None is set by default.
+  user_consent: ['ANALYTICS', 'MODEL_TRAINING', 'NW_CAP_EXPOSURE', 'EDGEAPP_UE_LOCATION', 'ENERGY']
+    .reduce((purposes, purpose) => ({
+      ...purposes,
+      [purpose]: { $type: String, enum: ['CONSENT_GIVEN', 'CONSENT_NOT_GIVEN'] }
+    }), {})
 
 }, { typeKey: '$type' });
 

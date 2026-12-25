@@ -13,6 +13,9 @@
 #   scope       #2883 #2885 #2892  The answer has the NF set, the slice and the offset asked
 #                             for. A period from the past into the future gets 400.
 #   immediate   #2884         With immRep the answer to the subscription has the load.
+#   status      #2889         The NWDAF tells the NRF that it is undiscoverable; its next
+#                             heartbeat makes it registered again. The analytics of the NWDAF
+#                             itself have a share of time for both.
 #
 # A case that fails does not stop the others. Each prints PASS or FAIL with what was seen;
 # exit 0 only if all pass. The requests are sent in the pod of the NWDAF.
@@ -20,10 +23,12 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="statistics prediction thresholds reporting scope immediate"
+CASES="statistics prediction thresholds reporting scope immediate status"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 BASE=http://127.0.0.1:7777
+# --nf-instance-id in nwdaf.yaml
+NWDAF_ID=6b1d7e3c-0000-4000-8000-00000000fdaf
 SUBSCRIPTIONS=/nnwdaf-eventssubscription/v1/subscriptions
 say() { printf '[scenario] %s\n' "$*"; }
 die() { printf '[scenario] FAIL: %s\n' "$*"; exit 1; }
@@ -149,6 +154,28 @@ print(status, reports, sub["subscriptionId"])' 2>/dev/null)"
   [[ "${got% *}" == "201 [True]" ]] || wrong+="; the subscription gave '${got% *}', want 201 with one report of the load"
   [[ -z "${id}" ]] || send -X DELETE "${BASE}${SUBSCRIPTIONS}/${id}" >/dev/null
   seen="the answer has the load of the AMF"
+}
+
+status() {
+  local got="" want="statusRegistered,statusUndiscoverable"
+  # Again when a heartbeat came in the same second, or the NWDAF was not registered yet.
+  for _ in $(seq 10); do
+    "${K[@]}" exec deploy/nwdaf -c nwdaf -- curl -sS --max-time 20 --http2 -o /dev/null -X PATCH \
+      --cacert /etc/nextgcore/certs/ca.crt --cert /etc/nextgcore/certs/nwdaf.crt \
+      --key /etc/nextgcore/certs/nwdaf.key -H 'content-type: application/json-patch+json' --data-raw \
+      '[{"op":"replace","path":"/nfStatus","value":"UNDISCOVERABLE"},{"op":"add","path":"/load","value":1}]' \
+      "https://nrf:7777/nnrf-nfm/v1/nf-instances/${NWDAF_ID}" </dev/null 2>>"${S}/curl.err"
+    sleep "${POLL_SECONDS:-3}"
+    got="$(send -G "${BASE}/nnwdaf-analyticsinfo/v1/analytics" --data-urlencode event-id=NF_LOAD \
+      --data-urlencode "event-filter={\"nfInstanceIds\":[\"${NWDAF_ID}\"]}" | tee "${S}/status.txt" | python3 -c '
+import json, sys
+body, status = sys.stdin.read().rstrip("\n").rsplit("\n", 1)
+shares = json.loads(body)["nfLoadLevelInfos"][0]["nfStatus"] if status == "200" else {}
+print(",".join(sorted(shares)) if sum(shares.values()) <= 100 else "more than 100 %")' 2>/dev/null)"
+    [[ "${got}" != "${want}" ]] || break
+  done
+  [[ "${got}" == "${want}" ]] || wrong+="; the status is '${got}', want ${want}"
+  seen="a share of time registered and one undiscoverable"
 }
 
 "${K[@]}" rollout status deployment/nwdaf --timeout=180s >/dev/null || die "nwdaf did not become ready"

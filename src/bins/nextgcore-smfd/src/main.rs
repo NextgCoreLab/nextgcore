@@ -335,15 +335,17 @@ type TokenedPeerKey = (
 /// like `global_context().get_client`'s. Only discovered (NRF or configured)
 /// authorities may be passed in, never one a peer supplied (review M2).
 static TOKENED_PEER_CLIENTS: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<TokenedPeerKey, Arc<nextgcore_sbi::client::SbiClient>>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    std::sync::Mutex<nextgcore_sbi::client_cache::ClientCache<TokenedPeerKey>>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(nextgcore_sbi::client_cache::ClientCache::new(
+        TOKENED_PEER_CLIENTS_MAX,
+    ))
+});
 
-/// The most clients [`TOKENED_PEER_CLIENTS`] holds (#1669 review M2). Past it,
-/// a client for a new peer is built uncached: it is used for its call and then
-/// dropped with its connections, so a long-running SMF that has seen many
-/// discovered peers (pod churn) still holds a bounded number of sockets.
+/// The most clients [`TOKENED_PEER_CLIENTS`] holds (#1669 review M2). Past it, the
+/// least recently used one makes room for a new peer's (#2921), so a long-running
+/// SMF that has seen many discovered peers (pod churn) holds a bounded number of
+/// sockets and still reuses its connections.
 const TOKENED_PEER_CLIENTS_MAX: usize = 64;
 
 /// #1669 review M2: tests that depend on what [`TOKENED_PEER_CLIENTS`] holds take
@@ -379,14 +381,11 @@ pub(crate) fn tokened_peer_client(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(client) = clients.get(&key) {
-        return Some(Arc::clone(client));
+        return Some(client);
     }
     let client =
         Arc::new(nextgcore_sbi::client::SbiClient::new(config).with_oauth2(oauth2, target));
-    if clients.len() < TOKENED_PEER_CLIENTS_MAX {
-        clients.insert(key, Arc::clone(&client));
-    }
-    Some(client)
+    Some(clients.insert(key, client))
 }
 
 /// Attach the process-wide OAuth2 client (when enforcement is on) so the
@@ -9722,6 +9721,9 @@ struct GsmProcedureTimer {
     /// command, so a lost first transfer still reaches the NG-RAN. `None` for an
     /// N1-only procedure.
     n2: Option<GsmN2>,
+    /// #2665: the commands this one replaced that the UE may yet answer, the oldest first
+    /// and once per transmission. The UE answers in their order.
+    earlier: Vec<Vec<u8>>,
     attempts: u32,
     deadline: std::time::Instant,
 }
@@ -9849,6 +9851,7 @@ fn arm_gsm_timer_with_n2(
         psi,
         amf_uri: amf_uri.map(str::to_string),
         n2,
+        earlier: Vec::new(),
         attempts: 0,
         deadline: std::time::Instant::now() + duration,
     };
@@ -9868,6 +9871,11 @@ fn arm_gsm_timer_with_n2(
             // #2663: the NG-RAN has yet to answer the one this replaces.
             if let (Some(n2), Some(replaced)) = (entry.n2.as_mut(), running.n2.as_ref()) {
                 n2.before.splice(0..0, replaced.before.iter().cloned());
+            }
+            if running.timer_id == timer_id {
+                entry.earlier.clone_from(&running.earlier);
+                let sent = std::iter::repeat_n(&running.command, running.attempts as usize + 1);
+                entry.earlier.extend(sent.cloned());
             }
         }
         if let Some(prev) = timers.insert(sm_context_ref.to_string(), entry) {
@@ -10045,6 +10053,8 @@ fn expire_gsm_timers(now: std::time::Instant) -> Vec<(String, GsmProcedureTimer,
         if entry.attempts < max_count {
             entry.attempts += 1;
             entry.deadline = now + duration;
+            // What the UE has not answered by now, it did not get.
+            entry.earlier.clear();
             due.push((
                 reference.clone(),
                 entry.clone(),
@@ -12914,6 +12924,45 @@ fn refuse_by_pti(sm_context_ref: &str, hdr: &policy::N1SmHeader) -> Option<SbiRe
     }
 }
 
+/// A PDU SESSION MODIFICATION COMMAND the UE has answered.
+pub(crate) struct AnsweredModification {
+    command: Vec<u8>,
+    /// Those sent after it, which the UE has yet to answer.
+    later: Vec<Vec<u8>>,
+}
+
+/// The command that `n1`, a COMPLETE or a COMMAND REJECT, answers: the oldest with its PTI
+/// that has no answer (#2665). T3591 stops with the answer to the last one only.
+fn answered_modification(sm_context_ref: &str, n1: &[u8]) -> Option<AnsweredModification> {
+    let pti = policy::parse_n1_sm_header(n1)?.pti;
+    let (answered, last) = {
+        let mut timers = gsm_procedure_timers().lock().ok()?;
+        let entry = timers.get_mut(sm_context_ref)?;
+        if entry.timer_id != timer::SmfTimerId::T3591 {
+            return None;
+        }
+        let answers = |c: &Vec<u8>| policy::parse_n1_sm_header(c).is_some_and(|h| h.pti == pti);
+        match entry.earlier.iter().position(answers) {
+            Some(at) => {
+                let command = entry.earlier.remove(at);
+                let mut later = entry.earlier[at..].to_vec();
+                later.push(entry.command.clone());
+                (AnsweredModification { command, later }, false)
+            }
+            None => {
+                let (command, later) = (entry.command.clone(), Vec::new());
+                (AnsweredModification { command, later }, true)
+            }
+        }
+    };
+    if last {
+        cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
+    } else {
+        log::info!("ref={sm_context_ref}: a command of T3591 is answered, a later one is not yet");
+    }
+    Some(answered)
+}
+
 /// `200` with a 5GSM STATUS for the UE's message `hdr`.
 fn gsm_status_answer(hdr: &policy::N1SmHeader, cause: u8) -> SbiResponse {
     let status = policy::build_gsm_status(hdr.psi, hdr.pti, cause);
@@ -13005,8 +13054,9 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
         }
 
         N1SmIntent::ModificationComplete => {
-            cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
-            session_modification::confirmed_by_ue(sm_context_ref);
+            if let Some(answered) = answered_modification(sm_context_ref, n1) {
+                session_modification::confirmed_by_ue(sm_context_ref, &answered);
+            }
             SbiResponse::with_status(204)
         }
 
@@ -13017,10 +13067,11 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
         N1SmIntent::ModificationCommandRejected { cause } => {
             log::warn!(
                 "ref={sm_context_ref}: the UE rejected the PDU SESSION MODIFICATION COMMAND \
-                 (5GSM cause {cause:?}); T3591 stopped, the modification aborted"
+                 (5GSM cause {cause:?}); the modification is aborted"
             );
-            cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
-            session_modification::refused_by_ue(sm_context_ref);
+            if let Some(answered) = answered_modification(sm_context_ref, n1) {
+                session_modification::refused_by_ue(sm_context_ref, &answered);
+            }
             SbiResponse::with_status(204)
         }
 
@@ -20967,8 +21018,8 @@ mod tests {
     }
 
     /// #1669 review M2: the tokened-client cache stops growing at
-    /// [`TOKENED_PEER_CLIENTS_MAX`]. A client for one more peer is still returned,
-    /// tokened, but not cached; a cached peer is still served from the cache.
+    /// [`TOKENED_PEER_CLIENTS_MAX`]. A client for one more peer is cached in place of
+    /// the least recently used one (#2921); one in use is still served from the cache.
     #[tokio::test]
     async fn the_tokened_client_cache_is_capped_1648() {
         let _cache = TOKENED_PEER_CLIENTS_TEST_LOCK.lock().await;
@@ -20997,13 +21048,17 @@ mod tests {
                         nextgcore_sbi::types::NfType::Udm,
                     );
                 }
-                let past = tokened_peer_client(
-                    nextgcore_sbi::security::sbi_peer_client_config("127.0.0.1", port + 1),
-                    nextgcore_sbi::types::NfType::Udm,
-                );
+                let past = || {
+                    tokened_peer_client(
+                        nextgcore_sbi::security::sbi_peer_client_config("127.0.0.1", port + 1),
+                        nextgcore_sbi::types::NfType::Udm,
+                    )
+                    .expect("enforcement on")
+                };
+                let past_first = past();
                 assert!(
-                    past.is_some(),
-                    "a peer past the cap still gets a tokened client"
+                    Arc::ptr_eq(&past_first, &past()),
+                    "a peer past the cap is cached too"
                 );
                 assert_eq!(
                     held(),
@@ -28395,6 +28450,7 @@ mod tests {
                         psi: 5,
                         amf_uri: Some(amf_uri.to_string()),
                         n2: None,
+                        earlier: Vec::new(),
                         attempts,
                         deadline: std::time::Instant::now() - std::time::Duration::from_millis(1),
                     },
@@ -28690,6 +28746,7 @@ mod tests {
                     psi: 5,
                     amf_uri: None,
                     n2: None,
+                    earlier: Vec::new(),
                     attempts: 0,
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                 },

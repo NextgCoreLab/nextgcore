@@ -23,9 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value};
 
 use crate::gsm_build::{
-    encode_bitrate, pf_component_type, pf_direction, qos_flow_description_code, qos_flow_param_id,
-    qos_rule_code, PacketFilterComponent, PacketFilterContent, QosFlowDescription, QosFlowParam,
-    QosRule, QosRulePacketFilter,
+    encode_bitrate, encode_qos_flow_descriptions, encode_qos_rules, pf_component_type,
+    pf_direction, qos_flow_description_code, qos_flow_param_id, qos_rule_code,
+    PacketFilterComponent, PacketFilterContent, QosFlowDescription, QosFlowParam, QosRule,
+    QosRulePacketFilter,
 };
 use crate::n2_transfer;
 use crate::n4_build::QerParams;
@@ -551,6 +552,52 @@ impl Unsynced {
 pub struct AuthorizedQos {
     pub rules: Vec<QosRule>,
     pub descriptions: Vec<QosFlowDescription>,
+}
+
+/// The QoS rules and QoS flow descriptions in a PDU SESSION MODIFICATION COMMAND, encoded, by
+/// their identifiers.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct InCommand {
+    pub rules: BTreeMap<u8, Vec<u8>>,
+    pub flows: BTreeMap<u8, Vec<u8>>,
+}
+
+impl InCommand {
+    pub(crate) fn of(command: &[u8]) -> Self {
+        let (rules, flows) = crate::ue_request::qos_ies(command);
+        Self::read(rules, flows)
+    }
+
+    pub(crate) fn with(qos: &AuthorizedQos) -> Self {
+        Self::read(
+            &encode_qos_rules(&qos.rules),
+            &encode_qos_flow_descriptions(&qos.descriptions),
+        )
+    }
+
+    /// TS 24.501 Figures 9.11.4.13.1 and 9.11.4.12.2.
+    fn read(mut rules: &[u8], mut flows: &[u8]) -> Self {
+        let mut all = Self::default();
+        while let [id, high, low, ..] = *rules {
+            let len = 3 + usize::from(u16::from_be_bytes([high, low]));
+            let Some((rule, rest)) = rules.split_at_checked(len) else {
+                break;
+            };
+            all.rules.insert(id, rule.to_vec());
+            rules = rest;
+        }
+        while let [id, _, parameters, ..] = *flows {
+            let len = (0..parameters & 0x3F).try_fold(3, |at: usize, _| {
+                flows.get(at + 1).map(|len| at + 2 + usize::from(*len))
+            });
+            let Some((flow, rest)) = len.and_then(|len| flows.split_at_checked(len)) else {
+                break;
+            };
+            all.flows.insert(id & 0x3F, flow.to_vec());
+            flows = rest;
+        }
+        all
+    }
 }
 
 /// All of a session's, for its PDU SESSION ESTABLISHMENT ACCEPT.

@@ -20,3 +20,7 @@ failed-page later=204 more=0
 registers-again delete_old=204
 registers-again change=204 new=7 old=0
 consumers policy_authorization=AF\+NEF\+TSCTSF\+PCF
+ue-qos create=200 qos=1/1Mbps filters=1
+ue-qos second=200 another=1
+ue-qos rate=403/POLICY_CONTEXT_DENIED other_5qi=403/POLICY_CONTEXT_DENIED
+ue-qos delete=200 gone=1
