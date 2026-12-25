@@ -225,23 +225,28 @@ pub fn apply_action_with_previous(
 /// which no test harness in this tree provides.
 pub fn read_current_view() -> Result<HashMap<String, SubscriberView>, String> {
     use nextgcore_dbi::mongodb::bson::doc;
-    use nextgcore_dbi::{mongoc::get_subscriber_collection, nextgcore_dbi_subscription_data};
+    use nextgcore_dbi::{
+        mongoc::get_subscriber_collection, nextgcore_dbi_subscription_data, DbiError,
+    };
 
     let collection = get_subscriber_collection().map_err(|e| e.to_string())?;
     // Only subscribers with a serving MME: one with no MME has nobody to notify, so
     // fetching it would cost a query per poll for a change that can never be sent.
     let cursor = collection
-        .find(doc! { "mme_host": { "$exists": true, "$ne": "" } }, None)
+        .find(doc! { "mme_host": { "$exists": true, "$ne": "" } })
         .map_err(|e| e.to_string())?;
 
     let mut view = HashMap::new();
     for doc in cursor {
         let doc = match doc {
             Ok(d) => d,
-            Err(e) => {
+            Err(DbiError::Bson(e)) => {
                 log::warn!("subscriber watch: skipping unreadable document: {e}");
                 continue;
             }
+            // The rest was not read. Without them in the view, each one would look
+            // deleted and get a Cancel Location.
+            Err(e) => return Err(e.to_string()),
         };
         let Ok(imsi) = doc.get_str("imsi") else {
             continue;
@@ -250,6 +255,9 @@ pub fn read_current_view() -> Result<HashMap<String, SubscriberView>, String> {
         let supi = format!("imsi-{imsi}");
         let fingerprint = match nextgcore_dbi_subscription_data(&supi) {
             Ok(db) => fingerprint_subscription(&db),
+            Err(e @ (DbiError::Timeout(_) | DbiError::Busy | DbiError::MongoDb(_))) => {
+                return Err(e.to_string())
+            }
             Err(e) => {
                 log::warn!("subscriber watch: [{imsi}] subscription unreadable: {e}");
                 continue;
@@ -411,5 +419,32 @@ mod tests {
             imsis,
             vec!["001010000000010", "001010000000020", "001010000000030"]
         );
+    }
+
+    /// #2930: the store stops answering in the middle of a read, at the next batch or at
+    /// the read of one subscriber. The subscribers that were
+    /// not read are not taken for deleted ones, which would get a Cancel Location each.
+    #[test]
+    fn a_read_that_ends_early_is_no_view_2930() {
+        use nextgcore_dbi::{fake_mongo::FakeMongo, mongodb::bson::doc, mongodb::bson::Document};
+        let next_batch = |c: &Document| c.contains_key("getMore");
+        let one = |c: &Document| {
+            c.get_document("filter")
+                .is_ok_and(|f| !f.contains_key("mme_host"))
+        };
+        for hangs in [next_batch, one] {
+            let store = FakeMongo::start(move |command: &Document| {
+                if hangs(command) {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                }
+                let first = doc! { "imsi": "001010000002930", "mme_host": "mme1", "slice": [] };
+                Some(doc! { "ok": 1, "cursor": {
+                "id": 7_i64, "ns": "nextgcore.subscribers", "firstBatch": vec![first] } })
+            });
+            nextgcore_dbi::nextgcore_dbi_init(&store.uri("socketTimeoutMS=300")).unwrap();
+            let view = read_current_view();
+            nextgcore_dbi::nextgcore_dbi_final();
+            assert!(view.unwrap_err().contains("did not answer"));
+        }
     }
 }

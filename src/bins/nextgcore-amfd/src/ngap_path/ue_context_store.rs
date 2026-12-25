@@ -23,6 +23,9 @@
 //! - `NgapServer::persist_ue_contexts` compares every stable UE with what it last
 //!   wrote, about once a second (`PERSIST_INTERVAL`). It hands only the changes to a
 //!   writer thread, so no database round trip ever runs on the NGAP task.
+//! - Every call to the store ends in time, also when the store takes the connection and
+//!   never answers (#3164). Startup then goes on without the store, a write is retried by
+//!   the next sweep, and an Initial UE Message is processed as if no record was found.
 //! - A UE that is no longer held at all (deregistered, or released as unregistered)
 //!   has its record deleted.
 //! - At startup, `NgapServer::restore_ue_contexts` turns this AMF's records back into
@@ -74,12 +77,17 @@
 //! and trust domain as the UDR's subscriber K/OPc, so it needs the same access control
 //! (authentication, network policy). No key or COUNT is logged (#861).
 
+use super::ue_context_writer::UeContextWriter;
 use super::{NgapServer, SessionSmf, UeNasContext};
 use crate::context::{
     AssignedEbi, Bitrate, GmmCapability, Guti5gs, NrCgi, PlmnId, PolicyAssociation, SNssai, Tai5gs,
     UeNetworkCapability, UeSecurityCapability,
 };
+use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Document};
+use nextgcore_dbi::mongodb::options::ReplaceOptions;
+use nextgcore_dbi::{Collection, DbiError, Store};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -287,6 +295,23 @@ pub trait UeContextBackend: Send + Sync + 'static {
         s_tmsi: STmsi,
         to_instance: &str,
     ) -> Result<Option<StoredUeContext>, String>;
+    /// The SUPIs of claims that got no answer in time and may still be done, taken. The
+    /// next sweep deletes such a record when the UE is not here: with this AMF's name in
+    /// it, the AMF that serves the UE next could not store it (#3164).
+    fn take_unsure(&self) -> HashSet<String> {
+        HashSet::new()
+    }
+}
+
+/// Run `calls` on the store off the async threads, with the limits of
+/// [`nextgcore_dbi::run_blocking`].
+pub(super) async fn off_thread<T: Send + 'static>(
+    calls: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    nextgcore_dbi::run_blocking(move || Ok::<_, DbiError>(calls()))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|done| done)
 }
 
 /// A 5G-S-TMSI as `(AMF Set ID, AMF Pointer, 5G-TMSI)` (TS 23.003 §2.11): how a UE in
@@ -299,46 +324,65 @@ fn holds(rec: &StoredUeContext, (set, pointer, tmsi): STmsi) -> bool {
 
 /// The MongoDB storage entity: one document per SUPI in [`COLLECTION`], `_id` = SUPI,
 /// with the writer's instance id beside the record so a restart loads only its own.
+///
+/// Each call ends in time (`nextgcore_dbi::store`). A write without an answer may still be
+/// done later, after newer ones. So each document has the `run` of the AMF process that
+/// wrote it and the `seq` of that write, and a write or delete changes only what another
+/// run wrote, or this one before (#3164).
 pub struct MongoBackend {
-    collection: mongodb::sync::Collection<mongodb::bson::Document>,
+    collection: Collection,
+    run: String,
+    seq: AtomicI64,
+    /// See [`UeContextBackend::take_unsure`].
+    unsure: std::sync::Mutex<HashSet<String>>,
 }
 
 impl MongoBackend {
     /// Connect to `uri`. The database is the URI's (`mongodb://host/<db>`), else
     /// `nextgcore`, the UDR's. Blocking: run it off the async runtime.
     pub fn connect(uri: &str) -> Result<Self, String> {
-        let mut options = mongodb::options::ClientOptions::parse(uri).map_err(|e| e.to_string())?;
-        // An unreachable store must not hold the AMF's startup (it runs before the first
-        // NG association is accepted) for the driver's 30 s default; a URI's own
-        // `serverSelectionTimeoutMS` still wins.
-        options
-            .server_selection_timeout
-            .get_or_insert(SERVER_SELECTION_TIMEOUT);
-        let client = mongodb::sync::Client::with_options(options).map_err(|e| e.to_string())?;
-        let db = client
-            .default_database()
-            .unwrap_or_else(|| client.database("nextgcore"));
-        db.run_command(mongodb::bson::doc! { "ping": 1 }, None)
-            .map_err(|e| e.to_string())?;
-        let collection: mongodb::sync::Collection<mongodb::bson::Document> =
-            db.collection(COLLECTION);
+        // It runs before the first NG association is accepted, so it has a limit; a URI's
+        // own `serverSelectionTimeoutMS` wins.
+        let store =
+            Store::connect_within(uri, SERVER_SELECTION_TIMEOUT).map_err(|e| e.to_string())?;
+        let collection = store.collection(COLLECTION);
         // #1185 review m3: a takeover looks a record up by its 5G-S-TMSI, a restart by
         // its writer instance.
         for keys in [
-            mongodb::bson::doc! {
+            doc! {
                 "record.guti.amf_set_id": 1,
                 "record.guti.amf_pointer": 1,
                 "record.guti.tmsi": 1,
             },
-            mongodb::bson::doc! { "amf_instance_id": 1 },
+            doc! { "amf_instance_id": 1 },
         ] {
-            if let Err(e) =
-                collection.create_index(mongodb::IndexModel::builder().keys(keys).build(), None)
-            {
+            if let Err(e) = collection.create_index(keys) {
                 log::warn!("UE context store index not created: {e}");
             }
         }
-        Ok(Self { collection })
+        Ok(Self {
+            collection,
+            run: uuid::Uuid::new_v4().to_string(),
+            seq: AtomicI64::new(0),
+            unsure: Default::default(),
+        })
+    }
+
+    /// The next write is an older one than those before it, as one that is done late.
+    #[cfg(test)]
+    pub(super) fn next_write_is_late(&self) {
+        self.seq.store(-1, Ordering::SeqCst);
+    }
+
+    /// The number of the next write, and the condition that a document was written before
+    /// it.
+    fn next_write(&self) -> (i64, Document) {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+        let before = doc! { "$or": [
+            { "run": { "$ne": &self.run } },
+            { "seq": { "$lt": seq } },
+        ] };
+        (seq, before)
     }
 }
 
@@ -348,20 +392,16 @@ impl UeContextBackend for MongoBackend {
         (set, pointer, tmsi): STmsi,
         to_instance: &str,
     ) -> Result<Option<StoredUeContext>, String> {
-        use mongodb::bson::doc;
-        let found = self
-            .collection
-            .find_one(
-                doc! {
-                    "record.guti.amf_set_id": i32::from(set),
-                    "record.guti.amf_pointer": i32::from(pointer),
-                    "record.guti.tmsi": i64::from(tmsi),
-                    "amf_instance_id": { "$ne": to_instance },
-                },
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        let Some(doc) = found else {
+        let found = self.collection.find_one(
+            doc! {
+                "record.guti.amf_set_id": i32::from(set),
+                "record.guti.amf_pointer": i32::from(pointer),
+                "record.guti.tmsi": i64::from(tmsi),
+                "amf_instance_id": { "$ne": to_instance },
+            },
+            None,
+        );
+        let Some(doc) = found.map_err(|e| e.to_string())? else {
             return Ok(None);
         };
         let from = doc
@@ -372,19 +412,34 @@ impl UeContextBackend for MongoBackend {
             .get("record")
             .cloned()
             .ok_or_else(|| "stored UE context without a record".to_string())
-            .and_then(|r| mongodb::bson::from_bson(r).map_err(|e| e.to_string()))?;
-        let claimed = self
-            .collection
-            .update_one(
-                doc! { "_id": &rec.supi, "amf_instance_id": &from },
-                doc! { "$set": {
-                    "amf_instance_id": to_instance,
-                    "record.amf_instance_id": to_instance,
-                } },
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        if claimed.modified_count != 1 {
+            .and_then(|r| from_bson(r).map_err(|e| e.to_string()))?;
+        let claimed = self.collection.update_one(
+            doc! { "_id": &rec.supi, "amf_instance_id": &from },
+            doc! { "$set": {
+                "amf_instance_id": to_instance,
+                "record.amf_instance_id": to_instance,
+            } },
+            None,
+        );
+        let ours = match claimed {
+            Ok(result) => result.modified_count == 1,
+            // Whether it was done, the record says.
+            Err(DbiError::Timeout(_)) => match self.owner(&rec.supi) {
+                Ok(Some(owner)) if owner == to_instance => true,
+                Ok(Some(owner)) if owner != from => false,
+                Ok(None) => false,
+                still => {
+                    let mut unsure = self.unsure.lock().unwrap_or_else(|e| e.into_inner());
+                    unsure.insert(rec.supi);
+                    return Err(match still {
+                        Err(e) => e,
+                        Ok(_) => "the claim got no answer and is not done yet".to_string(),
+                    });
+                }
+            },
+            Err(e) => return Err(e.to_string()),
+        };
+        if !ours {
             return Ok(None);
         }
         rec.amf_instance_id = to_instance.to_string();
@@ -392,33 +447,41 @@ impl UeContextBackend for MongoBackend {
     }
 
     fn put(&self, rec: &StoredUeContext) -> Result<Written, String> {
-        use mongodb::bson::doc;
-        let record = mongodb::bson::to_bson(rec).map_err(|e| e.to_string())?;
+        let record = to_bson(rec).map_err(|e| e.to_string())?;
+        let (seq, before) = self.next_write();
         // Matched on the owner too: a record of another instance does not match, and
         // the upsert then collides with its `_id`, which is how a lost UE shows.
-        match self.collection.replace_one(
-            doc! { "_id": &rec.supi, "amf_instance_id": &rec.amf_instance_id },
+        let mut filter = doc! { "_id": &rec.supi, "amf_instance_id": &rec.amf_instance_id };
+        filter.extend(before);
+        let upsert = ReplaceOptions::builder().upsert(true).build();
+        let written = self.collection.replace_one(
+            filter,
             doc! {
                 "_id": &rec.supi,
                 "amf_instance_id": &rec.amf_instance_id,
+                "run": &self.run,
+                "seq": seq,
                 "record": record,
             },
-            mongodb::options::ReplaceOptions::builder()
-                .upsert(true)
-                .build(),
-        ) {
+            upsert,
+        );
+        match written {
             Ok(_) => Ok(Written::Stored),
-            Err(e) if is_duplicate_key(&e) => Ok(Written::Lost),
+            Err(e) if is_duplicate_key(&e) => match self.owner(&rec.supi)? {
+                // A newer write of this process is there.
+                Some(owner) if owner == rec.amf_instance_id => Ok(Written::Stored),
+                Some(_) => Ok(Written::Lost),
+                None => Err("the record was deleted meanwhile".to_string()),
+            },
             Err(e) => Err(e.to_string()),
         }
     }
 
     fn delete(&self, supi: &str, amf_instance_id: &str) -> Result<(), String> {
+        let mut filter = doc! { "_id": supi, "amf_instance_id": amf_instance_id };
+        filter.extend(self.next_write().1);
         self.collection
-            .delete_one(
-                mongodb::bson::doc! { "_id": supi, "amf_instance_id": amf_instance_id },
-                None,
-            )
+            .delete_one(filter)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -426,44 +489,40 @@ impl UeContextBackend for MongoBackend {
     fn owner(&self, supi: &str) -> Result<Option<String>, String> {
         Ok(self
             .collection
-            .find_one(mongodb::bson::doc! { "_id": supi }, None)
+            .find_one(doc! { "_id": supi }, None)
             .map_err(|e| e.to_string())?
             .and_then(|d| d.get_str("amf_instance_id").ok().map(str::to_string)))
     }
 
     fn load(&self, amf_instance_id: &str) -> Result<Vec<StoredUeContext>, String> {
-        let cursor = self
+        let found = self
             .collection
-            .find(
-                mongodb::bson::doc! { "amf_instance_id": amf_instance_id },
-                None,
-            )
+            .find(doc! { "amf_instance_id": amf_instance_id })
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        for doc in cursor {
+        for doc in found {
             let doc = doc.map_err(|e| e.to_string())?;
-            let id = doc.get_str("_id").unwrap_or("?").to_string();
-            match doc
-                .get("record")
-                .cloned()
-                .map(mongodb::bson::from_bson::<StoredUeContext>)
-            {
+            match doc.get("record").cloned().map(from_bson::<StoredUeContext>) {
                 Some(Ok(rec)) => out.push(rec),
-                Some(Err(e)) => log::warn!("Stored UE context {id} is unreadable: {e}"),
-                None => log::warn!("Stored UE context {id} has no record"),
+                Some(Err(e)) => log::warn!("A stored UE context is unreadable: {e}"),
+                None => log::warn!("A stored UE context has no record"),
             }
         }
         Ok(out)
     }
+
+    fn take_unsure(&self) -> HashSet<String> {
+        std::mem::take(&mut *self.unsure.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 /// Whether `e` is MongoDB's duplicate key error (11000).
-fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
-    use mongodb::error::{ErrorKind, WriteFailure};
-    matches!(
+fn is_duplicate_key(e: &DbiError) -> bool {
+    use nextgcore_dbi::mongodb::error::{ErrorKind, WriteFailure};
+    matches!(e, DbiError::MongoDb(e) if matches!(
         e.kind.as_ref(),
         ErrorKind::Write(WriteFailure::WriteError(w)) if w.code == 11000
-    )
+    ))
 }
 
 /// An in-process backend, for tests and for a deployment that wants none persisted
@@ -553,109 +612,9 @@ impl UeContextBackend for MemoryBackend {
     }
 }
 
-enum WriterOp {
-    Put(Box<StoredUeContext>),
-    /// (SUPI, this AMF's instance).
-    Delete(String, String),
-    Flush(tokio::sync::oneshot::Sender<()>),
-}
-
-/// The writer: a thread of its own doing the blocking store calls in order, so the
-/// NGAP task only ever enqueues.
-///
-/// A write or delete the store refused is reported in `failed` (#1176 review m1), by
-/// SUPI, until a later operation for that SUPI succeeds. The next sweep retries it.
-pub struct UeContextWriter {
-    tx: std::sync::mpsc::Sender<WriterOp>,
-    failed: Arc<std::sync::Mutex<HashSet<String>>>,
-    /// SUPIs whose record another AMF instance holds now (#1185 review M1).
-    lost: Arc<std::sync::Mutex<HashSet<String>>>,
-}
-
-impl UeContextWriter {
-    pub fn spawn(backend: Arc<dyn UeContextBackend>) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<WriterOp>();
-        let failed: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
-        let lost: Arc<std::sync::Mutex<HashSet<String>>> = Arc::default();
-        let report = Arc::clone(&failed);
-        let report_lost = Arc::clone(&lost);
-        let spawned = std::thread::Builder::new()
-            .name("amf-ue-store".into())
-            .spawn(move || {
-                let outcome = |supi: &str, result: Result<(), String>, what: &str| {
-                    let mut failed = report.lock().unwrap_or_else(|e| e.into_inner());
-                    match result {
-                        Ok(()) => {
-                            failed.remove(supi);
-                        }
-                        Err(e) => {
-                            log::warn!("UE context of {supi} not {what} (retried): {e}");
-                            failed.insert(supi.to_string());
-                        }
-                    }
-                };
-                for op in rx {
-                    match op {
-                        WriterOp::Put(rec) => {
-                            let written = backend.put(&rec);
-                            if let Ok(Written::Lost) = written {
-                                log::info!(
-                                    "UE context of {}: another AMF of the set holds it now",
-                                    rec.supi
-                                );
-                                report_lost
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(rec.supi.clone());
-                            }
-                            outcome(&rec.supi, written.map(|_| ()), "stored")
-                        }
-                        WriterOp::Delete(supi, instance) => {
-                            outcome(&supi, backend.delete(&supi, &instance), "deleted")
-                        }
-                        WriterOp::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            });
-        if let Err(e) = spawned {
-            log::error!("The UE context writer thread did not start: {e}");
-        }
-        Self { tx, failed, lost }
-    }
-
-    /// The SUPIs another AMF instance took over, taken.
-    fn take_lost(&self) -> HashSet<String> {
-        std::mem::take(&mut *self.lost.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// The SUPIs whose last write or delete failed, taken.
-    fn take_failed(&self) -> HashSet<String> {
-        std::mem::take(&mut *self.failed.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    fn put(&self, rec: StoredUeContext) {
-        let _ = self.tx.send(WriterOp::Put(Box::new(rec)));
-    }
-
-    fn delete(&self, supi: &str, instance: &str) {
-        let _ = self
-            .tx
-            .send(WriterOp::Delete(supi.to_string(), instance.to_string()));
-    }
-
-    /// Resolves once everything enqueued before it reached the store.
-    fn flush(&self) -> tokio::sync::oneshot::Receiver<()> {
-        let (done, wait) = tokio::sync::oneshot::channel();
-        let _ = self.tx.send(WriterOp::Flush(done));
-        wait
-    }
-}
-
 /// The storage state an [`NgapServer`] keeps.
 pub(super) struct UeContextStore {
-    writer: UeContextWriter,
+    pub(super) writer: UeContextWriter,
     /// The store itself, for the reads an AMF Set takeover makes off the NGAP task.
     pub(super) backend: Arc<dyn UeContextBackend>,
     /// What was last written per SUPI (or restored), compared on each sweep.
@@ -866,7 +825,9 @@ impl NgapServer {
         }
         // A refused write is written again below (its record no longer matches), and a
         // refused delete of a UE still gone is sent again.
-        for supi in store.writer.take_failed() {
+        let mut again = store.writer.take_failed();
+        again.extend(store.backend.take_unsure());
+        for supi in again {
             store.persisted.remove(&supi);
             if !held.contains(&supi) {
                 store.writer.delete(&supi, instance);
@@ -1229,15 +1190,15 @@ pub(super) async fn open_from_env(server: &mut NgapServer) {
         );
         return;
     }
-    let connected = tokio::task::spawn_blocking(move || MongoBackend::connect(&uri)).await;
-    let backend = match connected {
-        Ok(Ok(b)) => Arc::new(b),
-        Ok(Err(e)) => {
-            log::error!("UE context storage unavailable ({DB_URI_ENV}): {e}; running without");
-            return;
-        }
+    open_uri(server, uri).await;
+}
+
+/// Connect to `uri`, restore from there, then arm the storage for writing.
+pub(super) async fn open_uri(server: &mut NgapServer, uri: String) {
+    let backend = match off_thread(move || MongoBackend::connect(&uri)).await {
+        Ok(b) => Arc::new(b),
         Err(e) => {
-            log::error!("UE context storage connect panicked: {e}; running without");
+            log::error!("UE context storage unavailable ({DB_URI_ENV}): {e}; running without");
             return;
         }
     };
@@ -1248,10 +1209,7 @@ pub(super) async fn open_from_env(server: &mut NgapServer) {
 pub(super) async fn open_with(server: &mut NgapServer, backend: Arc<dyn UeContextBackend>) {
     let instance = server.amf_instance();
     let loader = Arc::clone(&backend);
-    let records = tokio::task::spawn_blocking(move || loader.load(&instance))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|r| r);
+    let records = off_thread(move || loader.load(&instance)).await;
     server.attach_ue_context_store(backend);
     match records {
         Ok(records) => {

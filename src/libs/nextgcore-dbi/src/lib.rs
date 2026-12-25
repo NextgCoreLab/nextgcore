@@ -3,11 +3,15 @@
 //! This crate provides MongoDB operations for subscriber data.
 //! Ported from lib/dbi/ in the C implementation.
 
+/// A stand-in MongoDB server; never compiled into production builds.
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod fake_mongo;
 pub mod federation;
 pub mod graphdb; // B4.4: Graph database support
 pub mod ims;
 pub mod mongoc;
 pub mod session;
+pub mod store;
 pub mod subscription;
 /// In-memory subscriber backend for hermetic unit tests (WSB-6); never
 /// compiled into production builds.
@@ -38,6 +42,7 @@ pub use mongoc::{
     NextgcoreMongoc,
 };
 pub use session::nextgcore_dbi_session_data;
+pub use store::{run_blocking, Collection, Store};
 pub use subscription::{
     nextgcore_dbi_auth_info, nextgcore_dbi_auth_info_async, nextgcore_dbi_increment_sqn,
     nextgcore_dbi_increment_sqn_async, nextgcore_dbi_policy_subscription_async,

@@ -71,7 +71,7 @@ Common sub-blocks seen in the Docker configs:
 | Variable | Effect | Source |
 |---|---|---|
 | `RUST_LOG` | Overrides `--log-level` and `logger.level` in every NF (env_logger filter syntax) | `nextgcore_core::log::nf_log_builder` |
-| `DB_URI` | Overrides the YAML `db_uri` (MongoDB) | `init.rs` stage 4 |
+| `DB_URI` | Overrides the YAML `db_uri` (MongoDB). Each call to the store ends after 2 s; `socketTimeoutMS` in the URI sets another limit | `init.rs` stage 4 |
 | `<NF>_SBI_ADDR` / `<NF>_SBI_PORT` | SBI bind address/port (e.g. `AMF_SBI_ADDR`, `UDM_SBI_PORT`); defaults `127.0.0.1:7777` | each NF `lib.rs` |
 | `NRF_URI`, `PCF_URI`, `NSACF_URI` | Peer NF discovery URIs | NF binaries |
 | `SMF_PFCP_ADDR/PORT`, `UPF_PFCP_ADDR/PORT` | PFCP endpoints | SMF/UPF |

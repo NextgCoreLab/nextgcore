@@ -45,8 +45,14 @@
 //!     to an AMF with another GUAMI within the AMF set" update them, and §5.21.2.3 has
 //!     "the new AMF update[] the peer NFs ... with the new AMF information".
 
-use super::ue_context_store::{STmsi, StoredUeContext};
+use super::ue_context_store::{off_thread, STmsi, StoredUeContext};
 use super::*;
+
+/// The most Initial UE Messages that wait for the lookup of one 5G-S-TMSI (#3164).
+pub(super) const MAX_HELD_MESSAGES: usize = 8;
+
+/// The most lookups at a time (#3164).
+const MAX_LOOKUPS: usize = 1024;
 
 /// What a takeover lookup found, applied on the NGAP task.
 #[derive(Debug)]
@@ -208,21 +214,40 @@ impl NgapServer {
 
     /// Look `s_tmsi` up in the store and claim it, off the NGAP task. The outcome
     /// re-processes `initial_ue_message`, with or without a context.
+    ///
+    /// `false`: too many messages wait already (#3164), and the caller processes this one
+    /// as if no context was stored. So the UE gets an answer in any case.
     pub(super) fn start_takeover(
         &mut self,
         association_id: u64,
         initial_ue_message: Vec<u8>,
         s_tmsi: STmsi,
-    ) {
+    ) -> bool {
         // #1185 review m2: a second Initial UE Message for an identity being looked up
         // (a retransmission, a second RRC attempt) waits for the same lookup, rather than
         // finding the record already claimed and being rejected.
-        if let Some(waiting) = self.pending_takeovers.get_mut(&s_tmsi) {
+        let lookups = self.pending_takeovers.len();
+        let waiting = self.pending_takeovers.get_mut(&s_tmsi);
+        let has_room = match &waiting {
+            Some(waiting) => waiting.len() < MAX_HELD_MESSAGES,
+            None => lookups < MAX_LOOKUPS,
+        };
+        if !has_room {
+            if crate::metrics::count_takeover_not_held() == 0 {
+                log::warn!(
+                    "Too many Initial UE Messages wait for the UE context store; further ones \
+                     are processed without it (logged once, counted in \
+                     amf_takeover_messages_not_held_total)"
+                );
+            }
+            return false;
+        }
+        if let Some(waiting) = waiting {
             waiting.push((association_id, initial_ue_message));
-            return;
+            return true;
         }
         let Some(store) = self.ue_context_store.as_ref() else {
-            return;
+            return false;
         };
         let backend = Arc::clone(&store.backend);
         self.pending_takeovers
@@ -236,16 +261,10 @@ impl NgapServer {
             s_tmsi.2
         );
         self.sbi_offload.spawn(async move {
-            let found =
-                tokio::task::spawn_blocking(move || backend.take_over(s_tmsi, &instance)).await;
-            let record = match found {
-                Ok(Ok(record)) => record.map(Box::new),
-                Ok(Err(e)) => {
-                    log::warn!("Stored UE context lookup failed: {e}");
-                    None
-                }
+            let record = match off_thread(move || backend.take_over(s_tmsi, &instance)).await {
+                Ok(record) => record.map(Box::new),
                 Err(e) => {
-                    log::warn!("Stored UE context lookup panicked: {e}");
+                    log::warn!("Stored UE context lookup failed: {e}");
                     None
                 }
             };
@@ -254,6 +273,7 @@ impl NgapServer {
                 record,
             }))
         });
+        true
     }
 
     /// Restore the claimed context, if any, as a registered CM-IDLE UE owed the takeover's
@@ -893,8 +913,8 @@ impl NgapServer {
         let backend = Arc::clone(&store.backend);
         let instance = self.amf_instance();
         self.sbi_offload.spawn(async move {
-            let owner = tokio::task::spawn_blocking(move || backend.owner(&supi)).await;
-            let moved = matches!(owner, Ok(Ok(Some(o))) if o != instance);
+            let owner = off_thread(move || backend.owner(&supi)).await;
+            let moved = matches!(owner, Ok(Some(o)) if o != instance);
             Some(crate::sbi_offload::SbiOutcome::DeregOwner(
                 DeregOwnerAnswer {
                     amf_ue_ngap_id,

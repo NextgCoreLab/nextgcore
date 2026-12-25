@@ -772,6 +772,13 @@ static GNB_SETUP: AtomicUsize = AtomicUsize::new(0);
 
 static REFUSED_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
 static DROPPED_INITS: AtomicU64 = AtomicU64::new(0);
+static TAKEOVER_NOT_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// An Initial UE Message did not wait for the UE context store, because too many do.
+/// Returns how many there were before.
+pub(crate) fn count_takeover_not_held() -> u64 {
+    TAKEOVER_NOT_HELD.fetch_add(1, Ordering::Relaxed)
+}
 static OUT_OF_ROOM: AtomicU64 = AtomicU64::new(0);
 
 /// Publish what the limits of the SCTP server have turned away so far (#2674).
@@ -1000,6 +1007,14 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "counter",
         "SCTP associations ended because their unread data had no room left and could not be read",
         OUT_OF_ROOM.load(Ordering::Relaxed) as i64,
+    );
+
+    write_metric(
+        out,
+        "amf_takeover_messages_not_held_total",
+        "counter",
+        "Initial UE Messages processed without the UE context store because too many waited for it",
+        TAKEOVER_NOT_HELD.load(Ordering::Relaxed) as i64,
     );
 
     write_header(

@@ -3,11 +3,8 @@
 //! Provides MongoDB connection management and database operations.
 //! Ported from lib/dbi/nextgcore-mongoc.c in the C implementation.
 
-use mongodb::{
-    bson::{doc, Document},
-    options::ClientOptions,
-    sync::{Client, Collection, Database},
-};
+use crate::store::{run_blocking, Collection, Store};
+use mongodb::options::ClientOptions;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -59,6 +56,13 @@ pub enum DbiError {
     ParseError(String),
     #[error("Retry needed")]
     Retry,
+    /// The store did not answer a call in time. A write may have been done, or may still be
+    /// done later: the result is unknown (#2930).
+    #[error("the store did not answer within {0:?}; a write may have been done")]
+    Timeout(Duration),
+    /// Too many calls wait for the store already; this one was not sent (#2930).
+    #[error("too many calls wait for the store, this one was not sent")]
+    Busy,
 }
 
 impl DbiError {
@@ -82,8 +86,7 @@ pub type DbiResult<T> = Result<T, DbiError>;
 pub struct NextgcoreMongoc {
     pub initialized: bool,
     pub name: String,
-    pub client: Option<Client>,
-    pub database: Option<Database>,
+    pub database: Option<Store>,
     pub masked_db_uri: Option<String>,
 }
 
@@ -91,7 +94,7 @@ pub struct NextgcoreMongoc {
 #[derive(Debug, Default)]
 pub struct NextgcoreDbi {
     pub mongoc: NextgcoreMongoc,
-    pub subscriber_collection: Option<Collection<Document>>,
+    pub subscriber_collection: Option<Collection>,
 }
 
 /// Global singleton for database interface
@@ -115,57 +118,32 @@ fn masked_db_uri(db_uri: &str) -> String {
     }
 }
 
-/// A connection that answered a ping, not yet the global one.
-struct OpenStore {
-    client: Client,
-    database: Database,
-    name: String,
-    masked_uri: String,
-}
-
 /// Connect to `db_uri` and ping it. The global lock is not taken: every read of the
 /// store takes it, and must not wait here for a server that does not answer (#2964).
-fn open_store(db_uri: &str) -> DbiResult<OpenStore> {
+fn open_store(db_uri: &str) -> DbiResult<Store> {
     if db_uri.is_empty() {
         log::error!("No DB_URI");
         return Err(DbiError::NoDbUri);
     }
     let masked_uri = masked_db_uri(db_uri);
-
-    // Parse client options (sync version)
-    let mut client_options = ClientOptions::parse(db_uri)?;
-    bound_store_timeouts(&mut client_options);
-
-    // Get database name from URI or use default
-    let name = client_options
-        .default_database
-        .clone()
-        .unwrap_or_else(|| crate::types::NEXTGCORE_DEFAULT_DB_NAME.to_string());
-    let client = Client::with_options(client_options)?;
-    let database = client.database(&name);
-
-    // Test connection with ping command
-    if let Err(e) = database.run_command(doc! { "ping": 1 }, None) {
+    let store = Store::connect(db_uri).map_err(|e| {
+        if e.is_invalid_uri() {
+            return e;
+        }
         log::warn!("Failed to connect to server [{masked_uri}]: {e}");
-        return Err(DbiError::Retry);
-    }
+        DbiError::Retry
+    })?;
     log::info!("MongoDB URI: '{masked_uri}'");
-    Ok(OpenStore {
-        client,
-        database,
-        name,
-        masked_uri,
-    })
+    Ok(store)
 }
 
 impl NextgcoreMongoc {
-    fn install(&mut self, store: OpenStore) {
+    fn install(&mut self, store: Store, db_uri: &str) {
         *self = NextgcoreMongoc {
             initialized: true,
-            name: store.name,
-            client: Some(store.client),
-            database: Some(store.database),
-            masked_db_uri: Some(store.masked_uri),
+            name: store.name().to_string(),
+            database: Some(store),
+            masked_db_uri: Some(masked_db_uri(db_uri)),
         };
     }
 }
@@ -183,7 +161,7 @@ pub fn nextgcore_mongoc_init(db_uri: &str) -> DbiResult<()> {
     let store = open_store(db_uri)?;
     let dbi = nextgcore_mongoc();
     let mut dbi_guard = dbi.lock().unwrap();
-    dbi_guard.mongoc.install(store);
+    dbi_guard.mongoc.install(store, db_uri);
     Ok(())
 }
 
@@ -193,7 +171,6 @@ pub fn nextgcore_mongoc_final() {
     let mut dbi_guard = dbi.lock().unwrap();
 
     dbi_guard.mongoc.database = None;
-    dbi_guard.mongoc.client = None;
     dbi_guard.mongoc.masked_db_uri = None;
     dbi_guard.mongoc.initialized = false;
 }
@@ -202,13 +179,7 @@ pub fn nextgcore_mongoc_final() {
 /// connection and ping to a `spawn_blocking` thread so it does not stall
 /// the tokio runtime when called from an async context (UDR, UDM, NRF).
 pub async fn nextgcore_dbi_init_async(db_uri: String) -> DbiResult<()> {
-    tokio::task::spawn_blocking(move || nextgcore_dbi_init(&db_uri))
-        .await
-        .unwrap_or_else(|e| {
-            Err(DbiError::ParseError(format!(
-                "spawn_blocking panicked: {e}"
-            )))
-        })
+    run_blocking(move || nextgcore_dbi_init(&db_uri)).await
 }
 
 /// Initialize database interface with subscriber collection
@@ -222,8 +193,8 @@ pub fn nextgcore_dbi_init(db_uri: &str) -> DbiResult<()> {
     let store = open_store(db_uri)?;
     let dbi = nextgcore_mongoc();
     let mut dbi_guard = dbi.lock().unwrap();
-    dbi_guard.subscriber_collection = Some(store.database.collection("subscribers"));
-    dbi_guard.mongoc.install(store);
+    dbi_guard.subscriber_collection = Some(store.collection("subscribers"));
+    dbi_guard.mongoc.install(store, db_uri);
     Ok(())
 }
 
@@ -238,7 +209,7 @@ pub fn nextgcore_dbi_final() {
 }
 
 /// Get subscriber collection reference
-pub fn get_subscriber_collection() -> DbiResult<Collection<Document>> {
+pub fn get_subscriber_collection() -> DbiResult<Collection> {
     let dbi = nextgcore_mongoc();
     let dbi_guard = dbi.lock().unwrap();
 
@@ -246,38 +217,6 @@ pub fn get_subscriber_collection() -> DbiResult<Collection<Document>> {
         .subscriber_collection
         .clone()
         .ok_or(DbiError::NotInitialized)
-}
-
-impl NextgcoreDbi {
-    /// Construct a pre-initialised `NextgcoreDbi` from an existing MongoDB `Client`.
-    ///
-    /// Intended for unit/integration tests: callers supply a real or mocked
-    /// client directly instead of going through the global `OnceLock`.  The
-    /// returned value is **not** injected into the global singleton, so it
-    /// provides full test isolation.
-    ///
-    /// # Example
-    /// ```ignore
-    /// let client = Client::with_uri_str("mongodb://localhost:27017")?;
-    /// let dbi = NextgcoreDbi::with_client(client, "test_db");
-    /// ```
-    pub fn with_client(client: Client, db_name: impl Into<String>) -> Self {
-        let db_name = db_name.into();
-        let database = client.database(&db_name);
-        let subscriber_collection = client
-            .database(&db_name)
-            .collection::<Document>("subscribers");
-        NextgcoreDbi {
-            mongoc: NextgcoreMongoc {
-                initialized: true,
-                name: db_name,
-                client: Some(client),
-                database: Some(database),
-                masked_db_uri: None,
-            },
-            subscriber_collection: Some(subscriber_collection),
-        }
-    }
 }
 
 /// Reset the global database interface to an uninitialised state.
@@ -292,7 +231,6 @@ pub fn reset_for_tests() {
     let mut guard = dbi.lock().unwrap();
     guard.subscriber_collection = None;
     guard.mongoc.database = None;
-    guard.mongoc.client = None;
     guard.mongoc.masked_db_uri = None;
     guard.mongoc.initialized = false;
     guard.mongoc.name = String::new();
@@ -344,7 +282,7 @@ mod tests {
     /// #2964: only a wrong URI is final. A server that does not answer is not.
     #[test]
     fn only_a_wrong_uri_is_final_2964() {
-        let error = |uri: &str| open_store(uri).err().expect("no store there");
+        let error = |uri: &str| open_store(uri).expect_err("no store there");
         for uri in ["", "http://mongodb/nextgcore", "mongodb://"] {
             assert!(error(uri).is_invalid_uri(), "{uri:?}");
         }
