@@ -109,6 +109,24 @@ pub struct NfProfileMeta {
     pub snssais: Vec<crate::context::SNssai>,
 }
 
+/// The attribute of the TS 29.520 `NfStatus` that counts a TS 29.510 `NFStatus` (#2889).
+///
+/// TS 23.288 Table 6.5.3-1 has the values registered, suspended and undiscoverable where
+/// TS 29.520 Table 5.1.6.2.32-1 has registered, unregistered and undiscoverable. So
+/// `SUSPENDED` is `statusUnregistered`: it has no attribute of its own, and an NF that is
+/// "not operative" is not one in maintenance. An NF in `CANARY_RELEASE` "is registered in
+/// NRF, is operative and can be discovered": `statusRegistered`.
+///
+/// `None` for a value that this NWDAF does not know.
+fn status_attribute(nf_status: &str) -> Option<&'static str> {
+    match nf_status {
+        "REGISTERED" | "CANARY_RELEASE" => Some("statusRegistered"),
+        "SUSPENDED" => Some("statusUnregistered"),
+        "UNDISCOVERABLE" => Some("statusUndiscoverable"),
+        _ => None,
+    }
+}
+
 /// The load of an NF instance over a period, 0.0–1.0.
 #[derive(Debug, Clone)]
 pub struct NfLoadAnalytics {
@@ -170,6 +188,9 @@ pub struct AnalyticsEngine {
     /// Cached NRF profile metadata per NF instance (G2-1: fed by the
     /// Nnrf_NFManagement NFStatusNotify ingestion path)
     nf_meta: HashMap<String, NfProfileMeta>,
+    /// Since when each NF instance had which status, as (unix seconds, attribute of
+    /// `NfStatus`); the last [`MAX_SAMPLES`] changes (#2889).
+    nf_statuses: HashMap<String, Vec<(u64, Option<&'static str>)>>,
     /// UE mobility history: last observed cell per SUPI
     ue_cells: HashMap<String, Vec<(u64, u64)>>, // (cell_id, timestamp)
     /// The TS 29.571 `UserLocation` last reported for each cell id, so a
@@ -278,6 +299,22 @@ impl AnalyticsEngine {
 
     /// Upsert the cached NRF profile metadata for an NF instance (G2-1).
     pub fn upsert_nf_meta(&mut self, nf_instance_id: &str, meta: NfProfileMeta) {
+        self.upsert_nf_meta_at(nf_instance_id, meta, crate::context::unix_now());
+    }
+
+    /// [`upsert_nf_meta`](Self::upsert_nf_meta) of a profile that holds from `now`.
+    pub fn upsert_nf_meta_at(&mut self, nf_instance_id: &str, meta: NfProfileMeta, now: u64) {
+        let status = status_attribute(&meta.nf_status);
+        let changes = self
+            .nf_statuses
+            .entry(nf_instance_id.to_string())
+            .or_default();
+        if changes.last().map(|(_, held)| *held) != Some(status) {
+            if changes.len() >= MAX_SAMPLES {
+                changes.remove(0);
+            }
+            changes.push((now, status));
+        }
         self.nf_meta.insert(nf_instance_id.to_string(), meta);
     }
 
@@ -292,6 +329,27 @@ impl AnalyticsEngine {
     pub fn remove_nf_instance(&mut self, nf_instance_id: &str) {
         self.nf_samples.remove(nf_instance_id);
         self.nf_meta.remove(nf_instance_id);
+        self.nf_statuses.remove(nf_instance_id);
+    }
+
+    /// The TS 29.520 `NfStatus` of an NF instance over `period`: the percentage of time per
+    /// status (#2889). Without a period it is that of [`nf_load`](Self::nf_load).
+    ///
+    /// Time in which the status was not known does not count, as for the load. In a
+    /// prediction the NF keeps the status it has. `None` when no status is known.
+    pub fn nf_status_shares(
+        &self,
+        nf_instance_id: &str,
+        period: Option<TargetPeriod>,
+        now: u64,
+    ) -> Option<Vec<(&'static str, u64)>> {
+        let changes = self.nf_statuses.get(nf_instance_id)?;
+        let w = match period {
+            Some(TargetPeriod::Statistics(w)) => w,
+            Some(TargetPeriod::Prediction(_)) => ObservationWindow::new(now, now),
+            None => ObservationWindow::new(now.saturating_sub(DEFAULT_STATISTICS_PERIOD_SECS), now),
+        };
+        status_shares(changes, w)
     }
 
     /// All NF instance IDs that currently have at least one load sample,
@@ -600,6 +658,41 @@ impl AnalyticsEngine {
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }
+}
+
+/// The percentage of `w` that each status held, from 1 to 100 and 100 together. A status
+/// that held for less than half a percent has 1, one that did not hold is left out.
+fn status_shares(
+    changes: &[(u64, Option<&'static str>)],
+    w: ObservationWindow,
+) -> Option<Vec<(&'static str, u64)>> {
+    let mut held: Vec<(&'static str, u64)> = Vec::new();
+    for (i, (since, status)) in changes.iter().enumerate() {
+        let until = changes.get(i + 1).map_or(w.end, |next| next.0.min(w.end));
+        let secs = until.saturating_sub((*since).max(w.start));
+        let Some(status) = status.filter(|_| secs > 0) else {
+            continue;
+        };
+        match held.iter_mut().find(|(name, _)| *name == status) {
+            Some((_, sum)) => *sum += secs,
+            None => held.push((status, secs)),
+        }
+    }
+    let total: u64 = held.iter().map(|(_, secs)| secs).sum();
+    if total == 0 {
+        // No time to share: the status at the end is all there is.
+        let last = changes.iter().rev().find(|(since, _)| *since <= w.end)?;
+        return Some(vec![(last.1?, 100)]);
+    }
+    // The longest one gets what the others leave, so that rounding keeps the sum at 100.
+    held.sort_by_key(|(_, secs)| std::cmp::Reverse(*secs));
+    let mut left = 100;
+    for (_, share) in held.iter_mut().skip(1) {
+        *share = ((*share * 100 + total / 2) / total).max(1);
+        left -= *share;
+    }
+    held[0].1 = left;
+    Some(held)
 }
 
 /// The load that held at `t`: that of the last sample not after it.
