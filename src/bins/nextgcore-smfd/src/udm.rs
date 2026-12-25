@@ -737,8 +737,13 @@ pub async fn register_as_serving_smf(
 /// so it self-heals for the common case and is permanent for a `pduSessionId` the UE
 /// never reuses; and `udmd`'s store grows without bound for long-lived subscribers.
 ///
+/// The request names this SMF (`smf-instance-id`, Table 6.2.3.5.2.2-1), so that the UDM
+/// keeps the record of another SMF that serves the PDU session by now. This SMF is in no NF
+/// set, so there is no `smf-set-id`.
+///
 /// Failure is non-fatal — the session is being released either way — and names the
-/// record that is now stale, because that is the only trace an operator gets.
+/// record that is now stale, because that is the only trace an operator gets. `false`: it
+/// is to be tried again. A refusal (403) is an answer that another try does not change.
 pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
     if crate::context::is_pei(supi) {
         return true; // never registered
@@ -758,7 +763,10 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
     let path = format!("/nudm-uecm/v1/{supi}/registrations/smf-registrations/{pdu_session_id}");
     let client = udm_client(&host, port).await;
     match client
-        .send_request(nextgcore_sbi::message::SbiRequest::delete(path))
+        .send_request(
+            nextgcore_sbi::message::SbiRequest::delete(path)
+                .with_param("smf-instance-id", smf_instance_id()),
+        )
         .await
     {
         // 204 is the defined answer; 404 means the UDM does not hold it, which is the
@@ -769,6 +777,13 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
                  (status {})",
                 resp.status,
                 supi = crate::context::log_ue(&supi)
+            );
+            true
+        }
+        Ok(resp) if resp.status == 403 => {
+            log::warn!(
+                "Nudm_UECM_Deregistration for PSI {pdu_session_id} refused: the UDM has the \
+                 PDU session at another SMF, or does not take this one for an SMF"
             );
             true
         }
@@ -1431,6 +1446,43 @@ mod tests {
              will ever look for a PGW-C+SMF because of it"
         );
         assert!(!EpsInterworkingInd::None.is_interworking());
+    }
+
+    /// The deregistration names this SMF. A 403 and a 404 end it, a 503 does not.
+    #[tokio::test]
+    async fn the_uecm_deregistration_names_this_smf() {
+        use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+        use std::sync::{Arc, Mutex};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        set_for_test(true);
+        let seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::default();
+        let sink = seen.clone();
+        let statuses = Arc::new(Mutex::new(vec![503, 404, 403, 204]));
+        let (_udm, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+                let smf = req.http.get_param("smf-instance-id").cloned();
+                let what = format!("{} {}", req.header.method, req.header.uri);
+                sink.lock().unwrap().push((what, smf));
+                let status = statuses.lock().unwrap().pop().unwrap_or(500);
+                async move { SbiResponse::with_status(status) }
+            })
+            .await;
+        std::env::set_var("UDM_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDM_SBI_PORT", addr.port().to_string());
+        let mut ended = Vec::new();
+        for _ in 0..4 {
+            ended.push(deregister_serving_smf("imsi-001010000000117", 5).await);
+        }
+        assert_eq!(ended, [true, true, true, false], "204, 403, 404, 503");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 4);
+        for (what, smf) in seen {
+            assert!(what.starts_with("DELETE "), "{what}");
+            assert!(what.contains("/smf-registrations/5"), "{what}");
+            assert_eq!(smf.as_deref(), Some(smf_instance_id()));
+        }
     }
 
     /// #116 criterion 3 (the wire half): the UECM registration carries `pgwFqdn` for an
