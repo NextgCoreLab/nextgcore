@@ -22,8 +22,9 @@ use crate::message_priority::{Traffic, DEFAULT_PRIORITY, MIN_SAMPLE};
 const K: f64 = 2.0;
 /// The largest part held back. The rest finds out whether the producer recovered.
 const MAX_REDUCTION: f64 = 0.9;
-/// The longest a `Retry-After` is honoured for.
-pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// The longest a `Retry-After` is honoured for. The NFs that repeat a request after it
+/// wait no longer either, and their repeat must not be held back here.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 /// The most producers counted at once.
 const MAX_PRODUCERS: usize = 1024;
 
