@@ -5,15 +5,17 @@ use super::*;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-const VIDEO: &str = "permit out ip from 192.0.2.1 to assigned";
+pub(super) const VIDEO: &str = "permit out ip from 192.0.2.1 to assigned";
 
 /// A session of `seed_pcfd_session_2315`, a UPF that accepts each modification but one
 /// that creates a rule at precedence 666, and a PCF that keeps the updates it gets.
-struct Rig {
-    reference: String,
+pub(super) struct Rig {
+    pub(super) reference: String,
     upf: Arc<Mutex<Vec<Vec<u8>>>>,
     updates: Arc<Mutex<Vec<Value>>>,
-    pcf: nextgcore_sbi::server::SbiServer,
+    /// What the PCF answers to the next requests of the UE, in order.
+    answers: Arc<Mutex<Vec<(u16, Value)>>>,
+    pub(super) pcf: nextgcore_sbi::server::SbiServer,
     tasks: [tokio::task::JoinHandle<()>; 2],
     _sdf: pcc_sdf::EnforcementForTest,
     _n4: crate::context::TestLockGuard,
@@ -31,7 +33,7 @@ impl Drop for Rig {
 impl Rig {
     /// `busy`: how many updates the PCF answers with 503 first. The test holds
     /// `PROCESS_STATE_TEST_LOCK`.
-    async fn new(psi: u8, busy: usize) -> Self {
+    pub(super) async fn new(psi: u8, busy: usize) -> Self {
         let _seeded = crate::context::SeededState::track();
         let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
         let _sdf = pcc_sdf::EnforcementForTest::on();
@@ -51,6 +53,8 @@ impl Rig {
         );
         let updates = Arc::new(Mutex::new(Vec::<Value>::new()));
         let sink = updates.clone();
+        let answers = Arc::new(Mutex::new(Vec::<(u16, Value)>::new()));
+        let next = answers.clone();
         let (socket, at) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let pcf = nextgcore_sbi::server::SbiServer::on_listener(
             nextgcore_sbi::server::SbiServerConfig::new(at),
@@ -61,9 +65,15 @@ impl Rig {
             let mut seen = sink.lock().unwrap();
             seen.push(serde_json::from_str(body).unwrap());
             let status = if seen.len() <= busy { 503 } else { 200 };
+            let of_ue = seen.last().is_some_and(|u| u["ueInitResReq"].is_object());
+            let mut next = next.lock().unwrap();
+            let (status, body) = match of_ue && !next.is_empty() {
+                true => next.remove(0),
+                false => (status, json!({})),
+            };
             async move {
                 SbiResponse::with_status(status)
-                    .with_json_body(&json!({}))
+                    .with_json_body(&body)
                     .unwrap()
             }
         })
@@ -74,6 +84,7 @@ impl Rig {
             reference,
             upf,
             updates,
+            answers,
             pcf,
             tasks: [upf_task, listener],
             _sdf,
@@ -82,8 +93,13 @@ impl Rig {
         }
     }
 
+    /// The PCF answers a request of the UE with this.
+    pub(super) fn answer(&self, status: u16, body: Value) {
+        self.answers.lock().unwrap().push((status, body));
+    }
+
     /// The answer to an UpdateNotify with `decision`, and the rules' modification.
-    async fn notify(&self, decision: Value) -> (u16, Value, Vec<u8>) {
+    pub(super) async fn notify(&self, decision: Value) -> (u16, Value, Vec<u8>) {
         self.upf.lock().unwrap().clear();
         let resp = smf_sbi_request_handler(
             SbiRequest::post(sm_policy_notify_path(&self.reference, "update")).with_body(
@@ -100,12 +116,12 @@ impl Rig {
         (resp.status, reports, n4)
     }
 
-    fn binding(&self) -> context::PolicyBinding {
+    pub(super) fn binding(&self) -> context::PolicyBinding {
         lookup_policy_binding(&self.reference).expect("binding")
     }
 
     /// The updates the PCF got, once there are `n` and none follows.
-    async fn updates(&self, n: usize) -> Vec<Value> {
+    pub(super) async fn updates(&self, n: usize) -> Vec<Value> {
         wait_until(|| self.updates.lock().unwrap().len() >= n).await;
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         self.updates.lock().unwrap().clone()
@@ -114,7 +130,7 @@ impl Rig {
 
 /// A decision with rule `id` on the default flow, `flow` in `direction`, its gate as
 /// `status` says.
-fn rule(id: &str, precedence: u32, flow: &str, direction: &str, status: &str) -> Value {
+pub(super) fn rule(id: &str, precedence: u32, flow: &str, direction: &str, status: &str) -> Value {
     json!({
         "pccRules": { id: {
             "pccRuleId": id, "precedence": precedence,
@@ -207,7 +223,10 @@ async fn a_closed_uplink_gate_is_reported_without_the_uplink_f_teid_2877() {
 }
 
 /// The PDI and the (FAR IDs, QER IDs) of the Create PDR of `pdr_id` in `body`, if any.
-fn created_pdr(body: &[u8], pdr_id: u16) -> Option<(Vec<(u16, Vec<u8>)>, Vec<u32>, Vec<u32>)> {
+pub(super) fn created_pdr(
+    body: &[u8],
+    pdr_id: u16,
+) -> Option<(Vec<(u16, Vec<u8>)>, Vec<u32>, Vec<u32>)> {
     use n4_build::pfcp_ie::{CREATE_PDR, FAR_ID, PDI, PDR_ID, QER_ID};
     let ies = flat_ies(body)
         .into_iter()
@@ -341,11 +360,12 @@ async fn the_establishment_shares_the_uplink_f_teid_2665() {
     }
 }
 
-/// #2663: the NG-RAN refuses a new default 5QI. A rule that is on the default flow only
-/// with that 5QI needs a QoS flow of its own again, which the NG-RAN does not have: the UPF
-/// loses it and the PCF is told. A rule on the default flow stays.
+/// #2663, #2665: the NG-RAN refuses a new default 5QI. A rule that is on the default flow
+/// only with that 5QI gets a QoS flow of its own again, in another modification. When the
+/// NG-RAN refuses that one too, the UPF loses the rule and the PCF is told. A rule on the
+/// default flow stays.
 #[tokio::test]
-async fn a_rule_without_a_flow_leaves_with_the_refused_change_2663() {
+async fn a_rule_leaves_with_the_flow_the_ng_ran_refuses_2663() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let rig = Rig::new(44, 0).await;
@@ -359,44 +379,56 @@ async fn a_rule_without_a_flow_leaves_with_the_refused_change_2663() {
         "qosId": "q-own", "5qi": 7, "maxbrDl": "10 Mbps",
         "arp": serde_json::to_value(before.def_arp.as_ref().expect("ARP")).unwrap(),
     });
-    // With the 5QI of before it has no flow and is not installed.
-    let (code, reports, _) = rig.notify(decision.clone()).await;
-    assert_eq!((code, &reports[0]["ruleStatus"]), (200, &json!("INACTIVE")));
-    assert!(rig.binding().pcc_sdf.is_empty());
-
     let on_default = rule("default", 101, VIDEO, "DOWNLINK", "ENABLED");
     assert_eq!(rig.notify(on_default).await.0, 204);
     decision["sessRules"] = json!({ "s": { "sessRuleId": "s", "authDefQos": { "5qi": 7 } } });
-    let (_, reports, _) = rig.notify(decision).await;
-    // Only the PCF's own rule, which kept the 5QI of before.
-    let failed = json!([["PccRule-default-pol-2315"]]);
-    assert_eq!(json!([reports[0]["pccRuleIds"]]), failed);
-    assert!(reports[1].is_null());
+    // The PCF's rule for all traffic moves with it.
+    let all = "PccRule-default-pol-2315";
+    let all_qos = before.pcc_decisions.pcc_rules[all]["refQosData"][0].clone();
+    let all_qos = all_qos.as_str().unwrap();
+    decision["qosDecs"][all_qos] = json!({ "5qi": 7 });
+    assert_eq!(rig.notify(decision).await.0, 204);
     assert_eq!(rig.binding().pcc_sdf.len(), 2);
-    let own = rig.binding().pcc_sdf;
-    let own = own.iter().find(|r| r.rule_id == "own").expect("own").qer_id;
-    wait_until(|| gsm_timer_armed(&rig.reference, timer::SmfTimerId::T3591)).await;
+    assert!(rig.binding().qos_flows.is_empty());
+    let own = || {
+        let rules = rig.binding().pcc_sdf;
+        rules.into_iter().find(|r| r.rule_id == "own")
+    };
+    assert_eq!(own().expect("own").flow, None);
+    let qer = own().expect("own").qer_id;
+    let armed = || gsm_timer_armed(&rig.reference, timer::SmfTimerId::T3591);
+    wait_until(armed).await;
 
-    rig.upf.lock().unwrap().clear();
     let resp = crate::session_modification::refused_by_ran(&rig.reference).await;
     assert_eq!(resp.status, 200);
+    assert_eq!(rig.binding().five_qi, before.five_qi);
+    assert_eq!(
+        rig.binding().pcc_decisions.qos_decs[all_qos],
+        before.pcc_decisions.qos_decs[all_qos]
+    );
+    let flow = own().expect("still there").flow.expect("a flow of its own");
+    let qfis: Vec<_> = rig.binding().qos_flows.iter().map(|f| f.qfi).collect();
+    assert_eq!(qfis, [flow.qfi]);
+    assert!(armed(), "the NG-RAN and the UE are told of the flow");
+
+    rig.upf.lock().unwrap().clear();
+    crate::session_modification::refused_by_ran(&rig.reference).await;
     let after = rig.binding();
-    assert_eq!(after.five_qi, before.five_qi);
     let left: Vec<_> = after.pcc_sdf.iter().map(|r| r.rule_id.as_str()).collect();
     assert_eq!(left, ["default"]);
+    assert!(after.qos_flows.is_empty() && !armed());
     let n4 = rig.upf.lock().unwrap().clone();
     let removed: Vec<u32> = n4
         .iter()
         .flat_map(|b| removed_ids_2315(b, n4_build::pfcp_ie::REMOVE_QER))
         .collect();
-    assert_eq!(removed, [own]);
-    assert_eq!(
-        rig.updates(1).await[0]["ruleReports"],
-        json!([{
-            "pccRuleIds": ["own"], "ruleStatus": "INACTIVE",
-            "failureCode": "NO_QOS_FLOW_BOUND",
-        }])
-    );
+    assert_eq!(removed, [qer]);
+    let updates = rig.updates(2).await;
+    let reports: Vec<_> = updates.iter().map(|u| &u["ruleReports"]).collect();
+    let report = |id: &str, status: &str| json!([{ "pccRuleIds": [id], "ruleStatus": status, "failureCode": "RES_ALLO_FAIL" }]);
+    assert_eq!(reports.len(), 2);
+    assert!(reports.contains(&&report(all, "ACTIVE")), "{reports:?}");
+    assert!(reports.contains(&&report("own", "INACTIVE")), "{reports:?}");
     rig.pcf.stop().await.ok();
 }
 
