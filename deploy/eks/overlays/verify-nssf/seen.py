@@ -38,6 +38,8 @@ def tell(v):
         parts.append('nrf=' + nrf)
     if 'configuredNssai' in v:
         parts.append('configured=' + ssts(v['configuredNssai'], 'configuredSnssai'))
+    for info in v.get('nsagInfos', []):
+        parts.append(f"nsag={','.join(map(str, info['nsagIds']))}:{ssts(info['snssaiList'])}")
     return ' '.join(parts)
 
 

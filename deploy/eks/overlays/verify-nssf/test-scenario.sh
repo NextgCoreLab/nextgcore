@@ -83,10 +83,10 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stub; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_HERE="${here}" STUB_BREAK="${3:-}" STUB_STATE="${T}/$1/state" VERIFY_WAIT=2 \
     NAMESPACE=t VERIFY_CASE="$2" OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 6 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 7 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log"; }
 [[ "$(sed 's/:.*//' "${T}/good/scenario/seen.txt")" == "$(awk '!/^(#|$)/ {print $1}' "${here}/cases.txt")" ]] \
   && ok "every request is sent" || nok "every request is sent"
-for c in ranges changes merged home-plmn groups home-nssf; do
+for c in ranges changes merged home-plmn groups home-nssf nsag; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -113,7 +113,7 @@ while IFS=$'\t' read -r name now before; do
     fails "${name}" "${c}" error
   fi
 done <"${here}/recorded.tsv"
-[[ "$(sort -u "${T}/olds" | grep -c .)" == 6 ]] && ok "each case fails on the NSSF before its fix" || nok "each case fails on the NSSF before its fix"
+[[ "$(sort -u "${T}/olds" | grep -c .)" == 7 ]] && ok "each case fails on the NSSF before its fix" || nok "each case fails on the NSSF before its fix"
 fails group-absent groups gone
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"

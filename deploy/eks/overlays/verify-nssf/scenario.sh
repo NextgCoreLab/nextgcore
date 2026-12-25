@@ -15,6 +15,8 @@
 #                     A home-routed session of 001-02 gets the NRF of its home slice from the
 #                     home NSSF, one for local breakout the NRF of the serving PLMN. Without a
 #                     home slice it is 403, without a home NSSF 504.
+#   nsag       #2990  A UE that supports slice groups (NSAG) gets those of its area for its
+#                     Configured NSSAI, at registration and at an update; another UE gets none.
 #
 # cases.txt has the requests of each case and the answers. A case that fails does not stop
 # the others. Each prints PASS or FAIL with what was seen; exit 0 only if all pass.
@@ -25,7 +27,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="ranges changes merged home-plmn groups home-nssf"
+CASES="ranges changes merged home-plmn groups home-nssf nsag"
 WAIT="${VERIFY_WAIT:-10}" # seconds for a notification
 RUN="run$(date -u +%H%M%S)$$"
 K=(kubectl -n "${NAMESPACE}")
