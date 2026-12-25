@@ -386,19 +386,10 @@ async fn main() -> Result<()> {
         nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Lmf)
             .to_string();
 
-    // A2: advertise our identity + notify-callback base for the outbound
-    // Namf_Communication leg (subscription callback URIs must be reachable
-    // by the AMF, so they use the advertised host, #1312).
+    // A2: our identity for the outbound Namf_Communication leg.
     {
-        // #1312: the advertised host; loopback only when the SBI binds a
-        // wildcard and nothing reachable is configured.
-        let advertised_host = sbi.advertise.as_deref().unwrap_or("127.0.0.1");
         if let Ok(context) = lmf_self().read() {
             context.set_nf_instance_id(nf_instance_id.clone());
-            context.set_callback_base(format!(
-                "http://{}",
-                nextgcore_sbi::uri_encode::uri_authority(advertised_host, sbi_port)
-            ));
         }
     }
 
@@ -452,6 +443,15 @@ async fn main() -> Result<()> {
     // #1791: the NFProfile advertises the scheme this listener serves.
     let sbi_scheme = sbi_server_config.scheme;
     let sbi_server = SbiServer::new(sbi_server_config);
+    // The callback URIs have the scheme of the listener (#3097) and the advertised host
+    // (#1312); loopback only when the SBI binds a wildcard and nothing reachable is
+    // configured.
+    if let Ok(context) = lmf_self().read() {
+        let host = sbi.advertise.as_deref().unwrap_or("127.0.0.1");
+        let base = nextgcore_sbi::uri_encode::uri_base(sbi_scheme, host, sbi_port);
+        log::info!("Callback base: {base}");
+        context.set_callback_base(base);
+    }
     log::info!("Starting LMF SBI server on {addr}");
     sbi_server
         .start(lmf_sbi_request_handler)

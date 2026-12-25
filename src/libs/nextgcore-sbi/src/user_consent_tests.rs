@@ -99,8 +99,13 @@ async fn an_unreachable_udm_grants_and_revokes_nothing() {
     udm.set(SUPI, given());
     udm.fail(true);
     assert!(!consents.granted(SUPI, ANALYTICS).await);
+    assert_eq!(consents.answer(SUPI, ANALYTICS).await, None);
+    assert!(consents.supi_of("msisdn-1").await.is_err());
     udm.fail(false);
     consents.age();
+    assert_eq!(consents.supi_of("msisdn-1").await, Ok(None));
+    udm.name("msisdn-1", SUPI);
+    assert_eq!(consents.supi_of("msisdn-1").await, Ok(Some(SUPI.into())));
     assert!(consents.granted(SUPI, ANALYTICS).await);
 
     udm.fail(true);

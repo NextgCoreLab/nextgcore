@@ -255,10 +255,10 @@ async fn resolve_amf(amf_instance_id: &str) -> Option<String> {
     let service = instance
         .find_service(nextgcore_sbi::types::SbiServiceType::NamfEvts)
         .or_else(|| instance.services.first());
-    let host = service
-        .and_then(|s| s.ip_addresses.first().or(s.fqdn.as_ref()))
-        .or_else(|| instance.host())?
-        .clone();
+    let host = match service {
+        Some(service) => instance.endpoint_for(service.service_type)?.0,
+        None => instance.host()?.clone(),
+    };
     let port = service.map(|s| s.port).filter(|p| *p != 0).unwrap_or(80);
     let scheme = match service.map(|s| s.scheme) {
         Some(nextgcore_sbi::types::UriScheme::Https) => "https",

@@ -101,7 +101,7 @@ pub async fn end(held: Held) {
     log::info!("[DCCF] ending {consumers} subscription(s) and {producers} at producers");
     let mut tasks = Vec::new();
     for sub in held.subscriptions {
-        let notif = sub.resource.termination(&crate::rfc3339_now());
+        let notif = sub.resource.termination(&crate::rfc3339_now(), &[]);
         tasks.extend(crate::send_to_consumer(sub, notif));
     }
     for uri in held.producers.into_iter().filter_map(|p| p.resource_uri) {

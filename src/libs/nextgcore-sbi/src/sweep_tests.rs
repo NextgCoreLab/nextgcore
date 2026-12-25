@@ -380,6 +380,14 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         1,
         ONE_PEER,
     ),
+    // #2906: every question goes to the UDM, and the round ends when it fails.
+    ("nextgcore-dccfd/src/consent.rs", "refresh", 1, ONE_PEER),
+    (
+        "nextgcore-dccfd/src/consent.rs",
+        "refresh_forever",
+        1,
+        ONE_PEER,
+    ),
     // #2893: every question goes to the UDM, and the round ends when it fails.
     (
         "nextgcore-nwdafd/src/user_consent.rs",

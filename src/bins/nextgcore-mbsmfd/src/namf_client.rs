@@ -100,11 +100,15 @@ async fn discover(service: &str, more: &str) -> Option<DiscoveredAmf> {
 
 /// Pick an AMF out of an NRF `SearchResult` (TS 29.510 §6.2.6.2.2).
 ///
-/// Takes the first instance carrying a usable endpoint of `service`. No
-/// load-balancing or priority ordering: with one AMF in this deployment a
-/// selection policy would be untestable code.
+/// Takes the first instance carrying a usable endpoint of `service`, in a fixed order by
+/// priority (#2919): a broadcast context is found again by discovering anew.
 fn parse_amf_search_result(json: &Value, service: &str) -> Option<DiscoveredAmf> {
-    for instance in json.get("nfInstances")?.as_array()? {
+    let instances = nextgcore_sbi::selection::order_profiles(
+        json.get("nfInstances")?.as_array()?,
+        service,
+        nextgcore_sbi::selection::Among::Fixed,
+    );
+    for instance in instances {
         let nf_instance_id = instance
             .get("nfInstanceId")
             .and_then(Value::as_str)

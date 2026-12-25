@@ -87,6 +87,7 @@ pub mod client;
 pub mod client_cache; // at most so many clients, the least used one dropped (#2921)
 mod conn_end; // how an HTTP/2 connection's end is logged (#1338)
 pub mod conn_limits; // time-outs and connection limits of the SBI listener (#2911)
+pub mod selection; // producers by priority and capacity (#2919)
 pub mod server;
 pub mod service_list;
 
