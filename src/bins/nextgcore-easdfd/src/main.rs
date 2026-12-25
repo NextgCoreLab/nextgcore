@@ -21,7 +21,8 @@
 //!   session by the query's **source address**, answered with `A`/`AAAA`
 //!   records, forwarded verbatim to the configured upstream on a miss, or
 //!   answered `NXDOMAIN` when no upstream is configured. See `dns_udp` for
-//!   why this half is a cargo feature while the codec is not.
+//!   why this half is a cargo feature while the codec is not. The same address and
+//!   port serve TCP, for the answers that do not fit into a datagram (#3055).
 //!
 //! Off by default: the NF exits immediately unless enabled via `--enabled`
 //! or `easdf.enabled: true` in the YAML config (and, like every NF binary,
@@ -56,6 +57,8 @@ mod data_network;
 #[cfg(feature = "dns-udp")]
 mod dns_limits;
 mod dns_report;
+#[cfg(feature = "dns-udp")]
+mod dns_tcp;
 #[cfg(feature = "dns-udp")]
 mod dns_udp;
 mod dns_wire;
@@ -208,6 +211,19 @@ struct DnsYaml {
     max_queries_per_source: Option<usize>,
     #[cfg(feature = "dns-udp")]
     max_forwards: Option<usize>,
+    /// The limits on open TCP connections (#3055).
+    #[cfg(feature = "dns-udp")]
+    max_tcp_connections: Option<usize>,
+    #[cfg(feature = "dns-udp")]
+    max_tcp_connections_per_source: Option<usize>,
+}
+
+/// Who may ask the DNS listener, and how much.
+#[cfg(feature = "dns-udp")]
+struct DnsAccess {
+    sources: dns_limits::SourcePolicy,
+    limits: Arc<dns_limits::QueryLimits>,
+    connections: Arc<dns_limits::QueryLimits>,
 }
 
 /// The limits and the source rule of the DNS listener (#3047). A value that cannot be
@@ -217,7 +233,7 @@ struct DnsYaml {
 fn dns_access(
     dns: Option<&DnsYaml>,
     profile: nextgcore_sbi::security::SbiProfile,
-) -> Result<(dns_limits::SourcePolicy, Arc<dns_limits::QueryLimits>)> {
+) -> Result<DnsAccess> {
     let limit = |name: &str, value: Option<usize>, default: usize| match value {
         Some(0) => Err(anyhow::anyhow!("easdf.dns.{name} must be at least 1")),
         Some(n) if n > tokio::sync::Semaphore::MAX_PERMITS => {
@@ -242,6 +258,19 @@ fn dns_access(
             dns_limits::DEFAULT_MAX_FORWARDS,
         )?,
     );
+    let connections = dns_limits::QueryLimits::new(
+        limit(
+            "max_tcp_connections",
+            dns.and_then(|d| d.max_tcp_connections),
+            dns_tcp::DEFAULT_MAX_CONNECTIONS,
+        )?,
+        limit(
+            "max_tcp_connections_per_source",
+            dns.and_then(|d| d.max_tcp_connections_per_source),
+            dns_tcp::DEFAULT_MAX_CONNECTIONS_PER_SOURCE,
+        )?,
+        0,
+    );
     let networks = dns
         .and_then(|d| d.allowed_sources.as_deref())
         .unwrap_or_default()
@@ -250,7 +279,11 @@ fn dns_access(
         .collect::<Result<Vec<dns_limits::Network>, String>>()
         .map_err(|e| anyhow::anyhow!("easdf.dns.allowed_sources: {e}"))?;
     let open = networks.is_empty() && !profile.is_production();
-    Ok((dns_limits::SourcePolicy { networks, open }, limits))
+    Ok(DnsAccess {
+        sources: dns_limits::SourcePolicy { networks, open },
+        limits,
+        connections,
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -584,7 +617,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "dns-udp")]
     let _dns_udp = {
         let dns = section.and_then(|s| s.dns.as_ref());
-        let (sources, limits) = dns_access(dns, sbi_profile)?;
+        let access = dns_access(dns, sbi_profile)?;
         let mut handles = Vec::new();
         for (bind, network) in dns_listeners(dns, &args.dns_udp_addr, args.dns_udp_port)? {
             nextgcore_core::sockaddr::warn_if_loopback_listener(
@@ -595,13 +628,14 @@ async fn main() -> Result<()> {
             let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig {
                 bind,
                 network: network.clone(),
-                sources: sources.clone(),
-                limits: limits.clone(),
+                sources: access.sources.clone(),
+                limits: access.limits.clone(),
+                connections: access.connections.clone(),
             })
             .await
             .with_context(|| {
                 format!(
-                    "failed to bind the DNS/UDP listener on {bind} \
+                    "failed to bind the DNS listener (UDP and TCP) on {bind} \
                      (port 53 needs CAP_NET_BIND_SERVICE; set easdf.dns.udp_port \
                      or --dns-udp-port to use an unprivileged port)"
                 )
@@ -673,6 +707,7 @@ async fn easdf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         },
         ["neasdf-baselinednspattern", "v1", "baseline-dns-patterns", pattern_id] => match method {
             "GET" => handle_baseline_pattern_read(pattern_id, &request).await,
+            "PUT" => handle_baseline_pattern_replace(pattern_id, &request).await,
             "DELETE" => handle_baseline_pattern_delete(pattern_id, &request).await,
             _ => send_method_not_allowed(method, "baseline-dns-patterns/{patternId}"),
         },
@@ -1073,22 +1108,9 @@ async fn handle_baseline_pattern_create(request: &SbiRequest) -> SbiResponse {
         Ok(owner) => owner,
         Err(refused) => return *refused,
     };
-    let Some(body) = request.http.content.as_deref() else {
-        return send_bad_request("Missing request body", Some("MANDATORY_IE_MISSING"));
-    };
-    let data: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
-    };
-    if let Err(why) = check_forward_address(&data) {
-        return send_bad_request(&why, Some("OPTIONAL_IE_INCORRECT"));
-    }
-    let Some(rule) = context::DnsHandlingRule::from_json(&data) else {
-        return send_bad_request(
-            "A baseline DNS pattern needs a domain pattern (domainNames / dnsQueryMdt / fqdn) \
-             and an action (easIpAddresses, forwardTo, or reportInd)",
-            Some("MANDATORY_IE_MISSING"),
-        );
+    let (data, rule) = match parse_baseline_pattern(request) {
+        Ok(parsed) => parsed,
+        Err(refused) => return *refused,
     };
 
     let ctx = easdf_self();
@@ -1100,14 +1122,9 @@ async fn handle_baseline_pattern_create(request: &SbiRequest) -> SbiResponse {
         Ok(id) => {
             let location = format!("{BASELINE_PATTERNS_PATH}/{id}");
             log::info!("Baseline DNS pattern created: id={id}");
-            let mut echoed = data;
-            if let Some(obj) = echoed.as_object_mut() {
-                obj.insert("patternId".to_string(), serde_json::json!(id));
-                obj.insert("self".to_string(), serde_json::json!(location));
-            }
             SbiResponse::with_status(201)
                 .with_header("Location", location)
-                .with_json_body(&echoed)
+                .with_json_body(&stored_pattern(data, &id))
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
         Err(err @ EasdfContextError::MaxDnsContextsReached) => {
@@ -1115,6 +1132,67 @@ async fn handle_baseline_pattern_create(request: &SbiRequest) -> SbiResponse {
         }
         Err(err) => send_internal_error(err.detail()),
     }
+}
+
+/// The body of a baseline DNS pattern and its rule, or the refusal.
+fn parse_baseline_pattern(
+    request: &SbiRequest,
+) -> Result<(serde_json::Value, context::DnsHandlingRule), Box<SbiResponse>> {
+    let refuse = |why: &str, cause| Err(Box::new(send_bad_request(why, Some(cause))));
+    let Some(body) = request.http.content.as_deref() else {
+        return refuse("Missing request body", "MANDATORY_IE_MISSING");
+    };
+    let data: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => return refuse(&format!("Invalid JSON: {e}"), "INVALID_JSON"),
+    };
+    if let Err(why) = check_forward_address(&data) {
+        return refuse(&why, "OPTIONAL_IE_INCORRECT");
+    }
+    match context::DnsHandlingRule::from_json(&data) {
+        Some(rule) => Ok((data, rule)),
+        None => refuse(
+            "A baseline DNS pattern needs a domain pattern (domainNames / dnsQueryMdt / fqdn) \
+             and an action (easIpAddresses, forwardTo, or reportInd)",
+            "MANDATORY_IE_MISSING",
+        ),
+    }
+}
+
+/// The body `data` of pattern `id`, as the answer to its creation or replacement.
+fn stored_pattern(mut data: serde_json::Value, id: &str) -> serde_json::Value {
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("patternId".to_string(), serde_json::json!(id));
+        let location = format!("{BASELINE_PATTERNS_PATH}/{id}");
+        obj.insert("self".to_string(), serde_json::json!(location));
+    }
+    data
+}
+
+/// `PUT .../baseline-dns-patterns/{id}` — replace one baseline DNS pattern in one step
+/// (#3057). DELETE and POST instead leave a time in which queries miss.
+async fn handle_baseline_pattern_replace(id: &str, request: &SbiRequest) -> SbiResponse {
+    if let Some(refused) = refuse_non_owner_of_pattern(id, request, "Baseline DNS pattern Update") {
+        return refused;
+    }
+    let (data, rule) = match parse_baseline_pattern(request) {
+        Ok(parsed) => parsed,
+        Err(refused) => return *refused,
+    };
+    let ctx = easdf_self();
+    let replaced = ctx
+        .read()
+        .is_ok_and(|c| c.baseline_pattern_replace(id, rule));
+    if !replaced {
+        return send_not_found(
+            &format!("Baseline DNS pattern {id} not found"),
+            Some("PATTERN_NOT_FOUND"),
+        );
+    }
+    log::info!("Baseline DNS pattern replaced: id={id}");
+    SbiResponse::with_status(200)
+        .with_json_body(&stored_pattern(data, id))
+        .unwrap_or_else(|_| SbiResponse::with_status(200))
 }
 
 /// `GET .../baseline-dns-patterns/{id}` — read one baseline DNS pattern (#114).
@@ -2094,11 +2172,22 @@ easdf:
         for (who, as_who) in intruders() {
             for req in [
                 SbiRequest::get(location.clone()),
+                SbiRequest::put(location.clone())
+                    .with_json_body(&serde_json::json!({
+                        "domainNames": ["*.b1865.example.com"], "easIpAddresses": ["10.66.6.6"]
+                    }))
+                    .unwrap(),
                 SbiRequest::delete(location.clone()),
             ] {
                 let method = req.header.method.clone();
                 let resp = block_on(easdf_sbi_request_handler(as_who(req)));
                 assert_eq!(resp.status, 403, "baseline pattern {method} by {who}");
+                let rule = easdf_self().read().unwrap().baseline_pattern_find(&id);
+                assert_eq!(
+                    rule.unwrap().eas_addresses,
+                    ["10.18.6.5"],
+                    "{method} by {who}"
+                );
                 assert!(
                     easdf_self()
                         .read()
@@ -2129,7 +2218,7 @@ easdf:
         let stranger = "198.51.100.1".parse().unwrap();
         let admits = |yaml: &str, profile| {
             let dns: DnsYaml = serde_yaml::from_str(yaml).expect("yaml");
-            dns_access(Some(&dns), profile).map(|(sources, _)| sources.admits(stranger, false))
+            dns_access(Some(&dns), profile).map(|a| a.sources.admits(stranger, false))
         };
         assert!(admits("{}", Dev).unwrap());
         assert!(!admits("{}", Production).unwrap());
@@ -2140,6 +2229,8 @@ easdf:
             "max_queries: 0",
             "max_queries_per_source: 0",
             "max_forwards: 0",
+            "max_tcp_connections: 0",
+            "max_tcp_connections_per_source: 0",
         ] {
             assert!(admits(bad, Dev).is_err(), "{bad}");
         }
@@ -2496,6 +2587,60 @@ easdf:
         );
 
         smf.stop().await.expect("stop");
+    }
+
+    /// #3057: PUT replaces a baseline pattern, and a query gets the old or the new answer at
+    /// every moment. A body that cannot be used changes nothing, and an unknown ID is 404.
+    #[test]
+    fn a_baseline_pattern_is_replaced_in_one_step_3057() {
+        let _g = lock_globals();
+        reset_context(DnsMissBehavior::NxDomain);
+        let body = |address: &str| serde_json::json!({"domainNames": ["*.b3057.example.com"], "easIpAddresses": [address]});
+        let send = |request: SbiRequest, body: &serde_json::Value| {
+            block_on(easdf_sbi_request_handler(as_smf(
+                request.with_json_body(body).unwrap(),
+            )))
+        };
+        let created = send(SbiRequest::post(BASELINE_PATTERNS_PATH), &body("10.0.0.1"));
+        let location = created.http.get_header("location").cloned().unwrap();
+        let resolve = || {
+            let ctx = easdf_self();
+            let ctx = ctx.read().unwrap();
+            match ctx.resolve_fqdn("a.b3057.example.com") {
+                context::ResolveOutcome::Resolved(addresses) => addresses,
+                other => panic!("a query missed: {other:?}"),
+            }
+        };
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let queries = scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    let answer = resolve();
+                    assert!(
+                        answer == ["10.0.0.1"] || answer == ["10.0.0.2"],
+                        "{answer:?}"
+                    );
+                }
+            });
+            for i in 0..100 {
+                let address = if i % 2 == 0 { "10.0.0.1" } else { "10.0.0.2" };
+                let resp = send(SbiRequest::put(location.clone()), &body(address));
+                assert_eq!(resp.status, 200);
+            }
+            done.store(true, Ordering::SeqCst);
+            queries.join().unwrap();
+        });
+        assert_eq!(resolve(), ["10.0.0.2"]);
+
+        let refused = send(
+            SbiRequest::put(location.clone()),
+            &serde_json::json!({"domainNames": ["*.b3057.example.com"]}),
+        );
+        assert_eq!(refused.status, 400);
+        assert_eq!(resolve(), ["10.0.0.2"]);
+        let unknown = SbiRequest::put(format!("{BASELINE_PATTERNS_PATH}/none"));
+        assert_eq!(send(unknown, &body("10.0.0.3")).status, 404);
     }
 
     /// #114 acceptance: `Neasdf_BaselineDNSPattern` Create/Read/Delete, and the

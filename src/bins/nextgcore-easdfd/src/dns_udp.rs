@@ -38,16 +38,17 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 use crate::context::{easdf_self, parse_dns_server, ResolveOutcome, SourceMatch};
 use crate::data_network::DataNetwork;
 use crate::dns_limits::{receive_pause, QueryLimits, SourcePolicy};
 use crate::dns_wire::{
-    self, build_error, build_response, parse_message, qtype, rcode, Question, Record, Response,
-    CLASS_IN, MAX_EDNS_PAYLOAD,
+    self, build_error, build_response, parse_head, parse_message, qtype, rcode, Question, Record,
+    Response, Transport, CLASS_IN,
 };
-use crate::metrics;
+use crate::{dns_tcp, metrics};
 
 /// TTL on an EASDF-authored answer, in seconds.
 ///
@@ -62,7 +63,7 @@ const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Largest datagram accepted. A UDP DNS query above this is not a query we can
 /// serve; the EDNS ceiling is the practical bound and this leaves headroom.
-const RECV_BUF: usize = 4096;
+pub const RECV_BUF: usize = 4096;
 
 /// What the plane needs from configuration.
 #[derive(Debug, Clone)]
@@ -74,20 +75,42 @@ pub struct DnsUdpConfig {
     pub sources: SourcePolicy,
     /// The limits on queries in progress (#3047).
     pub limits: Arc<QueryLimits>,
+    /// The limits on open TCP connections (#3055).
+    pub connections: Arc<QueryLimits>,
 }
 
-/// Bind the socket and serve until the task is dropped.
+/// Bind the UDP socket, and a TCP listener on the same address and port (#3055), and serve
+/// both until the task is dropped.
 ///
 /// Returns the bound address so a caller (and a test) can learn the port when 0
 /// was requested.
 pub async fn spawn(
     config: DnsUdpConfig,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let socket = Arc::new(UdpSocket::bind(config.bind).await?);
+    let (socket, listener) = bind(config.bind).await?;
     let local = socket.local_addr()?;
-    log::info!("EASDF DNS/UDP listener bound on {local}");
-    let handle = tokio::spawn(serve(socket, Arc::new(config)));
+    log::info!("EASDF DNS listener bound on {local}, UDP and TCP");
+    let config = Arc::new(config);
+    let handle = tokio::spawn(async move {
+        tokio::join!(
+            serve(Arc::new(socket), config.clone()),
+            dns_tcp::serve(listener, config)
+        );
+    });
     Ok((local, handle))
+}
+
+async fn bind(address: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
+    let mut attempts = 0;
+    loop {
+        let socket = UdpSocket::bind(address).await?;
+        match TcpListener::bind(socket.local_addr()?).await {
+            Ok(listener) => return Ok((socket, listener)),
+            // The free UDP port that the system chose can be in use for TCP.
+            Err(_) if address.port() == 0 && attempts < 10 => attempts += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 async fn serve(socket: Arc<UdpSocket>, config: Arc<DnsUdpConfig>) {
@@ -123,7 +146,7 @@ async fn serve(socket: Arc<UdpSocket>, config: Arc<DnsUdpConfig>) {
         // behind one slow forward.
         tokio::spawn(async move {
             let _permit = permit;
-            if let Some(reply) = handle_datagram(&datagram, from, &config).await {
+            if let Some(reply) = answer_query(&datagram, from, &config, Transport::Udp).await {
                 if let Err(e) = socket.send_to(&reply, from).await {
                     log::warn!("EASDF DNS/UDP reply to {from} failed: {e}");
                 }
@@ -132,30 +155,31 @@ async fn serve(socket: Arc<UdpSocket>, config: Arc<DnsUdpConfig>) {
     }
 }
 
-/// Turn one received datagram into the bytes to send back, or `None` when there
+/// Turn one received query into the bytes to send back, or `None` when there
 /// is nothing answerable.
 ///
 /// Separated from the socket loop so every decision below is testable without a
 /// network, and so the UDP test asserts the socket wiring rather than re-testing
 /// the logic.
-pub async fn handle_datagram(
-    datagram: &[u8],
+pub async fn answer_query(
+    query: &[u8],
     from: SocketAddr,
     config: &DnsUdpConfig,
+    transport: Transport,
 ) -> Option<Vec<u8>> {
     // A listener on `[::]` sees an IPv4 UE as `::ffff:a.b.c.d`.
     let source = from.ip().to_canonical();
-    let message = match parse_message(datagram) {
+    let message = match parse_message(query) {
         Ok(m) => m,
         Err(e) => {
             if !e.is_answerable() {
                 // No readable ID, so any "response" would be unmatchable noise.
-                log::debug!("unanswerable DNS datagram from {from}: {e:?}");
+                log::debug!("unanswerable DNS message from {from}: {e:?}");
                 return None;
             }
             // The ID is at a fixed offset and was readable; echo it with FORMERR
             // so the client fails fast instead of retrying until it times out.
-            let id = u16::from_be_bytes([datagram[0], datagram[1]]);
+            let id = u16::from_be_bytes([query[0], query[1]]);
             log::debug!("malformed DNS query from {from}: {e:?}");
             return Some(build_error(id, None, rcode::FORM_ERR, false, false, None));
         }
@@ -246,7 +270,13 @@ pub async fn handle_datagram(
     };
     let (reply, addresses) = match &outcome {
         ResolveOutcome::Resolved(addresses) => (
-            answer_records(&message, &question, addresses, recursion_available),
+            answer_records(
+                &message,
+                &question,
+                addresses,
+                recursion_available,
+                transport,
+            ),
             addresses.clone(),
         ),
         // #3046: the server the matched rule or pattern names; the configured upstream
@@ -254,7 +284,7 @@ pub async fn handle_datagram(
         ResolveOutcome::Forward(server) => {
             let answer = match parse_dns_server(server) {
                 Some(upstream) => match config.limits.admit_forward() {
-                    Some(_socket) => forward(datagram, &message, upstream).await,
+                    Some(_socket) => forward(query, &message, upstream, transport).await,
                     None => {
                         metrics::REFUSED_QUERIES.inc(&["forward_limit"]);
                         None
@@ -312,6 +342,7 @@ fn answer_records(
     question: &Question,
     addresses: &[String],
     recursion_available: bool,
+    transport: Transport,
 ) -> Vec<u8> {
     let records: Vec<Record> = if question.qtype == qtype::A || question.qtype == qtype::AAAA {
         addresses
@@ -345,6 +376,7 @@ fn answer_records(
         records: &records,
         ttl: ANSWER_TTL,
         edns: message.edns,
+        transport,
     })
 }
 
@@ -367,21 +399,37 @@ struct UpstreamAnswer {
 /// #3056: the socket is connected, so the kernel passes on only datagrams from the
 /// upstream's address and port, and each query has its own ephemeral port. A datagram
 /// that does not answer this query ([`answer_to`]) is skipped, and the wait goes on.
+///
+/// #3055: a query that came over TCP goes on over TCP, so that its answer is not cut.
 async fn forward(
     query: &[u8],
     message: &dns_wire::Message,
     upstream: SocketAddr,
+    transport: Transport,
 ) -> Option<UpstreamAnswer> {
     let bind: SocketAddr = if upstream.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
     } else {
         (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let exchange = async {
+    let over_tcp = async {
+        let mut stream = TcpStream::connect(upstream).await?;
+        stream.write_all(&dns_tcp::framed(query)?).await?;
+        loop {
+            let len = stream.read_u16().await?;
+            let mut reply = vec![0u8; usize::from(len)];
+            stream.read_exact(&mut reply).await?;
+            if let Some(answer) = answer_to(message, &reply) {
+                return std::io::Result::Ok(answer);
+            }
+        }
+    };
+    let over_udp = async {
         let socket = UdpSocket::bind(bind).await?;
         socket.connect(upstream).await?;
         socket.send(query).await?;
-        let mut buf = vec![0u8; MAX_EDNS_PAYLOAD as usize];
+        // The query goes on as it came, so the answer can have the size the UE asked for.
+        let mut buf = vec![0u8; usize::from(u16::MAX)];
         loop {
             let len = socket.recv(&mut buf).await?;
             match answer_to(message, &buf[..len]) {
@@ -390,6 +438,12 @@ async fn forward(
                     "EASDF DNS forward: a datagram from {upstream} answers another query; skipped"
                 ),
             }
+        }
+    };
+    let exchange = async {
+        match transport {
+            Transport::Udp => over_udp.await,
+            Transport::Tcp => over_tcp.await,
         }
     };
     match tokio::time::timeout(FORWARD_TIMEOUT, exchange).await {
@@ -407,23 +461,17 @@ async fn forward(
 
 /// `datagram` as the answer to `query`, or `None` when it is not one (#3056): it must be
 /// a response with the query's ID and question. An error response may leave the question
-/// out. A response with the right ID whose records cannot be decoded is still the
-/// answer: the UE may understand what this codec does not.
+/// out. One whose records cannot be decoded is still the answer: the UE may understand
+/// what this codec does not.
 fn answer_to(query: &dns_wire::Message, datagram: &[u8]) -> Option<UpstreamAnswer> {
-    let head = datagram.get(..dns_wire::HEADER_LEN)?;
-    let is_response = head[2] & 0x80 != 0;
-    if !is_response || u16::from_be_bytes([head[0], head[1]]) != query.id {
+    let (head, ..) = parse_head(datagram).ok()?;
+    let same_question = head.question_count == 1 && head.question == query.question;
+    let bare_error = head.question_count == 0 && head.flags.rcode != rcode::NO_ERROR;
+    if !head.flags.response || head.id != query.id || !(same_question || bare_error) {
         return None;
     }
     let addresses = match parse_message(datagram) {
-        Ok(reply) => {
-            let same_question = reply.question_count == 1 && reply.question == query.question;
-            let bare_error = reply.question_count == 0 && reply.flags.rcode != rcode::NO_ERROR;
-            if !same_question && !bare_error {
-                return None;
-            }
-            reply.answers.iter().map(|r| r.address()).collect()
-        }
+        Ok(reply) => reply.answers.iter().map(|r| r.address()).collect(),
         Err(e) => {
             log::debug!("EASDF DNS forward: the answer cannot be decoded ({e:?}); relayed as is");
             Vec::new()
@@ -518,12 +566,13 @@ mod tests {
                 ..Default::default()
             },
             limits: QueryLimits::new(64, 64, 64),
+            connections: QueryLimits::new(8, 4, 1),
         }
     }
 
     /// The answer of such a listener to one datagram.
     async fn ask(datagram: &[u8], from: SocketAddr) -> Option<Vec<u8>> {
-        handle_datagram(datagram, from, &loopback()).await
+        answer_query(datagram, from, &loopback(), Transport::Udp).await
     }
 
     /// #3047: queries for a silent upstream open at most `max_forwards` sockets; the rest
@@ -612,9 +661,14 @@ mod tests {
         ] {
             let from = SocketAddr::new(source.parse().expect("address"), 40000);
             let before = asked.load(std::sync::atomic::Ordering::SeqCst);
-            let reply = handle_datagram(&query(3, "www.example.net", qtype::A), from, &config)
-                .await
-                .expect("an answer");
+            let reply = answer_query(
+                &query(3, "www.example.net", qtype::A),
+                from,
+                &config,
+                Transport::Udp,
+            )
+            .await
+            .expect("an answer");
             let reply = parse_message(&reply).expect("parses");
             let forwarded = asked.load(std::sync::atomic::Ordering::SeqCst) - before;
             if served {
@@ -659,6 +713,7 @@ mod tests {
             records: &[Record::A(address.into())],
             ttl: 60,
             edns: request.edns,
+            transport: Transport::Tcp,
         })
     }
 
@@ -849,6 +904,7 @@ mod tests {
                 records: &[Record::A(std::net::Ipv4Addr::new(203, 0, 113, 9))],
                 ttl: 60,
                 edns: request.edns,
+                transport: Transport::Tcp,
             });
             upstream.send_to(&reply, from).await.expect("reply");
             (request.id, question.name)
@@ -930,7 +986,11 @@ mod tests {
                 upstream_reply(&query(0x3056, "x.example.net", qtype::A), [198, 51, 100, 2]);
             let other_port = upstream_reply(&buf[..len], [198, 51, 100, 3]);
             elsewhere.send_to(&other_port, to).await.expect("send");
-            for datagram in [other_id, other_question, good] {
+            // The question counts also when the records cannot be decoded.
+            let mut broken = other_question.clone();
+            broken.truncate(broken.len() - 2);
+            assert!(parse_message(&broken).is_err());
+            for datagram in [other_id, other_question, broken, good] {
                 upstream.send_to(&datagram, to).await.expect("send");
             }
         });

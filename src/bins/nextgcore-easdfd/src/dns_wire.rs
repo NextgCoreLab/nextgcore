@@ -20,10 +20,9 @@
 //!
 //! Compression is *read* (a query may arrive with a compressed QNAME) but only
 //! ever *written* as the one pointer to the question name at offset 12, which is
-//! the only compression opportunity a single-question answer has. No AXFR, no
-//! DNSSEC validation, no TCP fallback: a `TC`-flagged truncated answer is the
-//! documented behaviour, and a resolver that wants the rest retries over TCP
-//! against an upstream, not against the EASDF.
+//! the only compression opportunity a single-question answer has. No AXFR and no
+//! DNSSEC validation. An answer that does not fit into a datagram has the `TC` bit,
+//! and the resolver asks again over TCP (#3055).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -117,14 +116,32 @@ pub struct Flags {
     pub rcode: u8,
 }
 
-/// One question (RFC 1035 §4.1.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One question (RFC 1035 §4.1.2). Two are equal when they ask for the same, however the
+/// name is spelled.
+#[derive(Debug, Clone, Eq)]
 pub struct Question {
     /// The QNAME as a dotted string, lowercased, no trailing dot. Matches what
     /// the EASDF's resolution engine compares against.
     pub name: String,
+    /// The labels of the QNAME as they came, not compressed. The answer repeats them
+    /// (#3053): a resolver can use the case of the letters to recognise its own question.
+    pub wire_name: Vec<u8>,
     pub qtype: u16,
     pub qclass: u16,
+}
+
+impl PartialEq for Question {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.name, self.qtype, self.qclass) == (&other.name, other.qtype, other.qclass)
+    }
+}
+
+/// How a message travels, which decides how long it can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Udp,
+    /// With the two length bytes of RFC 1035 §4.2.2.
+    Tcp,
 }
 
 /// The EDNS(0) OPT pseudo-RR a modern resolver sets (RFC 6891).
@@ -232,7 +249,13 @@ fn take_u32(buf: &[u8], pos: &mut usize) -> Result<u32, ParseError> {
 /// against the EAS map without a second normalisation step. The root name
 /// decodes to the empty string.
 fn read_name(buf: &[u8], pos: &mut usize) -> Result<String, ParseError> {
+    read_name_as_sent(buf, pos).map(|(name, _)| name)
+}
+
+/// [`read_name`], and the labels of the name as they are in the message.
+fn read_name_as_sent(buf: &[u8], pos: &mut usize) -> Result<(String, Vec<u8>), ParseError> {
     let mut name = String::new();
+    let mut wire_name = Vec::new();
     let mut cursor = *pos;
     let mut hops = 0usize;
     // Where to leave `*pos`: set on the first pointer we follow, because
@@ -256,6 +279,8 @@ fn read_name(buf: &[u8], pos: &mut usize) -> Result<String, ParseError> {
                 if !name.is_empty() {
                     name.push('.');
                 }
+                wire_name.push(len as u8);
+                wire_name.extend_from_slice(label);
                 let label = std::str::from_utf8(label).map_err(|_| ParseError::NonUtf8Label)?;
                 name.push_str(&label.to_ascii_lowercase());
                 if name.len() > MAX_NAME_LEN {
@@ -287,8 +312,9 @@ fn read_name(buf: &[u8], pos: &mut usize) -> Result<String, ParseError> {
         }
     }
 
+    wire_name.push(0);
     *pos = resume.unwrap_or(cursor);
-    Ok(name)
+    Ok((name, wire_name))
 }
 
 /// Skip an RR's RDATA and return `(rr_type, class, ttl, rdata)`.
@@ -305,13 +331,9 @@ fn read_rr<'a>(
     Ok((name, rr_type, class, ttl, rdata))
 }
 
-/// Decode a DNS message.
-///
-/// Records whose type this codec does not model are skipped (their RDLENGTH is
-/// honoured), not rejected: a resolver is entitled to send additional records we
-/// have no opinion about, and refusing the whole datagram over one of them would
-/// make the EASDF unusable behind a forwarder.
-pub fn parse_message(buf: &[u8]) -> Result<Message, ParseError> {
+/// Decode the header and the questions. Also returned: where the records start, and how
+/// many there are in the answer, the authority and the additional section.
+pub fn parse_head(buf: &[u8]) -> Result<(Message, usize, [u16; 3]), ParseError> {
     if buf.len() < HEADER_LEN {
         return Err(ParseError::ShorterThanHeader);
     }
@@ -335,17 +357,38 @@ pub fn parse_message(buf: &[u8]) -> Result<Message, ParseError> {
 
     let mut question = None;
     for i in 0..qdcount {
-        let name = read_name(buf, &mut pos)?;
+        let (name, wire_name) = read_name_as_sent(buf, &mut pos)?;
         let qt = take_u16(buf, &mut pos)?;
         let qc = take_u16(buf, &mut pos)?;
         if i == 0 {
             question = Some(Question {
                 name,
+                wire_name,
                 qtype: qt,
                 qclass: qc,
             });
         }
     }
+    let message = Message {
+        id,
+        flags,
+        question,
+        question_count: qdcount,
+        answers: Vec::new(),
+        unmodelled_answers: 0,
+        edns: None,
+    };
+    Ok((message, pos, [ancount, nscount, arcount]))
+}
+
+/// Decode a DNS message.
+///
+/// Records whose type this codec does not model are skipped (their RDLENGTH is
+/// honoured), not rejected: a resolver is entitled to send additional records we
+/// have no opinion about, and refusing the whole datagram over one of them would
+/// make the EASDF unusable behind a forwarder.
+pub fn parse_message(buf: &[u8]) -> Result<Message, ParseError> {
+    let (head, mut pos, [ancount, nscount, arcount]) = parse_head(buf)?;
 
     let mut answers = Vec::new();
     let mut unmodelled_answers = 0u16;
@@ -384,13 +427,10 @@ pub fn parse_message(buf: &[u8]) -> Result<Message, ParseError> {
     }
 
     Ok(Message {
-        id,
-        flags,
-        question,
-        question_count: qdcount,
         answers,
         unmodelled_answers,
         edns,
+        ..head
     })
 }
 
@@ -399,6 +439,7 @@ fn push_u16(out: &mut Vec<u8>, v: u16) {
 }
 
 /// Encode a name as uncompressed labels. An empty name is the root (a single 0).
+#[cfg(test)]
 fn write_name(out: &mut Vec<u8>, name: &str) {
     for label in name.split('.').filter(|l| !l.is_empty()) {
         let bytes = label.as_bytes();
@@ -429,12 +470,13 @@ pub struct Response<'a> {
     /// The query's EDNS(0), when it had one. Its presence changes both the
     /// payload ceiling and whether the response carries an OPT of its own.
     pub edns: Option<Edns>,
+    pub transport: Transport,
 }
 
 /// Encode a response, truncating with `TC` when it will not fit.
 ///
-/// The payload ceiling is the requestor's EDNS(0) size when it sent one, else
-/// 512. Records are dropped from the end until the message fits; `TC` is set if
+/// Over UDP the payload ceiling is the requestor's EDNS(0) size when it sent one,
+/// else 512. Records are dropped from the end until the message fits; `TC` is set if
 /// any were dropped, which is what tells a resolver to retry over TCP rather
 /// than treat a short answer set as the whole truth.
 ///
@@ -443,23 +485,17 @@ pub struct Response<'a> {
 /// the case the issue calls out — a resolver that sets EDNS and gets a response
 /// without it may retry or fail.
 pub fn build_response(resp: &Response<'_>) -> Vec<u8> {
-    let ceiling = resp
-        .edns
-        .map(|e| e.udp_payload_size as usize)
-        .unwrap_or(MAX_UDP_PAYLOAD);
+    let ceiling = match (resp.transport, resp.edns) {
+        (Transport::Tcp, _) => u16::MAX as usize,
+        (Transport::Udp, Some(edns)) => edns.udp_payload_size as usize,
+        (Transport::Udp, None) => MAX_UDP_PAYLOAD,
+    };
 
     // Fixed cost: header + question + (OPT, when echoing one).
     let mut fixed = HEADER_LEN;
     if let Some(q) = resp.question {
-        // labels + terminator + QTYPE + QCLASS
-        fixed += q
-            .name
-            .split('.')
-            .filter(|l| !l.is_empty())
-            .map(|l| l.len() + 1)
-            .sum::<usize>()
-            + 1
-            + 4;
+        // QNAME + QTYPE + QCLASS
+        fixed += q.wire_name.len() + 4;
     }
     let opt_len = if resp.edns.is_some() { 11 } else { 0 };
     fixed += opt_len;
@@ -500,7 +536,7 @@ pub fn build_response(resp: &Response<'_>) -> Vec<u8> {
     push_u16(&mut out, if resp.edns.is_some() { 1 } else { 0 });
 
     if let Some(q) = resp.question {
-        write_name(&mut out, &q.name);
+        out.extend_from_slice(&q.wire_name);
         push_u16(&mut out, q.qtype);
         push_u16(&mut out, q.qclass);
     }
@@ -556,6 +592,7 @@ pub fn build_error(
         records: &[],
         ttl: 0,
         edns,
+        transport: Transport::Udp,
     })
 }
 
@@ -611,6 +648,7 @@ mod tests {
             records: &records,
             ttl: 30,
             edns: None,
+            transport: Transport::Udp,
         });
 
         let decoded = parse_message(&answer).expect("answer parses");
@@ -634,6 +672,38 @@ mod tests {
             decoded.edns.is_none(),
             "RFC 6891 §6.1.1: no OPT in the response when the query had none"
         );
+    }
+
+    /// #3053: the answer repeats the question as it was spelled, with and without records;
+    /// the name to look up is in lower case, and the spelling does not count in a
+    /// comparison.
+    #[test]
+    fn the_question_is_repeated_as_it_was_spelled_3053() {
+        let wire = query_bytes(1, "aPp.EdGe.example.COM", qtype::A, None);
+        let question = parse_message(&wire).expect("parses").question.unwrap();
+        assert_eq!(question.name, "app.edge.example.com");
+        let records = [Record::A(Ipv4Addr::LOCALHOST)];
+        let answer = build_response(&Response {
+            id: 1,
+            question: Some(&question),
+            recursion_desired: true,
+            authoritative: true,
+            recursion_available: false,
+            rcode: rcode::NO_ERROR,
+            records: &records,
+            ttl: 30,
+            edns: None,
+            transport: Transport::Udp,
+        });
+        let mut replies = vec![answer];
+        for code in [rcode::NX_DOMAIN, rcode::SERV_FAIL] {
+            replies.push(build_error(1, Some(&question), code, true, false, None));
+        }
+        for reply in replies {
+            assert_eq!(reply[HEADER_LEN..wire.len()], wire[HEADER_LEN..]);
+        }
+        let lower = query_bytes(1, "app.edge.example.com", qtype::A, None);
+        assert_eq!(parse_message(&lower).unwrap().question, Some(question));
     }
 
     /// The compressed-name case #276 names, asserted at `read_name` directly.
@@ -695,6 +765,7 @@ mod tests {
             records: &records,
             ttl: 30,
             edns: None,
+            transport: Transport::Udp,
         });
         // The pointer is what keeps three answers this small.
         assert_eq!(answer.len(), HEADER_LEN + 26 + 3 * 16);
@@ -811,6 +882,7 @@ mod tests {
             records: &records,
             ttl: 30,
             edns: msg.edns,
+            transport: Transport::Udp,
         });
         let decoded = parse_message(&answer).expect("answer parses");
         let echoed = decoded
@@ -859,6 +931,7 @@ mod tests {
             records: &records,
             ttl: 30,
             edns: None,
+            transport: Transport::Udp,
         });
 
         assert!(
@@ -895,6 +968,7 @@ mod tests {
                 udp_payload_size: MAX_EDNS_PAYLOAD,
                 dnssec_ok: false,
             }),
+            transport: Transport::Udp,
         });
         let decoded = parse_message(&big).expect("parses");
         assert!(!decoded.flags.truncated);
