@@ -94,7 +94,9 @@ impl ReportingMode {
 }
 
 /// Altitude range in metres above sea level (Table 5.4.2-1 "Altitude
-/// information").
+/// information"). A reported `altitude` is above the WGS-84 ellipsoid instead
+/// (TS 29.572, TS 23.032); `senf.tracking.origin.geoid_height` is the
+/// difference.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AltitudeRange {
     pub min_m: f64,

@@ -33,6 +33,16 @@
 //! Mode `static-selection` (a demo control) keeps every SenE active and never
 //! changes.
 //!
+//! **Requested areas** (TS 23.137 §5.2.2 selects by the target area; #3100).
+//! The rules above follow the tracked objects only, which is what the tracking
+//! demos show. Without them senfd runs [`Mode::Coverage`]: every SenE that
+//! covers part of an area of a subscription whose sensing window is open stays
+//! active, tracked object or not, so a second object in another requested area
+//! is found. Tracked objects add SenEs by the same select, exit and dwell
+//! rules, and a SenE that covers no requested area and holds no object is
+//! idle. While no area is known (no window open, or no `senf.tracking.origin`)
+//! every SenE is active. There is no search state and no last-SenE rule.
+//!
 //! SEN2 owns the [`Selection`] under its state lock ([`crate::sen2`]) and
 //! publishes its state ([`Selection::state`]: a set, or `searching`) to an
 //! [`ActiveSet`], which readers that may not take that lock use (validation's
@@ -76,6 +86,8 @@ pub enum Reason {
     /// An active SenE's session expired (and, if it was the last, the search
     /// restarts).
     SeneLost,
+    /// The requested areas, or the SenEs covering them, changed.
+    AreaCoverage,
 }
 
 impl Reason {
@@ -86,16 +98,18 @@ impl Reason {
             Self::Exit => "exit",
             Self::TrackLost => "track-lost",
             Self::SeneLost => "sene-lost",
+            Self::AreaCoverage => "area-coverage",
         }
     }
 
     /// Every reason, for the metric labels.
-    pub const ALL: [Reason; 5] = [
+    pub const ALL: [Reason; 6] = [
         Self::TrackConfirmed,
         Self::PredictedEntry,
         Self::Exit,
         Self::TrackLost,
         Self::SeneLost,
+        Self::AreaCoverage,
     ];
 }
 
@@ -129,7 +143,11 @@ impl Transition {
 /// How senfd selects (the demo's senfd modes; `honest` is [`Mode::Dynamic`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    /// The requested areas and the tracked objects (senfd's own).
+    Coverage,
+    /// The tracked objects only (the tracking demos).
     Dynamic,
+    /// Every SenE, always.
     Static,
 }
 
@@ -196,7 +214,7 @@ impl Selection {
         Self {
             mode,
             senes,
-            searching: true,
+            searching: mode != Mode::Coverage,
             active,
             changed_ms: BTreeMap::new(),
             holders: BTreeMap::new(),
@@ -213,9 +231,13 @@ impl Selection {
 
     /// Whether SEN2 should keep `sene_id` ACTIVE: every SenE while searching
     /// or in static mode, including one not yet in the list (it is setting up
-    /// now); otherwise the active set.
+    /// now); otherwise the active set. By coverage a SenE not yet in the list
+    /// is active until the next update decides.
     pub fn selects(&self, sene_id: &str) -> bool {
-        self.mode == Mode::Static || self.searching || self.active.contains(sene_id)
+        self.mode == Mode::Static
+            || self.searching
+            || self.active.contains(sene_id)
+            || (self.mode == Mode::Coverage && !self.senes.iter().any(|s| s.id == sene_id))
     }
 
     /// Replace the SenE list with the live sessions'. Returns the change when
@@ -238,7 +260,7 @@ impl Selection {
             self.changed_ms.remove(id);
             self.holders.remove(id);
         }
-        if self.active.is_empty() {
+        if self.active.is_empty() && self.mode == Mode::Dynamic {
             self.searching = true;
             self.active = ids;
             self.changed_ms.clear();
@@ -330,11 +352,103 @@ impl Selection {
         out
     }
 
+    /// [`Mode::Coverage`]'s update: `covering` holds the SenEs that cover a
+    /// requested area, `None` when no area is known (every SenE is active).
+    fn update_coverage(
+        &mut self,
+        now_ms: u64,
+        targets: &[Target],
+        covering: Option<&BTreeSet<String>>,
+    ) -> Vec<Transition> {
+        let requested = |id: &str| covering.is_none_or(|c| c.contains(id));
+        let near = |s: &SenE| {
+            targets
+                .iter()
+                .any(|t| range(t.position_enu_m, s.position_enu_m) <= s.sensing_range_m)
+        };
+        let mut out = Vec::new();
+        let old = self.state();
+        let mut exits = Vec::new();
+        let mut changed = false;
+        for s in &self.senes {
+            let active = self.active.contains(&s.id);
+            if requested(&s.id) {
+                changed |= self.active.insert(s.id.clone());
+            } else if active && !self.dwelling(&s.id, now_ms) && !near(s) {
+                if self.holders.contains_key(&s.id) {
+                    exits.push(s.id.clone());
+                } else {
+                    changed |= self.active.remove(&s.id);
+                }
+            }
+        }
+        if changed {
+            out.push(Transition {
+                old,
+                new: self.state(),
+                object_id: None,
+                reason: Reason::AreaCoverage,
+            });
+        }
+        for id in exits {
+            let old = self.state();
+            self.active.remove(&id);
+            let object_id = self.holders.remove(&id);
+            self.changed_ms.insert(id, now_ms);
+            out.push(Transition {
+                old,
+                new: self.state(),
+                object_id,
+                reason: Reason::Exit,
+            });
+        }
+        out.extend(self.enter(now_ms, self.wanted(targets)));
+        self.note_holders(targets);
+        out
+    }
+
+    /// [`Self::update`], with the SenEs that cover a requested area:
+    /// [`Mode::Coverage`] keeps them active, the other modes ignore them.
+    pub fn update_covering(
+        &mut self,
+        now_ms: u64,
+        targets: &[Target],
+        covering: Option<&BTreeSet<String>>,
+    ) -> Vec<Transition> {
+        if self.mode == Mode::Coverage {
+            self.update_coverage(now_ms, targets, covering)
+        } else {
+            self.update(now_ms, targets)
+        }
+    }
+
+    /// Activate each inactive SenE of `wanted` that is not dwelling.
+    fn enter(&mut self, now_ms: u64, wanted: BTreeMap<String, u64>) -> Vec<Transition> {
+        let mut out = Vec::new();
+        for (id, obj) in wanted {
+            if self.active.contains(&id) || self.dwelling(&id, now_ms) {
+                continue;
+            }
+            let old = self.state();
+            self.active.insert(id.clone());
+            self.changed_ms.insert(id, now_ms);
+            out.push(Transition {
+                old,
+                new: self.state(),
+                object_id: Some(obj),
+                reason: Reason::PredictedEntry,
+            });
+        }
+        out
+    }
+
     /// Update with the confirmed objects at `now_ms` and return the changes,
-    /// exits before entries.
+    /// exits before entries. No area is known here; see [`Self::update_covering`].
     pub fn update(&mut self, now_ms: u64, targets: &[Target]) -> Vec<Transition> {
-        if self.mode == Mode::Static {
-            return Vec::new();
+        match self.mode {
+            Mode::Static => return Vec::new(),
+            Mode::Coverage => return self.update_coverage(now_ms, targets, None),
+            Mode::Dynamic => {}
         }
         let mut out = Vec::new();
         if targets.is_empty() {
@@ -414,20 +528,7 @@ impl Selection {
             });
         }
         // Entries: an inactive SenE the predicted test selects.
-        for (id, obj) in wanted {
-            if self.active.contains(&id) || self.dwelling(&id, now_ms) {
-                continue;
-            }
-            let old = self.state();
-            self.active.insert(id.clone());
-            self.changed_ms.insert(id, now_ms);
-            out.push(Transition {
-                old,
-                new: self.state(),
-                object_id: Some(obj),
-                reason: Reason::PredictedEntry,
-            });
-        }
+        out.extend(self.enter(now_ms, wanted));
         self.note_holders(targets);
         out
     }
@@ -864,5 +965,82 @@ mod tests {
         // Static mode never searches in the published sense: always its set.
         p.set(Selection::new(Mode::Static, senes()).state());
         assert_eq!(p.get(), "{west,east}");
+    }
+
+    fn ids(v: &[&str]) -> BTreeSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// #3100: by coverage every SenE covering a requested area stays active
+    /// whatever is tracked; the others are active for an object only.
+    #[test]
+    fn coverage_keeps_the_senes_of_the_requested_areas_3100() {
+        let mut all = senes();
+        all.push(SenE {
+            id: "far".into(),
+            position_enu_m: [900.0, 0.0, 10.0],
+            sensing_range_m: 90.0,
+        });
+        let mut sel = Selection::new(Mode::Coverage, Vec::new());
+        assert!(sel.selects("new"), "until the next update decides");
+        assert!(sel.set_senes(all).is_empty());
+        // No area known: every SenE.
+        let t = sel.update_covering(0, &[], None);
+        assert_eq!(t.len(), 1);
+        assert_eq!(sel.state(), "{west,east,far}");
+        // Both areas requested; the object is near west only.
+        let both = ids(&["west", "east"]);
+        let object = drone(4_000, 0.0);
+        let t = sel.update_covering(1_000, &[object], Some(&both));
+        assert_eq!(
+            t.iter().map(Transition::line).collect::<Vec<_>>(),
+            ["active={west,east,far}->{west,east} obj=- reason=area-coverage"]
+        );
+        assert!(!sel.selects("far"));
+        for ms in [2_000, 10_000, 60_000] {
+            assert!(sel.update_covering(ms, &[object], Some(&both)).is_empty());
+        }
+        // The last object gone changes nothing: there is no search.
+        assert!(sel.update_covering(61_000, &[], Some(&both)).is_empty());
+        assert_eq!(sel.state(), "{west,east}");
+    }
+
+    /// #3100: a tracked object keeps a SenE its area no longer needs, and adds
+    /// one that covers no requested area, until it leaves.
+    #[test]
+    fn coverage_adds_senes_for_a_tracked_object_3100() {
+        let mut sel = Selection::new(Mode::Coverage, senes());
+        let west = ids(&["west"]);
+        sel.update_covering(0, &[], Some(&west));
+        assert_eq!(sel.state(), "{west}");
+        let t = sel.update_covering(1_000, &[drone(100_000, 0.0)], Some(&west));
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            (t[0].reason, sel.state()),
+            (Reason::PredictedEntry, "{west,east}".into())
+        );
+        assert!(
+            sel.update_covering(1_100, &[], Some(&west)).is_empty(),
+            "dwell"
+        );
+        let t = sel.update_covering(3_000, &[], Some(&west));
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].reason, t[0].object_id), (Reason::Exit, Some(42)));
+        assert_eq!(sel.state(), "{west}");
+        // The area moves away from a SenE that holds an object: it stays.
+        let none = ids(&[]);
+        let near = drone(4_000, 0.0);
+        sel.update_covering(10_000, &[near], Some(&west));
+        assert!(sel.update_covering(11_000, &[near], Some(&none)).is_empty());
+        assert_eq!(
+            sel.update_covering(12_000, &[], Some(&none))[0].reason,
+            Reason::Exit
+        );
+        assert_eq!(sel.state(), "{}");
+        // A lost session leaves the set, and no search starts.
+        sel.update_covering(20_000, &[], Some(&west));
+        let t = sel.set_senes(senes()[..1].to_vec());
+        assert_eq!(t[0].reason, Reason::SeneLost);
+        assert_eq!((sel.state(), sel.is_searching()), ("{}".into(), false));
     }
 }
