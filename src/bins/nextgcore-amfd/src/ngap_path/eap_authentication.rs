@@ -12,8 +12,7 @@
 
 use super::*;
 use crate::sbi_path::{
-    call_ausf_eap_session, eap_header, EapSession, EapSessionAnswer, SbiError, SbiResult,
-    EAP_RESPONSE,
+    call_ausf_eap_session, eap_header, EapSessionAnswer, SbiError, SbiResult, EAP_RESPONSE,
 };
 use nextgcore_nas::fiveg::message::{parse_5gmm_message, AuthenticationResponse, FiveGmmMessage};
 
@@ -22,11 +21,9 @@ use nextgcore_nas::fiveg::message::{parse_5gmm_message, AuthenticationResponse, 
 /// and a notification.
 pub(super) const MAX_EAP_REQUESTS: u8 = 5;
 
-/// The EAP exchange of a UE with its AUSF.
+/// The EAP exchange of a UE with the AUSF of its [`RunningAuthentication`].
 #[derive(Clone)]
 pub(super) struct EapExchange {
-    ausf: (String, u16),
-    auth_ctx_id: String,
     /// The identifier of the EAP-Request the UE has not answered. `None` while the AUSF is
     /// asked, and after its final answer.
     outstanding: Option<u8>,
@@ -35,11 +32,9 @@ pub(super) struct EapExchange {
 }
 
 impl EapExchange {
-    pub(super) fn new(session: EapSession) -> Self {
+    pub(super) fn new(first_request: &[u8]) -> Self {
         Self {
-            outstanding: eap_header(&session.request).map(|(_, identifier)| identifier),
-            ausf: session.ausf,
-            auth_ctx_id: session.auth_ctx_id,
+            outstanding: eap_header(first_request).map(|(_, identifier)| identifier),
             requests: 1,
         }
     }
@@ -87,16 +82,6 @@ impl UeNasContext {
             .and_then(|e| e.outstanding)
             .filter(|_| t3560)
     }
-
-    /// The SUPI this AMF has the UE authenticated as, when it is not the UE's SUCI that
-    /// tells it: that of the 5G-GUTI or of the context from the old AMF.
-    fn identified_supi(&self) -> Option<&str> {
-        match &self.claimed_identity {
-            Some(claim) => Some(&claim.supi),
-            None if self.procedure.by_suci => None,
-            None => self.amf_ue.supi.as_deref(),
-        }
-    }
 }
 
 impl NgapServer {
@@ -122,11 +107,12 @@ impl NgapServer {
             let response = eap_response_to(nas, asked)?;
             let exchange = s.procedure.eap.as_mut().ok_or("no EAP runs")?;
             exchange.outstanding = None;
-            let session = (exchange.ausf.clone(), exchange.auth_ctx_id.clone());
+            let running = s.procedure.authentication.clone();
+            let running = running.ok_or("no authentication runs")?;
             s.retx = None;
-            Ok::<_, String>((session, response))
+            Ok::<_, String>((running, response))
         });
-        let ((ausf, auth_ctx_id), response) = match taken {
+        let (running, response) = match taken {
             Some(Ok(taken)) => taken,
             Some(Err(why)) => {
                 log::warn!(
@@ -146,8 +132,9 @@ impl NgapServer {
             None => log::warn!("UE {amf_ue_ngap_id}: no EAP message in its response"),
         }
         self.begin_step(amf_ue_ngap_id, StepKind::EapSession, move |_| async move {
+            let ausf = (running.ausf.0.as_str(), running.ausf.1);
             StepResult::EapSession(
-                call_ausf_eap_session((&ausf.0, ausf.1), &auth_ctx_id, response.as_deref()).await,
+                call_ausf_eap_session(ausf, &running.auth_ctx_id, response.as_deref()).await,
             )
         });
     }
@@ -180,22 +167,7 @@ impl NgapServer {
                 }
                 Err(e) => Err(e),
             },
-            Ok(EapSessionAnswer::Result(result)) => {
-                let expected = self
-                    .ue_auth_state
-                    .with_mut(amf_ue_ngap_id, |s| s.identified_supi().map(str::to_string))
-                    .flatten();
-                match (&result.supi, expected) {
-                    // The UE stays who it is: this answer is about somebody else.
-                    (Some(supi), Some(expected)) if result.success && *supi != expected => {
-                        Err(SbiError::ResponseParseError(
-                            "the AUSF authenticated another subscriber than the one asked for"
-                                .to_string(),
-                        ))
-                    }
-                    _ => Ok(result),
-                }
-            }
+            Ok(EapSessionAnswer::Result(result)) => Ok(result),
             Err(e) => Err(e),
         };
         self.apply_authentication_result(association_id, amf_ue_ngap_id, ran_ue_ngap_id, result)
@@ -218,8 +190,8 @@ impl NgapServer {
                 }
                 exchange.requests += 1;
                 exchange.outstanding = eap_header(request).map(|(_, identifier)| identifier);
-                if let Some(id) = auth_ctx_id {
-                    exchange.auth_ctx_id = id;
+                if let (Some(id), Some(running)) = (auth_ctx_id, &mut s.procedure.authentication) {
+                    running.auth_ctx_id = id;
                 }
                 log::info!(
                     "UE {amf_ue_ngap_id}: EAP-Request {} of {} octets, number {} of this \

@@ -210,6 +210,12 @@ fn resolve_in_env(
     })
 }
 
+/// This NF's instance ID if it has been resolved, without resolving it: for a reader that
+/// does not know the NF type.
+pub fn resolved() -> Option<&'static str> {
+    NF_INSTANCE_ID.get().map(String::as_str)
+}
+
 /// Whether the ID has been resolved yet. Lets a daemon log a startup-ordering
 /// mistake instead of a bare `seed` failure.
 pub fn is_resolved() -> bool {

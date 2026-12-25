@@ -52,9 +52,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod context;
+mod data_network;
+#[cfg(feature = "dns-udp")]
+mod dns_limits;
+mod dns_report;
 #[cfg(feature = "dns-udp")]
 mod dns_udp;
 mod dns_wire;
+mod metrics;
+mod smf_watch;
 
 pub use context::*;
 
@@ -156,11 +162,32 @@ struct EasMapEntryYaml {
     addresses: Vec<String>,
 }
 
+/// One DNS listener of a data network (#3051).
+#[cfg(feature = "dns-udp")]
+#[derive(Debug, Deserialize)]
+struct DnsListenerYaml {
+    address: String,
+    port: Option<u16>,
+    dnn: Option<String>,
+    s_nssai: Option<SnssaiYaml>,
+}
+
+#[cfg(feature = "dns-udp")]
+#[derive(Debug, Deserialize)]
+struct SnssaiYaml {
+    sst: u8,
+    sd: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct DnsYaml {
     /// "forward" (report `upstream` on a miss) or "nxdomain" (default).
     miss_action: Option<String>,
     upstream: Option<String>,
+    /// How long a DNS answer waits for the report to the SMF (#3048).
+    report_wait_ms: Option<u64>,
+    /// How long an SMF is unknown to the NRF before its DNS contexts are removed (#3049).
+    smf_lost_grace_s: Option<u64>,
     /// DNS/UDP listener overrides (#276). Present only with the `dns-udp`
     /// feature; on a default build these keys are simply ignored, since the
     /// config structs do not deny unknown fields.
@@ -168,6 +195,62 @@ struct DnsYaml {
     udp_address: Option<String>,
     #[cfg(feature = "dns-udp")]
     udp_port: Option<u16>,
+    /// A listener for each data network (#3051), instead of `udp_address` and `udp_port`.
+    #[cfg(feature = "dns-udp")]
+    listeners: Option<Vec<DnsListenerYaml>>,
+    /// The networks that may ask, beside the UEs with a DNS context (#3047).
+    #[cfg(feature = "dns-udp")]
+    allowed_sources: Option<Vec<String>>,
+    /// The limits on queries in progress (#3047).
+    #[cfg(feature = "dns-udp")]
+    max_queries: Option<usize>,
+    #[cfg(feature = "dns-udp")]
+    max_queries_per_source: Option<usize>,
+    #[cfg(feature = "dns-udp")]
+    max_forwards: Option<usize>,
+}
+
+/// The limits and the source rule of the DNS listener (#3047). A value that cannot be
+/// used is a startup error: a listener that serves more, or less, than the configuration
+/// says must not start.
+#[cfg(feature = "dns-udp")]
+fn dns_access(
+    dns: Option<&DnsYaml>,
+    profile: nextgcore_sbi::security::SbiProfile,
+) -> Result<(dns_limits::SourcePolicy, Arc<dns_limits::QueryLimits>)> {
+    let limit = |name: &str, value: Option<usize>, default: usize| match value {
+        Some(0) => Err(anyhow::anyhow!("easdf.dns.{name} must be at least 1")),
+        Some(n) if n > tokio::sync::Semaphore::MAX_PERMITS => {
+            Err(anyhow::anyhow!("easdf.dns.{name} is too large"))
+        }
+        value => Ok(value.unwrap_or(default)),
+    };
+    let limits = dns_limits::QueryLimits::new(
+        limit(
+            "max_queries",
+            dns.and_then(|d| d.max_queries),
+            dns_limits::DEFAULT_MAX_QUERIES,
+        )?,
+        limit(
+            "max_queries_per_source",
+            dns.and_then(|d| d.max_queries_per_source),
+            dns_limits::DEFAULT_MAX_QUERIES_PER_SOURCE,
+        )?,
+        limit(
+            "max_forwards",
+            dns.and_then(|d| d.max_forwards),
+            dns_limits::DEFAULT_MAX_FORWARDS,
+        )?,
+    );
+    let networks = dns
+        .and_then(|d| d.allowed_sources.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .map(|raw| raw.parse())
+        .collect::<Result<Vec<dns_limits::Network>, String>>()
+        .map_err(|e| anyhow::anyhow!("easdf.dns.allowed_sources: {e}"))?;
+    let open = networks.is_empty() && !profile.is_production();
+    Ok((dns_limits::SourcePolicy { networks, open }, limits))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -181,6 +264,42 @@ struct EasdfSection {
 #[derive(Debug, Default, Deserialize)]
 struct EasdfYaml {
     easdf: Option<EasdfSection>,
+}
+
+/// The DNS listeners to open: those of `easdf.dns.listeners`, else the one of `udp_address` and
+/// `udp_port` (or of the command line) for every data network.
+#[cfg(feature = "dns-udp")]
+fn dns_listeners(
+    dns: Option<&DnsYaml>,
+    default_address: &str,
+    default_port: u16,
+) -> Result<Vec<(SocketAddr, data_network::DataNetwork)>> {
+    let parse = |address: &str, port| {
+        nextgcore_core::sockaddr::parse_listen_addr(address, port)
+            .context("Invalid DNS/UDP bind address")
+    };
+    let port = dns.and_then(|d| d.udp_port).unwrap_or(default_port);
+    let configured = dns.and_then(|d| d.listeners.as_deref()).unwrap_or_default();
+    if configured.is_empty() {
+        let address = dns.and_then(|d| d.udp_address.as_deref());
+        let bind = parse(address.unwrap_or(default_address), port)?;
+        return Ok(vec![(bind, Default::default())]);
+    }
+    configured
+        .iter()
+        .map(|l| {
+            let s_nssai = l.s_nssai.as_ref().map(|s| (s.sst, s.sd.as_deref()));
+            let network =
+                data_network::DataNetwork::new(l.dnn.as_deref(), s_nssai).with_context(|| {
+                    format!(
+                        "easdf.dns.listeners: {}: dnn must not be empty, and sd is six \
+                         hexadecimal digits",
+                        l.address
+                    )
+                })?;
+            Ok((parse(&l.address, l.port.unwrap_or(port))?, network))
+        })
+        .collect()
 }
 
 /// Load the YAML config; a missing/unreadable file is not an error (all
@@ -201,7 +320,15 @@ fn load_config(path: &str) -> Option<EasdfYaml> {
 fn miss_behavior_from(dns: Option<&DnsYaml>) -> DnsMissBehavior {
     match dns {
         Some(dns) if dns.miss_action.as_deref() == Some("forward") => match &dns.upstream {
-            Some(upstream) if !upstream.is_empty() => DnsMissBehavior::Forward(upstream.clone()),
+            Some(upstream) if !upstream.is_empty() => {
+                if parse_dns_server(upstream).is_none() {
+                    log::warn!(
+                        "dns.upstream '{upstream}' is not an IP address or address:port: a DNS \
+                         query it is meant for is answered SERVFAIL"
+                    );
+                }
+                DnsMissBehavior::Forward(upstream.clone())
+            }
             _ => {
                 log::warn!(
                     "dns.miss_action=forward without dns.upstream; falling back to nxdomain"
@@ -290,6 +417,12 @@ async fn main() -> Result<()> {
         let ctx = easdf_self();
         if let Ok(mut context) = ctx.write() {
             context.set_dns_config(eas_map, miss_behavior);
+            if let Some(ms) = section
+                .and_then(|s| s.dns.as_ref())
+                .and_then(|d| d.report_wait_ms)
+            {
+                context.set_report_wait(Duration::from_millis(ms));
+            }
         };
     }
 
@@ -371,6 +504,15 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start SBI server: {e}"))?;
 
+    // #1334: the Prometheus endpoint, on NEXTGCORE_METRICS_BIND (loopback by default)
+    // and EASDF_METRICS_PORT (9090).
+    let _metrics = nextgcore_metrics::nf::serve_nf_metrics(
+        "EASDF",
+        "EASDF_METRICS_PORT",
+        Arc::new(metrics::render_prometheus),
+    )
+    .await;
+
     // Register with NRF as nfType EASDF advertising neasdf-dnscontext
     // (registration failure is non-fatal, mirroring nwdafd/nefd).
     let sbi_ctx = nextgcore_sbi::context::global_context();
@@ -420,6 +562,15 @@ async fn main() -> Result<()> {
         Err(e) => log::warn!("NRF registration not attempted (will operate without NRF): {e}"),
     }
 
+    // #3049: remove the DNS contexts of an SMF that is gone.
+    let _smf_watch = tokio::spawn(smf_watch::run(
+        nrf_uri.clone(),
+        section
+            .and_then(|s| s.dns.as_ref())
+            .and_then(|d| d.smf_lost_grace_s)
+            .map_or(smf_watch::DEFAULT_GRACE, Duration::from_secs),
+    ));
+
     // ---- #276: the DNS/UDP plane ----
     //
     // Started AFTER the SBI server and the NRF registration, so a DNS query can
@@ -433,21 +584,20 @@ async fn main() -> Result<()> {
     #[cfg(feature = "dns-udp")]
     let _dns_udp = {
         let dns = section.and_then(|s| s.dns.as_ref());
-        let addr = dns
-            .and_then(|d| d.udp_address.clone())
-            .unwrap_or_else(|| args.dns_udp_addr.clone());
-        let port = dns.and_then(|d| d.udp_port).unwrap_or(args.dns_udp_port);
-        let bind: SocketAddr = nextgcore_core::sockaddr::parse_listen_addr(&addr, port)
-            .context("Invalid DNS/UDP bind address")?;
-        nextgcore_core::sockaddr::warn_if_loopback_listener(
-            "DNS/UDP",
-            &bind,
-            "--dns-udp-addr (or easdf.dns.udp_address in the config file)",
-        );
-        let upstream = dns
-            .and_then(|d| d.upstream.as_deref())
-            .and_then(dns_udp::parse_upstream);
-        let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig { bind, upstream })
+        let (sources, limits) = dns_access(dns, sbi_profile)?;
+        let mut handles = Vec::new();
+        for (bind, network) in dns_listeners(dns, &args.dns_udp_addr, args.dns_udp_port)? {
+            nextgcore_core::sockaddr::warn_if_loopback_listener(
+                "DNS/UDP",
+                &bind,
+                "--dns-udp-addr (or easdf.dns.udp_address in the config file)",
+            );
+            let (bound, handle) = dns_udp::spawn(dns_udp::DnsUdpConfig {
+                bind,
+                network: network.clone(),
+                sources: sources.clone(),
+                limits: limits.clone(),
+            })
             .await
             .with_context(|| {
                 format!(
@@ -456,8 +606,10 @@ async fn main() -> Result<()> {
                      or --dns-udp-port to use an unprivileged port)"
                 )
             })?;
-        log::info!("EASDF DNS/UDP plane serving on {bound}");
-        handle
+            log::info!("EASDF DNS/UDP plane serving on {bound}, data network {network:?}");
+            handles.push(handle);
+        }
+        handles
     };
 
     log::info!("NextGCore EASDF ready (instance: {nf_instance_id})");
@@ -553,6 +705,12 @@ fn parse_dns_context_body(
             )))
         }
     };
+    if let Err(why) = check_forward_addresses(&data) {
+        return Err(Box::new(send_bad_request(
+            &why,
+            Some("OPTIONAL_IE_INCORRECT"),
+        )));
+    }
     let supi = match data.get("supi").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => {
@@ -630,8 +788,8 @@ fn refuse_non_owner_of_dns_context(
     request: &SbiRequest,
     operation: &str,
 ) -> Option<SbiResponse> {
-    let stored = easdf_self().read().ok()?.dns_context_find(ctx_id)?;
-    owner_binding::refuse_non_owner(stored.owner.as_deref(), request, operation)
+    let owner = easdf_self().read().ok()?.dns_context_owner(ctx_id)?;
+    owner_binding::refuse_non_owner(owner.as_deref(), request, operation)
 }
 
 /// #1865: [`refuse_non_owner_of_dns_context`] for a baseline DNS pattern.
@@ -701,18 +859,25 @@ async fn handle_dns_context_delete(ctx_id: &str, request: &SbiRequest) -> SbiRes
     }
     let ctx = easdf_self();
     let removed = match ctx.read() {
-        Ok(c) => c.dns_context_remove(ctx_id),
+        Ok(c) => {
+            let removed = c.dns_context_remove(ctx_id).is_some();
+            if removed {
+                metrics::CONTEXTS_REMOVED.inc(&["deleted"]);
+            }
+            // #3049: a context removed because its UE address was taken over is gone, as
+            // its SMF wants it to be.
+            removed || c.forget_taken_over(ctx_id)
+        }
         Err(_) => return send_internal_error("EASDF context lock poisoned"),
     };
-    match removed {
-        Some(_) => {
-            log::info!("DNS context removed: id={ctx_id}");
-            SbiResponse::with_status(204)
-        }
-        None => send_not_found(
+    if removed {
+        log::info!("DNS context removed: id={ctx_id}");
+        SbiResponse::with_status(204)
+    } else {
+        send_not_found(
             &format!("DNS context {ctx_id} not found"),
             Some("CONTEXT_NOT_FOUND"),
-        ),
+        )
     }
 }
 
@@ -770,15 +935,22 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
     };
 
     // TS 23.548 §6.2.3.2.2 DNS message reporting: a matching rule that asked for
-    // a report gets one, sent to the callback the SMF supplied on create. Awaited
-    // rather than spawned so the report is on the wire before the DNS answer goes
-    // back -- an SMF that must install a UL-CL for the resolved EAS should not
-    // learn of it after the UE already has the address.
+    // a report gets one, sent to the callback the SMF supplied on create. The answer
+    // waits for it, for a short time (#3048): an SMF that must install a UL-CL for the
+    // resolved EAS should not learn of it after the UE already has the address.
     if report {
         if let Some(id) = &ctx_id {
             let uri = ctx.read().ok().and_then(|c| c.dns_context_notify_uri(id));
             match uri {
-                Some(uri) => send_dns_message_report(&uri, id, &fqdn, &outcome).await,
+                Some(uri) => {
+                    // A forward is the caller's to do here, so there is no address yet.
+                    let addresses = match &outcome {
+                        ResolveOutcome::Resolved(addresses) => addresses.as_slice(),
+                        _ => &[],
+                    };
+                    let action = report_action(&outcome);
+                    send_dns_message_report(&uri, id, &fqdn, action, addresses).await
+                }
                 None => log::warn!(
                     "DNS context {id} has a rule requesting a report but no notification URI: \
                      the report cannot be delivered"
@@ -809,6 +981,15 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
     }
 }
 
+/// The `action` of a DNS message report.
+fn report_action(outcome: &ResolveOutcome) -> &'static str {
+    match outcome {
+        ResolveOutcome::Resolved(_) => "RESOLVE",
+        ResolveOutcome::Forward(_) => "FORWARD",
+        ResolveOutcome::Miss => "MISS",
+    }
+}
+
 /// Send a DNS-message report to the SMF's callback URI (#114, TS 23.548
 /// §6.2.3.2.2).
 ///
@@ -817,49 +998,34 @@ async fn handle_dns_query(request: &SbiRequest) -> SbiResponse {
 /// UL-CL / PSA re-selection that edge steering exists for.
 ///
 /// The body carries the context id, the queried FQDN, the action taken and the
-/// resolved EAS addresses. TS 29.556 is not vendored, so the member names follow
+/// addresses in the answer, also when an upstream gave it (#3045). TS 29.556 is not vendored, so the member names follow
 /// the same convention as the rest of this crate's northbound bodies; the shape
 /// is asserted by `a_reporting_rule_emits_a_dns_message_report`.
 ///
-/// A failed report is logged and swallowed: the DNS answer to the UE must not be
-/// held hostage to the SMF's reachability, and the EASDF has no retry queue.
+/// The answer waits for it at most `easdf.dns.report_wait_ms`; see [`dns_report`].
 async fn send_dns_message_report(
     notify_uri: &str,
     ctx_id: &str,
     fqdn: &str,
-    outcome: &ResolveOutcome,
+    action: &str,
+    addresses: &[String],
 ) {
-    let (action, addresses) = match outcome {
-        ResolveOutcome::Resolved(addrs) => ("RESOLVE", addrs.clone()),
-        ResolveOutcome::Forward(_) => ("FORWARD", Vec::new()),
-        ResolveOutcome::Miss => ("MISS", Vec::new()),
-    };
     let body = serde_json::json!({
         "dnsContextId": ctx_id,
         "fqdn": fqdn,
         "action": action,
         "easIpAddresses": addresses,
     });
+    let wait = easdf_self()
+        .read()
+        .map(|c| c.report_wait())
+        .unwrap_or_default();
+    dns_report::send(notify_uri, body, wait).await;
+}
 
-    let Some((host, port, path)) = split_uri(notify_uri) else {
-        log::warn!(
-            "DNS context {ctx_id}: unparseable notification URI {notify_uri}",
-            notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
-        );
-        return;
-    };
-    let client = SbiClient::for_peer(&host, port);
-    match client.post_json(&path, &body).await {
-        Ok(resp) => log::info!(
-            "DNS message report for {fqdn} (context {ctx_id}) -> {notify_uri} status={}",
-            resp.status,
-            notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
-        ),
-        Err(e) => log::warn!(
-            "DNS message report to {notify_uri} failed: {e}",
-            notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
-        ),
-    }
+/// The client of a report: it follows the SBI security profile (#1666).
+fn report_client(host: &str, port: u16) -> SbiClient {
+    SbiClient::for_peer(host, port)
 }
 
 /// Split `scheme://host:port/path` into `(host, port, path)`.
@@ -914,6 +1080,9 @@ async fn handle_baseline_pattern_create(request: &SbiRequest) -> SbiResponse {
         Ok(v) => v,
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
+    if let Err(why) = check_forward_address(&data) {
+        return send_bad_request(&why, Some("OPTIONAL_IE_INCORRECT"));
+    }
     let Some(rule) = context::DnsHandlingRule::from_json(&data) else {
         return send_bad_request(
             "A baseline DNS pattern needs a domain pattern (domainNames / dnsQueryMdt / fqdn) \
@@ -1520,22 +1689,16 @@ easdf:
         assert_eq!(miss_behavior_from(None), DnsMissBehavior::NxDomain);
         // forward without upstream falls back to nxdomain.
         let dns = DnsYaml {
-            #[cfg(feature = "dns-udp")]
-            udp_address: None,
-            #[cfg(feature = "dns-udp")]
-            udp_port: None,
             miss_action: Some("forward".to_string()),
             upstream: None,
+            ..Default::default()
         };
         assert_eq!(miss_behavior_from(Some(&dns)), DnsMissBehavior::NxDomain);
         // unknown action is nxdomain.
         let dns = DnsYaml {
-            #[cfg(feature = "dns-udp")]
-            udp_address: None,
-            #[cfg(feature = "dns-udp")]
-            udp_port: None,
             miss_action: Some("drop".to_string()),
             upstream: Some("10.0.0.53:53".to_string()),
+            ..Default::default()
         };
         assert_eq!(miss_behavior_from(Some(&dns)), DnsMissBehavior::NxDomain);
     }
@@ -1659,6 +1822,40 @@ easdf:
             block_on(handle_dns_context_delete(&ctx_id, &delete)).status,
             404
         );
+    }
+
+    #[test]
+    fn a_late_delete_of_a_taken_over_context_is_204_3049() {
+        let _g = lock_globals();
+        reset_context(DnsMissBehavior::NxDomain);
+        let create = || {
+            let mut body = valid_body();
+            body["ueIpv4Address"] = "10.45.0.2".into();
+            let resp = block_on(easdf_sbi_request_handler(create_request(body)));
+            assert_eq!(resp.status, 201);
+            resp.http.get_header("Location").cloned().expect("Location")
+        };
+        let (stale, live) = (create(), create());
+        let delete = |location: &str, smf: &str| {
+            let mut request = SbiRequest::delete(location);
+            request.oauth2_subject = Some(smf.to_string());
+            block_on(easdf_sbi_request_handler(request)).status
+        };
+        assert_eq!(delete(&stale, "5mf00000-3049-4000-8000-00000000000b"), 403);
+        assert_eq!(delete(&stale, TEST_SMF), 204);
+        assert_eq!(delete(&stale, TEST_SMF), 404, "known once");
+        assert_eq!(delete(&live, TEST_SMF), 204);
+
+        let page = metrics::render_prometheus();
+        for name in [
+            "easdf_dns_contexts",
+            "easdf_dns_contexts_limit",
+            "easdf_dns_context_creates_total",
+            "easdf_dns_contexts_removed_total",
+        ] {
+            assert!(nextgcore_metrics::nf::has_series(&page, name), "{name}");
+        }
+        easdf_context_final();
     }
 
     #[test]
@@ -1923,6 +2120,167 @@ easdf:
         );
     }
 
+    /// #3047: under `production` the listener serves only known sources; under `dev`
+    /// everybody, until networks are configured. A value that cannot be used is an error.
+    #[cfg(feature = "dns-udp")]
+    #[test]
+    fn the_dns_listener_is_open_only_under_dev_3047() {
+        use nextgcore_sbi::security::SbiProfile::{Dev, Production};
+        let stranger = "198.51.100.1".parse().unwrap();
+        let admits = |yaml: &str, profile| {
+            let dns: DnsYaml = serde_yaml::from_str(yaml).expect("yaml");
+            dns_access(Some(&dns), profile).map(|(sources, _)| sources.admits(stranger, false))
+        };
+        assert!(admits("{}", Dev).unwrap());
+        assert!(!admits("{}", Production).unwrap());
+        assert!(!admits("allowed_sources: [10.45.0.0/16]", Dev).unwrap());
+        assert!(admits("allowed_sources: [198.51.100.0/24]", Production).unwrap());
+        for bad in [
+            "allowed_sources: [ue-pool]",
+            "max_queries: 0",
+            "max_queries_per_source: 0",
+            "max_forwards: 0",
+        ] {
+            assert!(admits(bad, Dev).is_err(), "{bad}");
+        }
+    }
+
+    /// #3051: the listeners of the configuration, each with its data network. Without a list
+    /// there is one for every network, as before.
+    #[cfg(feature = "dns-udp")]
+    #[test]
+    fn dns_listeners_are_read_with_their_data_network_3051() {
+        let read = |yaml: &str| {
+            let dns: DnsYaml = serde_yaml::from_str(yaml).expect("yaml");
+            dns_listeners(Some(&dns), "127.0.0.1", 53)
+        };
+        let one = read("{udp_address: 10.0.0.1, udp_port: 5353}").unwrap();
+        assert_eq!(
+            one,
+            vec![("10.0.0.1:5353".parse().unwrap(), Default::default())]
+        );
+        let two = read(
+            "listeners: [{address: 10.0.0.1, dnn: internet}, \
+             {address: 10.0.0.2, port: 5353, dnn: corp, s_nssai: {sst: 1, sd: '00000a'}}]",
+        )
+        .unwrap();
+        let network = |dnn, s_nssai| data_network::DataNetwork::new(Some(dnn), s_nssai).unwrap();
+        assert_eq!(
+            two,
+            vec![
+                ("10.0.0.1:53".parse().unwrap(), network("internet", None)),
+                (
+                    "10.0.0.2:5353".parse().unwrap(),
+                    network("corp", Some((1, Some("00000A"))))
+                ),
+            ]
+        );
+        assert!(read("listeners: [{address: 10.0.0.1, dnn: ''}]").is_err());
+        assert!(read("listeners: [{address: easdf.example.com}]").is_err());
+    }
+
+    /// #3048: an SMF that takes the connection and never answers does not hold back the
+    /// answer: it comes after `report_wait_ms`. After three such reports the answers do
+    /// not wait for that SMF at all.
+    ///
+    /// REVERT-VERIFIED: with the report awaited to its end, the first query takes the 5 s
+    /// of the report's own limit.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_hanging_smf_does_not_hold_back_the_answer_3048() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _g = lock_globals();
+        reset_context(DnsMissBehavior::NxDomain);
+        if let Ok(mut c) = easdf_self().write() {
+            c.set_report_wait(Duration::from_millis(100));
+        }
+        // Connections stay in the backlog: accepted by the kernel, never answered.
+        let smf = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let body = serde_json::json!({
+            "supi": "imsi-001010000000001",
+            "pduSessionId": 5,
+            "notificationUri": format!("http://{}/report/t", smf.local_addr().unwrap()),
+            "dnsHandlingRules": [{"domainNames": ["*.edge.example.com"], "reportInd": true}],
+        });
+        let created = easdf_sbi_request_handler(create_request(body)).await;
+        let created: serde_json::Value =
+            serde_json::from_str(created.http.content.as_deref().unwrap()).unwrap();
+        let mut query = SbiRequest::get("/neasdf-dnscontext/v1/dns-queries");
+        query.http.set_param("fqdn", "app.edge.example.com");
+        query
+            .http
+            .set_param("dns-context-id", created["dnsContextId"].as_str().unwrap());
+
+        let waits = |outcome| metrics::REPORT_WAITS.get(&[outcome]);
+        let (late, skipped) = (waits("late"), waits("skipped"));
+        for _ in 0..4 {
+            let started = std::time::Instant::now();
+            assert_eq!(easdf_sbi_request_handler(query.clone()).await.status, 200);
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+        assert_eq!(waits("late") - late, 3);
+        assert_eq!(waits("skipped") - skipped, 1);
+        easdf_context_final();
+    }
+
+    /// #3046: a DNS server address that cannot be used is refused when the rule is
+    /// created or updated, and nothing is stored.
+    ///
+    /// REVERT-VERIFIED: without the check the create is answered 201.
+    #[test]
+    fn a_rule_with_an_unusable_dns_server_is_refused_3046() {
+        let _g = lock_globals();
+        reset_context(DnsMissBehavior::NxDomain);
+        let body = |server: serde_json::Value| {
+            serde_json::json!({
+                "supi": "imsi-001010000000001",
+                "pduSessionId": 5,
+                "dnsHandlingRules": [
+                    {"domainNames": ["a.example.com"], "reportInd": true},
+                    {"domainNames": ["b.example.com"], "forwardTo": server},
+                ],
+            })
+        };
+        let post = |b| block_on(easdf_sbi_request_handler(create_request(b)));
+        for bad in [
+            serde_json::json!("dns.example.com"),
+            serde_json::json!("10.0.0.300"),
+            serde_json::json!(53),
+        ] {
+            let resp = post(body(bad.clone()));
+            assert_eq!(resp.status, 400, "{bad}");
+            assert!(resp
+                .http
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("OPTIONAL_IE_INCORRECT") && c.contains("forwardTo")));
+        }
+        let count = || easdf_self().read().map(|c| c.dns_context_count()).ok();
+        assert_eq!(count(), Some(0));
+
+        let created = post(body(serde_json::json!("10.0.0.53:5353")));
+        assert_eq!(created.status, 201);
+        let location = created
+            .http
+            .get_header("Location")
+            .cloned()
+            .expect("Location");
+        let mut put = create_request(body(serde_json::json!("not-an-address")));
+        put.header.method = "PUT".into();
+        put.header.uri = location;
+        assert_eq!(block_on(easdf_sbi_request_handler(put)).status, 400);
+
+        let pattern = as_smf(
+            SbiRequest::post(BASELINE_PATTERNS_PATH)
+                .with_json_body(&serde_json::json!({
+                    "domainNames": ["c.example.com"], "forwardTo": "dns.example.com"
+                }))
+                .expect("body"),
+        );
+        assert_eq!(block_on(easdf_sbi_request_handler(pattern)).status, 400);
+        easdf_context_final();
+    }
+
     // ── Router ───────────────────────────────────────────────────────────────
     #[test]
     fn router_unknown_path_404_and_wrong_method_405() {
@@ -2107,7 +2465,7 @@ easdf:
         query.http.set_param("dns-context-id", &ctx_id);
         assert_eq!(easdf_sbi_request_handler(query).await.status, 200);
 
-        // The report is awaited inside the handler, so it is already delivered.
+        // The handler waits for the report, so it is already delivered.
         let reports = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(reports.len(), 1, "exactly one report, got {reports:?}");
         assert_eq!(reports[0]["fqdn"], "vr.edge4.example.com");

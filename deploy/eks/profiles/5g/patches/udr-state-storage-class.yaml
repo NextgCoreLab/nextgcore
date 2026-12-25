@@ -1,0 +1,10 @@
+# udrd's state file (#2965) on gp3, as MongoDB in storage-class.yaml: an unbound
+# claim would leave the udr pod Pending. EPHEMERAL_STORAGE=true swaps both for an
+# emptyDir (deploy-eks.sh).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: udr-state
+  namespace: nextg-system
+spec:
+  storageClassName: gp3

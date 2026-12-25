@@ -10,4 +10,6 @@ dccf:
         port: 7777
   nrf:
     uri: https://172.23.0.10:7777
+  # Subscribe at the data sources and share what they send (TS 23.288 5A.2).
+  coordination: true
   max_subscriptions: 4096

@@ -30,7 +30,7 @@ fn downlink_nas(server: &mut NgapServer) -> Vec<Vec<u8>> {
 
 /// `plain` as a UE under 5G-IA0 and 5G-EA0 sends it: security header type `sht`, the
 /// all-zero MAC of 5G-IA0, sequence number `sqn`, and the message unciphered.
-fn under_ia0(sht: u8, sqn: u8, plain: &[u8]) -> Vec<u8> {
+pub(super) fn under_ia0(sht: u8, sqn: u8, plain: &[u8]) -> Vec<u8> {
     let mut nas = vec![0x7E, sht, 0, 0, 0, 0, sqn];
     nas.extend_from_slice(plain);
     nas
