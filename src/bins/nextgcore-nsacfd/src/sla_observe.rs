@@ -522,11 +522,10 @@ async fn run_sla_observe_loop(settings: SlaSettings) {
 mod tests {
     use super::*;
     use crate::context::SNssai;
-    use std::collections::HashSet;
 
     fn quota(sst: u8, sd: Option<u32>, max_ues: u64, admitted: usize) -> SliceQuota {
-        let ues: HashSet<String> = (0..admitted)
-            .map(|i| format!("imsi-00101000000{i:04}"))
+        let ues = (0..admitted)
+            .map(|i| (format!("imsi-00101000000{i:04}"), Default::default()))
             .collect();
         SliceQuota {
             id: 1,
@@ -538,9 +537,8 @@ mod tests {
             max_pdu_3gpp: None,
             max_pdu_n3gpp: None,
             ues,
-            pdu_sessions: HashSet::new(),
-            ue_access: HashMap::new(),
-            pdu_access: HashMap::new(),
+            access_types: crate::context::AccessSet::all(),
+            pdu_sessions: HashMap::new(),
             eac_active: false,
         }
     }
