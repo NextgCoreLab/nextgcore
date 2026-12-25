@@ -549,6 +549,33 @@ sub case_af_events {
     show(wifi => $status, event => $told);
 }
 
+sub case_pc_events {
+    start();
+    my $at = sm_policy();
+    my $access = sub { ask('POST', "$at/update", { repPolicyCtrlReqTriggers => ['AC_TY_CH'], accessType => $_[0] }) };
+    $access->('3GPP_ACCESS');
+    my $subscribe = sub { my ($id, $info, %more) = @_;
+        return ask('POST', '/npcf-eventexposure/v1/subscriptions', { notifUri => at('af') . '/af', notifId => $id, eventSubs => ['AC_TY_CH'],
+            eventsRepInfo => $info, %more });
+    };
+    my $answer = sub { my $r = $subscribe->(@_); return $r->{status} . ($r->{json}{cause} ? "/$r->{json}{cause}" : '') };
+    my $time = sub { return POSIX::strftime('%Y-%m-%dT%H:%M:%SZ', gmtime(now + $_[0])) };
+    show(past => $answer->('past', { monDur => $time->(-60) }), group => $answer->('group', {}, groupId => \'"00000001-001-01-01"'));
+    my $first = $subscribe->('first', { immRep => \'true' }, suppFeat => \'"1ff"')->{json};
+    show(features => $first->{suppFeat}, first => ($first->{eventNotifs} || [{}])->[0]{accType});
+    my $once = $subscribe->('once', { notifMethod => 'ONE_TIME' })->{headers}{location};
+    my $soon = $subscribe->('soon', { monDur => $time->(6) }, filterSnssais => [{ sst => 2 }])->{headers}{location};
+    my $there = sub { return defined $_[0] ? ask('GET', $_[0])->{status} : 'none' };
+    show(before => $there->($soon));
+    $access->($_) for 'NON_3GPP_ACCESS', '3GPP_ACCESS';
+    run(2);
+    my %told; $told{ $_->{json}{notifId} // '' }++ for seen('af', qr/./);
+    show(first => $told{first} // 0, once => $told{once} // 0, other_slice => $told{soon} // 0);
+    show(once => $there->($once));
+    run(6);
+    show(after => $there->($soon));
+}
+
 sub case_ue_qos {
     start("  policy:\n    ue_requested_5qis: [1]\n");
     my $at = sm_policy();

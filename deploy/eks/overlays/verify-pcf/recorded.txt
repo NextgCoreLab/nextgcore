@@ -57,3 +57,15 @@ af-events now subscribe=201 plmn=001-01
 af-events now media=DISABLED rtcp=ENABLED qnc=1
 af-events now lost=200 event=QOS_NOTIF/NOT_GUARANTEED
 af-events now wifi=200 event=ACCESS_TYPE_CHANGE/NON_3GPP_ACCESS
+pc-events before past=201 group=201
+pc-events before features=1ff first=none
+pc-events before before=200
+pc-events before first=2 once=2 other_slice=2
+pc-events before once=200
+pc-events before after=200
+pc-events now past=400/OPTIONAL_IE_INCORRECT group=400/OPTIONAL_IE_INCORRECT
+pc-events now features=100 first=3GPP_ACCESS
+pc-events now before=200
+pc-events now first=2 once=1 other_slice=0
+pc-events now once=404
+pc-events now after=404

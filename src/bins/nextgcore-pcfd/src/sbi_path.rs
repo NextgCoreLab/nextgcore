@@ -311,51 +311,62 @@ pub async fn pcf_sbi_open(config: Option<SbiServerConfig>) -> Result<(), String>
 }
 
 /// Report a policy-control event to every Npcf_EventExposure subscription that
-/// asked for it (TS 29.523 §4.2.2.3).
+/// asked for it (TS 29.523 §4.2.4.2).
 ///
-/// `extra` carries the event-specific `PcEventNotification` members the caller
-/// holds; nothing is invented for members it does not. `dnn` is matched against
-/// each subscription's `filterDnns` — pass `None` when the event is not scoped to
-/// a PDU session, in which case only subscriptions with NO DNN filter match,
-/// since "unknown DNN" must not be read as "any DNN".
+/// `extra` has the event-specific `PcEventNotification` members the caller holds;
+/// nothing is invented for members it does not. `subject` is matched against the filters
+/// of each subscription.
 ///
 /// Returns how many subscriptions were notified. Best-effort per subscriber, in
 /// the same spirit as the other notify paths here: a consumer that is down must
 /// not fail the policy operation that produced the event.
 pub async fn pcf_report_pc_event(
     event: &str,
-    dnn: Option<&str>,
+    subject: &crate::context::EventSubject,
     extra: serde_json::Value,
 ) -> usize {
     // Collected (and cloned) before any await: the context guard is a std
     // RwLock guard and must not be held across an await point.
-    let ctx = crate::context::pcf_self();
-    let subs = match ctx.read() {
-        Ok(context) => context.event_subs_wanting(event, dnn),
+    let subs = match crate::context::pcf_self().read() {
+        Ok(context) => context.event_subs_wanting(event, subject),
         Err(_) => return 0,
     };
-    if subs.is_empty() {
-        return 0;
-    }
-
     let mut delivered = 0usize;
     for sub in subs {
-        let body =
-            crate::npcf_eventexposure::build_notification(&sub.notif_id, event, extra.clone());
-        // The notifUri is the full callback target, so no suffix is appended.
-        if deliver_notification(&sub.notif_uri, &[], "", &body, "PcEvent").await {
+        let notif = crate::npcf_eventexposure::event_notification(event, extra.clone());
+        if send_pc_event_report(&sub, vec![notif]).await {
             delivered += 1;
-        }
-        // Charged on dispatch attempt rather than on success, so a consumer whose
-        // endpoint is down cannot make this PCF retry the same report forever and
-        // exceed maxReportNbr's intent. The counter is what bounds the feed.
-        if let Ok(context) = ctx.read() {
-            context.event_sub_count_report(sub.id);
         }
     }
     log::debug!("PcEvent {event} reported to {delivered} subscription(s)");
     delivered
 }
+
+/// Send `sub` one report with these `PcEventNotification`s, if it may have one more.
+///
+/// Counted before it is sent, so a consumer whose endpoint is down cannot make this PCF
+/// exceed `maxReportNbr`, nor can two events at once.
+pub async fn send_pc_event_report(
+    sub: &crate::context::PcEventSubscription,
+    notifs: Vec<serde_json::Value>,
+) -> bool {
+    let claimed = crate::context::pcf_self()
+        .read()
+        .is_ok_and(|context| context.event_sub_claim_report(sub.id));
+    if !claimed {
+        return false;
+    }
+    let mut delivered = true;
+    for some in notifs.chunks(MAX_EVENTS_IN_A_NOTIFICATION) {
+        let body = serde_json::json!({ "notifId": sub.notif_id, "eventNotifs": some });
+        // The notifUri is the full callback target, so no suffix is appended.
+        delivered &= deliver_notification(&sub.notif_uri, &[], "", &body, "PcEvent").await;
+    }
+    delivered
+}
+
+/// The current values of many sessions are sent in more than one message.
+const MAX_EVENTS_IN_A_NOTIFICATION: usize = 500;
 
 /// Register this PCF with the NRF, once, using the single profile builder.
 ///
