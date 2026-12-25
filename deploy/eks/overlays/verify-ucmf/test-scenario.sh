@@ -36,7 +36,8 @@ cat >"${T}/bin/curl" <<'STUB'
 #!/usr/bin/env python3
 """curl of the self-test, with a small UCMF. STUB_BREAK is a fault: takes-any (every octet
 string is a list), one-format (no EPS form), renews-all (a PATCH makes every entry new),
-drops-failed (an ID that fails loses its entry), keeps-last (the last ID cannot go)."""
+drops-failed (an ID that fails loses its entry), keeps-last (the last ID cannot go),
+assigns-all (the switched UE type gets an ID)."""
 import json, os, sys
 BREAK, STATE = os.environ['STUB_BREAK'], os.environ['STUB_STATE']
 s = json.load(open(STATE)) if os.path.exists(STATE) else {'next': 1, 'res': None, 'entries': {}}
@@ -60,6 +61,12 @@ if '-G' in args:
     answer(200, {'dicEntryId': s['entries'][k], 'typeAllocationCode': '35123456'})
 method, data = args[args.index('-X') + 1], args[args.index('--data-raw') + 1]
 path = args[-1].removeprefix('http://127.0.0.1:7821')
+if path == '/nucmf-uecm/v1/dic-entries':
+    assert method == 'POST' and 'content-type: multipart/related; boundary=part' in args
+    head, meta, part, end = data.split('--part')
+    assert (head, end.strip()) == ('', '--') and '\r\n\r\ncapability\r\n' in part, data
+    tac = json.loads(meta.split('\r\n\r\n')[1])['typeAllocationCode']
+    answer(403 if tac == '35999999' and BREAK != 'assigns-all' else 201, {})
 if method == 'POST':
     assert path == '/nucmf-provisioning/v1/provisionings', path
     configs = json.loads(data)['racsConfigs']
@@ -97,8 +104,8 @@ run() { # DIR CASE [BREAK]: scenario.sh with the stubs; its output in $T/DIR/log
   PATH="${T}/bin:${PATH}" STUB_STATE="${T}/$1/state" STUB_BREAK="${3:-}" NAMESPACE=t VERIFY_CASE="$2" \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 2 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log" "${T}/good/scenario/"*; }
-for c in list patch; do
+run good all && [[ "$(grep -c '^PASS' "${T}/good/log")" == 3 ]] && ok "a good run passes" || { nok "a good run passes"; cat "${T}/good/log" "${T}/good/scenario/"*; }
+for c in list patch switch; do
   run "only-${c}" "${c}" && [[ "$(grep -c '^PASS' "${T}/only-${c}/log")" == 1 ]] && ok "${c} alone" || nok "${c} alone"
 done
 run unknown nothing && nok "an unknown case" || ok "an unknown case is refused"
@@ -113,6 +120,7 @@ one-format list
 renews-all patch
 drops-failed patch
 keeps-last patch
+assigns-all switch
 FAULTS
 
 "${REAL_KUBECTL}" kustomize "${here}" >"${T}/render.yaml" && ok "the overlay renders" || nok "the overlay renders"
@@ -127,6 +135,9 @@ assert d['metadata']['namespace'] == 'nextg-demo' and not pod.get('hostNetwork')
 assert c['image'].startswith('nextgcore-rust/ucmf')
 assert c['securityContext'] == {'allowPrivilegeEscalation': False, 'capabilities': {'drop': ['ALL']}}
 assert [v['secret']['secretName'] for v in pod['volumes'] if 'secret' in v] == ['nf-tls-ucmf']
+config = yaml.safe_load(get('ConfigMap', 'verify-ucmf-config')['data']['ucmf.yaml'])
+assert config['ucmf']['manufacturer_assigned']['tacs'] == ['35999999']
+assert c['args'][:2] == ['--config', '/etc/ucmf/ucmf.yaml']
 labels = d['spec']['template']['metadata']['labels'].items()
 for s in docs:
     selector = s['spec'].get('selector') if s['kind'] == 'Service' else None
