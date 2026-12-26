@@ -23,6 +23,9 @@ pub struct Restrictions {
     /// The forbidden areas in the 5GS.
     pub forbidden_tacs: Vec<u32>,
     pub service_area: Option<ServiceArea>,
+    /// The most tracking areas that a limited allowed area may have, of which the AMF assigns
+    /// the ones that are not in `service_area` ([`Self::assign`]).
+    most_allowed: Option<usize>,
     /// The restricted RATs, as primary RAT where the subscription tells that apart.
     pub rats: Vec<String>,
     /// The ones restricted as secondary RAT, where the subscription tells the two apart.
@@ -41,6 +44,23 @@ const PRIMARY_RATS: &str = "primaryRatRestrictions";
 const SECONDARY_RATS: &str = "secondaryRatRestrictions";
 const RATS: &str = "ratRestrictions";
 const CORE_NETWORKS: &str = "coreNetworkTypeRestrictions";
+
+/// The members of the Access and Mobility Subscription data that restrict the mobility.
+pub(crate) const MEMBERS: [&str; 6] = [
+    FORBIDDEN_AREAS,
+    SERVICE_AREA,
+    PRIMARY_RATS,
+    SECONDARY_RATS,
+    RATS,
+    CORE_NETWORKS,
+];
+
+/// The most tracking areas of a `ServiceAreaRestriction` (TS 29.571 Table 5.4.4.18-1), by
+/// whether its areas are the allowed ones. Without areas either is used.
+const LIMITS: [(&str, bool); 2] = [
+    ("maxNumOfTAs", true),
+    ("maxNumOfTAsForNotAllowedAreas", false),
+];
 
 /// The values of `RatType` (TS 29.571 §5.4.3.2). Those that are not for the UE's access are
 /// read too: they restrict another one.
@@ -136,8 +156,16 @@ impl Restrictions {
     }
 
     /// The restrictions of `ue` in use: the service area that the PCF decided on takes the
-    /// place of the subscribed one (TS 23.501 §5.3.4.1.2).
+    /// place of the subscribed one (TS 23.501 §5.3.4.1.2). The tracking area that `ue` is in
+    /// is one of a limited allowed area as soon as the limit lets it be.
     pub fn in_use(ue: &AmfUe) -> Self {
+        let mut found = Self::chosen(ue);
+        found.assign(ue);
+        found
+    }
+
+    /// [`Self::in_use`], before the AMF assigns tracking areas.
+    fn chosen(ue: &AmfUe) -> Self {
         let mut found = Self::of(ue.am_data.as_ref());
         if let Some(area) = crate::am_policy::service_area(ue) {
             found.unreadable.retain(|member| *member != SERVICE_AREA);
@@ -160,10 +188,51 @@ impl Restrictions {
             None => has_neither && (area.is_null() || area.is_object()),
         };
         self.note(SERVICE_AREA, is_readable);
+        self.most_allowed = None;
+        for (member, for_allowed) in LIMITS {
+            if area[member].is_null() {
+                continue;
+            }
+            let limit = area[member]
+                .as_u64()
+                .filter(|_| allowed.is_none_or(|allowed| allowed == for_allowed));
+            self.note(SERVICE_AREA, limit.is_some());
+            let limit = limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
+            self.most_allowed = self.most_allowed.into_iter().chain(limit).min();
+        }
         self.service_area = allowed.map(|allowed| ServiceArea {
             allowed,
             tacs: self.tacs(SERVICE_AREA, &area["areas"]),
         });
+    }
+
+    /// Make the service area with a limit the allowed area that it is for `ue` now: the areas
+    /// given, if the limit allows them all, and the ones assigned (TS 29.507 §4.2.2.3.1). The
+    /// assigned ones are those that the UE visited, for as long as the limit is not reached
+    /// (TS 23.501 §5.3.4.1.2). They are returned, `None` without a limit.
+    fn assign(&mut self, ue: &AmfUe) -> Option<Vec<u32>> {
+        let limit = self.most_allowed.take()?;
+        let given = self.service_area.take().map(|mut area| {
+            area.tacs.sort_unstable();
+            area.tacs.dedup();
+            area
+        });
+        let (mut tacs, only_given) = match &given {
+            Some(area) if area.allowed && area.tacs.len() <= limit => (area.tacs.clone(), false),
+            Some(area) => (Vec::new(), area.allowed),
+            None => (Vec::new(), false),
+        };
+        let first = tacs.len();
+        for tac in ue.assigned_tacs.iter().chain([&ue.nr_tai.tac]) {
+            let is_given = given.as_ref().is_some_and(|area| area.tacs.contains(tac));
+            if tacs.len() < limit && !tacs.contains(tac) && is_given == only_given {
+                tacs.push(*tac);
+            }
+        }
+        let assigned = tacs[first..].to_vec();
+        let allowed = true;
+        self.service_area = Some(ServiceArea { allowed, tacs });
+        Some(assigned)
     }
 
     /// Keep the name of a member with a value that is not readable, once.
@@ -254,16 +323,29 @@ impl Restrictions {
     }
 }
 
-/// Whether the AMF can enforce all of a `ServiceAreaRestriction`: it knows the tracking areas,
-/// and no number of them is given, which it does not count (#3474).
+/// Whether the AMF can enforce all of a `ServiceAreaRestriction`: it knows the tracking areas
+/// and their number.
 pub(crate) fn service_area_is_enforceable(area: &Value) -> bool {
     let mut found = Restrictions::default();
     found.take_service_area(area);
-    let has_limit = |limit: &str| !area[limit].is_null();
-    area.is_object()
-        && found.unreadable.is_empty()
-        && !has_limit("maxNumOfTAs")
-        && !has_limit("maxNumOfTAsForNotAllowedAreas")
+    area.is_object() && found.unreadable.is_empty()
+}
+
+/// `ue` is a registered UE that was where it is now: keep its tracking area as one of its
+/// limited allowed area, if that has room.
+pub(crate) fn note_visit(ue: &mut AmfUe) {
+    if is_for_emergency(ue) {
+        return;
+    }
+    if let Some(assigned) = Restrictions::chosen(ue).assign(ue) {
+        ue.assigned_tacs = assigned;
+    }
+}
+
+/// Why `ue`, which is registered over `rat`, may not be where it is any more
+/// ([`Restrictions::refusal`]).
+pub(crate) fn refusal(ue: &AmfUe, rat: RatType) -> Option<GmmCause> {
+    Restrictions::of(ue.am_data.as_ref()).refusal(ue.nr_tai.tac, rat, ue.redcap_indication)
 }
 
 /// Whether the UE is registered, or registers, for emergency services: no restriction is for
@@ -433,8 +515,23 @@ mod tests {
                 json!({ "coreNetworkTypeRestrictions": ["6GC"] }),
                 &[CORE_NETWORKS],
             ),
+            // A limit that is no number, and one that is not for the areas given.
+            (service(json!({ "maxNumOfTAs": "3" })), &[SERVICE_AREA]),
+            (service(json!({ "maxNumOfTAs": -1 })), &[SERVICE_AREA]),
+            (
+                service(
+                    json!({ "restrictionType": "NOT_ALLOWED_AREAS", "areas": [], "maxNumOfTAs": 3 }),
+                ),
+                &[SERVICE_AREA],
+            ),
+            (
+                service(json!({ "restrictionType": "ALLOWED_AREAS", "areas": [],
+                    "maxNumOfTAsForNotAllowedAreas": 3 })),
+                &[SERVICE_AREA],
+            ),
             (service(json!({})), &[]),
             (service(json!({ "maxNumOfTAs": 3 })), &[]),
+            (service(json!({ "maxNumOfTAsForNotAllowedAreas": 3 })), &[]),
             (
                 service(json!({ "restrictionType": "NOT_ALLOWED_AREAS", "areas": [] })),
                 &[],
@@ -502,13 +599,104 @@ mod tests {
         for data in [
             json!({}),
             json!({ "serviceAreaRestriction": {} }),
-            json!({ "serviceAreaRestriction": { "maxNumOfTAs": 3 } }),
             json!({ "serviceAreaRestriction": { "restrictionType": "X", "areas": [] } }),
         ] {
             let r = of(data.clone());
             assert!(!r.service_is_restricted(1), "{data}");
             assert_eq!(listed(&r, 1), None, "{data}");
         }
+    }
+
+    /// TS 29.507 §4.2.2.3.1: which tracking areas a UE that visits 5, 6, 7 and 5 again may use
+    /// services in.
+    #[test]
+    fn a_limited_area_grows_up_to_its_limit_3474() {
+        let limited = |kind: Option<&str>, tacs: &[&str], limits: Value| {
+            let mut area = limits;
+            if let Some(kind) = kind {
+                area["restrictionType"] = json!(kind);
+                area["areas"] = json!([{ "tacs": tacs }]);
+            }
+            json!({ "serviceAreaRestriction": area })
+        };
+        let at_most = |n: u32| json!({ "maxNumOfTAs": n });
+        let outside = |n: u32| json!({ "maxNumOfTAsForNotAllowedAreas": n });
+        let (allowed, not) = (Some("ALLOWED_AREAS"), Some("NOT_ALLOWED_AREAS"));
+        for (data, in_use, assigned) in [
+            (limited(None, &[], at_most(2)), vec![5, 6], vec![5, 6]),
+            (limited(None, &[], outside(1)), vec![5], vec![5]),
+            (limited(None, &[], at_most(0)), vec![], vec![]),
+            (limited(None, &[], at_most(9)), vec![5, 6, 7], vec![5, 6, 7]),
+            (
+                limited(
+                    None,
+                    &[],
+                    json!({ "maxNumOfTAs": 2, "maxNumOfTAsForNotAllowedAreas": 1 }),
+                ),
+                vec![5],
+                vec![5],
+            ),
+            // More than the areas given: others are added to them.
+            (
+                limited(allowed, &["000001", "000006"], at_most(3)),
+                vec![1, 6, 5],
+                vec![5],
+            ),
+            (limited(allowed, &["000001"], at_most(1)), vec![1], vec![]),
+            // One area given twice is one.
+            (
+                limited(allowed, &["000001", "0001"], at_most(2)),
+                vec![1, 5],
+                vec![5],
+            ),
+            // Less than the areas given: only of them.
+            (
+                limited(allowed, &["000001", "000006", "000007"], at_most(1)),
+                vec![6],
+                vec![6],
+            ),
+            // Only outside of the non-allowed area.
+            (limited(not, &["000005"], outside(1)), vec![6], vec![6]),
+            (
+                limited(not, &["000005"], outside(5)),
+                vec![6, 7],
+                vec![6, 7],
+            ),
+        ] {
+            let mut ue = AmfUe::default();
+            ue.am_data = Some(data.clone());
+            for visited in [5, 6, 7, 5] {
+                ue.nr_tai = tai(visited);
+                // The one it is in counts before it is noted.
+                let before = Restrictions::in_use(&ue);
+                note_visit(&mut ue);
+                assert_eq!(Restrictions::in_use(&ue), before, "{data}, in {visited}");
+            }
+            let area = Restrictions::in_use(&ue).service_area.expect("an area");
+            assert!(area.allowed);
+            assert_eq!(
+                (area.tacs, &ue.assigned_tacs),
+                (in_use, &assigned),
+                "{data}"
+            );
+        }
+
+        // No limit: nothing is assigned, and what was stays.
+        let mut ue = AmfUe::default();
+        ue.assigned_tacs = vec![5];
+        ue.am_data = Some(limited(allowed, &["000001"], json!({})));
+        note_visit(&mut ue);
+        assert_eq!(ue.assigned_tacs, [5]);
+        assert_eq!(
+            Restrictions::in_use(&ue).service_area.expect("one").tacs,
+            [1]
+        );
+        // Nor for an emergency registration.
+        ue.am_data = Some(limited(None, &[], at_most(2)));
+        ue.nr_tai = tai(6);
+        ue.registration_type = registration_type::EMERGENCY;
+        note_visit(&mut ue);
+        assert_eq!(ue.assigned_tacs, [5]);
     }
 
     #[test]

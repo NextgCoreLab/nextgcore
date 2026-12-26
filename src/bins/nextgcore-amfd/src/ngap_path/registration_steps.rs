@@ -1300,6 +1300,11 @@ impl NgapServer {
         // #1748: what a data change notification is applied to.
         state.amf_ue.am_data = Some(am_data.document.clone()).filter(serde_json::Value::is_object);
         state.amf_ue.smf_select_data = smf_select_data;
+        // TS 23.501 §5.3.4.1.2: "The AMF deletes the list of TAs that have been used up under
+        // the maximum allowed number of Tracking Areas quota at every Initial Registration."
+        if state.amf_ue.registration_type == gmm_build::registration_type::INITIAL {
+            state.amf_ue.assigned_tacs.clear();
+        }
 
         // New 5G-GUTI: GUAMI of this AMF + CSPRNG 5G-TMSI (TS 23.003 2.10.1)
         state.amf_ue.generate_new_guti();

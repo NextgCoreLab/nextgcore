@@ -497,7 +497,7 @@ async fn a_move_that_has_failed_reaches_no_smf() {
     assert!(bodies(&moved.calls, "/modify").is_empty());
 }
 
-/// UE `id` with PDU sessions 1 to 3 to another AMF, which said `moved`. Returns
+/// Move UE `id` with PDU sessions 1 to 3 to another AMF, which said `moved`. Returns
 /// what the peers were asked, and whether anything of the UE is left.
 async fn move_away(id: u64, moved: crate::context::MovedAway) -> (Vec<(String, Value)>, bool) {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;

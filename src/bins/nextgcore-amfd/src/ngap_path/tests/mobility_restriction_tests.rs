@@ -27,7 +27,7 @@ pub(in crate::ngap_path) struct List {
     pub(in crate::ngap_path) no_epc: bool,
 }
 
-const PLMN_001_01: [u8; 3] = [0x00, 0xF1, 0x10];
+pub(super) const PLMN_001_01: [u8; 3] = [0x00, 0xF1, 0x10];
 const PLMN_310_410: [u8; 3] = [0x13, 0x00, 0x14];
 
 /// The list with the serving PLMN alone.
@@ -136,16 +136,16 @@ pub(in crate::ngap_path) fn told(pdu: &[u8]) -> Option<(u8, Option<List>)> {
     Some((m.procedure_code.0, list))
 }
 
-const DOWNLINK_NAS: u8 = 4;
+pub(super) const DOWNLINK_NAS: u8 = 4;
 const HANDOVER: u8 = 13;
 const SETUP: u8 = 14;
 
-fn all_told(server: &mut NgapServer) -> Vec<(u8, Option<List>)> {
+pub(super) fn all_told(server: &mut NgapServer) -> Vec<(u8, Option<List>)> {
     let sent = take_sent_ngap(server);
     sent.iter().filter_map(|(_, pdu)| told(pdu)).collect()
 }
 
-fn area(kind: &str, tacs: &[u32]) -> Value {
+pub(super) fn area(kind: &str, tacs: &[u32]) -> Value {
     let tacs: Vec<String> = tacs.iter().map(|tac| format!("{tac:06X}")).collect();
     json!({ "restrictionType": kind, "areas": [{ "tacs": tacs }] })
 }

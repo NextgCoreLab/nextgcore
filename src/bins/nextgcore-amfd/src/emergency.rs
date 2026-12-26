@@ -7,6 +7,9 @@
 
 use std::collections::HashMap;
 
+/// The DNN of the PDU sessions for emergency services (TS 23.501 §5.16.4.1).
+pub(crate) const EMERGENCY_DNN: &str = "sos";
+
 // ============================================================================
 // Unauthenticated-emergency policy (#361)
 // ============================================================================
@@ -261,7 +264,7 @@ pub struct EmergencyHandler {
     /// and assigned PDU session, and either one's release freeing the other's
     /// context (#353).
     active_contexts: HashMap<u64, EmergencyContext>,
-    /// Emergency DNN name
+    /// [`EMERGENCY_DNN`]
     emergency_dnn: String,
     /// IMS P-CSCF address for emergency
     ims_pcscf_addr: Option<String>,
@@ -284,7 +287,7 @@ impl EmergencyHandler {
         Self {
             emergency_numbers: HashMap::new(),
             active_contexts: HashMap::new(),
-            emergency_dnn: "sos".to_string(),
+            emergency_dnn: EMERGENCY_DNN.to_string(),
             ims_pcscf_addr: None,
             emergency_count: 0,
             // Read from the process-wide seed rather than the type default: this handler is
