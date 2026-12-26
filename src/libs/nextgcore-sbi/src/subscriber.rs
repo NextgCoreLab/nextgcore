@@ -144,6 +144,24 @@ impl<'a> Subscriber<'a> {
         self
     }
 
+    /// Of `ausfs`, in their order, the one for the subscriber. With the default Routing
+    /// Indicator it is one that names this value, else any (TS 23.501 §6.3.4).
+    pub fn ausf_of<'n>(&self, ausfs: &'n [NfInstance]) -> Option<&'n NfInstance> {
+        let any = self.at_a_udm();
+        let mut serving = ausfs.iter().filter(|ausf| any.is_served_at(ausf));
+        let names_the_default = |ausf: &&NfInstance| {
+            let infos = ausf.subscriber_info.iter().flat_map(subscriber_infos);
+            infos
+                .filter_map(|info| list(info, "routingIndicators"))
+                .any(|named| named.iter().any(|v| v == "0"))
+        };
+        if self.routing_indicator == Some("0") {
+            let named = serving.clone().find(names_the_default);
+            return named.or_else(|| serving.next());
+        }
+        serving.next()
+    }
+
     /// Whether `nf`, found by a discovery, serves the subscriber.
     pub fn is_served_at(&self, nf: &NfInstance) -> bool {
         let info = nf.subscriber_info.as_ref();
@@ -826,6 +844,31 @@ mod tests {
         for id in ["subs-to-notify", "shared-data", "imsi", ""] {
             assert_eq!(named(id), (None, None, None), "{id}");
         }
+    }
+
+    #[test]
+    fn the_default_routing_indicator_prefers_the_ausf_that_names_it_3511() {
+        let ausf = |id: &str, info: Value| {
+            let mut nf = NfInstance::new(id, NfType::Ausf);
+            nf.subscriber_info = of_profile(&json!({"nfType": "AUSF", "ausfInfo": info}));
+            nf
+        };
+        let of = |indicator: &'static str, ausfs: &[NfInstance]| {
+            let suci = format!("suci-0-001-01-{indicator}-0-0-1");
+            let found = Subscriber::named(&suci).ausf_of(ausfs);
+            found.map(|nf| nf.id.clone()).unwrap_or_default()
+        };
+        let mut ausfs = vec![
+            ausf("twelve", json!({"routingIndicators": ["12"]})),
+            ausf("all", json!({"groupId": "1"})),
+            ausf("zero", json!({"routingIndicators": ["7", "0"]})),
+        ];
+        for (indicator, id) in [("0", "zero"), ("12", "twelve"), ("7", "all"), ("5", "all")] {
+            assert_eq!(of(indicator, &ausfs), id, "{indicator}");
+        }
+        ausfs.truncate(1);
+        assert_eq!(of("0", &ausfs), "twelve", "any, when none names it");
+        assert_eq!(of("5", &ausfs), "");
     }
 
     #[test]

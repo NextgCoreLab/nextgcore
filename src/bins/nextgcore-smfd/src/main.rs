@@ -26,6 +26,7 @@ use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
     send_bad_request, send_not_found, SbiServer, SbiServerConfig as NextgcoreSbiServerConfig,
 };
+use nextgcore_sbi::subscriber::Subscriber;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -2719,8 +2720,8 @@ impl DefaultDnnError {
 /// Deliberately does NOT populate the shared NF cache: `amfd` and `udmd` each
 /// carry a full cache-populating discovery routine, and a third copy is a
 /// maintenance cost this issue does not need. What the SMF wants is one address.
-async fn discover_udm_sdm_endpoint() -> Option<Producer> {
-    discover_udm_service_endpoint(SbiServiceType::NudmSdm).await
+async fn discover_udm_sdm_endpoint(supi: &str) -> Option<Producer> {
+    discover_udm_service_endpoint(SbiServiceType::NudmSdm, supi).await
 }
 
 /// Resolve a UDM `nudm-uecm` endpoint (#79).
@@ -2729,8 +2730,8 @@ async fn discover_udm_sdm_endpoint() -> Option<Producer> {
 /// advertise the two services on different ports — `udm_service_endpoint_from_search_result`
 /// already prefers a service's own `ipEndPoints` for exactly that reason, and
 /// asking for one service name and using the answer for another would defeat it.
-pub(crate) async fn discover_udm_uecm_endpoint() -> Option<Producer> {
-    discover_udm_service_endpoint(SbiServiceType::NudmUecm).await
+pub(crate) async fn discover_udm_uecm_endpoint(supi: &str) -> Option<Producer> {
+    discover_udm_service_endpoint(SbiServiceType::NudmUecm, supi).await
 }
 
 /// The shared body of the two lookups above.
@@ -2741,9 +2742,13 @@ pub(crate) async fn discover_udm_uecm_endpoint() -> Option<Producer> {
 ///
 /// #2931: when the SCP does the discovery, it finds the UDM, and neither the NRF nor the
 /// environment is asked.
-async fn discover_udm_service_endpoint(service: SbiServiceType) -> Option<Producer> {
+///
+/// #3511: a UDM that serves the subscriber. When the NRF lists only others, there is none.
+async fn discover_udm_service_endpoint(service: SbiServiceType, supi: &str) -> Option<Producer> {
+    let subscriber = Subscriber::named(supi);
     if nextgcore_sbi::delegated::delegates() {
-        return Some(Producer::Delegated(Wanted::new(NfType::Udm, service)));
+        let wanted = subscriber.add_to(Wanted::new(NfType::Udm, service));
+        return Some(Producer::Delegated(wanted));
     }
     let service = service.to_name();
     let sbi_ctx = global_context();
@@ -2769,15 +2774,17 @@ async fn discover_udm_service_endpoint(service: SbiServiceType) -> Option<Produc
             );
             match client.get(&path).await {
                 Ok(resp) if resp.status == 200 => {
-                    if let Some(ep) = resp
-                        .http
-                        .content
-                        .as_deref()
-                        .and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok())
-                        .and_then(|json| udm_service_endpoint_from_search_result(&json, service))
-                    {
+                    let body = resp.http.content.as_deref().unwrap_or_default();
+                    let mut found: serde_json::Value =
+                        serde_json::from_str(body).unwrap_or_default();
+                    let only_others = keep_those_that_serve(&mut found, subscriber);
+                    if let Some(ep) = udm_service_endpoint_from_search_result(&found, service) {
                         log::debug!("UDM {service} discovered via NRF at {}:{}", ep.0, ep.1);
                         return Some(Producer::At(ep.0, ep.1));
+                    }
+                    if only_others {
+                        log::warn!("none of the UDMs that the NRF knows serves the subscriber");
+                        return None;
                     }
                     log::debug!("NRF returned no usable UDM {service} endpoint");
                 }
@@ -2793,6 +2800,17 @@ async fn discover_udm_service_endpoint(service: SbiServiceType) -> Option<Produc
         .and_then(|p| p.parse().ok())
         .unwrap_or(7777);
     Some(Producer::At(host, port))
+}
+
+/// Drop the profiles of a `SearchResult` that do not serve the subscriber. Whether it had only
+/// such ones.
+fn keep_those_that_serve(found: &mut serde_json::Value, subscriber: Subscriber<'_>) -> bool {
+    let profiles = found.get_mut("nfInstances").and_then(|v| v.as_array_mut());
+    profiles.is_some_and(|profiles| {
+        let any = !profiles.is_empty();
+        profiles.retain(|profile| subscriber.is_served_by(profile));
+        any && profiles.is_empty()
+    })
 }
 
 /// Pull a named UDM service's address out of a TS 29.510 `SearchResult`.
@@ -2943,7 +2961,7 @@ async fn fetch_subscribed_default_dnn(
     sst: u8,
     sd: Option<&str>,
 ) -> Result<String, DefaultDnnError> {
-    let udm = discover_udm_sdm_endpoint()
+    let udm = discover_udm_sdm_endpoint(supi)
         .await
         .ok_or(DefaultDnnError::NoUdmEndpoint)?;
     let client = udm::udm_client(&udm).await;
@@ -16290,6 +16308,7 @@ mod tests {
     mod session_modification;
     mod session_release;
     mod subscription;
+    mod udm_by_subscriber;
     mod ue_qos_request;
     pub(crate) mod up_security;
     mod usage_monitoring;
@@ -27277,6 +27296,10 @@ mod tests {
                 let nf_type = header(r, "3gpp-Sbi-Discovery-target-nf-type");
                 assert_eq!(nf_type.is_some(), service.is_some());
                 assert!(nf_type.is_none_or(|t| t == "UDM"));
+                if let Some(supi) = service.as_ref().and(uri.split('/').nth(3)) {
+                    let told = header(r, "3gpp-Sbi-Discovery-supi");
+                    assert_eq!(told.as_deref(), Some(supi), "#3511");
+                }
                 let to = service.or(header(r, "3gpp-Sbi-Target-apiRoot"));
                 format!("{} {uri} {}", r.header.method, to.unwrap_or_default())
             })

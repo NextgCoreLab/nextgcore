@@ -289,7 +289,7 @@ async fn the_udm_is_looked_for_again() {
         assert!(!consents.granted(supi, ANALYTICS).await);
     }
     assert_eq!(udm.discoveries(), 1);
-    if let Some((_, until)) = &mut *consents.cached_udm() {
+    if let Some((_, until)) = &mut *consents.cached_udms() {
         *until = Instant::now();
     }
     assert!(!consents.granted("imsi-3", ANALYTICS).await);

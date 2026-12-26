@@ -94,6 +94,7 @@ async fn the_scp_finds_the_udm() {
             if target.is_none() {
                 assert_eq!(discovery("target-nf-type"), Some("UDM"));
                 assert_eq!(discovery("service-names"), Some("nudm-sdm"));
+                assert_eq!(discovery("supi"), Some(SUPI));
                 assert_eq!(discovery("requester-nf-type"), Some("DCCF"));
                 assert_eq!(discovery("requester-nf-instance-id"), Some(own_id));
             }

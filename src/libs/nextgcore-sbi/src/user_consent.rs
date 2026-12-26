@@ -31,6 +31,7 @@ use crate::nf_addressing::{service_host, service_port};
 use crate::oauth::OAuth2Client;
 use crate::selection::{order_profiles, Among};
 use crate::service_list::services_of;
+use crate::subscriber::{self, Subscriber};
 use crate::types::{NfType, SbiServiceType};
 use crate::uri_encode::{decode_query_value, encode_query_value};
 
@@ -104,14 +105,21 @@ impl Known {
     }
 }
 
+/// A UDM that the NRF named.
+struct Udm {
+    at: Producer,
+    /// Whom it serves ([`subscriber::of_profile`]).
+    serves: Option<Value>,
+}
+
 pub struct UserConsents {
     consumer: Consumer,
     token: CallbackToken,
     revoked: Revoked,
     known: Mutex<HashMap<String, Known>>,
     locks: Vec<tokio::sync::Mutex<()>>,
-    /// The UDM that the NRF named, and until when that is valid.
-    udm: Mutex<Option<(Producer, Instant)>>,
+    /// The UDMs that the NRF named, and until when that is valid.
+    udms: Mutex<Option<(Vec<Udm>, Instant)>>,
 }
 
 impl UserConsents {
@@ -122,7 +130,7 @@ impl UserConsents {
             revoked,
             known: Mutex::default(),
             locks: (0..LOCKS).map(|_| tokio::sync::Mutex::default()).collect(),
-            udm: Mutex::default(),
+            udms: Mutex::default(),
         }
     }
 
@@ -165,12 +173,12 @@ impl UserConsents {
     /// The SUPI of the user with the GPSI `gpsi` (Nudm_SDM_Get of the identifier translation);
     /// `None` when the UDM knows none.
     pub async fn supi_of(&self, gpsi: &str) -> Result<Option<String>, String> {
-        let udm = self.client(&self.udm().await?).await;
+        let udm = self.client(&self.udm(gpsi).await?).await;
         let gpsi = encode_query_value(gpsi);
         let path = format!("/nudm-sdm/v2/{gpsi}/id-translation-result");
         let answer = answer_to(udm.get(&path)).await.inspect_err(|_| {
             // The NRF may know another one by now.
-            *self.cached_udm() = None;
+            *self.cached_udms() = None;
         })?;
         match answer.status {
             200 => {}
@@ -261,7 +269,7 @@ impl UserConsents {
             Err(why) => {
                 log::warn!("user consent: the UDM could not be asked: {why}");
                 // The NRF may know another one by now.
-                *self.cached_udm() = None;
+                *self.cached_udms() = None;
                 None
             }
         };
@@ -320,7 +328,7 @@ impl UserConsents {
         supi: &str,
         subscriptions: &mut Vec<Subscription>,
     ) -> Result<(BTreeSet<String>, Duration), String> {
-        let producer = self.udm().await?;
+        let producer = self.udm(supi).await?;
         let udm = self.client(&producer).await;
         let given = given_at(&udm, supi).await?;
         if given.is_empty() {
@@ -410,16 +418,22 @@ impl UserConsents {
         }
     }
 
-    /// The UDM that the SCP finds, or one that the NRF knows. The NRF is asked when its last
-    /// answer is no longer valid.
-    async fn udm(&self) -> Result<Producer, String> {
+    /// The UDM of the user `ue_id`, a SUPI or a GPSI: the one that the SCP finds, or one that
+    /// the NRF knows. The NRF is asked when its last answer is no longer valid, or has no UDM
+    /// that serves the user (#3511).
+    async fn udm(&self, ue_id: &str) -> Result<Producer, String> {
+        let user = Subscriber::named(ue_id);
         if delegates() {
             let wanted = Wanted::new(NfType::Udm, SbiServiceType::NudmSdm);
-            return Ok(Producer::Delegated(wanted));
+            return Ok(Producer::Delegated(user.add_to(wanted)));
         }
-        if let Some((udm, until)) = &*self.cached_udm() {
-            if Instant::now() < *until {
-                return Ok(udm.clone());
+        let of_the_user = |udms: &[Udm]| {
+            let serves = |udm: &&Udm| udm.serves.as_ref().is_none_or(|p| user.is_served_by(p));
+            udms.iter().find(serves).map(|udm| udm.at.clone())
+        };
+        if let Some((udms, until)) = &*self.cached_udms() {
+            if let Some(udm) = of_the_user(udms).filter(|_| Instant::now() < *until) {
+                return Ok(udm);
             }
         }
         let (_, host, port) =
@@ -442,12 +456,20 @@ impl UserConsents {
         let udms = found["nfInstances"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        let udm = order_profiles(udms, "nudm-sdm", Among::ByCapacity)
+        let udms: Vec<Udm> = order_profiles(udms, "nudm-sdm", Among::ByCapacity)
             .into_iter()
-            .find_map(sdm_endpoint)
-            .map(|(host, port)| Producer::At(host, port))
-            .ok_or("the NRF knows no UDM with nudm-sdm")?;
-        *self.cached_udm() = Some((udm.clone(), Instant::now() + search_result_validity(&found)));
+            .filter_map(|profile| {
+                let (host, port) = sdm_endpoint(profile)?;
+                let (at, serves) = (Producer::At(host, port), subscriber::of_profile(profile));
+                Some(Udm { at, serves })
+            })
+            .collect();
+        let udm = of_the_user(&udms).ok_or(if udms.is_empty() {
+            "the NRF knows no UDM with nudm-sdm"
+        } else {
+            "no UDM that the NRF knows serves the user"
+        })?;
+        *self.cached_udms() = Some((udms, Instant::now() + search_result_validity(&found)));
         Ok(udm)
     }
 
@@ -469,8 +491,8 @@ impl UserConsents {
         }
     }
 
-    fn cached_udm(&self) -> MutexGuard<'_, Option<(Producer, Instant)>> {
-        self.udm.lock().unwrap_or_else(|e| e.into_inner())
+    fn cached_udms(&self) -> MutexGuard<'_, Option<(Vec<Udm>, Instant)>> {
+        self.udms.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn map(&self) -> MutexGuard<'_, HashMap<String, Known>> {
