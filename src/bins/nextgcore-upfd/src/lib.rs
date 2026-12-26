@@ -40,6 +40,7 @@
 
 pub mod arp_nd;
 mod context;
+mod cp_tunnel;
 pub mod data_plane;
 pub mod dl_buffer;
 // nextgsim#476: the d443f-compute-upf demo's LCI source.

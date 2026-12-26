@@ -26,6 +26,9 @@
 #   zero-quota        #2758  A Time Quota of 0 stops the traffic and is reported, a new one
 #                            lets it go on.
 #   n4mb              #2759  A session with no UE address, as an MB-SMF sets it up, forwards.
+#   smf-tunnel        #2668  A UE's Router Solicitation goes to the SMF on its tunnel, and the
+#                            answer to the gNB. One with the prefix of another UE is dropped, and
+#                            of 100 at once most are. Rules that lack the tunnel are refused.
 #   report-refused    #2763  A usage report refused with cause 64: the next one carries its usage
 #                            too. Refused with cause 65: the session is deleted.
 #   dl-buffer         #2748  Two QoS flows of an idle UE: one report each, their packets arrive
@@ -68,6 +71,7 @@ set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
 CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies pdr-order zero-quota n4mb"
+CASES+=" smf-tunnel"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 NAMED="throughput" # not in `all`
 K=(kubectl -n "${NAMESPACE}")
@@ -160,6 +164,16 @@ case_pdr-order() { as_told pdr-order "ping=yes behind=yes before=no removed=yes 
 # TIMQU is the second bit of the second octet.
 case_zero-quota() { as_told zero-quota "ping=yes stopped=yes trigger=000200 after=yes"; }
 case_n4mb() { as_told n4mb "sent=3 got=3 errors=0"; }
+
+# 20 at once, and 10 a second for the 0.5 s and more that it takes.
+case_smf-tunnel() {
+  local passed limited
+  peer smf-tunnel
+  seen="${told}"
+  passed="$(field passed "${told}")" limited="$(field limited "${told}")"
+  number "${passed}" && number "${limited}" && ((passed >= 20 && passed <= 60 && passed + limited == 100)) \
+    && [[ "${told}" == "bare=73:0100000004 interface=73:000006 solicitation=501 foreign=none spoofed=1 answer=101 qfi=9 passed="* ]]
+}
 
 case_report-refused() {
   local first second

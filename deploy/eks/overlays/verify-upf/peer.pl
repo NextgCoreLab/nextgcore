@@ -162,7 +162,7 @@ sub on_n3 {
     elsif ($type == 254) { push @events, { %e, kind => 'marker' } }
     elsif ($type == 255) {
         my $inner = substr $p, $at;
-        push @events, { %e, kind => 'gpdu', text => substr($inner, 28), bytes => length $inner };
+        push @events, { %e, kind => 'gpdu', inner => $inner, text => substr($inner, 28), bytes => length $inner };
     }
 }
 
@@ -526,6 +526,51 @@ sub case_n4mb {
     $socket{n3}->send(gpdu($teid, inner('10.45.0.9', 5000, "mbs-$_")), 0, $n3_upf) for 1 .. 3;
     run(2);
     show(sent => 3, got => scalar(grep { $_->{teid} == 0x401 } seen('gpdu')), errors => scalar seen('error'));
+}
+
+# The tunnel between the UPF and the SMF, here at the TEID 0x501, of a session with the prefix
+# 2001:db8:7:1::/64: what does the UE send into it, and what the SMF to the UE?
+sub case_smf_tunnel {
+    associate();
+    my $ip6 = sub { return Socket::inet_pton(Socket::AF_INET6(), $_[0]) };
+    my $icmp = sub { # SOURCE DESTINATION TYPE
+        return pack('NnCC', 0x60000000, 8, 58, 255) . $ip6->($_[0]) . $ip6->($_[1]) . pack 'Cx7', $_[2];
+    };
+    my $ue = ie(93, "\x01", $ip6->('2001:db8:7:1::'));
+    my $access = ie(20, "\0") . ie(21, "\x0d\x07") . $ue; # one F-TEID for both, by its CHOOSE ID
+    my $qer = ie(109, pack 'N', 9);
+    my $rules = pdr(1, 100, $access, 1, ie(95, "\0"))
+        . pdr(4, 50, $access . ie(23, pack('CCn/a*', 1, 0, 'permit out 58 from ff02::2/128 to assigned')), 4, ie(95, "\0"))
+        . pdr(5, 50, ie(20, "\3") . $CHOOSE, 2, ie(95, "\0"), $qer)
+        . far(1, $FORW, ie(42, "\1")) . far(2, $FORW, ie(42, "\0") . header(0x101, $me))
+        . ie(7, $qer, ie(25, "\0"), ie(124, "\x09"));
+    my $failed = sub { my ($r) = @_; return cause($r) . ':' . ($r->{114} ? unpack 'H*', $r->{114}[0] : 'none') };
+    my ($bare) = establish($rules . far(4, $FORW, ie(42, "\3")));
+    my ($r, $seid) = establish($rules . far(4, $FORW, ie(42, "\3") . header(0x501, $me)));
+    accepted($r, 'the session');
+    my ($uplink, $own) = map { (created($r, $_))[0] } 1, 5;
+    my $add = request(52, $up_of{$seid}, pdr(6, 10, ie(20, "\4") . $CHOOSE, 2));
+
+    my $at = sub { # PACKET: the TEIDs it comes to
+        my ($teid, $packet, $since) = (@_, now);
+        $socket{n3}->send(gpdu($teid, $packet, $teid == $uplink ? 9 : undef), 0, $n3_upf);
+        run(2);
+        return grep { $_->{inner} eq $packet } seen('gpdu', $since);
+    };
+    my $teids = sub { return join(',', map { sprintf '%x', $_->{teid} } @_) || 'none' };
+    my $solicitation = $icmp->('fe80::7', 'ff02::2', 133);
+    my $solicited = $teids->($at->($uplink, $solicitation));
+    my $spoofed = dropped('spoofed');
+    my $foreign = $teids->($at->($uplink, $icmp->('2001:db8:7:2::7', 'ff02::2', 133)));
+    $spoofed = grown($spoofed, dropped('spoofed'));
+    my @answer = $at->($own, $icmp->('fe80::1', 'fe80::7', 134));
+
+    my ($limited, $since) = (dropped('cp_limit'), now);
+    for (1 .. 100) { $socket{n3}->send(gpdu($uplink, $solicitation, 9), 0, $n3_upf); run(0.005) }
+    run(2);
+    my $passed = grep { $_->{teid} == 0x501 } seen('gpdu', $since);
+    show(bare => $failed->($bare), interface => $failed->($add), solicitation => $solicited, foreign => $foreign, spoofed => $spoofed,
+        answer => $teids->(@answer), qfi => @answer ? $answer[0]{qfi} : 'none', passed => $passed, limited => grown($limited, dropped('cp_limit')));
 }
 
 # What the SMF answers to a usage report: 64 (rejected), then 1, then 65 (no such session).
