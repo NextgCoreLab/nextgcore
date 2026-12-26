@@ -50,6 +50,9 @@ pub mod data_restoration; // a UDR or UDM tells its consumers of a data loss (#2
 pub mod datetime; // TS 29.571 DateTime <-> epoch seconds (issue #94)
 pub mod delegated; // the SCP discovers the producer for this NF (#2931)
 pub mod error;
+mod expected_peer; // the certificate of a server names the NF instance that a request is for (#2839)
+#[cfg(test)]
+mod expected_peer_tests;
 pub mod gad; // TS 29.572 GAD shapes and typed velocity, shared by lmfd and senfd (nextgsim#469)
 #[cfg(feature = "6g-extensions")]
 pub mod grpc; // SBI 2.0 gRPC support (B6.1)

@@ -19,6 +19,12 @@ pub enum SbiError {
     #[error("HTTP/2 connection error: {0}")]
     ConnectionError(String),
 
+    /// The peer did not prove to be the NF instance that the request is for
+    /// ([`crate::client::SbiClient::with_expected_peer`]), so **no part of the request was
+    /// sent**. It is not for another producer either.
+    #[error("not sent, the peer is not the expected one: {0}")]
+    UnexpectedPeer(String),
+
     /// No SCP of this NF could be connected to, so the request was not sent. It says
     /// nothing of the producer.
     #[error("no connection to an SCP: {0}")]
@@ -169,7 +175,8 @@ impl SbiError {
     /// True when the request provably never left this NF, so it may be resent to
     /// another producer whatever its method (#664, #2385; TS 29.500 §5.2.8,
     /// RFC 9110 §9.2.2). Only [`Self::ConnectionError`] and [`Self::ScpUnreachable`]: every
-    /// other failure either reached the peer or may have.
+    /// other failure either reached the peer or may have, or is of a request that no other
+    /// producer may get ([`Self::UnexpectedPeer`]).
     pub fn is_undelivered(&self) -> bool {
         matches!(self, Self::ConnectionError(_) | Self::ScpUnreachable(_))
     }
