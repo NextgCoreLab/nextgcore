@@ -30,10 +30,10 @@ type Config = (
 );
 
 /// `smf.session` and `smf.pdu_session_types` of a test, until this is dropped.
-struct Configured(Config);
+pub(super) struct Configured(Config);
 
 impl Configured {
-    fn new(pools: &str, types: &str) -> Self {
+    pub(super) fn new(pools: &str, types: &str) -> Self {
         let pools = serde_yaml::from_str::<Vec<address_pools::SessionYaml>>(pools).unwrap();
         let (v4, v6) = address_pools::parse(&pools, true).unwrap();
         let types = session_types::parse(serde_yaml::from_str(types).unwrap()).unwrap();
@@ -62,13 +62,13 @@ impl Drop for Configured {
     }
 }
 
-fn types(yaml: &str) {
+pub(super) fn types(yaml: &str) {
     let types = session_types::parse(serde_yaml::from_str(yaml).unwrap()).unwrap();
     smf_self().write().unwrap().session_types = types;
 }
 
 /// The IPv4 addresses and the prefixes that sessions have.
-fn in_use() -> (u32, Vec<Ipv6Addr>) {
+pub(super) fn in_use() -> (u32, Vec<Ipv6Addr>) {
     let ctx = smf_self();
     let ctx = ctx.read().unwrap();
     (ctx.ipv4_pool.active_count(), ctx.ipv6_pool.allocated())
@@ -85,7 +85,7 @@ async fn tunnel_to(client: &PfcpClient, works: bool) -> Arc<CpTunnel> {
 }
 
 /// A create with the PDU session type `requested`, or none.
-fn create(supi: &str, psi: u8, requested: Option<u8>, kind: &str) -> SbiRequest {
+pub(super) fn create(supi: &str, psi: u8, requested: Option<u8>, kind: &str) -> SbiRequest {
     let establish = gsm_build::message_type::PDU_SESSION_ESTABLISHMENT_REQUEST;
     let ies: Vec<u8> = [0xFF, 0xFF]
         .into_iter()
@@ -100,7 +100,7 @@ fn create(supi: &str, psi: u8, requested: Option<u8>, kind: &str) -> SbiRequest 
 }
 
 /// The type, the 5GSM cause and the PDU address of an accept.
-fn accepted(resp: &SbiResponse) -> (u8, Option<u8>, Vec<u8>) {
+pub(super) fn accepted(resp: &SbiResponse) -> (u8, Option<u8>, Vec<u8>) {
     assert_eq!(resp.status, 201);
     let n1 = part(resp, "n1SmMsg").unwrap();
     assert_eq!(n1[3], 0xC2);
@@ -115,13 +115,13 @@ fn accepted(resp: &SbiResponse) -> (u8, Option<u8>, Vec<u8>) {
 }
 
 /// Whether a reject has the back-off timer of a shortage: 30 to 62 s, in units of 2 s.
-fn short_timer(resp: &SbiResponse) -> bool {
+pub(super) fn short_timer(resp: &SbiResponse) -> bool {
     let n1 = part(resp, "n1SmMsg").unwrap();
     n1.len() == 8 && n1[5..7] == [0x37, 1] && n1[7] >> 5 == 0b011 && n1[7] & 0x1F >= 15
 }
 
-/// The shortages counted so far: IPv4 addresses, prefixes, tunnels.
-fn shortages() -> [u64; 3] {
+/// The shortages counted so far: IPv4 addresses, prefixes, tunnels, UPFs for frames.
+pub(super) fn shortages() -> [u64; 4] {
     let mut out = String::new();
     crate::session_metrics::render(&mut out);
     let of = |why: session_types::Shortage| {
@@ -471,17 +471,17 @@ async fn a_prefix_of_a_lost_upf_rests_from_its_next_association_2668() {
     assert!(n4_release::snapshot().iter().all(|p| !p.away));
 }
 
-fn u32_of(v: Option<&[u8]>) -> u32 {
+pub(super) fn u32_of(v: Option<&[u8]>) -> u32 {
     u32::from_be_bytes(v.unwrap().try_into().unwrap())
 }
 
-fn id_of(rule: &[u8], kind: u16) -> u16 {
+pub(super) fn id_of(rule: &[u8], kind: u16) -> u16 {
     let v = find_ie(rule, kind).unwrap();
     u16::from_be_bytes(v.try_into().unwrap())
 }
 
 /// Every top-level IE of this type.
-fn all_of(body: &[u8], kind: u16) -> Vec<&[u8]> {
+pub(super) fn all_of(body: &[u8], kind: u16) -> Vec<&[u8]> {
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(head) = body.get(at..at + 4) {
@@ -731,7 +731,7 @@ fn the_configuration_of_ipv6_is_checked_2668() {
         ["", types, gtpu],
         [
             subnet,
-            "  pdu_session_types:\n    - allowed: [ETHERNET]\n",
+            "  pdu_session_types:\n    - allowed: [UNSTRUCTURED]\n",
             gtpu,
         ],
     ] {
@@ -752,7 +752,7 @@ fn udp(from: Ipv6Addr, to: Ipv6Addr) -> Vec<u8> {
 }
 
 /// A G-PDU from the gNB, on QoS flow `qfi`.
-fn from_gnb(teid: u32, qfi: u8, packet: &[u8]) -> Vec<u8> {
+pub(super) fn from_gnb(teid: u32, qfi: u8, packet: &[u8]) -> Vec<u8> {
     use nextgcore_gtp::v1::types::{PduSessionContainer, UlPduSessionInformation};
     let c = PduSessionContainer::Ul(UlPduSessionInformation {
         qfi,

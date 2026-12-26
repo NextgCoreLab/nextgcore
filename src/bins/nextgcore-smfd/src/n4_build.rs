@@ -1549,6 +1549,11 @@ pub struct PdrParams {
     /// #2208: the PDI's Source Interface Type (3GPP Interface Type IE 160, TS 29.244
     /// §8.2.118, Table 7.5.2.2-2), e.g. 15 for N9. Omitted when `None`.
     pub source_interface_type: Option<u8>,
+    /// #3509: the session carries Ethernet frames (ETHI of the Ethernet PDU Session
+    /// Information, §8.2.102), in a downlink PDR.
+    pub ethernet_session: bool,
+    /// The values of its Ethernet Packet Filter IEs (Table 7.5.2.2-3).
+    pub ethernet_filters: Vec<Vec<u8>>,
 }
 
 /// [`PdrParams::f_teid`] for an IPv4 F-TEID that the UPF chooses, for this PDR alone.
@@ -1603,6 +1608,13 @@ pub fn build_create_pdr(params: &PdrParams) -> Vec<u8> {
     // #2208: Source Interface Type (3GPP Interface Type, §8.2.118: spare bits 7-8).
     if let Some(t) = params.source_interface_type {
         pdi_builder.add_tlv(pfcp_ie::TGPP_INTERFACE_TYPE, &[t & 0x3f]);
+    }
+
+    if params.ethernet_session {
+        pdi_builder.add_u8(pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION, 1);
+    }
+    for filter in &params.ethernet_filters {
+        pdi_builder.add_tlv(pfcp_ie::ETHERNET_PACKET_FILTER, filter);
     }
 
     // Add PDI to Create PDR
@@ -1822,6 +1834,8 @@ pub mod reporting_trigger {
     pub const VOLQU: u32 = 0x00_01_00;
     /// Time quota: report AND stop forwarding.
     pub const TIMQU: u32 = 0x00_02_00;
+    /// MAC addresses that the UE uses (§5.13.5).
+    pub const MACAR: u32 = 0x00_08_00;
 }
 
 /// URR (Usage Reporting Rule) parameters
@@ -1847,6 +1861,9 @@ pub struct UrrParams {
     /// Inactivity Detection Time in seconds (IE 36, TS 29.244 §8.2.13): time is not measured
     /// after this long without a packet (#3157).
     pub inactivity_detection_time: Option<u32>,
+    /// Ethernet Inactivity Timer in seconds (IE 146): a MAC address counts as gone after this
+    /// long without a frame from it (#3509).
+    pub ethernet_inactivity_timer: Option<u32>,
 }
 
 /// Build Create URR IE
@@ -1896,6 +1913,9 @@ pub fn build_create_urr(params: &UrrParams) -> Vec<u8> {
 
     if let Some(seconds) = params.inactivity_detection_time {
         builder.add_u32(pfcp_ie::INACTIVITY_DETECTION_TIME, seconds);
+    }
+    if let Some(seconds) = params.ethernet_inactivity_timer {
+        builder.add_u32(pfcp_ie::ETHERNET_INACTIVITY_TIMER, seconds);
     }
 
     builder.build()

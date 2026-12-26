@@ -14,6 +14,8 @@ enum TypeYaml {
     Ipv6,
     #[serde(rename = "IPV4V6")]
     Ipv4v6,
+    #[serde(rename = "ETHERNET")]
+    Ethernet,
 }
 
 /// One entry of `smf.pdu_session_types`.
@@ -31,6 +33,7 @@ pub struct Allowed {
     ipv4: bool,
     ipv6: bool,
     ipv4v6: bool,
+    ethernet: bool,
 }
 
 /// A checked entry.
@@ -87,7 +90,10 @@ pub fn parse(entries: Vec<SessionTypesYaml>) -> Result<Vec<DnnTypes>, String> {
         types.push(DnnTypes {
             dnn: entry.dnn,
             slice,
-            allowed,
+            allowed: Allowed {
+                ethernet: has(TypeYaml::Ethernet),
+                ..allowed
+            },
         });
     }
     Ok(types)
@@ -107,6 +113,7 @@ impl Allowed {
             ipv4: ipv4 || ipv4v6,
             ipv6: ipv6 || ipv4v6,
             ipv4v6,
+            ethernet: false,
         }
     }
 
@@ -124,7 +131,11 @@ impl Allowed {
     /// when it names none.
     pub fn subscribed(types: &[String]) -> Self {
         let has = |t: &str| types.iter().any(|s| s == t);
-        Self::of(has("IPV4"), has("IPV6"), has("IPV4V6") || types.is_empty())
+        let all = types.is_empty();
+        Self {
+            ethernet: has("ETHERNET") || all,
+            ..Self::of(has("IPV4"), has("IPV6"), has("IPV4V6") || all)
+        }
     }
 
     pub fn and(self, other: Self) -> Self {
@@ -132,6 +143,7 @@ impl Allowed {
             ipv4: self.ipv4 && other.ipv4,
             ipv6: self.ipv6 && other.ipv6,
             ipv4v6: self.ipv4v6 && other.ipv4v6,
+            ethernet: self.ethernet && other.ethernet,
         }
     }
 
@@ -145,6 +157,11 @@ impl Allowed {
         self.ipv4 && requested != Some(pdu_session_type::IPV6)
     }
 
+    /// Whether the session of a request may have the type Ethernet, whatever narrows the types.
+    pub fn may_be_ethernet(self, requested: Option<u8>) -> bool {
+        self.ethernet && requested.is_none_or(|t| t == pdu_session_type::ETHERNET)
+    }
+
     /// Whether a session may have either IP version, together or alone. If not, that lasts,
     /// and the UE is told with cause #50 or #51 (TS 24.501 §6.4.1.3).
     pub fn has_either(self) -> bool {
@@ -153,12 +170,14 @@ impl Allowed {
 
     /// The type for a request, with the 5GSM cause of the accept when the UE may not have the
     /// other IP version either. `Err` has the 5GSM cause of the refusal (TS 24.501 §6.4.1.4.1):
-    /// #28 for a type that is not IP, and when neither IPv4 nor IPv6 is allowed.
+    /// #28 for Unstructured, for Ethernet where it is not allowed, and for an IP type where
+    /// neither IPv4 nor IPv6 is. A UE that names no type gets Ethernet only without an IP type.
     pub fn select(self, requested: Option<u8>) -> Result<(u8, Option<u8>), u8> {
-        use pdu_session_type::{IPV4, IPV4V6, IPV6};
+        use pdu_session_type::{ETHERNET, IPV4, IPV4V6, IPV6};
         const IPV4_ONLY: u8 = gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED;
         const IPV6_ONLY: u8 = gsm_cause::PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED;
         match requested {
+            Some(ETHERNET) if self.ethernet => Ok((ETHERNET, None)),
             Some(t) if ![IPV4, IPV6, IPV4V6].contains(&t) => {
                 Err(gsm_cause::UNKNOWN_PDU_SESSION_TYPE)
             }
@@ -168,6 +187,7 @@ impl Allowed {
             Some(IPV4V6) if self.ipv6 => Ok((IPV6, Some(IPV6_ONLY))),
             Some(IPV4) | None if self.ipv4 => Ok((IPV4, None)),
             Some(IPV6) | None if self.ipv6 => Ok((IPV6, None)),
+            None if self.ethernet => Ok((ETHERNET, None)),
             _ if self.ipv4 => Err(IPV4_ONLY),
             _ if self.ipv6 => Err(IPV6_ONLY),
             _ => Err(gsm_cause::UNKNOWN_PDU_SESSION_TYPE),
@@ -175,20 +195,23 @@ impl Allowed {
     }
 
     /// [`Self::select`] with what there is now: an IPv4 address (`v4`), and a prefix on a UPF
-    /// that can serve it (`v6`). A request for both gets the one there is, without a cause:
-    /// the UE may ask for the other one later, in a session of its own.
+    /// that can serve it (`v6`), or a UPF that forwards frames (`switch`). A request for both IP
+    /// versions gets the one there is, without a cause: the UE may ask for the other one later,
+    /// in a session of its own.
     pub fn choose(
         self,
         requested: Option<u8>,
         v4: bool,
         v6: bool,
+        switch: bool,
     ) -> Result<(u8, Option<u8>), Refused> {
-        use pdu_session_type::{IPV4, IPV4V6, IPV6};
+        use pdu_session_type::{ETHERNET, IPV4, IPV4V6, IPV6};
         let (selected, cause) = self.select(requested).map_err(Refused::NotAllowed)?;
         match selected {
             IPV4V6 if v4 && v6 => Ok((IPV4V6, None)),
             IPV4 | IPV4V6 if v4 => Ok((IPV4, cause)),
             IPV6 if v6 => Ok((IPV6, cause)),
+            ETHERNET if switch => Ok((ETHERNET, None)),
             _ if requested == Some(IPV4V6) && self.has_either() && v6 => Ok((IPV6, None)),
             _ => Err(Refused::NoneLeft),
         }
@@ -196,8 +219,9 @@ impl Allowed {
 
     /// Whether a prefix is of use for the request, with an IPv4 address (`v4`) or without.
     pub fn wants_ipv6(self, requested: Option<u8>, v4: bool) -> bool {
-        let with_prefix = self.choose(requested, v4, true);
-        with_prefix.is_ok_and(|(t, _)| t != pdu_session_type::IPV4)
+        use pdu_session_type::{IPV4V6, IPV6};
+        let with_prefix = self.choose(requested, v4, true, true);
+        with_prefix.is_ok_and(|(t, _)| [IPV6, IPV4V6].contains(&t))
     }
 }
 
@@ -211,23 +235,31 @@ pub enum Refused {
     NoneLeft,
 }
 
-/// Why a session goes without an IP version that it may have.
+/// Why a session goes without an IP version that it may have, or without Ethernet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortage {
     Ipv4Address,
     Ipv6Prefix,
     /// No UPF has shown that its tunnel to this SMF works.
     Tunnel,
+    /// No UPF forwards the frames of the DNN (#3509).
+    Switch,
 }
 
 impl Shortage {
-    pub const ALL: [Self; 3] = [Self::Ipv4Address, Self::Ipv6Prefix, Self::Tunnel];
+    pub const ALL: [Self; 4] = [
+        Self::Ipv4Address,
+        Self::Ipv6Prefix,
+        Self::Tunnel,
+        Self::Switch,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Ipv4Address => "no_ipv4_address",
             Self::Ipv6Prefix => "no_ipv6_prefix",
             Self::Tunnel => "no_upf_tunnel",
+            Self::Switch => "no_upf_ethernet",
         }
     }
 
@@ -240,9 +272,14 @@ impl Shortage {
             Self::Tunnel => {
                 "no UPF has shown that its tunnel to the SMF works; see smf_upf_cp_tunnel_works"
             }
+            Self::Switch => {
+                "the UPF has no TAP device for this network instance; see its --ethernet-tap"
+            }
         };
         let sd = sd.unwrap_or("none");
-        log::warn!("DNN {dnn}, SST {sst}, SD {sd}: a session goes without an IP version: {what}");
+        log::warn!(
+            "DNN {dnn}, SST {sst}, SD {sd}: a session goes without a type that it may have: {what}"
+        );
     }
 }
 

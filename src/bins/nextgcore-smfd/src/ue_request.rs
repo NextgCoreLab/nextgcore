@@ -372,6 +372,10 @@ pub(crate) fn read(n1: &[u8], b: &PolicyBinding) -> Result<Asked, u8> {
 
 /// The one operation on one PCC rule.
 fn operation(rule: Option<&Rule>, flow: Option<&Flow>, b: &PolicyBinding) -> Result<Asked, u8> {
+    // #3509: the PCF is asked with IP flows alone.
+    if b.ethernet.is_some() {
+        return Err(gsm_cause::SERVICE_OPTION_NOT_SUPPORTED);
+    }
     const UNKNOWN: u8 = gsm_cause::SEMANTIC_ERROR_IN_QOS_OPERATION;
     let op = match (rule, flow) {
         (Some(r), _) => r.op,

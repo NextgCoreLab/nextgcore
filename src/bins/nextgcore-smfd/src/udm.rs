@@ -133,6 +133,8 @@ pub struct SubscribedSmData {
     pub ssc_modes: u8,
     /// The User Plane Security Policy (#2666).
     pub up_security: Option<crate::up_security::UpSecurity>,
+    /// The limits of an Ethernet session (#3509); `None` when they cannot be kept.
+    pub ethernet: Option<crate::ethernet::Subscribed>,
 }
 
 /// `SubscribedDefaultQos` (TS 29.571 §5.5.4.2), read from the subscription and sent to the
@@ -285,7 +287,8 @@ pub enum SmDataError {
     DnnNotSubscribed,
     /// No session of the type is subscribed; the 5GSM cause says which one is.
     PduTypeNotSubscribed(u8),
-    /// Neither of the addresses that it may have is there now (#2668).
+    /// Neither of the addresses that it may have is there now (#2668), or no UPF for its
+    /// frames (#3509).
     NoAddressLeft,
     /// The SSC mode is not subscribed; `allowed` is what the UE may ask for.
     SscNotSubscribed { allowed: u8 },
@@ -430,6 +433,7 @@ pub fn parse_sm_data(
         default_ssc_mode,
         ssc_modes,
         up_security,
+        ethernet: crate::ethernet::Subscribed::of(config),
     })
 }
 

@@ -1178,6 +1178,16 @@ pub(crate) fn build_epco(dns_servers: &[std::net::IpAddr], mtu: Option<u16>) -> 
     buffer.to_vec()
 }
 
+/// The ePCO of an Ethernet session (#3509): the Ethernet Frame Payload MTU (TS 24.008
+/// §10.5.6.3, container 0020H), where that of an IP packet is `mtu`.
+pub(crate) fn build_ethernet_epco(mtu: Option<u16>) -> Vec<u8> {
+    let Some(mtu) = mtu.and_then(crate::ethernet::payload_mtu) else {
+        return Vec::new();
+    };
+    let [high, low] = mtu.to_be_bytes();
+    vec![0x80, 0x00, 0x20, 2, high, low]
+}
+
 /// Build 5GSM Status message
 pub fn build_gsm_status(sess: &SmfSess, cause: GsmCause) -> Vec<u8> {
     let mut builder = GsmMessageBuilder::with_header(sess.psi, sess.pti, message_type::GSM_STATUS);

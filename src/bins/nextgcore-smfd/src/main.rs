@@ -49,6 +49,7 @@ mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communica
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
 mod eps_to_5gs; // #475: EPS→5GS handover over N26, the PGW-C+SMF side (TS 23.502 §4.11.1.2.2)
 mod eps_transfer; // #2736: the EPS PDN connection of a session that moves to EPS
+mod ethernet; // #3509: Ethernet PDU sessions
 mod event;
 mod event_delivery; // #2720: event notifications are sent off the request path
 mod event_exposure; // #79: Nsmf_EventExposure resource model + notification
@@ -886,6 +887,8 @@ struct SmfSection {
     gtpu: Option<GtpcSection>,
     /// #2668: the PDU session types of a DNN; IPv4 only without an entry.
     pdu_session_types: Option<Vec<session_types::SessionTypesYaml>>,
+    /// #3509: the VLAN tags and MAC addresses of the Ethernet sessions of a DNN.
+    ethernet: Option<Vec<ethernet::EthernetYaml>>,
     /// DNS servers signalled to the UE in the establishment accept's ePCO IE.
     ///
     /// The shipped `docker/rust/configs/5gc/smf.yaml` has declared these (and
@@ -985,6 +988,8 @@ struct SmfConfig {
     pools: address_pools::Pools,
     /// #2668: `smf.pdu_session_types`, checked.
     session_types: Vec<session_types::DnnTypes>,
+    /// `smf.ethernet`, checked.
+    ethernet: Vec<ethernet::DnnSettings>,
     /// #2668: `smf.gtpu.server[0].address`.
     gtpu_addr: Option<std::net::Ipv4Addr>,
     /// `smf.up_security`.
@@ -1035,6 +1040,7 @@ impl Default for SmfConfig {
             served_slices: Vec::new(),
             pools: Default::default(),
             session_types: Vec::new(),
+            ethernet: Vec::new(),
             gtpu_addr: None,
             gtpc_addr: None,
             gtpc_port: 2123,
@@ -1123,6 +1129,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         // #2669: a subnet that cannot be used fails startup.
         config.session_types = session_types::parse(smf.pdu_session_types.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.pdu_session_types {e}"))?;
+        config.ethernet = ethernet::parse(smf.ethernet.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.ethernet {e}"))?;
         let ipv6 = config.session_types.iter().any(|t| t.has_ipv6());
         config.pools = address_pools::parse(&smf.session.unwrap_or_default(), ipv6)
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.session {e}"))?;
@@ -1553,6 +1561,7 @@ async fn main() -> Result<()> {
             log::info!("UE IPv6 prefix pool: {pool}");
         }
         ctx.session_types = config.session_types.clone();
+        ctx.ethernet = config.ethernet.clone();
     }
 
     // ---- #191: durable state, OFF by default ----
@@ -1841,6 +1850,7 @@ async fn main() -> Result<()> {
     resume_interrupted_releases();
     revalidation::restored();
     usage_mon::restored();
+    ethernet::restored();
 
     // PFCP receive/dispatch loop: responses complete pending transactions;
     // node-level requests (heartbeat, association release) are answered by
@@ -2299,6 +2309,7 @@ async fn handle_pfcp_session_report_from(
     // Usage Report (USAR, bit 0x02), #3157.
     if report_type & 0x02 != 0 {
         usage_mon::on_session_report(seid, payload);
+        ethernet::on_session_report(seid, payload);
     }
 
     // Build Session Report Response (type 57) with Cause = Request Accepted
@@ -3751,6 +3762,7 @@ fn session_urr_params() -> n4_build::UrrParams {
         // is the defect #80's criterion 6 is about, on the sending side.
         measurement_period: Some(measurement_period),
         inactivity_detection_time: None,
+        ethernet_inactivity_timer: None,
         // Not provisioned: the UPF neither parses nor enforces Quota Validity Time
         // (§8.2.113), so sending it would claim an enforcement that does not exist.
         quota_validity_time: None,
@@ -3769,12 +3781,13 @@ async fn pfcp_session_establish(
     qos: &SessionQos,
 ) -> Result<PfcpSessionResult> {
     let ue = SessionAddress::of(ue_ip, None);
-    pfcp_session_establish_with(smf_n4_seid, ue, dnn, sst, qos, &[], &[], None).await
+    pfcp_session_establish_with(smf_n4_seid, ue, dnn, sst, qos, &[], &[], None, None).await
 }
 
 /// [`pfcp_session_establish`] with the PCF's PCC rules the UPF is to enforce on the
 /// default QoS flow (#2315, [`pcc_sdf::plan`]): their QERs and PDRs go in the same
-/// request. With a `router`, the session has IPv6 (#2668).
+/// request. With a `router`, the session has IPv6 (#2668); with a `switch`, it is an Ethernet
+/// session (#3509) at that UPF.
 #[allow(clippy::too_many_arguments)]
 async fn pfcp_session_establish_with(
     smf_n4_seid: u64,
@@ -3785,15 +3798,17 @@ async fn pfcp_session_establish_with(
     sdf: &[pcc_sdf::SdfRule],
     flows: &[qos_flow::QosFlow],
     router: Option<&RouterSide>,
+    switch: Option<(&ethernet::Session, &Arc<pfcp_path::PfcpClient>)>,
 ) -> Result<PfcpSessionResult> {
     use n4_build::{pfcp_ie, FarParams, PdrParams, PfcpMessageBuilder, QerParams};
 
     // Issue #20: pick the UPF for this NEW session — the least-loaded
     // associated pool peer when the compute-aware-upf feature is enabled,
     // the sole/default client otherwise (identical to the legacy path).
-    let client = match router {
-        Some(router) => router.upf.clone(),
-        None => pfcp_path::select_upf()
+    let client = match (router, switch) {
+        (Some(router), _) => router.upf.clone(),
+        (None, Some((_, upf))) => upf.clone(),
+        (None, None) => pfcp_path::select_upf()
             .await
             .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?,
     };
@@ -3883,18 +3898,32 @@ async fn pfcp_session_establish_with(
         urr_params.volume_quota.and_then(|(t, _, _)| t),
         urr_params.time_quota,
     );
+    let ethernet = switch.map(|(session, _)| session);
+    // #3509: every PDR of an Ethernet session says so.
+    let of_session = |mut pdr: PdrParams| {
+        if let Some(ethernet) = ethernet {
+            ethernet.complete(&mut pdr, dnn);
+        }
+        pdr
+    };
+    if let Some(urr) = ethernet.and_then(ethernet::Session::urr) {
+        builder.add_tlv(pfcp_ie::CREATE_URR, &n4_build::build_create_urr(&urr));
+    }
 
     // #2665: PDR 1 and the PCC rules' uplink PDRs share the F-TEID the UPF chooses
     // (TS 29.244 §5.5.3), which without such a PDR is chosen for PDR 1 alone.
+    // #3509: an Ethernet session goes without an I-UPF, which knows IP packets alone.
+    let with_iupf = ethernet.is_none() && iupf::will_insert(dnn);
     let uplink = pcc_sdf::Uplink {
         f_teid: pcc_sdf::FTeid::Choose(pcc_sdf::UPLINK_CHOOSE_ID),
         // #2208: N9 when an I-UPF will precede this PSA; omitted otherwise.
-        source_interface_type: iupf::will_insert(dnn).then_some(iupf::INTERFACE_TYPE_N9),
+        source_interface_type: with_iupf.then_some(iupf::INTERFACE_TYPE_N9),
     };
-    let shared_f_teid = router.is_some() || sdf.iter().any(|r| !r.ul_pdr_ids.is_empty());
+    let shared_f_teid =
+        router.is_some() || ethernet.is_some() || sdf.iter().any(|r| !r.ul_pdr_ids.is_empty());
 
     // Create PDR 1 (Uplink): UE -> UPF -> DN
-    let ul_pdr = PdrParams {
+    let ul_pdr = of_session(PdrParams {
         pdr_id: 1,
         // #2314: behind every PCC rule's PDR.
         precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
@@ -3911,7 +3940,13 @@ async fn pfcp_session_establish_with(
         urr_ids: vec![SESSION_URR_ID],
         source_interface_type: uplink.source_interface_type,
         ..Default::default()
-    };
+    });
+    if let Some((pdrs, far)) = ethernet.and_then(|e| e.drop_rules(&ul_pdr, dnn)) {
+        for pdr in pdrs {
+            builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
+        }
+        builder.add_tlv(pfcp_ie::CREATE_FAR, &n4_build::build_create_far(&far));
+    }
     let ul_pdr_bytes = n4_build::build_create_pdr(&ul_pdr);
     builder.add_tlv(pfcp_ie::CREATE_PDR, &ul_pdr_bytes);
 
@@ -3920,13 +3955,15 @@ async fn pfcp_session_establish_with(
         far_id: 1,
         apply_action: 0x02,             // FORW (forward)
         destination_interface: Some(2), // SGi-LAN/N6 (TS 29.244 8.2.25)
+        // #3509: which of the UPF's networks the frames go to.
+        network_instance: ethernet.map(|_| dnn.to_string()),
         ..Default::default()
     };
     let ul_far_bytes = n4_build::build_create_far(&ul_far);
     builder.add_tlv(pfcp_ie::CREATE_FAR, &ul_far_bytes);
 
     // Create PDR 2 (Downlink): DN -> UPF -> UE (initially buffered, FAR updated after gNB responds)
-    let dl_pdr = PdrParams {
+    let dl_pdr = of_session(PdrParams {
         pdr_id: 2,
         precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface: 1,          // Core (TS 29.244 8.2.24)
@@ -3939,7 +3976,7 @@ async fn pfcp_session_establish_with(
         // would let a subscriber download past a quota they uploaded to.
         urr_ids: vec![SESSION_URR_ID],
         ..Default::default()
-    };
+    });
     let dl_pdr_bytes = n4_build::build_create_pdr(&dl_pdr);
     builder.add_tlv(pfcp_ie::CREATE_PDR, &dl_pdr_bytes);
 
@@ -3964,6 +4001,7 @@ async fn pfcp_session_establish_with(
             SESSION_URR_ID,
             uplink,
         ))
+        .map(of_session)
     {
         builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
     }
@@ -4205,8 +4243,15 @@ async fn pfcp_session_establish_with(
 
     // #2208: an I-UPF on N9 when one is configured for the DNN (TS 23.502
     // §4.3.5.4): the NG-RAN is then given the I-UPF's N3 F-TEID.
-    if let Some(leg) = iupf::insert(smf_n4_seid, dnn, (upf_teid, upf_ip)).await {
-        (upf_teid, upf_ip) = leg.n3;
+    if with_iupf {
+        if let Some(leg) = iupf::insert(smf_n4_seid, dnn, (upf_teid, upf_ip)).await {
+            (upf_teid, upf_ip) = leg.n3;
+        }
+    } else if iupf::will_insert(dnn) {
+        log::warn!(
+            "SEID={smf_n4_seid:#x}: no I-UPF on N9 for an Ethernet PDU session, which goes to \
+             its anchor directly"
+        );
     }
 
     Ok(PfcpSessionResult {
@@ -4384,6 +4429,15 @@ async fn pfcp_modify_with(
 /// `downcast_ref` still finds it ([`pcc_sdf::classify_pfcp_failure`], the
 /// establishment's fallback). A bare `context("...")` printed the context alone and
 /// every caller's `{e}` lost the reason (#2315 review R2 m1).
+/// Whether the UPF refused a session with cause 76, Service not supported (TS 29.244 Table
+/// 8.2.1-1), as upfd does an Ethernet session of a network without a TAP device.
+fn upf_has_no_network(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<pfcp_path::PfcpRequestError>(),
+        Some(pfcp_path::PfcpRequestError::Rejected { cause: 76 })
+    )
+}
+
 fn pfcp_request_error(what: &str, e: pfcp_path::PfcpRequestError) -> anyhow::Error {
     let message = match &e {
         pfcp_path::PfcpRequestError::Rejected { cause } => format!(
@@ -4670,9 +4724,11 @@ fn session_ambr_for(
 }
 
 /// Build the N2 SM `PDUSessionResourceSetupRequestTransfer` (TS 38.413
-/// §9.3.4.1) carrying the UPF N3 GTP-U F-TEID, the Session-AMBR and the QoS flow
-/// setup list. Encoded by the generated NGAP codec (#417).
+/// §9.3.4.1) carrying the UPF N3 GTP-U F-TEID, the type of the session (TS 24.501
+/// §9.11.4.11), the Session-AMBR and the QoS flow setup list. Encoded by the generated NGAP
+/// codec (#417).
 fn build_setup_request_transfer(
+    pdu_session_type: u8,
     upf_teid: u32,
     upf_addr: [u8; 4],
     flows: Vec<n2_transfer::QosFlowSetup>,
@@ -4681,6 +4737,7 @@ fn build_setup_request_transfer(
     security: Option<up_security::Enforcement>,
 ) -> Result<Vec<u8>, n2_transfer::TransferError> {
     n2_transfer::setup_request_transfer(&n2_transfer::SetupRequest {
+        pdu_session_type,
         ambr: session_ambr_for(&flows, ambr_dl_bps, ambr_ul_bps),
         ul_tunnel: (upf_teid, upf_addr),
         data_forwarding_not_possible: false,
@@ -5716,6 +5773,17 @@ async fn adopt_existing_session(
             policy::gsm_cause::PDU_SESSION_DOES_NOT_EXIST,
         );
     };
+    // #3509: a session of the UE with the other kind of type is not the one it asks for.
+    let ethernet = |t: u8| t == policy::pdu_session_type::ETHERNET;
+    let asked = create.n1.requested_pdu_session_type;
+    if asked.is_some_and(|t| ethernet(t) != ethernet(binding.pdu_session_type)) {
+        log::warn!("ref={reference}: the UE asks for this session with another type");
+        return refuse(
+            404,
+            "CONTEXT_NOT_FOUND",
+            policy::gsm_cause::PDU_SESSION_DOES_NOT_EXIST,
+        );
+    }
     let activated = activate_user_plane(&reference).await;
     let n2 = activated
         .http
@@ -6330,6 +6398,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         true => Box::pin(router_side()).await,
         false => None,
     };
+    // #3509: the UPF for an Ethernet session.
+    let bridge = match configured.may_be_ethernet(requested_type) {
+        true => pfcp_path::select_ethernet_upf(cfg!(feature = "compute-aware-upf")).await,
+        false => None,
+    };
     let short = |why: session_types::Shortage| why.note(&dnn, sst, snssai_sd.as_deref());
     // Authorise the requested SSC mode instead of echoing it (TS 23.502 §4.3.5).
     let selected_ssc = match authorize_ssc_mode(requested_ssc) {
@@ -6746,15 +6819,16 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let checked = checked.and_then(|subscribed| {
         let security = up_security(subscribed.as_ref().and_then(|s| s.up_security))?;
         let Some(sub) = &subscribed else {
-            return Ok((subscribed, selected_ssc, security, configured));
+            return Ok((subscribed, selected_ssc, security, configured, None));
         };
         let types = sub.allowed_types(configured, requested_type)?;
         let ssc = sub.select_ssc_mode(requested_ssc, ALLOWED_SSC_MODE_BITMAP)?;
-        Ok((subscribed, ssc, security, types))
+        let ethernet = sub.ethernet.clone();
+        Ok((subscribed, ssc, security, types, Some(ethernet)))
     });
     // #2668: the type, by what is allowed and what there is. The session holds its prefix, and
     // frees it when it ends.
-    let checked = checked.and_then(|(subscribed, ssc, security, allowed)| {
+    let checked = checked.and_then(|(subscribed, ssc, security, allowed, for_ethernet)| {
         use session_types::{Refused, Shortage};
         let has_v4 = ue_ip_octets != [0; 4];
         let prefix = match (allowed.wants_ipv6(requested_type, has_v4), &router) {
@@ -6772,43 +6846,57 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 prefix
             }
         };
-        let chosen = allowed.choose(requested_type, has_v4, prefix.is_some());
+        let chosen = allowed.choose(requested_type, has_v4, prefix.is_some(), bridge.is_some());
         let types = chosen.map_err(|why| match why {
             Refused::NotAllowed(cause) => udm::SmDataError::PduTypeNotSubscribed(cause),
-            Refused::NoneLeft => udm::SmDataError::NoAddressLeft,
+            Refused::NoneLeft => {
+                let ethernet = Ok((policy::pdu_session_type::ETHERNET, None));
+                if allowed.select(requested_type) == ethernet {
+                    short(Shortage::Switch);
+                }
+                udm::SmDataError::NoAddressLeft
+            }
         })?;
+        let ethernet = match (types.0, for_ethernet) {
+            (policy::pdu_session_type::ETHERNET, Some(None)) => {
+                log::warn!("sm-data: allowedMacAddresses, vlanTagAllowed or vlanTagHandlingInfo cannot be kept, so there is no Ethernet session");
+                return Err(udm::SmDataError::Unavailable);
+            }
+            (_, sub) => sub.flatten(),
+        };
         let either = allowed.has_either();
-        Ok(((subscribed, ssc, security, types, either), prefix))
+        Ok(((subscribed, ssc, security, types, either), prefix, ethernet))
     });
-    let ((subscribed, selected_ssc, up_security, types, either_ip), ue_ipv6) = match checked {
-        Ok(checked) => checked,
-        Err(why) => {
-            log::warn!(
-                "[{supi}] PDU session {pdu_session_id} to DNN {dnn} on S-NSSAI[SST:{sst} \
+    let ((subscribed, selected_ssc, up_security, types, either_ip), ue_ipv6, for_ethernet) =
+        match checked {
+            Ok(checked) => checked,
+            Err(why) => {
+                log::warn!(
+                    "[{supi}] PDU session {pdu_session_id} to DNN {dnn} on S-NSSAI[SST:{sst} \
                  SD:{snssai_sd:?}] refused: {why:?}",
-                supi = crate::context::log_ue(&supi)
-            );
-            fsm.transition_to(gsm_sm::GsmState::Exception);
-            rollback();
-            spawn_create_udm_rollback(&supi, pdu_session_id, None);
-            rollback_create_nsac(
-                nsac_admitted,
-                nsac_nf_id.as_deref(),
-                nsac_nsacf.as_ref(),
-                policy::plmn_ref(&nsac_plmn),
-                &supi,
-                pdu_session_id,
-                sst,
-                snssai_sd.as_deref(),
-            )
-            .await;
-            return subscription_refusal(why, pdu_session_id, pti, reject_to);
-        }
-    };
+                    supi = crate::context::log_ue(&supi)
+                );
+                fsm.transition_to(gsm_sm::GsmState::Exception);
+                rollback();
+                spawn_create_udm_rollback(&supi, pdu_session_id, None);
+                rollback_create_nsac(
+                    nsac_admitted,
+                    nsac_nf_id.as_deref(),
+                    nsac_nsacf.as_ref(),
+                    policy::plmn_ref(&nsac_plmn),
+                    &supi,
+                    pdu_session_id,
+                    sst,
+                    snssai_sd.as_deref(),
+                )
+                .await;
+                return subscription_refusal(why, pdu_session_id, pti, reject_to);
+            }
+        };
     let (selected_type, type_cause) = types;
     // The subscription may have left an IPv4 address without a use.
     let ue_ip_octets = match selected_type {
-        policy::pdu_session_type::IPV6 => {
+        policy::pdu_session_type::IPV6 | policy::pdu_session_type::ETHERNET => {
             if let Ok(ctx) = ctx.read() {
                 SessionAddress::of(ue_ip_octets, None).release(&ctx);
             }
@@ -6820,6 +6908,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let ue = SessionAddress::of(ue_ip_octets, ue_ipv6);
     // Without a prefix the UPF is chosen as ever.
     let router = router.filter(|_| ue_ipv6.is_some());
+    let bridge = bridge.filter(|_| selected_type == policy::pdu_session_type::ETHERNET);
 
     // #293: subscribe to changes in what was just fetched, so an administrative edit
     // reaches a session that is already up (TS 23.502 §4.3.2.2.1 step 4,
@@ -7006,6 +7095,18 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         );
     }
 
+    let ethernet = bridge.as_ref().map(|_| {
+        let own = ethernet::configured(&dnn, Some((sst, snssai_sd.as_deref())));
+        ethernet::Session::new(own, for_ethernet, !decision.is_config_default)
+    });
+    if let Some(ethernet) = &ethernet {
+        log::info!(
+            "ref={sm_context_ref}: Ethernet session, {}",
+            ethernet.summary()
+        );
+    }
+    let switch = ethernet.as_ref().zip(bridge.as_ref());
+
     let qfi = decision.default_qfi();
 
     let session_qos = SessionQos {
@@ -7033,6 +7134,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     ambr_ul_bps: decision.sess_ambr_ul_bps,
                     ambr_dl_bps: decision.sess_ambr_dl_bps,
                     uplink: true,
+                    ethernet: ethernet.as_ref(),
                 },
                 &sm_context_ref,
             );
@@ -7072,6 +7174,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         &sdf_rules,
         &qos_flows,
         router.as_ref(),
+        switch,
     )
     .await
     {
@@ -7108,6 +7211,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 &[],
                 &[],
                 router.as_ref(),
+                switch,
             ))
             .await
         }
@@ -7193,6 +7297,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 snssai_sd.as_deref(),
             )
             .await;
+            // #3509: the UPF does not forward frames of this DNN. That can change.
+            if ethernet.is_some() && upf_has_no_network(&e) {
+                short(session_types::Shortage::Switch);
+                return sm_context_shortage_error(pdu_session_id, pti, reject_to);
+            }
             return sm_context_create_error(
                 504,
                 "UPF_NOT_RESPONDING",
@@ -7225,15 +7334,15 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // #1518: the context's notifyUri names this session and carries a token
     // minted for it, which the report route checks.
     let easdf_report_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
-    let easdf_context = easdf::create_dns_context(
-        &supi,
-        pdu_session_id,
-        &dnn,
-        (sst, snssai_sd.as_deref()),
-        ue,
-        &easdf_report_uri(&sm_context_ref, &easdf_report_token),
-    )
-    .await;
+    let easdf_report = easdf_report_uri(&sm_context_ref, &easdf_report_token);
+    let easdf_context = match ethernet {
+        // #3509: the UE gets no DNS server, and has no address to know it by.
+        Some(_) => None,
+        None => {
+            let slice = (sst, snssai_sd.as_deref());
+            easdf::create_dns_context(&supi, pdu_session_id, &dnn, slice, ue, &easdf_report).await
+        }
+    };
     let easdf_dns_servers = easdf_context.as_ref().map(|c| SessionAddress {
         v4: c.dns_server,
         v6: c.dns_server_v6,
@@ -7262,7 +7371,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // (TS 23.501 §5.7.2.7 NOTE 3).
     let stays_in_5gs = up_security::integrity_required(up_security) || session_qos.default_rates.is_some()
         // #2668: the S5/S8 side of this SMF has IPv4 alone.
-        || ue.v6.is_some();
+        || ue.v6.is_some()
+        || ethernet.is_some();
     let mapped_eps_bearer_id = match stays_in_5gs {
         true => None,
         false => {
@@ -7416,6 +7526,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     ue_ip: ue_ip_octets,
                     ue_ipv6,
                     router: router_ends,
+                    ethernet,
                     dnn: dnn.clone(),
                     qfi,
                     five_qi: decision.def_five_qi,
@@ -7562,6 +7673,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     );
     flows.extend(qos_flows.iter().map(qos_flow::QosFlow::setup));
     let n2_sm_info = match build_setup_request_transfer(
+        selected_type,
         upf_teid,
         upf_addr,
         flows,
@@ -8554,6 +8666,7 @@ fn activation_response(sm_context_ref: &str) -> SbiResponse {
         );
     };
     let n2 = match build_setup_request_transfer(
+        binding.pdu_session_type,
         upf_teid,
         upf_addr,
         session_setup_flows(sm_context_ref, &binding),
@@ -8679,6 +8792,7 @@ fn handover_preparing_response(sm_context_ref: &str, required: Option<&[u8]>) ->
     let flows = session_setup_flows(sm_context_ref, &binding);
     let indirect = !direct && eps_to_5gs::n2_indirect_forwarding_connectivity();
     let n2 = match n2_transfer::setup_request_transfer(&n2_transfer::SetupRequest {
+        pdu_session_type: binding.pdu_session_type,
         ambr: session_ambr_for(&flows, binding.ambr_dl_bps, binding.ambr_ul_bps),
         ul_tunnel: (upf_teid, upf_addr),
         data_forwarding_not_possible: !direct && !indirect,
@@ -8875,7 +8989,8 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
     if let Some(known) = lookup_upf_ul_endpoint(sm_context_ref) {
         return Some(known);
     }
-    let binding = lookup_policy_binding(sm_context_ref)?;
+    // No such snapshot has an Ethernet session (#3509).
+    let binding = lookup_policy_binding(sm_context_ref).filter(|b| b.ethernet.is_none())?;
     let upf_seid = lookup_upf_seid(sm_context_ref)?;
     let smf_seid = smf_n4_seid_for(sm_context_ref);
     // #2395: the QER and QFI of the default flow as the UPF has them, else QER 1, the
@@ -12181,6 +12296,7 @@ fn paging_n1n2_body(
         .or(flows.first())
         .map(|f| (f.five_qi, f.arp));
     let transfer = match build_setup_request_transfer(
+        binding.pdu_session_type,
         upf_teid,
         upf_addr,
         flows,
@@ -15567,6 +15683,7 @@ async fn apply_pcc_sdf(
         ambr_ul_bps: dec.sess_ambr_ul_bps,
         ambr_dl_bps: dec.sess_ambr_dl_bps,
         uplink: uplink.is_some(),
+        ethernet: binding.ethernet.as_ref(),
     };
     let first = pcc_sdf::plan(&dec.pcc_decisions, &default_flow, sm_context_ref);
     // R2 m6 (TS 29.512 §4.2.4.15): a rule held before whose decision this SMF does
@@ -15657,6 +15774,11 @@ async fn apply_pcc_sdf(
         &dec.pcc_decisions,
         &update.rules,
     );
+    if let Some(ethernet) = &binding.ethernet {
+        for pdr in &mut params.create_pdrs {
+            ethernet.complete(pdr, &binding.dnn);
+        }
+    }
     // #2508: each line names the UPF's SEID as upfd does, so a check ties this
     // modification's upfd `Installed N QERs for SEID=…` to it, and not the
     // establishment's.
@@ -16082,6 +16204,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         let before = enforced.pcc_decisions.revalidation_time.as_deref();
         revalidation::decided(sm_context_ref, before);
         charging::decided(sm_context_ref, &enforced.pcc_decisions);
+        ethernet::decided(sm_context_ref);
     }
     if let Some(association) = binding.sm_policy() {
         spawn_pcc_rule_report(
@@ -16292,6 +16415,7 @@ mod tests {
     mod emergency_without_supi;
     mod eps_transfer;
     mod establishment_outcome;
+    mod ethernet_sessions;
     mod event_options;
     mod event_targets;
     mod gbr_default_flow;
@@ -20058,6 +20182,7 @@ mod tests {
     #[test]
     fn setup_request_transfer_matches_gnb_wire_bytes() {
         let bytes = build_setup_request_transfer(
+            policy::pdu_session_type::IPV4,
             0x0001_0001,
             [10, 45, 0, 1],
             default_flow(1, 9, 8, None),
@@ -20076,6 +20201,7 @@ mod tests {
     #[test]
     fn setup_request_transfer_self_roundtrips() {
         let bytes = build_setup_request_transfer(
+            policy::pdu_session_type::IPV4,
             0x0001_0001,
             [10, 45, 0, 1],
             default_flow(1, 9, 8, None),
@@ -20341,6 +20467,7 @@ mod tests {
             None,
         );
         let n2 = build_setup_request_transfer(
+            policy::pdu_session_type::IPV4,
             0x0001_0001,
             [10, 45, 0, 1],
             default_flow(1, 9, 8, None),
@@ -21989,6 +22116,7 @@ mod tests {
                         ue_ip: [10, 45, 0, 2],
                         ue_ipv6: None,
                         router: None,
+                        ethernet: None,
                         dnn: "internet".to_string(),
                         qfi: 1,
                         five_qi: 9,
@@ -34096,6 +34224,7 @@ mod tests {
         seed_user_plane(&reference, ul);
         let expected_request = |direct: bool| {
             n2_transfer::setup_request_transfer(&n2_transfer::SetupRequest {
+                pdu_session_type: crate::policy::pdu_session_type::IPV4,
                 ambr: None,
                 ul_tunnel: ul,
                 data_forwarding_not_possible: false,
@@ -40786,6 +40915,7 @@ mod tests {
                     rules,
                     &[],
                     None,
+                    None,
                 )
             };
 
@@ -45478,6 +45608,7 @@ mod path_switch_ack_tests {
         // Establishment: the default flow, with the AMBR.
         let t = n2_transfer::test_view::setup_request(
             &build_setup_request_transfer(
+                policy::pdu_session_type::IPV4,
                 0x0001_0001,
                 [10, 45, 0, 1],
                 default_flow(1, 9, 8, None),
@@ -45786,6 +45917,7 @@ mod path_switch_ack_tests {
         assert_eq!(
             n2.data.as_ref(),
             build_setup_request_transfer(
+                policy::pdu_session_type::IPV4,
                 0x0005_0007,
                 [10, 45, 0, 9],
                 default_flow(5, 7, 3, None),

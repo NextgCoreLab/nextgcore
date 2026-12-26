@@ -107,15 +107,34 @@ async fn upf_from_seid(net: u8, first_seid: Option<u64>) -> Upf {
     upf_on(sock, ip, first_seid).await
 }
 
+/// [`upf`] with `tap` for the frames of the network instance `network` (#3509).
+pub(super) async fn upf_with_tap(net: u8, network: &str, tap: std::os::fd::OwnedFd) -> Upf {
+    let (sock, ip) = bind_2152(net).await;
+    let switch = nextgcore_upfd::ethernet::Switch::new(network, Default::default(), tap);
+    upf_with(sock, ip, None, vec![switch]).await
+}
+
 /// [`upf`] with the GTP-U socket `sock` on `ip`.
 pub(crate) async fn upf_on(
     sock: tokio::net::UdpSocket,
     ip: std::net::Ipv4Addr,
     first_seid: Option<u64>,
 ) -> Upf {
+    upf_with(sock, ip, first_seid, Vec::new()).await
+}
+
+async fn upf_with(
+    sock: tokio::net::UdpSocket,
+    ip: std::net::Ipv4Addr,
+    first_seid: Option<u64>,
+    switches: Vec<nextgcore_upfd::ethernet::Switch>,
+) -> Upf {
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut dp = DataPlane::new(shutdown.clone());
     dp.gtpu_socket = Some(Arc::new(sock));
+    if !switches.is_empty() {
+        dp.set_switches(switches);
+    }
     *dp.local_gtpu_addr.write().unwrap() = ip;
     let (tx, rx) = tokio::sync::mpsc::channel(100);
     let server = PfcpServer::new((ip, 0).into(), shutdown.clone(), tx)

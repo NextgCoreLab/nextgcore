@@ -468,6 +468,17 @@ pub struct AssociationState {
     /// (#966 follow-up). A session request remembers the one it was sent on, so a late
     /// cause 72 answering it cannot tear down the association set up since.
     pub generation: u64,
+    /// #3509: it forwards Ethernet frames (MACD of the Packet Inspection functionality,
+    /// TS 29.244 §8.2.250).
+    pub ethernet: bool,
+}
+
+/// Whether the Association Setup Response `body` says that the UPF forwards frames.
+fn forwards_ethernet(body: &[u8]) -> bool {
+    const PACKET_INSPECTION_FUNCTIONALITY: u16 = 360;
+    const MACD: u8 = 2;
+    let functions = find_ie(body, PACKET_INSPECTION_FUNCTIONALITY);
+    functions.is_some_and(|f| f.first().is_some_and(|f| f & MACD != 0))
 }
 
 // ============================================================================
@@ -1110,6 +1121,24 @@ pub async fn select_upf() -> Option<Arc<PfcpClient>> {
     }
 }
 
+/// The UPF for a new session with the type Ethernet (#3509), if it can have one. Where the
+/// UPF is chosen from the pool (`from_pool`, see [`select_upf`]), it is chosen from those that
+/// forward frames.
+pub async fn select_ethernet_upf(from_pool: bool) -> Option<Arc<PfcpClient>> {
+    let pool = global_pool();
+    if !from_pool || pool.len() <= 1 {
+        let upf = select_upf().await?;
+        return upf.association().await.ethernet.then_some(upf);
+    }
+    let mut able = Vec::new();
+    for upf in pool {
+        if upf.association().await.ethernet {
+            able.push(upf);
+        }
+    }
+    select_upf_from(&able).await
+}
+
 /// Whether a NEW session has a UPF to go to: the N4 association [`select_upf`] would
 /// use is up (#1112). The same choice as `select_upf`: the default client unless the
 /// `compute-aware-upf` feature picks from a pool of several, where any associated
@@ -1644,6 +1673,11 @@ impl PfcpClient {
         // The projection is published here too, so a test that forces association state
         // sees the same gauge the wire path would produce.
         self.publish_associated(&assoc);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn forwards_ethernet_for_test(&self, ethernet: bool) {
+        self.assoc.write().await.ethernet = ethernet;
     }
 
     /// A client toward `peer` with an established association, for a test that
@@ -2585,6 +2619,7 @@ impl PfcpClient {
             assoc.generation = assoc.generation.wrapping_add(1);
             assoc.peer_recovery_time_stamp = None;
             assoc.up_function_features = resp.up_function_features;
+            assoc.ethernet = forwards_ethernet(&resp_body);
             self.publish_associated(&assoc);
             // #2225: the I-UPF sessions whose deletion found it unreachable. Resent
             // only when the I-UPF kept its sessions (R45 M1 on #2268): one that did
@@ -3357,6 +3392,7 @@ pub(crate) mod stand_in {
         /// Reject the Nth Session Modification from now (1-based; 0 = none) with
         /// cause 64, accepting the others (#751).
         reject_modification: Arc<std::sync::atomic::AtomicU64>,
+        refuse_establishments: Arc<std::sync::atomic::AtomicU8>,
         /// Bodies of the Session Modification Requests this stand-in received, in
         /// order (#321).
         ///
@@ -3457,6 +3493,12 @@ pub(crate) mod stand_in {
         pub(crate) fn omit_created_pdrs(&self, omit: bool) {
             self.omit_created_pdrs
                 .store(omit, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Refuse every Session Establishment with `cause`; 0 for none (#3509).
+        pub(crate) fn refuse_establishments(&self, cause: u8) {
+            self.refuse_establishments
+                .store(cause, std::sync::atomic::Ordering::SeqCst);
         }
 
         /// Reject the `n`th Session Modification from now with cause 64 (#751).
@@ -3669,6 +3711,8 @@ pub(crate) mod stand_in {
         let ignore_chid = ignore_choose_id.clone();
         let reject_modification = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let reject_nth = reject_modification.clone();
+        let refuse_establishments = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let refusals = refuse_establishments.clone();
         tokio::spawn(async move {
             let rts = 0x5EED_0289_u32;
             let mut buf = vec![0u8; 8192];
@@ -3741,6 +3785,10 @@ pub(crate) mod stand_in {
                     }
                     pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST => {
                         let mut body = establishment_response_body(upf_seid, upf_teid, upf_ip);
+                        let refusals = refusals.load(std::sync::atomic::Ordering::SeqCst);
+                        if refusals != 0 {
+                            body = tlv(19, &[refusals]);
+                        }
                         // #2668: the PDR from the SMF has an F-TEID of its own.
                         for pdr in create_pdrs(&buf[h.body_offset..len]) {
                             let id = find_ie(pdr, 56).unwrap_or_default();
@@ -3895,6 +3943,7 @@ pub(crate) mod stand_in {
             omit_created_pdrs,
             ignore_choose_id,
             reject_modification,
+            refuse_establishments,
             modification_bodies,
             establishment_bodies,
             _n4_guard: n4_guard,
