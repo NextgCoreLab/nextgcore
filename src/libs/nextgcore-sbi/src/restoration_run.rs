@@ -1,0 +1,409 @@
+//! The run in which an NF gives a UDM the data of its UEs again (TS 23.527 §6.7.2 step 6,
+//! #3567): paced, so that "high processing/signalling load due to resynchronization traffic"
+//! is avoided, and without an end while the UDM cannot answer.
+//!
+//! The run knows keys only. What is sent for a key is up to the NF, which looks at the UE
+//! again directly before.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+/// How fast a run is. None of the defaults is measured.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pace {
+    /// Requests that wait for their answer at the same time.
+    pub at_once: usize,
+    /// UEs started each second.
+    pub per_second: f64,
+    /// The same when the UDM named a time by which all has to be done.
+    pub per_second_at_most: f64,
+    /// A run starts at a random time within this, so that not all NFs start together.
+    pub starts_within: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            at_once: 8,
+            per_second: 50.0,
+            per_second_at_most: 500.0,
+            starts_within: Duration::from_secs(10),
+        }
+    }
+}
+
+/// How often a UE is tried. Only an answer about the UE counts.
+const TRIES: u8 = 5;
+
+/// The pause after an overload or without an answer, doubled up to the longest one.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// What came of the request for one UE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Restored, or there is nothing to restore any more.
+    Done,
+    /// Another NF registered the UE later: no error, and not tried again.
+    Outdated,
+    /// The UDM cannot serve anybody now. With the time that it asks to wait.
+    Busy(Option<Duration>),
+    /// The UDM refuses this UE.
+    Refused,
+    /// The UDM failed. That is about this UE only when others are served meanwhile.
+    Failed,
+}
+
+impl Outcome {
+    /// Of the status of an answer that is no success, `None` without an answer.
+    pub fn of_failure(status: Option<u16>, retry_after: Option<Duration>) -> Self {
+        match status {
+            // 502 and 504: the UDM has no UDR.
+            None | Some(429 | 502..=504) => Self::Busy(retry_after),
+            Some(500..) => Self::Failed,
+            Some(_) => Self::Refused,
+        }
+    }
+}
+
+/// The counts of a [`Run`], for the metrics of the NF.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// The UEs that are not restored yet.
+    pub waiting: usize,
+    pub restored: u64,
+    pub outdated: u64,
+    /// Given up after the last try.
+    pub given_up: u64,
+}
+
+/// The tries of a UE so far, and [`State::served`] at the last one.
+#[derive(Clone, Copy, Default)]
+struct Tries {
+    count: u8,
+    served: u64,
+}
+
+struct State<K> {
+    /// Those whose turn comes, in this order.
+    queue: VecDeque<K>,
+    /// Those that were refused, for the next round.
+    refused: Vec<K>,
+    /// All of them. One that is not here is not wanted any more.
+    open: HashMap<K, Tries>,
+    /// How many UEs the UDM has served.
+    served: u64,
+    /// Those that are sent now, and those of them that were added again meanwhile.
+    sent: HashSet<K>,
+    again: HashSet<K>,
+    running: bool,
+    /// When all has to be done.
+    until: Option<Instant>,
+    late_told: bool,
+    /// Nobody is started before; and how long the last pause was.
+    paused_until: Option<Instant>,
+    pause: Duration,
+    counts: Counts,
+}
+
+impl<K> Default for State<K> {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            refused: Vec::new(),
+            open: HashMap::new(),
+            served: 0,
+            sent: HashSet::new(),
+            again: HashSet::new(),
+            running: false,
+            until: None,
+            late_told: false,
+            paused_until: None,
+            pause: Duration::ZERO,
+            counts: Counts::default(),
+        }
+    }
+}
+
+/// One run at a time for an NF: more UEs are added to the one that is under way.
+pub struct Run<K> {
+    pace: Pace,
+    state: Mutex<State<K>>,
+    /// UEs were added.
+    added: tokio::sync::Notify,
+}
+
+impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
+    pub fn new(pace: Pace) -> Arc<Self> {
+        Arc::new(Self {
+            pace,
+            state: Mutex::default(),
+            added: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State<K>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn counts(&self) -> Counts {
+        let state = self.state();
+        Counts {
+            waiting: state.open.len(),
+            ..state.counts
+        }
+    }
+
+    /// `key` needs no restoration any more: its UE registered by itself, or left.
+    pub fn forget(&self, key: &K) {
+        let mut state = self.state();
+        state.open.remove(key);
+        state.again.remove(key);
+    }
+
+    /// Restore `keys` with `send`, all of them before `within` has passed if there is one. A
+    /// key that waits already is there once. A single UE does not wait for a random start.
+    ///
+    /// A run that is under way goes on with the `send` that it was started with.
+    pub fn add<F, S>(
+        self: &Arc<Self>,
+        keys: impl IntoIterator<Item = K>,
+        within: Option<Duration>,
+        send: S,
+    ) where
+        S: Fn(K) -> F + Send + Sync + 'static,
+        F: Future<Output = Outcome> + Send + 'static,
+    {
+        let mut state = self.state();
+        for key in keys {
+            let known = state.open.insert(key.clone(), Tries::default()).is_some();
+            if state.sent.contains(&key) {
+                state.again.insert(key);
+            } else if !known {
+                state.queue.push_back(key);
+            } else if let Some(at) = state.refused.iter().position(|other| *other == key) {
+                state.refused.swap_remove(at);
+                state.queue.push_back(key);
+            }
+        }
+        if let Some(until) = within.map(|within| Instant::now() + within) {
+            state.until = Some(state.until.map_or(until, |other| other.min(until)));
+            state.late_told = false;
+        }
+        if state.running {
+            self.added.notify_one();
+            return;
+        }
+        if state.open.is_empty() {
+            return;
+        }
+        state.running = true;
+        let random = match state.open.len() {
+            1 => 0.0,
+            _ => rand::random::<f64>(),
+        };
+        let within = within.map_or(self.pace.starts_within, |within| {
+            self.pace.starts_within.min(within / 10)
+        });
+        let run = self.clone();
+        let start = Instant::now() + within.mul_f64(random);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(start).await;
+            run.work_off(Arc::new(send)).await;
+        });
+    }
+
+    async fn work_off<F, S>(self: Arc<Self>, send: Arc<S>)
+    where
+        S: Fn(K) -> F + Send + Sync + 'static,
+        F: Future<Output = Outcome> + Send + 'static,
+    {
+        let mut requests = tokio::task::JoinSet::new();
+        let mut round = 0_u32;
+        let mut next_start = Instant::now();
+        loop {
+            let (at_once, every, paused_until) = self.speed();
+            // After a pause one request shows whether the UDM is back.
+            let at_once = if paused_until.is_some() { 1 } else { at_once };
+            if requests.len() >= at_once {
+                requests.join_next().await;
+                continue;
+            }
+            let start = paused_until.map_or(next_start, |until| until.max(next_start));
+            if start > Instant::now() {
+                tokio::select! {
+                    () = tokio::time::sleep_until(start) => {}
+                    Some(_) = requests.join_next() => {}
+                }
+                continue;
+            }
+            if let Some(key) = self.next() {
+                next_start = Instant::now() + every;
+                let (run, send) = (self.clone(), send.clone());
+                requests.spawn(async move {
+                    let outcome = send(key.clone()).await;
+                    run.note(key, outcome);
+                });
+                continue;
+            }
+            if requests.join_next().await.is_some() {
+                continue;
+            }
+            if self.is_over() {
+                return;
+            }
+            // Those that were refused have another try after a while.
+            let wait = FIRST_PAUSE * 2_u32.pow(round.min(5));
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {
+                    round += 1;
+                    self.try_the_refused_again();
+                }
+                () = self.added.notified() => {}
+            }
+        }
+    }
+
+    /// How many at once, the time between two, and until when nobody is started.
+    fn speed(&self) -> (usize, Duration, Option<Instant>) {
+        let mut state = self.state();
+        let mut per_second = self.pace.per_second.max(0.1);
+        if let Some(until) = state.until {
+            // A tenth of the time is left for the answers.
+            let left = until
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
+                * 0.9;
+            let needed = state.open.len() as f64 / left.max(0.001);
+            let most = self.pace.per_second_at_most.max(per_second);
+            if needed > most && !state.late_told {
+                state.late_told = true;
+                log::warn!(
+                    "{} UEs cannot be restored at the UDM within the time that it named, at {most} \
+                     a second",
+                    state.open.len()
+                );
+            }
+            per_second = needed.clamp(per_second, most);
+        }
+        let faster = per_second / self.pace.per_second.max(0.1);
+        let at_once = (self.pace.at_once.max(1) as f64 * faster).ceil() as usize;
+        let every = Duration::from_secs_f64(1.0 / per_second);
+        (at_once, every, state.paused_until)
+    }
+
+    fn next(&self) -> Option<K> {
+        let mut state = self.state();
+        while let Some(key) = state.queue.pop_front() {
+            if state.open.contains_key(&key) && !state.sent.contains(&key) {
+                state.sent.insert(key.clone());
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn note(&self, key: K, outcome: Outcome) {
+        let mut state = self.state();
+        state.sent.remove(&key);
+        let again = state.again.remove(&key);
+        if let Outcome::Busy(wait) = outcome {
+            let longer = (state.pause * 2).clamp(FIRST_PAUSE, LONGEST_PAUSE);
+            if state.paused_until.is_none() {
+                log::warn!(
+                    "The UDM cannot take the restored data of the UEs now: {} wait",
+                    state.open.len()
+                );
+            }
+            // Several requests that were under way together make one pause.
+            if state
+                .paused_until
+                .is_none_or(|until| until <= Instant::now())
+            {
+                state.pause = longer;
+                let wait = wait.map_or(longer, |wait| wait.clamp(FIRST_PAUSE, 60 * LONGEST_PAUSE));
+                state.paused_until = Some(Instant::now() + wait);
+            }
+            if state.open.contains_key(&key) {
+                state.queue.push_front(key);
+            }
+            return;
+        }
+        // An answer to a request from before the pause does not end it.
+        if state
+            .paused_until
+            .is_some_and(|until| until <= Instant::now())
+        {
+            state.paused_until = None;
+            state.pause = Duration::ZERO;
+            log::info!("The UDM answers again: {} UEs are left", state.open.len());
+        }
+        let served = state.served;
+        let Some(tries) = state.open.get_mut(&key) else {
+            return;
+        };
+        // Another loss, after this request was made.
+        if again {
+            state.queue.push_back(key);
+            return;
+        }
+        if outcome == Outcome::Refused || (outcome == Outcome::Failed && served > tries.served) {
+            tries.count += 1;
+        }
+        tries.served = served;
+        let last = tries.count >= TRIES;
+        match outcome {
+            Outcome::Refused | Outcome::Failed if !last => {
+                state.refused.push(key);
+                return;
+            }
+            Outcome::Refused | Outcome::Failed => {
+                state.counts.given_up += 1;
+                log::warn!("A UE is not restored at the UDM after {TRIES} tries");
+            }
+            Outcome::Outdated => {
+                state.served += 1;
+                state.counts.outdated += 1;
+            }
+            Outcome::Done | Outcome::Busy(_) => {
+                state.served += 1;
+                state.counts.restored += 1;
+            }
+        }
+        state.open.remove(&key);
+    }
+
+    fn try_the_refused_again(&self) {
+        let mut state = self.state();
+        let refused = std::mem::take(&mut state.refused);
+        state.queue.extend(refused);
+    }
+
+    /// Whether nobody is left, which ends the run.
+    fn is_over(&self) -> bool {
+        let mut state = self.state();
+        if !state.queue.is_empty() || !state.refused.is_empty() {
+            return false;
+        }
+        state.running = false;
+        state.until = None;
+        let counts = state.counts;
+        log::info!(
+            "The data of the UEs is restored at the UDM. Since the start of this NF: {} restored, \
+             {} registered elsewhere later, {} given up",
+            counts.restored,
+            counts.outdated,
+            counts.given_up
+        );
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "restoration_run_tests.rs"]
+mod tests;
