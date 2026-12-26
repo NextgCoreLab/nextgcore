@@ -213,3 +213,27 @@ eps-move before status=200 apn=none ebi=none ue=none pgw_c=none ambr=none
 eps-move before bearer=none qci=none sgw=none pgw_u=none
 eps-move before kept_back=200 cause=none
 eps-move before ebi=none status=200 octets=15
+ipv6 now tunnel=1 sessions=0
+ipv6 now asked=ipv6 answer=201/EST-ACCEPT type=ipv6 cause=none pcf=ipv6/64 upf=ipv6 prefix=same
+ipv6 now by_itself=yes advertised=1 hops=255 of=its_prefix
+ipv6 now solicited=yes advertised=1 hops=255 of=its_prefix
+ipv6 now asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4v6 cause=none pcf=ipv4+ipv6/64 upf=ipv4+ipv6 prefix=same again=no
+ipv6 now dnn=ims asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
+ipv6 now dnn=ims asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
+ipv6 now older_upf=0
+ipv6 now asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
+ipv6 now asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
+ipv6 now newer_upf=1
+ipv6 now asked=ipv6 answer=201/EST-ACCEPT type=ipv6 cause=none
+ipv6 before tunnel=none sessions=0
+ipv6 before asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none pcf=none upf=none prefix=none
+ipv6 before by_itself=yes advertised=0 hops=none of=none
+ipv6 before solicited=no advertised=0 hops=none of=none
+ipv6 before asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50 pcf=ipv4 upf=ipv4 prefix=none again=no
+ipv6 before dnn=ims asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
+ipv6 before dnn=ims asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
+ipv6 before older_upf=none
+ipv6 before asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
+ipv6 before asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
+ipv6 before newer_upf=none
+ipv6 before asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none

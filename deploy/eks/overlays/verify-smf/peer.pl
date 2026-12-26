@@ -170,7 +170,7 @@ sub message { my ($stream, $body, @headers) = @_;
     return frame(1, 4, $stream, block(@headers)) . join '', map { frame(0, 0, $stream, $_) } ($body =~ /(.{1,16000})/gs);
 }
 
-my (%listener, %connection, %upf_of); # by file number
+my (%listener, %connection, %upf_of, %n3_of); # by file number
 my %role; # NAME => { port, answer => sub (REQUEST) -> [STATUS, BODY, HEADERS...] or undef, no answer }
 my @seen; # the requests of the SMF: { role, at, method, path, json, part }
 sub seen { my ($role, $path, $since) = @_;
@@ -326,7 +326,8 @@ sub pfcp {
     return pack('CCn', defined $seid ? 0x21 : 0x20, $type, length $rest) . $rest;
 }
 # A UPF: `deaf` drops every request, `drop` those of its types, and `mute` handles those of its
-# types without an answer. {session}{UP SEID} = { cp, ue, qer => {ID => {gate, mbr}}, far => {ID => {action, peer}} }.
+# types without an answer. {session}{UP SEID} = { cp, ue, prefix, qer => {ID => {gate, mbr}}, far => {ID => {action, peer, to}},
+# far_of => {PDR ID => FAR ID} }.
 my %upf;
 my ($next_seid, $next_teid, $next_seq) = (0x5000, 0x100, 1);
 sub upf { my ($name, $address) = @_;
@@ -334,6 +335,27 @@ sub upf { my ($name, $address) = @_;
     $upf{$name} = { socket => $s, port => $s->sockport, node => inet_aton($address), mute => {}, session => {},
         started => pack('N', now + 2208988800), log => [] };
     $upf_of{ fileno $s } = $upf{$name};
+}
+# Its GTP-U (TS 29.281) at an address of its own, for the SMF has port 2152 at 127.0.0.1. It takes
+# what comes for a TEID it gave, and sends on what its FAR has for the SMF, unless it `loses` that.
+sub n3 { my ($u, $address) = @_;
+    my $s = IO::Socket::INET->new(LocalAddr => $address, LocalPort => 2152, Proto => 'udp') || stop("no GTP-U: $!");
+    @$u{qw(n3 gtpu)} = (inet_aton($address), $s);
+    $n3_of{ fileno $s } = $u;
+}
+sub g_pdu { my ($u, $peer, $packet) = @_; # PEER as in a FAR
+    my ($teid, $address) = split /:/, $peer;
+    $u->{gtpu}->send(pack('CCnN', 0x30, 255, length $packet, $teid) . $packet, 0, scalar sockaddr_in(2152, inet_aton($address)));
+}
+sub on_n3 {
+    my ($u) = @_;
+    return unless defined recv $u->{gtpu}, my $p, 65535, 0;
+    return unless length $p > 8 && (unpack 'xC', $p) == 255 && ord($p) == 0x30;
+    my ($s, $pdr) = @{ $u->{in}{ unpack 'x4N', $p } || return };
+    my $far = $s->{far}{ $s->{far_of}{$pdr} } or return;
+    return if !$far->{peer} || !(($far->{action} // 0) & 2);
+    return push @{ $u->{to_gnb} }, { at => now, peer => $far->{peer}, packet => substr $p, 8 } if $far->{to} != 3;
+    g_pdu($u, $far->{peer}, substr $p, 8) unless $u->{loses};
 }
 sub rules { # the state of a session after a request's IEs
     my ($s, $ie) = @_;
@@ -349,12 +371,18 @@ sub rules { # the state of a session after a request's IEs
         my $to = $s->{far}{ unpack 'N', $f->{108}[0] } //= {};
         $to->{action} = unpack 'C', $f->{44}[0] if $f->{44};
         for (map { ies($_) } @{ $f->{4} || [] }, @{ $f->{11} || [] }) {
+            $to->{to} = unpack 'C', $_->{42}[0] if $_->{42};
             $to->{peer} = join ':', unpack('x2N', $_->{84}[0]), inet_ntoa(substr $_->{84}[0], 6, 4) if $_->{84} && length $_->{84}[0] >= 10;
         }
     }
     for my $p (map { ies($_) } @{ $ie->{1} || [] }) {
         my $pdi = ies($p->{2}[0]);
-        $s->{ue} = inet_ntoa(substr $pdi->{93}[0], 1, 4) if $pdi->{93} && length $pdi->{93}[0] >= 5;
+        if (my $ue = $pdi->{93} && $pdi->{93}[0]) {
+            my $v4 = ord($ue) & 2;
+            $s->{ue} = inet_ntoa(substr $ue, 1, 4) if $v4;
+            $s->{prefix} = unpack 'H16', substr $ue, $v4 ? 5 : 1 if ord($ue) & 1;
+        }
+        $s->{far_of}{ unpack 'n', $p->{56}[0] } = unpack 'N', $p->{108}[0] if $p->{108};
         $s->{f_teid}{ unpack 'n', $p->{56}[0] } = unpack 'H*', $pdi->{21}[0] if $pdi->{21};
         $s->{pdr}{ unpack 'n', $p->{56}[0] } = $p->{109} ? [map { unpack 'N', $_ } @{ $p->{109} }] : [];
     }
@@ -398,28 +426,29 @@ sub on_pfcp {
         $u->{by_cp}{$to} = $up;
         $u->{session}{$up} = $s = { cp => $to, up => $up };
         rules($s, $ie);
-        $body = $node . ie(19, "\1") . ie(57, pack('CQ>', 2, $up), $u->{node}) . created($u, $ie);
+        $body = $node . ie(19, "\1") . ie(57, pack('CQ>', 2, $up), $u->{node}) . created($u, $ie, $s);
     }
     elsif ($type == 52 || $type == 54) {
         ($to, $cause) = $s ? ($s->{cp}, 1) : (0, 65);
         $cause = $u->{refuse} if $s && $u->{refuse};
         if ($cause == 1 && $type == 52) { rules($s, $ie) }
         elsif ($cause == 1) { delete $u->{session}{$seid} }
-        $body = ie(19, pack 'C', $cause) . ($cause == 1 ? created($u, $ie) . ($type == 54 ? $u->{last_usage} // '' : '') : '');
+        $body = ie(19, pack 'C', $cause) . ($cause == 1 ? created($u, $ie, $s) . ($type == 54 ? $u->{last_usage} // '' : '') : '');
     }
     else { return }
     my $answer = $u->{answered}{$p} = pfcp($type + 1, $to, $seq, $body);
     $u->{socket}->send($answer, 0, $from) unless $u->{mute}{$type};
 }
 sub created { # a Created PDR for each F-TEID the SMF asks for, the same for one CHOOSE ID
-    my ($u, $ie) = @_;
+    my ($u, $ie, $s) = @_;
     my ($out, %chosen) = '';
     for my $p (map { ies($_) } @{ $ie->{1} || [] }) {
         my $fteid = ies($p->{2}[0])->{21} or next;
         my ($flags, $teid) = unpack 'CN', $fteid->[0];
         next unless $flags & 4 || !$teid; # with CH there is no TEID
         my $new = $flags & 8 ? $chosen{ substr $fteid->[0], 1, 1 } //= ++$next_teid : ++$next_teid;
-        $out .= ie(8, ie(56, $p->{56}[0]), ie(21, pack('CN', 1, $new), $u->{node}));
+        $out .= ie(8, ie(56, $p->{56}[0]), ie(21, pack('CN', 1, $new), $u->{n3} // $u->{node}));
+        $u->{in}{$new} = [$s, unpack 'n', $p->{56}[0]];
     }
     return $out;
 }
@@ -439,9 +468,10 @@ sub run { # SECS UNTIL: wait SECS, or until UNTIL is true
         my $left = $end - now;
         return 0 if $left <= 0;
         my $bits = '';
-        vec($bits, $_, 1) = 1 for keys %listener, keys %connection, keys %upf_of;
+        vec($bits, $_, 1) = 1 for keys %listener, keys %connection, keys %upf_of, keys %n3_of;
         next unless select($bits, undef, undef, $left < 0.1 ? $left : 0.1) > 0;
         for my $fd (keys %upf_of) { on_pfcp($upf_of{$fd}) if vec $bits, $fd, 1 }
+        for my $fd (keys %n3_of) { on_n3($n3_of{$fd}) if vec $bits, $fd, 1 }
         for my $fd (keys %connection) { on_tcp($connection{$fd}) if $connection{$fd} && vec $bits, $fd, 1 }
         for my $fd (keys %listener) {
             next unless vec $bits, $fd, 1;
@@ -1521,6 +1551,95 @@ sub case_eps_move {
     $ebi = undef;
     ($r, $container) = $retrieve->(session(2, 5), {});
     show(ebi => 'none', status => $r->{status}, octets => length($container // ''));
+}
+
+# ICMPv6 (RFC 4443) in its IPv6 packet, with the hop limit of Neighbor Discovery.
+sub icmp6 { my ($from, $to, $body) = @_; # the addresses in hex
+    my $sum = 0;
+    $sum += $_ for unpack 'n*', pack('H32H32NN', $from, $to, length $body, 58) . $body;
+    $sum = ($sum & 0xFFFF) + ($sum >> 16) while $sum > 0xFFFF;
+    substr $body, 2, 2, pack 'n', ~$sum & 0xFFFF;
+    return pack('NnCCH32H32', 6 << 28, length $body, 58, 255, $from, $to) . $body;
+}
+# The UPF here sends what is for the SMF on its tunnel, as upfd does. At the end it is one that
+# loses that, as an upfd of before #2668, and then a newer one again.
+sub case_ipv6 {
+    my $u = $upf{psa};
+    n3($u, '127.0.0.2');
+    my %type = (ipv4 => 1, ipv6 => 2, ipv4v6 => 3);
+    my %name = reverse %type;
+    my $works = sub { metric("smf_upf_cp_tunnel_works{upf=\"127.0.0.1:$u->{port}\"}") };
+    my $settled = sub { my ($to, $secs) = @_; run($secs, sub { $works->() eq $to && !at_upf() }); $works->() };
+    my $asks = sub { my ($ue, $type, %more) = @_; # the answer, the type in it, and its cause
+        my $c = answer(create($ue, 5, n1 => n1(5, 1, 0xC1, 0xFF, 0xFF, 0x90 | $type{$type}), %more));
+        my ($kind, $cause) = ('none', 'none');
+        if ($c->{status} eq '201') {
+            my ($selected, undef, undef, $rest) = unpack 'x4C n/a C/a a*', $c->{part}{n1SmMsg};
+            ($kind) = $name{ $selected & 7 };
+            $cause = ord substr $rest, 1 if ord $rest == 0x59;
+        }
+        my ($n4) = sort { $b->{up} <=> $a->{up} } values %{ $u->{session} };
+        return ({ ue => $ue, ref => reference($c), n4 => $n4 }, asked => $type, answer => outcome($c), type => $kind, cause => $cause);
+    };
+    my $forms = sub { my ($s) = @_; # which addresses the PCF and the UPF have
+        my ($policy) = map { $_->{json} } grep { $_->{json}{supi} eq imsi($s->{ue}) } seen('pcf', qr{/sm-policies$});
+        my $n4 = $s->{n4} || {};
+        my ($prefix, $length) = split m{/}, $policy->{ipv6AddressPrefix} // '';
+        # The address before `::` in hex. The pool here is a /48, so it has four groups at most.
+        my $hex = join '', map { sprintf '%04x', hex } split /:/, ($prefix // '') =~ s/::$//r;
+        $hex .= '0' x (16 - length $hex) if length $hex;
+        return (pcf => join('+', $policy->{ipv4Address} ? 'ipv4' : (), $length ? "ipv6/$length" : ()) || 'none',
+            upf => join('+', $n4->{ue} ? 'ipv4' : (), $n4->{prefix} ? 'ipv6' : ()) || 'none',
+            prefix => !$n4->{prefix} ? 'none' : $n4->{prefix} eq $hex && $hex =~ /^20010db80045/ ? 'same' : 'other');
+    };
+    my $router = sub { my ($s, $since) = @_; # the Router Advertisements to the UE, on the gNB's tunnel
+        my $gnb = 0x20000 + $s->{ue} . ':127.0.0.1';
+        my @ra = grep { $_->{at} >= $since && $_->{peer} eq $gnb && ord(substr $_->{packet}, 40) == 134 } @{ $u->{to_gnb} || [] };
+        my $p = @ra ? $ra[0]{packet} : '';
+        return (advertised => scalar @ra, hops => $p ? ord substr $p, 7 : 'none',
+            of => !$p ? 'none' : $p =~ /\x03\x04\x40\x40.{12}(.{8})\0{8}/s && unpack('H16', $1) eq ($s->{n4}{prefix} // '') ? 'its_prefix' : 'another');
+    };
+    my $replaced = sub { restart_upf($u); $asks->(8, 'ipv4') }; # the SMF hears of it by its next request
+    my $activate = sub { my ($s) = @_;
+        ran_sends($s->{ref}, 'PDU_RES_SETUP_RSP', setup_response(0x20000 + $s->{ue})) if $s->{ref};
+        run(1);
+    };
+    start("  session:\n    - subnet: 10.45.0.0/16\n    - subnet: 2001:db8:45::/48\n  gtpu:\n    server:\n      - address: 127.0.0.1\n"
+        . "  pdu_session_types:\n    - dnn: internet\n      allowed: [IPV4V6]\n");
+    show(tunnel => $settled->(1, 20), sessions => at_upf());
+    my ($s, @answer) = $asks->(1, 'ipv6');
+    show(@answer, $forms->($s));
+    my $since = now;
+    $activate->($s);
+    show(by_itself => 'yes', $router->($s, $since));
+    $since = now;
+    my ($smf) = map { $_->{peer} } grep { ($_->{to} // 0) == 3 && $_->{peer} } values %{ $s->{n4}{far} || {} };
+    if ($smf) {
+        g_pdu($u, $smf, icmp6('fe80' . '0' x 27 . '2', 'ff02' . '0' x 27 . '2', "\x85" . "\0" x 7));
+        g_pdu($u, $smf, "\x60" . "\0" x 30);
+        run(1);
+    }
+    show(solicited => $smf ? 'yes' : 'no', $router->($s, $since));
+    my $first = $s->{n4}{prefix};
+    release($s) if $s->{ref};
+    ($s, @answer) = $asks->(2, 'ipv4v6');
+    show(@answer, $forms->($s), again => $first && ($s->{n4}{prefix} // '') eq $first ? 'yes' : 'no');
+    (undef, @answer) = $asks->(3, 'ipv4v6', dnn => 'ims');
+    show(dnn => 'ims', @answer);
+    (undef, @answer) = $asks->(4, 'ipv6', dnn => 'ims');
+    show(dnn => 'ims', @answer);
+    $u->{loses} = 1;
+    $replaced->();
+    show(older_upf => $settled->(0, 60));
+    (undef, @answer) = $asks->(5, 'ipv6');
+    show(@answer);
+    (undef, @answer) = $asks->(6, 'ipv4v6');
+    show(@answer);
+    $u->{loses} = 0;
+    $replaced->();
+    show(newer_upf => $settled->(1, 60));
+    (undef, @answer) = $asks->(7, 'ipv6');
+    show(@answer);
 }
 
 # The stand-ins against each other, without an SMF, for test-scenario.sh.
