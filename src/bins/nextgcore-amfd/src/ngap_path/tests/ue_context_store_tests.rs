@@ -493,6 +493,9 @@ async fn pre_2309_record(
     let backend = Arc::new(MemoryBackend::default());
     let mut before = storing_server(&backend).await;
     seed_registered_ue(&mut before, old_id, tmsi, supi, sm_ref, smf_port, false);
+    before.ue_auth_state.with_mut(old_id, |s| {
+        s.amf_ue.ue_radio_capability_for_paging = super::ue_connection_tests::FOR_PAGING.to_vec()
+    });
     store_now(&mut before).await;
     let rec = backend.get(supi).expect("the registered UE is stored");
     crash(&mut before, old_id);
@@ -555,6 +558,9 @@ async fn service_request_after_restore(
         .find_map(|(_, pdu)| super::handler_tests::decode_ics(pdu))
         .unwrap_or_else(|| panic!("an INITIAL CONTEXT SETUP REQUEST: {sent:02x?}"));
     assert_eq!(ics.amf_ue_ngap_id, sr_id);
+    // #2687: it is kept over the restart.
+    let kept = Some(&super::ue_connection_tests::FOR_PAGING[..]);
+    assert_eq!(ics.for_paging.as_deref(), kept);
     let nas = ics.nas_pdu.expect("the Accept rides the ICS");
     assert_eq!(
         nas.get(1),
@@ -1817,6 +1823,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         racs_supported: false,
         ue_radio_capability_id: None,
         ue_radio_capability_id_known_to_ue: false,
+        ue_radio_capability_for_paging: Vec::new(),
         assigned_ebis: Vec::new(),
         uecm_dereg_token: Some("tok".to_string()),
         uecm_guami: None,

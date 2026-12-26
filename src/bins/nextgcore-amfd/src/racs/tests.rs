@@ -149,6 +149,7 @@ fn info_indication_carries_ids_and_capability() {
             amf_ue_ngap_id: 7,
             ran_ue_ngap_id: 3,
             capability: vec![0xCA, 0xFE],
+            for_paging: None,
         })
     );
     // The capability is mandatory (§9.2.13.1).
@@ -712,4 +713,24 @@ fn a_type_leaves_the_list_when_the_ucmf_assigns_to_it_again_3344() {
     assert!(uses_manufacturer_ids("35693803"));
     created(serde_json::json!({ "typeAllocationCode": "35693803", "plmnAssiUeRadioCapId": id }));
     assert!(!uses_manufacturer_ids("35693803"));
+}
+
+/// #3466: only the REGISTRATION ACCEPT carries the update out, and once.
+#[test]
+fn a_capability_update_waits_for_the_registration_accept_3466() {
+    let mut ue = crate::context::AmfUe::default();
+    ue.ue_radio_capability = vec![1];
+    ue.ue_radio_capability_for_paging = vec![2];
+    ue.radio_capability_update = RadioCapabilityUpdate::NeededWithoutId;
+    nas_ies_for(&mut ue, NasMessage::ConfigurationUpdateCommand);
+    assert_eq!(ue.ue_radio_capability, [1]);
+    nas_ies_for(&mut ue, NasMessage::RegistrationAccept);
+    assert!(ue.ue_radio_capability.is_empty() && ue.ue_radio_capability_for_paging.is_empty());
+    ue.ue_radio_capability = vec![3];
+    nas_ies_for(&mut ue, NasMessage::RegistrationAccept);
+    assert_eq!(
+        ue.ue_radio_capability,
+        [3],
+        "the one that the gNB sent since"
+    );
 }
