@@ -91,6 +91,31 @@ impl UriComponents {
         }
     }
 
+    /// Decompose the path of a request that a server received. An NF serves its APIs at the
+    /// root, so the apiName is the first segment, which is the one that the routers read. An
+    /// apiRoot prefix, which [`Self::parse`] skips, is for whom the request passes on the way.
+    pub fn of_received(uri: &str) -> Self {
+        let (path, query) = match uri.split_once('?') {
+            Some((path, query)) => (path, Some(query.to_string())),
+            None => (uri, None),
+        };
+        let mut segments = path
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .peekable();
+        let api_name = segments.next();
+        let api_version = segments.next_if(|s| Self::is_version_segment(s));
+        Self {
+            api_root: None,
+            api_name,
+            api_version,
+            resource: segments.collect(),
+            query,
+        }
+    }
+
     /// True for an apiVersion path segment: `v` followed by digits.
     fn is_version_segment(s: &str) -> bool {
         s.len() >= 2
@@ -171,7 +196,16 @@ impl SbiHeader {
     /// Returns the full decomposition (including the apiRoot, which has no
     /// field on the header itself).
     pub fn decompose_uri(&mut self) -> UriComponents {
-        let components = UriComponents::parse(&self.uri);
+        self.set_components(UriComponents::parse(&self.uri))
+    }
+
+    /// [`Self::decompose_uri`] for a request that a server received
+    /// ([`UriComponents::of_received`]).
+    pub fn decompose_received(&mut self) -> UriComponents {
+        self.set_components(UriComponents::of_received(&self.uri))
+    }
+
+    fn set_components(&mut self, components: UriComponents) -> UriComponents {
         self.service_name = components.api_name.clone();
         self.api_version = components.api_version.clone();
         self.resource = components.resource.clone();
@@ -1760,6 +1794,34 @@ mod tests {
 
         let c = UriComponents::parse("");
         assert_eq!(c.api_name, None);
+    }
+
+    #[test]
+    fn a_received_path_starts_with_its_service() {
+        for (uri, name, version, resource) in [
+            (
+                "/nudm-sdm/v2/a/b?c=/d/v1",
+                Some("nudm-sdm"),
+                Some("v2"),
+                &["a", "b"][..],
+            ),
+            (
+                "/nudm-sdm/a/b/v1/c",
+                Some("nudm-sdm"),
+                None,
+                &["a", "b", "v1", "c"],
+            ),
+            ("/n%75dm-sdm/v2/a", Some("n%75dm-sdm"), Some("v2"), &["a"]),
+            ("/healthz", Some("healthz"), None, &[]),
+            ("/", None, None, &[]),
+        ] {
+            let mut request = SbiRequest::get(uri);
+            request.header.decompose_received();
+            let header = &request.header;
+            assert_eq!(header.service_name.as_deref(), name, "{uri}");
+            assert_eq!(header.api_version.as_deref(), version, "{uri}");
+            assert_eq!(header.resource, resource, "{uri}");
+        }
     }
 
     #[test]

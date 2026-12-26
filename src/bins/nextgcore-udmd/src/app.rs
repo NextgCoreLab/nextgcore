@@ -8340,6 +8340,19 @@ mod tests {
         )
     }
 
+    /// A `GET` of a resource that has only `POST` is answered 405, without the UDR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_service_scope_follows_the_router() {
+        let served = nextgcore_sbi::test_support::oauth2::assert_service_scope_follows_the_router(
+            nextgcore_sbi::types::NfType::Udm,
+            udm_sbi_request_handler,
+            "/nudm-sdm/v2/imsi-001019900067890/sdm-subscriptions",
+            "nudm-uecm",
+        )
+        .await;
+        assert_eq!(served, 405);
+    }
+
     fn json_body(resp: &SbiResponse) -> serde_json::Value {
         serde_json::from_str(resp.http.content.as_deref().unwrap_or("null"))
             .unwrap_or(serde_json::Value::Null)

@@ -278,7 +278,7 @@ where
         parts.method.as_str().to_string(),
         parts.uri.path().to_string(),
     );
-    header.decompose_uri();
+    header.decompose_received();
     let sbi_request = SbiRequest {
         header,
         http,
@@ -657,6 +657,32 @@ mod tests {
         assert!(!format!("{err} {err:?}").contains("SECRET"), "{err}");
         assert_eq!(status, 200);
         assert_eq!(*PEER_2321.lock().unwrap(), [Some(local)]);
+        client.close().await;
+        server.stop().await;
+    }
+
+    static SERVICES: std::sync::Mutex<Vec<Option<String>>> = std::sync::Mutex::new(Vec::new());
+
+    fn service_recording_handler(
+        request: SbiRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>> {
+        SERVICES.lock().unwrap().push(request.header.service_name);
+        Box::pin(async move { SbiResponse::ok() })
+    }
+
+    /// An HTTP/3 handler sees the service that the routers read, like an HTTP/2 one.
+    #[tokio::test]
+    async fn http3_names_the_service_of_the_first_segment() {
+        let (server, cert_der) = start_http3(service_recording_handler).await;
+        let client = Http3Client::connect(server.local_addr(), &cert_der)
+            .await
+            .expect("connect");
+        for path in ["/nbench/v1/a", "/nbench/a/b/v1"] {
+            let (status, _, _) = client.get_raw(path).await.expect("answered");
+            assert_eq!(status, 200, "{path}");
+        }
+        let nbench = Some("nbench".to_string());
+        assert_eq!(*SERVICES.lock().unwrap(), [nbench.clone(), nbench]);
         client.close().await;
         server.stop().await;
     }
