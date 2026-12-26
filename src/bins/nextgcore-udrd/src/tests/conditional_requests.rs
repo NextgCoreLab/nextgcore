@@ -187,3 +187,88 @@ async fn the_authentication_data_has_no_tag_2981() {
         assert_eq!(resp.status, status, "{condition:?}");
     }
 }
+
+/// The owner of a subscription may be known by its certificate alone, or by its token behind
+/// a relay. Its conditions are checked as its own, and another NF is refused as without them.
+#[tokio::test]
+async fn the_condition_of_an_owner_with_a_certificate_is_checked_2981() {
+    type Caller = (&'static str, &'static [&'static str], Option<&'static str>);
+    const RELAY: &str = "eeeeeeee-2981-4000-8000-0000000000e1";
+    let direct = |id| -> Caller { (id, &["PCF"], None) };
+    let relayed = |id| -> Caller { (RELAY, &["SCP"], Some(id)) };
+    let policy = |n: u8| json!({ "notificationUri": format!("http://a/{n}"), "monitoredResourceUris": ["/x"] });
+    let data = |n: u8| json!({ "ueId": "imsi-001019900029811", "callbackReference": format!("http://a/{n}"), "monitoredResourceUris": ["/x"] });
+    let influence = |n: u8| json!({ "notificationUri": format!("http://a/{n}"), "dnns": ["d"] });
+    let send = |caller: Caller,
+                method: &'static str,
+                uri: &str,
+                body: Option<serde_json::Value>,
+                condition: Option<(&str, &str)>| {
+        let (cert, types, token) = caller;
+        let mut request = as_nf_1861(method, uri, body, token);
+        request.peer_cert_present = true;
+        request.peer_cert_nf_instance_id = Some(cert.to_string());
+        request.peer_cert_nf_types = types.iter().map(|t| t.to_string()).collect();
+        if let Some((name, value)) = condition {
+            request.http.set_header(name, value);
+        }
+        conditional::serve(request, udr_sbi_route)
+    };
+    let tag = |resp: &SbiResponse| resp.http.get_header("etag").cloned().expect("a tag");
+    let kinds: [(&str, &str, &dyn Fn(u8) -> serde_json::Value); 3] = [
+        ("policy-data/subs-to-notify", "PUT", &policy),
+        ("subscription-data/subs-to-notify", "PATCH", &data),
+        (
+            "application-data/influenceData/subs-to-notify",
+            "PUT",
+            &influence,
+        ),
+    ];
+    for (coll, method, doc) in kinds {
+        for (owner, other) in [
+            (direct(PCF_A_1861), direct(PCF_B_1861)),
+            (relayed(PCF_A_1861), relayed(PCF_B_1861)),
+        ] {
+            let coll = format!("/nudr-dr/v2/{coll}");
+            let made = send(owner, "POST", &coll, Some(doc(1)), None).await;
+            assert_eq!(made.status, 201, "{coll} {:?}", made.http.content);
+            let location = made.http.get_header("location").expect("Location");
+            let uri = &location[location.find("/nudr-dr").expect("a path")..];
+            let change = |n| match method {
+                "PATCH" => {
+                    json!([{ "op": "replace", "path": "/callbackReference", "value": format!("http://a/{n}") }])
+                }
+                _ => doc(n),
+            };
+            let first = tag(&send(owner, "GET", uri, None, None).await);
+            let right = send(
+                owner,
+                method,
+                uri,
+                Some(change(2)),
+                Some(("If-Match", &first)),
+            )
+            .await;
+            assert!(right.is_success(), "{uri} {:?}", right.http.content);
+            let now = send(owner, "GET", uri, None, None).await;
+            assert_ne!(tag(&now), first, "{uri}: changed");
+            for condition in [("If-Match", first.as_str()), ("If-None-Match", "*")] {
+                let old = send(owner, method, uri, Some(change(3)), Some(condition)).await;
+                assert_eq!(old.status, 412, "{uri} {condition:?}");
+            }
+
+            for (method, body) in [(method, Some(change(4))), ("DELETE", None)] {
+                let plain = send(other, method, uri, body.clone(), None).await;
+                assert_eq!(plain.status, 403, "{method} {uri}");
+                for name in ["If-Match", "If-None-Match"] {
+                    let refused = send(other, method, uri, body.clone(), Some((name, "*"))).await;
+                    assert_eq!(refused.status, plain.status, "{method} {uri} {name}");
+                }
+            }
+            let after = send(owner, "GET", uri, None, None).await;
+            assert_eq!(after.http.content, now.http.content, "{uri}: as it was");
+            let gone = send(owner, "DELETE", uri, None, Some(("If-Match", "*"))).await;
+            assert_eq!(gone.status, 204, "{uri}");
+        }
+    }
+}

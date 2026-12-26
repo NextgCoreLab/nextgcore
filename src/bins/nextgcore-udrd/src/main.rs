@@ -10460,7 +10460,13 @@ udr:
             .await
             .expect("GET bdt-data collection");
         assert_eq!(resp.status, 200);
-        assert_eq!(json_of(&resp).as_array().map(|a| a.len()), Some(1));
+        // Other tests keep documents of their own in the collection.
+        let listed = json_of(&resp);
+        let listed = listed.as_array().expect("an array");
+        assert_eq!(
+            listed.iter().filter(|d| d["bdtRefId"] == "bdt-1").count(),
+            1
+        );
 
         // Clean up the subscription so it cannot notify later tests.
         let sub_id = sub_loc.rsplit('/').next().expect("sub id");

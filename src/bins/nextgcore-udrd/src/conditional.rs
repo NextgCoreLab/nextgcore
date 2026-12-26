@@ -4,7 +4,7 @@ use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
-use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::message::{SbiHttpMessage, SbiRequest, SbiResponse};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
@@ -69,6 +69,19 @@ fn failed() -> SbiResponse {
     )
 }
 
+/// The read of `path` by the caller of `request`, with all that says who that is.
+fn read_of(request: &SbiRequest, path: &str) -> SbiRequest {
+    let mut read = request.clone();
+    read.header.method = "GET".to_string();
+    read.header.uri = path.to_string();
+    read.header.query = None;
+    read.http = SbiHttpMessage {
+        headers: request.http.headers.clone(),
+        ..Default::default()
+    };
+    read
+}
+
 /// Serve `request` with `route`, if its conditions hold. A 200 to a GET gets its `ETag`.
 pub async fn serve<F>(request: SbiRequest, route: impl Fn(SbiRequest) -> F) -> SbiResponse
 where
@@ -94,11 +107,9 @@ where
     }
     let _alone = lock.write().await;
     let path = uri.split('?').next().unwrap_or(&uri);
-    let mut read = SbiRequest::get(path);
-    read.http.headers = request.http.headers.clone();
-    let now = route(read).await;
-    // Its state is not known.
-    if now.status >= 500 {
+    let now = route(read_of(&request, path)).await;
+    // The caller may not see its state, or nobody knows it.
+    if matches!(now.status, 401 | 403) || now.status >= 500 {
         return now;
     }
     let tag = tag_of(path, &now);
@@ -157,17 +168,53 @@ mod tests {
         }
     }
 
-    /// A write whose condition cannot be checked, as the store does not answer, is not made,
-    /// and the answer says why.
+    /// The state is read as the caller of the write, and without what the write carries.
     #[tokio::test]
-    async fn an_unknown_state_is_no_failed_condition_2981() {
+    async fn the_state_is_read_as_the_caller_2981() {
+        let uri = "/nudr-dr/v2/policy-data/ues/u/am-data";
         let route = |request: SbiRequest| async move {
             assert_eq!(request.header.method, "GET", "nothing is written");
-            SbiResponse::with_status(503)
+            assert_eq!(request.header.uri, uri);
+            assert_eq!(request.header.query, None);
+            assert!(request.http.params.is_empty());
+            assert_eq!(request.http.content, None);
+            assert_eq!(request.http.binary_content, None);
+            assert!(request.http.parts.is_empty());
+            assert_eq!(request.peer_cert_nf_instance_id.as_deref(), Some("nf"));
+            assert_eq!(request.peer_cert_nf_types, ["PCF"]);
+            assert_eq!(request.oauth2_subject.as_deref(), Some("sub"));
+            assert!(request.peer_cert_present);
+            SbiResponse::with_status(404)
         };
-        let mut put = SbiRequest::put("/nudr-dr/v2/policy-data/ues/u/am-data");
-        put.http.set_header("If-Match", "\"a\"");
-        assert_eq!(serve(put, route).await.status, 503);
+        let mut put = SbiRequest::put(format!("{uri}?a=b"));
+        put.http.set_header("If-Match", "*");
+        put.http.params.insert("a".to_string(), "b".to_string());
+        put.header.query = Some("a=b".to_string());
+        put.http.content = Some("{}".to_string());
+        put.http.binary_content = Some(vec![1].into());
+        put.http.parts.push(Default::default());
+        put.peer_cert_present = true;
+        put.peer_cert_nf_instance_id = Some("nf".to_string());
+        put.peer_cert_nf_types = vec!["PCF".to_string()];
+        put.oauth2_subject = Some("sub".to_string());
+        assert_eq!(serve(put, route).await.status, 412);
+    }
+
+    /// A write whose condition cannot be checked, as the store does not answer or the caller
+    /// may not read, is not made, and the answer says why.
+    #[tokio::test]
+    async fn an_unknown_state_is_no_failed_condition_2981() {
+        for status in [401, 403, 500, 503] {
+            let route = |request: SbiRequest| async move {
+                assert_eq!(request.header.method, "GET", "nothing is written");
+                SbiResponse::with_status(status)
+            };
+            for (condition, value) in [("If-Match", "\"a\""), ("If-None-Match", "*")] {
+                let mut put = SbiRequest::put("/nudr-dr/v2/policy-data/ues/u/am-data");
+                put.http.set_header(condition, value);
+                assert_eq!(serve(put, route).await.status, status, "{condition}");
+            }
+        }
     }
 
     /// Between the check of a condition and its write, no other write of the UE gets in.
