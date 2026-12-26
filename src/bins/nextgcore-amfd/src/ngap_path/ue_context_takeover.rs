@@ -413,6 +413,7 @@ impl NgapServer {
             .clone()
             .map(|id| (id, state.sdm_subscription_udm.clone()));
         let purge = self.await_udm_purge(&supi);
+        let pei = state.amf_ue.pei.clone();
         self.sbi_offload.spawn(async move {
             if let Some(purge) = purge {
                 super::udm_purge_ended(purge).await;
@@ -428,6 +429,7 @@ impl NgapServer {
                     &uecm_mnc,
                     &uecm_amf_id,
                     None,
+                    pei.as_deref(),
                 )
             })
             .await;

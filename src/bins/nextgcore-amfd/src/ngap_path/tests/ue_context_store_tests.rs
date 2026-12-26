@@ -33,6 +33,7 @@ fn seed_registered_ue(
 ) {
     let mut ue = idle_ue_with_security(id, tmsi);
     ue.amf_ue.supi = Some(supi.to_string());
+    ue.amf_ue.pei = Some("imeisv-1234567890123456".to_string());
     ue.amf_ue.kamf = [0x33; 32];
     ue.amf_ue.dl_count = 0x0102;
     ue.amf_ue.nas_ksi = 1;
@@ -2218,6 +2219,7 @@ async fn a_ue_of_a_failed_amf_is_taken_over_by_its_service_request() {
         .unwrap_or_else(|| panic!("UECM registration at the UDM: {udm:?}"));
     let body: serde_json::Value = serde_json::from_str(&put.1).expect("json");
     assert_eq!(body["amfInstanceId"], instance, "as the serving AMF");
+    assert_eq!(body["pei"], "imeisv-1234567890123456", "of the device");
     assert!(
         ue.amf_ue.uecm_dereg_token.as_deref() != original.amf_ue.uecm_dereg_token.as_deref()
             && ue.amf_ue.uecm_dereg_token.is_some(),
