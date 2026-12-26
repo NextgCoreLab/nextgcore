@@ -163,7 +163,9 @@ impl Link {
         if self.shared.lock().is_over() {
             return Err(Over::ClosedHere);
         }
-        self.carry_out().await?;
+        if let Err(failed) = self.carry_out().await {
+            return self.what_came_before(failed);
+        }
         if !self.is_open && self.shared.lock().is_open() {
             self.is_open = true;
             return Ok(Some(Got::Open));
@@ -192,7 +194,10 @@ impl Link {
 
     fn take(&mut self, read: Read) -> Result<Option<Got>, Over> {
         match read {
-            Read::Dry => self.dry().map(|()| None),
+            Read::Dry => match self.dry() {
+                Ok(()) => Ok(None),
+                Err(failed) => self.what_came_before(failed),
+            },
             Read::Restarted => Err(Over::Restarted),
             // 0 is a peer that names none, such as a tool. It has to show a certificate too.
             Read::Message { ppid, .. } if ppid != NGAP_DTLS_PPID && ppid != 0 => {
@@ -203,6 +208,20 @@ impl Link {
             } => {
                 let received = self.shared.lock().receive(Instant::now(), &data);
                 Ok(received?.map(|data| Got::Data { stream_id, data }))
+            }
+        }
+    }
+
+    /// A call on the socket has failed. When the peer has ended the association, the kernel only
+    /// says "invalid argument" or "broken pipe". The reason, such as an alert, is then in the
+    /// queue, so what is there comes first. The step stays, and fails again if it was not the end.
+    fn what_came_before(&mut self, failed: Over) -> Result<Option<Got>, Over> {
+        loop {
+            match self.reader.next_now(&self.socket).map_err(Over::Sctp)? {
+                // Belongs to the wait that is over with this.
+                Some(Read::Dry) => {}
+                Some(read) => return self.take(read),
+                None => return Err(failed),
             }
         }
     }
@@ -492,6 +511,124 @@ mod tests {
         let end = link.next().await.unwrap_err();
         assert!(matches!(end, Over::Dtls(_)), "{end:?}");
         assert!(!link.is_open);
+    }
+
+    /// The server's part up to the client's Certificate, which has to wait for `go_on`. Then it
+    /// refuses, and ends the association in order.
+    fn refuse_after(
+        sock: KernelSctpSocket,
+        mut session: Session,
+        go_on: std::sync::mpsc::Receiver<()>,
+    ) {
+        const CERTIFICATE: u8 = 11;
+        let mut buffer = vec![0; MAX_RECORD];
+        while !session.is_over() {
+            let (n, _, flags) = sock.recv_msg(&mut buffer).unwrap();
+            if flags & crate::MSG_NOTIFICATION != 0 {
+                continue;
+            }
+            // The type of a handshake message follows the 13 octets of the record header.
+            if buffer[0] == 22 && buffer[13] == CERTIFICATE {
+                go_on.recv().unwrap();
+            }
+            let _ = session.receive(Instant::now(), &buffer[..n]);
+            while let Some(step) = session.next_step() {
+                if let Step::Send(record) = step {
+                    sock.send(&record, NGAP_DTLS_PPID, 0).unwrap();
+                }
+            }
+        }
+        sock.shutdown().unwrap();
+    }
+
+    /// The AMF can refuse the certificate and end the association at any point of the gNB's last
+    /// steps. Whichever call fails then, the gNB learns the reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_alert_is_reported_when_the_association_is_gone_before_the_next_step() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["gnb-1.example".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let stranger = Credentials::from_pem(
+            certificate.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
+            include_bytes!("../tests/rsa_test_material/test-only-ca.pem"),
+            std::time::SystemTime::now(),
+        );
+        let stranger = stranger.unwrap().client("amf.example").unwrap();
+        let amf = credentials!("amf").server().unwrap();
+
+        // Fails next: the look at what is acknowledged, the ChangeCipherSpec, the same look
+        // again, the change of the key.
+        for stop in 0..4 {
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let listener = KernelSctpSocket::server_with_auth(bind).unwrap();
+            let client = KernelSctpSocket::client_with_auth(listener.local_addr(), None).unwrap();
+            let (accepted, peer) = listener.accept().unwrap();
+            let permit = HandshakeLimit::new(1, 1).begin(peer.ip()).unwrap();
+            let server = Session::server(&amf, permit, Instant::now());
+            let (go_on, wait) = std::sync::mpsc::channel();
+            let server = tokio::task::spawn_blocking(move || refuse_after(accepted, server, wait));
+
+            let session = Session::client(&stranger, Instant::now()).unwrap();
+            let socket = Arc::new(Socket::new(client).unwrap());
+            let reader = Reader::new(MAX_RECORD, MAX_RECORD);
+            let mut link = Link::new(Arc::clone(&socket), None, session, reader, None);
+            let mut place = 0;
+            loop {
+                link.carry_out().await.unwrap();
+                let was_drying = link.is_drying;
+                if was_drying {
+                    while !socket.sock.is_acknowledged().unwrap() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    if place == stop {
+                        break;
+                    }
+                    place += 1;
+                }
+                let read = link.reader.next(&socket).await.unwrap();
+                assert!(link.take(read).unwrap().is_none());
+                if was_drying && !link.is_drying {
+                    if place == stop {
+                        break;
+                    }
+                    place += 1;
+                }
+            }
+            go_on.send(()).unwrap();
+            server.await.unwrap();
+            while socket.sock.is_acknowledged().is_ok() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+
+            let end = link.next().await.unwrap_err();
+            assert!(
+                matches!(end, Over::Dtls(End::Alert(Some(_)))),
+                "stop {stop}: {end:?}"
+            );
+        }
+    }
+
+    /// Without anything from the peer the failed call is the reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_step_is_reported_when_nothing_came() {
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let listener = KernelSctpSocket::server_with_auth(bind).unwrap();
+        let client = KernelSctpSocket::client_with_auth(listener.local_addr(), None).unwrap();
+        let config = credentials!("gnb").client("amf.example").unwrap();
+        let session = Session::client(&config, Instant::now()).unwrap();
+        let socket = Arc::new(Socket::new(client).unwrap());
+        let reader = Reader::new(MAX_RECORD, MAX_RECORD);
+        let mut link = Link::new(socket, None, session, reader, None);
+        // There is no such key.
+        link.step = Some(Step::ActivateKey);
+        let end = link.next().await.unwrap_err();
+        assert!(
+            matches!(&end, Over::Sctp(e) if e.contains("Invalid argument")),
+            "{end:?}"
+        );
     }
 
     /// After a restart by the peer both directions fail at once, and it gets no close_notify.
