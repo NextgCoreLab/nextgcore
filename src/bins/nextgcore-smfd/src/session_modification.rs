@@ -12,6 +12,7 @@ pub(crate) struct DefaultQos {
     five_qi: u8,
     arp_priority_level: u8,
     def_arp: Option<policy::Arp>,
+    default_rates: default_flow::DefaultRates,
     /// #2665: the PCC rules, and those that were on a QoS flow besides the default one.
     pcc_decisions: policy::PccDecisions,
     pcc_sdf: Vec<pcc_sdf::SdfRule>,
@@ -26,6 +27,7 @@ impl DefaultQos {
             five_qi: binding.five_qi,
             arp_priority_level: binding.arp_priority_level,
             def_arp: binding.def_arp.clone(),
+            default_rates: binding.default_rates,
             pcc_decisions: binding.pcc_decisions.clone(),
             pcc_sdf: binding.pcc_sdf.clone(),
             qos_flows: binding.qos_flows.clone(),
@@ -194,6 +196,7 @@ async fn restore(sm_context_ref: &str, before: &DefaultQos) {
     decision.def_five_qi = before.five_qi;
     decision.arp_priority_level = before.arp_priority_level;
     decision.def_arp = before.def_arp.clone();
+    decision.def_rates = before.default_rates;
     // One that was the same before gets the same flow, so it goes.
     let (gone, mut kept): (Vec<String>, Vec<String>) = before
         .rules_on_changed_flows(&binding)
@@ -212,13 +215,12 @@ async fn restore(sm_context_ref: &str, before: &DefaultQos) {
 
     let mut pcc_sdf = PccSdfOutcome::default();
     if let Some(seid) = lookup_upf_seid(sm_context_ref) {
-        let qer = pfcp_update_session_qer(
+        let qer = pfcp_update_session_qos(
             smf_n4_seid_for(sm_context_ref),
             seid,
             binding.qfi,
-            before.ambr_ul_bps,
-            before.ambr_dl_bps,
-            transport_marking::changed(&binding, before.five_qi, before.arp_priority_level),
+            Some(&binding),
+            &decision,
         );
         if let Err(e) = qer.await {
             // The binding keeps what the UPF has.
@@ -457,6 +459,8 @@ pub(crate) fn store_decision(
             b.five_qi = decision.def_five_qi;
             b.arp_priority_level = decision.arp_priority_level;
             b.def_arp = decision.def_arp.clone();
+            b.default_rates = decision.def_rates;
+            b.pcc_sdf_flow = (b.pcc_sdf_flow).map(|flow| default_flow::refs_after(flow, decision));
             // #2313, #2315: the rules the UPF did not take stay as they were.
             b.pcc_decisions = pcc_sdf.held_decisions(&decision.pcc_decisions, enforced);
             pcc_sdf.store_in(b);

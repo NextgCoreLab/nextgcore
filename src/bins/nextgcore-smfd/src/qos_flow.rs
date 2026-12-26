@@ -108,6 +108,52 @@ pub struct UeRule {
     pub filters: Vec<UeFilter>,
 }
 
+impl From<FlowRates> for n2_transfer::Gbr {
+    fn from(r: FlowRates) -> Self {
+        Self {
+            mfbr_dl: r.mfbr_dl,
+            mfbr_ul: r.mfbr_ul,
+            gfbr_dl: r.gfbr_dl,
+            gfbr_ul: r.gfbr_ul,
+        }
+    }
+}
+
+impl From<n2_transfer::Gbr> for FlowRates {
+    fn from(g: n2_transfer::Gbr) -> Self {
+        Self {
+            gfbr_ul: g.gfbr_ul,
+            gfbr_dl: g.gfbr_dl,
+            mfbr_ul: g.mfbr_ul,
+            mfbr_dl: g.mfbr_dl,
+        }
+    }
+}
+
+/// The parameters of a QoS flow description for a flow's 5QI and, for a GBR flow, its rates,
+/// all four of which it needs (TS 24.501 §6.3.2.4 a) case 8, §6.4.1.3).
+pub(crate) fn description_params(five_qi: u8, rates: Option<FlowRates>) -> Vec<QosFlowParam> {
+    use qos_flow_param_id as id;
+    let mut params = vec![QosFlowParam {
+        identifier: id::FIVE_QI,
+        data: vec![five_qi],
+    }];
+    if let Some(r) = rates {
+        for (identifier, bps) in [
+            (id::GFBR_UPLINK, r.gfbr_ul),
+            (id::GFBR_DOWNLINK, r.gfbr_dl),
+            (id::MFBR_UPLINK, r.mfbr_ul),
+            (id::MFBR_DOWNLINK, r.mfbr_dl),
+        ] {
+            params.push(QosFlowParam {
+                identifier,
+                data: encode_bitrate(bps),
+            });
+        }
+    }
+    params
+}
+
 /// Whether a standardised 5QI is of a GBR or delay-critical GBR resource type (TS 23.501
 /// Table 5.7.4-1); `None` for another one.
 pub(crate) fn is_gbr(five_qi: u8) -> Option<bool> {
@@ -324,12 +370,7 @@ impl QosFlow {
                 may_trigger_pre_emption: b.arp.preempt_cap == "MAY_PREEMPT",
                 pre_emptable: b.arp.preempt_vuln == "PREEMPTABLE",
             },
-            gbr: self.rates.map(|r| n2_transfer::Gbr {
-                mfbr_dl: r.mfbr_dl,
-                mfbr_ul: r.mfbr_ul,
-                gfbr_dl: r.gfbr_dl,
-                gfbr_ul: r.gfbr_ul,
-            }),
+            gbr: self.rates.map(Into::into),
             e_rab_id: None,
             qos_monitoring: None,
             optional: n2_transfer::OptionalQos {
@@ -344,23 +385,7 @@ impl QosFlow {
     /// The flow for the UE (TS 24.501 §9.11.4.12).
     fn description(&self) -> QosFlowDescription {
         use qos_flow_param_id as id;
-        let mut params = vec![QosFlowParam {
-            identifier: id::FIVE_QI,
-            data: vec![self.binding.five_qi],
-        }];
-        if let Some(r) = self.rates {
-            for (identifier, bps) in [
-                (id::GFBR_UPLINK, r.gfbr_ul),
-                (id::GFBR_DOWNLINK, r.gfbr_dl),
-                (id::MFBR_UPLINK, r.mfbr_ul),
-                (id::MFBR_DOWNLINK, r.mfbr_dl),
-            ] {
-                params.push(QosFlowParam {
-                    identifier,
-                    data: encode_bitrate(bps),
-                });
-            }
-        }
+        let mut params = description_params(self.binding.five_qi, self.rates);
         if let Some(w) = self.binding.aver_window {
             params.push(QosFlowParam {
                 identifier: id::AVERAGING_WINDOW,

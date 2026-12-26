@@ -194,7 +194,7 @@ impl Drop for EnforcementForTest {
 
 /// The first PDR ID and QER ID of the enforced rules: above every ID another path of
 /// this SMF puts on a session (PDRs 1-3, EPS→5GS 0x10-0x5F, EPC bearers 0x60-0xFF;
-/// QERs 1, 2 for XR, 0x10 + EBI).
+/// QERs 1, 2 for a GBR default flow, 0x10 + EBI).
 pub(crate) const SDF_ID_BASE: u16 = 0x200;
 /// The first ID of their uplink PDRs, above every downlink one.
 pub(crate) const SDF_UL_PDR_BASE: u16 = 0x400;
@@ -663,7 +663,7 @@ pub(crate) fn create_ul_pdrs(
 }
 
 /// The default QoS flow's QER and QFI at the UPF, which each enforced rule's PDRs
-/// and QER name: QER 1 and the session's QFI, or an XR flow's QER 2 and QFI. Held on
+/// and QER name: QER 1, or that of a GBR default flow ([`mod@crate::default_flow`]). Held on
 /// the policy binding from the establishment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

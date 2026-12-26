@@ -340,7 +340,10 @@ sub rules { # the state of a session after a request's IEs
     for my $q (map { ies($_) } @{ $ie->{7} || [] }, @{ $ie->{14} || [] }) {
         my $to = $s->{qer}{ unpack 'N', $q->{109}[0] } //= {};
         $to->{gate} = unpack 'C', $q->{25}[0] if $q->{25};
-        $to->{mbr} = join '/', map { hex(unpack 'H*', $_) / 1000 } unpack 'a5a5', $q->{26}[0] if $q->{26};
+        for (['mbr', 26], ['gbr', 27]) {
+            my ($rate, $type) = @$_;
+            $to->{$rate} = join '/', map { hex(unpack 'H*', $_) / 1000 } unpack 'a5a5', $q->{$type}[0] if $q->{$type};
+        }
     }
     for my $f (map { ies($_) } @{ $ie->{3} || [] }, @{ $ie->{10} || [] }) {
         my $to = $s->{far}{ unpack 'N', $f->{108}[0] } //= {};
@@ -1375,6 +1378,41 @@ sub case_default_qos {
     $told = sdm_changes($s);
     run(2);
     show(again => $told->{status}, updates => scalar(() = seen('pcf', qr{/update$}, $since)));
+}
+
+sub case_gbr_default {
+    my %rates = (gbrUl => '1 Mbps', gbrDl => '2 Mbps', maxbrUl => '3 Mbps', maxbrDl => '4 Mbps');
+    my $qos = {};
+    role(pcf => sub { my ($r) = @_;
+        my $answer = pcf($r);
+        if ($answer->[0] == 201) {
+            my $decision = decision(30, 60);
+            $decision->{sessRules}{s1}{authDefQos} = { %{ $decision->{sessRules}{s1}{authDefQos} }, %$qos };
+            $answer->[1] = $decision;
+        }
+        return $answer;
+    });
+    # The QERs of PDR 1, and whether the gNB and the UE are told the four rates of a GBR flow.
+    my $flow = sub { my ($s) = @_;
+        my ($n4, $made) = ($s->{n4}, $s->{made});
+        my $upf = join '-', map { my $q = $n4->{qer}{$_}; "$_:$q->{mbr}:" . ($q->{gbr} // 'none') } @{ $n4->{pdr}{1} };
+        my $gnb = unpack 'H*', $made->{part}{n2SmInfo};
+        my $ue = unpack('H*', $made->{part}{n1SmMsg}) =~ /0101(..)0203060001030306000204030600030503060004/ ? hex $1 : 'none';
+        return (upf => $upf, gnb => (4 == grep { $gnb =~ /$_/ } qw(0f4240 1e8480 2dc6c0 3d0900)) ? 'rates' : 'none', ue => $ue);
+    };
+    start();
+    show(pcf => 9, $flow->(session(1, 5, dnn => 'xr')));
+    $qos = { '5qi' => 1, %rates };
+    show(pcf => 1, $flow->(session(2, 5)));
+    $qos = { '5qi' => 1 };
+    my $since = now;
+    my $made = answer(create(3, 5));
+    run(5, sub { seen('pcf', qr{/delete$}, $since) });
+    show(rates => 'none', session => outcome($made), policy => (() = seen('pcf', qr{/delete$}, $since)) ? 'deleted' : 'kept');
+    kill_smf();
+    start("  policy:\n    gbr_default_flows:\n      - {dnn: xr, five_qi: 87, gfbr_ul: 1 Mbps, gfbr_dl: 2 Mbps, mfbr_ul: 3 Mbps, mfbr_dl: 4 Mbps}\n", PCF_URI => undef);
+    show(configured => 'xr', $flow->(session(4, 5, dnn => 'xr')));
+    show(configured => 'xr', dnn => 'internet', $flow->(session(5, 5)));
 }
 
 # The stand-ins against each other, without an SMF, for test-scenario.sh.

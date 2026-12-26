@@ -481,9 +481,9 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 if let Some(qfi_val) = q.qfi {
                     qer.set_qfi(qfi_val);
                 }
-                if qer.is_xr {
+                if qer.is_gbr() {
                     log::info!(
-                        "Installed XR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
+                        "Installed GBR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
                         qer.qer_id, qer.qfi, qer.ul_gbr, qer.dl_gbr
                     );
                 }
@@ -999,10 +999,10 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         .map(|q| q.qer_id)
                         .chain(updated_qers.iter().map(|u| u.qer_id))
                         .filter_map(|id| dp_qers.get(&id))
-                        .filter(|q| q.is_xr)
+                        .filter(|q| q.is_gbr())
                     {
                         log::info!(
-                            "Updated XR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
+                            "Updated GBR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
                             qer.qer_id, qer.qfi, qer.ul_gbr, qer.dl_gbr
                         );
                     }

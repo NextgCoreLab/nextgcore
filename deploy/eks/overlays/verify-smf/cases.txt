@@ -126,3 +126,11 @@ pcf-choice busy=201/EST-ACCEPT at_busy=0/2 broken=504/EST-REJECT-38 at_broken=0/
 default-qos create=9/8/NOT_PREEMPT
 default-qos notified=204 triggers=DEF_QOS_CH subscribed=8/5/MAY_PREEMPT command=1
 default-qos again=204 updates=0
+# gbr-default (#2741): the QERs of the uplink PDR (Mbps, MBR and GBR), whether the gNB is told the bit rates
+# and the 5QI that the UE is told with them. DNN xr with 5QI 9 of the PCF, 5QI 1 with and without rates, and
+# without a PCF a configured 5QI 87 for DNN xr and no other.
+gbr-default pcf=9 upf=1:30/60:none gnb=none ue=none
+gbr-default pcf=1 upf=2:3/4:1/2 gnb=rates ue=1
+gbr-default rates=none session=504/EST-REJECT-38 policy=deleted
+gbr-default configured=xr upf=2:3/4:1/2 gnb=rates ue=87
+gbr-default configured=xr dnn=internet upf=1:100/100:none gnb=none ue=none

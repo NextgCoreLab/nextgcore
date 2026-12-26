@@ -1143,7 +1143,7 @@ mod tests {
                     data_forwarding_not_possible: false,
                     direct_forwarding_path_availability: false,
                     security: None,
-                    flows: crate::default_flow(1, 9, level),
+                    flows: crate::default_flow(1, 9, level, None),
                 })
                 .expect("encode");
             crate::n2_transfer::test_view::setup_request(&n2).flows[0]

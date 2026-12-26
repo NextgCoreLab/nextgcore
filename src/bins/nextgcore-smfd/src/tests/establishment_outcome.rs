@@ -344,7 +344,7 @@ async fn a_session_nobody_stored_is_deleted_3169() {
         qfi: 9,
         ambr_ul_bps: 1,
         ambr_dl_bps: 1,
-        xr_flow: None,
+        default_rates: None,
     };
 
     upf.set(Answers::Later, true);
@@ -412,7 +412,7 @@ async fn an_i_upf_keeps_no_session_the_smf_does_not_use_3229() {
         qfi: 9,
         ambr_ul_bps: 1,
         ambr_dl_bps: 1,
-        xr_flow: None,
+        default_rates: None,
     };
     let establish = |seid| pfcp_session_establish(seid, [10, 45, 32, 29], "internet", 1, &qos);
     let gone = || async {
