@@ -346,10 +346,13 @@ async fn a_request_passes_two_scps_3069() {
 async fn the_next_scp_gets_what_it_needs_3069() {
     let next = Peer::ok().await;
     let nrf = Peer::nrf(serde_json::json!([udm(9, serde_json::json!({}))])).await;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let key = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
+    let cca = nextgcore_sbi::oauth::mint_cca(&key, "smf-1", "NRF", now, 60, &[]);
     let request = || {
         discovery("UDM")
             .with_header(BINDING, "bl=nf-instance; nfinst=udm-1")
-            .with_header(CCA, "a.b.c")
+            .with_header(CCA, &cca)
     };
 
     let selecting = scp("scp1", None, &[all_through(next.uri(), false)], Some(&nrf)).await;
@@ -370,7 +373,7 @@ async fn the_next_scp_gets_what_it_needs_3069() {
         header(&got, "3gpp-Sbi-Discovery-target-nf-type").as_deref(),
         Some("UDM")
     );
-    assert_eq!(header(&got, CCA).as_deref(), Some("a.b.c"));
+    assert_eq!(header(&got, CCA).as_deref(), Some(cca.as_str()));
     assert!(nrf.take().is_empty(), "the next SCP does the discovery");
 
     // With a target it can still select again.

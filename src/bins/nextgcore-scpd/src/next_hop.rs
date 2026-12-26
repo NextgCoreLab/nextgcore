@@ -48,6 +48,18 @@ impl Plmn {
             })
     }
 
+    /// The PLMN of a `3gpp-Sbi-Originating-Network-Id` (TS 29.500 §5.2.3.2.15),
+    /// `<MCC>-<MNC>[-<NID>][; src: …]`, also as a `PlmnId`. `None` for an SNPN and for a
+    /// list of values.
+    pub fn of_network_id(value: &str) -> Option<(Self, serde_json::Value)> {
+        if value.contains(',') {
+            return None;
+        }
+        let (mcc, mnc) = value.split(';').next()?.trim().split_once('-')?;
+        let id = serde_json::json!({"mcc": mcc, "mnc": mnc});
+        Some((Self::from_digits(mcc, mnc)?, id))
+    }
+
     /// The PLMN that a host name is in: `….mnc<MNC>.mcc<MCC>.3gppnetwork.org`
     /// (TS 23.003 §28.2). `None` for an IP address and for any other name.
     pub fn of_host(host: &str) -> Option<Self> {
@@ -227,6 +239,11 @@ impl NextHops {
     /// Whether this SCP can tell a target in another PLMN from one in its own.
     pub fn knows_own_plmn(&self) -> bool {
         !self.own_plmns.is_empty()
+    }
+
+    /// Whether this is a PLMN of this SCP.
+    pub fn is_own(&self, plmn: Plmn) -> bool {
+        self.own_plmns.contains(&plmn)
     }
 
     /// Whether a target is in another PLMN. Its name decides, if that has a PLMN in it.

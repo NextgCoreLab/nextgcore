@@ -702,7 +702,7 @@ services:
     <<: [*common, *nf-healthcheck]
     environment:
       <<: *common-env
-    command: ["--sbi-addr", "172.23.0.37", "--sbi-port", "7777"]
+    command: ["--sbi-addr", "172.23.0.37", "--sbi-port", "7777", "--plmn-id", "999:70"]
     networks:
       core:
         ipv4_address: 172.23.0.37
