@@ -12,6 +12,8 @@ pub(crate) struct PendingQueue {
     ordered_queue: PendingBaseQueue,
     queue_len: usize,
     n_bytes: usize,
+    /// How many chunks were taken out so far. nextgcore patch.
+    taken: u64,
     selected: bool,
     unordered_is_selected: bool,
 }
@@ -94,6 +96,7 @@ impl PendingQueue {
         if let Some(p) = &popped {
             self.n_bytes -= p.user_data.len();
             self.queue_len -= 1;
+            self.taken = self.taken.wrapping_add(1);
         }
 
         popped
@@ -101,6 +104,11 @@ impl PendingQueue {
 
     pub(crate) fn get_num_bytes(&self) -> usize {
         self.n_bytes
+    }
+
+    /// nextgcore patch.
+    pub(crate) fn taken(&self) -> u64 {
+        self.taken
     }
 
     pub(crate) fn len(&self) -> usize {
