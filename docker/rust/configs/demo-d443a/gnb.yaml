@@ -64,7 +64,6 @@ gtp_ip: 172.23.0.100
 # gtp_advertise_ip: null
 
 # Whether to ignore SCTP stream IDs (for compatibility)
-ignore_stream_ids: false
 
 # UPF Address for GTP-U data plane forwarding
 # If not set, gNB uses loopback mode (for testing without real UPF)

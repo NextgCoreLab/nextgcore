@@ -2001,8 +2001,11 @@ impl UdmFailure {
         });
         match (known, response.status) {
             (Some((status, cause)), _) => Self::Refused(status, cause),
-            // from a relay such as the SCP: the UDM did not answer
-            (None, 504) => Self::NoAnswer("status 504".to_string()),
+            // From a relay such as the SCP: the UDM did not answer. A 504 of the UDM itself
+            // is about its UDR (#3569).
+            (None, 504) if nextgcore_sbi::scp::made_by_relay(response) => {
+                Self::NoAnswer("status 504".to_string())
+            }
             (None, status) => Self::NoVector(format!("status {status}")),
         }
     }
@@ -4820,7 +4823,13 @@ mod tests {
             let body = serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
             UDM_ASKED_2651.lock().unwrap().push(body);
             if let Some((status, body)) = UDM_REFUSES_2644.lock().unwrap().clone() {
+                let maker = if body.contains(OF_THE_SCP) {
+                    "SCP-scp.example.org"
+                } else {
+                    "UDM-udm-1"
+                };
                 return SbiResponse::with_status(status)
+                    .with_header("Server", maker)
                     .with_body(body, "application/problem+json");
             }
         }
@@ -4990,6 +4999,8 @@ mod tests {
     /// The bodies of the generate-auth-data requests the mock UDM got
     static UDM_ASKED_2651: std::sync::Mutex<Vec<serde_json::Value>> =
         std::sync::Mutex::new(Vec::new());
+    /// The cause of an answer that a relay made and not the UDM
+    const OF_THE_SCP: &str = "NRF_NOT_REACHABLE";
     /// What the mock UDM answers instead of a vector: a status and its body
     static UDM_REFUSES_2644: std::sync::Mutex<Option<(u16, String)>> = std::sync::Mutex::new(None);
 
@@ -5022,7 +5033,10 @@ mod tests {
                 (Some((503, "")), av),
                 // a success without a vector
                 (Some((200, "")), av),
-                (Some((504, "")), none),
+                // The UDM did not reach its UDR (#3569): it is there itself.
+                (Some((504, "TARGET_NF_NOT_REACHABLE")), av),
+                (Some((502, "INBOUND_SERVER_ERROR")), av),
+                (Some((504, OF_THE_SCP)), none),
                 // no UDM listens
                 (None, none),
             ]);

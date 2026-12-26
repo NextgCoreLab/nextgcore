@@ -42,7 +42,6 @@ data:
     link_ip: 0.0.0.0
     ngap_ip: 0.0.0.0
     gtp_ip: 0.0.0.0
-    ignore_stream_ids: false
     upf_addr: upf.nextg-system.svc.cluster.local
     upf_port: 2152
     si_broadcast_period_ms: 80
@@ -113,7 +112,6 @@ data:
     link_ip: 0.0.0.0
     ngap_ip: 0.0.0.0
     gtp_ip: 0.0.0.0
-    ignore_stream_ids: false
     upf_addr: upf.nextg-system.svc.cluster.local
     upf_port: 2152
     si_broadcast_period_ms: 80

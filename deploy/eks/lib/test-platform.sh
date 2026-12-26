@@ -328,6 +328,7 @@ case "\$*" in
   "config current-context") echo stub-context ;;
   "get --raw /version") echo '{"major":"1"}' ;;
   "get namespace "*) echo "namespace/\$3" ;;
+  "get "*" --ignore-not-found "*) ;; # as kubectl: no output and exit 0
   "get "*) echo 'Error from server (NotFound)' >&2; exit 1 ;;
   "apply -f -") cat >/dev/null ;;
 esac

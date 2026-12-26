@@ -27,6 +27,9 @@
 //!   `GET/PUT/PATCH/DELETE .../transactions/{transactionId}`, each for the
 //!   verified SCS/AS whose identity `{scsAsId}` is (#2276). No trigger is
 //!   delivered (no SMS delivery leg): see `handle_device_triggering_create`.
+//! - **`Nnef_EventExposure`** (TS 29.591 §5.1) for other NFs:
+//!   `POST /nnef-eventexposure/v1/subscriptions` and
+//!   `GET/PUT/DELETE .../subscriptions/{subscriptionId}` (#3019, [`nnef_events`]).
 //! - **Producer notification sink** under the advertised
 //!   `nnef-eventexposure` service: `POST /nnef-eventexposure/v1/notify/{subId}`
 //!   receives AMF/UDM event notifications and forwards them to the AF's
@@ -65,6 +68,7 @@ mod af_qos; // #3025: AF sessions with QoS (TS 29.122 AsSessionWithQoS)
 mod context;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
 mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under the negotiated features
+mod nnef_events; // #3019: the subscriptions of TS 29.591 Nnef_EventExposure
 mod nnef_ueid;
 mod northbound_token; // #2637: an AF's presented token, verified when the listener requires none
 mod report_limits; // #3018: monitorExpireTime and maximumNumberOfReports
@@ -951,14 +955,12 @@ async fn nef_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         // Nnef_EventExposure (TS 29.591) -- the service the NF profile advertises
         // (issue #111). Declared BEFORE the notify sink so the more specific
         // `notify/{id}` arm below is still reached.
-        ["nnef-eventexposure", "v1", "subscriptions"] => match method {
-            "POST" => handle_nnef_event_exposure_create(&request).await,
-            _ => send_method_not_allowed(method, "subscriptions"),
-        },
-        ["nnef-eventexposure", "v1", "subscriptions", sub_id] => match method {
-            "DELETE" => handle_nnef_event_exposure_delete(sub_id, &request).await,
-            _ => send_method_not_allowed(method, "subscriptions/{subscriptionId}"),
-        },
+        ["nnef-eventexposure", "v1", "subscriptions"] => {
+            nnef_events::route(method, None, &request).await
+        }
+        ["nnef-eventexposure", "v1", "subscriptions", sub_id] => {
+            nnef_events::route(method, Some(sub_id), &request).await
+        }
         // Producer (AMF/UDM) notification sink; the NEF subscription ID and its
         // token are embedded in the callback path handed to the producer (#1518).
         ["nnef-eventexposure", "v1", "notify", nef_sub_id, NEF_NOTIFY_SEGMENT, token] => {
@@ -1038,149 +1040,6 @@ impl NorthboundApi {
     }
 }
 
-/// TS 29.591 `Nnef_EventExposure` event IDs this NEF can serve, and the TS 29.122
-/// MonitoringType each maps onto (issue #111).
-///
-/// One subscription machine serves both APIs, so an event the T8 side cannot serve
-/// is not served here either -- and is refused by NAME rather than silently
-/// accepted, which is what #111 is about.
-const NNEF_EVENT_TO_MONITORING_TYPE: &[(&str, &str)] = &[
-    ("LOCATION_REPORT", "LOCATION_REPORTING"),
-    ("UE_REACHABILITY", "UE_REACHABILITY"),
-    ("LOSS_OF_CONNECTIVITY", "LOSS_OF_CONNECTIVITY"),
-];
-
-/// POST /nnef-eventexposure/v1/subscriptions — TS 29.591 `Nnef_EventExposure`
-/// Subscribe (issue #111).
-///
-/// **This route exists because the NF profile advertises `nnef-eventexposure`.**
-/// Before #111 the only thing mounted under that API root was the internal
-/// producer notification SINK, so a consumer that discovered this NEF via the NRF
-/// and issued the advertised operation got `404` from the router fallthrough. The
-/// alternative -- stop advertising the service -- was rejected: the sink path is a
-/// callback the NEF hands to producers, not a service it offers, so dropping the
-/// advertisement would have left the NEF offering nothing over SBI while the
-/// machinery to offer something already existed.
-///
-/// The body is translated into the T8 shape and handed to the one subscription
-/// handler, so the failure semantics, the anyUE guard and the target resolution are
-/// shared rather than reimplemented. An `eventId` outside
-/// [`NNEF_EVENT_TO_MONITORING_TYPE`] is refused with `501` naming it, rather than
-/// accepted for an event that will never fire.
-async fn handle_nnef_event_exposure_create(request: &SbiRequest) -> SbiResponse {
-    let Some(body) = &request.http.content else {
-        return send_bad_request("Missing request body", Some("MISSING_BODY"));
-    };
-    let data: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
-        Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
-    };
-
-    // TS 29.591 mandatory IEs: notifUri, notifId, and at least one nefEventSubs
-    // entry carrying an eventId.
-    let notif_uri = match data.get("notifUri").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => return send_bad_request("notifUri is mandatory", Some("MANDATORY_IE_MISSING")),
-    };
-    let notif_id = match data.get("notifId").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => return send_bad_request("notifId is mandatory", Some("MANDATORY_IE_MISSING")),
-    };
-    let subs = match data.get("nefEventSubs").and_then(|v| v.as_array()) {
-        Some(a) if !a.is_empty() => a,
-        _ => {
-            return send_bad_request(
-                "nefEventSubs is mandatory and must be non-empty",
-                Some("MANDATORY_IE_MISSING"),
-            )
-        }
-    };
-    // One southbound leg per subscription, so exactly one event is served. Refusing
-    // a multi-event request is honest; accepting it and serving the first would be
-    // the fabricated-success shape this issue exists to remove.
-    if subs.len() > 1 {
-        return send_error(
-            501,
-            "Not Implemented",
-            "this NEF serves one event per subscription; send one nefEventSubs entry",
-            Some("UNSUPPORTED_REQUEST"),
-        );
-    }
-    let event_id = match subs[0].get("eventId").and_then(|v| v.as_str()) {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            return send_bad_request(
-                "nefEventSubs[0].eventId is mandatory",
-                Some("MANDATORY_IE_MISSING"),
-            )
-        }
-    };
-    let Some((_, monitoring_type)) = NNEF_EVENT_TO_MONITORING_TYPE
-        .iter()
-        .find(|(id, _)| *id == event_id)
-    else {
-        let supported: Vec<&str> = NNEF_EVENT_TO_MONITORING_TYPE
-            .iter()
-            .map(|(id, _)| *id)
-            .collect();
-        return send_error(
-            501,
-            "Not Implemented",
-            &format!("eventId '{event_id}' is not served by this NEF (served: {supported:?})"),
-            Some("UNSUPPORTED_REQUEST"),
-        );
-    };
-
-    // Translate into the T8 shape the one subscription handler validates. The UE
-    // identity keys are carried across verbatim so the anyUE guard and the
-    // path-injection guard apply unchanged.
-    let mut translated = serde_json::json!({
-        "notificationDestination": notif_uri,
-        "monitoringType": monitoring_type,
-    });
-    {
-        let obj = translated.as_object_mut().expect("json! built an object");
-        for key in ["supi", "msisdn", "externalId", "externalGroupId"] {
-            if let Some(value) = subs[0].get(key).or_else(|| data.get(key)) {
-                obj.insert(key.to_string(), value.clone());
-            }
-        }
-    }
-    let mut translated_request = request.clone();
-    translated_request.http.content = Some(translated.to_string());
-
-    // `notifId` is the consumer's correlation handle; it names the SUBSCRIPTION on
-    // the consumer side, so it is the natural {scsAsId} equivalent for ownership.
-    let response = handle_monitoring_subscription_create(
-        &notif_id,
-        &translated_request,
-        NorthboundApi::NnefEventExposure,
-    )
-    .await;
-    log::info!("Nnef_EventExposure subscribe: notifId={notif_id}, eventId={event_id}");
-    response
-}
-
-/// DELETE /nnef-eventexposure/v1/subscriptions/{subId} — TS 29.591 Unsubscribe.
-async fn handle_nnef_event_exposure_delete(sub_id: &str, request: &SbiRequest) -> SbiResponse {
-    // #2132: identity first, so a caller whose credentials are no identity
-    // cannot tell a 404 from a 403.
-    if let Err(refused) = monitoring_caller("Nnef_EventExposure unsubscribe", request).await {
-        return refused;
-    }
-    // Ownership is checked against the subscription's stored `scs_as_id`, which for
-    // this API is the consumer's `notifId` -- so the delete resolves it from the
-    // stored subscription rather than from the path, which carries no consumer id.
-    let scs_as_id = match nef_self().read() {
-        Ok(c) => c.subscription_find(sub_id).map(|s| s.scs_as_id),
-        Err(_) => return send_internal_error("NEF context lock poisoned"),
-    };
-    let Some(scs_as_id) = scs_as_id else {
-        return send_not_found(&format!("Subscription {sub_id} not found"), None);
-    };
-    handle_monitoring_subscription_delete(&scs_as_id, sub_id, request).await
-}
-
 /// POST /3gpp-monitoring-event/v1/{scsAsId}/subscriptions —
 /// TS 29.122 §5.3 Monitoring Event subscription create. Validates the AF
 /// request (mandatory-IE parity with udmd's `handle_ee_subscribe`),
@@ -1228,6 +1087,10 @@ fn created_subscription_id(response: &SbiResponse) -> Option<String> {
 /// #1877: remove a subscription whose 201 the AF never received, and its producer
 /// leg: the AF holds no `self` link to delete it by, so nothing else ever would.
 fn spawn_abandoned_create_removal(sub_id: String) {
+    if nnef_events::exists(&sub_id) {
+        log::warn!("Nnef_EventExposure subscription {sub_id}: its consumer went away; removed");
+        return nnef_events::end(&sub_id);
+    }
     log::warn!(
         "monitoring subscription {sub_id}: its create was abandoned by the AF after it \
          was established; removing it and its southbound leg"
@@ -1313,15 +1176,26 @@ async fn handle_monitoring_subscription_create(
         Ok(id) => id,
         Err(refused) => return refused,
     };
+    let (scs_as_id, request) = (scs_as_id.to_string(), request.clone());
+    create_detached(async move {
+        handle_monitoring_subscription_create_inner(&scs_as_id, &request, api, owner_id, None).await
+    })
+    .await
+}
+
+/// Run `create` on a task of its own, and remove what it made when the request that waits
+/// for it goes away ([`CreateAbandonGuard`]).
+async fn create_detached<F>(create: F) -> SbiResponse
+where
+    F: std::future::Future<Output = SbiResponse> + Send + 'static,
+{
     let handoff = Arc::new(Mutex::new(CreateHandoff::Pending));
     let mut guard = CreateAbandonGuard {
         handoff: handoff.clone(),
         answered: false,
     };
-    let (scs_as_id, request) = (scs_as_id.to_string(), request.clone());
     let task = spawn_detached(async move {
-        let response =
-            handle_monitoring_subscription_create_inner(&scs_as_id, &request, api, owner_id).await;
+        let response = create.await;
         CreateHandoff::finish(&handoff, &response);
         response
     });
@@ -1333,11 +1207,32 @@ async fn handle_monitoring_subscription_create(
     }
 }
 
+/// The answer to a caller that `nef.af_policy` does not let monitor what is `asked`
+/// (TS 33.501 §12.4). One answer for every reason; the log has which.
+fn policy_refusal(caller: Option<&str>, asked: &af_policy::Asked) -> Option<SbiResponse> {
+    let policies = match nef_self().read() {
+        Ok(c) => c.af_policies(),
+        Err(_) => return Some(send_internal_error("NEF context lock poisoned")),
+    };
+    let what = policies.check(caller, asked).err()?;
+    log::info!(
+        "monitoring subscription refused: {what} not covered by nef.{} for caller {caller:?}",
+        af_policy::AF_POLICY_KEY
+    );
+    Some(nextgcore_sbi::server::send_forbidden(
+        "The AF is not authorized for this monitoring request",
+        None,
+    ))
+}
+
+/// `nnef` is the part that this is in a `Nnef_EventExposure` subscription (#3019), with the
+/// limits asked for there.
 async fn handle_monitoring_subscription_create_inner(
     scs_as_id: &str,
     request: &SbiRequest,
     api: NorthboundApi,
     owner_id: Option<String>,
+    nnef: Option<(NnefLeg, report_limits::ReportLimits)>,
 ) -> SbiResponse {
     let body = match &request.http.content {
         Some(c) => c,
@@ -1410,9 +1305,12 @@ async fn handle_monitoring_subscription_create_inner(
         );
     }
 
-    // #3018: when the subscription ends by itself. TS 29.591 has no such rule.
+    // #3018: when the subscription ends by itself. TS 29.591 needs no such limit.
+    let (nnef, nnef_limits) = nnef.unzip();
+    // #3019: a change of the subscription may raise the maximum, so only the NEF counts.
+    let ask_for_max = nnef.is_none();
     let limits = match api {
-        NorthboundApi::NnefEventExposure => report_limits::ReportLimits::default(),
+        NorthboundApi::NnefEventExposure => nnef_limits.unwrap_or_default(),
         NorthboundApi::T8MonitoringEvent => {
             match report_limits::ReportLimits::of_request(&data, now_unix_secs()) {
                 Ok(limits) => limits,
@@ -1471,27 +1369,15 @@ async fn handle_monitoring_subscription_create_inner(
         .or_else(|| msisdn.map(|m| AfTarget::Msisdn(m.to_string())));
 
     // TS 33.501 §12.4: what this AF may ask for, before the UDM or the AMF is asked
-    // anything. One answer for every reason; the log has which.
-    let policies = match nef_self().read() {
-        Ok(c) => c.af_policies(),
-        Err(_) => return send_internal_error("NEF context lock poisoned"),
-    };
+    // anything.
     let asked = af_policy::Asked {
         api,
         scs_as_id,
         monitoring_type: &monitoring_type,
         body: &data,
     };
-    if let Err(what) = policies.check(owner_id.as_deref(), &asked) {
-        log::info!(
-            "monitoring subscription create refused: {what} not covered by nef.{} for caller \
-             {owner_id:?}",
-            af_policy::AF_POLICY_KEY
-        );
-        return nextgcore_sbi::server::send_forbidden(
-            "The AF is not authorized for this monitoring request",
-            None,
-        );
+    if let Some(refused) = policy_refusal(owner_id.as_deref(), &asked) {
+        return refused;
     }
 
     // Snapshot endpoint config out of the context so no lock is held across
@@ -1612,12 +1498,16 @@ async fn handle_monitoring_subscription_create_inner(
         grant.location_filters(),
         amf_uri.is_some(),
     )
-    .map(|req| with_report_limit(req, &monitoring_type, limits.max_reports));
+    .map(|req| {
+        let max = limits.max_reports.filter(|_| ask_for_max);
+        with_report_limit(req, &monitoring_type, max)
+    });
 
     // Stored before the producer is asked: it may report at once, and with a maximum of
     // one report there is no second one (#3018).
     let sub = NefMonitoringSubscription {
         establishing: true,
+        nnef,
         ..sub
     };
     let sub_id = sub.id.clone();
@@ -1780,7 +1670,8 @@ async fn handle_monitoring_subscription_delete(
         Err(_) => return send_internal_error("NEF context lock poisoned"),
     };
     let sub = match sub {
-        Some(s) if s.is_owned_by(caller_id.as_deref(), scs_as_id) => s,
+        // #3019: a leg of a `Nnef_EventExposure` subscription is no resource of its own.
+        Some(s) if s.nnef.is_none() && s.is_owned_by(caller_id.as_deref(), scs_as_id) => s,
         Some(_) => {
             log::warn!(
                 "monitoring subscription delete refused: {sub_id} is not owned by the requesting \
@@ -2360,7 +2251,11 @@ async fn handle_producer_notification(
     };
     // #3018: no more reports than the AF asked for.
     let mut last = false;
-    if let Some(reports) = notification["monitoringEventReports"].as_array_mut() {
+    let reports = match sub.northbound_api {
+        NorthboundApi::T8MonitoringEvent => "monitoringEventReports",
+        NorthboundApi::NnefEventExposure => "eventNotifs",
+    };
+    if let Some(reports) = notification[reports].as_array_mut() {
         let (granted, is_last) = match ctx.read() {
             Ok(c) => c.subscription_claim_reports(&sub.id, reports.len()),
             Err(_) => return send_internal_error("NEF context lock poisoned"),
@@ -2372,8 +2267,9 @@ async fn handle_producer_notification(
         last = is_last;
     }
     // TS 29.122 §4.4.2.3: after the last report the subscription is deleted, and the AF
-    // gets a cancellation indication.
-    let cancellation = last.then(|| cancellation_notification(&sub));
+    // gets a cancellation indication. TS 29.591 has none (#2154).
+    let cancellation = (last && sub.northbound_api == NorthboundApi::T8MonitoringEvent)
+        .then(|| cancellation_notification(&sub));
     if last {
         log::info!(
             "monitoring subscription {}: its last report, removed",
@@ -2390,9 +2286,22 @@ async fn handle_producer_notification(
             let uri = producer_uri(southbound.producer);
             drop(spawn_detached(southbound_unsubscribe(uri, southbound)));
         }
+        if let Some(leg) = &sub.nnef {
+            nnef_events::leg_finished(&leg.subscription);
+        }
     }
     let destination = sub.notification_destination.clone();
     let (sub_id, api) = (sub.id.clone(), sub.northbound_api);
+    if let Some(leg) = &sub.nnef {
+        let mut held = |c: &NefContext| c.nnef_hold(leg, &sub_id, notification.take());
+        match ctx.read().ok().and_then(|c| held(&c)) {
+            Some(now) => notification = now,
+            None => {
+                nnef_events::leg_finished(&leg.subscription);
+                return SbiResponse::no_content();
+            }
+        }
+    }
     af_delivery::send(&sub_id, api, destination.clone(), notification);
     if let Some(cancellation) = cancellation {
         af_delivery::send(&sub_id, api, destination, cancellation);
@@ -2681,9 +2590,12 @@ fn remove_ended_subscriptions(now: u64) -> Vec<SouthboundRef> {
             southbound_reconcile::owe(leg.clone());
             legs.push(leg.clone());
         }
-        if sub.has_expired(now) {
+        if sub.has_expired(now) || sub.nnef.is_some() {
             if let Ok(c) = nef_self().read() {
                 c.subscription_remove(&sub.id);
+            }
+            if let Some(leg) = &sub.nnef {
+                nnef_events::leg_finished(&leg.subscription);
             }
         } else {
             remove_and_tell_af(&sub.id);
@@ -2981,6 +2893,10 @@ fn remove_and_tell_af(sub_id: &str) {
              indication to send its consumer",
             sub.id
         );
+        // #3019: an event less is not what the consumer asked for, so all of it ends.
+        if let Some(leg) = &sub.nnef {
+            nnef_events::end(&leg.subscription);
+        }
         return;
     }
     let notification = cancellation_notification(&sub);
@@ -3717,18 +3633,20 @@ pub(crate) fn producer_uri(producer: SouthboundProducer) -> Option<String> {
 /// (#1877). It used to be tried once and only logged.
 ///
 /// #2086: the DELETE is owed (and persisted) before it is sent, and settled once
-/// delivered, so a restart in between still sends it.
-async fn southbound_unsubscribe(producer_uri: Option<String>, southbound: SouthboundRef) {
+/// delivered, so a restart in between still sends it. Returns whether it was delivered.
+async fn southbound_unsubscribe(producer_uri: Option<String>, southbound: SouthboundRef) -> bool {
     if southbound_reconcile::owe(southbound.clone()) {
         if let Ok(c) = nef_self().read() {
             c.persist_now();
         }
     }
-    if try_southbound_unsubscribe(producer_uri, &southbound).await {
+    let delivered = try_southbound_unsubscribe(producer_uri, &southbound).await;
+    if delivered {
         southbound_reconcile::settle(&southbound);
     } else {
         southbound_reconcile::park(southbound);
     }
+    delivered
 }
 
 /// One DELETE of the southbound producer subscription: whether the producer
@@ -3787,7 +3705,8 @@ pub(crate) async fn try_southbound_unsubscribe(
 /// `AmfEventReport.type` and `MonitoringReport.eventType` are mandatory).
 /// `not_reachable`: an AMF reachability report whose state is not REACHABLE
 /// (UNREACHABLE, REGULATORY_ONLY or absent), which is no UE_REACHABILITY event
-/// (issue #1443). nefd
+/// (issue #1443). `no_location`: a location report for a UE_MOBILITY event that does not say
+/// where the UE is (#3019). nefd
 /// serves `/metrics` only in a `demo-d445a-fl-t8` build with that demo on
 /// (nextgsim#480); otherwise this is read in-process (tests). Every drop is also
 /// logged.
@@ -3911,8 +3830,8 @@ fn build_monitoring_notification(
         .map(|t| (t.member(), serde_json::json!(t.value())));
 
     let mut reports = Vec::new();
-    // #2154: each forwarded report's producer timestamp, for the TS 29.591 shape.
-    let mut times = Vec::new();
+    // #2154: the producer's reports that are forwarded, for the TS 29.591 shape.
+    let mut forwarded = Vec::new();
     let report_list = producer_body
         .get("reportList")
         .and_then(|v| v.as_array())
@@ -4002,57 +3921,18 @@ fn build_monitoring_notification(
             out[*member] = value.clone();
         }
         reports.push(out);
-        times.push(
-            report
-                .get("timeStamp")
-                .and_then(|t| t.as_str())
-                .map(str::to_string),
-        );
+        forwarded.push(report);
     }
     if reports.is_empty() {
         return None;
     }
     if sub.northbound_api == NorthboundApi::NnefEventExposure {
-        return Some(nnef_event_exposure_notif(sub, &times));
+        return nnef_events::notification(sub, &forwarded);
     }
     Some(serde_json::json!({
         "subscription": self_link,
         "monitoringEventReports": reports,
     }))
-}
-
-/// #2154 (R42 on #2152): the TS 29.591 `NefEventExposureNotif` for a
-/// Nnef_EventExposure subscriber: `notifId` (the consumer's, stored as the
-/// subscription's `scs_as_id`) and one `NefEventNotification` per forwarded
-/// report, each its `event` and `timeStamp` (both mandatory). The `event` is
-/// the eventId the consumer subscribed to, the T8 MonitoringType mapped back
-/// ([`NNEF_EVENT_TO_MONITORING_TYPE`]); `NefEvent` admits it through its
-/// free-form string branch.
-///
-/// Ceiling, documented in nef.md: TS 29.591 defines no member for a location,
-/// a reachability or a loss-of-connectivity report, so the notification says
-/// which event occurred and when, and nothing more. The T8 API carries the
-/// report itself.
-fn nnef_event_exposure_notif(
-    sub: &NefMonitoringSubscription,
-    times: &[Option<String>],
-) -> serde_json::Value {
-    let event = NNEF_EVENT_TO_MONITORING_TYPE
-        .iter()
-        .find(|(_, t8)| *t8 == sub.monitoring_type)
-        .map(|(id, _)| *id)
-        .unwrap_or(sub.monitoring_type.as_str());
-    let now = nextgcore_sbi::datetime::epoch_to_rfc3339(now_unix_secs());
-    let notifs: Vec<serde_json::Value> = times
-        .iter()
-        .map(|t| {
-            serde_json::json!({
-                "event": event,
-                "timeStamp": t.clone().unwrap_or_else(|| now.clone()),
-            })
-        })
-        .collect();
-    serde_json::json!({ "notifId": sub.scs_as_id, "eventNotifs": notifs })
 }
 
 /// POST a notification to the AF's notificationDestination, once and with bounded
@@ -5876,13 +5756,12 @@ mod tests {
                 for token in [None, Some(other.as_str())] {
                     for path in [&path, &nnef] {
                         assert_eq!(send("DELETE", path, token).await.status, 404, "{path}");
+                        assert_eq!(send("GET", path, token).await.status, 404, "{path}");
                         // Not served by this NEF, for the owner either.
-                        for method in ["PUT", "PATCH"] {
-                            assert_eq!(send(method, path, token).await.status, 405);
-                        }
+                        assert_eq!(send("PATCH", path, token).await.status, 405);
                     }
-                    assert_eq!(send("GET", &path, token).await.status, 404);
-                    assert_eq!(send("GET", &nnef, token).await.status, 405);
+                    assert_eq!(send("PUT", &path, token).await.status, 405);
+                    assert_eq!(send("PUT", &nnef, token).await.status, 404);
                 }
                 assert_eq!(send("GET", &path, Some(&own)).await.status, 200);
                 assert!(stored().is_some(), "still the owner's");
@@ -5949,8 +5828,8 @@ mod tests {
                 let nnef = SbiRequest::post("/nnef-eventexposure/v1/subscriptions")
                     .with_json_body(&serde_json::json!({
                         "notifUri": "http://af.example.com/cb", "notifId": "n",
-                        "nefEventSubs": [{ "eventId": "LOCATION_REPORT",
-                            "eventFilter": { "supi": "imsi-001010000000001" } }],
+                        "eventsSubs": [{ "event": "UE_MOBILITY",
+                            "eventFilter": { "tgtUe": { "supis": ["imsi-001010000000001"] } } }],
                     }))
                     .unwrap();
                 for request in [
@@ -8238,90 +8117,6 @@ mod tests {
         }
     }
 
-    /// **Issue #111, criterion 2.** The advertised `Nnef_EventExposure` subscribe
-    /// works, and an event this NEF cannot serve is refused BY NAME rather than
-    /// accepted.
-    #[test]
-    fn nnef_event_exposure_subscribe_is_served_and_unsupported_events_are_refused() {
-        let _guard = lock_globals();
-        reset_context();
-        set_producers(None, None);
-
-        let body = serde_json::json!({
-            "notifUri": "http://af.example.com:8080/notifications",
-            "notifId": "af-corr-1",
-            "nefEventSubs": [{ "eventId": "LOCATION_REPORT", "supi": "imsi-001010000000001" }],
-        });
-        let request = SbiRequest::post("/nnef-eventexposure/v1/subscriptions")
-            .with_json_body(&body)
-            .expect("serialize");
-        let response = block_on(nef_sbi_request_handler(request));
-        assert_eq!(
-            response.status, 201,
-            "the advertised operation must be served"
-        );
-        let location = response
-            .http
-            .get_header("location")
-            .expect("201 must carry Location")
-            .clone();
-        assert!(
-            location.starts_with("/nnef-eventexposure/v1/subscriptions/"),
-            "the created resource must live under the API it was created on, got {location}"
-        );
-
-        // The subscription really exists and is DELETE-able through the same API.
-        let sub_id = location.rsplit('/').next().unwrap().to_string();
-        // #2154: and it is recorded as made on Nnef_EventExposure, which decides
-        // the shape of its notifications.
-        assert_eq!(
-            nef_self()
-                .read()
-                .unwrap()
-                .subscription_find(&sub_id)
-                .map(|s| s.northbound_api),
-            Some(NorthboundApi::NnefEventExposure)
-        );
-        let delete = SbiRequest::delete(format!("/nnef-eventexposure/v1/subscriptions/{sub_id}"));
-        assert_eq!(block_on(nef_sbi_request_handler(delete)).status, 204);
-
-        // An eventId outside the served set is 501 naming it -- not a 201 for an
-        // event that would never fire.
-        let unsupported = serde_json::json!({
-            "notifUri": "http://af.example.com:8080/notifications",
-            "notifId": "af-corr-2",
-            "nefEventSubs": [{ "eventId": "PDN_CONNECTIVITY_STATUS", "supi": "imsi-001010000000001" }],
-        });
-        let request = SbiRequest::post("/nnef-eventexposure/v1/subscriptions")
-            .with_json_body(&unsupported)
-            .expect("serialize");
-        let response = block_on(nef_sbi_request_handler(request));
-        assert_eq!(response.status, 501);
-        assert!(
-            response
-                .http
-                .content
-                .as_deref()
-                .unwrap_or("")
-                .contains("PDN_CONNECTIVITY_STATUS"),
-            "the refusal must name the event so the consumer knows what to change"
-        );
-
-        // Mandatory IEs are enforced.
-        for missing in ["notifUri", "notifId", "nefEventSubs"] {
-            let mut partial = body.clone();
-            partial.as_object_mut().unwrap().remove(missing);
-            let request = SbiRequest::post("/nnef-eventexposure/v1/subscriptions")
-                .with_json_body(&partial)
-                .expect("serialize");
-            assert_eq!(
-                block_on(nef_sbi_request_handler(request)).status,
-                400,
-                "a body with no {missing} must be rejected"
-            );
-        }
-    }
-
     /// **Issue #111, criterion 4.** A monitoring create whose southbound producer
     /// cannot be reached does NOT return 201.
     ///
@@ -9577,7 +9372,7 @@ mod tests {
                         "/nnef-eventexposure/v1/subscriptions/{id}"
                     )));
                     let response = TEST_NORTHBOUND_AUTH
-                        .scope(enforced, handle_nnef_event_exposure_delete(id, &del))
+                        .scope(enforced, nnef_events::route("DELETE", Some(id), &del))
                         .await;
                     assert_eq!(response.status, 403, "{id}: {:?}", response.http.content);
                 }

@@ -113,9 +113,9 @@ async fn the_scp_finds_the_udr() {
     let of_udr = SbiResponse::with_status(404)
         .with_body(r#"{"cause":"DATA_NOT_FOUND"}"#, "application/problem+json");
     for (from, status) in [
-        (from_scp(400, "NF_DISCOVERY_FAILURE"), 503),
-        (from_scp(404, "DATA_NOT_FOUND"), 503),
-        (from_scp(504, "TARGET_NF_NOT_REACHABLE"), 503),
+        (from_scp(400, "NF_DISCOVERY_FAILURE"), 504),
+        (from_scp(404, "DATA_NOT_FOUND"), 504),
+        (from_scp(504, "TARGET_NF_NOT_REACHABLE"), 504),
         (of_udr, 404),
     ] {
         let why = cause(&from);
