@@ -3390,6 +3390,7 @@ async fn restore_udm_registration(
             &guami.mnc,
             &guami.amf_id,
             None,
+            None,
         )
         .await;
         let Err(e) = restored else {
@@ -9985,6 +9986,8 @@ impl NgapServer {
         }
         state.amf_ue.served_elsewhere = false;
         state.amf_ue.handed_over_event_subscriptions.clear();
+        // Its subscription can have put it into another group, of which reports are asked for.
+        self.location_reporting_due(amf_ue_ngap_id);
         // TS 33.501 §6.12.3: a new 5G-GUTI in every registration procedure. An initial
         // registration has its own already.
         if update {
@@ -10139,6 +10142,12 @@ impl NgapServer {
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
                     .await?;
+            }
+            // The parameters for the UE go once it has answered. Without an Initial Context
+            // Setup nothing else says that they are due.
+            let waits = |state: &mut UeNasContext| state.waits_for_information();
+            if self.ue_auth_state.with_mut(amf_ue_ngap_id, waits) == Some(true) {
+                self.ue_information_due.insert(amf_ue_ngap_id);
             }
             log::info!(
                 "Registration Accept (update) sent to UE {amf_ue_ngap_id} \
@@ -27017,6 +27026,7 @@ async fn register_with_udm_uecm(
         guami_mnc,
         amf_id_hex,
         Some(amf_ue.registration_type),
+        amf_ue.pei.as_deref(),
     )
     .await?;
     amf_ue.uecm_dereg_token = Some(dereg_token);
@@ -29435,6 +29445,8 @@ mod tests {
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod emergency_pei_tests;
+    /// #2833: event subscriptions for a group of UEs.
+    mod event_group_tests;
     /// What follows when the authentication of a UE fails.
     mod failed_authentication_tests;
     mod handler_tests;
@@ -36006,6 +36018,8 @@ mod tests {
             puts.lock().expect("puts").clear();
             let mut ue = AmfUe::new(7_753_098, 0);
             ue.registration_type = registration_type;
+            // #2790: and which device it uses, when that is known.
+            ue.pei = initial.then(|| "imeisv-1234567890123456".to_string());
             let port = addr.port();
             register_with_udm_uecm(
                 &mut ue,
@@ -36026,6 +36040,8 @@ mod tests {
                 let told = told.then_some(serde_json::Value::Bool(true));
                 assert_eq!(ind, told, "type {registration_type}");
             }
+            let told = puts[0].get("pei").and_then(serde_json::Value::as_str);
+            assert_eq!(told, ue.pei.as_deref());
         }
 
         // A refused PUT leaves the previous token in place.
@@ -45647,14 +45663,14 @@ mod tests {
     /// location fire, and one such fire landing while this test fills the map took
     /// the last slot ("left: Refused" at `imsi-b{MAX-1}`). The fire points run in
     /// hundreds of tests that do not take `CONTEXT_GUARD`, so no lock can keep them
-    /// out; `event_subscriptions_matching_ue` matches no group subscription, so no
-    /// sibling's fire can reach this one.
+    /// out; no UE of another test is in this group, so no sibling's fire can reach
+    /// this one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn max_reports_counts_are_not_evicted_1832() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         crate::context::amf_context_init(64, 1024, 4096);
         let (sink, _rx, resp, sub_id) = subscription_1832(
-            Some("group:1832-bound-group"),
+            Some("group:00001832-001-01-0A"),
             "1832-bound",
             serde_json::json!([{ "type": "LOCATION_REPORT" }]),
             serde_json::json!({ "trigger": "CONTINUOUS", "maxReports": 1 }),

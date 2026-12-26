@@ -13,17 +13,13 @@
 //! am-data body byte-identical to the UDR response (the matched-sim
 //! default-safety mechanism).
 //!
-//! HONESTY MARKER (no silent scope inflation): this item makes the
-//! protected-payload PRODUCTION real (the MAC + counter + expected-XMAC
-//! seeding), NOT the async delivery. The spec-primary UPU vehicle —
-//! Nudm_SDM_Notification AFTER registration (TS 33.501 §6.15.2.1 step 5) — is
-//! DEFERRED until udmd grows SDM data-change-notification machinery, which it
-//! has none of today. Only the am-data-attribute delivery path is implemented
-//! here.
+//! A change of the data while the UE is registered goes to it in a
+//! Nudm_SDM_Notification (TS 33.501 §6.15.2.1 step 5, #2790, `sdm_udr::information`).
 
 use crate::context::{udm_self, UpuConfig};
 use crate::sbi_path::udm_ausf_send_upu_protect;
-use crate::sor::now_rfc3339;
+use crate::sdm_udr::information;
+use crate::sor::{now_rfc3339, Unprotected};
 
 /// Resolve the UE-Parameters-Update source for an am-data body (TS 33.501
 /// §6.15.2.1 / F-05 step 1). Precedence:
@@ -134,102 +130,116 @@ pub(crate) async fn inject_upu_info(
     };
 
     // No UPU source anywhere → byte-identical passthrough (default-safe).
-    let (upu_data_list, ack_ind) = match resolve_upu_source(&am_data, config) {
-        Some(source) => source,
-        None => return raw,
-    };
-
-    // Fail-closed: from here a `upuDataList` must never leave without a matching
-    // `upuMacIausf`. Drop any UDR-provisioned (unprotected) upuInfo up front; it
-    // is re-added only after the AUSF returns the MAC.
-    if let Some(obj) = am_data.as_object_mut() {
-        obj.remove("upuInfo");
-    }
-
-    let upu_info_request = serde_json::json!({
-        "upuDataList": upu_data_list,
-        "upuAckInd": ack_ind,
-    });
-
-    // TS 33.501 §6.15.2.1: the UDM SHALL invoke Nausf_UPUProtection. 33.501
-    // defines NO unprotected delivery path, so any AUSF failure means WITHHOLD
-    // (fail-closed) — never emit an unprotected UPU data list.
-    let ausf_response =
-        match udm_ausf_send_upu_protect(supi, ausf_instance_id.as_deref(), &upu_info_request).await
-        {
-            Ok(resp) if resp.is_success() => resp,
-            Ok(resp) => {
-                log::warn!(
-                    "[{supi}] Nausf_UPUProtection returned {} — withholding upuInfo \
-                     (fail-closed, TS 33.501 §6.15.2.1)",
-                    resp.status
-                );
-                return withhold(am_data);
-            }
-            Err(e) => {
-                log::warn!(
-                    "[{supi}] Nausf_UPUProtection call failed: {e} — withholding upuInfo \
-                     (fail-closed, TS 33.501 §6.15.2.1)"
-                );
-                return withhold(am_data);
-            }
+    let Some((upu_data_list, ack_ind)) = resolve_upu_source(&am_data, config) else {
+        // An `upuInfo` without a list cannot be protected.
+        return match am_data.get("upuInfo") {
+            Some(_) => withhold(am_data),
+            None => raw,
         };
-
-    let security_info: serde_json::Value = match ausf_response
-        .http
-        .content
-        .as_deref()
-        .and_then(|b| serde_json::from_str(b).ok())
-    {
-        Some(value) => value,
-        None => {
-            log::warn!(
-                "[{supi}] UPUProtection response had no parseable UpuSecurityInfo — withholding"
-            );
-            return withhold(am_data);
-        }
     };
 
-    let Some(upu_info) = build_upu_info(&upu_data_list, ack_ind, &security_info, &now_rfc3339())
-    else {
-        log::warn!("[{supi}] UpuSecurityInfo missing upuMacIausf/counterUpu — withholding");
-        return withhold(am_data);
-    };
-
-    // §6.15.2.1 step 6: pin the expected UPU-XMAC-I_UE for the F-06 ack verify.
-    if ack_ind {
-        store_expected_xmac(supi, &security_info);
-    }
-
-    if let Some(obj) = am_data.as_object_mut() {
-        obj.insert("upuInfo".to_string(), upu_info);
+    // Fail-closed: a `upuDataList` must never leave without a matching `upuMacIausf`. What
+    // the UDR gave (unprotected) is replaced, or dropped.
+    match protect(supi, &upu_data_list, ack_ind, ausf_instance_id.as_deref()).await {
+        Ok(upu_info) => am_data["upuInfo"] = upu_info,
+        Err(_) => return withhold(am_data),
     }
     serde_json::to_string(&am_data).unwrap_or_else(|_| withhold(am_data.clone()))
 }
 
-/// F-05 entry point called from `handle_get_am_data`: reads the udmd `upu`
-/// config + this UE's authenticating AUSF from the process-global context (in a
-/// short guard scope, never held across the AUSF await — the
-/// nf-context-lock-deadlocks learning), then delegates to `inject_upu_info`.
+/// The protected `UpuInfo` of `upu_data_list` for `supi`. The expected acknowledgement is
+/// kept when one is asked for.
 ///
-/// HONESTY MARKER: only the am-data-attribute UPU delivery is implemented;
-/// notification-driven UPU (Nudm_SDM_Notification post-registration, TS 33.501
-/// §6.15.2.1 step 5) is DEFERRED until udmd grows SDM notifications.
-pub async fn maybe_inject_upu_info(supi: &str, raw: String) -> String {
-    let (config, ausf_instance_id) = {
-        let ctx = udm_self();
-        let guard = match ctx.read() {
-            Ok(guard) => guard,
-            Err(_) => return raw,
-        };
-        (
-            guard.upu_config(),
-            guard
-                .ue_find_by_supi(supi)
-                .and_then(|ue| ue.ausf_instance_id),
-        )
+/// TS 33.501 §6.15.2.1: the UDM SHALL invoke Nausf_UPUProtection. 33.501 defines NO
+/// unprotected delivery path, so without the MAC of the AUSF there is no `UpuInfo`.
+async fn protect(
+    supi: &str,
+    upu_data_list: &serde_json::Value,
+    ack_ind: bool,
+    ausf_instance_id: Option<&str>,
+) -> Result<serde_json::Value, Unprotected> {
+    let request = serde_json::json!({
+        "upuDataList": upu_data_list,
+        "upuAckInd": ack_ind,
+    });
+    let sent = udm_ausf_send_upu_protect(supi, ausf_instance_id, &request).await;
+    let security = crate::sor::security_info("Nausf_UPUProtection", sent)?;
+    let upu_info = build_upu_info(upu_data_list, ack_ind, &security, &now_rfc3339());
+    let upu_info = upu_info.ok_or_else(|| {
+        log::warn!("UpuSecurityInfo missing upuMacIausf/counterUpu — withholding");
+        Unprotected::Refused
+    })?;
+    // §6.15.2.1 step 6: pin the expected UPU-XMAC-I_UE for the F-06 ack verify.
+    if ack_ind {
+        store_expected_xmac(supi, &security);
+    }
+    Ok(upu_info)
+}
+
+/// The parameters configured for all, and the AUSF that authenticated `supi`. Nothing when
+/// the context cannot be read. (A short guard scope, never held across the AUSF await.)
+fn config_and_ausf(supi: &str) -> (Option<UpuConfig>, Option<String>) {
+    let Ok(context) = udm_self().read().map(|context| {
+        let ue = context.ue_find_by_supi(supi);
+        (context.upu_config(), ue.and_then(|ue| ue.ausf_instance_id))
+    }) else {
+        return (None, None);
     };
-    inject_upu_info(supi, raw, config, ausf_instance_id).await
+    context
+}
+
+/// Whether there are parameters for a UE with the `am_data` of the UDR.
+pub(crate) fn has_source(am_data: &serde_json::Value) -> bool {
+    let config = udm_self()
+        .read()
+        .ok()
+        .and_then(|context| context.upu_config());
+    resolve_upu_source(am_data, config).is_some()
+}
+
+/// The protected `UpuInfo` for `supi` in the device `pei`, with the `am_data` of the UDR:
+/// `None` when there are no parameters for it, or it acknowledged them.
+pub(crate) async fn protect_for(
+    supi: &str,
+    am_data: &serde_json::Value,
+    pei: Option<String>,
+) -> Result<Option<serde_json::Value>, Unprotected> {
+    let (config, ausf) = config_and_ausf(supi);
+    let Some((list, ack_ind)) = resolve_upu_source(am_data, config) else {
+        return Ok(None);
+    };
+    if information::has_parameters(supi, &list, pei.as_deref()) {
+        return Ok(None);
+    }
+    let upu_info = protect(supi, &list, ack_ind, ausf.as_deref()).await?;
+    if ack_ind {
+        information::parameters_sent(supi, &list, pei);
+    }
+    Ok(Some(upu_info))
+}
+
+/// F-05 entry point: `inject_upu_info` with the parameters configured for all and the AUSF
+/// that authenticated the UE. Parameters that the UE acknowledged in the device it uses are
+/// left out (#2790).
+pub async fn maybe_inject_upu_info(supi: &str, raw: String) -> String {
+    let (config, ausf_instance_id) = config_and_ausf(supi);
+    let am_data: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+    if !am_data.is_object() {
+        return raw;
+    }
+    let Some((list, ack_ind)) = resolve_upu_source(&am_data, config.clone()) else {
+        information::forget_acknowledged(supi).await;
+        return inject_upu_info(supi, raw, config, ausf_instance_id).await;
+    };
+    let pei = information::device(supi).await;
+    if information::has_parameters(supi, &list, pei.as_deref()) {
+        return withhold(am_data);
+    }
+    let body = inject_upu_info(supi, raw, config, ausf_instance_id).await;
+    if ack_ind {
+        information::parameters_sent(supi, &list, pei);
+    }
+    body
 }
 
 #[cfg(test)]

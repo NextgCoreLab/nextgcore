@@ -421,6 +421,7 @@ impl NgapServer {
         let lacks_subscription = state.from_amf == super::peer_handover::FromAmf::Arrived
             && state.amf_ue.am_data.is_none();
         let purge = self.await_udm_purge(&supi);
+        let pei = state.amf_ue.pei.clone();
         self.sbi_offload.spawn(async move {
             if let Some(purge) = purge {
                 super::udm_purge_ended(purge).await;
@@ -436,6 +437,7 @@ impl NgapServer {
                     &uecm_mnc,
                     &uecm_amf_id,
                     None,
+                    pei.as_deref(),
                 )
             })
             .await;

@@ -6,6 +6,7 @@
 //! - Subscription management
 //! - UE context management (AMF/SMF registration)
 
+use crate::sdm_udr::information;
 use crate::{
     timer_manager, timer_type_to_timer_id, udm_context_final, udm_context_init, udm_sbi_close,
     udm_sbi_open, udm_self, SbiServerConfig, UdmEeSubscription, UdmEvent, UdmSdmSubscription,
@@ -932,6 +933,15 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
                     .is_some_and(|supi| crate::sdm_udr::token_matches(supi, cb.token))
             },
         ),
+        // #2979: the UDR's DataRestorationNotification.
+        nextgcore_sbi::server::OAuth2CallbackExemption::new(
+            "POST",
+            format!(
+                "/nudm-callback/v1/{}/{{token}}",
+                crate::data_restoration::SEGMENT
+            ),
+            |cb| crate::data_restoration::token_matches(cb.token),
+        ),
     ]
 }
 
@@ -1324,6 +1334,12 @@ async fn route_nudm_callback(
             crate::sdm_udr::handle_udr_data_change(supi, token, request).await
         }
         ([_, "v1", _, crate::sdm_udr::UDR_DATA_CHANGE_SEGMENT, _], _) => {
+            unmatched(Some(&["POST"]), method, uri)
+        }
+        ([_, "v1", crate::data_restoration::SEGMENT, token], "POST") => {
+            crate::data_restoration::handle(token, request)
+        }
+        ([_, "v1", crate::data_restoration::SEGMENT, _], _) => {
             unmatched(Some(&["POST"]), method, uri)
         }
         _ => unmatched(None, method, uri),
@@ -2273,6 +2289,7 @@ pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse
 
     // udmd-08: forward query params (plmn-id, dataset-names, supported-features).
     let params = sdm_query_params(request);
+    let marks = information::marks(supi);
     let udr_result = if params.is_empty() {
         crate::udm_nudr_dr_send_provisioned_data_get(supi, "am-data", 0, 0).await
     } else {
@@ -2291,13 +2308,9 @@ pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse
             // Wave-6 F-05: symmetrically inject a protected UE-Parameters-Update
             // payload (upuInfo) when a UPU source is configured, via
             // Nausf_UPUProtection (TS 33.501 §6.15.2.1, same fail-closed rule).
-            // NOTE: only the am-data-attribute UPU delivery is implemented here;
-            // notification-driven UPU (Nudm_SDM_Notification post-registration,
-            // §6.15.2.1 step 5) is DEFERRED until udmd grows SDM notifications.
             let mut response = SbiResponse::with_status(200);
             if let Some(body) = udr_response.http.content {
-                let body = crate::sor::maybe_inject_sor_info(supi, body).await;
-                let body = crate::upu::maybe_inject_upu_info(supi, body).await;
+                let body = information::protected_am_data(supi, body, marks).await;
                 response = response.with_body(body, "application/json");
             }
             response
@@ -2395,11 +2408,23 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
         // subset of the data sets udrd might grow, so forwarding "everything" would
         // silently start returning members this UDM has not agreed to serve.
         params.insert("dataset-names".to_string(), provisioned.join(","));
+        let marks = information::marks(supi);
         match crate::udm_nudr_dr_send_provisioned_data_get_with_params(supi, "", &params).await {
             Ok(resp) if resp.is_success() => {
                 let body = resp.http.content.as_deref().unwrap_or_default();
                 match serde_json::from_str(body) {
-                    Ok(serde_json::Value::Object(map)) => sets.extend(map),
+                    Ok(serde_json::Value::Object(map)) => {
+                        sets.extend(map);
+                        // #2790: as in `handle_get_am_data`.
+                        if let Some(am_data) = sets.get("amData") {
+                            let body = am_data.to_string();
+                            let body = information::protected_am_data(supi, body, marks).await;
+                            sets.insert(
+                                "amData".to_string(),
+                                serde_json::from_str(&body).unwrap_or_default(),
+                            );
+                        }
+                    }
                     _ => {
                         log::error!("[{supi}] UDR combined provisioned-data is not an object");
                         return nextgcore_sbi::server::send_service_unavailable(
@@ -3829,7 +3854,16 @@ pub async fn handle_sor_ack(supi: &str, request: &SbiRequest) -> SbiResponse {
 /// udmd#1: Nudm_Sdm UpuAck (TS 29.503 5.2.2.6, PUT /am-data/upu-ack).
 pub async fn handle_upu_ack(supi: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("UPU Ack: SUPI={supi}");
-    handle_ack_info(supi, request, "UPU")
+    let context = udm_self().read().ok().and_then(|c| c.ue_find_by_supi(supi));
+    let sent = context.and_then(|ue| ue.upu_sent);
+    let answer = handle_ack_info(supi, request, "UPU");
+    // A 204 with an acknowledgement outstanding: it was verified, or the UE not reached.
+    let body = request.http.content.as_deref().unwrap_or_default();
+    let ack: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    if let (Some(sent), 204, false) = (sent, answer.status, ack["ueNotReachable"] == true) {
+        information::acknowledged(supi, sent).await;
+    }
+    answer
 }
 
 /// Constant-time byte-slice comparison (fold-XOR over all bytes), the same
@@ -5038,7 +5072,7 @@ async fn register_with_nrf(
 /// wrapper because the operator knobs come from the process-global context,
 /// which the callers here already have and the library builder should not reach
 /// into.
-fn build_udm_nf_profile(
+pub(crate) fn build_udm_nf_profile(
     nf_instance_id: &str,
     sbi_addr: &str,
     sbi_port: u16,
@@ -5048,7 +5082,13 @@ fn build_udm_nf_profile(
         .read()
         .map(|ctx| ctx.nf_profile_config())
         .unwrap_or_default();
-    crate::sbi_path::build_udm_nf_profile(nf_instance_id, sbi_addr, sbi_port, scheme, &config)
+    crate::data_restoration::subscribed(crate::sbi_path::build_udm_nf_profile(
+        nf_instance_id,
+        sbi_addr,
+        sbi_port,
+        scheme,
+        &config,
+    ))
 }
 
 pub(crate) async fn register_with_nrf_id(

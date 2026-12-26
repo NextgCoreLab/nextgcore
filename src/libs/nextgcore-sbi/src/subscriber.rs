@@ -4,10 +4,14 @@
 //! itself compares them the same way. [`ServedSubscribers`] is the setting of the producer.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::client::InstanceFilter;
+use crate::context::NfInstance;
+use crate::delegated::{Factor, Wanted};
 use crate::types::NfType;
 
 /// The entries of the list `name` of `v`. An empty list counts as absent (`minItems: 1`).
@@ -75,6 +79,39 @@ pub fn infos_at<'a>(profile: &'a Value, name: &str) -> Vec<(String, &'a Value)> 
     single.into_iter().chain(entries).collect()
 }
 
+/// Of `profile` what [`Subscriber::is_served_by`] reads, for [`NfInstance::subscriber_info`].
+/// `None` when it says nothing about subscribers.
+pub fn of_profile(profile: &Value) -> Option<Value> {
+    let name = subscriber_info_name(profile);
+    let names = [format!("{name}List"), name];
+    let of: Map<String, Value> = names
+        .into_iter()
+        .filter_map(|name| Some((name.clone(), profile.get(&name)?.clone())))
+        .collect();
+    if of.is_empty() {
+        return None;
+    }
+    let mut of = Value::Object(of);
+    of["nfType"] = profile["nfType"].clone();
+    Some(of)
+}
+
+/// The Routing Indicator of a SUCI, `suci-0-<mcc>-<mnc>-<routing indicator>-...` or
+/// `suci-<type>-<home network>-<routing indicator>-<scheme>-<key>-<output>` (TS 29.571
+/// `SupiOrSuci`). The home network of the second form can have a `-`.
+fn routing_indicator_of(suci: &str) -> Option<&str> {
+    let parts: Vec<&str> = suci.split('-').collect();
+    let is_one = |at: usize| {
+        let part = |at: usize| parts.get(at).copied().unwrap_or_default();
+        is_routing_indicator(part(at)) && part(at + 1).len() == 1 && is_number(part(at + 2))
+    };
+    let at = match *parts.get(1)? {
+        "0" => Some(4).filter(|at| is_one(*at)),
+        _ => (3..parts.len()).find(|at| is_one(*at)),
+    };
+    parts.get(at?).copied()
+}
+
 /// Whom a producer is looked for. An attribute that is `None` is not compared.
 ///
 /// Not `Debug`: a subscriber's identity goes into no log.
@@ -86,7 +123,62 @@ pub struct Subscriber<'a> {
     pub routing_indicator: Option<&'a str>,
 }
 
-impl Subscriber<'_> {
+impl<'a> Subscriber<'a> {
+    /// The one that `ue_id` names, a SUPI, a GPSI or a SUCI as in the path of a request. Of a
+    /// SUCI only the Routing Indicator is known. Any other text names nobody.
+    pub fn named(ue_id: &'a str) -> Self {
+        let mut named = Self::default();
+        match ue_id.split_once('-').map(|(kind, _)| kind) {
+            Some("imsi" | "nai" | "gci" | "gli") => named.supi = Some(ue_id),
+            Some("msisdn" | "extid") => named.gpsi = Some(ue_id),
+            Some("suci") => named.routing_indicator = routing_indicator_of(ue_id),
+            _ => {}
+        }
+        named
+    }
+
+    /// For the choice of a UDM: with the default Routing Indicator it can be any (TS 23.501
+    /// §6.3.8). The default is "0" (TS 23.003 §2.2B).
+    pub fn at_a_udm(mut self) -> Self {
+        self.routing_indicator = self.routing_indicator.filter(|v| *v != "0");
+        self
+    }
+
+    /// Whether `nf`, found by a discovery, serves the subscriber.
+    pub fn is_served_at(&self, nf: &NfInstance) -> bool {
+        let info = nf.subscriber_info.as_ref();
+        info.is_none_or(|info| self.is_served_by(info))
+    }
+
+    /// `wanted`, for the subscriber.
+    pub fn add_to(&self, wanted: Wanted) -> Wanted {
+        [
+            (Factor::RoutingIndicator, self.routing_indicator),
+            (Factor::Supi, self.supi),
+            (Factor::Gpsi, self.gpsi),
+        ]
+        .into_iter()
+        .fold(wanted, |wanted, (factor, value)| {
+            wanted.with(factor, value.unwrap_or_default())
+        })
+    }
+
+    /// For [`crate::client::SbiClient::with_failover_among`]: the instances that serve the
+    /// subscriber.
+    pub fn instances(&self) -> InstanceFilter {
+        let owned = |v: Option<&str>| v.map(str::to_string);
+        let (supi, gpsi) = (owned(self.supi), owned(self.gpsi));
+        let routing_indicator = owned(self.routing_indicator);
+        Arc::new(move |nf| {
+            let subscriber = Subscriber {
+                supi: supi.as_deref(),
+                gpsi: gpsi.as_deref(),
+                routing_indicator: routing_indicator.as_deref(),
+            };
+            subscriber.is_served_at(nf)
+        })
+    }
+
     /// Whether the NF of `profile` serves the subscriber: one entry of its subscriber data
     /// covers it in all that is asked for (TS 29.510 Table 6.2.3.2.3.1-1). A profile without
     /// such data serves everybody.
@@ -326,8 +418,7 @@ impl ServedSubscribers {
         }
         if let Some(indicators) = &self.routing_indicators {
             not_empty("routing_indicators", indicators.len())?;
-            let is_one = |v: &&String| (1..=4).contains(&v.len()) && is_number(v);
-            if let Some(wrong) = indicators.iter().find(|v| !is_one(v)) {
+            if let Some(wrong) = indicators.iter().find(|v| !is_routing_indicator(v)) {
                 return Err(format!(
                     "routing_indicators: {wrong:?} is not 1 to 4 digits"
                 ));
@@ -350,6 +441,11 @@ fn not_empty(name: &str, len: usize) -> Result<(), String> {
         0 => Err(format!("{name}: is empty; leave it out to serve all")),
         _ => Ok(()),
     }
+}
+
+/// Whether `v` is a Routing Indicator, 1 to 4 digits (TS 23.003 §2.2B).
+pub fn is_routing_indicator(v: &str) -> bool {
+    v.len() <= 4 && is_number(v)
 }
 
 fn is_number(v: &str) -> bool {
@@ -700,5 +796,86 @@ mod tests {
             let refused = info(nf, setting.clone()).expect_err(&setting.to_string());
             assert!(refused.contains(place), "{setting}: {refused}");
         }
+    }
+
+    #[test]
+    fn an_identity_names_the_subscriber_3511() {
+        let named = |id: &'static str| {
+            let s = Subscriber::named(id);
+            (s.supi, s.gpsi, s.routing_indicator)
+        };
+        for id in ["imsi-001010000000001", "nai-a@b.example", "gci-1", "gli-1"] {
+            assert_eq!(named(id), (Some(id), None, None));
+        }
+        for id in ["msisdn-4915100000000", "extid-a@b.example"] {
+            assert_eq!(named(id), (None, Some(id), None));
+        }
+        for (suci, routing_indicator) in [
+            ("suci-0-001-01-0012-0-0-0000000001", Some("0012")),
+            ("suci-0-001-001-7-1-27-ab12", Some("7")),
+            ("suci-1-example.com-12-0-0-user", Some("12")),
+            ("suci-1-my-net.example-12-0-0-a-3-0-1", Some("12")),
+            ("suci-0-001-01-00123-0-0-1", None),
+            ("suci-0-001-01-x-0-0-1", None),
+            ("suci-0-001-01", None),
+            ("suci-unknown", None),
+            ("suci-", None),
+        ] {
+            assert_eq!(named(suci), (None, None, routing_indicator), "{suci}");
+        }
+        for id in ["subs-to-notify", "shared-data", "imsi", ""] {
+            assert_eq!(named(id), (None, None, None), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_cached_profile_is_compared_as_the_whole_one_3511() {
+        let profile = json!({"nfType": "UDM", "nfInstanceId": "u1",
+            "udmInfoList": {"1": {"supiRanges": [{"start": "1", "end": "5"}],
+                                  "routingIndicators": ["12"]}}});
+        let mut udm = NfInstance::new("u1", NfType::Udm);
+        assert!(
+            Subscriber::named("imsi-9").is_served_at(&udm),
+            "says nothing"
+        );
+        udm.subscriber_info = of_profile(&profile);
+        let kept = json!({"nfType": "UDM", "udmInfoList": profile["udmInfoList"]});
+        assert_eq!(udm.subscriber_info, Some(kept));
+        for (supi, routing_indicator, served) in [
+            ("imsi-5", None, true),
+            ("imsi-6", None, false),
+            ("imsi-5", Some("12"), true),
+            ("imsi-5", Some("13"), false),
+            ("imsi-5", Some("0"), true),
+        ] {
+            let subscriber = Subscriber {
+                routing_indicator,
+                ..Subscriber::named(supi)
+            }
+            .at_a_udm();
+            assert_eq!(
+                subscriber.is_served_at(&udm),
+                served,
+                "{supi} {routing_indicator:?}"
+            );
+            assert_eq!((subscriber.instances())(&udm), served);
+        }
+        assert_eq!(of_profile(&json!({"nfType": "UDM", "udrInfo": {}})), None);
+    }
+
+    #[test]
+    fn the_scp_is_told_the_subscriber_3511() {
+        let wanted = || Wanted::new(NfType::Udm, crate::types::SbiServiceType::NudmUeau);
+        let subscriber = Subscriber {
+            supi: Some("imsi-1"),
+            gpsi: Some("msisdn-2"),
+            routing_indicator: Some("12"),
+        };
+        let expected = wanted()
+            .with(Factor::RoutingIndicator, "12")
+            .with(Factor::Supi, "imsi-1")
+            .with(Factor::Gpsi, "msisdn-2");
+        assert!(subscriber.add_to(wanted()) == expected);
+        assert!(Subscriber::default().add_to(wanted()) == wanted());
     }
 }

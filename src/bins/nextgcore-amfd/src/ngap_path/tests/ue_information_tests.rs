@@ -445,6 +445,76 @@ async fn what_is_not_sent_to_a_registered_ue_3494() {
     server.forget_ue(id);
 }
 
+/// Steering or parameters for `supi` without the MAC of the AUSF, and without anything that
+/// comes with it, as a UDM passes on what is provisioned.
+fn unprotected(supi: &str) -> Vec<(Kind, Value)> {
+    let mut found = Vec::new();
+    for (kind, info, of_ausf) in [
+        (
+            Steering,
+            at(protected(supi, &steering(true)), 1),
+            ["sorMacIausf", "countersor", "provisioningTime"],
+        ),
+        (
+            Parameters,
+            at(parameters(supi, true, "12"), 1),
+            ["upuMacIausf", "counterUpu", "provisioningTime"],
+        ),
+    ] {
+        for members in [&of_ausf[..1], &of_ausf[..]] {
+            let mut info = info.clone();
+            for member in members {
+                let removed = info.as_object_mut().expect("object").remove(*member);
+                assert!(removed.is_some(), "{member}");
+            }
+            found.push((kind, info));
+        }
+    }
+    found
+}
+
+/// Information without the MAC of the AUSF that comes with a registration does not go to
+/// the UE, neither in the ACCEPT nor after it, and is not kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_brings_nothing_without_the_mac_of_the_ausf_2790() {
+    let mut rig = rig().await;
+    for (n, (kind, info)) in (92u32..).zip(unprotected("imsi-999700000349416")) {
+        let mut data = am_data(None);
+        data[kind.member()] = info.clone();
+        let (nf, _) = udm(&mut rig, data, &[204]).await;
+        let (id, ran, accept) = register(&mut rig, n).await;
+        assert_eq!(container_of(&accept), None, "{info}");
+        set(&rig.server, id, |s| {
+            s.initial_context_setup_response_received = true;
+        });
+        rig.server.sent_ngap = Some(Vec::new());
+        complete(&mut rig, id, ran, None, CIPHERED).await;
+        rig.server.ue_information_due.insert(id);
+        assert_eq!(pumped(&mut rig.server).await, [], "{info}");
+        let ue = rig.server.ue_auth_state.get(id).expect("held").amf_ue;
+        assert!(ue.steering.is_none(), "{info}");
+        assert_eq!(ue.am_data, Some(am_data(None)), "{info}");
+        nf.stop().await.expect("stop");
+    }
+}
+
+/// The same in a notification for a registered UE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notification_brings_nothing_without_the_mac_of_the_ausf_2790() {
+    let _locks = locks().await;
+    let mut server = capturing_ngap_server().await;
+    let id = 3_494_216;
+    let supi = subscribed(&mut server, id);
+    for (kind, info) in unprotected(&supi) {
+        assert_eq!(notify(&supi, &[change(kind, &info)]).await, 400, "{info}");
+        assert_eq!(pumped(&mut server).await, [], "{info}");
+        let ue = server.ue_auth_state.get(id).expect("held").amf_ue;
+        assert!(ue.steering.is_none(), "{info}");
+        assert_eq!(ue.am_data, Some(json!({})), "{info}");
+    }
+    server.forget_ue(id);
+}
+
 /// The parameters update that comes with the am-data of a registration goes after it is
 /// complete, not beside the ACCEPT, and the connection is kept for its acknowledgement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -485,6 +555,55 @@ async fn a_registration_is_complete_before_the_parameters_go_3494() {
     let nas = protect(&ue, &plain.concat(), CIPHERED, ue.ul_count + 1);
     super::connection_end_tests::uplink(&mut rig.server, id, ran, &nas).await;
     assert_eq!(settled(&got, 1).await[0]["at"], "upu-ack");
+    nf.stop().await.expect("stop");
+}
+
+/// The same for an update of a connected UE that reads the am-data, as the AMF does not hold
+/// it: no Initial Context Setup says there that the parameters are due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_reads_the_data_brings_the_parameters_2790() {
+    let mut rig = rig().await;
+    let info = at(parameters("imsi-999700000349410", true, "12"), 1);
+    let mut data = am_data(None);
+    data["upuInfo"] = info;
+    let (nf, _got) = udm(&mut rig, data, &[204]).await;
+    let (id, ran, _) = register(&mut rig, 92).await;
+    complete(&mut rig, id, ran, None, CIPHERED).await;
+
+    let slices = [SNssai { sst: 1, sd: None }];
+    let mobility = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let request = super::slice_selection_tests::update_request(mobility, Some(&slices), None, None);
+    let guti = parse_registration_request_pdu(&request).and_then(|r| r.guti);
+    set(&rig.server, id, |s| {
+        s.initial_context_setup_request_sent = true;
+        s.initial_context_setup_response_received = true;
+        s.amf_ue.steering = None;
+        s.amf_ue.am_data = None;
+        s.amf_ue.current_guti = guti.expect("a 5G-GUTI");
+        s.amf_ue.requested_nssai.clear();
+    });
+    rig.server.ue_information_due.clear();
+    rig.server.sent_ngap = Some(Vec::new());
+    let ue = rig.server.ue_auth_state.get(id).expect("held").amf_ue;
+    let protect = super::integrity_failure_tests::protect_uplink;
+    let nas = protect(&ue, &request, CIPHERED, ue.ul_count + 1);
+    super::connection_end_tests::uplink(&mut rig.server, id, ran, &nas).await;
+    rig.server.settle_steps().await;
+    assert_eq!(waits(&rig.server, id), 1);
+    // Whether it waits, and whether the UE owes the acknowledgement of it.
+    let shown = |rig: &super::unconfirmed_identity_tests::Rig| {
+        let state = rig.server.ue_auth_state.get(id).expect("held");
+        format!("{:?}", state.amf_ue.steering)
+    };
+    rig.server.process_ue_information().await;
+    assert!(shown(&rig).contains("upuInfo: (true, false)"), "not yet");
+    complete(&mut rig, id, ran, None, CIPHERED).await;
+    rig.server.sent_ngap = Some(Vec::new());
+    rig.server.process_ue_information().await;
+    assert!(shown(&rig).contains("upuInfo: (false, true)"));
+    let sent = take_sent_ngap(&mut rig.server);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(decode_sent(&sent[0].1), Sent::DownlinkNas { .. }));
     nf.stop().await.expect("stop");
 }
 

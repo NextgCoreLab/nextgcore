@@ -519,6 +519,16 @@ pub fn nextgcore_dbi_subscription_data(supi: &str) -> DbiResult<NextgcoreSubscri
     Ok(parse_subscription_document(&document))
 }
 
+/// The member `name` of a record as JSON text: a sub-document, or its JSON text.
+fn json_text(document: &Document, name: &str) -> Option<String> {
+    use mongodb::bson::Bson;
+    match document.get(name)? {
+        Bson::Document(d) => Some(Bson::Document(d.clone()).into_relaxed_extjson().to_string()),
+        Bson::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
 /// The Closed Access Groups of a record (#3202). What is not a PLMN or a CAG ID (TS 29.571
 /// §5.4.4.3, Table 5.4.2-1) is left out, so it allows nothing.
 fn parse_cag_infos(
@@ -549,6 +559,32 @@ fn parse_cag_infos(
             };
             Some((plmn.clone(), info))
         })
+        .collect()
+}
+
+/// The groups of a record (#2833). What is not a `GroupId` (TS 29.571 Table 5.3.2-1) is left
+/// out.
+fn parse_internal_group_ids(document: &Document) -> Vec<String> {
+    let is_group = |id: &&str| {
+        let parts: Vec<&str> = id.split('-').collect();
+        let [service, mcc, mnc, local] = parts[..] else {
+            return false;
+        };
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+        service.len() == 8
+            && hex(service)
+            && mcc.len() == 3
+            && digits(mcc)
+            && matches!(mnc.len(), 2 | 3)
+            && digits(mnc)
+            && (2..=20).contains(&local.len())
+            && local.len() % 2 == 0
+            && hex(local)
+    };
+    let ids = document.get_array(NEXTGCORE_INTERNAL_GROUP_IDS_STRING);
+    let ids = ids.into_iter().flatten();
+    ids.filter_map(|id| id.as_str().filter(is_group).map(String::from))
         .collect()
 }
 
@@ -622,15 +658,9 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
     }
 
     // #2260: the Ranging/SL privacy profile, a sub-document or its JSON text.
-    subscription_data.ranging_sl_privacy = match document.get(NEXTGCORE_RANGING_SL_PRIVACY_STRING) {
-        Some(mongodb::bson::Bson::Document(d)) => Some(
-            mongodb::bson::Bson::Document(d.clone())
-                .into_relaxed_extjson()
-                .to_string(),
-        ),
-        Some(mongodb::bson::Bson::String(t)) if !t.trim().is_empty() => Some(t.clone()),
-        _ => None,
-    };
+    subscription_data.ranging_sl_privacy = json_text(document, NEXTGCORE_RANGING_SL_PRIVACY_STRING);
+    subscription_data.sor_info = json_text(document, NEXTGCORE_SOR_INFO_STRING);
+    subscription_data.upu_info = json_text(document, NEXTGCORE_UPU_INFO_STRING);
 
     // #3355: what is not clearly a consent is none.
     if let Ok(consent) = document.get_document(NEXTGCORE_USER_CONSENT_STRING) {
@@ -646,6 +676,7 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
     }
 
     subscription_data.cag_infos = parse_cag_infos(document);
+    subscription_data.internal_group_ids = parse_internal_group_ids(document);
 
     // Parse slice array
     parse_subscribed_slices(document, &mut subscription_data);
@@ -1105,6 +1136,57 @@ mod tests {
         );
         assert!(read("00000001".into()).is_empty());
         assert!(parse_subscription_document(&doc! {}).cag_infos.is_empty());
+    }
+
+    /// #2833: what is not a group ID is left out.
+    #[test]
+    fn the_groups_of_a_record_are_read_2833() {
+        let read = |ids: mongodb::bson::Bson| {
+            parse_subscription_document(&doc! { "internal_group_ids": ids }).internal_group_ids
+        };
+        let (a, b) = (
+            "0000000a-001-01-0A",
+            "FFFFFFFF-310-410-00112233445566778899",
+        );
+        let ids = mongodb::bson::bson!([
+            a,
+            "group-1",
+            "0000000a-001-1-0A",
+            "0000000a-0a1-01-0A",
+            "0000000a-001-0a-0A",
+            "0000000g-001-01-0A",
+            "0000000a-001-01-0",
+            "0000000a-001-01-0A1",
+            "0000000a-001-01-0g",
+            "0000000a-001-01-",
+            "0000000a-001-01-0011223344556677889900",
+            "0000000a-001-01-0A-0A",
+            7,
+            b
+        ]);
+        assert_eq!(read(ids), [a, b]);
+        assert!(read(a.into()).is_empty());
+        let none = parse_subscription_document(&doc! {});
+        assert!(none.internal_group_ids.is_empty());
+    }
+
+    /// #2790: the information for the UE is read as a document and as JSON text.
+    #[test]
+    fn the_information_for_the_ue_is_read_2790() {
+        let read = |document| {
+            let data = parse_subscription_document(&document);
+            (data.sor_info, data.upu_info)
+        };
+        let sor = doc! { "steeringContainer": [{ "plmnId": { "mcc": "001", "mnc": "01" } }] };
+        let upu = r#"{"upuDataList":[{"routingId":"12"}]}"#;
+        let (sor_info, upu_info) = read(doc! { "sor_info": sor, "upu_info": upu });
+        let sor = r#"{"steeringContainer":[{"plmnId":{"mcc":"001","mnc":"01"}}]}"#;
+        assert_eq!(
+            (sor_info.as_deref(), upu_info.as_deref()),
+            (Some(sor), Some(upu))
+        );
+        assert_eq!(read(doc! {}), (None, None));
+        assert_eq!(read(doc! { "sor_info": 1, "upu_info": " " }), (None, None));
     }
 
     /// Every subscriber lookup and provisioning entry point resolves its

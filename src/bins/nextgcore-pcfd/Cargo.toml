@@ -75,6 +75,7 @@ ctrlc.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
+nextgcore-sbi = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 # #1383: the in-memory subscriber-document mirror, so a test can seed a subscriber
 # whose QoS and Session-AMBR differ from the defaults and drive the real Nudr read.

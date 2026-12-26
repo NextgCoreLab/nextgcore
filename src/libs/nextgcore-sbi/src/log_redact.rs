@@ -13,7 +13,7 @@
 //! retained far more widely than the NF that holds the token.
 
 /// Path segments whose NEXT segment is a callback token.
-pub const CALLBACK_TOKEN_SEGMENTS: [&str; 31] = [
+pub const CALLBACK_TOKEN_SEGMENTS: [&str; 32] = [
     "nf-status-notify",
     "dereg-notify",
     "amf-location-notify",
@@ -69,6 +69,8 @@ pub const CALLBACK_TOKEN_SEGMENTS: [&str; 31] = [
     "sdmsubscription-notify",
     // udmd's Nudr_DM data-change callbackReference (nextgcore#1775).
     "udr-data-change",
+    // udmd's default subscription at the UDR (nextgcore#2979).
+    "udr-data-restoration",
     // mbsmfd's Namf_MBSBroadcast ContextCreate notifyUri (nextgcore#1796).
     "amf-context-status",
 ];

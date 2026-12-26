@@ -48,7 +48,7 @@ fn docker(args: &[&str]) -> String {
 impl Drop for Mongo {
     fn drop(&mut self) {
         if let Some(id) = &self.container {
-            let _ = Command::new("docker").args(["rm", "-f", id]).output();
+            let _ = Command::new("docker").args(["rm", "-f", "-v", id]).output();
         }
     }
 }

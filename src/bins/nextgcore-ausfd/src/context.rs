@@ -80,6 +80,9 @@ pub struct AusfUe {
     pub snpn_nid: Option<String>,
     /// What the AMF said for the UDM, sent again with a resynchronisation
     pub for_udm: crate::nudm_build::ForUdm,
+    /// The Routing Indicator of the UE, from the AMF or from the SUCI: a UDM serves some
+    /// of them (#3511)
+    pub routing_indicator: Option<String>,
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -142,6 +145,7 @@ impl AusfUe {
             stream_id: None,
             snpn_nid: None,
             for_udm: Default::default(),
+            routing_indicator: None,
         }
     }
 

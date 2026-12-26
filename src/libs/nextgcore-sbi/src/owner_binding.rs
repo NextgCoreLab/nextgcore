@@ -523,7 +523,7 @@ fn seeded_as_another_nf_type(_id: &str, _nf_type: crate::types::NfType) -> bool 
 }
 
 /// The one NRF client the lookups share, rebuilt only when the NRF URI changes.
-fn nrf_client(nrf_uri: &str) -> Option<std::sync::Arc<crate::client::SbiClient>> {
+pub(crate) fn nrf_client(nrf_uri: &str) -> Option<std::sync::Arc<crate::client::SbiClient>> {
     static CLIENT: std::sync::Mutex<Option<(String, std::sync::Arc<crate::client::SbiClient>)>> =
         std::sync::Mutex::new(None);
     let mut held = CLIENT.lock().unwrap_or_else(|e| e.into_inner());

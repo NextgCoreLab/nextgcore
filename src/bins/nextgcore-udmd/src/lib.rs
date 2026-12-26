@@ -12,6 +12,7 @@ pub mod app;
 pub mod av_algorithm; // #115: which f1-f5* algorithm generates a subscriber's AVs
 pub mod consumer_gate; // #1866 TS 29.503 §5.4: Nudm_UEAU is the AUSF's only
 pub mod context;
+mod data_restoration; // #2979 TS 29.504 §5.2.2.9: the UDR may have lost data
 pub mod ee_amf; // #1440 TS 23.502 §4.15.3.2.3 step 3a: AMF-detected EE events subscribed at the AMF
 pub mod event;
 pub mod metrics;
@@ -37,8 +38,6 @@ pub mod udm_sm;
 pub mod uecm;
 /// Wave-6 F-05: UE-Parameters-Update injection into Nudm_SDM am-data via the
 /// real Nausf_UPUProtection producer (TS 33.501 §6.15.2.1, TS 29.503/29.509).
-/// Notification-driven UPU (Nudm_SDM_Notification) is deferred — see the module
-/// doc-comment.
 pub mod upu;
 
 // Re-export commonly used types

@@ -5491,6 +5491,9 @@ pub fn ue_policy_notification_uri(supi: &str, token: Option<&str>) -> String {
 /// the UE does not register. For an initial one the UDM tells the old AMF to release the
 /// PDU sessions (TS 23.502 §4.2.2.2.2 step 14d, #2771). An emergency registration is an
 /// initial one too (TS 24.501 §5.5.1.2.2).
+///
+/// `pei`: the device, when it is known. UE parameters that the UE acknowledged are sent again
+/// to another one (#2790).
 pub async fn call_udm_uecm_registration(
     udm: &Producer,
     supi: &str,
@@ -5500,6 +5503,7 @@ pub async fn call_udm_uecm_registration(
     guami_plmn_mnc: &str,
     amf_id_hex: &str,
     registration_type: Option<u8>,
+    pei: Option<&str>,
 ) -> SbiResult<()> {
     use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
     let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
@@ -5520,6 +5524,10 @@ pub async fn call_udm_uecm_registration(
     }
     if registration_type == Some(EMERGENCY) {
         body["emergencyRegistrationInd"] = true.into();
+    }
+
+    if let Some(pei) = pei {
+        body["pei"] = pei.into();
     }
 
     let path = format!("/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access");
@@ -5559,7 +5567,8 @@ pub struct AmDataResponse {
 /// AMF acts on when they change. A data change notification
 /// (TS 29.503 §5.2.2.5.2) that changes any other member is refused as a whole, so
 /// the UDM is never told a change was applied that the AMF ignored.
-pub const AM_DATA_APPLIED_MEMBERS: [&str; 12] = [
+pub const AM_DATA_APPLIED_MEMBERS: [&str; 13] = [
+    crate::event_targets::GROUPS,
     "subscribedUeAmbr",
     "gpsis",
     "mpsPriority",
@@ -7729,6 +7738,7 @@ mod tests {
             "01",
             "020040",
             None,
+            Some("imeisv-1234567890123456"),
         )
         .await
         .expect("registered");
@@ -7741,6 +7751,7 @@ mod tests {
             seen[0].1["amfInstanceId"], nf_id,
             "the pinnable nfInstanceId, the one the NRF knows"
         );
+        assert_eq!(seen[0].1["pei"], "imeisv-1234567890123456");
         let cb = seen[0].1["deregCallbackUri"]
             .as_str()
             .expect("deregCallbackUri");
@@ -9880,6 +9891,7 @@ mod body_cap_tests {
                 "001",
                 "01",
                 "020040",
+                None,
                 None,
             )
             .await)

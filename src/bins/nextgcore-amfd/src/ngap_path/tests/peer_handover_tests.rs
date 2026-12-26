@@ -425,7 +425,7 @@ async fn a_ue_comes_from_another_amf_2839() {
     let subscriptions = || {
         let ctx = crate::context::amf_self();
         let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-        ctx.event_subscriptions_targeting_ue(Some(&supi(n)), None, None)
+        ctx.event_subscriptions_targeting_ue(crate::event_targets::EventUe::by_supi(Some(&supi(n))))
             .len()
     };
     let asked = rig.ask(SOURCE_AMF, &body).await;
