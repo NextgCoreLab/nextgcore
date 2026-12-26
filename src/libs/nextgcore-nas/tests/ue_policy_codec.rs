@@ -307,11 +307,12 @@ mod ue_policy_golden {
     }
 
     #[test]
-    fn mutation_6_part_type_spare_bits_rejected() {
+    fn mutation_6_part_type_spare_bits_are_ignored() {
         let mut v = VEC_E_SECTION_MGMT_LIST_LVE.to_vec();
         assert_eq!(v[13], 0x01); // part-type octet (URSP)
-        v[13] = 0x11; // bits 8..5 must be spare zero (Table D.6.2.1)
-        assert!(UePolicySectionManagementList::decode_lv_e(&v).is_err());
+        v[13] = 0xF1; // bits 8..5 are spare (Table D.6.2.1)
+        let list = UePolicySectionManagementList::decode_lv_e(&v).unwrap();
+        assert_eq!(list.encode_lv_e().unwrap(), VEC_E_SECTION_MGMT_LIST_LVE);
     }
 
     #[test]
@@ -343,11 +344,43 @@ mod ue_policy_golden {
     }
 
     #[test]
-    fn mutation_10_ssc_mode_spare_bits_rejected() {
+    fn mutation_10_ssc_mode_spare_bits_are_ignored() {
         let mut v = VEC_A_URSP_RULE_CATCH_ALL.to_vec();
         assert_eq!(v[14], 0x01); // SSC mode value octet
-        v[14] = 0x09; // bit 4 is spare (TS 24.526 :2709-2711)
+        v[14] = 0xF9; // bits 8..4 are spare (TS 24.526 :2709-2711)
+        let rules = decode_ursp_rules(&v).unwrap();
+        assert_eq!(
+            encode_ursp_rules(&rules).unwrap(),
+            VEC_A_URSP_RULE_CATCH_ALL
+        );
+        v[14] = 0xF8; // the value itself is not one of Table 9.11.4.16.1
         assert!(decode_ursp_rules(&v).is_err());
+    }
+
+    /// Bits 8..4 of a PDU session type and 8..3 of a preferred access type are spare
+    /// (TS 24.526 Table 5.2.1).
+    #[test]
+    fn the_spare_bits_of_a_route_selection_component_are_ignored() {
+        for (component, octet) in [
+            (
+                RouteSelectionDescriptorComponent::PduSessionType(PduSessionType::Ipv4v6),
+                0xF8,
+            ),
+            (
+                RouteSelectionDescriptorComponent::PreferredAccessType(
+                    PreferredAccessType::NonThreeGpp,
+                ),
+                0xFC,
+            ),
+        ] {
+            let mut rules = decode_ursp_rules(VEC_A_URSP_RULE_CATCH_ALL).unwrap();
+            rules[0].route_selection_descriptors[0].components = vec![component];
+            let sent = encode_ursp_rules(&rules).unwrap();
+            let mut received = sent.clone();
+            *received.last_mut().unwrap() |= octet;
+            assert_ne!(received, sent);
+            assert_eq!(decode_ursp_rules(&received).unwrap(), rules);
+        }
     }
 
     #[test]
@@ -483,7 +516,7 @@ mod ue_policy_golden {
         0x00, 0xF1, 0x10, // PLMN 001/01 BCD (octets d+2..d+4)
         0x00, 0x01, // UPSC 1 = 0x0001 (octets d+5..d+6)
         0x01, // LV: length of UE policy classmark contents = 1
-        0x01, // octet 3: SupportANDSP (bit 1); bits 8..5 spare (Figure D.6.5.1)
+        0x01, // octet 3: SupportANDSP (bit 1); bits 8..6 spare (Figure D.6.5.1)
     ];
 
     #[test]
@@ -533,6 +566,7 @@ mod ue_policy_golden {
                 eps_ursp_supported: false,
                 vps_ursp_supported: false,
                 rure_supported: false,
+                extended_802_1q_supported: false,
             },
             os_ids: vec![],
         };
@@ -550,10 +584,32 @@ mod ue_policy_golden {
     }
 
     #[test]
-    fn ue_state_indication_classmark_spare_bits_rejected() {
+    fn a_ue_state_indication_with_the_e802cstag_bit_keeps_its_upsi_list() {
         let mut v = VEC_UE_STATE_INDICATION.to_vec();
-        let last = v.len() - 1;
-        v[last] = 0x11; // bits 8..5 of classmark octet 3 must be zero (D.6.5)
+        *v.last_mut().unwrap() = 0x11; // SupportANDSP and E802CSTAG (Figure D.6.5.1)
+        let usi = UeStateIndication::decode(&v).unwrap();
+        assert_eq!(usi.upsi_list.sublists[0].upscs, [0x0001]);
+        assert!(usi.classmark.andsp_supported && usi.classmark.extended_802_1q_supported);
+        assert!(!usi.classmark.rure_supported);
+        assert_eq!(usi.encode().unwrap(), v);
+    }
+
+    /// Bits 8..6 of octet 3 and the octets 4 and 5 are spare (Table D.6.5.1): ignored on
+    /// receipt, and sent as zero or not at all.
+    #[test]
+    fn ue_state_indication_classmark_spare_bits_are_ignored() {
+        let mut v = VEC_UE_STATE_INDICATION.to_vec();
+        let without = UeStateIndication::decode(&v).unwrap();
+        let length_at = v.len() - 2;
+        v[length_at + 1] = 0xE1;
+        for length in 1..=3 {
+            v[length_at] = length;
+            let usi = UeStateIndication::decode(&v).unwrap();
+            assert_eq!(usi, without, "{length} octets");
+            assert_eq!(usi.encode().unwrap(), VEC_UE_STATE_INDICATION);
+            v.push(0xFF);
+        }
+        v[length_at] = 4; // D.6.5: at most 5 octets with the IEI and the length
         assert!(UeStateIndication::decode(&v).is_err());
     }
 } // mod ue_policy_golden

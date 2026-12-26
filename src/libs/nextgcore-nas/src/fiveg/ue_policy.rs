@@ -36,8 +36,12 @@
 //! PTI out of its D.1.2 range) and any length that does not fit its length
 //! field or the 65535-octet Payload container cap (TS 24.501 §9.11.3.39.1,
 //! cited at specs/24501-j62.txt:96176-96177). Decoders reject truncation,
-//! length-scope over/under-runs, set spare bits, reserved part types and
-//! unknown component identifiers.
+//! length-scope over/under-runs, reserved part types and unknown component
+//! identifiers.
+//!
+//! Spare bits are sent as zero and ignored on receipt, as a later release may
+//! give them a meaning. Bit 5 of the UE policy classmark is an example: it is
+//! spare in TS 24.501 V19.6.2 and E802CSTAG in V20.0.0 (#3105).
 //!
 //! That strictness stops at the message's non-imperative part: optional IEs
 //! after the mandatory ones are walked per TS 24.501 D.8.6 (#763). An unknown
@@ -631,11 +635,6 @@ impl RouteSelectionDescriptorComponent {
         Ok(match id {
             RSD_ID_SSC_MODE => {
                 let b = r.u8()?;
-                if b & 0xF8 != 0 {
-                    return Err(NasError::DecodingError(
-                        "SSC mode component: spare bits 8..4 set".into(),
-                    ));
-                }
                 let mode = match b & 0x07 {
                     1 => SscMode::SscMode1,
                     2 => SscMode::SscMode2,
@@ -677,11 +676,6 @@ impl RouteSelectionDescriptorComponent {
             }
             RSD_ID_PDU_SESSION_TYPE => {
                 let b = r.u8()?;
-                if b & 0xF8 != 0 {
-                    return Err(NasError::DecodingError(
-                        "PDU session type component: spare bits 8..4 set".into(),
-                    ));
-                }
                 let t = match b & 0x07 {
                     1 => PduSessionType::Ipv4,
                     2 => PduSessionType::Ipv6,
@@ -698,11 +692,6 @@ impl RouteSelectionDescriptorComponent {
             }
             RSD_ID_PREFERRED_ACCESS => {
                 let b = r.u8()?;
-                if b & 0xFC != 0 {
-                    return Err(NasError::DecodingError(
-                        "preferred access type component: spare bits 8..3 set".into(),
-                    ));
-                }
                 let t = match b & 0x03 {
                     1 => PreferredAccessType::ThreeGpp,
                     2 => PreferredAccessType::NonThreeGpp,
@@ -922,11 +911,6 @@ impl UrspRule {
             0 => None,
             1 => {
                 let b = rule.u8()?;
-                if b & 0xFE != 0 {
-                    return Err(NasError::DecodingError(
-                        "additional indications: spare bits 8..2 set (Figure 5.2.4A)".into(),
-                    ));
-                }
                 Some(b & 0x01 == 0x01)
             }
             n => {
@@ -1111,13 +1095,6 @@ impl UePolicyPart {
         }
         let mut part = Reader::new(r.take(part_len)?);
         let type_octet = part.u8()?;
-        if type_octet & 0xF0 != 0 {
-            return Err(NasError::DecodingError(
-                "UE policy part: spare bits 8..5 of the part-type octet set \
-                 (Table D.6.2.1)"
-                    .into(),
-            ));
-        }
         let part_type = UePolicyPartType::from_bits(type_octet & 0x0F)?;
         let contents = part.take(part.remaining())?.to_vec();
         part.finish("UE policy part")?;
@@ -1500,7 +1477,8 @@ impl UpsiList {
     }
 }
 
-/// UE policy classmark (D.6.5, Figure D.6.5.1 octet 3; bits 8..5 spare).
+/// UE policy classmark (D.6.5, Figure D.6.5.1 octet 3). Bits 8..6 and the octets
+/// 4 and 5 are spare.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UePolicyClassmark {
     /// Bit 1: SupportANDSP.
@@ -1511,6 +1489,9 @@ pub struct UePolicyClassmark {
     pub vps_ursp_supported: bool,
     /// Bit 4: SupportRURE (reporting URSP rule enforcement supported).
     pub rure_supported: bool,
+    /// Bit 5: E802CSTAG (extended 802.1Q C-TAG/S-TAG PCP/DEI traffic
+    /// descriptor supported).
+    pub extended_802_1q_supported: bool,
 }
 
 impl UePolicyClassmark {
@@ -1519,6 +1500,7 @@ impl UePolicyClassmark {
             | (u8::from(self.eps_ursp_supported) << 1)
             | (u8::from(self.vps_ursp_supported) << 2)
             | (u8::from(self.rure_supported) << 3)
+            | (u8::from(self.extended_802_1q_supported) << 4)
     }
 
     /// Encodes the LV form used in UE STATE INDICATION (Table D.5.4.1.1:
@@ -1535,21 +1517,12 @@ impl UePolicyClassmark {
             )));
         }
         let contents = r.take(len)?;
-        if contents[0] & 0xF0 != 0 {
-            return Err(NasError::DecodingError(
-                "UE policy classmark: spare bits 8..5 of octet 3 set (Figure D.6.5.1)".into(),
-            ));
-        }
-        if contents[1..].iter().any(|b| *b != 0) {
-            return Err(NasError::DecodingError(
-                "UE policy classmark: spare octets 4..5 must be zero (Table D.6.5.1)".into(),
-            ));
-        }
         Ok(Self {
             andsp_supported: contents[0] & 0x01 != 0,
             eps_ursp_supported: contents[0] & 0x02 != 0,
             vps_ursp_supported: contents[0] & 0x04 != 0,
             rure_supported: contents[0] & 0x08 != 0,
+            extended_802_1q_supported: contents[0] & 0x10 != 0,
         })
     }
 }
@@ -2204,6 +2177,7 @@ mod tests {
                 eps_ursp_supported: false,
                 vps_ursp_supported: false,
                 rure_supported: true,
+                extended_802_1q_supported: true,
             },
             os_ids: vec![[0x22; 16]],
         };
@@ -2258,14 +2232,19 @@ mod tests {
     }
 
     #[test]
-    fn ureri_spare_bits_rejected_on_decode() {
+    fn ureri_spare_bits_are_ignored_on_decode() {
         let mut rule_bytes = encode_ursp_rules(&[UrspRule {
             ureri: Some(false),
             ..catch_all_rule()
         }])
         .unwrap();
         let last = rule_bytes.len() - 1;
-        rule_bytes[last] = 0x02; // set a spare bit of Figure 5.2.4A
-        assert!(decode_ursp_rules(&rule_bytes).is_err());
+        for (octet, ureri) in [(0xFE, false), (0xFF, true)] {
+            rule_bytes[last] = octet; // the spare bits of Figure 5.2.4A
+            assert_eq!(
+                decode_ursp_rules(&rule_bytes).unwrap()[0].ureri,
+                Some(ureri)
+            );
+        }
     }
 }
