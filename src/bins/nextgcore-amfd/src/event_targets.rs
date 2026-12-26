@@ -93,6 +93,22 @@ impl EventSubscription {
         }
     }
 
+    /// `ue`, a member of the group, came from another AMF, where these reports were `left` for
+    /// it. They are what it has left here (TS 29.518 §5.2.2.2.1.1: "individual UE specific
+    /// event details ... shall be taken into account").
+    pub(crate) fn member_came(&mut self, ue: &str, left: &[(String, u32)]) {
+        let Some(max) = self.max_reports_per_ue() else {
+            return;
+        };
+        for (event, left) in left {
+            if self.event_types.contains(event) {
+                let key = (event.clone(), ue.to_string());
+                let made = self.reports_made.entry(key).or_default();
+                *made = (*made).max(max.saturating_sub(*left));
+            }
+        }
+    }
+
     /// The whole subscription ends with the first report.
     pub(crate) fn ends_with_a_report(&self) -> bool {
         self.one_time && self.group().is_none()

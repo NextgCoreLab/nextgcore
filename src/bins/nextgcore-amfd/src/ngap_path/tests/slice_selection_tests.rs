@@ -2,9 +2,9 @@
 //! asks for, what the UDM and the NSSF say, and what the SMF, the NSSF and the UE get.
 
 use super::handler_tests::{
-    dl_nas_message_type, hold_session, holds_session, registered_ue_with_guti,
-    registration_accept_of, secured_registered_ue, sent_to, settle_establishments, transfer_for,
-    ue_protect, uplink_nas_transport, Sent, ASSOC,
+    decode_ics, dl_nas_message_type, hold_session, holds_session, registered_ue_with_guti,
+    registration_accept_of, registration_accept_of_plain, secured_registered_ue, sent_to,
+    settle_establishments, transfer_for, ue_protect, uplink_nas_transport, Sent, ASSOC,
 };
 use super::integrity_failure_tests::PcfEnv;
 use super::*;
@@ -1140,7 +1140,9 @@ fn grouped_subscription() -> serde_json::Value {
     nssai
 }
 
-/// The initial registration of a UE, whose record is as `setup` makes it.
+/// The initial registration of a UE, whose record is as `setup` makes it: its Allowed NSSAI,
+/// the plain REGISTRATION ACCEPT, and what the NSSF was asked for. The NGAP message around it
+/// has octets that are never the same twice (the MAC, the key).
 async fn first_registration(
     id: u64,
     requested: &[SNssai],
@@ -1151,7 +1153,15 @@ async fn first_registration(
     let kind = crate::gmm_build::registration_type::INITIAL;
     let (allowed, sent, selections) =
         messages_to_the_ue(true, kind, id, requested, nssai, nssf, setup).await;
-    (allowed, sent.concat(), selections)
+    let nas = |p: &Vec<u8>| match super::handler_tests::decode_sent(p) {
+        Sent::DownlinkNas { nas_pdu, .. } => Some(nas_pdu),
+        _ => decode_ics(p)?.nas_pdu,
+    };
+    let accept = |n: &Vec<u8>| dl_nas_message_type(n) == Some(message_type::REGISTRATION_ACCEPT);
+    let mut accepts = sent.iter().filter_map(nas).filter(accept);
+    let plain = accepts.next().expect("a REGISTRATION ACCEPT")[7..].to_vec();
+    assert_eq!(accepts.next(), None);
+    (allowed, plain, selections)
 }
 
 /// **#3285, TS 29.531 Table 6.1.3.2.3.1-1 and Table 6.1.6.2.10-1.** The NSSF is told the PLMN
@@ -1248,25 +1258,19 @@ async fn slices_without_a_common_group_are_not_allowed_together() {
         if let Some(groups) = &groups {
             assert!(has(&sent, groups), "case {n}: {sent:02x?}");
         }
-        assert_eq!(
-            has(&sent, &[0x70, 0]),
-            groups.is_some(),
-            "case {n}: {sent:02x?}"
-        );
-        assert!(
-            !has(&sent, &[0x10, 1]) && !has(&sent, &[0x11, 1]),
-            "{sent:02x?}"
-        );
+        let accept = registration_accept_of_plain(&sent);
+        let told = accept.nssrg_information.is_some();
+        assert_eq!(told, groups.is_some(), "case {n}: {accept:?}");
+        assert_eq!(accept.rejected_nssai, None, "case {n}");
         assert_eq!(selections, vec![], "case {n}");
     }
     // One without support that the UDM wants to have every slice: it has them already.
     nssai["suppressNssrgInd"] = true.into();
     let (allowed, sent, _) = first_registration(7_328_513, &[S2A, s(1)], nssai, None, |_| ()).await;
     assert_eq!(allowed, Some(vec![S2A]));
-    assert!(
-        !has(&sent, &[0x31, 9]) && !has(&sent, &[0x31, 4]) && !has(&sent, &[0x70, 0]),
-        "{sent:02x?}"
-    );
+    let accept = registration_accept_of_plain(&sent);
+    assert_eq!(accept.configured_nssai, None);
+    assert_eq!(accept.nssrg_information, None);
     // With a common group both are allowed, and there is nothing new to tell.
     let (allowed, sent, _) = first_registration(
         7_328_512,
@@ -1279,10 +1283,9 @@ async fn slices_without_a_common_group_are_not_allowed_together() {
     )
     .await;
     assert_eq!(allowed, Some(vec![S2A, s(1)]));
-    assert!(
-        !has(&sent, &[0x31, 9]) && !has(&sent, &[0x70, 0]),
-        "{sent:02x?}"
-    );
+    let accept = registration_accept_of_plain(&sent);
+    assert_eq!(accept.configured_nssai, None);
+    assert_eq!(accept.nssrg_information, None);
 }
 
 /// **#3285, TS 24.501 §7.6.2 and Table 8.2.7.1.1.** The UE ignores an IE that is out of

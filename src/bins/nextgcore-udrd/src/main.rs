@@ -5351,11 +5351,11 @@ fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
         }
         am.insert("nssai".to_string(), serde_json::Value::Object(nssai));
     }
-    // #3202: TS 29.503 `CagData`.
     if !data.internal_group_ids.is_empty() {
         let groups = data.internal_group_ids.clone();
         am.insert("internalGroupIds".to_string(), groups.into());
     }
+    // #3202: TS 29.503 `CagData`.
     if !data.cag_infos.is_empty() {
         let infos = data.cag_infos.iter().map(|(plmn, cag)| {
             let mut info = serde_json::json!({ "allowedCagList": cag.allowed });

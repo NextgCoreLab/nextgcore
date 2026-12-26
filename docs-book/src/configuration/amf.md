@@ -314,7 +314,7 @@ A `Namf_EventExposure` subscription with a `groupId` is about each registered UE
 - `ONE_TIME` and `maxReports` count for each UE. The subscription stays for the other UEs, until its `expiry` or until it is deleted.
 - An idle UE of the group is not paged for a first `LOCATION_REPORT`; the last known location is reported.
 - A `groupId` that is not of the form of TS 29.571 is answered 400. A group of which no UE is registered here is accepted.
-- When a UE of the group moves to another AMF, the subscription goes with it and also stays here. The new AMF creates it once and tells the consumer at its `subsChangeNotifyUri`.
+- When a UE of the group moves to another AMF, the subscription goes with it and also stays here. The new AMF creates it once and tells the consumer at its `subsChangeNotifyUri`. For each event the UE brings the number of reports that are left for it, down to 0 (Table 6.2.6.2.3-1).
 
 ## Location services
 

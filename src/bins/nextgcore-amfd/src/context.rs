@@ -3729,33 +3729,17 @@ impl AmfContext {
         ReportClaim::Granted { ended }
     }
 
-    /// `ue`, a member of the group of a subscription that is here already, came from another
-    /// AMF, where `moved` had these reports left for it. They are what it has left here (TS
-    /// 29.518 §5.2.2.2.1.1: "individual UE specific event details ... shall be taken into
-    /// account").
+    /// [`EventSubscription::member_came`] for a stored subscription.
     pub(crate) fn event_subscription_member_came(
         &self,
         subscription_id: &str,
         ue: &str,
-        moved: &EventSubscription,
+        left: &[(String, u32)],
     ) {
-        let Ok(mut subs) = self.event_subscriptions.write() else {
-            return;
-        };
-        let Some(sub) = subs.get_mut(subscription_id) else {
-            return;
-        };
-        let Some(max) = sub.max_reports_per_ue() else {
-            return;
-        };
-        for event in &sub.event_types {
-            let left = match moved.event_types.contains(event) {
-                true => moved.max_reports_per_ue().unwrap_or(max),
-                false => 0,
-            };
-            let key = (event.clone(), ue.to_string());
-            let made = sub.reports_made.entry(key).or_default();
-            *made = (*made).max(max.saturating_sub(left));
+        if let Ok(mut subs) = self.event_subscriptions.write() {
+            if let Some(sub) = subs.get_mut(subscription_id) {
+                sub.member_came(ue, left);
+            }
         }
     }
 

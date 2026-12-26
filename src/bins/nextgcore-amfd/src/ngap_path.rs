@@ -29277,7 +29277,7 @@ mod tests {
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod emergency_pei_tests;
-    /// #3474: a UE in a non-allowed area, and a change of what restricts it.
+    /// #2833: event subscriptions for a group of UEs.
     mod event_group_tests;
     /// What follows when the authentication of a UE fails.
     mod failed_authentication_tests;
@@ -29314,6 +29314,7 @@ mod tests {
     /// #2797: the SBI calls of a registration, off the NGAP task.
     mod registration_steps_tests;
     mod reject_path_tests;
+    /// #3474: a UE in a non-allowed area, and a change of what restricts it.
     mod restricted_service_tests;
     /// #3281: the SBI Message Priority of the requests of a UE's procedures.
     mod sbi_priority_tests;

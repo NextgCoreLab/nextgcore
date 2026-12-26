@@ -290,6 +290,8 @@ async fn one_resolve_answers_every_association_that_asked() {
     let answered = capability.clone();
     let resolves = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&resolves);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
     let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
     let ucmf = nextgcore_sbi::server::SbiServer::on_listener(
         nextgcore_sbi::server::SbiServerConfig::new(addr),
@@ -297,8 +299,11 @@ async fn one_resolve_answers_every_association_that_asked() {
     );
     ucmf.start(move |_req: SReq| {
         let (counted, answered) = (Arc::clone(&counted), answered.clone());
+        let gate = Arc::clone(&gate);
         async move {
             counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            // Only when all have asked: an answered one is in the cache.
+            gate.notified().await;
             // A 200 Resolve: the capability in its `ueRadioCapability5GS` part.
             SResp::with_status(200)
                 .with_json_body(&serde_json::json!({
@@ -329,6 +334,7 @@ async fn one_resolve_answers_every_association_that_asked() {
         server.mapping_resolves[&ID.to_vec()].waiting,
         vec![ASSOC, ASSOC + 1, ASSOC + 2]
     );
+    release.notify_one();
 
     server.sbi_offload.settle().await;
     server.process_sbi_outcomes().await;

@@ -2333,7 +2333,16 @@ fn parse_max_reports(subscription: &Value) -> Result<Option<u32>, Box<SbiRespons
 /// REMAINING number of reports (Table 6.2.6.2.6-1), so it becomes this AMF's
 /// maximum, counted from zero here. An unusable value is taken over as no maximum,
 /// logged.
-fn transferred_max_reports(entry: &Value) -> Option<u32> {
+///
+/// Of a group, `options.maxReports` is the maximum of each member; what is left for the UE that
+/// came is with the events ([`reports_left`]). Without the first, the largest of these is taken.
+fn transferred_max_reports(entry: &Value, of_group: bool) -> Option<u32> {
+    if of_group && entry.pointer("/options/maxReports").is_none() {
+        let one_time =
+            entry.pointer("/options/trigger").and_then(Value::as_str) == Some("ONE_TIME");
+        let largest = reports_left(entry).into_iter().map(|(_, left)| left).max();
+        return largest.filter(|_| !one_time).map(|left| left.max(1));
+    }
     match parse_max_reports(entry) {
         Ok(m) => m,
         Err(_) => {
@@ -2346,9 +2355,23 @@ fn transferred_max_reports(entry: &Value) -> Option<u32> {
     }
 }
 
+/// The events of a transferred subscription for a group that say how many reports are left for
+/// the UE that came with it.
+fn reports_left(entry: &Value) -> Vec<(String, u32)> {
+    let events = entry.get("eventList").and_then(Value::as_array);
+    let of = |event: &Value| {
+        let left = u32::try_from(event.get("maxReports")?.as_u64()?).ok()?;
+        Some((event.get("type")?.as_str()?.to_string(), left))
+    };
+    events.into_iter().flatten().filter_map(of).collect()
+}
+
 /// #1832: `sub` as a transferred `eventSubscriptionList` entry for `ue`: its echo,
 /// with `options.maxReports` the REMAINING number of reports for the UE (Table
 /// 6.2.6.2.6-1) and the events that have made their maximum left out (they ended).
+///
+/// Of a group, `options.maxReports` stays the maximum of each member, and the `maxReports` of
+/// each event is what is left of it for `ue`, down to 0 (Table 6.2.6.2.3-1).
 pub(crate) fn subscription_transfer_json(sub: &EventSubscription, ue: &AmfUe) -> Value {
     let mut out = subscription_echo_json(sub);
     let Some(max) = sub.max_reports_per_ue() else {
@@ -2368,7 +2391,15 @@ pub(crate) fn subscription_transfer_json(sub: &EventSubscription, ue: &AmfUe) ->
                 .unwrap_or(0),
         )
     };
-    if let Some(events) = out.get_mut("eventList").and_then(Value::as_array_mut) {
+    let events = out.get_mut("eventList").and_then(Value::as_array_mut);
+    if sub.group().is_some() {
+        for event in events.into_iter().flatten() {
+            let left = event.get("type").and_then(Value::as_str).map(remaining);
+            event["maxReports"] = json!(left);
+        }
+        return out;
+    }
+    if let Some(events) = events {
         events.retain(|e| {
             e.get("type")
                 .and_then(Value::as_str)
@@ -5331,7 +5362,7 @@ pub(crate) fn take_over_transferred_event_subscriptions(
         // in its own set — `UeContextCreateData` carries no source GUAMI — so it
         // allocates, which is the unconditionally-correct branch.
         let subscription_id = format!("sub-{}", uuid::Uuid::new_v4());
-        let sub = EventSubscription {
+        let mut sub = EventSubscription {
             // #1865: a transferred subscription carries no verified creator, only
             // the consumer's `nfId` (TS 29.518 Table 6.2.6.2.3-1: "NF instance
             // identity of the NF service consumer"). It is bound to that, so the
@@ -5360,12 +5391,11 @@ pub(crate) fn take_over_transferred_event_subscriptions(
             // The transferred subscription is for THIS UE. The `supi` the source sent
             // is preferred, but this AMF's own resolution wins when the source omitted
             // it, because the context it just created is what the reports will be about.
-            // One for a group is for its other members too.
+            // One for a group alone is for its other members too.
             supi: entry
                 .get("supi")
                 .and_then(Value::as_str)
-                .or(supi)
-                .filter(|_| group_id.is_none())
+                .or(supi.filter(|_| group_id.is_none()))
                 .map(String::from),
             gpsi: entry.get("gpsi").and_then(Value::as_str).map(String::from),
             pei: entry.get("pei").and_then(Value::as_str).map(String::from),
@@ -5434,7 +5464,7 @@ pub(crate) fn take_over_transferred_event_subscriptions(
             reported_location: None,
             taken_over: true,
             rep_period: transferred_rep_period(entry),
-            max_reports: transferred_max_reports(entry),
+            max_reports: None,
             reports_made: std::collections::HashMap::new(),
             // #1760: the mode travels with it (the echo carries `options.trigger`).
             one_time: entry.pointer("/options/trigger").and_then(Value::as_str) == Some("ONE_TIME"),
@@ -5458,6 +5488,17 @@ pub(crate) fn take_over_transferred_event_subscriptions(
                 .unwrap_or_default(),
         };
 
+        let of_group = sub.group().is_some();
+        sub.max_reports = transferred_max_reports(entry, of_group);
+        if of_group {
+            for event in sub.events.iter_mut().filter_map(Value::as_object_mut) {
+                event.remove("maxReports");
+            }
+            if let Some(supi) = supi {
+                sub.member_came(supi, &reports_left(entry));
+            }
+        }
+
         // #1726 review M1: a retried registration with the same foreign 5G-GUTI
         // fetches the same context again from an old AMF that kept it (TS 29.518
         // §5.2.2.2.2), and the subscription it carries is already here. The consumer
@@ -5469,8 +5510,8 @@ pub(crate) fn take_over_transferred_event_subscriptions(
         match added {
             Ok(()) => {}
             Err(existing) if !existing.is_empty() => {
-                if let (Some(_), Some(supi), Ok(guard)) = (sub.group(), supi, ctx.read()) {
-                    guard.event_subscription_member_came(&existing, supi, &sub);
+                if let (true, Some(supi), Ok(guard)) = (of_group, supi, ctx.read()) {
+                    guard.event_subscription_member_came(&existing, supi, &reports_left(entry));
                 }
                 log::info!(
                     "[{ue_context_id}] transferred event subscription already taken over as \
@@ -5498,7 +5539,7 @@ pub(crate) fn take_over_transferred_event_subscriptions(
             crate::sbi_path::advertised_sbi_base()
         );
         // Group subscription -> ADDITION, UE-specific -> CHANGE (Table 6.2.6.2.5-1).
-        let event_type = if group_id.is_some() {
+        let event_type = if of_group {
             "SUBSCRIPTION_ID_ADDITION"
         } else {
             "SUBSCRIPTION_ID_CHANGE"

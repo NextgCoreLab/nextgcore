@@ -304,7 +304,9 @@ async fn a_group_subscription_goes_with_a_member_and_stays_2833() {
         of_group.retain(|s| s.get("groupId").is_some());
         assert_eq!(of_group.len(), 1, "{list}");
         assert_eq!(of_group[0]["groupId"], GROUP);
-        assert_eq!(of_group[0]["options"]["maxReports"], left, "{list}");
+        // Table 6.2.6.2.6-1 and Table 6.2.6.2.3-1: of each member, and what is left of it.
+        assert_eq!(of_group[0]["options"]["maxReports"], 3, "{list}");
+        assert_eq!(of_group[0]["eventList"][0]["maxReports"], left, "{list}");
         given.push(json!({ "eventSubscriptionList": of_group }));
     }
     let done = json!({ "transferStatus": "TRANSFERRED" });
@@ -371,6 +373,145 @@ async fn a_group_subscription_goes_with_a_member_and_stays_2833() {
     );
     assert_eq!(created.len(), 1);
     let _another = EventSubscriptionGuard::id(created[0].clone());
+    for id in ids {
+        x.server.forget_ue(id);
+    }
+    sink.stop().await.expect("stop");
+}
+
+/// Each member brings what is left for it, down to nothing, whichever member comes first. The
+/// others have all of theirs, also of an event that ended for the first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_without_reports_left_gets_none_at_the_new_amf_2833() {
+    let mut x = setup().await;
+    let ids = [2_833_031u64, 2_833_032, 2_833_033];
+    let supis = ids.map(|id| registered_ue(&mut x.server, id, (id % 100) as u32));
+    for id in ids {
+        set_restriction(&mut x.server, id, "internalGroupIds", json!([GROUP]));
+    }
+    let (sink, port, mut rx) = notify_sink().await;
+    let (registration, connectivity) = ("REGISTRATION_STATE_REPORT", "CONNECTIVITY_STATE_REPORT");
+    let events = [registration, connectivity].map(|event| json!({ "type": event }));
+    let max_of_3 = json!({ "trigger": "CONTINUOUS", "maxReports": 3 });
+    // The reports of the first and second member before they move.
+    for (options, max, made) in [
+        (json!({ "trigger": "ONE_TIME" }), 1, [1, 0]),
+        (max_of_3.clone(), 3, [3, 1]),
+        (max_of_3, 3, [2, 0]),
+    ] {
+        for order in [[0, 1], [1, 0]] {
+            let what = format!("{options}, {made:?}, {order:?}");
+            let mut asked = body(port, json!({ "groupId": GROUP }), &events, options.clone());
+            let subscription = asked["subscription"].as_object_mut().expect("object");
+            subscription.remove("subsChangeNotifyUri");
+            let (_, own) = subscribe(asked).await;
+            for (id, made) in ids.iter().zip(made) {
+                (0..made).for_each(|_| fire(&x.server, *id));
+            }
+            assert_eq!(reports(&mut rx).await.len(), made[0] + made[1], "{what}");
+            let given = [0, 1].map(|i| {
+                let ue = x.server.ue_auth_state.get(ids[i]).expect("held").amf_ue;
+                let held = stored(&own).expect("stored");
+                let entry = crate::namf_server::subscription_transfer_json(&held, &ue);
+                let left = |event: usize| entry["eventList"][event]["maxReports"].clone();
+                assert_eq!(left(0), max - made[i], "{what}: {entry}");
+                assert_eq!(left(1), max, "{what}: {entry}");
+                json!({ "eventSubscriptionList": [entry] })
+            });
+            drop(own);
+
+            let mut created = Vec::new();
+            for i in order {
+                created.extend(
+                    crate::namf_server::take_over_transferred_event_subscriptions(
+                        "ue",
+                        Some(&supis[i]),
+                        &given[i],
+                    ),
+                );
+            }
+            assert_eq!(created.len(), 1, "{what}");
+            let id = EventSubscriptionGuard::id(created[0].clone());
+            let held = stored(&id).expect("stored");
+            assert!(held.events.iter().all(|e| e.get("maxReports").is_none()));
+            for id in ids {
+                (0..4).for_each(|_| fire(&x.server, id));
+            }
+            let mut expected = Vec::new();
+            for (id, left) in ids.iter().zip([max - made[0], max - made[1], max]) {
+                expected.extend(vec![(registration.to_string(), *id); left]);
+            }
+            assert_eq!(reports(&mut rx).await, expected, "{what}");
+            let mut ue = x.server.ue_auth_state.get(ids[0]).expect("held").amf_ue;
+            ue.am_data = Some(json!({ "internalGroupIds": [GROUP] }));
+            // Only a change is reported.
+            for connected in [true, false, true, false] {
+                crate::namf_server::fire_connectivity_state_report(&ue, connected);
+            }
+            let expected = vec![(connectivity.to_string(), ids[0]); max];
+            assert_eq!(reports(&mut rx).await, expected, "{what}");
+        }
+    }
+    for id in ids {
+        x.server.forget_ue(id);
+    }
+    sink.stop().await.expect("stop");
+}
+
+/// An entry with a `supi` and a `groupId` is about that UE, and does not become one for the
+/// whole group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transferred_subscription_does_not_get_wider_2833() {
+    let mut x = setup().await;
+    let ids = [2_833_041u64, 2_833_042];
+    let supis = ids.map(|id| registered_ue(&mut x.server, id, (id % 100) as u32));
+    for id in ids {
+        set_restriction(&mut x.server, id, "internalGroupIds", json!([GROUP]));
+    }
+    let (sink, port, mut rx) = notify_sink().await;
+    let events = [json!({ "type": "REGISTRATION_STATE_REPORT" })];
+    let target = json!({ "groupId": GROUP, "supi": supis[0] });
+    let entry = body(port, target, &events, continuous())["subscription"].clone();
+    let created = crate::namf_server::take_over_transferred_event_subscriptions(
+        "ue",
+        Some(&supis[0]),
+        &json!({ "eventSubscriptionList": [entry] }),
+    );
+    assert_eq!(created.len(), 1);
+    let _id = EventSubscriptionGuard::id(created[0].clone());
+    let mut next = async || -> Value {
+        let body = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        serde_json::from_str(&body.expect("in time").expect("open")).expect("json")
+    };
+    let told = next().await;
+    assert_eq!(told["reportList"][0]["type"], "SUBSCRIPTION_ID_CHANGE");
+    ids.iter().rev().for_each(|id| fire(&x.server, *id));
+    let report = next().await["reportList"][0].clone();
+    assert_eq!(about(&report).1, ids[0], "{report}");
+    let more = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await;
+    assert!(more.is_err(), "{more:?}");
+
+    // Without the maximum of each member, the most that an event has left is taken for it.
+    for (trigger, left, wanted) in [
+        ("CONTINUOUS", 2, Some(2)),
+        ("CONTINUOUS", 0, Some(1)),
+        ("ONE_TIME", 0, None),
+    ] {
+        let events = [json!({ "type": "REGISTRATION_STATE_REPORT", "maxReports": left })];
+        let group = json!({ "groupId": GROUP });
+        let entry = body(port, group, &events, json!({ "trigger": trigger }));
+        let created = crate::namf_server::take_over_transferred_event_subscriptions(
+            "ue",
+            Some(&supis[0]),
+            &json!({ "eventSubscriptionList": [entry["subscription"]] }),
+        );
+        let id = EventSubscriptionGuard::id(created[0].clone());
+        let held = stored(&id).expect("stored");
+        assert_eq!(held.max_reports, wanted, "{trigger}, {left}");
+        let key = ("REGISTRATION_STATE_REPORT".to_string(), supis[0].clone());
+        let max = held.max_reports_per_ue().expect("a maximum");
+        assert_eq!(max - held.reports_made[&key], left, "{trigger}, {left}");
+    }
     for id in ids {
         x.server.forget_ue(id);
     }
