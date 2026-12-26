@@ -63,7 +63,11 @@ async fn in_time(limit: Duration, call: impl Future<Output = SbiResult<()>>) -> 
 
 /// One try. An association that the PCF does not have (404) is ended: an earlier try whose
 /// answer was lost, or the PCF, ended it.
-async fn delete(kind: PolicyKind, id: &str, pcf: Option<(String, u16)>) -> SbiResult<()> {
+pub(crate) async fn delete(
+    kind: PolicyKind,
+    id: &str,
+    pcf: Option<(String, u16)>,
+) -> SbiResult<()> {
     let (host, port) = crate::sbi_path::policy_pcf(pcf).await?;
     let answer = match kind {
         PolicyKind::Am => crate::sbi_path::call_pcf_am_policy_delete(&host, port, id).await,

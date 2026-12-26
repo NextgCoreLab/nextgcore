@@ -172,6 +172,19 @@ async fn the_tries_of_a_delete_are_limited_2835() {
     }
 }
 
+/// An association that the PCF does not have is ended, and a refused delete is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_association_the_pcf_does_not_have_is_ended_2835() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    for (answers, ended) in [(&[404][..], true), (&[204], true), (&[403], false)] {
+        let pcf = Pcf::that_answers(answers).await;
+        for kind in KINDS {
+            let answer = crate::policy_end::delete(kind, "gone", pcf.at()).await;
+            assert_eq!(answer.is_ok(), ended, "{kind:?} {answers:?}: {answer:?}");
+        }
+    }
+}
+
 /// A PCF that accepts the connection and says nothing: the caller goes on at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pcf_that_does_not_answer_holds_nobody_2835() {
