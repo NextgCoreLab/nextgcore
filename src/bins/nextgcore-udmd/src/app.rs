@@ -1520,7 +1520,7 @@ pub async fn handle_id_translation_result(ue_id: &str, request: &SbiRequest) -> 
                 Some(v) => v,
                 None => {
                     log::error!("[{ue_id}] UDR identity-data returned unparseable body");
-                    return nextgcore_sbi::server::send_service_unavailable("UDR response invalid");
+                    return crate::upstream::failed("UDR", Some(resp.status));
                 }
             };
             let list = |key: &str| -> Vec<String> {
@@ -1558,11 +1558,11 @@ pub async fn handle_id_translation_result(ue_id: &str, request: &SbiRequest) -> 
         }
         Ok(resp) => {
             log::error!("[{ue_id}] UDR identity-data GET returned {}", resp.status);
-            return nextgcore_sbi::server::send_service_unavailable("UDR identity-data failed");
+            return crate::upstream::failed("UDR", Some(resp.status));
         }
         Err(e) => {
             log::warn!("[{ue_id}] UDR identity-data GET failed: {e}");
-            return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
+            return crate::upstream::failed("UDR", None);
         }
     }
 
@@ -1611,11 +1611,11 @@ pub async fn handle_id_translation_result(ue_id: &str, request: &SbiRequest) -> 
         }
         Ok(resp) => {
             log::error!("[{ue_id}] UDR am-data GET returned {}", resp.status);
-            nextgcore_sbi::server::send_service_unavailable("UDR query failed")
+            crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
             log::warn!("[{ue_id}] UDR am-data GET failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -1687,11 +1687,11 @@ fn pp_read_response(
         ),
         Ok(resp) => {
             log::error!("[{ue_id}] UDR {resource} GET returned {}", resp.status);
-            nextgcore_sbi::server::send_service_unavailable("UDR query failed")
+            crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
             log::warn!("[{ue_id}] UDR {resource} GET failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -1734,11 +1734,11 @@ pub async fn handle_update_pp_data(ue_id: &str, request: &SbiRequest) -> SbiResp
         ),
         Ok(resp) => {
             log::error!("[{ue_id}] UDR pp-data PATCH returned {}", resp.status);
-            nextgcore_sbi::server::send_service_unavailable("UDR provisioning failed")
+            crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
             log::warn!("[{ue_id}] UDR pp-data PATCH failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -1776,11 +1776,11 @@ pub async fn handle_create_pp_data_entry(
         }
         Ok(resp) => {
             log::error!("[{ue_id}] UDR {resource} PUT returned {}", resp.status);
-            nextgcore_sbi::server::send_service_unavailable("UDR provisioning failed")
+            crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
             log::warn!("[{ue_id}] UDR {resource} PUT failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -1809,11 +1809,11 @@ pub async fn handle_delete_pp_data_entry(ue_id: &str, af_instance_id: &str) -> S
         ),
         Ok(resp) => {
             log::error!("[{ue_id}] UDR {resource} DELETE returned {}", resp.status);
-            nextgcore_sbi::server::send_service_unavailable("UDR provisioning failed")
+            crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
             log::warn!("[{ue_id}] UDR {resource} DELETE failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -1920,11 +1920,11 @@ pub async fn handle_query_ue_info(supi: &str, request: &SbiRequest) -> SbiRespon
         ),
         Ok(resp) => {
             log::error!("[{supi}] Namf_MT returned {}", resp.status);
-            nextgcore_sbi::server::send_service_unavailable("Serving AMF query failed")
+            crate::upstream::failed("AMF", Some(resp.status))
         }
         Err(e) => {
             log::warn!("[{supi}] Namf_MT request failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("Serving AMF unreachable")
+            crate::upstream::failed("AMF", None)
         }
     }
 }
@@ -2321,11 +2321,11 @@ pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse
                 supi,
                 udr_response.status
             );
-            SbiResponse::with_status(udr_response.status)
+            crate::upstream::of_a_read(udr_response.status)
         }
         Err(e) => {
             log::warn!("[{supi}] UDR am-data query failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -2427,9 +2427,7 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
                     }
                     _ => {
                         log::error!("[{supi}] UDR combined provisioned-data is not an object");
-                        return nextgcore_sbi::server::send_service_unavailable(
-                            "UDR response invalid",
-                        );
+                        return crate::upstream::failed("UDR", Some(resp.status));
                     }
                 }
             }
@@ -2447,11 +2445,11 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
                     "[{supi}] UDR combined provisioned-data returned {}",
                     resp.status
                 );
-                return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
+                return crate::upstream::failed("UDR", Some(resp.status));
             }
             Err(e) => {
                 log::warn!("[{supi}] UDR combined provisioned-data query failed: {e}");
-                return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
+                return crate::upstream::failed("UDR", None);
             }
         }
     }
@@ -2536,11 +2534,11 @@ pub async fn handle_get_sdm_data_set(
                 "[{supi}] UDR {resource} query returned status {}",
                 resp.status
             );
-            SbiResponse::with_status(resp.status)
+            crate::upstream::of_a_read(resp.status)
         }
         Err(e) => {
             log::warn!("[{supi}] UDR {resource} query failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -2565,10 +2563,10 @@ pub async fn handle_get_lcs_privacy_data(ue_id: &str) -> SbiResponse {
             &format!("no lcs-privacy-data for {ue_id}"),
             Some("DATA_NOT_FOUND"),
         ),
-        Ok(resp) => SbiResponse::with_status(resp.status),
+        Ok(resp) => crate::upstream::of_a_read(resp.status),
         Err(e) => {
             log::warn!("[{ue_id}] UDR lcs-privacy-data query failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -2586,11 +2584,11 @@ pub async fn handle_get_uc_data(supi: &str, consumer_request: &SbiRequest) -> Sb
         }
         request = request.with_param("uc-purpose", purpose);
     }
-    let unavailable = || nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
+    let failed = |answered| crate::upstream::failed("UDR", answered);
     match crate::sbi_path::udm_sbi_discover_and_send_nudr_dr(0, 0, request).await {
         Ok(resp) if resp.status == 200 => match resp.http.content {
             Some(body) => SbiResponse::with_status(200).with_body(body, "application/json"),
-            None => unavailable(),
+            None => failed(Some(200)),
         },
         Ok(resp) if resp.status == 404 => {
             let problem = resp.http.content.as_deref().unwrap_or_default();
@@ -2603,11 +2601,11 @@ pub async fn handle_get_uc_data(supi: &str, consumer_request: &SbiRequest) -> Sb
         }
         Ok(resp) => {
             log::warn!("The UDR answered {} for the user consent", resp.status);
-            unavailable()
+            failed(Some(resp.status))
         }
         Err(e) => {
             log::warn!("The user consent could not be read from the UDR: {e}");
-            unavailable()
+            failed(None)
         }
     }
 }
@@ -2643,11 +2641,11 @@ pub async fn handle_get_smf_select_data(supi: &str, request: &SbiRequest) -> Sbi
                 supi,
                 udr_response.status
             );
-            SbiResponse::with_status(udr_response.status)
+            crate::upstream::of_a_read(udr_response.status)
         }
         Err(e) => {
             log::warn!("[{supi}] UDR smf-select query failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -2678,7 +2676,7 @@ pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse
             let content = udr_response.http.content.unwrap_or_default();
             let Ok(sm_data) = serde_json::from_str::<serde_json::Value>(&content) else {
                 log::warn!("the UDR's sm-data is not JSON");
-                return nextgcore_sbi::server::send_service_unavailable("UDR answer not readable");
+                return crate::upstream::failed("UDR", Some(udr_response.status));
             };
             let asked = filter.apply(&sm_data);
             if asked.as_array().is_some_and(Vec::is_empty) {
@@ -2693,11 +2691,11 @@ pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse
                 supi,
                 udr_response.status
             );
-            SbiResponse::with_status(udr_response.status)
+            crate::upstream::of_a_read(udr_response.status)
         }
         Err(e) => {
             log::warn!("[{supi}] UDR sm-data query failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -2726,11 +2724,11 @@ pub async fn handle_get_nssai(supi: &str, _request: &SbiRequest) -> SbiResponse 
                 supi,
                 udr_response.status
             );
-            SbiResponse::with_status(udr_response.status)
+            crate::upstream::of_a_read(udr_response.status)
         }
         Err(e) => {
             log::warn!("[{supi}] UDR nssai query failed: {e}");
-            nextgcore_sbi::server::send_service_unavailable("UDR unavailable")
+            crate::upstream::failed("UDR", None)
         }
     }
 }
@@ -2875,7 +2873,7 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
     // changes of the UE's contexts itself, whatever the UDR answers.
     if !of_the_udr {
         crate::sdm_udr::spawn_reconcile(supi);
-    } else if !crate::sdm_udr::leg_is_made(supi).await {
+    } else if let Err(answered) = crate::sdm_udr::leg_is_made(supi).await {
         log::error!("SDM subscription refused: the UDR does not tell its changes");
         let held = crate::sdm_udr::state_lock().await;
         if let Ok(context) = udm_self().read() {
@@ -2892,11 +2890,7 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         drop(held);
         // A leg that comes too late is of no use.
         crate::sdm_udr::spawn_reconcile(supi);
-        return send_problem(
-            503,
-            "SERVICE_UNAVAILABLE",
-            "the UDR does not report changes of the data at present",
-        );
+        return crate::upstream::failed("UDR", answered);
     }
     crate::sdm_udr::note_dropped(&dropped);
     for other in dropped.iter().filter(|d| d.supi != supi) {
@@ -3247,25 +3241,23 @@ async fn ee_subscribed_supi(ue_identity: &str) -> Result<Option<String>, Box<Sbi
             .then(|| Some(ue_identity.to_string()))
             .ok_or_else(unknown);
     }
-    let unavailable = |why: String| {
+    let failed = |answered: Option<u16>, why: String| {
         log::error!("EE Subscribe: UDR identity-data GET: {why}");
-        Box::new(nextgcore_sbi::server::send_service_unavailable(
-            "the UDR did not translate the GPSI",
-        ))
+        Box::new(crate::upstream::failed("UDR", answered))
     };
     match crate::udm_nudr_dr_send_subscription_data_get(ue_identity, "identity-data").await {
         Ok(resp) if resp.is_success() => {
             let body = resp.http.content.as_deref().unwrap_or_default();
             let data: serde_json::Value =
-                serde_json::from_str(body).map_err(|e| unavailable(e.to_string()))?;
+                serde_json::from_str(body).map_err(|e| failed(Some(resp.status), e.to_string()))?;
             match data["supiList"][0].as_str() {
                 Some(supi) => Ok(Some(supi.to_string())),
                 None => Err(unknown()),
             }
         }
         Ok(resp) if [400, 404].contains(&resp.status) => Err(unknown()),
-        Ok(resp) => Err(unavailable(format!("status {}", resp.status))),
-        Err(e) => Err(unavailable(e)),
+        Ok(resp) => Err(failed(Some(resp.status), format!("status {}", resp.status))),
+        Err(e) => Err(failed(None, e)),
     }
 }
 
@@ -4256,11 +4248,10 @@ async fn cag_refusal(supi: &str, snn: &str, cell_cags: &[&str]) -> Option<SbiRes
             let body = resp.http.content.as_deref().unwrap_or_default();
             serde_json::from_str(body).unwrap_or_default()
         }
-        _ => {
+        other => {
             log::error!("Generate Auth Data: the UDR gives no am-data to check the CAG cell");
-            return Some(nextgcore_sbi::server::send_service_unavailable(
-                "UDR query failed",
-            ));
+            let answered = other.ok().map(|resp| resp.status);
+            return Some(crate::upstream::failed("UDR", answered));
         }
     };
     if allows_a_cag(&am_data, snn, cell_cags) {
@@ -4396,11 +4387,11 @@ async fn generate_auth_data(
                 "Generate Auth Data: UDR auth subscription query failed: status={}",
                 resp.status
             );
-            return nextgcore_sbi::server::send_service_unavailable("UDR query failed");
+            return crate::upstream::failed("UDR", Some(resp.status));
         }
         Err(e) => {
             log::error!("Generate Auth Data: UDR auth subscription query failed: {e}");
-            return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
+            return crate::upstream::failed("UDR", None);
         }
     };
 
@@ -4669,12 +4660,12 @@ async fn generate_auth_data(
                 r.status
             );
             *sqn_refused = matches!(r.status, 400 | 409 | 412);
-            return nextgcore_sbi::server::send_service_unavailable("UDR SQN update failed");
+            return crate::upstream::failed("UDR", Some(r.status));
         }
         Err(e) => {
             // Transport failure: refuse to issue AV to prevent SQN replay.
             log::error!("Generate Auth Data: UDR SQN PATCH failed: {e} — refusing to issue AV");
-            return nextgcore_sbi::server::send_service_unavailable("UDR unavailable");
+            return crate::upstream::failed("UDR", None);
         }
     }
 
@@ -4932,9 +4923,10 @@ pub async fn handle_delete_auth(
 
     // The status is in the UDR (TS 29.505), and gone when the UDR says so, not before: the
     // AUSF may ask again. A result that came after the one that is revoked stays.
-    let unavailable = |what: &str, why: String| {
-        log::error!("UDR auth-status {what} failed: {why}");
-        nextgcore_sbi::server::send_service_unavailable("UDR persistence failed")
+    let failed = |what: &str, result: Result<SbiResponse, String>| {
+        let answered = result.map(|r| r.status);
+        log::error!("UDR auth-status {what} failed: {answered:?}");
+        crate::upstream::failed("UDR", answered.ok())
     };
     match crate::sbi_path::udm_nudr_dr_query_auth_status(supi, network).await {
         Ok(r) if r.is_success() => {
@@ -4945,14 +4937,12 @@ pub async fn handle_delete_auth(
             }
         }
         Ok(r) if r.status == 404 => return unknown(),
-        Ok(r) => return unavailable("GET", format!("status {}", r.status)),
-        Err(e) => return unavailable("GET", e),
+        other => return failed("GET", other),
     }
     match crate::udm_nudr_dr_send_auth_status_delete(supi, network).await {
         Ok(r) if r.is_success() => {}
         Ok(r) if r.status == 404 => return unknown(),
-        Ok(r) => return unavailable("DELETE", format!("status {}", r.status)),
-        Err(e) => return unavailable("DELETE", e),
+        other => return failed("DELETE", other),
     }
     {
         let ctx = udm_self();
@@ -7876,7 +7866,8 @@ mod tests {
                 &sets,
                 &format!("/nudm-sdm/v2/{supi}?dataset-names=AM"),
             ] {
-                assert_eq!(read(uri.clone()).await.0, 503, "{uri} {udr_answers}");
+                let status = if udr_answers { 502 } else { 504 };
+                assert_eq!(read(uri.clone()).await.0, status, "{uri} {udr_answers}");
             }
         }
 
@@ -8108,7 +8099,7 @@ mod tests {
             assert_eq!((status, body["cause"].as_str().unwrap()), want, "{ue}");
         }
         udr_server.stop().await.expect("udr stops");
-        assert_eq!(ee_create(gpsi, "nef", &loss).await.0, 503);
+        assert_eq!(ee_create(gpsi, "nef", &loss).await.0, 504);
         assert!(of_ue(supi).is_empty());
     }
 
@@ -9441,7 +9432,7 @@ mod tests {
         assert_eq!(state.status_deletes.load(SeqCst), 0);
         // The UDR is down: the AUSF is to ask again.
         state.status_down.store(true, SeqCst);
-        assert_eq!(delete(id.clone(), event(TEST_SNN, 3)).await, 503);
+        assert_eq!(delete(id.clone(), event(TEST_SNN, 3)).await, 502);
         state.status_down.store(false, SeqCst);
 
         // A UDM that does not hold the UE.
@@ -9773,7 +9764,11 @@ mod tests {
             (conditional, cag(&["0000000A"]), SERVED),
             (none, cag(&["0000000A"]), REJECTED),
             ((404, json!({})), cag(&["0000000A"]), REJECTED),
-            ((503, json!({})), cag(&["0000000A"]), (503, "")),
+            (
+                (503, json!({})),
+                cag(&["0000000A"]),
+                (502, "INBOUND_SERVER_ERROR"),
+            ),
             (one.clone(), json!({ "cellCagInfo": [] }), INCORRECT),
             (one.clone(), json!({ "cellCagInfo": null }), INCORRECT),
             (one.clone(), json!({ "cellCagInfo": "0000000A" }), INCORRECT),
@@ -9795,7 +9790,7 @@ mod tests {
             let before = *udr.sqn.lock().unwrap();
             let (status, cause) = ask_for_a_vector(supi, more.clone()).await;
             assert_eq!(status, expected.0, "{more}: {cause}");
-            if !matches!(status, 200 | 503) {
+            if status != 200 {
                 assert_eq!(cause, expected.1, "{more}");
             }
             let taken = *udr.sqn.lock().unwrap() != before;
@@ -9846,7 +9841,7 @@ mod tests {
         let taken = 0x1000 + 4 * 0x20;
         assert_eq!(ask().await, (200, format!("{taken:012x}")));
         udr.overtaken.store(usize::MAX, SeqCst);
-        assert_eq!(ask().await.0, 503);
+        assert_eq!(ask().await.0, 500);
         assert_eq!(udr.overtaken.load(SeqCst), usize::MAX - 5);
         std::env::remove_var("UDR_SBI_ADDR");
         std::env::remove_var("UDR_SBI_PORT");
@@ -10140,7 +10135,7 @@ mod tests {
             .await
             .expect("generate-auth-data with failing SQN PATCH");
         assert_eq!(
-            resp.status, 503,
+            resp.status, 500,
             "a 404 on the SQN advance must withhold the AV: the stored SQN is \
              re-read every call, so issuing would reuse it (TS 33.102 §6.3.2)"
         );
@@ -10512,7 +10507,7 @@ mod tests {
         udr_server.stop().await.expect("stop udr");
     }
 
-    /// A ueId the UDR refuses as malformed is the consumer's error: 400, not 503.
+    /// A ueId the UDR refuses as malformed is the consumer's error: 400, not 5xx.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
     async fn id_translation_unsupported_ue_id_is_bad_request() {

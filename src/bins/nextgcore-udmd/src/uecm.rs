@@ -706,7 +706,7 @@ fn notify_old_amf_if_changed(
 /// - Another 4xx (the UDR refused the UDM's write, e.g. 403 on its scope): 500
 ///   `SYSTEM_FAILURE`, the UDM's own data path failing, not the consumer's
 ///   request.
-/// - 5xx, or no answer: 503, the UDR unavailable.
+/// - 5xx: 502, and 504 without an answer ([`crate::upstream::failed`]).
 ///
 /// #2109: a deregistration's UDR DELETE is a write too and maps the same way.
 /// A DELETE the UDR did not take leaves the registration stored, so the AMF or
@@ -721,9 +721,7 @@ fn udr_write_outcome(
         Ok(resp) if resp.is_success() => None,
         Ok(resp) if resp.status >= 500 => {
             log::error!("[{supi}] UDR {op} returned {}", resp.status);
-            Some(nextgcore_sbi::server::send_service_unavailable(
-                "UDR persistence failed",
-            ))
+            Some(crate::upstream::failed("UDR", Some(resp.status)))
         }
         Ok(resp) if resp.status == 404 => {
             log::warn!("[{supi}] UDR {op} returned 404: no such subscriber");
@@ -749,9 +747,7 @@ fn udr_write_outcome(
         }
         Err(e) => {
             log::error!("[{supi}] UDR {op} failed: {e}");
-            Some(nextgcore_sbi::server::send_service_unavailable(
-                "UDR persistence failed",
-            ))
+            Some(crate::upstream::failed("UDR", None))
         }
     }
 }
@@ -930,23 +926,17 @@ async fn read_context_resource(
             Some(v) => Ok(Some(v)),
             None => {
                 log::error!("[{supi}] UDR {resource} GET returned unparseable body");
-                Err(nextgcore_sbi::server::send_service_unavailable(
-                    "UDR response invalid",
-                ))
+                Err(crate::upstream::failed("UDR", Some(resp.status)))
             }
         },
         Ok(resp) if resp.status == 404 => Ok(None),
         Ok(resp) => {
             log::error!("[{supi}] UDR {resource} GET returned {}", resp.status);
-            Err(nextgcore_sbi::server::send_service_unavailable(
-                "UDR context GET failed",
-            ))
+            Err(crate::upstream::failed("UDR", Some(resp.status)))
         }
         Err(e) => {
             log::warn!("[{supi}] UDR {resource} GET failed: {e}");
-            Err(nextgcore_sbi::server::send_service_unavailable(
-                "UDR unavailable",
-            ))
+            Err(crate::upstream::failed("UDR", None))
         }
     }
 }
@@ -1402,7 +1392,7 @@ pub async fn process_smf_registrations_get(supi: &str, client: &UdrClient) -> Sb
         },
         _ => {
             log::error!("[{supi}] UDR smf-registrations returned neither array nor object");
-            return nextgcore_sbi::server::send_service_unavailable("UDR response invalid");
+            return crate::upstream::failed("UDR", Some(200));
         }
     };
     if list.is_empty() {
@@ -1951,11 +1941,11 @@ mod tests {
         };
         drop_context();
         body["amfInstanceId"] = json!("amf-b-0002");
-        for no_answer in [503, 0] {
+        for (no_answer, status) in [(503, 502), (0, 504)] {
             let fault = Arc::new(MockUdr::new().with_get_status(no_answer));
             let down = UdrClient::Mock(fault.clone());
             let refused = process_amf_registration(supi, &body, &down, access).await;
-            assert_eq!(refused.status, 503);
+            assert_eq!(refused.status, status);
             assert!(!fault
                 .calls()
                 .iter()
@@ -2044,14 +2034,14 @@ mod tests {
 
     /// #2100: a UECM registration PUT the UDR does not take is never answered
     /// 2xx (TS 29.503 §6.2.7): a refusal (403) is 500 SYSTEM_FAILURE, an unknown
-    /// subscriber (404) is 404 USER_NOT_FOUND, a UDR fault (503) is 503, for
+    /// subscriber (404) is 404 USER_NOT_FOUND, a UDR fault (503) is 502, for
     /// the AMF and the SMF registration. Nothing local changes: the AMF is not
     /// cached as serving the UE, so no EE subscription or notification follows.
     ///
     /// #2109: a deregistration whose UDR DELETE the UDR does not take is never
     /// answered 204 (TS 29.503 §6.2.7, the #2100 mapping): a refusal (403) is
     /// 500 SYSTEM_FAILURE, an unknown subscriber (404) is 404 USER_NOT_FOUND, a
-    /// UDR fault (503) is 503 SERVICE_UNAVAILABLE (#2129: each cause asserted).
+    /// UDR fault (503) is 502 INBOUND_SERVER_ERROR (#2129: each cause asserted).
     /// That holds for the AMF deregistration (the
     /// purgeFlag PATCH and dereg-amf both end there), the SMF, the SMSF and the
     /// IP-SM-GW one. Nothing local changes: the registration is still stored,
@@ -2072,7 +2062,7 @@ mod tests {
         for (udr, status, cause) in [
             (403u16, 500u16, "SYSTEM_FAILURE"),
             (404, 404, "USER_NOT_FOUND"),
-            (503, 503, "SERVICE_UNAVAILABLE"),
+            (503, 502, "INBOUND_SERVER_ERROR"),
         ] {
             let supi = format!("imsi-00101000002109{}", udr % 10);
             let mock = Arc::new(MockUdr::new().with_delete_status(udr));
@@ -2276,7 +2266,7 @@ mod tests {
         for (udr, status, cause) in [
             (403u16, 500u16, Some("SYSTEM_FAILURE")),
             (404, 404, Some("USER_NOT_FOUND")),
-            (503, 503, None),
+            (503, 502, Some("INBOUND_SERVER_ERROR")),
         ] {
             let supi = format!("imsi-00101000002100{}", udr % 10);
             let mock = Arc::new(MockUdr::new().with_put_status(udr));
@@ -2423,7 +2413,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state (current-thread test)
-    async fn test_amf_registration_udr_5xx_maps_to_503() {
+    async fn test_amf_registration_udr_5xx_maps_to_502() {
         // Serialize on udmd's global-context/UDR-env guard: this test re-inits
         // the process-global UDM context and/or sets UDR_SBI_* env vars, which
         // races any other udmd test doing the same (the CI-flaky AUTS-resync).
@@ -2442,7 +2432,7 @@ mod tests {
             UecmAccess::ThreeGpp,
         )
         .await;
-        assert_eq!(resp.status, 503, "UDR 5xx maps to 503");
+        assert_eq!(resp.status, 502, "UDR 5xx maps to 502");
     }
 
     #[tokio::test]
@@ -3303,7 +3293,7 @@ mod tests {
     /// Without an answer of the UDR nobody knows whose registration it is: it stays.
     #[tokio::test]
     async fn a_deregistration_needs_the_answer_of_the_udr() {
-        for status in [500, 0] {
+        for (status, told) in [(500, 502), (0, 504)] {
             let mock = Arc::new(MockUdr::new().with_get_status(status));
             let client = UdrClient::Mock(mock.clone());
             let (smf, smsf) = (sent_by("smf-0001", "SMF"), sent_by("smsf-1", "SMSF"));
@@ -3312,7 +3302,7 @@ mod tests {
                 process_smf_deregistration(supi, "5", &smf, &client).await,
                 process_smsf_deregistration(supi, &smsf, &client, access).await,
             ] {
-                assert_eq!(resp.status, 503, "{status}");
+                assert_eq!(resp.status, told, "{status}");
             }
             let deleted = |c: &UdrCall| matches!(c, UdrCall::CtxDelete { .. });
             assert!(!mock.calls().iter().any(deleted));
@@ -4247,7 +4237,7 @@ mod tests {
     /// the UDM could not find out — and a `(H)GMLC` acting on that answer stops
     /// looking for the UE.
     #[tokio::test]
-    async fn a_udr_fault_on_a_uecm_get_is_503_not_404() {
+    async fn a_udr_fault_on_a_uecm_get_is_502_not_404() {
         let mock = Arc::new(MockUdr::new().with_get_status(500));
         let client = UdrClient::Mock(mock);
         for resp in [
@@ -4260,8 +4250,8 @@ mod tests {
             process_ip_sm_gw_registration_get("imsi-1", &client).await,
         ] {
             assert_eq!(
-                resp.status, 503,
-                "a UDR 5xx must surface as 503, never as an empty-but-successful read"
+                resp.status, 502,
+                "a UDR 5xx must surface as 502, never as an empty-but-successful read"
             );
         }
     }

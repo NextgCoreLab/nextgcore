@@ -10,6 +10,7 @@ use crate::context::{udm_self, NfProfileConfig};
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Producer, Wanted};
+use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::subscriber::Subscriber;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
@@ -685,7 +686,7 @@ pub async fn udm_sbi_send_request(
             // for an error STATUS: a 4xx/5xx means the peer answered, i.e. the
             // endpoint is live and the profile is fine.
             sbi_ctx.evict_nf_instance_on_failure(nf_instance_id).await;
-            Err(format!("SBI request to {nf_instance_id} failed: {e}"))
+            unanswered(&format!("SBI request to {nf_instance_id}"), e)
         }
     }
 }
@@ -767,6 +768,18 @@ pub async fn udm_sbi_discover_and_send_nudr_dr(
     Box::pin(sent).await
 }
 
+/// What a request without an answer is for the caller. One that was held back is one that the
+/// producer refuses with 503: it did so with those before (TS 29.500 §6.4.2.1).
+fn unanswered(what: &str, e: SbiError) -> Result<SbiResponse, String> {
+    match e {
+        SbiError::OverloadShed(why) => {
+            log::warn!("{what} held back: {why}");
+            Ok(SbiResponse::with_status(503))
+        }
+        e => Err(format!("{what} failed: {e}")),
+    }
+}
+
 /// As [`udm_sbi_discover_and_send_nudr_dr`], for a request whose path does not name the
 /// `subscriber`.
 pub(crate) async fn send_nudr_dr_for(
@@ -796,7 +809,7 @@ pub(crate) async fn send_nudr_dr_for(
             if let Some(id) = selected_instance_id {
                 sbi_ctx.evict_nf_instance_on_failure(&id).await;
             }
-            Err(format!("NUDR-DR request to UDR failed: {e}"))
+            unanswered("NUDR-DR request to UDR", e)
         }
     }
 }
@@ -1061,7 +1074,7 @@ pub async fn udm_amf_send_mt_ue_context_info(
         return client
             .send_request(build_request())
             .await
-            .map_err(|e| format!("Namf_MT request to AMF failed: {e}"));
+            .or_else(|e| unanswered("Namf_MT request to AMF", e));
     }
 
     let host = std::env::var("AMF_SBI_ADDR")
@@ -1074,7 +1087,7 @@ pub async fn udm_amf_send_mt_ue_context_info(
     client
         .send_request(build_request())
         .await
-        .map_err(|e| format!("Namf_MT request to AMF failed: {e}"))
+        .or_else(|e| unanswered("Namf_MT request to AMF", e))
 }
 
 fn auth_status_path(supi: &str, serving_network_name: &str) -> String {
