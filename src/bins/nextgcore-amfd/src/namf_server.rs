@@ -355,6 +355,11 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
             }
             match (method, parts[4], parts.len()) {
                 ("POST", "n1-n2-messages", 5) => {
+                    // Of a UE that is on its way here, which nothing else finds.
+                    let status = inter_amf_handover::ran_status_transfer(ue_context_id, &request);
+                    if let Some(answer) = status.await {
+                        return answer;
+                    }
                     handle_n1_n2_message_transfer_request(ue_context_id, &request)
                 }
                 // N1N2MessageSubscribe (TS 29.518 §5.2.2.6)

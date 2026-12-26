@@ -10,7 +10,7 @@ use super::handler_tests::{
 use super::integrity_failure_tests::PcfEnv;
 use super::slice_selection_tests::Serves;
 use super::*;
-use crate::namf_server::inter_amf_handover::{create_ue_context_in, release_ue_context};
+use crate::namf_server::inter_amf_handover::create_ue_context_in;
 use nextgcore_ngap_gen::generated as g;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
 use serde_json::{json, Value};
@@ -248,12 +248,38 @@ impl Rig {
 
     /// ReleaseUEContext for UE `n` from `amf`: status and cause.
     async fn release(&mut self, amf: Option<&str>, n: u64) -> (u16, String) {
-        let id = supi(n);
-        let mut request = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{id}/release"))
-            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
-            .expect("json");
+        let body = json!({ "ngapCause": { "group": 0, "value": 5 } });
+        self.post(amf, n, "release", &body, Vec::new()).await
+    }
+
+    /// The RAN status `container` for UE `n` from `amf`: status and cause.
+    async fn status(&mut self, amf: Option<&str>, n: u64, container: &[u8]) -> (u16, String) {
+        let mut content = part("status");
+        content["ngapIeType"] = json!("RAN_STATUS_TRANS_CONTAINER");
+        let body = json!({ "n2InfoContainer": {
+            "n2InformationClass": "RAN",
+            "ranInfo": { "n2InfoContent": content },
+        }});
+        let container = container.to_vec();
+        self.post(amf, n, "n1-n2-messages", &body, container).await
+    }
+
+    async fn post(
+        &mut self,
+        amf: Option<&str>,
+        n: u64,
+        what: &str,
+        body: &Value,
+        binary: Vec<u8>,
+    ) -> (u16, String) {
+        let path = format!("/namf-comm/v1/ue-contexts/{}/{what}", supi(n));
+        let kind = nextgcore_sbi::constants::content_type::APPLICATION_NGAP;
+        let mut request = SbiRequest::post(path)
+            .with_json_body(body)
+            .expect("json")
+            .with_part(SbiPart::with_content("status", kind, binary.into()));
         request.oauth2_subject = amf.map(str::to_string);
-        let answer = tokio::spawn(async move { release_ue_context(&id, &request).await });
+        let answer = tokio::spawn(crate::namf_server::namf_request_handler(request));
         while !answer.is_finished() {
             self.turn().await;
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -852,4 +878,72 @@ async fn a_second_request_for_the_ue_2839() {
     rig.arrives(second).await;
     assert!(rig.server.ue_auth_state.find_by_supi(&supi(n)).is_some());
     rig.end(second);
+}
+
+/// The PDCP status of the source gNB goes on to the target gNB, under the ID the target gave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_ran_status_goes_to_the_target_gnb_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_080;
+    let count = g::COUNTValueForPDCP_SN12 {
+        pdcp_sn12: g::COUNTValueForPDCP_SN12PDCP_SN12(17),
+        hfn_pdcp_sn12: g::COUNTValueForPDCP_SN12HFN_PDCP_SN12(3),
+        ie_extensions: None,
+    };
+    let container = g::RANStatusTransfer_TransparentContainer {
+        dr_bs_subject_to_status_transfer_list: g::DRBsSubjectToStatusTransferList(vec![
+            g::DRBsSubjectToStatusTransferItem {
+                drb_id: g::DRB_ID(1),
+                drb_status_ul: g::DRBStatusUL::DRBStatusUL12(g::DRBStatusUL12 {
+                    ul_count_value: count.clone(),
+                    receive_status_of_ul_pdcp_sd_us: None,
+                    ie_extension: None,
+                }),
+                drb_status_dl: g::DRBStatusDL::DRBStatusDL12(g::DRBStatusDL12 {
+                    dl_count_value: count,
+                    ie_extension: None,
+                }),
+                ie_extension: None,
+            },
+        ]),
+        ie_extensions: None,
+    };
+    let status = nextgcore_ngap_gen::encode_contained(&container).expect("encodes");
+    let source = Some(SOURCE_AMF);
+    assert_eq!(rig.status(source, n, &status).await.0, 404, "no such UE");
+    let id = rig.prepared(n, &["keep-1"]).await;
+    take_sent_ngap(&mut rig.server);
+    assert_eq!(rig.status(Some(OTHER_AMF), n, &status).await.0, 403);
+    assert_eq!(rig.status(source, n, b"").await.0, 400);
+    assert_eq!(
+        rig.status(source, n, &[0xFF]).await.0,
+        404,
+        "no such container"
+    );
+    assert!(take_sent_ngap(&mut rig.server).is_empty());
+    let initiated = (200, "N1_N2_TRANSFER_INITIATED".to_string());
+    assert_eq!(rig.status(source, n, &status).await, initiated);
+    let wanted = crate::amf_pdus::handover::downlink_ran_status_transfer(id, RAN, &status);
+    assert_eq!(take_sent_ngap(&mut rig.server), [(TARGET, wanted)]);
+    rig.end(id);
+}
+
+/// With `amf.inter_amf_handover` off nobody hands a UE over to this AMF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_switch_is_off_2839() {
+    let mut rig = rig().await;
+    let set = |on: bool| {
+        let ctx = crate::context::amf_self();
+        ctx.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .inter_amf_handover = on;
+    };
+    set(false);
+    let body = rig.body(28_390_090, &["keep-1"]);
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    set(true);
+    assert!(asked.request.is_none());
+    let answer = asked.answer().await;
+    assert_eq!(answer.status, 403);
+    assert_eq!(json_of(&answer)["error"]["cause"], "HANDOVER_FAILURE");
 }

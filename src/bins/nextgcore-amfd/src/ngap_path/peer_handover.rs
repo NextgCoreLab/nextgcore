@@ -17,7 +17,7 @@ use super::context_transfer::transferred_sessions;
 use super::ue_context_takeover::TakeoverVia;
 use super::*;
 use crate::namf_server::inter_amf_handover::{
-    take_asked, Arrival, Asked, Prepared, Released, PREPARATION_WAIT,
+    take_asked, Arrival, Asked, ForArrival, Prepared, PREPARATION_WAIT,
 };
 use crate::ngap_types::{Cause, CauseRadioNetwork, HandoverPreparationFailure};
 
@@ -82,6 +82,17 @@ impl NgapServer {
                         .release_peer_handover(&ue_context_id, source_amf.as_deref())
                         .await;
                     let _ = answer.send(released);
+                }
+                Asked::RanStatus {
+                    ue_context_id,
+                    source_amf,
+                    container,
+                    answer,
+                } => {
+                    let relayed = self
+                        .relay_status_of_peer(&ue_context_id, source_amf.as_deref(), &container)
+                        .await;
+                    let _ = answer.send(relayed);
                 }
             }
         }
@@ -318,21 +329,68 @@ impl NgapServer {
         &mut self,
         ue_context_id: &str,
         source_amf: Option<&str>,
-    ) -> Released {
-        let of_id = |p: &&PeerHandover| p.ue_context_id == ue_context_id || p.supi == ue_context_id;
-        let found = self.peer_handovers.iter().find(|(_, p)| of_id(p));
-        let Some((&id, peer)) = found else {
-            return Released::Unknown;
+    ) -> ForArrival {
+        let id = match self.arrival_of(ue_context_id, source_amf) {
+            Ok(id) => id,
+            Err(why) => return why,
         };
+        self.give_up_peer_handover(id, "HO_CANCEL", CauseRadioNetwork::HandoverCancelled)
+            .await;
+        ForArrival::Done
+    }
+
+    /// The UE that `source_amf` hands over under `ue_context_id`.
+    fn arrival_of(
+        &self,
+        ue_context_id: &str,
+        source_amf: Option<&str>,
+    ) -> std::result::Result<u64, ForArrival> {
+        let of_id = |p: &PeerHandover| p.ue_context_id == ue_context_id || p.supi == ue_context_id;
+        let found = self.peer_handovers.iter().find(|(_, p)| of_id(p));
+        let (id, peer) = found.ok_or(ForArrival::Unknown)?;
         let is_theirs = source_amf.is_some_and(|source_amf| {
             nextgcore_sbi::owner_binding::same_nf_instance_id(source_amf, &peer.source_amf)
         });
-        if !is_theirs {
-            return Released::NotTheirs;
+        is_theirs.then_some(*id).ok_or(ForArrival::NotTheirs)
+    }
+
+    /// DOWNLINK RAN STATUS TRANSFER (TS 38.413 §8.4.7) with `container` to the target gNB.
+    async fn relay_status_of_peer(
+        &mut self,
+        ue_context_id: &str,
+        source_amf: Option<&str>,
+        container: &[u8],
+    ) -> ForArrival {
+        let id = match self.arrival_of(ue_context_id, source_amf) {
+            Ok(id) => id,
+            Err(why) => return why,
+        };
+        let target = self.handover_target_assoc.get(&id).copied();
+        let (Some((target, ran_ue_ngap_id)), Ok(container)) = (
+            target,
+            nextgcore_ngap_gen::decode_contained::<
+                nextgcore_ngap_gen::generated::RANStatusTransfer_TransparentContainer,
+            >(container),
+        ) else {
+            log::warn!("UE {id}: no use for the RAN status that the other AMF sent");
+            return ForArrival::Unknown;
+        };
+        let relay = crate::ngap_asn1::RanStatusRelay {
+            amf_ue_ngap_id: id,
+            ran_ue_ngap_id,
+            container,
+        };
+        let pdu = crate::ngap_asn1::build_downlink_ran_status_transfer_generated(&relay);
+        let Some(pdu) = pdu else {
+            return ForArrival::Unknown;
+        };
+        match self.send_to_association(target, &pdu).await {
+            Ok(()) => ForArrival::Done,
+            Err(e) => {
+                log::warn!("UE {id}: the RAN status did not reach the target gNB: {e}");
+                ForArrival::Unknown
+            }
         }
-        self.give_up_peer_handover(id, "HO_CANCEL", CauseRadioNetwork::HandoverCancelled)
-            .await;
-        Released::Done
     }
 
     async fn end_late_peer_handovers(&mut self) {
@@ -371,7 +429,7 @@ impl NgapServer {
             s.taken_over = true;
         });
         let taken_over = crate::namf_server::take_over_transferred_event_subscriptions(
-            &supi,
+            &format!("UE {id}"),
             Some(&supi),
             &ue_context,
         );

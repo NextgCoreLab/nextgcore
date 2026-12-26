@@ -393,12 +393,12 @@ impl NgapServer {
         let (guami_mcc, guami_mnc) = plmn_mcc_mnc_strings(&plmn);
         if taken_over {
             log::info!(
-                "UE {amf_ue_ngap_id} ({supi}) taken over: registering with the UDM and telling \
+                "UE {amf_ue_ngap_id} taken over: registering with the UDM and telling \
                  its SMFs this AMF serves it"
             );
         } else {
             log::info!(
-                "UE {amf_ue_ngap_id} ({supi}) restored after this AMF's restart: giving the UDM \
+                "UE {amf_ue_ngap_id} restored after this AMF's restart: giving the UDM \
                  and the PCF this process's callback addresses (its SMFs had them at restore)"
             );
         }
@@ -440,7 +440,7 @@ impl NgapServer {
             })
             .await;
             if let Err(e) = &result {
-                log::warn!("[{uecm_supi}] takeover UECM registration failed: {e}");
+                log::warn!("UE {amf_ue_ngap_id}: takeover UECM registration failed: {e}");
             }
             // #1210: the SDM subscription, after the registration: with
             // `implicitUnsubscribe` the UDM ends the old AMF's when this AMF registers.
@@ -898,7 +898,7 @@ impl NgapServer {
             return;
         };
         log::info!(
-            "UE {id} ({supi}) is served by another AMF of the set now; its context is \
+            "UE {id} is served by another AMF of the set now; its context is \
              forgotten here, its sessions and policies stay with the new AMF"
         );
         if !state.cm_idle && state.is_bound() {
@@ -1057,7 +1057,7 @@ pub(super) async fn takeover_sdm_resubscribe(
         {
             Ok(made) => made,
             Err(e) => {
-                log::warn!("[{supi}] takeover SDM subscription failed: {e}");
+                log::warn!("takeover SDM subscription failed: {e}");
                 return None;
             }
         };
@@ -1068,7 +1068,7 @@ pub(super) async fn takeover_sdm_resubscribe(
             _ => udm.clone(),
         };
         if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(&old_at, supi, &old).await {
-            log::warn!("[{supi}] the old AMF's SDM subscription {old} not removed: {e}");
+            log::warn!("The old AMF's SDM subscription {old} not removed: {e}");
         }
     }
     Some(SdmResubscription {

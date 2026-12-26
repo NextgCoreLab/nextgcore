@@ -49,9 +49,9 @@ pub(crate) struct Prepared {
     pub(crate) failed: Vec<(u8, Vec<u8>)>,
 }
 
-/// What became of a ReleaseUEContext.
+/// What became of a request about a UE that is on its way here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Released {
+pub(crate) enum ForArrival {
     Done,
     /// No UE is on its way here under that ID.
     Unknown,
@@ -65,8 +65,22 @@ pub(crate) enum Asked {
     Release {
         ue_context_id: String,
         source_amf: Option<String>,
-        answer: oneshot::Sender<Released>,
+        answer: oneshot::Sender<ForArrival>,
     },
+    /// The RANStatusTransfer-TransparentContainer of the source gNB, for the target gNB.
+    RanStatus {
+        ue_context_id: String,
+        source_amf: Option<String>,
+        container: Vec<u8>,
+        answer: oneshot::Sender<ForArrival>,
+    },
+}
+
+/// Whether `amf.inter_amf_handover` is on.
+pub(crate) fn is_on() -> bool {
+    let ctx = amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.inter_amf_handover
 }
 
 /// In the order of arrival, so that a release finds what was asked for before it.
@@ -99,6 +113,9 @@ pub(crate) async fn create_ue_context_in(
     nrf_uri: Option<&str>,
     tls_required: bool,
 ) -> SbiResponse {
+    if !is_on() {
+        return refused(403, "Forbidden", "Handovers between AMFs are off");
+    }
     // The body has the keys of the UE: who sent it is checked before it is read.
     let plmns: Vec<PlmnId> = {
         let ctx = amf_self();
@@ -167,8 +184,8 @@ pub(crate) async fn release_ue_context(ue_context_id: &str, request: &SbiRequest
         answer,
     });
     match tokio::time::timeout(PREPARATION_WAIT, answered).await {
-        Ok(Ok(Released::Done)) => SbiResponse::no_content(),
-        Ok(Ok(Released::Unknown)) if find_ue_by_context_id(ue_context_id).is_none() => {
+        Ok(Ok(ForArrival::Done)) => SbiResponse::no_content(),
+        Ok(Ok(ForArrival::Unknown)) if find_ue_by_context_id(ue_context_id).is_none() => {
             context_not_found(ue_context_id)
         }
         // TS 29.518 Table 6.1.3.2.4.2.2-2.
@@ -185,6 +202,54 @@ pub(crate) async fn release_ue_context(ue_context_id: &str, request: &SbiRequest
             None,
         ),
     }
+}
+
+/// N1N2MessageTransfer with the RAN status of a UE that is on its way here (TS 23.502
+/// §4.9.1.3.3 steps 2a to 2c). `None`: the message is another one.
+pub(crate) async fn ran_status_transfer(
+    ue_context_id: &str,
+    request: &SbiRequest,
+) -> Option<SbiResponse> {
+    let body = parse_json_body(request)?;
+    let info = &body["n2InfoContainer"];
+    let content = &info["ranInfo"]["n2InfoContent"];
+    if info["n2InformationClass"] != "RAN" || content["ngapIeType"] != "RAN_STATUS_TRANS_CONTAINER"
+    {
+        return None;
+    }
+    let operation = "Namf_Communication N1N2MessageTransfer (RAN status)";
+    let source_amf = match nextgcore_sbi::owner_binding::owner_for_new_resource(request, operation)
+    {
+        Ok(source_amf) => source_amf,
+        Err(refused) => return Some(*refused),
+    };
+    let container = content["ngapData"]["contentId"].as_str();
+    let container = container.and_then(|id| find_binary_part(request, id));
+    let Some(container) = container.filter(|c| !c.is_empty()) else {
+        let name = "n2InfoContainer.ranInfo.n2InfoContent.ngapData";
+        return Some(mandatory_ie_incorrect(name, "names no binary part"));
+    };
+    let (answer, answered) = oneshot::channel();
+    ask(Asked::RanStatus {
+        ue_context_id: ue_context_id.to_string(),
+        source_amf,
+        container,
+        answer,
+    });
+    Some(
+        match tokio::time::timeout(PREPARATION_WAIT, answered).await {
+            Ok(Ok(ForArrival::Done)) => SbiResponse::ok()
+                .with_json_body(&json!({ "cause": "N1_N2_TRANSFER_INITIATED" }))
+                .unwrap_or_else(|e| send_error(500, "Internal Server Error", &e.to_string(), None)),
+            Ok(Ok(ForArrival::NotTheirs)) => send_error(
+                403,
+                "Forbidden",
+                "Another AMF hands the UE over",
+                Some("UNSPECIFIED"),
+            ),
+            Ok(Ok(ForArrival::Unknown)) | Ok(Err(_)) | Err(_) => context_not_found(ue_context_id),
+        },
+    )
 }
 
 /// Why an [`Arrival`] cannot be read.
