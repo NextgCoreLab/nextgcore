@@ -5407,6 +5407,10 @@ fn build_smf_selection_data(
                             serde_json::Value::Bool(true),
                         );
                     }
+                    // Absent means not allowed.
+                    if sess.lbo_roaming_allowed {
+                        info.insert("lboRoamingAllowed".to_string(), true.into());
+                    }
                     serde_json::Value::Object(info)
                 })
             })
@@ -5451,6 +5455,25 @@ fn arp_json(arp: &nextgcore_dbi::types::NextgcoreArp) -> serde_json::Value {
     })
 }
 
+/// The framed routes of a session as TS 29.503 `FrameRouteInfo` (§6.1.6.2.54). A route that
+/// is no prefix of the wanted IP version is left out.
+fn frame_routes(member: &str, routes: &[String]) -> Vec<serde_json::Value> {
+    let ipv4 = member == "ipv4Mask";
+    let prefix = |route: &String| {
+        let (address, length) = route.trim().split_once('/')?;
+        let address: std::net::IpAddr = address.parse().ok()?;
+        let length: u8 = length.parse().ok()?;
+        let (fits, longest) = match address {
+            std::net::IpAddr::V4(_) => (ipv4, 32),
+            // `Ipv6Prefix` has no form with a dotted IPv4 part.
+            std::net::IpAddr::V6(a) => (!ipv4 && a.to_ipv4_mapped().is_none(), 128),
+        };
+        (fits && length <= longest)
+            .then(|| serde_json::json!({ member: format!("{address}/{length}") }))
+    };
+    routes.iter().filter_map(prefix).collect()
+}
+
 fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
     let mut sm_data_list = Vec::new();
     for slice in &data.slice {
@@ -5484,7 +5507,7 @@ fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
                 // SSC-mode field in the current DB schema.  The legacy
                 // nudr_handler.rs:627 emitted the full set {1,2,3} as the
                 // documented default, which is used here. (udrd-12)
-                dnn_configs.insert(dnn.clone(), serde_json::json!({
+                let mut config = serde_json::json!({
                     "pduSessionTypes": { "defaultSessionType": pdu_type, "allowedSessionTypes": [pdu_type] },
                     "sscModes": {
                         "defaultSscMode": "SSC_MODE_1",
@@ -5492,7 +5515,17 @@ fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
                     },
                     "5gQosProfile": { "5qi": sess.qos.index, "arp": arp_json(&sess.qos.arp) },
                     "sessionAmbr": { "uplink": format_ambr(sess.ambr.uplink), "downlink": format_ambr(sess.ambr.downlink) }
-                }));
+                });
+                for (list, member, routes) in [
+                    ("ipv4FrameRouteList", "ipv4Mask", &sess.ipv4_framed_routes),
+                    ("ipv6FrameRouteList", "ipv6Prefix", &sess.ipv6_framed_routes),
+                ] {
+                    let routes = frame_routes(member, routes);
+                    if !routes.is_empty() {
+                        config[list] = routes.into();
+                    }
+                }
+                dnn_configs.insert(dnn.clone(), config);
             }
         }
         if !dnn_configs.is_empty() {
@@ -12335,6 +12368,63 @@ udr:
                 dnn_info(&smf_sel, dnn).get("defaultDnnIndicator").is_none(),
                 "{dnn} must carry no indicator when the operator flagged none"
             );
+        }
+    }
+
+    /// #2974: local breakout is in the `DnnInfo` of the DNN that allows it only.
+    #[test]
+    fn a_dnn_that_allows_local_breakout_says_so_2974() {
+        let mut data = two_dnn_subscription(false);
+        let before = build_smf_selection_data(&data);
+        for dnn in ["internet", "ims"] {
+            assert_eq!(dnn_info(&before, dnn), json!({ "dnn": dnn }));
+        }
+        data.slice[0].session[1].lbo_roaming_allowed = true;
+        let after = build_smf_selection_data(&data);
+        let ims = json!({ "dnn": "ims", "lboRoamingAllowed": true });
+        assert_eq!(dnn_info(&after, "ims"), ims);
+        assert_eq!(dnn_info(&after, "internet"), json!({ "dnn": "internet" }));
+    }
+
+    /// #2974: the framed routes of a session are in its DNN configuration. What is no prefix
+    /// of the IP version of the list is left out, and a list of nothing else too.
+    #[test]
+    fn the_framed_routes_of_a_session_are_served_2974() {
+        let routes = |of: &[&str]| of.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let mut data = two_dnn_subscription(false);
+        let before = build_sm_data(&data);
+        let session = &mut data.slice[0].session[0];
+        session.ipv4_framed_routes = routes(&[
+            "192.0.2.0/24",
+            "198.51.100.7",
+            "198.51.100.0/33",
+            "300.0.0.0/8",
+            "2001:db8::/32",
+            "lan",
+            "203.0.113.4/32",
+        ]);
+        session.ipv6_framed_routes = routes(&[
+            "2001:DB8:0:1::/64",
+            "2001:db8::/129",
+            "192.0.2.0/24",
+            "::ffff:192.0.2.0/120",
+            "2001:db8::1/128",
+        ]);
+        let other = &mut data.slice[0].session[1];
+        other.ipv4_framed_routes = routes(&["lan"]);
+        other.ipv6_framed_routes = routes(&["lan"]);
+
+        let mut wanted = before.clone();
+        let internet = &mut wanted[0]["dnnConfigurations"]["internet"];
+        internet["ipv4FrameRouteList"] =
+            json!([{ "ipv4Mask": "192.0.2.0/24" }, { "ipv4Mask": "203.0.113.4/32" }]);
+        internet["ipv6FrameRouteList"] =
+            json!([{ "ipv6Prefix": "2001:db8:0:1::/64" }, { "ipv6Prefix": "2001:db8::1/128" }]);
+        assert_eq!(build_sm_data(&data), wanted);
+        let ims = &before[0]["dnnConfigurations"]["ims"];
+        assert!(ims.is_object());
+        for list in ["ipv4FrameRouteList", "ipv6FrameRouteList"] {
+            assert!(ims.get(list).is_none(), "{list}");
         }
     }
 
