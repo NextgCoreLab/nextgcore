@@ -213,6 +213,67 @@ pub fn bearer_requests(seen: &SeenRequests, method: &str, fragment: &str) -> usi
         .count()
 }
 
+/// The service scope that the server checks is the segment that the router `handler` of an NF
+/// reads: `path` (`/{apiName}/{apiVersion}/...`) is served to a token for its API, whose status
+/// is returned, and no way to write it is served to a token for the API `other`.
+///
+/// # Panics
+///
+/// If the server answers one of them otherwise.
+pub async fn assert_service_scope_follows_the_router<H: crate::server::SbiRequestHandler>(
+    audience: crate::types::NfType,
+    handler: H,
+    path: &str,
+    other: &str,
+) -> u16 {
+    use crate::server::{SbiServer, SbiServerConfig};
+    let sk = crate::oauth::generate_es256_key();
+    let (listener, addr) = super::bound_listener().into_parts();
+    let mut config = SbiServerConfig::new(addr).with_expected_audience_nf_type(audience);
+    config.require_oauth2 = true;
+    config.oauth2_jwks = Some(jwks_for(&sk, TEST_NRF_KID));
+    let server = SbiServer::on_listener(config, listener);
+    server.start(handler).await.expect("the server starts");
+    let client = crate::client::SbiClient::with_host_port("127.0.0.1", addr.port());
+    let get = |path: String, scope: &str| {
+        let token = es256_access_token(&sk, TEST_NRF_KID, audience.to_str(), scope);
+        let request = crate::message::SbiRequest::get(path)
+            .with_header("authorization", format!("Bearer {token}"));
+        let client = &client;
+        async move {
+            client
+                .send_request(request)
+                .await
+                .expect("an answer")
+                .status
+        }
+    };
+
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let mut parts = path.trim_start_matches('/').splitn(3, '/');
+    let mut part = || parts.next().expect("/{apiName}/{apiVersion}/...");
+    let (service, version, rest) = (part(), part(), part());
+    let served = get(format!("{path}?{query}"), service).await;
+    assert!(![401, 403].contains(&served), "{path}: {served}");
+    let encoded = service.replacen('-', "%2D", 1);
+    for spelling in [
+        path.to_string(),
+        format!("/{service}/x/{rest}/{other}/v1"),
+        format!("/{service}/x/{other}/v1/{rest}"),
+        format!("/{service}/{version}/{rest}/{other}/v1"),
+        format!("/{encoded}/{version}/{rest}"),
+        format!("/{encoded}/x/{rest}/{other}/v1"),
+        "/".to_string(),
+    ] {
+        let status = get(format!("{spelling}?{query}"), other).await;
+        assert_eq!(status, 403, "{spelling}");
+    }
+    let status = get(format!("/{encoded}/{version}/{rest}?{query}"), service).await;
+    assert_eq!(status, 403, "an encoded service name");
+    server.stop().await.expect("the server stops");
+    served
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,65 +365,4 @@ mod tests {
             1
         );
     }
-}
-
-/// The service scope that the server checks is the segment that the router `handler` of an NF
-/// reads: `path` (`/{apiName}/{apiVersion}/...`) is served to a token for its API, whose status
-/// is returned, and no way to write it is served to a token for the API `other`.
-///
-/// # Panics
-///
-/// If the server answers one of them otherwise.
-pub async fn assert_service_scope_follows_the_router<H: crate::server::SbiRequestHandler>(
-    audience: crate::types::NfType,
-    handler: H,
-    path: &str,
-    other: &str,
-) -> u16 {
-    use crate::server::{SbiServer, SbiServerConfig};
-    let sk = crate::oauth::generate_es256_key();
-    let (listener, addr) = super::bound_listener().into_parts();
-    let mut config = SbiServerConfig::new(addr).with_expected_audience_nf_type(audience);
-    config.require_oauth2 = true;
-    config.oauth2_jwks = Some(jwks_for(&sk, TEST_NRF_KID));
-    let server = SbiServer::on_listener(config, listener);
-    server.start(handler).await.expect("the server starts");
-    let client = crate::client::SbiClient::with_host_port("127.0.0.1", addr.port());
-    let get = |path: String, scope: &str| {
-        let token = es256_access_token(&sk, TEST_NRF_KID, audience.to_str(), scope);
-        let request = crate::message::SbiRequest::get(path)
-            .with_header("authorization", format!("Bearer {token}"));
-        let client = &client;
-        async move {
-            client
-                .send_request(request)
-                .await
-                .expect("an answer")
-                .status
-        }
-    };
-
-    let (path, query) = path.split_once('?').unwrap_or((path, ""));
-    let mut parts = path.trim_start_matches('/').splitn(3, '/');
-    let mut part = || parts.next().expect("/{apiName}/{apiVersion}/...");
-    let (service, version, rest) = (part(), part(), part());
-    let served = get(format!("{path}?{query}"), service).await;
-    assert!(![401, 403].contains(&served), "{path}: {served}");
-    let encoded = service.replacen('-', "%2D", 1);
-    for spelling in [
-        path.to_string(),
-        format!("/{service}/x/{rest}/{other}/v1"),
-        format!("/{service}/x/{other}/v1/{rest}"),
-        format!("/{service}/{version}/{rest}/{other}/v1"),
-        format!("/{encoded}/{version}/{rest}"),
-        format!("/{encoded}/x/{rest}/{other}/v1"),
-        "/".to_string(),
-    ] {
-        let status = get(format!("{spelling}?{query}"), other).await;
-        assert_eq!(status, 403, "{spelling}");
-    }
-    let status = get(format!("/{encoded}/{version}/{rest}?{query}"), service).await;
-    assert_eq!(status, 403, "an encoded service name");
-    server.stop().await.expect("the server stops");
-    served
 }
