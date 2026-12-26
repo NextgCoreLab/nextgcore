@@ -27,6 +27,13 @@ fn note_source_types<'a>(
 /// The compiled SDF filters of a PDR, as [`sdf_rules_of`] gives them.
 pub(crate) type CompiledSdfFilters = Option<Vec<nextgcore_ipfw::IpfwRule>>;
 
+/// The new filters of a PDR that a message does not carry.
+#[derive(Debug, Clone)]
+pub enum NewFilters {
+    Sdf(Option<Vec<nextgcore_ipfw::IpfwRule>>),
+    Ethernet(Option<Vec<crate::ethernet::EthernetFilter>>),
+}
+
 /// The bidirectional SDF filters of a PFCP session (TS 29.244 §5.2.1A.3), for
 /// the PFCP server's per-session state.
 ///
@@ -205,13 +212,21 @@ impl BidSdfFilters {
 pub(crate) fn sdf_rules_of(
     pdi: &crate::n4_build::ParsedPdi,
 ) -> Result<Option<Vec<nextgcore_ipfw::IpfwRule>>, String> {
-    use crate::n4_build::ParsedSdfFilter;
     if pdi.sdf_filters.is_empty() {
         return Ok(None);
     }
     let uplink = pdi.source_interface == data_plane::SRC_INTF_ACCESS;
-    let mut rules = Vec::with_capacity(pdi.sdf_filters.len());
-    for f in &pdi.sdf_filters {
+    compiled_sdf(&pdi.sdf_filters, uplink).map(Some)
+}
+
+/// The rules of `filters`, one each; swapped for an `uplink` PDR.
+pub(crate) fn compiled_sdf(
+    filters: &[crate::n4_build::ParsedSdfFilter],
+    uplink: bool,
+) -> Result<Vec<nextgcore_ipfw::IpfwRule>, String> {
+    use crate::n4_build::ParsedSdfFilter;
+    let mut rules = Vec::with_capacity(filters.len());
+    for f in filters {
         let unmatched = f.flags & ParsedSdfFilter::UNMATCHED_FIELDS;
         if unmatched != 0 {
             return Err(format!(
@@ -230,7 +245,7 @@ pub(crate) fn sdf_rules_of(
             .map_err(|e| format!("SDF filter '{desc}' does not compile: {e}"))?;
         rules.push(if uplink { rule.copy_and_swap() } else { rule });
     }
-    Ok(Some(rules))
+    Ok(rules)
 }
 
 /// Build a data-plane PDR from a wire-parsed Create/Update PDR.
@@ -247,6 +262,10 @@ fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plan
         log::error!("PDR {}: {e}; it matches no packet", p.pdr_id);
         Some(Vec::new())
     });
+    let ethernet_filters = crate::ethernet::filters_of(&p.pdi).unwrap_or_else(|e| {
+        log::error!("PDR {}: {e}; it matches no frame", p.pdr_id);
+        Some(Vec::new())
+    });
     data_plane::DataPlanePdr {
         pdr_id: p.pdr_id,
         precedence: p.precedence,
@@ -256,6 +275,7 @@ fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plan
         urr_ids: p.urr_ids.clone(),
         outer_header_removal: p.outer_header_removal,
         sdf_rules,
+        ethernet_filters,
         qfis: p.pdi.qfis.clone(),
     }
 }
@@ -291,6 +311,7 @@ fn apply_update_pdr(pdr: &mut data_plane::DataPlanePdr, u: &crate::n4_build::Par
         let fresh = data_plane_pdr_from_parsed(&parsed);
         pdr.source_interface = fresh.source_interface;
         pdr.sdf_rules = fresh.sdf_rules;
+        pdr.ethernet_filters = fresh.ethernet_filters;
         pdr.qfis = fresh.qfis;
     }
     if let Some(ohr) = u.outer_header_removal {
@@ -534,6 +555,9 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     qers: dp_qers,
                     urrs: dp_urrs,
                     bars: dp_bars,
+                    // The PFCP server refused a session for a network instance without one.
+                    ethernet: crate::ethernet::network_of(&pdrs, &fars)
+                        .and_then(|network| data_plane.switch(&network)),
                 },
             );
             // #2208: each PDR's Source Interface Type (IE 160), when its PDI has one.
@@ -906,12 +930,16 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 // redefined, in each other PDR of the session that names it.
                 if !refiltered_pdrs.is_empty() {
                     let mut dp_pdrs = session.pdrs.write().unwrap();
-                    for (pdr_id, rules) in refiltered_pdrs {
+                    for (pdr_id, filters) in refiltered_pdrs {
                         if let Some(stored) = dp_pdrs.iter_mut().find(|e| e.pdr_id == pdr_id) {
-                            stored.sdf_rules = rules;
+                            match filters {
+                                NewFilters::Sdf(rules) => stored.sdf_rules = rules,
+                                NewFilters::Ethernet(f) => stored.ethernet_filters = f,
+                            }
                         }
                     }
                 }
+                session.allow_sources();
 
                 if !created_fars.is_empty() || !updated_fars.is_empty() {
                     let mut dp_fars = session.fars.write().unwrap();
@@ -1148,6 +1176,7 @@ mod tests {
             far_id: f.far_id,
             apply_action: Some(f.apply_action),
             destination_interface: fp.as_ref().map(|fp| fp.destination_interface),
+            network_instance: None,
             outer_header_creation: fp.and_then(|fp| fp.outer_header_creation).map(Some),
             bar_id: f.bar_id.map(Some),
             send_end_marker: false,

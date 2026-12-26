@@ -18,7 +18,8 @@
 //! 3. the session indexes, those by TEID before those by UE address;
 //! 4. the session's other rules and addresses: FARs before its downlink tunnel, QERs, URRs;
 //! 5. in a QER the buckets, by QER ID and the GBR's before the MBR's; in a URR its meter;
-//! 6. the downlink buffer, the monitors, the owed reports before the path table.
+//! 6. the downlink buffer, the monitors, the owed reports before the path table; the table of
+//!    an Ethernet switch, which is held for one lookup.
 //!
 //! The PFCP side takes the busy locks one after the other (`DataPlane::settled`) and
 //! holds none of the others then. The sessions and associations of the PFCP server come
@@ -42,6 +43,7 @@ use crate::data_plane::{
     DataPlane, DropReason, IP_VERSION_4, IP_VERSION_6, MAX_PACKET_SIZE, STATS_LOG_INTERVAL,
 };
 use crate::dl_buffer::PACKET_OVERHEAD;
+use crate::ethernet::Switch;
 use crate::gtp_path::gtpu_msg_type;
 
 /// The most bytes that wait for one worker in one direction, with [`PACKET_OVERHEAD`] for
@@ -91,7 +93,13 @@ fn taken(bytes: &AtomicUsize, len: usize) {
 /// The queues of one worker.
 struct Queues {
     uplink: Queue<(Vec<u8>, SocketAddr)>,
-    downlink: Queue<Vec<u8>>,
+    downlink: Queue<FromN6>,
+}
+
+/// What came from N6: an IP packet, or a frame for a network instance with Ethernet (#3509).
+struct FromN6 {
+    bytes: Vec<u8>,
+    network: Option<Arc<Switch>>,
 }
 
 /// What the other tasks see of a running worker.
@@ -193,7 +201,15 @@ impl DataPlane {
                 names.insert(tasks.spawn(read).id(), name);
             }
         }
-        let read = self.clone().read_tun(tun, queues);
+        // #3509: and so does the TAP device of each network instance with Ethernet.
+        for switch in self.switches() {
+            let tap = AsyncFd::with_interest(switch.fd(), Interest::READABLE)?;
+            let read = self
+                .clone()
+                .read_n6(tap, queues.clone(), Some(switch.clone()));
+            names.insert(tasks.spawn(read).id(), "TAP read");
+        }
+        let read = self.clone().read_n6(tun, queues, None);
         names.insert(tasks.spawn(read).id(), "TUN read");
 
         // #581: ONE interval, created outside the loop: one armed anew on every pass is
@@ -267,7 +283,7 @@ impl DataPlane {
         self: Arc<Self>,
         worker: Worker,
         mut uplink: mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>,
-        mut downlink: mpsc::UnboundedReceiver<Vec<u8>>,
+        mut downlink: mpsc::UnboundedReceiver<FromN6>,
         tun_fd: RawFd,
         gtpu: Arc<UdpSocket>,
     ) {
@@ -278,10 +294,13 @@ impl DataPlane {
                     let _busy = worker.busy.lock().await;
                     self.handle_uplink_packet(&pkt, from, tun_fd).await;
                 }
-                Some(pkt) = downlink.recv() => {
-                    taken(&worker.downlink_bytes, pkt.len());
+                Some(FromN6 { bytes, network }) = downlink.recv() => {
+                    taken(&worker.downlink_bytes, bytes.len());
                     let _busy = worker.busy.lock().await;
-                    self.handle_downlink_packet(&pkt, &gtpu).await;
+                    match network {
+                        None => self.handle_downlink_packet(&bytes, &gtpu).await,
+                        Some(switch) => self.handle_downlink_frame(&switch, &bytes, &gtpu).await,
+                    }
                 }
                 // The readers are gone.
                 else => break,
@@ -326,10 +345,15 @@ impl DataPlane {
         }
     }
 
-    /// Read the TUN: each packet goes to the worker of its session. It waits until the TUN has
-    /// a packet: a sleep between two polls added about 1 ms to a downlink packet and woke
-    /// an idle UPF all the time.
-    async fn read_tun(self: Arc<Self>, tun: AsyncFd<RawFd>, workers: Arc<[Queues]>) {
+    /// Read the TUN, or the TAP device of `network`: each packet goes to the worker of its
+    /// session. It waits until the device has a packet: a sleep between two polls added about
+    /// 1 ms to a downlink packet and woke an idle UPF all the time.
+    async fn read_n6(
+        self: Arc<Self>,
+        tun: AsyncFd<RawFd>,
+        workers: Arc<[Queues]>,
+        network: Option<Arc<Switch>>,
+    ) {
         let mut buf = vec![0u8; MAX_PACKET_SIZE];
         while !self.shutdown.load(Ordering::Relaxed) {
             // A socket's `recv_from` lets other tasks run after some packets; `readable`
@@ -340,7 +364,7 @@ impl DataPlane {
                 Ok(ready) => ready,
                 // The runtime is shutting down.
                 Err(e) => {
-                    log::error!("TUN wait error: {e}");
+                    log::error!("N6 wait error: {e}");
                     break;
                 }
             };
@@ -355,15 +379,23 @@ impl DataPlane {
                 Ok(Ok(0)) => ready.clear_ready(),
                 Ok(Ok(n)) => {
                     let pkt = &buf[..n];
-                    let queue = &workers[worker_of(self.downlink_key(pkt), workers.len())].downlink;
-                    if !queue.push(pkt.to_vec(), n, QUEUE_BYTES) {
+                    let key = match &network {
+                        None => self.downlink_key(pkt),
+                        Some(switch) => switch.worker_key(pkt),
+                    };
+                    let queue = &workers[worker_of(key, workers.len())].downlink;
+                    let packet = FromN6 {
+                        bytes: pkt.to_vec(),
+                        network: network.clone(),
+                    };
+                    if !queue.push(packet, n, QUEUE_BYTES) {
                         self.stats.record_drop(DropReason::QueueFull, || {
-                            format!("DL {n}B from the TUN: its worker is behind")
+                            format!("DL {n}B from N6: its worker is behind")
                         });
                     }
                 }
                 Ok(Err(e)) => {
-                    log::error!("TUN read error: {e}");
+                    log::error!("N6 read error: {e}");
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }

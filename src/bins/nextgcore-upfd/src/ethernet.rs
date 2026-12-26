@@ -1,0 +1,1660 @@
+//! Ethernet PDU sessions (#3509, TS 23.501 §5.6.10.2 and §5.8.2.5.3, TS 29.244 §5.13).
+//!
+//! A network instance with Ethernet has one N6 interface, a TAP device, and any number of PDU
+//! sessions. A [`Switch`] learns which MAC address is behind which of them, for each VLAN on its
+//! own (IVL, IEEE 802.1Q), and says where a frame goes. Frames with a broadcast, multicast or
+//! unknown destination go to all interfaces of the VLAN but the one they came from.
+//!
+//! The MAC addresses are data of the subscriber: they are in no log line and in no metric.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use crate::cp_tunnel::N6_LAN;
+use crate::data_plane::{DropReason, PacketTuple, SRC_INTF_ACCESS, SRC_INTF_CORE};
+use crate::n4_build::{
+    pfcp_ie, FailedRule, ParsedCreateFar, ParsedCreatePdr, ParsedIe, ParsedOuterHeaderCreation,
+    ParsedPdi, ParsedSdfFilter, ParsedUpdateFar,
+};
+
+/// A MAC address.
+pub type Mac = [u8; 6];
+
+const BROADCAST: Mac = [0xff; 6];
+/// The Tag Protocol Identifiers of a Customer and a Service VLAN tag (IEEE 802.1Q).
+const C_TAG_TYPE: u16 = 0x8100;
+const S_TAG_TYPE: u16 = 0x88a8;
+/// From here on the field is an Ethertype, below it is a length (IEEE 802.3).
+const FIRST_ETHERTYPE: u16 = 0x0600;
+
+/// A VLAN tag of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tag {
+    pub pcp: u8,
+    pub dei: bool,
+    pub vid: u16,
+}
+
+/// The VLAN of a frame: its S-VID and C-VID, 0 without the tag. A tag with VID 0 only carries a
+/// priority.
+pub type Vlan = (u16, u16);
+
+/// An Ethernet frame, without preamble and frame check sequence (TS 23.501 §5.6.10.2).
+#[derive(Debug, Clone, Copy)]
+pub struct Frame<'a> {
+    pub destination: Mac,
+    pub source: Mac,
+    pub s_tag: Option<Tag>,
+    pub c_tag: Option<Tag>,
+    /// Its Ethertype, or its length for a frame without one.
+    pub kind: u16,
+    pub payload: &'a [u8],
+}
+
+impl<'a> Frame<'a> {
+    /// `None` when the header is not complete.
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let destination = bytes.get(..6)?.try_into().ok()?;
+        let source = bytes.get(6..12)?.try_into().ok()?;
+        let mut rest = bytes.get(12..)?;
+        let mut kind = next_u16(&mut rest)?;
+        let mut tag = |of: u16| -> Option<Option<Tag>> {
+            if kind != of {
+                return Some(None);
+            }
+            let tci = next_u16(&mut rest)?;
+            kind = next_u16(&mut rest)?;
+            Some(Some(Tag {
+                pcp: (tci >> 13) as u8,
+                dei: tci & 0x1000 != 0,
+                vid: tci & 0x0fff,
+            }))
+        };
+        let s_tag = tag(S_TAG_TYPE)?;
+        let c_tag = tag(C_TAG_TYPE)?;
+        Some(Self {
+            destination,
+            source,
+            s_tag,
+            c_tag,
+            kind,
+            payload: rest,
+        })
+    }
+
+    pub fn vlan(&self) -> Vlan {
+        let vid = |tag: Option<Tag>| tag.map_or(0, |t| t.vid);
+        (vid(self.s_tag), vid(self.c_tag))
+    }
+
+    /// Whether the destination is a broadcast or multicast address.
+    fn is_to_group(&self) -> bool {
+        self.destination[0] & 1 != 0
+    }
+
+    /// Whether a bridge forwards the frame. One address sends it, and it does not go to a
+    /// reserved address, which no bridge forwards (IEEE 802.1Q §8.6.3): with a spanning tree
+    /// message a device could else change the topology of the data network.
+    fn is_forwarded(&self) -> bool {
+        let reserved = self.destination[..5] == [0x01, 0x80, 0xc2, 0, 0];
+        self.source[0] & 1 == 0
+            && self.source != [0; 6]
+            && !(reserved && self.destination[5] & 0xf0 == 0)
+    }
+
+    /// The 5-tuple of the IP packet in the frame.
+    pub fn ip(&self) -> Option<PacketTuple> {
+        matches!(self.kind, 0x0800 | 0x86dd)
+            .then(|| PacketTuple::from_ip_packet(self.payload))
+            .flatten()
+    }
+}
+
+fn next_u16(bytes: &mut &[u8]) -> Option<u16> {
+    let (value, rest) = bytes.split_first_chunk()?;
+    *bytes = rest;
+    Some(u16::from_be_bytes(*value))
+}
+
+/// MAC addresses from the first to the last.
+type Range = (Mac, Mac);
+
+fn is_in(mac: &Mac, range: &Range) -> bool {
+    (range.0..=range.1).contains(mac)
+}
+
+/// A MAC address IE (TS 29.244 §8.2.93), as for a downlink frame (§5.13.3A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Addresses {
+    source: Option<Range>,
+    destination: Option<Range>,
+}
+
+impl Addresses {
+    fn parse(value: &[u8]) -> Option<Self> {
+        let (flags, mut rest) = value.split_first()?;
+        let mut address = |bit: u8| -> Option<Option<Mac>> {
+            if flags & bit == 0 {
+                return Some(None);
+            }
+            let (mac, more) = rest.split_first_chunk()?;
+            rest = more;
+            Some(Some(*mac))
+        };
+        let [source, destination] = [address(1)?, address(2)?];
+        let [upper_source, upper_destination] = [address(4)?, address(8)?];
+        let range = |low: Option<Mac>, high: Option<Mac>| match (low, high) {
+            (None, Some(_)) => None,
+            (Some(low), Some(high)) if low > high => None,
+            (low, high) => Some(low.map(|low| (low, high.unwrap_or(low)))),
+        };
+        let parsed = Self {
+            source: range(source, upper_source)?,
+            destination: range(destination, upper_destination)?,
+        };
+        (parsed.source.is_some() || parsed.destination.is_some()).then_some(parsed)
+    }
+
+    fn swapped(self) -> Self {
+        Self {
+            source: self.destination,
+            destination: self.source,
+        }
+    }
+
+    /// A downlink broadcast has the destination of every session (§5.13.8 NOTE 2).
+    fn matches(&self, frame: &Frame, downlink: bool) -> bool {
+        let to_all = downlink && frame.destination == BROADCAST;
+        self.source.is_none_or(|r| is_in(&frame.source, &r))
+            && (to_all
+                || self
+                    .destination
+                    .is_none_or(|r| is_in(&frame.destination, &r)))
+    }
+}
+
+/// A C-TAG or S-TAG IE (TS 29.244 §8.2.94, §8.2.95): what is `None` can have any value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagFilter {
+    pcp: Option<u8>,
+    dei: Option<bool>,
+    vid: Option<u16>,
+}
+
+impl TagFilter {
+    fn parse(value: &[u8]) -> Option<Self> {
+        let [flags, high, low] = *value.first_chunk()?;
+        let vid = u16::from(high & 0xf0) << 4 | u16::from(low);
+        // At least one of them "shall be set to 1".
+        (flags & 7 != 0).then_some(Self {
+            pcp: (flags & 1 != 0).then_some(high & 7),
+            dei: (flags & 2 != 0).then_some(high & 8 != 0),
+            vid: (flags & 4 != 0).then_some(vid),
+        })
+    }
+
+    fn matches(&self, tag: Option<Tag>) -> bool {
+        tag.is_some_and(|t| {
+            self.pcp.is_none_or(|pcp| pcp == t.pcp)
+                && self.dei.is_none_or(|dei| dei == t.dei)
+                && self.vid.is_none_or(|vid| vid == t.vid)
+        })
+    }
+}
+
+/// An Ethernet Packet Filter IE (TS 29.244 Table 7.5.2.2-3), as received.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedEthernetFilter {
+    id: Option<u32>,
+    bidirectional: bool,
+    addresses: Vec<Addresses>,
+    ethertype: Option<u16>,
+    c_tag: Option<TagFilter>,
+    s_tag: Option<TagFilter>,
+    sdf_filters: Vec<ParsedSdfFilter>,
+}
+
+/// The most MAC address IEs in a filter (Table 7.5.2.2-3).
+const MAX_ADDRESSES: usize = 16;
+
+impl ParsedEthernetFilter {
+    pub fn parse(value: &[u8]) -> Result<Self, &'static str> {
+        let ies = ParsedIe::parse_all(value);
+        let one = |of: u16| ParsedIe::find_ie(&ies, of).map(|ie| ie.value.as_slice());
+        let tag = |of: u16| match one(of) {
+            Some(v) => TagFilter::parse(v).map(Some).ok_or("a malformed VLAN tag"),
+            None => Ok(None),
+        };
+        let addresses = ParsedIe::find_all_ies(&ies, pfcp_ie::MAC_ADDRESS);
+        let addresses: Option<Vec<_>> = addresses
+            .iter()
+            .map(|ie| Addresses::parse(&ie.value))
+            .collect();
+        let addresses = addresses.ok_or("a malformed MAC address")?;
+        if addresses.len() > MAX_ADDRESSES {
+            return Err("more than 16 MAC addresses in an Ethernet Packet Filter");
+        }
+        let id = one(pfcp_ie::ETHERNET_FILTER_ID)
+            .map(|v| v.first_chunk().copied().map(u32::from_be_bytes))
+            .map(|id| id.ok_or("an Ethernet Filter ID shorter than 4 octets"));
+        let ethertype = one(pfcp_ie::ETHERTYPE)
+            .map(|v| v.first_chunk().copied().map(u16::from_be_bytes))
+            .map(|t| t.ok_or("an Ethertype shorter than 2 octets"));
+        let properties = one(pfcp_ie::ETHERNET_FILTER_PROPERTIES);
+        Ok(Self {
+            id: id.transpose()?,
+            // BIDE (§8.2.101).
+            bidirectional: properties.is_some_and(|v| v.first().is_some_and(|v| v & 1 != 0)),
+            addresses,
+            ethertype: ethertype.transpose()?,
+            c_tag: tag(pfcp_ie::C_TAG)?,
+            s_tag: tag(pfcp_ie::S_TAG)?,
+            sdf_filters: ParsedIe::find_all_ies(&ies, pfcp_ie::SDF_FILTER)
+                .iter()
+                .map(|ie| ParsedSdfFilter::parse(&ie.value))
+                .collect(),
+        })
+    }
+
+    /// Whether it has only the ID of a filter that another PDR defines (§5.13.4).
+    fn is_reference(&self) -> bool {
+        let named = Self {
+            id: self.id,
+            bidirectional: self.bidirectional,
+            ..Self::default()
+        };
+        self.id.is_some() && *self == named
+    }
+}
+
+/// An Ethernet Packet Filter for the frames of a PDR. A frame matches when it matches all of
+/// what is there: any of the MAC addresses, any of the SDF filters.
+#[derive(Debug, Clone)]
+pub struct EthernetFilter {
+    addresses: Vec<Addresses>,
+    ethertype: Option<u16>,
+    c_tag: Option<TagFilter>,
+    s_tag: Option<TagFilter>,
+    sdf_rules: Vec<nextgcore_ipfw::IpfwRule>,
+}
+
+impl EthernetFilter {
+    /// The MAC addresses and the SDF filters are written for the downlink and swapped for an
+    /// uplink PDR (TS 29.244 §5.13.3A).
+    fn new(parsed: &ParsedEthernetFilter, uplink: bool) -> Result<Self, String> {
+        let addresses = parsed.addresses.iter();
+        let addresses = addresses.map(|a| if uplink { a.swapped() } else { *a });
+        Ok(Self {
+            addresses: addresses.collect(),
+            ethertype: parsed.ethertype,
+            c_tag: parsed.c_tag,
+            s_tag: parsed.s_tag,
+            sdf_rules: crate::session_apply::compiled_sdf(&parsed.sdf_filters, uplink)?,
+        })
+    }
+
+    fn matches(&self, frame: &Frame, ip: Option<&PacketTuple>, downlink: bool) -> bool {
+        let tag = |filter: Option<TagFilter>, tag| filter.is_none_or(|f| f.matches(tag));
+        let address = |a: &Addresses| a.matches(frame, downlink);
+        // Below the first Ethertype the field is a length.
+        let kind = |t| t == frame.kind && t >= FIRST_ETHERTYPE;
+        self.ethertype.is_none_or(kind)
+            && tag(self.c_tag, frame.c_tag)
+            && tag(self.s_tag, frame.s_tag)
+            && (self.addresses.is_empty() || self.addresses.iter().any(address))
+            && (self.sdf_rules.is_empty()
+                || ip.is_some_and(|ip| self.sdf_rules.iter().any(|r| ip.matches_rule(r))))
+    }
+
+    fn names_vlan(&self) -> bool {
+        [self.c_tag, self.s_tag]
+            .iter()
+            .flatten()
+            .any(|tag| tag.vid.is_some())
+    }
+}
+
+/// Whether `frame` matches one of the filters of a PDR, or it has none; and then whether that
+/// filter names a VLAN.
+pub(crate) fn matching(
+    filters: Option<&[EthernetFilter]>,
+    frame: &Frame,
+    ip: Option<&PacketTuple>,
+    downlink: bool,
+) -> Option<bool> {
+    let Some(filters) = filters else {
+        return Some(false);
+    };
+    let filter = filters.iter().find(|f| f.matches(frame, ip, downlink))?;
+    Some(filter.names_vlan())
+}
+
+/// The filters of a PDI, or why this UP function cannot apply one. `None`: it has none.
+pub(crate) fn filters_of(pdi: &ParsedPdi) -> Result<Option<Vec<EthernetFilter>>, String> {
+    let uplink = pdi.source_interface == SRC_INTF_ACCESS;
+    let filters = pdi.ethernet_filters.iter();
+    let filters: Vec<_> = filters
+        .map(|f| EthernetFilter::new(f, uplink))
+        .collect::<Result<_, _>>()?;
+    Ok((!filters.is_empty()).then_some(filters))
+}
+
+/// The source addresses that a session may use, if all its uplink PDRs have some: the "allowed
+/// MAC addresses" of TS 29.244 §5.13.8. Empty when it may use any.
+pub(crate) fn allowed_sources<'a>(
+    uplink: impl IntoIterator<Item = Option<&'a [EthernetFilter]>>,
+) -> Vec<Range> {
+    let mut allowed = Vec::new();
+    for filters in uplink {
+        for filter in filters.unwrap_or_default() {
+            let sources: Option<Vec<Range>> = filter.addresses.iter().map(|a| a.source).collect();
+            match sources {
+                Some(sources) if !sources.is_empty() => allowed.extend(sources),
+                _ => return Vec::new(),
+            }
+        }
+        if filters.is_none() {
+            return Vec::new();
+        }
+    }
+    allowed
+}
+
+/// The Ethernet filters of a session that have an ID (TS 29.244 §5.13.4). One is defined once,
+/// and other PDRs then name it; a new definition is for all of them. It is kept while a PDR
+/// names it.
+#[derive(Debug, Clone, Default)]
+pub struct NamedFilters {
+    defined: HashMap<u32, ParsedEthernetFilter>,
+    /// The PDRs with such a filter: their Source Interface and filters as received.
+    users: HashMap<u16, (u8, Vec<ParsedEthernetFilter>)>,
+}
+
+/// The new filters of PDRs that a message does not carry.
+pub type Refiltered = Vec<(u16, Option<Vec<EthernetFilter>>)>;
+
+impl NamedFilters {
+    /// Apply a message: the PDRs it removes, and the PDIs it brings, in which each filter gets
+    /// its definition. Gives the PDRs that the message does not carry and whose filters it
+    /// changes; or the PDR that it is refused for, and why.
+    pub(crate) fn apply<'a>(
+        &mut self,
+        removed: &[u16],
+        pdis: impl IntoIterator<Item = (u16, &'a mut ParsedPdi)>,
+    ) -> Result<Refiltered, (u16, &'static str)> {
+        let mut pdis: Vec<_> = pdis.into_iter().collect();
+        for id in removed {
+            self.users.remove(id);
+        }
+        let mut here: HashMap<u32, ParsedEthernetFilter> = HashMap::new();
+        for (pdr, pdi) in &pdis {
+            for f in pdi.ethernet_filters.iter().filter(|f| !f.is_reference()) {
+                let Some(id) = f.id else { continue };
+                if here.insert(id, f.clone()).is_some_and(|other| other != *f) {
+                    return Err((*pdr, "defines an Ethernet filter that another PDR defines"));
+                }
+            }
+        }
+        let changed = |f: &ParsedEthernetFilter| f.id.is_some_and(|id| here.contains_key(&id));
+        self.defined.extend(here.clone());
+        for (pdr, pdi) in &mut pdis {
+            let filters = pdi.ethernet_filters.clone();
+            pdi.ethernet_filters = self.resolved(&filters).ok_or((
+                *pdr,
+                "names an Ethernet filter that the session does not define",
+            ))?;
+            self.users.remove(pdr);
+            if filters.iter().any(|f| f.id.is_some()) {
+                self.users.insert(*pdr, (pdi.source_interface, filters));
+            }
+        }
+        let mut refiltered = Vec::new();
+        for (pdr, (source_interface, filters)) in &self.users {
+            if pdis.iter().any(|(id, _)| id == pdr) || !filters.iter().any(changed) {
+                continue;
+            }
+            let pdi = ParsedPdi {
+                source_interface: *source_interface,
+                ethernet_filters: self.resolved(filters).unwrap_or_default(),
+                ..Default::default()
+            };
+            // Refused with the PDR that brought it, if it cannot be applied.
+            refiltered.push((*pdr, filters_of(&pdi).unwrap_or_else(|_| Some(Vec::new()))));
+        }
+        let users = self.users.values().flat_map(|(_, filters)| filters);
+        let named: HashSet<u32> = users.filter_map(|f| f.id).collect();
+        self.defined.retain(|id, _| named.contains(id));
+        Ok(refiltered)
+    }
+
+    fn resolved(&self, filters: &[ParsedEthernetFilter]) -> Option<Vec<ParsedEthernetFilter>> {
+        let resolved = filters.iter().map(|f| match f.id {
+            Some(id) => self.defined.get(&id).cloned(),
+            None => Some(f.clone()),
+        });
+        resolved.collect()
+    }
+}
+
+/// The name in a Network Instance (TS 29.244 §8.2.4), which may be encoded as a domain name.
+fn network_name(instance: &str) -> String {
+    let mut rest = instance.as_bytes();
+    let mut labels = Vec::new();
+    while let Some((len, more)) = rest.split_first() {
+        let Some((label, after)) = more.split_at_checked(usize::from(*len)) else {
+            return instance.to_ascii_lowercase();
+        };
+        labels.push(String::from_utf8_lossy(label).into_owned());
+        rest = after;
+    }
+    labels.join(".").to_ascii_lowercase()
+}
+
+/// Whether a PDI is one of an Ethernet PDU session.
+fn is_ethernet(pdi: &ParsedPdi) -> bool {
+    pdi.ethernet_session || !pdi.ethernet_filters.is_empty()
+}
+
+/// Whether the rules are those of an Ethernet PDU session, and then its network instance, empty
+/// if they name none. It is that of the PDRs for frames from N6, or else of the FARs to N6.
+pub(crate) fn network_of(pdrs: &[ParsedCreatePdr], fars: &[ParsedCreateFar]) -> Option<String> {
+    if !pdrs.iter().any(|p| is_ethernet(&p.pdi)) {
+        return None;
+    }
+    let from_n6 = pdrs.iter().map(|p| &p.pdi);
+    let from_n6 = from_n6.filter(|pdi| pdi.source_interface == SRC_INTF_CORE);
+    let to_n6 = fars.iter().filter_map(|f| f.forwarding_parameters.as_ref());
+    let to_n6 = to_n6.filter(|to| to.destination_interface != SRC_INTF_ACCESS);
+    let name = from_n6
+        .filter_map(|pdi| pdi.network_instance.as_deref())
+        .chain(to_n6.filter_map(|to| to.network_instance.as_deref()))
+        .next();
+    Some(name.map(network_name).unwrap_or_default())
+}
+
+/// The first PDR, given with its PDI and Outer Header Removal if the message has them, that this
+/// UP function cannot apply in a session, and why. `network` is the network instance of an
+/// Ethernet PDU session.
+pub(crate) fn refused_pdr<'a>(
+    network: Option<&str>,
+    pdrs: impl IntoIterator<Item = (u16, Option<&'a ParsedPdi>, Option<u8>)>,
+) -> Option<(FailedRule, String)> {
+    pdrs.into_iter().find_map(|(id, pdi, removal)| {
+        // VLAN TAG POP and VLAN TAGs POP-POP (TS 29.244 §8.2.64).
+        if network.is_some() && matches!(removal, Some(7 | 8)) {
+            return Some((FailedRule::Pdr(id), "a VLAN tag to remove".into()));
+        }
+        let pdi = pdi?;
+        let why = match network {
+            None if is_ethernet(pdi) => "an Ethernet filter in a session of another type".into(),
+            None => return None,
+            Some(_) if pdi.ue_ip_address.is_some() => {
+                "a UE IP address in an Ethernet PDU session".into()
+            }
+            Some(_) if !pdi.sdf_filters.is_empty() => {
+                "an SDF filter outside of an Ethernet Packet Filter".into()
+            }
+            Some(network)
+                if pdi.source_interface == SRC_INTF_CORE
+                    && pdi.local_f_teid.is_none()
+                    && (pdi.network_instance.as_deref())
+                        .is_some_and(|n| network_name(n) != network) =>
+            {
+                "another network instance than the session".into()
+            }
+            Some(_) => filters_of(pdi).err()?,
+        };
+        Some((FailedRule::Pdr(id), why))
+    })
+}
+
+/// Where a FAR sends its frames, as far as a message has it.
+pub(crate) struct Forwarding<'a> {
+    far_id: u32,
+    interface: Option<u8>,
+    network: Option<&'a str>,
+    header: Option<&'a ParsedOuterHeaderCreation>,
+}
+
+impl<'a> From<&'a ParsedCreateFar> for Forwarding<'a> {
+    fn from(far: &'a ParsedCreateFar) -> Self {
+        let to = far.forwarding_parameters.as_ref();
+        Self {
+            far_id: far.far_id,
+            interface: to.map(|to| to.destination_interface),
+            network: to.and_then(|to| to.network_instance.as_deref()),
+            header: to.and_then(|to| to.outer_header_creation.as_ref()),
+        }
+    }
+}
+
+impl<'a> From<&'a ParsedUpdateFar> for Forwarding<'a> {
+    fn from(far: &'a ParsedUpdateFar) -> Self {
+        let header = far.outer_header_creation.as_ref();
+        Self {
+            far_id: far.far_id,
+            interface: far.destination_interface,
+            network: far.network_instance.as_deref(),
+            header: header.and_then(|h| h.as_ref()),
+        }
+    }
+}
+
+/// The first FAR of an Ethernet PDU session that this UP function cannot apply, and why: it puts
+/// VLAN tags on (TS 29.244 §8.2.56: C-TAG and S-TAG), or its frames go to another data network.
+pub(crate) fn refused_far<'a>(
+    network: Option<&str>,
+    fars: impl IntoIterator<Item = Forwarding<'a>>,
+) -> Option<(FailedRule, String)> {
+    let network = network?;
+    fars.into_iter().find_map(|far| {
+        let why = if far.header.is_some_and(|h| h.description & 0xc000 != 0) {
+            "a VLAN tag to add"
+        } else if matches!(far.interface, Some(SRC_INTF_CORE | N6_LAN))
+            && far.header.is_none()
+            && far.network.is_some_and(|n| network_name(n) != network)
+        {
+            "another network instance than the session"
+        } else {
+            return None;
+        };
+        Some((FailedRule::Far(far.far_id), why.into()))
+    })
+}
+
+/// How the switches work.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    /// Whether frames go from one PDU session to another. Without it none does, flooded ones
+    /// included.
+    pub ue_to_ue: bool,
+    /// Whether a learned address stays where it is until it has not been used for `ageing`.
+    /// Without it, it moves to where it is used (TS 23.501 §5.8.2.5.3).
+    pub pin: bool,
+    /// The most addresses that are learned behind one session.
+    pub max_addresses: usize,
+    /// How many addresses may move to one session in a minute.
+    pub max_moves: u32,
+    /// How many flooded frames one session may send in a second. From N6 come
+    /// [`N6_FLOOD`] times as many.
+    pub max_floods: u32,
+    /// How long an address is known without use.
+    pub ageing: Duration,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            ue_to_ue: true,
+            pin: false,
+            max_addresses: 64,
+            max_moves: 10,
+            max_floods: 200,
+            // The value that IEEE 802.1Q recommends.
+            ageing: Duration::from_secs(300),
+        }
+    }
+}
+
+/// How many flooded frames come from N6 for one that a session may send.
+pub const N6_FLOOD: u32 = 10;
+/// The most addresses that are learned behind N6. Frames to others are flooded.
+const MAX_N6_ADDRESSES: usize = 16_384;
+
+/// An interface of a switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Port {
+    N6,
+    /// A PDU session, by the SEID of this UPF.
+    Session(u64),
+}
+
+/// Where a frame goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    To(Port),
+    Flood {
+        n6: bool,
+        /// The sessions, and whether each is in the VLAN of the frame without a filter that
+        /// names it.
+        sessions: Vec<(u64, bool)>,
+    },
+}
+
+/// So many events in a period, and as many at once.
+#[derive(Debug, Default)]
+struct Bucket(Option<(f64, Instant)>);
+
+impl Bucket {
+    fn takes(&mut self, now: Instant, most: u32, period: Duration) -> bool {
+        let most = f64::from(most);
+        let (left, at) = self.0.unwrap_or((most, now));
+        let passed = now.saturating_duration_since(at).as_secs_f64();
+        let left = (left + passed * most / period.as_secs_f64()).min(most);
+        let takes = left >= 1.0;
+        self.0 = Some((if takes { left - 1.0 } else { left }, now.max(at)));
+        takes
+    }
+}
+
+type Key = (Vlan, Mac);
+
+#[derive(Debug, Default)]
+struct Interface {
+    /// See [`allowed_sources`].
+    allowed: Vec<Range>,
+    addresses: HashSet<Key>,
+    /// How many of the addresses are in each VLAN.
+    vlans: HashMap<Vlan, usize>,
+    moves: Bucket,
+    floods: Bucket,
+}
+
+impl Interface {
+    fn forget(&mut self, key: &Key) {
+        if self.addresses.remove(key) {
+            if let Some(n) = self.vlans.get_mut(&key.0) {
+                *n -= 1;
+            }
+            self.vlans.retain(|_, n| *n > 0);
+        }
+    }
+
+    fn allows(&self, mac: &Mac) -> bool {
+        self.allowed.iter().any(|r| is_in(mac, r))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Table {
+    addresses: HashMap<Key, (Port, Instant)>,
+    n6: Interface,
+    sessions: HashMap<u64, Interface>,
+    /// The sessions that are allowed a single address, and those with a range.
+    owners: HashMap<Mac, Vec<u64>>,
+    range_owners: HashSet<u64>,
+}
+
+impl Table {
+    fn interface(&mut self, port: Port) -> Option<&mut Interface> {
+        match port {
+            Port::N6 => Some(&mut self.n6),
+            Port::Session(seid) => self.sessions.get_mut(&seid),
+        }
+    }
+
+    fn forget(&mut self, key: &Key) {
+        if let Some((port, _)) = self.addresses.remove(key) {
+            if let Some(interface) = self.interface(port) {
+                interface.forget(key);
+            }
+        }
+    }
+
+    fn find(&self, key: &Key, now: Instant, ageing: Duration) -> Option<Port> {
+        let (port, seen) = self.addresses.get(key)?;
+        (now.saturating_duration_since(*seen) <= ageing).then_some(*port)
+    }
+
+    /// Whether another session than `seid`, and not `seid` itself, has `mac` in its list.
+    fn is_of_another(&self, seid: u64, mac: &Mac) -> bool {
+        let allows = |id: &u64| self.sessions.get(id).is_some_and(|s| s.allows(mac));
+        let single = self.owners.get(mac).into_iter().flatten();
+        let mut owners = single.chain(&self.range_owners).filter(|id| **id != seid);
+        !allows(&seid) && owners.any(allows)
+    }
+
+    /// Note that `key` is used behind `port`. `Ok(true)` when it was behind another.
+    fn learn(
+        &mut self,
+        port: Port,
+        key: Key,
+        now: Instant,
+        settings: &Settings,
+    ) -> Result<bool, DropReason> {
+        let held = self.find(&key, now, settings.ageing);
+        if held == Some(port) {
+            self.addresses.insert(key, (port, now));
+            return Ok(false);
+        }
+        if held.is_some() && settings.pin {
+            return Err(DropReason::EthSourceTaken);
+        }
+        let most = match port {
+            Port::N6 => MAX_N6_ADDRESSES,
+            Port::Session(seid) => {
+                if self.is_of_another(seid, &key.1) {
+                    return Err(DropReason::EthSourceTaken);
+                }
+                settings.max_addresses
+            }
+        };
+        let full = |table: &mut Self| {
+            let interface = table.interface(port);
+            interface.is_some_and(|i| i.addresses.len() >= most)
+        };
+        if let Port::Session(seid) = port {
+            if full(self) {
+                self.expire_session(seid, now, settings.ageing);
+            }
+            if full(self) {
+                return Err(DropReason::EthAddressLimit);
+            }
+        } else if full(self) {
+            return Ok(false);
+        }
+        let Some(interface) = self.interface(port) else {
+            return Err(DropReason::NoSession);
+        };
+        let minute = Duration::from_secs(60);
+        if held.is_some()
+            && port != Port::N6
+            && !interface.moves.takes(now, settings.max_moves, minute)
+        {
+            return Err(DropReason::EthMoveLimit);
+        }
+        // Also from where it was before it got too old.
+        self.forget(&key);
+        if let Some(interface) = self.interface(port) {
+            interface.addresses.insert(key);
+            *interface.vlans.entry(key.0).or_default() += 1;
+        }
+        self.addresses.insert(key, (port, now));
+        Ok(held.is_some())
+    }
+
+    /// Forget the addresses that were not used for `ageing`.
+    fn expire(&mut self, now: Instant, ageing: Duration) {
+        let keys: Vec<Key> = self.addresses.keys().copied().collect();
+        self.forget_old(keys, now, ageing);
+    }
+
+    /// The same for one session: its frames must not cost a look at all addresses.
+    fn expire_session(&mut self, seid: u64, now: Instant, ageing: Duration) {
+        let session = self.sessions.get(&seid);
+        let keys = session.map(|s| s.addresses.iter().copied().collect());
+        self.forget_old(keys.unwrap_or_default(), now, ageing);
+    }
+
+    fn forget_old(&mut self, keys: Vec<Key>, now: Instant, ageing: Duration) {
+        for key in keys {
+            if self.find(&key, now, ageing).is_none() {
+                self.forget(&key);
+            }
+        }
+    }
+
+    fn disown(&mut self, seid: u64) {
+        self.range_owners.remove(&seid);
+        for (mac, _) in self
+            .sessions
+            .get(&seid)
+            .map(|s| &s.allowed[..])
+            .unwrap_or(&[])
+        {
+            if let Some(owners) = self.owners.get_mut(mac) {
+                owners.retain(|id| *id != seid);
+                if owners.is_empty() {
+                    self.owners.remove(mac);
+                }
+            }
+        }
+    }
+}
+
+/// The bridge of one network instance: its TAP device and its PDU sessions.
+#[derive(Debug)]
+pub struct Switch {
+    network: String,
+    settings: Settings,
+    n6: OwnedFd,
+    /// Held for one lookup at a time. Its holder takes no other lock.
+    table: Mutex<Table>,
+    moves: AtomicU64,
+    floods: AtomicU64,
+}
+
+impl Switch {
+    /// `n6`: the TAP device, or in a test a datagram socket. It must not block.
+    pub fn new(network: &str, settings: Settings, n6: OwnedFd) -> Self {
+        Self {
+            network: network.to_ascii_lowercase(),
+            settings,
+            n6,
+            table: Default::default(),
+            moves: AtomicU64::new(0),
+            floods: AtomicU64::new(0),
+        }
+    }
+
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.n6.as_raw_fd()
+    }
+
+    fn table(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Add a session, or give it another list of [`allowed_sources`]. An address in the list is
+    /// taken from a session that does not have it in its own.
+    pub(crate) fn set_session(&self, seid: u64, allowed: Vec<Range>) {
+        let mut table = self.table();
+        table.disown(seid);
+        for (low, high) in &allowed {
+            if low == high {
+                table.owners.entry(*low).or_default().push(seid);
+            } else {
+                table.range_owners.insert(seid);
+            }
+        }
+        table.sessions.entry(seid).or_default().allowed = allowed.clone();
+        if allowed.is_empty() {
+            return;
+        }
+        let listed = |mac: &Mac| allowed.iter().any(|r| is_in(mac, r));
+        let wrong = |(key, (port, _)): &(&Key, &(Port, Instant))| match port {
+            Port::N6 => false,
+            Port::Session(id) if *id == seid => !listed(&key.1),
+            Port::Session(id) => {
+                listed(&key.1) && !table.sessions.get(id).is_some_and(|s| s.allows(&key.1))
+            }
+        };
+        let wrong: Vec<Key> = table.addresses.iter().filter(wrong).map(|e| *e.0).collect();
+        for key in wrong {
+            table.forget(&key);
+        }
+    }
+
+    pub(crate) fn remove_session(&self, seid: u64) {
+        let mut table = self.table();
+        table.disown(seid);
+        if let Some(session) = table.sessions.remove(&seid) {
+            for key in &session.addresses {
+                table.addresses.remove(key);
+            }
+        }
+    }
+
+    /// Take a frame in from `port`: learn its source, and say where it goes.
+    pub(crate) fn receive(
+        &self,
+        port: Port,
+        frame: &Frame,
+        now: Instant,
+    ) -> Result<Route, DropReason> {
+        if !frame.is_forwarded() {
+            return Err(DropReason::EthMalformed);
+        }
+        let settings = &self.settings;
+        let vlan = frame.vlan();
+        let mut table = self.table();
+        if table.interface(port).is_none() {
+            return Err(DropReason::NoSession);
+        }
+        if table.learn(port, (vlan, frame.source), now, settings)? {
+            self.moves.fetch_add(1, Ordering::Relaxed);
+        }
+        let from_session = port != Port::N6;
+        if !frame.is_to_group() {
+            if let Some(to) = table.find(&(vlan, frame.destination), now, settings.ageing) {
+                let between_ues = from_session && to != Port::N6;
+                return if to == port || (between_ues && !settings.ue_to_ue) {
+                    Err(DropReason::EthNoPort)
+                } else {
+                    Ok(Route::To(to))
+                };
+            }
+        }
+        let most = match port {
+            Port::N6 => settings.max_floods.saturating_mul(N6_FLOOD),
+            Port::Session(_) => settings.max_floods,
+        };
+        let second = Duration::from_secs(1);
+        let interface = table.interface(port).ok_or(DropReason::NoSession)?;
+        if !interface.floods.takes(now, most, second) {
+            return Err(DropReason::EthFloodLimit);
+        }
+        self.floods.fetch_add(1, Ordering::Relaxed);
+        let sessions = table.sessions.iter();
+        let sessions = sessions
+            .filter(|(seid, _)| !from_session || settings.ue_to_ue && port != Port::Session(**seid))
+            .map(|(seid, s)| (*seid, vlan == (0, 0) || s.vlans.contains_key(&vlan)));
+        Ok(Route::Flood {
+            n6: from_session,
+            sessions: sessions.collect(),
+        })
+    }
+
+    /// What picks the worker of a frame from N6: the session it goes to, so that its frames stay
+    /// in order, or the destination.
+    pub(crate) fn worker_key(&self, frame: &[u8]) -> u64 {
+        let Some(frame) = Frame::parse(frame) else {
+            return 0;
+        };
+        let key = (frame.vlan(), frame.destination);
+        match self.table().addresses.get(&key) {
+            Some((Port::Session(seid), _)) => *seid,
+            _ => frame
+                .destination
+                .iter()
+                .fold(0, |k, b| k << 8 | u64::from(*b)),
+        }
+    }
+
+    /// Forget the addresses that were not used for too long.
+    pub(crate) fn expire(&self, now: Instant) {
+        self.table().expire(now, self.settings.ageing);
+    }
+
+    pub(crate) fn write(&self, frame: &[u8]) -> io::Result<()> {
+        // SAFETY: `frame` is readable for the length given.
+        let n = unsafe { libc::write(self.fd(), frame.as_ptr().cast(), frame.len()) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// The metrics of the switches; nothing without one.
+pub fn render_prometheus(switches: &[Arc<Switch>]) -> String {
+    let mut out = String::new();
+    if switches.is_empty() {
+        return out;
+    }
+    let mut family =
+        |name: &str, kind: &str, help: &str, of: &dyn Fn(&Switch) -> Vec<(&str, u64)>| {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+            for switch in switches {
+                let network = &switch.network;
+                for (label, value) in of(switch) {
+                    out.push_str(&format!(
+                        "{name}{{network_instance=\"{network}\"{label}}} {value}\n"
+                    ));
+                }
+            }
+        };
+    family(
+        "upf_ethernet_addresses",
+        "gauge",
+        "MAC addresses known behind the PDU sessions and behind N6",
+        &|s| {
+            let table = s.table();
+            let n6 = table.n6.addresses.len();
+            let sessions = table.addresses.len() - n6;
+            vec![
+                (",interface=\"session\"", sessions as u64),
+                (",interface=\"n6\"", n6 as u64),
+            ]
+        },
+    );
+    family(
+        "upf_ethernet_address_moves_total",
+        "counter",
+        "MAC addresses that were used behind another interface than before",
+        &|s| vec![("", s.moves.load(Ordering::Relaxed))],
+    );
+    family(
+        "upf_ethernet_flooded_frames_total",
+        "counter",
+        "Frames for a broadcast, multicast or unknown address, sent to all interfaces of the VLAN",
+        &|s| vec![("", s.floods.load(Ordering::Relaxed))],
+    );
+    out
+}
+
+/// `--ethernet-tap`: the network instances with Ethernet and the TAP device of each, as
+/// `name=device`, with commas between them.
+pub fn taps_setting(value: &str) -> Result<Vec<(String, String)>, String> {
+    let mut taps: Vec<(String, String)> = Vec::new();
+    for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let (network, device) = entry
+            .split_once('=')
+            .map(|(n, d)| (n.trim().to_ascii_lowercase(), d.trim().to_string()))
+            .ok_or_else(|| format!("{entry:?} is not <network instance>=<device>"))?;
+        let printable = |s: &str| s.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
+        if network.is_empty() || !printable(&network) {
+            return Err(format!("{entry:?} names no network instance"));
+        }
+        // IFNAMSIZ is 16 with the zero at the end; `%` would have the kernel choose.
+        let bad = |b: u8| !b.is_ascii_graphic() || matches!(b, b'/' | b':' | b'%');
+        if device.is_empty()
+            || device.len() > 15
+            || device.starts_with('.')
+            || device.bytes().any(bad)
+        {
+            return Err(format!("{device:?} is no name of a network device"));
+        }
+        if taps.iter().any(|(n, d)| *n == network || *d == device) {
+            return Err(format!(
+                "{entry:?}: the network instance or the device is there twice"
+            ));
+        }
+        taps.push((network, device));
+    }
+    Ok(taps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: Mac = [2, 0, 0, 0, 0, 0xa];
+    const B: Mac = [2, 0, 0, 0, 0, 0xb];
+    const C: Mac = [2, 0, 0, 0, 0, 0xc];
+    const HOST: Mac = [2, 0, 0, 0, 1, 1];
+
+    /// An Ethernet frame with these VLAN tags, as (type, tag control information).
+    fn frame(to: Mac, from: Mac, tags: &[(u16, u16)], kind: u16, payload: &[u8]) -> Vec<u8> {
+        let tags = tags
+            .iter()
+            .flat_map(|(t, tci)| [t.to_be_bytes(), tci.to_be_bytes()]);
+        let tags: Vec<u8> = tags.flatten().collect();
+        [&to[..], &from, &tags, &kind.to_be_bytes(), payload].concat()
+    }
+
+    fn plain(to: Mac, from: Mac) -> Vec<u8> {
+        frame(to, from, &[], 0x0800, &[])
+    }
+
+    fn in_vlan(to: Mac, from: Mac, vid: u16) -> Vec<u8> {
+        frame(to, from, &[(C_TAG_TYPE, vid)], 0x0800, &[])
+    }
+
+    fn ie(t: u16, value: &[u8]) -> Vec<u8> {
+        [
+            &t.to_be_bytes()[..],
+            &(value.len() as u16).to_be_bytes(),
+            value,
+        ]
+        .concat()
+    }
+
+    fn filter(ies: &[Vec<u8>], uplink: bool) -> EthernetFilter {
+        let parsed = ParsedEthernetFilter::parse(&ies.concat()).expect("well-formed");
+        EthernetFilter::new(&parsed, uplink).expect("can be applied")
+    }
+
+    fn matches(filter: &EthernetFilter, bytes: &[u8], downlink: bool) -> bool {
+        let frame = Frame::parse(bytes).unwrap();
+        filter.matches(&frame, frame.ip().as_ref(), downlink)
+    }
+
+    fn address(flags: u8, macs: &[Mac]) -> Vec<u8> {
+        ie(133, &[&[flags][..], &macs.concat()].concat())
+    }
+
+    #[test]
+    fn a_frame_is_read_with_its_tags_3509() {
+        let bytes = frame(
+            A,
+            B,
+            &[(S_TAG_TYPE, 0xb064), (C_TAG_TYPE, 0x100a)],
+            0x0806,
+            &[7],
+        );
+        let f = Frame::parse(&bytes).unwrap();
+        let tag = |pcp, dei, vid| Some(Tag { pcp, dei, vid });
+        assert_eq!((f.destination, f.source, f.kind), (A, B, 0x0806));
+        assert_eq!((f.s_tag, f.c_tag), (tag(5, true, 100), tag(0, true, 10)));
+        assert_eq!((f.vlan(), f.payload), ((100, 10), &[7][..]));
+        // A tag that gives only a priority is no VLAN.
+        let priority = frame(A, B, &[(C_TAG_TYPE, 0xe000)], 0x0800, &[]);
+        assert_eq!(Frame::parse(&priority).unwrap().vlan(), (0, 0));
+        // The header without its last octet is none.
+        for len in 0..bytes.len() - 1 {
+            assert!(Frame::parse(&bytes[..len]).is_none(), "{len} octets");
+        }
+    }
+
+    #[test]
+    fn a_filter_is_for_the_direction_of_its_pdr_3509() {
+        // Written for the downlink: from HOST to A.
+        let ies = [address(3, &[HOST, A])];
+        let (up, down) = (filter(&ies, true), filter(&ies, false));
+        assert!(matches(&down, &plain(A, HOST), true));
+        assert!(!matches(&down, &plain(HOST, A), true));
+        assert!(matches(&up, &plain(HOST, A), false));
+        assert!(!matches(&up, &plain(A, HOST), false));
+        // A broadcast is for each session, but only downlink, and only from HOST.
+        assert!(matches(&down, &plain(BROADCAST, HOST), true));
+        assert!(!matches(&down, &plain(BROADCAST, B), true));
+        assert!(!matches(&up, &plain(BROADCAST, B), false));
+    }
+
+    #[test]
+    fn a_filter_has_ranges_and_several_addresses_3509() {
+        // DEST and UDES: to A up to B; or to HOST.
+        let f = filter(&[address(0x0a, &[A, B]), address(2, &[HOST])], false);
+        for (to, want) in [(A, true), (B, true), (C, false), (HOST, true)] {
+            assert_eq!(matches(&f, &plain(to, HOST), true), want, "{to:?}");
+        }
+    }
+
+    #[test]
+    fn a_filter_has_all_of_its_parts_3509() {
+        let vid = |v: u16| vec![4, (v >> 4) as u8 & 0xf0, v as u8];
+        let f = filter(&[ie(134, &vid(0x123)), ie(136, &[8, 0])], false);
+        let tagged = |tci, kind| frame(A, HOST, &[(C_TAG_TYPE, tci)], kind, &[]);
+        // The other fields of the tag can be anything (§5.13.1).
+        assert!(matches(&f, &tagged(0xf123, 0x0800), true));
+        assert!(!matches(&f, &tagged(0x0124, 0x0800), true));
+        assert!(!matches(&f, &tagged(0x0123, 0x0806), true));
+        assert!(!matches(&f, &plain(A, HOST), true), "no tag");
+        assert!(f.names_vlan());
+        // PCP 5 and DEI, in an S-TAG.
+        let f = filter(&[ie(135, &[3, 0x0d, 0])], false);
+        let tagged = |tci| frame(A, HOST, &[(S_TAG_TYPE, tci)], 0x0800, &[]);
+        assert!(matches(&f, &tagged(0xb007), true));
+        assert!(!matches(&f, &tagged(0xa007), true), "another DEI");
+        assert!(!matches(&f, &tagged(0x9007), true), "another PCP");
+        assert!(!f.names_vlan());
+        // A length is no Ethertype.
+        let f = filter(&[ie(136, &[0, 64])], false);
+        assert!(!matches(&f, &frame(A, HOST, &[], 64, &[0; 64]), true));
+    }
+
+    #[test]
+    fn a_filter_looks_into_ip_packets_3509() {
+        let rule = b"permit out 17 from 192.0.2.1 to assigned";
+        let sdf = ie(23, &[&[1, 0, 0, rule.len() as u8][..], rule].concat());
+        let packet = |src: [u8; 4], dst: [u8; 4], protocol: u8| {
+            let mut p = vec![0x45, 0, 0, 28, 0, 0, 0, 0, 64, protocol, 0, 0];
+            p.extend([src, dst].concat());
+            p.extend([0; 8]);
+            p
+        };
+        let (dn, ue) = ([192, 0, 2, 1], [10, 0, 0, 5]);
+        let (up, down) = (
+            filter(std::slice::from_ref(&sdf), true),
+            filter(&[sdf], false),
+        );
+        let of = |kind, p: &[u8]| frame(A, HOST, &[(C_TAG_TYPE, 9)], kind, p);
+        assert!(matches(&down, &of(0x0800, &packet(dn, ue, 17)), true));
+        assert!(!matches(&down, &of(0x0800, &packet(dn, ue, 6)), true));
+        assert!(
+            !matches(&down, &of(0x0806, &packet(dn, ue, 17)), true),
+            "no IP"
+        );
+        assert!(matches(&up, &of(0x0800, &packet(ue, dn, 17)), false));
+        assert!(!matches(&up, &of(0x0800, &packet(dn, ue, 17)), false));
+    }
+
+    #[test]
+    fn a_malformed_filter_is_refused_3509() {
+        let all = [address(1, &[A]), ie(138, &[0, 0, 0, 1]), ie(139, &[1])];
+        let parsed = ParsedEthernetFilter::parse(&all.concat()).unwrap();
+        assert_eq!((parsed.id, parsed.bidirectional), (Some(1), true));
+        assert!(!parsed.is_reference());
+        for bad in [
+            address(0, &[]),
+            address(1, &[]),
+            address(3, &[A]),
+            address(4, &[A]),    // only the end of a range
+            address(5, &[B, A]), // the end before the start
+            ie(134, &[4, 0]),
+            ie(134, &[0, 0, 1]), // no flag
+            ie(135, &[]),
+            ie(136, &[8]),
+            ie(138, &[0, 0, 1]),
+            address(1, &[A]).repeat(17),
+        ] {
+            assert!(ParsedEthernetFilter::parse(&bad).is_err(), "{bad:?}");
+        }
+        assert!(ParsedEthernetFilter::parse(&address(1, &[A]).repeat(16)).is_ok());
+        // An SDF filter that cannot be applied, one that names another.
+        let named = ParsedEthernetFilter::parse(&ie(23, &[0x10, 0, 0, 0, 0, 1])).unwrap();
+        assert!(EthernetFilter::new(&named, false).is_err());
+    }
+
+    fn pdi(source_interface: u8, filters: &[Vec<u8>]) -> ParsedPdi {
+        let filters = filters
+            .iter()
+            .map(|f| ParsedEthernetFilter::parse(f).unwrap());
+        ParsedPdi {
+            source_interface,
+            ethernet_filters: filters.collect(),
+            ..Default::default()
+        }
+    }
+
+    /// TS 29.244 §5.13.4.
+    #[test]
+    fn a_named_filter_is_defined_once_for_all_pdrs_3509() {
+        let id = |id| ie(138, &[0, 0, 0, id]);
+        let defined = |of, mac: Mac| [id(of), ie(139, &[1]), address(1, &[mac])].concat();
+        let sources = |pdi: &ParsedPdi| -> Vec<Mac> {
+            let filters = pdi.ethernet_filters.iter();
+            let macs = filters.flat_map(|f| f.addresses.iter());
+            macs.map(|a| a.source.unwrap().0).collect()
+        };
+        let mut session = NamedFilters::default();
+        // The PDR that names the filter comes before the one that defines it.
+        let (mut one, mut two) = (pdi(0, &[id(1)]), pdi(1, &[defined(1, HOST)]));
+        let changed = session.apply(&[], [(1, &mut one), (2, &mut two)]).unwrap();
+        assert!(changed.is_empty());
+        assert_eq!((sources(&one), sources(&two)), (vec![HOST], vec![HOST]));
+        // The PDR that brought the definition goes, the filter stays; a new definition is for
+        // the PDR that is not in the message.
+        let mut three = pdi(1, &[defined(1, B)]);
+        let changed = session.apply(&[2], [(3, &mut three)]).unwrap();
+        let [(1, Some(filters))] = &changed[..] else {
+            panic!("{changed:?}");
+        };
+        assert!(
+            matches(&filters[0], &plain(B, A), false),
+            "swapped for PDR 1"
+        );
+        assert!(!matches(&filters[0], &plain(HOST, A), false));
+        // Two definitions at once, and a name without one.
+        let (mut one, mut two) = (pdi(0, &[defined(1, A)]), pdi(1, &[defined(1, B)]));
+        let refused = session.clone().apply(&[], [(1, &mut one), (2, &mut two)]);
+        assert_eq!(refused.unwrap_err().0, 2);
+        let refused = session.clone().apply(&[], [(7, &mut pdi(0, &[id(9)]))]);
+        assert_eq!(refused.unwrap_err().0, 7);
+        // With its last PDR it is gone.
+        session.apply(&[1, 3], []).unwrap();
+        assert!(session.apply(&[], [(4, &mut pdi(0, &[id(1)]))]).is_err());
+    }
+
+    fn switch(settings: Settings) -> Switch {
+        let (n6, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let switch = Switch::new("factory", settings, n6.into());
+        for seid in [1, 2, 3] {
+            switch.set_session(seid, Vec::new());
+        }
+        switch
+    }
+
+    const S1: Port = Port::Session(1);
+    const S2: Port = Port::Session(2);
+
+    /// Where a frame goes: the SEIDs in order, 0 for N6. Of a flooded one, the sessions that are
+    /// in its VLAN.
+    fn goes(s: &Switch, port: Port, bytes: &[u8], now: Instant) -> Result<Vec<u64>, DropReason> {
+        let mut to = match s.receive(port, &Frame::parse(bytes).unwrap(), now)? {
+            Route::To(Port::N6) => vec![0],
+            Route::To(Port::Session(seid)) => vec![seid],
+            Route::Flood { n6, sessions } => {
+                let sessions = sessions.into_iter().filter(|(_, in_vlan)| *in_vlan);
+                n6.then_some(0)
+                    .into_iter()
+                    .chain(sessions.map(|s| s.0))
+                    .collect()
+            }
+        };
+        to.sort();
+        Ok(to)
+    }
+
+    #[test]
+    fn a_frame_goes_where_its_destination_was_seen_3509() {
+        let s = switch(Settings::default());
+        let now = Instant::now();
+        // Not known yet: to all but where it is from.
+        assert_eq!(goes(&s, S1, &plain(B, A), now), Ok(vec![0, 2, 3]));
+        assert_eq!(goes(&s, Port::N6, &plain(B, HOST), now), Ok(vec![1, 2, 3]));
+        assert_eq!(goes(&s, Port::N6, &plain(A, HOST), now), Ok(vec![1]));
+        assert_eq!(goes(&s, S2, &plain(A, B), now), Ok(vec![1]));
+        assert_eq!(goes(&s, S1, &plain(HOST, A), now), Ok(vec![0]));
+        // Broadcast and multicast, though the addresses are known.
+        assert_eq!(goes(&s, S1, &plain(BROADCAST, A), now), Ok(vec![0, 2, 3]));
+        let multicast = [0x33, 0x33, 0, 0, 0, 1];
+        assert_eq!(
+            goes(&s, Port::N6, &plain(multicast, HOST), now),
+            Ok(vec![1, 2, 3])
+        );
+        // Behind the interface it is from.
+        let no_port = Err(DropReason::EthNoPort);
+        assert_eq!(goes(&s, S1, &plain(A, C), now), no_port);
+        assert_eq!(goes(&s, Port::N6, &plain(HOST, [2; 6]), now), no_port);
+        // Without session 1, nobody has A.
+        s.remove_session(1);
+        assert_eq!(goes(&s, Port::N6, &plain(A, HOST), now), Ok(vec![2, 3]));
+        assert_eq!(goes(&s, S1, &plain(B, A), now), Err(DropReason::NoSession));
+    }
+
+    #[test]
+    fn no_bridge_forwards_these_frames_3509() {
+        let s = switch(Settings::default());
+        let now = Instant::now();
+        let spanning_tree = [1, 0x80, 0xc2, 0, 0, 0];
+        for (to, from) in [
+            (spanning_tree, A),
+            ([1, 0x80, 0xc2, 0, 0, 0x0f], A),
+            (B, BROADCAST),
+            (B, [1, 0, 0, 0, 0, 5]),
+            (B, [0; 6]),
+        ] {
+            for port in [S1, Port::N6] {
+                assert_eq!(
+                    goes(&s, port, &plain(to, from), now),
+                    Err(DropReason::EthMalformed)
+                );
+            }
+        }
+        assert!(goes(&s, S1, &plain([1, 0x80, 0xc2, 0, 0, 0x10], A), now).is_ok());
+        assert_eq!(
+            s.table().addresses.len(),
+            1,
+            "nothing learned from the others"
+        );
+    }
+
+    /// TS 23.501 §5.8.2.5.3 NOTE 3: each VLAN learns on its own.
+    #[test]
+    fn a_vlan_has_its_own_addresses_and_interfaces_3509() {
+        let s = switch(Settings::default());
+        let now = Instant::now();
+        assert_eq!(goes(&s, S1, &in_vlan(BROADCAST, A, 10), now), Ok(vec![0]));
+        assert_eq!(goes(&s, S2, &in_vlan(BROADCAST, A, 20), now), Ok(vec![0]));
+        // The same address, in two VLANs behind two sessions.
+        assert_eq!(goes(&s, Port::N6, &in_vlan(A, HOST, 10), now), Ok(vec![1]));
+        assert_eq!(goes(&s, Port::N6, &in_vlan(A, HOST, 20), now), Ok(vec![2]));
+        // Session 1 uses VLAN 10, and no one else.
+        assert_eq!(
+            goes(&s, Port::N6, &in_vlan(BROADCAST, HOST, 10), now),
+            Ok(vec![1])
+        );
+        // Untagged frames are for all, and A is not known there.
+        assert_eq!(goes(&s, Port::N6, &plain(A, HOST), now), Ok(vec![1, 2, 3]));
+        // An S-TAG makes another VLAN of the same C-TAG.
+        let both = frame(A, HOST, &[(S_TAG_TYPE, 7), (C_TAG_TYPE, 10)], 0x0800, &[]);
+        assert_eq!(goes(&s, Port::N6, &both, now), Ok(vec![]));
+        // A session leaves a VLAN with its last address there.
+        let later = now + Duration::from_secs(301);
+        s.expire(later);
+        assert_eq!(
+            goes(&s, Port::N6, &in_vlan(BROADCAST, HOST, 10), later),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn no_frame_goes_between_ues_without_the_setting_3509() {
+        let s = switch(Settings {
+            ue_to_ue: false,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        assert_eq!(goes(&s, S1, &plain(BROADCAST, A), now), Ok(vec![0]));
+        assert_eq!(goes(&s, S2, &plain(C, B), now), Ok(vec![0]), "not known");
+        assert_eq!(goes(&s, S2, &plain(A, B), now), Err(DropReason::EthNoPort));
+        assert_eq!(goes(&s, Port::N6, &plain(A, HOST), now), Ok(vec![1]));
+        assert_eq!(
+            goes(&s, Port::N6, &plain(BROADCAST, HOST), now),
+            Ok(vec![1, 2, 3])
+        );
+    }
+
+    #[test]
+    fn an_address_moves_with_its_device_3509() {
+        let s = switch(Settings::default());
+        let now = Instant::now();
+        for port in [S1, S2, Port::N6, S1] {
+            goes(&s, port, &plain(BROADCAST, A), now).unwrap();
+        }
+        assert_eq!(goes(&s, Port::N6, &plain(A, HOST), now), Ok(vec![1]));
+        assert_eq!(s.moves.load(Ordering::Relaxed), 3);
+        let table = s.table();
+        assert!(table.sessions[&2].addresses.is_empty() && table.n6.addresses.len() == 1);
+    }
+
+    #[test]
+    fn so_many_addresses_move_to_a_session_in_a_minute_3509() {
+        let s = switch(Settings {
+            max_moves: 2,
+            max_floods: u32::MAX,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        for mac in [A, B, C] {
+            goes(&s, S1, &plain(BROADCAST, mac), now).unwrap();
+        }
+        let to_2 = |mac, at| goes(&s, S2, &plain(BROADCAST, mac), at).map(|_| ());
+        assert_eq!((to_2(A, now), to_2(B, now)), (Ok(()), Ok(())));
+        assert_eq!(to_2(C, now), Err(DropReason::EthMoveLimit));
+        assert_eq!(
+            goes(&s, Port::N6, &plain(C, HOST), now),
+            Ok(vec![1]),
+            "C is where it was"
+        );
+        // Session 1 has its own share, and session 2 another move after half a minute.
+        assert!(goes(&s, S1, &plain(BROADCAST, A), now).is_ok());
+        assert_eq!(to_2(C, now + Duration::from_secs(31)), Ok(()));
+    }
+
+    /// Also one that was learned behind N6: a UE does not get what is for the gateway.
+    #[test]
+    fn a_pinned_address_stays_until_it_is_too_old_3509() {
+        let s = switch(Settings {
+            pin: true,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        goes(&s, Port::N6, &plain(BROADCAST, HOST), now).unwrap();
+        goes(&s, S1, &plain(BROADCAST, A), now).unwrap();
+        let taken = Err(DropReason::EthSourceTaken);
+        assert_eq!(goes(&s, S1, &plain(BROADCAST, HOST), now), taken);
+        assert_eq!(goes(&s, S2, &plain(BROADCAST, A), now), taken);
+        assert_eq!(goes(&s, Port::N6, &plain(BROADCAST, A), now), taken);
+        // Used after 200 s, it is known for 300 s more.
+        let at = |secs| now + Duration::from_secs(secs);
+        goes(&s, S1, &plain(BROADCAST, A), at(200)).unwrap();
+        assert_eq!(goes(&s, S2, &plain(BROADCAST, A), at(500)), taken);
+        assert!(goes(&s, S2, &plain(BROADCAST, A), at(501)).is_ok());
+        assert_eq!(goes(&s, Port::N6, &plain(A, HOST), at(501)), Ok(vec![2]));
+        assert_eq!(s.moves.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_allowed_address_is_of_its_session_3509() {
+        let s = switch(Settings::default());
+        let now = Instant::now();
+        let from = |port, mac| goes(&s, port, &plain(BROADCAST, mac), now).map(|_| ());
+        let taken = Err(DropReason::EthSourceTaken);
+        // Session 2 has A and B before session 1 is allowed to use them.
+        assert_eq!(
+            (from(S2, A), from(S2, B), from(S1, HOST)),
+            (Ok(()), Ok(()), Ok(()))
+        );
+        s.set_session(1, vec![(A, A), (B, C)]);
+        assert_eq!(
+            s.table().addresses.len(),
+            0,
+            "neither has what it may not have"
+        );
+        for mac in [A, B, C] {
+            assert_eq!(from(S2, mac), taken, "{mac:?}");
+            assert_eq!(from(S1, mac), Ok(()), "{mac:?}");
+        }
+        // One that both are allowed to use moves.
+        s.set_session(2, vec![(A, A)]);
+        assert_eq!(from(S2, A), Ok(()));
+        assert_eq!(goes(&s, Port::N6, &plain(A, HOST), now), Ok(vec![2]));
+        assert_eq!(from(Port::Session(3), A), taken);
+        // With the list, or the session, the claim goes.
+        s.set_session(2, Vec::new());
+        s.set_session(1, vec![(C, C)]);
+        assert_eq!((from(S2, B), from(S2, C)), (Ok(()), taken));
+        s.remove_session(1);
+        assert_eq!(from(S2, C), Ok(()));
+        let table = s.table();
+        assert!(table.owners.is_empty() && table.range_owners.is_empty());
+    }
+
+    #[test]
+    fn a_list_of_sources_needs_every_uplink_pdr_3509() {
+        // Downlink: to A, to B; so from A and from B on the uplink.
+        let of = |mac: Mac| filter(&[address(2, &[mac])], true);
+        let any = filter(&[ie(136, &[8, 6])], true);
+        let list = |pdrs: &[Option<&[EthernetFilter]>]| allowed_sources(pdrs.iter().copied());
+        assert_eq!(list(&[Some(&[of(A)]), Some(&[of(B)])]), [(A, A), (B, B)]);
+        assert_eq!(list(&[Some(&[of(A), any.clone()])]), []);
+        assert_eq!(list(&[Some(&[of(A)]), Some(&[any])]), []);
+        assert_eq!(list(&[Some(&[of(A)]), None]), []);
+        assert_eq!(list(&[]), []);
+    }
+
+    #[test]
+    fn a_session_has_so_many_addresses_3509() {
+        let s = switch(Settings {
+            max_addresses: 2,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        let from = |port, mac, at| goes(&s, port, &plain(BROADCAST, mac), at).map(|_| ());
+        assert_eq!((from(S1, A, now), from(S1, B, now)), (Ok(()), Ok(())));
+        assert_eq!(from(S1, C, now), Err(DropReason::EthAddressLimit));
+        assert_eq!(from(S1, A, now), Ok(()), "a known one");
+        assert_eq!(from(S2, C, now), Ok(()), "another session");
+        // B gets too old, A is used.
+        let at = |secs| now + Duration::from_secs(secs);
+        assert_eq!(from(S1, A, at(200)), Ok(()));
+        assert_eq!(from(S1, HOST, at(301)), Ok(()));
+        assert_eq!(from(S1, B, at(301)), Err(DropReason::EthAddressLimit));
+    }
+
+    /// What comes from N6 is forwarded whether there is room for its source or not.
+    #[test]
+    fn n6_has_a_limit_of_addresses_too_3509() {
+        let s = switch(Settings::default());
+        let now = Instant::now();
+        goes(&s, S1, &plain(BROADCAST, A), now).unwrap();
+        for n in 0..MAX_N6_ADDRESSES as u32 + 5 {
+            let [_, a, b, c] = n.to_be_bytes();
+            assert_eq!(
+                goes(&s, Port::N6, &plain(A, [2, 1, 0, a, b, c]), now),
+                Ok(vec![1])
+            );
+        }
+        assert_eq!(s.table().n6.addresses.len(), MAX_N6_ADDRESSES);
+    }
+
+    #[test]
+    fn a_session_floods_so_many_frames_3509() {
+        let s = switch(Settings {
+            max_floods: 3,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        let sent = |port, to, from, at| {
+            let frames = (0..100).filter(|_| goes(&s, port, &plain(to, from), at).is_ok());
+            frames.count()
+        };
+        assert_eq!(sent(S1, BROADCAST, A, now), 3);
+        assert_eq!(sent(S1, B, A, now), 0, "nor to an unknown address");
+        let limit = goes(&s, S1, &plain(BROADCAST, A), now);
+        assert_eq!(limit, Err(DropReason::EthFloodLimit));
+        assert_eq!(sent(S2, BROADCAST, B, now), 3, "another session");
+        assert_eq!(sent(S1, B, A, now), 100, "to a known one");
+        assert_eq!(sent(Port::N6, BROADCAST, HOST, now), 30);
+        assert_eq!(sent(S1, BROADCAST, A, now + Duration::from_secs(1)), 3);
+    }
+
+    /// A frame from N6 has the worker of its session, whichever address it is for.
+    #[test]
+    fn the_frames_of_a_session_have_one_worker_3509() {
+        let s = switch(Settings::default());
+        let now = Instant::now();
+        goes(&s, S2, &plain(BROADCAST, A), now).unwrap();
+        goes(&s, S2, &in_vlan(BROADCAST, B, 5), now).unwrap();
+        assert_eq!(s.worker_key(&plain(A, HOST)), 2);
+        assert_eq!(s.worker_key(&in_vlan(B, HOST, 5)), 2);
+        assert_eq!(s.worker_key(&plain(C, HOST)), 0x0200_0000_000c);
+        assert_eq!(s.worker_key(&[]), 0);
+    }
+
+    /// The metrics have numbers, and no address.
+    #[test]
+    fn the_metrics_of_a_switch_3509() {
+        assert_eq!(render_prometheus(&[]), "");
+        let s = switch(Settings::default());
+        let now = Instant::now();
+        goes(&s, S1, &plain(BROADCAST, A), now).unwrap();
+        goes(&s, S2, &plain(BROADCAST, A), now).unwrap();
+        goes(&s, Port::N6, &plain(A, HOST), now).unwrap();
+        let body = render_prometheus(&[Arc::new(s)]);
+        let values: Vec<&str> = body.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            values,
+            [
+                "upf_ethernet_addresses{network_instance=\"factory\",interface=\"session\"} 1",
+                "upf_ethernet_addresses{network_instance=\"factory\",interface=\"n6\"} 1",
+                "upf_ethernet_address_moves_total{network_instance=\"factory\"} 1",
+                "upf_ethernet_flooded_frames_total{network_instance=\"factory\"} 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_setting_names_networks_and_devices_3509() {
+        let pair = |n: &str, d: &str| (n.to_string(), d.to_string());
+        assert_eq!(taps_setting(""), Ok(vec![]));
+        let two = taps_setting(" Factory=tap0 , lab.example = tap-lab ");
+        assert_eq!(
+            two,
+            Ok(vec![
+                pair("factory", "tap0"),
+                pair("lab.example", "tap-lab")
+            ])
+        );
+        for bad in [
+            "tap0",
+            "=tap0",
+            "factory=",
+            "factory=sixteen-letters-",
+            "factory=tap%d",
+            "factory=a/b",
+            "factory=..",
+            "fac\"tory=tap0",
+            "factory=tap0,FACTORY=tap1",
+            "factory=tap0,lab=tap0",
+        ] {
+            assert!(taps_setting(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_network_instance_of_a_session_3509() {
+        assert_eq!(network_name("Factory"), "factory");
+        assert_eq!(network_name("\u{7}factory\u{3}lab"), "factory.lab");
+        assert_eq!(network_name(""), "");
+        let from = |interface, network: Option<&str>, ethernet_session| ParsedCreatePdr {
+            pdi: ParsedPdi {
+                source_interface: interface,
+                network_instance: network.map(String::from),
+                ethernet_session,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let far = ParsedCreateFar {
+            forwarding_parameters: Some(crate::n4_build::ParsedForwardingParameters {
+                destination_interface: 2,
+                network_instance: Some("lab".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (n3, n6) = (from(0, Some("n3"), false), from(1, Some("Factory"), true));
+        let unnamed = from(1, None, true);
+        let of = |pdrs: &[&ParsedCreatePdr], fars: &[ParsedCreateFar]| {
+            let pdrs: Vec<_> = pdrs.iter().map(|p| (*p).clone()).collect();
+            network_of(&pdrs, fars)
+        };
+        let far = std::slice::from_ref(&far);
+        assert_eq!(of(&[&n3, &n6], far), Some("factory".into()));
+        assert_eq!(of(&[&n3, &unnamed], far), Some("lab".into()));
+        assert_eq!(of(&[&n3, &unnamed], &[]), Some(String::new()));
+        assert_eq!(of(&[&n3], far), None, "no Ethernet");
+    }
+}

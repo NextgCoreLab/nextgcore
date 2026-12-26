@@ -13,6 +13,7 @@ use crate::n4_build::{
     ParsedCreateFar, ParsedCreatePdr, ParsedCreateQer, ParsedCreateUrr, ParsedFSeid, ParsedIe,
     ParsedPfcpHeader, PfcpCause, ReportType, UserPlaneReport,
 };
+use crate::session_apply::NewFilters;
 use nextgcore_pfcp::peer_policy::{
     is_request_type, is_response_type, same_host, PeerAllowlist, RefusalLog,
 };
@@ -621,7 +622,7 @@ pub enum PfcpSessionEvent {
         /// The SDF filters, compiled, of each PDR the message does not touch that
         /// names a bidirectional SDF filter the message redefines (TS 29.244
         /// §5.2.1A.3, [`crate::session_apply::BidSdfFilters`]).
-        refiltered_pdrs: Vec<(u16, crate::session_apply::CompiledSdfFilters)>,
+        refiltered_pdrs: Vec<(u16, crate::session_apply::NewFilters)>,
     },
     /// Session deleted - remove forwarding rules
     SessionDeleted {
@@ -1224,8 +1225,9 @@ fn first_unappliable_pdr<'a>(
 /// F-TEID it arrived on (from N3 and N9), and the UE IP Address is optional in a PDI
 /// (TS 29.244 Table 7.5.2.2-2). Without a UE address in the request, a PDR therefore
 /// needs a local F-TEID; an Access PDR may leave it to another Access PDR, whose
-/// tunnel is the session's uplink.
-fn undetectable_pdr(pdrs: &[crate::n4_build::ParsedCreatePdr]) -> Option<u16> {
+/// tunnel is the session's uplink. In an `ethernet` session a frame from N6 is found by its MAC
+/// addresses (#3509).
+fn undetectable_pdr(pdrs: &[crate::n4_build::ParsedCreatePdr], ethernet: bool) -> Option<u16> {
     let ue_named = pdrs.iter().any(|p| {
         pdi_ue_ipv6(&p.pdi).is_some()
             || p.pdi
@@ -1243,6 +1245,7 @@ fn undetectable_pdr(pdrs: &[crate::n4_build::ParsedCreatePdr]) -> Option<u16> {
         .iter()
         .any(|p| access(p) && p.pdi.local_f_teid.is_some());
     pdrs.iter()
+        .filter(|p| !(ethernet && p.pdi.source_interface == crate::data_plane::SRC_INTF_CORE))
         .find(|p| p.pdi.local_f_teid.is_none() && !(access(p) && uplink_tunnel))
         .map(|p| p.pdr_id)
 }
@@ -1647,6 +1650,9 @@ pub struct SessionRuleIds {
     /// The session's bidirectional SDF filters, and the PDRs naming them (TS
     /// 29.244 §5.2.1A.3).
     pub bid_sdf_filters: crate::session_apply::BidSdfFilters,
+    /// #3509: the network instance of an Ethernet PDU session, and its filters with an ID.
+    pub ethernet: Option<String>,
+    pub ethernet_filters: crate::ethernet::NamedFilters,
 }
 
 /// #1741: whether a Session Modification leaves `id` held: created by it, or held
@@ -3273,11 +3279,50 @@ impl PfcpServer {
 
         // #2756: a rule with an IE this UP function does not apply refuses the
         // establishment, naming the rule (TS 29.244 §6.3.2.3).
-        if let Some((rule, ie)) = crate::unapplied_ie::refused_rule(&ies) {
+        if let Some((rule, ie)) = crate::unapplied_ie::refused_rule(&ies, self.has_ethernet()) {
             log::warn!(
                 "Session Establishment from {src_addr}: {rule:?} carries {ie}, which this UP \
                  function does not apply; refused"
             );
+            let resp_payload = crate::n4_build::build_rule_failure_response(rule);
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+
+        // #3509: an Ethernet PDU session needs a TAP device for its network instance.
+        let ethernet = crate::ethernet::network_of(&create_pdrs, &create_fars);
+        if let Some(network) = ethernet.as_deref().filter(|n| !self.has_ethernet_on(n)) {
+            log::warn!(
+                "Session Establishment from {src_addr}: an Ethernet PDU session for network \
+                 instance {network:?}, which has no TAP device (--ethernet-tap); refused"
+            );
+            let resp_payload = build_failure_response(PfcpCause::ServiceNotSupported, None);
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+        let mut ethernet_filters = crate::ethernet::NamedFilters::default();
+        let named = ethernet_filters
+            .apply(&[], create_pdrs.iter_mut().map(|p| (p.pdr_id, &mut p.pdi)))
+            .err()
+            .map(|(id, why)| (crate::n4_build::FailedRule::Pdr(id), why.to_string()));
+        let pdrs = create_pdrs.iter();
+        let pdrs = pdrs.map(|p| (p.pdr_id, Some(&p.pdi), p.outer_header_removal));
+        let refused = named
+            .or_else(|| crate::ethernet::refused_pdr(ethernet.as_deref(), pdrs))
+            .or_else(|| {
+                let fars = create_fars.iter().map(Into::into);
+                crate::ethernet::refused_far(ethernet.as_deref(), fars)
+            });
+        if let Some((rule, why)) = refused {
+            log::warn!("Session Establishment from {src_addr}: {rule:?} has {why}; refused");
             let resp_payload = crate::n4_build::build_rule_failure_response(rule);
             let response =
                 self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
@@ -3340,7 +3385,7 @@ impl PfcpServer {
         }
 
         // #2759: and so does a Create PDR that no packet could be found for.
-        if let Some(pdr_id) = undetectable_pdr(&create_pdrs) {
+        if let Some(pdr_id) = undetectable_pdr(&create_pdrs, ethernet.is_some()) {
             log::warn!(
                 "Session Establishment from {src_addr}: PDR {pdr_id} names no local F-TEID and \
                  the session no UE IP address, so no packet can match it; refused"
@@ -3715,6 +3760,8 @@ impl PfcpServer {
                 pdr_teids,
                 held_teids: chosen_teids.into_iter().collect(),
                 bid_sdf_filters,
+                ethernet,
+                ethernet_filters,
             },
             // #321: no bridge until the SMF configures one. An establishment
             // deliberately does not create an empty one — `Some(empty bridge)` and
@@ -4187,7 +4234,7 @@ impl PfcpServer {
 
         // #2756: a rule with an IE this UP function does not apply refuses the
         // modification, which then changes nothing (TS 29.244 §6.3.3.3).
-        if let Some((rule, ie)) = crate::unapplied_ie::refused_rule(&ies) {
+        if let Some((rule, ie)) = crate::unapplied_ie::refused_rule(&ies, self.has_ethernet()) {
             log::warn!(
                 "Session Modification for SEID {upf_seid:#x}: {rule:?} carries {ie}, which this \
                  UP function does not apply; refused"
@@ -4405,7 +4452,11 @@ impl PfcpServer {
                                     .filter_map(|u| Some((u.pdr_id, u.pdi.as_mut()?))),
                             ),
                     ) {
-                        Ok(refiltered) => refiltered_pdrs = refiltered,
+                        Ok(refiltered) => refiltered_pdrs.extend(
+                            refiltered
+                                .into_iter()
+                                .map(|(id, f)| (id, NewFilters::Sdf(f))),
+                        ),
                         Err((pdr_id, why)) => {
                             log::warn!(
                                 "PDR {pdr_id} on SEID {upf_seid:#x}: {why} (TS 29.244 \
@@ -4416,6 +4467,39 @@ impl PfcpServer {
                                 crate::n4_build::FailedRule::Pdr(pdr_id),
                             );
                         }
+                    }
+                    // #3509: the same for the Ethernet filters, and for what an Ethernet
+                    // PDU session cannot have.
+                    let mut ethernet_filters = session.rules.ethernet_filters.clone();
+                    let created = created_pdrs.iter_mut().map(|p| (p.pdr_id, &mut p.pdi));
+                    let updated = updated_pdrs.iter_mut();
+                    let updated = updated.filter_map(|u| Some((u.pdr_id, u.pdi.as_mut()?)));
+                    let mut refused = None;
+                    match ethernet_filters.apply(&removed_pdr_ids, created.chain(updated)) {
+                        Ok(refiltered) => refiltered_pdrs.extend(
+                            refiltered
+                                .into_iter()
+                                .map(|(id, f)| (id, NewFilters::Ethernet(f))),
+                        ),
+                        Err((id, why)) => {
+                            let rule = crate::n4_build::FailedRule::Pdr(id);
+                            refused = Some((rule, why.to_string()));
+                        }
+                    }
+                    let network = session.rules.ethernet.as_deref();
+                    let created = created_pdrs.iter();
+                    let created = created.map(|p| (p.pdr_id, Some(&p.pdi), p.outer_header_removal));
+                    let updated = updated_pdrs.iter();
+                    let updated = updated
+                        .map(|u| (u.pdr_id, u.pdi.as_ref(), u.outer_header_removal.flatten()));
+                    let fars = created_fars.iter().map(Into::into);
+                    let fars = fars.chain(mod_fars.iter().map(Into::into));
+                    let refused = refused
+                        .or_else(|| crate::ethernet::refused_pdr(network, created.chain(updated)))
+                        .or_else(|| crate::ethernet::refused_far(network, fars));
+                    if let Some((rule, why)) = refused {
+                        log::warn!("{rule:?} on SEID {upf_seid:#x} has {why}; refused");
+                        note_first_rule_failure(&mut failure, rule);
                     }
                     if let Some(rule) = first_unappliable_pdr(
                         created_pdrs
@@ -4639,6 +4723,7 @@ impl PfcpServer {
 
                     if failure.is_none() {
                         session.rules.bid_sdf_filters = bid_sdf_filters;
+                        session.rules.ethernet_filters = ethernet_filters;
                         for id in &removed_far_ids {
                             session.rules.own_tunnel_far_ids.remove(id);
                         }
@@ -5424,7 +5509,19 @@ impl PfcpServer {
             gpqm: self.gpqm(),
             un6dm: self.un6dm(),
             qfqm: self.qfqm(),
+            macd: self.has_ethernet(),
         }
+    }
+
+    /// #3509: whether a network instance has Ethernet, and whether `network` has.
+    fn has_ethernet(&self) -> bool {
+        let dp = self.data_plane.read().unwrap();
+        dp.as_ref().is_some_and(|dp| !dp.switches().is_empty())
+    }
+
+    fn has_ethernet_on(&self, network: &str) -> bool {
+        let dp = self.data_plane.read().unwrap();
+        dp.as_ref().is_some_and(|dp| dp.switch(network).is_some())
     }
 
     /// #1389 part 3: apply an establishment's or modification's SRR operations to

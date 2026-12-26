@@ -262,9 +262,15 @@ pub fn start(
     let shutdown_buffers = shutdown.clone();
     runtime.spawn_watched("downlink buffer", async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+        let mut next_ageing = std::time::Instant::now();
         while !shutdown_buffers.load(Ordering::SeqCst) {
             interval.tick().await;
             let now = std::time::Instant::now();
+            // #3509: an address that is too old is not used, whether it is gone yet or not.
+            if now >= next_ageing {
+                dp_for_buffers.switches().iter().for_each(|s| s.expire(now));
+                next_ageing = now + Duration::from_secs(10);
+            }
             dp_for_buffers.expire_buffered_dl(now);
             dp_for_buffers.repeat_lost_downlink_reports(now);
         }

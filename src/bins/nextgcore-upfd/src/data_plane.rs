@@ -19,6 +19,7 @@ use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc;
 
 use crate::dl_buffer::{DlBuffers, Flow, Pushed};
+use crate::ethernet::{Frame, Port, Route, Switch};
 use crate::gtp_path::{gtpu_msg_type, parse_gtpu_header};
 
 // ============================================================================
@@ -385,6 +386,41 @@ impl TunDevice {
     /// Create and configure a TUN device
     #[cfg(target_os = "linux")]
     pub fn create(name: &str) -> io::Result<Self> {
+        Self::open(name, libc::IFF_TUN)
+    }
+
+    /// Create a TAP device, or open one that is there, for the frames of Ethernet PDU sessions
+    /// (#3509), and bring it up. It gets no address: a bridge is to connect it to the data
+    /// network.
+    #[cfg(target_os = "linux")]
+    pub fn create_tap(name: &str) -> io::Result<std::os::fd::OwnedFd> {
+        use std::os::fd::FromRawFd;
+        let mut tap = Self::open(name, libc::IFF_TAP)?;
+        for change in [&["mtu", &TUN_MTU.to_string()][..], &["up"]] {
+            let output = std::process::Command::new("ip")
+                .args(["link", "set", "dev", &tap.name])
+                .args(change)
+                .output()?;
+            if !output.status.success() {
+                let why = String::from_utf8_lossy(&output.stderr);
+                return Err(io::Error::other(format!("{change:?}: {}", why.trim())));
+            }
+        }
+        // SAFETY: the descriptor is open, and `tap` does not close it any more.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(std::mem::replace(&mut tap.fd, -1)) })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn create_tap(_name: &str) -> io::Result<std::os::fd::OwnedFd> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TAP devices only supported on Linux",
+        ))
+    }
+
+    /// Open the device `name` of `kind`, `IFF_TUN` or `IFF_TAP`.
+    #[cfg(target_os = "linux")]
+    fn open(name: &str, kind: libc::c_int) -> io::Result<Self> {
         use std::ffi::CString;
         use std::fs::OpenOptions;
         use std::os::unix::fs::OpenOptionsExt;
@@ -414,8 +450,8 @@ impl TunDevice {
             );
         }
 
-        // IFF_TUN | IFF_NO_PI (no packet info header)
-        ifr.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as i16;
+        // IFF_NO_PI: no packet info header
+        ifr.ifr_ifru.ifru_flags = (kind | libc::IFF_NO_PI) as i16;
 
         // Create the device
         let ret = unsafe { libc::ioctl(fd, libc::TUNSETIFF, &ifr) };
@@ -433,7 +469,8 @@ impl TunDevice {
         // Keep the file open by forgetting it (we'll use the fd directly)
         std::mem::forget(tun_file);
 
-        log::info!("Created TUN device: {}", actual_name);
+        let kind = if kind == libc::IFF_TAP { "TAP" } else { "TUN" };
+        log::info!("Created {kind} device: {actual_name}");
 
         Ok(Self {
             fd,
@@ -920,6 +957,8 @@ pub struct DataPlanePdr {
     /// none (every packet matches), else a packet matches when it matches any of
     /// them (#2392, TS 29.244 Table 7.5.2.2-2 NOTE 4).
     pub sdf_rules: Option<Vec<nextgcore_ipfw::IpfwRule>>,
+    /// #3509: the Ethernet Packet Filters, in a PDR of an Ethernet PDU session, likewise.
+    pub ethernet_filters: Option<Vec<crate::ethernet::EthernetFilter>>,
     /// The PDI's QFIs (TS 29.244 8.2.89, Table 7.5.2.2-2: a list) — when there
     /// are any, an uplink G-PDU carrying a QFI in its PDU Session Container must
     /// carry one of them to match this PDR
@@ -935,6 +974,15 @@ pub struct TunnelMatch {
     pub qer_ids: Arc<[u32]>,
     pub urr_ids: Vec<u32>,
     pub outer_header_removal: Option<u8>,
+    /// Whether it matched a filter that names the VLAN of the frame (#3509).
+    names_vlan: bool,
+}
+
+/// What a PDR is to match: an IP packet by its 5-tuple, or an Ethernet frame (#3509).
+#[derive(Clone, Copy)]
+enum Inner<'a> {
+    Ip(Option<&'a PacketTuple>),
+    Frame(&'a Frame<'a>),
 }
 
 /// The marking a PDR's QERs give a packet (#1672): see
@@ -2556,6 +2604,8 @@ pub struct EstablishedRules {
     pub qers: HashMap<u32, DataPlaneQer>,
     pub urrs: HashMap<u32, Arc<DataPlaneUrr>>,
     pub bars: HashMap<u8, DataPlaneBar>,
+    /// #3509: for an Ethernet PDU session.
+    pub ethernet: Option<Arc<Switch>>,
 }
 
 /// A UE's IPv6 prefix, as the UE IP Address IE of a PDI names it (TS 29.244
@@ -2707,6 +2757,8 @@ pub struct DataPlaneSession {
     pub pdr_source_types: RwLock<HashMap<u16, u8>>,
     /// #2668: how many packets may still go to the SMF.
     cp_limit: crate::cp_tunnel::Limit,
+    /// #3509: the switch of the network instance, for an Ethernet PDU session.
+    pub(crate) ethernet: Option<Arc<Switch>>,
     /// #2744: this session's keys in [`SessionManager::index_remote_tunnels`]'s index.
     remote_tunnels: std::sync::Mutex<std::collections::HashSet<RemoteTunnel>>,
 }
@@ -2824,6 +2876,7 @@ impl DataPlaneSession {
             pdr_teids: Default::default(),
             pdr_source_types: RwLock::new(HashMap::new()),
             cp_limit: Default::default(),
+            ethernet: None,
             remote_tunnels: Default::default(),
         }
     }
@@ -3582,7 +3635,7 @@ impl PacketTuple {
     }
 
     /// Check if this packet matches an IpfwRule
-    fn matches_rule(&self, rule: &nextgcore_ipfw::IpfwRule) -> bool {
+    pub(crate) fn matches_rule(&self, rule: &nextgcore_ipfw::IpfwRule) -> bool {
         let in_prefix = |addr: &[u32; 4], m: &nextgcore_ipfw::IpAddrMask| {
             (0..4).all(|i| addr[i] & m.mask[i] == m.addr[i] & m.mask[i])
         };
@@ -3662,7 +3715,7 @@ impl DataPlaneSession {
         packet: Option<&PacketTuple>,
         pkt_qfi: Option<u8>,
     ) -> Option<(Option<u32>, Arc<[u32]>, Vec<u32>, Option<u8>)> {
-        self.find_pdr(Some(source_interface), packet, pkt_qfi, |_| true)
+        self.find_pdr(Some(source_interface), Inner::Ip(packet), pkt_qfi, |_| true)
             .map(|m| (m.far_id, m.qer_ids, m.urr_ids, m.outer_header_removal))
     }
 
@@ -3693,9 +3746,13 @@ impl DataPlaneSession {
         packet: Option<&PacketTuple>,
         pkt_qfi: Option<u8>,
     ) -> Option<TunnelMatch> {
+        self.match_tunnel(teid, Inner::Ip(packet), pkt_qfi)
+    }
+
+    fn match_tunnel(&self, teid: u32, inner: Inner, pkt_qfi: Option<u8>) -> Option<TunnelMatch> {
         let tunnels = self.pdr_teids.read().unwrap().clone();
         let on_session_teid = teid == self.ul_teid || !tunnels.values().any(|t| *t == teid);
-        self.find_pdr(None, packet, pkt_qfi, |p| match tunnels.get(&p.pdr_id) {
+        self.find_pdr(None, inner, pkt_qfi, |p| match tunnels.get(&p.pdr_id) {
             Some(own) => {
                 *own == teid
                     && matches!(
@@ -3710,7 +3767,33 @@ impl DataPlaneSession {
     /// The PDR a downlink packet from the data network matches (TS 29.244 §8.2.24:
     /// Source Interface Core).
     fn match_downlink(&self, packet: Option<&PacketTuple>) -> Option<TunnelMatch> {
-        self.find_pdr(Some(SRC_INTF_CORE), packet, None, |_| true)
+        self.find_pdr(Some(SRC_INTF_CORE), Inner::Ip(packet), None, |_| true)
+    }
+
+    /// The same for a frame, from N6 or from another PDU session (#3509).
+    fn match_downlink_frame(&self, frame: &Frame) -> Option<TunnelMatch> {
+        self.find_pdr(Some(SRC_INTF_CORE), Inner::Frame(frame), None, |_| true)
+    }
+
+    /// #3509: tell the switch which addresses the uplink PDRs leave to the UE.
+    pub(crate) fn allow_sources(&self) {
+        let Some(switch) = &self.ethernet else {
+            return;
+        };
+        let pdrs = self.pdrs.read().unwrap();
+        let uplink = pdrs
+            .iter()
+            .filter(|p| p.source_interface == SRC_INTF_ACCESS);
+        let filters = uplink.map(|p| p.ethernet_filters.as_deref());
+        switch.set_session(self.upf_seid, crate::ethernet::allowed_sources(filters));
+    }
+
+    /// The packet, a frame in an Ethernet PDU session, for a debug line.
+    fn describe(&self, pkt: &[u8]) -> String {
+        match &self.ethernet {
+            Some(_) => format!("a frame of {}B", pkt.len()),
+            None => describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref()),
+        }
     }
 
     /// The QFI of the QoS flow a matched downlink packet belongs to.
@@ -3721,10 +3804,18 @@ impl DataPlaneSession {
     fn find_pdr(
         &self,
         source_interface: Option<u8>,
-        packet: Option<&PacketTuple>,
+        inner: Inner,
         pkt_qfi: Option<u8>,
         eligible: impl Fn(&DataPlanePdr) -> bool,
     ) -> Option<TunnelMatch> {
+        let ip;
+        let (packet, frame) = match inner {
+            Inner::Ip(packet) => (packet, None),
+            Inner::Frame(frame) => {
+                ip = frame.ip();
+                (ip.as_ref(), Some(frame))
+            }
+        };
         let pdrs = self.pdrs.read().unwrap();
         // PDRs are sorted by precedence (lower = higher priority)
         for pdr in pdrs.iter() {
@@ -3752,6 +3843,15 @@ impl DataPlaneSession {
                     None => continue,
                 }
             }
+            let mut names_vlan = false;
+            if let Some(frame) = frame {
+                let downlink = pdr.source_interface != SRC_INTF_ACCESS;
+                let filters = pdr.ethernet_filters.as_deref();
+                match crate::ethernet::matching(filters, frame, packet, downlink) {
+                    Some(names) => names_vlan = names,
+                    None => continue,
+                }
+            }
             return Some(TunnelMatch {
                 pdr_id: pdr.pdr_id,
                 source_interface: pdr.source_interface,
@@ -3759,6 +3859,7 @@ impl DataPlaneSession {
                 qer_ids: pdr.qer_ids.clone(),
                 urr_ids: pdr.urr_ids.clone(),
                 outer_header_removal: pdr.outer_header_removal,
+                names_vlan,
             });
         }
         None
@@ -4246,6 +4347,8 @@ pub struct DataPlane {
     pub(crate) settle_limit: std::time::Duration,
     /// The running workers. For the lock order see [`crate::workers`].
     pub(crate) running: RwLock<Vec<crate::workers::Worker>>,
+    /// #3509: the network instances with Ethernet.
+    switches: Vec<Arc<Switch>>,
 }
 
 /// Data plane statistics
@@ -4276,6 +4379,8 @@ pub struct DataPlaneStats {
     drop_last_logged_ms: [AtomicU64; DropReason::COUNT],
     /// Origin of `drop_last_logged_ms`.
     epoch: std::time::Instant,
+    /// #3509: whether the UPF has Ethernet. Without it the metrics are those of before.
+    ethernet: AtomicBool,
 }
 
 /// Why the data plane dropped a packet (#1345). Each [`DataPlaneStats::record_drop`]
@@ -4337,11 +4442,28 @@ pub enum DropReason {
     UlLinkLocal,
     /// More packets of one session for the SMF than `cp_tunnel::PER_SECOND` (#2668).
     CpLimit,
+    /// A frame that is cut off, comes from no single MAC address, or is for one that no bridge
+    /// forwards (#3509, IEEE 802.1Q §8.6.3).
+    EthMalformed,
+    /// A frame whose source address another interface has and keeps (#3509): it is one of the
+    /// allowed ones of another session, or addresses are pinned.
+    EthSourceTaken,
+    /// A frame with one more source address than a session may have (#3509).
+    EthAddressLimit,
+    /// A frame with one more address that moved to its session than may in a minute (#3509).
+    EthMoveLimit,
+    /// One more frame for all than a session, or N6, may send in a second (#3509).
+    EthFloodLimit,
+    /// A frame for an address behind the interface it came from, or that no other interface
+    /// may have (#3509).
+    EthNoPort,
 }
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 29;
+    /// Those from here on are for Ethernet PDU sessions alone.
+    const FIRST_ETHERNET: usize = DropReason::EthMalformed as usize;
 
     /// Every reason, in `as usize` order.
     pub const ALL: [DropReason; DropReason::COUNT] = [
@@ -4368,6 +4490,12 @@ impl DropReason {
         DropReason::QueueFull,
         DropReason::UlLinkLocal,
         DropReason::CpLimit,
+        DropReason::EthMalformed,
+        DropReason::EthSourceTaken,
+        DropReason::EthAddressLimit,
+        DropReason::EthMoveLimit,
+        DropReason::EthFloodLimit,
+        DropReason::EthNoPort,
     ];
 
     /// The `reason` label in the stats line and on `/metrics`.
@@ -4396,6 +4524,12 @@ impl DropReason {
             DropReason::QueueFull => "queue_full",
             DropReason::UlLinkLocal => "ul_link_local",
             DropReason::CpLimit => "cp_limit",
+            DropReason::EthMalformed => "eth_malformed",
+            DropReason::EthSourceTaken => "eth_source_taken",
+            DropReason::EthAddressLimit => "eth_address_limit",
+            DropReason::EthMoveLimit => "eth_move_limit",
+            DropReason::EthFloodLimit => "eth_flood_limit",
+            DropReason::EthNoPort => "eth_no_port",
         }
     }
 }
@@ -4563,7 +4697,11 @@ impl DataPlaneStats {
         out.push_str(&format!(
             "# HELP {name} User-plane packets dropped by the data plane, by cause; the reasons sum to upf_dataplane_dropped_packets_total\n# TYPE {name} counter\n"
         ));
+        let ethernet = self.ethernet.load(Ordering::Relaxed);
         for reason in DropReason::ALL {
+            if !ethernet && reason as usize >= DropReason::FIRST_ETHERNET {
+                break;
+            }
             out.push_str(&format!(
                 "{name}{{reason=\"{}\"}} {}\n",
                 reason.label(),
@@ -4597,6 +4735,7 @@ impl Default for DataPlaneStats {
             drops_by_reason: std::array::from_fn(|_| AtomicU64::new(0)),
             drop_last_logged_ms: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             epoch: std::time::Instant::now(),
+            ethernet: AtomicBool::new(false),
         }
     }
 }
@@ -4712,6 +4851,7 @@ impl DataPlane {
             workers: 1,
             settle_limit: crate::workers::SETTLE_LIMIT,
             running: RwLock::default(),
+            switches: Vec::new(),
         }
     }
 
@@ -4893,6 +5033,23 @@ impl DataPlane {
 
         log::info!("Data plane initialized");
         Ok(())
+    }
+
+    /// Give network instances Ethernet (#3509), before the data plane runs.
+    pub fn set_switches(&mut self, switches: Vec<Switch>) {
+        let any = !switches.is_empty();
+        self.stats.ethernet.store(any, Ordering::Relaxed);
+        self.switches = switches.into_iter().map(Arc::new).collect();
+    }
+
+    pub fn switches(&self) -> &[Arc<Switch>] {
+        &self.switches
+    }
+
+    /// The switch of a network instance, if it has Ethernet.
+    pub(crate) fn switch(&self, network: &str) -> Option<Arc<Switch>> {
+        let mut switches = self.switches.iter();
+        switches.find(|s| s.network() == network).cloned()
     }
 
     /// Bind the IPv4 GTP-U socket and take its address as the N3 address (#2208:
@@ -5204,9 +5361,29 @@ impl DataPlane {
 
         // --- PDR matching (uplink: source_interface = Access), on the tunnel the
         // G-PDU arrived on (#583) ---
-        let pkt_tuple = PacketTuple::from_ip_packet(ip_payload);
+        // #3509: in an Ethernet PDU session the payload is a frame.
+        let frame = match &session.ethernet {
+            None => None,
+            Some(switch) => match Frame::parse(ip_payload) {
+                Some(frame) => Some((switch, frame)),
+                None => {
+                    self.stats.record_drop(DropReason::EthMalformed, || {
+                        format!("UL TEID 0x{:x}: {payload_len}B", header.teid)
+                    });
+                    return;
+                }
+            },
+        };
+        let pkt_tuple = match &frame {
+            None => PacketTuple::from_ip_packet(ip_payload),
+            Some((_, frame)) => frame.ip(),
+        };
+        let inner = match &frame {
+            None => Inner::Ip(pkt_tuple.as_ref()),
+            Some((_, frame)) => Inner::Frame(frame),
+        };
         let pkt_qfi = extract_qfi_from_gtp_header(pkt);
-        let matched = session.match_tunnel_pdr(header.teid, pkt_tuple.as_ref(), pkt_qfi);
+        let matched = session.match_tunnel(header.teid, inner, pkt_qfi);
         // #1450: a PDR with Source Interface Core detecting on an F-TEID of its own is
         // an I-UPF's downlink from the PSA over N9 (TS 23.501 §5.6.4).
         // #2668: one with Source Interface CP-function has what the SMF sends to the UE.
@@ -5253,6 +5430,7 @@ impl DataPlane {
         }
 
         let dscp_to_apply: Option<u8>;
+        let mut route = None;
         if let Some(TunnelMatch {
             pdr_id,
             far_id,
@@ -5324,6 +5502,28 @@ impl DataPlane {
                 return;
             }
 
+            // #3509: the anchor of an Ethernet PDU session. Its frames went by the rules, so
+            // their source is one the UE may use; a frame that goes nowhere is not charged.
+            if let Some((switch, frame)) = frame
+                .as_ref()
+                .filter(|_| !downlink && !to_cp && onward.is_none())
+            {
+                let port = Port::Session(session.upf_seid);
+                let received = match frame.payload.len() > TUN_MTU as usize {
+                    true => Err(DropReason::Oversize),
+                    false => switch.receive(port, frame, std::time::Instant::now()),
+                };
+                match received {
+                    Ok(to) => route = Some(to),
+                    Err(reason) => {
+                        self.stats.record_drop(reason, || {
+                            format!("UL SEID 0x{:x}: {payload_len}B", session.upf_seid)
+                        });
+                        return;
+                    }
+                }
+            }
+
             // Record URR usage AND honour its verdict (#80, TS 29.244 §5.2.2.2.2).
             //
             // The return value used to be discarded here and at the DL site, which is
@@ -5386,6 +5586,16 @@ impl DataPlane {
                     describe_tuple(pkt_tuple.as_ref())
                 )
             });
+            return;
+        }
+
+        if let (Some((switch, frame)), Some(route)) = (&frame, route) {
+            session.ul_packets.fetch_add(1, Ordering::Relaxed);
+            session.ul_bytes.fetch_add(payload_len, Ordering::Relaxed);
+            self.stats.ul_packets.fetch_add(1, Ordering::Relaxed);
+            let ul_bytes = &self.stats.ul_bytes;
+            ul_bytes.fetch_add(payload_len, Ordering::Relaxed);
+            self.forward_frame(switch, ip_payload, frame, route).await;
             return;
         }
 
@@ -5541,38 +5751,132 @@ impl DataPlane {
             }
         };
 
+        self.to_ue(&session, pkt, dl_pkt_tuple.as_ref(), &m, gtpu)
+            .await;
+    }
+
+    /// Handle a frame that came from N6 in the network instance of `switch` (#3509).
+    pub(crate) async fn handle_downlink_frame(
+        &self,
+        switch: &Switch,
+        bytes: &[u8],
+        gtpu: &TokioUdpSocket,
+    ) {
+        let frame = Frame::parse(bytes).ok_or(DropReason::EthMalformed);
+        let received = frame.and_then(|frame| {
+            if frame.payload.len() > TUN_MTU as usize {
+                return Err(DropReason::Oversize);
+            }
+            let route = switch.receive(Port::N6, &frame, std::time::Instant::now())?;
+            Ok((frame, route))
+        });
+        match received {
+            Ok((frame, route)) => {
+                self.forward_frame_on(switch, bytes, &frame, route, gtpu)
+                    .await
+            }
+            Err(reason) => self
+                .stats
+                .record_drop(reason, || format!("DL frame of {}B", bytes.len())),
+        }
+    }
+
+    /// Send a frame of a PDU session where `route` says.
+    async fn forward_frame(&self, switch: &Switch, bytes: &[u8], frame: &Frame<'_>, route: Route) {
+        if let Some(gtpu) = &self.gtpu_socket {
+            self.forward_frame_on(switch, bytes, frame, route, gtpu)
+                .await;
+        }
+    }
+
+    async fn forward_frame_on(
+        &self,
+        switch: &Switch,
+        bytes: &[u8],
+        frame: &Frame<'_>,
+        route: Route,
+        gtpu: &TokioUdpSocket,
+    ) {
+        let (n6, sessions, flooded) = match route {
+            Route::To(Port::N6) => (true, Vec::new(), false),
+            Route::To(Port::Session(seid)) => (false, vec![(seid, true)], false),
+            Route::Flood { n6, sessions } => (n6, sessions, true),
+        };
+        let mut sent = n6;
+        if n6 {
+            if let Err(e) = switch.write(bytes) {
+                self.stats
+                    .record_drop(DropReason::TunWriteError, || format!("a frame: {e}"));
+            }
+        }
+        for (seid, in_vlan) in sessions {
+            let Some(session) = self.sessions.find_by_seid(seid) else {
+                continue;
+            };
+            let Some(m) = session.match_downlink_frame(frame) else {
+                continue;
+            };
+            // A flooded frame goes to the sessions of its VLAN: those with a filter that names
+            // it, and those that use it.
+            if !in_vlan && !m.names_vlan {
+                continue;
+            }
+            sent = true;
+            self.to_ue(&session, bytes, None, &m, gtpu).await;
+        }
+        if !sent {
+            let reason = match flooded {
+                true => DropReason::EthNoPort,
+                false => DropReason::NoPdrMatch,
+            };
+            self.stats
+                .record_drop(reason, || format!("a frame of {}B", bytes.len()));
+        }
+    }
+
+    /// Send a packet that matched the PDR `m` to the UE of `session`, as its QERs and its FAR
+    /// have it. `tuple` is for a log line.
+    async fn to_ue(
+        &self,
+        session: &DataPlaneSession,
+        pkt: &[u8],
+        tuple: Option<&PacketTuple>,
+        m: &TunnelMatch,
+        gtpu: &TokioUdpSocket,
+    ) {
+        let payload_len = pkt.len() as u64;
         // Every QER of the PDR gates the packet (#1672); QFI, RQI, PPI.
         if let Some(qid) = session.check_qer_gates(&m.qer_ids, false, payload_len) {
             self.stats.record_drop(DropReason::QerGate, || {
                 format!(
                     "DL SEID 0x{:x} QER {qid}: {}",
                     session.upf_seid,
-                    describe_tuple(dl_pkt_tuple.as_ref())
+                    describe_tuple(tuple)
                 )
             });
             return;
         }
         // #2668: a packet for the UE that the SMF asked for (TS 29.244 §5.3.3).
         let to_cp = m.far_id.is_some_and(|f| session.cp_tunnel(f).is_some());
-        if to_cp && !self.may_go_to_cp(&session, dl_pkt_tuple.as_ref()) {
+        if to_cp && !self.may_go_to_cp(session, tuple) {
             return;
         }
         match session.dl_route(m.far_id) {
             DlRoute::Send { teid, addr } => {
-                self.send_downlink(&session, pkt, gtpu, (teid, addr), &m)
+                self.send_downlink(session, pkt, gtpu, (teid, addr), m)
                     .await;
             }
-            DlRoute::Drop => self.drop_downlink(&session, DropReason::FarDrop, m.far_id, pkt),
+            DlRoute::Drop => self.drop_downlink(session, DropReason::FarDrop, m.far_id, pkt),
             // #1345: a forwarding FAR with no Outer Header Creation follows the
             // session's tunnel, and before the N2 response there is none (an
             // establishment without a gNB F-TEID). Dropped and named, before the URR
             // charges it.
             DlRoute::NoEndpoint => {
-                self.drop_downlink(&session, DropReason::NoDlEndpoint, m.far_id, pkt)
+                self.drop_downlink(session, DropReason::NoDlEndpoint, m.far_id, pkt)
             }
             DlRoute::Buffer { far_id, bar_id, .. } => {
-                let flow = (far_id, session.dl_qfi(&m));
-                self.buffer_downlink(&session, flow, m.pdr_id, bar_id, pkt)
+                let flow = (far_id, session.dl_qfi(m));
+                self.buffer_downlink(session, flow, m.pdr_id, bar_id, pkt)
                     .await;
             }
         }
@@ -5606,7 +5910,7 @@ impl DataPlane {
             format!(
                 "DL SEID 0x{:x} FAR {far_id:?}: {}",
                 session.upf_seid,
-                describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
+                session.describe(pkt)
             )
         });
     }
@@ -5645,7 +5949,7 @@ impl DataPlane {
                     format!(
                         "DL SEID 0x{:x} URR {exhausted_urr:?}: {}",
                         session.upf_seid,
-                        describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
+                        session.describe(pkt)
                     )
                 });
                 if let (true, Some(urr_id)) = (outcome.needs_report(), exhausted_urr) {
@@ -5702,7 +6006,7 @@ impl DataPlane {
                             "DL SEID 0x{:x} to {gnb_addr} TEID 0x{dl_teid:x}, no IPv6 GTP-U \
                              socket (--gtpu-addr6): {}",
                             session.upf_seid,
-                            describe_tuple(PacketTuple::from_ip_packet(pkt).as_ref())
+                            session.describe(pkt)
                         )
                     });
                     return false;
@@ -5860,8 +6164,10 @@ impl DataPlane {
         };
         let mut sent = 0usize;
         for (seq, pkt) in self.dl_buffers.peek(upf_seid) {
-            let tuple = PacketTuple::from_ip_packet(&pkt);
-            let m = session.match_downlink(tuple.as_ref());
+            let m = match &session.ethernet {
+                None => session.match_downlink(PacketTuple::from_ip_packet(&pkt).as_ref()),
+                Some(_) => Frame::parse(&pkt).and_then(|f| session.match_downlink_frame(&f)),
+            };
             let route = m.as_ref().map(|m| session.dl_route(m.far_id));
             match (route, &m) {
                 (Some(DlRoute::Buffer { far_id, nocp, .. }), Some(m)) => {
@@ -5942,6 +6248,7 @@ impl DataPlane {
         // Create default PDRs: uplink (Access->Core) and downlink (Core->Access)
         let mut pdrs = vec![
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 1,
                 precedence: 100,
                 source_interface: SRC_INTF_ACCESS,
@@ -5953,6 +6260,7 @@ impl DataPlane {
                 qfis: Vec::new(),
             },
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 2,
                 precedence: 100,
                 source_interface: SRC_INTF_CORE,
@@ -6034,7 +6342,7 @@ impl DataPlane {
         qfi: Option<u8>,
         rules: EstablishedRules,
     ) -> Arc<DataPlaneSession> {
-        let session = DataPlaneSession::new_empty(
+        let mut session = DataPlaneSession::new_empty(
             upf_seid, smf_seid, ue_ip, ul_teid, dl_teid, gnb_addr, None, qfi,
         );
         *session.ue_ipv6.write().unwrap_or_else(|e| e.into_inner()) = ue_ipv6;
@@ -6045,6 +6353,7 @@ impl DataPlane {
             qers,
             urrs,
             bars,
+            ethernet,
         } = rules;
         pdrs.sort_by_key(|p| p.precedence);
         let counts = (pdrs.len(), fars.len(), qers.len(), urrs.len());
@@ -6057,6 +6366,8 @@ impl DataPlane {
         *session.qers.write().unwrap_or_else(|e| e.into_inner()) = qers;
         *session.urrs.write().unwrap_or_else(|e| e.into_inner()) = urrs;
         *session.bars.write().unwrap_or_else(|e| e.into_inner()) = bars;
+        session.ethernet = ethernet;
+        session.allow_sources();
         let published = self.sessions.add_session(session);
         log::info!(
             "Added data plane session: SEID={upf_seid:#x}, SMF_SEID={smf_seid:#x}, UE={ue_ip:?}, \
@@ -6145,6 +6456,9 @@ impl DataPlane {
             self.with_transport_delay(|m| m.remove_session(upf_seid));
         }
         self.sessions.forget_ul_teids(upf_seid);
+        for switch in &self.switches {
+            switch.remove_session(upf_seid);
+        }
         let removed = self.sessions.remove_session_by_seid(upf_seid);
         // After the session is gone: `buffer_downlink` looks for it after its push.
         self.dl_buffers.clear(upf_seid);
@@ -8174,6 +8488,7 @@ mod tests {
         q3.set_qfi(9);
         let session = session_with_qers_1685(vec![q1, q2, q3, DataPlaneQer::new(4)]);
         let pdr = |id: u16, qers: &[u32]| DataPlanePdr {
+            ethernet_filters: None,
             pdr_id: id,
             precedence: u32::from(id),
             source_interface: SRC_INTF_ACCESS,
@@ -8246,6 +8561,7 @@ mod tests {
     #[test]
     fn test_match_pdr_wildcard_no_sdf_matches() {
         let session = make_test_session(vec![DataPlanePdr {
+            ethernet_filters: None,
             pdr_id: 1,
             precedence: 100,
             source_interface: SRC_INTF_ACCESS,
@@ -8274,6 +8590,7 @@ mod tests {
         let mut rule = nextgcore_ipfw::IpfwRule::default();
         rule.proto = 17; // UDP only
         let session = make_test_session(vec![DataPlanePdr {
+            ethernet_filters: None,
             pdr_id: 1,
             precedence: 50,
             source_interface: SRC_INTF_ACCESS,
@@ -8303,6 +8620,7 @@ mod tests {
         rule.proto = 17; // SDF: UDP only
         let session = make_test_session(vec![
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 1,
                 precedence: 50,
                 source_interface: SRC_INTF_ACCESS,
@@ -8314,6 +8632,7 @@ mod tests {
                 qfis: Vec::new(),
             },
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 2,
                 precedence: 100,
                 source_interface: SRC_INTF_ACCESS,
@@ -8343,6 +8662,7 @@ mod tests {
     fn test_match_pdr_precedence_order() {
         let session = make_test_session(vec![
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 2,
                 precedence: 100,
                 source_interface: SRC_INTF_ACCESS,
@@ -8354,6 +8674,7 @@ mod tests {
                 qfis: Vec::new(),
             },
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 1,
                 precedence: 50,
                 source_interface: SRC_INTF_ACCESS,
@@ -8375,6 +8696,7 @@ mod tests {
     #[test]
     fn test_match_pdr_wrong_source_interface_no_match() {
         let session = make_test_session(vec![DataPlanePdr {
+            ethernet_filters: None,
             pdr_id: 1,
             precedence: 100,
             source_interface: SRC_INTF_ACCESS,
@@ -8480,6 +8802,7 @@ mod tests {
         // Session with a downlink (Core) PDR + Forward FAR to Access carrying
         // the gNB tunnel, exactly as installed after PFCP modification.
         let session = make_test_session(vec![DataPlanePdr {
+            ethernet_filters: None,
             pdr_id: 2,
             precedence: 100,
             source_interface: SRC_INTF_CORE,
@@ -8539,6 +8862,7 @@ mod tests {
     #[test]
     fn test_downlink_does_not_match_access_pdr() {
         let session = make_test_session(vec![DataPlanePdr {
+            ethernet_filters: None,
             pdr_id: 2,
             precedence: 100,
             source_interface: SRC_INTF_CORE,
@@ -8679,6 +9003,7 @@ mod tests {
     fn test_match_pdr_qfi_mismatch_skips_pdr() {
         let session = make_test_session(vec![
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 1,
                 precedence: 50,
                 source_interface: SRC_INTF_ACCESS,
@@ -8690,6 +9015,7 @@ mod tests {
                 qfis: vec![5],
             },
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 2,
                 precedence: 100,
                 source_interface: SRC_INTF_ACCESS,
@@ -8714,6 +9040,7 @@ mod tests {
         let mut rule = nextgcore_ipfw::IpfwRule::default();
         rule.proto = 17;
         let session = make_test_session(vec![DataPlanePdr {
+            ethernet_filters: None,
             pdr_id: 1,
             precedence: 50,
             source_interface: SRC_INTF_ACCESS,
@@ -9046,6 +9373,7 @@ mod tests {
         session.pdrs.write().unwrap().insert(
             0,
             DataPlanePdr {
+                ethernet_filters: None,
                 pdr_id: 0x55,
                 precedence: 10,
                 source_interface: SRC_INTF_ACCESS,
@@ -13310,19 +13638,39 @@ mod tests {
             "{DROPS_BY_REASON_METRIC}{{reason=\"unknown_teid\"}} 2"
         )));
         assert!(prom.contains(&format!("{DROPS_BY_REASON_METRIC}{{reason=\"dl_ipv6\"}} 1")));
-        // Every reason has a series from the first scrape, zero included.
+        // Every reason has a series from the first scrape, zero included; those for Ethernet
+        // (#3509) only in a UPF that has it.
+        let has = |prom: &str, r: DropReason| {
+            let series = format!("{DROPS_BY_REASON_METRIC}{{reason=\"{}\"}}", r.label());
+            prom.contains(&series)
+        };
+        stats.ethernet.store(true, Ordering::Relaxed);
+        let with_ethernet = stats.render_prometheus();
         for r in DropReason::ALL {
-            assert!(
-                prom.contains(&format!(
-                    "{DROPS_BY_REASON_METRIC}{{reason=\"{}\"}}",
-                    r.label()
-                )),
-                "{r:?}"
-            );
+            assert_eq!(has(&prom, r), !r.label().starts_with("eth_"), "{r:?}");
+            assert!(has(&with_ethernet, r), "{r:?}");
         }
         assert!(prom.contains(&format!(
             "{DROPS_BY_REASON_METRIC}{{reason=\"no_session\"}} 0"
         )));
+    }
+
+    /// #3509: a line about a frame has none of its addresses, nor octets of them read as an IP
+    /// packet.
+    #[test]
+    fn a_frame_is_logged_without_its_addresses_3509() {
+        let mut session = DataPlaneSession::new_empty(1, 2, None, 3, 4, NO_DL_ENDPOINT, None, None);
+        let packet = [
+            [0x45, 0, 0, 40, 0, 0, 0, 0, 64, 17],
+            [7; 10],
+            [9; 10],
+            [9; 10],
+        ]
+        .concat();
+        assert!(session.describe(&packet).contains("7.7.7.7"));
+        let (n6, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        session.ethernet = Some(Arc::new(Switch::new("lab", Default::default(), n6.into())));
+        assert_eq!(session.describe(&packet), "a frame of 40B");
     }
 
     /// #1345 item 4: the BUFF decision and the enqueue are not atomic with the
@@ -13444,6 +13792,7 @@ mod tests {
             session.pdrs.write().unwrap().insert(
                 0,
                 DataPlanePdr {
+                    ethernet_filters: None,
                     pdr_id: 12,
                     precedence: 1,
                     source_interface: SRC_INTF_CORE,
