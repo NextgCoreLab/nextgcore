@@ -134,6 +134,7 @@ impl NgapServer {
         if registered && integrity_protected {
             // The UE's own request: it goes on without this network, so nothing of its
             // registration stays in use from the refused cell.
+            let reject = self.protect_reject(amf_ue_ngap_id, &reject);
             self.deliver_nas_best_effort(
                 association_id,
                 amf_ue_ngap_id,

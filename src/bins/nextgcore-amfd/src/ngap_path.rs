@@ -8790,26 +8790,7 @@ impl NgapServer {
                                 stored.eea,
                                 stored.eia
                             );
-                            // Security Mode Reject (#23), then abort the
-                            // registration and release the UE context.
-                            //
-                            // The FIRST of the two sends is best-effort as well (#359):
-                            // this is the only refusal path in the file that emits two NAS
-                            // messages, so a `?` on the Security Mode Reject skipped the
-                            // Registration Reject AND the release. Bidding-down is an
-                            // ATTACK signal, which makes it the worst arm to abandon
-                            // half-applied.
-                            let reject = gmm_build::build_security_mode_reject(
-                                GmmCause::UeSecurityCapabilitiesMismatch,
-                            );
-                            self.deliver_nas_best_effort(
-                                association_id,
-                                amf_ue_ngap_id,
-                                ran_ue_ngap_id,
-                                &reject,
-                                "the Security Mode Reject",
-                            )
-                            .await;
+                            // The registration ends with #23.
                             let reg_reject = gmm_build::build_registration_reject(
                                 GmmCause::UeSecurityCapabilitiesMismatch,
                             );
@@ -18334,6 +18315,41 @@ impl NgapServer {
         })?
     }
 
+    /// `nas`, a message that ends a procedure, as the UE accepts it: once the secure exchange
+    /// of NAS messages is established on the connection, the UE discards what is not
+    /// protected (TS 24.501 §4.4.4.2). Before, and when it is protected already, as it is.
+    ///
+    /// Until the SECURITY MODE COMPLETE after another authentication the UE is on the 5G NAS
+    /// security context of before (§5.4.2.5), which the rollback keeps.
+    fn protect_reject<'a>(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        nas: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        if nas.get(1) != Some(&security_header::PLAIN_NAS_MESSAGE) {
+            return nas.into();
+        }
+        let under_kept = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if !s.secure_exchange {
+                return None;
+            }
+            let kept = s.reauth_rollback.as_mut().filter(|r| r.authenticated);
+            Some(kept.map(|kept| {
+                nas_security::nas_5gs_security_encode(
+                    &mut kept.context.amf_ue,
+                    nas,
+                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                )
+            }))
+        });
+        let protected = match under_kept.flatten() {
+            None => return nas.into(),
+            Some(Some(protected)) => protected,
+            Some(None) => self.protect_nas(amf_ue_ngap_id, nas),
+        };
+        protected.map_or(nas.into(), Into::into)
+    }
+
     /// Build a Downlink NAS Transport NGAP PDU and send it.
     /// Returns the NGAP PDU bytes for retransmission arming.
     async fn send_nas_pdu(
@@ -19585,11 +19601,12 @@ impl NgapServer {
         nas_reject: &[u8],
         nas_cause: u8,
     ) -> Result<()> {
+        let nas_reject = self.protect_reject(amf_ue_ngap_id, nas_reject);
         self.deliver_nas_best_effort(
             association_id,
             amf_ue_ngap_id,
             ran_ue_ngap_id,
-            nas_reject,
+            &nas_reject,
             "the NAS reject",
         )
         .await;
@@ -19621,7 +19638,8 @@ impl NgapServer {
             })
             .unwrap_or(true);
         if keep {
-            self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, reject)
+            let reject = self.protect_reject(amf_ue_ngap_id, reject);
+            self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
                 .await?;
             return Ok(());
         }
@@ -28981,6 +28999,8 @@ mod tests {
     mod plain_5gmm_gate_tests;
     mod poll_wake_tests;
     mod positioning_reach_tests;
+    /// #3473: a reject on a connection whose NAS messages are secured.
+    mod protected_reject_tests;
     mod racs_handler_tests;
     mod racs_mapping_tests;
     /// #2797: the SBI calls of a registration, off the NGAP task.

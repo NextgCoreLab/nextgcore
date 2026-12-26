@@ -825,9 +825,7 @@ pub fn build_registration_reject_with_backoff(
 
 /// Build Security Mode Reject message (TS 24.501 Section 8.2.27).
 ///
-/// Sent as a plain NAS message when the AMF aborts the security-mode procedure,
-/// e.g. on detection of a UE-security-capabilities mismatch / bidding-down
-/// attack (TS 33.501 Section 6.7.2 → 5GMM cause #23).
+/// The UE sends it, and the AMF does not: the tests build the one of a UE with it.
 pub fn build_security_mode_reject(gmm_cause: GmmCause) -> Vec<u8> {
     // nas-06 Phase 1: encoded via nextgcore-nas (plain header + mandatory 5GMM cause).
     // Byte-identical to the prior hand-rolled output; locked by
