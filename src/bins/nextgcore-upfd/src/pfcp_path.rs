@@ -2536,6 +2536,9 @@ impl PfcpServer {
         // answer the same report again.
         if matches!(cause, 66..=69) || cause == PfcpCause::ServiceNotSupported as u8 {
             content.downlink = None;
+            for usage in &mut content.usage {
+                usage.macs = Default::default();
+            }
         }
         {
             // Under the session table, so a deletion's final report has it (#842).
@@ -5928,7 +5931,7 @@ impl PfcpServer {
                     urr_id: r.urr_id,
                     ur_seqn: r.ur_seqn,
                     trigger,
-                    volume_measurement: Some(crate::n4_build::VolumeMeasurement {
+                    volume_measurement: r.volume.then_some(crate::n4_build::VolumeMeasurement {
                         total_volume: Some(r.total_bytes),
                         uplink_volume: Some(r.ul_bytes),
                         downlink_volume: Some(r.dl_bytes),
@@ -5942,6 +5945,7 @@ impl PfcpServer {
                     time_of_first_packet: times.3,
                     time_of_last_packet: times.4,
                     query_urr_reference: None,
+                    macs: Default::default(),
                 }
             })
             .collect()
@@ -6331,6 +6335,11 @@ impl PfcpServer {
                         time_quota: true,
                         ..Default::default()
                     },
+                    UrrReportReason::MacAddresses => Default::default(),
+                };
+                let trigger = crate::n4_build::UsageReportTrigger {
+                    mac_addresses_reporting: !r.macs.is_empty(),
+                    ..trigger
                 };
 
                 let times = report_time_ies(&r.times);
@@ -6338,7 +6347,7 @@ impl PfcpServer {
                     urr_id: r.urr_id,
                     ur_seqn: r.ur_seqn,
                     trigger,
-                    volume_measurement: Some(crate::n4_build::VolumeMeasurement {
+                    volume_measurement: r.volume.then_some(crate::n4_build::VolumeMeasurement {
                         total_volume: Some(r.total_bytes),
                         uplink_volume: Some(r.ul_bytes),
                         downlink_volume: Some(r.dl_bytes),
@@ -6352,6 +6361,7 @@ impl PfcpServer {
                     time_of_first_packet: times.3,
                     time_of_last_packet: times.4,
                     query_urr_reference: None,
+                    macs: r.macs.clone(),
                 }
             })
             .collect();
@@ -6471,6 +6481,7 @@ impl PfcpServer {
                 time_of_first_packet: times.3,
                 time_of_last_packet: times.4,
                 query_urr_reference: None,
+                macs: Default::default(),
             }],
             ..Default::default()
         };
@@ -12479,6 +12490,8 @@ mod tests {
                 dl_pkts: 1,
                 trigger,
                 times: Default::default(),
+                macs: Default::default(),
+                volume: true,
             };
 
         // ---- PERIO ----
