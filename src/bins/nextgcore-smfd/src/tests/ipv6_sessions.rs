@@ -15,6 +15,7 @@ use std::time::Duration;
 
 const POOLS: &str = "[{subnet: 10.60.0.0/16}, {subnet: '2001:db8:7::/48'}]";
 const BOTH: &str = "[{dnn: internet, allowed: [IPV4V6]}]";
+const EITHER: &str = "[{dnn: internet, allowed: [IPV4, IPV6]}]";
 const V6_ONLY: &str = "[{dnn: internet, allowed: [IPV6]}]";
 use policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
 
@@ -113,7 +114,28 @@ fn accepted(resp: &SbiResponse) -> (u8, Option<u8>, Vec<u8>) {
     (n1[4] & 7, cause, n1[at + 2..at + 2 + len].to_vec())
 }
 
-#[derive(Debug, PartialEq)]
+/// Whether a reject has the back-off timer of a shortage: 30 to 62 s, in units of 2 s.
+fn short_timer(resp: &SbiResponse) -> bool {
+    let n1 = part(resp, "n1SmMsg").unwrap();
+    n1.len() == 8 && n1[5..7] == [0x37, 1] && n1[7] >> 5 == 0b011 && n1[7] & 0x1F >= 15
+}
+
+/// The shortages counted so far: IPv4 addresses, prefixes, tunnels.
+fn shortages() -> [u64; 3] {
+    let mut out = String::new();
+    crate::session_metrics::render(&mut out);
+    let of = |why: session_types::Shortage| {
+        let series = format!(
+            "smf_session_ip_shortages_total{{reason=\"{}\"}} ",
+            why.name()
+        );
+        let line = out.lines().find_map(|l| l.strip_prefix(&series));
+        line.unwrap().parse().unwrap()
+    };
+    session_types::Shortage::ALL.map(of)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Is {
     /// The type, and the cause when it is not what the UE asked for.
     Made(u8, Option<u8>),
@@ -139,6 +161,7 @@ async fn a_session_gets_the_type_it_may_have_2668() {
     let all = "IPV4 IPV6 IPV4V6";
     let not_supported = |cause| Refused(403, "PDUTYPE_NOT_SUPPORTED", cause);
     let not_subscribed = |cause| Refused(403, "PDUTYPE_DENIED", cause);
+    let not_now = Refused(500, "INSUFFICIENT_RESOURCES", 26);
     let (v4, v6, both, no_type) = (Some(IPV4), Some(IPV6), Some(IPV4V6), None);
     let cases = [
         // The DNN has IPv4 alone without an entry.
@@ -153,17 +176,18 @@ async fn a_session_gets_the_type_it_may_have_2668() {
         (V6_ONLY, true, all, both, Made(IPV6, Some(51))),
         (V6_ONLY, true, all, no_type, Made(IPV6, None)),
         (V6_ONLY, true, all, v4, not_supported(51)),
-        // An older UPF.
-        (BOTH, false, all, both, Made(IPV4, Some(50))),
+        (EITHER, true, all, both, Made(IPV4, None)),
+        (EITHER, true, all, v6, Made(IPV6, None)),
+        // An older UPF, or one that has not shown its tunnel to work yet. That is no limit of
+        // the DNN: no #50, but what the subscription does not allow lasts.
+        (BOTH, false, all, both, Made(IPV4, None)),
         (BOTH, false, all, v4, Made(IPV4, None)),
-        (BOTH, false, all, v6, not_supported(50)),
-        (
-            V6_ONLY,
-            false,
-            all,
-            v6,
-            Refused(500, "INSUFFICIENT_RESOURCES", 26),
-        ),
+        (BOTH, false, all, v6, not_now),
+        (V6_ONLY, false, all, v6, not_now),
+        (V6_ONLY, false, all, both, not_now),
+        (V6_ONLY, false, all, v4, not_supported(51)),
+        (BOTH, false, "IPV4", both, Made(IPV4, Some(50))),
+        (BOTH, false, "IPV6", both, not_now),
         // The subscription narrows it, and does not widen it.
         (BOTH, true, "IPV4", both, Made(IPV4, Some(50))),
         (BOTH, true, "IPV4", v6, not_subscribed(50)),
@@ -187,6 +211,7 @@ async fn a_session_gets_the_type_it_may_have_2668() {
         let resp = handle_sm_context_create(&request).await;
         let Made(kind, cause) = expected else {
             let (status, error, gsm) = outcome(&resp);
+            assert_eq!(short_timer(&resp), expected == not_now, "{what}");
             assert_eq!(
                 Refused(status, leaked(error), gsm.unwrap()),
                 expected,
@@ -239,8 +264,7 @@ fn leaked(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
-/// Without a free prefix there is no session, also none with IPv4; and one that the UPF does
-/// not take leaves nothing behind.
+/// A session that the UPF does not take leaves nothing behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_create_leaves_no_prefix_2668() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
@@ -248,36 +272,12 @@ async fn a_failed_create_leaves_no_prefix_2668() {
     let _seeded = crate::context::SeededState::track();
     let stand_in = stand_in::associated_upf().await;
     smf_context_init(64, 256, 512);
-    let pools = "[{subnet: 10.60.0.0/16}, {subnet: '2001:db8:7::/63'}]";
-    let _config = Configured::new(pools, BOTH);
+    let _config = Configured::new(POOLS, BOTH);
     let tunnel = tunnel_to(&stand_in.client, true).await;
     let supi = "imsi-001010000026691";
     let make = |psi| {
         let request = create(supi, psi, Some(IPV4V6), "INITIAL_REQUEST");
         async move { handle_sm_context_create(&request).await }
-    };
-
-    assert_eq!(make(5).await.status, 201);
-    assert_eq!(in_use(), (1, vec![prefix(1)]));
-    let none_left = outcome(&make(6).await);
-    let insufficient = "INSUFFICIENT_RESOURCES".to_string();
-    assert_eq!(none_left, (500, insufficient, Some(26)));
-    assert_eq!(in_use(), (1, vec![prefix(1)]));
-    let (reference, _) = super::session_release::contexts_of(supi).remove(0);
-    assert_eq!(
-        handle_sm_context_release(&reference, None).await.status,
-        204
-    );
-    assert_eq!(in_use(), (0, vec![]));
-    // It rests before the next UE gets it.
-    assert_eq!(make(7).await.status, 500);
-    side_effects_settled().await;
-
-    drop(_config);
-    let _config = Configured::new(pools, BOTH);
-    let tunnel = {
-        drop(tunnel);
-        tunnel_to(&stand_in.client, true).await
     };
     // The UPF gives no F-TEID for what comes from the SMF.
     stand_in.omit_router_end(true);
@@ -287,6 +287,167 @@ async fn a_failed_create_leaves_no_prefix_2668() {
     super::session_release::until("the session is deleted", settled).await;
     assert_eq!(tunnel.open_for_test().1, 0);
     assert!(super::session_release::contexts_of(supi).is_empty());
+}
+
+/// When there is no prefix, or no IPv4 address, the UE gets the other one without a cause, and
+/// can ask for the missing one in a session of its own: refused for a short time, then made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_gets_the_other_ip_version_later_2668() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let stand_in = stand_in::associated_upf().await;
+    smf_context_init(64, 256, 512);
+    // One prefix, and five IPv4 addresses.
+    let _config = Configured::new(
+        "[{subnet: 10.60.0.0/29}, {subnet: '2001:db8:7::/63'}]",
+        BOTH,
+    );
+    let _tunnel = tunnel_to(&stand_in.client, true).await;
+    let make = |ue: u32, psi, kind| {
+        let request = create(
+            &format!("imsi-0010100000267{ue:02}"),
+            psi,
+            Some(kind),
+            "INITIAL_REQUEST",
+        );
+        async move { handle_sm_context_create(&request).await }
+    };
+    let release = |ue: u32| async move {
+        let supi = format!("imsi-0010100000267{ue:02}");
+        let (reference, _) = super::session_release::contexts_of(&supi).remove(0);
+        assert_eq!(
+            handle_sm_context_release(&reference, None).await.status,
+            204
+        );
+    };
+    let before = shortages();
+    let since = || {
+        let now = shortages();
+        [0, 1, 2].map(|n| now[n] - before[n])
+    };
+
+    assert_eq!(accepted(&make(1, 5, IPV4V6).await).0, IPV4V6);
+    let alone = accepted(&make(2, 5, IPV4V6).await);
+    assert_eq!((alone.0, alone.1), (IPV4, None));
+    assert_eq!(since(), [0, 1, 0]);
+    let refused = make(2, 6, IPV6).await;
+    let insufficient = "INSUFFICIENT_RESOURCES".to_string();
+    assert_eq!(outcome(&refused), (500, insufficient.clone(), Some(26)));
+    assert!(short_timer(&refused));
+    assert_eq!(since(), [0, 2, 0]);
+    assert_eq!(in_use(), (2, vec![prefix(1)]));
+
+    // The operator adds a subnet.
+    let one_prefix = |subnet: &str| {
+        let subnets = serde_yaml::from_str::<Vec<_>>(&format!("[{{subnet: '{subnet}'}}]"));
+        let subnets = address_pools::parse(&subnets.unwrap(), true).unwrap().1;
+        smf_self().write().unwrap().ipv6_pool = ipv6_pools::Ipv6Pools::new(&subnets);
+    };
+    one_prefix("2001:db8:8::/63");
+    let beside = accepted(&make(2, 6, IPV6).await);
+    assert_eq!((beside.0, beside.1), (IPV6, None));
+    let mut both = super::session_release::contexts_of("imsi-001010000026702");
+    both.sort_by_key(|(_, b)| b.psi);
+    let types = [&both[0].1, &both[1].1].map(|b| (b.pdu_session_type, b.ue_ipv6.is_some()));
+    assert_eq!(types, [(IPV4, false), (IPV6, true)]);
+
+    // The other way round: no IPv4 address, and then neither.
+    one_prefix("2001:db8:9::/63");
+    for ue in 3..=5 {
+        assert_eq!(accepted(&make(ue, 5, IPV4).await).0, IPV4);
+    }
+    let alone = accepted(&make(6, 5, IPV4V6).await);
+    assert_eq!((alone.0, alone.1), (IPV6, None));
+    assert_eq!(since(), [1, 2, 0]);
+    let refused = make(7, 5, IPV4V6).await;
+    assert_eq!(outcome(&refused), (500, insufficient, Some(26)));
+    assert!(short_timer(&refused));
+    assert_eq!(since(), [2, 3, 0]);
+    assert!(super::session_release::contexts_of("imsi-001010000026707").is_empty());
+    release(3).await;
+    assert_eq!(accepted(&make(6, 6, IPV4).await).0, IPV4);
+    side_effects_settled().await;
+}
+
+/// A session with IPv6 goes to a UPF that can serve it, also when others go elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_with_ipv6_gets_a_upf_that_has_the_tunnel_2668() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let mut upfs = Vec::new();
+    for port in [9, 10, 11] {
+        let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        upfs.push(PfcpClient::associated_for_test(socket.clone(), at).await);
+    }
+    pfcp_path::set_global_pool(upfs.clone());
+    let _config = Configured::new(POOLS, BOTH);
+    let tunnel = tunnel_to(&upfs[0], false).await;
+    let chosen = || async { router_side().await.map(|r| r.upf.peer()) };
+    assert_eq!(chosen().await, None);
+    tunnel.works_for_test(&upfs[2], true).await;
+    assert_eq!(chosen().await, Some(upfs[2].peer()));
+    // The one that every session gets, once it can.
+    tunnel.works_for_test(&upfs[0], true).await;
+    assert_eq!(chosen().await, Some(upfs[0].peer()));
+    upfs[0].set_assoc_state_for_test(false, None, None).await;
+    assert_eq!(chosen().await, Some(upfs[2].peer()));
+    pfcp_path::clear_global_upf_for_test();
+}
+
+/// A UPF that is lost confirms no deletion: the prefixes of its sessions, and of a deletion
+/// that it has not confirmed, are kept until its next association, and rest from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prefix_of_a_lost_upf_rests_from_its_next_association_2668() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let stand_in = stand_in::associated_upf().await;
+    smf_context_init(64, 256, 512);
+    let _config = Configured::new(POOLS, BOTH);
+    let _tunnel = tunnel_to(&stand_in.client, true).await;
+    let supi = "imsi-001010000026694";
+    for psi in [5, 6] {
+        let request = create(supi, psi, Some(IPV4V6), "INITIAL_REQUEST");
+        assert_eq!(handle_sm_context_create(&request).await.status, 201);
+    }
+    side_effects_settled().await;
+    // One is released while the UPF hears nothing.
+    let contexts = super::session_release::contexts_of(supi);
+    let (of_5, six) = contexts.iter().partition::<Vec<_>, _>(|(_, b)| b.psi == 5);
+    let deleted = of_5[0].1.ue_ipv6.unwrap();
+    let live = six[0].1.ue_ipv6.unwrap();
+    let seid = smf_n4_seid_for(&of_5[0].0);
+    drop(n4_release::Deletion::begin(seid, 7, of_5[0].1.ue_address()));
+    complete_sm_context_release(&of_5[0].0);
+    assert_eq!(in_use().1.len(), 2);
+
+    n4_release::sessions_lost(&stand_in.client, "a test");
+    stand_in.client.teardown_association("a test").await;
+    complete_sm_context_release(&six[0].0);
+    let resting = || {
+        let ctx = smf_self();
+        let ctx = ctx.read().unwrap();
+        let mut resting: Vec<_> = ctx.ipv6_pool.resting().into_iter().map(|r| r.0).collect();
+        resting.sort();
+        resting
+    };
+    let mut both = vec![deleted, live];
+    both.sort();
+    // The IPv4 addresses are free, as before.
+    assert_eq!(in_use(), (0, both.clone()));
+    assert!(resting().is_empty());
+    let kept = n4_release::snapshot();
+    assert_eq!(kept.iter().filter(|p| p.away).count(), 2);
+    let mut out = String::new();
+    n4_release::render(&mut out);
+    assert!(out.contains("\nsmf_n4_deletions_unconfirmed 0\n"), "{out}");
+
+    stand_in.client.associate().await.unwrap();
+    assert_eq!((in_use(), resting()), ((0, vec![]), both));
+    assert!(n4_release::snapshot().iter().all(|p| !p.away));
 }
 
 fn u32_of(v: Option<&[u8]>) -> u32 {

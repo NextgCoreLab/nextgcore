@@ -1342,6 +1342,12 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         psi,
                         pti: 0,
                         pdu_session_type: crate::policy::pdu_session_type::IPV4,
+                        either_ip_allowed: crate::session_types::Allowed::configured(
+                            &ctx.session_types,
+                            &dnn,
+                            Some((sess.s_nssai.sst, sd_hex.as_deref())),
+                        )
+                        .has_either(),
                         ssc_mode: 1,
                         ue_ip,
                         ue_ipv6: None,

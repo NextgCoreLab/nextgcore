@@ -175,20 +175,21 @@ impl SubscribedSmData {
         }
     }
 
-    /// The type of the session (#2731, [`Allowed::select`]), of those that this SMF has for
-    /// it: `allowed`.
-    pub fn select_type(
+    /// The types that the session may have (#2731): those subscribed, of what this SMF has for
+    /// it (`configured`). `Err` when the UE asks for another one.
+    pub fn allowed_types(
         &self,
-        allowed: Allowed,
+        configured: Allowed,
         requested: Option<u8>,
-    ) -> Result<(u8, Option<u8>), SmDataError> {
+    ) -> Result<Allowed, SmDataError> {
         let subscribed = Allowed::subscribed(&self.pdu_session_types);
-        let selected = allowed.and(subscribed).select(requested);
+        let allowed = configured.and(subscribed);
         // When the two have none in common, the subscription says what the UE may ask for.
-        selected.map_err(|cause| {
+        let why = |cause: Option<u8>| {
             let cause = cause.or_else(|| subscribed.select(requested).err().flatten());
             SmDataError::PduTypeNotSubscribed(cause)
-        })
+        };
+        allowed.select(requested).map(|_| allowed).map_err(why)
     }
 
     /// The SSC mode of the session (#2731): the one the UE asked for (`requested`, 0 for
@@ -286,8 +287,8 @@ pub enum SmDataError {
     DnnNotSubscribed,
     /// No session of the type is subscribed; the 5GSM cause says which one is.
     PduTypeNotSubscribed(Option<u8>),
-    /// No IPv6 prefix is free (#2668).
-    NoPrefix,
+    /// Neither of the addresses that it may have is there now (#2668).
+    NoAddressLeft,
     /// The SSC mode is not subscribed; `allowed` is what the UE may ask for.
     SscNotSubscribed { allowed: u8 },
     /// Integrity protection is required (#2666) and the UE has none on NR.

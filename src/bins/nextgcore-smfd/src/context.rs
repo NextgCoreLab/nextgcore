@@ -1614,6 +1614,9 @@ pub struct PolicyBinding {
     pub pti: u8,
     /// Selected PDU session type (TS 24.501 §9.11.4.11)
     pub pdu_session_type: u8,
+    /// Its DNN and subscription allow IPv4 and IPv6 (#2668). `false` in a file of before,
+    /// when there was IPv4 alone.
+    pub either_ip_allowed: bool,
     /// Selected SSC mode
     pub ssc_mode: u8,
     /// 0.0.0.0 for an IPv6 session.
@@ -2018,6 +2021,7 @@ impl PolicyBinding {
             psi: 0,
             pti: 0,
             pdu_session_type: 0,
+            either_ip_allowed: false,
             ssc_mode: 0,
             ue_ip: [0; 4],
             ue_ipv6: None,

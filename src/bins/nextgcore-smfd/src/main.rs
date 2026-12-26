@@ -5132,6 +5132,13 @@ fn sm_context_create_error(
     sm_context_create_error_with_n1(status, cause, &n1)
 }
 
+/// The answer to a create whose IP version is not there now (#2668). Not #50 or #51: after
+/// those the UE does not ask again before it is switched off (TS 24.501 §6.4.1.4.3).
+fn sm_context_shortage_error(psi: u8, pti: u8, to: policy::RejectTo) -> SbiResponse {
+    let n1 = policy::build_shortage_reject(psi, pti, to);
+    sm_context_create_error_with_n1(500, "INSUFFICIENT_RESOURCES", &n1)
+}
+
 /// An SmContextCreateError carrying the 5GSM message `n1` for the UE.
 fn sm_context_create_error_with_n1(status: u16, cause: &str, n1: &[u8]) -> SbiResponse {
     use nextgcore_sbi::constants::content_type;
@@ -5234,7 +5241,7 @@ fn subscription_refusal(
             "PDUTYPE_DENIED",
             cause.unwrap_or(gsm::UNKNOWN_PDU_SESSION_TYPE),
         ),
-        E::NoPrefix => (500, "INSUFFICIENT_RESOURCES", gsm::INSUFFICIENT_RESOURCES),
+        E::NoAddressLeft => return sm_context_shortage_error(psi, pti, reject_to),
         E::IntegrityRateTooLow => (
             403,
             "INTEGRITY_PROTECTED_MDR_NOT_ACCEPTABLE",
@@ -5751,7 +5758,8 @@ async fn adopt_existing_session(
             .as_deref()
             .and_then(|s| u32::from_str_radix(s, 16).ok()),
         &binding.dnn,
-        (requested != binding.pdu_session_type)
+        // Not when the other IP version was only not there at that time.
+        (requested != binding.pdu_session_type && !binding.either_ip_allowed)
             .then(|| session_types::only_allowed(binding.pdu_session_type)),
         &epco_dns,
         epco_mtu,
@@ -6294,32 +6302,26 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             }
         };
 
-    // The PDU session type (#2668): what the DNN has, less IPv6 on a UPF that has not shown its
-    // tunnel to this SMF to work. The subscription can narrow it further.
+    // The PDU session type (#2668): what the DNN has. The subscription can narrow it further.
     let configured = session_types::configured(&dnn, Some((sst, snssai_sd.as_deref())));
-    let router = match configured.has_ipv6() {
+    if let Err(cause) = configured.select(requested_type) {
+        log::warn!(
+            "PDU session type {requested_type:?} refused for DNN {dnn}: {configured:?} configured"
+        );
+        let cause = cause.unwrap_or(policy::gsm_cause::UNKNOWN_PDU_SESSION_TYPE);
+        let error = "PDUTYPE_NOT_SUPPORTED";
+        return sm_context_create_error(403, error, pdu_session_id, pti, cause, reject_to);
+    }
+    let may_have_ipv6 = configured.wants_ipv6(requested_type, false);
+    let router = match may_have_ipv6 {
         true => Box::pin(router_side()).await,
         false => None,
     };
-    let allowed = match router {
-        Some(_) => configured,
-        None => configured.ipv4_only(),
-    };
-    if let Err(cause) = allowed.select(requested_type) {
-        log::warn!(
-            "PDU session type {requested_type:?} refused for DNN {dnn}: {allowed:?} allowed, \
-             {configured:?} configured"
-        );
-        // Only IPv6 is configured, and the UPF cannot serve it now.
-        let (status, error, gsm) = match cause {
-            Some(cause) => (403, "PDUTYPE_NOT_SUPPORTED", cause),
-            None => (
-                500,
-                "INSUFFICIENT_RESOURCES",
-                policy::gsm_cause::INSUFFICIENT_RESOURCES,
-            ),
-        };
-        return sm_context_create_error(status, error, pdu_session_id, pti, gsm, reject_to);
+    let short = |why: session_types::Shortage| why.note(&dnn, sst, snssai_sd.as_deref());
+    // Only IPv6 would do, and no UPF can serve it now.
+    if router.is_none() && !configured.may_have_ipv4(requested_type) {
+        short(session_types::Shortage::Tunnel);
+        return sm_context_shortage_error(pdu_session_id, pti, reject_to);
     }
     // Authorise the requested SSC mode instead of echoing it (TS 23.502 §4.3.5).
     let selected_ssc = match authorize_ssc_mode(requested_ssc) {
@@ -6381,7 +6383,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         }
         // The UE's address, from the pool of its DNN and S-NSSAI (#2669).
         let slice = Some((sst, snssai_sd.as_deref()));
-        let wanted = allowed.may_have_ipv4(requested_type);
+        let wanted = configured.may_have_ipv4(requested_type);
         match wanted.then(|| context.ipv4_pool.allocate_for(&dnn, slice)) {
             None => ue_ip_octets = [0; 4],
             Some(Ok(addr)) => {
@@ -6392,6 +6394,12 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 // completed leaks one address; a snapshot missing an address a UE
                 // is using hands the same address to a second UE.
                 context.persist();
+            }
+            // It may do with a prefix alone.
+            Some(Err(address_pools::NoAddress::Exhausted)) if may_have_ipv6 => {
+                n4_release::log_held_addresses(context.ipv4_pool.held_after_release());
+                short(session_types::Shortage::Ipv4Address);
+                ue_ip_octets = [0; 4];
             }
             Some(Err(why)) => {
                 log::error!(
@@ -6730,23 +6738,41 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let checked = checked.and_then(|subscribed| {
         let security = up_security(subscribed.as_ref().and_then(|s| s.up_security))?;
         let Some(sub) = &subscribed else {
-            let types = allowed.select(requested_type);
-            let types = types.map_err(udm::SmDataError::PduTypeNotSubscribed)?;
-            return Ok((subscribed, selected_ssc, security, types));
+            return Ok((subscribed, selected_ssc, security, configured));
         };
-        let types = sub.select_type(allowed, requested_type)?;
+        let types = sub.allowed_types(configured, requested_type)?;
         let ssc = sub.select_ssc_mode(requested_ssc, ALLOWED_SSC_MODE_BITMAP)?;
         Ok((subscribed, ssc, security, types))
     });
-    // #2668: the session holds its prefix, and frees it when it ends.
-    let checked = checked.and_then(|checked| {
-        let (selected, _) = checked.3;
-        let prefix = (selected != policy::pdu_session_type::IPV4)
-            .then(|| allocate_prefix(registered_sess_id, &dnn, (sst, snssai_sd.as_deref())))
-            .transpose()?;
-        Ok((checked, prefix))
+    // #2668: the type, by what is allowed and what there is. The session holds its prefix, and
+    // frees it when it ends.
+    let checked = checked.and_then(|(subscribed, ssc, security, allowed)| {
+        use session_types::{Refused, Shortage};
+        let has_v4 = ue_ip_octets != [0; 4];
+        let prefix = match (allowed.wants_ipv6(requested_type, has_v4), &router) {
+            (false, _) => None,
+            (true, None) => {
+                short(Shortage::Tunnel);
+                None
+            }
+            (true, Some(_)) => {
+                let slice = (sst, snssai_sd.as_deref());
+                let prefix = allocate_prefix(registered_sess_id, &dnn, slice);
+                if prefix.is_none() {
+                    short(Shortage::Ipv6Prefix);
+                }
+                prefix
+            }
+        };
+        let chosen = allowed.choose(requested_type, has_v4, prefix.is_some());
+        let types = chosen.map_err(|why| match why {
+            Refused::NotAllowed(cause) => udm::SmDataError::PduTypeNotSubscribed(cause),
+            Refused::NoneLeft => udm::SmDataError::NoAddressLeft,
+        })?;
+        let either = allowed.has_either();
+        Ok(((subscribed, ssc, security, types, either), prefix))
     });
-    let ((subscribed, selected_ssc, up_security, types), ue_ipv6) = match checked {
+    let ((subscribed, selected_ssc, up_security, types, either_ip), ue_ipv6) = match checked {
         Ok(checked) => checked,
         Err(why) => {
             log::warn!(
@@ -7377,6 +7403,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     psi: pdu_session_id,
                     pti,
                     pdu_session_type: selected_type,
+                    either_ip_allowed: either_ip,
                     ssc_mode: selected_ssc,
                     ue_ip: ue_ip_octets,
                     ue_ipv6,
@@ -7600,12 +7627,16 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
 /// in `SmfContext::cp_n4_seids` and takes precedence over the derivation. The guard is
 /// taken and dropped inside, so callers must not hold a `cp_n4_seids` write guard.
 fn smf_n4_seid_for(sm_context_ref: &str) -> u64 {
-    let inherited = smf_self().read().ok().and_then(|ctx| {
-        ctx.cp_n4_seids
-            .read()
-            .ok()
-            .and_then(|m| m.get(sm_context_ref).copied())
-    });
+    match smf_self().read() {
+        Ok(ctx) => smf_n4_seid_in(&ctx, sm_context_ref),
+        Err(_) => context::derive_cp_n4_seid(sm_context_ref),
+    }
+}
+
+/// [`smf_n4_seid_for`] for a caller that has the context.
+fn smf_n4_seid_in(ctx: &context::SmfContext, sm_context_ref: &str) -> u64 {
+    let inherited = ctx.cp_n4_seids.read().ok();
+    let inherited = inherited.and_then(|m| m.get(sm_context_ref).copied());
     inherited.unwrap_or_else(|| context::derive_cp_n4_seid(sm_context_ref))
 }
 
@@ -10491,15 +10522,27 @@ fn complete_sm_context_release(sm_context_ref: &str) -> Option<String> {
     status_uri
 }
 
-/// The UPF for a session with IPv6 and this SMF's end of the tunnel to it, if that UPF has
-/// shown that the tunnel works (#2668).
+/// The UPF for a session with IPv6 and this SMF's end of the tunnel to it (#2668): the one
+/// that a session gets anyway, or else the least loaded one, that has shown its tunnel to work.
 async fn router_side() -> Option<RouterSide> {
     let tunnel = cp_tunnel::global()?;
-    let upf = pfcp_path::select_upf().await?;
-    let works = tunnel.works(&upf).await;
-    works.then(|| RouterSide {
+    let mut upf = None;
+    if let Some(first) = pfcp_path::select_upf().await {
+        upf = tunnel.works(&first).await.then_some(first);
+    }
+    if upf.is_none() {
+        let mut working = Vec::new();
+        for other in pfcp_path::global_pool() {
+            if tunnel.works(&other).await {
+                working.push(other);
+            }
+        }
+        let candidates = pfcp_path::upf_candidates(&working).await;
+        upf = pfcp_path::select_least_loaded(&candidates).map(|n| working[n].clone());
+    }
+    Some(RouterSide {
+        upf: upf?,
         teid: tunnel.reserve(),
-        upf,
         tunnel,
     })
 }
@@ -10509,22 +10552,16 @@ fn allocate_prefix(
     sess_id: Option<u64>,
     dnn: &str,
     (sst, sd): (u8, Option<&str>),
-) -> Result<std::net::Ipv6Addr, udm::SmDataError> {
+) -> Option<std::net::Ipv6Addr> {
     let handle = smf_self();
-    let ctx = handle.read().map_err(|_| udm::SmDataError::NoPrefix)?;
-    let prefix = (ctx.ipv6_pool.allocate_for(dnn, Some((sst, sd)))).map_err(|why| {
-        log::error!(
-            "DNN {dnn}, SST {sst}, SD {}: IPv6: {why}",
-            sd.unwrap_or("none")
-        );
-        udm::SmDataError::NoPrefix
-    })?;
+    let ctx = handle.read().ok()?;
+    let prefix = ctx.ipv6_pool.allocate_for(dnn, Some((sst, sd))).ok()?;
     let held = sess_id.and_then(|id| ctx.sess_modify(id, |s| s.set_ipv6_prefix(64, prefix)));
     if held.is_none() {
         ctx.ipv6_pool.release(prefix);
-        return Err(udm::SmDataError::NoPrefix);
+        return None;
     }
-    Ok(prefix)
+    Some(prefix)
 }
 
 /// Undo a failed SM Context Create (#78, #912 review n4): the binding, if inserted,
@@ -21931,6 +21968,7 @@ mod tests {
                         psi,
                         pti: 2,
                         pdu_session_type: policy::pdu_session_type::IPV4,
+                        either_ip_allowed: false,
                         ssc_mode: 1,
                         ue_ip: [10, 45, 0, 2],
                         ue_ipv6: None,

@@ -2624,6 +2624,17 @@ const DEFAULT_BACK_OFF_MINUTES: u8 = 10;
 /// §6.4.1.4.3 c)), and one that does not would stay without the session (#3518).
 const NETWORK_FAILURE_BACK_OFF: u8 = (0b011 << 5) | 5;
 
+/// The reject for a session whose IP version is not there now (#2668): #26 with a back-off
+/// timer of 30 to 62 s. It holds the UE back from the whole DNN (TS 24.501 §6.4.1.4.2), also
+/// from a session with the other IP version, so it is short; and it is not the same for all, so
+/// that they do not come back at once.
+pub fn build_shortage_reject(psi: u8, pti: u8, to: RejectTo) -> Vec<u8> {
+    let steps = 15 + uuid::Uuid::new_v4().as_bytes()[0] % 17;
+    let timer = (0b011 << 5) | steps; // GPRS timer 3, unit 2 s
+    let cause = gsm_cause::INSUFFICIENT_RESOURCES;
+    establishment_reject(psi, pti, cause, None, Some(timer), to)
+}
+
 /// Build a PDU Session Establishment Reject with a 5GSM cause
 /// (TS 24.501 §8.3.3 Table 8.3.3.1.1).
 ///
@@ -2719,14 +2730,6 @@ pub fn build_establishment_reject_ext(
     allowed_ssc_mode: Option<u8>,
     to: RejectTo,
 ) -> Vec<u8> {
-    let mut msg = vec![
-        0x2E,
-        psi,
-        pti,
-        gsm_message_type::ESTABLISHMENT_REJECT,
-        cause_5gsm,
-    ];
-
     // Back-off timer value (GPRS timer 3): T3396 for congestion causes.
     let back_off = match cause_5gsm {
         gsm_cause::INSUFFICIENT_RESOURCES
@@ -2737,6 +2740,24 @@ pub fn build_establishment_reject_ext(
         gsm_cause::NETWORK_FAILURE => Some(NETWORK_FAILURE_BACK_OFF),
         _ => None,
     };
+    establishment_reject(psi, pti, cause_5gsm, allowed_ssc_mode, back_off, to)
+}
+
+fn establishment_reject(
+    psi: u8,
+    pti: u8,
+    cause_5gsm: u8,
+    allowed_ssc_mode: Option<u8>,
+    back_off: Option<u8>,
+    to: RejectTo,
+) -> Vec<u8> {
+    let mut msg = vec![
+        0x2E,
+        psi,
+        pti,
+        gsm_message_type::ESTABLISHMENT_REJECT,
+        cause_5gsm,
+    ];
     if let Some(timer) = back_off.filter(|_| back_off_allowed(cause_5gsm, to)) {
         // IEI, length, value.
         msg.extend_from_slice(&[0x37, 0x01, timer]);

@@ -471,19 +471,30 @@ The subscription (`pduSessionTypes` in the UDM's `sm-data`) can take types away,
 | The UE asks for | Allowed | Answer |
 |---|---|---|
 | a type that is allowed | | that type |
-| IPv4v6 | IPv4, but not IPv4v6 | IPv4, with 5GSM cause #50 |
+| IPv4v6 | IPv4 alone | IPv4, with 5GSM cause #50 |
 | IPv4v6 | IPv6 alone | IPv6, with cause #51 |
+| IPv4v6 | IPv4 and IPv6, but not IPv4v6 | IPv4, without a cause: the UE may ask for a second session with IPv6 |
 | nothing | | IPv4, or IPv6 when that is allowed alone |
 | IPv6 | IPv4 alone | refused, cause #50 |
 | IPv4 | IPv6 alone | refused, cause #51 |
 
-**The UPF must show that it can.** No feature bit tells it, so the SMF sends a packet with a random value through each UPF and back, in a PFCP session of its own that is deleted at once. It does so after each new association, up to 5 times, 1 s apart, and every 60 s while nothing comes back. Until it has come back the UPF counts as one without IPv6: IPv6 is refused with cause #50, and IPv4v6 becomes IPv4 with cause #50. The gauge `smf_upf_cp_tunnel_works{upf="..."}` is 1 or 0 for each UPF, and the log has a line at each change.
+**The UPF must show that it can.** No feature bit tells it, so the SMF sends a packet with a random value through each UPF and back, in a PFCP session of its own that is deleted at once. It does so after each new association, up to 5 times, 1 s apart, and every 60 s while nothing comes back. Until it has come back the UPF counts as one without IPv6. With several UPFs, a session with IPv6 goes to one that has shown it. The gauge `smf_upf_cp_tunnel_works{upf="..."}` is 1 or 0 for each UPF, and the log has a line at each change.
+
+**When something is missing for a time**, the UE is not told that the DNN is without it, because it would not ask again until it is switched off:
+
+| Missing | IPv4v6 | IPv6 alone | IPv4 alone |
+|---|---|---|---|
+| a free prefix, or a UPF that has shown its tunnel | IPv4, without a cause | refused, cause #26, back-off timer of 30 to 62 s | as always |
+| a free IPv4 address | IPv6, without a cause | as always | refused, cause #26, back-off timer of 10 min |
+| both | refused, cause #26, back-off timer of 30 to 62 s | refused, the same | refused, cause #26, back-off timer of 10 min |
+
+The UE may ask for the missing one in a second session. The back-off timer holds it back from the whole DNN, also from IPv4, so it is short. `smf_session_ip_shortages_total{reason="no_ipv4_address"|"no_ipv6_prefix"|"no_upf_tunnel"}` counts these cases, and the log has a warning with the DNN and slice. Add a subnet to `smf.session`, or upgrade the UPF.
 
 - **Address.** The UE makes its own address in its /64 (SLAAC; there is no DHCPv6). The SMF sends a Router Advertisement when the user plane is activated and answers the UE's Router Solicitations. It sends none to an idle UE. After a handover to another gNB the answers go there.
 - **Limit.** A UPF passes 20 packets of one session to and from the SMF at once, then 10 a second.
 - **The SMF's port** takes packets only on TEIDs it has given out, and only from the UPF of that session.
-- **A released prefix** rests for 10 minutes after the UPF has confirmed the deletion. No other UE gets it in that time, a restart with a state file included. When no prefix is free, a session that would have IPv6 is refused with cause #26, also one with IPv4v6.
-- **State file.** The prefixes are in it. An earlier release of the SMF reads such a file but ignores the prefixes, and its next write drops them. Release the sessions with IPv6 before a downgrade.
+- **A released prefix** rests for 10 minutes after the UPF has confirmed the deletion. No other UE gets it in that time, a restart with a state file included. A UPF that restarted, or whose association was lost, confirms nothing: the prefixes of its sessions are kept until its next association, and the 10 minutes start then. [When a UPF does not come back](#when-a-upf-does-not-come-back) holds for them too.
+- **State file.** The prefixes are in it. An earlier release of the SMF reads such a file but ignores the prefixes, those that rest or wait for a UPF included, and its next write drops them. After an upgrade that follows, a prefix can be given out again without its rest. Release the sessions with IPv6 before a downgrade.
 - **5GS only.** A session with IPv6 gets no EPS bearer identity and does not move to EPS.
 
 ## User plane security (`smf.up_security`)

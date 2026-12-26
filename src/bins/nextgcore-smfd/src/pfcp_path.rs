@@ -2478,6 +2478,8 @@ impl PfcpClient {
         // so no fan-out deadline can cut them (#941 review M1).
         let epc_released =
             crate::restoration::release_epc_pdn_connections_in(reason, Some(&scope)).await;
+        // #2668: before the releases, which would let the prefixes go.
+        crate::n4_release::keep_prefixes(self, &scope.refs);
         let (notified, releases) =
             crate::restoration::begin_unrecoverable_release(reason, Some(&scope), deadline);
         {
@@ -2575,9 +2577,7 @@ impl PfcpClient {
         }
         // #2658: with nothing asked for, a new association has none of the earlier
         // sessions (TS 29.244 §6.2.6.2.2). Before it is up, so no new one is meant.
-        if !retained {
-            crate::n4_release::sessions_lost(self, "a new association without its sessions");
-        }
+        crate::n4_release::associated_anew(self, retained);
 
         {
             let mut assoc = self.assoc.write().await;

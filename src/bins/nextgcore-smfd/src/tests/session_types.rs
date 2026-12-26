@@ -45,16 +45,64 @@ fn the_type_is_one_that_is_allowed_2668() {
         (v6, Some(IPV6), Ok((IPV6, None))),
         (v6, None, Ok((IPV6, None))),
         (either, Some(IPV6), Ok((IPV6, None))),
-        (either, Some(IPV4V6), Ok((IPV4, Some(50)))),
+        (either, Some(IPV4V6), Ok((IPV4, None))),
         (both, Some(IPV4V6), Ok((IPV4V6, None))),
         (both, Some(IPV4), Ok((IPV4, None))),
         (both, Some(IPV6), Ok((IPV6, None))),
         (v4.and(v6), Some(IPV4), Err(None)),
-        // The UPF or the subscription takes IPv6 away.
+        // The subscription takes IPv6 away.
         (both.and(v4), Some(IPV4V6), Ok((IPV4, Some(50)))),
         (both.and(v4), Some(IPV6), Err(Some(50))),
     ] {
         assert_eq!(allowed.select(requested), want, "{allowed:?} {requested:?}");
+    }
+}
+
+/// What is only not there now is no limit: the accept has no cause for it, and the refusal is
+/// told from a lasting one.
+#[test]
+fn a_shortage_is_no_limit_2668() {
+    let v4 = Allowed::IPV4;
+    let v6 = Allowed::of(false, true, false);
+    let either = Allowed::of(true, true, false);
+    let both = Allowed::of(false, false, true);
+    let (all, no_v4, no_v6, none) = ((true, true), (false, true), (true, false), (false, false));
+    let short = Err(Refused::NoneLeft);
+    let limited = |cause| Err(Refused::NotAllowed(Some(cause)));
+    for (allowed, requested, there, want) in [
+        (both, Some(IPV4V6), all, Ok((IPV4V6, None))),
+        (both, Some(IPV4V6), no_v6, Ok((IPV4, None))),
+        (both, Some(IPV4V6), no_v4, Ok((IPV6, None))),
+        (both, Some(IPV4V6), none, short),
+        (both, Some(IPV6), no_v6, short),
+        (both, Some(IPV4), no_v4, short),
+        (both, None, no_v4, short),
+        (either, Some(IPV4V6), all, Ok((IPV4, None))),
+        (either, Some(IPV4V6), no_v4, Ok((IPV6, None))),
+        // Limited, whatever there is.
+        (v4, Some(IPV4V6), no_v6, Ok((IPV4, Some(50)))),
+        (v4, Some(IPV4V6), no_v4, short),
+        (v4, Some(IPV6), no_v6, limited(50)),
+        (v6, Some(IPV4V6), no_v4, Ok((IPV6, Some(51)))),
+        (v6, Some(IPV4V6), no_v6, short),
+        (v6, Some(IPV4), none, limited(51)),
+    ] {
+        let got = allowed.choose(requested, there.0, there.1);
+        assert_eq!(got, want, "{allowed:?} {requested:?} {there:?}");
+    }
+    // A prefix is taken only when it is of use.
+    for (allowed, requested, has_v4, want) in [
+        (both, Some(IPV4V6), true, true),
+        (both, Some(IPV6), false, true),
+        (both, Some(IPV4), false, false),
+        (both, None, false, false),
+        (either, Some(IPV4V6), true, false),
+        (either, Some(IPV4V6), false, true),
+        (v4, Some(IPV4V6), false, false),
+        (v4, Some(IPV6), false, false),
+    ] {
+        let got = allowed.wants_ipv6(requested, has_v4);
+        assert_eq!(got, want, "{allowed:?} {requested:?} {has_v4}");
     }
 }
 

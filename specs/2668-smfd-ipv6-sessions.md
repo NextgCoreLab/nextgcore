@@ -12,8 +12,20 @@ before, with no socket on port 2152 and no probe. The subscription narrows it (T
 
 ## The type
 
-An IPv4v6 request where only one is possible gets that one, with cause #50 or #51 in the accept
-(TS 24.501 §6.4.1.3). Any other type that is not allowed is refused with these causes.
+Two different things keep a UE from an IP version:
+
+- **Its DNN or subscription does not have it.** That lasts. An IPv4v6 request gets the other one
+  with cause #50 or #51 in the accept (TS 24.501 §6.4.1.3); a request for it alone is refused
+  with that cause. The UE does not ask again until it is switched off (§6.4.1.4.3).
+- **It is not there now:** no free prefix, no UPF with a tunnel, no free IPv4 address. An IPv4v6
+  request gets the other one without a cause, so the UE may ask for the missing one later, in a
+  session of its own. A request for it alone is refused with #26 and a back-off timer of 30 to
+  62 s, at random. The timer holds the UE back from the whole DNN, so it is short.
+
+Each shortage is counted (`smf_session_ip_shortages_total{reason}`) and logged. An IPv4 request
+without a free address keeps the 10 minutes it had.
+
+A UE that takes its session over gets no cause either if both versions are allowed.
 
 ## The prefix
 
@@ -21,8 +33,10 @@ An IPv4v6 request where only one is possible gets that one, with cause #50 or #5
 - It rests for 10 minutes after the UPF has confirmed the deletion, so that what is still on
   its way to the old UE does not reach a new one.
 - Prefixes in use and at rest are in the state file.
-- With none free, a session that would have one is refused with cause #26, IPv4v6 too: the UE
-  would keep IPv4 alone for as long as the session lives.
+- A UPF that is lost confirms nothing, and may forward for the old sessions until it deletes
+  them with its next association. So the prefixes of its sessions, and of deletions it had not
+  confirmed, are held until then (`Pending::away`), and rest from then on. IPv4 addresses are
+  freed at once, as before.
 
 ## The router
 
@@ -49,7 +63,8 @@ and a G-PDU with a random value that must come back on the TEID it was sent for,
 - The session is deleted in every case and is in no count, report or state file.
 - `smf_upf_cp_tunnel_works{upf}` and one log line per change.
 
-Without the tunnel the type is chosen as if the DNN had IPv4 only.
+A session with IPv6 gets the UPF that a session gets anyway, or if that one has no tunnel, the
+least loaded one that has.
 
 ## The other NFs (#3052)
 
@@ -64,9 +79,10 @@ The event exposure of smfd has no UE address, for IPv4 either.
 
 ## Mixed releases
 
-- Old upfd: IPv6 is refused with #50, IPv4v6 becomes IPv4 with #50.
+- Old upfd: IPv6 is refused with #26 and a short timer, IPv4v6 becomes IPv4 without a cause.
 - Old smfd, new upfd: as before.
-- An old smfd ignores the prefixes in the state file and drops them at its next write. Release
+- An old smfd ignores the prefixes in the state file, resting ones and those that wait for a UPF
+  too, and drops them at its next write. After a new upgrade their rest is forgotten. Release
   the sessions with IPv6 before a downgrade.
 
 ## Left out

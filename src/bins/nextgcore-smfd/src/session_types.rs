@@ -140,25 +140,27 @@ impl Allowed {
         self.ipv6
     }
 
-    /// Without IPv6.
-    pub fn ipv4_only(self) -> Self {
-        Self::of(self.ipv4, false, false)
-    }
-
     /// Whether the session of a request may have an IPv4 address, whatever narrows the types.
     pub fn may_have_ipv4(self, requested: Option<u8>) -> bool {
         self.ipv4 && requested != Some(pdu_session_type::IPV6)
     }
 
-    /// The type for a request, with the 5GSM cause of the accept when it is not what the UE
-    /// asked for. `Err` has the cause of the refusal; `None` in it: neither IPv4 nor IPv6
-    /// is allowed.
+    /// Whether a session may have either IP version, together or alone. If not, that lasts,
+    /// and the UE is told with cause #50 or #51 (TS 24.501 §6.4.1.3).
+    pub fn has_either(self) -> bool {
+        self.ipv4 && self.ipv6
+    }
+
+    /// The type for a request, with the 5GSM cause of the accept when the UE may not have the
+    /// other IP version either. `Err` has the cause of the refusal; `None` in it: neither IPv4
+    /// nor IPv6 is allowed.
     pub fn select(self, requested: Option<u8>) -> Result<(u8, Option<u8>), Option<u8>> {
         use pdu_session_type::{IPV4, IPV4V6, IPV6};
         const IPV4_ONLY: u8 = gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED;
         const IPV6_ONLY: u8 = gsm_cause::PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED;
         match requested {
             Some(IPV4V6) if self.ipv4v6 => Ok((IPV4V6, None)),
+            Some(IPV4V6) if self.has_either() => Ok((IPV4, None)),
             Some(IPV4V6) if self.ipv4 => Ok((IPV4, Some(IPV4_ONLY))),
             Some(IPV4V6) if self.ipv6 => Ok((IPV6, Some(IPV6_ONLY))),
             Some(IPV4) | None if self.ipv4 => Ok((IPV4, None)),
@@ -167,6 +169,77 @@ impl Allowed {
             _ if self.ipv6 => Err(Some(IPV6_ONLY)),
             _ => Err(None),
         }
+    }
+
+    /// [`Self::select`] with what there is now: an IPv4 address (`v4`), and a prefix on a UPF
+    /// that can serve it (`v6`). A request for both gets the one there is, without a cause:
+    /// the UE may ask for the other one later, in a session of its own.
+    pub fn choose(
+        self,
+        requested: Option<u8>,
+        v4: bool,
+        v6: bool,
+    ) -> Result<(u8, Option<u8>), Refused> {
+        use pdu_session_type::{IPV4, IPV4V6, IPV6};
+        let (selected, cause) = self.select(requested).map_err(Refused::NotAllowed)?;
+        match selected {
+            IPV4V6 if v4 && v6 => Ok((IPV4V6, None)),
+            IPV4 | IPV4V6 if v4 => Ok((IPV4, cause)),
+            IPV6 if v6 => Ok((IPV6, cause)),
+            _ if requested == Some(IPV4V6) && self.has_either() && v6 => Ok((IPV6, None)),
+            _ => Err(Refused::NoneLeft),
+        }
+    }
+
+    /// Whether a prefix is of use for the request, with an IPv4 address (`v4`) or without.
+    pub fn wants_ipv6(self, requested: Option<u8>, v4: bool) -> bool {
+        let with_prefix = self.choose(requested, v4, true);
+        with_prefix.is_ok_and(|(t, _)| t != pdu_session_type::IPV4)
+    }
+}
+
+/// Why a session gets no type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// Its DNN or subscription does not have it. The cause lasts: the UE does not ask again
+    /// (TS 24.501 §6.4.1.4.3). `None`: neither IP version is allowed.
+    NotAllowed(Option<u8>),
+    /// It could have it at another time.
+    NoneLeft,
+}
+
+/// Why a session goes without an IP version that it may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shortage {
+    Ipv4Address,
+    Ipv6Prefix,
+    /// No UPF has shown that its tunnel to this SMF works.
+    Tunnel,
+}
+
+impl Shortage {
+    pub const ALL: [Self; 3] = [Self::Ipv4Address, Self::Ipv6Prefix, Self::Tunnel];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ipv4Address => "no_ipv4_address",
+            Self::Ipv6Prefix => "no_ipv6_prefix",
+            Self::Tunnel => "no_upf_tunnel",
+        }
+    }
+
+    /// Count it, and tell the operator, who has to do something about it.
+    pub fn note(self, dnn: &str, sst: u8, sd: Option<&str>) {
+        crate::session_metrics::observe_shortage(self);
+        let what = match self {
+            Self::Ipv4Address => "no IPv4 address is free; add a subnet to smf.session",
+            Self::Ipv6Prefix => "no IPv6 prefix is free; add a subnet to smf.session",
+            Self::Tunnel => {
+                "no UPF has shown that its tunnel to the SMF works; see smf_upf_cp_tunnel_works"
+            }
+        };
+        let sd = sd.unwrap_or("none");
+        log::warn!("DNN {dnn}, SST {sst}, SD {sd}: a session goes without an IP version: {what}");
     }
 }
 

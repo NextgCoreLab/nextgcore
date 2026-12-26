@@ -157,7 +157,7 @@ ipv6 asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4v6 cause=none pcf=ipv4\+ipv6/64
 ipv6 dnn=ims asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
 ipv6 dnn=ims asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
 ipv6 older_upf=0
-ipv6 asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
-ipv6 asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
+ipv6 asked=ipv6 answer=500/EST-REJECT-26 type=none cause=none
+ipv6 asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=none
 ipv6 newer_upf=1
 ipv6 asked=ipv6 answer=201/EST-ACCEPT type=ipv6 cause=none
