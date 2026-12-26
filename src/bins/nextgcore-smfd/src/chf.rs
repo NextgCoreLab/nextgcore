@@ -1,0 +1,471 @@
+//! The CHF of a charging session (#2737, TS 32.255 §5.1.8, TS 23.501 §6.3.11): the one the PCF
+//! names, else the configured one, else one that the NRF lists or the SCP finds.
+//!
+//! The NRF is asked in the background ([`watch`]) and not for a session, so that no session
+//! waits for it. What it said holds while it does not answer.
+
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use nextgcore_sbi::context::global_context;
+use nextgcore_sbi::delegated::{delegates, Factor, Wanted};
+use nextgcore_sbi::error::SbiError;
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::selection::{order_profiles, Among};
+use nextgcore_sbi::subscriber::Subscriber;
+use nextgcore_sbi::types::{NfType, SbiServiceType};
+use nextgcore_sbi::uri_encode::uri_authority;
+use serde_json::{json, Value};
+
+use crate::policy::{profile_serves_snssai, valid_sd};
+
+const SERVICE: SbiServiceType = SbiServiceType::NchfConvergedcharging;
+/// TS 32.291 §6.1.3.1.
+const CHARGING_DATA: &str = "/nchf-convergedcharging/v3/chargingdata";
+/// How often the NRF is asked for the CHFs.
+const LOOK_EVERY: Duration = Duration::from_secs(30);
+/// How long no session is charged after the SCP found no CHF.
+const NONE_FOR: Duration = Duration::from_secs(60);
+
+/// The session a CHF is looked for.
+#[derive(Debug, Clone, Default)]
+pub struct Session {
+    /// None for an emergency session without a SUPI.
+    pub supi: Option<String>,
+    pub gpsi: Option<String>,
+    pub sst: u8,
+    pub sd: Option<String>,
+    /// `primaryChfAddress` of the PCF's `chargingInfo`.
+    pub named_by_pcf: Option<String>,
+}
+
+/// Where a charging session is opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Chf {
+    /// The apiRoot of its service.
+    At(String),
+    /// The SCP finds it.
+    Delegated,
+}
+
+/// Why there is no CHF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoChf {
+    None,
+    /// The NRF has not answered yet.
+    NotKnown,
+}
+
+#[derive(Default)]
+struct Known {
+    configured: Option<String>,
+    /// The NRF is asked ([`watch`]).
+    watched: bool,
+    /// Its last answer.
+    listed: Option<Vec<Value>>,
+    /// The SCP found none then.
+    scp_found_none: Option<Instant>,
+}
+
+static KNOWN: Mutex<Known> = Mutex::new(Known {
+    configured: None,
+    watched: false,
+    listed: None,
+    scp_found_none: None,
+});
+
+fn known() -> MutexGuard<'static, Known> {
+    KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The apiRoot `uri`, without a slash at its end.
+pub fn api_root(uri: &str) -> Option<String> {
+    let uri = uri.trim().trim_end_matches('/');
+    let http = uri.starts_with("http://") || uri.starts_with("https://");
+    (http && !uri.contains(['?', '#']) && nextgcore_sbi::nrf_tls::parse_nrf_uri(uri).is_some())
+        .then(|| uri.to_string())
+}
+
+/// The address the PCF names: an FQDN or an IP address, with a port or not, or a URI (TS
+/// 29.512 §5.6.2.17 has only `Uri`; a bare name is taken, too).
+fn named(address: &str) -> Option<String> {
+    match address.contains("://") {
+        true => api_root(address),
+        false => {
+            let scheme = nextgcore_sbi::security::sbi_peer_client_config(address, 0).scheme;
+            api_root(&format!("{}://{}", scheme.as_str(), address.trim()))
+        }
+    }
+}
+
+pub fn configure(uri: Option<String>) {
+    known().configured = uri;
+}
+
+/// Whether there may be a CHF for `session`. No request is made.
+pub fn may_be_there(session: &Session) -> bool {
+    let found = find(session, None);
+    say(&found);
+    found != Err(NoChf::None)
+}
+
+/// One line when it begins that sessions are charged, or that they are not.
+fn say(found: &Result<Chf, NoChf>) {
+    static SAID: AtomicU8 = AtomicU8::new(0);
+    let state = match found {
+        Ok(_) => 1,
+        Err(NoChf::None) if known().listed.as_ref().is_none_or(Vec::is_empty) => 2,
+        // There is one, but not for this session.
+        Err(_) => return,
+    };
+    if SAID.swap(state, Relaxed) == state {
+        return;
+    }
+    match state {
+        1 => log::info!("Charging: there is a CHF, new PDU sessions are charged"),
+        _ => log::info!(
+            "Charging is off: no CHF is configured (smf.charging.chf), named by the PCF, or \
+             found through the NRF; new PDU sessions are not charged"
+        ),
+    }
+}
+
+/// The CHF for `session`, another one than `not` if there is one.
+pub fn find(session: &Session, not: Option<&Chf>) -> Result<Chf, NoChf> {
+    if let Some(root) = session.named_by_pcf.as_deref().and_then(named) {
+        return Ok(Chf::At(root));
+    }
+    let known = known();
+    if let Some(root) = &known.configured {
+        return Ok(Chf::At(root.clone()));
+    }
+    if delegates() {
+        let none = known.scp_found_none.is_some_and(|t| t.elapsed() < NONE_FOR);
+        return match none {
+            true => Err(NoChf::None),
+            false => Ok(Chf::Delegated),
+        };
+    }
+    let Some(listed) = &known.listed else {
+        return Err(match known.watched {
+            true => NoChf::NotKnown,
+            false => NoChf::None,
+        });
+    };
+    let serving: Vec<Value> = (listed.iter())
+        .filter(|p| serves(p, session))
+        .cloned()
+        .collect();
+    drop(known);
+    let ordered = order_profiles(&serving, SERVICE.to_name(), Among::ByCapacity);
+    let all: Vec<Chf> = ordered.into_iter().filter_map(endpoint_of).collect();
+    let other = all.iter().find(|c| Some(*c) != not);
+    other.or(all.first()).cloned().ok_or(NoChf::None)
+}
+
+fn service_of(profile: &Value) -> Option<&Value> {
+    let services = profile["nfServices"].as_array()?;
+    services
+        .iter()
+        .find(|s| s["serviceName"] == SERVICE.to_name())
+}
+
+/// Whether a CHF serves the session by its profile: `chfInfo` (TS 29.510 §6.1.6.2.32) and the
+/// slices. What a profile does not state does not limit it.
+fn serves(profile: &Value, session: &Session) -> bool {
+    let subscriber = Subscriber {
+        supi: session.supi.as_deref(),
+        gpsi: session.gpsi.as_deref(),
+        routing_indicator: None,
+    };
+    service_of(profile).is_some()
+        && subscriber.is_served_by(profile)
+        && profile_serves_snssai(profile, None, session.sst, session.sd.as_deref())
+}
+
+fn endpoint_of(profile: &Value) -> Option<Chf> {
+    let service = service_of(profile);
+    let host = nextgcore_sbi::nf_addressing::service_host(profile, service)?;
+    let port = nextgcore_sbi::nf_addressing::service_port(service).unwrap_or(7777);
+    let scheme = nextgcore_sbi::security::sbi_peer_client_config(&host, port).scheme;
+    let prefix = service.and_then(|s| s["apiPrefix"].as_str());
+    let prefix = prefix.unwrap_or_default().trim_matches('/');
+    let authority = uri_authority(&host, port);
+    api_root(&format!("{}://{authority}/{prefix}", scheme.as_str())).map(Chf::At)
+}
+
+/// Ask the NRF for the CHFs again and again, from the start of the SMF. Without an NRF, with a
+/// configured CHF, and with an SCP that does the discovery, there is nothing to ask.
+pub fn watch() -> Option<tokio::task::JoinHandle<()>> {
+    let mut known = known();
+    if known.configured.is_some() || delegates() {
+        return None;
+    }
+    known.watched = true;
+    drop(known);
+    Some(tokio::spawn(async {
+        loop {
+            look().await;
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
+    }))
+}
+
+/// Ask the NRF once.
+pub async fn look() {
+    let Some(nrf) = global_context().get_nrf_uri().await else {
+        known().listed = Some(Vec::new());
+        return;
+    };
+    match ask(&nrf).await {
+        Ok(listed) => known().listed = Some(listed),
+        Err(why) => log::debug!("NRF discovery of a CHF failed: {why}"),
+    }
+}
+
+async fn ask(nrf: &str) -> Result<Vec<Value>, String> {
+    let config = nextgcore_sbi::nrf_tls::nrf_client_config_for_uri(nrf);
+    let client = crate::kept_client::kept_client(config.ok_or("its URI is not usable")?, None);
+    let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances");
+    request.http.set_param("target-nf-type", "CHF");
+    request.http.set_param("requester-nf-type", "SMF");
+    request.http.set_param("service-names", SERVICE.to_name());
+    let answer = client.send_request(request).await;
+    let answer = answer.map_err(|e| nextgcore_sbi::log_redact::SendFailure::of(&e).to_string())?;
+    if answer.status != 200 {
+        return Err(format!("status {}", answer.status));
+    }
+    let body = answer.http.content.as_deref().unwrap_or_default();
+    let body: Value = serde_json::from_str(body).map_err(|e| format!("no SearchResult: {e}"))?;
+    let listed = body["nfInstances"].as_array();
+    Ok(listed.ok_or("a SearchResult without nfInstances")?.clone())
+}
+
+/// Why a request has no answer.
+#[derive(Debug)]
+pub struct Failed {
+    pub why: String,
+    /// The CHF may have processed it.
+    pub perhaps_processed: bool,
+    /// The SCP found no CHF.
+    pub no_chf: bool,
+}
+
+impl Failed {
+    fn of(e: &SbiError) -> Self {
+        let no_chf = matches!(e, SbiError::NoProducer(_));
+        Self {
+            why: nextgcore_sbi::log_redact::SendFailure::of(e).to_string(),
+            perhaps_processed: !no_chf
+                && !e.is_undelivered()
+                && !matches!(e, SbiError::OverloadShed(_)),
+            no_chf,
+        }
+    }
+}
+
+/// Open a charging session (Create, TS 32.291 §5.2.2.2): the answer, and the absolute URI of
+/// what was created.
+pub async fn create(
+    chf: &Chf,
+    session: &Session,
+    body: &Value,
+) -> Result<(SbiResponse, Option<String>), Failed> {
+    let (response, root) = match chf {
+        Chf::At(root) => (
+            post(&format!("{root}{CHARGING_DATA}"), body).await?,
+            root.clone(),
+        ),
+        Chf::Delegated => {
+            let response = delegated(session, body).await?;
+            let authority = response.header.authority.clone().unwrap_or_default();
+            let scheme = nextgcore_sbi::security::sbi_peer_client_config(&authority, 0).scheme;
+            (response, format!("{}://{authority}", scheme.as_str()))
+        }
+    };
+    let location = response.http.get_header("location").map(|l| l.trim());
+    let created = location.and_then(|l| match l.starts_with('/') && !l.starts_with("//") {
+        // RFC 9110 §10.2.2: relative to the URI of the request.
+        true => {
+            let authority = root
+                .split_once("://")
+                .map(|(s, rest)| format!("{s}://{}", rest.split('/').next().unwrap_or_default()))?;
+            api_root(&format!("{authority}{l}"))
+        }
+        false => api_root(l),
+    });
+    Ok((response, created))
+}
+
+async fn delegated(session: &Session, body: &Value) -> Result<SbiResponse, Failed> {
+    let mut snssai = json!({ "sst": session.sst });
+    if let Some(sd) = session.sd.as_deref().filter(|sd| valid_sd(sd)) {
+        snssai["sd"] = sd.into();
+    }
+    let wanted = Wanted::new(NfType::Chf, SERVICE)
+        .with(Factor::Supi, session.supi.as_deref().unwrap_or_default())
+        .with(Factor::Snssais, json!([snssai]).to_string());
+    let request = request(CHARGING_DATA, body)?;
+    let client = wanted.client(crate::oauth2_client());
+    let answer = client
+        .send_request(request)
+        .await
+        .map_err(|e| Failed::of(&e));
+    let none = matches!(&answer, Err(e) if e.no_chf);
+    known().scp_found_none = none.then(Instant::now);
+    answer
+}
+
+fn request(path: &str, body: &Value) -> Result<SbiRequest, Failed> {
+    let request = SbiRequest::post(path).with_json_body(body);
+    request.map_err(|e| Failed::of(&e.into()))
+}
+
+/// POST `body` to the absolute `uri` at a CHF.
+pub async fn post(uri: &str, body: &Value) -> Result<SbiResponse, Failed> {
+    let unusable = || Failed {
+        why: "its URI is not usable".into(),
+        perhaps_processed: false,
+        no_chf: false,
+    };
+    let (_, host, port) = nextgcore_sbi::nrf_tls::parse_nrf_uri(uri).ok_or_else(unusable)?;
+    let after_scheme = uri.split_once("://").map(|(_, rest)| rest);
+    let path = after_scheme.and_then(|rest| Some(&rest[rest.find('/')?..]));
+    let config = nextgcore_sbi::security::sbi_peer_client_config(&host, port);
+    let client = crate::kept_client::kept_client(config, Some(NfType::Chf));
+    let request = request(path.ok_or_else(unusable)?, body)?;
+    client
+        .send_request(request)
+        .await
+        .map_err(|e| Failed::of(&e))
+}
+
+/// The CHFs as a test wants them; back to none when it drops.
+#[cfg(test)]
+pub(crate) struct ForTest;
+
+#[cfg(test)]
+impl ForTest {
+    pub(crate) fn configured(uri: &str) -> Self {
+        configure(Some(api_root(uri).expect("a URI")));
+        Self
+    }
+
+    /// `None`: the NRF has not answered.
+    pub(crate) fn listed(profiles: Option<Vec<Value>>) -> Self {
+        let mut known = known();
+        known.watched = true;
+        known.listed = profiles;
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForTest {
+    fn drop(&mut self) {
+        *known() = Known::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(id: &str, host: &str, more: Value) -> Value {
+        let mut profile = json!({
+            "nfInstanceId": id, "nfType": "CHF", "nfStatus": "REGISTERED",
+            "nfServices": [{
+                "serviceName": "nchf-convergedcharging", "scheme": "http",
+                "ipEndPoints": [{ "ipv4Address": host, "port": 8080 }],
+            }],
+        });
+        crate::policy::merge_patch(&mut profile, &more);
+        profile
+    }
+
+    fn session(supi: &str) -> Session {
+        Session {
+            supi: Some(supi.into()),
+            sst: 1,
+            ..Default::default()
+        }
+    }
+
+    fn host(found: Result<Chf, NoChf>) -> String {
+        match found {
+            Ok(Chf::At(root)) => root.rsplit("//").next().unwrap().to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// The PCF's comes first, then the configured one, then the listed ones that serve the
+    /// subscriber and the slice, by priority.
+    #[tokio::test]
+    async fn the_chf_is_chosen_in_order_2737() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let mine = session("imsi-001010000000007");
+        assert_eq!(
+            find(&mine, None),
+            Err(NoChf::None),
+            "neither an NRF nor a CHF"
+        );
+        let range = |start: &str, end: &str| json!({ "priority": 1, "chfInfo": { "supiRangeList": [{ "start": start, "end": end }] } });
+        let listed = vec![
+            profile("a", "192.0.2.1", json!({ "priority": 5 })),
+            profile(
+                "b",
+                "192.0.2.2",
+                range("001010000000100", "001010000000199"),
+            ),
+            profile(
+                "c",
+                "192.0.2.3",
+                json!({ "priority": 2, "sNssais": [{ "sst": 9 }] }),
+            ),
+            profile("d", "192.0.2.4", json!({ "priority": 3 })),
+            profile("e", "192.0.2.5", json!({ "priority": 0, "nfServices": [] })),
+        ];
+        let _chf = ForTest::listed(Some(listed));
+        assert_eq!(host(find(&mine, None)), "192.0.2.4:8080");
+        assert_eq!(
+            host(find(&session("imsi-001010000000150"), None)),
+            "192.0.2.2:8080"
+        );
+        let down = find(&mine, None).unwrap();
+        assert_eq!(
+            host(find(&mine, Some(&down))),
+            "192.0.2.1:8080",
+            "another one"
+        );
+        configure(api_root("http://192.0.2.9:81/x/"));
+        assert_eq!(host(find(&mine, None)), "192.0.2.9:81/x");
+        let named = |address: &str| Session {
+            named_by_pcf: Some(address.into()),
+            ..mine.clone()
+        };
+        assert_eq!(
+            host(find(&named("http://192.0.2.8:82"), None)),
+            "192.0.2.8:82"
+        );
+        assert_eq!(host(find(&named("chf.example:83"), None)), "chf.example:83");
+        assert_eq!(
+            host(find(&named("http://"), None)),
+            "192.0.2.9:81/x",
+            "no address"
+        );
+    }
+
+    /// While the NRF has not answered, there may be a CHF; once it lists none, there is none.
+    #[tokio::test]
+    async fn no_answer_of_the_nrf_is_not_no_chf_2737() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let mine = session("imsi-001010000000007");
+        let _chf = ForTest::listed(None);
+        assert_eq!(find(&mine, None), Err(NoChf::NotKnown));
+        assert!(may_be_there(&mine));
+        let _chf = ForTest::listed(Some(Vec::new()));
+        assert_eq!(find(&mine, None), Err(NoChf::None));
+        assert!(!may_be_there(&mine));
+    }
+}

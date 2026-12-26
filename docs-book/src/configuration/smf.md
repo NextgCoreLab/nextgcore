@@ -371,12 +371,43 @@ The PCF can limit how much a subscriber uses (#3157, TS 29.512 §4.2.6.5.3, feat
 
 ## Charging
 
-The SMF does not support charging: it has no interface to a CHF (N40, #2737). When the PCF has a PCC rule charged (`refChgData`, TS 29.512 §5.6.2.11), the session is accepted and the traffic of the rule is carried, but no CHF hears of its usage and no quota applies. What tells the operator:
+The SMF charges PDU sessions offline at a CHF (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). Quotas (online charging) are not supported yet: a rule with `online: true` is reported like an offline one, and nothing stops its traffic.
 
-- A warning in the log names the PCF and the DNN, once for each pair until the SMF restarts. After 256 pairs there are no more warnings.
-- `smf_pcc_rules_not_charged_total` counts each such rule of each session. A decision that both `offline` and `online` are false does not count.
+```yaml
+smf:
+  charging:
+    chf: https://chf.5gc.example:443   # optional
+    time_limit_seconds: 1800
+    volume_limit_bytes: 1000000000
+    max_condition_changes: 20
+    default_rating_group: 1            # optional
+```
 
-The PCF of this core gives each of its rules a charging decision with `offline` true, unless the subscription data says otherwise, so with it the counter rises with each session that has PCC rules. [Usage monitoring](#usage-monitoring) by the PCF does not need a CHF.
+| Key | Default | Meaning |
+|---|---|---|
+| `chf` | none | The apiRoot of the CHF. Without it the SMF asks the NRF every 30 s for the CHFs, or leaves the choice to the SCP with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`. A CHF that the PCF names (`chargingInfo`) comes first in each case. |
+| `time_limit_seconds` | 1800 | The longest time without a report of a session. 0 is no limit, as below. |
+| `volume_limit_bytes` | 1000000000 | The charged traffic of a session after which it is reported. |
+| `max_condition_changes` | 20 | How many changes of location, AMF, QoS and so on wait in containers before they are reported. |
+| `default_rating_group` | none | The rating group of traffic that has none from the PCF. Without it such traffic is not charged. |
+
+Triggers that the CHF gives in an answer replace the limits and the default triggers for that session. An unknown key or a `chf` that is not a URI stops the start.
+
+**When it is off.** Without a CHF nothing is charged, and the UPF gets no URR for it. The log has one line when that begins: `Charging is off: no CHF is configured …`. Sessions that exist when a CHF appears are not charged; new ones are.
+
+**What is reported.** The UPF counts the traffic of each rating group (and service, with `SER_ID_LEVEL`) with a URR of its own. A charging session is opened when the PDU session is established, updated when a limit or an immediate trigger is met, and ended with the PDU session. Changes of PLMN, RAT, time zone and Session-AMBR are reported at once; changes of location, AMF and QoS wait for the next report.
+
+**When the CHF is down.** Establishment does not wait for the CHF and does not fail. A request without an answer is sent again after 1 s, then 2 s and so on up to 60 s, and usage goes on being counted. After the end of the PDU session it is tried five times, about 30 s; then the last usage of the session is lost, with a warning. A stop of the SMF in this time loses it, too. With a state file, the charging of the sessions that go on survives a restart.
+
+**When the CHF refuses** a session (a 4xx such as `CHARGING_NOT_APPLICABLE`), the PDU session goes on without charging, with a warning.
+
+| Metric | Counts |
+|---|---|
+| `smf_charging_requests_failed_total` | Charging Data Requests that the CHF did not answer or did not take |
+| `smf_charging_sessions_lost_total` | PDU sessions whose last usage no CHF has taken. Any increase is usage that is not billed |
+| `smf_pcc_rules_not_charged_total` | PCC rules, for each session, that the PCF has charged and whose usage goes to no CHF. The first one for a PCF and DNN is also a warning |
+
+Not supported: roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
 
 ## P-CSCF restoration (#1398)
 

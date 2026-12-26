@@ -170,6 +170,18 @@ pub struct PccDecisions {
     /// `revalidationTime` (#2727), while the trigger `RE_TIMEOUT` is in force and until
     /// the policy was asked for (§4.2.3.4).
     pub revalidation_time: Option<String>,
+    /// #2737: the default charging method of the session (`offline`, `online`, §4.2.2.3.2)
+    /// and the CHF (`primaryChfAddress` of `chargingInfo`, §4.2.2.3.1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offline: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chf_address: Option<String>,
+    /// #2737: there was a CHF for the session when it was established, so its traffic is
+    /// counted by charging key.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub counted_for_chf: bool,
 }
 
 /// See [`PccDecisions::asked_usage`].
@@ -235,6 +247,14 @@ impl PccDecisions {
         self.apply_session_rule(json);
         if let Some(time) = json.get("revalidationTime") {
             self.revalidation_time = time.as_str().map(str::to_string);
+        }
+        // The PCF gives these once, with its first decision, and cannot change them.
+        let flag = |name: &str| json.get(name).and_then(|v| v.as_bool());
+        self.offline = self.offline.or(flag("offline"));
+        self.online = self.online.or(flag("online"));
+        if self.chf_address.is_none() {
+            let address = json["chargingInfo"]["primaryChfAddress"].as_str();
+            self.chf_address = address.filter(|a| !a.is_empty()).map(str::to_string);
         }
         let mut triggers = self.policy_ctrl_req_triggers.iter();
         if !triggers.any(|t| t == "RE_TIMEOUT") {
@@ -1662,7 +1682,7 @@ pub fn format_bitrate(bps: u64) -> String {
     }
 }
 
-fn pdu_session_type_name(t: u8) -> &'static str {
+pub(crate) fn pdu_session_type_name(t: u8) -> &'static str {
     match t {
         pdu_session_type::IPV6 => "IPV6",
         pdu_session_type::IPV4V6 => "IPV4V6",
