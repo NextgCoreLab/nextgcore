@@ -230,6 +230,26 @@ Under `recommended-first` and `nwdaf-mobility`, every PAGING carries an *Assista
 
 Each attempt is a single PDU sent to every gNB paged in that attempt, so they all receive the same value (TS 23.502 §4.2.3.3). Both values stay within INTEGER (1..16). The default `registration-area` strategy sends no Assistance Data for Paging, and its PAGING is unchanged.
 
+## Mobility restrictions
+
+The AMF enforces the restrictions of the UE's Access and Mobility Subscription data (TS 23.501 §5.3.4.1.1, #2805). They come from the UDM; the AMF has no setting for them.
+
+| Subscription data | What the AMF does |
+|---|---|
+| `forbiddenAreas`, `primaryRatRestrictions`, `ratRestrictions` | Refuses a registration there with 5GMM cause #15, or with #27 when both NR and E-UTRA are restricted. `ratRestrictions` counts only without `primaryRatRestrictions`. |
+| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session. |
+| `coreNetworkTypeRestrictions` | `5GC` is discarded, as TS 29.503 Table 6.1.6.2.4-1 asks of the AMF. |
+
+Exempt from the service area restriction:
+
+- Emergency services, which are exempt from all of these restrictions.
+- A SERVICE REQUEST of type "mobile terminated services", "emergency services", "emergency services fallback", "elevated signalling" or "high priority access" (TS 24.501 §5.6.1.5).
+- A UE with a multimedia priority (MPS) or mission critical (MCX) subscription.
+
+The specification leaves the high priority exemption to the operator. The AMF always grants it.
+
+An area is matched by its `tacs`. The AMF cannot match an `areaCode`: it logs a warning that names the member of the subscription data, and leaves the area out. An allowed area that is left out allows nothing. The same warning is given for any other value that the AMF cannot read.
+
 ## Location services
 
 - **Reaching a UE (#2827, #2828).** `Namf_MT` EnableUEReachability, and `Namf_Location` ProvideLocationInfo with `reqCurrentLoc`, page a CM-IDLE UE and answer when it is back, or when the paging has ended (25 s with the default T3513, 30 s at most). Requests for one UE at the same time share the page. EnableUEReachability answers 504 `UE_NOT_RESPONDING` when the UE does not come back, and `UE_NOT_REACHABLE` when it cannot be paged. ProvideLocationInfo then gives the last known location with `currentLoc: false`, as it does for a CM-CONNECTED UE: the AMF does not ask the gNB for a location (#2684).

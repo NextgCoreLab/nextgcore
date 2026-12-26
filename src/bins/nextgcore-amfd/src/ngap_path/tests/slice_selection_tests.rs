@@ -11,7 +11,7 @@ use super::*;
 use base64::Engine as _;
 
 /// The query parameters of an NSSF request, those that are JSON as such.
-type Query = std::collections::HashMap<String, serde_json::Value>;
+pub(super) type Query = std::collections::HashMap<String, serde_json::Value>;
 
 /// What a [`stand_in`] was asked: each slice selection, the `sNssai` of each SM context, each
 /// released one with its cause, and each count at the NSACF as `updateFlag` and SST. Of each
@@ -24,6 +24,16 @@ struct Asked {
     subscriptions: Vec<serde_json::Value>,
     released: Vec<(String, String)>,
     counts: Vec<(String, u64)>,
+}
+
+/// The Access and Mobility Subscription data with the subscribed slices `nssai`, and what
+/// `nssai` has as `amData`.
+fn am_data_of(nssai: &serde_json::Value) -> serde_json::Value {
+    let mut nssai = nssai.clone();
+    let more = nssai.as_object_mut().and_then(|n| n.remove("amData"));
+    let mut data = more.unwrap_or_else(|| serde_json::json!({}));
+    data["nssai"] = nssai;
+    data
 }
 
 /// A stand-in for every NF a registration and a session need. Its UDM answers `nssai` as the
@@ -109,7 +119,7 @@ async fn stand_in_with(
                     return SResp::no_content();
                 }
                 if uri.ends_with("/am-data") {
-                    return json(200, serde_json::json!({ "nssai": nssai }));
+                    return json(200, am_data_of(&nssai));
                 }
                 if uri.ends_with("/smf-select-data") {
                     return smf_select
@@ -230,7 +240,7 @@ async fn register(
 }
 
 /// [`register`] with a registration type (TS 24.501 §9.11.3.7).
-async fn register_as(
+pub(super) async fn register_as(
     registration_type: u8,
     id: u64,
     requested: &[SNssai],
@@ -368,7 +378,7 @@ async fn without_the_nssf_the_registration_goes_on() {
 
 /// An UL NAS TRANSPORT with a PDU SESSION ESTABLISHMENT REQUEST (PSI 5) as an initial
 /// request, and the S-NSSAI IE when there is a `slice`.
-fn establishment(slice: Option<&[u8]>, count: u8) -> Vec<u8> {
+pub(super) fn establishment(slice: Option<&[u8]>, count: u8) -> Vec<u8> {
     let sm = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
     let mut inner = vec![0x7E, 0x00, 0x67, 0x01, 0, sm.len() as u8];
     inner.extend_from_slice(&sm);
@@ -489,7 +499,7 @@ async fn a_waiting_establishment_keeps_its_slice() {
 
 /// A REGISTRATION REQUEST for an update of `registration_type`, and its Requested NSSAI, PDU
 /// session status and Uplink data status IEs when given.
-fn update_request(
+pub(super) fn update_request(
     registration_type: u8,
     requested: Option<&[SNssai]>,
     status: Option<u16>,
@@ -512,12 +522,12 @@ fn update_request(
 }
 
 /// What an update did.
-struct Updated {
-    sent: Vec<Sent>,
+pub(super) struct Updated {
+    pub(super) sent: Vec<Sent>,
     pdus: Vec<Vec<u8>>,
-    allowed: Vec<SNssai>,
+    pub(super) allowed: Vec<SNssai>,
     /// The sessions the UE still has, of PSI 1 and 2.
-    sessions: Vec<u8>,
+    pub(super) sessions: Vec<u8>,
     selections: usize,
     released: Vec<(String, String)>,
     counts: Vec<(String, u64)>,
@@ -525,7 +535,7 @@ struct Updated {
 
 impl Updated {
     /// The one REGISTRATION ACCEPT, protected.
-    fn accept(&self) -> &[u8] {
+    pub(super) fn accept(&self) -> &[u8] {
         let accepts: Vec<_> = self
             .sent
             .iter()
@@ -542,7 +552,7 @@ impl Updated {
         accepts[0]
     }
 
-    fn status(&self) -> Option<u16> {
+    pub(super) fn status(&self) -> Option<u16> {
         registration_accept_of(self.accept())
             .pdu_session_status
             .map(|p| p.psi)
@@ -559,16 +569,21 @@ impl Updated {
 /// The UE of an [`update`]. By default the record has its Access and Mobility data, the user
 /// plane of PSI 1 is up, and it has no emergency session.
 #[derive(Default, Clone, Copy)]
-struct Before {
+pub(super) struct Before {
     no_am_data: bool,
-    user_plane_down: bool,
+    pub(super) user_plane_down: bool,
     /// PSI 2 is on the emergency DNN.
-    emergency: bool,
+    pub(super) emergency: bool,
 }
 
 /// A verified update of a connected UE that registered with Requested NSSAI SST 1, has SST 1
 /// allowed, and holds PSI 1 on SST 1. It is subscribed to `nssai`.
-async fn update(id: u64, request: Vec<u8>, nssai: serde_json::Value, before: Before) -> Updated {
+pub(super) async fn update(
+    id: u64,
+    request: Vec<u8>,
+    nssai: serde_json::Value,
+    before: Before,
+) -> Updated {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_nf, port, asked) = stand_in(nssai.clone(), None).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
@@ -587,7 +602,7 @@ async fn update(id: u64, request: Vec<u8>, nssai: serde_json::Value, before: Bef
         state.amf_ue.allowed_nssai = vec![s(1)];
         state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
         state.amf_ue.nr_tai.tac = 1;
-        state.amf_ue.am_data = (!before.no_am_data).then(|| serde_json::json!({ "nssai": nssai }));
+        state.amf_ue.am_data = (!before.no_am_data).then(|| am_data_of(&nssai));
     });
     hold_session(&mut server, id, 1, &format!("one-{id}"), port);
     record_amf_session(id, 1, &format!("one-{id}"), 1, None);
