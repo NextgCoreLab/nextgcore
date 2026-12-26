@@ -5465,7 +5465,9 @@ impl SessionCreate {
                 binding.psi
             );
             let successor = self.status_uri.clone();
+            let running = SideEffectsRunning::begin();
             let released = tokio::spawn(async move {
+                let _running = running;
                 if up_connection_active(&reference) {
                     if let Some(amf_uri) = &binding.sm_context_status_uri {
                         let n2 = build_release_command_transfer();
@@ -11299,7 +11301,7 @@ fn resume_interrupted_releases() {
         );
     }
     for (reference, command) in interrupted {
-        spawn_gsm_expiry(async move { run_network_release(&reference, &command).await });
+        spawn_gsm_release(async move { run_network_release(&reference, &command).await });
     }
 }
 
@@ -11561,7 +11563,11 @@ async fn run_gsm_timer_tick() {
                 // the tick owns every other T3591/T3592 and the shutdown check, so
                 // a slow AMF (or, before the delete moved to its own task, a slow
                 // PCF) times N exhausted sessions stalled all of them.
+                // The abandon of a T3592 releases the session.
+                let releases = entry.timer_id == timer::SmfTimerId::T3592;
+                let running = releases.then(SideEffectsRunning::begin);
                 spawn_gsm_expiry(async move {
+                    let _running = running;
                     abandon_gsm_procedure(&sm_context_ref, entry.timer_id).await;
                     // #1390 review m5: the session is idle again (if it is still
                     // there): a held-back QoS Monitoring Request goes out.
@@ -11602,6 +11608,16 @@ fn spawn_gsm_expiry(work: impl std::future::Future<Output = ()> + Send + 'static
         let Ok(_permit) = gsm_expiry_permits().clone().acquire_owned().await else {
             return;
         };
+        work.await;
+    });
+}
+
+/// [`spawn_gsm_expiry`] for work that ends in a release, or can: counted from now on, also while
+/// it waits for its turn, so a graceful shutdown waits for it.
+fn spawn_gsm_release(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let running = SideEffectsRunning::begin();
+    spawn_gsm_expiry(async move {
+        let _running = running;
         work.await;
     });
 }
@@ -15462,7 +15478,9 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
         binding.supi.clone(),
         binding.psi,
     );
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         release_user_plane(&reference).await;
         match amf_uri {
             Some(amf_uri) => release_for_reactivation(&reference, &amf_uri, &supi, psi).await,
@@ -15857,7 +15875,7 @@ fn start_network_release(
         binding.psi
     );
     let reference = sm_context_ref.to_string();
-    spawn_gsm_expiry(async move { run_network_release(&reference, &command).await });
+    spawn_gsm_release(async move { run_network_release(&reference, &command).await });
 }
 
 /// The 5GSM cause (TS 24.501 §9.11.4.2) told to the UE for the PCF's
@@ -23956,9 +23974,18 @@ mod tests {
     /// Wait until no release side effects run (all spawned tasks done).
     async fn side_effects_settled() {
         drain_release_side_effects(std::time::Duration::from_secs(5)).await;
+        let left = RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
+        assert_eq!(left, 0, "releases still running after 5 s");
     }
 
-    /// A release whose task goes with its runtime, or panics, is not counted as running for
+    /// Run `work` up to its first wait, and drop it there.
+    fn poll_once(work: impl std::future::Future<Output = ()>) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = std::pin::pin!(work).as_mut().poll(&mut context);
+    }
+
+    /// A release is counted from its start, also before its task runs. One whose task goes with
+    /// its runtime, or panics, is not counted as running for
     /// ever: each later graceful shutdown, and each test that waits for the releases, would
     /// wait out its whole budget.
     #[test]
@@ -23968,7 +23995,8 @@ mod tests {
         smf_context_init(64, 256, 512);
         let running = || RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
         seed_binding("cut-off-udm", 5);
-        let spawners: [fn(); 4] = [
+        set_policy_id("cut-off-udm", "pol-cut-off");
+        let spawners: [fn(); 9] = [
             || {
                 let binding = context::PolicyBinding::snapshot_default();
                 spawn_release_side_effects("cut-off", binding)
@@ -23979,6 +24007,42 @@ mod tests {
                 let reason = r#"{"deregReason":"SMF_CONTEXT_TRANSFERRED"}"#;
                 let told = SbiRequest::post("/x").with_body(reason, "application/json");
                 crate::serving_smf_change::handle_dereg_notification("cut-off-udm", &told);
+            },
+            || {
+                let binding = lookup_policy_binding("cut-off-udm").unwrap();
+                let cause = policy::gsm_cause::REGULAR_DEACTIVATION;
+                start_network_release("cut-off-udm", &binding, cause, "test")
+            },
+            // The release that the one above recorded.
+            resume_interrupted_releases,
+            || {
+                let binding = lookup_policy_binding("cut-off-udm").unwrap();
+                assert!(restore_pcscf("cut-off-udm", &binding));
+            },
+            || {
+                let id = timer::SmfTimerId::T3592;
+                arm_gsm_timer("cut-off-udm", id, &[], "imsi-001010000000001", 5, None);
+                if let Some(t) = gsm_procedure_timers()
+                    .lock()
+                    .unwrap()
+                    .get_mut("cut-off-udm")
+                {
+                    t.attempts = u32::MAX;
+                    t.deadline = std::time::Instant::now();
+                }
+                poll_once(run_gsm_timer_tick());
+            },
+            || {
+                let n1 = policy::parse_establishment_request(&[0x2e, 5, 1, 0xc1, 0xff, 0xff]);
+                let create = SessionCreate {
+                    supi: "imsi-001010000000001".into(),
+                    psi: 5,
+                    emergency: false,
+                    existing: false,
+                    n1: n1.unwrap(),
+                    status_uri: None,
+                };
+                poll_once(create.release_replaced());
             },
         ];
         for spawn in spawners {
