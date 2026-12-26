@@ -487,9 +487,8 @@ start, and `deploy-eks.sh` had to restart dependents whose peer had moved
 requesting `kernel` from a binary built without it is a hard startup error by
 design (`ngap_path.rs:131-137`).
 
-So port 38412 is declared `protocol: UDP` throughout this overlay. That is
-correct for the matched nextgsim gNB and it is what the shipped binaries
-support.
+So port 38412 is declared `protocol: UDP` by default. That is correct for the
+matched nextgsim gNB. `N2_DTLS=true` changes it, see the next section.
 
 Two consequences worth stating plainly:
 
@@ -501,10 +500,55 @@ Two consequences worth stating plainly:
   `docker/rust/build.sh` and CI) already builds amfd and mmed that way, but a
   plain `cargo build --release` does not.
 - The Helm chart at `nextgcore/deploy/helm/` declares 38412 as `protocol: UDP`
-  for the same reason, and mounts a real config for all 10 NFs. Both gaps this
+  for the same reason (`amf.ngap.sctpBackend: kernel` makes it SCTP), and mounts a real config for all 10 NFs. Both gaps this
   section used to warn about are fixed (see #124). The chart deploys the
   **control plane only** — no gNB/UE, no monitoring — so prefer this overlay
   for a full EKS bring-up, and the chart when you want just a 5GC.
+
+## DTLS on N2 (`N2_DTLS`)
+
+Without it nothing protects N2: whoever is on the path between the gNB and the
+AMF can read keys there, and whoever reaches port 38412 can act as a gNB. TS
+33.501 §9.2 asks for DTLS over SCTP or IPsec.
+
+```bash
+N2_DTLS=true ./deploy-eks.sh                                  # any PROFILE with an AMF, any PLATFORM
+kubectl -n <ns> logs deploy/amf | grep 'is under DTLS'
+```
+
+| `N2_DTLS` | What the AMF and its gNBs get |
+|---|---|
+| `auto` (default) | what the live AMF has; `false` on a fresh install. So a plain re-run does not take the protection away. |
+| `true` | kernel SCTP, port 38412 as `protocol: SCTP`, and `mode: required` on both sides: an AMF or a gNB without DTLS is refused |
+| `false` | plain SCTP over UDP |
+
+`lib/n2_dtls.py` changes the render. Each gNB Deployment gets a certificate of
+its own, and the AMF's `amf.ngap.security.gnbs` says which gNB ID it may have.
+A render that it does not understand is refused (a second AMF, a gNB with two
+AMFs, N2 security that is configured already).
+
+- **Every node that can run the AMF or a gNB needs the `sctp` kernel module.**
+  Load it as "Node prerequisite" under PROFILE=epc describes; a container cannot
+  do it. On kind the nodes share the kernel of the Docker host, so load it there.
+  On OpenShift only a cluster administrator can (a MachineConfig with
+  `/etc/modules-load.d`, where the module is also on the default blacklist).
+  Without it the AMF does not start with the kernel backend.
+- **The network between the nodes must carry SCTP** (IP protocol 132). The security
+  groups of `cloudformation/` do, since they allow every protocol between the nodes.
+- **The images must have the `kernel-sctp` builds** of amfd and nr-gnb, as those of
+  `docker/rust/Dockerfile.builder` have.
+- **The certificates are for development.** `k8s/n2-tls-secrets.sh` makes a CA for N2
+  alone and the Secrets `n2-tls-<deployment>-<version>`. The key of the CA is
+  deleted at once. They are kept until one is missing or has less than 30 days left;
+  then all are made anew, and the AMF and the gNBs roll together. For real use put
+  certificates of the operator's PKI (TS 33.310 §6.1.3a) in Secrets with the same
+  keys (`tls.crt`, `tls.key`, `ca.crt`).
+- **IPsec instead:** where a security gateway or an encrypted pod network protects N2,
+  leave `N2_DTLS=false` and set `external_protection: true` in `amf.ngap.security` and in
+  the gNB's `n2_security`. No configuration here sets it, because none of these
+  platforms gives that protection by itself.
+
+`k8s/demo-check.sh verify-n2-dtls` checks it on running pods.
 
 ## Prerequisites
 

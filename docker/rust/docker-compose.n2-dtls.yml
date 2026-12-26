@@ -1,0 +1,56 @@
+# DTLS on N2 (TS 33.501 §9.2, RFC 6083, #2688), over kernel SCTP:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.n2-dtls.yml up -d
+#   ./e2e-test.sh --overlay n2-dtls
+#
+# The one-shot service n2-tls makes development certificates, and amf.yaml and gnb.yaml from the
+# stack's own files with `mode: required` in both. See certs/compose-n2-init.sh. The Docker host
+# needs the sctp kernel module, and the images need the kernel-sctp builds of
+# docker/rust/Dockerfile.builder. To see that N2 is under DTLS:
+#
+#   docker logs nextgcore-amf | grep 'is under DTLS'
+#
+# Port 38412 stays published as UDP by the base file, where nothing listens now: the gNB of this
+# stack uses the core network. For a gNB outside, publish 38412/sctp and give it a certificate of
+# the same CA.
+services:
+  n2-tls:
+    image: nextgcore-rust/amf:latest
+    container_name: nextgcore-n2-tls
+    user: root
+    restart: "no"
+    network_mode: none
+    entrypoint: ["bash", "/opt/n2/compose-n2-init.sh"]
+    command: []
+    healthcheck:
+      disable: true
+    volumes:
+      - ./certs/compose-n2-init.sh:/opt/n2/compose-n2-init.sh:ro
+      - ./certs/generate-n2-certs.sh:/opt/n2/generate-n2-certs.sh:ro
+      - ./configs/5gc/amf.yaml:/opt/n2/amf.yaml:ro
+      - ../../../nextgsim/config/gnb-kernel.yaml:/opt/n2/gnb.yaml:ro
+      - n2_pki:/n2/pki
+      - n2-amf:/n2/amf
+      - n2-gnb:/n2/gnb
+
+  amf:
+    # This replaces the base command, so the explicit NGAP bind is repeated (#1308).
+    command: ["-c", "/etc/nextgcore/n2/amf.yaml", "--ngap-addr", "0.0.0.0:38412", "--sctp-backend", "kernel"]
+    volumes:
+      - n2-amf:/etc/nextgcore/n2:ro
+    depends_on:
+      n2-tls:
+        condition: service_completed_successfully
+
+  gnb:
+    command: ["-c", "/etc/nextgsim-n2/gnb.yaml"]
+    volumes:
+      - n2-gnb:/etc/nextgsim-n2:ro
+    depends_on:
+      n2-tls:
+        condition: service_completed_successfully
+
+volumes:
+  n2_pki:
+  n2-amf:
+  n2-gnb:

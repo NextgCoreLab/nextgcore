@@ -147,6 +147,15 @@ identity its table row names. A certificate that does not (one issued before
 #1617, or for a changed ID or type) is re-issued, and the script says so.
 `--clean` removes everything and starts over.
 
+## N2 (DTLS between the gNB and the AMF)
+
+`generate-n2-certs.sh --out DIR amf gnb ...` makes certificates for DTLS on N2 (#2688). They
+have a CA of their own: with the CA of the SBI every NF could be a gNB. The certificate of
+`amf` is for a server only and the others for a client only, and each has one DNS name,
+`<name>.n2.example` (`N2_DOMAIN` changes the domain). They have no cRLDistributionPoints
+either. `k8s/n2-tls-secrets.sh` puts them into Secrets, and `compose-n2-init.sh` into the
+volumes of `docker-compose.n2-dtls.yml`.
+
 ## Known deviations from TS 33.310 Table 6.1.3c.3-1
 
 - **cRLDistributionPoints** is "Mandatory: TRUE" in the profile and is not
