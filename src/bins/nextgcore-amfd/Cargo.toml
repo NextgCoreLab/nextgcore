@@ -96,6 +96,9 @@ hex.workspace = true
 nextgcore-dbi = { workspace = true }
 
 [dev-dependencies]
+# The files of `amf.ngap.security` are read also in tests without `kernel-sctp` (#2688).
+nextgcore-sctp = { workspace = true, features = ["dtls"] }
+rcgen = "0.14.8"
 # #2816: EAP-AKA' between the UE and the real AUSF.
 nextgcore-ausfd = { path = "../nextgcore-ausfd" }
 # #2673: the gNB side of a real userspace association.

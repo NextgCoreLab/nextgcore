@@ -6,6 +6,7 @@
 
 pub mod app_data;
 pub mod context;
+pub mod data_restoration;
 pub mod data_store;
 pub mod event;
 pub mod metrics;

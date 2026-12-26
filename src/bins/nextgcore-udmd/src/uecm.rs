@@ -616,6 +616,34 @@ pub(crate) async fn nf_registration(
     NfRegistration::NotRegistered
 }
 
+/// An AMF that is registered for a UE.
+#[derive(Debug, Clone)]
+pub(crate) struct RegisteredAmf {
+    pub(crate) id: String,
+    /// The device that the UE uses there, when the AMF said it.
+    pub(crate) pei: Option<String>,
+}
+
+/// The AMFs that are registered for `supi`, the one over 3GPP access first. `None` when the
+/// UDR could not answer.
+pub(crate) async fn registered_amfs(supi: &str, client: &UdrClient) -> Option<Vec<RegisteredAmf>> {
+    let mut amfs = Vec::new();
+    for access in [UecmAccess::ThreeGpp, UecmAccess::Non3Gpp] {
+        let doc = read_context_resource(supi, client, access.amf_resource()).await;
+        let Some(doc) = doc.ok()? else {
+            continue;
+        };
+        let member = |name: &str| doc.get(name).and_then(Value::as_str).map(String::from);
+        if doc.get("purgeFlag").and_then(Value::as_bool) != Some(true) {
+            amfs.extend(member("amfInstanceId").map(|id| RegisteredAmf {
+                id,
+                pei: member("pei"),
+            }));
+        }
+    }
+    Some(amfs)
+}
+
 /// Build the Nudm_UECM `DeregistrationData` notification body (TS 29.503
 /// §5.3.2.3.2): `deregReason` + `accessType`. Both members are mandatory — the
 /// old AMF's dereg-notify handler keys its network-initiated deregistration on

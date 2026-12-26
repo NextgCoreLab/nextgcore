@@ -704,6 +704,13 @@ async fn main() -> Result<()> {
             if !wait_for_store || store_open::open_until(&db_uri, &shutdown).await {
                 nextgcore_metrics::nf::set_ready(true);
                 register(host, port, sbi_scheme).await;
+                // #2979: when the listener runs, as a consumer comes back at once.
+                if let Some(loss) = nextgcore_udrd::data_store::store().lost() {
+                    tokio::spawn(nextgcore_udrd::data_restoration::tell_consumers(
+                        loss,
+                        UDR_INFO.get(),
+                    ));
+                }
                 log::info!("NextGCore UDR ready");
             }
         }
@@ -3004,6 +3011,7 @@ async fn handle_provisioned_data(
 
             let mut combined = serde_json::Map::new();
             if include("AM") {
+                warn_of_unusable_info(&subscription_data);
                 combined.insert("amData".to_string(), build_am_data(&subscription_data));
             }
             if include("SMF_SEL") {
@@ -3018,7 +3026,12 @@ async fn handle_provisioned_data(
             serde_json::Value::Object(combined)
         }
         _ => match provisioned_data_set(&subscription_data, dataset) {
-            Some(data) => data,
+            Some(data) => {
+                if dataset == "am-data" {
+                    warn_of_unusable_info(&subscription_data);
+                }
+                data
+            }
             None => {
                 log::warn!("[{supi}] Unknown dataset: {dataset}");
                 return send_not_found(&format!("Unknown dataset: {dataset}"), None);
@@ -5366,7 +5379,59 @@ fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
             serde_json::json!({ "cagInfos": infos }),
         );
     }
+    for (member, provisioned) in [("sorInfo", &data.sor_info), ("upuInfo", &data.upu_info)] {
+        match provisioned
+            .as_deref()
+            .map(|text| info_for_the_ue(member, text))
+        {
+            Some(Ok(info)) => {
+                am.insert(member.to_string(), info);
+            }
+            // Not a warning: a data watch reads the record every few seconds.
+            Some(Err(why)) => log::debug!("{member} of a subscriber record left out: {why}"),
+            None => {}
+        }
+    }
     serde_json::Value::Object(am)
+}
+
+/// #2790: the `sorInfo` or `upuInfo` of the am-data for the one of a subscriber record, or
+/// why it is none. It is not protected: the UDM has the AUSF do that before it leaves
+/// (TS 33.501 §6.14.2.1, §6.15.2.1). Only what can be coded for the UE is taken, with the
+/// coding that the AUSF uses, and only the members that this UDR knows.
+fn info_for_the_ue(member: &str, provisioned: &str) -> Result<serde_json::Value, String> {
+    use nextgcore_sbi::ue_containers::{encode_steering, encode_upu_data_list};
+    // The error of the parser may show a part of the text.
+    let info: serde_json::Value =
+        serde_json::from_str(provisioned).map_err(|_| "it is not JSON".to_string())?;
+    let (content, ack) = match member {
+        "sorInfo" => ("steeringContainer", "ackInd"),
+        _ => ("upuDataList", "upuAckInd"),
+    };
+    let value = info.get(content).ok_or(format!("it has no {content}"))?;
+    let ack_ind = match info.get(ack) {
+        None => true,
+        Some(asked) => asked.as_bool().ok_or(format!("{ack} is not a boolean"))?,
+    };
+    if member == "sorInfo" {
+        encode_steering(Some(value), ack_ind)?;
+    } else {
+        encode_upu_data_list(value.as_array().ok_or("upuDataList is not an array")?)?;
+    }
+    Ok(serde_json::json!({ content: value, ack: ack_ind }))
+}
+
+/// Warn of the information for the UE in a record that this UDR cannot serve (#2790): at a
+/// read of the am-data, so once for a registration.
+fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) {
+    for (member, provisioned) in [("sorInfo", &data.sor_info), ("upuInfo", &data.upu_info)] {
+        if let Some(Err(why)) = provisioned
+            .as_deref()
+            .map(|text| info_for_the_ue(member, text))
+        {
+            log::warn!("{member} of a subscriber record is not served: {why}");
+        }
+    }
 }
 
 fn build_smf_selection_data(
@@ -5402,6 +5467,10 @@ fn build_smf_selection_data(
                             "defaultDnnIndicator".to_string(),
                             serde_json::Value::Bool(true),
                         );
+                    }
+                    // Absent means not allowed.
+                    if sess.lbo_roaming_allowed {
+                        info.insert("lboRoamingAllowed".to_string(), true.into());
                     }
                     serde_json::Value::Object(info)
                 })
@@ -5447,6 +5516,25 @@ fn arp_json(arp: &nextgcore_dbi::types::NextgcoreArp) -> serde_json::Value {
     })
 }
 
+/// The framed routes of a session as TS 29.503 `FrameRouteInfo` (§6.1.6.2.54). A route that
+/// is no prefix of the wanted IP version is left out.
+fn frame_routes(member: &str, routes: &[String]) -> Vec<serde_json::Value> {
+    let ipv4 = member == "ipv4Mask";
+    let prefix = |route: &String| {
+        let (address, length) = route.trim().split_once('/')?;
+        let address: std::net::IpAddr = address.parse().ok()?;
+        let length: u8 = length.parse().ok()?;
+        let (fits, longest) = match address {
+            std::net::IpAddr::V4(_) => (ipv4, 32),
+            // `Ipv6Prefix` has no form with a dotted IPv4 part.
+            std::net::IpAddr::V6(a) => (!ipv4 && a.to_ipv4_mapped().is_none(), 128),
+        };
+        (fits && length <= longest)
+            .then(|| serde_json::json!({ member: format!("{address}/{length}") }))
+    };
+    routes.iter().filter_map(prefix).collect()
+}
+
 fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
     let mut sm_data_list = Vec::new();
     for slice in &data.slice {
@@ -5480,7 +5568,7 @@ fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
                 // SSC-mode field in the current DB schema.  The legacy
                 // nudr_handler.rs:627 emitted the full set {1,2,3} as the
                 // documented default, which is used here. (udrd-12)
-                dnn_configs.insert(dnn.clone(), serde_json::json!({
+                let mut config = serde_json::json!({
                     "pduSessionTypes": { "defaultSessionType": pdu_type, "allowedSessionTypes": [pdu_type] },
                     "sscModes": {
                         "defaultSscMode": "SSC_MODE_1",
@@ -5488,7 +5576,17 @@ fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
                     },
                     "5gQosProfile": { "5qi": sess.qos.index, "arp": arp_json(&sess.qos.arp) },
                     "sessionAmbr": { "uplink": format_ambr(sess.ambr.uplink), "downlink": format_ambr(sess.ambr.downlink) }
-                }));
+                });
+                for (list, member, routes) in [
+                    ("ipv4FrameRouteList", "ipv4Mask", &sess.ipv4_framed_routes),
+                    ("ipv6FrameRouteList", "ipv6Prefix", &sess.ipv6_framed_routes),
+                ] {
+                    let routes = frame_routes(member, routes);
+                    if !routes.is_empty() {
+                        config[list] = routes.into();
+                    }
+                }
+                dnn_configs.insert(dnn.clone(), config);
             }
         }
         if !dnn_configs.is_empty() {
@@ -9334,6 +9432,118 @@ udr:
         );
     }
 
+    /// #2790: the information for the UE of a record is a part of the am-data when it can be
+    /// coded for the UE, and with the members that this UDR knows only.
+    #[test]
+    fn the_am_data_has_the_information_for_the_ue_2790() {
+        let served = |sor: Option<serde_json::Value>, upu: Option<serde_json::Value>| {
+            let mut data = nextgcore_dbi::types::NextgcoreSubscriptionData::new();
+            data.sor_info = sor.map(|info| info.to_string());
+            data.upu_info = upu.map(|info| info.to_string());
+            build_am_data(&data)
+        };
+        let list = json!([{"plmnId": {"mcc": "001", "mnc": "01"}, "accessTechList": ["NR"]}]);
+        let upu = json!([{"routingId": "12"}]);
+        assert_eq!(served(None, None), json!({}));
+        assert_eq!(
+            served(
+                Some(json!({"steeringContainer": list, "sorMacIausf": "00", "countersor": "0001"})),
+                Some(json!({"upuDataList": upu, "upuAckInd": false, "upuMacIausf": "00"})),
+            ),
+            json!({"sorInfo": {"steeringContainer": list, "ackInd": true},
+                "upuInfo": {"upuDataList": upu, "upuAckInd": false}})
+        );
+        // A secured packet.
+        let packet = json!({"steeringContainer": "AQID", "ackInd": true});
+        assert_eq!(
+            served(Some(packet.clone()), None),
+            json!({"sorInfo": packet})
+        );
+        for (sor, upu) in [
+            (json!({"ackInd": true}), json!({"upuAckInd": true})),
+            (json!({"steeringContainer": []}), json!({"upuDataList": []})),
+            (
+                json!({"steeringContainer": "?"}),
+                json!({"upuDataList": "12"}),
+            ),
+            (
+                json!("text"),
+                json!({"upuDataList": [{"routingId": "12345"}]}),
+            ),
+            (
+                json!({"steeringContainer": list, "ackInd": "yes"}),
+                json!({"upuDataList": upu, "upuAckInd": 1}),
+            ),
+        ] {
+            assert_eq!(
+                served(Some(sor.clone()), Some(upu.clone())),
+                json!({}),
+                "{sor} {upu}"
+            );
+        }
+    }
+
+    /// #2790: a change of the information for the UE in the record is told to who watches
+    /// the am-data, and one that cannot be coded is not served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_of_the_information_for_the_ue_is_told_2790() {
+        use nextgcore_dbi::mongodb::bson::{doc, Document};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900027901", "001019900027901");
+        let provision = |members: Document| {
+            let mut record = ambr_document(imsi, 1, 2);
+            record.extend(members);
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        let routing = |id: &str| doc! {"upu_info": {"upuDataList": [{"routingId": id}]}};
+        let info = |id: &str| json!({"upuDataList": [{"routingId": id}], "upuAckInd": true});
+        provision(doc! {});
+        let (udm, port, mut rx) = status_listener(204).await;
+        let path = data_store::provisioned_data_path(supi, "am-data");
+        let body = json!({
+            "callbackReference": format!("http://127.0.0.1:{port}/am"),
+            "monitoredResourceUris": [&path],
+        });
+        let subscriptions = "/nudr-dr/v2/subscription-data/subs-to-notify";
+        let resp = client.post_json(subscriptions, &body).await.expect("POST");
+        assert_eq!(resp.status, 201);
+        let id = json_of(&resp)["subscriptionId"].clone();
+        for (members, served, change) in [
+            (
+                routing("12"),
+                Some(info("12")),
+                json!({"op": "ADD", "path": "/upuInfo", "newValue": info("12")}),
+            ),
+            (
+                routing("34"),
+                Some(info("34")),
+                json!({"op": "REPLACE", "path": "/upuInfo", "newValue": info("34"),
+                    "origValue": info("12")}),
+            ),
+            (
+                routing("wrong"),
+                None,
+                json!({"op": "REMOVE", "path": "/upuInfo", "origValue": info("34")}),
+            ),
+        ] {
+            provision(members);
+            am_data_watch_pass().await;
+            let told = drain(&mut rx);
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0]["notifyItems"][0]["changes"], json!([change]));
+            let resp = client.get(&path).await.expect("GET");
+            assert_eq!(resp.status, 200);
+            assert_eq!(json_of(&resp).get("upuInfo"), served.as_ref());
+        }
+        let path = format!("{subscriptions}/{}", id.as_str().expect("id"));
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        am_data_watch_pass().await;
+        udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
+    }
+
     /// #2972: the members of a data change subscription are checked however the patch
     /// changes them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -12320,6 +12530,63 @@ udr:
                 dnn_info(&smf_sel, dnn).get("defaultDnnIndicator").is_none(),
                 "{dnn} must carry no indicator when the operator flagged none"
             );
+        }
+    }
+
+    /// #2974: local breakout is in the `DnnInfo` of the DNN that allows it only.
+    #[test]
+    fn a_dnn_that_allows_local_breakout_says_so_2974() {
+        let mut data = two_dnn_subscription(false);
+        let before = build_smf_selection_data(&data);
+        for dnn in ["internet", "ims"] {
+            assert_eq!(dnn_info(&before, dnn), json!({ "dnn": dnn }));
+        }
+        data.slice[0].session[1].lbo_roaming_allowed = true;
+        let after = build_smf_selection_data(&data);
+        let ims = json!({ "dnn": "ims", "lboRoamingAllowed": true });
+        assert_eq!(dnn_info(&after, "ims"), ims);
+        assert_eq!(dnn_info(&after, "internet"), json!({ "dnn": "internet" }));
+    }
+
+    /// #2974: the framed routes of a session are in its DNN configuration. What is no prefix
+    /// of the IP version of the list is left out, and a list of nothing else too.
+    #[test]
+    fn the_framed_routes_of_a_session_are_served_2974() {
+        let routes = |of: &[&str]| of.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        let mut data = two_dnn_subscription(false);
+        let before = build_sm_data(&data);
+        let session = &mut data.slice[0].session[0];
+        session.ipv4_framed_routes = routes(&[
+            "192.0.2.0/24",
+            "198.51.100.7",
+            "198.51.100.0/33",
+            "300.0.0.0/8",
+            "2001:db8::/32",
+            "lan",
+            "203.0.113.4/32",
+        ]);
+        session.ipv6_framed_routes = routes(&[
+            "2001:DB8:0:1::/64",
+            "2001:db8::/129",
+            "192.0.2.0/24",
+            "::ffff:192.0.2.0/120",
+            "2001:db8::1/128",
+        ]);
+        let other = &mut data.slice[0].session[1];
+        other.ipv4_framed_routes = routes(&["lan"]);
+        other.ipv6_framed_routes = routes(&["lan"]);
+
+        let mut wanted = before.clone();
+        let internet = &mut wanted[0]["dnnConfigurations"]["internet"];
+        internet["ipv4FrameRouteList"] =
+            json!([{ "ipv4Mask": "192.0.2.0/24" }, { "ipv4Mask": "203.0.113.4/32" }]);
+        internet["ipv6FrameRouteList"] =
+            json!([{ "ipv6Prefix": "2001:db8:0:1::/64" }, { "ipv6Prefix": "2001:db8::1/128" }]);
+        assert_eq!(build_sm_data(&data), wanted);
+        let ims = &before[0]["dnnConfigurations"]["ims"];
+        assert!(ims.is_object());
+        for list in ["ipv4FrameRouteList", "ipv6FrameRouteList"] {
+            assert!(ims.get(list).is_none(), "{list}");
         }
     }
 

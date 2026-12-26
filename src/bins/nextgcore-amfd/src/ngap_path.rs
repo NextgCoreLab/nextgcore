@@ -29,6 +29,7 @@ use crate::event::AmfEvent;
 use crate::gmm_build::{self, message_type, mobile_identity_type, security_header, GmmCause};
 use crate::gmm_handler::payload_container_type;
 use crate::gmm_sm::GmmFsm;
+use crate::n2_security::N2Dtls;
 use crate::nas_security;
 use crate::ngap_asn1;
 use crate::ngap_handler::{self, time_to_wait, NgapHandlerResult};
@@ -149,9 +150,16 @@ impl NgapTransport {
         backend: SctpBackend,
         addr: SocketAddr,
         config: SctpServerConfig,
+        dtls: Option<&N2Dtls>,
     ) -> Result<Self> {
         match backend {
             SctpBackend::Userspace => {
+                anyhow::ensure!(
+                    dtls.is_none(),
+                    "amf.ngap.security.mode: the userspace SCTP backend has no SCTP-AUTH, which \
+                     DTLS over SCTP needs (RFC 6083). Start with --sctp-backend kernel, or set \
+                     the mode to off"
+                );
                 let server = SctpServer::bind(addr, config)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to bind userspace SCTP server: {e}"))?;
@@ -160,14 +168,18 @@ impl NgapTransport {
             SctpBackend::Kernel => {
                 #[cfg(feature = "kernel-sctp")]
                 {
-                    let server = nextgcore_sctp::KernelSctpServer::bind(addr, config)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to bind kernel SCTP server: {e}"))?;
+                    let dtls = dtls.map(N2Dtls::server).transpose()?;
+                    let server =
+                        nextgcore_sctp::KernelSctpServer::bind_with_dtls(addr, config, dtls)
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!("Failed to bind kernel SCTP server: {e}")
+                            })?;
                     Ok(Self::Kernel(Box::new(server)))
                 }
                 #[cfg(not(feature = "kernel-sctp"))]
                 {
-                    let _ = (addr, config);
+                    let _ = (addr, config, dtls);
                     Err(anyhow::anyhow!(
                         "sctp_backend=kernel requested, but amfd was built without the \
                          `kernel-sctp` feature (native SCTP requires Linux + libsctp)"
@@ -212,6 +224,28 @@ impl NgapTransport {
             Self::Userspace(s) => s.refusals(),
             #[cfg(feature = "kernel-sctp")]
             Self::Kernel(s) => s.refusals(),
+        }
+    }
+
+    /// The associations that ended in DTLS, had none, were over the limit of handshakes, and
+    /// failed in the handshake (#2688).
+    fn dtls_counts(&self) -> [u64; 4] {
+        match self {
+            Self::Userspace(_) => [0; 4],
+            #[cfg(feature = "kernel-sctp")]
+            Self::Kernel(s) => {
+                let n = s.dtls_counts();
+                [n.opened, n.unprotected, n.refused, n.failed]
+            }
+        }
+    }
+
+    /// The DNS names in the certificate of the peer; `None` without DTLS.
+    fn peer_names(&self, #[allow(unused_variables)] association_id: u64) -> Option<Vec<String>> {
+        match self {
+            Self::Userspace(_) => None,
+            #[cfg(feature = "kernel-sctp")]
+            Self::Kernel(s) => s.peer_names(association_id),
         }
     }
 
@@ -270,10 +304,10 @@ pub const DEFAULT_NGAP_ADDR: &str = nextgcore_core::sockaddr::DEFAULT_LISTEN_HOS
 /// Maximum NGAP message size
 pub const MAX_NGAP_MSG_SIZE: usize = 65535;
 
-/// `amf.ngap.sctp`: the settings of the userspace SCTP backend.
+/// `amf.ngap.sctp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NgapSctpConfig {
-    /// When a gNB that stopped answering is given up (#2673).
+    /// When a gNB that stopped answering is given up (#2673). The userspace backend only.
     pub failure_detection: FailureDetection,
     /// How many associations are held at once (#2674).
     pub max_associations: u32,
@@ -340,6 +374,9 @@ fn ng_setup_failure_text(group: u8, value: i64) -> String {
         }
         (cause_group::PROTOCOL, protocol_cause::ABSTRACT_SYNTAX_ERROR_REJECT) => {
             "Abstract Syntax Error (Reject): an IE is missing or not known".to_string()
+        }
+        (cause_group::MISC, misc_cause::UNSPECIFIED) => {
+            "Unspecified: amf.ngap.security.gnbs does not allow its gNB ID".to_string()
         }
         _ => format!("cause group {group}, value {value}"),
     }
@@ -1623,6 +1660,8 @@ pub struct UeNasContext {
     initial_context_setup_request_sent: bool,
     /// Initial Context Setup Response received from the gNB.
     initial_context_setup_response_received: bool,
+    /// The NG-RAN node has a UE-AMBR for the UE. It gets the first one with a session.
+    gnb_has_ue_ambr: bool,
     /// The PDU sessions the last INITIAL CONTEXT SETUP REQUEST asked the gNB to set up
     /// (#739). Its Response may only report these: a Setup Response Transfer for any
     /// other PSI would re-point that session's downlink at the gNB without the AMF
@@ -2116,6 +2155,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         gmm_fsm,
         initial_context_setup_request_sent,
         initial_context_setup_response_received,
+        gnb_has_ue_ambr,
         ics_requested_psis,
         gnb_restrictions,
         registration_accept_sent,
@@ -2146,6 +2186,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.gmm_fsm = gmm_fsm;
     live.initial_context_setup_request_sent = initial_context_setup_request_sent;
     live.initial_context_setup_response_received = initial_context_setup_response_received;
+    live.gnb_has_ue_ambr = gnb_has_ue_ambr;
     live.ics_requested_psis = ics_requested_psis;
     live.gnb_restrictions = gnb_restrictions;
     live.registration_accept_sent = registration_accept_sent;
@@ -2378,6 +2419,7 @@ impl UeNasContext {
             ue_policy_association_id: None,
             gmm_fsm: GmmFsm::new(amf_ue_ngap_id),
             initial_context_setup_request_sent: false,
+            gnb_has_ue_ambr: false,
             initial_context_setup_response_received: false,
             ics_requested_psis: Vec::new(),
             registration_accept_sent: false,
@@ -2597,6 +2639,16 @@ impl UeNasContext {
     }
 }
 
+/// The UE-AMBR (downlink, uplink) for the NG-RAN node, in bit/s: no limit when the UE has
+/// none.
+fn ue_ambr_for_gnb(ue: &AmfUe) -> (u64, u64) {
+    let max = crate::ngap_asn1::MAX_BIT_RATE;
+    match (ue.ue_ambr.downlink, ue.ue_ambr.uplink) {
+        (0, 0) => crate::ngap_asn1::NO_UE_AMBR,
+        (dl, ul) => (dl.min(max), ul.min(max)),
+    }
+}
+
 /// What [`NgapServer::create_ue_policy_association`] decided (#91).
 ///
 /// Returned rather than only logged so the ORDERING invariant is assertable without an
@@ -2616,6 +2668,8 @@ enum UePolicyCreate {
 pub struct NgapServer {
     /// SCTP transport (userspace sctp-proto or native kernel SCTP)
     transport: NgapTransport,
+    /// `amf.ngap.security`, if DTLS is not off.
+    n2_dtls: Option<N2Dtls>,
     /// Bind address
     bind_addr: SocketAddr,
     /// Connected gNB sessions (keyed by SCTP association ID)
@@ -3325,6 +3379,7 @@ async fn restore_udm_registration(
             &guami.mnc,
             &guami.amf_id,
             None,
+            None,
         )
         .await;
         let Err(e) = restored else {
@@ -3644,14 +3699,16 @@ impl NgapServer {
         backend: SctpBackend,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
-        Self::with_sctp_config(bind_addr, backend, NgapSctpConfig::default(), event_tx).await
+        let sctp = NgapSctpConfig::default();
+        Self::with_sctp_config(bind_addr, backend, sctp, None, event_tx).await
     }
 
-    /// [`Self::new`] with `amf.ngap.sctp`.
+    /// [`Self::new`] with `amf.ngap.sctp` and DTLS.
     pub async fn with_sctp_config(
         bind_addr: SocketAddr,
         backend: SctpBackend,
         sctp: NgapSctpConfig,
+        dtls: Option<N2Dtls>,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
         // Configure SCTP server
@@ -3667,7 +3724,7 @@ impl NgapServer {
             max_associations: sctp.max_associations,
         };
 
-        let mut transport = NgapTransport::bind(backend, bind_addr, config).await?;
+        let mut transport = NgapTransport::bind(backend, bind_addr, config, dtls.as_ref()).await?;
 
         let local_addr = transport.local_addr();
 
@@ -3703,6 +3760,7 @@ impl NgapServer {
 
         Ok(Self {
             transport,
+            n2_dtls: dtls,
             bind_addr: local_addr,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             assoc_to_addr: Arc::new(RwLock::new(HashMap::new())),
@@ -4042,6 +4100,9 @@ impl NgapServer {
             .await
             .map_err(|e| anyhow::anyhow!("SCTP receive error: {e}"))?;
         crate::metrics::set_sctp_refusals(self.transport.refusals());
+        if self.n2_dtls.is_some() {
+            crate::metrics::set_n2_dtls(self.transport.dtls_counts());
+        }
         Ok(outcome)
     }
 
@@ -4893,6 +4954,41 @@ impl NgapServer {
         }
     }
 
+    /// The cause to refuse an NG Setup with when the certificate of the peer does not allow the
+    /// identity in `request` (TS 33.310 §6.1.3a, #2688).
+    fn identity_not_allowed(
+        &self,
+        association_id: u64,
+        request: &ngap_handler::NgSetupRequest,
+    ) -> Option<crate::context::NgapCause> {
+        // A request without an identity is refused for that.
+        let dtls = self
+            .n2_dtls
+            .as_ref()
+            .filter(|_| request.global_ran_node_id_present)?;
+        let names = self.transport.peer_names(association_id);
+        let gnb_id = (request.gnb_id_len > 0).then_some(request.gnb_id);
+        let why = match dtls.check_gnb(names.as_deref(), gnb_id) {
+            Ok(()) => {
+                if names.is_none() {
+                    log::warn!(
+                        "{} on association {association_id} does not use DTLS: its N2 is not \
+                         protected",
+                        gnb_id.map_or("an ng-eNB".to_string(), |id| format!("gNB {id}"))
+                    );
+                }
+                return None;
+            }
+            Err(why) => why,
+        };
+        crate::metrics::count_n2_identity_refused();
+        log::warn!("NG Setup on association {association_id} refused: {why}");
+        Some(crate::context::NgapCause {
+            group: ngap_handler::cause_group::MISC,
+            cause: ngap_handler::misc_cause::UNSPECIFIED,
+        })
+    }
+
     /// Handle NG Setup Request
     async fn handle_ng_setup_request(&mut self, association_id: u64, data: &[u8]) -> Result<()> {
         log::info!(
@@ -4975,6 +5071,8 @@ impl NgapServer {
             }
         };
 
+        let not_allowed = self.identity_not_allowed(association_id, &request);
+
         // Process request and build response with locks held, then release before sending.
         // `accepted` names the Global RAN Node ID of an accepted setup (#1039).
         // #876: with the ngENB-ID of an ng-eNB, whose `gnb_id` and length are unset.
@@ -4995,8 +5093,10 @@ impl NgapServer {
                 let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
 
                 // Handle the request
-                let result =
-                    ngap_handler::handle_ng_setup_request(&mut session.gnb, &ctx, &request);
+                let result = match not_allowed {
+                    Some(cause) => NgapHandlerResult::Failure(cause),
+                    None => ngap_handler::handle_ng_setup_request(&mut session.gnb, &ctx, &request),
+                };
 
                 match result {
                     NgapHandlerResult::Success => {
@@ -9513,8 +9613,7 @@ impl NgapServer {
                 state.amf_ue.access_type
             },
         );
-        let ue_ambr = (state.amf_ue.ue_ambr.downlink > 0 || state.amf_ue.ue_ambr.uplink > 0)
-            .then_some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink));
+        let ue_ambr = ue_ambr_for_gnb(&state.amf_ue);
         let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
         let restrictions = state.take_restrictions_for_setup(restrictions);
         let ics = {
@@ -9597,6 +9696,7 @@ impl NgapServer {
                 s.s_nssai.sd,
                 nas.filter(|_| !carried),
                 &s.transfer,
+                self.ue_ambr_owed(amf_ue_ngap_id),
             ) else {
                 log::error!(
                     "UE {amf_ue_ngap_id}: PSI {} PDU Session Resource Setup did not encode",
@@ -10024,6 +10124,12 @@ impl NgapServer {
                 self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
                     .await?;
             }
+            // The parameters for the UE go once it has answered. Without an Initial Context
+            // Setup nothing else says that they are due.
+            let waits = |state: &mut UeNasContext| state.waits_for_information();
+            if self.ue_auth_state.with_mut(amf_ue_ngap_id, waits) == Some(true) {
+                self.ue_information_due.insert(amf_ue_ngap_id);
+            }
             log::info!(
                 "Registration Accept (update) sent to UE {amf_ue_ngap_id} \
                  (5G-TMSI=0x{tmsi:08x}, {reactivated} re-activated PDU session(s))"
@@ -10177,13 +10283,7 @@ impl NgapServer {
         } else {
             state.amf_ue.ue_security_capability.clone()
         };
-        // UE-AMBR from the subscription (UDM am-data, copied onto the context);
-        // omitted when the subscription carries no aggregate bitrate.
-        let ue_ambr = if state.amf_ue.ue_ambr.downlink > 0 || state.amf_ue.ue_ambr.uplink > 0 {
-            Some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink))
-        } else {
-            None
-        };
+        let ue_ambr = ue_ambr_for_gnb(&state.amf_ue);
 
         // Build the Initial Context Setup Request carrying the protected
         // Registration Accept as the NAS-PDU, with the user planes of the sessions that came
@@ -10840,6 +10940,7 @@ impl NgapServer {
         // re-activated by this registration has to ride an Initial Context Setup.
         state.initial_context_setup_request_sent = false;
         state.initial_context_setup_response_received = false;
+        state.gnb_has_ue_ambr = false;
         // #2390: no SECURITY MODE COMPLETE on this connection yet.
         state.smc_complete_ul_count = None;
         state.as_rekeying = Default::default();
@@ -11366,6 +11467,7 @@ impl NgapServer {
         state.cm_idle = false;
         // #1641 review (m3): connected, so no longer past its mobile reachable timer.
         state.mobile_reachable_expired = false;
+        state.gnb_has_ue_ambr = false;
         // #2373: verified under the current context and answered protected
         // (TS 24.501 §4.4.2.5): the secure exchange holds on this connection.
         state.secure_exchange = true;
@@ -11691,8 +11793,7 @@ impl NgapServer {
             .unwrap_or_else(|e| e.into_inner())
             .ngap_allowed_nssai(&state.amf_ue);
         let ue_security_capability = state.amf_ue.ue_security_capability.clone();
-        let ue_ambr = (state.amf_ue.ue_ambr.downlink > 0 || state.amf_ue.ue_ambr.uplink > 0)
-            .then_some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink));
+        let ue_ambr = ue_ambr_for_gnb(&state.amf_ue);
 
         let Some(protected) = self.protect_nas(amf_ue_ngap_id, &accept) else {
             return Ok(());
@@ -12291,6 +12392,7 @@ impl NgapServer {
                 s_nssai.sd,
                 (!carried).then_some(protected.as_slice()),
                 &transfer,
+                self.ue_ambr_owed(amf_ue_ngap_id),
             ) else {
                 log::error!(
                     "UE {amf_ue_ngap_id}: PSI {psi} PDU Session Resource Setup did not encode"
@@ -15576,8 +15678,9 @@ impl NgapServer {
     /// node a UE CONTEXT MODIFICATION REQUEST (TS 38.413 §8.3.4) with the UE-AMBR it
     /// holds NOW: several changes queued before this drain go out as one request
     /// with the latest. A UE CM-IDLE or gone by now is sent nothing and leaves
-    /// nothing behind: the UE-AMBR is held in its context, and the Initial Context
-    /// Setup of its next NG connection carries it.
+    /// nothing behind: the UE-AMBR is held in its context, and goes to the node with the
+    /// first session of the next NG connection. So does the one of a UE without a
+    /// session, whose node has no UE-AMBR to replace.
     pub(crate) async fn process_ue_ambr_modifications(&mut self) {
         let pending = {
             let ctx = crate::context::amf_self();
@@ -15602,23 +15705,22 @@ impl NgapServer {
         };
         if state.is_cm_idle() || !state.is_bound() {
             log::info!(
-                "UE {amf_ue_ngap_id}: CM-IDLE; the changed UE-AMBR goes in its next Initial \
-                 Context Setup"
+                "UE {amf_ue_ngap_id}: CM-IDLE; the changed UE-AMBR goes with the first session \
+                 of its next NG connection"
             );
             return Ok(());
         }
-        let ue_ambr = (state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink);
+        // There is no value that takes one back.
+        let ue_ambr = Some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink))
+            .filter(|ambr| state.gnb_has_ue_ambr && *ambr != (0, 0));
         let rfsp = crate::am_policy::rfsp(&state.amf_ue);
-        if ue_ambr == (0, 0) && rfsp.is_none() {
-            return Ok(()); // There is no value that takes one back.
+        if ue_ambr.is_none() && rfsp.is_none() {
+            return Ok(());
         }
         let pdu = crate::ngap_asn1::build_ue_context_modification_request_asn1(
             amf_ue_ngap_id,
             state.ran_ue_ngap_id,
-            &crate::ngap_asn1::UeContextChange::Subscriber {
-                ue_ambr: Some(ue_ambr).filter(|(dl, ul)| *dl > 0 || *ul > 0),
-                rfsp,
-            },
+            &crate::ngap_asn1::UeContextChange::Subscriber { ue_ambr, rfsp },
         )
         .ok_or_else(|| anyhow::anyhow!("the UE Context Modification Request did not encode"))?;
         self.send_to_association(state.association_id, &pdu).await?;
@@ -15626,9 +15728,7 @@ impl NgapServer {
             .with_mut(amf_ue_ngap_id, |s| s.as_rekeying.modification_sent());
         log::info!(
             "UE {amf_ue_ngap_id}: UE Context Modification Request sent with UE-AMBR \
-             DL {} / UL {} bps, RFSP index {rfsp:?} (TS 38.413 §8.3.4)",
-            ue_ambr.0,
-            ue_ambr.1
+             (DL, UL) {ue_ambr:?} bps, RFSP index {rfsp:?} (TS 38.413 §8.3.4)"
         );
         Ok(())
     }
@@ -16060,6 +16160,7 @@ impl NgapServer {
             None,
             nas.as_deref(),
             &transfer,
+            self.ue_ambr_owed(amf_ue_ngap_id),
         )
         .ok_or_else(|| anyhow::anyhow!("PSI {psi} PDU Session Resource Setup did not encode"))?;
         self.send_to_association(association_id, &pdu).await?;
@@ -16127,6 +16228,7 @@ impl NgapServer {
                         None,
                         n1.is_some().then_some(nas.as_slice()),
                         &transfer,
+                        self.ue_ambr_owed(amf_ue_ngap_id),
                     ) {
                         Some(pdu) => self.send_to_association(association_id, &pdu).await,
                         None => Err(anyhow::anyhow!(
@@ -16364,6 +16466,7 @@ impl NgapServer {
             sd,
             None,
             &resp.n2_sm_info,
+            self.ue_ambr_owed(amf_ue_ngap_id),
         ) {
             Some(bytes) => bytes,
             None => {
@@ -18972,9 +19075,19 @@ impl NgapServer {
     /// §5.2.2.3.2.2), once its AN release is complete (#540). Best effort: a
     /// failed deactivation is logged and the others still go.
     /// Record that PSI `psi`'s user plane was set up on the UE's current NG
-    /// connection (#778 review M1; see [`NgapServer::up_active`]).
+    /// connection (#778 review M1; see [`NgapServer::up_active`]). Whatever set it up
+    /// there gave the NG-RAN node the UE-AMBR too.
     fn mark_up_active(&mut self, amf_ue_ngap_id: u64, psi: u8) {
         self.up_active.insert((amf_ue_ngap_id, psi));
+        self.ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.gnb_has_ue_ambr = true);
+    }
+
+    /// The UE-AMBR for a PDU SESSION RESOURCE SETUP REQUEST: "should be sent to the NG-RAN
+    /// node if the AMF has not sent it previously" (TS 38.413 §8.2.1.2).
+    fn ue_ambr_owed(&self, amf_ue_ngap_id: u64) -> Option<(u64, u64)> {
+        let owed = |s: &mut UeNasContext| (!s.gnb_has_ue_ambr).then(|| ue_ambr_for_gnb(&s.amf_ue));
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, owed).flatten()
     }
 
     /// PSI `psi`'s user plane is no longer set up at the gNB: released, or its
@@ -26871,6 +26984,7 @@ async fn register_with_udm_uecm(
         guami_mnc,
         amf_id_hex,
         Some(amf_ue.registration_type),
+        amf_ue.pei.as_deref(),
     )
     .await?;
     amf_ue.uecm_dereg_token = Some(dereg_token);
@@ -28755,9 +28869,10 @@ impl NgapServerHandle {
         bind_addr: SocketAddr,
         backend: SctpBackend,
         sctp: NgapSctpConfig,
+        dtls: Option<N2Dtls>,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
-        let server = NgapServer::with_sctp_config(bind_addr, backend, sctp, event_tx).await?;
+        let server = NgapServer::with_sctp_config(bind_addr, backend, sctp, dtls, event_tx).await?;
         Ok(Self {
             inner: Arc::new(Mutex::new(server)),
         })
@@ -28791,6 +28906,7 @@ pub async fn amf_ngap_open(
     bind_addr: Option<SocketAddr>,
     backend: SctpBackend,
     sctp: NgapSctpConfig,
+    dtls: Option<N2Dtls>,
     ng_setup_timeout: Duration,
     event_tx: mpsc::Sender<AmfEvent>,
 ) -> Result<()> {
@@ -28800,7 +28916,7 @@ pub async fn amf_ngap_open(
             .expect("value expected")
     });
 
-    let handle = NgapServerHandle::new(addr, backend, sctp, event_tx).await?;
+    let handle = NgapServerHandle::new(addr, backend, sctp, dtls, event_tx).await?;
     // #686: the stored UE contexts are restored before the first poll accepts an NG
     // association, so a returning UE finds its context.
     {
@@ -29291,6 +29407,7 @@ mod tests {
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
     pub(super) mod mobility_restriction_tests;
+    mod n2_dtls_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
     mod ng_setup_timeout_tests;
@@ -29326,6 +29443,8 @@ mod tests {
     /// #3494: steering of roaming through the AMF.
     mod steering_tests;
     mod transfer_verification_tests;
+    /// #3501: when the NG-RAN node gets the UE-AMBR.
+    mod ue_ambr_tests;
     mod ue_connection_tests;
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
@@ -29491,9 +29610,14 @@ mod tests {
     async fn test_ngap_server_creation() {
         let (tx, _rx) = mpsc::channel(100);
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let handle =
-            NgapServerHandle::new(addr, SctpBackend::Userspace, NgapSctpConfig::default(), tx)
-                .await;
+        let handle = NgapServerHandle::new(
+            addr,
+            SctpBackend::Userspace,
+            NgapSctpConfig::default(),
+            None,
+            tx,
+        )
+        .await;
 
         assert!(handle.is_ok());
         let handle = handle.unwrap();
@@ -30850,7 +30974,6 @@ mod tests {
             &sec_cap,
             &kgnb,
             Some(&[0x7E, 0x00, 0x42]),
-            None,
         )
         .expect("build ICS");
         // #417: read the Security Key (id 94, `BIT STRING (SIZE(256))`) back
@@ -34490,7 +34613,6 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
-            None,
         )
         .expect("ics");
         let none = crate::ngap_asn1::build_initial_context_setup_request_with_sessions_asn1(
@@ -34501,7 +34623,7 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
-            None,
+            crate::ngap_asn1::NO_UE_AMBR,
             None,
             None,
             &[],
@@ -34516,7 +34638,7 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
-            None,
+            crate::ngap_asn1::NO_UE_AMBR,
             None,
             None,
             &[crate::ngap_asn1::CxtReqSession {
@@ -35839,6 +35961,8 @@ mod tests {
             puts.lock().expect("puts").clear();
             let mut ue = AmfUe::new(7_753_098, 0);
             ue.registration_type = registration_type;
+            // #2790: and which device it uses, when that is known.
+            ue.pei = initial.then(|| "imeisv-1234567890123456".to_string());
             let port = addr.port();
             register_with_udm_uecm(
                 &mut ue,
@@ -35859,6 +35983,8 @@ mod tests {
                 let told = told.then_some(serde_json::Value::Bool(true));
                 assert_eq!(ind, told, "type {registration_type}");
             }
+            let told = puts[0].get("pei").and_then(serde_json::Value::as_str);
+            assert_eq!(told, ue.pei.as_deref());
         }
 
         // A refused PUT leaves the previous token in place.

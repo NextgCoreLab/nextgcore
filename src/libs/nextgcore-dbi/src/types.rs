@@ -100,6 +100,12 @@ pub const NEXTGCORE_USER_CONSENT_STRING: &str = "user_consent";
 /// #3202: the subscriber's Closed Access Groups, a TS 29.503 `CagInfo` per PLMN
 /// (`"001-01"`).
 pub const NEXTGCORE_CAG_INFOS_STRING: &str = "cag_infos";
+/// #2790: the steering of roaming information for the subscriber: the `steeringContainer`
+/// and the `ackInd` of a TS 29.503 `SorInfo`, a document or its JSON text.
+pub const NEXTGCORE_SOR_INFO_STRING: &str = "sor_info";
+/// #2790: the UE parameters update for the subscriber: the `upuDataList` and the
+/// `upuAckInd` of a TS 29.503 `UpuInfo`, a document or its JSON text.
+pub const NEXTGCORE_UPU_INFO_STRING: &str = "upu_info";
 /// Dynamically allocated PDN-GW identity, per APN (nextgcore #56).
 pub const NEXTGCORE_PGW_ID_STRING: &str = "pgw_id";
 pub const NEXTGCORE_DOWNLINK_STRING: &str = "downlink";
@@ -370,6 +376,12 @@ pub struct NextgcoreSubscriptionData {
     /// #3202: the Closed Access Groups by PLMN (TS 29.503 `CagData.cagInfos`). Empty when
     /// none is provisioned.
     pub cag_infos: std::collections::BTreeMap<String, NextgcoreCagInfo>,
+    /// #2790: the steering of roaming information ([`NEXTGCORE_SOR_INFO_STRING`]) as
+    /// provisioned, as JSON text. `None` when none is provisioned.
+    pub sor_info: Option<String>,
+    /// #2790: the UE parameters update ([`NEXTGCORE_UPU_INFO_STRING`]) as provisioned, as
+    /// JSON text. `None` when none is provisioned.
+    pub upu_info: Option<String>,
 }
 
 /// The Closed Access Groups of a subscriber in one PLMN (TS 29.503 `CagInfo`).

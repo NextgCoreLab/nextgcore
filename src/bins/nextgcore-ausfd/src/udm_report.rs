@@ -10,6 +10,7 @@
 use crate::context::{AusfUe, AuthResult, AuthType};
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message::SbiResponse;
+use nextgcore_sbi::subscriber::Subscriber;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -39,6 +40,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct AuthReport {
     ctx_id: String,
     supi: String,
+    routing_indicator: Option<String>,
     serving_network_name: String,
     method: &'static str,
     success: bool,
@@ -67,12 +69,20 @@ struct Stored {
 }
 
 impl AuthReport {
+    fn subscriber(&self) -> Subscriber<'_> {
+        Subscriber {
+            routing_indicator: self.routing_indicator.as_deref(),
+            ..Subscriber::named(&self.supi)
+        }
+    }
+
     /// The report of the result in `ue`. `None` if the subscriber or the
     /// serving network is not known.
     pub(crate) fn of(ue: &AusfUe) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             ctx_id: ue.ctx_id.clone(),
             supi: ue.supi.clone()?,
+            routing_indicator: ue.routing_indicator.clone(),
             serving_network_name: ue.serving_network_name.clone()?,
             method: match ue.auth_type {
                 AuthType::FiveGAka => "5G_AKA",
@@ -280,8 +290,10 @@ async fn send(step: &Step, first: bool) -> Result<(), Failure> {
 
 /// `POST {supi}/auth-events`. The `Location` of the answer is kept.
 async fn send_result(report: &AuthReport) -> Result<(), Failure> {
-    let udm = crate::app::choose_udm().await.map_err(Failure::passing)?;
-    let client = crate::app::udm_client(&udm).await;
+    let subscriber = report.subscriber();
+    let udm = crate::app::choose_udm(subscriber).await;
+    let udm = udm.map_err(Failure::passing)?;
+    let client = crate::app::udm_client(&udm, subscriber).await;
     let path = format!("/nudm-ueau/v1/{}/auth-events", report.supi);
     log::debug!("Sending UDM auth result: POST {path}");
     let response = client
@@ -308,9 +320,10 @@ async fn send_removal(report: &AuthReport, first: bool) -> Result<(), Failure> {
     let udm = if first {
         stored.udm
     } else {
-        crate::app::choose_udm().await.map_err(Failure::passing)?
+        let other = crate::app::choose_udm(report.subscriber()).await;
+        other.map_err(Failure::passing)?
     };
-    let client = crate::app::udm_client(&udm).await;
+    let client = crate::app::udm_client(&udm, report.subscriber()).await;
     let mut event = report.event().await;
     event["authRemovalInd"] = true.into();
     log::debug!("Removing UDM auth result: PUT {}", stored.path);

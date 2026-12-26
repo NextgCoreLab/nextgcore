@@ -52,6 +52,7 @@ fn assert_delegated(request: &SbiRequest, own_id: &str) {
     assert_eq!(discovery("service-names"), Some("nudr-dr"));
     assert_eq!(discovery("requester-nf-type"), Some("UDM"));
     assert_eq!(discovery("requester-nf-instance-id"), Some(own_id));
+    assert_eq!(discovery("supi"), Some(SUPI), "#3511");
     assert_eq!(header(request, "3gpp-Sbi-Target-apiRoot"), None);
 }
 

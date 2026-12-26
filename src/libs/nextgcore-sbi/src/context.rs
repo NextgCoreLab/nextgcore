@@ -101,6 +101,9 @@ pub struct NfInstance {
     /// them: `smfInfo`, `smfInfoList`, `sNssais` and `perPlmnSnssaiList` (TS 29.510
     /// §6.1.6.2.2). For an SMF consumer's selection (TS 23.501 §6.3.2, #2813).
     pub smf_info: Option<serde_json::Value>,
+    /// What the profile says about the subscribers that this NF serves
+    /// ([`crate::subscriber::of_profile`], #3511). `None`: it serves everybody.
+    pub subscriber_info: Option<serde_json::Value>,
     /// The profile's `nfSetIdList` (TS 29.510 §6.1.6.2.2): the NF sets this instance
     /// belongs to (TS 23.501 §5.21.3). Empty when the profile names none. A consumer
     /// that bound a context to a set reads it to tell whether another instance may
@@ -132,6 +135,7 @@ impl NfInstance {
             capacity: DEFAULT_CAPACITY,
             lmf_info: None,
             smf_info: None,
+            subscriber_info: None,
             nf_set_ids: Vec::new(),
             default_notification_subscriptions: Vec::new(),
         }

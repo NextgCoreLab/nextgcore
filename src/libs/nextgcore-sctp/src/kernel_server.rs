@@ -267,6 +267,7 @@ pub struct KernelSctpServer {
     admission: Option<Arc<Admission>>,
     queued: Arc<Notify>,
     not_reading: Arc<AtomicU64>,
+    over_limit: Arc<AtomicU64>,
     dtls: Option<ServerDtls>,
     dtls_log: Arc<Mutex<DtlsLog>>,
 }
@@ -314,6 +315,7 @@ impl KernelSctpServer {
             admission: None,
             queued: Arc::default(),
             not_reading: Arc::default(),
+            over_limit: Arc::default(),
             dtls,
             dtls_log: Arc::default(),
         })
@@ -329,9 +331,10 @@ impl KernelSctpServer {
         self.associations.lock().unwrap().len()
     }
 
-    /// What was turned away so far. The kernel itself limits handshakes and what it receives.
+    /// What was turned away so far. The kernel itself limits INITs and what it receives.
     pub fn refusals(&self) -> Refusals {
         Refusals {
+            handshakes: self.over_limit.load(Ordering::Relaxed),
             not_reading: self.not_reading.load(Ordering::Relaxed),
             ..Default::default()
         }
@@ -381,6 +384,8 @@ impl KernelSctpServer {
             dtls: self.dtls.clone(),
             dtls_log: Arc::clone(&self.dtls_log),
             live: Arc::default(),
+            max_associations: self.config.max_associations as usize,
+            over_limit: Arc::clone(&self.over_limit),
         };
         let admission = self.admission.clone();
 
@@ -411,6 +416,13 @@ impl KernelSctpServer {
             () = wake => Ok(RecvOutcome::Woken),
             () = tokio::time::sleep(recv_timeout) => Ok(RecvOutcome::Timeout),
         }
+    }
+
+    /// Number the next associations from `first`. For tests that share process-wide state
+    /// keyed on the association id.
+    #[doc(hidden)]
+    pub fn number_associations_from(&mut self, first: u64) {
+        self.next_id.store(first, Ordering::Relaxed);
     }
 
     /// Send `data` to `association_id` on `stream_id` with the configured PPID
@@ -509,6 +521,8 @@ struct Serving {
     dtls_log: Arc<Mutex<DtlsLog>>,
     /// See [`Place`].
     live: Arc<AtomicUsize>,
+    max_associations: usize,
+    over_limit: Arc<AtomicU64>,
 }
 
 impl Serving {
@@ -544,6 +558,23 @@ impl Serving {
             log.refused(remote, Instant::now());
         }
         permit
+    }
+
+    /// Whether there is a place for an association with `remote`. If not, it is to be aborted.
+    fn has_place(&self, remote: SocketAddr) -> bool {
+        if self.live.load(Ordering::Relaxed) < self.max_associations {
+            return true;
+        }
+        let refused = self.over_limit.fetch_add(1, Ordering::Relaxed) + 1;
+        // Logged at 1, 2, 4, 8, ... refusals.
+        if refused.is_power_of_two() {
+            log::warn!(
+                "Kernel-SCTP: association limit ({}) reached: {refused} refused so far, the \
+                 latest from {remote}",
+                self.max_associations
+            );
+        }
+        false
     }
 
     fn dtls_failed(&self, remote: SocketAddr, why: &str) {
@@ -602,6 +633,10 @@ async fn accept_loop(
                         (adm.on_refused)(remote, refusal);
                         continue;
                     }
+                }
+                if !serving.has_place(remote) {
+                    abort_on_close(&sock);
+                    continue;
                 }
                 start(&next_id, sock, remote, &serving);
             }

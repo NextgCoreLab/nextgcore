@@ -758,6 +758,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     // #2770: asks the UDR for registrations, and stops when it cannot answer.
     ("nextgcore-udmd/src/sdm_udr.rs", "sweep", 1, ONE_PEER),
+    // #2790: asks the UDR for subscribers, and stops when it cannot answer.
+    (
+        "nextgcore-udmd/src/sdm_udr/information.rs",
+        "sweep_acknowledged",
+        1,
+        ONE_PEER,
+    ),
     // nextgsim#476: re-reads one local file (the co-located EAS's load) every
     // 2 s; no peer, no remote call.
     (

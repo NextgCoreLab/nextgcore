@@ -174,7 +174,6 @@ fn ics(nas: bool) -> Vec<u8> {
         &crate::context::UeSecurityCapability::default(),
         &[0u8; 32],
         nas.then_some(&[0x7E, 0x00][..]),
-        None,
     )
     .unwrap()
 }
