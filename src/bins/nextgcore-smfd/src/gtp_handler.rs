@@ -1719,7 +1719,7 @@ async fn create_session(
     //
     // `has_policy_source` and not `has_gx_peer`: this daemon has Gx STATE
     // (`gsm_sm.rs`'s CCR/CCA fields) and no Gx transport, and TS 23.401 does not require
-    // a PCRF for a PGW to serve a session. `policy::PolicyDecision::config_default_for_dnn`
+    // a PCRF for a PGW to serve a session. `policy::PolicyDecision::config_default`
     // is a policy source, and it is the same one the 5G path falls back to when no PCF is
     // configured (the recorded precedence is PCF, then subscription, then config
     // default). Passing `false` here would make this endpoint answer
@@ -1751,7 +1751,7 @@ async fn create_session(
         qfi: bc.ebi,
         ambr_ul_bps: sess.session_ambr.uplink,
         ambr_dl_bps: sess.session_ambr.downlink,
-        xr_flow: None,
+        default_rates: None,
     };
     let n4 = match crate::pfcp_session_establish(
         sess.smf_n4_seid,

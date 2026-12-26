@@ -56,13 +56,13 @@ pub fn configure(rules: Vec<Rule>) {
 /// The DSCP of the 5QIs of TS 23.501 Table 5.7.4-1 that have one here.
 fn standard(five_qi: u8) -> Option<u8> {
     Some(match five_qi {
-        1 | 65 | 82 | 83 | 85 => 46, // EF: voice, mission critical voice, XR
-        2 | 84 => 34,                // AF41: video, XR split rendering
-        3 | 66 => 26,                // AF31: real-time gaming, push to talk
-        4 => 24,                     // CS3: buffered video
-        6 => 18,                     // AF21
-        7 => 10,                     // AF11
-        5 | 8 | 9 => 0,              // best effort
+        1 | 65 | 82 | 83 | 85..=88 => 46, // EF: voice, control traffic, motion tracking
+        2 | 84 | 89 | 90 => 34,           // AF41: video, transport systems, visual content
+        3 | 66 => 26,                     // AF31: real-time gaming, push to talk
+        4 => 24,                          // CS3: buffered video
+        6 => 18,                          // AF21
+        7 => 10,                          // AF11
+        5 | 8 | 9 => 0,                   // best effort
         _ => return None,
     })
 }
@@ -85,21 +85,11 @@ pub fn dscp(five_qi: u8, arp_priority_level: u8) -> Option<u8> {
     choose(&rules, five_qi, arp_priority_level)
 }
 
-/// The 5QI of the flow that FAR 2 carries when the default 5QI is `default_five_qi`: an
-/// XR flow (QER 2) is on its own 5QI, which is its QFI's low six bits.
-fn flow_five_qi(binding: &PolicyBinding, default_five_qi: u8) -> u8 {
-    match binding.pcc_sdf_flow {
-        Some(flow) if flow.qer_id == 2 => flow.qfi | 0x40,
-        _ => default_five_qi,
-    }
-}
-
 /// What the default flow's marking becomes when its 5QI and ARP priority level do:
 /// `None` when it stays, `Some(None)` when it is to be removed.
 pub fn changed(binding: &PolicyBinding, five_qi: u8, arp_priority_level: u8) -> Option<Option<u8>> {
-    let of = |five_qi, arp| dscp(flow_five_qi(binding, five_qi), arp);
-    let new = of(five_qi, arp_priority_level);
-    (new != of(binding.five_qi, binding.arp_priority_level)).then_some(new)
+    let new = dscp(five_qi, arp_priority_level);
+    (new != dscp(binding.five_qi, binding.arp_priority_level)).then_some(new)
 }
 
 /// The DSCP of the default QoS flow of the SM context `sm_context_ref`.
@@ -108,10 +98,7 @@ pub fn of_session(sm_context_ref: &str) -> Option<u8> {
     let ctx = ctx.read().ok()?;
     let bindings = ctx.policy_bindings.read().ok()?;
     let binding = bindings.get(sm_context_ref)?;
-    dscp(
-        flow_five_qi(binding, binding.five_qi),
-        binding.arp_priority_level,
-    )
+    dscp(binding.five_qi, binding.arp_priority_level)
 }
 
 #[cfg(test)]
@@ -159,9 +146,5 @@ mod tests {
         assert_eq!(changed(&b, 8, 8), None, "another 5QI, the same DSCP");
         assert_eq!(changed(&b, 1, 8), Some(Some(46)));
         assert_eq!(changed(&b, 200, 8), Some(None));
-        // The XR flow of 5QI 84 (QFI 20) keeps its own.
-        b.pcc_sdf_flow = Some(crate::pcc_sdf::FlowRefs { qer_id: 2, qfi: 20 });
-        assert_eq!(dscp(flow_five_qi(&b, 9), 8), Some(34));
-        assert_eq!(changed(&b, 1, 8), None);
     }
 }

@@ -487,8 +487,9 @@ pub struct PolicyDecision {
     /// QoS decision is compared with to bind it to the default QoS flow. `None` when
     /// the PCF gave none, or the decision is rebuilt from a binding.
     pub def_arp: Option<Arp>,
-    /// The PCC rules in force: [`PccDecisions::rules`] of `pcc_decisions`, plus the
-    /// SMF's own XR rule ([`PolicyDecision::ensure_xr_for_dnn`]).
+    /// #2741: the bit rates that go with a GBR default 5QI.
+    pub def_rates: crate::default_flow::DefaultRates,
+    /// The PCC rules in force: [`PccDecisions::rules`] of `pcc_decisions`.
     pub pcc_rules: Vec<PccRule>,
     /// #2313: the PCF's PCC-rule decisions in force for the session, merged.
     pub pcc_decisions: PccDecisions,
@@ -728,8 +729,14 @@ impl PolicyDecision {
         if let Some(dl) = sub.sess_ambr_dl_bps {
             self.sess_ambr_dl_bps = dl;
         }
-        if let Some(five_qi) = sub.default_5qi {
-            self.def_five_qi = five_qi;
+        // TS 23.501 §5.7.2.7: it "shall be a Non-GBR 5QI", and no bit rates come with it.
+        match sub.default_5qi {
+            Some(five_qi) if crate::qos_flow::is_gbr(five_qi) == Some(true) => log::warn!(
+                "the subscribed default 5QI {five_qi} is a GBR one; 5QI {} is used",
+                self.def_five_qi
+            ),
+            Some(five_qi) => self.def_five_qi = five_qi,
+            None => {}
         }
         if let Some(arp) = sub.arp_priority_level {
             self.arp_priority_level = arp;
@@ -747,6 +754,7 @@ impl PolicyDecision {
             def_five_qi: 9,
             arp_priority_level: 8,
             def_arp: None,
+            def_rates: Default::default(),
             pcc_rules: Vec::new(),
             pcc_decisions: PccDecisions::default(),
             is_config_default: true,
@@ -758,83 +766,10 @@ impl PolicyDecision {
         }
     }
 
-    /// DNN-aware config-default fallback (no PCF configured).
-    ///
-    /// Starts from [`Self::config_default`] and, when the requested DNN maps to
-    /// an XR/URLLC service, upgrades the default flow to a delay-critical GBR
-    /// XR 5QI (TS 23.501 Table 5.7.4-1, Rel-18) with a populated PCC rule so the
-    /// XR-aware QoS-flow binding and PFCP QER/PDR setup get an XR flow to act on.
-    ///
-    /// This is the local (PCF-less) equivalent of a PCF authorising an XR 5QI;
-    /// the DNN is the only XR signal a standard UE conveys at establishment.
-    pub fn config_default_for_dnn(dnn: &str) -> Self {
-        let mut dec = Self::config_default();
-        dec.ensure_xr_for_dnn(dnn);
-        dec
-    }
-
-    /// Upgrade this decision to the XR delay-critical GBR 5QI (82-85) when the
-    /// DNN names an XR service and the decision does not already carry it.
-    ///
-    /// The DNN is the only XR signal a standard UE conveys at session
-    /// establishment, so the SMF owns this mapping regardless of whether the
-    /// authorized policy came from the config-default path or from a PCF (which
-    /// may not model XR DNNs). Idempotent: a no-op for a non-XR DNN or when the
-    /// decision already carries the matching XR 5QI.
-    pub fn ensure_xr_for_dnn(&mut self, dnn: &str) {
-        let Some(five_qi) = xr_5qi_for_dnn(dnn) else {
-            return;
-        };
-        if self.def_five_qi == five_qi {
-            return;
-        }
-        // XR is delay-critical GBR: provision a GBR equal to a fraction of the
-        // session AMBR so the UPF installs guaranteed-rate buckets and never
-        // starves the XR flow.
-        let gbr_dl = self.sess_ambr_dl_bps / 2;
-        let gbr_ul = self.sess_ambr_ul_bps / 4;
-        self.def_five_qi = five_qi;
-        // XR flows get a higher ARP priority than the best-effort default.
-        self.arp_priority_level = 4;
-        let rule_id = format!("xr-default-{five_qi}");
-        if !self.pcc_rules.iter().any(|r| r.id == rule_id) {
-            self.pcc_rules.push(PccRule {
-                id: rule_id,
-                precedence: 10,
-                five_qi,
-                mbr_ul_bps: Some(self.sess_ambr_ul_bps),
-                mbr_dl_bps: Some(self.sess_ambr_dl_bps),
-                gbr_ul_bps: Some(gbr_ul),
-                gbr_dl_bps: Some(gbr_dl),
-                flow_descriptions: vec!["permit out ip from any to assigned".to_string()],
-                flow_enabled: true,
-                has_charging: false,
-            });
-        }
-    }
-
     /// Default QFI: for the default non-GBR rule the QFI equals the 5QI
     /// (standardized 5QI-to-QFI mapping used for the default flow).
     pub fn default_qfi(&self) -> u8 {
         self.def_five_qi & 0x3F
-    }
-}
-
-/// Map a requested DNN to an XR/URLLC 5QI when the DNN names an XR service.
-///
-/// Standardised XR 5QIs are 82-85 (TS 23.501 Table 5.7.4-1). With no PCF this
-/// is the deterministic DNN-to-5QI mapping the SMF applies locally:
-/// - `xr` / `xr-cloud` → 82 (XR/cloud gaming DL, PDB 10 ms)
-/// - `xr-split`        → 84 (XR split rendering DL, PDB 30 ms)
-/// - `xr-haptic`       → 85 (XR haptic / split rendering UL, PDB 5 ms)
-///
-/// Any other DNN returns `None` (best-effort default 5QI applies).
-pub fn xr_5qi_for_dnn(dnn: &str) -> Option<u8> {
-    match dnn.to_ascii_lowercase().as_str() {
-        "xr" | "xr-cloud" | "xr-gaming" => Some(82),
-        "xr-split" => Some(84),
-        "xr-haptic" => Some(85),
-        _ => None,
     }
 }
 
@@ -1906,6 +1841,16 @@ async fn create_at(
         sm_policy_uri: Some(uri),
         ..parse_sm_policy_decision(sm_policy_id, &json)
     };
+    // #2741: no such flow can be set up, and another 5QI is not what the PCF authorised.
+    if decision.default_flow_lacks_rates() {
+        if let Some(unused) = SmPolicyAssociation::created(&decision, &pcf.identity()) {
+            crate::delete_unused_sm_policy(unused).await;
+        }
+        return Err(PolicyError::Transport(format!(
+            "the GBR 5QI {} for the default QoS flow without its bit rates",
+            decision.def_five_qi
+        )));
+    }
     Ok((decision, pcf.identity()))
 }
 
@@ -2152,6 +2097,7 @@ fn apply_sm_policy_decision(dec: &mut PolicyDecision, json: &serde_json::Value) 
                 }
             }
             if let Some(qos) = rule.get("authDefQos") {
+                dec.def_rates.merge(qos);
                 if let Some(q) = qos.get("5qi").and_then(|v| v.as_u64()) {
                     dec.def_five_qi = q as u8;
                 }
@@ -2181,22 +2127,9 @@ fn apply_sm_policy_decision(dec: &mut PolicyDecision, json: &serde_json::Value) 
 
     // #2313: the PCC rules and the decisions they reference, merged by id onto what
     // the session holds (TS 29.512 §4.2.6.1), then resolved. Re-derived whole, so a
-    // rule is in the set once, a removed one is gone and an omitted one stays. The
-    // SMF's own rules (the XR rule of `ensure_xr_for_dnn`) are not the PCF's to
-    // remove: they stay, unless the PCF now names the same id, whose rule replaces it.
-    let own: Vec<PccRule> = dec
-        .pcc_rules
-        .iter()
-        .filter(|r| !dec.pcc_decisions.pcc_rules.contains_key(&r.id))
-        .cloned()
-        .collect();
+    // rule is in the set once, a removed one is gone and an omitted one stays.
     dec.pcc_decisions.apply(json);
-    let mut rules = dec.pcc_decisions.rules(dec.def_five_qi);
-    rules.extend(
-        own.into_iter()
-            .filter(|r| !dec.pcc_decisions.pcc_rules.contains_key(&r.id)),
-    );
-    dec.pcc_rules = rules;
+    dec.pcc_rules = dec.pcc_decisions.rules(dec.def_five_qi);
 }
 
 /// Parse a TS 29.571 BitRate string ("100 Mbps", "1 Gbps", "500 Kbps").
@@ -2395,7 +2328,7 @@ pub fn encode_ambr_component(bps: u64) -> (u8, u16) {
 /// Values are policy-derived (not hardcoded).
 /// `five_qi` drives the conditional Authorized QoS flow descriptions IE (0x79,
 /// TS 24.501 §6.4.1.3): it is included when the QFI differs from the 5QI (the
-/// non-default mapping used for delay-critical GBR / XR 5QIs such as 82-85).
+/// 5QI above 63, say), or the default flow is a GBR one.
 /// `sst`/`sd` populate the S-NSSAI IE (0x22, §8.3.2.5), always present in the
 /// normal 5G SA case where the AMF supplied an S-NSSAI. `ipv6_iid` is the IPv6
 /// interface identifier used only when `selected_pdu_session_type` is IPv4v6.
@@ -2444,6 +2377,7 @@ pub fn build_establishment_accept(
         dns_servers,
         mtu,
         mapped_eps_bearer_id,
+        None,
         Default::default(),
     )
 }
@@ -2475,12 +2409,14 @@ pub fn build_establishment_accept_with(
     // `None` omits the Mapped EPS bearer contexts IE, which is the whole
     // behaviour of an interworking-disabled deployment.
     mapped_eps_bearer_id: Option<u8>,
+    // The bit rates of a GBR default flow (#2741).
+    default_rates: Option<crate::qos_flow::FlowRates>,
     own: crate::qos_flow::AuthorizedQos,
 ) -> Vec<u8> {
     use crate::gsm_build::{
         encode_qos_flow_descriptions, encode_qos_rules, pf_component_type, pf_direction,
-        qos_flow_description_code, qos_flow_param_id, qos_rule_code, PacketFilterComponent,
-        PacketFilterContent, QosFlowDescription, QosFlowParam, QosRule, QosRulePacketFilter,
+        qos_flow_description_code, qos_rule_code, PacketFilterComponent, PacketFilterContent,
+        QosFlowDescription, QosRule, QosRulePacketFilter,
     };
 
     let mut msg = Vec::with_capacity(32 + dnn.len());
@@ -2573,21 +2509,15 @@ pub fn build_establishment_accept_with(
     msg.push(snssai.len() as u8);
     msg.extend_from_slice(&snssai);
 
-    // Authorized QoS flow descriptions (IEI 0x79, TLV-E) — conditional per
-    // TS 24.501 §6.4.1.3: included when the QFI differs from the 5QI (the
-    // non-default mapping of delay-critical GBR / XR 5QIs, e.g. 5QI 82 → QFI
-    // 18). For the default non-GBR flow QFI == 5QI and the IE is omitted
-    // (matches the byte-stable legacy accept). smfd-04.
+    // Authorized QoS flow descriptions (IEI 0x79, TLV-E), TS 24.501 §6.4.1.3: of the default
+    // flow when its QFI is not its 5QI, or it is a GBR one, whose bit rates the UE needs.
     let mut descriptions = own.descriptions;
-    if qfi != five_qi {
+    if qfi != five_qi || default_rates.is_some() {
         let desc = QosFlowDescription {
             identifier: qfi & 0x3F,
             code: qos_flow_description_code::CREATE_NEW_QOS_FLOW_DESCRIPTION,
             e_bit: true,
-            params: vec![QosFlowParam {
-                identifier: qos_flow_param_id::FIVE_QI,
-                data: vec![five_qi],
-            }],
+            params: crate::qos_flow::description_params(five_qi, default_rates),
         };
         descriptions.insert(0, desc);
     }
@@ -2833,8 +2763,8 @@ pub fn build_modification_command(psi: u8, pti: u8, ambr_dl_bps: u64, ambr_ul_bp
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModifiedFlowQos {
     pub five_qi: u8,
-    /// (GFBR UL, GFBR DL, MFBR UL, MFBR DL), present for a GBR 5QI.
-    pub gbr: Option<(u64, u64, u64, u64)>,
+    /// Present for a GBR 5QI.
+    pub gbr: Option<crate::qos_flow::FlowRates>,
 }
 
 /// Build the PDU SESSION MODIFICATION COMMAND of a NETWORK-requested modification
@@ -2892,8 +2822,8 @@ pub fn build_modification_command_with(
     own: crate::qos_flow::AuthorizedQos,
 ) -> Vec<u8> {
     use crate::gsm_build::{
-        encode_bitrate, encode_qos_flow_descriptions, encode_qos_rules, qos_flow_description_code,
-        qos_flow_param_id, QosFlowDescription, QosFlowParam,
+        encode_qos_flow_descriptions, encode_qos_rules, qos_flow_description_code,
+        QosFlowDescription,
     };
     let mut msg = build_modification_command(psi, pti, ambr_dl_bps, ambr_ul_bps);
     if !own.rules.is_empty() {
@@ -2905,28 +2835,11 @@ pub fn build_modification_command_with(
     }
     let mut descriptions = own.descriptions;
     if let Some(flow) = flow {
-        let mut params = vec![QosFlowParam {
-            identifier: qos_flow_param_id::FIVE_QI,
-            data: vec![flow.five_qi],
-        }];
-        if let Some((gfbr_ul, gfbr_dl, mfbr_ul, mfbr_dl)) = flow.gbr {
-            for (identifier, bps) in [
-                (qos_flow_param_id::GFBR_UPLINK, gfbr_ul),
-                (qos_flow_param_id::GFBR_DOWNLINK, gfbr_dl),
-                (qos_flow_param_id::MFBR_UPLINK, mfbr_ul),
-                (qos_flow_param_id::MFBR_DOWNLINK, mfbr_dl),
-            ] {
-                params.push(QosFlowParam {
-                    identifier,
-                    data: encode_bitrate(bps),
-                });
-            }
-        }
         let default = QosFlowDescription {
             identifier: qfi,
             code: qos_flow_description_code::CREATE_NEW_QOS_FLOW_DESCRIPTION,
             e_bit: true,
-            params,
+            params: crate::qos_flow::description_params(flow.five_qi, flow.gbr),
         };
         descriptions.insert(0, default);
     }
@@ -3395,7 +3308,7 @@ mod tests {
         assert_eq!(msg[PINNED_PREFIX.len() + 3], 0x25);
     }
 
-    /// smfd-04 (b): an XR DNN with 5QI 82 (QFI 18 != 5QI) emits both the
+    /// smfd-04 (b): a default flow with 5QI 82 (QFI 18 != 5QI) emits both the
     /// S-NSSAI (0x22) and an Authorized QoS flow descriptions IE (0x79) whose
     /// single descriptor carries the 5QI parameter.
     #[test]
@@ -3613,36 +3526,6 @@ mod tests {
         assert!(dec.is_config_default);
         assert_eq!(dec.def_five_qi, 9);
         assert_eq!(dec.default_qfi(), 9);
-    }
-
-    #[test]
-    fn xr_5qi_for_dnn_maps_xr_services() {
-        assert_eq!(xr_5qi_for_dnn("xr"), Some(82));
-        assert_eq!(xr_5qi_for_dnn("XR"), Some(82));
-        assert_eq!(xr_5qi_for_dnn("xr-cloud"), Some(82));
-        assert_eq!(xr_5qi_for_dnn("xr-split"), Some(84));
-        assert_eq!(xr_5qi_for_dnn("xr-haptic"), Some(85));
-        assert_eq!(xr_5qi_for_dnn("internet"), None);
-    }
-
-    #[test]
-    fn config_default_for_xr_dnn_yields_xr_gbr_rule() {
-        // Non-XR DNN behaves exactly like config_default (best-effort 5QI 9,
-        // no PCC rules).
-        let plain = PolicyDecision::config_default_for_dnn("internet");
-        assert_eq!(plain.def_five_qi, 9);
-        assert!(plain.pcc_rules.is_empty());
-
-        // XR DNN upgrades the default flow to a delay-critical GBR XR 5QI and
-        // emits a GBR PCC rule the XR-aware binding can act on.
-        let xr = PolicyDecision::config_default_for_dnn("xr");
-        assert_eq!(xr.def_five_qi, 82);
-        assert!(xr.is_config_default);
-        assert_eq!(xr.pcc_rules.len(), 1);
-        let rule = &xr.pcc_rules[0];
-        assert_eq!(rule.five_qi, 82);
-        assert!(rule.gbr_dl_bps.unwrap_or(0) > 0);
-        assert!(rule.gbr_ul_bps.unwrap_or(0) > 0);
     }
 
     #[test]
@@ -4685,46 +4568,6 @@ mod tests {
         let ba = merge_sm_policy_decision(merge_sm_policy_decision(base(), &d2), &d1);
         assert_eq!(ordered(ab.pcc_rules.clone()), ordered(ba.pcc_rules));
         assert_eq!(ids_2313(&ab), ["B", "C"]);
-    }
-
-    /// #2313: the SMF's own XR rule (`ensure_xr_for_dnn`) is held once, whether or
-    /// not the PCF names the same id, and stays across a decision that does not;
-    /// the XR binding consumer (`decision_to_session_policy`) sees each rule once.
-    ///
-    /// REVERT-VERIFIED: with the SMF's rule kept beside the PCF's of the same id,
-    /// `left: ["A", "xr-default-82", "xr-default-82"]`.
-    #[test]
-    fn the_xr_rule_is_held_once_2313() {
-        let mut dec = created_2313();
-        dec.ensure_xr_for_dnn("xr");
-        assert_eq!(ids_2313(&dec), ["A", "B", "xr-default-82"]);
-        // A decision that does not name it: the SMF's rule stays.
-        let dec = merge_sm_policy_decision(dec, &serde_json::json!({ "pccRules": { "B": null } }));
-        assert_eq!(ids_2313(&dec), ["A", "xr-default-82"]);
-        // The PCF names it: its rule replaces the SMF's, once.
-        let dec = merge_sm_policy_decision(
-            dec,
-            &serde_json::json!({
-                "pccRules": { "xr-default-82": { "precedence": 10, "refQosData": ["qx"],
-                    "flowInfos": [{ "flowDescription": "permit out ip from any to assigned" }] } },
-                "qosDecs": { "qx": { "qosId": "qx", "5qi": 82, "maxbrDl": "40 Mbps",
-                    "gbrDl": "20 Mbps" } },
-            }),
-        );
-        assert_eq!(ids_2313(&dec), ["A", "xr-default-82"]);
-        assert_eq!(
-            rule_2313(&dec, "xr-default-82").mbr_dl_bps,
-            Some(40_000_000)
-        );
-        let sp = crate::decision_to_session_policy(&dec);
-        let mut seen: Vec<&str> = sp
-            .pcc_rules
-            .iter()
-            .filter_map(|r| r.id.as_deref())
-            .collect();
-        let n = seen.len();
-        seen.dedup();
-        assert_eq!((n, seen), (2, vec!["A", "xr-default-82"]));
     }
 
     /// #2313: the binding's PCC rules survive the durable snapshot (#191), and a
