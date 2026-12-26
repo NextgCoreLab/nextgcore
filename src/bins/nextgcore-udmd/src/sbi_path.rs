@@ -723,7 +723,7 @@ async fn resolve_udr() -> Result<(Option<String>, Producer), String> {
         .ok_or_else(|| "No UDR instance discovered and UDR_SBI_ADDR not set".to_string())
 }
 
-/// Send a Nudr_DataRepository request to the UDR ([`resolve_udr`]).
+/// Send a Nudr_DataRepository request to the UDR (`resolve_udr`).
 pub async fn udm_sbi_discover_and_send_nudr_dr(
     udm_ue_id: u64,
     stream_id: u64,
