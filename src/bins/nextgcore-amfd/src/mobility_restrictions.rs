@@ -222,7 +222,7 @@ impl Restrictions {
     }
 
     /// The service area as a UE in `tai` and its NG-RAN node are told it, `None` when all
-    /// areas are allowed. Both keep [`MAX_LISTED`] tracking areas. The registration area is
+    /// areas are allowed. Both keep `MAX_LISTED` tracking areas. The registration area is
     /// `tai` alone, so both get a new list in the next one: `tai` is always among the listed.
     pub fn listed_service_area(&self, tai: &Tai5gs) -> Option<ServiceArea> {
         let area = self.service_area.as_ref()?;

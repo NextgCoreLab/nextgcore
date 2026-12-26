@@ -7775,7 +7775,13 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
         let marked = guard.amf_ue_with_mut(ue.id, |ue| {
             ue.handed_over_event_subscriptions = handed_over_ids;
             // A repeated transfer does not undo what the UDM has said since.
-            ue.moving_away.get_or_insert_default();
+            let moving = ue.moving_away.get_or_insert_default();
+            let request = (reason != "MOBI_REG_UE_VALIDATED").then_some(ue.ul_count);
+            if moving.transfers == 0 || request.is_none() || moving.request != request {
+                moving.transfers = moving.transfers.saturating_add(1);
+            }
+            moving.request = request;
+            moving.failed = None;
             ue.amf_ue_context_transfer_state = UeContextTransferState::TransferOldAmf;
             ue.clone()
         });
@@ -7791,6 +7797,9 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
     if let Ok(guard) = ctx.read() {
         guard.amf_ue_with_mut(ue.id, |ue| {
             if let Some(moving) = ue.moving_away.as_mut() {
+                for psi in &given {
+                    ue.smfs_to_correct |= AmfUe::psi_bit(*psi);
+                }
                 moving.sessions = given;
             }
         });
@@ -8023,18 +8032,34 @@ fn complete_move(ue_id: u64, to_release: &[u8], mut moved: crate::context::Moved
 /// The registration at the other AMF failed: UE `ue_id` stays here as if its context had not
 /// been transferred, event subscriptions included (#1727 review M2). Unless the UDM has said
 /// that the other AMF serves it: then the UE is registered nowhere, and is dropped.
+///
+/// #3301: the other AMF may have told the SMFs that it serves the UE, so they are told that
+/// this one does. When the context was given out again since, that move goes on, and the UE
+/// is kept for [`MOVED_UE_GUARD`] at most without a word about it.
 fn keep_after_transfer(ue_id: u64) {
     let ctx = amf_self();
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-    let lost = guard
+    let now = std::time::Instant::now();
+    let (lost, to_correct) = guard
         .amf_ue_with_mut(ue_id, |ue| {
+            if let Some(moving) = ue.moving_away.as_mut().filter(|m| m.transfers > 1) {
+                moving.transfers -= 1;
+                moving.failed = Some(now);
+                keep_if_nothing_follows(ue_id, now);
+                return (false, 0);
+            }
             ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
             ue.handed_over_event_subscriptions.clear();
-            ue.moving_away
-                .take()
-                .is_some_and(|moving| moving.other_amf_registered.is_some())
+            let moving = ue.moving_away.take();
+            match moving.is_some_and(|m| m.other_amf_registered.is_some()) {
+                true => (true, 0),
+                false => (false, std::mem::take(&mut ue.smfs_to_correct)),
+            }
         })
-        .unwrap_or(false);
+        .unwrap_or_default();
+    if to_correct != 0 {
+        guard.smf_correction_add(ue_id, to_correct);
+    }
     if lost {
         guard.network_dereg_add(crate::context::PendingNetworkDereg {
             amf_ue_ngap_id: ue_id,
@@ -8045,6 +8070,28 @@ fn keep_after_transfer(ue_id: u64) {
             moved: None,
         });
     }
+}
+
+/// One of several transfers of the context of UE `ue_id` has failed, at `failed`. The UE stays
+/// here when nothing is heard about the others in [`MOVED_UE_GUARD`].
+fn keep_if_nothing_follows(ue_id: u64, failed: std::time::Instant) {
+    tokio::spawn(async move {
+        tokio::time::sleep(MOVED_UE_GUARD).await;
+        let still = amf_self()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .amf_ue_with_mut(ue_id, |ue| match ue.moving_away.as_mut() {
+                Some(m) if m.failed == Some(failed) && m.other_amf_registered.is_none() => {
+                    m.transfers = 1;
+                    true
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if still {
+            keep_after_transfer(ue_id);
+        }
+    });
 }
 
 /// How long the context of a UE that another AMF serves is kept for that AMF's
@@ -8069,7 +8116,10 @@ fn wait_for_status_update(ue_id: u64) -> bool {
                 moving.other_amf_registered = Some(now);
                 true
             }
-            None => false,
+            None => {
+                ue.served_elsewhere = true;
+                false
+            }
         })
         .unwrap_or(false);
     if waits {

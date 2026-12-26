@@ -5,6 +5,9 @@
 //! it serves the UE now, and puts the session on its own record. The ones it cannot take
 //! over are named to the old AMF, which releases them at their SMFs. The old AMF then drops
 //! the UE without a word to it.
+//!
+//! When the registration at the new AMF fails, the UE stays at the old one, which tells the
+//! SMFs that it serves the UE (#3301): the new AMF may have told them that it does.
 
 use super::*;
 use crate::context::AssignedEbi;
@@ -12,6 +15,118 @@ use crate::sbi_path::{SbiError, SbiResult};
 
 /// The longest a registration waits for the SMFs to accept the new serving AMF.
 const SMF_WAIT: Duration = Duration::from_secs(3);
+
+/// The longest a NOT_TRANSFERRED waits for the end of this AMF's own updates to the SMFs. They
+/// end within [`SMF_WAIT`].
+pub(super) const OWN_UPDATES_WAIT: Duration = Duration::from_millis(3_500);
+
+/// Whether this AMF tells the SMFs of a transferred context that it serves the UE (#3301).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnUpdate {
+    None,
+    Running,
+    /// The move has failed: none is started any more.
+    GivenUp,
+}
+
+/// What [`OwnUpdate`] a context transfer is at. The record of the UE and the completion of its
+/// registration, which can outlive the record, share it.
+#[derive(Debug)]
+pub(super) struct OwnUpdates {
+    now: tokio::sync::watch::Sender<OwnUpdate>,
+    seen: tokio::sync::watch::Receiver<OwnUpdate>,
+}
+
+impl Default for OwnUpdates {
+    fn default() -> Self {
+        let (now, seen) = tokio::sync::watch::channel(OwnUpdate::None);
+        Self { now, seen }
+    }
+}
+
+/// The updates run until this is dropped.
+struct UpdatesRun(Arc<OwnUpdates>);
+
+impl Drop for UpdatesRun {
+    fn drop(&mut self) {
+        self.0.now.send_replace(OwnUpdate::None);
+    }
+}
+
+impl OwnUpdates {
+    /// The updates start now. `None` when the move has failed already.
+    fn start(self: &Arc<Self>) -> Option<UpdatesRun> {
+        self.now
+            .send_if_modified(|now| {
+                let may = *now != OwnUpdate::GivenUp;
+                if may {
+                    *now = OwnUpdate::Running;
+                }
+                may
+            })
+            .then(|| UpdatesRun(Arc::clone(self)))
+    }
+
+    /// The move has failed, as of this call. The answer ends when no update runs any more, or
+    /// after [`OWN_UPDATES_WAIT`].
+    pub(super) fn give_up(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.now.send_if_modified(|now| {
+            let idle = *now == OwnUpdate::None;
+            if idle {
+                *now = OwnUpdate::GivenUp;
+            }
+            idle
+        });
+        let mut state = self.seen.clone();
+        let end = tokio::time::Instant::now() + OWN_UPDATES_WAIT;
+        async move {
+            let ended = state.wait_for(|now| *now != OwnUpdate::Running);
+            if tokio::time::timeout_at(end, ended).await.is_err() {
+                log::warn!("the SMF updates of a context transfer that failed have not ended");
+            }
+        }
+    }
+}
+
+/// Whether UE `amf_ue_ngap_id` is still here with a session.
+pub(super) enum Kept {
+    Yes,
+    No,
+    NoRecord,
+}
+
+/// Whether this AMF serves PDU session `psi` of the UE with SM context `sm_ref`: the UE has
+/// not begun to move to another AMF again, and the UDM names no other one.
+pub(super) fn keeps_session(amf_ue_ngap_id: u64, psi: u8, sm_ref: &str) -> Kept {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let here = ctx.amf_ue_with_mut(amf_ue_ngap_id, |ue| {
+        if ue.moving_away.is_some() {
+            // Due again when that move fails too.
+            ue.smfs_to_correct |= crate::context::AmfUe::psi_bit(psi);
+        }
+        ue.moving_away.is_none() && !ue.served_elsewhere
+    });
+    let held = || {
+        let session = ctx.sess_find_by_psi(amf_ue_ngap_id, psi);
+        session.is_some_and(|s| s.sm_context_ref.as_deref() == Some(sm_ref))
+    };
+    match here {
+        None => Kept::NoRecord,
+        Some(true) if held() => Kept::Yes,
+        Some(_) => Kept::No,
+    }
+}
+
+/// The SMF of PDU session `psi` could not be told that this AMF serves the UE: it is told when
+/// the next move of the UE fails.
+pub(super) fn correct_later(amf_ue_ngap_id: u64, psi: u8) {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.amf_ue_with_mut(amf_ue_ngap_id, |ue| {
+        ue.smfs_to_correct |= crate::context::AmfUe::psi_bit(psi);
+    });
+}
 
 /// A PDU session of the transferred context, with the SMF that holds it.
 struct TransferredSession {
@@ -127,6 +242,8 @@ pub(super) async fn take_over_sessions(
     if ue.amf_ue.registration_type != gmm_build::registration_type::MOBILITY_UPDATING {
         return None;
     }
+    // Declared before the updates, so it ends after them.
+    let _running = pending.own_updates.start()?;
     let (sessions, mut refused) = transferred_sessions(&pending.ue_context);
     let requested = &ue.amf_ue.requested_nssai;
     let (sessions, no_slice): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|s| {
@@ -202,6 +319,23 @@ pub(super) async fn take_over_sessions(
 }
 
 impl NgapServer {
+    /// Tell the SMFs of the queued UEs that this AMF serves them still (#3301, TS 23.502
+    /// §4.2.2.2.2 step 10, TS 29.502 §5.2.2.3.1).
+    pub(super) fn process_smf_corrections(&mut self) {
+        let queued = {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.smf_correction_drain()
+        };
+        for (id, sessions) in queued {
+            let id = self.ue_id_now(id);
+            if let Some(state) = self.ue_auth_state.get(id) {
+                let since = ue_context_takeover::ServingSince::Always(sessions);
+                self.spawn_smf_serving_updates(id, &state, since);
+            }
+        }
+    }
+
     /// The registration of the UE goes through: put the sessions that were taken over on its
     /// record, and tell the old AMF ([`Self::commit_context_transfer`]).
     pub(super) fn adopt_sessions(&mut self, amf_ue_ngap_id: u64, takeover: SessionTakeover) {
@@ -315,5 +449,29 @@ impl NgapServer {
         self.remove_ue_record(amf_ue_ngap_id);
         self.drop_connection_and_entries(amf_ue_ngap_id, &state, true)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3301: a move that has failed waits for the updates that run, but not for ever, and
+    /// lets none start after it.
+    #[tokio::test]
+    async fn a_failed_move_waits_a_limited_time() {
+        let updates = Arc::<OwnUpdates>::default();
+        let started = tokio::time::Instant::now();
+        let running = updates.start().expect("starts");
+        updates.give_up().await;
+        let waited = started.elapsed();
+        assert!(waited >= OWN_UPDATES_WAIT && waited < OWN_UPDATES_WAIT * 2);
+        let started = tokio::time::Instant::now();
+        let waits = updates.give_up();
+        drop(running);
+        waits.await;
+        updates.give_up().await;
+        assert!(started.elapsed() < OWN_UPDATES_WAIT, "nothing runs");
+        assert!(updates.start().is_none(), "the move has failed");
     }
 }

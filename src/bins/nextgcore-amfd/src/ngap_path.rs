@@ -521,6 +521,8 @@ pub(crate) struct PendingContextTransfer {
     /// The PDU sessions that are not taken over, for the old AMF to release
     /// (`toReleaseSessionList`).
     to_release: Vec<u8>,
+    /// What this AMF tells the SMFs of the sessions (#3301).
+    own_updates: Arc<context_transfer::OwnUpdates>,
 }
 
 /// #1731: Namf_Communication_RegistrationStatusUpdate toward the old AMF of
@@ -547,6 +549,11 @@ pub(crate) struct PendingContextTransfer {
 /// [`MAX_SETTLE_RESENDS`]. The lane key's host is normalised
 /// ([`normalise_peer_host`]), so two spellings of one AMF share one lane.
 ///
+/// #3301: a NOT_TRANSFERRED makes the old AMF tell the SMFs that it serves the UE. This AMF
+/// may be telling them the same about itself, so the NOT_TRANSFERRED waits for the end of
+/// that, a limited time ([`context_transfer::OWN_UPDATES_WAIT`]). It holds the lane then: no
+/// later status about the context goes out before it either.
+///
 /// Returns the task, which only the tests use.
 fn spawn_registration_status_update(
     pending: PendingContextTransfer,
@@ -560,8 +567,12 @@ fn spawn_registration_status_update(
         pending.peer_port,
         pending.presented.to_context_id(),
     ));
+    let own_updates = (!transferred).then(|| pending.own_updates.give_up());
     Some(handle.spawn(Box::pin(async move {
         let _turn = ticket.lane.lock().await;
+        if let Some(ended) = own_updates {
+            ended.await;
+        }
         if !ticket.is_latest() {
             log::debug!(
                 "[{}] RegistrationStatusUpdate ({}) to {}:{} superseded by a later outcome \
@@ -650,15 +661,15 @@ const STATUS_UPDATE_SETTLE: std::time::Duration = std::time::Duration::from_mill
     2 * crate::sbi_path::REGISTRATION_STATUS_UPDATE_TIMEOUT.as_millis() as u64,
 );
 
-/// #1857: whether a failed RegistrationStatusUpdate was answered by the old AMF
-/// (so it did not apply it, and will not later): a non-2xx other than 502, 503 or
-/// 504, which an SCP or proxy answers for a request it could not deliver
-/// (TS 29.500 §6.10).
+/// #1857: whether a failed RegistrationStatusUpdate was answered by the old AMF for good
+/// (so it did not apply it, and will not later): a non-2xx other than a 5xx, of which
+/// an SCP or proxy answers 502, 503 or 504 for a request it could not deliver
+/// (TS 29.500 §6.10), or a 429. After those the update is sent again.
 fn answered_by_the_peer(e: &crate::sbi_path::SbiError) -> bool {
     matches!(
         e,
         crate::sbi_path::SbiError::PeerStatus { status, .. }
-            if !matches!(*status, 502..=504)
+            if !matches!(*status, 429 | 500..=599)
     )
 }
 
@@ -835,6 +846,15 @@ impl Drop for StatusUpdateTicket {
         {
             lanes.remove(&self.key);
         }
+    }
+}
+
+/// The AMF is about to stop: the old AMFs hear what became of the moves that have ended
+/// (#3301), as far as they answer.
+async fn status_updates_sent() {
+    let end = Instant::now() + crate::sbi_path::REGISTRATION_STATUS_UPDATE_TIMEOUT;
+    while !status_update_lanes().is_empty() && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -3939,6 +3959,7 @@ impl NgapServer {
         // a changed subscribed UE-AMBR (#1776, TS 23.502 §4.5.1). Dormant when none.
         self.process_ue_ambr_modifications().await;
         self.process_service_area_updates().await;
+        self.process_smf_corrections();
         self.process_waiting_as_keys().await;
         self.process_location_reporting().await;
     }
@@ -9795,8 +9816,15 @@ impl NgapServer {
         ul_count: u32,
     ) -> Result<()> {
         state.sessions_moved_in = None;
-        // The UE is here, whatever AMF asked for its context before.
-        state.amf_ue.moving_away = None;
+        // The UE is here, whatever AMF asked for its context before. An SMF can have that AMF
+        // as the serving one (#3301). When it says that the move failed, they are told again:
+        // its own updates may still have been under way.
+        if state.amf_ue.moving_away.take().is_some() && state.amf_ue.smfs_to_correct != 0 {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.smf_correction_add(amf_ue_ngap_id, state.amf_ue.smfs_to_correct);
+        }
+        state.amf_ue.served_elsewhere = false;
         state.amf_ue.handed_over_event_subscriptions.clear();
         // TS 33.501 §6.12.3: a new 5G-GUTI in every registration procedure. An initial
         // registration has its own already.
@@ -28704,6 +28732,7 @@ pub async fn amf_ngap_flush_ue_contexts() {
         server
             .finish_registrations(registration_steps::SHUTDOWN_LIMIT)
             .await;
+        status_updates_sent().await;
         server
             .flush_ue_contexts(ue_context_store::SHUTDOWN_FLUSH_TIMEOUT)
             .await;
@@ -29062,6 +29091,7 @@ async fn fetch_ue_context_from_old_amf(
             supi,
             ue_context: transferred.ue_context,
             to_release: Vec::new(),
+            own_updates: Arc::default(),
         },
     })
 }
@@ -51952,6 +51982,7 @@ mod tests {
             supi: format!("imsi-0010100017{tmsi:05}"),
             ue_context: serde_json::json!({}),
             to_release: Vec::new(),
+            own_updates: Arc::default(),
         }
     }
 
@@ -52192,14 +52223,16 @@ mod tests {
                 retry_after: None,
             }
         ));
-        assert!(answered_by_the_peer(
-            &crate::sbi_path::SbiError::PeerStatus {
+        let refused = |status| {
+            answered_by_the_peer(&crate::sbi_path::SbiError::PeerStatus {
                 what: String::new(),
-                status: 404,
+                status,
                 cause: None,
                 retry_after: None,
-            }
-        ));
+            })
+        };
+        assert!(refused(404) && refused(400));
+        assert!(!refused(500) && !refused(429), "for now only");
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let s = seen.clone();
         let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -52226,6 +52259,17 @@ mod tests {
             2,
             "the update the proxy did not deliver is sent again"
         );
+        peer.stop().await.expect("stop");
+    }
+
+    /// #3301: the AMF stops after it has decided that a move failed. The old AMF hears it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_shutdown_waits_for_the_status_updates() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (peer, port, _holds, applied) = old_amf_1769(300).await;
+        let _ = spawn_registration_status_update(pending_1769(port, 33_013), false);
+        status_updates_sent().await;
+        assert_eq!(*applied.lock().expect("applied"), ["NOT_TRANSFERRED"]);
         peer.stop().await.expect("stop");
     }
 
