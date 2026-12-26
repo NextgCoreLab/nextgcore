@@ -6,7 +6,9 @@ use super::handler_tests::{
     decode_sent, dl_nas_message_type, forget_amf_sessions, hold_session, secured_registered_ue,
     ue_protect, uplink_nas_transport, Sent, ASSOC, SLICE,
 };
-use super::integrity_failure_tests::{initial_ue_message, service_request_for};
+use super::integrity_failure_tests::{
+    initial_ue_message, local_guti_registration_request, service_request_for,
+};
 use super::slice_selection_tests::Serves;
 use super::*;
 use crate::namf_server::handover_to_amf::ANSWER_WAIT;
@@ -1161,14 +1163,37 @@ async fn only_some_uplinks_wait_2839() {
     let mut rig = rig().await;
     let ue = 28_391_640;
     rig.commanded(ue).await;
-    for _ in 0..40 {
-        rig.wants(ue, Wants::Uplink).await;
-    }
-    assert_eq!(rig.server.departures[&ue].held_uplinks(), 16);
     // One with the IDs of another connection is not of this handover.
     let other = uplink_nas_transport(ue, RAN_UE + 1, &[0x7E, 0, 0x64, 0x6F]);
     let _ = rig.server.handle_uplink_nas_transport(ASSOC, &other).await;
-    assert_eq!(rig.server.departures[&ue].held_uplinks(), 16);
+    assert_eq!(rig.server.departures[&ue].held(), 0);
+    for _ in 0..40 {
+        rig.wants(ue, Wants::Uplink).await;
+    }
+    assert_eq!(rig.server.departures[&ue].held(), 16);
+    for _ in 0..3 {
+        rig.wants(ue, Wants::Capability).await;
+        assert_eq!(rig.server.departures[&ue].held(), 17, "one update for all");
+    }
+    rig.end(ue);
+}
+
+/// Before the HANDOVER COMMAND a message goes at once, and ends the handover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_waits_for_the_other_amf_2839() {
+    let mut rig = rig().await;
+    let ue = 28_391_641;
+    rig.hold_answers();
+    rig.ue(ue, &[1]);
+    rig.sends(&required(ue, &[1])).await;
+    rig.until_asked(ue).await;
+    rig.wants(ue, Wants::Uplink).await;
+    assert_eq!(rig.at_gnb().len(), 1, "the answer to the UE");
+    rig.let_answer();
+    rig.turn().await;
+    assert_eq!(failure(&rig.at_gnb(), "used"), OTHER_PROCEDURE);
+    assert_eq!(rig.released(ue), 1);
+    rig.is_here(ue, "used");
     rig.end(ue);
 }
 
@@ -1181,16 +1206,7 @@ async fn a_ue_that_comes_back_is_answered_2839() {
     let tmsi = 0x2839_1650;
     rig.commanded(ue).await;
     rig.wants(ue, Wants::Uplink).await;
-    rig.server.ue_auth_state.with_mut(ue, |s| {
-        s.cm_idle = true;
-        let guami = super::local_guami();
-        let guti = &mut s.amf_ue.current_guti;
-        guti.plmn_id = guami.plmn_id;
-        guti.amf_region_id = guami.amf_id.region;
-        guti.amf_set_id = guami.amf_id.set;
-        guti.amf_pointer = guami.amf_id.pointer;
-        guti.tmsi = tmsi;
-    });
+    rig.idle_with(ue, tmsi);
     let request = ue_protect(&service_request_for(tmsi, &[]), 7);
     let pdu = initial_ue_message(RAN_UE + 7, request);
     let handled = rig.server.handle_initial_ue_message(ASSOC, &pdu).await;
@@ -1203,12 +1219,53 @@ async fn a_ue_that_comes_back_is_answered_2839() {
     assert_eq!(rig.at_gnb().len(), 1, "the answer");
     rig.turn().await;
     assert_eq!(rig.released(ue), 1);
-    assert_eq!(
-        ue_of(&rig.server, back).dl_count,
-        11,
-        "not to the old message"
-    );
+    assert!(rig.at_gnb().is_empty(), "nothing to the old message");
+    assert_eq!(ue_of(&rig.server, back).dl_count, 11);
     rig.end(back);
+}
+
+/// One whose REGISTRATION REQUEST fails the integrity check is authenticated on a connection of
+/// its own. That is no part of the handover, which goes on until the UE has authenticated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_to_authenticate_is_not_away_2839() {
+    let mut rig = rig().await;
+    let ue = 28_391_651;
+    let tmsi = 0x2839_1651;
+    rig.commanded(ue).await;
+    rig.idle_with(ue, tmsi);
+    let request = ue_protect(&local_guti_registration_request(3, tmsi), 7);
+    let pdu = initial_ue_message(RAN_UE + 7, request);
+    let crate::ngap_asn1::NasTransportDecode::Proceed { message, .. } =
+        crate::ngap_asn1::decode_initial_ue_message_asn1(&pdu)
+    else {
+        panic!("an INITIAL UE MESSAGE");
+    };
+    let state = rig.server.ue_auth_state.get(ue).expect("the UE");
+    let new = ue + 50;
+    rig.server
+        .hold_provisional_idle_context(ue, state, ASSOC, new, &message);
+    let copy = ue_of(&rig.server, new);
+    assert!(copy.handover_away.is_none() && copy.moving_away.is_none());
+    assert!(ue_of(&rig.server, ue).handover_away.is_some());
+    assert!(rig.server.handover_runs(ue));
+    rig.end(new);
+    rig.end(ue);
+}
+
+impl Rig {
+    /// The UE is idle, with a 5G-GUTI of this AMF.
+    fn idle_with(&mut self, ue: u64, tmsi: u32) {
+        self.server.ue_auth_state.with_mut(ue, |s| {
+            s.cm_idle = true;
+            let guami = super::local_guami();
+            let guti = &mut s.amf_ue.current_guti;
+            guti.plmn_id = guami.plmn_id;
+            guti.amf_region_id = guami.amf_id.region;
+            guti.amf_set_id = guami.amf_id.set;
+            guti.amf_pointer = guami.amf_id.pointer;
+            guti.tmsi = tmsi;
+        });
+    }
 }
 
 /// What happens to the UE while the other AMF prepares the handover.
@@ -1305,6 +1362,9 @@ async fn a_handover_is_given_up_2839() {
                     rig.server.ue_auth_state.remove(ue);
                     rig.server.ue_auth_state.insert(ue + 50, back);
                     rig.server.rekey_ue_sessions(ue, ue + 50);
+                    // Its request is answered next.
+                    let back = ue_of(&rig.server, ue + 50);
+                    assert!(back.handover_away.is_none(), "{what}");
                     rig.server.forget_ue(ue);
                 }
                 Another => {

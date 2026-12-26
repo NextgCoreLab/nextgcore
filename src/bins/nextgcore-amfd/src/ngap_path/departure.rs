@@ -143,9 +143,8 @@ impl Departure {
     }
 
     #[cfg(test)]
-    pub(super) fn held_uplinks(&self) -> usize {
-        let held = self.held.iter();
-        held.filter(|h| matches!(h, Held::Uplink(_))).count()
+    pub(super) fn held(&self) -> usize {
+        self.held.len()
     }
 
     /// The UE does not arrive in time.
