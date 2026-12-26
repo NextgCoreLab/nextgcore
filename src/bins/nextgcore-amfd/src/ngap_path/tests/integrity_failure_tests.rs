@@ -1491,10 +1491,11 @@ async fn a_failed_security_mode_control_keeps_the_old_context() {
             nas[2] ^= 0xFF;
         }
         uplink(&mut server, id, ran, &nas).await;
-        // Under the old keys, after the snapshot was taken.
+        // Under the old keys, after the snapshot was taken. The AUTHENTICATION REQUEST on a
+        // secured connection had COUNT 0.
         for count in 0..2 {
             let pdu = server.protect_nas(id, &status).expect("protected");
-            assert_eq!(pdu[6], count, "{what}");
+            assert_eq!(pdu[6], count + u8::from(verified), "{what}");
         }
         sent(&mut server);
         // It answers no command yet.
@@ -1566,8 +1567,8 @@ async fn a_failed_security_mode_control_keeps_the_old_context() {
         );
         assert!(server.sm_context_refs.contains_key(&(id, 5)), "{what}");
         let next = server.protect_nas(id, &status).expect("protected");
-        // The AUTHENTICATION REJECT on a secured connection took one.
-        let count = 2 + u8::from(verified && how == "wrong RES*");
+        // The AUTHENTICATION REQUEST and REJECT on a secured connection took one each.
+        let count = if verified { 4 } else { 2 };
         assert_eq!(next[6], count, "{what}: the next COUNT of the old keys");
         assert!(
             downlink_mac_verifies(&old, &next, u32::from(count)),
