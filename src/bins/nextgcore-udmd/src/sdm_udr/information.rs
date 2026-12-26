@@ -420,7 +420,7 @@ pub(super) async fn sweep_acknowledged() {
         .filter(|supi| leg(supi).is_none());
     for supi in without_leg.take(SWEEP_MAX_LOOKUPS) {
         *lock(&SWEPT) = Some(supi.clone());
-        let gone = match udr_call(SbiRequest::get(udr_data_path(supi, "am-data"))).await {
+        let gone = match udr_call(supi, SbiRequest::get(udr_data_path(supi, "am-data"))).await {
             Ok(resp) if resp.status == 404 => true,
             Ok(resp) if resp.status == 200 => {
                 json_body(&resp).is_some_and(|am_data| !crate::upu::has_source(&am_data))
