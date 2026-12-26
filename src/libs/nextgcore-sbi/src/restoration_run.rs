@@ -55,18 +55,38 @@ pub enum Outcome {
     Busy(Option<Duration>),
     /// The UDM refuses this UE.
     Refused,
-    /// The UDM failed. That is about this UE only when others are served meanwhile.
+    /// Another failure. It is about this UE only when others are served meanwhile.
     Failed,
 }
 
+/// The causes of a 403 or 404 that are about the UE (TS 29.503 Table 6.2.7.3-1).
+const ABOUT_THE_UE: [&str; 11] = [
+    "UNKNOWN_5GS_SUBSCRIPTION",
+    "NO_PS_SUBSCRIPTION",
+    "ROAMING_NOT_ALLOWED",
+    "USER_NOT_FOUND",
+    "CONTEXT_NOT_FOUND",
+    "ACCESS_NOT_ALLOWED",
+    "RAT_NOT_ALLOWED",
+    "DNN_NOT_ALLOWED",
+    "REAUTHENTICATION_REQUIRED",
+    "SERVICE_NOT_PROVISIONED",
+    "SERVICE_NOT_ALLOWED",
+];
+
 impl Outcome {
-    /// Of the status of an answer that is no success, `None` without an answer.
-    pub fn of_failure(status: Option<u16>, retry_after: Option<Duration>) -> Self {
-        match status {
+    /// Of an answer that is no success, by its status and cause; `None` without an answer.
+    pub fn of_failure(
+        status: Option<u16>,
+        cause: Option<&str>,
+        retry_after: Option<Duration>,
+    ) -> Self {
+        match (status, cause) {
             // 502 and 504: the UDM has no UDR.
-            None | Some(429 | 502..=504) => Self::Busy(retry_after),
-            Some(500..) => Self::Failed,
-            Some(_) => Self::Refused,
+            (None | Some(429 | 502..=504), _) => Self::Busy(retry_after),
+            (Some(403 | 404), Some(cause)) if ABOUT_THE_UE.contains(&cause) => Self::Refused,
+            // Also a 401, and a 403 for the access token: they are the same for every UE.
+            _ => Self::Failed,
         }
     }
 }
@@ -87,6 +107,8 @@ pub struct Counts {
 struct Tries {
     count: u8,
     served: u64,
+    /// The last answer was [`Outcome::Failed`].
+    failed: bool,
 }
 
 struct State<K> {
@@ -96,8 +118,10 @@ struct State<K> {
     refused: Vec<K>,
     /// All of them. One that is not here is not wanted any more.
     open: HashMap<K, Tries>,
-    /// How many UEs the UDM has served.
+    /// How many answers about their UE the UDM has given.
     served: u64,
+    /// How many UEs wait after an [`Outcome::Failed`].
+    failing: usize,
     /// Those that are sent now, and those of them that were added again meanwhile.
     sent: HashSet<K>,
     again: HashSet<K>,
@@ -118,6 +142,7 @@ impl<K> Default for State<K> {
             refused: Vec::new(),
             open: HashMap::new(),
             served: 0,
+            failing: 0,
             sent: HashSet::new(),
             again: HashSet::new(),
             running: false,
@@ -126,6 +151,23 @@ impl<K> Default for State<K> {
             paused_until: None,
             pause: Duration::ZERO,
             counts: Counts::default(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> State<K> {
+    /// The UE is not open any more.
+    fn close(&mut self, key: &K) {
+        if self.open.remove(key).is_some_and(|tries| tries.failed) {
+            self.failing -= 1;
+            self.failure_ended();
+        }
+    }
+
+    /// One line when the last UE that waited for a failure is through, not one for each try.
+    fn failure_ended(&self) {
+        if self.failing == 0 {
+            log::info!("No UE waits for a failure of the UDM any more");
         }
     }
 }
@@ -162,7 +204,7 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
     /// `key` needs no restoration any more: its UE registered by itself, or left.
     pub fn forget(&self, key: &K) {
         let mut state = self.state();
-        state.open.remove(key);
+        state.close(key);
         state.again.remove(key);
     }
 
@@ -181,7 +223,8 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
     {
         let mut state = self.state();
         for key in keys {
-            let known = state.open.insert(key.clone(), Tries::default()).is_some();
+            let known = state.open.contains_key(&key);
+            state.open.entry(key.clone()).or_default().count = 0;
             if state.sent.contains(&key) {
                 state.again.insert(key);
             } else if !known {
@@ -347,35 +390,42 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
         let Some(tries) = state.open.get_mut(&key) else {
             return;
         };
+        let failed = outcome == Outcome::Failed;
+        let before = std::mem::replace(&mut tries.failed, failed);
+        if outcome == Outcome::Refused || (failed && served > tries.served) {
+            tries.count += 1;
+        }
+        tries.served = served;
+        let last = tries.count >= TRIES;
+        if failed && !before {
+            state.failing += 1;
+            if state.failing == 1 {
+                log::warn!(
+                    "The UDM fails for a UE: it waits, and is tried again until it is served"
+                );
+            }
+        } else if before && !failed {
+            state.failing -= 1;
+            state.failure_ended();
+        }
+        if !failed {
+            state.served += 1;
+        }
         // Another loss, after this request was made.
         if again {
             state.queue.push_back(key);
             return;
         }
-        if outcome == Outcome::Refused || (outcome == Outcome::Failed && served > tries.served) {
-            tries.count += 1;
-        }
-        tries.served = served;
-        let last = tries.count >= TRIES;
         match outcome {
             Outcome::Refused | Outcome::Failed if !last => {
                 state.refused.push(key);
                 return;
             }
-            Outcome::Refused | Outcome::Failed => {
-                state.counts.given_up += 1;
-                log::warn!("A UE is not restored at the UDM after {TRIES} tries");
-            }
-            Outcome::Outdated => {
-                state.served += 1;
-                state.counts.outdated += 1;
-            }
-            Outcome::Done | Outcome::Busy(_) => {
-                state.served += 1;
-                state.counts.restored += 1;
-            }
+            Outcome::Refused | Outcome::Failed => state.counts.given_up += 1,
+            Outcome::Outdated => state.counts.outdated += 1,
+            Outcome::Done | Outcome::Busy(_) => state.counts.restored += 1,
         }
-        state.open.remove(&key);
+        state.close(&key);
     }
 
     fn try_the_refused_again(&self) {

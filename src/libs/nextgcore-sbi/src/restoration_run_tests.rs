@@ -212,28 +212,62 @@ async fn a_refused_ue_has_five_tries_3567() {
     assert_eq!(run.counts(), counts);
 }
 
-/// A failure of the UDM for everybody is no try, one for a single UE is.
+/// A failure for every UE is no try of any: all are restored when it is over.
 #[tokio::test(start_paused = true)]
 async fn a_failure_for_everybody_is_no_try_3567() {
-    let udm = Udm::new(Duration::ZERO);
+    let udm = Udm::new(Duration::from_millis(5));
     let run = Run::new(at_once());
     let clock = udm.start;
-    let answer = move |key, _| match key {
-        _ if clock.elapsed() < secs(3600) => Outcome::Failed,
-        1 => Outcome::Failed,
-        _ => Outcome::Done,
+    let answer = move |_, _| match clock.elapsed() < secs(600) {
+        true => Outcome::Failed,
+        false => Outcome::Done,
     };
-    run.add(0..10, None, udm.send(answer));
-    tokio::time::sleep(secs(3500)).await;
-    assert_eq!((run.counts().waiting, run.counts().given_up), (10, 0));
-    // The one that fails still is given up while others are served.
-    for more in 0..10 {
-        tokio::time::sleep(secs(60)).await;
-        run.add([100 + more], None, udm.send(answer));
-    }
+    run.add(0..100, None, udm.send(answer));
+    tokio::time::sleep(secs(599)).await;
+    let counts = run.counts();
+    assert_eq!((counts.waiting, counts.given_up), (100, 0));
+    assert_eq!(run.state().failing, 100);
+    assert!(udm.sent().len() > 1000, "more than five tries for each");
+    let first_minute = udm.sent().into_iter().filter(|(_, at)| *at < secs(60));
+    assert!(first_minute.count() <= 50 * 60, "within the pace");
     over(&run).await;
     let counts = run.counts();
-    assert_eq!((counts.restored, counts.given_up), (19, 1));
+    assert_eq!((counts.restored, counts.given_up), (100, 0));
+    assert_eq!(run.state().failing, 0);
+}
+
+/// A UE that fails while the UDM answers for others is given up after its tries. An answer
+/// for others is a success, or a refusal that is about the UE.
+#[tokio::test(start_paused = true)]
+async fn a_failure_for_one_ue_is_a_try_3567() {
+    for other in [
+        Outcome::Done,
+        Outcome::Outdated,
+        Outcome::Refused,
+        Outcome::Failed,
+    ] {
+        let udm = Udm::new(Duration::ZERO);
+        let run = Run::new(at_once());
+        let answer = move |key, _| match key {
+            1 => Outcome::Failed,
+            _ => other,
+        };
+        run.add([1], None, udm.send(answer));
+        for more in 0..10 {
+            tokio::time::sleep(secs(60)).await;
+            run.add([100 + more], None, udm.send(answer));
+        }
+        tokio::time::sleep(secs(600)).await;
+        let tries = udm.keys().into_iter().filter(|key| *key == 1).count();
+        let open = run.state().open.contains_key(&1);
+        match other {
+            Outcome::Failed => assert!(open && tries > 10, "{tries}"),
+            // The first try, before others were served, does not count.
+            _ => assert!(!open && (5..20).contains(&tries), "{other:?}: {tries}"),
+        }
+        run.forget(&1);
+        assert_eq!(run.state().failing, if open { 10 } else { 0 });
+    }
 }
 
 /// A second loss adds to the run, each UE is there once, and one that needs nothing any more
@@ -291,16 +325,22 @@ async fn a_new_ue_does_not_wait_for_a_refused_one_3567() {
 #[test]
 fn what_an_answer_means_3567() {
     let wait = Some(secs(7));
-    for (status, outcome) in [
-        (None, Outcome::Busy(wait)),
-        (Some(429), Outcome::Busy(wait)),
-        (Some(500), Outcome::Failed),
-        (Some(502), Outcome::Busy(wait)),
-        (Some(503), Outcome::Busy(wait)),
-        (Some(504), Outcome::Busy(wait)),
-        (Some(404), Outcome::Refused),
-        (Some(403), Outcome::Refused),
+    let (ue, token) = (Some("USER_NOT_FOUND"), Some("insufficient_scope"));
+    for (status, cause, outcome) in [
+        (None, None, Outcome::Busy(wait)),
+        (Some(429), None, Outcome::Busy(wait)),
+        (Some(500), None, Outcome::Failed),
+        (Some(502), None, Outcome::Busy(wait)),
+        (Some(503), ue, Outcome::Busy(wait)),
+        (Some(504), None, Outcome::Busy(wait)),
+        (Some(404), ue, Outcome::Refused),
+        (Some(404), None, Outcome::Failed),
+        (Some(403), Some("ROAMING_NOT_ALLOWED"), Outcome::Refused),
+        (Some(403), token, Outcome::Failed),
+        (Some(401), ue, Outcome::Failed),
+        (Some(400), ue, Outcome::Failed),
     ] {
-        assert_eq!(Outcome::of_failure(status, wait), outcome, "{status:?}");
+        let told = Outcome::of_failure(status, cause, wait);
+        assert_eq!(told, outcome, "{status:?} {cause:?}");
     }
 }
