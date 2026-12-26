@@ -20,6 +20,7 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ("lmfd/namf_client.rs", "discover_amf", "the serving AMF, which has the subscriptions of the LMF"),
     ("lmfd/nnef_client.rs", "discovered_nef", NOT_WITH_THE_SETTING),
     ("mbsmfd/namf_client.rs", "discover", "known before a ContextCreate: one per TMGI at a time"),
+    ("nefd/producer.rs", "discover", "the one UDR with the UE ID mappings, by the profiles; without the setting the UDM"),
     ("nssfd/home_nssf.rs", "discover", "leaves this NSSF out, and those that name no PLMN"),
     ("nwdafd/amf_mobility.rs", "subscribe_with_body_answer", "of a demo: the AMF that has the subscription"),
     ("nwdafd/model_monitor.rs", "subscribe_at_anlf", "the NWDAF that registered the model"),
