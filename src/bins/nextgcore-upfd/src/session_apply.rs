@@ -942,7 +942,6 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         }
                     }
                 }
-                session.allow_sources();
 
                 if !created_fars.is_empty() || !updated_fars.is_empty() {
                     let mut dp_fars = session.fars.write().unwrap();
@@ -978,6 +977,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     }
                     log::info!("Installed {} FARs for SEID={upf_seid:#x}", written.len());
                 }
+                session.allow_sources();
                 // #619: which FARs have a tunnel of their own, by the PFCP layer's rule,
                 // so a later move of the session's tunnel leaves them where they point.
                 if !removed_far_ids.is_empty() || !created_fars.is_empty() {

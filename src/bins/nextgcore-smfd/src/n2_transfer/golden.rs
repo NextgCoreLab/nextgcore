@@ -271,7 +271,10 @@ pub(crate) fn setup_request_octets(r: &SetupRequest) -> Vec<u8> {
     if r.data_forwarding_not_possible {
         ies.push((127, 0, vec![0x00]));
     }
-    ies.push((134, 0, vec![0x00]));
+    // PDUSessionType: extension `0`, then ipv4, ipv6, ipv4v6 or ethernet in three bits, which
+    // are 1, 2, 3 and 5 in TS 24.501 §9.11.4.11.
+    let pdu_session_type = [0, 0x10, 0x20, 0, 0x30][usize::from(r.pdu_session_type) - 1];
+    ies.push((134, 0, vec![pdu_session_type]));
     if let Some(e) = r.security {
         ies.push((138, 0, encoding(|b| security_indication(b, e))));
     }

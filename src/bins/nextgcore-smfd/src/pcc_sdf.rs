@@ -89,6 +89,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value};
 
+use crate::ethernet;
 use crate::n4_build::{PdrParams, QerParams, SessionModificationParams};
 use crate::policy::{parse_bitrate, Arp, PccDecisions};
 use crate::qos_flow::{self, FlowRates, QosFlow, UeFilter, UeRule};
@@ -214,6 +215,8 @@ pub(crate) struct DefaultFlow<'a> {
     pub ambr_dl_bps: u64,
     /// Whether the uplink F-TEID is known, on which the uplink PDRs detect.
     pub uplink: bool,
+    /// #3509: of an Ethernet session, whose flow descriptions are those of frames.
+    pub ethernet: Option<&'a ethernet::Session>,
 }
 
 /// The F-TEID of the session's uplink PDRs at its PSA (TS 29.244 §5.5.3: PDRs of one
@@ -407,6 +410,20 @@ pub(crate) fn plan(decisions: &PccDecisions, flow: &DefaultFlow, sm_context_ref:
             log::warn!(
                 "PCC rule {id} on ref={sm_context_ref} not enforced (RES_LIM): {MAX_RULES} \
                  rules are already enforced on the session"
+            );
+            if needed {
+                refuse(id, "RES_LIM");
+            }
+            continue;
+        }
+        if !flow.ethernet.is_none_or(|e| {
+            let dl = out.iter().flat_map(|r| &r.dl_flows);
+            let ul = out.iter().flat_map(|r| &r.ul_flows);
+            e.fits(dl.chain(&enforced.dl_flows), ul.chain(&enforced.ul_flows))
+        }) {
+            log::warn!(
+                "PCC rule {id} on ref={sm_context_ref} not enforced (RES_LIM): the Ethernet \
+                 packet filters of the session take too much room"
             );
             if needed {
                 refuse(id, "RES_LIM");
@@ -1158,29 +1175,21 @@ impl Direction {
         self.mbr.unwrap_or(self.ambr)
     }
 
-    /// Take in the flow description `desc` of rule `rule_id`.
-    fn add(&mut self, desc: &str, rule_id: &str, sm_context_ref: &str) {
-        let (code, why) = match nextgcore_ipfw::compile_rule(desc) {
-            // #2315 review MAJOR 1: this session serves IPv4 only, so an IPv6 filter
-            // matches none of its traffic. (Before #2419, upfd compared IPv4 only and
-            // an IPv6 filter matched every IPv4 packet; it now matches IPv6 only.)
-            Ok(r) if r.ipv6_src || r.ipv6_dst => (
-                None,
-                "an IPv6 filter, and this session serves IPv4 only".to_string(),
-            ),
+    /// Take in a flow description of rule `rule_id`, which the log shows as `shown`.
+    fn add(&mut self, flow: &Checked, shown: &str, rule_id: &str, sm_context_ref: &str) {
+        let (code, why) = match flow {
             Ok(_) if self.flows.len() == MAX_FLOWS_PER_RULE => {
                 (Some("RES_LIM"), format!("{MAX_FLOWS_PER_RULE} per rule"))
             }
-            Ok(r) => {
-                self.match_all |= is_match_all(&r);
-                self.flows.push(desc.to_string());
+            Ok((flow, every_packet)) => {
+                self.match_all |= every_packet;
+                self.flows.push(flow.clone());
                 return;
             }
-            // Never sent: a UPF that cannot read it could take the PDR as a match-all.
-            Err(e) => (Some("INCOR_FLOW_INFO"), e.to_string()),
+            Err((code, why)) => (*code, why.clone()),
         };
         log::warn!(
-            "PCC rule {rule_id} on ref={sm_context_ref}: {} flow description {desc:?} not \
+            "PCC rule {rule_id} on ref={sm_context_ref}: {} flow description {shown:?} not \
              enforced: {why}",
             self.name
         );
@@ -1192,6 +1201,31 @@ impl Direction {
         self.flows.clear();
         self.closed = false;
     }
+}
+
+/// A flow description as it is held on the rule, and whether every packet matches it. Else the
+/// `FailureCode` and why it is not enforced.
+type Checked = Result<(String, bool), (Option<&'static str>, String)>;
+
+fn checked_ip(desc: &str) -> Checked {
+    match nextgcore_ipfw::compile_rule(desc) {
+        // #2315 review MAJOR 1: this session serves IPv4 only, so an IPv6 filter
+        // matches none of its traffic. (Before #2419, upfd compared IPv4 only and
+        // an IPv6 filter matched every IPv4 packet; it now matches IPv6 only.)
+        Ok(r) if r.ipv6_src || r.ipv6_dst => Err((
+            None,
+            "an IPv6 filter, and this session serves IPv4 only".to_string(),
+        )),
+        Ok(r) => Ok((desc.to_string(), is_match_all(&r))),
+        // Never sent: a UPF that cannot read it could take the PDR as a match-all.
+        Err(e) => Err((Some("INCOR_FLOW_INFO"), e.to_string())),
+    }
+}
+
+/// #3509: the same for a flow of an Ethernet session.
+fn checked_frames(flow: Result<ethernet::Flow, String>) -> Checked {
+    let checked = flow.map(|f| (f.text(), f.is_every_frame()));
+    checked.map_err(|why| (Some("INCOR_FLOW_INFO"), why))
 }
 
 fn judge(
@@ -1335,12 +1369,20 @@ fn judge(
     };
     let mut for_ue = Vec::new();
     for info in infos {
-        let Some(desc) = info.get("flowDescription").and_then(Value::as_str) else {
-            continue;
+        let (shown, checked) = match flow.ethernet {
+            None => match info.get("flowDescription").and_then(Value::as_str) {
+                Some(desc) => (desc, checked_ip(desc)),
+                None => continue,
+            },
+            // Without its MAC addresses in the log.
+            Some(session) => match session.flow_of(info) {
+                Some(flow) => ("of frames", checked_frames(flow)),
+                None => continue,
+            },
         };
         let (uplink, downlink) = direction(info);
         let filter = UeFilter {
-            flow: desc.to_string(),
+            flow: checked.as_ref().map_or(shown, |(f, _)| f).to_string(),
             uplink,
             downlink,
         };
@@ -1348,7 +1390,7 @@ fn judge(
         for_ue.push((filter, usage));
         for (applies, d) in [(uplink, &mut ul), (downlink, &mut dl)] {
             if applies {
-                d.add(desc, rule_id, sm_context_ref);
+                d.add(&checked, shown, rule_id, sm_context_ref);
             }
         }
     }
@@ -1422,7 +1464,7 @@ fn judge(
 }
 
 /// A filter every packet of the session matches: any protocol, address and port.
-fn is_match_all(r: &nextgcore_ipfw::IpfwRule) -> bool {
+pub(crate) fn is_match_all(r: &nextgcore_ipfw::IpfwRule) -> bool {
     r.proto == 0
         && !(r.ipv4_src || r.ipv4_dst || r.ipv6_src || r.ipv6_dst)
         && r.port.src.is_empty()
@@ -1460,6 +1502,7 @@ mod tests {
     fn with_flow<T>(f: impl FnOnce(&DefaultFlow) -> T) -> T {
         let arp = arp();
         f(&DefaultFlow {
+            ethernet: None,
             qfi: 5,
             five_qi: 9,
             arp: Some(&arp),
@@ -1574,6 +1617,7 @@ mod tests {
     fn without_the_default_arp_only_the_indication_binds_2315() {
         let mut d = decisions(&[("A", 101, &[(AF, "DOWNLINK")], json!({}))]);
         let flow = DefaultFlow {
+            ethernet: None,
             qfi: 5,
             five_qi: 9,
             arp: None,
@@ -1757,6 +1801,7 @@ mod tests {
             }));
             with_flow(|f| {
                 let f = DefaultFlow {
+                    ethernet: None,
                     qfi: 5,
                     uplink: false,
                     five_qi: f.five_qi,

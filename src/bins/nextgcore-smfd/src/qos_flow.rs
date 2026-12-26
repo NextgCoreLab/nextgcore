@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 
+use crate::ethernet::Flow;
 use crate::gsm_build::{
     encode_bitrate, encode_qos_flow_descriptions, encode_qos_rules, pf_component_type,
     pf_direction, qos_flow_description_code, qos_flow_param_id, qos_rule_code,
@@ -281,18 +282,30 @@ pub(crate) fn ue_filters(
     if !filters.iter().any(|f| f.uplink) {
         return Err("no uplink packet filter for the UE".into());
     }
-    if let Some(f) = filters.iter().find(|f| packet_filter(&f.flow).is_none()) {
-        return Err(format!("{:?} is no packet filter of a QoS rule", f.flow));
+    if let Some(f) = filters.iter().find(|f| packet_filter(f).is_none()) {
+        return Err(match Flow::is_text(&f.flow) {
+            true => "an Ethernet flow is no packet filter of a QoS rule".to_string(),
+            false => format!("{:?} is no packet filter of a QoS rule", f.flow),
+        });
     }
     Ok(filters)
 }
 
-/// `flow` as packet filter contents (TS 24.501 Table 9.11.4.13.1). A flow description names
+/// `filter` as packet filter contents (TS 24.501 Table 9.11.4.13.1). A flow description names
 /// the remote end first, in both directions (TS 29.512 §5.6.3.2). `None` for one that
 /// matches every packet, which only the default QoS rule may have (§6.3.2.4 a) case 18).
-fn packet_filter(flow: &str) -> Option<PacketFilterContent> {
+fn packet_filter(filter: &UeFilter) -> Option<PacketFilterContent> {
+    if Flow::is_text(&filter.flow) {
+        return Flow::packet_filter(&filter.flow, !filter.uplink);
+    }
+    let r = nextgcore_ipfw::compile_rule(&filter.flow).ok()?;
+    let components = ip_components(&r)?;
+    (!components.is_empty()).then_some(PacketFilterContent { components })
+}
+
+/// The components for the IP flow `r`; `None` with an IPv6 address.
+pub(crate) fn ip_components(r: &nextgcore_ipfw::IpfwRule) -> Option<Vec<PacketFilterComponent>> {
     use pf_component_type as t;
-    let r = nextgcore_ipfw::compile_rule(flow).ok()?;
     if r.ipv6_src || r.ipv6_dst {
         return None;
     }
@@ -332,7 +345,7 @@ fn packet_filter(flow: &str) -> Option<PacketFilterContent> {
             add(several, data);
         }
     }
-    (!components.is_empty()).then_some(PacketFilterContent { components })
+    Some(components)
 }
 
 impl QosFlow {
@@ -414,7 +427,7 @@ fn ue_rule(rule: &SdfRule) -> Option<QosRule> {
                     _ => pf_direction::DOWNLINK_ONLY,
                 },
                 identifier,
-                content: packet_filter(&f.flow)?,
+                content: packet_filter(f)?,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -716,6 +729,7 @@ mod tests {
     fn bound(id: &str, rule: Value, qos: Value) -> Result<Option<Binding>, &'static str> {
         let arp_ = arp(8);
         let default = DefaultFlow {
+            ethernet: None,
             qfi: 1,
             five_qi: 9,
             arp: Some(&arp_),
@@ -780,7 +794,12 @@ mod tests {
     #[test]
     fn a_flow_description_is_a_packet_filter_2665() {
         let encoded = |flow: &str| {
-            packet_filter(flow).map(|c| -> Vec<(u8, Vec<u8>)> {
+            let filter = UeFilter {
+                flow: flow.to_string(),
+                uplink: true,
+                downlink: true,
+            };
+            packet_filter(&filter).map(|c| -> Vec<(u8, Vec<u8>)> {
                 let components = c.components.into_iter();
                 components.map(|c| (c.component_type, c.data)).collect()
             })

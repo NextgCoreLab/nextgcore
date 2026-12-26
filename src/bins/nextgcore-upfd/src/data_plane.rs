@@ -3796,15 +3796,23 @@ impl DataPlaneSession {
         self.find_pdr(Some(SRC_INTF_CORE), Inner::Frame(frame), None, |_| true)
     }
 
-    /// #3509: tell the switch which addresses the uplink PDRs leave to the UE.
+    /// #3509: tell the switch which addresses the uplink PDRs leave to the UE. A PDR toward the
+    /// access side is none: it relays what another node sends to the UE.
     pub(crate) fn allow_sources(&self) {
         let Some(switch) = &self.ethernet else {
             return;
         };
+        let fars = self.fars.read().unwrap();
+        let to_access = |(id, f): (&u32, &DataPlaneFar)| {
+            (f.destination_interface == SRC_INTF_ACCESS).then_some(*id)
+        };
+        let to_access: HashSet<u32> = fars.iter().filter_map(to_access).collect();
+        drop(fars);
+        let relays = |far: Option<u32>| far.is_some_and(|id| to_access.contains(&id));
         let pdrs = self.pdrs.read().unwrap();
         let uplink = pdrs
             .iter()
-            .filter(|p| p.source_interface == SRC_INTF_ACCESS);
+            .filter(|p| p.source_interface == SRC_INTF_ACCESS && !relays(p.far_id));
         let filters = uplink.map(|p| p.ethernet_filters.as_deref());
         switch.set_session(self.upf_seid, crate::ethernet::allowed_sources(filters));
     }

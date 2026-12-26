@@ -125,9 +125,11 @@ fn setup_request() -> impl Strategy<Value = SetupRequest> {
         any::<bool>(),
         security(),
         proptest::collection::vec(flow(), 1..=4),
+        proptest::sample::select(vec![1u8, 2, 3, 5]),
     )
         .prop_map(
-            |(ambr, ul_tunnel, dfnp, dfpa, security, flows)| SetupRequest {
+            |(ambr, ul_tunnel, dfnp, dfpa, security, flows, pdu_session_type)| SetupRequest {
+                pdu_session_type,
                 ambr,
                 ul_tunnel,
                 data_forwarding_not_possible: dfnp,
@@ -253,6 +255,7 @@ fn the_derivations_agree_with_the_independent_vectors() {
     // main.rs GNB_EXPECTED_SETUP_REQUEST: TEID 0x00010001, 10.45.0.1, one
     // non-GBR flow QFI 1 / 5QI 9 / ARP 8, no AMBR.
     let gnb = golden::setup_request_octets(&SetupRequest {
+        pdu_session_type: crate::policy::pdu_session_type::IPV4,
         ambr: None,
         ul_tunnel: (0x0001_0001, [10, 45, 0, 1]),
         data_forwarding_not_possible: false,
@@ -403,6 +406,7 @@ fn path_switch_acknowledge_follows_the_schema_not_the_pre_590_layout() {
 #[test]
 fn out_of_range_values_are_refused() {
     let base = SetupRequest {
+        pdu_session_type: crate::policy::pdu_session_type::IPV4,
         ambr: None,
         ul_tunnel: (1, [10, 0, 0, 1]),
         data_forwarding_not_possible: false,

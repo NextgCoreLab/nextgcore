@@ -464,7 +464,11 @@ pub(crate) async fn apply(r: &str) {
             .map(|u| u.id)
             .fold(b.usage.last_urr_id, u32::max);
     });
-    match crate::pfcp_modify_with(smf_seid, upf_seid, &plan.modification()).await {
+    let mut modification = plan.modification();
+    if let Some(ethernet) = &binding.ethernet {
+        ethernet.report_in_all(&mut modification.update_pdr_urrs);
+    }
+    match crate::pfcp_modify_with(smf_seid, upf_seid, &modification).await {
         Ok(body) => {
             log::info!(
                 "Usage monitoring on ref={r} (SEID={upf_seid:#x}): URRs created {:?}, updated \

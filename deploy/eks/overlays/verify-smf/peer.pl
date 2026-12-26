@@ -326,7 +326,8 @@ sub pfcp {
     return pack('CCn', defined $seid ? 0x21 : 0x20, $type, length $rest) . $rest;
 }
 # A UPF: `deaf` drops every request, `drop` those of its types, and `mute` handles those of its
-# types without an answer. {session}{UP SEID} = { cp, ue, prefix, qer => {ID => {gate, mbr}}, far => {ID => {action, peer, to}},
+# types without an answer. It `refuse_new` sessions with that cause, and `frames` says that it forwards
+# those of Ethernet (MACD). {session}{UP SEID} = { cp, ue, prefix, qer => {ID => {gate, mbr}}, far => {ID => {action, peer, to}},
 # far_of => {PDR ID => FAR ID} }.
 my %upf;
 my ($next_seid, $next_teid, $next_seq) = (0x5000, 0x100, 1);
@@ -413,11 +414,15 @@ sub on_pfcp {
     elsif ($type == 5) {
         # Sessions of before are kept if the SMF asks for that (Session Retention Information).
         $u->{session} = {} unless $ie->{183};
-        $body = $node . ie(19, "\1") . ie(96, $u->{started}) . ie(43, $u->{features} // "\x10\0\0\0\0\0") . ($ie->{183} ? ie(184, "\1") : '');
+        $body = $node . ie(19, "\1") . ie(96, $u->{started}) . ie(43, $u->{features} // "\x10\0\0\0\0\0") . ($ie->{183} ? ie(184, "\1") : '')
+            . ($u->{frames} ? ie(360, "\3") : '');
         $u->{associated} = 1;
     }
     elsif (!$u->{associated}) { ($to, $body) = ($type >= 50 ? 0 : undef, ie(19, "\x48")) }
     elsif ($type == 9) { $u->{session} = {}; $body = $node . ie(19, "\1") }
+    elsif ($type == 50 && $u->{refuse_new}) {
+        ($to, $body) = (unpack('xQ>', $ie->{57}[0]), $node . ie(19, pack 'C', $u->{refuse_new}));
+    }
     elsif ($type == 50) {
         my $up = ++$next_seid;
         $to = unpack 'xQ>', $ie->{57}[0];
@@ -1644,6 +1649,67 @@ sub case_ipv6 {
     show(newer_upf => $settled->(1, 60));
     (undef, @answer) = $asks->(7, 'ipv6');
     show(@answer);
+}
+
+# The subscription has a MAC address for the DNN and the configuration a VLAN. The UPF forwards
+# frames, then not those of the DNN, and in the end none.
+sub case_ethernet {
+    my $u = $upf{psa};
+    $u->{frames} = 1;
+    my $mac = '02-00-00-00-00-0A';
+    my $sm = { factory => { %{ dnn('ETHERNET', 50, 100) }, allowedMacAddresses => [$mac] }, internet => dnn('IPV4', 50, 100) };
+    role(udm => udm(\$sm));
+    $pcf_decision->{policyCtrlReqTriggers} = ['UE_MAC_CH'];
+    my $asks = sub { my ($ue, %more) = @_;
+        my $c = answer(create($ue, 5, dnn => 'factory', n1 => n1(5, 1, 0xC1, 0xFF, 0xFF, 0x95), %more));
+        my $n1 = $c->{part}{n1SmMsg} // '';
+        # The back-off timer in units of 2 s (TS 24.008 table 10.5.163a).
+        my $timer = $n1 =~ /\x37\x01(.)$/s && ord($1) >> 5 == 3 ? 'short' : 'none';
+        return ($c, answer => outcome($c), timer => $timer);
+    };
+    start("  pdu_session_types:\n    - dnn: factory\n      allowed: [ETHERNET]\n"
+        . "  ethernet:\n    - dnn: factory\n      allowed_vlan_tags: [7]\n", with_udm());
+    my ($c, @answer) = $asks->(1);
+    my ($kind, $address) = ('none', 'none');
+    if ($c->{status} eq '201') {
+        my ($selected, undef, undef, $rest) = unpack 'x4C n/a C/a a*', $c->{part}{n1SmMsg};
+        ($kind, $address) = ($selected & 7, ord $rest == 0x29 ? 'yes' : 'no');
+    }
+    my ($policy) = map { $_->{json} } seen('pcf', qr{/sm-policies$});
+    my ($n2) = grep { defined && /\x00\x86\x00\x01/ } $c->{part}{n2SmInfo}, map { values %{ $_->{part} } } to_ue(1);
+    show(@answer, type => $kind, address => $address, pcf => $policy->{pduSessionType}, pcf_address => $policy->{ipv4Address},
+        gnb => $n2 && $n2 =~ /\x00\x86\x00\x01(.)/s ? sprintf('%02x', ord $1) : 'none');
+    # The rules at the UPF: for each direction the filters, in hex, and what else says Ethernet.
+    my ($n4) = map { $_->{ie} } got('psa', 50);
+    my %pdi = map { my $p = ies($_); unpack('n', $p->{56}[0]) => ies($p->{2}[0]) } @{ $n4->{1} || [] };
+    my $filters = sub { join('+', map { unpack 'H*', $_ } @{ $pdi{ $_[0] }{132} || [] }) || 'none' };
+    my ($far) = map { my $f = ies($_); unpack('N', $f->{108}[0]) == 1 ? ies($f->{4}[0]) : () } @{ $n4->{3} || [] };
+    show(uplink => $filters->(1), downlink => $filters->(2), session => $pdi{2}{142} ? ord $pdi{2}{142}[0] : 'none',
+        from => $pdi{2}{22} && $pdi{2}{22}[0], to => $far && $far->{22} && $far->{22}[0]);
+    # A MAC address that the UE begins to use, and one that it does not use any more.
+    my ($s) = values %{ $u->{session} };
+    my $tells = sub { my ($type, $n) = @_;
+        my $since = now;
+        my $macs = ie($type, "\1", pack('H*', '02000000000a'), "\0\0");
+        $u->{socket}->send(pfcp(56, $s->{cp}, $next_seq++, ie(39, "\2") . ie(80, ie(81, pack 'N', 2), ie(104, pack 'N', $n),
+            ie(63, "\0\x40\0"), ie(143, $macs))), 0, $u->{smf}) if $s;
+        run(5, sub { seen('pcf', qr{/update$}, $since) });
+        my ($r) = map { $_->{json} } seen('pcf', qr{/update$}, $since);
+        return join ':', @{ $r->{repPolicyCtrlReqTriggers} || ['none'] }, $r->{ueMac} // 'none', $r->{relUeMac} // 'none';
+    };
+    show(used => $tells->(144, 0), gone => $tells->(145, 1));
+    (undef, @answer) = $asks->(2, dnn => 'internet');
+    show(dnn => 'internet', @answer);
+    $u->{refuse_new} = 76;
+    (undef, @answer) = $asks->(3);
+    show(upf => 'another_network', @answer);
+    @$u{qw(refuse_new frames)} = (0, 0);
+    restart_upf($u);
+    $asks->(4, dnn => 'internet', n1 => n1(5, 1, 0xC1, 0xFF, 0xFF, 0x91)); # the SMF hears of it
+    run(20, sub { $u->{associated} });
+    run(1);
+    (undef, @answer) = $asks->(5);
+    show(upf => 'no_frames', @answer);
 }
 
 # The stand-ins against each other, without an SMF, for test-scenario.sh.
