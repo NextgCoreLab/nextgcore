@@ -143,3 +143,39 @@ async fn restore(lost: &Value) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The same notification waits once behind the one that is worked on, and no more than
+    /// [`MAX_WAITING`] wait at all.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize the queue
+    async fn a_flood_of_notifications_is_bounded_2979() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let status = |n: usize| {
+            // No data was lost: there is nothing to restore.
+            let body = json!({"noResynchronizationRequired": true, "udrGroupId": n.to_string()});
+            let request = SbiRequest::post("/").with_json_body(&body).expect("json");
+            handle(TOKEN.as_str(), &request).status
+        };
+        assert_eq!([status(0), status(0), status(0)], [204; 3]);
+        assert_eq!(waiting().len(), 2);
+        for n in 1..=MAX_WAITING - 2 {
+            assert_eq!(status(n), 204);
+        }
+        assert_eq!((status(1), status(MAX_WAITING)), (204, 503));
+        assert_eq!(waiting().len(), MAX_WAITING);
+        while !waiting().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(status(MAX_WAITING), 204, "taken in again");
+        while !waiting().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }
+}

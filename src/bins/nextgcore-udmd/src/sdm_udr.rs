@@ -5312,8 +5312,12 @@ mod tests {
         let _locks = setup(&udr_base).await;
         let (_udm, udm_base) = udm_server().await;
         set_notify_base(None);
-        let profile = crate::data_restoration::subscribed(json!({}));
-        assert_eq!(profile, json!({}), "no address, no subscription");
+        let profile = || {
+            let http = nextgcore_sbi::types::UriScheme::Http;
+            crate::app::build_udm_nf_profile("id", "10.0.0.1", 7777, http)
+        };
+        let none = profile().get("defaultNotificationSubscriptions").cloned();
+        assert_eq!(none, None, "no address, no subscription");
         set_notify_base(Some(udm_base.clone()));
         sdm_subscribe("imsi-001010000002979", "http://127.0.0.1:1/cb").await;
         let made = |udr: &Mutex<UdrState>| udr.lock().expect("udr").made;
@@ -5328,7 +5332,7 @@ mod tests {
         let sbi = nextgcore_sbi::context::global_context();
         sbi.set_nrf_uri(peers.uri.clone()).await;
 
-        let profile = crate::data_restoration::subscribed(json!({"nfType": "UDM"}));
+        let profile = profile();
         let subscription = &profile["defaultNotificationSubscriptions"][0];
         assert_eq!(
             subscription["notificationType"],

@@ -5053,7 +5053,7 @@ async fn register_with_nrf(
 /// wrapper because the operator knobs come from the process-global context,
 /// which the callers here already have and the library builder should not reach
 /// into.
-fn build_udm_nf_profile(
+pub(crate) fn build_udm_nf_profile(
     nf_instance_id: &str,
     sbi_addr: &str,
     sbi_port: u16,
