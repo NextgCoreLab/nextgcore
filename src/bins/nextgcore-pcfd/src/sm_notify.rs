@@ -311,9 +311,14 @@ async fn attempt(
     }
     let id = &sess.sm_policy_id;
     let to = nextgcore_sbi::log_redact::redact_last_segment(&uri);
-    let sent =
-        sbi_path::send_notification_post_answer(&uri, "/update", &prepared.body, ANSWER_TIMEOUT)
-            .await;
+    let sent = sbi_path::send_notification_post_answer(
+        nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
+        &uri,
+        "/update",
+        &prepared.body,
+        ANSWER_TIMEOUT,
+    )
+    .await;
     match sent {
         Ok((status, answer)) if (200..300).contains(&status) => {
             log::info!("[sm_policy_id={id}] {what} notification delivered ({status}) to {to}");

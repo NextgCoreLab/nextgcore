@@ -3519,7 +3519,12 @@ pub(crate) fn send_status_report(
         };
         let uri = sub.notify_uri.clone();
         tokio::spawn(async move {
-            subscription::send_notify_post(&uri, &body).await;
+            subscription::send_notify_post(
+                nextgcore_sbi::callback::Callback::NMBSMF_MBS_SESSION_STATUS,
+                &uri,
+                &body,
+            )
+            .await;
         });
     }
 }
@@ -3564,7 +3569,12 @@ pub(crate) fn send_ctx_report(
             notify_correlation_id: sub.notify_correlation_id.clone(),
         };
         tokio::spawn(async move {
-            subscription::send_notify_post(&sub.notify_uri, &body).await;
+            subscription::send_notify_post(
+                nextgcore_sbi::callback::Callback::NMBSMF_MBS_SESSION_CONTEXT_STATUS,
+                &sub.notify_uri,
+                &body,
+            )
+            .await;
         });
     }
 }
@@ -5316,6 +5326,40 @@ mod tests {
     fn as_nf(mut r: SbiRequest) -> SbiRequest {
         r.oauth2_subject = Some(TEST_NF_1865.to_string());
         r
+    }
+
+    /// #3445: the notifications to an NEF and an SMF name their type.
+    #[tokio::test]
+    async fn the_notifications_name_their_type_3445() {
+        subscribed_session();
+        let mut nf = nextgcore_sbi::test_support::CallbackSink::start().await;
+        let session = serde_json::json!({"tmgi": {
+            "mbsServiceId": "3112ee", "plmnId": {"mcc": "001", "mnc": "01"}
+        }});
+        for (path, event) in [
+            ("mbs-sessions", "BROADCAST_DELIVERY_STATUS"),
+            ("contexts", "SESSION_RELEASE"),
+        ] {
+            let body = serde_json::json!({"subscription": {
+                "mbsSessionId": session, "eventList": [{"eventType": event}],
+                "notifyUri": nf.uri(), "nfcInstanceId": TEST_NF_1865,
+            }});
+            let path = format!("/nmbsmf-mbssession/v1/mbs-sessions/{path}/subscriptions");
+            let path = path.replace("mbs-sessions/mbs-sessions", "mbs-sessions");
+            let request = as_nf(SbiRequest::post(path)).with_json_body(&body).unwrap();
+            let answer = mbsmf_sbi_request_handler(request).await;
+            assert_eq!(answer.status, 201, "{:?}", answer.http.content);
+        }
+        let id: types::MbsSessionId = serde_json::from_value(session).unwrap();
+        let mut report = subscription::MbsSessionEventReport::terminated(context::now_unix());
+        report.event_type = "BROADCAST_DELIVERY_STATUS".to_string();
+        send_status_report(&id, report);
+        assert_eq!(nf.next().await, "Nmbsmf_MBSSession_statusNotification");
+        emit_ctx_status_notify("SESSION_RELEASE", &id);
+        assert_eq!(
+            nf.next().await,
+            "Nmbsmf_MBSSession_contextStatusNotification"
+        );
     }
 
     // Subscribe → 201 + Location; unsubscribe → 204; double-delete → 404.

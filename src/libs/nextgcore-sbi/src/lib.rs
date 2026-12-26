@@ -40,6 +40,7 @@
 //! - [`error`] - Error types
 
 pub mod binding; // Binding and Routing Binding Indications (TS 29.500 §6.12, #2385)
+pub mod callback; // the 3gpp-Sbi-Callback header of notifications (#3445)
 pub mod callback_auth; // callback routes authenticated by their own token, not a bearer (#1421)
 pub mod cca_x5c; // The CCA's x5c chain and its NF-Instance-ID binding (issue #393)
 pub mod cert_reload; // a listener uses renewed TLS files without a restart (#2929)

@@ -81,6 +81,10 @@ impl Watcher {
             .start(move |req: SbiRequest| {
                 let tx = tx.clone();
                 async move {
+                    nextgcore_sbi::test_support::assert_callback(
+                        &req,
+                        Some("Nnssf_NSSAIAvailability_Notification"),
+                    );
                     let text = req.http.content.unwrap_or_default();
                     let _ = tx.send(serde_json::from_str(&text).unwrap_or(Value::Null));
                     SbiResponse::with_status(204)

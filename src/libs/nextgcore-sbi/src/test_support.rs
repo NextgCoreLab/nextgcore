@@ -15,6 +15,7 @@ use crate::server::{SbiServer, SbiServerConfig};
 
 #[cfg(any(test, feature = "test-support"))]
 mod callback_base;
+mod callback_sink;
 /// The shipped dev PKI for tests that run a real nrfd (#1617): issues private
 /// keys, so never in a production build.
 #[cfg(any(test, feature = "test-support"))]
@@ -27,6 +28,7 @@ pub mod oauth2;
 pub mod user_consent;
 #[cfg(any(test, feature = "test-support"))]
 pub use callback_base::assert_callback_base_follows_listener;
+pub use callback_sink::{assert_callback, CallbackSink};
 #[cfg(any(test, feature = "test-support"))]
 pub use dev_pki::DevPki;
 pub use listener_profile::assert_listener_follows_sbi_profile;

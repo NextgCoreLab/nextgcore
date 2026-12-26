@@ -251,7 +251,14 @@ pub fn dispatch(failures: Vec<FailureNotify>) {
     for (uri, body) in failures {
         tokio::spawn(async move {
             let what = "Namf_MBSCommunication Notify";
-            crate::mbs_broadcast::post_callback(&uri, &body, &[], what).await;
+            crate::mbs_broadcast::post_callback(
+                nextgcore_sbi::callback::Callback::NAMF_MBS_COMMUNICATION,
+                &uri,
+                &body,
+                &[],
+                what,
+            )
+            .await;
         });
     }
 }

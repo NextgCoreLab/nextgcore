@@ -6276,9 +6276,13 @@ mod tests {
             }],
         });
         let forged = format!("{}{}", &stored_cb[..stored_cb.len() - 4], "0000");
-        let refused = crate::sbi_path::udm_sbi_send_callback_notification(&forged, &notification)
-            .await
-            .expect("delivered");
+        let refused = crate::sbi_path::udm_sbi_send_callback_notification(
+            nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
+            &forged,
+            &notification,
+        )
+        .await
+        .expect("delivered");
         let gpsi = || {
             nextgcore_amfd::context::amf_self()
                 .read()
@@ -6288,10 +6292,13 @@ mod tests {
         };
         assert_eq!(refused.status, 404, "another token");
         assert_eq!(gpsi(), None, "nothing applied");
-        let applied =
-            crate::sbi_path::udm_sbi_send_callback_notification(&stored_cb, &notification)
-                .await
-                .expect("delivered");
+        let applied = crate::sbi_path::udm_sbi_send_callback_notification(
+            nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
+            &stored_cb,
+            &notification,
+        )
+        .await
+        .expect("delivered");
         amf.stop().await.expect("stop");
         assert_eq!(applied.status, 204, "{:?}", applied.http.content);
         assert_eq!(gpsi().as_deref(), Some("msisdn-4917492"));

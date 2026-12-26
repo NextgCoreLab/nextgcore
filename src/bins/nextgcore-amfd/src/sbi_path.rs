@@ -4962,7 +4962,11 @@ pub async fn notify_amf_status_change(status_change: &str) {
         );
         match tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            client.post_json(&path, &body),
+            client.notify_json(
+                nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_AMF_STATUS_CHANGE,
+                &path,
+                &body,
+            ),
         )
         .await
         {

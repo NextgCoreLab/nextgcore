@@ -814,7 +814,14 @@ fn dispatch(note: Notification) {
             if let Some(oauth2) = OAUTH2_CLIENT.get() {
                 client = client.with_oauth2(oauth2.clone(), NfType::Amf);
             }
-            match client.post_json(&path, &body).await {
+            match client
+                .notify_json(
+                    nextgcore_sbi::callback::Callback::NUCMF_UE_CAPABILITY,
+                    &path,
+                    &body,
+                )
+                .await
+            {
                 Ok(r) if r.status == 204 || r.is_success() => {
                     log::debug!(
                         "UCMF notification delivered to {notification_uri}",
@@ -1831,6 +1838,20 @@ mod tests {
     use super::*;
     use crate::rac::tests::{nr_cap, nr_list};
     use base64::Engine;
+
+    /// #3445: a notification names its type.
+    #[tokio::test]
+    async fn a_notification_names_its_type_3445() {
+        let mut amf = nextgcore_sbi::test_support::CallbackSink::start().await;
+        dispatch(Notification {
+            uris: vec![amf.uri()],
+            body: serde_json::json!({}),
+        });
+        assert_eq!(
+            amf.next().await,
+            "Nucmf_UECapabilityManagement_myNotification"
+        );
+    }
 
     /// #570: the AMF's Nucmf_UECapabilityManagement consumer (`nextgcore_amfd::racs`)
     /// against this UCMF over a real HTTP/2 SBI server: Assign, Resolve of the ID it

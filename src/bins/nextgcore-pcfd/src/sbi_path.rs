@@ -404,13 +404,20 @@ fn uri_path(uri: &str) -> String {
 /// POST a notification body to `{notification_uri}{suffix}` with bounded
 /// connect/request timeouts. Returns the HTTP status on success.
 pub async fn send_notification_post(
+    callback: nextgcore_sbi::callback::Callback,
     notification_uri: &str,
     suffix: &str,
     body: &serde_json::Value,
 ) -> Result<u16, String> {
-    send_notification_post_answer(notification_uri, suffix, body, NOTIFY_ANSWER_TIMEOUT)
-        .await
-        .map(|(status, _)| status)
+    send_notification_post_answer(
+        callback,
+        notification_uri,
+        suffix,
+        body,
+        NOTIFY_ANSWER_TIMEOUT,
+    )
+    .await
+    .map(|(status, _)| status)
 }
 
 /// #2315: a TS 29.512 `RuleReport` (§5.6.2.15) as the SMF sends it: the PCC rules,
@@ -577,6 +584,7 @@ const NOTIFY_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 
 /// [`send_notification_post`], with the answer's body, waiting `timeout` for it.
 pub(crate) async fn send_notification_post_answer(
+    callback: nextgcore_sbi::callback::Callback,
     notification_uri: &str,
     suffix: &str,
     body: &serde_json::Value,
@@ -592,18 +600,21 @@ pub(crate) async fn send_notification_post_answer(
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(timeout),
     );
-    let resp = client.post_json(&path, body).await.map_err(|e| {
-        // #2575: `path` is the consumer's callback path, token included
-        // (smfd's `sm-policy-notify/{token}`, amfd's `am-policy-notify/
-        // {token}`), and the caller logs this Err. So the URI is named
-        // redacted and the client's error by its kind: an invalid-URI
-        // error quotes the whole URI.
-        format!(
-            "notification POST to {}{suffix} failed: {}",
-            nextgcore_sbi::log_redact::redact_callback_uri(notification_uri),
-            nextgcore_sbi::log_redact::SendFailure::of(&e)
-        )
-    })?;
+    let resp = client
+        .notify_json(callback, &path, body)
+        .await
+        .map_err(|e| {
+            // #2575: `path` is the consumer's callback path, token included
+            // (smfd's `sm-policy-notify/{token}`, amfd's `am-policy-notify/
+            // {token}`), and the caller logs this Err. So the URI is named
+            // redacted and the client's error by its kind: an invalid-URI
+            // error quotes the whole URI.
+            format!(
+                "notification POST to {}{suffix} failed: {}",
+                nextgcore_sbi::log_redact::redact_callback_uri(notification_uri),
+                nextgcore_sbi::log_redact::SendFailure::of(&e)
+            )
+        })?;
     Ok((resp.status, resp.http.content))
 }
 
@@ -629,6 +640,7 @@ pub(crate) fn notify_backoff(attempt: u32) -> std::time::Duration {
 /// resending the same bytes cannot help — only transport failures and 5xx are
 /// worth another attempt (TS 29.500 §6.10).
 pub(crate) async fn deliver_notification(
+    callback: nextgcore_sbi::callback::Callback,
     notification_uri: &str,
     alternates: &[String],
     suffix: &str,
@@ -644,7 +656,7 @@ pub(crate) async fn deliver_notification(
             if !backoff.is_zero() {
                 tokio::time::sleep(backoff).await;
             }
-            match send_notification_post_answer(notify_uri, suffix, body, NOTIFY_ANSWER_TIMEOUT).await {
+            match send_notification_post_answer(callback, notify_uri, suffix, body, NOTIFY_ANSWER_TIMEOUT).await {
                 Ok((status, _)) if (200..300).contains(&status) => {
                     log::info!(
                         "{what} notification delivered ({status}) to {notify_uri}{suffix} \
@@ -675,17 +687,19 @@ pub(crate) async fn deliver_notification(
 
 /// Spawn an async notification POST (fire-and-forget for sync call sites).
 fn spawn_notification(
+    callback: nextgcore_sbi::callback::Callback,
     uri: String,
     suffix: &'static str,
     body: serde_json::Value,
     what: &'static str,
 ) -> bool {
-    spawn_notification_with_alternates(uri, Vec::new(), suffix, body, what)
+    spawn_notification_with_alternates(callback, uri, Vec::new(), suffix, body, what)
 }
 
 /// Spawn an async notification POST that retries and falls back to the
 /// consumer's alternate notification endpoints (TS 29.500 §6.10).
 fn spawn_notification_with_alternates(
+    callback: nextgcore_sbi::callback::Callback,
     uri: String,
     alternates: Vec<String>,
     suffix: &'static str,
@@ -695,7 +709,7 @@ fn spawn_notification_with_alternates(
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
             handle.spawn(async move {
-                deliver_notification(&uri, &alternates, suffix, &body, what).await;
+                deliver_notification(callback, &uri, &alternates, suffix, &body, what).await;
             });
             true
         }
@@ -709,13 +723,14 @@ fn spawn_notification_with_alternates(
 /// Await a notification delivery instead of spawning it, so a caller that needs
 /// to know the outcome (or a test that needs determinism) can have it.
 pub async fn send_notification_reliably(
+    callback: nextgcore_sbi::callback::Callback,
     uri: &str,
     alternates: &[String],
     suffix: &str,
     body: &serde_json::Value,
     what: &str,
 ) -> bool {
-    deliver_notification(uri, alternates, suffix, body, what).await
+    deliver_notification(callback, uri, alternates, suffix, body, what).await
 }
 
 /// Send a PCF-initiated Npcf_AMPolicyControl_UpdateNotify to the AMF (TS 29.507
@@ -746,7 +761,14 @@ pub fn pcf_sbi_send_am_policy_control_notify(
     let body = build_am_policy_update(&association_id, &[], Some(&changes));
     // Reliable: retried, then to the consumer's alternate endpoints (TS 29.500
     // §6.10).
-    spawn_notification_with_alternates(uri, alternates, "/update", body, "AM policy")
+    spawn_notification_with_alternates(
+        nextgcore_sbi::callback::Callback::NPCF_AM_POLICY_UPDATE,
+        uri,
+        alternates,
+        "/update",
+        body,
+        "AM policy",
+    )
 }
 
 /// Build a TS 29.507 `PolicyUpdate` for an AM policy association.
@@ -806,6 +828,7 @@ pub fn pcf_send_ue_policy_terminate_notify(
         "cause": cause,
     });
     spawn_notification(
+        nextgcore_sbi::callback::Callback::NPCF_UE_POLICY,
         notification_uri.to_string(),
         "/terminate",
         body,
@@ -1191,9 +1214,14 @@ pub(crate) async fn post_current_decision(
     let Some(prepared) = prepared else {
         return Ok(PostedDecision::Gone);
     };
-    let answer =
-        send_notification_post_answer(uri, "/update", &prepared.body, sm_notify::ANSWER_TIMEOUT)
-            .await;
+    let answer = send_notification_post_answer(
+        nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
+        uri,
+        "/update",
+        &prepared.body,
+        sm_notify::ANSWER_TIMEOUT,
+    )
+    .await;
     if let Ok((200..=299, answer)) = &answer {
         change(&mut |stored| sm_notify::confirm(stored, &prepared));
         record_notify_answer(&sess.sm_policy_id, answer.as_deref(), what);
@@ -1431,6 +1459,7 @@ fn notify_unrestorable_associations(
                     "cause": "UNSPECIFIED",
                 });
                 if spawn_notification(
+                    nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_TERMINATION,
                     notification_uri.to_string(),
                     "/terminate",
                     body,
@@ -1500,7 +1529,13 @@ pub fn pcf_sbi_send_policyauthorization_terminate_notify_for(app: &crate::contex
         )),
         "termCause": "PDU_SESSION_TERMINATION",
     });
-    spawn_notification(uri, "/terminate", body, "AF terminate")
+    spawn_notification(
+        nextgcore_sbi::callback::Callback::NPCF_POLICY_AUTHORIZATION_TERMINATION,
+        uri,
+        "/terminate",
+        body,
+        "AF terminate",
+    )
 }
 
 /// Every AF terminate notification sent in tests, with whether its app session
@@ -1536,7 +1571,13 @@ fn record_terminate_for_test(app: &crate::context::PcfApp) {
 /// §4.2.5) to `uri` + `/notify`, as [`crate::af_events`]
 /// sends the ones that carry only events.
 pub fn pcf_sbi_send_af_events_notification(uri: String, body: serde_json::Value) -> bool {
-    spawn_notification(uri, "/notify", body, "AF QoS monitoring")
+    spawn_notification(
+        nextgcore_sbi::callback::Callback::NPCF_POLICY_AUTHORIZATION_EVENT,
+        uri,
+        "/notify",
+        body,
+        "AF QoS monitoring",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3879,10 +3920,15 @@ mod tests {
             "resourceUri": "http://pcf/npcf-smpolicycontrol/v1/sm-policies/pol-2315-r",
             "smPolicyDecision": {},
         });
-        let (status, answer) =
-            send_notification_post_answer(&uri, "/update", &body, NOTIFY_ANSWER_TIMEOUT)
-                .await
-                .expect("answered");
+        let (status, answer) = send_notification_post_answer(
+            nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
+            &uri,
+            "/update",
+            &body,
+            NOTIFY_ANSWER_TIMEOUT,
+        )
+        .await
+        .expect("answered");
         assert_eq!(status, 200);
         record_notify_answer("pol-2315-r", answer.as_deref(), "SM policy update");
         server.stop().await.ok();
@@ -3949,7 +3995,16 @@ mod tests {
             .iter()
             .map(|(what, _, _)| nextgcore_core::test_log::watch(*what))
             .collect();
-        let send = |i: usize| deliver_notification(&arms[i].1, &[], "/update", &body, arms[i].0);
+        let send = |i: usize| {
+            deliver_notification(
+                nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
+                &arms[i].1,
+                &[],
+                "/update",
+                &body,
+                arms[i].0,
+            )
+        };
         let delivered = tokio::join!(send(0), send(1), send(2), send(3));
         assert_eq!(delivered, (false, false, false, false));
         for ((what, _, says), watch) in arms.iter().zip(&watches) {
@@ -3969,6 +4024,28 @@ mod tests {
         }
         s500.stop().await.ok();
         slow.stop().await.ok();
+    }
+
+    /// #3445: the notifications to an AMF and an SMF name their type.
+    #[tokio::test]
+    async fn the_policy_notifications_name_their_type_3445() {
+        let mut nf = nextgcore_sbi::test_support::CallbackSink::start().await;
+        assert!(pcf_send_ue_policy_terminate_notify(
+            "ue-3445",
+            &nf.uri(),
+            "UNSPECIFIED"
+        ));
+        assert_eq!(nf.next().await, "Npcf_UEPolicyControl_UpdateNotify");
+        let lost = crate::context::UnrestorableAssociation {
+            sm_policy_id: Some("sm-3445".to_string()),
+            notification_uri: Some(nf.uri()),
+            reason: "test".to_string(),
+        };
+        assert_eq!(notify_unrestorable_associations(vec![lost]), (1, 0));
+        assert_eq!(
+            nf.next().await,
+            "Npcf_SMPolicyControl_SmPolicyControlTerminationRequestNotification"
+        );
     }
 
     #[tokio::test]
@@ -4020,7 +4097,12 @@ mod tests {
 
         let status = tokio::time::timeout(
             Duration::from_secs(8),
-            send_notification_post(&uri, "/update", &body),
+            send_notification_post(
+                nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
+                &uri,
+                "/update",
+                &body,
+            ),
         )
         .await
         .expect("bounded")
@@ -4030,7 +4112,12 @@ mod tests {
         // Terminate suffix path
         let status = tokio::time::timeout(
             Duration::from_secs(8),
-            send_notification_post(&uri, "/terminate", &body),
+            send_notification_post(
+                nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_TERMINATION,
+                &uri,
+                "/terminate",
+                &body,
+            ),
         )
         .await
         .expect("bounded")
@@ -4047,7 +4134,12 @@ mod tests {
         let dead_uri = format!("http://127.0.0.1:{dead_port}/cb");
         let res = tokio::time::timeout(
             Duration::from_secs(8),
-            send_notification_post(&dead_uri, "/update", &body),
+            send_notification_post(
+                nextgcore_sbi::callback::Callback::NPCF_SM_POLICY_UPDATE,
+                &dead_uri,
+                "/update",
+                &body,
+            ),
         )
         .await
         .expect("bounded");

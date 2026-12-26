@@ -115,6 +115,10 @@ impl Sink {
             .start(move |req: SbiRequest| {
                 let (b, s, own) = (b.clone(), s.clone(), own.clone());
                 async move {
+                    nextgcore_sbi::test_support::assert_callback(
+                        &req,
+                        Some("Nnwdaf_MLModelTraining_myNotification"),
+                    );
                     if req.header.uri != own {
                         return SbiResponse::with_status(404);
                     }

@@ -3169,7 +3169,14 @@ async fn send_availability_notification(
     // NRF-issued token when OAuth2 enforcement is on (no-op otherwise).
     let client = attach_oauth2(client, NfType::Amf);
 
-    match client.post_json(&path, &body).await {
+    match client
+        .notify_json(
+            nextgcore_sbi::callback::Callback::NNSSF_NSSAI_AVAILABILITY,
+            &path,
+            &body,
+        )
+        .await
+    {
         Ok(resp) if resp.status == 204 || resp.is_success() => {
             log::debug!(
                 "Availability notification delivered to {} (sub {})",

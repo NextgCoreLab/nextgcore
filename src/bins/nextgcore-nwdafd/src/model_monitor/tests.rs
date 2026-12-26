@@ -256,6 +256,10 @@ async fn nwdaf_on(
                         route(Some(m), &ctx, &method, rest, &req)
                     }
                     ["nnwdaf-callback", "v1", CALLBACK_SEGMENT, token] => {
+                        nextgcore_sbi::test_support::assert_callback(
+                            &req,
+                            Some("Nnwdaf_MLModelMonitor_myNotification"),
+                        );
                         handle_notify(Some(m), token, &req)
                     }
                     _ => SbiResponse::with_status(404),
