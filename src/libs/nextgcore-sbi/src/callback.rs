@@ -86,8 +86,10 @@ impl Callback {
     pub const NTSCTSF_TIME_SYNC_CONFIG: Self =
         v1("Ntsctsf_TimeSynchronization_configEventNotification");
     pub const NUCMF_UE_CAPABILITY: Self = v1("Nucmf_UECapabilityManagement_myNotification");
+    pub const NUDM_DATA_RESTORATION: Self = v1("Nudm_UECM_dataRestorationNotification");
     pub const NUDM_EE: Self = v1("Nudm_EE_eventOccurrenceNotification");
     pub const NUDR_APPLICATION_DATA: Self = v2("Nudr_DataRepository_applicationDataChangeNotif");
+    pub const NUDR_DATA_RESTORATION: Self = v2("Nudr_DataRepository_restorationNotification");
     pub const NUDR_EXPOSURE_DATA: Self = v2("Nudr_DataRepository_exposureDataChangeNotification");
     pub const NUDR_GROUP_ID_MAP: Self = v1("Nudr_GroupIDmap_onGroupIdMapChange");
     pub const NUDR_POLICY_DATA: Self = v2("Nudr_DataRepository_policyDataChangeNotification");

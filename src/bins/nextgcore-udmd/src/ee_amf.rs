@@ -4020,6 +4020,8 @@ mod tests {
                 "POST /nudm-callback/v1/{var}/ee-amf-subs-change/{token}",
                 // #1775: the UDR's am-data DataChangeNotify.
                 "POST /nudm-callback/v1/{var}/udr-data-change/{token}",
+                // #2979: the UDR's DataRestorationNotification.
+                "POST /nudm-callback/v1/udr-data-restoration/{token}",
             ]
         );
     }
