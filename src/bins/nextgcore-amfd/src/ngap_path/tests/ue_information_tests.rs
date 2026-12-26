@@ -537,3 +537,53 @@ async fn a_ue_that_does_not_acknowledge_keeps_no_connection_3494() {
     }
     nf.stop().await.expect("stop");
 }
+
+/// Steering that was in the REGISTRATION ACCEPT holds a newer one back until the
+/// REGISTRATION COMPLETE, which alone acknowledges it. The newer one goes once the context
+/// is set up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steering_in_the_accept_holds_back_a_newer_one_3494() {
+    // The notification looks for the UE in the store of the process.
+    let mut rig = super::unconfirmed_identity_tests::Rig::new().await;
+    let info = protected("imsi-999700000349410", &steering(true));
+    let (nf, got) = udm(&mut rig, am_data(Some(&info)), &[204]).await;
+    let (id, ran, accept) = register(&mut rig, 52).await;
+    assert!(container_of(&accept).is_some());
+    set(&rig.server, id, |s| {
+        s.amf_ue.sdm_notify_token = Some("token".to_string());
+        // So that the messages can be read here.
+        s.amf_ue.selected_enc_algorithm = 0;
+    });
+    let ue = rig.server.ue_auth_state.get(id).expect("held").amf_ue;
+    let supi = ue.supi.clone().expect("a SUPI");
+    let newer = at(protected(&supi, &steering(false)), 9);
+    assert_eq!(notify(&supi, &[change(Steering, &newer)]).await, 204);
+    assert_eq!(pumped(&mut rig.server).await, []);
+
+    let head = [0x7E, 0, message_type::UL_NAS_TRANSPORT, 4, 0, 17];
+    let plain = [&head[..], &acknowledgement()].concat();
+    let protect = super::integrity_failure_tests::protect_uplink;
+    let nas = protect(&ue, &plain, CIPHERED, ue.ul_count + 1);
+    super::connection_end_tests::uplink(&mut rig.server, id, ran, &nas).await;
+    assert_eq!(settled(&got, 0).await, Vec::<Value>::new());
+
+    complete(&mut rig, id, ran, Some(&acknowledgement()), CIPHERED).await;
+    let sent = settled(&got, 1).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["provisioningTime"], info["provisioningTime"]);
+
+    set(&rig.server, id, |s| {
+        s.initial_context_setup_response_received = false;
+    });
+    assert_eq!(pumped(&mut rig.server).await, []);
+    rig.server.ue_information_due.clear();
+    let response = crate::ngap_asn1::tests::ics_response_pdu(id, ran);
+    let handled = rig
+        .server
+        .handle_initial_context_setup_response(ASSOC, &response);
+    handled.await.expect("handled");
+    let coded = nextgcore_sbi::ue_containers::sor_container(&newer).expect("coded");
+    assert_eq!(pumped(&mut rig.server).await, [(4, coded)]);
+    rig.server.forget_ue(id);
+    nf.stop().await.expect("stop");
+}

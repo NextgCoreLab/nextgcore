@@ -243,8 +243,7 @@ pub(crate) fn applied(
         for change in changes {
             let taken = is_am_data.then(|| for_the_ue(change)).flatten();
             match taken {
-                Some(Ok((kind, info))) => for_ue.push((kind, info)),
-                Some(Err(e)) => return Err(e),
+                Some(of_ue) => for_ue.push(of_ue),
                 None => {
                     apply_change(doc, change, touched)?;
                     other_changes = true;
@@ -285,16 +284,13 @@ pub(crate) fn applied(
 }
 
 /// The information for the UE that `change`, of the am-data, is about, if it is one of the
-/// member as a whole.
-fn for_the_ue(change: &Value) -> Option<Result<(Kind, Option<Value>), NotApplied>> {
+/// member as a whole. One without the value it needs is left to [`apply_change`] to refuse.
+fn for_the_ue(change: &Value) -> Option<(Kind, Option<Value>)> {
     let path = change["path"].as_str()?.strip_prefix('/')?;
     let kind = Kind::ALL.into_iter().find(|kind| kind.member() == path)?;
-    match (change["op"].as_str()?, change.get("newValue")) {
-        ("ADD" | "REPLACE", Some(info)) => Some(Ok((kind, Some(info.clone())))),
-        ("ADD" | "REPLACE", None) => Some(Err(NotApplied::Malformed(format!(
-            "a change of {path} needs newValue"
-        )))),
-        ("REMOVE", _) => Some(Ok((kind, None))),
+    match change["op"].as_str()? {
+        "ADD" | "REPLACE" => Some((kind, Some(change.get("newValue")?.clone()))),
+        "REMOVE" => Some((kind, None)),
         _ => None,
     }
 }
