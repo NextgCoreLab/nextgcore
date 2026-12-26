@@ -4203,6 +4203,9 @@ mod tests {
         down: bool,
         subscribed: usize,
         unsubscribed: usize,
+        /// The next read of provisioned data is answered when this has a permit, with what
+        /// was there when it came.
+        held: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     async fn keeping_udr() -> (SbiServer, String, Arc<Mutex<KeepingUdr>>) {
@@ -4212,8 +4215,16 @@ mod tests {
         let udr = state.clone();
         server
             .start(move |req: SbiRequest| {
-                let answer = answer_as_udr(&mut udr.lock().expect("udr"), &req);
-                async move { answer }
+                let mut udr = udr.lock().expect("udr");
+                let answer = answer_as_udr(&mut udr, &req);
+                let provisioned = req.header.uri.contains("/provisioned-data");
+                let held = udr.held.take_if(|_| provisioned);
+                async move {
+                    if let Some(held) = held {
+                        held.acquire().await.expect("open").forget();
+                    }
+                    answer
+                }
             })
             .await
             .expect("udr starts");

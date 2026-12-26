@@ -373,11 +373,19 @@ pub(crate) async fn forget_acknowledged(supi: &str) {
     }
 }
 
+/// The changes that wait to be sent to a UE. Taken before its am-data is read from the UDR:
+/// that has them all, and may not have a later one.
+pub(crate) struct Marks(BTreeMap<String, u64>);
+
+pub(crate) fn marks(supi: &str) -> Marks {
+    Marks(told(supi).map(|told| told.waiting).unwrap_or_default())
+}
+
 /// `am_data`, as the UDR gave it for `supi`, with the information for the UE protected, or
-/// without it. What a change still waited to send is then on its way.
-pub(crate) async fn protected_am_data(supi: &str, am_data: String) -> String {
+/// without it. The changes that waited `before` the UDR was asked are then on their way.
+pub(crate) async fn protected_am_data(supi: &str, am_data: String, before: Marks) -> String {
     let _turn = tokio::time::timeout(TURN_WAIT, turn(supi).lock()).await;
-    let waiting = told(supi).map(|told| told.waiting).unwrap_or_default();
+    let Marks(waiting) = before;
     let am_data = crate::sor::maybe_inject_sor_info(supi, am_data).await;
     let am_data = crate::upu::maybe_inject_upu_info(supi, am_data).await;
     if !waiting.is_empty() {

@@ -558,6 +558,55 @@ async fn a_registration_is_complete_before_the_parameters_go_3494() {
     nf.stop().await.expect("stop");
 }
 
+/// The same for an update of a connected UE that reads the am-data, as the AMF does not hold
+/// it: no Initial Context Setup says there that the parameters are due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_reads_the_data_brings_the_parameters_2790() {
+    let mut rig = rig().await;
+    let info = at(parameters("imsi-999700000349410", true, "12"), 1);
+    let mut data = am_data(None);
+    data["upuInfo"] = info;
+    let (nf, _got) = udm(&mut rig, data, &[204]).await;
+    let (id, ran, _) = register(&mut rig, 92).await;
+    complete(&mut rig, id, ran, None, CIPHERED).await;
+
+    let slices = [SNssai { sst: 1, sd: None }];
+    let mobility = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let request = super::slice_selection_tests::update_request(mobility, Some(&slices), None, None);
+    let guti = parse_registration_request_pdu(&request).and_then(|r| r.guti);
+    set(&rig.server, id, |s| {
+        s.initial_context_setup_request_sent = true;
+        s.initial_context_setup_response_received = true;
+        s.amf_ue.steering = None;
+        s.amf_ue.am_data = None;
+        s.amf_ue.current_guti = guti.expect("a 5G-GUTI");
+        s.amf_ue.requested_nssai.clear();
+    });
+    rig.server.ue_information_due.clear();
+    rig.server.sent_ngap = Some(Vec::new());
+    let ue = rig.server.ue_auth_state.get(id).expect("held").amf_ue;
+    let protect = super::integrity_failure_tests::protect_uplink;
+    let nas = protect(&ue, &request, CIPHERED, ue.ul_count + 1);
+    super::connection_end_tests::uplink(&mut rig.server, id, ran, &nas).await;
+    rig.server.settle_steps().await;
+    assert_eq!(waits(&rig.server, id), 1);
+    // Whether it waits, and whether the UE owes the acknowledgement of it.
+    let shown = |rig: &super::unconfirmed_identity_tests::Rig| {
+        let state = rig.server.ue_auth_state.get(id).expect("held");
+        format!("{:?}", state.amf_ue.steering)
+    };
+    rig.server.process_ue_information().await;
+    assert!(shown(&rig).contains("upuInfo: (true, false)"), "not yet");
+    complete(&mut rig, id, ran, None, CIPHERED).await;
+    rig.server.sent_ngap = Some(Vec::new());
+    rig.server.process_ue_information().await;
+    assert!(shown(&rig).contains("upuInfo: (false, true)"));
+    let sent = take_sent_ngap(&mut rig.server);
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(decode_sent(&sent[0].1), Sent::DownlinkNas { .. }));
+    nf.stop().await.expect("stop");
+}
+
 /// Without a request for an acknowledgement the next one does not wait. Two updates can have
 /// the same time. One that was sent is not sent again when its notification comes late.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

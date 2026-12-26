@@ -10007,6 +10007,12 @@ impl NgapServer {
                 self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
                     .await?;
             }
+            // The parameters for the UE go once it has answered. Without an Initial Context
+            // Setup nothing else says that they are due.
+            let waits = |state: &mut UeNasContext| state.waits_for_information();
+            if self.ue_auth_state.with_mut(amf_ue_ngap_id, waits) == Some(true) {
+                self.ue_information_due.insert(amf_ue_ngap_id);
+            }
             log::info!(
                 "Registration Accept (update) sent to UE {amf_ue_ngap_id} \
                  (5G-TMSI=0x{tmsi:08x}, {reactivated} re-activated PDU session(s))"

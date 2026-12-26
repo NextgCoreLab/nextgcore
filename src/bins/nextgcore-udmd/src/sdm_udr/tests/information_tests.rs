@@ -677,3 +677,64 @@ async fn the_acknowledged_parameters_go_with_the_subscriber_2790() {
     assert_eq!(kept(), [true, false, false]);
     crash().await;
 }
+
+/// A change that comes while the am-data is being read is not in what the UDR answers: the
+/// AMF still gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+async fn a_change_during_a_read_is_not_lost_2790() {
+    let rig = Rig::new().await;
+    let combined = |supi: &str| format!("/nudm-sdm/v2/{supi}?dataset-names=AM");
+    let alone = |supi: &str| format!("/nudm-sdm/v2/{supi}/am-data");
+    for (supi, read, member) in [
+        ("imsi-001010000279011", alone("imsi-001010000279011"), ""),
+        (
+            "imsi-001010000279012",
+            combined("imsi-001010000279012"),
+            "/amData",
+        ),
+    ] {
+        let (_amf, callback, seen) = scripted_consumer(vec![], answering(204)).await;
+        rig.register(supi, "amf-3gpp-access", "amf-a", Some(PEI))
+            .await;
+        let mut old = gpsis(1);
+        old["sorInfo"] = steering("01");
+        rig.provision(supi, old.clone());
+        rig.subscribe(supi, "amf-a", &callback).await;
+        let held = Arc::new(tokio::sync::Semaphore::new(0));
+        {
+            let mut udr = rig.udr.lock().unwrap();
+            let both = json!({ "amData": old });
+            let path = format!("/nudr-dr/v2/subscription-data/{supi}/provisioned-data");
+            udr.docs.insert(path, both);
+            udr.held = Some(held.clone());
+        }
+        let udm = rig.udm.clone();
+        let read = tokio::spawn(async move { on_udm(&udm, "GET", &read, Value::Null).await });
+        while rig.udr.lock().unwrap().held.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The AUSF fails so often that the next try is far off when the read ends. Not with
+        // 503, after which it is asked less.
+        rig.ausf().status = 500;
+        let asked = rig.ausf().asked;
+        let mut new = gpsis(1);
+        new["sorInfo"] = steering("02");
+        rig.change(supi, new.clone()).await;
+        while rig.ausf().asked < asked + 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        rig.ausf().status = 200;
+        held.add_permits(1);
+        let (status, body) = read.await.expect("read");
+        assert_eq!(status, 200);
+        let read = body.pointer(member).expect("the am-data");
+        assert_protected(&read["sorInfo"], &old["sorInfo"]);
+        assert!(changes(&seen, 204).is_empty());
+        wait_idle().await;
+        let told = changes(&seen, 204);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_protected(&told[0][0]["newValue"], &new["sorInfo"]);
+    }
+    crash().await;
+}
