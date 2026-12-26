@@ -2,6 +2,7 @@
 
 use super::*;
 use std::net::Ipv4Addr;
+use std::sync::Mutex;
 
 const TYPE: &str = "application/json";
 
@@ -135,4 +136,255 @@ async fn a_standard_report_is_recorded_for_the_session_of_its_uri_3326() {
     assert_eq!((missing, wrong), (400, 400));
     assert_eq!(recorded(a), ["10.80.0.9"]);
     assert!(recorded(b).is_empty() && recorded(without).is_empty());
+}
+
+/// EASDFs, and an NRF that knows them.
+struct Easdfs {
+    /// As the NRF lists them: the instance ID, the port and the priority.
+    listed: Arc<Mutex<Vec<(&'static str, u16, u16)>>>,
+    /// What the EASDFs answer to a delete.
+    answer: Arc<Mutex<u16>>,
+    /// Each request at an EASDF: its port and method.
+    seen: Arc<Mutex<Vec<(u16, String)>>>,
+    /// The instance ID that each discovery named.
+    asked: Arc<Mutex<Vec<Option<String>>>>,
+    servers: Vec<nextgcore_sbi::server::SbiServer>,
+}
+
+impl Easdfs {
+    async fn new() -> Self {
+        use nextgcore_sbi::test_support::sbi_server_on_free_port;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let mut easdfs = Easdfs {
+            listed: Default::default(),
+            answer: Arc::new(Mutex::new(204)),
+            seen: Default::default(),
+            asked: Default::default(),
+            servers: Vec::new(),
+        };
+        let (listed, asked) = (easdfs.listed.clone(), easdfs.asked.clone());
+        // It leaves the choice of the instance to the consumer.
+        let (nrf, at) = sbi_server_on_free_port(move |req: SbiRequest| {
+            let id = req.http.params.get("target-nf-instance-id").cloned();
+            asked.lock().unwrap().push(id);
+            let profile = |(id, port, priority): &(&str, u16, u16)| {
+                serde_json::json!({
+                    "nfInstanceId": id, "nfType": "EASDF", "nfStatus": "REGISTERED",
+                    "priority": priority,
+                    "nfServices": [{ "serviceName": "neasdf-dnscontext",
+                        "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": port }] }],
+                })
+            };
+            let found: Vec<_> = listed.lock().unwrap().iter().map(profile).collect();
+            async move {
+                SbiResponse::with_status(200)
+                    .with_json_body(&serde_json::json!({ "nfInstances": found }))
+                    .unwrap()
+            }
+        })
+        .await;
+        easdfs.servers.push(nrf);
+        easdf::set_for_test(Some(easdf::EasdfConfig {
+            nrf_uri: format!("http://127.0.0.1:{}", at.port()),
+            edge_fqdn_patterns: vec!["*.edge.example.com".into()],
+        }));
+        easdfs
+    }
+
+    /// Start one more EASDF; its port.
+    async fn start(&mut self) -> u16 {
+        let port = Arc::new(Mutex::new(0));
+        let (own, seen, answer) = (port.clone(), self.seen.clone(), self.answer.clone());
+        let handler = move |req: SbiRequest| {
+            let port = *own.lock().unwrap();
+            let made = req.header.method == "POST";
+            seen.lock().unwrap().push((port, req.header.method));
+            let status = if made { 201 } else { *answer.lock().unwrap() };
+            async move {
+                SbiResponse::with_status(status).with_header(
+                    "Location",
+                    format!("/neasdf-dnscontext/v1/dns-contexts/of-{port}"),
+                )
+            }
+        };
+        let (server, at) = nextgcore_sbi::test_support::sbi_server_on_free_port(handler).await;
+        *port.lock().unwrap() = at.port();
+        self.servers.push(server);
+        at.port()
+    }
+
+    fn list(&self, listed: &[(&'static str, u16, u16)]) {
+        *self.listed.lock().unwrap() = listed.to_vec();
+    }
+
+    /// The EASDFs that were asked for a delete, since the last time.
+    fn deletes(&self) -> Vec<u16> {
+        let seen = std::mem::take(&mut *self.seen.lock().unwrap());
+        let deletes = seen.into_iter().filter(|(_, method)| method == "DELETE");
+        deletes.map(|(port, _)| port).collect()
+    }
+
+    async fn stop(self) {
+        for server in self.servers {
+            server.stop().await.ok();
+        }
+    }
+}
+
+/// The reference of the session that a create made.
+async fn made(supi: &str, psi: u8) -> String {
+    let answer = handle_sm_context_create(&create(supi, psi, "INITIAL_REQUEST")).await;
+    assert_eq!(answer.status, 201);
+    created_sm_context_ref(&answer).expect("a reference")
+}
+
+/// #3050: the delete goes to the EASDF that has the DNS context, whatever the NRF lists first by
+/// then; also after a restart of the SMF, and with the leg off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_delete_goes_to_the_easdf_of_the_context_3050() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _upf = pfcp_path::stand_in::associated_upf().await;
+    smf_context_init(64, 256, 512);
+    let mut easdfs = Easdfs::new().await;
+    let (a, b) = (easdfs.start().await, easdfs.start().await);
+    let supi = "imsi-001010000030500";
+    for (psi, restarted, on) in [(5, false, true), (6, true, true), (7, true, false)] {
+        easdfs.list(&[("easdf-b", b, 2), ("easdf-a", a, 1)]);
+        let reference = made(supi, psi).await;
+        easdfs.list(&[("easdf-b", b, 1), ("easdf-a", a, 2)]);
+        if restarted {
+            let ctx = smf_self();
+            let ctx = ctx.read().unwrap();
+            let mut bindings = ctx.policy_bindings.write().unwrap();
+            let held = bindings.get_mut(&reference).unwrap();
+            let saved = serde_json::to_string(held).unwrap();
+            *held = serde_json::from_str(&saved).unwrap();
+        }
+        let config = easdf::config_for_test();
+        if !on {
+            easdf::set_for_test(None);
+        }
+        assert_eq!(
+            handle_sm_context_release(&reference, None).await.status,
+            204
+        );
+        side_effects_settled().await;
+        assert_eq!(easdfs.deletes(), [a], "PSI {psi}");
+        easdf::set_for_test(config);
+    }
+    easdfs.stop().await;
+}
+
+/// #3050: a delete that the EASDF does not take is tried again, where the NRF says that the EASDF
+/// is by then. One that a repetition does not change is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_delete_is_tried_again_3050() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _upf = pfcp_path::stand_in::associated_upf().await;
+    smf_context_init(64, 256, 512);
+    reconcile::clear_for_test();
+    let mut easdfs = Easdfs::new().await;
+    let (a, b, moved) = (
+        easdfs.start().await,
+        easdfs.start().await,
+        easdfs.start().await,
+    );
+    let supi = "imsi-001010000030501";
+    let parked = || reconcile::pending_count("dns_context_delete");
+    for (psi, answer, kept) in [(5, 404, 0), (6, 403, 0), (7, 429, 1), (8, 503, 1)] {
+        reconcile::clear_for_test();
+        *easdfs.answer.lock().unwrap() = answer;
+        easdfs.list(&[("easdf-b", b, 2), ("easdf-a", a, 1)]);
+        let reference = made(supi, psi).await;
+        assert_eq!(
+            handle_sm_context_release(&reference, None).await.status,
+            204
+        );
+        side_effects_settled().await;
+        assert_eq!((easdfs.deletes(), parked()), (vec![a], kept), "{answer}");
+    }
+
+    // Of the one that is left: it fails again, and the EASDF is somewhere else then.
+    let reconciled = |result| reconcile::RECONCILED.get(&["dns_context_delete", result]);
+    assert_eq!(reconcile::reconcile_once().await, 0);
+    assert_eq!((easdfs.deletes(), parked()), (vec![a], 1));
+    let saved = serde_json::to_string(&reconcile::snapshot()).unwrap();
+    reconcile::clear_for_test();
+    reconcile::restore(serde_json::from_str(&saved).unwrap());
+    easdfs.list(&[("easdf-b", b, 1), ("EASDF-A", moved, 2)]);
+    easdfs.asked.lock().unwrap().clear();
+    *easdfs.answer.lock().unwrap() = 204;
+    let before = reconciled("delivered");
+    assert_eq!(reconcile::reconcile_once().await, 1);
+    assert_eq!((easdfs.deletes(), parked()), (vec![moved], 0));
+    assert_eq!(reconciled("delivered"), before + 1);
+    assert_eq!(*easdfs.asked.lock().unwrap(), [Some("easdf-a".to_string())]);
+
+    // An NRF that no longer knows it: where it was.
+    reconcile::restore(serde_json::from_str(&saved).unwrap());
+    easdfs.list(&[("easdf-b", b, 1)]);
+    assert_eq!(reconcile::reconcile_once().await, 1);
+    assert_eq!(easdfs.deletes(), [a]);
+    easdfs.stop().await;
+}
+
+/// #3050: a session of a state file that names no EASDF: the first one of a discovery, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_of_an_earlier_release_has_no_easdf_3050() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    smf_context_init(64, 256, 512);
+    reconcile::clear_for_test();
+    let mut easdfs = Easdfs::new().await;
+    let a = easdfs.start().await;
+    easdfs.list(&[("easdf-a", a, 1)]);
+    let ends = |status| {
+        *easdfs.answer.lock().unwrap() = status;
+        async {
+            seed_binding("305002", 5);
+            if let Ok(ctx) = smf_self().read() {
+                let mut bindings = ctx.policy_bindings.write().unwrap();
+                let held = bindings.get_mut("305002").unwrap();
+                let mut saved = serde_json::to_value(&*held).unwrap();
+                saved["easdf_dns_context_id"] = "ctx-1".into();
+                let named = saved.as_object_mut().unwrap().remove("easdf");
+                assert!(named.is_some(), "the member of the state file");
+                *held = serde_json::from_value(saved).unwrap();
+            }
+            handle_sm_context_release("305002", None).await;
+            side_effects_settled().await;
+            reconcile::pending_count("dns_context_delete")
+        }
+    };
+    assert_eq!((ends(204).await, easdfs.deletes()), (0, vec![a]));
+    assert_eq!((ends(503).await, easdfs.deletes()), (1, vec![a]));
+    // With the leg off by then nobody can be asked.
+    easdf::set_for_test(None);
+    assert_eq!(reconcile::reconcile_once().await, 1);
+    assert_eq!(reconcile::pending_count("dns_context_delete"), 0);
+    assert_eq!((ends(204).await, easdfs.deletes()), (0, vec![]));
+    easdfs.stop().await;
+}
+
+/// #3050: an EASDF that does not answer holds a release up for a limited time.
+#[tokio::test]
+async fn a_silent_easdf_does_not_hold_a_release_up_3050() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let easdf = easdf::Easdf {
+        host: "127.0.0.1".into(),
+        port: silent.local_addr().unwrap().port(),
+        nf_instance_id: None,
+    };
+    let deleting = easdf::delete_dns_context(Some(&easdf), "ctx-1", false);
+    let limit = UDM_RELEASE_TIMEOUT + std::time::Duration::from_secs(1);
+    let done = tokio::time::timeout(limit, deleting).await;
+    assert!(matches!(done, Ok(easdf::Deletion::Failed(_))), "{done:?}");
 }

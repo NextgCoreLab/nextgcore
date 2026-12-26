@@ -127,9 +127,20 @@ fn should_create(cfg: Option<&EasdfConfig>) -> bool {
     matches!(cfg, Some(c) if !c.edge_fqdn_patterns.is_empty())
 }
 
+/// An EASDF, at its `neasdf-dnscontext` service.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Easdf {
+    pub host: String,
+    pub port: u16,
+    pub nf_instance_id: Option<String>,
+}
+
 /// A DNS context that an EASDF holds for a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsContext {
+    /// The EASDF that has it, for the delete at release (#3050).
+    pub easdf: Easdf,
     /// The last segment of its URI, for the delete at release.
     pub id: String,
     /// The address at which the UE reaches the EASDF (`easdfIpv4Addr`), its first DNS server
@@ -180,7 +191,7 @@ fn fqdn_pattern(pattern: &str) -> Value {
 
 /// The context of a 201: its ID from `Location`, and the address of a `DnsContextCreatedData`.
 /// An EASDF of an earlier release has the ID in its body, too, and no address.
-fn created_context(resp: &nextgcore_sbi::message::SbiResponse) -> Option<DnsContext> {
+fn created_context(easdf: Easdf, resp: &nextgcore_sbi::message::SbiResponse) -> Option<DnsContext> {
     let body = resp.http.content.as_deref().unwrap_or_default();
     let body: Value = serde_json::from_str(body).unwrap_or_default();
     let location = resp.http.get_header("location");
@@ -193,6 +204,7 @@ fn created_context(resp: &nextgcore_sbi::message::SbiResponse) -> Option<DnsCont
         !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast())
     };
     Some(DnsContext {
+        easdf,
         id: id.to_string(),
         dns_server: body["easdfIpv4Addr"]
             .as_str()
@@ -310,17 +322,17 @@ pub async fn create_dns_context(
         return None;
     }
 
-    let (host, port) = discover_easdf(&cfg.nrf_uri).await?;
+    let easdf = discover(None).await.into_iter().next()?;
     let body = create_data(dnn, s_nssai, ue_ipv4, notify_uri, &cfg.edge_fqdn_patterns);
 
-    let client = easdf_client(&host, port);
+    let client = easdf_client(&easdf.host, easdf.port);
     match client
         .post_json("/neasdf-dnscontext/v1/dns-contexts", &body)
         .await
     {
         Ok(resp) if resp.status == 201 => {
             let ue = crate::context::log_ue(supi);
-            let Some(context) = created_context(&resp) else {
+            let Some(context) = created_context(easdf, &resp) else {
                 log::warn!(
                     "[{ue}] EASDF answered 201 without a usable Location: the context cannot be \
                      deleted at release, so it is not recorded"
@@ -375,66 +387,127 @@ fn easdf_client(host: &str, port: u16) -> std::sync::Arc<SbiClient> {
     .unwrap_or_else(|| std::sync::Arc::new(SbiClient::for_peer(host, port)))
 }
 
-/// Delete a session's DNS context at release (#114).
+/// What became of the delete of a DNS context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Deletion {
+    Deleted,
+    /// The EASDF does not have it (404).
+    NotThere,
+    /// Another answer that a repetition does not change.
+    Refused(u16),
+    /// No answer, a 429 or a 5xx: to be tried again.
+    Failed(String),
+    /// The session has no EASDF on record (a state file of an earlier release), and the leg is
+    /// off or the NRF knows none.
+    NoEasdf,
+}
+
+/// Delete the DNS context `id` at the EASDF that has it (#3050), whether or not the leg is still
+/// on. For a session whose EASDF is not on record it is the first one of a discovery.
 ///
-/// Best-effort: a failure leaves an orphaned context on the EASDF, which its own
-/// capacity cap bounds. Failing the release instead would leave the SMF's own
-/// session state inconsistent with the AMF's, which is worse.
-pub async fn delete_dns_context(supi: &str, ctx_id: &str) {
-    let Some(cfg) = config() else { return };
-    let Some((host, port)) = discover_easdf(&cfg.nrf_uri).await else {
-        log::warn!(
-            "[{supi}] cannot delete EASDF DNS context {ctx_id}: no EASDF discoverable",
-            supi = crate::context::log_ue(&supi)
-        );
-        return;
+/// `again`: the EASDF did not take an earlier delete, so the NRF is asked for its present
+/// address first.
+pub async fn delete_dns_context(easdf: Option<&Easdf>, id: &str, again: bool) -> Deletion {
+    let deleting = async {
+        let found = match easdf {
+            Some(held) if again => held.present_address().await,
+            Some(_) => None,
+            None => discover(None).await.into_iter().next(),
+        };
+        let Some(easdf) = found.as_ref().or(easdf) else {
+            return Deletion::NoEasdf;
+        };
+        let path = format!("/neasdf-dnscontext/v1/dns-contexts/{id}");
+        match easdf_client(&easdf.host, easdf.port).delete(&path).await {
+            Ok(resp) => match resp.status {
+                200..=299 => Deletion::Deleted,
+                404 => Deletion::NotThere,
+                status @ (429 | 500..) => Deletion::Failed(format!("status {status}")),
+                status => Deletion::Refused(status),
+            },
+            Err(e) => Deletion::Failed(nextgcore_sbi::log_redact::SendFailure::of(&e).to_string()),
+        }
     };
-    let client = easdf_client(&host, port);
-    let path = format!("/neasdf-dnscontext/v1/dns-contexts/{ctx_id}");
-    match client.delete(&path).await {
-        Ok(resp) => log::info!(
-            "[{supi}] EASDF DNS context {ctx_id} deleted (status {})",
-            resp.status,
-            supi = crate::context::log_ue(&supi)
-        ),
-        Err(e) => log::warn!(
-            "[{supi}] EASDF DNS context {ctx_id} delete failed: {e}",
-            supi = crate::context::log_ue(&supi)
-        ),
+    let done = tokio::time::timeout(crate::UDM_RELEASE_TIMEOUT, deleting).await;
+    let done = done.unwrap_or_else(|_| Deletion::Failed("no answer in time".into()));
+    match &done {
+        Deletion::Deleted => log::info!("EASDF DNS context {id} deleted"),
+        Deletion::NotThere => log::warn!("EASDF DNS context {id}: the EASDF does not have it"),
+        Deletion::Refused(status) => {
+            log::warn!("EASDF DNS context {id}: the EASDF refused the delete (status {status})")
+        }
+        Deletion::Failed(why) => log::warn!("EASDF DNS context {id}: delete failed ({why})"),
+        Deletion::NoEasdf => {
+            log::warn!("EASDF DNS context {id} not deleted: its EASDF is not known")
+        }
+    }
+    done
+}
+
+impl Easdf {
+    /// Where the NRF says that this instance is now.
+    async fn present_address(&self) -> Option<Easdf> {
+        let id = self.nf_instance_id.as_deref()?;
+        let same = |e: &Easdf| {
+            let found = e.nf_instance_id.as_deref();
+            found.is_some_and(|found| found.eq_ignore_ascii_case(id))
+        };
+        discover(Some(id)).await.into_iter().find(same)
     }
 }
 
-/// Discover an EASDF via the NRF (TS 29.510 NF discovery, `target-nf-type=EASDF`).
+/// The EASDFs with a `neasdf-dnscontext` service that the NRF knows (TS 29.510 NF discovery), in
+/// the order to take them; with `id` only that instance.
 ///
-/// Returns the `(host, port)` of its `neasdf-dnscontext` service. `None` when no
-/// EASDF is registered, which is the normal state in a deployment that does not
-/// run one — logged at debug, not warn, for exactly that reason.
-async fn discover_easdf(nrf_uri: &str) -> Option<(String, u16)> {
+/// Empty when the leg is off, and when no EASDF is registered, which is the normal state in a
+/// deployment that does not run one: logged at debug, not warn, for exactly that reason.
+async fn discover(id: Option<&str>) -> Vec<Easdf> {
+    let Some(cfg) = config() else {
+        return Vec::new();
+    };
+    let found = ask_nrf(&cfg.nrf_uri, id).await.unwrap_or_default();
+    // #3050: each session keeps its EASDF, so the sessions can be shared by capacity.
+    let found = nextgcore_sbi::selection::order_profiles(
+        &found,
+        "neasdf-dnscontext",
+        nextgcore_sbi::selection::Among::ByCapacity,
+    );
+    let easdfs: Vec<Easdf> = found.into_iter().filter_map(easdf_of).collect();
+    if easdfs.is_empty() {
+        log::debug!("no registered EASDF advertises a neasdf-dnscontext endpoint");
+    }
+    easdfs
+}
+
+/// The NFProfiles of the discovery answer.
+async fn ask_nrf(nrf_uri: &str, id: Option<&str>) -> Option<Vec<Value>> {
     // #1617: the NRF is dialled with the NRF client TLS (https + this NF's
     // certificate) whenever the URI is https or the profile is production.
     let client = SbiClient::for_nrf_uri(nrf_uri)?;
     let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances");
     request.http.set_param("target-nf-type", "EASDF");
     request.http.set_param("requester-nf-type", "SMF");
+    if let Some(id) = id {
+        request.http.set_param("target-nf-instance-id", id);
+    }
     let resp = client.send_request(request).await.ok()?;
     if resp.status != 200 {
         log::debug!("NRF answered {} for an EASDF discovery", resp.status);
         return None;
     }
-    let result: serde_json::Value = serde_json::from_str(resp.http.content.as_deref()?).ok()?;
-    // #2919: a fixed order, as the DNS context is found again by discovering anew.
-    let instances = nextgcore_sbi::selection::order_profiles(
-        result.get("nfInstances")?.as_array()?,
-        "neasdf-dnscontext",
-        nextgcore_sbi::selection::Among::Fixed,
-    );
-    for instance in instances {
-        if let Some(endpoint) = dnscontext_endpoint(instance) {
-            return Some(endpoint);
-        }
-    }
-    log::debug!("no registered EASDF advertises a neasdf-dnscontext endpoint");
-    None
+    let mut result: Value = serde_json::from_str(resp.http.content.as_deref()?).ok()?;
+    serde_json::from_value(result["nfInstances"].take()).ok()
+}
+
+/// The EASDF of an NF profile, at its `neasdf-dnscontext` endpoint.
+fn easdf_of(profile: &Value) -> Option<Easdf> {
+    let (host, port) = dnscontext_endpoint(profile)?;
+    let id = profile["nfInstanceId"].as_str();
+    Some(Easdf {
+        host,
+        port,
+        nf_instance_id: id.map(str::to_string),
+    })
 }
 
 /// Pick the `neasdf-dnscontext` endpoint out of an EASDF's NF profile.
@@ -673,7 +746,12 @@ pub(crate) mod tests {
             if !body.is_null() {
                 resp = resp.with_json_body(&body).unwrap();
             }
-            created_context(&resp).map(|c| (c.id, c.dns_server.map(|a| a.to_string())))
+            let easdf = Easdf {
+                host: "192.0.2.1".into(),
+                port: 80,
+                nf_instance_id: None,
+            };
+            created_context(easdf, &resp).map(|c| (c.id, c.dns_server.map(|a| a.to_string())))
         };
         let uri = Some("https://easdf.example.com/neasdf-dnscontext/v1/dns-contexts/7");
         let found = |address: Option<&str>| Some(("7".to_string(), address.map(str::to_string)));
@@ -777,7 +855,8 @@ pub(crate) mod tests {
         assert_eq!(context.id, "ctx-abc", "the ID is the end of Location");
         assert_eq!(context.dns_server, EASDF_ADDRESS.parse().ok());
 
-        delete_dns_context("imsi-001010000000001", &context.id).await;
+        let deleted = delete_dns_context(Some(&context.easdf), &context.id, false).await;
+        assert_eq!(deleted, Deletion::Deleted);
 
         let requests = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(

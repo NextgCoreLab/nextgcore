@@ -5465,7 +5465,9 @@ impl SessionCreate {
                 binding.psi
             );
             let successor = self.status_uri.clone();
+            let running = SideEffectsRunning::begin();
             let released = tokio::spawn(async move {
+                let _running = running;
                 if up_connection_active(&reference) {
                     if let Some(amf_uri) = &binding.sm_context_status_uri {
                         let n2 = build_release_command_transfer();
@@ -5628,8 +5630,9 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
         log::error!("SM context {sm_context_ref}: no runtime to release the abandoned create on");
         return;
     };
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     handle.spawn(async move {
+        let _running = running;
         // Its own N4 session and SM policy association, by reference.
         release_user_plane(&sm_context_ref).await;
         if let Some(Some(binding)) = take_sm_context(&sm_context_ref) {
@@ -5683,7 +5686,6 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
                 release_side_effects(&sm_context_ref, &binding, announce).await;
             }
         }
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -6973,7 +6975,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     )
     .await;
     let easdf_dns_server = easdf_context.as_ref().and_then(|c| c.dns_server);
-    let easdf_dns_context_id = easdf_context.map(|c| c.id);
+    let (easdf_dns_context_id, easdf) = easdf_context.map(|c| (c.id, c.easdf)).unzip();
 
     // ---- #117: 5GS↔EPS interworking, EBI assignment (TS 23.502 §4.11.1.4.1) ----
     //
@@ -7168,6 +7170,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     serving_amf_writer: 0,
                     fsm: fsm.clone(),
                     easdf_dns_context_id: easdf_dns_context_id.clone(),
+                    easdf,
                     easdf_dns_server,
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
@@ -10741,6 +10744,23 @@ fn nsac_release_of(binding: &context::PolicyBinding) -> Option<(u8, Option<Strin
 /// Release side-effect tasks still running (#912 review m5).
 static RELEASE_SIDE_EFFECTS_RUNNING: AtomicU64 = AtomicU64::new(0);
 
+/// Counts a task in `RELEASE_SIDE_EFFECTS_RUNNING` for as long as the task has it, however the
+/// task ends: finished, panicked, or dropped with its runtime.
+struct SideEffectsRunning;
+
+impl SideEffectsRunning {
+    fn begin() -> Self {
+        RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SideEffectsRunning {
+    fn drop(&mut self) {
+        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Wait, at most `budget`, until no release side effects are running (#912 review
 /// m5): a graceful shutdown would otherwise cut them when the runtime goes.
 async fn drain_release_side_effects(budget: std::time::Duration) {
@@ -10793,8 +10813,9 @@ fn spawn_release_side_effects_with(
     pcc_qos_mon::forget(sm_context_ref);
     let in_flight =
         ReleaseInFlight::begin_with(&binding.supi, binding.psi, nsac_release_of(&binding));
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         let _ = state_writer::written().await;
         // #1072 review M1: the NSACF DECREASE in the early, ungated stage, beside
         // the UDM cleanup and inside the same in-flight entry, so a create for the
@@ -10807,7 +10828,6 @@ fn spawn_release_side_effects_with(
         if let Ok(_permit) = release_side_effect_permits().clone().acquire_owned().await {
             release_side_effects(&reference, &binding, announce).await;
         }
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -10898,8 +10918,9 @@ fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription_id: Option<St
     binding.psi = psi;
     binding.sdm_subscription_id = sdm_subscription_id;
     let in_flight = ReleaseInFlight::begin(&binding.supi, binding.psi);
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         // R27 #1890: in flight first, then the check (see
         // `spawn_abandoned_create_release`). A newer session for the pair registered
         // at the UDM after this create, so its record is the one a deregistration
@@ -10911,7 +10932,6 @@ fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription_id: Option<St
         }
         release_udm_cleanup(&binding, Some(&in_flight.entry)).await;
         drop(in_flight);
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -11005,11 +11025,16 @@ async fn release_side_effects(
     binding: &context::PolicyBinding,
     announce: bool,
 ) {
-    // #114: a failure leaves an orphan the EASDF's own capacity cap bounds, whereas
-    // failing the release would leave this SMF's session state inconsistent with
-    // the AMF's.
+    // #114: a failure does not fail the release, which would leave this SMF's session
+    // state inconsistent with the AMF's. #3050: it is retried.
     if let Some(ctx_id) = &binding.easdf_dns_context_id {
-        easdf::delete_dns_context(&binding.supi, ctx_id).await;
+        let done = easdf::delete_dns_context(binding.easdf.as_ref(), ctx_id, false).await;
+        if matches!(done, easdf::Deletion::Failed(_)) {
+            reconcile::park(reconcile::Cleanup::DnsContextDelete {
+                easdf: binding.easdf.clone(),
+                context_id: ctx_id.clone(),
+            });
+        }
     }
     // #291: the eleven-wide per-UE EBI space (TS 24.301 §9.3.2) otherwise leaks one
     // identity per session lifetime. The AMF's authority is the same
@@ -11282,7 +11307,7 @@ fn resume_interrupted_releases() {
         );
     }
     for (reference, command) in interrupted {
-        spawn_gsm_expiry(async move { run_network_release(&reference, &command).await });
+        spawn_gsm_release(async move { run_network_release(&reference, &command).await });
     }
 }
 
@@ -11544,7 +11569,11 @@ async fn run_gsm_timer_tick() {
                 // the tick owns every other T3591/T3592 and the shutdown check, so
                 // a slow AMF (or, before the delete moved to its own task, a slow
                 // PCF) times N exhausted sessions stalled all of them.
+                // The abandon of a T3592 releases the session.
+                let releases = entry.timer_id == timer::SmfTimerId::T3592;
+                let running = releases.then(SideEffectsRunning::begin);
                 spawn_gsm_expiry(async move {
+                    let _running = running;
                     abandon_gsm_procedure(&sm_context_ref, entry.timer_id).await;
                     // #1390 review m5: the session is idle again (if it is still
                     // there): a held-back QoS Monitoring Request goes out.
@@ -11585,6 +11614,16 @@ fn spawn_gsm_expiry(work: impl std::future::Future<Output = ()> + Send + 'static
         let Ok(_permit) = gsm_expiry_permits().clone().acquire_owned().await else {
             return;
         };
+        work.await;
+    });
+}
+
+/// [`spawn_gsm_expiry`] for work that ends in a release, or can: counted from now on, also while
+/// it waits for its turn, so a graceful shutdown waits for it.
+fn spawn_gsm_release(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let running = SideEffectsRunning::begin();
+    spawn_gsm_expiry(async move {
+        let _running = running;
         work.await;
     });
 }
@@ -15445,7 +15484,9 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
         binding.supi.clone(),
         binding.psi,
     );
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         release_user_plane(&reference).await;
         match amf_uri {
             Some(amf_uri) => release_for_reactivation(&reference, &amf_uri, &supi, psi).await,
@@ -15840,7 +15881,7 @@ fn start_network_release(
         binding.psi
     );
     let reference = sm_context_ref.to_string();
-    spawn_gsm_expiry(async move { run_network_release(&reference, &command).await });
+    spawn_gsm_release(async move { run_network_release(&reference, &command).await });
 }
 
 /// The 5GSM cause (TS 24.501 §9.11.4.2) told to the UE for the PCF's
@@ -21440,7 +21481,7 @@ mod tests {
                     1,
                     "the DNS context create carries the token"
                 );
-                easdf::delete_dns_context(supi, &context.id).await;
+                easdf::delete_dns_context(Some(&context.easdf), &context.id, false).await;
                 assert_eq!(
                     bearer_requests_1648(
                         &seen,
@@ -21685,6 +21726,7 @@ mod tests {
                         // #114: no EASDF DNS context by default, so the release
                         // path has nothing to delete.
                         easdf_dns_context_id: None,
+                        easdf: None,
                         easdf_dns_server: None,
                         mapped_eps_bearer_id: None,
                         easdf_reported_eas: Vec::new(),
@@ -23939,6 +23981,118 @@ mod tests {
     /// Wait until no release side effects run (all spawned tasks done).
     async fn side_effects_settled() {
         drain_release_side_effects(std::time::Duration::from_secs(5)).await;
+        let left = RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
+        assert_eq!(left, 0, "releases still running after 5 s");
+    }
+
+    /// Run `work` up to its first wait, and drop it there.
+    fn poll_once(work: impl std::future::Future<Output = ()>) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = std::pin::pin!(work).as_mut().poll(&mut context);
+    }
+
+    /// A release is counted from its start, also before its task runs. One whose task goes with
+    /// its runtime, or panics, is not counted as running for
+    /// ever: each later graceful shutdown, and each test that waits for the releases, would
+    /// wait out its whole budget.
+    #[test]
+    fn a_release_that_is_cut_off_does_not_count_as_running() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
+        let _seeded = crate::context::SeededState::track();
+        smf_context_init(64, 256, 512);
+        let running = || RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
+        seed_binding("cut-off-udm", 5);
+        set_policy_id("cut-off-udm", "pol-cut-off");
+        let spawners: [fn(); 9] = [
+            || {
+                let binding = context::PolicyBinding::snapshot_default();
+                spawn_release_side_effects("cut-off", binding)
+            },
+            || spawn_create_udm_rollback("imsi-001010000009122", 5, None),
+            || spawn_abandoned_create_release("cut-off".into()),
+            || {
+                let reason = r#"{"deregReason":"SMF_CONTEXT_TRANSFERRED"}"#;
+                let told = SbiRequest::post("/x").with_body(reason, "application/json");
+                crate::serving_smf_change::handle_dereg_notification("cut-off-udm", &told);
+            },
+            || {
+                let binding = lookup_policy_binding("cut-off-udm").unwrap();
+                let cause = policy::gsm_cause::REGULAR_DEACTIVATION;
+                start_network_release("cut-off-udm", &binding, cause, "test")
+            },
+            // The release that the one above recorded.
+            resume_interrupted_releases,
+            || {
+                let binding = lookup_policy_binding("cut-off-udm").unwrap();
+                assert!(restore_pcscf("cut-off-udm", &binding));
+            },
+            || {
+                let id = timer::SmfTimerId::T3592;
+                arm_gsm_timer("cut-off-udm", id, &[], "imsi-001010000000001", 5, None);
+                if let Some(t) = gsm_procedure_timers()
+                    .lock()
+                    .unwrap()
+                    .get_mut("cut-off-udm")
+                {
+                    t.attempts = u32::MAX;
+                    t.deadline = std::time::Instant::now();
+                }
+                poll_once(run_gsm_timer_tick());
+            },
+            || {
+                let n1 = policy::parse_establishment_request(&[0x2e, 5, 1, 0xc1, 0xff, 0xff]);
+                let create = SessionCreate {
+                    supi: "imsi-001010000000001".into(),
+                    psi: 5,
+                    emergency: false,
+                    existing: false,
+                    n1: n1.unwrap(),
+                    status_uri: None,
+                };
+                poll_once(create.release_replaced());
+            },
+        ];
+        for spawn in spawners {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let before = running();
+            runtime.block_on(async {
+                spawn();
+                assert_eq!(running(), before + 1);
+            });
+            drop(runtime);
+            assert_eq!(running(), before);
+        }
+    }
+
+    /// The same for the PDN connection deletions of a restarted SGW-C.
+    #[test]
+    fn a_deletion_for_a_restarted_sgw_that_is_cut_off_does_not_count_as_running() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
+        let _seeded = crate::context::SeededState::track();
+        smf_context_init(64, 256, 512);
+        let running = || gtp_handler::SGW_RESTART_DELETIONS_RUNNING.load(Ordering::SeqCst);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let before = running();
+        runtime.block_on(async {
+            let restart = gtp_path::SgwRestart {
+                previous: 1,
+                current: 2,
+                old_seen_at: std::time::Instant::now(),
+            };
+            let sgw = std::net::Ipv4Addr::new(192, 0, 2, 77).into();
+            drop(gtp_handler::delete_pdn_connections_of_sgw(
+                sgw, restart, "test",
+            ));
+            assert_eq!(running(), before + 1);
+        });
+        drop(runtime);
+        assert_eq!(running(), before);
     }
 
     /// #912 review B1: an established session's address is freed ONCE. After the

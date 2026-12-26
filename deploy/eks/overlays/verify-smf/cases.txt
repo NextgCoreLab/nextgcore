@@ -36,6 +36,11 @@ subscription dnn=403/EST-REJECT-27 type=403/EST-REJECT-51
 subscription silent=500/EST-REJECT-38 again=201/EST-ACCEPT
 subscription notified=204 session=200 upf=2
 subscription sessions=2 registrations=2
+# dns-delete (#3050): requests at the EASDF that is first at the creation, and at the one that is first at
+# the end; the first one answers 503 once.
+dns-delete created=1/0
+dns-delete release=204 deletes=1/0
+dns-delete again=2/0
 # admission (#2669 #2973): a pool for each DNN, and a subscriber who is barred.
 admission internet=10\.45\.0\.2 ims=10\.46\.0\.2 other=403/EST-REJECT-27
 admission barred=204 commands=REL-COMMAND-8,REL-COMMAND-8 upf=0 create=403/EST-REJECT-8
