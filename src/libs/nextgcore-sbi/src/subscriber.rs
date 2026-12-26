@@ -91,12 +91,12 @@ impl Subscriber<'_> {
     /// covers it in all that is asked for (TS 29.510 Table 6.2.3.2.3.1-1). A profile without
     /// such data serves everybody.
     pub fn is_served_by(&self, profile: &Value) -> bool {
-        let infos = subscriber_infos(profile);
-        if !infos.is_empty() && !infos.iter().any(|info| self.is_in(info)) {
+        // R32 on #1957: one over the limit is excluded rather than compiled.
+        if (self.supi.is_some() || self.gpsi.is_some()) && too_many_range_patterns(profile) {
             return false;
         }
-        // R32 on #1957: one over the limit is excluded rather than compiled.
-        (self.supi.is_none() && self.gpsi.is_none()) || !too_many_range_patterns(profile)
+        let infos = subscriber_infos(profile);
+        infos.is_empty() || infos.iter().any(|info| self.is_in(info))
     }
 
     /// Whether `info`, one entry of an NF's subscriber data, covers the subscriber.

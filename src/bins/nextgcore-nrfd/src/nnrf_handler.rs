@@ -2512,16 +2512,17 @@ fn profile_matches<'a>(
         return None;
     }
 
+    // R32 on #1957: a profile over the pattern cap (one restored from before the cap) is
+    // excluded rather than compiled.
+    if (query.supi.is_some() || query.gpsi.is_some()) && too_many_range_patterns(doc) {
+        return None;
+    }
+
     // Identity selection (supi / gpsi / routing-indicator / group-id-list): one entry of
     // the subscriber data must cover the subscriber (TS 29.510 Table 6.2.3.2.3.1-1). A
     // profile without such data serves any.
     let infos = subscriber_infos(doc);
     if !infos.is_empty() && !infos.iter().any(|info| identity_matches(info, query)) {
-        return None;
-    }
-    // R32 on #1957: a profile over the pattern cap (one restored from before the cap) is
-    // excluded rather than compiled.
-    if (query.supi.is_some() || query.gpsi.is_some()) && too_many_range_patterns(doc) {
         return None;
     }
 
