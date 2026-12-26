@@ -5352,6 +5352,7 @@ mod tests {
         assert_eq!(tell(uri.to_string(), json!([])).await, Ok(400));
         let moved = json!({"udrRediscoveryInd": true, "noResynchronizationRequired": true});
         assert_eq!(tell(uri.to_string(), moved).await, Ok(204));
+        crate::data_restoration::settled().await;
         assert_eq!(peers.discoveries(), 0);
         assert_eq!(made(&udr), 1);
 
@@ -5359,12 +5360,7 @@ mod tests {
         let dropped = lost_leg.to_string();
         udr.lock().expect("udr").dropped.insert(dropped);
         assert_eq!(tell(uri.to_string(), lost.clone()).await, Ok(204));
-        for _ in 0..500 {
-            if !peers.told().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        crate::data_restoration::settled().await;
         assert_eq!(made(&udr), 2, "the lost subscription is made again");
         let told = peers.told();
         assert_eq!(told.len(), 1, "{told:?}");
@@ -5376,6 +5372,14 @@ mod tests {
             .expect("object")
             .remove("udrGroupId");
         assert_eq!(told[0].body, forwarded, "what the UDM's type has too");
+        // The UDR, and each type of consumer once.
+        assert_eq!(peers.discoveries(), 1 + 5);
+
+        // An AMF that does not take it is told three times.
+        peers.answers("amf-1", 503);
+        assert_eq!(tell(uri.to_string(), json!({})).await, Ok(204));
+        crate::data_restoration::settled().await;
+        assert_eq!(peers.told().len(), 1 + 3);
 
         sbi.clear_nrf_uri().await;
         set_notify_base(None);

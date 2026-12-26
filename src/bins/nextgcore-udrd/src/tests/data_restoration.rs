@@ -44,11 +44,16 @@ async fn consumers_are_looked_for_again_2979() {
     let uri = peers.uri.clone();
     let telling = tokio::spawn(async move { tell(&uri, json!({}), every, 8).await });
     while peers.discoveries() < 10 {
+        assert!(
+            !telling.is_finished(),
+            "it gave up without an answer of the NRF"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(peers.told().is_empty());
     peers.nrf_fails(false);
     while peers.told().is_empty() {
+        assert!(!telling.is_finished());
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     peers.add("UDM", "udm-1");

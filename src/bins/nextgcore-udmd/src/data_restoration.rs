@@ -45,7 +45,7 @@ const MAX_WAITING: usize = 16;
 
 /// How often a consumer that does not answer is told, and the time between.
 const TRIES: usize = 3;
-const AGAIN_AFTER: Duration = Duration::from_secs(5);
+const AGAIN_AFTER: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 
 /// The token of the callback URI, for the life of the process: the profile is registered
 /// anew at each start.
@@ -53,6 +53,14 @@ static TOKEN: LazyLock<CallbackToken> = LazyLock::new(CallbackToken::mint);
 
 /// The notifications that are worked off, the first one now. Empty when no task runs.
 static WAITING: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
+
+/// Tests: until every notification is worked off.
+#[cfg(test)]
+pub(crate) async fn settled() {
+    while !waiting().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 fn waiting() -> MutexGuard<'static, VecDeque<Value>> {
     WAITING.lock().unwrap_or_else(|e| e.into_inner())
@@ -170,12 +178,8 @@ mod tests {
         }
         assert_eq!((status(1), status(MAX_WAITING)), (204, 503));
         assert_eq!(waiting().len(), MAX_WAITING);
-        while !waiting().is_empty() {
-            tokio::task::yield_now().await;
-        }
+        settled().await;
         assert_eq!(status(MAX_WAITING), 204, "taken in again");
-        while !waiting().is_empty() {
-            tokio::task::yield_now().await;
-        }
+        settled().await;
     }
 }
