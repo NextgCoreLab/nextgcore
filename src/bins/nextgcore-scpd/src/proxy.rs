@@ -47,7 +47,7 @@ use crate::circuit_breaker::{Admission, CircuitBreaker};
 use crate::consumer_identity::{claimed_consumer, Consumer, Own, Policy, Refusal, Sender};
 use crate::location::absolute_location;
 use crate::next_hop::{NextHop, NextHops, NoSepp, Plmn};
-use crate::overload::{Overloaded, ProducerOverload};
+use crate::overload::{Overloaded, Peer, ProducerOverload, SetDecisions};
 use crate::sbi_path::{
     class_of_notification_type, discovery_cache_key, parse_search_result,
     rank_default_subscriptions, rank_nf_service_endpoints, DiscoveryCache, EndpointSelectionError,
@@ -596,6 +596,8 @@ struct RelayContext<'a> {
     retargeted: bool,
     /// The PLMNs that the producer is in, or else those that the request asks for.
     plmns: &'a [Plmn],
+    /// The NF sets of a producer that the SCP chose.
+    sets: &'a [String],
 }
 
 /// A forward that provably never reached the producer, so another candidate may
@@ -2003,6 +2005,10 @@ impl ScpProxy {
         }
 
         let client = self.client_for(next);
+        let peer = Peer {
+            target,
+            sets: relay.sets,
+        };
 
         // The consumer's CCA authenticates it to the NRF's token endpoint; it is
         // not a producer-facing credential and must not travel onward
@@ -2051,7 +2057,7 @@ impl ScpProxy {
                 // a circuit failure.
                 permit.record(false);
                 if hop.relay().is_none() && matches!(e, SbiError::Timeout) {
-                    self.overload.note(request, target, None, relay.retargeted);
+                    self.overload.note(request, peer, None, relay.retargeted);
                 }
                 // scpd-#209: only a provably-undelivered failure may be replayed
                 // on another producer; see `is_provably_undelivered`.
@@ -2109,7 +2115,7 @@ impl ScpProxy {
         }
 
         self.overload
-            .note(request, target, Some(&upstream), relay.retargeted);
+            .note(request, peer, Some(&upstream), relay.retargeted);
 
         // scpd-#102: record the forward outcome against the circuit breaker.
         // An SCP or SEPP has many producers behind it. The overload of one of them is no
@@ -2193,6 +2199,9 @@ impl ScpProxy {
         let mut last_undeliverable: Option<Undeliverable> = None;
         let mut any_transport_failure = false;
         let mut discovery_error: Option<SbiResponse> = None;
+        // Those that the request was held back from. They are no attempts: nothing was sent.
+        let mut held_back: Vec<ApiRoot> = Vec::new();
+        let mut set_decisions = SetDecisions::new();
         let mut overloaded: Option<SbiResponse> = None;
 
         if let Some(target) = named {
@@ -2241,12 +2250,7 @@ impl ScpProxy {
             }
             asked += 1;
             let producers = match self.discover(request, &query).await {
-                Ok(mut producers) => {
-                    // Those that ask for less traffic come last (TS 29.500 §6.4.2.1).
-                    let now = Instant::now();
-                    producers.sort_by_cached_key(|p| self.overload.is_reported_by(&p.target, now));
-                    producers
-                }
+                Ok(producers) => producers,
                 Err(response) => {
                     // The next query would not fare better at an NRF that is out of
                     // order. One that found nothing can still know another entity.
@@ -2276,7 +2280,7 @@ impl ScpProxy {
                 );
             }
             for producer in producers {
-                if tried.contains(&producer.target) {
+                if tried.contains(&producer.target) || held_back.contains(&producer.target) {
                     continue;
                 }
                 if tried.len() >= max_attempts {
@@ -2286,9 +2290,14 @@ impl ScpProxy {
                     );
                     break 'queries;
                 }
+                let peer = Peer {
+                    target: &producer.target,
+                    sets: &producer.nf_set_ids,
+                };
+                let now = Instant::now();
                 if let Some(reason) =
                     self.overload
-                        .holds_back(request, &producer.target, Instant::now())
+                        .holds_back(request, peer, &mut set_decisions, now)
                 {
                     let target = producer.target.to_uri();
                     log::warn!(
@@ -2296,7 +2305,7 @@ impl ScpProxy {
                         reason.why
                     );
                     overloaded = Some(overloaded_response(&target, &reason));
-                    tried.push(producer.target);
+                    held_back.push(producer.target);
                     continue;
                 }
                 log::debug!(
@@ -2312,6 +2321,7 @@ impl ScpProxy {
                     producer_id: producer_id.as_deref(),
                     group_id: producer.nf_group_id.as_deref(),
                     retargeted: true,
+                    sets: &producer.nf_set_ids,
                     plmns: if producer.plmns.is_empty() {
                         &asked_plmns
                     } else {
