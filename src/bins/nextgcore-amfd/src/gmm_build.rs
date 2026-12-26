@@ -627,10 +627,8 @@ pub fn build_registration_accept_for_sessions(
             service_area_list: crate::mobility_restrictions::service_area_list(amf_ue),
             t3512_value,
             t3502_value: None,
-            nssrg_information: amf_ue
-                .configured_nssai
-                .as_ref()
-                .and_then(|c| c.nssrg_information()),
+            // Behind IEs that are not made here ([`ConfiguredNssai::nssrg_ie`]).
+            nssrg_information: None,
         });
     Some(nextgcore_msg::build_5gmm_message(&msg).to_vec())
 }

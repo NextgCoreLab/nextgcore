@@ -1259,6 +1259,14 @@ async fn slices_without_a_common_group_are_not_allowed_together() {
         );
         assert_eq!(selections, vec![], "case {n}");
     }
+    // One without support that the UDM wants to have every slice: it has them already.
+    nssai["suppressNssrgInd"] = true.into();
+    let (allowed, sent, _) = first_registration(7_328_513, &[S2A, s(1)], nssai, None, |_| ()).await;
+    assert_eq!(allowed, Some(vec![S2A]));
+    assert!(
+        !has(&sent, &[0x31, 9]) && !has(&sent, &[0x31, 4]) && !has(&sent, &[0x70, 0]),
+        "{sent:02x?}"
+    );
     // With a common group both are allowed, and there is nothing new to tell.
     let (allowed, sent, _) = first_registration(
         7_328_512,
@@ -1275,6 +1283,61 @@ async fn slices_without_a_common_group_are_not_allowed_together() {
         !has(&sent, &[0x31, 9]) && !has(&sent, &[0x70, 0]),
         "{sent:02x?}"
     );
+}
+
+/// **#3285, TS 24.501 §7.6.2 and Table 8.2.7.1.1.** The UE ignores an IE that is out of
+/// sequence: the SOR container, the UE radio capability ID or its deletion indication, and
+/// then the NSSRG information.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_groups_are_the_last_ie_of_the_accept() {
+    let _racs = crate::racs::tests::guard();
+    let mut nssai = grouped_subscription();
+    nssai["additionalSnssaiData"]["2-00000A"]["subscribedNsSrgList"] = serde_json::json!(["3"]);
+    // Of a UE that supports the groups the UDM's word changes nothing.
+    nssai["suppressNssrgInd"] = true.into();
+    let steering = serde_json::json!({ "sorInfo": {
+        "ackInd": false,
+        "steeringContainer": [{ "plmnId": { "mcc": "001", "mnc": "01" } }],
+        "sorMacIausf": "000102030405060708090a0b0c0d0e0f",
+        "countersor": "0001",
+        "provisioningTime": "2026-01-01T00:00:00Z",
+    }});
+    let mut other = crate::context::AmfUe::default();
+    crate::steering::take_from(&mut steering.clone(), &mut other);
+    let sor = crate::steering::accept_ie(&mut other, false);
+    assert_eq!(sor[0], 0x73);
+    let groups = [
+        &[0x70, 0, 17][..],
+        &[4, 1, 1, 1, 2],
+        &[6, 4, 2, 0, 0, 0xA, 3],
+        &[4, 1, 3, 2, 1],
+    ]
+    .concat();
+    let id = [1, 5, 0, 0, 0, 0, 0x10];
+    let with_id = [&[0x67, 7][..], &id].concat();
+    for (n, sor, racs) in [
+        (0, sor.clone(), with_id.clone()),
+        (1, sor, vec![0xE1]),
+        (2, vec![], with_id),
+        (3, vec![], vec![]),
+    ] {
+        nssai["amData"] = match sor.is_empty() {
+            true => serde_json::json!({}),
+            false => steering.clone(),
+        };
+        let (_, sent, _) =
+            first_registration(7_328_514 + n, &[S2A, s(1)], nssai.clone(), None, |ue| {
+                ue.gmm_capability.nssrg = true;
+                ue.racs_supported = !racs.is_empty();
+                ue.ue_radio_capability_id = (racs.len() > 1).then(|| id.to_vec());
+                ue.ue_radio_capability_id_deletion_owed = racs.len() == 1;
+            })
+            .await;
+        let end = [&sor[..], &racs, &groups].concat();
+        assert!(has(&sent, &end), "case {n}: {end:02x?} in {sent:02x?}");
+        let count = sent.windows(4).filter(|w| w == &&groups[..4]).count();
+        assert_eq!(count, 1, "case {n}: {sent:02x?}");
+    }
 }
 
 /// **#3274, TS 23.501 §5.15.5.2.1.** The Configured NSSAI that the NSSF returns goes to the
@@ -1345,4 +1408,12 @@ async fn an_update_allows_slices_of_one_group() {
         assert_eq!(configured, wanted, "case {n}");
         assert_eq!(accept.nssrg_information.is_some(), told, "case {n}");
     }
+    // A UE without support that has every slice, as the UDM wants, is up to date.
+    nssai["suppressNssrgInd"] = true.into();
+    let request = update_request(MOBILITY, Some(&[S2A, s(1)]), None, None);
+    let got = update(7_328_522, request, nssai, Before::default()).await;
+    assert_eq!(got.allowed, vec![S2A]);
+    let accept = registration_accept_of(got.accept());
+    assert_eq!(accept.configured_nssai, None);
+    assert_eq!(accept.nssrg_information, None);
 }

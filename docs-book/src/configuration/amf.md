@@ -176,7 +176,7 @@ The subscription can put S-NSSAIs into groups (NSSRG, `subscribedNsSrgList` of t
 The Registration Accept has a new Configured NSSAI in two cases:
 
 - the NSSF was asked, because the UE requested a subscribed S-NSSAI that this AMF does not serve, and it answered with a `configuredNssai`;
-- the requested S-NSSAIs have no group in common. The AMF then makes it from the subscription.
+- the requested S-NSSAIs have no group in common. The AMF then makes it from the subscription. It does not when the UE does not support the groups and the UDM sends `suppressNssrgInd`: this UE has every S-NSSAI on purpose.
 
 A UE that supports the groups (5GMM capability, NSSRG bit) gets every S-NSSAI and the groups of each. Another UE gets the default S-NSSAIs and those with all groups of the default ones, or every one when the UDM sends `suppressNssrgInd`. On the radio interface a group is a number from 0 to 255 (TS 24.501 §9.11.3.82), so **write the groups in the subscription as decimal numbers**. With another name the AMF still applies the group, but cannot tell it to the UE: it logs a warning, and configures the UE as one without support.
 

@@ -832,8 +832,11 @@ async fn select_slices(
             ),
         }
     }
-    if slices.configured.is_none() && !slices.no_common_group.is_empty() {
-        // §5.15.12.2: "the AMF assumes the UE configuration is not up-to-date".
+    // §5.15.12.2: "the AMF assumes the UE configuration is not up-to-date". Not of a UE that
+    // does not support the groups and has every slice all the same, as the UDM wants (TS
+    // 24.501 §5.5.1.2.4 and §5.5.1.3.4).
+    let up_to_date = !knows_groups && subscription.suppress_groups;
+    if slices.configured.is_none() && !slices.no_common_group.is_empty() && !up_to_date {
         slices.configured = ConfiguredNssai::of_subscription(subscription, knows_groups);
     }
     // TS 23.502 §4.12.2.3: an Emergency Registration is not subject to subscription

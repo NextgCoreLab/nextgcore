@@ -10,6 +10,8 @@ const MAX_CONFIGURED: usize = 16;
 /// The most NSSRG values an S-NSSAI has (TS 24.501 Table 9.11.3.82.1 NOTE 3).
 const MAX_GROUPS: usize = 16;
 
+const NSSRG_INFORMATION_IEI: u8 = 0x70;
+
 /// An S-NSSAI of a Configured NSSAI.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfiguredSlice {
@@ -100,6 +102,15 @@ impl ConfiguredNssai {
     /// The value of the NSSRG information IE.
     pub fn nssrg_information(&self) -> Option<Vec<u8>> {
         self.groups.clone()
+    }
+
+    /// The NSSRG information IE for a REGISTRATION ACCEPT. It goes behind the SOR container
+    /// and the UE radio capability ID (Table 8.2.7.1.1): the UE ignores an IE that is out of
+    /// sequence (TS 24.501 §7.6.2).
+    pub fn nssrg_ie(&self) -> Option<Vec<u8>> {
+        let value = self.groups.as_deref()?;
+        let length = u16::try_from(value.len()).ok()?;
+        Some([&[NSSRG_INFORMATION_IEI], &length.to_be_bytes()[..], value].concat())
     }
 }
 

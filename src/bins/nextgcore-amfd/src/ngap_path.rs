@@ -9833,6 +9833,8 @@ impl NgapServer {
         if update {
             state.prepare_new_guti(&self.served_guamis());
         }
+        let configured = state.amf_ue.configured_nssai.as_ref();
+        let nssrg_ie = configured.and_then(|c| c.nssrg_ie());
         let Some(mut plain) = registration_accept_once(
             &mut state.amf_ue,
             reconciled.as_ref().and_then(|r| r.pdu_session_status),
@@ -9862,6 +9864,7 @@ impl NgapServer {
         // `next_guti` has a TMSI (gmm_build).
         let carries_guti = state.amf_ue.next_guti.tmsi != 0;
         plain.extend(racs_ies);
+        plain.extend(nssrg_ie.into_iter().flatten());
         let Some(protected) = nas_security::nas_5gs_security_encode(
             &mut state.amf_ue,
             &plain,
@@ -9998,9 +10001,12 @@ impl NgapServer {
             // acknowledges with a REGISTRATION COMPLETE, which is what makes the GUTI and
             // the ID valid. T3550 takes the retransmission slot, so a configuration
             // update in flight is aborted (§5.4.4.6 c)). Retransmitted as a standalone
-            // DL NAS TRANSPORT, whichever NGAP message carried the Accept first. (The
-            // other T3550 triggers of §5.5.1.3.4 -- SOR, access category definitions,
-            // emergency numbers, CAG -- are IEs this AMF does not send in an update.)
+            // DL NAS TRANSPORT, whichever NGAP message carried the Accept first.
+            //
+            // NSSRG information, a Configured NSSAI with mapped S-NSSAIs and the SOR
+            // container are triggers too. They need no condition of their own: every
+            // update has a new 5G-GUTI. Access category definitions, emergency numbers and
+            // CAG information are not sent in an update.
             if carries_racs || carries_guti {
                 match crate::ngap_asn1::build_downlink_nas_transport_asn1(
                     amf_ue_ngap_id,
