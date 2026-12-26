@@ -1,0 +1,540 @@
+//! The AMF gives a UDM the registrations and subscriptions of its UEs again after a data loss
+//! at the UDR (TS 23.527 §6.7.2, #3567).
+//!
+//! The UDM names the UEs with a `DataRestorationNotification` ([`nextgcore_sbi::data_loss`]).
+//! They are worked off in a paced run ([`nextgcore_sbi::restoration_run`]). Each UE is looked
+//! at again directly before its request: a UE that left, or registered meanwhile, needs none.
+//!
+//! The UDM refuses a registration when another AMF registered the UE later. That can be wrong,
+//! as the UDM may have lost what it needs to know which one is later. So the UE is kept here,
+//! and is registered as an active one as soon as it is active here.
+
+use std::sync::{Mutex, MutexGuard};
+
+use nextgcore_sbi::data_loss::{Affected, Data, DataLoss};
+use nextgcore_sbi::datetime::now_epoch_secs;
+use nextgcore_sbi::restoration_run::{Counts, Outcome, Pace, Run};
+use nextgcore_sbi::types::NfType;
+
+use super::*;
+use crate::context::{UdmSynchronization, UecmGuami};
+use crate::sbi_path::{SbiError, SbiServiceType};
+
+type UeStore = crate::ue_store::UeStore<UeNasContext>;
+
+/// How often the UE is looked at while a registration of it runs.
+const LOOK_AGAIN: Duration = Duration::from_millis(200);
+
+/// How long that registration is waited for. A completion of a registration is shorter.
+const REGISTRATION_ENDS_WITHIN: Duration = Duration::from_secs(30);
+
+fn now() -> i64 {
+    i64::try_from(now_epoch_secs()).unwrap_or(i64::MAX)
+}
+
+/// What is to be given again for a UE.
+#[derive(Clone)]
+struct Owed {
+    /// Which addition to the run it is of.
+    round: u64,
+    /// The registration, with its callback token: one that the UE got since is not lost.
+    registration: Option<Lost>,
+    /// The subscription to replace. One that the UE got since is not lost.
+    subscription: Option<String>,
+    /// The UE was active here after its registration was refused.
+    active: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Lost {
+    /// The one with this token.
+    Token(String),
+    /// Another one was on its way to the UDM when the notification came: whichever it is.
+    Any,
+}
+
+/// The UEs to restore, by SUPI.
+pub struct UdmRestoration {
+    run: Arc<Run<String>>,
+    owed: Mutex<HashMap<String, Owed>>,
+    rounds: std::sync::atomic::AtomicU64,
+    /// Those that are registered at another AMF, as far as the UDM knows.
+    outdated: Mutex<HashSet<String>>,
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A UE that is registered at the UDM, as the store has it now.
+struct Registered {
+    token: String,
+    guami: UecmGuami,
+    pei: Option<String>,
+    synchronized: Option<i64>,
+    /// Another registration of it is on its way to the UDM.
+    registering: bool,
+    active: bool,
+    subscription: Option<String>,
+    subscription_token: Option<String>,
+}
+
+impl Registered {
+    fn of(ue: &UeNasContext) -> Option<Self> {
+        if ue.is_provisional() {
+            return None;
+        }
+        Some(Self {
+            token: ue.amf_ue.uecm_dereg_token.clone()?,
+            guami: registered_uecm_guami(&ue.amf_ue),
+            pei: ue.amf_ue.pei.clone(),
+            synchronized: ue.amf_ue.udm_synchronization.at,
+            registering: ue.amf_ue.uecm_registration_running,
+            active: !ue.cm_idle && !ue.restored,
+            subscription: ue.sdm_subscription_id.clone(),
+            subscription_token: ue.amf_ue.sdm_notify_token.clone(),
+        })
+    }
+
+    /// Its registration, if the UDM lost what it had until now.
+    fn lost(&self) -> Lost {
+        match self.registering {
+            true => Lost::Any,
+            false => Lost::Token(self.token.clone()),
+        }
+    }
+
+    fn find(store: &UeStore, supi: &str) -> Option<Self> {
+        let is_it = |ue: &UeNasContext| ue.amf_ue.supi.as_deref() == Some(supi);
+        let mut found = store.read_matching(|ue| is_it(ue).then(|| Self::of(ue)).flatten());
+        found.pop().map(|(_, ue)| ue)
+    }
+}
+
+/// Change the record of the UE that has the registration `token`, if it is still there.
+fn with_registration(store: &UeStore, token: &str, change: impl FnOnce(&mut UeNasContext)) {
+    let has_it = |ue: &UeNasContext| ue.amf_ue.uecm_dereg_token.as_deref() == Some(token);
+    if let Some(id) = store.ids_matching(has_it).first() {
+        store.with_mut(*id, |ue| {
+            if has_it(ue) {
+                change(ue);
+            }
+        });
+    }
+}
+
+/// Whether what the UDM has for `ue` may be lost.
+pub(super) fn is_affected(loss: &DataLoss, ue: &AmfUe) -> bool {
+    let Some(supi) = ue.supi.as_deref() else {
+        return false;
+    };
+    let nssai = ue.am_data.as_ref().map(|data| &data["nssai"]);
+    let slices = ["defaultSingleNssais", "singleNssais"]
+        .into_iter()
+        .filter_map(|name| nssai?[name].as_array())
+        .flatten()
+        .cloned()
+        .collect();
+    let by_slice = ue
+        .smf_select_data
+        .as_ref()
+        .and_then(|data| data["subscribedSnssaiInfos"].as_object());
+    let dnns = by_slice
+        .into_iter()
+        .flat_map(|infos| infos.values())
+        .filter_map(|info| info["dnnInfos"].as_array())
+        .flatten()
+        .filter_map(|info| info["dnn"].as_str())
+        .collect();
+    loss.affects(&Affected {
+        supi,
+        gpsis: ue.gpsi.as_deref().into_iter().collect(),
+        slices,
+        dnns,
+        synchronized: ue.udm_synchronization.at,
+    })
+}
+
+pub(super) fn outcome_of(failure: &SbiError) -> Outcome {
+    match failure {
+        SbiError::PeerStatus {
+            status,
+            cause,
+            retry_after,
+            ..
+        } => Outcome::of_failure(Some(*status), cause.as_deref(), *retry_after),
+        SbiError::TokenRefused { status, .. } => Outcome::of_failure(Some(*status), None, None),
+        SbiError::ResponseParseError(_) => Outcome::Failed,
+        _ => Outcome::of_failure(None, None, None),
+    }
+}
+
+impl UdmRestoration {
+    pub fn new(pace: Pace) -> Arc<Self> {
+        Arc::new(Self {
+            run: Run::new(pace),
+            owed: Mutex::default(),
+            rounds: Default::default(),
+            outdated: Mutex::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pace(&self) -> Pace {
+        self.run.pace()
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.run.counts()
+    }
+
+    /// The UDM may have lost what `loss` says. `udm`: the one that is configured, if any.
+    pub fn begin(
+        self: &Arc<Self>,
+        loss: DataLoss,
+        store: Arc<UeStore>,
+        udm: Option<(String, u16)>,
+    ) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move { this.take_in(&loss, store, udm).await });
+    }
+
+    async fn take_in(
+        self: &Arc<Self>,
+        loss: &DataLoss,
+        store: Arc<UeStore>,
+        udm: Option<(String, u16)>,
+    ) {
+        let sbi = nextgcore_sbi::context::global_context();
+        if loss.moves_udm() {
+            log::info!("The UDM group of UEs changed: the UDMs are discovered again");
+            sbi.rediscover(NfType::Udm, "nudm-uecm").await;
+        }
+        if loss.moves_ausf() {
+            log::info!("The AUSF group of UEs changed: the AUSFs are discovered again");
+            sbi.rediscover(NfType::Ausf, "nausf-auth").await;
+        }
+        let wants_registration = loss.wants(Data::UecmRegistration);
+        let wants_subscription = loss.wants(Data::SdmSubscribe);
+        let affected = store.read_matching(|ue| {
+            let registered = Registered::of(ue)?;
+            is_affected(loss, &ue.amf_ue).then(|| {
+                let lost = registered.lost();
+                let owed = Owed {
+                    round: 0,
+                    registration: wants_registration.then_some(lost),
+                    subscription: registered.subscription.filter(|_| wants_subscription),
+                    active: false,
+                };
+                (ue.amf_ue.supi.clone().unwrap_or_default(), owed)
+            })
+        });
+        if loss.moves_udm() {
+            for (id, _) in &affected {
+                store.with_mut(*id, |ue| ue.sdm_subscription_udm = None);
+            }
+        }
+        let not_compared = loss.not_compared();
+        if !not_compared.is_empty() {
+            log::info!(
+                "Not known of a UE, so each one matches: {}",
+                not_compared.join(", ")
+            );
+        }
+        if !wants_registration && !wants_subscription {
+            log::info!("A data loss at the UDR: nothing of this AMF is to be restored");
+            return;
+        }
+        log::warn!(
+            "A data loss at the UDR: {} UEs of this AMF are to be restored at the UDM",
+            affected.len()
+        );
+        let affected = affected.into_iter().map(|(_, ue)| ue).collect();
+        self.add(affected, loss.within(now()), store, udm);
+    }
+
+    fn add(
+        self: &Arc<Self>,
+        ues: Vec<(String, Owed)>,
+        within: Option<Duration>,
+        store: Arc<UeStore>,
+        udm: Option<(String, u16)>,
+    ) {
+        let mut owed = lock(&self.owed);
+        if self.run.counts().waiting == 0 {
+            // Those that were given up.
+            owed.clear();
+        }
+        let round = self
+            .rounds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let supis: Vec<String> = ues.iter().map(|(supi, _)| supi.clone()).collect();
+        for (supi, new) in ues {
+            let more = match owed.get(&supi) {
+                Some(old) => Owed {
+                    registration: new.registration.or_else(|| old.registration.clone()),
+                    subscription: new.subscription.or_else(|| old.subscription.clone()),
+                    active: new.active || old.active,
+                    round,
+                },
+                None => Owed { round, ..new },
+            };
+            owed.insert(supi, more);
+        }
+        drop(owed);
+        let this = Arc::clone(self);
+        self.run.add(supis, within, move |supi: String| {
+            let (this, store, udm) = (Arc::clone(&this), Arc::clone(&store), udm.clone());
+            async move { this.restore(&store, udm, &supi).await }
+        });
+    }
+
+    /// Give the UDM what is owed for `supi`.
+    async fn restore(&self, store: &UeStore, udm: Option<(String, u16)>, supi: &str) -> Outcome {
+        let Some(owed) = lock(&self.owed).get(supi).cloned() else {
+            return Outcome::Done;
+        };
+        let registered = self.restore_registration(store, &udm, supi, &owed).await;
+        if registered != Outcome::Done {
+            return registered;
+        }
+        // It is not given again when the subscription needs another try.
+        self.note(supi, &owed, |owed| owed.registration = None);
+        let subscribed = restore_subscription(store, &udm, supi, &owed).await;
+        if subscribed == Outcome::Done {
+            self.note(supi, &owed, |owed| owed.subscription = None);
+        }
+        subscribed
+    }
+
+    /// `done` of what is owed for `supi`, unless another notification came meanwhile: the run
+    /// asks for the UE again then.
+    fn note(&self, supi: &str, before: &Owed, done: impl FnOnce(&mut Owed)) {
+        let mut all = lock(&self.owed);
+        let Some(owed) = all.get_mut(supi).filter(|owed| owed.round == before.round) else {
+            return;
+        };
+        done(owed);
+        if owed.registration.is_none() && owed.subscription.is_none() {
+            all.remove(supi);
+        }
+    }
+
+    async fn restore_registration(
+        &self,
+        store: &UeStore,
+        udm: &Option<(String, u16)>,
+        supi: &str,
+        owed: &Owed,
+    ) -> Outcome {
+        let Some(lost) = &owed.registration else {
+            return Outcome::Done;
+        };
+        // The registration that the UDM got from here. When the UE has another one afterwards,
+        // or none, the UDM may have got the two in either order, and is told again.
+        let mut sent: Option<Registered> = None;
+        let mut told_again = false;
+        let give_up = tokio::time::Instant::now() + REGISTRATION_ENDS_WITHIN;
+        loop {
+            let ue = Registered::find(store, supi);
+            if ue.as_ref().is_some_and(|ue| ue.registering) {
+                if tokio::time::Instant::now() > give_up {
+                    return Outcome::Failed;
+                }
+                tokio::time::sleep(LOOK_AGAIN).await;
+                continue;
+            }
+            let udm = match producer_at(udm, SbiServiceType::NudmUecm, supi).await {
+                Ok(udm) => udm,
+                Err(outcome) => return outcome,
+            };
+            let Some(ue) = ue else {
+                // The UE left while its registration was given again.
+                if let Some(sent) = sent.take() {
+                    let ended =
+                        crate::sbi_path::call_udm_uecm_deregistration(&udm, supi, &sent.guami);
+                    if let Err(e) = ended.await {
+                        log::warn!("A UE left while it was restored, and its purge failed: {e}");
+                    }
+                    told_again = true;
+                    continue;
+                }
+                return Outcome::Done;
+            };
+            let is_there = match &sent {
+                Some(sent) => sent.token == ue.token,
+                None => !told_again && !matches!(lost, Lost::Any) && ue.lost() != *lost,
+            };
+            if is_there {
+                return Outcome::Done;
+            }
+            // Without a time the UDM takes the registration as the one that serves the UE.
+            let since = (!ue.active && !owed.active).then(|| ue.synchronized.unwrap_or(0));
+            let instance = amf_instance_id();
+            let answer = crate::sbi_path::restore_udm_uecm_registration(
+                &udm,
+                supi,
+                &instance,
+                &ue.token,
+                &ue.guami,
+                ue.pei.as_deref(),
+                since,
+            )
+            .await;
+            match answer {
+                Ok(()) => {
+                    with_registration(store, &ue.token, |ue| {
+                        ue.amf_ue.udm_synchronization = UdmSynchronization::now();
+                    });
+                    lock(&self.outdated).remove(supi);
+                    sent = Some(ue);
+                }
+                Err(SbiError::PeerStatus {
+                    status: 403,
+                    cause: Some(cause),
+                    ..
+                }) if cause == "INVALID_GUAMI" && since.is_some() => {
+                    with_registration(store, &ue.token, |ue| {
+                        ue.amf_ue.udm_synchronization.outdated = true;
+                    });
+                    self.is_outdated(supi);
+                    return Outcome::Outdated;
+                }
+                Err(e) => {
+                    log::debug!("A registration was not restored: {e}");
+                    return outcome_of(&e);
+                }
+            }
+        }
+    }
+
+    /// The UDM has a later registration of `supi` at another AMF.
+    pub(super) fn is_outdated(&self, supi: &str) {
+        lock(&self.outdated).insert(supi.to_string());
+    }
+
+    /// Register the UEs that are active here although the UDM has another AMF for them. That
+    /// they are active says that they are served here.
+    pub(super) fn register_the_active(
+        self: &Arc<Self>,
+        store: &Arc<UeStore>,
+        udm: Option<(String, u16)>,
+    ) {
+        let mut outdated = lock(&self.outdated);
+        if outdated.is_empty() {
+            return;
+        }
+        let found = store.read_matching(|ue| {
+            let supi = ue
+                .amf_ue
+                .supi
+                .as_ref()
+                .filter(|supi| outdated.contains(*supi))?;
+            let outdated = ue.amf_ue.udm_synchronization.outdated;
+            Some((supi.clone(), Registered::of(ue).filter(|_| outdated)))
+        });
+        // One that left, or registered since, is not outdated any more.
+        outdated.retain(|supi| {
+            let mut records = found.iter().map(|(_, record)| record);
+            records.any(|(of, ue)| of == supi && ue.as_ref().is_some_and(|ue| !ue.active))
+        });
+        drop(outdated);
+        let active: Vec<_> = found
+            .into_iter()
+            .filter_map(|(_, (supi, ue))| {
+                let ue = ue.filter(|ue| ue.active)?;
+                let owed = Owed {
+                    round: 0,
+                    registration: Some(ue.lost()),
+                    subscription: ue.subscription,
+                    active: true,
+                };
+                Some((supi, owed))
+            })
+            .collect();
+        if !active.is_empty() {
+            log::info!(
+                "{} UEs are active here and registered at another AMF: they are registered here",
+                active.len()
+            );
+            self.add(active, None, Arc::clone(store), udm);
+        }
+    }
+}
+
+async fn producer_at(
+    udm: &Option<(String, u16)>,
+    service: SbiServiceType,
+    supi: &str,
+) -> std::result::Result<Producer, Outcome> {
+    match udm {
+        Some((host, port)) => Ok(Producer::At(host.clone(), *port)),
+        None => crate::sbi_path::producer_for(service, supi)
+            .await
+            .map_err(|_| Outcome::Busy(None)),
+    }
+}
+
+/// The subscription to the changes of the UE's data, with the token that it has, so that the
+/// UDM puts it in the place of the old one.
+async fn restore_subscription(
+    store: &UeStore,
+    udm: &Option<(String, u16)>,
+    supi: &str,
+    owed: &Owed,
+) -> Outcome {
+    let Some(old) = &owed.subscription else {
+        return Outcome::Done;
+    };
+    let ue = Registered::find(store, supi).filter(|ue| ue.subscription.as_ref() == Some(old));
+    let Some(ue) = ue else {
+        return Outcome::Done;
+    };
+    let udm = match producer_at(udm, SbiServiceType::NudmSdm, supi).await {
+        Ok(udm) => udm,
+        Err(outcome) => return outcome,
+    };
+    let token = ue.subscription_token.clone();
+    let token = token.unwrap_or_else(crate::sbi_path::new_callback_token);
+    let instance = amf_instance_id();
+    let since = (!ue.active && !owed.active).then(|| ue.synchronized.unwrap_or(0));
+    let answer =
+        crate::sbi_path::restore_udm_sdm_subscription(&udm, supi, &instance, &token, since).await;
+    let (id, at) = match answer {
+        Ok(made) => made,
+        Err(e) => {
+            log::debug!("A subscription was not restored: {e}");
+            return outcome_of(&e);
+        }
+    };
+    let mut is_of_the_ue = false;
+    with_registration(store, &ue.token, |now| {
+        if now.sdm_subscription_id == ue.subscription {
+            now.sdm_subscription_id = Some(id.clone());
+            now.sdm_subscription_udm = at.clone();
+            now.amf_ue.sdm_notify_token = Some(token);
+            is_of_the_ue = true;
+        }
+    });
+    if !is_of_the_ue {
+        // The UE left, or has another subscription meanwhile.
+        let udm = at.map_or(udm, |(host, port)| Producer::At(host, port));
+        if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(&udm, supi, &id).await {
+            log::warn!("A subscription that no UE has was not ended: {e}");
+        }
+    }
+    Outcome::Done
+}
+
+impl NgapServer {
+    /// Once a second: [`UdmRestoration::register_the_active`].
+    pub(super) fn register_active_ues_at_the_udm(&mut self) {
+        if self.udm_restoration_looked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.udm_restoration_looked = std::time::Instant::now();
+        let udm = self.pinned_udm();
+        self.udm_restoration
+            .register_the_active(&self.ue_auth_state, udm);
+    }
+}

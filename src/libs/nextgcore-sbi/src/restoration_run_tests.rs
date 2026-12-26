@@ -1,5 +1,7 @@
 //! The clock of these tests is tokio's paused one.
 
+use serde_json::json;
+
 use super::*;
 
 const fn secs(secs: u64) -> Duration {
@@ -342,5 +344,31 @@ fn what_an_answer_means_3567() {
     ] {
         let told = Outcome::of_failure(status, cause, wait);
         assert_eq!(told, outcome, "{status:?} {cause:?}");
+    }
+}
+
+#[test]
+fn the_settings_are_checked_3567() {
+    let pace = |v: serde_json::Value| -> Result<Pace, String> {
+        let pace: Pace = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        pace.check().map(|()| pace)
+    };
+    assert_eq!(pace(json!({})), Ok(Pace::default()));
+    let set = json!({ "at_once": 2, "per_second": 0.5, "per_second_at_most": 1, "starts_within_secs": 0 });
+    let set = pace(set).unwrap();
+    assert_eq!(
+        (set.at_once, set.per_second, set.per_second_at_most),
+        (2, 0.5, 1.0)
+    );
+    assert_eq!(set.starts_within, Duration::ZERO);
+    for wrong in [
+        json!({ "at_once": 0 }),
+        json!({ "at_once": 1001 }),
+        json!({ "per_second": 0 }),
+        json!({ "per_second": 501 }),
+        json!({ "per_second_at_most": 100_001 }),
+        json!({ "starts_within": 5 }),
+    ] {
+        assert!(pace(wrong.clone()).is_err(), "{wrong}");
     }
 }

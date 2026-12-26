@@ -848,6 +848,7 @@ impl NgapServer {
             self.ue_auth_state.with_mut(id, |s| {
                 s.amf_ue.uecm_dereg_token = Some(answer.token.clone());
                 s.amf_ue.uecm_guami = Some(answer.guami.clone());
+                s.amf_ue.udm_synchronization = crate::context::UdmSynchronization::now();
                 // #1210: this AMF's own SDM subscription replaces the old AMF's.
                 // #1748: and its token replaces the old one, so a notification on the
                 // old subscription's URI is refused from now on.

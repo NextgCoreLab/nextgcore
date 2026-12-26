@@ -46,6 +46,7 @@ pub mod cca_x5c; // The CCA's x5c chain and its NF-Instance-ID binding (issue #3
 pub mod cert_reload; // a listener uses renewed TLS files without a restart (#2929)
 pub mod constants;
 pub mod context;
+pub mod data_loss;
 pub mod data_restoration; // a UDR or UDM tells its consumers of a data loss (#2979)
 pub mod datetime; // TS 29.571 DateTime <-> epoch seconds (issue #94)
 pub mod delegated; // the SCP discovers the producer for this NF (#2931)

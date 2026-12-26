@@ -11,10 +11,12 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use serde::Deserialize;
 use tokio::time::Instant;
 
-/// How fast a run is. None of the defaults is measured.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// How fast a run is, as in the configuration of an NF. None of the defaults is measured.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Pace {
     /// Requests that wait for their answer at the same time.
     pub at_once: usize,
@@ -22,7 +24,9 @@ pub struct Pace {
     pub per_second: f64,
     /// The same when the UDM named a time by which all has to be done.
     pub per_second_at_most: f64,
-    /// A run starts at a random time within this, so that not all NFs start together.
+    /// A run starts at a random time within this, so that not all NFs start together. In the
+    /// configuration it is `starts_within_secs`.
+    #[serde(rename = "starts_within_secs", deserialize_with = "seconds")]
     pub starts_within: Duration,
 }
 
@@ -34,6 +38,26 @@ impl Default for Pace {
             per_second_at_most: 500.0,
             starts_within: Duration::from_secs(10),
         }
+    }
+}
+
+fn seconds<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Duration, D::Error> {
+    u32::deserialize(from).map(|secs| Duration::from_secs(secs.into()))
+}
+
+impl Pace {
+    /// Whether a run can work with these values.
+    pub fn check(&self) -> Result<(), String> {
+        if !(1..=1000).contains(&self.at_once) {
+            return Err("at_once is not from 1 to 1000".to_string());
+        }
+        if !(0.1..=100_000.0).contains(&self.per_second) {
+            return Err("per_second is not from 0.1 to 100000".to_string());
+        }
+        if !(self.per_second..=100_000.0).contains(&self.per_second_at_most) {
+            return Err("per_second_at_most is not from per_second to 100000".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -193,6 +217,10 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn pace(&self) -> Pace {
+        self.pace
+    }
+
     pub fn counts(&self) -> Counts {
         let state = self.state();
         Counts {
@@ -315,7 +343,7 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
     /// How many at once, the time between two, and until when nobody is started.
     fn speed(&self) -> (usize, Duration, Option<Instant>) {
         let mut state = self.state();
-        let mut per_second = self.pace.per_second.max(0.1);
+        let mut per_second = self.pace.per_second;
         if let Some(until) = state.until {
             // A tenth of the time is left for the answers.
             let left = until
@@ -323,7 +351,7 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
                 .as_secs_f64()
                 * 0.9;
             let needed = state.open.len() as f64 / left.max(0.001);
-            let most = self.pace.per_second_at_most.max(per_second);
+            let most = self.pace.per_second_at_most;
             if needed > most && !state.late_told {
                 state.late_told = true;
                 log::warn!(
@@ -334,8 +362,8 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
             }
             per_second = needed.clamp(per_second, most);
         }
-        let faster = per_second / self.pace.per_second.max(0.1);
-        let at_once = (self.pace.at_once.max(1) as f64 * faster).ceil() as usize;
+        let faster = per_second / self.pace.per_second;
+        let at_once = (self.pace.at_once as f64 * faster).ceil() as usize;
         let every = Duration::from_secs_f64(1.0 / per_second);
         (at_once, every, state.paused_until)
     }
