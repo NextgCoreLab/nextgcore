@@ -359,3 +359,48 @@ fn steering_prints_no_container_3494() {
         "Steering { waiting: true, unacknowledged: false }"
     );
 }
+
+/// An update that reads the subscription data for its slices, as the AMF does not hold them,
+/// carries the steering that came with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_reads_the_data_has_the_steering_3494() {
+    let mut rig = rig().await;
+    let info = protected("imsi-999700000349409", &steering(true));
+    let (nf, got) = udm(&mut rig, am_data(Some(&info)), &[204]).await;
+    let (id, ran, _) = register(&mut rig, 90).await;
+    complete(&mut rig, id, ran, Some(&acknowledgement()), CIPHERED).await;
+    assert_eq!(settled(&got, 1).await.len(), 1);
+
+    let slices = [SNssai { sst: 1, sd: None }];
+    let mobility = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let request = super::slice_selection_tests::update_request(mobility, Some(&slices), None, None);
+    let guti = parse_registration_request_pdu(&request).and_then(|r| r.guti);
+    let guti = guti.expect("a 5G-GUTI");
+    let mut expected = Vec::new();
+    for held in [true, false] {
+        let ue = rig.server.ue_auth_state.with_mut(id, |state| {
+            if !held {
+                state.amf_ue.am_data = None;
+            }
+            state.amf_ue.current_guti = guti.clone();
+            state.amf_ue.requested_nssai.clear();
+            state.amf_ue.clone()
+        });
+        let ue = ue.expect("held");
+        let nas = protect_uplink(&ue, &request, CIPHERED, ue.ul_count + 1);
+        uplink(&mut rig.server, id, ran, &nas).await;
+        rig.server.settle_steps().await;
+        if !held {
+            expected = nextgcore_sbi::ue_containers::sor_container(&info).expect("coded");
+        }
+        let container = container_of(&accept_of(&rig, id)).unwrap_or_default();
+        assert_eq!(container, expected, "am-data held: {held}");
+        complete(&mut rig, id, ran, Some(&acknowledgement()), CIPHERED).await;
+        let asked = 1 + usize::from(!held);
+        assert_eq!(settled(&got, asked).await.len(), asked, "held: {held}");
+    }
+    let ue = rig.server.ue_auth_state.get(id).expect("held").amf_ue;
+    let kept = ue.am_data.as_ref().expect("read");
+    assert!(kept.get("sorInfo").is_none());
+    nf.stop().await.expect("stop");
+}

@@ -29056,8 +29056,8 @@ mod tests {
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
     mod no_security_context_tests;
     mod off_task_smf_tests;
-    /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod operator_barring_tests;
+    /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod plain_5gmm_gate_tests;
     mod policy_end_tests;
     mod poll_wake_tests;
