@@ -5738,7 +5738,7 @@ pub async fn call_pcf_ue_policy_delete(
         .map_err(|e| SbiError::RequestFailed(format!("UE policy delete failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("UE policy delete", &response));
+        return Err(peer_status("UE policy delete", &response));
     }
 
     log::info!("Npcf_UEPolicyControl_Delete OK (polAssoId={pol_asso_id})");
@@ -5882,7 +5882,7 @@ pub async fn call_pcf_am_policy_delete(
         .map_err(|e| SbiError::RequestFailed(format!("AM policy delete failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("AM policy delete", &response));
+        return Err(peer_status("AM policy delete", &response));
     }
 
     log::info!("Npcf_AMPolicyControl_Delete OK (polAssoId={pol_asso_id})");

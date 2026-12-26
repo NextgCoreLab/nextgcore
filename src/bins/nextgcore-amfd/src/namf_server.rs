@@ -18,6 +18,7 @@ use nextgcore_sbi::server::{send_error, send_method_not_allowed, send_not_found}
 use serde_json::{json, Value};
 
 use crate::ngap_mcast::Tmgi;
+use crate::policy_end::{spawn_policy_end, PolicyKind};
 
 use crate::context::{
     amf_self, AmfSess, AmfUe, AssignedEbi, EbiArp, EventArea, EventSubscription,
@@ -1198,7 +1199,9 @@ fn handle_ue_policy_notify_callback(
             // and the AMF's own deregistration cross): there is nothing to forget, so it
             // stays a 204, as since #92.
             match forget_policy_association(supi, &resource_uri, PolicyKind::Ue) {
-                Ok((id, pcf)) => spawn_policy_delete(id, pcf, PolicyKind::Ue),
+                Ok((id, pcf)) => {
+                    spawn_policy_end(PolicyKind::Ue, id, pcf, None);
+                }
                 Err(TerminateRefusal::UnknownUe) => log::debug!(
                     "[{supi}] UE policy terminate notification for a UE this AMF no longer \
                      holds; nothing to clear"
@@ -1430,15 +1433,6 @@ fn unknown_callback_token(supi: &str, what: &str) -> SbiResponse {
     )
 }
 
-/// Which of the PCF's per-UE policy associations (#1247).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PolicyKind {
-    /// Npcf_AMPolicyControl (TS 29.507).
-    Am,
-    /// Npcf_UEPolicyControl (TS 29.525).
-    Ue,
-}
-
 /// #1247: Npcf_AMPolicyControl_UpdateNotify at the AMF (TS 29.507 §4.2.4).
 ///
 /// - `update` (§4.2.4.2): the PCF changed the UE's AM policy or its triggers. This
@@ -1497,7 +1491,9 @@ fn handle_am_policy_notify_callback(
         body["cause"].as_str().unwrap_or("-")
     );
     match forget_policy_association(supi, resource_uri, PolicyKind::Am) {
-        Ok((id, pcf)) => spawn_policy_delete(id, pcf, PolicyKind::Am),
+        Ok((id, pcf)) => {
+            spawn_policy_end(PolicyKind::Am, id, pcf, None);
+        }
         Err(refusal) => return refusal.response(supi),
     }
     SbiResponse::no_content()
@@ -1578,37 +1574,6 @@ fn forget_policy_association(
         Some(pcf) => Ok((id, pcf)),
         None => Err(TerminateRefusal::NotHeld),
     }
-}
-
-/// The Delete a termination request asks for (#1247), off the request's task, at the
-/// PCF recorded with the association (#2919).
-fn spawn_policy_delete(pol_asso_id: String, pcf: Option<(String, u16)>, kind: PolicyKind) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    // The resolution runs on the spawned task; the check is made on the caller's (#1933).
-    #[cfg(test)]
-    crate::test_support::assert_pcf_env_lock_held();
-    handle.spawn(async move {
-        let (host, port) = match crate::sbi_path::policy_pcf(pcf).await {
-            Ok(ep) => ep,
-            Err(e) => {
-                log::warn!("{kind:?} policy association {pol_asso_id} not deleted: {e}");
-                return;
-            }
-        };
-        let result = match kind {
-            PolicyKind::Am => {
-                crate::sbi_path::call_pcf_am_policy_delete(&host, port, &pol_asso_id).await
-            }
-            PolicyKind::Ue => {
-                crate::sbi_path::call_pcf_ue_policy_delete(&host, port, &pol_asso_id).await
-            }
-        };
-        if let Err(e) = result {
-            log::warn!("{kind:?} policy association {pol_asso_id}: Delete failed: {e}");
-        }
-    });
 }
 
 /// Encode a PlmnId as TS 29.571 JSON ({"mcc": "...", "mnc": "..."})
