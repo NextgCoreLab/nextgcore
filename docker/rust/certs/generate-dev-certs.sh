@@ -23,6 +23,13 @@
 #   ./generate-dev-certs.sh --clean [...]   # Remove existing certs first
 #   ./generate-dev-certs.sh --ids FILE      # Use another identity table
 #   ./generate-dev-certs.sh --loopback      # Also name localhost/127.0.0.1
+#   ./generate-dev-certs.sh --cca NF [...]  # Also issue NF-cca.crt and NF-cca.key
+#
+# --cca issues a second certificate for a row of the table, once for each --cca: it
+# belongs to the key with which the NF signs client credentials assertions (TS 33.501
+# §13.3.8; NEXTGCORE_SBI_CCA_CERT_FILE and NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE). It has
+# the NF's URI-ID and NFTypes, a P-256 key, the extended key usage id-kp-jwt and no other
+# (TS 33.310 Table 6.1.3c.3-2), and no DNS name or address, so it is not good for TLS.
 #
 # --loopback adds DNS:localhost and IP:127.0.0.1 to EVERY NF certificate, so
 # any NF's certificate then passes as the server for a peer addressed by
@@ -50,13 +57,15 @@ OUT_DIR="$SCRIPT_DIR"
 IDS_FILE="$SCRIPT_DIR/nf-identities.txt"
 CLEAN=0
 LOOPBACK=0
+CCA_LIST=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --clean) CLEAN=1; shift ;;
         --out)   OUT_DIR="${2:?--out needs a directory}"; shift 2 ;;
         --ids)   IDS_FILE="${2:?--ids needs a file}"; shift 2 ;;
         --loopback) LOOPBACK=1; shift ;;
-        -h|--help) sed -n '2,43p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        --cca)   CCA_LIST+=("${2:?--cca needs the name of an NF}"); shift 2 ;;
+        -h|--help) sed -n '2,51p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -85,6 +94,8 @@ COUNTRY="US"
 HOME_DOMAIN="${HOME_DOMAIN:-5gc.mnc070.mcc999.3gppnetwork.org}"
 # RFC 9310 id-pe-nftype
 NFTYPES_OID="1.3.6.1.5.5.7.1.34"
+# RFC 9509 id-kp-jwt
+JWT_OID="1.3.6.1.5.5.7.3.37"
 # ---------------------------------------------------------------------------
 
 # The identity table, one entry per index: NF_LIST[i] is the cert name,
@@ -132,6 +143,11 @@ while read -r name type id ips rest; do
     NF_LIST+=("$name")
 done < "$IDS_FILE"
 [[ ${#NF_LIST[@]} -gt 0 ]] || { echo "no NF in $IDS_FILE" >&2; exit 1; }
+# ${a[@]+...}: an empty array is unset for bash 3.2.
+for NF in ${CCA_LIST[@]+"${CCA_LIST[@]}"}; do
+    nf_lookup "$NF" || { echo "--cca $NF: no such row in $IDS_FILE" >&2; exit 1; }
+    ! nf_lookup "${NF}-cca" || { echo "--cca $NF: ${NF}-cca is a row of its own" >&2; exit 1; }
+done
 
 if [[ "$CLEAN" == 1 ]]; then
     echo "Removing existing certificates..."
@@ -275,10 +291,60 @@ EXTEOF
     echo "   ${NF}.crt (urn:uuid:${NF_ID}, NFTypes ${NF_TYPE})"
 }
 
+# Whether <nf>-cca.crt was issued by the current CA for the entry of <nf>.
+cca_cert_is_current() {
+    local C="$1-cca" text der_hex
+    [[ -f "${C}.crt" && -f "${C}.key" ]] || return 1
+    openssl verify -CAfile ca.crt "${C}.crt" >/dev/null 2>&1 || return 1
+    text="$(openssl x509 -in "${C}.crt" -noout -text 2>/dev/null)" || return 1
+    nf_lookup "$1"
+    [[ "$(grep -A1 "Subject Alternative Name" <<<"$text" | tail -1 | sed 's/^ *//')" \
+        == "URI:urn:uuid:${NF_ID}" ]] || return 1
+    der_hex="$(openssl x509 -in "${C}.crt" -outform DER | od -An -v -tx1 | tr -d ' \n')"
+    # The extended key usage with id-kp-jwt alone, by its DER: OpenSSL versions name it
+    # differently.
+    [[ "$der_hex" == *"0603551d25040c300a06082b06010505070325"* ]] || return 1
+    [[ "$der_hex" == *"$(nf_types_der_hex "${NF_TYPE}")"* ]] || return 1
+}
+
+generate_cca_cert() {
+    local C="$1-cca"
+    if cca_cert_is_current "$1"; then
+        echo "   ${C}.crt already current (skipping)"
+        return
+    fi
+    nf_lookup "$1"
+    cat > "${C}.ext" <<EXTEOF
+[v3_cca]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = ${JWT_OID}
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+subjectAltName = URI:urn:uuid:${NF_ID}
+${NFTYPES_OID} = ASN1:SEQUENCE:nf_types
+[nf_types]
+nfType.1 = IA5STRING:${NF_TYPE}
+EXTEOF
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+        -pkeyopt ec_param_enc:named_curve -out "${C}.key" 2>/dev/null
+    openssl req -new -key "${C}.key" -out "${C}.csr" \
+        -subj "/C=${COUNTRY}/O=${HOME_DOMAIN}"
+    openssl x509 -req -days ${DAYS} -sha256 -in "${C}.csr" \
+        -CA ca.crt -CAkey ca.key -CAcreateserial \
+        -out "${C}.crt" -extfile "${C}.ext" -extensions v3_cca 2>/dev/null
+    rm -f "${C}.csr" "${C}.ext"
+    cca_cert_is_current "$1" || { echo "${C}.crt was issued without its identity" >&2; exit 1; }
+    echo "   ${C}.crt (urn:uuid:${NF_ID}, NFTypes ${NF_TYPE}, for signing assertions)"
+}
+
 echo ""
 echo "==> Generating per-NF certificates"
 for NF in "${NF_LIST[@]}"; do
     generate_nf_cert "${NF}"
+done
+for NF in ${CCA_LIST[@]+"${CCA_LIST[@]}"}; do
+    generate_cca_cert "${NF}"
 done
 
 rm -f ca.srl

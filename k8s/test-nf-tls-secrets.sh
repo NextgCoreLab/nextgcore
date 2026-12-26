@@ -10,6 +10,7 @@
 #      2c. a Secret holding a key beyond ca.crt, <row>.crt and <row>.key is
 #          not kept: extra.txt, and a dot-named one (a Secret key may start
 #          with a dot; `ls` without -A would not list it)
+#      2d. nf-tls-<row>-cca is issued when a manifest mounts it, and only then
 #   3. a rejected request (an unknown row) writes nothing
 #   4. a failure on the Nth write of a re-issue leaves the version in use
 #      untouched; the next run issues a complete new version, never the partial one
@@ -154,6 +155,29 @@ PY
   reset_writes
   ok "a Secret with a key ${extra} beyond ca.crt, <row>.crt and <row>.key is not kept (${V2C} issued)"
 done
+
+# 2d. a manifest that mounts <row>-cca gets that one more Secret (#2931), on a copy
+cp -R "${FAKE_STORE}" "${T}/store.cca"
+! compgen -G "${FAKE_STORE}/*-cca-*" >/dev/null || fail "2d: a certificate for assertions that nothing mounts"
+manifest "${T}/cca.yaml" smf-cca
+V2D="$(FAKE_STORE="${T}/store.cca" run "${T}/base.yaml" "${T}/cca.yaml" | tail -1)"
+[[ "${V2D}" =~ ^[0-9a-f]{16}$ && "${V2D}" != "${V1}" ]] || fail "2d: no new version: ${V2D}"
+[[ "$(compgen -G "${T}/store.cca/*-cca-*")" == "${T}/store.cca/nf-tls-smf-cca-${V2D}" ]] || fail "2d: not one -cca Secret"
+python3 - "${T}/store.cca/nf-tls-smf-cca-${V2D}" "${T}/cca.crt" <<'PY' || fail "2d: the Secret's files"
+import base64, json, sys
+data = json.load(open(sys.argv[1]))['data']
+assert sorted(data) == ['ca.crt', 'smf-cca.crt', 'smf-cca.key'], sorted(data)
+open(sys.argv[2], 'wb').write(base64.b64decode(data['smf-cca.crt']))
+PY
+smf_id="$(awk '$1 == "smf" { print $3 }' "${HERE}/../docker/rust/certs/nf-identities.txt")"
+openssl x509 -in "${T}/cca.crt" -noout -text | grep -q "URI:urn:uuid:${smf_id}\$" || fail "2d: not the ID of smf"
+! grep -q "PRIVATE KEY" "${T}/err" || fail "2d: a key in the output"
+FAKE_STORE="${T}/store.cca" "${SUT}" --stamp "${V2D}" "${T}/cca.yaml" | grep -q "secretName: nf-tls-smf-cca-${V2D}" \
+  || fail "2d: --stamp"
+reset_writes
+[[ "$(FAKE_STORE="${T}/store.cca" run "${T}/base.yaml" "${T}/cca.yaml" | tail -1)" == "${V2D}" && "$(writes)" == 0 ]] \
+  || fail "2d: a re-run issued again"
+ok "a mounted nf-tls-smf-cca is issued with the ID of smf and kept; without the mount there is none"
 
 # 3. rejected
 manifest "${T}/bogus.yaml" no-such-row

@@ -1,0 +1,237 @@
+# What each NF gets to send its requests through the SCP and to have it find the producer:
+# the address of the SCP, the setting for delegated discovery, and the key and certificate
+# for its client credentials assertions, which the NRF needs for the access token that the
+# SCP requests for the NF (TS 33.501 §13.4.1.3). Secret nf-tls-<nf>-cca is made at the
+# deployment by k8s/nf-tls-secrets.sh because it is mounted here.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amf
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: amf
+          env:
+            - name: NEXTGCORE_SBI_SCP
+              value: http://scp.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_SBI_SCP_DISCOVERY
+              value: scp
+            - name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE
+              value: /etc/nextgcore/cca/amf-cca.key
+            - name: NEXTGCORE_SBI_CCA_CERT_FILE
+              value: /etc/nextgcore/cca/amf-cca.crt
+          volumeMounts:
+            - name: cca
+              mountPath: /etc/nextgcore/cca
+              readOnly: true
+      volumes:
+        - name: cca
+          secret:
+            secretName: nf-tls-amf-cca
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ausf
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: ausf
+          env:
+            - name: NEXTGCORE_SBI_SCP
+              value: http://scp.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_SBI_SCP_DISCOVERY
+              value: scp
+            - name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE
+              value: /etc/nextgcore/cca/ausf-cca.key
+            - name: NEXTGCORE_SBI_CCA_CERT_FILE
+              value: /etc/nextgcore/cca/ausf-cca.crt
+          volumeMounts:
+            - name: cca
+              mountPath: /etc/nextgcore/cca
+              readOnly: true
+      volumes:
+        - name: cca
+          secret:
+            secretName: nf-tls-ausf-cca
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bsf
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: bsf
+          env:
+            - name: NEXTGCORE_SBI_SCP
+              value: http://scp.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_SBI_SCP_DISCOVERY
+              value: scp
+            - name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE
+              value: /etc/nextgcore/cca/bsf-cca.key
+            - name: NEXTGCORE_SBI_CCA_CERT_FILE
+              value: /etc/nextgcore/cca/bsf-cca.crt
+          volumeMounts:
+            - name: cca
+              mountPath: /etc/nextgcore/cca
+              readOnly: true
+      volumes:
+        - name: cca
+          secret:
+            secretName: nf-tls-bsf-cca
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nssf
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: nssf
+          env:
+            - name: NEXTGCORE_SBI_SCP
+              value: http://scp.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_SBI_SCP_DISCOVERY
+              value: scp
+            - name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE
+              value: /etc/nextgcore/cca/nssf-cca.key
+            - name: NEXTGCORE_SBI_CCA_CERT_FILE
+              value: /etc/nextgcore/cca/nssf-cca.crt
+          volumeMounts:
+            - name: cca
+              mountPath: /etc/nextgcore/cca
+              readOnly: true
+      volumes:
+        - name: cca
+          secret:
+            secretName: nf-tls-nssf-cca
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pcf
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: pcf
+          env:
+            - name: NEXTGCORE_SBI_SCP
+              value: http://scp.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_SBI_SCP_DISCOVERY
+              value: scp
+            - name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE
+              value: /etc/nextgcore/cca/pcf-cca.key
+            - name: NEXTGCORE_SBI_CCA_CERT_FILE
+              value: /etc/nextgcore/cca/pcf-cca.crt
+          volumeMounts:
+            - name: cca
+              mountPath: /etc/nextgcore/cca
+              readOnly: true
+      volumes:
+        - name: cca
+          secret:
+            secretName: nf-tls-pcf-cca
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: smf
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: smf
+          env:
+            - name: NEXTGCORE_SBI_SCP
+              value: http://scp.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_SBI_SCP_DISCOVERY
+              value: scp
+            - name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE
+              value: /etc/nextgcore/cca/smf-cca.key
+            - name: NEXTGCORE_SBI_CCA_CERT_FILE
+              value: /etc/nextgcore/cca/smf-cca.crt
+          volumeMounts:
+            - name: cca
+              mountPath: /etc/nextgcore/cca
+              readOnly: true
+      volumes:
+        - name: cca
+          secret:
+            secretName: nf-tls-smf-cca
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: udm
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: udm
+          env:
+            - name: NEXTGCORE_SBI_SCP
+              value: http://scp.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_SBI_SCP_DISCOVERY
+              value: scp
+            - name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE
+              value: /etc/nextgcore/cca/udm-cca.key
+            - name: NEXTGCORE_SBI_CCA_CERT_FILE
+              value: /etc/nextgcore/cca/udm-cca.crt
+          volumeMounts:
+            - name: cca
+              mountPath: /etc/nextgcore/cca
+              readOnly: true
+      volumes:
+        - name: cca
+          secret:
+            secretName: nf-tls-udm-cca
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: udr
+  namespace: nextg-demo
+spec:
+  template:
+    spec:
+      containers:
+        - name: udr
+          env:
+            - name: NEXTGCORE_SBI_SCP
+              value: http://scp.nextg-system.svc.cluster.local:7777
+            - name: NEXTGCORE_SBI_SCP_DISCOVERY
+              value: scp
+            - name: NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE
+              value: /etc/nextgcore/cca/udr-cca.key
+            - name: NEXTGCORE_SBI_CCA_CERT_FILE
+              value: /etc/nextgcore/cca/udr-cca.crt
+          volumeMounts:
+            - name: cca
+              mountPath: /etc/nextgcore/cca
+              readOnly: true
+      volumes:
+        - name: cca
+          secret:
+            secretName: nf-tls-udr-cca
+            defaultMode: 0440

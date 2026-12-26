@@ -178,6 +178,9 @@ effect on the requests of the TSCTSF. For each request that the SCP finds the pr
   P-256 key in PEM that is not encrypted, or the 32 bytes of the key as hex. `NEXTGCORE_SBI_CCA_CERT_FILE` is
   the certificate for this key. It is not the one for TLS: its extended key usage is `id-kp-jwt` (RFC 9509).
   The NRF and the SCP check it with `cca_trust_anchors`.
+  `generate-dev-certs.sh --cca <nf>` makes a development key and certificate. On Kubernetes `k8s/nf-tls-secrets.sh`
+  does it for each Secret `nf-tls-<nf>-cca` that a manifest mounts; `deploy/eks/overlays/verify-scp-chain` is an
+  example of a whole core with this setting.
 - The SCP selects another producer when one cannot be reached, and sends less to an overloaded one. The NF
   does not try again. It tells an error of the SCP, such as "no producer", from an answer of the producer.
 

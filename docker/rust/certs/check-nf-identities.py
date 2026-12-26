@@ -140,6 +140,7 @@ HELM_CHART = os.path.join(REPO_DIR, HELM_DIR, 'nextgcore')
 HELM_RELEASE = 'ci'
 HELM_VERSION = '0123456789abcdef'
 UUID4 = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+CCA_DIR = '/etc/nextgcore/cca'
 K8S_SECRET = re.compile(r'^nf-tls-([a-z0-9-]+)$')
 K8S_URI = re.compile(r'(https?)://([^\s"\'/]*nrf[^\s"\'/]*)', re.I)
 # nextgsim#485: D446C's agent C (id, nf_instance_id) sends a token it made itself. It
@@ -616,6 +617,25 @@ def k8s_env(container):
             if 'value' in e}
 
 
+def check_cca(where, env, mounted, cca, fs_group):
+    """nf-tls-<nf>-cca, the key and certificate for client credentials assertions: beside
+    nf-tls-<nf> alone, in a directory of its own, and both named to the NF."""
+    errors = []
+    names = {'NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE': '.key', 'NEXTGCORE_SBI_CCA_CERT_FILE': '.crt'}
+    for (row, secret), m in cca:
+        w = '%s (nf-tls-%s)' % (where, row)
+        if [r + '-cca' for (r, _), _ in mounted] != [row]:
+            errors.append('%s: not beside its own certificate nf-tls-%s' % (w, row[:-4]))
+        if m.get('mountPath') != CCA_DIR or not m.get('readOnly'):
+            errors.append('%s is not mounted readOnly at %s' % (w, CCA_DIR))
+        if secret.get('defaultMode') != 0o440 or secret.get('items') or fs_group is None:
+            errors.append('%s: the key is not mode 0440 for the pod\'s fsGroup' % w)
+        for name, end in sorted(names.items()):
+            if env.get(name) != '%s/%s%s' % (CCA_DIR, row, end):
+                errors.append('%s: %s is %r' % (w, name, env.get(name)))
+    return errors
+
+
 def check_k8s(table, fname, docs):
     """Rule 6 for one rendered kustomization (a list of documents)."""
     errors = []
@@ -661,6 +681,11 @@ def check_k8s(table, fname, docs):
                                   'certificate, or nf-tls-ca to discover only)' % where)
                 continue
             env = k8s_env(c)
+            cca = [x for x in mounted if x[0][0].endswith('-cca')]
+            mounted = [x for x in mounted if x not in cca]
+            errors += check_cca(where, env, mounted, cca, fs_group)
+            if not mounted:
+                continue
             errors += check_peer_targets(where, table, text)
             ids = {u.lower() for t in k8s_texts(c, pod, configmaps)
                    for u in UUID.findall(without_peer_targets(without_no_identity_agent(t)))}
@@ -1431,6 +1456,25 @@ def self_test():
     for edit, needle in cases6:
         errs = broken6(edit)
         assert any(needle in e for e in errs), (needle, errs)
+    # #2931: the key for assertions, beside the NF's own certificate.
+    def with_cca(d):
+        spec = d[1]['spec']['template']['spec']
+        spec['volumes'].append(tls_vol('amf-cca', name='cca'))
+        spec['containers'][0]['volumeMounts'].append(
+            {'name': 'cca', 'mountPath': CCA_DIR, 'readOnly': True})
+        spec['containers'][0]['env'] += [
+            {'name': 'NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE', 'value': CCA_DIR + '/amf-cca.key'},
+            {'name': 'NEXTGCORE_SBI_CCA_CERT_FILE', 'value': CCA_DIR + '/amf-cca.crt'}]
+    assert broken6(with_cca) == [], broken6(with_cca)
+    for edit, needle in (
+            (lambda s: s['volumes'][-1]['secret'].update(secretName='nf-tls-nrf-cca'), 'not beside'),
+            (lambda s: s['volumes'][-1]['secret'].update(defaultMode=0o444), 'not mode 0440'),
+            (lambda s: s['containers'][0]['volumeMounts'][-1].update(readOnly=False), 'readOnly'),
+            (lambda s: s['containers'][0]['env'].pop(), 'NEXTGCORE_SBI_CCA_CERT_FILE')):
+        def both(d, edit=edit):
+            with_cca(d)
+            edit(d[1]['spec']['template']['spec'])
+        assert any(needle in e for e in broken6(both)), (needle, broken6(both))
     # nextgsim#580/#596, rule 6: the EAS sidecar's config names the EES as a peer
     # target (a row): exempt there; an unknown one, or the same ID elsewhere, not.
     t6p = dict(t6, **{'ees-standin': ('EES', '6b1d7e3c-0000-4000-8000-00000000471e')})
