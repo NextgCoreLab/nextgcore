@@ -21,6 +21,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nextgcore_sbi::types::{NfType, SbiServiceType};
+
 use crate::app::IntentYaml;
 use crate::context::{AnalyticsPolicyEngine, AnalyticsState, PolicyAdjustment};
 use crate::intent_policy::{
@@ -365,8 +367,9 @@ async fn run_intent_loop(settings: IntentSettings) {
 /// semantically wants, TS 23.288 §6.9), then fall back to the one analytic
 /// today's nwdafd actually serves (`NF_LOAD`) and derive the latency proxy.
 async fn observe_nwdaf(settings: &IntentSettings) -> Option<Observation> {
-    let ep = match crate::sbi_path::pcf_discover_endpoint("NWDAF", "nnwdaf-analyticsinfo").await {
-        Ok(Some(ep)) => ep,
+    let found = crate::sbi_path::pcf_producer(NfType::Nwdaf, SbiServiceType::NnwdafAnalyticsinfo);
+    let nwdaf = match found.await {
+        Ok(Some(nwdaf)) => nwdaf,
         Ok(None) => {
             log::debug!("intent-loop: no NWDAF discovered (no NRF configured or no instance)");
             return None;
@@ -376,7 +379,7 @@ async fn observe_nwdaf(settings: &IntentSettings) -> Option<Observation> {
             return None;
         }
     };
-    let client = crate::sbi_path::client_for(&ep, nextgcore_sbi::types::NfType::Nwdaf);
+    let client = crate::sbi_path::producer_client(&nwdaf, NfType::Nwdaf);
 
     match query_analytics(&client, "QOS_SUSTAINABILITY").await {
         Some((200, Some(body))) => {

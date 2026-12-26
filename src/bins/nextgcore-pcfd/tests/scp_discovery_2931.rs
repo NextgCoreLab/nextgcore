@@ -1,0 +1,266 @@
+//! #2931: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the UDR. The setting is read
+//! once in a process, so this is the only test here.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use nextgcore_pcfd::policy_data_sub::{audit, renew, subscribe_once, Attempt, Check};
+use nextgcore_pcfd::sbi_path::{
+    forget_udr, pcf_self_info_set, pcf_udr_am_policy_data, pcf_udr_change_ue_policy_set,
+    DocumentChange, PcfSelfInfo, UdrError,
+};
+use nextgcore_pcfd::udr_required;
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+use nextgcore_sbi::test_support::bound_listener;
+use nextgcore_sbi::types::NfType;
+
+const SUPI: &str = "imsi-001010000002931";
+const UDR: &str = "http://udr-a.invalid:81";
+const UDR_ID: &str = "29310000-0000-4000-8000-00000000000d";
+const SUBSCRIPTIONS: &str = "/nudr-dr/v2/policy-data/subs-to-notify";
+
+/// Requests to an SCP or an NRF, and its next answers. Without one left it is 500.
+#[derive(Clone, Default)]
+struct Peer {
+    got: Arc<Mutex<Vec<SbiRequest>>>,
+    answers: Arc<Mutex<Vec<SbiResponse>>>,
+}
+
+impl Peer {
+    async fn start(&self) -> (SbiServer, String) {
+        let (listener, addr) = bound_listener().into_parts();
+        let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        let peer = self.clone();
+        server
+            .start(move |request: SbiRequest| {
+                lock(&peer.got).push(request);
+                let mut answers = lock(&peer.answers);
+                let answer = match answers.is_empty() {
+                    true => SbiResponse::with_status(500),
+                    false => answers.remove(0),
+                };
+                async move { answer }
+            })
+            .await
+            .expect("start");
+        (server, format!("http://{addr}"))
+    }
+
+    fn answers<const N: usize>(&self, answers: [SbiResponse; N]) {
+        *lock(&self.answers) = answers.into();
+        lock(&self.got).clear();
+    }
+
+    /// The method, path and target of each request since the last [`Self::answers`]. One
+    /// without a target leaves the choice of the UDR to the SCP.
+    fn got(&self) -> Vec<(String, String, Option<String>)> {
+        let own_id = nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Pcf);
+        let got = lock(&self.got);
+        got.iter()
+            .map(|request| {
+                let header = |name: &str| request.http.get_header(name).map(String::as_str);
+                let discovery = |name: &str| header(&format!("3gpp-Sbi-Discovery-{name}"));
+                let target = header("3gpp-Sbi-Target-apiRoot");
+                let (nf_type, service, requester, id) = match target {
+                    None => (Some("UDR"), Some("nudr-dr"), Some("PCF"), Some(own_id)),
+                    Some(_) => (None, None, None, None),
+                };
+                assert_eq!(discovery("target-nf-type"), nf_type);
+                assert_eq!(discovery("service-names"), service);
+                assert_eq!(discovery("requester-nf-type"), requester);
+                assert_eq!(discovery("requester-nf-instance-id"), id);
+                let line = &request.header;
+                let target = target.map(str::to_string);
+                (line.method.clone(), line.uri.clone(), target)
+            })
+            .collect()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn from_udr(status: u16) -> SbiResponse {
+    SbiResponse::with_status(status)
+        .with_header("3gpp-Sbi-Target-apiRoot", UDR)
+        .with_header("3gpp-Sbi-Producer-Id", format!("nfinst={UDR_ID}"))
+}
+
+fn am_data() -> SbiResponse {
+    from_udr(200).with_body(r#"{"subscCats":["gold"]}"#, "application/json")
+}
+
+fn problem(status: u16, cause: &str) -> SbiResponse {
+    let problem = serde_json::json!({ "status": status, "cause": cause });
+    SbiResponse::with_status(status).with_body(problem.to_string(), "application/problem+json")
+}
+
+fn from_scp(status: u16, cause: &str) -> SbiResponse {
+    problem(status, cause).with_header("Server", "SCP-scp1.5gc.local")
+}
+
+fn no_udr() -> SbiResponse {
+    from_scp(400, "NF_DISCOVERY_FAILURE")
+}
+
+fn nrf_is_down() -> SbiResponse {
+    from_scp(504, "NRF_NOT_REACHABLE")
+}
+
+fn udr_is_down() -> SbiResponse {
+    from_scp(504, "TARGET_NF_NOT_REACHABLE")
+}
+
+fn profile(status: &str) -> SbiResponse {
+    SbiResponse::ok().with_body(
+        serde_json::json!({ "nfStatus": status }).to_string(),
+        "application/json",
+    )
+}
+
+fn sent(method: &str, path: &str, target: Option<&str>) -> (String, String, Option<String>) {
+    let target = target.map(str::to_string);
+    (method.to_string(), path.to_string(), target)
+}
+
+async fn policies_are_read_at_the_udr_that_the_scp_finds(scp: &Peer, nrf: &Peer) {
+    let am_path = format!("/nudr-dr/v2/policy-data/ues/{SUPI}/am-data");
+    let to_scp = sent("GET", &am_path, None);
+    let to_known = sent("GET", &am_path, Some(UDR));
+    let read = || pcf_udr_am_policy_data(SUPI);
+
+    // Nothing known of a UDR: the setting decides, unless the NRF says that there is none.
+    udr_required::set(true);
+    scp.answers([nrf_is_down()]);
+    assert!(matches!(read().await, Err(UdrError::Unknown(_))));
+    scp.answers([udr_is_down()]);
+    assert!(matches!(read().await, Err(UdrError::NoAnswer(_))));
+    udr_required::set(false);
+    scp.answers([nrf_is_down()]);
+    assert_eq!(read().await, Ok(None));
+    scp.answers([udr_is_down()]);
+    assert!(matches!(read().await, Err(UdrError::NoAnswer(_))));
+    udr_required::set(true);
+    scp.answers([no_udr(), nrf_is_down()]);
+    assert_eq!(read().await, Ok(None));
+    assert_eq!(read().await, Ok(None), "the NRF said that there is none");
+    assert_eq!(scp.got(), [to_scp.clone(), to_scp.clone()]);
+    forget_udr();
+
+    scp.answers([am_data(), from_udr(404), from_udr(500)]);
+    let gold = serde_json::json!({ "subscCats": ["gold"] });
+    assert_eq!(read().await, Ok(Some(gold.clone())));
+    assert_eq!(read().await, Ok(None), "nothing provisioned");
+    assert_eq!(read().await, Err(UdrError::Status(500)));
+    assert_eq!(scp.got(), [to_scp.clone(), to_scp.clone(), to_scp.clone()]);
+    assert!(lock(&nrf.got).is_empty(), "the PCF discovers no UDR");
+
+    // The UDR is known now. An NRF that is down says nothing about it.
+    scp.answers([nrf_is_down(), am_data()]);
+    assert_eq!(read().await, Ok(Some(gold)));
+    assert_eq!(scp.got(), [to_scp.clone(), to_known]);
+    assert!(lock(&nrf.got).is_empty());
+
+    // It is not listed any more: suspended is an outage, deregistered is none.
+    scp.answers([no_udr(), no_udr()]);
+    nrf.answers([profile("SUSPENDED"), problem(404, "RESOURCE_NOT_FOUND")]);
+    assert!(matches!(read().await, Err(UdrError::Unavailable(_))));
+    assert_eq!(read().await, Ok(None));
+    let asked: Vec<_> = lock(&nrf.got)
+        .iter()
+        .map(|r| r.header.uri.clone())
+        .collect();
+    let of_udr = format!("/nnrf-nfm/v1/nf-instances/{UDR_ID}");
+    assert_eq!(asked, [of_udr.clone(), of_udr]);
+    assert_eq!(scp.got(), [to_scp.clone(), to_scp]);
+
+    // A document is read and changed.
+    let ue_path = format!("/nudr-dr/v2/policy-data/ues/{SUPI}/ue-policy-set");
+    let put = |found: Option<&serde_json::Value>| {
+        assert!(found.is_none());
+        Some(DocumentChange::Put(serde_json::json!({ "upsis": [] })))
+    };
+    scp.answers([from_udr(404), from_udr(201)]);
+    assert_eq!(pcf_udr_change_ue_policy_set(SUPI, put).await, Ok(()));
+    let (get, put_to) = (sent("GET", &ue_path, None), sent("PUT", &ue_path, None));
+    assert_eq!(scp.got(), [get, put_to]);
+}
+
+async fn a_subscription_stays_at_its_udr(scp: &Peer, nrf: &Peer) {
+    nrf.answers([]);
+    scp.answers([no_udr()]);
+    let none = subscribe_once(&|| false).await;
+    assert!(matches!(none, Attempt::NotYet(_)), "{none:?}");
+
+    let path = format!("{SUBSCRIPTIONS}/7");
+    let created = || {
+        SbiResponse::with_status(201)
+            .with_header("Location", format!("{UDR}{path}"))
+            .with_body("{}", "application/json")
+    };
+    scp.answers([created(), from_udr(204), from_udr(200)]);
+    let subscription = match subscribe_once(&|| false).await {
+        Attempt::Subscribed(subscription) => subscription,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(renew(&subscription).await, Check::Held(None));
+    assert_eq!(audit(&subscription).await, Check::Held(None));
+    let at_udr = |method: &str| sent(method, &path, Some(UDR));
+    assert_eq!(
+        scp.got(),
+        [
+            sent("POST", SUBSCRIPTIONS, None),
+            at_udr("PUT"),
+            at_udr("GET")
+        ]
+    );
+
+    // The UDR is gone: another one has the subscription too, or a new one is needed.
+    scp.answers([udr_is_down(), from_udr(200), udr_is_down(), from_udr(404)]);
+    assert_eq!(audit(&subscription).await, Check::Held(None));
+    let lost = audit(&subscription).await;
+    assert!(matches!(lost, Check::Lost(_)), "{lost:?}");
+    let to_scp = sent("GET", &path, None);
+    assert_eq!(
+        scp.got(),
+        [at_udr("GET"), to_scp.clone(), at_udr("GET"), to_scp]
+    );
+
+    // No UDR at all is not one that lost the subscription.
+    scp.answers([udr_is_down(), no_udr()]);
+    let unknown = renew(&subscription).await;
+    assert!(matches!(unknown, Check::Unknown(_)), "{unknown:?}");
+    assert!(lock(&nrf.got).is_empty(), "the PCF discovers no UDR");
+}
+
+async fn the_scp_finds_the_udr() {
+    let (scp, nrf) = (Peer::default(), Peer::default());
+    let (_scp_server, scp_uri) = scp.start().await;
+    let (_nrf_server, nrf_uri) = nrf.start().await;
+    std::env::set_var("NEXTGCORE_SBI_PROFILE", "dev");
+    std::env::set_var("NEXTGCORE_SBI_SCP", scp_uri);
+    std::env::set_var("NEXTGCORE_SBI_SCP_DISCOVERY", "scp");
+    nextgcore_sbi::context::global_context()
+        .set_nrf_uri(nrf_uri)
+        .await;
+    let own_id = nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Pcf);
+    assert!(pcf_self_info_set(PcfSelfInfo {
+        sbi_addr: "192.0.2.13".to_string(),
+        sbi_port: 80,
+        fqdn: None,
+        nf_instance_id: own_id.to_string(),
+    }));
+
+    policies_are_read_at_the_udr_that_the_scp_finds(&scp, &nrf).await;
+    a_subscription_stays_at_its_udr(&scp, &nrf).await;
+}
+
+#[tokio::test]
+async fn the_scp_finds_the_udr_2931() {
+    let test = Box::pin(the_scp_finds_the_udr());
+    tokio::time::timeout(Duration::from_secs(60), test)
+        .await
+        .expect("no hang");
+}
