@@ -677,6 +677,16 @@ async fn complete_with_subscription(
     let supi = done.supi.clone();
     let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&ue.amf_ue.nr_tai.plmn_id);
 
+    // TS 23.501 §5.3.4.1.1. The update of a registered UE is asked about before its Accept
+    // ([`NgapServer::refuse_update_here`]). An initial registration ends the one the UE had
+    // (TS 24.501 §5.5.1.2.8 f)), so nothing is left of it when this one is refused.
+    let is_initial = ue.amf_ue.registration_type == gmm_build::registration_type::INITIAL;
+    if (is_initial || !ue.registered) && !ue.is_emergency() {
+        if let Some(cause) = area_restrictions::refusal(&ue.amf_ue, Some(&am_data.document)) {
+            return Err(cause);
+        }
+    }
+
     // 3) Npcf_AMPolicyControl_Create
     #[cfg(test)]
     crate::test_support::assert_pcf_env_lock_held();
