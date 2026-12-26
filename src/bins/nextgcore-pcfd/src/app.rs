@@ -3541,12 +3541,16 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
     let Some(supi) = policy_data.get("supi").and_then(|v| v.as_str()) else {
         return send_bad_request("supi is required", Some("MANDATORY_IE_MISSING"));
     };
-    let Some(pdu_session_id) = policy_data
-        .get("pduSessionId")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u8)
-    else {
+    let Some(pdu_session_id) = policy_data.get("pduSessionId") else {
         return send_bad_request("pduSessionId is required", Some("MANDATORY_IE_MISSING"));
+    };
+    // #2853: cut to 8 bits it would be another PDU session of the UE.
+    let pdu_session_id = pdu_session_id.as_u64().and_then(|v| u8::try_from(v).ok());
+    let Some(pdu_session_id) = pdu_session_id else {
+        return send_bad_request(
+            "pduSessionId is not an integer from 0 to 255",
+            Some("MANDATORY_IE_INCORRECT"),
+        );
     };
     let Some(dnn) = policy_data.get("dnn").and_then(|v| v.as_str()) else {
         return send_bad_request("dnn is required", Some("MANDATORY_IE_MISSING"));
@@ -3571,17 +3575,20 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
             s.get("sNssai")
         }
     });
-    let Some(sst) = slice_obj
-        .and_then(|s| s.get("sst"))
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u8)
-    else {
-        return send_bad_request("sliceInfo.sst is required", Some("MANDATORY_IE_MISSING"));
+    let slice_obj = slice_obj.filter(|s| s.get("sst").is_some());
+    // #2853: a value that is not one would be another slice.
+    let SNssai { sst, sd } = match parse_binding_snssai(slice_obj) {
+        Ok(Some(snssai)) => snssai,
+        Ok(None) => {
+            return send_bad_request("sliceInfo.sst is required", Some("MANDATORY_IE_MISSING"))
+        }
+        Err(()) => {
+            return send_bad_request(
+                "sliceInfo is not an Snssai: sst is 0 to 255, sd has 6 hexadecimal digits",
+                Some("MANDATORY_IE_INCORRECT"),
+            )
+        }
     };
-    let sd = slice_obj
-        .and_then(|s| s.get("sd"))
-        .and_then(|v| v.as_str())
-        .and_then(|s| u32::from_str_radix(s, 16).ok());
     let ipv4_address = policy_data
         .get("ipv4Address")
         .and_then(|v| v.as_str())
@@ -15514,6 +15521,136 @@ mod tests {
                 }],
             },
         );
+    }
+
+    /// #2851: a provisioned flow without a description is left out, with its rule if the rule has
+    /// no other flow. The session is created with the rest.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn a_provisioned_flow_without_description_is_left_out_2851() {
+        use nextgcore_dbi::mongodb::bson::{doc, Bson};
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let supi = "imsi-001010000002851";
+        let rule = |flows: Vec<Bson>| doc! { "qos": { "index": 9 }, "flow": flows };
+        let good = || {
+            Bson::from(doc! { "direction": 1, "description": "permit out ip from any to assigned" })
+        };
+        let rules = vec![
+            rule(vec![doc! { "direction": 1 }.into()]),
+            rule(vec![
+                good(),
+                doc! { "direction": 2, "description": 7 }.into(),
+            ]),
+            rule(vec![doc! { "direction": 2, "description": " " }.into()]),
+            rule(vec![good()]),
+        ];
+        nextgcore_dbi::test_store::provision_subscriber_document(
+            supi,
+            doc! {
+                "imsi": supi.trim_start_matches("imsi-"),
+                "slice": [{ "sst": 1, "session": [{ "name": "internet", "pcc_rule": rules }] }],
+            },
+        );
+        let create = make_request(
+            "POST",
+            "/npcf-smpolicycontrol/v1/sm-policies",
+            Some(full_create_body(supi, 5)),
+        );
+        let resp = pcf_sbi_request_handler(create).await;
+        assert_eq!(resp.status, 201);
+        let body = resp.http.content.expect("body");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let decided: std::collections::BTreeMap<_, _> = body["pccRules"]
+            .as_object()
+            .expect("rules")
+            .iter()
+            .map(|(id, rule)| {
+                (
+                    id.as_str(),
+                    rule["flowInfos"].as_array().map_or(0, Vec::len),
+                )
+            })
+            .collect();
+        let expected = [("internet-n2", 1), ("internet-n4", 1)];
+        assert_eq!(decided.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    /// #2853: a PDU session ID or an S-NSSAI that is out of range is refused, and not taken as
+    /// the one that its lowest bits give.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn an_sm_policy_create_with_values_out_of_range_is_refused_2853() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let supi = "imsi-001010000002853";
+        let create = |member: &str, value: Option<serde_json::Value>| {
+            let mut body = full_create_body(supi, 5);
+            match value {
+                Some(value) => body[member] = value,
+                None => drop(body.as_object_mut().unwrap().remove(member)),
+            }
+            let path = "/npcf-smpolicycontrol/v1/sm-policies";
+            pcf_sbi_request_handler(make_request("POST", path, Some(body)))
+        };
+        let first = create("suppFeat", Some("0".into())).await;
+        assert_eq!(first.status, 201);
+        let location = first
+            .http
+            .headers
+            .get("location")
+            .expect("Location")
+            .clone();
+
+        let json = |v: serde_json::Value| Some(v);
+        let (missing, incorrect) = ("MANDATORY_IE_MISSING", "MANDATORY_IE_INCORRECT");
+        let slice = |v: serde_json::Value| ("sliceInfo", json(v));
+        let of = serde_json::json!({ "sst": 257 });
+        for ((member, value), cause) in [
+            (("pduSessionId", json(256.into())), incorrect),
+            (("pduSessionId", json(261.into())), incorrect),
+            (("pduSessionId", json((-251).into())), incorrect),
+            (("pduSessionId", json("5".into())), incorrect),
+            (("pduSessionId", None), missing),
+            (slice(of.clone()), incorrect),
+            (slice(serde_json::json!({ "sNssai": of })), incorrect),
+            (
+                slice(serde_json::json!({ "sst": 1, "sd": "00001" })),
+                incorrect,
+            ),
+            (slice(serde_json::json!({ "sst": 1, "sd": 1 })), incorrect),
+            (slice(serde_json::json!({ "sd": "000001" })), missing),
+            (("sliceInfo", None), missing),
+        ] {
+            let resp = create(member, value.clone()).await;
+            let body = resp.http.content.unwrap_or_default();
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(resp.status, 400, "{member} {value:?}");
+            assert_eq!(body["cause"], cause, "{member} {value:?}");
+        }
+        let still = pcf_sbi_request_handler(make_request("GET", &location, None)).await;
+        assert_eq!(
+            still.status, 200,
+            "the association of session 5 is unchanged"
+        );
+
+        // The limits.
+        for (member, value) in [
+            ("pduSessionId", serde_json::json!(0)),
+            ("pduSessionId", serde_json::json!(255)),
+            (
+                "sliceInfo",
+                serde_json::json!({ "sst": 255, "sd": "00000A" }),
+            ),
+            ("sliceInfo", serde_json::json!({ "sNssai": { "sst": 0 } })),
+        ] {
+            let status = create(member, Some(value.clone())).await.status;
+            assert_eq!(status, 201, "{member} {value}");
+        }
     }
 
     /// #2723, TS 29.512 §4.2.4.5: a DEF_QOS_CH report is answered with the default QoS that

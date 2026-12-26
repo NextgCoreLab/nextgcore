@@ -59,11 +59,27 @@ pub enum ChargingMethod {
 }
 
 /// A PCC rule of the subscriber store, with the QoS of its own (#2850).
-fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> PccRule {
+///
+/// A flow without a description names no traffic and is left out (#2851). `None` when the rule
+/// has no other: without any flow it would not be the rule that was meant.
+fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> Option<PccRule> {
+    let id = r.id.clone()?;
+    let flows: Vec<FlowDescription> = r.flow.iter().filter_map(provisioned_flow).collect();
+    let left_out = r.flow.len() - flows.len();
+    if left_out > 0 {
+        let what = match flows.is_empty() {
+            true => "the rule is not used",
+            false => "the rule is used without them",
+        };
+        log::warn!("provisioned PCC rule {id}: {left_out} flow(s) have no description, {what}");
+        if flows.is_empty() {
+            return None;
+        }
+    }
     // Rates and priorities that are not provisioned are 0 in the store's model.
     let rate = |bps: u64| (bps > 0).then_some(bps);
-    PccRule {
-        id: r.id.clone().expect("value expected"),
+    Some(PccRule {
+        id,
         precedence: r.precedence as u32,
         monitoring_key: r.monitoring_key.clone(),
         qos_index: r.qos.index,
@@ -77,20 +93,21 @@ fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> PccRule {
         gbr_uplink: rate(r.qos.gbr.uplink),
         gbr_downlink: rate(r.qos.gbr.downlink),
         flow_status: crate::npcf_handler::FlowStatus::Enabled,
-        flows: r
-            .flow
-            .iter()
-            .map(|f| FlowDescription {
-                direction: match f.direction {
-                    1 => FlowDirection::Downlink,
-                    2 => FlowDirection::Uplink,
-                    3 => FlowDirection::Bidirectional,
-                    _ => FlowDirection::Bidirectional,
-                },
-                description: f.description.clone().expect("value expected"),
-            })
-            .collect(),
-    }
+        flows,
+    })
+}
+
+fn provisioned_flow(f: &nextgcore_dbi::NextgcoreFlow) -> Option<FlowDescription> {
+    let description = f.description.clone().filter(|d| !d.trim().is_empty())?;
+    let direction = match f.direction {
+        1 => FlowDirection::Downlink,
+        2 => FlowDirection::Uplink,
+        _ => FlowDirection::Bidirectional,
+    };
+    Some(FlowDescription {
+        direction,
+        description,
+    })
 }
 
 /// Read a subscriber's session data from the database via nextgcore-dbi, REPORTING
@@ -116,7 +133,11 @@ pub fn pcf_read_session_data(
             let qos = &sess_data.session.qos;
             let ambr = &sess_data.session.ambr;
 
-            let pcc_rules = sess_data.pcc_rule.iter().map(provisioned_rule).collect();
+            let pcc_rules = sess_data
+                .pcc_rule
+                .iter()
+                .filter_map(provisioned_rule)
+                .collect();
 
             log::debug!(
                 "[{}] Session data: 5QI={}, ARP={}, AMBR up={} down={}, {} PCC rules",
@@ -256,7 +277,7 @@ mod tests {
             let data = SessionData {
                 arp_priority_level: 8,
                 arp_preempt_vuln: true,
-                pcc_rules: vec![provisioned_rule(&stored)],
+                pcc_rules: provisioned_rule(&stored).into_iter().collect(),
                 ..Default::default()
             };
             let decision = crate::sm_policy_build::build_sm_policy_decision("p", &data);
