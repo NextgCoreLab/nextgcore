@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -77,6 +77,24 @@ struct Assoc {
     ppid: u32,
     /// `None`: without DTLS.
     dtls: Option<Shared>,
+    _place: Arc<Place>,
+}
+
+/// One accepted association, reported or not, in the number that [`Admission`] looks at. It
+/// counts for as long as somebody holds the association.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Assoc {
@@ -104,7 +122,9 @@ impl Wire for Assoc {
 #[derive(Clone)]
 pub struct ServerDtls {
     pub config: dtls::ServerConfig,
-    /// The handshakes that run at the same time.
+    /// How many peers may be on their way to an association at the same time. Each one that can
+    /// use DTLS counts from the start until its handshake has ended, or until its first message
+    /// shows that it does not use DTLS.
     pub limit: Arc<HandshakeLimit>,
     /// Whether every association has to use DTLS. If not, the peer chooses with its first
     /// message, and whoever is on the path can make it look like a peer without DTLS.
@@ -118,7 +138,7 @@ pub struct DtlsCounts {
     pub opened: u64,
     /// Associations without DTLS, where that is allowed.
     pub unprotected: u64,
-    /// Associations refused because too many handshakes were running.
+    /// Associations refused because of [`ServerDtls::limit`].
     pub refused: u64,
     /// Associations that ended before their handshake did.
     pub failed: u64,
@@ -198,7 +218,8 @@ pub enum Refusal {
 pub struct Admission {
     /// The remote addresses allowed; an IPv4-mapped IPv6 peer is its IPv4 address.
     pub allowed_peers: Vec<std::net::IpAddr>,
-    /// The most simultaneous associations.
+    /// The most simultaneous associations. Those in the handshake of DTLS or in their last
+    /// steps count too.
     pub max_associations: usize,
     /// Told of each refusal (counters, a rate-limited log).
     pub on_refused: Arc<dyn Fn(SocketAddr, Refusal) + Send + Sync>,
@@ -303,7 +324,7 @@ impl KernelSctpServer {
         self.local_addr
     }
 
-    /// Number of live associations.
+    /// Number of live associations that were reported.
     pub fn num_associations(&self) -> usize {
         self.associations.lock().unwrap().len()
     }
@@ -359,6 +380,7 @@ impl KernelSctpServer {
             ppid: self.config.ppid,
             dtls: self.dtls.clone(),
             dtls_log: Arc::clone(&self.dtls_log),
+            live: Arc::default(),
         };
         let admission = self.admission.clone();
 
@@ -485,6 +507,8 @@ struct Serving {
     ppid: u32,
     dtls: Option<ServerDtls>,
     dtls_log: Arc<Mutex<DtlsLog>>,
+    /// See [`Place`].
+    live: Arc<AtomicUsize>,
 }
 
 impl Serving {
@@ -569,7 +593,7 @@ async fn accept_loop(
         match accepted {
             Ok(Ok((sock, remote))) => {
                 if let Some(adm) = admission.as_deref() {
-                    let live = serving.associations.lock().unwrap().len();
+                    let live = serving.live.load(Ordering::Relaxed);
                     if let Some(refusal) = adm.check(remote.ip(), live) {
                         // Closed with SO_LINGER 0 right here: an SCTP ABORT, and the
                         // association never reaches the application.
@@ -593,22 +617,19 @@ async fn accept_loop(
 fn start(next_id: &AtomicU64, sock: KernelSctpSocket, remote: SocketAddr, serving: &Serving) {
     // What DTLS needs is known before the task: a flood is to cost little.
     let mut permit = None;
-    let mut may_use_dtls = false;
     if let Some(dtls) = &serving.dtls {
-        may_use_dtls = sock.peer_wants_data_authenticated().unwrap_or_else(|e| {
+        let may_use_dtls = sock.peer_wants_data_authenticated().unwrap_or_else(|e| {
             log::debug!("Kernel-SCTP: {remote}: SCTP_PEER_AUTH_CHUNKS: {e}");
             false
         });
-        if dtls.required {
-            if may_use_dtls {
-                permit = serving.permit(dtls, remote);
-            } else {
-                serving.dtls_failed(remote, "the peer has no SCTP-AUTH for DATA chunks");
-            }
-            if permit.is_none() {
-                abort_on_close(&sock);
-                return;
-            }
+        if may_use_dtls {
+            permit = serving.permit(dtls, remote);
+        } else if dtls.required {
+            serving.dtls_failed(remote, "the peer has no SCTP-AUTH for DATA chunks");
+        }
+        if permit.is_none() && (may_use_dtls || dtls.required) {
+            abort_on_close(&sock);
+            return;
         }
     }
     let socket = match Socket::new(sock) {
@@ -623,14 +644,15 @@ fn start(next_id: &AtomicU64, sock: KernelSctpSocket, remote: SocketAddr, servin
         outbound: Arc::default(),
         ppid: serving.ppid,
         dtls: None,
+        _place: Arc::new(Place::take(&serving.live)),
     };
     let id = next_id.fetch_add(1, Ordering::Relaxed);
     let serving = serving.clone();
-    match serving.dtls.clone() {
-        Some(dtls) if may_use_dtls => {
+    match (serving.dtls.clone(), permit) {
+        (Some(dtls), Some(permit)) => {
             tokio::spawn(serve_maybe_dtls(id, assoc, remote, dtls, permit, serving));
         }
-        dtls => {
+        (dtls, _) => {
             if dtls.is_some() {
                 serving.dtls_log.lock().unwrap().counts.unprotected += 1;
             }
@@ -641,19 +663,21 @@ fn start(next_id: &AtomicU64, sock: KernelSctpSocket, remote: SocketAddr, servin
     }
 }
 
-/// Serve an association whose peer can use DTLS. Without a `permit` its first message shows
-/// whether it does (PPID 66).
+/// Serve an association whose peer can use DTLS. Where that is not required, its first message
+/// shows whether it does (PPID 66).
 async fn serve_maybe_dtls(
     id: u64,
     assoc: Assoc,
     remote: SocketAddr,
     dtls: ServerDtls,
-    mut permit: Option<HandshakePermit>,
+    permit: HandshakePermit,
     serving: Serving,
 ) {
+    // The first message and the handshake have the time of one handshake together.
+    let accepted = Instant::now();
     let mut reader = serving.reader();
     let mut first = None;
-    if permit.is_none() {
+    if !dtls.required {
         let message = async {
             loop {
                 let read = reader.next(&assoc.socket).await?;
@@ -670,16 +694,12 @@ async fn serve_maybe_dtls(
         };
         if !matches!(first, Some(Read::Message { ppid, .. }) if ppid == NGAP_DTLS_PPID) {
             serving.dtls_log.lock().unwrap().counts.unprotected += 1;
+            drop(permit);
             serving.announce(id, assoc.clone(), remote);
             return serve(id, assoc, reader, first, serving).await;
         }
-        permit = serving.permit(&dtls, remote);
     }
-    let Some(permit) = permit else {
-        abort_on_close(&assoc.socket.sock);
-        return;
-    };
-    let session = Session::server(&dtls.config, permit, Instant::now());
+    let session = Session::server(&dtls.config, permit, accepted);
     let socket = Arc::clone(&assoc.socket);
     let outbound = Arc::clone(&assoc.outbound);
     let link = Link::new(socket, Some(outbound), session, reader, first);

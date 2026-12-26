@@ -99,6 +99,8 @@ pub(crate) struct Link {
     /// The empty key is deleted, and what SCTP has queued is not all read.
     is_draining: bool,
     is_open: bool,
+    /// [`Self::finish`] is done.
+    is_finished: bool,
 }
 
 impl Link {
@@ -123,6 +125,7 @@ impl Link {
             is_drying: false,
             is_draining: false,
             is_open: false,
+            is_finished: false,
         }
     }
 
@@ -253,27 +256,34 @@ impl Link {
     /// Ends the association after `why`: with the steps that are left (an alert) and a SHUTDOWN,
     /// or with an ABORT when that takes longer than [`LAST_STEPS_TIME`].
     pub(crate) async fn finish(&mut self, why: &Over) {
-        if matches!(why, Over::Sctp(_)) {
+        if self.is_finished {
             return;
         }
-        let in_order = *why != Over::Restarted
-            && tokio::time::timeout(LAST_STEPS_TIME, self.last_steps())
-                .await
-                .is_ok();
-        if !in_order {
-            if let Err(e) = self.socket.sock.set_abort_on_close() {
-                log::warn!("Kernel-SCTP: SO_LINGER: {e}");
-            }
-        }
-    }
-
-    async fn last_steps(&mut self) {
+        // Whoever sends learns it, whatever the reason is.
         {
             let mut session = self.shared.lock();
             if !session.is_over() {
                 session.close(Instant::now());
             }
         }
+        let in_order = match why {
+            // Nothing more can be sent.
+            Over::Sctp(_) => true,
+            // The peer has no key for a close_notify.
+            Over::Restarted => false,
+            _ => tokio::time::timeout(LAST_STEPS_TIME, self.last_steps())
+                .await
+                .is_ok(),
+        };
+        if !in_order {
+            if let Err(e) = self.socket.sock.set_abort_on_close() {
+                log::warn!("Kernel-SCTP: SO_LINGER: {e}");
+            }
+        }
+        self.is_finished = true;
+    }
+
+    async fn last_steps(&mut self) {
         self.step = None;
         self.is_drying = false;
         self.is_draining = false;
@@ -333,7 +343,8 @@ impl DtlsAssociation {
         }
     }
 
-    /// The next message. After an error the association is over. Nothing is lost when the future
+    /// The next message. After an error the association is over, and nothing can be sent or
+    /// received any more. Dropping it closes the socket. Nothing is lost when the future
     /// is dropped.
     pub async fn recv(&self) -> Result<ReceivedMessage, Over> {
         let mut link = self.link.lock().await;
@@ -481,6 +492,51 @@ mod tests {
         let end = link.next().await.unwrap_err();
         assert!(matches!(end, Over::Dtls(_)), "{end:?}");
         assert!(!link.is_open);
+    }
+
+    /// After a restart by the peer both directions fail at once, and it gets no close_notify.
+    #[cfg(feature = "sctp-proto")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_goes_on_after_a_restart() {
+        use crate::ServerEvent;
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let dtls = crate::ServerDtls {
+            config: credentials!("amf").server().unwrap(),
+            limit: HandshakeLimit::new(1, 1),
+            required: true,
+        };
+        let config = crate::SctpServerConfig::default();
+        let mut amf = crate::KernelSctpServer::bind_with_dtls(bind, config, Some(dtls))
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        amf.set_event_sender(tx);
+        let sock = KernelSctpSocket::client_with_auth(amf.local_addr(), None).unwrap();
+        let config = credentials!("gnb").client("amf.example").unwrap();
+        let gnb = DtlsAssociation::connect(sock, &config, 60).await.unwrap();
+        let reported = rx.recv().await;
+        assert!(matches!(reported, Some(ServerEvent::NewAssociation { .. })));
+
+        gnb.link.lock().await.first = Some(Read::Restarted);
+        assert_eq!(gnb.recv().await.unwrap_err(), Over::Restarted);
+        let start = Instant::now();
+        let sent = gnb.send(0, b"lost").await.unwrap_err();
+        assert_eq!(sent.kind(), io::ErrorKind::NotConnected);
+        assert_eq!(gnb.recv().await.unwrap_err(), Over::ClosedHere);
+        gnb.close().await;
+        assert!(
+            start.elapsed() < LAST_STEPS_TIME / 4,
+            "{:?}",
+            start.elapsed()
+        );
+
+        drop(gnb);
+        match rx.recv().await {
+            Some(ServerEvent::AssociationClosed { reason, .. }) => {
+                assert_eq!(reason, "SCTP association down");
+            }
+            other => panic!("expected AssociationClosed, got {other:?}"),
+        }
     }
 
     /// The wait before the close_notify includes the messages that SCTP does not have yet.

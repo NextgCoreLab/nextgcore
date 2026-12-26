@@ -2,6 +2,7 @@
 //! that carries out its steps by hand to do them wrong.
 #![cfg(all(feature = "kernel", feature = "sctp-proto", target_os = "linux"))]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,8 +12,8 @@ use nextgcore_sctp::dtls::{
 };
 use nextgcore_sctp::kernel_dtls::{DtlsAssociation, Over, LAST_STEPS_TIME};
 use nextgcore_sctp::{
-    DtlsCounts, KernelSctpServer, KernelSctpSocket, SctpServerConfig, ServerDtls, ServerEvent,
-    MSG_NOTIFICATION, NGAP_PPID,
+    Admission, DtlsCounts, KernelSctpServer, KernelSctpSocket, SctpServerConfig, ServerDtls,
+    ServerEvent, MSG_NOTIFICATION, NGAP_PPID,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::time::timeout;
@@ -58,6 +59,14 @@ fn stranger() -> ClientConfig {
 type Events = UnboundedReceiver<ServerEvent>;
 
 async fn listen(required: bool, handshakes: usize) -> (KernelSctpServer, Events) {
+    listen_for(required, handshakes, None).await
+}
+
+async fn listen_for(
+    required: bool,
+    handshakes: usize,
+    admission: Option<Admission>,
+) -> (KernelSctpServer, Events) {
     let dtls = ServerDtls {
         config: amf(),
         limit: HandshakeLimit::new(handshakes, handshakes),
@@ -68,6 +77,9 @@ async fn listen(required: bool, handshakes: usize) -> (KernelSctpServer, Events)
     let mut server = KernelSctpServer::bind_with_dtls(bind, config, Some(dtls))
         .await
         .expect("the kernel has SCTP-AUTH");
+    if let Some(admission) = admission {
+        server.set_admission(admission);
+    }
     let (tx, rx) = unbounded_channel();
     server.set_event_sender(tx);
     (server, rx)
@@ -447,6 +459,143 @@ async fn a_silent_peer_gives_its_permit_back() {
     new_association(&mut rx).await;
 }
 
+/// An association as soon as there is a place for it. A place is free a moment after its end.
+async fn associate_soon(server: &KernelSctpServer) -> DtlsAssociation {
+    let end = Instant::now() + SOON;
+    loop {
+        if let Ok(sock) = try_socket(server, true).await {
+            if let Ok(gnb) = DtlsAssociation::connect(sock, &gnb(AMF), NGAP_PPID).await {
+                return gnb;
+            }
+        }
+        assert!(Instant::now() < end, "no place becomes free");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Without `required`, a peer that can use DTLS and is silent has a limit too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_peers_are_limited_where_dtls_is_allowed_only() {
+    let (server, mut rx) = listen(false, 2).await;
+    let start = Instant::now();
+    let silent = socket(&server, true).await;
+    let leaves = socket(&server, true).await;
+    for refused in 1..=3 {
+        drop(try_socket(&server, true).await);
+        let expected = DtlsCounts {
+            refused,
+            ..DtlsCounts::default()
+        };
+        wait_for_counts(&server, expected).await;
+    }
+    // A peer that cannot use DTLS waits for nothing.
+    let _plain = socket(&server, false).await;
+    new_association(&mut rx).await;
+
+    drop(leaves);
+    let _gnb = associate_soon(&server).await;
+    new_association(&mut rx).await;
+    assert_eq!(
+        server.num_associations(),
+        2,
+        "the silent one is not reported"
+    );
+
+    // After the time of a handshake it is one without DTLS, and its permit is back.
+    let reported = timeout(HANDSHAKE_TIME + Duration::from_secs(1), rx.recv()).await;
+    assert!(matches!(
+        reported.expect("in time"),
+        Some(ServerEvent::NewAssociation { .. })
+    ));
+    assert!(start.elapsed() >= HANDSHAKE_TIME, "{:?}", start.elapsed());
+    let _two = [socket(&server, true).await, socket(&server, true).await];
+    drop(silent);
+    closed(&mut rx).await;
+}
+
+/// The first message does not start the time again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_first_message_gets_no_more_time() {
+    let (server, mut rx) = listen(false, 1).await;
+    let start = Instant::now();
+    let late = socket(&server, true).await;
+    tokio::time::sleep(HANDSHAKE_TIME / 2).await;
+    let mut session = Session::client(&gnb(AMF), Instant::now()).unwrap();
+    let Some(Step::Send(hello)) = session.next_step() else {
+        panic!("a ClientHello")
+    };
+    late.send(&hello, NGAP_DTLS_PPID, 0).unwrap();
+    let expected = DtlsCounts {
+        failed: 1,
+        ..DtlsCounts::default()
+    };
+    wait_for_counts(&server, expected).await;
+    let took = start.elapsed();
+    let most = HANDSHAKE_TIME + Duration::from_secs(1);
+    assert!(took >= HANDSHAKE_TIME && took < most, "{took:?}");
+    assert!(rx.try_recv().is_err(), "nothing was reported");
+}
+
+/// `max_associations` counts from accept to the end, also what was never reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn associations_in_the_handshake_count_for_the_admission() {
+    let turned_away = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&turned_away);
+    let admission = Admission {
+        allowed_peers: vec!["127.0.0.1".parse().unwrap()],
+        max_associations: 3,
+        on_refused: Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+        }),
+    };
+    let (server, mut rx) = listen_for(true, 2, Some(admission)).await;
+    let open = associate(&server).await.unwrap();
+    new_association(&mut rx).await;
+    let silent = [socket(&server, true).await, socket(&server, true).await];
+
+    // Full, with one association reported. The limit of the handshakes is not asked.
+    let is_turned_away = |times: usize| {
+        let (server, turned_away) = (&server, &turned_away);
+        async move {
+            drop(try_socket(server, true).await);
+            let end = Instant::now() + SOON;
+            while turned_away.load(Ordering::Relaxed) < times && Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(turned_away.load(Ordering::Relaxed), times);
+        }
+    };
+    is_turned_away(1).await;
+    assert_eq!(server.num_associations(), 1);
+    assert_eq!(server.dtls_counts().refused, 0);
+
+    // A normal end gives the place back before it is reported. Now two silent ones hold both
+    // permits, and refusals for that keep no place.
+    open.close().await;
+    closed(&mut rx).await;
+    for refused in 1..=4 {
+        drop(try_socket(&server, true).await);
+        let expected = DtlsCounts {
+            opened: 1,
+            refused,
+            ..DtlsCounts::default()
+        };
+        wait_for_counts(&server, expected).await;
+    }
+    assert_eq!(turned_away.load(Ordering::Relaxed), 1);
+
+    // Handshakes that failed give theirs back.
+    drop(silent);
+    let mut all = vec![];
+    for _ in 0..3 {
+        all.push(associate_soon(&server).await);
+        new_association(&mut rx).await;
+    }
+    let before = turned_away.load(Ordering::Relaxed);
+    is_turned_away(before + 1).await;
+    assert_eq!(server.num_associations(), 3);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_without_sctp_auth() {
     let (server, mut rx) = listen(true, 1).await;
@@ -688,6 +837,24 @@ async fn packets_of_somebody_on_the_path() {
     client.send(b"second");
     assert_eq!(data(&mut rx).await.2, b"second");
 
+    restart(&wire, from, to);
+    assert_eq!(closed(&mut rx).await, Over::Restarted.to_string());
+    assert_eq!(server.num_associations(), 0);
+
+    // The same in the name of the AMF.
+    let sock = socket(&server, true).await;
+    let port = sock.local_addr().port();
+    let gnb = DtlsAssociation::connect(sock, &gnb(AMF), NGAP_PPID)
+        .await
+        .unwrap();
+    restart(&wire, to, port);
+    let end = timeout(SOON, gnb.recv()).await.unwrap();
+    assert_eq!(end.unwrap_err(), Over::Restarted);
+    assert!(gnb.send(0, b"lost").await.is_err());
+}
+
+/// A handshake of SCTP with port `to` in the name of port `from`, which has an association.
+fn restart(wire: &raw::Wire, from: u16, to: u16) {
     let mut init = vec![raw::INIT, 0, 0, 20];
     init.extend([9; 4]);
     init.extend(100_000u32.to_be_bytes());
@@ -708,6 +875,4 @@ async fn packets_of_somebody_on_the_path() {
     echo.extend((cookie.len() as u16 + 4).to_be_bytes());
     echo.extend(cookie);
     wire.send(from, to, &answer[4..8], &[&echo]);
-    assert_eq!(closed(&mut rx).await, Over::Restarted.to_string());
-    assert_eq!(server.num_associations(), 0);
 }
