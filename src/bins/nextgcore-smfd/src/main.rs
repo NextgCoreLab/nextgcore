@@ -24047,13 +24047,19 @@ mod tests {
         let _seeded = crate::context::SeededState::track();
         smf_context_init(64, 256, 512);
         let running = || RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
-        let spawners: [fn(); 3] = [
+        seed_binding("cut-off-udm", 5);
+        let spawners: [fn(); 4] = [
             || {
                 let binding = context::PolicyBinding::snapshot_default();
                 spawn_release_side_effects("cut-off", binding)
             },
             || spawn_create_udm_rollback("imsi-001010000009122", 5, None),
             || spawn_abandoned_create_release("cut-off".into()),
+            || {
+                let reason = r#"{"deregReason":"SMF_CONTEXT_TRANSFERRED"}"#;
+                let told = SbiRequest::post("/x").with_body(reason, "application/json");
+                crate::serving_smf_change::handle_dereg_notification("cut-off-udm", &told);
+            },
         ];
         for spawn in spawners {
             let runtime = tokio::runtime::Builder::new_current_thread()
