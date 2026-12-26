@@ -152,6 +152,7 @@ here checks the setting and still discovers all its producers itself; the NFs fo
 | NF | The SCP finds | The NF finds, and names to the SCP |
 |---|---|---|
 | ausf | the UDM, for the authentication vector and the result | the UDM that stored a result, from its answer, to remove the result there. When it does not answer, the SCP finds another |
+| pcf | the UDR, for the policy data and the subscription to their changes, and the NWDAF | the UDR that has the subscription, from its answer, to renew, check and delete it there. When the SCP does not reach it, it finds another. The AMF that serves a UE. The BSF: a binding and the queries for it have to come to the same one |
 | udm | the UDR | the AMF that serves a UE, and the AUSF that has its KAUSF: no other instance has the context |
 
 For what the SCP finds, the address in the environment (`UDM_SBI_ADDR`, `UDR_SBI_ADDR`) is not used.

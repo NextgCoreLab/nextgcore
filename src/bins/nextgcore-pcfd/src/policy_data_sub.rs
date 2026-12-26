@@ -26,10 +26,17 @@
 //!   A failure to reach the NRF or the UDR leaves the subscription in place, because a
 //!   transient error is not evidence that it is gone.
 //!
+//! # When the SCP does the discovery (#2931)
+//!
+//! The SCP finds the UDR for the POST, and the answer names it: renewal, audit and DELETE
+//! go there. When the SCP does not reach it, the SCP finds another UDR for the same request.
+//! That one has the subscription too, or says with a 404 that a new one is needed, so the audit
+//! asks the NRF nothing. A UDR that got the request and gave no answer is not gone.
+//!
 //! # Off every request path
 //!
 //! The maintainer is its own task, spawned after the SBI server is listening. Each
-//! request is bounded at 3 s: the UDR ones by `client_for`, the NRF discovery by
+//! request is bounded at 3 s: the UDR ones by `udr_send`, the NRF discovery by
 //! [`DISCOVERY_TIMEOUT`]. Startup does not wait for it, it checks the shutdown flags
 //! at least every [`STOP_POLL`], and it starts no POST once shutdown is requested.
 //!
@@ -50,11 +57,14 @@ use std::time::Duration;
 
 use nextgcore_sbi::callback_auth::CallbackToken;
 use nextgcore_sbi::datetime::{now_epoch_secs, rfc3339_to_epoch};
-use nextgcore_sbi::types::NfType;
+use nextgcore_sbi::delegated::{delegates, Producer, Wanted};
+use nextgcore_sbi::error::{SbiError, SbiResult};
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::types::{NfType, SbiServiceType};
 
 use crate::sbi_path::{
-    client_for, pcf_discover_endpoints, policy_data_notify_uri, policy_data_subscription_body,
-    uri_path_only, DiscoveredEndpoint,
+    pcf_discover_endpoints, policy_data_notify_uri, policy_data_subscription_body, udr_send,
+    uri_path_only,
 };
 
 /// The first pause after a failed subscribe attempt.
@@ -85,7 +95,7 @@ const RENEW_LEAD_MAX_SECS: u64 = 60;
 pub struct Subscription {
     /// The UDR the subscription was created at. Renewal, audit and DELETE go here,
     /// never to whichever UDR discovery happens to return at that moment.
-    pub udr: DiscoveredEndpoint,
+    pub udr: Producer,
     /// The `Location` the UDR answered, or `None` if it gave none. Without a
     /// Location the subscription cannot be renewed or audited, only replaced when
     /// the UDR changes.
@@ -209,25 +219,32 @@ pub async fn subscribe_once(stopping: &impl Fn() -> bool) -> Attempt {
     // #1621 review M1: `pcf_discover_udrs` also remembers the UDR, with its NF
     // instance id and validityPeriod, for the create path's reads when the NRF
     // later fails or stops listing it.
-    let udr = match crate::sbi_path::pcf_discover_udrs(DISCOVERY_TIMEOUT).await {
-        Ok(found) => match found.into_iter().next() {
-            Some(ep) => ep,
-            None => return Attempt::NotYet("no UDR discoverable"),
-        },
-        Err(e) => return Attempt::Failed(format!("UDR discovery failed: {e}")),
+    let udr = if delegates() {
+        found_by_the_scp()
+    } else {
+        match crate::sbi_path::pcf_discover_udrs(DISCOVERY_TIMEOUT).await {
+            Ok(found) => match found.into_iter().next() {
+                Some(ep) => ep.into(),
+                None => return Attempt::NotYet(NO_UDR),
+            },
+            Err(e) => return Attempt::Failed(format!("UDR discovery failed: {e}")),
+        }
     };
     if stopping() {
         return Attempt::NotYet("shutting down");
     }
-    let body = policy_data_subscription_body(&notification_uri);
+    let request = with_subscription(
+        SbiRequest::post("/nudr-dr/v2/policy-data/subs-to-notify"),
+        &notification_uri,
+    );
     set_creating(Some(notify_token.clone()));
-    let resp = match client_for(&udr, NfType::Udr)
-        .post_json("/nudr-dr/v2/policy-data/subs-to-notify", &body)
-        .await
-    {
+    let resp = match udr_send(&udr, request).await {
         Ok(resp) => resp,
         Err(e) => {
             set_creating(None);
+            if let SbiError::NoProducer(_) = e {
+                return Attempt::NotYet(NO_UDR);
+            }
             return Attempt::Failed(format!("POST subs-to-notify failed: {e}"));
         }
     };
@@ -250,12 +267,34 @@ pub async fn subscribe_once(stopping: &impl Fn() -> bool) -> Attempt {
         expiry.map_or("none".to_string(), |e| e.to_string()),
     );
     Attempt::Subscribed(Subscription {
-        udr,
+        udr: udr.of_answer(&resp),
         resource,
         expiry,
         granted_at: now_epoch_secs(),
         notify_token,
     })
+}
+
+const NO_UDR: &str = "no UDR discoverable";
+
+fn found_by_the_scp() -> Producer {
+    Producer::Delegated(Wanted::new(NfType::Udr, SbiServiceType::NudrDr))
+}
+
+fn with_subscription(request: SbiRequest, notification_uri: &str) -> SbiRequest {
+    let body = policy_data_subscription_body(notification_uri);
+    request.with_body(body.to_string(), "application/json")
+}
+
+/// Send `request` for a subscription at `udr`. When the SCP does the discovery and does not
+/// reach this UDR, it finds another one.
+async fn send(udr: &Producer, request: SbiRequest) -> SbiResult<SbiResponse> {
+    match udr_send(udr, request.clone()).await {
+        Err(SbiError::TargetNotReached(_)) if delegates() => {
+            udr_send(&found_by_the_scp(), request).await
+        }
+        answer => answer,
+    }
 }
 
 /// What a renewal or an audit found.
@@ -279,11 +318,8 @@ pub async fn renew(sub: &Subscription) -> Check {
     let Some(notification_uri) = policy_data_notify_uri(&sub.notify_token) else {
         return Check::Unknown("no advertised SBI address".into());
     };
-    let body = policy_data_subscription_body(&notification_uri);
-    match client_for(&sub.udr, NfType::Udr)
-        .put_json(&uri_path_only(resource), &body)
-        .await
-    {
+    let request = with_subscription(SbiRequest::put(uri_path_only(resource)), &notification_uri);
+    match send(&sub.udr, request).await {
         Ok(resp) if resp.status == 200 => {
             Check::Held(confirmed_expiry(resp.http.content.as_deref()))
         }
@@ -309,26 +345,26 @@ pub async fn renew(sub: &Subscription) -> Check {
 /// UDRs and this one is not among them has the UDR been replaced; the old
 /// subscription is then deleted, best effort, before a new one is made.
 pub async fn audit(sub: &Subscription) -> Check {
-    match pcf_discover_endpoints("UDR", "nudr-dr", DISCOVERY_TIMEOUT).await {
-        Ok(found) if !found.is_empty() && !found.contains(&sub.udr) => {
-            delete_at(sub).await;
-            return Check::Lost(format!(
-                "UDR {}:{} is no longer registered ({} other UDR(s) are)",
-                sub.udr.host,
-                sub.udr.port,
-                found.len()
-            ));
+    if let (Producer::At(host, port), false) = (&sub.udr, delegates()) {
+        match pcf_discover_endpoints("UDR", "nudr-dr", DISCOVERY_TIMEOUT).await {
+            Ok(found)
+                if !found.is_empty()
+                    && !found.iter().any(|ep| ep.host == *host && ep.port == *port) =>
+            {
+                delete_at(sub).await;
+                return Check::Lost(format!(
+                    "UDR {host}:{port} is no longer registered ({} other UDR(s) are)",
+                    found.len()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => return Check::Unknown(format!("UDR discovery failed: {e}")),
         }
-        Ok(_) => {}
-        Err(e) => return Check::Unknown(format!("UDR discovery failed: {e}")),
     }
     let Some(resource) = sub.resource.as_deref() else {
         return Check::Held(sub.expiry);
     };
-    match client_for(&sub.udr, NfType::Udr)
-        .get(&uri_path_only(resource))
-        .await
-    {
+    match send(&sub.udr, SbiRequest::get(uri_path_only(resource))).await {
         Ok(resp) if resp.status == 200 => Check::Held(sub.expiry),
         Ok(resp) if resp.status == 404 => Check::Lost("the UDR no longer holds it".into()),
         Ok(resp) => Check::Unknown(format!("the UDR answered {} to the audit", resp.status)),
@@ -488,7 +524,7 @@ pub async fn unsubscribe() {
     delete_at(&sub).await;
 }
 
-/// DELETE `sub` at its own UDR (TS 29.519 §5.2.11.3.2), bounded by `client_for`.
+/// DELETE `sub` at its own UDR (TS 29.519 §5.2.11.3.2), bounded as every UDR request.
 ///
 /// Best effort and logged: a UDR that keeps the subscription only logs a delivery
 /// failure per notification, so failing loudly here would be noise, but staying
@@ -499,8 +535,9 @@ async fn delete_at(sub: &Subscription) {
         return;
     };
     let path = uri_path_only(resource);
-    match client_for(&sub.udr, NfType::Udr).delete(&path).await {
-        Ok(resp) if (200..300).contains(&resp.status) => {
+    match send(&sub.udr, SbiRequest::delete(path.clone())).await {
+        // 404: the UDR does not have it, which is what is wanted.
+        Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 => {
             log::info!("Policy-data subscription {resource} deleted");
         }
         Ok(resp) => log::warn!(

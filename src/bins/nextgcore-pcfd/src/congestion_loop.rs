@@ -36,6 +36,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -579,15 +580,16 @@ fn persist_cap(sess_id: u64, cap: Option<crate::context::DemoAmbrCap>) {
 
 /// One USER_DATA_CONGESTION GET at the NWDAF the NRF names.
 async fn observe(s: &Settings, prediction: bool) -> Option<Observation> {
-    let ep = match crate::sbi_path::pcf_discover_endpoint("NWDAF", "nnwdaf-analyticsinfo").await {
-        Ok(Some(ep)) => ep,
+    let found = crate::sbi_path::pcf_producer(NfType::Nwdaf, SbiServiceType::NnwdafAnalyticsinfo);
+    let nwdaf = match found.await {
+        Ok(Some(nwdaf)) => nwdaf,
         Ok(None) => return None,
         Err(e) => {
             log::debug!("congestion-loop: NWDAF discovery failed: {e}");
             return None;
         }
     };
-    let client = crate::sbi_path::client_for(&ep, nextgcore_sbi::types::NfType::Nwdaf);
+    let client = crate::sbi_path::producer_client(&nwdaf, NfType::Nwdaf);
     let mut request = nextgcore_sbi::message::SbiRequest::get("/nnwdaf-analyticsinfo/v1/analytics");
     for (k, v) in query(s, prediction) {
         request = request.with_param(k, v);
