@@ -14,8 +14,9 @@ use nextgcore_sbi::test_support::{free_port, sbi_server_on_free_port_with};
 
 use nextgcore_seppd::context::{sepp_self, N32fSecurityInfo, PlmnId, SecurityCapability};
 use nextgcore_seppd::handshake_sm::HandshakeState;
-use nextgcore_seppd::n32_server::{forward_via_n32f, start_sbi_server};
+use nextgcore_seppd::n32_server::{forward_via_n32f, start_n32_listener, start_sbi_server};
 use nextgcore_seppd::n32c_handler::{derive_n32f_key_material, N32fRole};
+use nextgcore_seppd::prins::{self, PrinsContext};
 
 const HOME: &str = "sepp.home.example";
 const PEER: &str = "sepp.peer.example";
@@ -35,6 +36,7 @@ fn reset_home(peer_api_root: &str) {
     c.node_remove_all();
     c.set_sender(HOME);
     c.set_serving_plmn_ids(vec![PlmnId::new(999, 70, 2)]);
+    c.topology = None;
     let mut node = c.node_add(PEER).unwrap();
     node.plmn_ids = vec![PlmnId::new(1, 1, 2)];
     node.handshake_state = HandshakeState::Established;
@@ -361,6 +363,89 @@ async fn a_body_crosses_byte_for_byte() {
     }
 }
 
+/// Hide `core.example` and `networks` from the peer SEPP.
+fn hide(networks: &[&str]) -> Arc<nextgcore_seppd::topology::Hiding> {
+    let networks: Vec<String> = networks.iter().map(|n| n.to_string()).collect();
+    let hiding = nextgcore_seppd::topology::Hiding::new(
+        &["core.example".to_string()],
+        &networks,
+        &[7; 32],
+        "5gc.mnc070.mcc999.3gppnetwork.org",
+        Some(HOME),
+    );
+    let hiding = Arc::new(hiding.unwrap());
+    sepp_self().write().unwrap().topology = Some(hiding.clone());
+    hiding
+}
+
+/// #2954: with topology hiding the peer SEPP gets no internal name or address of this
+/// PLMN, and the consumer NF its own names back. What is of the other PLMN stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_peer_sepp_gets_no_internal_name_2954() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|req| {
+        let mut answer = SbiResponse::with_status(201);
+        answer.http.binary_content = req.http.binary_content.clone();
+        answer.http.set_header("Content-Type", "application/json");
+        answer
+            .http
+            .set_header("Location", format!("{REMOTE_NF}/nudm-sdm/v2/x/1"));
+        answer
+    })
+    .await;
+    reset_home(&root);
+    hide(&["10.0.0.0/8"]);
+    let (_sbi, nf) = consumer().await;
+
+    let body = format!(
+        r#"{{"callbackReference":"https://amf1.core.example:7777/cb","other":"http://10.1.2.3/x","theirs":"{REMOTE_NF}/y"}}"#
+    );
+    let mut request = SbiRequest::post(
+        "/nudm-sdm/v2/x/sdm-subscriptions?fqdn=amf1.core.example&u=http%3A%2F%2F10.1.2.3%2F",
+    );
+    request.http.binary_content = Some(body.clone().into_bytes().into());
+    for (name, value) in [
+        ("Content-Type", "application/json"),
+        ("3gpp-Sbi-Target-apiRoot", REMOTE_NF),
+        ("Via", "2.0 SCP-scp1.core.example"),
+        ("User-Agent", "AMF-1234 amf1.core.example"),
+        (
+            "3gpp-Sbi-Binding",
+            "bl=nf-instance; uriprefix=https://amf1.core.example/p",
+        ),
+    ] {
+        request.http.set_header(name, value);
+    }
+    let answer = nf.send_request(request).await.unwrap();
+    assert_eq!(answer.status, 201);
+    assert_eq!(answer.http.binary_content.as_deref(), Some(body.as_bytes()));
+    let location = answer.http.get_header("location").unwrap();
+    assert_eq!(location, &format!("{REMOTE_NF}/nudm-sdm/v2/x/1"));
+
+    let sent = seen.lock().unwrap().pop().expect("the peer SEPP got it");
+    let text = String::from_utf8(sent.http.binary_content.clone().unwrap().to_vec()).unwrap();
+    let query = sent.header.query.clone().unwrap();
+    let all = format!("{:?} {query} {text}", sent.http.headers);
+    for internal in ["core.example", "10.1.2.3", "SCP-", "1234"] {
+        assert!(!all.contains(internal), "{internal} in {all}");
+    }
+    assert!(text.contains(&format!("{REMOTE_NF}/y")), "{text}");
+    assert!(text.contains(":7777/cb"), "{text}");
+    let header = |name| sent.http.get_header(name).map(String::as_str);
+    assert_eq!(header("via"), Some("2.0 SEPP-sepp.home.example"));
+    assert_eq!(header("3gpp-sbi-target-apiroot"), Some(REMOTE_NF));
+
+    // A body that cannot be searched is not sent.
+    let mut request = SbiRequest::post("/nudm-sdm/v2/x/sdm-subscriptions");
+    request.http.binary_content = Some(vec![0x1f, 0x8b].into());
+    request.http.set_header("Content-Encoding", "gzip");
+    request
+        .http
+        .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+    assert_eq!(nf.send_request(request).await.unwrap().status, 415);
+    assert!(seen.lock().unwrap().is_empty(), "not sent");
+}
+
 /// A context in PRINS mode with the peer SEPP.
 fn use_prins() {
     let ctx = sepp_self();
@@ -380,6 +465,168 @@ fn use_prins() {
         modifiable: Default::default(),
     });
     c.node_update(&node);
+}
+
+/// #2954: the peer SEPP is asked for an encoded answer only without topology hiding. With
+/// it an answer that is encoded all the same gets to the consumer NF byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn topology_hiding_asks_for_no_encoded_answer_2954() {
+    const ENCODED: &[u8] = b"\x1f\x8b\x08\x00\xff";
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|_| {
+        let mut answer = SbiResponse::with_status(200);
+        answer.http.binary_content = Some(ENCODED.to_vec().into());
+        answer.http.set_header("Content-Type", "application/json");
+        answer.http.set_header("Content-Encoding", "gzip");
+        answer
+    })
+    .await;
+    reset_home(&root);
+    let (_sbi, nf) = consumer().await;
+    for (hidden, asked) in [(false, Some("gzip")), (true, None)] {
+        if hidden {
+            hide(&[]);
+        }
+        let mut request = SbiRequest::get("/nudm-sdm/v2/shared-data");
+        request.http.set_header("Accept-Encoding", "gzip");
+        request
+            .http
+            .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+        let answer = nf.send_request(request).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.http.binary_content.as_deref(), Some(ENCODED));
+        let coding = answer.http.get_header("content-encoding");
+        assert_eq!(coding.map(String::as_str), Some("gzip"));
+        let sent = seen.lock().unwrap().pop().expect("the peer SEPP got it");
+        let got = sent.http.get_header("accept-encoding").map(String::as_str);
+        assert_eq!(got, asked, "hidden: {hidden}");
+    }
+}
+
+/// The other end of the context of [`use_prins`].
+fn peer_prins() -> PrinsContext {
+    let keys = derive_n32f_key_material(&[1; 64], "0a0b");
+    let mut peer = PrinsContext::new("0b", "0a", keys, N32fRole::Responder, "0a0b", PEER);
+    peer.local_plmn_ids = vec![PlmnId::new(1, 1, 2)];
+    peer
+}
+
+fn prins_message(http: &nextgcore_sbi::message::SbiHttpMessage) -> prins::N32fReformattedMessage {
+    let body = http.binary_content.as_deref();
+    let body = body.or(http.content.as_deref().map(str::as_bytes));
+    serde_json::from_slice(body.expect("a body")).expect("a PRINS message")
+}
+
+/// #2954: topology hiding in PRINS mode, both ways: what the peer SEPP decrypts has no
+/// internal name, the consumer NF gets its names back, and a request of the peer to such
+/// a name reaches the NF, whose answer hides it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prins_peer_gets_no_internal_name_and_reaches_the_nf_2954() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    // The peer answers with the body that it got.
+    let (_peer, root, seen) = recorder(|req| {
+        let peer = peer_prins();
+        let got = prins::unprotect_message(&peer, &prins_message(&req.http)).unwrap();
+        let headers = [("content-type".to_string(), "application/json".to_string())];
+        let answer = prins::protect_response_message(
+            &peer,
+            &got.message_id,
+            201,
+            &headers,
+            got.body.as_deref(),
+        );
+        SbiResponse::with_status(200)
+            .with_json_body(&answer.unwrap())
+            .unwrap()
+    })
+    .await;
+    // The NF of this PLMN, at a hidden address, answers with what it got.
+    let (_nf, nf_root, at_nf) = recorder(|req| {
+        let mut answer = SbiResponse::with_status(200);
+        answer.http.binary_content = req.http.binary_content.clone();
+        answer.http.set_header("Content-Type", "application/json");
+        answer
+            .http
+            .set_header("Location", "https://amf1.core.example/namf-callback/v1/7");
+        answer
+    })
+    .await;
+    reset_home(&root);
+    use_prins();
+    let hiding = hide(&["127.0.0.0/8"]);
+    let (_sbi, nf) = consumer().await;
+
+    // Out.
+    let body = format!(r#"{{"callbackReference":"{nf_root}/cb","n":"amf1.core.example"}}"#);
+    let mut request = SbiRequest::post("/nudm-sdm/v2/x/sdm-subscriptions?f=amf1.core.example");
+    request.http.binary_content = Some(body.clone().into_bytes().into());
+    for (name, value) in [
+        ("Content-Type", "application/json"),
+        ("3gpp-Sbi-Target-apiRoot", REMOTE_NF),
+        ("User-Agent", "AMF-1234 amf1.core.example"),
+    ] {
+        request.http.set_header(name, value);
+    }
+    let answer = nf.send_request(request).await.unwrap();
+    assert_eq!(answer.status, 201, "{:?}", answer.http.content);
+    assert_eq!(answer.http.binary_content.as_deref(), Some(body.as_bytes()));
+    let sent = seen.lock().unwrap().pop().expect("the peer SEPP got it");
+    let got = prins::unprotect_message(&peer_prins(), &prins_message(&sent.http)).unwrap();
+    let text = String::from_utf8(got.body.unwrap()).unwrap();
+    let all = format!("{} {:?} {text}", got.url, got.headers);
+    for internal in ["core.example", "127.0.0.1", "AMF-1234"] {
+        assert!(!all.contains(internal), "{internal} in {all}");
+    }
+    assert!(got.url.starts_with(REMOTE_NF), "{}", got.url);
+
+    // In: the callback, to the URI that the peer has.
+    let callback: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let callback = callback["callbackReference"].as_str().unwrap();
+    let mut n32 = None;
+    for _ in 0..5 {
+        let port = free_port();
+        if let Ok(server) = start_n32_listener("127.0.0.1", port, None).await {
+            n32 = Some((server, port));
+            break;
+        }
+    }
+    let (_n32, port) = n32.expect("the N32 listener started");
+    let peer = peer_prins();
+    let headers = [("content-type".to_string(), "application/json".to_string())];
+    let message =
+        prins::protect_message(&peer, "POST", callback, &headers, Some(text.as_bytes())).unwrap();
+    let to_home = SbiClient::new(SbiClientConfig::new("127.0.0.1", port));
+    let mut request = SbiRequest::post("/n32f-forward/v1/n32f-process");
+    request.http.set_header("Content-Type", "application/json");
+    request
+        .http
+        .set_content(serde_json::to_string(&message).unwrap());
+    let answer = to_home.send_request(request).await.unwrap();
+    assert_eq!(answer.status, 200, "{:?}", answer.http.content);
+
+    let received = at_nf.lock().unwrap().pop().expect("the NF got it");
+    assert_eq!(received.header.uri, "/cb");
+    assert_eq!(
+        received.http.binary_content.as_deref(),
+        Some(body.as_bytes())
+    );
+
+    let answer = prins_message(&answer.http);
+    let answer = prins::unprotect_response_message(&peer, &answer, &id_of(&message), None).unwrap();
+    assert_eq!(answer.status_code, 200);
+    assert_eq!(answer.body.as_deref(), Some(text.as_bytes()));
+    let all = format!("{:?}", answer.headers);
+    assert!(!all.contains("core.example"), "{all}");
+    assert!(all.contains(hiding.suffix()), "{all}");
+}
+
+/// The `messageId` of a message that this test protected.
+fn id_of(message: &prins::N32fReformattedMessage) -> String {
+    let clear =
+        nextgcore_seppd::jose::b64url_decode(message.reformatted_data.aad.as_deref().unwrap())
+            .unwrap();
+    let clear: serde_json::Value = serde_json::from_slice(&clear).unwrap();
+    clear["metaData"]["messageId"].as_str().unwrap().to_string()
 }
 
 /// A request whose message in PRINS mode is more than the peer SEPP takes is not

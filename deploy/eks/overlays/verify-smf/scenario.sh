@@ -69,6 +69,12 @@
 #   usage              #3157  The PCF gives a session a limit. The UPF gets a URR for it, its report
 #                             goes to the PCF until that takes it, once, and the answer's next
 #                             threshold to the UPF. The end of the session reports the rest.
+#   pcf-choice         #2725  The PCF is one for the DNN of the session. While the NRF fails (#2726),
+#                             the PCFs known from before are used, and there is no local policy. A PCF
+#                             that is overloaded is asked again, and only its refusal is one of the
+#                             subscriber (#2728).
+#   default-qos        #2723  The PCF gets the subscribed default QoS with the session and when it
+#                             changes, and the UE and the gNB what the PCF makes of it.
 #
 # These cases check the messages of the SMF. They carry no user traffic. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -81,7 +87,7 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
-CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage"
+CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

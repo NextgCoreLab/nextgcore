@@ -19,6 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 
+use crate::callback::Callback;
 use crate::conn_limits::ConnectionLimits;
 use crate::constants::custom_header;
 use crate::error::{SbiError, SbiResult};
@@ -2363,6 +2364,17 @@ impl SbiClient {
         body: &T,
     ) -> SbiResult<SbiResponse> {
         let request = SbiRequest::post(path).with_json_body(body)?;
+        self.send_request(request).await
+    }
+
+    /// Send a notification or callback, which names its type (TS 29.500 §6.10.7).
+    pub async fn notify_json<T: serde::Serialize>(
+        &self,
+        callback: Callback,
+        path: &str,
+        body: &T,
+    ) -> SbiResult<SbiResponse> {
+        let request = callback.request(path).with_json_body(body)?;
         self.send_request(request).await
     }
 

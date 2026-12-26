@@ -71,6 +71,10 @@ impl Consumer {
         let config = nextgcore_sbi::SbiServerConfig::new(addr);
         let server = nextgcore_sbi::SbiServer::on_listener(config, listener);
         let handler = move |request: SbiRequest| {
+            nextgcore_sbi::test_support::assert_callback(
+                &request,
+                Some("Nnwdaf_EventsSubscription_myNotification"),
+            );
             let body: Value =
                 serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap();
             seen.lock().unwrap().push(body[0].clone());

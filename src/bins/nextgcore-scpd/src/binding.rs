@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use nextgcore_sbi::binding::{parse_routing_bindings, BindingEntity};
 use nextgcore_sbi::owner_binding::same_nf_instance_id;
+use nextgcore_sbi::types::NfType;
 
 use crate::proxy::nf_type_from_str;
 use crate::sbi_path::{SelectedEndpoint, WantedSubscription};
@@ -240,8 +241,7 @@ pub fn binding_queries(
         .entry("requester-nf-type".to_string())
         .or_insert_with(|| {
             user_agent
-                .and_then(|agent| agent.split(['-', ' ', '/']).next())
-                .and_then(nf_type_from_str)
+                .and_then(nf_type_of_user_agent)
                 .map_or("SCP", |nf_type| nf_type.to_str())
                 .to_string()
         });
@@ -273,6 +273,11 @@ pub fn binding_queries(
             }
         })
         .collect()
+}
+
+/// The NF type at the start of a `User-Agent` (TS 29.500 §5.2.2.2-1).
+pub fn nf_type_of_user_agent(agent: &str) -> Option<NfType> {
+    nf_type_from_str(agent.split(['-', ' ', '/']).next()?)
 }
 
 /// The NF type that offers a service: `n<nf>-<service>` (TS 29.510 §6.1.6.3.11).

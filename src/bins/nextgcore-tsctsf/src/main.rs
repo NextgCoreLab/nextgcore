@@ -1690,9 +1690,13 @@ async fn handle_qos_tsc_unsubscribe(subscription_id: &str, request: &SbiRequest)
 ///
 /// The address is logged without its path, where a consumer puts a secret token
 /// (#3128).
-async fn post_notification(target: &str, kind: &str, body: &serde_json::Value) -> bool {
+async fn post_notification(
+    target: &str,
+    callback: nextgcore_sbi::callback::Callback,
+    kind: &str,
+    body: &serde_json::Value,
+) -> bool {
     use nextgcore_sbi::constants::content_type;
-    use nextgcore_sbi::message::SbiRequest as SReq;
 
     let Some((host, port, path)) = split_target(target) else {
         log::warn!(
@@ -1701,7 +1705,9 @@ async fn post_notification(target: &str, kind: &str, body: &serde_json::Value) -
         );
         return false;
     };
-    let request = SReq::post(&path).with_body(body.to_string(), content_type::APPLICATION_JSON);
+    let request = callback
+        .request(&path)
+        .with_body(body.to_string(), content_type::APPLICATION_JSON);
     let client = nextgcore_sbi::client::SbiClient::new(
         nextgcore_sbi::security::sbi_peer_client_config(&host, port)
             .with_connect_timeout(std::time::Duration::from_secs(2))
@@ -1773,7 +1779,12 @@ fn notify_config_update(stored: &context::TimeSyncConfig, body: &serde_json::Val
     if let Some(id) = &stored.config.notification_correlation_id {
         notification["notifyCorrelationId"] = serde_json::json!(id);
     }
-    notifier::send(&target, "ConfigUpdateNotify", notification);
+    notifier::send(
+        &target,
+        nextgcore_sbi::callback::Callback::NTSCTSF_TIME_SYNC_CONFIG,
+        "ConfigUpdateNotify",
+        notification,
+    );
 }
 
 /// ASTI UpdateNotify (§5.2.27.4): tell the configuration's notification target, if
@@ -1793,7 +1804,12 @@ fn notify_asti_update(cfg: &context::AstiConfig) {
     if let Some(id) = &cfg.notification_correlation_id {
         notification["notifyCorrelationId"] = serde_json::json!(id);
     }
-    notifier::send(target, "ASTI UpdateNotify", notification);
+    notifier::send(
+        target,
+        nextgcore_sbi::callback::Callback::NTSCTSF_ASTI,
+        "ASTI UpdateNotify",
+        notification,
+    );
 }
 
 /// Whether a consumer that subscribed as `subscriber` may be sent a QoS/TSC
@@ -1848,6 +1864,7 @@ fn notify_qos_tsc_subscribers(transaction_id: &str, session: &context::QosTscSes
         }
         notifier::send(
             &sub.notification_target_addr,
+            nextgcore_sbi::callback::Callback::NTSCTSF_QOS_TSC_EVENT,
             "QoSandTSCAssistance Notify",
             notification,
         );
@@ -1877,7 +1894,12 @@ pub fn notify_capability_change(capabilities: &serde_json::Value) -> usize {
         if let Some(id) = &sub.notification_correlation_id {
             notification["notifyCorrelationId"] = serde_json::json!(id);
         }
-        if notifier::send(&sub.notification_target_addr, "CapsNotify", notification) {
+        if notifier::send(
+            &sub.notification_target_addr,
+            nextgcore_sbi::callback::Callback::NTSCTSF_TIME_SYNC_CAPABILITY,
+            "CapsNotify",
+            notification,
+        ) {
             sent += 1;
         }
     }
@@ -2920,6 +2942,17 @@ mod tests {
                         .as_deref()
                         .and_then(|b| serde_json::from_str(b).ok())
                         .unwrap_or(serde_json::Value::Null);
+                    let has = |member: &str| serde_json::Value::get(&body, member).is_some();
+                    let wanted = if has("timeSyncExposureConfig") {
+                        "Ntsctsf_TimeSynchronization_configEventNotification"
+                    } else if has("timeSyncCapabilities") {
+                        "Ntsctsf_TimeSynchronization_subsEventNotification"
+                    } else if has("astiConfig") {
+                        "Ntsctsf_ASTI_astiNotification"
+                    } else {
+                        "Ntsctsf_QoSandTSCAssistance_eventNotification"
+                    };
+                    nextgcore_sbi::test_support::assert_callback(&req, Some(wanted));
                     sink.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push((req.header.uri.clone(), body));

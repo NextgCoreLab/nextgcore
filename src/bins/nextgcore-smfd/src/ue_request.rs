@@ -618,16 +618,31 @@ impl Asked {
     }
 }
 
-/// How a request that the PCF refused with `status` and `detail` is answered: its 5GSM cause,
-/// or `None` for one to be ignored (TS 29.512 §4.2.4.17).
-pub(crate) fn refusal(status: u16, detail: &str) -> Option<u8> {
-    let problem: Value = serde_json::from_str(detail).unwrap_or_default();
-    match problem["cause"].as_str() {
-        Some("ERROR_CONFLICTING_REQUEST") => None,
-        Some("ERROR_TRAFFIC_MAPPING_INFO_REJECTED") => Some(gsm_cause::QOS_NOT_ACCEPTED),
-        _ if status == 429 || status >= 500 => Some(gsm_cause::REQUEST_REJECTED_UNSPECIFIED),
-        _ => Some(gsm_cause::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED),
+/// How a request that the PCF did not grant is answered: the status and the application
+/// error for the AMF and the 5GSM cause, or `None` for one to be ignored (TS 29.512
+/// §4.2.4.17). Cause #38 is not one of those of a modification reject (TS 24.501
+/// §6.4.2.4.1).
+pub(crate) fn refusal(why: &crate::policy::PolicyError) -> Option<(u16, &'static str, u8)> {
+    use crate::policy::PolicyError;
+    if let PolicyError::Rejected { detail, .. } = why {
+        let problem: Value = serde_json::from_str(detail).unwrap_or_default();
+        match problem["cause"].as_str() {
+            Some("ERROR_CONFLICTING_REQUEST") => return None,
+            Some("ERROR_TRAFFIC_MAPPING_INFO_REJECTED") => {
+                return Some((403, "N1_SM_ERROR", gsm_cause::QOS_NOT_ACCEPTED));
+            }
+            _ => {}
+        }
     }
+    if let Some((_, gsm)) = why.refusal() {
+        return Some((403, "N1_SM_ERROR", gsm));
+    }
+    let (status, cause, gsm) = why.of_create();
+    let gsm = match gsm {
+        gsm_cause::INSUFFICIENT_RESOURCES => gsm,
+        _ => gsm_cause::REQUEST_REJECTED_UNSPECIFIED,
+    };
+    Some((status, cause, gsm))
 }
 
 #[cfg(test)]

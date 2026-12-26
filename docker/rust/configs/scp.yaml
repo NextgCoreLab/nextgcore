@@ -61,11 +61,12 @@ scp:
   # disable reselection entirely.
   # max_producer_attempts: 3
   #
-  # The PLMNs of this SCP and the SEPP. A target in another PLMN is reached through the
-  # SEPP, and not at all without one (TS 29.500 §6.1.4.3.3). Without plmn_ids, the PLMN
-  # in fqdn is used if there is one.
-  # plmn_ids:
-  #   - { mcc: "999", mnc: "70" }
+  # The PLMNs of this SCP. The PLMN of a requester is checked with them, and a target in
+  # another PLMN is reached through the SEPP, and not at all without one (TS 29.500
+  # §6.1.4.3.3). Without plmn_ids, the PLMN in fqdn is used if there is one. Set them to
+  # those of your network.
+  plmn_ids:
+    - { mcc: "999", mnc: "70" }
   # sepp_uri: https://sepp.5gc.mnc070.mcc999.3gppnetwork.org
   #
   # Further SCPs (TS 29.500 §6.10.2.3) and the targets that are reached through them.

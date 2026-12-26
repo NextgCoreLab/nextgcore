@@ -8,7 +8,6 @@ use crate::nnrf_handler::{
 };
 use crate::selection::{covers, listed_slices, plmn_eq};
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
-use nextgcore_sbi::message::SbiRequest;
 use nextgcore_sbi::oauth::OAuth2Client;
 use nextgcore_sbi::security::{sbi_client_config_for_profile, SbiProfile};
 use nextgcore_sbi::service_list::services_of;
@@ -338,7 +337,8 @@ async fn send_status_notification_under(
         }
     };
 
-    let sbi_request = SbiRequest::post(&path)
+    let sbi_request = nextgcore_sbi::callback::Callback::NNRF_NF_STATUS
+        .request(&path)
         .with_header("Content-Type", "application/json")
         .with_header("Accept", "application/problem+json")
         .with_body(notification.text.clone(), "application/json");
@@ -1834,15 +1834,21 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         let hits = Arc::new(AtomicU64::new(0));
         let seen = hits.clone();
-        let (_server, addr) =
-            nextgcore_sbi::test_support::sbi_server_on_free_port(move |_req: SbiRequest| {
+        let (_server, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(
+            move |req: nextgcore_sbi::message::SbiRequest| {
+                nextgcore_sbi::test_support::assert_callback(
+                    &req,
+                    Some("Nnrf_NFManagement_NFStatusNotify"),
+                );
+
                 let seen = seen.clone();
                 async move {
                     seen.fetch_add(1, Ordering::SeqCst);
                     nextgcore_sbi::message::SbiResponse::with_status(204)
                 }
-            })
-            .await;
+            },
+        )
+        .await;
         let mut sub = create_test_subscription(None);
         sub.notification_uri = format!("http://{addr}/nnrf-callback/notify");
         let profile = create_test_profile();

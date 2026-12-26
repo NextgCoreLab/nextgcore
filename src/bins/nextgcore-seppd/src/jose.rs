@@ -121,9 +121,9 @@ pub fn b64url_decode(input: &str) -> Result<Vec<u8>, JoseError> {
 /// identical to a direct 16-octet derivation).
 pub const JWE_KEY_LEN: usize = 32;
 /// AES-GCM IV length (bytes) per RFC 7518 section 5.3
-const JWE_IV_LEN: usize = 12;
+pub(crate) const JWE_IV_LEN: usize = 12;
 /// AES-GCM tag length (bytes)
-const JWE_TAG_LEN: usize = 16;
+pub(crate) const JWE_TAG_LEN: usize = 16;
 
 /// JWE content-encryption algorithm profile (TS 33.501 §13.2.4.9 / TS 33.210):
 /// at least A128GCM and A256GCM. The N32-f session-key length follows the
@@ -279,7 +279,7 @@ pub fn a256gcm_encrypt(
 }
 
 /// Low-level A256GCM decryption (RFC 7516 known-answer tests).
-fn a256gcm_decrypt(
+pub(crate) fn a256gcm_decrypt(
     key: &[u8; JWE_KEY_LEN],
     iv: &[u8],
     aad: &[u8],

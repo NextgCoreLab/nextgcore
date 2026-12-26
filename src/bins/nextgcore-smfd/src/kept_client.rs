@@ -78,6 +78,10 @@ pub(crate) fn kept_client(config: SbiClientConfig, target: Option<NfType>) -> Ar
     KEPT.lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert(key, || match target {
+            // #2728: `sm_policy_association::send` follows the PCF's redirects.
+            Some(NfType::Pcf) => {
+                crate::attach_oauth2(SbiClient::new(config), NfType::Pcf).without_redirects()
+            }
             Some(target) => crate::attach_oauth2(SbiClient::new(config), target),
             None => SbiClient::new(config),
         })

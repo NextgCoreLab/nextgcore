@@ -43,11 +43,13 @@ scp:
       key: /etc/nextgcore/certs/scp.key
       ca: /etc/nextgcore/certs/ca.crt
       min_version: "1.2"
+  plmn_ids:
+    - { mcc: "999", mnc: "70" }
 ```
 
 The commented-out optional `scp`-level keys are omitted from the excerpt above; see the live-fields table below.
 
-Note that the shipped `docker-compose.yml` service (`scp:`) does not mount this file into the container — it runs the daemon purely on CLI flags: `command: ["--sbi-addr", "172.23.0.37", "--sbi-port", "7777"]`. The YAML's addresses (`172.22.0.x`) do not match the compose network (`172.23.0.x`) either. So the file **is** parsed when present, but in *that* deployment it is never mounted and the flags supply everything.
+Note that the shipped `docker-compose.yml` service (`scp:`) does not mount this file into the container — it runs the daemon purely on CLI flags: `command: ["--sbi-addr", "172.23.0.37", "--sbi-port", "7777", "--plmn-id", "999:70"]`. The YAML's addresses (`172.22.0.x`) do not match the compose network (`172.23.0.x`) either. So the file **is** parsed when present, but in *that* deployment it is never mounted and the flags supply everything.
 
 ## YAML parameters
 
@@ -68,13 +70,13 @@ Note that the shipped `docker-compose.yml` service (`scp:`) does not mount this 
 | `scp.connect_timeout` / `scp.request_timeout` | upstream timeouts, whole seconds |
 | `scp.max_cache_entries` / `scp.cache_ttl` | proxy cache bounds |
 | `scp.max_producer_attempts` | Model D alternate-producer reselection bound |
-| `scp.plmn_ids[]` `{ mcc: "999", mnc: "70" }` | the PLMNs of this SCP. Quote an MCC or MNC that starts with 0 |
+| `scp.plmn_ids[]` `{ mcc: "999", mnc: "70" }` | the PLMNs of this SCP, to check the PLMN of a requester and to know a target in another PLMN. Quote an MCC or MNC that starts with 0 |
 | `scp.sepp_uri` | the apiRoot of the SEPP |
 | `scp.next_hop_scps[]` | further SCPs: `uri` is the apiRoot; `domains` are the targets, by their host name or a domain above it (without it, all targets that no other entry has); `delegate_discovery: true`, only without `domains`, leaves discovery and selection to that SCP |
 
 A file that cannot be read or parsed stops the start.
 
-All of the `scp`-level keys are shipped **commented out**, so the built-in defaults apply unless an operator uncomments them.
+`scp.plmn_ids` is shipped as 999-70: set it to your PLMNs. All other `scp`-level keys are shipped **commented out**, so the built-in defaults apply unless an operator uncomments them.
 
 **Inert** — present in the shipped file and not read anywhere:
 
@@ -124,18 +126,21 @@ From the clap `Args` struct in `src/bins/nextgcore-scpd/src/main.rs`:
 - **Loop/hop guard** (before any forwarding, §6.10.10 per code comments): a received `Via` already containing this SCP's `SCP-<FQDN>` token → **400** `MSG_LOOP_DETECTED`; an scp-typed `3gpp-Sbi-Max-Forward-Hops: 0` → **502** `MAX_SCP_HOPS_REACHED`. On forwarding, the hop header is decremented only when present (never added), and `Via: 2.0 SCP-<fqdn>` is appended. A plain single-hop request is never blocked.
 - **Model D admission/rejection**: `3gpp-Sbi-Discovery-target-nf-type` and `-requester-nf-type` are mandatory (**400** `MANDATORY_IE_MISSING` if absent); all other Discovery-* headers are forwarded as `nnrf-disc` query parameters (TS 29.500 §6.10.3.2 ↔ TS 29.510 §6.2.3.2.3 per code comment). SearchResults are cached with the SearchResult's `validityPeriod` as TTL, **defaulting to 3600 s when absent**. A cached one serves only a request with the same discovery factors, every one of them, those that name the requester included (#3061).
 - **Model D producer selection** (TS 29.510 §6.2.6.2 per code comment): the endpoint is selected by matching the requested **service name** and the **API major version in the URI**, and scheme / `apiPrefix` / port come from the *matching* `NFService` — so a producer registering several services on different ports is addressed on the right one. The host is the one of the service (#3074): with `https` its FQDN, else that of the NF, else an IP address; with `http` the address in `ipEndPoints`, then the FQDN of the service, then the address or FQDN of the NF. Without a port it is 443 or 80. A service that is not `REGISTERED`, or for which there is no address, is left out. The request URI is authoritative for the service name; `3gpp-Sbi-Discovery-service-names` is used only when the URI names no service, and only when the header names exactly one. A service declaring no `versions` serves **any** version, and a profile registering no `nfServices` at all keeps its profile-level endpoint — both because those fields are optional in TS 29.510 and reading silence as "supports nothing" would reject conformant producers. Within the matching set the lowest `priority` comes first, and producers of the same priority are drawn at random in proportion to `capacity`, less their `load` (#3075, TS 29.510 Table 6.2.6.2.3-1 NOTE 2). The `priority`, `capacity` and `load` of the service prevail over those of the NF. The alternates below are in the same order.
-- **Model D failure conditions are reported distinctly** (TS 29.500 §6.10.8.2 per code comment) — five outcomes, each with its own status **and** cause, so an operator can tell an NRF outage from a typo in the consumer's Discovery headers without reading SCP logs:
+- **Model D failure conditions are reported distinctly** (TS 29.500 §6.10.8.2, #3067), each with its own status **and** cause, so an operator can tell an NRF outage from a typo in the consumer's Discovery headers without reading SCP logs:
 
   | condition | status | cause |
   |---|---|---|
   | no NRF configured, or an invalid NRF URI | **503** | `NRF_NOT_AVAILABLE` |
   | NRF unreachable (connection refused) or timing out | **504** | `NRF_NOT_REACHABLE` |
-  | NRF answered, non-200 | **502** | `NF_DISCOVERY_FAILURE` |
-  | empty `SearchResult`, or no instance offering the requested service | **404** | `NF_DISCOVERY_FAILURE` |
+  | NRF answered 5xx, 429 or anything else that is no refusal | **502** | `NF_DISCOVERY_ERROR` |
+  | NRF refused the discovery with another 4xx | that status, but **400** for 401, 404 and 410 | that of the NRF, else `NF_DISCOVERY_FAILURE` |
+  | empty `SearchResult`, or no instance offering the requested service | **400** | `NF_DISCOVERY_FAILURE` |
   | requested API major version served by no discovered producer | **400** | `INVALID_API` |
   | every discovered producer unreachable (candidate set exhausted) | **504** | `TARGET_NF_NOT_REACHABLE` |
 
   `TARGET_NF_NOT_REACHABLE` is reserved for **producer**-side unreachability and is never used for an NRF failure.
+
+  A 401, 404 or 410 of the NRF is not passed on as it is: the consumer would take it for a problem with its own access token, or for a resource that is gone, and delete its context. The clause asks for "a 4xx" with an appropriate cause.
 - **Alternate-producer reselection** (TS 29.500 §6.10.8.2 per code comment): a forward that **provably never reached** a producer is retried against the next-best one. This holds for a producer found by discovery, one of a binding, and a target in `3gpp-Sbi-Target-apiRoot` (#3062). The alternates of such a target are the producers that the `3gpp-Sbi-Routing-Binding` of the request names, else those that its discovery headers select. If these headers name the NF instance, the others of its NF set follow. A request with a target and neither kind of header has no alternate, and a callback never has one. Bounded by `scp.max_producer_attempts` (default **3** — the first producer plus two alternates; `1` disables reselection), and the bound is logged at `warn` when it leaves discovered candidates untried. Three rules govern when it fires:
   - **Only pre-send failures.** A connection refused or a TLS handshake failure proves the request bytes were never written, so replaying them cannot duplicate work even for a `POST`. A **timeout** does *not* qualify — the same error covers "never connected" and "sent, producer still working" — and neither does any post-send transport error, so a possibly-delivered request is never replayed.
   - **The circuit breaker of a producer opens** after 5 consecutive failed connections, timeouts, 503 answers, or 429 answers with `Retry-After` (#3076). Any other error is the answer to one request and does not count. After 30 s one request at a time is let through, and three good ones close it.
@@ -148,20 +153,35 @@ From the clap `Args` struct in `src/bins/nextgcore-scpd/src/main.rs`:
   - A token that the consumer sent is passed on unless it has expired, or `3gpp-Sbi-Access-Scope` names a scope that it does not show (#3072). When the producer refuses it, the answer goes back to the consumer.
   - A producer `401` or `403` with a Bearer `WWW-Authenticate` challenge to a token of the SCP triggers one retry with a fresh token (§6.10.11.2.3); if the NRF gives none, the producer's answer is relayed.
   - A request with neither of the two discovery headers goes on with the `Authorization` it has, or none (Model C). With `3gpp-Sbi-Access-Scope` and no token it is **400** `MISSING_ACCESS_TOKEN_INFO`.
-- **Who the consumer is**: a request that needs a token names its consumer in `3gpp-Sbi-Discovery-requester-nf-instance-id` and `-requester-nf-type`. The SCP checks this on every request, before it asks the NRF anything or reads a cached token:
+- **Who the consumer is** (TS 33.501 §13.3.1.2, §13.3.1.3): the SCP establishes which NF sent a request that needs an access token or a discovery, before it asks the NRF or a producer anything or reads a cached result. This holds for a request with discovery headers alone, with a routing binding, with a target and one of these for reselection, and for a default subscription:
 
   | connection | what shows the consumer |
   |---|---|
-  | client certificate of an NF | the certificate names that instance ID, and the NF type is one of its NFTypes (TS 33.310 §6.1.3c.3). A certificate without NFTypes is accepted under dev only. A `3gpp-Sbi-Client-Credentials` assertion sent with it must name the same instance |
-  | client certificate of another SCP or a SEPP | an assertion that this SCP verified |
-  | no client certificate (dev only) | an assertion, verified by this SCP if `scp.sbi.oauth2.cca_trust_anchors` is set. Without it only the claims are checked, the NRF decides on each request, and the token is not cached |
+  | client certificate of an NF | the certificate names that instance ID, and the NF type is one of its NFTypes (TS 33.310 §6.1.3c.3). A certificate without NFTypes is accepted under dev only. A `3gpp-Sbi-Client-Credentials` assertion sent with it must name the same instance. Its audience matters only when a token is needed |
+  | client certificate of another SCP or a SEPP | an assertion that this SCP verified. It gives the instance, and its signing certificate the NF types. Its audience must contain `NRF`, also when no token is needed: a consumer whose producer wants the assertion too lists both |
+  | client certificate with the NF type SEPP alone, no assertion | the other PLMN has authenticated the consumer (§13.4.1.5.3.3). `3gpp-Sbi-Originating-Network-Id` must name one PLMN that is not one of this SCP. The instance and NF type go to the NRF as stated, which the log says, and the SCP requests no token |
+  | no client certificate (dev only) | an assertion, verified by this SCP if `scp.sbi.oauth2.cca_trust_anchors` is set. Without it only the claims are checked, the NRF decides on each request, and the token is not cached. Without an assertion a request that needs a token is refused, and any other discovery uses the claims, with a WARN |
 
-  To verify an assertion, the SCP checks its `x5c` chain up to `cca_trust_anchors`, the ES256 signature, that the certificate, `sub` and `iss` name the instance, that `aud` contains `NRF`, and `iat` and `exp`, which must both be there (TS 33.501 §13.3.8). The assertion is passed on to the NRF, which decides whether to grant the token. If the consumer's own client certificate showed it, that certificate goes to the NRF in `x-forwarded-client-cert`; for the NRF to accept it, name this SCP in `nrf.sbi.oauth2.trusted_xfcc_terminators` and set `trust_forwarded_client_cert` there. An `x-forwarded-client-cert` that arrives with a request is passed on to nobody. A cached token is used only for the same instance ID, NF type, target and scope.
+  The discovery headers must say the same, and what they do not say the SCP adds to the query:
+
+  | header `3gpp-Sbi-Discovery-…` | compared with | if it is missing |
+  |---|---|---|
+  | `requester-nf-instance-id` | the instance | added; required for a token |
+  | `requester-nf-type` | the NF types | added for a routing binding; else **400** |
+  | `requester-plmn-list`, from an NF or an SCP | the PLMNs of this SCP | sent without |
+  | `requester-plmn-list`, over a SEPP | the PLMN in `3gpp-Sbi-Originating-Network-Id` | added |
+  | `requester-snpn-list`, over a SEPP | refused, as the SEPP names a PLMN | sent without |
+  | `requester-nf-instance-fqdn`, over a SEPP | a name in `3gppnetwork.org` must have that PLMN in it; one in the domain of `scp.fqdn` is refused | sent without |
+
+  An SCP that does not know its own PLMNs (`scp.plmn_ids`) cannot check a PLMN. Under production it refuses such a request, with the name of the setting, under dev it logs a WARN and goes on. `requester-snssais`, and for an NF of this PLMN `requester-nf-instance-fqdn` and `requester-snpn-list`, go to the NRF as sent. A request that names its target and has no `requester-*` header needs no identity. If the consumer is not known and the target is down, no other producer is asked for. With more than one SCP on the way, a consumer behind a SEPP is accepted only by the one that the SEPP connects to, unless it sends an assertion.
+
+  To verify an assertion, the SCP checks its `x5c` chain up to `cca_trust_anchors`, the ES256 signature, that the certificate, `sub` and `iss` name the instance, that `aud` contains `NRF`, and `iat` and `exp`, which must both be there and at most 600 s apart (TS 33.501 §13.3.8). Under production the signing certificate must name an NF type. The assertion is passed on to the NRF, which decides whether to grant the token. If the consumer's own client certificate showed it, that certificate goes to the NRF in `x-forwarded-client-cert`; for the NRF to accept it, name this SCP in `nrf.sbi.oauth2.trusted_xfcc_terminators` and set `trust_forwarded_client_cert` there. An `x-forwarded-client-cert` that arrives with a request is passed on to nobody. A cached token is used only for the same instance ID, NF type, target and scope.
 
   | request | answer |
   |---|---|
   | requester instance ID missing, or NF type unknown | **400** `MISSING_ACCESS_TOKEN_INFO`, `invalidParams` naming the header (TS 29.500 §6.10.11.2.2) |
-  | consumer not shown as above | **403** `ACCESS_TOKEN_DENIED`; neither the NRF nor a producer is asked |
+  | consumer not shown as above, or a header says something else, and a token is needed | **403** `ACCESS_TOKEN_DENIED`; neither the NRF nor a producer is asked |
+  | the same, and no token is needed | **400** `INVALID_CLIENT`, as an NRF answers it; nobody is asked either |
   | NRF refuses the token | **403** `ACCESS_TOKEN_DENIED` |
 - **Delegated tokens and resource scopes** (#1811): with no `3gpp-Sbi-Access-Scope`, the SCP asks for the service scope plus the resource scope the operation needs (e.g. `nudr-dr:subscription-data:authentication-subscription:read`). The token carries what the NRF grants to that consumer.
 - **Response relay** (TS 29.500 §6.10.3.4 / §6.10.4 per code comments): on a **2xx**, the SCP surfaces the producer it selected in `3gpp-Sbi-Producer-Id` (`nfinst=<uuid>[; nfset=<set-id>]`) and its NF group in `3gpp-Sbi-Target-Nf-Group-Id`. Three properties worth knowing:

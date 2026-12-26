@@ -30,6 +30,7 @@ pub mod telescopic;
 #[cfg(test)]
 mod test_dir;
 pub mod timer;
+pub mod topology;
 
 // Re-export specific items to avoid ambiguous glob re-exports
 pub use context::{

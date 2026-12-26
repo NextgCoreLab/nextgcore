@@ -6,7 +6,7 @@
 //! its set has the association too (TS 23.501 §5.21.3.2); any other PCF does not, and
 //! its 404 would say nothing about the association.
 
-use nextgcore_sbi::constants::custom_header::REQUEST_INFO;
+use nextgcore_sbi::constants::custom_header::{REQUEST_INFO, TARGET_NF_ID};
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::uri_encode::uri_authority;
@@ -17,6 +17,9 @@ use crate::policy::{
 
 /// The collection the associations are created in, under the PCF's apiRoot.
 pub const SM_POLICIES_PATH: &str = "/npcf-smpolicycontrol/v1/sm-policies";
+
+/// How many redirects of one request are followed.
+const MAX_REDIRECTS: usize = 2;
 
 /// How many other PCFs one request is tried at when the association's own cannot be
 /// reached. Each may cost a connect or request timeout, and a session waits for it.
@@ -127,6 +130,9 @@ impl SmPolicyAssociation {
         mut info: Option<&mut RequestInfo<'_>>,
     ) -> Result<SbiResponse, PolicyError> {
         let mut failed = None;
+        // #2728: the answer of a PCF that is overloaded or fails, which stands when no
+        // other one of its set does better.
+        let mut unwell = None;
         let mut tried = None;
         if let Some((host, port, path)) = self.sm_policy_uri.as_deref().and_then(parts) {
             let own = PcfEndpoint {
@@ -136,12 +142,22 @@ impl SmPolicyAssociation {
             };
             let path = format!("{path}/{operation}");
             match post_at(&own, &path, body, info.as_deref_mut()).await {
-                Ok(response) => return Ok(response),
+                Ok((response, moved)) => {
+                    if response.is_success() {
+                        self.moved(operation, moved);
+                    }
+                    // A request that must not be processed twice stays at its PCF.
+                    let elsewhere = info.is_none() && !self.pcf.nf_set_ids.is_empty();
+                    if !elsewhere || !matches!(response.status, 429 | 500 | 503) {
+                        return Ok(response);
+                    }
+                    unwell = Some(response);
+                }
                 Err(e) => failed = Some(e),
             }
             tried = Some((own.host, own.port));
         }
-        let known = crate::policy::resolve_pcf_endpoints().await;
+        let known = crate::pcf_selection::known_pcfs().await;
         let path = format!("{SM_POLICIES_PATH}/{}/{operation}", self.sm_policy_id);
         for pcf in self
             .others(&known)
@@ -149,21 +165,71 @@ impl SmPolicyAssociation {
             .filter(|p| tried.as_ref() != Some(&(p.host.clone(), p.port)))
             .take(OTHERS_TRIED)
         {
-            if let Some(e) = &failed {
+            if failed.is_some() || unwell.is_some() {
                 log::warn!(
-                    "SM policy {}: its PCF gave no answer ({e}); asking the PCF at {}",
+                    "SM policy {}: its PCF {}; asking the PCF at {}",
                     self.sm_policy_id,
+                    match (&unwell, &failed) {
+                        (Some(answer), _) => format!("answers {}", answer.status),
+                        (_, Some(e)) => format!("gave no answer ({e})"),
+                        _ => String::new(),
+                    },
                     uri_authority(&pcf.host, pcf.port)
                 );
             }
             match post_at(pcf, &path, body, info.as_deref_mut()).await {
-                Ok(response) => return Ok(response),
+                Ok((response, _)) if unwell.is_some() && !response.is_success() => {}
+                Ok((response, moved)) => {
+                    if response.is_success() {
+                        self.moved(operation, moved);
+                    }
+                    return Ok(response);
+                }
                 Err(e) => failed = Some(e),
             }
+        }
+        if let Some(response) = unwell {
+            return Ok(response);
         }
         Err(failed.unwrap_or_else(|| {
             PolicyError::Transport("no PCF that has this SM policy association is known".into())
         }))
+    }
+
+    /// A redirect led to the PCF that has this association now, `to` and the path of
+    /// `operation` there: its next requests go there at once (#2728).
+    fn moved(&self, operation: &str, to: Option<(PcfEndpoint, String)>) {
+        let Some((pcf, path)) = to else {
+            return;
+        };
+        let Some(path) = path.strip_suffix(&format!("/{operation}")) else {
+            return;
+        };
+        let Some(id) = path.rsplit('/').next().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let uri = resource_uri(Some(path), id, (&pcf.host, pcf.port));
+        let ctx = crate::context::smf_self();
+        let Ok(ctx) = ctx.read() else {
+            return;
+        };
+        let mut found = false;
+        if let Ok(mut bindings) = ctx.policy_bindings.write() {
+            for b in bindings.values_mut().filter(|b| {
+                b.sm_policy_id.as_ref() == Some(&self.sm_policy_id)
+                    && b.sm_policy_uri == self.sm_policy_uri
+            }) {
+                b.sm_policy_id = Some(id.to_string());
+                b.sm_policy_uri = Some(uri.clone());
+                // One whose own ID the NRF does not give is not the PCF it was, either.
+                b.sm_policy_pcf = pcf.identity();
+                found = true;
+            }
+        }
+        if found {
+            log::info!("SM policy {} is at the PCF {uri} now", self.sm_policy_id);
+            ctx.persist();
+        }
     }
 
     /// Of the `known` PCFs, those that have this association: its own instance (it may
@@ -209,31 +275,120 @@ fn may_have_arrived(e: &SbiError) -> bool {
     !e.is_undelivered() && !matches!(e, SbiError::OverloadShed(_))
 }
 
-/// POST `body` to `path` at `pcf`. The client may send a request that was not delivered
-/// to another PCF it knows; a 404 from there is no answer about the resource.
+/// POST `body` to `path` at `pcf` ([`send`]). The client may send a request that was not
+/// delivered to another PCF it knows; a 404 from there is no answer about the resource.
 async fn post_at(
     pcf: &PcfEndpoint,
     path: &str,
     body: &serde_json::Value,
     info: Option<&mut RequestInfo<'_>>,
-) -> Result<SbiResponse, PolicyError> {
-    let mut request = SbiRequest::post(path)
-        .with_json_body(body)
-        .map_err(|e| PolicyError::Transport(e.to_string()))?;
-    if let Some(info) = &info {
-        request = request.with_header(REQUEST_INFO, info.header());
-    }
-    let answer = pcf.client().send_request(request).await;
-    if let (Err(e), Some(info)) = (&answer, info) {
-        info.sent |= may_have_arrived(e);
-    }
-    let response = answer.map_err(|e| PolicyError::Transport(e.to_string()))?;
+) -> Result<Answered, PolicyError> {
+    let header = info.as_ref().map(|i| (REQUEST_INFO, i.header()));
+    let (response, moved) = send(pcf, path, body, header).await.map_err(|failed| {
+        if let Some(info) = info {
+            info.sent |= failed.perhaps_processed;
+        }
+        failed.why
+    })?;
     match &response.header.authority {
         Some(other) if response.status == 404 => Err(PolicyError::Transport(format!(
             "not reached; the PCF at {other} does not have the association"
         ))),
-        _ => Ok(response),
+        _ => Ok((response, moved)),
     }
+}
+
+/// An answer, and the PCF and path of it when redirects led there.
+pub type Answered = (SbiResponse, Option<(PcfEndpoint, String)>);
+
+/// Why there is no answer.
+pub struct Failed {
+    pub why: PolicyError,
+    /// The request was sent, so the PCF may have processed it.
+    pub perhaps_processed: bool,
+}
+
+/// POST `body` to `path` at `pcf`, with `header`. A 307 or 308 is followed to the same PCF
+/// or to one that the NRF lists; any other address gets nothing, neither the request nor the
+/// access token (#2728, TS 29.500 §6.10.9.1).
+pub async fn send(
+    pcf: &PcfEndpoint,
+    path: &str,
+    body: &serde_json::Value,
+    header: Option<(&'static str, String)>,
+) -> Result<Answered, Failed> {
+    let not_sent = |why: PolicyError| Failed {
+        why,
+        perhaps_processed: false,
+    };
+    let (mut to, mut path) = (pcf.clone(), path.to_string());
+    let mut redirects = 0;
+    loop {
+        let mut request = SbiRequest::post(&path)
+            .with_json_body(body)
+            .map_err(|e| not_sent(PolicyError::Transport(e.to_string())))?;
+        if let Some((name, value)) = &header {
+            request = request.with_header(*name, value);
+        }
+        let response = to.client().send_request(request).await;
+        let response = response.map_err(|e| Failed {
+            perhaps_processed: may_have_arrived(&e),
+            why: PolicyError::of_sending(&e),
+        })?;
+        if !matches!(response.status, 307 | 308) {
+            let moved = (redirects > 0).then_some((to, path));
+            return Ok((response, moved));
+        }
+        redirects += 1;
+        let refused = |why: String| {
+            log::warn!(
+                "the PCF at {} redirects ({}): {why}",
+                uri_authority(&to.host, to.port),
+                response.status
+            );
+            not_sent(PolicyError::Transport(format!(
+                "redirected ({}): {why}",
+                response.status
+            )))
+        };
+        if redirects > MAX_REDIRECTS {
+            return Err(refused("too many redirects".into()));
+        }
+        (to, path) = match redirected(&to, &response).await {
+            Ok(next) => next,
+            Err(why) => return Err(refused(why)),
+        };
+    }
+}
+
+/// Where `response`, a redirect of the PCF `from`, leads: a PCF and a path there.
+async fn redirected(
+    from: &PcfEndpoint,
+    response: &SbiResponse,
+) -> Result<(PcfEndpoint, String), String> {
+    let location = response.http.get_header("location").map(|l| l.trim());
+    let location = location.ok_or("no Location")?;
+    if location.starts_with('/') && !location.starts_with("//") {
+        return Ok((from.clone(), location.to_string()));
+    }
+    let (host, port, path) = parts(location).ok_or("its Location is no absolute URI")?;
+    if from.host.eq_ignore_ascii_case(&host) && from.port == port {
+        return Ok((from.clone(), path.to_string()));
+    }
+    let id = response.http.get_header(TARGET_NF_ID).and_then(|v| {
+        let named = |p: &str| {
+            let (name, id) = p.split_once('=')?;
+            let is_it = name.trim().eq_ignore_ascii_case("nfinst");
+            is_it.then(|| id.trim().to_string())
+        };
+        v.split(';').find_map(named)
+    });
+    let to = crate::pcf_selection::listed_at(&host, port, id.as_deref()).await;
+    let to = to.ok_or_else(|| {
+        let there = uri_authority(&host, port);
+        format!("not followed, as the NRF lists no such PCF at {there}")
+    })?;
+    Ok((to, path.to_string()))
 }
 
 #[cfg(test)]
@@ -368,7 +523,7 @@ mod tests {
             sd: None,
             ue_ipv4: [10, 45, 27, 24],
             notification_uri: "http://127.0.0.1:9/cb",
-            subs_sess_ambr: None,
+            subscribed: None,
             origination_timestamp: None,
             ..Default::default()
         }
@@ -394,7 +549,7 @@ mod tests {
             .set_nrf_uri(format!("http://127.0.0.1:{nrf_port}"))
             .await;
 
-        let chosen = policy::resolve_pcf_endpoint().await.expect("discovered");
+        let chosen = crate::pcf_selection::known_pcfs().await.remove(0);
         let decision = policy::sm_policy_create(&chosen, &create_context())
             .await
             .expect("created");
@@ -405,7 +560,7 @@ mod tests {
         take(&at_first);
 
         listed.lock().unwrap().reverse();
-        let next = policy::resolve_pcf_endpoint().await.expect("discovered");
+        let next = crate::pcf_selection::known_pcfs().await.remove(0);
         assert_eq!(next.port, other_port, "the order changed");
         policy::sm_policy_update(&association, &["RES_MO_RE"], None, None)
             .await
@@ -650,11 +805,12 @@ mod tests {
             };
             let body = json!({ "repPolicyCtrlReqTriggers": ["US_RE"] });
             let answer = policy::post_usage_report(&association, &body, &mut info).await;
-            assert!(
-                matches!(answer, Err(PolicyError::Transport(_))),
-                "{answer:?}"
-            );
-            sent.push(info.sent);
+            sent.push(match answer {
+                Err(PolicyError::Transport(_)) => info.sent,
+                // Not even connected.
+                Err(PolicyError::Unreachable(_)) if !info.sent => false,
+                other => panic!("{other:?}"),
+            });
         }
         assert_eq!(sent, [true, false]);
         let scp = || "scp".to_string();

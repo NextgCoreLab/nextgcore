@@ -108,7 +108,11 @@ pub async fn send(notify_uri: &str, context: &str, body: serde_json::Value) {
     let context = context.to_string();
     let sending = tokio::spawn(async move {
         let _permit = permit;
-        let post = client.post_json(&path, &body);
+        let post = client.notify_json(
+            nextgcore_sbi::callback::Callback::NEASDF_DNS_CONTEXT,
+            &path,
+            &body,
+        );
         let (result, answered) = match tokio::time::timeout(REPORT_TIMEOUT, post).await {
             Ok(Ok(resp)) if (200..300).contains(&resp.status) => {
                 log::debug!("DNS message report delivered to {shown}");

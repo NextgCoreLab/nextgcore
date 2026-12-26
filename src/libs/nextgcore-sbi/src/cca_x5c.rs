@@ -351,6 +351,10 @@ pub fn verify_x5c_binding(
     })
 }
 
+/// The longest lifetime of a CCA, from `iat` to `exp`, that the NRF accepts by default and
+/// the SCP accepts. The specifications name no value; the CCAs of our own NFs live 60 s.
+pub const CCA_MAX_LIFETIME_SECS: u64 = 600;
+
 /// Clock skew allowed on a CCA's `iat`.
 const CCA_IAT_SKEW_SECS: u64 = 60;
 

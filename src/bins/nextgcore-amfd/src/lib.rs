@@ -45,6 +45,7 @@ pub(crate) mod sbi_offload; // #796: SBI work off the NGAP task
 pub mod sbi_path;
 pub(crate) mod sdm_notify; // #1748: Nudm_SDM data change notification (TS 29.503 §5.2.2.5.2)
 pub mod slice_selection; // the slices of a UE (TS 23.501 §5.15.5.2.1)
+pub mod smf_selection; // the DNN of a PDU session (TS 23.501 §5.6.1)
 pub mod snpn; // Rel-16: SNPN authentication (TS 23.501 §5.30)
 pub mod timer;
 pub mod ue_store; // #341: the one authoritative live-UE store
@@ -333,6 +334,13 @@ struct SNssaiYaml {
     sd: Option<u32>,
 }
 
+/// An entry of `amf.default_dnn`.
+#[derive(Debug, Default, Deserialize)]
+struct DefaultDnnYaml {
+    s_nssai: SNssaiYaml,
+    dnn: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct PlmnSupportYaml {
     plmn_id: Option<PlmnIdYaml>,
@@ -439,6 +447,9 @@ struct AmfSection {
     /// #2794, TS 23.501 §5.15.5.2.1: by local policy, add every Subscribed S-NSSAI served
     /// here to the Allowed NSSAI, not only the requested ones. Off when absent.
     allow_all_subscribed_nssai: Option<bool>,
+    /// TS 23.501 §5.6.1: the DNN of a PDU session for which the UE names none, on a slice
+    /// whose subscription has no default DNN.
+    default_dnn: Option<Vec<DefaultDnnYaml>>,
     security: Option<SecurityYaml>,
     sbi: Option<SbiYaml>,
     /// `amf.ngap.server[]`: the first entry is the NGAP listen address unless
@@ -448,6 +459,24 @@ struct AmfSection {
     time: Option<TimeYaml>,
     emergency: Option<EmergencyYaml>,
     paging: Option<PagingYaml>,
+}
+
+/// The DNNs of `amf.default_dnn`.
+fn default_dnns(entries: &[DefaultDnnYaml]) -> anyhow::Result<Vec<smf_selection::ConfiguredDnn>> {
+    let one = |e: &DefaultDnnYaml| {
+        let sst = e.s_nssai.sst.unwrap_or_default();
+        if sst == 0 || matches!(e.dnn.as_str(), "" | "*") {
+            anyhow::bail!("amf.default_dnn needs an S-NSSAI with an SST from 1 and one DNN");
+        }
+        Ok(smf_selection::ConfiguredDnn {
+            s_nssai: context::SNssai {
+                sst,
+                sd: e.s_nssai.sd,
+            },
+            dnn: e.dnn.clone(),
+        })
+    };
+    entries.iter().map(one).collect()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1070,6 +1099,7 @@ impl AmfApp {
             ctx.plmn_support = plmns;
         }
         ctx.allow_all_subscribed_nssai = amf_section.allow_all_subscribed_nssai.unwrap_or(false);
+        ctx.default_dnn = default_dnns(amf_section.default_dnn.as_deref().unwrap_or_default())?;
         // #2033: the emergency S-NSSAI. SST 0 is no slice (TS 23.501 §5.15.2.2), refused
         // as `plmn_support` refuses it; unset is the default S-NSSAI.
         if let Some(n) = amf_section
@@ -2586,7 +2616,8 @@ mod tests {
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai.yaml",
             "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  emergency:\n    \
-             s_nssai: { sst: 1, sd: 8243 }\n",
+             s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
+             - { s_nssai: { sst: 2 }, dnn: ims }\n",
         );
         AmfApp::new()
             .load_config(path.to_str().expect("utf-8"))
@@ -2611,6 +2642,31 @@ mod tests {
                 .allow_all_subscribed_nssai
         };
         assert!(policy());
+        let default_dnn = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.default_dnn.clone()
+        };
+        let ims = smf_selection::ConfiguredDnn {
+            s_nssai: context::SNssai { sst: 2, sd: None },
+            dnn: "ims".to_string(),
+        };
+        assert_eq!(default_dnn(), vec![ims]);
+        for wrong in [
+            "s_nssai: { sst: 0 }, dnn: ims",
+            "s_nssai: {}, dnn: ims",
+            "s_nssai: { sst: 1 }, dnn: ''",
+            "s_nssai: { sst: 1 }, dnn: '*'",
+            "s_nssai: { sst: 1 }",
+        ] {
+            let yaml = format!("amf:\n  amf_name: amf-2814\n  default_dnn:\n    - {{ {wrong} }}\n");
+            let path = load("nextgcore-amfd-2814-default-dnn.yaml", &yaml);
+            let refused = AmfApp::new()
+                .load_config(path.to_str().expect("utf-8"))
+                .await;
+            remove_fixture(&path);
+            assert!(refused.is_err(), "{wrong}");
+        }
         let path = load(
             "nextgcore-amfd-2794-no-policy.yaml",
             "amf:\n  amf_name: amf-2033\n",
@@ -2621,6 +2677,7 @@ mod tests {
             .expect("loads");
         remove_fixture(&path);
         assert!(!policy());
+        assert_eq!(default_dnn(), vec![]);
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai-sst0.yaml",
             "amf:\n  amf_name: amf-2033\n  emergency:\n    s_nssai: { sst: 0 }\n",

@@ -118,6 +118,8 @@ pub struct SubscribedSmData {
     pub default_5qi: Option<u8>,
     /// ARP priority level from the subscribed default QoS profile.
     pub arp_priority_level: Option<u8>,
+    /// The whole default QoS profile, for the PCF (#2723).
+    pub default_qos: Option<SubscribedDefaultQos>,
     /// The PDU session types of the subscription, its default first; empty when it
     /// states none.
     pub pdu_session_types: Vec<String>,
@@ -130,7 +132,46 @@ pub struct SubscribedSmData {
     pub up_security: Option<crate::up_security::UpSecurity>,
 }
 
+/// `SubscribedDefaultQos` (TS 29.571 §5.5.4.2), read from the subscription and sent to the
+/// PCF as `subsDefQos` (TS 29.512 §4.2.2.6).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribedDefaultQos {
+    #[serde(rename = "5qi")]
+    pub five_qi: u8,
+    pub arp: crate::policy::Arp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority_level: Option<u8>,
+}
+
+impl SubscribedDefaultQos {
+    fn parse(qos: &serde_json::Value) -> Option<Self> {
+        let parsed: Self = serde::Deserialize::deserialize(qos).ok()?;
+        let arp = (1..=15).contains(&parsed.arp.priority_level);
+        let level = parsed.priority_level.is_none_or(|p| (1..=127).contains(&p));
+        (arp && level).then_some(parsed)
+    }
+}
+
+/// The subscribed values that the PCF of a session was told last (#2723). A change of the
+/// subscription is one of these, not a difference to what the PCF authorised.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ToldPcf {
+    /// Uplink and downlink, in bits per second.
+    pub sess_ambr: Option<(u64, u64)>,
+    pub default_qos: Option<SubscribedDefaultQos>,
+}
+
 impl SubscribedSmData {
+    /// What of this goes to the PCF.
+    pub fn for_pcf(&self) -> ToldPcf {
+        ToldPcf {
+            sess_ambr: self.sess_ambr_ul_bps.zip(self.sess_ambr_dl_bps),
+            default_qos: self.default_qos.clone(),
+        }
+    }
+
     /// Whether an IPv4 session is subscribed (#2731), the only type this SMF serves.
     /// IPV4V6 covers it: each of the two is a part of what is allowed.
     pub fn check_ipv4(&self) -> Result<(), SmDataError> {
@@ -376,6 +417,7 @@ pub fn parse_sm_data(
             .as_u64()
             .filter(|p| (1..=15).contains(p))
             .map(|p| p as u8),
+        default_qos: SubscribedDefaultQos::parse(qos),
         pdu_session_types,
         default_ssc_mode,
         ssc_modes,

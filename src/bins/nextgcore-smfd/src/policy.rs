@@ -838,17 +838,21 @@ pub fn xr_5qi_for_dnn(dnn: &str) -> Option<u8> {
     }
 }
 
-/// Outcome of an Npcf_SMPolicyControl operation
+/// Why an Npcf_SMPolicyControl operation has no decision.
 #[derive(Debug)]
 pub enum PolicyError {
-    /// No PCF configured (no PCF_URI env, no NRF) — caller applies the
-    /// documented config-default policy.
-    NotConfigured,
-    /// PCF answered with an error status (policy rejection)
+    /// There is no PCF to ask (#2726).
+    NoPcf(crate::pcf_selection::NoPcf),
+    /// The PCF answered with an error.
     Rejected { status: u16, detail: String },
-    /// Transport-level failure (PCF unreachable / timeout)
+    /// The PCF does not take this SMF's access token (#2728): 401, or 403 with a
+    /// challenge.
+    Unauthorized { status: u16 },
+    /// The request did not reach the PCF.
+    Unreachable(String),
+    /// No answer, or none that can be read.
     Transport(String),
-    /// The PCF is overloaded (TS 29.500 §5.2.7.2: 429, or 503 with Retry-After): the
+    /// The PCF is overloaded (TS 29.500 §5.2.7.2: 429, or 503): the
     /// request may be retried, after `retry_after` when the PCF said (#874).
     Overloaded {
         status: u16,
@@ -859,10 +863,16 @@ pub enum PolicyError {
 impl std::fmt::Display for PolicyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PolicyError::NotConfigured => write!(f, "no PCF configured"),
+            PolicyError::NoPcf(why) => write!(f, "{why}"),
             PolicyError::Rejected { status, detail } => {
                 write!(f, "PCF rejected SM policy: status={status} ({detail})")
             }
+            PolicyError::Unauthorized { status } => write!(
+                f,
+                "the PCF does not accept the access token of this SMF (status={status}): \
+                 check the OAuth2 configuration of both"
+            ),
+            PolicyError::Unreachable(e) => write!(f, "PCF not reached: {e}"),
             PolicyError::Transport(e) => write!(f, "PCF transport failure: {e}"),
             PolicyError::Overloaded {
                 status,
@@ -871,6 +881,119 @@ impl std::fmt::Display for PolicyError {
                 f,
                 "PCF overloaded: status={status}, Retry-After {retry_after:?}"
             ),
+        }
+    }
+}
+
+/// How long the SMF waits before it asks the same PCF once more, without a `Retry-After`.
+const PCF_RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// The longest `Retry-After` that is waited for: a UE waits 16 s for the answer to its
+/// request (T3580, T3581; TS 24.501 Table 10.3.1).
+const PCF_LONGEST_PAUSE: Duration = Duration::from_secs(5);
+
+impl PolicyError {
+    pub(crate) fn of_sending(e: &nextgcore_sbi::error::SbiError) -> Self {
+        use nextgcore_sbi::error::SbiError;
+        match e {
+            // Not sent, as this PCF is overloaded (TS 29.500 §6.4.2).
+            SbiError::OverloadShed(_) => Self::Overloaded {
+                status: 503,
+                retry_after: None,
+            },
+            e if e.may_go_elsewhere("POST") => Self::Unreachable(e.to_string()),
+            e => Self::Transport(e.to_string()),
+        }
+    }
+
+    /// The error that the answer `response` stands for.
+    fn of_answer(response: &nextgcore_sbi::message::SbiResponse) -> Self {
+        let status = response.status;
+        let header = |name: &str| response.http.get_header(name);
+        match status {
+            429 | 503 => Self::Overloaded {
+                status,
+                retry_after: header("Retry-After")
+                    .and_then(|v| v.trim().parse().ok())
+                    .map(Duration::from_secs),
+            },
+            401 => Self::Unauthorized { status },
+            403 if header("WWW-Authenticate").is_some() => Self::Unauthorized { status },
+            _ => Self::Rejected {
+                status,
+                detail: response.http.content.clone().unwrap_or_default(),
+            },
+        }
+    }
+
+    /// Whether the same request may do better a little later, or at another PCF (#2728).
+    fn may_pass(&self) -> bool {
+        matches!(self, Self::Overloaded { .. } | Self::Unreachable(_))
+            || matches!(self, Self::Rejected { status, .. } if *status >= 500)
+    }
+
+    /// How long to wait before the same PCF is asked again. `None` when that is of no
+    /// use, or longer than the UE waits.
+    fn pause(&self) -> Option<Duration> {
+        let pause = match self {
+            Self::Overloaded {
+                retry_after: Some(wait),
+                ..
+            } => *wait,
+            Self::Unreachable(_) => return None,
+            _ => PCF_RETRY_PAUSE,
+        };
+        (pause <= PCF_LONGEST_PAUSE).then_some(pause)
+    }
+
+    /// The application error and the 5GSM cause for a request that the PCF refuses by its
+    /// policy (TS 29.512 Table 5.7.3-1, TS 29.502 Table 6.1.7.3-1). `None` for a failure,
+    /// which says nothing about the subscriber (#2728).
+    pub fn refusal(&self) -> Option<(&'static str, u8)> {
+        let Self::Rejected { status, detail } = self else {
+            return None;
+        };
+        let problem: serde_json::Value = serde_json::from_str(detail).unwrap_or_default();
+        let by_subscription = (
+            "SUBSCRIPTION_DENIED",
+            gsm_cause::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED,
+        );
+        let no_resources = gsm_cause::INSUFFICIENT_RESOURCES_FOR_SPECIFIC_SLICE;
+        match (status, problem["cause"].as_str()) {
+            (403, Some("EXCEEDED_UE_SLICE_DATA_RATE")) => {
+                Some(("EXCEEDED_UE_SLICE_DATA_RATE", no_resources))
+            }
+            (403, Some("EXCEEDED_SLICE_DATA_RATE")) => {
+                Some(("EXCEEDED_SLICE_DATA_RATE", no_resources))
+            }
+            (403, Some("LATE_OVERLAPPING_REQUEST")) => Some((
+                "LATE_OVERLAPPING_REQUEST",
+                gsm_cause::REQUEST_REJECTED_UNSPECIFIED,
+            )),
+            (403, _) => Some(by_subscription),
+            (400, Some("USER_UNKNOWN" | "ERROR_INITIAL_PARAMETERS" | "ERROR_TRIGGER_EVENT")) => {
+                Some(by_subscription)
+            }
+            _ => None,
+        }
+    }
+
+    /// The status and application error for the AMF, and the 5GSM cause for the UE, of a
+    /// session that is not established.
+    ///
+    /// 504 also for an overloaded PCF: a 503 would say that this SMF is overloaded, and
+    /// the AMF would hold back its other requests too (TS 29.500 §6.4.2).
+    pub fn of_create(&self) -> (u16, &'static str, u8) {
+        if let Some((cause, gsm)) = self.refusal() {
+            return (403, cause, gsm);
+        }
+        match self {
+            Self::NoPcf(_) | Self::Unreachable(_) | Self::Transport(_) => {
+                (504, "PEER_NOT_RESPONDING", gsm_cause::NETWORK_FAILURE)
+            }
+            Self::Overloaded { .. } => (504, "NETWORK_FAILURE", gsm_cause::INSUFFICIENT_RESOURCES),
+            Self::Rejected { .. } | Self::Unauthorized { .. } => {
+                (504, "NETWORK_FAILURE", gsm_cause::NETWORK_FAILURE)
+            }
         }
     }
 }
@@ -896,138 +1019,6 @@ impl PcfEndpoint {
             nextgcore_sbi::security::sbi_peer_client_config(&self.host, self.port),
             Some(nextgcore_sbi::types::NfType::Pcf),
         )
-    }
-}
-
-/// Resolve the PCF endpoint for a new SM policy association: the first of
-/// [`resolve_pcf_endpoints`].
-pub async fn resolve_pcf_endpoint() -> Option<PcfEndpoint> {
-    resolve_pcf_endpoints().await.into_iter().next()
-}
-
-/// The PCFs known now: the one of the `PCF_URI` env var, else those NRF discovery gives
-/// (GET /nnrf-disc/v1/nf-instances?target-nf-type=PCF&requester-nf-type=SMF), by
-/// priority and capacity (#2919). One whose profile has no address is left out.
-pub async fn resolve_pcf_endpoints() -> Vec<PcfEndpoint> {
-    if let Ok(uri) = std::env::var("PCF_URI") {
-        if let Some((host, port)) = split_host_port(&uri) {
-            return vec![PcfEndpoint {
-                host,
-                port,
-                ..Default::default()
-            }];
-        }
-        log::warn!("PCF_URI '{uri}' is not a valid URI — ignoring");
-    }
-    discover_pcf_endpoints().await.unwrap_or_default()
-}
-
-/// The PCFs the NRF gives; `None` when it does not answer the discovery.
-async fn discover_pcf_endpoints() -> Option<Vec<PcfEndpoint>> {
-    let nrf_uri = nextgcore_sbi::context::global_context()
-        .get_nrf_uri()
-        .await?;
-    // #1617: the NRF client TLS for an https NRF URI or the production profile.
-    let client = crate::kept_client::kept_client(
-        nextgcore_sbi::nrf_tls::nrf_client_config_for_uri(&nrf_uri)?,
-        None,
-    );
-    let resp = client
-        .get("/nnrf-disc/v1/nf-instances?target-nf-type=PCF&requester-nf-type=SMF")
-        .await
-        .ok()?;
-    if resp.status != 200 {
-        log::warn!("NRF PCF discovery returned status {}", resp.status);
-        return None;
-    }
-    let body: serde_json::Value = serde_json::from_str(resp.http.content.as_deref()?).ok()?;
-    let instances = body.get("nfInstances")?.as_array()?;
-    // #1518: every PCF discovered, with the sets it belongs to, for the
-    // sm-policy-notify admission (`pcf_may_notify_for`): a PCF of the association's
-    // set may notify in place of the one the SMF bound to (TS 23.501 §5.21.3.2).
-    remember_discovered_pcfs(
-        instances,
-        nextgcore_sbi::context::search_result_validity(&body),
-    )
-    .await;
-    let ordered = nextgcore_sbi::selection::order_profiles(
-        instances,
-        "npcf-smpolicycontrol",
-        nextgcore_sbi::selection::Among::ByCapacity,
-    );
-    Some(ordered.into_iter().filter_map(pcf_endpoint_of).collect())
-}
-
-/// Where the PCF of an NRF profile serves Npcf_SMPolicyControl.
-fn pcf_endpoint_of(inst: &serde_json::Value) -> Option<PcfEndpoint> {
-    // #1324: the smpolicycontrol endpoint's address (IPv4 or IPv6), else the PCF's
-    // (IPv4, IPv6, FQDN).
-    let host = nextgcore_sbi::nf_addressing::service_host(
-        inst,
-        inst.get("nfServices")
-            .and_then(|s| s.as_array())
-            .and_then(|svcs| {
-                svcs.iter().find(|s| {
-                    s.get("serviceName").and_then(|n| n.as_str()) == Some("npcf-smpolicycontrol")
-                })
-            }),
-    )?;
-    let port = inst
-        .get("nfServices")
-        .and_then(|s| s.as_array())
-        .and_then(|svcs| {
-            svcs.iter().find(|s| {
-                s.get("serviceName").and_then(|n| n.as_str()) == Some("npcf-smpolicycontrol")
-            })
-        })
-        .and_then(|s| s.get("ipEndPoints"))
-        .and_then(|e| e.as_array())
-        .and_then(|e| e.first())
-        .and_then(|e| e.get("port"))
-        .and_then(|p| p.as_u64())
-        .map(|p| p as u16)
-        .unwrap_or(7777);
-    Some(PcfEndpoint {
-        host,
-        port,
-        nf_instance_id: inst
-            .get("nfInstanceId")
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
-        nf_set_ids: nextgcore_sbi::context::NfInstance::set_ids_from_profile(inst),
-    })
-}
-
-/// Record each discovered PCF profile's instance id and NF sets in the SBI NF cache
-/// for `validity` (#1518), so the sm-policy-notify admission can tell whether a
-/// notifying PCF belongs to a session's recorded set. Only the identity is cached:
-/// the entry has no services, so no endpoint selection picks it. An entry that
-/// already carries services (put there by some other discovery) only has its sets
-/// refreshed (#1717 review), so it is never replaced by this thinner one.
-async fn remember_discovered_pcfs(instances: &[serde_json::Value], validity: Duration) {
-    let ctx = nextgcore_sbi::context::global_context();
-    for profile in instances {
-        let Some(id) = profile
-            .get("nfInstanceId")
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-        else {
-            continue;
-        };
-        let mut instance = nextgcore_sbi::context::NfInstance::new(
-            normalized_instance_id(id),
-            nextgcore_sbi::types::NfType::Pcf,
-        );
-        instance.nf_set_ids = nextgcore_sbi::context::NfInstance::set_ids_from_profile(profile);
-        let instance = match ctx.get_nf_instance(&instance.id).await {
-            Some(mut known) if !known.services.is_empty() => {
-                known.nf_set_ids = instance.nf_set_ids;
-                known
-            }
-            _ => instance,
-        };
-        ctx.add_nf_instance_with_validity(instance, validity).await;
     }
 }
 
@@ -1293,7 +1284,7 @@ fn nsacf_serving(
 /// not known. With neither, "the NF can serve any S-NSSAI". An ExtSnssai entry (TS
 /// 29.571 §5.4.5.1) serves it with the same SST and the same SD (none with none), or
 /// any SD when `wildcardSd` is set, or an SD inside one of its `sdRanges`.
-fn profile_serves_snssai(
+pub(crate) fn profile_serves_snssai(
     profile: &serde_json::Value,
     plmn: Option<(&str, &str)>,
     sst: u8,
@@ -1659,7 +1650,10 @@ pub struct SmPolicyCreateContext<'a> {
     /// input for it, and it is this leg that supplies it. Omitting it, as this
     /// request did before #310, left the PCF unable to bound its authorisation by
     /// the subscription at all.
-    pub subs_sess_ambr: Option<&'a crate::udm::SubscribedSmData>,
+    ///
+    /// `subsDefQos` comes from it too (#2723): the PCF gets it always, except for an
+    /// emergency session (§4.2.2.6), which has no subscription here.
+    pub subscribed: Option<&'a crate::udm::SubscribedSmData>,
     /// `3gpp-Sbi-Origination-Timestamp` for the create (TS 29.512 §4.2.2.2,
     /// §4.2.7), forwarded from the CreateSMContext request; see
     /// [`origination_timestamp_for_create`]. `None` sends no header.
@@ -1767,11 +1761,59 @@ pub const FEATURE_QOS_MONITORING: u32 = 24;
 /// TS 29.512 Table 5.8-1 feature 73, PacketDelayFailureReport.
 pub const FEATURE_PACKET_DELAY_FAILURE_REPORT: u32 = 73;
 
+/// Create the SM policy association at one of `pcfs`, the first if it can: the decision and
+/// the PCF that has the association (#2728).
+///
+/// A PCF that is overloaded, fails or cannot be reached is asked once more, or another one
+/// is asked if there is one. After a 502 or 504 that is not done at another PCF: they come
+/// from a proxy, and the PCF behind it may have created the association, which a repeat
+/// there replaces (TS 29.512 §4.2.7).
+pub async fn sm_policy_create_at_one_of(
+    pcfs: &[PcfEndpoint],
+    ctx: &SmPolicyCreateContext<'_>,
+) -> Result<(PolicyDecision, PcfIdentity), PolicyError> {
+    let Some(first) = pcfs.first() else {
+        return Err(PolicyError::NoPcf(crate::pcf_selection::NoPcf::NoneListed));
+    };
+    let e = match create_at(first, ctx).await {
+        Err(e) if e.may_pass() => e,
+        done => return done,
+    };
+    let by_a_proxy = matches!(&e, PolicyError::Rejected { status, .. }
+        if matches!(status, 502 | 504));
+    let next = match pcfs.get(1).filter(|_| !by_a_proxy) {
+        Some(other) => other,
+        None => {
+            let Some(pause) = e.pause() else {
+                return Err(e);
+            };
+            tokio::time::sleep(pause).await;
+            first
+        }
+    };
+    log::warn!(
+        "SM policy create at the PCF {}: {e}; sent to {}",
+        nextgcore_sbi::uri_encode::uri_authority(&first.host, first.port),
+        nextgcore_sbi::uri_encode::uri_authority(&next.host, next.port),
+    );
+    create_at(next, ctx).await
+}
+
 /// Npcf_SMPolicyControl_Create (POST /npcf-smpolicycontrol/v1/sm-policies)
+#[cfg(test)]
 pub async fn sm_policy_create(
     pcf: &PcfEndpoint,
     ctx: &SmPolicyCreateContext<'_>,
 ) -> Result<PolicyDecision, PolicyError> {
+    create_at(pcf, ctx).await.map(|(decision, _)| decision)
+}
+
+/// Npcf_SMPolicyControl_Create (POST /npcf-smpolicycontrol/v1/sm-policies) at `pcf`, or
+/// where it redirects to.
+async fn create_at(
+    pcf: &PcfEndpoint,
+    ctx: &SmPolicyCreateContext<'_>,
+) -> Result<(PolicyDecision, PcfIdentity), PolicyError> {
     let ip = ctx.ue_ipv4;
     let mut slice_info = serde_json::json!({ "sst": ctx.sst });
     if let Some(sd) = ctx.sd {
@@ -1808,28 +1850,24 @@ pub async fn sm_policy_create(
     // Session-AMBR from (TS 29.512 §4.2.2.5). Absent when the UDM leg is off or the
     // subscription states no AMBR, in which case the PCF bounds by nothing — the
     // pre-#310 behaviour, now the documented fallback rather than the only case.
-    if let Some(ambr) = ctx.subs_sess_ambr.and_then(subs_sess_ambr_json) {
+    if let Some(ambr) = ctx.subscribed.and_then(subs_sess_ambr_json) {
         body["subsSessAmbr"] = ambr;
     }
-
-    let mut request =
-        nextgcore_sbi::message::SbiRequest::post(crate::sm_policy_association::SM_POLICIES_PATH)
-            .with_json_body(&body)
-            .map_err(|e| PolicyError::Transport(e.to_string()))?;
-    if let Some(ts) = ctx.origination_timestamp {
-        request = request.with_header(ORIGINATION_TIMESTAMP_HEADER, ts);
+    if let Some(qos) = ctx.subscribed.and_then(|s| s.default_qos.as_ref()) {
+        body["subsDefQos"] = serde_json::json!(qos);
     }
-    let resp = pcf
-        .client()
-        .send_request(request)
-        .await
-        .map_err(|e| PolicyError::Transport(e.to_string()))?;
+
+    let header = ctx
+        .origination_timestamp
+        .map(|ts| (ORIGINATION_TIMESTAMP_HEADER, ts.to_string()));
+    let path = crate::sm_policy_association::SM_POLICIES_PATH;
+    let answered = crate::sm_policy_association::send(pcf, path, &body, header).await;
+    let (resp, moved) = answered.map_err(|failed| failed.why)?;
+    // The PCF that has the association now.
+    let pcf = moved.map_or_else(|| pcf.clone(), |(to, _)| to);
 
     if resp.status != 201 && resp.status != 200 {
-        return Err(PolicyError::Rejected {
-            status: resp.status,
-            detail: resp.http.content.clone().unwrap_or_default(),
-        });
+        return Err(PolicyError::of_answer(&resp));
     }
 
     let json: serde_json::Value = resp
@@ -1864,16 +1902,17 @@ pub async fn sm_policy_create(
         sm_policy_id,
         (&answered_by.0, answered_by.1),
     );
-    Ok(PolicyDecision {
+    let decision = PolicyDecision {
         sm_policy_uri: Some(uri),
         ..parse_sm_policy_decision(sm_policy_id, &json)
-    })
+    };
+    Ok((decision, pcf.identity()))
 }
 
 /// Npcf_SMPolicyControl_Update
 /// (POST /npcf-smpolicycontrol/v1/sm-policies/{id}/update)
 ///
-/// `subs_sess_ambr` carries the NEW subscribed session-AMBR alongside an
+/// `subscribed` carries the NEW subscribed session-AMBR alongside an
 /// `SE_AMBR_CH` trigger (#310, TS 29.512 §5.6.2.5 `SmPolicyUpdateContextData`).
 /// Reporting the trigger without the value would tell the PCF that the datum it
 /// cannot read changed, and nothing more — which is why the pre-#310 arm on the PCF
@@ -1891,7 +1930,7 @@ pub async fn sm_policy_update(
     association: &SmPolicyAssociation,
     triggers: &[&str],
     ue_init_res_req: Option<serde_json::Value>,
-    subs_sess_ambr: Option<&crate::udm::SubscribedSmData>,
+    subscribed: Option<&crate::udm::SubscribedSmData>,
 ) -> Result<serde_json::Value, PolicyError> {
     let mut body = serde_json::json!({
         "repPolicyCtrlReqTriggers": triggers,
@@ -1899,9 +1938,29 @@ pub async fn sm_policy_update(
     if let Some(req) = ue_init_res_req {
         body["ueInitResReq"] = req;
     }
-    if let Some(ambr) = subs_sess_ambr.and_then(subs_sess_ambr_json) {
+    let reports = |trigger| triggers.contains(&trigger);
+    let ambr = subscribed.filter(|_| reports("SE_AMBR_CH"));
+    if let Some(ambr) = ambr.and_then(subs_sess_ambr_json) {
         body["subsSessAmbr"] = ambr;
     }
+    // #2723, TS 29.512 §4.2.4.5.
+    let qos = subscribed.filter(|_| reports("DEF_QOS_CH"));
+    if let Some(qos) = qos.and_then(|s| s.default_qos.as_ref()) {
+        body["subsDefQos"] = serde_json::json!(qos);
+    }
+    // #2728: once more, as the create. Another PCF of its set was asked already.
+    let e = match post_sm_policy_update(association, &body).await {
+        Err(e) if e.may_pass() => e,
+        done => return done,
+    };
+    let Some(pause) = e.pause() else {
+        return Err(e);
+    };
+    log::warn!(
+        "SM policy {}: update not taken: {e}; sent again in {pause:?}",
+        association.sm_policy_id
+    );
+    tokio::time::sleep(pause).await;
     post_sm_policy_update(association, &body).await
 }
 
@@ -1942,10 +2001,7 @@ pub async fn post_sm_policy_update(
 ) -> Result<serde_json::Value, PolicyError> {
     let resp = association.post("update", body).await?;
     if resp.status != 200 {
-        return Err(PolicyError::Rejected {
-            status: resp.status,
-            detail: resp.http.content.clone().unwrap_or_default(),
-        });
+        return Err(PolicyError::of_answer(&resp));
     }
     let json: serde_json::Value = resp
         .http
@@ -3693,7 +3749,7 @@ mod tests {
             ue_ipv4: [10, 45, 0, 2],
             notification_uri:
                 "http://127.0.0.1:9/nsmf-callback/v1/1/sm-policy-notify/0123456789abcdef",
-            subs_sess_ambr: None,
+            subscribed: None,
             origination_timestamp: None,
             ..Default::default()
         };
@@ -3809,7 +3865,7 @@ mod tests {
             sd: None,
             ue_ipv4: [10, 45, 0, 98],
             notification_uri: "http://127.0.0.1:9/cb",
-            subs_sess_ambr: None,
+            subscribed: None,
             origination_timestamp: origination.as_deref(),
             ..Default::default()
         };
@@ -3908,7 +3964,7 @@ mod tests {
             sd: Some("010203"),
             ue_ipv4: [10, 45, 0, 4],
             notification_uri: "http://127.0.0.1:9/cb",
-            subs_sess_ambr: Some(&both),
+            subscribed: Some(&both),
             origination_timestamp: None,
             ..Default::default()
         };
@@ -3939,7 +3995,7 @@ mod tests {
             sm_policy_create(
                 &pcf,
                 &SmPolicyCreateContext {
-                    subs_sess_ambr: Some(&half),
+                    subscribed: Some(&half),
                     ..base
                 },
             )
@@ -3957,7 +4013,7 @@ mod tests {
             sm_policy_create(
                 &pcf,
                 &SmPolicyCreateContext {
-                    subs_sess_ambr: None,
+                    subscribed: None,
                     ..base
                 },
             )
@@ -4025,14 +4081,14 @@ mod tests {
             sd: None,
             ue_ipv4: [10, 45, 0, 3],
             notification_uri: "http://127.0.0.1:9/cb",
-            subs_sess_ambr: None,
+            subscribed: None,
             origination_timestamp: None,
             ..Default::default()
         };
         let res = tokio::time::timeout(Duration::from_secs(8), sm_policy_create(&pcf, &ctx))
             .await
             .expect("bounded");
-        assert!(matches!(res, Err(PolicyError::Transport(_))));
+        assert!(matches!(res, Err(PolicyError::Unreachable(_))));
     }
 
     // ------------------- Nnsacf_NSAC PDU-session admission ----------------

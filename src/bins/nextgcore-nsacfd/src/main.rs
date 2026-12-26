@@ -2675,9 +2675,13 @@ fn split_uri(uri: &str) -> Option<(String, u16, String)> {
     }
 }
 
-/// POST one notification body to a subscriber with bounded timeouts.
-/// Whether it was taken.
-async fn deliver_notification(notification_uri: String, body: serde_json::Value) -> bool {
+/// POST one notification body to a subscriber with bounded timeouts. Whether it was
+/// taken.
+async fn deliver_notification(
+    callback: nextgcore_sbi::callback::Callback,
+    notification_uri: String,
+    body: serde_json::Value,
+) -> bool {
     let Some((host, port, path)) = split_uri(&notification_uri) else {
         log::warn!(
             "Invalid notificationUri '{notification_uri}'",
@@ -2693,7 +2697,7 @@ async fn deliver_notification(notification_uri: String, body: serde_json::Value)
     // Slice-event-exposure notifications are consumed by AMFs; attach an
     // NRF-issued token when OAuth2 enforcement is on (no-op otherwise).
     let client = attach_oauth2(client, NfType::Amf);
-    let taken = match client.post_json(&path, &body).await {
+    let taken = match client.notify_json(callback, &path, &body).await {
         Ok(resp) if resp.status == 204 || resp.is_success() => {
             log::debug!(
                 "Notification delivered to {notification_uri}",
@@ -2726,7 +2730,12 @@ async fn deliver_notification(notification_uri: String, body: serde_json::Value)
 
 /// [`deliver_notification`] to the EAC callback `uri` of the AMF `nf_id`.
 async fn notify_eac(nf_id: String, uri: String, body: serde_json::Value) {
-    let taken = deliver_notification(uri.clone(), body).await;
+    let taken = deliver_notification(
+        nextgcore_sbi::callback::Callback::NNSACF_EAC,
+        uri.clone(),
+        body,
+    )
+    .await;
     let now = nextgcore_sbi::datetime::now_epoch_secs();
     with_nsacf_context(|c| c.eac_notified(&nf_id, &uri, taken, now));
 }
@@ -2854,7 +2863,11 @@ fn spawn_reports(due: context::DueReports) {
     if let Some(ref cid) = due.notify_correlation_id {
         body["notifyCorrelationId"] = serde_json::json!(cid);
     }
-    tokio::spawn(deliver_notification(due.notification_uri.clone(), body));
+    tokio::spawn(deliver_notification(
+        nextgcore_sbi::callback::Callback::NNSACF_SLICE_EVENT,
+        due.notification_uri.clone(),
+        body,
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -4131,7 +4144,14 @@ nsacf:
             .start(move |req: SbiRequest| {
                 let tx = tx.clone();
                 async move {
-                    let _ = tx.send(req.http.content.unwrap_or_default());
+                    let body = req.http.content.clone().unwrap_or_default();
+                    let kind = if body.contains("eacModeList") {
+                        "Nnsacf_NSAC_eacNotification"
+                    } else {
+                        "Nnsacf_SliceEventExposure_eventReport"
+                    };
+                    nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
+                    let _ = tx.send(body);
                     SbiResponse::with_status(204)
                 }
             })
@@ -4324,7 +4344,14 @@ nsacf:
             .start(move |req: SbiRequest| {
                 let tx = tx.clone();
                 async move {
-                    let _ = tx.send(req.http.content.unwrap_or_default());
+                    let body = req.http.content.clone().unwrap_or_default();
+                    let kind = if body.contains("eacModeList") {
+                        "Nnsacf_NSAC_eacNotification"
+                    } else {
+                        "Nnsacf_SliceEventExposure_eventReport"
+                    };
+                    nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
+                    let _ = tx.send(body);
                     SbiResponse::with_status(204)
                 }
             })

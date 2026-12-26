@@ -707,7 +707,14 @@ async fn post_report(sub: &AnalyticsSubscription, body: &Value) -> Outcome {
         log::warn!("dispatch: invalid notificationUri '{uri}' for sub={id}");
         return Outcome::Failed;
     };
-    match notify_client(&host, port).post_json(&path, body).await {
+    match notify_client(&host, port)
+        .notify_json(
+            nextgcore_sbi::callback::Callback::NNWDAF_EVENTS,
+            &path,
+            body,
+        )
+        .await
+    {
         Ok(resp) if resp.is_success() => {
             log::debug!("dispatch: notification delivered sub={id} uri={uri}");
             Outcome::Taken
@@ -827,7 +834,14 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
         };
 
         let client = notify_client(&host, port);
-        match client.post_json(&path, &body).await {
+        match client
+            .notify_json(
+                nextgcore_sbi::callback::Callback::NNWDAF_ML_MODEL_PROVISION,
+                &path,
+                &body,
+            )
+            .await
+        {
             Ok(resp) if resp.is_success() => {
                 log::info!(
                     "MLModelProvision: model v{} provisioned sha256={} sub={}",
@@ -887,7 +901,14 @@ async fn notify_termination(
         return true;
     };
     let body = build_termination_callback_body(sub, cause);
-    match notify_client(&host, port).post_json(&path, &body).await {
+    match notify_client(&host, port)
+        .notify_json(
+            nextgcore_sbi::callback::Callback::NNWDAF_EVENTS,
+            &path,
+            &body,
+        )
+        .await
+    {
         Ok(resp) if resp.is_success() => {
             log::info!(
                 "dispatch: termination notified sub={id} cause={}",
@@ -1892,6 +1913,10 @@ mod ml_prov_version_tests {
             .start(move |req: SbiRequest| {
                 let sink = sink.clone();
                 async move {
+                    nextgcore_sbi::test_support::assert_callback(
+                        &req,
+                        Some("Nnwdaf_MLModelProvision_myNotification"),
+                    );
                     if let Some(v) = req
                         .http
                         .content

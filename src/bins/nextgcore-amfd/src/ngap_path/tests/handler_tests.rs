@@ -4769,7 +4769,7 @@ async fn racs_ue_with_cuc_in_flight(server: &mut NgapServer, ue: u64, ran: u32) 
 ///
 /// Revert-verified: committing the ID when the CUC is built leaves the Accept
 /// without IE 0x67; without T3550 on the update Accept the Complete delivers
-/// nothing; without the TMSI check the Complete adopts a zero 5G-TMSI.
+/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registration_aborting_a_racs_cuc_carries_the_id_in_the_accept() {
     let _racs = crate::racs::tests::guard();
@@ -4808,7 +4808,8 @@ async fn a_registration_aborting_a_racs_cuc_carries_the_id_in_the_accept() {
     assert_eq!(s.retx.as_ref().map(|r| r.timer), Some(NasProcTimer::T3550));
     assert!(!s.amf_ue.ue_radio_capability_id_known_to_ue);
 
-    let guti = s.amf_ue.current_guti.clone();
+    let guti = s.amf_ue.next_guti.clone();
+    assert_ne!(s.amf_ue.current_guti, guti);
 
     let complete = ue_protect(&[0x7E, 0x00, message_type::REGISTRATION_COMPLETE], 1);
     server
@@ -4823,7 +4824,7 @@ async fn a_registration_aborting_a_racs_cuc_carries_the_id_in_the_accept() {
     assert!(s.retx.is_none(), "T3550 stopped");
     assert_eq!(
         s.amf_ue.current_guti, guti,
-        "an Accept with no new 5G-GUTI leaves the UE's 5G-GUTI as it was"
+        "and the new 5G-GUTI of the Accept (#2801)"
     );
     assert!(
         configuration_update_commands_in(take_sent_ngap(&mut server)).is_empty(),

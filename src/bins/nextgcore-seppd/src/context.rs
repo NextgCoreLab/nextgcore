@@ -412,6 +412,8 @@ pub struct SeppContext {
     /// The port where NFs reach this SEPP, for the telescopic FQDNs that it writes into
     /// messages; `None` when it writes none (`--telescopic-fqdn`)
     pub telescopic_port: Option<u16>,
+    /// What the peers do not get to know of this PLMN (`--hide-domain`, `--hide-network`)
+    pub topology: Option<Arc<crate::topology::Hiding>>,
     /// Which PLMN IDs each peer SEPP may represent (`--peer-plmn`)
     pub peer_policy: PeerPolicy,
     /// Peer SEPP node list (by ID)
@@ -442,6 +444,7 @@ impl SeppContext {
             serving_plmn_ids: Vec::new(),
             originating_plmn: None,
             telescopic_port: None,
+            topology: None,
             peer_policy: PeerPolicy::default(),
             peer_list: RwLock::new(HashMap::new()),
             assoc_list: RwLock::new(HashMap::new()),

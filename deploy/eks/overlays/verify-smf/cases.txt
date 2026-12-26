@@ -115,3 +115,14 @@ edge-dns refused_dns=198\.51\.100\.53
 usage features=110 threshold=5000
 usage reported=5100,5100 next_threshold=3000
 usage rest=700
+# pcf-choice (#2725 #2726 #2728): requests at the first PCF, which serves another DNN, and at the second; an NRF
+# that answers 503 for a DNN it was asked for before and for another one; no PCF for a DNN; a PCF that is
+# overloaded once, that fails twice, and that refuses.
+pcf-choice internet=201/EST-ACCEPT at=0/1 ims=201/EST-ACCEPT at_ims=1/0
+pcf-choice nrf=fails known=201/EST-ACCEPT at=0/1 unknown=504/EST-REJECT-38 at_unknown=0/0
+pcf-choice none=504/EST-REJECT-38 at_none=0/0
+pcf-choice busy=201/EST-ACCEPT at_busy=0/2 broken=504/EST-REJECT-38 at_broken=0/2 denied=403/EST-REJECT-29 at_denied=0/1
+# default-qos (#2723): 5QI, ARP priority level and pre-emption in subsDefQos, first and after a change.
+default-qos create=9/8/NOT_PREEMPT
+default-qos notified=204 triggers=DEF_QOS_CH subscribed=8/5/MAY_PREEMPT command=1
+default-qos again=204 updates=0
