@@ -1064,7 +1064,7 @@ const NNEF_EVENT_TO_MONITORING_TYPE: &[(&str, &str)] = &[
 ///
 /// The body is translated into the T8 shape and handed to the one subscription
 /// handler, so the failure semantics, the anyUE guard and the target resolution are
-/// shared rather than reimplemented. An `eventId` outside
+/// shared rather than reimplemented. An `event` outside
 /// [`NNEF_EVENT_TO_MONITORING_TYPE`] is refused with `501` naming it, rather than
 /// accepted for an event that will never fire.
 async fn handle_nnef_event_exposure_create(request: &SbiRequest) -> SbiResponse {
@@ -1076,8 +1076,9 @@ async fn handle_nnef_event_exposure_create(request: &SbiRequest) -> SbiResponse 
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
 
-    // TS 29.591 mandatory IEs: notifUri, notifId, and at least one nefEventSubs
-    // entry carrying an eventId.
+    // TS 29.591 `NefEventExposureSubsc` mandatory IEs: notifUri, notifId and
+    // eventsSubs; `NefEventSubs` mandatory IE: event. The legacy names nefEventSubs
+    // and eventId are still read for one release, for callers built against them.
     let notif_uri = match data.get("notifUri").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => return send_bad_request("notifUri is mandatory", Some("MANDATORY_IE_MISSING")),
@@ -1086,11 +1087,12 @@ async fn handle_nnef_event_exposure_create(request: &SbiRequest) -> SbiResponse 
         Some(s) if !s.is_empty() => s.to_string(),
         _ => return send_bad_request("notifId is mandatory", Some("MANDATORY_IE_MISSING")),
     };
-    let subs = match data.get("nefEventSubs").and_then(|v| v.as_array()) {
+    let subs_value = data.get("eventsSubs").or_else(|| data.get("nefEventSubs"));
+    let subs = match subs_value.and_then(|v| v.as_array()) {
         Some(a) if !a.is_empty() => a,
         _ => {
             return send_bad_request(
-                "nefEventSubs is mandatory and must be non-empty",
+                "eventsSubs is mandatory and must be non-empty",
                 Some("MANDATORY_IE_MISSING"),
             )
         }
@@ -1102,15 +1104,16 @@ async fn handle_nnef_event_exposure_create(request: &SbiRequest) -> SbiResponse 
         return send_error(
             501,
             "Not Implemented",
-            "this NEF serves one event per subscription; send one nefEventSubs entry",
+            "this NEF serves one event per subscription; send one eventsSubs entry",
             Some("UNSUPPORTED_REQUEST"),
         );
     }
-    let event_id = match subs[0].get("eventId").and_then(|v| v.as_str()) {
+    let event = subs[0].get("event").or_else(|| subs[0].get("eventId"));
+    let event_id = match event.and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s,
         _ => {
             return send_bad_request(
-                "nefEventSubs[0].eventId is mandatory",
+                "eventsSubs[0].event is mandatory",
                 Some("MANDATORY_IE_MISSING"),
             )
         }
@@ -8320,6 +8323,86 @@ mod tests {
                 "a body with no {missing} must be rejected"
             );
         }
+    }
+
+    /// **Issue #3019.** A consumer that follows TS 29.591 is served.
+    ///
+    /// The bodies here are written from the `NefEventExposureSubsc` schema
+    /// (`notifUri`, `notifId`, `eventsSubs` required) and `NefEventSubs` (`event`
+    /// required), not from this handler's field names. The create handler read only
+    /// the legacy `nefEventSubs`/`eventId`, so a conformant body got `400
+    /// MANDATORY_IE_MISSING`. The legacy names are still accepted for one release.
+    #[test]
+    fn nnef_event_exposure_accepts_spec_field_names() {
+        let _guard = lock_globals();
+        reset_context();
+        set_producers(None, None);
+
+        let post = |body: &serde_json::Value| {
+            block_on(nef_sbi_request_handler(
+                SbiRequest::post("/nnef-eventexposure/v1/subscriptions")
+                    .with_json_body(body)
+                    .expect("serialize"),
+            ))
+        };
+
+        // The spec-named body must be created, not refused as missing an IE.
+        let spec_body = serde_json::json!({
+            "notifUri": "http://af.example.com:8080/notifications",
+            "notifId": "af-spec-1",
+            "eventsSubs": [{ "event": "LOCATION_REPORT", "supi": "imsi-001010000000001" }],
+        });
+        let created = post(&spec_body);
+        assert_eq!(
+            created.status,
+            201,
+            "a body built from the TS 29.591 schema must be served, got {} {:?}",
+            created.status,
+            created.http.content
+        );
+        let location = created
+            .http
+            .get_header("location")
+            .expect("201 must carry Location")
+            .clone();
+        let sub_id = location.rsplit('/').next().unwrap().to_string();
+        let delete = SbiRequest::delete(format!("/nnef-eventexposure/v1/subscriptions/{sub_id}"));
+        assert_eq!(block_on(nef_sbi_request_handler(delete)).status, 204);
+
+        // An event outside the served set is still refused by name, now under the
+        // spec field names.
+        let mut unsupported = spec_body.clone();
+        unsupported["eventsSubs"] = serde_json::json!([
+            { "event": "PDN_CONNECTIVITY_STATUS", "supi": "imsi-001010000000001" }
+        ]);
+        let refused = post(&unsupported);
+        assert_eq!(refused.status, 501);
+        assert!(
+            refused
+                .http
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("PDN_CONNECTIVITY_STATUS"),
+            "the refusal must name the event"
+        );
+
+        // NefEventSubs.event is mandatory under the spec name.
+        let mut no_event = spec_body.clone();
+        no_event["eventsSubs"] = serde_json::json!([{ "supi": "imsi-001010000000001" }]);
+        assert_eq!(
+            post(&no_event).status,
+            400,
+            "an eventsSubs entry with no event must be rejected"
+        );
+
+        // The legacy names are still accepted for one release.
+        let legacy = serde_json::json!({
+            "notifUri": "http://af.example.com:8080/notifications",
+            "notifId": "af-legacy-1",
+            "nefEventSubs": [{ "eventId": "LOCATION_REPORT", "supi": "imsi-001010000000001" }],
+        });
+        assert_eq!(post(&legacy).status, 201, "the legacy names must still be accepted");
     }
 
     /// **Issue #111, criterion 4.** A monitoring create whose southbound producer

@@ -21,7 +21,8 @@ the machinery to serve something already existed. `POST/DELETE /nnef-eventexposu
 now exists.
 
 **It is one subscription, not two.** `handle_nnef_event_exposure_create` validates the TS 29.591
-mandatory IEs (`notifUri`, `notifId`, `nefEventSubs[].eventId`), maps the event onto the equivalent
+mandatory IEs (`notifUri`, `notifId`, `eventsSubs`, and `eventsSubs[].event`, the TS 29.591 names;
+the legacy `nefEventSubs[].eventId` is still read for one release), maps the event onto the equivalent
 TS 29.122 MonitoringType, and hands the translated body to the **same** create handler, which is now
 parameterised on a `NorthboundApi`. That parameterisation is the point: the failure semantics below,
 the anyUE guard from #110 and the target resolution apply to both APIs by construction rather than by
