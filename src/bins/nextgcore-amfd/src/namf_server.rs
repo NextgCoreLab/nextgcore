@@ -28,6 +28,7 @@ use crate::context::{
     UeContextTransferState, UeN1N2InfoSubscription, UnsupportedAreaKind, EBI_ASSIGNABLE,
     NEXTGCORE_INVALID_POOL_ID,
 };
+use crate::event_targets::{registered_targets, EventUe};
 use crate::mobility_restrictions;
 use crate::namf_handler::{
     self, AccessType, DeregistrationData, DeregistrationReason, N1N2MessageTransferCause,
@@ -1287,6 +1288,7 @@ fn handle_sdm_notify_callback(
     let rat = crate::sbi_path::serving_rat_type(&ue);
     // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR or service area.
     let mut report = None;
+    let mut groups_changed = false;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
         if !admitted(&state.amf_ue) {
@@ -1306,6 +1308,8 @@ fn handle_sdm_notify_callback(
             let barred_before = Bar::of(ue, ue.am_data.as_ref());
             let refused_before = mobility_restrictions::refusal(ue, rat);
             if let Some(doc) = new.am_data {
+                let groups = crate::event_targets::GROUPS;
+                groups_changed = current.doc.get(groups) != doc.get(groups);
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
                 report = crate::am_policy::subscription_change(&current.doc, ue)
                     .map(|change| (ue.clone(), change));
@@ -1337,6 +1341,9 @@ fn handle_sdm_notify_callback(
         if !matches!(ends, Some((Bar::Registration, _))) {
             before.queue_changes(&guard, ue.id, now);
         }
+    }
+    if groups_changed {
+        guard.event_subscriptions_changed();
     }
     if let Some(Some(Ok((_, _, Some((bar, cause)), _)))) = outcome {
         log::info!(
@@ -2284,7 +2291,7 @@ fn claim_report(sub: &EventSubscription, report: &Value) -> crate::context::Repo
     match amf_self().read() {
         Ok(guard) => guard.event_subscription_claim_report(
             &sub.subscription_id,
-            sub.max_reports,
+            sub.max_reports_per_ue(),
             event_type,
             &report_ue_key(report),
         ),
@@ -2338,7 +2345,7 @@ fn transferred_max_reports(entry: &Value) -> Option<u32> {
 /// 6.2.6.2.6-1) and the events that have made their maximum left out (they ended).
 pub(crate) fn subscription_transfer_json(sub: &EventSubscription, ue: &AmfUe) -> Value {
     let mut out = subscription_echo_json(sub);
-    let Some(max) = sub.max_reports else {
+    let Some(max) = sub.max_reports_per_ue() else {
         return out;
     };
     let key = ue
@@ -2553,87 +2560,23 @@ fn spawn_periodic_reports(sub: &EventSubscription) {
 /// Table 6.2.6.2.6-1). For a CM-IDLE UE that is the last known location, with
 /// `ageOfLocationInformation` the minutes since it was acquired (at least 1), as
 /// the first report does. The UE is not paged for a periodic report.
-/// R27: the SUPIs of the registered UEs a PERIODIC tick reports on for `sub`: every
-/// UE for an any-UE subscription, else the one UE its SUPI, GPSI or PEI names.
+/// R27: the SUPIs of the registered UEs a PERIODIC tick reports on for `sub`.
 fn periodic_target_supis(sub: &EventSubscription) -> Vec<String> {
-    let ctx = amf_self();
-    let Ok(guard) = ctx.read() else {
-        return Vec::new();
-    };
-    // R27: every UE the live store holds (a UE published by the NGAP path is in
-    // the store, not necessarily in `amf_ue_list`).
-    let ues: Vec<AmfUe> = if sub.any_ue {
-        guard
-            .ue_store()
-            .snapshot()
-            .into_iter()
-            .filter(|(_, record)| !record.is_provisional())
-            .map(|(_, record)| record.amf_ue)
-            .collect()
-    } else {
-        sub.supi
-            .as_deref()
-            .and_then(|s| guard.amf_ue_find_by_supi(s))
-            .or_else(|| {
-                sub.gpsi
-                    .as_deref()
-                    .and_then(|g| guard.amf_ue_find_by_gpsi(g))
-            })
-            .or_else(|| sub.pei.as_deref().and_then(|p| guard.amf_ue_find_by_pei(p)))
-            .into_iter()
-            .collect()
-    };
-    ues.into_iter()
-        .filter(|ue| {
-            guard
-                .ue_store()
-                .get(ue.id)
-                .is_some_and(|r| r.is_registered())
-        })
-        .filter_map(|ue| ue.supi.clone())
-        .collect()
+    let ues = registered_targets(sub).into_iter();
+    ues.filter_map(|ue| ue.supi.clone()).collect()
 }
 
 fn periodic_location_reports(sub: &EventSubscription) -> Vec<Value> {
-    let ctx = amf_self();
-    let Ok(guard) = ctx.read() else {
-        return Vec::new();
-    };
-    // R27: every UE the live store holds (a UE published by the NGAP path is in
-    // the store, not necessarily in `amf_ue_list`).
-    let ues: Vec<AmfUe> = if sub.any_ue {
-        guard
-            .ue_store()
-            .snapshot()
-            .into_iter()
-            .filter(|(_, record)| !record.is_provisional())
-            .map(|(_, record)| record.amf_ue)
-            .collect()
-    } else {
-        sub.supi
-            .as_deref()
-            .and_then(|s| guard.amf_ue_find_by_supi(s))
-            .or_else(|| {
-                sub.gpsi
-                    .as_deref()
-                    .and_then(|g| guard.amf_ue_find_by_gpsi(g))
-            })
-            .or_else(|| sub.pei.as_deref().and_then(|p| guard.amf_ue_find_by_pei(p)))
-            .into_iter()
-            .collect()
-    };
-    let registered: Vec<(AmfUe, bool)> = ues
-        .into_iter()
-        .filter_map(|ue| {
-            let record = guard.ue_store().get(ue.id).filter(|r| r.is_registered())?;
-            Some((ue, record.is_cm_idle()))
-        })
-        .collect();
-    drop(guard);
-    registered
-        .iter()
-        .map(|(ue, idle)| periodic_location_report(ue, *idle))
+    let ues = registered_targets(sub).into_iter();
+    ues.map(|ue| periodic_location_report(&ue, is_cm_idle(&ue)))
         .collect()
+}
+
+/// Whether the record of `ue` is CM-IDLE.
+fn is_cm_idle(ue: &AmfUe) -> bool {
+    let ctx = amf_self();
+    let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+    guard.ue_store().get(ue.id).is_some_and(|r| r.is_cm_idle())
 }
 
 fn periodic_location_report(ue: &AmfUe, cm_idle: bool) -> Value {
@@ -2752,8 +2695,7 @@ fn parse_event_list(event_list: &[Value]) -> Result<EventListFields, Box<SbiResp
             ),
             (
                 "notifyForGroupList",
-                "AOIEF group filter; this AMF has no group-membership source (see \
-                 EventSubscription::group_id)",
+                "AOIEF consumer-side filter; this AMF reports every matched UE",
             ),
             (
                 "notifyForSnssaiDnnList",
@@ -2817,7 +2759,8 @@ fn stored_events(subscription: &Value) -> Vec<Value> {
 struct FirstReports {
     /// The immediate reports, for the response's `reportList`.
     in_answer: Vec<Value>,
-    reachability: Option<FirstReachability>,
+    /// Of each UE that it is about.
+    reachability: Vec<FirstReachability>,
     location: FirstLocation,
 }
 
@@ -2828,29 +2771,50 @@ fn first_reports(sub: &mut EventSubscription, immediate_types: &[String]) -> Fir
     let supi = sub.supi.clone();
     let supi = supi.as_deref();
     let immediate = |event_type: &str| immediate_types.iter().any(|t| t == event_type);
+    let members = match sub.group() {
+        Some(_) => registered_targets(sub),
+        None => Vec::new(),
+    };
+    let ues: Vec<&str> = match sub.group() {
+        Some(_) => members.iter().filter_map(|ue| ue.supi.as_deref()).collect(),
+        None => supi.into_iter().collect(),
+    };
     // Immediate reports for events with immediateFlag (current state)
-    let in_answer = build_immediate_reports(immediate_types, supi, sub);
+    let in_answer = match sub.group() {
+        Some(_) => ues
+            .iter()
+            .flat_map(|supi| build_immediate_reports(immediate_types, Some(supi), sub))
+            .collect(),
+        None => build_immediate_reports(immediate_types, supi, sub),
+    };
     // #1645 review: an immediate CONNECTIVITY_STATE_REPORT is a report, recorded as the
     // state this subscription last heard, so the change gate knows it.
-    if let Some(state) = in_answer
-        .iter()
-        .find(|r| r["type"] == "CONNECTIVITY_STATE_REPORT")
-        .and_then(|r| r.pointer("/cmInfoList/0/cmState"))
-        .and_then(Value::as_str)
-    {
-        if let Some(key) = supi
-            .and_then(find_ue_by_context_id)
-            .as_ref()
-            .and_then(|ue| reachability_key(ue).map(str::to_string))
-        {
-            sub.reported_connectivity.insert(key, state.to_string());
+    for report in &in_answer {
+        let state = report.pointer("/cmInfoList/0/cmState");
+        let ue = report["supi"].as_str().and_then(find_ue_by_context_id);
+        let key = ue.as_ref().and_then(reachability_key);
+        if let (Some(state), Some(key)) = (state.and_then(Value::as_str), key) {
+            sub.reported_connectivity
+                .insert(key.to_string(), state.to_string());
         }
     }
     // #1641: the first REACHABILITY_REPORT.
-    let reachability =
-        first_reachability_report(sub, immediate("REACHABILITY_REPORT"), supi, &in_answer);
+    let reachability = ues
+        .iter()
+        .filter_map(|supi| {
+            first_reachability_report(
+                sub,
+                immediate("REACHABILITY_REPORT"),
+                Some(supi),
+                &in_answer,
+            )
+        })
+        .collect();
     // #1737: the first LOCATION_REPORT, its location the subscription's baseline.
-    let location = first_location_report(sub, immediate("LOCATION_REPORT"), supi);
+    let location = match sub.group() {
+        Some(_) => first_location_of_members(sub, immediate("LOCATION_REPORT"), &members),
+        None => first_location_report(sub, immediate("LOCATION_REPORT"), supi),
+    };
     FirstReports {
         in_answer,
         reachability,
@@ -2865,7 +2829,7 @@ fn deliver_first_reports(sub: &EventSubscription, first: &mut FirstReports) -> b
     let subscription_id = &sub.subscription_id;
     // #1760: a ONE_TIME subscription is told once, by whichever report comes first.
     let mut reported = !first.in_answer.is_empty();
-    if let Some(first) = first.reachability.take() {
+    for first in std::mem::take(&mut first.reachability) {
         if sub.one_time {
             if let Some(report) = first.notify {
                 reported = true;
@@ -2876,16 +2840,16 @@ fn deliver_first_reports(sub: &EventSubscription, first: &mut FirstReports) -> b
         }
     }
     match std::mem::replace(&mut first.location, FirstLocation::None) {
-        FirstLocation::Notify(report) if !(sub.one_time && reported) => {
+        FirstLocation::Notify(reports) if !(sub.ends_with_a_report() && reported) => {
             reported = true;
-            deliver_location_report(sub.clone(), report);
+            deliver_location_reports(sub.clone(), reports);
         }
-        FirstLocation::Page(ue) if !(sub.one_time && reported) => {
+        FirstLocation::Page(ue) if !(sub.ends_with_a_report() && reported) => {
             page_for_first_location(&ue, subscription_id);
         }
         _ => {}
     }
-    if sub.one_time && reported {
+    if sub.ends_with_a_report() && reported {
         if let Ok(guard) = amf_self().read() {
             guard.event_subscription_remove(subscription_id);
         }
@@ -2973,6 +2937,12 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         .get("groupId")
         .and_then(Value::as_str)
         .map(String::from);
+    if group_id
+        .as_deref()
+        .is_some_and(|id| !crate::event_targets::is_group_id(id))
+    {
+        return mandatory_ie_incorrect("subscription.groupId", "not a GroupId");
+    }
     let any_ue = subscription
         .get("anyUE")
         .and_then(Value::as_bool)
@@ -3490,7 +3460,7 @@ fn change_events(
     if added.is_empty() {
         return Ok(FirstReports {
             in_answer: Vec::new(),
-            reachability: None,
+            reachability: Vec::new(),
             location: FirstLocation::None,
         });
     }
@@ -3628,7 +3598,12 @@ async fn deliver_event_notifications(
     reports: Vec<Value>,
 ) -> Result<(), String> {
     let mut granted = Vec::with_capacity(reports.len());
-    for report in reports {
+    for mut report in reports {
+        // Table 6.2.6.2.5-1: "if the event subscription is a bulk subscription for number of
+        // UEs and the event reported is for one of those UEs".
+        if sub.any_ue || sub.group().is_some() {
+            report["anyUe"] = json!(true);
+        }
         match claim_report(&sub, &report) {
             crate::context::ReportClaim::Refused => {
                 log::debug!(
@@ -3715,13 +3690,7 @@ pub fn fire_amf_event(event_type: &str, supi: Option<&str>, extra: Value) {
     fire_amf_event_for(event_type, supi, None, None, extra);
 }
 
-/// Fire an AMF event, matching on every identity the reported UE carries (#74).
-///
-/// [`fire_amf_event`] keys on the SUPI alone. Since a subscription may now be
-/// targeted by `gpsi`/`pei` (TS29518_Namf_EventExposure.yaml:577, :579), a SUPI-only
-/// match would leave those subscriptions stored and never delivered. The report also
-/// carries the GPSI and PEI, per Table 6.2.6.2.5-1 (`29518-k00.txt:21951`: `gpsi`
-/// "shall be present if available"; `:21963`: `pei` "may be included").
+/// Fire an AMF event about the UE with these identities, whose groups are not known.
 pub fn fire_amf_event_for(
     event_type: &str,
     supi: Option<&str>,
@@ -3729,16 +3698,23 @@ pub fn fire_amf_event_for(
     pei: Option<&str>,
     extra: Value,
 ) {
-    fire_amf_event_matching(event_type, supi, gpsi, pei, extra, |_, _| true);
+    let ue = EventUe {
+        supi,
+        gpsi,
+        pei,
+        am_data: None,
+    };
+    fire_amf_event_matching(event_type, ue, extra, |_, _| true);
 }
 
-/// [`fire_amf_event_for`], delivered only to the matching subscriptions that
-/// `wants` accepts.
+/// Fire an AMF event, matching on every identity the reported UE carries (#74) and on its
+/// groups, delivered only to the matching subscriptions that `wants` accepts.
+///
+/// The report also carries the GPSI and PEI, per Table 6.2.6.2.5-1 (`29518-k00.txt:21951`:
+/// `gpsi` "shall be present if available"; `:21963`: `pei` "may be included").
 fn fire_amf_event_matching(
     event_type: &str,
-    supi: Option<&str>,
-    gpsi: Option<&str>,
-    pei: Option<&str>,
+    ue: EventUe,
     extra: Value,
     wants: impl Fn(&crate::context::AmfContext, &EventSubscription) -> bool,
 ) {
@@ -3749,14 +3725,17 @@ fn fire_amf_event_matching(
         };
         guard.event_subscriptions_remove_expired();
         guard
-            .event_subscriptions_matching_ue(event_type, supi, gpsi, pei)
+            .event_subscriptions_matching_ue(event_type, ue)
             .into_iter()
             // #1760: a first LOCATION_REPORT waiting on a page is made by the page.
             .filter(|s| !(s.first_location_pending && event_type == "LOCATION_REPORT"))
             .filter(|s| wants(&guard, s))
             // #1760: a ONE_TIME subscription is told once: the fire point that claims
             // it (removes it) is the one that reports.
-            .filter(|s| !s.one_time || guard.event_subscription_claim_one_time(&s.subscription_id))
+            .filter(|s| {
+                !s.ends_with_a_report()
+                    || guard.event_subscription_claim_one_time(&s.subscription_id)
+            })
             .collect()
     };
     if subs.is_empty() {
@@ -3766,11 +3745,11 @@ fn fire_amf_event_matching(
         log::debug!("fire_amf_event({event_type}): no tokio runtime, skipping delivery");
         return;
     };
-    let mut report = build_event_report(event_type, supi, extra);
-    if let Some(gpsi) = gpsi {
+    let mut report = build_event_report(event_type, ue.supi, extra);
+    if let Some(gpsi) = ue.gpsi {
         report["gpsi"] = json!(gpsi);
     }
-    if let Some(pei) = pei {
+    if let Some(pei) = ue.pei {
         report["pei"] = json!(pei);
     }
     for sub in subs {
@@ -3786,13 +3765,7 @@ fn fire_amf_event_matching(
 
 /// Fire an AMF event for a UE, passing every identity it carries.
 fn fire_ue_event(ue: &AmfUe, event_type: &str, extra: Value) {
-    fire_amf_event_for(
-        event_type,
-        ue.supi.as_deref(),
-        ue.gpsi.as_deref(),
-        ue.pei.as_deref(),
-        extra,
-    );
+    fire_amf_event_matching(event_type, ue.into(), extra, |_, _| true);
 }
 
 /// Fire a LOCATION_REPORT for the UE's current TAI/NCGI
@@ -3824,9 +3797,7 @@ pub fn fire_location_change_report(
 ) {
     fire_amf_event_matching(
         "LOCATION_REPORT",
-        ue.supi.as_deref(),
-        ue.gpsi.as_deref(),
-        ue.pei.as_deref(),
+        ue.into(),
         json!({ "location": nr_location_json(ue) }),
         |ctx, sub| {
             // #1819: a PERIODIC subscription is reported on its period, not on a
@@ -3961,7 +3932,7 @@ pub(crate) fn first_reachability_report(
     let report = if immediate {
         report_list
             .iter()
-            .find(|r| r["type"] == "REACHABILITY_REPORT")
+            .find(|r| r["type"] == "REACHABILITY_REPORT" && r["supi"] == json!(ue.supi))
             .cloned()
     } else {
         let state = current_reachability(&ue);
@@ -3989,8 +3960,8 @@ pub(crate) enum FirstLocation {
     /// None to make here: no LOCATION_REPORT, no registered UE, or the immediateFlag
     /// (whose report is already in the response's `reportList`).
     None,
-    /// This notification, once the subscription is stored.
-    Notify(Value),
+    /// A notification with these reports, once the subscription is stored.
+    Notify(Vec<Value>),
     /// The UE is CM-IDLE over 3GPP access: it is paged first, and the page's outcome
     /// makes the report ([`page_for_first_location`]).
     Page(Box<AmfUe>),
@@ -4051,7 +4022,22 @@ pub(crate) fn first_location_report(
         return FirstLocation::Page(Box::new(ue));
     }
     sub.reported_location = Some(baseline);
-    FirstLocation::Notify(location_report(&ue, record.is_cm_idle()))
+    FirstLocation::Notify(vec![location_report(&ue, record.is_cm_idle())])
+}
+
+/// The first LOCATION_REPORT of each of the `members` of a group. An idle one is reported
+/// where it was last: a group can be large, so its members are not paged for it.
+fn first_location_of_members(
+    sub: &EventSubscription,
+    immediate: bool,
+    members: &[AmfUe],
+) -> FirstLocation {
+    let wanted = sub.event_types.iter().any(|t| t == "LOCATION_REPORT");
+    if immediate || !wanted || members.is_empty() {
+        return FirstLocation::None;
+    }
+    let report = |ue: &AmfUe| location_report(ue, is_cm_idle(ue));
+    FirstLocation::Notify(members.iter().map(report).collect())
 }
 
 /// A LOCATION_REPORT of `ue`'s location: the last known one when `last_known`, with
@@ -4181,19 +4167,19 @@ pub(crate) fn first_locations_after_page(
             },
             if last_known { "last known" } else { "current" },
         );
-        deliver_location_report(sub, location_report(&ue, last_known));
+        deliver_location_reports(sub, vec![location_report(&ue, last_known)]);
     }
 }
 
-/// Send a LOCATION_REPORT notification `report` to `sub` (#1737).
-fn deliver_location_report(sub: EventSubscription, report: Value) {
+/// Send a notification with these LOCATION_REPORTs to `sub` (#1737).
+fn deliver_location_reports(sub: EventSubscription, reports: Vec<Value>) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         log::debug!("LOCATION_REPORT: no tokio runtime, skipping delivery");
         return;
     };
     let sub_id = sub.subscription_id.clone();
     handle.spawn(async move {
-        if let Err(e) = deliver_event_notification(sub, report).await {
+        if let Err(e) = deliver_event_notifications(sub, reports).await {
             log::warn!("Event notification delivery failed (sub={sub_id}): {e}");
         }
     });
@@ -4278,12 +4264,7 @@ fn fire_reachability(ue: &AmfUe, state: &str, on_connection: bool) {
             return;
         };
         guard.event_subscriptions_remove_expired();
-        guard.event_subscriptions_matching_ue(
-            "REACHABILITY_REPORT",
-            ue.supi.as_deref(),
-            ue.gpsi.as_deref(),
-            ue.pei.as_deref(),
-        )
+        guard.event_subscriptions_matching_ue("REACHABILITY_REPORT", ue.into())
     };
     for sub in subs {
         let for_dl_traffic = sub.reachable_for_dl_traffic();
@@ -4317,12 +4298,7 @@ pub(crate) fn fire_area_reachability(ue: &AmfUe) {
     let ctx = amf_self();
     let was_restricted: Vec<EventSubscription> = {
         let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-        let mut subs = guard.event_subscriptions_matching_ue(
-            "REACHABILITY_REPORT",
-            ue.supi.as_deref(),
-            ue.gpsi.as_deref(),
-            ue.pei.as_deref(),
-        );
+        let mut subs = guard.event_subscriptions_matching_ue("REACHABILITY_REPORT", ue.into());
         subs.retain(|s| {
             let told = s.reported_reachability.get(key);
             told.is_some_and(|told| told == REGULATORY_ONLY)
@@ -4388,12 +4364,7 @@ pub fn fire_connectivity_state_report(ue: &AmfUe, connected: bool) {
             return;
         };
         guard.event_subscriptions_remove_expired();
-        guard.event_subscriptions_matching_ue(
-            "CONNECTIVITY_STATE_REPORT",
-            ue.supi.as_deref(),
-            ue.gpsi.as_deref(),
-            ue.pei.as_deref(),
-        )
+        guard.event_subscriptions_matching_ue("CONNECTIVITY_STATE_REPORT", ue.into())
     };
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
@@ -4778,12 +4749,7 @@ pub(crate) fn fire_reported_presence(
             return;
         };
         guard.event_subscriptions_remove_expired();
-        guard.event_subscriptions_matching_ue(
-            "PRESENCE_IN_AOI_REPORT",
-            Some(supi),
-            ue.gpsi.as_deref(),
-            ue.pei.as_deref(),
-        )
+        guard.event_subscriptions_matching_ue("PRESENCE_IN_AOI_REPORT", ue.into())
     };
     if subs.is_empty() {
         return;
@@ -4844,13 +4810,6 @@ pub(crate) fn fire_reported_presence(
         }
         if let Some(pei) = ue.pei.as_deref() {
             report["pei"] = json!(pei);
-        }
-        // `anyUe: true` when this is a bulk subscription and the report is for one of
-        // its UEs: *"This IE shall be included and shall be set to 'true', if the event
-        // subscription is a bulk subscription for number of UEs and the event reported
-        // is for one of those UEs"* (Table 6.2.6.2.5-1, `29518-k00.txt:21911-21915`).
-        if sub.any_ue {
-            report["anyUe"] = json!(true);
         }
         let sub_id = sub.subscription_id.clone();
         handle.spawn(async move {
@@ -4964,7 +4923,7 @@ pub fn fire_ues_in_area_report() {
         // (`:5170`), so `event_subscriptions_matching_ue` must match on `any_ue` alone.
         // A SUPI-targeted subscription for it is not what §5.3.1 describes and is
         // deliberately not delivered to.
-        guard.event_subscriptions_matching_ue("UES_IN_AREA_REPORT", None, None, None)
+        guard.event_subscriptions_matching_ue("UES_IN_AREA_REPORT", EventUe::default())
     };
     if subs.is_empty() {
         return;
@@ -5262,6 +5221,11 @@ async fn deliver_subscription_id_change(
     if let Some(supi) = &sub.supi {
         report["supi"] = json!(supi);
     }
+    // §5.3.2.4.1: of a group subscription "the notification shall include the expiry time".
+    if let (Some(_), Some(expiry)) = (sub.group(), sub.expiry) {
+        let left = expiry.duration_since(std::time::SystemTime::now());
+        report["state"]["remainDuration"] = json!(left.unwrap_or_default().as_secs());
+    }
 
     // Exactly one correlation ID, chosen by Table 6.2.6.2.4-1, not both.
     let mut body = json!({ "reportList": [report] });
@@ -5390,11 +5354,13 @@ pub(crate) fn take_over_transferred_event_subscriptions(
             // The transferred subscription is for THIS UE. The `supi` the source sent
             // is preferred, but this AMF's own resolution wins when the source omitted
             // it, because the context it just created is what the reports will be about.
+            // One for a group is for its other members too.
             supi: entry
                 .get("supi")
                 .and_then(Value::as_str)
-                .map(String::from)
-                .or_else(|| supi.map(String::from)),
+                .or(supi)
+                .filter(|_| group_id.is_none())
+                .map(String::from),
             gpsi: entry.get("gpsi").and_then(Value::as_str).map(String::from),
             pei: entry.get("pei").and_then(Value::as_str).map(String::from),
             group_id: group_id.clone(),
@@ -5497,6 +5463,9 @@ pub(crate) fn take_over_transferred_event_subscriptions(
         match added {
             Ok(()) => {}
             Err(existing) if !existing.is_empty() => {
+                if let (Some(_), Some(supi), Ok(guard)) = (sub.group(), supi, ctx.read()) {
+                    guard.event_subscription_member_came(&existing, supi, &sub);
+                }
                 log::info!(
                     "[{ue_context_id}] transferred event subscription already taken over as \
                      {existing}: kept, not duplicated"
@@ -7205,11 +7174,7 @@ fn event_subscriptions_handed_over(ue: &AmfUe) -> Vec<crate::context::EventSubsc
     let Ok(guard) = ctx.read() else {
         return Vec::new();
     };
-    guard.event_subscriptions_targeting_ue(
-        ue.supi.as_deref(),
-        ue.gpsi.as_deref(),
-        ue.pei.as_deref(),
-    )
+    guard.event_subscriptions_targeting_ue(ue.into())
 }
 
 /// Build the UeContext JSON for UEContextTransfer responses
@@ -7875,8 +7840,10 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
     // TRANSFERRED releases exactly these and NOT_TRANSFERRED keeps them. A retried
     // transfer (#1726 M1) records the same set again.
     let handed_over = event_subscriptions_handed_over(&ue);
+    // One for a group stays, for its other members (§5.2.2.2.1.1).
     let handed_over_ids: Vec<String> = handed_over
         .iter()
+        .filter(|s| s.group().is_none())
         .map(|s| s.subscription_id.clone())
         .collect();
     let ue = {
@@ -14163,8 +14130,8 @@ mod tests {
     /// removed, "the handed-over subscription is released" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transferred_status_update_releases_the_handed_over_subscriptions_1727() {
-        let _serial = dereg_queue_test_lock().lock().await;
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let _serial = dereg_queue_test_lock().lock().await;
         let (ue_sub, any) =
             handed_over_subscriptions_after("imsi-001010000172711", "TRANSFERRED").await;
         assert!(!ue_sub, "the handed-over subscription is released");
@@ -17312,7 +17279,7 @@ mod tests {
             amf_self()
                 .read()
                 .expect("ctx lock")
-                .event_subscriptions_targeting_ue(Some(supi), None, None)
+                .event_subscriptions_targeting_ue(EventUe::by_supi(Some(supi)))
                 .len()
         };
         assert_eq!(subscriptions(), 1, "taken over");
@@ -17672,7 +17639,7 @@ mod tests {
         for (key, value) in [
             ("gpsi", "msisdn-001010000740500"),
             ("pei", "imeisv-0000000000740500"),
-            ("groupId", "74000000-group-0500"),
+            ("groupId", "74000000-001-01-0500"),
         ] {
             let req = SbiRequest::post("/namf-evts/v1/subscriptions")
                 .with_json_body(&json!({

@@ -420,6 +420,45 @@ async fn a_change_of_cell_inside_the_gnb_is_reported() {
     ngap.forget_ue(ue);
 }
 
+/// #2833: a subscription for a group needs the reports of the gNBs of its members only, of a
+/// UE from when the UDM puts it into the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gnb_of_a_member_of_a_group_is_asked_2833() {
+    let _locks = locks().await;
+    let mut ngap = capturing_ngap_server().await;
+    let (ue, ran, supi) = (28_330_001u64, 43u32, "imsi-001010028330001");
+    connected(&mut ngap, ue, ran, supi);
+    ngap.ue_auth_state.with_mut(ue, |s| {
+        s.amf_ue.sdm_notify_token = Some(format!("sdm-{supi}"));
+        crate::sdm_notify::adopt_am_data(supi, &mut s.amf_ue, json!({}));
+    });
+    let (_sink, port, _reports) = consumer().await;
+    let events = json!([{ "type": "LOCATION_REPORT", "locationFilterList": ["CELL_ID"] }]);
+    let request = SbiRequest::post("/namf-evts/v1/subscriptions")
+        .with_json_body(&json!({ "subscription": {
+            "eventList": events,
+            "eventNotifyUri": format!("http://127.0.0.1:{port}/events"),
+            "notifyCorrelationId": "2833",
+            "nfId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+            "groupId": "0000000A-001-01-0a",
+        }}))
+        .expect("json");
+    let resp = namf(request).await;
+    assert_eq!(resp.status, 201);
+    let _subscription = crate::namf_server::EventSubscriptionGuard::of(&resp);
+    assert_eq!(controls(&mut ngap, ue).await, []);
+    for (groups, asked) in [
+        (json!(["0000000a-001-01-0A"]), CELL),
+        (json!(["0000000a-001-01-0B"]), CANCEL),
+    ] {
+        let answer =
+            super::restricted_service_tests::udm_notifies(supi, "internalGroupIds", Some(groups));
+        assert_eq!(answer.await.status, 204);
+        assert_eq!(controls(&mut ngap, ue).await, [asks(ran, asked)]);
+    }
+    ngap.forget_ue(ue);
+}
+
 /// Each area has a reference ID of its own, a new area is added, and one without a
 /// subscription is stopped. What the gNB says about an area is reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

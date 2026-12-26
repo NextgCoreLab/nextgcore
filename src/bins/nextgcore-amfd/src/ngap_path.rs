@@ -9828,6 +9828,8 @@ impl NgapServer {
         }
         state.amf_ue.served_elsewhere = false;
         state.amf_ue.handed_over_event_subscriptions.clear();
+        // Its subscription can have put it into another group, of which reports are asked for.
+        self.location_reporting_due(amf_ue_ngap_id);
         // TS 33.501 §6.12.3: a new 5G-GUTI in every registration procedure. An initial
         // registration has its own already.
         if update {
@@ -29213,6 +29215,8 @@ mod tests {
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod emergency_pei_tests;
+    /// #3474: a UE in a non-allowed area, and a change of what restricts it.
+    mod event_group_tests;
     /// What follows when the authentication of a UE fails.
     mod failed_authentication_tests;
     mod handler_tests;
@@ -29248,7 +29252,6 @@ mod tests {
     /// #2797: the SBI calls of a registration, off the NGAP task.
     mod registration_steps_tests;
     mod reject_path_tests;
-    /// #3474: a UE in a non-allowed area, and a change of what restricts it.
     mod restricted_service_tests;
     /// #3281: the SBI Message Priority of the requests of a UE's procedures.
     mod sbi_priority_tests;
@@ -45416,14 +45419,14 @@ mod tests {
     /// location fire, and one such fire landing while this test fills the map took
     /// the last slot ("left: Refused" at `imsi-b{MAX-1}`). The fire points run in
     /// hundreds of tests that do not take `CONTEXT_GUARD`, so no lock can keep them
-    /// out; `event_subscriptions_matching_ue` matches no group subscription, so no
-    /// sibling's fire can reach this one.
+    /// out; no UE of another test is in this group, so no sibling's fire can reach
+    /// this one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn max_reports_counts_are_not_evicted_1832() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         crate::context::amf_context_init(64, 1024, 4096);
         let (sink, _rx, resp, sub_id) = subscription_1832(
-            Some("group:1832-bound-group"),
+            Some("group:00001832-001-01-0A"),
             "1832-bound",
             serde_json::json!([{ "type": "LOCATION_REPORT" }]),
             serde_json::json!({ "trigger": "CONTINUOUS", "maxReports": 1 }),

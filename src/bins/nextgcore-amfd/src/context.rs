@@ -2,6 +2,7 @@
 //!
 //! Port of src/amf/context.c, src/amf/context.h - AMF context with gNB list, UE list, session list, and hash tables
 
+use crate::event_targets::EventUe;
 use std::collections::HashMap;
 // #341: the derived resolvers read the UE identity off a live-store record.
 use crate::ue_store::UeIdentity;
@@ -1343,13 +1344,8 @@ pub struct EventSubscription {
     pub pei: Option<String>,
     /// Group target (`groupId`, `TS29518_Namf_EventExposure.yaml:555`).
     ///
-    /// Stored and echoed so a conformant group subscription is ACCEPTED rather
-    /// than refused. Notifications for it do NOT fire: this AMF has no
-    /// group-membership source (no `internalGroupId` on [`AmfUe`], and the UDM
-    /// SDM `am-data` it reads carries none), so it cannot decide whether a given
-    /// UE belongs to the group. Matching every UE instead would send the
-    /// consumer reports for subscribers it never asked about, which is worse
-    /// than a declared gap.
+    /// The UEs whose subscription has it in its `internalGroupIds`
+    /// ([`crate::event_targets`]).
     pub group_id: Option<String>,
     /// Any-UE subscription (`anyUE`)
     pub any_ue: bool,
@@ -3380,7 +3376,9 @@ impl AmfContext {
     }
 
     /// Called with the write lock of the subscriptions held, after the change.
-    fn event_subscriptions_changed(&self) {
+    ///
+    /// Also when a UE enters or leaves a group: another subscription is about it then.
+    pub(crate) fn event_subscriptions_changed(&self) {
         self.event_subscriptions_version
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -3436,6 +3434,22 @@ impl AmfContext {
         };
         let mut types = sub.event_types.clone();
         types.sort();
+        // Of a group: its consumer subscribes at each AMF, with the same subsChangeNotifyUri
+        // and correlation ID (Table 6.2.6.2.2-1 NOTE 3), and one of them is enough here (TS
+        // 29.518 §5.2.2.2.1.1 case b).
+        let same_group = |s: &EventSubscription| {
+            s.group()
+                .zip(sub.group())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                && s.subs_change_notify_uri == sub.subs_change_notify_uri
+                && s.subs_change_notify_correlation_id == sub.subs_change_notify_correlation_id
+                && (s.subs_change_notify_uri.is_some()
+                    || (s.notify_uri == sub.notify_uri
+                        && s.notify_correlation_id == sub.notify_correlation_id))
+        };
+        if let Some(existing) = subs.values().find(|s| same_group(s)) {
+            return Err(existing.subscription_id.clone());
+        }
         if let Some(existing) = subs.values().find(|s| {
             s.taken_over
                 && s.nf_id == sub.nf_id
@@ -3665,7 +3679,7 @@ impl AmfContext {
                 ReportClaim::Granted { ended: false }
             };
         };
-        let Some(max) = sub.max_reports else {
+        let Some(max) = sub.max_reports_per_ue() else {
             return ReportClaim::Granted { ended: false };
         };
         let key = (event_type.to_string(), ue.to_string());
@@ -3681,7 +3695,7 @@ impl AmfContext {
             return ReportClaim::Refused;
         }
         sub.reports_made.insert(key, made + 1);
-        let individual = !sub.any_ue && sub.group_id.is_none();
+        let individual = !sub.any_ue && sub.group().is_none();
         let ended = individual
             && sub.event_types.iter().all(|t| {
                 sub.reports_made
@@ -3693,6 +3707,36 @@ impl AmfContext {
             self.event_subscriptions_changed();
         }
         ReportClaim::Granted { ended }
+    }
+
+    /// `ue`, a member of the group of a subscription that is here already, came from another
+    /// AMF, where `moved` had these reports left for it. They are what it has left here (TS
+    /// 29.518 §5.2.2.2.1.1: "individual UE specific event details ... shall be taken into
+    /// account").
+    pub(crate) fn event_subscription_member_came(
+        &self,
+        subscription_id: &str,
+        ue: &str,
+        moved: &EventSubscription,
+    ) {
+        let Ok(mut subs) = self.event_subscriptions.write() else {
+            return;
+        };
+        let Some(sub) = subs.get_mut(subscription_id) else {
+            return;
+        };
+        let Some(max) = sub.max_reports_per_ue() else {
+            return;
+        };
+        for event in &sub.event_types {
+            let left = match moved.event_types.contains(event) {
+                true => moved.max_reports_per_ue().unwrap_or(max),
+                false => 0,
+            };
+            let key = (event.clone(), ue.to_string());
+            let made = sub.reports_made.entry(key).or_default();
+            *made = (*made).max(max.saturating_sub(left));
+        }
     }
 
     /// Find an event-exposure subscription by ID (clone-out, lock dropped)
@@ -3752,7 +3796,7 @@ impl AmfContext {
         event_type: &str,
         supi: Option<&str>,
     ) -> Vec<EventSubscription> {
-        self.event_subscriptions_matching_ue(event_type, supi, None, None)
+        self.event_subscriptions_matching_ue(event_type, EventUe::by_supi(supi))
     }
 
     /// Collect subscriptions matching an event type and any of the UE's identities
@@ -3769,13 +3813,11 @@ impl AmfContext {
     /// its `supi` is still unresolved**, which is what lets a subscription created
     /// before the UE registered start delivering once it has.
     ///
-    /// `group_id` is deliberately NOT a match arm: see [`EventSubscription::group_id`].
+    /// One for a group matches a UE that is in the group at this time.
     pub fn event_subscriptions_matching_ue(
         &self,
         event_type: &str,
-        supi: Option<&str>,
-        gpsi: Option<&str>,
-        pei: Option<&str>,
+        ue: EventUe,
     ) -> Vec<EventSubscription> {
         let now = std::time::SystemTime::now();
         self.event_subscriptions
@@ -3803,10 +3845,7 @@ impl AmfContext {
                         // UE filter: any-UE subscriptions match everything; a
                         // targeted subscription matches on ANY identity it was
                         // keyed by that the reported UE also carries.
-                        s.any_ue
-                            || (s.supi.is_some() && s.supi.as_deref() == supi)
-                            || (s.gpsi.is_some() && gpsi.is_some() && s.gpsi.as_deref() == gpsi)
-                            || (s.pei.is_some() && pei.is_some() && s.pei.as_deref() == pei)
+                        s.any_ue || s.names(ue)
                     })
                     .cloned()
                     .collect()
@@ -3817,20 +3856,12 @@ impl AmfContext {
     /// The live event subscriptions that target one UE by an identity it carries
     /// (#1727): its `eventSubscriptionList` in a UEContextTransfer answer (TS 29.518
     /// §6.1.6.2.25, "the event subscription(s) targeting the UE or the group the UE
-    /// is part of"). Expired ones are left out. Only a subscription keyed by an
-    /// identity of the UE (SUPI, GPSI or PEI) matches, so these are not included:
-    /// - any-UE subscriptions, which carry no UE identity: they stay with this AMF,
-    ///   and a copy at the new AMF would report every UE there;
-    /// - a group subscription keyed by `groupId` alone, since this AMF cannot tell
-    ///   whether the UE is in the group (see [`EventSubscription::group_id`]).
+    /// is part of"). Expired ones are left out. Any-UE subscriptions, which name no UE, are
+    /// not included: they stay with this AMF, and a copy at the new AMF would report every
+    /// UE there.
     ///
     /// Sorted by subscription ID, so the list is stable across calls.
-    pub fn event_subscriptions_targeting_ue(
-        &self,
-        supi: Option<&str>,
-        gpsi: Option<&str>,
-        pei: Option<&str>,
-    ) -> Vec<EventSubscription> {
+    pub fn event_subscriptions_targeting_ue(&self, ue: EventUe) -> Vec<EventSubscription> {
         let now = std::time::SystemTime::now();
         let mut subs: Vec<EventSubscription> = self
             .event_subscriptions
@@ -3838,11 +3869,7 @@ impl AmfContext {
             .map(|subs| {
                 subs.values()
                     .filter(|s| s.expiry.is_none_or(|e| e > now))
-                    .filter(|s| {
-                        (s.supi.is_some() && s.supi.as_deref() == supi)
-                            || (s.gpsi.is_some() && gpsi.is_some() && s.gpsi.as_deref() == gpsi)
-                            || (s.pei.is_some() && pei.is_some() && s.pei.as_deref() == pei)
-                    })
+                    .filter(|s| s.names(ue))
                     .cloned()
                     .collect()
             })

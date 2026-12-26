@@ -420,6 +420,13 @@ fn check_applicable(
         }
         None => {}
     }
+    let groups = crate::event_targets::GROUPS;
+    if before.get(groups) != after.get(groups) && !crate::event_targets::groups_are_readable(after)
+    {
+        return Err(NotApplied::Malformed(format!(
+            "{groups} is not a list of GroupId"
+        )));
+    }
     let restrictions = crate::mobility_restrictions::Restrictions::of(Some(after));
     if let Some(m) = restrictions
         .unreadable

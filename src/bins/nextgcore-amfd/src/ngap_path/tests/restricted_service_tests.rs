@@ -18,14 +18,14 @@ use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
 const RELEASE_COMMAND: [u8; 5] = [0x2E, 1, 0, 0xD3, 36];
 const DEREGISTRATION: u8 = message_type::DEREGISTRATION_REQUEST_TO_UE;
 
-struct Setup {
-    server: NgapServer,
+pub(super) struct Setup {
+    pub(super) server: NgapServer,
     pcf_asked: UnboundedReceiver<(String, Value)>,
     _pcf: SbiServer,
     _locks: Locks,
 }
 
-async fn setup() -> Setup {
+pub(super) async fn setup() -> Setup {
     let (_pcf, port, pcf_asked) = pcf(json!({}), json!({})).await;
     let _locks = locks(port).await;
     Setup {
@@ -46,7 +46,7 @@ fn elsewhere() -> Value {
 }
 
 /// Replace `member` of the subscription of the UE `id`, unnoticed.
-fn set_restriction(server: &mut NgapServer, id: u64, member: &str, value: Value) {
+pub(super) fn set_restriction(server: &mut NgapServer, id: u64, member: &str, value: Value) {
     server.ue_auth_state.with_mut(id, |s| {
         let data = s.amf_ue.am_data.as_mut().expect("the am-data");
         data[member] = value;
@@ -54,7 +54,7 @@ fn set_restriction(server: &mut NgapServer, id: u64, member: &str, value: Value)
 }
 
 /// The answer to the UDM's notification that `member` is `value` now, or that it is gone.
-async fn udm_notifies(supi: &str, member: &str, value: Option<Value>) -> SbiResponse {
+pub(super) async fn udm_notifies(supi: &str, member: &str, value: Option<Value>) -> SbiResponse {
     let path = format!("/{member}");
     let change = match value {
         Some(value) => json!({ "op": "REPLACE", "path": path, "newValue": value }),
@@ -68,7 +68,7 @@ async fn udm_notifies(supi: &str, member: &str, value: Option<Value>) -> SbiResp
     namf(SbiRequest::post(path).with_json_body(&body).expect("json")).await
 }
 
-fn cause_of(response: &SbiResponse, pointer: &str) -> String {
+pub(super) fn cause_of(response: &SbiResponse, pointer: &str) -> String {
     let body = response.http.content.as_deref().unwrap_or("null");
     let body: Value = serde_json::from_str(body).expect("json");
     let cause = body.pointer(pointer).and_then(Value::as_str);

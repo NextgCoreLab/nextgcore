@@ -100,6 +100,8 @@ pub const NEXTGCORE_USER_CONSENT_STRING: &str = "user_consent";
 /// #3202: the subscriber's Closed Access Groups, a TS 29.503 `CagInfo` per PLMN
 /// (`"001-01"`).
 pub const NEXTGCORE_CAG_INFOS_STRING: &str = "cag_infos";
+/// #2833: the groups that the subscriber is in, an array of TS 29.571 `GroupId`.
+pub const NEXTGCORE_INTERNAL_GROUP_IDS_STRING: &str = "internal_group_ids";
 /// Dynamically allocated PDN-GW identity, per APN (nextgcore #56).
 pub const NEXTGCORE_PGW_ID_STRING: &str = "pgw_id";
 pub const NEXTGCORE_DOWNLINK_STRING: &str = "downlink";
@@ -370,6 +372,8 @@ pub struct NextgcoreSubscriptionData {
     /// #3202: the Closed Access Groups by PLMN (TS 29.503 `CagData.cagInfos`). Empty when
     /// none is provisioned.
     pub cag_infos: std::collections::BTreeMap<String, NextgcoreCagInfo>,
+    /// #2833: the groups that the subscriber is in (TS 29.503 `internalGroupIds`).
+    pub internal_group_ids: Vec<String>,
 }
 
 /// The Closed Access Groups of a subscriber in one PLMN (TS 29.503 `CagInfo`).
