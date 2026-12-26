@@ -2046,7 +2046,9 @@ pub async fn run() -> Result<()> {
 
     // Discover AUSF and SMF from NRF
     if sbi_path::found_by_the_scp(sbi_path::SbiServiceType::NausfAuth).is_some() {
-        log::info!("the SCP discovers the AUSF, the UDM and the NSSF");
+        log::info!(
+            "the SCP discovers the AUSF, the UDM and the NSSF, and the SMF and the PCF of a UE"
+        );
     } else if let Err(e) = sbi_path::amf_nrf_discover("AUSF", "nausf-auth").await {
         log::warn!("AUSF discovery failed (will retry on demand): {e}");
     }

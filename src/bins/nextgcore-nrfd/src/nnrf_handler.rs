@@ -11,7 +11,9 @@ use crate::selection::{
     infos, keep_only_slices, plmn_eq, range_lists, served_slices, serves_dnn, service_serves,
     snssai_eq, subscriber_infos, GPSI_RANGES, SUPI_RANGES,
 };
-use crate::serving_area::{has_bounds, profile_serves, serves_tai, tac_patterns, tai_eq};
+use crate::serving_area::{
+    has_bounds, profile_serves, serves_access, serves_tai, tac_patterns, tai_eq,
+};
 use crate::timer::deadline_after;
 use nextgcore_sbi::service_list::{self, services_of, set_services};
 use serde::Deserialize;
@@ -2183,6 +2185,8 @@ pub struct DiscoveryQuery {
     pub target_nf_set_id: Option<String>,
     /// tai: the tracking area that the NF must serve.
     pub tai: Option<serde_json::Value>,
+    /// access-type: the `AccessType` that the SMF must support.
+    pub access_type: Option<String>,
     /// limit (minimum 1)
     pub limit: Option<usize>,
     /// supi — select the UDM/UDR/AUSF instance whose `supiRanges` cover this
@@ -2651,18 +2655,25 @@ fn profile_matches<'a>(
         }
     }
 
-    // tai: one info object must serve it, if the profile has any.
+    // tai, access-type: one info object must serve both, if the profile has any.
     let tai = query.tai.as_ref();
-    if let Some(tai) = tai {
-        if too_many_tac_patterns(doc) || !profile_serves(doc, |info| serves_tai(info, tai)) {
-            return None;
-        }
+    if tai.is_some() && too_many_tac_patterns(doc) {
+        return None;
+    }
+    let access_type = query.access_type.as_deref();
+    let serves_ue = |info: &serde_json::Value| {
+        tai.is_none_or(|tai| serves_tai(info, tai)) && serves_access(info, access_type)
+    };
+    if !profile_serves(doc, serves_ue) {
+        return None;
     }
 
     // dnn: a profile that lists DNNs must serve it, in a slice asked for if any is, and
-    // where the UE is.
+    // where and how the UE is connected.
     let dnn = query.dnn.as_deref();
-    if (dnn.is_some() || tai.is_some()) && !serves_dnn(doc, dnn, slices.as_deref(), tai) {
+    if (dnn.is_some() || tai.is_some() || access_type.is_some())
+        && !serves_dnn(doc, dnn, slices.as_deref(), serves_ue)
+    {
         return None;
     }
 

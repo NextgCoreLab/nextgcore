@@ -114,7 +114,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 | `AMF_N26_ADDR` / `AMF_N26_PORT` | Opens the N26 GTPv2-C endpoint for EPS↔5GS interworking (idle-mode context transfer, connected-mode handover). Unset = no N26. Port default `2124`. A bind failure is logged and N26 stays off; the AMF still serves 5GC. |
 | `AMF_N26_MME_ADDR` | Comma-separated target MME N26 endpoints for 5GS→EPS Forward Relocation; a bare address gets port `2123`. Malformed entries are skipped with a log. |
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
-| `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). |
+| `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). The same for `PCF_SBI_ADDR` / `PCF_SBI_PORT` and `SMF_SBI_ADDR` / `SMF_SBI_PORT` when a UE registers or asks for a PDU session. |
 | `AMF_PEER_SBI_ADDR` / `AMF_PEER_SBI_PORT` | Fallback peer AMF (UE context transfer by 5G-GUTI) when the NRF cannot discover one. Port default `7777`. |
 | `LMF_SBI_ADDR` / `LMF_SBI_PORT` | Fallback LMF when none is discoverable via the NRF. |
 | `NWDAF_SBI_ADDR` / `NWDAF_SBI_PORT` | Fallback NWDAF for `paging.strategy: nwdaf-mobility` when none serving `nnwdaf-analyticsinfo` is discoverable via the NRF (logged when used). Port default `7777`. |
@@ -317,6 +317,13 @@ When the NRF does not answer, the AMF tries again for up to 12 seconds, as for a
 An emergency PDU session goes to an SMF that serves the slice and DNN of `amf.emergency`. With none it goes to an SMF without an `SmfInfo`, and as the last step to any known SMF: the log then has the warning "No SMF serves the slice and DNN of the emergency PDU session". Give one SMF the emergency slice and DNN when this line appears.
 
 `SMF_SBI_ADDR` and `SMF_SBI_PORT` are used only when no SMF is known.
+
+With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP selects the SMF, from the profiles that the NRF gives it for the S-NSSAI, the DNN, the tracking area and the access type (`access-type`, which an NRF of this version or later looks at). The differences:
+
+- When the SCP finds no SMF, the UE gets 5GMM cause #90 at once and no back-off timer, never #91: the SCP does not say whether only the DNN is missing.
+- An emergency session for which it finds none goes to any other SMF that serves the tracking area and the access type.
+- When the SCP or the NRF cannot be reached, the request is tried again for a while, as when no SMF can be reached.
+- The SMF is the one that the answer names. When it names none, the session is refused with #90, and `amf_sbi_producer_not_named` counts it. The SCP of this project always names it.
 
 A deployment with one SMF whose profile states no slices works as before, and so does one without an NRF, with `SMF_SBI_ADDR` and `SMF_SBI_PORT`. An smfd with `SMF_PGW_FQDN` set needs its other slices in [`smf.served_slices`](./smf.md): without them it is selected for the EPS interworking slice only.
 

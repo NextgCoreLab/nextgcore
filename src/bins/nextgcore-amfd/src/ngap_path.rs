@@ -3025,8 +3025,9 @@ pub(crate) struct EstablishmentAttempt {
     sst: u8,
     sd: Option<u32>,
     dnn: Option<String>,
-    /// The SMF the attempt was sent to, for releasing a context nobody wants.
-    smf: (String, u16),
+    /// The SMF the attempt was sent to, for releasing a context nobody wants. `None` when none
+    /// was found, or the SCP was to find it.
+    smf: Option<(String, u16)>,
     result: Result<crate::sbi_path::SmContextCreateResponse, crate::sbi_path::SbiError>,
 }
 
@@ -10406,6 +10407,7 @@ impl NgapServer {
             guami: (guami_mcc, guami_mnc),
             amf_id_hex,
             container: ue_policy_container,
+            am_pcf: state.amf_ue.policy_association.pcf.clone(),
         };
         self.registration_offload.spawn(with_priority(
             state.sbi_priority(),
@@ -16731,10 +16733,10 @@ impl NgapServer {
                                 &identity,
                             )
                             .await;
-                            (smf.endpoint, result)
+                            (smf.endpoint(), result)
                         }
                         // Nothing was sent.
-                        Err(e) => ((String::new(), 0), Err(e)),
+                        Err(e) => (None, Err(e)),
                     };
                     Some(crate::sbi_offload::SbiOutcome::Establishment(
                         EstablishmentAttempt {
@@ -17274,13 +17276,14 @@ impl NgapServer {
                     resp.sm_context_ref,
                     a.psi
                 );
+                let answered = resp.smf_authority.as_deref().and_then(split_authority);
+                let Some(endpoint) = answered.or(a.smf) else {
+                    log::warn!("The SMF of an abandoned SM context is not known: not released");
+                    return Ok(());
+                };
                 // #2385: at the context's Location, with its Routing Binding.
                 let created = SessionSmf {
-                    endpoint: resp
-                        .smf_authority
-                        .as_deref()
-                        .and_then(split_authority)
-                        .unwrap_or(a.smf),
+                    endpoint,
                     instance: resp.smf_instance_id,
                     shared: resp.smf_shared,
                     api_root: resp.api_root,
@@ -17310,18 +17313,22 @@ impl NgapServer {
                 Ok(())
             }
             (Err(e), Some(p), Some((association_id, ran_ue_ngap_id))) => {
-                if let crate::sbi_path::SbiError::NoSmfServes { dnn } = e {
-                    // To wait would not help: the NRF has no such SMF either (#2813,
-                    // TS 24.501 §5.4.5.3.1 e)). The UE ignores a timer with #90
-                    // (§5.4.5.3.3 g) 6)).
+                // To wait would not help: the NRF has no such SMF either (#2813, TS 24.501
+                // §5.4.5.3.1 e)), or one has made a context that cannot be reached. The UE
+                // ignores a timer with #90 (§5.4.5.3.3 g) 6)).
+                let final_cause = match e {
+                    crate::sbi_path::SbiError::NoSmfServes { dnn: true } => Some((
+                        GmmCause::DnnNotSupportedOrNotSubscribedInTheSlice,
+                        Some(no_smf_for_dnn_back_off()),
+                    )),
+                    crate::sbi_path::SbiError::NoSmfServes { dnn: false }
+                    | crate::sbi_path::SbiError::ProducerNotNamed(_) => {
+                        Some((GmmCause::PayloadWasNotForwarded, None))
+                    }
+                    _ => None,
+                };
+                if let Some((cause, back_off)) = final_cause {
                     self.pending_establishments.remove(&key);
-                    let (cause, back_off) = match dnn {
-                        true => (
-                            GmmCause::DnnNotSupportedOrNotSubscribedInTheSlice,
-                            Some(no_smf_for_dnn_back_off()),
-                        ),
-                        false => (GmmCause::PayloadWasNotForwarded, None),
-                    };
                     return self
                         .answer_not_forwarded(
                             association_id,
@@ -17335,12 +17342,12 @@ impl NgapServer {
                         .await;
                 }
                 let failing_over = smf_failing_over(&e);
-                if failing_over {
+                if let (true, Some((host, port))) = (failing_over, &a.smf) {
                     // #1101: this SMF asked to be replaced. Its endpoint sorts last in
                     // the next selection (#664 hold-down), and its cached profile is
                     // dropped, so the retry re-runs NRF discovery instead of picking it
-                    // again (TS 29.500 §5.2.7.2: "retry ... after a new discovery").
-                    let (host, port) = &a.smf;
+                    // again (TS 29.500 §5.2.7.2: "retry ... after a new discovery"). When
+                    // the SCP found it, the SCP has to do so.
                     let ctx = nextgcore_sbi::context::global_context();
                     ctx.note_endpoint_failure(host, *port, true);
                     let evicted = ctx.evict_nf_instances_at_endpoint(host, *port).await;
@@ -28598,6 +28605,7 @@ fn gmm_cause_from_sbi_error(err: &crate::sbi_path::SbiError) -> GmmCause {
         | SbiError::GatewayTimeout
         | SbiError::NfInstanceNotFound
         | SbiError::NoSmfServes { .. }
+        | SbiError::ProducerNotNamed(_)
         | SbiError::ServiceNotFound(_)
         | SbiError::ResponseParseError(_)
         | SbiError::TokenRefused { .. } => GmmCause::PayloadWasNotForwarded,
@@ -29220,6 +29228,7 @@ mod tests {
     mod sbi_priority_tests;
     /// #2931: the SCP finds the AUSF, the UDM and the NSSF.
     mod scp_discovery_tests;
+    mod scp_session_tests;
     /// #3398: a registration that goes on without an SDM subscription.
     mod sdm_subscription_tests;
     mod serving_network_tests;
@@ -36214,6 +36223,7 @@ mod tests {
                 guami: ("001".to_string(), "01".to_string()),
                 amf_id_hex: "020040".to_string(),
                 container: None,
+                am_pcf: None,
             })
         };
         let creates = || {

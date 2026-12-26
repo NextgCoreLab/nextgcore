@@ -110,6 +110,7 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `amf_ngap_ue_associated_refused` | counter | | UE-associated NGAP messages refused for a UE the sender does not serve (#739) |
 | `amf_unauthenticated_ue_dropped` | counter | | UEs released before they authenticated, because the limit on such UEs (`AMF_MAX_UNAUTHENTICATED_UES`) was reached |
 | `amf_unauthenticated_emergency_ue_dropped` | counter | | UEs registered for emergency services unauthenticated and released without a PDU session, because the limit on such UEs (`AMF_MAX_UNAUTHENTICATED_EMERGENCY_UES`) was reached |
+| `amf_sbi_producer_not_named` | counter | | SM contexts and policy associations lost because the answer did not name the SMF or PCF that the SCP chose (`NEXTGCORE_SBI_SCP_DISCOVERY=scp`) |
 | `amf_nsac_ue_admissions` | gauge | | UE admissions (SUPI, access type, S-NSSAI) the NSACF granted and the AMF holds, each to be counted out on deregistration (#1876) |
 | `amf_nsac_ue_decreases_pending` | gauge | | Nnsacf_NSAC_NumOfUEsUpdate DECREASEs that failed, parked for the reconciler (#1876) |
 | `amf_nsac_ue_decreases_total` | counter | `result` (`accepted`, `refused`, `failed`: parked, `superseded`: not sent, the UE is admitted again or being admitted) | DECREASEs sent on deregistration, S-NSSAI removal or a denied registration's rollback |

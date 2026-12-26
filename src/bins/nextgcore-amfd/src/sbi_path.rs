@@ -158,8 +158,12 @@ pub enum SbiError {
     /// §5.5.1.2.5).
     TokenRefused { what: String, status: u16 },
     /// SMFs are known, and none of them serves the new PDU session (#2813). `dnn`: one
-    /// serves its S-NSSAI, but none serves its DNN there.
+    /// serves its S-NSSAI, but none serves its DNN there. An SCP that found none does not
+    /// tell that.
     NoSmfServes { dnn: bool },
+    /// The SCP chose the NF that made a context, and its answer does not name it (#2931). No
+    /// later request about the context can get there.
+    ProducerNotNamed(nextgcore_sbi::types::NfType),
 }
 
 impl std::fmt::Display for SbiError {
@@ -177,6 +181,13 @@ impl std::fmt::Display for SbiError {
                 write!(
                     f,
                     "no known SMF serves the S-NSSAI, DNN and TAI of the session"
+                )
+            }
+            SbiError::ProducerNotNamed(nf) => {
+                write!(
+                    f,
+                    "the answer does not name the {} that gave it",
+                    nf.to_str()
                 )
             }
             SbiError::RequestFailed(s) => write!(f, "Request failed: {s}"),
@@ -1751,12 +1762,16 @@ async fn cached_smf_endpoint(id: &str) -> Option<(String, u16)> {
 /// recorded under its 201's producer has the ID lowercased
 /// (`producer_nf_instance_id`), while the NRF may list the instance in upper case.
 async fn cached_smf(id: &str) -> Option<NfInstance> {
-    let smf = nextgcore_sbi::types::NfType::Smf;
+    cached_instance(nextgcore_sbi::types::NfType::Smf, id).await
+}
+
+/// The cached instance `id` of type `nf`.
+async fn cached_instance(nf: nextgcore_sbi::types::NfType, id: &str) -> Option<NfInstance> {
     let ctx = global_context();
     match ctx.get_nf_instance(id).await {
-        Some(i) => Some(i).filter(|i| i.nf_type == smf),
+        Some(i) => Some(i).filter(|i| i.nf_type == nf),
         None => ctx
-            .find_nf_instances_by_type(smf)
+            .find_nf_instances_by_type(nf)
             .await
             .into_iter()
             .find(|i| i.id.eq_ignore_ascii_case(id)),
@@ -2129,14 +2144,17 @@ pub async fn call_smf_create_sm_context(
     redcap_indication: bool,
     identity: &SmContextIdentity,
 ) -> SbiResult<SmContextCreateResponse> {
-    let (smf_host, smf_port) = (smf.endpoint.0.as_str(), smf.endpoint.1);
+    let to = match &smf.producer {
+        Producer::At(host, port) => format!("{host}:{port}"),
+        Producer::Delegated(_) => "one that the SCP finds".to_string(),
+    };
     log::info!(
-        "Calling SMF SM Context Create: {smf_host}:{smf_port}, PSI={pdu_session_id}, SST={sst}, \
+        "Calling SMF SM Context Create: {to}, PSI={pdu_session_id}, SST={sst}, \
          DNN={}, redcap={redcap_indication}",
         dnn.unwrap_or("<omitted: SMF selects the subscribed default>")
     );
 
-    let mut client = smf_client(smf_host, smf_port);
+    let mut client = producer_client(&smf.producer, nextgcore_sbi::types::NfType::Smf);
     if let Some(session) = smf.serves.clone() {
         // Not to an SMF that serves another slice, DNN or area.
         client = client.with_failover_among(std::sync::Arc::new(move |other| {
@@ -2158,10 +2176,18 @@ pub async fn call_smf_create_sm_context(
         identity,
     );
 
-    let response = client
-        .send_request(request)
-        .await
-        .map_err(|e| SbiError::RequestFailed(format!("SMF request failed: {e}")))?;
+    let mut result = client.send_request(request.clone()).await;
+    if let (Err(nextgcore_sbi::SbiError::NoProducer(why)), Some(other)) = (&result, &smf.or_else) {
+        log::warn!(
+            "No SMF serves the slice and DNN of the PDU session ({why}): any other is asked"
+        );
+        let client = producer_client(other, nextgcore_sbi::types::NfType::Smf);
+        result = client.send_request(request).await;
+    }
+    let response = result.map_err(|e| match e {
+        nextgcore_sbi::SbiError::NoProducer(_) => SbiError::NoSmfServes { dnn: false },
+        e => SbiError::RequestFailed(format!("SMF request failed: {e}")),
+    })?;
 
     if response.is_bearer_refusal() {
         return Err(token_refused("SMF", &response));
@@ -2218,11 +2244,15 @@ pub async fn call_smf_create_sm_context(
         n2_sm_info.len()
     );
 
-    let smf_authority = response
-        .header
-        .authority
-        .clone()
-        .or_else(|| Some(format!("{smf_host}:{smf_port}")));
+    let smf_authority = match response.header.authority.clone() {
+        Some(authority) => Some(authority),
+        None => {
+            let service = nextgcore_sbi::types::SbiServiceType::NsmfPdusession;
+            let nf = nextgcore_sbi::types::NfType::Smf;
+            let (host, port) = made_at(&smf.producer, &response, nf, service).await?;
+            Some(format!("{host}:{port}"))
+        }
+    };
     let (smf_instance_id, smf_shared) = sm_context_creator(
         response.http.producer_nf_instance_id(),
         smf_authority.as_deref(),
@@ -2550,6 +2580,7 @@ pub(crate) fn peer_update_retry_wait(n: u32, e: &SbiError) -> Option<std::time::
         // A 401/403 status was never retried (#1779 review M1 keeps that).
         SbiError::ResponseParseError(_)
         | SbiError::InvalidState
+        | SbiError::ProducerNotNamed(_)
         | SbiError::TokenRefused { .. } => None,
         SbiError::RequestFailed(_)
         | SbiError::Timeout
@@ -2770,6 +2801,45 @@ fn answered_at(producer: &Producer, response: &SbiResponse) -> Option<(String, u
         Producer::At(host, port) => Some((host, port)),
         Producer::Delegated(_) => None,
     }
+}
+
+/// Where the NF of type `nf` is that made the resource of `response`. When the SCP found it,
+/// the answer names it: by its address, or by its instance alone (TS 29.500 §6.10.3.4), which
+/// the NRF then knows.
+async fn made_at(
+    producer: &Producer,
+    response: &SbiResponse,
+    nf: nextgcore_sbi::types::NfType,
+    service: nextgcore_sbi::types::SbiServiceType,
+) -> SbiResult<(String, u16)> {
+    if let Some(at) = answered_at(producer, response) {
+        return Ok(at);
+    }
+    if let Some(id) = response.http.producer_nf_instance_id() {
+        let cached = || async { cached_instance(nf, &id).await?.endpoint_for(service) };
+        if let Some(at) = cached().await {
+            return Ok(at);
+        }
+        let wanted = [(
+            "target-nf-instance-id",
+            nextgcore_sbi::uri_encode::encode_query_value(&id),
+        )];
+        match amf_nrf_discover_qualified(nf.to_str(), service.to_name(), &wanted).await {
+            Ok(()) => {
+                if let Some(at) = cached().await {
+                    return Ok(at);
+                }
+            }
+            Err(e) => log::warn!("The NRF was asked for the {} {id}: {e}", nf.to_str()),
+        }
+    }
+    log::warn!(
+        "The SCP chose a {} for {}, and the answer does not name it: what it made there is lost",
+        nf.to_str(),
+        service.to_name()
+    );
+    crate::metrics::global().inc(crate::metrics::GlobalMetric::ProducerNotNamed);
+    Err(SbiError::ProducerNotNamed(nf))
 }
 
 /// An SMF client: the peer's SBI profile, OAuth2 when configured, and response
@@ -3700,13 +3770,44 @@ pub(crate) fn found_by_the_scp(service: SbiServiceType) -> Option<Producer> {
         SbiServiceType::NudmUecm => (NfType::Udm, Service::NudmUecm),
         SbiServiceType::NudmSdm => (NfType::Udm, Service::NudmSdm),
         SbiServiceType::NnssfNsselection => (NfType::Nssf, Service::NnssfNsselection),
+        SbiServiceType::NpcfAmPolicyControl => (NfType::Pcf, Service::NpcfAmPolicyControl),
         _ => return None,
     };
+    wanted_from_the_scp(nf, service).map(Producer::Delegated)
+}
+
+/// What the SCP is asked for when it does the discovery (#2931); `None` when this AMF does.
+pub(crate) fn wanted_from_the_scp(
+    nf: nextgcore_sbi::types::NfType,
+    service: nextgcore_sbi::types::SbiServiceType,
+) -> Option<nextgcore_sbi::delegated::Wanted> {
     nextgcore_sbi::delegated::delegates().then(|| {
         // The SCP is told who asks, also when this AMF registers with no NRF.
-        nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Amf);
-        Producer::Delegated(nextgcore_sbi::delegated::Wanted::new(nf, service))
+        nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Amf);
+        nextgcore_sbi::delegated::Wanted::new(nf, service)
     })
+}
+
+/// The PCF for the UE policy association of a UE (TS 29.525), whose AM policy association is
+/// at `am_pcf`: the same one, unless this AMF finds its PCFs itself.
+pub(crate) async fn ue_policy_pcf(am_pcf: Option<(String, u16)>) -> Producer {
+    use nextgcore_sbi::types::{NfType, SbiServiceType as Service};
+    match (
+        wanted_from_the_scp(NfType::Pcf, Service::NpcfUePolicyControl),
+        am_pcf,
+    ) {
+        (Some(_), Some((host, port))) => Producer::At(host, port),
+        (Some(wanted), None) => Producer::Delegated(wanted),
+        (None, _) => {
+            // The same PCF that serves AM policy: TS 29.525 and TS 29.507 are two services of
+            // one NF, and this build has no separate UE-policy PCF.
+            let any = resolve_nf_endpoint_async(SbiServiceType::NpcfAmPolicyControl);
+            let (host, port) = any
+                .await
+                .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
+            Producer::At(host, port)
+        }
+    }
 }
 
 /// A producer of `service`: one that the SCP finds, or as [`resolve_nf_endpoint_async`].
@@ -5680,15 +5781,14 @@ fn json_of(response: &SbiResponse) -> serde_json::Value {
 }
 
 /// Npcf_AMPolicyControl_Create: POST /npcf-am-policy-control/v1/policies
-/// (TS 29.507 §4.2.2.1). Returns the policy association ID and the PCF's
-/// `PolicyAssociation`.
+/// (TS 29.507 §4.2.2.1). Returns the policy association ID, the PCF's
+/// `PolicyAssociation` and the PCF that has it.
 pub async fn call_pcf_am_policy_create(
-    pcf_host: &str,
-    pcf_port: u16,
+    pcf: &Producer,
     // The `PolicyAssociationRequest` ([`crate::am_policy::create_request`]).
     request: &serde_json::Value,
-) -> SbiResult<(String, serde_json::Value)> {
-    let client = peer_client(nextgcore_sbi::types::NfType::Pcf, pcf_host, pcf_port);
+) -> SbiResult<(String, serde_json::Value, (String, u16))> {
+    let client = producer_client(pcf, nextgcore_sbi::types::NfType::Pcf);
 
     let response = client
         .post_json("/npcf-am-policy-control/v1/policies", request)
@@ -5712,9 +5812,11 @@ pub async fn call_pcf_am_policy_create(
             })
         })
         .unwrap_or_else(|| "1".to_string());
+    let service = nextgcore_sbi::types::SbiServiceType::NpcfAmPolicyControl;
+    let at = made_at(pcf, &response, nextgcore_sbi::types::NfType::Pcf, service).await?;
 
     log::info!("Npcf_AMPolicyControl_Create OK (polAssoId={assoc_id})");
-    Ok((assoc_id, json_of(&response)))
+    Ok((assoc_id, json_of(&response), at))
 }
 
 /// Wave-6 E7 kill-switch for the UE Policy Association at registration:
@@ -5741,11 +5843,10 @@ fn ue_policy_assoc_enabled_value(value: Option<&str>) -> bool {
 /// mandatory) plus the `servingPlmn` and `guami` optionals so the PCF can
 /// address the serving AMF for the Namf N1N2 delivery leg (E4). Returns the
 /// policy association ID parsed from the Location header (fallback:
-/// `polAssoId` in the body).
+/// `polAssoId` in the body), and the PCF that has it.
 #[allow(clippy::too_many_arguments)]
 pub async fn call_pcf_ue_policy_create(
-    pcf_host: &str,
-    pcf_port: u16,
+    pcf: &Producer,
     supi: &str,
     serving_plmn_mcc: &str,
     serving_plmn_mnc: &str,
@@ -5757,8 +5858,8 @@ pub async fn call_pcf_ue_policy_create(
     ue_policy_container: Option<&[u8]>,
     // #1518: the token for the association's `notificationUri`.
     notify_token: &str,
-) -> SbiResult<String> {
-    let client = peer_client(nextgcore_sbi::types::NfType::Pcf, pcf_host, pcf_port);
+) -> SbiResult<(String, (String, u16))> {
+    let client = producer_client(pcf, nextgcore_sbi::types::NfType::Pcf);
 
     let mut body = serde_json::json!({
         // #92: ABSOLUTE and scheme-derived (was a relative path the PCF could not POST
@@ -5817,8 +5918,11 @@ pub async fn call_pcf_ue_policy_create(
             )
         })?;
 
+    let service = nextgcore_sbi::types::SbiServiceType::NpcfUePolicyControl;
+    let at = made_at(pcf, &response, nextgcore_sbi::types::NfType::Pcf, service).await?;
+
     log::info!("[{supi}] Npcf_UEPolicyControl_Create OK (polAssoId={assoc_id})");
-    Ok(assoc_id)
+    Ok((assoc_id, at))
 }
 
 /// Npcf_UEPolicyControl_Delete: DELETE
@@ -6965,6 +7069,10 @@ async fn update_sm_context_ho_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(port: u16) -> Producer {
+        Producer::At("127.0.0.1".to_string(), port)
+    }
 
     /// #2385 (review m2 on #2330): the move log treats two spellings of one SMF
     /// instance ID as one instance (TS 29.571 Table 5.3.2-1: the receiver handles the
@@ -8895,8 +9003,7 @@ mod tests {
         let (server, port) = start_pcf_ue_policy_stub().await;
 
         let assoc = call_pcf_ue_policy_create(
-            "127.0.0.1",
-            port,
+            &at(port),
             "imsi-001010000060040",
             "001",
             "01",
@@ -8908,7 +9015,8 @@ mod tests {
         )
         .await
         .expect("UE policy create against paired stub");
-        assert_eq!(assoc, "pol-ue-42", "polAssoId parsed from Location");
+        assert_eq!(assoc.0, "pol-ue-42", "polAssoId parsed from Location");
+        assert_eq!(assoc.1, ("127.0.0.1".to_string(), port));
 
         server.stop().await.expect("server stop");
     }
@@ -8929,8 +9037,7 @@ mod tests {
         // PTI 0x01, message type 0x04 (UE STATE INDICATION), one payload octet.
         let container = [0x01u8, 0x04, 0xAB];
         let assoc = call_pcf_ue_policy_create(
-            "127.0.0.1",
-            port,
+            &at(port),
             "imsi-with-ue-policy-container",
             "001",
             "01",
@@ -8942,11 +9049,10 @@ mod tests {
         )
         .await
         .expect("the stub 400s unless uePolReq is present and byte-exact");
-        assert_eq!(assoc, "pol-ue-42");
+        assert_eq!(assoc.0, "pol-ue-42");
 
         let assoc = call_pcf_ue_policy_create(
-            "127.0.0.1",
-            port,
+            &at(port),
             "imsi-without-ue-policy-container",
             "001",
             "01",
@@ -8958,7 +9064,7 @@ mod tests {
         )
         .await
         .expect("the stub 400s if uePolReq appears when no container was passed");
-        assert_eq!(assoc, "pol-ue-42");
+        assert_eq!(assoc.0, "pol-ue-42");
 
         server.stop().await.expect("server stop");
     }
@@ -8971,8 +9077,7 @@ mod tests {
         let (server, port) = start_pcf_ue_policy_stub().await;
 
         let result = call_pcf_ue_policy_create(
-            "127.0.0.1",
-            port,
+            &at(port),
             "imsi-pcf-unavailable",
             "001",
             "01",
@@ -8996,8 +9101,7 @@ mod tests {
         // test fail about 1 workspace run in 7 -- see `refused_port`.
         let port = nextgcore_sbi::test_support::refused_port();
         let result = call_pcf_ue_policy_create(
-            "127.0.0.1",
-            port,
+            &at(port),
             "imsi-001010000060041",
             "001",
             "01",
@@ -9521,6 +9625,10 @@ mod body_cap_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    fn at(port: u16) -> Producer {
+        Producer::At("127.0.0.1".to_string(), port)
+    }
+
     /// A JSON object `base` padded with a `pad` member to exactly `len` octets.
     fn padded(base: &serde_json::Value, len: usize) -> String {
         let mut s = base.to_string();
@@ -9795,13 +9903,12 @@ mod body_cap_tests {
         let cap = MAX_PCF_RESPONSE_BODY;
         let guami = serde_json::json!({});
         assert_capped_at("AM policy create", &len, cap, || async {
-            s(call_pcf_am_policy_create("127.0.0.1", port, &serde_json::json!({})).await)
+            s(call_pcf_am_policy_create(&at(port), &serde_json::json!({})).await)
         })
         .await;
         assert_capped_at("UE policy create", &len, cap, || async {
             s(call_pcf_ue_policy_create(
-                "127.0.0.1",
-                port,
+                &at(port),
                 "imsi-1674",
                 "001",
                 "01",

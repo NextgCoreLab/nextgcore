@@ -24,6 +24,7 @@ pub const SCP_DISCOVERY_ENV: &str = "NEXTGCORE_SBI_SCP_DISCOVERY";
 /// filters by. It ignores any other, and the SCP would then take a wrong producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Factor {
+    AccessType,
     Dnn,
     Gpsi,
     GroupIdList,
@@ -31,13 +32,15 @@ pub enum Factor {
     RoutingIndicator,
     Snssais,
     Supi,
+    Tai,
     TargetNfInstanceId,
     TargetNfSetId,
     TargetPlmnList,
 }
 
 impl Factor {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
+        Self::AccessType,
         Self::Dnn,
         Self::Gpsi,
         Self::GroupIdList,
@@ -45,6 +48,7 @@ impl Factor {
         Self::RoutingIndicator,
         Self::Snssais,
         Self::Supi,
+        Self::Tai,
         Self::TargetNfInstanceId,
         Self::TargetNfSetId,
         Self::TargetPlmnList,
@@ -53,6 +57,7 @@ impl Factor {
     /// The name of the query parameter (TS 29.510 Table 6.2.3.2.3.1-1).
     pub fn name(self) -> &'static str {
         match self {
+            Self::AccessType => "access-type",
             Self::Dnn => "dnn",
             Self::Gpsi => "gpsi",
             Self::GroupIdList => "group-id-list",
@@ -60,6 +65,7 @@ impl Factor {
             Self::RoutingIndicator => "routing-indicator",
             Self::Snssais => "snssais",
             Self::Supi => "supi",
+            Self::Tai => "tai",
             Self::TargetNfInstanceId => "target-nf-instance-id",
             Self::TargetNfSetId => "target-nf-set-id",
             Self::TargetPlmnList => "target-plmn-list",

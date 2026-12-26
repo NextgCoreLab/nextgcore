@@ -347,3 +347,68 @@ fn a_condition_with_a_tac_pattern_is_not_supported() {
         }
     }
 }
+
+/// #2931: `access-type`. One `SmfInfo` has to support it, with the slice, the DNN and the area.
+#[test]
+fn a_discovery_finds_only_smfs_that_support_the_access_type_2931() {
+    let info = |access: Value, dnn: &str, tac: &str| {
+        json!({
+            "accessType": access,
+            "taiList": [tai(tac)],
+            "sNssaiSmfInfoList": [{"sNssai": {"sst": 1}, "dnnSmfInfoList": [{"dnn": dnn}]}],
+        })
+    };
+    let (gpp, non_3gpp) = ("3GPP_ACCESS", "NON_3GPP_ACCESS");
+    let asked = |access: &str, dnn: Option<&str>, tac: Option<&str>| DiscoveryQuery {
+        target_nf_type: "SMF".to_string(),
+        requester_nf_type: "AMF".to_string(),
+        access_type: Some(access.to_string()),
+        dnn: dnn.map(str::to_string),
+        tai: tac.map(tai),
+        ..Default::default()
+    };
+    for (held, serves) in [
+        (json!([gpp]), [true, false]),
+        (json!([non_3gpp]), [false, true]),
+        (json!([gpp, non_3gpp]), [true, true]),
+        (json!([]), [true, true]),
+        (Value::Null, [true, true]),
+    ] {
+        let mut info = info(held, "a", "000001");
+        if info["accessType"].is_null() {
+            info.as_object_mut().unwrap().remove("accessType");
+        }
+        for extra in [
+            json!({"smfInfo": info}),
+            json!({"smfInfoList": {"1": info}}),
+        ] {
+            let smf = nf("SMF", extra);
+            let found = [gpp, non_3gpp].map(|a| found(&smf, &asked(a, None, None)));
+            assert_eq!(found, serves, "{smf}");
+        }
+    }
+    // An SMF that says nothing of itself, and a type without access types.
+    for nf_type in ["SMF", "PCF"] {
+        let mut query = asked(non_3gpp, Some("a"), Some("000001"));
+        query.target_nf_type = nf_type.to_string();
+        assert!(found(&nf(nf_type, json!({})), &query), "{nf_type}");
+    }
+    let smf = nf(
+        "SMF",
+        json!({"smfInfoList": {
+            "1": info(json!([gpp]), "a", "000001"),
+            "2": info(json!([non_3gpp]), "b", "000002"),
+        }}),
+    );
+    for (access, dnn, tac, serves) in [
+        (gpp, Some("a"), Some("000001"), true),
+        (non_3gpp, Some("b"), Some("000002"), true),
+        (gpp, Some("b"), None, false),
+        (non_3gpp, Some("a"), None, false),
+        (gpp, None, Some("000002"), false),
+        (non_3gpp, None, Some("000001"), false),
+    ] {
+        let query = asked(access, dnn, tac);
+        assert_eq!(found(&smf, &query), serves, "{access} {dnn:?} {tac:?}");
+    }
+}
