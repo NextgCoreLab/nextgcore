@@ -3,7 +3,8 @@
 //! it, from what the discovered SMFs say they serve (TS 23.501 §6.3.2, #2813).
 
 use nextgcore_sbi::context::{global_context, NfInstance};
-use nextgcore_sbi::types::SbiServiceType;
+use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
+use nextgcore_sbi::types::{NfType, SbiServiceType};
 use nextgcore_sbi::uri_encode::encode_query_value;
 use serde_json::{json, Map, Value};
 
@@ -123,17 +124,49 @@ pub struct SessionToServe {
 /// The SMF for a new PDU session.
 #[derive(Debug, Clone)]
 pub struct SelectedSmf {
-    pub endpoint: (String, u16),
+    pub producer: Producer,
     /// The session, when only an SMF that serves it can take the place of this one.
     pub serves: Option<SessionToServe>,
+    /// What to ask the SCP for when it finds no `producer`.
+    pub or_else: Option<Producer>,
 }
 
 impl SelectedSmf {
     /// The SMF at `endpoint`, or another one if that cannot be reached.
-    pub fn at(endpoint: (String, u16)) -> Self {
+    pub fn at((host, port): (String, u16)) -> Self {
         Self {
-            endpoint,
+            producer: Producer::At(host, port),
             serves: None,
+            or_else: None,
+        }
+    }
+
+    /// The SMF that the SCP finds for `session` (#2931): `wanted`, and what the session needs.
+    /// An `emergency` session goes to any other in its area when none serves its slice and DNN.
+    fn found_by_the_scp(wanted: &Wanted, session: &SessionToServe, emergency: bool) -> Self {
+        let access = (Factor::AccessType, access_type(session).to_string());
+        let mut needs = criteria(session);
+        needs.push(access);
+        let with = |needs: &[(Factor, String)]| {
+            let add = |wanted: Wanted, (factor, value): &(Factor, String)| {
+                wanted.with(*factor, value.as_str())
+            };
+            Producer::Delegated(needs.iter().fold(wanted.clone(), add))
+        };
+        let producer = with(&needs);
+        needs.retain(|(factor, _)| !matches!(factor, Factor::Snssais | Factor::Dnn));
+        Self {
+            producer,
+            serves: None,
+            or_else: emergency.then(|| with(&needs)),
+        }
+    }
+
+    /// Where it is; `None` when the SCP finds it.
+    pub fn endpoint(&self) -> Option<(String, u16)> {
+        match &self.producer {
+            Producer::At(host, port) => Some((host.clone(), *port)),
+            Producer::Delegated(_) => None,
         }
     }
 }
@@ -262,10 +295,7 @@ fn serving_priority(of: Option<&Value>, session: &SessionToServe, of_smf: u64) -
     if smf_infos(of).next().is_none() {
         return profile_covers(of, session).then_some(of_smf);
     }
-    let access = match session.non_3gpp {
-        true => "NON_3GPP_ACCESS",
-        false => "3GPP_ACCESS",
-    };
+    let access = access_type(session);
     let plmn = &session.tai.plmn_id;
     smf_infos(of)
         .filter(|info| {
@@ -279,6 +309,14 @@ fn serving_priority(of: Option<&Value>, session: &SessionToServe, of_smf: u64) -
         })
         .map(|info| info["priority"].as_u64().unwrap_or(of_smf))
         .min()
+}
+
+/// The `AccessType` (TS 29.571 §5.4.3.1) of the UE.
+fn access_type(session: &SessionToServe) -> &'static str {
+    match session.non_3gpp {
+        true => "NON_3GPP_ACCESS",
+        false => "3GPP_ACCESS",
+    }
 }
 
 /// Whether an SMF with `of` in its profile serves `session`.
@@ -311,21 +349,30 @@ fn best(known: &[NfInstance], session: &SessionToServe, emergency: bool) -> Opti
     ranked.min_by_key(|(rank, _)| *rank).map(|(_, at)| at)
 }
 
-/// The query parameters that say what the SMF has to serve (TS 29.510 §6.2.3.2.3.1).
-fn criteria(session: &SessionToServe) -> Vec<(&'static str, String)> {
+/// The query parameters that say what the SMF has to serve (TS 29.510 §6.2.3.2.3.1), not
+/// percent-encoded.
+fn criteria(session: &SessionToServe) -> Vec<(Factor, String)> {
     let slices = json!([snssai_to_json(&session.s_nssai)]);
     let tai = json!({
         "plmnId": { "mcc": session.tai.plmn_id.mcc(), "mnc": session.tai.plmn_id.mnc() },
         "tac": format!("{:06X}", session.tai.tac & 0x00FF_FFFF),
     });
     let mut query = vec![
-        ("snssais", encode_query_value(&slices.to_string())),
-        ("tai", encode_query_value(&tai.to_string())),
+        (Factor::Snssais, slices.to_string()),
+        (Factor::Tai, tai.to_string()),
     ];
     if let Some(dnn) = &session.dnn {
-        query.push(("dnn", encode_query_value(network_identifier(dnn))));
+        query.push((Factor::Dnn, network_identifier(dnn).to_string()));
     }
     query
+}
+
+/// [`criteria`] in the query to the NRF.
+fn nrf_query(session: &SessionToServe) -> Vec<(&'static str, String)> {
+    criteria(session)
+        .into_iter()
+        .map(|(factor, value)| (factor.name(), encode_query_value(&value)))
+        .collect()
 }
 
 /// Select the SMF of a new PDU session (TS 23.501 §6.3.2, TS 23.502 §4.3.2.2.3): a known one
@@ -335,7 +382,18 @@ fn criteria(session: &SessionToServe) -> Vec<(&'static str, String)> {
 /// [`SbiError::NfInstanceNotFound`] when the NRF did not answer. An emergency
 /// session then goes to one without an `SmfInfo`, and to any of them when there is none.
 /// When none is known at all it is the configured SMF.
+///
+/// When the SCP does the discovery, it is one that the SCP finds, and none of this applies.
 pub async fn select(session: SessionToServe, emergency: bool) -> SbiResult<SelectedSmf> {
+    if let Some(wanted) = sbi_path::wanted_from_the_scp(NfType::Smf, SERVICE) {
+        // The UE names the DNN. One that no header can have is none (TS 23.003 §9.1), and to
+        // send it again would not help.
+        let no_dnn = |dnn: &String| !dnn.bytes().all(|b| b.is_ascii_graphic());
+        if session.dnn.as_ref().is_some_and(no_dnn) {
+            return Err(SbiError::NoSmfServes { dnn: false });
+        }
+        return Ok(SelectedSmf::found_by_the_scp(&wanted, &session, emergency));
+    }
     let mut known = known_smfs().await;
     let mut found = best(&known, &session, emergency);
     let mut nrf_failed = false;
@@ -349,8 +407,8 @@ pub async fn select(session: SessionToServe, emergency: bool) -> SbiResult<Selec
     }
     if let Some(endpoint) = found {
         return Ok(SelectedSmf {
-            endpoint,
             serves: (!emergency).then_some(session),
+            ..SelectedSmf::at(endpoint)
         });
     }
     if known.is_empty() {
@@ -405,7 +463,7 @@ async fn known_smfs() -> Vec<NfInstance> {
 /// Ask the NRF for the SMFs that serve `session`. They are then known.
 async fn ask_nrf(session: &SessionToServe) -> Result<(), String> {
     let service = sbi_path::service_name::NSMF_PDUSESSION;
-    sbi_path::amf_nrf_discover_qualified("SMF", service, &criteria(session)).await
+    sbi_path::amf_nrf_discover_qualified("SMF", service, &nrf_query(session)).await
 }
 
 #[cfg(test)]
@@ -425,6 +483,61 @@ mod tests {
 
     fn some(dnn: &str) -> Result<Option<String>, String> {
         Ok(Some(dnn.to_string()))
+    }
+
+    fn of_a_ue(dnn: Option<&str>, non_3gpp: bool) -> SessionToServe {
+        SessionToServe {
+            s_nssai: S1A,
+            dnn: dnn.map(str::to_string),
+            tai: Tai5gs {
+                plmn_id: crate::context::PlmnId::new("999", "70"),
+                tac: 0x10,
+            },
+            non_3gpp,
+        }
+    }
+
+    /// #2931: without the SCP's discovery the query is what it was before that existed.
+    #[test]
+    fn the_query_to_the_nrf_is_the_same_as_before_2931() {
+        let slices = "%5B%7B%22sst%22%3A1%2C%22sd%22%3A%2200000a%22%7D%5D";
+        let tai = "%7B%22plmnId%22%3A%7B%22mcc%22%3A%22999%22%2C%22mnc%22%3A%2270%22%7D%2C\
+                   %22tac%22%3A%22000010%22%7D";
+        let query = nrf_query(&of_a_ue(Some("a b.mnc070.mcc999.gprs"), true));
+        let expected = [("snssais", slices), ("tai", tai), ("dnn", "a%20b")];
+        assert_eq!(query, expected.map(|(name, v)| (name, v.to_string())));
+        assert_eq!(nrf_query(&of_a_ue(None, false)).len(), 2);
+    }
+
+    /// #2931: what the SCP is told of the session, and that only an emergency session goes to an
+    /// SMF of another slice and DNN.
+    #[test]
+    fn the_scp_is_told_what_the_session_needs_2931() {
+        let any = Wanted::new(NfType::Smf, SERVICE);
+        let slices = r#"[{"sst":1,"sd":"00000a"}]"#;
+        let tai = r#"{"plmnId":{"mcc":"999","mnc":"70"},"tac":"000010"}"#;
+        for (non_3gpp, access) in [(false, "3GPP_ACCESS"), (true, "NON_3GPP_ACCESS")] {
+            let there = any
+                .clone()
+                .with(Factor::Tai, tai)
+                .with(Factor::AccessType, access);
+            let serves = there.clone().with(Factor::Snssais, slices);
+            for (dnn, producer) in [
+                (None, serves.clone()),
+                (Some("ims"), serves.with(Factor::Dnn, "ims")),
+            ] {
+                let producer = Producer::Delegated(producer);
+                for (emergency, or_else) in [
+                    (false, None),
+                    (true, Some(Producer::Delegated(there.clone()))),
+                ] {
+                    let session = of_a_ue(dnn, non_3gpp);
+                    let smf = SelectedSmf::found_by_the_scp(&any, &session, emergency);
+                    assert_eq!((&smf.producer, &smf.or_else), (&producer, &or_else));
+                    assert_eq!(smf.endpoint(), None);
+                }
+            }
+        }
     }
 
     /// TS 23.501 §5.6.1: the default DNN of the slice, else the configured one.

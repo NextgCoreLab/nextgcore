@@ -39,7 +39,7 @@ fn serving(sst: u8, dnn: &str, tac: &str) -> Value {
 }
 
 /// A UE in TAC 1 asks for PSI 5 on `slice` and `dnn`, with `request_type`.
-async fn asks(
+pub(super) async fn asks(
     server: &mut NgapServer,
     (ue, ran): (u64, u32),
     slice: &SNssai,
@@ -66,10 +66,11 @@ async fn asks(
 
 /// The UE got its request back with #91 and a back-off timer of 32 to 62 s, or with #90 and no
 /// timer: the octets after the PDU session ID (TS 24.501 §8.2.11).
-fn assert_refused(server: &mut NgapServer, cause: u8, what: &str) {
+pub(super) fn assert_refused(server: &mut NgapServer, cause: u8, what: &str) {
     let sent = take_sent_ngap(server);
     let [(_, answer)] = &sent[..] else {
-        panic!("{what}: one answer, not {}", sent.len());
+        let sent: Vec<_> = sent.iter().map(|(_, pdu)| decode_sent(pdu)).collect();
+        panic!("{what}: one answer, not {sent:?}");
     };
     let Sent::DownlinkNas { nas_pdu, .. } = decode_sent(answer) else {
         panic!("{what}: a DL NAS TRANSPORT");

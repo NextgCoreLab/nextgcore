@@ -1498,7 +1498,7 @@ pub(super) async fn settle_establishments(server: &mut NgapServer) {
 }
 
 /// Make every waiting establishment due now.
-fn make_establishments_due(server: &mut NgapServer) {
+pub(super) fn make_establishments_due(server: &mut NgapServer) {
     let now = std::time::Instant::now();
     for p in server.pending_establishments.values_mut() {
         p.next_attempt = now;
@@ -2640,7 +2640,8 @@ async fn a_late_success_for_an_earlier_request_is_released_not_applied() {
             sst: 1,
             sd: None,
             dnn: None,
-            smf: ("127.0.0.1".to_string(), smf_port),
+            // The answer says where it is.
+            smf: None,
             result: Ok(crate::sbi_path::SmContextCreateResponse {
                 n1_sm_msg: vec![0x2E, 0x05, 0x01, 0xC2],
                 n2_sm_info: transfer_for("late-796"),
@@ -2697,7 +2698,7 @@ async fn a_late_reject_of_the_smf_is_no_second_answer_3518() {
                 sst: 1,
                 sd: None,
                 dnn: None,
-                smf: ("127.0.0.1".to_string(), 1),
+                smf: Some(("127.0.0.1".to_string(), 1)),
                 result: Err(crate::sbi_path::SbiError::SmfRefused {
                     status: 403,
                     cause: None,

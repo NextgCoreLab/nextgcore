@@ -66,7 +66,9 @@ async fn the_nrf_is_asked_for_an_smf_that_serves_the_session_2813() {
     ctx.clear_nf_instances().await;
     nextgcore_amfd::sbi_path::register_rediscovery_hook();
     let port_of = |found: Result<nextgcore_amfd::smf_selection::SelectedSmf, SbiError>| {
-        found.map(|smf| smf.endpoint.1).map_err(|e| e.to_string())
+        found
+            .map(|smf| smf.endpoint().expect("found here").1)
+            .map_err(|e| e.to_string())
     };
 
     // No SMF is known, and none comes from the NRF: the configured one.
@@ -81,6 +83,7 @@ async fn the_nrf_is_asked_for_an_smf_that_serves_the_session_2813() {
     let json_param = |name: &str| serde_json::from_str::<Value>(param(name).expect(name)).ok();
     assert_eq!(param("target-nf-type"), Some("SMF"));
     assert_eq!(param("dnn"), Some("internet"));
+    assert_eq!(param("access-type"), None);
     assert_eq!(
         json_param("snssais"),
         Some(json!([{ "sst": 1, "sd": "0000ab" }]))
@@ -164,7 +167,7 @@ async fn the_nrf_is_asked_for_an_smf_that_serves_the_session_2813() {
             smf("smf-live", other.port(), sst_of_other, 9),
         ];
         let selected = select(session(1, "internet"), false).await.expect("one");
-        assert_eq!(selected.endpoint.1, port);
+        assert_eq!(selected.endpoint().expect("found here").1, port);
         let identity = SmContextIdentity::default();
         let n1 = [0x2E, 5, 1, 0xC1, 0xFF, 0xFF];
         let slice = (1, Some(0xAB));

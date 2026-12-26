@@ -1,7 +1,6 @@
 //! What an NF profile says it serves: slices, DNNs and the `xxxInfo` data, as NF
 //! discovery and the subscription conditions read them (TS 29.510 §6.2.3.2.3.1).
 
-use crate::serving_area::serves_tai;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
@@ -156,13 +155,13 @@ pub fn keep_only_slices(v: &mut Value, wanted: &[Value]) {
 /// network slice(s) identified by the Snssai(s)"). `*` is the `WildcardDnn` of TS 29.571
 /// (#475). A profile that lists no DNN serves any.
 ///
-/// With `tai`, the same `smfInfo` or `upfInfo` must serve all of them: each "defines an
-/// independent combination of parameters" (Table 6.1.6.2.2-1 NOTE 26).
+/// The same `smfInfo` or `upfInfo` must serve the UE too, as `serves_ue` says: each "defines
+/// an independent combination of parameters" (Table 6.1.6.2.2-1 NOTE 26).
 pub fn serves_dnn(
     profile: &Value,
     dnn: Option<&str>,
     slices: Option<&[Value]>,
-    tai: Option<&Value>,
+    serves_ue: impl Fn(&Value) -> bool,
 ) -> bool {
     let is_it =
         |name: &Value| dnn.is_none_or(|dnn| name.as_str().is_some_and(|d| d == dnn || d == "*"));
@@ -200,7 +199,7 @@ pub fn serves_dnn(
             })
         };
         for info in infos {
-            if !tai.is_none_or(|tai| serves_tai(info, tai)) {
+            if !serves_ue(info) {
                 continue;
             }
             let mut entries = list(info, items).into_iter().flatten().peekable();

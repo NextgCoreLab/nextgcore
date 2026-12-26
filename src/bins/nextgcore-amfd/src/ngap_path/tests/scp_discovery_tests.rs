@@ -1,5 +1,5 @@
-//! #2931: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the AUSF, the UDM and the
-//! NSSF. The setting is read once in a process, so [`in_a_process_of_its_own_2931`] runs
+//! #2931: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the AUSF, the UDM, the NSSF
+//! and the PCF. The setting is read once in a process, so [`in_a_process_of_its_own_2931`] runs
 //! alone in one. The SCP is in [`the_scp_finds_the_ausf_the_udm_and_the_nssf_2931`].
 
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -15,6 +15,7 @@ use crate::sbi_path::{call_udm_sdm_get_am_data, call_udm_sdm_unsubscribe, SbiSer
 
 const AUSF: &str = "http://ausf-a.invalid:80";
 const UDM: &str = "http://udm-a.invalid:81";
+const PCF: &str = "http://pcf-a.invalid:82";
 /// Of the registration, and those whose AM data is refused by the SCP and by the UDM.
 const SUPI: &str = "imsi-001010000029321";
 const REFUSED_BY_SCP: &str = "imsi-001010000029322";
@@ -24,7 +25,7 @@ fn at_a(host: &str, port: u16) -> Option<(String, u16)> {
     Some((format!("{host}-a.invalid"), port))
 }
 
-fn from_scp(status: u16, body: serde_json::Value) -> SbiResponse {
+pub(super) fn from_scp(status: u16, body: serde_json::Value) -> SbiResponse {
     SbiResponse::with_status(status)
         .with_body(body.to_string(), "application/problem+json")
         .with_header("Server", "SCP-scp1.5gc.local")
@@ -101,6 +102,9 @@ fn answer(request: &SbiRequest, sent_before: usize) -> SbiResponse {
         ("POST", u) if u.ends_with("/sdm-subscriptions") => {
             of_udm(created(format!("{UDM}{u}/sub-gone")))
         }
+        ("POST", "/npcf-am-policy-control/v1/policies") => {
+            created(format!("{uri}/am-1")).with_header("3gpp-Sbi-Target-apiRoot", PCF)
+        }
         ("POST", u) => created(format!("{u}/created")),
         ("DELETE", u) if named && u.ends_with("/sub-gone") => from_scp(
             504,
@@ -155,7 +159,7 @@ async fn the_scp_finds_the_ausf_the_udm_and_the_nssf_2931() {
     let mut calls: Vec<_> = seen
         .iter()
         .filter(|r| {
-            ["/nausf-", "/nudm-", "/nnssf-"]
+            ["/nausf-", "/nudm-", "/nnssf-", "/npcf-"]
                 .iter()
                 .any(|service| r.header.uri.starts_with(service))
         })
@@ -190,6 +194,11 @@ async fn the_scp_finds_the_ausf_the_udm_and_the_nssf_2931() {
         format!("GET {}/smf-select-data UDM nudm-sdm", sdm(SUPI)),
         format!("POST {}/sdm-subscriptions UDM nudm-sdm", sdm(SUPI)),
         "GET /nnssf-nsselection/v2/network-slice-information NSSF nnssf-nsselection".to_string(),
+        "POST /npcf-am-policy-control/v1/policies PCF npcf-am-policy-control".to_string(),
+        // At the PCF that has the first one.
+        format!("POST /npcf-ue-policy-control/v1/policies {PCF}"),
+        format!("DELETE /npcf-am-policy-control/v1/policies/am-1 {PCF}"),
+        format!("DELETE /npcf-ue-policy-control/v1/policies/created {PCF}"),
         // At the UDM that has it. That one is gone, so then at any.
         format!("DELETE {}/sdm-subscriptions/sub-gone {UDM}", sdm(SUPI)),
         format!(
@@ -214,7 +223,9 @@ async fn the_scp_finds_the_ausf_the_udm_and_the_nssf_2931() {
         seen.iter()
             .any(|r| r.http.get_param("target-nf-type").is_some_and(|t| t == nf))
     };
-    assert!(!["AUSF", "UDM", "NSSF"].iter().any(|nf| discovered(nf)));
+    assert!(!["AUSF", "UDM", "NSSF", "PCF"]
+        .iter()
+        .any(|nf| discovered(nf)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -302,6 +313,9 @@ async fn registration_and_its_end(rig: &mut Rig) {
     assert_eq!(ue.amf_ue.allowed_nssai, [slice(1)]);
     assert_eq!(ue.sdm_subscription_id.as_deref(), Some("sub-gone"));
     assert_eq!(ue.sdm_subscription_udm, at_a("udm", 81));
+    let policy = &ue.amf_ue.policy_association;
+    assert_eq!(policy.id.as_deref(), Some("am-1"));
+    assert_eq!(policy.pcf, at_a("pcf", 82));
 
     // Each request that ends something has a reference to the permits until it is answered.
     rig.server.end_registration(id);

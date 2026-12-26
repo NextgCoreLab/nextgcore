@@ -716,7 +716,14 @@ async fn complete_with_subscription(
     if !emergency.registered {
         #[cfg(test)]
         crate::test_support::assert_pcf_env_lock_held();
-        let pcf = endpoint(until, crate::sbi_path::SbiServiceType::NpcfAmPolicyControl).await;
+        let service = crate::sbi_path::SbiServiceType::NpcfAmPolicyControl;
+        let pcf = match crate::sbi_path::found_by_the_scp(service) {
+            Some(found) => found,
+            None => {
+                let (host, port) = endpoint(until, service).await;
+                Producer::At(host, port)
+            }
+        };
         // #1518: the association's own token for its notificationUri.
         let token = crate::sbi_path::new_callback_token();
         let request = crate::am_policy::create_request(
@@ -727,9 +734,9 @@ async fn complete_with_subscription(
             served,
             &crate::sbi_path::am_policy_notification_uri(&supi, Some(&token)),
         );
-        let (id, answer) = within(
+        let (id, answer, pcf) = within(
             until,
-            crate::sbi_path::call_pcf_am_policy_create(&pcf.0, pcf.1, &request),
+            crate::sbi_path::call_pcf_am_policy_create(&pcf, &request),
         )
         .await
         .map_err(|e| {
@@ -1492,6 +1499,14 @@ struct UePolicyAssociation {
     token: String,
 }
 
+#[cfg(test)]
+impl UePolicyCreated {
+    /// The PCF of the association that was created.
+    pub(super) fn pcf(&self) -> Option<&(String, u16)> {
+        self.created.as_ref().map(|made| &made.pcf)
+    }
+}
+
 impl std::fmt::Debug for UePolicyCreated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UePolicyCreated")
@@ -1511,6 +1526,8 @@ pub(super) struct UePolicyJob {
     pub(super) guami: (String, String),
     pub(super) amf_id_hex: String,
     pub(super) container: Option<Vec<u8>>,
+    /// The PCF of the AM policy association.
+    pub(super) am_pcf: Option<(String, u16)>,
 }
 
 pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutcome> {
@@ -1519,29 +1536,27 @@ pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutco
         supi: job.supi.clone(),
         created: None,
     };
-    // The same PCF that serves AM policy: TS 29.525 and TS 29.507 are two services of one
-    // NF, and this build has no separate UE-policy PCF.
-    let pcf = crate::sbi_path::resolve_nf_endpoint_async(
-        crate::sbi_path::SbiServiceType::NpcfAmPolicyControl,
-    )
-    .await
-    .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
+    let pcf = crate::sbi_path::ue_policy_pcf(job.am_pcf).await;
     // #2370 review R2 M2: kept only where it is held. On a PCF change the new PCF gets one,
     // and the old one is deleted at its PCF once the new one exists, so a failed create
     // leaves the UE the association it had. One whose PCF was not recorded is taken to be
     // at the PCF selected now. #2919: another PCF being selected is no change while the one
-    // that holds it is there.
-    let kept = match job.held_at {
-        None => false,
-        Some(None) => true,
-        Some(Some(held_at)) => held_at == pcf || crate::sbi_path::pcf_is_usable(&held_at).await,
+    // that holds it is there. With the SCP that is the PCF of the AM policy association, which
+    // is known to be there. Without one nothing says that the other is gone.
+    let kept = match (job.held_at, &pcf) {
+        (None, _) => false,
+        (Some(None), _) | (_, Producer::Delegated(_)) => true,
+        (Some(Some(held_at)), Producer::At(host, port)) => {
+            (&held_at.0, &held_at.1) == (host, port)
+                || !nextgcore_sbi::delegated::delegates()
+                    && crate::sbi_path::pcf_is_usable(&held_at).await
+        }
     };
     if !kept {
         // #1518: the association's own notificationUri token.
         let token = crate::sbi_path::new_callback_token();
         match crate::sbi_path::call_pcf_ue_policy_create(
-            &pcf.0,
-            pcf.1,
+            &pcf,
             &job.supi,
             &job.serving.0,
             &job.serving.1,
@@ -1553,7 +1568,7 @@ pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutco
         )
         .await
         {
-            Ok(id) => answer.created = Some(UePolicyAssociation { id, pcf, token }),
+            Ok((id, pcf)) => answer.created = Some(UePolicyAssociation { id, pcf, token }),
             Err(e) => log::warn!(
                 "[{}] Npcf_UEPolicyControl_Create failed ({e}); the registration is not affected",
                 job.supi
