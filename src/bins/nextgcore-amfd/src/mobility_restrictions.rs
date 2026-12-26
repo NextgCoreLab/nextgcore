@@ -201,6 +201,13 @@ impl Restrictions {
             .then_some(GmmCause::NoSuitableCellsInTrackingArea)
     }
 
+    /// Whether the UE may not move to the EPS: "restriction for Core Network Type (EPC) and
+    /// RAT restriction for E-UTRA" (TS 23.501 §5.17.2.2.1). The forbidden areas are those of the
+    /// 5GS, and say nothing about the EPS.
+    pub fn refuses_eps(&self) -> bool {
+        self.epc || self.restricts("EUTRA")
+    }
+
     /// Whether tracking area `tac` is in a non-allowed area, or not in an allowed one.
     pub fn service_is_restricted(&self, tac: u32) -> bool {
         let area = self.service_area.as_ref();

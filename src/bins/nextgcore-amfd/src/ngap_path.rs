@@ -20572,13 +20572,20 @@ impl NgapServer {
                 required.handover_type
             );
             // Local cleanup, the same state HandoverCancel drops, done BEFORE the failure
-            // is sent (`refuse_inter_system_preparation`): a relay target and any
+            // is sent (`refuse_handover_preparation`): a relay target and any
             // per-session transfers left from an earlier preparation for this UE, so a
             // later Uplink RAN Status Transfer cannot follow them to a gNB this UE is not
             // moving to; and a preparation still in progress is cancelled at its target and
             // SMFs (#1043 review follow-up), as every other refusal does.
             return self
-                .refuse_inter_system_preparation(association_id, &required, cause)
+                .refuse_handover_preparation(association_id, &required, cause)
+                .await;
+        }
+
+        if self.handover_is_restricted(&required) {
+            let cause = crate::ngap_types::CauseRadioNetwork::HoTargetNotAllowed;
+            return self
+                .refuse_handover_preparation(association_id, &required, cause)
                 .await;
         }
 
@@ -20686,7 +20693,7 @@ impl NgapServer {
                  not hold",
                 required.amf_ue_ngap_id
             );
-            self.refuse_inter_system_preparation(
+            self.refuse_handover_preparation(
                 association_id,
                 required,
                 crate::ngap_types::CauseRadioNetwork::UnknownLocalUeNgapId,
@@ -20705,7 +20712,7 @@ impl NgapServer {
                      Target Identification for an eNB the gNB did not name",
                     required.amf_ue_ngap_id
                 );
-                self.refuse_inter_system_preparation(
+                self.refuse_handover_preparation(
                     association_id,
                     required,
                     crate::ngap_types::CauseRadioNetwork::HoTargetNotAllowed,
@@ -20772,7 +20779,7 @@ impl NgapServer {
                      its 5GS registration and PDU sessions.",
                     required.amf_ue_ngap_id
                 );
-                self.refuse_inter_system_preparation(
+                self.refuse_handover_preparation(
                     association_id,
                     required,
                     crate::ngap_types::CauseRadioNetwork::HoTargetNotAllowed,
@@ -20813,13 +20820,13 @@ impl NgapServer {
         }
     }
 
-    /// Answer a `HandoverPreparationFailure` for an inter-system preparation, with cleanup.
+    /// Answer a `HandoverPreparationFailure` for a preparation that does not start, with cleanup.
     ///
-    /// Factored out of the two sites that need it so the local cleanup cannot drift between
+    /// Factored out of the sites that need it so the local cleanup cannot drift between
     /// them: the relay target and any per-session transfers left from an earlier preparation are
     /// dropped BEFORE the failure is sent, so a failed send cannot leave a stale relay target
     /// that a later Uplink RAN Status Transfer would follow to a gNB this UE is not moving to.
-    async fn refuse_inter_system_preparation(
+    async fn refuse_handover_preparation(
         &mut self,
         association_id: u64,
         required: &crate::ngap_types::HandoverRequired,
@@ -29096,6 +29103,7 @@ mod tests {
     /// What follows when the authentication of a UE fails.
     mod failed_authentication_tests;
     mod handler_tests;
+    mod handover_restriction_tests;
     /// #2380: the 5G-IA0 emergency registration's uplink NAS COUNT, and no 5G-IA0 once
     /// authenticated.
     mod ia0_emergency_tests;

@@ -942,6 +942,13 @@ pub fn server() -> Option<&'static Arc<N26Server>> {
     N26_SERVER.get()
 }
 
+/// Test-only: install `server` and the MME `peer` for the whole process, as the startup does.
+/// They are used only while [`set_for_test`] has the switch on.
+#[cfg(test)]
+pub(crate) fn install_for_test(server: Arc<N26Server>, peer: SocketAddr) {
+    assert!(N26_SERVER.set(server).is_ok() && N26_MME_PEERS.set(vec![peer]).is_ok());
+}
+
 impl N26Server {
     /// Bind the N26 socket and spawn the receive loop.
     pub async fn open(bind: SocketAddr, restart_counter: u8) -> Result<Arc<Self>, String> {
