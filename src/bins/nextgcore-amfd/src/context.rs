@@ -5169,6 +5169,8 @@ pub struct AmfUe {
     /// The UE's `SmfSelectionSubscriptionData`, kept as `am_data` is. `None` when the UDM did
     /// not give it, or for a context restored from a record without it.
     pub smf_select_data: Option<Box<serde_json::Value>>,
+    /// The steering of roaming information of a registration, on its way to the UE and back.
+    pub steering: crate::steering::Steering,
     /// The policy of the PCF's AM policy association (`policy_association`). `None` without
     /// one, or for a context restored from a record without it.
     pub am_policy: Option<Box<crate::am_policy::AmPolicy>>,
@@ -5504,6 +5506,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("sdm_notify_token", &redacted(&self.sdm_notify_token));
         // The kept am-data carries the GPSIs: only whether it is held.
         d.field("am_data", &self.am_data.is_some());
+        d.field("steering", &self.steering);
         d.field("smf_select_data", &self.smf_select_data.is_some());
         d.field("am_policy", &self.am_policy);
         d.field(
@@ -6028,6 +6031,7 @@ impl AmfUe {
             uecm_guami: None,
             sdm_notify_token: None,
             am_data: None,
+            steering: Default::default(),
             smf_select_data: None,
             am_policy: None,
             sm_context_status_key: Some(uuid::Uuid::new_v4().simple().to_string()),

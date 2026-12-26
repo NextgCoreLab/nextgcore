@@ -1037,8 +1037,9 @@ impl NgapServer {
             ue.rejected_nssai_in_plmn = left.rejected_in_plmn;
             ue.rejected_nssai = left.rejected_in_area;
         }
-        if am_data.is_some() {
-            ue.am_data = am_data;
+        if let Some(mut am_data) = am_data {
+            crate::steering::take_from(&mut am_data, ue);
+            ue.am_data = Some(am_data);
             ue.smf_select_data = smf_select_data;
         }
         let ended: Vec<u8> = sessions
@@ -1298,7 +1299,9 @@ impl NgapServer {
         // #1222: likewise for an MPS/MCX subscription that is withdrawn.
         state.amf_ue.priority_subscription = am_data.priority_subscription;
         // #1748: what a data change notification is applied to.
-        state.amf_ue.am_data = Some(am_data.document.clone()).filter(serde_json::Value::is_object);
+        let mut document = am_data.document.clone();
+        crate::steering::take_from(&mut document, &mut state.amf_ue);
+        state.amf_ue.am_data = Some(document).filter(serde_json::Value::is_object);
         state.amf_ue.smf_select_data = smf_select_data;
 
         // New 5G-GUTI: GUAMI of this AMF + CSPRNG 5G-TMSI (TS 23.003 2.10.1)

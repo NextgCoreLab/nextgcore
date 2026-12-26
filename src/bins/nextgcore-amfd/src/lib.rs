@@ -50,6 +50,7 @@ pub(crate) mod sdm_notify; // #1748: Nudm_SDM data change notification (TS 29.50
 pub mod slice_selection; // the slices of a UE (TS 23.501 §5.15.5.2.1)
 pub mod smf_selection; // the DNN of a PDU session (TS 23.501 §5.6.1)
 pub mod snpn; // Rel-16: SNPN authentication (TS 23.501 §5.30)
+mod steering;
 pub mod timer;
 pub mod ue_store; // #341: the one authoritative live-UE store
 pub mod xn_handover; // Rel-15: Xn path switch and N2 handover (TS 23.502 §4.9)

@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 pub(super) type Requests = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
 
 /// Serve `answer` at a port of its own.
-async fn serve<F, A>(answer: F) -> (SbiServer, u16)
+pub(super) async fn serve<F, A>(answer: F) -> (SbiServer, u16)
 where
     F: Fn(SbiRequest) -> A + Send + Sync + 'static,
     A: std::future::Future<Output = SbiResponse> + Send + 'static,
