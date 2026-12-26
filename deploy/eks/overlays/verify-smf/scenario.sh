@@ -22,6 +22,9 @@
 #                      #2720  session. ONE_TIME, ImmeRep and expiry.
 #   subscription       #2731  A DNN or session type that is not subscribed is refused, and so is a
 #                             session when the UDM does not answer. A running one stays.
+#   dns-delete         #3050  The DNS context of a session is deleted at the EASDF that has it, when
+#                             the NRF lists another one first by then. That EASDF is overloaded at
+#                             first, and asked again.
 #   admission          #2669  An address pool for each DNN. A barred subscriber's sessions are
 #                      #2973  released, and new ones refused, until the bar is lifted.
 #   up-security        #2666  The Security Indication at the create and at a Service Request. A gNB
@@ -85,7 +88,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
+CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription dns-delete"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
 CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos"
 K=(kubectl -n "${NAMESPACE}")

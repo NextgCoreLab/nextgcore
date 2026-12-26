@@ -1861,6 +1861,8 @@ pub struct PolicyBinding {
     /// release: a DNS context whose session is gone is exactly the orphan the
     /// delete exists to prevent.
     pub easdf_dns_context_id: Option<String>,
+    /// #3050: the EASDF that has it. `None` in a snapshot of an earlier release.
+    pub easdf: Option<crate::easdf::Easdf>,
     /// The address of that EASDF for the UE, its first DNS server (#3059). Kept for the next
     /// accept of the session, when the UE takes it over.
     pub easdf_dns_server: Option<std::net::Ipv4Addr>,
@@ -2172,6 +2174,7 @@ impl PolicyBinding {
             serving_amf_writer: 0,
             fsm: crate::gsm_sm::GsmFsm::new(0),
             easdf_dns_context_id: None,
+            easdf: None,
             easdf_dns_server: None,
             mapped_eps_bearer_id: None,
             easdf_reported_eas: Vec::new(),

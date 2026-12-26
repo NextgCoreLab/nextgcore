@@ -1,10 +1,10 @@
 //! #1875: the reconciler for release-side cleanups that failed.
 //!
-//! A released (or rolled-back) PDU session owes four peers a cleanup: the NSACF a
+//! A released (or rolled-back) PDU session owes its peers a cleanup: the NSACF a
 //! DECREASE (TS 23.502 §4.2.11.4, TS 29.536 §5.2.2.2), the PCF an SM Policy
 //! Association termination (TS 29.512 §4.2.5), and the UDM a
 //! Nudm_UECM_Deregistration and a Nudm_SDM_Unsubscribe (TS 23.502 §4.3.4.2 steps
-//! 14-15). Each was tried once (the SM policy delete twice, 500 ms apart) and then
+//! 14-15), and the EASDF the delete of its DNS context (#3050). Each was tried once (the SM policy delete twice, 500 ms apart) and then
 //! only logged, so a peer that was down for a moment kept the record for ever: every
 //! failed DECREASE permanently shrank the slice's PDU session quota, a stale
 //! serving-SMF record resolved a released session to this SMF, and an orphaned SDM
@@ -24,7 +24,7 @@
 //! - No peer starves the others (#1961, the #1954 / #1972 pattern; #2223: on the
 //!   shared bounded per-peer sweep, one cleanup in flight per peer and the peers
 //!   at once): once a cleanup
-//!   to a peer (an NSACF, the PCF, the UDM) fails, that peer backs off
+//!   to a peer (an NSACF, the PCF, the UDM, an EASDF) fails, that peer backs off
 //!   ([`BACKOFF_BASE`], doubling to [`BACKOFF_MAX`]) and its other cleanups wait, in
 //!   this pass and later ones; one tried and failed goes to the BACK of the queue,
 //!   one not reached (or deferred) keeps its place at the front. One parked longer
@@ -36,6 +36,7 @@
 //!   it to the next pass, so the reconciler never removes a live session's record.
 
 use crate::context::PolicyBinding;
+use crate::easdf;
 use crate::policy;
 use crate::sm_policy_association::SmPolicyAssociation;
 use std::collections::VecDeque;
@@ -85,6 +86,13 @@ pub enum Cleanup {
         supi: String,
         subscription_id: String,
     },
+    /// Neasdf_DNSContext_Delete (TS 29.556 §5.2.2.4) at the EASDF that has the context, when it
+    /// is on record (#3050).
+    #[serde(rename_all = "camelCase")]
+    DnsContextDelete {
+        easdf: Option<easdf::Easdf>,
+        context_id: String,
+    },
 }
 
 impl Cleanup {
@@ -95,6 +103,7 @@ impl Cleanup {
             Cleanup::SmPolicyDelete(_) => "sm_policy_delete",
             Cleanup::UecmDeregister { .. } => "uecm_deregister",
             Cleanup::SdmUnsubscribe { .. } => "sdm_unsubscribe",
+            Cleanup::DnsContextDelete { .. } => "dns_context_delete",
         }
     }
 
@@ -137,15 +146,19 @@ impl Cleanup {
                 "[{}] Nudm_SDM_Unsubscribe({subscription_id})",
                 crate::context::log_ue(supi)
             ),
+            Cleanup::DnsContextDelete { context_id, .. } => {
+                format!("EASDF DNS context {context_id} delete")
+            }
         }
     }
 }
 
-const KINDS: [&str; 4] = [
+const KINDS: [&str; 5] = [
     "nsac_decrease",
     "sm_policy_delete",
     "uecm_deregister",
     "sdm_unsubscribe",
+    "dns_context_delete",
 ];
 
 /// `smf_release_cleanups_reconciled_total{kind,result}`: parked cleanups the
@@ -157,7 +170,7 @@ pub static RECONCILED: nextgcore_metrics::nf::CounterFamily =
     nextgcore_metrics::nf::CounterFamily::new(
         "smf_release_cleanups_reconciled_total",
         "Release-side cleanups (NSACF DECREASE, SM policy delete, UECM deregistration, SDM \
-         unsubscribe) that failed and were parked, by how the reconciler ended them",
+         unsubscribe, DNS context delete) that failed and were parked, by how the reconciler ended them",
         &["kind", "result"],
     );
 
@@ -225,6 +238,8 @@ fn peer_of(c: &Cleanup) -> String {
         Cleanup::NsacDecrease { nsacf: None, .. } => "nsacf".to_string(),
         Cleanup::SmPolicyDelete(association) => association.peer(),
         Cleanup::UecmDeregister { .. } | Cleanup::SdmUnsubscribe { .. } => "udm".to_string(),
+        Cleanup::DnsContextDelete { easdf: Some(e), .. } => format!("easdf {}:{}", e.host, e.port),
+        Cleanup::DnsContextDelete { easdf: None, .. } => "easdf".to_string(),
     }
 }
 
@@ -473,6 +488,14 @@ async fn attempt(c: &Cleanup) -> Attempt {
             {
                 Ok(true) => Attempt::Delivered,
                 _ => Attempt::Failed,
+            }
+        }
+        Cleanup::DnsContextDelete { easdf, context_id } => {
+            match easdf::delete_dns_context(easdf.as_ref(), context_id, true).await {
+                easdf::Deletion::Deleted | easdf::Deletion::NotThere => Attempt::Delivered,
+                easdf::Deletion::Refused(_) => Attempt::Refused,
+                easdf::Deletion::Failed(_) => Attempt::Failed,
+                easdf::Deletion::NoEasdf => Attempt::Unsendable,
             }
         }
     }
@@ -936,10 +959,19 @@ mod tests {
                 supi: "imsi-1".into(),
                 subscription_id: "sub-1".into(),
             },
+            Cleanup::DnsContextDelete {
+                easdf: Some(easdf::Easdf {
+                    host: "192.0.2.1".into(),
+                    port: 7777,
+                    nf_instance_id: Some("easdf-1".into()),
+                }),
+                context_id: "ctx-1".into(),
+            },
         ];
         let json = serde_json::to_value(&all).unwrap();
         assert_eq!(json[0]["kind"], "nsacDecrease");
         assert_eq!(json[3]["subscriptionId"], "sub-1");
+        assert_eq!(json[4]["kind"], "dnsContextDelete");
         let back: Vec<Cleanup> = serde_json::from_value(json).unwrap();
         assert_eq!(back, all);
         // #2724: a snapshot of an older build has the ID alone.

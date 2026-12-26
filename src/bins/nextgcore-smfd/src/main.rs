@@ -7094,7 +7094,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     )
     .await;
     let easdf_dns_server = easdf_context.as_ref().and_then(|c| c.dns_server);
-    let easdf_dns_context_id = easdf_context.map(|c| c.id);
+    let (easdf_dns_context_id, easdf) = easdf_context.map(|c| (c.id, c.easdf)).unzip();
 
     // ---- #117: 5GS↔EPS interworking, EBI assignment (TS 23.502 §4.11.1.4.1) ----
     //
@@ -7283,6 +7283,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     serving_amf_writer: 0,
                     fsm: fsm.clone(),
                     easdf_dns_context_id: easdf_dns_context_id.clone(),
+                    easdf,
                     easdf_dns_server,
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
@@ -11121,11 +11122,16 @@ async fn release_side_effects(
     binding: &context::PolicyBinding,
     announce: bool,
 ) {
-    // #114: a failure leaves an orphan the EASDF's own capacity cap bounds, whereas
-    // failing the release would leave this SMF's session state inconsistent with
-    // the AMF's.
+    // #114: a failure does not fail the release, which would leave this SMF's session
+    // state inconsistent with the AMF's. #3050: it is retried.
     if let Some(ctx_id) = &binding.easdf_dns_context_id {
-        easdf::delete_dns_context(&binding.supi, ctx_id).await;
+        let done = easdf::delete_dns_context(binding.easdf.as_ref(), ctx_id, false).await;
+        if matches!(done, easdf::Deletion::Failed(_)) {
+            reconcile::park(reconcile::Cleanup::DnsContextDelete {
+                easdf: binding.easdf.clone(),
+                context_id: ctx_id.clone(),
+            });
+        }
     }
     // #291: the eleven-wide per-UE EBI space (TS 24.301 §9.3.2) otherwise leaks one
     // identity per session lifetime. The AMF's authority is the same
@@ -21521,7 +21527,7 @@ mod tests {
                     1,
                     "the DNS context create carries the token"
                 );
-                easdf::delete_dns_context(supi, &context.id).await;
+                easdf::delete_dns_context(Some(&context.easdf), &context.id, false).await;
                 assert_eq!(
                     bearer_requests_1648(
                         &seen,
@@ -21765,6 +21771,7 @@ mod tests {
                         // #114: no EASDF DNS context by default, so the release
                         // path has nothing to delete.
                         easdf_dns_context_id: None,
+                        easdf: None,
                         easdf_dns_server: None,
                         mapped_eps_bearer_id: None,
                         easdf_reported_eas: Vec::new(),
