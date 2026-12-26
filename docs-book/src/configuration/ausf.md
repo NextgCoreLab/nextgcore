@@ -61,6 +61,7 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `ausf.sbi.oauth2.require` | bool | `false` | SBI OAuth2 enforcement (Wave-6 H8; TS 33.501 §13.4.1, TS 29.510 §5.4.2 per code comment). Not part of the typed structs: `oauth2_required()` re-reads the file as a raw YAML value, root-key agnostic (true iff **any** top-level section sets `sbi.oauth2.require: true`). When on, incoming requests need an NRF-issued Bearer token with audience `AUSF` and outbound Nudm calls attach tokens. The `NEXTGCORE_SBI_OAUTH2_REQUIRE` env var, **when set to any value**, wins in both directions. |
 | `ausf.disaster_roaming` | bool | `false` | Whether an authentication with `disasterRoamingInd: true` is served (TS 33.501 §6.1.2, #2651). If not, it is refused with 403 `SERVING_NETWORK_NOT_AUTHORIZED` and the UDM is not asked. |
 | `ausf.serving_networks` | list of strings | absent → any | The serving networks an authentication may name when neither the network header nor a verified token tells the AMF's network (#2650). Each is `MCC-MNC` or, for an SNPN, `MCC-MNC-NID` with a NID of 11 hexadecimal digits. Anything else fails the start. |
+| `ausf.served_subscribers` | object | absent → everybody | Which subscribers the profile at the NRF says this AUSF serves (`ausfInfo`): `supi_ranges`, `routing_indicators`, `group_id`. See [Served subscribers](overview.md#served-subscribers). A wrong value stops the start. |
 
 ### Parsed-but-inert / decorative YAML fields
 

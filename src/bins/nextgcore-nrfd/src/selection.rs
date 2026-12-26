@@ -1,23 +1,9 @@
 //! What an NF profile says it serves: slices, DNNs and the `xxxInfo` data, as NF
 //! discovery and the subscription conditions read them (TS 29.510 §6.2.3.2.3.1).
 
-use serde_json::{json, Map, Value};
+pub use nextgcore_sbi::subscriber::{infos, infos_at, list};
+use serde_json::{json, Value};
 use std::collections::HashMap;
-
-/// The entries of the list `name` of `v`. An empty list counts as absent (`minItems: 1`).
-pub fn list<'a>(v: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
-    v.get(name)?.as_array().filter(|l| !l.is_empty())
-}
-
-/// The `name` data of a profile: the single attribute (`smfInfo`) and each entry of the
-/// map (`smfInfoList`).
-pub fn infos<'a>(profile: &'a Value, name: &str) -> Vec<&'a Value> {
-    let map = profile
-        .get(format!("{name}List"))
-        .and_then(Value::as_object);
-    let entries = map.into_iter().flat_map(Map::values);
-    profile.get(name).into_iter().chain(entries).collect()
-}
 
 /// S-NSSAI equality (TS 29.571 `Snssai`: sst + optional sd, a hexadecimal string).
 ///
@@ -218,56 +204,6 @@ pub fn serves_dnn(
         }
     }
     !lists_some
-}
-
-/// The data of a profile that says which subscribers the NF serves, by the NF type:
-/// `udmInfo` and `udmInfoList` of a UDM, and so on.
-pub fn subscriber_infos(profile: &Value) -> Vec<&Value> {
-    infos(profile, &subscriber_info_name(profile))
-}
-
-fn subscriber_info_name(profile: &Value) -> String {
-    let nf_type = profile.get("nfType").and_then(Value::as_str);
-    let mut name: String = nf_type
-        .unwrap_or_default()
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    name.push_str("Info");
-    name
-}
-
-/// The attributes with the SUPI ranges, and those with the GPSI ranges. The CHF names
-/// its own differently (TS 29.510 Table 6.1.6.2.32-1).
-pub const SUPI_RANGES: [&str; 2] = ["supiRanges", "supiRangeList"];
-pub const GPSI_RANGES: [&str; 2] = ["gpsiRanges", "gpsiRangeList"];
-
-/// Every list of SUPI or GPSI ranges in the profile's subscriber data, with its JSON
-/// Pointer.
-pub fn range_lists(profile: &Value) -> Vec<(String, &Vec<Value>)> {
-    let mut lists = Vec::new();
-    for (at, info) in infos_at(profile, &subscriber_info_name(profile)) {
-        for ranges in SUPI_RANGES.iter().chain(&GPSI_RANGES) {
-            if let Some(l) = list(info, ranges) {
-                lists.push((format!("{at}/{ranges}"), l));
-            }
-        }
-    }
-    lists
-}
-
-/// As [`infos`], each with its JSON Pointer.
-pub fn infos_at<'a>(profile: &'a Value, name: &str) -> Vec<(String, &'a Value)> {
-    let single = profile.get(name).map(|info| (format!("/{name}"), info));
-    let map = profile
-        .get(format!("{name}List"))
-        .and_then(Value::as_object);
-    let entries = map.into_iter().flatten().map(|(key, info)| {
-        let key = key.replace('~', "~0").replace('/', "~1");
-        (format!("/{name}List/{key}"), info)
-    });
-    single.into_iter().chain(entries).collect()
 }
 
 #[cfg(test)]

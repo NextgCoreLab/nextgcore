@@ -51,6 +51,9 @@ rand.workspace = true
 # configured. TS 29.571 types NfInstanceId as a UUID, and resolving it in ONE
 # place is what gives ONE process ONE identity (see `nf_instance_id`).
 uuid.workspace = true
+# #1879, #3511: SupiRange/IdentityRange `pattern` (TS 29.510 §6.1.6.2.9, ECMA-262).
+# Linear-time engine, byte mode without Unicode, so ASCII classes as in ECMA-262.
+regex = { version = "1.12", default-features = false, features = ["std", "perf"] }
 p256 = { workspace = true, features = ["ecdsa"] }
 # Issue #186: parse the URI SubjectAltName out of a peer's verified client
 # certificate (TS 33.310 carries the NF Instance ID there). RustCrypto, so it

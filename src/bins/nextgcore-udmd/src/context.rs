@@ -1081,6 +1081,8 @@ pub struct NfProfileConfig {
     pub heart_beat_timer: u32,
     /// NF types allowed to consume this UDM's services.
     pub allowed_nf_types: Vec<String>,
+    /// The `udmInfo` of `udm.served_subscribers` (#3511).
+    pub udm_info: Option<serde_json::Value>,
 }
 
 impl Default for NfProfileConfig {
@@ -1088,6 +1090,7 @@ impl Default for NfProfileConfig {
         Self {
             heart_beat_timer: 10,
             allowed_nf_types: crate::consumer_gate::profile_consumers(),
+            udm_info: None,
         }
     }
 }
