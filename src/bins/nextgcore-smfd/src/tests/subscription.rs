@@ -414,7 +414,8 @@ async fn a_create_takes_its_address_from_the_pool_of_its_dnn_2669() {
     smf_context_init(64, 256, 512);
     let set = |yaml: &str| {
         let entries: Vec<address_pools::SessionYaml> = serde_yaml::from_str(yaml).unwrap();
-        let pools = address_pools::Ipv4Pools::new(&address_pools::parse(&entries).unwrap());
+        let pools =
+            address_pools::Ipv4Pools::new(&address_pools::parse(&entries, false).unwrap().0);
         let ctx = smf_self();
         let mut ctx = ctx.write().unwrap();
         std::mem::replace(&mut ctx.ipv4_pool, pools)

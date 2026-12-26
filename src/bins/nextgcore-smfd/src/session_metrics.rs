@@ -19,6 +19,7 @@
 //! shipped failure-rate rule divides series with equal label sets; the cause breakdown is
 //! `smf_session_failure_cause_total{cause}`, the cause a number 0..=255 or `none`.
 
+use crate::session_types::Shortage;
 use nextgcore_metrics::nf::{write_header, write_metric};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use std::fmt::Write as _;
@@ -93,6 +94,13 @@ pub fn observe_limit(kind: Limit) {
     AT_LIMIT[kind as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+static SHORTAGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// #2668: a session goes without an IP version that it may have.
+pub fn observe_shortage(why: Shortage) {
+    SHORTAGES[why as usize].fetch_add(1, Ordering::Relaxed);
+}
+
 /// #1874: an establishment dropped by its caller before it was answered.
 pub fn observe_abandoned() {
     ABANDONED.fetch_add(1, Ordering::Relaxed);
@@ -153,6 +161,20 @@ pub fn render(out: &mut String) {
             "smf_limit_refusals_total{{limit=\"{}\"}} {}",
             kind.name(),
             get(&AT_LIMIT[kind as usize])
+        );
+    }
+    write_header(
+        out,
+        "smf_session_ip_shortages_total",
+        "counter",
+        "Sessions that went without IPv4 or IPv6, or were refused, though their DNN and subscription allow it",
+    );
+    for why in Shortage::ALL {
+        let _ = writeln!(
+            out,
+            "smf_session_ip_shortages_total{{reason=\"{}\"}} {}",
+            why.name(),
+            get(&SHORTAGES[why as usize])
         );
     }
     write_header(
