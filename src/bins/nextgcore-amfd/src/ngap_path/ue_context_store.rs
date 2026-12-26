@@ -214,6 +214,10 @@ pub struct StoredUeContext {
     pub racs_supported: bool,
     pub ue_radio_capability_id: Option<Vec<u8>>,
     pub ue_radio_capability_id_known_to_ue: bool,
+    /// `AmfUe::ue_radio_capability_for_paging` (#2687). Absent when the UE has none, and in a
+    /// record written before it was stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ue_radio_capability_for_paging: Vec<u8>,
     pub assigned_ebis: Vec<AssignedEbi>,
     /// The token of the UE's current UECM registration's `deregCallbackUri` (#753).
     pub uecm_dereg_token: Option<String>,
@@ -875,6 +879,7 @@ impl NgapServer {
             racs_supported: ue.racs_supported,
             ue_radio_capability_id: ue.ue_radio_capability_id.clone(),
             ue_radio_capability_id_known_to_ue: ue.ue_radio_capability_id_known_to_ue,
+            ue_radio_capability_for_paging: ue.ue_radio_capability_for_paging.clone(),
             assigned_ebis: ue.assigned_ebis.clone(),
             uecm_dereg_token: ue.uecm_dereg_token.clone(),
             uecm_guami: ue.uecm_guami.clone(),
@@ -1273,6 +1278,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.racs_supported = rec.racs_supported;
     ue.ue_radio_capability_id = rec.ue_radio_capability_id.clone();
     ue.ue_radio_capability_id_known_to_ue = rec.ue_radio_capability_id_known_to_ue;
+    ue.ue_radio_capability_for_paging = rec.ue_radio_capability_for_paging.clone();
     ue.assigned_ebis = rec.assigned_ebis.clone();
     ue.uecm_dereg_token = rec.uecm_dereg_token.clone();
     ue.uecm_guami = rec.uecm_guami.clone();

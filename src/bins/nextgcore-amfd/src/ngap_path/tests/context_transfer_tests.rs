@@ -171,6 +171,8 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
         state.amf_ue.requested_nssai = vec![SNssai { sst: 1, sd: None }];
         state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
         state.amf_ue.nr_tai.tac = 1;
+        state.amf_ue.ue_radio_capability_for_paging =
+            super::ue_connection_tests::FOR_PAGING.to_vec();
     });
 
     let started = Instant::now();
@@ -189,6 +191,11 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
     let ics = take_sent_ngap(&mut server)
         .iter()
         .find_map(|(_, pdu)| decode_ics(pdu));
+    if let Some(ics) = &ics {
+        // #2687
+        let sent = Some(&super::ue_connection_tests::FOR_PAGING[..]);
+        assert_eq!(ics.for_paging.as_deref(), sent);
+    }
     let sessions = (1..=15)
         .filter(|psi| holds_session(&server, id, *psi))
         .collect();

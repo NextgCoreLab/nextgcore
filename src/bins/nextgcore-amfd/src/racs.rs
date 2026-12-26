@@ -552,6 +552,33 @@ pub struct RacsInFlight {
     pub armed: bool,
 }
 
+/// What a REGISTRATION REQUEST says in the NG-RAN-RCU bit of its 5GS update type IE
+/// (TS 24.501 §9.11.3.9A), and whether it names the ID of the new radio capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RadioCapabilityUpdate {
+    #[default]
+    NotNeeded,
+    NeededWithId,
+    NeededWithoutId,
+}
+
+/// The registration is accepted: if its request asked for a UE radio capability update, the
+/// stored capability is deleted with what was derived from it, and so is the ID, unless the
+/// request gave the new one (TS 24.501 §5.5.1.2.4, TS 23.501 §5.4.4.1a). The NG-RAN then gets
+/// no old capability and asks the UE.
+fn delete_outdated_capability(ue: &mut crate::context::AmfUe) {
+    let update = std::mem::take(&mut ue.radio_capability_update);
+    if update == RadioCapabilityUpdate::NotNeeded {
+        return;
+    }
+    ue.ue_radio_capability.clear();
+    ue.ue_radio_capability_for_paging.clear();
+    if update == RadioCapabilityUpdate::NeededWithoutId {
+        ue.ue_radio_capability_id = None;
+        ue.ue_radio_capability_id_known_to_ue = false;
+    }
+}
+
 /// The RACS IEs to append to a REGISTRATION ACCEPT or CONFIGURATION UPDATE COMMAND
 /// for a UE (TS 24.501 §5.5.1.2.4, §5.4.4.2).
 ///
@@ -568,6 +595,9 @@ pub struct RacsInFlight {
 /// and the next message carries it again.
 pub fn nas_ies_for(ue: &mut crate::context::AmfUe, message: NasMessage) -> Vec<u8> {
     ue.racs_in_flight = None;
+    if message == NasMessage::RegistrationAccept {
+        delete_outdated_capability(ue);
+    }
     if !ue.racs_supported {
         return Vec::new();
     }
@@ -694,20 +724,34 @@ pub struct InfoIndication {
     pub ran_ue_ngap_id: u32,
     /// UE Radio Capability (IE 117), the TS 38.331 UERadioAccessCapabilityInformation.
     pub capability: Vec<u8>,
+    /// UE Radio Capability for Paging (IE 118), octet for octet, when it is there.
+    pub for_paging: Option<Vec<u8>>,
 }
 
-/// Decode a UE RADIO CAPABILITY INFO INDICATION. `None` when it is not one or a
-/// mandatory IE (both UE NGAP IDs and the capability, §9.2.13.1) is missing.
+/// The longest UE Radio Capability for Paging that is kept. It goes to every gNB that pages the
+/// UE. What TS 38.331 and TS 36.331 put in one are lists of bands, some tens of octets.
+const MAX_PAGING_CAPABILITY: usize = 2048;
+
+/// Decode a UE RADIO CAPABILITY INFO INDICATION. `None` when it is not one, when a
+/// mandatory IE (both UE NGAP IDs and the capability, §9.2.13.1) is missing, or when it has a
+/// not-comprehended IE with criticality reject. Other IEs and extensions of a later release are
+/// skipped (§10.3.4.2).
 pub fn decode_info_indication(pdu: &[u8]) -> Option<InfoIndication> {
     use ngap_gen::UERadioCapabilityInfoIndicationProtocolIEs_EntryValue as Ie;
-    let ngap_gen::NGAP_PDU::InitiatingMessage(m) = nextgcore_ngap_gen::decode(pdu).ok()? else {
+    let (_, ies, reject, _) =
+        crate::ngap_asn1::decode_initiating(pdu, "UE Radio Capability Info Indication", |value| {
+            match value {
+                ngap_gen::InitiatingMessageValue::Id_UERadioCapabilityInfoIndication(ind) => {
+                    Some(ind.protocol_i_es.0)
+                }
+                _ => None,
+            }
+        })?;
+    if !reject.is_empty() {
         return None;
-    };
-    let ngap_gen::InitiatingMessageValue::Id_UERadioCapabilityInfoIndication(ind) = m.value else {
-        return None;
-    };
+    }
     let (mut amf, mut ran, mut cap) = (None, None, None);
-    for e in ind.protocol_i_es.0 {
+    for e in ies {
         match e.value {
             Ie::Id_AMF_UE_NGAP_ID(v) => amf = Some(v.0),
             Ie::Id_RAN_UE_NGAP_ID(v) => ran = Some(v.0),
@@ -715,10 +759,24 @@ pub fn decode_info_indication(pdu: &[u8]) -> Option<InfoIndication> {
             _ => {}
         }
     }
+    let for_paging =
+        crate::ngap_asn1::find_protocol_ie_value(pdu, ngap_gen::ID_UE_RADIO_CAPABILITY_FOR_PAGING)
+            .filter(|value| {
+                let fits = value.len() <= MAX_PAGING_CAPABILITY;
+                if !fits {
+                    log::warn!(
+                        "UE Radio Capability for Paging of {} octets is not kept, the limit is \
+                 {MAX_PAGING_CAPABILITY}",
+                        value.len()
+                    );
+                }
+                fits
+            });
     Some(InfoIndication {
         amf_ue_ngap_id: amf?,
         ran_ue_ngap_id: ran?,
         capability: cap?,
+        for_paging,
     })
 }
 
