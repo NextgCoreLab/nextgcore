@@ -246,6 +246,9 @@ pub struct StoredUeContext {
     /// record written before #1748.
     #[serde(default)]
     pub am_data: Option<serde_json::Value>,
+    /// `AmfUe::smf_select_data`. Absent in a record written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smf_select_data: Option<Box<serde_json::Value>>,
     pub policy_association: PolicyAssociation,
     pub ue_policy_association: PolicyAssociation,
     pub security: StoredSecurity,
@@ -884,6 +887,7 @@ impl NgapServer {
             authentication_result: state.authentication_result.as_deref().cloned(),
             sdm_notify_token: ue.sdm_notify_token.clone(),
             am_data: ue.am_data.clone(),
+            smf_select_data: ue.smf_select_data.clone(),
             policy_association: ue.policy_association.clone(),
             ue_policy_association: ue.ue_policy_association.clone(),
             security: StoredSecurity {
@@ -1274,6 +1278,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.uecm_guami = rec.uecm_guami.clone();
     ue.sdm_notify_token = rec.sdm_notify_token.clone();
     ue.am_data = rec.am_data.clone();
+    ue.smf_select_data = rec.smf_select_data.clone();
     // #1518: a record from before #1518 restores marked, with no key: its peers
     // hold the token-less URIs, which are served for it alone. Moving it to tokened
     // URIs, adopting each token once the peer accepted it, is #1642.

@@ -11,6 +11,10 @@
 //! subscribed UE-AMBR, GPSI and priority subscription are derived again exactly as
 //! registration derives them (`sbi_path::parse_am_data`).
 //!
+//! The UE's `smf-select-data` is subscribed to and kept in the same way
+//! (`AmfUe::smf_select_data`); a new PDU session is set up with what it says then
+//! ([`crate::smf_selection`]). One notification may change both.
+//!
 //! What is refused, with nothing applied (TS 29.503 §5.2.2.5.2 step 2b; the
 //! notification is all or nothing, so a refusal never leaves half of it applied).
 //! The answer is 400 with a ProblemDetails naming the change (operator decision
@@ -151,17 +155,32 @@ struct Touched {
     whole: bool,
 }
 
-/// The UE's am-data once `notification` (a `ModificationNotification`) is applied to
-/// `current`, or why it is not applied. Pure: nothing is changed here.
+impl Touched {
+    fn any(&self) -> bool {
+        self.whole || !self.members.is_empty()
+    }
+}
+
+/// What a notification makes of the UE's data. `None` for a resource it does not name.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Applied {
+    pub(crate) am_data: Option<Value>,
+    pub(crate) smf_select_data: Option<Value>,
+}
+
+/// The UE's data once `notification` (a `ModificationNotification`) is applied to
+/// `current` and `smf_select`, the am-data and the smf-select-data held, or why it is not
+/// applied. Pure: nothing is changed here.
 ///
 /// `held_subscription` is the id of the UE's SDM subscription: a notification
 /// naming another `subscriptionId` is for a subscription this AMF does not hold.
-pub(crate) fn applied_am_data(
+pub(crate) fn applied(
     supi: &str,
     current: &HeldAmData,
+    smf_select: Option<&Value>,
     held_subscription: Option<&str>,
     notification: &Value,
-) -> Result<Value, NotApplied> {
+) -> Result<Applied, NotApplied> {
     let items = notification
         .get("notifyItems")
         .and_then(Value::as_array)
@@ -179,37 +198,88 @@ pub(crate) fn applied_am_data(
             )));
         }
     }
-    let mut doc = current.doc.clone();
-    let mut touched = Touched::default();
+    let mut am = (current.doc.clone(), Touched::default());
+    let no_data = || Value::Object(serde_json::Map::new());
+    let mut smf = (
+        smf_select.cloned().unwrap_or_else(no_data),
+        Touched::default(),
+    );
     for item in items {
         let resource = item
             .get("resourceId")
             .and_then(Value::as_str)
             .ok_or_else(|| NotApplied::Malformed("NotifyItem needs resourceId".to_string()))?;
-        if !names_am_data_of(resource, supi) {
+        let (doc, touched) = if names(resource, supi, "am-data") {
+            &mut am
+        } else if names(resource, supi, "smf-select-data") {
+            &mut smf
+        } else {
             return Err(NotApplied::NotSubscribed(format!(
                 "{resource} is not a resource this AMF monitors for {supi}"
             )));
-        }
+        };
         let changes = item
             .get("changes")
             .and_then(Value::as_array)
             .filter(|c| !c.is_empty())
             .ok_or_else(|| NotApplied::Malformed("NotifyItem needs changes".to_string()))?;
         for change in changes {
-            apply_change(&mut doc, change, &mut touched)?;
+            apply_change(doc, change, touched)?;
         }
     }
-    check_applicable(current, &doc, &touched)?;
-    Ok(doc)
+    check_applicable(current, &am.0, &am.1)?;
+    check_smf_select(smf_select, &smf.0, &smf.1)?;
+    let changed = |(doc, touched): (Value, Touched)| touched.any().then_some(doc);
+    Ok(Applied {
+        am_data: changed(am),
+        smf_select_data: changed(smf),
+    })
 }
 
-/// Whether `resource` (a `resourceId`, absolute or a path) is `{supi}`'s
-/// `/nudm-sdm/v2/{supi}/am-data`, the one resource this AMF subscribes to.
-fn names_am_data_of(resource: &str, supi: &str) -> bool {
+/// Whether `resource` (a `resourceId`, absolute or a path) is the data set `set` of `supi`,
+/// `/nudm-sdm/v2/{supi}/{set}`. This AMF subscribes to am-data and smf-select-data.
+fn names(resource: &str, supi: &str, set: &str) -> bool {
     let path = resource.split(['?', '#']).next().unwrap_or_default();
     let path = path.trim_end_matches('/');
-    path.ends_with(&format!("/nudm-sdm/v2/{supi}/am-data"))
+    path.ends_with(&format!("/nudm-sdm/v2/{supi}/{set}"))
+}
+
+/// Refuse a change of the smf-select-data `held` that this AMF cannot apply: one of a member
+/// it does not act on, and one of a part when it does not have the rest.
+fn check_smf_select(
+    held: Option<&Value>,
+    after: &Value,
+    touched: &Touched,
+) -> Result<(), NotApplied> {
+    if !touched.any() {
+        return Ok(());
+    }
+    if held.is_none() && !touched.whole {
+        return Err(NotApplied::NotAllowed(
+            "a change of a part of the smf-select-data: this context does not have the rest"
+                .to_string(),
+        ));
+    }
+    let member = |doc: Option<&Value>, m: &str| doc.and_then(|d| d.get(m)).cloned();
+    let members = |doc: Option<&Value>| -> BTreeSet<String> {
+        let members = doc.and_then(Value::as_object);
+        members
+            .into_iter()
+            .flat_map(|o| o.keys().cloned())
+            .collect()
+    };
+    let mut all = members(held);
+    all.extend(members(Some(after)));
+    let ignored = all.iter().find(|m| {
+        !crate::smf_selection::APPLIED_MEMBERS.contains(&m.as_str())
+            && member(held, m) != member(Some(after), m)
+    });
+    match ignored {
+        Some(m) => Err(NotApplied::NotAllowed(format!(
+            "a change of smf-select-data member {m}: this AMF does not act on it"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Apply one `ChangeItem` (TS 29.571) to `doc`, noting what it names in `touched`.
@@ -391,6 +461,79 @@ mod tests {
     use serde_json::json;
 
     const SUPI: &str = "imsi-001010000017490";
+
+    /// The am-data that [`applied`] gives, with no smf-select-data held.
+    fn applied_am_data(
+        supi: &str,
+        current: &HeldAmData,
+        held_subscription: Option<&str>,
+        notification: &Value,
+    ) -> Result<Value, NotApplied> {
+        let applied = applied(supi, current, None, held_subscription, notification)?;
+        assert_eq!(applied.smf_select_data, None);
+        Ok(applied.am_data.unwrap_or_else(|| current.doc.clone()))
+    }
+
+    /// TS 29.503 §5.2.2.5.2: a change of the smf-select-data is applied, alone or with one of
+    /// the am-data, and all or nothing.
+    #[test]
+    fn a_change_of_the_smf_select_data_is_applied_2814() {
+        let am = held(json!({ "gpsis": ["msisdn-491237010000"] }));
+        let infos = |dnn: &str| json!({ "01": { "dnnInfos": [{ "dnn": dnn }] } });
+        let of = |dnn: &str| json!({ "subscribedSnssaiInfos": infos(dnn) });
+        let xr = of("xr");
+        let item = |set: &str, changes: Value| {
+            json!({
+                "resourceId": format!("http://udm/nudm-sdm/v2/{SUPI}/{set}"),
+                "changes": changes,
+            })
+        };
+        let apply = |held: Option<&Value>, items: Value| {
+            let n = json!({ "subscriptionId": "sub-1", "notifyItems": items });
+            applied(SUPI, &am, held, Some("sub-1"), &n)
+        };
+        let part = json!([{ "op": "REPLACE", "path": "/subscribedSnssaiInfos", "newValue": infos("ims") }]);
+        let whole = json!([{ "op": "REPLACE", "path": "", "newValue": of("ims") }]);
+        for (data, changes) in [(Some(&xr), &part), (Some(&xr), &whole), (None, &whole)] {
+            let got = apply(data, json!([item("smf-select-data", changes.clone())]));
+            let want = Applied {
+                am_data: None,
+                smf_select_data: Some(of("ims")),
+            };
+            assert_eq!(got, Ok(want), "{changes}");
+        }
+        let gpsi = json!([{ "op": "REMOVE", "path": "/gpsis" }]);
+        let both = |smf: &Value| {
+            json!([
+                item("am-data", gpsi.clone()),
+                item("smf-select-data", smf.clone())
+            ])
+        };
+        let want = Applied {
+            am_data: Some(json!({})),
+            smf_select_data: Some(of("ims")),
+        };
+        assert_eq!(apply(Some(&xr), both(&part)), Ok(want));
+
+        // A part of data that is not held; a member with no effect here; a set that is not
+        // subscribed to; no change.
+        let shared = json!([{ "op": "ADD", "path": "/sharedSnssaiInfosId", "newValue": "1-a" }]);
+        let refusals = [
+            (None, both(&part), 400),
+            (Some(&xr), both(&shared), 400),
+            (Some(&xr), json!([item("sm-data", part.clone())]), 404),
+            (Some(&xr), json!([item("smf-select-data", json!([]))]), 400),
+            (
+                Some(&xr),
+                both(&json!([{ "op": "REMOVE", "path": "" }])),
+                400,
+            ),
+        ];
+        for (data, items, status) in refusals {
+            let got = apply(data, items.clone()).map_err(|e| e.status());
+            assert_eq!(got, Err(status), "{items}");
+        }
+    }
 
     fn notification(changes: Value) -> Value {
         json!({

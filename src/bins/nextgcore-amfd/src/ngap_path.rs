@@ -14617,23 +14617,40 @@ impl NgapServer {
                 }
                 // #2793, TS 24.501 §5.4.5.2.5 a) 13): a slice that is not in the Allowed
                 // NSSAI gets no SM context; the message goes back to the UE.
-                let Some(s_nssai) = self.new_session_slice(amf_ue_ngap_id, psi) else {
-                    if self
-                        .pending_establishments
-                        .remove(&(amf_ue_ngap_id, psi))
-                        .is_some()
-                    {
-                        self.sbi_offload.supersede_key((amf_ue_ngap_id, psi));
-                    }
-                    return self
-                        .answer_payload_not_forwarded(
-                            association_id,
+                // The same for a DNN that is not subscribed for the slice (§5.4.5.3.1).
+                let target = self
+                    .new_session_slice(amf_ue_ngap_id, psi)
+                    .ok_or((
+                        GmmCause::PayloadWasNotForwarded,
+                        ": its S-NSSAI is not in the Allowed NSSAI",
+                    ))
+                    .and_then(|slice| {
+                        let dnn = self.new_session_dnn(
                             amf_ue_ngap_id,
-                            ran_ue_ngap_id,
-                            sm_pdu,
-                            ": its S-NSSAI is not in the Allowed NSSAI",
-                        )
-                        .await;
+                            request_type,
+                            &slice,
+                            dnn_override,
+                        );
+                        Ok((slice, dnn?))
+                    });
+                let (s_nssai, dnn) = match target {
+                    Ok(target) => target,
+                    Err((cause, why)) => {
+                        let key = (amf_ue_ngap_id, psi);
+                        if self.pending_establishments.remove(&key).is_some() {
+                            self.sbi_offload.supersede_key(key);
+                        }
+                        return self
+                            .answer_not_forwarded(
+                                association_id,
+                                amf_ue_ngap_id,
+                                ran_ue_ngap_id,
+                                sm_pdu,
+                                cause,
+                                why,
+                            )
+                            .await;
+                    }
                 };
                 // #877 m1: the re-selection window runs from the request's arrival,
                 // so a first attempt that takes the connect timeout to fail does not
@@ -14659,7 +14676,7 @@ impl NgapServer {
                             .await;
                     }
                     p.sm_pdu = sm_pdu.to_vec();
-                    p.dnn_override = dnn_override.map(str::to_string);
+                    p.dnn_override = dnn;
                     p.s_nssai = s_nssai;
                     log::info!(
                         "UE {amf_ue_ngap_id}: PDU session establishment PSI={psi} \
@@ -14667,36 +14684,6 @@ impl NgapServer {
                     );
                     return Ok(());
                 }
-
-                // DNN from the UE's UL NAS Transport DNN IE (e.g. "xr" for an XR
-                // session). Issue #204: when the UE omits the IE -- or on the
-                // legacy raw-5GSM path, which carries no DNN -- the member is
-                // OMITTED from SmContextCreateData rather than filled with the
-                // literal "internet". `dnn` is optional in TS 29.502 §6.1.6.2.2,
-                // and TS 23.501 §5.6.1 makes the SUBSCRIBED default the network's
-                // answer; the SMF owns that decision because it is the NF that
-                // retrieves SM subscription data (TS 23.501 §6.2.2). A literal
-                // here meant every deployment whose subscribers do not all default
-                // to a DNN named "internet" attached DNN-less sessions to the wrong
-                // data network, with the wrong UPF, policy, charging and slice --
-                // and silently, because the session established.
-                //
-                // #2041, TS 24.501 §5.4.5.2.5 a) v), vii) and viii): for an emergency request
-                // ("initial emergency request" or "existing emergency PDU session") the AMF
-                // sends the DNN and the S-NSSAI of its emergency configuration data, whatever
-                // the UE named (it names none, §6.4.1.2): this DNN here, the S-NSSAI in
-                // `spawn_establishment_attempt`. A UE registered for emergency services reaches
-                // here only with one of those request types (the fence above), so its session
-                // is on the emergency DNN and S-NSSAI by construction: the #361 5GSM #29
-                // refusal of another DNN, a 5GSM message the AMF built itself, is superseded.
-                // R32 on #2051: type 4 forwarded the UE's DNN and S-NSSAI, so an
-                // emergency-registered UE could still reach "internet" through it.
-                let emergency_dnn = self.emergency.emergency_dnn().to_string();
-                let dnn = if is_emergency_request_type(request_type) {
-                    Some(emergency_dnn.as_str())
-                } else {
-                    dnn_override
-                };
 
                 // #922: the first CreateSMContext runs off the NGAP task too, as
                 // #796's re-selection attempts do. On the NGAP task, an SMF address
@@ -14732,7 +14719,7 @@ impl NgapServer {
                     association_id,
                     ran_ue_ngap_id,
                     sm_pdu: sm_pdu.to_vec(),
-                    dnn_override: dnn.map(str::to_string),
+                    dnn_override: dnn,
                     s_nssai,
                     first_failure: arrived,
                     next_attempt: arrived,
@@ -16250,16 +16237,38 @@ impl NgapServer {
         sm_pdu: &[u8],
         why: &str,
     ) -> Result<()> {
+        self.answer_not_forwarded(
+            association_id,
+            amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            sm_pdu,
+            GmmCause::PayloadWasNotForwarded,
+            why,
+        )
+        .await
+    }
+
+    /// Send the UE its 5GSM message back with `cause`.
+    async fn answer_not_forwarded(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        sm_pdu: &[u8],
+        cause: GmmCause,
+        why: &str,
+    ) -> Result<()> {
         let psi = sm_pdu[1];
         log::warn!(
-            "UE {amf_ue_ngap_id}: 5GSM message for PSI={psi} not forwarded {why}; 5GMM #90 \
-             (TS 24.501 §5.4.5.3.1 e))"
+            "UE {amf_ue_ngap_id}: 5GSM message for PSI={psi} not forwarded {why}; 5GMM #{} \
+             (TS 24.501 §5.4.5.3.1 e))",
+            cause as u8
         );
         let plain = gmm_build::build_dl_nas_transport(
             Some(psi),
             crate::gmm_handler::payload_container_type::N1_SM_INFORMATION,
             sm_pdu,
-            Some(GmmCause::PayloadWasNotForwarded),
+            Some(cause),
             None,
         )
         .unwrap_or_default();
@@ -16382,6 +16391,40 @@ impl NgapServer {
             self.ul_named_slices.get(&key),
             &state.amf_ue.allowed_nssai,
             &subscribed,
+        )
+    }
+
+    /// The DNN of a new PDU session on `slice` for which the UE named `requested`
+    /// ([`crate::smf_selection::determine_dnn`]), or the 5GMM cause to refuse it with. `None`
+    /// is left out of the CreateSMContext, and never filled with a fixed name (#204).
+    ///
+    /// #2041, TS 24.501 §5.4.5.2.5 a) v), vii) and viii): for an "initial emergency request"
+    /// or an "existing emergency PDU session" it is the emergency DNN of this AMF, whatever
+    /// the UE named. So a UE registered for emergency services reaches no other DNN.
+    fn new_session_dnn(
+        &self,
+        amf_ue_ngap_id: u64,
+        request_type: Option<u8>,
+        slice: &SNssai,
+        requested: Option<&str>,
+    ) -> std::result::Result<Option<String>, (GmmCause, &'static str)> {
+        if is_emergency_request_type(request_type) {
+            return Ok(Some(self.emergency.emergency_dnn().to_string()));
+        }
+        let held = |s: &mut UeNasContext| s.amf_ue.smf_select_data.clone();
+        let data = self.ue_auth_state.with_mut(amf_ue_ngap_id, held).flatten();
+        let configured = crate::context::amf_self()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .default_dnn
+            .clone();
+        crate::smf_selection::determine_dnn(data.as_deref(), slice, requested, &configured).map_err(
+            |_| {
+                (
+                    GmmCause::DnnNotSupportedOrNotSubscribedInTheSlice,
+                    ": its DNN is not subscribed for the S-NSSAI",
+                )
+            },
         )
     }
 

@@ -14,11 +14,14 @@ use base64::Engine as _;
 type Query = std::collections::HashMap<String, serde_json::Value>;
 
 /// What a [`stand_in`] was asked: each slice selection, the `sNssai` of each SM context, each
-/// released one with its cause, and each count at the NSACF as `updateFlag` and SST.
+/// released one with its cause, and each count at the NSACF as `updateFlag` and SST. Of each
+/// SM context the `dnn` too, and of each SDM subscription its body.
 #[derive(Default)]
 struct Asked {
     selections: Vec<Query>,
     session_slices: Vec<serde_json::Value>,
+    session_dnns: Vec<Option<String>>,
+    subscriptions: Vec<serde_json::Value>,
     released: Vec<(String, String)>,
     counts: Vec<(String, u64)>,
 }
@@ -28,6 +31,20 @@ struct Asked {
 async fn stand_in(
     nssai: serde_json::Value,
     nssf: Option<serde_json::Value>,
+) -> (
+    nextgcore_sbi::server::SbiServer,
+    u16,
+    Arc<std::sync::Mutex<Asked>>,
+) {
+    stand_in_with(nssai, nssf, None).await
+}
+
+/// [`stand_in`] whose UDM has the SMF Selection Subscription data `smf_select`, or answers
+/// 404 with none.
+async fn stand_in_with(
+    nssai: serde_json::Value,
+    nssf: Option<serde_json::Value>,
+    smf_select: Option<serde_json::Value>,
 ) -> (
     nextgcore_sbi::server::SbiServer,
     u16,
@@ -45,6 +62,7 @@ async fn stand_in(
     server
         .start(move |req: SReq| {
             let (sink, nssai, nssf) = (Arc::clone(&sink), nssai.clone(), nssf.clone());
+            let smf_select = smf_select.clone();
             async move {
                 let (method, uri) = (req.header.method.to_string(), req.header.uri.clone());
                 let json = |status, body: serde_json::Value| {
@@ -93,8 +111,17 @@ async fn stand_in(
                 if uri.ends_with("/am-data") {
                     return json(200, serde_json::json!({ "nssai": nssai }));
                 }
+                if uri.ends_with("/smf-select-data") {
+                    return smf_select
+                        .map_or_else(|| SResp::with_status(404), |body| json(200, body));
+                }
+                if uri.ends_with("/sdm-subscriptions") {
+                    sink.lock().expect("sink").subscriptions.push(body.clone());
+                }
                 if uri.ends_with("/nsmf-pdusession/v1/sm-contexts") {
                     let mut sink = sink.lock().expect("sink");
+                    let dnn = body["dnn"].as_str().map(str::to_string);
+                    sink.session_dnns.push(dnn);
                     sink.session_slices.push(body["sNssai"].clone());
                     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
                     return json(
@@ -839,4 +866,191 @@ async fn an_update_adds_a_slice_and_reactivates_a_session() {
         (got.sessions.clone(), got.status()),
         (vec![1], Some(1 << 1))
     );
+}
+
+/// What the UE asks a PDU session with.
+#[derive(Default, Clone, Copy)]
+struct Asks {
+    dnn: Option<&'static str>,
+    slice: Option<&'static [u8]>,
+    emergency: bool,
+}
+
+/// Ask for the PDU session `psi`: the `dnn` of each SM context at the SMF, and the 5GMM cause
+/// the 5GSM message came back with.
+async fn ask(
+    server: &mut NgapServer,
+    asked: &Arc<std::sync::Mutex<Asked>>,
+    (ue, ran): (u64, u32),
+    psi: u8,
+    asks: Asks,
+) -> (Vec<Option<String>>, Option<u8>) {
+    let sm = [0x2E, psi, 0x01, 0xC1, 0xFF, 0xFF];
+    let mut inner = vec![0x7E, 0x00, 0x67, 0x01, 0, sm.len() as u8];
+    inner.extend_from_slice(&sm);
+    let request_type = if asks.emergency { 0x83 } else { 0x81 };
+    inner.extend_from_slice(&[0x12, psi, request_type]);
+    if let Some(slice) = asks.slice {
+        inner.extend_from_slice(&[0x22, slice.len() as u8]);
+        inner.extend_from_slice(slice);
+    }
+    if let Some(dnn) = asks.dnn {
+        inner.extend_from_slice(&[0x25, dnn.len() as u8 + 1, dnn.len() as u8]);
+        inner.extend_from_slice(dnn.as_bytes());
+    }
+    asked.lock().expect("asked").session_dnns.clear();
+    take_sent_ngap(server);
+    let nas = ue_protect(&inner, psi - 1);
+    server
+        .handle_uplink_nas_transport(ASSOC, &uplink_nas_transport(ue, ran, &nas))
+        .await
+        .expect("handled");
+    settle_establishments(server).await;
+    let dnns = asked.lock().expect("asked").session_dnns.clone();
+    let returned = sent_to(server, ue).into_iter().find_map(|sent| match sent {
+        Sent::DownlinkNas { nas_pdu, .. } if has(&nas_pdu, &sm) => {
+            let at = nas_pdu.windows(sm.len()).position(|w| w == sm)? + sm.len();
+            // The PDU session ID, then the 5GMM cause.
+            assert_eq!(nas_pdu[at..at + 3], [0x12, psi, 0x58]);
+            nas_pdu.get(at + 3).copied()
+        }
+        _ => None,
+    });
+    (dnns, returned)
+}
+
+/// #2814, TS 23.502 §4.2.2.2.2 step 14 and §4.3.2.2.1 step 2, TS 24.501 §5.4.5.3.1: the
+/// registration reads the SMF Selection Subscription data and subscribes to its changes. A
+/// PDU session without a DNN gets the default one of its slice. One on a DNN that is not
+/// subscribed for the slice reaches no SMF: its message goes back with 5GMM #91. An
+/// emergency session is on the emergency DNN. A change at the UDM counts from the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_on_a_subscribed_dnn_2814() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let infos = |of_1: serde_json::Value| {
+        serde_json::json!({
+            "01": { "dnnInfos": of_1 },
+            "02-00000a": { "dnnInfos": [{ "dnn": "xr" }, { "dnn": "v2x" }] },
+        })
+    };
+    let two = serde_json::json!([{ "dnn": "ims" }, { "dnn": "web", "defaultDnnIndicator": true }]);
+    let data = serde_json::json!({ "subscribedSnssaiInfos": infos(two) });
+    let (_nf, port, asked) = stand_in_with(subscription(), None, Some(data)).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let (_pcf, _nssf) = (PcfEnv::set(port), NssfEnv::set(port));
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _guamis = super::serve_only_local_guami();
+    let _serves = Serves::set(&[s(1), S2A]);
+    let mut server = capturing_ngap_server().await;
+    server.udm_override = Some(("127.0.0.1".to_string(), port));
+    let (id, ran, supi) = (7_281_401u64, 6_401u32, "imsi-001010002814001");
+    secured_registered_ue(&mut server, id, ran);
+    server.ue_auth_state.with_mut(id, |state| {
+        state.amf_ue.supi = Some(supi.to_string());
+        state.amf_ue.registration_type = crate::gmm_build::registration_type::INITIAL;
+        state.amf_ue.requested_nssai = vec![s(1), S2A];
+        state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
+        state.amf_ue.nr_tai.tac = 1;
+        state.initial_context_setup_response_received = true;
+    });
+    let _ = server.complete_registration(ASSOC, id, ran).await;
+    server.settle_steps().await;
+    let subscribed = asked.lock().expect("asked").subscriptions.clone();
+    assert_eq!(subscribed.len(), 1);
+    let sets = ["am-data", "smf-select-data"].map(|d| format!("/nudm-sdm/v2/{supi}/{d}"));
+    assert_eq!(
+        subscribed[0]["monitoredResourceUris"],
+        serde_json::json!(sets)
+    );
+
+    let ue = (id, ran);
+    let to_the_smf = |dnn: Option<&str>| (vec![dnn.map(str::to_string)], None);
+    let returned = |cause: u8| (vec![], Some(cause));
+    let slice_2: Option<&[u8]> = Some(&[2, 0, 0, 0xA]);
+    let emergency_dnn = server.emergency.emergency_dnn().to_string();
+    let none = Asks::default();
+    let dnn = |dnn| Asks {
+        dnn: Some(dnn),
+        ..none
+    };
+    let on_2 = |dnn| Asks {
+        dnn,
+        slice: slice_2,
+        ..none
+    };
+    let emergency = Asks {
+        emergency: true,
+        ..dnn("xr")
+    };
+    for (psi, asks, wanted) in [
+        (1, none, to_the_smf(Some("web"))),
+        (2, dnn("ims"), to_the_smf(Some("ims"))),
+        (3, dnn("xr"), returned(91)),
+        (4, on_2(Some("xr")), to_the_smf(Some("xr"))),
+        (5, on_2(Some("web")), returned(91)),
+        (6, on_2(None), to_the_smf(None)),
+        (7, emergency, to_the_smf(Some(&emergency_dnn))),
+    ] {
+        let got = ask(&mut server, &asked, ue, psi, asks).await;
+        assert_eq!(got, wanted, "PSI {psi}");
+    }
+    // A DNN that is configured for the slice.
+    let configure = |list| {
+        let ctx = crate::context::amf_self();
+        ctx.write().unwrap_or_else(|e| e.into_inner()).default_dnn = list;
+    };
+    configure(vec![crate::smf_selection::ConfiguredDnn {
+        s_nssai: S2A,
+        dnn: "v2x".to_string(),
+    }]);
+    let got = ask(&mut server, &asked, ue, 8, on_2(None)).await;
+    configure(Vec::new());
+    assert_eq!(got, to_the_smf(Some("v2x")));
+
+    // The wildcard DNN is subscribed now, and no default one.
+    let token = server.ue_auth_state.get(id).expect("held");
+    let token = token.amf_ue.sdm_notify_token.clone().expect("a token");
+    let path = format!("/namf-callback/v1/{supi}/sdmsubscription-notify/{token}");
+    let any = serde_json::json!([{ "dnn": "*" }]);
+    let notification = serde_json::json!({ "notifyItems": [{
+        "resourceId": sets[1],
+        "changes": [{ "op": "REPLACE", "path": "/subscribedSnssaiInfos", "newValue": infos(any) }],
+    }]});
+    let request = nextgcore_sbi::message::SbiRequest::post(path)
+        .with_json_body(&notification)
+        .expect("json");
+    let answer = crate::namf_server::test_namf_request_handler(request).await;
+    assert_eq!(answer.status, 204, "{:?}", answer.http.content);
+    let got = ask(&mut server, &asked, ue, 9, dnn("xr")).await;
+    assert_eq!(got, to_the_smf(Some("xr")));
+    let got = ask(&mut server, &asked, ue, 10, none).await;
+    assert_eq!(got, to_the_smf(None));
+    server.forget_ue(id);
+}
+
+/// #2814: a UDM without SMF Selection Subscription data for the UE refuses nothing: it is
+/// registered, and the SMF decides on the DNN of its sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_smf_select_data_the_smf_decides_2814() {
+    let (allowed, _, _) = register(7_281_402, &[s(1)], subscription(), None).await;
+    assert_eq!(allowed, Some(vec![s(1)]));
+
+    let (_nf, port, asked) = stand_in(subscription(), None).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let mut server = capturing_ngap_server().await;
+    let ue = (7_281_403u64, 6_403u32);
+    secured_registered_ue(&mut server, ue.0, ue.1);
+    server.ue_auth_state.with_mut(ue.0, |state| {
+        state.initial_context_setup_response_received = true;
+        state.amf_ue.allowed_nssai = vec![s(1)];
+    });
+    for (psi, dnn) in [(1, Some("xr")), (2, None)] {
+        let asks = Asks {
+            dnn,
+            ..Asks::default()
+        };
+        let got = ask(&mut server, &asked, ue, psi, asks).await;
+        assert_eq!(got, (vec![dnn.map(str::to_string)], None));
+    }
+    server.forget_ue(ue.0);
 }

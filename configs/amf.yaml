@@ -28,6 +28,10 @@ amf:
   # Add every subscribed slice served here to the Allowed NSSAI, not only the ones the UE
   # asks for (TS 23.501 5.15.5.2.1, local policy). Off by default.
   # allow_all_subscribed_nssai: true
+  # The DNN of a PDU session for which the UE names none, on a slice whose subscription has
+  # no default DNN (TS 23.501 5.6.1). Without an entry the SMF decides.
+  # default_dnn:
+  #   - { s_nssai: { sst: 1 }, dnn: internet }
 
   security:
     integrity_order: ["NIA2", "NIA1", "NIA0"]

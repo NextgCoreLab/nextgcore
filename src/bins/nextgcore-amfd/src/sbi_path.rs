@@ -5451,6 +5451,27 @@ pub async fn call_udm_sdm_get_am_data(
     Ok(out)
 }
 
+/// Nudm_SDM_Get (smf-select-data): GET /nudm-sdm/v2/{supi}/smf-select-data (TS 29.503
+/// §5.2.2.2.3).
+pub async fn call_udm_sdm_get_smf_select_data(
+    udm_host: &str,
+    udm_port: u16,
+    supi: &str,
+) -> SbiResult<serde_json::Value> {
+    let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
+    let path = format!("/nudm-sdm/v2/{supi}/smf-select-data");
+    let failed = |e: String| SbiError::RequestFailed(format!("SDM smf-select-data failed: {e}"));
+    let response = client.get(&path).await.map_err(|e| failed(e.to_string()))?;
+    if !response.is_success() {
+        return Err(peer_status("SDM smf-select-data", &response));
+    }
+    let body = response.http.content.as_deref().unwrap_or_default();
+    serde_json::from_str(body)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| failed("the answer is no SmfSelectionSubscriptionData".to_string()))
+}
+
 /// Decode an `AccessAndMobilitySubscriptionData` body into the subset of it the
 /// AMF keeps (TS 29.503 §5.2.2.2.1).
 ///
@@ -5513,7 +5534,10 @@ pub async fn call_udm_sdm_subscribe(
     let body = serde_json::json!({
         "nfInstanceId": amf_instance_id,
         "callbackReference": sdm_callback_reference(supi, Some(notify_token)),
-        "monitoredResourceUris": [format!("/nudm-sdm/v2/{supi}/am-data")],
+        "monitoredResourceUris": [
+            format!("/nudm-sdm/v2/{supi}/am-data"),
+            format!("/nudm-sdm/v2/{supi}/smf-select-data"),
+        ],
         "implicitUnsubscribe": true
     });
 

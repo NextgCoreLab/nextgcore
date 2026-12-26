@@ -489,6 +489,7 @@ struct AmPolicyAssociation {
 
 struct Admission {
     am_data: crate::sbi_path::AmDataResponse,
+    smf_select_data: Option<Box<serde_json::Value>>,
     admitted: crate::nsac::Admitted,
     /// Of the UE context another AMF transferred.
     sessions: Option<context_transfer::SessionTakeover>,
@@ -556,6 +557,28 @@ async fn complete_at_peers(
     done
 }
 
+/// The longest a registration waits for the SMF Selection Subscription data, without which it
+/// goes on.
+const SMF_SELECT_DATA_WAIT: Duration = Duration::from_secs(2);
+
+/// The SMF Selection Subscription data of `supi` (TS 23.502 §4.2.2.2.2 step 14). Without it
+/// the SMF decides on the DNN of a PDU session.
+async fn smf_select_data(
+    until: tokio::time::Instant,
+    udm: &(String, u16),
+    supi: &str,
+) -> Option<Box<serde_json::Value>> {
+    let until = until.min(tokio::time::Instant::now() + SMF_SELECT_DATA_WAIT);
+    let asked = crate::sbi_path::call_udm_sdm_get_smf_select_data(&udm.0, udm.1, supi);
+    match within(until, asked).await {
+        Ok(data) => Some(Box::new(data)),
+        Err(e) => {
+            log::warn!("registration goes on without SMF Selection Subscription data: {e}");
+            None
+        }
+    }
+}
+
 async fn make_completion_calls(
     done: &mut Completed,
     ue: &mut UeNasContext,
@@ -602,13 +625,16 @@ async fn make_completion_calls(
         guami,
     };
 
-    // 2) Nudm_SDM_Get (am-data) + Nudm_SDM_Subscribe
-    let am_data = within(
-        until,
-        crate::sbi_path::call_udm_sdm_get_am_data(&udm.0, udm.1, &supi),
-    )
-    .await
-    .map_err(|e| failed("Nudm_SDM_Get", e))?;
+    // 2) Nudm_SDM_Get (am-data and smf-select-data) + Nudm_SDM_Subscribe
+    let (am_data, smf_select_data) = tokio::join!(
+        within(
+            until,
+            crate::sbi_path::call_udm_sdm_get_am_data(&udm.0, udm.1, &supi),
+        ),
+        smf_select_data(until, &udm, &supi),
+    );
+    let am_data = am_data.map_err(|e| failed("Nudm_SDM_Get", e))?;
+    ue.amf_ue.smf_select_data = smf_select_data;
     // The subscription can be what makes the UE a priority one (TS 29.500 §6.8.4).
     ue.amf_ue.priority_subscription = am_data.priority_subscription;
     let priority = ue.sbi_priority();
@@ -700,6 +726,7 @@ async fn complete_with_subscription(
         context_transfer::take_over_sessions(ue, &allowed, emergency_dnn, &serving, until).await;
     Ok(Admission {
         am_data,
+        smf_select_data: ue.amf_ue.smf_select_data.take(),
         admitted,
         sessions,
     })
@@ -807,6 +834,8 @@ pub(super) struct Reselected {
     requested: Vec<SNssai>,
     /// What the UDM answered, when the record had no Access and Mobility data.
     am_data: Option<serde_json::Value>,
+    /// As `am_data`.
+    smf_select_data: Option<Box<serde_json::Value>>,
     slices: crate::slice_selection::Selection,
     outcome: std::result::Result<crate::nsac::Admitted, GmmCause>,
 }
@@ -819,9 +848,10 @@ async fn reselect_slices(
     udm: Option<(String, u16)>,
     until: tokio::time::Instant,
 ) -> Option<Box<Reselected>> {
-    let (subscribed, am_data) = match &ue.am_data {
+    let (subscribed, am_data, smf_select_data) = match &ue.am_data {
         Some(held) => (
             crate::slice_selection::subscribed_from_json(&held["nssai"]),
+            None,
             None,
         ),
         None => {
@@ -830,8 +860,10 @@ async fn reselect_slices(
                 None => endpoint(until, crate::sbi_path::SbiServiceType::NudmSdm).await,
             };
             let asked = crate::sbi_path::call_udm_sdm_get_am_data(&udm.0, udm.1, &supi);
-            match within(until, asked).await {
-                Ok(answer) => (answer.nssai, Some(answer.document)),
+            let (asked, smf_select_data) =
+                tokio::join!(within(until, asked), smf_select_data(until, &udm, &supi));
+            match asked {
+                Ok(answer) => (answer.nssai, Some(answer.document), smf_select_data),
                 Err(e) => {
                     log::warn!("No subscribed slices for a registration update ({e})");
                     return None;
@@ -846,6 +878,7 @@ async fn reselect_slices(
         access_type: nsac_access_type(ue.access_type),
         requested: ue.requested_nssai.clone(),
         am_data: am_data.filter(serde_json::Value::is_object),
+        smf_select_data,
         slices,
         outcome,
     }))
@@ -924,6 +957,7 @@ impl NgapServer {
         let Reselected {
             requested,
             am_data,
+            smf_select_data,
             slices,
             outcome,
             ..
@@ -967,6 +1001,7 @@ impl NgapServer {
         }
         if am_data.is_some() {
             ue.am_data = am_data;
+            ue.smf_select_data = smf_select_data;
         }
         let ended: Vec<u8> = sessions
             .iter()
@@ -1142,6 +1177,7 @@ impl NgapServer {
         }
         let Admission {
             am_data,
+            smf_select_data,
             admitted,
             sessions,
         } = admission;
@@ -1213,6 +1249,7 @@ impl NgapServer {
         state.amf_ue.priority_subscription = am_data.priority_subscription;
         // #1748: what a data change notification is applied to.
         state.amf_ue.am_data = Some(am_data.document.clone()).filter(serde_json::Value::is_object);
+        state.amf_ue.smf_select_data = smf_select_data;
 
         // New 5G-GUTI: GUAMI of this AMF + CSPRNG 5G-TMSI (TS 23.003 2.10.1)
         state.amf_ue.generate_new_guti();
