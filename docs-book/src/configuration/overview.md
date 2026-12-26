@@ -146,8 +146,15 @@ NEXTGCORE_SBI_SCP=https://scp1:7777,https://scp2:7777
 
 `NEXTGCORE_SBI_SCP_DISCOVERY=scp` leaves the discovery and the selection of a producer to the SCP (TS 23.501
 Annex E, model D). It needs `NEXTGCORE_SBI_SCP`. Not set, the default, each NF discovers itself. With any
-other value, or without an SCP, an NF does not start. **No NF makes use of it yet:** the setting is checked,
-and all requests are still sent as described above. The NFs follow one by one.
+other value, or without an SCP, an NF does not start. An NF that is not listed
+here checks the setting and still discovers all its producers itself; the NFs follow one by one.
+
+| NF | The SCP finds | The NF finds, and names to the SCP |
+|---|---|---|
+| ausf | the UDM, for the authentication vector and the result | the UDM that stored a result, from its answer, to remove the result there. When it does not answer, the SCP finds another |
+| udm | the UDR | the AMF that serves a UE, and the AUSF that has its KAUSF: no other instance has the context |
+
+For what the SCP finds, the address in the environment (`UDM_SBI_ADDR`, `UDR_SBI_ADDR`) is not used.
 
 - The request names no producer. It has what the SCP needs to find one, in `3gpp-Sbi-Discovery-*`: the NF type
   and the service, what else decides on the producer, and who asks.

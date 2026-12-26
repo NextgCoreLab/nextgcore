@@ -8,6 +8,7 @@
 //! newer result makes it pointless (#2649).
 
 use crate::context::{AusfUe, AuthResult, AuthType};
+use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message::SbiResponse;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -61,8 +62,7 @@ impl std::fmt::Debug for AuthReport {
 /// The resource of a result: the UDM that answered, and the path it gave.
 #[derive(Clone)]
 struct Stored {
-    host: String,
-    port: u16,
+    udm: Producer,
     path: String,
 }
 
@@ -280,8 +280,8 @@ async fn send(step: &Step, first: bool) -> Result<(), Failure> {
 
 /// `POST {supi}/auth-events`. The `Location` of the answer is kept.
 async fn send_result(report: &AuthReport) -> Result<(), Failure> {
-    let (host, port) = crate::app::choose_udm().await.map_err(Failure::passing)?;
-    let client = crate::app::udm_client(&host, port).await;
+    let udm = crate::app::choose_udm().await.map_err(Failure::passing)?;
+    let client = crate::app::udm_client(&udm).await;
     let path = format!("/nudm-ueau/v1/{}/auth-events", report.supi);
     log::debug!("Sending UDM auth result: POST {path}");
     let response = client
@@ -291,7 +291,10 @@ async fn send_result(report: &AuthReport) -> Result<(), Failure> {
     if !response.is_success() {
         return Err(Failure::of_status(response.status));
     }
-    *lock(&report.stored) = event_path(&response).map(|path| Stored { host, port, path });
+    *lock(&report.stored) = event_path(&response).map(|path| Stored {
+        udm: udm.of_answer(&response),
+        path,
+    });
     Ok(())
 }
 
@@ -302,12 +305,12 @@ async fn send_removal(report: &AuthReport, first: bool) -> Result<(), Failure> {
         log::debug!("[{}] The UDM holds no result to remove", report.ctx_id);
         return Ok(());
     };
-    let (host, port) = if first {
-        (stored.host, stored.port)
+    let udm = if first {
+        stored.udm
     } else {
         crate::app::choose_udm().await.map_err(Failure::passing)?
     };
-    let client = crate::app::udm_client(&host, port).await;
+    let client = crate::app::udm_client(&udm).await;
     let mut event = report.event().await;
     event["authRemovalInd"] = true.into();
     log::debug!("Removing UDM auth result: PUT {}", stored.path);
