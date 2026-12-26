@@ -489,6 +489,7 @@ Both read and write the `nextgcore` MongoDB database the UDR uses.
 - **serde** / **serde_yaml** - Configuration parsing
 - **log** / **env_logger** - Logging
 - **sctp-proto** - Userspace SCTP (patched copy in `src/vendor/sctp-proto`)
+- **rtc-dtls** - DTLS 1.2 for N2 over kernel SCTP, not in use yet (patched copy in `src/vendor/rtc-dtls`)
 - **asn1-codecs** / **asn1-compiler** - generated ASN.1 codecs ([NextgCoreLab/asn1-codegen](https://github.com/NextgCoreLab/asn1-codegen))
 - **mongodb** - Subscriber database
 
