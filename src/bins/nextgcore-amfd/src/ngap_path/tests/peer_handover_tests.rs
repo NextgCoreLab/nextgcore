@@ -470,6 +470,7 @@ async fn a_ue_comes_from_another_amf_2839() {
     }
     assert!(rig.server.ue_auth_state.find_by_supi(&supi(n)).is_none());
 
+    rig.server.handover_source_hold = Duration::from_secs(5);
     rig.arrives(id).await;
     let (found, ue) = rig
         .server
