@@ -6547,6 +6547,11 @@ impl NgapServer {
             return Ok(());
         };
 
+        // Before anything can refuse the request.
+        if let Some(guti) = &req.guti {
+            self.guti_was_named_in_clear(guti);
+        }
+
         // An unknown element that must be understood (§7.5.1 b)). What follows it was not read,
         // so the request is not acted on.
         if let Some(iei) = req.not_comprehended {
@@ -7312,8 +7317,6 @@ impl NgapServer {
         }
 
         if matched_next_guti {
-            self.ue_auth_state
-                .with_mut(known.id, |s| s.note_guti_in_clear(presented.tmsi));
             log::info!(
                 "[{supi}] Registration presents the REALLOCATED 5G-GUTI \
                  (5G-TMSI=0x{:08x}), which the UE never acknowledged: once the UE is \
