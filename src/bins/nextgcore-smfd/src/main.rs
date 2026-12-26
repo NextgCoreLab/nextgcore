@@ -5701,8 +5701,9 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
         log::error!("SM context {sm_context_ref}: no runtime to release the abandoned create on");
         return;
     };
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     handle.spawn(async move {
+        let _running = running;
         // Its own N4 session and SM policy association, by reference.
         release_user_plane(&sm_context_ref).await;
         if let Some(Some(binding)) = take_sm_context(&sm_context_ref) {
@@ -5756,7 +5757,6 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
                 release_side_effects(&sm_context_ref, &binding, announce).await;
             }
         }
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -10857,6 +10857,23 @@ fn nsac_release_of(binding: &context::PolicyBinding) -> Option<(u8, Option<Strin
 /// Release side-effect tasks still running (#912 review m5).
 static RELEASE_SIDE_EFFECTS_RUNNING: AtomicU64 = AtomicU64::new(0);
 
+/// Counts a task in `RELEASE_SIDE_EFFECTS_RUNNING` for as long as the task has it, however the
+/// task ends: finished, panicked, or dropped with its runtime.
+struct SideEffectsRunning;
+
+impl SideEffectsRunning {
+    fn begin() -> Self {
+        RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SideEffectsRunning {
+    fn drop(&mut self) {
+        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Wait, at most `budget`, until no release side effects are running (#912 review
 /// m5): a graceful shutdown would otherwise cut them when the runtime goes.
 async fn drain_release_side_effects(budget: std::time::Duration) {
@@ -10909,8 +10926,9 @@ fn spawn_release_side_effects_with(
     pcc_qos_mon::forget(sm_context_ref);
     let in_flight =
         ReleaseInFlight::begin_with(&binding.supi, binding.psi, nsac_release_of(&binding));
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         let _ = state_writer::written().await;
         // #1072 review M1: the NSACF DECREASE in the early, ungated stage, beside
         // the UDM cleanup and inside the same in-flight entry, so a create for the
@@ -10923,7 +10941,6 @@ fn spawn_release_side_effects_with(
         if let Ok(_permit) = release_side_effect_permits().clone().acquire_owned().await {
             release_side_effects(&reference, &binding, announce).await;
         }
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -11014,8 +11031,9 @@ fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription_id: Option<St
     binding.psi = psi;
     binding.sdm_subscription_id = sdm_subscription_id;
     let in_flight = ReleaseInFlight::begin(&binding.supi, binding.psi);
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         // R27 #1890: in flight first, then the check (see
         // `spawn_abandoned_create_release`). A newer session for the pair registered
         // at the UDM after this create, so its record is the one a deregistration
@@ -11027,7 +11045,6 @@ fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription_id: Option<St
         }
         release_udm_cleanup(&binding, Some(&in_flight.entry)).await;
         drop(in_flight);
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -24019,6 +24036,66 @@ mod tests {
     /// Wait until no release side effects run (all spawned tasks done).
     async fn side_effects_settled() {
         drain_release_side_effects(std::time::Duration::from_secs(5)).await;
+    }
+
+    /// A release whose task goes with its runtime, or panics, is not counted as running for
+    /// ever: each later graceful shutdown, and each test that waits for the releases, would
+    /// wait out its whole budget.
+    #[test]
+    fn a_release_that_is_cut_off_does_not_count_as_running() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
+        let _seeded = crate::context::SeededState::track();
+        smf_context_init(64, 256, 512);
+        let running = || RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
+        let spawners: [fn(); 3] = [
+            || {
+                let binding = context::PolicyBinding::snapshot_default();
+                spawn_release_side_effects("cut-off", binding)
+            },
+            || spawn_create_udm_rollback("imsi-001010000009122", 5, None),
+            || spawn_abandoned_create_release("cut-off".into()),
+        ];
+        for spawn in spawners {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let before = running();
+            runtime.block_on(async {
+                spawn();
+                assert_eq!(running(), before + 1);
+            });
+            drop(runtime);
+            assert_eq!(running(), before);
+        }
+    }
+
+    /// The same for the PDN connection deletions of a restarted SGW-C.
+    #[test]
+    fn a_deletion_for_a_restarted_sgw_that_is_cut_off_does_not_count_as_running() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
+        let _seeded = crate::context::SeededState::track();
+        smf_context_init(64, 256, 512);
+        let running = || gtp_handler::SGW_RESTART_DELETIONS_RUNNING.load(Ordering::SeqCst);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let before = running();
+        runtime.block_on(async {
+            let restart = gtp_path::SgwRestart {
+                previous: 1,
+                current: 2,
+                old_seen_at: std::time::Instant::now(),
+            };
+            let sgw = std::net::Ipv4Addr::new(192, 0, 2, 77).into();
+            drop(gtp_handler::delete_pdn_connections_of_sgw(
+                sgw, restart, "test",
+            ));
+            assert_eq!(running(), before + 1);
+        });
+        drop(runtime);
+        assert_eq!(running(), before);
     }
 
     /// #912 review B1: an established session's address is freed ONCE. After the
