@@ -49,6 +49,7 @@ struct Rig {
 
 fn pdr(pdr_id: u16, source_interface: u8, far_id: u32) -> DataPlanePdr {
     DataPlanePdr {
+        ethernet_filters: None,
         pdr_id,
         precedence: 100,
         source_interface,
@@ -102,6 +103,7 @@ async fn i_upf_with_ue(ue: Option<Ipv4Addr>) -> Rig {
         SocketAddr::new(IpAddr::V4(gnb_ip), GTPU_PORT),
         Some(QFI),
         EstablishedRules {
+            ethernet: None,
             pdrs: vec![pdr(1, SRC_INTF_ACCESS, 1), pdr(2, SRC_INTF_CORE, 2)],
             fars,
             own_tunnel_fars: HashSet::from([1]),

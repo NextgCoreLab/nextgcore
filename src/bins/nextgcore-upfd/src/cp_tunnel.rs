@@ -37,7 +37,7 @@ impl Limit {
 }
 
 /// Destination Interface SGi-LAN/N6-LAN, which our SMF gives the uplink to the data network.
-const N6_LAN: u8 = 2;
+pub(crate) const N6_LAN: u8 = 2;
 
 /// Whether packets come from this Source Interface (Table 8.2.2-1): not from an N6-LAN of its
 /// own, the LI Function, 5G VN Internal or a spare value.

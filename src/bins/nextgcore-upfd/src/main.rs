@@ -250,6 +250,100 @@ struct Args {
     /// `UPF_SESSION_METRICS` is read when the flag is not given.
     #[arg(long)]
     session_metrics: Option<String>,
+
+    /// Network instances with Ethernet PDU sessions (#3509), each with its TAP device:
+    /// `name=device`, with commas between them, such as `factory=tap0`. The UPF creates the
+    /// device, or opens it when it is there; a bridge is to connect it to the data network.
+    /// Unset (the default): no Ethernet PDU sessions.
+    /// `UPF_ETHERNET_TAP` is read when the flag is not given.
+    #[arg(long, default_value = "")]
+    ethernet_tap: String,
+
+    /// Whether frames go from one Ethernet PDU session to another of the network instance
+    /// (TS 23.501 §5.8.2.5.3). `UPF_ETHERNET_UE_TO_UE` when the flag is not given, else true.
+    #[arg(long)]
+    ethernet_ue_to_ue: Option<bool>,
+
+    /// Keep a MAC address where it was learned, behind a PDU session or N6, until it is not used
+    /// for `--ethernet-ageing-secs`. Else it moves to where it is used. `UPF_ETHERNET_PIN_ADDRESSES`
+    /// when the flag is not given, else false.
+    #[arg(long)]
+    ethernet_pin_addresses: Option<bool>,
+
+    /// The most MAC addresses that are learned behind one PDU session.
+    /// `UPF_ETHERNET_MAX_ADDRESSES` when the flag is not given, else 64.
+    #[arg(long)]
+    ethernet_max_addresses: Option<u32>,
+
+    /// How many MAC addresses may move to one PDU session in a minute.
+    /// `UPF_ETHERNET_MAX_MOVES` when the flag is not given, else 10.
+    #[arg(long)]
+    ethernet_max_moves: Option<u32>,
+
+    /// How many broadcast, multicast and unknown unicast frames one PDU session may send in a
+    /// second; from N6 come ten times as many. `UPF_ETHERNET_MAX_FLOODS` when the flag is not
+    /// given, else 200.
+    #[arg(long)]
+    ethernet_max_floods: Option<u32>,
+
+    /// How long a MAC address is known without use. `UPF_ETHERNET_AGEING_SECS` when the flag is
+    /// not given, else 300.
+    #[arg(long)]
+    ethernet_ageing_secs: Option<u32>,
+}
+
+/// A setting of the Ethernet switch: its flag, else the variable `UPF_ETHERNET_<name>`, else
+/// `default`.
+fn ethernet_setting<T: std::str::FromStr>(
+    flag: Option<T>,
+    name: &str,
+    env: impl Fn(&str) -> Option<String>,
+    default: T,
+) -> Result<T, String> {
+    let name = format!("UPF_ETHERNET_{name}");
+    match (flag, env(&name).filter(|v| !v.trim().is_empty())) {
+        (Some(value), _) => Ok(value),
+        (None, None) => Ok(default),
+        (None, Some(v)) => (v.trim().parse()).map_err(|_| format!("{name} {v:?} is no such value")),
+    }
+}
+
+/// The network instances with Ethernet and their TAP devices, and how the switches work (#3509).
+#[allow(clippy::type_complexity)]
+fn ethernet_settings(
+    args: &Args,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(Vec<(String, String)>, ethernet::Settings), String> {
+    let flag = Some(args.ethernet_tap.clone()).filter(|v| !v.trim().is_empty());
+    let taps = ethernet_setting(flag, "TAP", &env, String::new())?;
+    let taps = ethernet::taps_setting(&taps).map_err(|e| format!("--ethernet-tap: {e}"))?;
+    if taps.iter().any(|(_, device)| *device == args.tun_ifname) {
+        return Err(format!(
+            "--ethernet-tap: {} is the TUN device",
+            args.tun_ifname
+        ));
+    }
+    let d = ethernet::Settings::default();
+    let addresses = args.ethernet_max_addresses;
+    let addresses = ethernet_setting(addresses, "MAX_ADDRESSES", &env, d.max_addresses as u32)?;
+    let ageing = args.ethernet_ageing_secs;
+    let ageing = ethernet_setting(ageing, "AGEING_SECS", &env, d.ageing.as_secs() as u32)?;
+    let settings = ethernet::Settings {
+        ue_to_ue: ethernet_setting(args.ethernet_ue_to_ue, "UE_TO_UE", &env, d.ue_to_ue)?,
+        pin: ethernet_setting(args.ethernet_pin_addresses, "PIN_ADDRESSES", &env, d.pin)?,
+        max_addresses: addresses as usize,
+        max_moves: ethernet_setting(args.ethernet_max_moves, "MAX_MOVES", &env, d.max_moves)?,
+        max_floods: ethernet_setting(args.ethernet_max_floods, "MAX_FLOODS", &env, d.max_floods)?,
+        ageing: std::time::Duration::from_secs(ageing.into()),
+    };
+    if addresses == 0 || ageing == 0 {
+        return Err(
+            "--ethernet-max-addresses and --ethernet-ageing-secs: 0 is no limit \
+                    that a session works with"
+                .into(),
+        );
+    }
+    Ok((taps, settings))
 }
 
 /// The PFCP peer allowlist (#968): `--pfcp-allowed-peers`, else `UPF_PFCP_ALLOWED_PEERS`.
@@ -406,7 +500,10 @@ fn render_metrics() -> String {
     // #581: the user-plane counters. Before install there is no data plane and no
     // packet has been forwarded, so a zeroed set is the accurate rendering.
     let dataplane = match METRICS_SOURCES.get() {
-        Some(src) => src.data_plane.stats.render_prometheus(),
+        Some(src) => {
+            src.data_plane.stats.render_prometheus()
+                + &ethernet::render_prometheus(src.data_plane.switches())
+        }
         None => data_plane::DataPlaneStats::default().render_prometheus(),
     };
     let buffered = METRICS_SOURCES
@@ -640,7 +737,22 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!(e))?,
     );
 
+    let (taps, ethernet) = ethernet_settings(&args, |name| std::env::var(name).ok())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    if !data_plane_enabled && !taps.is_empty() {
+        log::warn!("--ethernet-tap has no effect with --no-dataplane: no Ethernet PDU sessions");
+    }
+
     if data_plane_enabled {
+        let mut switches = Vec::new();
+        for (network, device) in &taps {
+            let tap = data_plane::TunDevice::create_tap(device).with_context(|| {
+                format!("Failed to open the TAP device {device} (--ethernet-tap)")
+            })?;
+            log::info!("Ethernet PDU sessions of network instance {network} on {device}");
+            switches.push(ethernet::Switch::new(network, ethernet, tap));
+        }
+        data_plane.set_switches(switches);
         // Initialize data plane (TUN + GTP-U socket)
         data_plane
             .init(&args.tun_ifname, tun_ip, args.tun_prefix, gtpu_addr)
@@ -1181,6 +1293,62 @@ mod tests {
             n3_ipv4_setting(None, ip("0.0.0.0"), n4, false),
             Ok(v4("192.0.2.1"))
         );
+    }
+
+    /// #3509: each from its flag, else from the environment, else the default.
+    #[test]
+    fn the_ethernet_settings_3509() {
+        let parse = |flags: &[&str], env: &[(&str, &str)]| {
+            let args = Args::parse_from([&["nextgcore-upfd"], flags].concat());
+            ethernet_settings(&args, |name| {
+                let found = env.iter().find(|(n, _)| *n == name);
+                found.map(|(_, v)| v.to_string())
+            })
+        };
+        let (taps, s) = parse(&[], &[]).unwrap();
+        assert!(taps.is_empty());
+        assert!(s.ue_to_ue && !s.pin);
+        let numbers = |s: &ethernet::Settings| {
+            let secs = s.ageing.as_secs();
+            (s.max_addresses, s.max_moves, s.max_floods, secs)
+        };
+        assert_eq!(numbers(&s), (64, 10, 200, 300));
+        let env = [
+            ("UPF_ETHERNET_TAP", "factory=tap1"),
+            ("UPF_ETHERNET_UE_TO_UE", "false"),
+            ("UPF_ETHERNET_PIN_ADDRESSES", " true "),
+            ("UPF_ETHERNET_MAX_ADDRESSES", "1"),
+            ("UPF_ETHERNET_MAX_MOVES", "2"),
+            ("UPF_ETHERNET_MAX_FLOODS", "3"),
+            ("UPF_ETHERNET_AGEING_SECS", "4"),
+        ];
+        let (taps, s) = parse(&[], &env).unwrap();
+        assert_eq!(taps, [("factory".to_string(), "tap1".to_string())]);
+        assert!(!s.ue_to_ue && s.pin);
+        assert_eq!(numbers(&s), (1, 2, 3, 4));
+        let flags = [
+            "--ethernet-tap=lab=tap0",
+            "--ethernet-ue-to-ue=true",
+            "--ethernet-pin-addresses=false",
+            "--ethernet-max-addresses=5",
+            "--ethernet-max-moves=6",
+            "--ethernet-max-floods=7",
+            "--ethernet-ageing-secs=8",
+        ];
+        let (taps, s) = parse(&flags, &env).unwrap();
+        assert_eq!(taps, [("lab".to_string(), "tap0".to_string())]);
+        assert!(s.ue_to_ue && !s.pin);
+        assert_eq!(numbers(&s), (5, 6, 7, 8));
+        for bad in [
+            ("UPF_ETHERNET_TAP", "tap0"),
+            ("UPF_ETHERNET_TAP", "factory=ogstun"),
+            ("UPF_ETHERNET_UE_TO_UE", "no"),
+            ("UPF_ETHERNET_MAX_ADDRESSES", "0"),
+            ("UPF_ETHERNET_MAX_MOVES", "-1"),
+            ("UPF_ETHERNET_AGEING_SECS", "0"),
+        ] {
+            assert!(parse(&[], &[bad]).is_err(), "{bad:?}");
+        }
     }
 
     /// **#2766**: the flag, else the environment, else the default; no other number.

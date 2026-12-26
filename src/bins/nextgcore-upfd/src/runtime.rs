@@ -262,9 +262,17 @@ pub fn start(
     let shutdown_buffers = shutdown.clone();
     runtime.spawn_watched("downlink buffer", async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+        let mut next_ageing = std::time::Instant::now();
         while !shutdown_buffers.load(Ordering::SeqCst) {
             interval.tick().await;
             let now = std::time::Instant::now();
+            // #3509: the switches have the same settings.
+            if now >= next_ageing {
+                for switch in dp_for_buffers.switches() {
+                    switch.expire(now);
+                    next_ageing = now + switch.expire_every();
+                }
+            }
             dp_for_buffers.expire_buffered_dl(now);
             dp_for_buffers.repeat_lost_downlink_reports(now);
         }

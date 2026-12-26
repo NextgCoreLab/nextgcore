@@ -61,8 +61,11 @@ const PDI_IES: Group = Group {
     refused: &[
         (24, "Application ID"),
         (131, "Traffic Endpoint ID"),
-        (132, "Ethernet Packet Filter"),
-        (142, "Ethernet PDU Session Information"),
+        (pfcp_ie::ETHERNET_PACKET_FILTER, "Ethernet Packet Filter"),
+        (
+            pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION,
+            "Ethernet PDU Session Information",
+        ),
         (pfcp_ie::FRAMED_ROUTE, "Framed-Route"),
         (pfcp_ie::FRAMED_IPV6_ROUTE, "Framed-IPv6-Route"),
         (188, "IP Multicast Addressing Info"),
@@ -161,11 +164,20 @@ fn first_time(seen: &Mutex<HashSet<(&'static str, u16)>>, key: (&'static str, u1
 impl Group {
     /// The name of the first of `ies` that refuses the rule; the others that are
     /// not read are logged, once per process.
-    fn refusal(&self, ies: &[ParsedIe]) -> Option<&'static str> {
+    /// `ethernet`: whether this UP function has Ethernet, and so applies the two IEs for it.
+    fn refusal(&self, ies: &[ParsedIe], ethernet: bool) -> Option<&'static str> {
         static LOGGED: LazyLock<Mutex<HashSet<(&'static str, u16)>>> =
             LazyLock::new(Default::default);
         let mut refusal = None;
         for ie in ies {
+            if ethernet
+                && matches!(
+                    ie.ie_type,
+                    pfcp_ie::ETHERNET_PACKET_FILTER | pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION
+                )
+            {
+                continue;
+            }
             if let Some((_, name)) = self.refused.iter().find(|(t, _)| *t == ie.ie_type) {
                 refusal = refusal.or(Some(*name));
             } else if !self.read.contains(&ie.ie_type)
@@ -187,7 +199,7 @@ impl Group {
 /// IE this UP function cannot apply, as the Failed Rule ID of a "Rule
 /// creation/modification Failure", with the name of that IE. A rule without a
 /// usable ID is passed over: its parser refuses it.
-pub(crate) fn refused_rule(ies: &[ParsedIe]) -> Option<(FailedRule, &'static str)> {
+pub(crate) fn refused_rule(ies: &[ParsedIe], ethernet: bool) -> Option<(FailedRule, &'static str)> {
     let mut first = None;
     for ie in ies {
         let (group, nested, id_type) = match ie.ie_type {
@@ -197,7 +209,7 @@ pub(crate) fn refused_rule(ies: &[ParsedIe]) -> Option<(FailedRule, &'static str
             _ => continue,
         };
         let rule = ParsedIe::parse_all(&ie.value);
-        let mut refusal = group.refusal(&rule);
+        let mut refusal = group.refusal(&rule, ethernet);
         if let Some(nested) = nested {
             for inner in rule.iter().filter(|i| {
                 matches!(
@@ -207,7 +219,7 @@ pub(crate) fn refused_rule(ies: &[ParsedIe]) -> Option<(FailedRule, &'static str
                         | pfcp_ie::UPDATE_FORWARDING_PARAMETERS
                 )
             }) {
-                refusal = refusal.or(nested.refusal(&ParsedIe::parse_all(&inner.value)));
+                refusal = refusal.or(nested.refusal(&ParsedIe::parse_all(&inner.value), ethernet));
             }
         }
         if first.is_some() {
@@ -273,7 +285,7 @@ mod tests {
     #[test]
     fn a_harmless_ie_is_logged_once_2756() {
         // RAT Type (275), "for statistics purpose".
-        assert!(PDR.refusal(&[ie(275, vec![0x09])]).is_none());
+        assert!(PDR.refusal(&[ie(275, vec![0x09])], false).is_none());
         let seen = Mutex::new(HashSet::new());
         assert!(first_time(&seen, ("PDR", 275)));
         assert!(!first_time(&seen, ("PDR", 275)));
