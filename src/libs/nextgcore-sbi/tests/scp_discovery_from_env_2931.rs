@@ -1,5 +1,5 @@
-//! `NEXTGCORE_SBI_SCP_DISCOVERY=scp` leaves the discovery to the SCP, and under `production`
-//! an NF needs a key for it. The setting is read once in a process, so this is the only test
+//! `NEXTGCORE_SBI_SCP_DISCOVERY=scp` leaves the discovery to the SCP, and an NF needs a key
+//! for it, under `dev` too: the SCP refuses its requests without one. The setting is read once in a process, so this is the only test
 //! here.
 
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,20 @@ async fn the_scp_is_asked_and_the_start_needs_a_key_2931() {
     };
     // The start tells the type of this NF: without an NRF nothing else may.
     assert_eq!(own_nf_type(), None);
+    let for_the_key = |started: Result<(), String>| {
+        started.is_err_and(|why| why.contains("NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE"))
+    };
+    for profile in [SbiProfile::Dev, SbiProfile::Production] {
+        // They delegate nothing.
+        assert!(!for_the_key(start(NfType::Scp, profile)));
+        assert_eq!(own_nf_type(), None);
+    }
+    for profile in [SbiProfile::Dev, SbiProfile::Production] {
+        assert!(for_the_key(start(NfType::Amf, profile)));
+    }
+    let key = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
+    set_cca_signing_key(Arc::new(key));
+    assert!(!for_the_key(start(NfType::Amf, SbiProfile::Production)));
     assert_eq!(start(NfType::Amf, SbiProfile::Dev), Ok(()));
     let wanted = Wanted::new(NfType::Ausf, SbiServiceType::NausfAuth);
     let client = Producer::Delegated(wanted).client();
@@ -52,15 +66,6 @@ async fn the_scp_is_asked_and_the_start_needs_a_key_2931() {
         assert_eq!(requester.as_deref(), Some("AMF"));
         let target = header("3gpp-Sbi-Discovery-target-nf-type");
         assert_eq!(target.as_deref(), Some("AUSF"));
+        assert!(header("3gpp-Sbi-Client-Credentials").is_some());
     }
-
-    let for_the_key = |started: Result<(), String>| {
-        started.is_err_and(|why| why.contains("NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE"))
-    };
-    assert!(for_the_key(start(NfType::Amf, SbiProfile::Production)));
-    // They delegate nothing.
-    assert!(!for_the_key(start(NfType::Scp, SbiProfile::Production)));
-    let key = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
-    set_cca_signing_key(Arc::new(key));
-    assert!(!for_the_key(start(NfType::Amf, SbiProfile::Production)));
 }

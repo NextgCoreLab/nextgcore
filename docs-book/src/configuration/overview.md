@@ -153,7 +153,7 @@ checks the setting when it starts, and finds its producers, if it has any, itsel
 
 | NF | The SCP finds | The NF finds, and names to the SCP |
 |---|---|---|
-| amf | the AUSF, for an authentication, the UDM, for the subscription data, the registration of the UE and the subscription to changes, the NSSF, the SMF of a new PDU session, by its slice, DNN, tracking area and access type, and the PCF of a UE | the AUSF that has the vector of a UE, from its answer, for the rest of the authentication. The UDM that has the subscription, from its answer, to delete it there. When the SCP does not reach it, it finds another. The SMF that has a PDU session and the PCF that has the policies of a UE, from their answers, the SMF of a PDN connection that comes from EPS, the AMF that a 5G-GUTI names, the NSACF, which counts the UEs of all AMFs, the LMF, the NWDAF and the UCMF |
+| amf | the AUSF, for an authentication, the UDM, for the subscription data, the registration of the UE and the subscription to changes, the NSSF, the SMF of a new PDU session, by its slice, DNN, tracking area and access type, the PCF of a UE, and the NWDAF, for the prediction where a UE is | the AUSF that has the vector of a UE, from its answer, for the rest of the authentication. The UDM that has the subscription, from its answer, to delete it there. When the SCP does not reach it, it finds another. The SMF that has a PDU session and the PCF that has the policies of a UE, from their answers, the SMF of a PDN connection that comes from EPS, the AMF that a 5G-GUTI names, the NSACF, which counts the UEs of all AMFs, and the LMF. The UCMF, always the same one: the IDs of radio capabilities and the notifications about them are of the dictionary of one UCMF. The MB-SMF of a multicast session: one has the session, and to find it several may be asked |
 | ausf | the UDM, for the authentication vector and the result | the UDM that stored a result, from its answer, to remove the result there. When it does not answer, the SCP finds another |
 | dccf, nwdaf | the UDM, for the consent of a user and the subscription to its changes | the UDM that has the subscription, from its answer, to delete it there. The producers of the data that they collect: the choice needs their profiles |
 | lmf | the NEF, for the Application Layer IDs of a UE | the AMF that serves the UE, as its consumer names it, and has the subscriptions of the LMF |
@@ -173,8 +173,11 @@ effect on the requests of the TSCTSF. For each request that the SCP finds the pr
   and the service, what else decides on the producer, and who asks.
 - The NF requests no access token. The SCP requests it for the NF, and for that the request has the scope
   (`3gpp-Sbi-Access-Scope`) and an assertion that the NF signs (`3gpp-Sbi-Client-Credentials`, TS 33.501
-  §13.4.1.3.2), valid for 60 seconds. Under `production` an NF does not start without the key for it,
-  `NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE`; the NRF, SCP and SEPP need none.
+  §13.4.1.3.2), valid for 60 seconds. An NF does not start without the key for it,
+  `NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE`, under `dev` neither; the NRF, SCP and SEPP need none. The file is a
+  P-256 key in PEM that is not encrypted, or the 32 bytes of the key as hex. `NEXTGCORE_SBI_CCA_CERT_FILE` is
+  the certificate for this key. It is not the one for TLS: its extended key usage is `id-kp-jwt` (RFC 9509).
+  The NRF and the SCP check it with `cca_trust_anchors`.
 - The SCP selects another producer when one cannot be reached, and sends less to an overloaded one. The NF
   does not try again. It tells an error of the SCP, such as "no producer", from an answer of the producer.
 

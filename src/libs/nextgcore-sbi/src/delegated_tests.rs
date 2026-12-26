@@ -10,6 +10,7 @@ use crate::client::SbiClientConfig;
 use crate::oauth::OAuth2Client;
 use crate::scp::tests::{header, of_scp, problem, Relay};
 use crate::scp::Scps;
+use crate::security::SbiProfile;
 use crate::test_support::down_port;
 
 const AMF: &str = "0a000000-0000-4000-8000-000000000001";

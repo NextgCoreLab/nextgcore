@@ -135,9 +135,17 @@ pub fn load_or_create_es256_key(path: &std::path::Path) -> SbiResult<p256::ecdsa
         let text = std::fs::read_to_string(path).map_err(|e| {
             SbiError::ClientError(format!("failed to read ES256 key {}: {e}", path.display()))
         })?;
+        if text.contains("-----BEGIN ") {
+            return es256_key_from_pem(&text).ok_or_else(|| {
+                SbiError::ClientError(format!(
+                    "{} holds no P-256 private key in PEM (PKCS #8 or SEC 1, not encrypted)",
+                    path.display()
+                ))
+            });
+        }
         let raw = hex::decode(text.trim()).map_err(|e| {
             SbiError::ClientError(format!(
-                "ES256 key {} is not hex ({e}); refusing to regenerate, because a new key \
+                "ES256 key {} is neither PEM nor hex ({e}); refusing to regenerate, because a new key \
                  would invalidate every credential already issued under the old one",
                 path.display()
             ))
@@ -177,6 +185,19 @@ pub fn load_or_create_es256_key(path: &std::path::Path) -> SbiResult<p256::ecdsa
         })?;
     }
     Ok(key)
+}
+
+/// The key in `text`, as a CA or OpenSSL writes it: `PRIVATE KEY`, or `EC PRIVATE KEY`, which
+/// may come after `EC PARAMETERS`.
+fn es256_key_from_pem(text: &str) -> Option<p256::ecdsa::SigningKey> {
+    use p256::pkcs8::DecodePrivateKey;
+    if let Some(at) = text.find("-----BEGIN EC PRIVATE KEY-----") {
+        return p256::SecretKey::from_sec1_pem(&text[at..])
+            .ok()
+            .map(Into::into);
+    }
+    let at = text.find("-----BEGIN PRIVATE KEY-----")?;
+    p256::ecdsa::SigningKey::from_pkcs8_pem(&text[at..]).ok()
 }
 
 /// Serialise an ES256 public key as an RFC 7517 EC JWK, the inverse of
@@ -3053,6 +3074,44 @@ mod tests {
             "a failed load must not overwrite the file it could not parse"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2931: the key of a certificate comes as PEM.
+    #[test]
+    fn an_es256_key_is_read_from_pem_2931() {
+        use p256::pkcs8::{EncodePrivateKey, LineEnding};
+        let dir = std::env::temp_dir().join(format!("sbi-cca-pem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let path = dir.join("cca.key");
+        let key = generate_es256_key();
+        let pkcs8 = key.to_pkcs8_pem(LineEnding::LF).expect("PKCS #8");
+        let secret = p256::SecretKey::from(&key);
+        let sec1 = secret.to_sec1_pem(LineEnding::LF).expect("SEC 1");
+        // What `openssl ecparam -genkey` writes: the OID of P-256 first.
+        let parameters = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n\
+                          -----END EC PARAMETERS-----\n";
+        for text in [
+            pkcs8.to_string(),
+            pkcs8.replace('\n', "\r\n"),
+            sec1.to_string(),
+            format!("{parameters}{}", sec1.as_str()),
+        ] {
+            std::fs::write(&path, &text).expect("write");
+            let read = load_or_create_es256_key(&path).expect("a key");
+            assert!(read.to_bytes() == key.to_bytes());
+        }
+        let half = &pkcs8[..pkcs8.len() / 2];
+        let encrypted = pkcs8.replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY");
+        for text in [half, parameters, encrypted.as_str()] {
+            std::fs::write(&path, text).expect("write");
+            let refused = load_or_create_es256_key(&path).unwrap_err().to_string();
+            assert!(refused.contains("cca.key"), "{refused}");
+            // Nothing of the file in it, and the file is as it was.
+            let body = pkcs8.lines().nth(1).unwrap();
+            assert!(!refused.contains(&body[..8]), "{refused}");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), text);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
