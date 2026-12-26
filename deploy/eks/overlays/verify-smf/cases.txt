@@ -139,3 +139,9 @@ gbr-default pcf=1 upf=2:3/4:1/2 gnb=rates ue=1
 gbr-default rates=none session=504/EST-REJECT-38 policy=deleted
 gbr-default configured=xr upf=2:3/4:1/2 gnb=rates ue=87
 gbr-default configured=xr dnn=internet upf=1:100/100:none gnb=none ue=none
+# eps-move (#2736): the PDN connection for an MME (F-TEIDs as interface type and address, the AMBR in kbit/s) and its
+# bearer; the default bearer kept back; a session without an EPS bearer ID.
+eps-move status=200 apn=internet\.mnc001\.mcc001\.gprs ebi=6 ue=same pgw_c=7:127\.0\.0\.1 ambr=50000/100000
+eps-move bearer=6 qci=9 sgw=1:0\.0\.0\.0:teid0 pgw_u=5:127\.0\.0\.1
+eps-move kept_back=403 cause=DEFAULT_EBI_NOT_TRANSFERRED
+eps-move ebi=none status=200 octets=0

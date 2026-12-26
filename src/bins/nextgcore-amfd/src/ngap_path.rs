@@ -37592,6 +37592,103 @@ mod tests {
         (server, addr.port(), seen)
     }
 
+    /// #2736: the PDN Connection IE of an SMF goes into the Forward Relocation Request octet for
+    /// octet, IEs that this AMF does not know included (TS 29.274 Table 7.3.6-3 NOTE 5). One
+    /// that an MME could not use stays out.
+    #[tokio::test]
+    async fn the_smfs_pdn_connection_reaches_the_mme_unchanged_2736() {
+        use base64::Engine as _;
+        use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+        use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+
+        #[rustfmt::skip]
+        let value = [
+            71, 0, 9, 0, 8, b'i', b'n', b't', b'e', b'r', b'n', b'e', b't', // APN
+            74, 0, 4, 0, 10, 45, 0, 2, // IPv4 Address
+            73, 0, 1, 0, 6, // Linked EPS Bearer ID
+            87, 0, 9, 0, 0x87, 0, 0, 0x27, 0x36, 192, 0, 2, 7, // PGW-C F-TEID
+            93, 0, 31, 0, // Bearer Context
+            73, 0, 1, 0, 6, // EPS Bearer ID
+            80, 0, 22, 0, 0x61, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            72, 0, 8, 0, 0, 0, 3, 0xE8, 0, 0, 7, 0xD1, // APN-AMBR
+            255, 0, 3, 0, 1, 2, 3, // a private extension
+        ];
+        let whole = [&[109, 0, value.len() as u8, 0][..], &value].concat();
+        let without_bearer = [&value[..39], &value[74..]].concat();
+        let answers = [
+            (200, whole.clone()),
+            // Without the header of the IE.
+            (200, value.to_vec()),
+            (200, without_bearer),
+            (200, b"\x08internet\x01\x0a\x2d\x00\x02\x09\x06".to_vec()),
+            // Empty: the session has no PDN connection.
+            (200, Vec::new()),
+            (403, whole.clone()),
+        ];
+        let sessions = answers.len() as u8;
+
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let _smf = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        _smf.start(move |req: SbiRequest| {
+            let answers = answers.clone();
+            async move {
+                let path = req.header.uri.trim_end_matches("/retrieve");
+                let index: usize = path.rsplit("ref-2736-").next().unwrap().parse().unwrap();
+                let (status, container) = &answers[index];
+                let container = base64::engine::general_purpose::STANDARD.encode(container);
+                let body = serde_json::json!({ "ueEpsPdnConnection": container });
+                SbiResponse::with_status(*status).with_body(body.to_string(), "application/json")
+            }
+        })
+        .await
+        .expect("the SMF starts");
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let _env = SmfEnvGuard::acquire(addr.port()).await;
+        crate::test_support::init_context();
+
+        let ctx = crate::context::amf_self();
+        let ue = {
+            let guard = ctx.read().unwrap();
+            let ran_ue = guard.ran_ue_add(902_736, 2736).unwrap();
+            let mut ue = guard.amf_ue_add(ran_ue.id).unwrap();
+            for index in 0..sessions {
+                let psi = index + 1;
+                let mut sess = guard.sess_add(ue.id, psi).unwrap();
+                sess.sm_context_ref = Some(format!("ref-2736-{index}"));
+                guard.sess_update(&sess);
+                ue.assigned_ebis.push(crate::context::AssignedEbi {
+                    ebi: 5 + index,
+                    pdu_session_id: psi,
+                    arp: crate::context::EbiArp {
+                        priority_level: 8,
+                        preempt_cap: "NOT_PREEMPT".into(),
+                        preempt_vuln: "PREEMPTABLE".into(),
+                    },
+                });
+            }
+            ue
+        };
+        let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
+            .await
+            .expect("N26");
+        let pdns = n26.retrieve_pdn_connections(&ue).await;
+        assert_eq!(pdns.len(), 2, "the two usable containers");
+
+        let request = crate::n26_build::build_forward_relocation_request(
+            1,
+            None,
+            &nextgcore_gtp::v2::Gtp2FTeidIe::new_ipv4(12, 1, [127, 0, 0, 1]),
+            &crate::n26_build::build_handover_mm_context(&ue, 0),
+            &pdns,
+            &[1],
+            &[1],
+            &[0x00, 0xF1, 0x10],
+        );
+        let sent = request.encode().to_vec();
+        let copies = sent.windows(whole.len()).filter(|w| *w == whole).count();
+        assert_eq!(copies, 2);
+    }
+
     /// One N2 SM relay as [`fake_smf_typed`] saw it: the SM context ref, the
     /// `n2SmInfoType`, and the `n2SmInfo` octets.
     type TypedRelay = (String, String, Vec<u8>);

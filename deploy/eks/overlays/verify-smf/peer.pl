@@ -1453,6 +1453,58 @@ sub case_gbr_default {
     show(configured => 'xr', dnn => 'internet', $flow->(session(5, 5)));
 }
 
+# GTPv2-C IEs (TS 29.274 §8.2.1): { "TYPE.INSTANCE" => [value, ...] }
+sub gtp_ies {
+    my ($d) = @_;
+    my ($at, %ie) = 0;
+    while ($at + 4 <= length $d) {
+        my ($t, $l, $i) = unpack "x${at}CnC", $d;
+        push @{ $ie{"$t.$i"} }, substr $d, $at + 4, $l;
+        $at += 4 + $l;
+    }
+    return \%ie;
+}
+sub case_eps_move {
+    my $ebi = 6;
+    my $others = $role{amf}{answer};
+    role(amf => sub { my ($r) = @_;
+        return $others->($r) unless $r->{path} =~ m{/assign-ebi$};
+        return [200, { pduSessionId => $r->{json}{pduSessionId}, assignedEbiList => $ebi && $r->{json}{arpList}
+            ? [{ epsBearerId => $ebi, arp => $r->{json}{arpList}[0] }] : [] }];
+    });
+    my $f_teid = sub { my ($v) = @_; # INTERFACE-TYPE:ADDRESS, and `teid0` for the reserved TEID
+        return 'none' unless defined $v && length $v == 9;
+        my ($flags, $teid) = unpack 'CN', $v;
+        return ($flags & 0x3F) . ':' . inet_ntoa(substr $v, 5) . ($teid ? '' : ':teid0');
+    };
+    my $retrieve = sub { my ($s, $body) = @_;
+        my $r = ask('POST', "/nsmf-pdusession/v1/sm-contexts/$s->{ref}/retrieve", $body);
+        my $text = $r->{json}{ueEpsPdnConnection};
+        return ($r, undef) unless defined $text;
+        (my $uu = $text) =~ tr{A-Za-z0-9+/}{ -_}; # base64 to the alphabet of `unpack 'u'`
+        $uu =~ s/=+$//;
+        return ($r, join '', map { unpack 'u', chr(32 + int(length($_) * 3 / 4)) . $_ } $uu =~ /(.{1,60})/g);
+    };
+    start("  gtpc:\n    server:\n      - address: 127.0.0.1\n        port: " . ($arg{pfcp} + 1) . "\n", SMF_EPS_INTERWORKING => 1);
+    my $s = session(1, 5);
+    my ($r, $container) = $retrieve->($s, { smContextType => 'EPS_PDN_CONNECTION' });
+    my $pdn = gtp_ies(gtp_ies($container // '')->{'109.0'}[0] // '');
+    my $bearer = gtp_ies($pdn->{'93.0'}[0] // '');
+    my $octet = sub { my ($v, $at) = @_; return defined $v && length $v > $at ? ord substr $v, $at : 'none' };
+    my $apn = $pdn->{'71.0'} ? join '.', unpack '(C/a)*', $pdn->{'71.0'}[0] : 'none';
+    my $ue = $pdn->{'74.0'} ? inet_ntoa($pdn->{'74.0'}[0]) : 'none';
+    my $ambr = $pdn->{'72.0'} ? join '/', unpack 'NN', $pdn->{'72.0'}[0] : 'none';
+    show(status => $r->{status}, apn => $apn, ebi => $octet->($pdn->{'73.0'}[0], 0), ue => $ue eq $s->{n4}{ue} ? 'same' : $ue,
+        pgw_c => $f_teid->($pdn->{'87.0'}[0]), ambr => $ambr);
+    show(bearer => $octet->($bearer->{'73.0'}[0], 0), qci => $octet->($bearer->{'80.0'}[0], 1),
+        sgw => $f_teid->($bearer->{'87.0'}[0]), pgw_u => $f_teid->($bearer->{'87.1'}[0]));
+    ($r) = $retrieve->($s, { smContextType => 'EPS_PDN_CONNECTION', notToTransferEbiList => [6] });
+    show(kept_back => $r->{status}, cause => $r->{json}{cause});
+    $ebi = undef;
+    ($r, $container) = $retrieve->(session(2, 5), {});
+    show(ebi => 'none', status => $r->{status}, octets => length($container // ''));
+}
+
 # The stand-ins against each other, without an SMF, for test-scenario.sh.
 sub case_self_test {
     my %c;

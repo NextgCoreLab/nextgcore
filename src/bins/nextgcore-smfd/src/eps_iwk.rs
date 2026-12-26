@@ -350,10 +350,8 @@ pub fn record_mapped_eps_bearer(
 /// An EPS PDN connection decoded from `SmContextCreateData.ueEpsPdnConnection`
 /// (TS 29.502 §6.1.6.2.2, `EpsPdnCnxContainer`), #415.
 ///
-/// This is the **inbound** half of the interworking container. smfd has produced one
-/// since #78 (`main.rs`'s `build_ue_eps_pdn_connection`) and never consumed one, so an
-/// EPS→5GS move (TS 23.502 §4.11.1.2.2.2 step 4) reached an SMF that ignored every
-/// endpoint the MME supplied.
+/// This is the **inbound** half of the interworking container, for a move from EPS to 5GS (TS
+/// 23.502 §4.11.1.2.2.2 step 4). [`crate::eps_transfer`] builds the other one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EpsPdnConnection {
     /// The APN this PDN connection is for.
@@ -368,67 +366,19 @@ pub struct EpsPdnConnection {
     pub linked_ebi: Option<u8>,
     /// `PGW S5/S8 IP Address and TEID for Control Plane`, as `(teid, ipv4)`.
     ///
-    /// `None` when the container carries none, which is the case for **every**
-    /// container this tree's own SMF produces — see the type docs on
-    /// [`parse_eps_pdn_connection`].
     pub pgw_c_control_fteid: Option<(u32, [u8; 4])>,
     /// Per-bearer user-plane F-TEIDs, as `(ebi, teid, ipv4)`.
     pub bearer_fteids: Vec<(u8, u32, [u8; 4])>,
 }
 
-/// Decode a `ueEpsPdnConnection` container, accepting **both** formats this tree
-/// has to deal with.
-///
-/// # Two spellings of one container
-///
-/// TS 29.274 Table 7.3.6-3 NOTE 5 expects a conformant Table 7.3.6-2 **grouped IE**,
-/// which is what a real MME sends and what carries the endpoints. But this tree's own
-/// producer emits an ad-hoc **positional** layout instead (`build_ue_eps_pdn_connection`,
-/// `main.rs`, from #78):
-///
-/// ```text
-/// [APN length][APN bytes][PDN type][4 UE address octets][QCI][EBI (optional)]
-/// ```
-///
-/// `amfd/src/n26_path.rs`'s `pdn_connection_from_smf_container` documents that divergence
-/// and works around it by parsing the positional form and rebuilding a real grouped IE —
-/// sending a **reserved** all-zero PGW-C F-TEID because the positional layout *"carries
-/// neither"* that nor the APN-AMBR.
-///
-/// So a consumer that understood only the positional layout would satisfy #415's
-/// criterion 1 against our own producer while **dropping every endpoint a real MME
-/// sends** — the mirror of the defect #415 was filed about. Both are parsed.
-///
-/// # Why the grouped form is tried first
-///
-/// A grouped IE opens with an IE **type** octet (`Apn` = 71, `IpAddress` = 74); the
-/// positional layout opens with an APN **length**, which for a real APN is far below 71
-/// (`"internet"` is 8). Those ranges do not overlap in practice, but the discrimination
-/// is deliberately **not** written as a byte-range ladder over the first octet: nextgsim
-/// #201/#202 was exactly that shape, where a conformant PDU whose leading byte fell in a
-/// neighbouring arm's range was silently routed to the wrong branch. Instead the grouped
-/// decode is **attempted**, and the positional fallback runs only when it yields no APN —
-/// so a container that really is a grouped IE can never be read as the ad-hoc one,
-/// whatever its first octet happens to be.
+/// Decode a `ueEpsPdnConnection` container: the PDN Connection IE of TS 29.274 Table 7.3.1-2.
+/// `None` for one that cannot be read, or without the mandatory APN.
 pub fn parse_eps_pdn_connection(container: &[u8]) -> Option<EpsPdnConnection> {
-    if container.is_empty() {
-        return None;
-    }
-    parse_grouped_pdn_connection(container).or_else(|| parse_positional_pdn_connection(container))
-}
-
-/// The conformant TS 29.274 Table 7.3.6-2 grouped IE — what a real MME sends.
-fn parse_grouped_pdn_connection(container: &[u8]) -> Option<EpsPdnConnection> {
     use nextgcore_gtp::v2::Gtp2PdnConnectionIe;
 
-    let value = bytes::Bytes::copy_from_slice(container);
-    let pdn = Gtp2PdnConnectionIe::decode(&value).ok()?;
-    // The APN is mandatory in Table 7.3.6-2, so its absence means this is not a grouped
-    // PDN Connection — which is the signal to fall back rather than an error to report.
+    let ie = Gtp2PdnConnectionIe::from_container(container).ok()?;
+    let pdn = Gtp2PdnConnectionIe::decode(&ie.value).ok()?;
     let apn_bytes = pdn.apn().ok()?.apn;
-    if apn_bytes.is_empty() {
-        return None;
-    }
     // TS 29.274 §8.6 length-prefixes each APN label (`8"internet"3"com"`), which is how
     // `Gtp2ApnIe::from_string` wrote it. Decoded back to dotted form so the value stored
     // on the session is the same spelling every other DNN in this daemon uses.
@@ -481,8 +431,7 @@ fn parse_grouped_pdn_connection(container: &[u8]) -> Option<EpsPdnConnection> {
 ///
 /// The inverse of `Gtp2ApnIe::from_string`, which the library has no decoder for. A label
 /// length running past the end of the buffer stops the walk and returns what was read so
-/// far rather than guessing: a truncated APN is a bad APN, and an empty result is what
-/// makes the caller fall through to the positional layout.
+/// far rather than guessing: a truncated APN is a bad APN, and an empty result is refused.
 fn decode_labelled_apn(encoded: &[u8]) -> String {
     let mut labels = Vec::new();
     let mut off = 0usize;
@@ -495,40 +444,6 @@ fn decode_labelled_apn(encoded: &[u8]) -> String {
         off += 1 + len;
     }
     labels.join(".")
-}
-
-/// #78's positional layout — what this tree's own SMF produces.
-///
-/// Carries no endpoints at all, which is stated at the call site rather than inferred:
-/// a session restored from one of these cannot address the PGW-C.
-fn parse_positional_pdn_connection(container: &[u8]) -> Option<EpsPdnConnection> {
-    let apn_len = *container.first()? as usize;
-    // A length octet longer than the buffer means this is not the layout this function
-    // knows, and guessing would build a session out of the wrong bytes.
-    if container.len() < 1 + apn_len + 1 + 4 + 1 {
-        return None;
-    }
-    let apn = String::from_utf8_lossy(&container[1..1 + apn_len]).to_string();
-    let mut off = 1 + apn_len;
-    let pdn_type = container[off];
-    off += 1;
-    let ue_ipv4: [u8; 4] = container[off..off + 4].try_into().ok()?;
-    off += 4;
-    let qci = container[off];
-    off += 1;
-    // #117 appends the EBI when one was assigned; #78's output stops at the QCI.
-    let linked_ebi = container.get(off).copied();
-
-    Some(EpsPdnConnection {
-        apn,
-        pdn_type,
-        // All-zero is the container's "no address assigned", not an address of 0.0.0.0.
-        ue_ipv4: (ue_ipv4 != [0, 0, 0, 0]).then_some(ue_ipv4),
-        qci,
-        linked_ebi,
-        pgw_c_control_fteid: None,
-        bearer_fteids: Vec::new(),
-    })
 }
 
 /// Which data-forwarding posture an `SmContextCreateData` asks for (#415).
@@ -798,8 +713,7 @@ mod tests {
 
     // ---- #415: the inbound ueEpsPdnConnection container ----
 
-    /// Build the CONFORMANT TS 29.274 Table 7.3.6-2 grouped IE — what a real MME sends,
-    /// and the only form that carries endpoints at all.
+    /// Build the CONFORMANT TS 29.274 Table 7.3.6-2 grouped IE — what a real MME sends.
     fn grouped_container(
         apn: &str,
         ue_ipv4: [u8; 4],
@@ -827,28 +741,8 @@ mod tests {
         buf.to_vec()
     }
 
-    /// Build #78's POSITIONAL layout — what this tree's own SMF produces.
-    fn positional_container(
-        apn: &str,
-        pdn_type: u8,
-        ue_ipv4: [u8; 4],
-        qci: u8,
-        ebi: Option<u8>,
-    ) -> Vec<u8> {
-        let mut buf = vec![apn.len() as u8];
-        buf.extend_from_slice(apn.as_bytes());
-        buf.push(pdn_type);
-        buf.extend_from_slice(&ue_ipv4);
-        buf.push(qci);
-        if let Some(ebi) = ebi {
-            buf.push(ebi);
-        }
-        buf
-    }
-
     /// The criterion-1 assertion: a conformant container yields every field INCLUDING the
-    /// PGW-C endpoint, which is the whole point of #415 and the one thing the positional
-    /// form cannot carry.
+    /// PGW-C endpoint, which is the whole point of #415.
     ///
     /// Literal values, asserted field by field rather than as a round trip: a round trip
     /// passes whether or not the parse reads the right octets.
@@ -884,76 +778,30 @@ mod tests {
         );
     }
 
-    /// #78's positional container yields the five fields it carries, and states the
-    /// ceiling: NO endpoints. Asserted as `None` rather than omitted, because "the
-    /// endpoint is absent" is the fact a later reader needs.
+    /// The container reads the same with the header of its IE (TS 29.502 §6.1.6.3.2) and without.
     #[test]
-    fn the_positional_container_yields_its_fields_and_no_endpoints() {
-        const APN: &str = "internet";
-        const EBI: u8 = 9;
-        const QCI: u8 = 8;
-        const UE_ADDR: [u8; 4] = [10, 45, 1, 77];
-
-        let parsed =
-            parse_eps_pdn_connection(&positional_container(APN, 1, UE_ADDR, QCI, Some(EBI)))
-                .expect("#78's own layout must still parse");
-
-        assert_eq!(parsed.apn, APN);
-        assert_eq!(parsed.pdn_type, 1);
-        assert_eq!(parsed.ue_ipv4, Some(UE_ADDR));
-        assert_eq!(parsed.qci, QCI);
-        assert_eq!(parsed.linked_ebi, Some(EBI));
-        assert_eq!(
-            parsed.pgw_c_control_fteid, None,
-            "#78's positional layout carries no PGW-C F-TEID; amfd's \
-             pdn_connection_from_smf_container sends the RESERVED value for exactly this reason"
+    fn the_container_is_read_with_and_without_the_ie_header_2736() {
+        let value = grouped_container(
+            "internet",
+            [10, 45, 0, 1],
+            6,
+            5,
+            0x0415_0001,
+            [10, 41, 0, 1],
         );
-        assert!(parsed.bearer_fteids.is_empty());
+        let mut whole = vec![109, 0, value.len() as u8, 0];
+        whole.extend_from_slice(&value);
+        let parsed = parse_eps_pdn_connection(&whole);
+        assert_eq!(parsed.as_ref().unwrap().linked_ebi, Some(6));
+        assert_eq!(parsed, parse_eps_pdn_connection(&value));
+        // The private format of earlier versions names no PGW-C: refused.
+        let private = b"\x08internet\x01\x0a\x2d\x00\x02\x08\x09";
+        assert_eq!(parse_eps_pdn_connection(private), None);
     }
 
-    /// **The discrimination guard.** A conformant grouped IE must NOT be read as the
-    /// positional layout, and vice versa.
-    ///
-    /// This is the test that fails if the two parses are tried in the wrong order, or if
-    /// the discrimination is written as a byte-range ladder over the first octet. nextgsim
-    /// #201/#202 was that exact defect: a conformant PDU whose leading byte fell inside a
-    /// neighbouring arm's range was silently routed to the wrong branch and the failure
-    /// looked like a peer problem. Asserted as a DIFFERENCE — the same bytes must not
-    /// produce the same reading under both parses — because only that distinguishes real
-    /// discrimination from a parse that happens to succeed.
-    #[test]
-    fn the_two_container_formats_are_not_confused_for_each_other() {
-        const APN: &str = "internet";
-        let grouped = grouped_container(APN, [10, 45, 0, 1], 6, 5, 0x0415_0001, [10, 41, 0, 1]);
-        let positional = positional_container(APN, 1, [10, 45, 0, 2], 8, Some(9));
-
-        // The grouped form opens with an IE TYPE octet (Apn = 71); the positional form
-        // opens with an APN LENGTH (8 for "internet"). Pinned so a future change to either
-        // producer that made the two collide fails here rather than silently.
-        assert_eq!(grouped[0], 71, "a grouped IE opens with the APN IE type");
-        assert_eq!(positional[0], APN.len() as u8);
-
-        let from_grouped = parse_eps_pdn_connection(&grouped).expect("grouped must parse");
-        let from_positional = parse_eps_pdn_connection(&positional).expect("positional must parse");
-
-        // The discriminating fact: only the grouped form yields an endpoint. If the
-        // grouped container were misparsed as positional, this would be None.
-        assert!(
-            from_grouped.pgw_c_control_fteid.is_some(),
-            "the grouped container was read as the positional layout, losing its endpoints"
-        );
-        assert!(from_positional.pgw_c_control_fteid.is_none());
-        // And the two must not agree on the UE address, which is what proves each was read
-        // with its own layout rather than one of them being coerced into the other.
-        assert_ne!(from_grouped.ue_ipv4, from_positional.ue_ipv4);
-    }
-
-    /// A container that is neither format is refused rather than half-read. Guessing would
-    /// build a session out of the wrong bytes.
+    /// A container that is no PDN Connection is refused rather than half-read.
     #[test]
     fn an_unparseable_container_is_refused() {
-        // An APN length octet claiming more bytes than the buffer holds, and not a valid
-        // grouped IE either.
         assert_eq!(parse_eps_pdn_connection(&[0xFF, 0x01, 0x02]), None);
         assert_eq!(parse_eps_pdn_connection(&[]), None);
     }

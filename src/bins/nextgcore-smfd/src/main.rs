@@ -45,6 +45,7 @@ mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
 mod eps_to_5gs; // #475: EPS→5GS handover over N26, the PGW-C+SMF side (TS 23.502 §4.11.1.2.2)
+mod eps_transfer; // #2736: the EPS PDN connection of a session that moves to EPS
 mod event;
 mod event_delivery; // #2720: event notifications are sent off the request path
 mod event_exposure; // #79: Nsmf_EventExposure resource model + notification
@@ -3313,7 +3314,8 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
             {
                 return refused;
             }
-            handle_sm_context_retrieve(sm_context_ref).await
+            let asked = eps_transfer::Asked::of(request.http.content.as_deref());
+            retrieve_sm_context(sm_context_ref, &asked, eps_transfer::pgw_c_address())
         }
 
         // Create PDU Session
@@ -6461,8 +6463,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     // the basis for matching the session at all.
                     log::warn!(
                         "[{supi}] SmContextCreateData carries a ueEpsPdnConnection this build \
-                         cannot parse ({} octets, neither a TS 29.274 Table 7.3.6-2 grouped IE \
-                         nor #78's positional layout): the EPS bearer contexts it describes \
+                         cannot parse ({} octets, no PDN Connection IE of TS 29.274): the \
+                         EPS bearer contexts it describes \
                          cannot be matched to this PDU session (TS 23.502 §4.11.1.2.2.2 step 4)",
                         bytes.len(),
                         supi = crate::context::log_ue(&supi)
@@ -6497,15 +6499,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             supi = crate::context::log_ue(&supi)
         );
         if pdn.pgw_c_control_fteid.is_none() {
-            // The ceiling, stated where it bites rather than left to be inferred: #78's
-            // positional container carries no endpoints at all, so a session restored
-            // from one cannot address the PGW-C for a later S5/S8 procedure. amfd's
-            // `pdn_connection_from_smf_container` documents the producing half.
             log::warn!(
                 "[{supi}] the ueEpsPdnConnection for PDU session {pdu_session_id} carries NO \
                  PGW-C S5/S8 control-plane F-TEID, which TS 29.274 Table 7.3.6-2 makes \
-                 mandatory. This is what #78's positional container omits; the session is \
-                 established but cannot address the PGW-C for a later S5/S8 procedure.",
+                 mandatory. The session is established but cannot address the PGW-C for a later \
+                 S5/S8 procedure.",
                 supi = crate::context::log_ue(&supi)
             );
         }
@@ -13891,152 +13889,75 @@ fn parse_sm_context_release_data(request: &SbiRequest) -> SmContextReleaseData {
     }
 }
 
-/// Handle SM Context Retrieve
-async fn handle_sm_context_retrieve(sm_context_ref: &str) -> SbiResponse {
+/// Answer an SM Context Retrieve (TS 29.502 §5.2.2.6). `pgw_c` is this SMF's S5/S8 address.
+fn retrieve_sm_context(
+    sm_context_ref: &str,
+    asked: &eps_transfer::Asked,
+    pgw_c: Option<std::net::IpAddr>,
+) -> SbiResponse {
     log::info!("SM Context Retrieve request for ref={sm_context_ref}");
-
-    let ctx = smf_self();
-    if let Ok(context) = ctx.read() {
-        if let Some(mut sess) = context.sess_find_by_sm_context_ref(sm_context_ref) {
-            // #117: the EBI the AMF assigned this session, when interworking is on.
-            // Read from the policy binding, which is where the create path recorded
-            // it; `None` reproduces #78's output exactly.
-            let eps_bearer_id = context.policy_bindings.read().ok().and_then(|b| {
-                let binding = b.get(sm_context_ref)?;
-                // #3261: the 5QI in force; the record of a session made in 5GS has none.
-                if binding.five_qi != 0 {
-                    sess.session_qos.index = binding.five_qi;
-                }
-                // #2666: it stays in 5GS.
-                if up_security::integrity_required(binding.up_security) {
-                    return None;
-                }
-                binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id)
-            });
-            let up_cnx_state = match sess.up_cnx_state {
-                context::UpCnxState::Activated => "ACTIVATED",
-                context::UpCnxState::Activating => "ACTIVATING",
-                context::UpCnxState::Deactivated => "DEACTIVATED",
-            };
-
-            let mut response_body = serde_json::json!({
-                "smContextRef": sm_context_ref,
-                "pduSessionId": sess.psi,
-                "dnn": sess.session_name,
-                "sNssai": {
-                    "sst": sess.s_nssai.sst,
-                    "sd": sess.s_nssai.sd
-                },
-                "upCnxState": up_cnx_state,
-                // #78: `ueEpsPdnConnection` is a REQUIRED member of
-                // SmContextRetrievedData (TS29502_Nsmf_PDUSession.yaml), and it was
-                // absent -- so the body did not deserialise as the type the AMF
-                // expects even once Retrieve started answering 200.
-                "ueEpsPdnConnection": build_ue_eps_pdn_connection(&sess, eps_bearer_id),
-            });
-            // Only include what the session actually holds: an absent member means
-            // "not applicable", while a member present with a placeholder value is a
-            // claim about the session that is not true.
-            if let Some(ref uri) = sess.sm_context_status_uri {
-                response_body["smContextStatusUri"] = serde_json::json!(uri);
-            }
-
-            return SbiResponse::with_status(200)
-                .with_body(response_body.to_string(), "application/json");
-        }
-    }
-
-    // #78: a ProblemDetails body, not a bare status/cause pair. TS 29.500 §5.2.7
-    // and the Nsmf yaml both make the 404 body a ProblemDetails, and a consumer
-    // deserialising one gets nothing usable from `{"status":..,"cause":..}` alone.
-    problem_response(
-        404,
-        "CONTEXT_NOT_FOUND",
-        "No SM context for this smContextRef",
-    )
-}
-
-/// Build the `ueEpsPdnConnection` member of `SmContextRetrievedData`
-/// (TS 29.502 §5.2.2.6.1, #78).
-///
-/// The member carries the EPS PDN Connection this 5GS session maps to, for
-/// 5GS↔EPS interworking (TS 23.502 §4.11.1.4.1). It is a `Bytes` (base64-encoded
-/// octet string) in the yaml: the encoded `ueEpsPdnConnection` container.
-///
-/// **What this returns, and what it deliberately does not.** #78 shipped the
-/// minimal PDN-connection descriptor derivable from the 5GS session (APN, PDN
-/// type, the UE address, the default bearer's QoS) and **no** bearer-context list,
-/// because there was no EBI assignment anywhere in the tree and a fabricated
-/// bearer list is worse than a minimal one: the AMF would forward it to an MME that
-/// would then try to use bearers this SMF has not established.
-///
-/// #117 changes exactly one thing about that: when an EBI **was** assigned, the
-/// descriptor names it. That is not a fabrication — the AMF allocated the identity
-/// and the UE has already been told about it in the Mapped EPS bearer contexts IE,
-/// so an MME receiving it will find the bearer the UE claims to have. With no EBI
-/// assigned (interworking off, or the assignment failed) the output is byte-for-byte
-/// what #78 produced, which is what keeps criterion 5 true.
-fn build_ue_eps_pdn_connection(sess: &context::SmfSess, eps_bearer_id: Option<u8>) -> String {
-    use base64::Engine as _;
-    // TS 24.301 PDN type values: 1 = IPv4, 2 = IPv6, 3 = IPv4v6.
-    let pdn_type: u8 = match sess.session_type {
-        context::PduSessionType::Ipv6 => 2,
-        context::PduSessionType::Ipv4v6 => 3,
-        _ => 1,
+    let found = smf_self().read().ok().and_then(|ctx| {
+        let sess = ctx.sess_find_by_sm_context_ref(sm_context_ref)?;
+        let binding = ctx
+            .policy_bindings
+            .read()
+            .ok()?
+            .get(sm_context_ref)
+            .cloned();
+        let uplink = ctx
+            .upf_ul_endpoints
+            .read()
+            .ok()?
+            .get(sm_context_ref)
+            .copied();
+        Some((sess, binding, uplink))
+    });
+    let Some((sess, binding, uplink)) = found else {
+        return problem_response(
+            404,
+            "CONTEXT_NOT_FOUND",
+            "No SM context for this smContextRef",
+        );
     };
-    let mut buf: Vec<u8> = Vec::new();
-    // APN, length-prefixed as in TS 24.301 §9.9.4.1.
-    let apn = sess.session_name.as_deref().unwrap_or("");
-    let apn_bytes = apn.as_bytes();
-    buf.push(apn_bytes.len().min(u8::MAX as usize) as u8);
-    buf.extend_from_slice(&apn_bytes[..apn_bytes.len().min(u8::MAX as usize)]);
-    buf.push(pdn_type);
-    // The UE address the PDN connection carries.
-    match sess.ipv4_addr {
-        Some(addr) => buf.extend_from_slice(&addr.octets()),
-        None => buf.extend_from_slice(&[0, 0, 0, 0]),
-    }
-    // Default bearer QoS as an EPS **QCI**, mapped per TS 23.502 Annex C.
-    //
-    // #62: this used to push `sess.session_qos.index` — the raw 5QI — with a comment
-    // asserting it "is what maps onto the EPS QCI". For the standardised 5QIs 1..=9
-    // that happens to be true, which is why it was invisible; for anything else the
-    // container handed to an AMF (and onward to an MME) declared a QCI value that
-    // TS 23.203 does not define, and an MME would either reject the PDN connection or
-    // enforce a QoS the session was never authorised with.
-    //
-    // The mapping already existed and this was its second, unmapped call site.
-    // `gsm_build::encode_mapped_eps_bearer_context` — the IE that tells the *UE* about
-    // the same bearer — goes through `qci_for_5qi`, so the two descriptions of one
-    // bearer disagreed: the UE was told "no mapped EPS QoS" while the MME was told a
-    // QCI equal to a 5QI with no EPS equivalent. One wire fact, two spellings, and only
-    // the tested one was right (#335, #340).
-    //
-    // A 5QI with no EPS equivalent encodes as **0**, which TS 24.301 §9.9.4.3 reserves.
-    // The layout here is positional (#78's), so the octet cannot be omitted the way
-    // `encode_mapped_eps_bearer_context` omits its whole parameter — and a reserved
-    // value an MME must reject is a better answer than a plausible wrong one.
-    match gsm_build::qci_for_5qi(sess.session_qos.index) {
-        Some(qci) => buf.push(qci),
-        None => {
-            log::warn!(
-                "[smContextRef={}] 5QI {} has no standardised EPS QCI (TS 23.502 Annex C maps only \
-                 standardised 5QIs one-to-one), so the ueEpsPdnConnection carries the \
-                 reserved QCI 0: this session's default bearer cannot be described to an \
-                 MME, and moving it to EPS will be refused rather than mis-enforced",
-                sess.sm_context_ref.as_deref().unwrap_or("unknown-ref"),
-                sess.session_qos.index
-            );
-            buf.push(0);
+    let connection = match binding.filter(|_| !asked.other_type) {
+        Some(b) => eps_transfer::pdn_connection(&sess, &b, uplink, pgw_c, asked),
+        None => Ok(None),
+    };
+    let container = match connection {
+        Ok(Some(ie)) => {
+            use base64::Engine as _;
+            let mut bytes = bytes::BytesMut::new();
+            ie.encode(&mut bytes);
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
         }
+        // Mandatory, and empty when there is no PDN connection in the answer.
+        Ok(None) => String::new(),
+        Err(refused) => {
+            let (cause, detail) = refused.cause();
+            log::info!("ref={sm_context_ref}: does not move to EPS: {detail}");
+            return problem_response(403, cause, detail);
+        }
+    };
+    let mut slice = serde_json::json!({ "sst": sess.s_nssai.sst });
+    if let Some(sd) = sess.s_nssai.sd {
+        slice["sd"] = format!("{sd:06X}").into();
     }
-    // #117: the EPS bearer identity, when one was assigned. Appended rather than
-    // inserted so the prefix stays identical to #78's output for a session without
-    // one — a peer parsing the earlier form reads the same first bytes.
-    if let Some(ebi) = eps_bearer_id {
-        buf.push(ebi);
+    let mut body = serde_json::json!({
+        "smContextRef": sm_context_ref,
+        "pduSessionId": sess.psi,
+        "dnn": sess.session_name,
+        "sNssai": slice,
+        "upCnxState": match sess.up_cnx_state {
+            context::UpCnxState::Activated => "ACTIVATED",
+            context::UpCnxState::Activating => "ACTIVATING",
+            context::UpCnxState::Deactivated => "DEACTIVATED",
+        },
+        "ueEpsPdnConnection": container,
+    });
+    if let Some(uri) = &sess.sm_context_status_uri {
+        body["smContextStatusUri"] = uri.as_str().into();
     }
-    base64::engine::general_purpose::STANDARD.encode(&buf)
+    SbiResponse::with_status(200).with_body(body.to_string(), "application/json")
 }
 
 // =============================================================================
@@ -16028,6 +15949,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 mod tests {
     mod easdf_context;
     mod emergency_without_supi;
+    mod eps_transfer;
     mod establishment_outcome;
     mod event_options;
     mod event_targets;
@@ -16649,6 +16571,11 @@ mod tests {
         gtp_path::s5s8_open(Some("127.0.0.1:0".parse().unwrap()), 1, Vec::new())
             .await
             .expect("S5/S8");
+        // #2736: the address an MME gets.
+        assert_eq!(
+            crate::eps_transfer::pgw_c_address(),
+            Some(std::net::Ipv4Addr::LOCALHOST.into())
+        );
         let sgw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         gtp_path::set_sgw_port_for_test(Some(sgw.local_addr().unwrap().port()));
         let refs: Vec<String> = (0..20).map(|i| format!("{}", 109_100 + i)).collect();
@@ -23068,16 +22995,12 @@ mod tests {
             use base64::Engine as _;
             let mut body: serde_json::Value =
                 serde_json::from_str(request.http.content.as_deref().expect("body")).expect("json");
-            // #78's positional layout this time, so the off-path is exercised against the
-            // container this tree's own SMF actually produces.
             let container = {
-                let mut buf = vec![APN_OFF.len() as u8];
-                buf.extend_from_slice(APN_OFF.as_bytes());
-                buf.push(1);
-                buf.extend_from_slice(&[10, 45, 4, 16]);
-                buf.push(8);
-                buf.push(9);
-                buf
+                use nextgcore_gtp::v2::{Gtp2ApnIe, Gtp2EbiIe, Gtp2PdnConnectionIe};
+                let mut pdn = Gtp2PdnConnectionIe::new();
+                pdn.add_ie(Gtp2ApnIe::from_string(APN_OFF).to_ie(0));
+                pdn.add_ie(Gtp2EbiIe::new(9).to_ie(0));
+                pdn.to_ie(0).value
             };
             body["ueEpsPdnConnection"] =
                 serde_json::json!(base64::engine::general_purpose::STANDARD.encode(&container));
@@ -32450,157 +32373,6 @@ mod tests {
         );
     }
 
-    /// #62 criterion 1: the `ueEpsPdnConnection` carries an EPS **QCI**, mapped per
-    /// TS 23.502 Annex C — not the raw 5QI.
-    ///
-    /// The defect was invisible for the default 5QI: Annex C maps standardised 5QIs
-    /// one-to-one, so for 5QI 9 the mapped and unmapped answers are the same octet.
-    /// It only shows on a 5QI with no EPS equivalent, which is why the test drives one.
-    ///
-    /// It also pins the DISAGREEMENT that made this a defect rather than a nit: the
-    /// same bearer is described to the UE by
-    /// `gsm_build::encode_mapped_eps_bearer_context`, which has always gone through
-    /// `qci_for_5qi`. So before this change the UE was told "no mapped EPS QoS" while
-    /// the MME was told a QCI equal to a 5QI that TS 23.203 does not define.
-    #[tokio::test]
-    async fn the_retrieved_ue_eps_pdn_connection_carries_a_mapped_qci_not_the_raw_5qi() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let _seeded = crate::context::SeededState::track();
-        use base64::Engine as _;
-
-        // Decode the QoS octet out of the container. Layout (#78, positional):
-        // [apn_len][apn ...][pdn_type][ipv4 x4][qci]  (+ [ebi] when assigned)
-        async fn qos_octet_for(sm_ref: &str) -> u8 {
-            let body: serde_json::Value = serde_json::from_str(
-                handle_sm_context_retrieve(sm_ref)
-                    .await
-                    .http
-                    .content
-                    .as_deref()
-                    .expect("body"),
-            )
-            .expect("json");
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(body["ueEpsPdnConnection"].as_str().expect("required"))
-                .expect("base64");
-            let apn_len = bytes[0] as usize;
-            // apn_len + 1 (len octet) + 1 (pdn type) + 4 (ipv4) = index of the QCI
-            bytes[apn_len + 6]
-        }
-
-        // A standardised 5QI: Annex C maps it 1:1, so the octet is the same number.
-        let standardised = seed_registered_session("imsi-001010000000620", 3, "internet");
-        assert_eq!(
-            qos_octet_for(&standardised).await,
-            9,
-            "5QI 9 is standardised, so the QCI is 9 (TS 23.502 Annex C, one-to-one)"
-        );
-
-        // A 5QI with NO EPS equivalent must not be emitted as if it were a QCI.
-        let unmappable = seed_registered_session("imsi-001010000000621", 4, "internet");
-        if let Ok(ctx) = smf_self().read() {
-            if let Some(mut sess) = ctx.sess_find_by_sm_context_ref(&unmappable) {
-                sess.session_qos.index = 82;
-                ctx.sess_update(&sess);
-            }
-        }
-        assert_eq!(
-            qos_octet_for(&unmappable).await,
-            0,
-            "5QI 82 has no standardised EPS QCI, so the reserved QCI 0 goes on the wire \
-             (TS 24.301 §9.9.4.3) -- an MME rejects that, where 82 would be enforced as \
-             a QCI the session was never authorised with"
-        );
-        // And the two descriptions of one bearer now agree: the UE-facing IE omits its
-        // QoS parameter for exactly the 5QIs the MME-facing container reports as 0.
-        assert_eq!(
-            gsm_build::qci_for_5qi(82),
-            None,
-            "the UE-facing mapped-EPS-bearer IE omits its QoS parameter for this 5QI"
-        );
-        assert_eq!(gsm_build::qci_for_5qi(9), Some(9));
-    }
-
-    /// #117 criterion 4: the retrieved `ueEpsPdnConnection` NAMES the assigned EBI
-    /// when one exists, and is byte-identical to #78's output when none does.
-    ///
-    /// #78 deliberately shipped a minimal descriptor with no bearer contexts,
-    /// because there was no EBI assignment in the tree and a fabricated bearer list
-    /// would have an MME trying to use bearers this SMF never established. #117
-    /// changes exactly that precondition, so the descriptor can now name a real
-    /// identity — and the unchanged-when-absent half is criterion 5.
-    #[tokio::test]
-    async fn the_retrieved_ue_eps_pdn_connection_names_the_assigned_ebi() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let _seeded = crate::context::SeededState::track();
-        use base64::Engine as _;
-
-        let without = seed_registered_session("imsi-001010000000123", 7, "internet");
-        let body: serde_json::Value = serde_json::from_str(
-            handle_sm_context_retrieve(&without)
-                .await
-                .http
-                .content
-                .as_deref()
-                .expect("body"),
-        )
-        .expect("json");
-        let baseline = base64::engine::general_purpose::STANDARD
-            .decode(
-                body["ueEpsPdnConnection"]
-                    .as_str()
-                    .expect("ueEpsPdnConnection is required"),
-            )
-            .expect("base64");
-
-        // Same session, now with an EBI recorded on its policy binding.
-        let with = seed_registered_session("imsi-001010000000124", 8, "internet");
-        if let Ok(ctx) = smf_self().read() {
-            if let Ok(mut bindings) = ctx.policy_bindings.write() {
-                bindings.insert(
-                    with.clone(),
-                    context::PolicyBinding {
-                        supi: "imsi-001010000000124".to_string(),
-                        psi: 8,
-                        dnn: "internet".to_string(),
-                        five_qi: 9,
-                        mapped_eps_bearer_id: Some(6),
-                        ..context::PolicyBinding::snapshot_default()
-                    },
-                );
-            }
-        }
-        let body: serde_json::Value = serde_json::from_str(
-            handle_sm_context_retrieve(&with)
-                .await
-                .http
-                .content
-                .as_deref()
-                .expect("body"),
-        )
-        .expect("json");
-        let carried = base64::engine::general_purpose::STANDARD
-            .decode(body["ueEpsPdnConnection"].as_str().expect("required"))
-            .expect("base64");
-
-        assert_eq!(
-            carried.len(),
-            baseline.len() + 1,
-            "exactly one octet more: the EBI, appended"
-        );
-        assert_eq!(
-            &carried[..baseline.len()],
-            &baseline[..],
-            "the prefix must be unchanged, so a peer parsing #78's form reads the \
-             same first bytes"
-        );
-        assert_eq!(
-            *carried.last().expect("last octet"),
-            6,
-            "the descriptor must name the EBI the AMF assigned"
-        );
-    }
-
     // ---- #79: Nsmf_EventExposure, UDM interaction, H-SMF -------------------
 
     /// #1865: the verified consumer every `events_request` speaks as, so the
@@ -33142,43 +32914,6 @@ mod tests {
         );
     }
 
-    /// #78 criteria 1 + 2: Retrieve answers 200 with a body that deserialises as
-    /// `SmContextRetrievedData`, INCLUDING the required `ueEpsPdnConnection`.
-    ///
-    /// Before #78 the create handler registered nothing, so this path answered
-    /// `404 CONTEXT_NOT_FOUND` for a session that had just been created.
-    #[tokio::test]
-    async fn retrieve_answers_200_with_ue_eps_pdn_connection() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let _seeded = crate::context::SeededState::track();
-        let reference = seed_registered_session("imsi-001010000000078", 7, "internet");
-
-        let resp = handle_sm_context_retrieve(&reference).await;
-        assert_eq!(resp.status, 200, "a registered session must be retrievable");
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().expect("body")).expect("json");
-        assert_eq!(body["smContextRef"], serde_json::json!(reference));
-        assert_eq!(body["pduSessionId"], serde_json::json!(7));
-        assert_eq!(body["dnn"], serde_json::json!("internet"));
-        assert_eq!(body["upCnxState"], serde_json::json!("ACTIVATED"));
-
-        // The required member, and it must decode to something derived from the
-        // session rather than be a placeholder.
-        let encoded = body["ueEpsPdnConnection"]
-            .as_str()
-            .expect("ueEpsPdnConnection is a required member of SmContextRetrievedData");
-        use base64::Engine as _;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .expect("ueEpsPdnConnection must be valid base64");
-        // APN length prefix, then the APN, then PDN type, address, QCI.
-        assert_eq!(decoded[0] as usize, "internet".len());
-        assert_eq!(&decoded[1..9], b"internet");
-        assert_eq!(decoded[9], 1, "IPv4 PDN type");
-        assert_eq!(&decoded[10..14], &[10, 45, 0, 2], "the UE address");
-        assert_eq!(decoded[14], 9, "the default bearer QCI");
-    }
-
     /// #78 criterion 3: Retrieve of an unknown ref is 404 with a ProblemDetails —
     /// at `application/problem+json`, not the bare status/cause pair at
     /// `application/json` it used to send.
@@ -33186,7 +32921,7 @@ mod tests {
     async fn retrieve_of_an_unknown_ref_is_404_problem_details() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
-        let resp = handle_sm_context_retrieve("no-such-ref-78").await;
+        let resp = retrieve_sm_context("no-such-ref-78", &Default::default(), None);
         assert_eq!(resp.status, 404);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().expect("body")).expect("json");
