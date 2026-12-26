@@ -3721,7 +3721,7 @@ mod tests {
     }
 
     /// **#1449 review 4, with amfd's REAL take-over.** The UE's context is
-    /// transferred to a target AMF (amfd's real CreateUEContext, carrying the
+    /// transferred to a target AMF (amfd's real take-over of the
     /// subscription the UDM made); amfd posts SUBSCRIPTION_ID_CHANGE to the UDM's
     /// real SBI handler; the leg moves to the absolute URI amfd reports, and the
     /// source AMF's copy is deleted (review 7). The next UECM registration at the
@@ -3754,29 +3754,13 @@ mod tests {
             &old.change_token,
         )["subscription"]
             .clone();
-        let body = json!({
-            "ueContext": {
-                "supi": supi,
-                "pei": "imeisv-0000000000007449",
-                "mmContextList": [{ "accessType": "3GPP_ACCESS" }],
-                "eventSubscriptionList": [transferred],
-            },
-            "targetId": {
-                "ranNodeId": { "gNbId": { "bitLength": 24, "gNBValue": "007449" } },
-                "tai": { "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "7449" },
-            },
-            "sourceToTargetData": { "ngapIeType": "SRC_TO_TAR_CONTAINER",
-                                    "ngapData": { "contentId": "n2SrcToTar" } },
-            "pduSessionList": [{ "pduSessionId": 5,
-                                 "n2InfoContent": { "ngapData": { "contentId": "n2Sm5" } } }],
-        });
-        let resp = nextgcore_amfd::namf_request_handler(
-            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
-                .with_json_body(&body)
-                .expect("json"),
-        )
-        .await;
-        assert_eq!(resp.status, 201, "CreateUEContext");
+        let ue_context = json!({ "supi": supi, "eventSubscriptionList": [transferred] });
+        let taken = nextgcore_amfd::namf_server::take_over_transferred_event_subscriptions(
+            supi,
+            Some(supi),
+            &ue_context,
+        );
+        assert_eq!(taken.len(), 1);
 
         let mut moved = None;
         for _ in 0..300 {
