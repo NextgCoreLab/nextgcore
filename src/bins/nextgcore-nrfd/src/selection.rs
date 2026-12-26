@@ -1,11 +1,12 @@
 //! What an NF profile says it serves: slices, DNNs and the `xxxInfo` data, as NF
 //! discovery and the subscription conditions read them (TS 29.510 §6.2.3.2.3.1).
 
+use crate::serving_area::serves_tai;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 /// The entries of the list `name` of `v`. An empty list counts as absent (`minItems: 1`).
-fn list<'a>(v: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
+pub fn list<'a>(v: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
     v.get(name)?.as_array().filter(|l| !l.is_empty())
 }
 
@@ -154,8 +155,17 @@ pub fn keep_only_slices(v: &mut Value, wanted: &[Value]) {
 /// 6.2.3.2.3.1-1, `dnn`: "the NF services serving the DNN shall be available in the
 /// network slice(s) identified by the Snssai(s)"). `*` is the `WildcardDnn` of TS 29.571
 /// (#475). A profile that lists no DNN serves any.
-pub fn serves_dnn(profile: &Value, dnn: &str, slices: Option<&[Value]>) -> bool {
-    let is_it = |name: &Value| name.as_str().is_some_and(|d| d == dnn || d == "*");
+///
+/// With `tai`, the same `smfInfo` or `upfInfo` must serve all of them: each "defines an
+/// independent combination of parameters" (Table 6.1.6.2.2-1 NOTE 26).
+pub fn serves_dnn(
+    profile: &Value,
+    dnn: Option<&str>,
+    slices: Option<&[Value]>,
+    tai: Option<&Value>,
+) -> bool {
+    let is_it =
+        |name: &Value| dnn.is_none_or(|dnn| name.as_str().is_some_and(|d| d == dnn || d == "*"));
     let mut lists_some = false;
     for (info, items, dnns) in [
         ("smfInfo", "sNssaiSmfInfoList", "dnnSmfInfoList"),
@@ -167,7 +177,6 @@ pub fn serves_dnn(profile: &Value, dnn: &str, slices: Option<&[Value]>) -> bool 
             .filter_map(|i| list(i, items))
             .flatten()
             .collect();
-        lists_some |= !entries.is_empty();
         let has_it = |dnns: &Vec<Value>| dnns.iter().any(|item| item.get("dnn").is_some_and(is_it));
         // An entry may name the list of another one (DNN-List-Optimization). Whether that
         // list has the DNN is found out once, however many entries name it.
@@ -190,11 +199,15 @@ pub fn serves_dnn(profile: &Value, dnn: &str, slices: Option<&[Value]>) -> bool 
                 held.is_some_and(|held| slices.iter().any(|s| covers(held, s)))
             })
         };
-        if entries
-            .iter()
-            .any(|entry| in_slices(entry) && serves_it(entry))
-        {
-            return true;
+        for info in infos {
+            if !tai.is_none_or(|tai| serves_tai(info, tai)) {
+                continue;
+            }
+            let mut entries = list(info, items).into_iter().flatten().peekable();
+            lists_some |= entries.peek().is_some();
+            if entries.any(|entry| in_slices(entry) && serves_it(entry)) {
+                return true;
+            }
         }
     }
     for info in ["bsfInfo", "pcfInfo"] {
@@ -234,17 +247,8 @@ pub const GPSI_RANGES: [&str; 2] = ["gpsiRanges", "gpsiRangeList"];
 /// Every list of SUPI or GPSI ranges in the profile's subscriber data, with its JSON
 /// Pointer.
 pub fn range_lists(profile: &Value) -> Vec<(String, &Vec<Value>)> {
-    let name = subscriber_info_name(profile);
-    let single = profile.get(&name).map(|info| (format!("/{name}"), info));
-    let map = profile
-        .get(format!("{name}List"))
-        .and_then(Value::as_object);
-    let entries = map.into_iter().flatten().map(|(key, info)| {
-        let key = key.replace('~', "~0").replace('/', "~1");
-        (format!("/{name}List/{key}"), info)
-    });
     let mut lists = Vec::new();
-    for (at, info) in single.into_iter().chain(entries) {
+    for (at, info) in infos_at(profile, &subscriber_info_name(profile)) {
         for ranges in SUPI_RANGES.iter().chain(&GPSI_RANGES) {
             if let Some(l) = list(info, ranges) {
                 lists.push((format!("{at}/{ranges}"), l));
@@ -252,6 +256,19 @@ pub fn range_lists(profile: &Value) -> Vec<(String, &Vec<Value>)> {
         }
     }
     lists
+}
+
+/// As [`infos`], each with its JSON Pointer.
+pub fn infos_at<'a>(profile: &'a Value, name: &str) -> Vec<(String, &'a Value)> {
+    let single = profile.get(name).map(|info| (format!("/{name}"), info));
+    let map = profile
+        .get(format!("{name}List"))
+        .and_then(Value::as_object);
+    let entries = map.into_iter().flatten().map(|(key, info)| {
+        let key = key.replace('~', "~0").replace('/', "~1");
+        (format!("/{name}List/{key}"), info)
+    });
+    single.into_iter().chain(entries).collect()
 }
 
 #[cfg(test)]

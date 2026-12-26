@@ -4,9 +4,10 @@
 
 use crate::nnrf_build::{Notification, NotificationEventType};
 use crate::nnrf_handler::{
-    same_nf_set_id, NfProfile, SubscrCond, SubscrCondKind, SubscriptionData,
+    same_nf_set_id, too_many_tac_patterns, NfProfile, SubscrCond, SubscrCondKind, SubscriptionData,
 };
 use crate::selection::{covers, listed_slices, plmn_eq};
+use crate::serving_area::{profile_serves, serves_part_of, serves_tai};
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::oauth::OAuth2Client;
 use nextgcore_sbi::security::{sbi_client_config_for_profile, SbiProfile};
@@ -473,7 +474,7 @@ pub fn subscription_accepts_profile_changes(
 /// deliberately **no** catch-all `=> true` arm: a variant that reached here
 /// without criteria to compare would silently become match-all, which is the
 /// defect this replaces.
-fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
+pub(crate) fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
     // A conditionType-tagged condition names its produced NF type; a UPF
     // condition must not match an AMF just because the AMF has no upfInfo.
     if let Some(implied) = cond.kind.implied_nf_type() {
@@ -631,8 +632,7 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
 
         // UpfCond: conditionType is the only mandatory member, so a bare
         // {conditionType: UPF_COND} legitimately means "every UPF" — the NF-type
-        // narrowing above has already been applied. taiList is refused at
-        // subscribe time (UpfInfo carries no TAI list).
+        // narrowing above has already been applied.
         SubscrCondKind::Upf => match cond.str_list_at("smfServingArea") {
             Some(wanted) if !wanted.is_empty() => {
                 let held = info
@@ -640,9 +640,9 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
                     .unwrap_or_default();
-                wanted.iter().any(|w| held.contains(w))
+                wanted.iter().any(|w| held.contains(w)) && serving_area_matches(cond, doc)
             }
-            _ => true,
+            _ => serving_area_matches(cond, doc),
         },
 
         SubscrCondKind::Nwdaf => {
@@ -665,7 +665,7 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
                     return false;
                 }
             }
-            serving_area_matches(cond, info)
+            serving_area_matches(cond, doc)
         }
 
         // NefCond: the AF/identifier-range criteria are refused at subscribe
@@ -676,7 +676,7 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
                     return false;
                 }
             }
-            serving_area_matches(cond, info)
+            serving_area_matches(cond, doc)
         }
 
         SubscrCondKind::Dccf => {
@@ -703,7 +703,7 @@ fn subscr_cond_matches(cond: &SubscrCond, nf: &NfProfile) -> bool {
                     }
                 }
             }
-            serving_area_matches(cond, info)
+            serving_area_matches(cond, doc)
         }
     }
 }
@@ -714,51 +714,20 @@ fn lists_a_slice(doc: &serde_json::Value, wanted: &[serde_json::Value]) -> bool 
         .is_some_and(|held| wanted.iter().any(|w| held.iter().any(|h| covers(h, w))))
 }
 
-/// `taiList` / `taiRangeList` narrowing against an `*Info` container's own
-/// `taiList` / `taiRangeList` (TS 29.510 NwdafInfo / NefInfo / DccfInfo).
-///
-/// Absent criteria do not narrow. A present criterion must find a counterpart:
-/// a wanted TAI matches when the profile lists it explicitly **or** when it
-/// falls inside one of the profile's TAI ranges, which is how a serving area is
-/// expressed for a large deployment.
-fn serving_area_matches(cond: &SubscrCond, info: &serde_json::Value) -> bool {
-    if let Some(wanted) = cond.obj_list_at("taiList") {
-        if !wanted.is_empty() {
-            let held = info
-                .get("taiList")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let held_ranges = info
-                .get("taiRangeList")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let hit = wanted.iter().any(|w| {
-                held.iter().any(|h| tai_eq(w, h))
-                    || held_ranges.iter().any(|r| tai_range_contains(r, w))
-            });
-            if !hit {
-                return false;
-            }
-        }
+/// Whether the NF serves an area that the condition names (TS 29.510 `UpfCond`,
+/// `NwdafCond`, `NefCond`, `DccfCond`): a TAI of `taiList` and a part of `taiRangeList`,
+/// each if it is there. A profile over the pattern limit is left out, as in a discovery.
+fn serving_area_matches(cond: &SubscrCond, profile: &serde_json::Value) -> bool {
+    let wanted = |name: &str| cond.obj_list_at(name).filter(|l| !l.is_empty());
+    let (tais, ranges) = (wanted("taiList"), wanted("taiRangeList"));
+    if tais.is_none() && ranges.is_none() {
+        return true;
     }
-    if let Some(wanted) = cond.obj_list_at("taiRangeList") {
-        if !wanted.is_empty() {
-            let held_ranges = info
-                .get("taiRangeList")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let hit = wanted
-                .iter()
-                .any(|w| held_ranges.iter().any(|h| tai_range_overlaps(w, h)));
-            if !hit {
-                return false;
-            }
-        }
-    }
-    true
+    !too_many_tac_patterns(profile)
+        && profile_serves(profile, |info| {
+            tais.is_none_or(|tais| tais.iter().any(|tai| serves_tai(info, tai)))
+                && ranges.is_none_or(|l| l.iter().any(|range| serves_part_of(info, range)))
+        })
 }
 
 /// Every `groupId` the profile carries, across its `*Info` containers.
@@ -830,106 +799,6 @@ fn guami_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
             plmn_eq(pa, pb) && !amf_id(a).is_empty() && amf_id(a).eq_ignore_ascii_case(amf_id(b))
         }
         _ => false,
-    }
-}
-
-/// TAI equality (TS 29.571 `Tai`: plmnId + tac, optional nid).
-///
-/// TAC is compared as a parsed number where both sides parse as hex, so `"0001"`
-/// and `"1"` are the same TAC — the schema's pattern permits 3 or 4 hex digits.
-fn tai_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    let plmn_ok = match (a.get("plmnId"), b.get("plmnId")) {
-        (Some(pa), Some(pb)) => plmn_eq(pa, pb),
-        _ => false,
-    };
-    if !plmn_ok {
-        return false;
-    }
-    fn tac(v: &serde_json::Value) -> Option<&str> {
-        v.get("tac").and_then(|x| x.as_str())
-    }
-    match (tac(a), tac(b)) {
-        (Some(x), Some(y)) => match (tac_to_u32(x), tac_to_u32(y)) {
-            (Some(nx), Some(ny)) => nx == ny,
-            _ => x.eq_ignore_ascii_case(y),
-        },
-        _ => false,
-    }
-}
-
-/// Parse a TAC (3 or 4 hex digits per TS 29.571 `Tac`) to its numeric value.
-fn tac_to_u32(tac: &str) -> Option<u32> {
-    u32::from_str_radix(tac.trim(), 16).ok()
-}
-
-/// Does `tai` fall inside `range` (TS 29.510 `TaiRange`: plmnId + tacRangeList)?
-///
-/// A `TacRange` carries either a `start`/`end` pair or a `pattern`. Only the
-/// explicit range is evaluated; a pattern-only range does not match, because
-/// treating an unevaluated pattern as a hit would widen the serving area to
-/// everything, which is the failure mode this whole change removes.
-fn tai_range_contains(range: &serde_json::Value, tai: &serde_json::Value) -> bool {
-    let plmn_ok = match (range.get("plmnId"), tai.get("plmnId")) {
-        (Some(pr), Some(pt)) => plmn_eq(pr, pt),
-        _ => false,
-    };
-    if !plmn_ok {
-        return false;
-    }
-    let Some(tac) = tai.get("tac").and_then(|v| v.as_str()).and_then(tac_to_u32) else {
-        return false;
-    };
-    range
-        .get("tacRangeList")
-        .and_then(|v| v.as_array())
-        .is_some_and(|ranges| {
-            ranges.iter().any(|r| match tac_range_bounds(r) {
-                Some((start, end)) => tac >= start && tac <= end,
-                None => false,
-            })
-        })
-}
-
-/// Do two `TaiRange`s overlap? Same PLMN and at least one overlapping TAC range.
-fn tai_range_overlaps(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    let plmn_ok = match (a.get("plmnId"), b.get("plmnId")) {
-        (Some(pa), Some(pb)) => plmn_eq(pa, pb),
-        _ => false,
-    };
-    if !plmn_ok {
-        return false;
-    }
-    let bounds = |v: &serde_json::Value| {
-        v.get("tacRangeList")
-            .and_then(|x| x.as_array())
-            .map(|ranges| {
-                ranges
-                    .iter()
-                    .filter_map(tac_range_bounds)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-    let (ra, rb) = (bounds(a), bounds(b));
-    ra.iter()
-        .any(|(sa, ea)| rb.iter().any(|(sb, eb)| sa <= eb && sb <= ea))
-}
-
-/// The numeric `start`..=`end` bounds of a `TacRange`, or `None` for the
-/// pattern-only form.
-fn tac_range_bounds(range: &serde_json::Value) -> Option<(u32, u32)> {
-    let start = range
-        .get("start")
-        .and_then(|v| v.as_str())
-        .and_then(tac_to_u32)?;
-    let end = range
-        .get("end")
-        .and_then(|v| v.as_str())
-        .and_then(tac_to_u32)?;
-    if start <= end {
-        Some((start, end))
-    } else {
-        Some((end, start))
     }
 }
 
@@ -1534,23 +1403,25 @@ mod tests {
             &nwdaf
         ));
 
-        // A pattern-only TacRange is not evaluated, and must therefore NOT be
-        // read as a match — treating it as one would widen the serving area to
-        // everything, which is the failure mode being removed.
-        let pattern_only = profile_from(serde_json::json!({
+        // The pattern of a TacRange counts (#3514).
+        let by_pattern = profile_from(serde_json::json!({
             "nfInstanceId": "nwdaf-2",
             "nfType": "NWDAF",
             "nfStatus": "REGISTERED",
             "nwdafInfo": {
                 "taiRangeList": [{
                     "plmnId": {"mcc": "001", "mnc": "01"},
-                    "tacRangeList": [{"pattern": "^01.*$"}],
+                    "tacRangeList": [{"pattern": "^01[0-9]{2}$"}],
                 }],
             },
         }));
-        assert!(!subscription_matches(
+        assert!(subscription_matches(
             &sub_with_cond(tai("0150")),
-            &pattern_only
+            &by_pattern
+        ));
+        assert!(!subscription_matches(
+            &sub_with_cond(tai("0250")),
+            &by_pattern
         ));
     }
 
@@ -1558,6 +1429,7 @@ mod tests {
     /// insignificant spelling difference cannot make two identical values differ.
     #[test]
     fn identity_comparators_ignore_insignificant_differences() {
+        use crate::serving_area::tai_eq;
         // sd absent == sd "ffffff" (TS 23.003: no slice differentiator).
         assert!(snssai_eq(
             &serde_json::json!({"sst": 1}),
@@ -1578,10 +1450,10 @@ mod tests {
             &serde_json::json!({"sst": 2, "sd": "0000ab"})
         ));
 
-        // TAC is hex, so "0001" and "1" are the same TAC.
+        // A TAC has 4 or 6 digits (TS 29.571 `Tac`).
         let tai =
             |tac: &str| serde_json::json!({"plmnId": {"mcc": "001", "mnc": "01"}, "tac": tac});
-        assert!(tai_eq(&tai("0001"), &tai("1")));
+        assert!(tai_eq(&tai("00ab"), &tai("0000AB")));
         assert!(!tai_eq(&tai("0001"), &tai("0002")));
         // A different PLMN is a different TAI even with the same TAC.
         assert!(!tai_eq(

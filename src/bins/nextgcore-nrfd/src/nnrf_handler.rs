@@ -8,9 +8,10 @@ use crate::json_limits::{
 };
 use crate::nf_sm::{nrf_nf_fsm_fini, nrf_nf_fsm_init, NfSmContext, NfState};
 use crate::selection::{
-    keep_only_slices, plmn_eq, range_lists, served_slices, serves_dnn, service_serves, snssai_eq,
-    subscriber_infos, GPSI_RANGES, SUPI_RANGES,
+    infos, keep_only_slices, plmn_eq, range_lists, served_slices, serves_dnn, service_serves,
+    snssai_eq, subscriber_infos, GPSI_RANGES, SUPI_RANGES,
 };
+use crate::serving_area::{has_bounds, profile_serves, serves_tai, tac_patterns, tai_eq};
 use crate::timer::deadline_after;
 use nextgcore_sbi::service_list::{self, services_of, set_services};
 use serde::Deserialize;
@@ -905,27 +906,21 @@ impl SubscrCond {
 
     /// The criterion this NRF cannot evaluate against an NFProfile, if any.
     ///
-    /// Two cases, both grounded in the TS 29.510 NFProfile schema rather than in
-    /// implementation convenience:
-    ///
-    /// * `UpfCond.taiList` — `UpfInfo` (§6.1.6.2.13) carries `smfServingArea`,
-    ///   `sNssaiUpfInfoList` and `interfaceUpfInfoList`, but **no TAI list**, so
-    ///   there is nothing in a UPF's profile to compare a TAI against. The
-    ///   condition's own description mentions a TAI list; the profile schema
-    ///   does not provide one. Another instance of the recorded pattern where
-    ///   the 29.5xx schemas disagree with their prose.
-    /// * `NefCond` AF/identifier-range criteria — these match against
-    ///   `NefInfo.afEeData`, `gpsiRanges` and `externalGroupIdentifiersRanges`,
-    ///   which are nested range structures rather than directly comparable
-    ///   values.
+    /// These are the AF and identifier-range criteria of `NefCond`. They match against
+    /// `NefInfo.afEeData`, `gpsiRanges` and `externalGroupIdentifiersRanges`, which are
+    /// nested range structures rather than directly comparable values. And a range of TAIs
+    /// given by a `pattern`, as two patterns, or a pattern and a range, are not compared.
     pub fn unsupported_criterion(&self) -> Option<UnsupportedCriterion> {
         let present = |k: &str| self.raw.get(k).is_some_and(|x| !x.is_null());
+        let has_area = self.kind.info_container().is_some();
+        let ranges = self.obj_list_at("taiRangeList").filter(|_| has_area);
+        if ranges.is_some_and(|l| !l.iter().all(has_bounds)) {
+            return Some(UnsupportedCriterion {
+                criterion: "taiRangeList",
+                reason: "this NRF compares only TAC ranges that have a start and an end",
+            });
+        }
         match self.kind {
-            SubscrCondKind::Upf if present("taiList") => Some(UnsupportedCriterion {
-                criterion: "taiList",
-                reason: "TS 29.510 UpfInfo carries no TAI list, so a UPF profile holds \
-                         nothing to match a TAI against; use smfServingArea instead",
-            }),
             SubscrCondKind::Nef => {
                 for k in [
                     "afEvents",
@@ -2186,6 +2181,8 @@ pub struct DiscoveryQuery {
     /// target-nf-set-id (TS 29.510 §6.2.3.2.3.1, `NfSetId`): only profiles whose
     /// `nfSetIdList` holds this set, compared case-insensitively (#1719).
     pub target_nf_set_id: Option<String>,
+    /// tai: the tracking area that the NF must serve.
+    pub tai: Option<serde_json::Value>,
     /// limit (minimum 1)
     pub limit: Option<usize>,
     /// supi — select the UDM/UDR/AUSF instance whose `supiRanges` cover this
@@ -2206,25 +2203,6 @@ pub struct DiscoveryQuery {
     pub service_map: bool,
     /// What is known of the requester beside its NF type, for the `allowedXXX` lists.
     pub consumer: Consumer,
-}
-
-/// Two TS 29.571 `Tai`s match when plmnId, tac (hex, case-insensitive) and nid
-/// are equal (an absent nid only matches an absent nid).
-fn tai_matches(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    let tac = |t: &serde_json::Value| {
-        t.get("tac")
-            .and_then(|v| v.as_str())
-            .map(str::to_ascii_lowercase)
-    };
-    let nid = |t: &serde_json::Value| {
-        t.get("nid")
-            .and_then(|v| v.as_str())
-            .map(str::to_ascii_lowercase)
-    };
-    matches!((a.get("plmnId"), b.get("plmnId")), (Some(pa), Some(pb)) if plmn_eq(pa, pb))
-        && tac(a).is_some()
-        && tac(a) == tac(b)
-        && nid(a) == nid(b)
 }
 
 /// Whether one profile `MlAnalyticsInfo` (`have`) supports one queried
@@ -2263,7 +2241,7 @@ fn ml_analytics_info_supported(have: &serde_json::Value, want: &serde_json::Valu
         match key.as_str() {
             "mlAnalyticsIds" => h.is_none_or(|h| any_common(h, w, json_eq)),
             "snssaiList" => h.is_none_or(|h| any_common(h, w, snssai_eq)),
-            "trackingAreaList" => h.is_none_or(|h| any_common(h, w, tai_matches)),
+            "trackingAreaList" => h.is_none_or(|h| any_common(h, w, tai_eq)),
             "mlModelInterInfo" | "vflInterInfo" => h.is_some_and(|h| {
                 // MlModelInterInfo: { vendorList: array(VendorId) }.
                 w.as_object().is_some_and(|wo| {
@@ -2329,17 +2307,18 @@ fn fl_capability_supported(
 /// A profile without `nwdafInfo.mlAnalyticsList` claims no ML analytics
 /// capability, so it supports none: unlike `taiList` or `servingNfTypeList`,
 /// TS 29.510 gives its absence no "any" meaning.
-fn ml_analytics_list_matches(doc: &serde_json::Value, wanted: &[serde_json::Value]) -> bool {
-    let Some(have) = doc
-        .get("nwdafInfo")
-        .and_then(|i| i.get("mlAnalyticsList"))
-        .and_then(|l| l.as_array())
-    else {
-        return false;
-    };
-    wanted
-        .iter()
-        .any(|w| have.iter().any(|h| ml_analytics_info_supported(h, w)))
+/// With `tai`, only the data that serves it counts.
+fn ml_analytics_list_matches(
+    doc: &serde_json::Value,
+    wanted: &[serde_json::Value],
+    tai: Option<&serde_json::Value>,
+) -> bool {
+    let infos = infos(doc, "nwdafInfo").into_iter();
+    let mut have = infos
+        .filter(|info| tai.is_none_or(|tai| serves_tai(info, tai)))
+        .filter_map(|info| info.get("mlAnalyticsList")?.as_array())
+        .flatten();
+    have.any(|h| wanted.iter().any(|w| ml_analytics_info_supported(h, w)))
 }
 
 /// The digit run that identifies a subscriber, with the scheme prefix removed:
@@ -2407,12 +2386,18 @@ fn too_many_range_patterns(profile: &serde_json::Value) -> bool {
     ranges.filter(|r| r.get("pattern").is_some()).count() > MAX_RANGE_PATTERNS_PER_PROFILE
 }
 
+/// Whether the TAC ranges of the profile have more patterns than that.
+pub(crate) fn too_many_tac_patterns(profile: &serde_json::Value) -> bool {
+    tac_patterns(profile).len() > MAX_RANGE_PATTERNS_PER_PROFILE
+}
+
 /// Why a profile's range patterns, or those of its `allowedNfDomains`, are refused at
 /// NFRegister/NFUpdate (R32 on #1957), as (`invalidParams` pointer, reason): too many patterns, or one
 /// longer than `MAX_RANGE_PATTERN_LEN`. A pattern this NRF cannot evaluate
 /// is still accepted (it excludes the candidate at discovery).
 pub fn range_pattern_violation(profile: &serde_json::Value) -> Option<(String, String)> {
     pattern_violation("range", profile_range_patterns(profile))
+        .or_else(|| pattern_violation("TAC range", tac_patterns(profile)))
         .or_else(|| pattern_violation("allowedNfDomains", domain_patterns(profile)))
 }
 
@@ -2666,16 +2651,24 @@ fn profile_matches<'a>(
         }
     }
 
-    // dnn: a profile that lists DNNs must serve it, in a slice asked for if any is.
-    if let Some(ref dnn) = query.dnn {
-        if !serves_dnn(doc, dnn, slices.as_deref()) {
+    // tai: one info object must serve it, if the profile has any.
+    let tai = query.tai.as_ref();
+    if let Some(tai) = tai {
+        if too_many_tac_patterns(doc) || !profile_serves(doc, |info| serves_tai(info, tai)) {
             return None;
         }
     }
 
+    // dnn: a profile that lists DNNs must serve it, in a slice asked for if any is, and
+    // where the UE is.
+    let dnn = query.dnn.as_deref();
+    if (dnn.is_some() || tai.is_some()) && !serves_dnn(doc, dnn, slices.as_deref(), tai) {
+        return None;
+    }
+
     // ml-analytics-info-list (#1570): an NWDAF supporting at least one item.
     if !query.ml_analytics_info_list.is_empty()
-        && !ml_analytics_list_matches(doc, &query.ml_analytics_info_list)
+        && !ml_analytics_list_matches(doc, &query.ml_analytics_info_list, tai)
     {
         return None;
     }
@@ -2823,6 +2816,10 @@ mod tests {
         assert_eq!(built() - before, 0);
         matches(&suspended, "REGISTERED", &query);
         assert_eq!(built() - before, 1);
+    }
+
+    fn ml_analytics_list_matches(doc: &serde_json::Value, wanted: &[serde_json::Value]) -> bool {
+        super::ml_analytics_list_matches(doc, wanted, None)
     }
 
     /// Whether a profile matches the query.

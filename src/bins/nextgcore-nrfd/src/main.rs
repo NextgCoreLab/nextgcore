@@ -18,6 +18,7 @@ use nextgcore_nrfd::nnrf_handler::{
 use nextgcore_nrfd::other_plmns::{OtherPlmns, TokenRequest};
 use nextgcore_nrfd::searches::{searches, Part};
 use nextgcore_nrfd::selection::served_slices;
+use nextgcore_nrfd::serving_area::is_tai;
 use nextgcore_nrfd::token_refusal_log::{InstanceIdProof, RefusedRequest, TokenRefusalLog};
 use nextgcore_nrfd::{
     apply_json_patch, discover_profiles, json_merge_patch, nf_manager, nrf_context_final,
@@ -4026,7 +4027,7 @@ fn extract_patch_validity_time(patch: &serde_json::Value) -> Option<String> {
 /// Implements the query parameter matrix: target-nf-type + requester-nf-type
 /// (both mandatory per the OpenAPI, missing => 400 MANDATORY_QUERY_PARAM_MISSING),
 /// service-names (comma-separated), snssais / target-plmn-list (JSON in query),
-/// dnn, target-nf-instance-id, target-nf-fqdn, limit, and of the requester its
+/// tai (JSON), dnn, target-nf-instance-id, target-nf-fqdn, limit, and of the requester its
 /// requester-snssais, requester-plmn-list, requester-snpn-list,
 /// requester-nf-instance-fqdn and requester-nf-instance-id.
 ///
@@ -4081,6 +4082,10 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         Ok(v) => v,
         Err(e) => return send_bad_request(&e, Some("INVALID_QUERY_PARAM")),
     };
+    let tai = param("tai").map(|raw| serde_json::from_str(&raw).ok().filter(is_tai));
+    if tai == Some(None) {
+        return send_bad_request("tai must be a Tai in JSON", Some("INVALID_QUERY_PARAM"));
+    }
     let target_plmn_list = match json_array_param("target-plmn-list") {
         Ok(v) => v,
         Err(e) => return send_bad_request(&e, Some("INVALID_QUERY_PARAM")),
@@ -4141,6 +4146,7 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
             .unwrap_or_default(),
         snssais,
         dnn: param("dnn"),
+        tai: tai.flatten(),
         target_plmn_list,
         target_nf_instance_id: param("target-nf-instance-id"),
         target_nf_fqdn: param("target-nf-fqdn"),
@@ -7332,6 +7338,9 @@ mod registry_change_tests;
 
 #[cfg(test)]
 mod discovery_access_tests;
+
+#[cfg(test)]
+mod discovery_area_tests;
 
 #[cfg(test)]
 mod via_tests;
@@ -14255,8 +14264,8 @@ mod tests {
         let resp = subscribe(json!({
             "nfStatusNotificationUri": "http://consumer.example.com/cb",
             "subscrCond": {
-                "conditionType": "UPF_COND",
-                "taiList": [{"plmnId": {"mcc": "001", "mnc": "01"}, "tac": "0001"}],
+                "conditionType": "NEF_COND",
+                "domainNames": ["example.com"],
             },
         }))
         .await;
@@ -14267,7 +14276,7 @@ mod tests {
             problem["detail"]
                 .as_str()
                 .expect("detail")
-                .contains("taiList"),
+                .contains("domainNames"),
             "the refusal must name the criterion: {problem}"
         );
 
