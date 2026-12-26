@@ -33,12 +33,13 @@
 //! being true. The same page records what would have to change to make it durable,
 //! bindings first and subscriptions with them.
 
+use crate::notify::{Outbox, SessionChange, Side, SnssaiDnnPair};
 use crate::table::{Keyed, KeyedTable, SessTable};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use nextgcore_dbi::mongoc::{nextgcore_mongoc, DbiResult};
 use nextgcore_dbi::run_blocking;
@@ -64,6 +65,20 @@ impl SNssai {
         Self { sst, sd: sd_opt }
     }
 
+    /// Whether both name one slice. The SD FFFFFF says "no SD" (TS 23.003 §28.4.2).
+    pub fn is_same(&self, other: &Self) -> bool {
+        let sd = |s: &Self| s.sd.filter(|sd| *sd != 0xFF_FFFF);
+        self.sst == other.sst && sd(self) == sd(other)
+    }
+
+    /// As `Snssai` (TS 29.571 §5.4.4.2).
+    pub fn json(&self) -> serde_json::Value {
+        match self.sd {
+            Some(sd) => serde_json::json!({ "sst": self.sst, "sd": format!("{sd:06x}") }),
+            None => serde_json::json!({ "sst": self.sst }),
+        }
+    }
+
     /// Convert SD to string representation
     pub fn sd_to_string(&self) -> Option<String> {
         self.sd.map(|sd| format!("{sd:06X}"))
@@ -86,7 +101,7 @@ pub struct PcfIpEndpoint {
 
 /// PCF for UE binding (TS 29.521 §4.2.2.3, pcf-ue-bindings resource).
 /// Keyed by `binding_id`; discoverable by supi or gpsi.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PcfUeBinding {
     pub binding_id: String,
     pub supi: Option<String>,
@@ -774,7 +789,7 @@ impl BsfSess {
 /// `pcfBindings/{id}/subscriptions` path the spec does not define. So a consumer —
 /// typically a PCF detecting a binding created by a DIFFERENT PCF, or an AF/NWDAF
 /// reacting to teardown — could not learn about binding changes at all.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BsfSubscription {
     /// The `{subId}` path segment of the individual resource.
     pub sub_id: String,
@@ -789,7 +804,12 @@ pub struct BsfSubscription {
     /// it cares about, so fanning every binding change out to every subscriber
     /// would leak one UE's binding activity to a consumer watching another.
     pub supi: String,
-    /// `events` — the subscribed `BsfEvent` tokens, verbatim.
+    /// `gpsi`: compared when the binding has one too (#3012).
+    pub gpsi: Option<String>,
+    /// `snssaiDnnPairs` and `addSnssaiDnnPairs`: which PDU sessions it asks about
+    /// (#3012). Not empty when `events` has an event about PDU sessions.
+    pub pairs: Vec<SnssaiDnnPair>,
+    /// `events` — the subscribed `BsfEvent` tokens that the BSF reports.
     pub events: Vec<String>,
     /// `expiry` — RFC 3339. THIS is where TS 29.521 puts `expiry`: on the
     /// subscription resource, not on `PcfBinding`.
@@ -843,6 +863,23 @@ impl BsfSubscription {
             }
         }
         true
+    }
+
+    /// Whether a binding with `gpsi` can be of the UE this subscription asks about.
+    pub fn is_for_gpsi(&self, gpsi: Option<&str>) -> bool {
+        match (self.gpsi.as_deref(), gpsi) {
+            (Some(asked), Some(held)) => asked == held,
+            _ => true,
+        }
+    }
+
+    /// The pair of this subscription that `sess` is one of; `None` when it is another
+    /// UE's, or of an S-NSSAI and DNN that was not asked about (#3012).
+    pub fn pair_of(&self, sess: &BsfSess) -> Option<&SnssaiDnnPair> {
+        if sess.supi.as_ref() != Some(&self.supi) || !self.is_for_gpsi(sess.gpsi.as_deref()) {
+            return None;
+        }
+        self.pairs.iter().find(|pair| pair.is_of(sess))
     }
 
     /// #2084: whether this subscription's `expiry` has passed. The same reading as
@@ -927,6 +964,12 @@ pub struct BsfContext {
     /// #2084: per subId, the BsfNotifications that failed in a row. Read and
     /// written with [`Self::note_notification`].
     notify_failures: RwLock<HashMap<String, u32>>,
+    /// PDU session bindings that came, went or changed and have not been told yet, in
+    /// that order. Written under the lock of `sess_list`.
+    session_changes: Mutex<Vec<SessionChange>>,
+    /// The notifications that wait. Its lock is taken before that of
+    /// `session_changes` and of `subscription_list`.
+    outbox: Mutex<Outbox>,
 }
 
 /// #2084: the most Nbsf_Management subscriptions held. A new one past it is refused
@@ -1032,17 +1075,101 @@ impl BsfContext {
         self.subscription_list.read().map(|m| m.len()).unwrap_or(0)
     }
 
-    /// The PDU session and UE bindings of `supi` that have not expired, in the
-    /// order they were made: what a new subscription is told at once (#3013).
-    pub fn bindings_of(&self, supi: &str, now: i64) -> (Vec<BsfSess>, Vec<PcfUeBinding>) {
+    /// The PDU session and UE bindings of `supi`, in the order they were made: what a
+    /// new subscription is told at once (#3013). One that has expired may still be
+    /// among them.
+    pub fn bindings_of(&self, supi: &str) -> (Vec<BsfSess>, Vec<PcfUeBinding>) {
         let sess_list = self.sess_list.read().unwrap_or_else(|e| e.into_inner());
-        let mut sessions: Vec<BsfSess> = sess_list
-            .of_supi(supi)
-            .filter(|s| !s.is_expired(now))
-            .cloned()
-            .collect();
+        let mut sessions: Vec<BsfSess> = sess_list.of_supi(supi).cloned().collect();
         sessions.sort_by_key(|s| s.id);
         (sessions, self.ue_binding_find_matching(Some(supi), None))
+    }
+
+    /// Write down what happened to a binding, for [`Self::queue_session_events`].
+    /// `sess_list` is the table after it, still locked: a subscription that is stored
+    /// later finds the change in the table.
+    fn note_change(&self, sess_list: &SessTable, was: Option<BsfSess>, is: Option<BsfSess>) {
+        let no_one =
+            |subs: std::sync::RwLockReadGuard<HashMap<String, BsfSubscription>>| subs.is_empty();
+        if self.subscription_list.read().is_ok_and(no_one) {
+            return;
+        }
+        let side = |sess: BsfSess| {
+            let same = |other: &&BsfSess| {
+                other.id != sess.id
+                    && other.s_nssai.is_same(&sess.s_nssai)
+                    && match (&other.dnn, &sess.dnn) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => false,
+                    }
+            };
+            let of_ue = sess.supi.iter().flat_map(|supi| sess_list.of_supi(supi));
+            let others = of_ue.filter(same).map(|s| s.gpsi.clone()).collect();
+            Side { sess, others }
+        };
+        let change = SessionChange {
+            was: was.map(&side),
+            is: is.map(&side),
+        };
+        let mut changes = self
+            .session_changes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        changes.push(change);
+    }
+
+    /// Queue the notifications about every change of a PDU session binding so far.
+    /// Returns the subscriptions nobody sends for yet: the caller has to start a task
+    /// for each, which takes from [`Self::next_notification`].
+    #[must_use]
+    pub fn queue_session_events(&self) -> Vec<String> {
+        // Held while the changes are taken, so two callers cannot swap them.
+        let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let changes = {
+            let mut changes = self
+                .session_changes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *changes)
+        };
+        let now = nextgcore_sbi::datetime::now_epoch_secs();
+        let mut start = Vec::new();
+        if changes.is_empty() {
+            return start;
+        }
+        let Ok(subs) = self.subscription_list.read() else {
+            return start;
+        };
+        for change in &changes {
+            for sub in subs.values() {
+                let events = change.events_for(sub, now);
+                if !events.is_empty() && outbox.push(&sub.sub_id, events) {
+                    start.push(sub.sub_id.clone());
+                }
+            }
+        }
+        start
+    }
+
+    /// Queue `events` for `sub_id`; `true` as for [`Self::queue_session_events`].
+    #[must_use]
+    pub fn queue_events(&self, sub_id: &str, events: Vec<serde_json::Value>) -> bool {
+        let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        outbox.push(sub_id, events)
+    }
+
+    /// The next `eventNotifs` for `sub_id`, with the subscription as it is now. `None`
+    /// when none waits or the subscription is gone; its task ends then.
+    pub fn next_notification(
+        &self,
+        sub_id: &str,
+    ) -> Option<(BsfSubscription, Vec<serde_json::Value>)> {
+        let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sub) = self.subscription_get(sub_id) else {
+            outbox.clear(sub_id);
+            return None;
+        };
+        Some((sub, outbox.next(sub_id)?))
     }
 
     /// Every subscription that wants `event` for `supi` and has not expired.
@@ -1075,6 +1202,8 @@ impl BsfContext {
             mbs_binding_list: RwLock::new(KeyedTable::new()),
             notify_failures: RwLock::new(HashMap::new()),
             subscription_list: RwLock::new(HashMap::new()),
+            session_changes: Mutex::default(),
+            outbox: Mutex::default(),
         }
     }
 
@@ -1197,6 +1326,7 @@ impl BsfContext {
         }
         sess.id = self.next_sess_id.fetch_add(1, Ordering::SeqCst) as u64;
         sess_list.put(sess.clone());
+        self.note_change(sess_list, None, Some(sess.clone()));
         log::debug!("BSF session added (id={})", sess.id);
         Ok(sess)
     }
@@ -1226,7 +1356,11 @@ impl BsfContext {
             None => return Ok(None),
         }
         log::debug!("BSF session removed (id={id})");
-        Ok(sess_list.remove(id))
+        let removed = sess_list.remove(id);
+        if removed.is_some() {
+            self.note_change(&sess_list, removed.clone(), None);
+        }
+        Ok(removed)
     }
 
     /// Remove all sessions
@@ -1431,7 +1565,12 @@ impl BsfContext {
                 if existing.owner.is_some() && existing.owner != sess.owner {
                     return false;
                 }
+                let was = existing.clone();
                 sess_list.put(sess.clone());
+                let of = |s: &BsfSess| (s.supi.clone(), s.gpsi.clone(), s.dnn.clone());
+                if of(&was) != of(sess) || !was.s_nssai.is_same(&sess.s_nssai) {
+                    self.note_change(&sess_list, Some(was), Some(sess.clone()));
+                }
                 return true;
             }
         }
@@ -2451,7 +2590,7 @@ mod tests {
             events: vec!["PCF_UE_BINDING_REGISTRATION".to_string()],
             expiry: expiry.map(String::from),
             raw: serde_json::json!({}),
-            owner: None,
+            ..Default::default()
         }
     }
 

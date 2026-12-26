@@ -30,6 +30,7 @@ pub mod context;
 pub mod event;
 pub mod metrics;
 pub mod nnrf_handler;
+pub mod notify;
 pub mod sbi_path;
 pub mod sbi_response;
 pub mod stale;
@@ -1158,17 +1159,7 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
                 sess.stale_check_at.is_some()
             );
 
-            // #98 / TS 29.521 §4.2.6.3: tell every matching subscriber the binding
-            // was registered. `pcfForPduSessInfos` carries the identity of the
-            // binding rather than only its id, so a subscriber can tell WHICH PCF
-            // now serves the session — which is the whole point of a PCF watching
-            // for a binding created by a different PCF.
-            spawn_bsf_notifications(
-                "PCF_PDU_SESSION_BINDING_REGISTRATION",
-                sess.supi.as_deref(),
-                &sess.binding_id,
-                pdu_session_event_info(&sess),
-            );
+            send_session_events();
 
             SbiResponse::with_status(201)
                 .with_header(
@@ -1237,26 +1228,14 @@ fn insert_pcf(
 fn subscription_answer(sub: &context::BsfSubscription) -> serde_json::Value {
     let now = nextgcore_sbi::datetime::now_epoch_secs();
     let (sessions, ues) = match context::bsf_self().read() {
-        Ok(c) => c.bindings_of(&sub.supi, now as i64),
+        Ok(c) => c.bindings_of(&sub.supi),
         Err(_) => Default::default(),
     };
-    let sessions = sessions.iter().map(|s| {
-        (
-            "PCF_PDU_SESSION_BINDING_REGISTRATION",
-            pdu_session_event_info(s),
-        )
-    });
-    let ues = ues
-        .iter()
-        .map(|b| ("PCF_UE_BINDING_REGISTRATION", ue_binding_event_info(b)));
-    let events: Vec<serde_json::Value> = sessions
-        .chain(ues)
-        .filter(|(event, _)| sub.wants(event, Some(&sub.supi), now))
-        .map(|(event, mut info)| {
-            info["event"] = serde_json::json!(event);
-            info
-        })
-        .collect();
+    let mut events = notify::known_sessions(sub, &sessions, now);
+    if sub.wants(notify::UE_REGISTERED, Some(&sub.supi), now) {
+        let ues = ues.iter().filter(|b| sub.is_for_gpsi(b.gpsi.as_deref()));
+        events.extend(ues.map(|b| ue_event(notify::UE_REGISTERED, b)));
+    }
     let mut answer = sub.raw.clone();
     if let Some(answer) = answer.as_object_mut() {
         // Not what the consumer may have sent under that name.
@@ -1268,51 +1247,8 @@ fn subscription_answer(sub: &context::BsfSubscription) -> serde_json::Value {
     answer
 }
 
-/// The `PcfForPduSessionInfo`-shaped members describing the binding an event is
-/// about (TS 29.521 `BsfEventNotification.pcfForPduSessInfos`).
-///
-/// Only members actually held are emitted — a `pcfFqdn` or endpoint list the BSF
-/// does not have stays absent rather than being placeheld, so a subscriber can
-/// tell "the PCF has no FQDN" from "the BSF did not know".
-fn pdu_session_event_info(sess: &context::BsfSess) -> serde_json::Value {
-    let mut info = serde_json::Map::new();
-    if let Some(ref dnn) = sess.dnn {
-        info.insert("dnn".to_string(), serde_json::json!(dnn));
-    }
-    // The binding always carries an S-NSSAI (it is one of PcfBinding's two
-    // required members), so it is always emitted.
-    let mut snssai = serde_json::json!({ "sst": sess.s_nssai.sst });
-    if let Some(sd) = sess.s_nssai.sd {
-        snssai["sd"] = serde_json::json!(format!("{sd:06x}"));
-    }
-    info.insert("snssai".to_string(), snssai);
-    if let Some(ref fqdn) = sess.pcf_fqdn {
-        info.insert("pcfFqdn".to_string(), serde_json::json!(fqdn));
-    }
-    // #3015: which UE address the event is about, and where the PCF is.
-    if let Some(ref addr) = sess.ipv4addr_string {
-        info.insert("ipv4Addr".to_string(), serde_json::json!(addr));
-    }
-    if let Some(ref domain) = sess.ip_domain {
-        info.insert("ipDomain".to_string(), serde_json::json!(domain));
-    }
-    if let Some(ref prefix) = sess.ipv6prefix_string {
-        info.insert("ipv6Prefixes".to_string(), serde_json::json!([prefix]));
-    }
-    if let Some(ref mac) = sess.mac_addr48 {
-        info.insert("macAddrs".to_string(), serde_json::json!([mac]));
-    }
-    insert_pcf(
-        &mut info,
-        &sess.pcf_ip,
-        [&sess.pcf_id, &sess.pcf_set_id, &sess.bind_level],
-    );
-    serde_json::json!({ "pcfForPduSessInfos": [serde_json::Value::Object(info)] })
-}
-
-/// The `PcfForUeInfo`-shaped members describing a UE binding
-/// (TS 29.521 `BsfEventNotification.pcfForUeInfo`).
-fn ue_binding_event_info(binding: &context::PcfUeBinding) -> serde_json::Value {
+/// An event with the UE binding it is about (`PcfForUeInfo`).
+fn ue_event(event: &str, binding: &context::PcfUeBinding) -> serde_json::Value {
     let mut info = serde_json::Map::new();
     if let Some(ref fqdn) = binding.pcf_fqdn {
         info.insert("pcfFqdn".to_string(), serde_json::json!(fqdn));
@@ -1322,22 +1258,46 @@ fn ue_binding_event_info(binding: &context::PcfUeBinding) -> serde_json::Value {
         &binding.pcf_ip,
         [&binding.pcf_id, &binding.pcf_set_id, &binding.bind_level],
     );
-    serde_json::json!({ "pcfForUeInfo": serde_json::Value::Object(info) })
+    serde_json::json!({ "event": event, "pcfForUeInfo": info })
 }
 
-/// The `BsfEvent` tokens this BSF can actually emit.
-///
-/// PDU-session and UE binding register/deregister are the four transitions this
-/// BSF observes. `SNSSAI_DNN_BINDING_REGISTRATION`/`_DEREGISTRATION` have no
-/// producer here — nothing in this BSF tracks an S-NSSAI/DNN binding as a resource
-/// distinct from the PDU-session binding — so a subscription naming only those is
-/// refused rather than accepted and never fired.
-const BSF_REPORTABLE_EVENTS: &[&str] = &[
-    "PCF_PDU_SESSION_BINDING_REGISTRATION",
-    "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
-    "PCF_UE_BINDING_REGISTRATION",
-    "PCF_UE_BINDING_DEREGISTRATION",
-];
+/// The features of Table 5.8-1 that are about subscriptions: AddSnssaiDnnPair
+/// (feature 6) and ExpTime (feature 8).
+const SUBSCRIPTION_FEATURES: u64 = 0x20 | 0x80;
+
+/// The S-NSSAI and DNN pairs of a `BsfSubscription` that asks about PDU sessions
+/// (#3012), each once.
+fn subscription_pairs(
+    doc: &serde_json::Value,
+) -> Result<Vec<notify::SnssaiDnnPair>, Box<SbiResponse>> {
+    let refuse = |what: &str, cause| Box::new(send_bad_request(what, Some(cause)));
+    let more = match doc.get("addSnssaiDnnPairs") {
+        None => &[][..],
+        Some(more) => more
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| refuse("addSnssaiDnnPairs is not an array", "OPTIONAL_IE_INCORRECT"))?,
+    };
+    let Some(first) = doc.get("snssaiDnnPairs") else {
+        return Err(refuse(
+            "events about PDU sessions need an S-NSSAI and DNN pair in snssaiDnnPairs",
+            "MANDATORY_IE_MISSING",
+        ));
+    };
+    let mut pairs = Vec::new();
+    let named = std::iter::once(("snssaiDnnPairs", "MANDATORY_IE_INCORRECT", first));
+    let more = more
+        .iter()
+        .map(|v| ("addSnssaiDnnPairs", "OPTIONAL_IE_INCORRECT", v));
+    for (name, cause, v) in named.chain(more) {
+        let pair = notify::SnssaiDnnPair::parse(v)
+            .map_err(|what| refuse(&format!("{name}: {what} is missing or not valid"), cause))?;
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    Ok(pairs)
+}
 
 /// Parse and validate a `BsfSubscription` (TS 29.521 §4.2.6.2).
 ///
@@ -1399,10 +1359,17 @@ fn parse_bsf_subscription(
         )));
     }
 
-    let mut events = Vec::new();
+    let mut events: Vec<String> = Vec::new();
     for e in events_json.expect("checked above") {
         match e.as_str() {
-            Some(s) if !s.is_empty() => events.push(s.to_string()),
+            // `BsfEvent` may have more values in a later release, so one that is not
+            // known is no error. It is left out of the answer: the consumer sees that
+            // it will not be told (#3014).
+            Some(s) if !s.is_empty() => {
+                if notify::EVENTS.contains(&s) && !events.iter().any(|e| e == s) {
+                    events.push(s.to_string());
+                }
+            }
             _ => {
                 return Err(Box::new(nextgcore_sbi::server::send_bad_request(
                     "events members must be non-empty BsfEvent strings",
@@ -1411,28 +1378,42 @@ fn parse_bsf_subscription(
             }
         }
     }
-    // An UNRECOGNISED token is not rejected: `BsfEvent` is an anyOf over the enum
-    // plus a free-form string, so an unknown value is forward-compatibility with a
-    // later release. Only a subscription with NOTHING this BSF can emit is
-    // refused, because it could never fire.
-    if !events
-        .iter()
-        .any(|e| BSF_REPORTABLE_EVENTS.contains(&e.as_str()))
-    {
+    if events.is_empty() {
         return Err(Box::new(nextgcore_sbi::server::send_bad_request(
             &format!(
-                "none of the requested events {events:?} can be reported by this BSF; \
-                 reportable events are {BSF_REPORTABLE_EVENTS:?}"
+                "none of the requested events can be reported by this BSF; reportable events \
+                 are {:?}",
+                notify::EVENTS
             ),
             Some("EVENT_NOT_SUPPORTED"),
         )));
     }
+    let gpsi = match doc.get("gpsi") {
+        None => None,
+        Some(serde_json::Value::String(gpsi)) if !gpsi.is_empty() => Some(gpsi.clone()),
+        Some(_) => {
+            return Err(Box::new(send_bad_request(
+                "gpsi is not a string",
+                Some("OPTIONAL_IE_INCORRECT"),
+            )))
+        }
+    };
+    let pairs = if events.iter().any(|e| notify::needs_pair(e)) {
+        subscription_pairs(&doc)?
+    } else {
+        Vec::new()
+    };
 
     // #2084, TS 29.521 Table 5.6.2.4-1: a suggested `expiry` is confirmed no later
     // than [`timer::defaults::SUBSCRIPTION_VALIDITY`] from now ("the confirmed expiry
     // time shall be less than or equal to the expiry time suggested in the request"),
     // and the confirmed one is what the response carries and the BSF keeps.
     let mut doc = doc.clone();
+    doc["events"] = serde_json::json!(events);
+    if let Some(asked) = doc.get("suppFeat").and_then(|v| v.as_str()) {
+        let asked = u64::from_str_radix(asked, 16).unwrap_or(0);
+        doc["suppFeat"] = serde_json::json!(format!("{:x}", asked & SUBSCRIPTION_FEATURES));
+    }
     let mut expiry = doc.get("expiry").and_then(|v| v.as_str()).map(String::from);
     if let Some(suggested) = expiry
         .as_deref()
@@ -1467,6 +1448,8 @@ fn parse_bsf_subscription(
         notif_uri: notif_uri.to_string(),
         notif_corre_id: notif_corre_id.expect("checked above").to_string(),
         supi: supi.expect("checked above").to_string(),
+        gpsi,
+        pairs,
         events,
         expiry,
         raw: doc,
@@ -1628,67 +1611,74 @@ fn split_notify_uri(uri: &str) -> Option<(String, u16, String)> {
     Some((host, port, path.to_string()))
 }
 
-/// POST a `BsfNotification` to every subscription that wants `event` for `supi`
-/// (TS 29.521 §4.2.6.3).
+/// Tell the subscribers what has happened to the PDU session bindings since the last
+/// call (TS 29.521 §4.2.8.2). Called after every change of the table; the change
+/// itself was written down with it.
 ///
-/// Fire-and-forget per subscriber: a subscriber that is down must not add latency
-/// to, or fail, the binding CRUD that produced the event. Nothing was emitted at
-/// all before #98, so even a subscriber that existed received nothing.
-fn spawn_bsf_notifications(
-    event: &str,
-    supi: Option<&str>,
-    binding_id: &str,
-    info: serde_json::Value,
-) {
-    let ctx = context::bsf_self();
-    let subs = match ctx.read() {
-        Ok(c) => c.subscriptions_wanting(event, supi),
+/// It does not wait: a consumer that is down must not hold up the PCF.
+pub(crate) fn send_session_events() {
+    let start = match context::bsf_self().read() {
+        Ok(c) => c.queue_session_events(),
         Err(_) => return,
     };
-    if subs.is_empty() {
-        return;
+    for sub_id in start {
+        tokio::spawn(send_notifications(sub_id));
     }
-    log::info!(
-        "Nbsf_Management {event} for binding {binding_id}: notifying {} subscriber(s)",
-        subs.len()
-    );
-    for sub in subs {
-        // BsfNotification's oneOf: either `bindingIds` alone, or `notifCorreId`
-        // AND `eventNotifs` together. The second form is emitted, so BOTH members
-        // are always present — sending eventNotifs without notifCorreId would
-        // satisfy neither branch of the oneOf.
-        let mut event_notif = serde_json::json!({ "event": event });
-        if let Some(obj) = event_notif.as_object_mut() {
-            if let Some(extra) = info.as_object() {
-                for (k, v) in extra {
-                    obj.insert(k.clone(), v.clone());
-                }
-            }
+}
+
+/// Tell the subscribers about a UE binding.
+fn send_ue_event(event: &str, binding: &context::PcfUeBinding) {
+    let ctx = context::bsf_self();
+    let Ok(ctx) = ctx.read() else { return };
+    for sub in ctx.subscriptions_wanting(event, binding.supi.as_deref()) {
+        if sub.is_for_gpsi(binding.gpsi.as_deref())
+            && ctx.queue_events(&sub.sub_id, vec![ue_event(event, binding)])
+        {
+            tokio::spawn(send_notifications(sub.sub_id));
         }
-        let body = serde_json::json!({
-            "notifCorreId": sub.notif_corre_id,
-            "eventNotifs": [event_notif],
-        });
-        let uri = sub.notif_uri.clone();
-        let sub_id = sub.sub_id.clone();
-        tokio::spawn(async move {
-            let Some((host, port, path)) = split_notify_uri(&uri) else {
-                log::warn!(
-                    "subscription {sub_id}: unusable notifUri {uri}",
-                    uri = nextgcore_sbi::log_redact::redact_last_segment(&uri)
-                );
-                // #2084: it can never be delivered, so it counts as a failure.
-                if let Ok(c) = context::bsf_self().read() {
-                    c.note_notification(&sub_id, false);
-                }
-                return;
-            };
+    }
+}
+
+/// Send the notifications that wait for `sub_id`, one after the other, until there is
+/// none.
+async fn send_notifications(sub_id: String) {
+    let next = || {
+        let ctx = context::bsf_self();
+        let ctx = ctx.read().ok()?;
+        ctx.next_notification(&sub_id)
+    };
+    while let Some((sub, events)) = next() {
+        send_notification(&sub, events).await;
+    }
+}
+
+async fn send_notification(sub: &context::BsfSubscription, events: Vec<serde_json::Value>) {
+    let sub_id = &sub.sub_id;
+    let shown = nextgcore_sbi::log_redact::redact_last_segment(&sub.notif_uri);
+    let names: Vec<&str> = events.iter().filter_map(|e| e["event"].as_str()).collect();
+    log::info!(
+        "Nbsf_Management subscription {sub_id}: notifying {}",
+        names.join(", ")
+    );
+    // BsfNotification's oneOf: either `bindingIds` alone, or `notifCorreId` and
+    // `eventNotifs` together.
+    let body = serde_json::json!({
+        "notifCorreId": sub.notif_corre_id,
+        "eventNotifs": events,
+    });
+    let delivered = match split_notify_uri(&sub.notif_uri) {
+        // #2084: it can never be delivered, so it counts as a failure.
+        None => {
+            log::warn!("subscription {sub_id}: unusable notifUri {shown}");
+            false
+        }
+        Some((host, port, path)) => {
             let client = nextgcore_sbi::client::SbiClient::new(
                 nextgcore_sbi::security::sbi_peer_client_config(&host, port)
                     .with_connect_timeout(Duration::from_secs(2))
                     .with_request_timeout(Duration::from_secs(3)),
             );
-            let delivered = match client
+            match client
                 .notify_json(
                     nextgcore_sbi::callback::Callback::NBSF_MANAGEMENT,
                     &path,
@@ -1698,43 +1688,37 @@ fn spawn_bsf_notifications(
             {
                 Ok(resp) if resp.is_success() => {
                     log::debug!(
-                        "BsfNotification delivered to {uri} for {sub_id} (status {})",
-                        resp.status,
-                        uri = nextgcore_sbi::log_redact::redact_last_segment(&uri)
+                        "BsfNotification delivered to {shown} for {sub_id} (status {})",
+                        resp.status
                     );
                     true
                 }
                 Ok(resp) => {
                     log::warn!(
-                        "BsfNotification to {uri} for {sub_id} answered {}",
-                        resp.status,
-                        uri = nextgcore_sbi::log_redact::redact_last_segment(&uri)
+                        "BsfNotification to {shown} for {sub_id} answered {}",
+                        resp.status
                     );
                     false
                 }
                 Err(e) => {
-                    log::warn!(
-                        "BsfNotification to {uri} for {sub_id} failed: {e}",
-                        uri = nextgcore_sbi::log_redact::redact_last_segment(&uri)
-                    );
+                    log::warn!("BsfNotification to {shown} for {sub_id} failed: {e}");
                     false
                 }
-            };
-            // #2084: a consumer that stopped answering loses its subscription after
-            // MAX_NOTIFY_FAILURES in a row, rather than keeping it for good.
-            let removed = context::bsf_self()
-                .read()
-                .map(|c| c.note_notification(&sub_id, delivered))
-                .unwrap_or(false);
-            if removed {
-                log::warn!(
-                    "Nbsf_Management subscription {sub_id} removed: {} notifications in a \
-                     row to {uri} failed",
-                    context::MAX_NOTIFY_FAILURES,
-                    uri = nextgcore_sbi::log_redact::redact_last_segment(&uri)
-                );
             }
-        });
+        }
+    };
+    // #2084: a consumer that stopped answering loses its subscription after
+    // MAX_NOTIFY_FAILURES in a row, rather than keeping it for good.
+    let removed = context::bsf_self()
+        .read()
+        .map(|c| c.note_notification(sub_id, delivered))
+        .unwrap_or(false);
+    if removed {
+        log::warn!(
+            "Nbsf_Management subscription {sub_id} removed: {} notifications in a row to \
+             {shown} failed",
+            context::MAX_NOTIFY_FAILURES
+        );
     }
 }
 
@@ -1881,10 +1865,8 @@ async fn handle_pcf_binding_delete(binding_id: &str, request: &SbiRequest) -> Sb
             }
         }))
     });
-    // The session is taken out by the removal itself: the notification identifies
-    // the binding that went away.
-    let sess = match removed {
-        Some(Ok(Some(sess))) => sess,
+    match removed {
+        Some(Ok(Some(_))) => {}
         Some(Err(refused)) => return *refused,
         Some(Ok(None)) | None => {
             return send_not_found(
@@ -1892,19 +1874,11 @@ async fn handle_pcf_binding_delete(binding_id: &str, request: &SbiRequest) -> Sb
                 Some("BINDING_NOT_FOUND"),
             )
         }
-    };
+    }
     // Guard dropped above; unpersist off-thread.
     context::unpersist_binding_async(binding_id.to_string()).await;
     log::info!("PCF Binding {binding_id} deleted");
-    // #98 / TS 29.521 §4.2.6.3: the deregistration half. Emitted after the removal
-    // has actually happened, so a subscriber is never told a binding is gone while
-    // it is still discoverable.
-    spawn_bsf_notifications(
-        "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
-        sess.supi.as_deref(),
-        binding_id,
-        pdu_session_event_info(&sess),
-    );
+    send_session_events();
     SbiResponse::with_status(204)
 }
 
@@ -2204,6 +2178,8 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
     };
 
     context::persist_binding_async(sess.clone()).await;
+    // A patch may have moved it to another UE, S-NSSAI or DNN.
+    send_session_events();
 
     log::info!("PCF Binding {binding_id} updated");
 
@@ -2390,16 +2366,7 @@ async fn handle_pcf_ue_binding_create(request: &SbiRequest) -> SbiResponse {
 
     log::info!("PCF UE Binding created (id={binding_id})");
 
-    // #98: the UE-binding half of the event surface. `pcfForUeInfo` rather than
-    // `pcfForPduSessInfos`, because BsfEventNotification models the two binding
-    // kinds with different members and using one for the other would misreport
-    // which resource changed.
-    spawn_bsf_notifications(
-        "PCF_UE_BINDING_REGISTRATION",
-        supi,
-        &binding_id,
-        ue_binding_event_info(&binding),
-    );
+    send_ue_event(notify::UE_REGISTERED, &binding);
 
     SbiResponse::with_status(201)
         .with_header(
@@ -2477,12 +2444,7 @@ async fn handle_pcf_ue_binding_delete(binding_id: &str, request: &SbiRequest) ->
     match removed {
         Some(removed) => {
             log::info!("PCF UE Binding {binding_id} deleted");
-            spawn_bsf_notifications(
-                "PCF_UE_BINDING_DEREGISTRATION",
-                removed.supi.as_deref(),
-                binding_id,
-                ue_binding_event_info(&removed),
-            );
+            send_ue_event(notify::UE_DEREGISTERED, &removed);
             SbiResponse::with_status(204)
         }
         None => send_not_found(
@@ -3116,6 +3078,9 @@ async fn run_event_loop_async(bsf_sm: &mut BsfSmContext, shutdown: Arc<AtomicBoo
                 .map(|context| context.sweep_expired(now))
                 .unwrap_or_default()
         };
+        // These, those a PCF called invalid (`stale`), and whatever a request that was
+        // dropped half-way has left.
+        send_session_events();
         for binding_id in swept {
             context::unpersist_binding_async(binding_id).await;
         }
@@ -3374,6 +3339,24 @@ mod tests {
         assert_eq!(plain["nfType"], "BSF");
         assert_eq!(plain["nfStatus"], "REGISTERED");
         assert_eq!(plain["nfInstanceId"], "bsf-test-instance");
+    }
+
+    /// #3017: every consumer of TS 29.521 §4.1.3.2 may use the service, in the profile
+    /// the NRF decides about tokens with.
+    #[test]
+    fn each_consumer_of_the_specification_is_allowed_3017() {
+        let profile = bsf_nf_profile_json("bsf-test-instance", "10.45.0.17", 7777, false);
+        for allowed in [&profile, &profile["nfServices"][0]] {
+            let allowed = allowed["allowedNfTypes"]
+                .as_array()
+                .expect("allowedNfTypes");
+            for consumer in ["PCF", "NEF", "AF", "NWDAF", "TSCTSF", "MBSF", "5G_DDNMF"] {
+                assert!(
+                    allowed.contains(&json!(consumer)),
+                    "{consumer}: {allowed:?}"
+                );
+            }
+        }
     }
 
     /// #392: the typed self instance `bsf_sbi_open` publishes and the registered
@@ -5006,6 +4989,7 @@ mod tests {
         ];
         let mut doc = bsf_sub_doc("http://127.0.0.1:9/notify", supi, &events);
         doc["eventNotifs"] = json!("not from the consumer");
+        doc["snssaiDnnPairs"]["snssai"]["sd"] = json!("010203");
         let subscribe = async || {
             let resp = client
                 .post_json("/nbsf-management/v1/subscriptions", &doc)
@@ -5484,6 +5468,7 @@ mod tests {
             "notifCorreId": "corr-98",
             "supi": supi,
             "events": events,
+            "snssaiDnnPairs": {"dnn": "internet", "snssai": {"sst": 1}},
         })
     }
 
@@ -6368,10 +6353,10 @@ mod tests {
                 notif_uri: "http://127.0.0.1:1/bsf-notify".to_string(),
                 notif_corre_id: "corr-2084".to_string(),
                 supi: supi.to_string(),
-                events: vec!["PCF_PDU_SESSION_BINDING_REGISTRATION".to_string()],
+                events: vec![notify::UE_REGISTERED.to_string()],
                 expiry: None,
                 raw: json!({}),
-                owner: None,
+                ..Default::default()
             }))
             .unwrap_or(false));
         let held = || {
@@ -6381,11 +6366,12 @@ mod tests {
                 .unwrap_or(false)
         };
         for _ in 0..context::MAX_NOTIFY_FAILURES {
-            spawn_bsf_notifications(
-                "PCF_PDU_SESSION_BINDING_REGISTRATION",
-                Some(supi),
-                "2084",
-                json!({}),
+            send_ue_event(
+                notify::UE_REGISTERED,
+                &context::PcfUeBinding {
+                    supi: Some(supi.to_string()),
+                    ..Default::default()
+                },
             );
             // One at a time, so each failure is counted before the next is sent.
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -6533,10 +6519,10 @@ mod tests {
             400
         );
 
-        // A subscription naming only events this BSF cannot emit is refused,
+        // A subscription naming only events this BSF does not know is refused,
         // because it could never fire...
         let mut doc = full.clone();
-        doc["events"] = json!(["SNSSAI_DNN_BINDING_REGISTRATION"]);
+        doc["events"] = json!(["A_FUTURE_EVENT"]);
         assert_eq!(
             client
                 .post_json("/nbsf-management/v1/subscriptions", &doc)
@@ -6561,156 +6547,10 @@ mod tests {
         server.stop().await.expect("server stops");
     }
 
-    /// #98 criterion 4: subscribe → register → **notify** round-trip, and
-    /// deregister too, observed at a real stub callback.
-    ///
-    /// Drives the real binding handlers through the real router and reads what
-    /// arrives at the consumer, rather than asserting the notifier was called.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn subscribe_register_deregister_delivers_notifications() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
-        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
-        let (server, client) = start_bsf().await;
-
-        // A stub consumer that records every BsfNotification. Handed back so the
-        // caller keeps the listener alive, and polled until the port accepts.
-        let recorded: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = Arc::clone(&recorded);
-        let (cb_listener, cb_addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
-        let cb = SbiServer::on_listener(NextgcoreSbiServerConfig::new(cb_addr), cb_listener);
-        cb.start(move |req: SbiRequest| {
-            let sink = Arc::clone(&sink);
-            async move {
-                nextgcore_sbi::test_support::assert_callback(
-                    &req,
-                    Some("Nbsf_Management_myNotification"),
-                );
-                if let Some(body) = req.http.content.as_deref() {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
-                        sink.lock().unwrap_or_else(|e| e.into_inner()).push(v);
-                    }
-                }
-                SbiResponse::with_status(204)
-            }
-        })
-        .await
-        .expect("callback server starts");
-        for _ in 0..200 {
-            if tokio::net::TcpStream::connect(cb_addr).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let notif_uri = format!("http://127.0.0.1:{}/bsf-notify", cb_addr.port());
-
-        let supi = "imsi-001010000000099";
-        let resp = client
-            .post_json(
-                "/nbsf-management/v1/subscriptions",
-                &bsf_sub_doc(
-                    &notif_uri,
-                    supi,
-                    &[
-                        "PCF_PDU_SESSION_BINDING_REGISTRATION",
-                        "PCF_PDU_SESSION_BINDING_DEREGISTRATION",
-                    ],
-                ),
-            )
-            .await
-            .expect("POST subscription");
-        assert_eq!(resp.status, 201);
-
-        // Register a binding for that SUPI.
-        let resp = client
-            .post_json(
-                "/nbsf-management/v1/pcfBindings",
-                &json!({
-                    "supi": supi,
-                    "ipv4Addr": "10.98.0.1",
-                    "dnn": "internet",
-                    "snssai": {"sst": 98},
-                    "pcfFqdn": "pcf98.example.com",
-                    "pcfIpEndPoints": [{"ipv4Address": "10.0.0.98", "port": 7777}],
-                    // An expiry IS supplied so the assertion below is anchored:
-                    // without one, `sess.expiry` is None and "no expiry in the
-                    // response" would hold even with the bespoke insertion
-                    // restored. The revert pass caught exactly that.
-                    "expiry": "2030-01-01T00:00:00Z"
-                }),
-            )
-            .await
-            .expect("POST binding");
-        assert_eq!(resp.status, 201);
-        let created: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        // #98: the bespoke non-spec `expiry` is gone from PcfBinding responses —
-        // TS 29.521 puts `expiry` on the SUBSCRIPTION resource, not on PcfBinding.
-        // The value is still honoured for the TTL timer, just not emitted here.
-        assert!(
-            created.get("expiry").is_none(),
-            "PcfBinding has no `expiry` in TS 29.521; got {created}"
-        );
-        let binding_id = resp
-            .http
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-            .and_then(|(_, v)| v.rsplit('/').next().map(str::to_string))
-            .expect("Location");
-
-        let mut got = Vec::new();
-        for _ in 0..150 {
-            got = recorded.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if !got.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(got.len(), 1, "registration must notify the subscriber once");
-        let n = &got[0];
-        // BsfNotification's oneOf: notifCorreId AND eventNotifs together.
-        assert_eq!(n["notifCorreId"], "corr-98");
-        let evs = n["eventNotifs"].as_array().expect("eventNotifs array");
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0]["event"], "PCF_PDU_SESSION_BINDING_REGISTRATION");
-        // The binding identity, so a consumer can tell WHICH PCF now serves it.
-        assert_eq!(evs[0]["pcfForPduSessInfos"][0]["dnn"], "internet");
-        assert_eq!(evs[0]["pcfForPduSessInfos"][0]["snssai"]["sst"], 98);
-        assert_eq!(
-            evs[0]["pcfForPduSessInfos"][0]["pcfFqdn"],
-            "pcf98.example.com"
-        );
-
-        // Deregister -> the second notification.
-        let resp = client
-            .delete(&format!("/nbsf-management/v1/pcfBindings/{binding_id}"))
-            .await
-            .expect("DELETE binding");
-        assert_eq!(resp.status, 204);
-        let mut got = Vec::new();
-        for _ in 0..150 {
-            got = recorded.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if got.len() >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(got.len(), 2, "deregistration must notify too");
-        assert_eq!(
-            got[1]["eventNotifs"][0]["event"],
-            "PCF_PDU_SESSION_BINDING_DEREGISTRATION"
-        );
-
-        cb.stop().await.expect("callback stops");
-        server.stop().await.expect("server stops");
-    }
-
     /// Closes the #98 verification ceiling for the UE-BINDING half of the event
     /// surface.
     ///
-    /// `subscribe_register_deregister_delivers_notifications` above proves the
+    /// `tests/subscribed_events.rs` proves the
     /// PDU-session pair end-to-end against a stub consumer. The UE-binding pair was
     /// wired and its SUPI/event matching covered, but NOTHING observed a
     /// `PCF_UE_BINDING_REGISTRATION` or `_DEREGISTRATION` notification arriving —
@@ -6871,7 +6711,7 @@ mod tests {
                 events: vec!["PCF_PDU_SESSION_BINDING_REGISTRATION".to_string()],
                 expiry: None,
                 raw: json!({}),
-                owner: None,
+                ..Default::default()
             });
         }
         let wanting = |event: &str, supi: Option<&str>| {
