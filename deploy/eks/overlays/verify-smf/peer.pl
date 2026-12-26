@@ -1225,6 +1225,44 @@ sub case_log_identities {
         pei => scalar(grep { /3540910000033230/ } @lines), names => scalar keys %name);
 }
 
+# Two EASDFs. When the session ends, the NRF prefers the one without its DNS context, and the other
+# one is overloaded once.
+sub case_dns_delete {
+    my (%priority, @answers) = (easdf => 1, easdf2 => 2);
+    for my $name (keys %priority) {
+        role($name => sub { my ($r) = @_;
+            return $r->{path} =~ m{/of-$name$} ? shift @answers // [204] : [404, { status => 404 }] if $r->{method} eq 'DELETE';
+            return [201, { easdfIpv4Addr => '192.0.2.53' }, 'location', at($name) . "/neasdf-dnscontext/v1/dns-contexts/of-$name"];
+        });
+    }
+    role(nrf => sub { my ($r) = @_;
+        return [201, $r->{json}] if $r->{method} eq 'PUT';
+        return [204] unless $r->{path} =~ m{/nf-instances\?};
+        my %id = (easdf => '30500000-0000-4000-8000-000000000001', easdf2 => '30500000-0000-4000-8000-000000000002');
+        my ($only) = $r->{path} =~ /target-nf-instance-id=([^&]+)/;
+        my @listed = $r->{path} =~ /target-nf-type=EASDF/ ? grep { !$only || $only eq $id{$_} } sort { $priority{$a} <=> $priority{$b} } keys %id : ();
+        return [200, { validityPeriod => 1, nfInstances => [map { {
+            nfInstanceId => $id{$_}, nfType => 'EASDF', nfStatus => 'REGISTERED', priority => $priority{$_},
+            ipv4Addresses => ['127.0.0.1'], nfServices => [{ serviceInstanceId => 'a', serviceName => 'neasdf-dnscontext',
+                scheme => 'http', nfServiceStatus => 'REGISTERED', versions => [{ apiVersionInUri => 'v1', apiFullVersion => '1.0.0' }],
+                ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$_}{port} }] }] } } @listed] }];
+    });
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n", SMF_EASDF => 1, SMF_EASDF_EDGE_FQDN => '*.edge.example.com');
+    my $count = sub { my ($method) = @_;
+        return join '/', map { scalar grep { $_->{method} eq $method } seen($_, qr{/dns-contexts}) } qw(easdf easdf2);
+    };
+    my $s = session(3050, 5);
+    show(created => $count->('POST'));
+    %priority = (easdf => 2, easdf2 => 1);
+    @answers = ([503]);
+    my $r = release($s);
+    run(5, sub { $count->('DELETE') ne '0/0' });
+    show(release => $r->{status}, deletes => $count->('DELETE'));
+    # The SMF tries again every 30 s.
+    run(70, sub { $count->('DELETE') eq '2/0' });
+    show(again => $count->('DELETE'));
+}
+
 # An EASDF that knows only the bodies of TS 29.556, and tells of a DNS response.
 sub dns_of { # the DNS servers in an accept, container 000DH of the IE 7BH
     my ($call) = @_;

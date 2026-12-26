@@ -66,6 +66,8 @@ fn happens(supi: &str) {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_subscription_ends_when_its_options_say_2719() {
+    // The sessions of other tests would be reported, too.
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _g = event_exposure::lock_store();
     event_exposure::clear_for_test();
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
