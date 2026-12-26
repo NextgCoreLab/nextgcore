@@ -2292,6 +2292,25 @@ pub async fn call_smf_deactivate_up_connection(
     Ok(())
 }
 
+/// Have the SMF release a PDU session that the subscription does not allow any more, and tell
+/// the UE (TS 29.502 §5.2.2.3.20, TS 23.502 §4.3.4.2 step 1f).
+pub async fn call_smf_release_by_subscription(
+    smf: &DialledSmf,
+    sm_context_ref: &str,
+) -> SbiResult<()> {
+    let body = serde_json::json!({ "release": true, "cause": "REL_DUE_TO_SUBSCRIPTION_CHANGE" });
+    let path = smf.path(sm_context_ref, "modify");
+    let request =
+        SbiRequest::post(&path).with_body(body.to_string(), content_type::APPLICATION_JSON);
+    let response = send_sm_context_request(smf, request)
+        .await
+        .map_err(|e| SbiError::RequestFailed(format!("SMF release request failed: {e}")))?;
+    if !response.is_success() {
+        return Err(sm_context_update_failure("SMF release request", &response));
+    }
+    Ok(())
+}
+
 /// #2309: the error for an SMF's non-success `response` to the SM context update
 /// `what`: [`sm_context_lost`]'s, else [`status_failure`].
 fn sm_context_update_failure(what: &str, response: &SbiResponse) -> SbiError {
@@ -5403,15 +5422,16 @@ pub struct AmDataResponse {
 }
 
 /// #1748: the `AccessAndMobilitySubscriptionData` members (TS 29.503 §6.1.6.2.4) this
-/// AMF acts on, i.e. the ones `parse_am_data` reads. A data change notification
+/// AMF acts on when they change. A data change notification
 /// (TS 29.503 §5.2.2.5.2) that changes any other member is refused as a whole, so
 /// the UDM is never told a change was applied that the AMF ignored.
-pub const AM_DATA_APPLIED_MEMBERS: [&str; 5] = [
+pub const AM_DATA_APPLIED_MEMBERS: [&str; 6] = [
     "subscribedUeAmbr",
     "gpsis",
     "mpsPriority",
     "mcsPriority",
     "nssai",
+    crate::operator_barring::MEMBER,
 ];
 
 /// #1748: the whole am-data body, kept so a data change notification can tell a

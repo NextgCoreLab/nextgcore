@@ -200,6 +200,20 @@ impl Told {
 /// notification finds what it is about. It does not wait for the consumers (#2776): one
 /// that is down delays neither the UECM operation nor another consumer.
 pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> Told {
+    notify_ue_context(supi, event, true).await
+}
+
+/// The change of the AMF context of `supi` by the registration `body`. An AMF that says that
+/// the UE is not reachable reports itself when it is (TS 29.503 §5.3.2.2.2 step 2a). For
+/// `UNKNOWN` the operator decides, and this UDM reports nothing either.
+pub async fn notify_amf_registration(supi: &str, event: UeContextEvent, body: &Value) -> Told {
+    let indicated = body.get("ueReachableInd").and_then(Value::as_str);
+    let reachable = !matches!(indicated, Some("NOT_REACHABLE" | "UNKNOWN"));
+    notify_ue_context(supi, event, reachable).await
+}
+
+/// [`notify_ue_context_change`], to the subscribers of events only with `to_ee`.
+async fn notify_ue_context(supi: &str, event: UeContextEvent, to_ee: bool) -> Told {
     if !notifications_enabled() {
         log::debug!("{NOTIFY_DISABLE_ENV} is set; not notifying for {supi} ({event:?})");
         return Told::default();
@@ -209,7 +223,11 @@ pub async fn notify_ue_context_change(supi: &str, event: UeContextEvent) -> Told
     let (sdm_subs, ee_subs, serving_amf) = match ctx.read() {
         Ok(context) => (
             context.sdm_subscriptions_for_supi(supi),
-            context.ee_subscriptions_for_supi(supi),
+            if to_ee {
+                context.ee_subscriptions_for_supi(supi)
+            } else {
+                Vec::new()
+            },
             context
                 .ue_find_by_supi(supi)
                 .and_then(|ue| ue.amf_instance_id),

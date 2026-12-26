@@ -267,6 +267,18 @@ At a registration the AMF creates an AM policy association at the PCF (TS 29.507
 
 A policy update with a member that the AMF cannot apply is answered `400`, and nothing of it is applied. In the answer to a create or update such a member is left out with a warning. That is so for an area given by an `areaCode` or by a maximum number of tracking areas.
 
+## Operator determined barring
+
+The AMF acts on `odbPacketServices` of the UE's Access and Mobility Subscription data (#2973).
+
+| Value | What the AMF does |
+|---|---|
+| `ALL_PACKET_SERVICES` | Refuses a registration, and deregisters a UE that is registered when the bar is set. The 5GMM cause is #11 for a roaming UE and #15 in the home network. |
+| `ROAMER_ACCESS_VPLMN_AP` | Has the PDU sessions of a roaming UE released when the bar is set. The SMF refuses new ones. |
+| `ROAMER_ACCESS_HPLMN_AP` | Nothing: this core has no home routed PDU sessions. |
+
+A UE that has a PDU session for emergency services, or is registered for them, is not deregistered by the network, for whatever reason. Its other PDU sessions are released (TS 23.502 §4.2.2.3.3). The AMF does not deregister it later when the emergency session ends. A bar then refuses its next registration update.
+
 ## Location services
 
 - **Reaching a UE (#2827, #2828).** `Namf_MT` EnableUEReachability, and `Namf_Location` ProvideLocationInfo with `reqCurrentLoc`, page a CM-IDLE UE and answer when it is back, or when the paging has ended (25 s with the default T3513, 30 s at most). Requests for one UE at the same time share the page. EnableUEReachability answers 504 `UE_NOT_RESPONDING` when the UE does not come back, and `UE_NOT_REACHABLE` when it cannot be paged. ProvideLocationInfo then gives the last known location with `currentLoc: false`, as it does for a CM-CONNECTED UE: the AMF does not ask the gNB for a location (#2684).

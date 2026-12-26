@@ -895,6 +895,9 @@ pub struct PendingNetworkDereg {
     /// value to keep this container decoupled from `gmm_build::GmmCause`. The
     /// UDM-triggered path passes `None` per TS 23.502 §4.2.2.3.3.
     pub gmm_cause: Option<u8>,
+    /// The UE stays registered, and only its PDU sessions are released, but one for emergency
+    /// services.
+    pub sessions_only: bool,
     /// The UE moved to another AMF with its context: nothing is deregistered, and only what
     /// this names is ended. The rest of the item is not used then.
     pub moved: Option<MovedAway>,

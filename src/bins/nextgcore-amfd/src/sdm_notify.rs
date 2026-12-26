@@ -588,7 +588,7 @@ mod tests {
             ),
             (json!({"gpsis": ["msisdn-222222"]}), "dropped"),
             (
-                json!({"gpsis": ["msisdn-222222"], "rfspIndex": 7, "odbPacketServices": "ALL"}),
+                json!({"gpsis": ["msisdn-222222"], "rfspIndex": 7, "ratRestrictions": ["NR"]}),
                 "added",
             ),
         ] {

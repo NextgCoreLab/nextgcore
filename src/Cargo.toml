@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
 # The patched sctp-proto (#467) is a [patch.crates-io] path crate, not a member;
-# excluded so its own tests and lints are not counted as this workspace's.
-exclude = ["vendor/sctp-proto", "fuzz"]
+# excluded so its own tests and lints are not counted as this workspace's. The
+# patched rtc-dtls (#2688) likewise; it is a plain path dependency.
+exclude = ["vendor/sctp-proto", "vendor/rtc-dtls", "fuzz"]
 
 members = [
     # Library crates (mirrors lib/)
@@ -171,6 +172,9 @@ diameter-rs = "0.5"            # Diameter protocol (AAA)
 
 # Pure Rust SCTP (userspace over UDP - no C dependencies)
 sctp-proto = "0.6"             # SCTP protocol (same as nextgsim for wire compatibility)
+# DTLS 1.2 for N2 (#2688), patched: vendor/rtc-dtls/HOME.md. A path, not a
+# [patch.crates-io] entry: a project that takes nextgcore-sctp by git rev gets it too.
+rtc-dtls = { path = "vendor/rtc-dtls" }
 
 # Testing
 proptest = "1.4"

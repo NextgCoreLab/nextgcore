@@ -9148,10 +9148,14 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
         let nothing_else = n2_sm_info_type.is_empty()
             && req_body["upCnxState"].is_null()
             && req_body["n1SmMsg"].is_null()
-            && req_body["hoState"].is_null();
+            && req_body["hoState"].is_null()
+            && req_body["release"].is_null();
         if nothing_else {
             return SbiResponse::with_status(204);
         }
+    }
+    if req_body["release"].as_bool() == Some(true) {
+        return release_for_amf(sm_context_ref, req_body["cause"].as_str());
     }
     // #78 / TS 29.502 §5.2.2.3.4: `hoState` drives the N2 handover state machine
     // and was never read (grep found no occurrence in this file before #78).
@@ -15567,14 +15571,12 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         policy::plmn_ref(&binding.nsac_plmn),
     )
     .await;
-    // #2973: a bar ends the sessions too, but an emergency one.
-    if matches!(read, Err(udm::SmDataError::Barred)) && !binding.emergency {
-        let cause = policy::gsm_cause::OPERATOR_DETERMINED_BARRING;
-        start_network_release(
-            sm_context_ref,
-            &binding,
-            cause,
-            "the operator bars packet services",
+    // #2973: the AMF alone releases the sessions of a UE that is barred now (TS 29.503 Table
+    // 6.1.6.2.8-1, NOTE 2).
+    if matches!(read, Err(udm::SmDataError::Barred)) {
+        log::info!(
+            "ref={sm_context_ref}: the operator bars packet services: the session is the AMF's \
+             to release"
         );
         return SbiResponse::with_status(204);
     }
@@ -15802,6 +15804,23 @@ fn handle_sm_policy_terminate(sm_context_ref: &str, request: &SbiRequest) -> Sbi
         gsm_cause_of_policy_release(cause.as_deref()),
         &format!("the PCF ends it, cause {cause:?}"),
     );
+    SbiResponse::with_status(204)
+}
+
+/// The AMF asks for the release of the session with signalling to the UE (TS 29.502
+/// §5.2.2.3.10 to §5.2.2.3.20, TS 23.502 §4.3.4.2 step 1f). Answered before the release runs.
+fn release_for_amf(sm_context_ref: &str, cause: Option<&str>) -> SbiResponse {
+    if let Some(binding) = lookup_policy_binding(sm_context_ref) {
+        let gsm_cause = match cause {
+            // §5.2.2.3.20: a bar that the operator set.
+            Some("REL_DUE_TO_SUBSCRIPTION_CHANGE") => {
+                policy::gsm_cause::OPERATOR_DETERMINED_BARRING
+            }
+            _ => policy::gsm_cause::REGULAR_DEACTIVATION,
+        };
+        let why = format!("the AMF asks for it, cause {cause:?}");
+        start_network_release(sm_context_ref, &binding, gsm_cause, &why);
+    }
     SbiResponse::with_status(204)
 }
 
@@ -35540,7 +35559,6 @@ mod tests {
 
         report_dl_data_1631(seid, 5).await;
         assert_eq!(seen.lock().unwrap().len(), 1, "the report pages");
-        let token = failure_token_1631(&seen.lock().unwrap()[0], &reference);
         assert!(
             lookup_policy_binding(&reference)
                 .and_then(|b| b.network_paging)
@@ -35557,13 +35575,12 @@ mod tests {
         });
         let _ = handle_sm_context_update(&reference, &ho_update(&reference, body, None)).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert_eq!(seen.lock().unwrap().len(), 1, "no transfer for a release");
-        assert!(
-            lookup_policy_binding(&reference)
-                .and_then(|b| b.network_paging)
-                .is_some_and(|p| p.failure_token.matches(&token)),
-            "the held paging is untouched"
-        );
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the release command, and no paging");
+        assert!(seen[1].to_string().contains("n1MessageContainer"));
+        assert!(!seen[1].to_string().contains("PDU_RES_SETUP_REQ"));
+        let paging = lookup_policy_binding(&reference).and_then(|b| b.network_paging);
+        assert!(paging.is_none(), "the held paging ends with the session");
 
         drop_session_for_retry(&reference);
         amf.stop().await.expect("stop");

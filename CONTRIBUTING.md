@@ -122,6 +122,7 @@ nextgcore/
 │   │   └── ...
 │   ├── tests/               # Mock-based flow tests
 │   ├── fuzz/                # cargo-fuzz targets (own workspace)
+│   ├── vendor/rtc-dtls/     # patched rtc-dtls
 │   └── vendor/sctp-proto/   # patched sctp-proto
 ├── k8s/                     # Kind manifests
 ├── deploy/                  # Helm chart, EKS deployment

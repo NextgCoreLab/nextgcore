@@ -11,7 +11,9 @@ default = ["sctp-proto"]
 # Pure Rust userspace SCTP using sctp-proto (wire-compatible with nextgsim)
 sctp-proto = ["dep:sctp-proto"]
 # Linux kernel SCTP (requires libsctp-dev) - uses native SCTP sockets
-kernel = ["nix", "libc"]
+kernel = ["nix", "libc", "dtls"]
+# DTLS over SCTP (RFC 6083) for N2: the protocol part, without a transport.
+dtls = ["dep:rtc-dtls", "dep:rtc-crypto", "dep:rtc-shared", "dep:rustls", "dep:rustls-pemfile", "dep:x509-parser"]
 
 [dependencies]
 nextgcore-core = { workspace = true }
@@ -29,7 +31,16 @@ tracing = "0.1"
 nix = { version = "0.29", features = ["socket", "net"], optional = true }
 libc = { version = "0.2", optional = true }
 
+# DTLS
+rtc-dtls = { workspace = true, optional = true }
+rtc-crypto = { version = "0.21.5", default-features = false, features = ["crypto-ring"], optional = true }
+rtc-shared = { version = "0.21.5", default-features = false, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
+x509-parser = { version = "0.18.1", optional = true }
+
 [dev-dependencies]
+rcgen = "0.14.8"
 proptest.workspace = true
 env_logger.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

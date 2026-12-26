@@ -1,10 +1,11 @@
 //! What a UE is refused where it is, by the restrictions of its subscription
-//! ([`crate::mobility_restrictions`]): the registration, or the services (TS 23.501
-//! §5.3.4.1.1).
+//! ([`crate::mobility_restrictions`], [`crate::operator_barring`]): the registration, or the
+//! services (TS 23.501 §5.3.4.1.1).
 
 use super::*;
 use crate::gmm_handler::service_type;
 use crate::mobility_restrictions::Restrictions;
+use crate::operator_barring::{self, Bar};
 
 /// The Request types of TS 24.501 §5.4.5.2.5 a) 15): "initial request", "existing PDU
 /// session", "modification request" and "MA PDU request".
@@ -27,6 +28,16 @@ fn unreadable(restrictions: &Restrictions) -> Option<String> {
 
 /// Why `ue`, whose subscription is `am_data`, may not be registered where it is.
 pub(super) fn refusal(ue: &AmfUe, am_data: Option<&serde_json::Value>) -> Option<GmmCause> {
+    if Bar::of(ue, am_data) == Some(Bar::Registration) {
+        let cause = operator_barring::cause(ue);
+        log::warn!(
+            "UE {}: the operator bars its packet services: refusing the registration with 5GMM \
+             #{} (TS 23.015)",
+            ue.id,
+            cause as u8
+        );
+        return Some(cause);
+    }
     let restrictions = Restrictions::of(am_data);
     if let Some(warning) = unreadable(&restrictions) {
         log::warn!("UE {}: {warning}", ue.id);
@@ -60,7 +71,7 @@ pub(super) fn service_request_is_restricted(plain: &[u8]) -> bool {
 
 impl NgapServer {
     /// The PDU sessions of a UE: all, and the ones for emergency services, as PSI bitmaps.
-    fn held_and_emergency_sessions(&self, amf_ue_ngap_id: u64) -> (u16, u16) {
+    pub(super) fn held_and_emergency_sessions(&self, amf_ue_ngap_id: u64) -> (u16, u16) {
         let sessions = {
             let ctx = crate::context::amf_self();
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -89,7 +100,7 @@ impl NgapServer {
     /// Whether it was refused.
     ///
     /// After #15 the UE is still registered and looks for another tracking area (TS 24.501
-    /// §5.5.1.3.5), so only its connection is released. After #27 it is not.
+    /// §5.5.1.3.5), so only its connection is released. After #27 it is not, and a barred one does not stay registered either.
     ///
     /// One with an emergency PDU session is accepted, as registered for emergency services and
     /// with that session only (§5.5.1.3.4).
@@ -112,6 +123,7 @@ impl NgapServer {
         let Some(cause) = refusal(&state.amf_ue, state.amf_ue.am_data.as_ref()) else {
             return Ok(false);
         };
+        let barred = Bar::of(&state.amf_ue, state.amf_ue.am_data.as_ref()).is_some();
         let (_, emergency) = self.held_and_emergency_sessions(amf_ue_ngap_id);
         if emergency != 0 {
             let psi = emergency.trailing_zeros() as u8;
@@ -132,7 +144,7 @@ impl NgapServer {
         }
         let plain = gmm_build::build_registration_reject(cause);
         let reject = self.protect_nas(amf_ue_ngap_id, &plain).unwrap_or(plain);
-        if cause == GmmCause::N1ModeNotAllowed {
+        if barred || cause == GmmCause::N1ModeNotAllowed {
             self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 0)
                 .await?;
             return Ok(true);
