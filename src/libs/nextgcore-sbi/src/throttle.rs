@@ -31,7 +31,7 @@ const MAX_PRODUCERS: usize = 1024;
 /// How a request that was sent ended, as far as overload is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// Any answer but 503 and 429.
+    /// Any answer but 503 and 429, and a 503 with the cause of another error.
     Accepted,
     /// 503 or 429, with its `Retry-After`.
     Rejected(Option<Duration>),
@@ -41,8 +41,19 @@ pub enum Outcome {
 
 impl Outcome {
     /// The outcome an answer stands for.
+    ///
+    /// A 503 is for overload (TS 29.500 §6.4.2.2). An NF that sends it because another NF
+    /// failed it names a cause that is none of congestion and no time to wait. It takes other
+    /// requests, so it must not get less of them (#2931).
     pub fn of(response: &SbiResponse) -> Self {
+        let of_another_error = || {
+            response.http.get_header("Retry-After").is_none()
+                && crate::scp::cause(response).is_some_and(|cause| {
+                    !matches!(cause.as_str(), "NF_CONGESTION" | "NF_SERVICE_CONGESTION")
+                })
+        };
         match response.status {
+            503 if of_another_error() => Self::Accepted,
             429 | 503 => Self::Rejected(
                 response
                     .http
@@ -226,6 +237,33 @@ mod tests {
 
     fn rejected(wait: Option<u64>) -> Outcome {
         Outcome::Rejected(wait.map(Duration::from_secs))
+    }
+
+    /// #2931: what the cause of a 503 says.
+    #[test]
+    fn a_503_for_another_error_is_no_overload_2931() {
+        let of = |cause: Option<&str>, wait: Option<&str>| {
+            let mut answer = SbiResponse::with_status(503);
+            if let Some(cause) = cause {
+                let problem = serde_json::json!({ "status": 503, "cause": cause });
+                answer = answer.with_json_body(&problem).unwrap();
+            }
+            if let Some(wait) = wait {
+                answer = answer.with_header("Retry-After", wait);
+            }
+            Outcome::of(&answer)
+        };
+        assert_eq!(of(Some("SERVICE_UNAVAILABLE"), None), Outcome::Accepted);
+        assert_eq!(of(Some("NF_CONGESTION"), None), rejected(None));
+        assert_eq!(of(Some("NF_SERVICE_CONGESTION"), None), rejected(None));
+        assert_eq!(of(None, None), rejected(None));
+        // It says itself that it is not to be asked.
+        assert_eq!(
+            of(Some("SERVICE_UNAVAILABLE"), Some("3")),
+            rejected(Some(3))
+        );
+        let unavailable = crate::server::send_service_unavailable("UDR unavailable");
+        assert_eq!(Outcome::of(&unavailable), Outcome::Accepted);
     }
 
     /// `n` requests from `from` on, 10 ms apart, to a producer that accepts them or
