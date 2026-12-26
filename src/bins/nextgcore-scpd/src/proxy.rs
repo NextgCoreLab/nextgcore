@@ -903,6 +903,42 @@ fn nrf_unreachable_response(nrf: &str, err: &SbiError) -> SbiResponse {
     )
 }
 
+/// The answer when the NRF answered a discovery request with something else than a
+/// `SearchResult` (TS 29.500 §6.10.8.2).
+///
+/// - 5xx, 429, and any answer that is no refusal: 502 `NF_DISCOVERY_ERROR`.
+/// - 4xx: the refusal is for the consumer, whose discovery headers the NRF got, so it gets
+///   the status, the cause and the `invalidParams`. But 401, 404 and 410 become 400: from
+///   the SCP the consumer would take them for its own token or for its resource.
+fn nrf_refusal_response(answer: &SbiResponse) -> SbiResponse {
+    let refused = (400..=499).contains(&answer.status) && answer.status != 429;
+    if !refused {
+        return problem_response(
+            502,
+            "Bad Gateway",
+            &format!("NRF discovery failed with status {}", answer.status),
+            "NF_DISCOVERY_ERROR",
+        );
+    }
+    let status = match answer.status {
+        401 | 404 | 410 => 400,
+        status => status,
+    };
+    let of_nrf: Option<ProblemDetails> = answer.json_body().ok();
+    let (cause, invalid_params) = of_nrf
+        .map(|problem| (problem.cause, problem.invalid_params))
+        .unwrap_or_default();
+    let mut problem = ProblemDetails::with_status(i32::from(status))
+        .with_title("NF discovery refused")
+        .with_detail(format!(
+            "The NRF refused the discovery with status {}",
+            answer.status
+        ))
+        .with_cause(cause.unwrap_or_else(|| "NF_DISCOVERY_FAILURE".to_string()));
+    problem.invalid_params = invalid_params;
+    SbiResponse::with_status(status).with_problem(&problem)
+}
+
 /// The queries for the producers that the `3gpp-Sbi-Routing-Binding` of a request names,
 /// none without one.
 fn queries_of_binding(request: &SbiRequest) -> Vec<ProducerQuery> {
@@ -966,14 +1002,11 @@ fn endpoint_selection_error_response(
             ),
             "INVALID_API",
         ),
-        // scpd-#211: an empty / unusable SearchResult is a 4xx, not a 502. The
-        // consumer's own discovery criteria matched nothing, so this is its input
-        // that is wrong and retrying cannot help — which is precisely what a 502
-        // (a failure at or beyond the gateway, retry may help) told it instead.
-        // 502 NF_DISCOVERY_FAILURE is now reserved for the NRF *erroring*.
+        // #3067: the discovery headers of the consumer match nothing (TS 29.500
+        // §6.10.8.2). No 404, which would say that its resource does not exist.
         EndpointSelectionError::ServiceNotOffered => problem_response(
-            404,
-            "Not Found",
+            400,
+            "Bad Request",
             &format!("NRF discovery returned no NF instance offering service {service}"),
             "NF_DISCOVERY_FAILURE",
         ),
@@ -985,8 +1018,8 @@ fn endpoint_selection_error_response(
             "NF_DISCOVERY_FAILURE",
         ),
         EndpointSelectionError::NoCandidate => problem_response(
-            404,
-            "Not Found",
+            400,
+            "Bad Request",
             "NRF discovery returned no usable NF instance",
             "NF_DISCOVERY_FAILURE",
         ),
@@ -1699,17 +1732,8 @@ impl ScpProxy {
             .await
             .map_err(|e| nrf_unreachable_response(&nrf.to_uri(), &e))?;
 
-        // scpd-#211: the NRF answered, and answered badly — an infrastructure
-        // fault at the gateway's upstream, which is what 502 means. This is the
-        // ONE condition that keeps 502 NF_DISCOVERY_FAILURE; the empty-result case
-        // moved to 404 and the unreachable case to 504.
         if response.status != 200 {
-            return Err(problem_response(
-                502,
-                "Bad Gateway",
-                &format!("NRF discovery failed with status {}", response.status),
-                "NF_DISCOVERY_FAILURE",
-            ));
+            return Err(nrf_refusal_response(&response));
         }
 
         let body = response.http.content.as_deref().unwrap_or("");
@@ -3100,17 +3124,10 @@ mod tests {
         server.stop().await.expect("producer stop");
     }
 
-    /// scpd-#211: an empty `SearchResult` is `404 NF_DISCOVERY_FAILURE`.
-    ///
-    /// **This assertion was inverted** (was `502`), and the old one pinned the
-    /// defect rather than the requirement: it made "your criteria matched nothing"
-    /// indistinguishable from "the NRF is down" and from "the producer is
-    /// unreachable", which is the whole of #211. A `502` tells the consumer the
-    /// fault is at or beyond the gateway and a retry may help; here it is the
-    /// consumer's own discovery criteria that matched nothing, and no retry will
-    /// change that.
+    /// #3067: an empty `SearchResult` is `400 NF_DISCOVERY_FAILURE` (TS 29.500 §6.10.8.2).
+    /// A 404 would tell the consumer that its resource is gone.
     #[tokio::test]
-    async fn test_nrf_returning_no_candidates_is_404_discovery_failure() {
+    async fn test_nrf_returning_no_candidates_is_400_discovery_failure() {
         let nrf_listener = reserve_port();
         let nrf_port = nrf_listener.port();
         let server = nextgcore_sbi::server::SbiServer::on_listener(
@@ -3135,7 +3152,7 @@ mod tests {
         req.http
             .set_header(discovery_header::REQUESTER_NF_TYPE, "AMF");
         let response = proxy.handle(req).await;
-        assert_eq!(response.status, 404);
+        assert_eq!(response.status, 400);
         let problem: ProblemDetails = response.json_body().unwrap();
         assert_eq!(problem.cause.as_deref(), Some("NF_DISCOVERY_FAILURE"));
 
@@ -3193,11 +3210,63 @@ mod tests {
         );
     }
 
-    /// scpd-#211 acceptance: an NRF that answers non-200 keeps
-    /// `502 NF_DISCOVERY_FAILURE` — the one condition for which 502 is right,
-    /// since the NRF answered and answered badly.
+    /// #3067: what the consumer gets for each answer of the NRF (TS 29.500 §6.10.8.2).
     #[tokio::test]
-    async fn test_nrf_error_response_is_502_discovery_failure() {
+    async fn the_answer_of_the_nrf_decides_the_error_3067() {
+        const REFUSAL: &str = r#"{"cause":"MANDATORY_QUERY_PARAM_MISSING",
+            "invalidParams":[{"param":"requester-plmn-list"}]}"#;
+        for (nrf_status, body, status, cause) in [
+            (400, REFUSAL, 400, "MANDATORY_QUERY_PARAM_MISSING"),
+            (403, r#"{"cause":"X"}"#, 403, "X"),
+            (403, "", 403, "NF_DISCOVERY_FAILURE"),
+            (414, "no JSON", 414, "NF_DISCOVERY_FAILURE"),
+            // Not what these mean to the consumer.
+            (401, r#"{"cause":"X"}"#, 400, "X"),
+            (404, r#"{"cause":"X"}"#, 400, "X"),
+            (410, "{}", 400, "NF_DISCOVERY_FAILURE"),
+            (429, r#"{"cause":"X"}"#, 502, "NF_DISCOVERY_ERROR"),
+            (500, r#"{"cause":"X"}"#, 502, "NF_DISCOVERY_ERROR"),
+            (503, "", 502, "NF_DISCOVERY_ERROR"),
+            (204, "", 502, "NF_DISCOVERY_ERROR"),
+        ] {
+            let (nrf, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(
+                move |_request: SbiRequest| async move {
+                    let answer = SbiResponse::with_status(nrf_status);
+                    if body.is_empty() {
+                        return answer;
+                    }
+                    answer.with_body(body, "application/problem+json")
+                },
+            )
+            .await;
+            let proxy = proxy_with_nrf(format!("http://{addr}"));
+            let mut req = SbiRequest::get("/nudm-sdm/v1/x").sent_by("amf-instance-7");
+            req.http.set_header(discovery_header::TARGET_NF_TYPE, "UDM");
+            req.http
+                .set_header(discovery_header::REQUESTER_NF_TYPE, "AMF");
+            let response = proxy.handle(req).await;
+            let problem: ProblemDetails = response.json_body().unwrap();
+            let got = (response.status, problem.cause.as_deref());
+            assert_eq!(got, (status, Some(cause)), "NRF {nrf_status} {body}");
+            assert_eq!(problem.status, Some(i32::from(status)));
+            // The SCP made it (§6.10.8.2).
+            let server = response.http.get_header("Server").map(String::as_str);
+            assert_eq!(server, Some("SCP-scp.5gc.local"));
+            assert!(response.http.get_header("WWW-Authenticate").is_none());
+            let params = problem.invalid_params.unwrap_or_default();
+            let params: Vec<&str> = params.iter().map(|p| p.param.as_str()).collect();
+            let expected: &[&str] = match body == REFUSAL {
+                true => &["requester-plmn-list"],
+                false => &[],
+            };
+            assert_eq!(params, expected, "NRF {nrf_status}");
+            nrf.stop().await.expect("nrf stop");
+        }
+    }
+
+    /// #3067: an NRF that fails is `502 NF_DISCOVERY_ERROR`.
+    #[tokio::test]
+    async fn test_nrf_error_response_is_502_discovery_error() {
         let nrf_listener = reserve_port();
         let nrf_port = nrf_listener.port();
         let server = nextgcore_sbi::server::SbiServer::on_listener(
@@ -3215,7 +3284,7 @@ mod tests {
         let proxy = proxy_with_nrf(format!("http://127.0.0.1:{nrf_port}"));
         let (status, cause) = discovery_failure_of(&proxy).await;
         assert_eq!(status, 502);
-        assert_eq!(cause, "NF_DISCOVERY_FAILURE");
+        assert_eq!(cause, "NF_DISCOVERY_ERROR");
 
         server.stop().await.expect("nrf stop");
     }
@@ -3264,8 +3333,8 @@ mod tests {
             discovery_failure_of(&proxy_with_nrf(format!("http://127.0.0.1:{empty_port}"))).await;
 
         assert_eq!(unreachable, (504, "NRF_NOT_REACHABLE".to_string()));
-        assert_eq!(nrf_error, (502, "NF_DISCOVERY_FAILURE".to_string()));
-        assert_eq!(empty_result, (404, "NF_DISCOVERY_FAILURE".to_string()));
+        assert_eq!(nrf_error, (502, "NF_DISCOVERY_ERROR".to_string()));
+        assert_eq!(empty_result, (400, "NF_DISCOVERY_FAILURE".to_string()));
 
         assert_ne!(unreachable, nrf_error, "NRF down vs NRF erroring");
         assert_ne!(
@@ -4349,7 +4418,7 @@ mod tests {
     }
 
     /// scpd-#209 acceptance: exhausting the candidate list on connection-refused
-    /// is `504`, and is distinguishable from the `502 NF_DISCOVERY_FAILURE` a
+    /// is `504`, and is distinguishable from the `502 NF_DISCOVERY_ERROR` a
     /// genuine discovery error gives.
     ///
     /// Both are driven here so the distinction is asserted rather than assumed —
@@ -4392,7 +4461,7 @@ mod tests {
         let discovery_error = proxy.handle(model_d_uecm_request()).await;
         let problem: ProblemDetails = discovery_error.json_body().unwrap();
         let discovery_error = (discovery_error.status, problem.cause.unwrap_or_default());
-        assert_eq!(discovery_error, (502, "NF_DISCOVERY_FAILURE".to_string()));
+        assert_eq!(discovery_error, (502, "NF_DISCOVERY_ERROR".to_string()));
 
         assert_ne!(
             exhausted, discovery_error,
@@ -6893,7 +6962,7 @@ mod tests {
         let (status, _, served) = network
             .send(&[(custom_header::ROUTING_BINDING, unknown)])
             .await;
-        assert_eq!((status, served.len()), (404, 0));
+        assert_eq!((status, served.len()), (400, 0));
         network.stop().await;
     }
 
@@ -6906,7 +6975,7 @@ mod tests {
         })
         .await;
         for (nf, status, cause) in [
-            ("unknown", 404, "NF_DISCOVERY_FAILURE"),
+            ("unknown", 400, "NF_DISCOVERY_FAILURE"),
             ("gone", 504, "TARGET_NF_NOT_REACHABLE"),
         ] {
             let binding = format!("bl=nf-instance; nfinst={nf}");
@@ -6953,7 +7022,7 @@ mod tests {
             .await;
         assert_eq!(
             (status, cause.as_deref()),
-            (404, Some("NF_DISCOVERY_FAILURE"))
+            (400, Some("NF_DISCOVERY_FAILURE"))
         );
         assert_eq!(asked(), usual + MAX_QUERIES);
 
