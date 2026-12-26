@@ -82,6 +82,7 @@ mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
+mod served_slices; // #2813: the slices and DNNs of the smfInfo
 mod serving_smf_change; // #2777: another SMF has the PDU session (TS 29.503 §5.3.2.3.2)
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
@@ -887,6 +888,8 @@ struct SmfSection {
     session: Option<Vec<address_pools::SessionYaml>>,
     /// #2666: the user plane security per DNN and S-NSSAI, for a subscription without one.
     up_security: Option<Vec<up_security::UpSecurityYaml>>,
+    /// #2813: the slices and DNNs that the NRF is told.
+    served_slices: Option<Vec<served_slices::ServedSliceYaml>>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
     pcc_rules: Option<Vec<eps_bearer::LocalPccRule>>,
     /// #1502: N6 delay measurement provisioned at the UPFs (TS 29.244 §5.33.8.2).
@@ -972,6 +975,8 @@ struct SmfConfig {
     pools: Vec<address_pools::PoolConfig>,
     /// `smf.up_security`.
     up_security: Vec<up_security::LocalPolicy>,
+    /// `smf.served_slices`.
+    served_slices: Vec<served_slices::ServedSlice>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
     /// PGW-C role unbound, which is what every deployment before #52 had.
     gtpc_addr: Option<String>,
@@ -1013,6 +1018,7 @@ impl Default for SmfConfig {
             dns_servers: Vec::new(),
             mtu: None,
             up_security: Vec::new(),
+            served_slices: Vec::new(),
             pools: Vec::new(),
             gtpc_addr: None,
             gtpc_port: 2123,
@@ -1108,6 +1114,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.session {e}"))?;
         config.up_security = up_security::parse(smf.up_security.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.up_security {e}"))?;
+        config.served_slices = served_slices::parse(smf.served_slices.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.served_slices {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
         config.pcc_rules = eps_bearer::checked_pcc_rules(smf.pcc_rules.unwrap_or_default());
         // #1502: an invalid block fails startup rather than leaving the measurement
@@ -1479,6 +1487,11 @@ async fn main() -> Result<()> {
     // Before the state is restored: its addresses go back into these pools.
     if let Ok(mut ctx) = smf_self().write() {
         ctx.up_security = config.up_security.clone();
+        ctx.served_slices = config.served_slices.clone();
+        let warning = served_slices::warning(&ctx.served_slices, udm::configured_pgw_fqdn());
+        if let Some(text) = warning {
+            log::warn!("{text}");
+        }
         ctx.ipv4_pool = address_pools::Ipv4Pools::new(&config.pools);
         log::info!("UE address pools: {}", ctx.ipv4_pool);
     }
@@ -2297,19 +2310,12 @@ fn build_smf_nf_profile(
     // SMF+PGW-C"*), which the NRF matches against `smfInfo.pgwFqdn` (TS 29.510). Only when
     // `SMF_PGW_FQDN` is configured: without it this SMF is not a PGW-C anyone can name.
     //
-    // `sNssaiSmfInfoList` is REQUIRED in `SmfInfo`, so it is present: the interworking
-    // S-NSSAI with the wildcard DNN (`WildcardDnn`, TS 29.571), since this SMF serves any
-    // DNN and naming one would hide it from discovery for every other.
-    if let Some(fqdn) = udm::configured_pgw_fqdn() {
-        let snssai = eps_iwk::interworking_snssai();
-        let mut s = serde_json::json!({ "sst": snssai.sst });
-        if let Some(sd) = snssai.sd {
-            s["sd"] = serde_json::json!(format!("{sd:06x}"));
-        }
-        profile["smfInfo"] = serde_json::json!({
-            "sNssaiSmfInfoList": [{ "sNssai": s, "dnnSmfInfoList": [{ "dnn": "*" }] }],
-            "pgwFqdn": fqdn,
-        });
+    //
+    // #2813: an AMF selects an SMF only for the slices and DNNs of its `smfInfo`.
+    let served = context::smf_self();
+    let served = served.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(info) = served_slices::smf_info(&served.served_slices, udm::configured_pgw_fqdn()) {
+        profile["smfInfo"] = info;
     }
     profile
 }

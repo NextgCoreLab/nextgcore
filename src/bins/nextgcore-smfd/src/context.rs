@@ -2201,6 +2201,8 @@ pub struct SmfContext {
     pub mtu: u16,
     /// #2666: `smf.up_security`, checked.
     pub up_security: Vec<crate::up_security::LocalPolicy>,
+    /// #2813: `smf.served_slices`, checked.
+    pub served_slices: Vec<crate::served_slices::ServedSlice>,
 
     // Lists
     /// SMF UE list (by pool ID)
@@ -2437,6 +2439,7 @@ impl SmfContext {
             p_cscf6_index: 0,
             mtu: 0,
             up_security: Vec::new(),
+            served_slices: Vec::new(),
             smf_ue_list: RwLock::new(HashMap::new()),
             sess_list: RwLock::new(HashMap::new()),
             bearer_list: RwLock::new(HashMap::new()),
@@ -4721,6 +4724,7 @@ pub(crate) const AMBIENT_ENV: &[&str] = &[
     "PCF_URI",
     "SMF_INDIRECT_FORWARDING_TIMER_MS",
     "SMF_N2_INDIRECT_FORWARDING",
+    "SMF_IWK_SNSSAI",
     "SMF_PGW_FQDN",
     "SMF_UE_UNREACHABLE_UPF_POLICY",
     "SMF_UP_PATH_FAILURE_HOLD_SECS",
