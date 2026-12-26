@@ -130,7 +130,7 @@ pub fn build_udm_nf_profile(
     for name in nextgcore_sbi::nf_profiles::narrow_services_to_profile(&mut profile) {
         log::warn!("{name} is not registered: allowed_nf_types admits none of its consumers");
     }
-    profile
+    nextgcore_sbi::subscriber::with_info(profile, config.udm_info.clone())
 }
 
 /// Open SBI server and register with NRF

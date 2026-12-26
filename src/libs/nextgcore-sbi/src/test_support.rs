@@ -25,6 +25,8 @@ mod nf_process;
 /// Token-minting OAuth2 stand-ins: never in a production build.
 #[cfg(any(test, feature = "test-support"))]
 pub mod oauth2;
+#[cfg(feature = "test-support")]
+pub mod served_subscribers;
 pub mod user_consent;
 #[cfg(any(test, feature = "test-support"))]
 pub use callback_base::assert_callback_base_follows_listener;

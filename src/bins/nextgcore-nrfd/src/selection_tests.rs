@@ -407,3 +407,33 @@ fn the_pattern_limit_holds_over_all_entries() {
     let (at, _) = range_pattern_violation(&long).expect("a long pattern");
     assert_eq!(at, "/chfInfoList/a~1b/supiRangeList/0/pattern");
 }
+
+/// #3511: `served_subscribers` set at one of several UDMs.
+#[test]
+fn a_udm_without_ranges_serves_everybody_next_to_one_with_ranges_3511() {
+    let range = json!([{"start": "001010000000000", "end": "001010000000999"}]);
+    let with = nf(
+        "UDM",
+        json!({"udmInfo": {"supiRanges": range, "routingIndicators": ["12"]}}),
+    );
+    let without = nf("UDM", json!({}));
+    let group_only = nf("UDM", json!({"udmInfo": {"groupId": "g1"}}));
+    for (supi, routing_indicator, expected) in [
+        (None, None, true),
+        (Some("imsi-001010000000999"), None, true),
+        (Some("imsi-001010000001000"), None, false),
+        (None, Some("12"), true),
+        (None, Some("0"), false),
+    ] {
+        let mut query = query("UDM");
+        query.supi = supi.map(str::to_string);
+        query.routing_indicator = routing_indicator.map(str::to_string);
+        assert_eq!(
+            found(&with, &query),
+            expected,
+            "{supi:?} {routing_indicator:?}"
+        );
+        assert!(found(&without, &query), "{supi:?} {routing_indicator:?}");
+        assert!(found(&group_only, &query), "{supi:?} {routing_indicator:?}");
+    }
+}

@@ -188,6 +188,8 @@ pub(crate) struct NesYaml {
 #[derive(Debug, Default, Deserialize)]
 struct UdmSection {
     sbi: Option<SbiYaml>,
+    /// #3511: the subscribers that the profile at the NRF says this UDM serves.
+    served_subscribers: Option<nextgcore_sbi::subscriber::ServedSubscribers>,
     /// Issue #22 NES sleep-policy block (only read under the `nes` feature).
     nes: Option<NesYaml>,
     hnet: Option<Vec<HnetYaml>>,
@@ -465,6 +467,15 @@ pub async fn run() -> Result<()> {
                         {
                             nes_yaml = udm.nes.clone();
                         }
+                        let served = udm.served_subscribers.unwrap_or_default();
+                        let served = served
+                            .info(nextgcore_sbi::types::NfType::Udm)
+                            .map_err(|e| anyhow::anyhow!("udm.served_subscribers.{e}"))?;
+                        if let Ok(context) = udm_self().read() {
+                            let mut config = context.nf_profile_config();
+                            config.udm_info = served;
+                            context.set_nf_profile_config(config);
+                        };
                         if let Some(sbi) = udm.sbi {
                             // Override the advertised/bind SBI address with the
                             // routable address from config so the NRF NFProfile
@@ -490,7 +501,10 @@ pub async fn run() -> Result<()> {
                             // or member keeps the historical default, so an
                             // unconfigured deployment registers unchanged.
                             if let Some(profile) = sbi.nrf_profile {
-                                let mut config = crate::context::NfProfileConfig::default();
+                                let mut config = udm_self()
+                                    .read()
+                                    .map(|c| c.nf_profile_config())
+                                    .unwrap_or_default();
                                 if let Some(timer) = profile.heartbeat_timer {
                                     config.heart_beat_timer = timer;
                                 }
@@ -10312,6 +10326,7 @@ mod tests {
             context.set_nf_profile_config(crate::context::NfProfileConfig {
                 heart_beat_timer: 42,
                 allowed_nf_types: vec!["NEF".to_string()],
+                udm_info: None,
             });
         }
         let profile = build_udm_nf_profile(
