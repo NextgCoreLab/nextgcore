@@ -26,7 +26,7 @@
 //!   the shared `nextgcore_sbi::test_support::NfSpawn` (#1521), whose lost-bind
 //!   tests, moved from here, are in `tests/nf_spawn.rs`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
@@ -75,6 +75,8 @@ struct UdrState {
     expiry_secs: Option<u64>,
     /// Answer a renewal PUT 204 with no body, so it confirms no expiry.
     put_204: bool,
+    /// Refuse every renewal PUT with a 500 (#3529).
+    put_fail: bool,
     /// The latest expiry confirmed (epoch seconds), and when it was confirmed.
     confirmed: Option<(u64, Instant)>,
     /// The `notificationUri` of every POST and PUT, in order (#1518).
@@ -174,7 +176,9 @@ fn udr_answer(state: &Mutex<UdrState>, req: &SbiRequest) -> SbiResponse {
                 }
                 "PUT" => {
                     st.puts.push(Instant::now());
-                    if held && st.put_204 {
+                    if st.put_fail {
+                        SbiResponse::with_status(500)
+                    } else if held && st.put_204 {
                         SbiResponse::with_status(204)
                     } else if held {
                         let b = body(&mut st);
@@ -205,6 +209,8 @@ struct Nrf {
     rotate: Arc<Mutex<bool>>,
     /// Hold every UDR discovery answer this long.
     discovery_hold: Arc<Mutex<Duration>>,
+    /// The `udrInfo` of the UDR at a port (#3529).
+    infos: Arc<Mutex<HashMap<u16, serde_json::Value>>>,
     port: u16,
     _server: SbiServer,
 }
@@ -215,6 +221,8 @@ impl Nrf {
         let udr_discoveries: Arc<Mutex<usize>> = Arc::default();
         let rotate: Arc<Mutex<bool>> = Arc::default();
         let discovery_hold: Arc<Mutex<Duration>> = Arc::default();
+        let infos: Arc<Mutex<HashMap<u16, serde_json::Value>>> = Arc::default();
+        let of_udrs = infos.clone();
         let (u, d, r, h) = (
             udrs.clone(),
             udr_discoveries.clone(),
@@ -252,8 +260,15 @@ impl Nrf {
                         let k = n % list.len();
                         list.rotate_left(k);
                     }
-                    let instances: Vec<serde_json::Value> =
-                        list.iter().map(|p| udr_profile(*p)).collect();
+                    let infos = of_udrs.lock().unwrap();
+                    let profile = |port: &u16| {
+                        let mut profile = udr_profile(*port);
+                        if let Some(info) = infos.get(port) {
+                            profile["udrInfo"] = info.clone();
+                        }
+                        profile
+                    };
+                    let instances: Vec<serde_json::Value> = list.iter().map(profile).collect();
                     return (
                         *h.lock().unwrap(),
                         SbiResponse::with_status(200).with_body(
@@ -272,6 +287,7 @@ impl Nrf {
             udr_discoveries,
             rotate,
             discovery_hold,
+            infos,
             port: addr.port(),
             _server: server,
         }
@@ -284,6 +300,14 @@ impl Nrf {
     fn register_rotating(&self, udr_ports: &[u16]) {
         *self.udrs.lock().unwrap() = udr_ports.to_vec();
         *self.rotate.lock().unwrap() = true;
+    }
+
+    /// These UDRs with their `udrInfo`, in another order each time (#3529).
+    fn register_divided(&self, udrs: &[(&Udr, serde_json::Value)]) {
+        let infos = udrs.iter().map(|(udr, info)| (udr.port, info.clone()));
+        *self.infos.lock().unwrap() = infos.collect();
+        let ports: Vec<u16> = udrs.iter().map(|(udr, _)| udr.port).collect();
+        self.register_rotating(&ports);
     }
 
     fn hold_discovery(&self, hold: Duration) {
@@ -809,4 +833,182 @@ async fn a_refused_subscribe_leaves_no_admitted_token_1518() {
         "the refused subscription's URI is 404 before the retry"
     );
     udr.server.stop().await.ok();
+}
+
+fn group(id: &str) -> serde_json::Value {
+    serde_json::json!({ "groupId": id })
+}
+
+fn range(start: &str, end: &str) -> serde_json::Value {
+    serde_json::json!({ "supiRanges": [{ "start": start, "end": end }] })
+}
+
+/// The URI of the last subscription that `udr` was asked for.
+fn last_uri(udr: &Udr) -> String {
+    udr.with(|s| s.notify_uris.last().expect("a subscription").1.clone())
+}
+
+fn posts(udrs: &[&Udr]) -> Vec<usize> {
+    udrs.iter().map(|udr| udr.with(|s| s.posts)).collect()
+}
+
+/// #3529: one subscription in each UDR group, whichever UDR of the group has it. Each has its own
+/// token and lifetime, and all are deleted at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_udr_group_has_one_subscription_3529() {
+    let nrf = Nrf::start().await;
+    let (a, b) = (Udr::start(Some(4)).await, Udr::start(Some(4)).await);
+    let c = Udr::start(None).await;
+    nrf.register_divided(&[(&a, group("g1")), (&b, group("g1")), (&c, group("g2"))]);
+    let mut pcfd = spawn_pcfd("groups", &nrf, Some(1)).await;
+    let in_first = || a.with(|s| s.posts) + b.with(|s| s.posts);
+    eventually(Duration::from_secs(30), "one in each group", || {
+        in_first() == 1 && c.with(|s| s.posts) == 1
+    })
+    .await;
+    let seen = nrf.udr_discoveries();
+    eventually(Duration::from_secs(20), "six more audits", || {
+        nrf.udr_discoveries() >= seen + 6
+    })
+    .await;
+    assert_eq!((in_first(), c.with(|s| s.posts)), (1, 1), "no other one");
+    let puts = |udr: &Udr| udr.with(|s| s.puts.len());
+    assert!(puts(&a) + puts(&b) > 0, "renewed where it has an expiry");
+    assert_eq!(puts(&c), 0, "and only there");
+
+    let first = if a.with(|s| s.posts) == 1 { &a } else { &b };
+    let uris = [last_uri(first), last_uri(&c)];
+    assert_ne!(uris[0], uris[1]);
+    for uri in &uris {
+        assert_eq!(notify(uri).await, 204);
+    }
+
+    sigterm(pcfd.child());
+    let status = exits_within(pcfd.child(), Duration::from_secs(10)).await;
+    assert!(status.success(), "{status:?}");
+    for udr in [&a, &b, &c] {
+        assert!(udr.with(|s| s.held.is_empty()), "deleted at the end");
+        udr.server.stop().await.ok();
+    }
+}
+
+/// #3529: a group that appears gets a subscription, one that goes loses it, and the one that
+/// stays keeps its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_that_comes_or_goes_changes_only_its_own_subscription_3529() {
+    let nrf = Nrf::start().await;
+    let (a, b) = (Udr::start(None).await, Udr::start(None).await);
+    nrf.register_divided(&[(&a, group("g1"))]);
+    let _pcfd = spawn_pcfd("comes", &nrf, Some(1)).await;
+    eventually(Duration::from_secs(30), "the first group's", || {
+        posts(&[&a, &b]) == [1, 0]
+    })
+    .await;
+
+    nrf.register_divided(&[(&a, group("g1")), (&b, group("g2"))]);
+    eventually(Duration::from_secs(10), "the new group's", || {
+        posts(&[&a, &b]) == [1, 1]
+    })
+    .await;
+    assert_eq!(a.with(|s| s.deletes), 0);
+
+    nrf.register_divided(&[(&b, group("g2"))]);
+    let gone = last_uri(&a);
+    eventually(Duration::from_secs(10), "a DELETE in the group", || {
+        a.with(|s| s.held.is_empty())
+    })
+    .await;
+    // The PCF forgets it when the DELETE is answered.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while notify(&gone).await != 404 {
+        assert!(Instant::now() < deadline, "its URI is not served any more");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(notify(&last_uri(&b)).await, 204);
+    assert_eq!(posts(&[&a, &b]), [1, 1], "the other one is kept");
+    assert_eq!(b.with(|s| s.deletes), 0);
+    a.server.stop().await.ok();
+    b.server.stop().await.ok();
+}
+
+/// #3529: a group whose UDR refuses is tried again and holds up no other group. UDRs that name
+/// no group are divided by their ranges, as the PCF chooses the UDR of a subscriber by them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_udr_holds_up_no_other_3529() {
+    let nrf = Nrf::start().await;
+    let (a, b) = (Udr::start(None).await, Udr::start(None).await);
+    a.with(|s| s.post_fail = true);
+    let (low, high) = (
+        range("001010000000000", "001010000000499"),
+        range("001010000000500", "001010000000899"),
+    );
+    nrf.register_divided(&[(&a, low), (&b, high)]);
+    let _pcfd = spawn_pcfd("fails", &nrf, Some(1)).await;
+    eventually(Duration::from_secs(30), "the other one's", || {
+        a.with(|s| s.posts) >= 3 && b.with(|s| s.held.len()) == 1
+    })
+    .await;
+    assert_eq!(b.with(|s| s.posts), 1, "it is not made again");
+    a.with(|s| s.post_fail = false);
+    eventually(Duration::from_secs(10), "the one that failed", || {
+        a.with(|s| s.held.len()) == 1
+    })
+    .await;
+    assert_eq!(b.with(|s| s.posts), 1);
+    a.server.stop().await.ok();
+    b.server.stop().await.ok();
+}
+
+/// #3529: a renewal that the UDR refuses is tried again with the next checks, not at once and
+/// again. When the lifetime is over the subscription is made anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udr_that_refuses_a_renewal_gets_few_requests_3529() {
+    let nrf = Nrf::start().await;
+    let udr = Udr::start(Some(8)).await;
+    udr.with(|s| s.put_fail = true);
+    nrf.register_only(udr.port);
+    let _pcfd = spawn_pcfd("refuses", &nrf, Some(1)).await;
+    eventually(Duration::from_secs(30), "the subscription", || {
+        udr.with(|s| s.posts) == 1
+    })
+    .await;
+    let old = last_uri(&udr);
+    eventually(Duration::from_secs(20), "a new subscription", || {
+        udr.with(|s| s.posts) == 2
+    })
+    .await;
+    let puts = udr.with(|s| s.puts.len());
+    assert!((1..=8).contains(&puts), "{puts} renewals in 4 s");
+    assert_eq!(notify(&old).await, 404, "the token of the one that is over");
+    udr.server.stop().await.ok();
+}
+
+/// #3529: a UDR that has no policy data gets no subscription, and does not keep the others from
+/// being complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udr_without_policy_data_gets_no_subscription_3529() {
+    let nrf = Nrf::start().await;
+    let (a, b) = (Udr::start(None).await, Udr::start(None).await);
+    let with_sets = |id: &str, sets: &[&str]| {
+        let mut info = group(id);
+        info["supportedDataSets"] = serde_json::json!(sets);
+        info
+    };
+    nrf.register_divided(&[
+        (&a, with_sets("g1", &["SUBSCRIPTION"])),
+        (&b, with_sets("g2", &["SUBSCRIPTION", "POLICY"])),
+    ]);
+    let _pcfd = spawn_pcfd("sets", &nrf, Some(1)).await;
+    eventually(Duration::from_secs(30), "the one with policies", || {
+        posts(&[&a, &b]) == [0, 1]
+    })
+    .await;
+    let seen = nrf.udr_discoveries();
+    eventually(Duration::from_secs(20), "three more looks", || {
+        nrf.udr_discoveries() >= seen + 3
+    })
+    .await;
+    assert_eq!(posts(&[&a, &b]), [0, 1]);
+    a.server.stop().await.ok();
+    b.server.stop().await.ok();
 }

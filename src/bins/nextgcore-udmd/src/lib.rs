@@ -36,6 +36,7 @@ pub mod timer;
 /// `udmd`'s one request path is `app.rs`'s `udm_sbi_route`.
 pub mod udm_sm;
 pub mod uecm;
+mod upstream; // #3569 TS 29.500 §6.4.2: what a consumer is told of a UDR that fails
 /// Wave-6 F-05: UE-Parameters-Update injection into Nudm_SDM am-data via the
 /// real Nausf_UPUProtection producer (TS 33.501 §6.15.2.1, TS 29.503/29.509).
 pub mod upu;

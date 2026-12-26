@@ -33,7 +33,7 @@ struct State {
     answers: HashMap<String, u16>,
     nrf_fails: bool,
     registered: Vec<Value>,
-    discoveries: usize,
+    discoveries: Vec<String>,
     told: Vec<Told>,
 }
 
@@ -93,7 +93,14 @@ impl RestorationPeers {
 
     /// How often the NRF was asked for consumers.
     pub fn discoveries(&self) -> usize {
-        lock(&self.state).discoveries
+        lock(&self.state).discoveries.len()
+    }
+
+    /// The NF types that the NRF was asked for, in the order of the names.
+    pub fn discovered(&self) -> Vec<String> {
+        let mut types = lock(&self.state).discoveries.clone();
+        types.sort();
+        types
     }
 
     /// Every notification so far.
@@ -139,11 +146,16 @@ fn answer(state: &mut State, request: &SbiRequest, base: &str) -> SbiResponse {
     let body = request.http.content.as_deref().unwrap_or_default();
     let body: Value = serde_json::from_str(body).unwrap_or_default();
     if path == "/nnrf-disc/v1/nf-instances" {
-        state.discoveries += 1;
+        let wanted = request.http.params.get("target-nf-type");
+        // The search for one instance is not for the consumers: it can come from what another
+        // test of the process left behind.
+        if !request.http.params.contains_key("target-nf-instance-id") {
+            let nf_type = wanted.cloned().unwrap_or_default();
+            state.discoveries.push(nf_type);
+        }
         if state.nrf_fails {
             return SbiResponse::with_status(503);
         }
-        let wanted = request.http.params.get("target-nf-type");
         let found: Vec<Value> = state
             .consumers
             .iter()

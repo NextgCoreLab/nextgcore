@@ -25,7 +25,7 @@
 #   consent  #3355  Without a consent of the first UE its uc-data is 404. A consent given in the
 #                   database is answered for its purpose, and it and its revocation are notified
 #                   to the subscribers to that purpose only.
-#   outage   #3163  Without a UDR the UE context in AMF data is 503, not 404. The UDR is stopped
+#   outage   #3163  Without a UDR the UE context in AMF data is 504, not 404. The UDR is stopped
 #                   for this and started again.
 #   key      #3201  With a wrong home network key in the UDM the first UE, which registers with a
 #                   SUCI of profile A, is rejected with 5GMM cause #90. With the right key it
@@ -257,7 +257,7 @@ case_outage() {
   status="$(ask outage "${CONTEXT}")"
   start_udr || { seen="without a UDR: ${status}; the UDR did not start again"; return 1; }
   seen="without a UDR: ${status}"
-  [[ "${status}" == 503 ]]
+  [[ "${status}" == 504 ]]
 }
 start_udr() {
   "${K[@]}" scale deployment/udr --replicas=1 >/dev/null && "${K[@]}" rollout status deployment/udr --timeout=180s >/dev/null

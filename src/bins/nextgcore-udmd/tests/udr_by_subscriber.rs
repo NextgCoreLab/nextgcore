@@ -82,7 +82,7 @@ async fn the_udr_that_serves_the_subscriber_is_asked() {
         let subscription = UdmSdmSubscription::for_supi(supi, None, callback, am_data);
         let ctx = udm_self();
         ctx.read().unwrap().sdm_subscription_insert(subscription);
-        assert!(leg_is_made(supi).await);
+        assert_eq!(leg_is_made(supi).await, Ok(()));
         wait_idle().await;
         let got = asked.got();
         let made = "POST /nudr-dr/v2/subscription-data/subs-to-notify";
