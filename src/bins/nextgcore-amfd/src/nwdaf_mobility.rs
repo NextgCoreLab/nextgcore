@@ -36,6 +36,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use nextgcore_sbi::delegated::Producer;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
@@ -355,6 +356,21 @@ pub async fn resolve_nwdaf_endpoint() -> Option<(String, u16)> {
     Some((host, port))
 }
 
+/// The NWDAF for one query: the one that the SCP finds, when it does the discovery (#2931),
+/// else that of [`resolve_nwdaf_endpoint`]. A query is complete in itself, so each may go to
+/// another one.
+async fn nwdaf() -> Option<Producer> {
+    use nextgcore_sbi::types::{NfType, SbiServiceType};
+    let service = SbiServiceType::NnwdafAnalyticsinfo;
+    match crate::sbi_path::wanted_from_the_scp(NfType::Nwdaf, service) {
+        Some(wanted) => Some(Producer::Delegated(wanted)),
+        None => {
+            let (host, port) = resolve_nwdaf_endpoint().await?;
+            Some(Producer::At(host, port))
+        }
+    }
+}
+
 /// Ask the NWDAF for `supi`'s UE mobility prediction. `Ok(None)` is an answer
 /// with no prediction (204, a body naming no NR cell, or statistics); `Err` is a
 /// failure.
@@ -363,14 +379,14 @@ pub async fn query_prediction(supi: &str) -> Result<Option<PredictedCell>, Strin
     if let Some(body) = canned_answer(supi) {
         return Ok(parse_ue_mobility(&body));
     }
-    let (host, port) = resolve_nwdaf_endpoint()
+    let nwdaf = nwdaf()
         .await
         .ok_or_else(|| "no NWDAF (NRF discovery found none, NWDAF_SBI_ADDR unset)".to_string())?;
-    let client = crate::sbi_path::peer_client(nextgcore_sbi::types::NfType::Nwdaf, &host, port);
+    let client = crate::sbi_path::producer_client(&nwdaf, nextgcore_sbi::types::NfType::Nwdaf);
     let response = client
         .get(&request_path(supi, std::time::SystemTime::now()))
         .await
-        .map_err(|e| format!("request to {host}:{port} failed: {e}"))?;
+        .map_err(|e| format!("the request failed: {e}"))?;
     match response.status {
         200 => {}
         204 => return Ok(None),

@@ -900,19 +900,24 @@ pub fn add_capability_ies(pdu: Vec<u8>, id: Option<&[u8]>, capability: Option<&[
 /// The UCMF's endpoint: NRF discovery (NFType UCMF, `nucmf-uecapabilitymanagement`),
 /// then `UCMF_SBI_ADDR` / `UCMF_SBI_PORT` for a bring-up without an NRF, logged when
 /// used so it cannot silently stand in for discovery.
+///
+/// Always the same one of several, also when an SCP could choose (#2931): the IDs, the answer
+/// that there is none and the notifications are of the dictionary of one UCMF.
 async fn resolve_ucmf_endpoint() -> Option<(String, u16)> {
     use nextgcore_sbi::context::{global_context, NfInstance};
+    use nextgcore_sbi::selection::Among;
     let service = nextgcore_sbi::types::SbiServiceType::NucmfUecapabilitymanagement;
     let from = |instances: Vec<NfInstance>| instances.first().and_then(|i| i.endpoint_for(service));
     let ctx = global_context();
-    if let Some(ep) = from(ctx.find_nf_instances_by_service(service).await) {
+    let known = || ctx.find_nf_instances_by_service_among(service, Among::Fixed);
+    if let Some(ep) = from(known().await) {
         return Some(ep);
     }
     if crate::sbi_path::amf_nrf_discover("UCMF", "nucmf-uecapabilitymanagement")
         .await
         .is_ok()
     {
-        if let Some(ep) = from(ctx.find_nf_instances_by_service(service).await) {
+        if let Some(ep) = from(known().await) {
             return Some(ep);
         }
     }

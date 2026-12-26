@@ -14,7 +14,6 @@ use crate::constants::{custom_header, discovery_header};
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse};
 use crate::oauth::OAuth2Client;
-use crate::security::SbiProfile;
 use crate::types::{NfType, SbiServiceType};
 
 /// `scp`: the SCP discovers and selects the producers. Not set, each NF does.
@@ -232,18 +231,16 @@ pub fn delegates() -> bool {
     matches!(from_env(), Ok(true))
 }
 
-/// Why this NF cannot start with its [`SCP_DISCOVERY_ENV`]. Under `production` the NRF gives
-/// the SCP a token for this NF only with an assertion that this NF signed.
-pub(crate) fn check_configured(nf_type: NfType, profile: SbiProfile) -> Result<(), String> {
+/// Why this NF cannot start with its [`SCP_DISCOVERY_ENV`]. The NRF gives the SCP a token for
+/// this NF only with an assertion that this NF signed, and the SCP refuses a request without
+/// one, under `dev` too.
+pub(crate) fn check_configured(nf_type: NfType) -> Result<(), String> {
     let delegates = from_env().clone()?;
     let relay_or_nrf = matches!(nf_type, NfType::Nrf | NfType::Scp | NfType::Sepp);
     if !delegates || relay_or_nrf {
         return Ok(());
     }
     crate::nf_instance_id::started_as(nf_type);
-    if profile != SbiProfile::Production {
-        return Ok(());
-    }
     match crate::oauth::cca_signing_key_default() {
         Some(_) => Ok(()),
         None => Err(format!(

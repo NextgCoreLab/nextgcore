@@ -37,6 +37,7 @@ use nextgcore_sbi::message::{
 use nextgcore_sbi::oauth::{OAuth2Client, TokenRefusalCode};
 use nextgcore_sbi::overload::ShedPolicy;
 use nextgcore_sbi::security::{SbiProfile, TlsPaths};
+use nextgcore_sbi::throttle::Outcome;
 use nextgcore_sbi::types::{NfType, UriScheme};
 use nextgcore_sbi::SbiError;
 
@@ -420,13 +421,15 @@ fn www_authenticate_is_bearer(response: &SbiResponse) -> bool {
 }
 
 /// True when a producer's answer says that the producer as a whole takes no more
-/// requests: 503, or 429 with a time to wait (TS 29.500 §6.4.2). Any other error is
-/// the answer to one request and says nothing about the next.
+/// requests: 503, unless its cause names another error, or 429 with a time to wait
+/// (TS 29.500 §6.4.2). Any other error is the answer to one request and says nothing
+/// about the next.
 pub(crate) fn shows_overload(response: &SbiResponse) -> bool {
-    match response.status {
-        503 => true,
-        429 => response.http.get_header("Retry-After").is_some(),
-        _ => false,
+    match Outcome::of(response) {
+        Outcome::Rejected(_) => {
+            response.status == 503 || response.http.get_header("Retry-After").is_some()
+        }
+        Outcome::Accepted | Outcome::TimedOut => false,
     }
 }
 
@@ -7700,6 +7703,49 @@ mod tests {
         }
         assert_eq!(reached_of_ten(503, &[]).await, 5);
         assert_eq!(reached_of_ten(429, &[("Retry-After", "3")]).await, 5);
+    }
+
+    /// #2931: of two UDMs one is gone, and the other answers that the UDR fails it, which is so
+    /// for some subscribers only. The circuit of each is its own, and that of the second stays
+    /// closed: every request gets there.
+    #[tokio::test]
+    async fn a_udm_without_its_udr_is_not_blocked_2931() {
+        let gone = reserve_port();
+        let gone_port = gone.port();
+        drop(gone);
+        let hits = Arc::new(AtomicU64::new(0));
+        let sink = hits.clone();
+        let (udm, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |_: SbiRequest| {
+                sink.fetch_add(1, Ordering::SeqCst);
+                async { nextgcore_sbi::server::send_service_unavailable("UDR unavailable") }
+            })
+            .await;
+        let nrf_listener = reserve_port();
+        let nrf_uri = format!("http://127.0.0.1:{}", nrf_listener.port());
+        let ports = [gone_port, addr.port()];
+        let nrf = start_nrf_serving(nrf_listener, uecm_instances(&ports)).await;
+        let proxy = ScpProxy::new(ScpProxyConfig {
+            nrf_uri: Some(nrf_uri),
+            ..dev_config()
+        });
+        for sent in 1..=20 {
+            let answer = proxy.handle(model_d_uecm_request()).await;
+            assert_eq!(answer.status, 503);
+            let of_the_scp = answer.http.get_header(SERVER_HEADER);
+            assert_eq!(of_the_scp, None, "request {sent}");
+            assert_eq!(hits.load(Ordering::SeqCst), sent);
+        }
+        let state = |port: u16| {
+            let breaker = proxy.circuit_breaker_for(&format!("http://127.0.0.1:{port}"));
+            let breaker = breaker.lock().unwrap();
+            (breaker.state, breaker.failure_count)
+        };
+        use crate::circuit_breaker::CircuitState;
+        assert_eq!(state(addr.port()), (CircuitState::Closed, 0));
+        assert_ne!(state(gone_port).1, 0);
+        nrf.stop().await.expect("nrf stop");
+        udm.stop().await.expect("udm stop");
     }
 
     /// #3076: failed connections open the circuit: the SCP no longer dials.
