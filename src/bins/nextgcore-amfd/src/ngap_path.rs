@@ -39,6 +39,8 @@ use authentication_result::AuthenticationResult;
 use eap_authentication::EapExchange;
 use nextgcore_ngap_gen::generated as ngap_gen;
 use nextgcore_sbi::message_priority::with_priority;
+
+use crate::policy_end::{spawn_policy_end, PolicyKind};
 use registration_steps::{
     create_ue_policy_at_pcf, Identified, RegistrationProcedure, RunningCompletion, RunningStep,
     StepKind, StepResult, TransferredContext, UePolicyJob, MAX_REGISTRATION_STEPS,
@@ -13444,62 +13446,30 @@ impl NgapServer {
     /// - UE Policy Association: `Npcf_UEPolicyControl_Delete` (TS 29.525 §4.2.4,
     ///   TS 23.502 §4.16.13.1), Wave-6 E7.
     ///
-    /// Each delete runs on a background task: a PCF hiccup must never delay or fail
-    /// the release that follows. Only an association that was actually created is
+    /// Each delete runs on a task of its own ([`crate::policy_end`]): a PCF that does not
+    /// answer must never delay or fail the release that follows. Only an association that was actually created is
     /// deleted, so with `AMF_UE_POLICY_ASSOC=off` nothing extra is sent. Reads the
     /// association ids from `ue_auth_state`, so call it before the entry is removed.
     fn terminate_policy_associations(&self, amf_ue_ngap_id: u64) {
         let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) else {
             return;
         };
-        // The resolutions below run on background tasks, so the check is made here,
-        // on the caller's, for any association there is to delete (#1933).
-        #[cfg(test)]
-        if state.policy_association_id.is_some() || state.ue_policy_association_id.is_some() {
-            crate::test_support::assert_pcf_env_lock_held();
-        }
         let priority = state.sbi_priority();
-        if let Some(pol_asso_id) = state.policy_association_id {
-            let pcf = state.amf_ue.policy_association.pcf.clone();
-            tokio::spawn(with_priority(priority, async move {
-                let (pcf_host, pcf_port) = match crate::sbi_path::policy_pcf(pcf).await {
-                    Ok(ep) => ep,
-                    Err(e) => {
-                        log::warn!(
-                            "AM policy association {pol_asso_id} not deleted \
-                             (PCF endpoint resolution failed): {e}"
-                        );
-                        return;
-                    }
-                };
-                if let Err(e) =
-                    crate::sbi_path::call_pcf_am_policy_delete(&pcf_host, pcf_port, &pol_asso_id)
-                        .await
-                {
-                    log::warn!("Npcf_AMPolicyControl_Delete({pol_asso_id}) failed: {e}");
-                }
-            }));
-        }
-        if let Some(pol_asso_id) = state.ue_policy_association_id {
-            let pcf = state.amf_ue.ue_policy_association.pcf.clone();
-            tokio::spawn(with_priority(priority, async move {
-                let (pcf_host, pcf_port) = match crate::sbi_path::policy_pcf(pcf).await {
-                    Ok(ep) => ep,
-                    Err(e) => {
-                        log::warn!(
-                            "UE policy association {pol_asso_id} not deleted \
-                             (PCF endpoint resolution failed): {e}"
-                        );
-                        return;
-                    }
-                };
-                if let Err(e) =
-                    crate::sbi_path::call_pcf_ue_policy_delete(&pcf_host, pcf_port, &pol_asso_id)
-                        .await
-                {
-                    log::warn!("Npcf_UEPolicyControl_Delete({pol_asso_id}) failed: {e}");
-                }
-            }));
+        for (kind, id, pcf) in [
+            (
+                PolicyKind::Am,
+                state.policy_association_id,
+                state.amf_ue.policy_association.pcf.clone(),
+            ),
+            (
+                PolicyKind::Ue,
+                state.ue_policy_association_id,
+                state.amf_ue.ue_policy_association.pcf.clone(),
+            ),
+        ] {
+            if let Some(id) = id {
+                spawn_policy_end(kind, id, pcf, priority);
+            }
         }
     }
 
@@ -26672,18 +26642,6 @@ async fn end_replaced_sdm_subscription(udm_host: &str, udm_port: u16, supi: &str
     }
 }
 
-/// #2370 review: delete the AM policy association `old` that a registration's new one
-/// replaced (Npcf_AMPolicyControl_Delete, TS 29.507 §4.2.4; TS 23.502 §4.16.3.2). The
-/// PCF would otherwise keep it, and its policy decisions, for a UE that no longer has it.
-/// A failure is logged: the registration has its new association either way.
-async fn end_replaced_am_policy_association(pcf_host: &str, pcf_port: u16, supi: &str, old: &str) {
-    if let Err(e) = crate::sbi_path::call_pcf_am_policy_delete(pcf_host, pcf_port, old).await {
-        log::warn!(
-            "[{supi}] Npcf_AMPolicyControl_Delete({old}) of the replaced association failed: {e}"
-        );
-    }
-}
-
 /// [`amf_instance_id`], for the UECM wire test in `sbi_path`.
 #[cfg(test)]
 pub(crate) fn amf_instance_id_for_tests() -> String {
@@ -29066,6 +29024,7 @@ mod tests {
     mod off_task_smf_tests;
     /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod plain_5gmm_gate_tests;
+    mod policy_end_tests;
     mod poll_wake_tests;
     mod positioning_reach_tests;
     /// #3473: a reject on a connection whose NAS messages are secured.
