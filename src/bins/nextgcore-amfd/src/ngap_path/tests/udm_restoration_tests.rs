@@ -682,30 +682,47 @@ async fn only_a_udm_may_notify_without_a_token_3567() {
 /// Another notification while a UE is restored: what it was given before is given again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_loss_meanwhile_restores_again_3567() {
-    let rig = rig(|_, what| {
-        // The time in which the other notification comes.
-        std::thread::sleep(Duration::from_millis(if what.starts_with("POST ") {
-            400
-        } else {
-            0
-        }));
-        None
-    })
-    .await;
-    rig.add(ue(1));
-    let begin = |loss: Value| {
-        let loss = DataLoss::of(loss).ok().unwrap();
-        rig.restoration
-            .begin(loss, Arc::clone(&rig.store), rig.at.clone());
-    };
-    begin(json!({}));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    begin(json!({ "dataToResync": ["UDM_UECM_REGISTRATION"] }));
-    rig.settle().await;
-    let sent = rig.sent();
-    let puts = sent.iter().filter(|s| s.starts_with("PUT ")).count();
-    assert_eq!(puts, 2, "{sent:?}");
-    rig.udm.stop().await.expect("stop");
+    let registration = || json!({ "dataToResync": ["UDM_UECM_REGISTRATION"] });
+    let subscription = || json!({ "dataToResync": ["UDM_SDM_SUBSCRIBE"] });
+    // The request during which the other notification comes and how it is answered, the two
+    // notifications, and how many of each request there are.
+    for (slow, status, first, second, puts, posts) in [
+        ("POST ", None, json!({}), registration(), 2, 1),
+        ("PUT ", None, registration(), registration(), 2, 0),
+        // What the first one asked for is still to be done.
+        ("POST ", Some(504), subscription(), registration(), 1, 2),
+        ("PUT ", Some(504), registration(), subscription(), 2, 1),
+    ] {
+        let case = format!("{slow}{status:?} {first} {second}");
+        let is_first = std::sync::atomic::AtomicBool::new(true);
+        let rig = rig(move |_, what| {
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            if !what.starts_with(slow) || !is_first.swap(false, relaxed) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            status.map(SbiResponse::with_status)
+        })
+        .await;
+        rig.add(ue(1));
+        let begin = |loss: Value| {
+            let loss = DataLoss::of(loss).ok().unwrap();
+            rig.restoration
+                .begin(loss, Arc::clone(&rig.store), rig.at.clone());
+        };
+        begin(first);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        begin(second);
+        rig.settle().await;
+        let sent = rig.sent();
+        let count = |method: &str| sent.iter().filter(|s| s.starts_with(method)).count();
+        assert_eq!(
+            (count("PUT "), count("POST ")),
+            (puts, posts),
+            "{case}: {sent:?}"
+        );
+        rig.udm.stop().await.expect("stop");
+    }
 }
 
 #[test]
@@ -816,5 +833,90 @@ async fn a_record_that_is_out_for_a_moment_is_no_ue_that_left_3567() {
     let ue = rig.ue(1);
     assert_eq!(ue.sdm_subscription_id.as_deref(), Some("new"));
     assert!(ue.amf_ue.udm_synchronization.at > Some(SYNCHRONIZED));
+    rig.udm.stop().await.expect("stop");
+}
+
+/// A UE that was active here is served here, also when a data loss is notified before the UDM
+/// has its registration, and the UE is idle by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loss_does_not_forget_that_the_ue_was_active_3567() {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let rig = rig(move |store, _| {
+        first
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+            .then(|| {
+                store.with_mut(1, |ue| ue.cm_idle = true);
+                // Longer than the affected UEs are looked for.
+                std::thread::sleep(Duration::from_millis(1500));
+                SbiResponse::with_status(504)
+            })
+    })
+    .await;
+    let mut active = ue(1);
+    active.cm_idle = false;
+    active.amf_ue.udm_synchronization.outdated = true;
+    active.sdm_subscription_id = None;
+    rig.add(active);
+    rig.restoration.is_outdated(&supi(1));
+    rig.restoration
+        .register_the_active(&rig.store, rig.at.clone());
+    rig.notify(json!({ "dataToResync": ["UDM_UECM_REGISTRATION"] }))
+        .await;
+    assert_eq!(rig.sent(), [put(1, "reg-1", "-"), put(1, "reg-1", "-")]);
+    rig.udm.stop().await.expect("stop");
+}
+
+/// The UE left while it was restored, and registers while that registration is purged: the
+/// purge may have taken the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_that_is_back_during_the_purge_is_registered_3567() {
+    let rig = rig(|store, what| {
+        if what.starts_with("PATCH ") {
+            let mut back = ue(1);
+            back.amf_ue.uecm_dereg_token = Some("reg-2".to_string());
+            back.sdm_subscription_id = Some("own".to_string());
+            store.insert(1, back);
+        } else if store.get(1).unwrap().amf_ue.uecm_dereg_token.as_deref() == Some("reg-1") {
+            store.remove(1);
+        }
+        None
+    })
+    .await;
+    rig.add(ue(1));
+    rig.notify(json!({})).await;
+    let sent = rig.sent();
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(sent[0].starts_with("PATCH "), "{sent:?}");
+    assert_eq!(sent[1..], [put(1, "reg-1", SINCE), put(1, "reg-2", SINCE)]);
+    rig.udm.stop().await.expect("stop");
+}
+
+/// The same for a UE whose turn comes while its record is out of the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_whose_record_is_out_at_its_turn_is_restored_3567() {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let mut rig = rig(move |store, what| {
+        if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let other = if what.contains(&supi(1)) { 2 } else { 1 };
+            let ue = store.remove(other).expect("it is there");
+            let store = Arc::clone(store);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                store.insert(other, ue);
+            });
+        }
+        None
+    })
+    .await;
+    rig.restoration = UdmRestoration::new(Pace {
+        at_once: 1,
+        starts_within: Duration::ZERO,
+        ..Pace::default()
+    });
+    rig.add(ue(1));
+    rig.add(ue(2));
+    rig.notify(json!({ "dataToResync": ["UDM_UECM_REGISTRATION"] }))
+        .await;
+    assert_eq!(rig.sent(), [put(1, "reg-1", SINCE), put(2, "reg-2", SINCE)]);
     rig.udm.stop().await.expect("stop");
 }
