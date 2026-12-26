@@ -32,8 +32,11 @@ F-TEID 0.0.0.0 and an APN-AMBR of 0, so the MME could install the bearer but not
   NFs also read the value without the header, which amfd sends in the other direction.
 - The PGW-U F-TEID of the default bearer is the N3 tunnel of the UPF: it takes packets without a
   QFI as well.
-- The old layout is not read any more. smfd and amfd have to be updated together: with only one of
-  them new, sessions stay in 5GS.
+- The old layout is not read any more. smfd and amfd have to be updated together, amfd first:
+  - A new amfd with an old smfd leaves the session out of the transfer, so it stays in 5GS.
+  - An old amfd with a new smfd takes the first octet of the container for the length of the APN.
+    The MME gets a PDN connection with a wrong APN and, as before, without the address of the
+    PGW-C, so the session does not work in EPS.
 - `smf.gtpc.server` has to be set to an address that the SGW reaches.
 
 ## Tests
