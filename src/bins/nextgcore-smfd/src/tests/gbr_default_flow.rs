@@ -259,15 +259,9 @@ async fn a_gbr_default_flow_hides_the_eps_bearer_id_2741() {
         let e_rab_id = setup_request(&n2).flows[0].2;
         assert_eq!(e_rab_id, given.then_some(6), "5QI {five_qi}");
 
-        let retrieved = handle_sm_context_retrieve(&reference).await;
-        let body: Value = serde_json::from_str(retrieved.http.content.as_deref().unwrap()).unwrap();
-        use base64::Engine as _;
-        let connection = base64::engine::general_purpose::STANDARD
-            .decode(body["ueEpsPdnConnection"].as_str().unwrap())
-            .unwrap();
-        // The APN with its length, the PDN type, the address, the QCI and the EBI.
-        assert_eq!(connection.len(), 9 + 6 + usize::from(given));
-        assert_eq!(connection.last() == Some(&6), given, "5QI {five_qi}");
+        let pgw_c = super::eps_transfer::PGW_C;
+        let retrieved = retrieve_sm_context(&reference, &Default::default(), pgw_c);
+        assert_eq!(retrieved.status, if given { 200 } else { 403 });
 
         let takes_over = create(supi, 5, 1, 1, "status", "EXISTING_PDU_SESSION");
         let taken = handle_sm_context_create(&takes_over).await;

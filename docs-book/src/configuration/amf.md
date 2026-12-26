@@ -92,7 +92,7 @@ The binary also takes flags that are not part of the YAML file:
 |---|---|---|
 | `-c, --config` | `/etc/nextgcore/amf.yaml` | Configuration file path. |
 | `-l, --log-level` | `info` | `trace`, `debug`, `info`, `warn`, `error`. |
-| `--ngap-addr` | `127.0.0.1:38412` | NGAP (N2) bind address. Loopback by default (#1308): a gNB on another host needs it set; `amf.ngap.server` does not set it. |
+| `--ngap-addr` | `127.0.0.1:38412` | NGAP (N2) bind address. Loopback by default (#1308): a gNB on another host needs it or `amf.ngap.server` set (#1311); the flag wins. |
 | `--sctp-backend` | `userspace` | `userspace` (sctp-proto over UDP, matched nextgsim gNB) or `kernel` (Linux kernel SCTP for an external RAN; requires the `kernel-sctp` build feature and libsctp). |
 
 Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker builder compiles amfd with it) and `ntn` (non-normative NTN timer extension, see `AMF_NTN_TIMING_ADVANCE_US`).
@@ -114,6 +114,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 | `AMF_N26_ADDR` / `AMF_N26_PORT` | Opens the N26 GTPv2-C endpoint for EPS↔5GS interworking (idle-mode context transfer, connected-mode handover). Unset = no N26. Port default `2124`. A bind failure is logged and N26 stays off; the AMF still serves 5GC. |
 | `AMF_N26_MME_ADDR` | Comma-separated target MME N26 endpoints for 5GS→EPS Forward Relocation; a bare address gets port `2123`. Malformed entries are skipped with a log. |
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
+| `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). |
 | `AMF_PEER_SBI_ADDR` / `AMF_PEER_SBI_PORT` | Fallback peer AMF (UE context transfer by 5G-GUTI) when the NRF cannot discover one. Port default `7777`. |
 | `LMF_SBI_ADDR` / `LMF_SBI_PORT` | Fallback LMF when none is discoverable via the NRF. |
 | `NWDAF_SBI_ADDR` / `NWDAF_SBI_PORT` | Fallback NWDAF for `paging.strategy: nwdaf-mobility` when none serving `nnwdaf-analyticsinfo` is discoverable via the NRF (logged when used). Port default `7777`. |
@@ -148,6 +149,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 - **Policy associations end at the PCF that holds them (#2835).** When a UE is deregistered, or its AM or UE policy association is terminated or replaced, the AMF deletes the association at the PCF it was created at. If the PCF does not answer, or answers with a 5xx or 429, the AMF tries again up to four times (after 1, 2, 4 and 8 s, or after the `Retry-After` of a 429 or 503, at most 10 s), then logs a warning. Deletes that are still waiting are lost when the AMF stops.
 - **Multiple NRF entries** in `sbi.client.nrf` are parsed but only the first is used — additional entries are currently inert.
 - `amf.ngap.server[0]` and `amf.sbi.server[0]` are the NGAP and SBI listen addresses (#1311). `--ngap-addr` and `AMF_SBI_ADDR`/`AMF_SBI_PORT` override them; with neither, loopback (#1308). There is no `amf.metrics.server` (#1312); the metrics endpoint is `NEXTGCORE_METRICS_BIND`:`AMF_METRICS_PORT`.
+- **N2 needs IPsec.** The AMF runs NGAP over plain SCTP. TS 33.501 §9.2 asks for confidentiality, integrity and replay protection on N2, so put IPsec around it (a security gateway, or the host) unless N2 stays inside a closed network. Without it, keys such as the K_gNB can be read on the path, and any host that reaches the port can act as a gNB. The AMF logs a warning at the start when it listens on an address other than loopback. `amf.ngap.security.external_protection: true` (default `false`) states that N2 is protected from outside and ends the warning; it protects nothing itself. DTLS over SCTP is planned (#2688). An unknown key in `amf.ngap.security` stops the start.
 - `amf.ngap.setup_timeout_ms` (default `30000`) is how long an SCTP association may exist without a successful NG Setup (#3141), with both SCTP backends. After it the AMF sends a SHUTDOWN and counts the association in `amf_ng_setup_timeouts_total`; if the peer does not complete the SHUTDOWN within 5 s, the association is dropped. A failed NG Setup does not extend the time; the log then names the gNB's address and the cause of the last NG SETUP FAILURE. A value of 1000 or less stops the start: an NG SETUP FAILURE tells the gNB to wait 1 s before it tries again (Time to Wait). The AMF uses one association per gNB, so an additional one, which has no NG Setup of its own (TS 38.412 §7), ends as well (#2689). The log then says `additional association of gNB <id>, not supported`, and the metric counts it under `setup="additional"`.
 - `amf.ngap.removal_wait_ms` (default `1000`, 100 to 10000) and `amf.ngap.backup_amf_name` (#2685): when the AMF stops in an orderly way (SIGTERM), it deregisters at the NRF and then sends each gNB an AMF STATUS INDICATION (TS 38.413 §8.7.6) with all its GUAMIs, so that the gNBs choose another AMF of the AMF set. It keeps the associations for `removal_wait_ms` and then shuts them down; a gNB that takes nothing does not make this longer. A message that is being processed at the end is finished, for at most 5 s more. Keep it well below the pod's `terminationGracePeriodSeconds`. `backup_amf_name` is the AMF Name of the AMF that takes the GUAMIs over (TS 23.501 §5.21.2.2.2), a PrintableString of 1 to 150 characters; without it the gNBs are told no backup AMF. A value outside these limits stops the start.
 - `amf.ngap.sctp` sets when the `userspace` SCTP backend gives up a gNB that stopped answering (#2673), and how many associations it holds (#2674). Every key is optional, and an unknown key or a value that cannot work (0, over an hour, `rto_max_ms` below `rto_min_ms`, `rto_initial_ms` outside them) stops the start.
@@ -251,6 +253,19 @@ Exempt from the service area restriction:
 The specification leaves the high priority exemption to the operator. The AMF always grants it.
 
 An area is matched by its `tacs`. The AMF cannot match an `areaCode`: it logs a warning that names the member of the subscription data, and leaves the area out. An allowed area that is left out allows nothing. The same warning is given for any other value that the AMF cannot read.
+
+## AM policy of the PCF
+
+At a registration the AMF creates an AM policy association at the PCF (TS 29.507, #2832). It sends the subscribed service area restriction, RFSP index and UE-AMBR, and uses what the PCF answers in their place for as long as the association exists. There is no setting for it. An emergency registration has no association.
+
+| Decision of the PCF | What the AMF does |
+|---|---|
+| `servAreaRes` | Enforces it like the subscribed one ([Mobility restrictions](#mobility-restrictions)). A connected UE gets a changed one in a Configuration Update Command at once, an idle one at its next connection. |
+| `rfsp`, `ueAmbr` | Sends them to the gNB in the Initial Context Setup Request, and changed ones in a UE Context Modification Request. |
+| `triggers` | Reports `LOC_CH` and `PRA_CH`, and to a PCF with the feature UE-AMBR_Authorization a changed subscribed UE-AMBR (`UE_AMBR_CH`). |
+| `pras` | Reports the presence in areas that are given by tracking areas or NR cells, and `UNKNOWN` for others. |
+
+A policy update with a member that the AMF cannot apply is answered `400`, and nothing of it is applied. In the answer to a create or update such a member is left out with a warning. That is so for an area given by an `areaCode` or by a maximum number of tracking areas.
 
 ## Location services
 

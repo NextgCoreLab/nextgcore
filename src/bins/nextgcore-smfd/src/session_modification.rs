@@ -478,4 +478,5 @@ pub(crate) fn store_decision(
     drop(ctx);
     let before = enforced.pcc_decisions.revalidation_time.as_deref();
     crate::revalidation::decided(sm_context_ref, before);
+    crate::charging::decided(sm_context_ref, &enforced.pcc_decisions);
 }

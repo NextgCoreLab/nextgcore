@@ -117,8 +117,6 @@ pub trait UeIdentity {
     fn amf_ue(&self) -> &AmfUe;
     /// The same, to write.
     fn amf_ue_mut(&mut self) -> &mut AmfUe;
-    /// The RAN UE NGAP ID currently serving this UE.
-    fn ran_ue_ngap_id(&self) -> u32;
     /// #2370 review R2 B1: a record that carries a UE's identity without being that UE
     /// yet (a provisional copy made for an authentication). The identity resolvers
     /// below skip it.
@@ -450,21 +448,6 @@ impl<T: Clone + UeIdentity> UeStore<T> {
             .map(|(id, ue)| (*id, ue.clone()))
     }
 
-    /// The AMF-UE-NGAP-ID and record of the UE currently served by this
-    /// RAN-UE-NGAP-ID.
-    ///
-    /// Unlike SUPI and GUTI this is **not** globally unique — a RAN UE NGAP ID is
-    /// only unique within one gNB — so a caller that can see more than one gNB
-    /// must narrow by association itself. The single production caller resolves a
-    /// UE whose association it already knows.
-    pub fn find_by_ran_ue_ngap_id(&self, ran_ue_ngap_id: u32) -> Option<(u64, T)> {
-        self.read()
-            .ues
-            .iter()
-            .find(|(_, ue)| ue.ran_ue_ngap_id() == ran_ue_ngap_id)
-            .map(|(id, ue)| (*id, ue.clone()))
-    }
-
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Records<T>> {
         self.records.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -491,9 +474,6 @@ mod tests {
         }
         fn amf_ue_mut(&mut self) -> &mut AmfUe {
             &mut self.amf_ue
-        }
-        fn ran_ue_ngap_id(&self) -> u32 {
-            self.ran_ue_ngap_id
         }
         fn is_unauthenticated(&self) -> bool {
             self.amf_ue.supi.is_none()

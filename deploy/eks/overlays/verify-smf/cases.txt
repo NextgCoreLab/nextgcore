@@ -36,6 +36,13 @@ subscription dnn=403/EST-REJECT-27 type=403/EST-REJECT-51
 subscription silent=500/EST-REJECT-38 again=201/EST-ACCEPT
 subscription notified=204 session=200 upf=2
 subscription sessions=2 registrations=2
+# dns-delete (#3050): requests at the EASDF that is first at the creation, and at the one that is first at
+# the end; the first one answers 503 once.
+dns-delete created=1/0
+dns-delete release=204 deletes=1/0
+dns-delete again=2/0
+# not-charged (#2737): each rule is counted once, and the PCF and DNN are named once in the log.
+not-charged creates=201/EST-ACCEPT,201/EST-ACCEPT notify=204 rules=2 named=1
 # admission (#2669 #2973): a pool for each DNN, and a subscriber who is barred.
 admission internet=10\.45\.0\.2 ims=10\.46\.0\.2 other=403/EST-REJECT-27
 admission barred=204 commands=REL-COMMAND-8,REL-COMMAND-8 upf=0 create=403/EST-REJECT-8
@@ -134,3 +141,9 @@ gbr-default pcf=1 upf=2:3/4:1/2 gnb=rates ue=1
 gbr-default rates=none session=504/EST-REJECT-38 policy=deleted
 gbr-default configured=xr upf=2:3/4:1/2 gnb=rates ue=87
 gbr-default configured=xr dnn=internet upf=1:100/100:none gnb=none ue=none
+# eps-move (#2736): the PDN connection for an MME (F-TEIDs as interface type and address, the AMBR in kbit/s) and its
+# bearer; the default bearer kept back; a session without an EPS bearer ID.
+eps-move status=200 apn=internet\.mnc001\.mcc001\.gprs ebi=6 ue=same pgw_c=7:127\.0\.0\.1 ambr=50000/100000
+eps-move bearer=6 qci=9 sgw=1:0\.0\.0\.0:teid0 pgw_u=5:127\.0\.0\.1
+eps-move kept_back=403 cause=DEFAULT_EBI_NOT_TRANSFERRED
+eps-move ebi=none status=200 octets=0

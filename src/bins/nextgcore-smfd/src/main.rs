@@ -20,10 +20,13 @@
 
 use anyhow::{Context, Result};
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+use nextgcore_sbi::delegated::{Producer, Wanted};
+use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
     send_bad_request, send_not_found, SbiServer, SbiServerConfig as NextgcoreSbiServerConfig,
 };
+use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -31,6 +34,7 @@ use std::sync::Arc;
 
 mod address_pools; // #2669: the UE address pools of smf.session
 mod binding;
+mod charging; // #2737: what is not charged, and that the operator hears of it
 mod context;
 mod default_flow; // #2741: a GBR QoS flow as the default one
 #[cfg(feature = "demo-d443a-edge-budget")]
@@ -42,6 +46,7 @@ mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
 mod eps_to_5gs; // #475: EPS→5GS handover over N26, the PGW-C+SMF side (TS 23.502 §4.11.1.2.2)
+mod eps_transfer; // #2736: the EPS PDN connection of a session that moves to EPS
 mod event;
 mod event_delivery; // #2720: event notifications are sent off the request path
 mod event_exposure; // #79: Nsmf_EventExposure resource model + notification
@@ -167,6 +172,7 @@ fn render_metrics() -> String {
     event_delivery::NOTIFICATIONS.render(&mut out);
     state_writer::render(&mut out);
     pcc_sdf::render_metrics(&mut out);
+    charging::render(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
     #[cfg(feature = "demo-d443f-compute-upf")]
@@ -2594,8 +2600,8 @@ impl DefaultDnnError {
 /// Deliberately does NOT populate the shared NF cache: `amfd` and `udmd` each
 /// carry a full cache-populating discovery routine, and a third copy is a
 /// maintenance cost this issue does not need. What the SMF wants is one address.
-async fn discover_udm_sdm_endpoint() -> Option<(String, u16)> {
-    discover_udm_service_endpoint("nudm-sdm").await
+async fn discover_udm_sdm_endpoint() -> Option<Producer> {
+    discover_udm_service_endpoint(SbiServiceType::NudmSdm).await
 }
 
 /// Resolve a UDM `nudm-uecm` endpoint (#79).
@@ -2604,8 +2610,8 @@ async fn discover_udm_sdm_endpoint() -> Option<(String, u16)> {
 /// advertise the two services on different ports — `udm_service_endpoint_from_search_result`
 /// already prefers a service's own `ipEndPoints` for exactly that reason, and
 /// asking for one service name and using the answer for another would defeat it.
-pub(crate) async fn discover_udm_uecm_endpoint() -> Option<(String, u16)> {
-    discover_udm_service_endpoint("nudm-uecm").await
+pub(crate) async fn discover_udm_uecm_endpoint() -> Option<Producer> {
+    discover_udm_service_endpoint(SbiServiceType::NudmUecm).await
 }
 
 /// The shared body of the two lookups above.
@@ -2613,7 +2619,14 @@ pub(crate) async fn discover_udm_uecm_endpoint() -> Option<(String, u16)> {
 /// The env fallback is deliberately shared: `UDM_SBI_ADDR`/`UDM_SBI_PORT` names one
 /// UDM, so a deployment with no NRF gets both services at the same address, which
 /// is what a single-container UDM actually does.
-async fn discover_udm_service_endpoint(service: &str) -> Option<(String, u16)> {
+///
+/// #2931: when the SCP does the discovery, it finds the UDM, and neither the NRF nor the
+/// environment is asked.
+async fn discover_udm_service_endpoint(service: SbiServiceType) -> Option<Producer> {
+    if nextgcore_sbi::delegated::delegates() {
+        return Some(Producer::Delegated(Wanted::new(NfType::Udm, service)));
+    }
+    let service = service.to_name();
     let sbi_ctx = global_context();
     let nrf_uri = match sbi_ctx.get_nrf_uri().await {
         Some(uri) => Some((uri, true)),
@@ -2645,7 +2658,7 @@ async fn discover_udm_service_endpoint(service: &str) -> Option<(String, u16)> {
                         .and_then(|json| udm_service_endpoint_from_search_result(&json, service))
                     {
                         log::debug!("UDM {service} discovered via NRF at {}:{}", ep.0, ep.1);
-                        return Some(ep);
+                        return Some(Producer::At(ep.0, ep.1));
                     }
                     log::debug!("NRF returned no usable UDM {service} endpoint");
                 }
@@ -2660,7 +2673,7 @@ async fn discover_udm_service_endpoint(service: &str) -> Option<(String, u16)> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(7777);
-    Some((host, port))
+    Some(Producer::At(host, port))
 }
 
 /// Pull a named UDM service's address out of a TS 29.510 `SearchResult`.
@@ -2811,14 +2824,16 @@ async fn fetch_subscribed_default_dnn(
     sst: u8,
     sd: Option<&str>,
 ) -> Result<String, DefaultDnnError> {
-    let (host, port) = discover_udm_sdm_endpoint()
+    let udm = discover_udm_sdm_endpoint()
         .await
         .ok_or(DefaultDnnError::NoUdmEndpoint)?;
-    let client = udm::udm_client(&host, port).await;
+    let client = udm::udm_client(&udm).await;
 
     let path = smf_select_data_path(supi, sst, sd);
-    let response = client.get(&path).await.map_err(|e| {
-        DefaultDnnError::SdmRequestFailed(format!("Nudm_SDM_Get smf-select-data failed: {e}"))
+    let response = client.get(&path).await.map_err(|e| match e {
+        // The SCP found none.
+        SbiError::NoProducer(_) => DefaultDnnError::NoUdmEndpoint,
+        e => DefaultDnnError::SdmRequestFailed(format!("Nudm_SDM_Get smf-select-data failed: {e}")),
     })?;
     if !response.is_success() {
         return Err(DefaultDnnError::SdmAnswerUnusable(format!(
@@ -3301,7 +3316,8 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
             {
                 return refused;
             }
-            handle_sm_context_retrieve(sm_context_ref).await
+            let asked = eps_transfer::Asked::of(request.http.content.as_deref());
+            retrieve_sm_context(sm_context_ref, &asked, eps_transfer::pgw_c_address())
         }
 
         // Create PDU Session
@@ -5465,7 +5481,9 @@ impl SessionCreate {
                 binding.psi
             );
             let successor = self.status_uri.clone();
+            let running = SideEffectsRunning::begin();
             let released = tokio::spawn(async move {
+                let _running = running;
                 if up_connection_active(&reference) {
                     if let Some(amf_uri) = &binding.sm_context_status_uri {
                         let n2 = build_release_command_transfer();
@@ -5628,8 +5646,9 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
         log::error!("SM context {sm_context_ref}: no runtime to release the abandoned create on");
         return;
     };
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     handle.spawn(async move {
+        let _running = running;
         // Its own N4 session and SM policy association, by reference.
         release_user_plane(&sm_context_ref).await;
         if let Some(Some(binding)) = take_sm_context(&sm_context_ref) {
@@ -5683,7 +5702,6 @@ fn spawn_abandoned_create_release(sm_context_ref: String) {
                 release_side_effects(&sm_context_ref, &binding, announce).await;
             }
         }
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -6447,8 +6465,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     // the basis for matching the session at all.
                     log::warn!(
                         "[{supi}] SmContextCreateData carries a ueEpsPdnConnection this build \
-                         cannot parse ({} octets, neither a TS 29.274 Table 7.3.6-2 grouped IE \
-                         nor #78's positional layout): the EPS bearer contexts it describes \
+                         cannot parse ({} octets, no PDN Connection IE of TS 29.274): the \
+                         EPS bearer contexts it describes \
                          cannot be matched to this PDU session (TS 23.502 §4.11.1.2.2.2 step 4)",
                         bytes.len(),
                         supi = crate::context::log_ue(&supi)
@@ -6483,15 +6501,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             supi = crate::context::log_ue(&supi)
         );
         if pdn.pgw_c_control_fteid.is_none() {
-            // The ceiling, stated where it bites rather than left to be inferred: #78's
-            // positional container carries no endpoints at all, so a session restored
-            // from one cannot address the PGW-C for a later S5/S8 procedure. amfd's
-            // `pdn_connection_from_smf_container` documents the producing half.
             log::warn!(
                 "[{supi}] the ueEpsPdnConnection for PDU session {pdu_session_id} carries NO \
                  PGW-C S5/S8 control-plane F-TEID, which TS 29.274 Table 7.3.6-2 makes \
-                 mandatory. This is what #78's positional container omits; the session is \
-                 established but cannot address the PGW-C for a later S5/S8 procedure.",
+                 mandatory. The session is established but cannot address the PGW-C for a later \
+                 S5/S8 procedure.",
                 supi = crate::context::log_ue(&supi)
             );
         }
@@ -6589,7 +6603,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // §13.4.1, TS 29.500 §6.10.7 NOTE) and a sender without the token gets nowhere.
     let sdm_notify_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
     let sm_policy_notify_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
-    let sdm_subscription_id = match emergency {
+    let sdm_subscription = match emergency {
         true => None,
         false => {
             udm::subscribe_sm_data(
@@ -6686,7 +6700,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         _ => fsm.transition_to(gsm_sm::GsmState::Exception),
                     }
                     rollback();
-                    spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription_id.clone());
+                    spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription.clone());
                     rollback_create_nsac(
                         nsac_admitted,
                         nsac_nf_id.as_deref(),
@@ -6919,7 +6933,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 delete_unused_sm_policy(association).await;
             }
             rollback();
-            spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription_id.clone());
+            spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription.clone());
             rollback_create_nsac(
                 nsac_admitted,
                 nsac_nf_id.as_deref(),
@@ -6973,7 +6987,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     )
     .await;
     let easdf_dns_server = easdf_context.as_ref().and_then(|c| c.dns_server);
-    let easdf_dns_context_id = easdf_context.map(|c| c.id);
+    let (easdf_dns_context_id, easdf) = easdf_context.map(|c| (c.id, c.easdf)).unzip();
 
     // ---- #117: 5GS↔EPS interworking, EBI assignment (TS 23.502 §4.11.1.4.1) ----
     //
@@ -7168,12 +7182,14 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     serving_amf_writer: 0,
                     fsm: fsm.clone(),
                     easdf_dns_context_id: easdf_dns_context_id.clone(),
+                    easdf,
                     easdf_dns_server,
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
                     sst,
                     sd: snssai_sd.clone(),
-                    sdm_subscription_id: sdm_subscription_id.clone(),
+                    sdm_subscription_id: sdm_subscription.as_ref().map(|s| s.id.clone()),
+                    sdm_subscription_udm: sdm_subscription.as_ref().and_then(|s| s.udm.clone()),
                     nsac_admitted,
                     nsac_nf_id: nsac_nf_id.clone(),
                     nsac_nsacf: nsac_nsacf.clone(),
@@ -7202,6 +7218,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         context.persist();
     }
     revalidation::decided(&sm_context_ref, None);
+    charging::decided(&sm_context_ref, &Default::default());
     // #3157: before the AMF's answer, so nothing the UE sends goes uncounted.
     usage_mon::apply_locked(&sm_context_ref).await;
     // #2208: the PCF's QoS monitoring policy for the session, installed at the PSA
@@ -10741,6 +10758,23 @@ fn nsac_release_of(binding: &context::PolicyBinding) -> Option<(u8, Option<Strin
 /// Release side-effect tasks still running (#912 review m5).
 static RELEASE_SIDE_EFFECTS_RUNNING: AtomicU64 = AtomicU64::new(0);
 
+/// Counts a task in `RELEASE_SIDE_EFFECTS_RUNNING` for as long as the task has it, however the
+/// task ends: finished, panicked, or dropped with its runtime.
+struct SideEffectsRunning;
+
+impl SideEffectsRunning {
+    fn begin() -> Self {
+        RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SideEffectsRunning {
+    fn drop(&mut self) {
+        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Wait, at most `budget`, until no release side effects are running (#912 review
 /// m5): a graceful shutdown would otherwise cut them when the runtime goes.
 async fn drain_release_side_effects(budget: std::time::Duration) {
@@ -10793,8 +10827,9 @@ fn spawn_release_side_effects_with(
     pcc_qos_mon::forget(sm_context_ref);
     let in_flight =
         ReleaseInFlight::begin_with(&binding.supi, binding.psi, nsac_release_of(&binding));
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         let _ = state_writer::written().await;
         // #1072 review M1: the NSACF DECREASE in the early, ungated stage, beside
         // the UDM cleanup and inside the same in-flight entry, so a create for the
@@ -10807,7 +10842,6 @@ fn spawn_release_side_effects_with(
         if let Ok(_permit) = release_side_effect_permits().clone().acquire_owned().await {
             release_side_effects(&reference, &binding, announce).await;
         }
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -10892,14 +10926,18 @@ fn n2_setup_fails_for_test() -> bool {
 /// marked in flight so a retry for the PSI supersedes or waits for them. Before, a
 /// create that had superseded a pending release's UECM DELETE and then failed left
 /// that record, and its own, at the UDM.
-fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription_id: Option<String>) {
+fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription: Option<udm::SdmSubscription>) {
     let mut binding = context::PolicyBinding::snapshot_default();
     binding.supi = supi.to_string();
     binding.psi = psi;
-    binding.sdm_subscription_id = sdm_subscription_id;
+    if let Some(subscription) = sdm_subscription {
+        binding.sdm_subscription_id = Some(subscription.id);
+        binding.sdm_subscription_udm = subscription.udm;
+    }
     let in_flight = ReleaseInFlight::begin(&binding.supi, binding.psi);
-    RELEASE_SIDE_EFFECTS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         // R27 #1890: in flight first, then the check (see
         // `spawn_abandoned_create_release`). A newer session for the pair registered
         // at the UDM after this create, so its record is the one a deregistration
@@ -10911,7 +10949,6 @@ fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription_id: Option<St
         }
         release_udm_cleanup(&binding, Some(&in_flight.entry)).await;
         drop(in_flight);
-        RELEASE_SIDE_EFFECTS_RUNNING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -10945,10 +10982,10 @@ async fn release_udm_cleanup(binding: &context::PolicyBinding, entry: Option<&Re
     //
     // #1875: either one that fails (or times out) is parked and retried until the UDM
     // takes it. Only with the UDM leg on: off, neither was ever created.
-    if let Some(sub_id) = &binding.sdm_subscription_id {
+    if let Some(subscription) = binding.sdm_subscription() {
         let done = tokio::time::timeout(
             UDM_RELEASE_TIMEOUT,
-            udm::unsubscribe_sm_data(&binding.supi, sub_id),
+            udm::unsubscribe_sm_data(&binding.supi, &subscription),
         )
         .await;
         if done.is_err() {
@@ -10960,7 +10997,8 @@ async fn release_udm_cleanup(binding: &context::PolicyBinding, entry: Option<&Re
         if !matches!(done, Ok(true)) && udm::enabled() {
             reconcile::park(reconcile::Cleanup::SdmUnsubscribe {
                 supi: binding.supi.clone(),
-                subscription_id: sub_id.clone(),
+                subscription_id: subscription.id,
+                udm: subscription.udm,
             });
         }
     }
@@ -11005,11 +11043,16 @@ async fn release_side_effects(
     binding: &context::PolicyBinding,
     announce: bool,
 ) {
-    // #114: a failure leaves an orphan the EASDF's own capacity cap bounds, whereas
-    // failing the release would leave this SMF's session state inconsistent with
-    // the AMF's.
+    // #114: a failure does not fail the release, which would leave this SMF's session
+    // state inconsistent with the AMF's. #3050: it is retried.
     if let Some(ctx_id) = &binding.easdf_dns_context_id {
-        easdf::delete_dns_context(&binding.supi, ctx_id).await;
+        let done = easdf::delete_dns_context(binding.easdf.as_ref(), ctx_id, false).await;
+        if matches!(done, easdf::Deletion::Failed(_)) {
+            reconcile::park(reconcile::Cleanup::DnsContextDelete {
+                easdf: binding.easdf.clone(),
+                context_id: ctx_id.clone(),
+            });
+        }
     }
     // #291: the eleven-wide per-UE EBI space (TS 24.301 §9.3.2) otherwise leaks one
     // identity per session lifetime. The AMF's authority is the same
@@ -11282,7 +11325,7 @@ fn resume_interrupted_releases() {
         );
     }
     for (reference, command) in interrupted {
-        spawn_gsm_expiry(async move { run_network_release(&reference, &command).await });
+        spawn_gsm_release(async move { run_network_release(&reference, &command).await });
     }
 }
 
@@ -11544,7 +11587,11 @@ async fn run_gsm_timer_tick() {
                 // the tick owns every other T3591/T3592 and the shutdown check, so
                 // a slow AMF (or, before the delete moved to its own task, a slow
                 // PCF) times N exhausted sessions stalled all of them.
+                // The abandon of a T3592 releases the session.
+                let releases = entry.timer_id == timer::SmfTimerId::T3592;
+                let running = releases.then(SideEffectsRunning::begin);
                 spawn_gsm_expiry(async move {
+                    let _running = running;
                     abandon_gsm_procedure(&sm_context_ref, entry.timer_id).await;
                     // #1390 review m5: the session is idle again (if it is still
                     // there): a held-back QoS Monitoring Request goes out.
@@ -11585,6 +11632,16 @@ fn spawn_gsm_expiry(work: impl std::future::Future<Output = ()> + Send + 'static
         let Ok(_permit) = gsm_expiry_permits().clone().acquire_owned().await else {
             return;
         };
+        work.await;
+    });
+}
+
+/// [`spawn_gsm_expiry`] for work that ends in a release, or can: counted from now on, also while
+/// it waits for its turn, so a graceful shutdown waits for it.
+fn spawn_gsm_release(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let running = SideEffectsRunning::begin();
+    spawn_gsm_expiry(async move {
+        let _running = running;
         work.await;
     });
 }
@@ -13835,152 +13892,75 @@ fn parse_sm_context_release_data(request: &SbiRequest) -> SmContextReleaseData {
     }
 }
 
-/// Handle SM Context Retrieve
-async fn handle_sm_context_retrieve(sm_context_ref: &str) -> SbiResponse {
+/// Answer an SM Context Retrieve (TS 29.502 §5.2.2.6). `pgw_c` is this SMF's S5/S8 address.
+fn retrieve_sm_context(
+    sm_context_ref: &str,
+    asked: &eps_transfer::Asked,
+    pgw_c: Option<std::net::IpAddr>,
+) -> SbiResponse {
     log::info!("SM Context Retrieve request for ref={sm_context_ref}");
-
-    let ctx = smf_self();
-    if let Ok(context) = ctx.read() {
-        if let Some(mut sess) = context.sess_find_by_sm_context_ref(sm_context_ref) {
-            // #117: the EBI the AMF assigned this session, when interworking is on.
-            // Read from the policy binding, which is where the create path recorded
-            // it; `None` reproduces #78's output exactly.
-            let eps_bearer_id = context.policy_bindings.read().ok().and_then(|b| {
-                let binding = b.get(sm_context_ref)?;
-                // #3261: the 5QI in force; the record of a session made in 5GS has none.
-                if binding.five_qi != 0 {
-                    sess.session_qos.index = binding.five_qi;
-                }
-                // #2666: it stays in 5GS.
-                if up_security::integrity_required(binding.up_security) {
-                    return None;
-                }
-                binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id)
-            });
-            let up_cnx_state = match sess.up_cnx_state {
-                context::UpCnxState::Activated => "ACTIVATED",
-                context::UpCnxState::Activating => "ACTIVATING",
-                context::UpCnxState::Deactivated => "DEACTIVATED",
-            };
-
-            let mut response_body = serde_json::json!({
-                "smContextRef": sm_context_ref,
-                "pduSessionId": sess.psi,
-                "dnn": sess.session_name,
-                "sNssai": {
-                    "sst": sess.s_nssai.sst,
-                    "sd": sess.s_nssai.sd
-                },
-                "upCnxState": up_cnx_state,
-                // #78: `ueEpsPdnConnection` is a REQUIRED member of
-                // SmContextRetrievedData (TS29502_Nsmf_PDUSession.yaml), and it was
-                // absent -- so the body did not deserialise as the type the AMF
-                // expects even once Retrieve started answering 200.
-                "ueEpsPdnConnection": build_ue_eps_pdn_connection(&sess, eps_bearer_id),
-            });
-            // Only include what the session actually holds: an absent member means
-            // "not applicable", while a member present with a placeholder value is a
-            // claim about the session that is not true.
-            if let Some(ref uri) = sess.sm_context_status_uri {
-                response_body["smContextStatusUri"] = serde_json::json!(uri);
-            }
-
-            return SbiResponse::with_status(200)
-                .with_body(response_body.to_string(), "application/json");
-        }
-    }
-
-    // #78: a ProblemDetails body, not a bare status/cause pair. TS 29.500 §5.2.7
-    // and the Nsmf yaml both make the 404 body a ProblemDetails, and a consumer
-    // deserialising one gets nothing usable from `{"status":..,"cause":..}` alone.
-    problem_response(
-        404,
-        "CONTEXT_NOT_FOUND",
-        "No SM context for this smContextRef",
-    )
-}
-
-/// Build the `ueEpsPdnConnection` member of `SmContextRetrievedData`
-/// (TS 29.502 §5.2.2.6.1, #78).
-///
-/// The member carries the EPS PDN Connection this 5GS session maps to, for
-/// 5GS↔EPS interworking (TS 23.502 §4.11.1.4.1). It is a `Bytes` (base64-encoded
-/// octet string) in the yaml: the encoded `ueEpsPdnConnection` container.
-///
-/// **What this returns, and what it deliberately does not.** #78 shipped the
-/// minimal PDN-connection descriptor derivable from the 5GS session (APN, PDN
-/// type, the UE address, the default bearer's QoS) and **no** bearer-context list,
-/// because there was no EBI assignment anywhere in the tree and a fabricated
-/// bearer list is worse than a minimal one: the AMF would forward it to an MME that
-/// would then try to use bearers this SMF has not established.
-///
-/// #117 changes exactly one thing about that: when an EBI **was** assigned, the
-/// descriptor names it. That is not a fabrication — the AMF allocated the identity
-/// and the UE has already been told about it in the Mapped EPS bearer contexts IE,
-/// so an MME receiving it will find the bearer the UE claims to have. With no EBI
-/// assigned (interworking off, or the assignment failed) the output is byte-for-byte
-/// what #78 produced, which is what keeps criterion 5 true.
-fn build_ue_eps_pdn_connection(sess: &context::SmfSess, eps_bearer_id: Option<u8>) -> String {
-    use base64::Engine as _;
-    // TS 24.301 PDN type values: 1 = IPv4, 2 = IPv6, 3 = IPv4v6.
-    let pdn_type: u8 = match sess.session_type {
-        context::PduSessionType::Ipv6 => 2,
-        context::PduSessionType::Ipv4v6 => 3,
-        _ => 1,
+    let found = smf_self().read().ok().and_then(|ctx| {
+        let sess = ctx.sess_find_by_sm_context_ref(sm_context_ref)?;
+        let binding = ctx
+            .policy_bindings
+            .read()
+            .ok()?
+            .get(sm_context_ref)
+            .cloned();
+        let uplink = ctx
+            .upf_ul_endpoints
+            .read()
+            .ok()?
+            .get(sm_context_ref)
+            .copied();
+        Some((sess, binding, uplink))
+    });
+    let Some((sess, binding, uplink)) = found else {
+        return problem_response(
+            404,
+            "CONTEXT_NOT_FOUND",
+            "No SM context for this smContextRef",
+        );
     };
-    let mut buf: Vec<u8> = Vec::new();
-    // APN, length-prefixed as in TS 24.301 §9.9.4.1.
-    let apn = sess.session_name.as_deref().unwrap_or("");
-    let apn_bytes = apn.as_bytes();
-    buf.push(apn_bytes.len().min(u8::MAX as usize) as u8);
-    buf.extend_from_slice(&apn_bytes[..apn_bytes.len().min(u8::MAX as usize)]);
-    buf.push(pdn_type);
-    // The UE address the PDN connection carries.
-    match sess.ipv4_addr {
-        Some(addr) => buf.extend_from_slice(&addr.octets()),
-        None => buf.extend_from_slice(&[0, 0, 0, 0]),
-    }
-    // Default bearer QoS as an EPS **QCI**, mapped per TS 23.502 Annex C.
-    //
-    // #62: this used to push `sess.session_qos.index` — the raw 5QI — with a comment
-    // asserting it "is what maps onto the EPS QCI". For the standardised 5QIs 1..=9
-    // that happens to be true, which is why it was invisible; for anything else the
-    // container handed to an AMF (and onward to an MME) declared a QCI value that
-    // TS 23.203 does not define, and an MME would either reject the PDN connection or
-    // enforce a QoS the session was never authorised with.
-    //
-    // The mapping already existed and this was its second, unmapped call site.
-    // `gsm_build::encode_mapped_eps_bearer_context` — the IE that tells the *UE* about
-    // the same bearer — goes through `qci_for_5qi`, so the two descriptions of one
-    // bearer disagreed: the UE was told "no mapped EPS QoS" while the MME was told a
-    // QCI equal to a 5QI with no EPS equivalent. One wire fact, two spellings, and only
-    // the tested one was right (#335, #340).
-    //
-    // A 5QI with no EPS equivalent encodes as **0**, which TS 24.301 §9.9.4.3 reserves.
-    // The layout here is positional (#78's), so the octet cannot be omitted the way
-    // `encode_mapped_eps_bearer_context` omits its whole parameter — and a reserved
-    // value an MME must reject is a better answer than a plausible wrong one.
-    match gsm_build::qci_for_5qi(sess.session_qos.index) {
-        Some(qci) => buf.push(qci),
-        None => {
-            log::warn!(
-                "[smContextRef={}] 5QI {} has no standardised EPS QCI (TS 23.502 Annex C maps only \
-                 standardised 5QIs one-to-one), so the ueEpsPdnConnection carries the \
-                 reserved QCI 0: this session's default bearer cannot be described to an \
-                 MME, and moving it to EPS will be refused rather than mis-enforced",
-                sess.sm_context_ref.as_deref().unwrap_or("unknown-ref"),
-                sess.session_qos.index
-            );
-            buf.push(0);
+    let connection = match binding.filter(|_| !asked.other_type) {
+        Some(b) => eps_transfer::pdn_connection(&sess, &b, uplink, pgw_c, asked),
+        None => Ok(None),
+    };
+    let container = match connection {
+        Ok(Some(ie)) => {
+            use base64::Engine as _;
+            let mut bytes = bytes::BytesMut::new();
+            ie.encode(&mut bytes);
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
         }
+        // Mandatory, and empty when there is no PDN connection in the answer.
+        Ok(None) => String::new(),
+        Err(refused) => {
+            let (cause, detail) = refused.cause();
+            log::info!("ref={sm_context_ref}: does not move to EPS: {detail}");
+            return problem_response(403, cause, detail);
+        }
+    };
+    let mut slice = serde_json::json!({ "sst": sess.s_nssai.sst });
+    if let Some(sd) = sess.s_nssai.sd {
+        slice["sd"] = format!("{sd:06X}").into();
     }
-    // #117: the EPS bearer identity, when one was assigned. Appended rather than
-    // inserted so the prefix stays identical to #78's output for a session without
-    // one — a peer parsing the earlier form reads the same first bytes.
-    if let Some(ebi) = eps_bearer_id {
-        buf.push(ebi);
+    let mut body = serde_json::json!({
+        "smContextRef": sm_context_ref,
+        "pduSessionId": sess.psi,
+        "dnn": sess.session_name,
+        "sNssai": slice,
+        "upCnxState": match sess.up_cnx_state {
+            context::UpCnxState::Activated => "ACTIVATED",
+            context::UpCnxState::Activating => "ACTIVATING",
+            context::UpCnxState::Deactivated => "DEACTIVATED",
+        },
+        "ueEpsPdnConnection": container,
+    });
+    if let Some(uri) = &sess.sm_context_status_uri {
+        body["smContextStatusUri"] = uri.as_str().into();
     }
-    base64::engine::general_purpose::STANDARD.encode(&buf)
+    SbiResponse::with_status(200).with_body(body.to_string(), "application/json")
 }
 
 // =============================================================================
@@ -15445,7 +15425,9 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
         binding.supi.clone(),
         binding.psi,
     );
+    let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         release_user_plane(&reference).await;
         match amf_uri {
             Some(amf_uri) => release_for_reactivation(&reference, &amf_uri, &supi, psi).await,
@@ -15779,6 +15761,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     if let Some(enforced) = &sdm_sdf_binding {
         let before = enforced.pcc_decisions.revalidation_time.as_deref();
         revalidation::decided(sm_context_ref, before);
+        charging::decided(sm_context_ref, &enforced.pcc_decisions);
     }
     if let Some(association) = binding.sm_policy() {
         spawn_pcc_rule_report(
@@ -15840,7 +15823,7 @@ fn start_network_release(
         binding.psi
     );
     let reference = sm_context_ref.to_string();
-    spawn_gsm_expiry(async move { run_network_release(&reference, &command).await });
+    spawn_gsm_release(async move { run_network_release(&reference, &command).await });
 }
 
 /// The 5GSM cause (TS 24.501 §9.11.4.2) told to the UE for the PCF's
@@ -15970,6 +15953,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 mod tests {
     mod easdf_context;
     mod emergency_without_supi;
+    mod eps_transfer;
     mod establishment_outcome;
     mod event_options;
     mod event_targets;
@@ -16591,6 +16575,11 @@ mod tests {
         gtp_path::s5s8_open(Some("127.0.0.1:0".parse().unwrap()), 1, Vec::new())
             .await
             .expect("S5/S8");
+        // #2736: the address an MME gets.
+        assert_eq!(
+            crate::eps_transfer::pgw_c_address(),
+            Some(std::net::Ipv4Addr::LOCALHOST.into())
+        );
         let sgw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         gtp_path::set_sgw_port_for_test(Some(sgw.local_addr().unwrap().port()));
         let refs: Vec<String> = (0..20).map(|i| format!("{}", 109_100 + i)).collect();
@@ -21440,7 +21429,7 @@ mod tests {
                     1,
                     "the DNS context create carries the token"
                 );
-                easdf::delete_dns_context(supi, &context.id).await;
+                easdf::delete_dns_context(Some(&context.easdf), &context.id, false).await;
                 assert_eq!(
                     bearer_requests_1648(
                         &seen,
@@ -21685,6 +21674,7 @@ mod tests {
                         // #114: no EASDF DNS context by default, so the release
                         // path has nothing to delete.
                         easdf_dns_context_id: None,
+                        easdf: None,
                         easdf_dns_server: None,
                         mapped_eps_bearer_id: None,
                         easdf_reported_eas: Vec::new(),
@@ -21693,6 +21683,7 @@ mod tests {
                         // #293: no SDM subscription by default, so the release path
                         // has nothing to unsubscribe.
                         sdm_subscription_id: None,
+                        sdm_subscription_udm: None,
                         nsac_admitted: false,
                         nsac_nf_id: None,
                         nsac_nsacf: None,
@@ -23008,16 +22999,12 @@ mod tests {
             use base64::Engine as _;
             let mut body: serde_json::Value =
                 serde_json::from_str(request.http.content.as_deref().expect("body")).expect("json");
-            // #78's positional layout this time, so the off-path is exercised against the
-            // container this tree's own SMF actually produces.
             let container = {
-                let mut buf = vec![APN_OFF.len() as u8];
-                buf.extend_from_slice(APN_OFF.as_bytes());
-                buf.push(1);
-                buf.extend_from_slice(&[10, 45, 4, 16]);
-                buf.push(8);
-                buf.push(9);
-                buf
+                use nextgcore_gtp::v2::{Gtp2ApnIe, Gtp2EbiIe, Gtp2PdnConnectionIe};
+                let mut pdn = Gtp2PdnConnectionIe::new();
+                pdn.add_ie(Gtp2ApnIe::from_string(APN_OFF).to_ie(0));
+                pdn.add_ie(Gtp2EbiIe::new(9).to_ie(0));
+                pdn.to_ie(0).value
             };
             body["ueEpsPdnConnection"] =
                 serde_json::json!(base64::engine::general_purpose::STANDARD.encode(&container));
@@ -23939,6 +23926,118 @@ mod tests {
     /// Wait until no release side effects run (all spawned tasks done).
     async fn side_effects_settled() {
         drain_release_side_effects(std::time::Duration::from_secs(5)).await;
+        let left = RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
+        assert_eq!(left, 0, "releases still running after 5 s");
+    }
+
+    /// Run `work` up to its first wait, and drop it there.
+    fn poll_once(work: impl std::future::Future<Output = ()>) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = std::pin::pin!(work).as_mut().poll(&mut context);
+    }
+
+    /// A release is counted from its start, also before its task runs. One whose task goes with
+    /// its runtime, or panics, is not counted as running for
+    /// ever: each later graceful shutdown, and each test that waits for the releases, would
+    /// wait out its whole budget.
+    #[test]
+    fn a_release_that_is_cut_off_does_not_count_as_running() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
+        let _seeded = crate::context::SeededState::track();
+        smf_context_init(64, 256, 512);
+        let running = || RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst);
+        seed_binding("cut-off-udm", 5);
+        set_policy_id("cut-off-udm", "pol-cut-off");
+        let spawners: [fn(); 9] = [
+            || {
+                let binding = context::PolicyBinding::snapshot_default();
+                spawn_release_side_effects("cut-off", binding)
+            },
+            || spawn_create_udm_rollback("imsi-001010000009122", 5, None),
+            || spawn_abandoned_create_release("cut-off".into()),
+            || {
+                let reason = r#"{"deregReason":"SMF_CONTEXT_TRANSFERRED"}"#;
+                let told = SbiRequest::post("/x").with_body(reason, "application/json");
+                crate::serving_smf_change::handle_dereg_notification("cut-off-udm", &told);
+            },
+            || {
+                let binding = lookup_policy_binding("cut-off-udm").unwrap();
+                let cause = policy::gsm_cause::REGULAR_DEACTIVATION;
+                start_network_release("cut-off-udm", &binding, cause, "test")
+            },
+            // The release that the one above recorded.
+            resume_interrupted_releases,
+            || {
+                let binding = lookup_policy_binding("cut-off-udm").unwrap();
+                assert!(restore_pcscf("cut-off-udm", &binding));
+            },
+            || {
+                let id = timer::SmfTimerId::T3592;
+                arm_gsm_timer("cut-off-udm", id, &[], "imsi-001010000000001", 5, None);
+                if let Some(t) = gsm_procedure_timers()
+                    .lock()
+                    .unwrap()
+                    .get_mut("cut-off-udm")
+                {
+                    t.attempts = u32::MAX;
+                    t.deadline = std::time::Instant::now();
+                }
+                poll_once(run_gsm_timer_tick());
+            },
+            || {
+                let n1 = policy::parse_establishment_request(&[0x2e, 5, 1, 0xc1, 0xff, 0xff]);
+                let create = SessionCreate {
+                    supi: "imsi-001010000000001".into(),
+                    psi: 5,
+                    emergency: false,
+                    existing: false,
+                    n1: n1.unwrap(),
+                    status_uri: None,
+                };
+                poll_once(create.release_replaced());
+            },
+        ];
+        for spawn in spawners {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let before = running();
+            runtime.block_on(async {
+                spawn();
+                assert_eq!(running(), before + 1);
+            });
+            drop(runtime);
+            assert_eq!(running(), before);
+        }
+    }
+
+    /// The same for the PDN connection deletions of a restarted SGW-C.
+    #[test]
+    fn a_deletion_for_a_restarted_sgw_that_is_cut_off_does_not_count_as_running() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
+        let _seeded = crate::context::SeededState::track();
+        smf_context_init(64, 256, 512);
+        let running = || gtp_handler::SGW_RESTART_DELETIONS_RUNNING.load(Ordering::SeqCst);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let before = running();
+        runtime.block_on(async {
+            let restart = gtp_path::SgwRestart {
+                previous: 1,
+                current: 2,
+                old_seen_at: std::time::Instant::now(),
+            };
+            let sgw = std::net::Ipv4Addr::new(192, 0, 2, 77).into();
+            drop(gtp_handler::delete_pdn_connections_of_sgw(
+                sgw, restart, "test",
+            ));
+            assert_eq!(running(), before + 1);
+        });
+        drop(runtime);
+        assert_eq!(running(), before);
     }
 
     /// #912 review B1: an established session's address is freed ONCE. After the
@@ -26766,6 +26865,178 @@ mod tests {
         assert_eq!((deregs, unsubs), (2, 2), "once at release, once reconciled");
     }
 
+    /// #2931: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the UDM. The setting is read
+    /// once in a process, so [`in_a_process_of_its_own_2931`] runs alone in one. The SCP is here.
+    #[tokio::test]
+    async fn the_scp_finds_the_udm_2931() {
+        const UDM: &str = "http://udm-a.invalid:81";
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<SbiRequest>>> = Default::default();
+        let sink = seen.clone();
+        let from_scp = |status, cause: &str| {
+            let problem = serde_json::json!({ "status": status, "cause": cause }).to_string();
+            SbiResponse::with_status(status)
+                .with_body(problem, "application/problem+json")
+                .with_header("Server", "SCP-scp1.5gc.local")
+        };
+        let answer = move |request: &SbiRequest, sent_before: usize| {
+            let uri = request.header.uri.as_str();
+            let named = request.http.get_header("3gpp-Sbi-Target-apiRoot").is_some();
+            let of_udm = match request.header.method.as_str() {
+                _ if uri.starts_with("/nnrf-disc/") => {
+                    let none = serde_json::json!({ "validityPeriod": 60, "nfInstances": [] });
+                    return SbiResponse::ok().with_json_body(&none).unwrap();
+                }
+                "GET" if uri.contains("0029312") => return from_scp(404, "USER_NOT_FOUND"),
+                "GET" if uri.contains("0029313") => {
+                    return from_scp(400, "NF_DISCOVERY_FAILURE");
+                }
+                "GET" if uri.contains("0029314") => SbiResponse::with_status(404)
+                    .with_body(r#"{"cause":"DATA_NOT_FOUND"}"#, "application/problem+json"),
+                "GET" => SbiResponse::ok()
+                    .with_json_body(&sm_data_with("40 Mbps", "80 Mbps", 6))
+                    .unwrap(),
+                "PUT" => SbiResponse::with_status(201),
+                "POST" => SbiResponse::with_status(201)
+                    .with_header("Location", format!("{UDM}{uri}/sub-gone")),
+                "DELETE" if named && uri.ends_with("/sub-gone") => {
+                    return from_scp(504, "TARGET_NF_NOT_REACHABLE");
+                }
+                // It got the request and did not answer.
+                "DELETE" if uri.ends_with("/sub-lost") && sent_before == 0 => {
+                    return SbiResponse::with_status(504)
+                        .with_body(r#"{"status":504}"#, "application/problem+json")
+                        .with_header("Server", "SCP-scp1.5gc.local");
+                }
+                _ => SbiResponse::with_status(204),
+            };
+            of_udm.with_header("3gpp-Sbi-Target-apiRoot", UDM)
+        };
+        let (scp, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |request: SbiRequest| {
+                let mut seen = sink.lock().unwrap();
+                let same = |r: &&SbiRequest| r.header.uri == request.header.uri;
+                let answer = answer(&request, seen.iter().filter(same).count());
+                seen.push(request);
+                async move { answer }
+            })
+            .await;
+        let scp_uri = format!("http://127.0.0.1:{}", addr.port());
+        let run = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(std::env::current_exe().expect("this program"))
+                .args(["--exact", "tests::in_a_process_of_its_own_2931"])
+                .args(["--ignored", "--nocapture"])
+                .env("NEXTGCORE_SBI_PROFILE", "dev")
+                .env("NEXTGCORE_SBI_SCP", &scp_uri)
+                .env("NEXTGCORE_SBI_SCP_DISCOVERY", "scp")
+                // Of the discovery by the SMF itself: neither is used for the UDM.
+                .env("NRF_URI", scp_uri)
+                .env("UDM_SBI_ADDR", "udm-of-the-environment.invalid")
+                .output()
+                .expect("it runs")
+        })
+        .await
+        .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{out}{err}");
+        assert!(out.contains("1 passed"), "{out}");
+        scp.stop().await.expect("stop");
+
+        let seen = seen.lock().unwrap();
+        let header = |r: &SbiRequest, name: &str| r.http.get_header(name).cloned();
+        let of_udm: Vec<_> = seen
+            .iter()
+            .filter(|r| r.header.uri.starts_with("/nudm-"))
+            .map(|r| {
+                let uri = r.header.uri.split('?').next().unwrap();
+                let service = header(r, "3gpp-Sbi-Discovery-service-names");
+                let nf_type = header(r, "3gpp-Sbi-Discovery-target-nf-type");
+                assert_eq!(nf_type.is_some(), service.is_some());
+                assert!(nf_type.is_none_or(|t| t == "UDM"));
+                let to = service.or(header(r, "3gpp-Sbi-Target-apiRoot"));
+                format!("{} {uri} {}", r.header.method, to.unwrap_or_default())
+            })
+            .collect();
+        let sdm = |supi| format!("/nudm-sdm/v2/imsi-00101000{supi}");
+        let session = "/nudm-uecm/v1/imsi-001010000029311/registrations/smf-registrations/9";
+        let (created, lost) = (sdm("0029311"), sdm("0029315"));
+        let lost_session = "/nudm-uecm/v1/imsi-001010000029315/registrations/smf-registrations/9";
+        assert_eq!(
+            of_udm,
+            [
+                format!("PUT {session} nudm-uecm"),
+                format!("GET {created}/sm-data nudm-sdm"),
+                format!("POST {created}/sdm-subscriptions nudm-sdm"),
+                // At the UDM that has it. That one is gone, so then at any.
+                format!("DELETE {created}/sdm-subscriptions/sub-gone {UDM}"),
+                format!("DELETE {created}/sdm-subscriptions/sub-gone nudm-sdm"),
+                format!("DELETE {session} nudm-uecm"),
+                // No answer does not say that it is gone: the retry goes there too.
+                format!("DELETE {lost}/sdm-subscriptions/sub-lost {UDM}"),
+                format!("DELETE {lost_session} nudm-uecm"),
+                format!("DELETE {lost}/sdm-subscriptions/sub-lost {UDM}"),
+                format!("GET {}/sm-data nudm-sdm", sdm("0029312")),
+                format!("GET {}/smf-select-data nudm-sdm", sdm("0029313")),
+                format!("GET {}/sm-data nudm-sdm", sdm("0029314")),
+            ]
+        );
+        let for_udm = |r: &&SbiRequest| {
+            r.http
+                .get_param("target-nf-type")
+                .is_some_and(|t| t == "UDM")
+        };
+        assert_eq!(seen.iter().find(for_udm).map(|r| &r.header.uri), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "the_scp_finds_the_udm_2931 runs it"]
+    async fn in_a_process_of_its_own_2931() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _upf = pfcp_path::stand_in::associated_upf().await;
+        smf_context_init(64, 256, 512);
+        udm::set_for_test(true);
+        let udm_a = Some(("udm-a.invalid".to_string(), 81));
+
+        let establishment = gsm_build::message_type::PDU_SESSION_ESTABLISHMENT_REQUEST;
+        let create = create_request(
+            "imsi-001010000029311",
+            9,
+            &n1(9, 1, establishment, &[0x91, 0]),
+        );
+        let created = handle_sm_context_create(&create).await;
+        assert_eq!(created.status, 201, "{:?}", created.http.content);
+        let root: serde_json::Value =
+            serde_json::from_str(created.http.content.as_deref().unwrap()).unwrap();
+        let sm_context_ref = root["smContextRef"].as_str().unwrap();
+        let binding = lookup_policy_binding(sm_context_ref).unwrap();
+        assert_eq!(binding.sdm_subscription_id.as_deref(), Some("sub-gone"));
+        assert_eq!(binding.sdm_subscription_udm, udm_a);
+        let released = handle_sm_context_release(sm_context_ref, None).await;
+        assert_eq!(released.status, 204);
+        assert!(!parked_1875(|_| true), "all of it is delivered");
+
+        let mut binding = context::PolicyBinding::snapshot_default();
+        binding.supi = "imsi-001010000029315".to_string();
+        binding.psi = 9;
+        binding.sdm_subscription_id = Some("sub-lost".to_string());
+        binding.sdm_subscription_udm = udm_a;
+        release_udm_cleanup(&binding, None).await;
+        assert!(parked_1875(|_| true));
+        reconcile::reconcile_once().await;
+        assert!(!parked_1875(|_| true));
+
+        // What the SCP says of the way to a UDM is no answer about the subscriber.
+        let read = |supi| udm::fetch_sm_data(supi, "internet", 1, None, None);
+        let refused = read("imsi-001010000029312").await;
+        assert!(matches!(refused, Err(udm::SmDataError::Unavailable)));
+        let dnn = fetch_subscribed_default_dnn("imsi-001010000029313", 1, None).await;
+        assert!(matches!(dnn, Err(DefaultDnnError::NoUdmEndpoint)));
+        let refused = read("imsi-001010000029314").await;
+        assert!(matches!(refused, Err(udm::SmDataError::DnnNotSubscribed)));
+    }
+
     /// #1875: a parked DECREASE or UECM deregistration names a (SUPI, PSI), not a
     /// session. A new session holding the pair supersedes it (nothing is sent: it
     /// would remove the live session's count or registration), and one still being
@@ -27002,6 +27273,7 @@ mod tests {
         reconcile::park(reconcile::Cleanup::SdmUnsubscribe {
             supi: "imsi-001010000019002".to_string(),
             subscription_id: "sub-park-1900".to_string(),
+            udm: None,
         });
         assert_eq!(state_writer::written().await, Ok(()));
         let written = std::fs::read_to_string(&path).unwrap_or_default();
@@ -32105,157 +32377,6 @@ mod tests {
         );
     }
 
-    /// #62 criterion 1: the `ueEpsPdnConnection` carries an EPS **QCI**, mapped per
-    /// TS 23.502 Annex C — not the raw 5QI.
-    ///
-    /// The defect was invisible for the default 5QI: Annex C maps standardised 5QIs
-    /// one-to-one, so for 5QI 9 the mapped and unmapped answers are the same octet.
-    /// It only shows on a 5QI with no EPS equivalent, which is why the test drives one.
-    ///
-    /// It also pins the DISAGREEMENT that made this a defect rather than a nit: the
-    /// same bearer is described to the UE by
-    /// `gsm_build::encode_mapped_eps_bearer_context`, which has always gone through
-    /// `qci_for_5qi`. So before this change the UE was told "no mapped EPS QoS" while
-    /// the MME was told a QCI equal to a 5QI that TS 23.203 does not define.
-    #[tokio::test]
-    async fn the_retrieved_ue_eps_pdn_connection_carries_a_mapped_qci_not_the_raw_5qi() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let _seeded = crate::context::SeededState::track();
-        use base64::Engine as _;
-
-        // Decode the QoS octet out of the container. Layout (#78, positional):
-        // [apn_len][apn ...][pdn_type][ipv4 x4][qci]  (+ [ebi] when assigned)
-        async fn qos_octet_for(sm_ref: &str) -> u8 {
-            let body: serde_json::Value = serde_json::from_str(
-                handle_sm_context_retrieve(sm_ref)
-                    .await
-                    .http
-                    .content
-                    .as_deref()
-                    .expect("body"),
-            )
-            .expect("json");
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(body["ueEpsPdnConnection"].as_str().expect("required"))
-                .expect("base64");
-            let apn_len = bytes[0] as usize;
-            // apn_len + 1 (len octet) + 1 (pdn type) + 4 (ipv4) = index of the QCI
-            bytes[apn_len + 6]
-        }
-
-        // A standardised 5QI: Annex C maps it 1:1, so the octet is the same number.
-        let standardised = seed_registered_session("imsi-001010000000620", 3, "internet");
-        assert_eq!(
-            qos_octet_for(&standardised).await,
-            9,
-            "5QI 9 is standardised, so the QCI is 9 (TS 23.502 Annex C, one-to-one)"
-        );
-
-        // A 5QI with NO EPS equivalent must not be emitted as if it were a QCI.
-        let unmappable = seed_registered_session("imsi-001010000000621", 4, "internet");
-        if let Ok(ctx) = smf_self().read() {
-            if let Some(mut sess) = ctx.sess_find_by_sm_context_ref(&unmappable) {
-                sess.session_qos.index = 82;
-                ctx.sess_update(&sess);
-            }
-        }
-        assert_eq!(
-            qos_octet_for(&unmappable).await,
-            0,
-            "5QI 82 has no standardised EPS QCI, so the reserved QCI 0 goes on the wire \
-             (TS 24.301 §9.9.4.3) -- an MME rejects that, where 82 would be enforced as \
-             a QCI the session was never authorised with"
-        );
-        // And the two descriptions of one bearer now agree: the UE-facing IE omits its
-        // QoS parameter for exactly the 5QIs the MME-facing container reports as 0.
-        assert_eq!(
-            gsm_build::qci_for_5qi(82),
-            None,
-            "the UE-facing mapped-EPS-bearer IE omits its QoS parameter for this 5QI"
-        );
-        assert_eq!(gsm_build::qci_for_5qi(9), Some(9));
-    }
-
-    /// #117 criterion 4: the retrieved `ueEpsPdnConnection` NAMES the assigned EBI
-    /// when one exists, and is byte-identical to #78's output when none does.
-    ///
-    /// #78 deliberately shipped a minimal descriptor with no bearer contexts,
-    /// because there was no EBI assignment in the tree and a fabricated bearer list
-    /// would have an MME trying to use bearers this SMF never established. #117
-    /// changes exactly that precondition, so the descriptor can now name a real
-    /// identity — and the unchanged-when-absent half is criterion 5.
-    #[tokio::test]
-    async fn the_retrieved_ue_eps_pdn_connection_names_the_assigned_ebi() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let _seeded = crate::context::SeededState::track();
-        use base64::Engine as _;
-
-        let without = seed_registered_session("imsi-001010000000123", 7, "internet");
-        let body: serde_json::Value = serde_json::from_str(
-            handle_sm_context_retrieve(&without)
-                .await
-                .http
-                .content
-                .as_deref()
-                .expect("body"),
-        )
-        .expect("json");
-        let baseline = base64::engine::general_purpose::STANDARD
-            .decode(
-                body["ueEpsPdnConnection"]
-                    .as_str()
-                    .expect("ueEpsPdnConnection is required"),
-            )
-            .expect("base64");
-
-        // Same session, now with an EBI recorded on its policy binding.
-        let with = seed_registered_session("imsi-001010000000124", 8, "internet");
-        if let Ok(ctx) = smf_self().read() {
-            if let Ok(mut bindings) = ctx.policy_bindings.write() {
-                bindings.insert(
-                    with.clone(),
-                    context::PolicyBinding {
-                        supi: "imsi-001010000000124".to_string(),
-                        psi: 8,
-                        dnn: "internet".to_string(),
-                        five_qi: 9,
-                        mapped_eps_bearer_id: Some(6),
-                        ..context::PolicyBinding::snapshot_default()
-                    },
-                );
-            }
-        }
-        let body: serde_json::Value = serde_json::from_str(
-            handle_sm_context_retrieve(&with)
-                .await
-                .http
-                .content
-                .as_deref()
-                .expect("body"),
-        )
-        .expect("json");
-        let carried = base64::engine::general_purpose::STANDARD
-            .decode(body["ueEpsPdnConnection"].as_str().expect("required"))
-            .expect("base64");
-
-        assert_eq!(
-            carried.len(),
-            baseline.len() + 1,
-            "exactly one octet more: the EBI, appended"
-        );
-        assert_eq!(
-            &carried[..baseline.len()],
-            &baseline[..],
-            "the prefix must be unchanged, so a peer parsing #78's form reads the \
-             same first bytes"
-        );
-        assert_eq!(
-            *carried.last().expect("last octet"),
-            6,
-            "the descriptor must name the EBI the AMF assigned"
-        );
-    }
-
     // ---- #79: Nsmf_EventExposure, UDM interaction, H-SMF -------------------
 
     /// #1865: the verified consumer every `events_request` speaks as, so the
@@ -32797,43 +32918,6 @@ mod tests {
         );
     }
 
-    /// #78 criteria 1 + 2: Retrieve answers 200 with a body that deserialises as
-    /// `SmContextRetrievedData`, INCLUDING the required `ueEpsPdnConnection`.
-    ///
-    /// Before #78 the create handler registered nothing, so this path answered
-    /// `404 CONTEXT_NOT_FOUND` for a session that had just been created.
-    #[tokio::test]
-    async fn retrieve_answers_200_with_ue_eps_pdn_connection() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-        let _seeded = crate::context::SeededState::track();
-        let reference = seed_registered_session("imsi-001010000000078", 7, "internet");
-
-        let resp = handle_sm_context_retrieve(&reference).await;
-        assert_eq!(resp.status, 200, "a registered session must be retrievable");
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().expect("body")).expect("json");
-        assert_eq!(body["smContextRef"], serde_json::json!(reference));
-        assert_eq!(body["pduSessionId"], serde_json::json!(7));
-        assert_eq!(body["dnn"], serde_json::json!("internet"));
-        assert_eq!(body["upCnxState"], serde_json::json!("ACTIVATED"));
-
-        // The required member, and it must decode to something derived from the
-        // session rather than be a placeholder.
-        let encoded = body["ueEpsPdnConnection"]
-            .as_str()
-            .expect("ueEpsPdnConnection is a required member of SmContextRetrievedData");
-        use base64::Engine as _;
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .expect("ueEpsPdnConnection must be valid base64");
-        // APN length prefix, then the APN, then PDN type, address, QCI.
-        assert_eq!(decoded[0] as usize, "internet".len());
-        assert_eq!(&decoded[1..9], b"internet");
-        assert_eq!(decoded[9], 1, "IPv4 PDN type");
-        assert_eq!(&decoded[10..14], &[10, 45, 0, 2], "the UE address");
-        assert_eq!(decoded[14], 9, "the default bearer QCI");
-    }
-
     /// #78 criterion 3: Retrieve of an unknown ref is 404 with a ProblemDetails —
     /// at `application/problem+json`, not the bare status/cause pair at
     /// `application/json` it used to send.
@@ -32841,7 +32925,7 @@ mod tests {
     async fn retrieve_of_an_unknown_ref_is_404_problem_details() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         smf_context_init(64, 256, 512);
-        let resp = handle_sm_context_retrieve("no-such-ref-78").await;
+        let resp = retrieve_sm_context("no-such-ref-78", &Default::default(), None);
         assert_eq!(resp.status, 404);
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().expect("body")).expect("json");

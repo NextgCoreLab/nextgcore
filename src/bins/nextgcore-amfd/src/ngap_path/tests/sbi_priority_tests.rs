@@ -191,25 +191,30 @@ async fn a_registration_and_its_end_have_the_priority_of_the_ue() {
             .expect("handled");
         server.settle_steps().await;
         let requests = take(&seen);
-        for (name, expected) in [
-            (UECM, before),
-            (AM_DATA, before),
-            (SUBSCRIBE, after),
-            (AM_POLICY, after),
-            (UE_POLICY, after),
-        ] {
+        for (name, expected) in [(UECM, before), (AM_DATA, before), (SUBSCRIBE, after)] {
             assert_eq!(priority_of(&requests, name), expected, "case {n}: {name}");
+        }
+        // "AM and UE policy for the UE are not required for Emergency Registration"
+        // (TS 23.502 §4.12.2.3).
+        for name in [AM_POLICY, UE_POLICY] {
+            if emergency {
+                assert!(requests.iter().all(|(r, _)| r != name), "case {n}: {name}");
+            } else {
+                assert_eq!(priority_of(&requests, name), after, "case {n}: {name}");
+            }
         }
 
         hold_session(&mut server, id, 5, "sm-1", port);
         server.forget_unregistered_ue(id);
-        let ends = [
+        let mut ends = vec![
             "PATCH nudm-uecm amf-3gpp-access",
             "DELETE nudm-sdm new",
-            "DELETE npcf-am-policy-control new",
-            "DELETE npcf-ue-policy-control new",
             "POST nsmf-pdusession release",
         ];
+        if !emergency {
+            ends.push("DELETE npcf-am-policy-control new");
+            ends.push("DELETE npcf-ue-policy-control new");
+        }
         let requests = take_with(&seen, &ends).await;
         for name in ends {
             assert_eq!(priority_of(&requests, name), after, "case {n}: {name}");

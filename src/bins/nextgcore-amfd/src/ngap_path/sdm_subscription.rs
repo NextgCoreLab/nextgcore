@@ -25,8 +25,8 @@ pub(super) struct LateSubscriptions {
 /// The answer of the UDM to a subscription made after the registration.
 pub(crate) struct LateSdmSubscription {
     supi: String,
-    /// Its id, the UDM that has it and its token, or none.
-    made: Option<(String, (String, u16), String)>,
+    /// Its id, the UDM that has it, if known, and its token, or none.
+    made: Option<(String, Option<(String, u16)>, String)>,
 }
 
 #[cfg(test)]
@@ -35,7 +35,7 @@ impl LateSdmSubscription {
         let udm = ("127.0.0.1".to_string(), 1);
         Self {
             supi: supi.to_string(),
-            made: Some(("sub".to_string(), udm, token.to_string())),
+            made: Some(("sub".to_string(), Some(udm), token.to_string())),
         }
     }
 }
@@ -76,14 +76,13 @@ impl NgapServer {
     fn start_late_subscription(&mut self, supi: String, priority: Option<u8>) {
         let udm = self.pinned_udm();
         self.sbi_offload.spawn(with_priority(priority, async move {
-            let udm = udm_or_selected(udm).await;
+            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm).await;
             let token = crate::sbi_path::new_callback_token();
             let instance = amf_instance_id();
-            let call =
-                crate::sbi_path::call_udm_sdm_subscribe(&udm.0, udm.1, &supi, &instance, &token);
+            let call = crate::sbi_path::call_udm_sdm_subscribe(&udm, &supi, &instance, &token);
             let answer = tokio::time::timeout(ANSWER_LIMIT, call).await;
             let made = match answer.unwrap_or(Err(crate::sbi_path::SbiError::Timeout)) {
-                Ok(id) => Some((id, udm, token)),
+                Ok((id, udm)) => Some((id, udm, token)),
                 Err(e) => {
                     log::warn!("Nudm_SDM_Subscribe failed again: {e}");
                     None
@@ -111,7 +110,7 @@ impl NgapServer {
                 log::info!("UE {ue}: subscribed to changes of its subscription data");
                 self.ue_auth_state.with_mut(ue, |s| {
                     s.sdm_subscription_id = Some(id);
-                    s.sdm_subscription_udm = Some(udm);
+                    s.sdm_subscription_udm = udm;
                     s.amf_ue.sdm_notify_token = Some(token);
                     s.sdm_subscription_due = false;
                 });

@@ -55,6 +55,12 @@ subscription before dnn=201/EST-ACCEPT type=201/EST-ACCEPT
 subscription before silent=201/EST-ACCEPT again=201/EST-ACCEPT
 subscription before notified=204 session=200 upf=5
 subscription before sessions=5 registrations=5
+dns-delete now created=1/0
+dns-delete now release=204 deletes=1/0
+dns-delete now again=2/0
+dns-delete before created=1/0
+dns-delete before release=204 deletes=0/1
+dns-delete before again=0/1
 admission now internet=10.45.0.2 ims=10.46.0.2 other=403/EST-REJECT-27
 admission now barred=204 commands=REL-COMMAND-8,REL-COMMAND-8 upf=0 create=403/EST-REJECT-8
 admission now unbarred=201/EST-ACCEPT
@@ -87,6 +93,8 @@ pcc-gate now status=DISABLED direction=BIDIRECTIONAL notify=204 answer=none gate
 pcc-gate before status=DISABLED direction=DOWNLINK notify=204 answer=none gates=512-1,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
 pcc-gate before status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
 pcc-gate before status=DISABLED direction=BIDIRECTIONAL notify=200 answer=INACTIVE:NF_MAL gates=512-1,512-0 pcf=none
+not-charged now creates=201/EST-ACCEPT,201/EST-ACCEPT notify=204 rules=2 named=1
+not-charged before creates=201/EST-ACCEPT,201/EST-ACCEPT notify=204 rules=none named=0
 uplink-rule now create=201/EST-ACCEPT session=0d01 uplink=0d01-512:2/100-1:50/100
 uplink-rule now notify=204 uplink=n3-513:2/100-1:50/100
 uplink-rule now removed=204 uplink=1025
@@ -197,3 +205,11 @@ gbr-default before pcf=1 upf=1:30/60:none gnb=none ue=none
 gbr-default before rates=none session=201/EST-ACCEPT policy=kept
 gbr-default before configured=xr upf=2:100/100:25/50 gnb=none ue=none
 gbr-default before configured=xr dnn=internet upf=1:100/100:none gnb=none ue=none
+eps-move now status=200 apn=internet.mnc001.mcc001.gprs ebi=6 ue=same pgw_c=7:127.0.0.1 ambr=50000/100000
+eps-move now bearer=6 qci=9 sgw=1:0.0.0.0:teid0 pgw_u=5:127.0.0.1
+eps-move now kept_back=403 cause=DEFAULT_EBI_NOT_TRANSFERRED
+eps-move now ebi=none status=200 octets=0
+eps-move before status=200 apn=none ebi=none ue=none pgw_c=none ambr=none
+eps-move before bearer=none qci=none sgw=none pgw_u=none
+eps-move before kept_back=200 cause=none
+eps-move before ebi=none status=200 octets=15

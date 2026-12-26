@@ -24,7 +24,8 @@ async fn an_error_indication_for_a_connection_releases_it_2679() {
     let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let (_smf, port, calls) = activating_smf().await;
     let mut server = capturing_ngap_server().await;
-    seed_gnb_session(&server, ASSOC).await;
+    let gnb = 26_791;
+    seed_gnb_session(&server, gnb).await;
     seed_gnb_session(&server, 26_790).await;
     let (unknown, inconsistent) = (
         g::CauseRadioNetwork::UNKNOWN_LOCAL_UE_NGAP_ID,
@@ -43,6 +44,8 @@ async fn an_error_indication_for_a_connection_releases_it_2679() {
         let supi = format!("imsi-0010100726790{n}");
         secured_registered_ue(&mut server, ue, ran);
         with_supi(&mut server, ue, &supi);
+        let on_this_gnb = |s: &mut UeNasContext| s.association_id = gnb;
+        server.ue_auth_state.with_mut(ue, on_this_gnb);
         hold_session(&mut server, ue, 1, &format!("ei2679-{n}"), port);
         server.mark_up_active(ue, 1);
         let modify = Some(("PDU_RES_MOD_REQ", Some(&MOD_TRANSFER[..])));
@@ -55,10 +58,10 @@ async fn an_error_indication_for_a_connection_releases_it_2679() {
         let named = (amf_id.then_some(ue), ran_id.then_some(ran));
         for (from, (amf, ran), cause) in [
             (26_790, named, radio(cause)),
-            (ASSOC, named, radio(g::CauseRadioNetwork::UNSPECIFIED)),
-            (ASSOC, named, g::Cause::Misc(g::CauseMisc(cause.min(5)))),
-            (ASSOC, (Some(ue), Some(ran + 1)), radio(cause)),
-            (ASSOC, (None, None), radio(cause)),
+            (gnb, named, radio(g::CauseRadioNetwork::UNSPECIFIED)),
+            (gnb, named, g::Cause::Misc(g::CauseMisc(cause.min(5)))),
+            (gnb, (Some(ue), Some(ran + 1)), radio(cause)),
+            (gnb, (None, None), radio(cause)),
         ] {
             let pdu = ngap_asn1::build_error_indication_generated(amf, ran, cause);
             let pdu = pdu.expect("encodes");
@@ -71,7 +74,7 @@ async fn an_error_indication_for_a_connection_releases_it_2679() {
 
         let pdu = ngap_asn1::build_error_indication_generated(named.0, named.1, radio(cause));
         let pdu = pdu.expect("encodes");
-        server.process_ngap_message(ASSOC, &pdu).await.expect("ok");
+        server.process_ngap_message(gnb, &pdu).await.expect("ok");
         server.sbi_offload.settle().await;
         let state = server.ue_auth_state.get(ue).expect("still registered");
         assert!(state.registered && state.is_cm_idle(), "case {n}");
@@ -90,6 +93,66 @@ async fn an_error_indication_for_a_connection_releases_it_2679() {
         assert!(ctx.read().unwrap().paging_remove(ue).is_some());
         server.forget_ue(ue);
         forget_amf_sessions(ue);
+    }
+}
+
+/// A UE in CM-IDLE keeps the RAN UE NGAP ID of its last connection, which the gNB has given to
+/// another UE since. An NG Reset item and an ERROR INDICATION with that ID alone release the
+/// connection of the other UE, whichever record comes first, and leave the idle UE as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ran_ue_ngap_id_names_the_ue_with_the_connection_3492() {
+    crate::context::amf_context_init(64, 1024, 4096);
+    let mut server = capturing_ngap_server().await;
+    server.test_outbound_streams = 5;
+    let (gnb, ran) = (34_920u64, 71u32);
+    seed_gnb_session(&server, gnb).await;
+    let item = crate::ngap_types::UeAssociatedLogicalNgConnectionItem {
+        amf_ue_ngap_id: None,
+        ran_ue_ngap_id: Some(ran),
+    };
+    let reset = crate::gnb_pdus::ng_reset(&crate::ngap_types::NgReset {
+        cause: crate::ngap_types::Cause::Transport(
+            crate::ngap_types::CauseTransport::TransportResourceUnavailable,
+        ),
+        reset_type: crate::ngap_types::ResetType::PartOfNgInterface(vec![item]),
+    });
+    let unknown = radio(g::CauseRadioNetwork::UNKNOWN_LOCAL_UE_NGAP_ID);
+    let error = ngap_asn1::build_error_indication_generated(None, Some(ran), unknown);
+    let error = error.expect("encodes");
+    let (low, connected, high) = (7_349_201u64, 7_349_202u64, 7_349_203u64);
+    for (what, pdu) in [("NG RESET", &reset), ("ERROR INDICATION", &error)] {
+        for idle in [vec![low], vec![high], vec![low, high]] {
+            for ue in idle.iter().chain([&connected]) {
+                let mut state = UeNasContext::new(*ue, ran, gnb, false);
+                state.registered = true;
+                state.cm_idle = *ue != connected;
+                server.ue_auth_state.insert(*ue, state);
+            }
+            let case = format!("{what}, idle {idle:?}");
+
+            // What the AMF sends with this ID alone goes on the stream of the connected UE.
+            server.send_to_association(gnb, &error).await.expect("sent");
+            let stream = take_sent_ngap_with_streams(&mut server)[0].1;
+            assert_eq!(u64::from(stream), 1 + connected % 4, "{case}");
+
+            server.process_ngap_message(gnb, pdu).await.expect("ok");
+            server.sbi_offload.settle().await;
+            take_sent_ngap(&mut server);
+            let state = server.ue_auth_state.get(connected).expect("registered");
+            assert!(state.is_cm_idle(), "{case}: the connection is released");
+            assert!(state.reachability.is_some(), "{case}: its timer runs");
+            for ue in &idle {
+                let state = server.ue_auth_state.get(*ue).expect("registered");
+                assert!(state.is_cm_idle() && state.reachability.is_none(), "{case}");
+            }
+
+            // Nobody has the ID now: nothing happens.
+            server.process_ngap_message(gnb, pdu).await.expect("ok");
+            take_sent_ngap(&mut server);
+            for ue in idle.iter().chain([&connected]) {
+                assert!(server.ue_auth_state.remove(*ue).is_some(), "{case}");
+            }
+        }
     }
 }
 

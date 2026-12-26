@@ -277,16 +277,15 @@ fn nssf_target(
     )
 }
 
-/// Nnssf_NSSelection_Get for a registration, at `host:port`.
+/// Nnssf_NSSelection_Get for a registration, at `nssf`.
 pub async fn ask_nssf(
-    host: &str,
-    port: u16,
+    nssf: &nextgcore_sbi::delegated::Producer,
     nf_id: &str,
     requested: &[SNssai],
     subscribed: &[Subscribed],
     tai: &Tai5gs,
 ) -> SbiResult<NssfAnswer> {
-    let client = crate::sbi_path::peer_client(nextgcore_sbi::types::NfType::Nssf, host, port);
+    let client = crate::sbi_path::producer_client(nssf, nextgcore_sbi::types::NfType::Nssf);
     let response = client
         .get(&nssf_target(nf_id, requested, subscribed, tai))
         .await

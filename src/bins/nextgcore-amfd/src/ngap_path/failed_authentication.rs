@@ -107,6 +107,7 @@ impl NgapServer {
             })
         });
         if let Some(result) = result {
+            let result = self.protect_when_secure(amf_ue_ngap_id, &result);
             self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &result)
                 .await?;
         }

@@ -912,6 +912,24 @@ sub case_pcc_gate {
     $decide->('DISABLED', 'BIDIRECTIONAL');
 }
 
+# Two sessions whose rule the PCF has charged, and the same decision once more.
+sub case_not_charged {
+    my $log = "$arg{dir}/smf.log";
+    my $from = -s $log // 0;
+    my %charged = (pccRules => { p1 => { pccRuleId => 'p1', precedence => 20, refQosData => ['q1'], refChgData => ['c1'],
+            flowInfos => [{ flowDescription => 'permit out ip from 192.0.2.1 to assigned', flowDirection => 'BIDIRECTIONAL' }] } },
+        qosDecs => { q1 => { qosId => 'q1', defQosFlowIndication => \'true' } }, chgDecs => { c1 => { chgId => 'c1', offline => \'true' } });
+    $pcf_decision = { %$pcf_decision, %charged };
+    start();
+    my ($s, $other) = (session(1, 5), session(2, 5));
+    my $r = pcf_decides($s, \%charged);
+    run(1);
+    open my $f, '<', $log or stop("no log: $!");
+    seek $f, $from, 0;
+    show(creates => join(',', map { outcome($_->{made}) } $s, $other), notify => $r->{status},
+        rules => metric('smf_pcc_rules_not_charged_total'), named => scalar(grep { /does not support charging/ } <$f>));
+}
+
 # Rules for what a UE sends to one address: one from the start, one later.
 sub case_uplink_rule {
     my $rule = sub { my ($id, $precedence, $address, $direction) = @_;
@@ -1225,6 +1243,44 @@ sub case_log_identities {
         pei => scalar(grep { /3540910000033230/ } @lines), names => scalar keys %name);
 }
 
+# Two EASDFs. When the session ends, the NRF prefers the one without its DNS context, and the other
+# one is overloaded once.
+sub case_dns_delete {
+    my (%priority, @answers) = (easdf => 1, easdf2 => 2);
+    for my $name (keys %priority) {
+        role($name => sub { my ($r) = @_;
+            return $r->{path} =~ m{/of-$name$} ? shift @answers // [204] : [404, { status => 404 }] if $r->{method} eq 'DELETE';
+            return [201, { easdfIpv4Addr => '192.0.2.53' }, 'location', at($name) . "/neasdf-dnscontext/v1/dns-contexts/of-$name"];
+        });
+    }
+    role(nrf => sub { my ($r) = @_;
+        return [201, $r->{json}] if $r->{method} eq 'PUT';
+        return [204] unless $r->{path} =~ m{/nf-instances\?};
+        my %id = (easdf => '30500000-0000-4000-8000-000000000001', easdf2 => '30500000-0000-4000-8000-000000000002');
+        my ($only) = $r->{path} =~ /target-nf-instance-id=([^&]+)/;
+        my @listed = $r->{path} =~ /target-nf-type=EASDF/ ? grep { !$only || $only eq $id{$_} } sort { $priority{$a} <=> $priority{$b} } keys %id : ();
+        return [200, { validityPeriod => 1, nfInstances => [map { {
+            nfInstanceId => $id{$_}, nfType => 'EASDF', nfStatus => 'REGISTERED', priority => $priority{$_},
+            ipv4Addresses => ['127.0.0.1'], nfServices => [{ serviceInstanceId => 'a', serviceName => 'neasdf-dnscontext',
+                scheme => 'http', nfServiceStatus => 'REGISTERED', versions => [{ apiVersionInUri => 'v1', apiFullVersion => '1.0.0' }],
+                ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$_}{port} }] }] } } @listed] }];
+    });
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n", SMF_EASDF => 1, SMF_EASDF_EDGE_FQDN => '*.edge.example.com');
+    my $count = sub { my ($method) = @_;
+        return join '/', map { scalar grep { $_->{method} eq $method } seen($_, qr{/dns-contexts}) } qw(easdf easdf2);
+    };
+    my $s = session(3050, 5);
+    show(created => $count->('POST'));
+    %priority = (easdf => 2, easdf2 => 1);
+    @answers = ([503]);
+    my $r = release($s);
+    run(5, sub { $count->('DELETE') ne '0/0' });
+    show(release => $r->{status}, deletes => $count->('DELETE'));
+    # The SMF tries again every 30 s.
+    run(70, sub { $count->('DELETE') eq '2/0' });
+    show(again => $count->('DELETE'));
+}
+
 # An EASDF that knows only the bodies of TS 29.556, and tells of a DNS response.
 sub dns_of { # the DNS servers in an accept, container 000DH of the IE 7BH
     my ($call) = @_;
@@ -1413,6 +1469,58 @@ sub case_gbr_default {
     start("  policy:\n    gbr_default_flows:\n      - {dnn: xr, five_qi: 87, gfbr_ul: 1 Mbps, gfbr_dl: 2 Mbps, mfbr_ul: 3 Mbps, mfbr_dl: 4 Mbps}\n", PCF_URI => undef);
     show(configured => 'xr', $flow->(session(4, 5, dnn => 'xr')));
     show(configured => 'xr', dnn => 'internet', $flow->(session(5, 5)));
+}
+
+# GTPv2-C IEs (TS 29.274 §8.2.1): { "TYPE.INSTANCE" => [value, ...] }
+sub gtp_ies {
+    my ($d) = @_;
+    my ($at, %ie) = 0;
+    while ($at + 4 <= length $d) {
+        my ($t, $l, $i) = unpack "x${at}CnC", $d;
+        push @{ $ie{"$t.$i"} }, substr $d, $at + 4, $l;
+        $at += 4 + $l;
+    }
+    return \%ie;
+}
+sub case_eps_move {
+    my $ebi = 6;
+    my $others = $role{amf}{answer};
+    role(amf => sub { my ($r) = @_;
+        return $others->($r) unless $r->{path} =~ m{/assign-ebi$};
+        return [200, { pduSessionId => $r->{json}{pduSessionId}, assignedEbiList => $ebi && $r->{json}{arpList}
+            ? [{ epsBearerId => $ebi, arp => $r->{json}{arpList}[0] }] : [] }];
+    });
+    my $f_teid = sub { my ($v) = @_; # INTERFACE-TYPE:ADDRESS, and `teid0` for the reserved TEID
+        return 'none' unless defined $v && length $v == 9;
+        my ($flags, $teid) = unpack 'CN', $v;
+        return ($flags & 0x3F) . ':' . inet_ntoa(substr $v, 5) . ($teid ? '' : ':teid0');
+    };
+    my $retrieve = sub { my ($s, $body) = @_;
+        my $r = ask('POST', "/nsmf-pdusession/v1/sm-contexts/$s->{ref}/retrieve", $body);
+        my $text = $r->{json}{ueEpsPdnConnection};
+        return ($r, undef) unless defined $text;
+        (my $uu = $text) =~ tr{A-Za-z0-9+/}{ -_}; # base64 to the alphabet of `unpack 'u'`
+        $uu =~ s/=+$//;
+        return ($r, join '', map { unpack 'u', chr(32 + int(length($_) * 3 / 4)) . $_ } $uu =~ /(.{1,60})/g);
+    };
+    start("  gtpc:\n    server:\n      - address: 127.0.0.1\n        port: " . ($arg{pfcp} + 1) . "\n", SMF_EPS_INTERWORKING => 1);
+    my $s = session(1, 5);
+    my ($r, $container) = $retrieve->($s, { smContextType => 'EPS_PDN_CONNECTION' });
+    my $pdn = gtp_ies(gtp_ies($container // '')->{'109.0'}[0] // '');
+    my $bearer = gtp_ies($pdn->{'93.0'}[0] // '');
+    my $octet = sub { my ($v, $at) = @_; return defined $v && length $v > $at ? ord substr $v, $at : 'none' };
+    my $apn = $pdn->{'71.0'} ? join '.', unpack '(C/a)*', $pdn->{'71.0'}[0] : 'none';
+    my $ue = $pdn->{'74.0'} ? inet_ntoa($pdn->{'74.0'}[0]) : 'none';
+    my $ambr = $pdn->{'72.0'} ? join '/', unpack 'NN', $pdn->{'72.0'}[0] : 'none';
+    show(status => $r->{status}, apn => $apn, ebi => $octet->($pdn->{'73.0'}[0], 0), ue => $ue eq $s->{n4}{ue} ? 'same' : $ue,
+        pgw_c => $f_teid->($pdn->{'87.0'}[0]), ambr => $ambr);
+    show(bearer => $octet->($bearer->{'73.0'}[0], 0), qci => $octet->($bearer->{'80.0'}[0], 1),
+        sgw => $f_teid->($bearer->{'87.0'}[0]), pgw_u => $f_teid->($bearer->{'87.1'}[0]));
+    ($r) = $retrieve->($s, { smContextType => 'EPS_PDN_CONNECTION', notToTransferEbiList => [6] });
+    show(kept_back => $r->{status}, cause => $r->{json}{cause});
+    $ebi = undef;
+    ($r, $container) = $retrieve->(session(2, 5), {});
+    show(ebi => 'none', status => $r->{status}, octets => length($container // ''));
 }
 
 # The stand-ins against each other, without an SMF, for test-scenario.sh.

@@ -12,6 +12,11 @@ impl UeNasContext {
         ue.next_guti.tmsi != 0 && ue.next_guti != ue.current_guti
     }
 
+    /// Whether a Configuration Update Command has to tell the UE something.
+    pub(super) fn has_update_owed(&self) -> bool {
+        self.guti_reallocation_owed || self.service_area_owed
+    }
+
     /// Whether `guti` is one of the valid ones.
     pub(super) fn has_guti(&self, guti: &Guti5gs) -> bool {
         self.amf_ue.current_guti == *guti

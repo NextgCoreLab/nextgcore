@@ -154,16 +154,15 @@ impl NgapServer {
                 auth_ctx_id,
             }) => match self.next_eap_request(amf_ue_ngap_id, &request, auth_ctx_id) {
                 Ok(nas) => {
-                    let ngap_pdu = self
-                        .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &nas)
-                        .await?;
-                    self.arm_retx(
-                        amf_ue_ngap_id,
-                        NasProcTimer::T3560,
-                        ngap_pdu,
-                        RetxNas::Plain,
-                    );
-                    return Ok(());
+                    return self
+                        .send_common_procedure(
+                            association_id,
+                            amf_ue_ngap_id,
+                            ran_ue_ngap_id,
+                            nas,
+                            NasProcTimer::T3560,
+                        )
+                        .await;
                 }
                 Err(e) => Err(e),
             },

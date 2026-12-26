@@ -32,6 +32,10 @@ fn connected_ue(server: &mut NgapServer, id: u64, ran: u32, tmsi: u32) {
         s.amf_ue.kamf = OLD_KAMF;
         s.amf_ue.kgnb = OLD_KGNB;
         s.amf_ue.init_next_hop_chain();
+        s.amf_ue.ue_ambr = crate::context::Bitrate {
+            downlink: 2_000_000,
+            uplink: 1_000_000,
+        };
     });
 }
 

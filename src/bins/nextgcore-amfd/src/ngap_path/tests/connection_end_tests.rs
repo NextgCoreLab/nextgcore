@@ -519,8 +519,7 @@ async fn a_purge_names_the_registered_guami() {
         s.amf_ue.supi = Some(SUPI.to_string());
         register_with_udm_uecm(
             &mut s.amf_ue,
-            "127.0.0.1",
-            port,
+            &crate::test_support::loopback(port),
             SUPI,
             "999",
             "71",
@@ -568,8 +567,12 @@ async fn a_purge_after_another_amf_registered_succeeds() {
         (404, "INVALID_GUAMI", false),
     ] {
         let (nf, port, seen) = udm_answering_purges(status, cause).await;
-        let answer =
-            crate::sbi_path::call_udm_uecm_deregistration("127.0.0.1", port, SUPI, &guami).await;
+        let answer = crate::sbi_path::call_udm_uecm_deregistration(
+            &crate::test_support::loopback(port),
+            SUPI,
+            &guami,
+        )
+        .await;
         assert_eq!(answer.is_ok(), ok, "{status} {cause}: {answer:?}");
         assert_eq!(seen.lock().expect("seen").len(), 1);
         nf.stop().await.expect("stop");
