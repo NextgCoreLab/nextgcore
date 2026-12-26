@@ -1127,7 +1127,7 @@ mod tests {
         // A broadcast is for each session, but only downlink, and only from HOST.
         assert!(matches(&down, &plain(BROADCAST, HOST), true));
         assert!(!matches(&down, &plain(BROADCAST, B), true));
-        assert!(!matches(&up, &plain(BROADCAST, B), false));
+        assert!(!matches(&up, &plain(BROADCAST, A), false));
     }
 
     #[test]
@@ -1142,12 +1142,12 @@ mod tests {
     #[test]
     fn a_filter_has_all_of_its_parts_3509() {
         let vid = |v: u16| vec![4, (v >> 4) as u8 & 0xf0, v as u8];
-        let f = filter(&[ie(134, &vid(0x123)), ie(136, &[8, 0])], false);
+        let f = filter(&[ie(134, &vid(0x923)), ie(136, &[8, 0])], false);
         let tagged = |tci, kind| frame(A, HOST, &[(C_TAG_TYPE, tci)], kind, &[]);
         // The other fields of the tag can be anything (§5.13.1).
-        assert!(matches(&f, &tagged(0xf123, 0x0800), true));
-        assert!(!matches(&f, &tagged(0x0124, 0x0800), true));
-        assert!(!matches(&f, &tagged(0x0123, 0x0806), true));
+        assert!(matches(&f, &tagged(0xf923, 0x0800), true));
+        assert!(!matches(&f, &tagged(0x0924, 0x0800), true));
+        assert!(!matches(&f, &tagged(0x0923, 0x0806), true));
         assert!(!matches(&f, &plain(A, HOST), true), "no tag");
         assert!(f.names_vlan());
         // PCP 5 and DEI, in an S-TAG.
@@ -1198,7 +1198,7 @@ mod tests {
             address(0, &[]),
             address(1, &[]),
             address(3, &[A]),
-            address(4, &[A]),    // only the end of a range
+            address(6, &[B, A]), // the end of a range without its start
             address(5, &[B, A]), // the end before the start
             ie(134, &[4, 0]),
             ie(134, &[0, 0, 1]), // no flag
@@ -1427,7 +1427,14 @@ mod tests {
             Ok(vec![1]),
             "C is where it was"
         );
-        // Session 1 has its own share, and session 2 another move after half a minute.
+        // Not for N6. Session 1 has its own share, and session 2 another move after half a minute.
+        for n in 1..5 {
+            let mac = [2, 7, 0, 0, 0, n];
+            s.table()
+                .learn(S2, ((0, 0), mac), now, &Settings::default())
+                .unwrap();
+            assert!(goes(&s, Port::N6, &plain(BROADCAST, mac), now).is_ok());
+        }
         assert!(goes(&s, S1, &plain(BROADCAST, A), now).is_ok());
         assert_eq!(to_2(C, now + Duration::from_secs(31)), Ok(()));
     }
