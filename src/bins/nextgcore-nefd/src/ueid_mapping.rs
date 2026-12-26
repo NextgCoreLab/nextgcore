@@ -51,9 +51,11 @@
 
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_bad_request, send_method_not_allowed, send_not_found};
+use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde_json::Value;
 
 use crate::context::{nef_self, NefUeIdProvisioning};
+use crate::producer::{self, Peer};
 
 /// The provisioning's resource URI (Table 5.25.2.2.3.2-4).
 pub fn location(af_id: &str, pp_id: &str) -> String {
@@ -122,7 +124,7 @@ async fn authorise(af_id: &str, info: &Value) -> Result<(), Box<SbiResponse>> {
     let (_, gpsi) = mapping_of(info)
         .map_err(|e| Box::new(send_bad_request(&e, Some("MANDATORY_IE_INCORRECT"))))?;
     let unavailable = |e: String| {
-        log::warn!("UE ID mapping authorisation for {gpsi}: {e}");
+        log::warn!("UE ID mapping authorisation: {e}");
         Box::new(nextgcore_sbi::server::send_error(
             503,
             "Service Unavailable",
@@ -130,14 +132,9 @@ async fn authorise(af_id: &str, info: &Value) -> Result<(), Box<SbiResponse>> {
             None,
         ))
     };
-    let Some(udm) = nef_self().read().ok().and_then(|c| c.udm_sdm_uri()) else {
-        return Err(unavailable(
-            "no UDM is configured (--udm-sdm-uri / --udm-uri)".into(),
-        ));
-    };
-    let (host, port) =
-        crate::parse_host_port(&udm).ok_or_else(|| unavailable("invalid UDM URI".into()))?;
-    let client = crate::service_client(&host, port, nextgcore_sbi::types::NfType::Udm);
+    let udm = producer::udm(SbiServiceType::NudmSdm, &gpsi).await;
+    let udm = udm.map_err(|e| unavailable(e.to_string()))?;
+    let client = udm.client(NfType::Udm).map_err(unavailable)?;
     let resp = client
         .get(&format!("/nudm-sdm/v2/{gpsi}/lcs-privacy-data"))
         .await
@@ -151,7 +148,7 @@ async fn authorise(af_id: &str, info: &Value) -> Result<(), Box<SbiResponse>> {
     if profile_allows(&profile, af_id) {
         return Ok(());
     }
-    log::info!("UE ID mapping for {gpsi} refused: AF {af_id} is not authorised for the UE");
+    log::info!("UE ID mapping refused: AF {af_id} is not authorised for the UE");
     Err(Box::new(nextgcore_sbi::server::send_forbidden(
         "the AF is not authorised for this UE's Ranging/SL positioning (TS 29.522 §4.4.32.4)",
         None,
@@ -169,10 +166,8 @@ enum UdrWrite {
 
 /// Store `info` in the UDR under `id` (TS 29.519 §6.2.27 PUT). The UDR's 403
 /// for an ID or GPSI another mapping already has is [`UdrWrite::Conflict`].
-async fn udr_put(udr: &str, id: &str, info: &Value) -> Result<(), UdrWrite> {
-    let (host, port) =
-        crate::parse_host_port(udr).ok_or_else(|| UdrWrite::Failed("invalid UDR URI".into()))?;
-    let client = crate::service_client(&host, port, nextgcore_sbi::types::NfType::Udr);
+async fn udr_put(udr: &Peer, id: &str, info: &Value) -> Result<(), UdrWrite> {
+    let client = udr.client(NfType::Udr).map_err(UdrWrite::Failed)?;
     let resp = client
         .put_json(
             &format!("/nudr-dr/v2/application-data/ueid-mappings/{id}"),
@@ -189,9 +184,8 @@ async fn udr_put(udr: &str, id: &str, info: &Value) -> Result<(), UdrWrite> {
 
 /// Remove the UDR's mapping `id` (TS 29.519 §6.2.27 DELETE). A 404 is gone
 /// already.
-async fn udr_delete(udr: &str, id: &str) -> Result<(), String> {
-    let (host, port) = crate::parse_host_port(udr).ok_or("invalid UDR URI")?;
-    let client = crate::service_client(&host, port, nextgcore_sbi::types::NfType::Udr);
+async fn udr_delete(udr: &Peer, id: &str) -> Result<(), String> {
+    let client = udr.client(NfType::Udr)?;
     let resp = client
         .delete(&format!("/nudr-dr/v2/application-data/ueid-mappings/{id}"))
         .await
@@ -239,15 +233,6 @@ pub async fn route(
     if !crate::valid_ue_identity(af_id) || pp_id.is_some_and(|p| !crate::valid_ue_identity(p)) {
         return send_bad_request("Invalid afId or ppId", Some("INVALID_MSG_FORMAT"));
     }
-    let Some(udr) = nef_self().read().ok().and_then(|c| c.udr_uri()) else {
-        log::warn!("UE ID mapping provisioning refused: no --udr-uri configured");
-        return nextgcore_sbi::server::send_error(
-            503,
-            "Service Unavailable",
-            "no UDR is configured for UE ID mapping provisioning",
-            None,
-        );
-    };
     // R48 on #2265: the `{afId}` is the verified caller's, never a path segment
     // taken on trust. Authorisation (the UE's privacy profile names AFs) and
     // ownership both rest on it, so a caller that is not verified, or names
@@ -266,6 +251,13 @@ pub async fn route(
         );
     }
     let caller = Some(verified);
+    // Looked for only when it is needed, and not for a caller that is refused.
+    let udr = || async {
+        producer::of_mappings().await.map_err(|e| {
+            let why = e.to_string();
+            nextgcore_sbi::server::send_error(503, "Service Unavailable", &why, None)
+        })
+    };
     let not_found = || send_not_found("UE ID Mapping Information Provisioning not found", None);
     let owned = |id: &str| {
         nef_self()
@@ -294,6 +286,10 @@ pub async fn route(
             if let Err(r) = authorise(af_id, &info).await {
                 return *r;
             }
+            let udr = match udr().await {
+                Ok(udr) => udr,
+                Err(unavailable) => return unavailable,
+            };
             let id = uuid::Uuid::new_v4().simple().to_string();
             let _w = WRITES.lock().await;
             store(&udr, af_id, &id, caller, info, None, 201).await
@@ -325,6 +321,10 @@ pub async fn route(
             if let Err(r) = authorise(af_id, &info).await {
                 return *r;
             }
+            let udr = match udr().await {
+                Ok(udr) => udr,
+                Err(unavailable) => return unavailable,
+            };
             let _w = WRITES.lock().await;
             // Read again under the lock: a DELETE may have overtaken this.
             let Some(current) = owned(id) else {
@@ -346,6 +346,10 @@ pub async fn route(
             if owned(id).is_none() {
                 return not_found();
             }
+            let udr = match udr().await {
+                Ok(udr) => udr,
+                Err(unavailable) => return unavailable,
+            };
             if let Err(e) = udr_delete(&udr, id).await {
                 log::warn!("UE ID mapping {id}: {e}");
                 return nextgcore_sbi::server::send_error(503, "Service Unavailable", &e, None);
@@ -366,7 +370,7 @@ pub async fn route(
 /// `status` (201 with a Location for a create, 200 for an update). `previous`
 /// is an update's mapping before, put back if the provisioning cannot be held.
 async fn store(
-    udr: &str,
+    udr: &Peer,
     af_id: &str,
     id: &str,
     owner: Option<&str>,
@@ -606,6 +610,58 @@ mod tests {
         assert_eq!(call(AF1, AF1, "DELETE", Some(&pp), None).await.status, 204);
         assert!(docs.lock().unwrap().is_empty(), "gone from the UDR");
         assert_eq!(call(AF1, AF1, "GET", Some(&pp), None).await.status, 404);
+    }
+
+    /// #3548: without the options, at the UDM and the UDR that the NRF lists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the std guard serialises the NEF context
+    async fn a_mapping_goes_to_the_peers_of_the_nrf_3548() {
+        use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+        let _g = crate::context::lock_nef_context_for_test();
+        let allowed = HashMap::from([("msisdn-13548".to_string(), allowing(&[AF1]))]);
+        let (_p, uri, docs) = peers(allowed).await;
+        reset_with(&uri);
+        if let Ok(mut c) = nef_self().write() {
+            c.set_udm_sdm_uri(None);
+            c.set_udr_uri(None);
+        }
+        let m = mapping("ue-a-3548", "msisdn-13548");
+        let create = || call(AF1, AF1, "POST", None, Some(m.clone()));
+        assert_eq!(create().await.status, 503, "no NRF and no option");
+        assert_eq!(
+            call(AF1, AF2, "POST", None, Some(m.clone())).await.status,
+            403
+        );
+
+        let (_, port) = uri.rsplit_once(':').unwrap();
+        let of = [
+            (NfType::Udm, SbiServiceType::NudmSdm),
+            (NfType::Udr, SbiServiceType::NudrDr),
+        ];
+        let an_hour = std::time::Duration::from_secs(3600);
+        for (nf, service) in of {
+            let mut instance = NfInstance::new(nf.to_str(), nf);
+            instance.ipv4_addresses.push("127.0.0.1".to_string());
+            let mut service = NfService::new(service.to_name(), service);
+            service.port = port.parse().unwrap();
+            instance.add_service(service);
+            let found = vec![instance];
+            global_context()
+                .replace_nf_instances(nf, found, an_hour)
+                .await;
+        }
+        let made = create().await;
+        let location = made.http.get_header("location").cloned();
+        let stored = docs.lock().unwrap().len();
+        let id = location.as_deref().and_then(|l| l.rsplit('/').next());
+        let deleted = call(AF1, AF1, "DELETE", id, None).await;
+        for (nf, _) in of {
+            global_context()
+                .replace_nf_instances(nf, vec![], an_hour)
+                .await;
+        }
+        assert_eq!((made.status, stored, deleted.status), (201, 1, 204));
+        assert!(docs.lock().unwrap().is_empty());
     }
 
     /// **#2260, R48 BLOCKER on #2265: 1:1 for every write path.** AF2 may range

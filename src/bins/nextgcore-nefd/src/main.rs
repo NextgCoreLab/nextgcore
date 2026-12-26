@@ -71,6 +71,7 @@ mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under t
 mod nnef_events; // #3019: the subscriptions of TS 29.591 Nnef_EventExposure
 mod nnef_ueid;
 mod northbound_token; // #2637: an AF's presented token, verified when the listener requires none
+mod producer; // #3548: the UDM of a subscriber, and the UDR of the UE ID mappings
 mod report_limits; // #3018: monitorExpireTime and maximumNumberOfReports
 #[cfg(test)]
 mod report_limits_tests;
@@ -180,8 +181,9 @@ struct Args {
     /// `id-translation-result` (issue #110).
     ///
     /// Defaults to `--udm-uri` when unset, since that is the same UDM. With
-    /// neither configured, GPSI-targeted monitoring requests are REFUSED rather
-    /// than widened to a network-wide subscription.
+    /// neither, a UDM that serves the subscriber is looked for at the NRF (#3548).
+    /// A GPSI that cannot be resolved is REFUSED rather than widened to a
+    /// network-wide subscription.
     #[arg(long)]
     udm_sdm_uri: Option<String>,
 
@@ -198,14 +200,17 @@ struct Args {
     #[arg(long)]
     amf_uri: Option<String>,
 
-    /// UDM SBI base URI for southbound Nudm_EE subscriptions. When unset, a
-    /// subscription is stored northbound-only and the southbound subscribe is deferred.
+    /// The only UDM of a network that has one (SBI base URI), for southbound Nudm_EE
+    /// subscriptions. Unset, a UDM that serves the subscriber is looked for at the NRF
+    /// (#3548). While none is known, a subscription is stored northbound-only and the
+    /// southbound subscribe is deferred.
     #[arg(long)]
     udm_uri: Option<String>,
 
     /// #2260: UDR SBI base URI for Nudr_DataRepository application data, where
     /// AF-provisioned UE ID mappings are stored (TS 29.522 §4.4.32.4, TS 29.519
-    /// §6.2.27). When unset, UE ID mapping provisioning is answered 503.
+    /// §6.2.27). Unset, it is looked for at the NRF (#3548); several UDR groups there, of
+    /// which not one alone has `anyUeInd`, need this option.
     #[arg(long)]
     udr_uri: Option<String>,
 
@@ -664,13 +669,15 @@ async fn main() -> Result<()> {
                 log::warn!("no --bsf-uri: AF sessions with QoS are refused with 503");
             }
             context.set_af_qos(af_qos, args.bsf_uri.clone());
-            if context.udm_sdm_uri().is_none() {
-                log::warn!(
-                    "no --udm-sdm-uri or --udm-uri configured: AF monitoring requests that target \
-                     a UE by msisdn/externalId will be REFUSED, because the GPSI cannot be \
-                     resolved to a SUPI (TS 33.501 §5.9.2.3). This is deliberate -- the previous \
-                     behaviour widened such requests to a network-wide anyUE subscription."
-                );
+            for (what, uri) in [
+                ("--udm-uri", context.udm_uri()),
+                ("--udm-sdm-uri", context.udm_sdm_uri()),
+                ("--udr-uri", context.udr_uri()),
+            ] {
+                match uri {
+                    Some(uri) => log::info!("{what} {uri}: for every subscriber"),
+                    None => log::info!("no {what}: it is looked for at the NRF"),
+                }
             }
         };
     }
@@ -809,6 +816,10 @@ async fn main() -> Result<()> {
     if let Ok(mut context) = nef_self().write() {
         context.set_notify_base(notify_base);
     }
+    // Before the first request: it may need the NRF to find a UDM (#3548).
+    let sbi_ctx = nextgcore_sbi::context::global_context();
+    sbi_ctx.set_nrf_uri(&args.nrf_uri).await;
+    producer::search_again_after_failures();
     log::info!("Starting NEF SBI server on {addr}");
     sbi_server
         .start(nef_sbi_request_handler)
@@ -845,8 +856,6 @@ async fn main() -> Result<()> {
 
     // Register with NRF as nfType NEF advertising nnef-eventexposure
     // (registration failure is non-fatal, mirroring nwdafd).
-    let sbi_ctx = nextgcore_sbi::context::global_context();
-    sbi_ctx.set_nrf_uri(&args.nrf_uri).await;
     // #1482: a failed attempt is retried in the background, and the heartbeat
     // starts after the one that succeeds.
     match sbi.registration_host() {
@@ -1109,8 +1118,7 @@ fn spawn_abandoned_create_removal(sub_id: String) {
         found
     };
     if let Some(southbound) = removed.and_then(|s| s.southbound) {
-        let uri = producer_uri(southbound.producer);
-        drop(spawn_detached(southbound_unsubscribe(uri, southbound)));
+        drop(spawn_detached(southbound_unsubscribe(southbound)));
     }
 }
 
@@ -1383,18 +1391,15 @@ async fn handle_monitoring_subscription_create_inner(
     // Snapshot endpoint config out of the context so no lock is held across
     // the southbound await.
     let ctx = nef_self();
-    let (notify_base, amf_uri, udm_uri, udm_sdm_uri, nf_instance_id, cell_location_afs) =
-        match ctx.read() {
-            Ok(c) => (
-                c.notify_base(),
-                c.amf_uri(),
-                c.udm_uri(),
-                c.udm_sdm_uri(),
-                c.nf_instance_id(),
-                c.cell_location_afs(),
-            ),
-            Err(_) => return send_internal_error("NEF context lock poisoned"),
-        };
+    let (notify_base, amf_uri, nf_instance_id, cell_location_afs) = match ctx.read() {
+        Ok(c) => (
+            c.notify_base(),
+            c.amf_uri(),
+            c.nf_instance_id(),
+            c.cell_location_afs(),
+        ),
+        Err(_) => return send_internal_error("NEF context lock poisoned"),
+    };
 
     // #2323: the location accuracy this caller is granted (TS 29.122 §4.4.2.2.1:
     // the NEF maps `accuracy` into the granularity operator policy permits).
@@ -1436,7 +1441,7 @@ async fn handle_monitoring_subscription_create_inner(
     let target = match supi {
         Some(supi) => SouthboundTarget::Supi(supi.to_string()),
         None => match &af_target {
-            Some(t) => match resolve_gpsi_to_supi(udm_sdm_uri, &t.gpsi()).await {
+            Some(t) => match supi_of_gpsi(&t.gpsi()).await {
                 Some(resolved) => SouthboundTarget::Supi(resolved),
                 None => {
                     // 404 rather than 500: TS 29.122's failure for a target the
@@ -1526,11 +1531,8 @@ async fn handle_monitoring_subscription_create_inner(
 
     let (southbound, pending) = match &built {
         Some(req) => {
-            let producer_uri = match req.producer {
-                SouthboundProducer::Amf => amf_uri.clone(),
-                SouthboundProducer::Udm => udm_uri.clone(),
-            };
-            match attempt_southbound_subscribe(producer_uri, req, limits.expires_at).await {
+            let peer = producer::of_new_leg(req.producer, &req.path).await;
+            match attempt_southbound_subscribe(peer, req, limits.expires_at).await {
                 SouthboundOutcome::Live(reference, expiry) => (Some((reference, expiry)), None),
                 SouthboundOutcome::Deferred => (
                     None,
@@ -1565,11 +1567,7 @@ async fn handle_monitoring_subscription_create_inner(
             if !live {
                 // It is over already: its last report came before the producer's answer.
                 log::info!("monitoring subscription {sub_id} ended while it was made");
-                let producer_uri = match reference.producer {
-                    SouthboundProducer::Amf => amf_uri,
-                    SouthboundProducer::Udm => udm_uri,
-                };
-                southbound_unsubscribe(producer_uri, reference).await;
+                southbound_unsubscribe(reference).await;
             }
         }
         None => {
@@ -1665,8 +1663,8 @@ async fn handle_monitoring_subscription_delete(
         Err(refused) => return refused,
     };
     let ctx = nef_self();
-    let (sub, amf_uri, udm_uri) = match ctx.read() {
-        Ok(c) => (c.subscription_find(sub_id), c.amf_uri(), c.udm_uri()),
+    let sub = match ctx.read() {
+        Ok(c) => c.subscription_find(sub_id),
         Err(_) => return send_internal_error("NEF context lock poisoned"),
     };
     let sub = match sub {
@@ -1707,11 +1705,7 @@ async fn handle_monitoring_subscription_delete(
         af_delivery::forget(sub_id);
     }
     if let Some(southbound) = sub.southbound.clone() {
-        let producer_uri = match southbound.producer {
-            SouthboundProducer::Amf => amf_uri,
-            SouthboundProducer::Udm => udm_uri,
-        };
-        let task = spawn_detached(southbound_unsubscribe(producer_uri, southbound));
+        let task = spawn_detached(southbound_unsubscribe(southbound));
         // Answered once the leg is done, as before, unless the caller goes first.
         let _ = task.await;
     }
@@ -2283,8 +2277,7 @@ async fn handle_producer_notification(
             c.subscription_remove(&sub.id)
         });
         if let Some(southbound) = removed.and_then(|s| s.southbound) {
-            let uri = producer_uri(southbound.producer);
-            drop(spawn_detached(southbound_unsubscribe(uri, southbound)));
+            drop(spawn_detached(southbound_unsubscribe(southbound)));
         }
         if let Some(leg) = &sub.nnef {
             nnef_events::leg_finished(&leg.subscription);
@@ -2369,10 +2362,6 @@ pub async fn reconcile_pending_subscriptions() -> ReconcileReport {
         return ReconcileReport::default();
     }
 
-    let (amf_uri, udm_uri) = match ctx.read() {
-        Ok(c) => (c.amf_uri(), c.udm_uri()),
-        Err(_) => return ReconcileReport::default(),
-    };
     let deadline = pending_leg_deadline_secs();
     let now = now_unix_secs();
     let mut report = ReconcileReport::default();
@@ -2383,31 +2372,35 @@ pub async fn reconcile_pending_subscriptions() -> ReconcileReport {
     // blackholed AMF costs one request timeout per pass, and the UDM's legs
     // queued behind it are retried regardless.
     let mut legs = Vec::new();
+    // #3548: with no UDM known, the NRF is asked once in a pass.
+    let mut no_udm = None;
     for sub in pending {
         let Some(leg) = sub.pending.clone() else {
             continue;
         };
-        let peer = match leg.producer {
-            SouthboundProducer::Amf => amf_uri.clone(),
-            SouthboundProducer::Udm => udm_uri.clone(),
+        let of_udm = leg.producer == SouthboundProducer::Udm;
+        let peer = match no_udm.clone().filter(|_| of_udm) {
+            Some(missing) => Err(missing),
+            None => producer::of_new_leg(leg.producer, &leg.path).await,
+        };
+        if let Err(missing @ producer::Missing::NotKnown(_)) = &peer {
+            no_udm = no_udm.or_else(|| of_udm.then(|| missing.clone()));
         }
-        .unwrap_or_else(|| format!("{} (no URI)", leg.producer.as_str()));
-        legs.push((peer, (sub, leg)));
+        // One without a known producer does not hold up others.
+        let key = peer.as_ref().ok().and_then(producer::Peer::key);
+        let key = key.unwrap_or_else(|| sub.id.clone());
+        legs.push((key, (sub, leg, peer)));
     }
     let limits = nextgcore_sbi::sweep::SweepLimits {
         per_peer: 1,
         global: REFRESH_MAX_PRODUCERS,
         budget: refresh_pass_budget(),
     };
-    let uris = Arc::new((amf_uri, udm_uri));
     let tried = nextgcore_sbi::sweep::sweep(
         limits,
         legs,
         || (),
-        move |_peer, (sub, leg): (NefMonitoringSubscription, PendingSouthbound), ()| {
-            let uris = uris.clone();
-            async move { retry_pending_leg(&uris, sub, leg).await }
-        },
+        |_key, (sub, leg, peer), ()| retry_pending_leg(peer, sub, leg),
     )
     .await;
     let mut still_failing: Vec<(NefMonitoringSubscription, PendingSouthbound, String)> = Vec::new();
@@ -2418,7 +2411,7 @@ pub async fn reconcile_pending_subscriptions() -> ReconcileReport {
             RetriedLeg::NotLive(failing) => still_failing.push(*failing),
         }
     }
-    for (_, (sub, leg), why) in tried.skipped {
+    for (_, (sub, leg, _), why) in tried.skipped {
         match why {
             // Its producer did not answer in this pass: as good as tried.
             nextgcore_sbi::sweep::Skip::PeerParked => {
@@ -2479,22 +2472,17 @@ enum RetriedLeg {
 /// [`nextgcore_sbi::sweep::Verdict::PeerDown`]; one that answered, even
 /// unusably, or none configured, is `Answered`.
 async fn retry_pending_leg(
-    uris: &(Option<String>, Option<String>),
+    peer: Result<producer::Peer, producer::Missing>,
     sub: NefMonitoringSubscription,
     leg: PendingSouthbound,
 ) -> (nextgcore_sbi::sweep::Verdict, RetriedLeg) {
     use nextgcore_sbi::sweep::Verdict;
-    let (amf_uri, udm_uri) = uris;
-    let uri_of = |producer| match producer {
-        SouthboundProducer::Amf => amf_uri.clone(),
-        SouthboundProducer::Udm => udm_uri.clone(),
-    };
     let req = SouthboundSubscribe {
         producer: leg.producer,
         path: leg.path.clone(),
         body: leg.body.clone(),
     };
-    match attempt_southbound_subscribe(uri_of(leg.producer), &req, sub.expires_at).await {
+    match attempt_southbound_subscribe(peer, &req, sub.expires_at).await {
         SouthboundOutcome::Live(reference, expiry) => {
             if let Ok(c) = nef_self().read() {
                 if c.subscription_promote(&sub.id, reference.clone(), Some(expiry)) {
@@ -2512,7 +2500,7 @@ async fn retry_pending_leg(
                 "subscription {} vanished mid-retry; unsubscribing the producer leg",
                 sub.id
             );
-            southbound_unsubscribe(uri_of(reference.producer), reference).await;
+            southbound_unsubscribe(reference).await;
             (Verdict::Answered, RetriedLeg::Vanished)
         }
         outcome => {
@@ -2964,11 +2952,7 @@ pub async fn refresh_live_subscriptions_with(
         let Some(southbound) = sub.southbound.as_ref() else {
             continue;
         };
-        match southbound
-            .producer_base
-            .clone()
-            .or_else(|| producer_uri(southbound.producer))
-        {
+        match producer::key_of_leg(southbound) {
             Some(base) => by_producer.entry(base).or_default().push(sub),
             None => {
                 log::warn!(
@@ -2989,13 +2973,7 @@ pub async fn refresh_live_subscriptions_with(
     let mut due = Vec::new();
     let mut lapsed: Vec<(String, SouthboundRef)> = ended
         .into_iter()
-        .filter_map(|leg| {
-            let base = leg
-                .producer_base
-                .clone()
-                .or_else(|| producer_uri(leg.producer))?;
-            Some((base, leg))
-        })
+        .filter_map(|leg| Some((producer::key_of_leg(&leg)?, leg)))
         .collect();
     for (base, legs) in by_producer {
         for sub in legs {
@@ -3029,8 +3007,8 @@ pub async fn refresh_live_subscriptions_with(
         limits,
         due,
         move || work_clock(),
-        |base, sub, now| async move {
-            let (verdict, mut leg) = refresh_one_leg(base, sub, now).await;
+        |_base, sub, now| async move {
+            let (verdict, mut leg) = refresh_one_leg(sub, now).await;
             leg.producer_down = verdict == nextgcore_sbi::sweep::Verdict::PeerDown;
             (verdict, leg)
         },
@@ -3076,8 +3054,8 @@ pub async fn refresh_live_subscriptions_with(
         limits,
         deletes,
         || (),
-        |base: String, southbound: SouthboundRef, ()| async move {
-            southbound_unsubscribe(Some(base), southbound.clone()).await;
+        |_base: String, southbound: SouthboundRef, ()| async move {
+            southbound_unsubscribe(southbound.clone()).await;
             let verdict = if southbound_reconcile::is_owed(&southbound) {
                 nextgcore_sbi::sweep::Verdict::PeerDown
             } else {
@@ -3121,11 +3099,10 @@ struct LegRefresh {
     producer_down: bool,
 }
 
-/// #2128/#2186: refresh one due leg at producer `base`, at `now` (read when the
+/// #2128/#2186: refresh one due leg at its producer, at `now` (read when the
 /// sweep starts it). `PeerDown` for no answer or a 5xx: the producer is parked
 /// for the rest of the pass.
 async fn refresh_one_leg(
-    base: String,
     sub: NefMonitoringSubscription,
     now: u64,
 ) -> (nextgcore_sbi::sweep::Verdict, LegRefresh) {
@@ -3150,17 +3127,18 @@ async fn refresh_one_leg(
             southbound.producer.as_str()
         );
     };
-    let Some((host, port)) = parse_host_port(&base) else {
-        log::warn!(
-            "monitoring subscription {}: invalid {} URI {base:?} to refresh its leg at",
-            sub.id,
-            southbound.producer.as_str()
-        );
-        out.report.failed += 1;
-        return (Verdict::Answered, out);
+    let client = match producer::client_of_leg(&southbound).await {
+        Ok(client) => client,
+        Err(why) => {
+            log::warn!(
+                "monitoring subscription {}: its leg is not refreshed: {why}",
+                sub.id
+            );
+            out.report.failed += 1;
+            return (Verdict::Answered, out);
+        }
     };
     let requested = southbound_expiry_at(now, sub.expires_at);
-    let client = service_client(&host, port, southbound.producer.nf_type());
     // #2133: a leg that recorded an expiry was made with reportingOptions.
     let patch = refresh_patch(
         southbound.producer,
@@ -3382,19 +3360,29 @@ fn build_southbound_subscribe(
 /// GPSI. An `extid-` GPSI resolves once the subscriber record carries the
 /// External Identifier (`extid`, nextgsim#480), which is what lets a T8 request
 /// name the UE by the `externalId` UE ID retrieval handed the AF.
-async fn resolve_gpsi_to_supi(udm_uri: Option<String>, gpsi: &str) -> Option<String> {
-    let Some(uri) = udm_uri else {
-        log::warn!(
-            "no UDM URI configured; cannot resolve GPSI '{gpsi}' to a SUPI \
-             (subscription will be refused rather than widened to anyUE)"
-        );
-        return None;
+async fn supi_of_gpsi(gpsi: &str) -> Option<String> {
+    let service = nextgcore_sbi::types::SbiServiceType::NudmSdm;
+    resolve_gpsi_to_supi(producer::udm(service, gpsi).await, gpsi).await
+}
+
+/// [`supi_of_gpsi`] at `udm`.
+async fn resolve_gpsi_to_supi(
+    udm: Result<producer::Peer, producer::Missing>,
+    gpsi: &str,
+) -> Option<String> {
+    let client = udm
+        .map_err(|e| e.to_string())
+        .and_then(|udm| udm.client(nextgcore_sbi::types::NfType::Udm));
+    let client = match client {
+        Ok(client) => client,
+        Err(why) => {
+            log::warn!(
+                "{why}; cannot resolve a GPSI to a SUPI \
+                 (subscription will be refused rather than widened to anyUE)"
+            );
+            return None;
+        }
     };
-    let Some((host, port)) = parse_host_port(&uri) else {
-        log::warn!("invalid UDM URI '{uri}'; GPSI '{gpsi}' not resolved");
-        return None;
-    };
-    let client = service_client(&host, port, nextgcore_sbi::types::NfType::Udm);
     let path = format!("/nudm-sdm/v2/{gpsi}/id-translation-result");
     match client.get(&path).await {
         Ok(response) if response.status == 200 => {
@@ -3410,27 +3398,25 @@ async fn resolve_gpsi_to_supi(udm_uri: Option<String>, gpsi: &str) -> Option<Str
                 // the UDM is more trusted than an AF, but "more trusted" is not
                 // "unvalidated".
                 Some(supi) if valid_ue_identity(&supi) => Some(supi),
-                Some(bad) => {
-                    log::warn!(
-                        "UDM returned a SUPI outside the identity charset for '{gpsi}': {bad:?}"
-                    );
+                Some(_) => {
+                    log::warn!("UDM returned a SUPI outside the identity charset for a GPSI");
                     None
                 }
                 None => {
-                    log::warn!("UDM id-translation-result for '{gpsi}' carried no supi");
+                    log::warn!("UDM id-translation-result for a GPSI carried no supi");
                     None
                 }
             }
         }
         Ok(response) => {
             log::warn!(
-                "UDM id-translation-result for '{gpsi}' returned status {}",
+                "UDM id-translation-result for a GPSI returned status {}",
                 response.status
             );
             None
         }
         Err(e) => {
-            log::warn!("UDM id-translation-result for '{gpsi}' failed: {e}");
+            log::warn!("UDM id-translation-result for a GPSI failed: {e}");
             None
         }
     }
@@ -3452,7 +3438,7 @@ enum SouthboundOutcome {
     /// The producer accepted and gave a usable reference, and the UNIX second
     /// the subscription lapses at unless refreshed (#2102).
     Live(SouthboundRef, u64),
-    /// No producer URI is configured, so the leg has not been ATTEMPTED yet. The
+    /// No producer is known, so the leg has not been ATTEMPTED yet. The
     /// northbound create is accepted and the leg is retried by the reconciler --
     /// distinguished from a failure because a deployment that has not wired its
     /// AMF/UDM yet is a configuration state, not a request error.
@@ -3492,32 +3478,38 @@ impl SouthboundOutcome {
 ///
 /// `until` is the subscription's own end (#3018): the producer is not asked for longer.
 async fn attempt_southbound_subscribe(
-    producer_uri: Option<String>,
+    peer: Result<producer::Peer, producer::Missing>,
     req: &SouthboundSubscribe,
     until: Option<u64>,
 ) -> SouthboundOutcome {
     let producer = req.producer;
-    let Some(uri) = producer_uri else {
-        log::info!(
-            "no {} URI configured; southbound subscription deferred for retry",
-            producer.as_str()
-        );
-        return SouthboundOutcome::Deferred;
+    let peer = match peer {
+        Ok(peer) => peer,
+        Err(producer::Missing::NotKnown(why)) => {
+            log::info!("{why}; southbound subscription deferred for retry");
+            return SouthboundOutcome::Deferred;
+        }
+        Err(producer::Missing::NotServed(detail)) => {
+            log::warn!("{detail}; southbound subscription cannot be established");
+            return SouthboundOutcome::Failed {
+                retryable: true,
+                detail,
+            };
+        }
     };
-    let Some((host, port)) = parse_host_port(&uri) else {
+    let client = match peer.client(producer.nf_type()) {
+        Ok(client) => client,
         // A configured-but-unparseable URI is an operator error, not a transient
         // one: retrying cannot fix it, and deferring would hide it behind an
         // accepted subscription.
-        log::warn!(
-            "invalid {} URI '{uri}'; southbound subscription cannot be established",
-            producer.as_str()
-        );
-        return SouthboundOutcome::Failed {
-            retryable: false,
-            detail: format!("invalid {} URI '{uri}'", producer.as_str()),
-        };
+        Err(detail) => {
+            log::warn!("{detail}; southbound subscription cannot be established");
+            return SouthboundOutcome::Failed {
+                retryable: false,
+                detail,
+            };
+        }
     };
-    let client = service_client(&host, port, producer.nf_type());
     // #2102: every subscription asks for an expiry, stamped at send time (a
     // deferred leg's body is built long before), so one this NEF never learns
     // of -- the create timed out after the producer took it -- lapses on its own.
@@ -3529,7 +3521,7 @@ async fn attempt_southbound_subscribe(
                 // #1877 (R27): remember where it was made.
                 Some(southbound) => SouthboundOutcome::Live(
                     SouthboundRef {
-                        producer_base: Some(uri.clone()),
+                        producer_base: peer.base_of(&client, &response),
                         ..southbound
                     },
                     confirmed_expiry(producer, &response).unwrap_or(requested),
@@ -3634,13 +3626,13 @@ pub(crate) fn producer_uri(producer: SouthboundProducer) -> Option<String> {
 ///
 /// #2086: the DELETE is owed (and persisted) before it is sent, and settled once
 /// delivered, so a restart in between still sends it. Returns whether it was delivered.
-async fn southbound_unsubscribe(producer_uri: Option<String>, southbound: SouthboundRef) -> bool {
+async fn southbound_unsubscribe(southbound: SouthboundRef) -> bool {
     if southbound_reconcile::owe(southbound.clone()) {
         if let Ok(c) = nef_self().read() {
             c.persist_now();
         }
     }
-    let delivered = try_southbound_unsubscribe(producer_uri, &southbound).await;
+    let delivered = try_southbound_unsubscribe(&southbound).await;
     if delivered {
         southbound_reconcile::settle(&southbound);
     } else {
@@ -3651,27 +3643,16 @@ async fn southbound_unsubscribe(producer_uri: Option<String>, southbound: Southb
 
 /// One DELETE of the southbound producer subscription: whether the producer
 /// answered 2xx, or 404 (it does not hold the subscription, the state wanted).
-pub(crate) async fn try_southbound_unsubscribe(
-    producer_uri: Option<String>,
-    southbound: &SouthboundRef,
-) -> bool {
+pub(crate) async fn try_southbound_unsubscribe(southbound: &SouthboundRef) -> bool {
     let producer = southbound.producer;
-    // #1877 (R27): the producer it was made at, else the one configured now.
-    let Some(uri) = southbound.producer_base.clone().or(producer_uri) else {
-        log::debug!(
-            "no {} URI configured; southbound unsubscribe not sent",
-            producer.as_str()
-        );
-        return false;
+    // #1877 (R27): the producer it was made at, else the one for it now.
+    let client = match producer::client_of_leg(southbound).await {
+        Ok(client) => client,
+        Err(why) => {
+            log::warn!("{why}; southbound unsubscribe not sent");
+            return false;
+        }
     };
-    let Some((host, port)) = parse_host_port(&uri) else {
-        log::warn!(
-            "invalid {} URI '{uri}'; southbound unsubscribe not sent",
-            producer.as_str()
-        );
-        return false;
-    };
-    let client = service_client(&host, port, producer.nf_type());
     match client.delete(&southbound.delete_path).await {
         Ok(response) if response.is_success() || response.status == 404 => {
             log::debug!(
@@ -4107,6 +4088,17 @@ fn bounded(config: SbiClientConfig) -> SbiClientConfig {
 /// to an AF ([`af_notify`]) carry no token.
 fn service_client(host: &str, port: u16, target: nextgcore_sbi::types::NfType) -> SbiClient {
     let client = bounded_client(host, port);
+    match oauth2_client() {
+        Some(oauth2) => client.with_oauth2(oauth2, target),
+        None => client,
+    }
+}
+
+/// [`service_client`], for a producer that the SCP finds (#2931).
+fn delegated_client(wanted: nextgcore_sbi::delegated::Wanted) -> SbiClient {
+    let target = wanted.nf_type();
+    let config = nextgcore_sbi::security::sbi_peer_client_config("producer.invalid", 0);
+    let client = SbiClient::delegated_with(bounded(config), wanted);
     match oauth2_client() {
         Some(oauth2) => client.with_oauth2(oauth2, target),
         None => client,
@@ -10134,6 +10126,7 @@ mod tests_nf_profile_host_kind_1324 {
 /// own check (JWKS, audience), so a recorded request passed it.
 #[cfg(test)]
 mod southbound_oauth2_1661_tests {
+    use super::producer::Peer;
     use super::*;
     use context::{SouthboundProducer, SouthboundRef};
     use nextgcore_sbi::test_support::oauth2 as stand_in;
@@ -10192,17 +10185,15 @@ mod southbound_oauth2_1661_tests {
         // Port 1 on loopback: nothing listens, so the token request fails.
         let (gpsi, sub) = TEST_OAUTH2_CLIENT
             .scope(stand_in::oauth2_client_for(1, NfType::Nef), async {
-                let gpsi = resolve_gpsi_to_supi(Some(uri.clone()), "msisdn-1661").await;
-                let sub = attempt_southbound_subscribe(Some(uri.clone()), &subscribe, None).await;
-                southbound_unsubscribe(
-                    Some(uri.clone()),
-                    SouthboundRef {
-                        producer: SouthboundProducer::Amf,
-                        subscription_id: "s-1".to_string(),
-                        delete_path: "/namf-evts/v1/subscriptions/s-1".to_string(),
-                        producer_base: None,
-                    },
-                )
+                let gpsi = resolve_gpsi_to_supi(Ok(Peer::At(uri.clone())), "msisdn-1661").await;
+                let sub =
+                    attempt_southbound_subscribe(Ok(Peer::At(uri.clone())), &subscribe, None).await;
+                southbound_unsubscribe(SouthboundRef {
+                    producer: SouthboundProducer::Amf,
+                    subscription_id: "s-1".to_string(),
+                    delete_path: "/namf-evts/v1/subscriptions/s-1".to_string(),
+                    producer_base: Some(uri.clone()),
+                })
                 .await;
                 (gpsi, sub)
             })
@@ -10263,22 +10254,28 @@ mod southbound_oauth2_1661_tests {
             body: serde_json::json!({ "callbackReference": "http://nef/cb" }),
         };
 
-        let bare_gpsi = resolve_gpsi_to_supi(Some(udm_uri.clone()), "msisdn-1661").await;
-        let bare_sub = attempt_southbound_subscribe(Some(amf_uri.clone()), &subscribe, None).await;
+        let bare_gpsi = resolve_gpsi_to_supi(Ok(Peer::At(udm_uri.clone())), "msisdn-1661").await;
+        let bare_sub =
+            attempt_southbound_subscribe(Ok(Peer::At(amf_uri.clone())), &subscribe, None).await;
         let bare_udm_sub =
-            attempt_southbound_subscribe(Some(udm_uri.clone()), &udm_subscribe, None).await;
+            attempt_southbound_subscribe(Ok(Peer::At(udm_uri.clone())), &udm_subscribe, None).await;
         let (gpsi, sub, udm_sub) = TEST_OAUTH2_CLIENT
             .scope(stand_in::oauth2_client_for(nrf_port, NfType::Nef), async {
-                let gpsi = resolve_gpsi_to_supi(Some(udm_uri.clone()), "msisdn-1661").await;
+                let gpsi = resolve_gpsi_to_supi(Ok(Peer::At(udm_uri.clone())), "msisdn-1661").await;
                 let sub =
-                    attempt_southbound_subscribe(Some(amf_uri.clone()), &subscribe, None).await;
+                    attempt_southbound_subscribe(Ok(Peer::At(amf_uri.clone())), &subscribe, None)
+                        .await;
                 if let SouthboundOutcome::Live(southbound, _) = &sub {
-                    southbound_unsubscribe(Some(amf_uri.clone()), southbound.clone()).await;
+                    southbound_unsubscribe(southbound.clone()).await;
                 }
-                let udm_sub =
-                    attempt_southbound_subscribe(Some(udm_uri.clone()), &udm_subscribe, None).await;
+                let udm_sub = attempt_southbound_subscribe(
+                    Ok(Peer::At(udm_uri.clone())),
+                    &udm_subscribe,
+                    None,
+                )
+                .await;
                 if let SouthboundOutcome::Live(southbound, _) = &udm_sub {
-                    southbound_unsubscribe(Some(udm_uri.clone()), southbound.clone()).await;
+                    southbound_unsubscribe(southbound.clone()).await;
                 }
                 (gpsi, sub, udm_sub)
             })

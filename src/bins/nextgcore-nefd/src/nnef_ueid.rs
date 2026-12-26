@@ -50,8 +50,6 @@ use nextgcore_sbi::server::{send_bad_request, send_error, send_method_not_allowe
 use nextgcore_sbi::types::NfType;
 use serde_json::Value;
 
-use crate::context::nef_self;
-
 /// The NF service name (TS 29.510 Table 6.1.6.3.11-1).
 pub const SERVICE_NAME: &str = "nnef-ueid";
 
@@ -188,14 +186,9 @@ impl UdrFailure {
 /// The UDR's UE ID mappings for `query`, as its JSON array, or why there are
 /// none to read ([`UdrFailure`]).
 async fn udr_read(query: &MapUeIdQuery) -> Result<Value, UdrFailure> {
-    let udr = nef_self()
-        .read()
-        .ok()
-        .and_then(|c| c.udr_uri())
-        .ok_or_else(|| UdrFailure::system("no UDR is configured (--udr-uri)"))?;
-    let (host, port) =
-        crate::parse_host_port(&udr).ok_or_else(|| UdrFailure::system("invalid UDR URI"))?;
-    let client = crate::service_client(&host, port, NfType::Udr);
+    let udr = crate::producer::of_mappings().await;
+    let udr = udr.map_err(|e| UdrFailure::system(e.to_string()))?;
+    let client = udr.client(NfType::Udr).map_err(UdrFailure::system)?;
     let filter = match query {
         MapUeIdQuery::ByGpsi(g) => {
             format!("gpsis={}", nextgcore_sbi::uri_encode::encode_query_value(g))
@@ -331,6 +324,7 @@ pub async fn route(method: &str, request: &SbiRequest) -> SbiResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::nef_self;
     use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
     use serde_json::json;
     use std::sync::{Arc, Mutex};

@@ -87,13 +87,9 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(600);
 static BACKOFF: nextgcore_core::backoff::PeerBackoff =
     nextgcore_core::backoff::PeerBackoff::new(BACKOFF_BASE, BACKOFF_MAX);
 
-/// The producer a parked unsubscribe is retried at: the one its subscription was
-/// made at, else the producer URI configured now. Its backoff key.
+/// The producer a parked unsubscribe is retried at, as its backoff key.
 fn target_of(southbound: &SouthboundRef) -> Option<String> {
-    southbound
-        .producer_base
-        .clone()
-        .or_else(|| crate::producer_uri(southbound.producer))
+    crate::producer::key_of_leg(southbound)
 }
 
 /// One parked unsubscribe, and when it was first parked.
@@ -290,8 +286,7 @@ pub async fn reconcile_once() -> usize {
         |_target, parked: Parked| async move {
             use nextgcore_sbi::sweep::Verdict;
             let southbound = &parked.southbound;
-            let delivered =
-                crate::try_southbound_unsubscribe(target_of(southbound), southbound).await;
+            let delivered = crate::try_southbound_unsubscribe(southbound).await;
             let verdict = if delivered {
                 Verdict::Answered
             } else {
