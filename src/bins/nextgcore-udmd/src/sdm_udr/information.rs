@@ -373,27 +373,61 @@ pub(crate) async fn forget_acknowledged(supi: &str) {
     }
 }
 
-/// The changes that wait to be sent to a UE. Taken before its am-data is read from the UDR:
-/// that has them all, and may not have a later one.
-pub(crate) struct Marks(BTreeMap<String, u64>);
+/// What is known of a UE before its am-data is read from the UDR: the changes that wait to be
+/// sent, which the UDR has all, and the number of the last change. It may not have a later one.
+pub(crate) struct Marks {
+    waiting: BTreeMap<String, u64>,
+    seq: u64,
+}
 
 pub(crate) fn marks(supi: &str) -> Marks {
-    Marks(told(supi).map(|told| told.waiting).unwrap_or_default())
+    let Told { waiting, seq, .. } = told(supi).unwrap_or_default();
+    Marks { waiting, seq }
 }
 
 /// `am_data`, as the UDR gave it for `supi`, with the information for the UE protected, or
 /// without it. The changes that waited `before` the UDR was asked are then on their way.
+///
+/// Information that changed since then is sent after this answer, also when the AMF has it
+/// already: the older one in the answer has the later counter, and the UE would keep it
+/// (#3573).
 pub(crate) async fn protected_am_data(supi: &str, am_data: String, before: Marks) -> String {
     let _turn = tokio::time::timeout(TURN_WAIT, turn(supi).lock()).await;
-    let Marks(waiting) = before;
+    let read: Value = serde_json::from_str(&am_data).unwrap_or_default();
     let am_data = crate::sor::maybe_inject_sor_info(supi, am_data).await;
     let am_data = crate::upu::maybe_inject_upu_info(supi, am_data).await;
-    if !waiting.is_empty() {
-        let has: Value = serde_json::from_str(&am_data).unwrap_or_default();
-        let mut sent = waiting;
-        sent.retain(|kind, _| has.get(kind).is_some());
-        done(supi, &sent, GENERATION.load(Ordering::SeqCst)).await;
+    if before.waiting.is_empty() && marks(supi).seq == before.seq {
+        return am_data;
     }
+    let has: Value = serde_json::from_str(&am_data).unwrap_or_default();
+    let answered = |kind: &str| has.get(kind).is_some();
+    let generation = GENERATION.load(Ordering::SeqCst);
+    change_told(supi, Some(generation), |told| {
+        let waited = told.waiting.len();
+        told.waiting
+            .retain(|kind, seq| !answered(kind) || before.waiting.get(kind) != Some(seq));
+        let gone = told.waiting.len() != waited;
+        if told.seq == before.seq {
+            return gone;
+        }
+        let Some(now) = told.docs.get("am-data") else {
+            return gone;
+        };
+        let is_old = |kind: &Kind| {
+            let member = kind.member();
+            answered(member) && read.get(member) != now.get(member)
+        };
+        let old: BTreeSet<Kind> = Kind::ALL.into_iter().filter(is_old).collect();
+        if old.contains(&Kind::Upu) {
+            // The UE does not keep them when it gets the older ones now.
+            told.acknowledged = None;
+        }
+        let again = !old.is_empty();
+        mark(told, old);
+        gone || again
+    })
+    .await;
+    spawn(supi);
     am_data
 }
 
