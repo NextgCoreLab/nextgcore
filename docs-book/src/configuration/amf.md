@@ -289,7 +289,8 @@ When the UDM gives `sorInfo` with the Access and Mobility Subscription data of a
 - An idle UE is paged once for new information. If it does not answer, or cannot be paged, the information waits for its next connection.
 - Newer information replaces what still waits. While the UE owes the acknowledgement of one, a newer one of the same kind waits until it has come or the connection has ended.
 - After a registration update that needs no connection, the AMF keeps the connection for 5 seconds at most for the acknowledgement.
-- What waits is held in memory only. It is lost with a restart of the AMF, and, with a warning, when the UE is deregistered or moves to another AMF. The UDM gives it again with the subscription data of a registration.
+- What waits stays through a registration that brings nothing newer. A new primary authentication drops it with a warning, because the UE has another K_AUSF then and would find a wrong MAC (TS 33.501 §6.14.2.1).
+- What waits is held in memory only. It is lost with a restart of the AMF, and, with a warning, when the UE is deregistered or moves to another AMF. The UDM can give it again with the subscription data of a registration.
 - An acknowledgement that the UDM does not take is tried again, for 5 minutes at most. A restart of the AMF drops one that it still waits for.
 
 ## Location services

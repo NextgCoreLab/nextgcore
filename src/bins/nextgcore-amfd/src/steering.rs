@@ -11,6 +11,9 @@
 //! - Newer information of a kind replaces what still waits. While the UE owes the
 //!   acknowledgement of one, a newer one waits until it is there or the connection has
 //!   ended: an acknowledgement does not say what it is for.
+//! - What waits is protected with the K_AUSF of the UE. A new primary authentication makes
+//!   another one, and the UE would refuse what was made before, so that is dropped. Without
+//!   one it goes on waiting through a registration that brings nothing new.
 //! - What waits is held in the UE's record only. It is lost, with a line in the log, when
 //!   the record goes (a deregistration, a move to another AMF), and with a restart.
 
@@ -184,6 +187,14 @@ impl Steering {
             .collect()
     }
 
+    /// Drop what waits for UE `id`, because of `why`: a line for the log for each.
+    pub(crate) fn drop_waiting(&mut self, id: u64, why: &str) -> Vec<String> {
+        let names = self.waits_for();
+        self.0.iter_mut().for_each(|it| it.waiting = None);
+        let line = |name| format!("UE {id}: {name} that waited for it is dropped: {why}");
+        names.into_iter().map(line).collect()
+    }
+
     /// Something waits for which the UE was not paged. It counts as paged from now on.
     pub(crate) fn take_unpaged(&mut self) -> bool {
         let waiting = self.0.iter_mut().filter_map(|t| t.waiting.as_mut());
@@ -247,15 +258,15 @@ pub(crate) fn coded(kind: Kind, info: &Value) -> Option<Waiting> {
 
 /// Take the information for the UE out of `am_data`, which the UDM has just given for a
 /// registration of `ue`. It is for this one time, so it is not kept with the subscription
-/// data. The registration goes on without what cannot be coded.
+/// data. The registration goes on without what cannot be coded. What waits stays, unless
+/// there is something newer of its kind.
 pub(crate) fn take_from(am_data: &mut Value, ue: &mut AmfUe) {
     for kind in Kind::ALL {
         let info = am_data
             .as_object_mut()
             .and_then(|d| d.remove(kind.member()));
-        let waiting = info.and_then(|info| coded(kind, &info));
-        if waiting.is_some() || ue.steering.is_some() {
-            ue.steering.get_or_insert_default().0[kind as usize].waiting = waiting;
+        if let Some(waiting) = info.and_then(|info| coded(kind, &info)) {
+            ue.steering.get_or_insert_default().0[kind as usize].waiting = Some(waiting);
         }
     }
 }

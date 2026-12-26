@@ -587,3 +587,137 @@ async fn steering_in_the_accept_holds_back_a_newer_one_3494() {
     rig.server.forget_ue(id);
     nf.stop().await.expect("stop");
 }
+
+/// The AUSF confirms an authentication of UE `id`. Its NAS keys and its procedure are put
+/// back after it, as if the security mode control were done with the same ones.
+async fn authenticated(server: &mut NgapServer, id: u64, supi: &str) {
+    let before = server.ue_auth_state.get(id).expect("held");
+    set(server, id, |s| {
+        s.procedure.authentication = Some(running_authentication::RunningAuthentication {
+            asked: supi.to_string(),
+            subscriber: s.subscriber().map(str::to_string),
+            ausf: ("127.0.0.1".to_string(), 9),
+            auth_ctx_id: "a".to_string(),
+        });
+    });
+    let confirmed = crate::sbi_path::AusfConfirmResponse {
+        success: true,
+        kseaf: [0x5E; 32],
+        supi: Some(supi.to_string()),
+        eap_message: None,
+    };
+    let (association_id, ran) = (before.association_id, before.ran_ue_ngap_id);
+    let applied = server.apply_authentication_result(association_id, id, ran, Ok(confirmed));
+    applied.await.expect("applied");
+    set(server, id, |s| {
+        assert_ne!(s.amf_ue.kamf, before.amf_ue.kamf, "a new K_AMF");
+        s.amf_ue.knas_int = before.amf_ue.knas_int;
+        s.amf_ue.knas_enc = before.amf_ue.knas_enc;
+        s.amf_ue.selected_int_algorithm = before.amf_ue.selected_int_algorithm;
+        s.amf_ue.selected_enc_algorithm = before.amf_ue.selected_enc_algorithm;
+        s.secure_exchange = before.secure_exchange;
+        s.retx = None;
+    });
+}
+
+/// Both kinds wait for UE `id`, protected with the K_AUSF of now.
+fn both_wait(server: &NgapServer, id: u64, supi: &str) {
+    let infos = [
+        (Steering, protected(supi, &steering(true))),
+        (Parameters, at(parameters(supi, true, "12"), 1)),
+    ];
+    let waiting = infos.map(|(kind, info)| (kind, crate::steering::coded(kind, &info)));
+    set(server, id, |s| {
+        assert!(crate::steering::take_in(waiting.into(), &mut s.amf_ue));
+    });
+}
+
+fn waits(server: &NgapServer, id: u64) -> usize {
+    let ue = server.ue_auth_state.get(id).expect("held").amf_ue;
+    ue.steering
+        .as_ref()
+        .map_or(0, |held| held.waits_for().len())
+}
+
+/// Information that waits goes on waiting through a registration whose am-data has none,
+/// initial or an update, and the steering goes in its ACCEPT. A new authentication before
+/// it has made another K_AUSF: the UE gets nothing of before (TS 33.501 §6.14.2.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_waits_lasts_as_long_as_its_key_3494() {
+    use crate::gmm_build::registration_type::{INITIAL, MOBILITY_UPDATING};
+    let mut rig = rig().await;
+    let (nf, _got) = udm(&mut rig, am_data(None), &[204]).await;
+    for (n, kind, again) in [
+        (53, INITIAL, false),
+        (54, INITIAL, true),
+        (55, MOBILITY_UPDATING, false),
+        (56, MOBILITY_UPDATING, true),
+    ] {
+        let (id, ran, accept) = register(&mut rig, n).await;
+        assert_eq!(container_of(&accept), None);
+        complete(&mut rig, id, ran, None, CIPHERED).await;
+        let supi = rig.server.ue_auth_state.get(id).expect("held").amf_ue;
+        let supi = supi.supi.clone().expect("a SUPI");
+        set(&rig.server, id, |s| s.amf_ue.registration_type = kind);
+        both_wait(&rig.server, id, &supi);
+        if again {
+            authenticated(&mut rig.server, id, &supi).await;
+        }
+        let left = if again { 0 } else { 2 };
+        assert_eq!(waits(&rig.server, id), left, "{kind}, {again}");
+        if kind == INITIAL {
+            let registered = rig.server.complete_registration(ASSOC, id, ran);
+            registered.await.expect("registered");
+            rig.server.settle_steps().await;
+        } else {
+            let accepted = rig.server.send_registration_accept(ASSOC, id, ran);
+            accepted.await.expect("accepted");
+        }
+        let accept = accept_of(&rig, id);
+        assert_eq!(container_of(&accept).is_some(), !again, "{kind}, {again}");
+        assert_eq!(waits(&rig.server, id), left / 2, "the parameters go later");
+    }
+    nf.stop().await.expect("stop");
+}
+
+/// A UE authenticates on a new connection while its context is still held under the old one,
+/// and the registration goes on with that context: nothing of the old key is left there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_record_loses_what_waits_too_3494() {
+    let mut rig = rig().await;
+    let (old, new) = (3_494_213, 3_494_214);
+    let supi = subscribed(&mut rig.server, old);
+    let mut copy = rig.server.ue_auth_state.get(old).expect("held");
+    copy.amf_ue.id = new;
+    copy.ran_ue_ngap_id = new as u32;
+    copy.amf_ue.registration_type = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    copy.amf_ue.ue_security_capability.ia = 0xF0;
+    copy.amf_ue.ue_security_capability.ea = 0xF0;
+    copy.pending_idle_move = Some(old);
+    rig.server.ue_auth_state.insert(new, copy);
+    both_wait(&rig.server, old, &supi);
+    authenticated(&mut rig.server, new, &supi).await;
+    assert_eq!(waits(&rig.server, old), 0);
+
+    // What comes from now on is of the new key and moves with the context.
+    both_wait(&rig.server, old, &supi);
+    let moved = rig.server.adopt_idle_context(old, new, &supi, false).await;
+    assert!(moved);
+    assert_eq!(waits(&rig.server, new), 2);
+}
+
+/// The warning has the id and the kind.
+#[test]
+fn a_dropped_update_is_named_3494() {
+    let mut ue = crate::context::AmfUe::default();
+    let supi = "imsi-999700000349411";
+    let info = at(parameters(supi, true, "12"), 1);
+    let waiting = crate::steering::coded(Parameters, &info);
+    crate::steering::take_in(vec![(Parameters, waiting)], &mut ue);
+    let mut held = ue.steering.take().expect("waits");
+    assert_eq!(
+        held.drop_waiting(7, "the reason"),
+        ["UE 7: UE parameters update that waited for it is dropped: the reason"]
+    );
+    assert_eq!(held.drop_waiting(7, "the reason"), Vec::<String>::new());
+}

@@ -175,6 +175,18 @@ impl NgapServer {
         sent
     }
 
+    /// The subscriber of `state`, `supi`, has authenticated, so its K_AUSF is a new one. What
+    /// waits was protected with the one of before: the UE would find a wrong MAC, and may
+    /// leave a VPLMN because of it (TS 33.501 §6.14.2.1). An earlier record counts too: the
+    /// registration can go on with it.
+    pub(super) fn drop_information_of_old_key(&self, state: &mut UeNasContext, supi: &str) {
+        let why = "a new authentication replaced the key that protects it";
+        state.drop_information(why);
+        for (id, _) in self.ue_auth_state.find_all_by_supi(supi) {
+            self.ue_auth_state.with_mut(id, |s| s.drop_information(why));
+        }
+    }
+
     /// Before the connection of a UE is released with nothing more to do on it: send what
     /// waits. Whether the release waits, for that or for an acknowledgement, at most
     /// [`RELEASE_HELD`]. Another message of the UE ends the wait: it uses the connection.
@@ -261,11 +273,19 @@ impl UeNasContext {
     }
 
     /// The record of the UE goes, and with it what waits for the UE.
-    pub(super) fn log_lost_information(&self) {
-        let held = self.amf_ue.steering.as_ref();
-        for name in held.map(|held| held.waits_for()).unwrap_or_default() {
-            let id = self.amf_ue.id;
-            log::warn!("UE {id}: {name} is lost, as this AMF does not serve the UE any more");
+    pub(super) fn log_lost_information(&mut self) {
+        self.drop_information("this AMF has ended the context of the UE");
+    }
+
+    /// Drop what waits for the UE, with a warning.
+    pub(super) fn drop_information(&mut self, why: &str) {
+        let id = self.amf_ue.id;
+        let held = self.amf_ue.steering.as_mut();
+        for line in held
+            .map(|held| held.drop_waiting(id, why))
+            .unwrap_or_default()
+        {
+            log::warn!("{line}");
         }
     }
 }

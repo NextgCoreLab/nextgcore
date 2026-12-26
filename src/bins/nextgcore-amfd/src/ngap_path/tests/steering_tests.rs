@@ -125,7 +125,7 @@ pub(super) async fn register(rig: &mut Rig, n: u32) -> (u64, u32, Vec<u8>) {
 }
 
 /// The plain REGISTRATION ACCEPT that is out, and sent again as it is until it is answered.
-fn accept_of(rig: &Rig, id: u64) -> Vec<u8> {
+pub(super) fn accept_of(rig: &Rig, id: u64) -> Vec<u8> {
     let state = rig.server.ue_auth_state.get(id).expect("registered");
     match state.retx.expect("T3550 runs").nas {
         RetxNas::Protected { plain, .. } => plain,

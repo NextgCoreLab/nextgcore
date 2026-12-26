@@ -8393,6 +8393,7 @@ impl NgapServer {
 
         // Key hierarchy: KSEAF -> KAMF (A.7) -> KNASint/KNASenc (A.8)
         state.authenticated_as(&supi);
+        self.drop_information_of_old_key(&mut state, &supi);
 
         // #2370 review R2 B1: a provisional copy stays one until the security mode control
         // on this connection completes (`commit_provisional_context`); a SECURITY MODE
@@ -13690,8 +13691,8 @@ impl NgapServer {
     /// deregistration, a release) is handed back. The old AMF is told NOT_TRANSFERRED
     /// and keeps it (TS 29.518 §5.2.2.2.2), and nothing was taken over.
     fn remove_ue_record(&self, amf_ue_ngap_id: u64) {
-        let removed = self.ue_auth_state.remove(amf_ue_ngap_id);
-        if let Some(state) = &removed {
+        let mut removed = self.ue_auth_state.remove(amf_ue_ngap_id);
+        if let Some(state) = &mut removed {
             state.log_lost_information();
         }
         if let Some(pending) = removed.and_then(|s| s.pending_context_transfer) {
