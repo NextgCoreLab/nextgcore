@@ -949,6 +949,12 @@ impl Switch {
         }
     }
 
+    /// How often to [`Self::expire`]: an address that is too old is not used, whether it is gone
+    /// yet or not.
+    pub(crate) fn expire_every(&self) -> Duration {
+        (self.settings.ageing / 30).clamp(Duration::from_secs(1), Duration::from_secs(10))
+    }
+
     /// Forget the addresses that were not used for too long.
     pub(crate) fn expire(&self, now: Instant) {
         self.table().expire(now, self.settings.ageing);

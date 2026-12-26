@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nextgcore_upfd::data_plane::{DataPlane, DropReason, TunDevice};
-use nextgcore_upfd::ethernet::{Settings, Switch};
+use nextgcore_upfd::ethernet::{render_prometheus, Settings, Switch};
 use nextgcore_upfd::pfcp_path::PfcpServer;
 use nextgcore_upfd::runtime;
 use tokio::net::UdpSocket;
@@ -159,6 +159,14 @@ struct Session {
     seid: u64,
     teid: u32,
     gnb: u32,
+}
+
+impl Session {
+    /// The PDI for its frames from the UE, on the F-TEID that it has.
+    fn uplink(&self, more: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let teid = [&[1][..], &self.teid.to_be_bytes(), &[127, 0, 0, 1]].concat();
+        [&[tlv(20, &[ACCESS]), tlv(21, &teid)], more].concat()
+    }
 }
 
 fn pair() -> (UnixDatagram, UnixDatagram) {
@@ -462,8 +470,7 @@ async fn a_session_with_allowed_addresses_3509() {
     assert_eq!(net.down(&frame([2; 6], HOST), 1).await, Ok(vec![2]));
     // The list changes with the PDI; what was learned with the old one is gone.
     let filters = [filter(&[of_ue(B)])];
-    let teid = [&[1][..], &one.teid.to_be_bytes(), &[127, 0, 0, 1]].concat();
-    let up = [&[tlv(20, &[ACCESS]), tlv(21, &teid)], &filters[..]].concat();
+    let up = one.uplink(&filters);
     let new = [new_pdi(1, &up), new_pdi(2, &downlink(b"factory", &filters))];
     assert_eq!(net.modifies(one, &new).await, ACCEPTED);
     assert_eq!(
@@ -512,6 +519,11 @@ async fn a_session_with_a_vlan_3509() {
         net.up(one, &in_vlan(7, &frame(ALL, A)), 1).await,
         dropped("no_pdr_match")
     );
+    // The session has it from now on.
+    let new = [new_pdi(1, &one.uplink(&named))];
+    assert_eq!(net.modifies(one, &new).await, ACCEPTED);
+    let got = net.up(one, &in_vlan(8, &frame(ALL, A)), 1).await;
+    assert_eq!(got, Ok(vec![0]));
     // One that nobody defines.
     let unknown = [filter(&[tlv(138, &[0, 0, 0, 6])])];
     let new = [new_pdi(2, &downlink(b"factory", &unknown))];
@@ -585,33 +597,56 @@ async fn a_refused_frame_is_not_charged_3509() {
     net.end();
 }
 
-/// A frame for an idle UE waits for its tunnel, and goes by its rules then.
+/// A frame for an idle UE waits for its tunnel, and goes by the rules of then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frame_waits_for_the_tunnel_3509() {
     let mut net = Net::new(Settings::default()).await;
-    let filters = [filter(&[of_ue(A)])];
-    let mut rules = net.rules(1, &uplink(&filters), &downlink(b"factory", &filters));
+    let both = [filter(&[of_ue(A)]), filter(&[of_ue(B)])];
+    let mut rules = net.rules(1, &uplink(&both), &downlink(b"factory", &both));
     rules[3] = far(2, BUFF, ACCESS, &[]);
     let one = net.session(1, &rules).await;
     assert_eq!(net.up(one, &frame(HOST, A), 1).await, Ok(vec![0]));
-    let waits = frame(A, HOST);
-    net.lan.send(&waits).unwrap();
-    for _ in 0..500 {
-        if net.dp.dl_buffers.bytes() > 0 {
-            break;
+    for to in [B, A] {
+        let before = net.dp.dl_buffers.bytes();
+        net.lan.send(&frame(to, HOST)).unwrap();
+        for _ in 0..500 {
+            if net.dp.dl_buffers.bytes() > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(net.dp.dl_buffers.bytes() > before, "it waits");
+    }
+    let to = tlv(11, &[tlv(42, &[ACCESS]), net.tunnel(1)].concat());
+    let far = [tlv(108, &[0, 0, 0, 2]), tlv(44, &[FORW, 0]), to].concat();
+    let new = [tlv(10, &far), new_pdi(2, &downlink(b"factory", &both[..1]))];
+    assert_eq!(net.modifies(one, &new).await, ACCEPTED);
+    // The one for B came first, and has no rule any more.
+    assert_eq!(net.arrives(&frame(A, HOST), 1, &[]).await, Ok(vec![1]));
+    net.end();
+}
+
+/// An address that is too old goes from the table, and from the metric, by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_address_is_forgotten_3509() {
+    let settings = Settings {
+        ageing: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let mut net = Net::new(settings).await;
+    let one = net.ethernet(1, &[]).await;
+    assert_eq!(net.up(one, &frame(ALL, A), 1).await, Ok(vec![0]));
+    let none = "interface=\"session\"} 0\n";
+    let gone = |net: &Net| render_prometheus(net.dp.switches()).contains(none);
+    assert!(!gone(&net));
+    for _ in 0..1000 {
+        if gone(&net) {
+            net.end();
+            return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(net.dp.dl_buffers.bytes() > 0, "it waits");
-    let to = tlv(11, &[tlv(42, &[ACCESS]), net.tunnel(1)].concat());
-    let new = tlv(
-        10,
-        &[tlv(108, &[0, 0, 0, 2]), tlv(44, &[FORW, 0]), to].concat(),
-    );
-    let before = net.drops();
-    assert_eq!(net.modifies(one, &[new]).await, ACCEPTED);
-    assert_eq!(net.arrives(&waits, 1, &before).await, Ok(vec![1]));
-    net.end();
+    panic!("still there after 10 s");
 }
 
 /// What this UPF cannot do is refused, and leaves nothing behind.
