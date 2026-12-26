@@ -289,7 +289,7 @@ assert_log_contains "nextgcore-bsf" "NextGCore BSF ready" \
 assert_log_contains "nextgcore-upf" "NextGCore UPF ready" \
     "UPF started successfully"
 
-assert_log_contains "nextgcore-udr" "MongoDB connected" \
+assert_log_contains "nextgcore-udr" "Subscriber store open" \
     "UDR connected to MongoDB"
 
 # --- AMF NGAP setup ---
@@ -340,8 +340,8 @@ assert_log_contains "nextgcore-amf" "Authentication Request sent" \
 assert_log_contains "nextgcore-amf" "Calling AUSF 5G-AKA confirmation" \
     "AMF verified HXRES* and called AUSF 5G-AKA confirmation"
 
-# sbi_path.rs: "AUSF 5G-AKA confirmation: result={auth_result}, supi={supi:?}"
-assert_log_contains "nextgcore-amf" "result=AUTHENTICATION_SUCCESS" \
+# sbi_path.rs: "AUSF 5G-AKA confirmation: success={success}"
+assert_log_contains "nextgcore-amf" "AUSF 5G-AKA confirmation: success=true" \
     "AUSF reported AUTHENTICATION_SUCCESS to AMF"
 
 # ngap_path.rs: "[{supi}] keys derived; selected NIA{} / NEA{}"

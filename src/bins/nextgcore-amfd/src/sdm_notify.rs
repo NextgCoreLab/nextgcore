@@ -15,6 +15,11 @@
 //! (`AmfUe::smf_select_data`); a new PDU session is set up with what it says then
 //! ([`crate::smf_selection`]). One notification may change both.
 //!
+//! `sorInfo` and `upuInfo` are for the UE ([`crate::steering`]). They are taken in and not
+//! kept with the am-data. The answer does not wait for the UE. Information that cannot be
+//! coded for the UE is left out, with a warning, when the notification has other changes.
+//! Alone it is refused, so that the UDM does not take it for delivered.
+//!
 //! What is refused, with nothing applied (TS 29.503 §5.2.2.5.2 step 2b; the
 //! notification is all or nothing, so a refusal never leaves half of it applied).
 //! The answer is 400 with a ProblemDetails naming the change (operator decision
@@ -58,6 +63,7 @@ use serde_json::Value;
 
 use crate::context::AmfUe;
 use crate::sbi_path::AM_DATA_APPLIED_MEMBERS;
+use crate::steering::{self, Kind, Waiting};
 
 /// Why a notification was not applied, and the status it is answered with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,8 +129,13 @@ pub(crate) struct HeldAmData {
 /// a whole-resource replacement, or a change naming both, says what both are.
 pub(crate) fn current_am_data(ue: &AmfUe) -> HeldAmData {
     if let Some(doc) = ue.am_data.as_ref().filter(|v| v.is_object()) {
+        let mut doc = doc.clone();
+        // A record written before #3494 may have them.
+        if let Some(members) = doc.as_object_mut() {
+            members.retain(|name, _| !Kind::ALL.iter().any(|kind| kind.member() == name));
+        }
         return HeldAmData {
-            doc: doc.clone(),
+            doc,
             complete: true,
             priority_assumed: false,
         };
@@ -171,6 +182,9 @@ impl Touched {
 pub(crate) struct Applied {
     pub(crate) am_data: Option<Value>,
     pub(crate) smf_select_data: Option<Value>,
+    /// The information for the UE itself ([`crate::steering`]), `None` for one that is
+    /// withdrawn. It is not a part of the am-data that the AMF keeps.
+    pub(crate) for_ue: Vec<(Kind, Option<Waiting>)>,
 }
 
 /// The UE's data once `notification` (a `ModificationNotification`) is applied to
@@ -209,12 +223,15 @@ pub(crate) fn applied(
         smf_select.cloned().unwrap_or_else(no_data),
         Touched::default(),
     );
+    let mut for_ue = Vec::new();
+    let mut other_changes = false;
     for item in items {
         let resource = item
             .get("resourceId")
             .and_then(Value::as_str)
             .ok_or_else(|| NotApplied::Malformed("NotifyItem needs resourceId".to_string()))?;
-        let (doc, touched) = if names(resource, supi, "am-data") {
+        let is_am_data = names(resource, supi, "am-data");
+        let (doc, touched) = if is_am_data {
             &mut am
         } else if names(resource, supi, "smf-select-data") {
             &mut smf
@@ -229,16 +246,58 @@ pub(crate) fn applied(
             .filter(|c| !c.is_empty())
             .ok_or_else(|| NotApplied::Malformed("NotifyItem needs changes".to_string()))?;
         for change in changes {
-            apply_change(doc, change, touched)?;
+            let taken = is_am_data.then(|| for_the_ue(change)).flatten();
+            match taken {
+                Some(of_ue) => for_ue.push(of_ue),
+                None => {
+                    apply_change(doc, change, touched)?;
+                    other_changes = true;
+                }
+            }
+        }
+        if let (true, Value::Object(members)) = (is_am_data, &mut *doc) {
+            // Of a replacement of the whole am-data.
+            for kind in Kind::ALL {
+                if touched.members.remove(kind.member()) {
+                    let info = members.remove(kind.member());
+                    for_ue.push((kind, info));
+                }
+            }
         }
     }
     check_applicable(current, &am.0, &am.1)?;
     check_smf_select(smf_select, &smf.0, &smf.1)?;
+    let count = for_ue.len();
+    let for_ue: Vec<(Kind, Option<Waiting>)> = for_ue
+        .into_iter()
+        .filter_map(|(kind, info)| match info {
+            Some(info) => Some((kind, Some(steering::coded(kind, &info)?))),
+            None => Some((kind, None)),
+        })
+        .collect();
+    if count > 0 && for_ue.is_empty() && !other_changes {
+        return Err(NotApplied::NotAllowed(
+            "the information for the UE cannot be coded".to_string(),
+        ));
+    }
     let changed = |(doc, touched): (Value, Touched)| touched.any().then_some(doc);
     Ok(Applied {
         am_data: changed(am),
         smf_select_data: changed(smf),
+        for_ue,
     })
+}
+
+/// The information for the UE that `change`, of the am-data, is about, if it is one of the
+/// member as a whole. One without the value it needs is left to [`apply_change`] to refuse.
+fn for_the_ue(change: &Value) -> Option<(Kind, Option<Value>)> {
+    let path = change["path"].as_str()?.strip_prefix('/')?;
+    let kind = Kind::ALL.into_iter().find(|kind| kind.member() == path)?;
+    match change["op"].as_str()? {
+        "ADD" | "REPLACE" => Some((kind, Some(change.get("newValue")?.clone()))),
+        "REMOVE" => Some((kind, None)),
+        _ => None,
+    }
 }
 
 /// Whether `resource` (a `resourceId`, absolute or a path) is the data set `set` of `supi`,
@@ -523,6 +582,7 @@ mod tests {
             let want = Applied {
                 am_data: None,
                 smf_select_data: Some(of("ims")),
+                for_ue: Vec::new(),
             };
             assert_eq!(got, Ok(want), "{changes}");
         }
@@ -536,6 +596,7 @@ mod tests {
         let want = Applied {
             am_data: Some(json!({})),
             smf_select_data: Some(of("ims")),
+            for_ue: Vec::new(),
         };
         assert_eq!(apply(Some(&xr), both(&part)), Ok(want));
 

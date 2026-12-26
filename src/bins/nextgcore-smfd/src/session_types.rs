@@ -152,22 +152,25 @@ impl Allowed {
     }
 
     /// The type for a request, with the 5GSM cause of the accept when the UE may not have the
-    /// other IP version either. `Err` has the cause of the refusal; `None` in it: neither IPv4
-    /// nor IPv6 is allowed.
-    pub fn select(self, requested: Option<u8>) -> Result<(u8, Option<u8>), Option<u8>> {
+    /// other IP version either. `Err` has the 5GSM cause of the refusal (TS 24.501 §6.4.1.4.1):
+    /// #28 for a type that is not IP, and when neither IPv4 nor IPv6 is allowed.
+    pub fn select(self, requested: Option<u8>) -> Result<(u8, Option<u8>), u8> {
         use pdu_session_type::{IPV4, IPV4V6, IPV6};
         const IPV4_ONLY: u8 = gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED;
         const IPV6_ONLY: u8 = gsm_cause::PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED;
         match requested {
+            Some(t) if ![IPV4, IPV6, IPV4V6].contains(&t) => {
+                Err(gsm_cause::UNKNOWN_PDU_SESSION_TYPE)
+            }
             Some(IPV4V6) if self.ipv4v6 => Ok((IPV4V6, None)),
             Some(IPV4V6) if self.has_either() => Ok((IPV4, None)),
             Some(IPV4V6) if self.ipv4 => Ok((IPV4, Some(IPV4_ONLY))),
             Some(IPV4V6) if self.ipv6 => Ok((IPV6, Some(IPV6_ONLY))),
             Some(IPV4) | None if self.ipv4 => Ok((IPV4, None)),
             Some(IPV6) | None if self.ipv6 => Ok((IPV6, None)),
-            _ if self.ipv4 => Err(Some(IPV4_ONLY)),
-            _ if self.ipv6 => Err(Some(IPV6_ONLY)),
-            _ => Err(None),
+            _ if self.ipv4 => Err(IPV4_ONLY),
+            _ if self.ipv6 => Err(IPV6_ONLY),
+            _ => Err(gsm_cause::UNKNOWN_PDU_SESSION_TYPE),
         }
     }
 
@@ -201,9 +204,9 @@ impl Allowed {
 /// Why a session gets no type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// Its DNN or subscription does not have it. The cause lasts: the UE does not ask again
-    /// (TS 24.501 §6.4.1.4.3). `None`: neither IP version is allowed.
-    NotAllowed(Option<u8>),
+    /// Its DNN or subscription does not have it. The 5GSM cause lasts: the UE does not ask again
+    /// (TS 24.501 §6.4.1.4.3).
+    NotAllowed(u8),
     /// It could have it at another time.
     NoneLeft,
 }

@@ -687,6 +687,8 @@ pub struct AmfContext {
     ue_ambr_modification_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose service area restriction in use changed, for the NGAP task.
     service_area_update_queue: RwLock<std::collections::BTreeSet<u64>>,
+    /// UEs that a notification of the UDM has information for (#3494), for the NGAP task.
+    ue_information_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose SMFs are to be told that this AMF serves them still, each with the bits
     /// of its PDU sessions (#3301).
     smf_correction_queue: RwLock<std::collections::BTreeMap<u64, u16>>,
@@ -1724,6 +1726,7 @@ impl AmfContext {
             connected_downlink_queue: RwLock::new(Vec::new()),
             ue_ambr_modification_queue: RwLock::new(std::collections::BTreeSet::new()),
             service_area_update_queue: RwLock::new(std::collections::BTreeSet::new()),
+            ue_information_queue: RwLock::new(std::collections::BTreeSet::new()),
             smf_correction_queue: RwLock::new(std::collections::BTreeMap::new()),
             association_rat: RwLock::new(HashMap::new()),
             pws_n2_queue: RwLock::new(Vec::new()),
@@ -3090,6 +3093,23 @@ impl AmfContext {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q).into_iter().collect()
+    }
+
+    /// Queue the UE for the NGAP task, to send it what the UDM has for it.
+    pub fn ue_information_add(&self, amf_ue_ngap_id: u64) {
+        self.ue_information_queue
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(amf_ue_ngap_id);
+    }
+
+    /// Take every queued UE of [`Self::ue_information_add`] (the NGAP server pump).
+    pub fn ue_information_drain(&self) -> std::collections::BTreeSet<u64> {
+        let mut q = self
+            .ue_information_queue
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
     }
 
     /// #1776: drop the queued UE-AMBR modifications of these UEs (a deregistration).
@@ -5234,7 +5254,7 @@ pub struct AmfUe {
     /// The UE's `SmfSelectionSubscriptionData`, kept as `am_data` is. `None` when the UDM did
     /// not give it, or for a context restored from a record without it.
     pub smf_select_data: Option<Box<serde_json::Value>>,
-    /// The steering of roaming information of a registration, on its way to the UE and back.
+    /// The information of the UDM for the UE, on its way to it and back (#3494).
     pub steering: Option<Box<crate::steering::Steering>>,
     /// The policy of the PCF's AM policy association (`policy_association`). `None` without
     /// one, or for a context restored from a record without it.

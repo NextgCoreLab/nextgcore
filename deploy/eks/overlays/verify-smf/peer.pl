@@ -1566,7 +1566,7 @@ sub icmp6 { my ($from, $to, $body) = @_; # the addresses in hex
 sub case_ipv6 {
     my $u = $upf{psa};
     n3($u, '127.0.0.2');
-    my %type = (ipv4 => 1, ipv6 => 2, ipv4v6 => 3);
+    my %type = (ipv4 => 1, ipv6 => 2, ipv4v6 => 3, unstructured => 4, ethernet => 5);
     my %name = reverse %type;
     my $works = sub { metric("smf_upf_cp_tunnel_works{upf=\"127.0.0.1:$u->{port}\"}") };
     my $settled = sub { my ($to, $secs) = @_; run($secs, sub { $works->() eq $to && !at_upf() }); $works->() };
@@ -1627,6 +1627,10 @@ sub case_ipv6 {
     (undef, @answer) = $asks->(3, 'ipv4v6', dnn => 'ims');
     show(dnn => 'ims', @answer);
     (undef, @answer) = $asks->(4, 'ipv6', dnn => 'ims');
+    show(dnn => 'ims', @answer);
+    (undef, @answer) = $asks->(9, 'ethernet');
+    show(@answer);
+    (undef, @answer) = $asks->(10, 'unstructured', dnn => 'ims');
     show(dnn => 'ims', @answer);
     $u->{loses} = 1;
     $replaced->();

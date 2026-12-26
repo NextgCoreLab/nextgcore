@@ -497,6 +497,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         PROCEDURE,
     ),
     (
+        "nextgcore-amfd/src/ngap_path/ue_information.rs",
+        "process_held_releases",
+        1,
+        PROCEDURE,
+    ),
+    (
         "nextgcore-amfd/src/sbi_path.rs",
         "retry_peer_update",
         1,
