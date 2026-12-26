@@ -760,6 +760,8 @@ pub struct HandoverRequest {
     pub allowed_nssai: Vec<SNssai>,
     /// Source to Target Transparent Container
     pub source_to_target_container: Vec<u8>,
+    /// Mobility Restriction List
+    pub restrictions: Option<crate::mobility_restriction_list::MobilityRestrictionList>,
     /// GUAMI
     pub guami: Guami,
 }

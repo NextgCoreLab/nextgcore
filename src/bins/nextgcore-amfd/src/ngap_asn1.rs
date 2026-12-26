@@ -262,7 +262,7 @@ pub fn build_ng_setup_failure_with_diagnostics_asn1(
 /// The low `n` bits of `value`, most significant first -- the generated
 /// codec's fixed-size BIT STRING. Truncates exactly as the hand-written
 /// encoder's `write_bits` did, so an out-of-range AMF Set ID keeps its wire form.
-fn low_bits(value: u64, n: usize) -> bitvec::vec::BitVec<u8, bitvec::order::Msb0> {
+pub(crate) fn low_bits(value: u64, n: usize) -> bitvec::vec::BitVec<u8, bitvec::order::Msb0> {
     (0..n).rev().map(|i| (value >> i) & 1 == 1).collect()
 }
 
@@ -441,7 +441,7 @@ fn misc_cause(v: u8) -> CauseMisc {
 }
 
 /// Encode PLMN ID to 3-byte format per 3GPP TS 24.501
-fn encode_plmn_id(plmn_id: &crate::context::PlmnId) -> [u8; 3] {
+pub(crate) fn encode_plmn_id(plmn_id: &crate::context::PlmnId) -> [u8; 3] {
     let mut bytes = [0u8; 3];
 
     // Byte 0: MCC digit 2 (high nibble) | MCC digit 1 (low nibble)
@@ -647,15 +647,23 @@ pub fn build_downlink_nas_transport_asn1(
     ran_ue_ngap_id: u32,
     nas_pdu: &[u8],
 ) -> Option<Vec<u8>> {
-    build_downlink_nas_transport_with_slices_asn1(amf_ue_ngap_id, ran_ue_ngap_id, nas_pdu, &[])
+    build_downlink_nas_transport_with_ue_data_asn1(
+        amf_ue_ngap_id,
+        ran_ue_ngap_id,
+        nas_pdu,
+        None,
+        &[],
+    )
 }
 
-/// [`build_downlink_nas_transport_asn1`] with the UE's Allowed NSSAI, which replaces the one
-/// the gNB holds for it (TS 38.413 §8.6.2.2). An empty one is not sent.
-pub fn build_downlink_nas_transport_with_slices_asn1(
+/// [`build_downlink_nas_transport_asn1`] with the UE's Mobility Restriction List and Allowed
+/// NSSAI, which replace the ones the gNB holds for it (TS 38.413 §8.6.2.2). An empty Allowed
+/// NSSAI is not sent.
+pub fn build_downlink_nas_transport_with_ue_data_asn1(
     amf_ue_ngap_id: u64,
     ran_ue_ngap_id: u32,
     nas_pdu: &[u8],
+    restrictions: Option<&crate::mobility_restriction_list::MobilityRestrictionList>,
     allowed_nssai: &[crate::context::SNssai],
 ) -> Option<Vec<u8>> {
     use ngap_gen::{
@@ -690,6 +698,13 @@ pub fn build_downlink_nas_transport_with_slices_asn1(
             Ie::Id_NAS_PDU(ngap_gen::NAS_PDU(nas_pdu.to_vec())),
         ),
     ];
+    if let Some(list) = restrictions {
+        ies.push(ie(
+            ngap_gen::ID_MOBILITY_RESTRICTION_LIST,
+            ngap_gen::Criticality::IGNORE,
+            Ie::Id_MobilityRestrictionList(list.to_ngap()),
+        ));
+    }
     if !allowed_nssai.is_empty() {
         let items = allowed_nssai.iter().map(|s| ngap_gen::AllowedNSSAI_Item {
             s_nssai: generated_s_nssai(s),
@@ -906,6 +921,7 @@ pub fn build_initial_context_setup_request_asn1(
         nas_pdu,
         ue_ambr,
         None,
+        None,
         &[],
     )
 }
@@ -934,6 +950,7 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
     security_key: &[u8; 32],
     nas_pdu: Option<&[u8]>,
     ue_ambr: Option<(u64, u64)>,
+    restrictions: Option<&crate::mobility_restriction_list::MobilityRestrictionList>,
     rfsp: Option<u16>,
     sessions: &[CxtReqSession],
 ) -> Option<Vec<u8>> {
@@ -1066,6 +1083,13 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
             bitvec::order::Msb0,
         >::from_slice(security_key))),
     ));
+    if let Some(list) = restrictions {
+        ies.push(entry(
+            ngap_gen::ID_MOBILITY_RESTRICTION_LIST,
+            &ngap_gen::Criticality(ngap_gen::Criticality::IGNORE),
+            Ie::Id_MobilityRestrictionList(list.to_ngap()),
+        ));
+    }
     if let Some(index) = rfsp {
         ies.push(entry(
             ngap_gen::ID_INDEX_TO_RFSP,
@@ -1147,6 +1171,8 @@ pub struct EpsToFivegsHandoverRequest {
     pub allowed_nssai: Vec<crate::context::SNssai>,
     /// The Source to Target transparent container the MME relayed from the source eNB.
     pub source_to_target_container: Vec<u8>,
+    /// Mobility Restriction List.
+    pub restrictions: Option<crate::mobility_restriction_list::MobilityRestrictionList>,
 }
 
 /// The HANDOVER COMMAND for a 5GS→EPS handover the target MME accepted (TS 38.413 §9.2.3.2,
@@ -1273,7 +1299,7 @@ pub fn build_eps_to_5gs_handover_request_asn1(
             ie_extensions: None,
         })
         .collect();
-    let ies = vec![
+    let mut ies = vec![
         entry(
             ngap_gen::ID_AMF_UE_NGAP_ID,
             &reject,
@@ -1389,6 +1415,17 @@ pub fn build_eps_to_5gs_handover_request_asn1(
             }),
         ),
     ];
+    if let Some(list) = &request.restrictions {
+        // Before the GUAMI, the last one above.
+        ies.insert(
+            ies.len() - 1,
+            entry(
+                ngap_gen::ID_MOBILITY_RESTRICTION_LIST,
+                &ignore,
+                Ie::Id_MobilityRestrictionList(list.to_ngap()),
+            ),
+        );
+    }
     let pdu = NGAP_PDU::InitiatingMessage(ngap_gen::InitiatingMessage {
         procedure_code: ngap_gen::ProcedureCode(ngap_gen::ID_HANDOVER_RESOURCE_ALLOCATION),
         criticality: reject,
@@ -5191,7 +5228,7 @@ pub fn build_handover_request_generated(msg: &HandoverRequest) -> Option<Vec<u8>
         value,
     };
     let caps = &msg.ue_security_capabilities;
-    let ies = vec![
+    let mut ies = vec![
         entry(
             ngap_gen::ID_AMF_UE_NGAP_ID,
             reject(),
@@ -5307,6 +5344,17 @@ pub fn build_handover_request_generated(msg: &HandoverRequest) -> Option<Vec<u8>
             }),
         ),
     ];
+    if let Some(list) = &msg.restrictions {
+        // Before the GUAMI, the last one above.
+        ies.insert(
+            ies.len() - 1,
+            entry(
+                ngap_gen::ID_MOBILITY_RESTRICTION_LIST,
+                ngap_gen::Criticality(ngap_gen::Criticality::IGNORE),
+                Ie::Id_MobilityRestrictionList(list.to_ngap()),
+            ),
+        );
+    }
     let pdu = ngap_gen::NGAP_PDU::InitiatingMessage(ngap_gen::InitiatingMessage {
         procedure_code: ngap_gen::ProcedureCode(ngap_gen::ID_HANDOVER_RESOURCE_ALLOCATION),
         criticality: reject(),
@@ -13146,6 +13194,7 @@ pub(crate) mod tests {
             }],
             allowed_nssai: vec![SNssai { sst: 1, sd: None }],
             source_to_target_container: vec![0x40],
+            restrictions: None,
         };
         let at_bound =
             build_eps_to_5gs_handover_request_asn1(&ctx, &request((MAX_BIT_RATE, MAX_BIT_RATE)))
@@ -13207,6 +13256,7 @@ pub(crate) mod tests {
                 sd: Some(1),
             }],
             source_to_target_container: vec![0x40, 0x41, 0x42],
+            restrictions: None,
         };
         let bytes = build_eps_to_5gs_handover_request_asn1(&ctx, &request).expect("encodes");
         // NGAP-PDU CHOICE initiatingMessage (index 0, extension bit 0), procedure code 13
@@ -14787,6 +14837,7 @@ mod handover_3b_ii_tests {
                 .collect(),
             allowed_nssai: nssai.to_vec(),
             source_to_target_container: vec![0x40, 0x41, sessions],
+            restrictions: None,
             guami: Guami {
                 plmn_identity: [0x99, 0xF9, 0x07],
                 amf_region_id: 0xCA,
@@ -16742,6 +16793,7 @@ mod object_set_conformance_tests {
                 None,
                 ue_ambr,
                 None,
+                None,
                 &sessions,
             )
             .expect("encodes");
@@ -16803,6 +16855,7 @@ mod object_set_conformance_tests {
                 &[0x11; 32],
                 Some(&[0x7E]),
                 Some((1_000_000, 500_000)),
+                None,
                 Some(7),
                 &[CxtReqSession {
                     pdu_session_id: 5,

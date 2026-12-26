@@ -394,6 +394,7 @@ mod guti;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
 mod location_reporting;
 mod mbs_broadcast;
+mod mobility_restriction_list;
 mod ng_interface;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
@@ -1642,6 +1643,8 @@ pub struct UeNasContext {
     /// The UE does not know the service area restriction in use: a Configuration Update
     /// Command tells it (TS 23.501 §5.3.4.1.2).
     service_area_owed: bool,
+    /// The Mobility Restriction List that the UE's NG-RAN node has, `None` without one.
+    gnb_restrictions: Option<crate::mobility_restriction_list::MobilityRestrictionList>,
     /// The UE's pending 5G-GUTI was seen in clear: it is not given to the UE again
     /// (TS 33.501 §6.12.3).
     pending_guti_in_clear: bool,
@@ -2072,6 +2075,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         initial_context_setup_request_sent,
         initial_context_setup_response_received,
         ics_requested_psis,
+        gnb_restrictions,
         registration_accept_sent,
         registration_session_ies,
         registration_follow_on,
@@ -2101,6 +2105,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.initial_context_setup_request_sent = initial_context_setup_request_sent;
     live.initial_context_setup_response_received = initial_context_setup_response_received;
     live.ics_requested_psis = ics_requested_psis;
+    live.gnb_restrictions = gnb_restrictions;
     live.registration_accept_sent = registration_accept_sent;
     live.registration_session_ies = registration_session_ies;
     live.registration_follow_on = registration_follow_on;
@@ -2351,6 +2356,7 @@ impl UeNasContext {
             peers_stale: false,
             guti_reallocation_owed: false,
             service_area_owed: false,
+            gnb_restrictions: None,
             pending_guti_in_clear: false,
             location_evaluated: None,
             secure_exchange: false,
@@ -2704,6 +2710,9 @@ pub struct NgapServer {
     /// preparation was cancelled or superseded answering late -- is ignored, so it can
     /// neither command the source nor bring back that target's session transfers.
     handover_pending_target: HashMap<u64, u64>,
+    /// The Mobility Restriction List that the target of a handover got, by UE. It is the one
+    /// of the UE's NG-RAN node once the UE has arrived.
+    handover_restrictions: HashMap<u64, crate::mobility_restriction_list::MobilityRestrictionList>,
     /// The PDU sessions an intra-5GS HandoverRequest offered the target, per UE (#804,
     /// #964): the sessions a cancel or failure tells the SMF CANCELLED.
     handover_prepared_psis: HashMap<u64, Vec<u8>>,
@@ -3681,6 +3690,7 @@ impl NgapServer {
             handover_target_assoc: HashMap::new(),
             handover_target_transfers: HashMap::new(),
             handover_pending_target: HashMap::new(),
+            handover_restrictions: HashMap::new(),
             handover_prepared_psis: HashMap::new(),
             pending_source_releases: Vec::new(),
             handover_source_hold: handover_source_hold_from_env(),
@@ -9441,6 +9451,8 @@ impl NgapServer {
         );
         let ue_ambr = (state.amf_ue.ue_ambr.downlink > 0 || state.amf_ue.ue_ambr.uplink > 0)
             .then_some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink));
+        let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
+        let restrictions = state.take_restrictions_for_setup(restrictions);
         let ics = {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -9453,6 +9465,7 @@ impl NgapServer {
                 &kgnb,
                 Some(protected),
                 ue_ambr,
+                restrictions.as_ref(),
                 crate::am_policy::rfsp(&state.amf_ue),
                 sessions,
             )
@@ -9845,8 +9858,12 @@ impl NgapServer {
             // message on the connection reports nothing, and a failed send keeps it.
             let from_cm_idle = state.left_cm_idle;
             // The Initial Context Setup carries the Allowed NSSAI itself.
-            let tell_gnb = std::mem::take(&mut state.gnb_owes_slices)
+            let tell_slices = std::mem::take(&mut state.gnb_owes_slices)
                 && state.initial_context_setup_request_sent;
+            let tell_gnb = tell_slices
+                || self
+                    .restrictions_owed_to_gnb(amf_ue_ngap_id, &state)
+                    .is_some();
             if !state.initial_context_setup_request_sent {
                 // A new NG connection: the UE came back from CM-IDLE (#609 resume),
                 // so the gNB holds no UE context and no AS security for it. The
@@ -9879,18 +9896,22 @@ impl NgapServer {
                 .await?;
             } else if tell_gnb {
                 // Of the messages that can carry the Accept only a DOWNLINK NAS TRANSPORT
-                // replaces the gNB's Allowed NSSAI (TS 38.413 §8.6.2.2), so it goes first.
-                let allowed = state.amf_ue.allowed_nssai.clone();
+                // replaces the gNB's Allowed NSSAI and Mobility Restriction List (TS 38.413
+                // §8.6.2.2), so it goes first.
+                let allowed = if tell_slices {
+                    state.amf_ue.allowed_nssai.clone()
+                } else {
+                    Vec::new()
+                };
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                match crate::ngap_asn1::build_downlink_nas_transport_with_slices_asn1(
+                self.send_nas_with_restrictions(
+                    association_id,
                     amf_ue_ngap_id,
                     ran_ue_ngap_id,
                     &protected,
                     &allowed,
-                ) {
-                    Some(pdu) => self.send_to_association(association_id, &pdu).await?,
-                    None => log::error!("Failed to build the Registration Accept's transport"),
-                }
+                )
+                .await?;
                 self.send_setup_requests_carrying(
                     association_id,
                     amf_ue_ngap_id,
@@ -10083,6 +10104,8 @@ impl NgapServer {
         // Registration Accept as the NAS-PDU, with the user planes of the sessions that came
         // from another AMF and that the UE asked for.
         let sessions = reconciled.map(|r| r.activated).unwrap_or_default();
+        let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
+        let restrictions = state.take_restrictions_for_setup(restrictions);
         let ics = {
             let ctx_arc = crate::context::amf_self();
             // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`,
@@ -10098,6 +10121,7 @@ impl NgapServer {
                 &kgnb,
                 Some(&protected),
                 ue_ambr,
+                restrictions.as_ref(),
                 crate::am_policy::rfsp(&state.amf_ue),
                 &sessions,
             )
@@ -11587,6 +11611,13 @@ impl NgapServer {
         let Some(protected) = self.protect_nas(amf_ue_ngap_id, &accept) else {
             return Ok(());
         };
+        let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
+        let restrictions = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                s.take_restrictions_for_setup(restrictions)
+            })
+            .flatten();
         let ics = {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -11599,6 +11630,7 @@ impl NgapServer {
                 &kgnb,
                 Some(&protected),
                 ue_ambr,
+                restrictions.as_ref(),
                 crate::am_policy::rfsp(&state.amf_ue),
                 &sessions,
             )
@@ -12334,7 +12366,13 @@ impl NgapServer {
             return Ok(());
         };
         let ngap_pdu = self
-            .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
+            .send_nas_with_restrictions(
+                association_id,
+                amf_ue_ngap_id,
+                ran_ue_ngap_id,
+                &protected,
+                &[],
+            )
             .await?;
         // Armed only once the command has been HANDED TO THE TRANSPORT: a timer
         // supervising a message that never left would abort a procedure that never
@@ -20349,6 +20387,7 @@ impl NgapServer {
     /// DL tunnel of a target the UE never reached.
     fn forget_handover_preparation(&mut self, amf_ue_ngap_id: u64) {
         self.handover_pending_target.remove(&amf_ue_ngap_id);
+        self.handover_restrictions.remove(&amf_ue_ngap_id);
         self.handover_prepared_psis.remove(&amf_ue_ngap_id);
         self.ho_preparations.remove(&amf_ue_ngap_id);
         self.ho_commands.remove(&amf_ue_ngap_id);
@@ -21710,6 +21749,7 @@ impl NgapServer {
                 .collect()
         };
 
+        let restrictions = self.restrictions_for_target(&required, &state.amf_ue);
         let ho_request = crate::ngap_types::HandoverRequest {
             amf_ue_ngap_id: required.amf_ue_ngap_id,
             handover_type: required.handover_type,
@@ -21755,6 +21795,7 @@ impl NgapServer {
                 })
                 .collect(),
             source_to_target_container: required.source_to_target_container.clone(),
+            restrictions: Some(restrictions),
             guami: crate::ngap_types::Guami {
                 plmn_identity: plmn_id_to_ngap_bytes(&guami_plmn),
                 amf_region_id: amf_region,
@@ -22223,6 +22264,8 @@ impl NgapServer {
         // #2397: an N1 mode to N1 mode handover (intra- or inter-AMF), not an inter-system
         // change from S1 mode.
         let from_n1_mode = !self.eps_ho_in_flight.contains_key(&notify.amf_ue_ngap_id);
+        let at_target = self.handover_restrictions.remove(&notify.amf_ue_ngap_id);
+        self.queue_restrictions_changed_during_handover(notify.amf_ue_ngap_id, at_target.as_ref());
         let updated = self.ue_auth_state.with_mut(notify.amf_ue_ngap_id, |state| {
             // Move the serving association/RAN-UE-NGAP-ID and location to the
             // target now that the UE has arrived (TS 23.502 Section 4.9.1.3).
@@ -22246,6 +22289,9 @@ impl NgapServer {
             state.ran_ue_ngap_id = notify.ran_ue_ngap_id;
             state.as_rekeying.gnb_changed();
             location_reporting::gnb_changed(state);
+            if from_n1_mode {
+                state.gnb_restrictions = at_target;
+            }
             // #738 review: the UE has ARRIVED on the target, so it is CM-CONNECTED
             // whatever happened to the source leg meanwhile. A source Release Complete
             // that came BEFORE this Notify (a source-raised release mid-execution) was
@@ -23169,6 +23215,10 @@ impl NgapServer {
                 .await);
         }
 
+        // The restrictions are not known before the UE's registration, whose Accept then
+        // brings them (TS 23.502 §4.11.1.2.2.3).
+        let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
+        state.gnb_restrictions = Some(restrictions.clone());
         let request = crate::ngap_asn1::EpsToFivegsHandoverRequest {
             amf_ue_ngap_id,
             ue_ambr_bps: ue_ambr,
@@ -23178,6 +23228,7 @@ impl NgapServer {
             sessions,
             allowed_nssai,
             source_to_target_container: prep.source_to_target_container.clone(),
+            restrictions: Some(restrictions),
         };
         let bytes = {
             let ctx = crate::context::amf_self();
@@ -29107,6 +29158,7 @@ mod tests {
     mod location_reporting_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
+    pub(super) mod mobility_restriction_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
     mod ng_setup_timeout_tests;
@@ -34279,6 +34331,7 @@ mod tests {
             Some(&[0x7E, 0x00, 0x4E]),
             None,
             None,
+            None,
             &[],
         )
         .expect("ics");
@@ -34291,6 +34344,7 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
+            None,
             None,
             None,
             &[crate::ngap_asn1::CxtReqSession {
@@ -54539,6 +54593,7 @@ mod eps_to_5gs_tests {
         }
     }
 
+    use super::tests::mobility_restriction_tests;
     use super::*;
     use nextgcore_gtp::v2::{
         Gtp2AmbrIe, Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2CauseIe, Gtp2EbiIe,
@@ -55342,6 +55397,10 @@ mod eps_to_5gs_tests {
         else {
             panic!("HandoverRequest expected");
         };
+        // The AMF has no subscription data yet.
+        let list = |pdu: &[u8]| mobility_restriction_tests::told(pdu).and_then(|(_, list)| list);
+        let nothing = mobility_restriction_tests::only([0x99, 0xF9, 0x07]);
+        assert_eq!(list(&request), Some(nothing.clone()));
         let s2t = req.protocol_i_es.0.iter().find_map(|ie| match &ie.value {
             nextgcore_ngap_gen::generated::HandoverRequestProtocolIEs_EntryValue::Id_SourceToTarget_TransparentContainer(c) => Some(c.0.clone()),
             _ => None,
@@ -55587,6 +55646,10 @@ mod eps_to_5gs_tests {
                 uplink_data_status: Some(1 << 5),
                 pdu_session_status: Some(1 << 5),
             });
+            // The registration got the subscription data.
+            s.amf_ue.am_data = Some(serde_json::json!({
+                "forbiddenAreas": [{ "tacs": ["000008"] }],
+            }));
         });
         assert!(
             ngap.up_active.contains(&(amf_ue_ngap_id, 5)),
@@ -55598,7 +55661,15 @@ mod eps_to_5gs_tests {
         ngap.send_registration_accept(ASSOC, amf_ue_ngap_id, 77)
             .await
             .expect("accepted");
-        let procedures: Vec<u8> = std::mem::take(ngap.sent_ngap.as_mut().expect("capturing"))
+        let sent = std::mem::take(ngap.sent_ngap.as_mut().expect("capturing"));
+        // #2683: its restrictions go with the Accept.
+        let lists: Vec<_> = sent.iter().filter_map(|(.., pdu)| list(pdu)).collect();
+        let restricted = mobility_restriction_tests::List {
+            forbidden: vec![8],
+            ..nothing
+        };
+        assert_eq!(lists, [restricted]);
+        let procedures: Vec<u8> = sent
             .into_iter()
             .filter(|(assoc, _, _)| *assoc == ASSOC)
             .filter_map(|(_, _, pdu)| match nextgcore_ngap_gen::decode(&pdu).ok()? {

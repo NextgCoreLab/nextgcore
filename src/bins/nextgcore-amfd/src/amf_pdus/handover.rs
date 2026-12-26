@@ -683,6 +683,7 @@ mod tests {
             }],
             allowed_nssai: vec![t::SNssai { sst: 1, sd: None }],
             source_to_target_container: vec![0xab],
+            restrictions: None,
             guami: t::Guami {
                 plmn_identity: [0x99, 0xf9, 0x07],
                 amf_region_id: 1,

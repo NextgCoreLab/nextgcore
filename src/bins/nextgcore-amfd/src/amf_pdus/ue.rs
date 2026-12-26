@@ -416,6 +416,7 @@ mod tests {
             }],
             allowed_nssai: vec![slice],
             source_to_target_container: vec![0x40],
+            restrictions: None,
         };
         let mut expected = vec![
             0x00, 0x0d, 0x00, 0x7b, 0x00, 0x00, 0x0c, //

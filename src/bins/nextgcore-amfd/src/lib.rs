@@ -25,6 +25,7 @@ pub mod mbs_broadcast; // #1796: Namf_MBSBroadcast contexts + NGAP Broadcast Ses
 pub mod mbs_distribution; // #3412: shared delivery of multicast MBS sessions
 pub mod mbs_transfer; // #2838: Namf_MBSCommunication N2MessageTransfer to the multicast session procedures
 pub mod metrics;
+pub mod mobility_restriction_list; // what the NG-RAN node is told of them (TS 38.413 §9.3.1.85)
 pub mod mobility_restrictions; // where a UE may register and use services (TS 23.501 §5.3.4.1.1)
 pub mod n26_build; // #408: Forward Relocation build/parse (TS 29.274 §7.3.1-§7.3.4)
 pub mod n26_eps_to_5gs; // #418: EPS→5GS handover, AMF as target (TS 23.502 §4.11.1.2.2)
