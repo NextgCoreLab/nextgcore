@@ -164,7 +164,7 @@ fn first_time(seen: &Mutex<HashSet<(&'static str, u16)>>, key: (&'static str, u1
 impl Group {
     /// The name of the first of `ies` that refuses the rule; the others that are
     /// not read are logged, once per process.
-    /// `ethernet`: whether this UP function has Ethernet, and so applies the two IEs for it.
+    /// `ethernet`: whether this UP function has Ethernet, and so applies the IEs for it.
     fn refusal(&self, ies: &[ParsedIe], ethernet: bool) -> Option<&'static str> {
         static LOGGED: LazyLock<Mutex<HashSet<(&'static str, u16)>>> =
             LazyLock::new(Default::default);
@@ -173,7 +173,9 @@ impl Group {
             if ethernet
                 && matches!(
                     ie.ie_type,
-                    pfcp_ie::ETHERNET_PACKET_FILTER | pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION
+                    pfcp_ie::ETHERNET_PACKET_FILTER
+                        | pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION
+                        | pfcp_ie::ETHERNET_INACTIVITY_TIMER
                 )
             {
                 continue;

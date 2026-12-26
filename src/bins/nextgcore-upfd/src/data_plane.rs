@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use crate::dl_buffer::{DlBuffers, Flow, Pushed};
 use crate::ethernet::{Frame, Port, Route, Switch};
 use crate::gtp_path::{gtpu_msg_type, parse_gtpu_header};
+use crate::mac_reports::{MacChanges, MacReports};
 
 // ============================================================================
 // Constants
@@ -1731,6 +1732,10 @@ pub struct DataPlaneUrr {
     /// Monotonic UR-SEQN per URR (TS 29.244 8.2.60) — incremented for every
     /// usage report generated from this URR
     pub ur_seqn: std::sync::atomic::AtomicU32,
+    /// #3509: the reports of MAC addresses.
+    macs: std::sync::Mutex<MacReports>,
+    /// The Measurement Method has VOLUM.
+    measures_volume: AtomicBool,
 }
 
 impl DataPlaneUrr {
@@ -2154,7 +2159,23 @@ impl DataPlaneUrr {
             period_start: std::sync::Mutex::new(std::time::Instant::now()),
             threshold_exceeded: AtomicBool::new(false),
             ur_seqn: std::sync::atomic::AtomicU32::new(0),
+            macs: Default::default(),
+            measures_volume: AtomicBool::new(true),
         }
+    }
+
+    /// #3509: apply what a Create or an Update URR has for the reports of MAC addresses.
+    pub(crate) fn provision_mac_reports(&self, urr: &crate::n4_build::ParsedCreateUrr) {
+        if urr.measurement_method_present {
+            self.measures_volume
+                .store(urr.measure_volume, Ordering::Relaxed);
+        }
+        self.macs()
+            .provision(urr.trigger_mac_addresses, urr.ethernet_inactivity_secs);
+    }
+
+    fn macs(&self) -> std::sync::MutexGuard<'_, MacReports> {
+        self.macs.lock().unwrap()
     }
 
     /// When this URR last reported (or was created), copied out of its lock.
@@ -2782,10 +2803,10 @@ impl DataPlaneSession {
             .map(|(id, urr)| (*id, Arc::clone(urr)))
             .collect();
         urrs.into_iter()
-            .map(|(urr_id, urr)| {
+            .map(|(_, urr)| {
                 let reason = urr.report_reason();
                 let usage = urr.take_report(false);
-                UrrReportEntry::new(self, urr_id, urr.next_ur_seqn(), usage, reason)
+                UrrReportEntry::new(self, &urr, usage, reason)
             })
             .collect()
     }
@@ -3786,6 +3807,26 @@ impl DataPlaneSession {
             .filter(|p| p.source_interface == SRC_INTF_ACCESS);
         let filters = uplink.map(|p| p.ethernet_filters.as_deref());
         switch.set_session(self.upf_seid, crate::ethernet::allowed_sources(filters));
+    }
+
+    /// #3509: the MAC addresses that `urr` has to report now (TS 29.244 §5.13.5). It is for
+    /// those of the session when an uplink PDR has it.
+    fn mac_changes(&self, urr: &DataPlaneUrr) -> MacChanges {
+        let Some(switch) = self.ethernet.as_ref().filter(|_| urr.macs().is_on()) else {
+            return MacChanges::default();
+        };
+        let is_uplink = self
+            .pdrs
+            .read()
+            .unwrap()
+            .iter()
+            .any(|p| p.source_interface == SRC_INTF_ACCESS && p.urr_ids.contains(&urr.urr_id));
+        if !is_uplink {
+            return MacChanges::default();
+        }
+        let known = switch.addresses_of(self.upf_seid);
+        let now = std::time::Instant::now();
+        urr.macs().changes(&known, switch.most_reported(), now)
     }
 
     /// The packet, a frame in an Ethernet PDU session, for a debug line.
@@ -6500,13 +6541,7 @@ impl DataPlane {
         let urr = session.urrs.read().unwrap().get(&urr_id).cloned()?;
         let reason = urr.report_reason();
         let usage = urr.take_report(false);
-        Some(UrrReportEntry::new(
-            &session,
-            urr_id,
-            urr.next_ur_seqn(),
-            usage,
-            reason,
-        ))
+        Some(UrrReportEntry::new(&session, &urr, usage, reason))
     }
 
     /// Take the usage of a session's URRs unconditionally -- every URR, or the ones in
@@ -6536,11 +6571,9 @@ impl DataPlane {
         self.session_snapshot()
             .into_iter()
             .filter(|s| {
-                s.urrs
-                    .read()
-                    .unwrap()
-                    .values()
-                    .any(|urr| urr.report_due().is_some())
+                let urrs: Vec<_> = s.urrs.read().unwrap().values().cloned().collect();
+                urrs.iter()
+                    .any(|urr| urr.report_due().is_some() || !s.mac_changes(urr).is_empty())
             })
             .map(|s| (s.upf_seid, s.smf_seid))
             .collect()
@@ -6569,20 +6602,22 @@ impl DataPlane {
             .map(|(id, urr)| (*id, Arc::clone(urr)))
             .collect();
         urrs.into_iter()
-            .filter_map(|(urr_id, urr)| {
-                let trigger = urr.claim_report()?;
+            .filter_map(|(_, urr)| {
+                let macs = session.mac_changes(&urr);
+                let trigger = match urr.claim_report() {
+                    Some(trigger) => trigger,
+                    None if !macs.is_empty() => UrrReportReason::MacAddresses,
+                    None => return None,
+                };
                 // A report triggered by EITHER threshold re-applies the thresholds.
                 let usage = urr.take_report(matches!(
                     trigger,
                     UrrReportReason::VolumeThreshold | UrrReportReason::TimeThreshold
                 ));
-                Some(UrrReportEntry::new(
-                    session,
-                    urr_id,
-                    urr.next_ur_seqn(),
-                    usage,
-                    trigger,
-                ))
+                urr.macs().told(&macs, std::time::Instant::now());
+                let mut report = UrrReportEntry::new(session, &urr, usage, trigger);
+                report.macs = macs;
+                Some(report)
             })
             .collect()
     }
@@ -6623,6 +6658,7 @@ impl DataPlane {
             if let Some(urr) = urr {
                 urr.restore_usage(&r.usage());
                 urr.restore_times(&r.times);
+                urr.macs().not_told(&r.macs, std::time::Instant::now());
                 self.stats
                     .urr_reports_restored
                     .fetch_add(1, Ordering::Relaxed);
@@ -7280,22 +7316,25 @@ pub struct UrrReportEntry {
     pub trigger: UrrReportReason,
     /// The report's time IEs (#818).
     pub times: ReportTimes,
+    /// #3509: the MAC addresses it reports.
+    pub macs: MacChanges,
+    /// Whether it has a Volume Measurement.
+    pub volume: bool,
 }
 
 impl UrrReportEntry {
     /// A report carrying `usage` and `times` taken from URR `urr_id` of `session`.
     pub fn new(
         session: &DataPlaneSession,
-        urr_id: u32,
-        ur_seqn: u32,
+        urr: &DataPlaneUrr,
         (usage, times): (UrrUsage, ReportTimes),
         trigger: UrrReportReason,
     ) -> Self {
         Self {
             upf_seid: session.upf_seid,
             smf_seid: session.smf_seid,
-            urr_id,
-            ur_seqn,
+            urr_id: urr.urr_id,
+            ur_seqn: urr.next_ur_seqn(),
             total_bytes: usage.total_bytes(),
             ul_bytes: usage.ul_bytes,
             dl_bytes: usage.dl_bytes,
@@ -7304,6 +7343,12 @@ impl UrrReportEntry {
             dl_pkts: usage.dl_pkts,
             trigger,
             times,
+            macs: Default::default(),
+            // One that is there for MAC addresses has no volume to report, unless it is
+            // asked for.
+            volume: urr.measures_volume.load(Ordering::Relaxed)
+                || session.ethernet.is_none()
+                || !urr.macs().is_on(),
         }
     }
 
@@ -7333,6 +7378,8 @@ pub enum UrrReportReason {
     VolumeQuota,
     /// TIMQU — a time quota was exhausted.
     TimeQuota,
+    /// MACAR alone (#3509). A report for another reason may have MAC addresses too.
+    MacAddresses,
 }
 
 // ============================================================================

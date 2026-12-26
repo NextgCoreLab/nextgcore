@@ -171,6 +171,12 @@ ip link set tap0 master br0
   multicast or unknown address goes to N6 and to the other sessions of its VLAN. A session is in
   a VLAN when one of its downlink filters names it, or when its UE uses it. Frames without a tag
   go to all sessions.
+- A broadcast from N6 also goes to the sessions of idle UEs, where it is buffered. So an ARP
+  request or a Neighbor Solicitation of the data network can raise a Downlink Data Report, and
+  with it paging, for every idle UE of the network instance. The UPF does not answer them in the
+  place of the UEs, as TS 23.501 §5.6.10.2 allows (#3554). Keep the broadcast domain small, or
+  filter such frames before the TAP device. `--ethernet-max-floods` limits them, ten times its
+  value for N6.
 - The rules of a session come first: only a frame that its PDRs, QERs and FARs let through is
   learned from, and only one that goes somewhere is counted in its URRs.
 - Frames to the addresses 01-80-C2-00-00-00 to -0F (spanning tree, LLDP, IEEE 802.1X) are not
@@ -201,11 +207,28 @@ ip link set tap0 master br0
 | `eth_flood_limit` | is one more than `--ethernet-max-floods` |
 | `eth_no_port` | is for an address behind the interface it came from, or for no other interface |
 
+**Reports of MAC addresses** (TS 29.244 §5.13.5). With a URR that has the reporting trigger MACAR
+and belongs to an uplink PDR, the SMF gets the source addresses that the UE uses, each with its
+VLAN tags.
+
+- The check runs each second: the first report has the addresses that are known by then, and each
+  one after it all that changed in that second. A report has at most 64 addresses, and the next
+  one the others.
+- With the Ethernet Inactivity Timer, an address that the UE does not use for longer is reported
+  as removed, also when the UPF has forgotten it (`--ethernet-ageing-secs`) or another session
+  uses it by then. The shortest time is 2 s; 0 means no timer. Without the timer no address is
+  reported as removed.
+- The SMF is told of at most four times `--ethernet-max-addresses` addresses of a session at a
+  time. With one more, the address that was not used for the longest time counts as removed.
+- What is in a report that the SMF refuses or does not answer is reported again after 10 s, unless
+  the SMF finds fault with the message itself.
+- The addresses go to the SMF and into no log.
+
 **What the SMF sees.** With a TAP device the UPF sets MACD in the Packet Inspection
 functionality of its association (TS 29.244 §8.2.250). A session for a network instance without
 a TAP device is refused with cause 76, Service not supported. Without `--ethernet-tap` all is as
-in earlier releases: MACD is not set, and a PDR for Ethernet is refused with cause 73. Reports of
-the MAC addresses in use, and ARP and Neighbor Discovery proxying, are not implemented.
+in earlier releases: MACD is not set, a PDR for Ethernet is refused with cause 73, and MACAR has no
+effect. ARP and Neighbor Discovery proxying are not implemented (#3554).
 
 ## Parsed-but-inert summary
 
