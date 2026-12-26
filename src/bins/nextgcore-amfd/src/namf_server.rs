@@ -14728,6 +14728,7 @@ mod tests {
                 "POST /namf-callback/v1/nf-status-notify/{token}",
                 "POST /namf-callback/v1/{var}/dereg-notify/{token}",
                 "POST /namf-callback/v1/{var}/sdmsubscription-notify/{token}"
+                "POST /namf-callback/v1/data-restoration-notify/{token}"
             ]
         );
     }

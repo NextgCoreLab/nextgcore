@@ -104,17 +104,17 @@ impl Rig {
         self.settle().await;
     }
 
-    /// Until no UE waits, and no request came for a while.
+    /// Until no UE waits, and no request came for a while: longer than the UEs are looked for.
     async fn settle(&self) {
         let mut quiet = 0;
         let mut before = 0;
-        for _ in 0..500 {
+        for _ in 0..1000 {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let now = self.seen.lock().unwrap().len();
             let waits = self.restoration.counts().waiting > 0;
             quiet = if waits || now != before { 0 } else { quiet + 1 };
             before = now;
-            if quiet == 10 {
+            if quiet == 75 {
                 return;
             }
         }
@@ -487,7 +487,7 @@ async fn a_registration_that_runs_is_waited_for_3567() {
     let store = Arc::clone(&rig.store);
     rig.restoration
         .begin(loss.ok().unwrap(), store, rig.at.clone());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(rig.sent(), Vec::<String>::new(), "its registration runs");
     assert_eq!(rig.restoration.counts().waiting, 1);
     rig.store.with_mut(1, |ue| {
@@ -776,12 +776,45 @@ async fn the_turn_is_asked_before_the_subscription_too_3567() {
     let loss = DataLoss::of(json!({})).ok().unwrap();
     rig.restoration
         .begin(loss, Arc::clone(&rig.store), rig.at.clone());
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(1700)).await;
     assert_eq!(rig.sent(), [put(1, "reg-1", SINCE)]);
     rig.store
         .with_mut(1, |ue| ue.amf_ue.uecm_registration_running = false);
     rig.settle().await;
     let sent = rig.sent();
     assert!(sent.len() == 1 && sent[0].starts_with("POST "), "{sent:?}");
+    rig.udm.stop().await.expect("stop");
+}
+
+/// The record of a UE is out of the store while the UE moves to another connection. It has
+/// not left: its registration is not purged, and its subscription is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_is_out_for_a_moment_is_no_ue_that_left_3567() {
+    fn take_out(store: &Store) {
+        let ue = store.remove(1).expect("it is there");
+        let store = Arc::clone(store);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            store.insert(1, ue);
+        });
+    }
+    let rig = rig(|store, _| {
+        take_out(store);
+        None
+    })
+    .await;
+    rig.add(ue(1));
+    // Also when the affected UEs are looked for.
+    take_out(&rig.store);
+    rig.notify(json!({})).await;
+    let sent = rig.sent();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[0].starts_with("POST ") && sent[1] == put(1, "reg-1", SINCE),
+        "{sent:?}"
+    );
+    let ue = rig.ue(1);
+    assert_eq!(ue.sdm_subscription_id.as_deref(), Some("new"));
+    assert!(ue.amf_ue.udm_synchronization.at > Some(SYNCHRONIZED));
     rig.udm.stop().await.expect("stop");
 }

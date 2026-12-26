@@ -25,6 +25,10 @@ type UeStore = crate::ue_store::UeStore<UeNasContext>;
 /// How often a UE is looked at while it has to wait.
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
 
+/// The NGAP task takes the record of a UE out of the store while it moves it to another
+/// connection. A UE has no record only when it has none at so many looks more.
+const LOOKS_FOR_A_RECORD: usize = 5;
+
 /// How long it is waited for. A completion of a registration is shorter.
 const WAITS_AT_MOST: Duration = Duration::from_secs(30);
 
@@ -140,10 +144,13 @@ async fn at_its_turn(
     supi: &str,
 ) -> std::result::Result<Option<Registered>, Outcome> {
     let give_up = tokio::time::Instant::now() + WAITS_AT_MOST;
+    let mut missed = 0;
     loop {
-        let ue = Registered::find(store, supi);
-        if !ue.as_ref().is_some_and(|ue| ue.waits) {
-            return Ok(ue);
+        match Registered::find(store, supi) {
+            Some(ue) if !ue.waits => return Ok(Some(ue)),
+            Some(_) => missed = 0,
+            None if missed == LOOKS_FOR_A_RECORD => return Ok(None),
+            None => missed += 1,
         }
         if tokio::time::Instant::now() > give_up {
             return Err(Outcome::Failed);
@@ -152,16 +159,28 @@ async fn at_its_turn(
     }
 }
 
-/// Change the record of the UE that has the registration `token`, if it is still there.
-fn with_registration(store: &UeStore, token: &str, change: impl FnOnce(&mut UeNasContext)) {
-    let has_it = |ue: &UeNasContext| ue.amf_ue.uecm_dereg_token.as_deref() == Some(token);
-    if let Some(id) = store.ids_matching(has_it).first() {
-        store.with_mut(*id, |ue| {
-            if has_it(ue) {
-                change(ue);
+/// Change the record that `is_it`. Whether there is one.
+async fn change_record(
+    store: &UeStore,
+    is_it: impl Fn(&UeNasContext) -> bool,
+    mut change: impl FnMut(&mut UeNasContext),
+) -> bool {
+    for look in 0..=LOOKS_FOR_A_RECORD {
+        if look > 0 {
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
+        for id in store.ids_matching(&is_it) {
+            let changed = store.with_mut(id, |ue| is_it(ue).then(|| change(ue)).is_some());
+            if changed == Some(true) {
+                return true;
             }
-        });
+        }
     }
+    false
+}
+
+fn has_registration(token: &str) -> impl Fn(&UeNasContext) -> bool + '_ {
+    |ue| ue.amf_ue.uecm_dereg_token.as_deref() == Some(token)
 }
 
 /// Whether what the UDM has for `ue` may be lost.
@@ -257,21 +276,33 @@ impl UdmRestoration {
         }
         let wants_registration = loss.wants(Data::UecmRegistration);
         let wants_subscription = loss.wants(Data::SdmSubscribe);
-        let affected = store.read_matching(|ue| {
-            let registered = Registered::of(ue)?;
-            is_affected(loss, &ue.amf_ue).then(|| {
-                let lost = registered.lost();
-                let owed = Owed {
-                    round: 0,
-                    registration: wants_registration.then_some(lost),
-                    subscription: registered.subscription.filter(|_| wants_subscription),
-                    active: false,
-                };
-                (ue.amf_ue.supi.clone().unwrap_or_default(), owed)
+        let find_affected = || {
+            store.read_matching(|ue| {
+                let registered = Registered::of(ue)?;
+                is_affected(loss, &ue.amf_ue).then(|| {
+                    let lost = registered.lost();
+                    let owed = Owed {
+                        round: 0,
+                        registration: wants_registration.then_some(lost),
+                        subscription: registered.subscription.filter(|_| wants_subscription),
+                        active: false,
+                    };
+                    (ue.amf_ue.supi.clone().unwrap_or_default(), owed)
+                })
             })
-        });
+        };
+        let mut affected: HashMap<String, (u64, Owed)> = HashMap::new();
+        for look in 0..2 {
+            // A record can be out of the store for a moment.
+            if look > 0 {
+                tokio::time::sleep(LOOK_AGAIN * LOOKS_FOR_A_RECORD as u32).await;
+            }
+            for (id, (supi, owed)) in find_affected() {
+                affected.entry(supi).or_insert((id, owed));
+            }
+        }
         if loss.moves_udm() {
-            for (id, _) in &affected {
+            for (id, _) in affected.values() {
                 store.with_mut(*id, |ue| ue.sdm_subscription_udm = None);
             }
         }
@@ -290,7 +321,8 @@ impl UdmRestoration {
             "A data loss at the UDR: {} UEs of this AMF are to be restored at the UDM",
             affected.len()
         );
-        let affected = affected.into_iter().map(|(_, ue)| ue).collect();
+        let affected = affected.into_iter();
+        let affected = affected.map(|(supi, (_, owed))| (supi, owed)).collect();
         self.add(affected, loss.within(now()), store, udm);
     }
 
@@ -420,9 +452,10 @@ impl UdmRestoration {
             .await;
             match answer {
                 Ok(()) => {
-                    with_registration(store, &ue.token, |ue| {
+                    change_record(store, has_registration(&ue.token), |ue| {
                         ue.amf_ue.udm_synchronization = UdmSynchronization::now();
-                    });
+                    })
+                    .await;
                     lock(&self.outdated).remove(supi);
                     sent = Some(ue);
                 }
@@ -431,9 +464,10 @@ impl UdmRestoration {
                     cause: Some(cause),
                     ..
                 }) if cause == "INVALID_GUAMI" && since.is_some() => {
-                    with_registration(store, &ue.token, |ue| {
+                    change_record(store, has_registration(&ue.token), |ue| {
                         ue.amf_ue.udm_synchronization.outdated = true;
-                    });
+                    })
+                    .await;
                     self.is_outdated(supi);
                     return Outcome::Outdated;
                 }
@@ -547,16 +581,15 @@ async fn restore_subscription(
             return outcome_of(&e);
         }
     };
-    let mut is_of_the_ue = false;
-    with_registration(store, &ue.token, |now| {
-        if now.sdm_subscription_id == ue.subscription {
-            now.sdm_subscription_id = Some(id.clone());
-            now.sdm_subscription_udm = at.clone();
-            now.amf_ue.sdm_notify_token = Some(token);
-            is_of_the_ue = true;
-        }
+    let has_the_old = |now: &UeNasContext| {
+        now.amf_ue.supi.as_deref() == Some(supi) && now.sdm_subscription_id.as_ref() == Some(old)
+    };
+    let is_of_the_ue = change_record(store, has_the_old, |now| {
+        now.sdm_subscription_id = Some(id.clone());
+        now.sdm_subscription_udm = at.clone();
+        now.amf_ue.sdm_notify_token = Some(token.clone());
     });
-    if !is_of_the_ue {
+    if !is_of_the_ue.await {
         // The UE left, or has another subscription meanwhile.
         let udm = at.map_or(udm, |(host, port)| Producer::At(host, port));
         if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(&udm, supi, &id).await {
