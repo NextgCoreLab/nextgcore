@@ -171,6 +171,23 @@ fn seed_amf_ue(supi: &str) {
     guard.amf_ue_publish(&ue, ngap_id as u32, 901_261);
 }
 
+/// The association the PCF created, as amfd holds it: it takes a notification only for this one
+/// (nextgcore#2832).
+fn amf_holds_am_policy(supi: &str, id: &str) {
+    let ctx = amf::amf_self();
+    let guard = ctx.read().expect("amf ctx lock");
+    let mut ue = guard.amf_ue_find_by_supi(supi).expect("the UE");
+    ue.policy_association.id = Some(id.to_string());
+    guard.amf_ue_update(&ue);
+}
+
+/// The RFSP index that amfd uses for the UE.
+fn amf_rfsp_in_use(supi: &str) -> Option<u16> {
+    let ctx = amf::amf_self();
+    let guard = ctx.read().expect("amf ctx lock");
+    nextgcore_amfd::am_policy::rfsp(&guard.amf_ue_find_by_supi(supi).expect("the UE"))
+}
+
 fn relayed(log: &Log, pred: impl Fn(&Relayed) -> bool) -> Vec<Relayed> {
     log.lock()
         .unwrap()
@@ -292,6 +309,8 @@ async fn a_policy_data_change_is_pushed_to_the_amf_and_the_ue() {
         "{am}"
     );
     let am_id = am["polAssoId"].as_str().unwrap().to_string();
+    amf_holds_am_policy(SUPI, &am_id);
+    assert_eq!(amf_rfsp_in_use(SUPI), None);
 
     let ue = pcf_sbi_request_handler(post(
         "/npcf-ue-policy-control/v1/policies",
@@ -347,6 +366,7 @@ async fn a_policy_data_change_is_pushed_to_the_amf_and_the_ue() {
         update.status, 204,
         "amfd's am-policy-notify route acknowledges it"
     );
+    assert_eq!(amf_rfsp_in_use(SUPI), Some(7), "amfd uses the new RFSP");
 
     assert!(
         wait_for(|| distinct_n1n2(&log).len() == 2).await,
