@@ -210,6 +210,46 @@ async fn a_paged_ue_that_comes_back_for_an_emergency_stays_2973() {
     server.stop().await.expect("stop");
 }
 
+/// A UE that was paged for a deregistration, and then has an emergency session, is paged
+/// anew when that has ended: it is not taken for a UE that does not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_is_paged_anew_after_its_emergency_session_3524() {
+    let mut rig = rig().await;
+    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
+    let (server, port, _seen) = smf().await;
+    let x = registered(&mut rig, 3_530, At::Idle, &[5, 6], port);
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.amf_ue.am_data = Some(barred("ALL_PACKET_SERVICES")["amData"].clone());
+    });
+    let paged = || {
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        ctx.paging_remove(x.id).is_some()
+    };
+    let dnn = rig.server.emergency.emergency_dnn().to_string();
+    let session_has = |dnn: &str| {
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        let mut session = ctx.sess_find_by_psi(x.id, 6).expect("held");
+        session.dnn = Some(dnn.to_string());
+        assert!(ctx.sess_update(&session));
+    };
+    is_barred(&mut rig, x.id, false).await;
+    // It answers the page for an emergency session, and is to be deregistered once more.
+    assert!(paged());
+    session_has(&dnn);
+    is_barred(&mut rig, x.id, false).await;
+    assert!(!paged());
+    // Its emergency session ends, and it is in CM-IDLE again.
+    session_has("internet");
+    rig.server.process_network_deregs().await;
+    assert!(paged());
+    assert!(rig.server.deregistration_is_held(x.id));
+    rig.server.forget_ue(x.id);
+    rig.server.process_network_deregs().await;
+    server.stop().await.expect("stop");
+}
+
 /// #3524: a UE is deregistered when its emergency session has ended, if it still may not be
 /// registered. One that has registered anew is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

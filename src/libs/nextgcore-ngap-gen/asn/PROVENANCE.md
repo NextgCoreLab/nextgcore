@@ -24,12 +24,12 @@ version and the extraction command here when you do.
 
 | field | value |
 |---|---|
-| specification | 3GPP TS 38.413 (NGAP), V19.3.0, module `NGAP-IEs` |
-| content | `BroadcastTransportFailureTransfer`, `BroadcastTransportRequestTransfer`, `BroadcastTransportResponseTransfer` and their extension sets |
+| specification | 3GPP TS 38.413 (NGAP), V19.3.0, modules `NGAP-IEs`, `NGAP-PDU-Contents` and `NGAP-Constants` |
+| content | `BroadcastTransportFailureTransfer`, `BroadcastTransportRequestTransfer`, `BroadcastTransportResponseTransfer` and their extension sets; `BroadcastSessionTransportRequest`, `BroadcastSessionTransportResponse`, `BroadcastSessionTransportFailure`, their IE sets, the three IE ids and the procedure code |
 
-Release 18 added these transfers, so the Release 17 module does not have them.
-They are the content of N2 containers between an NG-RAN node and the MB-SMF, not
-IEs of a message this codec decodes. They were copied by hand from the text of the
+Release 18 added these transfers and messages, so the Release 17 module does not
+have them, and its `NGAP-PDU` does not have the procedure:
+`src/broadcast_transport.rs` makes and reads the PDU around the messages. They were copied by hand from the text of the
 specification; the comments are not kept. The module name is ours: the file
 imports what it uses from `ngap-17.9.asn`, which stays unchanged. Delete this file
 when the full module moves to Release 18 or later.

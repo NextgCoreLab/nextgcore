@@ -1,5 +1,5 @@
--- The transfers of the Broadcast Session Transport procedure, which Release 18
--- added to NGAP-IEs. See PROVENANCE.md.
+-- The Broadcast Session Transport procedure, which Release 18 added: its transfers
+-- (NGAP-IEs) and its messages. See PROVENANCE.md.
 
 NGAP-Broadcast-Transport-IEs {
 itu-t (0) identified-organization (4) etsi (0) mobileDomain (0)
@@ -18,8 +18,19 @@ IMPORTS
 FROM NGAP-IEs
 
 	ProtocolExtensionContainer{},
-	NGAP-PROTOCOL-EXTENSION
-FROM NGAP-Containers;
+	ProtocolIE-Container{},
+	NGAP-PROTOCOL-EXTENSION,
+	NGAP-PROTOCOL-IES
+FROM NGAP-Containers
+
+	ProcedureCode,
+	ProtocolIE-ID
+FROM NGAP-CommonDataTypes
+
+	id-Cause,
+	id-CriticalityDiagnostics,
+	id-MBS-SessionID
+FROM NGAP-Constants;
 
 BroadcastTransportFailureTransfer ::= SEQUENCE {
 	mBS-SessionID				MBS-SessionID,
@@ -51,6 +62,51 @@ BroadcastTransportResponseTransfer ::= SEQUENCE {
 }
 
 BroadcastTransportResponseTransfer-ExtIEs NGAP-PROTOCOL-EXTENSION ::= {
+	...
+}
+
+-- The messages of the procedure (NGAP-PDU-Contents), and their constants
+-- (NGAP-Constants).
+
+id-BroadcastTransportFailureTransfer		ProtocolIE-ID ::= 417
+id-BroadcastTransportRequestTransfer		ProtocolIE-ID ::= 418
+id-BroadcastTransportResponseTransfer		ProtocolIE-ID ::= 419
+
+id-BroadcastSessionTransport				ProcedureCode ::= 80
+
+BroadcastSessionTransportRequest ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {BroadcastSessionTransportRequestIEs} },
+	...
+}
+
+BroadcastSessionTransportRequestIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-MBS-SessionID						CRITICALITY reject	TYPE MBS-SessionID								PRESENCE mandatory	}|
+	{ ID id-BroadcastTransportRequestTransfer	CRITICALITY reject	TYPE OCTET STRING (CONTAINING BroadcastTransportRequestTransfer)	PRESENCE mandatory	},
+	...
+}
+
+BroadcastSessionTransportResponse ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {BroadcastSessionTransportResponseIEs} },
+	...
+}
+
+BroadcastSessionTransportResponseIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-MBS-SessionID						CRITICALITY reject	TYPE MBS-SessionID								PRESENCE mandatory	}|
+	{ ID id-BroadcastTransportResponseTransfer	CRITICALITY reject	TYPE OCTET STRING (CONTAINING BroadcastTransportResponseTransfer)	PRESENCE mandatory	}|
+	{ ID id-CriticalityDiagnostics				CRITICALITY ignore	TYPE CriticalityDiagnostics						PRESENCE optional	},
+	...
+}
+
+BroadcastSessionTransportFailure ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {BroadcastSessionTransportFailureIEs} },
+	...
+}
+
+BroadcastSessionTransportFailureIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-MBS-SessionID						CRITICALITY reject	TYPE MBS-SessionID								PRESENCE mandatory	}|
+	{ ID id-BroadcastTransportFailureTransfer	CRITICALITY ignore	TYPE OCTET STRING (CONTAINING BroadcastTransportFailureTransfer)	PRESENCE mandatory	}|
+	{ ID id-Cause								CRITICALITY ignore	TYPE Cause										PRESENCE mandatory	}|
+	{ ID id-CriticalityDiagnostics				CRITICALITY ignore	TYPE CriticalityDiagnostics						PRESENCE optional	},
 	...
 }
 

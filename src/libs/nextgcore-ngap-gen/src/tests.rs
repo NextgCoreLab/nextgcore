@@ -409,3 +409,117 @@ fn a_bit_rate_past_the_root_round_trips_as_the_maximum() {
     }
     assert_eq!(bit_rate(7).0, 7);
 }
+
+/// #3254: the messages of the Broadcast Session Transport procedure (TS 38.413 §9.2.16.10
+/// to §9.2.16.12), octet by octet.
+#[test]
+fn broadcast_session_transport_messages_3254() {
+    use broadcast_transport::{decode, encode, Message};
+    use generated::*;
+    const REJECT: Criticality = Criticality(Criticality::REJECT);
+    const IGNORE: Criticality = Criticality(Criticality::IGNORE);
+    let session = || MBS_SessionID {
+        tmgi: TMGI(vec![1, 2, 3, 0x00, 0xF1, 0x10]),
+        nid: None,
+        ie_extensions: None,
+    };
+    let request = |transfer: Vec<u8>| {
+        use BroadcastSessionTransportRequestProtocolIEs_EntryValue as Ie;
+        let entry = |id, value| BroadcastSessionTransportRequestProtocolIEs_Entry {
+            id: ProtocolIE_ID(id),
+            criticality: REJECT,
+            value,
+        };
+        let transfer = Id_BroadcastTransportRequestTransfer(transfer);
+        Message::Request(BroadcastSessionTransportRequest {
+            protocol_i_es: BroadcastSessionTransportRequestProtocolIEs(vec![
+                entry(ID_MBS_SESSION_ID, Ie::Id_MBS_SessionID(session())),
+                entry(418, Ie::Id_BroadcastTransportRequestTransfer(transfer)),
+            ]),
+        })
+    };
+    let response = {
+        use BroadcastSessionTransportResponseProtocolIEs_EntryValue as Ie;
+        let entry = |id, value| BroadcastSessionTransportResponseProtocolIEs_Entry {
+            id: ProtocolIE_ID(id),
+            criticality: REJECT,
+            value,
+        };
+        let transfer = Id_BroadcastTransportResponseTransfer(vec![9]);
+        Message::Response(BroadcastSessionTransportResponse {
+            protocol_i_es: BroadcastSessionTransportResponseProtocolIEs(vec![
+                entry(ID_MBS_SESSION_ID, Ie::Id_MBS_SessionID(session())),
+                entry(419, Ie::Id_BroadcastTransportResponseTransfer(transfer)),
+            ]),
+        })
+    };
+    let failure = {
+        use BroadcastSessionTransportFailureProtocolIEs_EntryValue as Ie;
+        let entry = |id, criticality, value| BroadcastSessionTransportFailureProtocolIEs_Entry {
+            id: ProtocolIE_ID(id),
+            criticality,
+            value,
+        };
+        let transfer = Id_BroadcastTransportFailureTransfer(vec![9]);
+        let cause = CauseTransport(CauseTransport::TRANSPORT_RESOURCE_UNAVAILABLE);
+        Message::Failure(BroadcastSessionTransportFailure {
+            protocol_i_es: BroadcastSessionTransportFailureProtocolIEs(vec![
+                entry(ID_MBS_SESSION_ID, REJECT, Ie::Id_MBS_SessionID(session())),
+                entry(
+                    417,
+                    IGNORE,
+                    Ie::Id_BroadcastTransportFailureTransfer(transfer),
+                ),
+                entry(ID_CAUSE, IGNORE, Ie::Id_Cause(Cause::Transport(cause))),
+            ]),
+        })
+    };
+    // id-MBS-SessionID 299, reject, 7 octets.
+    let id = [0x01, 0x2B, 0x00, 7, 0x00, 1, 2, 3, 0x00, 0xF1, 0x10];
+    let pdu = |head: [u8; 7], transfer: &[u8]| [&head[..], &id, transfer].concat();
+    for (message, octets) in [
+        (
+            request(vec![8, 9]),
+            pdu(
+                [0x00, 80, 0x00, 21, 0, 0, 2],
+                &[0x01, 0xA2, 0x00, 3, 2, 8, 9],
+            ),
+        ),
+        (
+            response,
+            pdu([0x20, 80, 0x00, 20, 0, 0, 2], &[0x01, 0xA3, 0x00, 2, 1, 9]),
+        ),
+        (
+            failure,
+            pdu(
+                [0x40, 80, 0x00, 25, 0, 0, 3],
+                &[0x01, 0xA1, 0x40, 2, 1, 9, 0, 15, 0x40, 1, 0x20],
+            ),
+        ),
+    ] {
+        assert_eq!(encode(&message).expect("encodes"), octets);
+        assert_eq!(decode(&octets).expect("decodes"), Some(message));
+        for end in 3..octets.len() {
+            assert!(decode(&octets[..end]).is_err(), "cut off at {end}");
+        }
+        let mut longer = octets.clone();
+        longer[3] += 1;
+        assert!(decode(&longer).is_err(), "one octet is missing");
+    }
+
+    // One with a length of two octets, and one that is too long.
+    let long = request(vec![7; 200]);
+    let octets = encode(&long).expect("encodes");
+    assert_eq!(octets[3..5], [0x80, octets.len() as u8 - 5]);
+    assert_eq!(decode(&octets).expect("decodes"), Some(long));
+    assert!(encode(&request(vec![7; 0x4000])).is_err());
+
+    // An IE that a later release added is left out.
+    let unknown = [0xFF, 0xF0, 0x40, 1, 0];
+    let mut octets = pdu([0x00, 80, 0x00, 26, 0, 0, 3], &unknown);
+    octets.extend([0x01, 0xA2, 0x00, 3, 2, 8, 9]);
+    assert_eq!(decode(&octets).expect("decodes"), Some(request(vec![8, 9])));
+    // Another procedure, and another kind of message.
+    assert!(decode(&[0x00, 21, 0x00, 0]).expect("not read").is_none());
+    assert!(decode(&[0x60, 80, 0x00, 0]).is_err());
+}
