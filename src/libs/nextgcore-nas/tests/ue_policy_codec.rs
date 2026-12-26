@@ -357,6 +357,38 @@ mod ue_policy_golden {
         assert!(decode_ursp_rules(&v).is_err());
     }
 
+    /// Values that are not assigned (TS 24.501 Tables 9.11.4.16.1, 9.11.4.11.1 and
+    /// 9.11.2.1A.1). An unused PDU session type is IPv4v6 for the UE and the network. The
+    /// unused SSC modes have a meaning for the network alone, and a URSP rule goes to the UE.
+    #[test]
+    fn the_unassigned_values_of_a_route_selection_component() {
+        use RouteSelectionDescriptorComponent::{
+            PduSessionType as Pdu, PreferredAccessType as Access, SscMode as Ssc,
+        };
+        let of_value = |component: &RouteSelectionDescriptorComponent, value: u8| {
+            let mut rules = decode_ursp_rules(VEC_A_URSP_RULE_CATCH_ALL).unwrap();
+            rules[0].route_selection_descriptors[0].components = vec![component.clone()];
+            let mut octets = encode_ursp_rules(&rules).unwrap();
+            *octets.last_mut().unwrap() = value;
+            decode_ursp_rules(&octets)
+                .map(|mut r| r[0].route_selection_descriptors[0].components.remove(0))
+        };
+        let pdu = Pdu(PduSessionType::Ipv4);
+        for unused in [0, 6] {
+            let read = of_value(&pdu, unused).unwrap();
+            assert_eq!(read, Pdu(PduSessionType::Ipv4v6), "{unused}");
+        }
+        assert!(of_value(&pdu, 7).is_err());
+        for reserved in [0, 4, 5, 6, 7] {
+            let read = of_value(&Ssc(SscMode::SscMode1), reserved);
+            assert!(read.is_err(), "{reserved}");
+        }
+        for reserved in [0, 3] {
+            let read = of_value(&Access(PreferredAccessType::ThreeGpp), reserved);
+            assert!(read.is_err(), "{reserved}");
+        }
+    }
+
     /// Bits 8..4 of a PDU session type and 8..3 of a preferred access type are spare
     /// (TS 24.526 Table 5.2.1).
     #[test]

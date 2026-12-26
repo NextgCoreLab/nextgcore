@@ -682,6 +682,9 @@ impl RouteSelectionDescriptorComponent {
                     3 => PduSessionType::Ipv4v6,
                     4 => PduSessionType::Unstructured,
                     5 => PduSessionType::Ethernet,
+                    // "All other values are unused and shall be interpreted as "IPv4v6""
+                    // (Table 9.11.4.11.1). 7 is in the table, as reserved.
+                    0 | 6 => PduSessionType::Ipv4v6,
                     v => {
                         return Err(NasError::DecodingError(format!(
                             "PDU session type component: invalid value {v} (TS 24.501 §9.11.4.11)"
