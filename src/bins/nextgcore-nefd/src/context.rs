@@ -233,14 +233,23 @@ pub struct NnefLeg {
     /// The create or change that makes it is not finished. Not persisted until it is.
     #[serde(skip)]
     pub uncommitted: bool,
+    /// The number of that change ([`NnefSubscription::change`]).
+    #[serde(skip)]
+    pub change: u64,
+    /// The producer counts the reports too, up to the limit the leg was made with. So it
+    /// was before #3019.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limited_there: bool,
 }
 
 impl NnefLeg {
-    pub fn new(subscription: &str, event: &str) -> Self {
+    pub fn new(subscription: &str, event: &str, change: u64) -> Self {
         Self {
             subscription: subscription.to_string(),
             event: event.to_string(),
             uncommitted: true,
+            change,
+            limited_there: false,
         }
     }
 }
@@ -260,7 +269,42 @@ pub struct NnefSubscription {
     /// Held by a change or a removal, so that they come one after the other.
     #[serde(skip)]
     pub changing: Arc<tokio::sync::Mutex<()>>,
+    /// The number of the create or change that was begun last, and of the one that was
+    /// finished last. They differ while one is under way, and after one that failed.
+    #[serde(skip)]
+    pub change: u64,
+    #[serde(skip)]
+    pub committed: u64,
+    /// What the legs of the change under way have reported, for when it is finished: the
+    /// consumer gets nothing of a change that fails. The leg and its notification.
+    #[serde(skip)]
+    pub held: Vec<(String, serde_json::Value)>,
 }
+
+/// #3019: how a [`NnefSubscription`] changes: `kept` are the legs that stay, with the limits
+/// they have from now on, and `made` the new ones.
+#[derive(Debug, Default)]
+pub struct NnefChange {
+    pub representation: serde_json::Value,
+    pub notif_id: String,
+    pub notif_uri: String,
+    pub kept: Vec<(String, crate::report_limits::ReportLimits)>,
+    pub made: Vec<String>,
+}
+
+/// #3019: what became of a [`NnefChange`].
+#[derive(Debug, PartialEq)]
+pub enum NnefCommit {
+    /// Done. These were held until now.
+    Done(Vec<(String, serde_json::Value)>),
+    /// Nothing is changed: a leg to be kept has come to its end meanwhile.
+    LegEnded,
+    /// The subscription is gone.
+    Gone,
+}
+
+/// How many notifications one change holds at most.
+const MAX_HELD: usize = 256;
 
 impl NnefSubscription {
     pub fn new(owner_id: Option<String>, representation: serde_json::Value) -> Self {
@@ -270,6 +314,9 @@ impl NnefSubscription {
             representation,
             establishing: true,
             changing: Arc::default(),
+            change: 1,
+            committed: 0,
+            held: Vec::new(),
         }
     }
 
@@ -1071,39 +1118,79 @@ impl NefContext {
         legs
     }
 
-    /// The subscription `id` is now `representation`, with the legs `legs`, which notify
-    /// `notif_uri` with `notif_id`. False when it is gone.
-    pub fn nnef_commit(
+    /// Begin a change of the subscription `id`: its number.
+    pub fn nnef_begin(&self, id: &str) -> Option<u64> {
+        let mut subs = self.nnef_subscriptions.write().ok()?;
+        let sub = subs.get_mut(id)?;
+        sub.held.clear();
+        sub.change += 1;
+        Some(sub.change)
+    }
+
+    /// Hold `notification` of the leg `leg_id` while the change that makes it is under way.
+    /// Given back when it is finished and the consumer may have it. One of a change that
+    /// failed goes nowhere.
+    pub fn nnef_hold(
         &self,
-        id: &str,
-        representation: serde_json::Value,
-        notif_id: &str,
-        notif_uri: &str,
-        legs: &[String],
-    ) -> bool {
-        {
+        leg: &NnefLeg,
+        leg_id: &str,
+        notification: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        if !leg.uncommitted {
+            return Some(notification);
+        }
+        let mut subs = self.nnef_subscriptions.write().ok()?;
+        let sub = subs.get_mut(&leg.subscription)?;
+        if leg.change == sub.committed {
+            return Some(notification);
+        }
+        if leg.change == sub.change {
+            if sub.held.len() >= MAX_HELD {
+                sub.held.remove(0);
+                log::warn!(
+                    "Nnef_EventExposure subscription {}: a report is lost",
+                    sub.id
+                );
+            }
+            sub.held.push((leg_id.to_string(), notification));
+        }
+        None
+    }
+
+    /// Finish `change` of the subscription `id`, all of it at once.
+    pub fn nnef_commit(&self, id: &str, change: &NnefChange) -> NnefCommit {
+        let held = {
             let (Ok(mut nnef), Ok(mut subs)) =
                 (self.nnef_subscriptions.write(), self.subscriptions.write())
             else {
-                return false;
+                return NnefCommit::Gone;
             };
             let Some(sub) = nnef.get_mut(id) else {
-                return false;
+                return NnefCommit::Gone;
             };
-            sub.representation = representation;
-            sub.establishing = false;
-            for leg in legs {
+            if !change.kept.iter().all(|(leg, _)| subs.contains_key(leg)) {
+                return NnefCommit::LegEnded;
+            }
+            for (leg, limits) in &change.kept {
                 if let Some(leg) = subs.get_mut(leg) {
-                    leg.scs_as_id = notif_id.to_string();
-                    leg.notification_destination = notif_uri.to_string();
-                    if let Some(of) = leg.nnef.as_mut() {
-                        of.uncommitted = false;
-                    }
+                    leg.expires_at = limits.expires_at;
+                    leg.reports_left = limits.max_reports;
+                    leg.scs_as_id.clone_from(&change.notif_id);
+                    leg.notification_destination.clone_from(&change.notif_uri);
                 }
             }
-        }
+            for leg in &change.made {
+                if let Some(of) = subs.get_mut(leg).and_then(|leg| leg.nnef.as_mut()) {
+                    of.uncommitted = false;
+                }
+            }
+            sub.representation = change.representation.clone();
+            sub.establishing = false;
+            sub.committed = sub.change;
+            std::mem::take(&mut sub.held)
+        };
         self.persist();
-        true
+        NnefCommit::Done(held)
     }
 
     /// Remove the `Nnef_EventExposure` subscription `id`, without its legs.

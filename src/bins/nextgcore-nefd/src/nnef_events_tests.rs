@@ -17,6 +17,8 @@ const UE2: &str = "imsi-001010000003020";
 const REFUSED: &str = "imsi-001010000003999";
 /// A refresh of this one's subscription is answered 404.
 const FORGOTTEN: &str = "imsi-001010000003404";
+/// A refresh of this one's subscription is answered 500.
+const STUCK: &str = "imsi-001010000003500";
 
 /// `(type, required, members)`; a member is `(name, type of it or of its elements)`, where
 /// "" is one that is not looked into.
@@ -165,6 +167,9 @@ impl Peer {
                 if method == "PATCH" && uri.contains("gone") {
                     return SbiResponse::with_status(404);
                 }
+                if method == "PATCH" && uri.contains("stuck") {
+                    return SbiResponse::with_status(500);
+                }
                 if method != "POST" || uri.starts_with("/consumer") {
                     return SbiResponse::with_status(204);
                 }
@@ -174,7 +179,11 @@ impl Peer {
                     return SbiResponse::with_status(403);
                 }
                 let n = ids.fetch_add(1, Ordering::SeqCst);
-                let name = if of.contains(FORGOTTEN) { "gone" } else { "s" };
+                let name = match () {
+                    () if of.contains(FORGOTTEN) => "gone",
+                    () if of.contains(STUCK) => "stuck",
+                    () => "s",
+                };
                 SbiResponse::with_status(201).with_header("Location", format!("{uri}/{name}-{n}"))
             }
         };
@@ -543,6 +552,17 @@ fn what_is_not_served_is_refused_by_name() {
                 "MUTING_INSTR_NOT_ACCEPTED",
                 "/eventsRepInfo/notifFlag",
             ),
+            (
+                info(json!({ "immRep": true })),
+                OPTIONAL,
+                "/eventsRepInfo/immRep",
+            ),
+            (
+                info(json!({ "mutingSetting": {} })),
+                "MUTING_INSTR_NOT_ACCEPTED",
+                "/eventsRepInfo/mutingSetting",
+            ),
+            (("dataAccProfId", json!("p")), OPTIONAL, "/dataAccProfId"),
             (("suppFeat", json!("xyz")), OPTIONAL, "/suppFeat"),
         ];
         for (method, uri) in [("POST", COLLECTION), ("PUT", uri.as_str())] {
@@ -649,6 +669,179 @@ fn a_put_changes_the_events() {
         let got = peer.notified("/consumer/two", 2).await;
         assert_eq!(got[1]["notifId"], "corr-two");
     });
+}
+
+/// Members that ask for nothing are no reason to refuse.
+#[test]
+fn a_member_that_asks_for_nothing_is_taken() {
+    with_peer(Duration::ZERO, |peer| async move {
+        let mut body = peer.body(vec![event("UE_MOBILITY", &[UE1])]);
+        body["eventsSubs"][0]["eventFilter"]["tgtUe"]["anyUeId"] = json!(false);
+        body["eventsRepInfo"] = json!({ "immRep": false });
+        let uri = subscribed(&body).await;
+        body["eventsSubs"][0] = event("UE_MOBILITY", &[UE1]);
+        assert_eq!(json_of(&send("nwdaf", "GET", &uri, None).await), body);
+    });
+}
+
+/// Other limits for an event at a UE: the same producer subscription goes on, so there is no
+/// moment with none or with two. A later end is asked for there.
+#[test]
+fn a_put_with_other_limits_keeps_the_leg() {
+    with_peer(Duration::ZERO, |peer| async move {
+        let now = now_unix_secs();
+        let at = |s: u64| nextgcore_sbi::datetime::epoch_to_rfc3339(now + s);
+        let mut body = peer.body(vec![event("UE_MOBILITY", &[UE1])]);
+        body["eventsRepInfo"] = json!({ "maxReportNbr": 2, "monDur": at(100) });
+        let uri = subscribed(&body).await;
+        // Only the NEF counts, or a PUT could not raise the maximum.
+        assert!(!peer.of("POST", "/n")[0]
+            .1
+            .to_string()
+            .contains("maxReports"));
+        let leg = leg_of(&uri, "UE_MOBILITY", UE1);
+        report(&leg, at_tac("0001")).await;
+
+        body["eventsRepInfo"] = json!({ "maxReportNbr": 3, "monDur": at(200) });
+        assert_eq!(send("nwdaf", "PUT", &uri, Some(&body)).await.status, 200);
+        let path = leg.southbound.as_ref().unwrap().delete_path.clone();
+        let asked = peer.of("PATCH", &path);
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].1.to_string().contains(&at(200)), "{asked:?}");
+        // A sooner end is the NEF's to keep.
+        body["eventsRepInfo"] = json!({ "maxReportNbr": 3, "monDur": at(150) });
+        assert_eq!(send("nwdaf", "PUT", &uri, Some(&body)).await.status, 200);
+        assert_eq!(peer.of("PATCH", &path).len(), 1);
+        let kept = leg_of(&uri, "UE_MOBILITY", UE1);
+        assert_eq!((&kept.id, kept.expires_at), (&leg.id, Some(now + 150)));
+        assert_eq!((peer.subscribes(), peer.deletes().len()), (1, 0));
+
+        // The maximum counts from the PUT.
+        for n in 2..=4 {
+            assert_eq!(send("nwdaf", "GET", &uri, None).await.status, 200, "{n}");
+            report(&leg, at_tac("0002")).await;
+        }
+        assert_eq!(send("nwdaf", "GET", &uri, None).await.status, 404);
+        peer.notified("/consumer/one", 4).await;
+    });
+}
+
+/// A producer that does not take the later end: the PUT fails and changes nothing.
+#[test]
+fn a_put_that_a_producer_does_not_extend_changes_nothing() {
+    with_peer(Duration::ZERO, |peer| async move {
+        let now = now_unix_secs();
+        let until =
+            |s: u64| json!({ "monDur": nextgcore_sbi::datetime::epoch_to_rfc3339(now + s) });
+        let mut body = peer.body(vec![event("UE_MOBILITY", &[STUCK])]);
+        body["eventsRepInfo"] = until(100);
+        let uri = subscribed(&body).await;
+        let mut later = peer.body(vec![event("UE_MOBILITY", &[STUCK, UE1])]);
+        later["eventsRepInfo"] = until(200);
+        let refused = send("nwdaf", "PUT", &uri, Some(&later)).await;
+        assert_eq!(refused.status, 503);
+        assert_eq!(json_of(&send("nwdaf", "GET", &uri, None).await), body);
+        let left = legs(&uri);
+        assert_eq!((left.len(), left[0].expires_at), (1, Some(now + 100)));
+        assert_eq!((peer.subscribes(), peer.deletes().len()), (2, 1));
+        report(&left[0], at_tac("0001")).await;
+        peer.notified("/consumer/one", 1).await;
+    });
+}
+
+/// The leg for `supi` of the create or PUT under way, once its producer has answered.
+async fn leg_under_way(supi: &str) -> NefMonitoringSubscription {
+    for _ in 0..200 {
+        let all = nef_self().read().unwrap().subscriptions_live();
+        let is = |l: &NefMonitoringSubscription| {
+            l.southbound.is_some() && supi_of(l).as_deref() == Some(supi)
+        };
+        if let Some(leg) = all.into_iter().find(is) {
+            return leg;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("no leg");
+}
+
+/// What a new leg reports before its create or PUT is finished comes after it, once, and
+/// not at all when the create or PUT fails. The old leg reports all the time.
+#[test]
+fn reports_during_a_change_are_held() {
+    with_peer(Duration::from_millis(300), |peer| async move {
+        let body = peer.body(vec![event("UE_MOBILITY", &[UE1, UE2])]);
+        let during = async {
+            report(&leg_under_way(UE1).await, at_tac("0001")).await;
+            peer.notified("/consumer/one", 0).await;
+        };
+        let (created, ()) = tokio::join!(send("nwdaf", "POST", COLLECTION, Some(&body)), during);
+        assert_eq!(created.status, 201);
+        let uri = created.http.get_header("location").unwrap().clone();
+        peer.notified("/consumer/one", 1).await;
+
+        let third = "imsi-001010000003021";
+        for (last, status, more) in [(REFUSED, 500, 0), ("imsi-001010000003022", 200, 1)] {
+            let mut new = peer.body(vec![event("UE_MOBILITY", &[UE1, third, last])]);
+            let path = format!("/consumer/{status}");
+            new["notifUri"] = json!(format!("{}{path}", peer.uri));
+            let before = peer.of("POST", "/consumer/one").len();
+            let during = async {
+                report(&leg_under_way(third).await, at_tac("0002")).await;
+                report(&leg_of(&uri, "UE_MOBILITY", UE1), at_tac("0003")).await;
+                peer.notified("/consumer/one", before + 1).await;
+                peer.notified(&path, 0).await;
+            };
+            let (put, ()) = tokio::join!(send("nwdaf", "PUT", &uri, Some(&new)), during);
+            assert_eq!(put.status, status);
+            peer.notified("/consumer/one", before + 1).await;
+            peer.notified(&path, more).await;
+        }
+    });
+}
+
+/// A leg whose last report comes during the PUT that would keep it is made again.
+#[test]
+fn a_leg_that_ends_during_a_put_is_made_again() {
+    with_peer(Duration::from_millis(150), |peer| async move {
+        let mut body = peer.body(vec![event("UE_MOBILITY", &[UE1, UE2])]);
+        body["eventsSubs"][0]["eventRepInfo"] = json!({ "maxReportNbr": 1 });
+        let uri = subscribed(&body).await;
+        let first = leg_of(&uri, "UE_MOBILITY", UE1);
+        let third = "imsi-001010000003021";
+        let new = peer.body(vec![event("UE_MOBILITY", &[UE1, UE2, third])]);
+        let during = async {
+            // The producer has been asked, and does not answer yet.
+            while peer.subscribes() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            report(&first, at_tac("0001")).await;
+        };
+        let (put, ()) = tokio::join!(send("nwdaf", "PUT", &uri, Some(&new)), during);
+        assert_eq!(put.status, 200);
+        assert_eq!((peer.subscribes(), legs(&uri).len()), (4, 3));
+        assert_ne!(leg_of(&uri, "UE_MOBILITY", UE1).id, first.id);
+        report(&leg_of(&uri, "UE_MOBILITY", UE1), at_tac("0002")).await;
+        peer.notified("/consumer/one", 2).await;
+    });
+}
+
+/// Of what one change holds there is a limit, and the oldest go first.
+#[test]
+fn what_is_held_is_limited() {
+    let mut c = NefContext::new();
+    c.init(16, 16);
+    let sub = NnefSubscription::new(None, json!({}));
+    let id = sub.id.clone();
+    let of = NnefLeg::new(&id, UE_MOBILITY, sub.change);
+    c.nnef_insert(sub);
+    for n in 0..300 {
+        assert_eq!(c.nnef_hold(&of, "leg", json!(n)), None);
+    }
+    let NnefCommit::Done(held) = c.nnef_commit(&id, &NnefChange::default()) else {
+        panic!("not done");
+    };
+    assert_eq!((held.len(), &held[0].1), (256, &json!(44)));
+    assert_eq!(c.nnef_hold(&of, "leg", json!(300)), Some(json!(300)));
 }
 
 /// Two PUTs at once come one after the other: the last one's events are there, once.
@@ -881,6 +1074,13 @@ fn live(mut sub: NefMonitoringSubscription, name: &str) -> NefMonitoringSubscrip
     sub
 }
 
+fn shown_as_wanted(supi: &str) -> Wanted {
+    let body = json!({
+        "eventsSubs": [event("UE_MOBILITY", &[supi])], "notifUri": "http://c/n", "notifId": "n",
+    });
+    Wanted::of_body(&body, 0).unwrap()
+}
+
 /// The state file keeps a subscription with its legs, but not what a create has not
 /// finished. A record from before #3019 is served under its old id; a leg whose
 /// subscription is not in the file is dropped, and its producer subscription owed a DELETE.
@@ -917,19 +1117,28 @@ fn a_restart_keeps_the_subscriptions() {
     let empty = NnefSubscription::new(None, json!({}));
     let empty_id = empty.id.clone();
     before.nnef_insert(empty);
-    assert!(before.nnef_commit(&empty_id, json!({}), "corr", "http://c/n", &[]));
+    let commit = |id: &str, representation: &Value, made: Vec<String>| {
+        let change = NnefChange {
+            representation: representation.clone(),
+            made,
+            ..Default::default()
+        };
+        assert_eq!(before.nnef_commit(id, &change), NnefCommit::Done(vec![]));
+    };
+    commit(&empty_id, &json!({}), vec![]);
     let first = leg(
-        Some(NnefLeg::new(&done_id, UE_MOBILITY)),
+        Some(NnefLeg::new(&done_id, UE_MOBILITY, 1)),
         "first",
         supi.clone(),
     );
     let first_id = first.id.clone();
-    let old = leg(None, "old", supi);
+    let mut old = leg(None, "old", supi);
+    old.reports_left = Some(2);
     let old_gpsi = leg(None, "old-gpsi", json!({ "msisdn": "491700000001" }));
     let (old_id, gpsi_id) = (old.id.clone(), old_gpsi.id.clone());
     let lone = NnefLeg {
         uncommitted: false,
-        ..NnefLeg::new("lost", UE_MOBILITY)
+        ..NnefLeg::new("lost", UE_MOBILITY, 1)
     };
     for sub in [
         first,
@@ -938,15 +1147,19 @@ fn a_restart_keeps_the_subscriptions() {
         leg(Some(lone), "lone", json!({})),
         // Of a change that is not finished.
         leg(
-            Some(NnefLeg::new(&done_id, "UE_REACHABILITY")),
+            Some(NnefLeg::new(&done_id, "UE_REACHABILITY", 1)),
             "second",
             json!({}),
         ),
-        leg(Some(NnefLeg::new(&half_id, UE_MOBILITY)), "half", json!({})),
+        leg(
+            Some(NnefLeg::new(&half_id, UE_MOBILITY, 1)),
+            "half",
+            json!({}),
+        ),
     ] {
         before.subscription_insert(sub).unwrap();
     }
-    assert!(before.nnef_commit(&done_id, shown.clone(), "corr", "http://c/n", &[first_id]));
+    commit(&done_id, &shown, vec![first_id]);
 
     let mut after = NefContext::new();
     after.init(16, 16);
@@ -968,6 +1181,15 @@ fn a_restart_keeps_the_subscriptions() {
     conforms(&gpsi_shown, "NefEventExposureSubsc");
     assert_eq!(of(&gpsi_id), Some((owner, gpsi_shown, 1)));
     assert_eq!(after.subscription_count(), 3);
+    // Its producer counts its reports, so a PUT with another maximum makes it again.
+    let counted = |id: &str| after.nnef_legs(id)[0].nnef.clone().unwrap().limited_there;
+    assert_eq!((counted(&old_id), counted(&done_id)), (true, false));
+    let mut wanted = shown_as_wanted(UE1);
+    let leg = wanted.legs.remove(0);
+    let mut stored = after.nnef_legs(&done_id).remove(0);
+    assert!(leg.is(&stored));
+    stored.nnef.as_mut().unwrap().limited_there = true;
+    assert!(!leg.is(&stored));
     let owed: Vec<String> = southbound_reconcile::snapshot()
         .into_iter()
         .map(|s| s.subscription_id)

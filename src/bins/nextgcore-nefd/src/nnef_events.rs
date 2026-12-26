@@ -7,19 +7,24 @@
 //!
 //! - All the legs are made, or none is: an event that is not served, a UE the consumer may
 //!   not monitor or a producer that refuses fails the whole request.
-//! - A PUT makes the new legs first and removes the old ones after, so that a refused PUT
-//!   changes nothing. A leg that is the same before and after is kept.
+//! - A PUT makes the new legs, then changes the subscription in one step, and then removes
+//!   the legs that are left over. A refused PUT changes nothing. An event at a UE that was
+//!   there before keeps its leg, whatever its new limits, so none of its reports is lost or
+//!   sent twice.
+//! - What a new leg reports is held until the create or the PUT is finished.
 //! - When the NEF loses a leg for good (its producer dropped it, or never took it), the
 //!   whole subscription ends. TS 29.591 has no way to tell the consumer; its next GET is
 //!   answered 404, and never with an event that is no longer watched.
 
 use crate::context::{
-    nef_self, now_unix_secs, NefMonitoringSubscription, NnefLeg, NnefSubscription,
+    nef_self, now_unix_secs, NefMonitoringSubscription, NnefChange, NnefCommit, NnefLeg,
+    NnefSubscription,
 };
 use crate::report_limits::ReportLimits;
 use crate::{af_delivery, af_policy, southbound_reconcile, NorthboundApi};
 use nextgcore_sbi::message::{InvalidParam, ProblemDetails, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_internal_error, send_method_not_allowed, send_not_found};
+use nextgcore_sbi::sweep::{sweep, SweepLimits, Verdict};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
@@ -101,14 +106,14 @@ struct Leg {
 }
 
 impl Leg {
-    /// Whether `stored` is this leg already. One with a limit on its reports, or another
-    /// end, is made again: the producer counts and ends its own subscription too.
+    /// Whether `stored` is this leg already, with whatever limits. One whose reports the
+    /// producer counts cannot get another maximum, and is made again.
     fn is(&self, stored: &NefMonitoringSubscription) -> bool {
-        stored.nnef.as_ref().is_some_and(|l| l.event == self.event)
+        stored
+            .nnef
+            .as_ref()
+            .is_some_and(|l| l.event == self.event && !l.limited_there)
             && supi_of(stored).as_deref() == Some(self.supi.as_str())
-            && stored.reports_left.is_none()
-            && self.limits.max_reports.is_none()
-            && stored.expires_at == self.limits.expires_at
     }
 
     /// The request of the one monitoring handler.
@@ -172,6 +177,13 @@ impl Wanted {
             return Err(refusal(INCORRECT, "/notifUri", "must be an HTTP URI"));
         }
         let notif_id = mandatory_string(body, "notifId")?;
+        if present(body, "dataAccProfId").is_some() {
+            return Err(refusal(
+                OPTIONAL,
+                "/dataAccProfId",
+                "is not applied by this NEF",
+            ));
+        }
         let common = present(body, "eventsRepInfo");
         let (common_limits, common_shown) = reporting(common, "/eventsRepInfo", now)?;
 
@@ -366,12 +378,9 @@ fn reporting(info: Option<&Value>, at: &str, now: u64) -> Result<(ReportLimits, 
     // §4.2.2.2.2 and Table 5.1.7.3-1.
     let flag = present(info, "notifFlag");
     let mutes = flag.is_some_and(|flag| *flag != json!("ACTIVATE"));
-    if mutes || present(info, "notifFlagInstruct").is_some() {
-        let name = if mutes {
-            "notifFlag"
-        } else {
-            "notifFlagInstruct"
-        };
+    let other = ["notifFlagInstruct", "mutingSetting"];
+    let other = other.into_iter().find(|name| present(info, name).is_some());
+    if let Some(name) = mutes.then_some("notifFlag").or(other) {
         return Err(Refusal {
             status: 403,
             ..refusal(
@@ -381,8 +390,11 @@ fn reporting(info: Option<&Value>, at: &str, now: u64) -> Result<(ReportLimits, 
             )
         });
     }
-    if present(info, "immRep").is_some_and(|v| !v.is_boolean()) {
-        return wrong("immRep", "must be a boolean");
+    if present(info, "immRep").is_some_and(|v| *v != json!(false)) {
+        return wrong(
+            "immRep",
+            "must be false: this NEF has no report to answer with",
+        );
     }
     if let Some(count) = present(info, "maxReportNbr") {
         match count.as_u64() {
@@ -470,25 +482,26 @@ async fn create(request: &SbiRequest) -> SbiResponse {
 
 async fn create_accepted(wanted: Wanted, caller: Option<String>) -> SbiResponse {
     let sub = NnefSubscription::new(caller.clone(), wanted.representation.clone());
-    let id = sub.id.clone();
+    let (id, change) = (sub.id.clone(), sub.change);
     match nef_self().read() {
         Ok(c) => c.nnef_insert(sub),
         Err(_) => return send_internal_error("NEF context lock poisoned"),
     }
-    let made = match establish(&id, &wanted, &wanted.legs, caller).await {
+    let made = match establish(&id, change, &wanted, &wanted.legs, caller).await {
         Ok(made) => made,
         Err(refused) => {
             remove(&id).await;
             return refused;
         }
     };
-    if !commit(&id, &wanted, &made) {
+    let legs = made.len();
+    if commit(&id, &wanted, Vec::new(), made) != Committed::Done {
         remove(&id).await;
         return send_internal_error("the subscription ended while it was made");
     }
     log::info!(
         "Nnef_EventExposure subscription created: id={id}, {} producer subscription(s)",
-        made.len()
+        legs
     );
     SbiResponse::with_status(201)
         .with_header("Location", location(&id))
@@ -505,6 +518,7 @@ fn location(id: &str) -> String {
 #[allow(clippy::result_large_err)] // answered at once
 async fn establish(
     id: &str,
+    change: u64,
     wanted: &Wanted,
     legs: &[Leg],
     caller: Option<String>,
@@ -512,7 +526,7 @@ async fn establish(
     let mut made = Vec::with_capacity(legs.len());
     for leg in legs {
         let request = carrying(leg.as_t8(&wanted.notif_uri));
-        let part = (NnefLeg::new(id, leg.event), leg.limits);
+        let part = (NnefLeg::new(id, leg.event, change), leg.limits);
         let answer = crate::handle_monitoring_subscription_create_inner(
             &wanted.notif_id,
             &request,
@@ -532,22 +546,45 @@ async fn establish(
     Ok(made)
 }
 
-/// Record that `id` now has what is `wanted`, with exactly the legs `legs`. False when the
-/// subscription has ended meanwhile.
-fn commit(id: &str, wanted: &Wanted, legs: &[String]) -> bool {
-    let done = nef_self().read().is_ok_and(|c| {
-        let representation = wanted.representation.clone();
-        c.nnef_commit(
-            id,
-            representation,
-            &wanted.notif_id,
-            &wanted.notif_uri,
-            legs,
-        )
-    });
-    // Its last report may have gone out while it was made.
-    leg_finished(id);
-    done
+/// [`NnefCommit`], with what was held sent.
+#[derive(Debug, PartialEq, Eq)]
+enum Committed {
+    Done,
+    LegEnded,
+    Gone,
+}
+
+/// The subscription `id` now is what is `wanted`: `kept` with their new limits, and `made`.
+fn commit(
+    id: &str,
+    wanted: &Wanted,
+    kept: Vec<(String, ReportLimits)>,
+    made: Vec<String>,
+) -> Committed {
+    let change = NnefChange {
+        representation: wanted.representation.clone(),
+        notif_id: wanted.notif_id.clone(),
+        notif_uri: wanted.notif_uri.clone(),
+        kept,
+        made,
+    };
+    let done = match nef_self().read() {
+        Ok(c) => c.nnef_commit(id, &change),
+        Err(_) => NnefCommit::Gone,
+    };
+    match done {
+        NnefCommit::Done(held) => {
+            for (leg, notification) in held {
+                let api = NorthboundApi::NnefEventExposure;
+                af_delivery::send(&leg, api, wanted.notif_uri.clone(), notification);
+            }
+            // The last report of the last leg may be among them.
+            leg_finished(id);
+            Committed::Done
+        }
+        NnefCommit::LegEnded => Committed::LegEnded,
+        NnefCommit::Gone => Committed::Gone,
+    }
 }
 
 /// The subscription `id` when `caller` may act on it, with its legs: the check of every
@@ -620,45 +657,136 @@ async fn replace_accepted(id: &str, wanted: Wanted, caller: Option<String>) -> S
     };
     let _turn = turn.lock().await;
     // As it is now, after another change.
-    let before = match own(id, caller.as_deref()) {
-        Ok((_, legs)) => legs,
-        Err(refused) => return refused,
-    };
-    let mut kept = Vec::new();
-    let mut new = Vec::new();
-    for leg in &wanted.legs {
-        match before.iter().find(|stored| leg.is(stored)) {
-            Some(stored) => kept.push(stored.id.clone()),
-            None => new.push(leg.clone()),
-        }
+    if let Err(refused) = own(id, caller.as_deref()) {
+        return refused;
     }
-    let made = match establish(id, &wanted, &new, caller).await {
-        Ok(made) => made,
-        Err(refused) => {
+    let gone = || {
+        send_not_found(
+            &format!("Subscription {id} not found"),
+            Some("SUBSCRIPTION_NOT_FOUND"),
+        )
+    };
+    let begun = nef_self().read().ok().and_then(|c| c.nnef_begin(id));
+    let Some(change) = begun else {
+        return gone();
+    };
+    let mut made: Vec<(Leg, String)> = Vec::new();
+    // Again only when a leg to be kept comes to its end meanwhile, which each can do once.
+    loop {
+        let before = match nef_self().read() {
+            Ok(c) => c.nnef_legs(id),
+            Err(_) => return send_internal_error("NEF context lock poisoned"),
+        };
+        let mut old: Vec<NefMonitoringSubscription> = before
+            .into_iter()
+            .filter(|leg| leg.nnef.as_ref().is_some_and(|of| !of.uncommitted))
+            .collect();
+        let (mut kept, mut later, mut new) = (Vec::new(), Vec::new(), Vec::new());
+        for leg in &wanted.legs {
+            if made.iter().any(|(done, _)| done == leg) {
+                continue;
+            }
+            match old.iter().position(|stored| leg.is(stored)) {
+                Some(at) => {
+                    let stored = old.swap_remove(at);
+                    kept.push((stored.id.clone(), leg.limits));
+                    later.extend(put_off(stored, leg.limits.expires_at));
+                }
+                None => new.push(leg.clone()),
+            }
+        }
+        let ids =
+            |made: &[(Leg, String)]| made.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>();
+        let failed = match establish(id, change, &wanted, &new, caller.clone()).await {
+            Err(refused) => Some(refused),
+            Ok(established) => {
+                made.extend(new.into_iter().zip(established));
+                extend(later).await.err()
+            }
+        };
+        if let Some(refused) = failed {
+            remove_legs(&ids(&made)).await;
             leg_finished(id);
             return refused;
         }
-    };
-    let old: Vec<String> = before
-        .into_iter()
-        .map(|leg| leg.id)
-        .filter(|leg| !kept.contains(leg))
-        .collect();
-    let (n_kept, n_made) = (kept.len(), made.len());
-    kept.extend(made.iter().cloned());
-    if !commit(id, &wanted, &kept) {
-        remove_legs(&made).await;
-        return send_not_found(
-            &format!("Subscription {id} not found"),
-            Some("SUBSCRIPTION_NOT_FOUND"),
+        let n_kept = kept.len();
+        match commit(id, &wanted, kept, ids(&made)) {
+            Committed::LegEnded => continue,
+            Committed::Gone => {
+                remove_legs(&ids(&made)).await;
+                return gone();
+            }
+            Committed::Done => {}
+        }
+        let old: Vec<String> = old.into_iter().map(|leg| leg.id).collect();
+        remove_legs(&old).await;
+        log::info!(
+            "Nnef_EventExposure subscription {id} changed: {n_kept} kept, {} new, {} removed",
+            made.len(),
+            old.len()
         );
+        return shown(&wanted.representation);
     }
-    remove_legs(&old).await;
-    log::info!(
-        "Nnef_EventExposure subscription {id} changed: {n_kept} kept, {n_made} new, {} removed",
-        old.len()
-    );
-    shown(&wanted.representation)
+}
+
+/// `leg` with the end `until`, when its producer has been asked for a sooner one.
+fn put_off(
+    leg: NefMonitoringSubscription,
+    until: Option<u64>,
+) -> Option<NefMonitoringSubscription> {
+    let had = leg.expires_at?;
+    let longer = until.is_none_or(|until| until > had);
+    (longer && leg.southbound.is_some()).then_some(NefMonitoringSubscription {
+        expires_at: until,
+        ..leg
+    })
+}
+
+/// Ask the producers of `legs` to go on until the ends they have there. Longer than the
+/// subscription does no harm: the NEF ends it.
+#[allow(clippy::result_large_err)] // answered at once
+async fn extend(legs: Vec<NefMonitoringSubscription>) -> Result<(), SbiResponse> {
+    let legs: Vec<_> = legs
+        .into_iter()
+        .map(|leg| {
+            let southbound = leg.southbound.as_ref();
+            let base = southbound.and_then(producer_of).unwrap_or_default();
+            (base, leg)
+        })
+        .collect();
+    let n = legs.len();
+    let pass = sweep(limits(), legs, now_unix_secs, |base, leg, now| {
+        crate::refresh_one_leg(base, leg, now)
+    })
+    .await;
+    let done = pass
+        .done
+        .iter()
+        .map(|(_, leg)| leg.report.refreshed + leg.report.lapsed)
+        .sum::<usize>();
+    // One that is gone there has ended the subscription, which the commit sees.
+    if done == n {
+        return Ok(());
+    }
+    Err(crate::SouthboundOutcome::failure_response(
+        true,
+        "a producer did not take the new monDur",
+    ))
+}
+
+/// Where the producer subscription `leg` was made.
+fn producer_of(leg: &crate::SouthboundRef) -> Option<String> {
+    let base = leg.producer_base.clone();
+    base.or_else(|| crate::producer_uri(leg.producer))
+}
+
+/// The bounds of a pass over the producers of one subscription.
+fn limits() -> SweepLimits {
+    SweepLimits {
+        per_peer: 4,
+        global: 8,
+        budget: crate::refresh_pass_budget(),
+    }
 }
 
 async fn delete(id: &str, request: &SbiRequest) -> SbiResponse {
@@ -702,19 +830,12 @@ fn take(legs: &[String]) -> Vec<crate::SouthboundRef> {
 /// Send the DELETEs that [`take`] has recorded as owed. After one that fails the others at
 /// that producer are not tried here: [`southbound_reconcile`] sends them.
 async fn unsubscribe(southbound: Vec<crate::SouthboundRef>) {
-    use nextgcore_sbi::sweep::{sweep, SweepLimits, Verdict};
-    let limits = SweepLimits {
-        per_peer: 4,
-        global: 8,
-        budget: crate::refresh_pass_budget(),
-    };
-    let at = |leg: &crate::SouthboundRef| {
-        let base = leg.producer_base.clone();
-        base.or_else(|| crate::producer_uri(leg.producer))
-    };
-    let legs: Vec<_> = southbound.into_iter().map(|leg| (at(&leg), leg)).collect();
+    let legs: Vec<_> = southbound
+        .into_iter()
+        .map(|leg| (producer_of(&leg), leg))
+        .collect();
     sweep(
-        limits,
+        limits(),
         legs,
         || (),
         |uri, leg, ()| async move {
@@ -861,6 +982,8 @@ pub(crate) fn from_legacy(leg: &mut NefMonitoringSubscription) -> NnefSubscripti
         subscription: leg.id.clone(),
         event,
         uncommitted: false,
+        change: 0,
+        limited_there: leg.reports_left.is_some(),
     });
     NnefSubscription {
         id: leg.id.clone(),

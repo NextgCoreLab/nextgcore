@@ -1307,6 +1307,8 @@ async fn handle_monitoring_subscription_create_inner(
 
     // #3018: when the subscription ends by itself. TS 29.591 needs no such limit.
     let (nnef, nnef_limits) = nnef.unzip();
+    // #3019: a change of the subscription may raise the maximum, so only the NEF counts.
+    let ask_for_max = nnef.is_none();
     let limits = match api {
         NorthboundApi::NnefEventExposure => nnef_limits.unwrap_or_default(),
         NorthboundApi::T8MonitoringEvent => {
@@ -1496,7 +1498,10 @@ async fn handle_monitoring_subscription_create_inner(
         grant.location_filters(),
         amf_uri.is_some(),
     )
-    .map(|req| with_report_limit(req, &monitoring_type, limits.max_reports));
+    .map(|req| {
+        let max = limits.max_reports.filter(|_| ask_for_max);
+        with_report_limit(req, &monitoring_type, max)
+    });
 
     // Stored before the producer is asked: it may report at once, and with a maximum of
     // one report there is no second one (#3018).
@@ -2287,6 +2292,16 @@ async fn handle_producer_notification(
     }
     let destination = sub.notification_destination.clone();
     let (sub_id, api) = (sub.id.clone(), sub.northbound_api);
+    if let Some(leg) = &sub.nnef {
+        let mut held = |c: &NefContext| c.nnef_hold(leg, &sub_id, notification.take());
+        match ctx.read().ok().and_then(|c| held(&c)) {
+            Some(now) => notification = now,
+            None => {
+                nnef_events::leg_finished(&leg.subscription);
+                return SbiResponse::no_content();
+            }
+        }
+    }
     af_delivery::send(&sub_id, api, destination.clone(), notification);
     if let Some(cancellation) = cancellation {
         af_delivery::send(&sub_id, api, destination, cancellation);
