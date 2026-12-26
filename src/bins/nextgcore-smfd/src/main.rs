@@ -64,7 +64,8 @@ mod n4_build;
 mod n4_handler;
 mod n4_identity; // #797: the PFCP Node ID and CP F-SEID address
 mod n4_release; // #2658: N4 session deletions until the UPF confirms them
-mod n6_delay; // #1502: N6 delay measurement, provisioned over N4 association (TS 29.244 §5.33.8)
+mod n6_delay;
+mod ndp; // #2668: the SMF as the router of an IPv6 session // #1502: N6 delay measurement, provisioned over N4 association (TS 29.244 §5.33.8)
 use nextgcore_sbi::owner_binding; // #1860, on the shared #1865 helper
 mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
