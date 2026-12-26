@@ -3,6 +3,7 @@
 //! services (TS 23.501 §5.3.4.1.1).
 
 use super::*;
+use crate::context::RatType;
 use crate::gmm_handler::service_type;
 use crate::mobility_restrictions::Restrictions;
 use crate::operator_barring::{self, Bar};
@@ -94,6 +95,68 @@ impl NgapServer {
     pub(super) fn service_is_restricted(&self, amf_ue_ngap_id: u64, ue: &AmfUe) -> bool {
         self.emergency.emergency_context(amf_ue_ngap_id).is_none()
             && crate::mobility_restrictions::service_is_restricted(ue)
+    }
+
+    /// Whether the UE of `required` may not be handed over to the target: the selected TAI is
+    /// in a forbidden area, or its subscription restricts the RAT of the target or the EPC. "The
+    /// radio access network and the core network" execute the restrictions of a UE in
+    /// RRC_CONNECTED (TS 23.501 §5.3.4.1.1).
+    ///
+    /// A non-allowed area refuses no handover: it restricts services that are "not related to
+    /// mobility" (§5.3.4.1.1).
+    ///
+    /// The AMF ignores all restrictions "when there is an active PDU Session associated with
+    /// emergency service" (§5.16.4.3), and for a UE that is registered for emergency services.
+    pub(super) fn handover_is_restricted(
+        &self,
+        required: &crate::ngap_types::HandoverRequired,
+    ) -> bool {
+        use crate::ngap_types::{GlobalRanNodeId, HandoverType, TargetId};
+        let ue_id = required.amf_ue_ngap_id;
+        let Some(state) = self.ue_auth_state.get(ue_id) else {
+            return false;
+        };
+        let ue = &state.amf_ue;
+        let restrictions = Restrictions::of(ue.am_data.as_ref());
+        let (is_restricted, target) = match (required.handover_type, &required.target_id) {
+            (HandoverType::FivegsToEps, _) => (restrictions.refuses_eps(), "the EPS".to_string()),
+            (
+                _,
+                TargetId::TargetRanNodeId {
+                    global_ran_node_id,
+                    selected_tai,
+                },
+            ) => {
+                // The kind of node is all that the Target ID tells about the RAT. A restriction
+                // of satellite access or of unlicensed bands alone refuses nothing here.
+                let rat = match global_ran_node_id {
+                    GlobalRanNodeId::GlobalGnbId { .. } => RatType::Nr,
+                    GlobalRanNodeId::GlobalNgEnbId { .. } => RatType::Eutra,
+                };
+                let [a, b, c] = selected_tai.tai_tac;
+                let tac = u32::from_be_bytes([0, a, b, c]);
+                let refusal = restrictions.refusal(tac, rat, ue.redcap_indication);
+                (
+                    refusal.is_some(),
+                    format!("tracking area {tac:06x} over {rat:?}"),
+                )
+            }
+            (_, TargetId::TargetGlobalNgEnbId { .. }) => return false,
+        };
+        let is_for_emergency = || {
+            state.is_emergency()
+                || ue.unauthenticated_emergency
+                || self.emergency.emergency_context(ue_id).is_some()
+                || self.held_and_emergency_sessions(ue_id).1 != 0
+        };
+        if !is_restricted || is_for_emergency() {
+            return false;
+        }
+        log::warn!(
+            "UE {ue_id}: its subscription does not allow {target}: refusing the handover with \
+             ho-target-not-allowed (TS 23.501 §5.3.4.1.1)"
+        );
+        true
     }
 
     /// Refuse the registration update of a UE that may not be registered where it is now.
@@ -248,6 +311,7 @@ impl NgapServer {
             ran_ue_ngap_id,
             sm_pdu,
             GmmCause::RestrictedServiceArea,
+            None,
             ": the UE is in a non-allowed area",
         )
         .await?;

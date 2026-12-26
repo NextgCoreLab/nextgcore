@@ -2606,6 +2606,12 @@ fn gprs_timer3_minutes(minutes: u8) -> u8 {
 /// Default 5GSM back-off timer applied to congestion rejections (10 minutes).
 const DEFAULT_BACK_OFF_MINUTES: u8 = 10;
 
+/// The back-off timer with #38 "network failure", a GPRS timer 3: 10 s (unit 2 s, value 5).
+/// #38 stands for a fault that passes, of the UDM, the PCF or this SMF. The UE bars nothing
+/// after it without a timer, but it is not told to ask again either (TS 24.501 §6.2.12,
+/// §6.4.1.4.3 c)), and one that does not would stay without the session (#3518).
+const NETWORK_FAILURE_BACK_OFF: u8 = (0b011 << 5) | 5;
+
 /// Build a PDU Session Establishment Reject with a 5GSM cause
 /// (TS 24.501 §8.3.3 Table 8.3.3.1.1).
 ///
@@ -2671,11 +2677,15 @@ impl RejectTo {
 /// Whether the reject may carry a Back-off timer value IE (TS 24.501 §6.4.1.4.1):
 /// - not for #26, #67 or #69 to a UE configured for high priority access, or for an
 ///   emergency request: "the network shall not include a Back-off timer value IE";
+/// - not for #38 to an emergency request, which is not held back at all;
 /// - not, to a UE configured for high priority access, for a cause outside #26, #28,
 ///   #33, #39, #46, #50, #51, #54, #57, #58, #61, #67, #68, #69 and #86.
 fn back_off_allowed(cause_5gsm: u8, to: RejectTo) -> bool {
     let congestion = matches!(cause_5gsm, 26 | 67 | 69);
     if congestion && (to.high_priority_access || to.emergency) {
+        return false;
+    }
+    if cause_5gsm == gsm_cause::NETWORK_FAILURE && to.emergency {
         return false;
     }
     let hpa_exempt = matches!(
@@ -2705,17 +2715,19 @@ pub fn build_establishment_reject_ext(
         cause_5gsm,
     ];
 
-    // Back-off timer value (T3396, GPRS timer 3) for congestion causes.
-    if matches!(
-        cause_5gsm,
+    // Back-off timer value (GPRS timer 3): T3396 for congestion causes.
+    let back_off = match cause_5gsm {
         gsm_cause::INSUFFICIENT_RESOURCES
-            | gsm_cause::MISSING_OR_UNKNOWN_DNN
-            | gsm_cause::INSUFFICIENT_RESOURCES_FOR_SPECIFIC_SLICE
-    ) && back_off_allowed(cause_5gsm, to)
-    {
-        msg.push(0x37); // IEI: Back-off timer value (GPRS timer 3, TLV)
-        msg.push(0x01); // length
-        msg.push(gprs_timer3_minutes(DEFAULT_BACK_OFF_MINUTES));
+        | gsm_cause::MISSING_OR_UNKNOWN_DNN
+        | gsm_cause::INSUFFICIENT_RESOURCES_FOR_SPECIFIC_SLICE => {
+            Some(gprs_timer3_minutes(DEFAULT_BACK_OFF_MINUTES))
+        }
+        gsm_cause::NETWORK_FAILURE => Some(NETWORK_FAILURE_BACK_OFF),
+        _ => None,
+    };
+    if let Some(timer) = back_off.filter(|_| back_off_allowed(cause_5gsm, to)) {
+        // IEI, length, value.
+        msg.extend_from_slice(&[0x37, 0x01, timer]);
     }
 
     // Allowed SSC mode (type-1 IE: IEI nibble 0xF | bitmap in the low nibble).
@@ -2922,14 +2934,16 @@ mod tests {
         };
         let has_back_off =
             |cause, to| build_establishment_reject_ext(5, 2, cause, None, to).len() > 5;
-        for cause in [26, 27, 69] {
+        for cause in [26, 27, 38, 69] {
             assert!(
                 has_back_off(cause, RejectTo::default()),
                 "#{cause}, ordinary UE"
             );
             assert!(!has_back_off(cause, hpa), "#{cause}, high priority access");
         }
-        assert!(!has_back_off(26, emergency) && !has_back_off(69, emergency));
+        for cause in [26, 38, 69] {
+            assert!(!has_back_off(cause, emergency), "#{cause}, emergency");
+        }
         // #27 is outside the emergency rule (it names #26, #67, #69 only).
         assert!(has_back_off(27, emergency));
         assert_eq!(
@@ -3434,9 +3448,12 @@ mod tests {
                                   // GPRS timer 3: unit "1 minute" (101) | 10
         assert_eq!(msg[7] >> 5, 0b101);
         assert_eq!(msg[7] & 0x1F, 10);
-        // A non-congestion cause carries no back-off timer (byte-stable).
-        let plain = build_establishment_reject(5, 2, gsm_cause::NETWORK_FAILURE);
-        assert_eq!(plain, vec![0x2E, 5, 2, 0xC3, 38]);
+        // A fault that passes: 10 s (unit "2 seconds" (011) | 5).
+        let failure = build_establishment_reject(5, 2, gsm_cause::NETWORK_FAILURE);
+        assert_eq!(failure, vec![0x2E, 5, 2, 0xC3, 38, 0x37, 1, 0x65]);
+        // Another cause carries none (byte-stable).
+        let plain = build_establishment_reject(5, 2, gsm_cause::REQUEST_REJECTED_UNSPECIFIED);
+        assert_eq!(plain, vec![0x2E, 5, 2, 0xC3, 31]);
     }
 
     /// smfd-08: an SSC-mode-related reject carries the Allowed SSC mode IE

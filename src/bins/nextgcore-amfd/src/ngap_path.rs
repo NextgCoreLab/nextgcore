@@ -34,6 +34,7 @@ use crate::ngap_asn1;
 use crate::ngap_handler::{self, time_to_wait, NgapHandlerResult};
 use crate::ngap_sm::NgapFsm;
 use crate::sbi_path::{split_authority, AusfAuthentication, SessionSmf};
+use crate::smf_selection::{SelectedSmf, SessionToServe};
 use crate::timer::{AmfTimerConfigs, AmfTimerId};
 use authentication_result::AuthenticationResult;
 use eap_authentication::EapExchange;
@@ -393,6 +394,7 @@ mod guti;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
 mod location_reporting;
 mod mbs_broadcast;
+mod mobility_restriction_list;
 mod ng_interface;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
@@ -519,6 +521,8 @@ pub(crate) struct PendingContextTransfer {
     /// The PDU sessions that are not taken over, for the old AMF to release
     /// (`toReleaseSessionList`).
     to_release: Vec<u8>,
+    /// What this AMF tells the SMFs of the sessions (#3301).
+    own_updates: Arc<context_transfer::OwnUpdates>,
 }
 
 /// #1731: Namf_Communication_RegistrationStatusUpdate toward the old AMF of
@@ -545,6 +549,11 @@ pub(crate) struct PendingContextTransfer {
 /// [`MAX_SETTLE_RESENDS`]. The lane key's host is normalised
 /// ([`normalise_peer_host`]), so two spellings of one AMF share one lane.
 ///
+/// #3301: a NOT_TRANSFERRED makes the old AMF tell the SMFs that it serves the UE. This AMF
+/// may be telling them the same about itself, so the NOT_TRANSFERRED waits for the end of
+/// that, a limited time ([`context_transfer::OWN_UPDATES_WAIT`]). It holds the lane then: no
+/// later status about the context goes out before it either.
+///
 /// Returns the task, which only the tests use.
 fn spawn_registration_status_update(
     pending: PendingContextTransfer,
@@ -558,8 +567,12 @@ fn spawn_registration_status_update(
         pending.peer_port,
         pending.presented.to_context_id(),
     ));
+    let own_updates = (!transferred).then(|| pending.own_updates.give_up());
     Some(handle.spawn(Box::pin(async move {
         let _turn = ticket.lane.lock().await;
+        if let Some(ended) = own_updates {
+            ended.await;
+        }
         if !ticket.is_latest() {
             log::debug!(
                 "[{}] RegistrationStatusUpdate ({}) to {}:{} superseded by a later outcome \
@@ -648,15 +661,15 @@ const STATUS_UPDATE_SETTLE: std::time::Duration = std::time::Duration::from_mill
     2 * crate::sbi_path::REGISTRATION_STATUS_UPDATE_TIMEOUT.as_millis() as u64,
 );
 
-/// #1857: whether a failed RegistrationStatusUpdate was answered by the old AMF
-/// (so it did not apply it, and will not later): a non-2xx other than 502, 503 or
-/// 504, which an SCP or proxy answers for a request it could not deliver
-/// (TS 29.500 §6.10).
+/// #1857: whether a failed RegistrationStatusUpdate was answered by the old AMF for good
+/// (so it did not apply it, and will not later): a non-2xx other than a 5xx, of which
+/// an SCP or proxy answers 502, 503 or 504 for a request it could not deliver
+/// (TS 29.500 §6.10), or a 429. After those the update is sent again.
 fn answered_by_the_peer(e: &crate::sbi_path::SbiError) -> bool {
     matches!(
         e,
         crate::sbi_path::SbiError::PeerStatus { status, .. }
-            if !matches!(*status, 502..=504)
+            if !matches!(*status, 429 | 500..=599)
     )
 }
 
@@ -833,6 +846,15 @@ impl Drop for StatusUpdateTicket {
         {
             lanes.remove(&self.key);
         }
+    }
+}
+
+/// The AMF is about to stop: the old AMFs hear what became of the moves that have ended
+/// (#3301), as far as they answer.
+async fn status_updates_sent() {
+    let end = Instant::now() + crate::sbi_path::REGISTRATION_STATUS_UPDATE_TIMEOUT;
+    while !status_update_lanes().is_empty() && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -1641,6 +1663,8 @@ pub struct UeNasContext {
     /// The UE does not know the service area restriction in use: a Configuration Update
     /// Command tells it (TS 23.501 §5.3.4.1.2).
     service_area_owed: bool,
+    /// The Mobility Restriction List that the UE's NG-RAN node has, `None` without one.
+    gnb_restrictions: Option<crate::mobility_restriction_list::MobilityRestrictionList>,
     /// The UE's pending 5G-GUTI was seen in clear: it is not given to the UE again
     /// (TS 33.501 §6.12.3).
     pending_guti_in_clear: bool,
@@ -2071,6 +2095,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         initial_context_setup_request_sent,
         initial_context_setup_response_received,
         ics_requested_psis,
+        gnb_restrictions,
         registration_accept_sent,
         registration_session_ies,
         registration_follow_on,
@@ -2100,6 +2125,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.initial_context_setup_request_sent = initial_context_setup_request_sent;
     live.initial_context_setup_response_received = initial_context_setup_response_received;
     live.ics_requested_psis = ics_requested_psis;
+    live.gnb_restrictions = gnb_restrictions;
     live.registration_accept_sent = registration_accept_sent;
     live.registration_session_ies = registration_session_ies;
     live.registration_follow_on = registration_follow_on;
@@ -2350,6 +2376,7 @@ impl UeNasContext {
             peers_stale: false,
             guti_reallocation_owed: false,
             service_area_owed: false,
+            gnb_restrictions: None,
             pending_guti_in_clear: false,
             location_evaluated: None,
             secure_exchange: false,
@@ -2703,6 +2730,9 @@ pub struct NgapServer {
     /// preparation was cancelled or superseded answering late -- is ignored, so it can
     /// neither command the source nor bring back that target's session transfers.
     handover_pending_target: HashMap<u64, u64>,
+    /// The Mobility Restriction List that the target of a handover got, by UE. It is the one
+    /// of the UE's NG-RAN node once the UE has arrived.
+    handover_restrictions: HashMap<u64, crate::mobility_restriction_list::MobilityRestrictionList>,
     /// The PDU sessions an intra-5GS HandoverRequest offered the target, per UE (#804,
     /// #964): the sessions a cancel or failure tells the SMF CANCELLED.
     handover_prepared_psis: HashMap<u64, Vec<u8>>,
@@ -3458,6 +3488,26 @@ fn establishment_reject_insufficient_resources(psi: u8, pti: u8) -> Vec<u8> {
     reject
 }
 
+/// The PDU SESSION ESTABLISHMENT REJECT (TS 24.501 §8.3.3) an SMF gave with its refusal `e`,
+/// when it answers the request of PDU session `psi` with the transaction `pti` (#3518).
+fn smf_establishment_reject(e: &crate::sbi_path::SbiError, psi: u8, pti: u8) -> Option<Vec<u8>> {
+    let crate::sbi_path::SbiError::SmfRefused { n1: Some(n1), .. } = e else {
+        return None;
+    };
+    // The header and the mandatory 5GSM cause.
+    (n1.len() >= 5 && n1[..4] == [0x2E, psi, pti, 0xC3]).then(|| n1.clone())
+}
+
+/// The back-off timer with 5GMM #91 for a DNN that no SMF serves in the slice now (#2813).
+/// Without one the UE would not ask for the DNN again until it is switched off (TS 24.501
+/// §6.4.1.4.3 b)), also after an SMF for it is back. 32 to 62 s in steps of 2 s, at random, so
+/// that the UEs do not all come back at once.
+fn no_smf_for_dnn_back_off() -> nextgcore_nas::common::types::GprsTimer3 {
+    use nextgcore_nas::common::types::GprsTimer3;
+    let random = uuid::Uuid::new_v4().as_bytes()[0] & 0x0F;
+    GprsTimer3::new(GprsTimer3::UNIT_2_SECONDS, 0x10 | random)
+}
+
 /// What [`NgapServer::take_contextless_ue_id`] found (#758).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContextlessLookup {
@@ -3660,6 +3710,7 @@ impl NgapServer {
             handover_target_assoc: HashMap::new(),
             handover_target_transfers: HashMap::new(),
             handover_pending_target: HashMap::new(),
+            handover_restrictions: HashMap::new(),
             handover_prepared_psis: HashMap::new(),
             pending_source_releases: Vec::new(),
             handover_source_hold: handover_source_hold_from_env(),
@@ -3908,6 +3959,7 @@ impl NgapServer {
         // a changed subscribed UE-AMBR (#1776, TS 23.502 §4.5.1). Dormant when none.
         self.process_ue_ambr_modifications().await;
         self.process_service_area_updates().await;
+        self.process_smf_corrections();
         self.process_waiting_as_keys().await;
         self.process_location_reporting().await;
     }
@@ -9421,6 +9473,8 @@ impl NgapServer {
         );
         let ue_ambr = (state.amf_ue.ue_ambr.downlink > 0 || state.amf_ue.ue_ambr.uplink > 0)
             .then_some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink));
+        let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
+        let restrictions = state.take_restrictions_for_setup(restrictions);
         let ics = {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -9433,6 +9487,7 @@ impl NgapServer {
                 &kgnb,
                 Some(protected),
                 ue_ambr,
+                restrictions.as_ref(),
                 crate::am_policy::rfsp(&state.amf_ue),
                 sessions,
             )
@@ -9762,8 +9817,15 @@ impl NgapServer {
         ul_count: u32,
     ) -> Result<()> {
         state.sessions_moved_in = None;
-        // The UE is here, whatever AMF asked for its context before.
-        state.amf_ue.moving_away = None;
+        // The UE is here, whatever AMF asked for its context before. An SMF can have that AMF
+        // as the serving one (#3301). When it says that the move failed, they are told again:
+        // its own updates may still have been under way.
+        if state.amf_ue.moving_away.take().is_some() && state.amf_ue.smfs_to_correct != 0 {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.smf_correction_add(amf_ue_ngap_id, state.amf_ue.smfs_to_correct);
+        }
+        state.amf_ue.served_elsewhere = false;
         state.amf_ue.handed_over_event_subscriptions.clear();
         // TS 33.501 §6.12.3: a new 5G-GUTI in every registration procedure. An initial
         // registration has its own already.
@@ -9829,8 +9891,12 @@ impl NgapServer {
             // message on the connection reports nothing, and a failed send keeps it.
             let from_cm_idle = state.left_cm_idle;
             // The Initial Context Setup carries the Allowed NSSAI itself.
-            let tell_gnb = std::mem::take(&mut state.gnb_owes_slices)
+            let tell_slices = std::mem::take(&mut state.gnb_owes_slices)
                 && state.initial_context_setup_request_sent;
+            let tell_gnb = tell_slices
+                || self
+                    .restrictions_owed_to_gnb(amf_ue_ngap_id, &state)
+                    .is_some();
             if !state.initial_context_setup_request_sent {
                 // A new NG connection: the UE came back from CM-IDLE (#609 resume),
                 // so the gNB holds no UE context and no AS security for it. The
@@ -9863,18 +9929,22 @@ impl NgapServer {
                 .await?;
             } else if tell_gnb {
                 // Of the messages that can carry the Accept only a DOWNLINK NAS TRANSPORT
-                // replaces the gNB's Allowed NSSAI (TS 38.413 §8.6.2.2), so it goes first.
-                let allowed = state.amf_ue.allowed_nssai.clone();
+                // replaces the gNB's Allowed NSSAI and Mobility Restriction List (TS 38.413
+                // §8.6.2.2), so it goes first.
+                let allowed = if tell_slices {
+                    state.amf_ue.allowed_nssai.clone()
+                } else {
+                    Vec::new()
+                };
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                match crate::ngap_asn1::build_downlink_nas_transport_with_slices_asn1(
+                self.send_nas_with_restrictions(
+                    association_id,
                     amf_ue_ngap_id,
                     ran_ue_ngap_id,
                     &protected,
                     &allowed,
-                ) {
-                    Some(pdu) => self.send_to_association(association_id, &pdu).await?,
-                    None => log::error!("Failed to build the Registration Accept's transport"),
-                }
+                )
+                .await?;
                 self.send_setup_requests_carrying(
                     association_id,
                     amf_ue_ngap_id,
@@ -10067,6 +10137,8 @@ impl NgapServer {
         // Registration Accept as the NAS-PDU, with the user planes of the sessions that came
         // from another AMF and that the UE asked for.
         let sessions = reconciled.map(|r| r.activated).unwrap_or_default();
+        let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
+        let restrictions = state.take_restrictions_for_setup(restrictions);
         let ics = {
             let ctx_arc = crate::context::amf_self();
             // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`,
@@ -10082,6 +10154,7 @@ impl NgapServer {
                 &kgnb,
                 Some(&protected),
                 ue_ambr,
+                restrictions.as_ref(),
                 crate::am_policy::rfsp(&state.amf_ue),
                 &sessions,
             )
@@ -11571,6 +11644,13 @@ impl NgapServer {
         let Some(protected) = self.protect_nas(amf_ue_ngap_id, &accept) else {
             return Ok(());
         };
+        let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
+        let restrictions = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| {
+                s.take_restrictions_for_setup(restrictions)
+            })
+            .flatten();
         let ics = {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -11583,6 +11663,7 @@ impl NgapServer {
                 &kgnb,
                 Some(&protected),
                 ue_ambr,
+                restrictions.as_ref(),
                 crate::am_policy::rfsp(&state.amf_ue),
                 &sessions,
             )
@@ -12318,7 +12399,13 @@ impl NgapServer {
             return Ok(());
         };
         let ngap_pdu = self
-            .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
+            .send_nas_with_restrictions(
+                association_id,
+                amf_ue_ngap_id,
+                ran_ue_ngap_id,
+                &protected,
+                &[],
+            )
             .await?;
         // Armed only once the command has been HANDED TO THE TRANSPORT: a timer
         // supervising a message that never left would abort a procedure that never
@@ -14742,6 +14829,7 @@ impl NgapServer {
                                 ran_ue_ngap_id,
                                 sm_pdu,
                                 cause,
+                                None,
                                 why,
                             )
                             .await;
@@ -16379,12 +16467,14 @@ impl NgapServer {
             ran_ue_ngap_id,
             sm_pdu,
             GmmCause::PayloadWasNotForwarded,
+            None,
             why,
         )
         .await
     }
 
-    /// Send the UE its 5GSM message back with `cause`.
+    /// Send the UE its 5GSM message back with `cause`, and the back-off timer the cause has.
+    #[allow(clippy::too_many_arguments)]
     async fn answer_not_forwarded(
         &mut self,
         association_id: u64,
@@ -16392,6 +16482,7 @@ impl NgapServer {
         ran_ue_ngap_id: u32,
         sm_pdu: &[u8],
         cause: GmmCause,
+        back_off: Option<nextgcore_nas::common::types::GprsTimer3>,
         why: &str,
     ) -> Result<()> {
         let psi = sm_pdu[1];
@@ -16405,7 +16496,7 @@ impl NgapServer {
             crate::gmm_handler::payload_container_type::N1_SM_INFORMATION,
             sm_pdu,
             Some(cause),
-            None,
+            back_off,
         )
         .unwrap_or_default();
         if let Some(protected) = self.protect_nas(amf_ue_ngap_id, &plain) {
@@ -16598,11 +16689,17 @@ impl NgapServer {
         let dnn = p.dnn_override.clone();
         let generation = p.generation;
         let pinned_smf = p.smf.clone();
+        let emergency = is_emergency_request_type(p.request_type);
+        let session = SessionToServe {
+            s_nssai: p.s_nssai.clone(),
+            dnn: p.dnn_override.clone(),
+            tai: state.amf_ue.nr_tai.clone(),
+            non_3gpp: state.amf_ue.access_type == 2,
+        };
         // The session is not in the context yet, so its DNN says nothing.
         let priority = crate::sbi_path::higher_priority(
             state.sbi_priority(),
-            is_emergency_request_type(p.request_type)
-                .then(crate::sbi_path::emergency_message_priority),
+            emergency.then(crate::sbi_path::emergency_message_priority),
         );
         log::info!(
             "UE {amf_ue_ngap_id}: CreateSMContext for PDU session establishment PSI={psi} on \
@@ -16619,29 +16716,31 @@ impl NgapServer {
                 with_priority(priority, async move {
                     // #2058: the emergency session's own SMF (where its instance is now,
                     // #2309), else a selection.
-                    let smf = match pinned_smf {
+                    let selected = match pinned_smf {
                         Some(smf) => {
                             let d = smf.dial().await;
-                            (d.host, d.port)
+                            Ok(SelectedSmf::at((d.host, d.port)))
                         }
-                        None => crate::sbi_path::resolve_nf_endpoint_async(
-                            crate::sbi_path::SbiServiceType::NsmfPdusession,
-                        )
-                        .await
-                        .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777)),
+                        None => crate::smf_selection::select(session, emergency).await,
                     };
-                    let result = crate::sbi_path::call_smf_create_sm_context(
-                        &smf.0,
-                        smf.1,
-                        psi,
-                        sst,
-                        sd,
-                        dnn.as_deref(),
-                        &sm_pdu,
-                        redcap_indication,
-                        &identity,
-                    )
-                    .await;
+                    let (smf, result) = match selected {
+                        Ok(smf) => {
+                            let result = crate::sbi_path::call_smf_create_sm_context(
+                                &smf,
+                                psi,
+                                sst,
+                                sd,
+                                dnn.as_deref(),
+                                &sm_pdu,
+                                redcap_indication,
+                                &identity,
+                            )
+                            .await;
+                            (smf.endpoint, result)
+                        }
+                        // Nothing was sent.
+                        Err(e) => ((String::new(), 0), Err(e)),
+                    };
                     Some(crate::sbi_offload::SbiOutcome::Establishment(
                         EstablishmentAttempt {
                             amf_ue_ngap_id,
@@ -17216,6 +17315,30 @@ impl NgapServer {
                 Ok(())
             }
             (Err(e), Some(p), Some((association_id, ran_ue_ngap_id))) => {
+                if let crate::sbi_path::SbiError::NoSmfServes { dnn } = e {
+                    // To wait would not help: the NRF has no such SMF either (#2813,
+                    // TS 24.501 §5.4.5.3.1 e)). The UE ignores a timer with #90
+                    // (§5.4.5.3.3 g) 6)).
+                    self.pending_establishments.remove(&key);
+                    let (cause, back_off) = match dnn {
+                        true => (
+                            GmmCause::DnnNotSupportedOrNotSubscribedInTheSlice,
+                            Some(no_smf_for_dnn_back_off()),
+                        ),
+                        false => (GmmCause::PayloadWasNotForwarded, None),
+                    };
+                    return self
+                        .answer_not_forwarded(
+                            association_id,
+                            a.amf_ue_ngap_id,
+                            ran_ue_ngap_id,
+                            &p.sm_pdu,
+                            cause,
+                            back_off,
+                            &format!(": {e}"),
+                        )
+                        .await;
+                }
                 let failing_over = smf_failing_over(&e);
                 if failing_over {
                     // #1101: this SMF asked to be replaced. Its endpoint sorts last in
@@ -17245,16 +17368,20 @@ impl NgapServer {
                     );
                     return Ok(());
                 }
-                // An SMF answered and refused: as for a first attempt, 5GSM #26, with a
-                // back-off timer so the UE asks again (TS 24.501 §6.4.1.4.3).
+                // An SMF answered and refused: the UE gets its reject, with its cause
+                // (#3518). Without one: 5GSM #26, with a back-off timer so the UE asks
+                // again (TS 24.501 §6.4.1.4.3).
                 self.pending_establishments.remove(&key);
-                log::warn!(
-                    "SMF SM Context Create failed ({e}); rejecting PSI={} with 5GSM #26 and a \
-                     back-off timer",
-                    a.psi
-                );
                 let pti = p.sm_pdu.get(2).copied().unwrap_or(0);
-                let reject = establishment_reject_insufficient_resources(a.psi, pti);
+                let reject = match smf_establishment_reject(&e, a.psi, pti) {
+                    Some(reject) => reject,
+                    None => establishment_reject_insufficient_resources(a.psi, pti),
+                };
+                log::warn!(
+                    "SMF SM Context Create failed ({e}); rejecting PSI={} with 5GSM #{}",
+                    a.psi,
+                    reject[4]
+                );
                 self.send_n1_sm_to_ue(
                     association_id,
                     a.amf_ue_ngap_id,
@@ -20293,6 +20420,7 @@ impl NgapServer {
     /// DL tunnel of a target the UE never reached.
     fn forget_handover_preparation(&mut self, amf_ue_ngap_id: u64) {
         self.handover_pending_target.remove(&amf_ue_ngap_id);
+        self.handover_restrictions.remove(&amf_ue_ngap_id);
         self.handover_prepared_psis.remove(&amf_ue_ngap_id);
         self.ho_preparations.remove(&amf_ue_ngap_id);
         self.ho_commands.remove(&amf_ue_ngap_id);
@@ -20516,13 +20644,20 @@ impl NgapServer {
                 required.handover_type
             );
             // Local cleanup, the same state HandoverCancel drops, done BEFORE the failure
-            // is sent (`refuse_inter_system_preparation`): a relay target and any
+            // is sent (`refuse_handover_preparation`): a relay target and any
             // per-session transfers left from an earlier preparation for this UE, so a
             // later Uplink RAN Status Transfer cannot follow them to a gNB this UE is not
             // moving to; and a preparation still in progress is cancelled at its target and
             // SMFs (#1043 review follow-up), as every other refusal does.
             return self
-                .refuse_inter_system_preparation(association_id, &required, cause)
+                .refuse_handover_preparation(association_id, &required, cause)
+                .await;
+        }
+
+        if self.handover_is_restricted(&required) {
+            let cause = crate::ngap_types::CauseRadioNetwork::HoTargetNotAllowed;
+            return self
+                .refuse_handover_preparation(association_id, &required, cause)
                 .await;
         }
 
@@ -20630,7 +20765,7 @@ impl NgapServer {
                  not hold",
                 required.amf_ue_ngap_id
             );
-            self.refuse_inter_system_preparation(
+            self.refuse_handover_preparation(
                 association_id,
                 required,
                 crate::ngap_types::CauseRadioNetwork::UnknownLocalUeNgapId,
@@ -20649,7 +20784,7 @@ impl NgapServer {
                      Target Identification for an eNB the gNB did not name",
                     required.amf_ue_ngap_id
                 );
-                self.refuse_inter_system_preparation(
+                self.refuse_handover_preparation(
                     association_id,
                     required,
                     crate::ngap_types::CauseRadioNetwork::HoTargetNotAllowed,
@@ -20716,7 +20851,7 @@ impl NgapServer {
                      its 5GS registration and PDU sessions.",
                     required.amf_ue_ngap_id
                 );
-                self.refuse_inter_system_preparation(
+                self.refuse_handover_preparation(
                     association_id,
                     required,
                     crate::ngap_types::CauseRadioNetwork::HoTargetNotAllowed,
@@ -20757,13 +20892,13 @@ impl NgapServer {
         }
     }
 
-    /// Answer a `HandoverPreparationFailure` for an inter-system preparation, with cleanup.
+    /// Answer a `HandoverPreparationFailure` for a preparation that does not start, with cleanup.
     ///
-    /// Factored out of the two sites that need it so the local cleanup cannot drift between
+    /// Factored out of the sites that need it so the local cleanup cannot drift between
     /// them: the relay target and any per-session transfers left from an earlier preparation are
     /// dropped BEFORE the failure is sent, so a failed send cannot leave a stale relay target
     /// that a later Uplink RAN Status Transfer would follow to a gNB this UE is not moving to.
-    async fn refuse_inter_system_preparation(
+    async fn refuse_handover_preparation(
         &mut self,
         association_id: u64,
         required: &crate::ngap_types::HandoverRequired,
@@ -21654,6 +21789,7 @@ impl NgapServer {
                 .collect()
         };
 
+        let restrictions = self.restrictions_for_target(&required, &state.amf_ue);
         let ho_request = crate::ngap_types::HandoverRequest {
             amf_ue_ngap_id: required.amf_ue_ngap_id,
             handover_type: required.handover_type,
@@ -21699,6 +21835,7 @@ impl NgapServer {
                 })
                 .collect(),
             source_to_target_container: required.source_to_target_container.clone(),
+            restrictions: Some(restrictions),
             guami: crate::ngap_types::Guami {
                 plmn_identity: plmn_id_to_ngap_bytes(&guami_plmn),
                 amf_region_id: amf_region,
@@ -22167,6 +22304,8 @@ impl NgapServer {
         // #2397: an N1 mode to N1 mode handover (intra- or inter-AMF), not an inter-system
         // change from S1 mode.
         let from_n1_mode = !self.eps_ho_in_flight.contains_key(&notify.amf_ue_ngap_id);
+        let at_target = self.handover_restrictions.remove(&notify.amf_ue_ngap_id);
+        self.queue_restrictions_changed_during_handover(notify.amf_ue_ngap_id, at_target.as_ref());
         let updated = self.ue_auth_state.with_mut(notify.amf_ue_ngap_id, |state| {
             // Move the serving association/RAN-UE-NGAP-ID and location to the
             // target now that the UE has arrived (TS 23.502 Section 4.9.1.3).
@@ -22190,6 +22329,9 @@ impl NgapServer {
             state.ran_ue_ngap_id = notify.ran_ue_ngap_id;
             state.as_rekeying.gnb_changed();
             location_reporting::gnb_changed(state);
+            if from_n1_mode {
+                state.gnb_restrictions = at_target;
+            }
             // #738 review: the UE has ARRIVED on the target, so it is CM-CONNECTED
             // whatever happened to the source leg meanwhile. A source Release Complete
             // that came BEFORE this Notify (a source-raised release mid-execution) was
@@ -23113,6 +23255,10 @@ impl NgapServer {
                 .await);
         }
 
+        // The restrictions are not known before the UE's registration, whose Accept then
+        // brings them (TS 23.502 §4.11.1.2.2.3).
+        let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
+        state.gnb_restrictions = Some(restrictions.clone());
         let request = crate::ngap_asn1::EpsToFivegsHandoverRequest {
             amf_ue_ngap_id,
             ue_ambr_bps: ue_ambr,
@@ -23122,6 +23268,7 @@ impl NgapServer {
             sessions,
             allowed_nssai,
             source_to_target_container: prep.source_to_target_container.clone(),
+            restrictions: Some(restrictions),
         };
         let bytes = {
             let ctx = crate::context::amf_self();
@@ -28455,6 +28602,7 @@ fn gmm_cause_from_sbi_error(err: &crate::sbi_path::SbiError) -> GmmCause {
         | SbiError::Timeout
         | SbiError::GatewayTimeout
         | SbiError::NfInstanceNotFound
+        | SbiError::NoSmfServes { .. }
         | SbiError::ServiceNotFound(_)
         | SbiError::ResponseParseError(_)
         | SbiError::TokenRefused { .. } => GmmCause::PayloadWasNotForwarded,
@@ -28589,6 +28737,7 @@ pub async fn amf_ngap_flush_ue_contexts() {
         server
             .finish_registrations(registration_steps::SHUTDOWN_LIMIT)
             .await;
+        status_updates_sent().await;
         server
             .flush_ue_contexts(ue_context_store::SHUTDOWN_FLUSH_TIMEOUT)
             .await;
@@ -28947,6 +29096,7 @@ async fn fetch_ue_context_from_old_amf(
             supi,
             ue_context: transferred.ue_context,
             to_release: Vec::new(),
+            own_updates: Arc::default(),
         },
     })
 }
@@ -29039,6 +29189,7 @@ mod tests {
     /// What follows when the authentication of a UE fails.
     mod failed_authentication_tests;
     mod handler_tests;
+    mod handover_restriction_tests;
     /// #2380: the 5G-IA0 emergency registration's uplink NAS COUNT, and no 5G-IA0 once
     /// authenticated.
     mod ia0_emergency_tests;
@@ -29050,6 +29201,7 @@ mod tests {
     mod location_reporting_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
+    pub(super) mod mobility_restriction_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
     mod ng_setup_timeout_tests;
@@ -29078,6 +29230,7 @@ mod tests {
     mod serving_network_tests;
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
+    mod smf_selection_tests;
     /// #3494: steering of roaming through the AMF.
     mod steering_tests;
     mod transfer_verification_tests;
@@ -34223,6 +34376,7 @@ mod tests {
             Some(&[0x7E, 0x00, 0x4E]),
             None,
             None,
+            None,
             &[],
         )
         .expect("ics");
@@ -34235,6 +34389,7 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
+            None,
             None,
             None,
             &[crate::ngap_asn1::CxtReqSession {
@@ -51834,6 +51989,7 @@ mod tests {
             supi: format!("imsi-0010100017{tmsi:05}"),
             ue_context: serde_json::json!({}),
             to_release: Vec::new(),
+            own_updates: Arc::default(),
         }
     }
 
@@ -52074,14 +52230,16 @@ mod tests {
                 retry_after: None,
             }
         ));
-        assert!(answered_by_the_peer(
-            &crate::sbi_path::SbiError::PeerStatus {
+        let refused = |status| {
+            answered_by_the_peer(&crate::sbi_path::SbiError::PeerStatus {
                 what: String::new(),
-                status: 404,
+                status,
                 cause: None,
                 retry_after: None,
-            }
-        ));
+            })
+        };
+        assert!(refused(404) && refused(400));
+        assert!(!refused(500) && !refused(429), "for now only");
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let s = seen.clone();
         let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -52108,6 +52266,17 @@ mod tests {
             2,
             "the update the proxy did not deliver is sent again"
         );
+        peer.stop().await.expect("stop");
+    }
+
+    /// #3301: the AMF stops after it has decided that a move failed. The old AMF hears it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_shutdown_waits_for_the_status_updates() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (peer, port, _holds, applied) = old_amf_1769(300).await;
+        let _ = spawn_registration_status_update(pending_1769(port, 33_013), false);
+        status_updates_sent().await;
+        assert_eq!(*applied.lock().expect("applied"), ["NOT_TRANSFERRED"]);
         peer.stop().await.expect("stop");
     }
 
@@ -54483,6 +54652,7 @@ mod eps_to_5gs_tests {
         }
     }
 
+    use super::tests::mobility_restriction_tests;
     use super::*;
     use nextgcore_gtp::v2::{
         Gtp2AmbrIe, Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2CauseIe, Gtp2EbiIe,
@@ -55286,6 +55456,10 @@ mod eps_to_5gs_tests {
         else {
             panic!("HandoverRequest expected");
         };
+        // The AMF has no subscription data yet.
+        let list = |pdu: &[u8]| mobility_restriction_tests::told(pdu).and_then(|(_, list)| list);
+        let nothing = mobility_restriction_tests::only([0x99, 0xF9, 0x07]);
+        assert_eq!(list(&request), Some(nothing.clone()));
         let s2t = req.protocol_i_es.0.iter().find_map(|ie| match &ie.value {
             nextgcore_ngap_gen::generated::HandoverRequestProtocolIEs_EntryValue::Id_SourceToTarget_TransparentContainer(c) => Some(c.0.clone()),
             _ => None,
@@ -55531,6 +55705,10 @@ mod eps_to_5gs_tests {
                 uplink_data_status: Some(1 << 5),
                 pdu_session_status: Some(1 << 5),
             });
+            // The registration got the subscription data.
+            s.amf_ue.am_data = Some(serde_json::json!({
+                "forbiddenAreas": [{ "tacs": ["000008"] }],
+            }));
         });
         assert!(
             ngap.up_active.contains(&(amf_ue_ngap_id, 5)),
@@ -55542,7 +55720,15 @@ mod eps_to_5gs_tests {
         ngap.send_registration_accept(ASSOC, amf_ue_ngap_id, 77)
             .await
             .expect("accepted");
-        let procedures: Vec<u8> = std::mem::take(ngap.sent_ngap.as_mut().expect("capturing"))
+        let sent = std::mem::take(ngap.sent_ngap.as_mut().expect("capturing"));
+        // #2683: its restrictions go with the Accept.
+        let lists: Vec<_> = sent.iter().filter_map(|(.., pdu)| list(pdu)).collect();
+        let restricted = mobility_restriction_tests::List {
+            forbidden: vec![8],
+            ..nothing
+        };
+        assert_eq!(lists, [restricted]);
+        let procedures: Vec<u8> = sent
             .into_iter()
             .filter(|(assoc, _, _)| *assoc == ASSOC)
             .filter_map(|(_, _, pdu)| match nextgcore_ngap_gen::decode(&pdu).ok()? {

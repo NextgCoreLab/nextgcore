@@ -415,6 +415,27 @@ smf:
 - The UPF needs the same subnets: its TUN address, routes and NAT (see [UPF](./upf.md)).
 - After a change of the subnets, a session restored from the state file keeps its address until it ends, also when that is in no pool any more. The log has their number at the start.
 
+## Served slices (`smf.served_slices`)
+
+The slices and DNNs that the SMF registers with the NRF as its `smfInfo` (TS 29.510 §6.1.6.2.12). An AMF gives the SMF new PDU sessions of these only (TS 23.501 §6.3.2, #2813). The SMF itself refuses nothing because of this list.
+
+| Key | Meaning |
+|-----|---------|
+| `s_nssai` | The slice: `sst`, and `sd` as six hex digits. Without `sd` it is every SD of the SST. |
+| `dnn` | A list of DNNs. Without it, every DNN. |
+
+```yaml
+smf:
+  served_slices:
+    - s_nssai: { sst: 1 }
+    - s_nssai: { sst: 2, sd: "00000a" }
+      dnn: [internet, ims]
+```
+
+- Without the list and without `SMF_PGW_FQDN` there is no `smfInfo`, and the SMF is selected for every slice and DNN.
+- With `SMF_PGW_FQDN` the interworking slice (`SMF_IWK_SNSSAI`) is always registered, for every DNN unless the list has an entry for it. **Without the list it is the only one**, and AMFs that select by slice send the SMF no sessions of other slices. The SMF logs a warning for this at the start.
+- An unknown key, an empty DNN or list of DNNs, a wrong SD and two entries for the same slice stop the start with an error that names the entry.
+
 ## User plane security (`smf.up_security`)
 
 Whether the NG-RAN must, should or must not protect the integrity and the confidentiality of a session's user plane (#2666, TS 23.501 §5.10.3). The policy of the subscription (`upSecurity` in the UDM's `sm-data`) comes first; the entries of this list are for a subscription without one. With neither, the NG-RAN is told nothing and follows its own configuration.

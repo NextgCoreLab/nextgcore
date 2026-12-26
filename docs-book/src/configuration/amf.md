@@ -240,9 +240,9 @@ The AMF enforces the restrictions of the UE's Access and Mobility Subscription d
 
 | Subscription data | What the AMF does |
 |---|---|
-| `forbiddenAreas`, `primaryRatRestrictions`, `ratRestrictions` | Refuses a registration there with 5GMM cause #15, or with #27 when both NR and E-UTRA are restricted. `ratRestrictions` counts only without `primaryRatRestrictions`. |
-| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session. |
-| `coreNetworkTypeRestrictions` | `5GC` is discarded, as TS 29.503 Table 6.1.6.2.4-1 asks of the AMF. |
+| `forbiddenAreas`, `primaryRatRestrictions`, `ratRestrictions` | Refuses a registration there with 5GMM cause #15, or with #27 when both NR and E-UTRA are restricted. Refuses a handover to such a tracking area, or to a gNB (NR) or ng-eNB (E-UTRA) with a restricted RAT, and a handover to EPS when E-UTRA is restricted: the source gets a HANDOVER PREPARATION FAILURE with `ho-target-not-allowed`, and the UE stays there with its sessions (#3521). `ratRestrictions` counts only without `primaryRatRestrictions`. |
+| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session, and a handover into the area goes on. |
+| `coreNetworkTypeRestrictions` | `EPC` refuses a handover to EPS in the same way (#3521). `5GC` is discarded, as TS 29.503 Table 6.1.6.2.4-1 asks of the AMF. |
 
 Exempt from the service area restriction:
 
@@ -307,6 +307,27 @@ amfd reads the shared `demo:` block at the root of its config file (nextgsim#458
 | `d440c-nwdaf-paging` (nextgsim#464) | `demo-d440c-nwdaf-paging` | `nwdaf-mobility`, `registration-area` | The mode sets the effective paging strategy and supersedes `paging.strategy`; amfd logs `[demo:d440c-nwdaf-paging] Paging strategy: ...` at startup. Adds `[demo:d440c-nwdaf-paging] Paging sent to N/M ue=<supi> scope=<scope> targets=[gNB 0x..] attempt K` and `... page answered ue=<supi> via gNB 0x.. attempt K` lines. On an NWDAF-steered first attempt, the PAGING carries the last known cell (as visited) and then the predicted cell as Assistance Data for Recommended Cells. When the AMF knows no last cell, the list holds only the predicted cell: a non-visited cell with no visited cell before it, which §9.3.1.71 does not describe. This is **non-normative**: TS 38.413 §9.3.1.71 makes that IE transparent to the 5GC. `ran-recommendation` is not accepted yet (`UnknownMode`). |
 
 When a demo is active, amfd logs `WARN DEMO MODE ACTIVE: <key>=<mode>` and exports `nextg_demo_enabled{demo,mode} 1` on `/metrics`. The demo switches only by config plus restart.
+
+## SMF selection
+
+A new PDU session goes to an SMF that serves its S-NSSAI, DNN and TAI (TS 23.501 §6.3.2). The AMF reads this from the NF profile: `smfInfo` and `smfInfoList`, or, for an SMF without them, `sNssais` and `perPlmnSnssaiList`. An SMF whose profile has none of them serves every session. Among several, the priority of the profile decides, then that of the `SmfInfo`. When the AMF knows no such SMF it asks the NRF with `snssais`, `dnn` and `tai`.
+
+When SMFs are known, none serves the session and the NRF has none that does, the AMF sends the UE its request back at once. No other SMF gets the session. The 5GMM cause says what the UE does next (TS 24.501 §5.4.5.3.1 e), §6.4.1.4):
+
+| Cause | When | The UE |
+|---|---|---|
+| #91 | An SMF serves the slice in the TAI, but none serves the DNN there | does not ask for this DNN and slice again until the back-off timer that comes with it has run out: 32 to 62 seconds, at random, so that the UEs do not all come back at once |
+| #90 | No SMF serves the slice, or none in the TAI | may ask again when it wants to |
+
+A DNN that is not subscribed also gives #91, but without a timer. When an SMF refuses the session, the UE gets the reject of the SMF with its cause, and follows the rules of that cause (TS 24.501 §6.4.1.4). Some last until it is switched off.
+
+When the NRF does not answer, the AMF tries again for up to 12 seconds, as for an SMF that cannot be reached.
+
+An emergency PDU session goes to an SMF that serves the slice and DNN of `amf.emergency`. With none it goes to an SMF without an `SmfInfo`, and as the last step to any known SMF: the log then has the warning "No SMF serves the slice and DNN of the emergency PDU session". Give one SMF the emergency slice and DNN when this line appears.
+
+`SMF_SBI_ADDR` and `SMF_SBI_PORT` are used only when no SMF is known.
+
+A deployment with one SMF whose profile states no slices works as before, and so does one without an NRF, with `SMF_SBI_ADDR` and `SMF_SBI_PORT`. An smfd with `SMF_PGW_FQDN` set needs its other slices in [`smf.served_slices`](./smf.md): without them it is selected for the EPS interworking slice only.
 
 ## Unauthenticated emergency service
 

@@ -146,8 +146,7 @@ async fn sm_context_create_reaches_an_smf_restarted_at_a_new_address() {
     );
 
     let created = sbi_path::call_smf_create_sm_context(
-        &host,
-        port,
+        &nextgcore_amfd::smf_selection::SelectedSmf::at((host, port)),
         5,
         1,
         None,

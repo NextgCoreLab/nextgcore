@@ -467,7 +467,7 @@ impl NgapServer {
         // procedure's own exchanges for it. #1329 review M1: a restart restore told
         // its SMFs at restore time (`point_smfs_at_self`), so only a takeover here.
         if taken_over {
-            self.spawn_smf_serving_updates(amf_ue_ngap_id, &state, false);
+            self.spawn_smf_serving_updates(amf_ue_ngap_id, &state, ServingSince::Takeover);
         }
 
         // #1210: the PCF's policy associations now notify this AMF.
@@ -716,13 +716,12 @@ impl NgapServer {
     /// [`crate::sbi_path::peer_update_retry_wait`] says (not after a definitive 4xx),
     /// but its backoff holds neither the key nor a permit (#1329 review): the UE's own
     /// procedures for the session (a Service Request's ACTIVATING, a release) run
-    /// meanwhile, and the retry is queued behind them. `at_restore`: a restart
-    /// restore's update, which also waits its turn at [`RestorePeerLimits`].
+    /// meanwhile, and the retry is queued behind them.
     pub(super) fn spawn_smf_serving_updates(
         &mut self,
         amf_ue_ngap_id: u64,
         state: &UeNasContext,
-        at_restore: bool,
+        since: ServingSince,
     ) {
         let Some(supi) = state.amf_ue.supi.clone() else {
             return;
@@ -739,7 +738,10 @@ impl NgapServer {
         // nothing without a session's nonce, and holding it from the start means
         // every session's token, accepted in any order, is derived from the key
         // the UE keeps.
-        let contexts = self.ue_sm_contexts(amf_ue_ngap_id);
+        let mut contexts = self.ue_sm_contexts(amf_ue_ngap_id);
+        if let ServingSince::Always(sessions) = since {
+            contexts.retain(|(psi, ..)| sessions & crate::context::AmfUe::psi_bit(*psi) != 0);
+        }
         if contexts.is_empty() {
             return;
         }
@@ -790,7 +792,9 @@ impl NgapServer {
                 sm_ref,
                 serving,
                 attempt: 1,
-                limits: at_restore.then(|| Arc::clone(&self.restore_peer_limits)),
+                limits: (since == ServingSince::Restore)
+                    .then(|| Arc::clone(&self.restore_peer_limits)),
+                correction: matches!(since, ServingSince::Always(_)),
                 adopt,
             };
             self.sbi_offload
@@ -808,7 +812,7 @@ impl NgapServer {
         let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) else {
             return;
         };
-        self.spawn_smf_serving_updates(amf_ue_ngap_id, &state, true);
+        self.spawn_smf_serving_updates(amf_ue_ngap_id, &state, ServingSince::Restore);
     }
 
     pub(super) fn apply_takeover_uecm(&mut self, answer: TakeoverUecmAnswer) {
@@ -1083,6 +1087,18 @@ impl RestorePeerLimits {
     }
 }
 
+/// Why the SMFs of a UE are told that this AMF serves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ServingSince {
+    /// This AMF took the UE over from another one of its set.
+    Takeover,
+    /// This AMF has started again. The update also waits its turn at [`RestorePeerLimits`].
+    Restore,
+    /// The UE never left, but these PDU sessions, one bit each, were given to another AMF,
+    /// which may have told their SMFs that it serves the UE (#3301).
+    Always(u16),
+}
+
 /// One SM context's serving-AMF update and how far it got.
 struct ServingUpdate {
     amf_ue_ngap_id: u64,
@@ -1096,6 +1112,9 @@ struct ServingUpdate {
     attempt: u32,
     /// A restore-time update's limits.
     limits: Option<Arc<RestorePeerLimits>>,
+    /// The update of a [`ServingSince::Always`]: sent only while the UE is here, and a 404 of
+    /// the session's SMF ends the session.
+    correction: bool,
     /// #1642: the token this update re-issues, recorded only when the SMF accepts it.
     adopt: Option<StatusTokenAnswer>,
 }
@@ -1113,7 +1132,34 @@ impl ServingUpdate {
         permits: Option<RestorePermits>,
         requeue: crate::sbi_offload::Requeuer,
     ) -> Option<crate::sbi_offload::SbiOutcome> {
+        if self.correction {
+            // A UE that came back from CM-IDLE has another ID.
+            self.amf_ue_ngap_id = requeue.key().0;
+        }
         let (amf_ue_ngap_id, psi) = (self.amf_ue_ngap_id, self.psi);
+        if self.correction {
+            use context_transfer::Kept;
+            match context_transfer::keeps_session(amf_ue_ngap_id, psi, &self.sm_ref) {
+                Kept::Yes => {}
+                Kept::No => {
+                    log::info!(
+                        "UE {amf_ue_ngap_id}: PSI {psi}'s SMF is not told that this AMF serves \
+                         the UE: it moves again, or is gone"
+                    );
+                    return None;
+                }
+                // Its record is out of the store for a moment, or for good.
+                Kept::NoRecord if self.attempt < crate::sbi_path::PEER_UPDATE_ATTEMPTS => {
+                    self.attempt += 1;
+                    requeue.requeue_when(async move {
+                        tokio::time::sleep(crate::sbi_path::PEER_UPDATE_FIRST_BACKOFF).await;
+                        self.job(None)
+                    });
+                    return None;
+                }
+                Kept::NoRecord => return None,
+            }
+        }
         let permits = match (&self.limits, permits) {
             (None, _) => None,
             (Some(_), Some(p)) => Some(p),
@@ -1143,9 +1189,23 @@ impl ServingUpdate {
                 .adopt
                 .map(crate::sbi_offload::SbiOutcome::StatusTokenAdopted);
         };
+        if self.correction && crate::sbi_path::sm_context_lost_at(&e, &smf_dialled) {
+            return Some(crate::sbi_offload::SbiOutcome::Smf(
+                SmfAnswer::SmContextLost {
+                    amf_ue_ngap_id,
+                    psi,
+                    sm_ref: self.sm_ref,
+                },
+            ));
+        }
         let what = format!("UE {amf_ue_ngap_id}: PSI {psi}'s SMF serving-AMF update");
         match crate::sbi_path::peer_update_retry_wait(self.attempt, &e) {
-            None => crate::sbi_path::log_peer_update_given_up(&what, self.attempt, &e),
+            None => {
+                crate::sbi_path::log_peer_update_given_up(&what, self.attempt, &e);
+                if self.correction {
+                    context_transfer::correct_later(amf_ue_ngap_id, psi);
+                }
+            }
             Some(wait) => {
                 log::warn!(
                     "{what} failed (attempt {} of {}): {e}; retrying in {wait:?}",

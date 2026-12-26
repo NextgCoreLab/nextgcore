@@ -122,6 +122,8 @@ pub enum SbiError {
         status: u16,
         cause: Option<String>,
         producer: Option<String>,
+        /// The `n1SmMsg` of the answer, for the UE.
+        n1: Option<Vec<u8>>,
     },
     /// Response parse error
     ResponseParseError(String),
@@ -155,6 +157,9 @@ pub enum SbiError {
     /// the UE treat its USIM as invalid for 5GS until switched off (TS 24.501
     /// §5.5.1.2.5).
     TokenRefused { what: String, status: u16 },
+    /// SMFs are known, and none of them serves the new PDU session (#2813). `dnn`: one
+    /// serves its S-NSSAI, but none serves its DNN there.
+    NoSmfServes { dnn: bool },
 }
 
 impl std::fmt::Display for SbiError {
@@ -162,6 +167,18 @@ impl std::fmt::Display for SbiError {
         match self {
             SbiError::ServiceNotFound(s) => write!(f, "Service not found: {s}"),
             SbiError::NfInstanceNotFound => write!(f, "NF instance not found"),
+            SbiError::NoSmfServes { dnn: true } => {
+                write!(
+                    f,
+                    "no known SMF serves the DNN in the S-NSSAI of the session"
+                )
+            }
+            SbiError::NoSmfServes { dnn: false } => {
+                write!(
+                    f,
+                    "no known SMF serves the S-NSSAI, DNN and TAI of the session"
+                )
+            }
             SbiError::RequestFailed(s) => write!(f, "Request failed: {s}"),
             SbiError::SmfRefused { status, cause, .. } => match cause {
                 Some(c) => write!(f, "Request failed: SMF returned status {status} ({c})"),
@@ -699,7 +716,7 @@ pub async fn amf_nrf_discover(target_nf_type: &str, service_name: &str) -> Resul
 /// type (#664). A qualified answer is only the part of the type that matches the
 /// query (the LMFs serving one TAI, #997), so it is MERGED: replacing would drop
 /// every LMF serving another area.
-async fn amf_nrf_discover_qualified(
+pub(crate) async fn amf_nrf_discover_qualified(
     target_nf_type: &str,
     service_name: &str,
     extra: &[(&str, String)],
@@ -778,6 +795,7 @@ async fn amf_nrf_discover_qualified_at(
             // selection inputs of #997 and #2919.
             nextgcore_sbi::nf_addressing::read_instance_addresses(&mut instance, nf_json);
             instance.lmf_info = nf_json.get("lmfInfo").cloned();
+            instance.smf_info = crate::smf_selection::of_profile(nf_json);
             // #2256: where an LMF takes uplink positioning messages it has no
             // subscription for (TS 29.518 §5.2.2.3.5.3, §5.2.2.3.6.3).
             instance.default_notification_subscriptions = nf_json
@@ -2102,8 +2120,7 @@ fn build_create_sm_context_request(
 /// Returns the N1 SM message (PDU Session Accept), N2 SM Info (UPF TEID/addr),
 /// and SM Context reference for subsequent updates.
 pub async fn call_smf_create_sm_context(
-    smf_host: &str,
-    smf_port: u16,
+    smf: &crate::smf_selection::SelectedSmf,
     pdu_session_id: u8,
     sst: u8,
     sd: Option<u32>,
@@ -2112,13 +2129,20 @@ pub async fn call_smf_create_sm_context(
     redcap_indication: bool,
     identity: &SmContextIdentity,
 ) -> SbiResult<SmContextCreateResponse> {
+    let (smf_host, smf_port) = (smf.endpoint.0.as_str(), smf.endpoint.1);
     log::info!(
         "Calling SMF SM Context Create: {smf_host}:{smf_port}, PSI={pdu_session_id}, SST={sst}, \
          DNN={}, redcap={redcap_indication}",
         dnn.unwrap_or("<omitted: SMF selects the subscribed default>")
     );
 
-    let client = smf_client(smf_host, smf_port);
+    let mut client = smf_client(smf_host, smf_port);
+    if let Some(session) = smf.serves.clone() {
+        // Not to an SMF that serves another slice, DNN or area.
+        client = client.with_failover_among(std::sync::Arc::new(move |other| {
+            crate::smf_selection::serves(other.smf_info.as_ref(), &session)
+        }));
+    }
 
     // redcapIndication propagates the UE's Reduced-Capability status to the SMF
     // (TS 29.502 SmContextCreateData) so the SMF can apply a reduced
@@ -2143,10 +2167,14 @@ pub async fn call_smf_create_sm_context(
         return Err(token_refused("SMF", &response));
     }
     if !response.is_success() {
+        // An SmContextCreateError (TS 29.502 §5.2.2.2.1 step 2b), or a bare ProblemDetails.
+        let content = response.http.content.as_deref();
+        let error: Option<serde_json::Value> = content.and_then(|c| serde_json::from_str(c).ok());
         return Err(SbiError::SmfRefused {
             status: response.status,
-            cause: problem_cause(response.http.content.as_deref()),
+            cause: problem_cause(content),
             producer: response.http.producer_nf_instance_id(),
+            n1: error.and_then(|e| extract_binary_ref(&response, &e, "n1SmMsg")),
         });
     }
 
@@ -2336,6 +2364,7 @@ fn sm_context_lost(response: &SbiResponse) -> Option<SbiError> {
         status: 404,
         cause,
         producer: response.http.producer_nf_instance_id(),
+        n1: None,
     })
 }
 
@@ -2526,6 +2555,7 @@ pub(crate) fn peer_update_retry_wait(n: u32, e: &SbiError) -> Option<std::time::
         | SbiError::Timeout
         | SbiError::GatewayTimeout
         | SbiError::NfInstanceNotFound
+        | SbiError::NoSmfServes { .. }
         | SbiError::ServiceNotFound(_) => Some(backoff),
     }
 }
@@ -2588,7 +2618,8 @@ pub async fn call_smf_update_serving_amf(
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF serving-AMF update failed: {e}")))?;
     if !response.is_success() {
-        return Err(peer_status("SMF serving-AMF update", &response));
+        let what = "SMF serving-AMF update";
+        return Err(sm_context_lost(&response).unwrap_or_else(|| peer_status(what, &response)));
     }
     Ok(())
 }
@@ -4235,12 +4266,34 @@ pub(crate) fn serving_rat_type(ue: &AmfUe) -> crate::context::RatType {
         .serving_rat_of_ue(ue.id)
 }
 
-/// Does `plmn` (a `PlmnId` JSON) name the UE's PLMN?
-fn lmf_plmn_matches(plmn: Option<&serde_json::Value>, sel: &LmfSelectionInput) -> bool {
-    plmn.is_some_and(|p| {
-        p.get("mcc").and_then(|v| v.as_str()) == Some(sel.mcc.as_str())
-            && p.get("mnc").and_then(|v| v.as_str()) == Some(sel.mnc.as_str())
-    })
+/// Does `info` (an `LmfInfo` or `SmfInfo`) serve the tracking area `tac` of the PLMN
+/// `(mcc, mnc)`, by its `taiList` and `taiRangeList`? Without both it serves "any TAI in the
+/// serving network" (TS 29.510 §6.1.6.2.12, §6.1.6.2.46). A `nid` (an SNPN, TS 29.571) is not
+/// compared.
+pub(crate) fn info_serves_tai(
+    info: &serde_json::Value,
+    (mcc, mnc): (&str, &str),
+    tac: u32,
+) -> bool {
+    // An empty list is as an absent one: each has at least one entry (cardinality 1..N).
+    let list = |name: &str| {
+        let list = info.get(name).and_then(|v| v.as_array());
+        list.filter(|l| !l.is_empty())
+    };
+    let of_plmn = |tai: &serde_json::Value| {
+        let part = |name: &str| tai["plmnId"][name].as_str();
+        part("mcc") == Some(mcc) && part("mnc") == Some(mnc)
+    };
+    let (tais, ranges) = (list("taiList"), list("taiRangeList"));
+    if tais.is_none() && ranges.is_none() {
+        return true;
+    }
+    let in_list = |t: &serde_json::Value| of_plmn(t) && parse_tac(t.get("tac")) == Some(tac);
+    let in_range = |r: &serde_json::Value| {
+        let tacs = r.get("tacRangeList").and_then(|v| v.as_array());
+        of_plmn(r) && tacs.is_some_and(|l| l.iter().any(|x| tac_range_contains(x, tac)))
+    };
+    tais.is_some_and(|l| l.iter().any(in_list)) || ranges.is_some_and(|l| l.iter().any(in_range))
 }
 
 /// A 2- or 3-octet TAC string (TS 29.571 `Tac`) as a number.
@@ -4294,8 +4347,7 @@ fn tac_range_contains(range: &serde_json::Value, tac: u32) -> bool {
 }
 
 /// Does this LMF profile serve the UE (TS 29.510 §6.1.6.2.46 `LmfInfo`)? An absent
-/// `lmfInfo`, and each absent member of it, means "no restriction". A `Tai` /
-/// `TaiRange` `nid` (an SNPN, TS 29.571) is not compared: this AMF serves PLMNs only.
+/// `lmfInfo`, and each absent member of it, means "no restriction".
 fn lmf_serves(instance: &NfInstance, sel: &LmfSelectionInput) -> bool {
     let Some(info) = instance.lmf_info.as_ref() else {
         return true;
@@ -4320,26 +4372,7 @@ fn lmf_serves(instance: &NfInstance, sel: &LmfSelectionInput) -> bool {
             return false;
         }
     }
-    let tai_list = info.get("taiList").and_then(|v| v.as_array());
-    let range_list = info.get("taiRangeList").and_then(|v| v.as_array());
-    if tai_list.is_none() && range_list.is_none() {
-        // "the LMF can be selected for any TAI in the serving network".
-        return true;
-    }
-    let in_list = tai_list.is_some_and(|l| {
-        l.iter().any(|t| {
-            lmf_plmn_matches(t.get("plmnId"), sel) && parse_tac(t.get("tac")) == Some(sel.tac)
-        })
-    });
-    let in_range = range_list.is_some_and(|l| {
-        l.iter().any(|r| {
-            lmf_plmn_matches(r.get("plmnId"), sel)
-                && r.get("tacRangeList")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|ranges| ranges.iter().any(|x| tac_range_contains(x, sel.tac)))
-        })
-    });
-    in_list || in_range
+    info_serves_tai(info, (&sel.mcc, &sel.mnc), sel.tac)
 }
 
 /// The `nlmf-loc` endpoint of a cached LMF profile.
