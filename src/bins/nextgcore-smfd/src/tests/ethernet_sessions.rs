@@ -285,12 +285,8 @@ async fn each_peer_is_told_of_the_frames_3509() {
         if downlink {
             assert_eq!(find_ie(pdi, 22), Some(&b"internet"[..]), "PDR {id}");
         } else {
-            // One F-TEID for both.
-            let first = pdrs.iter().find(|p| id_of(p, ie::PDR_ID) == 1).unwrap();
-            assert_eq!(
-                f_teid,
-                find_ie(find_ie(first, ie::PDI).unwrap(), ie::F_TEID)
-            );
+            // CHOOSE with a CHOOSE ID: one F-TEID for both.
+            assert_eq!(f_teid, Some(&[0x0D, 1][..]), "PDR {id}");
         }
         let got = all_of(pdr, ie::URR_ID).into_iter().map(|u| u32_of(Some(u)));
         assert_eq!(Vec::from_iter(got), urrs, "PDR {id}");
