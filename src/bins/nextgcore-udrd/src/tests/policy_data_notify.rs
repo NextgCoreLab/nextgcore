@@ -120,6 +120,12 @@ async fn each_policy_data_resource_is_told_in_its_member_2966() {
         };
         assert_eq!(client.put_json(&uri, &doc).await.unwrap().status, 201);
         told(&mut rx, &id, holds(&doc)).await;
+        if member == "SponsorConnectivityData" {
+            let changed = json!({ "aspIds": ["x", "y"] });
+            let resp = client.put_json(&uri, &changed).await.unwrap();
+            assert!(resp.is_success());
+            told(&mut rx, &id, holds(&changed)).await;
+        }
         if patch {
             let mut changed = doc.clone();
             changed["suppFeat"] = json!("1");

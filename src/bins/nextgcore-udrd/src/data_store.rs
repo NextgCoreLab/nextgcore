@@ -13,6 +13,7 @@
 //! other lock or any `.await` (no guard is ever held across an await or a
 //! second map lock — see the documented ABBA lock-order rule).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -883,11 +884,14 @@ impl UdrDataStore {
         )
     }
 
-    /// Remove all SmfRegistration documents for a SUPI (UE deletion).
-    pub fn smf_registrations_remove_by_supi(&self, supi: &str) -> usize {
+    /// Remove all SmfRegistration documents for a SUPI (UE deletion). The PDU session ids of
+    /// those that there were, in order.
+    pub fn smf_registrations_remove_by_supi(&self, supi: &str) -> Vec<String> {
         let gone = |(s, _): &(String, String), _: &Value| s == supi;
-        self.remove_all(tree::SMF_REGISTRATIONS, &self.smf_registrations, gone)
-            .len()
+        let removed = self.remove_all(tree::SMF_REGISTRATIONS, &self.smf_registrations, gone);
+        let mut ids: Vec<_> = removed.into_iter().map(|(_, psi)| psi).collect();
+        ids.sort_unstable();
+        ids
     }
 
     // -- policy-data (TS 29.519) -------------------------------------------
@@ -1151,6 +1155,41 @@ fn uri_path(uri: &str) -> &str {
     }
 }
 
+/// The one spelling of a path segment, however its sender percent-encoded it (RFC 3986 §2.4,
+/// §6.2.2): only what may not stand in a segment is encoded, so a `/` that is part of an
+/// identifier still is. `None` for an encoding that is broken or is not UTF-8, and for one of a
+/// control character or of the segment `.` or `..`.
+pub fn canonical_segment(raw: &str) -> Option<Cow<'_, str>> {
+    if !raw.contains('%') {
+        return Some(Cow::Borrowed(raw));
+    }
+    let mut octets = Vec::with_capacity(raw.len());
+    let mut rest = raw.bytes();
+    while let Some(b) = rest.next() {
+        octets.push(if b == b'%' {
+            let mut digit = || char::from(rest.next()?).to_digit(16);
+            (digit()? * 16 + digit()?) as u8
+        } else {
+            b
+        });
+    }
+    let decoded = std::str::from_utf8(&octets).ok()?;
+    if matches!(decoded, "." | "..") || decoded.contains(char::is_control) {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    for c in decoded.chars() {
+        if c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:@".contains(c) {
+            out.push(c);
+        } else {
+            for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    Some(Cow::Owned(out))
+}
+
 /// A resource URI as (service, resource segments) for [`uri_covers`] (#1814).
 ///
 /// The scheme and authority are dropped (an absolute URI and an absolute-path
@@ -1160,11 +1199,16 @@ fn uri_path(uri: &str) -> &str {
 /// service is that name, and the resource is the segments after the version. A
 /// path without that pair is taken as already relative to the API root.
 /// `None` for a path with a `.` or `..` segment, which names no resource.
-fn resource_segments(uri: &str) -> Option<(Option<&str>, Vec<&str>)> {
+fn resource_segments(uri: &str) -> Option<(Option<Cow<'_, str>>, Vec<Cow<'_, str>>)> {
     let path = uri_path(uri);
     let path = path.split(['?', '#']).next().unwrap_or(path);
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.iter().any(|s| *s == "." || *s == "..") {
+    let segments: Option<Vec<Cow<'_, str>>> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(canonical_segment)
+        .collect();
+    let mut segments = segments?;
+    if segments.iter().any(|s| s == "." || s == "..") {
         return None;
     }
     let is_version = |s: &str| {
@@ -1173,9 +1217,12 @@ fn resource_segments(uri: &str) -> Option<(Option<&str>, Vec<&str>)> {
     };
     let api = segments
         .windows(2)
-        .position(|w| w[0].starts_with("nudr-") && is_version(w[1]));
+        .position(|w| w[0].starts_with("nudr-") && is_version(&w[1]));
     Some(match api {
-        Some(i) => (Some(segments[i]), segments[i + 2..].to_vec()),
+        Some(i) => {
+            let resource = segments.split_off(i + 2);
+            (segments.into_iter().nth(i), resource)
+        }
         None => (None, segments),
     })
 }
@@ -1409,6 +1456,32 @@ pub fn notify_subscription_data_change(ue_id: &str, changed_path: &str, new_valu
     for sub in subs {
         let payload = subscription_data_change_notify(&sub, ue_id, changed_path, new_value);
         notify_queue::tell(&sub, changed_path, payload);
+    }
+}
+
+/// Tell the subscription-data subscribers that the resources `paths` of `ue_id` are gone: one
+/// notification each, with an item for every resource that the subscriber monitors.
+pub fn notify_subscription_data_removed(ue_id: &str, paths: &[String]) {
+    let subs = live_subs(SubKind::SubscriptionData, |s| {
+        let mut covered = paths
+            .iter()
+            .map(|p| subscription_data_sub_covers(s, ue_id, p));
+        covered.any(|c| c)
+    });
+    for sub in subs {
+        let gone: Vec<_> = paths
+            .iter()
+            .filter(|path| subscription_data_sub_covers(&sub, ue_id, path))
+            .map(|path| {
+                (
+                    path.clone(),
+                    vec![serde_json::json!({"op": "REMOVE", "path": ""})],
+                )
+            })
+            .collect();
+        let what = gone[0].0.clone();
+        let payload = data_change_notify(&sub, ue_id, gone);
+        notify_queue::tell(&sub, &what, payload);
     }
 }
 
@@ -1849,6 +1922,35 @@ mod tests {
             "http://udr:7777/nudr-dr/v2/subscription-data/imsi-2/context-data",
             changed
         ));
+    }
+
+    #[test]
+    fn a_segment_has_one_spelling_3287() {
+        for (raw, one) in [
+            ("5G%3Amnc070.mcc999", Some("5G:mnc070.mcc999")),
+            ("5G:mnc070.mcc999", Some("5G:mnc070.mcc999")),
+            ("a%2fb", Some("a%2Fb")),
+            ("a%2Fb", Some("a%2Fb")),
+            ("a%252Fb", Some("a%252Fb")),
+            ("caf%c3%a9", Some("caf%C3%A9")),
+            ("a%2e", Some("a.")),
+            ("%2e", None),
+            ("%2e%2E", None),
+            (".%2e", None),
+            ("a%00", None),
+            ("a%0d%0A", None),
+            ("a%7f", None),
+            ("a%C2%85", None),
+            ("%", None),
+            ("%2", None),
+            ("%zz", None),
+            ("a%", None),
+            ("a%2", None),
+            ("a%+1", None),
+            ("a%FF", None),
+        ] {
+            assert_eq!(canonical_segment(raw).as_deref(), one, "{raw}");
+        }
     }
 
     /// #1814: no raw suffix matching. A resource of one UE is covered only by a
@@ -2409,7 +2511,7 @@ mod tests {
         assert!(s.exposure_sm_remove("imsi-2", "7").is_some());
         assert!(s.pfd_remove("imsi-2").is_some() && s.influence_remove("imsi-2").is_some());
         assert!(s.smf_registration_remove("imsi-1", "8").is_some());
-        assert_eq!(s.smf_registrations_remove_by_supi("imsi-2"), 2);
+        assert_eq!(s.smf_registrations_remove_by_supi("imsi-2").len(), 2);
         assert!(s.auth_status_remove("imsi-1", "net-1").is_some());
         assert_eq!(s.auth_status_remove_all_for_supi("imsi-2"), 2);
         assert!(s.doc_remove("smsf", "imsi-2").is_some());
