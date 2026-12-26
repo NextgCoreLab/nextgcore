@@ -138,6 +138,8 @@ impl<T: ?Sized> HealingRwLock<T> {
 }
 
 use crate::address_pools::Ipv4Pools;
+use crate::ipv6_pools::Ipv6Pools;
+use crate::session_address::SessionAddress;
 
 // ============================================================================
 // Constants
@@ -302,6 +304,17 @@ pub enum PduSessionType {
     Ipv4v6,
     Unstructured,
     Ethernet,
+}
+
+impl PduSessionType {
+    /// Of a session this SMF has, by its type in TS 24.501 §9.11.4.11.
+    pub fn of(selected: u8) -> Self {
+        match selected {
+            crate::policy::pdu_session_type::IPV6 => Self::Ipv6,
+            crate::policy::pdu_session_type::IPV4V6 => Self::Ipv4v6,
+            _ => Self::Ipv4,
+        }
+    }
 }
 
 /// Access Type
@@ -1318,6 +1331,7 @@ impl SmfSess {
         self.full_dnn = Some(b.dnn.clone());
         self.pti = b.pti;
         self.ue_session_type = b.pdu_session_type;
+        self.session_type = PduSessionType::of(b.pdu_session_type);
         self.ue_ssc_mode = b.ssc_mode;
         self.s_nssai = SNssai {
             sst: b.sst,
@@ -1602,7 +1616,14 @@ pub struct PolicyBinding {
     pub pdu_session_type: u8,
     /// Selected SSC mode
     pub ssc_mode: u8,
+    /// 0.0.0.0 for an IPv6 session.
     pub ue_ip: [u8; 4],
+    /// #2668: the /64 of an IPv6 or IPv4v6 session, and its tunnel to the UPF. An SMF before
+    /// that ignores them and writes them no more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ue_ipv6: Option<Ipv6Addr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub router: Option<crate::cp_tunnel::Ends>,
     pub dnn: String,
     /// QFI of the default QoS flow
     pub qfi: u8,
@@ -1689,6 +1710,9 @@ pub struct PolicyBinding {
     /// The address of that EASDF for the UE, its first DNS server (#3059). Kept for the next
     /// accept of the session, when the UE takes it over.
     pub easdf_dns_server: Option<std::net::Ipv4Addr>,
+    /// And its IPv6 address (#3052).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub easdf_dns_server_v6: Option<Ipv6Addr>,
     /// The EPS Bearer Identity the AMF assigned this session's default QoS flow
     /// (#117), or `None` when EPS interworking is off or the assignment failed.
     ///
@@ -1898,6 +1922,18 @@ pub enum SessionCallback {
 }
 
 impl PolicyBinding {
+    pub fn ue_address(&self) -> SessionAddress {
+        SessionAddress::of(self.ue_ip, self.ue_ipv6)
+    }
+
+    /// The addresses of [`Self::easdf`] for the UE.
+    pub fn easdf_dns_servers(&self) -> SessionAddress {
+        SessionAddress {
+            v4: self.easdf_dns_server,
+            v6: self.easdf_dns_server_v6,
+        }
+    }
+
     /// The session's SM policy association, with the PCF it is at (#2724).
     pub fn sm_policy(&self) -> Option<crate::sm_policy_association::SmPolicyAssociation> {
         let sm_policy_id = self.sm_policy_id.clone()?;
@@ -1984,6 +2020,8 @@ impl PolicyBinding {
             pdu_session_type: 0,
             ssc_mode: 0,
             ue_ip: [0; 4],
+            ue_ipv6: None,
+            router: None,
             dnn: String::new(),
             qfi: 0,
             five_qi: 0,
@@ -2013,6 +2051,7 @@ impl PolicyBinding {
             easdf_dns_context_id: None,
             easdf: None,
             easdf_dns_server: None,
+            easdf_dns_server_v6: None,
             mapped_eps_bearer_id: None,
             easdf_reported_eas: Vec::new(),
             sst: 0,
@@ -2053,6 +2092,9 @@ struct Snapshot {
     pfcp_sessions: BTreeMap<String, u64>,
     policy_bindings: BTreeMap<String, PolicyBinding>,
     ipv4_allocations: Vec<Ipv4Addr>,
+    /// #2668: the released prefixes that rest, and since when (Unix time). The others are with
+    /// the binding of their session, or with its N4 deletion.
+    ipv6_resting: Vec<(Ipv6Addr, u64)>,
     #[serde(rename = "cpN4Seids")]
     cp_n4_seids: BTreeMap<String, u64>,
     far_peers: BTreeMap<String, BTreeMap<u32, FarPeer>>,
@@ -2160,6 +2202,11 @@ pub fn derive_cp_n4_seid(sm_context_ref: &str) -> u64 {
 /// established under, and that the UPF still holds it under.
 pub fn legacy_cp_n4_seid(sm_context_ref: &str) -> u64 {
     sm_context_ref_index(sm_context_ref).map_or(1, u64::from) | 0x1000
+}
+
+/// The network part of a UE's address: the key of its session.
+fn first_64(addr: Ipv6Addr) -> [u8; 8] {
+    ((addr.to_bits() >> 64) as u64).to_be_bytes()
 }
 
 /// The session index an `smContextRef` carries (#1860).
@@ -2270,6 +2317,10 @@ pub struct SmfContext {
 
     /// Bitmap-based IPv4 address pool (10.45.0.0/16)
     pub ipv4_pool: Ipv4Pools,
+    /// #2668: the IPv6 prefixes of `smf.session`.
+    pub ipv6_pool: Ipv6Pools,
+    /// #2668: `smf.pdu_session_types`, checked.
+    pub session_types: Vec<crate::session_types::DnnTypes>,
 
     /// Counter for allocating GTPv1 TEIDs on the Gn interface
     pub gn_teid_counter: AtomicU32,
@@ -2400,6 +2451,8 @@ pub struct UnrestorableSession {
     /// The UE's IPv4 address, if it could be salvaged from the raw record: the
     /// restored allocation that boot must free (#912 review M3).
     pub ue_ip: Option<[u8; 4]>,
+    /// And its prefix (#2668).
+    pub ue_ipv6: Option<Ipv6Addr>,
     /// The NSACF admission, if the raw record says it was admitted (#1072 review
     /// m1): SUPI, PSI, SST and SD, so boot can count the session out.
     pub nsac: Option<(String, u8, u8, Option<String>)>,
@@ -2465,6 +2518,8 @@ impl SmfContext {
             max_num_of_sess: 0,
             max_num_of_bearer: 0,
             ipv4_pool: Ipv4Pools::default(),
+            ipv6_pool: Ipv6Pools::default(),
+            session_types: Vec::new(),
             gn_teid_counter: AtomicU32::new(1),
             gn_addr: std::env::var("SMF_GN_ADDR")
                 .ok()
@@ -2743,6 +2798,7 @@ impl SmfContext {
             pfcp_sessions,
             policy_bindings,
             ipv4_allocations,
+            ipv6_resting: self.ipv6_pool.resting(),
             cp_n4_seids,
             far_peers,
             session_upfs,
@@ -2838,6 +2894,9 @@ impl SmfContext {
                         let salvaged_ip: Option<[u8; 4]> = field("ue_ip", "ueIp")
                             .and_then(|ip| serde_json::from_value::<[u8; 4]>(ip).ok())
                             .filter(|ip| *ip != [0; 4]);
+                        let salvaged_prefix: Option<Ipv6Addr> = v
+                            .get("ue_ipv6")
+                            .and_then(|p| serde_json::from_value(p.clone()).ok());
                         // #1072 review m1: an admitted session is counted out at boot.
                         let salvaged_nsac = field("nsac_admitted", "nsacAdmitted")
                             .and_then(|a| a.as_bool())
@@ -2860,6 +2919,7 @@ impl SmfContext {
                                     sm_context_ref: k,
                                     status_uri: salvaged,
                                     ue_ip: salvaged_ip,
+                                    ue_ipv6: salvaged_prefix,
                                     nsac: salvaged_nsac,
                                     reason: format!("policy binding could not be restored: {e}"),
                                 });
@@ -3111,11 +3171,19 @@ impl SmfContext {
                 }
             })
             .collect();
-        let bound: std::collections::HashSet<[u8; 4]> =
+        let (bound, bound6): (std::collections::HashSet<[u8; 4]>, Vec<Option<Ipv6Addr>>) =
             read_through(&self.policy_bindings, "policy_bindings")
                 .values()
-                .map(|b| b.ue_ip)
-                .collect();
+                .map(|b| (b.ue_ip, b.ue_ipv6))
+                .unzip();
+        // #2668: before the resting ones, which such a one never is. A binding that cannot
+        // be read has its prefix until it is released.
+        let bound6: std::collections::HashSet<Ipv6Addr> = bound6.into_iter().flatten().collect();
+        let unread = unrestorable.iter().filter_map(|u| u.ue_ipv6);
+        let pending = pending_n4.iter().filter_map(|p| p.prefix);
+        for prefix in bound6.iter().copied().chain(unread).chain(pending) {
+            self.ipv6_pool.reserve(prefix);
+        }
         // The addresses go back into their pools before the records hold them.
         let mut n_addrs = 0usize;
         let mut outside = Vec::new();
@@ -3138,8 +3206,16 @@ impl SmfContext {
             );
         }
         if self.is_global {
-            let in_use = |a: Ipv4Addr| bound.contains(&a.octets());
-            crate::n4_release::restore(pending_n4, &self.ipv4_pool, in_use);
+            let in_use = |a: SessionAddress| {
+                a.v4.is_some_and(|ip| bound.contains(&ip.octets()))
+                    || a.v6.is_some_and(|p| bound6.contains(&p))
+            };
+            crate::n4_release::restore(pending_n4, self, in_use);
+        }
+        let resting = doc.get("ipv6Resting").cloned().unwrap_or_default();
+        match serde_json::from_value::<Option<Vec<(Ipv6Addr, u64)>>>(resting) {
+            Ok(resting) => self.ipv6_pool.restore_resting(&resting.unwrap_or_default()),
+            Err(e) => log::warn!("skipping the unreadable resting prefixes: {e}"),
         }
 
         // #193: only sessions that actually restored are worth signalling about --
@@ -3749,6 +3825,7 @@ impl SmfContext {
             Ok(mut smf_n4_seid_hash),
             Ok(mut s5c_teid_hash),
             Ok(mut ipv4_hash),
+            Ok(mut ipv6_hash),
             Ok(mut smf_ue_list),
             Ok(mut supi_hash),
         ) = (
@@ -3756,6 +3833,7 @@ impl SmfContext {
             self.smf_n4_seid_hash.write(),
             self.s5c_teid_hash.write(),
             self.ipv4_hash.write(),
+            self.ipv6_hash.write(),
             self.smf_ue_list.write(),
             self.supi_hash.write(),
         )
@@ -3784,6 +3862,10 @@ impl SmfContext {
                 let ip = Ipv4Addr::from(b.ue_ip);
                 sess.set_ipv4_addr(ip);
                 ipv4_hash.insert(u32::from(ip), sess.id);
+            }
+            if let Some(prefix) = b.ue_ipv6 {
+                sess.set_ipv6_prefix(64, prefix);
+                ipv6_hash.insert(first_64(prefix), sess.id);
             }
             smf_n4_seid_hash.insert(sess.smf_n4_seid, sess.id);
             s5c_teid_hash.insert(sess.smf_n4_teid, sess.id);
@@ -3849,8 +3931,8 @@ impl SmfContext {
                         self.ipv4_pool.release(addr);
                     }
                     if let Some((_, addr)) = sess.ipv6_prefix {
-                        let prefix: [u8; 8] = addr.octets()[..8].try_into().unwrap_or([0; 8]);
-                        ipv6_hash.remove(&prefix);
+                        ipv6_hash.remove(&first_64(addr));
+                        self.ipv6_pool.release(addr);
                     }
                     if let Some(ref location) = sess.paging_n1n2message_location {
                         n1n2message_hash.remove(location);
@@ -4063,12 +4145,11 @@ impl SmfContext {
             }
         }
         if ipv6 != sess.ipv6_prefix {
-            let prefix = |a: Ipv6Addr| -> [u8; 8] { a.octets()[..8].try_into().unwrap_or([0; 8]) };
             if let Some((_, old)) = ipv6 {
-                ipv6_hash.remove(&prefix(old));
+                ipv6_hash.remove(&first_64(old));
             }
             if let Some((_, new)) = sess.ipv6_prefix {
-                ipv6_hash.insert(prefix(new), id);
+                ipv6_hash.insert(first_64(new), id);
             }
         }
         if location != sess.paging_n1n2message_location {
@@ -5064,7 +5145,7 @@ impl Drop for SeededState {
         retain_keys(&ctx.session_upfs, &self.session_upfs);
         retain_keys(&ctx.iupf_legs, &self.iupf_legs);
         crate::retain_gsm_timers_for_test(&self.gsm_timers);
-        crate::n4_release::retain_for_test(&self.n4_deletions, &ctx.ipv4_pool);
+        crate::n4_release::retain_for_test(&self.n4_deletions, &ctx);
     }
 }
 
@@ -6670,7 +6751,9 @@ mod tests {
             );
             let mut ctx = SmfContext::new();
             ctx.init(100, 200, 400);
-            let entries = crate::address_pools::parse(&entries.unwrap()).unwrap();
+            let entries = crate::address_pools::parse(&entries.unwrap(), false)
+                .unwrap()
+                .0;
             ctx.ipv4_pool = Ipv4Pools::new(&entries);
             ctx.set_state_file(path.clone()).unwrap();
             assert_eq!(ctx.ipv4_pool.active_count(), 1);
@@ -6680,6 +6763,83 @@ mod tests {
             assert!(ctx.ipv4_pool.release("10.60.0.2".parse().unwrap()));
             ctx.persist();
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2668: the prefixes of sessions, of a binding that cannot be read, of a session that a
+    /// UPF has not deleted yet, and those that rest, are not given out after a restart. An
+    /// SMF of before writes the file without what it does not know.
+    #[test]
+    fn no_prefix_is_given_out_again_after_a_restart_2668() {
+        let path = temp_state_path("prefixes");
+        let _ = std::fs::remove_file(&path);
+        let subnets = "[{subnet: '2001:db8:7::/61'}]";
+        let started = || {
+            let entries: Vec<crate::address_pools::SessionYaml> =
+                serde_yaml::from_str(subnets).unwrap();
+            let pools = crate::address_pools::parse(&entries, true).unwrap().1;
+            let mut ctx = SmfContext::new();
+            ctx.init(100, 200, 400);
+            ctx.ipv6_pool = Ipv6Pools::new(&pools);
+            ctx.set_state_file(path.clone()).unwrap();
+            ctx
+        };
+        let next = |ctx: &SmfContext| ctx.ipv6_pool.allocate_for("internet", None);
+        let ends = crate::cp_tunnel::Ends {
+            smf_teid: 1,
+            upf_teid: 2,
+            upf: Ipv4Addr::new(192, 0, 2, 7),
+        };
+        let prefixes: Vec<Ipv6Addr>;
+        {
+            let ctx = started();
+            prefixes = (0..3).map(|_| next(&ctx).unwrap()).collect();
+            for (n, reference) in ["ref-1", "ref-2"].into_iter().enumerate() {
+                let state = crate::gsm_sm::GsmState::Operational;
+                let mut b = binding("imsi-001010000026680", n as u8 + 5, [0; 4], state);
+                b.pdu_session_type = 2;
+                b.ue_ipv6 = Some(prefixes[n]);
+                b.router = Some(ends);
+                ctx.policy_bindings
+                    .write()
+                    .unwrap()
+                    .insert(reference.to_string(), b);
+                ctx.pfcp_sessions
+                    .write()
+                    .unwrap()
+                    .insert(reference.to_string(), 7);
+            }
+            assert!(ctx.ipv6_pool.release(prefixes[2]));
+            ctx.persist();
+        }
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+        };
+        let mut doc = read();
+        doc["policyBindings"]["ref-2"]["psi"] = "x".into();
+        std::fs::write(&path, doc.to_string()).unwrap();
+
+        let ctx = started();
+        let b = ctx.policy_bindings.read().unwrap()["ref-1"].clone();
+        assert_eq!((b.ue_ipv6, b.router), (Some(prefixes[0]), Some(ends)));
+        let lost = ctx.unrestorable_sessions.read().unwrap()[0].ue_ipv6;
+        assert_eq!(lost, Some(prefixes[1]));
+        assert_eq!(ctx.ipv6_pool.allocated(), prefixes[..2]);
+        // Seven without the gateway's, less these three.
+        let others: Vec<_> = (0..4).map(|_| next(&ctx).unwrap()).collect();
+        assert!(others.iter().all(|p| !prefixes.contains(p)));
+        assert!(next(&ctx).is_err());
+
+        // The file of an SMF of before: no resting prefixes, and no member of a binding.
+        let mut old = read();
+        old.as_object_mut().unwrap().remove("ipv6Resting");
+        let b = old["policyBindings"]["ref-1"].as_object_mut().unwrap();
+        assert!(b.remove("ue_ipv6").is_some() && b.remove("router").is_some());
+        std::fs::write(&path, old.to_string()).unwrap();
+        let ctx = started();
+        let b = ctx.policy_bindings.read().unwrap()["ref-1"].clone();
+        assert_eq!((b.ue_ipv6, b.router), (None, None));
+        assert!(ctx.ipv6_pool.resting().is_empty());
         let _ = std::fs::remove_file(&path);
     }
 

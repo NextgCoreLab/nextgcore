@@ -63,7 +63,7 @@ smf:
 
 ## Parsed parameters
 
-The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`) deserializes `smf.sbi`, `smf.gtpc`, `smf.dns` and `smf.mtu`. Only the **first** entry of each list is used.
+The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`) deserializes `smf.sbi`, `smf.gtpc`, `smf.gtpu`, `smf.dns` and `smf.mtu`, and the sections with a chapter of their own below. Of the servers and NRFs only the **first** entry is used.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -71,8 +71,9 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.sbi.server[0].port` | u16 | `7777` | SBI server port. The callback base URI and the NRF NFProfile use the advertised host: `NEXTGCORE_SBI_ADVERTISE`, else `smf.sbi.server[0].advertise`, else the address when it is not a wildcard (#1322). With a wildcard and nothing to advertise (and no `SMF_SBI_ADVERTISE_URI`), smfd refuses to start; it used to swap in `127.0.0.1`, and passed `::` through. |
 | `smf.sbi.client.nrf[0].uri` | string | none | NRF base URI; seeded into the SBI context for NF registration. Without it the SMF operates NRF-less. |
 | `smf.gtpc.server[0].address` / `.port` | string / u16 | unset / `2123` | S5/S8 GTPv2-C bind address for the PGW-C role (#52). Unset leaves the PGW-C role unbound; a second entry is named in a warning and ignored. The EPC compose runs a dedicated smfd as PGW-C with `docker/rust/configs/epc/pgwc.yaml`. |
-| `smf.dns` | list of strings | none | DNS servers signalled to the UE in the Establishment Accept's ePCO. IPv6 entries are accepted and skipped (only the IPv4 DNS container is emitted). With an EASDF DNS context the address of the EASDF comes first (#3059). |
-| `smf.mtu` | u16 | none | IPv4 link MTU signalled in the same ePCO. |
+| `smf.dns` | list of strings | none | DNS servers signalled to the UE in the Establishment Accept's ePCO. A UE is told the servers of the IP versions its session has: IPv4 ones in container 000DH, IPv6 ones in 0003H and in the Router Advertisement (its first three). With an EASDF DNS context the address of the EASDF comes first (#3059). |
+| `smf.gtpu.server[0].address` | IPv4 address | none | Where the UPFs send what is for the SMF itself, UDP port 2152. Read only when [IPv6](#pdu-session-types-smfpdu_session_types) is on. |
+| `smf.mtu` | u16 | none | IPv4 link MTU signalled in the same ePCO. A session with IPv6 is told it in the Router Advertisement too, from 1280 on. |
 | `smf.policy.pcc_sdf_enforcement` | bool | `true` | Enforce PCF PCC rules as SDF PDRs, downlink and uplink, and per-rule QERs at the UPF (#2315, #2665). A rule whose 5QI, ARP or other binding parameter is not that of the default QoS flow gets a QoS flow, which the UPF, the NG-RAN and the UE are told of; rules with the same parameters share it. A UE can ask for a QoS rule, change it and delete it; the PCF decides (#2740). On by default since #2507; `false` accepts the rules and enforces none. Only standardised 5QIs are supported: a rule with another one is not enforced (WARN, and reported to the PCF). Logged at startup (`smf.policy.pcc_sdf_enforcement=<bool>`). Failure counter: `smf_pcc_sdf_rule_failures_total{op,reason}`. A rule whose `flowStatus` closes a gate is always installed, and the UPF drops its packets in that direction (#2877). If its other direction can be bound to no QoS flow, the rule is reported `INACTIVE` (`NO_QOS_FLOW_BOUND`). With this on, smfd also reports the rules a PCF asks about with `SUCC_RES_ALLO` as `ACTIVE` once the UPF has them (#3155). |
 | `smf.policy.transport_marking` | list | empty | DSCP of the GTP-U packets of a QoS flow, sent to the UPF as Transport Level Marking (TS 29.244 §5.4.13, #2757). Each entry has `five_qi`, `dscp` (0 to 63) and, optionally, `arp_priority_level_max` (1 to 15: only flows with this ARP priority level or a lower number). The first entry that fits is used, then the standard one: 46 for 5QI 1, 65, 82, 83, 85 to 88; 34 for 2, 84, 89, 90; 26 for 3, 66; 24 for 4; 18 for 6; 10 for 7; 0 for 5, 8, 9. For any other 5QI none is sent and upfd uses its `--default-dscp`. An invalid entry stops the start. |
 | `smf.policy.revalidation_lead_seconds` | integer | `10` | How long before its `revalidationTime` the PCF is asked for the policy again, when it provisioned the trigger `RE_TIMEOUT` (TS 29.512 §4.2.4.3, #2727). A time that is nearer than twice this is asked for halfway. Each session asks up to the same time again earlier, at random, and at most 32 requests are open at a time, so that many sessions with one time do not ask at once. Align it with the PCF: from then on it should answer with the policy for after that time. The time is in the state file; one that passed while smfd was down is asked for at the start. |
@@ -388,11 +389,11 @@ The UE then re-establishes the session and selects a P-CSCF again. TS 23.380 als
 
 ## UE address pools (`smf.session`)
 
-Each entry of the list is one IPv4 subnet the SMF gives UE addresses from (#2669). With no IPv4 entry there is one pool, 10.45.0.0/16, for every session.
+Each entry of the list is one subnet the SMF gives UE addresses, or IPv6 prefixes, from (#2669, #2668). With no IPv4 entry there is one pool, 10.45.0.0/16, for every session. There is no default IPv6 pool.
 
 | Key | Meaning |
 |-----|---------|
-| `subnet` | Address and prefix length, /8 to /29. An IPv6 subnet is checked but not used: the SMF gives out IPv4 addresses only. |
+| `subnet` | Address and prefix length: IPv4 /8 to /29, IPv6 /16 to /63. Each session with IPv6 gets a /64 of an IPv6 subnet. IPv6 subnets are used only when [`smf.pdu_session_types`](#pdu-session-types-smfpdu_session_types) allows IPv6. |
 | `gateway` | An address of the subnet that no UE gets. Default: the first one. The network and broadcast addresses are not given out either. |
 | `dnn` | The pool is for sessions of this DNN only. |
 | `s_nssai` | The pool is for sessions of this slice only: `sst`, and `sd` as six hex digits. Without `sd` it is for every SD of the SST. |
@@ -436,6 +437,55 @@ smf:
 - With `SMF_PGW_FQDN` the interworking slice (`SMF_IWK_SNSSAI`) is always registered, for every DNN unless the list has an entry for it. **Without the list it is the only one**, and AMFs that select by slice send the SMF no sessions of other slices. The SMF logs a warning for this at the start.
 - An unknown key, an empty DNN or list of DNNs, a wrong SD and two entries for the same slice stop the start with an error that names the entry.
 
+## PDU session types (`smf.pdu_session_types`)
+
+Which types a session can have (#2668, TS 23.501 §5.8.2.2.1). Without an entry for it a DNN has IPv4 sessions only, so IPv6 is off until it is turned on here.
+
+| Key | Meaning |
+|-----|---------|
+| `allowed` | One or more of `IPV4`, `IPV6` and `IPV4V6`. `IPV4V6` allows the other two as well. |
+| `dnn`, `s_nssai` | The sessions the entry is for, as in `smf.session`. The entry that names a session most closely is used. |
+
+```yaml
+smf:
+  gtpu:
+    server:
+      - address: 192.0.2.10     # this SMF, for the UPFs
+  session:
+    - subnet: 10.45.0.0/16
+    - subnet: 2001:db8:45::/48
+  pdu_session_types:
+    - dnn: internet
+      allowed: [IPV4V6]
+```
+
+To turn IPv6 on:
+
+1. Upgrade the UPFs first. The SMF is the UE's IPv6 router and talks to it through the UPF, which an earlier `upfd` cannot do.
+2. Open UDP port 2152 between the SMF and its UPFs, in both directions.
+3. Route the IPv6 subnet to each UPF, and on it to its TUN device (`ip -6 route add 2001:db8:45::/48 dev ogstun`, IPv6 forwarding on). `upfd` sets up only the IPv4 subnet by itself.
+4. Set the three sections above and restart the SMF. It does not start when an IPv6 type is allowed without an IPv6 subnet or without an IPv4 address in `smf.gtpu`.
+
+The subscription (`pduSessionTypes` in the UDM's `sm-data`) can take types away, never add one. What the UE gets:
+
+| The UE asks for | Allowed | Answer |
+|---|---|---|
+| a type that is allowed | | that type |
+| IPv4v6 | IPv4, but not IPv4v6 | IPv4, with 5GSM cause #50 |
+| IPv4v6 | IPv6 alone | IPv6, with cause #51 |
+| nothing | | IPv4, or IPv6 when that is allowed alone |
+| IPv6 | IPv4 alone | refused, cause #50 |
+| IPv4 | IPv6 alone | refused, cause #51 |
+
+**The UPF must show that it can.** No feature bit tells it, so the SMF sends a packet with a random value through each UPF and back, in a PFCP session of its own that is deleted at once. It does so after each new association, up to 5 times, 1 s apart, and every 60 s while nothing comes back. Until it has come back the UPF counts as one without IPv6: IPv6 is refused with cause #50, and IPv4v6 becomes IPv4 with cause #50. The gauge `smf_upf_cp_tunnel_works{upf="..."}` is 1 or 0 for each UPF, and the log has a line at each change.
+
+- **Address.** The UE makes its own address in its /64 (SLAAC; there is no DHCPv6). The SMF sends a Router Advertisement when the user plane is activated and answers the UE's Router Solicitations. It sends none to an idle UE. After a handover to another gNB the answers go there.
+- **Limit.** A UPF passes 20 packets of one session to and from the SMF at once, then 10 a second.
+- **The SMF's port** takes packets only on TEIDs it has given out, and only from the UPF of that session.
+- **A released prefix** rests for 10 minutes after the UPF has confirmed the deletion. No other UE gets it in that time, a restart with a state file included. When no prefix is free, a session that would have IPv6 is refused with cause #26, also one with IPv4v6.
+- **State file.** The prefixes are in it. An earlier release of the SMF reads such a file but ignores the prefixes, and its next write drops them. Release the sessions with IPv6 before a downgrade.
+- **5GS only.** A session with IPv6 gets no EPS bearer identity and does not move to EPS.
+
 ## User plane security (`smf.up_security`)
 
 Whether the NG-RAN must, should or must not protect the integrity and the confidentiality of a session's user plane (#2666, TS 23.501 §5.10.3). The policy of the subscription (`upSecurity` in the UDM's `sm-data`) comes first; the entries of this list are for a subscription without one. With neither, the NG-RAN is told nothing and follows its own configuration.
@@ -472,7 +522,8 @@ The example file follows an Open5GS-style layout, but the typed deserializer rea
 - **Subscribers in the log (#3323).** At info level and above the log has no SUPI, GPSI or PEI. A UE has a name such as `ue-3f9a10c2`, the same in all lines of one run of the SMF and another one after a restart. To find the lines of a subscriber, run the SMF with `RUST_LOG=nextgcore_smfd=debug`: at each session establishment one line has the name and the SUPI. A callback URI of a consumer is logged without its last segment and without a SUPI.
 - `global.max.peer` — not read.
 - `smf.pfcp` — PFCP addressing comes from the `SMF_PFCP_*` / `UPF_PFCP_*` environment variables.
-- `smf.gtpu`, `smf.metrics` — not deserialized (the metrics port is `SMF_METRICS_PORT`).
+- `smf.gtpu` — read only when `smf.pdu_session_types` allows IPv6.
+- `smf.metrics` — not deserialized (the metrics port is `SMF_METRICS_PORT`).
 - `smf.tls` — not read. The file comment says `TLS_ENABLED`/`SBI_SCHEME` enable TLS, but no code reads those variables; the SMF's SBI security follows `NEXTGCORE_SBI_PROFILE` (see [Configuration Overview](./overview.md)).
 
 ## Limits (#3258)

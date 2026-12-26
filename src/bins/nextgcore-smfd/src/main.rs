@@ -36,6 +36,7 @@ mod address_pools; // #2669: the UE address pools of smf.session
 mod binding;
 mod charging; // #2737: what is not charged, and that the operator hears of it
 mod context;
+mod cp_tunnel; // #2668: the user plane tunnel between the UPFs and this SMF
 mod default_flow; // #2741: a GBR QoS flow as the default one
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod demo_d443a; // nextgsim#471: N6 delays on QOS_MON (demo d443a-edge-budget)
@@ -65,7 +66,9 @@ mod n4_handler;
 mod n4_identity; // #797: the PFCP Node ID and CP F-SEID address
 mod n4_release; // #2658: N4 session deletions until the UPF confirms them
 mod n6_delay; // #1502: N6 delay measurement, provisioned over N4 association (TS 29.244 §5.33.8)
+mod ndp; // #2668: the SMF as the router of an IPv6 session
 use nextgcore_sbi::owner_binding; // #1860, on the shared #1865 helper
+mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
@@ -84,9 +87,11 @@ mod restoration; // #193: restoration signalling for resources the UPF no longer
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
 mod served_slices; // #2813: the slices and DNNs of the smfInfo
 mod serving_smf_change; // #2777: another SMF has the PDU session (TS 29.503 §5.3.2.3.2)
+mod session_address; // #2668: the addresses of a session
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
 mod session_modification;
+mod session_types; // #2668: the PDU session types of a DNN
 pub mod slicing; // Rel-17: per-slice QoS profiles
 mod sm_policy_association; // #2724: an SM policy association and the PCF it is at
 mod smf_sm;
@@ -102,6 +107,7 @@ mod up_security; // #2666: the User Plane Security Enforcement information
 mod usage_mon; // #3157: usage monitoring control
 
 use context::{smf_context_final, smf_context_init, smf_self};
+use session_address::SessionAddress;
 use sm_policy_association::SmPolicyAssociation;
 use smf_sm::SmfFsm;
 
@@ -172,6 +178,7 @@ fn render_metrics() -> String {
     n4_release::render(&mut out);
     event_delivery::NOTIFICATIONS.render(&mut out);
     state_writer::render(&mut out);
+    cp_tunnel::render(&mut out);
     pcc_sdf::render_metrics(&mut out);
     charging::render(&mut out);
     out.push_str(&render_smf_families());
@@ -874,13 +881,15 @@ struct SbiSection {
 struct SmfSection {
     sbi: Option<SbiSection>,
     gtpc: Option<GtpcSection>,
+    /// #2668: this SMF's end of the tunnels to the UPFs, for IPv6 sessions.
+    gtpu: Option<GtpcSection>,
+    /// #2668: the PDU session types of a DNN; IPv4 only without an entry.
+    pdu_session_types: Option<Vec<session_types::SessionTypesYaml>>,
     /// DNS servers signalled to the UE in the establishment accept's ePCO IE.
     ///
     /// The shipped `docker/rust/configs/5gc/smf.yaml` has declared these (and
     /// `mtu`) all along; nothing parsed them, so the UE received no DNS
-    /// configuration at all. IPv6 entries are accepted in the list and skipped
-    /// here — the ePCO container this SMF emits is the IPv4 DNS one, and
-    /// silently dropping a v6 address is better than failing to parse the file.
+    /// configuration at all. A session is told those of its own IP versions.
     dns: Option<Vec<String>>,
     /// IPv4 link MTU signalled in the same IE.
     mtu: Option<u16>,
@@ -967,12 +976,16 @@ struct SmfConfig {
     max_bearer: usize,
     /// NRF URI parsed from `smf.sbi.client.nrf[0].uri` (if present).
     nrf_uri: Option<String>,
-    /// IPv4 DNS servers for the establishment accept's ePCO IE.
-    dns_servers: Vec<std::net::Ipv4Addr>,
+    /// DNS servers for the establishment accept's ePCO IE.
+    dns_servers: Vec<std::net::IpAddr>,
     /// IPv4 link MTU for the same IE.
     mtu: Option<u16>,
     /// #2669: `smf.session`, checked. Empty: one pool for all, 10.45.0.0/16.
-    pools: Vec<address_pools::PoolConfig>,
+    pools: address_pools::Pools,
+    /// #2668: `smf.pdu_session_types`, checked.
+    session_types: Vec<session_types::DnnTypes>,
+    /// #2668: `smf.gtpu.server[0].address`.
+    gtpu_addr: Option<std::net::Ipv4Addr>,
     /// `smf.up_security`.
     up_security: Vec<up_security::LocalPolicy>,
     /// `smf.served_slices`.
@@ -1019,7 +1032,9 @@ impl Default for SmfConfig {
             mtu: None,
             up_security: Vec::new(),
             served_slices: Vec::new(),
-            pools: Vec::new(),
+            pools: Default::default(),
+            session_types: Vec::new(),
+            gtpu_addr: None,
             gtpc_addr: None,
             gtpc_port: 2123,
             pcc_rules: Vec::new(),
@@ -1096,22 +1111,31 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             }
         }
         if let Some(dns) = smf.dns {
-            // Only the IPv4 entries are usable by the ePCO container this SMF
-            // emits; a v6 address in the list is skipped with a note rather than
-            // treated as a config error.
             for entry in dns {
-                match entry.parse::<std::net::Ipv4Addr>() {
+                match entry.parse::<std::net::IpAddr>() {
                     Ok(addr) => config.dns_servers.push(addr),
-                    Err(_) => log::debug!(
-                        "smf.dns entry {entry:?} is not an IPv4 address; not signalled in ePCO"
-                    ),
+                    Err(_) => log::debug!("smf.dns entry {entry:?} is not an IP address"),
                 }
             }
         }
         config.mtu = smf.mtu;
         // #2669: a subnet that cannot be used fails startup.
-        config.pools = address_pools::parse(&smf.session.unwrap_or_default())
+        config.session_types = session_types::parse(smf.pdu_session_types.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.pdu_session_types {e}"))?;
+        let ipv6 = config.session_types.iter().any(|t| t.has_ipv6());
+        config.pools = address_pools::parse(&smf.session.unwrap_or_default(), ipv6)
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.session {e}"))?;
+        // #2668: only IPv6 sessions need the tunnel to the UPFs.
+        if ipv6 {
+            let servers = smf.gtpu.and_then(|g| g.server).unwrap_or_default();
+            let address = servers.into_iter().next().and_then(|s| s.address);
+            config.gtpu_addr = address.as_deref().and_then(|a| a.parse().ok());
+            anyhow::ensure!(
+                config.gtpu_addr.is_some() && !config.pools.1.is_empty(),
+                "SMF config '{path}': smf.pdu_session_types allows IPv6, which needs an IPv6 \
+                 subnet in smf.session and an IPv4 address in smf.gtpu.server"
+            );
+        }
         config.up_security = up_security::parse(smf.up_security.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.up_security {e}"))?;
         config.served_slices = served_slices::parse(smf.served_slices.unwrap_or_default())
@@ -1172,14 +1196,14 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
 /// A process-global because the accept is built deep inside the SBI handler
 /// chain, which threads no config; the same shape `NRF_URI` and the other
 /// startup-resolved values already use in this binary.
-static EPCO_CONFIG: std::sync::OnceLock<(Vec<std::net::Ipv4Addr>, Option<u16>)> =
+static EPCO_CONFIG: std::sync::OnceLock<(Vec<std::net::IpAddr>, Option<u16>)> =
     std::sync::OnceLock::new();
 
 /// The configured ePCO inputs, or `(&[], None)` before startup has resolved them
 /// (in which case no ePCO IE is emitted — the previous behaviour).
 ///
 /// [`dns_servers_for_ue`] puts the EASDF of a session before them.
-fn epco_config() -> (&'static [std::net::Ipv4Addr], Option<u16>) {
+fn epco_config() -> (&'static [std::net::IpAddr], Option<u16>) {
     match EPCO_CONFIG.get() {
         Some((dns, mtu)) => (dns.as_slice(), *mtu),
         None => (&[], None),
@@ -1187,13 +1211,42 @@ fn epco_config() -> (&'static [std::net::Ipv4Addr], Option<u16>) {
 }
 
 /// The DNS servers for the UE: the EASDF that holds a DNS context for the session, which is
-/// of no use when the UE asks another server (TS 23.501 §6.2.2, #3059), then `smf.dns`.
+/// of no use when the UE asks another server (TS 23.501 §6.2.2, #3059), then `smf.dns`. Those
+/// that a UE with the addresses `ue` can reach.
 fn dns_servers_for_ue(
-    easdf: Option<std::net::Ipv4Addr>,
-    configured: &[std::net::Ipv4Addr],
-) -> Vec<std::net::Ipv4Addr> {
-    let others = configured.iter().copied().filter(|a| Some(*a) != easdf);
-    easdf.into_iter().chain(others).collect()
+    ue: SessionAddress,
+    easdf: SessionAddress,
+    configured: &[std::net::IpAddr],
+) -> Vec<std::net::IpAddr> {
+    use std::net::IpAddr;
+    let v4 = easdf.v4.map(IpAddr::V4);
+    let mut servers: Vec<IpAddr> = v4.into_iter().chain(easdf.v6.map(IpAddr::V6)).collect();
+    let others = configured.iter().filter(|a| !servers.contains(a));
+    let others: Vec<IpAddr> = others.copied().collect();
+    servers.extend(others);
+    servers.retain(|a| match a.is_ipv4() {
+        true => ue.v4.is_some(),
+        false => ue.v6.is_some(),
+    });
+    servers
+}
+
+/// What the router of a session with `prefix` advertises: the DNS servers are those of the
+/// accept.
+fn router_of(prefix: std::net::Ipv6Addr, easdf: SessionAddress) -> ndp::Advertised {
+    let (dns, mtu) = epco_config();
+    let ue = SessionAddress::of([0; 4], Some(prefix));
+    let servers = dns_servers_for_ue(ue, easdf, dns).into_iter();
+    ndp::Advertised {
+        prefix,
+        mtu: mtu.filter(|m| *m >= 1280),
+        dns: servers
+            .filter_map(|a| match a {
+                std::net::IpAddr::V6(a) => Some(a),
+                std::net::IpAddr::V4(_) => None,
+            })
+            .collect(),
+    }
 }
 
 /// The demos this build can run: `d443a-edge-budget` and `d443f-compute-upf`,
@@ -1492,8 +1545,13 @@ async fn main() -> Result<()> {
         if let Some(text) = warning {
             log::warn!("{text}");
         }
-        ctx.ipv4_pool = address_pools::Ipv4Pools::new(&config.pools);
+        ctx.ipv4_pool = address_pools::Ipv4Pools::new(&config.pools.0);
         log::info!("UE address pools: {}", ctx.ipv4_pool);
+        ctx.ipv6_pool = ipv6_pools::Ipv6Pools::new(&config.pools.1);
+        for pool in &config.pools.1 {
+            log::info!("UE IPv6 prefix pool: {pool}");
+        }
+        ctx.session_types = config.session_types.clone();
     }
 
     // ---- #191: durable state, OFF by default ----
@@ -1773,6 +1831,9 @@ async fn main() -> Result<()> {
     // #2658: and unconfirmed session deletions, whose UPF may be gone from it too.
     n4_release::drop_unconfigured();
     drop(n4_release::spawn_retrier());
+    if let Some(address) = config.gtpu_addr {
+        start_cp_tunnel(address, &pfcp_clients).await?;
+    }
     drop(event_exposure::spawn_sweeper());
     // #1028 review m2: paths still failed at the last shutdown are held again.
     up_path::rearm_restored_holds();
@@ -1841,6 +1902,13 @@ async fn main() -> Result<()> {
         // inside pfcp_path); this tick owns only the 5GSM procedure timers.
     }
 
+    // #2668: a session that tries a UPF's tunnel is deleted while N4 is still up.
+    let probes = CP_TUNNEL_WATCHES
+        .lock()
+        .map(|mut w| std::mem::take(&mut *w));
+    for probe in probes.unwrap_or_default() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), probe).await;
+    }
     pfcp_assoc_handle.abort();
 
     // Graceful shutdown (#677, #718).
@@ -1901,6 +1969,51 @@ async fn main() -> Result<()> {
     log::info!("SMF context finalized");
 
     log::info!("NextGCore SMF stopped");
+    Ok(())
+}
+
+/// The tasks that try the UPFs' tunnels ([`cp_tunnel::watch`]); they end with [`SHUTDOWN`].
+static CP_TUNNEL_WATCHES: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The tunnels of the restored sessions (#2668).
+fn restore_routers(tunnel: &cp_tunnel::CpTunnel) {
+    let ctx = smf_self();
+    let Ok(ctx) = ctx.read() else { return };
+    let bindings = ctx.policy_bindings.read();
+    for b in bindings.iter().flat_map(|b| b.values()) {
+        if let (Some(ends), Some(prefix)) = (b.router, b.ue_ipv6) {
+            tunnel.restore(ends, router_of(prefix, b.easdf_dns_servers()));
+        }
+    }
+}
+
+/// This SMF's end of the tunnels to `upfs`, at `address`, with those of the restored sessions
+/// (#2668). With 0.0.0.0 the UPFs send to the address of N4.
+async fn start_cp_tunnel(
+    address: std::net::Ipv4Addr,
+    upfs: &[Arc<pfcp_path::PfcpClient>],
+) -> Result<()> {
+    let bind = std::net::SocketAddr::from((address, gtp_path::GTPU_PORT));
+    let own = match address.is_unspecified() {
+        true => upfs.first().map_or(address, |c| c.node_ip().into()),
+        false => address,
+    };
+    let tunnel = cp_tunnel::CpTunnel::bind(bind, own)
+        .await
+        .with_context(|| format!("Failed to bind the SMF GTP-U socket on {bind}"))?;
+    restore_routers(&tunnel);
+    log::info!("SMF GTP-U socket bound on {bind} for the solicitations of IPv6 sessions");
+    cp_tunnel::set_global(Some(tunnel.clone()));
+    tokio::spawn(tunnel.clone().serve());
+    let stop = || SHUTDOWN.load(Ordering::SeqCst);
+    let watch = |(n, upf): (usize, &Arc<pfcp_path::PfcpClient>)| {
+        tokio::spawn(cp_tunnel::watch(tunnel.clone(), upf.clone(), n, stop))
+    };
+    let watches: Vec<_> = upfs.iter().enumerate().map(watch).collect();
+    if let Ok(mut all) = CP_TUNNEL_WATCHES.lock() {
+        *all = watches;
+    }
     Ok(())
 }
 
@@ -3480,6 +3593,8 @@ struct PfcpSessionResult {
     upf_seid: u64,
     upf_teid: u32,
     upf_addr: [u8; 4],
+    /// #2668: the UPF's end of the tunnel to this SMF, when one was asked for.
+    router: Option<(u32, [u8; 4])>,
     /// #3169: `established` once the session is stored; dropped, the session is deleted.
     record: n4_release::Establishment,
 }
@@ -3515,6 +3630,20 @@ pub(crate) const UL_PDR_ID: u16 = 1;
 pub(crate) const DL_PDR_ID: u16 = 2;
 /// The FAR ID of a session's access-side (downlink) FAR (`pfcp_session_establish`).
 pub(crate) const DL_FAR_ID: u32 = 2;
+
+/// #2668: the PDR for the solicitations of a UE to its router, this SMF, with the FAR that
+/// sends them here, and the PDR for the answers. These go through [`DL_FAR_ID`], so they follow
+/// every change of the tunnel to the (R)AN.
+const TO_ROUTER_PDR_ID: u16 = 0x10;
+const TO_ROUTER_FAR_ID: u32 = 0x10;
+const FROM_ROUTER_PDR_ID: u16 = 0x11;
+
+/// The UPF chosen for a session with IPv6, and this SMF's end of the tunnel to it.
+struct RouterSide {
+    upf: Arc<pfcp_path::PfcpClient>,
+    tunnel: Arc<cp_tunnel::CpTunnel>,
+    teid: cp_tunnel::Teid,
+}
 
 /// The usage-reporting rule this SMF provisions for a new PDU session (#80,
 /// TS 29.244 §5.2.2, §7.5.2.4).
@@ -3621,29 +3750,35 @@ async fn pfcp_session_establish(
     sst: u8,
     qos: &SessionQos,
 ) -> Result<PfcpSessionResult> {
-    pfcp_session_establish_with(smf_n4_seid, ue_ip, dnn, sst, qos, &[], &[]).await
+    let ue = SessionAddress::of(ue_ip, None);
+    pfcp_session_establish_with(smf_n4_seid, ue, dnn, sst, qos, &[], &[], None).await
 }
 
 /// [`pfcp_session_establish`] with the PCF's PCC rules the UPF is to enforce on the
 /// default QoS flow (#2315, [`pcc_sdf::plan`]): their QERs and PDRs go in the same
-/// request.
+/// request. With a `router`, the session has IPv6 (#2668).
+#[allow(clippy::too_many_arguments)]
 async fn pfcp_session_establish_with(
     smf_n4_seid: u64,
-    ue_ip: [u8; 4],
+    ue: SessionAddress,
     dnn: &str,
     sst: u8,
     qos: &SessionQos,
     sdf: &[pcc_sdf::SdfRule],
     flows: &[qos_flow::QosFlow],
+    router: Option<&RouterSide>,
 ) -> Result<PfcpSessionResult> {
     use n4_build::{pfcp_ie, FarParams, PdrParams, PfcpMessageBuilder, QerParams};
 
     // Issue #20: pick the UPF for this NEW session — the least-loaded
     // associated pool peer when the compute-aware-upf feature is enabled,
     // the sole/default client otherwise (identical to the legacy path).
-    let client = pfcp_path::select_upf()
-        .await
-        .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?;
+    let client = match router {
+        Some(router) => router.upf.clone(),
+        None => pfcp_path::select_upf()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?,
+    };
 
     // TS 29.244 6.2.6.2: no session signalling without an association
     if !client.is_associated().await {
@@ -3651,12 +3786,8 @@ async fn pfcp_session_establish_with(
     }
 
     log::info!(
-        "PFCP Session Establishment: UPF={}, UE IP={}.{}.{}.{}",
-        client.peer(),
-        ue_ip[0],
-        ue_ip[1],
-        ue_ip[2],
-        ue_ip[3]
+        "PFCP Session Establishment: UPF={}, SEID={smf_n4_seid:#x}",
+        client.peer()
     );
 
     // Build PFCP payload: Node ID + F-SEID + Create PDR (uplink) + Create FAR
@@ -3742,7 +3873,7 @@ async fn pfcp_session_establish_with(
         // #2208: N9 when an I-UPF will precede this PSA; omitted otherwise.
         source_interface_type: iupf::will_insert(dnn).then_some(iupf::INTERFACE_TYPE_N9),
     };
-    let shared_f_teid = sdf.iter().any(|r| !r.ul_pdr_ids.is_empty());
+    let shared_f_teid = router.is_some() || sdf.iter().any(|r| !r.ul_pdr_ids.is_empty());
 
     // Create PDR 1 (Uplink): UE -> UPF -> DN
     let ul_pdr = PdrParams {
@@ -3752,8 +3883,8 @@ async fn pfcp_session_establish_with(
         source_interface: 0, // Access
         f_teid: Some(n4_build::CHOOSE_F_TEID),
         f_teid_choose: shared_f_teid.then_some(pcc_sdf::UPLINK_CHOOSE_ID),
-        ue_ip_address: Some((Some(ue_ip), None, true)), // source
-        outer_header_removal: Some(0),                  // GTP-U/UDP/IPv4
+        ue_ip_address: ue.pdi(true),   // source
+        outer_header_removal: Some(0), // GTP-U/UDP/IPv4
         far_id: Some(1),
         qer_id: Some(flow_qer_id),
         qfi: Some(flow_qfi),
@@ -3780,8 +3911,8 @@ async fn pfcp_session_establish_with(
     let dl_pdr = PdrParams {
         pdr_id: 2,
         precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
-        source_interface: 1, // Core (TS 29.244 8.2.24)
-        ue_ip_address: Some((Some(ue_ip), None, false)), // destination
+        source_interface: 1,          // Core (TS 29.244 8.2.24)
+        ue_ip_address: ue.pdi(false), // destination
         far_id: Some(2),
         qer_id: Some(flow_qer_id),
         qfi: Some(flow_qfi),
@@ -3806,17 +3937,42 @@ async fn pfcp_session_establish_with(
 
     // #2315: each enforced PCC rule's PDRs, at its precedence, ahead of PDRs 1 and 2
     // (#2314), through its QER and the flow's.
-    for pdr in pcc_sdf::create_dl_pdrs(sdf, ue_ip, flow, SESSION_URR_ID)
+    for pdr in pcc_sdf::create_dl_pdrs(sdf, ue, flow, SESSION_URR_ID)
         .into_iter()
         .chain(pcc_sdf::create_ul_pdrs(
             sdf,
-            ue_ip,
+            ue,
             flow,
             SESSION_URR_ID,
             uplink,
         ))
     {
         builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
+    }
+
+    // #2668: before every other rule, and not counted.
+    if let Some(router) = router {
+        let to = PdrParams {
+            pdr_id: TO_ROUTER_PDR_ID,
+            source_interface: 0,
+            f_teid_choose: Some(pcc_sdf::UPLINK_CHOOSE_ID),
+            source_interface_type: uplink.source_interface_type,
+            outer_header_removal: Some(0),
+            sdf_filters: ndp::TO_ROUTER.map(String::from).to_vec(),
+            far_id: Some(TO_ROUTER_FAR_ID),
+            ..Default::default()
+        };
+        let from = PdrParams {
+            f_teid: Some(n4_build::CHOOSE_F_TEID),
+            far_id: Some(DL_FAR_ID),
+            qer_id: Some(flow_qer_id),
+            ..cp_tunnel::from_smf(FROM_ROUTER_PDR_ID)
+        };
+        for pdr in [to, from] {
+            builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
+        }
+        let far = router.tunnel.far(TO_ROUTER_FAR_ID, router.teid.teid);
+        builder.add_tlv(pfcp_ie::CREATE_FAR, &n4_build::build_create_far(&far));
     }
 
     // Create Bridge/Router Info (IE 194, TS 29.244 §5.26.2), #321.
@@ -3854,8 +4010,7 @@ async fn pfcp_session_establish_with(
     // Send through the transaction engine: T1 retransmission up to N1
     // attempts, exhaustion = error (TS 29.244 7.2.1). SEID=0 for a new
     // session (TS 29.244 7.2.2.4.2).
-    let record =
-        n4_release::Establishment::begin(&client, smf_n4_seid, Some(ue_ip.into()), &payload);
+    let record = n4_release::Establishment::begin(&client, smf_n4_seid, ue, &payload);
     let (resp_type, resp_body) = record
         .send(&payload)
         .await
@@ -3884,6 +4039,7 @@ async fn pfcp_session_establish_with(
     let mut upf_seid: u64 = 0;
     let mut upf_teid: u32 = 0;
     let mut upf_ip: [u8; 4] = [127, 0, 0, 1];
+    let mut router_end = None;
     // #321: the DS-TT port number and 5GS User Plane Node ID the UPF allocated,
     // present only when the BII request above was sent and honoured.
     let mut bridge_info: Option<nextgcore_pfcp::types::CreatedBridgeInfoForTsc> = None;
@@ -3922,6 +4078,12 @@ async fn pfcp_session_establish_with(
             }
             8 => {
                 // Created PDR (0x0008)
+                let id = pfcp_path::find_ie(ie_value, pfcp_ie::PDR_ID);
+                if router.is_some() && id == Some(&FROM_ROUTER_PDR_ID.to_be_bytes()[..]) {
+                    router_end = cp_tunnel::f_teid_of(ie_value);
+                    offset = ie_end;
+                    continue;
+                }
                 // Parse inner IEs of Created PDR group
                 let mut inner_off = 0;
                 while inner_off + 4 <= ie_value.len() {
@@ -3985,6 +4147,9 @@ async fn pfcp_session_establish_with(
         // The UPF has the session: dropping `record` deletes it.
         anyhow::bail!("PFCP Session Establishment Response missing Created PDR F-TEID");
     }
+    if router.is_some() && router_end.is_none() {
+        anyhow::bail!("PFCP Session Establishment Response without the tunnel to the SMF");
+    }
 
     log::info!("PFCP Session Established: UPF SEID={upf_seid:#x}, UPF TEID=0x{upf_teid:08x}");
 
@@ -4030,6 +4195,7 @@ async fn pfcp_session_establish_with(
         upf_seid,
         upf_teid,
         upf_addr: upf_ip,
+        router: router_end.map(|(teid, ip)| (teid, ip.octets())),
         record,
     })
 }
@@ -4231,7 +4397,7 @@ fn parse_created_pdr_fteid(body: &[u8]) -> Option<(u32, [u8; 4])> {
 async fn pfcp_session_delete(
     smf_n4_seid: u64,
     upf_seid: u64,
-    ue_ip: Option<std::net::Ipv4Addr>,
+    ue_ip: impl Into<SessionAddress>,
 ) -> Result<()> {
     n4_release::Deletion::begin(smf_n4_seid, upf_seid, ue_ip)
         .send()
@@ -4250,17 +4416,20 @@ fn forget_deleted_n4_session(sm_context_ref: &str) {
     }
 }
 
-/// The UE IPv4 address of an SM context.
-fn ue_address_for(sm_context_ref: &str) -> Option<std::net::Ipv4Addr> {
-    let bound = lookup_policy_binding(sm_context_ref)
-        .map(|b| b.ue_ip)
-        .filter(|ip| *ip != [0; 4])
-        .map(std::net::Ipv4Addr::from);
-    bound.or_else(|| {
+/// The UE's addresses of an SM context.
+fn ue_address_for(sm_context_ref: &str) -> SessionAddress {
+    let bound = lookup_policy_binding(sm_context_ref).map(|b| b.ue_address());
+    let of_session = || {
         let ctx = smf_self();
         let ctx = ctx.read().ok()?;
-        ctx.sess_find_by_sm_context_ref(sm_context_ref)?.ipv4_addr
-    })
+        let sess = ctx.sess_find_by_sm_context_ref(sm_context_ref)?;
+        Some(SessionAddress {
+            v4: sess.ipv4_addr,
+            v6: sess.ipv6_prefix.map(|(_, prefix)| prefix),
+        })
+    };
+    let bound = bound.filter(|ue| !ue.is_none());
+    bound.or_else(of_session).unwrap_or_default()
 }
 
 // =============================================================================
@@ -5060,14 +5229,12 @@ fn subscription_refusal(
         E::Barred => (403, "SUBSCRIPTION_DENIED", gsm::OPERATOR_DETERMINED_BARRING),
         E::SliceNotSubscribed => (403, "SNSSAI_DENIED", gsm::MISSING_OR_UNKNOWN_DNN_IN_A_SLICE),
         E::DnnNotSubscribed => (403, "DNN_DENIED", gsm::MISSING_OR_UNKNOWN_DNN),
-        E::PduTypeNotSubscribed { ipv6_only: true } => (
+        E::PduTypeNotSubscribed(cause) => (
             403,
             "PDUTYPE_DENIED",
-            gsm::PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED,
+            cause.unwrap_or(gsm::UNKNOWN_PDU_SESSION_TYPE),
         ),
-        E::PduTypeNotSubscribed { ipv6_only: false } => {
-            (403, "PDUTYPE_DENIED", gsm::UNKNOWN_PDU_SESSION_TYPE)
-        }
+        E::NoPrefix => (500, "INSUFFICIENT_RESOURCES", gsm::INSUFFICIENT_RESOURCES),
         E::IntegrityRateTooLow => (
             403,
             "INTEGRITY_PROTECTED_MDR_NOT_ACCEPTABLE",
@@ -5566,7 +5733,7 @@ async fn adopt_existing_session(
         .requested_pdu_session_type
         .unwrap_or(binding.pdu_session_type);
     let (epco_dns, epco_mtu) = epco_config();
-    let epco_dns = dns_servers_for_ue(binding.easdf_dns_server, epco_dns);
+    let epco_dns = dns_servers_for_ue(binding.ue_address(), binding.easdf_dns_servers(), epco_dns);
     let n1 = policy::build_establishment_accept_with(
         binding.psi,
         create.n1.pti,
@@ -5577,7 +5744,7 @@ async fn adopt_existing_session(
         binding.ambr_dl_bps,
         binding.ambr_ul_bps,
         binding.ue_ip,
-        [0u8; 8],
+        ndp::UE_INTERFACE_ID,
         binding.sst,
         binding
             .sd
@@ -5585,7 +5752,7 @@ async fn adopt_existing_session(
             .and_then(|s| u32::from_str_radix(s, 16).ok()),
         &binding.dnn,
         (requested != binding.pdu_session_type)
-            .then_some(policy::gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
+            .then(|| session_types::only_allowed(binding.pdu_session_type)),
         &epco_dns,
         epco_mtu,
         binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
@@ -6103,8 +6270,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     }
                     (
                         req.pti,
-                        req.requested_pdu_session_type
-                            .unwrap_or(policy::pdu_session_type::IPV4),
+                        req.requested_pdu_session_type,
                         req.requested_ssc_mode.unwrap_or(0),
                     )
                 }
@@ -6128,24 +6294,33 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             }
         };
 
-    // Selected PDU session type: this SMF serves IPv4 (and the IPv4 leg of
-    // IPv4v6). IPv6-only/Ethernet/Unstructured → reject, 5GSM cause #50.
-    let selected_type = match requested_type {
-        policy::pdu_session_type::IPV4 | policy::pdu_session_type::IPV4V6 => {
-            policy::pdu_session_type::IPV4
-        }
-        other => {
-            log::warn!("Unsupported requested PDU session type {other} — rejecting (cause 50)");
-            return sm_context_create_error(
-                403,
-                "PDUTYPE_NOT_SUPPORTED",
-                pdu_session_id,
-                pti,
-                policy::gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED,
-                reject_to,
-            );
-        }
+    // The PDU session type (#2668): what the DNN has, less IPv6 on a UPF that has not shown its
+    // tunnel to this SMF to work. The subscription can narrow it further.
+    let configured = session_types::configured(&dnn, Some((sst, snssai_sd.as_deref())));
+    let router = match configured.has_ipv6() {
+        true => Box::pin(router_side()).await,
+        false => None,
     };
+    let allowed = match router {
+        Some(_) => configured,
+        None => configured.ipv4_only(),
+    };
+    if let Err(cause) = allowed.select(requested_type) {
+        log::warn!(
+            "PDU session type {requested_type:?} refused for DNN {dnn}: {allowed:?} allowed, \
+             {configured:?} configured"
+        );
+        // Only IPv6 is configured, and the UPF cannot serve it now.
+        let (status, error, gsm) = match cause {
+            Some(cause) => (403, "PDUTYPE_NOT_SUPPORTED", cause),
+            None => (
+                500,
+                "INSUFFICIENT_RESOURCES",
+                policy::gsm_cause::INSUFFICIENT_RESOURCES,
+            ),
+        };
+        return sm_context_create_error(status, error, pdu_session_id, pti, gsm, reject_to);
+    }
     // Authorise the requested SSC mode instead of echoing it (TS 23.502 §4.3.5).
     let selected_ssc = match authorize_ssc_mode(requested_ssc) {
         Ok(mode) => mode,
@@ -6206,8 +6381,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         }
         // The UE's address, from the pool of its DNN and S-NSSAI (#2669).
         let slice = Some((sst, snssai_sd.as_deref()));
-        match context.ipv4_pool.allocate_for(&dnn, slice) {
-            Ok(addr) => {
+        let wanted = allowed.may_have_ipv4(requested_type);
+        match wanted.then(|| context.ipv4_pool.allocate_for(&dnn, slice)) {
+            None => ue_ip_octets = [0; 4],
+            Some(Ok(addr)) => {
                 ue_ip_octets = addr.octets();
                 // Issue #191: persist the allocation HERE, before the session or
                 // the binding exists, because the failure directions are not
@@ -6216,7 +6393,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 // is using hands the same address to a second UE.
                 context.persist();
             }
-            Err(why) => {
+            Some(Err(why)) => {
                 log::error!(
                     "DNN {dnn}, SST {sst}, SD {}: {why}",
                     snssai_sd.as_deref().unwrap_or("none")
@@ -6256,14 +6433,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         return eps_to_5gs::sm_context_error(500, "SYSTEM_FAILURE", "SMF context unavailable");
     }
 
-    log::info!(
-        "SMF allocated: ref={}, UE IP={}.{}.{}.{}",
-        sm_context_ref,
-        ue_ip_octets[0],
-        ue_ip_octets[1],
-        ue_ip_octets[2],
-        ue_ip_octets[3]
-    );
+    log::info!("SMF allocated: ref={sm_context_ref}");
 
     // #78: roll back BOTH the address and the session registration. The session is
     // now registered in the context list before the PFCP leg is established (it has
@@ -6560,13 +6730,23 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let checked = checked.and_then(|subscribed| {
         let security = up_security(subscribed.as_ref().and_then(|s| s.up_security))?;
         let Some(sub) = &subscribed else {
-            return Ok((subscribed, selected_ssc, security));
+            let types = allowed.select(requested_type);
+            let types = types.map_err(udm::SmDataError::PduTypeNotSubscribed)?;
+            return Ok((subscribed, selected_ssc, security, types));
         };
-        sub.check_ipv4()?;
+        let types = sub.select_type(allowed, requested_type)?;
         let ssc = sub.select_ssc_mode(requested_ssc, ALLOWED_SSC_MODE_BITMAP)?;
-        Ok((subscribed, ssc, security))
+        Ok((subscribed, ssc, security, types))
     });
-    let (subscribed, selected_ssc, up_security) = match checked {
+    // #2668: the session holds its prefix, and frees it when it ends.
+    let checked = checked.and_then(|checked| {
+        let (selected, _) = checked.3;
+        let prefix = (selected != policy::pdu_session_type::IPV4)
+            .then(|| allocate_prefix(registered_sess_id, &dnn, (sst, snssai_sd.as_deref())))
+            .transpose()?;
+        Ok((checked, prefix))
+    });
+    let ((subscribed, selected_ssc, up_security, types), ue_ipv6) = match checked {
         Ok(checked) => checked,
         Err(why) => {
             log::warn!(
@@ -6591,6 +6771,21 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             return subscription_refusal(why, pdu_session_id, pti, reject_to);
         }
     };
+    let (selected_type, type_cause) = types;
+    // The subscription may have left an IPv4 address without a use.
+    let ue_ip_octets = match selected_type {
+        policy::pdu_session_type::IPV6 => {
+            if let Ok(ctx) = ctx.read() {
+                SessionAddress::of(ue_ip_octets, None).release(&ctx);
+            }
+            [0; 4]
+        }
+        _ => ue_ip_octets,
+    };
+    let rollback = || rollback_sm_context_create(&rollback_ref, registered_sess_id, ue_ip_octets);
+    let ue = SessionAddress::of(ue_ip_octets, ue_ipv6);
+    // Without a prefix the UPF is chosen as ever.
+    let router = router.filter(|_| ue_ipv6.is_some());
 
     // #293: subscribe to changes in what was just fetched, so an administrative edit
     // reaches a session that is already up (TS 23.502 §4.3.2.2.1 step 4,
@@ -6665,7 +6860,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 dnn: &dnn,
                 sst,
                 sd: snssai_sd.as_deref(),
-                ue_ipv4: ue_ip_octets,
+                ue,
                 notification_uri: &notification_uri,
                 // #310: the PCF's only input for the subscribed session-AMBR. The
                 // UDR's policy data does not carry it (TS 29.519 §5.6.2), so a
@@ -6836,12 +7031,13 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let mut establish_rule_reports = pcc_sdf::not_enforced_reports(&not_enforced, &[]);
     let est_result = match pfcp_session_establish_with(
         smf_n4_seid,
-        ue_ip_octets,
+        ue,
         &dnn,
         sst,
         &session_qos,
         &sdf_rules,
         &qos_flows,
+        router.as_ref(),
     )
     .await
     {
@@ -6869,7 +7065,17 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 &[],
                 failure_code,
             ));
-            pfcp_session_establish(smf_n4_seid, ue_ip_octets, &dnn, sst, &session_qos).await
+            Box::pin(pfcp_session_establish_with(
+                smf_n4_seid,
+                ue,
+                &dnn,
+                sst,
+                &session_qos,
+                &[],
+                &[],
+                router.as_ref(),
+            ))
+            .await
         }
         Err(e) => Err(e),
     };
@@ -6891,8 +7097,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         Vec::new()
     };
 
+    let router_side;
     let (upf_teid, upf_addr) = match est_result {
         Ok(result) => {
+            router_side = router.zip(result.router).zip(ue_ipv6);
             log::info!(
                 "PFCP session established: UPF SEID={:#x}, TEID=0x{:08x}, addr={}.{}.{}.{}",
                 result.upf_seid,
@@ -6988,11 +7196,20 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         pdu_session_id,
         &dnn,
         (sst, snssai_sd.as_deref()),
-        std::net::Ipv4Addr::from(ue_ip_octets),
+        ue,
         &easdf_report_uri(&sm_context_ref, &easdf_report_token),
     )
     .await;
-    let easdf_dns_server = easdf_context.as_ref().and_then(|c| c.dns_server);
+    let easdf_dns_servers = easdf_context.as_ref().map(|c| SessionAddress {
+        v4: c.dns_server,
+        v6: c.dns_server_v6,
+    });
+    let easdf_dns_servers = easdf_dns_servers.unwrap_or_default();
+    // #2668: from here on the UE's solicitations are answered.
+    let router_ends = router_side.map(|((side, (teid, ip)), prefix)| {
+        let router = router_of(prefix, easdf_dns_servers);
+        side.teid.open(teid, ip.into(), router)
+    });
     let (easdf_dns_context_id, easdf) = easdf_context.map(|c| (c.id, c.easdf)).unzip();
 
     // ---- #117: 5GS↔EPS interworking, EBI assignment (TS 23.502 §4.11.1.4.1) ----
@@ -7009,8 +7226,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     //
     // #2741: none for a session with a GBR default QoS flow, which cannot move to EPS
     // (TS 23.501 §5.7.2.7 NOTE 3).
-    let stays_in_5gs =
-        up_security::integrity_required(up_security) || session_qos.default_rates.is_some();
+    let stays_in_5gs = up_security::integrity_required(up_security) || session_qos.default_rates.is_some()
+        // #2668: the S5/S8 side of this SMF has IPv4 alone.
+        || ue.v6.is_some();
     let mapped_eps_bearer_id = match stays_in_5gs {
         true => None,
         false => {
@@ -7036,7 +7254,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 sess.session_name = Some(dnn.clone());
                 sess.full_dnn = Some(dnn.clone());
                 sess.pti = pti;
-                sess.ue_session_type = requested_type;
+                sess.ue_session_type = requested_type.unwrap_or(selected_type);
+                sess.session_type = context::PduSessionType::of(selected_type);
                 sess.ue_ssc_mode = selected_ssc;
                 sess.s_nssai = context::SNssai {
                     sst,
@@ -7045,7 +7264,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         .as_deref()
                         .and_then(|s| u32::from_str_radix(s, 16).ok()),
                 };
-                sess.set_ipv4_addr(std::net::Ipv4Addr::from(ue_ip_octets));
+                sess.ipv4_addr = ue.v4;
                 // #1629, TS 29.502 §5.2.2.2 step 3 ("same as step 3 of figure
                 // 5.2.2.3.2.2-1"): the 201 answers upCnxState ACTIVATING with the
                 // PDUSessionResourceSetupRequestTransfer, so the session is ACTIVATING
@@ -7160,6 +7379,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     pdu_session_type: selected_type,
                     ssc_mode: selected_ssc,
                     ue_ip: ue_ip_octets,
+                    ue_ipv6,
+                    router: router_ends,
                     dnn: dnn.clone(),
                     qfi,
                     five_qi: decision.def_five_qi,
@@ -7189,7 +7410,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     fsm: fsm.clone(),
                     easdf_dns_context_id: easdf_dns_context_id.clone(),
                     easdf,
-                    easdf_dns_server,
+                    easdf_dns_server: easdf_dns_servers.v4,
+                    easdf_dns_server_v6: easdf_dns_servers.v6,
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
                     sst,
@@ -7264,19 +7486,12 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // ---- N1: PDU Session Establishment Accept with authorized QoS ----
     // S-NSSAI (smfd-04) is taken from the create request's S-NSSAI; the SD hex
     // string (if any) is parsed back to its 24-bit value. The conditional QoS
-    // flow descriptions IE (0x79) is driven by `def_five_qi` vs the QFI. The
-    // IPv6 interface identifier is unused on the live path (this SMF grants the
-    // IPv4 leg only — see `selected_type`); the IPv4v6 encoding is smfd-05.
+    // flow descriptions IE (0x79) is driven by `def_five_qi` vs the QFI.
     let snssai_sd_u32 = snssai_sd
         .as_deref()
         .and_then(|s| u32::from_str_radix(s, 16).ok());
-    // TS 24.501 clause 8.3.2.2: when the UE requested IPv4v6 but this SMF grants
-    // only the IPv4 leg (selected_type != requested_type), the accept must carry
-    // 5GSM cause #50 "PDU session type IPv4 only allowed".
-    let est_5gsm_cause = (requested_type != selected_type)
-        .then_some(policy::gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED);
     let (epco_dns, epco_mtu) = epco_config();
-    let epco_dns = dns_servers_for_ue(easdf_dns_server, epco_dns);
+    let epco_dns = dns_servers_for_ue(ue, easdf_dns_servers, epco_dns);
     let n1_sm_msg = policy::build_establishment_accept_with(
         pdu_session_id,
         pti,
@@ -7287,11 +7502,12 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         decision.sess_ambr_dl_bps,
         decision.sess_ambr_ul_bps,
         ue_ip_octets,
-        [0u8; 8],
+        ndp::UE_INTERFACE_ID,
         sst,
         snssai_sd_u32,
         &dnn,
-        est_5gsm_cause,
+        // TS 24.501 §8.3.2.2: when it is not the type that the UE asked for.
+        type_cause,
         &epco_dns,
         epco_mtu,
         mapped_eps_bearer_id,
@@ -8633,7 +8849,7 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
         precedence: n4_build::MATCH_ALL_PDR_PRECEDENCE,
         source_interface: 0,
         f_teid: Some(n4_build::CHOOSE_F_TEID),
-        ue_ip_address: Some((Some(binding.ue_ip), None, true)),
+        ue_ip_address: binding.ue_address().pdi(true),
         outer_header_removal: Some(0),
         far_id: Some(1),
         qer_id: Some(flow.qer_id),
@@ -8957,7 +9173,8 @@ async fn handle_sm_context_update(sm_context_ref: &str, request: &SbiRequest) ->
     let resp = CURRENT_SM_CONTEXT_UPDATE
         .scope(
             writer,
-            handle_sm_context_update_inner(sm_context_ref, request),
+            // On the heap: with it the callers' futures outgrow a stack in a debug build.
+            Box::pin(handle_sm_context_update_inner(sm_context_ref, request)),
         )
         .await;
     if resp.status < 400 {
@@ -9308,6 +9525,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     // is asked to measure again (review m6).
                     if n2_sm_info_type == "PDU_RES_SETUP_RSP" {
                         qos_mon::on_user_plane_active(sm_context_ref);
+                        Box::pin(advertise_prefix(sm_context_ref)).await;
                     } else {
                         qos_mon::on_path_switch(sm_context_ref);
                     }
@@ -10273,6 +10491,42 @@ fn complete_sm_context_release(sm_context_ref: &str) -> Option<String> {
     status_uri
 }
 
+/// The UPF for a session with IPv6 and this SMF's end of the tunnel to it, if that UPF has
+/// shown that the tunnel works (#2668).
+async fn router_side() -> Option<RouterSide> {
+    let tunnel = cp_tunnel::global()?;
+    let upf = pfcp_path::select_upf().await?;
+    let works = tunnel.works(&upf).await;
+    works.then(|| RouterSide {
+        teid: tunnel.reserve(),
+        upf,
+        tunnel,
+    })
+}
+
+/// A prefix for the session `sess_id` (#2668), which holds it from then on.
+fn allocate_prefix(
+    sess_id: Option<u64>,
+    dnn: &str,
+    (sst, sd): (u8, Option<&str>),
+) -> Result<std::net::Ipv6Addr, udm::SmDataError> {
+    let handle = smf_self();
+    let ctx = handle.read().map_err(|_| udm::SmDataError::NoPrefix)?;
+    let prefix = (ctx.ipv6_pool.allocate_for(dnn, Some((sst, sd)))).map_err(|why| {
+        log::error!(
+            "DNN {dnn}, SST {sst}, SD {}: IPv6: {why}",
+            sd.unwrap_or("none")
+        );
+        udm::SmDataError::NoPrefix
+    })?;
+    let held = sess_id.and_then(|id| ctx.sess_modify(id, |s| s.set_ipv6_prefix(64, prefix)));
+    if held.is_none() {
+        ctx.ipv6_pool.release(prefix);
+        return Err(udm::SmDataError::NoPrefix);
+    }
+    Ok(prefix)
+}
+
 /// Undo a failed SM Context Create (#78, #912 review n4): the binding, if inserted,
 /// the registered session, and the address, freed once. Once the session holds the
 /// address (`ipv4_addr`), `sess_remove` frees it, and freeing it here as well was the
@@ -10284,9 +10538,9 @@ fn rollback_sm_context_create(
 ) {
     let handle = smf_self();
     let Ok(ctx) = handle.read() else { return };
-    if let Ok(mut b) = ctx.policy_bindings.write() {
-        b.remove(sm_context_ref);
-    }
+    let binding = ctx.policy_bindings.write().ok();
+    let router = binding.and_then(|mut b| b.remove(sm_context_ref)?.router);
+    close_router(router);
     let sess_held_ip = registered_sess_id
         .and_then(|id| ctx.sess_find_by_id(id))
         .is_some_and(|s| s.ipv4_addr.is_some());
@@ -10294,9 +10548,24 @@ fn rollback_sm_context_create(
         ctx.sess_remove(sess_id);
     }
     if !sess_held_ip {
-        ctx.ipv4_pool
-            .release(std::net::Ipv4Addr::from(ue_ip_octets));
+        SessionAddress::of(ue_ip_octets, None).release(&ctx);
         ctx.persist();
+    }
+}
+
+/// Tell the UE its prefix, now that it can be reached (#2668): what it asked before that, the
+/// UPF could not answer.
+async fn advertise_prefix(sm_context_ref: &str) {
+    let ends = lookup_policy_binding(sm_context_ref).and_then(|b| b.router);
+    if let (Some(ends), Some(tunnel)) = (ends, cp_tunnel::global()) {
+        tunnel.advertise(ends.smf_teid).await;
+    }
+}
+
+/// The session of this tunnel has ended (#2668).
+fn close_router(ends: Option<cp_tunnel::Ends>) {
+    if let (Some(ends), Some(tunnel)) = (ends, cp_tunnel::global()) {
+        tunnel.close(ends.smf_teid);
     }
 }
 
@@ -10325,6 +10594,7 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
     let binding = ctx.policy_bindings.write().ok().and_then(|mut b| {
         let mut binding = b.remove(sm_context_ref)?;
         usage_mon::session_ends(&mut binding);
+        close_router(binding.router);
         Some(binding)
     });
     let sess = ctx
@@ -10362,31 +10632,21 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
     if let Ok(mut timers) = gsm_procedure_timers().lock() {
         timers.remove(sm_context_ref);
     }
-    let binding_ip = binding
+    let mut unheld = binding
         .as_ref()
-        .map(|b| b.ue_ip)
-        .filter(|ip| *ip != [0; 4])
-        .map(std::net::Ipv4Addr::from);
-    match sess {
-        Some(sess) => {
-            let sess_ip = sess.ipv4_addr;
-            // Frees `sess.ipv4_addr` and persists.
-            ctx.sess_remove(sess.id);
-            if sess_ip.is_none() {
-                if let Some(ip) = binding_ip {
-                    ctx.ipv4_pool.release(ip);
-                    ctx.persist();
-                }
-            }
-        }
-        None => {
-            if let Some(ip) = binding_ip {
-                ctx.ipv4_pool.release(ip);
-            }
-            // Issue #191: once, after every write guard above has dropped.
-            ctx.persist();
+        .map_or_else(Default::default, |b| b.ue_address());
+    if let Some(sess) = sess {
+        // Frees the session's own addresses and persists.
+        ctx.sess_remove(sess.id);
+        unheld.v4 = unheld.v4.filter(|_| sess.ipv4_addr.is_none());
+        unheld.v6 = unheld.v6.filter(|_| sess.ipv6_prefix.is_none());
+        if unheld.is_none() {
+            return Some(binding);
         }
     }
+    unheld.release(&ctx);
+    // Issue #191: once, after every write guard above has dropped.
+    ctx.persist();
     Some(binding)
 }
 
@@ -15338,7 +15598,7 @@ async fn apply_pcc_sdf(
             ..not_enforced
         });
     }
-    let mut params = update.modification(binding.ue_ip, flow, SESSION_URR_ID, uplink);
+    let mut params = update.modification(binding.ue_address(), flow, SESSION_URR_ID, uplink);
     usage_mon::count_in_new_pdrs(
         &mut params.create_pdrs,
         &binding.usage,
@@ -15983,6 +16243,7 @@ mod tests {
     mod event_options;
     mod event_targets;
     mod gbr_default_flow;
+    mod ipv6_sessions;
     mod limits;
     mod log_identities;
     mod pcc_rules;
@@ -21444,7 +21705,7 @@ mod tests {
                     5,
                     "internet",
                     (1, None),
-                    std::net::Ipv4Addr::new(10, 45, 0, 2),
+                    std::net::Ipv4Addr::new(10, 45, 0, 2).into(),
                     "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef",
                 )
                 .await
@@ -21672,6 +21933,8 @@ mod tests {
                         pdu_session_type: policy::pdu_session_type::IPV4,
                         ssc_mode: 1,
                         ue_ip: [10, 45, 0, 2],
+                        ue_ipv6: None,
+                        router: None,
                         dnn: "internet".to_string(),
                         qfi: 1,
                         five_qi: 9,
@@ -21701,6 +21964,7 @@ mod tests {
                         easdf_dns_context_id: None,
                         easdf: None,
                         easdf_dns_server: None,
+                        easdf_dns_server_v6: None,
                         mapped_eps_bearer_id: None,
                         easdf_reported_eas: Vec::new(),
                         sst: 1,
@@ -30872,10 +31136,11 @@ mod tests {
 
     #[test]
     fn establishment_accept_carries_the_configured_dns_in_an_epco_ie() {
-        let dns = [
+        let servers = [
             std::net::Ipv4Addr::new(8, 8, 8, 8),
             std::net::Ipv4Addr::new(8, 8, 4, 4),
         ];
+        let dns = servers.map(std::net::IpAddr::V4);
         let accept = policy::build_establishment_accept(
             5,
             2,
@@ -30906,7 +31171,7 @@ mod tests {
         assert_eq!(epco[0], 0x80, "ePCO configuration protocol");
 
         // Both DNS addresses appear as 0x000D containers, and the MTU as 0x0010.
-        for addr in dns {
+        for addr in servers {
             let needle = [
                 0x00,
                 0x0D,
@@ -30960,11 +31225,13 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../../docker/rust/configs/5gc/smf.yaml"
         );
-        let pools = load_config(shipped).unwrap().pools;
+        let config = load_config(shipped).unwrap();
         assert_eq!(
-            address_pools::Ipv4Pools::new(&pools).to_string(),
+            address_pools::Ipv4Pools::new(&config.pools.0).to_string(),
             "10.45.0.0/16"
         );
+        // #2668: its IPv6 subnet waits for a DNN with IPv6 sessions.
+        assert!(config.pools.1.is_empty() && config.gtpu_addr.is_none());
 
         let path = std::env::temp_dir().join(format!("smf-2669-{}.yaml", std::process::id()));
         std::fs::write(&path, "smf:\n  session:\n    - subnet: 10.45.0.0\n").unwrap();
@@ -31041,12 +31308,9 @@ mod tests {
 
         assert_eq!(
             config.dns_servers,
-            vec![
-                std::net::Ipv4Addr::new(8, 8, 8, 8),
-                std::net::Ipv4Addr::new(8, 8, 4, 4)
-            ],
-            "the IPv4 entries are taken in order; the IPv6 one is skipped rather \
-             than failing the whole parse"
+            ["8.8.8.8", "2001:4860:4860::8888", "8.8.4.4"]
+                .map(|a| a.parse::<std::net::IpAddr>().unwrap()),
+            "the entries are taken in order; a UE is told those it can reach"
         );
         assert_eq!(config.mtu, Some(1400));
     }
@@ -40457,12 +40721,13 @@ mod tests {
             let establish = || {
                 pfcp_session_establish_with(
                     0x2315_0001,
-                    [10, 45, 23, 15],
+                    [10, 45, 23, 15].into(),
                     "internet",
                     1,
                     &qos,
                     rules,
                     &[],
+                    None,
                 )
             };
 
@@ -43276,7 +43541,7 @@ mod tests {
                 dnn: "internet",
                 sst: 1,
                 sd: None,
-                ue_ipv4: [10, 45, 22, 11],
+                ue: [10, 45, 22, 11].into(),
                 notification_uri: &notification_uri,
                 subscribed: None,
                 origination_timestamp: None,

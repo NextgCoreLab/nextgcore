@@ -601,6 +601,9 @@ pub fn begin_unrestorable_at_boot() -> tokio::task::JoinHandle<(usize, usize)> {
             if let Some(ip) = entry.ue_ip {
                 ctx.ipv4_pool.release(std::net::Ipv4Addr::from(ip));
             }
+            if let Some(prefix) = entry.ue_ipv6 {
+                ctx.ipv6_pool.release(prefix);
+            }
             // #1072 review m1: and its NSACF admission is counted out.
             if let Some(n) = entry.nsac.clone() {
                 nsac.push(n);
@@ -1130,6 +1133,7 @@ mod tests {
             let mut pending = ctx.unrestorable_sessions.write().expect("pending");
             pending.push(crate::context::UnrestorableSession {
                 ue_ip: None,
+                ue_ipv6: None,
                 sm_context_ref: "boot-orphan-ref".to_string(),
                 status_uri: Some(sink.uri.clone()),
                 reason: "policy binding could not be restored: test".to_string(),
@@ -1183,6 +1187,7 @@ mod tests {
             let mut pending = ctx.unrestorable_sessions.write().expect("pending");
             pending.push(crate::context::UnrestorableSession {
                 ue_ip: None,
+                ue_ipv6: None,
                 sm_context_ref: "boot-mute-ref".to_string(),
                 status_uri: None,
                 reason: "policy binding could not be restored: test".to_string(),
@@ -1225,6 +1230,7 @@ mod tests {
             let mut pending = ctx.unrestorable_sessions.write().expect("pending");
             pending.push(crate::context::UnrestorableSession {
                 ue_ip: None,
+                ue_ipv6: None,
                 sm_context_ref: "boot-once-ref".to_string(),
                 status_uri: Some(sink.uri.clone()),
                 reason: "policy binding could not be restored: test".to_string(),
@@ -1278,6 +1284,7 @@ mod tests {
                     status_uri: Some(sink.uri.clone()),
                     reason: "no uplink endpoint: test".into(),
                     ue_ip: None,
+                    ue_ipv6: None,
                     nsac: None,
                 });
         }
@@ -1362,6 +1369,7 @@ mod tests {
             ctx.unrestorable_sessions.write().expect("pending").push(
                 crate::context::UnrestorableSession {
                     ue_ip: Some(ip.octets()),
+                    ue_ipv6: None,
                     sm_context_ref: "boot-free-ref".to_string(),
                     status_uri: None,
                     reason: "policy binding could not be restored: test".to_string(),
@@ -1406,6 +1414,7 @@ mod tests {
             ctx.unrestorable_sessions.write().expect("pending").push(
                 crate::context::UnrestorableSession {
                     ue_ip: None,
+                    ue_ipv6: None,
                     sm_context_ref: "boot-nsac-ref".to_string(),
                     status_uri: None,
                     reason: "policy binding could not be restored: test".to_string(),

@@ -36,6 +36,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
+use crate::session_address::SessionAddress;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::message::SbiRequest;
 use serde::Deserialize;
@@ -146,6 +147,8 @@ pub struct DnsContext {
     /// The address at which the UE reaches the EASDF (`easdfIpv4Addr`), its first DNS server
     /// (TS 23.501 §6.2.2, #3059).
     pub dns_server: Option<Ipv4Addr>,
+    /// And `easdfIpv6Addr`, for a session with IPv6 (#3052).
+    pub dns_server_v6: Option<Ipv6Addr>,
 }
 
 /// The `DnsContextCreateData` (TS 29.556 §6.1.6.2.2) of a session: every DNS response for a
@@ -153,7 +156,7 @@ pub struct DnsContext {
 fn create_data(
     dnn: &str,
     (sst, sd): (u8, Option<&str>),
-    ue_ipv4: Ipv4Addr,
+    ue: SessionAddress,
     notify_uri: &str,
     edge_fqdn_patterns: &[String],
 ) -> Value {
@@ -162,11 +165,9 @@ fn create_data(
         s_nssai["sd"] = json!(sd);
     }
     let patterns: Vec<Value> = edge_fqdn_patterns.iter().map(|p| fqdn_pattern(p)).collect();
-    json!({
+    let mut body = json!({
         "dnn": dnn,
         "sNssai": s_nssai,
-        // #276: a DNS query names no context, so the EASDF finds it by the UE address.
-        "ueIpv4Addr": ue_ipv4,
         "notifyUri": notify_uri,
         "dnsRules": { "1": {
             "dnsRuleId": "1",
@@ -174,7 +175,16 @@ fn create_data(
             "dnsRspMdtList": { "1": { "mdtId": "1", "fqdnPatternList": patterns } },
             "actionList": { "1": { "applyAction": "REPORT" } },
         } },
-    })
+    });
+    // #276: a DNS query names no context, so the EASDF finds it by the UE address; over IPv6
+    // by the /64, as the UE chooses the rest (#3052).
+    if let Some(ip) = ue.v4 {
+        body["ueIpv4Addr"] = json!(ip);
+    }
+    if let Some(prefix) = ue.v6 {
+        body["ueIpv6Prefix"] = format!("{prefix}/64").into();
+    }
+    body
 }
 
 /// The `FqdnPatternMatchingRule` (TS 29.571) of a configured pattern: `*.example.com` takes
@@ -210,6 +220,14 @@ fn created_context(easdf: Easdf, resp: &nextgcore_sbi::message::SbiResponse) -> 
             .as_str()
             .and_then(|a| a.parse().ok())
             .filter(of_a_host),
+        dns_server_v6: body["easdfIpv6Addr"]
+            .as_str()
+            .and_then(|a| a.parse().ok())
+            .filter(|a: &Ipv6Addr| {
+                !(a.is_unspecified() || a.is_loopback() || a.is_multicast())
+                    && a.to_ipv4_mapped().is_none()
+                    && !a.is_unicast_link_local()
+            }),
     })
 }
 
@@ -307,7 +325,7 @@ pub async fn create_dns_context(
     pdu_session_id: u8,
     dnn: &str,
     s_nssai: (u8, Option<&str>),
-    ue_ipv4: Ipv4Addr,
+    ue: SessionAddress,
     notify_uri: &str,
 ) -> Option<DnsContext> {
     let cfg = config()?;
@@ -323,7 +341,7 @@ pub async fn create_dns_context(
     }
 
     let easdf = discover(None).await.into_iter().next()?;
-    let body = create_data(dnn, s_nssai, ue_ipv4, notify_uri, &cfg.edge_fqdn_patterns);
+    let body = create_data(dnn, s_nssai, ue, notify_uri, &cfg.edge_fqdn_patterns);
 
     let client = easdf_client(&easdf.host, easdf.port);
     match client
@@ -331,6 +349,7 @@ pub async fn create_dns_context(
         .await
     {
         Ok(resp) if resp.status == 201 => {
+            let ue_has = ue;
             let ue = crate::context::log_ue(supi);
             let Some(context) = created_context(easdf, &resp) else {
                 log::warn!(
@@ -343,9 +362,11 @@ pub async fn create_dns_context(
                 "[{ue}] EASDF DNS context created: id={} psi={pdu_session_id} dnn={dnn}",
                 context.id
             );
-            if context.dns_server.is_none() {
+            if !(ue_has.v4.is_some() && context.dns_server.is_some()
+                || ue_has.v6.is_some() && context.dns_server_v6.is_some())
+            {
                 log::warn!(
-                    "[{ue}] EASDF gave no IPv4 address for the UE: its DNS servers are those of \
+                    "[{ue}] EASDF gave no address that the UE can reach: its DNS servers are those of \
                      smf.dns, so the DNS context may never be used"
                 );
             }
@@ -600,7 +621,7 @@ pub(crate) mod tests {
                 5,
                 "internet",
                 (1, None),
-                Ipv4Addr::new(10, 45, 0, 2),
+                Ipv4Addr::new(10, 45, 0, 2).into(),
                 "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef"
             )
             .await,
@@ -619,6 +640,8 @@ pub(crate) mod tests {
 
     /// The `easdfIpv4Addr` of [`spawn_nrf_and_easdf`].
     pub(crate) const EASDF_ADDRESS: &str = "10.60.0.53";
+    /// And its `easdfIpv6Addr`.
+    pub(crate) const EASDF_ADDRESS_V6: &str = "2001:db8:60::53";
 
     pub(crate) async fn spawn_nrf_and_easdf() -> (
         nextgcore_sbi::server::SbiServer,
@@ -656,7 +679,10 @@ pub(crate) mod tests {
                     if req.header.method == "POST" {
                         return SbiResponse::with_status(201)
                             .with_header("Location", "/neasdf-dnscontext/v1/dns-contexts/ctx-abc")
-                            .with_json_body(&json!({ "easdfIpv4Addr": EASDF_ADDRESS }))
+                            .with_json_body(&json!({
+                                "easdfIpv4Addr": EASDF_ADDRESS,
+                                "easdfIpv6Addr": EASDF_ADDRESS_V6,
+                            }))
                             .unwrap_or_else(|_| SbiResponse::with_status(201));
                     }
                     SbiResponse::with_status(204)
@@ -724,7 +750,7 @@ pub(crate) mod tests {
         let body = create_data(
             "ims",
             (2, None),
-            ue,
+            ue.into(),
             "http://smf/1",
             &["a".into(), "b".into()],
         );
@@ -751,7 +777,10 @@ pub(crate) mod tests {
                 port: 80,
                 nf_instance_id: None,
             };
-            created_context(easdf, &resp).map(|c| (c.id, c.dns_server.map(|a| a.to_string())))
+            let context = created_context(easdf, &resp)?;
+            let (v4, v6) = (context.dns_server, context.dns_server_v6);
+            let address = v4.map(|a| a.to_string()).or(v6.map(|a| a.to_string()));
+            Some((context.id, address))
         };
         let uri = Some("https://easdf.example.com/neasdf-dnscontext/v1/dns-contexts/7");
         let found = |address: Option<&str>| Some(("7".to_string(), address.map(str::to_string)));
@@ -760,7 +789,7 @@ pub(crate) mod tests {
         assert_eq!(read(uri, Value::Null), found(None));
         assert_eq!(
             read(uri, json!({ "easdfIpv6Addr": "2001:db8::1" })),
-            found(None)
+            found(Some("2001:db8::1"))
         );
         for unusable in [
             "0.0.0.0",
@@ -771,6 +800,9 @@ pub(crate) mod tests {
             "",
         ] {
             assert_eq!(read(uri, json!({ "easdfIpv4Addr": unusable })), found(None));
+        }
+        for unusable in ["::", "::1", "ff02::fb", "fe80::1", "::ffff:10.60.0.53", "x"] {
+            assert_eq!(read(uri, json!({ "easdfIpv6Addr": unusable })), found(None));
         }
         assert_eq!(
             read(None, json!({ "dnsContextId": "7", "supi": "x" })),
@@ -847,7 +879,7 @@ pub(crate) mod tests {
             5,
             "internet",
             (1, Some("00000a")),
-            Ipv4Addr::new(10, 45, 0, 2),
+            Ipv4Addr::new(10, 45, 0, 2).into(),
             "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef",
         )
         .await

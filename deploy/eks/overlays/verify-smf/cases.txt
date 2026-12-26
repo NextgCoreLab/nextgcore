@@ -147,3 +147,17 @@ eps-move status=200 apn=internet\.mnc001\.mcc001\.gprs ebi=6 ue=same pgw_c=7:127
 eps-move bearer=6 qci=9 sgw=1:0\.0\.0\.0:teid0 pgw_u=5:127\.0\.0\.1
 eps-move kept_back=403 cause=DEFAULT_EBI_NOT_TRANSFERRED
 eps-move ebi=none status=200 octets=0
+# ipv6 (#2668 #3052): the tunnel to the UPF is tried and leaves no session there; the prefix at the PCF, the UPF and in
+# the Router Advertisements; a released prefix; a DNN without IPv6; a UPF that loses the tunnel, and a newer one.
+ipv6 tunnel=1 sessions=0
+ipv6 asked=ipv6 answer=201/EST-ACCEPT type=ipv6 cause=none pcf=ipv6/64 upf=ipv6 prefix=same
+ipv6 by_itself=yes advertised=1 hops=255 of=its_prefix
+ipv6 solicited=yes advertised=1 hops=255 of=its_prefix
+ipv6 asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4v6 cause=none pcf=ipv4\+ipv6/64 upf=ipv4\+ipv6 prefix=same again=no
+ipv6 dnn=ims asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
+ipv6 dnn=ims asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
+ipv6 older_upf=0
+ipv6 asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
+ipv6 asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
+ipv6 newer_upf=1
+ipv6 asked=ipv6 answer=201/EST-ACCEPT type=ipv6 cause=none

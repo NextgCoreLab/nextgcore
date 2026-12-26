@@ -1041,7 +1041,7 @@ pub fn build_pdu_session_release_complete(sess: &SmfSess) -> Vec<u8> {
 pub fn build_pdu_session_establishment_accept_extended(
     sess: &SmfSess,
     qos_flow: &SmfBearer,
-    dns_servers: &[std::net::Ipv4Addr],
+    dns_servers: &[std::net::IpAddr],
     mtu: Option<u16>,
 ) -> Option<Vec<u8>> {
     let mut builder = GsmMessageBuilder::with_header(
@@ -1144,17 +1144,26 @@ pub fn build_pdu_session_establishment_accept_extended(
 }
 
 /// Build Extended Protocol Configuration Options (ePCO) for establishment accept
-pub(crate) fn build_epco(dns_servers: &[std::net::Ipv4Addr], mtu: Option<u16>) -> Vec<u8> {
+pub(crate) fn build_epco(dns_servers: &[std::net::IpAddr], mtu: Option<u16>) -> Vec<u8> {
     let mut buffer = BytesMut::with_capacity(64);
 
     // Configuration protocol byte (0x80 = PPP with extensions)
     buffer.put_u8(0x80);
 
-    // DNS Server IPv4 Address (Protocol ID = 0x000D)
+    // DNS Server IPv4 Address (0x000D) and IPv6 Address (0x0003), TS 24.008 §10.5.6.3
     for dns in dns_servers {
-        buffer.put_u16(0x000D); // Container ID: DNS Server IPv4
-        buffer.put_u8(4); // Length
-        buffer.put_slice(&dns.octets());
+        match dns {
+            std::net::IpAddr::V4(dns) => {
+                buffer.put_u16(0x000D);
+                buffer.put_u8(4); // Length
+                buffer.put_slice(&dns.octets());
+            }
+            std::net::IpAddr::V6(dns) => {
+                buffer.put_u16(0x0003);
+                buffer.put_u8(16); // Length
+                buffer.put_slice(&dns.octets());
+            }
+        }
     }
 
     // IPv4 Link MTU (Protocol ID = 0x0010)
@@ -1999,7 +2008,7 @@ mod tests {
         let msg = build_pdu_session_establishment_accept_extended(
             &sess,
             &bearer_with_ebi(9, 5),
-            &[std::net::Ipv4Addr::new(8, 8, 8, 8)],
+            &[std::net::Ipv4Addr::new(8, 8, 8, 8).into()],
             Some(1400),
         )
         .expect("extended accept builds");

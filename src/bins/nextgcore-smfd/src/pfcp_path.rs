@@ -3349,6 +3349,8 @@ pub(crate) mod stand_in {
         /// Answer Session Modifications with no Created PDR (#751): an incomplete
         /// answer to a request that created PDRs with CHOOSE.
         omit_created_pdrs: Arc<std::sync::atomic::AtomicBool>,
+        /// #2668: answer an establishment without the F-TEID for what the SMF sends.
+        omit_router_end: Arc<std::sync::atomic::AtomicBool>,
         /// #982 review m1: give every CHOOSE PDR its own F-TEID, as a UPF that does not
         /// honour the CHOOSE ID would.
         ignore_choose_id: Arc<std::sync::atomic::AtomicBool>,
@@ -3446,6 +3448,11 @@ pub(crate) mod stand_in {
                 .store(ignore, std::sync::atomic::Ordering::SeqCst);
         }
 
+        pub(crate) fn omit_router_end(&self, omit: bool) {
+            self.omit_router_end
+                .store(omit, std::sync::atomic::Ordering::SeqCst);
+        }
+
         /// Answer Session Modifications with no Created PDR (#751).
         pub(crate) fn omit_created_pdrs(&self, omit: bool) {
             self.omit_created_pdrs
@@ -3474,8 +3481,11 @@ pub(crate) mod stand_in {
     /// distinct from the establishment's so a test can tell the two tunnels apart.
     pub(crate) const N3_STAND_IN_TEID: u32 = 0x0000_3475;
 
+    /// The F-TEID for what the SMF sends to the UE of a session (#2668).
+    pub(crate) const N4_STAND_IN_TEID: u32 = 0x0000_2668;
+
     /// The value of every top-level Create PDR IE (type 1) in a message body.
-    fn create_pdrs(body: &[u8]) -> Vec<&[u8]> {
+    pub(crate) fn create_pdrs(body: &[u8]) -> Vec<&[u8]> {
         let mut out = Vec::new();
         let mut off = 0usize;
         while off + 4 <= body.len() {
@@ -3653,6 +3663,8 @@ pub(crate) mod stand_in {
         let establishment_delay = establishment_delay_ms.clone();
         let upf_sock = Arc::new(upf_sock);
         let omit = omit_created_pdrs.clone();
+        let omit_router_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let no_router_end = omit_router_end.clone();
         let ignore_choose_id = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ignore_chid = ignore_choose_id.clone();
         let reject_modification = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -3728,11 +3740,27 @@ pub(crate) mod stand_in {
                         )))
                     }
                     pfcp_message_type::SESSION_ESTABLISHMENT_REQUEST => {
+                        let mut body = establishment_response_body(upf_seid, upf_teid, upf_ip);
+                        // #2668: the PDR from the SMF has an F-TEID of its own.
+                        for pdr in create_pdrs(&buf[h.body_offset..len]) {
+                            let id = find_ie(pdr, 56).unwrap_or_default();
+                            let pdi = find_ie(pdr, 2).unwrap_or_default();
+                            if id != [0, 1]
+                                && find_ie(pdi, 21) == Some(&[5][..])
+                                && !no_router_end.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                let mut f_teid = vec![1];
+                                f_teid.extend(N4_STAND_IN_TEID.to_be_bytes());
+                                f_teid.extend(upf_ip);
+                                let created = [tlv(56, id), tlv(21, &f_teid)].concat();
+                                body.extend(tlv(8, &created));
+                            }
+                        }
                         let pkt = encode_wire_message(
                             pfcp_message_type::SESSION_ESTABLISHMENT_RESPONSE,
                             Some(h.seid),
                             h.sequence_number,
-                            &establishment_response_body(upf_seid, upf_teid, upf_ip),
+                            &body,
                         );
                         let delay = establishment_delay.load(std::sync::atomic::Ordering::SeqCst);
                         if delay > 0 {
@@ -3863,6 +3891,7 @@ pub(crate) mod stand_in {
             modification_delay_ms,
             deletion_delay_ms,
             establishment_delay_ms,
+            omit_router_end,
             omit_created_pdrs,
             ignore_choose_id,
             reject_modification,

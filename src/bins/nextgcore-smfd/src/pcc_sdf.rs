@@ -92,6 +92,7 @@ use serde_json::{Map, Value};
 use crate::n4_build::{PdrParams, QerParams, SessionModificationParams};
 use crate::policy::{parse_bitrate, Arp, PccDecisions};
 use crate::qos_flow::{self, FlowRates, QosFlow, UeFilter, UeRule};
+use crate::session_address::SessionAddress;
 use crate::usage_mon;
 
 /// Set at start-up from the configuration ([`set_enabled`]).
@@ -602,10 +603,10 @@ fn sdf_pdr(rule: &SdfRule, pdr_id: u16, flow: &str, flow_qer_id: u32, urr_id: u3
 }
 
 /// The Create DL PDRs of `rules`: one per flow description toward FAR 2 and the UE's
-/// `ue_ip`.
+/// addresses.
 pub(crate) fn create_dl_pdrs(
     rules: &[SdfRule],
-    ue_ip: [u8; 4],
+    ue: SessionAddress,
     flow: FlowRefs,
     urr_id: u32,
 ) -> Vec<PdrParams> {
@@ -617,7 +618,7 @@ pub(crate) fn create_dl_pdrs(
                 .zip(&r.dl_flows)
                 .map(move |(pdr_id, desc)| PdrParams {
                     source_interface: 1, // Core
-                    ue_ip_address: Some((Some(ue_ip), None, false)),
+                    ue_ip_address: ue.pdi(false),
                     far_id: Some(2),
                     ..sdf_pdr(r, *pdr_id, desc, r.on(flow).qer_id, urr_id)
                 })
@@ -626,10 +627,10 @@ pub(crate) fn create_dl_pdrs(
 }
 
 /// The Create UL PDRs of `rules` (#2665): one per flow description, as PDR 1 is (the
-/// F-TEID, the flow's QFI, the UE's `ue_ip`, toward FAR 1).
+/// F-TEID, the flow's QFI, the UE's addresses, toward FAR 1).
 pub(crate) fn create_ul_pdrs(
     rules: &[SdfRule],
-    ue_ip: [u8; 4],
+    ue: SessionAddress,
     flow: FlowRefs,
     urr_id: u32,
     uplink: Uplink,
@@ -651,7 +652,7 @@ pub(crate) fn create_ul_pdrs(
                         FTeid::Known(..) => None,
                     },
                     source_interface_type: uplink.source_interface_type,
-                    ue_ip_address: Some((Some(ue_ip), None, true)),
+                    ue_ip_address: ue.pdi(true),
                     outer_header_removal: Some(0),
                     qfi: Some(r.on(flow).qfi),
                     extra_qfis: r.flow.map(|_| flow.qfi).into_iter().collect(),
@@ -720,14 +721,14 @@ impl SdfUpdate {
     /// rule has an uplink part ([`DefaultFlow::uplink`]).
     pub(crate) fn modification(
         &self,
-        ue_ip: [u8; 4],
+        ue: SessionAddress,
         flow: FlowRefs,
         urr_id: u32,
         uplink: Option<Uplink>,
     ) -> SessionModificationParams {
-        let mut pdrs = create_dl_pdrs(&self.create_dl_pdrs, ue_ip, flow, urr_id);
+        let mut pdrs = create_dl_pdrs(&self.create_dl_pdrs, ue, flow, urr_id);
         if let Some(uplink) = uplink {
-            let ul = create_ul_pdrs(&self.create_ul_pdrs, ue_ip, flow, urr_id, uplink);
+            let ul = create_ul_pdrs(&self.create_ul_pdrs, ue, flow, urr_id, uplink);
             pdrs.extend(ul);
         }
         let with_flows = |flows: &[QosFlow], rules: &[SdfRule]| -> Vec<QerParams> {
@@ -2140,7 +2141,7 @@ mod tests {
                 f_teid,
                 source_interface_type: Some(15),
             };
-            let ul = create_ul_pdrs(std::slice::from_ref(&rule), ue_ip, flow, 1, uplink);
+            let ul = create_ul_pdrs(std::slice::from_ref(&rule), ue_ip.into(), flow, 1, uplink);
             assert_eq!(ul.len(), 1);
             let p = &ul[0];
             assert_eq!(
@@ -2155,7 +2156,7 @@ mod tests {
             assert_eq!((p.qer_id, p.extra_qer_ids.clone()), (Some(0x200), vec![1]));
             assert_eq!(p.urr_ids, vec![1]);
         }
-        let pdrs = create_dl_pdrs(&[rule], ue_ip, flow, 1);
+        let pdrs = create_dl_pdrs(&[rule], ue_ip.into(), flow, 1);
         assert_eq!(pdrs.len(), 2);
         for (p, (id, flow)) in pdrs.iter().zip([
             (0x200, AF),
@@ -2316,7 +2317,7 @@ mod tests {
             source_interface_type: None,
         };
         let flow = FlowRefs { qer_id: 1, qfi: 1 };
-        let m = u.modification([10, 45, 0, 7], flow, 1, Some(uplink));
+        let m = u.modification([10, 45, 0, 7].into(), flow, 1, Some(uplink));
         let got: Vec<_> = m.create_pdrs.iter().map(|p| (p.pdr_id, p.f_teid)).collect();
         let f_teid = Some((0x77, Some([10, 0, 0, 9]), None));
         assert_eq!(got, [(0x401, f_teid), (0x402, f_teid)]);
@@ -2539,7 +2540,12 @@ mod tests {
                 rule("E", 105, &[C], (2, 50), &[], 0),
             ],
         );
-        let m = u.modification([10, 45, 0, 7], FlowRefs { qer_id: 2, qfi: 9 }, 1, None);
+        let m = u.modification(
+            [10, 45, 0, 7].into(),
+            FlowRefs { qer_id: 2, qfi: 9 },
+            1,
+            None,
+        );
         let qers = |q: &[QerParams]| -> Vec<(u32, Option<(u64, u64)>, Option<u8>)> {
             q.iter().map(|q| (q.qer_id, q.mbr, q.qfi)).collect()
         };
