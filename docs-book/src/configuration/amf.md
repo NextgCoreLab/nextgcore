@@ -291,7 +291,20 @@ When a demo is active, amfd logs `WARN DEMO MODE ACTIVE: <key>=<mode>` and expor
 
 A new PDU session goes to an SMF that serves its S-NSSAI, DNN and TAI (TS 23.501 §6.3.2). The AMF reads this from the NF profile: `smfInfo` and `smfInfoList`, or, for an SMF without them, `sNssais` and `perPlmnSnssaiList`. An SMF whose profile has none of them serves every session. Among several, the priority of the profile decides, then that of the `SmfInfo`. When the AMF knows no such SMF it asks the NRF with `snssais`, `dnn` and `tai`.
 
-When SMFs are known, none serves the session and the NRF has none that does, the AMF sends the UE its request back at once with 5GMM cause #91 (the DNN is not supported in the slice) or #90. No other SMF gets the session. When the NRF does not answer, the AMF tries again for up to 12 seconds, as for an SMF that cannot be reached. An emergency PDU session goes to any SMF in that case. `SMF_SBI_ADDR` and `SMF_SBI_PORT` are used only when no SMF is known.
+When SMFs are known, none serves the session and the NRF has none that does, the AMF sends the UE its request back at once. No other SMF gets the session. The 5GMM cause says what the UE does next (TS 24.501 §5.4.5.3.1 e), §6.4.1.4):
+
+| Cause | When | The UE |
+|---|---|---|
+| #91 | An SMF serves the slice in the TAI, but none serves the DNN there | does not ask for this DNN and slice again until the back-off timer that comes with it has run out: 32 to 62 seconds, at random, so that the UEs do not all come back at once |
+| #90 | No SMF serves the slice, or none in the TAI | may ask again when it wants to |
+
+A DNN that is not subscribed also gives #91, but without a timer. When an SMF refuses the session, the UE gets the reject of the SMF with its cause.
+
+When the NRF does not answer, the AMF tries again for up to 12 seconds, as for an SMF that cannot be reached.
+
+An emergency PDU session goes to an SMF that serves the slice and DNN of `amf.emergency`. With none it goes to an SMF without an `SmfInfo`, and as the last step to any known SMF: the log then has the warning "No SMF serves the slice and DNN of the emergency PDU session". Give one SMF the emergency slice and DNN when this line appears.
+
+`SMF_SBI_ADDR` and `SMF_SBI_PORT` are used only when no SMF is known.
 
 A deployment with one SMF whose profile states no slices works as before, and so does one without an NRF, with `SMF_SBI_ADDR` and `SMF_SBI_PORT`. An smfd with `SMF_PGW_FQDN` set needs its other slices in [`smf.served_slices`](./smf.md): without them it is selected for the EPS interworking slice only.
 

@@ -122,6 +122,8 @@ pub enum SbiError {
         status: u16,
         cause: Option<String>,
         producer: Option<String>,
+        /// The `n1SmMsg` of the answer, for the UE.
+        n1: Option<Vec<u8>>,
     },
     /// Response parse error
     ResponseParseError(String),
@@ -2165,10 +2167,14 @@ pub async fn call_smf_create_sm_context(
         return Err(token_refused("SMF", &response));
     }
     if !response.is_success() {
+        // An SmContextCreateError (TS 29.502 §5.2.2.2.1 step 2b), or a bare ProblemDetails.
+        let content = response.http.content.as_deref();
+        let error: Option<serde_json::Value> = content.and_then(|c| serde_json::from_str(c).ok());
         return Err(SbiError::SmfRefused {
             status: response.status,
-            cause: problem_cause(response.http.content.as_deref()),
+            cause: problem_cause(content),
             producer: response.http.producer_nf_instance_id(),
+            n1: error.and_then(|e| extract_binary_ref(&response, &e, "n1SmMsg")),
         });
     }
 
@@ -2339,6 +2345,7 @@ fn sm_context_lost(response: &SbiResponse) -> Option<SbiError> {
         status: 404,
         cause,
         producer: response.http.producer_nf_instance_id(),
+        n1: None,
     })
 }
 

@@ -2307,6 +2307,71 @@ async fn a_refused_create_is_rejected_26_with_a_back_off_timer() {
     server.forget_ue(ue);
 }
 
+/// #3518: the UE gets the PDU SESSION ESTABLISHMENT REJECT of the SMF, as a binary part or in
+/// the JSON, when it is one for its request. Else it gets the one of the AMF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reject_of_the_smf_goes_to_the_ue_3518() {
+    use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
+    // #27, with a back-off timer of 30 s.
+    let of_smf = [0x2E, 0x05, 0x01, 0xC3, 27, 0x37, 0x01, 0x6F];
+    let own = [0x2E, 0x05, 0x01, 0xC3, 0x1A, 0x37, 0x01, 0x65];
+    let mut other_session = of_smf;
+    other_session[1] = 6;
+    let mut other_transaction = of_smf;
+    other_transaction[2] = 9;
+    let mut an_accept = of_smf;
+    an_accept[3] = 0xC2;
+    let cases: [(&[u8], bool, &[u8]); 6] = [
+        (&of_smf, true, &of_smf),
+        (&of_smf, false, &of_smf),
+        (&other_session, true, &own),
+        (&other_transaction, true, &own),
+        (&an_accept, true, &own),
+        (&of_smf[..4], true, &own),
+    ];
+    for (n, (n1, as_part, expected)) in (0u32..).zip(cases) {
+        let n1 = n1.to_vec();
+        let (_smf, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |_: SbiRequest| {
+                let n1 = n1.clone();
+                async move {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&n1);
+                    let attribute = match as_part {
+                        true => serde_json::json!({ "contentId": "n1SmMsg" }),
+                        false => serde_json::json!(encoded),
+                    };
+                    let error = serde_json::json!({
+                        "error": { "status": 403, "cause": "DNN_NOT_SUPPORTED" },
+                        "n1SmMsg": attribute,
+                    });
+                    let answer = SbiResponse::with_status(403)
+                        .with_body(error.to_string(), "application/json");
+                    match as_part {
+                        true => answer.with_part(SbiPart::with_content(
+                            "n1SmMsg",
+                            "application/vnd.3gpp.5gnas",
+                            bytes::Bytes::from(n1),
+                        )),
+                        false => answer,
+                    }
+                }
+            })
+            .await;
+        let _env = super::SmfEnvGuard::acquire(addr.port()).await;
+        let mut server = capturing_ngap_server().await;
+        let (ue, ran) = (35_180_001 + u64::from(n), 351_801 + n);
+        ue_ready_for_sessions(&mut server, ue, ran);
+        request_psi_5(&mut server, ue, ran).await;
+        assert!(server.pending_establishments.is_empty());
+        assert_eq!(
+            delivered_n1(&take_sent_ngap(&mut server)),
+            expected,
+            "case {n}"
+        );
+        server.forget_ue(ue);
+    }
+}
+
 /// **#1101.** The classification, row by row: which SMF answers are re-selected for,
 /// and the ProblemDetails `cause` read from either body shape.
 #[test]
@@ -2316,6 +2381,7 @@ fn which_smf_answers_are_re_selected_for() {
         status,
         cause: cause.map(str::to_string),
         producer: None,
+        n1: None,
     };
     assert!(smf_failing_over(&refused(500, Some("NF_FAILOVER"))));
     assert!(smf_failing_over(&refused(503, Some("NF_SERVICE_FAILOVER"))));

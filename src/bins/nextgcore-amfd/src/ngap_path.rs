@@ -3459,6 +3459,16 @@ fn establishment_reject_insufficient_resources(psi: u8, pti: u8) -> Vec<u8> {
     reject
 }
 
+/// The PDU SESSION ESTABLISHMENT REJECT (TS 24.501 §8.3.3) an SMF gave with its refusal `e`,
+/// when it answers the request of PDU session `psi` with the transaction `pti` (#3518).
+fn smf_establishment_reject(e: &crate::sbi_path::SbiError, psi: u8, pti: u8) -> Option<Vec<u8>> {
+    let crate::sbi_path::SbiError::SmfRefused { n1: Some(n1), .. } = e else {
+        return None;
+    };
+    // The header and the mandatory 5GSM cause.
+    (n1.len() >= 5 && n1[..4] == [0x2E, psi, pti, 0xC3]).then(|| n1.clone())
+}
+
 /// The back-off timer with 5GMM #91 for a DNN that no SMF serves in the slice now (#2813).
 /// Without one the UE would not ask for the DNN again until it is switched off (TS 24.501
 /// §6.4.1.4.3 b)), also after an SMF for it is back. 32 to 62 s in steps of 2 s, at random, so
@@ -17287,16 +17297,20 @@ impl NgapServer {
                     );
                     return Ok(());
                 }
-                // An SMF answered and refused: as for a first attempt, 5GSM #26, with a
-                // back-off timer so the UE asks again (TS 24.501 §6.4.1.4.3).
+                // An SMF answered and refused: the UE gets its reject, with its cause
+                // (#3518). Without one: 5GSM #26, with a back-off timer so the UE asks
+                // again (TS 24.501 §6.4.1.4.3).
                 self.pending_establishments.remove(&key);
-                log::warn!(
-                    "SMF SM Context Create failed ({e}); rejecting PSI={} with 5GSM #26 and a \
-                     back-off timer",
-                    a.psi
-                );
                 let pti = p.sm_pdu.get(2).copied().unwrap_or(0);
-                let reject = establishment_reject_insufficient_resources(a.psi, pti);
+                let reject = match smf_establishment_reject(&e, a.psi, pti) {
+                    Some(reject) => reject,
+                    None => establishment_reject_insufficient_resources(a.psi, pti),
+                };
+                log::warn!(
+                    "SMF SM Context Create failed ({e}); rejecting PSI={} with 5GSM #{}",
+                    a.psi,
+                    reject[4]
+                );
                 self.send_n1_sm_to_ue(
                     association_id,
                     a.amf_ue_ngap_id,
