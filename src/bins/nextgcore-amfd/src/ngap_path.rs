@@ -384,6 +384,7 @@ mod context_transfer;
 mod deregistration;
 mod eap_authentication;
 mod failed_authentication;
+mod guti;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
 mod location_reporting;
 mod mbs_broadcast;
@@ -1617,9 +1618,13 @@ pub struct UeNasContext {
     /// verifies, without the GUTI reallocation (the GUAMI is unchanged). Its SMFs are
     /// told at restore (`point_smfs_at_self`).
     peers_stale: bool,
-    /// #686 PR 2: a 5G-GUTI of this AMF's GUAMI is owed after the Service Accept, whatever
-    /// `AMF_GUTI_REALLOCATION` says (TS 23.501 §5.21.2.3).
+    /// A new 5G-GUTI is owed after the Service Accept, whatever `AMF_GUTI_REALLOCATION`
+    /// says: the UE answered a page (TS 33.501 §6.12.3), or was taken over from another AMF
+    /// (TS 23.501 §5.21.2.3).
     guti_reallocation_owed: bool,
+    /// The UE's pending 5G-GUTI was seen in clear: it is not given to the UE again
+    /// (TS 33.501 §6.12.3).
+    pending_guti_in_clear: bool,
     /// #1424: the location (TAI, NR CGI, serving association) the last LOCATION_REPORT
     /// evaluation saw, the baseline the next one's `locationFilterList` is matched
     /// against ([`NgapServer::report_location_change`]). `None` until the first:
@@ -2230,17 +2235,6 @@ impl UeNasContext {
         }
     }
 
-    /// The record of the registered UE that holds the 5G-S-TMSI (AMF Set ID, AMF Pointer,
-    /// 5G-TMSI).
-    fn is_registered_with(&self, (set, pointer, tmsi): (u16, u8, u32)) -> bool {
-        let guti = &self.amf_ue.current_guti;
-        self.registered
-            && !self.is_provisional()
-            && guti.amf_set_id == set
-            && guti.amf_pointer == pointer
-            && guti.tmsi == tmsi
-    }
-
     /// Whether the UE is registered: the record a CM-IDLE UE is paged by (#1087).
     pub(crate) fn is_registered(&self) -> bool {
         self.registered
@@ -2320,6 +2314,7 @@ impl UeNasContext {
             taken_over: false,
             peers_stale: false,
             guti_reallocation_owed: false,
+            pending_guti_in_clear: false,
             location_evaluated: None,
             secure_exchange: false,
             smc_complete_ul_count: None,
@@ -2341,6 +2336,8 @@ impl UeNasContext {
     fn claim_identity(&mut self, claim: ClaimedIdentity) -> bool {
         match self.amf_ue.supi.as_deref() {
             Some(own) if own != claim.supi => false,
+            // Naming one of its 5G-GUTIs does not prove that the UE has it.
+            Some(_) if self.registered && self.has_guti(&claim.guti) => true,
             Some(_) => {
                 self.take_identity(claim);
                 true
@@ -6221,16 +6218,26 @@ impl NgapServer {
                     // #889: an update Accept with no new 5G-GUTI (`next_guti` TMSI 0,
                     // #653) can still be acknowledged, for its UE radio capability ID
                     // (§5.5.1.3.4). The UE keeps its 5G-GUTI then.
-                    if state.amf_ue.next_guti.tmsi != 0 {
-                        state.amf_ue.current_guti = state.amf_ue.next_guti.clone();
-                        state.amf_ue.current_m_tmsi = Some(state.amf_ue.next_guti.tmsi);
-                    }
+                    state.guti_is_accepted();
                     log::info!(
                         "[{}] Registration Complete (5G-TMSI=0x{:08x})",
                         state.suci,
                         state.amf_ue.current_guti.tmsi
                     );
                 });
+                // A new 5G-GUTI that waited for this procedure first.
+                if self
+                    .ue_auth_state
+                    .get(ul_nas.amf_ue_ngap_id)
+                    .is_some_and(|s| s.guti_reallocation_owed)
+                {
+                    self.reallocate_guti_via_configuration_update(
+                        association_id,
+                        ul_nas.amf_ue_ngap_id,
+                        ul_nas.ran_ue_ngap_id,
+                    )
+                    .await?;
+                }
                 // #570: an ID the UCMF assigned while the registration was in progress
                 // is delivered now, by a UE configuration update (TS 24.501 §5.4.4.2).
                 self.send_racs_configuration_update(
@@ -6266,11 +6273,10 @@ impl NgapServer {
                         crate::racs::commit_in_flight(&mut state.amf_ue);
                         // #570: a command that only carried a UE radio capability ID
                         // left the GUTI alone; say so rather than claim a reallocation.
-                        let reallocated = state.amf_ue.current_guti != state.amf_ue.next_guti;
+                        let reallocated = state.guti_is_pending();
                         // The UE accepted the new identity, so it becomes the current
                         // one (TS 33.501 §6.12.3).
-                        state.amf_ue.current_guti = state.amf_ue.next_guti.clone();
-                        state.amf_ue.current_m_tmsi = Some(state.amf_ue.next_guti.tmsi);
+                        state.guti_is_accepted();
                         if reallocated {
                             log::info!(
                                 "[{}] Configuration Update Complete: 5G-GUTI reallocated \
@@ -6296,6 +6302,19 @@ impl NgapServer {
                         );
                     }
                 });
+                // A new 5G-GUTI that waited for this procedure first.
+                if self
+                    .ue_auth_state
+                    .get(ul_nas.amf_ue_ngap_id)
+                    .is_some_and(|s| s.guti_reallocation_owed)
+                {
+                    self.reallocate_guti_via_configuration_update(
+                        association_id,
+                        ul_nas.amf_ue_ngap_id,
+                        ul_nas.ran_ue_ngap_id,
+                    )
+                    .await?;
+                }
                 // #746: a UE radio capability ID that arrived while this command was in
                 // flight was deferred; it goes now, in a command of its own.
                 self.send_racs_configuration_update(
@@ -6623,6 +6642,9 @@ impl NgapServer {
             .then(|| registration_update_session_ies(nas))
             .flatten();
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if let Some(guti) = req.guti.as_ref().filter(|_| integrity_protected) {
+                s.guti_was_used(guti.tmsi);
+            }
             s.registration_session_ies = session_ies;
             s.amf_ue.disaster_roaming = req.disaster_roaming;
             s.slices_reselected = None;
@@ -7288,11 +7310,12 @@ impl NgapServer {
         }
 
         if matched_next_guti {
+            self.ue_auth_state
+                .with_mut(known.id, |s| s.note_guti_in_clear(presented.tmsi));
             log::info!(
                 "[{supi}] Registration presents the REALLOCATED 5G-GUTI \
-                 (5G-TMSI=0x{:08x}): the UE adopted it even though the Configuration Update \
-                 Complete never arrived, so it is now the only valid identity and the old one \
-                 is invalid (TS 24.501 §5.4.4.6 b)-1) ii))",
+                 (5G-TMSI=0x{:08x}), which the UE never acknowledged: once the UE is \
+                 authenticated, the old one is invalid (TS 24.501 §5.4.4.6 b)-1) ii))",
                 presented.tmsi
             );
         } else {
@@ -8721,6 +8744,12 @@ impl NgapServer {
                     return Ok(());
                 }
                 self.as_key_after_security_mode(amf_ue_ngap_id).await;
+                if let Some((_, _, tmsi)) = extract_nas_message_container(nas)
+                    .and_then(|request| service_request_s_tmsi(&request))
+                {
+                    self.ue_auth_state
+                        .with_mut(amf_ue_ngap_id, |s| s.guti_was_used(tmsi));
+                }
                 return self
                     .resume_emergency_service_request(
                         association_id,
@@ -8849,6 +8878,15 @@ impl NgapServer {
             // The Requested NSSAI comes from the integrity-protected replay only (TS 24.501
             // §4.4.6). Without one the subscription and the PLMN decide.
             state.amf_ue.requested_nssai.clear();
+            // The UE is authenticated, so it has the 5G-GUTI its request named.
+            let named = match &whole_request {
+                Some((request, _)) => request.guti.clone(),
+                None => parse_registration_request_pdu(&state.procedure.request)
+                    .and_then(|request| request.guti),
+            };
+            if let Some(guti) = named {
+                state.guti_was_used(guti.tmsi);
+            }
             if let Some((request, session_ies)) = whole_request {
                 request.store_ies(state);
                 state.amf_ue.requested_nssai = request.requested_nssai;
@@ -9727,6 +9765,11 @@ impl NgapServer {
         // The UE is here, whatever AMF asked for its context before.
         state.amf_ue.moving_away = None;
         state.amf_ue.handed_over_event_subscriptions.clear();
+        // TS 33.501 §6.12.3: a new 5G-GUTI in every registration procedure. An initial
+        // registration has its own already.
+        if update {
+            state.prepare_new_guti(&self.served_guamis());
+        }
         let Some(mut plain) = registration_accept_once(
             &mut state.amf_ue,
             reconciled.as_ref().and_then(|r| r.pdu_session_status),
@@ -10382,9 +10425,13 @@ impl NgapServer {
                     && !st.is_provisional()
                     && st.amf_ue.security_context_available
                     && st.check_proves_the_ue()
-                    && st.amf_ue.current_guti == guti
+                    && st.has_guti(&guti)
             })
         });
+        self.guti_was_sent_in_clear(
+            &resolved,
+            deregistration_request_guti(plain).map(|g| g.tmsi),
+        );
         let Some((old_id, mut state)) = resolved else {
             return self
                 .ignore_idle_deregistration(
@@ -10507,7 +10554,7 @@ impl NgapServer {
                     && !st.is_provisional()
                     && st.amf_ue.security_context_available
                     && st.check_proves_the_ue()
-                    && st.amf_ue.current_guti == guti
+                    && st.has_guti(&guti)
             })
         });
         let Some((old_id, mut state)) = resolved else {
@@ -11048,6 +11095,7 @@ impl NgapServer {
                 set_establishment_cause(&mut state.amf_ue, initial_ue.rrc_establishment_cause);
                 (old_id, state)
             });
+        self.guti_was_sent_in_clear(&resolved, service_request_s_tmsi(plain).map(|s| s.2));
         let Some((old_id, mut state)) = resolved else {
             return self
                 .reject_idle_service_request(
@@ -11169,7 +11217,13 @@ impl NgapServer {
             sr_ies,
             None,
         )
-        .await
+        .await?;
+        // After the page was looked up, which has the old 5G-S-TMSI.
+        if let Some((_, _, tmsi)) = service_request_s_tmsi(plain) {
+            self.ue_auth_state
+                .with_mut(amf_ue_ngap_id, |s| s.guti_was_used(tmsi));
+        }
+        Ok(())
     }
 
     /// The rest of a Service Request from CM-IDLE, once its context is on this
@@ -11203,6 +11257,8 @@ impl NgapServer {
             let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
             guard.paging_take_by_s_tmsi(g.amf_set_id, g.amf_pointer, g.tmsi)
         };
+        // TS 33.501 §6.12.3: the page had the 5G-S-TMSI in clear.
+        state.guti_reallocation_owed |= paging.is_some();
         // #1760: the UE answered, at the location its InitialUEMessage just gave.
         if let Some(p) = &paging {
             crate::namf_server::first_locations_after_page(
@@ -12187,23 +12243,21 @@ impl NgapServer {
     /// Reallocate the 5G-GUTI with a UE Configuration Update, supervised by T3555
     /// (TS 24.501 §5.4.4, TS 33.501 §6.12.3).
     ///
-    /// Off unless `AMF_GUTI_REALLOCATION` is set, and deliberately so: this adds an
-    /// outbound NAS message to a procedure that previously ended at the Service Accept,
-    /// and a UE that does not implement CONFIGURATION UPDATE COMMAND would leave T3555 to
-    /// retransmit four times before aborting. #72 asks for exactly this shape ("each can
-    /// ship behind an off-default gate until wired end-to-end"). A runtime switch rather
-    /// than a cargo feature so both states stay inside `cargo test --workspace`.
+    /// Done when one is owed (`guti_reallocation_owed`). After any other Service Request it
+    /// is left to the implementation (TS 33.501 §6.12.3 NOTE 1), and done when
+    /// `AMF_GUTI_REALLOCATION` is set. While another NAS procedure waits for the UE's
+    /// answer it stays owed: `retx` is the one retransmission slot, and the end of a
+    /// registration or a configuration update calls again.
     async fn reallocate_guti_via_configuration_update(
         &mut self,
         association_id: u64,
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
     ) -> Result<()> {
-        let owed = self
-            .ue_auth_state
-            .get(amf_ue_ngap_id)
-            .is_some_and(|s| s.guti_reallocation_owed);
-        if !guti_reallocation_enabled() && !owed {
+        let due = self.ue_auth_state.get(amf_ue_ngap_id).is_some_and(|s| {
+            s.retx.is_none() && (s.guti_reallocation_owed || guti_reallocation_enabled())
+        });
+        if !due {
             return Ok(());
         }
         let Some(plain) = self.build_guti_reallocation_command(amf_ue_ngap_id) else {
@@ -12390,7 +12444,8 @@ impl NgapServer {
                 let param = crate::gmm_build::ConfigurationUpdateCommandParam {
                     acknowledgement_requested: true,
                     registration_requested: false,
-                    guti: false,
+                    // The COMPLETE makes a pending 5G-GUTI the valid one, so it goes along.
+                    guti: s.guti_is_pending(),
                     ..Default::default()
                 };
                 let mut msg = gmm_build::build_configuration_update_command(&s.amf_ue, &param)?;
@@ -12801,8 +12856,7 @@ impl NgapServer {
     /// context (a UCU is integrity protected, so without one there is nothing to protect
     /// it with).
     fn build_guti_reallocation_command(&mut self, amf_ue_ngap_id: u64) -> Option<Vec<u8>> {
-        // #686 PR 2: a taken-over UE gets a 5G-GUTI of this AMF's GUAMI.
-        let ours = self.served_guamis().first().cloned();
+        let served = self.served_guamis();
         // `with_mut`: `generate_new_guti` allocates the next 5G-TMSI onto the UE's
         // context, and that allocation must persist or the COMPLETE the UE returns
         // would be matched against a `next_guti` the AMF no longer holds -- the UE
@@ -12814,19 +12868,7 @@ impl NgapServer {
             }
             // A fresh 5G-TMSI, kept in next_guti until the UE acknowledges: the old GUTI
             // stays current meanwhile, so a UE that never answers is still addressable.
-            // `generate_new_guti` sources the TMSI from the OS CSPRNG and touches only
-            // the TMSI, so the PLMN and AMF identifiers of the current GUTI carry over
-            // (TS 23.003 §2.10.1: the 5G-TMSI must not be predictable).
-            state.amf_ue.next_guti = state.amf_ue.current_guti.clone();
-            state.amf_ue.generate_new_guti();
-            if std::mem::take(&mut state.guti_reallocation_owed) {
-                if let Some((plmn, region, set, pointer)) = ours {
-                    state.amf_ue.next_guti.plmn_id = plmn;
-                    state.amf_ue.next_guti.amf_region_id = region;
-                    state.amf_ue.next_guti.amf_set_id = set;
-                    state.amf_ue.next_guti.amf_pointer = pointer;
-                }
-            }
+            state.prepare_new_guti(&served);
             let param = crate::gmm_build::ConfigurationUpdateCommandParam {
                 // Acknowledgement requested: without it there is no COMPLETE, so the
                 // AMF could never know whether the UE adopted the new identity.
@@ -18995,12 +19037,14 @@ impl NgapServer {
             // pass was skipped, and `poll` skipped the rest of its local timers too.
             let outcome: Result<()> = match timer {
                 NasProcTimer::T3550 => {
-                    // Abort; the network considers the new GUTI valid
-                    // (TS 24.501 Section 5.5.1.2.8 case c)
-                    state.registered = true;
-                    state.amf_ue.current_guti = state.amf_ue.next_guti.clone();
+                    state.registration_is_not_acknowledged();
                     self.ue_auth_state.insert(amf_ue_ngap_id, state);
-                    Ok(())
+                    self.release_after_registration_update(
+                        association_id,
+                        amf_ue_ngap_id,
+                        ran_ue_ngap_id,
+                    )
+                    .await
                 }
                 NasProcTimer::T3560 => {
                     // Abort authentication/SMC and release the N1 connection.
@@ -24085,10 +24129,13 @@ impl NgapServer {
         let updated = self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
             state.initial_context_setup_response_received = true;
             state.ics_requested_psis.clear();
-            // The gNB has the Registration Accept; stop retransmitting the ICS
-            // request. T3550 logic that waits for Registration Complete is reset
-            // here — Registration Complete arrives on the uplink NAS path.
-            state.retx = None;
+            // The gNB has the Registration Accept; stop retransmitting the ICS request of an
+            // initial registration. What else waits for the UE's answer goes on: the
+            // Accept of an update is sent again on its own (T3550, TS 24.501 §5.5.1.3.8 c)).
+            let registered = state.registered;
+            state
+                .retx
+                .take_if(|r| !registered && r.timer == NasProcTimer::T3550);
             // Leave InitialContextSetup; Registration Complete moves the FSM to
             // Registered (TS 24.501 §5.5.1.2.4).
             state.gmm_fsm.transition_to_registered();
@@ -28597,13 +28644,7 @@ fn abort_on_ng_release(amf_ue_ngap_id: u64, state: &mut UeNasContext) -> Aborted
             AbortedProcedure::None
         }
         NasProcTimer::T3550 => {
-            // §5.5.1.2.8 a): the AMF enters 5GMM-REGISTERED, and the old and the new
-            // 5G-GUTI are both valid. A UE that had no old one has the new one only.
-            state.registered = true;
-            if state.amf_ue.current_guti.tmsi == 0 {
-                state.amf_ue.current_guti = state.amf_ue.next_guti.clone();
-                state.amf_ue.current_m_tmsi = Some(state.amf_ue.next_guti.tmsi);
-            }
+            state.registration_is_not_acknowledged();
             AbortedProcedure::None
         }
         NasProcTimer::T3555 | NasProcTimer::T3560 => AbortedProcedure::None,
@@ -28783,6 +28824,7 @@ mod tests {
     mod location_reporting_tests;
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
+    mod new_guti_tests;
     mod ng_setup_timeout_tests;
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
     mod no_security_context_tests;

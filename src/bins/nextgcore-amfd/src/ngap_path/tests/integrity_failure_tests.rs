@@ -1443,9 +1443,8 @@ async fn a_failed_reauthentication_takes_back_only_its_own_changes() {
 /// old keys is accepted. After an initial registration there is no old 5GMM context
 /// (§5.5.1.2.8 f)), so nothing is kept once the UE is authenticated.
 ///
-/// The same when the request passes the integrity check and is authenticated nevertheless:
-/// a mobility update with the 5G-GUTI of an unfinished reallocation, and an initial
-/// registration, whose authentication fails.
+/// The same when the request passes the integrity check and is authenticated nevertheless, as
+/// an initial registration is, here with the 5G-GUTI of an unfinished reallocation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_security_mode_control_keeps_the_old_context() {
     let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
@@ -1466,8 +1465,6 @@ async fn a_failed_security_mode_control_keeps_the_old_context() {
         .flat_map(|how| [(how, false, mobility, false), (how, true, mobility, false)])
         .chain([
             ("plain reject", false, initial, false),
-            ("T3560", false, mobility, true),
-            ("released", false, mobility, true),
             ("wrong RES*", false, initial, true),
         ]);
     for (n, (how, canary, kind, verified)) in cases.enumerate() {
@@ -1553,7 +1550,7 @@ async fn a_failed_security_mode_control_keeps_the_old_context() {
             assert!(!server.ue_auth_state.contains(id), "{what}");
             continue;
         }
-        let after = server.ue_auth_state.get(id).expect("kept");
+        let after = server.ue_auth_state.get(id).expect(&what);
         assert!(after.registered && after.retx.is_none(), "{what}");
         assert!(after.reauth_rollback.is_none(), "{what}");
         let u = &after.amf_ue;
