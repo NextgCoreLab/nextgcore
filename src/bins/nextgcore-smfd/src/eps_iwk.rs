@@ -986,6 +986,7 @@ mod tests {
         let n2_arp = |level: u8| {
             let n2 =
                 crate::n2_transfer::setup_request_transfer(&crate::n2_transfer::SetupRequest {
+                    pdu_session_type: crate::policy::pdu_session_type::IPV4,
                     ambr: None,
                     ul_tunnel: (1, [10, 45, 0, 1]),
                     data_forwarding_not_possible: false,

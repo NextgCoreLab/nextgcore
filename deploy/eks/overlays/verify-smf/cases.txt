@@ -164,3 +164,12 @@ ipv6 asked=ipv6 answer=500/EST-REJECT-26 type=none cause=none
 ipv6 asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=none
 ipv6 newer_upf=1
 ipv6 asked=ipv6 answer=201/EST-ACCEPT type=ipv6 cause=none
+# ethernet (#3509): a session without an address, and its type at the PCF and in the N2 transfer (30: ethernet);
+# the Ethernet Packet Filters of PDR 1 and 2 (the allowed MAC address as DEST, C-VID 7) and the Network Instance;
+# the addresses in use at the PCF; a DNN without Ethernet; a UPF with no TAP device for the DNN, and one with none.
+ethernet answer=201/EST-ACCEPT timer=none type=5 address=no pcf=ETHERNET pcf_address=none gnb=30
+ethernet uplink=008500070202000000000a00860003040007 downlink=00860003040007 session=1 from=factory to=factory
+ethernet used=UE_MAC_CH:02-00-00-00-00-0A:none gone=UE_MAC_CH:none:02-00-00-00-00-0A
+ethernet dnn=internet answer=403/EST-REJECT-28 timer=none
+ethernet upf=another_network answer=500/EST-REJECT-26 timer=short
+ethernet upf=no_frames answer=500/EST-REJECT-26 timer=short

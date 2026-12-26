@@ -17,7 +17,7 @@ fn ipv6_is_off_until_a_dnn_names_it_2668() {
     assert_eq!(of("ims", 2), Allowed::of(true, true, true));
     for wrong in [
         "[{dnn: ims, allowed: []}]",
-        "[{dnn: ims, allowed: [ETHERNET]}]",
+        "[{dnn: ims, allowed: [UNSTRUCTURED]}]",
         "[{dnn: '', allowed: [IPV4]}]",
         "[{dnn: ims}]",
         "[{dnn: ims, allowed: [IPV4], type: IPV6}]",
@@ -103,7 +103,7 @@ fn a_shortage_is_no_limit_2668() {
         (v6, Some(IPV4V6), no_v6, short),
         (v6, Some(IPV4), none, limited(51)),
     ] {
-        let got = allowed.choose(requested, there.0, there.1);
+        let got = allowed.choose(requested, there.0, there.1, false);
         assert_eq!(got, want, "{allowed:?} {requested:?} {there:?}");
     }
     // A prefix is taken only when it is of use.
@@ -128,8 +128,48 @@ fn a_subscription_names_types_2668() {
         let types: Vec<String> = types.iter().map(ToString::to_string).collect();
         Allowed::subscribed(&types)
     };
-    assert_eq!(of(&[]), Allowed::of(true, true, true));
-    assert_eq!(of(&["IPV4V6"]), Allowed::of(true, true, true));
-    assert_eq!(of(&["IPV4", "ETHERNET"]), Allowed::IPV4);
+    let all_ip = Allowed::of(true, true, true);
+    let or_ethernet = |allowed| Allowed {
+        ethernet: true,
+        ..allowed
+    };
+    assert_eq!(of(&[]), or_ethernet(all_ip));
+    assert_eq!(of(&["IPV4V6"]), all_ip);
+    assert_eq!(of(&["IPV4", "ETHERNET"]), or_ethernet(Allowed::IPV4));
     assert!(!of(&["ETHERNET"]).has_ipv6());
+}
+
+/// #3509: Ethernet is for a DNN whose entry names it, and never what a UE gets that asks for
+/// an IP type. One that names no type gets it where there is no other.
+#[test]
+fn ethernet_is_off_until_a_dnn_names_it_3509() {
+    let types = "[{dnn: factory, allowed: [ETHERNET]}, {dnn: both, allowed: [IPV4V6, ETHERNET]}]";
+    let types = parsed(types).unwrap();
+    let of = |dnn| Allowed::configured(&types, dnn, None);
+    let any = Allowed::subscribed(&[]);
+    let (factory, both, internet) = (of("factory"), of("both"), of("internet"));
+    let made = Ok((ETHERNET, None));
+    for (allowed, requested, want) in [
+        (factory.and(any), Some(ETHERNET), made),
+        (factory.and(any), None, made),
+        (factory.and(any), Some(IPV4), Err(28)),
+        (factory.and(any), Some(IPV4V6), Err(28)),
+        (factory.and(any), Some(UNSTRUCTURED), Err(28)),
+        (both.and(any), Some(ETHERNET), made),
+        (both.and(any), None, Ok((IPV4, None))),
+        (both.and(any), Some(IPV4V6), Ok((IPV4V6, None))),
+        (internet.and(any), Some(ETHERNET), Err(28)),
+        (both.and(Allowed::IPV4), Some(ETHERNET), Err(28)),
+    ] {
+        assert_eq!(allowed.select(requested), want, "{allowed:?} {requested:?}");
+        let ethernet = want == made;
+        let with = allowed.choose(requested, true, true, true);
+        assert_eq!(with.is_ok_and(|c| c == (ETHERNET, None)), ethernet);
+        // No UPF for it is no lasting refusal, and gives the UE no other type.
+        let without = allowed.choose(requested, true, true, false);
+        assert_eq!(without == Err(Refused::NoneLeft), ethernet, "{requested:?}");
+        assert!(allowed.may_be_ethernet(requested) || !ethernet);
+        assert!(!allowed.wants_ipv6(requested, true) || !ethernet);
+    }
+    assert!(!both.may_be_ethernet(Some(IPV4)) && !internet.may_be_ethernet(None));
 }

@@ -94,9 +94,9 @@ pub fn observe_limit(kind: Limit) {
     AT_LIMIT[kind as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-static SHORTAGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SHORTAGES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// #2668: a session goes without an IP version that it may have.
+/// #2668: a session goes without an IP version, or a type, that it may have.
 pub fn observe_shortage(why: Shortage) {
     SHORTAGES[why as usize].fetch_add(1, Ordering::Relaxed);
 }
@@ -167,7 +167,7 @@ pub fn render(out: &mut String) {
         out,
         "smf_session_ip_shortages_total",
         "counter",
-        "Sessions that went without IPv4 or IPv6, or were refused, though their DNN and subscription allow it",
+        "Sessions that went without IPv4 or IPv6, or were refused, though their DNN and subscription allow the type",
     );
     for why in Shortage::ALL {
         let _ = writeln!(

@@ -2502,6 +2502,8 @@ pub fn build_establishment_accept_with(
             msg.push(pdu_session_type::IPV6);
             msg.extend_from_slice(&ipv6_iid);
         }
+        // #3509: it has no address (TS 23.501 §5.6.10.2).
+        pdu_session_type::ETHERNET => {}
         _ => {
             // IPv4 (and the IPv4 leg granted for any other selected type):
             // legacy byte-identical 5-octet form.
@@ -2553,7 +2555,10 @@ pub fn build_establishment_accept_with(
     // working encoder existed too, reachable only from the `SmfSess`-based
     // builder that nothing on the live path calls.
     if !dns_servers.is_empty() || mtu.is_some() {
-        let epco = crate::gsm_build::build_epco(dns_servers, mtu);
+        let epco = match selected_pdu_session_type {
+            pdu_session_type::ETHERNET => crate::gsm_build::build_ethernet_epco(mtu),
+            _ => crate::gsm_build::build_epco(dns_servers, mtu),
+        };
         if !epco.is_empty() {
             msg.push(0x7B);
             // TLV-E: two-octet length (TS 24.007 §11.2.5).

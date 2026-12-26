@@ -139,8 +139,8 @@ Defaults below are the real clap `default_value`s from the source.
 
 Off by default (#3509). With `--ethernet-tap factory=tap0` the UPF is a bridge for the network
 instance `factory`: the TAP device is its N6 interface, and each Ethernet PDU session is one
-more (TS 23.501 §5.6.10.2 and §5.8.2.5.3). **The SMF of this release still refuses Ethernet
-sessions, so the setting has no effect yet for a UE.**
+more (TS 23.501 §5.6.10.2 and §5.8.2.5.3). The network instance is the DNN of the session. The
+SMF has to allow Ethernet for that DNN too: see [Ethernet sessions](./smf.md#ethernet-sessions-smfethernet).
 
 **The network.** The UPF creates the device, or opens one that is there, sets its MTU to 1400
 and brings it up. It gets no address. Connect it to the data network by a bridge, in the network

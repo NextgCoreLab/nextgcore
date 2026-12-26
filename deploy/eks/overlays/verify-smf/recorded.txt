@@ -241,3 +241,10 @@ ipv6 before asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
 ipv6 before asked=ipv4v6 answer=201/EST-ACCEPT type=ipv4 cause=50
 ipv6 before newer_upf=none
 ipv6 before asked=ipv6 answer=403/EST-REJECT-50 type=none cause=none
+ethernet now answer=201/EST-ACCEPT timer=none type=5 address=no pcf=ETHERNET pcf_address=none gnb=30
+ethernet now uplink=008500070202000000000a00860003040007 downlink=00860003040007 session=1 from=factory to=factory
+ethernet now used=UE_MAC_CH:02-00-00-00-00-0A:none gone=UE_MAC_CH:none:02-00-00-00-00-0A
+ethernet now dnn=internet answer=403/EST-REJECT-28 timer=none
+ethernet now upf=another_network answer=500/EST-REJECT-26 timer=short
+ethernet now upf=no_frames answer=500/EST-REJECT-26 timer=short
+ethernet before error=the_SMF_ended

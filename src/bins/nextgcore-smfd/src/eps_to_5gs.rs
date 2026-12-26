@@ -206,6 +206,7 @@ fn build_handover_setup_request_transfer(
         })
         .collect();
     crate::n2_transfer::setup_request_transfer(&SetupRequest {
+        pdu_session_type: crate::policy::pdu_session_type::IPV4,
         ambr: (sess.session_ambr.downlink > 0 || sess.session_ambr.uplink > 0)
             .then_some((sess.session_ambr.downlink, sess.session_ambr.uplink)),
         ul_tunnel: n3_ul,
@@ -1352,6 +1353,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         ue_ip,
                         ue_ipv6: None,
                         router: None,
+                        ethernet: None,
                         dnn: dnn.clone(),
                         qfi: default_bearer.ebi,
                         five_qi: default_bearer.qos.index,
@@ -5073,6 +5075,7 @@ mod tests {
                 })
                 .collect();
             golden::setup_request_octets(&SetupRequest {
+                pdu_session_type: crate::policy::pdu_session_type::IPV4,
                 ambr: (sess.session_ambr.downlink > 0 || sess.session_ambr.uplink > 0)
                     .then_some((sess.session_ambr.downlink, sess.session_ambr.uplink)),
                 ul_tunnel: n3_ul,

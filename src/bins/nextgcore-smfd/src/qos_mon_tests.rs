@@ -87,6 +87,7 @@ fn the_modify_request_transfer_carries_id_181_on_the_flow() {
 #[test]
 fn the_setup_request_transfer_carries_id_181_when_monitored() {
     let req = |m| n2_transfer::SetupRequest {
+        pdu_session_type: crate::policy::pdu_session_type::IPV4,
         ambr: Some((1000, 1000)),
         ul_tunnel: (0x11, [10, 0, 0, 1]),
         data_forwarding_not_possible: false,

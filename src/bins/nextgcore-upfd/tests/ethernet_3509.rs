@@ -507,6 +507,14 @@ async fn a_session_with_allowed_addresses_3509() {
         net.up(two, &frame(ALL, A), 2).await,
         dropped("eth_source_taken")
     );
+    // A tunnel for the frames that the source NG-RAN node of a handover sends back takes any,
+    // and leaves the list as it is.
+    let relay = [pdr(3, &uplink(&[])), far(3, FORW, ACCESS, &net.tunnel(1))];
+    assert_eq!(net.modifies(one, &relay).await, ACCEPTED);
+    assert_eq!(
+        net.up(two, &frame(ALL, A), 2).await,
+        dropped("eth_source_taken")
+    );
     assert_eq!(net.down(&frame(A, HOST), 1).await, Ok(vec![1]));
     // A broadcast is for it, a frame for an unknown address is not.
     assert_eq!(net.down(&frame(ALL, HOST), 2).await, Ok(vec![1, 2]));

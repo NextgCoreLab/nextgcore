@@ -312,6 +312,7 @@ impl PduSessionType {
         match selected {
             crate::policy::pdu_session_type::IPV6 => Self::Ipv6,
             crate::policy::pdu_session_type::IPV4V6 => Self::Ipv4v6,
+            crate::policy::pdu_session_type::ETHERNET => Self::Ethernet,
             _ => Self::Ipv4,
         }
     }
@@ -1587,6 +1588,37 @@ pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> String {
 
 /// SMF Context - main context structure for SMF
 /// Port of smf_context_t from context.h
+/// The PDU session type in the state file: a number, but "ETHERNET" for that type (#3509). An
+/// SMF of before would go on with a session of type 5 as an IPv4 session with the address
+/// 0.0.0.0. It cannot read the name, so it ends the session and tells the AMF.
+mod stored_session_type {
+    use crate::policy::pdu_session_type::ETHERNET;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    const NAME: &str = "ETHERNET";
+
+    pub fn serialize<S: Serializer>(kind: &u8, s: S) -> Result<S::Ok, S::Error> {
+        match *kind {
+            ETHERNET => s.serialize_str(NAME),
+            kind => s.serialize_u8(kind),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Number(u8),
+            Name(String),
+        }
+        match Stored::deserialize(d)? {
+            Stored::Number(kind) => Ok(kind),
+            Stored::Name(name) if name == NAME => Ok(ETHERNET),
+            Stored::Name(_) => Err(serde::de::Error::custom("unknown PDU session type")),
+        }
+    }
+}
+
 /// Per-PDU-session policy binding: ties the SBI SM context to its PCF SM
 /// policy association, the UE-requested N1 parameters and the QoS the PCF
 /// authorized (applied to N1 NAS and N4 QERs/PDRs). Drives the GSM FSM.
@@ -1612,14 +1644,16 @@ pub struct PolicyBinding {
     pub psi: u8,
     /// PTI from the UE's N1 SM container (echoed in network responses)
     pub pti: u8,
-    /// Selected PDU session type (TS 24.501 §9.11.4.11)
+    /// Selected PDU session type (TS 24.501 §9.11.4.11). In the state file, Ethernet is
+    /// "ETHERNET" ([`stored_session_type`]).
+    #[serde(with = "stored_session_type")]
     pub pdu_session_type: u8,
     /// Its DNN and subscription allow IPv4 and IPv6 (#2668). `false` in a file of before,
     /// when there was IPv4 alone.
     pub either_ip_allowed: bool,
     /// Selected SSC mode
     pub ssc_mode: u8,
-    /// 0.0.0.0 for an IPv6 session.
+    /// 0.0.0.0 for a session without an IPv4 address.
     pub ue_ip: [u8; 4],
     /// #2668: the /64 of an IPv6 or IPv4v6 session, and its tunnel to the UPF. An SMF before
     /// that ignores them and writes them no more.
@@ -1627,6 +1661,9 @@ pub struct PolicyBinding {
     pub ue_ipv6: Option<Ipv6Addr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<crate::cp_tunnel::Ends>,
+    /// #3509: what an Ethernet session has beyond the others. `None` for an IP session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ethernet: Option<crate::ethernet::Session>,
     pub dnn: String,
     /// QFI of the default QoS flow
     pub qfi: u8,
@@ -2026,6 +2063,7 @@ impl PolicyBinding {
             ue_ip: [0; 4],
             ue_ipv6: None,
             router: None,
+            ethernet: None,
             dnn: String::new(),
             qfi: 0,
             five_qi: 0,
@@ -2325,6 +2363,8 @@ pub struct SmfContext {
     pub ipv6_pool: Ipv6Pools,
     /// #2668: `smf.pdu_session_types`, checked.
     pub session_types: Vec<crate::session_types::DnnTypes>,
+    /// #3509: `smf.ethernet`, checked.
+    pub ethernet: Vec<crate::ethernet::DnnSettings>,
 
     /// Counter for allocating GTPv1 TEIDs on the Gn interface
     pub gn_teid_counter: AtomicU32,
@@ -2524,6 +2564,7 @@ impl SmfContext {
             ipv4_pool: Ipv4Pools::default(),
             ipv6_pool: Ipv6Pools::default(),
             session_types: Vec::new(),
+            ethernet: Vec::new(),
             gn_teid_counter: AtomicU32::new(1),
             gn_addr: std::env::var("SMF_GN_ADDR")
                 .ok()

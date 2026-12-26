@@ -266,9 +266,10 @@ pub(crate) struct OptionalQos {
 }
 
 /// The members of a `PDUSessionResourceSetupRequestTransfer` this SMF sends.
-/// PDU Session Type is always IPv4.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SetupRequest {
+    /// As in TS 24.501 §9.11.4.11.
+    pub pdu_session_type: u8,
     /// PDU Session Aggregate Maximum Bit Rate (DL, UL), bit/s.
     pub ambr: Option<(u64, u64)>,
     /// The UPF's N3 uplink endpoint `(TEID, IPv4)`.
@@ -470,10 +471,17 @@ pub(crate) fn setup_request_transfer(request: &SetupRequest) -> Result<Vec<u8>, 
             )),
         ));
     }
+    use crate::policy::pdu_session_type as kind;
+    let pdu_session_type = match request.pdu_session_type {
+        kind::IPV6 => g::PDUSessionType::IPV6,
+        kind::IPV4V6 => g::PDUSessionType::IPV4V6,
+        kind::ETHERNET => g::PDUSessionType::ETHERNET,
+        _ => g::PDUSessionType::IPV4,
+    };
     ies.push(entry(
         g::ID_PDU_SESSION_TYPE,
         reject(),
-        Ie::Id_PDUSessionType(g::PDUSessionType(g::PDUSessionType::IPV4)),
+        Ie::Id_PDUSessionType(g::PDUSessionType(pdu_session_type)),
     ));
     if let Some(e) = request.security {
         ies.push(entry(

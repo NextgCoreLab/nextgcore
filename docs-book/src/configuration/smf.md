@@ -73,7 +73,7 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.gtpc.server[0].address` / `.port` | string / u16 | unset / `2123` | S5/S8 GTPv2-C bind address for the PGW-C role (#52). Unset leaves the PGW-C role unbound; a second entry is named in a warning and ignored. The EPC compose runs a dedicated smfd as PGW-C with `docker/rust/configs/epc/pgwc.yaml`. |
 | `smf.dns` | list of strings | none | DNS servers signalled to the UE in the Establishment Accept's ePCO. A UE is told the servers of the IP versions its session has: IPv4 ones in container 000DH, IPv6 ones in 0003H and in the Router Advertisement (its first three). With an EASDF DNS context the address of the EASDF comes first (#3059). |
 | `smf.gtpu.server[0].address` | IPv4 address | none | Where the UPFs send what is for the SMF itself, UDP port 2152. Read only when [IPv6](#pdu-session-types-smfpdu_session_types) is on. |
-| `smf.mtu` | u16 | none | IPv4 link MTU signalled in the same ePCO. A session with IPv6 is told it in the Router Advertisement too, from 1280 on. |
+| `smf.mtu` | u16 | none | IPv4 link MTU signalled in the same ePCO. A session with IPv6 is told it in the Router Advertisement too, from 1280 on. An [Ethernet session](#ethernet-sessions-smfethernet) is told 22 octets less, as the MTU of the payload of its frames. |
 | `smf.policy.pcc_sdf_enforcement` | bool | `true` | Enforce PCF PCC rules as SDF PDRs, downlink and uplink, and per-rule QERs at the UPF (#2315, #2665). A rule whose 5QI, ARP or other binding parameter is not that of the default QoS flow gets a QoS flow, which the UPF, the NG-RAN and the UE are told of; rules with the same parameters share it. A UE can ask for a QoS rule, change it and delete it; the PCF decides (#2740). On by default since #2507; `false` accepts the rules and enforces none. Only standardised 5QIs are supported: a rule with another one is not enforced (WARN, and reported to the PCF). Logged at startup (`smf.policy.pcc_sdf_enforcement=<bool>`). Failure counter: `smf_pcc_sdf_rule_failures_total{op,reason}`. A rule whose `flowStatus` closes a gate is always installed, and the UPF drops its packets in that direction (#2877). If its other direction can be bound to no QoS flow, the rule is reported `INACTIVE` (`NO_QOS_FLOW_BOUND`). With this on, smfd also reports the rules a PCF asks about with `SUCC_RES_ALLO` as `ACTIVE` once the UPF has them (#3155). |
 | `smf.policy.transport_marking` | list | empty | DSCP of the GTP-U packets of a QoS flow, sent to the UPF as Transport Level Marking (TS 29.244 §5.4.13, #2757). Each entry has `five_qi`, `dscp` (0 to 63) and, optionally, `arp_priority_level_max` (1 to 15: only flows with this ARP priority level or a lower number). The first entry that fits is used, then the standard one: 46 for 5QI 1, 65, 82, 83, 85 to 88; 34 for 2, 84, 89, 90; 26 for 3, 66; 24 for 4; 18 for 6; 10 for 7; 0 for 5, 8, 9. For any other 5QI none is sent and upfd uses its `--default-dscp`. An invalid entry stops the start. |
 | `smf.policy.revalidation_lead_seconds` | integer | `10` | How long before its `revalidationTime` the PCF is asked for the policy again, when it provisioned the trigger `RE_TIMEOUT` (TS 29.512 §4.2.4.3, #2727). A time that is nearer than twice this is asked for halfway. Each session asks up to the same time again earlier, at random, and at most 32 requests are open at a time, so that many sessions with one time do not ask at once. Align it with the PCF: from then on it should answer with the policy for after that time. The time is in the state file; one that passed while smfd was down is asked for at the start. |
@@ -439,11 +439,11 @@ smf:
 
 ## PDU session types (`smf.pdu_session_types`)
 
-Which types a session can have (#2668, TS 23.501 §5.8.2.2.1). Without an entry for it a DNN has IPv4 sessions only, so IPv6 is off until it is turned on here.
+Which types a session can have (#2668, TS 23.501 §5.8.2.2.1). Without an entry for it a DNN has IPv4 sessions only, so IPv6 and Ethernet are off until they are turned on here.
 
 | Key | Meaning |
 |-----|---------|
-| `allowed` | One or more of `IPV4`, `IPV6` and `IPV4V6`. `IPV4V6` allows the other two as well. |
+| `allowed` | One or more of `IPV4`, `IPV6`, `IPV4V6` and `ETHERNET`. `IPV4V6` allows `IPV4` and `IPV6` as well. For `ETHERNET` see [below](#ethernet-sessions-smfethernet). |
 | `dnn`, `s_nssai` | The sessions the entry is for, as in `smf.session`. The entry that names a session most closely is used. |
 
 ```yaml
@@ -474,11 +474,12 @@ The subscription (`pduSessionTypes` in the UDM's `sm-data`) can take types away,
 | IPv4v6 | IPv4 alone | IPv4, with 5GSM cause #50 |
 | IPv4v6 | IPv6 alone | IPv6, with cause #51 |
 | IPv4v6 | IPv4 and IPv6, but not IPv4v6 | IPv4, without a cause: the UE may ask for a second session with IPv6 |
-| nothing | | IPv4, or IPv6 when that is allowed alone |
+| nothing | | IPv4, else IPv6, else Ethernet: the first that is allowed |
 | IPv6 | IPv4 alone | refused, cause #50 |
 | IPv4 | IPv6 alone | refused, cause #51 |
 | IPv4, IPv6, IPv4v6 or nothing | neither IPv4 nor IPv6, such as when the DNN has IPv4 alone and the subscription IPv6 alone | refused, cause #28 |
-| Ethernet or Unstructured | | refused, cause #28 |
+| Ethernet | anything but Ethernet | refused, cause #28 |
+| Unstructured | | refused, cause #28 |
 
 **The UPF must show that it can.** No feature bit tells it, so the SMF sends a packet with a random value through each UPF and back, in a PFCP session of its own that is deleted at once. It does so after each new association, up to 5 times, 1 s apart, and every 60 s while nothing comes back. Until it has come back the UPF counts as one without IPv6. In a build with `compute-aware-upf`, which spreads sessions over several UPFs, a session with IPv6 goes to one that has shown it. The gauge `smf_upf_cp_tunnel_works{upf="..."}` is 1 or 0 for each UPF, and the log has a line at each change.
 
@@ -490,7 +491,7 @@ The subscription (`pduSessionTypes` in the UDM's `sm-data`) can take types away,
 | a free IPv4 address | IPv6, without a cause | as always | refused, cause #26, back-off timer of 10 min |
 | both | refused, cause #26, back-off timer of 30 to 62 s | refused, the same | refused, cause #26, back-off timer of 10 min |
 
-The UE may ask for the missing one in a second session. The back-off timer holds it back from the whole DNN, also from IPv4, so it is short. `smf_session_ip_shortages_total{reason="no_ipv4_address"|"no_ipv6_prefix"|"no_upf_tunnel"}` counts these cases, and the log has a warning with the DNN and slice. Add a subnet to `smf.session`, or upgrade the UPF.
+The UE may ask for the missing one in a second session. The back-off timer holds it back from the whole DNN, also from IPv4, so it is short. `smf_session_ip_shortages_total{reason="no_ipv4_address"|"no_ipv6_prefix"|"no_upf_tunnel"|"no_upf_ethernet"}` counts these cases, the last one for Ethernet, and the log has a warning with the DNN and slice. Add a subnet to `smf.session`, or upgrade the UPF.
 
 - **Address.** The UE makes its own address in its /64 (SLAAC; there is no DHCPv6). The SMF sends a Router Advertisement when the user plane is activated and answers the UE's Router Solicitations. It sends none to an idle UE. After a handover to another gNB the answers go there.
 - **Limit.** A UPF passes 20 packets of one session to and from the SMF at once, then 10 a second.
@@ -498,6 +499,38 @@ The UE may ask for the missing one in a second session. The back-off timer holds
 - **A released prefix** rests for 10 minutes after the UPF has confirmed the deletion. No other UE gets it in that time, a restart with a state file included. A UPF that restarted, or whose association was lost, confirms nothing: the prefixes of its sessions are kept until its next association, and the 10 minutes start then. [When a UPF does not come back](#when-a-upf-does-not-come-back) holds for them too.
 - **State file.** The prefixes are in it. An earlier release of the SMF reads such a file but ignores the prefixes, those that rest or wait for a UPF included, and its next write drops them. After an upgrade that follows, a prefix can be given out again without its rest. Release the sessions with IPv6 before a downgrade.
 - **5GS only.** A session with IPv6 gets no EPS bearer identity and does not move to EPS.
+
+## Ethernet sessions (`smf.ethernet`)
+
+A session of the type Ethernet carries frames (#3509, TS 23.501 §5.6.10.2). It has no IP address, and the UE is told no DNS server. It is off by default. To turn it on for a DNN:
+
+1. Upgrade the UPFs, and give each of them a TAP device for the DNN: `--ethernet-tap factory=tap0`, see [Ethernet PDU sessions](./upf.md#ethernet-pdu-sessions). The name is the DNN of the session.
+2. Allow `ETHERNET` for the DNN in `smf.pdu_session_types` and restart the SMF. An SMF of an earlier release does not start with this value.
+3. Allow it in the subscription too (`pduSessionTypes`), if the SMF reads the subscription.
+
+```yaml
+smf:
+  pdu_session_types:
+    - dnn: factory
+      allowed: [ETHERNET]
+  ethernet:                       # optional
+    - dnn: factory
+      allowed_vlan_tags: [7, 8]
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `allowed_vlan_tags` | none | At most 16 VLAN IDs, 1 to 4094. With it only frames whose outer tag is one of them pass, in both directions; a frame without a tag does not. |
+| `vlan_tag_type` | `C_TAG` | Whether the allowed tags, also those of the subscription, are C-TAGs (Ethertype 8100) or S-TAGs (88A8). With `C_TAG` a frame with an S-TAG is dropped. |
+| `mac_inactivity_time` | `300` | After so many seconds without a frame from it, a MAC address counts as no longer in use, and the PCF is told. |
+| `dnn`, `s_nssai` | | The sessions the entry is for, as in `smf.session`. |
+
+- **Subscription.** `allowedMacAddresses` (at most 16) are the only source addresses that the UE may use. `vlanTagAllowed` (at most 16) replaces the configured VLAN tags. If one of the two cannot be read or has more entries, or if there is a `vlanTagHandlingInfo`, which this SMF does not support, an Ethernet session is refused with cause #38. Other sessions are not affected. A change of these lists holds for new sessions only.
+- **UPF.** The UPF says at the association that it forwards frames. When it does not, or has no TAP device for the DNN, the UE is refused with cause #26 and a back-off timer of 30 to 62 s, and is given no other type instead. In a build with `compute-aware-upf`, which spreads sessions over several UPFs, one that forwards frames is chosen, so each of those needs a TAP device for each Ethernet DNN.
+- **PCC rules.** `ethFlowDescription` with MAC addresses, Ethertype, VLAN tags and, for IPv4 and IPv6, `fDesc` is enforced at the UPF and told to the UE. A `flowDescription` for any IP packet stands for every frame. A rule is reported to the PCF with `INCOR_FLOW_INFO` when it has another `flowDescription`, a range of MAC addresses, or an address or tag that the session may not have. It is reported with `RES_LIM` when the filters of the session no longer fit into one message to the UPF (32 KiB). With many allowed addresses and tags that can happen from about 10 rules on: each rule has a filter for each tag, with every address.
+- **MAC addresses at the PCF.** When the PCF asks with the trigger `UE_MAC_CH`, it is told of each address that the UE uses, and when it is no longer used, one address in an update. When the PCF cannot be reached, the SMF sends the update again. At most 1024 addresses of a session are kept. No MAC address is in the log at info level or above.
+- **Not supported.** A UE that asks for a QoS rule of its own gets cause #32. An Ethernet session goes without an I-UPF, also where `smf.intermediate_upf` has one for the DNN. It gets no EPS bearer identity and does not move to EPS. Only SSC mode 1 is given, as for every session.
+- **State file.** The sessions are in it. An earlier release of the SMF cannot read an Ethernet session: at its start it drops the session and tells the AMF, but the session stays at the UPF and its policy at the PCF. Release the Ethernet sessions before a downgrade.
 
 ## User plane security (`smf.up_security`)
 
