@@ -1966,6 +1966,9 @@ pub struct PolicyBinding {
     /// Default (no instance) for a config-default or `PCF_URI` session and for a
     /// binding from before, which then admits any verified PCF.
     pub sm_policy_pcf: crate::policy::PcfIdentity,
+    /// The subscribed QoS that PCF was told last (#2723). `None` without an association,
+    /// and in a snapshot of an older build.
+    pub told_pcf: Option<crate::udm::ToldPcf>,
     /// The AMF said the UE is unreachable (#1707, TS 23.502 §4.2.3.3 step 3c), and
     /// this session holds the record: while it does, a Downlink Data Report pages
     /// nothing (step 3a), for this session or, when it is UE-wide, for any session of
@@ -2189,6 +2192,7 @@ impl PolicyBinding {
             emergency: false,
             easdf_report_token: None,
             sm_policy_pcf: crate::policy::PcfIdentity::default(),
+            told_pcf: None,
             ue_unreachable: None,
             access: Default::default(),
             revalidation_timer: 0,
@@ -4898,6 +4902,7 @@ pub(crate) const AMBIENT_ENV: &[&str] = &[
 /// - the udm, easdf and eps_iwk switches;
 /// - the configured I-UPF;
 /// - the up_path test hold;
+/// - `smf.policy.no_pcf_listed`;
 /// - amfd's PGW-discovery NRF override. No smfd production code sets that, so
 ///   its baseline in this binary is `None`.
 ///
@@ -4919,6 +4924,7 @@ pub(crate) struct AmbientRestore<'held> {
     eps_iwk: bool,
     iupf: Option<(Arc<crate::pfcp_path::PfcpClient>, Vec<String>)>,
     up_hold: Option<std::time::Duration>,
+    no_pcf_listed: crate::pcf_selection::NoPcfListed,
     _held: &'held TestLockGuard,
 }
 
@@ -4939,6 +4945,7 @@ impl<'held> AmbientRestore<'held> {
             eps_iwk: crate::eps_iwk::enabled(),
             iupf: crate::iupf::get_for_test(),
             up_hold: crate::up_path::hold_for_test(),
+            no_pcf_listed: crate::pcf_selection::no_pcf_listed(),
             _held: held,
         }
     }
@@ -4953,6 +4960,7 @@ impl Drop for AmbientRestore<'_> {
                 None => std::env::remove_var(k),
             }
         }
+        crate::pcf_selection::set_no_pcf_listed(self.no_pcf_listed);
         crate::udm::set_for_test(self.udm);
         crate::easdf::set_for_test(self.easdf.take());
         crate::eps_iwk::set_for_test(self.eps_iwk);

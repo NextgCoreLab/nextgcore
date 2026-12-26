@@ -62,6 +62,8 @@ serde_yaml = { workspace = true }
 serde_json.workspace = true
 uuid.workspace = true
 base64.workspace = true
+# #2725: the SUPI ranges of a PCF profile that are given as a pattern.
+regex = { version = "1.12", default-features = false, features = ["std", "perf"] }
 # Issue #191: SmfStateError, so a snapshot from a newer build reports why it was
 # refused rather than being partially restored.
 thiserror.workspace = true

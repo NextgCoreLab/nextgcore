@@ -64,6 +64,7 @@ mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
 mod pcc_sdf; // #2315: the PCF's PCC rules enforced at the UPF (SDF PDRs and QERs)
+mod pcf_selection; // #2725, #2726: the PCF for a new session
 mod pfcp_path;
 mod pfcp_sm;
 mod policy;
@@ -904,6 +905,9 @@ struct PolicySection {
     /// #2727: how long before its `revalidationTime` the PCF is asked ([`revalidation`]).
     #[serde(default = "revalidation_lead_default")]
     revalidation_lead_seconds: u32,
+    /// #2726: `reject` or `local_policy` for a session the NRF lists no PCF for.
+    #[serde(default)]
+    no_pcf_listed: pcf_selection::NoPcfListed,
 }
 
 fn revalidation_lead_default() -> u32 {
@@ -979,6 +983,8 @@ struct SmfConfig {
     transport_marking: Vec<transport_marking::Rule>,
     /// #2727: `smf.policy.revalidation_lead_seconds`.
     revalidation_lead_seconds: u32,
+    /// #2726: `smf.policy.no_pcf_listed`.
+    no_pcf_listed: pcf_selection::NoPcfListed,
 }
 
 impl Default for SmfConfig {
@@ -1006,6 +1012,7 @@ impl Default for SmfConfig {
             pcc_sdf_enforcement: pcc_sdf_enforcement_default(),
             transport_marking: Vec::new(),
             revalidation_lead_seconds: revalidation_lead_default(),
+            no_pcf_listed: Default::default(),
         }
     }
 }
@@ -1103,6 +1110,7 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             config.pcc_sdf_enforcement = policy.pcc_sdf_enforcement;
             config.transport_marking = transport_marking::checked(policy.transport_marking)?;
             config.revalidation_lead_seconds = policy.revalidation_lead_seconds;
+            config.no_pcf_listed = policy.no_pcf_listed;
         }
         // #2208: an unusable I-UPF address fails startup.
         if let Some(i) = smf.intermediate_upf {
@@ -1305,6 +1313,7 @@ async fn main() -> Result<()> {
     // #2315: the posture, at every start.
     transport_marking::configure(std::mem::take(&mut config.transport_marking));
     revalidation::set_lead(config.revalidation_lead_seconds);
+    pcf_selection::set_no_pcf_listed(config.no_pcf_listed);
     pcc_sdf::set_enabled(config.pcc_sdf_enforcement);
     log::info!(
         "smf.policy.pcc_sdf_enforcement={}: the PCF's PCC rules are {}enforced at the UPF",
@@ -6672,11 +6681,19 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let notification_uri = sm_policy_notify_uri(&sm_context_ref, &sm_policy_notify_token);
     // #1518: the PCF the association is created at, recorded on the binding.
     let mut sm_policy_pcf = policy::PcfIdentity::default();
-    let mut decision = match policy::resolve_pcf_endpoint().await {
-        None => {
-            // Documented config-default fallback: no PCF configured.
+    let wanted = pcf_selection::Wanted {
+        supi: &supi,
+        dnn: &dnn,
+        sst,
+        sd: snssai_sd.as_deref(),
+        plmn: policy::plmn_ref(&nsac_plmn),
+        amf: pcf_selection::AmfsPcf::of_create(&req_body),
+    };
+    let mut decision = match pcf_selection::pcfs_for(&wanted).await {
+        Err(none) if none.means_local_policy() => {
+            // Documented config-default fallback: dynamic PCC is not used.
             log::warn!(
-                "No PCF configured (PCF_URI / NRF) — applying config-default policy \
+                "{none} — applying config-default policy \
                  (DNN-derived 5QI, AMBR 100/100 Mbps)"
             );
             fsm.transition_to(gsm_sm::GsmState::WaitPfcpEstablishment);
@@ -6694,7 +6711,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             }
             decision
         }
-        Some(pcf) => {
+        pcfs => {
             let origination = policy::origination_timestamp_for_create(
                 request
                     .http
@@ -6714,14 +6731,18 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 // UDR's policy data does not carry it (TS 29.519 §5.6.2), so a
                 // create that omits it leaves the PCF with nothing to bound its
                 // authorisation by -- which is what this leg did before #310.
-                subs_sess_ambr: subscribed.as_ref(),
+                subscribed: subscribed.as_ref(),
                 origination_timestamp: origination.as_deref(),
                 gpsi: gpsi.as_deref(),
                 pei: req_body["pei"].as_str().filter(|p| context::is_pei(p)),
                 access: Some(&access),
             };
-            match policy::sm_policy_create(&pcf, &create_ctx).await {
-                Ok(decision) => {
+            let created = match pcfs {
+                Ok(pcfs) => policy::sm_policy_create_at_one_of(&pcfs, &create_ctx).await,
+                Err(none) => Err(policy::PolicyError::NoPcf(none)),
+            };
+            match created {
+                Ok((decision, pcf)) => {
                     log::info!(
                         "SM policy created: id={}, 5QI={}, AMBR UL/DL={}/{} bps, {} PCC rule(s)",
                         decision.sm_policy_id,
@@ -6731,41 +6752,19 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         decision.pcc_rules.len()
                     );
                     fsm_dispatch_policy_response(&mut fsm, 201);
-                    sm_policy_pcf = pcf.identity();
+                    sm_policy_pcf = pcf;
                     decision
                 }
-                Err(policy::PolicyError::Rejected { status, detail }) => {
-                    // Abnormal path: PCF policy rejection → session reject
-                    // with 5GSM cause #29 (TS 24.501).
-                    log::error!("PCF rejected SM policy (status={status}): {detail}");
-                    fsm_dispatch_policy_response(&mut fsm, status);
-                    rollback();
-                    spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription_id.clone());
-                    rollback_create_nsac(
-                        nsac_admitted,
-                        nsac_nf_id.as_deref(),
-                        nsac_nsacf.as_ref(),
-                        policy::plmn_ref(&nsac_plmn),
-                        &supi,
-                        pdu_session_id,
-                        sst,
-                        snssai_sd.as_deref(),
-                    )
-                    .await;
-                    return sm_context_create_error(
-                        403,
-                        "SUBSCRIPTION_DENIED",
-                        pdu_session_id,
-                        pti,
-                        policy::gsm_cause::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED,
-                        reject_to,
-                    );
-                }
                 Err(e) => {
-                    // PCF configured but unreachable: hard failure (no
-                    // silent fallback) → 5GSM cause #38 network failure.
+                    // No silent fallback to the local policy. Whether the PCF refuses the
+                    // session or fails is told apart (#2728).
                     log::error!("SM policy create failed: {e}");
-                    fsm.transition_to(gsm_sm::GsmState::Exception);
+                    match &e {
+                        policy::PolicyError::Rejected { status, .. } => {
+                            fsm_dispatch_policy_response(&mut fsm, *status)
+                        }
+                        _ => fsm.transition_to(gsm_sm::GsmState::Exception),
+                    }
                     rollback();
                     spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription_id.clone());
                     rollback_create_nsac(
@@ -6779,12 +6778,13 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         snssai_sd.as_deref(),
                     )
                     .await;
+                    let (status, cause, gsm) = e.of_create();
                     return sm_context_create_error(
-                        504,
-                        "PEER_NOT_RESPONDING",
+                        status,
+                        cause,
                         pdu_session_id,
                         pti,
-                        policy::gsm_cause::NETWORK_FAILURE,
+                        gsm,
                         reject_to,
                     );
                 }
@@ -7306,6 +7306,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         .is_some()
                         .then(|| easdf_report_token.clone()),
                     sm_policy_pcf: sm_policy_pcf.clone(),
+                    told_pcf: subscribed
+                        .as_ref()
+                        .filter(|_| !decision.is_config_default)
+                        .map(udm::SubscribedSmData::for_pcf),
                 },
             );
         }
@@ -8168,28 +8172,22 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                 let request = ue_init_res_req.clone();
                 match policy::sm_policy_update(&association, &["RES_MO_RE"], request, None).await {
                     Ok(json) => answer = Some(json),
-                    Err(policy::PolicyError::Rejected { status, detail })
-                        if ue_init_res_req.is_some() =>
-                    {
-                        log::warn!("The PCF refused the UE's QoS (status={status}): {detail}");
-                        return match ue_request::refusal(status, &detail) {
-                            Some(cause) => refuse(cause),
+                    Err(e) if ue_init_res_req.is_some() => {
+                        log::warn!("ref={sm_context_ref}: the UE's QoS is not granted: {e}");
+                        return match ue_request::refusal(&e) {
+                            Some((status, cause, gsm)) => {
+                                sm_context_modification_reject(status, cause, psi, pti, gsm)
+                            }
                             None => SbiResponse::with_status(204),
                         };
                     }
-                    Err(policy::PolicyError::Rejected { status, detail }) => {
-                        // Abnormal path: PCF rejects the modification → 403 + 5GSM
-                        // cause 29, in a PDU SESSION MODIFICATION REJECT (#1590, TS
-                        // 24.501 §6.4.2.4.1). Before, an ESTABLISHMENT REJECT (0xC3)
-                        // answered it.
-                        log::error!("PCF rejected SM policy update (status={status}): {detail}");
-                        return sm_context_modification_reject(
-                            403,
-                            "SUBSCRIPTION_DENIED",
-                            psi,
-                            pti,
-                            policy::gsm_cause::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED,
-                        );
+                    Err(e) if e.refusal().is_some() => {
+                        // Abnormal path: PCF rejects the modification → 403 in a PDU
+                        // SESSION MODIFICATION REJECT (#1590, TS 24.501 §6.4.2.4.1).
+                        // Before, an ESTABLISHMENT REJECT (0xC3) answered it.
+                        log::error!("SM policy update: {e}");
+                        let (cause, gsm) = e.refusal().unwrap_or_default();
+                        return sm_context_modification_reject(403, cause, psi, pti, gsm);
                     }
                     Err(e) => {
                         log::warn!("SM policy update failed ({e}) — keeping current QoS");
@@ -15290,8 +15288,11 @@ async fn send_pcf_update(
             }
             Err(e) => e,
         };
-        let refused = matches!(&e, policy::PolicyError::Rejected { status, .. }
-            if *status != 429 && *status < 500);
+        let refused = match &e {
+            policy::PolicyError::Rejected { status, .. } => *status < 500,
+            policy::PolicyError::Unauthorized { .. } => true,
+            _ => false,
+        };
         let again = attempt < RULE_REPORT_ATTEMPTS && !refused;
         log::warn!(
             "ref={r}: {what} to the PCF failed (smPolicyId={sm_policy_id}, attempt \
@@ -15541,6 +15542,45 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
     true
 }
 
+/// The changes of the subscription that the PCF of `binding` is to be told (#310, #2723):
+/// SE_AMBR_CH and DEF_QOS_CH (TS 29.512 §4.2.4.4, §4.2.4.5), against what it was told last.
+/// A session of an older build has no record of that, and is compared with what it enforces.
+fn changes_for_pcf(
+    binding: &context::PolicyBinding,
+    subscribed: &udm::SubscribedSmData,
+) -> Vec<&'static str> {
+    // An emergency session has no part of the subscription (TS 23.501 §5.16.4.1).
+    if binding.emergency {
+        return Vec::new();
+    }
+    let now = subscribed.for_pcf();
+    let enforced = (binding.ambr_ul_bps, binding.ambr_dl_bps);
+    let (ambr_was, qos_is_old) = match &binding.told_pcf {
+        Some(told) => (told.sess_ambr, told.default_qos == now.default_qos),
+        None => {
+            let as_enforced = |q: &udm::SubscribedDefaultQos| {
+                let arp = binding
+                    .def_arp
+                    .as_ref()
+                    .map_or(q.arp.priority_level == binding.arp_priority_level, |arp| {
+                        *arp == q.arp
+                    });
+                q.five_qi == binding.five_qi && arp
+            };
+            let old = now.default_qos.as_ref().is_none_or(as_enforced);
+            (Some(enforced), old)
+        }
+    };
+    let mut triggers = Vec::new();
+    if now.sess_ambr.is_some() && now.sess_ambr != ambr_was {
+        triggers.push("SE_AMBR_CH");
+    }
+    if now.default_qos.is_some() && !qos_is_old {
+        triggers.push("DEF_QOS_CH");
+    }
+    triggers
+}
+
 /// `POST /nsmf-callback/v1/{smContextRef}/sdm-notify/{token}` (#1518; the token-less
 /// `sdm-notify/{smContextRef}` of before only for a session from then) —
 /// `Nudm_SDM_Notification`
@@ -15574,7 +15614,8 @@ fn restore_pcscf(sm_context_ref: &str, binding: &context::PolicyBinding) -> bool
 /// and that claim was **false**: it named a path that structurally cannot carry the
 /// datum. #310 overturned it. So the PCF arm re-reads and compares exactly as the
 /// no-PCF arm does, and on a genuine difference POSTs `/sm-policies/{id}/update` with
-/// `SE_AMBR_CH` and the new `subsSessAmbr`, then applies the PCF's ANSWER through the
+/// `SE_AMBR_CH` and the new `subsSessAmbr` (#2723: `DEF_QOS_CH` and `subsDefQos` for the
+/// default QoS), then applies the PCF's ANSWER through the
 /// same code the PCF-notify path uses.
 async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("Nudm_SDM_Notification for ref={sm_context_ref}");
@@ -15655,70 +15696,78 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     // config default) rather than two.
     let mut decision = policy::PolicyDecision::config_default_for_dnn(&binding.dnn);
     decision.apply_subscribed_baseline(&subscribed);
-
-    if decision.sess_ambr_ul_bps == binding.ambr_ul_bps
-        && decision.sess_ambr_dl_bps == binding.ambr_dl_bps
-        && decision.def_five_qi == binding.five_qi
-    {
+    let unchanged = || {
         log::info!(
             "[{}] SM data notification for ref={sm_context_ref} changes nothing this \
-             session enforces",
+             session depends on",
             crate::context::log_ue(&binding.supi)
         );
-        return SbiResponse::with_status(204);
-    }
+        SbiResponse::with_status(204)
+    };
 
     // ---- #310: with a PCF, REPORT the change; the PCF decides ----
-    //
-    // The change detection above ran against what this session ENFORCES, which after a
-    // PCF decision is the AUTHORISED value, not the subscribed one. So a subscription
-    // raised above what the PCF authorised is reported (its input changed, and the PCF
-    // may now authorise more) and the PCF is free to answer with the same decision.
-    // That judgement is the PCF's to make, which is the whole point of reporting.
     let mut answer = None;
     if let Some(association) = binding.sm_policy() {
+        let triggers = changes_for_pcf(&binding, &subscribed);
+        if triggers.is_empty() {
+            return unchanged();
+        }
         log::info!(
             "[{}] SM data changed for PCF-authorised ref={sm_context_ref}: reporting \
-             SE_AMBR_CH to the PCF (smPolicyId={}) with subsSessAmbr \
-             UL/DL {:?}/{:?} bps — TS 29.512 §4.2.2.5 makes the PCF the authority and \
-             the subscribed value one of ITS inputs (TS 29.512 §4.2.4.4)",
+             {triggers:?} to the PCF (smPolicyId={}) with {:?} — TS 29.512 §4.2.2.5 and \
+             §4.2.2.6 make the PCF the authority and the subscribed values its inputs",
             crate::context::log_ue(&binding.supi),
             association.sm_policy_id,
-            subscribed.sess_ambr_ul_bps,
-            subscribed.sess_ambr_dl_bps
+            subscribed.for_pcf(),
         );
-        answer =
-            match policy::sm_policy_update(&association, &["SE_AMBR_CH"], None, Some(&subscribed))
-                .await
-            {
-                Ok(json) => Some(json),
-                Err(e) => {
-                    // 204, not 5xx: the notification WAS understood, and a retry would
-                    // re-drive a leg whose failure the UDM cannot see. Nothing was
-                    // applied, so there is nothing to roll back, and the value the
-                    // session still enforces is one the PCF authorised -- the safe
-                    // state. Falling back to the subscribed value here is exactly the
-                    // "SMF enforces what the PCF never authorised" defect this arm
-                    // exists to avoid.
-                    log::error!(
-                        "[{}] SE_AMBR_CH report to the PCF failed for ref={sm_context_ref}: \
+        let reported = policy::sm_policy_update(&association, &triggers, None, Some(&subscribed));
+        answer = match reported.await {
+            Ok(json) => Some(json),
+            Err(e) => {
+                // 204, not 5xx: the notification WAS understood, and a retry would
+                // re-drive a leg whose failure the UDM cannot see. Nothing was
+                // applied, so there is nothing to roll back, and the value the
+                // session still enforces is one the PCF authorised -- the safe
+                // state. Falling back to the subscribed value here is exactly the
+                // "SMF enforces what the PCF never authorised" defect this arm
+                // exists to avoid.
+                log::error!(
+                    "[{}] report of {triggers:?} to the PCF failed for ref={sm_context_ref}: \
                      {e} — the session keeps the QoS the PCF last authorised",
-                        crate::context::log_ue(&binding.supi)
-                    );
-                    return SbiResponse::with_status(204);
+                    crate::context::log_ue(&binding.supi)
+                );
+                return SbiResponse::with_status(204);
+            }
+        };
+        // Only now, so that a report that failed is made again with the next notification.
+        if let Ok(ctx) = smf_self().read() {
+            if let Ok(mut bindings) = ctx.policy_bindings.write() {
+                if let Some(b) = bindings.get_mut(sm_context_ref) {
+                    b.told_pcf = Some(subscribed.for_pcf());
                 }
-            };
+            }
+            ctx.persist();
+        }
     } else {
+        if decision.sess_ambr_ul_bps == binding.ambr_ul_bps
+            && decision.sess_ambr_dl_bps == binding.ambr_dl_bps
+            && decision.def_five_qi == binding.five_qi
+            && decision.arp_priority_level == binding.arp_priority_level
+        {
+            return unchanged();
+        }
         log::info!(
             "[{}] applying changed SM data to ref={sm_context_ref}: AMBR UL/DL {}/{} -> \
-             {}/{} bps, 5QI {} -> {}",
+             {}/{} bps, 5QI {} -> {}, ARP {} -> {}",
             crate::context::log_ue(&binding.supi),
             binding.ambr_ul_bps,
             binding.ambr_dl_bps,
             decision.sess_ambr_ul_bps,
             decision.sess_ambr_dl_bps,
             binding.five_qi,
-            decision.def_five_qi
+            decision.def_five_qi,
+            binding.arp_priority_level,
+            decision.arp_priority_level,
         );
     }
 
@@ -15742,14 +15791,16 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         apply_qos_monitoring_policy(sm_context_ref, &decision);
         log::info!(
             "[{}] PCF re-authorised ref={sm_context_ref}: AMBR UL/DL {}/{} -> {}/{} bps, \
-             5QI {} -> {}",
+             5QI {} -> {}, ARP {} -> {}",
             crate::context::log_ue(&binding.supi),
             enforced.ambr_ul_bps,
             enforced.ambr_dl_bps,
             decision.sess_ambr_ul_bps,
             decision.sess_ambr_dl_bps,
             enforced.five_qi,
-            decision.def_five_qi
+            decision.def_five_qi,
+            enforced.arp_priority_level,
+            decision.arp_priority_level,
         );
         sdm_sdf_binding = Some(enforced);
     }
@@ -15767,8 +15818,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
             binding.qfi,
             decision.sess_ambr_ul_bps,
             decision.sess_ambr_dl_bps,
-            // The session keeps its ARP here, as in the write-back below.
-            transport_marking::changed(enforced, decision.def_five_qi, enforced.arp_priority_level),
+            transport_marking::changed(enforced, decision.def_five_qi, decision.arp_priority_level),
         )
         .await
         {
@@ -15786,6 +15836,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
                 b.ambr_ul_bps = decision.sess_ambr_ul_bps;
                 b.ambr_dl_bps = decision.sess_ambr_dl_bps;
                 b.five_qi = decision.def_five_qi;
+                b.arp_priority_level = decision.arp_priority_level;
                 if let (true, Some(enf)) = (pcf_answered, sdm_sdf_binding.as_ref()) {
                     // #2315: those the UPF did not take as they were.
                     b.pcc_decisions = pcc_sdf.held_decisions(&decision.pcc_decisions, enf);
@@ -16007,6 +16058,7 @@ mod tests {
     mod limits;
     mod log_identities;
     mod pcc_rules;
+    mod pcf_selection_tests;
     mod policy_triggers;
     mod qos_flows;
     mod qos_notification;
@@ -21743,6 +21795,7 @@ mod tests {
                             "eas-{sm_context_ref}"
                         ))),
                         sm_policy_pcf: crate::policy::PcfIdentity::default(),
+                        told_pcf: None,
                         access: Default::default(),
                         revalidation_timer: 0,
                     },
@@ -22083,7 +22136,7 @@ mod tests {
     /// id), or a cached member of A's set. With no recorded instance (a `PCF_URI`
     /// PCF, or a session from before) any PCF may.
     ///
-    /// REVERT-VERIFIED: without `remember_discovered_pcfs`, B is refused; without the
+    /// REVERT-VERIFIED: without `remember_pcfs`, B is refused; without the
     /// set check, C is admitted; without the id normalisation, `urn:uuid:` A is
     /// refused.
     #[tokio::test]
@@ -22104,7 +22157,7 @@ mod tests {
             nextgcore_sbi::types::SbiServiceType::NpcfSmpolicycontrol,
         ));
         global_context().add_nf_instance(known).await;
-        let ep = policy::resolve_pcf_endpoint().await.expect("discovered");
+        let ep = pcf_selection::known_pcfs().await.remove(0);
         let b = global_context()
             .get_nf_instance(PCF_B_1518)
             .await
@@ -27198,10 +27251,12 @@ mod tests {
     #[tokio::test]
     async fn the_decrease_goes_to_the_nsacf_that_admitted_the_session() {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
         let _seeded = crate::context::SeededState::track();
         let _upf = pfcp_path::stand_in::associated_upf().await;
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         smf_context_init(64, 256, 512);
+        pcf_selection::set_no_pcf_listed(pcf_selection::NoPcfListed::LocalPolicy);
         std::env::remove_var("NSACF_URI");
         type Bodies = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
         let nsacf = || async {
@@ -27229,7 +27284,10 @@ mod tests {
                 let count = count.clone();
                 async move {
                     if req.http.params.get("target-nf-type").map(String::as_str) != Some("NSACF") {
-                        return SbiResponse::with_status(404);
+                        // No PCF either, and the local policy is what this test wants.
+                        return SbiResponse::with_status(200)
+                            .with_json_body(&serde_json::json!({ "nfInstances": [] }))
+                            .unwrap();
                     }
                     let instance = |id: &str, port: u16| {
                         serde_json::json!({
@@ -43188,7 +43246,7 @@ mod tests {
                 sd: None,
                 ue_ipv4: [10, 45, 22, 11],
                 notification_uri: &notification_uri,
-                subs_sess_ambr: None,
+                subscribed: None,
                 origination_timestamp: None,
                 ..Default::default()
             },

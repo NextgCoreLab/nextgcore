@@ -4952,6 +4952,10 @@ pub async fn handle_sm_policy_update_notify(
                 sess
             };
 
+            // #2723, TS 29.512 §4.2.4.5: the subscribed default QoS changed. It is an input
+            // of the operator's policy, which is read again below and answered with the
+            // default QoS that it authorises now.
+            let def_qos_reported = triggers.iter().any(|t| t == "DEF_QOS_CH");
             let sess_rules = if triggers.iter().any(|t| t == "SE_AMBR_CH") {
                 let dnn = sess.dnn.as_deref().unwrap_or("internet");
                 // The real SUPI. Resolved through the session's parent UE-SM, which is
@@ -5050,9 +5054,9 @@ pub async fn handle_sm_policy_update_notify(
                             "downlink": format_bitrate(auth_dl),
                         },
                     });
-                    if vplmn_reported {
+                    if vplmn_reported || def_qos_reported {
                         // #1541: a VPLMN_QOS_CH in the same update also re-derives
-                        // the default QoS (§4.2.4.5).
+                        // the default QoS (§4.2.4.5), and so does a DEF_QOS_CH.
                         rule["authDefQos"] = auth_def_qos_json(&capped);
                     }
                     serde_json::json!({ &sess_rule_id: rule })
@@ -5066,11 +5070,15 @@ pub async fn handle_sm_policy_update_notify(
                     );
                     serde_json::json!({})
                 }
-            } else if vplmn_reported {
+            } else if vplmn_reported || def_qos_reported {
                 // #1541: TS 29.512 §4.2.4.4 / §4.2.4.5: the authorised Session-AMBR and
                 // default QoS, re-derived within the VPLMN's new constraints (or
                 // without them), in the response.
-                vplmn_qos_ch_sess_rules(&sess)
+                let what = match vplmn_reported {
+                    true => "VPLMN_QOS_CH",
+                    false => "DEF_QOS_CH",
+                };
+                rederived_sess_rules(&sess, what)
             } else {
                 serde_json::json!({})
             };
@@ -5163,12 +5171,13 @@ fn auth_def_qos_json(sd: &nudr_handler::SessionData) -> serde_json::Value {
     })
 }
 
-/// #1541: the session rule a VPLMN_QOS_CH update is answered with: the
+/// #1541, #2723: the session rule that an update with `what`, VPLMN_QOS_CH or DEF_QOS_CH,
+/// is answered with: the
 /// Session-AMBR and default QoS re-derived through `decision_session_data`
 /// (operator cap, the VPLMN bound now stored on `sess`, override), from the
 /// session data a re-evaluation reads. `{}` (no change, §4.2.6.1) when the
 /// session's SUPI or session data cannot be had.
-fn vplmn_qos_ch_sess_rules(sess: &PcfSess) -> serde_json::Value {
+fn rederived_sess_rules(sess: &PcfSess, what: &str) -> serde_json::Value {
     let supi = pcf_self()
         .read()
         .ok()
@@ -5177,16 +5186,22 @@ fn vplmn_qos_ch_sess_rules(sess: &PcfSess) -> serde_json::Value {
         .unwrap_or_default();
     if supi.is_empty() {
         log::warn!(
-            "VPLMN_QOS_CH for smPolicyId={}: the session's SUPI cannot be resolved; no \
+            "{what} for smPolicyId={}: the session's SUPI cannot be resolved; no \
              session rule is authorised",
             sess.sm_policy_id
         );
         return serde_json::json!({});
     }
-    let Some(sd) = sbi_path::session_data_for_reevaluation(sess, &supi, "VPLMN_QOS_CH") else {
+    let Some(sd) = sbi_path::session_data_for_reevaluation(sess, &supi, what) else {
         return serde_json::json!({});
     };
     let auth = sbi_path::decision_session_data(sess, &sd);
+    // What a later re-evaluation without the DB starts from, as after SE_AMBR_CH: without
+    // the VPLMN's bound and the overrides, which every build applies again.
+    if let Ok(context) = pcf_self().read() {
+        let stored = crate::session_ambr_cap::apply(&sd, sess.subscribed_sess_ambr.as_ref());
+        context.sess_modify(sess.id, |s| s.authorised_session_data = Some(stored));
+    }
     let sess_rule_id = format!("SessRule-{}", sess.sm_policy_id);
     serde_json::json!({
         &sess_rule_id: {
@@ -15496,6 +15511,72 @@ mod tests {
                 }],
             },
         );
+    }
+
+    /// #2723, TS 29.512 §4.2.4.5: a DEF_QOS_CH report is answered with the default QoS that
+    /// the subscription now gives, alone or with a changed Session-AMBR. When it cannot be
+    /// read, what was authorised last stands.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn a_changed_default_qos_is_authorised_again_2723() {
+        use nextgcore_dbi::mongodb::bson::doc;
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let _cap = crate::test_support::session_ambr_cap(
+            crate::session_ambr_cap::SessionAmbrCap::default(),
+        );
+        let supi = "imsi-001010000002723";
+        seed_subscriber_1383(supi);
+        let pol = create_with_subs_ambr(supi, 23, None).await;
+        let provision = |five_qi: i32, arp: i32| {
+            let session = doc! {
+                "name": "internet",
+                "qos": { "index": five_qi, "arp": { "priority_level": arp,
+                    "pre_emption_capability": 1, "pre_emption_vulnerability": 1 } },
+                "ambr": { "uplink": { "value": 11, "unit": 2 },
+                          "downlink": { "value": 22, "unit": 2 } },
+            };
+            let imsi = supi.trim_start_matches("imsi-");
+            let document = doc! { "imsi": imsi, "slice": [{ "sst": 1, "session": [session] }] };
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, document);
+        };
+        let report = |triggers: &[&str], ambr: Option<&str>| {
+            let mut body = serde_json::json!({
+                "repPolicyCtrlReqTriggers": triggers,
+                "subsDefQos": { "5qi": 8, "arp": { "priorityLevel": 5,
+                    "preemptCap": "NOT_PREEMPT", "preemptVuln": "PREEMPTABLE" } },
+            });
+            if let Some(ambr) = ambr {
+                body["subsSessAmbr"] = serde_json::json!({ "uplink": ambr, "downlink": ambr });
+            }
+            let uri = format!("/npcf-smpolicycontrol/v1/sm-policies/{pol}/update");
+            async move {
+                let request = make_request("POST", &uri, Some(body));
+                let resp = pcf_sbi_request_handler(request).await;
+                assert_eq!(resp.status, 200);
+                let body = resp.http.content.expect("body");
+                let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let (five_qi, arp, ul, _) = sess_rule_1541(&body["sessRules"]);
+                (five_qi, arp["priorityLevel"].as_i64(), ul)
+            }
+        };
+        let mbps = |n: u8| format!("{n} Mbps");
+        provision(8, 5);
+        assert_eq!(report(&["DEF_QOS_CH"], None).await, (8, Some(5), mbps(11)));
+        provision(6, 4);
+        let both = report(&["SE_AMBR_CH", "DEF_QOS_CH"], Some("5 Mbps")).await;
+        assert_eq!(both, (6, Some(4), mbps(5)));
+        provision(9, 3);
+        assert_eq!(report(&["DEF_QOS_CH"], None).await, (9, Some(3), mbps(5)));
+        // No longer there: the last one, not the local default.
+        nextgcore_dbi::test_store::provision_subscriber_document(
+            supi,
+            doc! { "imsi": supi.trim_start_matches("imsi-"),
+            "slice": [{ "sst": 1, "session": [{ "name": "ims" }] }] },
+        );
+        assert_eq!(report(&["DEF_QOS_CH"], None).await, (9, Some(3), mbps(5)));
     }
 
     /// #1541: the one session rule of a decision, as (5QI, ARP, uplink, downlink).

@@ -1103,8 +1103,9 @@ sub case_two_pcfs {
         return [201, $r->{json}] if $r->{method} eq 'PUT';
         return [204] unless $r->{path} =~ m{/nf-instances\?};
         my @pcfs = $r->{path} =~ /target-nf-type=PCF/ ? @listed : ();
+        my $place = 0; # the first of the list is the one to take
         return [200, { validityPeriod => 1, nfInstances => [map { {
-            nfInstanceId => "27240000-0000-4000-8000-00000000000" . (/(\d)/ ? $1 : 1), nfType => 'PCF', nfStatus => 'REGISTERED',
+            nfInstanceId => "27240000-0000-4000-8000-00000000000" . (/(\d)/ ? $1 : 1), nfType => 'PCF', nfStatus => 'REGISTERED', priority => ++$place,
             ipv4Addresses => ['127.0.0.1'], nfSetIdList => $set{$_}, nfServices => [{ serviceInstanceId => 'a',
                 serviceName => 'npcf-smpolicycontrol', scheme => 'http', nfServiceStatus => 'REGISTERED',
                 versions => [{ apiVersionInUri => 'v1', apiFullVersion => '1.0.0' }],
@@ -1306,6 +1307,74 @@ sub case_usage {
     release($s);
     run(15, sub { seen('pcf', qr{/delete$}) });
     show(rest => $told->('delete'));
+}
+
+sub case_pcf_choice {
+    my %serves = (pcf => ['ims'], pcf2 => ['internet']); # the first has the better priority
+    my $nrf = 200;
+    role(pcf2 => \&pcf);
+    role(nrf => sub { my ($r) = @_;
+        return [201, $r->{json}] if $r->{method} eq 'PUT';
+        return [204] unless $r->{path} =~ m{/nf-instances\?};
+        return [200, { validityPeriod => 3600, nfInstances => [] }] unless $r->{path} =~ /target-nf-type=PCF/;
+        return [$nrf, { status => $nrf }] if $nrf != 200;
+        return [200, { validityPeriod => 3600, nfInstances => [map { {
+            nfInstanceId => '27250000-0000-4000-8000-00000000000' . (/(\d)/ ? $1 : 1), nfType => 'PCF', nfStatus => 'REGISTERED',
+            priority => /(\d)/ ? 2 : 1, ipv4Addresses => ['127.0.0.1'], pcfInfo => { dnnList => $serves{$_} },
+            nfServices => [{ serviceInstanceId => 'a', serviceName => 'npcf-smpolicycontrol', scheme => 'http',
+                nfServiceStatus => 'REGISTERED', versions => [{ apiVersionInUri => 'v1', apiFullVersion => '1.0.0' }],
+                ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$_}{port} }] }] } } sort keys %serves] }];
+    });
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n", PCF_URI => undef);
+    my $try = sub { my ($ue, %more) = @_; # the outcome, and how many requests each PCF got
+        my $since = now;
+        my $made = answer(create($ue, 5, %more));
+        return (outcome($made), join '/', map { scalar(() = seen($_, qr{/sm-policies$}, $since)) } qw(pcf pcf2));
+    };
+    my ($internet, $at) = $try->(1);
+    my ($ims, $at_ims) = $try->(2, dnn => 'ims');
+    show(internet => $internet, at => $at, ims => $ims, at_ims => $at_ims);
+    $nrf = 503;
+    my ($known, $at_known) = $try->(3);
+    my ($unknown, $at_unknown) = $try->(4, dnn => 'other');
+    show(nrf => 'fails', known => $known, at => $at_known, unknown => $unknown, at_unknown => $at_unknown);
+    $nrf = 200;
+    my ($none, $at_none) = $try->(5, dnn => 'other');
+    show(none => $none, at_none => $at_none);
+    my @answers = ([503]);
+    role(pcf2 => sub { my ($r) = @_; return ($r->{path} =~ m{/sm-policies$} ? shift @answers : undef) // pcf($r) });
+    my ($busy, $at_busy) = $try->(6);
+    @answers = ([500], [500]);
+    my ($broken, $at_broken) = $try->(7);
+    @answers = ([403, { status => 403, cause => 'POLICY_CONTEXT_DENIED' }]);
+    my ($denied, $at_denied) = $try->(8);
+    show(busy => $busy, at_busy => $at_busy, broken => $broken, at_broken => $at_broken, denied => $denied, at_denied => $at_denied);
+}
+
+sub case_default_qos {
+    my $sm = { internet => dnn('IPV4', 30, 60) };
+    role(udm => udm(\$sm));
+    my $qos = sub { my ($q) = @_; return $q ? "$q->{'5qi'}/$q->{arp}{priorityLevel}/$q->{arp}{preemptCap}" : 'none' };
+    # The PCF authorises what is subscribed.
+    role(pcf => sub { my ($r) = @_;
+        return pcf($r) unless $r->{path} =~ m{/update$} && $r->{json}{subsDefQos};
+        return [200, { sessRules => { s1 => { sessRuleId => 's1', authDefQos => $r->{json}{subsDefQos} } } }];
+    });
+    start('', with_udm());
+    my $s = session(1, 5);
+    show(create => join ',', map { $qos->($_->{json}{subsDefQos}) } seen('pcf', qr{/sm-policies$}));
+    $sm->{internet}{'5gQosProfile'} = { '5qi' => 8, arp => { priorityLevel => 5, preemptCap => 'MAY_PREEMPT', preemptVuln => 'PREEMPTABLE' } };
+    my $since = now;
+    my $told = sdm_changes($s);
+    run(5, sub { to_ue(1, $since) });
+    my @updates = seen('pcf', qr{/update$}, $since);
+    show(notified => $told->{status}, triggers => join(',', map { @{ $_->{json}{repPolicyCtrlReqTriggers} } } @updates) || 'none',
+        subscribed => join(',', map { $qos->($_->{json}{subsDefQos}) } @updates) || 'none', command => scalar(() = to_ue(1, $since)));
+    # The same again is no change.
+    $since = now;
+    $told = sdm_changes($s);
+    run(2);
+    show(again => $told->{status}, updates => scalar(() = seen('pcf', qr{/update$}, $since)));
 }
 
 # The stand-ins against each other, without an SMF, for test-scenario.sh.
