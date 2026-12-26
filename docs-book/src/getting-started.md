@@ -64,6 +64,7 @@ Overlay compose files extend the baseline stack:
 | `docker-compose.yml` | Baseline 5GC + simulator |
 | `docker-compose.oauth2.yml` | OAuth2 enforcement on SBI |
 | `docker-compose.kernel-sctp.yml` | Native kernel-SCTP N2 transport |
+| `docker-compose.n2-dtls.yml` | DTLS on N2 over kernel SCTP |
 | `docker-compose.features.yml` | Rel-17/18 feature harness |
 | `docker-compose-epc.yml` | 4G/EPC stack with nextgsim's LTE eNB and UE (separate stack, not an overlay) |
 

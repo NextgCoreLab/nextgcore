@@ -165,6 +165,7 @@ flags.
 | `docker-compose-epc.yml` | EPC (4G): MME, SGW-C, SGW-U, PGW-C, PGW-U, HSS, PCRF + nextgsim LTE eNB/UE. The PGW-C/PGW-U are `smfd`/`upfd` in their EPC roles (#380) |
 | `docker-compose.oauth2.yml` | Overlay: OAuth2 SBI enforcement (`./e2e.sh --overlay oauth2`) |
 | `docker-compose.kernel-sctp.yml` | Overlay: native kernel-SCTP N2 (`./e2e.sh --overlay kernel-sctp`) |
+| `docker-compose.n2-dtls.yml` | Overlay: DTLS on N2 over kernel SCTP, with development certificates (`./e2e.sh --overlay n2-dtls`) |
 | `docker-compose.features.yml` | Overlay: Rel-17/18 feature harness (`./e2e.sh --overlay features`) |
 | `docker-compose.demo-n2ho.yml` | **Standalone** (never `-f` with the base): two-gNB N2 handover stack, no published ports (nextgsim#456; run by nextgsim's nightly `demo-n2ho` job). `DEMO_N2HO_NET=<a.b.c>` moves it to its own /24, configs and certificates included, so it runs beside the base stack or another copy (#2337) |
 | `docker-compose.demo-d443a.yml` | **Standalone**: D443A edge budget stack (nextgsim#471), no published ports. Its emulated delays are userspace relays; `D443_NETEM=required COMPOSE_PROFILES=netem` uses tc netem instead, on a host that has `sch_netem` (#2571). `DEMO_D443A_NET=<a.b.c>` and `DEMO_D443A_DN_NET=<a.b.c>` move its core and dn networks, configs and certificates included (#2337) |
@@ -436,7 +437,7 @@ instead (#837): set it to the host's address on the private RAN-facing interface
 | Service | Protocol | Port | Description |
 |---------|----------|------|-------------|
 | NRF | HTTP/2 | 7777 | SBI interface |
-| AMF | SCTP/UDP | 38412 | NGAP (N2). `docker-compose.yml` publishes 38412/**udp** (default userspace SCTP-over-UDP); real kernel SCTP (proto 132) only via the `kernel-sctp` overlay |
+| AMF | SCTP/UDP | 38412 | NGAP (N2). `docker-compose.yml` publishes 38412/**udp** (default userspace SCTP-over-UDP); real kernel SCTP (proto 132) only via the `kernel-sctp` and `n2-dtls` overlays |
 | AMF | HTTP/2 | 7777 | SBI interface |
 | SMF | UDP | 8805 | PFCP (N4 to UPF) |
 | SMF | HTTP/2 | 7777 | SBI interface |

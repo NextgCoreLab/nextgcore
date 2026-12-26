@@ -48,20 +48,17 @@ spec:
           # --ngap-addr overrides amf.ngap.server (#1311; loopback with neither,
           # #1308): every pod
           # interface, on the port the Service targets.
-          args: ["-c", "/etc/nextgcore/amf.yaml", "--ngap-addr", "0.0.0.0:{{ .Values.amf.service.ngapPort }}"]
+          args: ["-c", "/etc/nextgcore/amf.yaml", "--ngap-addr", "0.0.0.0:{{ .Values.amf.service.ngapPort }}", "--sctp-backend", {{ include "nextgcore.ngapBackend" . | quote }}]
           ports:
             - name: sbi
               containerPort: {{ .Values.amf.service.sbiPort }}
               protocol: TCP
-            # UDP, not SCTP. nextgcore-amfd's --sctp-backend defaults to
-            # "userspace" = sctp-proto over UDP (src/bins/nextgcore-amfd/src/
-            # ngap_path.rs:53-56). Declaring SCTP here does not match the
-            # shipped binaries and the gNB association fails.
-            # Native SCTP needs a rebuild with --features kernel-sctp plus
-            # --sctp-backend kernel.
+            # UDP for --sctp-backend userspace (sctp-proto over UDP), SCTP for kernel,
+            # which needs an amfd built with --features kernel-sctp, as the images
+            # of docker/rust are.
             - name: ngap
               containerPort: {{ .Values.amf.service.ngapPort }}
-              protocol: UDP
+              protocol: {{ include "nextgcore.ngapProtocol" . }}
             {{- if .Values.amf.metrics.enabled }}
             - name: metrics
               containerPort: {{ .Values.amf.metrics.port }}
@@ -71,6 +68,11 @@ spec:
           volumeMounts:
             {{- include "nextgcore.nrfTlsMount" . | nindent 12 }}
             {{- include "nextgcore.configMounts" (dict "nf" "amf" "rewritten" false) | nindent 12 }}
+            {{- if ne (include "nextgcore.n2Mode" .) "off" }}
+            - name: n2-tls
+              mountPath: /etc/nextgcore/n2
+              readOnly: true
+            {{- end }}
           env:
             {{- include "nextgcore.nrfTlsEnv" (dict "root" . "nf" "amf") | nindent 12 }}
             - name: NEXTGCORE_SBI_PROFILE
@@ -142,6 +144,13 @@ spec:
       volumes:
         {{- include "nextgcore.nrfTlsVolume" (dict "root" . "nf" "amf") | nindent 8 }}
         {{- include "nextgcore.configVolumes" . | nindent 8 }}
+        {{- if ne (include "nextgcore.n2Mode" .) "off" }}
+        # tls.crt, tls.key and ca.crt for DTLS on N2 (#2688).
+        - name: n2-tls
+          secret:
+            secretName: {{ .Values.amf.ngap.security.secretName }}
+            defaultMode: 0440
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -152,8 +161,8 @@ metadata:
     {{- include "nextgcore.labels" . | nindent 4 }}
 spec:
   {{- if .Values.amf.service.headless }}
-  # Headless: N2/NGAP is userspace SCTP over UDP. kube-proxy balances UDP
-  # per-flow with a conntrack timeout, which breaks a long-lived NGAP
+  # Headless: kube-proxy balances per flow with a conntrack timeout, for the
+  # UDP of the userspace SCTP too, which breaks a long-lived NGAP
   # association, and the gNB must reach the specific pod holding its UE
   # contexts. Matches deploy/eks/profiles/5g/patches/headless-services.yaml.
   clusterIP: None
@@ -167,7 +176,7 @@ spec:
       name: sbi
     - port: {{ .Values.amf.service.ngapPort }}
       targetPort: ngap
-      protocol: UDP
+      protocol: {{ include "nextgcore.ngapProtocol" . }}
       name: ngap
     {{- if .Values.amf.metrics.enabled }}
     - port: {{ .Values.amf.metrics.port }}

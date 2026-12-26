@@ -1,0 +1,28 @@
+# verify-n2-dtls: DTLS on the N2 interface (TS 33.501 §9.2, #2688), checked on running pods. Not a
+# demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-n2-dtls                         every case
+#   VERIFY_CASE=wrong-ca k8s/demo-check.sh verify-n2-dtls    one of them (scenario.sh lists them)
+#
+#   n2-gnb.yaml        n2-gnb, a second gNB, with no pod until a case starts it
+#   dtls-gnb.yaml      its configuration as gNB 2
+#   plain-gnb.yaml     its configuration as gNB 3, which has no DTLS
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# profiles/demo/profile.env sets N2_DTLS=true for it: deploy/eks/lib/n2_dtls.py puts the AMF, gnb
+# and n2-gnb under DTLS. So the registration, the session and the pings that demo-check.sh runs
+# first go through it too. The nodes need the sctp module (deploy/eks/README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - n2-gnb.yaml
+configMapGenerator:
+  - name: verify-n2-dtls-gnb
+    files:
+      - dtls-gnb.yaml
+      - plain-gnb.yaml
+generatorOptions:
+  disableNameSuffixHash: true

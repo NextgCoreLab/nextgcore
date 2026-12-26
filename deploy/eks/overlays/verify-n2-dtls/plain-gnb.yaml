@@ -1,0 +1,21 @@
+# n2-gnb as gNB 3, which the AMF does not list, over kernel SCTP without DTLS.
+nci: 0x000000030
+gnb_id_length: 32
+plmn:
+  mcc: 999
+  mnc: 70
+  long_mnc: false
+tac: 1
+nssai:
+  - sst: 1
+    sd: null
+amf_configs:
+  - address: amf
+    port: 38412
+link_ip: 127.0.0.1
+ngap_ip: 0.0.0.0
+gtp_ip: 127.0.0.1
+upf_addr: null
+upf_port: 2152
+as_security_enabled: true
+sctp_backend: kernel
