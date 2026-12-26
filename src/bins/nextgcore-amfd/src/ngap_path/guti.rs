@@ -43,6 +43,13 @@ impl UeNasContext {
         }
     }
 
+    /// A message had the 5G-TMSI `tmsi` in clear, and is not verified yet.
+    pub(super) fn note_guti_in_clear(&mut self, tmsi: u32) {
+        if self.guti_is_pending() && self.amf_ue.next_guti.tmsi == tmsi {
+            self.pending_guti_in_clear = true;
+        }
+    }
+
     /// The registration ends without a REGISTRATION COMPLETE: both 5G-GUTIs stay valid. Not
     /// the old one when the UE had none, or one that another AMF assigned
     /// (TS 24.501 §5.5.1.2.8 a) and c), §5.5.1.3.8 a) and c)).
@@ -55,11 +62,12 @@ impl UeNasContext {
     }
 
     /// Have a new 5G-GUTI ready to be sent, of a GUAMI in `served` (TS 33.501 §6.12.3). One
-    /// that is pending already goes again: it was never sent in clear.
+    /// that is pending already goes again, unless it was sent in clear.
     pub(super) fn prepare_new_guti(&mut self, served: &[ServedGuami]) {
         self.guti_reallocation_owed = false;
+        let in_clear = std::mem::take(&mut self.pending_guti_in_clear);
         let ours = |guti: &Guti5gs| served.is_empty() || served.contains(&guami_of(guti));
-        if self.guti_is_pending() && ours(&self.amf_ue.next_guti) {
+        if self.guti_is_pending() && !in_clear && ours(&self.amf_ue.next_guti) {
             return;
         }
         let ue = &mut self.amf_ue;
@@ -73,6 +81,21 @@ impl UeNasContext {
                 ue.next_guti.amf_set_id = set;
                 ue.next_guti.amf_pointer = pointer;
             }
+        }
+    }
+}
+
+impl NgapServer {
+    /// A UE in CM-IDLE that was `found` sent a message with the 5G-TMSI `tmsi`, which is not
+    /// verified yet.
+    pub(super) fn guti_was_sent_in_clear(
+        &self,
+        found: &Option<(u64, UeNasContext)>,
+        tmsi: Option<u32>,
+    ) {
+        if let (Some((id, _)), Some(tmsi)) = (found, tmsi) {
+            self.ue_auth_state
+                .with_mut(*id, |s| s.note_guti_in_clear(tmsi));
         }
     }
 }

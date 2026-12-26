@@ -1,10 +1,15 @@
 //! A UE gets a new 5G-GUTI in every registration procedure and after it answered a page
 //! (TS 33.501 §6.12.3, #2801), and is known by both until it is known which one it has.
 
-use super::authenticated_supi_tests::{protected, registered, At, Subscriber};
+use super::authenticated_supi_tests::{
+    protected, registered, with_a_wrong_mac, At, Method, Subscriber, X,
+};
+use super::authentication_result_tests::{complete_with, is_authenticated};
 use super::connection_end_tests::{end, peers, rig, uplink, ASSOC};
+use super::eap_authentication_tests::Ausf;
 use super::handler_tests::{decode_ics, decode_sent, Sent};
 use super::integrity_failure_tests::{service_request_for, ue_reads};
+use super::plain_5gmm_gate_tests::security_mode_complete;
 use super::unconfirmed_identity_tests::Rig;
 use super::*;
 use crate::gmm_build::registration_type::{MOBILITY_UPDATING, PERIODIC_UPDATING};
@@ -62,6 +67,12 @@ fn update(kind: u8, tmsi: u32) -> Vec<u8> {
     let mut nas = registration_request_with_guti(&guti, kind);
     nas.extend_from_slice(&[0x2E, 0x02, 0xF0, 0xF0]);
     nas
+}
+
+fn deregistration(tmsi: u32) -> Vec<u8> {
+    let request = super::handler_tests::switch_off_deregistration_request();
+    let guti = &update(MOBILITY_UPDATING, tmsi)[4..17];
+    [&request[..4], guti].concat()
 }
 
 async fn is_set_up(rig: &mut Rig, id: u64, ran: u32) {
@@ -173,11 +184,7 @@ async fn both_gutis_are_valid_until_one_is_used_2801() {
         let plain = match message {
             "update" => update(MOBILITY_UPDATING, used),
             "service request" => service_request_for(used, &[]),
-            _ => {
-                let request = super::handler_tests::switch_off_deregistration_request();
-                let guti = &update(MOBILITY_UPDATING, used)[4..17];
-                [&request[..4], guti].concat()
-            }
+            _ => deregistration(used),
         };
         let (id, _) = rig.connect(ASSOC, n, protected(&x, &plain, 6)).await;
         rig.server.settle_steps().await;
@@ -237,6 +244,106 @@ async fn a_connected_ue_can_use_the_new_guti_2801() {
     assert!(third != new && third != x.tmsi);
     assert_eq!(tmsis(&rig, x.id), (new, third));
     rig.server.forget_ue(x.id);
+}
+
+/// A registered UE with a pending 5G-GUTI, whose 5G-TMSI is 0x100 higher.
+fn with_a_pending_guti(rig: &mut Rig, n: u32, at: At) -> (Subscriber, u32) {
+    let x = registered(rig, n, at, &[], 1);
+    let new = x.tmsi + 0x100;
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.amf_ue.next_guti.tmsi = new;
+        s.amf_ue.pei = Some("imeisv-1".to_string());
+        s.secure_exchange = false;
+    });
+    (x, new)
+}
+
+/// The UE names the pending 5G-GUTI, in clear, in an update that is not verified. Once it is
+/// authenticated that one is its 5G-GUTI, and the Accept has a third one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guti_that_was_sent_in_clear_is_not_given_again_2801() {
+    let mut rig = Rig::new().await;
+    let cases = [At::Connected, At::Idle].map(|at| [(at, true), (at, false)]);
+    for (n, (at, replayed)) in (2890u32..).zip(cases.concat()) {
+        let what = format!("idle={}, replayed={replayed}", at == At::Idle);
+        let (_nf, _, _) = peers(&mut rig, "").await;
+        let (x, new) = with_a_pending_guti(&mut rig, n, at);
+        let method = Method::Aka;
+        let _ausf = Ausf::of(&rig, vec![method.starts(), method.confirms(Some(X))]).await;
+        let request = update(MOBILITY_UPDATING, new);
+        let first = with_a_wrong_mac(&x, &request);
+        let ue = if at == At::Idle {
+            rig.connect(ASSOC, n, first).await
+        } else {
+            uplink(&mut rig.server, x.id, x.ran, &first).await;
+            (x.id, x.ran)
+        };
+        assert_eq!(tmsis(&rig, x.id), (x.tmsi, new), "{what}: not verified");
+        let keys = is_authenticated(&mut rig, ue, method).await;
+        let complete = if replayed {
+            complete_with(&keys, &request)
+        } else {
+            security_mode_complete(&keys)
+        };
+        uplink(&mut rig.server, ue.0, ue.1, &complete).await;
+        rig.server.settle_steps().await;
+        let third = told_a_guti(&mut rig, ue.0, ACCEPT, &what);
+        assert!(third != new && third != x.tmsi, "{what}");
+        assert_eq!(tmsis(&rig, ue.0), (new, third), "{what}");
+        rig.server.udm_override = None;
+        rig.server.forget_ue(ue.0);
+    }
+}
+
+/// A message that is never verified leaves both valid. The pending one is not given to the
+/// UE any more, though.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guti_that_anyone_sent_in_clear_is_not_given_again_2801() {
+    let mut rig = Rig::new().await;
+    let cases = [
+        "update",
+        "service request",
+        "deregistration",
+        "no answer",
+        "old",
+    ];
+    for (n, message) in (2900u32..).zip(cases) {
+        let (_nf, _, _) = peers(&mut rig, "").await;
+        let connected = message == "no answer";
+        let at = if connected { At::Connected } else { At::Idle };
+        let (x, new) = with_a_pending_guti(&mut rig, n, at);
+        let method = Method::Aka;
+        let _ausf = Ausf::of(&rig, vec![method.starts()]).await;
+        let plain = match message {
+            "service request" => service_request_for(new, &[]),
+            "deregistration" => deregistration(new),
+            "old" => update(MOBILITY_UPDATING, x.tmsi),
+            _ => update(MOBILITY_UPDATING, new),
+        };
+        let first = with_a_wrong_mac(&x, &plain);
+        let ue = if connected {
+            uplink(&mut rig.server, x.id, x.ran, &first).await;
+            (x.id, x.ran)
+        } else {
+            rig.connect(ASSOC, n, first).await
+        };
+        if connected {
+            // The context of before the authentication is put back.
+            runs_out(&mut rig, ue.0, true).await;
+        } else {
+            end(&mut rig.server, "complete", ue.0, ue.1).await;
+        }
+        assert_eq!(tmsis(&rig, x.id), (x.tmsi, new), "{message}");
+        rig.sent();
+
+        let request = protected(&x, &update(MOBILITY_UPDATING, x.tmsi), 6);
+        let (id, _) = rig.connect(ASSOC, n + 50, request).await;
+        let third = told_a_guti(&mut rig, id, ACCEPT, message);
+        assert_eq!(third == new, message == "old", "{message}");
+        assert_eq!(tmsis(&rig, id), (x.tmsi, third), "{message}");
+        rig.server.udm_override = None;
+        rig.server.forget_ue(id);
+    }
 }
 
 /// The UE answers a page: once its context is set up it gets a new 5G-GUTI, without the

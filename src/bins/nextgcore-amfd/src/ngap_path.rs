@@ -1621,6 +1621,9 @@ pub struct UeNasContext {
     /// says: the UE answered a page (TS 33.501 §6.12.3), or was taken over from another AMF
     /// (TS 23.501 §5.21.2.3).
     guti_reallocation_owed: bool,
+    /// The UE's pending 5G-GUTI was seen in clear: it is not given to the UE again
+    /// (TS 33.501 §6.12.3).
+    pending_guti_in_clear: bool,
     /// #1424: the location (TAI, NR CGI, serving association) the last LOCATION_REPORT
     /// evaluation saw, the baseline the next one's `locationFilterList` is matched
     /// against ([`NgapServer::report_location_change`]). `None` until the first:
@@ -2310,6 +2313,7 @@ impl UeNasContext {
             taken_over: false,
             peers_stale: false,
             guti_reallocation_owed: false,
+            pending_guti_in_clear: false,
             location_evaluated: None,
             secure_exchange: false,
             smc_complete_ul_count: None,
@@ -7304,11 +7308,12 @@ impl NgapServer {
         }
 
         if matched_next_guti {
+            self.ue_auth_state
+                .with_mut(known.id, |s| s.note_guti_in_clear(presented.tmsi));
             log::info!(
                 "[{supi}] Registration presents the REALLOCATED 5G-GUTI \
-                 (5G-TMSI=0x{:08x}): the UE adopted it even though the Configuration Update \
-                 Complete never arrived, so it is now the only valid identity and the old one \
-                 is invalid (TS 24.501 §5.4.4.6 b)-1) ii))",
+                 (5G-TMSI=0x{:08x}), which the UE never acknowledged: once the UE is \
+                 authenticated, the old one is invalid (TS 24.501 §5.4.4.6 b)-1) ii))",
                 presented.tmsi
             );
         } else {
@@ -8737,6 +8742,12 @@ impl NgapServer {
                     return Ok(());
                 }
                 self.as_key_after_security_mode(amf_ue_ngap_id).await;
+                if let Some((_, _, tmsi)) = extract_nas_message_container(nas)
+                    .and_then(|request| service_request_s_tmsi(&request))
+                {
+                    self.ue_auth_state
+                        .with_mut(amf_ue_ngap_id, |s| s.guti_was_used(tmsi));
+                }
                 return self
                     .resume_emergency_service_request(
                         association_id,
@@ -8865,6 +8876,15 @@ impl NgapServer {
             // The Requested NSSAI comes from the integrity-protected replay only (TS 24.501
             // §4.4.6). Without one the subscription and the PLMN decide.
             state.amf_ue.requested_nssai.clear();
+            // The UE is authenticated, so it has the 5G-GUTI its request named.
+            let named = match &whole_request {
+                Some((request, _)) => request.guti.clone(),
+                None => parse_registration_request_pdu(&state.procedure.request)
+                    .and_then(|request| request.guti),
+            };
+            if let Some(guti) = named {
+                state.guti_was_used(guti.tmsi);
+            }
             if let Some((request, session_ies)) = whole_request {
                 request.store_ies(state);
                 state.amf_ue.requested_nssai = request.requested_nssai;
@@ -10406,6 +10426,10 @@ impl NgapServer {
                     && st.has_guti(&guti)
             })
         });
+        self.guti_was_sent_in_clear(
+            &resolved,
+            deregistration_request_guti(plain).map(|g| g.tmsi),
+        );
         let Some((old_id, mut state)) = resolved else {
             return self
                 .ignore_idle_deregistration(
@@ -11069,6 +11093,7 @@ impl NgapServer {
                 set_establishment_cause(&mut state.amf_ue, initial_ue.rrc_establishment_cause);
                 (old_id, state)
             });
+        self.guti_was_sent_in_clear(&resolved, service_request_s_tmsi(plain).map(|s| s.2));
         let Some((old_id, mut state)) = resolved else {
             return self
                 .reject_idle_service_request(
