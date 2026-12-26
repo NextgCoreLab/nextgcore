@@ -912,6 +912,24 @@ sub case_pcc_gate {
     $decide->('DISABLED', 'BIDIRECTIONAL');
 }
 
+# Two sessions whose rule the PCF has charged, and the same decision once more.
+sub case_not_charged {
+    my $log = "$arg{dir}/smf.log";
+    my $from = -s $log // 0;
+    my %charged = (pccRules => { p1 => { pccRuleId => 'p1', precedence => 20, refQosData => ['q1'], refChgData => ['c1'],
+            flowInfos => [{ flowDescription => 'permit out ip from 192.0.2.1 to assigned', flowDirection => 'BIDIRECTIONAL' }] } },
+        qosDecs => { q1 => { qosId => 'q1', defQosFlowIndication => \'true' } }, chgDecs => { c1 => { chgId => 'c1', offline => \'true' } });
+    $pcf_decision = { %$pcf_decision, %charged };
+    start();
+    my ($s, $other) = (session(1, 5), session(2, 5));
+    my $r = pcf_decides($s, \%charged);
+    run(1);
+    open my $f, '<', $log or stop("no log: $!");
+    seek $f, $from, 0;
+    show(creates => join(',', map { outcome($_->{made}) } $s, $other), notify => $r->{status},
+        rules => metric('smf_pcc_rules_not_charged_total'), named => scalar(grep { /does not support charging/ } <$f>));
+}
+
 # Rules for what a UE sends to one address: one from the start, one later.
 sub case_uplink_rule {
     my $rule = sub { my ($id, $precedence, $address, $direction) = @_;
