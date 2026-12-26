@@ -18,8 +18,8 @@
 //! the subscriber. And only one UDR can see that each is 1:1. So all of them are at one UDR,
 //! whoever the UE is ([`of_mappings`]):
 //!
-//! - One with application data: `supportedDataSets` has `APPLICATION`, or is absent, which means
-//!   all data sets.
+//! - One that has them: `supportedDataSets` has `APPLICATION` or its subset `A_ALIM`, "Application
+//!   Layer Id Mappings" (TS 29.510 Table 6.1.6.3.8-1), or is absent, which means all data sets.
 //! - The one with `anyUeInd`, if there is one: "Consumers of the UDR (UDM, PCF or NEF) processing
 //!   requests targeted to any UE shall select a UDR that has registered udrInfo with "anyUeInd"
 //!   set to true" (TS 29.510 Table 6.1.6.2.6-1 NOTE 3).
@@ -212,7 +212,10 @@ fn whose_application_data(udr: &NfInstance) -> Option<Whose> {
     let infos = infos.unwrap_or_default();
     let has_it = |info: &&Value| {
         let sets = subscriber::list(info, "supportedDataSets");
-        sets.is_none_or(|sets| sets.iter().any(|set| set == "APPLICATION"))
+        sets.is_none_or(|sets| {
+            sets.iter()
+                .any(|set| set == "APPLICATION" || set == "A_ALIM")
+        })
     };
     let with: Vec<&Value> = infos.iter().copied().filter(has_it).collect();
     if with.is_empty() && !infos.is_empty() {
@@ -401,6 +404,7 @@ mod tests {
                 Some(1),
             ),
             (vec![sets(&["POLICY"]), two.clone(), group("g2")], Some(1)),
+            (vec![sets(&["A_PFD"]), sets(&["A_ALIM"])], Some(1)),
             // The one for any UE comes first.
             (vec![group("g1"), any_ue("g2"), any_ue("g2")], Some(1)),
             (vec![json!({}), any_ue("g2")], Some(1)),

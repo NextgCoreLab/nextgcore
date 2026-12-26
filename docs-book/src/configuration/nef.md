@@ -145,7 +145,7 @@ An AF provisions the mapping between a Ranging/Sidelink Positioning Application 
 
 Only one UDR can see that every mapping is 1:1, and a mapping is also looked up by the Application Layer ID, which does not name the subscriber. So all mappings are at one UDR. Without `--udr-uri` the NEF takes from the NRF:
 
-- a UDR whose `supportedDataSets` has `APPLICATION`, or that names no data sets;
+- a UDR whose `supportedDataSets` has `APPLICATION` or `A_ALIM`, or that names no data sets;
 - of these, the one with `anyUeInd: true` in its `udrInfo`, if there is one (TS 29.510 `UdrInfo`, NOTE 3).
 
 When UDRs of several groups are left, nothing says which one has the mappings. The requests then fail, and the log asks for `--udr-uri`. The UDR of nextgcore has no setting for `anyUeInd`, so with several groups of it the option is needed.
