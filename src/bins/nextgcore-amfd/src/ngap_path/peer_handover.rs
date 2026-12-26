@@ -49,7 +49,7 @@ pub(super) struct PeerHandover {
     supi: String,
     source_amf: String,
     /// What the other AMF gave, without the keys.
-    ue_context: serde_json::Value,
+    pub(super) ue_context: serde_json::Value,
     notify_uri: Option<String>,
     /// The PDU sessions that this AMF does not take: the other one releases them.
     not_taken: Vec<u8>,

@@ -436,6 +436,8 @@ async fn a_ue_comes_from_another_amf_2839() {
     assert_eq!(request.slices, 1, "SST 9 is not served here");
     let of = |psi: u8| (psi, ho_request_transfer_for(&format!("keep-{psi}")));
     assert_eq!(request.sessions, [of(1), of(2)]);
+    let kept = &rig.server.peer_handovers[&id].ue_context;
+    assert!(kept["supi"].is_string() && kept.get("seafData").is_none());
     // The other AMF serves the UE: nothing finds it here, and nobody was told.
     assert!(rig.server.ue_auth_state.find_by_supi(&supi(n)).is_none());
     assert_eq!(
@@ -479,6 +481,8 @@ async fn a_ue_comes_from_another_amf_2839() {
         (id, TARGET, RAN)
     );
     assert!(ue.registered && ue.secure_exchange && ue.amf_ue.security_context_available);
+    let releases = rig.server.pending_source_releases.len();
+    assert_eq!(releases, 0, "the source gNB is the other AMF's");
     assert_eq!(subscriptions(), 1);
     let completed: Vec<_> = rig.steps("COMPLETED").into_iter().map(|(r, _)| r).collect();
     assert_eq!(completed, ["keep-1", "keep-2"]);
@@ -761,6 +765,23 @@ async fn a_refusal_of_the_gnb_is_passed_on_2839() {
     let held = rig.server.ue_auth_state.find_all_by_supi(&supi(n));
     assert_eq!(held.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [id]);
     rig.end(id);
+}
+
+/// A context with which no HANDOVER REQUEST can be made: the SMFs are told, and the other AMF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_cannot_be_made_ends_the_handover_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_045;
+    let mut body = rig.body(n, &["keep-1"]);
+    // More than a BitRate of TS 38.413 §9.3.1.4 can be.
+    body["ueContext"]["subUeAmbr"] = json!({ "uplink": "9000 Tbps", "downlink": "9000 Tbps" });
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    assert!(asked.request.is_none());
+    assert_eq!(asked.answer().await.status, 403);
+    drive_sbi(&mut rig.server).await;
+    let told = ("keep-1".to_string(), "HO_FAILURE".to_string());
+    assert_eq!(rig.steps("CANCELLED"), [told]);
+    assert!(rig.server.peer_handovers.is_empty());
 }
 
 /// The UE Context Release Command for UE `id` that the target gNB got.

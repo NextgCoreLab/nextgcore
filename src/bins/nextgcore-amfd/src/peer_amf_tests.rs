@@ -35,11 +35,16 @@ async fn nrf(status: u16, profiles: Value) -> (nextgcore_sbi::server::SbiServer,
 /// #2839: only an AMF of this PLMN that the NRF knows, named by its own certificate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keys_come_from_an_amf_of_this_plmn_only_2839() {
+    use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
+    // The NRF here is reached without TLS. What is asked of the requester does not follow it.
+    set_sbi_profile_override(SbiProfile::Dev);
     let ours = [PlmnId::new("001", "01")];
     let amf = |plmns: Value| json!([{ "nfInstanceId": PEER, "nfType": "AMF", "plmnList": plmns }]);
     let here = amf(json!([{ "mcc": "001", "mnc": "01" }]));
     let cert = || from(Some((PEER, &["AMF"])), None);
     let token = || from(None, Some(PEER));
+    let mut nameless = from(Some((PEER, &["AMF"])), Some(PEER));
+    nameless.peer_cert_nf_instance_id = None;
     let no_plmn = json!([{ "nfInstanceId": PEER, "nfType": "AMF" }]);
     let smf = json!([{ "nfInstanceId": PEER, "nfType": "SMF" }]);
     let another = json!([{ "nfInstanceId": OTHER, "nfType": "AMF" }]);
@@ -49,6 +54,7 @@ async fn keys_come_from_an_amf_of_this_plmn_only_2839() {
         ("no plmnList", cert(), 200, &no_plmn, true, true),
         ("a token in dev", token(), 200, &here, false, true),
         ("a token alone", token(), 200, &here, true, false),
+        ("no instance ID", nameless, 200, &here, true, false),
         ("nobody", from(None, None), 200, &here, false, false),
         (
             "an SMF",

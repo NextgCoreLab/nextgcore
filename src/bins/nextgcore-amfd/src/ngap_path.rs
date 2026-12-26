@@ -22048,14 +22048,15 @@ impl NgapServer {
 
         // #417: the GENERATED codec.
         let (racs_id, _) = self.racs_ies_for(required.amf_ue_ngap_id);
+        // These have prepared: whatever ends the preparation from here on tells their SMFs.
+        self.handover_prepared_psis.insert(
+            required.amf_ue_ngap_id,
+            ready.iter().map(|(psi, _)| *psi).collect(),
+        );
         match crate::ngap_asn1::build_handover_request_generated(&ho_request).ok_or(()) {
             Ok(bytes) => {
                 // #570: the UE Radio Capability ID, when the UE has one (TS 38.413 §9.2.3.4).
                 let bytes = crate::racs::add_capability_ies(bytes, racs_id.as_deref(), None);
-                self.handover_prepared_psis.insert(
-                    required.amf_ue_ngap_id,
-                    ready.iter().map(|(psi, _)| *psi).collect(),
-                );
                 if let Err(e) = self.send_to_association(target_assoc, &bytes).await {
                     // The target never saw the request: the SMFs that prepared are told
                     // the handover failed, and the source gets its answer now rather than
@@ -22101,6 +22102,7 @@ impl NgapServer {
                     criticality_diagnostics: None,
                 };
                 self.cancel_handover_at_smfs(required.amf_ue_ngap_id, "HO_FAILURE");
+                self.forget_handover_preparation(required.amf_ue_ngap_id);
                 self.send_preparation_failure(association_id, &failure)
                     .await?;
             }
