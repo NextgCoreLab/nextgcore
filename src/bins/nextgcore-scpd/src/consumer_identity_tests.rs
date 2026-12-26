@@ -34,7 +34,7 @@ const PARTNER_NETWORK: &str = "001-01; src: SEPP-sepp.partner.example";
 
 /// The consumer to request a token for.
 fn identify(request: &SbiRequest, policy: Policy<'_>, now: u64) -> Result<Consumer, Refusal> {
-    let sender = Sender::of(request, policy, now).map_err(Refusal::NotShown)?;
+    let sender = Sender::of(request, policy, true, now).map_err(Refusal::NotShown)?;
     Ok(sender.consumer(request)?.expect("a token is requested"))
 }
 
@@ -127,12 +127,30 @@ impl Pki {
         iat: u64,
         lifetime: u64,
     ) -> String {
+        self.cca_for("NRF", subject, certified, iat, lifetime)
+    }
+
+    fn cca_for(
+        &self,
+        audience: &str,
+        subject: &str,
+        certified: (&str, &[&str]),
+        iat: u64,
+        lifetime: u64,
+    ) -> String {
         use p256::pkcs8::EncodePrivateKey;
         let key = SigningKey::from_slice(&[9u8; 32]).unwrap();
         let pkcs8 = key.to_pkcs8_der().unwrap();
         let certified_key = rcgen::KeyPair::try_from(pkcs8.as_bytes()).unwrap();
         let leaf = self.sign(Some(certified), &certified_key);
-        mint_cca(&key, subject, "NRF", iat, lifetime, &[leaf.der().to_vec()])
+        mint_cca(
+            &key,
+            subject,
+            audience,
+            iat,
+            lifetime,
+            &[leaf.der().to_vec()],
+        )
     }
 
     /// The `x-forwarded-client-cert` value for `<name>.crt`.
@@ -666,7 +684,7 @@ fn a_relays_certificate_is_no_proof_under_dev() {
             production: false,
             cca_trust_anchors: None,
         };
-        match Sender::of(&request, policy, now()) {
+        match Sender::of(&request, policy, true, now()) {
             Err(_) => assert_eq!(relay, "SCP"),
             Ok(sender) => {
                 assert_eq!((relay, &sender), ("SEPP", &Sender::OtherPlmn));
@@ -1036,6 +1054,99 @@ async fn a_consumer_of_another_plmn_is_known_by_its_plmn_2931() {
     let before = net.seen.counts();
     let response = net.send("sepp", sent.with_header(plmns, OWN_PLMN)).await;
     net.assert_refused(&response, before, "an assertion shows no PLMN");
+}
+
+/// Over a SEPP the other values that tell the network of a requester must fit it too.
+#[tokio::test]
+async fn a_consumer_behind_a_sepp_names_no_other_network_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("sepp", Some((OTHER_SCP, &["SEPP"])));
+    net.pki.issue("amf", Some((AMF, &["AMF"])));
+    let of = |factor: &str| format!("{}{factor}", discovery_header::PREFIX);
+    let (fqdn, snpns) = (of("requester-nf-instance-fqdn"), of("requester-snpn-list"));
+    let snpn = r#"[{"mcc":"999","mnc":"70","nid":"00000000001"}]"#;
+    let own_name = "amf.5gc.mnc070.mcc999.3gppnetwork.org";
+    let partner_name = "amf.5gc.mnc001.mcc001.3gppnetwork.org";
+    let plain = with_own_token(request(AMF, "AMF"));
+    let verified = with_cca(plain.clone(), &net.pki.cca(AMF));
+    let network = |request: &SbiRequest| {
+        request
+            .clone()
+            .with_header(custom_header::ORIGINATING_NETWORK_ID, PARTNER_NETWORK)
+    };
+
+    for sent in [network(&plain), network(&verified)] {
+        for name in [
+            partner_name,
+            "amf.partner.example",
+            "AMF.5GC.MNC001.MCC001.3gppnetwork.org.",
+        ] {
+            let response = net
+                .send("sepp", sent.clone().with_header(&fqdn, name))
+                .await;
+            assert_eq!(response.status, 200, "{name}");
+            // The second time the result is cached: the requester is the same.
+            let queries = net.seen.queries.lock().unwrap();
+            assert!(queries
+                .iter()
+                .any(|q| q["requester-nf-instance-fqdn"] == name));
+        }
+    }
+
+    let before = net.seen.counts();
+    for (sent, with_network) in [
+        (network(&plain), true),
+        (network(&verified), true),
+        (verified.clone(), false),
+    ] {
+        let mut wrong = vec![
+            (&snpns, snpn),
+            (&fqdn, own_name),
+            (&fqdn, "amf.mnc070.mcc999.pub.3gppnetwork.org"),
+            // The SCP is scp.5gc.local.
+            (&fqdn, "amf.5gc.local"),
+            (&fqdn, "SCP.5gc.local."),
+        ];
+        if !with_network {
+            wrong.push((&fqdn, partner_name));
+        }
+        for (header, value) in wrong {
+            let response = net
+                .send("sepp", sent.clone().with_header(header, value))
+                .await;
+            let detail = net.assert_no_discovery(&response, before, value);
+            assert!(detail.contains(header.as_str()), "{detail}");
+        }
+    }
+
+    // Those of an NF here go to the NRF as sent.
+    let sent = plain
+        .with_header(&fqdn, "amf.5gc.local")
+        .with_header(&snpns, snpn);
+    assert_eq!(net.send("amf", sent).await.status, 200);
+    assert_eq!(net.last_query()["requester-snpn-list"], snpn);
+}
+
+/// An assertion can be for the producer alone. Next to the certificate of the consumer
+/// it goes on, but it shows nobody to this SCP.
+#[tokio::test]
+async fn an_assertion_for_the_producer_is_no_proof_here_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("amf", Some((AMF, &["AMF"])));
+    let cca = |of: &str| net.pki.cca_for("UDM", of, (of, &["AMF"]), now(), 300);
+    let sent = with_cca(request(AMF, "AMF"), &cca(AMF));
+    let response = net.send("amf", with_own_token(sent.clone())).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(net.seen.counts(), (1, 0, 1));
+
+    let before = net.seen.counts();
+    let response = net.send("amf", sent.clone()).await;
+    net.assert_refused(&response, before, "the NRF has to accept it for a token");
+    let response = net.send("scp", with_own_token(sent)).await;
+    net.assert_no_discovery(&response, before, "behind an SCP");
+    let other = with_own_token(with_cca(request(AMF, "AMF"), &cca(AMF_2)));
+    let response = net.send("amf", other).await;
+    net.assert_no_discovery(&response, before, "of another NF");
 }
 
 /// Without its own PLMNs the SCP cannot check the one of a requester. Production refuses

@@ -24,7 +24,7 @@ use nextgcore_sbi::peer_cert::nf_types_from_der;
 use nextgcore_sbi::types::NfType;
 
 use crate::binding::nf_type_of_user_agent;
-use crate::next_hop::{NextHops, Plmn};
+use crate::next_hop::{is_in_domain, plain_host, NextHops, Plmn};
 use crate::proxy::{forwarded_client_cert, nf_type_from_str};
 
 /// The NF type a CCA for a token request or a discovery names as audience (TS 33.501
@@ -81,6 +81,28 @@ pub struct Policy<'a> {
     pub cca_trust_anchors: Option<&'a [Vec<u8>]>,
 }
 
+/// What the SCP knows of itself, to compare a requester with.
+#[derive(Clone, Copy)]
+pub struct Own<'a> {
+    pub next_hops: &'a NextHops,
+    pub fqdn: &'a str,
+    /// The production SBI profile.
+    pub production: bool,
+}
+
+impl Own<'_> {
+    /// Whether a host name is that of this SCP or one in its domain.
+    fn has_in_domain(&self, host: &str) -> bool {
+        let fqdn = plain_host(self.fqdn);
+        // A domain of one label is that of others too.
+        let domain = fqdn
+            .split_once('.')
+            .map(|(_, domain)| domain)
+            .filter(|domain| domain.contains('.'));
+        is_in_domain(&plain_host(host), domain.unwrap_or(&fqdn))
+    }
+}
+
 fn header<'r>(request: &'r SbiRequest, name: &str) -> Option<&'r str> {
     request
         .http
@@ -121,6 +143,18 @@ fn subject_of(cca: &str) -> Result<String, String> {
         .ok_or("the client credentials assertion names no NF instance".to_string())
 }
 
+/// Whether the subject of a CCA, and the issuer if it names one, is this NF instance.
+fn is_cca_of(cca: &str, nf_instance_id: &str) -> bool {
+    let is = |claim: Option<&serde_json::Value>| {
+        claim
+            .and_then(|id| id.as_str())
+            .is_some_and(|id| same_nf_instance_id(id, nf_instance_id))
+    };
+    jwt_part(cca, 1).is_some_and(|claims| {
+        is(claims.get("sub")) && (claims.get("iss").is_none() || is(claims.get("iss")))
+    })
+}
+
 /// The NF types of the certificate that signed a CCA.
 fn nf_types_of_signer(cca: &str) -> Vec<String> {
     match jwt_part(cca, 0).map(|jose| cert_reference_from_jose_header(&jose)) {
@@ -147,9 +181,15 @@ pub enum Sender {
 }
 
 impl Sender {
-    /// Establish who sent `request`, at time `now` (seconds since the epoch). `Err` says
-    /// why the request is refused.
-    pub fn of(request: &SbiRequest, policy: Policy<'_>, now: u64) -> Result<Self, String> {
+    /// Establish who sent `request`, at time `now` (seconds since the epoch).
+    /// `needs_token`: an access token is requested for it. `Err` says why the request is
+    /// refused.
+    pub fn of(
+        request: &SbiRequest,
+        policy: Policy<'_>,
+        needs_token: bool,
+        now: u64,
+    ) -> Result<Self, String> {
         let cca = header(request, custom_header::CLIENT_CREDENTIALS);
         let verified = |cca: &str, anchors: &[Vec<u8>]| {
             let nf_instance_id = subject_of(cca)?;
@@ -203,7 +243,17 @@ impl Sender {
             }
             // The certificate is the proof; a CCA next to it must not contradict it.
             if let Some(cca) = cca {
-                check_cca_claims(cca, cert_id, CCA_AUDIENCE, now).map_err(|e| e.to_string())?;
+                if needs_token {
+                    check_cca_claims(cca, cert_id, CCA_AUDIENCE, now).map_err(|e| e.to_string())?;
+                } else if !is_cca_of(cca, cert_id) {
+                    // It may be for the producer alone (TS 33.501 §13.3.8.2), which then
+                    // checks the rest.
+                    return Err(
+                        "the client credentials assertion is not of the NF in the client \
+                         certificate"
+                            .to_string(),
+                    );
+                }
             }
             return Ok(Self::Nf {
                 nf_instance_id: cert_id.to_string(),
@@ -276,8 +326,7 @@ impl Sender {
         request: &SbiRequest,
         factors: &mut BTreeMap<String, String>,
         add_nf_type: bool,
-        own: &NextHops,
-        production: bool,
+        own: Own<'_>,
     ) -> Result<(), Refusal> {
         factors.retain(|name, value| !name.starts_with("requester-") || !value.is_empty());
         if let Self::Nf {
@@ -309,7 +358,7 @@ impl Sender {
                 None => {}
             }
         }
-        self.check_plmn(request, factors, own, production)?;
+        self.check_plmn(request, factors, own)?;
         match self {
             Self::Nf { proof, .. } if *proof != Proof::NrfDecides => {}
             Self::OtherPlmn => log::info!(
@@ -331,9 +380,13 @@ impl Sender {
         &self,
         request: &SbiRequest,
         factors: &mut BTreeMap<String, String>,
-        own: &NextHops,
-        production: bool,
+        own: Own<'_>,
     ) -> Result<(), Refusal> {
+        let Own {
+            next_hops,
+            production,
+            ..
+        } = own;
         let refused = |why: String| Err(Refusal::NotShown(why));
         let claimed = factors.get(PLMN_LIST).map(|list| {
             serde_json::from_str::<serde_json::Value>(list)
@@ -362,6 +415,28 @@ impl Sender {
         let behind_a_sepp = is_from_a_sepp(request);
         // Without certificates (dev) a SEPP shows itself by this header only.
         if behind_a_sepp || (*self == Self::Unknown && network.is_some()) {
+            if factors.contains_key(SNPN_LIST) {
+                return refused(format!(
+                    "{}{SNPN_LIST} is not for a request that a SEPP relayed from a PLMN",
+                    discovery_header::PREFIX
+                ));
+            }
+            // Its PLMN, as far as the name has one. Every name below 3gppnetwork.org does.
+            let fqdn = factors.get(FQDN).map(|fqdn| plain_host(fqdn));
+            let fqdn_plmn = fqdn.as_deref().and_then(Plmn::of_host);
+            let is_wrong_name = |network: Option<Plmn>| {
+                fqdn.as_deref().is_some_and(|fqdn| {
+                    own.has_in_domain(fqdn)
+                        || (is_in_domain(fqdn, "3gppnetwork.org")
+                            && (fqdn_plmn.is_none() || fqdn_plmn != network))
+                })
+            };
+            let wrong_name = || {
+                refused(format!(
+                    "{}{FQDN} is not a name in the network that the SEPP relayed the request from",
+                    discovery_header::PREFIX
+                ))
+            };
             let Some(network) = network else {
                 // A verified consumer needs none, as long as it claims no PLMN.
                 if *self == Self::OtherPlmn || claimed.is_some() {
@@ -371,6 +446,9 @@ impl Sender {
                         custom_header::ORIGINATING_NETWORK_ID
                     ));
                 }
+                if is_wrong_name(None) {
+                    return wrong_name();
+                }
                 return Ok(());
             };
             let Some((plmn, id)) = Plmn::of_network_id(network) else {
@@ -379,17 +457,20 @@ impl Sender {
                     custom_header::ORIGINATING_NETWORK_ID
                 ));
             };
-            if own.is_own(plmn) {
+            if next_hops.is_own(plmn) {
                 return refused(format!(
                     "{} of a request that a SEPP relayed names a PLMN of this SCP",
                     custom_header::ORIGINATING_NETWORK_ID
                 ));
             }
-            if !own.knows_own_plmn() {
+            if !next_hops.knows_own_plmn() {
                 if production {
                     return refused(unknown_own());
                 }
                 log::warn!("SCP: {}", unknown_own());
+            }
+            if is_wrong_name(Some(plmn)) {
+                return wrong_name();
             }
             match claimed {
                 Some(claimed) if claimed != [plmn] => {
@@ -410,14 +491,14 @@ impl Sender {
         let Some(claimed) = claimed.filter(|_| *self != Self::Unknown) else {
             return Ok(());
         };
-        if !own.knows_own_plmn() {
+        if !next_hops.knows_own_plmn() {
             if production {
                 return refused(unknown_own());
             }
             log::warn!("SCP: {}", unknown_own());
             return Ok(());
         }
-        if !claimed.into_iter().all(|plmn| own.is_own(plmn)) {
+        if !claimed.into_iter().all(|plmn| next_hops.is_own(plmn)) {
             return refused(format!(
                 "{} names a PLMN that is not one of this SCP",
                 discovery_header::REQUESTER_PLMN_LIST
@@ -431,6 +512,8 @@ impl Sender {
 const NF_INSTANCE_ID: &str = "requester-nf-instance-id";
 const NF_TYPE: &str = "requester-nf-type";
 const PLMN_LIST: &str = "requester-plmn-list";
+const SNPN_LIST: &str = "requester-snpn-list";
+const FQDN: &str = "requester-nf-instance-fqdn";
 
 /// Where the PLMNs of this SCP are set.
 const OWN_PLMN_SETTING: &str = "scp.plmn_ids (--plmn-id, SCP_PLMN_IDS)";

@@ -154,8 +154,8 @@ From the clap `Args` struct in `src/bins/nextgcore-scpd/src/main.rs`:
 
   | connection | what shows the consumer |
   |---|---|
-  | client certificate of an NF | the certificate names that instance ID, and the NF type is one of its NFTypes (TS 33.310 §6.1.3c.3). A certificate without NFTypes is accepted under dev only. A `3gpp-Sbi-Client-Credentials` assertion sent with it must name the same instance |
-  | client certificate of another SCP or a SEPP | an assertion that this SCP verified. It gives the instance, and its signing certificate the NF types |
+  | client certificate of an NF | the certificate names that instance ID, and the NF type is one of its NFTypes (TS 33.310 §6.1.3c.3). A certificate without NFTypes is accepted under dev only. A `3gpp-Sbi-Client-Credentials` assertion sent with it must name the same instance. Its audience matters only when a token is needed |
+  | client certificate of another SCP or a SEPP | an assertion that this SCP verified. It gives the instance, and its signing certificate the NF types. Its audience must contain `NRF`, also when no token is needed: a consumer whose producer wants the assertion too lists both |
   | client certificate with the NF type SEPP alone, no assertion | the other PLMN has authenticated the consumer (§13.4.1.5.3.3). `3gpp-Sbi-Originating-Network-Id` must name one PLMN that is not one of this SCP. The instance and NF type go to the NRF as stated, which the log says, and the SCP requests no token |
   | no client certificate (dev only) | an assertion, verified by this SCP if `scp.sbi.oauth2.cca_trust_anchors` is set. Without it only the claims are checked, the NRF decides on each request, and the token is not cached. Without an assertion a request that needs a token is refused, and any other discovery uses the claims, with a WARN |
 
@@ -167,8 +167,10 @@ From the clap `Args` struct in `src/bins/nextgcore-scpd/src/main.rs`:
   | `requester-nf-type` | the NF types | added for a routing binding; else **400** |
   | `requester-plmn-list`, from an NF or an SCP | the PLMNs of this SCP | sent without |
   | `requester-plmn-list`, over a SEPP | the PLMN in `3gpp-Sbi-Originating-Network-Id` | added |
+  | `requester-snpn-list`, over a SEPP | refused, as the SEPP names a PLMN | sent without |
+  | `requester-nf-instance-fqdn`, over a SEPP | a name in `3gppnetwork.org` must have that PLMN in it; one in the domain of `scp.fqdn` is refused | sent without |
 
-  An SCP that does not know its own PLMNs (`scp.plmn_ids`) cannot check a PLMN. Under production it refuses such a request, with the name of the setting, under dev it logs a WARN and goes on. `requester-nf-instance-fqdn`, `requester-snssais` and `requester-snpn-list` go to the NRF as sent. A request that names its target and has no `requester-*` header needs no identity. If the consumer is not known and the target is down, no other producer is asked for. With more than one SCP on the way, a consumer behind a SEPP is accepted only by the one that the SEPP connects to, unless it sends an assertion.
+  An SCP that does not know its own PLMNs (`scp.plmn_ids`) cannot check a PLMN. Under production it refuses such a request, with the name of the setting, under dev it logs a WARN and goes on. `requester-snssais`, and for an NF of this PLMN `requester-nf-instance-fqdn` and `requester-snpn-list`, go to the NRF as sent. A request that names its target and has no `requester-*` header needs no identity. If the consumer is not known and the target is down, no other producer is asked for. With more than one SCP on the way, a consumer behind a SEPP is accepted only by the one that the SEPP connects to, unless it sends an assertion.
 
   To verify an assertion, the SCP checks its `x5c` chain up to `cca_trust_anchors`, the ES256 signature, that the certificate, `sub` and `iss` name the instance, that `aud` contains `NRF`, and `iat` and `exp`, which must both be there and at most 600 s apart (TS 33.501 §13.3.8). Under production the signing certificate must name an NF type. The assertion is passed on to the NRF, which decides whether to grant the token. If the consumer's own client certificate showed it, that certificate goes to the NRF in `x-forwarded-client-cert`; for the NRF to accept it, name this SCP in `nrf.sbi.oauth2.trusted_xfcc_terminators` and set `trust_forwarded_client_cert` there. An `x-forwarded-client-cert` that arrives with a request is passed on to nobody. A cached token is used only for the same instance ID, NF type, target and scope.
 

@@ -151,12 +151,12 @@ impl NextHop {
 pub struct NoSepp;
 
 /// Whether `host` is `domain` or a name below it.
-fn is_in_domain(host: &str, domain: &str) -> bool {
+pub(crate) fn is_in_domain(host: &str, domain: &str) -> bool {
     host.strip_suffix(domain)
         .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
-fn plain_host(host: &str) -> String {
+pub(crate) fn plain_host(host: &str) -> String {
     host.trim_matches(['[', ']'])
         .trim_end_matches('.')
         .to_ascii_lowercase()

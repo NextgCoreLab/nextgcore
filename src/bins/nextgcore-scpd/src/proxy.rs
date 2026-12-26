@@ -43,7 +43,7 @@ use crate::access_token::consumer_token_serves;
 use crate::binding::{binding_queries, set_query, Members, ProducerQuery, MAX_QUERIES};
 use crate::cache::BoundedCache;
 use crate::circuit_breaker::{Admission, CircuitBreaker};
-use crate::consumer_identity::{claimed_consumer, Consumer, Policy, Refusal, Sender};
+use crate::consumer_identity::{claimed_consumer, Consumer, Own, Policy, Refusal, Sender};
 use crate::location::absolute_location;
 use crate::next_hop::{NextHop, NextHops, NoSepp, Plmn};
 use crate::sbi_path::{
@@ -1439,7 +1439,7 @@ impl ScpProxy {
             production,
             cca_trust_anchors: self.config.cca_trust_anchors.as_deref(),
         };
-        let sender = Sender::of(request, policy, now).map_err(|why| {
+        let sender = Sender::of(request, policy, wanted.is_some(), now).map_err(|why| {
             // A request that does not say who it is from is told that first.
             match claimed_consumer(request) {
                 Err(missing) if wanted.is_some() => missing,
@@ -1453,8 +1453,12 @@ impl ScpProxy {
             None => None,
         };
         if let Some(factors) = discovery {
-            let own = &self.config.next_hops;
-            sender.check_requester(request, factors, by_binding, own, production)?;
+            let own = Own {
+                next_hops: &self.config.next_hops,
+                fqdn: &self.config.own_fqdn,
+                production,
+            };
+            sender.check_requester(request, factors, by_binding, own)?;
         }
         Ok(grant)
     }
