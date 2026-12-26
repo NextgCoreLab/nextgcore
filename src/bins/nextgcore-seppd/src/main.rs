@@ -643,7 +643,8 @@ fn topology_hiding(args: &Args) -> Result<Option<topology::Hiding>, String> {
     )?;
     let secret = std::fs::read(path)
         .map(zeroize::Zeroizing::new)
-        .map_err(|e| format!("--topology-hiding-key {path}: {e}"))?;
+        // Not the value: it could be the key itself, given by mistake.
+        .map_err(|e| format!("--topology-hiding-key: the file cannot be read: {e}"))?;
     topology::Hiding::new(
         &args.hide_domain,
         &args.hide_network,
@@ -1530,8 +1531,8 @@ mod tests {
             ([&plmn[..], &with_key(key)].concat(), "--hide-domain"),
             ([&hide[..], &with_key(key)].concat(), "--serving-plmn"),
             (
-                [&plmn[..], &hide, &with_key("/no/such/file")].concat(),
-                "/no/such/file",
+                [&plmn[..], &hide, &with_key("a-key-and-no-path")].concat(),
+                "--topology-hiding-key: the file cannot be read",
             ),
             (
                 [&plmn[..], &hide, &with_key(short)].concat(),
@@ -1540,6 +1541,7 @@ mod tests {
         ] {
             let error = topology_hiding(&parse(&args).unwrap()).unwrap_err();
             assert!(error.contains(wrong), "{error}");
+            assert!(!error.contains("a-key-and-no-path"), "{error}");
         }
         let args = parse(&[&plmn[..], &hide, &with_key(key)].concat()).unwrap();
         let hiding = topology_hiding(&args).unwrap().expect("on");

@@ -97,8 +97,13 @@ fn a_setting_that_cannot_be_used_is_named_2954() {
     let error = refused(&["core.example"], &[], b"short-secret\n");
     assert!(error.contains("--topology-hiding-key"), "{error}");
     assert!(!error.contains("short-secret"), "{error}");
-    let shown = format!("{:?}", hiding());
+    // Neither the keys nor their octets.
+    let hiding = hiding();
+    let shown = format!("{hiding:?}");
     assert!(!shown.contains("key"), "{shown}");
+    for key in [&hiding.key[..], &hiding.iv_key[..], SECRET] {
+        assert!(!shown.contains(&format!("{key:?}")), "{shown}");
+    }
 }
 
 #[test]

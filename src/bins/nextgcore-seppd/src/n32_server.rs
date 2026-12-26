@@ -2160,6 +2160,12 @@ async fn forward_hidden(
         body,
         message_id: rec.message_id.clone(),
     };
+    let target = restored.headers.iter();
+    let mut target = target.filter(|(name, _)| name.eq_ignore_ascii_case(TARGET_APIROOT));
+    if hiding.is_unknown(&restored.url) || target.any(|(_, to)| hiding.is_unknown(to)) {
+        log::warn!("N32-f: refusing a request for a hidden name that no SEPP here made");
+        return problem_response(400, "the name of the target NF is not known");
+    }
     let (status, headers, body) = forward_as_it_is(peer, &restored, policy).await;
     match hiding.hide(&headers, body.as_deref()) {
         Ok((headers, body)) => (status, headers, body),
@@ -4754,6 +4760,18 @@ mod tests {
         let body = String::from_utf8(body.unwrap()).unwrap();
         assert_eq!(status, 504, "{body}");
         assert!(!body.contains("127.0.0.1"), "{body}");
+
+        // A name that no SEPP of this PLMN made, in the header and in the URL.
+        let made_up = format!("https://abc.{}:7777", hiding.suffix());
+        let mut in_url = reconstructed(&made_up, &[]);
+        in_url.headers.clear();
+        in_url.url = format!("{made_up}/nudm-sdm/v2/x");
+        for rec in [reconstructed(&made_up, &[]), in_url] {
+            let (status, _, body) = forward_hidden(1, &rec, &dev, Some(&hiding)).await;
+            let body = String::from_utf8(body.unwrap()).unwrap();
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("is not known"), "{body}");
+        }
 
         // Production: only a target that is allowed.
         let target = hiding.hide_uri("https://udm1.core.example");

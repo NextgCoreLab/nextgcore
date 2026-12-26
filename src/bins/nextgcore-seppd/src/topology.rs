@@ -53,6 +53,9 @@ const SIGNED: [&str; 4] = [
 pub const ENCODED: &str =
     "a body with a Content-Encoding is not sent, as its names cannot be hidden";
 
+/// The headers and the body of a message.
+pub type Message = (Vec<(String, String)>, Option<Vec<u8>>);
+
 /// An IP network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Network {
@@ -392,7 +395,7 @@ impl Hiding {
         &self,
         headers: &[(String, String)],
         body: Option<&[u8]>,
-    ) -> Result<(Vec<(String, String)>, Option<Vec<u8>>), &'static str> {
+    ) -> Result<Message, &'static str> {
         let body = body.filter(|body| !body.is_empty());
         let encoded = header_of(headers, "content-encoding")
             .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
@@ -407,11 +410,7 @@ impl Hiding {
     }
 
     /// The headers and the body of a message of a peer as the NFs here get them.
-    pub fn restore(
-        &self,
-        headers: &[(String, String)],
-        body: Option<&[u8]>,
-    ) -> (Vec<(String, String)>, Option<Vec<u8>>) {
+    pub fn restore(&self, headers: &[(String, String)], body: Option<&[u8]>) -> Message {
         let new = headers.iter().map(|(name, value)| {
             let new = self.header(&name.to_ascii_lowercase(), value, Way::In);
             (name.clone(), new)
@@ -424,7 +423,7 @@ impl Hiding {
         mut headers: Vec<(String, String)>,
         body: Option<&[u8]>,
         way: Way,
-    ) -> (Vec<(String, String)>, Option<Vec<u8>>) {
+    ) -> Message {
         let content_type = header_of(&headers, "content-type").unwrap_or_default();
         let Some((new_type, new)) = body.and_then(|b| self.body(content_type, b, way)) else {
             return (headers, body.map(<[u8]>::to_vec));
@@ -447,6 +446,14 @@ impl Hiding {
     pub fn restore_uri(&self, uri: &str) -> String {
         self.text(uri, Way::In, false)
             .unwrap_or_else(|| uri.to_string())
+    }
+
+    /// Whether the host of `uri` is still under [`Self::suffix`] after
+    /// [`Self::restore_uri`]: no SEPP with this key made that name.
+    pub fn is_unknown(&self, uri: &str) -> bool {
+        let rest = uri.split_once("://").map_or("", |(_, rest)| rest);
+        let host = rest.split(['/', ':', '?', '#']).next().unwrap_or_default();
+        is_under(&plain(host), &self.suffix)
     }
 
     /// [`Self::restore`] for headers in a map. `Accept-Encoding` goes: the answer has to be
