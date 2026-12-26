@@ -518,6 +518,8 @@ async fn a_gnb_that_does_not_answer_does_not_hold_the_ue_3458() {
     let _paging = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let _guamis = super::serve_only_local_guami();
     let server = &mut rig.server;
+    // The NAS timers of the UEs of other tests, in the store all share, run out too.
+    server.ue_auth_state = Arc::new(crate::ue_store::UeStore::new());
 
     let (id, ran) = (34_580_010, 34_590);
     authenticated_while(server, id, ran, Runs::Modification).await;

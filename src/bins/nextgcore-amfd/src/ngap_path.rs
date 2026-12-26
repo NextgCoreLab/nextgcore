@@ -8680,21 +8680,22 @@ impl NgapServer {
                     return Ok(());
                 }
                 self.as_key_after_security_mode(amf_ue_ngap_id).await;
+                self.resume_emergency_service_request(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    nas,
+                    pending,
+                )
+                .await?;
+                // After the page was looked up, which has the old 5G-S-TMSI.
                 if let Some((_, _, tmsi)) = extract_nas_message_container(nas)
                     .and_then(|request| service_request_s_tmsi(&request))
                 {
                     self.ue_auth_state
                         .with_mut(amf_ue_ngap_id, |s| s.guti_was_used(tmsi));
                 }
-                return self
-                    .resume_emergency_service_request(
-                        association_id,
-                        amf_ue_ngap_id,
-                        ran_ue_ngap_id,
-                        nas,
-                        pending,
-                    )
-                    .await;
+                return Ok(());
             }
             log::info!(
                 "UE {amf_ue_ngap_id}: a REGISTRATION REQUEST superseded the SERVICE REQUEST \
