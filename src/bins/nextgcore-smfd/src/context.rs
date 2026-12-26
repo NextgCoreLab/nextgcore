@@ -1720,6 +1720,11 @@ pub struct PolicyBinding {
     /// binding at release, and a subscription whose session is gone is an orphan that
     /// keeps notifying a callback URI whose `smContextRef` no longer resolves.
     pub sdm_subscription_id: Option<String>,
+    /// The UDM that has the subscription, when the SCP found it (#2931): another one does not
+    /// know the id. `None`, and in a snapshot written before it existed, a discovered UDM is
+    /// asked.
+    #[serde(default)]
+    pub sdm_subscription_udm: Option<(String, u16)>,
     /// Whether the NSACF admitted this session (Nnsacf_NSAC_NumOfPDUsUpdate INCREASE,
     /// TS 29.536) at create (#959). Its release then sends the DECREASE, or the
     /// slice's PDU-session count at the NSACF only ever grows.
@@ -1954,6 +1959,14 @@ impl PolicyBinding {
         }
     }
 
+    /// The session's SDM subscription, to end it.
+    pub(crate) fn sdm_subscription(&self) -> Option<crate::udm::SdmSubscription> {
+        Some(crate::udm::SdmSubscription {
+            id: self.sdm_subscription_id.clone()?,
+            udm: self.sdm_subscription_udm.clone(),
+        })
+    }
+
     /// Per-field fallback for deserialising a durable snapshot written before a
     /// member existed (issue #191).
     ///
@@ -2005,6 +2018,7 @@ impl PolicyBinding {
             sst: 0,
             sd: None,
             sdm_subscription_id: None,
+            sdm_subscription_udm: None,
             nsac_admitted: false,
             nsac_nf_id: None,
             nsac_nsacf: None,
@@ -6744,6 +6758,25 @@ mod tests {
 
     fn callback_token_1518(token: &str) -> nextgcore_sbi::callback_auth::CallbackToken {
         serde_json::from_value(serde_json::json!(token)).expect("token")
+    }
+
+    /// #2931: a binding from a snapshot written before it had the UDM of its SDM subscription
+    /// restores without one, and the UDM of a newer one is kept.
+    #[test]
+    fn the_udm_of_a_subscription_is_in_the_snapshot_and_an_older_one_loads_2931() {
+        let mut held = PolicyBinding::snapshot_default();
+        held.sdm_subscription_id = Some("sub-1".to_string());
+        held.sdm_subscription_udm = Some(("udm-a.invalid".to_string(), 81));
+        let mut json = serde_json::to_value(&held).unwrap();
+        let read = |json: &serde_json::Value| {
+            let binding: PolicyBinding = serde_json::from_value(json.clone()).expect("it loads");
+            binding.sdm_subscription().expect("the subscription")
+        };
+        assert_eq!(read(&json).udm, held.sdm_subscription_udm);
+        let udm = json.as_object_mut().unwrap().remove("sdm_subscription_udm");
+        assert!(udm.is_some(), "the binding writes the member");
+        let old = read(&json);
+        assert_eq!((old.id.as_str(), old.udm), ("sub-1", None));
     }
 
     /// #1518: a binding from a snapshot written before #1518 (no `callback_tokens`,

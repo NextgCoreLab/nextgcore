@@ -20,10 +20,13 @@
 
 use anyhow::{Context, Result};
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+use nextgcore_sbi::delegated::{Producer, Wanted};
+use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
     send_bad_request, send_not_found, SbiServer, SbiServerConfig as NextgcoreSbiServerConfig,
 };
+use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -2594,8 +2597,8 @@ impl DefaultDnnError {
 /// Deliberately does NOT populate the shared NF cache: `amfd` and `udmd` each
 /// carry a full cache-populating discovery routine, and a third copy is a
 /// maintenance cost this issue does not need. What the SMF wants is one address.
-async fn discover_udm_sdm_endpoint() -> Option<(String, u16)> {
-    discover_udm_service_endpoint("nudm-sdm").await
+async fn discover_udm_sdm_endpoint() -> Option<Producer> {
+    discover_udm_service_endpoint(SbiServiceType::NudmSdm).await
 }
 
 /// Resolve a UDM `nudm-uecm` endpoint (#79).
@@ -2604,8 +2607,8 @@ async fn discover_udm_sdm_endpoint() -> Option<(String, u16)> {
 /// advertise the two services on different ports — `udm_service_endpoint_from_search_result`
 /// already prefers a service's own `ipEndPoints` for exactly that reason, and
 /// asking for one service name and using the answer for another would defeat it.
-pub(crate) async fn discover_udm_uecm_endpoint() -> Option<(String, u16)> {
-    discover_udm_service_endpoint("nudm-uecm").await
+pub(crate) async fn discover_udm_uecm_endpoint() -> Option<Producer> {
+    discover_udm_service_endpoint(SbiServiceType::NudmUecm).await
 }
 
 /// The shared body of the two lookups above.
@@ -2613,7 +2616,14 @@ pub(crate) async fn discover_udm_uecm_endpoint() -> Option<(String, u16)> {
 /// The env fallback is deliberately shared: `UDM_SBI_ADDR`/`UDM_SBI_PORT` names one
 /// UDM, so a deployment with no NRF gets both services at the same address, which
 /// is what a single-container UDM actually does.
-async fn discover_udm_service_endpoint(service: &str) -> Option<(String, u16)> {
+///
+/// #2931: when the SCP does the discovery, it finds the UDM, and neither the NRF nor the
+/// environment is asked.
+async fn discover_udm_service_endpoint(service: SbiServiceType) -> Option<Producer> {
+    if nextgcore_sbi::delegated::delegates() {
+        return Some(Producer::Delegated(Wanted::new(NfType::Udm, service)));
+    }
+    let service = service.to_name();
     let sbi_ctx = global_context();
     let nrf_uri = match sbi_ctx.get_nrf_uri().await {
         Some(uri) => Some((uri, true)),
@@ -2645,7 +2655,7 @@ async fn discover_udm_service_endpoint(service: &str) -> Option<(String, u16)> {
                         .and_then(|json| udm_service_endpoint_from_search_result(&json, service))
                     {
                         log::debug!("UDM {service} discovered via NRF at {}:{}", ep.0, ep.1);
-                        return Some(ep);
+                        return Some(Producer::At(ep.0, ep.1));
                     }
                     log::debug!("NRF returned no usable UDM {service} endpoint");
                 }
@@ -2660,7 +2670,7 @@ async fn discover_udm_service_endpoint(service: &str) -> Option<(String, u16)> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(7777);
-    Some((host, port))
+    Some(Producer::At(host, port))
 }
 
 /// Pull a named UDM service's address out of a TS 29.510 `SearchResult`.
@@ -2811,14 +2821,16 @@ async fn fetch_subscribed_default_dnn(
     sst: u8,
     sd: Option<&str>,
 ) -> Result<String, DefaultDnnError> {
-    let (host, port) = discover_udm_sdm_endpoint()
+    let udm = discover_udm_sdm_endpoint()
         .await
         .ok_or(DefaultDnnError::NoUdmEndpoint)?;
-    let client = udm::udm_client(&host, port).await;
+    let client = udm::udm_client(&udm).await;
 
     let path = smf_select_data_path(supi, sst, sd);
-    let response = client.get(&path).await.map_err(|e| {
-        DefaultDnnError::SdmRequestFailed(format!("Nudm_SDM_Get smf-select-data failed: {e}"))
+    let response = client.get(&path).await.map_err(|e| match e {
+        // The SCP found none.
+        SbiError::NoProducer(_) => DefaultDnnError::NoUdmEndpoint,
+        e => DefaultDnnError::SdmRequestFailed(format!("Nudm_SDM_Get smf-select-data failed: {e}")),
     })?;
     if !response.is_success() {
         return Err(DefaultDnnError::SdmAnswerUnusable(format!(
@@ -6591,7 +6603,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // §13.4.1, TS 29.500 §6.10.7 NOTE) and a sender without the token gets nowhere.
     let sdm_notify_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
     let sm_policy_notify_token = nextgcore_sbi::callback_auth::CallbackToken::mint();
-    let sdm_subscription_id = match emergency {
+    let sdm_subscription = match emergency {
         true => None,
         false => {
             udm::subscribe_sm_data(
@@ -6688,7 +6700,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         _ => fsm.transition_to(gsm_sm::GsmState::Exception),
                     }
                     rollback();
-                    spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription_id.clone());
+                    spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription.clone());
                     rollback_create_nsac(
                         nsac_admitted,
                         nsac_nf_id.as_deref(),
@@ -6921,7 +6933,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 delete_unused_sm_policy(association).await;
             }
             rollback();
-            spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription_id.clone());
+            spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription.clone());
             rollback_create_nsac(
                 nsac_admitted,
                 nsac_nf_id.as_deref(),
@@ -7176,7 +7188,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     mapped_eps_bearer_id,
                     sst,
                     sd: snssai_sd.clone(),
-                    sdm_subscription_id: sdm_subscription_id.clone(),
+                    sdm_subscription_id: sdm_subscription.as_ref().map(|s| s.id.clone()),
+                    sdm_subscription_udm: sdm_subscription.as_ref().and_then(|s| s.udm.clone()),
                     nsac_admitted,
                     nsac_nf_id: nsac_nf_id.clone(),
                     nsac_nsacf: nsac_nsacf.clone(),
@@ -10912,11 +10925,14 @@ fn n2_setup_fails_for_test() -> bool {
 /// marked in flight so a retry for the PSI supersedes or waits for them. Before, a
 /// create that had superseded a pending release's UECM DELETE and then failed left
 /// that record, and its own, at the UDM.
-fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription_id: Option<String>) {
+fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription: Option<udm::SdmSubscription>) {
     let mut binding = context::PolicyBinding::snapshot_default();
     binding.supi = supi.to_string();
     binding.psi = psi;
-    binding.sdm_subscription_id = sdm_subscription_id;
+    if let Some(subscription) = sdm_subscription {
+        binding.sdm_subscription_id = Some(subscription.id);
+        binding.sdm_subscription_udm = subscription.udm;
+    }
     let in_flight = ReleaseInFlight::begin(&binding.supi, binding.psi);
     let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
@@ -10965,10 +10981,10 @@ async fn release_udm_cleanup(binding: &context::PolicyBinding, entry: Option<&Re
     //
     // #1875: either one that fails (or times out) is parked and retried until the UDM
     // takes it. Only with the UDM leg on: off, neither was ever created.
-    if let Some(sub_id) = &binding.sdm_subscription_id {
+    if let Some(subscription) = binding.sdm_subscription() {
         let done = tokio::time::timeout(
             UDM_RELEASE_TIMEOUT,
-            udm::unsubscribe_sm_data(&binding.supi, sub_id),
+            udm::unsubscribe_sm_data(&binding.supi, &subscription),
         )
         .await;
         if done.is_err() {
@@ -10980,7 +10996,8 @@ async fn release_udm_cleanup(binding: &context::PolicyBinding, entry: Option<&Re
         if !matches!(done, Ok(true)) && udm::enabled() {
             reconcile::park(reconcile::Cleanup::SdmUnsubscribe {
                 supi: binding.supi.clone(),
-                subscription_id: sub_id.clone(),
+                subscription_id: subscription.id,
+                udm: subscription.udm,
             });
         }
     }
@@ -21735,6 +21752,7 @@ mod tests {
                         // #293: no SDM subscription by default, so the release path
                         // has nothing to unsubscribe.
                         sdm_subscription_id: None,
+                        sdm_subscription_udm: None,
                         nsac_admitted: false,
                         nsac_nf_id: None,
                         nsac_nsacf: None,
@@ -26920,6 +26938,178 @@ mod tests {
         assert_eq!((deregs, unsubs), (2, 2), "once at release, once reconciled");
     }
 
+    /// #2931: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the UDM. The setting is read
+    /// once in a process, so [`in_a_process_of_its_own_2931`] runs alone in one. The SCP is here.
+    #[tokio::test]
+    async fn the_scp_finds_the_udm_2931() {
+        const UDM: &str = "http://udm-a.invalid:81";
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<SbiRequest>>> = Default::default();
+        let sink = seen.clone();
+        let from_scp = |status, cause: &str| {
+            let problem = serde_json::json!({ "status": status, "cause": cause }).to_string();
+            SbiResponse::with_status(status)
+                .with_body(problem, "application/problem+json")
+                .with_header("Server", "SCP-scp1.5gc.local")
+        };
+        let answer = move |request: &SbiRequest, sent_before: usize| {
+            let uri = request.header.uri.as_str();
+            let named = request.http.get_header("3gpp-Sbi-Target-apiRoot").is_some();
+            let of_udm = match request.header.method.as_str() {
+                _ if uri.starts_with("/nnrf-disc/") => {
+                    let none = serde_json::json!({ "validityPeriod": 60, "nfInstances": [] });
+                    return SbiResponse::ok().with_json_body(&none).unwrap();
+                }
+                "GET" if uri.contains("0029312") => return from_scp(404, "USER_NOT_FOUND"),
+                "GET" if uri.contains("0029313") => {
+                    return from_scp(400, "NF_DISCOVERY_FAILURE");
+                }
+                "GET" if uri.contains("0029314") => SbiResponse::with_status(404)
+                    .with_body(r#"{"cause":"DATA_NOT_FOUND"}"#, "application/problem+json"),
+                "GET" => SbiResponse::ok()
+                    .with_json_body(&sm_data_with("40 Mbps", "80 Mbps", 6))
+                    .unwrap(),
+                "PUT" => SbiResponse::with_status(201),
+                "POST" => SbiResponse::with_status(201)
+                    .with_header("Location", format!("{UDM}{uri}/sub-gone")),
+                "DELETE" if named && uri.ends_with("/sub-gone") => {
+                    return from_scp(504, "TARGET_NF_NOT_REACHABLE");
+                }
+                // It got the request and did not answer.
+                "DELETE" if uri.ends_with("/sub-lost") && sent_before == 0 => {
+                    return SbiResponse::with_status(504)
+                        .with_body(r#"{"status":504}"#, "application/problem+json")
+                        .with_header("Server", "SCP-scp1.5gc.local");
+                }
+                _ => SbiResponse::with_status(204),
+            };
+            of_udm.with_header("3gpp-Sbi-Target-apiRoot", UDM)
+        };
+        let (scp, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |request: SbiRequest| {
+                let mut seen = sink.lock().unwrap();
+                let same = |r: &&SbiRequest| r.header.uri == request.header.uri;
+                let answer = answer(&request, seen.iter().filter(same).count());
+                seen.push(request);
+                async move { answer }
+            })
+            .await;
+        let scp_uri = format!("http://127.0.0.1:{}", addr.port());
+        let run = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(std::env::current_exe().expect("this program"))
+                .args(["--exact", "tests::in_a_process_of_its_own_2931"])
+                .args(["--ignored", "--nocapture"])
+                .env("NEXTGCORE_SBI_PROFILE", "dev")
+                .env("NEXTGCORE_SBI_SCP", &scp_uri)
+                .env("NEXTGCORE_SBI_SCP_DISCOVERY", "scp")
+                // Of the discovery by the SMF itself: neither is used for the UDM.
+                .env("NRF_URI", scp_uri)
+                .env("UDM_SBI_ADDR", "udm-of-the-environment.invalid")
+                .output()
+                .expect("it runs")
+        })
+        .await
+        .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{out}{err}");
+        assert!(out.contains("1 passed"), "{out}");
+        scp.stop().await.expect("stop");
+
+        let seen = seen.lock().unwrap();
+        let header = |r: &SbiRequest, name: &str| r.http.get_header(name).cloned();
+        let of_udm: Vec<_> = seen
+            .iter()
+            .filter(|r| r.header.uri.starts_with("/nudm-"))
+            .map(|r| {
+                let uri = r.header.uri.split('?').next().unwrap();
+                let service = header(r, "3gpp-Sbi-Discovery-service-names");
+                let nf_type = header(r, "3gpp-Sbi-Discovery-target-nf-type");
+                assert_eq!(nf_type.is_some(), service.is_some());
+                assert!(nf_type.is_none_or(|t| t == "UDM"));
+                let to = service.or(header(r, "3gpp-Sbi-Target-apiRoot"));
+                format!("{} {uri} {}", r.header.method, to.unwrap_or_default())
+            })
+            .collect();
+        let sdm = |supi| format!("/nudm-sdm/v2/imsi-00101000{supi}");
+        let session = "/nudm-uecm/v1/imsi-001010000029311/registrations/smf-registrations/9";
+        let (created, lost) = (sdm("0029311"), sdm("0029315"));
+        let lost_session = "/nudm-uecm/v1/imsi-001010000029315/registrations/smf-registrations/9";
+        assert_eq!(
+            of_udm,
+            [
+                format!("PUT {session} nudm-uecm"),
+                format!("GET {created}/sm-data nudm-sdm"),
+                format!("POST {created}/sdm-subscriptions nudm-sdm"),
+                // At the UDM that has it. That one is gone, so then at any.
+                format!("DELETE {created}/sdm-subscriptions/sub-gone {UDM}"),
+                format!("DELETE {created}/sdm-subscriptions/sub-gone nudm-sdm"),
+                format!("DELETE {session} nudm-uecm"),
+                // No answer does not say that it is gone: the retry goes there too.
+                format!("DELETE {lost}/sdm-subscriptions/sub-lost {UDM}"),
+                format!("DELETE {lost_session} nudm-uecm"),
+                format!("DELETE {lost}/sdm-subscriptions/sub-lost {UDM}"),
+                format!("GET {}/sm-data nudm-sdm", sdm("0029312")),
+                format!("GET {}/smf-select-data nudm-sdm", sdm("0029313")),
+                format!("GET {}/sm-data nudm-sdm", sdm("0029314")),
+            ]
+        );
+        let for_udm = |r: &&SbiRequest| {
+            r.http
+                .get_param("target-nf-type")
+                .is_some_and(|t| t == "UDM")
+        };
+        assert_eq!(seen.iter().find(for_udm).map(|r| &r.header.uri), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "the_scp_finds_the_udm_2931 runs it"]
+    async fn in_a_process_of_its_own_2931() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _upf = pfcp_path::stand_in::associated_upf().await;
+        smf_context_init(64, 256, 512);
+        udm::set_for_test(true);
+        let udm_a = Some(("udm-a.invalid".to_string(), 81));
+
+        let establishment = gsm_build::message_type::PDU_SESSION_ESTABLISHMENT_REQUEST;
+        let create = create_request(
+            "imsi-001010000029311",
+            9,
+            &n1(9, 1, establishment, &[0x91, 0]),
+        );
+        let created = handle_sm_context_create(&create).await;
+        assert_eq!(created.status, 201, "{:?}", created.http.content);
+        let root: serde_json::Value =
+            serde_json::from_str(created.http.content.as_deref().unwrap()).unwrap();
+        let sm_context_ref = root["smContextRef"].as_str().unwrap();
+        let binding = lookup_policy_binding(sm_context_ref).unwrap();
+        assert_eq!(binding.sdm_subscription_id.as_deref(), Some("sub-gone"));
+        assert_eq!(binding.sdm_subscription_udm, udm_a);
+        let released = handle_sm_context_release(sm_context_ref, None).await;
+        assert_eq!(released.status, 204);
+        assert!(!parked_1875(|_| true), "all of it is delivered");
+
+        let mut binding = context::PolicyBinding::snapshot_default();
+        binding.supi = "imsi-001010000029315".to_string();
+        binding.psi = 9;
+        binding.sdm_subscription_id = Some("sub-lost".to_string());
+        binding.sdm_subscription_udm = udm_a;
+        release_udm_cleanup(&binding, None).await;
+        assert!(parked_1875(|_| true));
+        reconcile::reconcile_once().await;
+        assert!(!parked_1875(|_| true));
+
+        // What the SCP says of the way to a UDM is no answer about the subscriber.
+        let read = |supi| udm::fetch_sm_data(supi, "internet", 1, None, None);
+        let refused = read("imsi-001010000029312").await;
+        assert!(matches!(refused, Err(udm::SmDataError::Unavailable)));
+        let dnn = fetch_subscribed_default_dnn("imsi-001010000029313", 1, None).await;
+        assert!(matches!(dnn, Err(DefaultDnnError::NoUdmEndpoint)));
+        let refused = read("imsi-001010000029314").await;
+        assert!(matches!(refused, Err(udm::SmDataError::DnnNotSubscribed)));
+    }
+
     /// #1875: a parked DECREASE or UECM deregistration names a (SUPI, PSI), not a
     /// session. A new session holding the pair supersedes it (nothing is sent: it
     /// would remove the live session's count or registration), and one still being
@@ -27156,6 +27346,7 @@ mod tests {
         reconcile::park(reconcile::Cleanup::SdmUnsubscribe {
             supi: "imsi-001010000019002".to_string(),
             subscription_id: "sub-park-1900".to_string(),
+            udm: None,
         });
         assert_eq!(state_writer::written().await, Ok(()));
         let written = std::fs::read_to_string(&path).unwrap_or_default();
