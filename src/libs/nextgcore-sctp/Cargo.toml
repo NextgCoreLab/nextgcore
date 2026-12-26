@@ -40,6 +40,7 @@ rustls-pemfile = { workspace = true, optional = true }
 x509-parser = { version = "0.18.1", optional = true }
 
 [dev-dependencies]
+nextgcore-core = { workspace = true, features = ["test-log"] }
 rcgen = "0.14.8"
 proptest.workspace = true
 env_logger.workspace = true

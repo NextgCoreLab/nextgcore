@@ -945,7 +945,7 @@ impl DTLSConn {
             }
             Content::ApplicationData(a) => {
                 if h.epoch == 0 {
-                    warn!(
+                    debug!(
                         "{}: <- Unexpected ApplicationData Message",
                         srv_cli_str(self.is_client),
                     );
@@ -978,7 +978,7 @@ impl DTLSConn {
                 self.incoming_decrypted_packets.push_back(a.data);
             }
             _ => {
-                warn!(
+                debug!(
                     "{}: <- Unexpected Handshake Message",
                     srv_cli_str(self.is_client),
                 );

@@ -802,6 +802,44 @@ fn a_handshake_takes_a_limited_number_of_octets() {
     assert!(sent > MAX_HANDSHAKE_BYTES && sent <= MAX_HANDSHAKE_BYTES + 1025);
 }
 
+/// Whoever reaches the port can send these, so none of them has a line that is on by default.
+#[test]
+fn a_peer_cannot_fill_the_log() {
+    const UNKNOWN_EXTENSIONS: usize = 1000;
+    assert!(nextgcore_core::test_log::init());
+    let watch = nextgcore_core::test_log::watch("rtc_dtls");
+    let configs = Configs::new();
+    let hello = match &configs.pair().gnb.session.steps[0] {
+        Step::Send(record) => record[RECORD_HEADER + HANDSHAKE_HEADER..].to_vec(),
+        _ => panic!("a ClientHello"),
+    };
+    // Version, random, session, cookie, suites, compression, extensions.
+    let mut at = 2 + 32;
+    at += 1 + usize::from(hello[at]);
+    at += 1 + usize::from(hello[at]);
+    at += 2 + usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    at += 1 + usize::from(hello[at]);
+    let mut hello = [hello, [0, 35, 0, 0].repeat(UNKNOWN_EXTENSIONS)].concat();
+    let extensions = (hello.len() - at - 2) as u16;
+    hello[at..at + 2].copy_from_slice(&extensions.to_be_bytes());
+    let hello = fragment(0, hello.len() as u32, 0, &hello);
+    let early_data = [23, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0];
+
+    let mut session = configs.pair().amf.session;
+    assert_eq!(session.receive(Instant::now(), &hello), Ok(None));
+    assert!(session.receive(Instant::now(), &early_data).is_err());
+
+    let lines = watch.records();
+    let unknown = |line: &&String| line.contains("Unsupported Extension");
+    assert!(lines.iter().filter(unknown).count() >= UNKNOWN_EXTENSIONS);
+    assert!(lines.iter().any(|line| line.contains("Unexpected App")));
+    let on_by_default: Vec<_> = lines
+        .iter()
+        .filter(|line| !line.starts_with("DEBUG") && !line.starts_with("TRACE"))
+        .collect();
+    assert!(on_by_default.is_empty(), "{on_by_default:?}");
+}
+
 #[test]
 fn a_message_is_exactly_one_record() {
     let configs = Configs::new();
