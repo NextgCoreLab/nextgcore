@@ -5953,6 +5953,23 @@ pub async fn call_pcf_ue_policy_update_serving_amf(
     Ok(())
 }
 
+/// Nudm_SDM_Info for steering of roaming: PUT `/nudm-sdm/v2/{supi}/am-data/sor-ack` (TS
+/// 29.503 §5.2.2.6) with the `AcknowledgeInfo` `info`.
+pub(crate) async fn call_udm_sdm_sor_ack(
+    udm: &Producer,
+    supi: &str,
+    info: &serde_json::Value,
+) -> SbiResult<()> {
+    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let path = format!("/nudm-sdm/v2/{supi}/am-data/sor-ack");
+    let failed = |e| SbiError::RequestFailed(format!("SDM sor-ack failed: {e}"));
+    let response = client.put_json(&path, info).await.map_err(failed)?;
+    match response.is_success() {
+        true => Ok(()),
+        false => Err(peer_status("SDM sor-ack", &response)),
+    }
+}
+
 /// Nudm_SDM_Unsubscribe: DELETE `/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscriptionId}`
 /// (TS 29.503 §5.2.2.4.2). A 404 counts as done: the UDM may already have removed the
 /// subscription itself (`implicitUnsubscribe`, §6.1.6.2.3).

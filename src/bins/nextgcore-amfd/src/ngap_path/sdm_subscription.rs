@@ -50,6 +50,23 @@ impl std::fmt::Debug for LateSdmSubscription {
 }
 
 impl NgapServer {
+    /// Give the UDM the acknowledgement of steering of roaming information that a
+    /// REGISTRATION COMPLETE has (TS 33.501 §6.14.2.1 step 14). The registration does not
+    /// wait for it. It goes to the UDM that has the subscription: that one gave the
+    /// information, and it alone knows the expected value.
+    pub(super) fn forward_sor_acknowledgement(&self, ue: u64, message: &[u8], checked: bool) {
+        let info = self.ue_auth_state.with_mut(ue, |s| {
+            let info = crate::steering::acknowledgement(&mut s.amf_ue, message, checked)?;
+            let udm = s.sdm_subscription_udm.clone();
+            Some((s.amf_ue.supi.clone()?, info, udm, s.sbi_priority()))
+        });
+        if let Some((supi, info, udm, priority)) = info.flatten() {
+            let udm = udm.or_else(|| self.pinned_udm());
+            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm);
+            crate::steering::send_acknowledgement(ue, supi, info, udm, priority);
+        }
+    }
+
     /// Subscribe for the UE if its registration could not, off the NGAP task.
     pub(super) fn subscribe_late(&mut self, amf_ue_ngap_id: u64) {
         let due = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {

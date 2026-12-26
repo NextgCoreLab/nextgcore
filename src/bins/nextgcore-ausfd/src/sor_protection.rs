@@ -27,6 +27,7 @@ use crate::context::{ausf_self, AnchorCounterError};
 use crate::nudm_handler::bytes_to_hex;
 use nextgcore_crypt::kdf::{nextgcore_kdf_sor_mac_iausf, nextgcore_kdf_sor_mac_iue};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+pub use nextgcore_sbi::ue_containers::{build_sor_header, encode_plmn_id, encode_steering_list};
 
 /// Build an RFC 7807 / TS 29.500 ProblemDetails response.
 pub(crate) fn problem(status: u16, cause: &str, detail: &str) -> SbiResponse {
@@ -48,166 +49,6 @@ pub(crate) fn encoding_error(detail: &str) -> SbiResponse {
         "INVALID_MSG_FORMAT"
     };
     problem(400, cause, detail)
-}
-
-/// TS 24.501 §9.11.3.51 figure 9.11.3.51.5 — SOR header (octet 4) for SOR
-/// data type "0" (steering of roaming information, network → UE):
-///
-/// - bit 1 (0x01): SOR data type = 0 (steering information)
-/// - bit 2 (0x02): list indication — 1 = list of preferred PLMN/access
-///   technology combinations (or secured packet) provided; 0 = HPLMN "no
-///   change" indication
-/// - bit 3 (0x04): list type — 0 = secured packet, 1 = "PLMN ID and access
-///   technology list". The list indication applies to list type 1 only (NOTE 5), so
-///   the "no change" indication has type 1 too
-/// - bit 4 (0x08): ACK — 1 = acknowledgement requested
-/// - bit 5 (0x10): AP (additional parameters) — not produced by this AUSF
-/// - bits 6-8: spare (0)
-pub fn build_sor_header(ack_requested: bool, list_provided: bool, list_type_plmn: bool) -> u8 {
-    let mut header = 0u8;
-    if list_provided {
-        header |= 0x02;
-    }
-    if list_type_plmn {
-        header |= 0x04;
-    }
-    if ack_requested {
-        header |= 0x08;
-    }
-    header
-}
-
-/// Encode one PLMN identity as the 3-octet BCD format of TS 31.102 §4.2.5
-/// (EF_PLMNwAcT, "coded as in EF_PLMNsel" = TS 24.008 §10.5.1.13):
-///
-/// - octet 1: MCC digit 2 (bits 8-5) | MCC digit 1 (bits 4-1)
-/// - octet 2: MNC digit 3 (bits 8-5) | MCC digit 3 (bits 4-1)
-///   (MNC digit 3 coded 0xF for a 2-digit MNC)
-/// - octet 3: MNC digit 2 (bits 8-5) | MNC digit 1 (bits 4-1)
-pub fn encode_plmn_id(mcc: &str, mnc: &str) -> Result<[u8; 3], String> {
-    let digits = |s: &str, what: &str, min: usize, max: usize| -> Result<Vec<u8>, String> {
-        if s.len() < min || s.len() > max || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!(
-                "plmnId.{what} '{s}' is not {min}..{max} decimal digits (TS 29.571 PlmnId)"
-            ));
-        }
-        Ok(s.bytes().map(|b| b - b'0').collect())
-    };
-    let mcc_d = digits(mcc, "mcc", 3, 3)?;
-    let mnc_d = digits(mnc, "mnc", 2, 3)?;
-    let mnc3 = if mnc_d.len() == 3 { mnc_d[2] } else { 0x0F };
-    Ok([
-        (mcc_d[1] << 4) | mcc_d[0],
-        (mnc3 << 4) | mcc_d[2],
-        (mnc_d[1] << 4) | mnc_d[0],
-    ])
-}
-
-/// TS 31.102 §4.2.5 EF_PLMNwAcT access technology identifier (2 octets).
-///
-/// Octet 1: b8 UTRAN, b7 E-UTRAN, b6 and b5 with b7 E-UTRAN in WB-S1 mode only and in
-/// NB-S1 mode only (table 4.2.5.1), b4 NG-RAN, b3 satellite NG-RAN, b2 and b1 satellite
-/// E-UTRAN in WB-S1 and in NB-S1 mode.
-/// Octet 2: b8 GSM, b7 GSM COMPACT, b6 cdma2000 HRPD, b5 cdma2000 1xRTT, b4 and b3 with
-/// b8 EC-GSM-IoT only and GSM without EC-GSM-IoT (table 4.2.5.2), b2-b1 RFU.
-///
-/// The TS 29.509 `AccessTech` enum values name exactly these bit
-/// combinations (e.g. EUTRAN_IN_NBS1_MODE_ONLY = b7+b5). Unknown values are
-/// rejected (fail-closed): silently dropping one would make the AUSF MAC a
-/// different byte string than the one the UDM intends to steer with.
-fn access_tech_bits(tech: &str) -> Result<(u8, u8), String> {
-    Ok(match tech {
-        "NR" => (0x08, 0x00),
-        "SATELLITE_NG_RAN" => (0x04, 0x00),
-        "SATELLITE_EUTRAN_IN_WBS1_MODE" => (0x02, 0x00),
-        "SATELLITE_EUTRAN_IN_NBS1_MODE" => (0x01, 0x00),
-        "UTRAN" => (0x80, 0x00),
-        "EUTRAN_IN_WBS1_MODE_AND_NBS1_MODE" => (0x40, 0x00),
-        "EUTRAN_IN_NBS1_MODE_ONLY" => (0x50, 0x00),
-        "EUTRAN_IN_WBS1_MODE_ONLY" => (0x60, 0x00),
-        "GSM_AND_ECGSM_IoT" => (0x00, 0x80),
-        "GSM_WITHOUT_ECGSM_IoT" => (0x00, 0x84),
-        "ECGSM_IoT_ONLY" => (0x00, 0x88),
-        "GSM_COMPACT" => (0x00, 0x40),
-        "CDMA_HRPD" => (0x00, 0x20),
-        "CDMA_1xRTT" => (0x00, 0x10),
-        other => {
-            return Err(format!(
-                "unsupported AccessTech '{other}' (TS 29.509 AccessTech / TS 31.102 §4.2.5)"
-            ))
-        }
-    })
-}
-
-/// Encode a TS 29.509 `SteeringContainer` array form (`SteeringInfo[]`) as
-/// the TS 24.501 §9.11.3.51 figure 9.11.3.51.3 "PLMN ID and access
-/// technology list": n entries of 5 octets each (3-octet BCD PLMN + 2-octet
-/// access technology identifier), in decreasing priority order (input order
-/// preserved), at most 16 entries (table 9.11.3.51.1).
-///
-/// These are exactly the "octets beyond octet 22" that Annex A.17 uses as P2.
-pub fn encode_steering_list(entries: &[serde_json::Value]) -> Result<Vec<u8>, String> {
-    if entries.is_empty() {
-        return Err(
-            "steeringContainer array needs at least 1 SteeringInfo (TS 29.509 minItems 1)".into(),
-        );
-    }
-    if entries.len() > 16 {
-        return Err(
-            "PLMN ID and access technology list carries at most 16 entries \
-             (TS 24.501 table 9.11.3.51.1)"
-                .into(),
-        );
-    }
-    let mut out = Vec::with_capacity(entries.len() * 5);
-    for entry in entries {
-        let plmn = entry
-            .get("plmnId")
-            .ok_or("SteeringInfo.plmnId is mandatory (TS 29.509 SteeringInfo)")?;
-        let mcc = plmn
-            .get("mcc")
-            .and_then(|v| v.as_str())
-            .ok_or("SteeringInfo.plmnId.mcc is mandatory")?;
-        let mnc = plmn
-            .get("mnc")
-            .and_then(|v| v.as_str())
-            .ok_or("SteeringInfo.plmnId.mnc is mandatory")?;
-        out.extend_from_slice(&encode_plmn_id(mcc, mnc)?);
-
-        // accessTechList is optional (only plmnId is required); when present
-        // it must carry >= 1 technology. The identifiers OR together — one
-        // 2-octet field per PLMN entry (TS 31.102 §4.2.5).
-        let (mut act1, mut act2) = (0u8, 0u8);
-        if let Some(list) = entry.get("accessTechList") {
-            let arr = list
-                .as_array()
-                .ok_or("SteeringInfo.accessTechList must be an array")?;
-            if arr.is_empty() {
-                return Err(
-                    "SteeringInfo.accessTechList needs at least 1 entry (minItems 1)".into(),
-                );
-            }
-            for tech in arr {
-                let name = tech
-                    .as_str()
-                    .ok_or("SteeringInfo.accessTechList entries must be strings")?;
-                let (b1, b2) = access_tech_bits(name)?;
-                act1 |= b1;
-                act2 |= b2;
-            }
-            // Both modes is the bit of the technology alone; an "only" beside it adds nothing.
-            let names = |both: &str| arr.iter().any(|tech| tech == both);
-            if names("EUTRAN_IN_WBS1_MODE_AND_NBS1_MODE") {
-                act1 &= !0x30;
-            }
-            if names("GSM_AND_ECGSM_IoT") {
-                act2 &= !0x0C;
-            }
-        }
-        out.push(act1);
-        out.push(act2);
-    }
-    Ok(out)
 }
 
 /// The resolved MAC inputs for one Protect invocation.
@@ -235,58 +76,38 @@ fn resolve_sor_mac_inputs(
     sor_info: &serde_json::Value,
     ack_ind: bool,
 ) -> Result<SorMacInputs, Box<SbiResponse>> {
-    let (p2, list_provided, list_type_plmn): (Option<Vec<u8>>, bool, bool) =
-        if let Some(transparent) = sor_info.get("sorTransparentInfo") {
-            let encoded = transparent.as_str().ok_or_else(|| {
+    let (constructed, p2): (u8, Option<Vec<u8>>) = if let Some(transparent) =
+        sor_info.get("sorTransparentInfo")
+    {
+        let encoded = transparent.as_str().ok_or_else(|| {
+            Box::new(encoding_error(
+                "sorTransparentInfo must be a base64 string (TS 29.571 Bytes)",
+            ))
+        })?;
+        let octets = nextgcore_crypt::base64::decode(encoded)
+            .filter(|o| !o.is_empty())
+            .ok_or_else(|| {
                 Box::new(encoding_error(
-                    "sorTransparentInfo must be a base64 string (TS 29.571 Bytes)",
+                    "sorTransparentInfo is not valid non-empty base64",
                 ))
             })?;
-            let octets = nextgcore_crypt::base64::decode(encoded)
-                .filter(|o| !o.is_empty())
-                .ok_or_else(|| {
-                    Box::new(encoding_error(
-                        "sorTransparentInfo is not valid non-empty base64",
-                    ))
-                })?;
-            if sor_info.get("sorHeader").is_none() {
-                // Fail-closed: guessing the header bits over opaque octets
-                // would produce a MAC the UE rejects.
-                return Err(Box::new(problem(
-                    400,
-                    "MANDATORY_IE_MISSING",
-                    "sorHeader is required when sorTransparentInfo is provided: the AUSF \
+        if sor_info.get("sorHeader").is_none() {
+            // Fail-closed: guessing the header bits over opaque octets
+            // would produce a MAC the UE rejects.
+            return Err(Box::new(problem(
+                400,
+                "MANDATORY_IE_MISSING",
+                "sorHeader is required when sorTransparentInfo is provided: the AUSF \
                      cannot construct the SOR header from opaque container octets \
                      (TS 33.501 Annex A.17, TS 24.501 §9.11.3.51)",
-                )));
-            }
-            (Some(octets), true, false)
-        } else {
-            match sor_info.get("steeringContainer") {
-                None => (None, false, true),
-                Some(serde_json::Value::Array(entries)) => {
-                    let list =
-                        encode_steering_list(entries).map_err(|e| Box::new(encoding_error(&e)))?;
-                    (Some(list), true, true)
-                }
-                Some(serde_json::Value::String(secured)) => {
-                    let octets = nextgcore_crypt::base64::decode(secured)
-                        .filter(|o| !o.is_empty())
-                        .ok_or_else(|| {
-                            Box::new(encoding_error(
-                                "steeringContainer SecuredPacket is not valid non-empty base64",
-                            ))
-                        })?;
-                    (Some(octets), true, false)
-                }
-                Some(_) => {
-                    return Err(Box::new(encoding_error(
-                        "steeringContainer must be a SteeringInfo array or a base64 \
-                         SecuredPacket string (TS 29.509 SteeringContainer)",
-                    )))
-                }
-            }
-        };
+            )));
+        }
+        // The header is the given one (checked above).
+        (0, Some(octets))
+    } else {
+        nextgcore_sbi::ue_containers::encode_steering(sor_info.get("steeringContainer"), ack_ind)
+            .map_err(|e| Box::new(encoding_error(&e)))?
+    };
 
     let header = match sor_info.get("sorHeader") {
         Some(h) => {
@@ -304,7 +125,7 @@ fn resolve_sor_mac_inputs(
             }
             octets
         }
-        None => vec![build_sor_header(ack_ind, list_provided, list_type_plmn)],
+        None => vec![constructed],
     };
 
     Ok(SorMacInputs { header, p2 })
