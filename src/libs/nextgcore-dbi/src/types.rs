@@ -341,6 +341,7 @@ pub struct NextgcoreSubscriptionData {
     pub external_ids: Vec<String>,
     pub access_restriction_data: i32,
     pub subscriber_status: i32,
+    /// Read it with [`Self::barring_bit`].
     pub operator_determined_barring: i32,
     pub network_access_mode: i32,
     pub subscribed_rau_tau_timer: i32,
@@ -383,6 +384,25 @@ pub struct NextgcoreCagInfo {
 impl NextgcoreSubscriptionData {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The operator determined barring of the subscriber, as the number of its bit in TS
+    /// 29.272 Table 7.3.30/1: 0 is "all packet oriented services barred" (#2973). `None`
+    /// when `subscriber_status` is not OPERATOR_DETERMINED_BARRING (1), and for a number
+    /// that the table does not have.
+    pub fn barring_bit(&self) -> Option<u8> {
+        if self.subscriber_status != 1 {
+            return None;
+        }
+        let bit = u8::try_from(self.operator_determined_barring).ok();
+        bit.filter(|bit| *bit <= 8).or_else(|| {
+            // Not a warning: a data watch reads the record every few seconds.
+            log::debug!(
+                "operator_determined_barring {} is not one of 0 to 8, not applied",
+                self.operator_determined_barring
+            );
+            None
+        })
     }
 
     /// Clear all allocated resources

@@ -100,7 +100,7 @@ const Subscriber = new Schema({
   },
   operator_determined_barring: {
     $type: Number,
-    default: 0 // No barring
+    default: 0 // Bit of TS 29.272 7.3.30, used when subscriber_status is 1
   },
   network_access_mode: {
     $type: Number,
