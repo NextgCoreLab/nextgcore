@@ -318,7 +318,7 @@ The AMF acts on `odbPacketServices` of the UE's Access and Mobility Subscription
 | `ROAMER_ACCESS_VPLMN_AP` | Has the PDU sessions of a roaming UE released when the bar is set. The SMF refuses new ones. |
 | `ROAMER_ACCESS_HPLMN_AP` | Nothing: this core has no home routed PDU sessions. |
 
-A UE that has a PDU session for emergency services, or is registered for them, is not deregistered by the network, for whatever reason. Its other PDU sessions are released (TS 23.502 §4.2.2.3.3). The AMF does not deregister it later when the emergency session ends. A bar then refuses its next registration update.
+A UE that has a PDU session for emergency services, or is registered for them, is not deregistered by the network, for whatever reason. Its other PDU sessions are released (TS 23.502 §4.2.2.3.3). When its emergency session has ended it is deregistered (#3524), unless its subscription allows the registration again by then, or it has made a new initial registration. A UE that is registered for emergency services alone stays.
 
 ## Steering of roaming and UE parameters update
 
