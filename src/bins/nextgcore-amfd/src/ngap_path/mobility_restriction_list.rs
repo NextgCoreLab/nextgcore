@@ -13,8 +13,9 @@ impl UeNasContext {
         &mut self,
         now: MobilityRestrictionList,
     ) -> Option<MobilityRestrictionList> {
-        self.gnb_restrictions = Some(now).filter(MobilityRestrictionList::is_needed);
-        self.gnb_restrictions.clone()
+        let needed = Some(now).filter(MobilityRestrictionList::is_needed);
+        self.gnb_restrictions = needed.clone().map(Box::new);
+        needed
     }
 
     /// The list `now` for a DOWNLINK NAS TRANSPORT, if the NG-RAN node has the UE's context
@@ -22,7 +23,7 @@ impl UeNasContext {
     /// serving PLMN alone ends the restrictions.
     fn restrictions_owed(&self, now: MobilityRestrictionList) -> Option<MobilityRestrictionList> {
         let has_another = match &self.gnb_restrictions {
-            Some(held) => *held != now,
+            Some(held) => **held != now,
             None => now.is_needed(),
         };
         (self.initial_context_setup_request_sent && has_another).then_some(now)
@@ -87,7 +88,7 @@ impl NgapServer {
         crate::metrics::observe_downlink_nas(nas);
         if owed.is_some() {
             self.ue_auth_state
-                .with_mut(amf_ue_ngap_id, |s| s.gnb_restrictions = owed);
+                .with_mut(amf_ue_ngap_id, |s| s.gnb_restrictions = owed.map(Box::new));
         }
         Ok(pdu)
     }

@@ -381,7 +381,7 @@ async fn a_change_while_idle_waits_for_the_setup_2683() {
             s.amf_ue.am_data = Some(before.clone());
             // What the last connection had.
             let held = MobilityRestrictionList::of(&s.amf_ue, PlmnId::new("001", "01"), false);
-            s.gnb_restrictions = Some(held).filter(MobilityRestrictionList::is_needed);
+            s.gnb_restrictions = Some(Box::new(held)).filter(|l| l.is_needed());
             s.amf_ue.am_data = Some(after.clone());
         });
         {
@@ -513,7 +513,7 @@ async fn a_handover_has_the_list_of_the_target_2683() {
             s.amf_ue.allowed_nssai = vec![SNssai { sst: 1, sd: None }];
             s.amf_ue.am_data = Some(data.clone());
             let list = MobilityRestrictionList::of(&s.amf_ue, PlmnId::new("001", "01"), false);
-            s.gnb_restrictions = Some(list).filter(MobilityRestrictionList::is_needed);
+            s.gnb_restrictions = Some(Box::new(list)).filter(|l| l.is_needed());
         });
         let held = |server: &NgapServer| {
             let state = server.ue_auth_state.get(ue).expect("the UE");
@@ -619,7 +619,7 @@ async fn a_handover_has_the_list_of_the_target_2683() {
             assert_eq!(now.1, PlmnId::new("310", "410"), "{what}");
             let state = server.ue_auth_state.get(ue).expect("the UE");
             let current = server.restriction_list(ue, &state.amf_ue);
-            assert_eq!(now.0, Some(current), "{what}");
+            assert_eq!(now.0.as_deref(), Some(&current), "{what}");
         } else {
             assert_eq!(now, before, "{what}");
         }
