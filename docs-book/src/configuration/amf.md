@@ -240,9 +240,9 @@ The AMF enforces the restrictions of the UE's Access and Mobility Subscription d
 
 | Subscription data | What the AMF does |
 |---|---|
-| `forbiddenAreas`, `primaryRatRestrictions`, `ratRestrictions` | Refuses a registration there with 5GMM cause #15, or with #27 when both NR and E-UTRA are restricted. `ratRestrictions` counts only without `primaryRatRestrictions`. |
-| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session. |
-| `coreNetworkTypeRestrictions` | `5GC` is discarded, as TS 29.503 Table 6.1.6.2.4-1 asks of the AMF. |
+| `forbiddenAreas`, `primaryRatRestrictions`, `ratRestrictions` | Refuses a registration there with 5GMM cause #15, or with #27 when both NR and E-UTRA are restricted. Refuses a handover to such a tracking area, or to a gNB (NR) or ng-eNB (E-UTRA) with a restricted RAT, and a handover to EPS when E-UTRA is restricted: the source gets a HANDOVER PREPARATION FAILURE with `ho-target-not-allowed`, and the UE stays there with its sessions (#3521). `ratRestrictions` counts only without `primaryRatRestrictions`. |
+| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session, and a handover into the area goes on. |
+| `coreNetworkTypeRestrictions` | `EPC` refuses a handover to EPS in the same way (#3521). `5GC` is discarded, as TS 29.503 Table 6.1.6.2.4-1 asks of the AMF. |
 
 Exempt from the service area restriction:
 
