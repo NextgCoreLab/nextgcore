@@ -346,6 +346,68 @@ async fn a_guti_that_anyone_sent_in_clear_is_not_given_again_2801() {
     }
 }
 
+/// The same for an update that is refused before the AMF looks for its UE, verified or not:
+/// both 5G-GUTIs stay valid, and the UE gets a third one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guti_of_a_refused_request_is_not_given_again_3458() {
+    let _posture = crate::congestion::congestion_test_guard().await;
+    let mut rig = Rig::new().await;
+    let reject = message_type::REGISTRATION_REJECT;
+    let refusals = [
+        GmmCause::Congestion,
+        GmmCause::NoSuitableCellsInTrackingArea,
+    ];
+    let cases = refusals
+        .into_iter()
+        .flat_map(|c| [At::Connected, At::Idle].map(|at| [(c, at, true), (c, at, false)]));
+    for (n, (cause, at, verified)) in (2920u32..).zip(cases.flatten()) {
+        // The UE's own request ends its registration when the network is not served.
+        let congested = cause == GmmCause::Congestion;
+        if !congested && verified {
+            continue;
+        }
+        let what = format!("{cause:?}, idle={}, verified={verified}", at == At::Idle);
+        let (x, new) = with_a_pending_guti(&mut rig, n, at);
+        let ue = rig.server.ue_auth_state.get(x.id).expect("the UE").amf_ue;
+        let request = update(MOBILITY_UPDATING, new);
+        let request = if verified {
+            protected(&x, &request, 5)
+        } else {
+            with_a_wrong_mac(&x, &request)
+        };
+        crate::congestion::set_forced(congested);
+        if !congested {
+            rig.server.served_nids = vec!["00000000001".to_string()];
+        }
+        let (id, ran) = if at == At::Idle {
+            rig.connect(ASSOC, n, request).await
+        } else {
+            uplink(&mut rig.server, x.id, x.ran, &request).await;
+            (x.id, x.ran)
+        };
+        crate::congestion::set_forced(false);
+        rig.server.served_nids = Vec::new();
+        let sent = rig.sent();
+        let refused = sent.iter().any(|m| match m {
+            Sent::DownlinkNas { nas_pdu, .. } => {
+                ue_reads(&ue, nas_pdu)[..4] == [0x7E, 0, reject, cause as u8]
+            }
+            _ => false,
+        });
+        assert!(refused, "{what}: {sent:02x?}");
+        end(&mut rig.server, "complete", id, ran).await;
+        rig.sent();
+        let left = if verified && at == At::Idle { id } else { x.id };
+        assert_eq!(tmsis(&rig, left), (x.tmsi, new), "{what}: both are valid");
+
+        let request = protected(&x, &update(MOBILITY_UPDATING, x.tmsi), 6);
+        let (id, _) = rig.connect(ASSOC, n + 50, request).await;
+        let third = told_a_guti(&mut rig, id, ACCEPT, &what);
+        assert!(third != new && third != x.tmsi, "{what}");
+        rig.server.forget_ue(id);
+    }
+}
+
 /// The UE answers a page: once its context is set up it gets a new 5G-GUTI, without the
 /// switch, and is paged with that one from then on. Not after another Service Request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1870,6 +1870,10 @@ fn put_back_reauthentication(
     std::mem::swap(&mut u.ue_security_capability, &mut k.ue_security_capability);
     std::mem::swap(&mut u.gmm_capability, &mut k.gmm_capability);
     std::mem::swap(&mut u.racs_supported, &mut k.racs_supported);
+    std::mem::swap(
+        &mut u.radio_capability_update,
+        &mut k.radio_capability_update,
+    );
     if requested_capability_id.is_some() && u.ue_radio_capability_id == requested_capability_id {
         std::mem::swap(&mut u.ue_radio_capability_id, &mut k.ue_radio_capability_id);
         std::mem::swap(
@@ -2203,8 +2207,10 @@ impl UeNasContext {
             Some(NasRetx {
                 timer: NasProcTimer::T3560,
                 nas: RetxNas::Protected { plain, .. },
+                ngap_pdu,
                 ..
-            }) if plain.get(2) == Some(&message_type::SECURITY_MODE_COMMAND)
+            }) if !ngap_pdu.is_empty()
+                && plain.get(2) == Some(&message_type::SECURITY_MODE_COMMAND)
         )
     }
 
@@ -2577,6 +2583,12 @@ pub struct NgapServer {
     /// so a test can drive a handler's send-failure branch (#760).
     #[cfg(test)]
     fail_next_sends: usize,
+    /// Test seam: every NGAP send takes this long, as with a full socket.
+    #[cfg(test)]
+    send_takes: Duration,
+    /// The AMF stops and gave the last message up before it was processed
+    /// ([`Self::serve_until`]).
+    message_given_up: bool,
     /// Test seam (#986 review follow-up): the clock the step 6a hold reads, so a test
     /// moves time instead of sleeping. `None` is the real clock.
     #[cfg(test)]
@@ -3608,6 +3620,9 @@ impl NgapServer {
             #[cfg(test)]
             fail_next_sends: 0,
             #[cfg(test)]
+            send_takes: Duration::ZERO,
+            message_given_up: false,
+            #[cfg(test)]
             clock_override: None,
             #[cfg(test)]
             fail_next_session_record: false,
@@ -3889,6 +3904,19 @@ impl NgapServer {
         &mut self,
         timeout: Duration,
     ) -> Result<nextgcore_sctp::RecvOutcome> {
+        let outcome = self.receive_within(timeout).await?;
+        if outcome == nextgcore_sctp::RecvOutcome::Data {
+            // Data was received, process any new events
+            while let Ok(event) = self.server_event_rx.try_recv() {
+                self.handle_server_event(event).await?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// The receiving part of [`Self::receive_n2_or_sbi_report_within`]: what came waits in
+    /// `server_event_rx`.
+    async fn receive_within(&mut self, timeout: Duration) -> Result<nextgcore_sctp::RecvOutcome> {
         // More of them wait: take what N2 has, but do not wait for it.
         let timeout = if self.release_lost_ues().await {
             Duration::ZERO
@@ -3908,12 +3936,6 @@ impl NgapServer {
             .await
             .map_err(|e| anyhow::anyhow!("SCTP receive error: {e}"))?;
         crate::metrics::set_sctp_refusals(self.transport.refusals());
-        if outcome == nextgcore_sctp::RecvOutcome::Data {
-            // Data was received, process any new events
-            while let Ok(event) = self.server_event_rx.try_recv() {
-                self.handle_server_event(event).await?;
-            }
-        }
         Ok(outcome)
     }
 
@@ -5065,32 +5087,7 @@ impl NgapServer {
                     .ids_matching(|state| state.association_id == association_id)
             }
             ResetType::PartOfNgInterface(connections) => {
-                let on_this_gnb: Vec<(u64, u32)> = self.ue_auth_state.read_matching(|state| {
-                    (state.association_id == association_id).then_some(state.ran_ue_ngap_id)
-                });
-                connections
-                    .iter()
-                    .filter_map(|item| {
-                        let found = on_this_gnb.iter().find(|(id, ran)| {
-                            match (item.amf_ue_ngap_id, item.ran_ue_ngap_id) {
-                                (Some(amf), Some(r)) => *id == amf && *ran == r,
-                                (Some(amf), None) => *id == amf,
-                                (None, Some(r)) => *ran == r,
-                                (None, None) => false,
-                            }
-                        });
-                        if found.is_none() {
-                            log::warn!(
-                                "NG Reset from association {association_id}: no connection of \
-                                 this gNB matches AMF-UE-NGAP-ID={:?}, RAN-UE-NGAP-ID={:?}; \
-                                 ignored",
-                                item.amf_ue_ngap_id,
-                                item.ran_ue_ngap_id
-                            );
-                        }
-                        found.map(|(id, _)| *id)
-                    })
-                    .collect()
+                self.connections_named(association_id, connections, "NG Reset")
             }
         };
 
@@ -5138,6 +5135,42 @@ impl NgapServer {
         self.resolve_superseded_join_parts(&superseded).await;
 
         Ok(())
+    }
+
+    /// The UEs of the UE-associated connections that `items` name, only those of
+    /// `association_id`: a gNB cannot name another gNB's UE. An item with both ids must match
+    /// both.
+    fn connections_named(
+        &self,
+        association_id: u64,
+        items: &[crate::ngap_types::UeAssociatedLogicalNgConnectionItem],
+        what: &str,
+    ) -> Vec<u64> {
+        let on_this_gnb: Vec<(u64, u32)> = self.ue_auth_state.read_matching(|state| {
+            (state.association_id == association_id).then_some(state.ran_ue_ngap_id)
+        });
+        items
+            .iter()
+            .filter_map(|item| {
+                let found = on_this_gnb.iter().find(|(id, ran)| {
+                    match (item.amf_ue_ngap_id, item.ran_ue_ngap_id) {
+                        (Some(amf), Some(r)) => *id == amf && *ran == r,
+                        (Some(amf), None) => *id == amf,
+                        (None, Some(r)) => *ran == r,
+                        (None, None) => false,
+                    }
+                });
+                if found.is_none() {
+                    log::warn!(
+                        "{what} from association {association_id}: no connection of this gNB \
+                         matches AMF-UE-NGAP-ID={:?}, RAN-UE-NGAP-ID={:?}; ignored",
+                        item.amf_ue_ngap_id,
+                        item.ran_ue_ngap_id
+                    );
+                }
+                found.map(|(id, _)| *id)
+            })
+            .collect()
     }
 
     /// Release the UE-associated logical NG-connections of `affected` as an NG Reset
@@ -6559,6 +6592,11 @@ impl NgapServer {
             return Ok(());
         };
 
+        // Before anything can refuse the request.
+        if let Some(guti) = &req.guti {
+            self.guti_was_named_in_clear(guti);
+        }
+
         // An unknown element that must be understood (§7.5.1 b)). What follows it was not read,
         // so the request is not acted on.
         if let Some(iei) = req.not_comprehended {
@@ -7324,8 +7362,6 @@ impl NgapServer {
         }
 
         if matched_next_guti {
-            self.ue_auth_state
-                .with_mut(known.id, |s| s.note_guti_in_clear(presented.tmsi));
             log::info!(
                 "[{supi}] Registration presents the REALLOCATED 5G-GUTI \
                  (5G-TMSI=0x{:08x}), which the UE never acknowledged: once the UE is \
@@ -8035,52 +8071,12 @@ impl NgapServer {
                 .await?;
             return Ok(());
         };
-        // INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT is the correct header type even
-        // under NIA0: it is what tells the UE a new context is being activated and which
-        // ngKSI names it. `nas_5gs_security_encode` sees `selected_int_algorithm == 0` and
-        // emits a zero MAC, which is what NIA0 means (TS 33.501 Annex D.1).
-        let Some(smc_protected) = nas_security::nas_5gs_security_encode(
-            &mut state.amf_ue,
-            &smc_plain,
-            security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
-        ) else {
-            log::error!(
-                "UE {amf_ue_ngap_id}: could not encode the Security Mode Command for the \
-                 unauthenticated emergency registration; refusing"
-            );
-            let reject =
-                gmm_build::build_registration_reject(GmmCause::SecurityModeRejectedUnspecified);
-            self.ue_auth_state.insert(amf_ue_ngap_id, state);
-            self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                .await?;
-            return Ok(());
-        };
-
-        state.gmm_fsm.transition_to_security_mode();
-        self.ue_auth_state.insert(amf_ue_ngap_id, state);
-        let ngap_pdu = self
-            .send_nas_pdu(
-                association_id,
-                amf_ue_ngap_id,
-                ran_ue_ngap_id,
-                &smc_protected,
-            )
-            .await?;
-        self.arm_retx(
-            amf_ue_ngap_id,
-            NasProcTimer::T3560,
-            ngap_pdu,
-            RetxNas::Protected {
-                plain: smc_plain,
-                sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
-            },
-        );
         log::warn!(
-            "Security Mode Command with NULL algorithms (NIA0/NEA0) sent to UE \
-             {amf_ue_ngap_id}: this emergency session has NO NAS integrity or ciphering \
-             protection (TS 33.501 §6.7.3.6)"
+            "UE {amf_ue_ngap_id}: NULL algorithms (NIA0/NEA0): this emergency session has NO \
+             NAS integrity or ciphering protection (TS 33.501 §6.7.3.6)"
         );
-        Ok(())
+        self.start_security_mode_control(amf_ue_ngap_id, state, smc_plain)
+            .await
     }
 
     /// Handle Authentication Response: verify HXRES*, confirm with AUSF,
@@ -8458,37 +8454,8 @@ impl NgapServer {
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return Ok(());
         };
-        let Some(smc_protected) = nas_security::nas_5gs_security_encode(
-            &mut state.amf_ue,
-            &smc_plain,
-            security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
-        ) else {
-            self.ue_auth_state.insert(amf_ue_ngap_id, state);
-            return Ok(());
-        };
-
-        // amfd-07: reflect the live SECURITY-MODE stage in the reporting GmmState.
-        state.gmm_fsm.transition_to_security_mode();
-        self.ue_auth_state.insert(amf_ue_ngap_id, state);
-        let ngap_pdu = self
-            .send_nas_pdu(
-                association_id,
-                amf_ue_ngap_id,
-                ran_ue_ngap_id,
-                &smc_protected,
-            )
-            .await?;
-        self.arm_retx(
-            amf_ue_ngap_id,
-            NasProcTimer::T3560,
-            ngap_pdu,
-            RetxNas::Protected {
-                plain: smc_plain,
-                sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
-            },
-        );
-        log::info!("Security Mode Command sent to UE {amf_ue_ngap_id} (protected)");
-        Ok(())
+        self.start_security_mode_control(amf_ue_ngap_id, state, smc_plain)
+            .await
     }
 
     /// Handle Authentication Failure (TS 24.501 Section 5.4.1.3.7):
@@ -8758,21 +8725,22 @@ impl NgapServer {
                     return Ok(());
                 }
                 self.as_key_after_security_mode(amf_ue_ngap_id).await;
+                self.resume_emergency_service_request(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    nas,
+                    pending,
+                )
+                .await?;
+                // After the page was looked up, which has the old 5G-S-TMSI.
                 if let Some((_, _, tmsi)) = extract_nas_message_container(nas)
                     .and_then(|request| service_request_s_tmsi(&request))
                 {
                     self.ue_auth_state
                         .with_mut(amf_ue_ngap_id, |s| s.guti_was_used(tmsi));
                 }
-                return self
-                    .resume_emergency_service_request(
-                        association_id,
-                        amf_ue_ngap_id,
-                        ran_ue_ngap_id,
-                        nas,
-                        pending,
-                    )
-                    .await;
+                return Ok(());
             }
             log::info!(
                 "UE {amf_ue_ngap_id}: a REGISTRATION REQUEST superseded the SERVICE REQUEST \
@@ -9490,6 +9458,7 @@ impl NgapServer {
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
         let (racs_id, racs_cap) = self.racs_ies_for(amf_ue_ngap_id);
         let ics = crate::racs::add_capability_ies(ics, racs_id.as_deref(), racs_cap.as_deref());
+        let ics = self.with_paging_capability_of(amf_ue_ngap_id, ics);
         self.send_to_association(association_id, &ics).await?;
         // #826 review M2 (#778): these user planes are now set up on this
         // connection, so a queued or retransmitted downlink-data setup for one of
@@ -10106,6 +10075,10 @@ impl NgapServer {
             ics,
             state.amf_ue.ue_radio_capability_id.as_deref(),
             Some(&state.amf_ue.ue_radio_capability),
+        );
+        let ics = crate::ngap_asn1::with_paging_capability(
+            ics,
+            &state.amf_ue.ue_radio_capability_for_paging,
         );
 
         state.initial_context_setup_request_sent = true;
@@ -11570,6 +11543,7 @@ impl NgapServer {
         };
         let (racs_id, racs_cap) = self.racs_ies_for(amf_ue_ngap_id);
         let ics = crate::racs::add_capability_ies(ics, racs_id.as_deref(), racs_cap.as_deref());
+        let ics = self.with_paging_capability_of(amf_ue_ngap_id, ics);
         self.ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| s.record_ics_request(&sessions));
         self.send_to_association(association_id, &ics).await?;
@@ -12318,9 +12292,23 @@ impl NgapServer {
             .unwrap_or((None, None))
     }
 
+    /// `pdu`, a PAGING or INITIAL CONTEXT SETUP REQUEST for the UE, with its UE Radio Capability
+    /// for Paging, if it is known (#2687, TS 23.501 §5.4.4.3).
+    fn with_paging_capability_of(&self, amf_ue_ngap_id: u64, pdu: Vec<u8>) -> Vec<u8> {
+        match self.ue_auth_state.get(amf_ue_ngap_id) {
+            Some(s) => crate::ngap_asn1::with_paging_capability(
+                pdu,
+                &s.amf_ue.ue_radio_capability_for_paging,
+            ),
+            None => pdu,
+        }
+    }
+
     /// #570: UE RADIO CAPABILITY INFO INDICATION (TS 38.413 §8.14.1).
     ///
-    /// The capability replaces the stored one (§8.14.1.2). For a UE that set the RACS
+    /// The capability replaces the stored one (§8.14.1.2), and with it the UE Radio Capability
+    /// for Paging that was derived from it (#2687). An indication that repeats the capability
+    /// without the one for paging leaves that as it is. For a UE that set the RACS
     /// bit and holds no usable ID, the UCMF assigns one keyed on the PEI's TAC
     /// (TS 23.501 §5.4.4.1a, TS 29.673 §5.2.2.3); a registered UE then gets it in a
     /// CONFIGURATION UPDATE COMMAND, an unregistered one at Registration Complete.
@@ -12330,7 +12318,7 @@ impl NgapServer {
         data: &[u8],
     ) -> Result<()> {
         let Some(ind) = crate::racs::decode_info_indication(data) else {
-            if nextgcore_ngap_gen::decode(data).is_err() {
+            if nextgcore_ngap_gen::decode_with_unknown_ies(data).is_err() {
                 return self
                     .report_transfer_syntax_error(
                         association_id,
@@ -12340,11 +12328,14 @@ impl NgapServer {
             }
             log::warn!(
                 "UE Radio Capability Info Indication from association {association_id} lacks a \
-                 mandatory IE; ignored"
+                 mandatory IE or has one that must be understood; ignored"
             );
             return Ok(());
         };
         let Some((want_id, tac)) = self.ue_auth_state.with_mut(ind.amf_ue_ngap_id, |s| {
+            if ind.for_paging.is_some() || s.amf_ue.ue_radio_capability != ind.capability {
+                s.amf_ue.ue_radio_capability_for_paging = ind.for_paging.unwrap_or_default();
+            }
             s.amf_ue.ue_radio_capability = ind.capability.clone();
             let usable =
                 s.amf_ue.ue_radio_capability_id.is_some() && !crate::racs::is_withdrawn(&s.amf_ue);
@@ -20094,6 +20085,35 @@ impl NgapServer {
             ei.cause,
             ei.criticality_diagnostics
         );
+        // §10.6 (#2679): the gNB does not have the connection that these AP IDs name. "Both
+        // nodes shall initiate a local release" of it. The UE goes CM-IDLE as at an NG Reset,
+        // so that what comes for it next pages it.
+        let of_ap_ids = [
+            ngap_gen::CauseRadioNetwork::UNKNOWN_LOCAL_UE_NGAP_ID,
+            ngap_gen::CauseRadioNetwork::INCONSISTENT_REMOTE_UE_NGAP_ID,
+        ];
+        let named = (ei.amf_ue_ngap_id, ei.ran_ue_ngap_id);
+        match &ei.cause {
+            Some(ngap_gen::Cause::RadioNetwork(cause))
+                if of_ap_ids.contains(&cause.0) && named != (None, None) => {}
+            _ => return Ok(()),
+        }
+        let connection = vec![crate::ngap_types::UeAssociatedLogicalNgConnectionItem {
+            amf_ue_ngap_id: ei.amf_ue_ngap_id,
+            ran_ue_ngap_id: ei.ran_ue_ngap_id,
+        }];
+        let affected = self.connections_named(association_id, &connection, "Error Indication");
+        self.drop_contextless_ue_ids_for_reset(
+            association_id,
+            &crate::ngap_types::ResetType::PartOfNgInterface(connection),
+        );
+        if !affected.is_empty() {
+            let (idled, updates) = self.release_and_tell_smfs(affected).await;
+            log::warn!(
+                "Error Indication from association {association_id}: the connection it names is \
+                 released ({idled} UE(s) moved to CM-IDLE, {updates} SMF update(s) to follow)"
+            );
+        }
         Ok(())
     }
 
@@ -23737,6 +23757,32 @@ impl NgapServer {
             return Ok(());
         }
 
+        // The sessions that the target could not set up (#2681): their SMFs are told in the same
+        // step (TS 23.502 §4.9.1.2.2 step 2) and nothing waits for the answers. They have no
+        // user plane on the target, whatever becomes of the others.
+        let mut told: Vec<u8> = Vec::new();
+        for failed in &req.failed_list {
+            let psi = failed.pdu_session_id;
+            if requested.contains(&psi) || told.contains(&psi) {
+                log::warn!(
+                    "PathSwitchRequest for UE {amf_ue_ngap_id} lists PDU session {psi} as failed \
+                     and also as switched, or twice; this entry is ignored"
+                );
+                continue;
+            }
+            told.push(psi);
+            let queued = self.relay_n2_sm_to_smf(
+                amf_ue_ngap_id,
+                psi,
+                "PATH_SWITCH_SETUP_FAIL",
+                &failed.transfer,
+                "PathSwitchRequest",
+            );
+            if queued {
+                self.clear_up_active(amf_ue_ngap_id, psi);
+            }
+        }
+
         // #922 part 3: one Nsmf_PDUSession_UpdateSMContext per switched PDU session
         // (TS 29.502 §5.2.2.3.3), off the NGAP task, keyed on the session. The SMF
         // switches the UPF's DL path to the target and answers with the
@@ -25815,6 +25861,7 @@ impl NgapServer {
             log::error!("Failed to build Paging message");
             return Err(anyhow::anyhow!("Failed to build Paging message"));
         };
+        let paging_bytes = self.with_paging_capability_of(paging.amf_ue_ngap_id, paging_bytes);
         let mut sent = 0usize;
         for assoc_id in &targets {
             match self.send_to_association(*assoc_id, &paging_bytes).await {
@@ -26142,6 +26189,10 @@ impl NgapServer {
             association_id
         );
 
+        #[cfg(test)]
+        if !self.send_takes.is_zero() {
+            tokio::time::sleep(self.send_takes).await;
+        }
         #[cfg(test)]
         if self.fail_next_sends > 0 {
             self.fail_next_sends -= 1;
@@ -26541,6 +26592,9 @@ struct ParsedRegistrationRequest {
     /// RACS (#570): the UE radio capability ID IE's value octets (IEI 0x67,
     /// TS 24.501 §9.11.3.68), a non-cleartext IE (§4.4.6).
     ue_radio_capability_id: Option<Vec<u8>>,
+    /// The NG-RAN-RCU bit of the 5GS update type IE (IEI 0x53, octet 3 bit 2, TS 24.501
+    /// §9.11.3.9A), a non-cleartext IE: the radio capability of the UE changed.
+    radio_capability_update: bool,
     /// EPS NAS message container contents (IEI 0x70, TLV-E, TS 24.501 §9.11.3.24).
     ///
     /// #116: previously skipped. Per §5.5.1.2.2 a UE arriving from EPS puts an
@@ -26586,6 +26640,12 @@ impl ParsedRegistrationRequest {
             ue.ue_radio_capability_id = Some(id.clone());
             ue.ue_radio_capability_id_known_to_ue = true;
         }
+        ue.radio_capability_update =
+            match (self.radio_capability_update, &self.ue_radio_capability_id) {
+                (false, _) => crate::racs::RadioCapabilityUpdate::NotNeeded,
+                (true, Some(_)) => crate::racs::RadioCapabilityUpdate::NeededWithId,
+                (true, None) => crate::racs::RadioCapabilityUpdate::NeededWithoutId,
+            };
         // #91: for the Npcf_UEPolicyControl_Create later in the procedure. The latest one is
         // the UE's current installed set; with an earlier one the PCF would compute the
         // difference to a wrong baseline.
@@ -27576,6 +27636,17 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                 let len = nas[pos + 1] as usize;
                 if len > 0 && pos + 2 + len <= nas.len() {
                     req.ue_radio_capability_id = Some(nas[pos + 2..pos + 2 + len].to_vec());
+                }
+                pos += 2 + len;
+            }
+            // 5GS update type (IEI 0x53, TLV, TS 24.501 §9.11.3.9A).
+            0x53 => {
+                if pos + 1 >= nas.len() {
+                    break;
+                }
+                let len = nas[pos + 1] as usize;
+                if len > 0 && pos + 2 + len <= nas.len() {
+                    req.radio_capability_update = nas[pos + 2] & 0x02 != 0;
                 }
                 pos += 2 + len;
             }
@@ -28849,6 +28920,7 @@ mod tests {
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
     mod transfer_verification_tests;
+    mod ue_connection_tests;
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
     mod ue_context_store_tests;
@@ -29465,6 +29537,14 @@ mod tests {
             req.ue_radio_capability_id.as_deref(),
             Some(&[0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x10][..])
         );
+        // #3466: the 5GS update type, which is another bit for SMS.
+        assert!(!req.radio_capability_update);
+        for (octet, needed) in [(0x01, false), (0x02, true), (0x03, true), (0xFD, false)] {
+            let mut nas = nas.clone();
+            nas.extend_from_slice(&[0x53, 0x01, octet]);
+            let req = parse_registration_request_pdu(&nas).expect("parse");
+            assert_eq!(req.radio_capability_update, needed, "{octet:#04x}");
+        }
     }
 
     /// #3089: the LPP bit (5GMM capability octet 3 bit 3, TS 24.501 §9.11.3.1) is
@@ -43162,6 +43242,16 @@ mod tests {
     }
 
     fn path_switch_request_pdu(amf_ue_ngap_id: u64, ran_ue_ngap_id: u32, psis: &[u8]) -> Vec<u8> {
+        path_switch_request_with(amf_ue_ngap_id, ran_ue_ngap_id, psis, &[])
+    }
+
+    /// The same with (PSI, transfer) of sessions that the target could not set up.
+    fn path_switch_request_with(
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        psis: &[u8],
+        failed: &[(u8, &[u8])],
+    ) -> Vec<u8> {
         crate::gnb_pdus::path_switch_request(&crate::ngap_types::PathSwitchRequest {
             ran_ue_ngap_id,
             source_amf_ue_ngap_id: amf_ue_ngap_id,
@@ -43185,7 +43275,17 @@ mod tests {
                     transfer: vec![0x11, 0x22, 0x33, 0x44],
                 })
                 .collect(),
-            failed_list: None,
+            failed_list: (!failed.is_empty()).then(|| {
+                failed
+                    .iter()
+                    .map(
+                        |(psi, transfer)| crate::ngap_types::PduSessionResourceFailedItem {
+                            pdu_session_id: *psi,
+                            transfer: transfer.to_vec(),
+                        },
+                    )
+                    .collect()
+            }),
         })
     }
 

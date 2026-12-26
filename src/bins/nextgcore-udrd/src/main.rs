@@ -6398,6 +6398,20 @@ mod tests {
         udr.stop().await.expect("stop");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_service_scope_follows_the_router() {
+        let _store = DbiTestStore::enable().await;
+        nextgcore_dbi::test_store::provision_subscriber("imsi-001019900012345", &[]);
+        let served = nextgcore_sbi::test_support::oauth2::assert_service_scope_follows_the_router(
+            nextgcore_sbi::types::NfType::Udr,
+            udr_sbi_request_handler,
+            "/nudr-dr/v2/policy-data/ues/imsi-001019900012345/am-data",
+            "nudr-group-id-map",
+        )
+        .await;
+        assert_eq!(served, 200);
+    }
+
     /// #1811: the REAL router behind the UDR's OAuth2 listener
     /// (`udr_oauth2_listener`, the one `main` builds). The AuthenticationSubscription
     /// resource holds K and OPc, so a token scoped for `nudr-dr` alone -- all a

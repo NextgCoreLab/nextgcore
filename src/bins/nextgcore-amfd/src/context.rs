@@ -5347,6 +5347,12 @@ pub struct AmfUe {
     pub ran_ue_holding_id: u64,
     /// UE Radio Capability
     pub ue_radio_capability: Vec<u8>,
+    /// The UE Radio Capability for Paging (TS 38.413 §9.3.1.68) as the NG-RAN sent it, empty
+    /// when it sent none. Kept "without needing to understand its contents" (TS 23.501
+    /// §5.4.4.3).
+    pub ue_radio_capability_for_paging: Vec<u8>,
+    /// What the registration under way asks for: carried out when it is accepted.
+    pub radio_capability_update: crate::racs::RadioCapabilityUpdate,
     /// RACS (#570): the UE set the RACS bit of its 5GMM capability IE
     /// (TS 24.501 §9.11.3.1 octet 4 bit 8), so the AMF may give it an ID.
     pub racs_supported: bool,
@@ -5564,6 +5570,10 @@ impl std::fmt::Debug for AmfUe {
         d.field("ran_ue_id", &self.ran_ue_id);
         d.field("ran_ue_holding_id", &self.ran_ue_holding_id);
         d.field("ue_radio_capability", &self.ue_radio_capability);
+        d.field(
+            "ue_radio_capability_for_paging",
+            &self.ue_radio_capability_for_paging,
+        );
         d.field("racs_supported", &self.racs_supported);
         d.field("ue_radio_capability_id", &self.ue_radio_capability_id);
         d.field(
@@ -6066,6 +6076,8 @@ impl AmfUe {
             ran_ue_id,
             ran_ue_holding_id: NEXTGCORE_INVALID_POOL_ID,
             ue_radio_capability: Vec::new(),
+            ue_radio_capability_for_paging: Vec::new(),
+            radio_capability_update: Default::default(),
             racs_supported: false,
             ue_radio_capability_id: None,
             ue_radio_capability_id_known_to_ue: false,

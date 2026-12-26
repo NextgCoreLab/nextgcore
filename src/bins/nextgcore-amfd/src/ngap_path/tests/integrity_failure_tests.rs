@@ -1941,6 +1941,15 @@ fn hold_emergency_and_ordinary_sessions(server: &mut NgapServer, id: u64, tag: &
     assert!(server.emergency.assign_emergency_pdu_session(id, 5));
 }
 
+/// UE `id` was sent a new 5G-GUTI that it has not acknowledged: its 5G-TMSI.
+fn with_a_new_guti(server: &NgapServer, id: u64) -> u32 {
+    let sent = server.ue_auth_state.with_mut(id, |s| {
+        s.amf_ue.next_guti.tmsi += 0x1000;
+        s.amf_ue.next_guti.tmsi
+    });
+    sent.expect("the UE")
+}
+
 fn held_psis(server: &NgapServer, id: u64) -> Vec<u8> {
     let ctx = crate::context::amf_self();
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -2004,8 +2013,9 @@ async fn mac_failed_emergency_service_request_is_secured_and_served() {
         let tmsi = 0x2370_1101 + idx as u32;
         seed_secured_ue(&mut server, id, ran, tmsi, (110 + idx) as u8, canary, false);
         hold_emergency_and_ordinary_sessions(&mut server, id, "em2370");
+        let new_tmsi = with_a_new_guti(&server, id);
         let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
-        let sr = service_request_for(tmsi, &STATUS_PSI_5_6);
+        let sr = service_request_for(new_tmsi, &STATUS_PSI_5_6);
         let mut nas = protect_uplink(&ue, &sr, security_header::INTEGRITY_PROTECTED, 5);
         nas[2] ^= 0xFF;
         uplink(&mut server, id, ran, &nas).await;
@@ -2057,6 +2067,8 @@ async fn mac_failed_emergency_service_request_is_secured_and_served() {
         assert!(after.reauth_rollback.is_none());
         assert!(after.secure_exchange, "canary={canary}");
         assert!(after.retx.is_none(), "canary={canary}: T3560 stopped");
+        // #2801: the request is verified now, and named the new 5G-GUTI.
+        assert_eq!(after.amf_ue.current_guti.tmsi, new_tmsi);
         forget_ue(&mut server, id);
 
         // An authentication that fails keeps everything as it was.
@@ -2195,6 +2207,7 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
             s.amf_ue.allowed_nssai = vec![crate::context::SNssai { sst: 1, sd: None }];
         });
         hold_emergency_and_ordinary_sessions(&mut server, old_id, "emi2370");
+        let new_tmsi = with_a_new_guti(&server, old_id);
         let ue = server.ue_auth_state.get(old_id).expect("UE").amf_ue;
         // A page runs for the stored context: the UE reachable again on the new
         // connection ends it there, and not before it is secured.
@@ -2214,7 +2227,7 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
                 .expect("ctx")
                 .paging_find(old_id)
         };
-        let sr = service_request_for(tmsi, &[]);
+        let sr = service_request_for(new_tmsi, &[]);
         let mut nas = protect_uplink(&ue, &sr, security_header::INTEGRITY_PROTECTED, 5);
         nas[2] ^= 0xFF;
         server.forced_amf_ue_ngap_id = Some(new_id);
@@ -2265,7 +2278,11 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
         assert_eq!(held_psis(&server, old_id), vec![5, 6], "canary={canary}");
         assert!(server.emergency.emergency_context(new_id).is_none());
         let ue = server.ue_auth_state.get(new_id).expect("UE").amf_ue;
-        let sr_full = service_request_for(tmsi, &STATUS_PSI_5_6);
+        assert_eq!(
+            ue.current_guti.tmsi, tmsi,
+            "canary={canary}: not verified yet"
+        );
+        let sr_full = service_request_for(new_tmsi, &STATUS_PSI_5_6);
         uplink(
             &mut server,
             new_id,
@@ -2297,6 +2314,7 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
         );
         assert_eq!(held_psis(&server, new_id), vec![5], "canary={canary}");
         let after = server.ue_auth_state.get(new_id).expect("UE");
+        assert_eq!(after.amf_ue.current_guti.tmsi, new_tmsi, "canary={canary}");
         assert_eq!(after.emergency_service_request, None);
         assert!(after.initial_context_setup_request_sent);
         assert_eq!(after.amf_ue.ul_count, 0);
