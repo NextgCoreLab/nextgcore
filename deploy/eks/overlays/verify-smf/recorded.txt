@@ -248,3 +248,11 @@ ethernet now dnn=internet answer=403/EST-REJECT-28 timer=none
 ethernet now upf=another_network answer=500/EST-REJECT-26 timer=short
 ethernet now upf=no_frames answer=500/EST-REJECT-26 timer=short
 ethernet before error=the_SMF_ended
+charging now create=1 other_chf=0 dnn=internet urrs=2
+charging now update=2,2 again=no,yes used=10:5100:VOLUME_LIMIT,10:5100:VOLUME_LIMIT
+charging now down=201/EST-ACCEPT slow=no create=1
+charging now release=3 used=10:700:FINAL
+charging before create=none other_chf=0 dnn=none urrs=0
+charging before update=none again=none used=none
+charging before down=201/EST-ACCEPT slow=no create=none
+charging before release=none used=none
