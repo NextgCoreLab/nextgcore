@@ -99,7 +99,9 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `amf_auth_failure_total` | counter | `source` (`network`: Authentication Reject sent; `ue`: Authentication Failure received) | failed authentications |
 | `amf_ngap_messages_total` | counter | `direction` (`rx`, `tx`), `procedure` (TS 38.413 §9.4.7 name), `outcome` (`initiating`, `successful`, `unsuccessful`) | NGAP PDUs |
 | `amf_ngap_failures_total` | counter | `direction`, `procedure` | NGAP unsuccessful outcomes |
-| `amf_sctp_handshakes_refused_total` | counter | | SCTP handshakes refused because `amf.ngap.sctp.max_associations` is reached (`userspace` backend only, #2674) |
+| `amf_sctp_handshakes_refused_total` | counter | | SCTP handshakes refused because `amf.ngap.sctp.max_associations` is reached (#2674) |
+| `amf_n2_dtls_associations_total` | counter | `result` (`dtls`: the handshake ended well, `without_dtls`: served without, `limit`: too many handshakes at the same time, `failed`: ended before the handshake did, or no SCTP-AUTH where DTLS is required) | SCTP associations of gNBs while `amf.ngap.security.mode` is not `off` (#2688) |
+| `amf_n2_identity_refused_total` | counter | | NG Setups refused because `amf.ngap.security` does not allow the gNB ID on that association (#2688) |
 | `amf_sctp_inits_dropped_total` | counter | | SCTP INITs not answered because their source address sent more than 64 per second (`userspace` backend only) |
 | `amf_takeover_messages_not_held_total` | counter | | Initial UE Messages processed without the UE context store, because too many were waiting for its answer (at most 8 for each 5G-S-TMSI) |
 | `amf_sctp_associations_out_of_room_total` | counter | | SCTP associations ended because the received data filled its store and none of it could be read (`userspace` backend only) |

@@ -29,6 +29,7 @@ use crate::event::AmfEvent;
 use crate::gmm_build::{self, message_type, mobile_identity_type, security_header, GmmCause};
 use crate::gmm_handler::payload_container_type;
 use crate::gmm_sm::GmmFsm;
+use crate::n2_security::N2Dtls;
 use crate::nas_security;
 use crate::ngap_asn1;
 use crate::ngap_handler::{self, time_to_wait, NgapHandlerResult};
@@ -149,9 +150,16 @@ impl NgapTransport {
         backend: SctpBackend,
         addr: SocketAddr,
         config: SctpServerConfig,
+        dtls: Option<&N2Dtls>,
     ) -> Result<Self> {
         match backend {
             SctpBackend::Userspace => {
+                anyhow::ensure!(
+                    dtls.is_none(),
+                    "amf.ngap.security.mode: the userspace SCTP backend has no SCTP-AUTH, which \
+                     DTLS over SCTP needs (RFC 6083). Start with --sctp-backend kernel, or set \
+                     the mode to off"
+                );
                 let server = SctpServer::bind(addr, config)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to bind userspace SCTP server: {e}"))?;
@@ -160,14 +168,18 @@ impl NgapTransport {
             SctpBackend::Kernel => {
                 #[cfg(feature = "kernel-sctp")]
                 {
-                    let server = nextgcore_sctp::KernelSctpServer::bind(addr, config)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to bind kernel SCTP server: {e}"))?;
+                    let dtls = dtls.map(N2Dtls::server).transpose()?;
+                    let server =
+                        nextgcore_sctp::KernelSctpServer::bind_with_dtls(addr, config, dtls)
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!("Failed to bind kernel SCTP server: {e}")
+                            })?;
                     Ok(Self::Kernel(Box::new(server)))
                 }
                 #[cfg(not(feature = "kernel-sctp"))]
                 {
-                    let _ = (addr, config);
+                    let _ = (addr, config, dtls);
                     Err(anyhow::anyhow!(
                         "sctp_backend=kernel requested, but amfd was built without the \
                          `kernel-sctp` feature (native SCTP requires Linux + libsctp)"
@@ -212,6 +224,28 @@ impl NgapTransport {
             Self::Userspace(s) => s.refusals(),
             #[cfg(feature = "kernel-sctp")]
             Self::Kernel(s) => s.refusals(),
+        }
+    }
+
+    /// The associations that ended in DTLS, had none, were over the limit of handshakes, and
+    /// failed in the handshake (#2688).
+    fn dtls_counts(&self) -> [u64; 4] {
+        match self {
+            Self::Userspace(_) => [0; 4],
+            #[cfg(feature = "kernel-sctp")]
+            Self::Kernel(s) => {
+                let n = s.dtls_counts();
+                [n.opened, n.unprotected, n.refused, n.failed]
+            }
+        }
+    }
+
+    /// The DNS names in the certificate of the peer; `None` without DTLS.
+    fn peer_names(&self, #[allow(unused_variables)] association_id: u64) -> Option<Vec<String>> {
+        match self {
+            Self::Userspace(_) => None,
+            #[cfg(feature = "kernel-sctp")]
+            Self::Kernel(s) => s.peer_names(association_id),
         }
     }
 
@@ -270,10 +304,10 @@ pub const DEFAULT_NGAP_ADDR: &str = nextgcore_core::sockaddr::DEFAULT_LISTEN_HOS
 /// Maximum NGAP message size
 pub const MAX_NGAP_MSG_SIZE: usize = 65535;
 
-/// `amf.ngap.sctp`: the settings of the userspace SCTP backend.
+/// `amf.ngap.sctp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NgapSctpConfig {
-    /// When a gNB that stopped answering is given up (#2673).
+    /// When a gNB that stopped answering is given up (#2673). The userspace backend only.
     pub failure_detection: FailureDetection,
     /// How many associations are held at once (#2674).
     pub max_associations: u32,
@@ -340,6 +374,9 @@ fn ng_setup_failure_text(group: u8, value: i64) -> String {
         }
         (cause_group::PROTOCOL, protocol_cause::ABSTRACT_SYNTAX_ERROR_REJECT) => {
             "Abstract Syntax Error (Reject): an IE is missing or not known".to_string()
+        }
+        (cause_group::MISC, misc_cause::UNSPECIFIED) => {
+            "Unspecified: amf.ngap.security.gnbs does not allow its gNB ID".to_string()
         }
         _ => format!("cause group {group}, value {value}"),
     }
@@ -2631,6 +2668,8 @@ enum UePolicyCreate {
 pub struct NgapServer {
     /// SCTP transport (userspace sctp-proto or native kernel SCTP)
     transport: NgapTransport,
+    /// `amf.ngap.security`, if DTLS is not off.
+    n2_dtls: Option<N2Dtls>,
     /// Bind address
     bind_addr: SocketAddr,
     /// Connected gNB sessions (keyed by SCTP association ID)
@@ -3659,14 +3698,16 @@ impl NgapServer {
         backend: SctpBackend,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
-        Self::with_sctp_config(bind_addr, backend, NgapSctpConfig::default(), event_tx).await
+        let sctp = NgapSctpConfig::default();
+        Self::with_sctp_config(bind_addr, backend, sctp, None, event_tx).await
     }
 
-    /// [`Self::new`] with `amf.ngap.sctp`.
+    /// [`Self::new`] with `amf.ngap.sctp` and DTLS.
     pub async fn with_sctp_config(
         bind_addr: SocketAddr,
         backend: SctpBackend,
         sctp: NgapSctpConfig,
+        dtls: Option<N2Dtls>,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
         // Configure SCTP server
@@ -3682,7 +3723,7 @@ impl NgapServer {
             max_associations: sctp.max_associations,
         };
 
-        let mut transport = NgapTransport::bind(backend, bind_addr, config).await?;
+        let mut transport = NgapTransport::bind(backend, bind_addr, config, dtls.as_ref()).await?;
 
         let local_addr = transport.local_addr();
 
@@ -3718,6 +3759,7 @@ impl NgapServer {
 
         Ok(Self {
             transport,
+            n2_dtls: dtls,
             bind_addr: local_addr,
             sessions: Arc::new(RwLock::new(HashMap::new())),
             assoc_to_addr: Arc::new(RwLock::new(HashMap::new())),
@@ -4057,6 +4099,9 @@ impl NgapServer {
             .await
             .map_err(|e| anyhow::anyhow!("SCTP receive error: {e}"))?;
         crate::metrics::set_sctp_refusals(self.transport.refusals());
+        if self.n2_dtls.is_some() {
+            crate::metrics::set_n2_dtls(self.transport.dtls_counts());
+        }
         Ok(outcome)
     }
 
@@ -4908,6 +4953,41 @@ impl NgapServer {
         }
     }
 
+    /// The cause to refuse an NG Setup with when the certificate of the peer does not allow the
+    /// identity in `request` (TS 33.310 §6.1.3a, #2688).
+    fn identity_not_allowed(
+        &self,
+        association_id: u64,
+        request: &ngap_handler::NgSetupRequest,
+    ) -> Option<crate::context::NgapCause> {
+        // A request without an identity is refused for that.
+        let dtls = self
+            .n2_dtls
+            .as_ref()
+            .filter(|_| request.global_ran_node_id_present)?;
+        let names = self.transport.peer_names(association_id);
+        let gnb_id = (request.gnb_id_len > 0).then_some(request.gnb_id);
+        let why = match dtls.check_gnb(names.as_deref(), gnb_id) {
+            Ok(()) => {
+                if names.is_none() {
+                    log::warn!(
+                        "{} on association {association_id} does not use DTLS: its N2 is not \
+                         protected",
+                        gnb_id.map_or("an ng-eNB".to_string(), |id| format!("gNB {id}"))
+                    );
+                }
+                return None;
+            }
+            Err(why) => why,
+        };
+        crate::metrics::count_n2_identity_refused();
+        log::warn!("NG Setup on association {association_id} refused: {why}");
+        Some(crate::context::NgapCause {
+            group: ngap_handler::cause_group::MISC,
+            cause: ngap_handler::misc_cause::UNSPECIFIED,
+        })
+    }
+
     /// Handle NG Setup Request
     async fn handle_ng_setup_request(&mut self, association_id: u64, data: &[u8]) -> Result<()> {
         log::info!(
@@ -4990,6 +5070,8 @@ impl NgapServer {
             }
         };
 
+        let not_allowed = self.identity_not_allowed(association_id, &request);
+
         // Process request and build response with locks held, then release before sending.
         // `accepted` names the Global RAN Node ID of an accepted setup (#1039).
         // #876: with the ngENB-ID of an ng-eNB, whose `gnb_id` and length are unset.
@@ -5010,8 +5092,10 @@ impl NgapServer {
                 let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
 
                 // Handle the request
-                let result =
-                    ngap_handler::handle_ng_setup_request(&mut session.gnb, &ctx, &request);
+                let result = match not_allowed {
+                    Some(cause) => NgapHandlerResult::Failure(cause),
+                    None => ngap_handler::handle_ng_setup_request(&mut session.gnb, &ctx, &request),
+                };
 
                 match result {
                     NgapHandlerResult::Success => {
@@ -28777,9 +28861,10 @@ impl NgapServerHandle {
         bind_addr: SocketAddr,
         backend: SctpBackend,
         sctp: NgapSctpConfig,
+        dtls: Option<N2Dtls>,
         event_tx: mpsc::Sender<AmfEvent>,
     ) -> Result<Self> {
-        let server = NgapServer::with_sctp_config(bind_addr, backend, sctp, event_tx).await?;
+        let server = NgapServer::with_sctp_config(bind_addr, backend, sctp, dtls, event_tx).await?;
         Ok(Self {
             inner: Arc::new(Mutex::new(server)),
         })
@@ -28813,6 +28898,7 @@ pub async fn amf_ngap_open(
     bind_addr: Option<SocketAddr>,
     backend: SctpBackend,
     sctp: NgapSctpConfig,
+    dtls: Option<N2Dtls>,
     ng_setup_timeout: Duration,
     event_tx: mpsc::Sender<AmfEvent>,
 ) -> Result<()> {
@@ -28822,7 +28908,7 @@ pub async fn amf_ngap_open(
             .expect("value expected")
     });
 
-    let handle = NgapServerHandle::new(addr, backend, sctp, event_tx).await?;
+    let handle = NgapServerHandle::new(addr, backend, sctp, dtls, event_tx).await?;
     // #686: the stored UE contexts are restored before the first poll accepts an NG
     // association, so a returning UE finds its context.
     {
@@ -29313,6 +29399,7 @@ mod tests {
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
     pub(super) mod mobility_restriction_tests;
+    mod n2_dtls_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
     mod ng_setup_timeout_tests;
@@ -29515,9 +29602,14 @@ mod tests {
     async fn test_ngap_server_creation() {
         let (tx, _rx) = mpsc::channel(100);
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let handle =
-            NgapServerHandle::new(addr, SctpBackend::Userspace, NgapSctpConfig::default(), tx)
-                .await;
+        let handle = NgapServerHandle::new(
+            addr,
+            SctpBackend::Userspace,
+            NgapSctpConfig::default(),
+            None,
+            tx,
+        )
+        .await;
 
         assert!(handle.is_ok());
         let handle = handle.unwrap();

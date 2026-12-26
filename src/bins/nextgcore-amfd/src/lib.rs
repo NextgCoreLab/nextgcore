@@ -31,6 +31,7 @@ pub mod mobility_restrictions; // where a UE may register and use services (TS 2
 pub mod n26_build; // #408: Forward Relocation build/parse (TS 29.274 §7.3.1-§7.3.4)
 pub mod n26_eps_to_5gs; // #418: EPS→5GS handover, AMF as target (TS 23.502 §4.11.1.2.2)
 pub mod n26_path; // #347: the N26 leg toward an MME (TS 23.502 §4.11.1.3.2)
+pub mod n2_security; // what protects N2 (TS 33.501 §9.2)
 pub mod namf_handler;
 pub mod namf_server;
 pub mod nas_security;
@@ -665,37 +666,13 @@ struct ListenIfYaml {
 struct NgapYaml {
     server: Option<Vec<ListenServerYaml>>,
     sctp: Option<NgapSctpYaml>,
-    security: Option<NgapSecurityYaml>,
+    security: Option<n2_security::N2SecurityYaml>,
     /// How long an association may exist without a successful NG Setup (#3141).
     setup_timeout_ms: Option<u64>,
     /// How long an orderly stop waits after the AMF STATUS INDICATION (#2685).
     removal_wait_ms: Option<u64>,
     /// The AMF that takes over the GUAMIs of this one when it stops (#2685).
     backup_amf_name: Option<String>,
-}
-
-/// `amf.ngap.security` (#2688). An unknown key stops the start: a setting that promises
-/// protection must not be passed over.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NgapSecurityYaml {
-    /// IPsec or a closed network protects N2.
-    #[serde(default)]
-    external_protection: bool,
-}
-
-/// What to log at the start when nothing is known to protect N2 (TS 33.501 §9.2, #2688):
-/// the AMF has plain SCTP, so a listener that other hosts reach needs IPsec around it.
-fn n2_protection_warning(ngap_addr: &SocketAddr, external_protection: bool) -> Option<String> {
-    if external_protection || ngap_addr.ip().to_canonical().is_loopback() {
-        return None;
-    }
-    Some(format!(
-        "N2 on {ngap_addr} is not protected by the AMF: NGAP with the K_gNB and the UE \
-         identities goes over plain SCTP, and any host that reaches the port can act as a gNB. \
-         TS 33.501 §9.2 asks for confidentiality, integrity and replay protection. Use IPsec, \
-         then set amf.ngap.security.external_protection: true"
-    ))
 }
 
 impl NgapYaml {
@@ -757,8 +734,8 @@ impl Default for Removal {
 }
 
 /// `amf.ngap.sctp`: when the userspace SCTP backend gives up a gNB that stopped answering
-/// (#2673), and how many associations it holds (#2674). A key left out keeps its default; an
-/// unknown one is a mistake.
+/// (#2673), and how many associations either backend holds (#2674). A key left out keeps its
+/// default; an unknown one is a mistake.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NgapSctpYaml {
@@ -899,8 +876,8 @@ pub struct AmfApp {
     config_listen: ConfigListen,
     /// `amf.ngap.sctp`; `None` when the file does not have it.
     ngap_sctp: Option<ngap_path::NgapSctpConfig>,
-    /// `amf.ngap.security.external_protection` (#2688).
-    n2_external_protection: bool,
+    /// `amf.ngap.security` (#2688).
+    n2_security: n2_security::N2Security,
     /// `amf.ngap.setup_timeout_ms` (#3141).
     ng_setup_timeout: std::time::Duration,
     /// `amf.ngap.removal_wait_ms` and `amf.ngap.backup_amf_name` (#2685).
@@ -921,7 +898,7 @@ impl AmfApp {
             ngap_event_rx: Some(rx),
             config_listen: ConfigListen::default(),
             ngap_sctp: None,
-            n2_external_protection: false,
+            n2_security: Default::default(),
             ng_setup_timeout: ngap_path::DEFAULT_NG_SETUP_TIMEOUT,
             removal: Removal::default(),
             sbi: nextgcore_core::sockaddr::SbiEndpoint {
@@ -1012,6 +989,14 @@ impl AmfApp {
                 .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?,
             None => Removal::default(),
         };
+        let n2_security = amf_section
+            .ngap
+            .as_ref()
+            .and_then(|n| n.security.as_ref())
+            .map(n2_security::N2SecurityYaml::resolve)
+            .transpose()
+            .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?
+            .unwrap_or_default();
         self.ngap_sctp = amf_section
             .ngap
             .as_ref()
@@ -1019,11 +1004,7 @@ impl AmfApp {
             .map(NgapSctpYaml::resolve)
             .transpose()
             .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
-        self.n2_external_protection = amf_section
-            .ngap
-            .as_ref()
-            .and_then(|n| n.security.as_ref())
-            .is_some_and(|s| s.external_protection);
+        self.n2_security = n2_security;
         self.ng_setup_timeout = ng_setup_timeout;
         self.removal = removal;
 
@@ -1502,7 +1483,7 @@ impl AmfApp {
         sctp_backend: ngap_path::SctpBackend,
     ) -> Result<()> {
         log::info!("Initializing NGAP server on {ngap_addr}...");
-        if let Some(warning) = n2_protection_warning(&ngap_addr, self.n2_external_protection) {
+        for warning in self.n2_security.warnings(&ngap_addr) {
             log::warn!("{warning}");
         }
 
@@ -1511,20 +1492,24 @@ impl AmfApp {
             .take()
             .ok_or_else(|| anyhow::anyhow!("NGAP event sender already taken"))?;
 
-        if self.ngap_sctp.is_some() && sctp_backend == ngap_path::SctpBackend::Kernel {
-            log::warn!(
-                "amf.ngap.sctp applies to the userspace SCTP backend only; the kernel one \
-                 follows the host's net.sctp settings and has no association limit"
-            );
-        }
         let sctp = self.ngap_sctp.unwrap_or_default();
-        if sctp_backend == ngap_path::SctpBackend::Userspace {
-            log::info!("N2 SCTP: {sctp:?}");
+        match sctp_backend {
+            ngap_path::SctpBackend::Userspace => log::info!("N2 SCTP: {sctp:?}"),
+            ngap_path::SctpBackend::Kernel => {
+                log::info!("N2 SCTP: at most {} associations", sctp.max_associations);
+                if sctp.failure_detection != Default::default() {
+                    log::warn!(
+                        "the kernel SCTP backend finds a lost gNB by the host's net.sctp \
+                         settings; of amf.ngap.sctp it uses max_associations only"
+                    );
+                }
+            }
         }
         ngap_path::amf_ngap_open(
             Some(ngap_addr),
             sctp_backend,
             sctp,
+            self.n2_security.dtls.clone(),
             self.ng_setup_timeout,
             event_tx,
         )
@@ -2305,43 +2290,6 @@ mod tests {
         }
     }
 
-    /// #2688: the warning is for a listener that others reach, unless the operator says that
-    /// something else protects N2.
-    #[test]
-    fn an_n2_that_nothing_protects_is_warned_about_2688() {
-        let warning =
-            |addr: &str, external| n2_protection_warning(&addr.parse().unwrap(), external);
-        for reachable in [
-            "0.0.0.0:38412",
-            "10.0.0.5:38412",
-            "[::]:38412",
-            "[fd00::5]:38412",
-        ] {
-            let text = warning(reachable, false).expect(reachable);
-            assert!(text.contains(reachable) && text.contains("IPsec"), "{text}");
-            assert_eq!(warning(reachable, true), None);
-        }
-        for local in ["127.0.0.1:38412", "[::1]:38412", "[::ffff:127.0.0.1]:38412"] {
-            assert_eq!(warning(local, false), None, "{local}");
-        }
-    }
-
-    #[test]
-    fn the_n2_protection_setting_is_read_and_a_misspelt_one_is_refused_2688() {
-        let external = |yaml: &str| {
-            let ngap: NgapYaml = serde_yaml::from_str(yaml).expect("parses");
-            ngap.security.is_some_and(|s| s.external_protection)
-        };
-        assert!(external("{security: {external_protection: true}}"));
-        assert!(!external("{security: {external_protection: false}}"));
-        assert!(!external("{security: {}}"));
-        assert!(!external("{}"));
-        for bad in ["{external_protecton: true}", "{mode: required}"] {
-            let yaml = format!("{{security: {bad}}}");
-            assert!(serde_yaml::from_str::<NgapYaml>(&yaml).is_err(), "{bad}");
-        }
-    }
-
     /// #2685: what the gNBs are told at the stop, and for how long it waits.
     #[test]
     fn the_removal_settings_are_read_and_nonsense_is_refused() {
@@ -2416,6 +2364,25 @@ mod tests {
             err.contains("amf.ngap.sctp") && err.contains("RTO.Max"),
             "{err}"
         );
+    }
+
+    /// #2688: a protection that cannot work stops the start.
+    #[tokio::test]
+    async fn an_ngap_security_that_cannot_work_stops_the_start_2688() {
+        let dir = std::env::temp_dir().join(format!("amfd-n2sec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("amf.yaml");
+        for (security, why) in [
+            ("{mode: required}", "certificate"),
+            ("{mode: requierd}", "requierd"),
+            ("{external_protecton: true}", "external_protecton"),
+        ] {
+            let yaml = format!("amf:\n  ngap:\n    security: {security}\n");
+            std::fs::write(&file, yaml).unwrap();
+            let loaded = AmfApp::new().load_config(file.to_str().unwrap()).await;
+            let err = format!("{:#}", loaded.unwrap_err());
+            assert!(err.contains(why), "{err}");
+        }
     }
 
     /// #1313 review: a config file that does not parse fails startup; a missing one
