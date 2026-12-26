@@ -13,14 +13,14 @@ const ROUTING_BINDING: &str = "3gpp-Sbi-Routing-Binding";
 const CONTEXTS: &str = "/nsmf-pdusession/v1/sm-contexts";
 
 /// An SCP that gives its answers in turn, the last one again and again.
-struct Relay {
+pub(crate) struct Relay {
     _server: SbiServer,
     port: u16,
     got: Arc<Mutex<Vec<SbiRequest>>>,
 }
 
 impl Relay {
-    async fn start(answers: Vec<SbiResponse>) -> Self {
+    pub(crate) async fn start(answers: Vec<SbiResponse>) -> Self {
         let (listener, addr) = bound_listener().into_parts();
         let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
         let got = Arc::new(Mutex::new(Vec::new()));
@@ -41,11 +41,11 @@ impl Relay {
         }
     }
 
-    fn uri(&self) -> String {
+    pub(crate) fn uri(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    fn got(&self) -> Vec<SbiRequest> {
+    pub(crate) fn got(&self) -> Vec<SbiRequest> {
         self.got.lock().unwrap().clone()
     }
 }
@@ -59,16 +59,16 @@ fn through(list: &str, host: &str) -> SbiClient {
     SbiClient::new(config)
 }
 
-fn header(request: &SbiRequest, name: &str) -> Option<String> {
+pub(crate) fn header(request: &SbiRequest, name: &str) -> Option<String> {
     request.http.get_header(name).cloned()
 }
 
-fn problem(status: u16, cause: &str) -> SbiResponse {
+pub(crate) fn problem(status: u16, cause: &str) -> SbiResponse {
     let problem = ProblemDetails::with_status(status.into()).with_cause(cause);
     SbiResponse::with_status(status).with_problem(&problem)
 }
 
-fn of_scp(response: SbiResponse) -> SbiResponse {
+pub(crate) fn of_scp(response: SbiResponse) -> SbiResponse {
     response.with_header("Server", "SCP-scp1.5gc.local")
 }
 

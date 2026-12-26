@@ -656,6 +656,17 @@ impl OverloadRegistry {
         stored
     }
 
+    /// Drop what no longer applies, also of targets that nothing is sent to any more.
+    pub fn forget_expired(&self, now: Instant) {
+        let mut entries = self.entries();
+        entries.retain(|_, of_target| {
+            of_target.retain(|_, entry| entry.expires_at > now);
+            !of_target.is_empty()
+        });
+        let mut traffic = self.traffic.lock().unwrap_or_else(|e| e.into_inner());
+        traffic.retain(|target, _| entries.contains_key(target));
+    }
+
     /// [`Self::decide_for`] a request of the default priority.
     pub fn decide(&self, target: &str, alternate_available: bool, now: Instant) -> SendDecision {
         self.decide_for(target, alternate_available, DEFAULT_PRIORITY, now)

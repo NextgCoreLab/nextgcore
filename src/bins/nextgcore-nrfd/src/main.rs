@@ -10398,6 +10398,19 @@ mod tests {
     // nrfd-05: CCA client-authentication binding (TS 29.510 §6.7.5)
     // -----------------------------------------------------------------
 
+    /// An NF that leaves the discovery to the SCP selects by these only. The SCP asks this
+    /// NRF, and a parameter that it ignores would give a producer that does not fit.
+    #[test]
+    fn every_factor_of_a_delegated_discovery_is_read_2931() {
+        let source = include_str!("main.rs");
+        let handler = source.split("async fn handle_nf_discover").nth(1).unwrap();
+        let handler = handler.split("\n}\n").next().unwrap();
+        for factor in nextgcore_sbi::delegated::Factor::ALL {
+            let read = format!("param(\"{}\")", factor.name());
+            assert!(handler.contains(&read), "{read}");
+        }
+    }
+
     #[test]
     fn test_nrfd_05_verify_cca_binding() {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;

@@ -53,12 +53,12 @@ impl Peer {
     }
 
     /// An NRF that finds these profiles, whatever it is asked.
-    async fn nrf(profiles: serde_json::Value) -> Self {
+    pub(crate) async fn nrf(profiles: serde_json::Value) -> Self {
         let found = serde_json::json!({"validityPeriod": 60, "nfInstances": profiles});
         Self::start(SbiResponse::ok().with_body(found.to_string(), "application/json")).await
     }
 
-    fn uri(&self) -> String {
+    pub(crate) fn uri(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
@@ -134,12 +134,14 @@ impl Scp {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    async fn send(&self, request: SbiRequest) -> SbiResponse {
+    pub(crate) async fn send(&self, request: SbiRequest) -> SbiResponse {
         let mut config = SbiClientConfig::new("127.0.0.1", self.port)
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(Duration::from_secs(5));
         config.sends_learned_binding = false;
         SbiClient::new(config)
+            // Every request gets to the SCP.
+            .without_overload_shedding()
             .send_request(request)
             .await
             .expect("an answer")
@@ -175,7 +177,7 @@ fn discovery(target: &str) -> SbiRequest {
         .with_header("Authorization", "Bearer consumer")
 }
 
-fn udm(port: u16, more: serde_json::Value) -> serde_json::Value {
+pub(crate) fn udm(port: u16, more: serde_json::Value) -> serde_json::Value {
     let mut profile = serde_json::json!({
         "nfInstanceId": "udm-1", "nfType": "UDM", "nfStatus": "REGISTERED",
         "ipv4Addresses": ["127.0.0.1"],

@@ -436,6 +436,42 @@ pub fn mint_cca(
     lifetime_secs: u64,
     chain: &[Vec<u8>],
 ) -> String {
+    sign_cca(
+        key,
+        nf_instance_id,
+        audience.into(),
+        now,
+        lifetime_secs,
+        chain,
+    )
+}
+
+/// The CCA of a request whose producer an SCP is to find: for the NRF, which the SCP asks for
+/// the token, and for the producer (TS 33.501 §13.4.1.3.2).
+pub(crate) fn mint_delegation_cca(
+    key: &p256::ecdsa::SigningKey,
+    nf_instance_id: &str,
+    producer: NfType,
+    chain: &[Vec<u8>],
+) -> String {
+    let audiences = serde_json::json!([NfType::Nrf.to_str(), producer.to_str()]);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let lifetime = CCA_DEFAULT_LIFETIME_SECS;
+    sign_cca(key, nf_instance_id, audiences, now, lifetime, chain)
+}
+
+/// `audience` is a string or an array of them (RFC 7519 §4.1.3).
+fn sign_cca(
+    key: &p256::ecdsa::SigningKey,
+    nf_instance_id: &str,
+    audience: serde_json::Value,
+    now: u64,
+    lifetime_secs: u64,
+    chain: &[Vec<u8>],
+) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     use p256::ecdsa::{signature::Signer, Signature};
@@ -1677,6 +1713,17 @@ impl OAuth2Client {
             now,
             CCA_DEFAULT_LIFETIME_SECS,
             &self.cca_cert_chain,
+        ))
+    }
+
+    /// [`mint_delegation_cca`] of this NF. `None` without a signing key.
+    pub(crate) fn build_delegation_cca(&self, producer: NfType) -> Option<String> {
+        let (key, chain) = (self.cca_signing_key.as_ref()?, &self.cca_cert_chain);
+        Some(mint_delegation_cca(
+            key,
+            &self.nf_instance_id,
+            producer,
+            chain,
         ))
     }
 
