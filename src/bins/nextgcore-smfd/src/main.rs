@@ -5236,11 +5236,7 @@ fn subscription_refusal(
         E::Barred => (403, "SUBSCRIPTION_DENIED", gsm::OPERATOR_DETERMINED_BARRING),
         E::SliceNotSubscribed => (403, "SNSSAI_DENIED", gsm::MISSING_OR_UNKNOWN_DNN_IN_A_SLICE),
         E::DnnNotSubscribed => (403, "DNN_DENIED", gsm::MISSING_OR_UNKNOWN_DNN),
-        E::PduTypeNotSubscribed(cause) => (
-            403,
-            "PDUTYPE_DENIED",
-            cause.unwrap_or(gsm::UNKNOWN_PDU_SESSION_TYPE),
-        ),
+        E::PduTypeNotSubscribed(cause) => (403, "PDUTYPE_DENIED", cause),
         E::NoAddressLeft => return sm_context_shortage_error(psi, pti, reject_to),
         E::IntegrityRateTooLow => (
             403,
@@ -6308,7 +6304,6 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         log::warn!(
             "PDU session type {requested_type:?} refused for DNN {dnn}: {configured:?} configured"
         );
-        let cause = cause.unwrap_or(policy::gsm_cause::UNKNOWN_PDU_SESSION_TYPE);
         let error = "PDUTYPE_NOT_SUPPORTED";
         return sm_context_create_error(403, error, pdu_session_id, pti, cause, reject_to);
     }

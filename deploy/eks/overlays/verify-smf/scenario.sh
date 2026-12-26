@@ -89,7 +89,8 @@
 #   ipv6               #2668  Sessions with an IPv6 prefix, alone or beside an IPv4 address: the same
 #                      #3052  prefix at the PCF, the UPF and in the Router Advertisements to the UE.
 #                             No IPv6 for a DNN without it, nor through a UPF that loses what is for
-#                             the SMF, until a newer one is there.
+#                             the SMF, until a newer one is there. Ethernet and Unstructured are
+#                      #2672  refused as unknown types.
 #
 # These cases check the messages of the SMF. They carry no user traffic but Router Solicitations. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
