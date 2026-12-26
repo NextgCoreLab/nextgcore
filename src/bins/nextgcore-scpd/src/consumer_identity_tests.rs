@@ -1,6 +1,7 @@
 //! Whose access token a Model D request gets: a real SCP server with two
 //! consumers, a stand-in NRF and a stand-in producer that record what they see.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +15,10 @@ use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 use nextgcore_sbi::test_support::bound_listener;
 use p256::ecdsa::SigningKey;
 
-use crate::consumer_identity::{identify, missing_trust_anchors_warning, Policy, Proof, Refusal};
+use crate::consumer_identity::{
+    missing_trust_anchors_warning, Consumer, Policy, Proof, Refusal, Sender,
+};
+use crate::next_hop::{NextHops, Plmn};
 use crate::proxy::{ScpProxy, ScpProxyConfig};
 
 const AMF: &str = "0a000000-0000-4000-8000-000000000001";
@@ -22,6 +26,17 @@ const AMF_2: &str = "0a000000-0000-4000-8000-000000000004";
 const SMF: &str = "0b000000-0000-4000-8000-000000000002";
 const XFCC: &str = "x-forwarded-client-cert";
 const OTHER_SCP: &str = "0c000000-0000-4000-8000-000000000003";
+
+/// The PLMN of the SCP and another one, as the discovery headers have them.
+const OWN_PLMN: &str = r#"[{"mcc":"999","mnc":"70"}]"#;
+const PARTNER_PLMN: &str = r#"[{"mcc":"001","mnc":"01"}]"#;
+const PARTNER_NETWORK: &str = "001-01; src: SEPP-sepp.partner.example";
+
+/// The consumer to request a token for.
+fn identify(request: &SbiRequest, policy: Policy<'_>, now: u64) -> Result<Consumer, Refusal> {
+    let sender = Sender::of(request, policy, true, now).map_err(Refusal::NotShown)?;
+    Ok(sender.consumer(request)?.expect("a token is requested"))
+}
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -101,12 +116,41 @@ impl Pki {
     }
 
     fn cca_with(&self, subject: &str, certified: &str, iat: u64, lifetime: u64) -> String {
+        let nf_type = if certified == SMF { "SMF" } else { "AMF" };
+        self.cca_of_type(subject, (certified, &[nf_type]), iat, lifetime)
+    }
+
+    fn cca_of_type(
+        &self,
+        subject: &str,
+        certified: (&str, &[&str]),
+        iat: u64,
+        lifetime: u64,
+    ) -> String {
+        self.cca_for("NRF", subject, certified, iat, lifetime)
+    }
+
+    fn cca_for(
+        &self,
+        audience: &str,
+        subject: &str,
+        certified: (&str, &[&str]),
+        iat: u64,
+        lifetime: u64,
+    ) -> String {
         use p256::pkcs8::EncodePrivateKey;
         let key = SigningKey::from_slice(&[9u8; 32]).unwrap();
         let pkcs8 = key.to_pkcs8_der().unwrap();
         let certified_key = rcgen::KeyPair::try_from(pkcs8.as_bytes()).unwrap();
-        let leaf = self.sign(Some((certified, &[])), &certified_key);
-        mint_cca(&key, subject, "NRF", iat, lifetime, &[leaf.der().to_vec()])
+        let leaf = self.sign(Some(certified), &certified_key);
+        mint_cca(
+            &key,
+            subject,
+            audience,
+            iat,
+            lifetime,
+            &[leaf.der().to_vec()],
+        )
     }
 
     /// The `x-forwarded-client-cert` value for `<name>.crt`.
@@ -126,6 +170,8 @@ impl Pki {
 #[derive(Default)]
 struct Seen {
     discoveries: AtomicUsize,
+    /// The parameters of each discovery.
+    queries: Mutex<Vec<HashMap<String, String>>>,
     /// The token requests: body and `x-forwarded-client-cert`.
     tokens: Mutex<Vec<(String, Option<String>)>>,
     /// The `Authorization` of each request at the producer.
@@ -167,6 +213,11 @@ impl Net {
     }
 
     async fn start(production: bool, anchors: bool) -> Self {
+        Self::start_in(production, anchors, "scp.5gc.mnc070.mcc999.3gppnetwork.org").await
+    }
+
+    /// `name` tells the SCP its PLMN, if there is one in it.
+    async fn start_in(production: bool, anchors: bool, name: &str) -> Self {
         let pki = Pki::new();
         pki.issue("server", None);
         pki.issue("scp", Some((OTHER_SCP, &["SCP"])));
@@ -233,6 +284,8 @@ impl Net {
                     );
                 }
                 state.discoveries.fetch_add(1, Ordering::SeqCst);
+                let params = request.http.params.clone();
+                state.queries.lock().unwrap().push(params);
                 SbiResponse::ok().with_body(
                     serde_json::json!({
                         "validityPeriod": 3600,
@@ -262,6 +315,7 @@ impl Net {
         let proxy = Arc::new(ScpProxy::new(ScpProxyConfig {
             nrf_uri: Some(format!("http://127.0.0.1:{nrf_port}")),
             nf_instance_id: Some("this-scp".into()),
+            next_hops: NextHops::new(SbiProfile::Dev, Vec::new(), name, None, &[]).unwrap(),
             cca_trust_anchors: if anchors { pki.anchors() } else { None },
             sbi_profile: if production {
                 SbiProfile::Production
@@ -323,6 +377,32 @@ impl Net {
         assert_eq!(self.seen.counts(), before, "{why}: nobody may be asked");
     }
 
+    /// Like [`Self::assert_refused`], for a request that needs no token.
+    fn assert_no_discovery(
+        &self,
+        response: &SbiResponse,
+        before: (usize, usize, usize),
+        why: &str,
+    ) -> String {
+        assert_eq!(response.status, 400, "{why}: {:?}", response.http.content);
+        let problem: serde_json::Value = response.json_body().unwrap();
+        assert_eq!(problem["cause"], "INVALID_CLIENT", "{why}");
+        let server = response.http.get_header("Server").map(String::as_str);
+        assert_eq!(server, Some("SCP-scp.5gc.local"), "{why}");
+        assert_eq!(self.seen.counts(), before, "{why}: nobody may be asked");
+        let detail = problem["detail"].as_str().unwrap().to_string();
+        for value in [AMF, AMF_2, SMF, "001", "999"] {
+            assert!(!detail.contains(value), "{why}: {detail}");
+        }
+        detail
+    }
+
+    /// The parameters of the last discovery.
+    fn last_query(&self) -> HashMap<String, String> {
+        let queries = self.seen.queries.lock().unwrap();
+        queries.last().cloned().expect("a discovery")
+    }
+
     fn bearer(response: &SbiResponse) -> String {
         assert_eq!(response.status, 200, "{:?}", response.http.content);
         response.http.content.clone().unwrap_or_default()
@@ -340,6 +420,55 @@ fn request(id: &str, nf_type: &str) -> SbiRequest {
         .with_header(discovery_header::TARGET_NF_TYPE, "UDM")
         .with_header(discovery_header::REQUESTER_NF_TYPE, nf_type)
         .with_header(discovery_header::REQUESTER_NF_INSTANCE_ID, id)
+}
+
+/// The request with an access token that serves, so that the SCP requests none.
+fn with_own_token(request: SbiRequest) -> SbiRequest {
+    use base64::Engine;
+    let claims = serde_json::json!({
+        "iss": "nrf", "sub": "any", "aud": "UDM", "scope": "nudm-uecm", "exp": now() + 300,
+    });
+    let part = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
+    let token = format!(
+        "Bearer {}.{}.c2ln",
+        part(r#"{"alg":"ES256"}"#),
+        part(&claims.to_string())
+    );
+    request.with_header("Authorization", token)
+}
+
+/// The ways to a discovery: with the discovery headers alone, with a routing binding, with
+/// a target that is down, and for a default subscription. `needs_token`: without a token of
+/// its own.
+fn ways(request: &SbiRequest, needs_token: bool) -> Vec<(&'static str, SbiRequest)> {
+    let request = if needs_token {
+        request.clone()
+    } else {
+        with_own_token(request.clone())
+    };
+    let mut ways = vec![
+        ("discovery", request.clone()),
+        (
+            "binding",
+            request
+                .clone()
+                .with_header("3gpp-Sbi-Routing-Binding", "bl=nf-instance; nfinst=udm-1"),
+        ),
+        (
+            "target",
+            request
+                .clone()
+                .with_header(custom_header::TARGET_APIROOT, "https://127.0.0.1:1"),
+        ),
+    ];
+    if !needs_token {
+        let mut notification = request
+            .with_header("3gpp-Sbi-Discovery-notification-type", "N1_MESSAGES")
+            .with_header("3gpp-Sbi-Discovery-n1-msg-class", "5GMM");
+        notification.header.uri = "/scp-default-sub-notify-uri".to_string();
+        ways.push(("default subscription", notification));
+    }
+    ways
 }
 
 fn with_cca(request: SbiRequest, cca: &str) -> SbiRequest {
@@ -466,12 +595,14 @@ async fn a_request_without_the_consumers_identity_is_400() {
             request(AMF, "NONSENSE"),
         ),
     ] {
-        let response = net.send("", with_cca(request, &cca)).await;
-        assert_eq!(response.status, 400);
-        let problem: serde_json::Value = response.json_body().unwrap();
-        assert_eq!(problem["cause"], "MISSING_ACCESS_TOKEN_INFO");
-        assert_eq!(problem["invalidParams"][0]["param"], header);
-        assert_eq!(net.seen.counts(), (0, 0, 0));
+        for sent in [with_cca(request.clone(), &cca), request] {
+            let response = net.send("", sent).await;
+            assert_eq!(response.status, 400);
+            let problem: serde_json::Value = response.json_body().unwrap();
+            assert_eq!(problem["cause"], "MISSING_ACCESS_TOKEN_INFO");
+            assert_eq!(problem["invalidParams"][0]["param"], header);
+            assert_eq!(net.seen.counts(), (0, 0, 0));
+        }
     }
 }
 
@@ -534,17 +665,9 @@ async fn a_request_relayed_by_a_sepp_needs_a_verified_assertion() {
     assert_eq!(tokens[0].1, None);
 
     // A token that the consumer sent and that serves goes on, and none is requested.
-    use base64::Engine;
-    let claims = serde_json::json!({
-        "iss": "nrf", "sub": AMF, "aud": "UDM", "scope": "nudm-uecm", "exp": now() + 300,
-    });
-    let part = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text);
-    let own = format!(
-        "Bearer {}.{}.c2ln",
-        part(r#"{"alg":"ES256"}"#),
-        part(&claims.to_string())
-    );
-    let sent = request(SMF, "SEPP").with_header("Authorization", own.as_str());
+    let sent = with_own_token(request(SMF, "SEPP"))
+        .with_header(custom_header::ORIGINATING_NETWORK_ID, PARTNER_NETWORK);
+    let own = sent.http.get_header("Authorization").cloned().unwrap();
     assert_eq!(Net::bearer(&net.send("sepp", sent).await), own);
     assert_eq!(net.seen.tokens.lock().unwrap().len(), 1);
 }
@@ -561,10 +684,13 @@ fn a_relays_certificate_is_no_proof_under_dev() {
             production: false,
             cca_trust_anchors: None,
         };
-        assert!(matches!(
-            identify(&request, policy, now()),
-            Err(Refusal::NotShown(_))
-        ));
+        match Sender::of(&request, policy, true, now()) {
+            Err(_) => assert_eq!(relay, "SCP"),
+            Ok(sender) => {
+                assert_eq!((relay, &sender), ("SEPP", &Sender::OtherPlmn));
+                assert!(matches!(sender.consumer(&request), Ok(None)), "no token");
+            }
+        }
     }
 }
 
@@ -729,4 +855,414 @@ fn the_startup_warning_says_what_happens_without_trust_anchors() {
     assert!(production.contains("will be refused"), "{production}");
     let dev = missing_trust_anchors_warning(false, false).unwrap();
     assert!(dev.contains("the NRF alone decides"), "{dev}");
+}
+
+/// Whatever the way to a discovery: the headers about the requester say what the client
+/// certificate shows, or nobody is asked anything.
+#[tokio::test]
+async fn a_discovery_is_for_the_nf_that_sent_the_request_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("smf", Some((SMF, &["SMF"])));
+    net.pki.issue("nobody", None);
+    let good = request(SMF, "SMF").with_header(discovery_header::REQUESTER_PLMN_LIST, OWN_PLMN);
+    for needs_token in [true, false] {
+        for (way, sent) in ways(&good, needs_token) {
+            let status = net.send("smf", sent).await.status;
+            // The producer has no default subscription.
+            let expected = if way == "default subscription" {
+                400
+            } else {
+                200
+            };
+            assert_eq!(status, expected, "{way}");
+        }
+    }
+    let queries = net.seen.queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 3, "one each but for the target: {queries:?}");
+    for query in queries {
+        assert_eq!(query["requester-nf-instance-id"], SMF);
+        assert_eq!(query["requester-nf-type"], "SMF");
+        assert_eq!(query["requester-plmn-list"], OWN_PLMN);
+    }
+
+    let before = net.seen.counts();
+    let both = r#"[{"mcc":"999","mnc":"70"},{"mcc":"001","mnc":"01"}]"#;
+    let foreign_cca = net.pki.cca(AMF);
+    let wrong = [
+        ("smf", discovery_header::REQUESTER_NF_INSTANCE_ID, AMF),
+        ("smf", discovery_header::REQUESTER_NF_TYPE, "AMF"),
+        ("smf", discovery_header::REQUESTER_PLMN_LIST, PARTNER_PLMN),
+        ("smf", discovery_header::REQUESTER_PLMN_LIST, both),
+        ("smf", discovery_header::REQUESTER_PLMN_LIST, "[]"),
+        ("smf", discovery_header::REQUESTER_PLMN_LIST, "999-70"),
+        (
+            "smf",
+            discovery_header::REQUESTER_PLMN_LIST,
+            r#"[{"mcc":"9"}]"#,
+        ),
+        ("smf", custom_header::CLIENT_CREDENTIALS, &foreign_cca),
+        // These have a good request, over a connection that does not show the consumer.
+        ("scp", "accept", "application/json"),
+        ("nobody", "accept", "application/json"),
+    ];
+    for (cert, header, value) in wrong {
+        let mut sent = good.clone();
+        sent.http.set_header(header, value);
+        for (way, sent) in ways(&sent, true) {
+            let response = net.send(cert, sent).await;
+            net.assert_refused(&response, before, &format!("{way}, {cert}, {header}"));
+        }
+        for (way, sent) in ways(&sent, false) {
+            let response = net.send(cert, sent).await;
+            let why = format!("{way}, {cert}, {header}");
+            let detail = net.assert_no_discovery(&response, before, &why);
+            assert!(
+                !header.contains("requester") || detail.contains(header),
+                "{why}"
+            );
+        }
+    }
+}
+
+/// What the request does not say about its sender, the SCP adds.
+#[tokio::test]
+async fn the_nrf_learns_the_requester_that_is_not_named_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("both", Some((SMF, &["AMF", "SMF"])));
+    let bare = with_own_token(SbiRequest::get("/nudm-uecm/v1/registrations"));
+    let bound = bare
+        .clone()
+        .with_header("3gpp-Sbi-Routing-Binding", "bl=nf-instance; nfinst=udm-1");
+    for (agent, nf_type) in [("SMF-1 x", "SMF"), ("PCF-1", "AMF"), ("curl/8", "AMF")] {
+        let sent = bound.clone().with_header("User-Agent", agent);
+        assert_eq!(net.send("both", sent).await.status, 200);
+        let query = net.last_query();
+        assert_eq!(query["requester-nf-instance-id"], SMF);
+        assert_eq!(query["requester-nf-type"], nf_type, "{agent}");
+        assert_eq!(query.get("requester-plmn-list"), None);
+    }
+
+    // An assertion behind another SCP does the same.
+    let sent = with_cca(bound, &net.pki.cca(AMF));
+    assert_eq!(net.send("scp", sent).await.status, 200);
+    assert_eq!(net.last_query()["requester-nf-instance-id"], AMF);
+    assert_eq!(net.last_query()["requester-nf-type"], "AMF");
+
+    // The NF type is mandatory with delegated discovery (TS 29.500 §6.10.3.2).
+    let before = net.seen.counts();
+    let untyped = bare.with_header(discovery_header::TARGET_NF_TYPE, "UDM");
+    let response = net.send("both", untyped).await;
+    assert_eq!(response.status, 400);
+    let problem: serde_json::Value = response.json_body().unwrap();
+    assert_eq!(problem["cause"], "MANDATORY_IE_MISSING");
+    assert_eq!(net.seen.counts(), before);
+}
+
+/// A discovery result that is cached for one NF serves no request that names it without
+/// proof.
+#[tokio::test]
+async fn a_cached_discovery_needs_the_same_requester_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("amf", Some((AMF, &["AMF"])));
+    net.pki.issue("smf", Some((SMF, &["SMF"])));
+    net.pki.issue("sepp", Some((OTHER_SCP, &["SEPP"])));
+    let sent = with_own_token(request(AMF, "AMF"));
+    for _ in 0..2 {
+        Net::bearer(&net.send("amf", sent.clone()).await);
+        assert_eq!(net.seen.counts().0, 1, "one query for both");
+    }
+    let before = net.seen.counts();
+    let response = net.send("smf", sent.clone()).await;
+    net.assert_no_discovery(&response, before, "cached for the AMF");
+
+    // An NF of another PLMN with the same instance ID and NF type: a query of its own, the
+    // result of which serves none of the NFs here.
+    let foreign = sent
+        .clone()
+        .with_header(custom_header::ORIGINATING_NETWORK_ID, PARTNER_NETWORK);
+    for _ in 0..2 {
+        Net::bearer(&net.send("sepp", foreign.clone()).await);
+        assert_eq!(net.seen.counts().0, 2);
+        assert_eq!(net.last_query()["requester-plmn-list"], PARTNER_PLMN);
+    }
+    Net::bearer(&net.send("amf", sent).await);
+    assert_eq!(net.seen.counts().0, 2, "still its own result");
+}
+
+/// Behind a SEPP the other PLMN has authenticated the consumer (TS 33.501 §13.4.1.5.3.3):
+/// the PLMN is checked, and no token is requested.
+#[tokio::test]
+async fn a_consumer_of_another_plmn_is_known_by_its_plmn_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("sepp", Some((OTHER_SCP, &["SEPP"])));
+    net.pki.issue("mixed", Some((OTHER_SCP, &["SEPP", "SCP"])));
+    let network = custom_header::ORIGINATING_NETWORK_ID;
+    let plmns = discovery_header::REQUESTER_PLMN_LIST;
+    let foreign = request(AMF, "AMF").with_header(network, PARTNER_NETWORK);
+
+    for (own_token, sent) in [
+        (false, foreign.clone()),
+        (true, with_own_token(foreign.clone())),
+    ] {
+        let answer = Net::bearer(&net.send("sepp", sent).await);
+        assert_eq!(answer.is_empty(), !own_token, "its own token goes on");
+    }
+    let query = net.last_query();
+    assert_eq!(query["requester-nf-instance-id"], AMF);
+    assert_eq!(query["requester-nf-type"], "AMF");
+    assert_eq!(query["requester-plmn-list"], PARTNER_PLMN);
+    let stated = foreign.clone().with_header(plmns, PARTNER_PLMN);
+    Net::bearer(&net.send("sepp", stated).await);
+    assert!(net.seen.tokens.lock().unwrap().is_empty(), "no token");
+
+    let before = net.seen.counts();
+    let expired = net.pki.cca_with(AMF, AMF, now() - 600, 300);
+    for (cert, header, value) in [
+        ("sepp", network, ""),
+        ("sepp", network, "999-70"),
+        ("sepp", network, "001-01, 999-70"),
+        ("sepp", network, "001-01-00000000001"),
+        ("sepp", network, "partner"),
+        ("sepp", plmns, OWN_PLMN),
+        ("sepp", custom_header::CLIENT_CREDENTIALS, &expired),
+        // A certificate that also names an SCP is that of an SCP.
+        ("mixed", "accept", "application/json"),
+        ("scp", "accept", "application/json"),
+    ] {
+        let mut sent = foreign.clone();
+        sent.http.set_header(header, value);
+        for (way, sent) in ways(&sent, true) {
+            let response = net.send(cert, sent).await;
+            net.assert_refused(
+                &response,
+                before,
+                &format!("{way}, {cert}, {header} {value}"),
+            );
+        }
+        for (way, sent) in ways(&sent, false) {
+            let response = net.send(cert, sent).await;
+            let why = format!("{way}, {cert}, {header} {value}");
+            net.assert_no_discovery(&response, before, &why);
+        }
+    }
+
+    // With an assertion that verifies, the consumer gets a token, and its PLMN is still
+    // that of the SEPP's header.
+    let sent = with_cca(foreign.clone(), &net.pki.cca(AMF));
+    let answer = Net::bearer(&net.send("sepp", sent.clone()).await);
+    assert!(answer.contains("secret-token-"), "{answer}");
+    let before = net.seen.counts();
+    let response = net.send("sepp", sent.with_header(plmns, OWN_PLMN)).await;
+    net.assert_refused(&response, before, "an assertion shows no PLMN");
+}
+
+/// Over a SEPP the other values that tell the network of a requester must fit it too.
+#[tokio::test]
+async fn a_consumer_behind_a_sepp_names_no_other_network_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("sepp", Some((OTHER_SCP, &["SEPP"])));
+    net.pki.issue("amf", Some((AMF, &["AMF"])));
+    let of = |factor: &str| format!("{}{factor}", discovery_header::PREFIX);
+    let (fqdn, snpns) = (of("requester-nf-instance-fqdn"), of("requester-snpn-list"));
+    let snpn = r#"[{"mcc":"999","mnc":"70","nid":"00000000001"}]"#;
+    let own_name = "amf.5gc.mnc070.mcc999.3gppnetwork.org";
+    let partner_name = "amf.5gc.mnc001.mcc001.3gppnetwork.org";
+    let plain = with_own_token(request(AMF, "AMF"));
+    let verified = with_cca(plain.clone(), &net.pki.cca(AMF));
+    let network = |request: &SbiRequest| {
+        request
+            .clone()
+            .with_header(custom_header::ORIGINATING_NETWORK_ID, PARTNER_NETWORK)
+    };
+
+    for sent in [network(&plain), network(&verified)] {
+        for name in [
+            partner_name,
+            "amf.partner.example",
+            "AMF.5GC.MNC001.MCC001.3gppnetwork.org.",
+        ] {
+            let response = net
+                .send("sepp", sent.clone().with_header(&fqdn, name))
+                .await;
+            assert_eq!(response.status, 200, "{name}");
+            // The second time the result is cached: the requester is the same.
+            let queries = net.seen.queries.lock().unwrap();
+            assert!(queries
+                .iter()
+                .any(|q| q["requester-nf-instance-fqdn"] == name));
+        }
+    }
+
+    let before = net.seen.counts();
+    for (sent, with_network) in [
+        (network(&plain), true),
+        (network(&verified), true),
+        (verified.clone(), false),
+    ] {
+        let mut wrong = vec![
+            (&snpns, snpn),
+            (&fqdn, own_name),
+            (&fqdn, "amf.mnc070.mcc999.pub.3gppnetwork.org"),
+            // The SCP is scp.5gc.local.
+            (&fqdn, "amf.5gc.local"),
+            (&fqdn, "SCP.5gc.local."),
+        ];
+        if !with_network {
+            wrong.push((&fqdn, partner_name));
+        }
+        for (header, value) in wrong {
+            let response = net
+                .send("sepp", sent.clone().with_header(header, value))
+                .await;
+            let detail = net.assert_no_discovery(&response, before, value);
+            assert!(detail.contains(header.as_str()), "{detail}");
+        }
+    }
+
+    // Those of an NF here go to the NRF as sent.
+    let sent = plain
+        .with_header(&fqdn, "amf.5gc.local")
+        .with_header(&snpns, snpn);
+    assert_eq!(net.send("amf", sent).await.status, 200);
+    assert_eq!(net.last_query()["requester-snpn-list"], snpn);
+}
+
+/// An assertion can be for the producer alone. Next to the certificate of the consumer
+/// it goes on, but it shows nobody to this SCP.
+#[tokio::test]
+async fn an_assertion_for_the_producer_is_no_proof_here_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("amf", Some((AMF, &["AMF"])));
+    let cca = |of: &str| net.pki.cca_for("UDM", of, (of, &["AMF"]), now(), 300);
+    let sent = with_cca(request(AMF, "AMF"), &cca(AMF));
+    let response = net.send("amf", with_own_token(sent.clone())).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(net.seen.counts(), (1, 0, 1));
+
+    let before = net.seen.counts();
+    let response = net.send("amf", sent.clone()).await;
+    net.assert_refused(&response, before, "the NRF has to accept it for a token");
+    let response = net.send("scp", with_own_token(sent)).await;
+    net.assert_no_discovery(&response, before, "behind an SCP");
+    let other = with_own_token(with_cca(request(AMF, "AMF"), &cca(AMF_2)));
+    let response = net.send("amf", other).await;
+    net.assert_no_discovery(&response, before, "of another NF");
+}
+
+/// Without its own PLMNs the SCP cannot check the one of a requester. Production refuses
+/// and names the setting, dev goes on.
+#[tokio::test]
+async fn an_scp_without_its_plmn_checks_no_requester_plmn_2931() {
+    for production in [true, false] {
+        let net = Net::start_in(production, true, "scp").await;
+        net.pki.issue("amf", Some((AMF, &["AMF"])));
+        net.pki.issue("sepp", Some((OTHER_SCP, &["SEPP"])));
+        let plain = with_cca(request(AMF, "AMF"), &net.pki.cca(AMF));
+        Net::bearer(&net.send("amf", plain.clone()).await);
+        let before = net.seen.counts();
+        let listed =
+            with_own_token(plain).with_header(discovery_header::REQUESTER_PLMN_LIST, PARTNER_PLMN);
+        let relayed = with_own_token(request(AMF, "AMF"))
+            .with_header(custom_header::ORIGINATING_NETWORK_ID, PARTNER_NETWORK);
+        for (cert, sent) in [("amf", listed), ("sepp", relayed)] {
+            let response = net.send(cert, sent).await;
+            if production {
+                let detail = net.assert_no_discovery(&response, before, cert);
+                assert!(detail.contains("scp.plmn_ids (--plmn-id"), "{detail}");
+            } else {
+                assert_eq!(response.status, 200, "{cert}");
+                assert_eq!(net.last_query()["requester-plmn-list"], PARTNER_PLMN);
+            }
+        }
+    }
+}
+
+/// The NF type of a consumer behind another SCP is in the certificate that signed its
+/// assertion, and the assertion may live as long as at the NRF.
+#[tokio::test]
+async fn an_assertion_shows_the_nf_type_and_is_short_lived_2931() {
+    for production in [true, false] {
+        let net = Net::start(production, true).await;
+        let cca =
+            |types: &[&str], lifetime| net.pki.cca_of_type(AMF, (AMF, types), now(), lifetime);
+        let sent = |cca: String| with_own_token(with_cca(request(AMF, "AMF"), &cca));
+        assert_eq!(net.send("scp", sent(cca(&["AMF"], 600))).await.status, 200);
+        let before = net.seen.counts();
+        for (why, cca) in [
+            ("another NF type", cca(&["SMF"], 300)),
+            ("over the lifetime", cca(&["AMF"], 601)),
+        ] {
+            let response = net.send("scp", sent(cca)).await;
+            net.assert_no_discovery(&response, before, why);
+        }
+        let response = net.send("scp", sent(cca(&[], 300))).await;
+        if production {
+            net.assert_no_discovery(&response, before, "no NF type");
+        } else {
+            assert_eq!(response.status, 200, "dev");
+        }
+    }
+}
+
+/// Dev without any proof: the claims are used, also next to an assertion that this SCP
+/// cannot verify, which must fit them.
+#[tokio::test]
+async fn dev_uses_the_claims_for_a_discovery_2931() {
+    let net = Net::dev(false).await;
+    let sent = with_own_token(request(AMF, "AMF"));
+    Net::bearer(&net.send("", sent.clone()).await);
+    assert_eq!(net.last_query()["requester-nf-instance-id"], AMF);
+    Net::bearer(
+        &net.send("", with_cca(sent.clone(), &net.pki.cca(AMF)))
+            .await,
+    );
+    let relayed = sent
+        .clone()
+        .with_header(custom_header::ORIGINATING_NETWORK_ID, PARTNER_NETWORK);
+    Net::bearer(&net.send("", relayed).await);
+    assert_eq!(net.last_query()["requester-plmn-list"], PARTNER_PLMN);
+
+    let before = net.seen.counts();
+    let response = net.send("", with_cca(sent, &net.pki.cca(SMF))).await;
+    net.assert_no_discovery(&response, before, "an assertion of somebody else");
+}
+
+/// A request that names its target and claims nothing gets there without any proof. When
+/// the target is down, no other producer is asked for.
+#[tokio::test]
+async fn a_named_target_needs_no_identity_2931() {
+    let net = Net::production(true).await;
+    net.pki.issue("smf", Some((SMF, &["SMF"])));
+    let down = with_own_token(SbiRequest::get("/nudm-uecm/v1/registrations"))
+        .with_header(custom_header::TARGET_APIROOT, "https://127.0.0.1:1")
+        .with_header("3gpp-Sbi-Routing-Binding", "bl=nf-instance; nfinst=udm-1");
+    assert_eq!(net.send("scp", down.clone()).await.status, 504);
+    assert_eq!(net.seen.counts(), (0, 0, 0));
+    // A known consumer gets the producer of the binding.
+    assert_eq!(net.send("smf", down.clone()).await.status, 200);
+    assert_eq!(net.seen.counts(), (1, 0, 1));
+
+    let claims = down.with_header(discovery_header::REQUESTER_NF_TYPE, "SMF");
+    let response = net.send("scp", claims).await;
+    net.assert_no_discovery(&response, (1, 0, 1), "a claim without proof");
+}
+
+#[test]
+fn a_network_id_names_one_plmn_2931() {
+    let own = Plmn::parse("001:01").unwrap();
+    for (value, expected) in [
+        ("001-01", Some("01")),
+        (" 001-001 ;src: SEPP-a", Some("001")),
+        ("001-01-00000000001", None),
+        ("001-01,001-01", None),
+        ("00101", None),
+        ("", None),
+    ] {
+        let network = Plmn::of_network_id(value);
+        assert_eq!(network.is_some(), expected.is_some(), "{value}");
+        if let Some((plmn, id)) = network {
+            assert_eq!(plmn, own);
+            assert_eq!(id["mnc"], expected.unwrap(), "the digits as sent");
+        }
+    }
 }

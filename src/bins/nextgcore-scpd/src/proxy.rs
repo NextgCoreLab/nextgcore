@@ -43,7 +43,7 @@ use crate::access_token::consumer_token_serves;
 use crate::binding::{binding_queries, set_query, Members, ProducerQuery, MAX_QUERIES};
 use crate::cache::BoundedCache;
 use crate::circuit_breaker::{Admission, CircuitBreaker};
-use crate::consumer_identity::{identify, Consumer, Policy, Refusal};
+use crate::consumer_identity::{claimed_consumer, Consumer, Own, Policy, Refusal, Sender};
 use crate::location::absolute_location;
 use crate::next_hop::{NextHop, NextHops, NoSepp, Plmn};
 use crate::sbi_path::{
@@ -279,8 +279,14 @@ impl ApiRoot {
 #[derive(Clone)]
 struct TokenGrant {
     /// The NF Service Consumer that sent the request, as established by
-    /// [`identify`].
+    /// [`Sender::of`].
     consumer: Consumer,
+    wanted: WantedToken,
+}
+
+/// What a request needs an access token for.
+#[derive(Clone)]
+struct WantedToken {
     /// NF type of the discovered producer: the token's `targetNfType`.
     target_nf_type: NfType,
     /// `3gpp-Sbi-Access-Scope` when the consumer sent it, else the scope the
@@ -288,11 +294,12 @@ struct TokenGrant {
     scope: String,
 }
 
-/// The answer to a Model D request whose consumer was not accepted
-/// (TS 29.500 §6.10.11.2.2): 400 `MISSING_ACCESS_TOKEN_INFO` naming the header
-/// when the request does not say who the consumer is, 403 `ACCESS_TOKEN_DENIED`
-/// when it says so without proof.
-fn identity_refusal_response(refusal: &Refusal) -> SbiResponse {
+/// The answer to a request with delegated discovery whose consumer was not accepted. For a
+/// request that needs a token (TS 29.500 §6.10.11.2.2): 400 `MISSING_ACCESS_TOKEN_INFO`
+/// naming the header when the request does not say who the consumer is, 403
+/// `ACCESS_TOKEN_DENIED` when it says so without proof. For any other: 400
+/// `INVALID_CLIENT`, as an NRF answers it (TS 29.510 Table 6.2.3.2.3.1-3).
+fn identity_refusal_response(refusal: &Refusal, needs_token: bool) -> SbiResponse {
     match refusal {
         Refusal::MissingInfo { header, reason } => {
             let mut problem = ProblemDetails::with_status(400)
@@ -308,6 +315,12 @@ fn identity_refusal_response(refusal: &Refusal) -> SbiResponse {
             }]);
             SbiResponse::with_status(400).with_problem(&problem)
         }
+        Refusal::NotShown(why) if !needs_token => problem_response(
+            400,
+            "Bad Request",
+            &format!("SCP did not ask for a producer for the consumer: {why}"),
+            "INVALID_CLIENT",
+        ),
         Refusal::NotShown(why) => problem_response(
             403,
             "Forbidden",
@@ -940,15 +953,18 @@ fn nrf_refusal_response(answer: &SbiResponse) -> SbiResponse {
 }
 
 /// The queries for the producers that the `3gpp-Sbi-Routing-Binding` of a request names,
-/// none without one.
-fn queries_of_binding(request: &SbiRequest) -> Vec<ProducerQuery> {
+/// none without one. `factors` are the discovery factors of the request.
+fn queries_of_binding(
+    request: &SbiRequest,
+    factors: &BTreeMap<String, String>,
+) -> Vec<ProducerQuery> {
     let Some(binding) = request.http.routing_binding() else {
         return Vec::new();
     };
     let (service, _) = requested_service_and_version(request);
     binding_queries(
         binding,
-        &discovery_factors(&request.http),
+        factors,
         service.as_deref(),
         request.http.get_header("User-Agent").map(String::as_str),
     )
@@ -1385,22 +1401,14 @@ impl ScpProxy {
         client
     }
 
-    /// The access token to request for a request to a producer, whichever way the
+    /// The access token that a request to a producer needs, whichever way the
     /// producer was found (TS 29.500 §6.10.11.2.1).
     ///
     /// `Ok(None)` when the SCP requests none, and an `Authorization` header goes on
     /// as received: the consumer's token serves, this SCP has no NRF, or the request
     /// does not have what a consumer adds for the SCP to request one (the target and
     /// requester NF types).
-    ///
-    /// The token is always requested for the consumer that sent the request, never
-    /// for the SCP, so the consumer must be established first: `Err` is the refusal
-    /// to answer with, before the NRF or a producer is asked anything.
-    fn token_grant(&self, request: &SbiRequest) -> Result<Option<TokenGrant>, Refusal> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(u64::MAX);
+    fn wanted_token(&self, request: &SbiRequest, now: u64) -> Result<Option<WantedToken>, Refusal> {
         if self.oauth2.is_none() || consumer_token_serves(request, now) {
             return Ok(None);
         }
@@ -1435,21 +1443,67 @@ impl ScpProxy {
             return Ok(None);
         }
 
+        Ok(Some(WantedToken {
+            target_nf_type,
+            scope,
+        }))
+    }
+
+    /// Establish who sent a request that needs a token or a discovery, before the NRF or a
+    /// producer is asked anything. Both are for that NF, never for the SCP or for whom
+    /// the request names without proof. `Err` is the refusal.
+    ///
+    /// `discovery` are the discovery factors. They come back with the requester that is
+    /// shown. `by_binding`: the routing binding says what to ask for, so the request need
+    /// not name its NF type.
+    fn check_sender(
+        &self,
+        request: &SbiRequest,
+        now: u64,
+        wanted: Option<WantedToken>,
+        discovery: Option<&mut BTreeMap<String, String>>,
+        by_binding: bool,
+    ) -> Result<Option<TokenGrant>, Refusal> {
+        if wanted.is_none() && discovery.is_none() {
+            return Ok(None);
+        }
+        let production = self.config.sbi_profile.is_production();
         let policy = Policy {
-            production: self.config.sbi_profile.is_production(),
+            production,
             cca_trust_anchors: self.config.cca_trust_anchors.as_deref(),
         };
-        match identify(request, policy, now) {
-            Ok(consumer) => Ok(Some(TokenGrant {
-                consumer,
-                target_nf_type,
-                scope,
-            })),
-            Err(refusal) => {
-                log::warn!("SCP: request refused, no access token requested: {refusal:?}");
-                Err(refusal)
+        let sender = Sender::of(request, policy, wanted.is_some(), now).map_err(|why| {
+            // A request that does not say who it is from is told that first.
+            match claimed_consumer(request) {
+                Err(missing) if wanted.is_some() => missing,
+                _ => Refusal::NotShown(why),
             }
+        })?;
+        let grant = match wanted {
+            Some(wanted) => sender
+                .consumer(request)?
+                .map(|consumer| TokenGrant { consumer, wanted }),
+            None => None,
+        };
+        if let Some(factors) = discovery {
+            let own = Own {
+                next_hops: &self.config.next_hops,
+                fqdn: &self.config.own_fqdn,
+                production,
+            };
+            sender.check_requester(request, factors, by_binding, own)?;
         }
+        Ok(grant)
+    }
+
+    /// Log a refusal of [`Self::check_sender`] and answer with it.
+    fn refuse_sender(&self, refusal: &Refusal, needs_token: bool) -> SbiResponse {
+        if needs_token {
+            log::warn!("SCP: request refused, no access token requested: {refusal:?}");
+        } else {
+            log::warn!("SCP: request refused, no discovery: {refusal:?}");
+        }
+        self.stamp_server(identity_refusal_response(refusal, needs_token))
     }
 
     /// The producer's access token for `grant`. The cache serves only a consumer
@@ -1459,14 +1513,14 @@ impl ScpProxy {
         oauth2: &OAuth2Client,
         grant: &TokenGrant,
     ) -> Result<String, SbiError> {
-        let (consumer, target) = (&grant.consumer.token, grant.target_nf_type);
+        let (consumer, target) = (&grant.consumer.token, grant.wanted.target_nf_type);
         if grant.consumer.may_use_cached_token() {
             oauth2
-                .get_token_on_behalf_of(consumer, target, &grant.scope)
+                .get_token_on_behalf_of(consumer, target, &grant.wanted.scope)
                 .await
         } else {
             oauth2
-                .request_token_on_behalf_of(consumer, target, &grant.scope)
+                .request_token_on_behalf_of(consumer, target, &grant.wanted.scope)
                 .await
                 .map(|response| response.access_token)
         }
@@ -1527,9 +1581,10 @@ impl ScpProxy {
             };
         }
 
-        if !queries_of_binding(request).is_empty() {
+        let factors = discovery_factors(&request.http);
+        if !queries_of_binding(request, &factors).is_empty() {
             RouteDecision::Binding
-        } else if !discovery_factors(&request.http).is_empty() {
+        } else if !factors.is_empty() {
             RouteDecision::Discover
         } else {
             RouteDecision::Reject
@@ -2001,7 +2056,11 @@ impl ScpProxy {
                 // fleet's tokens.
                 if grant.consumer.may_use_cached_token() {
                     oauth2
-                        .invalidate_token(&grant.consumer.token, grant.target_nf_type, &grant.scope)
+                        .invalidate_token(
+                            &grant.consumer.token,
+                            grant.wanted.target_nf_type,
+                            &grant.wanted.scope,
+                        )
                         .await;
                 }
                 match Self::delegated_token(oauth2, grant).await {
@@ -2293,6 +2352,10 @@ impl ScpProxy {
             return rejection;
         }
 
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(u64::MAX);
         match self.route(&request) {
             // scpd-#210: a notification goes straight to its callback URI — no
             // discovery query, and no token (`grant: None`), because
@@ -2323,6 +2386,12 @@ impl ScpProxy {
             }
             // No token either: a default subscription is a callback too.
             RouteDecision::DefaultSubscription => {
+                let mut factors = discovery_factors(&request.http);
+                if let Err(refusal) =
+                    self.check_sender(&request, now, None, Some(&mut factors), false)
+                {
+                    return self.refuse_sender(&refusal, false);
+                }
                 if let Some(scp) = self.config.next_hops.selecting_scp() {
                     return self.delegate(&request, scp, None).await;
                 }
@@ -2341,7 +2410,7 @@ impl ScpProxy {
                     }
                 };
                 let query = ProducerQuery {
-                    factors: discovery_factors(&request.http),
+                    factors,
                     members: Members::default(),
                     subscription: Some(subscription),
                 };
@@ -2353,13 +2422,30 @@ impl ScpProxy {
             | RouteDecision::Discover) => {
                 // Who sent the request is settled first: a refused consumer costs
                 // no NRF request and learns nothing about the producers.
-                let grant = match self.token_grant(&request) {
-                    Ok(grant) => grant,
-                    Err(refusal) => return self.stamp_server(identity_refusal_response(&refusal)),
+                let wanted = match self.wanted_token(&request, now) {
+                    Ok(wanted) => wanted,
+                    Err(refusal) => return self.refuse_sender(&refusal, true),
                 };
                 let named = match decision {
                     RouteDecision::TargetApiRoot(target) => Some(target),
                     _ => None,
+                };
+                let mut factors = discovery_factors(&request.http);
+                let by_binding = !queries_of_binding(&request, &factors).is_empty();
+                let mut discovers = named.is_none() || by_binding || !factors.is_empty();
+                let claims_requester = factors.keys().any(|name| name.starts_with("requester-"));
+                let needs_token = wanted.is_some();
+                let discovery = discovers.then_some(&mut factors);
+                let grant = match self.check_sender(&request, now, wanted, discovery, by_binding) {
+                    Ok(grant) => grant,
+                    // The consumer named the target and claims nothing. It gets there, and
+                    // nothing is asked for a consumer that is not known.
+                    Err(refusal) if named.is_some() && !needs_token && !claims_requester => {
+                        log::info!("SCP: no other producer than the named target: {refusal:?}");
+                        discovers = false;
+                        None
+                    }
+                    Err(refusal) => return self.refuse_sender(&refusal, needs_token),
                 };
                 // An SCP that selects also selects again when a target is down.
                 let selecting = self.config.next_hops.selecting_scp();
@@ -2369,15 +2455,14 @@ impl ScpProxy {
                 // A binding names every producer with the context of the resource, so
                 // no other one is asked when these are gone. Without a binding, the
                 // discovery headers select (§6.10.8.2).
-                let mut queries = queries_of_binding(&request);
-                let factors = discovery_factors(&request.http);
+                let mut queries = queries_of_binding(&request, &factors);
                 if queries.is_empty() && !factors.is_empty() {
                     queries.push(ProducerQuery {
                         factors,
                         ..ProducerQuery::default()
                     });
                 }
-                if selecting.is_some() {
+                if selecting.is_some() || !discovers {
                     queries.clear();
                 }
                 self.forward_to_first_reachable(&request, named, queries, grant)
