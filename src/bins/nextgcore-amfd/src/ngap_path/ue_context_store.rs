@@ -935,6 +935,8 @@ impl NgapServer {
         }
         let instance = self.amf_instance();
         let instance = instance.as_str();
+        // See `serve_until`: a UE that is not there may only be out of the store.
+        let may_delete = !self.message_given_up;
         let mut sessions = self.stored_sessions_by_ue();
         let mut current: HashMap<String, StoredUeContext> = HashMap::new();
         let mut held: HashSet<String> = HashSet::new();
@@ -968,7 +970,7 @@ impl NgapServer {
         again.extend(store.backend.take_unsure());
         for supi in again {
             store.persisted.remove(&supi);
-            if !held.contains(&supi) {
+            if may_delete && !held.contains(&supi) {
                 store.writer.delete(&supi, instance);
                 summary.deleted += 1;
             }
@@ -986,7 +988,7 @@ impl NgapServer {
         let gone: Vec<String> = store
             .persisted
             .keys()
-            .filter(|s| !held.contains(*s))
+            .filter(|s| may_delete && !held.contains(*s))
             .cloned()
             .collect();
         for supi in gone {

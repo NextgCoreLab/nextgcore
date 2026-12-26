@@ -2581,6 +2581,12 @@ pub struct NgapServer {
     /// so a test can drive a handler's send-failure branch (#760).
     #[cfg(test)]
     fail_next_sends: usize,
+    /// Test seam: every NGAP send takes this long, as with a full socket.
+    #[cfg(test)]
+    send_takes: Duration,
+    /// The AMF stops and gave the last message up before it was processed
+    /// ([`Self::serve_until`]).
+    message_given_up: bool,
     /// Test seam (#986 review follow-up): the clock the step 6a hold reads, so a test
     /// moves time instead of sleeping. `None` is the real clock.
     #[cfg(test)]
@@ -3612,6 +3618,9 @@ impl NgapServer {
             #[cfg(test)]
             fail_next_sends: 0,
             #[cfg(test)]
+            send_takes: Duration::ZERO,
+            message_given_up: false,
+            #[cfg(test)]
             clock_override: None,
             #[cfg(test)]
             fail_next_session_record: false,
@@ -3893,6 +3902,19 @@ impl NgapServer {
         &mut self,
         timeout: Duration,
     ) -> Result<nextgcore_sctp::RecvOutcome> {
+        let outcome = self.receive_within(timeout).await?;
+        if outcome == nextgcore_sctp::RecvOutcome::Data {
+            // Data was received, process any new events
+            while let Ok(event) = self.server_event_rx.try_recv() {
+                self.handle_server_event(event).await?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// The receiving part of [`Self::receive_n2_or_sbi_report_within`]: what came waits in
+    /// `server_event_rx`.
+    async fn receive_within(&mut self, timeout: Duration) -> Result<nextgcore_sctp::RecvOutcome> {
         // More of them wait: take what N2 has, but do not wait for it.
         let timeout = if self.release_lost_ues().await {
             Duration::ZERO
@@ -3912,12 +3934,6 @@ impl NgapServer {
             .await
             .map_err(|e| anyhow::anyhow!("SCTP receive error: {e}"))?;
         crate::metrics::set_sctp_refusals(self.transport.refusals());
-        if outcome == nextgcore_sctp::RecvOutcome::Data {
-            // Data was received, process any new events
-            while let Ok(event) = self.server_event_rx.try_recv() {
-                self.handle_server_event(event).await?;
-            }
-        }
         Ok(outcome)
     }
 
@@ -26236,6 +26252,10 @@ impl NgapServer {
             association_id
         );
 
+        #[cfg(test)]
+        if !self.send_takes.is_zero() {
+            tokio::time::sleep(self.send_takes).await;
+        }
         #[cfg(test)]
         if self.fail_next_sends > 0 {
             self.fail_next_sends -= 1;
