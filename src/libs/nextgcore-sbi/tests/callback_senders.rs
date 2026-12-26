@@ -34,7 +34,6 @@ const NO_CALLBACK: &[(&str, &str, &str)] = &[
         "apply_pcf_update_answer",
         "not sent: read by this SMF itself",
     ),
-    ("smfd/policy.rs", "sm_policy_create", SERVICE),
 ];
 
 const SERVICE: &str = "a service request";
