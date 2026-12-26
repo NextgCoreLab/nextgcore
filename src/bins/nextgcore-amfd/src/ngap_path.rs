@@ -471,6 +471,28 @@ impl std::fmt::Display for GnbIdLog {
     }
 }
 
+/// The log line of an INITIAL UE MESSAGE: which cell the UE came through. Scripts wait for
+/// this text, with the fields in this order.
+fn initial_ue_message_log_line(message: &crate::ngap_asn1::InitialUeMessageData) -> String {
+    let crate::ngap_types::UserLocationInformation::Nr {
+        nr_cell_identity,
+        tai_tac: [a, b, c],
+        ..
+    } = &message.user_location_info;
+    format!(
+        "Initial UE Message: ran_ue_ngap_id={}, nas_pdu_len={}, tac={}, nci=0x{nr_cell_identity:x}",
+        message.ran_ue_ngap_id,
+        message.nas_pdu.len(),
+        u32::from_be_bytes([0, *a, *b, *c]),
+    )
+}
+
+/// The log line of a DEREGISTRATION ACCEPT that has gone out. Scripts wait for this text,
+/// between the one of the request and the one of the UE CONTEXT RELEASE COMMAND.
+fn deregistration_accept_log_line(amf_ue_ngap_id: u64) -> String {
+    format!("Deregistration Accept sent to UE {amf_ue_ngap_id}")
+}
+
 /// The HandoverRequired log line. nextgsim#483: the source gNB and the cause are
 /// appended AFTER the original parenthesised text, so every existing grep for
 /// `HandoverRequired (amf_ue_ngap_id=…, type=…)` keeps matching.
@@ -5651,11 +5673,7 @@ impl NgapServer {
             }
         };
 
-        log::info!(
-            "Initial UE Message: ran_ue_ngap_id={}, nas_pdu_len={}",
-            initial_ue.ran_ue_ngap_id,
-            initial_ue.nas_pdu.len()
-        );
+        log::info!("{}", initial_ue_message_log_line(&initial_ue));
 
         // Allocate AMF-UE-NGAP-ID for this UE
         let amf_ue_ngap_id = self.allocate_amf_ue_ngap_id();
@@ -13530,14 +13548,18 @@ impl NgapServer {
             let plain = gmm_build::build_deregistration_accept(&AmfUe::default())
                 .unwrap_or_else(|| vec![0x7E, 0x00, 0x46]);
             let pdu = self.protect_nas(amf_ue_ngap_id, &plain).unwrap_or(plain);
-            self.deliver_nas_best_effort(
-                association_id,
-                amf_ue_ngap_id,
-                ran_ue_ngap_id,
-                &pdu,
-                "the Deregistration Accept",
-            )
-            .await;
+            let sent = self
+                .deliver_nas_best_effort(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    &pdu,
+                    "the Deregistration Accept",
+                )
+                .await;
+            if sent {
+                log::info!("{}", deregistration_accept_log_line(amf_ue_ngap_id));
+            }
         }
 
         self.finish_deregistration(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
@@ -19788,6 +19810,8 @@ impl NgapServer {
     /// because a reject the UE never received is a real diagnostic -- the UE will keep
     /// retrying a registration the AMF has refused.
     ///
+    /// Returns whether the PDU was handed to the association.
+    ///
     /// Use ONLY where the caller goes on to release the UE. Anywhere the procedure
     /// continues, a failed send genuinely is fatal and `?` is correct.
     async fn deliver_nas_best_effort(
@@ -19797,16 +19821,17 @@ impl NgapServer {
         ran_ue_ngap_id: u32,
         nas: &[u8],
         what: &str,
-    ) {
-        if let Err(e) = self
+    ) -> bool {
+        let sent = self
             .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, nas)
-            .await
-        {
+            .await;
+        if let Err(e) = &sent {
             log::warn!(
                 "UE {amf_ue_ngap_id}: {what} could not be delivered ({e}); continuing to \
                  release the UE, which is the part that must happen (#359)"
             );
         }
+        sent.is_ok()
     }
     /// Refuse a NAS procedure in flight: deliver `nas_reject`, then release the UE
     /// **whether or not the reject arrived**.
