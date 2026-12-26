@@ -1185,7 +1185,7 @@ pub fn build_dl_nas_transport(
     payload_container_type: u8,
     payload_container: &[u8],
     gmm_cause: Option<GmmCause>,
-    backoff_time: Option<u8>,
+    back_off: Option<nextgcore_types::GprsTimer3>,
 ) -> Option<Vec<u8>> {
     let mut builder = NasMessageBuilder::new();
 
@@ -1221,14 +1221,9 @@ pub fn build_dl_nas_transport(
         builder.write_u8(cause as u8);
     }
 
-    // Back-off timer value (optional, IEI = 0x37)
-    if let Some(time) = backoff_time {
-        if time >= 2 {
-            builder.write_u8(0x37); // IEI
-            builder.write_u8(1); // length
-                                 // Timer unit: multiples of 2 seconds (unit = 0)
-            builder.write_u8(time / 2);
-        }
+    // Back-off timer value (optional, IEI = 0x37), a GPRS timer 3 (TS 24.501 §9.11.2.5)
+    if let Some(timer) = back_off {
+        builder.write_bytes(&[0x37, 1, (timer.unit << 5) | (timer.value & 0x1F)]);
     }
 
     Some(builder.build())

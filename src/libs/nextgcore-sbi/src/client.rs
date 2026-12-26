@@ -429,6 +429,10 @@ impl Drop for InFlight {
     }
 }
 
+/// Whether an instance can take the place of the one a consumer selected
+/// ([`SbiClient::with_failover_among`]).
+pub type InstanceFilter = Arc<dyn Fn(&crate::context::NfInstance) -> bool + Send + Sync>;
+
 /// SBI Client - HTTP/2 client for SBI communication
 /// Matches nextgcore_sbi_client_t
 pub struct SbiClient {
@@ -470,6 +474,8 @@ pub struct SbiClient {
     /// #1915: the caller's rule for redirect and alternate targets, checked
     /// after the built-in no-downgrade rule. `None`: that rule alone.
     target_policy: Option<SbiTargetPolicy>,
+    /// #2813: the instances that [`Self::failover_target`] may take.
+    failover_among: Option<InstanceFilter>,
     /// #1915: whether a 307/308 is followed at all (after the checks). `false`
     /// hands every redirect back to the caller verbatim.
     follow_redirects: bool,
@@ -578,6 +584,7 @@ impl SbiClient {
             alternates: Arc::new(Vec::new()),
             bindings: Arc::default(),
             target_policy: None,
+            failover_among: None,
             follow_redirects: true,
             token_refusals: Arc::new(StdMutex::new(HashMap::new())),
             wanted: None,
@@ -638,6 +645,14 @@ impl SbiClient {
     /// known from discovery (#2925); any other goes back to the caller.
     pub fn with_target_policy(mut self, policy: SbiTargetPolicy) -> Self {
         self.target_policy = Some(policy);
+        self
+    }
+
+    /// Send a request whose producer cannot be reached only to another instance that
+    /// `serves` it (#2813). For a producer that was selected by more than its service:
+    /// without this the request goes to any instance with the service (#664).
+    pub fn with_failover_among(mut self, serves: InstanceFilter) -> Self {
+        self.failover_among = Some(serves);
         self
     }
 
@@ -1487,6 +1502,13 @@ impl SbiClient {
             .and_then(|b| crate::binding::parse_routing_binding(b));
         let pick = |instances: Vec<crate::context::NfInstance>| {
             let usable = |i: &crate::context::NfInstance| {
+                if self
+                    .failover_among
+                    .as_ref()
+                    .is_some_and(|serves| !serves(i))
+                {
+                    return None;
+                }
                 let (host, port) = i.endpoint_for(service)?;
                 (!ctx.endpoint_held_down(&host, port)).then_some((host, port))
             };

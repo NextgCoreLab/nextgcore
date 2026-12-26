@@ -1404,8 +1404,9 @@ const LMF_D_2256: &str = "6f1d0a52-2256-4d00-8000-00000000000d";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_lmf_without_a_subscription_gets_its_uplink_at_its_nrf_default() {
     use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
-    let _q = crate::test_support::POSITIONING_DL_LOCK.lock().await;
+    // The cache lock first, as everywhere.
     let _cache = crate::sbi_path::nf_cache_test_lock().lock().await;
+    let _q = crate::test_support::POSITIONING_DL_LOCK.lock().await;
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     let mut server = capturing_ngap_server().await;
     let (ue, ran, supi) = (7_225_603u64, 98, "imsi-001010022560003");
