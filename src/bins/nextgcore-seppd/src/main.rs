@@ -36,6 +36,7 @@ mod telescopic;
 #[cfg(test)]
 mod test_dir;
 mod timer;
+mod topology;
 
 // Re-export specific items to avoid ambiguous glob re-exports
 pub use context::{
@@ -264,6 +265,23 @@ struct Args {
     /// and a server certificate for `*.<sender>`. Not read from the configuration file.
     #[arg(long = "telescopic-fqdn", requires = "sender")]
     telescopic_fqdn: bool,
+
+    /// Topology hiding (TS 33.501 §5.9.3.2): peer SEPPs get another name for each host
+    /// under this domain, as `amf1.core.example` for `core.example`. Repeatable. Needs
+    /// --topology-hiding-key and --serving-plmn. Not read from the configuration file.
+    #[arg(long = "hide-domain", requires = "topology_hiding_key")]
+    hide_domain: Vec<String>,
+
+    /// The same for the addresses of a network, `<address>/<prefix>`, in URIs, in the
+    /// profiles of NFs and in the text of an error. Repeatable.
+    #[arg(long = "hide-network", requires = "topology_hiding_key")]
+    hide_network: Vec<String>,
+
+    /// A file with at least 32 random octets that the names for hidden hosts are made
+    /// with. The SEPPs of this PLMN share it. With another key the names that peers
+    /// still have are of no use.
+    #[arg(long = "topology-hiding-key", value_name = "FILE")]
+    topology_hiding_key: Option<String>,
 
     /// The most N32-c messages (handshakes, error reports, terminations) taken per
     /// second, as <per peer SEPP>:<all peers together>, with 0 for no limit. Twice as
@@ -611,6 +629,32 @@ fn configure_peers(peers: &[String]) -> Result<Vec<(&str, &str)>, String> {
     Ok(configured)
 }
 
+/// What `args` say of topology hiding.
+fn topology_hiding(args: &Args) -> Result<Option<topology::Hiding>, String> {
+    let Some(path) = &args.topology_hiding_key else {
+        return Ok(None);
+    };
+    if args.hide_domain.is_empty() && args.hide_network.is_empty() {
+        return Err("--topology-hiding-key needs --hide-domain or --hide-network".to_string());
+    }
+    let plmn = args.serving_plmn.first().ok_or(
+        "--hide-domain and --hide-network need --serving-plmn: hidden hosts get names under \
+         its domain",
+    )?;
+    let secret = std::fs::read(path)
+        .map(zeroize::Zeroizing::new)
+        // Not the value: it could be the key itself, given by mistake.
+        .map_err(|e| format!("--topology-hiding-key: the file cannot be read: {e}"))?;
+    topology::Hiding::new(
+        &args.hide_domain,
+        &args.hide_network,
+        &secret,
+        &n32_server::home_network_domain(plmn),
+        args.sender.as_deref(),
+    )
+    .map(Some)
+}
+
 /// Global shutdown flag
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -732,10 +776,26 @@ async fn main() -> Result<()> {
                 log::warn!("{warning}");
             }
         }
+        let hiding = topology_hiding(&args).map_err(|e| anyhow::anyhow!(e))?;
+        match &hiding {
+            Some(hiding) => log::info!(
+                "Topology hiding: peers get names under {} for {:?} and {:?}",
+                hiding.suffix(),
+                args.hide_domain,
+                args.hide_network
+            ),
+            None if profile.is_production() => log::warn!(
+                "Topology hiding is off: peers get the names and addresses of the NFs of this \
+                 PLMN (TS 33.501 §5.9.3.2); set --hide-domain, --hide-network and \
+                 --topology-hiding-key"
+            ),
+            None => {}
+        }
         if let Ok(mut context) = sepp_self().write() {
             context.peer_policy = policy;
             context.originating_plmn = args.originating_plmn.clone();
             context.telescopic_port = args.telescopic_fqdn.then_some(args.sbi_port);
+            context.topology = hiding.map(Arc::new);
         };
     }
 
@@ -1446,5 +1506,46 @@ mod tests {
         ]);
         assert_eq!(args.n32_addr, Some("192.168.1.1".to_string()));
         assert_eq!(args.n32_port, Some(7778));
+    }
+
+    /// #2954: the options of topology hiding go together, and an error names the one that
+    /// is wrong.
+    #[test]
+    fn topology_hiding_needs_all_its_options_2954() {
+        let parse =
+            |rest: &[&str]| Args::try_parse_from(["nextgcore-seppd"].iter().chain(rest).copied());
+        let dir = test_dir::test_dir("seppd-hiding-2954");
+        let (key, short) = (dir.join("key"), dir.join("short"));
+        std::fs::write(&key, [b'k'; 32]).unwrap();
+        std::fs::write(&short, b"k").unwrap();
+        let (key, short) = (key.to_str().unwrap(), short.to_str().unwrap());
+
+        assert!(topology_hiding(&parse(&[]).unwrap()).unwrap().is_none());
+        assert!(parse(&["--hide-domain", "core.example"]).is_err());
+        assert!(parse(&["--hide-network", "10.0.0.0/8"]).is_err());
+
+        let plmn = ["--serving-plmn", "999:70"];
+        let hide = ["--hide-domain", "core.example"];
+        let with_key = |path| ["--topology-hiding-key", path];
+        for (args, wrong) in [
+            ([&plmn[..], &with_key(key)].concat(), "--hide-domain"),
+            ([&hide[..], &with_key(key)].concat(), "--serving-plmn"),
+            (
+                [&plmn[..], &hide, &with_key("a-key-and-no-path")].concat(),
+                "--topology-hiding-key: the file cannot be read",
+            ),
+            (
+                [&plmn[..], &hide, &with_key(short)].concat(),
+                "--topology-hiding-key",
+            ),
+        ] {
+            let error = topology_hiding(&parse(&args).unwrap()).unwrap_err();
+            assert!(error.contains(wrong), "{error}");
+            assert!(!error.contains("a-key-and-no-path"), "{error}");
+        }
+        let args = parse(&[&plmn[..], &hide, &with_key(key)].concat()).unwrap();
+        let hiding = topology_hiding(&args).unwrap().expect("on");
+        assert_eq!(hiding.suffix(), "hidden.5gc.mnc070.mcc999.3gppnetwork.org");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

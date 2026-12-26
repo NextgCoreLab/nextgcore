@@ -55,6 +55,7 @@ use crate::prins::{
     N32fReformattedMessage, N32fUnprotectError,
 };
 use crate::telescopic;
+use crate::topology;
 
 /// Bounded timeouts for all N32 client calls
 const N32_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2136,7 +2137,61 @@ async fn forward_to_target_nf_under(
     peer: u64,
     rec: &prins::ReconstructedRequest,
     policy: &N32fForwardPolicy,
-) -> (u16, Vec<(String, String)>, Option<Vec<u8>>) {
+) -> RelayedAnswer {
+    forward_hidden(peer, rec, policy, topology_hiding().as_deref()).await
+}
+
+/// [`forward_to_target_nf_under`] with topology hiding, if there is any: the target NF
+/// gets the names that it knows, and the peer the others.
+async fn forward_hidden(
+    peer: u64,
+    rec: &prins::ReconstructedRequest,
+    policy: &N32fForwardPolicy,
+    hiding: Option<&topology::Hiding>,
+) -> RelayedAnswer {
+    let Some(hiding) = hiding else {
+        return forward_as_it_is(peer, rec, policy).await;
+    };
+    let (headers, body) = hiding.restore_request(&rec.headers, rec.body.as_deref());
+    let restored = prins::ReconstructedRequest {
+        method: rec.method.clone(),
+        url: hiding.restore_uri(&rec.url),
+        headers,
+        body,
+        message_id: rec.message_id.clone(),
+    };
+    let target = restored.headers.iter();
+    let mut target = target.filter(|(name, _)| name.eq_ignore_ascii_case(TARGET_APIROOT));
+    if hiding.is_unknown(&restored.url) || target.any(|(_, to)| hiding.is_unknown(to)) {
+        log::warn!("N32-f: refusing a request for a hidden name that no SEPP here made");
+        return problem_response(400, "the name of the target NF is not known");
+    }
+    let (status, headers, body) = forward_as_it_is(peer, &restored, policy).await;
+    match hiding.hide(&headers, body.as_deref()) {
+        Ok((headers, body)) => (status, headers, body),
+        Err(reason) => {
+            log::warn!("N32-f: the answer ({status}) of the target NF is not relayed: {reason}");
+            problem_response(
+                502,
+                &format!(
+                    "The target NF processed the request; its answer is not relayed: {reason}"
+                ),
+            )
+        }
+    }
+}
+
+/// What of this PLMN is hidden from its peers, if anything is.
+fn topology_hiding() -> Option<Arc<topology::Hiding>> {
+    sepp_self().read().ok()?.topology.clone()
+}
+
+/// [`forward_hidden`] once the names in `rec` are those that the NFs here know.
+async fn forward_as_it_is(
+    peer: u64,
+    rec: &prins::ReconstructedRequest,
+    policy: &N32fForwardPolicy,
+) -> RelayedAnswer {
     let target = rec
         .headers
         .iter()
@@ -3095,7 +3150,35 @@ async fn forward_in_prins_mode(
 /// the context is sent once more, in PRINS mode only, when there is a new one.
 /// In TLS mode the answer goes to the consumer: nothing in it tells the peer
 /// SEPP's own refusal from an answer of the target NF.
+///
+/// With topology hiding the peer gets other names for the NFs of this PLMN
+/// ([`crate::topology`]).
 pub async fn forward_via_n32f(
+    node_id: u64,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    tls: Option<&N32TlsConfig>,
+) -> Result<HttpResponse, ForwardError> {
+    let Some(hiding) = topology_hiding() else {
+        return send_via_n32f(node_id, method, url, headers, body, tls).await;
+    };
+    let url = hiding.hide_uri(url);
+    let (hidden, body) = hiding
+        .hide(headers, body)
+        .map_err(ForwardError::UnsupportedBody)?;
+    let mut answer = send_via_n32f(node_id, method, &url, &hidden, body.as_deref(), tls).await?;
+    let headers: Vec<(String, String)> = answer.http.headers.drain().collect();
+    let (headers, body) = hiding.restore(&headers, body_of(&answer.http).as_deref());
+    answer.http.headers = headers.into_iter().collect();
+    answer.http.content = body.clone().and_then(|body| String::from_utf8(body).ok());
+    answer.http.binary_content = body.map(Into::into);
+    Ok(answer)
+}
+
+/// [`forward_via_n32f`] of a message as the peer gets it.
+async fn send_via_n32f(
     node_id: u64,
     method: &str,
     url: &str,
@@ -4619,6 +4702,85 @@ mod tests {
             assert_ne!(own, "2.0 SEPP-sepp.peer.example", "{headers:?}");
         }
         nf.stop().await.expect("stop");
+    }
+
+    /// #2954: a peer uses the names that it got: the request reaches the NF, which sees its
+    /// own names, and the answer has none of them. A restored target is still checked.
+    #[tokio::test]
+    async fn a_hidden_nf_is_reached_by_its_name_and_stays_hidden_2954() {
+        let hiding = topology::Hiding::new(
+            &["core.example".to_string()],
+            &["127.0.0.0/8".to_string()],
+            &[7; 32],
+            HOME,
+            Some("sepp.home.example"),
+        )
+        .unwrap();
+        let (_nf, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(|req: HttpRequest| async move {
+                let seen = req.http.content.unwrap_or_default();
+                let mut answer = HttpResponse::with_status(201).with_body(seen, "application/json");
+                let to = "https://udm1.core.example:7777/nudm-sdm/v2/x/1";
+                answer.http.set_header("Location", to);
+                answer.http.set_header("Server", "UDM-1234");
+                answer.http.set_header("Via", "2.0 SCP-scp1.core.example");
+                answer
+            })
+            .await;
+        let text = r#"{"callbackReference":"https://amf1.core.example/cb"}"#;
+        let hidden = hiding.hide_uri(text);
+        assert_ne!(hidden, text);
+        let target = hiding.hide_uri(&format!("http://{addr}"));
+        assert!(!target.contains("127.0.0.1"), "{target}");
+        let mut rec = reconstructed(&target, &[("content-type", "application/json")]);
+        rec.method = "POST".to_string();
+        rec.body = Some(hidden.clone().into_bytes());
+
+        let dev = N32fForwardPolicy::new(SbiProfile::Dev, vec![], vec![]);
+        let (status, headers, body) = forward_hidden(1, &rec, &dev, Some(&hiding)).await;
+        assert_eq!(status, 201);
+        // The NF got its own name, which its answer had in it, and the peer the other one.
+        let body = String::from_utf8(body.unwrap()).unwrap();
+        assert_eq!(body, hidden);
+        let header = |name: &str| {
+            let found = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name));
+            found.map(|(_, value)| value.clone()).unwrap_or_default()
+        };
+        assert_eq!(header("server"), "UDM");
+        let location = hiding.restore_uri(&header("location"));
+        assert_eq!(location, "https://udm1.core.example:7777/nudm-sdm/v2/x/1");
+        assert!(!format!("{headers:?}").contains("core.example"));
+        assert!(!format!("{headers:?}").contains("SCP-"));
+
+        // An NF that is not there: the text of the error does not name it.
+        let gone = nextgcore_sbi::test_support::free_port();
+        let target = hiding.hide_uri(&format!("http://127.0.0.1:{gone}"));
+        let rec = reconstructed(&target, &[]);
+        let (status, _, body) = forward_hidden(1, &rec, &dev, Some(&hiding)).await;
+        let body = String::from_utf8(body.unwrap()).unwrap();
+        assert_eq!(status, 504, "{body}");
+        assert!(!body.contains("127.0.0.1"), "{body}");
+
+        // A name that no SEPP of this PLMN made, in the header and in the URL.
+        let made_up = format!("https://abc.{}:7777", hiding.suffix());
+        let mut in_url = reconstructed(&made_up, &[]);
+        in_url.headers.clear();
+        in_url.url = format!("{made_up}/nudm-sdm/v2/x");
+        for rec in [reconstructed(&made_up, &[]), in_url] {
+            let (status, _, body) = forward_hidden(1, &rec, &dev, Some(&hiding)).await;
+            let body = String::from_utf8(body.unwrap()).unwrap();
+            assert_eq!(status, 400, "{body}");
+            assert!(body.contains("is not known"), "{body}");
+        }
+
+        // Production: only a target that is allowed.
+        let target = hiding.hide_uri("https://udm1.core.example");
+        let rec = reconstructed(&target, &[]);
+        let refusing = production_policy(&[]);
+        let (status, _, body) = forward_hidden(1, &rec, &refusing, Some(&hiding)).await;
+        let body = String::from_utf8(body.unwrap()).unwrap();
+        assert_eq!(status, 400, "{body}");
+        assert!(!body.contains("core.example"), "{body}");
     }
 
     /// A loopback listener nobody accepts on: any dial leaves a connection in
