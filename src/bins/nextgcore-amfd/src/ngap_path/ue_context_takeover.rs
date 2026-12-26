@@ -63,6 +63,9 @@ pub(crate) struct TakeoverAnswer {
     pub(crate) record: Option<Box<StoredUeContext>>,
 }
 
+/// The access and mobility data of a UE, and its SMF selection data.
+type SubscriptionData = (serde_json::Value, Option<Box<serde_json::Value>>);
+
 /// The UDM's answer to a takeover's UECM registration.
 #[derive(Debug)]
 pub(crate) struct TakeoverUecmAnswer {
@@ -76,6 +79,8 @@ pub(crate) struct TakeoverUecmAnswer {
     /// accepted it. #1748: with the token its `callbackReference` ends in, the UE's
     /// from now on (a context from before #1518 is moved to a tokened URI this way).
     pub(crate) sdm_subscription: Option<SdmResubscription>,
+    /// For a UE that came without them.
+    pub(crate) subscription_data: Option<SubscriptionData>,
 }
 
 /// #1748: the SDM subscription a takeover or restore made, as the UDM accepted it.
@@ -412,6 +417,9 @@ impl NgapServer {
             .sdm_subscription_id
             .clone()
             .map(|id| (id, state.sdm_subscription_udm.clone()));
+        // A UE that another AMF handed over comes without its subscription data.
+        let lacks_subscription = state.from_amf == super::peer_handover::FromAmf::Arrived
+            && state.amf_ue.am_data.is_none();
         let purge = self.await_udm_purge(&supi);
         self.sbi_offload.spawn(async move {
             if let Some(purge) = purge {
@@ -436,15 +444,15 @@ impl NgapServer {
             }
             // #1210: the SDM subscription, after the registration: with
             // `implicitUnsubscribe` the UDM ends the old AMF's when this AMF registers.
+            let sdm = crate::sbi_path::same_udm(&udm, crate::sbi_path::SbiServiceType::NudmSdm);
             let sdm_subscription = if result.is_ok() {
-                let service = crate::sbi_path::SbiServiceType::NudmSdm;
-                takeover_sdm_resubscribe(
-                    &crate::sbi_path::same_udm(&udm, service),
-                    &uecm_supi,
-                    &uecm_instance,
-                    old_sdm_subscription,
-                )
-                .await
+                takeover_sdm_resubscribe(&sdm, &uecm_supi, &uecm_instance, old_sdm_subscription)
+                    .await
+            } else {
+                None
+            };
+            let subscription_data = if lacks_subscription && result.is_ok() {
+                subscription_data(&sdm, &uecm_supi).await
             } else {
                 None
             };
@@ -459,6 +467,7 @@ impl NgapServer {
                     },
                     accepted: result.is_ok(),
                     sdm_subscription,
+                    subscription_data,
                 },
             ))
         });
@@ -475,7 +484,12 @@ impl NgapServer {
             "plmnId": { "mcc": guami_mcc, "mnc": guami_mnc },
             "amfId": amf_id_hex,
         });
+        // Each association is at the PCF that made it, if that is known.
         let pcf = self.pcf_for_takeover();
+        let ue_pcf = pcf
+            .clone()
+            .or_else(|| state.amf_ue.ue_policy_association.pcf.clone());
+        let pcf = pcf.or_else(|| state.amf_ue.policy_association.pcf.clone());
         // #1518: the association's token, restored with it. #1642: an association
         // without one (made before #1518, or carried over without it) is re-issued a
         // tokened URI here, and the token is its own only once the PCF accepted it:
@@ -530,7 +544,7 @@ impl NgapServer {
             let (token, adopt) = token_for(&state.amf_ue.ue_policy_association.notify_token);
             let uri = crate::sbi_path::ue_policy_notification_uri(&supi, Some(&token));
             self.sbi_offload.spawn(async move {
-                let (host, port) = takeover_pcf(pcf).await;
+                let (host, port) = takeover_pcf(ue_pcf).await;
                 match crate::sbi_path::retry_peer_update("UE policy update", || {
                     crate::sbi_path::call_pcf_ue_policy_update_serving_amf(
                         &host,
@@ -815,10 +829,11 @@ impl NgapServer {
         self.spawn_smf_serving_updates(amf_ue_ngap_id, &state, ServingSince::Restore);
     }
 
-    pub(super) fn apply_takeover_uecm(&mut self, answer: TakeoverUecmAnswer) {
+    pub(super) fn apply_takeover_uecm(&mut self, mut answer: TakeoverUecmAnswer) {
         if !answer.accepted {
             return;
         }
+        let subscription_data = answer.subscription_data.take();
         if let Some((id, _)) = self.ue_auth_state.find_by_supi(&answer.supi) {
             self.ue_auth_state.with_mut(id, |s| {
                 s.amf_ue.uecm_dereg_token = Some(answer.token.clone());
@@ -834,6 +849,20 @@ impl NgapServer {
             });
             if answer.sdm_subscription.is_some() {
                 self.clear_pre_1518_once_migrated(id);
+            }
+            if let Some((mut am_data, smf_select_data)) = subscription_data {
+                self.ue_auth_state.with_mut(id, |s| {
+                    // A registration of the UE may have brought them meanwhile.
+                    if s.amf_ue.am_data.is_none() {
+                        crate::steering::take_from(&mut am_data, &mut s.amf_ue);
+                        crate::sdm_notify::adopt_am_data(&answer.supi, &mut s.amf_ue, am_data);
+                        s.amf_ue.smf_select_data = smf_select_data;
+                    }
+                });
+                // The gNB and the UE learn the restrictions in them.
+                let ctx = crate::context::amf_self();
+                let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+                ctx.service_area_update_add(id);
             }
         }
     }
@@ -968,6 +997,22 @@ impl NgapServer {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The access and mobility data and the SMF selection data of `supi`.
+async fn subscription_data(udm: &Producer, supi: &str) -> Option<SubscriptionData> {
+    let (am_data, smf_select_data) = tokio::join!(
+        crate::sbi_path::call_udm_sdm_get_am_data(udm, supi),
+        crate::sbi_path::call_udm_sdm_get_smf_select_data(udm, supi),
+    );
+    let smf_select_data = smf_select_data.ok().map(Box::new);
+    match am_data {
+        Ok(am_data) => Some((am_data.document, smf_select_data)),
+        Err(e) => {
+            log::warn!("The subscription data of a UE that was handed over is not known: {e}");
+            None
         }
     }
 }

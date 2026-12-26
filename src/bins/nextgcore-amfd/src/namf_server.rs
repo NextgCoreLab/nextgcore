@@ -34,6 +34,10 @@ use crate::namf_handler::{
     N1N2MessageTransferReqData, N2InfoContainer, NgapIeType,
 };
 
+/// CreateUEContext and ReleaseUEContext.
+#[path = "inter_amf_handover.rs"]
+pub(crate) mod inter_amf_handover;
+
 /// Notification client connect timeout (bounded so notification tasks can
 /// never hang)
 const NOTIFY_CONNECT_TIMEOUT_SECS: u64 = 2;
@@ -345,7 +349,7 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
             // document itself, addressed with no sub-resource.
             if parts.len() == 4 {
                 return match method {
-                    "PUT" => handle_create_ue_context(ue_context_id, &request),
+                    "PUT" => inter_amf_handover::create_ue_context(ue_context_id, &request).await,
                     _ => send_method_not_allowed(method, path),
                 };
             }
@@ -368,7 +372,9 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
                     handle_registration_status_update(ue_context_id, &request)
                 }
                 // ReleaseUEContext (TS 29.518 §5.2.2.2.4.1), #74
-                ("POST", "release", 5) => handle_release_ue_context(ue_context_id, &request),
+                ("POST", "release", 5) => {
+                    inter_amf_handover::release_ue_context(ue_context_id, &request).await
+                }
                 // RelocateUEContext (TS 29.518 §5.2.2.2.5.1), #74
                 ("POST", "relocate", 5) => handle_relocate_ue_context(ue_context_id, &request),
                 // CancelRelocateUEContext (TS 29.518 §5.2.2.2.6.1), #74
@@ -8287,7 +8293,7 @@ fn wait_for_status_update(ue_id: u64) -> bool {
 /// over an IE the target does not need.
 ///
 /// Returns the SUPI when the context carried one, so the caller can index it.
-fn apply_ue_context_json(ue: &mut AmfUe, ue_context: &Value) -> Option<String> {
+pub(crate) fn apply_ue_context_json(ue: &mut AmfUe, ue_context: &Value) -> Option<String> {
     let supi = ue_context
         .get("supi")
         .and_then(Value::as_str)
@@ -8557,66 +8563,6 @@ fn create_transferred_ue_context(
     Ok((ue, sessions))
 }
 
-/// PUT /namf-comm/v1/ue-contexts/{ueContextId} —
-/// Namf_Communication_CreateUEContext (TS 29.518 §5.2.2.2.3.1).
-///
-/// A source AMF asks this one to prepare an N2 handover to a gNB served here. This AMF does
-/// not do that yet: it asks neither the target gNB nor the SMFs, so it has no
-/// Target-to-Source container and no Handover Command Transfer to answer with. A complete
-/// request is refused with HANDOVER_FAILURE and leaves nothing behind; the UE then stays with
-/// the source AMF (TS 23.502 §4.9.1.3.2).
-fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let refused = match check_create_ue_context(request) {
-        Ok(()) => {
-            log::warn!("CreateUEContext refused: an N2 handover from another AMF is not supported");
-            send_error(
-                403,
-                "Forbidden",
-                "This AMF does not prepare an N2 handover for another AMF",
-                Some("HANDOVER_FAILURE"),
-            )
-        }
-        Err(refused) => {
-            log::debug!("[{ue_context_id}] CreateUEContext: malformed or not allowed");
-            *refused
-        }
-    };
-    ue_context_create_error(refused)
-}
-
-/// Whether `request` is from a caller this AMF takes requests of and has the members that
-/// `UeContextCreateData` requires.
-fn check_create_ue_context(request: &SbiRequest) -> Result<(), Box<SbiResponse>> {
-    nextgcore_sbi::owner_binding::owner_for_new_resource(
-        request,
-        "Namf_Communication CreateUEContext",
-    )?;
-    let body = parse_json_body(request).ok_or_else(malformed_body)?;
-    for member in [
-        "/ueContext",
-        "/targetId",
-        "/targetId/ranNodeId",
-        "/targetId/tai",
-        "/sourceToTargetData",
-        "/pduSessionList",
-    ] {
-        if body.pointer(member).is_none() {
-            let name = member[1..].replace('/', ".");
-            return Err(Box::new(mandatory_ie_missing(&name)));
-        }
-    }
-    if body["pduSessionList"]
-        .as_array()
-        .is_none_or(|l| l.is_empty())
-    {
-        return Err(Box::new(mandatory_ie_incorrect(
-            "pduSessionList",
-            "must be an array with at least one entry",
-        )));
-    }
-    Ok(())
-}
-
 /// `refused` with its ProblemDetails in a `UeContextCreateError`, for the statuses that have
 /// one in the OpenAPI file of TS 29.518.
 fn ue_context_create_error(refused: SbiResponse) -> SbiResponse {
@@ -8627,45 +8573,6 @@ fn ue_context_create_error(refused: SbiResponse) -> SbiResponse {
     SbiResponse::with_status(refused.status)
         .with_json_body(&json!({ "error": problem }))
         .unwrap_or(refused)
-}
-
-/// POST /namf-comm/v1/ue-contexts/{ueContextId}/release —
-/// Namf_Communication_ReleaseUEContext (TS 29.518 §5.2.2.2.4.1).
-///
-/// A source AMF that received Handover Cancel from the 5G-AN releases the context it
-/// created on this (target) AMF. *"the target AMF shall return '204 No Content' with
-/// an empty content in the POST response"* (`29518-k00.txt:2912-2913`).
-///
-/// `ngapCause` is required (`UEContextRelease`). Only a context CreateUEContext made and
-/// no gNB has taken up yet is released, for the AMF that made it.
-fn handle_release_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let Some(body) = parse_json_body(request) else {
-        return malformed_body();
-    };
-    let Some(cause) = body.get("ngapCause") else {
-        return mandatory_ie_missing("ngapCause");
-    };
-    // TS 29.571 `NgApCause`: both members are required.
-    if ["group", "value"]
-        .iter()
-        .any(|m| cause.get(m).and_then(Value::as_u64).is_none())
-    {
-        return mandatory_ie_incorrect("ngapCause", "group and value must be unsigned integers");
-    }
-    let Some(ue) = find_ue_by_context_id(ue_context_id) else {
-        return context_not_found(ue_context_id);
-    };
-    match undo_prepared_ue_context(&ue, crate::context::PreparedBy::Create, request) {
-        Ok(()) => {
-            log::info!(
-                "[{ue_context_id}] ReleaseUEContext: context released (ue_id={}, NGAP cause \
-                 {cause})",
-                ue.id
-            );
-            SbiResponse::no_content()
-        }
-        Err(refused) => *refused,
-    }
 }
 
 /// Remove the context `ue` that `operation` prepared here, for the NF that prepared it,
