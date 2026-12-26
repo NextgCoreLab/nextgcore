@@ -87,7 +87,7 @@ pub(crate) fn handle_dereg_notification(sm_context_ref: &str, request: &SbiReque
         binding.psi
     );
     let reference = sm_context_ref.to_string();
-    crate::spawn_gsm_expiry(async move {
+    crate::spawn_gsm_release(async move {
         if release == (Release::MovedAway { by_epdg: true })
             && crate::up_connection_active(&reference)
         {
