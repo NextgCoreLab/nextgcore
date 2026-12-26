@@ -618,10 +618,15 @@ fn start(next_id: &AtomicU64, sock: KernelSctpSocket, remote: SocketAddr, servin
     // What DTLS needs is known before the task: a flood is to cost little.
     let mut permit = None;
     if let Some(dtls) = &serving.dtls {
-        let may_use_dtls = sock.peer_wants_data_authenticated().unwrap_or_else(|e| {
-            log::debug!("Kernel-SCTP: {remote}: SCTP_PEER_AUTH_CHUNKS: {e}");
-            false
-        });
+        let may_use_dtls = match sock.peer_wants_data_authenticated() {
+            Ok(wants) => wants,
+            // The peer has left already. That says nothing about SCTP-AUTH.
+            Err(e) => {
+                serving.dtls_failed(remote, &e.to_string());
+                abort_on_close(&sock);
+                return;
+            }
+        };
         if may_use_dtls {
             permit = serving.permit(dtls, remote);
         } else if dtls.required {

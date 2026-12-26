@@ -481,7 +481,8 @@ async fn silent_peers_are_limited_where_dtls_is_allowed_only() {
     let silent = socket(&server, true).await;
     let leaves = socket(&server, true).await;
     for refused in 1..=3 {
-        drop(try_socket(&server, true).await);
+        // Kept until it is counted: the server cannot ask a peer that has left.
+        let _refused = try_socket(&server, true).await;
         let expected = DtlsCounts {
             refused,
             ..DtlsCounts::default()
@@ -557,7 +558,7 @@ async fn associations_in_the_handshake_count_for_the_admission() {
     let is_turned_away = |times: usize| {
         let (server, turned_away) = (&server, &turned_away);
         async move {
-            drop(try_socket(server, true).await);
+            let _refused = try_socket(server, true).await;
             let end = Instant::now() + SOON;
             while turned_away.load(Ordering::Relaxed) < times && Instant::now() < end {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -574,7 +575,8 @@ async fn associations_in_the_handshake_count_for_the_admission() {
     open.close().await;
     closed(&mut rx).await;
     for refused in 1..=4 {
-        drop(try_socket(&server, true).await);
+        // Kept until it is counted: the server cannot ask a peer that has left.
+        let _refused = try_socket(&server, true).await;
         let expected = DtlsCounts {
             opened: 1,
             refused,
