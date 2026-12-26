@@ -29,9 +29,9 @@
 //! # When the SCP does the discovery (#2931)
 //!
 //! The SCP finds the UDR for the POST, and the answer names it: renewal, audit and DELETE
-//! go there. When it gives no answer the SCP finds another UDR for the same request. That one
-//! has the subscription too, or says with a 404 that a new one is needed, so the audit asks
-//! the NRF nothing.
+//! go there. When the SCP does not reach it, the SCP finds another UDR for the same request.
+//! That one has the subscription too, or says with a 404 that a new one is needed, so the audit
+//! asks the NRF nothing. A UDR that got the request and gave no answer is not gone.
 //!
 //! # Off every request path
 //!
@@ -286,13 +286,11 @@ fn with_subscription(request: SbiRequest, notification_uri: &str) -> SbiRequest 
     request.with_body(body.to_string(), "application/json")
 }
 
-/// Send `request`, which may be sent twice, for a subscription at `udr`. When the UDR gives no
-/// answer and the SCP does the discovery, it finds another one.
+/// Send `request` for a subscription at `udr`. When the SCP does the discovery and does not
+/// reach this UDR, it finds another one.
 async fn send(udr: &Producer, request: SbiRequest) -> SbiResult<SbiResponse> {
     match udr_send(udr, request.clone()).await {
-        // Another UDR would be asked through the same SCP.
-        Err(SbiError::ScpUnreachable(why)) => Err(SbiError::ScpUnreachable(why)),
-        Err(_) if delegates() && matches!(udr, Producer::At(..)) => {
+        Err(SbiError::TargetNotReached(_)) if delegates() => {
             udr_send(&found_by_the_scp(), request).await
         }
         answer => answer,
@@ -538,7 +536,8 @@ async fn delete_at(sub: &Subscription) {
     };
     let path = uri_path_only(resource);
     match send(&sub.udr, SbiRequest::delete(path.clone())).await {
-        Ok(resp) if (200..300).contains(&resp.status) => {
+        // 404: the UDR does not have it, which is what is wanted.
+        Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 => {
             log::info!("Policy-data subscription {resource} deleted");
         }
         Ok(resp) => log::warn!(

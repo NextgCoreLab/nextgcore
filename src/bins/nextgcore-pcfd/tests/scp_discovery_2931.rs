@@ -232,6 +232,15 @@ async fn a_subscription_stays_at_its_udr(scp: &Peer, nrf: &Peer) {
     scp.answers([udr_is_down(), no_udr()]);
     let unknown = renew(&subscription).await;
     assert!(matches!(unknown, Check::Unknown(_)), "{unknown:?}");
+
+    // The UDR may have got a request that has no answer: no other one gets it.
+    for status in [502, 504] {
+        let no_cause = SbiResponse::with_status(status).with_header("Server", "SCP-scp1.5gc.local");
+        scp.answers([no_cause, from_udr(404)]);
+        let unknown = renew(&subscription).await;
+        assert!(matches!(unknown, Check::Unknown(_)), "{unknown:?}");
+        assert_eq!(scp.got(), [at_udr("PUT")]);
+    }
     assert!(lock(&nrf.got).is_empty(), "the PCF discovers no UDR");
 }
 
