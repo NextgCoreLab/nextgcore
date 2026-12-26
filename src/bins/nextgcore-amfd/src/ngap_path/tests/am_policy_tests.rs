@@ -20,7 +20,7 @@ const RESOURCE: &str = "http://pcf/npcf-am-policy-control/v1/policies/am-1";
 
 /// A PCF that answers a create with `created` and an update with `updated`. What it is asked
 /// about AM policies comes out as path and body.
-async fn pcf(
+pub(super) async fn pcf(
     created: Value,
     updated: Value,
 ) -> (SbiServer, u16, UnboundedReceiver<(String, Value)>) {
