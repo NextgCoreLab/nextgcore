@@ -247,6 +247,18 @@ pub(super) async fn register_as(
     nssai: serde_json::Value,
     nssf: Option<serde_json::Value>,
 ) -> (Option<Vec<SNssai>>, Vec<u8>, Vec<Query>) {
+    register_a_ue(true, registration_type, id, requested, nssai, nssf).await
+}
+
+/// [`register_as`] of a UE that the AMF still has as registered, or of a new one.
+pub(super) async fn register_a_ue(
+    is_registered: bool,
+    registration_type: u8,
+    id: u64,
+    requested: &[SNssai],
+    nssai: serde_json::Value,
+    nssf: Option<serde_json::Value>,
+) -> (Option<Vec<SNssai>>, Vec<u8>, Vec<Query>) {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_nf, port, asked) = stand_in(nssai, nssf).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
@@ -258,6 +270,7 @@ pub(super) async fn register_as(
     server.udm_override = Some(("127.0.0.1".to_string(), port));
     secured_registered_ue(&mut server, id, 61);
     server.ue_auth_state.with_mut(id, |state| {
+        state.registered = is_registered;
         state.amf_ue.supi = Some(format!("imsi-00101000{id}"));
         state.amf_ue.registration_type = registration_type;
         state.amf_ue.requested_nssai = requested.to_vec();

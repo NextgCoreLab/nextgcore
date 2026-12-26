@@ -4,7 +4,7 @@ use super::authenticated_supi_tests::{answers, protected, registered, At};
 use super::connection_end_tests::{rig, uplink, ASSOC};
 use super::handler_tests::{dl_nas_message_type, registration_accept_of, Sent};
 use super::integrity_failure_tests::{service_request_for, ue_reads};
-use super::slice_selection_tests::{establishment, register_as, update, update_request, Before};
+use super::slice_selection_tests::{establishment, register_a_ue, update, update_request, Before};
 use super::*;
 use crate::gmm_build::registration_type::{
     EMERGENCY, INITIAL, MOBILITY_UPDATING, PERIODIC_UPDATING,
@@ -31,7 +31,8 @@ fn has(octets: &[u8], part: &[u8]) -> bool {
     octets.windows(part.len()).any(|w| w == part)
 }
 
-/// An initial registration in tracking area 1, over NR.
+/// An initial registration in tracking area 1, over NR, of a new UE and of one that the AMF
+/// still has as registered: refused, neither is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_registration_is_refused_where_the_subscription_forbids_it_2805() {
     let s1 = [SNssai { sst: 1, sd: None }];
@@ -64,12 +65,14 @@ async fn a_registration_is_refused_where_the_subscription_forbids_it_2805() {
             None,
         ),
     ];
-    for (n, (data, kind, cause)) in (7_280_500u64..).zip(cases) {
-        let (allowed, sent, _) = register_as(kind, n, &s1, with(data.clone()), None).await;
-        let what = format!("{data}, type {kind}");
+    let cases = cases.iter().flat_map(|case| [(false, case), (true, case)]);
+    for (n, (held, (data, kind, cause))) in (7_280_500u64..).zip(cases) {
+        let subscription = with(data.clone());
+        let (allowed, sent, _) = register_a_ue(held, *kind, n, &s1, subscription, None).await;
+        let what = format!("{data}, type {kind}, registered: {held}");
         assert_eq!(allowed.is_none(), cause.is_some(), "{what}");
         match cause {
-            Some(cause) => assert!(has(&sent, &[0x7E, 0, REJECT, cause]), "{what}"),
+            Some(cause) => assert!(has(&sent, &[0x7E, 0, REJECT, *cause]), "{what}"),
             None => assert!(!has(&sent, &[0x7E, 0, REJECT]), "{what}"),
         }
     }
