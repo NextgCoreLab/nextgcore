@@ -57,10 +57,10 @@ pub fn build_ng_setup_response_with_diagnostics_asn1(
     diagnostics: &[IeDiagnostic],
 ) -> Option<Vec<u8>> {
     use ngap_gen::{
-        AMFName, AMFPointer, AMFRegionID, AMFSetID, NGSetupResponse, NGSetupResponseProtocolIEs,
+        AMFName, NGSetupResponse, NGSetupResponseProtocolIEs,
         NGSetupResponseProtocolIEs_Entry as Entry, NGSetupResponseProtocolIEs_EntryValue as Ie,
         PLMNSupportItem, PLMNSupportList, ProtocolIE_ID, RelativeAMFCapacity, ServedGUAMIItem,
-        ServedGUAMIList, SliceSupportItem, SliceSupportList, GUAMI, NGAP_PDU,
+        ServedGUAMIList, SliceSupportItem, SliceSupportList, NGAP_PDU,
     };
 
     let amf_name = ctx.amf_name.as_deref().unwrap_or("AMF").to_string();
@@ -70,13 +70,7 @@ pub fn build_ng_setup_response_with_diagnostics_asn1(
         .iter()
         .take(ctx.num_of_served_guami)
         .map(|guami| ServedGUAMIItem {
-            guami: GUAMI {
-                plmn_identity: ngap_gen::PLMNIdentity(encode_plmn_id(&guami.plmn_id).to_vec()),
-                amf_region_id: AMFRegionID(low_bits(u64::from(guami.amf_id.region), 8)),
-                amf_set_id: AMFSetID(low_bits(u64::from(guami.amf_id.set), 10)),
-                amf_pointer: AMFPointer(low_bits(u64::from(guami.amf_id.pointer), 6)),
-                ie_extensions: None,
-            },
+            guami: generated_guami(guami),
             backup_amf_name: None,
             ie_extensions: None,
         })
@@ -3172,29 +3166,56 @@ fn aper_length(data: &[u8], pos: usize) -> Option<(usize, usize)> {
 ///   2 bits padded, then its value as an open type.
 ///
 /// `None` when the framing does not parse or the IE is absent.
-fn find_protocol_ie_value(data: &[u8], id: u16) -> Option<Vec<u8>> {
+pub(crate) fn find_protocol_ie_value(data: &[u8], id: u16) -> Option<Vec<u8>> {
     // Octet 0: CHOICE; octet 1: procedureCode; octet 2: criticality.
     if data.len() < 3 || data[0] & 0x80 != 0 {
         log::debug!("NGAP PDU framing not recognised while looking for IE {id}");
         return None;
     }
-    let (value_len, value_start) = aper_length(data, 3)?;
-    let value = data.get(value_start..value_start.checked_add(value_len)?)?;
-    // value[0]: the message SEQUENCE's extension bit + padding.
-    let count = usize::from(u16::from_be_bytes([*value.get(1)?, *value.get(2)?]));
+    let (value, count) = message_value(data)?;
     let mut pos = 3;
     for _ in 0..count {
-        let ie_id = u16::from_be_bytes([*value.get(pos)?, *value.get(pos + 1)?]);
-        // pos + 2: the IE criticality octet.
-        let (len, start) = aper_length(value, pos + 3)?;
-        let end = start.checked_add(len)?;
-        let ie_value = value.get(start..end)?;
+        let (ie_id, _, ie_value, end) = protocol_ie_at(value, pos)?;
         if ie_id == id {
             return Some(ie_value.to_vec());
         }
         pos = end;
     }
     None
+}
+
+/// Every protocol IE of `data` as (id, criticality, value), by the walk of
+/// [`find_protocol_ie_value`]; `None` when the framing does not parse to its end.
+fn protocol_ies(data: &[u8]) -> Option<Vec<(u16, u8, &[u8])>> {
+    if data.len() < 3 || data[0] & 0x80 != 0 {
+        return None;
+    }
+    let (value, count) = message_value(data)?;
+    let (mut pos, mut ies) = (3, Vec::new());
+    for _ in 0..count {
+        let (id, criticality, ie_value, end) = protocol_ie_at(value, pos)?;
+        ies.push((id, criticality, ie_value));
+        pos = end;
+    }
+    Some(ies)
+}
+
+/// The message in the NGAP PDU `data` and the count of its IEs.
+fn message_value(data: &[u8]) -> Option<(&[u8], usize)> {
+    let (len, start) = aper_length(data, 3)?;
+    let value = data.get(start..start.checked_add(len)?)?;
+    // value[0]: the message SEQUENCE's extension bit + padding.
+    let count = u16::from_be_bytes([*value.get(1)?, *value.get(2)?]);
+    Some((value, usize::from(count)))
+}
+
+/// The protocol IE at `pos`: its id, criticality and value, and where the next one begins.
+fn protocol_ie_at(message: &[u8], pos: usize) -> Option<(u16, u8, &[u8], usize)> {
+    let id = u16::from_be_bytes([*message.get(pos)?, *message.get(pos + 1)?]);
+    let criticality = *message.get(pos + 2)? >> 6;
+    let (len, start) = aper_length(message, pos + 3)?;
+    let end = start.checked_add(len)?;
+    Some((id, criticality, message.get(start..end)?, end))
 }
 
 /// Which UE id a UE-associated NGAP PDU names (#813): the AMF UE NGAP ID when it has
@@ -4314,6 +4335,216 @@ pub fn build_overload_stop_asn1() -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+/// Whether `name` can be an `AMFName` (TS 38.413 §9.3.3.21): a PrintableString of 1 to 150
+/// characters.
+pub fn is_amf_name(name: &str) -> bool {
+    (1..=150).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" '()+,-./:=?".contains(&b))
+}
+
+/// Build an AMF STATUS INDICATION (TS 38.413 §9.2.6.10) that names `guamis` as unavailable, each
+/// with the AMF that takes it over when there is one.
+pub fn build_amf_status_indication(
+    guamis: &[crate::context::Guami],
+    backup_amf_name: Option<&str>,
+) -> Option<Vec<u8>> {
+    use ngap_gen::{
+        AMFStatusIndication, AMFStatusIndicationProtocolIEs,
+        AMFStatusIndicationProtocolIEs_Entry as Entry,
+        AMFStatusIndicationProtocolIEs_EntryValue as Ie, UnavailableGUAMIItem,
+        UnavailableGUAMIList,
+    };
+    let items = guamis
+        .iter()
+        .map(|guami| UnavailableGUAMIItem {
+            guami: generated_guami(guami),
+            timer_approach_for_guami_removal: None,
+            backup_amf_name: backup_amf_name.map(|name| ngap_gen::AMFName(name.to_string())),
+            ie_extensions: None,
+        })
+        .collect();
+    let pdu = ngap_gen::NGAP_PDU::InitiatingMessage(ngap_gen::InitiatingMessage {
+        procedure_code: ngap_gen::ProcedureCode(ngap_gen::ID_AMF_STATUS_INDICATION),
+        criticality: ngap_gen::Criticality(ngap_gen::Criticality::IGNORE),
+        value: ngap_gen::InitiatingMessageValue::Id_AMFStatusIndication(AMFStatusIndication {
+            protocol_i_es: AMFStatusIndicationProtocolIEs(vec![Entry {
+                id: ngap_gen::ProtocolIE_ID(ngap_gen::ID_UNAVAILABLE_GUAMI_LIST),
+                criticality: ngap_gen::Criticality(ngap_gen::Criticality::REJECT),
+                value: Ie::Id_UnavailableGUAMIList(UnavailableGUAMIList(items)),
+            }]),
+        }),
+    });
+    match nextgcore_ngap_gen::encode(&pdu) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            log::error!("Failed to encode AMF Status Indication: {e:?}");
+            None
+        }
+    }
+}
+
+/// An AMF-context GUAMI as the generated one.
+fn generated_guami(guami: &crate::context::Guami) -> ngap_gen::GUAMI {
+    ngap_gen::GUAMI {
+        plmn_identity: ngap_gen::PLMNIdentity(encode_plmn_id(&guami.plmn_id).to_vec()),
+        amf_region_id: ngap_gen::AMFRegionID(low_bits(u64::from(guami.amf_id.region), 8)),
+        amf_set_id: ngap_gen::AMFSetID(low_bits(u64::from(guami.amf_id.set), 10)),
+        amf_pointer: ngap_gen::AMFPointer(low_bits(u64::from(guami.amf_id.pointer), 6)),
+        ie_extensions: None,
+    }
+}
+
+/// What an UPLINK RAN CONFIGURATION TRANSFER (TS 38.413 §9.2.7.1) is to the AMF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UplinkRanConfigurationTransferDecode {
+    /// Relay `son_transfer`.
+    Proceed {
+        /// The value of the SON Configuration Transfer IE, as it came.
+        son_transfer: Option<Vec<u8>>,
+        /// It carries a transfer towards EPS.
+        other: bool,
+        /// The report of "ignore IE and notify sender" IEs.
+        error_indication: Option<CriticalityErrorIndication>,
+    },
+    /// An IE marked "reject" is not comprehended (§10.3.4.2).
+    Reject(CriticalityErrorIndication),
+    /// The framing of the message does not parse.
+    Undecodable,
+}
+
+/// Read an UPLINK RAN CONFIGURATION TRANSFER. "The AMF does not interpret the transferred RAN
+/// configuration information" (§8.8.1.1): only the framing of its IEs is read, so contents of a
+/// later release pass.
+pub fn decode_uplink_ran_configuration_transfer(
+    data: &[u8],
+) -> UplinkRanConfigurationTransferDecode {
+    use UplinkRanConfigurationTransferDecode::{Proceed, Reject, Undecodable};
+    let Some(ies) = protocol_ies(data) else {
+        return Undecodable;
+    };
+    let (mut son_transfer, mut other) = (None, false);
+    let (mut reject, mut notify) = (Vec::new(), Vec::new());
+    for (id, criticality, value) in ies {
+        match id {
+            ngap_gen::ID_SON_CONFIGURATION_TRANSFER_UL => {
+                son_transfer.get_or_insert(value.to_vec());
+            }
+            ngap_gen::ID_ENDC_SON_CONFIGURATION_TRANSFER_UL
+            | ngap_gen::ID_INTERSYSTEM_SON_CONFIGURATION_TRANSFER_UL => other = true,
+            _ => {
+                let not_understood = IeDiagnostic {
+                    ie_id: id,
+                    criticality,
+                    type_of_error: ngap_gen::TypeOfError::NOT_UNDERSTOOD,
+                };
+                match criticality {
+                    ngap_gen::Criticality::REJECT => reject.push(not_understood),
+                    ngap_gen::Criticality::NOTIFY => notify.push(not_understood),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let report = |cause_protocol, diagnostics| {
+        handover_report(
+            ngap_gen::ID_UPLINK_RAN_CONFIGURATION_TRANSFER,
+            ngap_gen::TriggeringMessage::INITIATING_MESSAGE,
+            data[2] >> 6,
+            (None, None),
+            cause_protocol,
+            diagnostics,
+        )
+    };
+    if !reject.is_empty() {
+        return Reject(report(
+            ngap_gen::CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT,
+            reject,
+        ));
+    }
+    Proceed {
+        son_transfer,
+        other,
+        error_indication: (!notify.is_empty()).then(|| {
+            report(
+                ngap_gen::CauseProtocol::ABSTRACT_SYNTAX_ERROR_IGNORE_AND_NOTIFY,
+                notify,
+            )
+        }),
+    }
+}
+
+/// The RAN node a SON Configuration Transfer is for (TS 38.413 §9.3.3.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SonTransferTarget {
+    /// The Global RAN Node ID.
+    Node(GlobalRanNodeId),
+    /// The gNB of this NR cell. §8.8.1.2: with an NR CGI "the AMF shall, if supported, ignore
+    /// the Global RAN Node ID IE".
+    NrCell {
+        /// The PLMN of the cell, as on the wire.
+        plmn: [u8; 3],
+        /// The NR Cell Identity, 36 bits.
+        nci: u64,
+    },
+}
+
+/// Whom the SON Configuration Transfer IE value `son_transfer` is for; `None` when that does
+/// not decode or is no gNB or ng-eNB.
+pub fn son_transfer_target(son_transfer: &[u8]) -> Option<SonTransferTarget> {
+    use ngap_gen::TargetRANNodeID_SONIE_Extensions_EntryExtensionValue::Id_NR_CGI;
+    let (transfer, _) = nextgcore_ngap_gen::decode_contained_with_unknown_ies::<
+        ngap_gen::SONConfigurationTransfer,
+    >(son_transfer)
+    .map_err(|e| log::debug!("SON Configuration Transfer: {e:?}"))
+    .ok()?;
+    let target = transfer.target_ran_node_id_son;
+    let extensions = target.ie_extensions.map(|e| e.0).unwrap_or_default();
+    if let Some(entry) = extensions.into_iter().next() {
+        let Id_NR_CGI(cgi) = entry.extension_value;
+        return Some(SonTransferTarget::NrCell {
+            plmn: cgi.plmn_identity.0.as_slice().try_into().ok()?,
+            nci: cgi
+                .nr_cell_identity
+                .0
+                .iter()
+                .fold(0, |v, bit| (v << 1) | u64::from(*bit)),
+        });
+    }
+    domain_global_ran_node_id(&target.global_ran_node_id).map(SonTransferTarget::Node)
+}
+
+/// Build a DOWNLINK RAN CONFIGURATION TRANSFER (TS 38.413 §9.2.7.2) around the SON Configuration
+/// Transfer IE value `son_transfer`, whose octets are not touched. `None` for one of 16 KiB or
+/// more, whose length would need fragments (X.691 §11.9.3.8).
+pub fn build_downlink_ran_configuration_transfer(son_transfer: &[u8]) -> Option<Vec<u8>> {
+    let ignore = ngap_gen::Criticality::IGNORE << 6;
+    // The message SEQUENCE without extensions, with one IE.
+    let mut message = vec![0x00, 0x00, 0x01];
+    message.extend_from_slice(&ngap_gen::ID_SON_CONFIGURATION_TRANSFER_DL.to_be_bytes());
+    message.push(ignore);
+    push_aper_open_type(&mut message, son_transfer)?;
+    let mut pdu = vec![
+        0x00,
+        ngap_gen::ID_DOWNLINK_RAN_CONFIGURATION_TRANSFER,
+        ignore,
+    ];
+    push_aper_open_type(&mut pdu, &message)?;
+    Some(pdu)
+}
+
+/// Append `value` as an open type: its length ([`aper_length`]), then its octets.
+fn push_aper_open_type(out: &mut Vec<u8>, value: &[u8]) -> Option<()> {
+    match value.len() {
+        len @ 0..=0x7f => out.push(len as u8),
+        len @ 0x80..=0x3fff => out.extend_from_slice(&(0x8000 | len as u16).to_be_bytes()),
+        _ => return None,
+    }
+    out.extend_from_slice(value);
+    Some(())
 }
 
 /// The hand-written Cause a generated one maps to; misc/unspecified for a

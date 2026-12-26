@@ -105,6 +105,7 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `amf_sctp_associations_out_of_room_total` | counter | | SCTP associations ended because the received data filled its store and none of it could be read (`userspace` backend only) |
 | `amf_sctp_associations_not_reading_total` | counter | | SCTP associations aborted because the gNB did not take what the AMF sent (#2675) |
 | `amf_ng_setup_timeouts_total` | counter | `setup` (`none`: no NG SETUP REQUEST came, `refused`: each got NG SETUP FAILURE, `additional`: an additional association of a gNB, not supported) | SCTP associations ended because NG Setup did not succeed within `amf.ngap.setup_timeout_ms` (#3141) |
+| `amf_ngap_son_transfer_no_target` | counter | | SON Configuration Transfers not passed on, because no gNB that has set NG up is the target they name (#2686) |
 | `amf_ng_reset_ue_idled` | counter | | registered UEs an NG Reset moved to CM-IDLE (#754) |
 | `amf_ngap_ue_associated_refused` | counter | | UE-associated NGAP messages refused for a UE the sender does not serve (#739) |
 | `amf_unauthenticated_ue_dropped` | counter | | UEs released before they authenticated, because the limit on such UEs (`AMF_MAX_UNAUTHENTICATED_UES`) was reached |
