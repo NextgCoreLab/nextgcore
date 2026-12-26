@@ -68,9 +68,18 @@ session; its usage goes on being counted, and the Initial is sent again with a g
 the end of the PDU session a request is tried five times, then its usage is lost (a warning and
 `smf_charging_sessions_lost_total`); keeping it is the second PR.
 
-No CHF configured, given by the PCF, or listed: no charging, no URR, and one line in the log when
-that begins, not one per session. While the NRF does not answer, what it said before holds; if it
-never answered, sessions are charged, since the CHF may be there.
+No CHF configured, given by the PCF, or ever listed: no charging, no URR, and one line in the log
+when that begins, not one per session. While the NRF does not answer, what it said before holds; if
+it never answered, sessions are charged, since the CHF may be there.
+
+A CHF that stops its heartbeat is not listed any more, as one that is taken away. The first is an
+outage, so both are taken as one: the profiles that were listed are remembered (64), and a session
+that one of them served is charged and waits. The same with an SCP that found a CHF before. After
+a restart the charging sessions of the state file say that there was a CHF. One warning when it
+begins, one line when it ends. Only `smf.charging.enabled: false` takes the CHF away.
+
+A session that begins while the NRF has not answered, and then has no CHF, is not charged. If it has
+usage, that is a warning and counts as lost.
 
 ### Which CHF
 
@@ -127,6 +136,16 @@ One without an answer is sent again as it was, with the same number and
 A charging session that the CHF refuses (`CHARGING_NOT_APPLICABLE` or another 4xx) is over, and
 the PDU session goes on without charging. One that the CHF does not know any more (404) is opened
 again and gets the same usage; if that happens four times in a row it is over, too.
+
+307, 308 and 401 are no refusal. The SBI client follows a redirect by itself to a CHF that is known
+from the NRF. It does not follow one to another address, which nobody vouches for: the request is
+sent again later.
+
+After a restart the request without an answer goes out with `retransmissionIndicator`, since nobody
+knows whether it was on its way when the SMF stopped.
+
+The Charging IDs of a run begin at a random number that has no ID of a restored session among the
+next 2^24.
 
 ### Settings
 

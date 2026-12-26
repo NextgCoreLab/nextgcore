@@ -382,7 +382,14 @@ async fn the_session_does_not_wait_for_a_chf_2737() {
         began.elapsed()
     );
     let seid = net.binding().usage.smf_seid;
+    let mut other = net.binding();
     net.release().await;
+    // The CHF has 30 s for each answer. Another session that ends meanwhile takes nothing away.
+    usage_mon::age_ended_for_test(seid);
+    other.usage.smf_seid += 1000;
+    usage_mon::session_ends(&mut other);
+    usage_mon::forget_charging(other.usage.smf_seid);
+    assert!(usage_mon::ended_charging(seid, |_, _| ()).is_some());
     let gone = || usage_mon::ended_charging(seid, |_, _| ()).is_none();
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     while !gone() {
@@ -617,6 +624,7 @@ async fn a_refused_session_goes_on_uncharged_2737() {
     chf.got().answers = vec![(403, json!({ "cause": "CHARGING_NOT_APPLICABLE" }))];
     let net = Net::new(9, all_traffic()).await;
     let counted = || net.binding().usage.charging_urrs().len();
+    let seid = net.binding().usage.smf_seid;
     until("no URR for charging", || {
         chf.got().requests.len() == 1 && counted() == 0
     })
@@ -626,6 +634,7 @@ async fn a_refused_session_goes_on_uncharged_2737() {
     net.release().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(chf.got().operations(), [("create", 403)]);
+    assert!(usage_mon::ended_charging(seid, |_, _| ()).is_none());
     chf.stop().await;
 }
 
@@ -677,6 +686,137 @@ async fn a_session_that_the_chf_lost_is_opened_again_2737() {
     net.until_counted(8000).await;
     net.release().await;
     chf.stop().await;
+}
+
+/// A redirect to a CHF that the client does not know, and a token that is not taken, are no
+/// refusal: the request is sent again, and not as one that may have been processed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_and_a_401_do_not_end_it_2737() {
+    alone!(_state);
+    let chf = Chf::start(limits(3000)).await;
+    chf.got().answers = [307, 401, 308].map(|s| (s, json!({}))).to_vec();
+    let net = Net::new(1, all_traffic()).await;
+    chf.until("the Initial", |g| g.taken().count() == 1).await;
+    chf.got().answers = [308, 401, 307].map(|s| (s, json!({}))).to_vec();
+    net.uplink(OTHER, 4).await;
+    chf.until("the Update", |g| g.taken().count() == 2).await;
+    net.until_counted(4000).await;
+    chf.got().answers = vec![(307, json!({})), (401, json!({}))];
+    net.release().await;
+    chf.until("the Termination", Got::done).await;
+    let got = chf.all();
+    assert_eq!((got.requests.len(), got.octets(10)), (11, 4000));
+    let again = |(_, body, _): &(String, Value, u16)| body.get("retransmissionIndicator").is_some();
+    assert!(!got.requests.iter().any(again));
+    chf.stop().await;
+}
+
+/// A CHF that crashes: the NRF lists none. A session whose Initial it did not take goes on,
+/// a new one begins, and both are charged when it is back. In all it is what the UE sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chf_that_crashed_is_waited_for_2737() {
+    alone!(_state);
+    let chf = Chf::start(limits(3000)).await;
+    let listed = listed_at(&chf);
+    chf.got().answers = vec![(503, json!({})); 1000];
+    chf::configure(true, None);
+    chf._known.lists(listed.clone());
+    let mut net = Net::new(2, all_traffic()).await;
+    chf.until("the Initial", |g| g.requests.len() > 1).await;
+    chf._known.lists(Vec::new());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before = std::mem::take(&mut chf.got().requests).len();
+    assert!(before > 1);
+    chf.got().answers.clear();
+    net.uplink(OTHER, 4).await;
+    net.until_counted(4000).await;
+    let created = created_2315("imsi-001010000035798", 3).await;
+    let second = reference_of_2315(&created);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let charged = |r: &str| lookup_policy_binding(r).unwrap().usage.charging.unwrap();
+    for r in [&net.reference, &second] {
+        assert!(!charged(r).over, "it waits");
+    }
+    assert_eq!(chf.got().requests.len(), 0, "nobody to ask");
+    chf._known.lists(listed);
+    chf.until("both", |g| {
+        g.operations().iter().filter(|o| o.0 == "create").count() == 2
+    })
+    .await;
+    let first = std::mem::replace(&mut net.reference, second);
+    let released = release_context(&first, Release::Requested).await;
+    assert_eq!(released.status, 204);
+    chf.until("the first ends", Got::done).await;
+    assert_eq!(chf.got().octets(10), 4000);
+    settle_sm_policy_deletes_for_test().await;
+    net.forget_deletes();
+    net.release().await;
+    chf.until("the second ends", |g| {
+        g.operations().iter().filter(|o| o.0 == "release").count() == 2
+    })
+    .await;
+    chf.stop().await;
+}
+
+/// The profile of `chf` at the NRF.
+fn listed_at(chf: &Chf) -> Vec<Value> {
+    let chf::Chf::At(root) = chf::find(&wanted_by("imsi-001010000027371"), None).unwrap() else {
+        panic!("it has an address")
+    };
+    assert!(chf.got().requests.is_empty());
+    let port: u16 = root.rsplit(':').next().unwrap().parse().unwrap();
+    vec![json!({
+        "nfInstanceId": "a", "nfType": "CHF", "nfStatus": "REGISTERED",
+        "nfServices": [{
+            "serviceName": "nchf-convergedcharging", "scheme": "http",
+            "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": port }],
+        }],
+    })]
+}
+
+/// A session that begins and never gets a CHF is lost with what it has counted, which is
+/// told, when there never was one. A restored one waits, unless charging is turned off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn usage_without_a_chf_is_counted_as_lost_2737() {
+    alone!(_state);
+    for restored in [false, true] {
+        let chf = Chf::start(limits(0)).await;
+        chf::configure(true, None);
+        let _known = chf::ForTest::listed(None);
+        let lost = charging_session::lost_for_test();
+        let net = Net::new(4, all_traffic()).await;
+        net.uplink(OTHER, 2).await;
+        net.until_counted(2000).await;
+        let is_over = || net.binding().usage.charging.is_none_or(|s| s.over);
+        assert!(!is_over(), "the NRF has not answered yet");
+        if restored {
+            charging_session::restored();
+        }
+        // One for others only.
+        let others = json!({ "sNssais": [{ "sst": 9 }] });
+        let others = merged(listed_for_others(), others);
+        _known.lists(vec![others]);
+        if restored {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(!is_over(), "it waits");
+            chf::configure(false, None);
+        }
+        until("it is over", is_over).await;
+        assert_eq!(charging_session::lost_for_test(), lost + 1);
+        net.release().await;
+        assert_eq!(chf.got().requests.len(), 0);
+        chf.stop().await;
+    }
+}
+
+fn listed_for_others() -> Value {
+    json!({
+        "nfInstanceId": "b", "nfType": "CHF", "nfStatus": "REGISTERED",
+        "nfServices": [{
+            "serviceName": "nchf-convergedcharging", "scheme": "http",
+            "ipEndPoints": [{ "ipv4Address": "192.0.2.7", "port": 80 }],
+        }],
+    })
 }
 
 /// The path and answer of a notification of the CHF.
@@ -777,6 +917,12 @@ async fn a_charging_session_survives_a_restart_2737() {
     };
     let restored: context::PolicyBinding = serde_json::from_value(stored.clone()).unwrap();
     assert_eq!(serde_json::to_value(&restored).unwrap(), stored);
+    // The SMF stopped before it knew what came of the request.
+    let mut on_its_way = stored.clone();
+    let request = &mut on_its_way["usage"]["charging"]["unanswered"];
+    assert_eq!(request["sent"], true);
+    request["sent"] = false.into();
+    let restored: context::PolicyBinding = serde_json::from_value(on_its_way).unwrap();
     put(Some(restored));
     charging_session::restored();
     chf.until("the Update", |g| g.taken().count() == 2).await;
@@ -1046,6 +1192,7 @@ async fn a_lost_upf_does_not_keep_the_session_open_2737() {
     net.until_counted(4000).await;
     let r = net.reference.clone();
     let upf = pfcp_path::global_client().expect("the UPF");
+    let lost = charging_session::lost_for_test();
     upf.teardown_association("a test").await;
     abandon_gsm_procedure_for_test(&r).await;
     assert!(lookup_policy_binding(&r).is_none());
@@ -1057,6 +1204,7 @@ async fn a_lost_upf_does_not_keep_the_session_open_2737() {
     let got = chf.all();
     let (_, last, _) = got.requests.last().unwrap();
     assert_eq!((triggers(last), got.octets(10)), (vec!["FINAL"], 3000));
+    assert_eq!(charging_session::lost_for_test(), lost + 1);
     settle_sm_policy_deletes_for_test().await;
     net.stop().await;
     chf.stop().await;
@@ -1157,7 +1305,7 @@ fn wanted_by(supi: &str) -> chf::Session {
 }
 
 /// The CHF that the NRF lists. What it said holds while it does not answer; once it lists none,
-/// there is none.
+/// that one is down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_nrf_lists_the_chf_2737() {
     alone!(_state);
@@ -1199,7 +1347,7 @@ async fn the_nrf_lists_the_chf_2737() {
     assert_eq!(chf::find(&session, None), there, "it does not answer");
     *says.lock().unwrap() = (200, json!({ "nfInstances": [] }));
     chf::look().await;
-    assert_eq!(chf::find(&session, None), Err(chf::NoChf::None));
+    assert_eq!(chf::find(&session, None), Err(chf::NoChf::Down));
     nrf.stop().await.ok();
 }
 
@@ -1265,15 +1413,15 @@ async fn the_scp_finds_the_chf_2737() {
     scp.stop().await.ok();
     let seen = seen.lock().unwrap();
     let header = |n: usize, name: &str| seen[n].http.get_header(name).cloned();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.len(), 4);
     let kind = "3gpp-Sbi-Discovery-target-nf-type";
     assert_eq!(header(0, kind).as_deref(), Some("CHF"));
     let supi = header(0, "3gpp-Sbi-Discovery-supi");
     assert_eq!(supi.as_deref(), Some("imsi-001010000027378"));
     let gpsi = header(0, "3gpp-Sbi-Discovery-gpsi");
     assert_eq!(gpsi.as_deref(), Some("msisdn-14155550178"));
-    assert_eq!(header(1, "3gpp-Sbi-Target-apiRoot").as_deref(), Some(CHF));
-    assert_eq!(header(1, kind), None);
+    assert_eq!(header(2, "3gpp-Sbi-Target-apiRoot").as_deref(), Some(CHF));
+    assert_eq!(header(2, kind), None);
 }
 
 #[tokio::test]
@@ -1289,6 +1437,16 @@ async fn in_a_process_of_its_own_2737() {
     };
     let found = chf::find(&session, None).unwrap();
     assert_eq!(found, chf::Chf::Delegated);
+    let none = json!({ "x": "nobody" });
+    assert!(
+        chf::create(&found, &session, &none)
+            .await
+            .unwrap_err()
+            .no_chf
+    );
+    assert_eq!(chf::find(&session, None), Err(chf::NoChf::None));
+    assert!(!chf::may_be_there(&session));
+    assert!(!chf::ForTest::is_down(), "there never was one");
     let (response, created) = chf::create(&found, &session, &json!({})).await.unwrap();
     assert_eq!(response.status, 201);
     let created = created.expect("a resource");
@@ -1296,10 +1454,11 @@ async fn in_a_process_of_its_own_2737() {
     assert_eq!(created, want);
     let updated = chf::post(&format!("{created}/update"), &json!({})).await;
     assert_eq!(updated.unwrap().status, 200);
-    let none = chf::create(&found, &session, &json!({ "x": "nobody" })).await;
-    assert!(none.unwrap_err().no_chf);
-    assert_eq!(chf::find(&session, None), Err(chf::NoChf::None));
-    assert!(!chf::may_be_there(&session));
+    // Once it has found one, none is one that is down.
+    let none = chf::create(&found, &session, &none).await.unwrap_err();
+    assert!(!none.no_chf && !none.perhaps_processed);
+    assert!(chf::ForTest::is_down());
+    assert_eq!(chf::find(&session, None), Ok(chf::Chf::Delegated));
 }
 
 /// A session without a PCF is charged with the default rating group.

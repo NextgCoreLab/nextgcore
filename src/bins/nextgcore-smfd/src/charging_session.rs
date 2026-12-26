@@ -50,7 +50,7 @@ const LAST_REPORT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else 
 /// The wall clock may be set while a session waits for its time limit.
 const LONGEST_SLEEP: Duration = Duration::from_secs(300);
 
-/// Requests that the CHF did not take, and sessions whose last usage it did not get.
+/// Requests that the CHF did not take, and sessions of whose usage it did not get all.
 static REQUESTS_FAILED: AtomicU64 = AtomicU64::new(0);
 static SESSIONS_LOST: AtomicU64 = AtomicU64::new(0);
 
@@ -131,7 +131,7 @@ pub struct ChargingSession {
     /// The immediate triggers met since the last request.
     #[serde(default)]
     pub due: Vec<String>,
-    /// When the last request was made, in ms since 1970.
+    /// When the usage was last reported, or was to be, in ms since 1970.
     pub reported: i64,
     #[serde(default)]
     pub unanswered: Option<Request>,
@@ -147,6 +147,9 @@ pub struct ChargingSession {
     /// Nothing more goes to the CHF, and nothing is counted for it.
     #[serde(default)]
     pub over: bool,
+    /// It is from the state file: there was a CHF for it.
+    #[serde(skip)]
+    pub restored: bool,
 }
 
 /// [`chf::Session`] in the durable state.
@@ -318,11 +321,23 @@ impl Conditions {
     }
 }
 
+/// The Charging IDs of new sessions, one after the other from a random one.
+static LAST_ID: OnceLock<AtomicU32> = OnceLock::new();
+/// The first one has at least so many before that of a restored session.
+const IDS_FREE: u32 = 1 << 24;
+
+/// Where the Charging IDs begin, beside those of the restored sessions.
+fn first_id(restored: &[u32], mut random: impl FnMut() -> u32) -> u32 {
+    loop {
+        let first = random();
+        if restored.iter().all(|id| id.wrapping_sub(first) >= IDS_FREE) {
+            return first;
+        }
+    }
+}
+
 impl ChargingSession {
     fn new(b: &PolicyBinding) -> Self {
-        // One after the other from a random one: different for the sessions of this run, and
-        // not those of the run before.
-        static LAST_ID: OnceLock<AtomicU32> = OnceLock::new();
         let last = LAST_ID.get_or_init(|| AtomicU32::new(nextgcore_random32()));
         let settings = charging::settings();
         let now = now_ms();
@@ -351,6 +366,7 @@ impl ChargingSession {
             all_closed: false,
             aborted: false,
             over: false,
+            restored: false,
         }
     }
 
@@ -461,6 +477,12 @@ impl ChargingSession {
         });
     }
 
+    /// Whether there is usage that no CHF has taken.
+    fn has_usage(&self) -> bool {
+        let unanswered = self.unanswered.iter().flat_map(|r| &r.containers);
+        !self.open.is_empty() || self.closed.iter().chain(unanswered).next().is_some()
+    }
+
     /// Whether what is closed is to be sent now.
     fn is_due(&self) -> bool {
         let mut closed = self.closed.iter().flat_map(|c| &c.triggers);
@@ -476,11 +498,14 @@ impl ChargingSession {
         if triggers.iter().any(|(t, _)| is_change(t)) {
             self.changes += 1;
         }
-        if self
-            .changes_limit
-            .is_some_and(|limit| self.changes >= limit)
-        {
+        let too_many = |limit| self.changes >= limit;
+        let too_many = self.changes_limit.is_some_and(too_many);
+        if too_many {
             self.report(CHANGES_LIMIT);
+        }
+        if too_many || triggers.iter().any(|(_, immediate)| *immediate) {
+            // Also when the CHF does not answer: the next one is due after this time again.
+            self.reported = now;
         }
         for (trigger, _) in triggers.iter().filter(|(_, immediate)| *immediate) {
             self.report(trigger);
@@ -488,8 +513,6 @@ impl ChargingSession {
         self.met
             .retain(|t| !triggers.iter().any(|(met, _)| met == t));
         self.conditions = conditions;
-        // Also when the CHF does not answer: the next one is due after this time again.
-        self.reported = now;
     }
 
     fn report(&mut self, trigger: &str) {
@@ -744,6 +767,9 @@ pub(crate) fn ends(binding: &mut PolicyBinding) {
     let Some(mut session) = binding.usage.charging.take() else {
         return;
     };
+    if session.over {
+        return;
+    }
     refresh(&mut session, binding);
     let own = &mut session.information["pduSessionInformation"];
     own["stopTime"] = time(now_ms() / 1000).into();
@@ -761,18 +787,32 @@ fn refresh(session: &mut ChargingSession, b: &PolicyBinding) {
 
 /// After a restart: go on with the charging sessions.
 pub(crate) fn restored() {
-    let sessions: Vec<(String, u64)> = {
+    let sessions: Vec<(String, u64, u32, bool)> = {
         let ctx = smf_self();
         let Ok(ctx) = ctx.read() else { return };
         let Ok(bindings) = ctx.policy_bindings.read() else {
             return;
         };
-        let charged = bindings.iter().filter(|(_, b)| b.usage.charging.is_some());
-        charged
-            .map(|(r, b)| (r.clone(), b.usage.smf_seid))
-            .collect()
+        let charged = bindings.iter().filter_map(|(r, b)| {
+            let session = b.usage.charging.as_ref()?;
+            let found = session.chf_for.named_by_pcf.is_none() && !session.over;
+            Some((r.clone(), b.usage.smf_seid, session.charging_id, found))
+        });
+        charged.collect()
     };
-    for (r, smf_seid) in sessions {
+    if sessions.iter().any(|(.., found)| *found) {
+        chf::was_there_before();
+    }
+    let ids: Vec<u32> = sessions.iter().map(|(_, _, id, _)| *id).collect();
+    LAST_ID.get_or_init(|| AtomicU32::new(first_id(&ids, nextgcore_random32)));
+    for (r, smf_seid, ..) in sessions {
+        // It may have been on its way when the SMF stopped.
+        change(smf_seid, |s| {
+            s.restored = true;
+            if let Some(request) = &mut s.unanswered {
+                request.sent = true;
+            }
+        });
         start(&r, smf_seid);
     }
 }
@@ -837,6 +877,7 @@ fn look(r: &str, smf_seid: u64) -> Option<Now> {
 async fn run(r: &str, smf_seid: u64, woken: &Notify) {
     let mut sending = Sending::default();
     let mut end = None;
+    let mut lost = false;
     loop {
         let mut until = None;
         match look(r, smf_seid) {
@@ -881,6 +922,8 @@ async fn run(r: &str, smf_seid: u64, woken: &Notify) {
                              not report in time",
                             session.charging_id
                         );
+                        lost = true;
+                        SESSIONS_LOST.fetch_add(1, Relaxed);
                     }
                     change(smf_seid, |s| {
                         let conditions = s.conditions.clone();
@@ -890,7 +933,7 @@ async fn run(r: &str, smf_seid: u64, woken: &Notify) {
                     continue;
                 }
                 if sending.attempts >= ATTEMPTS_AT_THE_END {
-                    SESSIONS_LOST.fetch_add(1, Relaxed);
+                    SESSIONS_LOST.fetch_add(u64::from(!lost), Relaxed);
                     log::warn!(
                         "Charging ID {}: the CHF does not take the last usage of the PDU \
                          session, which is lost",
@@ -1001,6 +1044,8 @@ enum Outcome {
     Refused(String),
     /// Send it again.
     Failed(String, bool),
+    /// There is no CHF now to send it to.
+    Waits(&'static str),
     /// There is no CHF for the session.
     NoChf,
 }
@@ -1024,6 +1069,9 @@ impl Outcome {
         match status {
             404 if kind != Kind::Initial => Self::Unknown,
             408 | 429 | 500.. => Self::Failed(why, true),
+            // The client follows a redirect to a CHF that it knows; another one it does not
+            // trust. A token that is not taken is no fault of the session either.
+            307 | 308 | 401 => Self::Failed(why, false),
             _ => Self::Refused(why),
         }
     }
@@ -1055,10 +1103,12 @@ impl Sending {
                         self.failed_at = Some(chf);
                         Outcome::of(kind, answer)
                     }
-                    Err(NoChf::None) => Outcome::NoChf,
-                    Err(NoChf::NotKnown) => {
-                        Outcome::Failed("the NRF has not named a CHF yet".into(), false)
+                    Err(NoChf::None) if session.restored && !chf::is_off() => {
+                        Outcome::Waits("there is none of the CHFs of before the restart")
                     }
+                    Err(NoChf::None) => Outcome::NoChf,
+                    Err(NoChf::NotKnown) => Outcome::Waits("the NRF has not named a CHF yet"),
+                    Err(NoChf::Down) => Outcome::Waits("the NRF lists no CHF for it any more"),
                 }
             }
             (Some(resource), _) => {
@@ -1140,6 +1190,11 @@ impl Sending {
                     request.number
                 );
             }
+            Outcome::Waits(why) => {
+                self.attempts += 1;
+                let wait = self.later();
+                log::debug!("Charging ID {id}: {kind:?} waits {wait:?}: {why}");
+            }
             Outcome::Unknown => {
                 let why = "it opens the session and then does not know it".to_string();
                 Box::pin(self.outcome(r, smf_seid, (id, request), Outcome::Refused(why))).await;
@@ -1155,8 +1210,18 @@ impl Sending {
                 );
             }
             Outcome::NoChf => {
+                // What the UPF has counted until now.
+                close(r, smf_seid).await;
+                if change(smf_seid, |s| s.has_usage()) == Some(true) {
+                    SESSIONS_LOST.fetch_add(1, Relaxed);
+                    log::warn!(
+                        "Charging ID {id}: there is no CHF for the session, which is not charged \
+                         any more; its usage is lost"
+                    );
+                } else {
+                    log::info!("Charging ID {id}: there is no CHF, the session is not charged");
+                }
                 self.stop(r, smf_seid).await;
-                log::info!("Charging ID {id}: there is no CHF, the session is not charged");
             }
         }
     }
@@ -1216,6 +1281,11 @@ pub(crate) fn handle_notify(r: &str, request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(204)
 }
 
+#[cfg(test)]
+pub(crate) fn lost_for_test() -> u64 {
+    SESSIONS_LOST.load(Relaxed)
+}
+
 pub(crate) fn render(out: &mut String) {
     let write = |out: &mut String, name, help, value: &AtomicU64| {
         nextgcore_metrics::nf::write_metric(out, name, "counter", help, value.load(Relaxed));
@@ -1229,7 +1299,7 @@ pub(crate) fn render(out: &mut String) {
     write(
         out,
         "smf_charging_sessions_lost_total",
-        "PDU sessions whose last usage no CHF has taken",
+        "PDU sessions of whose usage a part went to no CHF: none took it, or the UPF did not give the last of it",
         &SESSIONS_LOST,
     );
 }
@@ -1279,6 +1349,36 @@ mod tests {
         assert_eq!((first, last), (Some(1000), Some(1304)));
         let merged = session.closed.last().unwrap();
         assert!(merged.counted.first < merged.counted.last.map(|l| l - 5));
+    }
+
+    /// The time limit is since the last report. A change that waits for the next report does not
+    /// move it, an immediate trigger and the limit of the changes do.
+    #[test]
+    fn a_deferred_trigger_does_not_move_the_time_limit_2737() {
+        let mut session = ChargingSession::new(&PolicyBinding::snapshot_default());
+        (session.time_limit, session.changes_limit) = (Some(1800), Some(3));
+        session.reported = 0;
+        let mut close = |trigger: &str, immediate, at| {
+            let triggers = [(trigger.to_string(), immediate)];
+            session.close(&triggers, Conditions::default(), at);
+            session.time_limit_at().unwrap() - 1_800_000
+        };
+        assert_eq!(close("USER_LOCATION_CHANGE", false, 10), 0);
+        assert_eq!(close("PLMN_CHANGE", true, 20), 20);
+        assert_eq!(close("USER_LOCATION_CHANGE", false, 30), 30, "the third");
+        session.changes = 0;
+        session.close(&[(TIME_LIMIT.into(), true)], Conditions::default(), 40);
+        assert_eq!(session.reported, 40, "also while no CHF answers");
+    }
+
+    /// A new session does not get the Charging ID of a restored one.
+    #[test]
+    fn the_charging_ids_begin_beside_the_restored_ones_2737() {
+        let mut random = [90, u32::MAX - 5, 101, 7].into_iter();
+        let mut first = |restored: &[u32]| first_id(restored, || random.next().unwrap());
+        // 90 comes to 100 soon, and the end of the numbers to 3.
+        assert_eq!(first(&[100, 3]), 101);
+        assert_eq!(first(&[]), 7);
     }
 
     /// A key that is not counted any more is closed by itself, at once if it was the last one of

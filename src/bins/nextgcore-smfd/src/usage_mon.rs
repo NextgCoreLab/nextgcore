@@ -715,7 +715,8 @@ pub(crate) fn session_ends(binding: &mut PolicyBinding) {
     binding.usage.ended = true;
     let complete = usage.live().next().is_none();
     let mut ended = ended();
-    ended.retain(|_, e| e.since.elapsed() < ENDED_SESSION_KEPT);
+    // A charging session ends by itself, after its last attempt.
+    ended.retain(|_, e| e.usage.charging.is_some() || e.since.elapsed() < ENDED_SESSION_KEPT);
     ended.insert(
         smf_seid,
         Ended {
@@ -799,6 +800,15 @@ pub(crate) fn ended_charging<T>(
         let complete = e.complete;
         e.usage.charging.as_mut().map(|c| f(c, complete))
     })?
+}
+
+/// The ended session `smf_seid` has been kept for its longest time.
+#[cfg(test)]
+pub(crate) fn age_ended_for_test(smf_seid: u64) {
+    with_ended(smf_seid, |e| {
+        let kept = ENDED_SESSION_KEPT + Duration::from_secs(1);
+        e.since = Instant::now().checked_sub(kept).expect("up that long");
+    });
 }
 
 /// The CHF has all of the ended session `smf_seid`, or will not get it.

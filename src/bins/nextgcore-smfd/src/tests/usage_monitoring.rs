@@ -247,6 +247,11 @@ impl Net {
         until(what, || done(&self.pcf())).await;
     }
 
+    /// The deletes until now are of another session.
+    pub(super) fn forget_deletes(&self) {
+        self.pcf().deletes.clear();
+    }
+
     /// The session has ended already.
     pub(super) async fn stop(self) {
         self.server.stop().await.ok();

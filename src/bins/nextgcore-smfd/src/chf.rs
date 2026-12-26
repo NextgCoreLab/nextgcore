@@ -3,6 +3,9 @@
 //!
 //! The NRF is asked in the background ([`watch`]) and not for a session, so that no session
 //! waits for it. What it said holds while it does not answer.
+//!
+//! A CHF that was there and is not listed any more is down, not taken away: charging goes on
+//! and waits for it. Only `smf.charging.enabled` turns charging off.
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -55,6 +58,8 @@ pub enum NoChf {
     None,
     /// The NRF has not answered yet.
     NotKnown,
+    /// There was one, and it is not listed now.
+    Down,
 }
 
 #[derive(Default)]
@@ -64,18 +69,92 @@ struct Known {
     configured: Option<String>,
     /// The NRF is asked ([`watch`]).
     watched: bool,
+    /// There is no NRF to ask.
+    without_nrf: bool,
     /// Its last answer.
     listed: Option<Vec<Value>>,
+    /// The CHFs that it listed before, and does not now.
+    gone: Vec<Value>,
+    /// Sessions of the state file were charged at a CHF that the NRF or the SCP had.
+    seen_before: bool,
+    /// The SCP found one since the start.
+    scp_found: bool,
     /// The SCP found none then.
     scp_found_none: Option<Instant>,
+    /// There was a warning that the CHFs are down, or a line that one is back, then.
+    down: bool,
+    down_since: Option<Instant>,
+}
+
+/// How many CHFs that are gone are remembered.
+const GONE_KEPT: usize = 64;
+
+impl Known {
+    /// The NRF lists `listed` now.
+    fn list(&mut self, listed: Vec<Value>) {
+        let is_in = |all: &[Value], p: &Value| {
+            let id = &p["nfInstanceId"];
+            all.iter().any(|q| q["nfInstanceId"] == *id)
+        };
+        let before = self.listed.take().unwrap_or_default();
+        self.gone.extend(before);
+        self.gone.retain(|p| !is_in(&listed, p));
+        let too_many = self.gone.len().saturating_sub(GONE_KEPT);
+        self.gone.drain(..too_many);
+        let down = listed.is_empty() && (!self.gone.is_empty() || self.seen_before);
+        self.listed = Some(listed);
+        self.say_down(down);
+    }
+
+    /// Whether the CHF for `session`, which the NRF does not list, was there before.
+    fn was_there(&self, session: &Session) -> bool {
+        let none = self.listed.as_ref().is_some_and(Vec::is_empty);
+        !self.without_nrf
+            && (none && self.seen_before || self.gone.iter().any(|p| serves(p, session)))
+    }
+
+    /// The SCP found a CHF, or none.
+    fn scp_says(&mut self, found: bool) {
+        self.scp_found |= found;
+        self.scp_found_none = (!found).then(Instant::now);
+        // It may find one for some subscribers and none for others: not a line for each.
+        let quiet = self.down_since.is_none_or(|t| t.elapsed() >= NONE_FOR);
+        if quiet {
+            self.say_down(!found && self.scp_was_there());
+        }
+    }
+
+    fn scp_was_there(&self) -> bool {
+        self.scp_found || self.seen_before
+    }
+
+    fn say_down(&mut self, down: bool) {
+        if std::mem::replace(&mut self.down, down) == down {
+            return;
+        }
+        self.down_since = Some(Instant::now());
+        match down {
+            true => log::warn!(
+                "Charging: no CHF is found any more. PDU sessions are still counted, and reported \
+                 when there is one again (smf.charging.enabled: false turns charging off)"
+            ),
+            false => log::info!("Charging: there is a CHF again"),
+        }
+    }
 }
 
 static KNOWN: Mutex<Known> = Mutex::new(Known {
     off: false,
     configured: None,
     watched: false,
+    without_nrf: false,
     listed: None,
+    gone: Vec::new(),
+    seen_before: false,
+    scp_found: false,
     scp_found_none: None,
+    down: false,
+    down_since: None,
 });
 
 fn known() -> MutexGuard<'static, Known> {
@@ -106,6 +185,16 @@ pub fn configure(enabled: bool, uri: Option<String>) {
     let mut known = known();
     known.off = !enabled;
     known.configured = uri;
+}
+
+/// Whether `smf.charging.enabled` is false.
+pub fn is_off() -> bool {
+    known().off
+}
+
+/// Sessions of the state file are charged at a CHF that was not configured or named by the PCF.
+pub fn was_there_before() {
+    known().seen_before = true;
 }
 
 /// Whether there may be a CHF for `session`. No request is made.
@@ -154,7 +243,7 @@ pub fn find(session: &Session, not: Option<&Chf>) -> Result<Chf, NoChf> {
     }
     if delegates() {
         let none = known.scp_found_none.is_some_and(|t| t.elapsed() < NONE_FOR);
-        return match none {
+        return match none && !known.scp_was_there() {
             true => Err(NoChf::None),
             false => Ok(Chf::Delegated),
         };
@@ -169,6 +258,12 @@ pub fn find(session: &Session, not: Option<&Chf>) -> Result<Chf, NoChf> {
         .filter(|p| serves(p, session))
         .cloned()
         .collect();
+    if serving.is_empty() {
+        return Err(match known.was_there(session) {
+            true => NoChf::Down,
+            false => NoChf::None,
+        });
+    }
     drop(known);
     let ordered = order_profiles(&serving, SERVICE.to_name(), Among::ByCapacity);
     let all: Vec<Chf> = ordered.into_iter().filter_map(endpoint_of).collect();
@@ -264,11 +359,13 @@ pub fn watch() -> Option<tokio::task::JoinHandle<()>> {
 /// Ask the NRF once.
 pub async fn look() {
     let Some(nrf) = global_context().get_nrf_uri().await else {
-        known().listed = Some(Vec::new());
+        let mut known = known();
+        known.without_nrf = true;
+        known.listed = Some(Vec::new());
         return;
     };
     match ask(&nrf).await {
-        Ok(listed) => known().listed = Some(listed),
+        Ok(listed) => known().list(listed),
         Err(why) => log::debug!("NRF discovery of a CHF failed: {why}"),
     }
 }
@@ -357,12 +454,20 @@ async fn delegated(session: &Session, body: &Value) -> Result<SbiResponse, Faile
     let wanted = session.subscriber().add_to(wanted);
     let request = request(CHARGING_DATA, body)?;
     let client = wanted.client(crate::oauth2_client());
-    let answer = client
+    let mut answer = client
         .send_request(request)
         .await
         .map_err(|e| Failed::of(&e));
-    let none = matches!(&answer, Err(e) if e.no_chf);
-    known().scp_found_none = none.then(Instant::now);
+    let mut known = known();
+    match &mut answer {
+        Err(e) if e.no_chf => {
+            known.scp_says(false);
+            e.no_chf = !known.scp_was_there();
+        }
+        Ok(_) => known.scp_says(true),
+        Err(_) => {}
+    }
+    drop(known);
     answer
 }
 
@@ -407,6 +512,15 @@ impl ForTest {
         known.watched = true;
         known.listed = profiles;
         Self
+    }
+
+    /// The NRF lists `profiles` now.
+    pub(crate) fn lists(&self, profiles: Vec<Value>) {
+        known().list(profiles);
+    }
+
+    pub(crate) fn is_down() -> bool {
+        known().down
     }
 }
 
@@ -543,6 +657,67 @@ mod tests {
         let two = profile("a", "192.0.2.1", two);
         assert!(!super::serves(&two, &session("imsi-001010000000007")));
         assert!(super::serves(&two, &session("imsi-001030000000007")));
+    }
+
+    /// A CHF that is not listed any more is down for the subscribers it served, until it or
+    /// another one for them is listed. For the others there is none, as before.
+    #[tokio::test]
+    async fn a_chf_that_was_listed_is_down_2737() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let chf = ForTest::listed(None);
+        let served = session("imsi-001010000000150");
+        let other = session("imsi-001010000000007");
+        let range = json!({ "chfInfo": { "supiRangeList": [{ "start": "001010000000100", "end": "001010000000199" }] } });
+        let ranged = || profile("a", "192.0.2.1", range.clone());
+        chf.lists(Vec::new());
+        assert_eq!(find(&served, None), Err(NoChf::None), "there never was one");
+        assert!(!ForTest::is_down());
+        chf.lists(vec![ranged()]);
+        chf.lists(Vec::new());
+        assert!(ForTest::is_down());
+        assert_eq!(find(&served, None), Err(NoChf::Down));
+        assert!(may_be_there(&served), "a new session begins");
+        assert_eq!(find(&other, None), Err(NoChf::None));
+        let elsewhere = json!({ "chfInfo": { "supiRangeList": [{ "start": "9", "end": "9" }] } });
+        chf.lists(vec![profile("b", "192.0.2.2", elsewhere)]);
+        assert!(!ForTest::is_down());
+        assert_eq!(find(&served, None), Err(NoChf::Down));
+        chf.lists(vec![ranged()]);
+        assert_eq!(host(find(&served, None)), "192.0.2.1:8080");
+        // It comes back with other ranges: what it served before does not count.
+        chf.lists(vec![profile(
+            "a",
+            "192.0.2.1",
+            json!({ "sNssais": [{ "sst": 9 }] }),
+        )]);
+        chf.lists(Vec::new());
+        chf.lists(vec![profile(
+            "b",
+            "192.0.2.2",
+            json!({ "sNssais": [{ "sst": 9 }] }),
+        )]);
+        assert_eq!(find(&served, None), Err(NoChf::None));
+        for n in 0..3 * GONE_KEPT {
+            chf.lists(vec![profile(&format!("c{n}"), "192.0.2.3", json!({}))]);
+        }
+        assert_eq!(known().gone.len(), GONE_KEPT);
+        configure(false, None);
+        assert_eq!(find(&served, None), Err(NoChf::None), "turned off");
+    }
+
+    /// After a restart the sessions of the state file say that there was a CHF. Without an NRF
+    /// there is none to come back.
+    #[tokio::test]
+    async fn the_restored_sessions_say_there_was_one_2737() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let chf = ForTest::listed(None);
+        let mine = session("imsi-001010000000007");
+        was_there_before();
+        chf.lists(Vec::new());
+        assert!(ForTest::is_down());
+        assert_eq!(find(&mine, None), Err(NoChf::Down));
+        known().without_nrf = true;
+        assert_eq!(find(&mine, None), Err(NoChf::None));
     }
 
     /// While the NRF has not answered, there may be a CHF; once it lists none, there is none.
