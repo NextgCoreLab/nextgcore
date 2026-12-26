@@ -676,6 +676,12 @@ An `Nsmf_EventExposure` subscription follows `expiry`, `notifMethod` `ONE_TIME`,
 subscriptions, 1024 of one consumer, and answers `500 INSUFFICIENT_RESOURCES` above that. The
 limits are fixed.
 
+A subscription is about one UE (`supi`, `gpsi`), a group of UEs (`groupId`) or any UE. The groups of
+a UE are the `internalGroupIds` in its sm-data. They are read when a session is established, and
+again when the UDM notifies a change. For a group the maximum number of reports holds for each member
+and event (TS 23.502 §4.15.1), so the subscription stays until it expires or its consumer removes it.
+Without `SMF_UDM=true` the SMF asks no UDM, does not know the groups, and answers a `groupId` with `400`.
+
 Notifications are sent in order for each subscription, and no session waits for them. After a
 failure the SMF waits 1 s, twice as long after each further one, at most 60 s. Subscriptions and
 waiting notifications are in memory only: a restart loses them. A graceful shutdown waits at most

@@ -1525,7 +1525,8 @@ pub async fn on_session_report(smf_seid: u64, payload: &[u8]) {
             crate::demo_d443a::extend(&mut body, upf_key.as_deref(), &r);
             body
         };
-        event_exposure::deliver(&sub.id, event_exposure::event::QOS_MON, vec![body]);
+        let qos_mon = event_exposure::event::QOS_MON;
+        event_exposure::deliver(&sub.id, qos_mon, vec![body], &[&b.supi]);
     }
 }
 

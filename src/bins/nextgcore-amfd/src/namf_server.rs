@@ -2976,7 +2976,7 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         .map(String::from);
     if group_id
         .as_deref()
-        .is_some_and(|id| !crate::event_targets::is_group_id(id))
+        .is_some_and(|id| !nextgcore_sbi::subscriber::is_group_id(id))
     {
         return mandatory_ie_incorrect("subscription.groupId", "not a GroupId");
     }

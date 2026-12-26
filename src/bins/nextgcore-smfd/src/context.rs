@@ -1641,6 +1641,8 @@ pub struct PolicyBinding {
     pub supi: String,
     /// The UE's GPSI, when the AMF sent one (#2718).
     pub gpsi: Option<String>,
+    /// The groups the UE is in, by its subscription (#3211). Empty in a file of before.
+    pub group_ids: Vec<String>,
     pub psi: u8,
     /// PTI from the UE's N1 SM container (echoed in network responses)
     pub pti: u8,
@@ -2055,6 +2057,7 @@ impl PolicyBinding {
             sm_policy_uri: None,
             supi: String::new(),
             gpsi: None,
+            group_ids: Vec::new(),
             psi: 0,
             pti: 0,
             pdu_session_type: 0,

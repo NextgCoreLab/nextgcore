@@ -172,22 +172,24 @@ pub fn integrity_required(enforcement: Option<Enforcement>) -> bool {
 
 /// For a PDN connection that moves to 5GS: decided as at an establishment. A subscription
 /// that cannot be read does not end the session of a UE on the move; the configured policy
-/// holds then.
+/// holds then. With it the groups of the UE (#3211).
 pub async fn for_moved(
     supi: &str,
     dnn: &str,
     slice: (u8, Option<&str>),
     serving_plmn: Option<(&str, &str)>,
-) -> Option<Enforcement> {
+) -> (Option<Enforcement>, Vec<String>) {
     let subscribed = crate::udm::fetch_sm_data(supi, dnn, slice.0, slice.1, serving_plmn).await;
     let subscribed = subscribed.unwrap_or_else(|why| {
         log::warn!("EPS to 5GS, DNN {dnn}: no subscribed user plane security policy ({why:?})");
         None
     });
-    let policy = subscribed
-        .and_then(|s| s.up_security)
-        .or_else(|| configured(dnn, Some(slice)))?;
-    Enforcement::new(policy, None).ok()
+    let (policy, groups) = subscribed
+        .map(|s| (s.up_security, s.group_ids))
+        .unwrap_or_default();
+    let policy = policy.or_else(|| configured(dnn, Some(slice)));
+    let enforcement = policy.and_then(|policy| Enforcement::new(policy, None).ok());
+    (enforcement, groups)
 }
 
 /// Record the maximum rates the UE has told in a modification request (TS 24.501 §6.4.2.2,

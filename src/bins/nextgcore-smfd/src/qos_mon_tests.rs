@@ -194,6 +194,7 @@ fn session_1390() -> event_exposure::EventSession<'static> {
     event_exposure::EventSession {
         supi: "imsi-001010000001390",
         gpsi: None,
+        groups: &[],
         psi: 5,
         dnn: "internet",
         sst: 1,

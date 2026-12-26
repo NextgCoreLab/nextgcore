@@ -124,6 +124,8 @@ pub struct EventSubscription {
     pub supi: Option<String>,
     /// GPSI filter, when the subscription names its UE by GPSI.
     pub gpsi: Option<String>,
+    /// The group it is about (`groupId`, #3211).
+    pub group: Option<String>,
     /// PDU session id filter, when scoped to one session.
     pub pdu_session_id: Option<u8>,
     /// DNN filter.
@@ -139,6 +141,10 @@ pub struct EventSubscription {
     pub max_reports: Option<u64>,
     /// The reports made so far.
     pub reports: u64,
+    /// Those of a subscription to a group, for each event and member (SUPI): "The count of
+    /// number of reports is per UE and per Event Type granularity" (TS 23.502 §4.15.1).
+    /// Empty without `max_reports`.
+    pub member_reports: HashMap<&'static str, HashMap<String, u64>>,
     /// `ImmeRep`: report what is there when the subscription is made.
     pub immediate: bool,
     /// `sampRatio`, in percent (1 to 100).
@@ -159,6 +165,8 @@ pub struct EventSession<'a> {
     /// The UE, as in [`crate::context::PolicyBinding::supi`].
     pub supi: &'a str,
     pub gpsi: Option<&'a str>,
+    /// The groups the UE is in.
+    pub groups: &'a [String],
     pub psi: u8,
     pub dnn: &'a str,
     pub sst: u8,
@@ -170,6 +178,7 @@ impl<'a> From<&'a crate::context::PolicyBinding> for EventSession<'a> {
         Self {
             supi: &b.supi,
             gpsi: b.gpsi.as_deref(),
+            groups: &b.group_ids,
             psi: b.psi,
             dnn: &b.dnn,
             sst: b.sst,
@@ -228,11 +237,16 @@ impl EventSubscription {
     /// Does an occurrence of `event` on `session` match this subscription?
     ///
     /// Every filter the subscription has must match (TS 29.508 Table 5.6.2.2-1). It
-    /// names a UE or has `anyUeInd` true: [`parse_subscription`] refuses the rest.
+    /// names a UE or a group or has `anyUeInd` true: [`parse_subscription`] refuses the rest.
+    /// A member of a group that has had all its reports of `event` does not match any more.
     pub fn matches(&self, event: &str, session: &EventSession<'_>) -> bool {
         self.events.iter().any(|e| e == event)
             && self.supi.as_deref().is_none_or(|w| w == session.supi)
             && self.gpsi.as_deref().is_none_or(|w| Some(w) == session.gpsi)
+            && self
+                .group
+                .as_deref()
+                .is_none_or(|w| session.groups.iter().any(|g| g.eq_ignore_ascii_case(w)))
             && self.pdu_session_id.is_none_or(|w| w == session.psi)
             && self.dnn.as_deref().is_none_or(|w| same_dnn(w, session.dnn))
             && self
@@ -240,6 +254,15 @@ impl EventSubscription {
                 .as_ref()
                 .is_none_or(|(sst, sd)| *sst == session.sst && same_sd(sd.as_deref(), session.sd))
             && self.sampled(session.supi)
+            && self.has_reports_left(event, session.supi)
+    }
+
+    /// Whether the UE may still have a report of `event`. The maximum of a subscription to a
+    /// group is that of each member; any other subscription ends with its last report.
+    fn has_reports_left(&self, event: &str, ue: &str) -> bool {
+        let made = || self.member_reports.get(event)?.get(ue);
+        self.max_reports
+            .is_none_or(|max| made().is_none_or(|made| *made < max))
     }
 
     /// Whether the UE is in the part `sampRatio` selects. The choice depends on the
@@ -268,12 +291,14 @@ impl EventSubscription {
         (
             &self.supi,
             &self.gpsi,
+            self.group.as_deref().map(str::to_ascii_lowercase),
             self.pdu_session_id,
             &self.dnn,
             &self.snssai,
         ) == (
             &other.supi,
             &other.gpsi,
+            other.group.as_deref().map(str::to_ascii_lowercase),
             other.pdu_session_id,
             &other.dnn,
             &other.snssai,
@@ -331,7 +356,7 @@ pub enum ParseError {
     NoEvent,
     /// The body was not a JSON object.
     NotAnObject,
-    /// Neither one UE (`supi`, `gpsi`) nor `anyUeInd` true.
+    /// Neither one UE (`supi`, `gpsi`) nor a group (`groupId`) nor `anyUeInd` true.
     NoTarget,
     /// The attribute's value cannot be used, and why.
     Incorrect(&'static str, &'static str),
@@ -349,9 +374,11 @@ impl ParseError {
                     .to_string()
             }
             Self::NotAnObject => "Request body is not an NsmfEventExposure object".to_string(),
-            Self::NoTarget => "The subscription names no target: supi, gpsi or anyUeInd true is \
+            Self::NoTarget => {
+                "The subscription names no target: supi, gpsi, groupId or anyUeInd true is \
                                required (TS 29.508 Table 5.6.2.2-1, NOTE 1)"
-                .to_string(),
+                    .to_string()
+            }
             Self::Incorrect(attribute, why) | Self::IncorrectOption(attribute, why) => {
                 format!("Attribute '{attribute}': {why}")
             }
@@ -387,6 +414,7 @@ fn text(
 struct Target {
     supi: Option<String>,
     gpsi: Option<String>,
+    group: Option<String>,
     pdu_session_id: Option<u8>,
     dnn: Option<String>,
     snssai: Option<(u8, Option<String>)>,
@@ -399,11 +427,18 @@ struct Target {
 /// A target that cannot be read or served is refused and never ignored: without it the
 /// subscription would be about more UEs than its consumer named.
 fn parse_target(obj: &serde_json::Map<String, Value>) -> Result<Target, ParseError> {
-    if obj.contains_key("groupId") {
-        return Err(ParseError::Incorrect(
-            "groupId",
-            "this SMF does not know the groups of a UE; subscribe by supi, gpsi or anyUeInd",
-        ));
+    let group = text(obj, "groupId")?;
+    if let Some(group) = &group {
+        if !nextgcore_sbi::subscriber::is_group_id(group) {
+            return Err(ParseError::Incorrect("groupId", "not a GroupId"));
+        }
+        if !crate::udm::enabled() {
+            return Err(ParseError::Incorrect(
+                "groupId",
+                "this SMF does not ask the UDM for the groups of a UE; subscribe by supi, gpsi \
+                 or anyUeInd",
+            ));
+        }
     }
     let supi = text(obj, "supi")?;
     let gpsi = text(obj, "gpsi")?;
@@ -420,6 +455,12 @@ fn parse_target(obj: &serde_json::Map<String, Value>) -> Result<Target, ParseErr
             "true together with supi or gpsi",
         ));
     }
+    if group.is_some() && (one_ue || any_ue) {
+        return Err(ParseError::Incorrect(
+            "groupId",
+            "together with supi, gpsi or anyUeInd true",
+        ));
+    }
     let pdu_session_id = match obj.get("pduSeId") {
         None => None,
         Some(v) => Some(v.as_u64().and_then(|v| u8::try_from(v).ok()).ok_or(
@@ -429,7 +470,7 @@ fn parse_target(obj: &serde_json::Map<String, Value>) -> Result<Target, ParseErr
     if pdu_session_id.is_some() && !one_ue {
         return Err(ParseError::Incorrect("pduSeId", "needs supi or gpsi"));
     }
-    if !one_ue && !any_ue {
+    if !one_ue && !any_ue && group.is_none() {
         return Err(ParseError::NoTarget);
     }
     let snssai = match obj.get("snssai") {
@@ -439,6 +480,7 @@ fn parse_target(obj: &serde_json::Map<String, Value>) -> Result<Target, ParseErr
     Ok(Target {
         supi,
         gpsi,
+        group,
         pdu_session_id,
         dnn: text(obj, "dnn")?,
         snssai,
@@ -515,6 +557,7 @@ pub fn parse_subscription(body: &Value, id: String) -> Result<EventSubscription,
         events,
         supi: target.supi,
         gpsi: target.gpsi,
+        group: target.group,
         pdu_session_id: target.pdu_session_id,
         dnn: target.dnn,
         snssai: target.snssai,
@@ -522,6 +565,7 @@ pub fn parse_subscription(body: &Value, id: String) -> Result<EventSubscription,
         expiry: options.expiry,
         max_reports: options.max_reports,
         reports: 0,
+        member_reports: HashMap::new(),
         immediate: options.immediate,
         sampling: options.sampling,
         document,
@@ -697,15 +741,31 @@ fn ended(ids: Vec<String>) {
     }
 }
 
-/// Queue one report, `bodies`, for `sub` and count it. `true` when it was
-/// the last one. Called with the store locked, so nothing is queued for a subscription
-/// that was removed.
-fn report(sub: &mut EventSubscription, event: &'static str, bodies: Vec<Value>) -> bool {
+/// Queue one report, `bodies`, for `sub` and count it. `true` when it was the last one of
+/// the subscription. One to a group has none: a later member has all its reports. `ues` are
+/// the UEs in the report. Called with the store locked, so nothing is queued for a
+/// subscription that was removed.
+fn report(
+    sub: &mut EventSubscription,
+    event: &'static str,
+    bodies: Vec<Value>,
+    ues: &[&str],
+) -> bool {
     if bodies.is_empty() {
         return false;
     }
     sub.reports += 1;
-    let last = sub.max_reports.is_some_and(|max| sub.reports >= max);
+    let last = match (&sub.group, sub.max_reports) {
+        (_, None) => false,
+        (None, Some(max)) => sub.reports >= max,
+        (Some(_), Some(_)) => {
+            let made = sub.member_reports.entry(event).or_default();
+            for ue in ues {
+                *made.entry(ue.to_string()).or_default() += 1;
+            }
+            false
+        }
+    };
     for body in bodies {
         let notification = event_delivery::Notification {
             callback_uri: sub.notif_uri.clone(),
@@ -826,7 +886,7 @@ pub fn notify(event: &'static str, session: &EventSession<'_>) {
             .filter(|s| s.live(now) && s.matches(event, session))
         {
             let body = build_notification(sub, event, session);
-            if report(sub, event, vec![body]) {
+            if report(sub, event, vec![body], &[session.supi]) {
                 over.push(sub.id.clone());
             }
         }
@@ -845,11 +905,12 @@ pub fn report_current(id: &str) {
     let Some(sub) = find(id).filter(|s| s.immediate) else {
         return;
     };
+    let mut ues = std::collections::BTreeSet::new();
     let mut entries: Vec<Value> = crate::context::smf_self()
         .read()
         .ok()
         .and_then(|ctx| {
-            let covered: Vec<(String, Value)> = ctx
+            let covered: Vec<(String, String, Value)> = ctx
                 .policy_bindings
                 .read()
                 .ok()?
@@ -858,7 +919,8 @@ pub fn report_current(id: &str) {
                 .filter(|(_, session)| sub.matches(event::PDU_SES_EST, session))
                 .map(|(r, session)| {
                     let mut body = build_notification(&sub, event::PDU_SES_EST, &session);
-                    (r.clone(), body["eventNotifs"][0].take())
+                    let ue = session.supi.to_string();
+                    (r.clone(), ue, body["eventNotifs"][0].take())
                 })
                 .collect();
             // Not a PDN connection whose handover from EPS is only prepared.
@@ -869,8 +931,11 @@ pub fn report_current(id: &str) {
             Some(
                 covered
                     .into_iter()
-                    .filter(|(r, _)| established(r))
-                    .map(|(_, entry)| entry)
+                    .filter(|(r, ..)| established(r))
+                    .map(|(_, ue, entry)| {
+                        ues.insert(ue);
+                        entry
+                    })
                     .collect(),
             )
         })
@@ -883,7 +948,8 @@ pub fn report_current(id: &str) {
             "eventNotifs": std::mem::replace(&mut entries, rest),
         }));
     }
-    deliver(id, event::PDU_SES_EST, bodies);
+    let ues: Vec<&str> = ues.iter().map(String::as_str).collect();
+    deliver(id, event::PDU_SES_EST, bodies, &ues);
 }
 
 /// The `repPeriod` (seconds) of a subscription whose `notifMethod` is PERIODIC
@@ -938,13 +1004,40 @@ pub fn build_qos_mon_notification(
     any.then_some(n)
 }
 
-/// Queue one report for the subscription `id`, if it still holds.
-pub fn deliver(id: &str, event: &'static str, bodies: Vec<Value>) {
+/// The UE of the session `sm_context_ref` is in `groups` now (#3211). The next events of its
+/// sessions follow that, and the QoS monitoring of the subscriptions to a group it entered or
+/// left does at once.
+pub fn groups_are(sm_context_ref: &str, groups: &[String]) {
+    let ctx = crate::context::smf_self();
+    let Ok(ctx) = ctx.read() else { return };
+    let before = ctx.policy_bindings.write().ok().and_then(|mut bindings| {
+        let held = &mut bindings.get_mut(sm_context_ref)?.group_ids;
+        (held.as_slice() != groups).then(|| std::mem::replace(held, groups.to_vec()))
+    });
+    let Some(before) = before else { return };
+    ctx.persist();
+    let is_in = |of: &[String], group: &str| of.iter().any(|g| g.eq_ignore_ascii_case(group));
+    let concerned = |sub: &&EventSubscription| {
+        let group = sub.group.as_deref();
+        group.is_some_and(|group| is_in(&before, group) != is_in(groups, group))
+    };
+    let subs: Vec<EventSubscription> = with_store(|store| {
+        let of_a_group = store.values().filter(concerned);
+        of_a_group.cloned().collect()
+    })
+    .unwrap_or_default();
+    for sub in subs {
+        tokio::spawn(async move { crate::qos_mon::replaced(&sub).await });
+    }
+}
+
+/// Queue one report about `ues` for the subscription `id`, if it still holds.
+pub fn deliver(id: &str, event: &'static str, bodies: Vec<Value>, ues: &[&str]) {
     let last = with_store(|store| {
         let last = store
             .get_mut(id)
             .filter(|s| s.live(now()))
-            .is_some_and(|sub| report(sub, event, bodies));
+            .is_some_and(|sub| report(sub, event, bodies, ues));
         if last {
             store.remove(id);
         }
@@ -1071,6 +1164,7 @@ mod tests {
         EventSession {
             supi,
             gpsi: Some("msisdn-0900000079"),
+            groups: &[],
             psi,
             dnn: "internet",
             sst: 1,
@@ -1158,10 +1252,7 @@ mod tests {
         );
         assert_eq!(ParseError::NoTarget.cause(), "MANDATORY_IE_MISSING");
         for (target, attribute) in [
-            (
-                serde_json::json!({"groupId": "0a0b0c0d-001-01-01"}),
-                "groupId",
-            ),
+            (serde_json::json!({"groupId": "group-1"}), "groupId"),
             (
                 serde_json::json!({"supi": SUPI, "groupId": "0a0b0c0d-001-01-01"}),
                 "groupId",

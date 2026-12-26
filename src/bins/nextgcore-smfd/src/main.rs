@@ -7508,6 +7508,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     }
 
     // ---- Store the policy binding (drives later update/release/notify) ----
+    let group_ids = subscribed.as_ref().map(|s| s.group_ids.clone());
+    let group_ids = group_ids.unwrap_or_default();
     if let Ok(context) = ctx.read() {
         if let Ok(mut bindings) = context.policy_bindings.write() {
             bindings.insert(
@@ -7518,6 +7520,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     sm_policy_uri: decision.sm_policy_uri.clone(),
                     supi: supi.clone(),
                     gpsi: gpsi.clone(),
+                    group_ids: group_ids.clone(),
                     psi: pdu_session_id,
                     pti,
                     pdu_session_type: selected_type,
@@ -7609,6 +7612,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         &event_exposure::EventSession {
             supi: &supi,
             gpsi: gpsi.as_deref(),
+            groups: &group_ids,
             psi: pdu_session_id,
             dnn: &dnn,
             sst,
@@ -16031,6 +16035,8 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         return SbiResponse::with_status(204);
     };
 
+    event_exposure::groups_are(sm_context_ref, &subscribed.group_ids);
+
     // Rebuild the same decision the establishment path would build now, so one code
     // path decides what a subscription means (`apply_subscribed_baseline` over the
     // config default) rather than two.
@@ -16431,7 +16437,7 @@ mod tests {
     mod serving_smf_change;
     mod session_modification;
     mod session_release;
-    mod subscription;
+    pub(crate) mod subscription;
     mod udm_by_subscriber;
     mod ue_qos_request;
     pub(crate) mod up_security;
@@ -22108,6 +22114,7 @@ mod tests {
                         sm_policy_uri: None,
                         supi: "imsi-001010000000001".to_string(),
                         gpsi: None,
+                        group_ids: Vec::new(),
                         psi,
                         pti: 2,
                         pdu_session_type: policy::pdu_session_type::IPV4,

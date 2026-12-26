@@ -50,6 +50,7 @@ fn session(supi: &str) -> event_exposure::EventSession<'_> {
     event_exposure::EventSession {
         supi,
         gpsi: None,
+        groups: &[],
         psi: 5,
         dnn: "internet",
         sst: 1,
