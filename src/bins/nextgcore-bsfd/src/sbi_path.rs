@@ -78,11 +78,13 @@ fn parse_uri_host_port(uri_str: &str) -> Result<(String, u16), String> {
 /// management only; it originates no service request in that role, so this is
 /// the whole advertised surface.
 pub const BSF_SERVICES: &[(SbiServiceType, &[&str])] = &[
-    // TS 29.521 Nbsf_Management. The PCF registers and the AF/NEF/SMF look up
-    // PCF bindings; SCP is allowed because it proxies on their behalf.
+    // The consumers of Nbsf_Management in TS 29.521 §4.1.3.2 (#3017), the SMF, and
+    // the SCP, which proxies on their behalf.
     (
         SbiServiceType::NbsfManagement,
-        &["PCF", "AF", "NEF", "SMF", "SCP"],
+        &[
+            "PCF", "NEF", "AF", "NWDAF", "TSCTSF", "MBSF", "5G_DDNMF", "SMF", "SCP",
+        ],
     ),
 ];
 

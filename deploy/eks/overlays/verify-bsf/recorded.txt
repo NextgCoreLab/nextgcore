@@ -17,3 +17,15 @@ same-pcf now first=201
 same-pcf now other_dnn=403 cause=EXISTING_BINDING_INFO_FOUND pcf=pcf1.example.com
 same-pcf now per_dnn=201
 same-pcf now at_once=40 taken=1 refused=39
+pairs before no_pair=201 cause=none
+pairs before told=+session:internet,+session:internet,+session:ims,+session:ims,+session:edge,+session:edge,+session:internet,+session:internet,-session:internet,-session:internet,-session:ims,-session:ims,-session:edge,-session:edge
+pairs now no_pair=400 cause=MANDATORY_IE_MISSING
+pairs now told=+session:internet,+session:ims,-session:internet,-session:ims
+combination before subscribed=201 later_event=taken
+combination before known=none
+combination before sessions=40 told=none
+combination now subscribed=201 later_event=left_out
+combination now known=+pair:internet
+combination now sessions=40 told=+pair:internet,-pair:internet
+consumers before allowed=AF,NEF,PCF,SCP,SMF
+consumers now allowed=5G_DDNMF,AF,MBSF,NEF,NWDAF,PCF,SCP,SMF,TSCTSF
