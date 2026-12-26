@@ -422,10 +422,10 @@ mod as_rekeying;
 mod authentication_result;
 /// The PDU sessions of a UE that moves between AMFs.
 mod context_transfer;
-/// #2816: EAP-AKA', between the UE and the AUSF.
 /// The source side of a handover between AMFs.
 pub(crate) mod departure;
 mod deregistration;
+/// #2816: EAP-AKA', between the UE and the AUSF.
 mod eap_authentication;
 mod failed_authentication;
 mod guti;
@@ -2822,6 +2822,8 @@ pub struct NgapServer {
     handover_restrictions: HashMap<u64, crate::mobility_restriction_list::MobilityRestrictionList>,
     /// The UEs that this AMF hands over to other AMFs, by their AMF UE NGAP ID.
     departures: HashMap<u64, departure::Departure>,
+    /// What was held back for them, of the UEs that stay.
+    given_back: Vec<departure::GivenBack>,
     /// How long another AMF has for its answer to a CreateUEContext.
     departure_answer_wait: Duration,
     /// The UEs that other AMFs hand over, by the AMF UE NGAP ID here.
@@ -3829,6 +3831,7 @@ impl NgapServer {
             handover_pending_target: HashMap::new(),
             handover_restrictions: HashMap::new(),
             departures: HashMap::new(),
+            given_back: Vec::new(),
             departure_answer_wait: crate::namf_server::handover_to_amf::ANSWER_WAIT,
             peer_handovers: HashMap::new(),
             arrivals: HashMap::new(),
@@ -3987,7 +3990,7 @@ impl NgapServer {
         self.process_supersede_barriers().await;
         self.process_handover_deadlines().await;
         self.process_peer_handovers().await;
-        self.end_late_departures();
+        self.process_departures().await;
         self.process_pending_establishments().await;
 
         // Relay any PWS warning containers the Namf non-UE N2 transfer handler
@@ -6040,6 +6043,10 @@ impl NgapServer {
                 message,
                 error_indication,
             } => {
+                let from = (association_id, message.ran_ue_ngap_id);
+                if self.hold_uplink(message.amf_ue_ngap_id, from, data) {
+                    return Ok(());
+                }
                 if let Some(report) = error_indication {
                     if let Err(e) = self
                         .send_criticality_error_indication(association_id, &report)
@@ -10637,9 +10644,10 @@ impl NgapServer {
             self.note_moved_ue(old_id, new_id);
         }
         self.sbi_offload.rekey_ue(old_id, new_id);
-        // It is back on another connection: `end_late_departures` gives its handover up.
+        // It is back on another connection, whose messages are answered from now on.
         if let Some(departure) = self.departures.remove(&old_id) {
             self.departures.insert(new_id, departure);
+            self.give_departure_up(new_id);
         }
         // #2370 review m5: the emergency context, and with it which session is the
         // emergency PDU session, follows the UE. Left under the old ID, a UE back from
@@ -11030,6 +11038,9 @@ impl NgapServer {
         state.reauth_rollback = None;
         state.emergency_service_request = None;
         state.pending_idle_move = Some(old_id);
+        // A handover is the held context's: this connection has keys of its own.
+        state.amf_ue.handover_away = None;
+        state.amf_ue.moving_away = None;
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
     }
 
@@ -11508,6 +11519,7 @@ impl NgapServer {
         }
 
         // The UE is back: its record moves to the new NGAP IDs and leaves CM-IDLE.
+        self.give_departure_up_of(old_id, &mut state);
         self.ue_auth_state.remove(old_id);
         state.seed_location_baseline();
         state.ran_ue_ngap_id = ran_ue_ngap_id;
@@ -12600,7 +12612,7 @@ impl NgapServer {
         let due = self.ue_auth_state.get(amf_ue_ngap_id).is_some_and(|s| {
             s.retx.is_none() && (s.has_update_owed() || guti_reallocation_enabled())
         });
-        if !due {
+        if !due || self.hold_update(amf_ue_ngap_id) {
             return Ok(());
         }
         let Some(plain) = self.build_guti_reallocation_command(amf_ue_ngap_id) else {
@@ -12777,6 +12789,9 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
     ) -> Result<()> {
+        if self.hold_update(amf_ue_ngap_id) {
+            return Ok(());
+        }
         let plain = self
             .ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| {
@@ -15727,7 +15742,10 @@ impl NgapServer {
         };
         for mut item in pending {
             item.amf_ue_ngap_id = self.ue_id_now(item.amf_ue_ngap_id);
-            self.deliver_connected_downlink(item).await;
+            let (id, held) = (item.amf_ue_ngap_id, departure::Held::Downlink);
+            if let Some(item) = self.unless_away(id, item, held) {
+                self.deliver_connected_downlink(item).await;
+            }
         }
     }
 
@@ -17677,6 +17695,10 @@ impl NgapServer {
                 }
                 continue;
             }
+            let (id, held) = (item.amf_ue_ngap_id, departure::Held::Deregistration);
+            let Some(item) = self.unless_away(id, item, held) else {
+                continue;
+            };
             if item.sessions_only {
                 self.release_sessions_by_subscription(item.amf_ue_ngap_id);
                 continue;
@@ -18217,6 +18239,10 @@ impl NgapServer {
         let mut pending_all = std::mem::take(&mut self.held_positioning);
         pending_all.extend(pending);
         for item in pending_all {
+            let (id, held) = (item.amf_ue_ngap_id, departure::Held::Positioning);
+            let Some(item) = self.unless_away(id, item, held) else {
+                continue;
+            };
             // Resolve the serving association + RAN-UE-NGAP-ID (Copy values, so
             // the immutable borrow is released before the &mut send calls).
             let Some((association_id, ran_ue_ngap_id, idle)) = self

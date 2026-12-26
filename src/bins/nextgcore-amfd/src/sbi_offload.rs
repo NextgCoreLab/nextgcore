@@ -673,6 +673,11 @@ impl SbiOffload {
         self.keys.contains_key(&key)
     }
 
+    /// Whether any keyed work is queued or running for the UE. A retry that waits is not.
+    pub(crate) fn ue_busy(&self, amf_ue_ngap_id: u64) -> bool {
+        self.keys.keys().any(|(ue, _)| *ue == amf_ue_ngap_id)
+    }
+
     /// Tests: how many spawned exchanges are parked ON the permit semaphore
     /// (see [`SbiOffload::at_the_gate`]).
     #[cfg(test)]

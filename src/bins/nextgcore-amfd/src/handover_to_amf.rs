@@ -56,6 +56,8 @@ pub(crate) struct HandoverAway {
     pub(crate) amf: String,
     /// The secret of the `n2NotifyUri`.
     pub(crate) token: String,
+    /// The source gNB has the HANDOVER COMMAND: the UE can be at the other AMF.
+    commanded: bool,
     /// The other AMF has said that the UE is there.
     arrived: bool,
 }
@@ -65,6 +67,7 @@ impl std::fmt::Debug for HandoverAway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HandoverAway")
             .field("amf", &self.amf)
+            .field("commanded", &self.commanded)
             .field("arrived", &self.arrived)
             .finish_non_exhaustive()
     }
@@ -75,10 +78,15 @@ impl HandoverAway {
         self.arrived
     }
 
+    pub(super) fn set_arrived(&mut self) {
+        self.arrived = true;
+    }
+
     pub(crate) fn to(amf: &TargetAmf) -> Self {
         Self {
             amf: amf.nf_instance_id.clone(),
             token: crate::sbi_path::new_callback_token(),
+            commanded: false,
             arrived: false,
         }
     }
@@ -352,6 +360,9 @@ pub(crate) fn may_arrive(ue_id: u64, sessions: Vec<u8>, subscriptions: Vec<Strin
     let ctx = amf_self();
     let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
     ctx.amf_ue_with_mut(ue_id, |ue| {
+        if let Some(away) = ue.handover_away.as_mut() {
+            away.commanded = true;
+        }
         ue.handed_over_event_subscriptions = subscriptions;
         ue.moving_away = Some(crate::context::MovingAway {
             sessions,
@@ -361,19 +372,49 @@ pub(crate) fn may_arrive(ue_id: u64, sessions: Vec<u8>, subscriptions: Vec<Strin
     });
 }
 
-/// The handover of UE `ue_id` is over, and the UE is here.
-pub(crate) fn stays(ue_id: u64) {
+/// The handover of UE `ue_id` is over, and the UE is here. False, and nothing is changed, when
+/// the other AMF or the UDM has said that it is there: decided in one step with what they say.
+pub(crate) fn stays(ue_id: u64) -> bool {
     let ctx = amf_self();
-    let commanded = {
-        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-        ctx.amf_ue_with_mut(ue_id, |ue| {
-            ue.handover_away = None;
-            ue.moving_away.is_some()
-        })
-    };
-    if commanded == Some(true) {
-        keep_after_transfer(ue_id);
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let to_correct = ctx.amf_ue_with_mut(ue_id, |ue| {
+        if is_elsewhere(ue) {
+            return None;
+        }
+        ue.handover_away = None;
+        let is_moving = ue.moving_away.is_some();
+        Some(is_moving.then(|| super::end_transfer(ue_id, ue, now).1))
+    });
+    match to_correct {
+        Some(None) => false,
+        Some(Some(Some(psis))) if psis != 0 => {
+            ctx.smf_correction_add(ue_id, psis);
+            true
+        }
+        _ => true,
     }
+}
+
+/// Whether the other AMF or the UDM has said that the UE is at the other AMF.
+pub(crate) fn is_elsewhere(ue: &AmfUe) -> bool {
+    let moving = ue.moving_away.as_ref();
+    moving.is_some_and(|m| m.other_amf_registered.is_some())
+        || ue.handover_away.as_ref().is_some_and(|away| away.arrived)
+}
+
+/// Whether the UE can be at the other AMF. No NAS message is sent to it from here then: that
+/// AMF goes on with the downlink NAS COUNT it was given, and a COUNT must not be used twice
+/// with one key (TS 33.501 §6.4.3.1).
+pub(crate) fn may_be_elsewhere(ue: &AmfUe) -> bool {
+    let away = ue.handover_away.as_ref();
+    away.is_some_and(|away| away.commanded || away.arrived)
+}
+
+/// Whether `ue` is in the handover with `token`.
+pub(super) fn is_with_token(ue: &AmfUe, token: &str) -> bool {
+    let away = ue.handover_away.as_ref();
+    away.is_some_and(|away| nextgcore_sbi::callback_auth::token_eq(&away.token, token))
 }
 
 /// Whether the UE is being handed over to another AMF: it gets no message then, and a producer
@@ -453,7 +494,13 @@ pub(super) fn handover_completed(ue_id: &str, token: &str, request: &SbiRequest)
     if away.arrived {
         return SbiResponse::no_content();
     }
-    if !complete_move(ue_id, &to_release, crate::context::MovedAway::default()) {
+    let moved = crate::context::MovedAway::default();
+    if !complete_move(ue_id, &to_release, moved, Some(token)) {
+        // Another one can have been faster.
+        let now = target_of_token(&ue_id.to_string(), token);
+        if now.is_some_and(|(_, away)| away.arrived) {
+            return SbiResponse::no_content();
+        }
         return send_error(
             403,
             "Forbidden",
@@ -461,13 +508,6 @@ pub(super) fn handover_completed(ue_id: &str, token: &str, request: &SbiRequest)
             Some("UNSPECIFIED"),
         );
     }
-    let ctx = amf_self();
-    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-    ctx.amf_ue_with_mut(ue_id, |ue| {
-        if let Some(away) = ue.handover_away.as_mut() {
-            away.arrived = true;
-        }
-    });
     log::info!("UE {ue_id} is at AMF {} now", away.amf);
     SbiResponse::no_content()
 }

@@ -8086,6 +8086,7 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
                 end_policies: pcf_reselected,
                 by_handover: false,
             },
+            None,
         )
     } else {
         keep_after_transfer(ue.id);
@@ -8189,13 +8190,25 @@ fn transferred_psis(ue_context: &Value) -> Vec<u8> {
 /// UE `ue_id` is registered at the AMF its context was given to: end the event subscriptions
 /// that went with it, and have the NGAP task drop the UE ([`crate::ngap_path`]). `moved` is
 /// what that AMF said, `to_release` the PDU sessions it does not have. False when the
-/// context was given to none.
-fn complete_move(ue_id: u64, to_release: &[u8], mut moved: crate::context::MovedAway) -> bool {
+/// context was given to none, or not in the handover with `token`.
+fn complete_move(
+    ue_id: u64,
+    to_release: &[u8],
+    mut moved: crate::context::MovedAway,
+    token: Option<&str>,
+) -> bool {
     let ctx = amf_self();
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
     let given = guard
         .amf_ue_with_mut(ue_id, |ue| {
+            if token.is_some_and(|token| !handover_to_amf::is_with_token(ue, token)) {
+                return None;
+            }
             let moving = ue.moving_away.take()?;
+            // In the same step: a handover whose UE has arrived is not given up any more.
+            if let Some(away) = ue.handover_away.as_mut() {
+                away.set_arrived();
+            }
             ue.amf_ue_context_transfer_state =
                 UeContextTransferState::RegistrationStatusUpdateOldAmf;
             Some((
@@ -8244,21 +8257,7 @@ fn keep_after_transfer(ue_id: u64) {
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     let (lost, to_correct) = guard
-        .amf_ue_with_mut(ue_id, |ue| {
-            if let Some(moving) = ue.moving_away.as_mut().filter(|m| m.transfers > 1) {
-                moving.transfers -= 1;
-                moving.failed = Some(now);
-                keep_if_nothing_follows(ue_id, now);
-                return (false, 0);
-            }
-            ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
-            ue.handed_over_event_subscriptions.clear();
-            let moving = ue.moving_away.take();
-            match moving.is_some_and(|m| m.other_amf_registered.is_some()) {
-                true => (true, 0),
-                false => (false, std::mem::take(&mut ue.smfs_to_correct)),
-            }
-        })
+        .amf_ue_with_mut(ue_id, |ue| end_transfer(ue_id, ue, now))
         .unwrap_or_default();
     if to_correct != 0 {
         guard.smf_correction_add(ue_id, to_correct);
@@ -8272,6 +8271,28 @@ fn keep_after_transfer(ue_id: u64) {
             sessions_only: false,
             moved: None,
         });
+    }
+}
+
+/// The transfer of the context of `ue` has failed at `now`. Whether the UE is lost, and the PDU
+/// sessions whose SMFs are to be told that this AMF serves it.
+fn end_transfer(
+    ue_id: u64,
+    ue: &mut crate::context::AmfUe,
+    now: std::time::Instant,
+) -> (bool, u16) {
+    if let Some(moving) = ue.moving_away.as_mut().filter(|m| m.transfers > 1) {
+        moving.transfers -= 1;
+        moving.failed = Some(now);
+        keep_if_nothing_follows(ue_id, now);
+        return (false, 0);
+    }
+    ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
+    ue.handed_over_event_subscriptions.clear();
+    let moving = ue.moving_away.take();
+    match moving.is_some_and(|m| m.other_amf_registered.is_some()) {
+        true => (true, 0),
+        false => (false, std::mem::take(&mut ue.smfs_to_correct)),
     }
 }
 
@@ -8358,7 +8379,7 @@ fn wait_for_status_update(ue_id: u64) -> bool {
                     end_policies: is_leaving != Some(true),
                     ..Default::default()
                 };
-                complete_move(ue_id, &[], moved);
+                complete_move(ue_id, &[], moved, None);
             }
         });
     }
@@ -14689,6 +14710,38 @@ mod tests {
             for_this_ue(since).is_empty(),
             "a released session's binding"
         );
+    }
+
+    /// An N2InfoNotify that comes as the handover is given up takes nothing, and one that takes
+    /// the UE leaves nothing to give up.
+    #[tokio::test]
+    async fn a_ue_arrives_or_stays_2839() {
+        let _queue = dereg_queue_test_lock().lock().await;
+        let ue = setup_ue("imsi-001010000028391", true, true).id;
+        let away = |token: &str| {
+            let mut away = handover_to_amf::HandoverAway::to(&handover_to_amf::TargetAmf {
+                nf_instance_id: "the-other".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 1,
+            });
+            away.token = token.to_string();
+            let ctx = amf_self();
+            let ctx = ctx.read().expect("ctx lock");
+            ctx.amf_ue_with_mut(ue, |ue| ue.handover_away = Some(Box::new(away)));
+            handover_to_amf::may_arrive(ue, vec![1], Vec::new());
+        };
+        let arrives = |token| complete_move(ue, &[], Default::default(), Some(token));
+        away("first");
+        assert!(handover_to_amf::stays(ue));
+        assert!(!arrives("first"), "given up");
+        away("second");
+        assert!(!arrives("first"), "of an earlier handover");
+        assert!(arrives("second"));
+        assert!(!handover_to_amf::stays(ue), "before the UE is dropped");
+        let ctx = amf_self();
+        let queued = ctx.read().expect("ctx lock").network_dereg_drain();
+        let of_ue = queued.iter().filter(|p| p.amf_ue_ngap_id == ue);
+        assert_eq!(of_ue.count(), 1);
     }
 
     /// #1625 review round 2: no callback token or key shows in a UE's `{:?}`.

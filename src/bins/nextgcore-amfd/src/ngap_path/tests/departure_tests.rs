@@ -3,8 +3,10 @@
 //! one HTTP server.
 
 use super::handler_tests::{
-    forget_amf_sessions, hold_session, secured_registered_ue, ASSOC, SLICE,
+    decode_sent, dl_nas_message_type, forget_amf_sessions, hold_session, secured_registered_ue,
+    ue_protect, uplink_nas_transport, Sent, ASSOC, SLICE,
 };
+use super::integrity_failure_tests::{initial_ue_message, service_request_for};
 use super::slice_selection_tests::Serves;
 use super::*;
 use crate::namf_server::handover_to_amf::ANSWER_WAIT;
@@ -295,7 +297,7 @@ impl Rig {
 
     async fn turn(&mut self) {
         drive_sbi(&mut self.server).await;
-        self.server.end_late_departures();
+        self.server.process_departures().await;
         drive_sbi(&mut self.server).await;
     }
 
@@ -891,11 +893,17 @@ async fn a_ue_that_cannot_go_2839() {
     let inconsistent = CauseRadioNetwork::InconsistentRemoteUeNgapId as u8;
     assert_eq!(failure(&sent, "the ID of another UE"), inconsistent);
     let sent = rig.asks(&required(28_391_221, &[1])).await;
-    assert_eq!(failure(&sent, "no such UE"), UNKNOWN_TARGET);
+    assert_eq!(failure(&sent, "no such UE"), inconsistent);
     set_switch(false);
     let sent = rig.asks(&required(ue, &[1])).await;
     set_switch(true);
     assert_eq!(failure(&sent, "off"), UNKNOWN_TARGET);
+    // The answer to it can be a NAS message for the UE.
+    let done = open_at_smf(&mut rig.server, ue);
+    rig.sends(&required(ue, &[1])).await;
+    assert_eq!(failure(&rig.at_gnb(), "an SMF"), OTHER_PROCEDURE);
+    done.notify_one();
+    rig.turn().await;
     assert!(rig.peers.lock().expect("peers").got.is_empty());
 
     let sent = rig.asks(&required(ue, &[5])).await;
@@ -909,6 +917,298 @@ fn set_switch(on: bool) {
     let ctx = crate::context::amf_self();
     let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
     ctx.inter_amf_handover = on;
+}
+
+/// An exchange with an SMF for the UE, until it is told to end.
+fn open_at_smf(server: &mut NgapServer, ue: u64) -> Arc<tokio::sync::Notify> {
+    let done = Arc::new(tokio::sync::Notify::new());
+    let end = Arc::clone(&done);
+    server.sbi_offload.spawn_keyed((ue, 1), move || async move {
+        end.notified().await;
+        None
+    });
+    done
+}
+
+/// A gNB that does not serve the UE ends nothing, whatever target it names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_gnb_ends_no_handover_2839() {
+    let mut rig = rig().await;
+    let ue = 28_391_230;
+    rig.commanded(ue).await;
+    let plmn = PlmnId::new("001", "01");
+    let wrong = handover_required_pdu_full(ue, RAN_UE + 1, &plmn, TARGET_GNB, 22, &[1]);
+    set_switch(false);
+    let sent = rig.asks(&wrong).await;
+    set_switch(true);
+    let inconsistent = CauseRadioNetwork::InconsistentRemoteUeNgapId as u8;
+    assert_eq!(failure(&sent, "another gNB"), inconsistent);
+    assert!(rig.server.handover_runs(ue));
+    assert_eq!(rig.released(ue), 0);
+    rig.end(ue);
+}
+
+/// An SMF is asked something while the other AMF prepares the handover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_command_while_an_smf_is_asked_2839() {
+    let mut rig = rig().await;
+    let ue = 28_391_231;
+    rig.hold_answers();
+    rig.ue(ue, &[1]);
+    rig.sends(&required(ue, &[1])).await;
+    rig.until_asked(ue).await;
+    let done = open_at_smf(&mut rig.server, ue);
+    rig.let_answer();
+    let mut sent = Vec::new();
+    for _ in 0..500 {
+        rig.server.process_sbi_outcomes().await;
+        sent = rig.at_gnb();
+        if !sent.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(failure(&sent, "an SMF"), OTHER_PROCEDURE);
+    done.notify_one();
+    rig.turn().await;
+    assert_eq!(rig.released(ue), 1);
+    rig.is_here(ue, "an SMF");
+    rig.end(ue);
+}
+
+/// What makes this AMF send a NAS message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wants {
+    /// The UDM ends the registration.
+    Deregistration,
+    /// The UDM changes the service area.
+    ServiceArea,
+    /// The UDM steers the UE.
+    Steering,
+    /// The UE has sent a message for a PDU session that it does not have.
+    Uplink,
+    /// An SMF's message that was taken before.
+    Session,
+    /// An LMF's message that was taken before.
+    Positioning,
+    /// The UE Radio Capability ID is withdrawn.
+    Capability,
+}
+
+impl Rig {
+    async fn wants(&mut self, ue: u64, what: Wants) {
+        let supi = supi(ue);
+        let am_data = |change: Value| {
+            json!({ "notifyItems": [{
+                "resourceId": format!("/nudm-sdm/v2/{supi}/am-data"), "changes": [change] }]})
+        };
+        let sdm = format!("/namf-callback/v1/{supi}/sdmsubscription-notify/sdm-2839");
+        let ctx = crate::context::amf_self();
+        match what {
+            Wants::Deregistration => {
+                let body = json!({ "deregReason": "SUBSCRIPTION_WITHDRAWN",
+                                   "accessType": "3GPP_ACCESS" });
+                let at = format!("/namf-callback/v1/{supi}/dereg-notify/dereg-2839");
+                assert_eq!(post(&at, None, &body).await.0, 204);
+            }
+            Wants::ServiceArea => {
+                let body = am_data(json!({ "op": "ADD", "path": "/serviceAreaRestriction",
+                    "newValue": { "restrictionType": "ALLOWED_AREAS",
+                                  "areas": [{ "tacs": ["000001"] }] } }));
+                assert_eq!(post(&sdm, None, &body).await, (204, String::new()));
+            }
+            Wants::Steering => {
+                let body = am_data(json!({ "op": "ADD", "path": "/upuInfo", "newValue": {
+                    "upuDataList": [{ "defaultConfNssai": [{ "sst": 1 }] }],
+                    "upuRegInd": false, "upuAckInd": false,
+                    "upuMacIausf": "00112233445566778899AABBCCDDEEFF", "counterUpu": "0001",
+                    "provisioningTime": "2026-12-26T12:00:00Z" } }));
+                assert_eq!(post(&sdm, None, &body).await, (204, String::new()));
+            }
+            Wants::Uplink => {
+                // A PDU SESSION RELEASE REQUEST for PDU session 9.
+                let sm = [0x2E, 9, 1, 0xD1];
+                let mut nas = vec![0x7E, 0, 0x67, 1, 0, 4];
+                nas.extend_from_slice(&sm);
+                nas.extend_from_slice(&[0x12, 9]);
+                let pdu = uplink_nas_transport(ue, RAN_UE, &ue_protect(&nas, 7));
+                let handled = self.server.handle_uplink_nas_transport(ASSOC, &pdu).await;
+                handled.expect("handled");
+            }
+            Wants::Session => {
+                let item = crate::context::PendingConnectedDownlink {
+                    amf_ue_ngap_id: ue,
+                    pdu_session_id: 1,
+                    n1: Some(vec![0x2E, 1, 0, 0xD6, 26]),
+                    n2: crate::context::ConnectedN2::None,
+                    failure_notify_uri: None,
+                    n1_only: true,
+                };
+                let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+                ctx.connected_downlink_add(item);
+            }
+            Wants::Positioning => {
+                let kind = crate::context::PositioningDlKind::LppToUe {
+                    lpp_pdu: vec![1, 2, 3],
+                    lcs_correlation_id: Some("01".to_string()),
+                };
+                let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+                ctx.positioning_dl_add(crate::context::PendingPositioningDl {
+                    amf_ue_ngap_id: ue,
+                    kind,
+                });
+            }
+            Wants::Capability => {
+                self.server.ue_auth_state.with_mut(ue, |s| {
+                    let ue = &mut s.amf_ue;
+                    ue.racs_supported = true;
+                    ue.ue_radio_capability_id = Some(vec![0x21, 0x43]);
+                    ue.ue_radio_capability_id_known_to_ue = false;
+                });
+                self.server.request_racs_deletion([ue]).await;
+            }
+        }
+    }
+
+    /// The part of [`NgapServer::poll`] that sends NAS messages by itself. The types of those.
+    async fn polls(&mut self) -> Vec<u8> {
+        self.server.process_ue_associated_handoffs().await;
+        self.server.process_departures().await;
+        self.server.process_ue_associated_handoffs().await;
+        let sent = self.at_gnb();
+        let nas = sent.iter().filter_map(|pdu| match decode_sent(pdu) {
+            Sent::DownlinkNas { nas_pdu, .. } => dl_nas_message_type(&nas_pdu),
+            _ => None,
+        });
+        nas.collect()
+    }
+}
+
+/// After the HANDOVER COMMAND the UE gets no NAS message from here: the other AMF goes on with
+/// the downlink NAS COUNT (TS 33.501 §6.4.3.1). What was due is sent when the UE stays, and not
+/// when it has arrived there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_that_is_sent_away_gets_no_nas_message_2839() {
+    let mut rig = rig().await;
+    let _downlinks = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
+    let _positioning = crate::test_support::POSITIONING_DL_LOCK.lock().await;
+    let _ambr = crate::test_support::UE_AMBR_MODIFICATION_LOCK.lock().await;
+    use Wants::*;
+    let dl_nas = message_type::DL_NAS_TRANSPORT;
+    let update = message_type::CONFIGURATION_UPDATE_COMMAND;
+    let cases = [
+        (Deregistration, message_type::DEREGISTRATION_REQUEST_TO_UE),
+        (ServiceArea, update),
+        (Steering, dl_nas),
+        (Uplink, dl_nas),
+        (Session, dl_nas),
+        (Positioning, dl_nas),
+        (Capability, update),
+    ];
+    let mut ue = 28_391_600;
+    for (wants, message) in cases {
+        for stays in [true, false] {
+            ue += 1;
+            let what = format!("{wants:?}, stays: {stays}");
+            rig.commanded(ue).await;
+            rig.server.ue_auth_state.with_mut(ue, |s| {
+                s.initial_context_setup_request_sent = true;
+                s.initial_context_setup_response_received = true;
+                s.secure_exchange = true;
+                s.amf_ue.uecm_dereg_token = Some("dereg-2839".to_string());
+                s.amf_ue.sdm_notify_token = Some("sdm-2839".to_string());
+                s.amf_ue.am_data = Some(json!({}));
+            });
+            let counts = |rig: &Rig| {
+                let ue = ue_of(&rig.server, ue);
+                (ue.dl_count, ue.ul_count)
+            };
+            let before = counts(&rig);
+            rig.wants(ue, wants).await;
+            for _ in 0..3 {
+                assert_eq!(rig.polls().await, [0u8; 0], "{what}: can be there");
+            }
+            assert_eq!(counts(&rig), before, "{what}");
+            let plain = [0x7E, 0, message_type::GMM_STATUS, 0x6F];
+            assert_eq!(rig.server.protect_nas(ue, &plain), None, "{what}");
+            assert_eq!(counts(&rig), before, "{what}");
+
+            if stays {
+                rig.cancels(ue).await;
+                let mut sent = rig.polls().await;
+                drive_sbi(&mut rig.server).await;
+                sent.extend(rig.polls().await);
+                assert_eq!(sent, [message], "{what}: once");
+                assert_eq!(counts(&rig).0, before.0 + 1, "{what}");
+            } else {
+                let told = rig.notify(ue, Some(TARGET_AMF), &completed(ue)).await;
+                assert_eq!(told.0, 204, "{what}");
+                assert_eq!(rig.polls().await, [0u8; 0], "{what}: is there");
+                drive_sbi(&mut rig.server).await;
+                assert_eq!(rig.polls().await, [0u8; 0], "{what}: is there");
+                assert!(!rig.server.ue_auth_state.contains(ue), "{what}");
+                assert!(rig.server.given_back.is_empty(), "{what}");
+            }
+            assert!(rig.server.held_positioning.is_empty(), "{what}");
+            rig.end(ue);
+        }
+    }
+}
+
+/// The UE sends more than is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_some_uplinks_wait_2839() {
+    let mut rig = rig().await;
+    let ue = 28_391_640;
+    rig.commanded(ue).await;
+    for _ in 0..40 {
+        rig.wants(ue, Wants::Uplink).await;
+    }
+    assert_eq!(rig.server.departures[&ue].held_uplinks(), 16);
+    // One with the IDs of another connection is not of this handover.
+    let other = uplink_nas_transport(ue, RAN_UE + 1, &[0x7E, 0, 0x64, 0x6F]);
+    let _ = rig.server.handle_uplink_nas_transport(ASSOC, &other).await;
+    assert_eq!(rig.server.departures[&ue].held_uplinks(), 16);
+    rig.end(ue);
+}
+
+/// The UE comes back on a new connection while it is awaited there: it is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_that_comes_back_is_answered_2839() {
+    let mut rig = rig().await;
+    let _downlinks = crate::test_support::CONNECTED_DOWNLINK_LOCK.lock().await;
+    let ue = 28_391_650;
+    let tmsi = 0x2839_1650;
+    rig.commanded(ue).await;
+    rig.wants(ue, Wants::Uplink).await;
+    rig.server.ue_auth_state.with_mut(ue, |s| {
+        s.cm_idle = true;
+        let guami = super::local_guami();
+        let guti = &mut s.amf_ue.current_guti;
+        guti.plmn_id = guami.plmn_id;
+        guti.amf_region_id = guami.amf_id.region;
+        guti.amf_set_id = guami.amf_id.set;
+        guti.amf_pointer = guami.amf_id.pointer;
+        guti.tmsi = tmsi;
+    });
+    let request = ue_protect(&service_request_for(tmsi, &[]), 7);
+    let pdu = initial_ue_message(RAN_UE + 7, request);
+    let handled = rig.server.handle_initial_ue_message(ASSOC, &pdu).await;
+    handled.expect("handled");
+    let back = rig.server.ue_id_now(ue);
+    assert_ne!(back, ue);
+    let held = ue_of(&rig.server, back);
+    assert!(held.handover_away.is_none() && held.moving_away.is_none());
+    assert_eq!(held.dl_count, 11, "the answer has the next COUNT");
+    assert_eq!(rig.at_gnb().len(), 1, "the answer");
+    rig.turn().await;
+    assert_eq!(rig.released(ue), 1);
+    assert_eq!(
+        ue_of(&rig.server, back).dl_count,
+        11,
+        "not to the old message"
+    );
+    rig.end(back);
 }
 
 /// What happens to the UE while the other AMF prepares the handover.
@@ -1018,7 +1318,7 @@ async fn a_handover_is_given_up_2839() {
                 }
                 _ => {}
             }
-            rig.server.end_late_departures();
+            rig.server.process_departures().await;
             if !is_answered {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 assert_eq!(rig.released(ue), 0, "{what}: not answered yet");
@@ -1076,6 +1376,9 @@ async fn the_udm_is_faster_2839() {
         if first.is_empty() {
             // The other AMF never says it. Here the UE is kept for 400 ms.
             tokio::time::sleep(Duration::from_millis(600)).await;
+            rig.cancels(ue).await;
+            rig.turn().await;
+            assert!(ue_of(&rig.server, ue).handover_away.is_some());
         }
         let ctx = crate::context::amf_self();
         let queued = ctx

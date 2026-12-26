@@ -9,7 +9,7 @@
 use super::*;
 use crate::context::Tai5gs;
 use crate::namf_server::handover_to_amf::{
-    may_arrive, stays, HandoverAway, NotPrepared, Offer, TargetAmf, IN_TARGET,
+    is_elsewhere, may_arrive, stays, HandoverAway, NotPrepared, Offer, TargetAmf, IN_TARGET,
 };
 use crate::namf_server::inter_amf_handover::Prepared;
 use crate::ngap_types::{
@@ -22,6 +22,11 @@ use crate::sbi_offload::SbiOutcome;
 /// does not arrive within 20 s, and tells so to nobody.
 const ARRIVAL_WAIT: Duration = Duration::from_secs(25);
 
+/// How many NAS messages of a UE wait for the end of its handover.
+const MOST_UPLINKS: usize = 16;
+
+const AWAITS_SMF: &str = "the answer of an SMF is open";
+
 const OTHER_PROCEDURE: CauseRadioNetwork = CauseRadioNetwork::InteractionWithOtherProcedure;
 
 /// A UE that is handed over to another AMF.
@@ -32,6 +37,27 @@ pub(super) struct Departure {
     association_id: u64,
     required: HandoverRequired,
     step: Step,
+    /// What waits for the end of [`Step::Execution`].
+    held: Vec<Held>,
+}
+
+/// What this AMF does not do while the UE can be at the other AMF.
+pub(super) enum Held {
+    /// An UPLINK NAS TRANSPORT.
+    Uplink(Vec<u8>),
+    Deregistration(Box<crate::context::PendingNetworkDereg>),
+    Downlink(Box<crate::context::PendingConnectedDownlink>),
+    Positioning(Box<crate::context::PendingPositioningDl>),
+    /// A CONFIGURATION UPDATE COMMAND: the record of the UE says what for.
+    Update,
+}
+
+/// What was held back for a UE that stays.
+pub(super) struct GivenBack {
+    ue: u64,
+    /// The association and the RAN UE NGAP ID of the handover.
+    from: (u64, u32),
+    what: Held,
 }
 
 enum Step {
@@ -83,7 +109,7 @@ fn obstacle(state: &UeNasContext) -> Option<(CauseRadioNetwork, &'static str)> {
     if ue.supi.is_none() || !ue.security_context_available || !state.registered {
         return Some((
             CauseRadioNetwork::HoTargetNotAllowed,
-            "it has no SUPI or no NAS security context",
+            "it is not registered, or has no SUPI or no NAS security context",
         ));
     }
     if ue.as_kamf.is_some() {
@@ -110,7 +136,16 @@ impl Departure {
         if !self.is_of_connection_of(state) {
             return Some((OTHER_PROCEDURE, "its connection has changed"));
         }
+        if is_elsewhere(&state.amf_ue) {
+            return Some((OTHER_PROCEDURE, "another AMF serves it"));
+        }
         obstacle(state)
+    }
+
+    #[cfg(test)]
+    pub(super) fn held_uplinks(&self) -> usize {
+        let held = self.held.iter();
+        held.filter(|h| matches!(h, Held::Uplink(_))).count()
     }
 
     /// The UE does not arrive in time.
@@ -150,17 +185,9 @@ impl NgapServer {
     ) -> Result<()> {
         let id = required.amf_ue_ngap_id;
         let unknown_target = CauseRadioNetwork::UnknownTargetId;
-        let target = target_of(&required)
-            .filter(|_| crate::namf_server::inter_amf_handover::is_on())
-            .zip(self.ue_auth_state.get(id));
-        let Some(((_, tai), state)) = target else {
-            log::warn!("UE {id}: no handover: the target gNB is not connected to this AMF");
-            return self
-                .refuse_handover_preparation(association_id, &required, unknown_target)
-                .await;
-        };
-        let connection = (state.association_id, state.ran_ue_ngap_id);
-        if connection != (association_id, required.ran_ue_ngap_id) {
+        let from = (association_id, required.ran_ue_ngap_id);
+        let is_from = |s: UeNasContext| (s.association_id, s.ran_ue_ngap_id) == from;
+        if !self.ue_auth_state.get(id).is_some_and(is_from) {
             log::warn!("UE {id}: no handover: the gNB is not the one that serves the UE");
             // Not `refuse_handover_preparation`, which ends the handover that the right gNB may
             // have asked for.
@@ -170,6 +197,15 @@ impl NgapServer {
                 .send_preparation_failure(association_id, &failure)
                 .await;
         }
+        let is_on = |_: &_| crate::namf_server::inter_amf_handover::is_on();
+        let Some((_, tai)) = target_of(&required).filter(is_on) else {
+            log::warn!("UE {id}: no handover: the target gNB is not connected to this AMF");
+            return self
+                .refuse_handover_preparation(association_id, &required, unknown_target)
+                .await;
+        };
+        // Not that the SMFs are told of the end of an earlier handover, just below.
+        let awaits_smf = self.awaits_smf(id);
         // First: what is left of an earlier handover is no obstacle.
         self.supersede_handover_in_progress(id).await;
         self.forget_handover_preparation(id);
@@ -177,6 +213,7 @@ impl NgapServer {
         let obstacle_now = |s: &UeNasContext| match s.amf_ue.handover_away {
             // It could not be given up: the other AMF has the UE.
             Some(_) => Some((OTHER_PROCEDURE, "it has arrived at another AMF")),
+            None if awaits_smf => Some((OTHER_PROCEDURE, AWAITS_SMF)),
             None => obstacle(s),
         };
         if let Some((cause, why)) = state.as_ref().and_then(obstacle_now) {
@@ -198,6 +235,7 @@ impl NgapServer {
                 association_id,
                 required,
                 step: Step::Search,
+                held: Vec::new(),
             },
         );
         #[cfg(test)]
@@ -331,10 +369,15 @@ impl NgapServer {
         let is_as_given = state.is_some_and(|s| {
             (s.amf_ue.dl_count, s.amf_ue.nhcc) == given.counters && departure.obstacle(&s).is_none()
         });
-        if !is_as_given {
+        // The answer of an SMF can be a NAS message for the UE.
+        let awaits_smf = self.awaits_smf(id);
+        if !is_as_given || awaits_smf {
             // A NAS message has used the COUNT that the other AMF goes on with, or the keys
             // were changed.
-            let why = "its NAS security context was used meanwhile";
+            let why = match awaits_smf {
+                true => AWAITS_SMF,
+                false => "its NAS security context was used meanwhile",
+            };
             self.fail_departure(id, Cause::RadioNetwork(OTHER_PROCEDURE), why)
                 .await;
             self.release_at(amf, supi);
@@ -383,35 +426,160 @@ impl NgapServer {
     ///
     /// Not when the UDM has another serving AMF already: the N2InfoNotify is on its way then.
     pub(super) fn give_departure_up(&mut self, id: u64) {
-        if !self.departures.contains_key(&id) || self.is_elsewhere(id) {
+        if !self.departures.contains_key(&id) || !stays(id) {
             return;
         }
         log::info!("UE {id}: the handover to another AMF is given up");
-        self.end_departure(id);
-        stays(id);
-    }
-
-    /// Whether the other AMF or the UDM has said that UE `id` is there.
-    fn is_elsewhere(&self, id: u64) -> bool {
-        let is_elsewhere = |s: &mut UeNasContext| {
-            let ue = &s.amf_ue;
-            let moving = ue.moving_away.as_ref();
-            moving.is_some_and(|m| m.other_amf_registered.is_some())
-                || ue.handover_away.as_ref().is_some_and(|away| away.arrived())
+        let Some(departure) = self.departures.remove(&id) else {
+            return;
         };
-        self.ue_auth_state.with_mut(id, is_elsewhere) == Some(true)
+        let from = (departure.association_id, departure.required.ran_ue_ngap_id);
+        let held = departure.held.into_iter();
+        self.given_back
+            .extend(held.map(|what| GivenBack { ue: id, from, what }));
+        if let Step::Execution(amf, _) = departure.step {
+            self.release_at(amf, departure.supi);
+        }
     }
 
-    /// The record of UE `id` ends, or its handover to another AMF does: that AMF drops the UE,
-    /// unless it serves it already.
+    /// [`Self::give_departure_up`] for UE `id`, whose record goes on as `copy`.
+    pub(super) fn give_departure_up_of(&mut self, id: u64, copy: &mut UeNasContext) {
+        self.give_departure_up(id);
+        self.ue_auth_state.with_mut(id, |held| {
+            let (held, copy) = (&held.amf_ue, &mut copy.amf_ue);
+            copy.handover_away.clone_from(&held.handover_away);
+            copy.moving_away.clone_from(&held.moving_away);
+            copy.handed_over_event_subscriptions
+                .clone_from(&held.handed_over_event_subscriptions);
+            copy.amf_ue_context_transfer_state = held.amf_ue_context_transfer_state;
+            copy.smfs_to_correct = held.smfs_to_correct;
+        });
+    }
+
+    /// The record of UE `id` ends: the other AMF drops the UE, unless it serves it already.
     pub(super) fn end_departure(&mut self, id: u64) {
-        let is_elsewhere = self.is_elsewhere(id);
+        let is_elsewhere = |s: &mut UeNasContext| is_elsewhere(&s.amf_ue);
+        let is_elsewhere = self.ue_auth_state.with_mut(id, is_elsewhere) == Some(true);
         let Some(departure) = self.departures.remove(&id).filter(|_| !is_elsewhere) else {
             return;
         };
         if let Step::Execution(amf, _) = departure.step {
             self.release_at(amf, departure.supi);
         }
+    }
+
+    /// Whether an answer of an SMF is open for UE `id`.
+    fn awaits_smf(&self, id: u64) -> bool {
+        self.sbi_offload.ue_busy(id)
+            || self.pending_establishments.keys().any(|(ue, _)| *ue == id)
+            || self.smf_joins.values().any(|j| j.amf_ue_ngap_id == id)
+    }
+
+    /// The handover of UE `id` when its gNB has the HANDOVER COMMAND: no NAS message is sent to
+    /// the UE then, because the other AMF goes on with the downlink NAS COUNT it was given. What
+    /// is held here is done when the UE stays ([`Self::give_back`]). When it has arrived it goes
+    /// with the record: the other AMF reads the subscription itself.
+    fn commanded(&mut self, id: u64) -> Option<&mut Departure> {
+        let departure = self.departures.get_mut(&id)?;
+        matches!(departure.step, Step::Execution(..)).then_some(departure)
+    }
+
+    /// `item` for UE `id`, unless it is held back as `held`.
+    pub(super) fn unless_away<X>(
+        &mut self,
+        id: u64,
+        item: X,
+        held: impl FnOnce(Box<X>) -> Held,
+    ) -> Option<X> {
+        let Some(departure) = self.commanded(id) else {
+            return Some(item);
+        };
+        log::info!("UE {id}: a message for it waits for the end of its handover");
+        departure.held.push(held(Box::new(item)));
+        None
+    }
+
+    /// Whether a configuration update of UE `id` is held back.
+    pub(super) fn hold_update(&mut self, id: u64) -> bool {
+        let Some(departure) = self.commanded(id) else {
+            return false;
+        };
+        if !departure.held.iter().any(|h| matches!(h, Held::Update)) {
+            departure.held.push(Held::Update);
+        }
+        true
+    }
+
+    /// Whether the UPLINK NAS TRANSPORT `pdu` of UE `id` is held back: it was on its way when
+    /// the UE was sent to the other AMF, and an answer would be a NAS message.
+    pub(super) fn hold_uplink(&mut self, id: u64, from: (u64, u32), pdu: &[u8]) -> bool {
+        let Some(departure) = self.commanded(id) else {
+            return false;
+        };
+        if from != (departure.association_id, departure.required.ran_ue_ngap_id) {
+            return false;
+        }
+        let is_uplink = |h: &&Held| matches!(h, Held::Uplink(_));
+        if departure.held.iter().filter(is_uplink).count() < MOST_UPLINKS {
+            log::info!("UE {id}: its NAS message waits for the end of its handover");
+            departure.held.push(Held::Uplink(pdu.to_vec()));
+        } else {
+            log::warn!("UE {id}: too many NAS messages during its handover: one is discarded");
+        }
+        true
+    }
+
+    /// Do what was held back for the UEs that stay.
+    async fn give_back(&mut self) {
+        for GivenBack { ue, from, what } in std::mem::take(&mut self.given_back) {
+            let id = self.ue_id_now(ue);
+            let connection = |s: &mut UeNasContext| (s.association_id, s.ran_ue_ngap_id);
+            let Some(connection) = self.ue_auth_state.with_mut(id, connection) else {
+                continue;
+            };
+            let ctx = crate::context::amf_self();
+            let done = match what {
+                Held::Uplink(pdu) if connection == from => {
+                    Box::pin(self.handle_uplink_nas_transport(from.0, &pdu)).await
+                }
+                // The UE has begun anew since.
+                Held::Uplink(_) => Ok(()),
+                Held::Deregistration(item) => {
+                    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+                    ctx.network_dereg_add(*item);
+                    Ok(())
+                }
+                Held::Downlink(item) => {
+                    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+                    ctx.connected_downlink_add(*item);
+                    Ok(())
+                }
+                Held::Positioning(mut item) => {
+                    item.amf_ue_ngap_id = id;
+                    self.held_positioning.push(*item);
+                    Ok(())
+                }
+                Held::Update => self.update_after_departure(id, connection).await,
+            };
+            if let Err(e) = done {
+                log::warn!("UE {id}: what waited for the end of its handover has failed: {e}");
+            }
+        }
+    }
+
+    async fn update_after_departure(&mut self, id: u64, (to, ran_ue): (u64, u32)) -> Result<()> {
+        if self.ue_auth_state.with_mut(id, |s| s.is_cm_idle()) != Some(false) {
+            // It stays due, and goes with the next connection.
+            return Ok(());
+        }
+        self.reallocate_guti_via_configuration_update(to, id, ran_ue)
+            .await?;
+        self.send_racs_configuration_update(to, id, ran_ue).await
+    }
+
+    pub(super) async fn process_departures(&mut self) {
+        self.end_late_departures();
+        self.give_back().await;
     }
 
     fn release_at(&self, amf: TargetAmf, supi: String) {
@@ -453,7 +621,7 @@ impl NgapServer {
 
     /// Give up the handovers that last too long, and those of a UE that is not on the connection
     /// any more that the handover started from.
-    pub(super) fn end_late_departures(&mut self) {
+    fn end_late_departures(&mut self) {
         if self.departures.is_empty() {
             return;
         }

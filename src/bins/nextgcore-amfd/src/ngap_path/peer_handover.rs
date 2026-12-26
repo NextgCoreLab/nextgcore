@@ -485,7 +485,8 @@ impl NgapServer {
                 waits.then(|| {
                     // A command that could not be sent has taken it.
                     s.guti_reallocation_owed = true;
-                    let is_free = s.procedure.step.is_none() && s.retx.is_none();
+                    let is_away = crate::namf_server::handover_to_amf::may_be_elsewhere(&s.amf_ue);
+                    let is_free = !is_away && s.procedure.step.is_none() && s.retx.is_none();
                     is_free.then_some((s.association_id, s.ran_ue_ngap_id))
                 })
             });

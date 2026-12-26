@@ -275,6 +275,14 @@ pub fn nas_5gs_security_encode(
     message: &[u8],
     security_header_type: u8,
 ) -> Option<Vec<u8>> {
+    // The last line of defence: whoever sends has asked before.
+    if crate::namf_server::handover_to_amf::may_be_elsewhere(amf_ue) {
+        log::warn!(
+            "UE {}: no NAS message is sent, it can be at another AMF",
+            amf_ue.id
+        );
+        return None;
+    }
     let encoded = if amf_ue.use_nextgcore_nas_security {
         nas_5gs_security_encode_nextgcore(amf_ue, message, security_header_type)
     } else {
