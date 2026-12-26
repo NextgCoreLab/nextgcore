@@ -67,6 +67,7 @@ async fn is_to_be_deregistered(rig: &mut Rig, ue: u64, again: bool) {
             reregistration_required: again,
             gmm_cause: None,
             local: false,
+            sessions_only: false,
             moved: None,
         });
     rig.server.process_network_deregs().await;

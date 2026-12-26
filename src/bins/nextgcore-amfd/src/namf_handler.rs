@@ -674,6 +674,7 @@ pub fn handle_dereg_notify(amf_ue: &AmfUe, data: &DeregistrationData) -> NamfHan
             reregistration_required,
             gmm_cause: None,
             local,
+            sessions_only: false,
             moved: None,
         });
     }

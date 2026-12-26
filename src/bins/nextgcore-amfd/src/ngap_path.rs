@@ -17295,6 +17295,13 @@ impl NgapServer {
                 }
                 continue;
             }
+            if item.sessions_only {
+                self.release_sessions_by_subscription(item.amf_ue_ngap_id);
+                continue;
+            }
+            if self.stays_for_emergency(item.amf_ue_ngap_id) {
+                continue;
+            }
             let gmm_cause = item.gmm_cause.map(GmmCause::from);
             let idle = self
                 .ue_auth_state
@@ -28489,7 +28496,7 @@ fn gmm_cause_of_failed_authentication(
     err: &crate::sbi_path::SbiError,
     ue: &crate::context::AmfUe,
 ) -> GmmCause {
-    let visiting = ue.home_plmn_id != PlmnId::default() && ue.home_plmn_id != ue.nr_tai.plmn_id;
+    let visiting = crate::operator_barring::is_roaming(ue);
     match gmm_cause_from_sbi_error(err) {
         GmmCause::ServingNetworkNotAuthorized if !visiting => GmmCause::PayloadWasNotForwarded,
         cause => cause,
@@ -29045,6 +29052,7 @@ mod tests {
     mod no_security_context_tests;
     mod off_task_smf_tests;
     /// #2373: a plain 5GMM message on an existing NAS signalling connection.
+    mod operator_barring_tests;
     mod plain_5gmm_gate_tests;
     mod policy_end_tests;
     mod poll_wake_tests;
@@ -35413,6 +35421,7 @@ mod tests {
             let ctx = crate::context::amf_self();
             let guard = ctx.read().expect("ctx lock");
             guard.network_dereg_add(crate::context::PendingNetworkDereg {
+                sessions_only: false,
                 moved: None,
                 amf_ue_ngap_id,
                 reregistration_required: true,

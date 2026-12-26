@@ -18,6 +18,7 @@ use nextgcore_sbi::server::{send_error, send_method_not_allowed, send_not_found}
 use serde_json::{json, Value};
 
 use crate::ngap_mcast::Tmgi;
+use crate::operator_barring::{self, Bar};
 use crate::policy_end::{spawn_policy_end, PolicyKind};
 
 use crate::am_policy::InUse;
@@ -1246,6 +1247,8 @@ fn handle_ue_policy_notify_callback(
 /// - An applied change of the UE-AMBR queues the UE for a UE Context Modification
 ///   at NG-RAN (#1776, TS 23.502 §4.5.1), which the NGAP task sends if the UE is
 ///   CM-CONNECTED.
+/// - An applied bar of packet services queues the UE for its deregistration, or the release
+///   of its PDU sessions, which is the AMF's to do (TS 29.503 Table 6.1.6.2.8-1, NOTE 2).
 fn handle_sdm_notify_callback(
     supi: &str,
     token: Option<&str>,
@@ -1294,15 +1297,21 @@ fn handle_sdm_notify_callback(
         Some(applied.map(|new| {
             let ue = &mut state.amf_ue;
             let before = (ue.ue_ambr.downlink, ue.ue_ambr.uplink);
+            let barred_before = Bar::of(ue, ue.am_data.as_ref());
             if let Some(doc) = new.am_data {
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
                 report = crate::am_policy::subscription_change(&current.doc, ue)
                     .map(|change| (ue.clone(), change));
             }
+            let bar = Bar::of(ue, ue.am_data.as_ref()).filter(|bar| Some(*bar) != barred_before);
             if let Some(doc) = new.smf_select_data {
                 ue.smf_select_data = Some(Box::new(doc));
             }
-            before != (ue.ue_ambr.downlink, ue.ue_ambr.uplink)
+            let ue_ambr_changed = before != (ue.ue_ambr.downlink, ue.ue_ambr.uplink);
+            (
+                ue_ambr_changed,
+                bar.map(|bar| (bar, operator_barring::cause(ue))),
+            )
         }))
     });
     // #1776, TS 23.502 §4.5.1: a changed UE-AMBR is the UE context at NG-RAN to
@@ -1313,8 +1322,22 @@ fn handle_sdm_notify_callback(
     // that connects before the drain, on an Initial Context Setup built from what it
     // held before this change, is still brought up to date. Only an applied change
     // is queued, and a retry that changes nothing queues nothing.
-    if let Some(Some(Ok(true))) = outcome {
+    if let Some(Some(Ok((true, _)))) = outcome {
         guard.ue_ambr_modification_add(ue.id);
+    }
+    if let Some(Some(Ok((_, Some((bar, cause)))))) = outcome {
+        log::info!(
+            "UE {}: the operator bars its packet services: {bar:?}",
+            ue.id
+        );
+        guard.network_dereg_add(crate::context::PendingNetworkDereg {
+            amf_ue_ngap_id: ue.id,
+            reregistration_required: false,
+            local: false,
+            gmm_cause: Some(cause as u8),
+            sessions_only: bar == Bar::Sessions,
+            moved: None,
+        });
     }
     drop(guard);
     if let Some((ue, change)) = report {
@@ -1323,7 +1346,7 @@ fn handle_sdm_notify_callback(
     match outcome {
         None => context_not_found(supi),
         Some(None) => unknown_callback_token(supi, "SDM data change"),
-        Some(Some(Ok(ue_ambr_changed))) => {
+        Some(Some(Ok((ue_ambr_changed, _)))) => {
             log::info!(
                 "[{supi}] Nudm_SDM data change notification applied{}",
                 if ue_ambr_changed {
@@ -7991,6 +8014,7 @@ fn complete_move(ue_id: u64, to_release: &[u8], mut moved: crate::context::Moved
         reregistration_required: false,
         local: true,
         gmm_cause: None,
+        sessions_only: false,
         moved: Some(moved),
     });
     true
@@ -8017,6 +8041,7 @@ fn keep_after_transfer(ue_id: u64) {
             reregistration_required: false,
             local: true,
             gmm_cause: None,
+            sessions_only: false,
             moved: None,
         });
     }
@@ -15373,6 +15398,64 @@ mod tests {
         // The UDM's retry of the same notification: 204, and nothing more to send.
         assert_eq!(post_sdm_notify(supi, Some(&token), &body).await.status, 204);
         assert!(!queued(), "a retry queues no second modification");
+    }
+
+    /// #2973: a bar of packet services queues the UE once, for its deregistration, or for the
+    /// release of its sessions when it is one for roamers. Lifting it queues nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bar_queues_the_end_of_the_registration_2973() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let queued = |ue: u64| -> Vec<_> {
+            drain_network_deregs_for(ue)
+                .iter()
+                .map(|i| {
+                    (
+                        i.gmm_cause,
+                        i.sessions_only,
+                        i.local,
+                        i.reregistration_required,
+                    )
+                })
+                .collect()
+        };
+        let all = Some("ALL_PACKET_SERVICES");
+        let visited = Some("ROAMER_ACCESS_VPLMN_AP");
+        for (roaming, bar, item) in [
+            (false, all, Some((Some(15), false, false, false))),
+            (false, all, None),
+            (false, None, None),
+            (false, visited, None),
+            (true, visited, Some((Some(11), true, false, false))),
+            (true, all, Some((Some(11), false, false, false))),
+            (true, None, None),
+        ] {
+            let supi = format!("imsi-0010100000297{}0", 3 + u8::from(roaming));
+            let ue = match find_ue_by_context_id(&supi) {
+                Some(ue) => ue,
+                None => setup_ue(&supi, true, true),
+            };
+            amf_self()
+                .read()
+                .expect("ctx")
+                .ue_store()
+                .with_mut(ue.id, |s| {
+                    let ue = &mut s.amf_ue;
+                    ue.home_plmn_id = ue.nr_tai.plmn_id.clone();
+                    if roaming {
+                        ue.home_plmn_id = crate::context::PlmnId::new("999", "70");
+                    }
+                });
+            let change = match bar {
+                Some(bar) => json!({"op": "ADD", "path": "/odbPacketServices", "newValue": bar}),
+                None => json!({"op": "REMOVE", "path": "/odbPacketServices"}),
+            };
+            let what = format!("{change}, roaming={roaming}");
+            let body = am_data_change(&supi, json!([change]));
+            let token = format!("sdm-{supi}");
+            let resp = post_sdm_notify(&supi, Some(&token), &body).await;
+            assert_eq!(resp.status, 204, "{what}");
+            assert_eq!(queued(ue.id), Vec::from_iter(item), "{what}");
+        }
     }
 
     /// #1748: a notification is acted on only with the UE's current SDM subscription

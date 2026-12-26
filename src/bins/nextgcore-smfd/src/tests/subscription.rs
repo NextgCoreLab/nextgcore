@@ -301,10 +301,11 @@ async fn a_session_outlives_a_failed_read_of_its_subscription_2731() {
     srv.stop().await.ok();
 }
 
-/// #2973: a bar set while the UE has sessions ends them, and tells the UE why; an
-/// emergency session and a roamer's bar at home leave the session alone.
+/// #2973: a bar set while the UE has a session leaves it alone here: the AMF has it released
+/// (TS 29.503 Table 6.1.6.2.8-1, NOTE 2), and the UE is told why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_bar_ends_the_sessions_of_the_subscriber_2973() {
+async fn a_barred_session_is_released_for_the_amf_2973() {
+    use super::session_release::{amf, sent, until};
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _seeded = crate::context::SeededState::track();
@@ -312,45 +313,73 @@ async fn a_bar_ends_the_sessions_of_the_subscriber_2973() {
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     smf_context_init(64, 256, 512);
     let (srv, _port, answer, _calls) = udm_answering().await;
+    // The UE is idle: the AMF does not page it for this, and the release ends at once.
+    let (amf_srv, amf_port, posts) = amf((200, "N1_MSG_NOT_TRANSFERRED")).await;
     let supi = "imsi-001010000029730";
-    let home = ("001".to_string(), "01".to_string());
-    let visited = ("999".to_string(), "70".to_string());
-    for (psi, (bar, plmn, emergency, released)) in (5..).zip([
-        ("ALL_PACKET_SERVICES", &home, false, true),
-        ("ALL_PACKET_SERVICES", &home, true, false),
-        ("ROAMER_ACCESS_VPLMN_AP", &home, false, false),
-        ("ROAMER_ACCESS_VPLMN_AP", &visited, false, true),
-        ("ROAMER_ACCESS_HPLMN_AP", &visited, false, false),
-        ("SOME_LATER_VALUE", &home, false, false),
-    ]) {
-        let case = format!("{bar} {plmn:?} emergency={emergency}");
-        *answer.lock().unwrap() = with_bar(bar);
+    *answer.lock().unwrap() = with_bar("ALL_PACKET_SERVICES");
+    for (psi, body, cause) in [
+        (
+            5,
+            serde_json::json!({ "release": true, "cause": "REL_DUE_TO_SUBSCRIPTION_CHANGE" }),
+            8,
+        ),
+        (6, serde_json::json!({ "release": true }), 36),
+        // With the change of the AMF in the same request.
+        (
+            7,
+            serde_json::json!({
+                "release": true,
+                "cause": "REL_DUE_TO_SUBSCRIPTION_CHANGE",
+                "servingNfId": "00000000-0000-4000-8000-000000002973",
+                "smContextStatusUri": format!(
+                    "http://127.0.0.1:{amf_port}/namf-callback/v1/{supi}/sm-context-status/7"
+                ),
+            }),
+            8,
+        ),
+    ] {
+        posts.lock().unwrap().clear();
         let ip = std::net::Ipv4Addr::new(10, 45, 9, 200 + psi);
         let r = seed_established_session(supi, psi, ip);
+        if psi != 7 {
+            set_amf_1385(&r, amf_port);
+        }
         {
             let ctx = smf_self();
             let ctx = ctx.read().unwrap();
             let mut bindings = ctx.policy_bindings.write().unwrap();
-            let binding = bindings.get_mut(&r).unwrap();
-            binding.nsac_plmn = Some(plmn.clone());
-            binding.emergency = emergency;
             let token = serde_json::json!(format!("sdm-{r}"));
-            binding.sdm_notify_token = Some(serde_json::from_value(token).unwrap());
+            bindings.get_mut(&r).unwrap().sdm_notify_token =
+                Some(serde_json::from_value(token).unwrap());
         }
         let resp = smf_sbi_request_handler(sdm_notify(&r, supi)).await;
-        assert_eq!(resp.status, 204, "{case}");
-        if released {
-            // No AMF is known for it, so the release ends without the UE.
-            let gone = || lookup_policy_binding(&r).is_none();
-            super::session_release::until("the release", gone).await;
-        }
+        assert_eq!(resp.status, 204, "{body}");
         side_effects_settled().await;
-        assert_eq!(lookup_policy_binding(&r).is_none(), released, "{case}");
-        if let Some(binding) = lookup_policy_binding(&r) {
-            assert_eq!(binding.release_command, None, "{case}");
+        let kept = lookup_policy_binding(&r).expect("kept");
+        assert_eq!(kept.release_command, None, "{body}");
+        assert!(posts.lock().unwrap().is_empty(), "{body}");
+
+        let request = SbiRequest::post("/modify").with_body(body.to_string(), "application/json");
+        let resp = handle_sm_context_update(&r, &request).await;
+        assert_eq!(resp.status, 204, "{body}");
+        let command = lookup_policy_binding(&r).and_then(|b| b.release_command);
+        if let Some(command) = command {
+            assert_eq!(
+                command,
+                policy::build_release_command(psi, 0, cause),
+                "{body}"
+            );
         }
+        until("the release", || lookup_policy_binding(&r).is_none()).await;
+        side_effects_settled().await;
+        assert_eq!(
+            sent(&posts, "/n1-n2-messages").len(),
+            1,
+            "{body}: the UE is told"
+        );
     }
     stop_udm_leg();
+    amf_srv.stop().await.ok();
     srv.stop().await.ok();
 }
 

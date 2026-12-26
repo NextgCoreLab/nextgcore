@@ -423,6 +423,7 @@ async fn move_away(id: u64, moved: crate::context::MovedAway) -> (Vec<(String, V
         reregistration_required: false,
         local: true,
         gmm_cause: None,
+        sessions_only: false,
         moved,
     };
     {
