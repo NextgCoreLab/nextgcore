@@ -113,6 +113,52 @@ async fn the_udr_that_serves_the_subscriber_is_asked() {
     udr_required::set(false);
     assert!(is_unavailable(pcf_udr_am_policy_data(OF_NOBODY).await));
 
+    // A UDR that lists its data and has no policy data of UEs is as if not listed (#3599).
+    let with = |udr: &Peer, id: &str, sets: &[&str]| {
+        let info = json!({ "supportedDataSets": sets });
+        udr.profile(id, "UDR", "nudr-dr", json!({ "udrInfo": info }))
+    };
+    let other_data = with(&a, "a", &["SUBSCRIPTION"]);
+    for of_b in [
+        with(&b, "b", &["SUBSCRIPTION", "P_UE"]),
+        b.profile("b", "UDR", "nudr-dr", json!({})),
+    ] {
+        nrf.lists(vec![other_data.clone(), of_b]);
+        assert_eq!(pcf_udr_am_policy_data(OF_A).await, Ok(Some(json!({}))));
+        let sm = pcf_udr_get_sm_policy_data(OF_A, 1, None, "internet").await;
+        assert_eq!(sm, Ok(Some(json!({}))));
+        nrf.fails();
+        assert_eq!(pcf_udr_am_policy_data(OF_A).await, Ok(Some(json!({}))));
+        assert_eq!(b.got().len(), 3);
+    }
+    // Only the other one is listed, and the UDR with the policies is down: that is not a
+    // subscriber without a policy.
+    nrf.lists(vec![other_data.clone()]);
+    assert_eq!(pcf_udr_am_policy_data(OF_A).await, Ok(Some(json!({}))));
+    assert_eq!(b.got().len(), 1);
+    b.stop().await;
+    for listed in [true, false] {
+        for required in [true, false] {
+            udr_required::set(required);
+            let read = pcf_udr_am_policy_data(OF_A).await;
+            assert!(
+                matches!(read, Err(UdrError::NoAnswer(_))),
+                "{listed} {read:?}"
+            );
+        }
+        nrf.fails();
+    }
+    assert_eq!(a.got(), [""; 0]);
+    forget_udr();
+    nrf.lists(vec![other_data]);
+    for required in [true, false] {
+        udr_required::set(required);
+        assert_eq!(pcf_udr_am_policy_data(OF_A).await, Ok(None));
+        let sm = pcf_udr_get_sm_policy_data(OF_A, 1, None, "internet").await;
+        assert_eq!(sm, Ok(None), "no UDR for this PCF");
+    }
+    assert_eq!((a.got(), b.got()), (vec![], vec![]));
+
     // A new list replaces the former one.
     nrf.lists(vec![first]);
     assert!(is_unavailable(pcf_udr_am_policy_data(OF_B).await));

@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use nextgcore_sbi::subscriber::Subscriber;
 use nextgcore_sbi::types::UriScheme;
 
 use crate::next_hop::Plmn;
@@ -515,8 +516,10 @@ impl DiscoveryCache {
     }
 }
 
-/// The NF instances of a SearchResult (TS 29.510 Table 6.2.6.2.2-1).
-pub fn parse_search_result(body: &[u8]) -> Vec<NfInstanceCandidate> {
+/// The NF instances of a SearchResult (TS 29.510 Table 6.2.6.2.2-1) that have the `data_set`
+/// that was asked for. An NRF may ignore this parameter, and the consumer does not see which
+/// data the UDR has that it gets (#3599).
+pub fn parse_search_result(body: &[u8], data_set: Option<&str>) -> Vec<NfInstanceCandidate> {
     let value: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
@@ -524,11 +527,23 @@ pub fn parse_search_result(body: &[u8]) -> Vec<NfInstanceCandidate> {
             return Vec::new();
         }
     };
-    value
-        .get("nfInstances")
-        .and_then(|v| v.as_array())
-        .map(|instances| instances.iter().map(candidate_from_profile).collect())
-        .unwrap_or_default()
+    let wanted = Subscriber {
+        data_set: data_set.filter(|set| !set.is_empty()),
+        ..Default::default()
+    };
+    let instances = value.get("nfInstances").and_then(|v| v.as_array());
+    let instances = instances.map(Vec::as_slice).unwrap_or_default();
+    let with: Vec<_> = instances
+        .iter()
+        .filter(|nf| wanted.is_served_by(nf))
+        .collect();
+    if let (Some(data_set), true, false) = (data_set, with.is_empty(), instances.is_empty()) {
+        log::warn!(
+            "none of the {} instances that the NRF found has the data set {data_set:?}",
+            instances.len()
+        );
+    }
+    with.into_iter().map(candidate_from_profile).collect()
 }
 
 fn text<'a>(value: &'a serde_json::Value, name: &str) -> Option<&'a str> {
@@ -827,6 +842,7 @@ mod tests {
     fn search_result(instances: serde_json::Value) -> Vec<NfInstanceCandidate> {
         parse_search_result(
             &serde_json::to_vec(&serde_json::json!({ "nfInstances": instances })).expect("JSON"),
+            None,
         )
     }
 
@@ -1105,10 +1121,36 @@ mod tests {
         }
     }
 
+    /// #3599: what an NRF that ignores `data-set` answers.
+    #[test]
+    fn a_udr_without_the_data_that_was_asked_for_is_no_candidate_3599() {
+        let udr = |id: &str, info: serde_json::Value| serde_json::json!({"nfInstanceId": id, "nfType": "UDR", "udrInfo": info});
+        let sets = |sets: &[&str]| serde_json::json!({ "supportedDataSets": sets });
+        let without = udr("subscriptions", sets(&["SUBSCRIPTION"]));
+        let body = serde_json::json!({"nfInstances": [
+            without, udr("policies", sets(&["POLICY"])), udr("all", serde_json::json!({})),
+        ]});
+        let ids = |body: &serde_json::Value, data_set: Option<&str>| {
+            let found = parse_search_result(body.to_string().as_bytes(), data_set);
+            let ids = found.into_iter().map(|found| found.nf_instance_id);
+            ids.collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&body, Some("P_UE")), ["policies", "all"]);
+        assert_eq!(ids(&body, Some("SUBSCRIPTION")), ["subscriptions", "all"]);
+        for not_asked in [None, Some("")] {
+            assert_eq!(ids(&body, not_asked).len(), 3, "an older consumer");
+        }
+        let only = serde_json::json!({"nfInstances": [without]});
+        assert_eq!(ids(&only, Some("P_UE")), [""; 0]);
+    }
+
     #[test]
     fn a_malformed_search_result_has_no_candidates() {
         for body in ["", "{", "[]", r#"{"nfInstances": 7}"#, "{}"] {
-            assert!(parse_search_result(body.as_bytes()).is_empty(), "{body}");
+            assert!(
+                parse_search_result(body.as_bytes(), None).is_empty(),
+                "{body}"
+            );
         }
     }
 

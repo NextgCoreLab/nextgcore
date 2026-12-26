@@ -73,6 +73,9 @@ impl Peer {
                 // A request about a subscriber names it (#3511).
                 let of_ue = target.is_none() && request.header.uri.contains(SUPI);
                 assert_eq!(discovery("supi"), of_ue.then_some(SUPI));
+                // Not for a certain UDR (#3599).
+                let any = target.is_none() && discovery("target-nf-instance-id").is_none();
+                assert_eq!(discovery("data-set"), any.then_some("P_UE"));
                 let line = &request.header;
                 let target = target.map(str::to_string);
                 (line.method.clone(), line.uri.clone(), target)
@@ -435,7 +438,9 @@ async fn each_group_is_named_to_the_scp(scp: &Peer, nrf: &Peer) {
     unsubscribe().await;
     nrf.answers([found(vec![without])]);
     scp.answers([]);
-    assert!(look(&running).await.is_err(), "no UDR has policies");
+    let why = look(&running).await.expect_err("no UDR has policies");
+    assert!(why.starts_with("none of the 1 UDRs"), "{why}");
+    assert!(why.contains("P_UE"), "{why}");
     assert!(named().is_empty());
 
     // The SCP does not say which UDR it found: with one group it is one of that.

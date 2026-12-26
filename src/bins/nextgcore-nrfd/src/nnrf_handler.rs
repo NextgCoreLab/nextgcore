@@ -2199,6 +2199,8 @@ pub struct DiscoveryQuery {
     pub gpsi: Option<String>,
     /// routing-indicator — matched against the profile's `routingIndicators`.
     pub routing_indicator: Option<String>,
+    /// data-set: the `DataSetId` that the UDR must support.
+    pub data_set: Option<String>,
     /// group-id-list — matched against the profile's NF `groupId`
     /// (style: form, explode: false => comma-separated).
     pub group_id_list: Vec<String>,
@@ -2383,13 +2385,14 @@ fn pattern_violation(what: &str, patterns: Vec<(String, String)>) -> Option<(Str
 }
 
 /// Whether `info`, one entry of a candidate's subscriber data, has all that the query asks
-/// for: the subscriber ([`Subscriber::is_in`]) and a group of `group-id-list`. One without a
+/// for: the subscriber and the data set ([`Subscriber::is_in`]) and a group of `group-id-list`. One without a
 /// group is not disqualified.
 fn identity_matches(info: &serde_json::Value, query: &DiscoveryQuery) -> bool {
     let subscriber = Subscriber {
         supi: query.supi.as_deref(),
         gpsi: query.gpsi.as_deref(),
         routing_indicator: query.routing_indicator.as_deref(),
+        data_set: query.data_set.as_deref(),
     };
     let group = info.get("groupId").and_then(|v| v.as_str());
     subscriber.is_in(info)
@@ -2518,7 +2521,7 @@ fn profile_matches<'a>(
         return None;
     }
 
-    // Identity selection (supi / gpsi / routing-indicator / group-id-list): one entry of
+    // Selection by supi / gpsi / routing-indicator / data-set / group-id-list: one entry of
     // the subscriber data must cover the subscriber (TS 29.510 Table 6.2.3.2.3.1-1). A
     // profile without such data serves any.
     let infos = subscriber_infos(doc);
