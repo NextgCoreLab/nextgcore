@@ -467,6 +467,42 @@ fn use_prins() {
     c.node_update(&node);
 }
 
+/// #2954: the peer SEPP is asked for an encoded answer only without topology hiding. With
+/// it an answer that is encoded all the same gets to the consumer NF byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn topology_hiding_asks_for_no_encoded_answer_2954() {
+    const ENCODED: &[u8] = b"\x1f\x8b\x08\x00\xff";
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|_| {
+        let mut answer = SbiResponse::with_status(200);
+        answer.http.binary_content = Some(ENCODED.to_vec().into());
+        answer.http.set_header("Content-Type", "application/json");
+        answer.http.set_header("Content-Encoding", "gzip");
+        answer
+    })
+    .await;
+    reset_home(&root);
+    let (_sbi, nf) = consumer().await;
+    for (hidden, asked) in [(false, Some("gzip")), (true, None)] {
+        if hidden {
+            hide(&[]);
+        }
+        let mut request = SbiRequest::get("/nudm-sdm/v2/shared-data");
+        request.http.set_header("Accept-Encoding", "gzip");
+        request
+            .http
+            .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+        let answer = nf.send_request(request).await.unwrap();
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.http.binary_content.as_deref(), Some(ENCODED));
+        let coding = answer.http.get_header("content-encoding");
+        assert_eq!(coding.map(String::as_str), Some("gzip"));
+        let sent = seen.lock().unwrap().pop().expect("the peer SEPP got it");
+        let got = sent.http.get_header("accept-encoding").map(String::as_str);
+        assert_eq!(got, asked, "hidden: {hidden}");
+    }
+}
+
 /// The other end of the context of [`use_prins`].
 fn peer_prins() -> PrinsContext {
     let keys = derive_n32f_key_material(&[1; 64], "0a0b");

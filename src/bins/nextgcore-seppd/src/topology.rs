@@ -380,6 +380,8 @@ impl Hiding {
                 nf_type => Some(nf_type),
             },
             "user-agent" => Some(first(value)),
+            // The answer has to be searched for the names to restore.
+            "accept-encoding" => None,
             _ => Some(self.header(name, value, Way::Out)),
         }
     }
@@ -397,9 +399,7 @@ impl Hiding {
         body: Option<&[u8]>,
     ) -> Result<Message, &'static str> {
         let body = body.filter(|body| !body.is_empty());
-        let encoded = header_of(headers, "content-encoding")
-            .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
-        if encoded && body.is_some() {
+        if body.is_some() && is_encoded(headers) {
             return Err(ENCODED);
         }
         let out = headers.iter().filter_map(|(name, value)| {
@@ -409,12 +409,21 @@ impl Hiding {
         Ok(self.with_body(out.collect(), body, Way::Out))
     }
 
-    /// The headers and the body of a message of a peer as the NFs here get them.
+    /// The headers and the body of a message of a peer as the NFs here get them. A body
+    /// that cannot be searched stays as it is: what it names is hidden anyway.
     pub fn restore(&self, headers: &[(String, String)], body: Option<&[u8]>) -> Message {
         let new = headers.iter().map(|(name, value)| {
             let new = self.header(&name.to_ascii_lowercase(), value, Way::In);
             (name.clone(), new)
         });
+        let body = body.filter(|body| !body.is_empty());
+        if body.is_some() && is_encoded(headers) {
+            log::warn!(
+                "topology hiding: a body of a peer SEPP has a Content-Encoding, so the names \
+                 in it are not restored"
+            );
+            return (new.collect(), body.map(<[u8]>::to_vec));
+        }
         self.with_body(new.collect(), body, Way::In)
     }
 
@@ -471,6 +480,12 @@ impl Hiding {
         let (headers, body) = self.restore(&headers, body);
         (headers.into_iter().collect(), body)
     }
+}
+
+/// Whether the body of a message with these headers has a `Content-Encoding`.
+fn is_encoded(headers: &[(String, String)]) -> bool {
+    header_of(headers, "content-encoding")
+        .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"))
 }
 
 fn header_of<'h>(headers: &'h [(String, String)], wanted: &str) -> Option<&'h str> {

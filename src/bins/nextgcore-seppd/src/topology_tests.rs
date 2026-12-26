@@ -358,6 +358,35 @@ fn an_encoded_body_does_not_leave_2954() {
     assert_eq!(headers.len(), 1, "{headers:?}");
 }
 
+/// A peer is not asked for an encoded body. One that comes all the same is passed on as it
+/// is, with its headers restored.
+#[test]
+fn an_encoded_body_of_a_peer_is_passed_on_2954() {
+    let hiding = hiding();
+    let asked = pairs(&[("Accept-Encoding", "gzip"), ("accept", "a/b")]);
+    let (out, _) = hiding.hide(&asked, None).unwrap();
+    assert_eq!(out, pairs(&[("accept", "a/b")]));
+
+    let to = hiding.hide_uri("https://amf1.core.example/cb");
+    let headers = |coding| {
+        pairs(&[
+            ("content-encoding", coding),
+            ("content-type", "application/json"),
+            ("location", &to),
+        ])
+    };
+    let body = format!(r#"{{"a":"{to}"}}"#);
+    for (coding, restored) in [("gzip", false), ("identity", true)] {
+        let (headers, got) = hiding.restore(&headers(coding), Some(body.as_bytes()));
+        let location = header_of(&headers, "location");
+        assert_eq!(location, Some("https://amf1.core.example/cb"), "{coding}");
+        assert_eq!(header_of(&headers, "content-encoding"), Some(coding));
+        let got = String::from_utf8(got.unwrap()).unwrap();
+        assert_eq!(got.contains("amf1.core.example"), restored, "{coding}");
+        assert_eq!(got == body, !restored, "{coding}");
+    }
+}
+
 #[test]
 fn base32_is_that_of_rfc_4648_2954() {
     for (octets, text) in [
