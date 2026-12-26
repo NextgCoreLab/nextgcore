@@ -839,8 +839,8 @@ mod tests {
             "says nothing"
         );
         udm.subscriber_info = of_profile(&profile);
-        let kept = udm.subscriber_info.as_ref().unwrap().as_object().unwrap();
-        assert_eq!(kept.keys().collect::<Vec<_>>(), ["nfType", "udmInfoList"]);
+        let kept = json!({"nfType": "UDM", "udmInfoList": profile["udmInfoList"]});
+        assert_eq!(udm.subscriber_info, Some(kept));
         for (supi, routing_indicator, served) in [
             ("imsi-5", None, true),
             ("imsi-6", None, false),
