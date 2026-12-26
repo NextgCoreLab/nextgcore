@@ -1304,7 +1304,7 @@ async fn the_groups_are_the_last_ie_of_the_accept() {
     }});
     let mut other = crate::context::AmfUe::default();
     crate::steering::take_from(&mut steering.clone(), &mut other);
-    let sor = crate::steering::accept_ie(&mut other, false);
+    let sor = crate::steering::accept_ie(&mut other, 0, false);
     assert_eq!(sor[0], 0x73);
     let groups = [
         &[0x70, 0, 17][..],

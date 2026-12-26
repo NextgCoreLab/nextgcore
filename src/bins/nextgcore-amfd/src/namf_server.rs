@@ -1287,6 +1287,7 @@ fn handle_sdm_notify_callback(
     let rat = crate::sbi_path::serving_rat_type(&ue);
     // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR or service area.
     let mut report = None;
+    let mut for_ue = false;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
         if !admitted(&state.amf_ue) {
@@ -1305,6 +1306,7 @@ fn handle_sdm_notify_callback(
             let before = InUse::by(ue);
             let barred_before = Bar::of(ue, ue.am_data.as_ref());
             let refused_before = mobility_restrictions::refusal(ue, rat);
+            for_ue = crate::steering::take_in(new.for_ue, ue);
             if let Some(doc) = new.am_data {
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
                 report = crate::am_policy::subscription_change(&current.doc, ue)
@@ -1336,6 +1338,10 @@ fn handle_sdm_notify_callback(
     if let Some(Some(Ok((before, now, ends, _)))) = &outcome {
         if !matches!(ends, Some((Bar::Registration, _))) {
             before.queue_changes(&guard, ue.id, now);
+            // Not for a UE that is deregistered now: it is not paged for the information.
+            if for_ue {
+                guard.ue_information_add(ue.id);
+            }
         }
     }
     if let Some(Some(Ok((_, _, Some((bar, cause)), _)))) = outcome {

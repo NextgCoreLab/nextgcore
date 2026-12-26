@@ -292,14 +292,19 @@ The AMF acts on `odbPacketServices` of the UE's Access and Mobility Subscription
 
 A UE that has a PDU session for emergency services, or is registered for them, is not deregistered by the network, for whatever reason. Its other PDU sessions are released (TS 23.502 §4.2.2.3.3). The AMF does not deregister it later when the emergency session ends. A bar then refuses its next registration update.
 
-## Steering of roaming
+## Steering of roaming and UE parameters update
 
 When the UDM gives `sorInfo` with the Access and Mobility Subscription data of a registration, the AMF sends it to the UE in the REGISTRATION ACCEPT and passes the acknowledgement of the UE on to the UDM (TS 33.501 §6.14.2.1, #3494). The AMF has no setting for it and does not judge the content.
 
 - Information that cannot be coded is left out with a warning, and the registration goes on. `sorCmci` and the SNPN lists are sent only in a whole `sorTransparentContainer`.
 - A UE that is registered for emergency services only gets none.
+- `upuInfo`, and `sorInfo` that comes in a notification while the UE is registered, go in a DL NAS TRANSPORT of their own, after the registration is complete and the context of the UE is set up (TS 33.501 §6.14.2.2, §6.15.2.1). The AMF answers the notification when it has taken the information in, not when the UE has it. If the information cannot be coded, the other changes of the notification still apply; without any other change the answer is 400.
+- An idle UE is paged once for new information. If it does not answer, or cannot be paged, the information waits for its next connection.
+- Newer information replaces what still waits. While the UE owes the acknowledgement of one, a newer one of the same kind waits until it has come or the connection has ended.
+- After a registration update that needs no connection, the AMF keeps the connection for 5 seconds at most for the acknowledgement.
+- What waits stays through a registration that brings nothing newer. A new primary authentication drops it with a warning, because the UE has another K_AUSF then and would find a wrong MAC (TS 33.501 §6.14.2.1).
+- What waits is held in memory only. It is lost with a restart of the AMF, and, with a warning, when the UE is deregistered or moves to another AMF. The UDM can give it again with the subscription data of a registration.
 - An acknowledgement that the UDM does not take is tried again, for 5 minutes at most. A restart of the AMF drops one that it still waits for.
-- Not supported yet: information that comes while the UE is registered, and the UE parameters update (`upuInfo`).
 
 ## Location services
 
