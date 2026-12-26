@@ -1663,7 +1663,7 @@ pub struct UeNasContext {
     /// Command tells it (TS 23.501 §5.3.4.1.2).
     service_area_owed: bool,
     /// The Mobility Restriction List that the UE's NG-RAN node has, `None` without one.
-    gnb_restrictions: Option<crate::mobility_restriction_list::MobilityRestrictionList>,
+    gnb_restrictions: Option<Box<crate::mobility_restriction_list::MobilityRestrictionList>>,
     /// The UE's pending 5G-GUTI was seen in clear: it is not given to the UE again
     /// (TS 33.501 §6.12.3).
     pending_guti_in_clear: bool,
@@ -22345,7 +22345,7 @@ impl NgapServer {
             state.as_rekeying.gnb_changed();
             location_reporting::gnb_changed(state);
             if from_n1_mode {
-                state.gnb_restrictions = at_target;
+                state.gnb_restrictions = at_target.map(Box::new);
             }
             // #738 review: the UE has ARRIVED on the target, so it is CM-CONNECTED
             // whatever happened to the source leg meanwhile. A source Release Complete
@@ -23273,7 +23273,7 @@ impl NgapServer {
         // The restrictions are not known before the UE's registration, whose Accept then
         // brings them (TS 23.502 §4.11.1.2.2.3).
         let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
-        state.gnb_restrictions = Some(restrictions.clone());
+        state.gnb_restrictions = Some(Box::new(restrictions.clone()));
         let request = crate::ngap_asn1::EpsToFivegsHandoverRequest {
             amf_ue_ngap_id,
             ue_ambr_bps: ue_ambr,
