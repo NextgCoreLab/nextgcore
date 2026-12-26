@@ -19,6 +19,7 @@
 //! warning. When a PCF *is* configured, a rejection or transport failure is a
 //! hard failure for the PDU session (no silent fallback).
 
+use crate::session_address::SessionAddress;
 use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
 use nextgcore_sbi::client::SbiClient;
 use std::time::Duration;
@@ -1574,7 +1575,8 @@ pub struct SmPolicyCreateContext<'a> {
     pub dnn: &'a str,
     pub sst: u8,
     pub sd: Option<&'a str>,
-    pub ue_ipv4: [u8; 4],
+    /// Its IPv4 address and its IPv6 prefix, as far as it has them.
+    pub ue: SessionAddress,
     pub notification_uri: &'a str,
     /// The subscribed session-AMBR from the UDM's session-management subscription
     /// data, when the UDM leg supplied one (#310).
@@ -1749,7 +1751,6 @@ async fn create_at(
     pcf: &PcfEndpoint,
     ctx: &SmPolicyCreateContext<'_>,
 ) -> Result<(PolicyDecision, PcfIdentity), PolicyError> {
-    let ip = ctx.ue_ipv4;
     let mut slice_info = serde_json::json!({ "sst": ctx.sst });
     if let Some(sd) = ctx.sd {
         slice_info["sd"] = serde_json::json!(sd);
@@ -1760,12 +1761,17 @@ async fn create_at(
         "pduSessionType": pdu_session_type_name(ctx.pdu_session_type),
         "dnn": ctx.dnn,
         "notificationUri": ctx.notification_uri,
-        "ipv4Address": format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
         "sliceInfo": slice_info,
         // #1398: PCSCF-Restoration-Enhancement (TS 29.512 Table 5.8-1 feature 9,
         // bit 8), acted on in `handle_sm_policy_notify`. Nothing else.
         "suppFeat": sm_policy_supported_features(),
     });
+    if let Some(ip) = ctx.ue.v4 {
+        body["ipv4Address"] = serde_json::json!(ip);
+    }
+    if let Some(prefix) = ctx.ue.v6 {
+        body["ipv6AddressPrefix"] = format!("{prefix}/64").into();
+    }
     // #2721, #2722, TS 29.512 §4.2.2.2: "if available".
     for (name, value) in ctx.access.map(|a| a.attributes()).unwrap_or_default() {
         body[name] = value;
@@ -2355,7 +2361,7 @@ pub fn build_establishment_accept(
     sd: Option<u32>,
     dnn: &str,
     cause_5gsm: Option<u8>,
-    dns_servers: &[std::net::Ipv4Addr],
+    dns_servers: &[std::net::IpAddr],
     mtu: Option<u16>,
     mapped_eps_bearer_id: Option<u8>,
 ) -> Vec<u8> {
@@ -2402,7 +2408,7 @@ pub fn build_establishment_accept_with(
     cause_5gsm: Option<u8>,
     // `dns_servers`: DNS servers for the ePCO IE (TS 24.501 §6.6.1); empty omits
     // the IE. `mtu`: IPv4 link MTU for the same IE; `None` omits it.
-    dns_servers: &[std::net::Ipv4Addr],
+    dns_servers: &[std::net::IpAddr],
     mtu: Option<u16>,
     // `mapped_eps_bearer_id`: the EBI the AMF assigned this session's default
     // flow, when EPS interworking is enabled and an assignment succeeded (#117).
@@ -2485,6 +2491,12 @@ pub fn build_establishment_accept_with(
             msg.push(pdu_session_type::IPV4V6);
             msg.extend_from_slice(&ipv6_iid);
             msg.extend_from_slice(&ue_ip);
+        }
+        pdu_session_type::IPV6 => {
+            msg.push(0x29);
+            msg.push(0x09); // 1 (type) + 8 (IID)
+            msg.push(pdu_session_type::IPV6);
+            msg.extend_from_slice(&ipv6_iid);
         }
         _ => {
             // IPv4 (and the IPv4 leg granted for any other selected type):
@@ -3646,7 +3658,7 @@ mod tests {
             dnn: "internet",
             sst: 1,
             sd: None,
-            ue_ipv4: [10, 45, 0, 2],
+            ue: [10, 45, 0, 2].into(),
             notification_uri:
                 "http://127.0.0.1:9/nsmf-callback/v1/1/sm-policy-notify/0123456789abcdef",
             subscribed: None,
@@ -3763,7 +3775,7 @@ mod tests {
             dnn: "internet",
             sst: 1,
             sd: None,
-            ue_ipv4: [10, 45, 0, 98],
+            ue: [10, 45, 0, 98].into(),
             notification_uri: "http://127.0.0.1:9/cb",
             subscribed: None,
             origination_timestamp: origination.as_deref(),
@@ -3862,7 +3874,7 @@ mod tests {
             dnn: "internet",
             sst: 1,
             sd: Some("010203"),
-            ue_ipv4: [10, 45, 0, 4],
+            ue: [10, 45, 0, 4].into(),
             notification_uri: "http://127.0.0.1:9/cb",
             subscribed: Some(&both),
             origination_timestamp: None,
@@ -3979,7 +3991,7 @@ mod tests {
             dnn: "internet",
             sst: 1,
             sd: None,
-            ue_ipv4: [10, 45, 0, 3],
+            ue: [10, 45, 0, 3].into(),
             notification_uri: "http://127.0.0.1:9/cb",
             subscribed: None,
             origination_timestamp: None,

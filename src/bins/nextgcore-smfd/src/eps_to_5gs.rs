@@ -1344,6 +1344,8 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         pdu_session_type: crate::policy::pdu_session_type::IPV4,
                         ssc_mode: 1,
                         ue_ip,
+                        ue_ipv6: None,
+                        router: None,
                         dnn: dnn.clone(),
                         qfi: default_bearer.ebi,
                         five_qi: default_bearer.qos.index,

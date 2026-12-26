@@ -37,13 +37,13 @@ const RAN_UL_MS: u32 = 3;
 pub(crate) struct Upf {
     pub(crate) pfcp: std::net::SocketAddr,
     /// The UPF's N4 session census.
-    sessions: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) sessions: Arc<std::sync::atomic::AtomicUsize>,
     /// Its data plane, to read the rules it holds.
     pub(crate) dp: Arc<DataPlane>,
-    ip: std::net::Ipv4Addr,
+    pub(super) ip: std::net::Ipv4Addr,
     runtime: runtime::Runtime,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
-    n6: (RawFd, RawFd),
+    pub(super) n6: (RawFd, RawFd),
 }
 
 impl Drop for Upf {
@@ -86,7 +86,7 @@ pub(crate) fn has_net(net: u8, test: &str) -> bool {
 }
 
 /// A free `127.net.x.1` with UDP 2152 bound, the GTP-U port a UPF sends to.
-async fn bind_2152(net: u8) -> (tokio::net::UdpSocket, std::net::Ipv4Addr) {
+pub(super) async fn bind_2152(net: u8) -> (tokio::net::UdpSocket, std::net::Ipv4Addr) {
     for x in 1..=254u8 {
         let ip = std::net::Ipv4Addr::new(127, net, x, 1);
         if let Ok(s) = tokio::net::UdpSocket::bind((ip, 2152)).await {
@@ -237,7 +237,7 @@ async fn smf_toward(
 }
 
 /// Read one datagram from the test's end of a UPF's N6, waiting up to 3 s.
-async fn n6_read(fd: RawFd) -> Option<Vec<u8>> {
+pub(super) async fn n6_read(fd: RawFd) -> Option<Vec<u8>> {
     let mut out = vec![0u8; 2048];
     for _ in 0..150 {
         let n = unsafe { libc::read(fd, out.as_mut_ptr() as *mut libc::c_void, out.len()) };

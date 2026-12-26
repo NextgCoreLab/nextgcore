@@ -1,7 +1,7 @@
 //! #3326, #3059: the DNS context of a session, and the reports of its EASDF.
 
 use super::*;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 
 const TYPE: &str = "application/json";
@@ -58,15 +58,27 @@ async fn the_accept_names_the_easdf_of_the_session_3059() {
     nrf.stop().await.expect("stop");
 }
 
-/// The EASDF comes first and once, before the servers of `smf.dns`.
+/// The EASDF comes first and once, before the servers of `smf.dns`; a UE is told those it
+/// can reach.
 #[test]
 fn the_easdf_comes_before_the_configured_servers_3059() {
-    let [easdf, a, b] = [[10, 60, 0, 53], [192, 0, 2, 1], [192, 0, 2, 2]].map(Ipv4Addr::from);
-    assert_eq!(dns_servers_for_ue(Some(easdf), &[a, b]), [easdf, a, b]);
-    assert_eq!(dns_servers_for_ue(Some(easdf), &[a, easdf]), [easdf, a]);
-    assert_eq!(dns_servers_for_ue(Some(easdf), &[]), [easdf]);
-    assert_eq!(dns_servers_for_ue(None, &[a, b]), [a, b]);
-    assert!(dns_servers_for_ue(None, &[]).is_empty());
+    let easdf = Ipv4Addr::new(10, 60, 0, 53);
+    let [e, a, b] = [easdf, [192, 0, 2, 1].into(), [192, 0, 2, 2].into()].map(IpAddr::V4);
+    let six: IpAddr = "2001:db8::53".parse().unwrap();
+    let v4 = SessionAddress::from([10, 45, 0, 2]);
+    let v6 = SessionAddress::of([0; 4], Some("2001:db8:7:1::".parse().unwrap()));
+    let both = SessionAddress { v6: v6.v6, ..v4 };
+    for (ue, easdf, configured, told) in [
+        (v4, Some(easdf), vec![a, b], vec![e, a, b]),
+        (v4, Some(easdf), vec![a, e], vec![e, a]),
+        (v4, Some(easdf), vec![], vec![e]),
+        (v4, None, vec![a, b, six], vec![a, b]),
+        (v4, None, vec![], vec![]),
+        (v6, Some(easdf), vec![a, six], vec![six]),
+        (both, Some(easdf), vec![six, a], vec![e, six, a]),
+    ] {
+        assert_eq!(dns_servers_for_ue(ue, easdf, &configured), told, "{ue:?}");
+    }
 }
 
 /// A `DnsContextNotification` names no DNS context: its URI alone says whose it is.

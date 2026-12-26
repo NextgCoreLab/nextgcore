@@ -41,6 +41,23 @@ pub struct DnnTypes {
     allowed: Allowed,
 }
 
+/// What this SMF's `smf.pdu_session_types` allows ([`Allowed::configured`]).
+pub fn configured(dnn: &str, slice: Option<(u8, Option<&str>)>) -> Allowed {
+    let handle = crate::smf_self();
+    let types = handle
+        .read()
+        .map(|ctx| Allowed::configured(&ctx.session_types[..], dnn, slice));
+    types.unwrap_or(Allowed::IPV4)
+}
+
+/// The 5GSM cause of an accept with the type `selected`, which the UE did not ask for.
+pub fn only_allowed(selected: u8) -> u8 {
+    match selected {
+        pdu_session_type::IPV6 => gsm_cause::PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED,
+        _ => gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED,
+    }
+}
+
 /// Check `smf.pdu_session_types`.
 pub fn parse(entries: Vec<SessionTypesYaml>) -> Result<Vec<DnnTypes>, String> {
     let mut types: Vec<DnnTypes> = Vec::new();
@@ -74,6 +91,12 @@ pub fn parse(entries: Vec<SessionTypesYaml>) -> Result<Vec<DnnTypes>, String> {
         });
     }
     Ok(types)
+}
+
+impl DnnTypes {
+    pub fn has_ipv6(&self) -> bool {
+        self.allowed.ipv6
+    }
 }
 
 impl Allowed {
@@ -115,6 +138,16 @@ impl Allowed {
     /// Whether a session may have an IPv6 prefix.
     pub fn has_ipv6(self) -> bool {
         self.ipv6
+    }
+
+    /// Without IPv6.
+    pub fn ipv4_only(self) -> Self {
+        Self::of(self.ipv4, false, false)
+    }
+
+    /// Whether the session of a request may have an IPv4 address, whatever narrows the types.
+    pub fn may_have_ipv4(self, requested: Option<u8>) -> bool {
+        self.ipv4 && requested != Some(pdu_session_type::IPV6)
     }
 
     /// The type for a request, with the 5GSM cause of the accept when it is not what the UE

@@ -36,6 +36,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
+use crate::session_address::SessionAddress;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::message::SbiRequest;
 use serde::Deserialize;
@@ -153,7 +154,7 @@ pub struct DnsContext {
 fn create_data(
     dnn: &str,
     (sst, sd): (u8, Option<&str>),
-    ue_ipv4: Ipv4Addr,
+    ue: SessionAddress,
     notify_uri: &str,
     edge_fqdn_patterns: &[String],
 ) -> Value {
@@ -162,11 +163,9 @@ fn create_data(
         s_nssai["sd"] = json!(sd);
     }
     let patterns: Vec<Value> = edge_fqdn_patterns.iter().map(|p| fqdn_pattern(p)).collect();
-    json!({
+    let mut body = json!({
         "dnn": dnn,
         "sNssai": s_nssai,
-        // #276: a DNS query names no context, so the EASDF finds it by the UE address.
-        "ueIpv4Addr": ue_ipv4,
         "notifyUri": notify_uri,
         "dnsRules": { "1": {
             "dnsRuleId": "1",
@@ -174,7 +173,16 @@ fn create_data(
             "dnsRspMdtList": { "1": { "mdtId": "1", "fqdnPatternList": patterns } },
             "actionList": { "1": { "applyAction": "REPORT" } },
         } },
-    })
+    });
+    // #276: a DNS query names no context, so the EASDF finds it by the UE address; over IPv6
+    // by the /64, as the UE chooses the rest (#3052).
+    if let Some(ip) = ue.v4 {
+        body["ueIpv4Addr"] = json!(ip);
+    }
+    if let Some(prefix) = ue.v6 {
+        body["ueIpv6Prefix"] = format!("{prefix}/64").into();
+    }
+    body
 }
 
 /// The `FqdnPatternMatchingRule` (TS 29.571) of a configured pattern: `*.example.com` takes
@@ -307,7 +315,7 @@ pub async fn create_dns_context(
     pdu_session_id: u8,
     dnn: &str,
     s_nssai: (u8, Option<&str>),
-    ue_ipv4: Ipv4Addr,
+    ue: SessionAddress,
     notify_uri: &str,
 ) -> Option<DnsContext> {
     let cfg = config()?;
@@ -323,7 +331,7 @@ pub async fn create_dns_context(
     }
 
     let easdf = discover(None).await.into_iter().next()?;
-    let body = create_data(dnn, s_nssai, ue_ipv4, notify_uri, &cfg.edge_fqdn_patterns);
+    let body = create_data(dnn, s_nssai, ue, notify_uri, &cfg.edge_fqdn_patterns);
 
     let client = easdf_client(&easdf.host, easdf.port);
     match client
@@ -600,7 +608,7 @@ pub(crate) mod tests {
                 5,
                 "internet",
                 (1, None),
-                Ipv4Addr::new(10, 45, 0, 2),
+                Ipv4Addr::new(10, 45, 0, 2).into(),
                 "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef"
             )
             .await,
@@ -724,7 +732,7 @@ pub(crate) mod tests {
         let body = create_data(
             "ims",
             (2, None),
-            ue,
+            ue.into(),
             "http://smf/1",
             &["a".into(), "b".into()],
         );
@@ -847,7 +855,7 @@ pub(crate) mod tests {
             5,
             "internet",
             (1, Some("00000a")),
-            Ipv4Addr::new(10, 45, 0, 2),
+            Ipv4Addr::new(10, 45, 0, 2).into(),
             "http://127.0.0.1:9/nsmf-callback/v1/1/easdf-dns-report/0123456789abcdef",
         )
         .await

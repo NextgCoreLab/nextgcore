@@ -2,7 +2,7 @@ use super::*;
 
 fn parsed(yaml: &str) -> Result<Vec<PoolConfig>, String> {
     let entries: Vec<SessionYaml> = serde_yaml::from_str(yaml).map_err(|e| e.to_string())?;
-    parse(&entries)
+    parse(&entries, false).map(|(v4, _)| v4)
 }
 
 fn pools(yaml: &str) -> Ipv4Pools {
@@ -92,7 +92,7 @@ fn an_unusable_entry_is_refused_2669() {
         ("[{subnet: 10.45.0.1/16}]", "that is 10.45.0.0"),
         ("[{subnet: 10.45.0.0/30}]", "8 to 29"),
         ("[{subnet: 10.0.0.0/7}]", "8 to 29"),
-        ("[{subnet: '2001:db8::/129'}]", "above 128"),
+        ("[{subnet: '2001:db8::/129'}]", "16 to 63"),
         ("[{subnet: 10.45.0.0/16, gateway: 10.46.0.1}]", "gateway"),
         ("[{subnet: 10.45.0.0/16, dnn: ' '}]", "DNN is empty"),
         (

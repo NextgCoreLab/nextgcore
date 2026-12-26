@@ -521,7 +521,7 @@ mod tests {
             dnn: "internet",
             sst: 1,
             sd: None,
-            ue_ipv4: [10, 45, 27, 24],
+            ue: [10, 45, 27, 24].into(),
             notification_uri: "http://127.0.0.1:9/cb",
             subscribed: None,
             origination_timestamp: None,
