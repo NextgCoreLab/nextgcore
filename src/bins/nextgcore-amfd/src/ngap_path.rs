@@ -29457,6 +29457,7 @@ mod tests {
     mod no_security_context_tests;
     mod off_task_smf_tests;
     mod operator_barring_tests;
+    mod peer_handover_tests;
     /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod plain_5gmm_gate_tests;
     mod policy_end_tests;

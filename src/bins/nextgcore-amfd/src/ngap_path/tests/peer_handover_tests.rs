@@ -1,0 +1,855 @@
+//! #2839: a handover from another AMF, from its CreateUEContext to the UE's registration here.
+//! The gNB's side is real NGAP; the SMFs, the UDM, the PCF, the NRF and the other AMF are HTTP
+//! servers.
+
+use super::context_transfer_tests::{bodies, peers, session, Calls};
+use super::handler_tests::{
+    decode_sent, forget_amf_sessions, registration_accept_of, update_registration_request,
+    uplink_nas_transport, Sent,
+};
+use super::integrity_failure_tests::PcfEnv;
+use super::slice_selection_tests::Serves;
+use super::*;
+use crate::namf_server::inter_amf_handover::{create_ue_context_in, release_ue_context};
+use nextgcore_ngap_gen::generated as g;
+use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
+use serde_json::{json, Value};
+
+const SOURCE_AMF: &str = "3fa85f64-5717-4562-b3fc-2c9632839011";
+const OTHER_AMF: &str = "3fa85f64-5717-4562-b3fc-2c9632839012";
+const TARGET: u64 = 28_390;
+const GNB: u32 = 0x2_8390;
+/// The RAN UE NGAP ID that the target gNB gives.
+const RAN: u32 = 502;
+const KAMF: [u8; 32] = [0xA1; 32];
+const NH: [u8; 32] = [0xB2; 32];
+const PREPARED_CAUSE: u64 = CauseRadioNetwork::HoTargetNotAllowed as u64;
+
+use crate::ngap_types::CauseRadioNetwork;
+
+struct Rig {
+    server: NgapServer,
+    smf_port: u16,
+    steps: Arc<std::sync::Mutex<Vec<HoStep>>>,
+    peers_port: u16,
+    calls: Calls,
+    nrf_uri: String,
+    tais: Vec<crate::context::ServedTai>,
+    _servers: [nextgcore_sbi::server::SbiServer; 3],
+    _slices: Serves,
+    _guamis: ServedGuamiGuard,
+    _pcf: PcfEnv,
+    _env: super::SmfEnvGuard,
+    _ctx: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        ctx.served_tai = std::mem::take(&mut self.tais);
+    }
+}
+
+/// An NRF that knows both AMFs.
+async fn nrf() -> (nextgcore_sbi::server::SbiServer, String) {
+    let handler = |request: SbiRequest| async move {
+        let asked = request.http.params.get("target-nf-instance-id").cloned();
+        let body = json!({
+            "validityPeriod": 60,
+            "nfInstances": [{ "nfInstanceId": asked, "nfType": "AMF" }],
+        });
+        SbiResponse::ok().with_json_body(&body).expect("json")
+    };
+    let (server, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(handler).await;
+    (server, format!("http://127.0.0.1:{}", addr.port()))
+}
+
+async fn rig() -> Rig {
+    let ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let _ = crate::namf_server::inter_amf_handover::take_asked();
+    let (smf, smf_port, steps) = handover_smf().await;
+    let (peers, peers_port, calls) = peers(false).await;
+    let (nrf, nrf_uri) = nrf().await;
+    let env = super::SmfEnvGuard::acquire(smf_port).await;
+    let served = crate::context::ServedTai {
+        list0: crate::context::Tai0List {
+            plmn_id: PlmnId::new("001", "01"),
+            tac: vec![1],
+        },
+        ..Default::default()
+    };
+    let tais = {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut ctx.served_tai, vec![served])
+    };
+    let mut server = capturing_ngap_server().await;
+    server.udm_override = Some(("127.0.0.1".to_string(), peers_port));
+    server.ho_preparation_wait = Duration::from_secs(30);
+    server.ho_command_wait = Duration::from_secs(30);
+    seed_gnb_session_with_id(&server, TARGET, GNB).await;
+    Rig {
+        server,
+        smf_port,
+        steps,
+        peers_port,
+        calls,
+        nrf_uri,
+        tais,
+        _servers: [smf, peers, nrf],
+        _slices: Serves::set(&[SNssai { sst: 1, sd: None }]),
+        _guamis: serve_only_local_guami(),
+        _pcf: PcfEnv::set(peers_port),
+        _env: env,
+        _ctx: ctx,
+    }
+}
+
+fn supi(n: u64) -> String {
+    format!("imsi-00101{n:010}")
+}
+
+/// The NGAP content `id`, as `N2InfoContent`.
+fn part(id: &str) -> Value {
+    json!({ "ngapIeType": "X", "ngapData": { "contentId": id } })
+}
+
+impl Rig {
+    /// A `UeContextCreateData` for UE `n` with the PDU sessions `refs`, from PSI 1 on.
+    fn body(&self, n: u64, refs: &[&str]) -> Value {
+        let numbered = || (1u8..).zip(refs.iter());
+        let contexts: Vec<Value> = numbered()
+            .map(|(psi, sm_ref)| session(self.smf_port, psi, sm_ref, 1))
+            .collect();
+        let offered: Vec<Value> = numbered()
+            .map(|(psi, _)| json!({ "pduSessionId": psi, "n2InfoContent": part("sm") }))
+            .collect();
+        json!({
+            "ueContext": {
+                "supi": supi(n),
+                "pei": "imeisv-0000000028390001",
+                "subUeAmbr": { "uplink": "100 Mbps", "downlink": "200 Mbps" },
+                "pcfAmPolicyUri": format!(
+                    "http://127.0.0.1:{}/npcf-am-policy-control/v1/policies/pol-{n}",
+                    self.peers_port
+                ),
+                "seafData": {
+                    "ngKsi": { "tsc": "NATIVE", "ksi": 3 },
+                    "keyAmf": { "keyType": "KAMF", "keyVal": "a1".repeat(32) },
+                    "nh": "b2".repeat(32),
+                    "ncc": 5,
+                },
+                "mmContextList": [{
+                    "accessType": "3GPP_ACCESS",
+                    "nasSecurityMode":
+                        { "integrityAlgorithm": "NIA2", "cipheringAlgorithm": "NEA0" },
+                    "nasDownlinkCount": 7,
+                    "nasUplinkCount": 4,
+                    "ueSecurityCapability": "LgTg4BAg",
+                    "allowedNssai": [{ "sst": 1 }, { "sst": 9 }],
+                }],
+                "sessionContextList": contexts,
+            },
+            "targetId": {
+                "ranNodeId": { "plmnId": { "mcc": "001", "mnc": "01" },
+                               "gNbId": { "bitLength": 22, "gNBValue": format!("{GNB:06x}") } },
+                "tai": { "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "000001" },
+            },
+            "sourceToTargetData": part("container"),
+            "pduSessionList": offered,
+            "n2NotifyUri": format!("http://127.0.0.1:{}/n2-notify/token-{n}", self.peers_port),
+            "ngapCause": { "group": 0, "value": 16 },
+        })
+    }
+
+    /// `body` as a CreateUEContext of `amf`, answered while the NGAP task runs. The answer, if
+    /// there is one before the target gNB has got a HANDOVER REQUEST, or that request.
+    async fn ask(&mut self, amf: &str, body: &Value) -> Asked {
+        let id = body["ueContext"]["supi"].as_str().unwrap_or("none");
+        let binary = |id: &str, data: &'static [u8]| {
+            let kind = nextgcore_sbi::constants::content_type::APPLICATION_NGAP;
+            SbiPart::with_content(id, kind, bytes::Bytes::from_static(data))
+        };
+        let mut request = SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{id}"))
+            .with_json_body(body)
+            .expect("json")
+            .with_part(binary("container", b"\x01\x02"))
+            .with_part(binary("sm", b"\x03\x04"));
+        request.oauth2_subject = Some(amf.to_string());
+        let (id, nrf_uri) = (id.to_string(), self.nrf_uri.clone());
+        let answer = tokio::spawn(async move {
+            create_ue_context_in(&id, &request, Some(&nrf_uri), false).await
+        });
+        let mut sent = Vec::new();
+        for _ in 0..500 {
+            self.turn().await;
+            sent.extend(take_sent_ngap(&mut self.server));
+            let request = sent.iter().find_map(|(at, pdu)| {
+                let request = handover_request(pdu)?;
+                assert_eq!(*at, TARGET);
+                Some(request)
+            });
+            if request.is_some() || answer.is_finished() {
+                return Asked {
+                    answer,
+                    request,
+                    sent,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("neither an answer nor a HANDOVER REQUEST");
+    }
+
+    async fn turn(&mut self) {
+        self.server.process_peer_handovers().await;
+        drive_sbi(&mut self.server).await;
+    }
+
+    async fn turns_until(&mut self, what: &str, so: impl Fn(&Rig) -> bool) {
+        for _ in 0..500 {
+            self.turn().await;
+            if so(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never: {what}");
+    }
+
+    /// A handover of UE `n` with `refs` that the gNB admits as a whole: its AMF UE NGAP ID.
+    async fn prepared(&mut self, n: u64, refs: &[&str]) -> u64 {
+        let body = self.body(n, refs);
+        let asked = self.ask(SOURCE_AMF, &body).await;
+        let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
+        let admitted: Vec<_> = (1u8..=refs.len() as u8).map(|p| (p, vec![0xAA])).collect();
+        self.gnb_admits(id, &admitted).await;
+        assert_eq!(asked.answer().await.status, 201);
+        id
+    }
+
+    async fn gnb_admits(&mut self, id: u64, admitted: &[(u8, Vec<u8>)]) {
+        let ack = handover_ack_pdu(id, RAN, admitted);
+        let handled = self
+            .server
+            .handle_handover_request_acknowledge(TARGET, &ack);
+        handled.await.expect("handled");
+        self.turn().await;
+    }
+
+    async fn arrives(&mut self, id: u64) {
+        let notify = handover_notify_pdu(id, RAN);
+        let handled = self.server.handle_handover_notify(TARGET, &notify).await;
+        handled.expect("handled");
+        self.turn().await;
+    }
+
+    /// ReleaseUEContext for UE `n` from `amf`: status and cause.
+    async fn release(&mut self, amf: Option<&str>, n: u64) -> (u16, String) {
+        let id = supi(n);
+        let mut request = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{id}/release"))
+            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
+            .expect("json");
+        request.oauth2_subject = amf.map(str::to_string);
+        let answer = tokio::spawn(async move { release_ue_context(&id, &request).await });
+        while !answer.is_finished() {
+            self.turn().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let answer = answer.await.expect("answered");
+        let cause = json_of(&answer)["cause"].as_str().unwrap_or("").to_string();
+        (answer.status, cause)
+    }
+
+    fn steps(&self, state: &str) -> Vec<(String, String)> {
+        let steps = ho_steps_in(&self.steps.lock().expect("steps"), state);
+        steps.into_iter().map(|(r, _, cause)| (r, cause)).collect()
+    }
+
+    /// Nothing of UE `id` is left, and the target gNB was told so when it knew the UE.
+    fn is_gone(&mut self, id: u64, what: &str) {
+        assert!(!self.server.ue_auth_state.contains(id), "{what}");
+        assert!(self.server.peer_handovers.is_empty(), "{what}");
+        assert!(!self.server.sm_context_refs.keys().any(|(ue, _)| *ue == id));
+        assert!(!self.server.handover_target_assoc.contains_key(&id));
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        assert!(ctx.sess_list_for_ue(id).is_empty(), "{what}");
+    }
+
+    fn end(&mut self, id: u64) {
+        self.server.forget_ue(id);
+        forget_amf_sessions(id);
+    }
+}
+
+struct Asked {
+    answer: tokio::task::JoinHandle<SbiResponse>,
+    request: Option<Request>,
+    sent: Vec<(u64, Vec<u8>)>,
+}
+
+impl Asked {
+    async fn answer(self) -> SbiResponse {
+        let answer = tokio::time::timeout(Duration::from_secs(5), self.answer).await;
+        answer.expect("answered").expect("no panic")
+    }
+
+    /// The NGAP cause of the 403 it is answered with.
+    async fn refusal(self, what: &str) -> u64 {
+        let answer = self.answer().await;
+        assert_eq!(answer.status, 403, "{what}");
+        let body = json_of(&answer);
+        assert_eq!(body["error"]["cause"], "HANDOVER_FAILURE", "{what}: {body}");
+        assert_eq!(body["ngapCause"]["group"], 0, "{what}: {body}");
+        body["ngapCause"]["value"].as_u64().expect("a cause")
+    }
+}
+
+fn json_of(answer: &SbiResponse) -> Value {
+    let content = answer.http.content.as_deref().unwrap_or("null");
+    serde_json::from_str(content).expect("json")
+}
+
+/// What a HANDOVER REQUEST has.
+struct Request {
+    ue: u64,
+    ncc: u8,
+    nh: Vec<u8>,
+    container: Vec<u8>,
+    slices: usize,
+    sessions: Vec<(u8, Vec<u8>)>,
+}
+
+fn handover_request(pdu: &[u8]) -> Option<Request> {
+    let g::NGAP_PDU::InitiatingMessage(m) = nextgcore_ngap_gen::decode(pdu).ok()? else {
+        return None;
+    };
+    let g::InitiatingMessageValue::Id_HandoverResourceAllocation(request) = m.value else {
+        return None;
+    };
+    let mut got = Request {
+        ue: 0,
+        ncc: 0,
+        nh: Vec::new(),
+        container: Vec::new(),
+        slices: 0,
+        sessions: decoded_handover_request_transfers(pdu).unwrap_or_default(),
+    };
+    use g::HandoverRequestProtocolIEs_EntryValue as Ie;
+    for ie in request.protocol_i_es.0 {
+        match ie.value {
+            Ie::Id_AMF_UE_NGAP_ID(id) => got.ue = id.0,
+            Ie::Id_SecurityContext(c) => {
+                got.ncc = c.next_hop_chaining_count.0;
+                got.nh = c.next_hop_nh.0.into_vec();
+            }
+            Ie::Id_SourceToTarget_TransparentContainer(c) => got.container = c.0,
+            Ie::Id_AllowedNSSAI(l) => got.slices = l.0.len(),
+            _ => {}
+        }
+    }
+    Some(got)
+}
+
+/// `nas` with the uplink NAS COUNT `count`, protected by the UE with the keys of [`KAMF`].
+fn protected(nas: &[u8], count: u8) -> Vec<u8> {
+    let key = nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(2, 2, &KAMF);
+    let mut data = vec![count];
+    data.extend_from_slice(nas);
+    let up = nas_security::direction::UPLINK;
+    let mac =
+        nas_security::nas_mac_calculate(2, &key, u32::from(count), ACCESS_TYPE_3GPP, up, &data);
+    let mut out = vec![0x7E, security_header::INTEGRITY_PROTECTED];
+    out.extend_from_slice(&mac);
+    out.extend_from_slice(&data);
+    out
+}
+
+/// The NAS messages for UE `id` among what was sent.
+fn nas_for(server: &mut NgapServer, id: u64) -> Vec<Vec<u8>> {
+    let sent = take_sent_ngap(server);
+    let nas = sent.iter().filter_map(|(_, pdu)| match decode_sent(pdu) {
+        Sent::DownlinkNas {
+            amf_ue_ngap_id,
+            nas_pdu,
+        } if amf_ue_ngap_id == id => Some(nas_pdu),
+        _ => None,
+    });
+    nas.collect()
+}
+
+/// The whole way: the gNB gets the {NH, NCC} of the other AMF, the other AMF the transfers of the
+/// SMFs, and with the HANDOVER NOTIFY everybody learns who serves the UE. Its registration update
+/// is accepted under the context it came with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_comes_from_another_amf_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_001;
+    let mut body = rig.body(n, &["keep-1", "keep-2"]);
+    body["ueContext"]["eventSubscriptionList"] = json!([{
+        "eventList": [{ "type": "LOCATION_REPORT" }],
+        "eventNotifyUri": "http://127.0.0.1:9/notify/2839",
+        "notifyCorrelationId": "corr-2839",
+        "nfId": "3fa85f64-5717-4562-b3fc-2c9632839099",
+        "supi": supi(n),
+    }]);
+    let subscriptions = || {
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        ctx.event_subscriptions_targeting_ue(Some(&supi(n)), None, None)
+            .len()
+    };
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    let request = asked.request.as_ref().expect("a HANDOVER REQUEST");
+    let id = request.ue;
+    assert_eq!((request.ncc, &request.nh[..]), (5, &NH[..]), "as received");
+    assert_eq!(request.container, [1, 2]);
+    assert_eq!(request.slices, 1, "SST 9 is not served here");
+    let of = |psi: u8| (psi, ho_request_transfer_for(&format!("keep-{psi}")));
+    assert_eq!(request.sessions, [of(1), of(2)]);
+    // The other AMF serves the UE: nothing finds it here, and nobody was told.
+    assert!(rig.server.ue_auth_state.find_by_supi(&supi(n)).is_none());
+    assert_eq!(
+        (rig.calls.lock().expect("calls").len(), subscriptions()),
+        (0, 0)
+    );
+
+    rig.gnb_admits(id, &[(1, vec![0xAA]), (2, vec![0xAB])])
+        .await;
+    let answer = asked.answer().await;
+    assert_eq!(answer.status, 201);
+    let location = format!("/namf-comm/v1/ue-contexts/{}", supi(n));
+    assert_eq!(answer.http.get_header("location"), Some(&location));
+    let created = json_of(&answer);
+    assert_eq!(created["ueContext"], json!({ "supi": supi(n) }), "no keys");
+    assert!(created.get("failedSessionList").is_none());
+    let data = |content: &Value| {
+        let id = content["ngapData"]["contentId"].as_str().expect("an ID");
+        let mut parts = answer.http.parts.iter();
+        let part = parts.find(|p| p.content_id.as_deref() == Some(id));
+        part.expect("the part").data.to_vec()
+    };
+    assert_eq!(data(&created["targetToSourceData"]), [0xC0, 0xFE]);
+    for psi in [1, 2] {
+        let item = &created["pduSessionList"][psi - 1];
+        assert_eq!(item["pduSessionId"], psi);
+        assert_eq!(item["n2InfoContent"]["ngapIeType"], "HANDOVER_CMD");
+        let wanted = ho_command_transfer_for(&format!("keep-{psi}"));
+        assert_eq!(data(&item["n2InfoContent"]), wanted);
+    }
+    assert!(rig.server.ue_auth_state.find_by_supi(&supi(n)).is_none());
+
+    rig.arrives(id).await;
+    let (found, ue) = rig
+        .server
+        .ue_auth_state
+        .find_by_supi(&supi(n))
+        .expect("here");
+    assert_eq!(
+        (found, ue.association_id, ue.ran_ue_ngap_id),
+        (id, TARGET, RAN)
+    );
+    assert!(ue.registered && ue.secure_exchange && ue.amf_ue.security_context_available);
+    assert_eq!(subscriptions(), 1);
+    let completed: Vec<_> = rig.steps("COMPLETED").into_iter().map(|(r, _)| r).collect();
+    assert_eq!(completed, ["keep-1", "keep-2"]);
+    // Each SMF is told of this AMF before it is told that the handover is complete.
+    for sm_ref in ["keep-1", "keep-2"] {
+        let steps = rig.steps.lock().expect("steps");
+        let of_it = steps.iter().filter(|s| s.0 == sm_ref).map(|s| s.1.as_str());
+        let of_it: Vec<&str> = of_it.collect();
+        assert_eq!(
+            of_it,
+            ["PREPARING", "PREPARED", "", "COMPLETED"],
+            "{sm_ref}"
+        );
+    }
+    let told = bodies(&rig.calls, &format!("/n2-notify/token-{n}"));
+    assert_eq!(
+        told,
+        [json!({ "n2NotifySubscriptionId": supi(n), "notifyReason": "HANDOVER_COMPLETED" })]
+    );
+    let at_udm = bodies(&rig.calls, "/registrations/amf-3gpp-access");
+    assert_eq!(at_udm.len(), 1);
+    assert_eq!(at_udm[0]["amfInstanceId"], json!(amf_instance_id()));
+    assert_eq!(
+        bodies(&rig.calls, &format!("/policies/pol-{n}/update")).len(),
+        1
+    );
+    let am_data = ue_of(&rig, id).am_data.clone().expect("read at the UDM");
+    assert!(am_data["nssai"].is_object());
+
+    // A second HANDOVER NOTIFY changes nothing.
+    take_sent_ngap(&mut rig.server);
+    rig.arrives(id).await;
+    let sent = take_sent_ngap(&mut rig.server);
+    assert!(matches!(
+        decode_sent(&sent[0].1),
+        Sent::ErrorIndication { .. }
+    ));
+    assert_eq!(
+        bodies(&rig.calls, &format!("/n2-notify/token-{n}")).len(),
+        1
+    );
+
+    // The 5G-GUTI in it is of the other AMF.
+    let update = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let update = protected(&update_registration_request(update, None, None), 5);
+    let uplink = uplink_nas_transport(id, RAN, &update);
+    let handled = rig
+        .server
+        .handle_uplink_nas_transport(TARGET, &uplink)
+        .await;
+    handled.expect("handled");
+    rig.server.settle_steps().await;
+    drive_sbi(&mut rig.server).await;
+    let nas = nas_for(&mut rig.server, id);
+    assert_eq!(nas.len(), 1, "the Accept, and no authentication: {nas:x?}");
+    let accept = registration_accept_of(&nas[0]);
+    assert!(accept.guti.is_some(), "a 5G-GUTI of this AMF");
+    assert!(accept.tai_list.is_some());
+    assert_eq!(
+        ue_of(&rig, id).next_guti.amf_set_id,
+        local_guami().amf_id.set
+    );
+    // So no configuration update follows.
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    rig.turn().await;
+    assert_eq!(nas_for(&mut rig.server, id).len(), 0);
+    rig.end(id);
+}
+
+fn ue_of(rig: &Rig, id: u64) -> AmfUe {
+    rig.server.ue_auth_state.get(id).expect("the UE").amf_ue
+}
+
+/// The new cell can be in the registration area that the UE has: it does not register then, and
+/// gets a 5G-GUTI and a registration area of this AMF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_that_does_not_register_gets_a_guti_2839() {
+    use nextgcore_nas::fiveg::message::{parse_5gmm_message, FiveGmmMessage};
+    let mut rig = rig().await;
+    let id = rig.prepared(28_390_010, &["keep-1"]).await;
+    rig.arrives(id).await;
+    assert!(nas_for(&mut rig.server, id).is_empty(), "it has its time");
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    rig.turn().await;
+    let nas = nas_for(&mut rig.server, id);
+    assert_eq!(nas.len(), 1);
+    assert_eq!(nas[0][6], 7, "the downlink NAS COUNT goes on");
+    let command = parse_5gmm_message(&mut bytes::Bytes::copy_from_slice(&nas[0][7..]));
+    let Ok(FiveGmmMessage::ConfigurationUpdateCommand(command)) = command else {
+        panic!("a CONFIGURATION UPDATE COMMAND: {command:?}");
+    };
+    assert!(command.guti.is_some() && command.tai_list.is_some());
+    rig.turn().await;
+    assert!(nas_for(&mut rig.server, id).is_empty(), "once");
+    rig.end(id);
+}
+
+/// Refused before the target gNB is asked, with the cause for the source gNB. Nothing stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_this_amf_cannot_take_is_refused_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_020;
+    // The same UE is connected here.
+    let connected = 28_390_021;
+    let mut state = UeNasContext::new(connected, 9, TARGET, false);
+    state.amf_ue.supi = Some(supi(connected));
+    state.registered = true;
+    rig.server.ue_auth_state.insert(connected, state);
+    let unknown_target = CauseRadioNetwork::UnknownTargetId as u64;
+    let slice = CauseRadioNetwork::SliceNotSupported as u64;
+    let failed = CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem as u64;
+    for (what, refs, member, value, cause) in [
+        (
+            "another gNB",
+            "keep-1",
+            "/targetId/ranNodeId/gNbId/gNBValue",
+            json!("028391"),
+            unknown_target,
+        ),
+        (
+            "another TAI",
+            "keep-1",
+            "/targetId/tai/tac",
+            json!("000002"),
+            PREPARED_CAUSE,
+        ),
+        (
+            "a changed K_AMF",
+            "keep-1",
+            "/ueContext/seafData/keyAmfChangeInd",
+            json!(true),
+            PREPARED_CAUSE,
+        ),
+        (
+            "an algorithm that is not allowed",
+            "keep-1",
+            "/ueContext/mmContextList/0/nasSecurityMode/integrityAlgorithm",
+            json!("NIA0"),
+            PREPARED_CAUSE,
+        ),
+        (
+            "no slice",
+            "keep-1",
+            "/ueContext/mmContextList/0/allowedNssai",
+            json!([{ "sst": 9 }]),
+            slice,
+        ),
+        (
+            "the slice of its session",
+            "keep-1",
+            "/ueContext/sessionContextList/0/sNssai",
+            json!({ "sst": 9 }),
+            slice,
+        ),
+        (
+            "no SUPI",
+            "keep-1",
+            "/ueContext/supi",
+            Value::Null,
+            PREPARED_CAUSE,
+        ),
+        (
+            "a connected UE",
+            "keep-1",
+            "/ueContext/supi",
+            json!(supi(connected)),
+            PREPARED_CAUSE,
+        ),
+        ("its SMF", "noprep-1", "/ngapCause/value", json!(1), failed),
+    ] {
+        let mut body = rig.body(n, &[refs]);
+        let (parent, name) = member.rsplit_once('/').expect("a pointer");
+        body.pointer_mut(parent).expect("there")[name] = value;
+        let asked = rig.ask(SOURCE_AMF, &body).await;
+        assert!(asked.request.is_none(), "{what}: the gNB is not asked");
+        assert!(asked.sent.is_empty(), "{what}");
+        assert_eq!(asked.refusal(what).await, cause, "{what}");
+        assert!(rig.server.peer_handovers.is_empty(), "{what}");
+        let ours = |s: &UeNasContext| {
+            s.from_amf == peer_handover::FromAmf::Prepared
+                && [n, connected]
+                    .map(supi)
+                    .contains(s.amf_ue.supi.as_ref().expect("a SUPI"))
+        };
+        let left = rig.server.ue_auth_state.count_matching(ours);
+        assert_eq!(left, 0, "{what}");
+        assert!(rig.server.sm_context_refs.is_empty(), "{what}");
+    }
+    // Neither of the two that a caller without an identity could name.
+    for (id, tls) in [(None, false), (Some(SOURCE_AMF), true)] {
+        let mut request = SbiRequest::put("/namf-comm/v1/ue-contexts/x");
+        request.http.content = Some("{".to_string());
+        request.oauth2_subject = id.map(str::to_string);
+        let answer = create_ue_context_in("x", &request, Some(&rig.nrf_uri), tls).await;
+        assert_eq!(answer.status, 403, "before the body is read");
+    }
+    assert!(
+        rig.calls.lock().expect("calls").is_empty(),
+        "nobody else is told"
+    );
+    rig.end(connected);
+}
+
+/// The sessions that do not come along: each is named with its transfer, and the ones that this
+/// AMF cannot serve are the other AMF's to release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn some_sessions_stay_behind_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_030;
+    let refs = ["keep-1", "refuse-2", "nocmd-3", "slice-4", "keep-5"];
+    let mut body = rig.body(n, &refs);
+    body["ueContext"]["sessionContextList"][3]["sNssai"] = json!({ "sst": 9 });
+    let sessions = body["pduSessionList"].as_array_mut().expect("a list");
+    sessions.push(json!({ "pduSessionId": 6, "n2InfoContent": part("sm") }));
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    let request = asked.request.as_ref().expect("a HANDOVER REQUEST");
+    let id = request.ue;
+    let offered: Vec<u8> = request.sessions.iter().map(|(psi, _)| *psi).collect();
+    assert_eq!(offered, [1, 3, 5]);
+    // The gNB has no room for PSI 5.
+    rig.gnb_admits(id, &[(1, vec![0xAA]), (3, vec![0xAC])])
+        .await;
+    let answer = asked.answer().await;
+    assert_eq!(answer.status, 201);
+    let created = json_of(&answer);
+    let ids = |list: &Value| -> Vec<u64> {
+        let list = list.as_array().expect("a list").iter();
+        list.map(|s| s["pduSessionId"].as_u64().expect("an ID"))
+            .collect()
+    };
+    assert_eq!(ids(&created["pduSessionList"]), [1]);
+    assert_eq!(ids(&created["failedSessionList"]), [2, 3, 4, 5, 6]);
+    for failed in created["failedSessionList"].as_array().expect("a list") {
+        assert_eq!(failed["n2InfoContent"]["ngapIeType"], "HANDOVER_PREP_FAIL");
+    }
+    rig.arrives(id).await;
+    let told = bodies(&rig.calls, &format!("/n2-notify/token-{n}"));
+    assert_eq!(told[0]["toReleaseSessionList"], json!([4, 6]));
+    assert_eq!(
+        rig.steps("up:DEACTIVATED").len(),
+        3,
+        "2, 3 and 5 stay, without a user plane"
+    );
+    rig.end(id);
+}
+
+/// The target gNB refuses: its cause goes to the other AMF, and the SMFs are told. The idle record
+/// that this AMF has of the UE stays, and is replaced when the UE does arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_of_the_gnb_is_passed_on_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_040;
+    let mut idle = UeNasContext::new(n, 9, TARGET, false);
+    idle.amf_ue.supi = Some(supi(n));
+    (idle.registered, idle.cm_idle) = (true, true);
+    rig.server.ue_auth_state.insert(n, idle);
+    let body = rig.body(n, &["keep-1"]);
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
+    let cause = CauseRadioNetwork::NoRadioResourcesAvailableInTargetCell;
+    let failure = crate::gnb_pdus::handover_failure(&crate::ngap_types::HandoverFailure {
+        amf_ue_ngap_id: id,
+        cause: crate::ngap_types::Cause::RadioNetwork(cause),
+        criticality_diagnostics: None,
+    });
+    let handled = rig.server.handle_handover_failure(TARGET, &failure).await;
+    handled.expect("handled");
+    rig.turn().await;
+    assert_eq!(asked.refusal("the gNB").await, cause as u64);
+    let told = ("keep-1".to_string(), "HO_FAILURE".to_string());
+    assert_eq!(rig.steps("CANCELLED"), [told]);
+    rig.is_gone(id, "refused");
+    assert_eq!(
+        rig.server.ue_auth_state.find_by_supi(&supi(n)).map(|f| f.0),
+        Some(n)
+    );
+
+    let id = rig.prepared(n, &["keep-1"]).await;
+    rig.arrives(id).await;
+    let held = rig.server.ue_auth_state.find_all_by_supi(&supi(n));
+    assert_eq!(held.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [id]);
+    rig.end(id);
+}
+
+/// The UE Context Release Command for UE `id` that the target gNB got.
+fn released_at_gnb(rig: &mut Rig, id: u64) -> bool {
+    let sent = take_sent_ngap(&mut rig.server);
+    sent.iter()
+        .any(|(at, pdu)| *at == TARGET && decoded_release_command(pdu).is_some_and(|c| c.0 == id))
+}
+
+/// The other AMF gives the handover up, before its request is answered and after. Nobody else
+/// can, and not when the UE is here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_source_amf_gives_the_handover_up_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_050;
+    assert_eq!(
+        rig.release(Some(SOURCE_AMF), n).await,
+        (404, "CONTEXT_NOT_FOUND".into())
+    );
+
+    let body = rig.body(n, &["keep-1"]);
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
+    assert_eq!(rig.release(Some(SOURCE_AMF), n).await.0, 204);
+    let cancelled = CauseRadioNetwork::HandoverCancelled as u64;
+    assert_eq!(asked.refusal("released").await, cancelled);
+    assert!(released_at_gnb(&mut rig, id));
+    rig.is_gone(id, "released before the answer");
+    // The answer of the gNB crosses that.
+    rig.gnb_admits(id, &[(1, vec![0xAA])]).await;
+    rig.is_gone(id, "and a late one");
+
+    let id = rig.prepared(n, &["keep-1"]).await;
+    for amf in [Some(OTHER_AMF), None] {
+        assert_eq!(rig.release(amf, n).await, (403, "UNSPECIFIED".into()));
+    }
+    assert!(rig.server.ue_auth_state.contains(id));
+    rig.steps.lock().expect("steps").clear();
+    assert_eq!(rig.release(Some(SOURCE_AMF), n).await.0, 204);
+    rig.turn().await;
+    let told = ("keep-1".to_string(), "HO_CANCEL".to_string());
+    assert_eq!(rig.steps("CANCELLED"), [told]);
+    assert!(released_at_gnb(&mut rig, id));
+    rig.is_gone(id, "released after the answer");
+    rig.arrives(id).await;
+    rig.is_gone(id, "a late HANDOVER NOTIFY");
+    assert!(rig.calls.lock().expect("calls").is_empty());
+
+    let id = rig.prepared(n, &["keep-1"]).await;
+    rig.arrives(id).await;
+    let release = rig.release(Some(SOURCE_AMF), n).await;
+    assert_eq!(release, (403, "UNSPECIFIED".into()), "it is in service");
+    assert!(rig.server.ue_auth_state.contains(id));
+    rig.end(id);
+}
+
+/// A gNB that does not answer, and a UE that does not arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_from_another_amf_has_an_end_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_060;
+    let start = Instant::now();
+    rig.server.clock_override = Some(start);
+    let body = rig.body(n, &["keep-1"]);
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
+    rig.server.clock_override = Some(start + Duration::from_millis(3900));
+    rig.turn().await;
+    assert!(!asked.answer.is_finished());
+    rig.server.clock_override = Some(start + Duration::from_secs(4));
+    rig.turn().await;
+    let expiry = CauseRadioNetwork::TngrelocprepExpiry as u64;
+    assert_eq!(asked.refusal("no answer").await, expiry);
+    assert!(released_at_gnb(&mut rig, id));
+    rig.is_gone(id, "the gNB does not answer");
+
+    rig.server.clock_override = Some(start);
+    let id = rig.prepared(n, &["keep-1"]).await;
+    rig.server.clock_override = Some(start + Duration::from_secs(19));
+    rig.turn().await;
+    assert!(rig.server.ue_auth_state.contains(id));
+    rig.server.clock_override = Some(start + Duration::from_secs(20));
+    rig.turn().await;
+    assert!(released_at_gnb(&mut rig, id));
+    rig.is_gone(id, "the UE does not arrive");
+
+    // The requester does not wait any more.
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
+    asked.answer.abort();
+    let gone = move |rig: &Rig| !rig.server.ue_auth_state.contains(id);
+    rig.turns_until("given up", gone).await;
+    rig.is_gone(id, "nobody waits");
+}
+
+/// The same AMF asks again: only the new handover counts. Another AMF cannot take it over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_request_for_the_ue_2839() {
+    let mut rig = rig().await;
+    let n = 28_390_070;
+    let body = rig.body(n, &["keep-1"]);
+    let first = rig.prepared(n, &["keep-1"]).await;
+    let other = rig.ask(OTHER_AMF, &body).await;
+    assert_eq!(other.refusal("another AMF").await, PREPARED_CAUSE);
+    assert!(rig.server.ue_auth_state.contains(first));
+
+    let again = rig.ask(SOURCE_AMF, &body).await;
+    let second = again.request.as_ref().expect("a HANDOVER REQUEST").ue;
+    assert_ne!(first, second);
+    let releases = |(_, pdu): &(u64, Vec<u8>)| decoded_release_command(pdu).map(|c| c.0);
+    assert_eq!(again.sent.iter().find_map(releases), Some(first));
+    assert!(!rig.server.ue_auth_state.contains(first));
+    rig.gnb_admits(second, &[(1, vec![0xAA])]).await;
+    assert_eq!(again.answer().await.status, 201);
+    rig.arrives(second).await;
+    assert!(rig.server.ue_auth_state.find_by_supi(&supi(n)).is_some());
+    rig.end(second);
+}

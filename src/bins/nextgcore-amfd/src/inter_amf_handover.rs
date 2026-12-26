@@ -93,7 +93,7 @@ pub(super) async fn create_ue_context(ue_context_id: &str, request: &SbiRequest)
 }
 
 /// [`create_ue_context`] with the NRF and the profile given.
-pub(super) async fn create_ue_context_in(
+pub(crate) async fn create_ue_context_in(
     ue_context_id: &str,
     request: &SbiRequest,
     nrf_uri: Option<&str>,
@@ -142,7 +142,7 @@ pub(super) async fn create_ue_context_in(
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/release: the source AMF gives the handover up
 /// (TS 23.502 §4.9.1.4). Only a UE that has not arrived yet is released, and only for the AMF
 /// that hands it over.
-pub(super) async fn release_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
+pub(crate) async fn release_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
     let source_amf = match nextgcore_sbi::owner_binding::owner_for_new_resource(
         request,
         "Namf_Communication ReleaseUEContext",

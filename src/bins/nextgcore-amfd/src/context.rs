@@ -4767,25 +4767,12 @@ pub struct AmfGnb {
     pub rat_type: RatType,
 }
 
-/// Which operation of another AMF prepared a UE context here (TS 29.518 §5.2.2.2). Each is
-/// undone by its own operation only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreparedBy {
-    /// CreateUEContext, undone by ReleaseUEContext.
-    Create,
-    /// RelocateUEContext, undone by CancelRelocateUEContext.
-    Relocate,
-}
-
 /// A UE context another AMF prepared here ([`AmfUe::prepared_by_peer`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedByPeer {
-    pub operation: PreparedBy,
     /// The verified identity of the NF that prepared it, as
     /// `owner_binding::owner_for_new_resource` returned it.
     pub owner: Option<String>,
-    /// The event subscriptions taken over with the context.
-    pub event_subscriptions: Vec<String>,
 }
 
 impl AmfGnb {
@@ -5321,7 +5308,7 @@ pub struct AmfUe {
     pub smfs_to_correct: u16,
     /// The UDM has said that another AMF serves the UE, which is about to be dropped.
     pub served_elsewhere: bool,
-    /// Set on a context another AMF prepared here over Namf_Communication, and what it
+    /// Set on a context another AMF prepared here with RelocateUEContext, and what it
     /// takes to undo that. `None` for every UE that registered here.
     pub prepared_by_peer: Option<PreparedByPeer>,
     /// GUAMI pointer index

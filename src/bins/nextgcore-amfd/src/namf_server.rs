@@ -8361,8 +8361,8 @@ fn policy_association_of(uri: &str, service: &str) -> Option<((String, u16), Str
 /// Record the PDU sessions a peer AMF transferred, with the SM context reference each
 /// already has at its SMF.
 ///
-/// TS 29.518 §5.2.2.2.3.1 (CreateUEContext) and §5.2.2.2.5.1 (RelocateUEContext) both have the
-/// consumer carry the sessions the UE holds, and for RelocateUEContext TS 23.502
+/// TS 29.518 §5.2.2.2.5.1 (RelocateUEContext) has the consumer carry the sessions the UE
+/// holds, and TS 23.502
 /// §4.11.1.2.2.2 step 8a names what arrives: *"SM Context ID of each PDU Session, allocated
 /// EBIs of each PDU Session"* — contexts the **initial** AMF created at step 4. So the
 /// sessions are recorded against the UE with those references, which is what any later
@@ -8471,10 +8471,8 @@ pub(crate) fn transferred_sm_context_ref(sm_context_ref: &str) -> Option<&str> {
 
 /// Create a UE context on THIS AMF, seeded from a peer's `UeContext`.
 ///
-/// Shared by CreateUEContext (§5.2.2.2.3.1) and RelocateUEContext (§5.2.2.2.5.1):
-/// both create an "Individual ueContext" resource on the target AMF from a
-/// transferred context, and differ only in what else the request carries and which
-/// members are mandatory.
+/// For RelocateUEContext (§5.2.2.2.5.1), which creates an "Individual ueContext" resource on
+/// the target AMF from a transferred context.
 ///
 /// The created context is INSERTED INTO THE LIVE STORE. Answering 201 and recording
 /// nothing would pass a routing test and fail every real handover, so the insertion
@@ -8540,7 +8538,7 @@ fn create_transferred_ue_context(
     // come through here or it will 404 exactly as the pre-#341 code did." That names
     // this operation. Without it `find_ue_by_context_id` — which resolves through
     // `ue_store` — would answer 404 for a context this AMF had just created, and
-    // CreateUEContext would be correct-but-unreachable.
+    // RelocateUEContext would be correct-but-unreachable.
     //
     // `ran_ue_ngap_id`/`association_id` are 0: no target gNB has signalled for this UE
     // yet, so there is no real association, and a fabricated one would name an SCTP
@@ -8575,18 +8573,14 @@ fn ue_context_create_error(refused: SbiResponse) -> SbiResponse {
         .unwrap_or(refused)
 }
 
-/// Remove the context `ue` that `operation` prepared here, for the NF that prepared it,
-/// with everything the preparation reserved: the RAN UE and its AMF UE NGAP ID, the PDU
-/// session records and the event subscriptions taken over.
+/// Remove the context `ue` that RelocateUEContext prepared here, for the NF that prepared it,
+/// with everything the preparation reserved: the RAN UE and its AMF UE NGAP ID and the PDU
+/// session records.
 ///
 /// Any other UE is left as it is and the request refused. A UE in service here has
 /// sessions, policy associations and a slice admission at other NFs and a connection to
 /// its gNB, which only its deregistration ends.
-fn undo_prepared_ue_context(
-    ue: &AmfUe,
-    operation: crate::context::PreparedBy,
-    request: &SbiRequest,
-) -> Result<(), Box<SbiResponse>> {
+fn undo_prepared_ue_context(ue: &AmfUe, request: &SbiRequest) -> Result<(), Box<SbiResponse>> {
     let ctx = amf_self();
     let Ok(guard) = ctx.read() else {
         return Err(Box::new(send_error(
@@ -8598,10 +8592,7 @@ fn undo_prepared_ue_context(
     };
     // A context a gNB signals for has an NG association: the handover went through.
     let taken_up = guard.ue_store().get(ue.id).is_some_and(|s| s.is_bound());
-    let prepared = ue
-        .prepared_by_peer
-        .as_ref()
-        .filter(|p| p.operation == operation && !taken_up);
+    let prepared = ue.prepared_by_peer.as_ref().filter(|_| !taken_up);
     let Some(prepared) = prepared else {
         // TS 29.518 Table 6.1.3.2.4.2.2-2.
         return Err(Box::new(send_error(
@@ -8617,10 +8608,6 @@ fn undo_prepared_ue_context(
         "Namf_Communication release of a prepared UE context",
     ) {
         return Err(Box::new(refused));
-    }
-    for id in &prepared.event_subscriptions {
-        cancel_periodic_location_reports(id);
-        guard.event_subscription_remove(id);
     }
     guard.ran_ue_remove(ue.ran_ue_id);
     // Drops this UE's sessions, N1N2 subscriptions and LCS correlation too.
@@ -8708,11 +8695,7 @@ fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiR
     let (ue, sessions) = match create_transferred_ue_context(
         ue_context_id,
         ue_context,
-        crate::context::PreparedByPeer {
-            operation: crate::context::PreparedBy::Relocate,
-            owner,
-            event_subscriptions: Vec::new(),
-        },
+        crate::context::PreparedByPeer { owner },
     ) {
         Ok(created) => created,
         Err(resp) => return *resp,
@@ -8780,9 +8763,7 @@ fn handle_cancel_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) 
         return context_not_found(ue_context_id);
     };
 
-    if let Err(refused) =
-        undo_prepared_ue_context(&ue, crate::context::PreparedBy::Relocate, request)
-    {
+    if let Err(refused) = undo_prepared_ue_context(&ue, request) {
         return *refused;
     }
 
@@ -16497,29 +16478,30 @@ mod tests {
         })
     }
 
-    /// The context `body` would have here once CreateUEContext has prepared it, with its
-    /// event subscriptions.
+    /// The context `body` would have here once another AMF has given it, with its event
+    /// subscriptions.
     fn prepare_ue_context(supi: &str, body: &Value) {
         amf_context_init(64, 1024, 4096);
-        let (ue, _) = create_transferred_ue_context(
-            supi,
-            &body["ueContext"],
-            crate::context::PreparedByPeer {
-                operation: crate::context::PreparedBy::Create,
-                owner: Some(TEST_CONSUMER_1865.to_string()),
-                event_subscriptions: Vec::new(),
-            },
-        )
-        .map_err(|r| r.status)
-        .expect("prepared");
-        let subscriptions =
-            take_over_transferred_event_subscriptions(supi, Some(supi), &body["ueContext"]);
-        let ctx = amf_self();
-        let guard = ctx.read().expect("ctx lock");
-        guard.amf_ue_with_mut(ue.id, |ue| {
-            let prepared = ue.prepared_by_peer.as_mut().expect("prepared");
-            prepared.event_subscriptions = subscriptions;
+        let owner = Some(TEST_CONSUMER_1865.to_string());
+        let prepared = crate::context::PreparedByPeer { owner };
+        create_transferred_ue_context(supi, &body["ueContext"], prepared)
+            .map_err(|r| r.status)
+            .expect("prepared");
+        take_over_transferred_event_subscriptions(supi, Some(supi), &body["ueContext"]);
+    }
+
+    /// An NRF that lists the AMF `id`.
+    async fn nrf_with_amf(id: &str) -> (nextgcore_sbi::server::SbiServer, String) {
+        let answer = json!({
+            "validityPeriod": 60,
+            "nfInstances": [{ "nfInstanceId": id, "nfType": "AMF" }],
         });
+        let handler = move |_: SbiRequest| {
+            let answer = SbiResponse::with_status(200).with_json_body(&answer);
+            async move { answer.expect("json") }
+        };
+        let (server, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(handler).await;
+        (server, format!("http://127.0.0.1:{}", addr.port()))
     }
 
     fn create_request(supi: &str, body: &Value) -> SbiRequest {
@@ -16536,8 +16518,8 @@ mod tests {
         body["error"]["cause"].as_str().unwrap_or("").to_string()
     }
 
-    /// #2823: no gNB and no SMF is asked, so the handover is refused (TS 29.518
-    /// §5.2.2.2.3.1 step 2b) and nothing of the request stays: no UE context, no RAN UE, no
+    /// #2823, #2839: no NRF names the requester as an AMF, so the handover is refused (TS 29.518
+    /// §5.2.2.2.3.1 step 2b) before anything is done, and nothing of the request stays: no UE context, no RAN UE, no
     /// session, no event subscription. A UE in service here under the identity is not touched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_ue_context_is_refused_and_leaves_nothing_2823() {
@@ -16594,7 +16576,6 @@ mod tests {
         two.oauth2_subject = Some("7d0f3c55-2823-4d2e-9f1b-000000000002".to_string());
         let resp = namf_request_handler(two).await;
         assert_eq!(resp.status, 403);
-        assert_ne!(create_error_cause(&resp), "HANDOVER_FAILURE");
         assert!(find_ue_by_context_id(supi).is_none());
         let kept = find_ue_by_context_id(registered).expect("still in service");
         assert_eq!(kept.id, ue.id);
@@ -16614,6 +16595,17 @@ mod tests {
 
         let supi = "imsi-001010000740011";
         let full = create_ue_context_body(supi, "imeisv-0000000000740011");
+        // The requester is an AMF that the NRF knows.
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (_nrf, nrf_uri) = nrf_with_amf(TEST_CONSUMER_1865).await;
+        let create = |mut request: SbiRequest| {
+            let nrf_uri = nrf_uri.clone();
+            async move {
+                request.oauth2_subject = Some(TEST_CONSUMER_1865.to_string());
+                inter_amf_handover::create_ue_context_in(supi, &request, Some(&nrf_uri), false)
+                    .await
+            }
+        };
 
         for missing in [
             "ueContext",
@@ -16626,7 +16618,7 @@ mod tests {
             let req = SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
                 .with_json_body(&body)
                 .expect("json");
-            let resp = namf_request_handler(req).await;
+            let resp = create(req).await;
             assert_eq!(
                 resp.status, 400,
                 "a CreateUEContext without `{missing}` must be refused"
@@ -16642,7 +16634,7 @@ mod tests {
             .with_json_body(&body)
             .expect("json");
         assert_eq!(
-            create_error_cause(&namf_request_handler(req).await),
+            create_error_cause(&create(req).await),
             "MANDATORY_IE_INCORRECT"
         );
 
@@ -16652,13 +16644,13 @@ mod tests {
                 .as_object_mut()
                 .expect("object")
                 .remove(member);
-            let resp = namf_request_handler(create_request(supi, &body)).await;
+            let resp = create(create_request(supi, &body)).await;
             assert_eq!(resp.status, 400, "{member}");
             assert_eq!(create_error_cause(&resp), "MANDATORY_IE_MISSING");
         }
         let mut broken = create_request(supi, &full);
         broken.http.content = Some("{".to_string());
-        let resp = namf_request_handler(broken).await;
+        let resp = create(broken).await;
         assert_eq!(resp.status, 400);
         assert_eq!(create_error_cause(&resp), "INVALID_MSG_FORMAT");
 
@@ -16667,69 +16659,6 @@ mod tests {
             find_ue_by_context_id(supi).is_none(),
             "a refused CreateUEContext must not have left a half-built context behind"
         );
-    }
-
-    /// #74 criterion 1: `POST .../{id}/release` (ReleaseUEContext) really releases.
-    ///
-    /// The path reached the router arm before #74 but matched no literal, so it fell
-    /// to `send_method_not_allowed` — a source AMF cancelling a handover got a 405.
-    ///
-    /// The assertion is the TRANSITION, in one test: the context resolves BEFORE and
-    /// does not resolve AFTER. Asserting only the absence afterwards would be
-    /// satisfied by a context that was never created.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn release_ue_context_releases_the_context() {
-        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
-        // Distinct SUPI per the process-global note at the top of this section.
-        let supi = "imsi-001010000740020";
-        prepare_ue_context(
-            supi,
-            &create_ue_context_body(supi, "imeisv-0000000000740020"),
-        );
-        let ue = find_ue_by_context_id(supi).expect("created");
-
-        assert!(
-            find_ue_by_context_id(supi).is_some(),
-            "precondition: the context exists before the release"
-        );
-
-        let req = SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/release"))
-            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
-            .expect("json");
-        let resp = namf_request_handler(req).await;
-        assert_eq!(
-            resp.status, 204,
-            "TS 29.518 §5.2.2.2.4.1 step 2a: \"the target AMF shall return '204 No \
-             Content' with an empty content\""
-        );
-        assert!(
-            resp.http.content.as_deref().unwrap_or("").is_empty(),
-            "and the content must be empty"
-        );
-
-        assert!(
-            find_ue_by_context_id(supi).is_none(),
-            "after the release the context must NOT resolve. This is the assertion that \
-             fails if the handler removes from `amf_ue_list` only: the resolver reads the \
-             LIVE store (#341), so an unpublished-but-listed UE would still be served"
-        );
-        let ctx = amf_self();
-        assert!(
-            ctx.read()
-                .expect("ctx lock")
-                .ran_ue_find_by_id(ue.ran_ue_id)
-                .is_none(),
-            "and the RAN UE with it, or the release frees the NAS state while the \
-             AMF-UE-NGAP-ID stays allocated"
-        );
-
-        // Releasing an unknown context is 404, never a silent success.
-        let req = SbiRequest::post("/namf-comm/v1/ue-contexts/imsi-001010000740029/release")
-            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
-            .expect("json");
-        let resp = namf_request_handler(req).await;
-        assert_eq!(resp.status, 404);
-        assert_eq!(problem_cause(&resp), "CONTEXT_NOT_FOUND");
     }
 
     /// #74 criterion 1 + the gap PR #390 named: `POST .../{id}/relocate`
@@ -17096,12 +17025,6 @@ mod tests {
             ))
     }
 
-    fn release_request(supi: &str) -> SbiRequest {
-        SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/release"))
-            .with_json_body(&json!({ "ngapCause": { "group": 0, "value": 5 } }))
-            .expect("json")
-    }
-
     fn cancel_relocate_request(supi: &str) -> SbiRequest {
         SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/cancel-relocate"))
             .with_json_body(&json!({ "relocationCancelRequest": { "contentId": "cancelReq" } }))
@@ -17113,34 +17036,35 @@ mod tests {
             ))
     }
 
-    /// #2825: neither operation ends a UE that registered here, and each undoes only its
-    /// own preparation.
+    /// #2825: a UE that registered here is not ended, nor one that a gNB signals for, and only
+    /// the NF that prepared a context removes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_a_prepared_ue_context_is_released_2825() {
+    async fn only_a_prepared_ue_context_is_released_by_its_creator_2825() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let registered = "imsi-001010000282501";
         let ue = setup_ue(registered, true, true);
         setup_sess(&ue, 5);
-        let created = "imsi-001010000282502";
-        prepare_ue_context(
-            created,
-            &create_ue_context_body(created, "imeisv-0000000028250200"),
-        );
-        let relocated = "imsi-001010000282503";
-        let resp = namf_request_handler(relocate_request(relocated)).await;
-        assert_eq!(resp.status, 201);
-
-        for (what, request) in [
-            ("release, registered", release_request(registered)),
-            ("cancel, registered", cancel_relocate_request(registered)),
-            ("release, relocated", release_request(relocated)),
-            ("cancel, created", cancel_relocate_request(created)),
-        ] {
-            let resp = namf_request_handler(request).await;
-            assert_eq!(resp.status, 403, "{what}");
-            assert_eq!(problem_cause(&resp), "UNSPECIFIED", "{what}");
+        let [relocated, taken_up] = ["imsi-001010000282502", "imsi-001010000282503"];
+        for supi in [relocated, taken_up] {
+            let resp = namf_request_handler(relocate_request(supi)).await;
+            assert_eq!(resp.status, 201);
         }
-        for supi in [registered, created, relocated] {
+        // The gNB took this one up: it is in service now.
+        {
+            let ctx = amf_self();
+            let guard = ctx.read().expect("ctx lock");
+            let ue = guard.amf_ue_find_by_supi(taken_up).expect("created");
+            guard.amf_ue_publish(&ue, 77, 900_825);
+        }
+        for supi in [registered, taken_up] {
+            let resp = namf_request_handler(cancel_relocate_request(supi)).await;
+            assert_eq!(resp.status, 403, "{supi}");
+            assert_eq!(problem_cause(&resp), "UNSPECIFIED", "{supi}");
+        }
+        let mut other = cancel_relocate_request(relocated);
+        other.oauth2_subject = Some("7d0f3c55-2825-4d2e-9f1b-000000000002".to_string());
+        assert_eq!(namf_request_handler(other).await.status, 403, "another NF");
+        for supi in [registered, relocated, taken_up] {
             assert!(find_ue_by_context_id(supi).is_some(), "{supi} stays");
         }
         {
@@ -17149,76 +17073,9 @@ mod tests {
             assert!(guard.ran_ue_find_by_id(ue.ran_ue_id).is_some());
             assert_eq!(guard.sess_list_for_ue(ue.id).len(), 1);
         }
-
-        // The gNB took the created UE up: it is in service now.
-        let id = find_ue_by_context_id(created).expect("created").id;
-        {
-            let ctx = amf_self();
-            let guard = ctx.read().expect("ctx lock");
-            let ue = guard.amf_ue_find_by_supi(created).expect("created");
-            guard.amf_ue_publish(&ue, 77, 900_825);
-        }
-        assert_eq!(
-            namf_request_handler(release_request(created)).await.status,
-            403
-        );
-        assert_eq!(find_ue_by_context_id(created).expect("stays").id, id);
         let resp = namf_request_handler(cancel_relocate_request(relocated)).await;
         assert_eq!(resp.status, 204);
-    }
-
-    /// #2825: only the NF that prepared the context releases it, with the event
-    /// subscriptions it brought, and only with an `ngapCause`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_prepared_ue_context_is_released_by_its_creator_2825() {
-        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
-        let supi = "imsi-001010000282511";
-        let mut body = create_ue_context_body(supi, "imeisv-0000000028251100");
-        body["ueContext"]["eventSubscriptionList"] = json!([{
-            "eventList": [{ "type": "CONNECTIVITY_STATE_REPORT" }],
-            "eventNotifyUri": "http://127.0.0.1:9/notify/corr-2825",
-            "notifyCorrelationId": "corr-2825",
-            "nfId": "3fa85f64-5717-4562-b3fc-2c963f662825",
-            "supi": supi,
-        }]);
-        prepare_ue_context(supi, &body);
-        let subscriptions = || {
-            amf_self()
-                .read()
-                .expect("ctx lock")
-                .event_subscriptions_targeting_ue(Some(supi), None, None)
-                .len()
-        };
-        assert_eq!(subscriptions(), 1, "taken over");
-
-        let mut other = release_request(supi);
-        other.oauth2_subject = Some("7d0f3c55-2825-4d2e-9f1b-000000000002".to_string());
-        assert_eq!(namf_request_handler(other).await.status, 403, "another NF");
-        for (body, cause) in [
-            (json!({}), "MANDATORY_IE_MISSING"),
-            (
-                json!({ "ngapCause": { "group": 0 } }),
-                "MANDATORY_IE_INCORRECT",
-            ),
-        ] {
-            let resp = namf_request_handler(
-                SbiRequest::post(format!("/namf-comm/v1/ue-contexts/{supi}/release"))
-                    .with_json_body(&body)
-                    .expect("json"),
-            )
-            .await;
-            assert_eq!(resp.status, 400);
-            assert_eq!(problem_cause(&resp), cause);
-        }
-        assert!(find_ue_by_context_id(supi).is_some(), "still prepared");
-        assert_eq!(subscriptions(), 1);
-
-        assert_eq!(
-            namf_request_handler(release_request(supi)).await.status,
-            204
-        );
-        assert!(find_ue_by_context_id(supi).is_none());
-        assert_eq!(subscriptions(), 0, "released with it");
+        assert!(find_ue_by_context_id(relocated).is_none());
     }
 
     /// #74 criterion 1: `POST .../{id}/cancel-relocate` (CancelRelocateUEContext)
