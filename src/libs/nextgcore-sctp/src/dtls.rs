@@ -452,6 +452,11 @@ impl Session {
         self.phase == Phase::Open && self.steps.is_empty()
     }
 
+    /// Whether the connection has ended. Steps can be left.
+    pub fn is_over(&self) -> bool {
+        self.phase == Phase::Over
+    }
+
     /// The record that carries `data`, to be sent as one message on any stream.
     pub fn send(&mut self, now: Instant, data: &[u8]) -> Result<Bytes, SendError> {
         if !self.is_open() {

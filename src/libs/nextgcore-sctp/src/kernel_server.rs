@@ -20,6 +20,11 @@
 //! SCTP shutdown / comm-lost notifications and EOF become
 //! [`ServerEvent::AssociationClosed`].
 //!
+//! ## DTLS
+//! With [`KernelSctpServer::bind_with_dtls`] an association is reported only when its DTLS
+//! handshake has ended ([`crate::kernel_dtls`], #2688). Nothing that comes before reaches the
+//! owner of the server.
+//!
 //! ## Runtime status
 //! Compiles under `--features kernel` (type-checked on any host) and **links +
 //! runs only on Linux with `libsctp`**. It is wired but **not yet
@@ -33,23 +38,23 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
-use crate::kernel::{
-    KernelSctpSocket, SCTP_ASSOC_CHANGE, SCTP_CANT_STR_ASSOC, SCTP_COMM_LOST, SCTP_RESTART,
-    SCTP_SHUTDOWN_COMP, SCTP_SHUTDOWN_EVENT,
-};
+use crate::dtls::{self, HandshakeLimit, HandshakePermit, Session, NGAP_DTLS_PPID};
+use crate::kernel::KernelSctpSocket;
+use crate::kernel_dtls::{send_error, Got, Link, Shared};
+use crate::kernel_io::{FdRef, Read, Reader, Socket};
 use crate::outbound::{Outbound, Wire};
 use crate::server::{RecvOutcome, Refusals, SctpServerConfig, ServerError, ServerEvent};
-use crate::{ReceivedMessage, SctpError, MSG_EOR, MSG_NOTIFICATION, NEXTGCORE_MAX_SDU_LEN};
+use crate::{ReceivedMessage, SctpError, NEXTGCORE_MAX_SDU_LEN};
 
 type Result<T> = std::result::Result<T, ServerError>;
 
@@ -64,50 +69,102 @@ fn protocol_name(ppid: u32) -> &'static str {
     }
 }
 
-/// Borrowed-fd shim so a tokio [`AsyncFd`] can track readiness on a descriptor
-/// *without owning* it. The real `OwnedFd` lives in the [`KernelSctpSocket`]
-/// behind an `Arc`; dropping the `AsyncFd` only deregisters from the reactor
-/// and must not close the socket (the `Arc` does that).
-struct FdRef(RawFd);
-
-impl AsRawFd for FdRef {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0
-    }
-}
-
-/// The socket of an association. `afd` goes first, so it never tracks a closed descriptor.
-struct Socket {
-    afd: AsyncFd<FdRef>,
-    sock: KernelSctpSocket,
-    ppid: u32,
-}
-
-impl Wire for Socket {
-    fn send_now(&self, stream_id: u16, data: &[u8]) -> io::Result<()> {
-        match self.sock.send(data, self.ppid, stream_id) {
-            Ok(_) => Ok(()),
-            Err(SctpError::SendFailed(e)) => Err(e),
-            Err(other) => Err(io::Error::other(other.to_string())),
-        }
-    }
-
-    async fn send(&self, stream_id: u16, data: &[u8]) -> io::Result<()> {
-        loop {
-            let mut ready = self.afd.writable().await?;
-            // An error of `try_io` itself: no room yet, and the readiness is cleared.
-            if let Ok(done) = ready.try_io(|_| self.send_now(stream_id, data)) {
-                return done;
-            }
-        }
-    }
-}
-
 /// An association, shared between its task and the `send` path.
 #[derive(Clone)]
 struct Assoc {
     socket: Arc<Socket>,
     outbound: Arc<Outbound>,
+    ppid: u32,
+    /// `None`: without DTLS.
+    dtls: Option<Shared>,
+}
+
+impl Assoc {
+    /// Sends `data` as one message, or lets it wait.
+    fn send_message(&self, stream_id: u16, data: &[u8]) -> io::Result<()> {
+        let Some(dtls) = &self.dtls else {
+            return self.outbound.send(self, stream_id, data);
+        };
+        let record = dtls.lock().send(Instant::now(), data).map_err(send_error)?;
+        self.outbound.send(self, stream_id, &record)
+    }
+}
+
+impl Wire for Assoc {
+    fn send_now(&self, stream_id: u16, data: &[u8]) -> io::Result<()> {
+        self.socket.send_now(stream_id, self.ppid, data)
+    }
+
+    async fn send(&self, stream_id: u16, data: &[u8]) -> io::Result<()> {
+        self.socket.send(stream_id, self.ppid, data).await
+    }
+}
+
+/// DTLS for the associations of a server (TS 33.501 §9.2).
+#[derive(Clone)]
+pub struct ServerDtls {
+    pub config: dtls::ServerConfig,
+    /// The handshakes that run at the same time.
+    pub limit: Arc<HandshakeLimit>,
+    /// Whether every association has to use DTLS. If not, the peer chooses with its first
+    /// message, and whoever is on the path can make it look like a peer without DTLS.
+    pub required: bool,
+}
+
+/// What became of the associations of a server with DTLS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DtlsCounts {
+    /// Handshakes that ended well.
+    pub opened: u64,
+    /// Associations without DTLS, where that is allowed.
+    pub unprotected: u64,
+    /// Associations refused because too many handshakes were running.
+    pub refused: u64,
+    /// Associations that ended before their handshake did.
+    pub failed: u64,
+}
+
+/// [`DtlsCounts`], and when a line about the unwanted ones was logged. Whoever reaches the port
+/// can cause those, so there is one line per [`LOG_INTERVAL`] at most.
+#[derive(Default)]
+struct DtlsLog {
+    counts: DtlsCounts,
+    refused_at: Option<Instant>,
+    failed_at: Option<Instant>,
+}
+
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+impl DtlsLog {
+    /// Whether a line is due at `now`, and if so notes it.
+    fn is_due(last: &mut Option<Instant>, now: Instant) -> bool {
+        let due = last.is_none_or(|last| now.duration_since(last) >= LOG_INTERVAL);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
+
+    fn refused(&mut self, peer: SocketAddr, now: Instant) {
+        self.counts.refused += 1;
+        if Self::is_due(&mut self.refused_at, now) {
+            log::warn!(
+                "Kernel-SCTP: too many DTLS handshakes at the same time, {peer} refused \
+                 ({} so far)",
+                self.counts.refused
+            );
+        }
+    }
+
+    fn failed(&mut self, peer: SocketAddr, why: &str, now: Instant) {
+        self.counts.failed += 1;
+        if Self::is_due(&mut self.failed_at, now) {
+            log::warn!(
+                "Kernel-SCTP: no DTLS with {peer}: {why} ({} so far)",
+                self.counts.failed
+            );
+        }
+    }
 }
 
 /// Where the tasks put their events, and what ends the wait of the server's owner when they
@@ -189,19 +246,40 @@ pub struct KernelSctpServer {
     admission: Option<Arc<Admission>>,
     queued: Arc<Notify>,
     not_reading: Arc<AtomicU64>,
+    dtls: Option<ServerDtls>,
+    dtls_log: Arc<Mutex<DtlsLog>>,
 }
 
 impl KernelSctpServer {
     /// Bind a non-blocking listening SCTP socket on `addr`.
     pub async fn bind(addr: SocketAddr, config: SctpServerConfig) -> Result<Self> {
-        let listener = KernelSctpSocket::server(addr).map_err(sctp_to_server_err)?;
+        Self::bind_with_dtls(addr, config, None).await
+    }
+
+    /// The same with DTLS. Fails if the kernel has no SCTP-AUTH.
+    pub async fn bind_with_dtls(
+        addr: SocketAddr,
+        config: SctpServerConfig,
+        dtls: Option<ServerDtls>,
+    ) -> Result<Self> {
+        let listener = match dtls {
+            Some(_) => KernelSctpSocket::server_with_auth(addr),
+            None => KernelSctpSocket::server(addr),
+        };
+        let listener = listener.map_err(sctp_to_server_err)?;
         listener.set_nonblocking(true).map_err(sctp_to_server_err)?;
         let local_addr = listener.local_addr();
 
         log::info!(
-            "Kernel-SCTP {} server listening on {local_addr} (native one-to-one SCTP, PPID {})",
+            "Kernel-SCTP {} server listening on {local_addr} (native one-to-one SCTP, PPID {}, \
+             DTLS {})",
             protocol_name(config.ppid),
-            config.ppid
+            config.ppid,
+            match &dtls {
+                None => "off",
+                Some(dtls) if dtls.required => "required",
+                Some(_) => "allowed",
+            }
         );
 
         Ok(Self {
@@ -215,6 +293,8 @@ impl KernelSctpServer {
             admission: None,
             queued: Arc::default(),
             not_reading: Arc::default(),
+            dtls,
+            dtls_log: Arc::default(),
         })
     }
 
@@ -234,6 +314,25 @@ impl KernelSctpServer {
             not_reading: self.not_reading.load(Ordering::Relaxed),
             ..Default::default()
         }
+    }
+
+    /// What became of the associations under DTLS.
+    pub fn dtls_counts(&self) -> DtlsCounts {
+        self.dtls_log.lock().unwrap().counts
+    }
+
+    /// The DNS names in the certificate of the peer; `None` for an association without DTLS and
+    /// for an unknown one.
+    pub fn peer_names(&self, association_id: u64) -> Option<Vec<String>> {
+        let dtls = self
+            .associations
+            .lock()
+            .unwrap()
+            .get(&association_id)?
+            .dtls
+            .clone()?;
+        let names = dtls.lock().peer_names();
+        names
     }
 
     /// Accept only what `admission` allows (#1071). Call before
@@ -258,6 +357,8 @@ impl KernelSctpServer {
             not_reading: Arc::clone(&self.not_reading),
             recv_cap: (self.config.max_message_size as usize).max(NEXTGCORE_MAX_SDU_LEN),
             ppid: self.config.ppid,
+            dtls: self.dtls.clone(),
+            dtls_log: Arc::clone(&self.dtls_log),
         };
         let admission = self.admission.clone();
 
@@ -303,8 +404,12 @@ impl KernelSctpServer {
             .get(&association_id)
             .cloned();
         let assoc = assoc.ok_or(ServerError::AssociationNotFound(association_id))?;
-        let sent = assoc.outbound.send(&*assoc.socket, stream_id, data);
-        sent.map_err(|e| ServerError::SendError(e.to_string()))
+        assoc.send_message(stream_id, data).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidInput {
+                log::error!("Kernel-SCTP: association {association_id}: message not sent: {e}");
+            }
+            ServerError::SendError(e.to_string())
+        })
     }
 
     /// The negotiated number of outbound streams of `association_id`; `None` for an
@@ -337,7 +442,11 @@ impl KernelSctpServer {
             .get(&association_id)
             .cloned();
         if let Some(assoc) = assoc {
-            assoc.socket.sock.shutdown().map_err(sctp_to_server_err)?;
+            match &assoc.dtls {
+                // Its task sends the close_notify first.
+                Some(dtls) => dtls.close(),
+                None => assoc.socket.sock.shutdown().map_err(sctp_to_server_err)?,
+            }
             log::info!("Kernel-SCTP: association {association_id} shut down");
         }
         Ok(())
@@ -374,6 +483,56 @@ struct Serving {
     not_reading: Arc<AtomicU64>,
     recv_cap: usize,
     ppid: u32,
+    dtls: Option<ServerDtls>,
+    dtls_log: Arc<Mutex<DtlsLog>>,
+}
+
+impl Serving {
+    /// Registers an association and reports it.
+    fn announce(&self, id: u64, assoc: Assoc, remote: SocketAddr) {
+        self.associations.lock().unwrap().insert(id, assoc);
+        self.events.send(ServerEvent::NewAssociation {
+            association_id: id,
+            remote_addr: remote,
+        });
+    }
+
+    fn deliver(&self, id: u64, stream_id: u16, ppid: u32, data: Bytes) {
+        self.events.send(ServerEvent::DataReceived {
+            association_id: id,
+            message: ReceivedMessage {
+                stream_id,
+                data,
+                ppid,
+            },
+        });
+    }
+
+    fn reader(&self) -> Reader {
+        Reader::new(self.recv_cap, reassembly_limit(self.recv_cap))
+    }
+
+    /// The permit for a handshake with `remote`. Without one the association is to be aborted.
+    fn permit(&self, dtls: &ServerDtls, remote: SocketAddr) -> Option<HandshakePermit> {
+        let permit = dtls.limit.begin(remote.ip());
+        if permit.is_none() {
+            let mut log = self.dtls_log.lock().unwrap();
+            log.refused(remote, Instant::now());
+        }
+        permit
+    }
+
+    fn dtls_failed(&self, remote: SocketAddr, why: &str) {
+        let mut log = self.dtls_log.lock().unwrap();
+        log.failed(remote, why, Instant::now());
+    }
+}
+
+/// Makes closing `sock` an ABORT.
+fn abort_on_close(sock: &KernelSctpSocket) {
+    if let Err(e) = sock.set_abort_on_close() {
+        log::warn!("Kernel-SCTP: SO_LINGER: {e}");
+    }
 }
 
 /// Accept loop: register the listener with the reactor and, on each readiness,
@@ -414,38 +573,13 @@ async fn accept_loop(
                     if let Some(refusal) = adm.check(remote.ip(), live) {
                         // Closed with SO_LINGER 0 right here: an SCTP ABORT, and the
                         // association never reaches the application.
-                        if let Err(e) = sock.set_abort_on_close() {
-                            log::warn!("Kernel-SCTP: SO_LINGER on a refused association: {e}");
-                        }
+                        abort_on_close(&sock);
                         drop(sock);
                         (adm.on_refused)(remote, refusal);
                         continue;
                     }
                 }
-                if let Err(e) = sock.set_nonblocking(true) {
-                    log::warn!("Kernel-SCTP: failed to set accepted socket non-blocking: {e}");
-                }
-                let afd = match AsyncFd::new(FdRef(sock.as_raw_fd())) {
-                    Ok(afd) => afd,
-                    Err(e) => {
-                        log::error!("Kernel-SCTP: failed to register accepted fd: {e}");
-                        continue;
-                    }
-                };
-                let id = next_id.fetch_add(1, Ordering::Relaxed);
-                let ppid = serving.ppid;
-                let assoc = Assoc {
-                    socket: Arc::new(Socket { afd, sock, ppid }),
-                    outbound: Arc::default(),
-                };
-                let mut all = serving.associations.lock().unwrap();
-                all.insert(id, assoc.clone());
-                drop(all);
-                serving.events.send(ServerEvent::NewAssociation {
-                    association_id: id,
-                    remote_addr: remote,
-                });
-                tokio::spawn(serve(id, assoc, serving.clone()));
+                start(&next_id, sock, remote, &serving);
             }
             Ok(Err(e)) => {
                 log::warn!("Kernel-SCTP accept error: {e}");
@@ -455,20 +589,168 @@ async fn accept_loop(
     }
 }
 
-/// Read from and send to one association until it ends, and report that.
-async fn serve(id: u64, assoc: Assoc, serving: Serving) {
-    let reason = tokio::select! {
-        reason = read_loop(id, &assoc.socket, &serving) => reason,
-        reason = assoc.outbound.run(&*assoc.socket) => {
+/// Start the task of an accepted association, or abort it.
+fn start(next_id: &AtomicU64, sock: KernelSctpSocket, remote: SocketAddr, serving: &Serving) {
+    // What DTLS needs is known before the task: a flood is to cost little.
+    let mut permit = None;
+    let mut may_use_dtls = false;
+    if let Some(dtls) = &serving.dtls {
+        may_use_dtls = sock.peer_wants_data_authenticated().unwrap_or_else(|e| {
+            log::debug!("Kernel-SCTP: {remote}: SCTP_PEER_AUTH_CHUNKS: {e}");
+            false
+        });
+        if dtls.required {
+            if may_use_dtls {
+                permit = serving.permit(dtls, remote);
+            } else {
+                serving.dtls_failed(remote, "the peer has no SCTP-AUTH for DATA chunks");
+            }
+            if permit.is_none() {
+                abort_on_close(&sock);
+                return;
+            }
+        }
+    }
+    let socket = match Socket::new(sock) {
+        Ok(socket) => socket,
+        Err(e) => {
+            log::error!("Kernel-SCTP: failed to register an accepted socket: {e}");
+            return;
+        }
+    };
+    let assoc = Assoc {
+        socket: Arc::new(socket),
+        outbound: Arc::default(),
+        ppid: serving.ppid,
+        dtls: None,
+    };
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    let serving = serving.clone();
+    match serving.dtls.clone() {
+        Some(dtls) if may_use_dtls => {
+            tokio::spawn(serve_maybe_dtls(id, assoc, remote, dtls, permit, serving));
+        }
+        dtls => {
+            if dtls.is_some() {
+                serving.dtls_log.lock().unwrap().counts.unprotected += 1;
+            }
+            serving.announce(id, assoc.clone(), remote);
+            let reader = serving.reader();
+            tokio::spawn(async move { serve(id, assoc, reader, None, serving).await });
+        }
+    }
+}
+
+/// Serve an association whose peer can use DTLS. Without a `permit` its first message shows
+/// whether it does (PPID 66).
+async fn serve_maybe_dtls(
+    id: u64,
+    assoc: Assoc,
+    remote: SocketAddr,
+    dtls: ServerDtls,
+    mut permit: Option<HandshakePermit>,
+    serving: Serving,
+) {
+    let mut reader = serving.reader();
+    let mut first = None;
+    if permit.is_none() {
+        let message = async {
+            loop {
+                let read = reader.next(&assoc.socket).await?;
+                if matches!(read, Read::Message { .. }) {
+                    return Ok::<_, String>(read);
+                }
+            }
+        };
+        // Who is silent for so long is served like a peer without DTLS.
+        first = match tokio::time::timeout(dtls::HANDSHAKE_TIME, message).await {
+            Ok(Ok(message)) => Some(message),
+            Ok(Err(reason)) => return serving.dtls_failed(remote, &reason),
+            Err(_) => None,
+        };
+        if !matches!(first, Some(Read::Message { ppid, .. }) if ppid == NGAP_DTLS_PPID) {
+            serving.dtls_log.lock().unwrap().counts.unprotected += 1;
+            serving.announce(id, assoc.clone(), remote);
+            return serve(id, assoc, reader, first, serving).await;
+        }
+        permit = serving.permit(&dtls, remote);
+    }
+    let Some(permit) = permit else {
+        abort_on_close(&assoc.socket.sock);
+        return;
+    };
+    let session = Session::server(&dtls.config, permit, Instant::now());
+    let socket = Arc::clone(&assoc.socket);
+    let outbound = Arc::clone(&assoc.outbound);
+    let link = Link::new(socket, Some(outbound), session, reader, first);
+    let assoc = Assoc {
+        ppid: NGAP_DTLS_PPID,
+        dtls: Some(link.shared()),
+        ..assoc
+    };
+    serve_dtls(id, assoc, remote, link, serving).await;
+}
+
+/// Do the handshake, then the same as [`serve`].
+async fn serve_dtls(id: u64, assoc: Assoc, remote: SocketAddr, mut link: Link, serving: Serving) {
+    let mut announced = false;
+    let reading = async {
+        loop {
+            match link.next().await {
+                Ok(Got::Open) => {
+                    log::info!("Kernel-SCTP: association {id} with {remote} is under DTLS");
+                    announced = true;
+                    serving.dtls_log.lock().unwrap().counts.opened += 1;
+                    serving.announce(id, assoc.clone(), remote);
+                }
+                Ok(Got::Data { stream_id, data }) => {
+                    serving.deliver(id, stream_id, serving.ppid, data);
+                }
+                Err(why) => {
+                    let reason = why.to_string();
+                    if !announced {
+                        serving.dtls_failed(remote, &reason);
+                    }
+                    link.finish(&why).await;
+                    return reason;
+                }
+            }
+        }
+    };
+    let reason = until_the_end(id, &assoc, reading, &serving).await;
+    drop(link);
+    if announced {
+        ended(id, assoc, reason, &serving);
+    }
+}
+
+/// Read from and send to one association until it ends, and report that. `first` was read before.
+async fn serve(id: u64, assoc: Assoc, reader: Reader, first: Option<Read>, serving: Serving) {
+    let reading = read_loop(id, &assoc.socket, reader, first, &serving);
+    let reason = until_the_end(id, &assoc, reading, &serving).await;
+    ended(id, assoc, reason, &serving);
+}
+
+/// Send what waits while `reading` runs, and say why the association is over.
+async fn until_the_end(
+    id: u64,
+    assoc: &Assoc,
+    reading: impl std::future::Future<Output = String>,
+    serving: &Serving,
+) -> String {
+    tokio::select! {
+        reason = reading => reason,
+        reason = assoc.outbound.run(assoc) => {
             serving.not_reading.fetch_add(1, Ordering::Relaxed);
             log::warn!("Kernel-SCTP: association {id} is aborted: {reason}");
             // A SHUTDOWN waits until the peer has taken everything (RFC 9260 §9.2).
-            if let Err(e) = assoc.socket.sock.set_abort_on_close() {
-                log::warn!("Kernel-SCTP: SO_LINGER on association {id}: {e}");
-            }
+            abort_on_close(&assoc.socket.sock);
             reason
         }
-    };
+    }
+}
+
+fn ended(id: u64, assoc: Assoc, reason: String, serving: &Serving) {
     serving.associations.lock().unwrap().remove(&id);
     // The last one here: the socket closes.
     drop(assoc);
@@ -480,82 +762,37 @@ async fn serve(id: u64, assoc: Assoc, serving: Serving) {
 
 /// Per-association read loop: deliver data until a close notification, EOF or an error, and
 /// say which.
-async fn read_loop(id: u64, socket: &Socket, serving: &Serving) -> String {
-    let Serving {
-        events,
-        recv_cap,
-        ppid,
-        ..
-    } = serving;
-    let recv_cap = *recv_cap;
-    // A message larger than the receive buffer arrives in pieces: every piece but
-    // the last has MSG_EOR clear (RFC 6458 §8.1.20 / §5.3.4). They are gathered
-    // here, under the FIRST piece's stream and PPID, and delivered as one message
-    // only when MSG_EOR arrives (#510). Bounded so a peer cannot grow it at will.
-    let reassembly_cap = reassembly_limit(recv_cap);
-    let mut partial: Option<(Vec<u8>, crate::NextgcoreSctpInfo)> = None;
+async fn read_loop(
+    id: u64,
+    socket: &Socket,
+    mut reader: Reader,
+    mut first: Option<Read>,
+    serving: &Serving,
+) -> String {
     loop {
-        let mut ready = match socket.afd.readable().await {
-            Ok(g) => g,
-            Err(e) => return format!("readiness error: {e}"),
+        let read = match first.take() {
+            Some(read) => Ok(read),
+            None => reader.next(socket).await,
         };
-
-        let mut buf = vec![0u8; recv_cap];
-        let io_res = ready.try_io(|_| match socket.sock.recv_msg(&mut buf) {
-            Ok(t) => Ok(t),
-            Err(SctpError::ReceiveFailed(e)) => Err(e),
-            Err(other) => Err(io::Error::other(other.to_string())),
-        });
-
-        match io_res {
-            Ok(Ok((0, _info, _flags))) => {
-                // SOCK_STREAM EOF: peer performed an orderly shutdown.
-                return "peer shutdown (EOF)".to_string();
-            }
-            Ok(Ok((n, info, flags))) => {
-                if flags & MSG_NOTIFICATION != 0 {
-                    if is_close_notification(&buf[..n]) {
-                        return "SCTP association down".to_string();
-                    }
-                    if is_restart_notification(&buf[..n]) {
-                        log::warn!("Kernel-SCTP: association {id} restarted by its peer");
-                        events.send(ServerEvent::AssociationRestarted { association_id: id });
-                    }
-                    // Other non-terminal notifications (e.g. COMM_UP): nothing to deliver.
-                    continue;
-                }
-                buf.truncate(n);
-                let (data, info) = match partial.take() {
-                    Some((mut acc, first)) => {
-                        acc.extend_from_slice(&buf);
-                        (acc, first)
-                    }
-                    None => (buf, info),
-                };
-                if flags & MSG_EOR == 0 {
-                    if data.len() > reassembly_cap {
-                        return format!(
-                            "message exceeds the {reassembly_cap}-octet reassembly limit"
-                        );
-                    }
-                    // More of this message to come.
-                    partial = Some((data, info));
-                    continue;
-                }
+        match read {
+            Ok(Read::Message {
+                stream_id,
+                ppid,
+                data,
+            }) => {
                 // An inbound PPID of 0 means the peer did not stamp one; fall
                 // back to the association's configured application protocol.
-                let ppid = if info.ppid == 0 { *ppid } else { info.ppid };
-                events.send(ServerEvent::DataReceived {
-                    association_id: id,
-                    message: ReceivedMessage {
-                        stream_id: info.stream_no,
-                        data: Bytes::from(data),
-                        ppid,
-                    },
-                });
+                let ppid = if ppid == 0 { serving.ppid } else { ppid };
+                serving.deliver(id, stream_id, ppid, Bytes::from(data));
             }
-            Ok(Err(e)) => return format!("recv error: {e}"),
-            Err(_would_block) => { /* readiness cleared; await again */ }
+            Ok(Read::Restarted) => {
+                log::warn!("Kernel-SCTP: association {id} restarted by its peer");
+                serving
+                    .events
+                    .send(ServerEvent::AssociationRestarted { association_id: id });
+            }
+            Ok(Read::Dry) => {}
+            Err(reason) => return reason,
         }
     }
 }
@@ -567,38 +804,6 @@ fn reassembly_limit(recv_cap: usize) -> usize {
     recv_cap.saturating_mul(16).max(1 << 20)
 }
 
-/// Decide whether an SCTP event notification means the association is gone.
-///
-/// Layout (kernel ABI): every notification starts with `__u16 sn_type`. For
-/// `SCTP_ASSOC_CHANGE` the `sac_state` field follows `sac_type`(2) +
-/// `sac_flags`(2) + `sac_length`(4), i.e. at byte offset 8.
-fn is_close_notification(buf: &[u8]) -> bool {
-    if buf.len() < 2 {
-        return false;
-    }
-    let sn_type = u16::from_ne_bytes([buf[0], buf[1]]);
-    match sn_type {
-        SCTP_SHUTDOWN_EVENT => true,
-        SCTP_ASSOC_CHANGE if buf.len() >= 10 => {
-            let state = u16::from_ne_bytes([buf[8], buf[9]]);
-            matches!(
-                state,
-                SCTP_COMM_LOST | SCTP_SHUTDOWN_COMP | SCTP_CANT_STR_ASSOC
-            )
-        }
-        _ => false,
-    }
-}
-
-/// Whether a notification is `SCTP_ASSOC_CHANGE` / `SCTP_RESTART` (RFC 6458 §6.1.1): the
-/// peer restarted the association, which stays up under the same id with streams
-/// negotiated afresh (RFC 9260 §5.2.2).
-fn is_restart_notification(buf: &[u8]) -> bool {
-    buf.len() >= 10
-        && u16::from_ne_bytes([buf[0], buf[1]]) == SCTP_ASSOC_CHANGE
-        && u16::from_ne_bytes([buf[8], buf[9]]) == SCTP_RESTART
-}
-
 /// Map a primitive [`SctpError`] to a server-layer error for setup paths.
 fn sctp_to_server_err(e: SctpError) -> ServerError {
     ServerError::Io(io::Error::other(e.to_string()))
@@ -606,6 +811,29 @@ fn sctp_to_server_err(e: SctpError) -> ServerError {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Whoever reaches the port can make these, so each kind has one line in ten seconds.
+    #[test]
+    fn refusals_do_not_flood_the_log() {
+        let peer = "192.0.2.1:9".parse().unwrap();
+        let start = Instant::now();
+        let after = |s| start + Duration::from_secs(s);
+        let mut log = DtlsLog::default();
+        log.refused(peer, start);
+        log.refused(peer, after(9));
+        assert_eq!(log.refused_at, Some(start));
+        log.failed(peer, "why", after(9));
+        assert_eq!(log.failed_at, Some(after(9)));
+        log.refused(peer, after(10));
+        assert_eq!(log.refused_at, Some(after(10)));
+        let expected = DtlsCounts {
+            refused: 3,
+            failed: 1,
+            ..DtlsCounts::default()
+        };
+        assert_eq!(log.counts, expected);
+    }
 
     /// #1088 review: closing one association shuts it down at the SCTP level: the
     /// SHUTDOWN completes, and the read loop reports the association closed and
@@ -642,62 +870,5 @@ mod tests {
         assert_eq!(closed, id);
         assert_eq!(server.num_associations(), 0);
         drop(client);
-    }
-    use super::*;
-
-    /// #870 follow-up: an `SCTP_RESTART` assoc change is a restart, not a close; the other
-    /// states are not restarts.
-    #[test]
-    fn assoc_change_restart_is_a_restart_not_a_close() {
-        let change = |state: u16| {
-            let mut buf = vec![0u8; 20];
-            buf[0..2].copy_from_slice(&SCTP_ASSOC_CHANGE.to_ne_bytes());
-            buf[8..10].copy_from_slice(&state.to_ne_bytes());
-            buf
-        };
-        assert!(is_restart_notification(&change(SCTP_RESTART)));
-        assert!(!is_close_notification(&change(SCTP_RESTART)));
-        for state in [
-            0u16,
-            SCTP_COMM_LOST,
-            SCTP_SHUTDOWN_COMP,
-            SCTP_CANT_STR_ASSOC,
-        ] {
-            assert!(!is_restart_notification(&change(state)), "state {state}");
-        }
-        let mut shutdown = vec![0u8; 20];
-        shutdown[0..2].copy_from_slice(&SCTP_SHUTDOWN_EVENT.to_ne_bytes());
-        shutdown[8..10].copy_from_slice(&SCTP_RESTART.to_ne_bytes());
-        assert!(!is_restart_notification(&shutdown), "only an assoc change");
-        assert!(!is_restart_notification(&change(SCTP_RESTART)[..9]));
-    }
-
-    #[test]
-    fn shutdown_event_is_close() {
-        let mut buf = vec![0u8; 16];
-        buf[0..2].copy_from_slice(&SCTP_SHUTDOWN_EVENT.to_ne_bytes());
-        assert!(is_close_notification(&buf));
-    }
-
-    #[test]
-    fn assoc_change_comm_lost_is_close() {
-        let mut buf = vec![0u8; 16];
-        buf[0..2].copy_from_slice(&SCTP_ASSOC_CHANGE.to_ne_bytes());
-        buf[8..10].copy_from_slice(&SCTP_COMM_LOST.to_ne_bytes());
-        assert!(is_close_notification(&buf));
-    }
-
-    #[test]
-    fn assoc_change_comm_up_is_not_close() {
-        let mut buf = vec![0u8; 16];
-        buf[0..2].copy_from_slice(&SCTP_ASSOC_CHANGE.to_ne_bytes());
-        // sac_state left 0 (SCTP_COMM_UP)
-        assert!(!is_close_notification(&buf));
-    }
-
-    #[test]
-    fn short_buffer_is_not_close() {
-        assert!(!is_close_notification(&[]));
-        assert!(!is_close_notification(&[0x05]));
     }
 }
