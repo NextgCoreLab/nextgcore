@@ -6,24 +6,36 @@ use super::eap_authentication_tests::serve;
 use super::integrity_failure_tests::{protect_uplink, seed_secured_ue};
 use super::unconfirmed_identity_tests::Rig;
 use super::*;
+use crate::steering::{self, Kind, Via};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::SbiServer;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
 const ASSOC: u64 = 28_001;
-const KAUSF: [u8; 32] = [0x5C; 32];
+pub(super) const KAUSF: [u8; 32] = [0x5C; 32];
 const TIME: &str = "2026-12-26T10:00:00Z";
 /// What a UE acknowledges with: "SOR data type" 1 and a SOR-MAC-I_UE.
-const MAC_UE: [u8; 16] = [0xA7; 16];
+pub(super) const MAC_UE: [u8; 16] = [0xA7; 16];
 
 /// A UDM (and PCF) that gives `am_data`, and answers each acknowledgement with the next of
 /// `answers`, the last one from then on. The acknowledgements it got.
-async fn udm(
+pub(super) async fn udm(
     rig: &mut Rig,
     am_data: Value,
     answers: &'static [u16],
 ) -> (SbiServer, Arc<Mutex<Vec<Value>>>) {
+    let (nf, port, got) = answering(am_data, answers).await;
+    std::env::set_var("PCF_SBI_PORT", port.to_string());
+    rig.server.udm_override = Some(("127.0.0.1".to_string(), port));
+    (nf, got)
+}
+
+/// The peer of [`udm`], its port and what it got.
+pub(super) async fn answering(
+    am_data: Value,
+    answers: &'static [u16],
+) -> (SbiServer, u16, Arc<Mutex<Vec<Value>>>) {
     let got: Arc<Mutex<Vec<Value>>> = Arc::default();
     let sink = Arc::clone(&got);
     let (nf, port) = serve(move |req: SbiRequest| {
@@ -34,10 +46,14 @@ async fn udm(
                 ("GET", u) if u.ends_with("/am-data") => SbiResponse::with_status(200)
                     .with_json_body(&am_data)
                     .expect("json"),
-                ("PUT", u) if u.ends_with("/am-data/sor-ack") => {
+                ("PUT", u) if u.ends_with("-ack") => {
                     let body = req.http.content.as_deref().unwrap_or_default();
+                    let mut body: Value = serde_json::from_str(body).expect("json");
+                    if !u.ends_with("/am-data/sor-ack") {
+                        body["at"] = json!(u.rsplit('/').next());
+                    }
                     let mut sink = sink.lock().expect("sink");
-                    sink.push(serde_json::from_str(body).expect("json"));
+                    sink.push(body);
                     let n = sink.len().min(answers.len());
                     SbiResponse::with_status(answers[n - 1])
                 }
@@ -50,13 +66,11 @@ async fn udm(
         }
     })
     .await;
-    std::env::set_var("PCF_SBI_PORT", port.to_string());
-    rig.server.udm_override = Some(("127.0.0.1".to_string(), port));
-    (nf, got)
+    (nf, port, got)
 }
 
 /// The `sorInfo` that a UDM makes of `steering` with the MAC of the AUSF.
-fn protected(supi: &str, steering: &Value) -> Value {
+pub(super) fn protected(supi: &str, steering: &Value) -> Value {
     nextgcore_ausfd::ausf_context_init(64);
     let ausf = nextgcore_ausfd::context::ausf_self();
     ausf.read().expect("ausf").anchor_refresh(supi, &KAUSF);
@@ -74,7 +88,7 @@ fn protected(supi: &str, steering: &Value) -> Value {
     info
 }
 
-fn am_data(sor_info: Option<&Value>) -> Value {
+pub(super) fn am_data(sor_info: Option<&Value>) -> Value {
     let mut data = json!({ "nssai": { "defaultSingleNssais": [{ "sst": 1 }] } });
     if let Some(info) = sor_info {
         data["sorInfo"] = info.clone();
@@ -82,7 +96,7 @@ fn am_data(sor_info: Option<&Value>) -> Value {
     data
 }
 
-fn steering(ack: bool) -> Value {
+pub(super) fn steering(ack: bool) -> Value {
     json!({ "ackInd": ack, "steeringContainer": [
         { "plmnId": { "mcc": "001", "mnc": "01" }, "accessTechList": ["NR"] },
         { "plmnId": { "mcc": "310", "mnc": "410" } },
@@ -90,7 +104,7 @@ fn steering(ack: bool) -> Value {
 }
 
 /// Register a UE, up to the REGISTRATION ACCEPT: its id, its RAN id and the plain ACCEPT.
-async fn register(rig: &mut Rig, n: u32) -> (u64, u32, Vec<u8>) {
+pub(super) async fn register(rig: &mut Rig, n: u32) -> (u64, u32, Vec<u8>) {
     let (id, ran) = (34_940_000 + u64::from(n), 3_494_000 + n);
     seed_secured_ue(
         &mut rig.server,
@@ -120,7 +134,7 @@ fn accept_of(rig: &Rig, id: u64) -> Vec<u8> {
 }
 
 /// The contents of the SOR transparent container at the end of a plain ACCEPT.
-fn container_of(accept: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn container_of(accept: &[u8]) -> Option<Vec<u8>> {
     super::handler_tests::registration_accept_of_plain(accept);
     let ends = |at: &usize| {
         accept[*at] == 0x73
@@ -133,7 +147,7 @@ fn container_of(accept: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// REGISTRATION COMPLETE of the UE, with `sor` as its SOR transparent container.
-async fn complete(rig: &mut Rig, id: u64, ran: u32, sor: Option<&[u8]>, sht: u8) {
+pub(super) async fn complete(rig: &mut Rig, id: u64, ran: u32, sor: Option<&[u8]>, sht: u8) {
     let mut plain = vec![0x7E, 0x00, message_type::REGISTRATION_COMPLETE];
     if let Some(sor) = sor {
         plain.push(0x73);
@@ -145,14 +159,14 @@ async fn complete(rig: &mut Rig, id: u64, ran: u32, sor: Option<&[u8]>, sht: u8)
     uplink(&mut rig.server, id, ran, &nas).await;
 }
 
-const CIPHERED: u8 = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+pub(super) const CIPHERED: u8 = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
 
-fn acknowledgement() -> Vec<u8> {
+pub(super) fn acknowledgement() -> Vec<u8> {
     [&[0x01][..], &MAC_UE].concat()
 }
 
 /// What the UDM got, once `n` acknowledgements are there, and a moment later.
-async fn settled(got: &Arc<Mutex<Vec<Value>>>, n: usize) -> Vec<Value> {
+pub(super) async fn settled(got: &Arc<Mutex<Vec<Value>>>, n: usize) -> Vec<Value> {
     for _ in 0..300 {
         if got.lock().expect("got").len() >= n {
             break;
@@ -210,7 +224,7 @@ async fn the_ue_gets_what_the_ausf_protected_3494() {
             // §6.1.6.2.26).
             let ue = rig.server.ue_auth_state.get(id).expect("held").amf_ue;
             let shown = format!("{:?}", ue.steering);
-            assert_eq!(shown.contains("unacknowledged: true"), header & 8 != 0);
+            assert_eq!(shown.contains("sorInfo: (false, true)"), header & 8 != 0);
             nf.stop().await.expect("stop");
         }
     }
@@ -312,15 +326,14 @@ async fn no_other_acknowledgement_goes_to_the_udm_3494() {
     let mut ue = crate::context::AmfUe::default();
     let mut data = am_data(Some(&protected("imsi-999700000349404", &steering(true))));
     crate::steering::take_from(&mut data, &mut ue);
-    assert!(!crate::steering::accept_ie(&mut ue, false).is_empty());
+    assert!(!crate::steering::accept_ie(&mut ue, 7, false).is_empty());
     let sor = acknowledgement();
-    let mut message = vec![0x7E, 0, message_type::REGISTRATION_COMPLETE, 0x73, 0, 17];
-    message.extend(sor);
-    assert_eq!(
-        crate::steering::acknowledgement(&mut ue, &message, false),
-        None
-    );
-    assert!(crate::steering::acknowledgement(&mut ue, &message, true).is_some());
+    let mut taken = |checked| {
+        let via = Via::RegistrationComplete;
+        steering::acknowledgement(&mut ue, 7, Kind::Steering, Some(&sor), via, checked)
+    };
+    assert_eq!(taken(false), None);
+    assert!(taken(true).is_some());
 }
 
 /// A UDM that fails is asked again, and one that refuses is not. The registration is
@@ -351,8 +364,8 @@ fn an_emergency_registration_has_no_steering_3494() {
     let mut ue = crate::context::AmfUe::default();
     let mut data = am_data(Some(&protected("imsi-999700000349406", &steering(true))));
     crate::steering::take_from(&mut data, &mut ue);
-    assert!(crate::steering::accept_ie(&mut ue, true).is_empty());
-    assert!(crate::steering::accept_ie(&mut ue, false).is_empty());
+    assert!(crate::steering::accept_ie(&mut ue, 7, true).is_empty());
+    assert!(crate::steering::accept_ie(&mut ue, 7, false).is_empty());
 }
 
 /// The container is in no log line.
@@ -363,7 +376,7 @@ fn steering_prints_no_container_3494() {
     crate::steering::take_from(&mut am_data(Some(&info)), &mut ue);
     assert_eq!(
         format!("{:?}", ue.steering),
-        "Some(Steering { waiting: true, unacknowledged: false })"
+        "Some(Steering { sorInfo: (true, false), upuInfo: (false, false) })"
     );
 }
 

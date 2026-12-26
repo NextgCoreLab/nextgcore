@@ -1281,6 +1281,7 @@ fn handle_sdm_notify_callback(
     };
     // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR.
     let mut report = None;
+    let mut for_ue = false;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
         if !admitted(&state.amf_ue) {
@@ -1298,6 +1299,7 @@ fn handle_sdm_notify_callback(
             let ue = &mut state.amf_ue;
             let before = (ue.ue_ambr.downlink, ue.ue_ambr.uplink);
             let barred_before = Bar::of(ue, ue.am_data.as_ref());
+            for_ue = crate::steering::take_in(new.for_ue, ue);
             if let Some(doc) = new.am_data {
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
                 report = crate::am_policy::subscription_change(&current.doc, ue)
@@ -1324,6 +1326,9 @@ fn handle_sdm_notify_callback(
     // is queued, and a retry that changes nothing queues nothing.
     if let Some(Some(Ok((true, _)))) = outcome {
         guard.ue_ambr_modification_add(ue.id);
+    }
+    if for_ue {
+        guard.ue_information_add(ue.id);
     }
     if let Some(Some(Ok((_, Some((bar, cause)))))) = outcome {
         log::info!(

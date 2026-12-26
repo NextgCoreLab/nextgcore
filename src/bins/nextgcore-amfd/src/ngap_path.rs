@@ -406,6 +406,7 @@ pub mod ue_context_store;
 /// #686 PR 2: an AMF of the AMF Set takes over a UE whose AMF failed.
 pub mod ue_context_takeover;
 mod ue_context_writer;
+mod ue_information;
 
 /// NGAP elementary-procedure codes (TS 38.413 Section 9.3.1.2) used by the
 /// procedure dispatch. Sourced from the generated ASN.1 constants (#417) so
@@ -2770,6 +2771,10 @@ pub struct NgapServer {
     ho_preparation_wait: Duration,
     /// UEs whose gNB gets a new AS key when a running procedure has ended (#2810).
     waiting_as_keys: std::collections::BTreeSet<u64>,
+    /// UEs that information of the UDM waits for, until their state lets it go (#3494).
+    ue_information_due: std::collections::BTreeSet<u64>,
+    /// Releases that wait for the acknowledgement of such information.
+    releases_held: std::collections::BTreeMap<u64, ue_information::HeldRelease>,
     location_reporting: location_reporting::LocationReporting,
     /// Deregistrations that wait for their UE to answer a page.
     held_deregistrations: Vec<deregistration::HeldDeregistration>,
@@ -3723,6 +3728,8 @@ impl NgapServer {
             handover_target_release_psis: HashMap::new(),
             handover_cancelled_psis: HashMap::new(),
             waiting_as_keys: Default::default(),
+            ue_information_due: Default::default(),
+            releases_held: Default::default(),
             location_reporting: Default::default(),
             held_deregistrations: Vec::new(),
             ho_preparation_wait: handover_smf_wait_from_env("AMF_HANDOVER_PREPARATION_SMF_WAIT_MS"),
@@ -3959,6 +3966,7 @@ impl NgapServer {
         // a changed subscribed UE-AMBR (#1776, TS 23.502 §4.5.1). Dormant when none.
         self.process_ue_ambr_modifications().await;
         self.process_service_area_updates().await;
+        self.process_ue_information().await;
         self.process_smf_corrections();
         self.process_waiting_as_keys().await;
         self.process_location_reporting().await;
@@ -6246,6 +6254,9 @@ impl NgapServer {
             );
             return Ok(());
         }
+        if msg_type != message_type::UL_NAS_TRANSPORT {
+            self.releases_held.remove(&ul_nas.amf_ue_ngap_id);
+        }
 
         match msg_type {
             message_type::REGISTRATION_REQUEST => {
@@ -6329,7 +6340,11 @@ impl NgapServer {
                 .await?;
             }
             message_type::REGISTRATION_COMPLETE => {
-                self.forward_sor_acknowledgement(ul_nas.amf_ue_ngap_id, &inner, integrity_verified);
+                self.take_acknowledgement_of_complete(
+                    ul_nas.amf_ue_ngap_id,
+                    &inner,
+                    integrity_verified,
+                );
                 self.ue_auth_state.with_mut(ul_nas.amf_ue_ngap_id, |state| {
                     if matches!(
                         state.retx,
@@ -6501,7 +6516,14 @@ impl NgapServer {
                 )
                 .await?;
             }
+            message_type::UL_NAS_TRANSPORT
+                if self.take_acknowledgement_of_transport(
+                    ul_nas.amf_ue_ngap_id,
+                    &inner,
+                    integrity_verified,
+                ) => {}
             message_type::UL_NAS_TRANSPORT => {
+                self.releases_held.remove(&ul_nas.amf_ue_ngap_id);
                 self.handle_ul_nas_transport_nas(
                     association_id,
                     ul_nas.amf_ue_ngap_id,
@@ -9846,7 +9868,11 @@ impl NgapServer {
         // TS 33.501 §6.14.2.1 step 11. Behind the other IEs, as in TS 24.501 Table 8.2.7.1.1.
         let kind = state.amf_ue.registration_type;
         let emergency = self.is_emergency_registered(amf_ue_ngap_id, kind);
-        plain.extend(crate::steering::accept_ie(&mut state.amf_ue, emergency));
+        plain.extend(crate::steering::accept_ie(
+            &mut state.amf_ue,
+            amf_ue_ngap_id,
+            emergency,
+        ));
         // #570: the UE radio capability ID, or its deletion indication, for a UE that
         // set the RACS bit (TS 24.501 §5.5.1.2.4). T3550 is armed below in every case.
         let racs_ies = crate::racs::nas_ies_for(
@@ -13664,11 +13690,11 @@ impl NgapServer {
     /// deregistration, a release) is handed back. The old AMF is told NOT_TRANSFERRED
     /// and keeps it (TS 29.518 §5.2.2.2.2), and nothing was taken over.
     fn remove_ue_record(&self, amf_ue_ngap_id: u64) {
-        if let Some(pending) = self
-            .ue_auth_state
-            .remove(amf_ue_ngap_id)
-            .and_then(|s| s.pending_context_transfer)
-        {
+        let removed = self.ue_auth_state.remove(amf_ue_ngap_id);
+        if let Some(state) = &removed {
+            state.log_lost_information();
+        }
+        if let Some(pending) = removed.and_then(|s| s.pending_context_transfer) {
             spawn_registration_status_update(pending, false);
         }
     }
@@ -24488,7 +24514,11 @@ impl NgapServer {
             // Registered (TS 24.501 §5.5.1.2.4).
             state.gmm_fsm.transition_to_registered();
             log::info!("UE {amf_ue_ngap_id} context established (AS-layer security up)");
+            state.waits_for_information()
         });
+        if updated == Some(true) {
+            self.ue_information_due.insert(amf_ue_ngap_id);
+        }
         if updated.is_none() {
             log::warn!("Initial Context Setup Response for unknown UE {amf_ue_ngap_id}; ignoring");
         }
@@ -24552,7 +24582,13 @@ impl NgapServer {
             .read()
             .ok()
             .is_some_and(|c| c.paging_find(amf_ue_ngap_id).is_some());
-        if !release || paged || self.deregistration_is_held(amf_ue_ngap_id) {
+        if !release
+            || paged
+            || self.deregistration_is_held(amf_ue_ngap_id)
+            || self
+                .holds_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
+                .await
+        {
             return Ok(());
         }
         log::info!(
@@ -29238,6 +29274,8 @@ mod tests {
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
     mod ue_context_store_tests;
+    /// #3494: information of the UDM for a registered UE.
+    mod ue_information_tests;
     /// #2808: a search of the UE store copies no other UE.
     mod ue_store_scan_tests;
     /// A connection that names a subscriber by 5G-GUTI is not that subscriber until it
