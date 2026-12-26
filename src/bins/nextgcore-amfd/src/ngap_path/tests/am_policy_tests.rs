@@ -575,6 +575,39 @@ async fn the_pcf_decides_on_a_changed_subscribed_ue_ambr_2832() {
     server.forget_ue(id);
 }
 
+/// A PCF that repeats the presence reporting areas in each answer gets one report for each
+/// change of the state (TS 29.507 §4.2.3.1), and not one for each answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_reporting_areas_are_not_reported_again_2832() {
+    let plmn = json!({ "mcc": "001", "mnc": "01" });
+    let subscribe = json!({
+        "resourceUri": RESOURCE,
+        "triggers": ["PRA_CH"],
+        "pras": {
+            "p1": { "praId": "p1", "trackingAreaList": [{ "plmnId": plmn, "tac": "000002" }] },
+        },
+    });
+    let (_pcf, port, mut rx) = pcf(json!({}), subscribe.clone()).await;
+    let _locks = locks(port).await;
+    let mut server = capturing_ngap_server().await;
+    let id = 2_832_551u64;
+    let supi = registered_ue(&mut server, id, 87);
+    assert_eq!(notify(&supi, "update", subscribe).await, 204);
+    for (tac, state) in [(1, "OUT_OF_AREA"), (2, "IN_AREA"), (1, "OUT_OF_AREA")] {
+        server
+            .ue_auth_state
+            .with_mut(id, |s| s.amf_ue.nr_tai.tac = tac);
+        server.report_location_change(id);
+        let (_, body) = asked(&mut rx).await;
+        let status = json!({ "p1": { "praId": "p1", "presenceState": state } });
+        assert_eq!(body["praStatuses"], status, "TAC {tac}");
+        // Time for the answer, and for the report that it must not lead to.
+        let again = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+        assert!(again.is_err(), "TAC {tac}: {again:?}");
+    }
+    server.forget_ue(id);
+}
+
 /// The PCF gets the location and the presence that it subscribed to, each once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_pcf_gets_the_location_changes_it_asked_for_2832() {
@@ -615,6 +648,17 @@ async fn the_pcf_gets_the_location_changes_it_asked_for_2832() {
     assert_eq!(body["praStatuses"], json!({ "p1": state("p1", "IN_AREA") }));
     let tac = &body["userLoc"]["nrLocation"]["tai"]["tac"];
     assert_eq!(tac_value(tac), Some(2));
+
+    // The area is another one now, and the UE is not in it.
+    let moved = json!({ "p1": { "trackingAreaList": [{ "plmnId": plmn, "tac": "000004" }] } });
+    let moved = json!({ "resourceUri": RESOURCE, "pras": moved });
+    assert_eq!(notify(&supi, "update", moved).await, 204);
+    let (_, body) = asked(&mut rx).await;
+    let statuses = json!({ "p1": state("p1", "OUT_OF_AREA") });
+    assert_eq!(
+        body,
+        json!({ "triggers": ["PRA_CH"], "praStatuses": statuses })
+    );
 
     // Where it is already, and after the PCF has taken its triggers back.
     move_to(&mut server, 2);

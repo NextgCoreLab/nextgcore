@@ -104,12 +104,13 @@ impl AmPolicy {
         left_out
     }
 
-    /// Add, change or, with null, remove a presence reporting area. Its state is reported
-    /// anew.
+    /// Add, change or, with null, remove a presence reporting area. The state last reported of
+    /// one that is changed or repeated stays: a state is sent "if not previously provided", or
+    /// when it "has changed" (TS 29.507 §4.2.3.1).
     fn change_pra(&mut self, id: &str, change: &Value) {
-        self.presence.remove(id);
         let Some(members) = change.as_object() else {
             self.pras.remove(id);
+            self.presence.remove(id);
             return;
         };
         let area = self.pras.entry(id).or_insert_with(|| json!({}));
@@ -467,7 +468,8 @@ mod tests {
         );
         let left = json!({ "b": { "praId": "b", "ncgiList": ncgi } });
         assert_eq!(Value::Object(policy.pras.clone()), left);
-        assert!(policy.presence.is_empty(), "reported anew");
+        let reported = BTreeMap::from([("b".to_string(), "IN_AREA".to_string())]);
+        assert_eq!(policy.presence, reported, "only of the area that is left");
 
         let nulls = json!({
             "rfsp": null, "ueAmbr": null, "servAreaRes": null, "triggers": null, "pras": null,
@@ -475,6 +477,7 @@ mod tests {
         assert_eq!(policy.apply(&nulls), [SERVICE_AREA, RFSP, UE_AMBR]);
         assert_eq!(policy.rfsp, Some(256));
         assert!(policy.triggers.is_empty() && policy.pras.is_empty());
+        assert!(policy.presence.is_empty());
     }
 
     #[test]
