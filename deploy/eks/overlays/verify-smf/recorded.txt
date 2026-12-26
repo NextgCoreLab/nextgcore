@@ -93,6 +93,8 @@ pcc-gate now status=DISABLED direction=BIDIRECTIONAL notify=204 answer=none gate
 pcc-gate before status=DISABLED direction=DOWNLINK notify=204 answer=none gates=512-1,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
 pcc-gate before status=ENABLED direction=DOWNLINK notify=204 answer=none gates=512-0,512-0 pcf=SUCC_RES_ALLO+ACTIVE::p1
 pcc-gate before status=DISABLED direction=BIDIRECTIONAL notify=200 answer=INACTIVE:NF_MAL gates=512-1,512-0 pcf=none
+not-charged now creates=201/EST-ACCEPT,201/EST-ACCEPT notify=204 rules=2 named=1
+not-charged before creates=201/EST-ACCEPT,201/EST-ACCEPT notify=204 rules=none named=0
 uplink-rule now create=201/EST-ACCEPT session=0d01 uplink=0d01-512:2/100-1:50/100
 uplink-rule now notify=204 uplink=n3-513:2/100-1:50/100
 uplink-rule now removed=204 uplink=1025

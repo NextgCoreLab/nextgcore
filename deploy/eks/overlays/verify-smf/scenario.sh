@@ -37,6 +37,8 @@
 #                             the UE's command is not sent again.
 #   pcc-gate           #2877  A PCC rule with closed gates is closed at the UPF, and
 #                      #3155  opened again. The PCF hears of each rule that it asked about.
+#   not-charged        #2737  A PCC rule that the PCF has charged is counted, as the SMF has no
+#                             charging, and the log names the PCF and DNN once.
 #   uplink-rule        #2665  A PCC rule for what the UE sends has an uplink PDR, on the F-TEID of
 #                             the session, from the start or by a later decision.
 #   qos-flow           #2665  A PCC rule with a guaranteed bit rate gets a QoS flow at the UPF, the
@@ -94,7 +96,7 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription dns-delete"
+CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription dns-delete not-charged"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
 CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos gbr-default eps-move"
 K=(kubectl -n "${NAMESPACE}")

@@ -832,3 +832,82 @@ async fn a_changed_arp_reaches_a_session_without_a_pcf_2723() {
     stop_udm_leg();
     udm.stop().await.ok();
 }
+
+/// #2737: a rule that the PCF has charged is counted once, whichever way the decision comes:
+/// with the create, a notification, or the answer to an update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_that_is_not_charged_is_counted_2737() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _upf = pfcp_path::stand_in::associated_upf().await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let (udm, _port, says, _calls) = udm_answering().await;
+    let pcf = Pcf::new().await;
+    std::env::set_var("PCF_URI", format!("http://127.0.0.1:{}", pcf.port));
+    let not_charged = || {
+        let mut metrics = String::new();
+        charging::render(&mut metrics);
+        let value = metrics.lines().last().unwrap().rsplit(' ').next().unwrap();
+        value.parse::<u64>().unwrap()
+    };
+    // Rules with a charging decision of their own, `null` for one without.
+    let decision = |rules: &[(&str, Value)]| {
+        let mut all = json!({ "pccRules": {}, "chgDecs": {}, "qosDecs": {
+            "q": { "qosId": "q", "defQosFlowIndication": true },
+        }});
+        for (at, (id, charging)) in rules.iter().enumerate() {
+            all["pccRules"][id] = json!({
+                "pccRuleId": id, "precedence": 100 + at, "refQosData": ["q"], "flowInfos": [{
+                    "flowDescription": format!("permit out ip from 192.0.2.{} to assigned", at + 1),
+                    "flowDirection": "BIDIRECTIONAL",
+                }],
+            });
+            if !charging.is_null() {
+                all["pccRules"][id]["refChgData"] = json!([format!("c-{id}")]);
+                all["chgDecs"][format!("c-{id}")] = charging.clone();
+            }
+        }
+        all
+    };
+    let supi = "imsi-001010000027370";
+    *says.lock().unwrap() = subscribed(7, 3, "40 Mbps");
+
+    let start = not_charged();
+    let first = decision(&[
+        ("offline", json!({ "offline": true, "online": false })),
+        ("online", json!({ "online": true })),
+        // The method is the default one of the session.
+        ("open", json!({ "ratingGroup": 1 })),
+        ("free", json!({ "offline": false, "online": false })),
+        ("none", Value::Null),
+    ]);
+    pcf.gives(&[(
+        201,
+        vec![("Location", format!("{POLICIES}/pol-2737"))],
+        first.clone(),
+    )]);
+    assert_eq!(asks(supi, 5, json!({})).await.status, 201);
+    assert_eq!(not_charged() - start, 3);
+    let (reference, held) = binding_of(supi, 5);
+    assert_eq!(held.pcc_decisions.pcc_rules.len(), 5);
+
+    // The same again, and one of them charged that was not.
+    let mut again = first;
+    again["pccRules"]["none"]["refChgData"] = json!(["c-offline"]);
+    let body = json!({ "smPolicyDecision": again }).to_string();
+    let request = SbiRequest::post("/").with_body(body, "application/json");
+    let status = handle_sm_policy_notify(&reference, &request).await.status;
+    assert_eq!((status, not_charged() - start), (204, 4));
+
+    *says.lock().unwrap() = subscribed(7, 2, "40 Mbps");
+    let more = decision(&[("more", json!({ "offline": true }))]);
+    pcf.gives(&[(200, Vec::new(), more)]);
+    assert_eq!(changed(&reference, supi).await.status, 204);
+    side_effects_settled().await;
+    assert_eq!(not_charged() - start, 5);
+
+    udm.stop().await.ok();
+    pcf.server.stop().await.ok();
+}

@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 mod address_pools; // #2669: the UE address pools of smf.session
 mod binding;
+mod charging; // #2737: what is not charged, and that the operator hears of it
 mod context;
 mod default_flow; // #2741: a GBR QoS flow as the default one
 #[cfg(feature = "demo-d443a-edge-budget")]
@@ -171,6 +172,7 @@ fn render_metrics() -> String {
     event_delivery::NOTIFICATIONS.render(&mut out);
     state_writer::render(&mut out);
     pcc_sdf::render_metrics(&mut out);
+    charging::render(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
     #[cfg(feature = "demo-d443f-compute-upf")]
@@ -7216,6 +7218,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         context.persist();
     }
     revalidation::decided(&sm_context_ref, None);
+    charging::decided(&sm_context_ref, &Default::default());
     // #3157: before the AMF's answer, so nothing the UE sends goes uncounted.
     usage_mon::apply_locked(&sm_context_ref).await;
     // #2208: the PCF's QoS monitoring policy for the session, installed at the PSA
@@ -15758,6 +15761,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     if let Some(enforced) = &sdm_sdf_binding {
         let before = enforced.pcc_decisions.revalidation_time.as_deref();
         revalidation::decided(sm_context_ref, before);
+        charging::decided(sm_context_ref, &enforced.pcc_decisions);
     }
     if let Some(association) = binding.sm_policy() {
         spawn_pcc_rule_report(

@@ -368,6 +368,15 @@ The PCF can limit how much a subscriber uses (#3157, TS 29.512 §4.2.6.5.3, feat
 - Limits of PCC rules need `smf.policy.pcc_sdf_enforcement`; without it only the limit of the session counts.
 - Not supported: `monitoringTime` and the thresholds for after it (a warning is logged), sessions that came from EPS, and the dedicated bearers of a session that moved to EPS.
 
+## Charging
+
+The SMF does not support charging: it has no interface to a CHF (N40, #2737). When the PCF has a PCC rule charged (`refChgData`, TS 29.512 §5.6.2.11), the session is accepted and the traffic of the rule is carried, but no CHF hears of its usage and no quota applies. What tells the operator:
+
+- A warning in the log names the PCF and the DNN, once for each pair until the SMF restarts. After 256 pairs there are no more warnings.
+- `smf_pcc_rules_not_charged_total` counts each such rule of each session. A decision that both `offline` and `online` are false does not count.
+
+The PCF of this core gives each of its rules a charging decision with `offline` true, unless the subscription data says otherwise, so with it the counter rises with each session that has PCC rules. [Usage monitoring](#usage-monitoring) by the PCF does not need a CHF.
+
 ## P-CSCF restoration (#1398)
 
 The SMF offers `suppFeat` `"110"` on the SM policy create: usage monitoring control (UMC) and PCSCF-Restoration-Enhancement, TS 29.512 Table 5.8-1 features 5 and 9. With `smf.qos_monitoring.pcc` it also offers QosMonitoring and PacketDelayFailureReport. When the PCF's UpdateNotify carries `smPolicyDecision.pcscfRestIndication: true` (TS 29.512 §4.2.3.18), the SMF answers 204 and then releases the PDU session for reactivation. The release is the same one a UPF restart triggers:

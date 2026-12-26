@@ -41,6 +41,8 @@ subscription sessions=2 registrations=2
 dns-delete created=1/0
 dns-delete release=204 deletes=1/0
 dns-delete again=2/0
+# not-charged (#2737): each rule is counted once, and the PCF and DNN are named once in the log.
+not-charged creates=201/EST-ACCEPT,201/EST-ACCEPT notify=204 rules=2 named=1
 # admission (#2669 #2973): a pool for each DNN, and a subscriber who is barred.
 admission internet=10\.45\.0\.2 ims=10\.46\.0\.2 other=403/EST-REJECT-27
 admission barred=204 commands=REL-COMMAND-8,REL-COMMAND-8 upf=0 create=403/EST-REJECT-8
