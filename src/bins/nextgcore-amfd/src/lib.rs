@@ -654,12 +654,37 @@ struct ListenIfYaml {
 struct NgapYaml {
     server: Option<Vec<ListenServerYaml>>,
     sctp: Option<NgapSctpYaml>,
+    security: Option<NgapSecurityYaml>,
     /// How long an association may exist without a successful NG Setup (#3141).
     setup_timeout_ms: Option<u64>,
     /// How long an orderly stop waits after the AMF STATUS INDICATION (#2685).
     removal_wait_ms: Option<u64>,
     /// The AMF that takes over the GUAMIs of this one when it stops (#2685).
     backup_amf_name: Option<String>,
+}
+
+/// `amf.ngap.security` (#2688). An unknown key stops the start: a setting that promises
+/// protection must not be passed over.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NgapSecurityYaml {
+    /// IPsec or a closed network protects N2.
+    #[serde(default)]
+    external_protection: bool,
+}
+
+/// What to log at the start when nothing is known to protect N2 (TS 33.501 §9.2, #2688):
+/// the AMF has plain SCTP, so a listener that other hosts reach needs IPsec around it.
+fn n2_protection_warning(ngap_addr: &SocketAddr, external_protection: bool) -> Option<String> {
+    if external_protection || ngap_addr.ip().to_canonical().is_loopback() {
+        return None;
+    }
+    Some(format!(
+        "N2 on {ngap_addr} is not protected by the AMF: NGAP with the K_gNB and the UE \
+         identities goes over plain SCTP, and any host that reaches the port can act as a gNB. \
+         TS 33.501 §9.2 asks for confidentiality, integrity and replay protection. Use IPsec, \
+         then set amf.ngap.security.external_protection: true"
+    ))
 }
 
 impl NgapYaml {
@@ -863,6 +888,8 @@ pub struct AmfApp {
     config_listen: ConfigListen,
     /// `amf.ngap.sctp`; `None` when the file does not have it.
     ngap_sctp: Option<ngap_path::NgapSctpConfig>,
+    /// `amf.ngap.security.external_protection` (#2688).
+    n2_external_protection: bool,
     /// `amf.ngap.setup_timeout_ms` (#3141).
     ng_setup_timeout: std::time::Duration,
     /// `amf.ngap.removal_wait_ms` and `amf.ngap.backup_amf_name` (#2685).
@@ -883,6 +910,7 @@ impl AmfApp {
             ngap_event_rx: Some(rx),
             config_listen: ConfigListen::default(),
             ngap_sctp: None,
+            n2_external_protection: false,
             ng_setup_timeout: ngap_path::DEFAULT_NG_SETUP_TIMEOUT,
             removal: Removal::default(),
             sbi: nextgcore_core::sockaddr::SbiEndpoint {
@@ -980,6 +1008,11 @@ impl AmfApp {
             .map(NgapSctpYaml::resolve)
             .transpose()
             .map_err(|why| anyhow::anyhow!("{config_path}: {why}"))?;
+        self.n2_external_protection = amf_section
+            .ngap
+            .as_ref()
+            .and_then(|n| n.security.as_ref())
+            .is_some_and(|s| s.external_protection);
         self.ng_setup_timeout = ng_setup_timeout;
         self.removal = removal;
 
@@ -1458,6 +1491,9 @@ impl AmfApp {
         sctp_backend: ngap_path::SctpBackend,
     ) -> Result<()> {
         log::info!("Initializing NGAP server on {ngap_addr}...");
+        if let Some(warning) = n2_protection_warning(&ngap_addr, self.n2_external_protection) {
+            log::warn!("{warning}");
+        }
 
         let event_tx = self
             .ngap_event_tx
@@ -2251,6 +2287,43 @@ mod tests {
         assert_eq!(resolve("{setup_timeout_ms: 1001}").unwrap(), ms(1001));
         for bad in ["{setup_timeout_ms: 1000}", "{setup_timeout_ms: 0}"] {
             assert!(resolve(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// #2688: the warning is for a listener that others reach, unless the operator says that
+    /// something else protects N2.
+    #[test]
+    fn an_n2_that_nothing_protects_is_warned_about_2688() {
+        let warning =
+            |addr: &str, external| n2_protection_warning(&addr.parse().unwrap(), external);
+        for reachable in [
+            "0.0.0.0:38412",
+            "10.0.0.5:38412",
+            "[::]:38412",
+            "[fd00::5]:38412",
+        ] {
+            let text = warning(reachable, false).expect(reachable);
+            assert!(text.contains(reachable) && text.contains("IPsec"), "{text}");
+            assert_eq!(warning(reachable, true), None);
+        }
+        for local in ["127.0.0.1:38412", "[::1]:38412", "[::ffff:127.0.0.1]:38412"] {
+            assert_eq!(warning(local, false), None, "{local}");
+        }
+    }
+
+    #[test]
+    fn the_n2_protection_setting_is_read_and_a_misspelt_one_is_refused_2688() {
+        let external = |yaml: &str| {
+            let ngap: NgapYaml = serde_yaml::from_str(yaml).expect("parses");
+            ngap.security.is_some_and(|s| s.external_protection)
+        };
+        assert!(external("{security: {external_protection: true}}"));
+        assert!(!external("{security: {external_protection: false}}"));
+        assert!(!external("{security: {}}"));
+        assert!(!external("{}"));
+        for bad in ["{external_protecton: true}", "{mode: required}"] {
+            let yaml = format!("{{security: {bad}}}");
+            assert!(serde_yaml::from_str::<NgapYaml>(&yaml).is_err(), "{bad}");
         }
     }
 
