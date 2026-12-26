@@ -570,7 +570,7 @@ impl Updated {
 /// plane of PSI 1 is up, and it has no emergency session.
 #[derive(Default, Clone, Copy)]
 pub(super) struct Before {
-    no_am_data: bool,
+    pub(super) no_am_data: bool,
     pub(super) user_plane_down: bool,
     /// PSI 2 is on the emergency DNN.
     pub(super) emergency: bool,

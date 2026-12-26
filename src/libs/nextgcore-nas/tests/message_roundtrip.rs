@@ -481,6 +481,8 @@ fn gmm_registration_accept_full_ie_roundtrip() {
         }),
         pdu_session_status: Some(test_pdu_session_status()),
         pdu_session_reactivation_result: Some((1 << 1) | (1 << 9)),
+        pdu_session_reactivation_result_error_cause: Some(vec![1, 28, 9, 28]),
+        service_area_list: Some(vec![0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x01]),
         t3512_value: Some(GprsTimer3::new(GprsTimer3::UNIT_1_HOUR, 1)),
         t3502_value: Some(GprsTimer2::new(12)),
     }));
