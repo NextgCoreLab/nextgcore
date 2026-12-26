@@ -1877,7 +1877,7 @@ pub(crate) fn rfc3339_to_system_time(s: &str) -> Option<std::time::SystemTime> {
 /// | `CONNECTIVITY_STATE_REPORT` | `handle_service_request_nas`, `start_reachability_supervision` |
 /// | `LOSS_OF_CONNECTIVITY` | `process_reachability_timers`, `finish_deregistration` |
 /// | `COMMUNICATION_FAILURE_REPORT` | `handle_ue_context_release`, on an unexpected RAN Cause |
-/// | `SUBSCRIPTION_ID_CHANGE` / `_ADDITION` | `handle_create_ue_context`, the §5.2.2.2.3.1 takeover |
+/// | `SUBSCRIPTION_ID_CHANGE` / `_ADDITION` | `take_over_transferred_event_subscriptions`, the §5.2.2.2.3.1 takeover |
 /// | `PRESENCE_IN_AOI_REPORT` | `send_registration_accept` (first notification), `handle_handover_notify` (the IN/OUT transition) |
 /// | `UES_IN_AREA_REPORT` | `send_registration_accept`, `handle_handover_notify` |
 ///
@@ -5297,8 +5297,7 @@ async fn deliver_subscription_id_change(
 /// Take over a transferred event subscription and tell its consumer the new
 /// subscription ID (TS 29.518 §5.2.2.2.3.1, #397).
 ///
-/// Called from `handle_create_ue_context` (the N2 handover target) and, #1699, from
-/// `NgapServer::fetch_ue_context_from_old_amf` (the UEContextTransfer response of an
+/// Called from `NgapServer::fetch_ue_context_from_old_amf` (the UEContextTransfer response of an
 /// inter-AMF mobility registration, TS 23.502 §4.2.2.2.2 step 5), for each entry of
 /// the transferred
 /// `ueContext.eventSubscriptionList` (`TS29518_Namf_Communication.yaml:3050-3053`,
@@ -5316,7 +5315,7 @@ async fn deliver_subscription_id_change(
 ///
 /// Returns the number of subscriptions created, so the caller can log a count that
 /// reflects what happened rather than what was offered.
-pub(crate) fn take_over_transferred_event_subscriptions(
+pub fn take_over_transferred_event_subscriptions(
     ue_context_id: &str,
     supi: Option<&str>,
     ue_context: &Value,
@@ -8561,126 +8560,73 @@ fn create_transferred_ue_context(
 /// PUT /namf-comm/v1/ue-contexts/{ueContextId} —
 /// Namf_Communication_CreateUEContext (TS 29.518 §5.2.2.2.3.1).
 ///
-/// A source AMF that cannot serve the UE creates its context on this AMF during
-/// inter-NG-RAN N2 handover. Mandatory members are `ueContext`, `targetId`,
-/// `sourceToTargetData` and `pduSessionList`
-/// (`TS29518_Namf_Communication.yaml:3668-3672`).
-///
-/// On success: *"the target AMF shall respond with the status code '201 Created'...
-/// together with a HTTP Location header to provide the location of a newly created
-/// resource"* (`29518-k00.txt:2718-2721`), body a `UeContextCreatedData`, whose own
-/// required members are `ueContext`, `targetToSourceData` and `pduSessionList`
-/// (yaml:3701-3704).
-///
-/// `targetToSourceData` echoes the `sourceToTargetData` reference the consumer sent.
-/// The genuine article is the Target-to-Source Transparent Container the TARGET
-/// NG-RAN produces in a HandoverRequestAcknowledge, and no such exchange has
-/// happened at this point in the procedure — so the alternative to echoing is
-/// fabricating a RAN container, which would be decoded by the source gNB.
+/// A source AMF asks this one to prepare an N2 handover to a gNB served here. This AMF does
+/// not do that yet: it asks neither the target gNB nor the SMFs, so it has no
+/// Target-to-Source container and no Handover Command Transfer to answer with. A complete
+/// request is refused with HANDOVER_FAILURE and leaves nothing behind; the UE then stays with
+/// the source AMF (TS 23.502 §4.9.1.3.2).
 fn handle_create_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
-    let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(
+    let refused = match check_create_ue_context(request) {
+        Ok(()) => {
+            log::warn!("CreateUEContext refused: an N2 handover from another AMF is not supported");
+            send_error(
+                403,
+                "Forbidden",
+                "This AMF does not prepare an N2 handover for another AMF",
+                Some("HANDOVER_FAILURE"),
+            )
+        }
+        Err(refused) => {
+            log::debug!("[{ue_context_id}] CreateUEContext: malformed or not allowed");
+            *refused
+        }
+    };
+    ue_context_create_error(refused)
+}
+
+/// Whether `request` is from a caller this AMF takes requests of and has the members that
+/// `UeContextCreateData` requires.
+fn check_create_ue_context(request: &SbiRequest) -> Result<(), Box<SbiResponse>> {
+    nextgcore_sbi::owner_binding::owner_for_new_resource(
         request,
         "Namf_Communication CreateUEContext",
-    ) {
-        Ok(owner) => owner,
-        Err(refused) => return *refused,
-    };
-    let Some(body) = parse_json_body(request) else {
-        return malformed_body();
-    };
-
-    let Some(ue_context) = body.get("ueContext") else {
-        return mandatory_ie_missing("ueContext");
-    };
-    let Some(target_id) = body.get("targetId") else {
-        return mandatory_ie_missing("targetId");
-    };
-    // `NgRanTargetId` requires both members (yaml:3774-3776).
-    if target_id.get("ranNodeId").is_none() {
-        return mandatory_ie_missing("targetId.ranNodeId");
+    )?;
+    let body = parse_json_body(request).ok_or_else(malformed_body)?;
+    for member in [
+        "/ueContext",
+        "/targetId",
+        "/targetId/ranNodeId",
+        "/targetId/tai",
+        "/sourceToTargetData",
+        "/pduSessionList",
+    ] {
+        if body.pointer(member).is_none() {
+            let name = member[1..].replace('/', ".");
+            return Err(Box::new(mandatory_ie_missing(&name)));
+        }
     }
-    if target_id.get("tai").is_none() {
-        return mandatory_ie_missing("targetId.tai");
+    if body["pduSessionList"]
+        .as_array()
+        .is_none_or(|l| l.is_empty())
+    {
+        return Err(Box::new(mandatory_ie_incorrect(
+            "pduSessionList",
+            "must be an array with at least one entry",
+        )));
     }
-    let Some(source_to_target) = body.get("sourceToTargetData").cloned() else {
-        return mandatory_ie_missing("sourceToTargetData");
+    Ok(())
+}
+
+/// `refused` with its ProblemDetails in a `UeContextCreateError`, for the statuses that have
+/// one in the OpenAPI file of TS 29.518.
+fn ue_context_create_error(refused: SbiResponse) -> SbiResponse {
+    let problem = refused.http.content.as_deref().map(serde_json::from_str);
+    let (400 | 403 | 500, Some(Ok::<Value, _>(problem))) = (refused.status, problem) else {
+        return refused;
     };
-    let Some(pdu_session_list) = body.get("pduSessionList").and_then(Value::as_array) else {
-        return mandatory_ie_missing("pduSessionList");
-    };
-    // `minItems: 1` (yaml:3653).
-    if pdu_session_list.is_empty() {
-        return mandatory_ie_incorrect("pduSessionList", "must contain at least one entry");
-    }
-
-    // A context already held under this identity is a conflict, not a silent
-    // overwrite: overwriting would discard the MM state of a UE this AMF is serving.
-    if find_ue_by_context_id(ue_context_id).is_some() {
-        return send_error(
-            403,
-            "Forbidden",
-            &format!("A UE context already exists for '{ue_context_id}'"),
-            Some("CONTEXT_NOT_FOUND"),
-        );
-    }
-
-    let (ue, sessions) = match create_transferred_ue_context(
-        ue_context_id,
-        ue_context,
-        crate::context::PreparedByPeer {
-            operation: crate::context::PreparedBy::Create,
-            owner,
-            event_subscriptions: Vec::new(),
-        },
-    ) {
-        Ok(created) => created,
-        Err(resp) => return *resp,
-    };
-
-    let ue_sessions = {
-        let ctx = amf_self();
-        let Ok(guard) = ctx.read() else {
-            return send_error(500, "Internal Server Error", "context lock poisoned", None);
-        };
-        guard.sess_list_for_ue(ue.id)
-    };
-    let response_body = json!({
-        "ueContext": build_ue_context_json(&ue, &ue_sessions),
-        "targetToSourceData": source_to_target,
-        "pduSessionList": pdu_session_list,
-    });
-
-    // #397: the event-subscription takeover of §5.2.2.2.3.1. Done AFTER the context is
-    // published, because the subscriptions this creates are keyed to the UE and the
-    // first thing a consumer may do on hearing the new ID is GET the resource.
-    //
-    // Only CreateUEContext, not `/relocate`: §5.2.2.2.5.1's `UeContextRelocateData`
-    // carries a `ueContext` for a DIFFERENT purpose — the N26 EPS interworking case,
-    // where the peer is an MME with no Namf event subscriptions to hand over — and
-    // taking them over there would create subscriptions for a procedure the clause
-    // does not describe.
-    let subscriptions =
-        take_over_transferred_event_subscriptions(ue_context_id, ue.supi.as_deref(), ue_context);
-    let subscription_count = subscriptions.len();
-    if let Ok(guard) = amf_self().read() {
-        guard.amf_ue_with_mut(ue.id, |ue| {
-            if let Some(prepared) = ue.prepared_by_peer.as_mut() {
-                prepared.event_subscriptions = subscriptions;
-            }
-        });
-    }
-
-    log::info!(
-        "[{ue_context_id}] CreateUEContext: context created (ue_id={}, {sessions} session(s) \
-         recorded of {} offered, {subscription_count} event subscription(s) taken over)",
-        ue.id,
-        pdu_session_list.len()
-    );
-    let location = format!("/namf-comm/v1/ue-contexts/{ue_context_id}");
-    match SbiResponse::with_status(201).with_json_body(&response_body) {
-        Ok(resp) => resp.with_header("location", location),
-        Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
-    }
+    SbiResponse::with_status(refused.status)
+        .with_json_body(&json!({ "error": problem }))
+        .unwrap_or(refused)
 }
 
 /// POST /namf-comm/v1/ue-contexts/{ueContextId}/release —
@@ -16644,95 +16590,108 @@ mod tests {
         })
     }
 
-    /// #74 criterion 1: `PUT /namf-comm/v1/ue-contexts/{id}` (CreateUEContext)
-    /// creates a UE context that this AMF can afterwards RESOLVE.
-    ///
-    /// The router could not reach this operation at all before #74: the `namf-comm`
-    /// `ue-contexts` arm was guarded on `parts.len() >= 5` and a
-    /// `PUT .../ue-contexts/{id}` has FOUR segments, so every conformant
-    /// CreateUEContext fell through to the 404 arm.
-    ///
-    /// **The assertion is positive and on the store, not on the status code.** A
-    /// handler that answers 201 with a `Location` header and records nothing would
-    /// pass a routing test and fail every real handover, so what is asserted is that
-    /// `find_ue_by_context_id` — the resolver the whole Namf surface uses — returns
-    /// the created context afterwards, carrying the SUPI **and** the PEI the peer
-    /// sent. Those values exist nowhere else in the fixture, so they can only have
-    /// come through this handler.
-    ///
-    /// The second half pins the load-bearing detail #341 warns about: the resolver
-    /// reads `ue_store`, not `amf_ue_list`, so a create that only did `amf_ue_add`
-    /// would be correct-but-unreachable. Resolving by SUPI goes through the live
-    /// store and would fail on that mistake.
+    /// The context `body` would have here once CreateUEContext has prepared it, with its
+    /// event subscriptions.
+    fn prepare_ue_context(supi: &str, body: &Value) {
+        amf_context_init(64, 1024, 4096);
+        let (ue, _) = create_transferred_ue_context(
+            supi,
+            &body["ueContext"],
+            crate::context::PreparedByPeer {
+                operation: crate::context::PreparedBy::Create,
+                owner: Some(TEST_CONSUMER_1865.to_string()),
+                event_subscriptions: Vec::new(),
+            },
+        )
+        .map_err(|r| r.status)
+        .expect("prepared");
+        let subscriptions =
+            take_over_transferred_event_subscriptions(supi, Some(supi), &body["ueContext"]);
+        let ctx = amf_self();
+        let guard = ctx.read().expect("ctx lock");
+        guard.amf_ue_with_mut(ue.id, |ue| {
+            let prepared = ue.prepared_by_peer.as_mut().expect("prepared");
+            prepared.event_subscriptions = subscriptions;
+        });
+    }
+
+    fn create_request(supi: &str, body: &Value) -> SbiRequest {
+        SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
+            .with_json_body(body)
+            .expect("json")
+    }
+
+    /// The cause in a `UeContextCreateError`, which holds nothing else here.
+    fn create_error_cause(resp: &SbiResponse) -> String {
+        let body = body_json(resp);
+        assert_eq!(body.as_object().map(|o| o.len()), Some(1), "{body}");
+        assert_eq!(body["error"]["status"], resp.status, "{body}");
+        body["error"]["cause"].as_str().unwrap_or("").to_string()
+    }
+
+    /// #2823: no gNB and no SMF is asked, so the handover is refused (TS 29.518
+    /// §5.2.2.2.3.1 step 2b) and nothing of the request stays: no UE context, no RAN UE, no
+    /// session, no event subscription. A UE in service here under the identity is not touched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn create_ue_context_creates_a_context_this_amf_can_resolve() {
+    async fn create_ue_context_is_refused_and_leaves_nothing_2823() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
-
-        // A SUPI/PEI pair no sibling uses, so resolving them proves this handler ran.
         let supi = "imsi-001010000740010";
-        let pei = "imeisv-0000000000740010";
-        let ue_context_id = supi;
-
-        let req = SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{ue_context_id}"))
-            .with_json_body(&create_ue_context_body(supi, pei))
-            .expect("json");
-        let resp = namf_request_handler(req).await;
-
-        assert_eq!(
-            resp.status, 201,
-            "TS 29.518 §5.2.2.2.3.1 step 2a: \"the target AMF shall respond with the \
-             status code '201 Created'\""
-        );
-        assert!(
-            resp.http
-                .get_header("location")
-                .is_some_and(|l| l.contains(ue_context_id)),
-            "and \"together with a HTTP Location header to provide the location of a newly \
-             created resource\""
-        );
-        let body = body_json(&resp);
-        assert_eq!(
-            body["ueContext"]["supi"].as_str(),
-            Some(supi),
-            "the response carries the representation of the created UE Context \
-             (UeContextCreatedData requires `ueContext`)"
-        );
-        assert!(
-            body["targetToSourceData"].is_object(),
-            "UeContextCreatedData also REQUIRES targetToSourceData \
-             (TS29518_Namf_Communication.yaml:3701-3704)"
-        );
-        assert!(body["pduSessionList"].is_array(), "and pduSessionList");
-
-        // The point of the operation: the context EXISTS and is reachable.
-        let resolved = find_ue_by_context_id(ue_context_id).expect(
-            "the created UE context must be resolvable -- a 201 that records \
-                     nothing would pass a routing test and fail every real handover",
-        );
-        assert_eq!(
-            resolved.supi.as_deref(),
-            Some(supi),
-            "and it must carry the SUPI the peer sent: this value exists nowhere else in \
-             the fixture, so it can only have arrived through CreateUEContext"
-        );
-        assert_eq!(
-            resolved.pei.as_deref(),
-            Some(pei),
-            "and the rest of the transferred UeContext with it"
-        );
-        assert_eq!(
-            resolved.amf_ue_context_transfer_state,
-            UeContextTransferState::TransferNewAmf,
-            "the UE is recorded as transferred IN -- the new-AMF side of TS 29.518 §5.2.2.2.1"
-        );
-
-        // A second create under the same identity is a conflict, not a silent
-        // overwrite of a UE this AMF is serving.
-        let req = SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{ue_context_id}"))
-            .with_json_body(&create_ue_context_body(supi, pei))
-            .expect("json");
-        assert_eq!(namf_request_handler(req).await.status, 403);
+        let registered = "imsi-001010000282301";
+        let ue = setup_ue(registered, true, true);
+        setup_sess(&ue, 5);
+        let counts = || {
+            let ctx = amf_self();
+            let guard = ctx.read().expect("ctx lock");
+            let ues = [supi, registered].map(|s| guard.amf_ue_find_by_supi(s).is_some());
+            let subscriptions = [supi, registered].map(|s| {
+                guard
+                    .event_subscriptions_targeting_ue(Some(s), None, None)
+                    .len()
+            });
+            (
+                ues,
+                subscriptions,
+                guard.ran_ue_count(),
+                guard.sess_list_for_ue(ue.id).len(),
+            )
+        };
+        let before = counts();
+        assert_eq!((before.0, before.3), ([false, true], 1));
+        for id in [supi, registered, supi] {
+            let mut body = create_ue_context_body(id, "imeisv-0000000000740010");
+            body["ueContext"]["sessionContextList"] = json!([{
+                "pduSessionId": 6,
+                "smContextRef": "smctx-2823",
+                "sNssai": { "sst": 1 },
+                "dnn": "internet",
+                "accessType": "3GPP_ACCESS",
+            }]);
+            body["ueContext"]["eventSubscriptionList"] = json!([{
+                "eventList": [{ "type": "LOCATION_REPORT" }],
+                "eventNotifyUri": "http://127.0.0.1:9/notify/2823",
+                "notifyCorrelationId": "corr-2823",
+                "nfId": "3fa85f64-5717-4562-b3fc-2c963f662823",
+                "supi": id,
+            }]);
+            let resp = namf_request_handler(create_request(id, &body)).await;
+            assert_eq!(resp.status, 403);
+            assert_eq!(create_error_cause(&resp), "HANDOVER_FAILURE");
+            assert!(resp.http.get_header("location").is_none());
+            assert_eq!(counts(), before, "{id}");
+        }
+        // A caller whose certificate and token name two NFs is refused for that.
+        let mut two = create_request(supi, &create_ue_context_body(supi, "imeisv-1"));
+        two.peer_cert_nf_instance_id = Some("7d0f3c55-2823-4d2e-9f1b-000000000001".to_string());
+        two.peer_cert_nf_types = vec!["AMF".to_string()];
+        two.oauth2_subject = Some("7d0f3c55-2823-4d2e-9f1b-000000000002".to_string());
+        let resp = namf_request_handler(two).await;
+        assert_eq!(resp.status, 403);
+        assert_ne!(create_error_cause(&resp), "HANDOVER_FAILURE");
+        assert!(find_ue_by_context_id(supi).is_none());
+        let kept = find_ue_by_context_id(registered).expect("still in service");
+        assert_eq!(kept.id, ue.id);
+        assert_ne!(kept.pei.as_deref(), Some("imeisv-0000000000740010"));
     }
 
     /// CreateUEContext refuses a request missing any of the four members
@@ -16746,8 +16705,6 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
 
-        // Distinct from `create_ue_context_creates_a_context_this_amf_can_resolve`,
-        // which leaves its context in the process-global store.
         let supi = "imsi-001010000740011";
         let full = create_ue_context_body(supi, "imeisv-0000000000740011");
 
@@ -16767,7 +16724,7 @@ mod tests {
                 resp.status, 400,
                 "a CreateUEContext without `{missing}` must be refused"
             );
-            assert_eq!(problem_cause(&resp), "MANDATORY_IE_MISSING");
+            assert_eq!(create_error_cause(&resp), "MANDATORY_IE_MISSING");
         }
 
         // `pduSessionList` has `minItems: 1` (yaml:3653), so an empty array is a
@@ -16778,9 +16735,25 @@ mod tests {
             .with_json_body(&body)
             .expect("json");
         assert_eq!(
-            problem_cause(&namf_request_handler(req).await),
+            create_error_cause(&namf_request_handler(req).await),
             "MANDATORY_IE_INCORRECT"
         );
+
+        for member in ["ranNodeId", "tai"] {
+            let mut body = full.clone();
+            body["targetId"]
+                .as_object_mut()
+                .expect("object")
+                .remove(member);
+            let resp = namf_request_handler(create_request(supi, &body)).await;
+            assert_eq!(resp.status, 400, "{member}");
+            assert_eq!(create_error_cause(&resp), "MANDATORY_IE_MISSING");
+        }
+        let mut broken = create_request(supi, &full);
+        broken.http.content = Some("{".to_string());
+        let resp = namf_request_handler(broken).await;
+        assert_eq!(resp.status, 400);
+        assert_eq!(create_error_cause(&resp), "INVALID_MSG_FORMAT");
 
         // Nothing was created by any of the refusals.
         assert!(
@@ -16802,13 +16775,10 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // Distinct SUPI per the process-global note at the top of this section.
         let supi = "imsi-001010000740020";
-        let created = namf_request_handler(
-            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
-                .with_json_body(&create_ue_context_body(supi, "imeisv-0000000000740020"))
-                .expect("json"),
-        )
-        .await;
-        assert_eq!(created.status, 201);
+        prepare_ue_context(
+            supi,
+            &create_ue_context_body(supi, "imeisv-0000000000740020"),
+        );
         let ue = find_ue_by_context_id(supi).expect("created");
 
         assert!(
@@ -17245,13 +17215,10 @@ mod tests {
         let ue = setup_ue(registered, true, true);
         setup_sess(&ue, 5);
         let created = "imsi-001010000282502";
-        let resp = namf_request_handler(
-            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{created}"))
-                .with_json_body(&create_ue_context_body(created, "imeisv-0000000028250200"))
-                .expect("json"),
-        )
-        .await;
-        assert_eq!(resp.status, 201);
+        prepare_ue_context(
+            created,
+            &create_ue_context_body(created, "imeisv-0000000028250200"),
+        );
         let relocated = "imsi-001010000282503";
         let resp = namf_request_handler(relocate_request(relocated)).await;
         assert_eq!(resp.status, 201);
@@ -17307,13 +17274,7 @@ mod tests {
             "nfId": "3fa85f64-5717-4562-b3fc-2c963f662825",
             "supi": supi,
         }]);
-        let resp = namf_request_handler(
-            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
-                .with_json_body(&body)
-                .expect("json"),
-        )
-        .await;
-        assert_eq!(resp.status, 201);
+        prepare_ue_context(supi, &body);
         let subscriptions = || {
             amf_self()
                 .read()
@@ -21110,9 +21071,9 @@ mod tests {
     ///
     /// # What makes this assert the production site
     ///
-    /// The subscription arrives ONLY inside the CreateUEContext body and the
+    /// The subscription arrives ONLY inside the transferred UE context and the
     /// notification arrives at a server this test owns, so the assertion traverses the
-    /// real router arm, the real takeover and a real HTTP POST. Two endpoints are stood
+    /// real takeover and a real HTTP POST. Two endpoints are stood
     /// up, not one: asserting on the `subsChangeNotifyUri` sink proves §6.2.5.2.1's
     /// routing rule — *"this callback URI shall be the `subsChangeNotifyUri`... Otherwise
     /// ... the `eventNotifyUri`"* — rather than merely that something was delivered.
@@ -21260,13 +21221,7 @@ mod tests {
                 "nfId": "3fa85f64-5717-4562-b3fc-2c963f661641",
                 "supi": supi,
             }]);
-            let resp = namf_request_handler(
-                SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
-                    .with_json_body(&body)
-                    .expect("json"),
-            )
-            .await;
-            assert_eq!(resp.status, 201, "case {i}: the context is created");
+            prepare_ue_context(&supi, &body);
             let stored = {
                 let ctx = amf_self();
                 let guard = ctx.read().expect("ctx lock");
@@ -21285,7 +21240,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn create_ue_context_takes_over_subscriptions_and_fires_subscription_id_change() {
+    async fn a_prepared_ue_context_takes_over_subscriptions_and_fires_subscription_id_change() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
@@ -21310,16 +21265,7 @@ mod tests {
             "subsChangeNotifyCorrelationId": "corr-397-subs-change",
         }]);
 
-        let resp = namf_request_handler(
-            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
-                .with_json_body(&body)
-                .expect("json"),
-        )
-        .await;
-        assert_eq!(
-            resp.status, 201,
-            "CreateUEContext must succeed; the takeover runs on the created context"
-        );
+        prepare_ue_context(supi, &body);
 
         let (uri, posted) = tokio::time::timeout(Duration::from_secs(3), change_rx.recv())
             .await
@@ -21487,13 +21433,7 @@ mod tests {
             // NO `subsChangeNotifyCorrelationId`: the other branch of Table 6.2.6.2.4-1.
         }]);
 
-        let resp = namf_request_handler(
-            SbiRequest::put(format!("/namf-comm/v1/ue-contexts/{supi}"))
-                .with_json_body(&body)
-                .expect("json"),
-        )
-        .await;
-        assert_eq!(resp.status, 201);
+        prepare_ue_context(supi, &body);
 
         let (_, posted) = tokio::time::timeout(Duration::from_secs(3), change_rx.recv())
             .await
