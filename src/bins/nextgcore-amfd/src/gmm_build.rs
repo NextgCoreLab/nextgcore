@@ -615,6 +615,7 @@ pub fn build_registration_accept_for_sessions(
             allowed_nssai,
             // #1942, #2794: the S-NSSAIs that NSAC or the slice selection rejected.
             rejected_nssai: rejected_nssai(&amf_ue.rejected_nssai_in_plmn, &amf_ue.rejected_nssai),
+            configured_nssai: amf_ue.configured_nssai.as_ref().map(|c| c.to_nas()),
             network_feature_support,
             pdu_session_status: pdu_session_status.map(|psi| PduSessionStatus { length: 2, psi }),
             pdu_session_reactivation_result: reactivation_result,
@@ -626,6 +627,10 @@ pub fn build_registration_accept_for_sessions(
             service_area_list: crate::mobility_restrictions::service_area_list(amf_ue),
             t3512_value,
             t3502_value: None,
+            nssrg_information: amf_ue
+                .configured_nssai
+                .as_ref()
+                .and_then(|c| c.nssrg_information()),
         });
     Some(nextgcore_msg::build_5gmm_message(&msg).to_vec())
 }

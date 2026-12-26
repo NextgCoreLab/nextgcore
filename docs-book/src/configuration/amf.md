@@ -169,6 +169,17 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 
   With the `kernel` backend a gNB that keeps its association up but does not read holds nobody else (#2675). What its socket has no room for waits in the AMF. When more than 4 MiB wait, or when the gNB takes nothing for 30 s, its association is aborted, handled as lost, and counted in `amf_sctp_associations_not_reading_total`. The `userspace` backend has the same two limits. These limits cannot be configured either.
 
+## Slice groups and the Configured NSSAI (#3285, #3274)
+
+The subscription can put S-NSSAIs into groups (NSSRG, `subscribedNsSrgList` of the `additionalSnssaiData` in the am-data). Then the S-NSSAIs of the Allowed NSSAI have at least one group in common (TS 23.501 §5.15.12.1). The order in the UE's request decides which ones. One that does not fit is in no rejected list, since the UE can have it without the others.
+
+The Registration Accept has a new Configured NSSAI in two cases:
+
+- the NSSF was asked, because the UE requested a subscribed S-NSSAI that this AMF does not serve, and it answered with a `configuredNssai`;
+- the requested S-NSSAIs have no group in common. The AMF then makes it from the subscription.
+
+A UE that supports the groups (5GMM capability, NSSRG bit) gets every S-NSSAI and the groups of each. Another UE gets the default S-NSSAIs and those with all groups of the default ones, or every one when the UDM sends `suppressNssrgInd`. On the radio interface a group is a number from 0 to 255 (TS 24.501 §9.11.3.82), so **write the groups in the subscription as decimal numbers**. With another name the AMF still applies the group, but cannot tell it to the UE: it logs a warning, and configures the UE as one without support.
+
 ## Network Slice Admission Control (#1876)
 
 With an NSACF configured or discoverable, a registering UE is counted in on each Allowed S-NSSAI with Nnsacf_NSAC_NumOfUEsUpdate INCREASE, and counted out again with DECREASE (TS 23.502 §4.2.11.2). Before #1876 the AMF only ever sent the INCREASE.

@@ -11,6 +11,7 @@
 //! has no answer by then has failed.
 
 use super::*;
+use crate::configured_nssai::ConfiguredNssai;
 use crate::sbi_offload::SbiOutcome;
 use crate::sbi_path::{
     AusfAuthentication, AusfConfirmResponse, EapSessionAnswer, SbiError, SbiResult,
@@ -782,7 +783,7 @@ async fn complete_with_subscription(
 async fn select_slices(
     ue: &crate::context::AmfUe,
     supi: &str,
-    subscribed: &[crate::slice_selection::Subscribed],
+    subscription: &crate::slice_selection::Subscription,
     until: tokio::time::Instant,
     slices: &mut crate::slice_selection::Selection,
 ) -> std::result::Result<crate::nsac::Admitted, GmmCause> {
@@ -803,7 +804,9 @@ async fn select_slices(
     };
     let nf_id = amf_instance_id();
     let requested = &ue.requested_nssai;
+    let subscribed = &subscription.slices;
     *slices = crate::slice_selection::select(requested, subscribed, &supported, add_subscribed);
+    let knows_groups = ue.gmm_capability.nssrg;
     if !slices.rejected_in_area.is_empty() {
         // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does
         // not serve is the NSSF's to decide.
@@ -811,12 +814,16 @@ async fn select_slices(
         let answer = within(until, async {
             let service = crate::sbi_path::SbiServiceType::NnssfNsselection;
             let nssf = crate::sbi_path::producer(service).await?;
-            crate::slice_selection::ask_nssf(&nssf, &nf_id, requested, subscribed, &ue.nr_tai).await
+            crate::slice_selection::ask_nssf(&nssf, &nf_id, ue, subscription).await
         })
         .await;
         match answer {
             Ok(answer) => {
                 *slices = crate::slice_selection::apply_nssf(std::mem::take(slices), &answer);
+                // §5.15.5.2.1: the AMF provides the UE with the Configured NSSAI that the
+                // NSSF returns.
+                let configured = answer.configured;
+                slices.configured = ConfiguredNssai::for_ue(configured, subscription, knows_groups);
             }
             Err(e) => log::warn!(
                 "No slice selection from the NSSF ({e}): the requested S-NSSAIs that are not \
@@ -824,6 +831,10 @@ async fn select_slices(
                  goes on"
             ),
         }
+    }
+    if slices.configured.is_none() && !slices.no_common_group.is_empty() {
+        // §5.15.12.2: "the AMF assumes the UE configuration is not up-to-date".
+        slices.configured = ConfiguredNssai::of_subscription(subscription, knows_groups);
     }
     // TS 23.502 §4.12.2.3: an Emergency Registration is not subject to subscription
     // restrictions, so it is not refused for want of a subscribed slice.
@@ -889,9 +900,9 @@ async fn reselect_slices(
     udm: Option<(String, u16)>,
     until: tokio::time::Instant,
 ) -> Option<Box<Reselected>> {
-    let (subscribed, am_data, smf_select_data) = match &ue.am_data {
+    let (subscription, am_data, smf_select_data) = match &ue.am_data {
         Some(held) => (
-            crate::slice_selection::subscribed_from_json(&held["nssai"]),
+            crate::slice_selection::Subscription::from_json(&held["nssai"]),
             None,
             None,
         ),
@@ -910,7 +921,7 @@ async fn reselect_slices(
         }
     };
     let mut slices = crate::slice_selection::Selection::default();
-    let outcome = select_slices(&ue, &supi, &subscribed, until, &mut slices).await;
+    let outcome = select_slices(&ue, &supi, &subscription, until, &mut slices).await;
     Some(Box::new(Reselected {
         supi,
         access_type: nsac_access_type(ue.access_type),
@@ -1004,6 +1015,7 @@ impl NgapServer {
         ue.allowed_nssai = slices.allowed;
         ue.rejected_nssai = slices.rejected_in_area;
         ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
+        ue.configured_nssai = slices.configured;
         let reject = match outcome {
             Ok(admitted) => {
                 ue.slice_admission_granted = admitted.granted;
@@ -1031,6 +1043,7 @@ impl NgapServer {
                 allowed: Vec::new(),
                 rejected_in_plmn: std::mem::take(&mut ue.rejected_nssai_in_plmn),
                 rejected_in_area: std::mem::take(&mut ue.rejected_nssai),
+                ..Default::default()
             };
             left.allow_for_emergency(emergency_slice);
             ue.allowed_nssai = left.allowed;
@@ -1233,6 +1246,7 @@ impl NgapServer {
         state.amf_ue.allowed_nssai = slices.allowed;
         state.amf_ue.rejected_nssai = slices.rejected_in_area;
         state.amf_ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
+        state.amf_ue.configured_nssai = slices.configured;
         state.amf_ue.slice_admission_granted = admitted.granted;
         // #1942, TS 23.502 §4.2.11.2 / TS 24.501 §5.5.1.2.4: an S-NSSAI whose
         // maximum number of UEs is reached is rejected, and the registration goes
