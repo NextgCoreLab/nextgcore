@@ -9668,7 +9668,7 @@ mod tests {
         let supi = "imsi-001010000045971";
         let watch = nextgcore_core::test_log::watch(format!("[{supi}] UE policy delivery for"));
         let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(500));
-        let (udr, _nrf) = start_mock_udr_1597(status, serde_json::json!({})).await;
+        let (udr, _nrf) = start_mock_udr_1597(status.clone(), serde_json::json!({})).await;
         let resp = pcf_sbi_request_handler(make_request(
             "POST",
             "/npcf-ue-policy-control/v1/policies",
@@ -9694,6 +9694,11 @@ mod tests {
             ue_policy::context_ursp_for(supi).is_empty(),
             "no rule set was provisioned for the UE"
         );
+        // #2976: a UDR that does not know the subscriber has no policy for it. That is no outage.
+        assert!(sbi_path::pcf_udr_get_ue_policy_set(supi).await.is_err());
+        status.store(404, std::sync::atomic::Ordering::SeqCst);
+        let unknown = sbi_path::pcf_udr_get_ue_policy_set(supi).await;
+        assert_eq!(unknown.expect("404 is an answer"), None);
         udr.stop().await.ok();
     }
 

@@ -854,13 +854,14 @@ pub async fn process_amf_registration(
     // monitoring it get a ModificationNotification and EE subscribers get a
     // MonitoringReport. Queued here, after the UDR write it reports; the
     // operation does not wait for the consumers (#2776).
-    crate::notify::notify_ue_context_change(
+    crate::notify::notify_amf_registration(
         supi,
         if is_update {
             crate::notify::UeContextEvent::AmfContextUpdated
         } else {
             crate::notify::UeContextEvent::AmfRegistered
         },
+        body,
     )
     .await;
 
@@ -3531,6 +3532,75 @@ mod tests {
                 context.ee_subscription_remove(&sub.id);
             }
         }
+    }
+
+    /// #2791: a registration of a UE that is not reachable is not reported as reachability;
+    /// the change of the AMF context is told as ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreachable_ue_is_not_reported_as_reachable_2791() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        crate::udm_context_init(1024, 4096);
+        let (server, uri, seen) = ee_stub().await;
+        for (n, (indicated, reported_too)) in [
+            (None, true),
+            (Some("REACHABLE"), true),
+            (Some("NOT_REACHABLE"), false),
+            (Some("UNKNOWN"), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let supi = format!("imsi-00101000002791{n}");
+            {
+                let ctx = udm_self();
+                let context = ctx.read().expect("context");
+                context.sdm_subscription_insert(crate::context::UdmSdmSubscription::for_supi(
+                    &supi,
+                    Some("nf-1".to_string()),
+                    Some(uri.clone()),
+                    vec![format!("/nudm-sdm/v2/{supi}/ue-context-in-amf-data")],
+                ));
+                let config = json!({ "1": { "eventType": "UE_REACHABILITY_FOR_DATA" } });
+                let body = json!({ "callbackReference": uri, "monitoringConfigurations": config });
+                context.ee_subscription_insert(crate::context::UdmEeSubscription::for_ue(
+                    &supi,
+                    uri.clone(),
+                    body.to_string(),
+                ));
+            }
+            let mut body = valid_amf_body();
+            if let Some(indicated) = indicated {
+                body["ueReachableInd"] = json!(indicated);
+            }
+            let client = UdrClient::Mock(Arc::new(MockUdr::new()));
+            let resp = process_amf_registration(&supi, &body, &client, UecmAccess::ThreeGpp).await;
+            assert_eq!(resp.status, 201);
+            let expected = 1 + usize::from(reported_too);
+            for _ in 0..100 {
+                if posts(&seen) >= expected {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // A window for one too many.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(posts(&seen), expected, "{indicated:?}");
+            assert_eq!(
+                reported(&seen).len(),
+                usize::from(reported_too),
+                "{indicated:?}"
+            );
+            seen.lock().expect("sink").clear();
+            let ctx = udm_self();
+            let context = ctx.read().expect("context");
+            for sub in context.sdm_subscriptions_for_supi(&supi) {
+                context.sdm_subscription_remove(&sub.id);
+            }
+            for sub in context.ee_subscriptions_for_supi(&supi) {
+                context.ee_subscription_remove(&sub.id);
+            }
+        }
+        server.stop().await.expect("stop");
     }
 
     /// A loopback stub consumer recording every body POSTed to it. The server is
