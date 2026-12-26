@@ -190,6 +190,51 @@ async fn a_message_larger_than_the_receive_buffer_is_reassembled() {
     }
 }
 
+/// `max_associations` holds here as in the userspace backend. One more is aborted and counted,
+/// and an end gives the place back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_association_too_many_is_aborted() {
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let config = SctpServerConfig {
+        max_associations: 2,
+        ..SctpServerConfig::default()
+    };
+    let mut server = KernelSctpServer::bind(bind, config).await.expect("bind");
+    let addr = server.local_addr();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    server.set_event_sender(tx);
+    let connect = || async move {
+        let connecting = tokio::task::spawn_blocking(move || KernelSctpSocket::client(addr, None));
+        connecting.await.unwrap()
+    };
+
+    let first = connect().await.expect("the first");
+    let _second = connect().await.expect("the second");
+    for _ in 0..2 {
+        let event = next_event(&mut rx).await;
+        assert!(matches!(event, ServerEvent::NewAssociation { .. }));
+    }
+    assert_eq!(server.refusals().handshakes, 0);
+    // The kernel answers the handshake before the server sees it, so this one may connect.
+    let _third = connect().await;
+    let refused = async {
+        while server.refusals().handshakes < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(5), refused);
+    refused.await.expect("refused in time");
+    assert!(rx.try_recv().is_err(), "nothing was reported");
+
+    drop(first);
+    let event = next_event(&mut rx).await;
+    assert!(matches!(event, ServerEvent::AssociationClosed { .. }));
+    let _fourth = connect().await.expect("the place is free");
+    let event = next_event(&mut rx).await;
+    assert!(matches!(event, ServerEvent::NewAssociation { .. }));
+    assert_eq!(server.refusals().handshakes, 1);
+}
+
 /// #1297: a peer's ABORT reaches the server first as an `SCTP_ASSOC_CHANGE` /
 /// `SCTP_COMM_LOST` notification. The notification types are
 /// `SCTP_SN_TYPE_BASE + n` in `<linux/sctp.h>` (`SCTP_ASSOC_CHANGE` is 0x8001), so

@@ -85,8 +85,9 @@ pub struct SctpServerConfig {
     /// When a peer that stopped answering is given up. The userspace backend applies it;
     /// the kernel backend uses the host's `net.sctp` settings.
     pub failure_detection: FailureDetection,
-    /// How many associations the userspace backend holds at once (#2674). The handshake of
-    /// one more is answered with an ABORT, "Out of Resource".
+    /// How many associations are held at once (#2674). The handshake of one more is answered
+    /// with an ABORT, by the userspace backend with "Out of Resource". The kernel backend
+    /// completes the handshake first, and counts associations that it has not reported too.
     pub max_associations: u32,
 }
 

@@ -196,6 +196,8 @@ impl SbcapServer {
             let sctp = nextgcore_sctp::SctpServerConfig {
                 ppid: SBCAP_PPID,
                 max_message_size: SBCAP_MAX_MESSAGE as u32,
+                // `Admission` below has the limit.
+                max_associations: u32::MAX,
                 ..Default::default()
             };
             let mut server = nextgcore_sctp::KernelSctpServer::bind(config.server, sctp)

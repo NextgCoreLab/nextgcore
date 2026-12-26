@@ -808,6 +808,24 @@ pub fn set_sctp_refusals(n: nextgcore_sctp::Refusals) {
     NOT_READING.store(n.not_reading, Ordering::Relaxed);
 }
 
+/// By [`N2_DTLS_RESULTS`].
+static N2_DTLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const N2_DTLS_RESULTS: [&str; 4] = ["dtls", "without_dtls", "limit", "failed"];
+static N2_IDENTITY_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Publish what became of the associations of a server with DTLS (#2688): under DTLS, without
+/// it, over the limit of handshakes, ended before the handshake did.
+pub(crate) fn set_n2_dtls(counts: [u64; 4]) {
+    for (metric, n) in N2_DTLS.iter().zip(counts) {
+        metric.store(n, Ordering::Relaxed);
+    }
+}
+
+/// Count an NG Setup refused because the certificate does not allow the gNB ID (#2688).
+pub(crate) fn count_n2_identity_refused() {
+    N2_IDENTITY_REFUSED.fetch_add(1, Ordering::Relaxed);
+}
+
 static NG_SETUP_NONE: AtomicU64 = AtomicU64::new(0);
 static NG_SETUP_REFUSED: AtomicU64 = AtomicU64::new(0);
 static NG_SETUP_ADDITIONAL: AtomicU64 = AtomicU64::new(0);
@@ -1034,6 +1052,27 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "counter",
         "SCTP associations aborted because the gNB did not take what the AMF sent",
         NOT_READING.load(Ordering::Relaxed) as i64,
+    );
+
+    write_header(
+        out,
+        "amf_n2_dtls_associations_total",
+        "counter",
+        "SCTP associations of gNBs while amf.ngap.security.mode is not off, by what became of them",
+    );
+    for (result, n) in N2_DTLS_RESULTS.iter().zip(&N2_DTLS) {
+        let _ = writeln!(
+            out,
+            "amf_n2_dtls_associations_total{{result=\"{result}\"}} {}",
+            n.load(Ordering::Relaxed)
+        );
+    }
+    write_metric(
+        out,
+        "amf_n2_identity_refused_total",
+        "counter",
+        "NG Setups refused because amf.ngap.security does not allow the gNB ID on that association",
+        N2_IDENTITY_REFUSED.load(Ordering::Relaxed) as i64,
     );
 
     write_metric(

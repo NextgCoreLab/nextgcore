@@ -1,6 +1,6 @@
 //! DTLS over the kernel's SCTP (RFC 6083): carries out the [`Step`]s of a [`Session`].
 //!
-//! A [`Link`] is one association on either side. The AMF's are driven by
+//! A `Link` is one association on either side. The AMF's are driven by
 //! [`KernelSctpServer`](crate::KernelSctpServer), a gNB has a [`DtlsAssociation`].
 //!
 //! The kernel delivers nothing under a key that it does not have, and does not acknowledge it
