@@ -152,6 +152,11 @@ pub fn rfsp(ue: &AmfUe) -> Option<u16> {
     decided.or_else(|| rfsp_index(&ue.am_data.as_ref()?["rfspIndex"]))
 }
 
+/// What the NG-RAN node gets for the UE: the RFSP index and the UE-AMBR in use.
+pub(crate) fn for_gnb(ue: &AmfUe) -> (Option<u16>, Bitrate) {
+    (rfsp(ue), ue.ue_ambr.clone())
+}
+
 /// The service area restriction that the PCF decided on.
 pub(crate) fn service_area(ue: &AmfUe) -> Option<&Value> {
     ue.am_policy.as_ref()?.service_area.as_ref()

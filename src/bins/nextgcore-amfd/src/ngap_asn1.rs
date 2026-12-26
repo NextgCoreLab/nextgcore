@@ -968,6 +968,9 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
     // #235 the codec encodes a value past the root as an extension value --
     // valid ASN.1, but the extension marker is for later releases and none
     // defines a bit rate past 4 Tbit/s. Refuse it here, as before.
+    // "This IE shall be present if the PDU Session Resource Setup List IE is present"
+    // (§9.2.2.1, C-ifPDUsessionResourceSetup).
+    let ue_ambr = ue_ambr.or((!sessions.is_empty()).then_some(NO_UE_AMBR));
     if let Some((dl, ul)) = ue_ambr {
         if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE {
             log::error!(
@@ -7087,6 +7090,10 @@ pub const MAX_QFI: u8 = 63;
 /// The largest Bit Rate TS 38.413 §9.3.1.4 defines (bit/s): BitRate is
 /// INTEGER (0..4000000000000, ...), and no release defines an extension value.
 pub const MAX_BIT_RATE: u64 = 4_000_000_000_000;
+
+/// The UE-AMBR (downlink, uplink) for a UE that has none, subscribed or authorised, where the
+/// message needs one: the highest value, which limits nothing.
+pub const NO_UE_AMBR: (u64, u64) = (MAX_BIT_RATE, MAX_BIT_RATE);
 
 /// Build an APER-encoded PDUSessionResourceSetupRequestTransfer
 /// (TS 38.413 Section 9.3.4.1) carrying the UPF N3 tunnel endpoint.
@@ -16705,6 +16712,58 @@ mod object_set_conformance_tests {
                     &[115, 103],
                 );
             }
+        }
+    }
+
+    /// "This IE shall be present if the PDU Session Resource Setup List IE is present"
+    /// (TS 38.413 §9.2.2.1).
+    #[test]
+    fn a_context_setup_with_a_session_always_has_a_ue_ambr_2832() {
+        use ngap_gen::InitialContextSetupRequestProtocolIEs_EntryValue as Ie;
+        let ctx = create_test_context();
+        let session = CxtReqSession {
+            pdu_session_id: 5,
+            s_nssai: crate::context::SNssai { sst: 1, sd: None },
+            transfer: vec![0x00],
+        };
+        let given = (1_000_000, 500_000);
+        for (ue_ambr, sessions, wanted) in [
+            (None, vec![session.clone()], Some(NO_UE_AMBR)),
+            (Some(given), vec![session], Some(given)),
+            (None, vec![], None),
+        ] {
+            let pdu = build_initial_context_setup_request_with_sessions_asn1(
+                &ctx,
+                1,
+                2,
+                &[crate::context::SNssai { sst: 1, sd: None }],
+                &crate::context::UeSecurityCapability::default(),
+                &[0x11; 32],
+                None,
+                ue_ambr,
+                None,
+                &sessions,
+            )
+            .expect("encodes");
+            let Ok(ngap_gen::NGAP_PDU::InitiatingMessage(m)) = nextgcore_ngap_gen::decode(&pdu)
+            else {
+                panic!("not an initiating message");
+            };
+            let ngap_gen::InitiatingMessageValue::Id_InitialContextSetup(request) = m.value else {
+                panic!("not an INITIAL CONTEXT SETUP REQUEST");
+            };
+            let sent = request
+                .protocol_i_es
+                .0
+                .into_iter()
+                .find_map(|ie| match ie.value {
+                    Ie::Id_UEAggregateMaximumBitRate(v) => Some((
+                        v.ue_aggregate_maximum_bit_rate_dl.0,
+                        v.ue_aggregate_maximum_bit_rate_ul.0,
+                    )),
+                    _ => None,
+                });
+            assert_eq!(sent, wanted);
         }
     }
 

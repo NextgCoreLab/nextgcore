@@ -9551,6 +9551,7 @@ impl NgapServer {
         {
             return Ok(());
         }
+        self.end_policies_of_emergency_registered(amf_ue_ngap_id);
         let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
             return Ok(());
         };
@@ -10252,6 +10253,10 @@ impl NgapServer {
                  Registration Accept has egressed; the PCF would deliver URSP first (#91)"
             );
             return UePolicyCreate::Skipped("Registration Accept not yet sent");
+        }
+        // TS 23.502 §4.12.2.3: not required for an Emergency Registration.
+        if self.is_emergency_registered(amf_ue_ngap_id, state.amf_ue.registration_type) {
+            return UePolicyCreate::Skipped("registered for emergency services");
         }
         let Some(supi) = state.amf_ue.supi.clone() else {
             return UePolicyCreate::Skipped("no SUPI");
@@ -21610,9 +21615,12 @@ impl NgapServer {
             amf_ue_ngap_id: required.amf_ue_ngap_id,
             handover_type: required.handover_type,
             cause: required.cause,
-            ue_ambr: crate::ngap_types::UeAmbrInfo {
-                dl: state.amf_ue.ue_ambr.downlink.max(1),
-                ul: state.amf_ue.ue_ambr.uplink.max(1),
+            ue_ambr: match (state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink) {
+                (0, 0) => crate::ngap_types::UeAmbrInfo {
+                    dl: crate::ngap_asn1::NO_UE_AMBR.0,
+                    ul: crate::ngap_asn1::NO_UE_AMBR.1,
+                },
+                (dl, ul) => crate::ngap_types::UeAmbrInfo { dl, ul },
             },
             ue_security_capabilities: ue_caps_to_ngap_for_ue(&state.amf_ue),
             security_context: crate::ngap_types::SecurityContext {
@@ -38408,6 +38416,21 @@ mod tests {
         let g::InitiatingMessageValue::Id_HandoverResourceAllocation(request) = m.value else {
             panic!("not a HandoverRequest");
         };
+        // The UE has no UE-AMBR, and the IE is mandatory: no limit, and not the lowest one.
+        let ambr = request
+            .protocol_i_es
+            .0
+            .iter()
+            .find_map(|ie| match &ie.value {
+                g::HandoverRequestProtocolIEs_EntryValue::Id_UEAggregateMaximumBitRate(v) => {
+                    Some((
+                        v.ue_aggregate_maximum_bit_rate_dl.0,
+                        v.ue_aggregate_maximum_bit_rate_ul.0,
+                    ))
+                }
+                _ => None,
+            });
+        assert_eq!(ambr, Some(crate::ngap_asn1::NO_UE_AMBR));
         let slices: Vec<(u8, Vec<u8>, Option<Vec<u8>>)> = request
             .protocol_i_es
             .0

@@ -7,7 +7,7 @@ use super::handler_tests::{
 use super::integrity_failure_tests::PcfEnv;
 use super::slice_selection_tests::{stand_in, NssfEnv, Serves};
 use super::*;
-use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
+use crate::gmm_build::registration_type::{EMERGENCY, INITIAL, MOBILITY_UPDATING};
 use crate::namf_server::test_namf_request_handler as namf;
 use nextgcore_ngap_gen::generated as g;
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
@@ -308,6 +308,93 @@ async fn a_registration_uses_what_the_pcf_decides_2832() {
         }
         server.forget_ue(id);
     }
+}
+
+/// A UE has the association for as long as it is registered normally: a registration for
+/// emergency services ends it at the PCF, an update leaves it so, and the next normal
+/// registration creates one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_association_is_for_a_normally_registered_ue_only_2832() {
+    let (_pcf, port, mut rx) = pcf(decision(), json!({})).await;
+    let _locks = locks(port).await;
+    let am_data = json!({
+        "rfspIndex": 9,
+        "subscribedUeAmbr": { "downlink": "2 Mbps", "uplink": "1 Mbps" },
+    });
+    let data = json!({ "defaultSingleNssais": [{ "sst": 1 }], "amData": am_data });
+    let (_nf, udm, _) = stand_in(data, None).await;
+    let _nssf = NssfEnv::set(udm);
+    let _guamis = super::serve_only_local_guami();
+    let _serves = Serves::set(&[SNssai { sst: 1, sd: None }]);
+    let mut server = capturing_ngap_server().await;
+    server.udm_override = Some(("127.0.0.1".to_string(), udm));
+    let id = 2_832_601u64;
+    let supi = registered_ue(&mut server, id, 86);
+    server.ue_auth_state.with_mut(id, |s| {
+        s.ue_policy_association_id = Some("ue-1".to_string());
+        s.amf_ue.ue_policy_association.id = Some("ue-1".to_string());
+        for held in [
+            &mut s.amf_ue.policy_association,
+            &mut s.amf_ue.ue_policy_association,
+        ] {
+            held.pcf = Some(("127.0.0.1".to_string(), port));
+        }
+        s.amf_ue.requested_nssai = vec![SNssai { sst: 1, sd: None }];
+    });
+    assert_eq!(notify(&supi, "update", decision()).await, 204);
+    process(&mut server).await;
+    assert_eq!(sent(&mut server).1, [(Some(7), Some(DECIDED))]);
+
+    let held_policy = format!("{POLICIES}/am-1");
+    let steps = [
+        (EMERGENCY, vec![&held_policy[..]], false),
+        (MOBILITY_UPDATING, vec![], false),
+        (INITIAL, vec![POLICIES], true),
+        (EMERGENCY, vec![&held_policy[..]], false),
+    ];
+    for (n, (kind, wanted, holds)) in steps.into_iter().enumerate() {
+        let what = format!("step {n}, type {kind}");
+        if kind == EMERGENCY {
+            server.emergency.handle_emergency_registration(id, true);
+        }
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.registration_type = kind;
+            s.retx = None;
+        });
+        let _ = server.complete_registration(ASSOC, id, 86).await;
+        server.settle_steps().await;
+        process(&mut server).await;
+
+        let mut seen = Vec::new();
+        while let Ok((path, _)) = rx.try_recv() {
+            seen.push(path);
+        }
+        assert_eq!(seen, wanted, "{what}");
+        let ue = server.ue_auth_state.get(id).expect("the UE");
+        assert_eq!(ue.policy_association_id.is_some(), holds, "{what}");
+        assert_eq!(ue.amf_ue.policy_association.id.is_some(), holds, "{what}");
+        assert_eq!(ue.amf_ue.am_policy.is_some(), holds, "{what}");
+        assert_eq!(ue.ue_policy_association_id.is_some(), holds, "{what}");
+        let emergency = server.emergency.emergency_context(id).is_some();
+        assert_eq!(emergency, !holds, "{what}");
+        let (nas, gnb) = sent(&mut server);
+        assert!(
+            nas.iter()
+                .any(|m| m[2] == message_type::REGISTRATION_ACCEPT),
+            "{what}: {nas:x?}"
+        );
+        let in_use = if holds {
+            (Some(7), Some(DECIDED))
+        } else {
+            (Some(9), Some(SUBSCRIBED))
+        };
+        // The gNB has them from the step before.
+        if n != 1 {
+            assert_eq!(gnb.last(), Some(&in_use), "{what}");
+        }
+        assert_eq!(crate::am_policy::rfsp(&ue.amf_ue), in_use.0, "{what}");
+    }
+    server.forget_ue(id);
 }
 
 /// An UpdateNotify reaches the gNB and the UE at once when it is connected; when the policy
