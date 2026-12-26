@@ -17,7 +17,7 @@ use crate::peer_amf::ReceivedSecurity;
 pub(crate) const PREPARATION_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// How much longer the HTTP request waits than the NGAP task, which answers within its limit.
-const ANSWER_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const ANSWER_MARGIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A UE that another AMF hands over. No `Debug`: it has the keys.
 pub(crate) struct Arrival {
@@ -438,7 +438,7 @@ fn handover_failure(why: &str, cause: Cause) -> SbiResponse {
 }
 
 /// `NgApCause` (TS 29.571): the group in the order of the CHOICE, and the value in it.
-fn cause_json(cause: Cause) -> Value {
+pub(super) fn cause_json(cause: Cause) -> Value {
     let (group, value) = match cause {
         Cause::RadioNetwork(c) => (0, c as i64),
         Cause::Transport(c) => (1, c as i64),
@@ -451,7 +451,7 @@ fn cause_json(cause: Cause) -> Value {
 
 /// The reverse of [`cause_json`]. A value that this AMF does not know is unspecified in its
 /// group.
-fn cause_from_json(cause: &Value) -> Option<Cause> {
+pub(super) fn cause_from_json(cause: &Value) -> Option<Cause> {
     use crate::ngap_types::{CauseMisc, CauseNas, CauseProtocol, CauseTransport};
     let value = i64::try_from(cause["value"].as_u64()?).ok()?;
     Some(match cause["group"].as_u64()? {

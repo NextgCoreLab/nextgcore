@@ -101,6 +101,8 @@ pub(crate) enum SbiOutcome {
     ArrivedSubscription(crate::ngap_path::ue_context_takeover::ArrivedSubscription),
     /// #3398: the UDM's answer to an SDM subscription made after the registration.
     LateSdmSubscription(crate::ngap_path::sdm_subscription::LateSdmSubscription),
+    /// The NRF or the other AMF answered about a UE that is handed over to another AMF.
+    Departure(Box<crate::ngap_path::departure::DepartureNews>),
     /// #1185 review M1: whose a UE's stored record is, before a local deregistration.
     DeregOwner(crate::ngap_path::ue_context_takeover::DeregOwnerAnswer),
     /// #1642: the PCF accepted a policy association's re-issued, tokened
