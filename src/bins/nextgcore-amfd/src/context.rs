@@ -5209,6 +5209,9 @@ pub struct AmfUe {
     /// The policy of the PCF's AM policy association (`policy_association`). `None` without
     /// one, or for a context restored from a record without it.
     pub am_policy: Option<Box<crate::am_policy::AmPolicy>>,
+    /// The tracking areas that the AMF assigned to the UE's limited allowed area since its
+    /// initial registration (TS 23.501 §5.3.4.1.2).
+    pub assigned_tacs: Vec<u32>,
     /// #1518: the secret each PDU session's `smContextStatusUri` token is derived
     /// from ([`crate::sbi_path::sm_context_status_token`]), one token per PSI, so the
     /// SMF of one session cannot notify about another. Minted with the UE context
@@ -5549,6 +5552,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("steering", &self.steering);
         d.field("smf_select_data", &self.smf_select_data.is_some());
         d.field("am_policy", &self.am_policy);
+        d.field("assigned_tacs", &self.assigned_tacs);
         d.field(
             "sm_context_status_key",
             &redacted(&self.sm_context_status_key),
@@ -6081,6 +6085,7 @@ impl AmfUe {
             steering: None,
             smf_select_data: None,
             am_policy: None,
+            assigned_tacs: Vec::new(),
             sm_context_status_key: Some(uuid::Uuid::new_v4().simple().to_string()),
             pre_1518_callbacks: false,
             nas: NasState::default(),

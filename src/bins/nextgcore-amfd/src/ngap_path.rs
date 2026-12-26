@@ -2284,14 +2284,14 @@ impl UeNasContext {
 
     /// #1641: the UE's reachability state (TS 29.518 §5.3.1): `UNREACHABLE` once
     /// the mobile reachable timer expired in CM-IDLE, or for a deregistered UE;
-    /// otherwise `REACHABLE`, idle within the timer included (§5.3.1 NOTE 4).
+    /// otherwise `REACHABLE`, idle within the timer included (§5.3.1 NOTE 4), or, in a
+    /// non-allowed area, `REGULATORY_ONLY`.
     pub(crate) fn reachability_state(&self) -> &'static str {
-        if !self.cm_idle && self.is_bound() {
-            "REACHABLE"
-        } else if !self.registered || self.mobile_reachable_expired {
+        let is_connected = !self.cm_idle && self.is_bound();
+        if !is_connected && (!self.registered || self.mobile_reachable_expired) {
             "UNREACHABLE"
         } else {
-            "REACHABLE"
+            crate::namf_server::reachable_state(&self.amf_ue)
         }
     }
 
@@ -16953,6 +16953,7 @@ impl NgapServer {
                 Some(then) => crate::context::LocationChange::between(then, &now),
             };
             state.location_evaluated = Some(now.clone());
+            crate::mobility_restrictions::note_visit(&mut state.amf_ue);
             let report = crate::am_policy::observe(&mut state.amf_ue);
             evaluated = Some((state.amf_ue.clone(), change, now, report));
         });
@@ -16961,6 +16962,7 @@ impl NgapServer {
                 crate::am_policy::spawn_report(&amf_ue, report);
             }
             crate::namf_server::fire_location_change_report(&amf_ue, change, &now);
+            crate::namf_server::fire_area_reachability(&amf_ue);
         }
     }
 
@@ -29228,6 +29230,8 @@ mod tests {
     /// #2797: the SBI calls of a registration, off the NGAP task.
     mod registration_steps_tests;
     mod reject_path_tests;
+    /// #3474: a UE in a non-allowed area, and a change of what restricts it.
+    mod restricted_service_tests;
     /// #3281: the SBI Message Priority of the requests of a UE's procedures.
     mod sbi_priority_tests;
     /// #2931: the SCP finds the AUSF, the UDM and the NSSF.
