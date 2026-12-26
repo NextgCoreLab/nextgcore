@@ -8,6 +8,7 @@
 
 pub mod am_policy; // the AM policy of the PCF (TS 29.507)
 pub mod amf_sm;
+pub mod configured_nssai;
 pub mod congestion; // NAS-level congestion control posture (TS 24.501 §5.3.5)
 pub mod context;
 pub mod deferred_location; // #3386: deferred 5GC-MT-LR (TS 23.273 §6.3.1, §6.3.3)
@@ -2047,7 +2048,9 @@ pub async fn run() -> Result<()> {
 
     // Discover AUSF and SMF from NRF
     if sbi_path::found_by_the_scp(sbi_path::SbiServiceType::NausfAuth).is_some() {
-        log::info!("the SCP discovers the AUSF, the UDM and the NSSF");
+        log::info!(
+            "the SCP discovers the AUSF, the UDM and the NSSF, and the SMF and the PCF of a UE"
+        );
     } else if let Err(e) = sbi_path::amf_nrf_discover("AUSF", "nausf-auth").await {
         log::warn!("AUSF discovery failed (will retry on demand): {e}");
     }

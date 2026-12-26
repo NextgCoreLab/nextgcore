@@ -1,4 +1,5 @@
-//! The UE IPv4 address pools of `smf.session` (#2669).
+//! The UE IPv4 address pools of `smf.session` (#2669); its IPv6 subnets are in
+//! [`crate::ipv6_pools`].
 //!
 //! Each entry is one subnet, for one DNN, one S-NSSAI, both, or for every session that no
 //! other entry names. A session takes its address from the entries that name it most
@@ -14,6 +15,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::event_exposure::same_dnn;
+use crate::ipv6_pools::Ipv6PoolConfig;
 use crate::session_extensions::Ipv4Pool;
 
 /// One entry of `smf.session`. An unknown key fails the start, so none is ignored without
@@ -105,37 +107,64 @@ impl std::fmt::Display for PoolConfig {
     }
 }
 
-/// Check `smf.session`. The IPv6 subnets are checked too, but not used yet.
-pub fn parse(entries: &[SessionYaml]) -> Result<Vec<PoolConfig>, String> {
-    let mut pools: Vec<PoolConfig> = Vec::new();
+/// The checked entries of `smf.session`.
+pub type Pools = (Vec<PoolConfig>, Vec<Ipv6PoolConfig>);
+
+/// Check `smf.session`. Without `ipv6` no DNN has IPv6 sessions, and an IPv6 subnet is only
+/// looked at.
+pub fn parse(entries: &[SessionYaml], ipv6: bool) -> Result<Pools, String> {
+    let (mut v4, mut v6): Pools = Default::default();
     for entry in entries {
-        let Some(pool) = parse_entry(entry).map_err(|e| format!("'{}': {e}", entry.subnet))? else {
+        if !ipv6 && is_ipv6(entry) {
             log::info!(
-                "smf.session: the IPv6 subnet {} is not used, the SMF gives out IPv4 addresses",
+                "smf.session: the IPv6 subnet {} is not used, as no entry of \
+                 smf.pdu_session_types allows IPv6",
                 entry.subnet
             );
             continue;
-        };
-        if let Some(other) = pools.iter().find(|p| p.overlaps(&pool)) {
-            return Err(format!("{pool} overlaps {other}"));
         }
-        pools.push(pool);
+        match parse_entry(entry).map_err(|e| format!("'{}': {e}", entry.subnet))? {
+            Entry::V4(pool) => {
+                if let Some(other) = v4.iter().find(|p| p.overlaps(&pool)) {
+                    return Err(format!("{pool} overlaps {other}"));
+                }
+                v4.push(pool);
+            }
+            Entry::V6(pool) => {
+                if let Some(other) = v6.iter().find(|p| p.overlaps(&pool)) {
+                    return Err(format!("{pool} overlaps {other}"));
+                }
+                v6.push(pool);
+            }
+        }
     }
-    Ok(pools)
+    Ok((v4, v6))
 }
 
-fn parse_entry(entry: &SessionYaml) -> Result<Option<PoolConfig>, String> {
+fn is_ipv6(entry: &SessionYaml) -> bool {
+    let (address, len) = entry.subnet.split_once('/').unwrap_or_default();
+    address.parse::<Ipv6Addr>().is_ok() && len.parse::<u8>().is_ok_and(|l| l <= 128)
+}
+
+enum Entry {
+    V4(PoolConfig),
+    V6(Ipv6PoolConfig),
+}
+
+fn parse_entry(entry: &SessionYaml) -> Result<Entry, String> {
     let (address, prefix) = entry
         .subnet
         .split_once('/')
         .ok_or("not a subnet, as 10.45.0.0/16")?;
     let prefix: u8 = prefix.parse().map_err(|_| "no prefix length")?;
-    if address.parse::<Ipv6Addr>().is_ok() {
-        return if prefix <= 128 {
-            Ok(None)
-        } else {
-            Err("the prefix length is above 128".to_string())
-        };
+    let dnn = entry.dnn.clone();
+    if dnn.as_deref().is_some_and(|d| d.trim().is_empty()) {
+        return Err("the DNN is empty".to_string());
+    }
+    let slice = entry.s_nssai.as_ref().map(SnssaiYaml::check).transpose()?;
+    if let Ok(net) = address.parse::<Ipv6Addr>() {
+        let gateway = entry.gateway.as_deref();
+        return Ipv6PoolConfig::new(net, prefix, gateway, dnn, slice).map(Entry::V6);
     }
     let net: Ipv4Addr = address.parse().map_err(|_| "not an address")?;
     // Below /8 the bitmap gets large; above /29 hardly an address is left for a UE.
@@ -155,15 +184,7 @@ fn parse_entry(entry: &SessionYaml) -> Result<Option<PoolConfig>, String> {
             .ok_or_else(|| format!("the gateway '{g}' is not in the subnet"))?,
         None => Ipv4Addr::from_bits(net.to_bits() + 1),
     };
-    let dnn = entry.dnn.clone();
-    if dnn.as_deref().is_some_and(|d| d.trim().is_empty()) {
-        return Err("the DNN is empty".to_string());
-    }
-    let slice = match &entry.s_nssai {
-        Some(s) => Some(s.check()?),
-        None => None,
-    };
-    Ok(Some(PoolConfig {
+    Ok(Entry::V4(PoolConfig {
         net,
         prefix,
         gateway,

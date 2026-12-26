@@ -11,6 +11,7 @@
 //! has no answer by then has failed.
 
 use super::*;
+use crate::configured_nssai::ConfiguredNssai;
 use crate::sbi_offload::SbiOutcome;
 use crate::sbi_path::{
     AusfAuthentication, AusfConfirmResponse, EapSessionAnswer, SbiError, SbiResult,
@@ -716,7 +717,14 @@ async fn complete_with_subscription(
     if !emergency.registered {
         #[cfg(test)]
         crate::test_support::assert_pcf_env_lock_held();
-        let pcf = endpoint(until, crate::sbi_path::SbiServiceType::NpcfAmPolicyControl).await;
+        let service = crate::sbi_path::SbiServiceType::NpcfAmPolicyControl;
+        let pcf = match crate::sbi_path::found_by_the_scp(service) {
+            Some(found) => found,
+            None => {
+                let (host, port) = endpoint(until, service).await;
+                Producer::At(host, port)
+            }
+        };
         // #1518: the association's own token for its notificationUri.
         let token = crate::sbi_path::new_callback_token();
         let request = crate::am_policy::create_request(
@@ -727,9 +735,9 @@ async fn complete_with_subscription(
             served,
             &crate::sbi_path::am_policy_notification_uri(&supi, Some(&token)),
         );
-        let (id, answer) = within(
+        let (id, answer, pcf) = within(
             until,
-            crate::sbi_path::call_pcf_am_policy_create(&pcf.0, pcf.1, &request),
+            crate::sbi_path::call_pcf_am_policy_create(&pcf, &request),
         )
         .await
         .map_err(|e| {
@@ -782,7 +790,7 @@ async fn complete_with_subscription(
 async fn select_slices(
     ue: &crate::context::AmfUe,
     supi: &str,
-    subscribed: &[crate::slice_selection::Subscribed],
+    subscription: &crate::slice_selection::Subscription,
     until: tokio::time::Instant,
     slices: &mut crate::slice_selection::Selection,
 ) -> std::result::Result<crate::nsac::Admitted, GmmCause> {
@@ -803,7 +811,9 @@ async fn select_slices(
     };
     let nf_id = amf_instance_id();
     let requested = &ue.requested_nssai;
+    let subscribed = &subscription.slices;
     *slices = crate::slice_selection::select(requested, subscribed, &supported, add_subscribed);
+    let knows_groups = ue.gmm_capability.nssrg;
     if !slices.rejected_in_area.is_empty() {
         // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does
         // not serve is the NSSF's to decide.
@@ -811,12 +821,16 @@ async fn select_slices(
         let answer = within(until, async {
             let service = crate::sbi_path::SbiServiceType::NnssfNsselection;
             let nssf = crate::sbi_path::producer(service).await?;
-            crate::slice_selection::ask_nssf(&nssf, &nf_id, requested, subscribed, &ue.nr_tai).await
+            crate::slice_selection::ask_nssf(&nssf, &nf_id, ue, subscription).await
         })
         .await;
         match answer {
             Ok(answer) => {
                 *slices = crate::slice_selection::apply_nssf(std::mem::take(slices), &answer);
+                // §5.15.5.2.1: the AMF provides the UE with the Configured NSSAI that the
+                // NSSF returns.
+                let configured = answer.configured;
+                slices.configured = ConfiguredNssai::for_ue(configured, subscription, knows_groups);
             }
             Err(e) => log::warn!(
                 "No slice selection from the NSSF ({e}): the requested S-NSSAIs that are not \
@@ -824,6 +838,13 @@ async fn select_slices(
                  goes on"
             ),
         }
+    }
+    // §5.15.12.2: "the AMF assumes the UE configuration is not up-to-date". Not of a UE that
+    // does not support the groups and has every slice all the same, as the UDM wants (TS
+    // 24.501 §5.5.1.2.4 and §5.5.1.3.4).
+    let up_to_date = !knows_groups && subscription.suppress_groups;
+    if slices.configured.is_none() && !slices.no_common_group.is_empty() && !up_to_date {
+        slices.configured = ConfiguredNssai::of_subscription(subscription, knows_groups);
     }
     // TS 23.502 §4.12.2.3: an Emergency Registration is not subject to subscription
     // restrictions, so it is not refused for want of a subscribed slice.
@@ -889,9 +910,9 @@ async fn reselect_slices(
     udm: Option<(String, u16)>,
     until: tokio::time::Instant,
 ) -> Option<Box<Reselected>> {
-    let (subscribed, am_data, smf_select_data) = match &ue.am_data {
+    let (subscription, am_data, smf_select_data) = match &ue.am_data {
         Some(held) => (
-            crate::slice_selection::subscribed_from_json(&held["nssai"]),
+            crate::slice_selection::Subscription::from_json(&held["nssai"]),
             None,
             None,
         ),
@@ -910,7 +931,7 @@ async fn reselect_slices(
         }
     };
     let mut slices = crate::slice_selection::Selection::default();
-    let outcome = select_slices(&ue, &supi, &subscribed, until, &mut slices).await;
+    let outcome = select_slices(&ue, &supi, &subscription, until, &mut slices).await;
     Some(Box::new(Reselected {
         supi,
         access_type: nsac_access_type(ue.access_type),
@@ -1004,6 +1025,7 @@ impl NgapServer {
         ue.allowed_nssai = slices.allowed;
         ue.rejected_nssai = slices.rejected_in_area;
         ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
+        ue.configured_nssai = slices.configured;
         let reject = match outcome {
             Ok(admitted) => {
                 ue.slice_admission_granted = admitted.granted;
@@ -1031,6 +1053,7 @@ impl NgapServer {
                 allowed: Vec::new(),
                 rejected_in_plmn: std::mem::take(&mut ue.rejected_nssai_in_plmn),
                 rejected_in_area: std::mem::take(&mut ue.rejected_nssai),
+                ..Default::default()
             };
             left.allow_for_emergency(emergency_slice);
             ue.allowed_nssai = left.allowed;
@@ -1234,6 +1257,7 @@ impl NgapServer {
         state.amf_ue.allowed_nssai = slices.allowed;
         state.amf_ue.rejected_nssai = slices.rejected_in_area;
         state.amf_ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
+        state.amf_ue.configured_nssai = slices.configured;
         state.amf_ue.slice_admission_granted = admitted.granted;
         // #1942, TS 23.502 §4.2.11.2 / TS 24.501 §5.5.1.2.4: an S-NSSAI whose
         // maximum number of UEs is reached is rejected, and the registration goes
@@ -1303,6 +1327,11 @@ impl NgapServer {
         crate::steering::take_from(&mut document, &mut state.amf_ue);
         state.amf_ue.am_data = Some(document).filter(serde_json::Value::is_object);
         state.amf_ue.smf_select_data = smf_select_data;
+        // TS 23.501 §5.3.4.1.2: "The AMF deletes the list of TAs that have been used up under
+        // the maximum allowed number of Tracking Areas quota at every Initial Registration."
+        if state.amf_ue.registration_type == gmm_build::registration_type::INITIAL {
+            state.amf_ue.assigned_tacs.clear();
+        }
 
         // New 5G-GUTI: GUAMI of this AMF + CSPRNG 5G-TMSI (TS 23.003 2.10.1)
         state.amf_ue.generate_new_guti();
@@ -1492,6 +1521,14 @@ struct UePolicyAssociation {
     token: String,
 }
 
+#[cfg(test)]
+impl UePolicyCreated {
+    /// The PCF of the association that was created.
+    pub(super) fn pcf(&self) -> Option<&(String, u16)> {
+        self.created.as_ref().map(|made| &made.pcf)
+    }
+}
+
 impl std::fmt::Debug for UePolicyCreated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UePolicyCreated")
@@ -1511,6 +1548,8 @@ pub(super) struct UePolicyJob {
     pub(super) guami: (String, String),
     pub(super) amf_id_hex: String,
     pub(super) container: Option<Vec<u8>>,
+    /// The PCF of the AM policy association.
+    pub(super) am_pcf: Option<(String, u16)>,
 }
 
 pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutcome> {
@@ -1519,29 +1558,27 @@ pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutco
         supi: job.supi.clone(),
         created: None,
     };
-    // The same PCF that serves AM policy: TS 29.525 and TS 29.507 are two services of one
-    // NF, and this build has no separate UE-policy PCF.
-    let pcf = crate::sbi_path::resolve_nf_endpoint_async(
-        crate::sbi_path::SbiServiceType::NpcfAmPolicyControl,
-    )
-    .await
-    .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777));
+    let pcf = crate::sbi_path::ue_policy_pcf(job.am_pcf).await;
     // #2370 review R2 M2: kept only where it is held. On a PCF change the new PCF gets one,
     // and the old one is deleted at its PCF once the new one exists, so a failed create
     // leaves the UE the association it had. One whose PCF was not recorded is taken to be
     // at the PCF selected now. #2919: another PCF being selected is no change while the one
-    // that holds it is there.
-    let kept = match job.held_at {
-        None => false,
-        Some(None) => true,
-        Some(Some(held_at)) => held_at == pcf || crate::sbi_path::pcf_is_usable(&held_at).await,
+    // that holds it is there. With the SCP that is the PCF of the AM policy association, which
+    // is known to be there. Without one nothing says that the other is gone.
+    let kept = match (job.held_at, &pcf) {
+        (None, _) => false,
+        (Some(None), _) | (_, Producer::Delegated(_)) => true,
+        (Some(Some(held_at)), Producer::At(host, port)) => {
+            (&held_at.0, &held_at.1) == (host, port)
+                || !nextgcore_sbi::delegated::delegates()
+                    && crate::sbi_path::pcf_is_usable(&held_at).await
+        }
     };
     if !kept {
         // #1518: the association's own notificationUri token.
         let token = crate::sbi_path::new_callback_token();
         match crate::sbi_path::call_pcf_ue_policy_create(
-            &pcf.0,
-            pcf.1,
+            &pcf,
             &job.supi,
             &job.serving.0,
             &job.serving.1,
@@ -1553,7 +1590,7 @@ pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutco
         )
         .await
         {
-            Ok(id) => answer.created = Some(UePolicyAssociation { id, pcf, token }),
+            Ok((id, pcf)) => answer.created = Some(UePolicyAssociation { id, pcf, token }),
             Err(e) => log::warn!(
                 "[{}] Npcf_UEPolicyControl_Create failed ({e}); the registration is not affected",
                 job.supi

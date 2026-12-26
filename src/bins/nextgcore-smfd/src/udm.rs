@@ -44,6 +44,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::session_types::Allowed;
 use nextgcore_sbi::delegated::Producer;
 
 /// Is the UDM leg enabled for this process?
@@ -174,16 +175,21 @@ impl SubscribedSmData {
         }
     }
 
-    /// Whether an IPv4 session is subscribed (#2731), the only type this SMF serves.
-    /// IPV4V6 covers it: each of the two is a part of what is allowed.
-    pub fn check_ipv4(&self) -> Result<(), SmDataError> {
-        let has = |t: &str| self.pdu_session_types.iter().any(|s| s == t);
-        if self.pdu_session_types.is_empty() || has("IPV4") || has("IPV4V6") {
-            return Ok(());
-        }
-        Err(SmDataError::PduTypeNotSubscribed {
-            ipv6_only: has("IPV6"),
-        })
+    /// The types that the session may have (#2731): those subscribed, of what this SMF has for
+    /// it (`configured`). `Err` when the UE asks for another one.
+    pub fn allowed_types(
+        &self,
+        configured: Allowed,
+        requested: Option<u8>,
+    ) -> Result<Allowed, SmDataError> {
+        let subscribed = Allowed::subscribed(&self.pdu_session_types);
+        let allowed = configured.and(subscribed);
+        // When the two have none in common, the subscription says what the UE may ask for.
+        let why = |cause: Option<u8>| {
+            let cause = cause.or_else(|| subscribed.select(requested).err().flatten());
+            SmDataError::PduTypeNotSubscribed(cause)
+        };
+        allowed.select(requested).map(|_| allowed).map_err(why)
     }
 
     /// The SSC mode of the session (#2731): the one the UE asked for (`requested`, 0 for
@@ -279,8 +285,10 @@ pub enum SmDataError {
     SliceNotSubscribed,
     /// Neither the DNN nor the wildcard DNN is subscribed.
     DnnNotSubscribed,
-    /// No IPv4 session is subscribed.
-    PduTypeNotSubscribed { ipv6_only: bool },
+    /// No session of the type is subscribed; the 5GSM cause says which one is.
+    PduTypeNotSubscribed(Option<u8>),
+    /// Neither of the addresses that it may have is there now (#2668).
+    NoAddressLeft,
     /// The SSC mode is not subscribed; `allowed` is what the UE may ask for.
     SscNotSubscribed { allowed: u8 },
     /// Integrity protection is required (#2666) and the UE has none on NR.

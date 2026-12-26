@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Map, Value};
 
 use crate::context::{amf_self, AmfContext, AmfUe, Bitrate, RatType, Tai5gs, UecmGuami};
-use crate::mobility_restrictions::{service_area_is_enforceable, Restrictions, ServiceArea};
+use crate::mobility_restrictions::{service_area_is_enforceable, Restrictions};
 use crate::namf_server::{ncgi_json, nr_location_json, tai_json};
 use crate::ngap_path::parse_bitrate_bps;
 use crate::sbi_path::AmDataResponse;
@@ -247,12 +247,29 @@ fn subscribed_ue_ambr(am_data: &Value) -> Option<Value> {
 }
 
 /// What to report to the PCF after the subscription of `ue` changed, which had `before`
-/// (TS 29.507 §4.2.3.1 item 14).
+/// (TS 29.507 §4.2.3.1 items 3 and 14). A restriction that ended is an empty one (§4.2.2.3.1).
 pub(crate) fn subscription_change(before: &Value, ue: &AmfUe) -> Option<Value> {
     let policy = ue.am_policy.as_ref()?;
-    let now = subscribed_ue_ambr(ue.am_data.as_ref()?)?;
-    let is_changed = policy.decides_ue_ambr && subscribed_ue_ambr(before).as_ref() != Some(&now);
-    is_changed.then(|| json!({ "triggers": ["UE_AMBR_CH"], "ueAmbr": now }))
+    let subscribed = ue.am_data.as_ref()?;
+    let mut triggers = Vec::new();
+    let mut report = json!({});
+    let area = &subscribed["serviceAreaRestriction"];
+    if before["serviceAreaRestriction"] != *area {
+        triggers.push("SERV_AREA_CH");
+        report[SERVICE_AREA] = Some(area.clone())
+            .filter(Value::is_object)
+            .unwrap_or(json!({}));
+    }
+    let ambr = subscribed_ue_ambr(subscribed).filter(|_| policy.decides_ue_ambr);
+    if let Some(now) = ambr.filter(|now| subscribed_ue_ambr(before).as_ref() != Some(now)) {
+        triggers.push("UE_AMBR_CH");
+        report[UE_AMBR] = now;
+    }
+    if triggers.is_empty() {
+        return None;
+    }
+    report[TRIGGERS] = json!(triggers);
+    Some(report)
 }
 
 /// What the PCF subscribed to and does not know yet: the tracking area, and the presence in
@@ -317,7 +334,7 @@ fn presence(area: &Value, ue: &AmfUe) -> &'static str {
 /// What of the policy and the subscription is in use at the NG-RAN node and the UE.
 #[derive(PartialEq)]
 pub(crate) struct InUse {
-    service_area: Option<ServiceArea>,
+    restrictions: Restrictions,
     rfsp: Option<u16>,
     ue_ambr: Bitrate,
 }
@@ -325,7 +342,7 @@ pub(crate) struct InUse {
 impl InUse {
     pub(crate) fn by(ue: &AmfUe) -> Self {
         Self {
-            service_area: Restrictions::in_use(ue).service_area,
+            restrictions: Restrictions::in_use(ue),
             rfsp: rfsp(ue),
             ue_ambr: ue.ue_ambr.clone(),
         }
@@ -336,7 +353,7 @@ impl InUse {
         if self.rfsp != now.rfsp || self.ue_ambr != now.ue_ambr {
             ctx.ue_ambr_modification_add(id);
         }
-        if self.service_area != now.service_area {
+        if self.restrictions != now.restrictions {
             ctx.service_area_update_add(id);
         }
     }
@@ -374,14 +391,18 @@ pub(crate) fn take(ue_id: u64, id: &str, update: &Value, in_part: bool) -> Taken
         let before = InUse::by(ue);
         ue.am_policy = Some(policy);
         enforce_ue_ambr(ue);
-        change = Some((before, InUse::by(ue)));
+        change = Some((before, InUse::by(ue), ue.clone()));
         report = observe(ue).map(|changes| (ue.clone(), changes));
         Taken::Applied
     });
-    if let Some((before, now)) = change {
+    let changed = change.and_then(|(before, now, ue)| {
         before.queue_changes(&ctx, ue_id, &now);
-    }
+        (before.restrictions != now.restrictions).then_some(ue)
+    });
     drop(ctx);
+    if let Some(ue) = changed {
+        crate::namf_server::fire_area_reachability(&ue);
+    }
     if let Some((ue, changes)) = report {
         spawn_report(&ue, changes);
     }

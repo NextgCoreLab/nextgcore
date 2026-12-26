@@ -282,13 +282,13 @@ async fn a_upf_that_never_answered_is_asked_again_3169() {
             let records = serde_json::to_value(n4_release::snapshot()).unwrap();
             let ctx = smf_self();
             let ctx = ctx.read().unwrap();
-            n4_release::retain_for_test(&Default::default(), &ctx.ipv4_pool);
+            n4_release::retain_for_test(&Default::default(), &ctx);
             for a in records.as_array().unwrap() {
                 let a = a["address"].as_str().unwrap().parse().unwrap();
                 assert!(ctx.ipv4_pool.reserve(a));
             }
             let records = serde_json::from_value(records).unwrap();
-            n4_release::restore(records, &ctx.ipv4_pool, |_| false);
+            n4_release::restore(records, &ctx, |_| false);
         }
         assert_eq!((held(), gauges()), (1, (1, 1)), "restart={restart}");
         n4_release::retry(&upf.client).await;
@@ -443,8 +443,8 @@ async fn an_i_upf_keeps_no_session_the_smf_does_not_use_3229() {
             let records = n4_release::snapshot();
             let ctx = smf_self();
             let ctx = ctx.read().unwrap();
-            n4_release::retain_for_test(&Default::default(), &ctx.ipv4_pool);
-            n4_release::restore(records, &ctx.ipv4_pool, |_| false);
+            n4_release::retain_for_test(&Default::default(), &ctx);
+            n4_release::restore(records, &ctx, |_| false);
         }
         n4_release::drop_unconfigured();
         assert_eq!(gauges(), (1, 1), "the I-UPF is configured");

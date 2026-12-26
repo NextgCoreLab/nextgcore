@@ -52,7 +52,7 @@ pub(super) async fn pcf(
 }
 
 /// What the PCF is asked next.
-async fn asked(rx: &mut UnboundedReceiver<(String, Value)>) -> (String, Value) {
+pub(super) async fn asked(rx: &mut UnboundedReceiver<(String, Value)>) -> (String, Value) {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
         .expect("the PCF is asked")
@@ -61,6 +61,7 @@ async fn asked(rx: &mut UnboundedReceiver<(String, Value)>) -> (String, Value) {
 
 pub(super) struct Locks {
     _ambr: tokio::sync::MutexGuard<'static, ()>,
+    _dereg: tokio::sync::MutexGuard<'static, ()>,
     _pcf: PcfEnv,
     _smf: super::SmfEnvGuard,
     _context: tokio::sync::MutexGuard<'static, ()>,
@@ -70,11 +71,13 @@ pub(super) async fn locks(pcf_port: u16) -> Locks {
     let _context = crate::test_support::CONTEXT_GUARD.lock().await;
     let _smf = super::SmfEnvGuard::acquire(pcf_port).await;
     let _pcf = PcfEnv::set(pcf_port);
+    let _dereg = crate::namf_server::dereg_queue_test_lock().lock().await;
     let _ambr = crate::test_support::UE_AMBR_MODIFICATION_LOCK.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     Locks {
         _ambr,
+        _dereg,
         _pcf,
         _smf,
         _context,
@@ -82,7 +85,7 @@ pub(super) async fn locks(pcf_port: u16) -> Locks {
 }
 
 /// RFSP index and UE-AMBR (downlink, uplink) that a gNB gets.
-type ForGnb = (Option<u16>, Option<(u64, u64)>);
+pub(super) type ForGnb = (Option<u16>, Option<(u64, u64)>);
 
 /// Those of an INITIAL CONTEXT SETUP REQUEST or UE CONTEXT MODIFICATION REQUEST.
 fn for_gnb(pdu: &[u8]) -> Option<ForGnb> {
@@ -123,7 +126,7 @@ fn for_gnb(pdu: &[u8]) -> Option<ForGnb> {
 }
 
 /// The NAS messages sent to the UE, plain, and what the gNB got for it.
-fn sent(server: &mut NgapServer) -> (Vec<Vec<u8>>, Vec<ForGnb>) {
+pub(super) fn sent(server: &mut NgapServer) -> (Vec<Vec<u8>>, Vec<ForGnb>) {
     let (mut nas, mut gnb) = (Vec::new(), Vec::new());
     for (_, pdu) in take_sent_ngap(server) {
         gnb.extend(for_gnb(&pdu));
@@ -139,7 +142,7 @@ fn sent(server: &mut NgapServer) -> (Vec<Vec<u8>>, Vec<ForGnb>) {
     (nas, gnb)
 }
 
-fn is_service_area_command(nas: &[u8], list: &[u8]) -> bool {
+pub(super) fn is_service_area_command(nas: &[u8], list: &[u8]) -> bool {
     let ie = [&[0x27, list.len() as u8], list].concat();
     nas[2] == message_type::CONFIGURATION_UPDATE_COMMAND && nas.windows(ie.len()).any(|w| w == ie)
 }
@@ -221,12 +224,17 @@ async fn a_registration_uses_what_the_pcf_decides_2832() {
     let undecided = json!({ "suppFeat": "4" });
     let mut odd = decision();
     odd["rfsp"] = json!(0);
-    odd["servAreaRes"]["maxNumOfTAs"] = json!(3);
+    odd["servAreaRes"]["maxNumOfTAsForNotAllowedAreas"] = json!(3);
+    // The UE is in tracking area 1, which is added to the area of tracking area 2.
+    let mut limited = decision();
+    limited["servAreaRes"]["maxNumOfTAs"] = json!(2);
+    let tacs_1_and_2 = vec![0x01, 0x00, 0xF1, 0x10, 0, 0, 1, 0, 0, 2];
     let cases = [
         (INITIAL, decision(), Some(7), DECIDED, Some(TAC_2.to_vec())),
         (INITIAL, undecided, Some(9), SUBSCRIBED, None),
         // What cannot be applied is left out, the rest is in use.
         (INITIAL, odd, Some(9), DECIDED, None),
+        (INITIAL, limited, Some(7), DECIDED, Some(tacs_1_and_2)),
         (EMERGENCY, decision(), Some(9), SUBSCRIBED, None),
     ];
     for (id, (kind, answer, rfsp, ambr, area)) in (2_832_001u64..).zip(cases) {

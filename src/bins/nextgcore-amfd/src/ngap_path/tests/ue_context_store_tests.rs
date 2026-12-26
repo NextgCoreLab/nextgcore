@@ -1815,6 +1815,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         rejected_nssai: Vec::new(),
         ue_ambr: Default::default(),
         am_policy: None,
+        assigned_tacs: Vec::new(),
         gmm_capability: Default::default(),
         ue_security_capability: Default::default(),
         ue_network_capability: Default::default(),
@@ -3187,6 +3188,7 @@ async fn a_taken_over_ue_has_its_policy_and_the_answer_of_the_pcf_2832() {
         let decided = json!({ "rfsp": 7, "servAreaRes": area });
         let policy = crate::am_policy::AmPolicy::of_answer(&decided, &s.amf_ue.nr_tai);
         s.amf_ue.am_policy = Some(Box::new(policy));
+        s.amf_ue.assigned_tacs = vec![5, 6];
     });
     let original = failed.ue_auth_state.get(old_id).expect("seeded");
     assert_eq!(crate::am_policy::rfsp(&original.amf_ue), Some(7));
@@ -3214,6 +3216,7 @@ async fn a_taken_over_ue_has_its_policy_and_the_answer_of_the_pcf_2832() {
         "of the record"
     );
     assert_eq!(crate::am_policy::rfsp(&ue.amf_ue), Some(5), "of the answer");
+    assert_eq!(ue.amf_ue.assigned_tacs, [5, 6], "#3474: of the record");
     crash(&mut peer, id);
 }
 

@@ -78,6 +78,24 @@ const SCTP_SN_TYPE_BASE: u16 = 1 << 15;
 pub const SCTP_ASSOC_CHANGE: u16 = SCTP_SN_TYPE_BASE + 1;
 pub const SCTP_PEER_ADDR_CHANGE: u16 = SCTP_SN_TYPE_BASE + 2;
 pub const SCTP_SHUTDOWN_EVENT: u16 = SCTP_SN_TYPE_BASE + 5;
+/// The peer has acknowledged everything sent (RFC 6458 §6.1.9).
+pub const SCTP_SENDER_DRY_EVENT: u16 = SCTP_SN_TYPE_BASE + 9;
+
+/// Socket options of SCTP-AUTH (RFC 4895, RFC 6458 §8) as in `<linux/sctp.h>`. Not in `libc`.
+const SCTP_AUTH_CHUNK: c_int = 21;
+const SCTP_HMAC_IDENT: c_int = 22;
+const SCTP_AUTH_KEY: c_int = 23;
+const SCTP_AUTH_ACTIVE_KEY: c_int = 24;
+const SCTP_AUTH_DELETE_KEY: c_int = 25;
+const SCTP_PEER_AUTH_CHUNKS: c_int = 26;
+const SCTP_AUTH_SUPPORTED: c_int = 129;
+
+/// Chunk types (RFC 9260 §3.2, RFC 3758 §3.2).
+const DATA_CHUNK: u8 = 0;
+const FORWARD_TSN_CHUNK: u8 = 192;
+/// HMAC identifiers (RFC 4895 §8).
+const HMAC_SHA_1: u16 = 1;
+const HMAC_SHA_256: u16 = 3;
 
 /// SCTP association change states (`enum sctp_sac_state`). Not in `libc`.
 pub const SCTP_COMM_UP: u16 = 0;
@@ -122,6 +140,24 @@ pub struct SctpEventSubscribe {
     pub sctp_stream_change_event: u8,
     pub sctp_send_failure_event_event: u8,
 }
+
+/// The events that every socket here gets.
+const SUBSCRIBED: SctpEventSubscribe = SctpEventSubscribe {
+    sctp_data_io_event: 1,
+    sctp_association_event: 1,
+    sctp_address_event: 1,
+    sctp_send_failure_event: 0,
+    sctp_peer_error_event: 0,
+    sctp_shutdown_event: 1,
+    sctp_partial_delivery_event: 0,
+    sctp_adaptation_layer_event: 0,
+    sctp_authentication_event: 0,
+    sctp_sender_dry_event: 0,
+    sctp_stream_reset_event: 0,
+    sctp_assoc_reset_event: 0,
+    sctp_stream_change_event: 0,
+    sctp_send_failure_event_event: 0,
+};
 
 // ============================================================================
 // Kernel SCTP Socket
@@ -178,8 +214,20 @@ impl KernelSctpSocket {
     /// `sctp_assoc_t` on a single fd and never call `accept`; we deliberately
     /// take the simpler per-association-fd model so each gNB maps to one fd.)
     pub fn server(addr: SocketAddr) -> Result<Self> {
+        Self::listening(addr, false)
+    }
+
+    /// The same with [`Self::enable_auth`], which every accepted association inherits.
+    pub fn server_with_auth(addr: SocketAddr) -> Result<Self> {
+        Self::listening(addr, true)
+    }
+
+    fn listening(addr: SocketAddr, auth: bool) -> Result<Self> {
         let mut sock = Self::new(&addr, SOCK_STREAM)?;
         sock.is_server = true;
+        if auth {
+            sock.enable_auth()?;
+        }
 
         // Set socket options
         sock.set_reuse_addr(true)?;
@@ -199,6 +247,15 @@ impl KernelSctpSocket {
 
     /// Create a client socket (SOCK_STREAM for one-to-one)
     pub fn client(remote: SocketAddr, local: Option<SocketAddr>) -> Result<Self> {
+        Self::connecting(remote, local, false)
+    }
+
+    /// The same with [`Self::enable_auth`].
+    pub fn client_with_auth(remote: SocketAddr, local: Option<SocketAddr>) -> Result<Self> {
+        Self::connecting(remote, local, true)
+    }
+
+    fn connecting(remote: SocketAddr, local: Option<SocketAddr>, auth: bool) -> Result<Self> {
         let bind_addr = local.unwrap_or_else(|| {
             if remote.is_ipv4() {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -208,6 +265,9 @@ impl KernelSctpSocket {
         });
 
         let mut sock = Self::new(&bind_addr, SOCK_STREAM)?;
+        if auth {
+            sock.enable_auth()?;
+        }
 
         // Set socket options
         sock.set_sctp_events()?;
@@ -293,6 +353,16 @@ impl KernelSctpSocket {
     /// i.e. the configured counts lowered to what the peer offered in its INIT / INIT ACK.
     /// An outbound stream identifier must be below the outbound count (#813).
     pub fn negotiated_streams(&self) -> Result<(u16, u16)> {
+        self.status()
+            .map(|status| (status.sstat_instrms, status.sstat_outstrms))
+    }
+
+    /// Whether the peer has acknowledged every DATA chunk sent.
+    pub fn is_acknowledged(&self) -> Result<bool> {
+        self.status().map(|status| status.sstat_unackdata == 0)
+    }
+
+    fn status(&self) -> Result<SctpStatus> {
         let mut status: SctpStatus = unsafe { mem::zeroed() };
         let mut len = mem::size_of::<SctpStatus>() as socklen_t;
         let result = unsafe {
@@ -307,7 +377,111 @@ impl KernelSctpSocket {
         if result < 0 {
             return Err(SctpError::SockoptFailed(io::Error::last_os_error()));
         }
-        Ok((status.sstat_instrms, status.sstat_outstrms))
+        Ok(status)
+    }
+
+    /// Asks for SCTP-AUTH (RFC 4895) as DTLS needs it (RFC 6083 §4.4): the peer has to
+    /// authenticate DATA and FORWARD-TSN. Call before the association is there. Needs neither a
+    /// sysctl nor a capability. `SCTP_NODELAY` goes with it, since a handshake is many small
+    /// messages that each wait for the one before.
+    pub fn enable_auth(&self) -> Result<()> {
+        // A kernel without this option has SCTP-AUTH if `net.sctp.auth_enable` is 1. If it is
+        // not, the next option fails.
+        let supported = [0i32.to_ne_bytes(), 1u32.to_ne_bytes()].concat();
+        let _ = self.set_sctp(SCTP_AUTH_SUPPORTED, &supported);
+        self.set_sctp(SCTP_AUTH_CHUNK, &[DATA_CHUNK]).map_err(|e| {
+            SctpError::Protocol(format!(
+                "SCTP-AUTH is not available ({e}); the kernel may need net.sctp.auth_enable=1"
+            ))
+        })?;
+        self.set_sctp(SCTP_AUTH_CHUNK, &[FORWARD_TSN_CHUNK])?;
+        // By preference. RFC 4895 §3.3 demands SHA-1 in the list.
+        let hmacs = [HMAC_SHA_256, HMAC_SHA_1].map(u16::to_ne_bytes).concat();
+        self.set_sctp(SCTP_HMAC_IDENT, &[&2u32.to_ne_bytes()[..], &hmacs].concat())?;
+        self.set_sctp(SCTP_NODELAY, &1i32.to_ne_bytes())
+    }
+
+    /// Whether the peer has SCTP-AUTH and wants DATA chunks authenticated. Without that nothing
+    /// is authenticated in either direction.
+    pub fn peer_wants_data_authenticated(&self) -> Result<bool> {
+        // `struct sctp_authchunks`: the association, the number, the chunk types.
+        let mut chunks = [0u8; 8 + 256];
+        let mut len = chunks.len() as socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                self.fd.as_raw_fd(),
+                SOL_SCTP,
+                SCTP_PEER_AUTH_CHUNKS,
+                chunks.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                // The association has no SCTP-AUTH.
+                Some(libc::EACCES) => Ok(false),
+                _ => Err(SctpError::SockoptFailed(error)),
+            };
+        }
+        let number = u32::from_ne_bytes([chunks[4], chunks[5], chunks[6], chunks[7]]) as usize;
+        Ok(chunks[8..].iter().take(number).any(|c| *c == DATA_CHUNK))
+    }
+
+    /// Gives the association another shared key. Messages still go out under the active one.
+    pub fn add_auth_key(&self, id: u16, key: &[u8]) -> Result<()> {
+        let len = u16::try_from(key.len())
+            .map_err(|_| SctpError::Protocol("SCTP-AUTH key too long".to_string()))?;
+        let mut option = Self::auth_key_id(id);
+        option.extend(len.to_ne_bytes());
+        option.extend(key);
+        self.set_sctp(SCTP_AUTH_KEY, &option)
+    }
+
+    /// Sends under this key from now on.
+    pub fn activate_auth_key(&self, id: u16) -> Result<()> {
+        let mut option = Self::auth_key_id(id);
+        option.extend([0, 0]);
+        self.set_sctp(SCTP_AUTH_ACTIVE_KEY, &option)
+    }
+
+    /// Forgets a key that is not the active one. What comes under it from now on is dropped.
+    pub fn delete_auth_key(&self, id: u16) -> Result<()> {
+        let mut option = Self::auth_key_id(id);
+        option.extend([0, 0]);
+        self.set_sctp(SCTP_AUTH_DELETE_KEY, &option)
+    }
+
+    /// `struct sctp_authkey` and `struct sctp_authkeyid` begin with the association, which a
+    /// one-to-one socket ignores, and the number of the key.
+    fn auth_key_id(id: u16) -> Vec<u8> {
+        [&0i32.to_ne_bytes()[..], &id.to_ne_bytes()].concat()
+    }
+
+    /// Whether [`SCTP_SENDER_DRY_EVENT`] is wanted. When nothing is outstanding it comes at
+    /// once, behind what is already queued to be read.
+    pub fn notify_when_dry(&self, on: bool) -> Result<()> {
+        let events = SctpEventSubscribe {
+            sctp_sender_dry_event: u8::from(on),
+            ..SUBSCRIBED
+        };
+        self.subscribe(&events)
+    }
+
+    fn set_sctp(&self, option: c_int, value: &[u8]) -> Result<()> {
+        let result = unsafe {
+            libc::setsockopt(
+                self.fd.as_raw_fd(),
+                SOL_SCTP,
+                option,
+                value.as_ptr().cast(),
+                value.len() as socklen_t,
+            )
+        };
+        if result < 0 {
+            return Err(SctpError::SockoptFailed(io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// Make closing this socket abort its association (#1071): `SO_LINGER` on with a
@@ -513,29 +687,26 @@ impl KernelSctpSocket {
     }
 
     fn set_sctp_events(&self) -> Result<()> {
-        let events = SctpEventSubscribe {
-            sctp_data_io_event: 1,
-            sctp_association_event: 1,
-            sctp_address_event: 1,
-            sctp_shutdown_event: 1,
-            ..Default::default()
-        };
+        if let Err(e) = self.subscribe(&SUBSCRIBED) {
+            log::warn!("Failed to set SCTP events: {e}");
+            // Don't fail - some options may not be supported
+        }
+        Ok(())
+    }
 
+    fn subscribe(&self, events: &SctpEventSubscribe) -> Result<()> {
         let result = unsafe {
             libc::setsockopt(
                 self.fd.as_raw_fd(),
                 SOL_SCTP,
                 SCTP_EVENTS,
-                &events as *const _ as *const c_void,
+                std::ptr::from_ref(events).cast(),
                 mem::size_of::<SctpEventSubscribe>() as socklen_t,
             )
         };
-
         if result < 0 {
-            log::warn!("Failed to set SCTP events: {}", io::Error::last_os_error());
-            // Don't fail - some options may not be supported
+            return Err(SctpError::SockoptFailed(io::Error::last_os_error()));
         }
-
         Ok(())
     }
 
@@ -694,6 +865,10 @@ mod tests {
         );
         assert_eq!(mem::offset_of!(SctpEventSubscribe, sctp_address_event), 2);
         assert_eq!(mem::offset_of!(SctpEventSubscribe, sctp_shutdown_event), 5);
+        assert_eq!(
+            mem::offset_of!(SctpEventSubscribe, sctp_sender_dry_event),
+            9
+        );
         assert_eq!(
             mem::offset_of!(SctpEventSubscribe, sctp_send_failure_event_event),
             13

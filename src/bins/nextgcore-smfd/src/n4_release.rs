@@ -24,6 +24,11 @@
 //! session gets it. It is freed without the UPF's word in two cases: the UPF is no longer
 //! configured, or it has had no association for the time `HOLD_ENV` sets.
 //!
+//! **A prefix** (#2668) is held longer when a UPF is lost: until its next association. Nobody
+//! confirms a deletion then, and a UPF that only did not answer may forward for the old session
+//! until it deletes it with the new association (TS 29.244 §6.2.6.2.2). Its rest in the pool
+//! starts after that ([`keep_prefixes`]).
+//!
 //! **An I-UPF's session** ([`crate::iupf`]) is recorded here while it is established. It has
 //! no address, and its PDU session goes on through the PSA. Its deletions have a queue of
 //! their own.
@@ -36,10 +41,11 @@
 
 use crate::pfcp_path::{self, pfcp_cause, pfcp_message_type, PfcpAnswer, PfcpClient};
 use crate::pfcp_path::{find_ie, PfcpRequestError};
+use crate::session_address::SessionAddress;
 use crate::{n4_build, restoration, smf_self};
 use anyhow::Result;
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -68,6 +74,27 @@ pub struct Pending {
     /// The UE address held for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<Ipv4Addr>,
+    /// The UE prefix held for it (#2668). An SMF before that ignores it, and gives the
+    /// prefix out again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<Ipv6Addr>,
+    /// Its UPF is lost: nothing to delete, but `prefix` is held until the UPF's next
+    /// association. An SMF before #2668 drops such a record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub away: bool,
+}
+
+impl Pending {
+    fn held(&self) -> SessionAddress {
+        SessionAddress {
+            v4: self.address,
+            v6: self.prefix,
+        }
+    }
+
+    fn set_held(&mut self, held: SessionAddress) {
+        (self.address, self.prefix) = (held.v4, held.v6);
+    }
 }
 
 fn one_or_more<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<u64>, D::Error> {
@@ -85,6 +112,8 @@ fn one_or_more<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<u64>, D:
 
 struct Entry {
     pending: Pending,
+    /// The session tries a UPF's tunnel ([`crate::cp_tunnel`]): no state file has it.
+    probe: bool,
     /// Being sent now, so no other sender takes it.
     in_flight: bool,
     /// Its establishment is still running: nothing is left behind so far.
@@ -111,9 +140,12 @@ fn persist() {
     }
 }
 
-fn end_hold(address: Option<Ipv4Addr>) {
-    if let (Some(addr), Ok(ctx)) = (address, smf_self().read()) {
-        ctx.ipv4_pool.end_hold(addr);
+fn end_hold(address: SessionAddress) {
+    if address.is_none() {
+        return;
+    }
+    if let Ok(ctx) = smf_self().read() {
+        address.end_hold(&ctx);
     }
 }
 
@@ -122,6 +154,7 @@ impl Entry {
         Entry {
             unanswered: usize::from(pending.establishment.is_some()),
             pending,
+            probe: false,
             in_flight: false,
             establishing: false,
             keeps_both: false,
@@ -149,12 +182,15 @@ impl Entry {
     }
 
     fn is_over(&self) -> bool {
-        self.pending.upf_seids.is_empty() && self.pending.establishment.is_none()
+        !self.pending.away
+            && self.pending.upf_seids.is_empty()
+            && self.pending.establishment.is_none()
     }
 
     /// Whether a retry has something to send.
     fn is_due(&self) -> bool {
         !self.in_flight
+            && !self.pending.away
             && (!self.pending.upf_seids.is_empty()
                 || self.pending.establishment.is_some() && !self.keeps_both)
     }
@@ -185,7 +221,7 @@ fn update(smf_seid: u64, change: impl FnOnce(&mut Entry)) {
 fn forget(p: &Pending) {
     pfcp_path::forget_session_peer(p.smf_seid);
     pfcp_path::forget_late_answers(p.smf_seid);
-    end_hold(p.address);
+    end_hold(p.held());
 }
 
 /// What a UPF's answer to a Session Establishment says.
@@ -224,6 +260,8 @@ impl Outcome {
 pub struct Establishment {
     smf_seid: u64,
     client: Arc<PfcpClient>,
+    /// [`Self::end`] deletes the session itself.
+    ends: bool,
 }
 
 impl Establishment {
@@ -231,8 +269,23 @@ impl Establishment {
     pub fn begin(
         client: &Arc<PfcpClient>,
         smf_seid: u64,
-        address: Option<Ipv4Addr>,
+        address: impl Into<SessionAddress>,
         body: &[u8],
+    ) -> Self {
+        Self::begin_as(client, smf_seid, address.into(), body, false)
+    }
+
+    /// A session with no UE, which [`Self::end`] ends again.
+    pub fn begin_probe(client: &Arc<PfcpClient>, smf_seid: u64, body: &[u8]) -> Self {
+        Self::begin_as(client, smf_seid, SessionAddress::default(), body, true)
+    }
+
+    fn begin_as(
+        client: &Arc<PfcpClient>,
+        smf_seid: u64,
+        address: SessionAddress,
+        body: &[u8],
+        probe: bool,
     ) -> Self {
         let address = hold(address);
         let hex = body.iter().map(|b| format!("{b:02x}")).collect();
@@ -241,17 +294,21 @@ impl Establishment {
             upf_seids: Vec::new(),
             establishment: Some(hex),
             upf: client.recovery_time_stamp_key(),
-            address,
+            address: address.v4,
+            prefix: address.v6,
+            away: false,
         });
+        entry.probe = probe;
         entry.in_flight = true;
         entry.establishing = true;
         // An SMF-side SEID is not used twice, and an earlier attempt with it was refused.
         let earlier = lock().insert(smf_seid, entry);
-        end_hold(earlier.and_then(|e| e.pending.address));
+        end_hold(earlier.map(|e| e.pending.held()).unwrap_or_default());
         persist();
         Self {
             smf_seid,
             client: client.clone(),
+            ends: false,
         }
     }
 
@@ -274,8 +331,17 @@ impl Establishment {
     /// The session is stored: it is the SM context's now. Persists both.
     pub fn established(self) {
         let entry = lock().remove(&self.smf_seid);
-        end_hold(entry.and_then(|e| e.pending.address));
+        end_hold(entry.map(|e| e.pending.held()).unwrap_or_default());
         persist();
+    }
+
+    /// Delete the session of a probe now. When the UPF does not confirm it, it is sent again,
+    /// as every other deletion is.
+    pub async fn end(mut self) {
+        let client = self.client.clone();
+        self.ends = true;
+        drop(self);
+        retry(&client).await;
     }
 }
 
@@ -284,11 +350,17 @@ impl Drop for Establishment {
         let left = lock().get_mut(&self.smf_seid).map(|e| {
             e.in_flight = false;
             e.establishing = false;
-            e.pending.clone()
+            (e.pending.clone(), e.probe)
         });
-        let Some(left) = left else {
+        let Some((left, probe)) = left else {
             return;
         };
+        if self.ends {
+            return;
+        }
+        if probe {
+            return spawn_retry(&self.client);
+        }
         log::warn!(
             "UPF {} {} a session for SEID {:#x} that no SM context has: it is deleted{}",
             left.upf,
@@ -298,7 +370,7 @@ impl Drop for Establishment {
                 "has"
             },
             self.smf_seid,
-            if left.address.is_some() {
+            if !left.held().is_none() {
                 ", and its address is not given out until then"
             } else {
                 ""
@@ -325,8 +397,10 @@ pub fn late_answer(client: &PfcpClient, smf_seid: u64, answer: &PfcpAnswer) {
 }
 
 /// Hold `address` for a record, before it is recorded: a recorded one is always held.
-fn hold(address: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
-    address.filter(|a| smf_self().read().is_ok_and(|ctx| ctx.ipv4_pool.hold(*a)))
+fn hold(address: SessionAddress) -> SessionAddress {
+    let handle = smf_self();
+    let held = handle.read().map(|ctx| address.hold(&ctx));
+    held.unwrap_or_default()
 }
 
 /// One Session Deletion, recorded from [`Self::begin`] on.
@@ -344,7 +418,7 @@ pub struct Deletion {
 }
 
 impl Deletion {
-    pub fn begin(smf_seid: u64, upf_seid: u64, address: Option<Ipv4Addr>) -> Self {
+    pub fn begin(smf_seid: u64, upf_seid: u64, address: impl Into<SessionAddress>) -> Self {
         let client = pfcp_path::client_for_session(smf_seid);
         let mut deletion = Deletion {
             smf_seid,
@@ -359,14 +433,14 @@ impl Deletion {
         else {
             return deletion;
         };
-        let address = hold(address);
+        let address = hold(address.into());
         let mut set = lock();
         if let Some(entry) = set.get_mut(&smf_seid) {
             deletion.owner = !std::mem::replace(&mut entry.in_flight, true);
             entry.add(upf_seid);
-            let extra = if entry.pending.address.is_none() {
-                entry.pending.address = address;
-                None
+            let extra = if entry.pending.held().is_none() {
+                entry.pending.set_held(address);
+                SessionAddress::default()
             } else {
                 address
             };
@@ -379,7 +453,9 @@ impl Deletion {
             upf_seids: vec![upf_seid],
             establishment: None,
             upf,
-            address,
+            address: address.v4,
+            prefix: address.v6,
+            away: false,
         });
         entry.in_flight = true;
         set.insert(smf_seid, entry);
@@ -443,7 +519,7 @@ impl Drop for Deletion {
             let mut set = lock();
             set.get_mut(&self.smf_seid).map(|e| {
                 e.in_flight = false;
-                (e.pending.upf.clone(), e.pending.address.is_some())
+                (e.pending.upf.clone(), !e.pending.held().is_none())
             })
         };
         if let Some((upf, held)) = parked {
@@ -499,14 +575,89 @@ fn judge(smf_seid: u64, upf_seid: u64, (kind, body): &PfcpAnswer) -> Answer {
     }
 }
 
-/// `client`'s UPF has none of its earlier sessions any more: they need no deletion.
+/// The records of `client`'s UPF that an end of its association ends. An establishment still
+/// being sent may make its session after it.
+fn is_lost(e: &Entry, upf: &str) -> bool {
+    e.pending.upf == upf && !(e.establishing && e.pending.establishment.is_some())
+}
+
+/// The association with `client`'s UPF has ended, and with it the sessions: they need no
+/// deletion. A prefix stays held until [`associated_anew`].
 pub fn sessions_lost(client: &PfcpClient, why: &str) {
     let key = client.recovery_time_stamp_key();
-    // An establishment still being sent may make its session after this.
-    let being_sent = |e: &Entry| e.establishing && e.pending.establishment.is_some();
-    let n = end_all(|e| e.pending.upf == key && !being_sent(e));
+    let with_prefix: Vec<Pending> = lock()
+        .values_mut()
+        .filter(|e| is_lost(e, &key) && e.pending.prefix.is_some() && !e.pending.away)
+        .map(|e| {
+            let before = e.pending.clone();
+            e.pending.away = true;
+            e.pending.address = None;
+            e.pending.establishment = None;
+            e.pending.upf_seids.clear();
+            e.unanswered = 0;
+            Pending {
+                prefix: None,
+                ..before
+            }
+        })
+        .collect();
+    with_prefix.iter().for_each(forget);
+    let n = with_prefix.len() + end_all(|e| is_lost(e, &key) && !e.pending.away);
+    if !with_prefix.is_empty() {
+        persist();
+    }
     if n > 0 {
         log::info!("UPF {key}: {why}; {n} session(s) no SM context has are gone with it");
+    }
+}
+
+/// Hold the prefixes of the sessions `lost` with `client`'s UPF until [`associated_anew`]. Call
+/// it before they are released.
+pub fn keep_prefixes(client: &PfcpClient, lost: &std::collections::HashSet<String>) {
+    let upf = client.recovery_time_stamp_key();
+    let prefixes: Vec<(u64, Ipv6Addr)> = {
+        let ctx = smf_self();
+        let Ok(ctx) = ctx.read() else { return };
+        let bindings = ctx.policy_bindings.read();
+        let of = |r: &String| bindings.as_ref().ok()?.get(r)?.ue_ipv6;
+        lost.iter()
+            .filter_map(|r| Some((crate::smf_n4_seid_in(&ctx, r), of(r)?)))
+            .collect()
+    };
+    for (smf_seid, prefix) in &prefixes {
+        let held = hold(SessionAddress {
+            v4: None,
+            v6: Some(*prefix),
+        });
+        let mut set = lock();
+        if set.contains_key(smf_seid) || held.is_none() {
+            drop(set);
+            end_hold(held);
+            continue;
+        }
+        let pending = Pending {
+            smf_seid: *smf_seid,
+            upf_seids: Vec::new(),
+            establishment: None,
+            upf: upf.clone(),
+            address: None,
+            prefix: held.v6,
+            away: true,
+        };
+        set.insert(*smf_seid, Entry::new(pending));
+    }
+    if !prefixes.is_empty() {
+        persist();
+    }
+}
+
+/// `client`'s UPF has a new association. It has deleted the sessions of before, unless it
+/// `retained` those that this SMF still knew.
+pub fn associated_anew(client: &PfcpClient, retained: bool) {
+    let key = client.recovery_time_stamp_key();
+    let n = end_all(|e| is_lost(e, &key) && (e.pending.away || !retained));
+    if n > 0 {
+        log::info!("UPF {key}: a new association; {n} session(s) no SM context has are over");
     }
 }
 
@@ -593,13 +744,20 @@ async fn delete(
         )
         .await?;
     let key = client.recovery_time_stamp_key();
+    // One that tries a UPF comes and goes now and then.
+    let probe = lock().get(&smf_seid).is_some_and(|e| e.probe);
+    let level = if probe {
+        log::Level::Debug
+    } else {
+        log::Level::Info
+    };
     Ok(match judge(smf_seid, upf_seid, &answer) {
         Answer::Refused(why, false) => {
             log::warn!("UPF {key}: SEID {upf_seid:#x} still not deleted: {why}");
             false
         }
         gone => {
-            log::info!("UPF {key}: SEID {upf_seid:#x} deleted on retry");
+            log::log!(level, "UPF {key}: SEID {upf_seid:#x} deleted on retry");
             matches!(gone, Answer::Refused(..))
         }
     })
@@ -738,23 +896,25 @@ fn free_overdue(limit: Duration) {
         .filter(|c| c.is_associated_sync())
         .map(|c| c.recovery_time_stamp_key())
         .collect();
-    let mut overdue: Vec<(String, Ipv4Addr)> = Vec::new();
+    let mut overdue: Vec<(String, SessionAddress)> = Vec::new();
     for e in lock().values_mut() {
         if associated.contains(&e.pending.upf) {
             e.unreachable_since = Instant::now();
         } else if e.unreachable_since.elapsed() >= limit {
-            if let Some(address) = e.pending.address.take() {
-                overdue.push((e.pending.upf.clone(), address));
+            let held = e.pending.held();
+            if !held.is_none() {
+                e.pending.set_held(SessionAddress::default());
+                overdue.push((e.pending.upf.clone(), held));
             }
         }
     }
     for (upf, address) in &overdue {
         log::warn!(
-            "UPF {upf} has been away for {} s with a session deletion unconfirmed: {address} \
-             is free again ({HOLD_ENV})",
+            "UPF {upf} has been away for {} s with a session deletion unconfirmed: the session's \
+             address is free again ({HOLD_ENV})",
             limit.as_secs()
         );
-        end_hold(Some(*address));
+        end_hold(*address);
     }
     if !overdue.is_empty() {
         persist();
@@ -797,7 +957,7 @@ pub fn log_held_addresses(held: usize) {
     }
     let upfs: std::collections::BTreeSet<String> = lock()
         .values()
-        .filter(|e| e.pending.address.is_some())
+        .filter(|e| !e.pending.held().is_none())
         .map(|e| e.pending.upf.clone())
         .collect();
     log::error!(
@@ -809,7 +969,14 @@ pub fn log_held_addresses(held: usize) {
 
 /// The recorded deletions, for the durable snapshot.
 pub fn snapshot() -> Vec<Pending> {
-    lock().values().map(|e| e.pending.clone()).collect()
+    let set = lock();
+    let durable = set.values().filter(|e| !e.probe);
+    durable.map(|e| e.pending.clone()).collect()
+}
+
+/// Whether the UPF still has, or may have, the session `smf_seid` that no SM context has.
+pub fn is_recorded(smf_seid: u64) -> bool {
+    lock().contains_key(&smf_seid)
 }
 
 /// Restore them (boot). The caller has put the addresses back into `pool`; one that no
@@ -817,20 +984,19 @@ pub fn snapshot() -> Vec<Pending> {
 /// do would never end: it is dropped, and its address freed.
 pub fn restore(
     pending: Vec<Pending>,
-    pool: &crate::address_pools::Ipv4Pools,
-    in_use: impl Fn(Ipv4Addr) -> bool,
+    ctx: &crate::context::SmfContext,
+    in_use: impl Fn(SessionAddress) -> bool,
 ) {
     let mut set = lock();
     for mut p in pending {
-        p.address = p.address.filter(|a| pool.hold(*a));
-        if let Some(a) = p.address.filter(|a| !in_use(*a)) {
-            pool.release(a);
+        let held = p.held().hold(ctx);
+        p.set_held(held);
+        if !in_use(held) {
+            held.release(ctx);
         }
         let entry = Entry::new(p);
         if entry.is_over() {
-            if let Some(a) = entry.pending.address {
-                pool.end_hold(a);
-            }
+            held.end_hold(ctx);
             continue;
         }
         set.insert(entry.pending.smf_seid, entry);
@@ -850,7 +1016,7 @@ pub fn render(out: &mut String) {
             "smf_n4_deletions_unconfirmed",
             "Sessions a UPF has or may have and no SM context has, until their deletion is \
              confirmed",
-            count(|e| !e.establishing),
+            count(|e| !e.establishing && !e.pending.away),
         ),
         (
             "smf_n4_establishments_unanswered",
@@ -881,12 +1047,12 @@ pub(crate) fn recorded_for_test() -> std::collections::HashSet<u64> {
 #[cfg(test)]
 pub(crate) fn retain_for_test(
     keep: &std::collections::HashSet<u64>,
-    pool: &crate::address_pools::Ipv4Pools,
+    ctx: &crate::context::SmfContext,
 ) {
     lock().retain(|seid, e| {
         let kept = keep.contains(seid);
-        if let Some(a) = e.pending.address.filter(|_| !kept) {
-            pool.end_hold(a);
+        if !kept {
+            e.pending.held().end_hold(ctx);
         }
         kept
     });
@@ -1076,6 +1242,8 @@ mod tests {
             establishment: Some("00ff".to_string()),
             upf: "upf.example:8805".to_string(),
             address: Some(ip),
+            prefix: None,
+            away: false,
         };
         let path = std::env::temp_dir().join(format!("smf-2658-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -1083,9 +1251,9 @@ mod tests {
         before.init(64, 256, 512);
         before.set_state_file(path.clone()).unwrap();
         assert!(before.ipv4_pool.reserve(ip));
-        restore(vec![pending.clone()], &before.ipv4_pool, |_| false);
+        restore(vec![pending.clone()], &before, |_| false);
         before.persist_now();
-        retain_for_test(&Default::default(), &before.ipv4_pool);
+        retain_for_test(&Default::default(), &before);
         assert!(before.ipv4_pool.reserve(ip), "the test's own hold ended");
 
         let mut after = SmfContext::new().into_global_for_test();
@@ -1101,14 +1269,64 @@ mod tests {
         // #3169: a record as written before it, and one with nothing left to do.
         let old = |json| serde_json::from_value::<Pending>(json).unwrap();
         let json = serde_json::json!({ "smfSeid": 7, "upfSeid": 0x99, "upf": "u", "address": ip });
-        restore(vec![old(json)], &after.ipv4_pool, |_| false);
+        restore(vec![old(json)], &after, |_| false);
         assert_eq!(snapshot()[0].upf_seids, [0x99]);
         lock().clear();
         after.ipv4_pool.end_hold(ip);
         assert!(after.ipv4_pool.reserve(ip));
         let json = serde_json::json!({ "smfSeid": 7, "upf": "u", "address": ip });
-        restore(vec![old(json)], &after.ipv4_pool, |_| false);
+        restore(vec![old(json)], &after, |_| false);
         assert!(snapshot().is_empty(), "it is over");
         assert!(after.ipv4_pool.reserve(ip), "and its address free");
+    }
+
+    /// #2668: nor the prefix of a UPF that is lost. It rests from the next association, also
+    /// one that keeps sessions.
+    #[tokio::test]
+    async fn a_restart_keeps_the_prefixes_of_a_lost_upf_2668() {
+        let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        let _seeded = SeededState::track();
+        let upf = pfcp_path::stand_in::associated_upf().await;
+        let prefix: Ipv6Addr = "2001:db8:7:5::".parse().unwrap();
+        let away = Pending {
+            smf_seid: 0x2668,
+            upf_seids: Vec::new(),
+            establishment: None,
+            upf: upf.client.recovery_time_stamp_key(),
+            address: None,
+            prefix: Some(prefix),
+            away: true,
+        };
+        let subnet = serde_yaml::from_str::<Vec<_>>("[{subnet: '2001:db8:7::/48'}]").unwrap();
+        let subnets = crate::address_pools::parse(&subnet, true).unwrap().1;
+        let path = std::env::temp_dir().join(format!("smf-2668-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let context = || {
+            let mut ctx = SmfContext::new().into_global_for_test();
+            ctx.init(64, 256, 512);
+            ctx.ipv6_pool = crate::ipv6_pools::Ipv6Pools::new(&subnets);
+            ctx.set_state_file(path.clone()).unwrap();
+            ctx
+        };
+        let before = context();
+        assert!(before.ipv6_pool.reserve(prefix));
+        restore(vec![away.clone()], &before, |_| false);
+        before.persist_now();
+        lock().clear();
+
+        let mut after = context();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(snapshot(), vec![away]);
+        assert!(after.ipv6_pool.resting().is_empty());
+        assert!(!after.ipv6_pool.reserve(prefix), "still held");
+        let pool = std::mem::take(&mut after.ipv6_pool);
+        let ctx = smf_self();
+        let own = std::mem::replace(&mut ctx.write().unwrap().ipv6_pool, pool);
+        associated_anew(&upf.client, true);
+        assert!(snapshot().is_empty());
+        let used = std::mem::replace(&mut ctx.write().unwrap().ipv6_pool, own);
+        let resting = used.resting();
+        assert_eq!(resting.first().map(|r| r.0), Some(prefix));
     }
 }

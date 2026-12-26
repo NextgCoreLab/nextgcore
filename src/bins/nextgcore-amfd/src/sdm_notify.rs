@@ -33,7 +33,9 @@
 //!   to);
 //! - a change of the subscribed S-NSSAIs (the Allowed NSSAI is decided at
 //!   registration and a change needs a UE Configuration Update, which this handler
-//!   does not drive).
+//!   does not drive);
+//! - a changed mobility restriction with a value that this AMF cannot read, and so not
+//!   enforce ([`crate::mobility_restrictions`]).
 //!
 //! The cause is `UNSPECIFIED_MSG_FAILURE`: TS 29.500 Table 5.2.7.2-1 pairs
 //! `MODIFICATION_NOT_ALLOWED` with 403, so it is not sent with a 400.
@@ -51,6 +53,9 @@
 //! UE-AMBR": the Namf handler queues the UE, and the NGAP task sends a CM-CONNECTED
 //! UE's NG-RAN node a UE CONTEXT MODIFICATION REQUEST with the UE-AMBR it then
 //! holds (TS 38.413 §8.3.4). A CM-IDLE UE's next Initial Context Setup carries it.
+//! A change of the mobility restrictions goes to both in the same way, with a
+//! CONFIGURATION UPDATE COMMAND, and one that does not allow the UE where it is ends its
+//! registration (TS 23.501 §5.3.4.1.2).
 
 use std::collections::BTreeSet;
 
@@ -474,6 +479,16 @@ fn check_applicable(
         }
         None => {}
     }
+    let restrictions = crate::mobility_restrictions::Restrictions::of(Some(after));
+    if let Some(m) = restrictions
+        .unreadable
+        .iter()
+        .find(|m| before.get(**m) != after.get(**m))
+    {
+        return Err(NotApplied::NotAllowed(format!(
+            "a change of am-data member {m} with a value that this AMF cannot enforce"
+        )));
+    }
     // #1776: a change of the UE-AMBR is not refused for a CM-CONNECTED UE; the Namf
     // handler has the NGAP task modify its UE context at NG-RAN (TS 23.502 §4.5.1).
     // The whole `nssai` member: the default and the other subscribed S-NSSAIs (TS 29.503
@@ -649,7 +664,7 @@ mod tests {
             ),
             (json!({"gpsis": ["msisdn-222222"]}), "dropped"),
             (
-                json!({"gpsis": ["msisdn-222222"], "rfspIndex": 7, "ratRestrictions": ["NR"]}),
+                json!({"gpsis": ["msisdn-222222"], "rfspIndex": 7, "ueUsageType": 1}),
                 "added",
             ),
         ] {

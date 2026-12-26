@@ -86,8 +86,12 @@
 #   eps-move           #2736  The EPS PDN connection of a session is the IE of TS 29.274 that an MME
 #                             reads. With its default bearer kept back the session is refused, and
 #                             without an EPS bearer ID there is no PDN connection.
+#   ipv6               #2668  Sessions with an IPv6 prefix, alone or beside an IPv4 address: the same
+#                      #3052  prefix at the PCF, the UPF and in the Router Advertisements to the UE.
+#                             No IPv6 for a DNN without it, nor through a UPF that loses what is for
+#                             the SMF, until a newer one is there.
 #
-# These cases check the messages of the SMF. They carry no user traffic. cases.txt has the
+# These cases check the messages of the SMF. They carry no user traffic but Router Solicitations. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
 # seen, or INVALID if peer.pl alone was too slow for a measurement; exit 0 only if all pass. At the
 # end the container may not have restarted.
@@ -99,6 +103,7 @@ CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription dns-delete not-charged"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
 CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos gbr-default eps-move"
+CASES+=" ipv6"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
