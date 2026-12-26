@@ -141,10 +141,10 @@ pub struct EventSubscription {
     pub max_reports: Option<u64>,
     /// The reports made so far.
     pub reports: u64,
-    /// Those of a subscription to a group, for each member and event: "The count of number of
-    /// reports is per UE and per Event Type granularity" (TS 23.502 §4.15.1). Empty without
-    /// `max_reports`.
-    pub member_reports: HashMap<(String, &'static str), u64>,
+    /// Those of a subscription to a group, for each event and member (SUPI): "The count of
+    /// number of reports is per UE and per Event Type granularity" (TS 23.502 §4.15.1).
+    /// Empty without `max_reports`.
+    pub member_reports: HashMap<&'static str, HashMap<String, u64>>,
     /// `ImmeRep`: report what is there when the subscription is made.
     pub immediate: bool,
     /// `sampRatio`, in percent (1 to 100).
@@ -260,12 +260,9 @@ impl EventSubscription {
     /// Whether the UE may still have a report of `event`. The maximum of a subscription to a
     /// group is that of each member; any other subscription ends with its last report.
     fn has_reports_left(&self, event: &str, ue: &str) -> bool {
-        let made = || {
-            let mut of_members = self.member_reports.iter();
-            of_members.find(|((member, of), _)| member == ue && *of == event)
-        };
+        let made = || self.member_reports.get(event)?.get(ue);
         self.max_reports
-            .is_none_or(|max| made().is_none_or(|(_, made)| *made < max))
+            .is_none_or(|max| made().is_none_or(|made| *made < max))
     }
 
     /// Whether the UE is in the part `sampRatio` selects. The choice depends on the
@@ -762,9 +759,9 @@ fn report(
         (_, None) => false,
         (None, Some(max)) => sub.reports >= max,
         (Some(_), Some(_)) => {
+            let made = sub.member_reports.entry(event).or_default();
             for ue in ues {
-                let made = sub.member_reports.entry((ue.to_string(), event));
-                *made.or_default() += 1;
+                *made.entry(ue.to_string()).or_default() += 1;
             }
             false
         }
