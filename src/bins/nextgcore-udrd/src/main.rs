@@ -5559,6 +5559,10 @@ fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
         if let Some(bar) = packet_services_bar(data) {
             sm_entry.insert("odbPacketServices".to_string(), bar.into());
         }
+        if !data.internal_group_ids.is_empty() {
+            let groups = data.internal_group_ids.clone();
+            sm_entry.insert("internalGroupIds".to_string(), groups.into());
+        }
         let mut dnn_configs = serde_json::Map::new();
         for sess in &slice.session {
             if let Some(dnn) = &sess.name {
@@ -9414,15 +9418,26 @@ udr:
         assert_eq!(am, json!({ "ratRestrictions": ["NR"] }));
     }
 
-    /// #2833: the groups of the record are the `internalGroupIds` of the am-data.
+    /// #2833, #3211: the groups of the record are the `internalGroupIds` of the am-data and of
+    /// each entry of the sm-data.
     #[test]
-    fn the_am_data_has_the_groups_of_the_subscriber_2833() {
+    fn the_am_and_sm_data_have_the_groups_of_the_subscriber_2833() {
         let mut data = nextgcore_dbi::types::NextgcoreSubscriptionData::new();
+        data.slice = vec![Default::default(), Default::default()];
         assert!(build_am_data(&data).get("internalGroupIds").is_none());
+        assert!(build_sm_data(&data)[1].get("internalGroupIds").is_none());
         let groups = ["0000000a-001-01-0A", "0000000b-001-01-0B"];
         data.internal_group_ids = groups.map(String::from).to_vec();
         let am = build_am_data(&data);
         assert_eq!(am["internalGroupIds"], json!(groups));
+        let sm = build_sm_data(&data);
+        let of_each = sm.as_array().unwrap().iter();
+        assert_eq!(
+            of_each
+                .filter(|e| e["internalGroupIds"] == json!(groups))
+                .count(),
+            2
+        );
     }
 
     /// #3202: the Closed Access Groups of the record are the `cagData` of the am-data.

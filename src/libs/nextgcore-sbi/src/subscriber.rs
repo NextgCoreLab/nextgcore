@@ -14,6 +14,19 @@ use crate::context::NfInstance;
 use crate::delegated::{Factor, Wanted};
 use crate::types::NfType;
 
+/// A `GroupId` (TS 29.571 Table 5.3.2-1): Group Service Identifier, MCC, MNC and Local Group
+/// ID (TS 23.003 §19.9).
+pub fn is_group_id(id: &str) -> bool {
+    let parts: Vec<&str> = id.split('-').collect();
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    matches!(parts[..], [service, mcc, mnc, local]
+        if service.len() == 8 && hex(service)
+            && mcc.len() == 3 && digits(mcc)
+            && matches!(mnc.len(), 2 | 3) && digits(mnc)
+            && matches!(local.len(), 2..=20) && local.len() % 2 == 0 && hex(local))
+}
+
 /// The entries of the list `name` of `v`. An empty list counts as absent (`minItems: 1`).
 pub fn list<'a>(v: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
     v.get(name)?.as_array().filter(|l| !l.is_empty())
@@ -507,6 +520,33 @@ pub fn with_info(mut profile: Value, info: Option<Value>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_id_is_as_ts_23_003_has_it_2833() {
+        for id in [
+            "0000000a-001-01-0A",
+            "FFFFFFFF-310-410-00112233445566778899",
+        ] {
+            assert!(is_group_id(id), "{id}");
+        }
+        for id in [
+            "",
+            "group-1",
+            "0000000-001-01-0A",
+            "0000000g-001-01-0A",
+            "0000000a-01-01-0A",
+            "0000000a-001-1-0A",
+            "0000000a-001-0a-0A",
+            "0000000a-001-01-",
+            "0000000a-001-01-0",
+            "0000000a-001-01-0A1",
+            "0000000a-001-01-0g",
+            "0000000a-001-01-0011223344556677889900",
+            "0000000a-001-01-0A-0A",
+        ] {
+            assert!(!is_group_id(id), "{id}");
+        }
+    }
 
     #[test]
     fn test_identity_range_numeric_not_lexical() {

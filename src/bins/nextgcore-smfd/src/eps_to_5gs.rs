@@ -1223,8 +1223,9 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
 
     // #2666: step 7 has the User Plane Security Policy. A repeated preparation has it from
     // the first one.
-    let up_security = match existing {
-        Some(_) => crate::up_security::of(&sm_context_ref),
+    let (up_security, group_ids) = match existing {
+        // Its groups are held already (#3211).
+        Some(_) => (crate::up_security::of(&sm_context_ref), Vec::new()),
         None => {
             crate::up_security::for_moved(
                 supi,
@@ -1339,6 +1340,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         sm_policy_uri: None,
                         supi: supi.to_string(),
                         gpsi: None,
+                        group_ids,
                         psi,
                         pti: 0,
                         pdu_session_type: crate::policy::pdu_session_type::IPV4,
@@ -3175,6 +3177,47 @@ mod tests {
                 "attempt {attempt}: the UE has not told its rate"
             );
         }
+        s5.close();
+    }
+
+    /// #3211: a session that moves here is in the groups of its UE, and a repeated preparation
+    /// keeps them.
+    #[tokio::test]
+    async fn a_moved_session_is_in_the_groups_of_its_ue_3211() {
+        let state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&state);
+        let _seeded = crate::context::SeededState::track();
+        let _upf = crate::pfcp_path::stand_in::associated_upf().await;
+        crate::context::smf_context_init(64, 256, 512);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udm, _, answer, _) = crate::tests::subscription::udm_answering().await;
+        let mut data = crate::tests::subscription::any_dnn();
+        for entry in data.as_array_mut().unwrap() {
+            entry["internalGroupIds"] = serde_json::json!(["0a0b0c0d-001-01-0A"]);
+        }
+        *answer.lock().unwrap() = (200, data.to_string());
+        let (s5, pgw_c, _) = establish_pdn(Some(&pco_with_psi(5))).await;
+        use base64::Engine as _;
+        let body = serde_json::json!({
+            "supi": format!("imsi-{IMSI}"),
+            "hoState": "PREPARING",
+            "ueEpsPdnConnection": base64::engine::general_purpose::STANDARD.encode(pdn_connection(pgw_c)),
+        });
+        for attempt in 1..=2 {
+            let resp = handle_create(&body).await;
+            assert_eq!(resp.status, 201, "attempt {attempt}");
+            let ctx = crate::context::smf_self();
+            let ctx = ctx.read().unwrap();
+            let bindings = ctx.policy_bindings.read().unwrap();
+            let mut moved = bindings.values().filter(|b| b.supi.ends_with(IMSI));
+            let groups = moved.next().map(|b| b.group_ids.clone());
+            assert_eq!(
+                groups,
+                Some(vec!["0a0b0c0d-001-01-0A".to_string()]),
+                "{attempt}"
+            );
+        }
+        udm.stop().await.ok();
         s5.close();
     }
 

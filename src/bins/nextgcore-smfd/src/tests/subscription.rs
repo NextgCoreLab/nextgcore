@@ -5,7 +5,7 @@ use super::session_release::create;
 use super::*;
 
 /// Any DNN, on the slices the create tests use.
-pub(super) fn any_dnn() -> serde_json::Value {
+pub(crate) fn any_dnn() -> serde_json::Value {
     let slices = [None, Some("010203"), Some("0000a1")].map(|sd| {
         serde_json::json!({
             "singleNssai": { "sst": 1, "sd": sd },
@@ -32,11 +32,11 @@ fn with_bar(bar: &str) -> (u16, String) {
     (200, data.to_string())
 }
 
-pub(super) type Answer = std::sync::Arc<std::sync::Mutex<(u16, String)>>;
-pub(super) type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+pub(crate) type Answer = std::sync::Arc<std::sync::Mutex<(u16, String)>>;
+pub(crate) type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
 /// A UDM whose sm-data answer the test sets, and its port. The leg is on.
-pub(super) async fn udm_answering() -> (nextgcore_sbi::server::SbiServer, u16, Answer, Calls) {
+pub(crate) async fn udm_answering() -> (nextgcore_sbi::server::SbiServer, u16, Answer, Calls) {
     let answer: Answer = Default::default();
     let calls: Calls = Default::default();
     let (now, seen) = (answer.clone(), calls.clone());

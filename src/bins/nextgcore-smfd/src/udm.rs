@@ -113,6 +113,8 @@ pub fn set_for_test(on: bool) {
 /// implemented and is not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubscribedSmData {
+    /// The groups the UE is in (`internalGroupIds`, #3211).
+    pub group_ids: Vec<String>,
     /// Subscribed session-AMBR uplink, in bits per second.
     pub sess_ambr_ul_bps: Option<u64>,
     /// Subscribed session-AMBR downlink, in bits per second.
@@ -414,9 +416,16 @@ pub fn parse_sm_data(
         v => Some(serde::Deserialize::deserialize(v).map_err(|_| SmDataError::Unavailable)?),
     };
 
+    let group_ids = entry["internalGroupIds"].as_array();
+    let group_ids = group_ids.into_iter().flatten();
+    let group_ids = group_ids
+        .filter_map(|g| g.as_str().map(str::to_string))
+        .collect();
+
     let ambr = &config["sessionAmbr"];
     let qos = &config["5gQosProfile"];
     Ok(SubscribedSmData {
+        group_ids,
         sess_ambr_ul_bps: ambr["uplink"].as_str().and_then(parse_bit_rate),
         sess_ambr_dl_bps: ambr["downlink"].as_str().and_then(parse_bit_rate),
         // 5Qi is 0..=255 in TS 29.571.
