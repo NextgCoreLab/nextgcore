@@ -218,7 +218,7 @@ pub(crate) async fn protect_for(
     Ok(Some(upu_info))
 }
 
-/// F-05 entry point: [`inject_upu_info`] with the parameters configured for all and the AUSF
+/// F-05 entry point: `inject_upu_info` with the parameters configured for all and the AUSF
 /// that authenticated the UE. Parameters that the UE acknowledged in the device it uses are
 /// left out (#2790).
 pub async fn maybe_inject_upu_info(supi: &str, raw: String) -> String {

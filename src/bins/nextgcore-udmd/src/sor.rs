@@ -268,7 +268,7 @@ pub(crate) async fn protect_for(
         .map(Some)
 }
 
-/// F-04 entry point: [`inject_sor_info`] with the steering configured for all and the AUSF
+/// F-04 entry point: `inject_sor_info` with the steering configured for all and the AUSF
 /// that authenticated the UE. It is a part of the am-data of every registration, also when
 /// the UE acknowledged it (`sdm_udr::information`).
 pub async fn maybe_inject_sor_info(supi: &str, raw: String) -> String {

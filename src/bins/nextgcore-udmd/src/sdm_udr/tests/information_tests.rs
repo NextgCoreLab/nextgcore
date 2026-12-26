@@ -307,6 +307,14 @@ async fn a_change_goes_protected_to_the_registered_amf_2790() {
     // No AMF is registered: it goes with the next registration.
     purge_amf(&rig.udm, supi, "amf-3gpp-access").await;
     rig.subscribe(supi, "amf-a", &amf).await;
+    rig.change(supi, new.clone()).await;
+    wait_idle().await;
+    assert_eq!((rig.ausf().asked, changes(&at_amf, 204).len()), (asked, 2));
+    // Nor when the record of the purged AMF is kept (TS 29.505).
+    let path = format!("/nudr-dr/v2/subscription-data/{supi}/context-data/amf-3gpp-access");
+    let purged = json!({"amfInstanceId": "amf-a", "purgeFlag": true});
+    rig.udr.lock().unwrap().docs.insert(path, purged);
+    new["sorInfo"] = steering("02");
     rig.change(supi, new).await;
     wait_idle().await;
     assert_eq!((rig.ausf().asked, changes(&at_amf, 204).len()), (asked, 2));
@@ -433,6 +441,8 @@ async fn acknowledged_parameters_are_not_sent_again_2790() {
     wait_idle().await;
     assert!(leg(supi).is_none());
     let kept = told(supi).expect("kept");
+    let saved = std::fs::read_to_string(&state).expect("the state file");
+    assert!(saved.contains("acknowledged") && !saved.contains(PEI));
     assert_eq!(kept.without_leg(), Some(kept));
     crash().await;
     init_state(Some(state)).await.expect("opens again");
@@ -562,7 +572,7 @@ fn the_state_is_read_by_the_version_before_and_after_2790() {
         seq: 7,
         resync: true,
         waiting: BTreeMap::from([("sorInfo".to_string(), 7)]),
-        acknowledged: serde_json::from_value(json!({"digest": "00", "pei": PEI})).unwrap(),
+        acknowledged: serde_json::from_value(json!({"digest": "00"})).unwrap(),
     };
     let saved = serde_json::to_value(&new).unwrap();
     assert_eq!(serde_json::from_value::<Told>(saved.clone()).unwrap(), new);
@@ -652,7 +662,7 @@ async fn the_acknowledged_parameters_go_with_the_subscriber_2790() {
     let supis: Vec<String> = (0..3).map(|n| format!("imsi-00101000027920{n}")).collect();
     let mut with = gpsis(1);
     with["upuInfo"] = parameters("12");
-    let sent = json!({"digest": "00", "pei": PEI});
+    let sent = json!({"digest": "00"});
     for (supi, doc) in supis.iter().zip([with, gpsis(1), Value::Null]) {
         rig.provision(supi, doc);
         let sent = serde_json::from_value(sent.clone()).unwrap();

@@ -37,26 +37,21 @@ impl Kind {
     }
 }
 
-/// UE parameters that a UE has, or was sent: a digest of the `upuDataList`, and the device,
-/// since the default configured NSSAI is stored in it.
+/// UE parameters that a UE has, or was sent, in one device, since the default configured NSSAI
+/// is stored in the device: a digest of the `upuDataList` and the PEI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UeParameters {
     digest: String,
-    pei: String,
 }
 
 impl UeParameters {
-    fn new(upu_data_list: &Value, pei: String) -> Self {
+    fn new(upu_data_list: &Value, pei: &str) -> Self {
+        let both = json!([upu_data_list, pei]).to_string();
+        let digest = nextgcore_crypt::sha::sha256(both.as_bytes());
         Self {
-            digest: digest(upu_data_list),
-            pei,
+            digest: crate::nudm_handler::bytes_to_hex(&digest),
         }
     }
-}
-
-fn digest(upu_data_list: &Value) -> String {
-    let digest = nextgcore_crypt::sha::sha256(upu_data_list.to_string().as_bytes());
-    crate::nudm_handler::bytes_to_hex(&digest)
 }
 
 /// At most this many UEs have their information protected and sent at a time after a change:
@@ -349,13 +344,12 @@ pub(crate) async fn device(supi: &str) -> Option<String> {
 /// Whether the UE `supi` acknowledged `upu_data_list` in the device `pei`.
 pub(crate) fn has_parameters(supi: &str, upu_data_list: &Value, pei: Option<&str>) -> bool {
     let acknowledged = told(supi).and_then(|told| told.acknowledged);
-    acknowledged
-        .is_some_and(|has| Some(has.pei.as_str()) == pei && has.digest == digest(upu_data_list))
+    acknowledged.is_some() && acknowledged == pei.map(|pei| UeParameters::new(upu_data_list, pei))
 }
 
 /// `upu_data_list` is being sent to `supi` in the device `pei`: what an acknowledgement is of.
 pub(crate) fn parameters_sent(supi: &str, upu_data_list: &Value, pei: Option<String>) {
-    let sent = pei.map(|pei| UeParameters::new(upu_data_list, pei));
+    let sent = pei.map(|pei| UeParameters::new(upu_data_list, &pei));
     if let Ok(context) = udm_self().read() {
         context.upu_set_sent(supi, sent);
     }
