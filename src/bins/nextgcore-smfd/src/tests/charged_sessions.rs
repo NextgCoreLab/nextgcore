@@ -214,8 +214,12 @@ async fn a_session_is_opened_updated_and_ended_2737() {
         net.until_counted(round as u64 * 6000).await;
     }
     let b = net.binding();
+    let released = std::time::Instant::now();
     net.release().await;
     chf.until("the Termination", Got::done).await;
+    // Not after the 3 s that it waits for a UPF without an answer.
+    let took = released.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
     let requests = std::mem::take(&mut chf.got().requests);
     let operations: Vec<&str> = requests.iter().map(|(o, ..)| o.as_str()).collect();
     assert_eq!(operations, ["create", "update", "update", "release"]);
@@ -972,12 +976,14 @@ async fn charging_is_turned_off_2737() {
     let Ok(chf::Chf::At(uri)) = uri else {
         panic!("{uri:?}")
     };
-    charging::configure(charging::Settings {
+    let off = |chf: Option<String>| charging::Settings {
         enabled: false,
-        chf: Some(uri.clone()),
+        chf,
         ..limits(0)
-    });
+    };
+    charging::configure(off(None));
     assert!(chf::watch().is_none(), "the NRF is not asked");
+    charging::configure(off(Some(uri.clone())));
     let named = json!({ "chargingInfo": { "primaryChfAddress": uri } });
     let net = Net::new(6, merged(all_traffic(), named)).await;
     let b = net.binding();

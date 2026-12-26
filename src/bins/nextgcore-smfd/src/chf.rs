@@ -537,6 +537,8 @@ mod tests {
         let two = json!({ "chfInfo": null, "chfInfoList": {
             "a": { "supiRangeList": supis, "plmnRangeList": [{ "start": "00102", "end": "00102" }] },
             "b": { "plmnRangeList": [{ "start": "00103", "end": "00103" }] },
+            "c": { "supiRangeList": [{ "start": "001040000000000", "end": "001049999999999" }],
+                "plmnRangeList": [{ "start": "00101", "end": "00101" }] },
         } });
         let two = profile("a", "192.0.2.1", two);
         assert!(!super::serves(&two, &session("imsi-001010000000007")));
