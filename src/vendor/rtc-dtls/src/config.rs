@@ -135,6 +135,8 @@ pub struct ConfigBuilder {
     server_name: String,
     mtu: usize,
     replay_protection_window: usize,
+    replay_protection_off: bool,
+    fail_on_discard: bool,
 }
 
 impl Default for ConfigBuilder {
@@ -162,6 +164,8 @@ impl Default for ConfigBuilder {
             server_name: String::default(),
             mtu: 0,
             replay_protection_window: 0,
+            replay_protection_off: false,
+            fail_on_discard: false,
         }
     }
 }
@@ -360,6 +364,23 @@ impl ConfigBuilder {
     /// accepted packet will be discarded. (default is 64)
     pub fn with_replay_protection_window(mut self, replay_protection_window: usize) -> Self {
         self.replay_protection_window = replay_protection_window;
+        self
+    }
+
+    /// Accepts every record that decrypts, whatever its sequence number: for a carrier that
+    /// delivers each record once and authenticates it, as RFC 6083 section 4.3 demands of
+    /// SCTP with SCTP-AUTH.
+    pub fn without_replay_protection(mut self) -> Self {
+        self.replay_protection_off = true;
+        self
+    }
+
+    /// Makes [`Endpoint::read`](crate::endpoint::Endpoint::read) fail for a record that is
+    /// otherwise discarded without a word, one that does not decrypt for example. For a carrier
+    /// that loses, repeats and forges nothing: there such a record is never harmless. No alert is
+    /// sent for it.
+    pub fn fail_on_discard(mut self) -> Self {
+        self.fail_on_discard = true;
         self
     }
 }
@@ -659,6 +680,8 @@ impl ConfigBuilder {
             maximum_transmission_unit,
             maximum_retransmit_number,
             replay_protection_window,
+            replay_protection_off: self.replay_protection_off,
+            fail_on_discard: self.fail_on_discard,
         })
     }
 }
@@ -719,6 +742,8 @@ pub struct HandshakeConfig {
     pub(crate) maximum_transmission_unit: usize,
     pub(crate) maximum_retransmit_number: usize,
     pub(crate) replay_protection_window: usize,
+    pub(crate) replay_protection_off: bool,
+    pub(crate) fail_on_discard: bool,
 }
 
 impl fmt::Debug for HandshakeConfig {
@@ -779,6 +804,8 @@ impl HandshakeConfig {
             maximum_transmission_unit: DEFAULT_MTU,
             maximum_retransmit_number: DEFAULT_MAXIMUM_RETRANSMIT_NUMBER,
             replay_protection_window: DEFAULT_REPLAY_PROTECTION_WINDOW,
+            replay_protection_off: false,
+            fail_on_discard: false,
         }
     }
 

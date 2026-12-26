@@ -6,9 +6,12 @@ use super::handshake::handshake_random::*;
 use super::prf::*;
 use crypto::RTCCryptoProvider;
 use crypto::SecretVec;
+#[cfg(feature = "state-serialization")]
 use rkyv::{Archive, Deserialize, Serialize};
 use shared::error::*;
-use std::io::{BufWriter, Cursor};
+use std::io::BufWriter;
+#[cfg(feature = "state-serialization")]
+use std::io::Cursor;
 use std::sync::Arc;
 
 // State holds the dtls connection state and implements both encoding.BinaryMarshaler and encoding.BinaryUnmarshaler
@@ -54,6 +57,7 @@ pub struct State {
     //pub(crate) replay_detector: Vec<Box<dyn ReplayDetector>>,
 }
 
+#[cfg(feature = "state-serialization")]
 #[derive(Archive, Serialize, Deserialize, PartialEq, Debug)]
 struct SerializedState {
     local_epoch: u16,
@@ -112,6 +116,7 @@ impl State {
 }
 
 impl State {
+    #[cfg(feature = "state-serialization")]
     fn serialize(&self) -> Result<SerializedState> {
         let mut local_rand = vec![];
         {
@@ -155,6 +160,7 @@ impl State {
         })
     }
 
+    #[cfg(feature = "state-serialization")]
     fn deserialize(&mut self, serialized: &SerializedState) -> Result<()> {
         // Set epoch values
         self.local_epoch = serialized.local_epoch;
@@ -242,6 +248,7 @@ impl State {
     /// # Errors
     ///
     /// Fails if the state is incomplete.
+    #[cfg(feature = "state-serialization")]
     pub fn marshal_binary(&self) -> Result<Vec<u8>> {
         let serialized = self.serialize()?;
 
@@ -261,6 +268,7 @@ impl State {
     /// # Errors
     ///
     /// Fails if `data` is truncated or malformed.
+    #[cfg(feature = "state-serialization")]
     pub fn unmarshal_binary(&mut self, data: &[u8]) -> Result<()> {
         let serialized: SerializedState =
             match rkyv::access::<ArchivedSerializedState, rkyv::rancor::Error>(data)
@@ -310,7 +318,7 @@ impl State {
         context: &[u8],
         length: usize,
     ) -> Result<SecretVec> {
-        if self.local_epoch == 0 {
+        if self.master_secret.is_empty() {
             return Err(Error::HandshakeInProgress);
         } else if !context.is_empty() {
             return Err(Error::ContextUnsupported);

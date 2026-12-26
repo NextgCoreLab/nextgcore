@@ -112,6 +112,9 @@ pub(crate) struct FragmentBuffer {
     size: usize,
 
     current_message_sequence_number: u16,
+
+    // a fragment was dropped since the last call of `take_dropped`
+    dropped: bool,
 }
 
 impl FragmentBuffer {
@@ -120,6 +123,7 @@ impl FragmentBuffer {
             cache: HashMap::new(),
             size: 0,
             current_message_sequence_number: 0,
+            dropped: false,
         }
     }
 
@@ -153,16 +157,27 @@ impl FragmentBuffer {
         Ok(true)
     }
 
+    /// Whether a fragment was dropped since the last call.
+    pub fn take_dropped(&mut self) -> bool {
+        std::mem::take(&mut self.dropped)
+    }
+
     fn insert(&mut self, epoch: u16, header: &HandshakeHeader, data: &[u8]) {
+        self.dropped |= !self.try_insert(epoch, header, data);
+    }
+
+    /// Whether the whole fragment was new and is kept.
+    fn try_insert(&mut self, epoch: u16, header: &HandshakeHeader, data: &[u8]) -> bool {
         let seq_num = header.message_sequence;
         if seq_num < self.current_message_sequence_number || seq_num >= MAX_HANDSHAKE_MESSAGES {
-            return;
+            return false;
         }
         // Carries nothing, unless the message itself is empty.
         if data.is_empty() && header.length != 0 {
-            return;
+            return false;
         }
 
+        let is_new = !self.cache.contains_key(&seq_num);
         let message = self
             .cache
             .entry(seq_num)
@@ -177,14 +192,18 @@ impl FragmentBuffer {
         if message.handshake_type != header.handshake_type
             || message.length != header.length
             || message.epoch != epoch
-            || data.is_empty()
         {
-            return;
+            return false;
+        }
+        if data.is_empty() {
+            return is_new;
         }
 
         let old_size = message.size();
         message.insert(header.fragment_offset as usize, data);
-        self.size = self.size - old_size + message.size();
+        let size = message.size();
+        self.size = self.size - old_size + size;
+        size == old_size + data.len()
     }
 
     pub fn pop(&mut self) -> Result<(Vec<u8>, u16)> {

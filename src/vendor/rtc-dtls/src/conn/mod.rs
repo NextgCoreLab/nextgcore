@@ -66,6 +66,20 @@ pub(crate) static INVALID_KEYING_LABELS: &[&str] = &[
     "key expansion",
 ];
 
+/// The detector of [`ConfigBuilder::without_replay_protection`](crate::config::ConfigBuilder).
+struct AcceptAll;
+
+impl ReplayDetector for AcceptAll {
+    fn check(&mut self, _seq: u64) -> bool {
+        true
+    }
+
+    fn accept(&mut self) {}
+}
+
+/// Whether a record was a handshake record, and the alert and the error it causes.
+type Incoming = (bool, Option<Alert>, Option<Error>);
+
 // Conn represents a DTLS connection
 /// One DTLS association: the handshake state machine plus the record layer around it.
 pub struct DTLSConn {
@@ -73,6 +87,8 @@ pub struct DTLSConn {
     maximum_transmission_unit: usize,
     pub(crate) maximum_retransmit_number: usize,
     replay_protection_window: usize,
+    replay_protection_off: bool,
+    fail_on_discard: bool,
     replay_detector: Vec<Box<dyn ReplayDetector>>,
     incoming_decrypted_packets: VecDeque<BytesMut>, // Decrypted Application Data or error, pull by calling `Read`
     incoming_encrypted_packets: VecDeque<Vec<u8>>,
@@ -160,6 +176,8 @@ impl DTLSConn {
             maximum_transmission_unit: handshake_config.maximum_transmission_unit,
             maximum_retransmit_number: handshake_config.maximum_retransmit_number,
             replay_protection_window: handshake_config.replay_protection_window,
+            replay_protection_off: handshake_config.replay_protection_off,
+            fail_on_discard: handshake_config.fail_on_discard,
             replay_detector: vec![],
             incoming_decrypted_packets: VecDeque::new(),
             incoming_encrypted_packets: VecDeque::new(),
@@ -605,25 +623,32 @@ impl DTLSConn {
     ///
     /// Dropping is safe for a genuine record: the peer retransmits its flight, and by then the
     /// cipher suite is initialized, the queue is drained, and nothing needs to be queued.
-    fn enqueue_encrypted_packet(&mut self, pkt: Vec<u8>) {
+    fn enqueue_encrypted_packet(&mut self, pkt: Vec<u8>) -> Incoming {
         if early_queue_has_room(
             self.incoming_encrypted_packets.iter().map(Vec::len),
             pkt.len(),
         ) {
             self.incoming_encrypted_packets.push_back(pkt);
+            (false, None, None)
         } else {
             debug!(
                 "{}: early record queue is full, dropping packet",
                 srv_cli_str(self.is_client)
             );
+            self.discard("no room for a record that came early")
         }
     }
 
-    fn handle_incoming_packet(
-        &mut self,
-        mut pkt: Vec<u8>,
-        enqueue: bool,
-    ) -> (bool, Option<Alert>, Option<Error>) {
+    /// The result for a record that is dropped: an error under
+    /// [`ConfigBuilder::fail_on_discard`](crate::config::ConfigBuilder::fail_on_discard).
+    fn discard(&self, why: &'static str) -> Incoming {
+        let error = self
+            .fail_on_discard
+            .then(|| Error::Other(format!("discarded a record: {why}")));
+        (false, None, error)
+    }
+
+    fn handle_incoming_packet(&mut self, mut pkt: Vec<u8>, enqueue: bool) -> Incoming {
         // Parse the 13-byte header from the slice directly: `BufReader` would
         // heap-allocate an 8 KiB buffer for every inbound record.
         let mut reader = pkt.as_slice();
@@ -637,7 +662,7 @@ impl DTLSConn {
                     srv_cli_str(self.is_client),
                     err
                 );
-                return (false, None, None);
+                return self.discard("it has no valid header");
             }
         };
 
@@ -653,7 +678,7 @@ impl DTLSConn {
                 h.epoch,
                 h.sequence_number,
             );
-            return (false, None, None);
+            return self.discard("an unexpected ChangeCipherSpec");
         }
 
         // Validate epoch
@@ -666,16 +691,16 @@ impl DTLSConn {
                     h.epoch,
                     h.sequence_number,
                 );
-                return (false, None, None);
+                return self.discard("a future epoch");
             }
             if enqueue {
                 debug!(
                     "{}: received packet of next epoch, queuing packet",
                     srv_cli_str(self.is_client)
                 );
-                self.enqueue_encrypted_packet(pkt);
+                return self.enqueue_encrypted_packet(pkt);
             }
-            return (false, None, None);
+            return self.discard("the next epoch after the handshake");
         }
 
         // Once the handshake has completed, a genuine peer only sends old-epoch handshake
@@ -697,16 +722,19 @@ impl DTLSConn {
                 epoch,
                 h.sequence_number,
             );
-            return (false, None, None);
+            return self.discard("an old epoch");
         }
 
         // Anti-replay protection
         while self.replay_detector.len() <= h.epoch as usize {
-            self.replay_detector
-                .push(Box::new(SlidingWindowDetector::new(
+            self.replay_detector.push(if self.replay_protection_off {
+                Box::new(AcceptAll)
+            } else {
+                Box::new(SlidingWindowDetector::new(
                     self.replay_protection_window,
                     MAX_SEQUENCE_NUMBER,
-                )));
+                ))
+            });
         }
 
         let ok = self.replay_detector[h.epoch as usize].check(h.sequence_number);
@@ -717,7 +745,7 @@ impl DTLSConn {
                 h.epoch,
                 h.sequence_number,
             );
-            return (false, None, None);
+            return self.discard("a repeated sequence number");
         }
 
         // Decrypt
@@ -735,9 +763,9 @@ impl DTLSConn {
                         "{}: handshake not finished, queuing packet",
                         srv_cli_str(self.is_client)
                     );
-                    self.enqueue_encrypted_packet(pkt);
+                    return self.enqueue_encrypted_packet(pkt);
                 }
-                return (false, None, None);
+                return self.discard("no keys yet");
             }
 
             if let Some(cipher_suite) = &mut self.state.cipher_suite {
@@ -759,7 +787,7 @@ impl DTLSConn {
                                 None,
                             );
                         } else {
-                            return (false, None, None);
+                            return self.discard("it does not decrypt");
                         }
                     }
                 };
@@ -770,7 +798,8 @@ impl DTLSConn {
         // may trigger a last-flight retransmission. Authenticate a repeat and match it
         // against the Finished already received before signaling the endpoint.
         if self.is_handshake_completed() && h.content_type == ContentType::Handshake {
-            let repeats_finished = h.epoch != 0
+            let repeats_finished = !self.fail_on_discard
+                && h.epoch != 0
                 && self.cache.matches_received_finished(
                     &pkt[RECORD_LAYER_HEADER_SIZE..],
                     h.epoch,
@@ -779,7 +808,10 @@ impl DTLSConn {
             if repeats_finished {
                 self.replay_detector[h.epoch as usize].accept();
             }
-            return (repeats_finished, None, None);
+            if !repeats_finished {
+                return self.discard("a handshake record after the handshake");
+            }
+            return (true, None, None);
         }
 
         let is_handshake = match self.fragment_buffer.push(&pkt) {
@@ -792,9 +824,12 @@ impl DTLSConn {
                     srv_cli_str(self.is_client),
                     err
                 );
-                return (false, None, None);
+                return self.discard("malformed handshake fragments");
             }
         };
+        if self.fragment_buffer.take_dropped() && self.fail_on_discard {
+            return self.discard("a handshake fragment out of place");
+        }
         if is_handshake {
             self.replay_detector[h.epoch as usize].accept();
             if self.current_handshake_state == HandshakeState::Waiting {
@@ -826,6 +861,9 @@ impl DTLSConn {
                             srv_cli_str(self.is_client),
                             err
                         );
+                        if self.fail_on_discard {
+                            return self.discard("a malformed handshake message");
+                        }
                         continue;
                     }
                 };
@@ -889,9 +927,9 @@ impl DTLSConn {
                             "{}: CipherSuite not initialized, queuing packet",
                             srv_cli_str(self.is_client)
                         );
-                        self.enqueue_encrypted_packet(pkt);
+                        return self.enqueue_encrypted_packet(pkt);
                     }
-                    return (false, None, None);
+                    return self.discard("no keys yet");
                 }
 
                 debug!(
@@ -932,7 +970,7 @@ impl DTLSConn {
                         "{}: early application data queue is full, dropping packet",
                         srv_cli_str(self.is_client)
                     );
-                    return (false, None, None);
+                    return self.discard("no room for data that came early");
                 }
 
                 self.replay_detector[h.epoch as usize].accept();

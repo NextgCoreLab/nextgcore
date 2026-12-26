@@ -14,6 +14,9 @@
 //!   - Compatible with standard SCTP implementations (Open5GS, srsRAN, etc.)
 //!   - Docker: use `38412:38412/sctp` port mapping
 //!
+//! - `dtls` (part of `kernel`): DTLS over SCTP (RFC 6083) for N2, the protocol part only. No
+//!   transport uses it yet.
+//!
 //! # Docker SCTP Setup
 //! To enable kernel SCTP in Docker:
 //! 1. Load SCTP module on host: `sudo modprobe sctp`
@@ -57,6 +60,10 @@ pub(crate) const MAX_WAITING: usize = 4 << 20;
 /// How long nothing of that is taken before the peer is given up.
 #[cfg(any(test, feature = "sctp-proto"))]
 pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+// DTLS over SCTP for N2 (#2688), without a transport yet
+#[cfg(feature = "dtls")]
+pub mod dtls;
 
 /// #1142: the answer to an out-of-the-blue packet (RFC 9260 §8.4).
 pub mod ootb;
