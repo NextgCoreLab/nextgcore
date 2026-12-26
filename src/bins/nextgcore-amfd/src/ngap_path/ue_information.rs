@@ -259,7 +259,10 @@ impl NgapServer {
         });
         if let Some((supi, info, udm, priority)) = info.flatten() {
             let udm = udm.or_else(|| self.pinned_udm());
-            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm);
+            let of = supi.clone();
+            let udm = async move {
+                udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm, &of).await
+            };
             steering::send_acknowledgement(kind, id, supi, info, udm, priority);
         }
     }

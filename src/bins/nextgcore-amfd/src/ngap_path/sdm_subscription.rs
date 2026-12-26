@@ -76,7 +76,7 @@ impl NgapServer {
     fn start_late_subscription(&mut self, supi: String, priority: Option<u8>) {
         let udm = self.pinned_udm();
         self.sbi_offload.spawn(with_priority(priority, async move {
-            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm).await;
+            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm, &supi).await;
             let token = crate::sbi_path::new_callback_token();
             let instance = amf_instance_id();
             let call = crate::sbi_path::call_udm_sdm_subscribe(&udm, &supi, &instance, &token);

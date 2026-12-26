@@ -437,7 +437,8 @@ impl NgapServer {
             if let Some(purge) = purge {
                 super::udm_purge_ended(purge).await;
             }
-            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmUecm).await;
+            let udm =
+                udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmUecm, &uecm_supi).await;
             let result = crate::sbi_path::retry_peer_update("UECM registration", || {
                 crate::sbi_path::call_udm_uecm_registration(
                     &udm,
@@ -457,7 +458,8 @@ impl NgapServer {
             }
             // #1210: the SDM subscription, after the registration: with
             // `implicitUnsubscribe` the UDM ends the old AMF's when this AMF registers.
-            let sdm = crate::sbi_path::same_udm(&udm, crate::sbi_path::SbiServiceType::NudmSdm);
+            let service = crate::sbi_path::SbiServiceType::NudmSdm;
+            let sdm = crate::sbi_path::same_udm(&udm, service, &uecm_supi);
             let sdm_subscription = if result.is_ok() {
                 takeover_sdm_resubscribe(&sdm, &uecm_supi, &uecm_instance, old_sdm_subscription)
                     .await

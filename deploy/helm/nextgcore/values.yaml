@@ -237,6 +237,23 @@ amf:
   metrics:
     enabled: true
     port: 9090
+  # N2 (#2688). TS 33.501 §9.2 asks for DTLS or IPsec on it.
+  ngap:
+    # userspace: SCTP over UDP, for nextgsim. kernel: SCTP itself, which DTLS needs. The nodes
+    # then need the sctp kernel module, and the port is declared SCTP.
+    sctpBackend: userspace
+    security:
+      # "off", "allowed" or "required", in quotes: YAML reads a bare off as false.
+      mode: "off"
+      # A Secret of yours with tls.crt (the AMF's certificate and its chain), tls.key and ca.crt
+      # (the CA of the gNBs' certificates). The AMF reads it at its start only.
+      secretName: ""
+      # Which certificate may be which gNB: a list of {name: <DNS name>, gnb_id: <number>}.
+      # Empty: every certificate of the CA may be any gNB, and the AMF warns about it.
+      gnbs: []
+      # true states that IPsec or a closed network protects N2, and ends the AMF's warning. It
+      # protects nothing itself, so set it only where that is so.
+      externalProtection: false
   config:
     # The GUAMI's AMF Region (0-255) and AMF Set (0-1023), decimal. The NRF's
     # derived nrf.nfSetAllowlist entry follows them (#2052).

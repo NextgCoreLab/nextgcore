@@ -171,6 +171,12 @@ async fn the_scp_finds_the_ausf_the_udm_and_the_nssf_2931() {
                     let requester = header(r, "3gpp-Sbi-Discovery-requester-nf-type");
                     assert_eq!(requester.as_deref(), Some("AMF"));
                     let service = header(r, "3gpp-Sbi-Discovery-service-names");
+                    // #3511: whom it is for.
+                    let supi = header(r, "3gpp-Sbi-Discovery-supi");
+                    let indicator = header(r, "3gpp-Sbi-Discovery-routing-indicator");
+                    let of_ue = (nf == "UDM").then(|| uri.split('/').nth(3).unwrap());
+                    assert_eq!(supi.as_deref(), of_ue, "{uri}");
+                    assert_eq!(indicator, None, "any AUSF serves the default one");
                     format!("{nf} {}", service.unwrap_or_default())
                 }
                 None => header(r, "3gpp-Sbi-Target-apiRoot").unwrap_or_default(),
@@ -240,9 +246,8 @@ async fn in_a_process_of_its_own_2931() {
     assert!(lost.is_err(), "it may still be there");
 
     // What the SCP says of the way to a UDM is no answer about the subscriber.
-    let udm = crate::sbi_path::producer(SbiServiceType::NudmSdm)
-        .await
-        .expect("a UDM");
+    let producer = |supi| crate::sbi_path::producer_for(SbiServiceType::NudmSdm, supi);
+    let udm = producer(SUPI).await.expect("a UDM");
     let client = crate::sbi_path::producer_client(&udm, NfType::Udm);
     let cap = crate::sbi_path::max_response_body_for(NfType::Udm);
     assert_eq!(client.config().max_response_body, Some(cap));
@@ -253,6 +258,7 @@ async fn in_a_process_of_its_own_2931() {
             GmmCause::UeIdentityCannotBeDerivedByTheNetwork,
         ),
     ] {
+        let udm = producer(supi).await.expect("a UDM");
         let refused = call_udm_sdm_get_am_data(&udm, supi).await;
         let refused = refused.expect_err("refused");
         assert_eq!(gmm_cause_from_sbi_error(&refused), cause, "{supi}");
@@ -279,12 +285,13 @@ async fn authentication(rig: &mut Rig) {
     assert_eq!(ue.amf_ue.supi.as_deref(), Some(SUPI));
     rig.server.forget_ue(id);
 
-    let ausf = crate::sbi_path::producer(SbiServiceType::NausfAuth)
+    let suci = "suci-0-001-01-0-0-0-1";
+    let ausf = crate::sbi_path::producer_for(SbiServiceType::NausfAuth, suci)
         .await
         .expect("an AUSF");
     let unnamed = crate::sbi_path::call_ausf_authenticate_with_resync(
         &ausf,
-        "suci-0-001-01-0-0-0-1",
+        suci,
         "5G:mnc001.mcc001.3gppnetwork.org",
         None,
     )

@@ -142,8 +142,41 @@ done
 | `nrf.nfSetAllowlist` | unset (derived) | #2052: rendered as `nrf.nf_set_allowlist` (#1719, #2035). Unset, one entry for the chart's AMF: the AMF Set NF Set ID of its GUAMI (`global.plmn`, `amf.config.amfId`; by default `set001.region02.amfset.5gc.mnc070.mcc999`), type AMF, and the AMF's `nfInstanceId` only. Under `global.sbiProfile=production` the NRF refuses an AMF's GUAMIs without such an entry. Set a list of `{nf_set_id, nf_types, nf_instance_ids}` to add other AMFs or NF sets; it replaces the derived entry, so keep the chart's AMF in it (the render fails otherwise). Under `global.sbiProfile=production` every entry must name its `nf_instance_ids` (#2069): an id-less entry would admit any certificate of its type. |
 | `global.sbiProfile` | `dev` | #2069: read as the NFs read it: `production`/`prod` (any case) or `dev`/`development`/`insecure`/`local`/`test`; any other value fails the render. Only a key left out takes the default `dev`, and a bare `sbiProfile:` (null) in a values file counts as left out, because helm drops a null key before the chart sees it. So it renders `dev`; to mean production, write `sbiProfile: production` (#2136). an empty value (`--set global.sbiProfile=` with an unset variable) or a non-string (`false`, `0`) also fails the render, because the NFs read each of those as production (R41 on #2114). #2052: under `dev` the NSSF config renders `oauth2.require: false` (this chart issues no tokens). Under `production` it renders `require: true`, so the NSSF verifies Bearer tokens against the NRF's JWKS (TS 33.501 §13.4.1) like the production profile's other NFs; the NRF must issue tokens (`global.sbiProfile=production` with OAuth2, above). |
 | `subscriber.*` | test IMSI | Must match the UE's USIM config. |
-| `amf.service.headless`, `upf.service.headless` | `true` | Leave alone. NGAP and GTP-U are UDP; kube-proxy's per-flow balancing plus a conntrack timeout breaks both. |
+| `amf.service.headless`, `upf.service.headless` | `true` | Leave alone. NGAP (by default) and GTP-U are UDP; kube-proxy's per-flow balancing plus a conntrack timeout breaks both. |
+| `amf.ngap.sctpBackend` | `userspace` | `kernel`: SCTP itself instead of SCTP over UDP, for a gNB of another vendor and for DTLS. The nodes need the `sctp` kernel module, and the port is declared SCTP. |
+| `amf.ngap.security.*` | `mode: "off"` | #2688: DTLS on N2, see below. |
 | `<nf>.service.type` | `ClusterIP` | Leave alone (#1365). The SBI and `/metrics` are unauthenticated in the dev profile; NodePort or LoadBalancer opens them on every node IP or to the load balancer's audience. Reach a Service from a workstation with `kubectl -n <ns> port-forward svc/<release>-nrf 7777:7777`, which listens on 127.0.0.1. CI renders the defaults and fails on any non-ClusterIP Service. |
+
+## DTLS on N2
+
+TS 33.501 §9.2 asks for DTLS over SCTP or IPsec between the gNB and the AMF. By default the
+chart has neither, and the AMF warns about it. For DTLS, put the AMF's certificate with its
+chain, its key and the CA of the gNBs' certificates into a Secret, then:
+
+```bash
+kubectl create secret generic amf-n2 -n <namespace> \
+  --from-file=tls.crt=<file> --from-file=tls.key=<file> --from-file=ca.crt=<file>
+```
+
+```yaml
+amf:
+  ngap:
+    sctpBackend: kernel
+    security:
+      mode: "required"        # "allowed" also serves gNBs without DTLS and does not protect N2
+      secretName: amf-n2
+      gnbs:                   # which certificate may be which gNB
+        - {name: gnb-1.ran.example, gnb_id: 1}
+```
+
+- Every node that can run the AMF needs the `sctp` kernel module, and the image an amfd
+  built with `kernel-sctp`, as `docker/rust/Dockerfile.builder` does.
+- The AMF reads the files at its start only. After a change of the Secret:
+  `kubectl rollout restart deploy/<release>-amf`.
+- `docker/rust/certs/generate-n2-certs.sh` makes certificates for development.
+- Where IPsec or a closed network protects N2 instead, `externalProtection: true` says so
+  and ends the warning.
+- The keys are those of `amf.ngap.security` in `docs-book/src/configuration/amf.md`.
 
 ## External MongoDB
 

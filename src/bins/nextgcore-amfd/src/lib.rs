@@ -2286,6 +2286,70 @@ mod tests {
         }
     }
 
+    /// #2688: DTLS on N2 from the values of the Helm chart: what amfd reads, the backend, the
+    /// protocol of the port and the Secret. Values that would leave N2 unprotected fail the render.
+    #[test]
+    fn the_helm_chart_puts_n2_under_dtls_2688() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let render = |values: &[&str]| {
+            let args: Vec<&str> = values.iter().flat_map(|v| ["--set", *v]).collect();
+            nextgcore_core::helm_render::try_render_chart_with(&root, &args)
+        };
+        let ngap = |rendered: &str| {
+            let text = nextgcore_core::helm_render::config_in(rendered, "amf.yaml").unwrap();
+            let yaml = serde_yaml::from_str::<AmfYaml>(&text).expect("Helm amf.yaml");
+            assert!(yaml.amf.is_some(), "amf:");
+            let yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+            yaml["amf"]["ngap"]["security"].clone()
+        };
+        let Some(default) = render(&[]) else { return };
+        let default = default.expect("the default values render");
+        assert_eq!(ngap(&default)["mode"], "off");
+        assert_eq!(ngap(&default)["external_protection"], false);
+        assert!(!default.contains("protocol: SCTP") && !default.contains("n2-tls"));
+
+        let kernel = "amf.ngap.sctpBackend=kernel";
+        let secret = "amf.ngap.security.secretName=my-n2";
+        let required = "amf.ngap.security.mode=required";
+        let dtls = render(&[
+            kernel,
+            secret,
+            required,
+            "amf.ngap.security.gnbs[0].name=gnb-1.ran.example",
+            "amf.ngap.security.gnbs[0].gnb_id=1",
+        ])
+        .unwrap()
+        .expect("DTLS renders");
+        let security = ngap(&dtls);
+        assert_eq!(security["mode"], "required");
+        assert_eq!(security["certificate"], "/etc/nextgcore/n2/tls.crt");
+        assert_eq!(security["private_key"], "/etc/nextgcore/n2/tls.key");
+        assert_eq!(security["ca"], "/etc/nextgcore/n2/ca.crt");
+        assert_eq!(security["gnbs"][0]["name"], "gnb-1.ran.example");
+        assert_eq!(security["gnbs"][0]["gnb_id"], 1);
+        // The port of the pod and of the Service.
+        assert_eq!(dtls.matches("protocol: SCTP").count(), 2);
+        assert!(dtls.contains(r#""--sctp-backend", "kernel"]"#));
+        assert!(dtls.contains("mountPath: /etc/nextgcore/n2\n"));
+        assert!(dtls.contains("secretName: my-n2\n"));
+
+        for (values, text) in [
+            (&["amf.ngap.security.mode=false"][..], "in quotes"),
+            (&["amf.ngap.security.mode=on"], "in quotes"),
+            (&["amf.ngap.sctpBackend=sctp"], "use userspace or kernel"),
+            (&[required, secret], "needs amf.ngap.sctpBackend=kernel"),
+            (&[required, kernel], "needs amf.ngap.security.secretName"),
+            (&[kernel, secret], "the mode is off"),
+            (
+                &["amf.ngap.security.externalProtection=yes"],
+                "is not true or false",
+            ),
+        ] {
+            let error = render(values).unwrap().expect_err(text);
+            assert!(error.contains(text), "{values:?}: {error}");
+        }
+    }
+
     /// #3141: the time for NG Setup has a default, and one within the Time to Wait of an NG
     /// SETUP FAILURE is refused.
     #[test]

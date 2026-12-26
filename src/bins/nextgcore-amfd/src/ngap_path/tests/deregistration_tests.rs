@@ -58,7 +58,7 @@ fn everything() -> Vec<&'static str> {
 }
 
 /// The UDM asks for the deregistration of `ue`.
-async fn is_to_be_deregistered(rig: &mut Rig, ue: u64, again: bool) {
+pub(super) async fn is_to_be_deregistered(rig: &mut Rig, ue: u64, again: bool) {
     crate::context::amf_self()
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -243,6 +243,8 @@ async fn an_idle_ue_is_paged_to_be_deregistered_2806() {
         // Asked for once more, while the page runs.
         is_to_be_deregistered(&mut rig, x.id, true).await;
         rig.server.process_network_deregs().await;
+        // It waits for the UE, not for the end of an emergency (#3524).
+        rig.server.registers_anew(x.id);
         assert_eq!(rig.server.held_deregistrations.len(), 1, "{by}");
         assert_eq!(kinds(&mut rig), (vec![], false), "{by}: only paged");
 

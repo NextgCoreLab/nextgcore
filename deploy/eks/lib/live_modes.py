@@ -1,6 +1,6 @@
 """Read the live install's modes so a re-run of deploy-eks.sh keeps them (#657, #662).
 
-Two deploy-time choices are baked into objects a later run must not silently
+These deploy-time choices are baked into objects a later run must not silently
 change:
 
 * MongoDB storage (EPHEMERAL_STORAGE). The StatefulSet's volumeClaimTemplates
@@ -16,12 +16,16 @@ change:
   rendered the udm Deployment memory-only: the next udmd restart lost the SDM
   subscriptions and queued am-data changes the state file exists to keep.
 
-So all three default to "auto": adopt whatever the live objects say.
+* DTLS on N2 (N2_DTLS, #2688). A re-run without it would take the protection
+  of N2 away without a word.
+
+So all four default to "auto": adopt whatever the live objects say.
 
 Usage:
   live_modes.py storage LIVE_STS_JSON            -> ephemeral | pvc | absent
   live_modes.py dataplane LIVE_DEPLOY_JSON NAME  -> true | false | absent
   live_modes.py udm-state LIVE_DEPLOY_JSON       -> pvc | emptydir | false | custom | absent
+  live_modes.py n2-dtls LIVE_DEPLOY_JSON         -> true | false | absent
   live_modes.py sts-diff LIVE_STS_JSON RENDERED_YAML NAME
       prints one line per immutable StatefulSet field that differs; exit 1 if any
 
@@ -63,6 +67,14 @@ def dataplane_mode(deploy, container):
 
 UDM_STATE_ENV = 'NEXTGCORE_UDM_STATE_FILE'
 UDM_STATE_VOLUME = 'udm-state'
+
+
+def n2_dtls_mode(deploy):
+    """Whether the live amf Deployment was rendered with DTLS on N2 (lib/n2_dtls.py)."""
+    if not deploy:
+        return 'absent'
+    volumes = deploy['spec']['template']['spec'].get('volumes') or []
+    return str(any(v.get('name') == 'n2-tls' for v in volumes)).lower()
 
 
 def udm_state_mode(deploy):
@@ -140,6 +152,9 @@ def main(argv):
         return 0
     if cmd == 'udm-state' and len(argv) == 3:
         print(udm_state_mode(_load_json(argv[2])))
+        return 0
+    if cmd == 'n2-dtls' and len(argv) == 3:
+        print(n2_dtls_mode(_load_json(argv[2])))
         return 0
     if cmd == 'sts-diff' and len(argv) == 5:
         live = _load_json(argv[2])

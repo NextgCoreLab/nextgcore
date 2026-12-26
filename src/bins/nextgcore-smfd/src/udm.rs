@@ -485,7 +485,7 @@ pub async fn fetch_sm_data(
     if !enabled() || crate::context::is_pei(supi) {
         return Ok(None);
     }
-    let Some(udm) = crate::discover_udm_sdm_endpoint().await else {
+    let Some(udm) = crate::discover_udm_sdm_endpoint(supi).await else {
         log::warn!(
             "[{supi}] no UDM nudm-sdm endpoint: sm-data cannot be read",
             supi = crate::context::log_ue(&supi)
@@ -670,7 +670,7 @@ pub async fn register_as_serving_smf(
     if !enabled() || crate::context::is_pei(supi) {
         return false;
     }
-    let Some(udm) = crate::discover_udm_uecm_endpoint().await else {
+    let Some(udm) = crate::discover_udm_uecm_endpoint(supi).await else {
         log::warn!(
             "[{supi}] no UDM nudm-uecm endpoint: cannot register as serving SMF for \
              PSI {pdu_session_id}, so the UDM holds no serving-SMF record for it",
@@ -810,7 +810,7 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
     if !enabled() {
         return false;
     }
-    let Some(udm) = crate::discover_udm_uecm_endpoint().await else {
+    let Some(udm) = crate::discover_udm_uecm_endpoint(supi).await else {
         log::warn!(
             "[{supi}] no UDM nudm-uecm endpoint: the serving-SMF record for PSI \
              {pdu_session_id} is left behind and will resolve a released session to \
@@ -910,7 +910,7 @@ pub async fn subscribe_sm_data(
     if !enabled() || crate::context::is_pei(supi) {
         return None;
     }
-    let udm = crate::discover_udm_sdm_endpoint().await?;
+    let udm = crate::discover_udm_sdm_endpoint(supi).await?;
 
     // `nfInstanceId`, `callbackReference` and `monitoredResourceUris` are the three
     // `required` members of SdmSubscription (TS 29.503). The monitored URI is the
@@ -1034,7 +1034,7 @@ pub async fn unsubscribe_sm_data(supi: &str, subscription: &SdmSubscription) -> 
             _ => return unsubscribed(supi, subscription_id, answer),
         }
     }
-    let Some(udm) = crate::discover_udm_sdm_endpoint().await else {
+    let Some(udm) = crate::discover_udm_sdm_endpoint(supi).await else {
         log::warn!(
             "[{supi}] no UDM nudm-sdm endpoint: SDM subscription {subscription_id} is \
              left behind and will notify a callback whose session is gone",

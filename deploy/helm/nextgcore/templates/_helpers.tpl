@@ -681,3 +681,40 @@ NRF then has no allowlist, as before #2052).
     - {{ include "nextgcore.nfInstanceId" (dict "root" . "nf" "amf") | quote }}
 {{- end -}}
 {{- end -}}
+
+{{/*
+amf.ngap (#2688): the SCTP backend, the transport protocol of the port, and the mode of
+amf.ngap.security. A value that would leave N2 without the protection it asks for fails the render.
+*/}}
+{{- define "nextgcore.ngapBackend" -}}
+{{- $b := .Values.amf.ngap.sctpBackend -}}
+{{- if not (has $b (list "userspace" "kernel")) -}}
+{{- fail (printf "amf.ngap.sctpBackend=%v: use userspace or kernel" $b) -}}
+{{- end -}}
+{{- $b -}}
+{{- end -}}
+
+{{- define "nextgcore.ngapProtocol" -}}
+{{- if eq (include "nextgcore.ngapBackend" .) "kernel" -}}SCTP{{- else -}}UDP{{- end -}}
+{{- end -}}
+
+{{- define "nextgcore.n2Mode" -}}
+{{- $s := .Values.amf.ngap.security -}}
+{{- if not (and (kindIs "string" $s.mode) (has $s.mode (list "off" "allowed" "required"))) -}}
+{{- fail (printf "amf.ngap.security.mode=%v (a %s): use \"off\", \"allowed\" or \"required\", in quotes" $s.mode (kindOf $s.mode)) -}}
+{{- end -}}
+{{- if not (kindIs "bool" $s.externalProtection) -}}
+{{- fail (printf "amf.ngap.security.externalProtection=%v is not true or false" $s.externalProtection) -}}
+{{- end -}}
+{{- if ne $s.mode "off" -}}
+{{- if ne (include "nextgcore.ngapBackend" .) "kernel" -}}
+{{- fail "amf.ngap.security: DTLS on N2 needs amf.ngap.sctpBackend=kernel" -}}
+{{- end -}}
+{{- if not $s.secretName -}}
+{{- fail "amf.ngap.security: DTLS on N2 needs amf.ngap.security.secretName, a Secret with tls.crt, tls.key and ca.crt" -}}
+{{- end -}}
+{{- else if or $s.secretName $s.gnbs -}}
+{{- fail "amf.ngap.security: secretName and gnbs are for DTLS, but the mode is off" -}}
+{{- end -}}
+{{- $s.mode -}}
+{{- end -}}

@@ -15,6 +15,8 @@
 #   AMF_UE_CONTEXT_STORE=true ./deploy-eks.sh    # #686: UE contexts survive an AMF restart
 #   UDM_DURABLE_STATE=pvc ./deploy-eks.sh        # #1885: udmd's state file on a gp3 PVC
 #                                                #   (emptydir: container restarts only)
+#   N2_DTLS=true ./deploy-eks.sh                 # #2688: DTLS on N2, needs the sctp module
+#                                                #   on the nodes (README.md)
 #   RECREATE_MONGODB=true ./deploy-eks.sh        # allow recreating the mongodb
 #                                                #   StatefulSet (data loss, see below)
 #   DRY_RUN=true ./deploy-eks.sh                 # render + validate, apply nothing
@@ -113,6 +115,14 @@ case "${UDM_DURABLE_STATE}" in
   auto|false|pvc|emptydir) ;;
   *) printf 'UDM_DURABLE_STATE must be auto, false, pvc or emptydir, not %s\n' "${UDM_DURABLE_STATE}" >&2; exit 1 ;;
 esac
+# #2688: DTLS over SCTP on N2 (TS 33.501 §9.2), for the AMF and its gNBs (lib/n2_dtls.py). It
+# needs the sctp module on the nodes. "auto" (the default) adopts the live AMF's mode, so that a
+# plain re-run never takes the protection away. A fresh install resolves auto to false.
+N2_DTLS="${N2_DTLS:-auto}"
+case "${N2_DTLS}" in
+  auto|false|true) ;;
+  *) printf 'N2_DTLS must be auto, false or true, not %s\n' "${N2_DTLS}" >&2; exit 1 ;;
+esac
 
 log()  { printf '\033[0;32m[deploy]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn  ]\033[0m %s\n' "$*"; }
@@ -170,7 +180,8 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   LIVE_STS_JSON="$(mktemp -t nextg-live-sts-XXXXXX.json)"
   LIVE_DP_JSON="$(mktemp -t nextg-live-dp-XXXXXX.json)"
   LIVE_UDM_JSON="$(mktemp -t nextg-live-udm-XXXXXX.json)"
-  trap 'rm -f "${LIVE_STS_JSON}" "${LIVE_DP_JSON}" "${LIVE_UDM_JSON}"' EXIT
+  LIVE_AMF_JSON="$(mktemp -t nextg-live-amf-XXXXXX.json)"
+  trap 'rm -f "${LIVE_STS_JSON}" "${LIVE_DP_JSON}" "${LIVE_UDM_JSON}" "${LIVE_AMF_JSON}"' EXIT
   kubectl get statefulset mongodb -n "${NAMESPACE}" -o json > "${LIVE_STS_JSON}" 2>/dev/null \
     || : > "${LIVE_STS_JSON}"
   : > "${LIVE_DP_JSON}"
@@ -183,6 +194,9 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   fi
   kubectl get deployment udm -n "${NAMESPACE}" -o json > "${LIVE_UDM_JSON}" 2>/dev/null \
     || : > "${LIVE_UDM_JSON}"
+  # An error other than "no such Deployment" must not read as "without DTLS".
+  kubectl get deployment amf -n "${NAMESPACE}" --ignore-not-found -o json > "${LIVE_AMF_JSON}" \
+    || die "cannot read the live amf Deployment"
   LIVE_STORAGE="$(python3 "${SCRIPT_DIR}/lib/live_modes.py" storage "${LIVE_STS_JSON}")"
   LIVE_DATAPLANE="$(python3 "${SCRIPT_DIR}/lib/live_modes.py" dataplane "${LIVE_DP_JSON}" \
     "${DATAPLANE_PRIMARY:-upf}")"
@@ -201,6 +215,15 @@ if [[ "${DRY_RUN}" != "true" ]]; then
       pvc|emptydir|false) UDM_DURABLE_STATE="${LIVE_UDM_STATE}"; UDM_STATE_NOTE=" (auto: kept from the live udm)" ;;
       absent) UDM_DURABLE_STATE=false; UDM_STATE_NOTE=" (auto: fresh install)" ;;
       *) die "the live udm Deployment sets NEXTGCORE_UDM_STATE_FILE or a udm-state volume this script did not render (a kubectl patch?). Remove it (README.md, \"UDM durable state\") or set UDM_DURABLE_STATE=false|pvc|emptydir." ;;
+    esac
+  fi
+  N2_DTLS_NOTE=""
+  if [[ "${N2_DTLS}" == "auto" ]]; then
+    case "$(python3 "${SCRIPT_DIR}/lib/live_modes.py" n2-dtls "${LIVE_AMF_JSON}")" in
+      true)   N2_DTLS=true;  N2_DTLS_NOTE=" (auto: kept from the live amf)" ;;
+      false)  N2_DTLS=false; N2_DTLS_NOTE=" (auto: kept from the live amf)" ;;
+      absent) N2_DTLS=false; N2_DTLS_NOTE=" (auto: fresh install)" ;;
+      *) die "cannot tell whether the live amf has DTLS on N2: set N2_DTLS=true or false" ;;
     esac
   fi
   DATAPLANE_NOTE=""
@@ -227,6 +250,7 @@ if [[ "${DRY_RUN}" != "true" ]]; then
   mongo and UDR  : $([[ "${EPHEMERAL_STORAGE}" == "true" ]] && echo "emptyDir (EPHEMERAL - data lost on restart)" || echo "gp3 PVC")${STORAGE_NOTE}
   AMF UE store   : ${AMF_UE_CONTEXT_STORE}
   UDM state file : ${UDM_DURABLE_STATE}${UDM_STATE_NOTE}
+  DTLS on N2     : ${N2_DTLS}${N2_DTLS_NOTE}
 
 EOF
   read -r -p "Apply to this cluster? [y/N] " reply
@@ -245,12 +269,13 @@ else
   [[ "${EPHEMERAL_STORAGE}" == "auto" ]] && EPHEMERAL_STORAGE=false
   [[ "${ENABLE_DATAPLANE}" == "auto" ]] && ENABLE_DATAPLANE=false
   [[ "${UDM_DURABLE_STATE}" == "auto" ]] && UDM_DURABLE_STATE=false
+  [[ "${N2_DTLS}" == "auto" ]] && N2_DTLS=false
 fi
 
 # --- render ----------------------------------------------------------------
 
 RENDERED="$(mktemp -t nextg-eks-XXXXXX.yaml)"
-trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
+trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}" "${LIVE_AMF_JSON:-}"' EXIT
 
 log "rendering kustomize overlay..."
 RENDER_SRC="${PROFILE_RENDER_DIR:-${PROFILE_DIR}}"
@@ -293,6 +318,11 @@ fi
 # 5g). Runs before the generic rewrites below, so it sees the Kind-local image
 # names.
 profile_postrender "${RENDERED}" || die "profile ${PROFILE_NAME} post-render failed"
+
+if [[ "${N2_DTLS}" == "true" ]]; then
+  python3 "${SCRIPT_DIR}/lib/n2_dtls.py" "${RENDERED}" > "${RENDERED}.tmp" || die "DTLS on N2 failed"
+  mv "${RENDERED}.tmp" "${RENDERED}"
+fi
 
 # Make each NF advertise its POD IP to the NRF instead of its bind address.
 #
@@ -627,6 +657,10 @@ if [[ "${DRY_RUN}" == "true" ]]; then
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
 errors, warnings = [], []
+# NGAP's transport is the AMF's --sctp-backend (#2688).
+ngap = 'SCTP' if any(
+    d.get('kind') == 'Deployment' and d['metadata']['name'] == 'amf'
+    and 'kernel' in (d['spec']['template']['spec']['containers'][0].get('args') or []) for d in docs) else 'UDP'
 for d in docs:
     kind = d.get('kind'); name = d.get('metadata', {}).get('name', '?')
     where = f'{kind}/{name}'
@@ -696,9 +730,9 @@ for d in docs:
                 errors.append(f'{where}: volume "{v["name"]}" has {len(sources)} sources {sources}, need exactly 1')
     if kind == 'Service':
         for p in spec.get('ports', []):
-            if p.get('port') == 38412 and p.get('protocol') != 'UDP':
-                errors.append(f'{where}: NGAP 38412 is {p.get("protocol")}; must be UDP '
-                              '(--sctp-backend defaults to userspace = sctp-proto over UDP)')
+            if p.get('port') == 38412 and p.get('protocol') != ngap:
+                errors.append(f'{where}: NGAP 38412 is {p.get("protocol")}; must be {ngap}, as the '
+                              "AMF's --sctp-backend (default userspace = sctp-proto over UDP)")
 for w in warnings:
     print(f'  warn: {w}')
 for e in errors:
@@ -781,6 +815,18 @@ if [[ -n "${NF_TLS_CA}" ]]; then
     || die "nf-tls stamp failed"
   mv "${RENDERED}.tmp" "${RENDERED}"
   warn "the nf-tls certificates are DEVELOPMENT certificates. Replace them for any real use."
+fi
+
+# --- DTLS on N2 (#2688) ----------------------------------------------------
+
+# As the nf-tls Secrets: development certificates, a new version of their names for each CA.
+if [[ "${N2_DTLS}" == "true" ]]; then
+  N2_TLS_CA="$("${CORE_DIR}/k8s/n2-tls-secrets.sh" "${NAMESPACE}" "${RENDERED}")" \
+    || die "could not create the n2-tls Secrets"
+  "${CORE_DIR}/k8s/n2-tls-secrets.sh" --stamp "${N2_TLS_CA}" "${RENDERED}" > "${RENDERED}.tmp" \
+    || die "n2-tls stamp failed"
+  mv "${RENDERED}.tmp" "${RENDERED}"
+  warn "the n2-tls certificates are DEVELOPMENT certificates. Replace them for any real use."
 fi
 
 # --- Grafana admin secret (#1100) ------------------------------------------
@@ -902,7 +948,7 @@ profile_rollout
 # (IMAGE_TAG=latest) moving underneath an unchanged spec -- hence that warning.
 log "verifying running pods match the deployed images..."
 PODS_JSON="${RENDERED}.pods.json"
-trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${PODS_JSON}" "${PEER_A_JSON}" "${PEER_B_JSON}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}"' EXIT
+trap 'rm -f "${RENDERED}" "${RENDERED}.tmp" "${RENDERED}.ids" "${PODS_JSON}" "${PEER_A_JSON}" "${PEER_B_JSON}" "${LIVE_STS_JSON:-}" "${LIVE_DP_JSON:-}" "${LIVE_UDM_JSON:-}" "${LIVE_AMF_JSON:-}"' EXIT
 
 # #1353: "replacements not Ready" (exit 2) can be a pod in a designed restart rather
 # than a failing rollout -- PROFILE=epc's epc-peers-check.sh liveness restarts a pod

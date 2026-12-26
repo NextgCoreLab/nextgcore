@@ -81,6 +81,18 @@ data:
         server:
           - address: 0.0.0.0
             port: {{ .Values.amf.service.ngapPort }}
+        security:
+          mode: {{ include "nextgcore.n2Mode" . | quote }}
+          external_protection: {{ .Values.amf.ngap.security.externalProtection }}
+          {{- if ne .Values.amf.ngap.security.mode "off" }}
+          certificate: /etc/nextgcore/n2/tls.crt
+          private_key: /etc/nextgcore/n2/tls.key
+          ca: /etc/nextgcore/n2/ca.crt
+          {{- with .Values.amf.ngap.security.gnbs }}
+          gnbs:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- end }}
       guami:
         - plmn_id:
             {{- include "nextgcore.plmnId" . | nindent 12 }}
