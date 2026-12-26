@@ -12,12 +12,16 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::client::SbiClient;
+use nextgcore_sbi::context::NfInstance;
 use nextgcore_sbi::delegated::{Producer, Wanted};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::server::{
     send_bad_request, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
 };
+use nextgcore_sbi::subscriber::{is_routing_indicator, Subscriber};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -837,6 +841,19 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         }
     };
 
+    let routing_indicator = match auth_info.get("routingIndicator") {
+        Some(given) => match given.as_str().filter(|v| is_routing_indicator(v)) {
+            Some(given) => Some(given),
+            None => {
+                return send_bad_request(
+                    "routingIndicator is not 1 to 4 digits (TS 29.509 §6.1.6.2.2)",
+                    Some("OPTIONAL_IE_INCORRECT"),
+                )
+            }
+        },
+        None => Subscriber::named(supi_or_suci).routing_indicator,
+    };
+
     let ctx = ausf_self();
     // TS 33.501 §6.1.2: disaster roaming only if the configuration allows it.
     if for_udm.disaster_roaming() && !ctx.read().is_ok_and(|context| context.disaster_roaming()) {
@@ -863,6 +880,7 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
     ausf_ue.serving_network_name = Some(serving_network_name.to_string());
     ausf_ue.owner = owner;
     ausf_ue.for_udm = for_udm;
+    ausf_ue.routing_indicator = routing_indicator.map(str::to_string);
     // #2656: log lines name an authentication by its authCtxId. The subscriber
     // is in debug lines only.
     log::info!(
@@ -876,7 +894,7 @@ pub async fn handle_ue_authentication(request: &SbiRequest) -> SbiResponse {
         supi_or_suci,
         serving_network_name,
         resync_info.as_ref(),
-        &ausf_ue.for_udm,
+        &ausf_ue,
     )
     .await;
 
@@ -1751,9 +1769,7 @@ pub async fn handle_eap_session(auth_ctx_id: &str, request: &SbiRequest) -> SbiR
             let identity = ausf_ue.supi.clone().unwrap_or_else(|| ausf_ue.suci.clone());
             let snn = session.serving_network_name.clone();
 
-            match send_udm_generate_auth_data(&identity, &snn, Some(&resync), &ausf_ue.for_udm)
-                .await
-            {
+            match send_udm_generate_auth_data(&identity, &snn, Some(&resync), &ausf_ue).await {
                 Ok(UdmAuthData::EapAkaPrime {
                     rand,
                     xres,
@@ -2017,23 +2033,37 @@ impl UdmFailure {
 /// The UDM for a Nudm_UEAuthentication request: the one that the SCP finds, when it does
 /// the discovery (#2931). Else a discovered one, else one a new discovery finds, else
 /// `UDM_SBI_ADDR`/`UDM_SBI_PORT`. One rule for the vector and for the result (#2649).
-pub(crate) async fn choose_udm() -> Result<Producer, String> {
+///
+/// Only a UDM that serves the `subscriber` (#3511): when the known ones do not, the NRF is
+/// asked again, at most once in a while ([`SearchAgain`]), and then it is an error.
+pub(crate) async fn choose_udm(subscriber: Subscriber<'_>) -> Result<Producer, String> {
+    let subscriber = subscriber.at_a_udm();
     let sbi_ctx = nextgcore_sbi::context::global_context();
     let service = nextgcore_sbi::types::SbiServiceType::NudmUeau;
     if nextgcore_sbi::delegated::delegates() {
         let udm = nextgcore_sbi::types::NfType::Udm;
-        return Ok(Producer::Delegated(Wanted::new(udm, service)));
+        let wanted = subscriber.add_to(Wanted::new(udm, service));
+        return Ok(Producer::Delegated(wanted));
     }
-    let mut instances = sbi_ctx.find_nf_instances_by_service(service).await;
+    let serves = |udm: &NfInstance| subscriber.is_served_at(udm);
     // #664: a cache miss (startup discovery failed, or the last UDM was evicted
     // as unreachable) re-discovers.
-    if instances.is_empty() && sbi_ctx.get_nrf_uri().await.is_some() {
+    static SEARCHES: SearchAgain = SearchAgain::new();
+    let known = || sbi_ctx.find_nf_instances_by_service(service);
+    let search = || async {
         if let Err(e) = discover_nf_from_nrf("UDM", "nudm-ueau").await {
             log::warn!("UDM re-discovery failed: {e}");
         }
-        instances = sbi_ctx.find_nf_instances_by_service(service).await;
+    };
+    let instances = SEARCHES.unless_served(known, serves, search).await;
+    if !instances.is_empty() && !instances.iter().any(serves) {
+        return Err(format!(
+            "none of the {} known UDMs serves the subscriber",
+            instances.len()
+        ));
     }
-    let discovered = instances.iter().find_map(|udm| udm.endpoint_for(service));
+    let mut serving = instances.iter().filter(|udm| serves(udm));
+    let discovered = serving.find_map(|udm| udm.endpoint_for(service));
     if let Some((host, port)) = discovered {
         return Ok(Producer::At(host, port));
     }
@@ -2048,11 +2078,14 @@ pub(crate) async fn choose_udm() -> Result<Producer, String> {
 }
 
 /// The client for `udm`, with an NRF-issued access token when OAuth2 is on. The SCP
-/// requests the one for a UDM that it finds.
-pub(crate) async fn udm_client(udm: &Producer) -> Arc<nextgcore_sbi::client::SbiClient> {
+/// requests the one for a UDM that it finds. A request that does not reach `udm` goes only to
+/// another one that serves the `subscriber`.
+pub(crate) async fn udm_client(udm: &Producer, subscriber: Subscriber<'_>) -> Arc<SbiClient> {
     match udm {
         Producer::At(host, port) => {
-            peer_client(host, *port, nextgcore_sbi::types::NfType::Udm).await
+            let client = peer_client(host, *port, nextgcore_sbi::types::NfType::Udm).await;
+            let serves = subscriber.at_a_udm().instances();
+            Arc::new(SbiClient::clone(&client).with_failover_among(serves))
         }
         Producer::Delegated(wanted) => Arc::new(wanted.client(oauth2_client())),
     }
@@ -2063,16 +2096,21 @@ async fn send_udm_generate_auth_data(
     supi_or_suci: &str,
     serving_network_name: &str,
     resync_info: Option<&crate::ResynchronizationInfo>,
-    for_udm: &crate::nudm_build::ForUdm,
+    ausf_ue: &crate::AusfUe,
 ) -> Result<UdmAuthData, UdmFailure> {
-    let udm = choose_udm().await.map_err(UdmFailure::NoAnswer)?;
-    let client = udm_client(&udm).await;
+    let subscriber = Subscriber {
+        routing_indicator: ausf_ue.routing_indicator.as_deref(),
+        ..Subscriber::named(supi_or_suci)
+    };
+    let udm = choose_udm(subscriber).await;
+    let udm = udm.map_err(UdmFailure::NoAnswer)?;
+    let client = udm_client(&udm, subscriber).await;
 
     // ausfd-09: populate ausfInstanceId from the real registered NF instance id.
     let ausf_instance_id = resolve_ausf_instance_id().await;
     let mut body =
         build_generate_auth_data_body(serving_network_name, &ausf_instance_id, resync_info);
-    for_udm.add_to(&mut body);
+    ausf_ue.for_udm.add_to(&mut body);
 
     let path = format!("/nudm-ueau/v1/{supi_or_suci}/security-information/generate-auth-data");
 
@@ -2541,6 +2579,7 @@ async fn discover_nf_from_nrf(target_nf_type: &str, service_name: &str) -> Resul
 
             // #1324: IPv4, IPv6 and FQDN alike.
             nextgcore_sbi::nf_addressing::read_instance_addresses(&mut instance, nf_json);
+            instance.subscriber_info = nextgcore_sbi::subscriber::of_profile(nf_json);
 
             // Parse services
             if let Some(services) = nf_json.get("nfServices").and_then(|v| v.as_array()) {

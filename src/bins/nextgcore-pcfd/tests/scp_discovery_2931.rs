@@ -70,6 +70,9 @@ impl Peer {
                 assert_eq!(discovery("service-names"), service);
                 assert_eq!(discovery("requester-nf-type"), requester);
                 assert_eq!(discovery("requester-nf-instance-id"), id);
+                // A request about a subscriber names it (#3511).
+                let of_ue = target.is_none() && request.header.uri.contains(SUPI);
+                assert_eq!(discovery("supi"), of_ue.then_some(SUPI));
                 let line = &request.header;
                 let target = target.map(str::to_string);
                 (line.method.clone(), line.uri.clone(), target)
@@ -120,6 +123,24 @@ fn profile(status: &str) -> SbiResponse {
     )
 }
 
+/// What the NRF answers the PCF itself: UDRs with these SUPIs.
+fn listed(udrs: &[&str]) -> SbiResponse {
+    let udrs: Vec<_> = udrs
+        .iter()
+        .map(|digits| {
+            serde_json::json!({
+                "nfInstanceId": UDR_ID, "nfType": "UDR", "nfStatus": "REGISTERED",
+                "fqdn": "udr-a.invalid",
+                "nfServices": [{"serviceName": "nudr-dr", "scheme": "http",
+                                "ipEndPoints": [{"port": 81}]}],
+                "udrInfo": {"supiRanges": [{"start": digits, "end": digits}]},
+            })
+        })
+        .collect();
+    let found = serde_json::json!({ "validityPeriod": 3600, "nfInstances": udrs });
+    SbiResponse::ok().with_body(found.to_string(), "application/json")
+}
+
 fn sent(method: &str, path: &str, target: Option<&str>) -> (String, String, Option<String>) {
     let target = target.map(str::to_string);
     (method.to_string(), path.to_string(), target)
@@ -144,13 +165,30 @@ async fn policies_are_read_at_the_udr_that_the_scp_finds(scp: &Peer, nrf: &Peer)
     assert!(matches!(read().await, Err(UdrError::NoAnswer(_))));
     udr_required::set(true);
     scp.answers([no_udr(), nrf_is_down()]);
+    nrf.answers([listed(&[])]);
     assert_eq!(read().await, Ok(None));
     assert_eq!(read().await, Ok(None), "the NRF said that there is none");
     assert_eq!(scp.got(), [to_scp.clone(), to_scp.clone()]);
     forget_udr();
 
-    scp.answers([am_data(), from_udr(404), from_udr(500)]);
+    // The SCP finds none for this subscriber. Whether there are others, the PCF asks itself.
+    let not_known = |read| matches!(read, Err(UdrError::Unavailable(_)));
+    scp.answers([no_udr(), no_udr(), no_udr(), am_data()]);
+    let (of_another, of_it) = ("001010000000001", "001010000002931");
+    nrf.answers([listed(&[of_another]), nrf_is_down(), listed(&[of_it])]);
+    assert!(not_known(read().await), "it has a UDR, but which?");
+    assert!(not_known(read().await), "as the NRF said before");
     let gold = serde_json::json!({ "subscCats": ["gold"] });
+    assert_eq!(read().await, Ok(Some(gold.clone())));
+    let once = to_scp.clone();
+    assert_eq!(
+        scp.got(),
+        [once.clone(), once.clone(), once, to_known.clone()]
+    );
+    forget_udr();
+    nrf.answers([]);
+
+    scp.answers([am_data(), from_udr(404), from_udr(500)]);
     assert_eq!(read().await, Ok(Some(gold.clone())));
     assert_eq!(read().await, Ok(None), "nothing provisioned");
     assert_eq!(read().await, Err(UdrError::Status(500)));
@@ -161,11 +199,41 @@ async fn policies_are_read_at_the_udr_that_the_scp_finds(scp: &Peer, nrf: &Peer)
     scp.answers([nrf_is_down(), am_data()]);
     assert_eq!(read().await, Ok(Some(gold)));
     assert_eq!(scp.got(), [to_scp.clone(), to_known]);
+    // That it has no policy means something only if it serves the subscriber.
+    for (required, expected) in [(true, None), (false, Some(Ok(None)))] {
+        udr_required::set(required);
+        scp.answers([nrf_is_down(), from_udr(404)]);
+        let read = read().await;
+        match expected {
+            Some(expected) => assert_eq!(read, expected),
+            None => assert!(matches!(read, Err(UdrError::Unknown(_))), "{read:?}"),
+        }
+    }
     assert!(lock(&nrf.got).is_empty());
+    // With `true` it is refused only until a discovery for the subscriber is answered: by the
+    // SCP, or by the NRF when the PCF asks it.
+    udr_required::set(true);
+    let nothing = || from_udr(404);
+    scp.answers([
+        nrf_is_down(),
+        nothing(),
+        nothing(),
+        nrf_is_down(),
+        nothing(),
+    ]);
+    assert!(matches!(read().await, Err(UdrError::Unknown(_))));
+    assert_eq!(read().await, Ok(None), "the SCP found the UDR");
+    assert!(matches!(read().await, Err(UdrError::Unknown(_))));
+    scp.answers([no_udr(), nothing(), nrf_is_down(), nothing()]);
+    nrf.answers([listed(&[of_it])]);
+    assert_eq!(read().await, Ok(None), "the NRF listed the UDR");
+    assert_eq!(read().await, Ok(None), "its profile is known now");
+    udr_required::set(false);
 
     // It is not listed any more: suspended is an outage, deregistered is none.
     scp.answers([no_udr(), no_udr()]);
-    nrf.answers([profile("SUSPENDED"), problem(404, "RESOURCE_NOT_FOUND")]);
+    let gone = problem(404, "RESOURCE_NOT_FOUND");
+    nrf.answers([listed(&[]), profile("SUSPENDED"), listed(&[]), gone]);
     assert!(matches!(read().await, Err(UdrError::Unavailable(_))));
     assert_eq!(read().await, Ok(None));
     let asked: Vec<_> = lock(&nrf.got)
@@ -173,7 +241,8 @@ async fn policies_are_read_at_the_udr_that_the_scp_finds(scp: &Peer, nrf: &Peer)
         .map(|r| r.header.uri.clone())
         .collect();
     let of_udr = format!("/nnrf-nfm/v1/nf-instances/{UDR_ID}");
-    assert_eq!(asked, [of_udr.clone(), of_udr]);
+    let search = "/nnrf-disc/v1/nf-instances".to_string();
+    assert_eq!(asked, [search.clone(), of_udr.clone(), search, of_udr]);
     assert_eq!(scp.got(), [to_scp.clone(), to_scp]);
 
     // A document is read and changed.

@@ -101,6 +101,7 @@
 
 use crate::context::{udm_self, UdmSdmSubscription};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::subscriber::Subscriber;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -842,11 +843,17 @@ pub(crate) fn leg_body(base: &str, supi: &str, token: &str) -> Value {
     })
 }
 
-/// Send `request` to the UDR, bounded by [`CALL_TIMEOUT`].
-async fn udr_call(request: SbiRequest) -> Result<SbiResponse, String> {
+/// Send `request` to a UDR that serves `supi`, bounded by [`CALL_TIMEOUT`]. The path of a leg
+/// does not have the SUPI.
+async fn udr_call(supi: &str, request: SbiRequest) -> Result<SbiResponse, String> {
     tokio::time::timeout(
         CALL_TIMEOUT,
-        crate::sbi_path::udm_sbi_discover_and_send_nudr_dr(0, 0, request),
+        Box::pin(crate::sbi_path::send_nudr_dr_for(
+            Subscriber::named(supi),
+            0,
+            0,
+            request,
+        )),
     )
     .await
     .map_err(|_| "UDR call timed out".to_string())?
@@ -867,7 +874,7 @@ async fn udr_subscribe(base: &str, supi: &str) -> Result<UdrLeg, String> {
     let request = SbiRequest::post("/nudr-dr/v2/subscription-data/subs-to-notify")
         .with_json_body(&body)
         .map_err(|e| format!("body: {e}"))?;
-    let resp = udr_call(request).await?;
+    let resp = udr_call(supi, request).await?;
     if resp.status != 201 {
         return Err(format!("UDR answered {}", resp.status));
     }
@@ -911,7 +918,7 @@ async fn udr_subscribe(base: &str, supi: &str) -> Result<UdrLeg, String> {
 
 /// Delete a leg at the UDR. Best-effort: a 404 means it is gone already.
 async fn udr_unsubscribe(supi: &str, leg: &UdrLeg) {
-    match udr_call(SbiRequest::delete(&leg.subscription_path)).await {
+    match udr_call(supi, SbiRequest::delete(&leg.subscription_path)).await {
         Ok(resp) => log::info!(
             "[{supi}] UDR data subscription {} deleted: status={}",
             leg.subscription_path,
@@ -1212,7 +1219,7 @@ fn apply_changes(doc: &Value, changes: &[Value]) -> Option<Value> {
 async fn read_data_sets(supi: &str) -> Option<BySet<Value>> {
     let mut read = BySet::new();
     for (ours, udr) in DATA_SETS {
-        let resp = udr_call(SbiRequest::get(udr_data_path(supi, udr)))
+        let resp = udr_call(supi, SbiRequest::get(udr_data_path(supi, udr)))
             .await
             .map_err(|e| log::warn!("[{supi}] {ours} not read from the UDR: {e}"))
             .ok()?;
@@ -1363,7 +1370,7 @@ async fn refresh_leg(supi: &str, held_leg: UdrLeg) -> Refreshed {
         Ok(r) => r,
         Err(_) => return Refreshed::Failed,
     };
-    let answer = udr_call(request).await;
+    let answer = udr_call(supi, request).await;
     let held = STATE_LOCK.lock().await;
     // Another reconcile may have replaced the leg meanwhile.
     if leg(supi).as_ref().map(|l| &l.token) != Some(&held_leg.token) {

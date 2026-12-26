@@ -7,9 +7,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::context::{udm_self, NfProfileConfig};
+use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Producer, Wanted};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::subscriber::Subscriber;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 
 /// SBI server configuration
@@ -238,6 +240,7 @@ fn instance_from_profile(profile: &serde_json::Value, nf_type: NfType) -> Option
     let mut instance = NfInstance::new(id, nf_type);
     // #1324: IPv4, IPv6 and FQDN alike.
     nextgcore_sbi::nf_addressing::read_instance_addresses(&mut instance, profile);
+    instance.subscriber_info = nextgcore_sbi::subscriber::of_profile(profile);
     for svc in profile["nfServices"].as_array().into_iter().flatten() {
         let Some(name) = svc["serviceName"].as_str() else {
             continue;
@@ -465,7 +468,8 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_BACK_OFF: Duration = Duration::from_secs(10);
 
 /// What the NRF is not asked for now, and since when: an NRF endpoint that failed, or
-/// a type it had no instance of. At most one entry per endpoint and type.
+/// a type of which it had no other instances than those known. Few entries: each ends after
+/// [`DISCOVERY_BACK_OFF`].
 static DISCOVERY_BACKED_OFF: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 /// One discovery by type at a time: requests that find the cache empty together ask once.
@@ -513,39 +517,45 @@ async fn bounded_search<T>(
     found
 }
 
-/// The instances of `nf_type`: the cached ones that `usable` accepts, else those the NRF
-/// lists now. Empty when there is no NRF, it fails or it has none.
+/// The instances of `nf_type` that serve the `subscriber`: the cached ones that `usable`
+/// accepts, else those the NRF lists now. Empty when there is no NRF, it fails or it has none.
 async fn known_or_discovered(
     nf_type: NfType,
+    subscriber: Subscriber<'_>,
     usable: impl Fn(&NfInstance) -> bool,
 ) -> Vec<NfInstance> {
     let ctx = global_context();
-    let cached = || async {
-        let mut found = ctx.find_nf_instances_by_type(nf_type).await;
+    // With the IDs of the usable ones, whomever they serve.
+    let choose = |mut found: Vec<NfInstance>| {
         found.retain(|i| usable(i));
-        found
+        let mut all: Vec<String> = found.iter().map(|i| i.id.clone()).collect();
+        all.sort();
+        found.retain(|i| subscriber.is_served_at(i));
+        (found, all.join(" "))
     };
-    let found = cached().await;
+    let cached = || async { choose(ctx.find_nf_instances_by_type(nf_type).await) };
+    let (found, _) = cached().await;
     if !found.is_empty() {
         return found;
     }
     let _turn = DISCOVERY_TURN.lock().await;
-    let found = cached().await;
+    let (found, all) = cached().await;
     if !found.is_empty() {
         return found;
     }
     let Ok((host, port)) = nrf_endpoint().await else {
         return Vec::new();
     };
-    let key = format!("{host}:{port} {}", nf_type.to_str());
-    if discovery_backed_off(&key) {
+    // A subscriber that no instance serves does not stop the search once one of them is gone.
+    let key = |all: String| format!("{host}:{port} {} {all}", nf_type.to_str());
+    if discovery_backed_off(&key(all.clone())) {
         return Vec::new();
     }
     match bounded_search(discover_type(&host, port, nf_type)).await {
-        Ok(mut found) => {
-            found.retain(|i| usable(i));
+        Ok(found) => {
+            let (found, all) = choose(found);
             if found.is_empty() {
-                back_off_discovery(key);
+                back_off_discovery(key(all));
             }
             found
         }
@@ -554,7 +564,7 @@ async fn known_or_discovered(
                 "the NRF answered {status} to {} discovery",
                 nf_type.to_str()
             );
-            back_off_discovery(key);
+            back_off_discovery(key(all));
             Vec::new()
         }
         // `bounded_search` logged a failure.
@@ -698,9 +708,13 @@ pub(crate) static UDR_ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex
 /// The UDR to send to: the one that the SCP finds, when it does the discovery (#2931).
 /// Else a discovered one that has not just failed, else `UDR_SBI_ADDR`, else a discovered
 /// one that did fail (#2773). With its instance ID when this UDM discovered it.
-async fn resolve_udr() -> Result<(Option<String>, Producer), String> {
+///
+/// Only a UDR that serves the `subscriber` (#3511). It is an error when there are only others,
+/// also with `UDR_SBI_ADDR`: that is for a network whose NRF names no UDR.
+async fn resolve_udr(subscriber: Subscriber<'_>) -> Result<(Option<String>, Producer), String> {
     if nextgcore_sbi::delegated::delegates() {
         let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
+        let wanted = subscriber.add_to(wanted);
         return Ok((None, Producer::Delegated(wanted)));
     }
     let ctx = global_context();
@@ -708,23 +722,55 @@ async fn resolve_udr() -> Result<(Option<String>, Producer), String> {
     let up = |i: &NfInstance| endpoint(i).is_some_and(|(h, p)| !ctx.endpoint_held_down(&h, p));
     let selected =
         |i: &NfInstance| endpoint(i).map(|(h, p)| (Some(i.id.clone()), Producer::At(h, p)));
-    let found = known_or_discovered(NfType::Udr, up).await;
+    let found = known_or_discovered(NfType::Udr, subscriber, up).await;
     if let Some(udr) = found.first().and_then(selected) {
         return Ok(udr);
+    }
+    let known = ctx.find_nf_instances_by_type(NfType::Udr).await;
+    let serving = known.iter().find(|i| subscriber.is_served_at(i));
+    if serving.is_none() && !known.is_empty() {
+        let why = format!(
+            "none of the {} known UDRs serves the subscriber",
+            known.len()
+        );
+        log::warn!("{why}");
+        return Err(why);
     }
     if let Some((host, port)) = env_endpoint("UDR") {
         log::debug!("no UDR discovered; using UDR_SBI_ADDR: {host}:{port}");
         return Ok((None, Producer::At(host, port)));
     }
-    ctx.find_nf_instances_by_type(NfType::Udr)
-        .await
-        .first()
+    serving
         .and_then(selected)
         .ok_or_else(|| "No UDR instance discovered and UDR_SBI_ADDR not set".to_string())
 }
 
-/// Send a Nudr_DataRepository request to the UDR (`resolve_udr`).
+/// The UE that a Nudr_DataRepository `uri` is about: the `{ueId}` of
+/// `subscription-data/{ueId}` (TS 29.505). Nobody when it is about no UE.
+fn subscriber_of(uri: &str) -> Subscriber<'_> {
+    let path = uri.split('?').next().unwrap_or_default();
+    let below = path.strip_prefix("/nudr-dr/v2/subscription-data/");
+    let ue_id = below.and_then(|below| below.split('/').next());
+    Subscriber::named(ue_id.unwrap_or_default())
+}
+
+/// Send a Nudr_DataRepository request to a UDR that serves the UE in its path
+/// (`resolve_udr`).
 pub async fn udm_sbi_discover_and_send_nudr_dr(
+    udm_ue_id: u64,
+    stream_id: u64,
+    request: SbiRequest,
+) -> Result<SbiResponse, String> {
+    let uri = request.header.uri.clone();
+    // On the heap: this is deep in the futures of most requests.
+    let sent = send_nudr_dr_for(subscriber_of(&uri), udm_ue_id, stream_id, request);
+    Box::pin(sent).await
+}
+
+/// As [`udm_sbi_discover_and_send_nudr_dr`], for a request whose path does not name the
+/// `subscriber`.
+pub(crate) async fn send_nudr_dr_for(
+    subscriber: Subscriber<'_>,
     udm_ue_id: u64,
     stream_id: u64,
     request: SbiRequest,
@@ -732,11 +778,13 @@ pub async fn udm_sbi_discover_and_send_nudr_dr(
     let sbi_ctx = global_context();
 
     // #235: the instance ID is kept so that a transport failure can evict its profile.
-    let (selected_instance_id, udr) = resolve_udr().await?;
+    let (selected_instance_id, udr) = resolve_udr(subscriber).await?;
 
     // Attach an NRF-issued Bearer token to the Nudr_DataRepository call when
     // OAuth2 enforcement is on (Wave-6 H8 Phase A); pooled/no-op otherwise.
     let client = crate::app::producer_client(&udr, NfType::Udr).await;
+    // If it does not get there, another one that serves the subscriber may.
+    let client = SbiClient::clone(&client).with_failover_among(subscriber.instances());
 
     log::debug!("Sending NUDR-DR request for UE [{udm_ue_id}] stream [{stream_id}] to UDR {udr:?}");
 
@@ -1140,7 +1188,7 @@ async fn ausf_of_ue(
             .ok_or_else(|| format!("{why}, and AUSF_SBI_ADDR is not set"))
     };
     let Some(id) = ausf_instance_id else {
-        let mut found = known_or_discovered(NfType::Ausf, |_| true).await;
+        let mut found = known_or_discovered(NfType::Ausf, Subscriber::default(), |_| true).await;
         return match (found.len(), found.pop()) {
             (1, Some(ausf)) => discovered(ausf),
             (n, _) => configured(format!("no AUSF is recorded for the UE and {n} are known")),

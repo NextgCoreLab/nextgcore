@@ -13,7 +13,6 @@ use nextgcore_sbi::server::{
     send_bad_request, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
 };
-use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1421,8 +1420,8 @@ fn negotiated_feature_bits(consumer_hex: Option<&str>, supported: u64) -> u64 {
 /// SYSTEM_FAILURE` (TS 29.500 Table 5.2.7.2-1, "generic error condition in the
 /// NF"). The PCF has no basis for a decision, and authorising the local default
 /// would drop the subscriber's provisioned policy.
-fn udr_read_failed(what: &str, supi: &str, e: &sbi_path::UdrError) -> SbiResponse {
-    log::error!("[{supi}] {what}: the UDR read failed ({e}); the create is refused");
+fn udr_read_failed(what: &str, e: &sbi_path::UdrError) -> SbiResponse {
+    log::error!("{what}: the UDR read failed ({e}); the create is refused");
     nextgcore_sbi::server::send_error(
         500,
         "Internal Server Error",
@@ -1616,7 +1615,7 @@ pub async fn handle_am_policy_create(request: &SbiRequest) -> SbiResponse {
     // UDR read (#1597) refuses the create without leaving one behind.
     let policy_doc = match sbi_path::pcf_udr_am_policy_data(supi).await {
         Ok(doc) => doc,
-        Err(e) => return udr_read_failed("AM policy create", supi, &e),
+        Err(e) => return udr_read_failed("AM policy create", &e),
     };
 
     // Add UE AM to context
@@ -3809,7 +3808,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                     if let Ok(context) = ctx.read() {
                         context.sess_remove(sess.id);
                     }
-                    return udr_read_failed("SM policy create", supi, &e);
+                    return udr_read_failed("SM policy create", &e);
                 }
             };
 
@@ -4251,9 +4250,9 @@ pub async fn handle_policy_data_change_notify(request: &SbiRequest) -> SbiRespon
     // discoverable there is nothing to re-read the decision FROM, so nothing is touched —
     // sending the old decision as a re-authorisation, or storing the failed read, would
     // both be worse than doing nothing (criterion 5).
-    let udr = match sbi_path::pcf_producer(NfType::Udr, SbiServiceType::NudrDr).await {
-        Ok(Some(udr)) => udr,
-        Ok(None) => {
+    let udrs = match sbi_path::pcf_udrs().await {
+        Ok(udrs) if !udrs.is_none() => udrs,
+        Ok(_) => {
             log::warn!(
                 "Policy-data change: no UDR discoverable, so the new decisions cannot be read. \
                  {} UE(s) keep the policies they were authorised with.",
@@ -4274,7 +4273,10 @@ pub async fn handle_policy_data_change_notify(request: &SbiRequest) -> SbiRespon
     loop {
         while running.len() < REEVALUATED_AT_ONCE {
             let Some(ue) = affected.next() else { break };
-            let udr = udr.clone();
+            // Without a UDR that serves it, which is logged, the UE keeps its policies.
+            let Ok(Some(udr)) = udrs.of(&ue.ue_id) else {
+                continue;
+            };
             running.spawn(async move { ue.reevaluate(&udr).await });
         }
         if running.join_next().await.is_none() {
