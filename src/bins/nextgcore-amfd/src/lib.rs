@@ -276,6 +276,12 @@ pub mod test_support {
         }
     }
 
+    /// The stand-in for a producer at `port` of this host.
+    #[cfg(test)]
+    pub(crate) fn loopback(port: u16) -> nextgcore_sbi::delegated::Producer {
+        nextgcore_sbi::delegated::Producer::At("127.0.0.1".to_string(), port)
+    }
+
     /// Serialises tests that set the UCMF endpoint environment variables
     /// (`UCMF_SBI_ADDR` / `UCMF_SBI_PORT`), for the same reason as
     /// [`SMF_ENV_LOCK`].
@@ -2036,7 +2042,9 @@ pub async fn run() -> Result<()> {
     drop(nsac::spawn_reconciler());
 
     // Discover AUSF and SMF from NRF
-    if let Err(e) = sbi_path::amf_nrf_discover("AUSF", "nausf-auth").await {
+    if sbi_path::found_by_the_scp(sbi_path::SbiServiceType::NausfAuth).is_some() {
+        log::info!("the SCP discovers the AUSF, the UDM and the NSSF");
+    } else if let Err(e) = sbi_path::amf_nrf_discover("AUSF", "nausf-auth").await {
         log::warn!("AUSF discovery failed (will retry on demand): {e}");
     }
     if let Err(e) = sbi_path::amf_nrf_discover("SMF", "nsmf-pdusession").await {

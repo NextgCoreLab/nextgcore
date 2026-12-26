@@ -38,6 +38,7 @@ use crate::timer::{AmfTimerConfigs, AmfTimerId};
 use authentication_result::AuthenticationResult;
 use eap_authentication::EapExchange;
 use nextgcore_ngap_gen::generated as ngap_gen;
+use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message_priority::with_priority;
 
 use crate::policy_end::{spawn_policy_end, PolicyKind};
@@ -3240,8 +3241,7 @@ struct UdmPurge {
 
 /// [`NgapServer::spawn_udm_restore`]. `waited`: something waits for it already.
 async fn restore_udm_registration(
-    host: &str,
-    port: u16,
+    udm: &Producer,
     supi: &str,
     guami: &crate::context::UecmGuami,
     token: &str,
@@ -3252,8 +3252,7 @@ async fn restore_udm_registration(
     let mut n = 1;
     loop {
         let restored = crate::sbi_path::call_udm_uecm_registration(
-            host,
-            port,
+            udm,
             supi,
             &amf_instance_id(),
             token,
@@ -3286,16 +3285,22 @@ async fn udm_purge_ended(mut done: tokio::sync::watch::Receiver<()>) {
     while done.changed().await.is_ok() {}
 }
 
-/// `udm`, or the UDM discovery selects.
-async fn udm_or_selected(udm: Option<(String, u16)>) -> (String, u16) {
+/// `udm`, or the UDM that is selected for `service`, by this AMF or by the SCP.
+async fn udm_or_selected(
+    udm: Option<(String, u16)>,
+    service: crate::sbi_path::SbiServiceType,
+) -> Producer {
     match udm {
-        Some(udm) => udm,
-        None => {
-            crate::sbi_path::resolve_nf_endpoint_async(crate::sbi_path::SbiServiceType::NudmUecm)
-                .await
-                .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777))
-        }
+        Some((host, port)) => Producer::At(host, port),
+        None => crate::sbi_path::producer(service)
+            .await
+            .unwrap_or_else(|_| default_producer()),
     }
+}
+
+/// Where a request goes when no producer is found for it.
+fn default_producer() -> Producer {
+    Producer::At("127.0.0.1".to_string(), 7777)
 }
 
 /// #1329 review: at most this many restore-time serving-AMF updates hold an offload
@@ -7668,16 +7673,18 @@ impl NgapServer {
             amf_ue_ngap_id,
             StepKind::Authentication,
             move |_| async move {
-                let (host, port) = ausf_endpoint().await;
+                let ausf = crate::sbi_path::producer(crate::sbi_path::SbiServiceType::NausfAuth)
+                    .await
+                    .unwrap_or_else(|_| default_producer());
                 let answer = crate::sbi_path::call_ausf_authenticate_with_resync(
-                    &host, port, &asked, &snn, resync,
+                    &ausf, &asked, &snn, resync,
                 )
                 .await;
-                StepResult::Authentication(answer.map(|answer| {
+                StepResult::Authentication(answer.map(|(answer, ausf)| {
                     let running = RunningAuthentication {
                         asked,
                         subscriber,
-                        ausf: (host, port),
+                        ausf,
                         auth_ctx_id: answer.auth_ctx_id().to_string(),
                     };
                     (running, answer)
@@ -19882,13 +19889,12 @@ impl NgapServer {
                     awaited_permits.acquire_owned().await
                 } => (permit, true),
             };
-            let (host, port) = udm_or_selected(udm).await;
+            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmUecm).await;
             if let Some(token) = token {
-                restore_udm_registration(&host, port, &supi, &guami, &token, &wanted, waited).await;
+                restore_udm_registration(&udm, &supi, &guami, &token, &wanted, waited).await;
                 return;
             }
-            if let Err(e) =
-                crate::sbi_path::call_udm_uecm_deregistration(&host, port, &supi, &guami).await
+            if let Err(e) = crate::sbi_path::call_udm_uecm_deregistration(&udm, &supi, &guami).await
             {
                 log::warn!("[{supi}] UDM purge for a registration that ended failed: {e}");
             }
@@ -26536,8 +26542,7 @@ fn registered_uecm_guami(amf_ue: &AmfUe) -> crate::context::UecmGuami {
 /// token and is ignored.
 async fn register_with_udm_uecm(
     amf_ue: &mut AmfUe,
-    udm_host: &str,
-    udm_port: u16,
+    udm: &Producer,
     supi: &str,
     guami_mcc: &str,
     guami_mnc: &str,
@@ -26545,8 +26550,7 @@ async fn register_with_udm_uecm(
 ) -> crate::sbi_path::SbiResult<()> {
     let dereg_token = crate::sbi_path::new_dereg_callback_token();
     crate::sbi_path::call_udm_uecm_registration(
-        udm_host,
-        udm_port,
+        udm,
         supi,
         &amf_instance_id(),
         &dereg_token,
@@ -26570,21 +26574,14 @@ async fn register_with_udm_uecm(
 /// are the UE's only once the UDM accepted it; a refused one leaves both as they were.
 async fn subscribe_to_udm_sdm(
     state: &mut UeNasContext,
-    udm_host: &str,
-    udm_port: u16,
+    udm: &Producer,
     supi: &str,
 ) -> crate::sbi_path::SbiResult<()> {
     let token = crate::sbi_path::new_callback_token();
-    let id = crate::sbi_path::call_udm_sdm_subscribe(
-        udm_host,
-        udm_port,
-        supi,
-        &amf_instance_id(),
-        &token,
-    )
-    .await?;
+    let (id, udm) =
+        crate::sbi_path::call_udm_sdm_subscribe(udm, supi, &amf_instance_id(), &token).await?;
     state.sdm_subscription_id = Some(id);
-    state.sdm_subscription_udm = Some((udm_host.to_string(), udm_port));
+    state.sdm_subscription_udm = udm;
     state.amf_ue.sdm_notify_token = Some(token);
     Ok(())
 }
@@ -26593,8 +26590,8 @@ async fn subscribe_to_udm_sdm(
 /// (Nudm_SDM_Unsubscribe, TS 29.503 §5.2.2.4.2). Its notifications would carry a token
 /// the UE no longer holds, and the UDM would keep it for as long as this AMF serves the
 /// UE. A failure is logged: the registration has its new subscription either way.
-async fn end_replaced_sdm_subscription(udm_host: &str, udm_port: u16, supi: &str, old: &str) {
-    if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(udm_host, udm_port, supi, old).await {
+async fn end_replaced_sdm_subscription(udm: &Producer, supi: &str, old: &str) {
+    if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(udm, supi, old).await {
         log::warn!("[{supi}] Nudm_SDM_Unsubscribe({old}) of the replaced subscription failed: {e}");
     }
 }
@@ -28796,13 +28793,6 @@ fn abort_on_ng_release(amf_ue_ngap_id: u64, state: &mut UeNasContext) -> Aborted
     }
 }
 
-/// The AUSF to authenticate a UE at.
-async fn ausf_endpoint() -> (String, u16) {
-    crate::sbi_path::resolve_nf_endpoint_async(crate::sbi_path::SbiServiceType::NausfAuth)
-        .await
-        .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777))
-}
-
 /// Find the AMF that issued `presented` and ask it for the UE context. `None` when it gives
 /// no context with a SUPI.
 async fn fetch_ue_context_from_old_amf(
@@ -28991,6 +28981,8 @@ mod tests {
     mod reject_path_tests;
     /// #3281: the SBI Message Priority of the requests of a UE's procedures.
     mod sbi_priority_tests;
+    /// #2931: the SCP finds the AUSF, the UDM and the NSSF.
+    mod scp_discovery_tests;
     /// #3398: a registration that goes on without an SDM subscription.
     mod sdm_subscription_tests;
     mod serving_network_tests;
@@ -30365,9 +30357,12 @@ mod tests {
             .expect("start stub UDM");
         let run = async {
             let port = addr.port();
-            let err = crate::sbi_path::call_udm_sdm_get_am_data("127.0.0.1", port, "imsi-scope")
-                .await
-                .expect_err("refused");
+            let err = crate::sbi_path::call_udm_sdm_get_am_data(
+                &crate::test_support::loopback(port),
+                "imsi-scope",
+            )
+            .await
+            .expect_err("refused");
             assert!(
                 matches!(
                     err,
@@ -30380,9 +30375,12 @@ mod tests {
                 GmmCause::PayloadWasNotForwarded
             );
             // Control: the UDM's refusal of the subscriber is still #7.
-            let err = crate::sbi_path::call_udm_sdm_get_am_data("127.0.0.1", port, "imsi-barred")
-                .await
-                .expect_err("refused");
+            let err = crate::sbi_path::call_udm_sdm_get_am_data(
+                &crate::test_support::loopback(port),
+                "imsi-barred",
+            )
+            .await
+            .expect_err("refused");
             assert_eq!(
                 gmm_cause_from_sbi_error(&err),
                 GmmCause::FiveGsServicesNotAllowed
@@ -35402,8 +35400,7 @@ mod tests {
         ue.amf_ue.supi = Some(supi.to_string());
         register_with_udm_uecm(
             &mut ue.amf_ue,
-            "127.0.0.1",
-            addr.port(),
+            &crate::test_support::loopback(addr.port()),
             supi,
             "001",
             "01",
@@ -35466,9 +35463,16 @@ mod tests {
             let mut ue = AmfUe::new(7_753_098, 0);
             ue.registration_type = registration_type;
             let port = addr.port();
-            register_with_udm_uecm(&mut ue, "127.0.0.1", port, supi, "001", "01", "020040")
-                .await
-                .expect("registered");
+            register_with_udm_uecm(
+                &mut ue,
+                &crate::test_support::loopback(port),
+                supi,
+                "001",
+                "01",
+                "020040",
+            )
+            .await
+            .expect("registered");
             let puts = puts.lock().expect("puts");
             for (ind, told) in [
                 ("initialRegistrationInd", initial),
@@ -35485,8 +35489,7 @@ mod tests {
         refused.uecm_dereg_token = Some("tok-previous".to_string());
         assert!(register_with_udm_uecm(
             &mut refused,
-            "127.0.0.1",
-            addr.port(),
+            &crate::test_support::loopback(addr.port()),
             "imsi-001010000753099",
             "001",
             "01",
@@ -35551,7 +35554,7 @@ mod tests {
         let mut ue = UeNasContext::new(id, 48, 1, false);
         ue.registered = true;
         ue.amf_ue.supi = Some(supi.to_string());
-        subscribe_to_udm_sdm(&mut ue, "127.0.0.1", addr.port(), supi)
+        subscribe_to_udm_sdm(&mut ue, &crate::test_support::loopback(addr.port()), supi)
             .await
             .expect("subscribed");
         let uri = posts.lock().expect("posts")[0]["callbackReference"]
@@ -35593,8 +35596,7 @@ mod tests {
         refused.amf_ue.sdm_notify_token = Some("sdm-previous".to_string());
         assert!(subscribe_to_udm_sdm(
             &mut refused,
-            "127.0.0.1",
-            addr.port(),
+            &crate::test_support::loopback(addr.port()),
             "imsi-001010000174899"
         )
         .await

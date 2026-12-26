@@ -178,10 +178,10 @@ impl Drop for NssfEnv {
 }
 
 /// The slices this AMF serves while held, under `CONTEXT_GUARD`.
-struct Serves(Vec<crate::context::PlmnSupport>);
+pub(super) struct Serves(Vec<crate::context::PlmnSupport>);
 
 impl Serves {
-    fn set(slices: &[SNssai]) -> Self {
+    pub(super) fn set(slices: &[SNssai]) -> Self {
         let ctx = crate::context::amf_self();
         let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
         let ours = vec![crate::context::PlmnSupport {
