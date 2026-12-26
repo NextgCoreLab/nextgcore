@@ -446,7 +446,8 @@ fn container(response: &SbiResponse) -> Option<(&'static str, Vec<u8>)> {
 }
 
 /// The MB-SMFs that may have the session `tmgi`, in the order to ask them (TS 23.247
-/// §7.2.1.4 step 3). An NRF that does not know which one has it returns them all.
+/// §7.2.1.4 step 3). An NRF that does not know which one has it returns them all. The SCP does
+/// not choose here (#2931): one MB-SMF has the session, and to find it several may be asked.
 async fn mbsmfs(state: &DistributionState, tmgi: &Tmgi) -> Vec<MbSmf> {
     use nextgcore_sbi::nf_addressing::{service_host, service_port};
     use nextgcore_sbi::selection::{order_profiles, Among};

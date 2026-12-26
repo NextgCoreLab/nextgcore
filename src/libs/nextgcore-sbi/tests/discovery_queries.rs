@@ -10,8 +10,8 @@ use source_scan::{functions, functions_of_the_nfs, functions_under};
 
 /// File, function, and why it asks the NRF.
 const QUERIES: &[(&str, &str, &str)] = &[
-    ("amfd/mbs_distribution.rs", "mbsmfs", NOT_YET),
-    ("amfd/sbi_path.rs", "amf_nrf_discover_qualified_at", NOT_YET),
+    ("amfd/mbs_distribution.rs", "mbsmfs", "the MB-SMF that has the session: each is asked until one knows it"),
+    ("amfd/sbi_path.rs", "amf_nrf_discover_qualified_at", "the NSACF and the UCMF, the same one each time, the LMF and the SMF by their profiles; without the setting the AUSF, the UDM, the NSSF, the PCF and the NWDAF"),
     ("amfd/sbi_path.rs", "discover_smf_by_pgw", "the SMF that has the PDN connection of a UE"),
     ("amfd/sbi_path.rs", "peer_amf_from_nrf", "the AMF of a GUAMI, which has the UE context"),
     ("ausfd/app.rs", "discover_nf_from_nrf", NOT_WITH_THE_SETTING),
@@ -40,8 +40,6 @@ const QUERIES: &[(&str, &str, &str)] = &[
 
 /// With the setting its callers leave the producer to the SCP.
 const NOT_WITH_THE_SETTING: &str = "only without the setting";
-/// These NFs still find all their producers themselves.
-const NOT_YET: &str = "not converted yet (#2931)";
 
 /// The NRF answers the queries, and refers one to another NRF.
 const NRF: &str = "nrfd/";
