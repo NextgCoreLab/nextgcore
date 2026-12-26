@@ -3004,6 +3004,7 @@ async fn handle_provisioned_data(
 
             let mut combined = serde_json::Map::new();
             if include("AM") {
+                warn_of_unusable_info(&subscription_data);
                 combined.insert("amData".to_string(), build_am_data(&subscription_data));
             }
             if include("SMF_SEL") {
@@ -3018,7 +3019,12 @@ async fn handle_provisioned_data(
             serde_json::Value::Object(combined)
         }
         _ => match provisioned_data_set(&subscription_data, dataset) {
-            Some(data) => data,
+            Some(data) => {
+                if dataset == "am-data" {
+                    warn_of_unusable_info(&subscription_data);
+                }
+                data
+            }
             None => {
                 log::warn!("[{supi}] Unknown dataset: {dataset}");
                 return send_not_found(&format!("Unknown dataset: {dataset}"), None);
@@ -5366,7 +5372,59 @@ fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
             serde_json::json!({ "cagInfos": infos }),
         );
     }
+    for (member, provisioned) in [("sorInfo", &data.sor_info), ("upuInfo", &data.upu_info)] {
+        match provisioned
+            .as_deref()
+            .map(|text| info_for_the_ue(member, text))
+        {
+            Some(Ok(info)) => {
+                am.insert(member.to_string(), info);
+            }
+            // Not a warning: a data watch reads the record every few seconds.
+            Some(Err(why)) => log::debug!("{member} of a subscriber record left out: {why}"),
+            None => {}
+        }
+    }
     serde_json::Value::Object(am)
+}
+
+/// #2790: the `sorInfo` or `upuInfo` of the am-data for the one of a subscriber record, or
+/// why it is none. It is not protected: the UDM has the AUSF do that before it leaves
+/// (TS 33.501 §6.14.2.1, §6.15.2.1). Only what can be coded for the UE is taken, with the
+/// coding that the AUSF uses, and only the members that this UDR knows.
+fn info_for_the_ue(member: &str, provisioned: &str) -> Result<serde_json::Value, String> {
+    use nextgcore_sbi::ue_containers::{encode_steering, encode_upu_data_list};
+    // The error of the parser may show a part of the text.
+    let info: serde_json::Value =
+        serde_json::from_str(provisioned).map_err(|_| "it is not JSON".to_string())?;
+    let (content, ack) = match member {
+        "sorInfo" => ("steeringContainer", "ackInd"),
+        _ => ("upuDataList", "upuAckInd"),
+    };
+    let value = info.get(content).ok_or(format!("it has no {content}"))?;
+    let ack_ind = match info.get(ack) {
+        None => true,
+        Some(asked) => asked.as_bool().ok_or(format!("{ack} is not a boolean"))?,
+    };
+    if member == "sorInfo" {
+        encode_steering(Some(value), ack_ind)?;
+    } else {
+        encode_upu_data_list(value.as_array().ok_or("upuDataList is not an array")?)?;
+    }
+    Ok(serde_json::json!({ content: value, ack: ack_ind }))
+}
+
+/// Warn of the information for the UE in a record that this UDR cannot serve (#2790): at a
+/// read of the am-data, so once for a registration.
+fn warn_of_unusable_info(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) {
+    for (member, provisioned) in [("sorInfo", &data.sor_info), ("upuInfo", &data.upu_info)] {
+        if let Some(Err(why)) = provisioned
+            .as_deref()
+            .map(|text| info_for_the_ue(member, text))
+        {
+            log::warn!("{member} of a subscriber record is not served: {why}");
+        }
+    }
 }
 
 fn build_smf_selection_data(
@@ -9365,6 +9423,118 @@ udr:
                 "302-720": { "allowedCagList": ["0000000A"], "cagOnlyIndicator": true },
             }})
         );
+    }
+
+    /// #2790: the information for the UE of a record is a part of the am-data when it can be
+    /// coded for the UE, and with the members that this UDR knows only.
+    #[test]
+    fn the_am_data_has_the_information_for_the_ue_2790() {
+        let served = |sor: Option<serde_json::Value>, upu: Option<serde_json::Value>| {
+            let mut data = nextgcore_dbi::types::NextgcoreSubscriptionData::new();
+            data.sor_info = sor.map(|info| info.to_string());
+            data.upu_info = upu.map(|info| info.to_string());
+            build_am_data(&data)
+        };
+        let list = json!([{"plmnId": {"mcc": "001", "mnc": "01"}, "accessTechList": ["NR"]}]);
+        let upu = json!([{"routingId": "12"}]);
+        assert_eq!(served(None, None), json!({}));
+        assert_eq!(
+            served(
+                Some(json!({"steeringContainer": list, "sorMacIausf": "00", "countersor": "0001"})),
+                Some(json!({"upuDataList": upu, "upuAckInd": false, "upuMacIausf": "00"})),
+            ),
+            json!({"sorInfo": {"steeringContainer": list, "ackInd": true},
+                "upuInfo": {"upuDataList": upu, "upuAckInd": false}})
+        );
+        // A secured packet.
+        let packet = json!({"steeringContainer": "AQID", "ackInd": true});
+        assert_eq!(
+            served(Some(packet.clone()), None),
+            json!({"sorInfo": packet})
+        );
+        for (sor, upu) in [
+            (json!({"ackInd": true}), json!({"upuAckInd": true})),
+            (json!({"steeringContainer": []}), json!({"upuDataList": []})),
+            (
+                json!({"steeringContainer": "?"}),
+                json!({"upuDataList": "12"}),
+            ),
+            (
+                json!("text"),
+                json!({"upuDataList": [{"routingId": "12345"}]}),
+            ),
+            (
+                json!({"steeringContainer": list, "ackInd": "yes"}),
+                json!({"upuDataList": upu, "upuAckInd": 1}),
+            ),
+        ] {
+            assert_eq!(
+                served(Some(sor.clone()), Some(upu.clone())),
+                json!({}),
+                "{sor} {upu}"
+            );
+        }
+    }
+
+    /// #2790: a change of the information for the UE in the record is told to who watches
+    /// the am-data, and one that cannot be coded is not served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_of_the_information_for_the_ue_is_told_2790() {
+        use nextgcore_dbi::mongodb::bson::{doc, Document};
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let (supi, imsi) = ("imsi-001019900027901", "001019900027901");
+        let provision = |members: Document| {
+            let mut record = ambr_document(imsi, 1, 2);
+            record.extend(members);
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        let routing = |id: &str| doc! {"upu_info": {"upuDataList": [{"routingId": id}]}};
+        let info = |id: &str| json!({"upuDataList": [{"routingId": id}], "upuAckInd": true});
+        provision(doc! {});
+        let (udm, port, mut rx) = status_listener(204).await;
+        let path = data_store::provisioned_data_path(supi, "am-data");
+        let body = json!({
+            "callbackReference": format!("http://127.0.0.1:{port}/am"),
+            "monitoredResourceUris": [&path],
+        });
+        let subscriptions = "/nudr-dr/v2/subscription-data/subs-to-notify";
+        let resp = client.post_json(subscriptions, &body).await.expect("POST");
+        assert_eq!(resp.status, 201);
+        let id = json_of(&resp)["subscriptionId"].clone();
+        for (members, served, change) in [
+            (
+                routing("12"),
+                Some(info("12")),
+                json!({"op": "ADD", "path": "/upuInfo", "newValue": info("12")}),
+            ),
+            (
+                routing("34"),
+                Some(info("34")),
+                json!({"op": "REPLACE", "path": "/upuInfo", "newValue": info("34"),
+                    "origValue": info("12")}),
+            ),
+            (
+                routing("wrong"),
+                None,
+                json!({"op": "REMOVE", "path": "/upuInfo", "origValue": info("34")}),
+            ),
+        ] {
+            provision(members);
+            am_data_watch_pass().await;
+            let told = drain(&mut rx);
+            assert_eq!(told.len(), 1);
+            assert_eq!(told[0]["notifyItems"][0]["changes"], json!([change]));
+            let resp = client.get(&path).await.expect("GET");
+            assert_eq!(resp.status, 200);
+            assert_eq!(json_of(&resp).get("upuInfo"), served.as_ref());
+        }
+        let path = format!("{subscriptions}/{}", id.as_str().expect("id"));
+        assert_eq!(client.delete(&path).await.expect("DELETE").status, 204);
+        am_data_watch_pass().await;
+        udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
     }
 
     /// #2972: the members of a data change subscription are checked however the patch
