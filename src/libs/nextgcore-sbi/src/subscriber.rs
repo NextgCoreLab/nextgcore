@@ -208,7 +208,7 @@ const RANGE_PATTERN_CACHE_CAP: usize = 1024;
 ///
 /// TS 29.510 §6.1.6.2.9 / §6.1.6.2.10: the pattern is "a regular expression
 /// according to the ECMA-262 dialect", and an identity is in the range "if and
-/// only if the SUPI [GPSI] string fully matches" it, hence `^(?:...)$`. The
+/// only if the SUPI \[GPSI\] string fully matches" it, hence `^(?:...)$`. The
 /// engine is the `regex` crate in byte mode without Unicode, so `\d`, `\w` and
 /// `\s` are ASCII classes as in ECMA-262 (without the `u` flag), and matching
 /// is linear in the identity's length whatever the pattern: no catastrophic
