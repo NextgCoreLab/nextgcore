@@ -1,9 +1,11 @@
 //! The slices of a UE (TS 23.501 §5.15.5.2.1, TS 24.501 §5.5.1.2.4 and §5.4.5.2):
 //! - which S-NSSAIs of a registration are allowed and which are rejected ([`select`]);
+//! - which of them share a Network Slice Simultaneous Registration Group (`CommonGroup`);
 //! - the NSSF query for a slice this AMF does not serve ([`ask_nssf`]);
 //! - the S-NSSAI of a PDU session ([`session_slice`]).
 
-use crate::context::{PlmnId, SNssai, Tai5gs};
+use crate::configured_nssai::{ConfiguredNssai, ConfiguredSlice};
+use crate::context::{AmfUe, PlmnId, SNssai};
 use crate::sbi_path::{SbiError, SbiResult};
 
 /// The most S-NSSAIs an Allowed NSSAI, and a Requested NSSAI, has (TS 24.501 §9.11.3.37).
@@ -62,10 +64,90 @@ pub struct Subscribed {
     pub s_nssai: SNssai,
     /// It is marked as default.
     pub default: bool,
+    /// Its Network Slice Simultaneous Registration Groups (NSSRG, TS 23.501 §5.15.12).
+    pub groups: Vec<String>,
+}
+
+/// What a TS 29.503 `Nssai` says: the slices a UE is subscribed to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Subscription {
+    pub slices: Vec<Subscribed>,
+    /// A UE that does not support the groups is configured with every subscribed slice all
+    /// the same (`suppressNssrgInd`).
+    pub suppress_groups: bool,
+}
+
+impl Subscription {
+    pub fn from_json(nssai: &serde_json::Value) -> Self {
+        Self {
+            slices: subscribed_from_json(nssai),
+            suppress_groups: nssai["suppressNssrgInd"] == true,
+        }
+    }
+}
+
+/// The groups that the slices taken so far have in common. TS 23.501 §5.15.12.1: with NSSRG
+/// information "the Allowed NSSAI for the UE can only include S-NSSAIs which share a common
+/// NSSRG". A slice without a group, next to others that have one, shares none.
+struct CommonGroup<'a> {
+    subscribed: &'a [Subscribed],
+    /// `None`: no slice was taken yet, or the subscription has no groups.
+    common: Option<Vec<&'a String>>,
+}
+
+impl<'a> CommonGroup<'a> {
+    fn of(subscribed: &'a [Subscribed]) -> Self {
+        Self {
+            subscribed,
+            common: None,
+        }
+    }
+
+    /// Whether `s` has a group in common with the slices taken before. It is then taken too.
+    fn take(&mut self, s: &SNssai) -> bool {
+        if !has_groups(self.subscribed) {
+            return true;
+        }
+        let groups = groups_of(self.subscribed, s).unwrap_or_default();
+        let shared: Vec<&String> = match &self.common {
+            None => groups.iter().collect(),
+            Some(common) => common
+                .iter()
+                .copied()
+                .filter(|g| groups.contains(g))
+                .collect(),
+        };
+        let fits = !shared.is_empty();
+        if fits {
+            self.common = Some(shared);
+        }
+        fits
+    }
+}
+
+/// Whether the subscription has NSSRG information.
+pub(crate) fn has_groups(subscribed: &[Subscribed]) -> bool {
+    subscribed.iter().any(|x| !x.groups.is_empty())
+}
+
+/// The groups of the subscribed slice `s`.
+pub(crate) fn groups_of<'a>(subscribed: &'a [Subscribed], s: &SNssai) -> Option<&'a [String]> {
+    let found = subscribed.iter().find(|x| normal(&x.s_nssai) == normal(s));
+    found.map(|x| x.groups.as_slice())
 }
 
 /// The Subscribed S-NSSAIs of a TS 29.503 `Nssai` (§6.1.6.2.2): the default ones first.
 pub fn subscribed_from_json(nssai: &serde_json::Value) -> Vec<Subscribed> {
+    let more = nssai["additionalSnssaiData"].as_object();
+    let groups = |s: &SNssai| -> Vec<String> {
+        let data = more.into_iter().flatten();
+        let mut of_s = data.filter(|(key, _)| snssai_from_key(key).as_ref() == Some(s));
+        let list = of_s
+            .next()
+            .and_then(|(_, d)| d["subscribedNsSrgList"].as_array());
+        let names = list.into_iter().flatten().filter_map(|g| g.as_str());
+        names.map(str::to_string).collect()
+    };
     let mut out: Vec<Subscribed> = Vec::new();
     for (member, default) in [("defaultSingleNssais", true), ("singleNssais", false)] {
         for s_nssai in nssai[member].as_array().into_iter().flatten() {
@@ -73,7 +155,11 @@ pub fn subscribed_from_json(nssai: &serde_json::Value) -> Vec<Subscribed> {
                 continue;
             };
             if !out.iter().any(|x| x.s_nssai == s_nssai) {
-                out.push(Subscribed { s_nssai, default });
+                out.push(Subscribed {
+                    groups: groups(&s_nssai),
+                    s_nssai,
+                    default,
+                });
             }
         }
     }
@@ -88,6 +174,16 @@ pub(crate) fn snssai_from_json(v: &serde_json::Value) -> Option<SNssai> {
         Some(sd) => Some(u32::from_str_radix(sd.as_str()?, 16).ok()?),
         None => None,
     };
+    Some(normal(&SNssai { sst, sd }))
+}
+
+/// An `Snssai` as the key of a map, `1` or `1-00000A` (TS 29.571 §5.4.4.2).
+fn snssai_from_key(key: &str) -> Option<SNssai> {
+    let (sst, sd) = match key.split_once('-') {
+        Some((sst, sd)) => (sst, Some(u32::from_str_radix(sd, 16).ok()?)),
+        None => (key, None),
+    };
+    let sst = sst.parse().ok()?;
     Some(normal(&SNssai { sst, sd }))
 }
 
@@ -108,6 +204,12 @@ pub struct Selection {
     pub rejected_in_plmn: Vec<SNssai>,
     /// Requested and subscribed, and not served here: rejected for the registration area.
     pub rejected_in_area: Vec<SNssai>,
+    /// Requested, subscribed and served here, and without a group in common with the ones
+    /// allowed before it. It is not a rejected one: the UE can have it without the others. Its
+    /// configuration "is not up-to-date" (TS 23.501 §5.15.12.2).
+    pub no_common_group: Vec<SNssai>,
+    /// The new Configured NSSAI for the UE, when it gets one.
+    pub configured: Option<Box<ConfiguredNssai>>,
 }
 
 impl Selection {
@@ -118,6 +220,7 @@ impl Selection {
             .retain(|s| normal(s) != normal(&slice));
         self.rejected_in_area
             .retain(|s| normal(s) != normal(&slice));
+        self.no_common_group.clear();
         self.allowed.push(slice);
     }
 }
@@ -129,7 +232,8 @@ impl Selection {
 /// that was requested can be allowed. `add_subscribed` (local policy) adds the other
 /// Subscribed S-NSSAIs to it. An empty `supported` is an AMF without slice configuration,
 /// which restricts nothing. With no subscribed S-NSSAI at all the supported ones stand for
-/// them.
+/// them. The allowed ones have an NSSRG in common when the subscription has such groups
+/// (TS 23.501 §5.15.12.1), the ones the UE named first going first.
 pub fn select(
     requested: &[SNssai],
     subscribed: &[Subscribed],
@@ -143,6 +247,7 @@ pub fn select(
             .map(|s| Subscribed {
                 s_nssai: normal(s),
                 default: true,
+                groups: Vec::new(),
             })
             .collect();
         &of_the_plmn
@@ -151,11 +256,14 @@ pub fn select(
     };
     let served = |s: &SNssai| supported.is_empty() || holds(supported, s);
     let mut out = Selection::default();
+    let mut common = CommonGroup::of(subscribed);
     for s in requested.iter().map(normal) {
         let list = if !subscribed.iter().any(|x| normal(&x.s_nssai) == s) {
             &mut out.rejected_in_plmn
         } else if !served(&s) {
             &mut out.rejected_in_area
+        } else if !common.take(&s) {
+            &mut out.no_common_group
         } else {
             &mut out.allowed
         };
@@ -167,7 +275,7 @@ pub fn select(
     for s in subscribed {
         let wanted = add_subscribed || (nothing_requested_is_allowed && s.default);
         let s = normal(&s.s_nssai);
-        if wanted && served(&s) && !out.allowed.contains(&s) {
+        if wanted && served(&s) && !out.allowed.contains(&s) && common.take(&s) {
             out.allowed.push(s);
         }
     }
@@ -181,6 +289,8 @@ pub struct NssfAnswer {
     pub allowed: Vec<SNssai>,
     pub rejected_in_plmn: Vec<SNssai>,
     pub rejected_in_ta: Vec<SNssai>,
+    /// `configuredNssai`, for the UE.
+    pub configured: Vec<ConfiguredSlice>,
 }
 
 impl NssfAnswer {
@@ -205,6 +315,17 @@ impl NssfAnswer {
                 .collect(),
             rejected_in_plmn: list("rejectedNssaiInPlmn"),
             rejected_in_ta: list("rejectedNssaiInTa"),
+            configured: v["configuredNssai"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    Some(ConfiguredSlice {
+                        s_nssai: snssai_from_json(&c["configuredSnssai"])?,
+                        home: snssai_from_json(&c["mappedHomeSnssai"]),
+                    })
+                })
+                .collect(),
         }
     }
 }
@@ -241,27 +362,37 @@ pub fn apply_nssf(mut own: Selection, answer: &NssfAnswer) -> Selection {
 
 /// The request target of the Nnssf_NSSelection Get for a registration (TS 29.531
 /// §5.2.2.2.2, Table 6.1.3.2.3.1-1).
-fn nssf_target(
-    nf_id: &str,
-    requested: &[SNssai],
-    subscribed: &[Subscribed],
-    tai: &Tai5gs,
-) -> String {
+fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
+    let (requested, tai) = (&ue.requested_nssai, &ue.nr_tai);
     let requested: Vec<_> = requested
         .iter()
         .take(MAX_ALLOWED)
         .map(snssai_to_json)
         .collect();
-    let subscribed: Vec<_> = subscribed
+    let subscribed: Vec<_> = subscription
+        .slices
         .iter()
         .map(|s| {
-            serde_json::json!({
+            let mut one = serde_json::json!({
                 "subscribedSnssai": snssai_to_json(&s.s_nssai),
                 "defaultIndication": s.default,
-            })
+            });
+            if !s.groups.is_empty() {
+                one["subscribedNsSrgList"] = s.groups.clone().into();
+            }
+            one
         })
         .collect();
-    let info = serde_json::json!({ "requestedNssai": requested, "subscribedNssai": subscribed });
+    let mut info =
+        serde_json::json!({ "requestedNssai": requested, "subscribedNssai": subscribed });
+    if ue.gmm_capability.nssrg {
+        info["ueSupNssrgInd"] = true.into();
+    } else if subscription.suppress_groups {
+        // Table 6.1.6.2.10-1: "may be present and set to true if the ueSupNssrgInd is set to
+        // false".
+        info["ueSupNssrgInd"] = false.into();
+        info["suppressNssrgInd"] = true.into();
+    }
     let tai = serde_json::json!({
         "plmnId": { "mcc": tai.plmn_id.mcc(), "mnc": tai.plmn_id.mnc() },
         "tac": format!("{:06x}", tai.tac),
@@ -269,25 +400,32 @@ fn nssf_target(
     let encode = |v: &serde_json::Value| {
         nextgcore_sbi::uri_encode::encode_query_value(&v.to_string()).to_string()
     };
+    // The PLMN of the SUPI, for a UE of another PLMN than the serving one.
+    let home = if crate::operator_barring::is_roaming(ue) {
+        let home = &ue.home_plmn_id;
+        let home = serde_json::json!({ "mcc": home.mcc(), "mnc": home.mnc() });
+        format!("&home-plmn-id={}", encode(&home))
+    } else {
+        String::new()
+    };
     format!(
         "/nnssf-nsselection/v2/network-slice-information?nf-type=AMF&nf-id={nf_id}\
-         &slice-info-request-for-registration={}&tai={}",
+         &slice-info-request-for-registration={}&tai={}{home}",
         encode(&info),
         encode(&tai)
     )
 }
 
-/// Nnssf_NSSelection_Get for a registration, at `nssf`.
+/// Nnssf_NSSelection_Get for the registration of `ue`, at `nssf`.
 pub async fn ask_nssf(
     nssf: &nextgcore_sbi::delegated::Producer,
     nf_id: &str,
-    requested: &[SNssai],
-    subscribed: &[Subscribed],
-    tai: &Tai5gs,
+    ue: &AmfUe,
+    subscription: &Subscription,
 ) -> SbiResult<NssfAnswer> {
     let client = crate::sbi_path::producer_client(nssf, nextgcore_sbi::types::NfType::Nssf);
     let response = client
-        .get(&nssf_target(nf_id, requested, subscribed, tai))
+        .get(&nssf_target(nf_id, ue, subscription))
         .await
         .map_err(|e| SbiError::RequestFailed(format!("Nnssf_NSSelection failed: {e}")))?;
     if !response.is_success() {
@@ -354,6 +492,7 @@ mod tests {
                 .map(|s| Subscribed {
                     s_nssai: s.clone(),
                     default,
+                    groups: Vec::new(),
                 })
                 .collect::<Vec<_>>()
         };
@@ -490,6 +629,7 @@ mod tests {
             allowed: vec![s(1), s(4)],
             rejected_in_plmn: vec![],
             rejected_in_area: vec![s(2), s(3)],
+            ..Selection::default()
         };
         let answer = NssfAnswer::from_json(&serde_json::json!({
             "allowedNssaiList": [{
@@ -508,5 +648,70 @@ mod tests {
         assert_eq!(got.rejected_in_area, vec![s(3), s(4)]);
         // An answer that allows nothing served here changes nothing.
         assert_eq!(apply_nssf(own.clone(), &NssfAnswer::default()), own);
+    }
+    /// `list` of `(sst, groups, default)`.
+    fn in_groups(list: &[(u8, &[&str], bool)]) -> Vec<Subscribed> {
+        list.iter()
+            .map(|(sst, groups, default)| Subscribed {
+                s_nssai: s(*sst),
+                default: *default,
+                groups: groups.iter().map(|g| g.to_string()).collect(),
+            })
+            .collect()
+    }
+
+    /// #3285, TS 23.501 §5.15.12.1: the allowed slices share a group, the ones the UE named
+    /// first going first. One that does not fit is no rejected one.
+    #[test]
+    fn the_allowed_slices_share_a_group() {
+        let sub = in_groups(&[
+            (1, &["1"], true),
+            (2, &["1", "2"], false),
+            (3, &["2"], false),
+            (4, &[], false),
+        ]);
+        for (requested, allowed, left) in [
+            (&[1, 2, 3][..], &[1, 2][..], &[3][..]),
+            (&[3, 2, 1], &[3, 2], &[1]),
+            (&[2, 1, 2], &[2, 1], &[]),
+            // 2 shares a group with 1 and one with 3, and those two share none.
+            (&[2, 3, 1], &[2, 3], &[1]),
+            // A slice without a group shares none, and the default one is allowed instead.
+            (&[4], &[1], &[4]),
+            (&[], &[1], &[]),
+        ] {
+            let list = |of: &[u8]| of.iter().copied().map(s).collect::<Vec<_>>();
+            let got = select(&list(requested), &sub, &[], false);
+            assert_eq!(got.allowed, list(allowed), "requested {requested:?}");
+            assert_eq!(got.no_common_group, list(left), "requested {requested:?}");
+            assert!(got.rejected_in_plmn.is_empty() && got.rejected_in_area.is_empty());
+        }
+        // One that is not served here takes no part in it.
+        let got = select(&[s(3), s(1)], &sub, &[s(1), s(2)], false);
+        assert_eq!((got.allowed, got.no_common_group), (vec![s(1)], vec![]));
+        // Local policy adds what fits.
+        assert_eq!(select(&[], &sub, &[], true).allowed, [s(1), s(2)]);
+    }
+
+    /// The groups of a slice are found by its key, and only strings are groups.
+    #[test]
+    fn the_groups_of_a_subscription_are_read() {
+        let got = Subscription::from_json(&serde_json::json!({
+            "defaultSingleNssais": [{ "sst": 1 }, { "sst": 2, "sd": "00000A" }],
+            "singleNssais": [{ "sst": 3 }, { "sst": 4 }],
+            "additionalSnssaiData": {
+                "1": { "subscribedNsSrgList": ["1", 2, "x"] },
+                "2-00000a": { "subscribedNsSrgList": ["5"] },
+                "3-00000a": { "subscribedNsSrgList": ["6"] },
+                "4": { "subscribedNsSrgList": "7" },
+                "nothing": { "subscribedNsSrgList": ["8"] },
+            },
+            "suppressNssrgInd": true,
+        }));
+        let groups: Vec<_> = got.slices.iter().map(|x| x.groups.join(" ")).collect();
+        assert_eq!(groups, ["1 x", "5", "", ""]);
+        assert!(got.suppress_groups);
+        let none = Subscription::from_json(&serde_json::Value::Null);
+        assert_eq!(none, Subscription::default());
     }
 }

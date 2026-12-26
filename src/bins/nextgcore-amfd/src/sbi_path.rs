@@ -5442,7 +5442,7 @@ pub struct AmDataResponse {
     /// Subscribed UE-AMBR downlink if present
     pub ue_ambr_downlink: Option<String>,
     /// The Subscribed S-NSSAIs, the default ones first (#2794)
-    pub nssai: Vec<crate::slice_selection::Subscribed>,
+    pub nssai: crate::slice_selection::Subscription,
     /// GPSI — first well-formed entry of the `gpsis` array
     /// (TS 29.503 §5.2.2.2.1), or `None` when the subscription carries none.
     pub gpsi: Option<String>,
@@ -5517,6 +5517,10 @@ fn validated_gpsi(raw: &str) -> Option<String> {
     None
 }
 
+/// The Nudm_SDM features this AMF supports (TS 29.503 §6.1.8): 11, Nssrg. A UDM gives the
+/// slice groups only to an AMF that names it.
+const SDM_FEATURES: &str = "400";
+
 /// Nudm_SDM_Get (am-data): GET /nudm-sdm/v2/{supi}/am-data (TS 29.503 5.2.2.2.1)
 ///
 /// Nudm_SDM is at v2 per TS 29.503 6.1.1, unlike the other Nudm services which
@@ -5524,7 +5528,7 @@ fn validated_gpsi(raw: &str) -> Option<String> {
 /// pair agreed with each other and disagreed with the spec.
 pub async fn call_udm_sdm_get_am_data(udm: &Producer, supi: &str) -> SbiResult<AmDataResponse> {
     let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
-    let path = format!("/nudm-sdm/v2/{supi}/am-data");
+    let path = format!("/nudm-sdm/v2/{supi}/am-data?supported-features={SDM_FEATURES}");
     let response = client
         .get(&path)
         .await
@@ -5544,7 +5548,7 @@ pub async fn call_udm_sdm_get_am_data(udm: &Producer, supi: &str) -> SbiResult<A
 
     log::info!(
         "[{supi}] Nudm_SDM_Get am-data OK ({} S-NSSAI, gpsi {})",
-        out.nssai.len(),
+        out.nssai.slices.len(),
         if out.gpsi.is_some() {
             "present"
         } else {
@@ -5592,7 +5596,7 @@ pub(crate) fn parse_am_data(json: &serde_json::Value, supi: &str) -> AmDataRespo
     out.ue_ambr_downlink = json["subscribedUeAmbr"]["downlink"]
         .as_str()
         .map(String::from);
-    out.nssai = crate::slice_selection::subscribed_from_json(&json["nssai"]);
+    out.nssai = crate::slice_selection::Subscription::from_json(&json["nssai"]);
     // `gpsis` is an ARRAY (TS 29.503 §5.2.2.2.1) and a subscriber may hold
     // several external identities; the N11 `gpsi` member is singular, so the
     // first well-formed entry is taken. Entries that are not one of the two
@@ -5640,7 +5644,8 @@ pub async fn call_udm_sdm_subscribe(
             format!("/nudm-sdm/v2/{supi}/am-data"),
             format!("/nudm-sdm/v2/{supi}/smf-select-data"),
         ],
-        "implicitUnsubscribe": true
+        "implicitUnsubscribe": true,
+        "supportedFeatures": SDM_FEATURES,
     });
 
     let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions");
@@ -8379,13 +8384,14 @@ mod tests {
         );
         assert_eq!(full.ue_ambr_uplink.as_deref(), Some("1 Gbps"));
         assert_eq!(
-            full.nssai,
+            full.nssai.slices,
             vec![crate::slice_selection::Subscribed {
                 s_nssai: crate::context::SNssai {
                     sst: 1,
                     sd: Some(1)
                 },
                 default: true,
+                groups: Vec::new(),
             }]
         );
     }

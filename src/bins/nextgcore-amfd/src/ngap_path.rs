@@ -9055,6 +9055,7 @@ impl NgapServer {
         // also reaches `apply_nsac_outcome`, which sets it afresh.
         state.amf_ue.rejected_nssai.clear();
         state.amf_ue.rejected_nssai_in_plmn.clear();
+        state.amf_ue.configured_nssai = None;
 
         // #361: an UNAUTHENTICATED emergency registration takes none of the SBI steps below.
         //
@@ -26633,7 +26634,8 @@ impl NgapServer {
 // NAS parsing / helper functions (TS 24.501)
 // ============================================================================
 
-/// #1999: build a Registration Accept, then forget the Rejected NSSAI it carried. The
+/// #1999: build a Registration Accept, then forget the Rejected NSSAI it carried, and the
+/// Configured NSSAI (#3274). The
 /// rejection belongs to the registration procedure that produced it (TS 24.501
 /// §5.5.1.2.4): a later accept that ran no NSAC must not report it again, stale. A
 /// T3550 retransmission resends the stored PDU, so it still carries it.
@@ -26651,6 +26653,7 @@ fn registration_accept_once(
     );
     amf_ue.rejected_nssai.clear();
     amf_ue.rejected_nssai_in_plmn.clear();
+    amf_ue.configured_nssai = None;
     accept
 }
 
@@ -26879,6 +26882,8 @@ struct ParsedRegistrationRequest {
     /// write-never and the AMF could not obey §5.5.1.2.4 — which makes signalling
     /// `IWK N26` conditional on exactly this bit.
     s1_mode: bool,
+    /// It supports slice groups (NSSRG, §9.11.3.1 octet 7 bit 1). `None` without the IE.
+    nssrg: Option<bool>,
     /// Whether the UE supports LPP in N1 mode (octet 3 bit 3 of the same IE);
     /// `None` without the IE (#3089).
     lpp: Option<bool>,
@@ -26929,6 +26934,11 @@ impl ParsedRegistrationRequest {
         // cleartext part of an initial one) says nothing about LPP.
         if self.lpp.is_some() {
             ue.gmm_capability.lpp = self.lpp;
+        }
+        // Nor about the slice groups, which a UE names in an initial registration and in a
+        // mobility update (§5.5.1.2.2, §5.5.1.3.2).
+        if let Some(nssrg) = self.nssrg {
+            ue.gmm_capability.nssrg = nssrg;
         }
         // #570: RACS (§5.4.4.1). An ID the UE presents is one it already holds.
         ue.racs_supported = self.racs_supported;
@@ -27923,6 +27933,8 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                     req.s1_mode = nextgcore_nas::interworking::claims_s1_mode(contents);
                     req.lpp = contents.first().map(|octet3| octet3 & 0x04 != 0);
                     req.racs_supported = crate::racs::gmm_capability_supports_racs(contents);
+                    // Octet 7 of the IE, whose contents start with octet 3.
+                    req.nssrg = Some(contents.get(4).is_some_and(|octet7| octet7 & 0x01 != 0));
                 }
                 pos += 2 + len;
             }
@@ -29873,6 +29885,39 @@ mod tests {
         without.drain(iei..iei + 3);
         let req = parse_registration_request_pdu(&without).expect("parse");
         assert_eq!(req.lpp, None);
+    }
+
+    /// #3285: the NSSRG bit (5GMM capability octet 7 bit 1, TS 24.501 §9.11.3.1) is read. An
+    /// IE that ends before it says that the UE does not support the slice groups, and a
+    /// request without the IE says nothing.
+    #[test]
+    fn the_parser_reads_the_nssrg_bit() {
+        let (nas, _) = eps_mobility_registration_request(false);
+        let iei = nas
+            .windows(3)
+            .position(|w| w == [0x10, 0x01, 0x01])
+            .expect("the capability IE is in the fixture");
+        let mut state = UeNasContext::new(1, 1, 1, false);
+        for (contents, nssrg) in [
+            (&[1, 0, 0, 0, 1][..], true),
+            (&[1, 0, 0, 0, 0xFE], false),
+            (&[1, 1, 1, 1], false),
+            (&[0xFE, 0, 0, 0, 0xFF, 0, 0], true),
+        ] {
+            let ie = [&[0x10, contents.len() as u8][..], contents].concat();
+            let mut nas = nas.clone();
+            nas.splice(iei..iei + 3, ie);
+            let req = parse_registration_request_pdu(&nas).expect("parse");
+            assert_eq!(req.nssrg, Some(nssrg), "{contents:02x?}");
+            req.store_ies(&mut state);
+            assert_eq!(state.amf_ue.gmm_capability.nssrg, nssrg);
+        }
+        let mut without = nas.clone();
+        without.drain(iei..iei + 3);
+        let req = parse_registration_request_pdu(&without).expect("parse");
+        assert_eq!(req.nssrg, None);
+        req.store_ies(&mut state);
+        assert!(state.amf_ue.gmm_capability.nssrg);
     }
 
     /// #116 criterion 2: the LIVE parser captures the UE's S1-mode capability.
@@ -49687,6 +49732,11 @@ mod tests {
         ue_ctx.amf_ue.unauthenticated_emergency = true;
         // What an earlier procedure's all-rejected NSAC left: S-NSSAI sst 2, cause 1.
         ue_ctx.amf_ue.rejected_nssai = vec![SNssai { sst: 2, sd: None }];
+        // And its Configured NSSAI.
+        let subscription = serde_json::json!({ "defaultSingleNssais": [{ "sst": 77 }] });
+        let subscription = crate::slice_selection::Subscription::from_json(&subscription);
+        ue_ctx.amf_ue.configured_nssai =
+            crate::configured_nssai::ConfiguredNssai::of_subscription(&subscription, false);
         ngap.ue_auth_state.insert(id, ue_ctx);
         ngap.emergency.handle_emergency_registration(id, false);
 
@@ -49704,6 +49754,10 @@ mod tests {
                 .any(|(_, pdu)| pdu.windows(ie.len()).any(|w| w == ie)),
             "the Accept carries a Rejected NSSAI no NSAC of this registration produced"
         );
+        let configured = [0x31u8, 2, 1, 77];
+        assert!(!sent
+            .iter()
+            .any(|(_, p)| p.windows(4).any(|w| w == configured)));
         assert!(ngap
             .ue_auth_state
             .get(id)

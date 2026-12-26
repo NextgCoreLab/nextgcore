@@ -5034,6 +5034,9 @@ pub struct GmmCapability {
     pub ho_attach: bool,
     /// S1 mode
     pub s1_mode: bool,
+    /// Network Slice Simultaneous Registration Groups (TS 24.501 §9.11.3.1 octet 7 bit 1).
+    #[serde(default)]
+    pub nssrg: bool,
 }
 
 /// Policy association
@@ -5326,6 +5329,9 @@ pub struct AmfUe {
     /// Rejected NSSAI: not available in the current PLMN. Like [`Self::rejected_nssai`] it
     /// belongs to one registration procedure; it is not stored.
     pub rejected_nssai_in_plmn: Vec<SNssai>,
+    /// The new Configured NSSAI that the next Registration Accept has. As
+    /// [`Self::rejected_nssai_in_plmn`].
+    pub configured_nssai: Option<Box<crate::configured_nssai::ConfiguredNssai>>,
     /// Policy association
     pub policy_association: PolicyAssociation,
     /// UE Policy Association (Npcf_UEPolicyControl, TS 29.525 §4.2.2 —
@@ -5591,6 +5597,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("allowed_nssai", &self.allowed_nssai);
         d.field("rejected_nssai", &self.rejected_nssai);
         d.field("rejected_nssai_in_plmn", &self.rejected_nssai_in_plmn);
+        d.field("configured_nssai", &self.configured_nssai);
         d.field("policy_association", &self.policy_association);
         d.field("ue_policy_association", &self.ue_policy_association);
         d.field("gmm_capability", &self.gmm_capability);
@@ -6114,6 +6121,7 @@ impl AmfUe {
             allowed_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai_in_plmn: Vec::new(),
+            configured_nssai: None,
             policy_association: PolicyAssociation::default(),
             ue_policy_association: PolicyAssociation::default(),
             gmm_capability: GmmCapability::default(),

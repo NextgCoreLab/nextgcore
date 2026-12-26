@@ -15,13 +15,15 @@ pub(super) type Query = std::collections::HashMap<String, serde_json::Value>;
 
 /// What a [`stand_in`] was asked: each slice selection, the `sNssai` of each SM context, each
 /// released one with its cause, and each count at the NSACF as `updateFlag` and SST. Of each
-/// SM context the `dnn` too, and of each SDM subscription its body.
+/// SM context the `dnn` too, and of each SDM subscription its body. Of each Get of the Access
+/// and Mobility data the features.
 #[derive(Default)]
 pub(super) struct Asked {
     selections: Vec<Query>,
     session_slices: Vec<serde_json::Value>,
     session_dnns: Vec<Option<String>>,
     subscriptions: Vec<serde_json::Value>,
+    am_data_features: Vec<Option<String>>,
     released: Vec<(String, String)>,
     counts: Vec<(String, u64)>,
 }
@@ -119,6 +121,8 @@ async fn stand_in_with(
                     return SResp::no_content();
                 }
                 if uri.ends_with("/am-data") {
+                    let features = req.http.params.get("supported-features").cloned();
+                    sink.lock().expect("sink").am_data_features.push(features);
                     return json(200, am_data_of(&nssai));
                 }
                 if uri.ends_with("/smf-select-data") {
@@ -274,6 +278,20 @@ pub(super) async fn messages_to_a_ue(
     nssai: serde_json::Value,
     nssf: Option<serde_json::Value>,
 ) -> (Option<Vec<SNssai>>, Vec<Vec<u8>>, Vec<Query>) {
+    let kind = registration_type;
+    messages_to_the_ue(is_registered, kind, id, requested, nssai, nssf, |_| {}).await
+}
+
+/// [`messages_to_a_ue`] whose record is as `setup` makes it.
+async fn messages_to_the_ue(
+    is_registered: bool,
+    registration_type: u8,
+    id: u64,
+    requested: &[SNssai],
+    nssai: serde_json::Value,
+    nssf: Option<serde_json::Value>,
+    setup: impl Fn(&mut crate::context::AmfUe),
+) -> (Option<Vec<SNssai>>, Vec<Vec<u8>>, Vec<Query>) {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_nf, port, asked) = stand_in(nssai, nssf).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
@@ -291,6 +309,7 @@ pub(super) async fn messages_to_a_ue(
         state.amf_ue.requested_nssai = requested.to_vec();
         state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
         state.amf_ue.nr_tai.tac = 1;
+        setup(&mut state.amf_ue);
     });
 
     let _ = server.complete_registration(ASSOC, id, 61).await;
@@ -1012,6 +1031,10 @@ async fn a_session_is_on_a_subscribed_dnn_2814() {
         subscribed[0]["monitoredResourceUris"],
         serde_json::json!(sets)
     );
+    // #3285: TS 29.503 §6.1.8 feature 11, Nssrg.
+    assert_eq!(subscribed[0]["supportedFeatures"], "400");
+    let features = asked.lock().expect("asked").am_data_features.clone();
+    assert_eq!(features, vec![Some("400".to_string())]);
 
     let ue = (id, ran);
     let to_the_smf = |dnn: Option<&str>| (vec![dnn.map(str::to_string)], None);
@@ -1103,4 +1126,223 @@ async fn without_smf_select_data_the_smf_decides_2814() {
         assert_eq!(got, (vec![dnn.map(str::to_string)], None));
     }
     server.forget_ue(ue.0);
+}
+
+/// SST 1 is the default subscribed slice, in groups 1 and 2; SST 2 SD 00000A is in 2 and 3,
+/// and SST 3 in 2 and 1.
+fn grouped_subscription() -> serde_json::Value {
+    let mut nssai = subscription();
+    nssai["additionalSnssaiData"] = serde_json::json!({
+        "1": { "subscribedNsSrgList": ["1", "2"] },
+        "2-00000A": { "subscribedNsSrgList": ["2", "3"] },
+        "3": { "subscribedNsSrgList": ["2", "1"] },
+    });
+    nssai
+}
+
+/// The initial registration of a UE, whose record is as `setup` makes it.
+async fn first_registration(
+    id: u64,
+    requested: &[SNssai],
+    nssai: serde_json::Value,
+    nssf: Option<serde_json::Value>,
+    setup: impl Fn(&mut crate::context::AmfUe),
+) -> (Option<Vec<SNssai>>, Vec<u8>, Vec<Query>) {
+    let kind = crate::gmm_build::registration_type::INITIAL;
+    let (allowed, sent, selections) =
+        messages_to_the_ue(true, kind, id, requested, nssai, nssf, setup).await;
+    (allowed, sent.concat(), selections)
+}
+
+/// **#3285, TS 29.531 Table 6.1.3.2.3.1-1 and Table 6.1.6.2.10-1.** The NSSF is told the PLMN
+/// of a UE of another one, the groups of the subscribed slices, and that the UE supports
+/// them, or else that the UDM wants such a UE to have every slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nssf_is_told_the_home_plmn_and_the_slice_groups() {
+    let mut suppressed = grouped_subscription();
+    suppressed["suppressNssrgInd"] = true.into();
+    let away = PlmnId::new("999", "70");
+    for (n, nssai, knows, home, told) in [
+        (
+            0,
+            grouped_subscription(),
+            true,
+            away,
+            serde_json::json!([true, null]),
+        ),
+        (
+            1,
+            suppressed.clone(),
+            false,
+            PlmnId::new("001", "01"),
+            serde_json::json!([false, true]),
+        ),
+        // Of a UE that supports the groups the UDM's word is not needed.
+        (
+            2,
+            suppressed,
+            true,
+            PlmnId::default(),
+            serde_json::json!([true, null]),
+        ),
+        (
+            3,
+            grouped_subscription(),
+            false,
+            PlmnId::default(),
+            serde_json::json!([null, null]),
+        ),
+    ] {
+        let requested = [s(1), s(3)];
+        let at_home = n != 0;
+        let (_, _, selections) = first_registration(7_328_500 + n, &requested, nssai, None, |ue| {
+            ue.gmm_capability.nssrg = knows;
+            ue.home_plmn_id = home.clone();
+        })
+        .await;
+        assert_eq!(selections.len(), 1, "case {n}");
+        let home = serde_json::json!({ "mcc": "999", "mnc": "70" });
+        let wanted = (!at_home).then_some(&home);
+        assert_eq!(selections[0].get("home-plmn-id"), wanted, "case {n}");
+        let info = &selections[0]["slice-info-request-for-registration"];
+        let said = serde_json::json!([info["ueSupNssrgInd"], info["suppressNssrgInd"]]);
+        assert_eq!(said, told, "case {n}");
+        let groups = &info["subscribedNssai"][1]["subscribedNsSrgList"];
+        assert_eq!(*groups, serde_json::json!(["2", "3"]), "case {n}");
+    }
+}
+
+/// **#3285, TS 23.501 §5.15.12.** Requested slices that are served here and share no group
+/// are not allowed together: the one named first is. The UE's configuration is not up to
+/// date, so it gets a new one, with the groups when it supports them. The one left out is in
+/// no rejected list, and the NSSF is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slices_without_a_common_group_are_not_allowed_together() {
+    let mut nssai = grouped_subscription();
+    nssai["additionalSnssaiData"]["2-00000A"]["subscribedNsSrgList"] = serde_json::json!(["3"]);
+    let nssrg = [
+        &[0x70, 0, 20][..],
+        &[4, 1, 1, 1, 2],
+        &[6, 4, 2, 0, 0, 0xA, 3],
+        &[4, 1, 3, 2, 1],
+    ];
+    let mut all = nssrg.concat();
+    all[2] = (all.len() - 3) as u8;
+    for (n, knows, configured, groups) in [
+        (
+            0,
+            true,
+            &[0x31, 9, 1, 1, 4, 2, 0, 0, 0xA, 1, 3][..],
+            Some(all),
+        ),
+        // SST 3 has all groups of the default slice, and SST 2 not.
+        (1, false, &[0x31, 4, 1, 1, 1, 3], None),
+    ] {
+        let (allowed, sent, selections) =
+            first_registration(7_328_510 + n, &[S2A, s(1)], nssai.clone(), None, |ue| {
+                ue.gmm_capability.nssrg = knows;
+            })
+            .await;
+        assert_eq!(allowed, Some(vec![S2A]), "case {n}");
+        assert!(has(&sent, configured), "case {n}: {sent:02x?}");
+        if let Some(groups) = &groups {
+            assert!(has(&sent, groups), "case {n}: {sent:02x?}");
+        }
+        assert_eq!(
+            has(&sent, &[0x70, 0]),
+            groups.is_some(),
+            "case {n}: {sent:02x?}"
+        );
+        assert!(
+            !has(&sent, &[0x10, 1]) && !has(&sent, &[0x11, 1]),
+            "{sent:02x?}"
+        );
+        assert_eq!(selections, vec![], "case {n}");
+    }
+    // With a common group both are allowed, and there is nothing new to tell.
+    let (allowed, sent, _) = first_registration(
+        7_328_512,
+        &[S2A, s(1)],
+        grouped_subscription(),
+        None,
+        |ue| {
+            ue.gmm_capability.nssrg = true;
+        },
+    )
+    .await;
+    assert_eq!(allowed, Some(vec![S2A, s(1)]));
+    assert!(
+        !has(&sent, &[0x31, 9]) && !has(&sent, &[0x70, 0]),
+        "{sent:02x?}"
+    );
+}
+
+/// **#3274, TS 23.501 §5.15.5.2.1.** The Configured NSSAI that the NSSF returns goes to the
+/// UE in the REGISTRATION ACCEPT, with the mapped slices and, for a UE that supports them,
+/// the groups. The record keeps none of it for a later one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_configured_nssai_of_the_nssf_goes_to_the_ue() {
+    let answer = serde_json::json!({
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [{ "allowedSnssai": { "sst": 1 } }],
+            "accessType": "3GPP_ACCESS",
+        }],
+        "configuredNssai": [
+            { "configuredSnssai": { "sst": 1 } },
+            { "configuredSnssai": { "sst": 103 }, "mappedHomeSnssai": { "sst": 3 } },
+            { "configuredSnssai": { "sst": 300 } },
+        ],
+    });
+    let (allowed, sent, selections) = first_registration(
+        7_327_401,
+        &[s(1), s(3)],
+        grouped_subscription(),
+        Some(answer),
+        |ue| ue.gmm_capability.nssrg = true,
+    )
+    .await;
+    assert_eq!((allowed, selections.len()), (Some(vec![s(1)]), 1));
+    let configured = [0x31, 5, 1, 1, 2, 103, 3];
+    assert!(has(&sent, &configured), "{sent:02x?}");
+    let groups = [0x70, 0, 11, 4, 1, 1, 1, 2, 5, 2, 103, 3, 2, 1];
+    assert!(has(&sent, &groups), "{sent:02x?}");
+
+    let mut ue = crate::context::AmfUe::default();
+    ue.access_type = 1;
+    let subscription = crate::slice_selection::Subscription::from_json(&subscription());
+    ue.configured_nssai =
+        crate::configured_nssai::ConfiguredNssai::of_subscription(&subscription, true);
+    let first = registration_accept_once(&mut ue, None, None, 0).expect("built");
+    let second = registration_accept_once(&mut ue, None, None, 0).expect("built");
+    assert!(has(&first, &[0x31, 9]) && !has(&second, &[0x31, 9]));
+}
+
+/// **#3285.** The same for a registration update, whose own 5GMM capability IE says that the
+/// UE supports the groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_allows_slices_of_one_group() {
+    let mut nssai = grouped_subscription();
+    nssai["additionalSnssaiData"]["2-00000A"]["subscribedNsSrgList"] = serde_json::json!(["3"]);
+    for (n, capability) in [None, Some([0x10, 5, 0, 0, 0, 0, 1])]
+        .into_iter()
+        .enumerate()
+    {
+        let mut request = update_request(MOBILITY, Some(&[S2A, s(1)]), None, None);
+        request.extend(capability.into_iter().flatten());
+        let got = update(
+            7_328_520 + n as u64,
+            request,
+            nssai.clone(),
+            Before::default(),
+        )
+        .await;
+        assert_eq!(got.allowed, vec![S2A], "case {n}");
+        assert_eq!(got.sessions, Vec::<u8>::new(), "case {n}");
+        let accept = registration_accept_of(got.accept());
+        let configured = accept.configured_nssai.expect("a Configured NSSAI");
+        let configured: Vec<u8> = configured.s_nssai_list.iter().map(|s| s.sst).collect();
+        let (wanted, told) = [(vec![1, 3], false), (vec![1, 2, 3], true)][n].clone();
+        assert_eq!(configured, wanted, "case {n}");
+        assert_eq!(accept.nssrg_information.is_some(), told, "case {n}");
+    }
 }
