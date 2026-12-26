@@ -185,7 +185,7 @@ impl Steering {
     }
 
     /// Something waits for which the UE was not paged. It counts as paged from now on.
-    pub(crate) fn to_page(&mut self) -> bool {
+    pub(crate) fn take_unpaged(&mut self) -> bool {
         let waiting = self.0.iter_mut().filter_map(|t| t.waiting.as_mut());
         let new = waiting.map(|w| !std::mem::replace(&mut w.paged, true));
         new.fold(false, |any, new| any | new)
@@ -198,7 +198,7 @@ impl Steering {
     }
 
     /// What to send on `connection` now, each in a message of its own. It counts as sent.
-    pub(crate) fn to_send(&mut self, connection: u64) -> Vec<(Kind, Waiting)> {
+    pub(crate) fn take_due(&mut self, connection: u64) -> Vec<(Kind, Waiting)> {
         let mut out = Vec::new();
         for kind in Kind::ALL {
             let it = &mut self.0[kind as usize];
@@ -213,7 +213,7 @@ impl Steering {
         out
     }
 
-    /// `waiting` of [`Self::to_send`] did not go out: it waits again, for the next
+    /// `waiting` of [`Self::take_due`] did not go out: it waits again, for the next
     /// connection.
     pub(crate) fn not_sent(&mut self, kind: Kind, waiting: Waiting) {
         self.0[kind as usize] = Transfer {

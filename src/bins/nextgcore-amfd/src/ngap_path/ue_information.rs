@@ -102,13 +102,13 @@ impl NgapServer {
             if idle {
                 // It is paged once. Then the information waits for its next connection, and
                 // so it does for a UE that cannot be paged.
-                return match pageable && held.to_page() {
+                return match pageable && held.take_unpaged() {
                     true => Next::Page(Box::new(s.amf_ue.clone())),
                     false => Next::Nothing,
                 };
             }
             match is_ready {
-                true => Next::Send(connection, held.to_send(id)),
+                true => Next::Send(connection, held.take_due(id)),
                 false => Next::Later,
             }
         });

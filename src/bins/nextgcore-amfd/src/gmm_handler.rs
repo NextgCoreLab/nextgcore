@@ -573,7 +573,7 @@ pub enum UlTransportAction {
 /// mandatory for N1 SM information containers. SMS and multiple payloads have no
 /// forwarding path in this deployment, so the spec-mandated abnormal action (DL NAS
 /// Transport with cause #90) is requested. The acknowledgements of steering of roaming
-/// and of a UE parameters update are taken before this ([`crate::steering`]).
+/// and of a UE parameters update are taken before this (`steering.rs`).
 pub fn handle_ul_nas_transport(
     amf_ue: &mut AmfUe,
     _ran_ue: &RanUe,

@@ -3099,7 +3099,7 @@ impl AmfContext {
         std::mem::take(&mut *q).into_iter().collect()
     }
 
-    /// Queue the UE for the NGAP task, to send it what [`crate::steering`] holds for it.
+    /// Queue the UE for the NGAP task, to send it what the UDM has for it.
     pub fn ue_information_add(&self, amf_ue_ngap_id: u64) {
         self.ue_information_queue
             .write()

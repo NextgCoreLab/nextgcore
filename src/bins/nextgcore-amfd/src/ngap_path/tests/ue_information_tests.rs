@@ -228,7 +228,7 @@ async fn both_kinds_go_and_are_acknowledged_apart_3494() {
         json!({ "at": "upu-ack", "provisioningTime": time(1), "upuMacIue": mac.clone() });
     let of_steering = json!({ "provisioningTime": time(2), "sorMacIue": mac });
     acknowledge(&mut server, id, Parameters, &acknowledgement(), 1).await;
-    assert_eq!(settled(&got, 1).await, [of_parameters.clone()]);
+    assert_eq!(settled(&got, 1).await, std::slice::from_ref(&of_parameters));
     acknowledge(&mut server, id, Steering, &acknowledgement(), 2).await;
     // Nobody asked for these.
     acknowledge(&mut server, id, Steering, &acknowledgement(), 3).await;
@@ -295,7 +295,7 @@ async fn an_idle_ue_is_paged_once_3494() {
 
     let first = update(1);
     for paged in [true, false] {
-        assert_eq!(notify(&supi, &[first.clone()]).await, 204);
+        assert_eq!(notify(&supi, std::slice::from_ref(&first)).await, 204);
         server.ue_information_due.insert(id);
         assert_eq!(pumped(&mut server).await, []);
         assert_eq!(page_of(id).is_some(), paged);
@@ -387,7 +387,7 @@ async fn what_is_not_sent_to_a_registered_ue_3494() {
     assert_eq!(notify(&supi, &[bad]).await, 400, "nothing else in it");
 
     let withdrawn = json!({ "op": "REMOVE", "path": "/upuInfo" });
-    assert_eq!(notify(&supi, &[good.clone()]).await, 204);
+    assert_eq!(notify(&supi, std::slice::from_ref(&good)).await, 204);
     assert_eq!(notify(&supi, &[withdrawn]).await, 204);
     assert_eq!(pumped(&mut server).await, []);
     let none = json!({ "op": "REPLACE", "path": "/upuInfo" });
@@ -464,7 +464,7 @@ async fn an_update_is_known_by_its_mac_3494() {
     let update = |routing: &str| change(Parameters, &at(parameters(&supi, false, routing), 1));
     let (first, second, third) = (update("11"), update("22"), update("33"));
     for new in [&first, &second] {
-        assert_eq!(notify(&supi, &[new.clone()]).await, 204);
+        assert_eq!(notify(&supi, std::slice::from_ref(new)).await, 204);
         assert_eq!(pumped(&mut server).await.len(), 1);
     }
     // The repeat of the second does not take the place of the third.
