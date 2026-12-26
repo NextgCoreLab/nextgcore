@@ -3379,6 +3379,7 @@ async fn restore_udm_registration(
             &guami.mnc,
             &guami.amf_id,
             None,
+            None,
         )
         .await;
         let Err(e) = restored else {
@@ -10124,6 +10125,12 @@ impl NgapServer {
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &protected)
                     .await?;
+            }
+            // The parameters for the UE go once it has answered. Without an Initial Context
+            // Setup nothing else says that they are due.
+            let waits = |state: &mut UeNasContext| state.waits_for_information();
+            if self.ue_auth_state.with_mut(amf_ue_ngap_id, waits) == Some(true) {
+                self.ue_information_due.insert(amf_ue_ngap_id);
             }
             log::info!(
                 "Registration Accept (update) sent to UE {amf_ue_ngap_id} \
@@ -26979,6 +26986,7 @@ async fn register_with_udm_uecm(
         guami_mnc,
         amf_id_hex,
         Some(amf_ue.registration_type),
+        amf_ue.pei.as_deref(),
     )
     .await?;
     amf_ue.uecm_dereg_token = Some(dereg_token);
@@ -35957,6 +35965,8 @@ mod tests {
             puts.lock().expect("puts").clear();
             let mut ue = AmfUe::new(7_753_098, 0);
             ue.registration_type = registration_type;
+            // #2790: and which device it uses, when that is known.
+            ue.pei = initial.then(|| "imeisv-1234567890123456".to_string());
             let port = addr.port();
             register_with_udm_uecm(
                 &mut ue,
@@ -35977,6 +35987,8 @@ mod tests {
                 let told = told.then_some(serde_json::Value::Bool(true));
                 assert_eq!(ind, told, "type {registration_type}");
             }
+            let told = puts[0].get("pei").and_then(serde_json::Value::as_str);
+            assert_eq!(told, ue.pei.as_deref());
         }
 
         // A refused PUT leaves the previous token in place.

@@ -14,6 +14,7 @@ use nextgcore_sbi::test_support::bound_listener;
 use nextgcore_sbi::types::NfType;
 
 const SUPI: &str = "imsi-001010000002931";
+const SUCI: &str = "suci-0-001-01-12-1-27-ab12";
 const UDM: &str = "http://udm-a.invalid:81";
 const EVENT: &str = "/nudm-ueau/v1/imsi-001010000002931/auth-events/e1";
 const RES_STAR: &str = "0123456789abcdef0123456789abcdef";
@@ -75,6 +76,14 @@ fn assert_delegated(request: &SbiRequest, own_id: &str) {
     assert_eq!(discovery("requester-nf-type"), Some("AUSF"));
     assert_eq!(discovery("requester-nf-instance-id"), Some(own_id));
     assert_eq!(header(request, "3gpp-Sbi-Target-apiRoot"), None);
+    let whom = (discovery("supi"), discovery("routing-indicator"));
+    let of_a_suci = request.header.uri.contains(SUCI);
+    let expected = if of_a_suci {
+        (None, Some("12"))
+    } else {
+        (Some(SUPI), None)
+    };
+    assert_eq!(whom, expected);
 }
 
 fn from_udm(response: SbiResponse) -> SbiResponse {
@@ -104,8 +113,12 @@ fn vector() -> SbiResponse {
 }
 
 async fn authenticate() -> SbiResponse {
+    authenticate_as(SUPI).await
+}
+
+async fn authenticate_as(id: &str) -> SbiResponse {
     let body = serde_json::json!({
-        "supiOrSuci": SUPI,
+        "supiOrSuci": id,
         "servingNetworkName": "5G:mnc001.mcc001.3gppnetwork.org",
     });
     handle_ue_authentication(&SbiRequest::default().with_json_body(&body).unwrap()).await
@@ -177,6 +190,11 @@ async fn the_scp_finds_the_udm() {
         None,
         "the result is at one UDM"
     );
+
+    // The SCP finds a UDM by the Routing Indicator of a SUCI (#3511).
+    scp.answers(vec![vector()]);
+    assert_eq!(authenticate_as(SUCI).await.status, 201);
+    assert_delegated(&scp.got(1).await[0], own_id);
 
     // What the SCP says of the way to a UDM is no refusal of the subscriber.
     for (answer, status, why) in [

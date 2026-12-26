@@ -37,8 +37,6 @@ pub mod udm_sm;
 pub mod uecm;
 /// Wave-6 F-05: UE-Parameters-Update injection into Nudm_SDM am-data via the
 /// real Nausf_UPUProtection producer (TS 33.501 §6.15.2.1, TS 29.503/29.509).
-/// Notification-driven UPU (Nudm_SDM_Notification) is deferred — see the module
-/// doc-comment.
 pub mod upu;
 
 // Re-export commonly used types

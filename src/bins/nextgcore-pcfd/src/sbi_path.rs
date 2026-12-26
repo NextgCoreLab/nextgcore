@@ -8,6 +8,7 @@ use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Producer, Wanted};
 use nextgcore_sbi::error::{SbiError, SbiResult};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::subscriber::Subscriber;
 use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
 
 // #92: the serving-AMF GUAMI (`AmfGuami`) and the association store the three Namf
@@ -2035,6 +2036,109 @@ pub(crate) async fn pcf_producer(
     Ok(found.map(Producer::from))
 }
 
+/// The UDRs to choose from, found once for several subscribers.
+#[derive(Clone)]
+pub(crate) enum Udrs {
+    /// Those the NRF listed. None without an NRF.
+    Listed(Vec<FoundUdr>),
+    /// The SCP finds one for each request (#2931).
+    Delegated,
+}
+
+pub(crate) async fn pcf_udrs() -> Result<Udrs, String> {
+    if nextgcore_sbi::delegated::delegates() {
+        return Ok(Udrs::Delegated);
+    }
+    let json = nrf_search("UDR", "nudr-dr").await?;
+    Ok(Udrs::Listed(
+        json.as_ref().map(listed_udrs).unwrap_or_default(),
+    ))
+}
+
+impl Udrs {
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(self, Self::Listed(listed) if listed.is_empty())
+    }
+
+    /// The UDR for `supi`. `Ok(None)` when there is no UDR.
+    pub(crate) fn of(&self, supi: &str) -> Result<Option<Producer>, UdrError> {
+        match self {
+            Self::Listed(listed) => {
+                let udr = udr_that_serves(listed, supi)?;
+                Ok(udr.map(|udr| udr.ep.into()))
+            }
+            Self::Delegated => Ok(Some(udr_of_the_scp(supi))),
+        }
+    }
+}
+
+/// The UDR that the SCP finds for `supi`.
+fn udr_of_the_scp(supi: &str) -> Producer {
+    let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
+    Producer::Delegated(Subscriber::named(supi).add_to(wanted))
+}
+
+/// A UDR and whom it serves.
+#[derive(Debug, Clone)]
+pub(crate) struct FoundUdr {
+    ep: DiscoveredEndpoint,
+    /// For the NFProfile retrieval that tells "deregistered" from "down".
+    nf_instance_id: Option<String>,
+    serves: Serves,
+}
+
+#[derive(Debug, Clone)]
+enum Serves {
+    /// What its profile says ([`nextgcore_sbi::subscriber::of_profile`]).
+    Profile(Option<serde_json::Value>),
+    /// The SCP found it, and its answer does not say.
+    Unknown,
+}
+
+impl FoundUdr {
+    fn may_serve(&self, subscriber: &Subscriber<'_>) -> bool {
+        match &self.serves {
+            Serves::Profile(Some(profile)) => subscriber.is_served_by(profile),
+            Serves::Profile(None) | Serves::Unknown => true,
+        }
+    }
+}
+
+/// The UDRs of a SearchResult, in the order of [`parse_first_endpoint`].
+fn listed_udrs(json: &serde_json::Value) -> Vec<FoundUdr> {
+    let profiles = json.get("nfInstances").and_then(|v| v.as_array());
+    nextgcore_sbi::selection::order_profiles(
+        profiles.map(Vec::as_slice).unwrap_or_default(),
+        "nudr-dr",
+        nextgcore_sbi::selection::Among::Fixed,
+    )
+    .into_iter()
+    .filter_map(|nf| {
+        Some(FoundUdr {
+            ep: parse_instance_endpoint(nf, "nudr-dr")?,
+            nf_instance_id: nf["nfInstanceId"].as_str().map(str::to_string),
+            serves: Serves::Profile(nextgcore_sbi::subscriber::of_profile(nf)),
+        })
+    })
+    .collect()
+}
+
+/// The first of `udrs` that serves `supi` (#3511). An error when all serve others: the policy
+/// of the subscriber is then not known, which is not the same as no UDR.
+fn udr_that_serves(udrs: &[FoundUdr], supi: &str) -> Result<Option<FoundUdr>, UdrError> {
+    let subscriber = Subscriber::named(supi);
+    let udr = udrs.iter().find(|udr| udr.may_serve(&subscriber));
+    if udr.is_none() && !udrs.is_empty() {
+        let why = format!(
+            "none of the {} known UDRs serves the subscriber",
+            udrs.len()
+        );
+        log::warn!("{why}");
+        return Err(UdrError::Unavailable(why));
+    }
+    Ok(udr.cloned())
+}
+
 /// The NRF's SearchResult for `target_nf_type` / `service_name` (TS 29.510
 /// §6.2.6.2.2), or `Ok(None)` when no NRF is configured.
 async fn nrf_search(
@@ -2096,7 +2200,7 @@ pub async fn pcf_discover_endpoints(
 }
 
 /// [`pcf_discover_endpoints`] for the UDR's `nudr-dr`, which also remembers the
-/// first UDR listed, with its NF instance id and the SearchResult's
+/// UDRs listed, with their NF instance ids and the SearchResult's
 /// `validityPeriod`, for the create path (#1621 review M1 and round 2).
 pub async fn pcf_discover_udrs(
     within: std::time::Duration,
@@ -2349,25 +2453,27 @@ const UDR_CACHE_DEFAULT_VALIDITY: std::time::Duration = std::time::Duration::fro
 pub(crate) const UDR_CACHE_MAX_VALIDITY: std::time::Duration =
     std::time::Duration::from_secs(24 * 3600);
 
-/// A UDR the NRF listed, with the NRF it was learned from, its NF instance id
-/// (for the NFProfile retrieval that tells "deregistered" from "down"), and until
-/// when it may be used (#1621 review M1).
+/// A UDR the NRF listed, with the NRF it was learned from, and until when it may be used
+/// (#1621 review M1).
 #[derive(Debug, Clone)]
 struct CachedUdr {
     nrf_uri: String,
-    nf_instance_id: Option<String>,
-    ep: DiscoveredEndpoint,
+    udr: FoundUdr,
     until: std::time::Instant,
 }
 
-/// The UDR the create path or the policy-data subscription task last discovered
-/// (#1621 review M1). An NRF that fails says nothing about whether the network
+/// The UDRs the create path or the policy-data subscription task last discovered
+/// (#1621 review M1), one per endpoint. An NRF that fails says nothing about whether the network
 /// has a UDR; this remembers that it has one, and where. An NRF that lists none is
 /// checked against the cached instance's NFProfile ([`discover_create_udr`]).
 /// Cleared by [`forget_udr`] (`pcf_context_init`, and the tests' NRF guard). It is
 /// keyed to the process-global NRF URI, so the tests that touch it hold
 /// `test_support::CONTEXT_GUARD`, the guard that serialises that URI.
-static UDR_CACHE: std::sync::Mutex<Option<CachedUdr>> = std::sync::Mutex::new(None);
+static UDR_CACHE: std::sync::Mutex<Vec<CachedUdr>> = std::sync::Mutex::new(Vec::new());
+
+fn udr_cache() -> std::sync::MutexGuard<'static, Vec<CachedUdr>> {
+    UDR_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// How long a stated `validityPeriod` keeps a UDR remembered: as stated, at most
 /// [`UDR_CACHE_MAX_VALIDITY`], [`UDR_CACHE_DEFAULT_VALIDITY`] when absent.
@@ -2378,8 +2484,8 @@ pub(crate) fn udr_cache_validity(validity: Option<u64>) -> std::time::Duration {
         .min(UDR_CACHE_MAX_VALIDITY)
 }
 
-/// Remember `ep` (NF instance `nf_instance_id`) as the UDR `nrf_uri` listed, for
-/// [`udr_cache_validity`]`(validity)`.
+/// Remember `ep` (NF instance `nf_instance_id`), which the SCP found with `nrf_uri`, for
+/// [`udr_cache_validity`]`(validity)`. Whom it serves stays as known.
 pub(crate) fn remember_udr(
     nrf_uri: &str,
     nf_instance_id: Option<&str>,
@@ -2390,12 +2496,29 @@ pub(crate) fn remember_udr(
     let Some(until) = now.checked_add(udr_cache_validity(validity)) else {
         return;
     };
-    *UDR_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedUdr {
-        nrf_uri: nrf_uri.to_string(),
-        nf_instance_id: nf_instance_id.map(str::to_string),
+    let mut cache = udr_cache();
+    cache.retain(|c| c.nrf_uri == nrf_uri && now < c.until);
+    let nf_instance_id = nf_instance_id.map(str::to_string);
+    let known = cache
+        .iter()
+        .position(|c| c.udr.ep == *ep && c.udr.nf_instance_id == nf_instance_id)
+        .map(|at| cache.remove(at).udr.serves);
+    cache.retain(|c| c.udr.ep != *ep);
+    // The one used last is the first to be used again.
+    let udr = FoundUdr {
         ep: ep.clone(),
-        until,
-    });
+        nf_instance_id,
+        serves: known.unwrap_or(Serves::Unknown),
+    };
+    let nrf_uri = nrf_uri.to_string();
+    cache.insert(
+        0,
+        CachedUdr {
+            nrf_uri,
+            udr,
+            until,
+        },
+    );
 }
 
 /// The NRF whose last answer was that no UDR is deployed (#1639), and until when
@@ -2438,62 +2561,56 @@ fn search_validity(json: &serde_json::Value) -> Option<u64> {
     json.get("validityPeriod").and_then(|v| v.as_u64())
 }
 
-/// Record what a UDR SearchResult `json` from `nrf_uri` says, and return the UDR
-/// it lists first (#1621 review M1, #1639):
-/// - one listed: remembered ([`remember_udr_from_search`]);
+/// Record what a UDR SearchResult `json` from `nrf_uri` says, and return the UDRs
+/// it lists (#1621 review M1, #1639):
+/// - some listed: remembered instead of the former ones, which clears what [`note_no_udr`]
+///   recorded;
 /// - none listed, nothing remembered: the NRF says no UDR is deployed
 ///   ([`note_no_udr`]);
 /// - none listed while a UDR is remembered: nothing recorded. That UDR may be
 ///   SUSPENDED rather than gone; the create path's NFProfile check decides.
-fn note_udr_search(nrf_uri: &str, json: &serde_json::Value) -> Option<DiscoveredEndpoint> {
-    let ep = remember_udr_from_search(nrf_uri, json);
-    if ep.is_none() && cached_udr(nrf_uri).is_none() {
-        note_no_udr(nrf_uri, search_validity(json));
-    }
-    ep
-}
-
-/// Remember the first UDR a SearchResult `json` from `nrf_uri` lists, with its
-/// `validityPeriod`, and return its endpoint. Remembering one clears what
-/// [`note_no_udr`] recorded.
-fn remember_udr_from_search(nrf_uri: &str, json: &serde_json::Value) -> Option<DiscoveredEndpoint> {
-    let (nf, ep) = json
-        .get("nfInstances")?
-        .as_array()?
-        .iter()
-        .find_map(|nf| parse_instance_endpoint(nf, "nudr-dr").map(|ep| (nf, ep)))?;
-    let id = nf.get("nfInstanceId").and_then(|v| v.as_str());
+fn note_udr_search(nrf_uri: &str, json: &serde_json::Value) -> Vec<FoundUdr> {
+    let listed = listed_udrs(json);
     let validity = search_validity(json);
-    remember_udr(nrf_uri, id, &ep, validity);
+    if listed.is_empty() {
+        if cached_udrs(nrf_uri).is_empty() {
+            note_no_udr(nrf_uri, validity);
+        }
+        return listed;
+    }
+    let until = std::time::Instant::now().checked_add(udr_cache_validity(validity));
+    if let Some(until) = until {
+        let cached = |udr: &FoundUdr| CachedUdr {
+            nrf_uri: nrf_uri.to_string(),
+            udr: udr.clone(),
+            until,
+        };
+        *udr_cache() = listed.iter().map(cached).collect();
+    }
     *NRF_SAID_NO_UDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    Some(ep)
+    listed
 }
 
-/// The remembered UDR, if `nrf_uri` is the NRF it was learned from and its
-/// validity has not run out.
-fn cached_udr(nrf_uri: &str) -> Option<CachedUdr> {
-    UDR_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|c| c.nrf_uri == nrf_uri && std::time::Instant::now() < c.until)
-        .cloned()
+/// The remembered UDRs that `nrf_uri` is the NRF of, and whose validity has not run out.
+fn cached_udrs(nrf_uri: &str) -> Vec<FoundUdr> {
+    let now = std::time::Instant::now();
+    udr_cache()
+        .iter()
+        .filter(|c| c.nrf_uri == nrf_uri && now < c.until)
+        .map(|c| c.udr.clone())
+        .collect()
 }
 
 /// Until when the remembered UDR may be used, if one is remembered (tests).
 #[cfg(test)]
 pub(crate) fn cached_udr_until() -> Option<std::time::Instant> {
-    UDR_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|c| c.until)
+    udr_cache().first().map(|c| c.until)
 }
 
-/// Forget the remembered UDR (#1621 review M1), and any "no UDR deployed" answer
+/// Forget the remembered UDRs (#1621 review M1), and any "no UDR deployed" answer
 /// (#1639): a fresh context has discovered nothing.
 pub fn forget_udr() {
-    *UDR_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    udr_cache().clear();
     *NRF_SAID_NO_UDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -2575,8 +2692,9 @@ fn profile_not_found(body: Option<&str>) -> UdrProfile {
 /// The UDR a create-path read goes to (#1621 review M1).
 ///
 /// - No NRF configured: `Ok(None)`, no UDR deployed.
-/// - The NRF lists one: that one, remembered for the SearchResult's
-///   `validityPeriod` (TS 29.510 Table 6.2.6.2.2-1), at most a day.
+/// - The NRF lists some: the first that serves `supi` ([`udr_that_serves`]). All are
+///   remembered for the SearchResult's `validityPeriod` (TS 29.510 Table 6.2.6.2.2-1), at
+///   most a day.
 /// - The NRF lists none, and a UDR is remembered (#1621 review round 2, m-2): its
 ///   NFProfile is retrieved (TS 29.510 §5.2.2.9). A 404 with a ProblemDetails
 ///   ([`profile_not_found`], #1653): it deregistered, so it is forgotten and the local default applies (`Ok(None)`). `nfStatus` SUSPENDED
@@ -2589,22 +2707,25 @@ fn profile_not_found(body: Option<&str>) -> UdrProfile {
 ///   (never discovered a UDR since start-up, or what was learned expired), per
 ///   `pcf.policy.udr_required`: `true` an `Err` (the create is refused, 500),
 ///   `false` `Ok(None)`, the local default. Both logged.
-async fn discover_create_udr() -> Result<Option<DiscoveredEndpoint>, UdrError> {
+async fn discover_create_udr(
+    supi: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Option<FoundUdr>, UdrError> {
     let Some(nrf_uri) = global_context().get_nrf_uri().await else {
         return Ok(None);
     };
-    let deadline = tokio::time::Instant::now() + UDR_DISCOVERY_TIMEOUT;
     let search = tokio::time::timeout_at(deadline, Box::pin(nrf_search("UDR", "nudr-dr"))).await;
     // `listing`: the NRF answered and listed no UDR, with that SearchResult's
     // `validityPeriod`.
     let (why, listing) = match search {
-        Ok(Ok(Some(json))) => match note_udr_search(&nrf_uri, &json) {
-            Some(ep) => return Ok(Some(ep)),
-            None => (
-                "the NRF lists no UDR".to_string(),
-                Some(search_validity(&json)),
-            ),
-        },
+        Ok(Ok(Some(json))) => {
+            let listed = note_udr_search(&nrf_uri, &json);
+            if !listed.is_empty() {
+                return udr_that_serves(&listed, supi);
+            }
+            let why = "the NRF lists no UDR".to_string();
+            (why, Some(search_validity(&json)))
+        }
         Ok(Ok(None)) => return Ok(None),
         Ok(Err(e)) => (format!("UDR discovery failed ({e})"), None),
         Err(_) => (
@@ -2612,19 +2733,20 @@ async fn discover_create_udr() -> Result<Option<DiscoveredEndpoint>, UdrError> {
             None,
         ),
     };
-    udr_when_none_is_found(&nrf_uri, why, listing, deadline).await
+    udr_when_none_is_found(supi, &nrf_uri, why, listing, deadline).await
 }
 
 /// [`discover_create_udr`] after a discovery that found no UDR, for the reason `why`.
 /// `listing` is as there: `None` when the NRF did not say that there is none.
 async fn udr_when_none_is_found(
+    supi: &str,
     nrf_uri: &str,
     why: String,
     listing: Option<Option<u64>>,
     deadline: tokio::time::Instant,
-) -> Result<Option<DiscoveredEndpoint>, UdrError> {
+) -> Result<Option<FoundUdr>, UdrError> {
     let listed_none = listing.is_some();
-    let Some(cached) = cached_udr(nrf_uri) else {
+    let Some(cached) = udr_that_serves(&cached_udrs(nrf_uri), supi)? else {
         // The NRF answers now that none is deployed, or said so in an answer that
         // is still valid.
         if listed_none || nrf_said_no_udr(nrf_uri) {
@@ -2648,11 +2770,15 @@ async fn udr_when_none_is_found(
             UdrProfile::Deregistered => {
                 log::warn!(
                     "{why}, and the NRF no longer knows UDR {id} ({host}:{port}): it \
-                     deregistered; forgotten, local default"
+                     deregistered; forgotten"
                 );
-                forget_udr();
-                note_no_udr(nrf_uri, listing.flatten());
-                return Ok(None);
+                udr_cache().retain(|c| c.udr.ep != cached.ep);
+                if cached_udrs(nrf_uri).is_empty() {
+                    note_no_udr(nrf_uri, listing.flatten());
+                }
+                // The others that are remembered are not listed either.
+                let next = udr_when_none_is_found(supi, nrf_uri, why, listing, deadline);
+                return Box::pin(next).await;
             }
             UdrProfile::Status(status)
                 if status.eq_ignore_ascii_case("SUSPENDED")
@@ -2672,7 +2798,7 @@ async fn udr_when_none_is_found(
     } else {
         log::warn!("{why}; reading the UDR last discovered at {host}:{port}");
     }
-    Ok(Some(cached.ep))
+    Ok(Some(cached))
 }
 
 /// #1597 / #1613: a bounded create-path read: find the UDR
@@ -2688,20 +2814,22 @@ async fn udr_when_none_is_found(
 ///   a 200 whose body is empty or unreadable, a transport error, or no answer
 ///   before the bound (#1613). Deciding from any of them would authorise the
 ///   unrestricted default in place of the subscriber's policy.
-async fn bounded_udr_read<G, F>(get: G) -> Result<Option<serde_json::Value>, UdrError>
+async fn bounded_udr_read<G, F>(supi: &str, get: G) -> Result<Option<serde_json::Value>, UdrError>
 where
     G: Fn(Producer) -> F,
     F: std::future::Future<Output = Result<Option<serde_json::Value>, UdrError>>,
 {
-    let read = read_at_a_udr(get).await?;
+    let read = read_at_a_udr(supi, get).await?;
     Ok(read.and_then(|(_, document)| document))
 }
 
 /// [`bounded_udr_read`], with the UDR that was read: `None` when there is none.
 ///
-/// When the SCP does the discovery (#2931) it is asked first. If the NRF lists no UDR or fails
-/// there, what a discovery by this PCF would do is done ([`udr_when_none_is_found`]).
+/// When the SCP does the discovery (#2931) it is asked first. If the NRF fails there, a
+/// remembered UDR is read ([`udr_when_none_is_found`]). If the NRF lists no UDR for `supi`, it
+/// may have some for others (#3511), and only this PCF can find that out.
 async fn read_at_a_udr<G, F>(
+    supi: &str,
     get: G,
 ) -> Result<Option<(Producer, Option<serde_json::Value>)>, UdrError>
 where
@@ -2724,28 +2852,37 @@ where
         }
     };
     if nextgcore_sbi::delegated::delegates() {
-        let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
-        let (why, listing) = match read(Producer::Delegated(wanted)).await {
-            Err(UdrError::NoneListed(why)) => (why, Some(None)),
-            Err(UdrError::NotDiscovered(why)) => (why, None),
+        let by = start + UDR_DISCOVERY_TIMEOUT;
+        let mut undiscovered = String::new();
+        let known = match read(udr_of_the_scp(supi)).await {
+            Err(UdrError::NoneListed(_)) => Box::pin(discover_create_udr(supi, by)).await?,
+            Err(UdrError::NotDiscovered(why)) => {
+                let nrf_uri = global_context().get_nrf_uri().await.unwrap_or_default();
+                undiscovered.clone_from(&why);
+                let known = udr_when_none_is_found(supi, &nrf_uri, why, None, by);
+                Box::pin(known).await?
+            }
             done => return done,
         };
-        let nrf_uri = global_context().get_nrf_uri().await.unwrap_or_default();
-        if listing.is_some() && cached_udr(&nrf_uri).is_none() {
-            note_no_udr(&nrf_uri, None);
-        }
-        let by = start + UDR_DISCOVERY_TIMEOUT;
-        let known = Box::pin(udr_when_none_is_found(&nrf_uri, why, listing, by)).await?;
-        return match known {
-            Some(udr) => read(udr.into()).await,
-            None => Ok(None),
+        let Some(udr) = known else {
+            return Ok(None);
         };
+        let done = read(udr.ep.into()).await?;
+        let nothing = done.as_ref().is_none_or(|(_, document)| document.is_none());
+        if nothing && matches!(udr.serves, Serves::Unknown) && crate::udr_required::get() {
+            return Err(UdrError::Unknown(format!(
+                "{undiscovered}, and the UDR last used has no policy of the subscriber and may \
+                 not serve it (pcf.policy.udr_required: true)"
+            )));
+        }
+        return Ok(done);
     }
     // #1607 review: boxed, so the read's state machine lives on the heap. Inline,
     // it roughly doubled the SM create future (20 -> 36 KB) and the router's, and
     // the pcfd suite overflowed a test thread's stack.
-    match Box::pin(discover_create_udr()).await? {
-        Some(udr) => read(udr.into()).await,
+    let by = start + UDR_DISCOVERY_TIMEOUT;
+    match Box::pin(discover_create_udr(supi, by)).await? {
+        Some(udr) => read(udr.ep.into()).await,
         None => Ok(None),
     }
 }
@@ -2768,7 +2905,7 @@ pub async fn pcf_udr_get_sm_policy_data(
     snssai_sd: Option<u32>,
     dnn: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    let Some(udr) = pcf_producer(NfType::Udr, SbiServiceType::NudrDr).await? else {
+    let Some(udr) = pcf_udrs().await?.of(supi)? else {
         return Ok(None);
     };
     let snssai = match snssai_sd {
@@ -2913,8 +3050,10 @@ pub async fn pcf_udr_sm_policy(
     sd: Option<u32>,
     dnn: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    bounded_udr_read(|udr| async move { pcf_udr_sm_policy_from(&udr, supi, sst, sd, dnn).await })
-        .await
+    bounded_udr_read(supi, |udr| async move {
+        pcf_udr_sm_policy_from(&udr, supi, sst, sd, dnn).await
+    })
+    .await
 }
 
 /// Discover a UDR and GET the UE PolicySet for `supi`
@@ -2924,7 +3063,7 @@ pub async fn pcf_udr_sm_policy(
 /// `Ok(None)` on 404 or when no UDR is reachable — the caller (E3 rule source)
 /// then falls back to the static default rule set, fail-closed.
 pub async fn pcf_udr_get_ue_policy_set(supi: &str) -> Result<Option<serde_json::Value>, UdrError> {
-    let Some(udr) = pcf_producer(NfType::Udr, SbiServiceType::NudrDr).await? else {
+    let Some(udr) = pcf_udrs().await?.of(supi)? else {
         return Ok(None);
     };
     pcf_udr_get_ue_policy_set_from(&udr, supi).await
@@ -2975,7 +3114,9 @@ pub async fn pcf_udr_change_ue_policy_set(
     supi: &str,
     change: impl FnOnce(Option<&serde_json::Value>) -> Option<DocumentChange>,
 ) -> Result<(), UdrError> {
-    let read = read_at_a_udr(|udr| async move { pcf_udr_get_ue_policy_set_from(&udr, supi).await });
+    let read = read_at_a_udr(supi, |udr| async move {
+        pcf_udr_get_ue_policy_set_from(&udr, supi).await
+    });
     let Some((udr, document)) = Box::pin(read).await? else {
         return Ok(());
     };
@@ -3010,7 +3151,10 @@ pub async fn pcf_udr_change_ue_policy_set(
 /// default set); `Err` when the discovered UDR answered a 5xx (#1597) or gave no
 /// answer (#1613).
 pub async fn pcf_udr_ue_policy_set(supi: &str) -> Result<Option<serde_json::Value>, UdrError> {
-    bounded_udr_read(|udr| async move { pcf_udr_get_ue_policy_set_from(&udr, supi).await }).await
+    bounded_udr_read(supi, |udr| async move {
+        pcf_udr_get_ue_policy_set_from(&udr, supi).await
+    })
+    .await
 }
 
 /// GET the UE's AmPolicyData (TS 29.519 §5.2.4, `policy-data/ues/{ueId}/am-data`) from an
@@ -3045,7 +3189,10 @@ pub async fn pcf_udr_get_am_policy_data_from(
 /// provisioned or no UDR is deployed; `Err` when the discovered UDR answered a 5xx
 /// (#1597) or gave no answer (#1613), so the caller does not decide from an outage.
 pub async fn pcf_udr_am_policy_data(supi: &str) -> Result<Option<serde_json::Value>, UdrError> {
-    bounded_udr_read(|udr| async move { pcf_udr_get_am_policy_data_from(&udr, supi).await }).await
+    bounded_udr_read(supi, |udr| async move {
+        pcf_udr_get_am_policy_data_from(&udr, supi).await
+    })
+    .await
 }
 
 /// How a BSF binding deregistration ended (#1877).

@@ -45,7 +45,7 @@ struct Mongo {
 
 impl Drop for Mongo {
     fn drop(&mut self) {
-        let _ = docker(&["rm", "-f", &self.id]);
+        let _ = docker(&["rm", "-f", "-v", &self.id]);
     }
 }
 
@@ -119,7 +119,7 @@ impl Mongo {
                 continue;
             };
             if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
-                let _ = docker(&["rm", "-f", id]);
+                let _ = docker(&["rm", "-f", "-v", id]);
             }
         }
     }

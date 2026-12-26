@@ -159,7 +159,7 @@ checks the setting when it starts, and finds its producers, if it has any, itsel
 | lmf | the NEF, for the Application Layer IDs of a UE | the AMF that serves the UE, as its consumer names it, and has the subscriptions of the LMF |
 | mbsmf | none | the AMF: a new broadcast context waits until an older one of the same TMGI is deleted there. The AMF that serves an NG-RAN node of a multicast session |
 | nssf | none | the NSSFs of the home PLMN: it leaves itself out, and those that do not name that PLMN |
-| pcf | the UDR, for the policy data and the subscription to their changes, and the NWDAF | the UDR that has the subscription, from its answer, to renew, check and delete it there. When the SCP does not reach it, it finds another. The AMF that serves a UE. The BSF: a binding and the queries for it have to come to the same one |
+| pcf | the UDR, for the policy data and the subscription to their changes, and the NWDAF | whether there is a UDR at all, when the SCP finds none for a subscriber. The UDR that has the subscription, from its answer, to renew, check and delete it there. When the SCP does not reach it, it finds another. The AMF that serves a UE. The BSF: a binding and the queries for it have to come to the same one |
 | smf | the UDM, for the subscription data, the registration as serving SMF and the subscription to changes | the UDM that has that subscription, from its answer, to delete it there. When the SCP does not reach it, it finds another. The PCF of a session, by its set and its notifications. The NSACF, which counts the sessions of all SMFs, and the EASDF that has the DNS context |
 | tsctsf | none | the PCF, the same one for each request: an application session is only at the PCF that made it, and the NRF does not know which PCF has a PDU session |
 | udm | the UDR | the AMF that serves a UE, and the AUSF that has its KAUSF: no other instance has the context |
@@ -451,7 +451,23 @@ udm:
 - Give all instances with the same subscribers the same values.
 - An instance without the setting serves everybody. When only some instances have it, the NRF still gives the others for every subscriber.
 
-The NRF uses these values when a discovery names a subscriber or a Routing Indicator. The AMF, AUSF, SMF, PCF and UDM of this project do not name them yet when they look for an AUSF, a UDM or a UDR (#3511). So do not divide the subscribers between instances with different data yet.
+- Give a UDM `routing_indicators` as well as `supi_ranges`: for the first authentication the AUSF knows only the Routing Indicator of the SUCI. The default one, `0`, is served by any UDM (TS 23.501 §6.3.8), so give the subscribers of divided UDMs another one.
+- Give a UDR `gpsi_ranges` as well: some requests of the UDM name only the GPSI.
+
+Who compares the subscriber with these values:
+
+| NF | Looks for | By |
+|---|---|---|
+| ausf | the UDM | the Routing Indicator, from the AMF or the SUCI, and the SUPI once it is known |
+| pcf | the UDR of the policy data | the SUPI |
+| udm | the UDR | the SUPI or the GPSI |
+| nrf | what a discovery asks for | what the discovery names |
+
+- An NF compares the profiles that it has from the NRF, and puts no subscriber into its own discovery. With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the request names the subscriber to the SCP (`3gpp-Sbi-Discovery-supi`, `-gpsi`, `-routing-indicator`), and the SCP to the NRF.
+- When no known instance serves the subscriber, the NF asks the NRF once more. The AUSF and the UDM do so at most once in 10 s while they know the same instances, so a new one can be found up to 10 s late. Then the request fails as without a producer. An address such as `UDM_SBI_ADDR` is not used then.
+- A request that does not reach its producer goes only to another one that serves the subscriber.
+
+These NFs do not compare yet: the AMF, for the AUSF and the UDM, and the SMF, the NWDAF and the DCCF, for the UDM (#3511). The NEF sends all requests to the one UDM and the one UDR of its options (#3548). The PCF subscribes to the changes of the policy data at one UDR only (#3529). So do not divide the subscribers between AUSFs, UDMs or UDRs with different data yet.
 
 ## Common parameters and code defaults
 
