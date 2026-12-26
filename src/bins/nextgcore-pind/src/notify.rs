@@ -1,6 +1,7 @@
 //! What the PIN server tells the PEMCs of a PIN on its own account (#3136,
 //! TS 23.542 §8.5.3.2.3): that it deleted the PIN, or set it inactive. All members are told
 //! that another element has the role of PEMC or PEGC, which is asked before (#3368).
+//! Application servers are told of service switches (#3586).
 
 use crate::context::{PinElementRole, PinEvent, PinNotice};
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
@@ -103,10 +104,14 @@ fn names_this_host(host: &str) -> bool {
 pub fn dispatch(notices: Vec<PinNotice>) {
     for notice in notices {
         for uri in &notice.uris {
-            let (uri, notice) = (uri.clone(), notice.clone());
-            tokio::spawn(async move { deliver(&uri, &notice, &RETRY_PAUSES).await });
+            send(uri.clone(), notice.pin_id.clone(), body(&notice));
         }
     }
+}
+
+/// Send a notification about a PIN, without holding up the caller.
+pub fn send(uri: String, pin_id: String, body: serde_json::Value) {
+    tokio::spawn(async move { deliver(&uri, &pin_id, &body, &RETRY_PAUSES).await });
 }
 
 fn body(notice: &PinNotice) -> serde_json::Value {
@@ -148,8 +153,8 @@ fn client_config(target: &Target) -> SbiClientConfig {
     config
 }
 
-/// Ask the element at `uri` with a PIN management request whether it takes a role: only
-/// `{"response": "ACCEPT"}` is a yes (TS 23.542 Table 8.5.10.3.5-1).
+/// Ask the element at `uri` whether it takes a role (TS 23.542 Table 8.5.10.3.5-1), or the
+/// PEMC whether it configured a service switch: only `{"response": "ACCEPT"}` is a yes.
 pub async fn ask(uri: &str, pin_id: &str, request: &serde_json::Value) -> bool {
     let Some(target) = parse(uri) else {
         return false;
@@ -165,32 +170,30 @@ pub async fn ask(uri: &str, pin_id: &str, request: &serde_json::Value) -> bool {
         .is_ok_and(|answer| answer["response"] == "ACCEPT");
     if !accepted {
         log::info!(
-            "PIN {pin_id}: the element at {} does not take the role",
+            "PIN {pin_id}: the element at {} did not accept the request",
             target_origin(uri)
         );
     }
     accepted
 }
 
-/// Whether a PEMC acknowledged the notice. It is tried again after each pause.
-async fn deliver(uri: &str, notice: &PinNotice, pauses: &[Duration]) -> bool {
+/// Whether the receiver acknowledged the notification. It is tried again after each pause.
+async fn deliver(uri: &str, pin_id: &str, body: &serde_json::Value, pauses: &[Duration]) -> bool {
     let Some(target) = parse(uri) else {
         return false;
     };
     let client = SbiClient::new(client_config(&target));
-    let body = body(notice);
     for attempt in 0..=pauses.len() {
         if attempt > 0 {
             tokio::time::sleep(pauses[attempt - 1]).await;
         }
-        let failure = match client.post_json(&target.path, &body).await {
+        let failure = match client.post_json(&target.path, body).await {
             Ok(answer) if answer.is_success() => return true,
             Ok(answer) => format!("status {}", answer.status),
             Err(e) => e.to_string(),
         };
         log::warn!(
-            "PIN {}: the PEMC at {} did not take the notification: {failure}",
-            notice.pin_id,
+            "PIN {pin_id}: the receiver at {} did not take the notification: {failure}",
             target_origin(uri)
         );
     }
@@ -308,17 +311,21 @@ mod tests {
             .await
             .unwrap();
         let uri = format!("http://{addr}/pemc/notify");
-        let notice = |event| PinNotice {
-            pin_id: "pin-1".into(),
-            uris: vec![uri.clone()],
-            event,
+        let notice = |event| {
+            body(&PinNotice {
+                pin_id: "pin-1".into(),
+                uris: Vec::new(),
+                event,
+            })
         };
         let deleted = notice(PinEvent::Deleted);
-        assert!(!deliver(&uri, &deleted, &[]).await, "503 is no answer");
-        assert!(deliver(&uri, &deleted, &[Duration::ZERO]).await);
+        let refused = deliver(&uri, "pin-1", &deleted, &[]).await;
+        assert!(!refused, "503 is no answer");
+        assert!(deliver(&uri, "pin-1", &deleted, &[Duration::ZERO]).await);
         assert!(
             deliver(
                 &uri,
+                "pin-1",
                 &notice(PinEvent::Deactivated { validity_end: 77 }),
                 &[]
             )
