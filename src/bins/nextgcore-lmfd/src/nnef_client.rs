@@ -25,6 +25,8 @@
 
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::global_context;
+use nextgcore_sbi::delegated::{Producer, Wanted};
+use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -118,12 +120,13 @@ async fn retrieve(client: &SbiClient, asked: &str, value: &str) -> Option<Mapped
     }
 }
 
-/// The Application Layer IDs the NEF maps to `gpsi`, as the SLPP octets they
-/// stand for (UTF-8, the #557 mapping of a JSON `ApplicationlayerId`). `None`
-/// when the NEF cannot be discovered or reached, or answers anything but what
-/// TS 29.591 allows, so the caller fails closed; `Some(empty)` when no ID is
-/// mapped to the GPSI, or the one mapped does not map back to it.
-pub async fn authorised_app_layer_ids(gpsi: &str) -> Option<Vec<Vec<u8>>> {
+/// The NEF with `nnef-ueid`: the SCP finds it, or the NRF names it. `None`, logged, when the
+/// NRF cannot be asked or knows none.
+async fn discovered_nef() -> Option<Producer> {
+    if nextgcore_sbi::delegated::delegates() {
+        let wanted = Wanted::new(NfType::Nef, SbiServiceType::NnefUeid);
+        return Some(Producer::Delegated(wanted));
+    }
     let ctx = global_context();
     let Some(nrf_uri) = ctx.get_nrf_uri().await else {
         log::warn!("#2271: no NRF URI configured; cannot discover the NEF");
@@ -152,14 +155,29 @@ pub async fn authorised_app_layer_ids(gpsi: &str) -> Option<Vec<Vec<u8>>> {
         log::warn!("#2271: the NRF knows no NEF with {SERVICE_NAME}");
         return None;
     };
-    let client = crate::attach_oauth2(
-        SbiClient::new(
-            nextgcore_sbi::security::sbi_peer_client_config(&host, port)
-                .with_connect_timeout(Duration::from_secs(2))
-                .with_request_timeout(Duration::from_secs(3)),
-        ),
-        nextgcore_sbi::types::NfType::Nef,
-    );
+    Some(Producer::At(host, port))
+}
+
+/// The Application Layer IDs the NEF maps to `gpsi`, as the SLPP octets they
+/// stand for (UTF-8, the #557 mapping of a JSON `ApplicationlayerId`). `None`
+/// when the NEF cannot be discovered or reached, or answers anything but what
+/// TS 29.591 allows, so the caller fails closed; `Some(empty)` when no ID is
+/// mapped to the GPSI, or the one mapped does not map back to it.
+pub async fn authorised_app_layer_ids(gpsi: &str) -> Option<Vec<Vec<u8>>> {
+    let nef = discovered_nef().await?;
+    let config = |host: &str, port| {
+        nextgcore_sbi::security::sbi_peer_client_config(host, port)
+            .with_connect_timeout(Duration::from_secs(2))
+            .with_request_timeout(Duration::from_secs(3))
+    };
+    let client = match &nef {
+        Producer::At(host, port) => SbiClient::new(config(host, *port)),
+        // The host is not used.
+        Producer::Delegated(wanted) => {
+            SbiClient::delegated_with(config("producer.invalid", 0), wanted.clone())
+        }
+    };
+    let client = crate::attach_oauth2(client, NfType::Nef);
     let id = match retrieve(&client, "gpsi", gpsi).await? {
         Mapped::Nothing => return Some(Vec::new()),
         Mapped::To(id) => id,
@@ -220,5 +238,89 @@ mod tests {
             parse_nef_search_result(&search),
             Some(("http".to_string(), "10.0.0.8".to_string(), 7777))
         );
+    }
+
+    /// #2931: with `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP finds the NEF. The setting is read
+    /// once in a process, so [`in_a_process_of_its_own_2931`] runs alone in one.
+    #[test]
+    fn the_scp_finds_the_nef_2931() {
+        let own = std::env::current_exe().expect("this program");
+        let test = "nnef_client::tests::in_a_process_of_its_own_2931";
+        let run = std::process::Command::new(own)
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .output()
+            .expect("it runs");
+        let out = String::from_utf8_lossy(&run.stdout);
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{out}{err}");
+        assert!(out.contains("1 passed"), "{out}");
+    }
+
+    #[tokio::test]
+    #[ignore = "the_scp_finds_the_nef_2931 runs it"]
+    async fn in_a_process_of_its_own_2931() {
+        use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+        use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+        use std::sync::{Arc, Mutex};
+
+        let answers = |body: Value| SbiResponse::ok().with_json_body(&body).expect("JSON");
+        let from_scp = |status: u16, cause: &str| {
+            SbiResponse::with_status(status)
+                .with_body(
+                    json!({"status": status, "cause": cause}).to_string(),
+                    "application/problem+json",
+                )
+                .with_header("Server", "SCP-scp1.5gc.local")
+        };
+        let next = Arc::new(Mutex::new(Vec::<SbiResponse>::new()));
+        let got = Arc::new(Mutex::new(Vec::<SbiRequest>::new()));
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let scp = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
+        let (to_send, kept) = (next.clone(), got.clone());
+        scp.start(move |request: SbiRequest| {
+            kept.lock().unwrap().push(request);
+            let answer = to_send.lock().unwrap().remove(0);
+            async move { answer }
+        })
+        .await
+        .expect("start");
+        std::env::set_var("NEXTGCORE_SBI_PROFILE", "dev");
+        std::env::set_var("NEXTGCORE_SBI_SCP", format!("http://{addr}"));
+        std::env::set_var("NEXTGCORE_SBI_SCP_DISCOVERY", "scp");
+        let own_id = nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Lmf);
+
+        // There is no NRF here: this NF asks none.
+        *next.lock().unwrap() = vec![
+            answers(json!({"appLayerId": "ue-a"})),
+            answers(json!({"gpsi": "msisdn-1"})),
+        ];
+        let ids = authorised_app_layer_ids("msisdn-1").await;
+        assert_eq!(ids, Some(vec![b"ue-a".to_vec()]));
+        {
+            let got = got.lock().unwrap();
+            assert_eq!(got.len(), 2);
+            for request in got.iter() {
+                let header = |name: &str| request.http.get_header(name).map(String::as_str);
+                let discovery = |name: &str| header(&format!("3gpp-Sbi-Discovery-{name}"));
+                assert_eq!(request.header.uri, GET_UEID_MAPPING_PATH);
+                assert_eq!(discovery("target-nf-type"), Some("NEF"));
+                assert_eq!(discovery("service-names"), Some(SERVICE_NAME));
+                assert_eq!(discovery("requester-nf-type"), Some("LMF"));
+                assert_eq!(discovery("requester-nf-instance-id"), Some(own_id));
+                assert_eq!(header("3gpp-Sbi-Target-apiRoot"), None);
+            }
+        }
+
+        // "No mapping" is what a NEF says. An error of the SCP authorises nothing either, and
+        // is no such answer.
+        let no_mapping = SbiResponse::with_status(204);
+        for (answer, expected) in [
+            (no_mapping, Some(Vec::new())),
+            (from_scp(400, "NF_DISCOVERY_FAILURE"), None),
+            (from_scp(504, "TARGET_NF_NOT_REACHABLE"), None),
+        ] {
+            *next.lock().unwrap() = vec![answer];
+            assert_eq!(authorised_app_layer_ids("msisdn-1").await, expected);
+        }
     }
 }

@@ -231,7 +231,11 @@ pub fn delegates() -> bool {
 pub(crate) fn check_configured(nf_type: NfType, profile: SbiProfile) -> Result<(), String> {
     let delegates = from_env().clone()?;
     let relay_or_nrf = matches!(nf_type, NfType::Nrf | NfType::Scp | NfType::Sepp);
-    if !delegates || relay_or_nrf || profile != SbiProfile::Production {
+    if !delegates || relay_or_nrf {
+        return Ok(());
+    }
+    crate::nf_instance_id::started_as(nf_type);
+    if profile != SbiProfile::Production {
         return Ok(());
     }
     match crate::oauth::cca_signing_key_default() {
