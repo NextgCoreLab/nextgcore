@@ -994,10 +994,9 @@ pub(crate) fn idle_ue_paging_context(
     failure_notify_uri: Option<&str>,
 ) -> PagingContext {
     // Extract 5G-S-TMSI components from current GUTI
-    let tmsi = amf_ue.current_guti.tmsi;
-    let amf_set_id = amf_ue.current_guti.amf_set_id;
-    let amf_pointer = amf_ue.current_guti.amf_pointer;
-    let plmn_id = amf_ue.current_guti.plmn_id.clone();
+    let guti = amf_ue.paging_guti();
+    let (tmsi, plmn_id) = (guti.tmsi, guti.plmn_id.clone());
+    let (amf_set_id, amf_pointer) = (guti.amf_set_id, guti.amf_pointer);
 
     // Use the last known TAC from the UE's registration area
     let tac = amf_ue.nr_tai.tac;

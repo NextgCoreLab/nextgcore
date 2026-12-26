@@ -44,7 +44,11 @@ pub(crate) async fn verified_peer_amf(
     Ok(id)
 }
 
-/// The profile of the AMF `id` at the NRF (TS 29.510 §6.2.3.2.3.1). `None`: it lists none.
+/// The longest the NRF has to name an AMF. The source gNB waits for the handover meanwhile.
+pub(crate) const NRF_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The profile of the AMF `id` at the NRF (TS 29.510 §6.2.3.2.3.1), within [`NRF_WAIT`].
+/// `None`: it lists none.
 pub(crate) async fn amf_profile(nrf_uri: &str, id: &str) -> Result<Option<Value>, String> {
     let limit = crate::sbi_path::MAX_NRF_RESPONSE_BODY;
     let client = crate::sbi_path::capped_nrf_client(nrf_uri, limit).ok_or("invalid NRF URI")?;
@@ -53,7 +57,8 @@ pub(crate) async fn amf_profile(nrf_uri: &str, id: &str) -> Result<Option<Value>
          &target-nf-instance-id={}",
         nextgcore_sbi::uri_encode::encode_query_value(id)
     );
-    let answer = client.get(&path).await;
+    let answer = tokio::time::timeout(NRF_WAIT, client.get(&path)).await;
+    let answer = answer.map_err(|_| "the NRF does not answer".to_string())?;
     let answer = answer.map_err(|e| format!("the NRF lookup failed: {e}"))?;
     if answer.status != 200 {
         return Err(format!("the NRF lookup returned {}", answer.status));

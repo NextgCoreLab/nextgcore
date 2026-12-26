@@ -864,6 +864,21 @@ pub(crate) fn ue_pageable(ue: &AmfUe) -> bool {
         })
 }
 
+/// Whether a page can name the UE. One that another AMF handed over and that has no 5G-GUTI of
+/// this AMF yet cannot be paged.
+fn has_paging_identity(ue: &AmfUe) -> bool {
+    let ctx = amf_self();
+    let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let state = guard.ue_store().get(ue.id);
+    state.is_none_or(|state| state.has_paging_identity())
+}
+
+/// Whether `transfer` has an N1 message for which a UE in CM-IDLE is not paged (`skipInd`).
+fn may_be_skipped(transfer: &N1N2MessageTransferReqData) -> bool {
+    let n2 = transfer.n2_info.as_ref();
+    transfer.skip_ind && n2.is_none_or(|n2| n2.ngap_ie_type == NgapIeType::PduResRelCmd)
+}
+
 /// The pool's RAN UE context of a UE with no live NGAP record (see
 /// [`ue_ng_connected`]). Not a CM state check for a live UE.
 fn ue_ran_context(ue: &AmfUe) -> Option<RanUe> {
@@ -6929,11 +6944,15 @@ pub fn handle_n1_n2_message_transfer_request(
         return n1n2_transfer_error(403, "Forbidden", UE_IN_NON_ALLOWED_AREA, NON_ALLOWED_AREA);
     }
 
+    let cm_idle = ue_cm_idle(&ue);
+    if cm_idle && !may_be_skipped(&req_data) && !has_paging_identity(&ue) {
+        return ue_not_reachable_error();
+    }
     let result = namf_handler::handle_n1_n2_message_transfer(
         &ue,
         &mut sess,
         ran_ue.as_ref(),
-        ue_cm_idle(&ue),
+        cm_idle,
         &req_data,
     );
 

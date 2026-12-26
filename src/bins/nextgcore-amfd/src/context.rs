@@ -6096,6 +6096,15 @@ impl AmfUe {
         )
     }
 
+    /// The 5G-GUTI to page the UE with: the one that it certainly has, else the first one that
+    /// it was sent (TS 24.501 §5.4.4.6 b)). Its 5G-TMSI is 0 when it has none of this AMF.
+    pub fn paging_guti(&self) -> &Guti5gs {
+        match self.current_guti.tmsi {
+            0 => &self.next_guti,
+            _ => &self.current_guti,
+        }
+    }
+
     pub fn advance_next_hop(&mut self) -> (u8, [u8; NEXTGCORE_SHA256_DIGEST_SIZE]) {
         (self.nhcc, self.nh) = self.next_hop_preview();
         (self.nhcc, self.nh)

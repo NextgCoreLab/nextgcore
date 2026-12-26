@@ -275,15 +275,17 @@ Each attempt is a single PDU sent to every gNB paged in that attempt, so they al
 
 ## Handover between AMFs (#2823)
 
-A UE can move by N2 handover from a gNB of another AMF to a gNB of this one (TS 23.502 §4.9.1.3). The other AMF sends a CreateUEContext with the keys of the UE. This AMF asks the SMFs and its gNB, and answers when both are ready, within 5 s. When the UE is here, it tells the other AMF, the SMFs, the UDM and the PCF. This release has the target side only: this AMF does not start such a handover, and answers its own gNB with `unknown-targetID` when the target gNB is not connected to it.
+A UE can move by N2 handover from a gNB of another AMF to a gNB of this one (TS 23.502 §4.9.1.3). The other AMF sends a CreateUEContext with the keys of the UE. This AMF asks the SMFs and its gNB, and answers when both are ready, within 6 s; the timer of the other AMF has to be longer. When the UE is here, it tells the other AMF, the SMFs, the UDM and the PCF. This release has the target side only: this AMF does not start such a handover, and answers its own gNB with `unknown-targetID` when the target gNB is not connected to it.
 
 The other AMF needs:
 
 - **A certificate of its own**, with its NF instance ID (`urn:uuid:`) and the NF type AMF. In the `production` profile a request without one is refused, also when it has an access token.
-- **A profile at the NRF.** This AMF looks up the instance ID of the certificate, and the NRF has to name an AMF of a PLMN in `guami`. When the NRF does not answer, the request is refused.
+- **A profile at the NRF.** This AMF looks up the instance ID of the certificate, and the NRF has to name an AMF of a PLMN in `guami`. When the NRF does not answer within 1 s, the request is refused.
 - **A direct connection.** A request through an SCP or a SEPP is refused, because the relay could read the keys.
 
 In the `dev` profile there is no mutual TLS. A verified access token names the other AMF there, and the keys of the UE cross the network in clear text. The AMF warns of that at the start. Use that profile for tests only, or set `inter_amf_handover: false`.
+
+`nasDownlinkCount` in the context is taken as the next downlink NAS COUNT to use (TS 24.501 §4.4.3.1). An AMF that sends the last one it used makes this AMF use a COUNT twice, and the UE discards that message.
 
 What is refused, with `403` and the cause `HANDOVER_FAILURE`:
 
@@ -292,7 +294,7 @@ What is refused, with `403` and the cause `HANDOVER_FAILURE`:
 - A target gNB that is not connected here, a TAI that is not in `tai`, and a UE without a slice that is served here.
 - A UE that is connected to this AMF, or that a third AMF is handing over.
 
-A PDU session on a slice that is not served here stays behind, and the other AMF is told to release it. A prepared UE that does not arrive within 20 s is dropped, and its gNB and the SMFs are told. An arrived UE that sends no registration update within 5 s gets a 5G-GUTI and a registration area of this AMF with a Configuration Update Command.
+A PDU session on a slice that is not served here stays behind, and the other AMF is told to release it. A prepared UE that does not arrive within 20 s is dropped, and its gNB and the SMFs are told. An arrived UE that sends no registration update within 5 s gets a 5G-GUTI and a registration area of this AMF with a Configuration Update Command. Until then it cannot be paged: when it goes idle, an SMF with downlink data gets `504` with `UE_NOT_REACHABLE`.
 
 ## Mobility restrictions
 

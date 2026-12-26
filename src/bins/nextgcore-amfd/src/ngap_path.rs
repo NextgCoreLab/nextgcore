@@ -2385,8 +2385,10 @@ impl UeNasContext {
     /// Whether the UE has a registration area to be paged in: it registered over an NG
     /// association, or its registration was restored after an AMF restart (#686). A
     /// context created over Namf for a UE no gNB has signalled for has neither.
+    ///
+    /// Nor has one that another AMF handed over before it got the area of this AMF.
     pub(crate) fn has_registration_area(&self) -> bool {
-        self.is_bound() || self.restored
+        (self.is_bound() || self.restored) && self.has_paging_identity()
     }
 
     /// Create a per-UE NAS context. `use_nextgcore_nas_security` is the Wave-6
@@ -16012,6 +16014,25 @@ impl NgapServer {
     ) {
         use crate::context::ConnectedN2;
         use crate::namf_handler::PagedN2;
+        let named = |s: &mut UeNasContext| s.has_paging_identity();
+        if self.ue_auth_state.with_mut(amf_ue.id, named) == Some(false) {
+            log::info!(
+                "UE {}: went CM-IDLE without a 5G-GUTI of this AMF: its N1N2 transfer for PSI {} \
+                 is not delivered",
+                amf_ue.id,
+                item.pdu_session_id
+            );
+            if let Some(uri) = item.failure_notify_uri {
+                let supi = amf_ue.supi.as_deref().unwrap_or("unknown");
+                let transfer = format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages");
+                crate::namf_server::send_n1n2_failure_notification(
+                    uri,
+                    "UE_NOT_RESPONDING",
+                    transfer,
+                );
+            }
+            return;
+        }
         let (n2, paged) = match &item.n2 {
             // #1643 review: the SMF's answer to the UE's own procedure, N1 only.
             _ if item.n1_only => (None, PagedN2::N1Only),
@@ -16995,6 +17016,9 @@ impl NgapServer {
                 }
                 crate::sbi_offload::SbiOutcome::TakeoverUecm(answer) => {
                     self.apply_takeover_uecm(answer);
+                }
+                crate::sbi_offload::SbiOutcome::ArrivedSubscription(answer) => {
+                    self.apply_arrived_subscription(answer);
                 }
                 crate::sbi_offload::SbiOutcome::LateSdmSubscription(answer) => {
                     self.apply_late_sdm_subscription(answer);

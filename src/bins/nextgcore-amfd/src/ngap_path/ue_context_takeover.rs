@@ -63,8 +63,19 @@ pub(crate) struct TakeoverAnswer {
     pub(crate) record: Option<Box<StoredUeContext>>,
 }
 
-/// The access and mobility data of a UE, and its SMF selection data.
-type SubscriptionData = (serde_json::Value, Option<Box<serde_json::Value>>);
+/// Subscription data of a UE that another AMF handed over, read at the UDM.
+#[derive(Debug)]
+pub(crate) struct ArrivedSubscription {
+    ue: u64,
+    supi: String,
+    data: ArrivedData,
+}
+
+#[derive(Debug)]
+enum ArrivedData {
+    AccessAndMobility(serde_json::Value),
+    SmfSelection(Box<serde_json::Value>),
+}
 
 /// The UDM's answer to a takeover's UECM registration.
 #[derive(Debug)]
@@ -79,8 +90,8 @@ pub(crate) struct TakeoverUecmAnswer {
     /// accepted it. #1748: with the token its `callbackReference` ends in, the UE's
     /// from now on (a context from before #1518 is moved to a tokened URI this way).
     pub(crate) sdm_subscription: Option<SdmResubscription>,
-    /// For a UE that came without them.
-    pub(crate) subscription_data: Option<SubscriptionData>,
+    /// The UDM, when the UE came without its subscription data.
+    pub(crate) read_subscription_at: Option<Producer>,
 }
 
 /// #1748: the SDM subscription a takeover or restore made, as the UDM accepted it.
@@ -453,11 +464,6 @@ impl NgapServer {
             } else {
                 None
             };
-            let subscription_data = if lacks_subscription && result.is_ok() {
-                subscription_data(&sdm, &uecm_supi).await
-            } else {
-                None
-            };
             Some(crate::sbi_offload::SbiOutcome::TakeoverUecm(
                 TakeoverUecmAnswer {
                     supi: uecm_supi,
@@ -469,7 +475,7 @@ impl NgapServer {
                     },
                     accepted: result.is_ok(),
                     sdm_subscription,
-                    subscription_data,
+                    read_subscription_at: lacks_subscription.then_some(sdm),
                 },
             ))
         });
@@ -835,7 +841,7 @@ impl NgapServer {
         if !answer.accepted {
             return;
         }
-        let subscription_data = answer.subscription_data.take();
+        let read_subscription_at = answer.read_subscription_at.take();
         if let Some((id, _)) = self.ue_auth_state.find_by_supi(&answer.supi) {
             self.ue_auth_state.with_mut(id, |s| {
                 s.amf_ue.uecm_dereg_token = Some(answer.token.clone());
@@ -852,20 +858,60 @@ impl NgapServer {
             if answer.sdm_subscription.is_some() {
                 self.clear_pre_1518_once_migrated(id);
             }
-            if let Some((mut am_data, smf_select_data)) = subscription_data {
-                self.ue_auth_state.with_mut(id, |s| {
-                    // A registration of the UE may have brought them meanwhile.
-                    if s.amf_ue.am_data.is_none() {
-                        crate::steering::take_from(&mut am_data, &mut s.amf_ue);
-                        crate::sdm_notify::adopt_am_data(&answer.supi, &mut s.amf_ue, am_data);
-                        s.amf_ue.smf_select_data = smf_select_data;
-                    }
-                });
-                // The gNB and the UE learn the restrictions in them.
-                let ctx = crate::context::amf_self();
-                let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-                ctx.service_area_update_add(id);
+            if let Some(udm) = read_subscription_at {
+                self.read_arrived_subscription(udm, id, &answer.supi);
             }
+        }
+    }
+
+    /// Read the subscription data of UE `ue`, each kind tried again on its own as the other
+    /// updates of a takeover are.
+    fn read_arrived_subscription(&self, udm: Producer, ue: u64, supi: &str) {
+        use crate::sbi_offload::SbiOutcome::ArrivedSubscription as Read;
+        use crate::sbi_path::{
+            call_udm_sdm_get_am_data, call_udm_sdm_get_smf_select_data, retry_peer_update,
+        };
+        let (at, of) = (udm.clone(), supi.to_string());
+        self.sbi_offload.spawn(async move {
+            let read = || call_udm_sdm_get_am_data(&at, &of);
+            let read = retry_peer_update("Reading the am-data of a UE that arrived", read).await;
+            let data = ArrivedData::AccessAndMobility(read.ok()?.document);
+            Some(Read(ArrivedSubscription { ue, supi: of, data }))
+        });
+        let of = supi.to_string();
+        self.sbi_offload.spawn(async move {
+            let read = || call_udm_sdm_get_smf_select_data(&udm, &of);
+            let read = retry_peer_update("Reading its SMF selection data", read).await;
+            let data = ArrivedData::SmfSelection(Box::new(read.ok()?));
+            Some(Read(ArrivedSubscription { ue, supi: of, data }))
+        });
+    }
+
+    pub(super) fn apply_arrived_subscription(&mut self, read: ArrivedSubscription) {
+        let ArrivedSubscription { ue, supi, data } = read;
+        let adopted = self.ue_auth_state.with_mut(ue, |s| {
+            if s.amf_ue.supi.as_deref() != Some(supi.as_str()) {
+                return false;
+            }
+            // A registration of the UE may have brought either meanwhile.
+            match data {
+                ArrivedData::AccessAndMobility(mut data) if s.amf_ue.am_data.is_none() => {
+                    crate::steering::take_from(&mut data, &mut s.amf_ue);
+                    crate::sdm_notify::adopt_am_data(&supi, &mut s.amf_ue, data);
+                    true
+                }
+                ArrivedData::SmfSelection(data) if s.amf_ue.smf_select_data.is_none() => {
+                    s.amf_ue.smf_select_data = Some(data);
+                    false
+                }
+                _ => false,
+            }
+        });
+        if adopted == Some(true) {
+            // The gNB and the UE learn the restrictions in them.
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.service_area_update_add(ue);
         }
     }
 
@@ -999,22 +1045,6 @@ impl NgapServer {
                     }
                 }
             }
-        }
-    }
-}
-
-/// The access and mobility data and the SMF selection data of `supi`.
-async fn subscription_data(udm: &Producer, supi: &str) -> Option<SubscriptionData> {
-    let (am_data, smf_select_data) = tokio::join!(
-        crate::sbi_path::call_udm_sdm_get_am_data(udm, supi),
-        crate::sbi_path::call_udm_sdm_get_smf_select_data(udm, supi),
-    );
-    let smf_select_data = smf_select_data.ok().map(Box::new);
-    match am_data {
-        Ok(am_data) => Some((am_data.document, smf_select_data)),
-        Err(e) => {
-            log::warn!("The subscription data of a UE that was handed over is not known: {e}");
-            None
         }
     }
 }

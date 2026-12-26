@@ -30,6 +30,9 @@ const ARRIVAL_WAIT: Duration = Duration::from_secs(20);
 /// update (TS 24.501 §5.4.4).
 const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 
+/// How long after a command that could not be sent the next one is tried.
+const UPDATE_AGAIN: Duration = Duration::from_secs(1);
+
 const IN_TARGET: Cause =
     Cause::RadioNetwork(CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem);
 
@@ -469,19 +472,27 @@ impl NgapServer {
     }
 
     /// Give each UE that arrived and did not register a 5G-GUTI and a registration area of this
-    /// AMF. One in CM-IDLE is not paged for it: it comes back with the 5G-GUTI of the other AMF,
-    /// and registers then.
+    /// AMF. It stays due until the command was sent: another NAS procedure can be running, and
+    /// the sending can fail. One in CM-IDLE cannot be paged for it: it comes back with the
+    /// 5G-GUTI of the other AMF, and registers then.
     async fn update_arrived_ues(&mut self) {
         let now = self.now();
         let due = self.arrivals.iter().filter(|(_, at)| **at <= now);
         let due: Vec<u64> = due.map(|(id, _)| *id).collect();
         for id in due {
-            self.arrivals.remove(&id);
-            let connection = self.ue_auth_state.get(id).and_then(|s| {
-                let waits = s.from_amf == FromAmf::Arrived && !s.cm_idle && s.has_update_owed();
-                (waits && s.procedure.step.is_none())
-                    .then_some((s.association_id, s.ran_ue_ngap_id))
+            let connection = self.ue_auth_state.with_mut(id, |s| {
+                let waits = s.from_amf == FromAmf::Arrived && !s.cm_idle && !s.was_given_a_guti();
+                waits.then(|| {
+                    // A command that could not be sent has taken it.
+                    s.guti_reallocation_owed = true;
+                    let is_free = s.procedure.step.is_none() && s.retx.is_none();
+                    is_free.then_some((s.association_id, s.ran_ue_ngap_id))
+                })
             });
+            let Some(connection) = connection.flatten() else {
+                self.arrivals.remove(&id);
+                continue;
+            };
             let Some((association_id, ran_ue_ngap_id)) = connection else {
                 continue;
             };
@@ -491,7 +502,22 @@ impl NgapServer {
             if let Err(e) = sent {
                 log::warn!("UE {id}: Configuration Update Command not sent: {e}");
             }
+            let given = |s: &mut UeNasContext| s.was_given_a_guti();
+            if self.ue_auth_state.with_mut(id, given) == Some(false) {
+                self.arrivals.insert(id, now + UPDATE_AGAIN);
+            } else {
+                self.arrivals.remove(&id);
+            }
         }
+    }
+}
+
+impl UeNasContext {
+    /// Whether a command with a 5G-GUTI of this AMF is on its way to the UE, or was answered.
+    fn was_given_a_guti(&self) -> bool {
+        let runs = |r: &NasRetx| r.timer == NasProcTimer::T3555;
+        self.amf_ue.current_guti.tmsi != 0
+            || (self.guti_is_pending() && self.retx.as_ref().is_some_and(runs))
     }
 }
 

@@ -12,6 +12,13 @@ impl UeNasContext {
         ue.next_guti.tmsi != 0 && ue.next_guti != ue.current_guti
     }
 
+    /// Whether a page can name the UE. One that another AMF handed over cannot be paged before
+    /// it was sent a 5G-GUTI of this AMF: it has the one of the other AMF, whose 5G-S-TMSI is
+    /// not known here.
+    pub(crate) fn has_paging_identity(&self) -> bool {
+        self.from_amf != peer_handover::FromAmf::Arrived || self.amf_ue.paging_guti().tmsi != 0
+    }
+
     /// Whether a Configuration Update Command has to tell the UE something.
     pub(super) fn has_update_owed(&self) -> bool {
         self.guti_reallocation_owed || self.service_area_owed

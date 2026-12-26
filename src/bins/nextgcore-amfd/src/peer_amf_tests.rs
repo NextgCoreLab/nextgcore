@@ -108,6 +108,27 @@ async fn keys_come_from_an_amf_of_this_plmn_only_2839() {
     }
 }
 
+/// The handover waits for the answer, so an NRF that takes a request and is silent is not
+/// waited for long.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_nrf_does_not_hold_the_handover_2839() {
+    use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
+    set_sbi_profile_override(SbiProfile::Dev);
+    let silent = |_: SbiRequest| async move {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        SbiResponse::ok()
+    };
+    let (_server, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(silent).await;
+    let uri = format!("http://127.0.0.1:{}", addr.port());
+    let ours = [PlmnId::new("001", "01")];
+    let request = from(Some((PEER, &["AMF"])), None);
+    let start = std::time::Instant::now();
+    let got = verified_peer_amf(&request, Some(&uri), &ours, true).await;
+    assert!(got.is_err());
+    let took = start.elapsed();
+    assert!(took >= NRF_WAIT && took < NRF_WAIT * 4, "{took:?}");
+}
+
 fn ue_context() -> Value {
     json!({
         "seafData": {

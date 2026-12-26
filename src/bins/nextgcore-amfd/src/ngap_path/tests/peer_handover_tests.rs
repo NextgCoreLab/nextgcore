@@ -2,7 +2,7 @@
 //! The gNB's side is real NGAP; the SMFs, the UDM, the PCF, the NRF and the other AMF are HTTP
 //! servers.
 
-use super::context_transfer_tests::{bodies, peers, session, Calls};
+use super::context_transfer_tests::{bodies, peers, session, Calls, FLAKY_AT_UDM};
 use super::handler_tests::{
     decode_sent, forget_amf_sessions, registration_accept_of, update_registration_request,
     uplink_nas_transport, Sent,
@@ -578,6 +578,170 @@ async fn a_ue_that_does_not_register_gets_a_guti_2839() {
     assert!(command.guti.is_some() && command.tai_list.is_some());
     rig.turn().await;
     assert!(nas_for(&mut rig.server, id).is_empty(), "once");
+    rig.end(id);
+}
+
+/// The command for a UE that does not register stays due until it was sent: another NAS
+/// message can wait for its answer, and the gNB's association can fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_guti_of_an_arrived_ue_stays_due_2839() {
+    let mut rig = rig().await;
+    let start = Instant::now();
+    let at = |rig: &mut Rig, ms: u64| {
+        rig.server.clock_override = Some(start + Duration::from_millis(ms));
+    };
+    let id = rig.prepared(28_390_011, &["keep-1"]).await;
+    rig.arrives(id).await;
+    let waits = NasRetx {
+        timer: NasProcTimer::T3560,
+        deadline: start + Duration::from_secs(600),
+        retries: 0,
+        ngap_pdu: vec![0x00],
+        nas: RetxNas::Plain,
+    };
+    let set = |rig: &Rig, retx| rig.server.ue_auth_state.with_mut(id, |s| s.retx = retx);
+    set(&rig, Some(waits));
+    at(&mut rig, 6_000);
+    rig.turn().await;
+    assert!(nas_for(&mut rig.server, id).is_empty(), "not into another");
+    set(&rig, None);
+
+    rig.server.fail_next_sends = 1;
+    rig.turn().await;
+    assert_eq!(rig.server.fail_next_sends, 0, "tried");
+    assert!(nas_for(&mut rig.server, id).is_empty());
+    at(&mut rig, 6_900);
+    rig.turn().await;
+    assert!(nas_for(&mut rig.server, id).is_empty(), "not at once");
+    at(&mut rig, 7_100);
+    rig.turn().await;
+    assert_eq!(nas_for(&mut rig.server, id).len(), 1);
+    assert!(ue_of(&rig, id).next_guti.tmsi != 0);
+    at(&mut rig, 9_000);
+    rig.turn().await;
+    assert!(nas_for(&mut rig.server, id).is_empty(), "once");
+    assert!(rig.server.peer_handovers.is_empty());
+    rig.end(id);
+}
+
+/// A restriction in the subscription data counts also for a UE that does not register, so a
+/// UDM that fails once is asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_subscription_of_an_arrived_ue_is_read_again_2839() {
+    let mut rig = rig().await;
+    let n: u64 = FLAKY_AT_UDM.parse().expect("a number");
+    let id = rig.prepared(n, &["keep-1"]).await;
+    rig.arrives(id).await;
+    rig.turns_until("the subscription data", |rig| {
+        let ue = ue_of(rig, id);
+        ue.am_data.is_some() && ue.smf_select_data.is_some()
+    })
+    .await;
+    let reads = bodies(&rig.calls, &format!("/{}/am-data", supi(n)));
+    assert_eq!(reads.len(), 2);
+    rig.end(id);
+}
+
+/// Between its arrival and its first 5G-GUTI of this AMF a UE cannot be paged: the 5G-S-TMSI
+/// would be 0. The SMF is told so, and the UE is not looked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_without_a_guti_of_this_amf_is_not_paged_2839() {
+    let mut rig = rig().await;
+    let _map = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let n = 28_390_013;
+    let id = rig.prepared(n, &["keep-1"]).await;
+    rig.arrives(id).await;
+    let page = || {
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        ctx.paging_find(id)
+    };
+    let transfer = |skip: bool| {
+        let body = json!({
+            "pduSessionId": 1,
+            "skipInd": skip,
+            "n2InfoContainer": {
+                "n2InformationClass": "SM",
+                "smInfo": {
+                    "pduSessionId": 1,
+                    "n2InfoContent": {
+                        "ngapIeType": if skip { "PDU_RES_REL_CMD" } else { "PDU_RES_SETUP_REQ" },
+                        "ngapData": { "contentId": "sm" },
+                    },
+                },
+            },
+        });
+        let kind = nextgcore_sbi::constants::content_type::APPLICATION_NGAP;
+        let path = format!("/namf-comm/v1/ue-contexts/{}/n1-n2-messages", supi(n));
+        let request = SbiRequest::post(path)
+            .with_json_body(&body)
+            .expect("json")
+            .with_part(SbiPart::with_content(
+                "sm",
+                kind,
+                bytes::Bytes::from_static(&[0x00, 0x1D, 0x00, 0x03]),
+            ));
+        crate::namf_server::namf_request_handler(request)
+    };
+    rig.server.ue_auth_state.with_mut(id, |s| s.cm_idle = true);
+    assert_eq!(ue_of(&rig, id).current_guti.tmsi, 0);
+    assert!(!crate::namf_server::ue_pageable(&ue_of(&rig, id)));
+    let answer = transfer(false).await;
+    let cause = json_of(&answer)["error"]["cause"].clone();
+    assert_eq!((answer.status, cause), (504, json!("UE_NOT_REACHABLE")));
+    // A release that needs no page is accepted as for every idle UE.
+    let answer = transfer(true).await;
+    let cause = json_of(&answer)["cause"].clone();
+    assert_eq!(
+        (answer.status, cause),
+        (200, json!("N1_MSG_NOT_TRANSFERRED"))
+    );
+    assert!(page().is_none());
+
+    // A transfer that was accepted while the UE was connected.
+    let ue = ue_of(&rig, id);
+    let told = crate::namf_server::failure_notifications_on_this_thread();
+    rig.server.page_for_queued_downlink(
+        &ue,
+        crate::context::PendingConnectedDownlink {
+            amf_ue_ngap_id: id,
+            pdu_session_id: 1,
+            n1: None,
+            n2: crate::context::ConnectedN2::Setup(None),
+            failure_notify_uri: Some("http://127.0.0.1:9/failed".to_string()),
+            n1_only: false,
+        },
+    );
+    assert!(page().is_none());
+    let told_now = crate::namf_server::failure_notifications_on_this_thread();
+    assert_eq!(told_now, told + 1);
+
+    // It is not in connection: the command for it is given up.
+    rig.server.clock_override = Some(Instant::now() + Duration::from_secs(6));
+    rig.turn().await;
+    assert!(nas_for(&mut rig.server, id).is_empty());
+
+    // With a command under way the 5G-GUTI in it names the UE.
+    rig.server.ue_auth_state.with_mut(id, |s| {
+        s.amf_ue.next_guti = super::guti_from(&super::local_guami(), 0x2839_0013);
+    });
+    assert_eq!(transfer(false).await.status, 202);
+    assert_eq!(page().expect("a page").tmsi, 0x2839_0013);
+    {
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        ctx.paging_remove(id);
+    }
+
+    // Nor is it paged to be deregistered: that is done here.
+    rig.server
+        .ue_auth_state
+        .with_mut(id, |s| s.amf_ue.next_guti = Default::default());
+    rig.server.hold_deregistration(id, false, None);
+    rig.server.process_held_deregistrations().await;
+    assert!(page().is_none());
+    assert!(!rig.server.ue_auth_state.contains(id));
     rig.end(id);
 }
 
