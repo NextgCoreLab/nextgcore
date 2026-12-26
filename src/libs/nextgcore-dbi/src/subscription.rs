@@ -519,6 +519,16 @@ pub fn nextgcore_dbi_subscription_data(supi: &str) -> DbiResult<NextgcoreSubscri
     Ok(parse_subscription_document(&document))
 }
 
+/// The member `name` of a record as JSON text: a sub-document, or its JSON text.
+fn json_text(document: &Document, name: &str) -> Option<String> {
+    use mongodb::bson::Bson;
+    match document.get(name)? {
+        Bson::Document(d) => Some(Bson::Document(d.clone()).into_relaxed_extjson().to_string()),
+        Bson::String(text) if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
 /// The Closed Access Groups of a record (#3202). What is not a PLMN or a CAG ID (TS 29.571
 /// §5.4.4.3, Table 5.4.2-1) is left out, so it allows nothing.
 fn parse_cag_infos(
@@ -622,15 +632,9 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
     }
 
     // #2260: the Ranging/SL privacy profile, a sub-document or its JSON text.
-    subscription_data.ranging_sl_privacy = match document.get(NEXTGCORE_RANGING_SL_PRIVACY_STRING) {
-        Some(mongodb::bson::Bson::Document(d)) => Some(
-            mongodb::bson::Bson::Document(d.clone())
-                .into_relaxed_extjson()
-                .to_string(),
-        ),
-        Some(mongodb::bson::Bson::String(t)) if !t.trim().is_empty() => Some(t.clone()),
-        _ => None,
-    };
+    subscription_data.ranging_sl_privacy = json_text(document, NEXTGCORE_RANGING_SL_PRIVACY_STRING);
+    subscription_data.sor_info = json_text(document, NEXTGCORE_SOR_INFO_STRING);
+    subscription_data.upu_info = json_text(document, NEXTGCORE_UPU_INFO_STRING);
 
     // #3355: what is not clearly a consent is none.
     if let Ok(consent) = document.get_document(NEXTGCORE_USER_CONSENT_STRING) {
@@ -1105,6 +1109,25 @@ mod tests {
         );
         assert!(read("00000001".into()).is_empty());
         assert!(parse_subscription_document(&doc! {}).cag_infos.is_empty());
+    }
+
+    /// #2790: the information for the UE is read as a document and as JSON text.
+    #[test]
+    fn the_information_for_the_ue_is_read_2790() {
+        let read = |document| {
+            let data = parse_subscription_document(&document);
+            (data.sor_info, data.upu_info)
+        };
+        let sor = doc! { "steeringContainer": [{ "plmnId": { "mcc": "001", "mnc": "01" } }] };
+        let upu = r#"{"upuDataList":[{"routingId":"12"}]}"#;
+        let (sor_info, upu_info) = read(doc! { "sor_info": sor, "upu_info": upu });
+        let sor = r#"{"steeringContainer":[{"plmnId":{"mcc":"001","mnc":"01"}}]}"#;
+        assert_eq!(
+            (sor_info.as_deref(), upu_info.as_deref()),
+            (Some(sor), Some(upu))
+        );
+        assert_eq!(read(doc! {}), (None, None));
+        assert_eq!(read(doc! { "sor_info": 1, "upu_info": " " }), (None, None));
     }
 
     /// Every subscriber lookup and provisioning entry point resolves its

@@ -123,7 +123,11 @@ const Subscriber = new Schema({
       allowedCagList: [{ $type: String, match: /^[A-Fa-f0-9]{8}$/ }],
       cagOnlyIndicator: Boolean
     }
-  }
+  },
+  // Steering of roaming, { steeringContainer, ackInd } (TS 29.503 SorInfo), and UE parameters
+  // update, { upuDataList, upuAckInd } (TS 29.503 UpuInfo). The UDR checks them.
+  sor_info: Schema.Types.Mixed,
+  upu_info: Schema.Types.Mixed
 
 }, { typeKey: '$type' });
 
