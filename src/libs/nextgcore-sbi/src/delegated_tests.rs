@@ -274,6 +274,29 @@ async fn the_answer_names_the_producer_2931() {
     }
 }
 
+/// What the answer tells of is at the producer that gave it. One that the NF found itself, or
+/// that the answer does not name, stays as it is.
+#[test]
+fn a_resource_is_at_the_producer_that_answered_2931() {
+    let delegated = Producer::Delegated(a_udm());
+    let found = Producer::At("udm0.invalid".to_string(), 80);
+    for (named, at) in [
+        (Some("udm1.invalid:81"), Some(("udm1.invalid", 81))),
+        (Some("[2001:db8::1]:82"), Some(("2001:db8::1", 82))),
+        (Some("not an authority:x"), None),
+        (None, None),
+    ] {
+        let mut answer = SbiResponse::with_status(201);
+        answer.header.authority = named.map(str::to_string);
+        let at = at.map(|(host, port)| Producer::At(host.to_string(), port));
+        assert_eq!(
+            delegated.of_answer(&answer),
+            at.unwrap_or_else(|| delegated.clone())
+        );
+        assert_eq!(found.of_answer(&answer), found);
+    }
+}
+
 #[test]
 fn the_setting_is_scp_with_an_scp_or_nothing_2931() {
     for scp_is_set in [false, true] {

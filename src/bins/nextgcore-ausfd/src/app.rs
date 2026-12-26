@@ -12,6 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::delegated::{Producer, Wanted};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
     send_bad_request, send_method_not_allowed, send_not_found, SbiServer,
@@ -479,10 +480,14 @@ pub async fn run() -> Result<()> {
     }
 
     // Discover UDM instances from NRF
-    // #664: an unreachable cached UDM is re-discovered and the request resent.
-    register_rediscovery_hook();
-    if let Err(e) = discover_nf_from_nrf("UDM", "nudm-ueau").await {
-        log::warn!("UDM discovery failed (will retry on demand): {e}");
+    if nextgcore_sbi::delegated::delegates() {
+        log::info!("the SCP discovers the UDM");
+    } else {
+        // #664: an unreachable cached UDM is re-discovered and the request resent.
+        register_rediscovery_hook();
+        if let Err(e) = discover_nf_from_nrf("UDM", "nudm-ueau").await {
+            log::warn!("UDM discovery failed (will retry on demand): {e}");
+        }
     }
 
     log::info!("NextGCore AUSF ready");
@@ -2002,12 +2007,16 @@ impl UdmFailure {
     }
 }
 
-/// The UDM for a Nudm_UEAuthentication request, host and port: a discovered
-/// one, else one a new discovery finds, else `UDM_SBI_ADDR`/`UDM_SBI_PORT`. One
-/// rule for the vector and for the result (#2649).
-pub(crate) async fn choose_udm() -> Result<(String, u16), String> {
+/// The UDM for a Nudm_UEAuthentication request: the one that the SCP finds, when it does
+/// the discovery (#2931). Else a discovered one, else one a new discovery finds, else
+/// `UDM_SBI_ADDR`/`UDM_SBI_PORT`. One rule for the vector and for the result (#2649).
+pub(crate) async fn choose_udm() -> Result<Producer, String> {
     let sbi_ctx = nextgcore_sbi::context::global_context();
     let service = nextgcore_sbi::types::SbiServiceType::NudmUeau;
+    if nextgcore_sbi::delegated::delegates() {
+        let udm = nextgcore_sbi::types::NfType::Udm;
+        return Ok(Producer::Delegated(Wanted::new(udm, service)));
+    }
     let mut instances = sbi_ctx.find_nf_instances_by_service(service).await;
     // #664: a cache miss (startup discovery failed, or the last UDM was evicted
     // as unreachable) re-discovers.
@@ -2018,8 +2027,8 @@ pub(crate) async fn choose_udm() -> Result<(String, u16), String> {
         instances = sbi_ctx.find_nf_instances_by_service(service).await;
     }
     let discovered = instances.iter().find_map(|udm| udm.endpoint_for(service));
-    if let Some(udm) = discovered {
-        return Ok(udm);
+    if let Some((host, port)) = discovered {
+        return Ok(Producer::At(host, port));
     }
     let host = std::env::var("UDM_SBI_ADDR")
         .map_err(|_| "no UDM discovered and UDM_SBI_ADDR not set".to_string())?;
@@ -2028,13 +2037,18 @@ pub(crate) async fn choose_udm() -> Result<(String, u16), String> {
         .and_then(|p| p.parse().ok())
         .unwrap_or(7777);
     log::info!("Using UDM env var fallback: {host}:{port}");
-    Ok((host, port))
+    Ok(Producer::At(host, port))
 }
 
-/// The client for the UDM at `host:port`, with an NRF-issued access token when
-/// OAuth2 is on.
-pub(crate) async fn udm_client(host: &str, port: u16) -> Arc<nextgcore_sbi::client::SbiClient> {
-    peer_client(host, port, nextgcore_sbi::types::NfType::Udm).await
+/// The client for `udm`, with an NRF-issued access token when OAuth2 is on. The SCP
+/// requests the one for a UDM that it finds.
+pub(crate) async fn udm_client(udm: &Producer) -> Arc<nextgcore_sbi::client::SbiClient> {
+    match udm {
+        Producer::At(host, port) => {
+            peer_client(host, *port, nextgcore_sbi::types::NfType::Udm).await
+        }
+        Producer::Delegated(wanted) => Arc::new(wanted.client(oauth2_client())),
+    }
 }
 
 /// Send NUDM-UEAU generate-auth-data request to UDM via SBI client
@@ -2044,8 +2058,8 @@ async fn send_udm_generate_auth_data(
     resync_info: Option<&crate::ResynchronizationInfo>,
     for_udm: &crate::nudm_build::ForUdm,
 ) -> Result<UdmAuthData, UdmFailure> {
-    let (host, port) = choose_udm().await.map_err(UdmFailure::NoAnswer)?;
-    let client = udm_client(&host, port).await;
+    let udm = choose_udm().await.map_err(UdmFailure::NoAnswer)?;
+    let client = udm_client(&udm).await;
 
     // ausfd-09: populate ausfInstanceId from the real registered NF instance id.
     let ausf_instance_id = resolve_ausf_instance_id().await;
