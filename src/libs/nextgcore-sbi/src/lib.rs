@@ -77,6 +77,7 @@ mod redirect; // redirects to a known producer are followed (#2925)
 pub mod resource_scope; // resource/operation-level OAuth2 scopes, both ends (#1811)
 pub mod revocation; // certificate revocation lists for TLS peers (#2928)
 pub mod scp;
+pub mod search_again;
 pub mod security;
 pub mod subscriber; // which subscribers an NF serves, compared and set (#3511)
 pub mod sweep; // one bounded per-peer sweep for refresh/renew/release passes (#2186)

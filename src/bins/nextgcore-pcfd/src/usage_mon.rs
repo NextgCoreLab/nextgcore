@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use nextgcore_sbi::constants::custom_header;
 use nextgcore_sbi::message::SbiRequest;
-use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde_json::{json, Map, Value};
 
 use crate::context::{pcf_self, PcfSess};
@@ -533,7 +532,7 @@ impl UeUsage {
         if ids.is_empty() {
             return Ok(());
         }
-        let udr = sbi_path::pcf_producer(NfType::Udr, SbiServiceType::NudrDr).await?;
+        let udr = sbi_path::pcf_udrs().await?.of(supi)?;
         let udr = udr.ok_or("no UDR is known")?;
         for id in ids {
             let stored = sbi_path::pcf_udr_get_usage_mon(&udr, supi, &id).await?;

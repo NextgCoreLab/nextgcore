@@ -20,6 +20,8 @@ mod callback_sink;
 /// keys, so never in a production build.
 #[cfg(any(test, feature = "test-support"))]
 mod dev_pki;
+#[cfg(feature = "test-support")]
+pub mod divided;
 mod listener_profile;
 mod nf_process;
 /// Token-minting OAuth2 stand-ins: never in a production build.

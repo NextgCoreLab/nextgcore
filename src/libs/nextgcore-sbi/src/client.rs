@@ -435,6 +435,9 @@ pub type InstanceFilter = Arc<dyn Fn(&crate::context::NfInstance) -> bool + Send
 
 /// SBI Client - HTTP/2 client for SBI communication
 /// Matches nextgcore_sbi_client_t
+///
+/// A clone has the same connections, and the same knowledge of its producers.
+#[derive(Clone)]
 pub struct SbiClient {
     /// Client configuration
     config: SbiClientConfig,
