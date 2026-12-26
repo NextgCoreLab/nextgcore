@@ -641,7 +641,7 @@ impl Bucket {
     }
 }
 
-type Key = (Vlan, Mac);
+pub(crate) type Key = (Vlan, Mac);
 
 #[derive(Debug, Default)]
 struct Interface {
@@ -931,6 +931,20 @@ impl Switch {
             n6: from_session,
             sessions: sessions.collect(),
         })
+    }
+
+    /// The addresses behind a session, and when each was last used.
+    pub(crate) fn addresses_of(&self, seid: u64) -> Vec<(Key, Instant)> {
+        let table = self.table();
+        let session = table.sessions.get(&seid);
+        let keys = session.into_iter().flat_map(|s| &s.addresses);
+        keys.filter_map(|key| table.addresses.get(key).map(|(_, used)| (*key, *used)))
+            .collect()
+    }
+
+    /// How many addresses of a session the SMF is told of at most, at a time.
+    pub(crate) fn most_reported(&self) -> usize {
+        self.settings.max_addresses.saturating_mul(4)
     }
 
     /// What picks the worker of a frame from N6: the session it goes to, so that its frames stay

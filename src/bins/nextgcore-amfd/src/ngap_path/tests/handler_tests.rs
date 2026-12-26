@@ -772,7 +772,7 @@ fn standalone_accept_plain(sent: &[(u64, Sent)], ue: u64) -> Vec<u8> {
 }
 
 /// Forget the sessions a test here left in the process-global context.
-fn forget_sessions(ue: u64) {
+pub(super) fn forget_sessions(ue: u64) {
     let ctx = crate::context::amf_self();
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
     for sess in guard.sess_list_for_ue(ue) {
@@ -1764,7 +1764,7 @@ async fn the_release_of_a_held_psi_survives_the_ue_leaving() {
 
 /// A stand-in SMF that answers a create 201 with `smContextRef` "est-1036-<n>"
 /// (n = the request's position) and a release 204, recording each URI.
-async fn releasing_smf() -> (
+pub(super) async fn releasing_smf() -> (
     nextgcore_sbi::server::SbiServer,
     u16,
     Arc<std::sync::Mutex<Vec<String>>>,
@@ -1807,7 +1807,11 @@ async fn releasing_smf() -> (
 
 /// The UE establishes PSI 5 (Request type "initial request", uplink NAS COUNT
 /// 0) and the SMF's first create, "est-1036-1", is applied.
-async fn establish_psi5_with_initial_request(server: &mut NgapServer, ue: u64, ran: u32) {
+pub(super) async fn establish_psi5_with_initial_request(
+    server: &mut NgapServer,
+    ue: u64,
+    ran: u32,
+) {
     let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
     server
         .handle_uplink_nas_transport(

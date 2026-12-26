@@ -274,7 +274,7 @@ At a registration the AMF creates an AM policy association at the PCF (TS 29.507
 | Decision of the PCF | What the AMF does |
 |---|---|
 | `servAreaRes` | Enforces it like the subscribed one ([Mobility restrictions](#mobility-restrictions)). A connected UE gets a changed one in a Configuration Update Command at once, an idle one at its next connection. |
-| `rfsp`, `ueAmbr` | Sends them to the gNB in the Initial Context Setup Request, and changed ones in a UE Context Modification Request. |
+| `rfsp`, `ueAmbr` | Sends the RFSP index to the gNB in the Initial Context Setup Request, and the UE-AMBR with the first PDU session of an NG connection. Sends changed ones in a UE Context Modification Request. |
 | `triggers` | Reports `LOC_CH` and `PRA_CH`, and to a PCF with the feature UE-AMBR_Authorization a changed subscribed UE-AMBR (`UE_AMBR_CH`). |
 | `pras` | Reports the presence in areas that are given by tracking areas or NR cells, and `UNKNOWN` for others. |
 

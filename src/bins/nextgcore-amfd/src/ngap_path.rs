@@ -1623,6 +1623,8 @@ pub struct UeNasContext {
     initial_context_setup_request_sent: bool,
     /// Initial Context Setup Response received from the gNB.
     initial_context_setup_response_received: bool,
+    /// The NG-RAN node has a UE-AMBR for the UE. It gets the first one with a session.
+    gnb_has_ue_ambr: bool,
     /// The PDU sessions the last INITIAL CONTEXT SETUP REQUEST asked the gNB to set up
     /// (#739). Its Response may only report these: a Setup Response Transfer for any
     /// other PSI would re-point that session's downlink at the gNB without the AMF
@@ -2116,6 +2118,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         gmm_fsm,
         initial_context_setup_request_sent,
         initial_context_setup_response_received,
+        gnb_has_ue_ambr,
         ics_requested_psis,
         gnb_restrictions,
         registration_accept_sent,
@@ -2146,6 +2149,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.gmm_fsm = gmm_fsm;
     live.initial_context_setup_request_sent = initial_context_setup_request_sent;
     live.initial_context_setup_response_received = initial_context_setup_response_received;
+    live.gnb_has_ue_ambr = gnb_has_ue_ambr;
     live.ics_requested_psis = ics_requested_psis;
     live.gnb_restrictions = gnb_restrictions;
     live.registration_accept_sent = registration_accept_sent;
@@ -2378,6 +2382,7 @@ impl UeNasContext {
             ue_policy_association_id: None,
             gmm_fsm: GmmFsm::new(amf_ue_ngap_id),
             initial_context_setup_request_sent: false,
+            gnb_has_ue_ambr: false,
             initial_context_setup_response_received: false,
             ics_requested_psis: Vec::new(),
             registration_accept_sent: false,
@@ -2594,6 +2599,16 @@ impl UeNasContext {
     /// previous gNB (TS 23.502 §4.2.3.2 steps 12-14).
     fn record_ics_request(&mut self, sessions: &[crate::ngap_asn1::CxtReqSession]) {
         self.ics_requested_psis = sessions.iter().map(|s| s.pdu_session_id).collect();
+    }
+}
+
+/// The UE-AMBR (downlink, uplink) for the NG-RAN node, in bit/s: no limit when the UE has
+/// none.
+fn ue_ambr_for_gnb(ue: &AmfUe) -> (u64, u64) {
+    let max = crate::ngap_asn1::MAX_BIT_RATE;
+    match (ue.ue_ambr.downlink, ue.ue_ambr.uplink) {
+        (0, 0) => crate::ngap_asn1::NO_UE_AMBR,
+        (dl, ul) => (dl.min(max), ul.min(max)),
     }
 }
 
@@ -9513,8 +9528,7 @@ impl NgapServer {
                 state.amf_ue.access_type
             },
         );
-        let ue_ambr = (state.amf_ue.ue_ambr.downlink > 0 || state.amf_ue.ue_ambr.uplink > 0)
-            .then_some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink));
+        let ue_ambr = ue_ambr_for_gnb(&state.amf_ue);
         let restrictions = self.restriction_list(amf_ue_ngap_id, &state.amf_ue);
         let restrictions = state.take_restrictions_for_setup(restrictions);
         let ics = {
@@ -9597,6 +9611,7 @@ impl NgapServer {
                 s.s_nssai.sd,
                 nas.filter(|_| !carried),
                 &s.transfer,
+                self.ue_ambr_owed(amf_ue_ngap_id),
             ) else {
                 log::error!(
                     "UE {amf_ue_ngap_id}: PSI {} PDU Session Resource Setup did not encode",
@@ -10179,13 +10194,7 @@ impl NgapServer {
         } else {
             state.amf_ue.ue_security_capability.clone()
         };
-        // UE-AMBR from the subscription (UDM am-data, copied onto the context);
-        // omitted when the subscription carries no aggregate bitrate.
-        let ue_ambr = if state.amf_ue.ue_ambr.downlink > 0 || state.amf_ue.ue_ambr.uplink > 0 {
-            Some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink))
-        } else {
-            None
-        };
+        let ue_ambr = ue_ambr_for_gnb(&state.amf_ue);
 
         // Build the Initial Context Setup Request carrying the protected
         // Registration Accept as the NAS-PDU, with the user planes of the sessions that came
@@ -10842,6 +10851,7 @@ impl NgapServer {
         // re-activated by this registration has to ride an Initial Context Setup.
         state.initial_context_setup_request_sent = false;
         state.initial_context_setup_response_received = false;
+        state.gnb_has_ue_ambr = false;
         // #2390: no SECURITY MODE COMPLETE on this connection yet.
         state.smc_complete_ul_count = None;
         state.as_rekeying = Default::default();
@@ -11368,6 +11378,7 @@ impl NgapServer {
         state.cm_idle = false;
         // #1641 review (m3): connected, so no longer past its mobile reachable timer.
         state.mobile_reachable_expired = false;
+        state.gnb_has_ue_ambr = false;
         // #2373: verified under the current context and answered protected
         // (TS 24.501 §4.4.2.5): the secure exchange holds on this connection.
         state.secure_exchange = true;
@@ -11693,8 +11704,7 @@ impl NgapServer {
             .unwrap_or_else(|e| e.into_inner())
             .ngap_allowed_nssai(&state.amf_ue);
         let ue_security_capability = state.amf_ue.ue_security_capability.clone();
-        let ue_ambr = (state.amf_ue.ue_ambr.downlink > 0 || state.amf_ue.ue_ambr.uplink > 0)
-            .then_some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink));
+        let ue_ambr = ue_ambr_for_gnb(&state.amf_ue);
 
         let Some(protected) = self.protect_nas(amf_ue_ngap_id, &accept) else {
             return Ok(());
@@ -12293,6 +12303,7 @@ impl NgapServer {
                 s_nssai.sd,
                 (!carried).then_some(protected.as_slice()),
                 &transfer,
+                self.ue_ambr_owed(amf_ue_ngap_id),
             ) else {
                 log::error!(
                     "UE {amf_ue_ngap_id}: PSI {psi} PDU Session Resource Setup did not encode"
@@ -15578,8 +15589,9 @@ impl NgapServer {
     /// node a UE CONTEXT MODIFICATION REQUEST (TS 38.413 §8.3.4) with the UE-AMBR it
     /// holds NOW: several changes queued before this drain go out as one request
     /// with the latest. A UE CM-IDLE or gone by now is sent nothing and leaves
-    /// nothing behind: the UE-AMBR is held in its context, and the Initial Context
-    /// Setup of its next NG connection carries it.
+    /// nothing behind: the UE-AMBR is held in its context, and goes to the node with the
+    /// first session of the next NG connection. So does the one of a UE without a
+    /// session, whose node has no UE-AMBR to replace.
     pub(crate) async fn process_ue_ambr_modifications(&mut self) {
         let pending = {
             let ctx = crate::context::amf_self();
@@ -15604,23 +15616,22 @@ impl NgapServer {
         };
         if state.is_cm_idle() || !state.is_bound() {
             log::info!(
-                "UE {amf_ue_ngap_id}: CM-IDLE; the changed UE-AMBR goes in its next Initial \
-                 Context Setup"
+                "UE {amf_ue_ngap_id}: CM-IDLE; the changed UE-AMBR goes with the first session \
+                 of its next NG connection"
             );
             return Ok(());
         }
-        let ue_ambr = (state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink);
+        // There is no value that takes one back.
+        let ue_ambr = Some((state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink))
+            .filter(|ambr| state.gnb_has_ue_ambr && *ambr != (0, 0));
         let rfsp = crate::am_policy::rfsp(&state.amf_ue);
-        if ue_ambr == (0, 0) && rfsp.is_none() {
-            return Ok(()); // There is no value that takes one back.
+        if ue_ambr.is_none() && rfsp.is_none() {
+            return Ok(());
         }
         let pdu = crate::ngap_asn1::build_ue_context_modification_request_asn1(
             amf_ue_ngap_id,
             state.ran_ue_ngap_id,
-            &crate::ngap_asn1::UeContextChange::Subscriber {
-                ue_ambr: Some(ue_ambr).filter(|(dl, ul)| *dl > 0 || *ul > 0),
-                rfsp,
-            },
+            &crate::ngap_asn1::UeContextChange::Subscriber { ue_ambr, rfsp },
         )
         .ok_or_else(|| anyhow::anyhow!("the UE Context Modification Request did not encode"))?;
         self.send_to_association(state.association_id, &pdu).await?;
@@ -15628,9 +15639,7 @@ impl NgapServer {
             .with_mut(amf_ue_ngap_id, |s| s.as_rekeying.modification_sent());
         log::info!(
             "UE {amf_ue_ngap_id}: UE Context Modification Request sent with UE-AMBR \
-             DL {} / UL {} bps, RFSP index {rfsp:?} (TS 38.413 §8.3.4)",
-            ue_ambr.0,
-            ue_ambr.1
+             (DL, UL) {ue_ambr:?} bps, RFSP index {rfsp:?} (TS 38.413 §8.3.4)"
         );
         Ok(())
     }
@@ -16062,6 +16071,7 @@ impl NgapServer {
             None,
             nas.as_deref(),
             &transfer,
+            self.ue_ambr_owed(amf_ue_ngap_id),
         )
         .ok_or_else(|| anyhow::anyhow!("PSI {psi} PDU Session Resource Setup did not encode"))?;
         self.send_to_association(association_id, &pdu).await?;
@@ -16129,6 +16139,7 @@ impl NgapServer {
                         None,
                         n1.is_some().then_some(nas.as_slice()),
                         &transfer,
+                        self.ue_ambr_owed(amf_ue_ngap_id),
                     ) {
                         Some(pdu) => self.send_to_association(association_id, &pdu).await,
                         None => Err(anyhow::anyhow!(
@@ -16366,6 +16377,7 @@ impl NgapServer {
             sd,
             None,
             &resp.n2_sm_info,
+            self.ue_ambr_owed(amf_ue_ngap_id),
         ) {
             Some(bytes) => bytes,
             None => {
@@ -18974,9 +18986,19 @@ impl NgapServer {
     /// §5.2.2.3.2.2), once its AN release is complete (#540). Best effort: a
     /// failed deactivation is logged and the others still go.
     /// Record that PSI `psi`'s user plane was set up on the UE's current NG
-    /// connection (#778 review M1; see [`NgapServer::up_active`]).
+    /// connection (#778 review M1; see [`NgapServer::up_active`]). Whatever set it up
+    /// there gave the NG-RAN node the UE-AMBR too.
     fn mark_up_active(&mut self, amf_ue_ngap_id: u64, psi: u8) {
         self.up_active.insert((amf_ue_ngap_id, psi));
+        self.ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.gnb_has_ue_ambr = true);
+    }
+
+    /// The UE-AMBR for a PDU SESSION RESOURCE SETUP REQUEST: "should be sent to the NG-RAN
+    /// node if the AMF has not sent it previously" (TS 38.413 §8.2.1.2).
+    fn ue_ambr_owed(&self, amf_ue_ngap_id: u64) -> Option<(u64, u64)> {
+        let owed = |s: &mut UeNasContext| (!s.gnb_has_ue_ambr).then(|| ue_ambr_for_gnb(&s.amf_ue));
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, owed).flatten()
     }
 
     /// PSI `psi`'s user plane is no longer set up at the gNB: released, or its
@@ -29330,6 +29352,8 @@ mod tests {
     /// #3494: steering of roaming through the AMF.
     mod steering_tests;
     mod transfer_verification_tests;
+    /// #3501: when the NG-RAN node gets the UE-AMBR.
+    mod ue_ambr_tests;
     mod ue_connection_tests;
     mod ue_context_modification_tests;
     /// #686: UE contexts survive an AMF restart.
@@ -30854,7 +30878,6 @@ mod tests {
             &sec_cap,
             &kgnb,
             Some(&[0x7E, 0x00, 0x42]),
-            None,
         )
         .expect("build ICS");
         // #417: read the Security Key (id 94, `BIT STRING (SIZE(256))`) back
@@ -34494,7 +34517,6 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
-            None,
         )
         .expect("ics");
         let none = crate::ngap_asn1::build_initial_context_setup_request_with_sessions_asn1(
@@ -34505,7 +34527,7 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
-            None,
+            crate::ngap_asn1::NO_UE_AMBR,
             None,
             None,
             &[],
@@ -34520,7 +34542,7 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
-            None,
+            crate::ngap_asn1::NO_UE_AMBR,
             None,
             None,
             &[crate::ngap_asn1::CxtReqSession {

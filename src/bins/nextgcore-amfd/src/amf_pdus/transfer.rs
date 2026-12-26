@@ -713,15 +713,12 @@ fn algorithms(octet: u8) -> u64 {
 
 /// INITIAL CONTEXT SETUP REQUEST (§9.2.2.1) as amfd sends it, or `None`
 /// where the schema has no encoding for the inputs: no served GUAMI (GUAMI is
-/// mandatory), an AMF UE NGAP ID past `2^40-1`, an Allowed NSSAI outside
-/// `SIZE(1..8)`, or a UE AMBR past the BitRate root (the extension is for
-/// later releases; amfd refuses rather than sending one).
+/// mandatory), an AMF UE NGAP ID past `2^40-1` or an Allowed NSSAI outside
+/// `SIZE(1..8)`. It has no PDU session, and so no UE AMBR.
 ///
 /// initiatingMessage, id-InitialContextSetup 14, reject; the IEs in
 /// `InitialContextSetupRequestIEs` order with its criticalities:
 /// - id 10 AMF-UE-NGAP-ID, id 85 RAN-UE-NGAP-ID (reject);
-/// - id 110 UEAggregateMaximumBitRate (reject), when given: extension `0`,
-///   iE-Extensions `0`, BitRate DL, BitRate UL;
 /// - id 28 GUAMI (reject): [`guami`];
 /// - id 0 AllowedNSSAI (reject) `SIZE(1..8)`: count-1 in three bits; per
 ///   item extension `0`, iE-Extensions `0`, the [`s_nssai`];
@@ -736,7 +733,6 @@ fn algorithms(octet: u8) -> u64 {
 ///
 /// The whole PDU frames through [`crate::aper_golden::pdu`], so a NAS-PDU near 16K fragments
 /// the message value too.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn initial_context_setup_request(
     ctx: &crate::context::AmfContext,
     amf: u64,
@@ -745,27 +741,12 @@ pub(crate) fn initial_context_setup_request(
     caps: &crate::context::UeSecurityCapability,
     key: &[u8; 32],
     nas: Option<&[u8]>,
-    ambr: Option<(u64, u64)>,
 ) -> Option<Vec<u8>> {
     let served = ctx.served_guami.first()?;
     if amf > (1 << 40) - 1 || !(1..=8).contains(&allowed.len()) {
         return None;
     }
-    if ambr.is_some_and(|(dl, ul)| dl > BIT_RATE_MAX || ul > BIT_RATE_MAX) {
-        return None;
-    }
     let mut ies = vec![(10, 0, amf_ue_ngap_id(amf)), (85, 0, ran_ue_ngap_id(ran))];
-    if let Some((dl, ul)) = ambr {
-        ies.push((
-            110,
-            0,
-            encoding(|b| {
-                b.bit(false).bit(false);
-                crate::aper_golden::bit_rate(b, dl);
-                crate::aper_golden::bit_rate(b, ul);
-            }),
-        ));
-    }
     ies.push((28, 0, encoding(|b| guami(b, served))));
     ies.push((
         0,

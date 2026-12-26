@@ -1334,8 +1334,8 @@ fn handle_sdm_notify_callback(
     // #1776, TS 23.502 §4.5.1: a changed UE-AMBR is the UE context at NG-RAN to
     // modify. Queued for the NGAP task, which owns SCTP and reads the CM state at
     // send time: a CM-CONNECTED UE's node gets a UE CONTEXT MODIFICATION REQUEST
-    // with the UE-AMBR then held; for a CM-IDLE UE nothing is sent, and its next
-    // Initial Context Setup carries it. Queued whatever the CM state now, so a UE
+    // with the UE-AMBR then held; for a CM-IDLE UE nothing is sent, and the first
+    // session of its next connection brings it. Queued whatever the CM state now, so a UE
     // that connects before the drain, on an Initial Context Setup built from what it
     // held before this change, is still brought up to date. Only an applied change
     // is queued, and a retry that changes nothing queues nothing.
@@ -15311,7 +15311,7 @@ mod tests {
     /// SDM subscription token is applied: the UE-AMBR, the GPSI and the priority
     /// subscription are what the changed am-data now says, derived as registration
     /// derives them, and the held am-data holds the new values. Answered 204, for a
-    /// CM-IDLE UE (its next Initial Context Setup carries the new UE-AMBR).
+    /// CM-IDLE UE (its next session brings the new UE-AMBR).
     ///
     /// REVERT-VERIFIED: with the route removed the POST is 404; with
     /// `adopt_am_data` not called, 204 is answered and the fields keep their old

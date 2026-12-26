@@ -12,10 +12,11 @@ use super::*;
 use nextgcore_ngap_gen::generated as g;
 
 /// A registered, CM-CONNECTED UE on [`ASSOC`] holding an SDM subscription (token
-/// `sdm-{supi}`) and am-data with a 1 / 2 Mbps UE-AMBR.
+/// `sdm-{supi}`) and am-data with a 1 / 2 Mbps UE-AMBR, which its gNB has.
 fn subscribed_ue(server: &mut NgapServer, ue: u64, ran: u32, supi: &str) {
     secured_registered_ue(server, ue, ran);
     server.ue_auth_state.with_mut(ue, |s| {
+        s.gnb_has_ue_ambr = true;
         s.amf_ue.supi = Some(supi.to_string());
         s.amf_ue.sdm_notify_token = Some(format!("sdm-{supi}"));
         crate::sdm_notify::adopt_am_data(
