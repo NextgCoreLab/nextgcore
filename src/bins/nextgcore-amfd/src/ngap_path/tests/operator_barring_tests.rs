@@ -1,7 +1,7 @@
 //! A subscriber whose packet services the operator bars (#2973), through the handlers.
 
 use super::authenticated_supi_tests::{answers, kind, registered, At};
-use super::connection_end_tests::rig;
+use super::connection_end_tests::{rig, ASSOC};
 use super::handler_tests::{dl_nas_message_type, registration_accept_of, Sent};
 use super::integrity_failure_tests::ue_reads;
 use super::slice_selection_tests::{register_a_ue, update, update_request, Before};
@@ -177,8 +177,12 @@ async fn a_bar_ends_the_registration_or_the_sessions_2973() {
             assert_eq!(nas, [[0u8; 0]; 0], "{what}: nothing is sent");
         }
         assert_eq!(record.network_deregistration_pending, deregistered);
-        assert!(rig.server.held_deregistrations.is_empty(), "{what}");
+        // It waits for the end of the emergency (#3524), and nothing pages the UE.
+        let waits = usize::from(how.starts_with("emergency"));
+        assert_eq!(rig.server.held_deregistrations.len(), waits, "{what}");
+        assert!(!rig.server.deregistration_is_held(x.id), "{what}");
         rig.server.forget_ue(x.id);
+        rig.server.process_network_deregs().await;
     }
     server.stop().await.expect("stop");
 }
@@ -198,10 +202,103 @@ async fn a_paged_ue_that_comes_back_for_an_emergency_stays_2973() {
         s.amf_ue.registration_type = EMERGENCY;
     });
     rig.server.process_network_deregs().await;
-    assert!(rig.server.held_deregistrations.is_empty());
+    assert!(!rig.server.deregistration_is_held(x.id));
     assert_eq!(released(&seen, 1).await, [modify(5)]);
     let (nas, _) = answers(&mut rig);
     assert!(nas.is_empty(), "{nas:02x?}");
     rig.server.forget_ue(x.id);
+    server.stop().await.expect("stop");
+}
+
+/// #3524: a UE is deregistered when its emergency session has ended, if it still may not be
+/// registered. One that has registered anew is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_barred_ue_is_deregistered_after_its_emergency_session_3524() {
+    let mut rig = rig().await;
+    let _queue = crate::namf_server::dereg_queue_test_lock().lock().await;
+    let (server, port, seen) = smf().await;
+    for (n, (what, at, deregistered)) in (3_524u32..).zip([
+        ("barred", At::Connected, true),
+        ("barred", At::Idle, true),
+        ("bar lifted", At::Connected, false),
+        ("asked for by the UDM", At::Connected, true),
+        // It is the last one, as the steps of the registration can go on.
+        ("registered anew", At::Connected, false),
+    ]) {
+        let x = registered(&mut rig, n, at, &[5, 6], port);
+        rig.server.ue_auth_state.with_mut(x.id, |s| {
+            s.initial_context_setup_response_received = true;
+            s.amf_ue.am_data = Some(barred("ALL_PACKET_SERVICES")["amData"].clone());
+        });
+        let dnn = rig.server.emergency.emergency_dnn().to_string();
+        let emergency = |psi, dnn: &str| {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            let mut session = ctx.sess_find_by_psi(x.id, psi).expect("held");
+            session.dnn = Some(dnn.to_string());
+            assert!(ctx.sess_update(&session));
+        };
+        emergency(6, &dnn);
+        match what {
+            "asked for by the UDM" => {
+                rig.server
+                    .ue_auth_state
+                    .with_mut(x.id, |s| s.amf_ue.am_data = None);
+                super::deregistration_tests::is_to_be_deregistered(&mut rig, x.id, true).await;
+            }
+            _ => is_barred(&mut rig, x.id, false).await,
+        }
+        for _ in 0..3 {
+            rig.server.process_network_deregs().await;
+        }
+        let (nas, _) = answers(&mut rig);
+        assert!(nas.is_empty(), "{what}: {nas:02x?}");
+        assert_eq!(released(&seen, 1).await, [modify(5)], "{what}: once");
+
+        match what {
+            "bar lifted" => {
+                rig.server
+                    .ue_auth_state
+                    .with_mut(x.id, |s| s.amf_ue.am_data = None);
+            }
+            "registered anew" => {
+                let done = rig.server.complete_registration(ASSOC, x.id, x.ran).await;
+                assert!(done.is_ok() && rig.server.held_deregistrations.is_empty());
+                rig.server.forget_ue(x.id);
+                rig.sent();
+                continue;
+            }
+            _ => {}
+        }
+        // Another UE registers.
+        rig.server.registers_anew(x.id + 700);
+        // The emergency session ends.
+        emergency(6, "internet");
+        rig.server.process_network_deregs().await;
+        let (nas, _) = answers(&mut rig);
+        let paged = rig.server.deregistration_is_held(x.id);
+        assert_eq!(paged, at == At::Idle, "{what}");
+        let asked = nas.first().map(|nas| kind(nas));
+        assert_eq!(asked, (deregistered && !paged).then_some(REQUEST), "{what}");
+        if let Some(nas) = nas.first() {
+            let ue = rig
+                .server
+                .ue_auth_state
+                .get(x.id)
+                .expect("held")
+                .amf_ue
+                .clone();
+            let told = ue_reads(&ue, nas);
+            // The 5GMM cause of the subscription as it is now, or "re-registration required".
+            let end: &[u8] = match what {
+                "barred" => &[0x01, 0x58, 15],
+                _ => &[REQUEST, 0x05],
+            };
+            assert!(told.ends_with(end), "{what}: {told:02x?}");
+        }
+        rig.server.forget_ue(x.id);
+        rig.server.process_network_deregs().await;
+        assert!(rig.server.held_deregistrations.is_empty(), "{what}");
+    }
     server.stop().await.expect("stop");
 }

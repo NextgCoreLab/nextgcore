@@ -3229,6 +3229,15 @@ struct SmfJoin {
 /// How long a UE's former id is remembered: longer than an exchange with another NF lasts.
 const MOVED_UE_REMEMBERED: Duration = Duration::from_secs(120);
 
+/// The id that the UE `id` has now, by the moves in `moved`.
+fn ue_id_now(moved: &HashMap<u64, (u64, Instant)>, mut id: u64) -> u64 {
+    // Each move is to a new id, so this ends.
+    while let Some((new, _)) = moved.get(&id) {
+        id = *new;
+    }
+    id
+}
+
 /// What an [`SmfJoin`] does once its answers are in.
 enum JoinThen {
     IdleServiceRequest(Box<IdleServiceRequestRest>),
@@ -9189,6 +9198,10 @@ impl NgapServer {
         let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
             return Ok(());
         };
+        use gmm_build::registration_type::{EMERGENCY, INITIAL};
+        if matches!(state.amf_ue.registration_type, INITIAL | EMERGENCY) {
+            self.registers_anew(amf_ue_ngap_id);
+        }
         // #1999: a registration starts with no NSAC rejection of its own; one from an
         // earlier procedure is not this one's to report. #2022: cleared HERE, before
         // the unauthenticated-emergency branch, which runs no NSAC and so would
@@ -11167,12 +11180,7 @@ impl NgapServer {
 
     /// The id of the UE that was `amf_ue_ngap_id` when some work was started for it.
     fn ue_id_now(&self, amf_ue_ngap_id: u64) -> u64 {
-        let mut id = amf_ue_ngap_id;
-        // Each move is to a new id, so this ends.
-        while let Some((new, _)) = self.moved_ues.get(&id) {
-            id = *new;
-        }
-        id
+        ue_id_now(&self.moved_ues, amf_ue_ngap_id)
     }
 
     /// #2370 review R2 B1: a SECURITY MODE COMPLETE on `amf_ue_ngap_id` that passed the
@@ -17598,10 +17606,14 @@ impl NgapServer {
                 self.release_sessions_by_subscription(item.amf_ue_ngap_id);
                 continue;
             }
-            if self.stays_for_emergency(item.amf_ue_ngap_id) {
+            let gmm_cause = item.gmm_cause.map(GmmCause::from);
+            if self.waits_for_emergency(
+                item.amf_ue_ngap_id,
+                item.reregistration_required,
+                gmm_cause,
+            ) {
                 continue;
             }
-            let gmm_cause = item.gmm_cause.map(GmmCause::from);
             let idle = self
                 .ue_auth_state
                 .with_mut(item.amf_ue_ngap_id, |s| s.is_cm_idle());

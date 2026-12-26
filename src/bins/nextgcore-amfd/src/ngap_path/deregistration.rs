@@ -2,14 +2,17 @@
 //! network-initiated deregistration of a UE in CM-IDLE (TS 23.502 §4.2.2.3).
 
 use super::*;
+use crate::operator_barring::Bar;
 
-/// A UE to deregister that was in CM-IDLE when that was asked for.
+/// A UE to deregister that was in CM-IDLE when that was asked for, or used emergency services.
 pub(super) struct HeldDeregistration {
     ue: u64,
     reregistration_required: bool,
     gmm_cause: Option<GmmCause>,
     /// The UE is paged, and has not come back since.
     paged: bool,
+    /// The UE uses emergency services (#3524).
+    emergency: bool,
 }
 
 /// What to do now for a [`HeldDeregistration`].
@@ -19,6 +22,8 @@ enum Next {
     /// The page was not answered, or the UE cannot be paged.
     Unreachable,
     Send,
+    /// The reason has gone meanwhile.
+    Drop,
 }
 
 impl NgapServer {
@@ -119,24 +124,56 @@ impl NgapServer {
         }
     }
 
-    /// The network does not deregister a UE that has a PDU session for emergency services, or
-    /// is registered for them. Its other sessions are released (TS 23.502 §4.2.2.3.3, TS
-    /// 24.501 §5.5.2.1). Whether `amf_ue_ngap_id` is such a UE.
-    pub(super) fn stays_for_emergency(&mut self, amf_ue_ngap_id: u64) -> bool {
-        let is_one = self
-            .ue_auth_state
-            .with_mut(amf_ue_ngap_id, |s| s.is_emergency())
-            == Some(true)
+    /// Whether the UE has a PDU session for emergency services, or is registered for them.
+    fn uses_emergency_services(&self, amf_ue_ngap_id: u64) -> bool {
+        let asks = |s: &mut UeNasContext| s.is_emergency();
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, asks) == Some(true)
             || self.emergency.emergency_context(amf_ue_ngap_id).is_some()
-            || self.held_and_emergency_sessions(amf_ue_ngap_id).1 != 0;
-        if is_one {
-            log::warn!(
-                "UE {amf_ue_ngap_id}: not deregistered, as it uses emergency services; its \
-                 other PDU sessions are released"
-            );
-            self.release_sessions_by_subscription(amf_ue_ngap_id);
+            || self.held_and_emergency_sessions(amf_ue_ngap_id).1 != 0
+    }
+
+    /// The network does not deregister a UE that uses emergency services. Its other sessions
+    /// are released (TS 23.502 §4.2.2.3.3, TS 24.501 §5.5.2.1), and the deregistration waits
+    /// for the end of the emergency session (#3524). Whether `amf_ue_ngap_id` is such a UE.
+    pub(super) fn waits_for_emergency(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        reregistration_required: bool,
+        gmm_cause: Option<GmmCause>,
+    ) -> bool {
+        if !self.uses_emergency_services(amf_ue_ngap_id) {
+            return false;
         }
-        is_one
+        log::warn!(
+            "UE {amf_ue_ngap_id}: not deregistered as long as it uses emergency services; its \
+             other PDU sessions are released"
+        );
+        self.release_sessions_by_subscription(amf_ue_ngap_id);
+        self.hold_deregistration(amf_ue_ngap_id, reregistration_required, gmm_cause);
+        if let Some(held) = self.held_deregistrations.last_mut() {
+            held.emergency = true;
+        }
+        true
+    }
+
+    /// The UE has registered anew: a deregistration that waited for the end of its emergency
+    /// session was for the registration before.
+    pub(super) fn registers_anew(&mut self, amf_ue_ngap_id: u64) {
+        let moved = &self.moved_ues;
+        self.held_deregistrations
+            .retain(|held| !held.emergency || ue_id_now(moved, held.ue) != amf_ue_ngap_id);
+    }
+
+    /// The 5GMM cause for which the subscription of the UE does not allow its registration.
+    fn refused_by_subscription(&self, amf_ue_ngap_id: u64) -> Option<GmmCause> {
+        let ue = self.ue_auth_state.get(amf_ue_ngap_id)?.amf_ue.clone();
+        match Bar::of(&ue, ue.am_data.as_ref()) {
+            Some(Bar::Registration) => Some(crate::operator_barring::cause(&ue)),
+            _ => {
+                let rat = crate::sbi_path::serving_rat_type(&ue);
+                crate::mobility_restrictions::refusal(&ue, rat)
+            }
+        }
     }
 
     /// Hold a deregistration until the UE, which is in CM-IDLE, has answered a page
@@ -157,13 +194,14 @@ impl NgapServer {
             reregistration_required,
             gmm_cause,
             paged,
+            emergency: false,
         });
     }
 
     pub(super) fn deregistration_is_held(&self, amf_ue_ngap_id: u64) -> bool {
         self.held_deregistrations
             .iter()
-            .any(|held| self.ue_id_now(held.ue) == amf_ue_ngap_id)
+            .any(|held| !held.emergency && self.ue_id_now(held.ue) == amf_ue_ngap_id)
     }
 
     /// Go on with the deregistrations that wait for their UE.
@@ -187,7 +225,19 @@ impl NgapServer {
                     self.deregister_unreachable_ue(ue).await;
                     continue;
                 }
-                Next::Send if self.stays_for_emergency(ue) => continue,
+                Next::Drop => {
+                    log::info!("UE {ue}: its emergency session has ended, and it may stay");
+                    continue;
+                }
+                Next::Send
+                    if self.waits_for_emergency(
+                        ue,
+                        held.reregistration_required,
+                        held.gmm_cause,
+                    ) =>
+                {
+                    continue
+                }
                 Next::Send => {
                     let sent = self
                         .send_network_initiated_deregistration(
@@ -208,6 +258,20 @@ impl NgapServer {
 
     fn next_for_deregistration(&self, held: &mut HeldDeregistration) -> Option<Next> {
         let ue = held.ue;
+        if held.emergency && self.ue_auth_state.contains(ue) {
+            if self.uses_emergency_services(ue) {
+                return Some(Next::Wait);
+            }
+            held.emergency = false;
+            // With a cause it was for the subscription, which can have changed since.
+            if held.gmm_cause.is_some() {
+                held.gmm_cause = self.refused_by_subscription(ue);
+                if held.gmm_cause.is_none() {
+                    return Some(Next::Drop);
+                }
+            }
+            log::info!("UE {ue}: its emergency session has ended, and it is deregistered now");
+        }
         let idle = self.ue_auth_state.with_mut(ue, |s| s.is_cm_idle())?;
         if idle {
             let s = self.ue_auth_state.get(ue)?;
