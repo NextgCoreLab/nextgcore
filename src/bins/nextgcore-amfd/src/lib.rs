@@ -2683,7 +2683,8 @@ mod tests {
         };
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai.yaml",
-            "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  emergency:\n    \
+            "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  \
+             inter_amf_handover: false\n  emergency:\n    \
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
              - { s_nssai: { sst: 2 }, dnn: ims }\n",
         );
@@ -2710,6 +2711,7 @@ mod tests {
                 .allow_all_subscribed_nssai
         };
         assert!(policy());
+        assert!(!namf_server::inter_amf_handover::is_on());
         let default_dnn = || {
             let ctx = context::amf_self();
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -2745,6 +2747,7 @@ mod tests {
             .expect("loads");
         remove_fixture(&path);
         assert!(!policy());
+        assert!(namf_server::inter_amf_handover::is_on());
         assert_eq!(default_dnn(), vec![]);
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai-sst0.yaml",

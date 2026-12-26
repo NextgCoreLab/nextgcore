@@ -81,6 +81,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `time.t3512.value` | u64 (seconds) | `540` | Periodic registration update timer sent to the UE in the Registration Accept (GPRS Timer 3). The mobile-reachable timer is derived from it (T3512 + 240 s) unless `AMF_MOBILE_REACHABLE_SECS` overrides it. |
 | `time.t3502.value` | u64 (seconds) | none | Parsed and stored, but not yet signalled to the UE. |
 | `emergency.allow_unauthenticated` | bool | **`true`** | Whether an EMERGENCY registration the network could not authenticate (e.g. the AUSF is unreachable) proceeds as an unauthenticated, emergency-only registration, or is refused. **This is a regulatory setting** — see [Unauthenticated emergency service](#unauthenticated-emergency-service) below. `AMF_EMERGENCY_ALLOW_UNAUTHENTICATED` overrides it. |
+| `inter_amf_handover` | bool | `true` | Take UEs that other AMFs of the PLMN hand over to a gNB of this one. See [Handover between AMFs](#handover-between-amfs-2823). |
 | `emergency.s_nssai` | `{ sst, sd }` | the default S-NSSAI | The S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501 §5.16.4.1). An unauthenticated emergency registration has no Allowed NSSAI, and its NAS Registration Accept carries none (TS 23.502 §4.12.2.3). The NGAP Initial Context Setup Request and Handover Request still need one (TS 38.413, mandatory, 1 to 8 entries), so they name this S-NSSAI (#2033). Without that, the Accept never reached the UE. When unset, the first configured `plmn_support` S-NSSAI is used, else SST 1. Under the production SBI profile, startup logs a warning naming the fallback (#2041). The key is not required: an AMF that offers no emergency service still starts. SST 0 **fails startup**. Emergency requests also go to the SMF on this S-NSSAI (#2041). |
 | `paging.strategy` | `registration-area`, `recommended-first` or `nwdaf-mobility` | `registration-area` | Which gNBs a CM-IDLE UE is paged on (#1442, nextgsim#464). `registration-area` pages every gNB serving the UE's registration area on every attempt. `recommended-first` first pages the gNBs the RAN recommended at the UE's last release. `nwdaf-mobility` first pages the gNB of the cell the NWDAF predicts and the gNB of the UE's last known cell. See [Paging strategy](#paging-strategy). Any other value fails startup. Read at startup only: a change needs a restart. |
 
@@ -271,6 +272,27 @@ Under `recommended-first` and `nwdaf-mobility`, every PAGING carries an *Assista
 - **Next Paging Area Scope**: `changed` when this attempt pages fewer gNBs than the registration area (a recommended or predicted first attempt), since the next attempt pages the whole area. Otherwise `same`. It is left out on the last attempt, after which there is no next one.
 
 Each attempt is a single PDU sent to every gNB paged in that attempt, so they all receive the same value (TS 23.502 §4.2.3.3). Both values stay within INTEGER (1..16). The default `registration-area` strategy sends no Assistance Data for Paging, and its PAGING is unchanged.
+
+## Handover between AMFs (#2823)
+
+A UE can move by N2 handover from a gNB of another AMF to a gNB of this one (TS 23.502 §4.9.1.3). The other AMF sends a CreateUEContext with the keys of the UE. This AMF asks the SMFs and its gNB, and answers when both are ready, within 5 s. When the UE is here, it tells the other AMF, the SMFs, the UDM and the PCF. This release has the target side only: this AMF does not start such a handover, and answers its own gNB with `unknown-targetID` when the target gNB is not connected to it.
+
+The other AMF needs:
+
+- **A certificate of its own**, with its NF instance ID (`urn:uuid:`) and the NF type AMF. In the `production` profile a request without one is refused, also when it has an access token.
+- **A profile at the NRF.** This AMF looks up the instance ID of the certificate, and the NRF has to name an AMF of a PLMN in `guami`. When the NRF does not answer, the request is refused.
+- **A direct connection.** A request through an SCP or a SEPP is refused, because the relay could read the keys.
+
+In the `dev` profile there is no mutual TLS. A verified access token names the other AMF there, and the keys of the UE cross the network in clear text. The AMF warns of that at the start. Use that profile for tests only, or set `inter_amf_handover: false`.
+
+What is refused, with `403` and the cause `HANDOVER_FAILURE`:
+
+- A K_AMF that the UE or its gNB does not have yet (`keyAmfHDerivationInd`, `keyAmfChangeInd`). The horizontal derivation of K_AMF is not supported.
+- NAS algorithms that are not in `security.integrity_order` or `security.ciphering_order`.
+- A target gNB that is not connected here, a TAI that is not in `tai`, and a UE without a slice that is served here.
+- A UE that is connected to this AMF, or that a third AMF is handing over.
+
+A PDU session on a slice that is not served here stays behind, and the other AMF is told to release it. A prepared UE that does not arrive within 20 s is dropped, and its gNB and the SMFs are told. An arrived UE that sends no registration update within 5 s gets a 5G-GUTI and a registration area of this AMF with a Configuration Update Command.
 
 ## Mobility restrictions
 
