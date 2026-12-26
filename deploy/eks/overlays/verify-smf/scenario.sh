@@ -93,8 +93,8 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription dns-delete"
-CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate not-charged uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
+CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription dns-delete not-charged"
+CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
 CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos gbr-default"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
