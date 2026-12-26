@@ -66,16 +66,25 @@ pub fn nf_instance_id_from_der(der: &[u8]) -> Option<String> {
             _ => None,
         })
         .collect();
-    let is_urn_uuid = |uri: &str| {
-        uri.trim()
-            .get(..URN_UUID_PREFIX.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(URN_UUID_PREFIX))
-    };
     uris.iter()
         .copied()
         .filter(|uri| is_urn_uuid(uri))
         .chain(uris.iter().copied())
         .find_map(normalize_uri_san)
+}
+
+fn is_urn_uuid(uri: &str) -> bool {
+    uri.trim()
+        .get(..URN_UUID_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(URN_UUID_PREFIX))
+}
+
+/// Every NF Instance ID that the `urn:uuid:` URI SubjectAltNames of a DER-encoded certificate
+/// name, without the prefix, in order. A certificate of one NF names one.
+pub fn nf_instance_ids_from_der(der: &[u8]) -> Vec<String> {
+    let uris = uri_sans_from_der(der).into_iter();
+    let ids = uris.filter(|uri| is_urn_uuid(uri));
+    ids.filter_map(|uri| normalize_uri_san(&uri)).collect()
 }
 
 /// Every URI SubjectAltName of a DER-encoded certificate, trimmed, in order

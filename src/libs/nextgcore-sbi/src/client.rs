@@ -361,6 +361,8 @@ struct ConnectionState {
     distrusted: Arc<AtomicBool>,
     /// With [`SbiClientConfig::tls_exporter_secret`], the one of this connection.
     exporter_secret: Option<TlsExporterSecret>,
+    /// The certificate of the server, DER, on a connection with TLS.
+    certificate: Option<Arc<[u8]>>,
 }
 
 impl ConnectionState {
@@ -368,6 +370,7 @@ impl ConnectionState {
         Self {
             sender,
             exporter_secret,
+            certificate: None,
             distrusted: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -491,6 +494,8 @@ pub struct SbiClient {
     token_refusals: Arc<StdMutex<HashMap<RefusalKey, Instant>>>,
     /// The producer that the SCP is to find. This client then has no address of one.
     wanted: Option<Arc<Wanted>>,
+    /// The only NF instance that gets a request ([`Self::with_expected_peer`]).
+    pub(crate) expected_peer: Option<Arc<crate::expected_peer::ExpectedPeer>>,
 }
 
 /// #1986: how long a persistent `invalid_token` refusal (the fresh token was
@@ -591,6 +596,7 @@ impl SbiClient {
             follow_redirects: true,
             token_refusals: Arc::new(StdMutex::new(HashMap::new())),
             wanted: None,
+            expected_peer: None,
         }
     }
 
@@ -609,6 +615,24 @@ impl SbiClient {
         let mut client = Self::new(config);
         client.wanted = Some(Arc::new(wanted));
         client
+    }
+
+    /// Whether the SCP finds the producer.
+    pub(crate) fn is_delegated(&self) -> bool {
+        self.wanted.is_some()
+    }
+
+    /// Whether a request may go over `connection` ([`Self::with_expected_peer`]). One that is
+    /// refused is not used again: the peer can have its right certificate by then.
+    fn check_peer(&self, connection: &ConnectionState) -> SbiResult<()> {
+        let Some(expected) = &self.expected_peer else {
+            return Ok(());
+        };
+        let checked = expected.check(connection.certificate.as_deref());
+        if checked.is_err() {
+            connection.distrusted.store(true, Ordering::Release);
+        }
+        checked
     }
 
     /// This NF, for the SCP that asks the NRF for it.
@@ -991,10 +1015,17 @@ impl SbiClient {
                 None
             };
 
+            let certificates = tls_stream.get_ref().1.peer_certificates();
+            let certificate =
+                certificates.and_then(|chain| Some(Arc::from(chain.first()?.as_ref())));
+
             let io = TokioIo::new(tls_stream);
 
             let sender = self.http2(io, "SBI client HTTP/2 TLS", addr).await?;
-            Ok(ConnectionState::new(sender, exporter_secret))
+            Ok(ConnectionState {
+                certificate,
+                ..ConnectionState::new(sender, exporter_secret)
+            })
         } else {
             let io = TokioIo::new(stream);
 
@@ -1134,6 +1165,7 @@ impl SbiClient {
     ///   `TOKEN_REFUSAL_BACKOFF`: its `invalid_token` answers are returned
     ///   without an eviction or a resend until then.
     pub async fn send_request(&self, mut request: SbiRequest) -> SbiResult<SbiResponse> {
+        self.check_way_to_expected_peer()?;
         // #2923: a request made while serving another one inherits its priority.
         if request
             .http
@@ -2142,6 +2174,7 @@ impl SbiClient {
         connection: ConnectionState,
         deadline: tokio::time::Instant,
     ) -> SbiResult<SbiResponse> {
+        self.check_peer(&connection)?;
         let mut in_flight = InFlight::on(&connection);
         let result = self
             .send_on(request, pooled, connection, &mut in_flight, deadline)
@@ -2315,6 +2348,7 @@ impl SbiClient {
                         owner.config.base_uri()
                     );
                     connection = owner.connection_of_slot(slot, deadline).await?;
+                    self.check_peer(&connection)?;
                     *in_flight = InFlight::on(&connection);
                     tokio::time::timeout_at(deadline, connection.sender.send_request(unsent))
                         .await
