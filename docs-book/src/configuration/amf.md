@@ -333,6 +333,16 @@ When the UDM gives `sorInfo` with the Access and Mobility Subscription data of a
 - What waits is held in memory only. It is lost with a restart of the AMF, and, with a warning, when the UE is deregistered or moves to another AMF. The UDM can give it again with the subscription data of a registration.
 - An acknowledgement that the UDM does not take is tried again, for 5 minutes at most. A restart of the AMF drops one that it still waits for.
 
+## Event subscriptions for a group
+
+A `Namf_EventExposure` subscription with a `groupId` is about each registered UE that has the group in the `internalGroupIds` of its Access and Mobility Subscription data (#2833, TS 29.518 §5.3.1). There is no setting for it; the UDR takes the groups from the subscriber record.
+
+- When the UDM notifies that a UE is in a group or no longer in it, the next report goes by that.
+- `ONE_TIME` and `maxReports` count for each UE. The subscription stays for the other UEs, until its `expiry` or until it is deleted.
+- An idle UE of the group is not paged for a first `LOCATION_REPORT`; the last known location is reported.
+- A `groupId` that is not of the form of TS 29.571 is answered 400. A group of which no UE is registered here is accepted.
+- When a UE of the group moves to another AMF, the subscription goes with it and also stays here. The new AMF creates it once and tells the consumer at its `subsChangeNotifyUri`. For each event the UE brings the number of reports that are left for it, down to 0 (Table 6.2.6.2.3-1).
+
 ## Location services
 
 - **Reaching a UE (#2827, #2828).** `Namf_MT` EnableUEReachability, and `Namf_Location` ProvideLocationInfo with `reqCurrentLoc`, page a CM-IDLE UE and answer when it is back, or when the paging has ended (25 s with the default T3513, 30 s at most). Requests for one UE at the same time share the page. EnableUEReachability answers 504 `UE_NOT_RESPONDING` when the UE does not come back, and `UE_NOT_REACHABLE` when it cannot be paged. ProvideLocationInfo then gives the last known location with `currentLoc: false`, as it does for a CM-CONNECTED UE: the AMF does not ask the gNB for a location (#2684).

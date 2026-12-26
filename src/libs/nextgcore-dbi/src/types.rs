@@ -100,6 +100,8 @@ pub const NEXTGCORE_USER_CONSENT_STRING: &str = "user_consent";
 /// #3202: the subscriber's Closed Access Groups, a TS 29.503 `CagInfo` per PLMN
 /// (`"001-01"`).
 pub const NEXTGCORE_CAG_INFOS_STRING: &str = "cag_infos";
+/// #2833: the groups that the subscriber is in, an array of TS 29.571 `GroupId`.
+pub const NEXTGCORE_INTERNAL_GROUP_IDS_STRING: &str = "internal_group_ids";
 /// #2790: the steering of roaming information for the subscriber: the `steeringContainer`
 /// and the `ackInd` of a TS 29.503 `SorInfo`, a document or its JSON text.
 pub const NEXTGCORE_SOR_INFO_STRING: &str = "sor_info";
@@ -376,6 +378,8 @@ pub struct NextgcoreSubscriptionData {
     /// #3202: the Closed Access Groups by PLMN (TS 29.503 `CagData.cagInfos`). Empty when
     /// none is provisioned.
     pub cag_infos: std::collections::BTreeMap<String, NextgcoreCagInfo>,
+    /// #2833: the groups that the subscriber is in (TS 29.503 `internalGroupIds`).
+    pub internal_group_ids: Vec<String>,
     /// #2790: the steering of roaming information ([`NEXTGCORE_SOR_INFO_STRING`]) as
     /// provisioned, as JSON text. `None` when none is provisioned.
     pub sor_info: Option<String>,

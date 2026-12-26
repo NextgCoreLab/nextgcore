@@ -5364,6 +5364,10 @@ fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
         }
         am.insert("nssai".to_string(), serde_json::Value::Object(nssai));
     }
+    if !data.internal_group_ids.is_empty() {
+        let groups = data.internal_group_ids.clone();
+        am.insert("internalGroupIds".to_string(), groups.into());
+    }
     // #3202: TS 29.503 `CagData`.
     if !data.cag_infos.is_empty() {
         let infos = data.cag_infos.iter().map(|(plmn, cag)| {
@@ -9408,6 +9412,17 @@ udr:
         }
         let (am, _) = served(0, 0, 1 << 10 | 32);
         assert_eq!(am, json!({ "ratRestrictions": ["NR"] }));
+    }
+
+    /// #2833: the groups of the record are the `internalGroupIds` of the am-data.
+    #[test]
+    fn the_am_data_has_the_groups_of_the_subscriber_2833() {
+        let mut data = nextgcore_dbi::types::NextgcoreSubscriptionData::new();
+        assert!(build_am_data(&data).get("internalGroupIds").is_none());
+        let groups = ["0000000a-001-01-0A", "0000000b-001-01-0B"];
+        data.internal_group_ids = groups.map(String::from).to_vec();
+        let am = build_am_data(&data);
+        assert_eq!(am["internalGroupIds"], json!(groups));
     }
 
     /// #3202: the Closed Access Groups of the record are the `cagData` of the am-data.

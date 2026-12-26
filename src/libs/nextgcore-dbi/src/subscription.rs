@@ -562,6 +562,32 @@ fn parse_cag_infos(
         .collect()
 }
 
+/// The groups of a record (#2833). What is not a `GroupId` (TS 29.571 Table 5.3.2-1) is left
+/// out.
+fn parse_internal_group_ids(document: &Document) -> Vec<String> {
+    let is_group = |id: &&str| {
+        let parts: Vec<&str> = id.split('-').collect();
+        let [service, mcc, mnc, local] = parts[..] else {
+            return false;
+        };
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+        service.len() == 8
+            && hex(service)
+            && mcc.len() == 3
+            && digits(mcc)
+            && matches!(mnc.len(), 2 | 3)
+            && digits(mnc)
+            && (2..=20).contains(&local.len())
+            && local.len() % 2 == 0
+            && hex(local)
+    };
+    let ids = document.get_array(NEXTGCORE_INTERNAL_GROUP_IDS_STRING);
+    let ids = ids.into_iter().flatten();
+    ids.filter_map(|id| id.as_str().filter(is_group).map(String::from))
+        .collect()
+}
+
 /// The [`NextgcoreSubscriptionData`] of one `subscribers` document, shared by the
 /// Mongo read and the test mirror's document store.
 pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubscriptionData {
@@ -650,6 +676,7 @@ pub(crate) fn parse_subscription_document(document: &Document) -> NextgcoreSubsc
     }
 
     subscription_data.cag_infos = parse_cag_infos(document);
+    subscription_data.internal_group_ids = parse_internal_group_ids(document);
 
     // Parse slice array
     parse_subscribed_slices(document, &mut subscription_data);
@@ -1109,6 +1136,38 @@ mod tests {
         );
         assert!(read("00000001".into()).is_empty());
         assert!(parse_subscription_document(&doc! {}).cag_infos.is_empty());
+    }
+
+    /// #2833: what is not a group ID is left out.
+    #[test]
+    fn the_groups_of_a_record_are_read_2833() {
+        let read = |ids: mongodb::bson::Bson| {
+            parse_subscription_document(&doc! { "internal_group_ids": ids }).internal_group_ids
+        };
+        let (a, b) = (
+            "0000000a-001-01-0A",
+            "FFFFFFFF-310-410-00112233445566778899",
+        );
+        let ids = mongodb::bson::bson!([
+            a,
+            "group-1",
+            "0000000a-001-1-0A",
+            "0000000a-0a1-01-0A",
+            "0000000a-001-0a-0A",
+            "0000000g-001-01-0A",
+            "0000000a-001-01-0",
+            "0000000a-001-01-0A1",
+            "0000000a-001-01-0g",
+            "0000000a-001-01-",
+            "0000000a-001-01-0011223344556677889900",
+            "0000000a-001-01-0A-0A",
+            7,
+            b
+        ]);
+        assert_eq!(read(ids), [a, b]);
+        assert!(read(a.into()).is_empty());
+        let none = parse_subscription_document(&doc! {});
+        assert!(none.internal_group_ids.is_empty());
     }
 
     /// #2790: the information for the UE is read as a document and as JSON text.

@@ -4,6 +4,7 @@
 //! The NGAP task sends the requests (`ngap_path/location_reporting.rs`).
 
 use crate::context::{AmfUe, EventArea, EventSubscription, PlmnId};
+use crate::event_targets::EventUe;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -105,6 +106,8 @@ impl LocationNeed {
 pub(crate) struct LocationNeeds {
     /// By SUPI, GPSI or PEI, which have different forms.
     by_identity: HashMap<String, LocationNeed>,
+    /// By group, in lower case.
+    by_group: HashMap<String, LocationNeed>,
     any_ue: LocationNeed,
     /// The first expiry of the subscriptions it was made from.
     ends: Option<SystemTime>,
@@ -127,6 +130,10 @@ impl LocationNeeds {
                 needs.any_ue.join(&need);
                 continue;
             }
+            if let Some(group) = sub.group() {
+                let group = group.to_ascii_lowercase();
+                needs.by_group.entry(group).or_default().join(&need);
+            }
             for id in [&sub.supi, &sub.gpsi, &sub.pei].into_iter().flatten() {
                 needs.by_identity.entry(id.clone()).or_default().join(&need);
             }
@@ -144,6 +151,11 @@ impl LocationNeeds {
         for id in [&ue.supi, &ue.gpsi, &ue.pei].into_iter().flatten() {
             if let Some(own) = self.by_identity.get(id) {
                 need.join(own);
+            }
+        }
+        for group in EventUe::from(ue).groups() {
+            if let Some(of_group) = self.by_group.get(&group.to_ascii_lowercase()) {
+                need.join(of_group);
             }
         }
         need
