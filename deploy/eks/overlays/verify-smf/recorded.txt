@@ -203,3 +203,11 @@ gbr-default before pcf=1 upf=1:30/60:none gnb=none ue=none
 gbr-default before rates=none session=201/EST-ACCEPT policy=kept
 gbr-default before configured=xr upf=2:100/100:25/50 gnb=none ue=none
 gbr-default before configured=xr dnn=internet upf=1:100/100:none gnb=none ue=none
+eps-move now status=200 apn=internet.mnc001.mcc001.gprs ebi=6 ue=same pgw_c=7:127.0.0.1 ambr=50000/100000
+eps-move now bearer=6 qci=9 sgw=1:0.0.0.0:teid0 pgw_u=5:127.0.0.1
+eps-move now kept_back=403 cause=DEFAULT_EBI_NOT_TRANSFERRED
+eps-move now ebi=none status=200 octets=0
+eps-move before status=200 apn=none ebi=none ue=none pgw_c=none ambr=none
+eps-move before bearer=none qci=none sgw=none pgw_u=none
+eps-move before kept_back=200 cause=none
+eps-move before ebi=none status=200 octets=15

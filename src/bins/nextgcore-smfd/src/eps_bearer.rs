@@ -1220,7 +1220,7 @@ async fn delete_bearers(
 }
 
 /// The packet filters stored for `bearer`, as [`PacketFilter`]s.
-fn stored_filters(bearer: &SmfBearer) -> Vec<PacketFilter> {
+pub(crate) fn stored_filters(bearer: &SmfBearer) -> Vec<PacketFilter> {
     let handle = context::smf_self();
     let Ok(ctx) = handle.read() else {
         return Vec::new();

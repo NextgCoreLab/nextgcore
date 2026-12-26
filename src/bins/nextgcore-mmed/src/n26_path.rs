@@ -2033,7 +2033,7 @@ mod tests {
                 [10, 8, 4, 1],
             ),
             &mm_context,
-            std::slice::from_ref(&pdn),
+            &[pdn.to_ie(0)],
             &[0xA8, 0x40],
             &nextgcore_amfd::n26_build::encode_enb_target_identification(
                 &[0x00, 0xF1, 0x10],
@@ -2330,11 +2330,9 @@ mod tests {
         amf_ue.selected_int_algorithm = 1;
 
         // The PDN connection the AMF assembles from what the SMF returned. Built through
-        // the library's grouped-IE API, i.e. the same calls `pdn_connection_from_smf_container`
+        // the library's grouped-IE API, i.e. the same calls the SMF in `eps_transfer`
         // makes, and carrying a REAL PGW-C control-plane F-TEID so the test can assert the
-        // MME recorded it. (Production sends the reserved value because this tree's SMF does
-        // not supply one; that ceiling is asserted separately in amfd's own tests, and using
-        // a real value here is what makes assertion 4 able to fail.)
+        // MME recorded it.
         let mut pdn = Gtp2PdnConnectionIe::new();
         pdn.add_ie(Gtp2ApnIe::from_string(APN).to_ie(0));
         pdn.add_ie(nextgcore_gtp::v2::Gtp2EbiIe::new(EBI).to_ie(0));
@@ -2352,7 +2350,7 @@ mod tests {
             0xDEAD_0347,
             &amf_ue,
             "10.0.0.47:2124".parse().unwrap(),
-            std::slice::from_ref(&pdn),
+            &[pdn.to_ie(0)],
         );
 
         // ---------------- The wire ----------------
@@ -2574,7 +2572,7 @@ mod tests {
                     [127, 0, 0, 1],
                 ),
                 &mm,
-                std::slice::from_ref(&pdn),
+                &[pdn.to_ie(0)],
                 &[0xA7, 0x41],
                 target,
                 &[0x00, 0xF1, 0x10],
@@ -2716,7 +2714,7 @@ mod tests {
                     Some(imsi),
                     &amf.local_fteid(0x963).expect("IPv4"),
                     mm,
-                    std::slice::from_ref(pdn),
+                    &[pdn.to_ie(0)],
                     &[0xA9, 0x63],
                     named,
                     &[0x00, 0xF1, 0x10],
@@ -2988,10 +2986,8 @@ mod tests {
         let mm_context = nextgcore_amfd::n26_build::build_handover_mm_context(&amf_ue, DL_COUNT);
 
         // The PDN connection the AMF assembles from what the SMF returned, built through the
-        // library's grouped-IE API -- the same calls `pdn_connection_from_smf_container` makes.
-        // A REAL PGW-C control-plane F-TEID, so assertion 5 is able to fail. (Production sends
-        // the reserved value because this tree's SMF supplies none; that ceiling is asserted
-        // separately in amfd's own tests.)
+        // library's grouped-IE API -- the same calls the SMF makes in `eps_transfer`.
+        // A REAL PGW-C control-plane F-TEID, so assertion 5 is able to fail.
         let mut pdn = Gtp2PdnConnectionIe::new();
         pdn.add_ie(Gtp2ApnIe::from_string(APN).to_ie(0));
         pdn.add_ie(nextgcore_gtp::v2::Gtp2EbiIe::new(EBI).to_ie(0));
@@ -3013,7 +3009,7 @@ mod tests {
                 [10, 4, 8, 1],
             ),
             &mm_context,
-            std::slice::from_ref(&pdn),
+            &[pdn.to_ie(0)],
             &[0xA4, 0x08],
             &nextgcore_amfd::n26_build::encode_enb_target_identification(
                 &[0x00, 0xF1, 0x10],

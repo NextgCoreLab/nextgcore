@@ -36,7 +36,7 @@ async fn a_restored_session_is_retrieved_3261() {
     }
     let _ = std::fs::remove_file(&path);
 
-    let resp = handle_sm_context_retrieve(REF).await;
+    let resp = retrieve_sm_context(REF, &Default::default(), super::eps_transfer::PGW_C);
     let handover = handover_preparing_response(REF, None);
     let restored = || {
         let ctx = smf_self();
@@ -48,7 +48,7 @@ async fn a_restored_session_is_retrieved_3261() {
     mark_up_cnx_state(REF, context::UpCnxState::Activated);
     let after = restored();
     take_sm_context(REF);
-    let gone = handle_sm_context_retrieve(REF).await;
+    let gone = retrieve_sm_context(REF, &Default::default(), super::eps_transfer::PGW_C);
 
     assert_eq!((resp.status, handover.status), (200, 200));
     let body: serde_json::Value =
@@ -56,15 +56,9 @@ async fn a_restored_session_is_retrieved_3261() {
     assert_eq!(body["pduSessionId"], 6);
     assert_eq!(body["dnn"], "internet");
     assert_eq!(body["upCnxState"], "ACTIVATED");
-    use base64::Engine as _;
-    let pdn = base64::engine::general_purpose::STANDARD
-        .decode(body["ueEpsPdnConnection"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(
-        pdn[9..],
-        [1, 10, 45, 32, 61, 7, 5],
-        "type, address, QCI, EBI"
-    );
+    let pdn = eps_iwk::parse_eps_pdn_connection(&super::eps_transfer::container(&resp)).unwrap();
+    assert_eq!(pdn.ue_ipv4, Some([10, 45, 32, 61]));
+    assert_eq!((pdn.qci, pdn.linked_ebi), (7, Some(5)));
     assert_eq!((before, after), (Some(true), Some(false)));
     assert_eq!(gone.status, 404);
 }
