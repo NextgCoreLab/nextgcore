@@ -2,6 +2,7 @@
 //!
 //! Port of src/pcf/sbi-path.c - SBI server and client path handling
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
@@ -2102,6 +2103,34 @@ impl FoundUdr {
             Serves::Profile(None) | Serves::Unknown => true,
         }
     }
+
+    /// Whose data the UDR has: its UDR groups (TS 29.510 `UdrInfo`), or its ranges where it
+    /// names no group. Empty for one that serves everybody.
+    fn whose_data(&self) -> BTreeSet<String> {
+        use nextgcore_sbi::subscriber::{list, subscriber_infos, GPSI_RANGES, SUPI_RANGES};
+        let Serves::Profile(Some(profile)) = &self.serves else {
+            return BTreeSet::new();
+        };
+        let of_entry = |info: &serde_json::Value| {
+            if let Some(group) = info.get("groupId").and_then(|v| v.as_str()) {
+                return vec![format!("group {group}")];
+            }
+            let lists = SUPI_RANGES.iter().chain(&GPSI_RANGES);
+            lists
+                .filter_map(|name| Some((name, list(info, name)?)))
+                .flat_map(|(name, ranges)| {
+                    ranges.iter().map(move |range| {
+                        let of = |member: &str| range.get(member).and_then(|v| v.as_str());
+                        format!("{name} {:?}", ["start", "end", "pattern"].map(of))
+                    })
+                })
+                .collect()
+        };
+        subscriber_infos(profile)
+            .into_iter()
+            .flat_map(of_entry)
+            .collect()
+    }
 }
 
 /// The UDRs of a SearchResult, in the order of [`parse_first_endpoint`].
@@ -2171,59 +2200,40 @@ async fn nrf_search(
     Ok(Some(json))
 }
 
-/// Every `service_name` endpoint the NRF lists for `target_nf_type`, in the NRF's
-/// order, with the whole discovery bounded by `within` (#1458 review).
-///
-/// TS 29.510 gives a `SearchResult` no order, and nrfd builds it from a `HashMap`,
-/// so "the first one" changes between two identical queries. A caller that holds
-/// state at one instance must therefore ask whether that instance is *listed*, not
-/// whether it is first. The shared NRF client waits 30 s for an answer, longer than
-/// such a caller can afford, hence the bound.
-pub async fn pcf_discover_endpoints(
-    target_nf_type: &str,
-    service_name: &str,
-    within: std::time::Duration,
-) -> Result<Vec<DiscoveredEndpoint>, String> {
-    let json = tokio::time::timeout(within, nrf_search(target_nf_type, service_name))
-        .await
-        .map_err(|_| format!("NRF discovery did not answer within {within:?}"))??;
-    Ok(json
-        .as_ref()
-        .and_then(|j| j.get("nfInstances"))
-        .and_then(|v| v.as_array())
-        .map(|nfs| {
-            nfs.iter()
-                .filter_map(|nf| parse_instance_endpoint(nf, service_name))
-                .collect()
-        })
-        .unwrap_or_default())
+/// A UDR that the NRF listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedUdr {
+    pub nf_instance_id: Option<String>,
+    pub ep: DiscoveredEndpoint,
 }
 
-/// [`pcf_discover_endpoints`] for the UDR's `nudr-dr`, which also remembers the
-/// UDRs listed, with their NF instance ids and the SearchResult's
-/// `validityPeriod`, for the create path (#1621 review M1 and round 2).
-pub async fn pcf_discover_udrs(
-    within: std::time::Duration,
-) -> Result<Vec<DiscoveredEndpoint>, String> {
+/// The UDRs with `nudr-dr` that the NRF lists, those with the data of the same subscribers
+/// together (#3529), in an order that does not depend on that of the NRF. They are remembered
+/// for the create path (#1621 review M1 and round 2).
+///
+/// The discovery is bounded by `within`: the shared NRF client waits 30 s for an answer, longer
+/// than the caller can afford (#1458 review).
+pub async fn pcf_discover_udrs(within: std::time::Duration) -> Result<Vec<Vec<ListedUdr>>, String> {
     let nrf_uri = global_context().get_nrf_uri().await;
     let json = tokio::time::timeout(within, nrf_search("UDR", "nudr-dr"))
         .await
         .map_err(|_| format!("NRF discovery did not answer within {within:?}"))??;
-    let Some(json) = json else {
+    let (Some(nrf_uri), Some(json)) = (nrf_uri, json) else {
         return Ok(Vec::new());
     };
-    if let Some(nrf_uri) = nrf_uri {
-        note_udr_search(&nrf_uri, &json);
+    let mut groups: Vec<(BTreeSet<String>, Vec<ListedUdr>)> = Vec::new();
+    for udr in note_udr_search(&nrf_uri, &json) {
+        let data = udr.whose_data();
+        let udr = ListedUdr {
+            nf_instance_id: udr.nf_instance_id,
+            ep: udr.ep,
+        };
+        match groups.iter_mut().find(|(of, _)| *of == data) {
+            Some((_, udrs)) => udrs.push(udr),
+            None => groups.push((data, vec![udr])),
+        }
     }
-    Ok(json
-        .get("nfInstances")
-        .and_then(|v| v.as_array())
-        .map(|nfs| {
-            nfs.iter()
-                .filter_map(|nf| parse_instance_endpoint(nf, "nudr-dr"))
-                .collect()
-        })
-        .unwrap_or_default())
+    Ok(groups.into_iter().map(|(_, udrs)| udrs).collect())
 }
 
 /// Build a bounded-timeout SBI client for a discovered endpoint. Attaches an
@@ -3758,6 +3768,57 @@ mod tests {
         assert_eq!(taken([bsf("a", 1, 1), bsf("b", 2, 1)]), Some(1));
         assert_eq!(taken([bsf("b", 2, 1), bsf("a", 1, 1)]), Some(1));
         assert_eq!(taken([bsf("a", 1, 3), bsf("b", 2, 1)]), Some(2));
+    }
+
+    /// #3529: UDRs with the data of the same subscribers have one subscription.
+    #[test]
+    fn whose_data_a_udr_has_is_its_group_or_its_ranges_3529() {
+        use serde_json::json;
+        let of = |info: serde_json::Value| {
+            let mut udr = json!({"nfInstanceId": "a", "nfType": "UDR", "ipv4Addresses": ["192.0.2.1"],
+                "nfServices": [{"serviceName": "nudr-dr", "ipEndPoints": [{"port": 80}]}]});
+            for (name, value) in info.as_object().expect("an object") {
+                udr[name] = value.clone();
+            }
+            listed_udrs(&json!({ "nfInstances": [udr] }))[0].whose_data()
+        };
+        let range = |start: &str, end: &str| json!({"start": start, "end": end});
+        let supis = |ranges: serde_json::Value| of(json!({"udrInfo": {"supiRanges": ranges}}));
+        let (low, high) = (range("1", "4"), range("5", "8"));
+
+        let everybody = of(json!({}));
+        assert!(everybody.is_empty());
+        for info in [
+            json!({}),
+            json!({"supiRanges": []}),
+            json!({"supportedDataSets": ["POLICY"]}),
+        ] {
+            assert_eq!(of(json!({ "udrInfo": info })), everybody);
+        }
+        let g1 = of(json!({"udrInfo": {"groupId": "g1"}}));
+        assert_eq!(
+            g1,
+            of(json!({"udrInfo": {"groupId": "g1", "supiRanges": [low]}}))
+        );
+        assert_eq!(g1, of(json!({"udrInfoList": {"1": {"groupId": "g1"}}})));
+        let g2 = of(json!({"udrInfo": {"groupId": "g2"}}));
+        let both = of(json!({"udrInfoList": {"1": {"groupId": "g1"}, "2": {"groupId": "g2"}}}));
+        let first = supis(json!([low]));
+        assert_eq!(supis(json!([low, high])), supis(json!([high, low])));
+        let pattern = supis(json!([{"pattern": "^imsi-1$"}]));
+        let gpsis = of(json!({"udrInfo": {"gpsiRanges": [low]}}));
+        let all = [
+            everybody,
+            g1,
+            g2,
+            both,
+            first,
+            supis(json!([low, high])),
+            pattern,
+            gpsis,
+        ];
+        let different: BTreeSet<_> = all.iter().collect();
+        assert_eq!(different.len(), all.len(), "{all:?}");
     }
 
     /// #2862: the reason of a failed read or write is logged, and its URI names the UE.

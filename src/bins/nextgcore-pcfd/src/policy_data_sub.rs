@@ -1,4 +1,4 @@
-//! #1458: the PCF's UDR policy-data subscription (TS 29.519 §5.2.10, §5.2.11),
+//! #1458: the PCF's UDR policy-data subscriptions (TS 29.519 §5.2.10, §5.2.11),
 //! created and then kept alive by one maintainer task.
 //!
 //! Before #1458 the PCF subscribed once, at startup, and gave up on any failure. On
@@ -6,32 +6,41 @@
 //! after the PCF's discovery, and the PCF lost that race in 4 of 6 deploys. When it
 //! loses, no policy-data change reaches a live SM policy association (#299).
 //!
+//! # One for each part of the subscribers (#3529)
+//!
+//! A UDR group has the data of a specific set of SUPIs (TS 23.501 §3.1), and a UDR tells only of
+//! what it has. So there is one subscription in each UDR group that the NRF lists, and the UDRs
+//! of a group share it. UDRs that name no group are taken together when they have the same
+//! ranges of subscribers, or none ([`pcf_discover_udrs`]).
+//!
 //! # What the maintainer does
 //!
-//! - **Until it succeeds**, it discovers a UDR and POSTs the `PolicyDataSubscription`,
-//!   retrying with a backoff that doubles from [`BACKOFF_INITIAL`] to [`BACKOFF_MAX`]
-//!   and stays there. A UDR that is late, or an NRF that is late, is picked up at the
-//!   next attempt.
+//! - **A look** ([`look`]), every [`audit_interval`]: it discovers the UDRs. A group without a
+//!   subscription gets one. A subscription is kept while its UDR is listed anywhere in the
+//!   result (the NRF's order is not stable); when the NRF lists other UDRs and not this one, it
+//!   is DELETEd there, best effort, and its group, if it is still listed, gets a new one. Each
+//!   subscription that is kept is read with a GET (§5.2.11.3.3): a 404 means the UDR restarted
+//!   and lost it, as udrd does without a state file, so it subscribes again.
+//!   A failure to reach the NRF or the UDR leaves the subscription in place, because a
+//!   transient error is not evidence that it is gone.
+//! - **After a failure**, or when there is no UDR yet, the next look comes after a pause that
+//!   doubles from [`BACKOFF_INITIAL`] to [`BACKOFF_MAX`]. A UDR that is late, or an NRF that is
+//!   late, is picked up then. A group that fails does not hold up the others.
 //! - **Expiry** (TS 29.519 §5.4.2.10 `expiry`): when the UDR confirms an expiry time,
 //!   the subscription is renewed with a PUT on the individual resource (§5.2.11.3.1)
 //!   before it lapses. See [`renew_at`]. A 404 on that PUT means the UDR no longer
 //!   holds it, and a new one is created.
-//! - **UDR re-registration**: every [`audit_interval`] it checks two things. First, it
-//!   re-discovers the UDRs. While the subscription's UDR is listed anywhere in the
-//!   result it is kept (the NRF's order is not stable); when the NRF lists other UDRs
-//!   and not this one, the old subscription is DELETEd there, best effort, and a new
-//!   one is made. Second, it GETs the individual subscription
-//!   (§5.2.11.3.3): a 404 means the UDR restarted and lost it, as udrd does without a
-//!   state file, so it subscribes again.
-//!   A failure to reach the NRF or the UDR leaves the subscription in place, because a
-//!   transient error is not evidence that it is gone.
 //!
 //! # When the SCP does the discovery (#2931)
 //!
 //! The SCP finds the UDR for the POST, and the answer names it: renewal, audit and DELETE
 //! go there. When the SCP does not reach it, the SCP finds another UDR for the same request.
-//! That one has the subscription too, or says with a 404 that a new one is needed, so the audit
-//! asks the NRF nothing. A UDR that got the request and gave no answer is not gone.
+//! That one has the subscription too, or says with a 404 that a new one is needed. A UDR that got
+//! the request and gave no answer is not gone.
+//!
+//! How the subscribers are divided the PCF asks the NRF itself. With several groups the request
+//! names a UDR of the group to the SCP. If the NRF does not answer the PCF, or lists one group,
+//! the SCP chooses.
 //!
 //! # Off every request path
 //!
@@ -42,29 +51,32 @@
 //!
 //! # The notification URI's token (#1518)
 //!
-//! Each subscription gets its own [`CallbackToken`], minted by [`subscribe_once`]
+//! Each subscription gets its own [`CallbackToken`], minted for its POST
 //! and carried in its `notificationUri`
 //! (`{apiRoot}/npcf-callback/v1/policy-data-change-notify/{token}`). A renewal PUTs
 //! the same URI, so the token lives as long as the subscription; a new subscription
 //! (after a loss, an expiry or a UDR switch) gets a new one. The router acts on a
-//! notification only when [`admits_notification`] accepts its token: the held
-//! subscription's, or the one being created, whose POST may be answered after the
+//! notification only when [`admits_notification`] accepts its token: that of a held
+//! subscription, or of one being created, whose POST may be answered after the
 //! UDR's first notification is sent. Neither survives the subscription, so a
 //! previous subscription the UDR still holds (a failed DELETE) notifies into a 404.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nextgcore_sbi::callback_auth::CallbackToken;
 use nextgcore_sbi::datetime::{now_epoch_secs, rfc3339_to_epoch};
-use nextgcore_sbi::delegated::{delegates, Producer, Wanted};
+use nextgcore_sbi::delegated::{delegates, Factor, Producer, Wanted};
 use nextgcore_sbi::error::{SbiError, SbiResult};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::owner_binding::same_nf_instance_id;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::sbi_path::{
-    pcf_discover_endpoints, policy_data_notify_uri, policy_data_subscription_body, udr_send,
-    uri_path_only,
+    pcf_discover_udrs, policy_data_notify_uri, policy_data_subscription_body, udr_send,
+    uri_path_only, ListedUdr,
 };
 
 /// The first pause after a failed subscribe attempt.
@@ -90,12 +102,48 @@ pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// The most a renewal is moved ahead of the confirmed expiry, in seconds.
 const RENEW_LEAD_MAX_SECS: u64 = 60;
 
+/// Whom a subscription is made at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    udr: Producer,
+    /// The NF instance ID of the UDR, if it is a certain one.
+    nf_instance_id: Option<String>,
+}
+
+impl Target {
+    /// Any UDR that the SCP finds.
+    fn any() -> Self {
+        Self {
+            udr: Producer::Delegated(Wanted::new(NfType::Udr, SbiServiceType::NudrDr)),
+            nf_instance_id: None,
+        }
+    }
+
+    /// `udr`, for which the SCP is asked if it does the discovery.
+    fn at(udr: &ListedUdr, delegated: bool) -> Self {
+        let nf_instance_id = udr.nf_instance_id.clone();
+        let udr = if delegated {
+            let id = nf_instance_id.clone().unwrap_or_default();
+            let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
+            Producer::Delegated(wanted.with(Factor::TargetNfInstanceId, id))
+        } else {
+            udr.ep.clone().into()
+        };
+        Self {
+            udr,
+            nf_instance_id,
+        }
+    }
+}
+
 /// A subscription the UDR has confirmed.
 #[derive(Debug, Clone)]
 pub struct Subscription {
     /// The UDR the subscription was created at. Renewal, audit and DELETE go here,
     /// never to whichever UDR discovery happens to return at that moment.
     pub udr: Producer,
+    /// What was asked for to find it, and the NF instance ID of the UDR if it is known.
+    target: Target,
     /// The `Location` the UDR answered, or `None` if it gave none. Without a
     /// Location the subscription cannot be renewed or audited, only replaced when
     /// the UDR changes.
@@ -106,46 +154,97 @@ pub struct Subscription {
     pub granted_at: u64,
     /// The token in its `notificationUri` (#1518), kept across renewals.
     pub notify_token: CallbackToken,
+    /// The last renewal failed. The next look tries again.
+    renewal_failed: bool,
 }
 
-/// The subscription currently held, for shutdown and for tests.
-static CURRENT: Mutex<Option<Subscription>> = Mutex::new(None);
+impl Subscription {
+    /// Its UDR among `group`. An SCP can name the UDR in another way than its
+    /// profile does, so there the NF instance ID decides too.
+    fn udr_in<'g>(&self, group: &'g [ListedUdr], delegated: bool) -> Option<&'g ListedUdr> {
+        group.iter().find(|listed| {
+            let ids = (&self.target.nf_instance_id, &listed.nf_instance_id);
+            let same_id = matches!(ids, (Some(ours), Some(its)) if same_nf_instance_id(ours, its));
+            (delegated && same_id)
+                || matches!(&self.udr, Producer::At(host, port)
+                    if *host == listed.ep.host && *port == listed.ep.port)
+        })
+    }
 
-/// The subscription this PCF holds now, if any.
-pub fn current() -> Option<Subscription> {
-    CURRENT.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    fn is_due(&self) -> bool {
+        let due = |expiry| now_epoch_secs() >= renew_at(self.granted_at, expiry);
+        self.expiry.is_some_and(due)
+    }
+
+    fn is_over(&self) -> bool {
+        self.expiry.is_some_and(|expiry| now_epoch_secs() >= expiry)
+    }
 }
 
-/// The token of the subscription [`subscribe_once`] is creating (#1518): set before
-/// its POST, cleared when the attempt ends. The UDR may notify before it answers the
-/// POST, and that notification must not be lost.
-static CREATING: Mutex<Option<CallbackToken>> = Mutex::new(None);
-
-fn set_creating(token: Option<CallbackToken>) {
-    *CREATING.lock().unwrap_or_else(|p| p.into_inner()) = token;
+/// The subscriptions of this PCF.
+struct Subscriptions {
+    held: Vec<Subscription>,
+    /// The tokens of those being created (#1518): from before the POST to the end of the
+    /// attempt. The UDR may notify before it answers the POST, and that notification must not
+    /// be lost.
+    creating: Vec<CallbackToken>,
 }
 
-/// Record `sub` as the held subscription. Its creation, if it was being created,
-/// is over: its token is now admitted as the held one's.
-fn set_current(sub: Option<Subscription>) {
-    *CURRENT.lock().unwrap_or_else(|p| p.into_inner()) = sub;
-    set_creating(None);
+static SUBSCRIPTIONS: Mutex<Subscriptions> = Mutex::new(Subscriptions {
+    held: Vec::new(),
+    creating: Vec::new(),
+});
+
+fn subscriptions() -> MutexGuard<'static, Subscriptions> {
+    SUBSCRIPTIONS.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Whether `presented` is the token of the subscription this PCF holds or is
+/// The subscriptions this PCF holds now.
+pub fn held() -> Vec<Subscription> {
+    subscriptions().held.clone()
+}
+
+fn is_of<'a>(sub: &'a Subscription) -> impl Fn(&Subscription) -> bool + 'a {
+    |other| other.notify_token.matches(sub.notify_token.as_str())
+}
+
+/// Record what became of `sub`, if it is still held.
+fn update(sub: &Subscription) {
+    let mut all = subscriptions();
+    if let Some(held) = all.held.iter_mut().find(|held| is_of(sub)(held)) {
+        *held = sub.clone();
+    }
+}
+
+fn forget(sub: &Subscription) {
+    subscriptions().held.retain(|held| !is_of(sub)(held));
+}
+
+/// The token of a subscription while it is created.
+struct Creating(CallbackToken);
+
+impl Creating {
+    fn begin(token: CallbackToken) -> Self {
+        subscriptions().creating.push(token.clone());
+        Self(token)
+    }
+}
+
+impl Drop for Creating {
+    fn drop(&mut self) {
+        let mut all = subscriptions();
+        all.creating.retain(|token| !token.matches(self.0.as_str()));
+    }
+}
+
+/// Whether `presented` is the token of a subscription this PCF holds or is
 /// creating (#1518). Every policy-data notification is checked here, whatever
 /// admitted the request.
 pub fn admits_notification(presented: &str) -> bool {
-    let held = CURRENT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .is_some_and(|sub| sub.notify_token.matches(presented));
-    held || CREATING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .is_some_and(|token| token.matches(presented))
+    let all = subscriptions();
+    let held = all.held.iter().map(|sub| &sub.notify_token);
+    held.chain(&all.creating)
+        .any(|token| token.matches(presented))
 }
 
 /// The notification path of a token admitted for the life of the unit-test process,
@@ -154,8 +253,11 @@ pub fn admits_notification(presented: &str) -> bool {
 /// `tests/policy_data_subscription.rs`), so nothing replaces it.
 #[cfg(test)]
 pub(crate) fn test_notify_path() -> String {
-    let mut creating = CREATING.lock().unwrap_or_else(|p| p.into_inner());
-    let token = creating.get_or_insert_with(CallbackToken::mint);
+    let creating = &mut subscriptions().creating;
+    if creating.is_empty() {
+        creating.push(CallbackToken::mint());
+    }
+    let token = &creating[0];
     format!(
         "{}/{}",
         crate::sbi_path::POLICY_DATA_NOTIFY_PATH,
@@ -194,63 +296,34 @@ pub fn confirmed_expiry(body: Option<&str>) -> Option<u64> {
     rfc3339_to_epoch(json.get("expiry")?.as_str()?)
 }
 
-/// The outcome of one subscribe attempt.
-#[derive(Debug)]
-pub enum Attempt {
-    /// The UDR answered 201.
-    Subscribed(Subscription),
-    /// Nothing to subscribe to yet: no UDR registered, no NRF configured, or no
-    /// self identity to put in the notification URI.
-    NotYet(&'static str),
-    /// Discovery or the POST failed.
-    Failed(String),
-}
+const NO_UDR: &str = "no UDR discoverable";
 
-/// Discover a UDR and POST the policy-data subscription (TS 29.519 §5.2.10.3.1).
+/// POST the policy-data subscription (TS 29.519 §5.2.10.3.1) at `target`, and hold it. An error
+/// says why there is none.
 ///
-/// `stopping` is checked between the discovery and the POST, so a shutdown that
+/// `stopping` is checked before the POST, so a shutdown that
 /// arrives during a slow discovery never creates a subscription at the UDR that the
 /// PCF would then have no time to record and delete.
-pub async fn subscribe_once(stopping: &impl Fn() -> bool) -> Attempt {
+async fn subscribe(target: Target, stopping: &Stopping) -> Result<(), String> {
     let notify_token = CallbackToken::mint();
     let Some(notification_uri) = policy_data_notify_uri(&notify_token) else {
-        return Attempt::NotYet("no advertised SBI address for the notification URI");
-    };
-    // #1621 review M1: `pcf_discover_udrs` also remembers the UDR, with its NF
-    // instance id and validityPeriod, for the create path's reads when the NRF
-    // later fails or stops listing it.
-    let udr = if delegates() {
-        found_by_the_scp()
-    } else {
-        match crate::sbi_path::pcf_discover_udrs(DISCOVERY_TIMEOUT).await {
-            Ok(found) => match found.into_iter().next() {
-                Some(ep) => ep.into(),
-                None => return Attempt::NotYet(NO_UDR),
-            },
-            Err(e) => return Attempt::Failed(format!("UDR discovery failed: {e}")),
-        }
+        return Err("no advertised SBI address for the notification URI".to_string());
     };
     if stopping() {
-        return Attempt::NotYet("shutting down");
+        return Err("shutting down".to_string());
     }
     let request = with_subscription(
         SbiRequest::post("/nudr-dr/v2/policy-data/subs-to-notify"),
         &notification_uri,
     );
-    set_creating(Some(notify_token.clone()));
-    let resp = match udr_send(&udr, request).await {
+    let _creating = Creating::begin(notify_token.clone());
+    let resp = match udr_send(&target.udr, request).await {
         Ok(resp) => resp,
-        Err(e) => {
-            set_creating(None);
-            if let SbiError::NoProducer(_) = e {
-                return Attempt::NotYet(NO_UDR);
-            }
-            return Attempt::Failed(format!("POST subs-to-notify failed: {e}"));
-        }
+        Err(SbiError::NoProducer(_)) => return Err(NO_UDR.to_string()),
+        Err(e) => return Err(format!("POST subs-to-notify failed: {e}")),
     };
     if resp.status != 201 {
-        set_creating(None);
-        return Attempt::Failed(format!("the UDR answered {} to the subscribe", resp.status));
+        return Err(format!("the UDR answered {} to the subscribe", resp.status));
     }
     let resource = resp
         .http
@@ -266,19 +339,20 @@ pub async fn subscribe_once(stopping: &impl Fn() -> bool) -> Attempt {
         resource.as_deref().unwrap_or("<no Location>"),
         expiry.map_or("none".to_string(), |e| e.to_string()),
     );
-    Attempt::Subscribed(Subscription {
-        udr: udr.of_answer(&resp),
+    let nf_instance_id = target.nf_instance_id;
+    subscriptions().held.push(Subscription {
+        udr: target.udr.of_answer(&resp),
+        target: Target {
+            udr: target.udr,
+            nf_instance_id: nf_instance_id.or_else(|| resp.http.producer_nf_instance_id()),
+        },
         resource,
         expiry,
         granted_at: now_epoch_secs(),
         notify_token,
-    })
-}
-
-const NO_UDR: &str = "no UDR discoverable";
-
-fn found_by_the_scp() -> Producer {
-    Producer::Delegated(Wanted::new(NfType::Udr, SbiServiceType::NudrDr))
+        renewal_failed: false,
+    });
+    Ok(())
 }
 
 fn with_subscription(request: SbiRequest, notification_uri: &str) -> SbiRequest {
@@ -286,12 +360,12 @@ fn with_subscription(request: SbiRequest, notification_uri: &str) -> SbiRequest 
     request.with_body(body.to_string(), "application/json")
 }
 
-/// Send `request` for a subscription at `udr`. When the SCP does the discovery and does not
-/// reach this UDR, it finds another one.
-async fn send(udr: &Producer, request: SbiRequest) -> SbiResult<SbiResponse> {
-    match udr_send(udr, request.clone()).await {
+/// Send `request` for `sub` to its UDR. When the SCP does the discovery and does not
+/// reach this UDR, it finds one anew.
+async fn send(sub: &Subscription, request: SbiRequest) -> SbiResult<SbiResponse> {
+    match udr_send(&sub.udr, request.clone()).await {
         Err(SbiError::TargetNotReached(_)) if delegates() => {
-            udr_send(&found_by_the_scp(), request).await
+            udr_send(&sub.target.udr, request).await
         }
         answer => answer,
     }
@@ -302,7 +376,7 @@ async fn send(udr: &Producer, request: SbiRequest) -> SbiResult<SbiResponse> {
 pub enum Check {
     /// Still held; the expiry the UDR now confirms (renewal) or the one we had (audit).
     Held(Option<u64>),
-    /// Gone, or held by a UDR that is no longer the registered one: subscribe again.
+    /// Gone: subscribe again.
     Lost(String),
     /// The check itself failed; keep the subscription and look again later.
     Unknown(String),
@@ -319,7 +393,7 @@ pub async fn renew(sub: &Subscription) -> Check {
         return Check::Unknown("no advertised SBI address".into());
     };
     let request = with_subscription(SbiRequest::put(uri_path_only(resource)), &notification_uri);
-    match send(&sub.udr, request).await {
+    match send(sub, request).await {
         Ok(resp) if resp.status == 200 => {
             Check::Held(confirmed_expiry(resp.http.content.as_deref()))
         }
@@ -336,35 +410,12 @@ pub async fn renew(sub: &Subscription) -> Check {
     }
 }
 
-/// Check that `sub` is still the live one: its UDR is still registered, and still
-/// holds it (TS 29.519 §5.2.11.3.3).
-///
-/// "Still registered" means *listed anywhere* in the discovery result, not listed
-/// first: the NRF's order is not stable, and treating a reordering as a switch made
-/// the PCF subscribe again at every audit (#1458 review). Only when the NRF lists
-/// UDRs and this one is not among them has the UDR been replaced; the old
-/// subscription is then deleted, best effort, before a new one is made.
+/// Check that the UDR still holds `sub` (TS 29.519 §5.2.11.3.3).
 pub async fn audit(sub: &Subscription) -> Check {
-    if let (Producer::At(host, port), false) = (&sub.udr, delegates()) {
-        match pcf_discover_endpoints("UDR", "nudr-dr", DISCOVERY_TIMEOUT).await {
-            Ok(found)
-                if !found.is_empty()
-                    && !found.iter().any(|ep| ep.host == *host && ep.port == *port) =>
-            {
-                delete_at(sub).await;
-                return Check::Lost(format!(
-                    "UDR {host}:{port} is no longer registered ({} other UDR(s) are)",
-                    found.len()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => return Check::Unknown(format!("UDR discovery failed: {e}")),
-        }
-    }
     let Some(resource) = sub.resource.as_deref() else {
         return Check::Held(sub.expiry);
     };
-    match send(&sub.udr, SbiRequest::get(uri_path_only(resource))).await {
+    match send(sub, SbiRequest::get(uri_path_only(resource))).await {
         Ok(resp) if resp.status == 200 => Check::Held(sub.expiry),
         Ok(resp) if resp.status == 404 => Check::Lost("the UDR no longer holds it".into()),
         Ok(resp) => Check::Unknown(format!("the UDR answered {} to the audit", resp.status)),
@@ -372,156 +423,246 @@ pub async fn audit(sub: &Subscription) -> Check {
     }
 }
 
-/// Sleep for `pause`, returning `true` early once `stopping()` holds.
-async fn wait_or_stop(pause: Duration, stopping: &impl Fn() -> bool) -> bool {
-    let until = tokio::time::Instant::now() + pause;
-    loop {
-        if stopping() {
-            return true;
+/// Whether the PCF is shutting down.
+pub type Stopping = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Run all of `work` at once, and give the reasons of those that failed.
+async fn all_of(work: impl IntoIterator<Item = BoxedWork>) -> Result<(), String> {
+    let mut running: JoinSet<Result<(), String>> = work.into_iter().collect();
+    let mut failed = Vec::new();
+    while let Some(done) = running.join_next().await {
+        if let Err(why) = done.unwrap_or_else(|e| Err(e.to_string())) {
+            failed.push(why);
         }
-        let now = tokio::time::Instant::now();
+    }
+    failed.sort();
+    match failed.is_empty() {
+        true => Ok(()),
+        false => Err(failed.join("; ")),
+    }
+}
+
+type BoxedWork = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>;
+
+/// `sub` was checked and the check failed for the reason `why`. Past its expiry with no
+/// confirmed renewal, the subscription is gone whatever the reason.
+fn not_checked(sub: &Subscription, why: String) -> Result<(), String> {
+    if sub.is_over() {
+        log::warn!("UDR policy-data subscription expired unrenewed ({why})");
+        forget(sub);
+    }
+    Err(why)
+}
+
+/// Renew each subscription that is due. An error when it is not known whether one is renewed.
+/// One that is lost is not held any more.
+async fn renew_those_due() -> Result<(), String> {
+    let due = held().into_iter().filter(Subscription::is_due);
+    all_of(due.map(|mut sub| -> BoxedWork {
+        Box::pin(async move {
+            match renew(&sub).await {
+                Check::Held(expiry) => {
+                    log::debug!("UDR policy-data subscription renewed (expiry {expiry:?})");
+                    sub.expiry = expiry;
+                    sub.granted_at = now_epoch_secs();
+                    sub.renewal_failed = false;
+                    update(&sub);
+                    Ok(())
+                }
+                Check::Lost(why) => {
+                    log::warn!("UDR policy-data subscription lost ({why}); subscribing again");
+                    forget(&sub);
+                    Ok(())
+                }
+                Check::Unknown(why) => {
+                    sub.renewal_failed = true;
+                    update(&sub);
+                    not_checked(&sub, why)
+                }
+            }
+        })
+    }))
+    .await
+}
+
+/// Keep `kept`, the subscription in one part of the subscribers, or make one at `target`. An
+/// error when there is none in the end, or the check failed.
+async fn keep_one(
+    kept: Option<Subscription>,
+    target: Option<Target>,
+    stopping: Stopping,
+) -> Result<(), String> {
+    if let Some(sub) = kept {
+        match audit(&sub).await {
+            Check::Held(_) => return Ok(()),
+            Check::Unknown(why) => return not_checked(&sub, why),
+            Check::Lost(why) => {
+                log::warn!("UDR policy-data subscription lost ({why}); subscribing again");
+                forget(&sub);
+            }
+        }
+    }
+    match target {
+        Some(target) => subscribe(target, &stopping).await,
+        None => Err(NO_UDR.to_string()),
+    }
+}
+
+/// Discover the UDRs, make the subscriptions that are missing, end those whose UDR is not
+/// registered any more, and check the others. An error says what could not be done now.
+pub async fn look(stopping: &Stopping) -> Result<(), String> {
+    let delegated = delegates();
+    let groups = match pcf_discover_udrs(DISCOVERY_TIMEOUT).await {
+        Ok(groups) => groups,
+        // The SCP can find a UDR without this answer.
+        Err(why) if delegated => {
+            log::debug!("policy-data subscription: UDR discovery failed: {why}");
+            Vec::new()
+        }
+        Err(why) => return Err(format!("UDR discovery failed: {why}")),
+    };
+    if stopping() {
+        return Err("shutting down".to_string());
+    }
+    let mut unmatched = held();
+    let mut work: Vec<BoxedWork> = Vec::new();
+    // With one group, the SCP may choose the UDR, and any of them has the subscription.
+    let any = delegated && groups.len() <= 1 && unmatched.len() <= 1;
+    if groups.is_empty() || any {
+        // Nothing says that a UDR is gone.
+        let target = || delegated.then(Target::any);
+        if unmatched.is_empty() {
+            work.push(Box::pin(keep_one(None, target(), stopping.clone())));
+        }
+        for sub in unmatched {
+            work.push(Box::pin(keep_one(Some(sub), target(), stopping.clone())));
+        }
+        return all_of(work).await;
+    }
+    for group in &groups {
+        let target = group.first().map(|udr| Target::at(udr, delegated));
+        let found = unmatched
+            .iter()
+            .enumerate()
+            .find_map(|(at, sub)| Some((at, sub.udr_in(group, delegated)?)));
+        let kept = found.map(|(at, udr)| {
+            let mut sub = unmatched.swap_remove(at);
+            // Not any UDR any more, when the SCP looks for it anew.
+            sub.target = Target::at(udr, delegated);
+            update(&sub);
+            sub
+        });
+        work.push(Box::pin(keep_one(kept, target, stopping.clone())));
+    }
+    // First the ends: a UDR that is still up sends no second copy of a notification.
+    let ends = unmatched.into_iter().map(|sub| -> BoxedWork {
+        Box::pin(async move {
+            log::warn!(
+                "the UDR of a policy-data subscription is no longer registered for it; the \
+                 subscription is ended"
+            );
+            delete_at(&sub).await;
+            forget(&sub);
+            Ok(())
+        })
+    });
+    all_of(ends).await?;
+    all_of(work).await
+}
+
+/// Sleep for `pause`, returning early once `stopping()` holds.
+async fn wait_or_stop(pause: Duration, stopping: &Stopping) {
+    let until = Instant::now() + pause;
+    while !stopping() {
+        let now = Instant::now();
         if now >= until {
-            return false;
+            return;
         }
         tokio::time::sleep((until - now).min(STOP_POLL)).await;
     }
 }
 
-/// The pause before the next look at a held subscription: the audit interval, or
-/// less when the renewal is due sooner.
-fn pause_for(sub: &Subscription, audit: Duration) -> Duration {
-    match sub.expiry {
-        Some(expiry) => {
-            let due = renew_at(sub.granted_at, expiry);
-            let now = now_epoch_secs();
-            audit.min(Duration::from_secs(due.saturating_sub(now)))
-        }
-        None => audit,
-    }
+/// The time to the next renewal. One that failed is tried again with the next look.
+fn until_a_renewal() -> Option<Duration> {
+    let all = subscriptions();
+    let waiting = all.held.iter().filter(|sub| !sub.renewal_failed);
+    let due = waiting.filter_map(|sub| Some(renew_at(sub.granted_at, sub.expiry?)));
+    let secs = due.min()?.saturating_sub(now_epoch_secs());
+    Some(Duration::from_secs(secs).max(STOP_POLL))
 }
 
-/// Log a failed subscribe attempt and wait out the backoff. Loud once, then quiet:
-/// a UDR that takes minutes to appear would otherwise fill the log. `true` when
-/// shutdown was requested during the wait.
-async fn retry_after_failure(
-    why: &str,
-    failures: u32,
-    backoff: &mut Duration,
-    stopping: &impl Fn() -> bool,
-) -> bool {
-    if failures == 1 {
-        log::warn!(
-            "UDR policy-data subscription not created ({why}); retrying with backoff up to \
-             {}s. Until it is, an operator's policy-data edit reaches no live SM policy \
-             association (#299).",
-            BACKOFF_MAX.as_secs()
-        );
-    } else {
-        log::debug!("UDR policy-data subscribe attempt {failures}: {why}");
-    }
-    let stop = wait_or_stop(*backoff, stopping).await;
-    *backoff = next_backoff(*backoff);
-    stop
-}
-
-/// Subscribe, then keep the subscription alive, until `stopping()` holds.
-pub async fn maintain(stopping: impl Fn() -> bool) {
+/// Subscribe, then keep the subscriptions alive, until `stopping()` holds.
+pub async fn maintain(stopping: Stopping) {
     let audit_every = audit_interval();
     let mut backoff = BACKOFF_INITIAL;
     let mut failures: u32 = 0;
-    loop {
+    let mut look_at = Instant::now();
+    while !stopping() {
+        let before = held().len();
+        let mut outcome = renew_those_due().await;
+        let lost_one = held().len() < before;
+        let looking = (lost_one || Instant::now() >= look_at) && !stopping();
+        if looking {
+            outcome = look(&stopping).await.and(outcome);
+        }
         if stopping() {
             return;
         }
-        let Some(mut sub) = current() else {
-            let stop = match subscribe_once(&stopping).await {
-                Attempt::Subscribed(sub) => {
-                    if failures > 0 {
-                        log::info!(
-                            "UDR policy-data subscription created after {failures} failed \
-                             attempt(s)"
-                        );
-                    }
-                    failures = 0;
-                    backoff = BACKOFF_INITIAL;
-                    let pause = pause_for(&sub, audit_every);
-                    set_current(Some(sub));
-                    wait_or_stop(pause, &stopping).await
+        match outcome {
+            Ok(()) if looking => {
+                if failures > 0 {
+                    log::info!(
+                        "UDR policy-data subscriptions in place after {failures} failed attempt(s)"
+                    );
                 }
-                Attempt::NotYet(why) => {
-                    failures += 1;
-                    retry_after_failure(why, failures, &mut backoff, &stopping).await
-                }
-                Attempt::Failed(why) => {
-                    failures += 1;
-                    retry_after_failure(&why, failures, &mut backoff, &stopping).await
-                }
-            };
-            if stop {
-                return;
-            }
-            continue;
-        };
-
-        let now = now_epoch_secs();
-        let renewing = sub
-            .expiry
-            .is_some_and(|expiry| now >= renew_at(sub.granted_at, expiry));
-        let check = if renewing {
-            renew(&sub).await
-        } else {
-            audit(&sub).await
-        };
-        let pause = match check {
-            Check::Held(expiry) => {
-                if renewing {
-                    log::debug!("UDR policy-data subscription renewed (expiry {expiry:?})");
-                    sub.expiry = expiry;
-                    sub.granted_at = now_epoch_secs();
-                    set_current(Some(sub.clone()));
-                }
+                failures = 0;
                 backoff = BACKOFF_INITIAL;
-                pause_for(&sub, audit_every)
+                look_at = Instant::now() + audit_every;
             }
-            Check::Lost(why) => {
-                log::warn!("UDR policy-data subscription lost ({why}); subscribing again");
-                set_current(None);
-                continue;
-            }
-            Check::Unknown(why) => {
-                // Past its expiry with no confirmed renewal, the subscription is gone
-                // whatever the reason the renewal failed.
-                if sub.expiry.is_some_and(|expiry| now_epoch_secs() >= expiry) {
-                    log::warn!("UDR policy-data subscription expired unrenewed ({why})");
-                    set_current(None);
-                    continue;
+            Ok(()) => {}
+            // Loud once, then quiet: a UDR that takes minutes to appear would otherwise fill
+            // the log.
+            Err(why) => {
+                failures += 1;
+                if failures == 1 {
+                    log::warn!(
+                        "UDR policy-data subscriptions not complete ({why}); retrying with \
+                         backoff up to {}s. Until they are, an operator's policy-data edit may \
+                         reach no live SM policy association (#299).",
+                        BACKOFF_MAX.as_secs()
+                    );
+                } else {
+                    log::debug!("UDR policy-data subscriptions, attempt {failures}: {why}");
                 }
-                log::debug!("UDR policy-data subscription check inconclusive: {why}");
-                // The backoff, not the renewal time: a renewal that is already due
-                // would otherwise be retried in a tight loop.
-                let pause = backoff.min(audit_every);
+                let pause = match held().is_empty() {
+                    true => backoff,
+                    false => backoff.min(audit_every),
+                };
+                look_at = Instant::now() + pause;
                 backoff = next_backoff(backoff);
-                pause
             }
-        };
-        if wait_or_stop(pause, &stopping).await {
-            return;
         }
+        let to_look = look_at.saturating_duration_since(Instant::now());
+        let pause = until_a_renewal().map_or(to_look, |renewal| renewal.min(to_look));
+        wait_or_stop(pause, &stopping).await;
     }
 }
 
 /// Spawn [`maintain`] on the current runtime.
 pub fn spawn(stopping: impl Fn() -> bool + Send + Sync + 'static) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move { maintain(stopping).await })
+    tokio::spawn(maintain(Arc::new(stopping)))
 }
 
-/// Delete the held subscription at the UDR it was made at (#299), at shutdown.
+/// Delete the held subscriptions at the UDRs they were made at (#299), at shutdown.
 pub async fn unsubscribe() {
-    let Some(sub) = current() else {
-        return;
-    };
-    set_current(None);
-    delete_at(&sub).await;
+    let ending = std::mem::take(&mut subscriptions().held);
+    let ends = ending.into_iter().map(|sub| -> BoxedWork {
+        Box::pin(async move {
+            delete_at(&sub).await;
+            Ok(())
+        })
+    });
+    let _ = all_of(ends).await;
 }
 
 /// DELETE `sub` at its own UDR (TS 29.519 §5.2.11.3.2), bounded as every UDR request.
@@ -535,7 +676,7 @@ async fn delete_at(sub: &Subscription) {
         return;
     };
     let path = uri_path_only(resource);
-    match send(&sub.udr, SbiRequest::delete(path.clone())).await {
+    match send(sub, SbiRequest::delete(path.clone())).await {
         // 404: the UDR does not have it, which is what is wanted.
         Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 => {
             log::info!("Policy-data subscription {resource} deleted");

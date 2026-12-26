@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use nextgcore_pcfd::policy_data_sub::{audit, renew, subscribe_once, Attempt, Check};
+use nextgcore_pcfd::policy_data_sub::{audit, held, look, renew, unsubscribe, Check, Stopping};
 use nextgcore_pcfd::sbi_path::{
     forget_udr, pcf_self_info_set, pcf_udr_am_policy_data, pcf_udr_change_ue_policy_set,
     DocumentChange, PcfSelfInfo, UdrError,
@@ -257,23 +257,24 @@ async fn policies_are_read_at_the_udr_that_the_scp_finds(scp: &Peer, nrf: &Peer)
     assert_eq!(scp.got(), [get, put_to]);
 }
 
+fn created(id: &str) -> SbiResponse {
+    from_udr(201)
+        .with_header("Location", format!("{UDR}{SUBSCRIPTIONS}/{id}"))
+        .with_body("{}", "application/json")
+}
+
 async fn a_subscription_stays_at_its_udr(scp: &Peer, nrf: &Peer) {
+    let running: Stopping = Arc::new(|| false);
+    // The NRF does not answer the PCF. The SCP may find a UDR all the same.
     nrf.answers([]);
     scp.answers([no_udr()]);
-    let none = subscribe_once(&|| false).await;
-    assert!(matches!(none, Attempt::NotYet(_)), "{none:?}");
+    assert!(look(&running).await.is_err());
+    assert!(held().is_empty());
 
     let path = format!("{SUBSCRIPTIONS}/7");
-    let created = || {
-        SbiResponse::with_status(201)
-            .with_header("Location", format!("{UDR}{path}"))
-            .with_body("{}", "application/json")
-    };
-    scp.answers([created(), from_udr(204), from_udr(200)]);
-    let subscription = match subscribe_once(&|| false).await {
-        Attempt::Subscribed(subscription) => subscription,
-        other => panic!("{other:?}"),
-    };
+    scp.answers([created("7"), from_udr(204), from_udr(200)]);
+    assert_eq!(look(&running).await, Ok(()));
+    let subscription = held().pop().expect("a subscription");
     assert_eq!(renew(&subscription).await, Check::Held(None));
     assert_eq!(audit(&subscription).await, Check::Held(None));
     let at_udr = |method: &str| sent(method, &path, Some(UDR));
@@ -310,7 +311,88 @@ async fn a_subscription_stays_at_its_udr(scp: &Peer, nrf: &Peer) {
         assert!(matches!(unknown, Check::Unknown(_)), "{unknown:?}");
         assert_eq!(scp.got(), [at_udr("PUT")]);
     }
-    assert!(lock(&nrf.got).is_empty(), "the PCF discovers no UDR");
+}
+
+/// A UDR of the group `group` at the NRF.
+fn of_group(id: &str, host: &str, group: &str) -> serde_json::Value {
+    serde_json::json!({
+        "nfInstanceId": id, "nfType": "UDR", "nfStatus": "REGISTERED", "fqdn": host,
+        "nfServices": [{"serviceName": "nudr-dr", "scheme": "http",
+                        "ipEndPoints": [{"port": 81}]}],
+        "udrInfo": {"groupId": group},
+    })
+}
+
+/// #3529: with several UDR groups the PCF names a UDR of each group to the SCP.
+async fn each_group_is_named_to_the_scp(scp: &Peer, nrf: &Peer) {
+    let running: Stopping = Arc::new(|| false);
+    let found = |udrs: Vec<serde_json::Value>| {
+        let found = serde_json::json!({ "validityPeriod": 3600, "nfInstances": udrs });
+        SbiResponse::ok().with_body(found.to_string(), "application/json")
+    };
+    let other_id = "29310000-0000-4000-8000-00000000000e";
+    let first = || of_group(UDR_ID, "a-by-another-name.invalid", "g1");
+    let second = || of_group(other_id, "udr-b.invalid", "g2");
+    let named = || -> Vec<(String, Option<String>)> {
+        let got = lock(&scp.got);
+        let header = |r: &SbiRequest, name: &str| r.http.get_header(name).cloned();
+        let id = "3gpp-Sbi-Discovery-target-nf-instance-id";
+        got.iter()
+            .map(|r| (r.header.method.clone(), header(r, id)))
+            .collect()
+    };
+    let line = |method: &str, id: Option<&str>| (method.to_string(), id.map(str::to_string));
+
+    // One group: when the SCP does not reach the UDR, it goes on to choose any.
+    nrf.answers([found(vec![first()])]);
+    scp.answers([udr_is_down(), from_udr(200)]);
+    assert_eq!(look(&running).await, Ok(()));
+    assert_eq!(named(), [line("GET", None), line("GET", None)]);
+    let kept = held().pop().expect("the one from before");
+
+    // Two: the one of before is at a UDR of the first, by its ID. The second gets its own.
+    nrf.answers([found(vec![first(), second()])]);
+    scp.answers([from_udr(200), from_udr(200)]);
+    let looked = look(&running).await;
+    assert!(looked.is_err(), "200 is no answer to a POST");
+    let mut got = named();
+    got.sort();
+    assert_eq!(got, [line("GET", None), line("POST", Some(other_id))]);
+    assert_eq!(held().len(), 1);
+    let of_the_other = SbiResponse::with_status(201)
+        .with_header("3gpp-Sbi-Target-apiRoot", "http://udr-b.invalid:81")
+        .with_header("Location", format!("{SUBSCRIPTIONS}/8"))
+        .with_body("{}", "application/json");
+    // The two come in any order. For the check of the first a 201 says nothing, so it stays.
+    nrf.answers([found(vec![first(), second()])]);
+    scp.answers([of_the_other.clone(), of_the_other]);
+    let _ = look(&running).await;
+    let all = held();
+    assert_eq!(all.len(), 2);
+    let first_one = all.iter().find(|sub| sub.resource == kept.resource);
+    let first_one = first_one.expect("still held");
+    assert!(first_one.notify_token.matches(kept.notify_token.as_str()));
+
+    // The SCP does not reach the UDR: it looks for the same one, not for any.
+    scp.answers([udr_is_down(), from_udr(200)]);
+    assert_eq!(audit(first_one).await, Check::Held(None));
+    assert_eq!(named(), [line("GET", None), line("GET", Some(UDR_ID))]);
+
+    // The NRF does not answer: nothing says that a group is gone.
+    nrf.answers([]);
+    scp.answers([from_udr(200), from_udr(200)]);
+    assert_eq!(look(&running).await, Ok(()));
+    assert_eq!(held().len(), 2);
+
+    // One group is left.
+    nrf.answers([found(vec![second()])]);
+    scp.answers([from_udr(204), from_udr(200)]);
+    assert_eq!(look(&running).await, Ok(()));
+    assert_eq!(named(), [line("DELETE", None), line("GET", None)]);
+    assert_eq!(held().len(), 1);
+    scp.answers([from_udr(204)]);
+    unsubscribe().await;
+    assert!(held().is_empty());
 }
 
 async fn the_scp_finds_the_udr() {
@@ -333,6 +415,7 @@ async fn the_scp_finds_the_udr() {
 
     policies_are_read_at_the_udr_that_the_scp_finds(&scp, &nrf).await;
     a_subscription_stays_at_its_udr(&scp, &nrf).await;
+    each_group_is_named_to_the_scp(&scp, &nrf).await;
 }
 
 #[tokio::test]
