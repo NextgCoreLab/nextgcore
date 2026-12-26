@@ -928,15 +928,15 @@ fn with_canonical_path(mut request: SbiRequest) -> Result<SbiRequest, Box<SbiRes
     if required_resource_scope(method, &uri) != required_resource_scope(method, sent) {
         return Err(refused("The name of a resource is percent-encoded"));
     }
-    let checked = UriComponents::parse(sent);
-    let served = UriComponents::parse(&uri);
+    let checked = UriComponents::of_received(sent);
+    let served = UriComponents::of_received(&uri);
     if (&checked.api_name, &checked.api_version) != (&served.api_name, &served.api_version) {
         return Err(refused(
             "The service name or the version is percent-encoded",
         ));
     }
     request.header.uri = uri;
-    request.header.decompose_uri();
+    request.header.decompose_received();
     Ok(request)
 }
 
@@ -10657,12 +10657,13 @@ udr:
         assert_eq!(header.service_name.as_deref(), Some("nudr-dr"));
         assert_eq!(header.api_version.as_deref(), Some("v2"));
         assert_eq!(header.resource, ["policy-data", "ues", "a:b", "am-data"]);
-        // No segment behind them turns into the version by its decoding.
-        for uri in [
-            "/nudr-dr/a/ues/%761",
-            "/nudr-dr/%762/ues",
-            "/nudr%2Ddr/v2/ues",
-        ] {
+        // The first two segments name the service and the version, whatever the others say.
+        let request = SbiRequest::get("/nudr-dr/a/ues/%761");
+        let header = with_canonical_path(request).expect("served").header;
+        assert_eq!(header.service_name.as_deref(), Some("nudr-dr"));
+        assert_eq!(header.api_version, None);
+        assert_eq!(header.resource, ["a", "ues", "v1"]);
+        for uri in ["/nudr-dr/%762/ues", "/nudr%2Ddr/v2/ues"] {
             assert!(read("GET", uri.into()).is_err(), "{uri}");
         }
     }
