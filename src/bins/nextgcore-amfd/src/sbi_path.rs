@@ -6,6 +6,7 @@ use base64::Engine;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::constants::content_type;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
 
 use crate::context::{AmfSess, AmfUe, RanUe};
@@ -2699,6 +2700,28 @@ pub(crate) fn peer_client(nf: nextgcore_sbi::types::NfType, host: &str, port: u1
     crate::attach_oauth2(capped_client(host, port, max_response_body_for(nf)), nf)
 }
 
+/// [`peer_client`] for a `producer`, which may be one that the SCP finds (#2931).
+pub(crate) fn producer_client(producer: &Producer, nf: nextgcore_sbi::types::NfType) -> SbiClient {
+    match producer {
+        Producer::At(host, port) => peer_client(nf, host, *port),
+        Producer::Delegated(wanted) => {
+            // The host is not used.
+            let config = nextgcore_sbi::security::sbi_peer_client_config("producer.invalid", 0)
+                .with_max_response_body(max_response_body_for(nf));
+            crate::attach_oauth2(SbiClient::delegated_with(config, wanted.clone()), nf)
+        }
+    }
+}
+
+/// Where the producer is that gave `response`: `None` when the SCP found it and does not
+/// name it.
+fn answered_at(producer: &Producer, response: &SbiResponse) -> Option<(String, u16)> {
+    match producer.of_answer(response) {
+        Producer::At(host, port) => Some((host, port)),
+        Producer::Delegated(_) => None,
+    }
+}
+
 /// An SMF client: the peer's SBI profile, OAuth2 when configured, and response
 /// bodies capped at [`MAX_SMF_RESPONSE_BODY`] (#1636).
 fn smf_client(smf_host: &str, smf_port: u16) -> SbiClient {
@@ -3168,35 +3191,26 @@ pub struct AusfAuthResponse {
     pub auth_ctx_id: String,
 }
 
-/// Call AUSF to authenticate UE (POST /nausf-auth/v1/ue-authentications)
-pub async fn call_ausf_authenticate(
-    ausf_host: &str,
-    ausf_port: u16,
-    suci: &str,
-    serving_network_name: &str,
-) -> SbiResult<AusfAuthentication> {
-    call_ausf_authenticate_with_resync(ausf_host, ausf_port, suci, serving_network_name, None).await
-}
-
 /// Call AUSF to authenticate UE with optional resynchronization info
 /// (POST /nausf-auth/v1/ue-authentications with resynchronizationInfo,
 /// TS 29.509 Section 5.2.2.2.2 / TS 24.501 Section 5.4.1.3.7 case e: SQN failure).
 ///
 /// `resync` carries (RAND, AUTS) from the UE's Authentication Failure
 /// (cause #21 "synch failure", Authentication failure parameter IE).
+///
+/// Also returns the AUSF that answered: only that one can go on with the authentication.
 pub async fn call_ausf_authenticate_with_resync(
-    ausf_host: &str,
-    ausf_port: u16,
+    ausf: &Producer,
     suci: &str,
     serving_network_name: &str,
     resync: Option<([u8; 16], [u8; 14])>,
-) -> SbiResult<AusfAuthentication> {
+) -> SbiResult<(AusfAuthentication, (String, u16))> {
     log::info!(
-        "Calling AUSF authenticate: {ausf_host}:{ausf_port}, SUCI={suci}, SNN={serving_network_name}, resync={}",
+        "Calling AUSF authenticate: {ausf:?}, SUCI={suci}, SNN={serving_network_name}, resync={}",
         resync.is_some()
     );
 
-    let client = peer_client(nextgcore_sbi::types::NfType::Ausf, ausf_host, ausf_port);
+    let client = producer_client(ausf, nextgcore_sbi::types::NfType::Ausf);
 
     let mut body = serde_json::json!({
         "supiOrSuci": suci,
@@ -3217,6 +3231,9 @@ pub async fn call_ausf_authenticate_with_resync(
     if !response.is_success() {
         return Err(peer_status("AUSF", &response));
     }
+    let ausf = answered_at(ausf, &response).ok_or_else(|| {
+        SbiError::ResponseParseError("the SCP does not name the AUSF that answered".to_string())
+    })?;
 
     let response_body: serde_json::Value = match &response.http.content {
         Some(content) => serde_json::from_str(content)
@@ -3249,10 +3266,11 @@ pub async fn call_ausf_authenticate_with_resync(
                 request[1],
                 request.len()
             );
-            return Ok(AusfAuthentication::Eap(EapSession {
+            let session = EapSession {
                 auth_ctx_id,
                 request,
-            }));
+            };
+            return Ok((AusfAuthentication::Eap(session), ausf));
         }
         Some(other) => {
             return Err(SbiError::ResponseParseError(format!(
@@ -3279,12 +3297,13 @@ pub async fn call_ausf_authenticate_with_resync(
     // Authentication vector material (RAND, AUTN) is never logged, not even a prefix.
     log::info!("AUSF auth response: ctx_id={auth_ctx_id}");
 
-    Ok(AusfAuthentication::Aka(AusfAuthResponse {
+    let vector = AusfAuthResponse {
         rand,
         autn,
         hxres_star,
         auth_ctx_id,
-    }))
+    };
+    Ok((AusfAuthentication::Aka(vector), ausf))
 }
 
 /// The EAP codes (RFC 3748 §4).
@@ -3620,6 +3639,42 @@ pub async fn resolve_nf_endpoint_async(service_type: SbiServiceType) -> SbiResul
         .and_then(|p| p.parse().ok())
         .unwrap_or(default_port);
     Ok((host, port))
+}
+
+/// A producer of `service` when the SCP does the discovery (#2931) and `service` is one that
+/// this AMF leaves to it; `None` when the AMF selects the producer itself.
+pub(crate) fn found_by_the_scp(service: SbiServiceType) -> Option<Producer> {
+    use nextgcore_sbi::types::{NfType, SbiServiceType as Service};
+    let (nf, service) = match service {
+        SbiServiceType::NausfAuth => (NfType::Ausf, Service::NausfAuth),
+        SbiServiceType::NudmUecm => (NfType::Udm, Service::NudmUecm),
+        SbiServiceType::NudmSdm => (NfType::Udm, Service::NudmSdm),
+        SbiServiceType::NnssfNsselection => (NfType::Nssf, Service::NnssfNsselection),
+        _ => return None,
+    };
+    nextgcore_sbi::delegated::delegates().then(|| {
+        // The SCP is told who asks, also when this AMF registers with no NRF.
+        nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Amf);
+        Producer::Delegated(nextgcore_sbi::delegated::Wanted::new(nf, service))
+    })
+}
+
+/// A producer of `service`: one that the SCP finds, or as [`resolve_nf_endpoint_async`].
+pub(crate) async fn producer(service: SbiServiceType) -> SbiResult<Producer> {
+    if let Some(found) = found_by_the_scp(service) {
+        return Ok(found);
+    }
+    let (host, port) = resolve_nf_endpoint_async(service).await?;
+    Ok(Producer::At(host, port))
+}
+
+/// The UDM for requests of `service` after others went to `udm`: the same one, unless the SCP
+/// finds it.
+pub(crate) fn same_udm(udm: &Producer, service: SbiServiceType) -> Producer {
+    match (udm, found_by_the_scp(service)) {
+        (Producer::Delegated(_), Some(found)) => found,
+        _ => udm.clone(),
+    }
 }
 
 /// The PCF that holds a policy association: the one `recorded` with it, else one
@@ -5284,8 +5339,7 @@ pub fn ue_policy_notification_uri(supi: &str, token: Option<&str>) -> String {
 /// PDU sessions (TS 23.502 §4.2.2.2.2 step 14d, #2771). An emergency registration is an
 /// initial one too (TS 24.501 §5.5.1.2.2).
 pub async fn call_udm_uecm_registration(
-    udm_host: &str,
-    udm_port: u16,
+    udm: &Producer,
     supi: &str,
     amf_instance_id: &str,
     dereg_token: &str,
@@ -5295,7 +5349,7 @@ pub async fn call_udm_uecm_registration(
     registration_type: Option<u8>,
 ) -> SbiResult<()> {
     use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
-    let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
+    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
 
     let mut body = serde_json::json!({
         "amfInstanceId": amf_instance_id,
@@ -5415,12 +5469,8 @@ fn validated_gpsi(raw: &str) -> Option<String> {
 /// Nudm_SDM is at v2 per TS 29.503 6.1.1, unlike the other Nudm services which
 /// are v1. This consumer emitted v1 against a UDM that advertised v1, so the
 /// pair agreed with each other and disagreed with the spec.
-pub async fn call_udm_sdm_get_am_data(
-    udm_host: &str,
-    udm_port: u16,
-    supi: &str,
-) -> SbiResult<AmDataResponse> {
-    let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
+pub async fn call_udm_sdm_get_am_data(udm: &Producer, supi: &str) -> SbiResult<AmDataResponse> {
+    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
     let path = format!("/nudm-sdm/v2/{supi}/am-data");
     let response = client
         .get(&path)
@@ -5454,11 +5504,10 @@ pub async fn call_udm_sdm_get_am_data(
 /// Nudm_SDM_Get (smf-select-data): GET /nudm-sdm/v2/{supi}/smf-select-data (TS 29.503
 /// §5.2.2.2.3).
 pub async fn call_udm_sdm_get_smf_select_data(
-    udm_host: &str,
-    udm_port: u16,
+    udm: &Producer,
     supi: &str,
 ) -> SbiResult<serde_json::Value> {
-    let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
+    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
     let path = format!("/nudm-sdm/v2/{supi}/smf-select-data");
     let failed = |e: String| SbiError::RequestFailed(format!("SDM smf-select-data failed: {e}"));
     let response = client.get(&path).await.map_err(|e| failed(e.to_string()))?;
@@ -5521,15 +5570,15 @@ pub(crate) fn parse_am_data(json: &serde_json::Value, supi: &str) -> AmDataRespo
 ///
 /// Returns the subscription ID assigned by UDM. #1748: the `callbackReference` ends
 /// in `notify_token`, which the caller keeps for the subscription only once this
-/// returns `Ok` ([`sdm_callback_reference`]).
+/// returns `Ok` ([`sdm_callback_reference`]). The second value is the UDM that has the
+/// subscription; `None` when the SCP found it and does not name it.
 pub async fn call_udm_sdm_subscribe(
-    udm_host: &str,
-    udm_port: u16,
+    udm: &Producer,
     supi: &str,
     amf_instance_id: &str,
     notify_token: &str,
-) -> SbiResult<String> {
-    let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
+) -> SbiResult<(String, Option<(String, u16)>)> {
+    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
 
     let body = serde_json::json!({
         "nfInstanceId": amf_instance_id,
@@ -5566,7 +5615,7 @@ pub async fn call_udm_sdm_subscribe(
         .unwrap_or_else(|| "1".to_string());
 
     log::info!("[{supi}] Nudm_SDM_Subscribe OK (subscriptionId={sub_id})");
-    Ok(sub_id)
+    Ok((sub_id, answered_at(udm, &response)))
 }
 
 /// Npcf_AMPolicyControl_Create: POST /npcf-am-policy-control/v1/policies
@@ -5844,19 +5893,28 @@ pub async fn call_pcf_ue_policy_update_serving_amf(
 /// Nudm_SDM_Unsubscribe: DELETE `/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscriptionId}`
 /// (TS 29.503 §5.2.2.4.2). A 404 counts as done: the UDM may already have removed the
 /// subscription itself (`implicitUnsubscribe`, §6.1.6.2.3).
+///
+/// #2931: when the SCP does the discovery, it finds another UDM if nothing can have arrived
+/// at `udm`. A UDM that got the request and gave no answer is not gone.
 pub async fn call_udm_sdm_unsubscribe(
-    udm_host: &str,
-    udm_port: u16,
+    udm: &Producer,
     supi: &str,
     subscription_id: &str,
 ) -> SbiResult<()> {
-    let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
-    let response = client
-        .delete(&format!(
-            "/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscription_id}"
-        ))
-        .await
-        .map_err(|e| SbiError::RequestFailed(format!("SDM unsubscribe failed: {e}")))?;
+    let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscription_id}");
+    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let mut answer = client.delete(&path).await;
+    if let (Producer::At(..), Err(e)) = (udm, &answer) {
+        if let (true, Some(any)) = (
+            e.may_go_elsewhere("DELETE"),
+            found_by_the_scp(SbiServiceType::NudmSdm),
+        ) {
+            let client = producer_client(&any, nextgcore_sbi::types::NfType::Udm);
+            answer = client.delete(&path).await;
+        }
+    }
+    let response =
+        answer.map_err(|e| SbiError::RequestFailed(format!("SDM unsubscribe failed: {e}")))?;
     if !response.is_success() && response.status != 404 {
         return Err(status_failure("SDM unsubscribe", &response));
     }
@@ -6126,12 +6184,11 @@ async fn nsacf_ue_decrease_on(
 /// with `guami`, the one this AMF registered with. When another AMF has registered for the
 /// subscriber since, the UDM answers INVALID_GUAMI: there is nothing of this AMF to end.
 pub async fn call_udm_uecm_deregistration(
-    udm_host: &str,
-    udm_port: u16,
+    udm: &Producer,
     supi: &str,
     guami: &crate::context::UecmGuami,
 ) -> SbiResult<()> {
-    let client = peer_client(nextgcore_sbi::types::NfType::Udm, udm_host, udm_port);
+    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
 
     let body = serde_json::json!({
         "guami": {
@@ -7464,8 +7521,7 @@ mod tests {
         let nf_id =
             nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Amf);
         call_udm_uecm_registration(
-            "127.0.0.1",
-            addr.port(),
+            &crate::test_support::loopback(addr.port()),
             "imsi-001010000075302",
             &crate::ngap_path::amf_instance_id_for_tests(),
             &token,
@@ -7537,11 +7593,22 @@ mod tests {
         }
         let supi = "imsi-001010000017491";
         let token = new_callback_token();
-        let id = call_udm_sdm_subscribe("127.0.0.1", addr.port(), supi, "amf", &token)
-            .await
-            .expect("subscribed");
+        let id = call_udm_sdm_subscribe(
+            &crate::test_support::loopback(addr.port()),
+            supi,
+            "amf",
+            &token,
+        )
+        .await
+        .expect("subscribed");
         server.stop().await.expect("stop");
-        assert_eq!(id, "s-1748");
+        assert_eq!(
+            id,
+            (
+                "s-1748".to_string(),
+                Some(("127.0.0.1".to_string(), addr.port()))
+            )
+        );
         let seen = seen.lock().expect("seen").clone();
         let cb = seen[0]["callbackReference"]
             .as_str()
@@ -8008,7 +8075,7 @@ mod tests {
         let supi = "imsi-001010001210902";
         for (id, ok) in [("gone", true), ("kept", true), ("broken", false)] {
             assert_eq!(
-                call_udm_sdm_unsubscribe("127.0.0.1", addr.port(), supi, id)
+                call_udm_sdm_unsubscribe(&crate::test_support::loopback(addr.port()), supi, id)
                     .await
                     .is_ok(),
                 ok,
@@ -9552,8 +9619,7 @@ mod body_cap_tests {
         .await;
         assert_capped_at("authenticate", &len, MAX_SMALL_RESPONSE_BODY, || async {
             s(call_ausf_authenticate_with_resync(
-                "127.0.0.1",
-                port,
+                &crate::test_support::loopback(port),
                 "suci-0-001-01-0-0-0-1",
                 "5G:mnc001.mcc001.3gppnetwork.org",
                 None,
@@ -9606,8 +9672,7 @@ mod body_cap_tests {
         let cap = MAX_UDM_RESPONSE_BODY;
         assert_capped_at("UECM registration", &len, cap, || async {
             s(call_udm_uecm_registration(
-                "127.0.0.1",
-                port,
+                &crate::test_support::loopback(port),
                 "imsi-1674",
                 "amf",
                 "t",
@@ -9620,17 +9685,28 @@ mod body_cap_tests {
         })
         .await;
         assert_capped_at("SDM am-data", &len, cap, || async {
-            s(call_udm_sdm_get_am_data("127.0.0.1", port, "imsi-1674")
-                .await
-                .map(|_| ()))
+            s(
+                call_udm_sdm_get_am_data(&crate::test_support::loopback(port), "imsi-1674")
+                    .await
+                    .map(|_| ()),
+            )
         })
         .await;
         assert_capped_at("SDM subscribe", &len, cap, || async {
-            s(call_udm_sdm_subscribe("127.0.0.1", port, "imsi-1674", "amf", "t").await)
+            s(call_udm_sdm_subscribe(
+                &crate::test_support::loopback(port),
+                "imsi-1674",
+                "amf",
+                "t",
+            )
+            .await)
         })
         .await;
         assert_capped_at("SDM unsubscribe", &len, cap, || async {
-            s(call_udm_sdm_unsubscribe("127.0.0.1", port, "imsi-1674", "s").await)
+            s(
+                call_udm_sdm_unsubscribe(&crate::test_support::loopback(port), "imsi-1674", "s")
+                    .await,
+            )
         })
         .await;
         assert_capped_at("UECM deregistration", &len, cap, || async {
@@ -9639,7 +9715,12 @@ mod body_cap_tests {
                 mnc: "01".to_string(),
                 amf_id: "020040".to_string(),
             };
-            s(call_udm_uecm_deregistration("127.0.0.1", port, "imsi-1674", &guami).await)
+            s(call_udm_uecm_deregistration(
+                &crate::test_support::loopback(port),
+                "imsi-1674",
+                &guami,
+            )
+            .await)
         })
         .await;
         server.stop().await.expect("stop");

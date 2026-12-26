@@ -151,11 +151,12 @@ here checks the setting and still discovers all its producers itself; the NFs fo
 
 | NF | The SCP finds | The NF finds, and names to the SCP |
 |---|---|---|
+| amf | the AUSF, for an authentication, the UDM, for the subscription data, the registration of the UE and the subscription to changes, and the NSSF | the AUSF that has the vector of a UE, from its answer, for the rest of the authentication. The UDM that has the subscription, from its answer, to delete it there. When the SCP does not reach it, it finds another. The SMF and the PCF of a UE, the AMF that a 5G-GUTI names, the NSACF, which counts the UEs of all AMFs, the LMF, the NWDAF and the UCMF |
 | ausf | the UDM, for the authentication vector and the result | the UDM that stored a result, from its answer, to remove the result there. When it does not answer, the SCP finds another |
 | pcf | the UDR, for the policy data and the subscription to their changes, and the NWDAF | the UDR that has the subscription, from its answer, to renew, check and delete it there. When the SCP does not reach it, it finds another. The AMF that serves a UE. The BSF: a binding and the queries for it have to come to the same one |
 | udm | the UDR | the AMF that serves a UE, and the AUSF that has its KAUSF: no other instance has the context |
 
-For what the SCP finds, the address in the environment (`UDM_SBI_ADDR`, `UDR_SBI_ADDR`) is not used.
+For what the SCP finds, the address in the environment (such as `UDM_SBI_ADDR` or `UDR_SBI_ADDR`) is not used.
 
 - The request names no producer. It has what the SCP needs to find one, in `3gpp-Sbi-Discovery-*`: the NF type
   and the service, what else decides on the producer, and who asks.

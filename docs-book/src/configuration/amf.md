@@ -114,6 +114,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 | `AMF_N26_ADDR` / `AMF_N26_PORT` | Opens the N26 GTPv2-C endpoint for EPS↔5GS interworking (idle-mode context transfer, connected-mode handover). Unset = no N26. Port default `2124`. A bind failure is logged and N26 stays off; the AMF still serves 5GC. |
 | `AMF_N26_MME_ADDR` | Comma-separated target MME N26 endpoints for 5GS→EPS Forward Relocation; a bare address gets port `2123`. Malformed entries are skipped with a log. |
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
+| `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). |
 | `AMF_PEER_SBI_ADDR` / `AMF_PEER_SBI_PORT` | Fallback peer AMF (UE context transfer by 5G-GUTI) when the NRF cannot discover one. Port default `7777`. |
 | `LMF_SBI_ADDR` / `LMF_SBI_PORT` | Fallback LMF when none is discoverable via the NRF. |
 | `NWDAF_SBI_ADDR` / `NWDAF_SBI_PORT` | Fallback NWDAF for `paging.strategy: nwdaf-mobility` when none serving `nnwdaf-analyticsinfo` is discoverable via the NRF (logged when used). Port default `7777`. |

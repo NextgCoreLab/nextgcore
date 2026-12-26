@@ -54,10 +54,9 @@ impl NgapServer {
             let permits = Arc::clone(&self.udm_purge_permits);
             tokio::spawn(with_priority(priority, async move {
                 let _permit = permits.acquire_owned().await;
-                let (host, port) = udm_or_selected(udm).await;
+                let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm).await;
                 if let Err(e) =
-                    crate::sbi_path::call_udm_sdm_unsubscribe(&host, port, &supi, &subscription)
-                        .await
+                    crate::sbi_path::call_udm_sdm_unsubscribe(&udm, &supi, &subscription).await
                 {
                     log::warn!("[{supi}] Nudm_SDM_Unsubscribe({subscription}) failed: {e}");
                 }
