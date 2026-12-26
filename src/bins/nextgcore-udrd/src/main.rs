@@ -7,6 +7,7 @@
 //!
 //! UDR is a stateless data repository that queries the database directly.
 
+mod conditional;
 mod store_open;
 
 use anyhow::{Context, Result};
@@ -956,7 +957,7 @@ async fn udr_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     let operation = nextgcore_udrd::metrics::classify(&request.header.method, &request.header.uri);
     let changes = request.header.method != "GET";
     let response = if nextgcore_metrics::nf::is_ready() {
-        let response = udr_sbi_route(request).await;
+        let response = conditional::serve(request, udr_sbi_route).await;
         // #2978: what the answer says is there after a restart, too.
         if changes {
             data_store::store().written().await;
@@ -5896,6 +5897,7 @@ fn parse_nrf_host_port(uri: &str) -> Option<(String, u16)> {
 
 #[cfg(test)]
 mod tests {
+    mod conditional_requests;
     mod policy_data_notify;
     mod usage_mon;
 

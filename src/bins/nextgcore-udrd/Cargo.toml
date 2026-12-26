@@ -30,6 +30,7 @@ nextgcore-sbi = { path = "../../libs/nextgcore-sbi" }
 nextgcore-metrics = { workspace = true }
 nextgcore-dbi = { path = "../../libs/nextgcore-dbi" }
 nextgcore-core = { path = "../../libs/nextgcore-core" }
+sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
