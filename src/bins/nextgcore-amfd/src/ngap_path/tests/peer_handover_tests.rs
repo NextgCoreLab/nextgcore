@@ -469,6 +469,13 @@ async fn a_ue_comes_from_another_amf_2839() {
         assert_eq!(data(&item["n2InfoContent"]), wanted);
     }
     assert!(rig.server.ue_auth_state.find_by_supi(&supi(n)).is_none());
+    // #3567: the UDM has the registration of the other AMF.
+    let turn = |rig: &Rig| {
+        let turn = super::udm_restoration::turn_of;
+        rig.server.ue_auth_state.with_mut(id, |ue| turn(ue))
+    };
+    use super::udm_restoration::Turn;
+    assert_eq!(turn(&rig), Some(Turn::Never));
 
     rig.server.handover_source_hold = Duration::from_secs(5);
     rig.arrives(id).await;
@@ -506,6 +513,9 @@ async fn a_ue_comes_from_another_amf_2839() {
     let at_udm = bodies(&rig.calls, "/registrations/amf-3gpp-access");
     assert_eq!(at_udm.len(), 1);
     assert_eq!(at_udm[0]["amfInstanceId"], json!(amf_instance_id()));
+    // #3567: from now on it is a registration of this AMF, with its time.
+    assert_eq!(turn(&rig), Some(Turn::Now));
+    assert!(ue_of(&rig, id).udm_synchronization.at.is_some());
     assert_eq!(
         bodies(&rig.calls, &format!("/policies/pol-{n}/update")).len(),
         1

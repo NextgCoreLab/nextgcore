@@ -707,3 +707,81 @@ async fn another_loss_meanwhile_restores_again_3567() {
     assert_eq!(puts, 2, "{sent:?}");
     rig.udm.stop().await.expect("stop");
 }
+
+#[test]
+fn the_turn_of_a_ue_3567() {
+    use super::peer_handover::FromAmf;
+    use super::udm_restoration::{turn_of, Turn};
+    type Change = fn(&mut UeNasContext);
+    let cases: [(&str, Change, Turn); 8] = [
+        ("registered here", |_| {}, Turn::Now),
+        (
+            "a handover inside this AMF, or new keys",
+            |ue| ue.amf_ue.as_kamf = Some([7; 32]),
+            Turn::Now,
+        ),
+        (
+            "not registered at the UDM",
+            |ue| ue.amf_ue.uecm_dereg_token = None,
+            Turn::Never,
+        ),
+        (
+            "a copy that is not committed",
+            |ue| ue.pending_idle_move = Some(1),
+            Turn::Never,
+        ),
+        (
+            "a registration runs",
+            |ue| ue.amf_ue.uecm_registration_running = true,
+            Turn::Wait,
+        ),
+        (
+            "on its way from another AMF",
+            |ue| ue.from_amf = FromAmf::Prepared,
+            Turn::Never,
+        ),
+        (
+            "arrived, and the UDM has not answered",
+            |ue| {
+                ue.from_amf = FromAmf::Arrived;
+                ue.amf_ue.uecm_dereg_token = None;
+            },
+            Turn::Never,
+        ),
+        (
+            "arrived, and registered here",
+            |ue| ue.from_amf = FromAmf::Arrived,
+            Turn::Now,
+        ),
+    ];
+    for (what, change, turn) in cases {
+        let mut ue = ue(1);
+        change(&mut ue);
+        assert_eq!(turn_of(&ue), turn, "{what}");
+    }
+}
+
+/// The UE has to wait when its subscription is due: it is asked about before each request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_turn_is_asked_before_the_subscription_too_3567() {
+    let rig = rig(|store, what| {
+        if what.starts_with("PUT ") {
+            // With the token that it has: the registration that runs fails.
+            store.with_mut(1, |ue| ue.amf_ue.uecm_registration_running = true);
+        }
+        None
+    })
+    .await;
+    rig.add(ue(1));
+    let loss = DataLoss::of(json!({})).ok().unwrap();
+    rig.restoration
+        .begin(loss, Arc::clone(&rig.store), rig.at.clone());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(rig.sent(), [put(1, "reg-1", SINCE)]);
+    rig.store
+        .with_mut(1, |ue| ue.amf_ue.uecm_registration_running = false);
+    rig.settle().await;
+    let sent = rig.sent();
+    assert!(sent.len() == 1 && sent[0].starts_with("POST "), "{sent:?}");
+    rig.udm.stop().await.expect("stop");
+}

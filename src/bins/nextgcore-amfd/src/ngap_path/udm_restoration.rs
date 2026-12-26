@@ -22,11 +22,11 @@ use crate::sbi_path::{SbiError, SbiServiceType};
 
 type UeStore = crate::ue_store::UeStore<UeNasContext>;
 
-/// How often the UE is looked at while a registration of it runs.
+/// How often a UE is looked at while it has to wait.
 const LOOK_AGAIN: Duration = Duration::from_millis(200);
 
-/// How long that registration is waited for. A completion of a registration is shorter.
-const REGISTRATION_ENDS_WITHIN: Duration = Duration::from_secs(30);
+/// How long it is waited for. A completion of a registration is shorter.
+const WAITS_AT_MOST: Duration = Duration::from_secs(30);
 
 fn now() -> i64 {
     i64::try_from(now_epoch_secs()).unwrap_or(i64::MAX)
@@ -66,14 +66,36 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the registration of a UE may be given to the UDM again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Turn {
+    Now,
+    /// What this depends on ends by itself.
+    Wait,
+    /// The UE has no registration of this AMF at the UDM.
+    Never,
+}
+
+/// This is asked directly before each request. A handover inside this AMF changes nothing.
+pub(super) fn turn_of(ue: &UeNasContext) -> Turn {
+    // A provisional record is a copy, or that of a UE which another AMF still serves.
+    if ue.is_provisional() || ue.amf_ue.uecm_dereg_token.is_none() {
+        return Turn::Never;
+    }
+    if ue.amf_ue.uecm_registration_running {
+        return Turn::Wait;
+    }
+    Turn::Now
+}
+
 /// A UE that is registered at the UDM, as the store has it now.
 struct Registered {
     token: String,
     guami: UecmGuami,
     pei: Option<String>,
     synchronized: Option<i64>,
-    /// Another registration of it is on its way to the UDM.
-    registering: bool,
+    /// It is not the time to restore it.
+    waits: bool,
     active: bool,
     subscription: Option<String>,
     subscription_token: Option<String>,
@@ -81,7 +103,8 @@ struct Registered {
 
 impl Registered {
     fn of(ue: &UeNasContext) -> Option<Self> {
-        if ue.is_provisional() {
+        let turn = turn_of(ue);
+        if turn == Turn::Never {
             return None;
         }
         Some(Self {
@@ -89,7 +112,7 @@ impl Registered {
             guami: registered_uecm_guami(&ue.amf_ue),
             pei: ue.amf_ue.pei.clone(),
             synchronized: ue.amf_ue.udm_synchronization.at,
-            registering: ue.amf_ue.uecm_registration_running,
+            waits: turn == Turn::Wait,
             active: !ue.cm_idle && !ue.restored,
             subscription: ue.sdm_subscription_id.clone(),
             subscription_token: ue.amf_ue.sdm_notify_token.clone(),
@@ -98,7 +121,7 @@ impl Registered {
 
     /// Its registration, if the UDM lost what it had until now.
     fn lost(&self) -> Lost {
-        match self.registering {
+        match self.waits {
             true => Lost::Any,
             false => Lost::Token(self.token.clone()),
         }
@@ -108,6 +131,24 @@ impl Registered {
         let is_it = |ue: &UeNasContext| ue.amf_ue.supi.as_deref() == Some(supi);
         let mut found = store.read_matching(|ue| is_it(ue).then(|| Self::of(ue)).flatten());
         found.pop().map(|(_, ue)| ue)
+    }
+}
+
+/// The UE, when it is its turn; `None` when it has no registration to restore.
+async fn at_its_turn(
+    store: &UeStore,
+    supi: &str,
+) -> std::result::Result<Option<Registered>, Outcome> {
+    let give_up = tokio::time::Instant::now() + WAITS_AT_MOST;
+    loop {
+        let ue = Registered::find(store, supi);
+        if !ue.as_ref().is_some_and(|ue| ue.waits) {
+            return Ok(ue);
+        }
+        if tokio::time::Instant::now() > give_up {
+            return Err(Outcome::Failed);
+        }
+        tokio::time::sleep(LOOK_AGAIN).await;
     }
 }
 
@@ -334,18 +375,14 @@ impl UdmRestoration {
         // or none, the UDM may have got the two in either order, and is told again.
         let mut sent: Option<Registered> = None;
         let mut told_again = false;
-        let give_up = tokio::time::Instant::now() + REGISTRATION_ENDS_WITHIN;
         loop {
-            let ue = Registered::find(store, supi);
-            if ue.as_ref().is_some_and(|ue| ue.registering) {
-                if tokio::time::Instant::now() > give_up {
-                    return Outcome::Failed;
-                }
-                tokio::time::sleep(LOOK_AGAIN).await;
-                continue;
-            }
+            // Before the UE is looked at: a discovery takes its time.
             let udm = match producer_at(udm, SbiServiceType::NudmUecm, supi).await {
                 Ok(udm) => udm,
+                Err(outcome) => return outcome,
+            };
+            let ue = match at_its_turn(store, supi).await {
+                Ok(ue) => ue,
                 Err(outcome) => return outcome,
             };
             let Some(ue) = ue else {
@@ -486,13 +523,16 @@ async fn restore_subscription(
     let Some(old) = &owed.subscription else {
         return Outcome::Done;
     };
-    let ue = Registered::find(store, supi).filter(|ue| ue.subscription.as_ref() == Some(old));
-    let Some(ue) = ue else {
-        return Outcome::Done;
-    };
     let udm = match producer_at(udm, SbiServiceType::NudmSdm, supi).await {
         Ok(udm) => udm,
         Err(outcome) => return outcome,
+    };
+    let ue = match at_its_turn(store, supi).await {
+        Ok(ue) => ue.filter(|ue| ue.subscription.as_ref() == Some(old)),
+        Err(outcome) => return outcome,
+    };
+    let Some(ue) = ue else {
+        return Outcome::Done;
     };
     let token = ue.subscription_token.clone();
     let token = token.unwrap_or_else(crate::sbi_path::new_callback_token);

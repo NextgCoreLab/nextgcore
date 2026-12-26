@@ -84,6 +84,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `inter_amf_handover` | bool | `true` | Take UEs that other AMFs of the PLMN hand over to a gNB of this one. See [Handover between AMFs](#handover-between-amfs-2823). |
 | `emergency.s_nssai` | `{ sst, sd }` | the default S-NSSAI | The S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501 §5.16.4.1). An unauthenticated emergency registration has no Allowed NSSAI, and its NAS Registration Accept carries none (TS 23.502 §4.12.2.3). The NGAP Initial Context Setup Request and Handover Request still need one (TS 38.413, mandatory, 1 to 8 entries), so they name this S-NSSAI (#2033). Without that, the Accept never reached the UE. When unset, the first configured `plmn_support` S-NSSAI is used, else SST 1. Under the production SBI profile, startup logs a warning naming the fallback (#2041). The key is not required: an AMF that offers no emergency service still starts. SST 0 **fails startup**. Emergency requests also go to the SMF on this S-NSSAI (#2041). |
 | `paging.strategy` | `registration-area`, `recommended-first` or `nwdaf-mobility` | `registration-area` | Which gNBs a CM-IDLE UE is paged on (#1442, nextgsim#464). `registration-area` pages every gNB serving the UE's registration area on every attempt. `recommended-first` first pages the gNBs the RAN recommended at the UE's last release. `nwdaf-mobility` first pages the gNB of the cell the NWDAF predicts and the gNB of the UE's last known cell. See [Paging strategy](#paging-strategy). Any other value fails startup. Read at startup only: a change needs a restart. |
+| `udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm) | How fast the UEs are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
 
 ## Command-line flags
 
@@ -296,6 +297,26 @@ What is refused, with `403` and the cause `HANDOVER_FAILURE`:
 - A UE that is connected to this AMF, or that a third AMF is handing over.
 
 A PDU session on a slice that is not served here stays behind, and the other AMF is told to release it. A prepared UE that does not arrive within 20 s is dropped, and its gNB and the SMFs are told. An arrived UE that sends no registration update within 5 s gets a 5G-GUTI and a registration area of this AMF with a Configuration Update Command. Until then it cannot be paged: when it goes idle, an SMF with downlink data gets `504` with `UE_NOT_REACHABLE`.
+
+## Restoration at the UDM
+
+When a UDR has lost data, the UDM tells the AMF which UEs may be affected (TS 23.527 §6.7.2, #3567). The AMF then gives the UDM the registrations and the SDM subscriptions of these UEs again. **Update the UDM before the AMF:** an older UDM ignores that a registration is a restoration.
+
+| Key of `amf.udm_restoration` | Default | Meaning |
+|-----|---------|---------|
+| `at_once` | `8` | Requests that wait for their answer at the same time, 1 to 1000. |
+| `per_second` | `50` | UEs started each second, 0.1 to 100000. |
+| `per_second_at_most` | `500` | The same when the UDM names a time by which all has to be done. The AMF is then as fast as it needs to be, up to this. If it cannot be done in time, it logs one warning. `at_once` rises in the same proportion. |
+| `starts_within_secs` | `10` | The run starts at a random time within this, so that not all AMFs start together. A single UE does not wait. |
+
+**The defaults are not measured.** 50 UEs a second take over half an hour for 100000 UEs. Raise them when the UDM and the UDR have room for it. New registrations do not wait for the run.
+
+- **Alarm on `amf_udm_restoration_waiting_ues`.** It is the number of UEs that the UDM may not know. A call or a message for an idle one of them can fail. It has to go down after a data loss. If it stays, the UDM or its UDR does not answer: the AMF waits without an end, and tries again at least once a minute. The log has one warning when the waiting starts and one line when it ends.
+- `amf_udm_restoration_ues_total{result}` counts the UEs that wait no longer: `restored`, `registered_elsewhere` and `given_up`. A UE is given up after five answers that are about this UE, such as `USER_NOT_FOUND`. Another failure counts only when the UDM answers for other UEs in the meantime.
+- **A UE that is registered elsewhere** has a later registration at another AMF, says the UDM. The UE is not released here, as the UDM may have lost what it needs to know that. The AMF registers it as soon as it is active here.
+- **Which UEs are affected:** all identifiers of the notification apply together. The AMF compares the SUPI, the GPSI, the home PLMN, and the subscribed slices and DNNs. It does not know the Reset-ID and the UDM group of a UE, and has no data for any UE, so with `resetIds`, `udmGroupId` or `anyUeInd` each UE matches; the log says so. A registration that was made before `lastReplicationTime` or after `recoveryTime` is not affected. This needs clocks that agree.
+- The UEs that wait are not stored. After a restart the AMF registers each UE with its first message.
+- The AMF is notified at `/namf-callback/v1/data-restoration-notify/{token}`, which is in its NRF profile. Without an access token it takes the notification only from a UDM, by its client certificate and the NRF.
 
 ## Mobility restrictions
 
