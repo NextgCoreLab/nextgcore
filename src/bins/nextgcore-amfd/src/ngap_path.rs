@@ -3964,6 +3964,8 @@ impl NgapServer {
 
         // #923: Release Commands whose Release Complete did not come.
         self.process_release_guards().await;
+
+        self.register_active_ues_at_the_udm();
         Ok(())
     }
 
@@ -4041,8 +4043,6 @@ impl NgapServer {
                 log::debug!("Released {released} 5G-TMSI(s) no UE has held for the grace (#1692)");
             }
         }
-
-        self.register_active_ues_at_the_udm();
 
         // #686: store what changed in the stable UE contexts (at most once a second,
         // handed to the writer thread; no store round trip here). A UE another AMF of

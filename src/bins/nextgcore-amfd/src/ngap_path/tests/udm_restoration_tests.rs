@@ -359,6 +359,8 @@ async fn a_refused_ue_that_registered_or_left_is_forgotten_3567() {
     rig.add(registered);
     rig.restoration
         .register_the_active(&rig.store, rig.at.clone());
+    rig.store
+        .with_mut(1, |ue| ue.amf_ue.udm_synchronization.outdated = true);
     let mut later = ue(2);
     later.cm_idle = false;
     later.amf_ue.udm_synchronization.outdated = true;
@@ -389,7 +391,7 @@ async fn the_ngap_task_registers_the_active_ues_3567() {
     rig.settle().await;
     assert_eq!(rig.sent().len(), 0, "once a second");
     tokio::time::sleep(Duration::from_secs(1)).await;
-    server.register_active_ues_at_the_udm();
+    server.process_local_timers().await.expect("timers");
     rig.settle().await;
     assert_eq!(rig.sent().len(), 2);
     server.ue_auth_state.remove(id);
@@ -637,6 +639,38 @@ async fn the_notification_of_the_udm_is_taken_3567() {
     let (without_token, _) = path.rsplit_once('/').unwrap();
     let forged = format!("{without_token}/forged");
     assert_eq!(post(&forged, Some(nobody)).await.status, 404);
+
+    // It names a UE of this AMF.
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let of_the_test = UdmRestoration::new(Pace {
+        starts_within: Duration::ZERO,
+        ..Pace::default()
+    });
+    let (store, before) = {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap();
+        let before = std::mem::replace(&mut ctx.udm_restoration, Arc::clone(&of_the_test));
+        (ctx.ue_store(), before)
+    };
+    let id = 35_670_002;
+    let mut registering = ue(9);
+    registering.amf_ue.id = id;
+    registering.amf_ue.uecm_registration_running = true;
+    store.insert(id, registering);
+    let nine = json!([{ "start": "001010003567009", "end": "001010003567009" }]);
+    let answer = post(&path, Some(json!({ "supiRanges": nine }))).await;
+    assert_eq!(answer.status, 204);
+    let mut waiting = 0;
+    for _ in 0..100 {
+        waiting = crate::metrics::census().udm_restoration.waiting;
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    store.remove(id);
+    crate::context::amf_self().write().unwrap().udm_restoration = before;
+    assert_eq!(waiting, 1);
 }
 
 /// Without an access token it is taken from a UDM that this AMF knows, and nobody else.

@@ -372,3 +372,19 @@ fn the_settings_are_checked_3567() {
         assert!(pace(wrong.clone()).is_err(), "{wrong}");
     }
 }
+
+/// Another notification gives a UE all its tries again.
+#[tokio::test(start_paused = true)]
+async fn another_loss_gives_all_the_tries_again_3567() {
+    let udm = Udm::new(Duration::ZERO);
+    let run = Run::new(at_once());
+    run.add([1], None, udm.send(|_, _| Outcome::Refused));
+    while udm.keys().len() < 3 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    run.add([1], None, udm.send(|_, _| Outcome::Refused));
+    over(&run).await;
+    assert_eq!(udm.keys().len(), 3 + usize::from(TRIES));
+    assert_eq!(run.counts().given_up, 1);
+}

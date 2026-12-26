@@ -456,7 +456,6 @@ impl UdmRestoration {
                         ue.amf_ue.udm_synchronization = UdmSynchronization::now();
                     })
                     .await;
-                    lock(&self.outdated).remove(supi);
                     sent = Some(ue);
                 }
                 Err(SbiError::PeerStatus {

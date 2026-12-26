@@ -863,7 +863,7 @@ pub struct AmfCensus {
     pub udm_restoration: nextgcore_sbi::restoration_run::Counts,
 }
 
-fn census() -> AmfCensus {
+pub(crate) fn census() -> AmfCensus {
     let ctx = crate::context::amf_self();
     let Ok(ctx) = ctx.read() else {
         return AmfCensus::default();
