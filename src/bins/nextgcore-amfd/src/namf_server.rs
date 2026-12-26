@@ -1287,6 +1287,7 @@ fn handle_sdm_notify_callback(
     let rat = crate::sbi_path::serving_rat_type(&ue);
     // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR or service area.
     let mut report = None;
+    let mut for_ue = false;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
         if !admitted(&state.amf_ue) {
@@ -1305,6 +1306,7 @@ fn handle_sdm_notify_callback(
             let before = InUse::by(ue);
             let barred_before = Bar::of(ue, ue.am_data.as_ref());
             let refused_before = mobility_restrictions::refusal(ue, rat);
+            for_ue = crate::steering::take_in(new.for_ue, ue);
             if let Some(doc) = new.am_data {
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
                 report = crate::am_policy::subscription_change(&current.doc, ue)
@@ -1328,14 +1330,18 @@ fn handle_sdm_notify_callback(
     // #1776, TS 23.502 §4.5.1: a changed UE-AMBR is the UE context at NG-RAN to
     // modify. Queued for the NGAP task, which owns SCTP and reads the CM state at
     // send time: a CM-CONNECTED UE's node gets a UE CONTEXT MODIFICATION REQUEST
-    // with the UE-AMBR then held; for a CM-IDLE UE nothing is sent, and its next
-    // Initial Context Setup carries it. Queued whatever the CM state now, so a UE
+    // with the UE-AMBR then held; for a CM-IDLE UE nothing is sent, and the first
+    // session of its next connection brings it. Queued whatever the CM state now, so a UE
     // that connects before the drain, on an Initial Context Setup built from what it
     // held before this change, is still brought up to date. Only an applied change
     // is queued, and a retry that changes nothing queues nothing.
     if let Some(Some(Ok((before, now, ends, _)))) = &outcome {
         if !matches!(ends, Some((Bar::Registration, _))) {
             before.queue_changes(&guard, ue.id, now);
+            // Not for a UE that is deregistered now: it is not paged for the information.
+            if for_ue {
+                guard.ue_information_add(ue.id);
+            }
         }
     }
     if let Some(Some(Ok((_, _, Some((bar, cause)), _)))) = outcome {
@@ -15297,7 +15303,7 @@ mod tests {
     /// SDM subscription token is applied: the UE-AMBR, the GPSI and the priority
     /// subscription are what the changed am-data now says, derived as registration
     /// derives them, and the held am-data holds the new values. Answered 204, for a
-    /// CM-IDLE UE (its next Initial Context Setup carries the new UE-AMBR).
+    /// CM-IDLE UE (its next session brings the new UE-AMBR).
     ///
     /// REVERT-VERIFIED: with the route removed the POST is 404; with
     /// `adopt_am_data` not called, 204 is answered and the fields keep their old

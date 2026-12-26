@@ -168,7 +168,11 @@ async fn a_session_gets_the_type_it_may_have_2668() {
         ("[]", true, all, both, Made(IPV4, Some(50))),
         ("[]", true, all, no_type, Made(IPV4, None)),
         ("[]", true, all, v6, not_supported(50)),
-        ("[]", true, all, Some(5), not_supported(50)),
+        // #2672: Unstructured and Ethernet are no IP types, also where all IP types are.
+        ("[]", true, all, Some(4), not_supported(28)),
+        ("[]", true, all, Some(5), not_supported(28)),
+        (BOTH, true, all, Some(5), not_supported(28)),
+        (V6_ONLY, true, all, Some(4), not_supported(28)),
         (BOTH, true, all, both, Made(IPV4V6, None)),
         (BOTH, true, all, v6, Made(IPV6, None)),
         (BOTH, true, all, v4, Made(IPV4, None)),
@@ -197,7 +201,12 @@ async fn a_session_gets_the_type_it_may_have_2668() {
         (BOTH, true, "IPV4", v6, not_subscribed(50)),
         (BOTH, true, "IPV6", both, Made(IPV6, Some(51))),
         (BOTH, true, "IPV6", v4, not_subscribed(51)),
+        // #2672: the DNN and the subscription have no IP version in common.
         ("[]", true, "IPV6", both, not_subscribed(28)),
+        ("[]", true, "IPV6", v4, not_subscribed(28)),
+        (V6_ONLY, true, "IPV4", v6, not_subscribed(28)),
+        (BOTH, true, "ETHERNET", v4, not_subscribed(28)),
+        (BOTH, true, "ETHERNET", v6, not_subscribed(28)),
     ];
     for (n, (config, works, subscribed, requested, expected)) in (0u16..).zip(cases) {
         let what = format!("{n}: {config} {works} {subscribed} {requested:?}");

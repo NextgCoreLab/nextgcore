@@ -148,13 +148,14 @@ pub(super) fn is_service_area_command(nas: &[u8], list: &[u8]) -> bool {
 }
 
 /// A UE registered in TAC 1, cell 1, with a policy association `am-1` that decided nothing
-/// yet. Its subscription has RFSP index 9 and 2 Mbps / 1 Mbps.
+/// yet. Its subscription has RFSP index 9 and 2 Mbps / 1 Mbps, which its gNB has.
 pub(super) fn registered_ue(server: &mut NgapServer, id: u64, ran: u32) -> String {
     let supi = format!("imsi-00101{id:010}");
     secured_registered_ue(server, id, ran);
     server.ue_auth_state.with_mut(id, |s| {
         s.initial_context_setup_request_sent = true;
         s.initial_context_setup_response_received = true;
+        s.gnb_has_ue_ambr = true;
         s.policy_association_id = Some("am-1".to_string());
         let ue = &mut s.amf_ue;
         ue.id = id;
@@ -302,7 +303,10 @@ async fn a_registration_uses_what_the_pcf_decides_2832() {
             assert!(body["notificationUri"].is_string(), "{what}");
         }
         let (nas, gnb) = sent(&mut server);
-        assert_eq!(gnb, [(rfsp, Some(ambr))], "{what}");
+        // The UE-AMBR goes with the first session.
+        assert_eq!(gnb, [(rfsp, None)], "{what}");
+        let owed = server.ue_ambr_owed(id);
+        assert_eq!(owed, Some(ambr), "{what}");
         let accept = nas
             .iter()
             .find(|m| m[2] == message_type::REGISTRATION_ACCEPT)
@@ -392,15 +396,18 @@ async fn an_association_is_for_a_normally_registered_ue_only_2832() {
             "{what}: {nas:x?}"
         );
         let in_use = if holds {
-            (Some(7), Some(DECIDED))
+            (Some(7), DECIDED)
         } else {
-            (Some(9), Some(SUBSCRIBED))
+            (Some(9), SUBSCRIBED)
         };
         // The gNB has them from the step before.
         if n != 1 {
-            assert_eq!(gnb.last(), Some(&in_use), "{what}");
+            let (rfsp, _) = gnb.last().expect("told");
+            assert_eq!(*rfsp, in_use.0, "{what}");
         }
-        assert_eq!(crate::am_policy::rfsp(&ue.amf_ue), in_use.0, "{what}");
+        let held = &ue.amf_ue;
+        let ambr = (held.ue_ambr.downlink, held.ue_ambr.uplink);
+        assert_eq!((crate::am_policy::rfsp(held), ambr), in_use, "{what}");
     }
     server.forget_ue(id);
 }

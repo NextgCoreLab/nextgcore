@@ -129,6 +129,10 @@ pub mod pfcp_ie {
     pub const ETHERNET_FILTER_ID: u16 = 138;
     pub const ETHERNET_FILTER_PROPERTIES: u16 = 139;
     pub const ETHERNET_PDU_SESSION_INFORMATION: u16 = 142;
+    pub const ETHERNET_TRAFFIC_INFORMATION: u16 = 143;
+    pub const MAC_ADDRESSES_DETECTED: u16 = 144;
+    pub const MAC_ADDRESSES_REMOVED: u16 = 145;
+    pub const ETHERNET_INACTIVITY_TIMER: u16 = 146;
     pub const PACKET_INSPECTION_FUNCTIONALITY: u16 = 360;
     pub const PRECEDENCE: u16 = 29;
     pub const VOLUME_THRESHOLD: u16 = 31;
@@ -296,6 +300,8 @@ pub struct UsageReport {
     /// Modification Request whose query this report answers. Present only then
     /// (Table 7.5.5.2-1), and set to the value that request carried.
     pub query_urr_reference: Option<u32>,
+    /// #3509: the Ethernet Traffic Information, when there is some.
+    pub macs: crate::mac_reports::MacChanges,
 }
 
 /// Usage Report Trigger flags
@@ -668,6 +674,13 @@ impl PfcpMessageBuilder {
         // #1835: Table 7.5.5.2-1 / 7.5.8.3-1, after Usage Information.
         if let Some(r) = report.query_urr_reference {
             inner.add_u32(pfcp_ie::QUERY_URR_REFERENCE, r);
+        }
+        if !report.macs.is_empty() {
+            let mut traffic = PfcpMessageBuilder::new();
+            for (ie_type, value) in report.macs.ies() {
+                traffic.add_tlv(ie_type, &value);
+            }
+            inner.add_tlv(pfcp_ie::ETHERNET_TRAFFIC_INFORMATION, &traffic.build());
         }
         self.add_tlv(ie_type, &inner.build())
     }
@@ -2058,6 +2071,7 @@ pub fn parse_create_urr(data: &[u8]) -> Result<ParsedCreateUrr, &'static str> {
             urr.trigger_volume_quota = (ie.value[1] & 0x01) != 0;
             urr.trigger_time_quota = (ie.value[1] & 0x02) != 0;
         }
+        urr.trigger_mac_addresses = Some(ie.value.get(1).is_some_and(|v| v & 0x08 != 0));
     }
 
     // #820: Inactivity Detection Time (§8.2.18) and ISTM (Measurement Information
@@ -2071,6 +2085,10 @@ pub fn parse_create_urr(data: &[u8]) -> Result<ParsedCreateUrr, &'static str> {
                 ie.value[3],
             ]));
         }
+    }
+    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::ETHERNET_INACTIVITY_TIMER) {
+        let secs = ie.value.first_chunk().copied().map(u32::from_be_bytes);
+        urr.ethernet_inactivity_secs = secs;
     }
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::MEASUREMENT_INFORMATION) {
         urr.immediate_start_time_metering = ie.value.first().is_some_and(|b| b & 0x08 != 0);
@@ -2185,6 +2203,10 @@ pub struct ParsedCreateUrr {
     /// trigger/value mismatch is visible; the quota VALUES are what gate traffic.
     pub trigger_volume_quota: bool,
     pub trigger_time_quota: bool,
+    /// MACAR (#3509). `None`: without the Reporting Triggers IE.
+    pub trigger_mac_addresses: Option<bool>,
+    /// Ethernet Inactivity Timer (IE 146, §8.2.105).
+    pub ethernet_inactivity_secs: Option<u32>,
     pub volume_threshold_total: Option<u64>,
     pub volume_threshold_ul: Option<u64>,
     pub volume_threshold_dl: Option<u64>,

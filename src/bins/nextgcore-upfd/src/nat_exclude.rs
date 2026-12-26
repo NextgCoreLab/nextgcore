@@ -162,6 +162,11 @@ fn must(ipt: &mut impl Iptables, args: Vec<String>) -> io::Result<Outcome> {
     }
 }
 
+/// The log line of a MASQUERADE that is in place. Scripts wait for this text.
+fn nat_log_line(ue_subnet: &str) -> String {
+    format!("NAT configured for subnet {ue_subnet}")
+}
+
 /// Install the UPF's N6 NAT for `ue_subnet`: the exclusions first (see the module
 /// docs), then the MASQUERADE as before.
 pub fn install(
@@ -223,7 +228,9 @@ pub fn install(
     }
     let masq = masquerade_rule(ue_subnet, tun);
     let out = ipt.run(&masq)?;
-    if !out.ok {
+    if out.ok {
+        log::info!("{}", nat_log_line(ue_subnet));
+    } else {
         log::warn!("iptables NAT setup warning: {}", out.stderr);
     }
     Ok(())
@@ -306,6 +313,15 @@ mod tests {
 
     fn prefixes(list: &str) -> Vec<Prefix> {
         setting(list, None).expect("valid")
+    }
+
+    /// `docker/rust/e2e-test.sh` and `k8s/e2e-test.sh` look for this text.
+    #[test]
+    fn the_log_line_scripts_wait_for() {
+        assert_eq!(
+            nat_log_line("10.45.0.0/16"),
+            "NAT configured for subnet 10.45.0.0/16"
+        );
     }
 
     /// Off: one probe for a leftover chain, then the exact MASQUERADE of before.

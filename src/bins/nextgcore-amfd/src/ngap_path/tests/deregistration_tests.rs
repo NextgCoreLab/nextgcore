@@ -527,3 +527,28 @@ async fn a_new_authentication_takes_the_whole_request_2795() {
         rig.server.forget_ue(ue.0);
     }
 }
+
+/// The Interop E2E job of nextgsim, `docker/rust/ue-flow-check.sh` and two demos look for
+/// this text.
+#[test]
+fn the_log_line_of_a_deregistration_accept() {
+    assert_eq!(
+        deregistration_accept_log_line(3),
+        "Deregistration Accept sent to UE 3"
+    );
+}
+
+/// The line of a DEREGISTRATION ACCEPT is written only for one that went out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nas_message_that_cannot_be_sent_is_not_reported_as_sent() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let mut server = capturing_ngap_server().await;
+    for fails in [1, 0] {
+        server.fail_next_sends = fails;
+        let sent = server
+            .deliver_nas_best_effort(ASSOC, 3, 4, &ACCEPT, "the Deregistration Accept")
+            .await;
+        assert_eq!(sent, fails == 0);
+        assert_eq!(take_sent_ngap(&mut server).len(), usize::from(sent));
+    }
+}

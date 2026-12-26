@@ -196,7 +196,7 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
    the result in the background (`udm_report.rs`), and returns **200**
    `{ authResult: "AUTHENTICATION_SUCCESS", kseaf, supi }` — `supi` included
    only when the original identity was a SUCI. Logs the E2E anchor
-   `result=AUTHENTICATION_SUCCESS`.
+   `AUSF 5G-AKA confirmation: success=true`.
 
 ## Key hierarchy and NAS security-mode control
 
@@ -449,7 +449,7 @@ Initial UE Message
 Registration Request: type=
 Calling AUSF authenticate
 Calling AUSF 5G-AKA confirmation
-result=AUTHENTICATION_SUCCESS
+AUSF 5G-AKA confirmation: success=true
 keys derived; selected NIA
 Security Mode Command sent
 Security Mode Complete

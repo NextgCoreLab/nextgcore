@@ -763,6 +763,7 @@ pub fn build_pdu_session_resource_setup_request_asn1(
     s_nssai_sd: Option<u32>,
     nas_pdu: Option<&[u8]>,
     n2_sm_transfer: &[u8],
+    ue_ambr: Option<(u64, u64)>,
 ) -> Option<Vec<u8>> {
     build_pdu_session_resource_setup_request_with_nas_asn1(
         amf_ue_ngap_id,
@@ -773,13 +774,15 @@ pub fn build_pdu_session_resource_setup_request_asn1(
         nas_pdu,
         None,
         n2_sm_transfer,
+        ue_ambr,
     )
 }
 
 /// [`build_pdu_session_resource_setup_request_asn1`] with the item's own
 /// PDU Session NAS-PDU (TS 38.413 §9.2.1.1): the place for a 5GSM message about
 /// that session (TS 23.502 §4.3.2.2.1 step 12), tied to the session's outcome at
-/// the gNB. `nas_pdu` is the message-level NAS-PDU, for a 5GMM message.
+/// the gNB. `nas_pdu` is the message-level NAS-PDU, for a 5GMM message. `ue_ambr` is for
+/// an NG-RAN node that has none yet (§8.2.1.2).
 #[allow(clippy::too_many_arguments)]
 pub fn build_pdu_session_resource_setup_request_with_nas_asn1(
     amf_ue_ngap_id: u64,
@@ -790,6 +793,7 @@ pub fn build_pdu_session_resource_setup_request_with_nas_asn1(
     nas_pdu: Option<&[u8]>,
     pdu_session_nas_pdu: Option<&[u8]>,
     n2_sm_transfer: &[u8],
+    ue_ambr: Option<(u64, u64)>,
 ) -> Option<Vec<u8>> {
     use ngap_gen::{
         PDUSessionResourceSetupItemSUReq,
@@ -811,8 +815,8 @@ pub fn build_pdu_session_resource_setup_request_with_nas_asn1(
     };
 
     let reject = ngap_gen::Criticality(ngap_gen::Criticality::REJECT);
-    // IE order and criticalities as TS 38.413 §9.2.1.1 lists them; the AMF
-    // sends neither the RAN Paging Priority nor a UE AMBR here.
+    // IE order and criticalities as TS 38.413 §9.2.1.1 lists them; the AMF does not
+    // send the RAN Paging Priority here.
     let mut ies = vec![
         Entry {
             id: ProtocolIE_ID(ngap_gen::ID_AMF_UE_NGAP_ID),
@@ -839,6 +843,24 @@ pub fn build_pdu_session_resource_setup_request_with_nas_asn1(
             vec![item],
         )),
     });
+    if let Some((dl, ul)) = ue_ambr {
+        if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE {
+            log::error!(
+                "Failed to encode PDUSessionResourceSetupRequest: UE AMBR {dl}/{ul} past \
+                 {MAX_BIT_RATE}"
+            );
+            return None;
+        }
+        ies.push(Entry {
+            id: ProtocolIE_ID(ngap_gen::ID_UE_AGGREGATE_MAXIMUM_BIT_RATE),
+            criticality: ngap_gen::Criticality(ngap_gen::Criticality::IGNORE),
+            value: Ie::Id_UEAggregateMaximumBitRate(ngap_gen::UEAggregateMaximumBitRate {
+                ue_aggregate_maximum_bit_rate_dl: ngap_gen::BitRate(dl),
+                ue_aggregate_maximum_bit_rate_ul: ngap_gen::BitRate(ul),
+                ie_extensions: None,
+            }),
+        });
+    }
     let pdu = NGAP_PDU::InitiatingMessage(ngap_gen::InitiatingMessage {
         procedure_code: ngap_gen::ProcedureCode(ngap_gen::ID_PDU_SESSION_RESOURCE_SETUP),
         criticality: reject,
@@ -898,8 +920,8 @@ fn nas_caps_octet_to_ngap_bits(octet: u8) -> u16 {
 /// not emitted. Both are optional in TS 38.413 §9.2.2.1, so omitting them is
 /// conformant for the non-roaming / no-forbidden-area case. No PDU Session
 /// Resource Setup List is sent either -- sessions are set up afterwards with
-/// their own PDU Session Resource Setup -- so the UE AMBR, which §9.2.2.1 makes
-/// conditional on that list, is sent only when the subscription carries one.
+/// their own PDU Session Resource Setup -- and so no UE AMBR, which §9.2.2.1 makes
+/// conditional on that list.
 #[allow(clippy::too_many_arguments)]
 pub fn build_initial_context_setup_request_asn1(
     ctx: &AmfContext,
@@ -909,7 +931,6 @@ pub fn build_initial_context_setup_request_asn1(
     ue_security_capability: &crate::context::UeSecurityCapability,
     security_key: &[u8; 32],
     nas_pdu: Option<&[u8]>,
-    ue_ambr: Option<(u64, u64)>,
 ) -> Option<Vec<u8>> {
     build_initial_context_setup_request_with_sessions_asn1(
         ctx,
@@ -919,7 +940,7 @@ pub fn build_initial_context_setup_request_asn1(
         ue_security_capability,
         security_key,
         nas_pdu,
-        ue_ambr,
+        NO_UE_AMBR,
         None,
         None,
         &[],
@@ -940,6 +961,7 @@ pub struct CxtReqSession {
 /// Setup Request List, as the Service Request answering a page needs (TS 23.502
 /// §4.2.3.2 step 12: the N2 Request carries the N2 SM information). An empty
 /// `sessions` omits the IE, so the original builder is exactly this with `&[]`.
+/// `ue_ambr` is sent with `sessions` only (§9.2.2.1, C-ifPDUsessionResourceSetup).
 #[allow(clippy::too_many_arguments)]
 pub fn build_initial_context_setup_request_with_sessions_asn1(
     ctx: &AmfContext,
@@ -949,7 +971,7 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
     ue_security_capability: &crate::context::UeSecurityCapability,
     security_key: &[u8; 32],
     nas_pdu: Option<&[u8]>,
-    ue_ambr: Option<(u64, u64)>,
+    ue_ambr: (u64, u64),
     restrictions: Option<&crate::mobility_restriction_list::MobilityRestrictionList>,
     rfsp: Option<u16>,
     sessions: &[CxtReqSession],
@@ -986,9 +1008,9 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
     // valid ASN.1, but the extension marker is for later releases and none
     // defines a bit rate past 4 Tbit/s. Refuse it here, as before.
     // "This IE shall be present if the PDU Session Resource Setup List IE is present"
-    // (§9.2.2.1, C-ifPDUsessionResourceSetup).
-    let ue_ambr = ue_ambr.or((!sessions.is_empty()).then_some(NO_UE_AMBR));
-    if let Some((dl, ul)) = ue_ambr {
+    // (§9.2.2.1), and one that is there without its condition is an error (§10.3.6).
+    if !sessions.is_empty() {
+        let (dl, ul) = ue_ambr;
         if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE {
             log::error!(
                 "Failed to encode InitialContextSetupRequest: UE AMBR {dl}/{ul} past {MAX_BIT_RATE}"
@@ -9317,7 +9339,6 @@ pub(crate) mod tests {
             &sec_cap,
             &kgnb,
             Some(&nas_pdu),
-            Some((1_000_000_000, 500_000_000)),
         )
         .expect("build ICS request");
         assert!(!bytes.is_empty());
@@ -9337,7 +9358,7 @@ pub(crate) mod tests {
             panic!("Expected InitialContextSetupRequest");
         };
         let (mut amf, mut ran, mut guami, mut allowed_nssai) = (None, None, None, None);
-        let (mut caps, mut key, mut nas, mut ambr) = (None, None, None, None);
+        let (mut caps, mut key, mut nas) = (None, None, None);
         for entry in req.protocol_i_es.0 {
             match entry.value {
                 Ie::Id_AMF_UE_NGAP_ID(v) => amf = Some(v.0),
@@ -9347,7 +9368,6 @@ pub(crate) mod tests {
                 Ie::Id_UESecurityCapabilities(v) => caps = Some(v),
                 Ie::Id_SecurityKey(v) => key = Some(v.0),
                 Ie::Id_NAS_PDU(v) => nas = Some(v.0),
-                Ie::Id_UEAggregateMaximumBitRate(v) => ambr = Some(v),
                 _ => {}
             }
         }
@@ -9384,10 +9404,6 @@ pub(crate) mod tests {
         assert_eq!(key.as_raw_slice(), kgnb);
         // Piggybacked Registration Accept survives the round-trip
         assert_eq!(nas.as_deref(), Some(nas_pdu.as_slice()));
-        // UE-AMBR survives the round-trip
-        let ambr = ambr.expect("UE-AMBR present");
-        assert_eq!(ambr.ue_aggregate_maximum_bit_rate_dl.0, 1_000_000_000);
-        assert_eq!(ambr.ue_aggregate_maximum_bit_rate_ul.0, 500_000_000);
     }
 
     #[test]
@@ -9396,16 +9412,8 @@ pub(crate) mod tests {
         let mut ctx = AmfContext::new();
         ctx.num_of_served_guami = 0;
         let sec_cap = crate::context::UeSecurityCapability::default();
-        let result = build_initial_context_setup_request_asn1(
-            &ctx,
-            1,
-            2,
-            &[],
-            &sec_cap,
-            &[0u8; 32],
-            None,
-            None,
-        );
+        let result =
+            build_initial_context_setup_request_asn1(&ctx, 1, 2, &[], &sec_cap, &[0u8; 32], None);
         assert!(result.is_none());
     }
 
@@ -10865,10 +10873,11 @@ pub(crate) mod tests {
         let mut compared = 0;
         let mut refused = 0;
         let mut check = |amf: u64, ran: u32, psi: u8, sst: u8, sd: Option<u32>, t: &[u8]| {
-            let new =
-                build_pdu_session_resource_setup_request_asn1(amf, ran, psi, sst, sd, None, t);
+            let new = build_pdu_session_resource_setup_request_asn1(
+                amf, ran, psi, sst, sd, None, t, None,
+            );
             let derived = crate::amf_pdus::session::pdu_session_resource_setup_request(
-                amf, ran, psi, sst, sd, None, t,
+                amf, ran, psi, sst, sd, None, t, None,
             );
             assert_eq!(
                 new,
@@ -10928,6 +10937,7 @@ pub(crate) mod tests {
             None,
             Some(&nas),
             &transfer,
+            None,
         )
         .expect("encode");
         assert_eq!(
@@ -10940,6 +10950,7 @@ pub(crate) mod tests {
                 None,
                 Some(&nas),
                 &transfer,
+                None,
             )
         );
         let ngap_gen::NGAP_PDU::InitiatingMessage(msg) =
@@ -10973,11 +10984,66 @@ pub(crate) mod tests {
                 1,
                 Some(0x00_0102),
                 None,
-                &[0xab, 0xcd]
+                &[0xab, 0xcd],
+                None
             )
             .expect("encode"),
             GOLDEN_PDU_SESSION_SETUP_REQUEST
         );
+    }
+
+    /// The first setup on an NG connection has the UE AMBR (§8.2.1.2), last and with
+    /// criticality ignore: the derived octets for the bit rates at their length edges and
+    /// their bound. One past the bound is refused.
+    #[test]
+    fn a_session_setup_request_with_a_ue_ambr_is_the_derived_octets_3501() {
+        // BitRate ::= INTEGER (0..4000000000000, ...) at its length edges, its
+        // bound and past it.
+        for (dl, ul) in [
+            (0u64, 0u64),
+            (1, 255),
+            (256, 65_535),
+            (65_536, 16_777_215),
+            (u32::MAX as u64, 1 << 32),
+            (BIT_RATE_MAX, BIT_RATE_MAX),
+            (BIT_RATE_MAX + 1, 0),
+            (0, BIT_RATE_MAX + 1),
+            (i64::MAX as u64 + 1, 0),
+            (u64::MAX, u64::MAX),
+        ] {
+            let new = build_pdu_session_resource_setup_request_asn1(
+                42,
+                1001,
+                5,
+                1,
+                None,
+                None,
+                &[0],
+                Some((dl, ul)),
+            );
+            let derived = crate::amf_pdus::session::pdu_session_resource_setup_request(
+                42,
+                1001,
+                5,
+                1,
+                None,
+                None,
+                &[0],
+                Some((dl, ul)),
+            );
+            assert_eq!(new, derived, "{dl}/{ul}");
+            assert_eq!(new.is_none(), dl.max(ul) > BIT_RATE_MAX, "{dl}/{ul}");
+        }
+        // Worked out by hand: extension and iE-Extensions `00`, DL 1e9 = `3b 9a ca 00` as
+        // extension `0` + n-1 = 3 `011` -> `0c`, then UL 5e8 `1d cd 65 00` with its
+        // preamble `0 011` + pad -> `30`.
+        let rates = Some((1_000_000_000, 500_000_000));
+        let new =
+            build_pdu_session_resource_setup_request_asn1(42, 9, 5, 1, None, None, &[0], rates);
+        let ie = [
+            0x00, 0x6e, 0x40, 0x0a, 0x0c, 0x3b, 0x9a, 0xca, 0x00, 0x30, 0x1d, 0xcd, 0x65, 0x00,
+        ];
+        assert!(new.expect("encodes").ends_with(&ie));
     }
 
     // initiatingMessage, procedure 29, criticality reject, length 31; 3 IEs:
@@ -12264,6 +12330,7 @@ pub(crate) mod tests {
                 Some(1),
                 None,
                 &transfer,
+                None,
             )
             .unwrap_or_else(|| panic!("generated refused a {n}-octet transfer"));
             let derived = crate::amf_pdus::transfer::pdu_session_resource_setup_request(
@@ -12598,9 +12665,9 @@ pub(crate) mod tests {
     // ====================================================================
 
     /// `InitialContextSetupRequestIEs` object-set order (`ngap-17.9.asn`) of the
-    /// IEs the AMF sends: AMF/RAN UE NGAP ID, UE AMBR, GUAMI, Allowed NSSAI, UE
+    /// IEs the AMF sends without a session: AMF/RAN UE NGAP ID, GUAMI, Allowed NSSAI, UE
     /// Security Capabilities, Security Key, NAS-PDU.
-    const ICS_REQUEST_ORDER: [u16; 8] = [10, 85, 110, 28, 0, 119, 94, 38];
+    const ICS_REQUEST_ORDER: [u16; 7] = [10, 85, 28, 0, 119, 94, 38];
 
     /// `BitRate`'s upper bound, INTEGER (0..4000000000000, ...) (§9.3.1.4).
     const BIT_RATE_MAX: u64 = 4_000_000_000_000;
@@ -12631,7 +12698,6 @@ pub(crate) mod tests {
         caps: crate::context::UeSecurityCapability,
         key: [u8; 32],
         nas: Option<Vec<u8>>,
-        ambr: Option<(u64, u64)>,
     }
 
     impl IcsCase {
@@ -12645,7 +12711,6 @@ pub(crate) mod tests {
                 &crate::context::UeSecurityCapability,
                 &[u8; 32],
                 Option<&[u8]>,
-                Option<(u64, u64)>,
             ) -> Option<Vec<u8>>,
         ) -> Option<Vec<u8>> {
             f(
@@ -12656,7 +12721,6 @@ pub(crate) mod tests {
                 &self.caps,
                 &self.key,
                 self.nas.as_deref(),
-                self.ambr,
             )
         }
 
@@ -12664,8 +12728,7 @@ pub(crate) mod tests {
         /// never goes into test output.
         fn describe(&self) -> String {
             format!(
-                "amf={} ran={} guami={:?} nssai={:?} caps=({:02x},{:02x},{:02x},{:02x}) nas_len={:?} \
-                 ambr={:?}",
+                "amf={} ran={} guami={:?} nssai={:?} caps=({:02x},{:02x},{:02x},{:02x}) nas_len={:?}",
                 self.amf_ue_ngap_id,
                 self.ran_ue_ngap_id,
                 self.ctx.served_guami.first().map(|g| (g.amf_id.region, g.amf_id.set, g.amf_id.pointer)),
@@ -12674,8 +12737,7 @@ pub(crate) mod tests {
                 self.caps.ia,
                 self.caps.eea,
                 self.caps.eia,
-                self.nas.as_ref().map(Vec::len),
-                self.ambr
+                self.nas.as_ref().map(Vec::len)
             )
         }
     }
@@ -12699,27 +12761,21 @@ pub(crate) mod tests {
             nas: Some(vec![
                 0x7E, 0x02, 0x11, 0x22, 0x33, 0x44, 0x01, 0x7E, 0x00, 0x42,
             ]),
-            ambr: Some((1_000_000_000, 500_000_000)),
         }
     }
 
     /// Every field variant the AMF can produce, one dimension at a time from
-    /// the baseline, each with and without the NAS-PDU and UE AMBR.
+    /// the baseline, each with and without the NAS-PDU.
     fn ics_cases() -> Vec<IcsCase> {
         let mut cases = Vec::new();
         let mut push = |mutate: &dyn Fn(&mut IcsCase)| {
             for nas in [true, false] {
-                for ambr in [true, false] {
-                    let mut case = ics_baseline();
-                    mutate(&mut case);
-                    if !nas {
-                        case.nas = None;
-                    }
-                    if !ambr {
-                        case.ambr = None;
-                    }
-                    cases.push(case);
+                let mut case = ics_baseline();
+                mutate(&mut case);
+                if !nas {
+                    case.nas = None;
                 }
+                cases.push(case);
             }
         };
         push(&|_| {});
@@ -12770,22 +12826,6 @@ pub(crate) mod tests {
         // NAS-PDU lengths at every APER length-determinant form.
         for len in [0usize, 1, 127, 128, 255, 256, 16_383, 16_384] {
             push(&|c| c.nas = Some((0..len).map(|i| i as u8).collect()));
-        }
-        // BitRate ::= INTEGER (0..4000000000000, ...) at its length edges, its
-        // bound and past it.
-        for (dl, ul) in [
-            (0u64, 0u64),
-            (1, 255),
-            (256, 65_535),
-            (65_536, 16_777_215),
-            (u32::MAX as u64, 1 << 32),
-            (BIT_RATE_MAX, BIT_RATE_MAX),
-            (BIT_RATE_MAX + 1, 0),
-            (0, BIT_RATE_MAX + 1),
-            (i64::MAX as u64 + 1, 0),
-            (u64::MAX, u64::MAX),
-        ] {
-            push(&|c| c.ambr = Some((dl, ul)));
         }
         cases
     }
@@ -12839,9 +12879,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// The production shape (NAS-PDU and UE AMBR both present), read back by
-    /// the generated decode: the IE order and criticalities are the object
-    /// set's. The hand-written encoder this replaced put the UE AMBR last.
+    /// The production shape with a NAS-PDU, read back by the generated decode: the IE
+    /// order and criticalities are the object set's.
     #[test]
     fn initial_context_setup_request_ie_order_and_criticality_are_the_object_sets() {
         let (reject, ignore) = (ngap_gen::Criticality::REJECT, ngap_gen::Criticality::IGNORE);
@@ -12853,7 +12892,6 @@ pub(crate) mod tests {
             vec![
                 (10, reject),
                 (85, reject),
-                (110, reject),
                 (28, reject),
                 (0, reject),
                 (119, reject),
@@ -12873,13 +12911,10 @@ pub(crate) mod tests {
     /// The production shape worked out octet by octet, so the derivation is
     /// pinned apart from the code that writes it. The key is the synthetic
     /// 0x00..0x1f, not a derived one.
-    /// - `00` initiatingMessage, `0e` procedure 14, `00` reject, `71` length
-    ///   113; `00` extension, `00 08` eight IEs;
+    /// - `00` initiatingMessage, `0e` procedure 14, `00` reject, `63` length
+    ///   99; `00` extension, `00 07` seven IEs;
     /// - `00 0a 00 02 00 01`: AMF-UE-NGAP-ID 1 (n-1 = 0 in three bits, pad,
     ///   one octet); `00 55 00 02 00 02`: RAN-UE-NGAP-ID 2;
-    /// - `00 6e 00 0a`: UE AMBR, extension and iE-Extensions `00`, DL 1e9 =
-    ///   `3b 9a ca 00` as extension `0` + n-1 = 3 `011` -> `0c`, then UL 5e8
-    ///   `1d cd 65 00` with its preamble `0 011` + pad -> `30`;
     /// - `00 1c 00 07 00 99 f9 07 02 00 40`: GUAMI, extension and
     ///   iE-Extensions `00` + pad, PLMN 999/70, then region 2 `00000010`, set 1
     ///   `0000000001`, pointer 0 `000000` -> `02 00 40`;
@@ -12907,7 +12942,7 @@ pub(crate) mod tests {
         assert_eq!(&generated[..3], &[0x00, 0x0e, 0x00]);
     }
 
-    const GOLDEN_ICS_REQUEST: &str = "000e0071000008000a00020001005500020002006e000a0c3b9aca00301dcd6500001c00070099f907020040000000050201010203007700091c000e000700038000005e0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0026400b0a7e0211223344017e0042";
+    const GOLDEN_ICS_REQUEST: &str = "000e0063000007000a00020001005500020002001c00070099f907020040000000050201010203007700091c000e000700038000005e0020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0026400b0a7e0211223344017e0042";
 
     /// The Security Key IE carries the KgNB as its 256 bits, verbatim, and the
     /// UE Security Capabilities drop the NAS null-algorithm bit (§9.3.1.86).
@@ -13203,25 +13238,6 @@ pub(crate) mod tests {
             build_eps_to_5gs_handover_request_asn1(&ctx, &request((MAX_BIT_RATE + 1, u64::MAX)))
                 .expect("clamped, so it still encodes");
         assert_eq!(past, at_bound);
-    }
-
-    /// The Initial Context Setup Request refuses a UE AMBR past the bound
-    /// rather than letting the codec extend it.
-    #[test]
-    fn initial_context_setup_request_refuses_a_ue_ambr_past_the_bit_rate_bound() {
-        let mut case = ics_baseline();
-        case.ambr = Some((MAX_BIT_RATE, MAX_BIT_RATE));
-        assert!(case
-            .build(build_initial_context_setup_request_asn1)
-            .is_some());
-        case.ambr = Some((MAX_BIT_RATE + 1, 0));
-        assert!(case
-            .build(build_initial_context_setup_request_asn1)
-            .is_none());
-        case.ambr = Some((0, MAX_BIT_RATE + 1));
-        assert!(case
-            .build(build_initial_context_setup_request_asn1)
-            .is_none());
     }
 
     /// #418: the EPS→5GS HandoverRequest, against TS 38.413 §9.2.3.4 and TS 33.501 §8.4.2
@@ -16767,9 +16783,9 @@ mod object_set_conformance_tests {
     }
 
     /// "This IE shall be present if the PDU Session Resource Setup List IE is present"
-    /// (TS 38.413 §9.2.2.1).
+    /// (TS 38.413 §9.2.2.1), and only then (#3501). A bit rate past the bound is refused.
     #[test]
-    fn a_context_setup_with_a_session_always_has_a_ue_ambr_2832() {
+    fn a_context_setup_has_a_ue_ambr_with_a_session_only_2832() {
         use ngap_gen::InitialContextSetupRequestProtocolIEs_EntryValue as Ie;
         let ctx = create_test_context();
         let session = CxtReqSession {
@@ -16779,10 +16795,12 @@ mod object_set_conformance_tests {
         };
         let given = (1_000_000, 500_000);
         for (ue_ambr, sessions, wanted) in [
-            (None, vec![session.clone()], Some(NO_UE_AMBR)),
-            (Some(given), vec![session], Some(given)),
-            (None, vec![], None),
+            (given, vec![session.clone()], Some(given)),
+            (given, vec![], None),
+            ((0, MAX_BIT_RATE + 1), vec![session.clone()], None),
+            ((MAX_BIT_RATE + 1, 0), vec![session], None),
         ] {
+            let refused = ue_ambr != given;
             let pdu = build_initial_context_setup_request_with_sessions_asn1(
                 &ctx,
                 1,
@@ -16795,8 +16813,11 @@ mod object_set_conformance_tests {
                 None,
                 None,
                 &sessions,
-            )
-            .expect("encodes");
+            );
+            assert_eq!(pdu.is_none(), refused, "{ue_ambr:?}");
+            let Some(pdu) = pdu else {
+                continue;
+            };
             let Ok(ngap_gen::NGAP_PDU::InitiatingMessage(m)) = nextgcore_ngap_gen::decode(&pdu)
             else {
                 panic!("not an initiating message");
@@ -16840,8 +16861,9 @@ mod object_set_conformance_tests {
                 Some(&[0x7E]),
                 Some(&[0x7E, 0x01]),
                 &[0x00],
+                Some((1_000_000, 500_000)),
             ),
-            &[10, 85, 38, 74],
+            &[10, 85, 38, 74, 110],
         );
         check(
             "Initial Context Setup Request",
@@ -16854,7 +16876,7 @@ mod object_set_conformance_tests {
                 &crate::context::UeSecurityCapability::default(),
                 &[0x11; 32],
                 Some(&[0x7E]),
-                Some((1_000_000, 500_000)),
+                (1_000_000, 500_000),
                 None,
                 Some(7),
                 &[CxtReqSession {

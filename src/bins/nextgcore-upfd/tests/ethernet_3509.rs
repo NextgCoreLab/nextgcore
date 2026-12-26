@@ -151,7 +151,13 @@ struct Net {
     gnb: (UdpSocket, Ipv4Addr),
     seq: u8,
     features: Ies,
+    /// The Session Report Requests that came while waiting for something else.
+    reports: Vec<Vec<u8>>,
 }
+
+/// A Usage Report: the SEID of the SMF, the URR ID, the Usage Report Trigger, whether it has a
+/// Volume Measurement, and what is in its Ethernet Traffic Information.
+type Report = (u8, u8, Vec<u8>, bool, Ies);
 
 /// A session: its SEID at the UPF, its uplink TEID, and its TEID at the gNB.
 #[derive(Clone, Copy)]
@@ -219,6 +225,7 @@ impl Net {
             gnb: gtpu_socket().await,
             seq: 0,
             features: Vec::new(),
+            reports: Vec::new(),
         };
         let node = [tlv(60, &[0, 127, 0, 0, 1]), tlv(96, &[0xe8, 0xa0, 0, 0])];
         net.features = net.asks(5, None, &node.concat()).await;
@@ -244,7 +251,43 @@ impl Net {
             if answer[1] == kind + 1 {
                 return parse_ies(&answer[if answer[0] & 1 == 1 { 16 } else { 8 }..]);
             }
+            if answer[1] == 56 {
+                self.reports.push(answer.to_vec());
+            }
         }
+    }
+
+    /// The usage reports of the next Session Report Request, answered with `cause`.
+    async fn reported(&mut self, s: Session, cause: u8) -> Vec<Report> {
+        let mut buf = [0; 2048];
+        while self.reports.is_empty() {
+            let request = tokio::time::timeout(Duration::from_secs(20), self.n4.recv(&mut buf));
+            let n = request.await.expect("a report").unwrap();
+            if buf[1] == 56 {
+                self.reports.push(buf[..n].to_vec());
+            }
+        }
+        let request = self.reports.remove(0);
+        let answer = [
+            &s.seid.to_be_bytes()[..],
+            &request[12..16],
+            &tlv(19, &[cause]),
+        ]
+        .concat();
+        let head = [0x21, 57, 0, answer.len() as u8];
+        let answer = [&head[..], &answer].concat();
+        self.n4.send_to(&answer, self.pfcp).await.unwrap();
+        let ies = parse_ies(&request[16..]);
+        let usage = ies.iter().filter(|(t, _)| *t == 80);
+        let usage = usage.map(|(_, v)| {
+            let ies = parse_ies(v);
+            let urr = value(&ies, 81).unwrap()[3];
+            let trigger = value(&ies, 63).unwrap();
+            let macs = value(&ies, 143).map(|v| parse_ies(&v));
+            let volume = value(&ies, 66).is_some();
+            (request[11], urr, trigger, volume, macs.unwrap_or_default())
+        });
+        usage.collect()
     }
 
     async fn establishes(&mut self, cp_seid: u8, rules: &[Vec<u8>]) -> Ies {
@@ -755,6 +798,146 @@ async fn a_session_that_the_upf_cannot_have_is_refused_3509() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the IP packet is not on N6");
+}
+
+/// Create URR or Update URR (`kind`) with these IEs.
+fn urr(kind: u16, id: u8, ies: &[Vec<u8>]) -> Vec<u8> {
+    tlv(kind, &[tlv(81, &[0, 0, 0, id]), ies.concat()].concat())
+}
+
+/// The Reporting Trigger MACAR, and the Measurement Method EVENT.
+fn macar() -> Vec<u8> {
+    [tlv(37, &[0, 8, 0]), tlv(62, &[4])].concat()
+}
+
+/// Update PDR `id` with this URR.
+fn measured_by(id: u8, urr: u8) -> Vec<u8> {
+    tlv(9, &[tlv(56, &[0, id]), tlv(81, &[0, 0, 0, urr])].concat())
+}
+
+fn macs_only(s: Session, urr: u8, macs: Ies) -> Vec<Report> {
+    vec![(s.gnb as u8, urr, vec![0, 0x40, 0], false, macs)]
+}
+
+const DETECTED: u16 = 144;
+const REMOVED: u16 = 145;
+
+/// The value of a MAC Addresses Detected or Removed IE without VLAN tags.
+fn list(macs: &[Mac]) -> Vec<u8> {
+    [&[macs.len() as u8][..], &macs.concat(), &[0, 0]].concat()
+}
+
+/// TS 29.244 §5.13.5: the addresses that are known when the SMF asks, then the new ones, with
+/// their VLAN tags; for the URR of the uplink PDR.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_smf_hears_of_the_addresses_of_a_ue_3509() {
+    let mut net = Net::new(Settings::default()).await;
+    let one = net.ethernet(1, &[]).await;
+    let two = net.ethernet(2, &[]).await;
+    net.up(two, &frame(ALL, [2, 2, 2, 2, 2, 2]), 2)
+        .await
+        .unwrap();
+    net.up(one, &frame(ALL, B), 2).await.unwrap();
+    net.up(one, &frame(ALL, A), 2).await.unwrap();
+    // In VLAN 0x123, and in VLAN 4 of the service VLAN 5.
+    let tagged = [&frame(HOST, A)[..12], &[0x81, 0, 0xe1, 0x23, 0x88, 0xb5, 1]].concat();
+    net.up(one, &tagged, 1).await.unwrap();
+    let tags = [0x88, 0xa8, 0, 5, 0x81, 0, 0, 4, 0x88, 0xb5, 1];
+    let tagged = [&frame(HOST, A)[..12], &tags].concat();
+    net.up(one, &tagged, 1).await.unwrap();
+    // URR 6 is for the downlink alone.
+    let rules = [
+        urr(6, 5, &[macar()]),
+        urr(6, 6, &[macar()]),
+        measured_by(1, 5),
+        measured_by(2, 6),
+    ];
+    assert_eq!(net.modifies(one, &rules).await, ACCEPTED);
+    let c_tag = [&[1][..], &A, &[3, 4, 0x10, 0x23, 0]].concat();
+    let both = [&[1][..], &A, &[3, 4, 0, 4, 3, 4, 0, 5]].concat();
+    let known = vec![
+        (DETECTED, list(&[A, B])),
+        (DETECTED, c_tag),
+        (DETECTED, both),
+    ];
+    assert_eq!(net.reported(one, 1).await, macs_only(one, 5, known));
+    // One that is new.
+    let new = [2, 0, 0, 0, 0, 0xc];
+    net.up(one, &frame(HOST, A), 1).await.unwrap();
+    net.up(one, &frame(HOST, new), 1).await.unwrap();
+    let detected = |macs: &[Mac]| macs_only(one, 5, vec![(DETECTED, list(macs))]);
+    assert_eq!(net.reported(one, 1).await, detected(&[new]));
+    // A report that is refused comes again.
+    let more = [2, 0, 0, 0, 0, 0xd];
+    net.up(one, &frame(HOST, more), 1).await.unwrap();
+    assert_eq!(net.reported(one, 64).await, detected(&[more]));
+    assert_eq!(net.reported(one, 1).await, detected(&[more]));
+    // Not one that the SMF finds fault with: it would do so again.
+    let [odd, last] = [[2, 0, 0, 0, 0, 0xe], [2, 0, 0, 0, 0, 0xf]];
+    net.up(one, &frame(HOST, odd), 1).await.unwrap();
+    assert_eq!(net.reported(one, 69).await, detected(&[odd]));
+    net.up(one, &frame(HOST, last), 1).await.unwrap();
+    assert_eq!(net.reported(one, 1).await, detected(&[last]));
+    // Stopped, and started again: then with all that are known.
+    let stop = urr(13, 5, &[tlv(37, &[0, 0, 0])]);
+    assert_eq!(net.modifies(one, &[stop]).await, ACCEPTED);
+    let start = urr(13, 5, &[tlv(37, &[0, 8, 0])]);
+    assert_eq!(net.modifies(one, &[start]).await, ACCEPTED);
+    let again = net.reported(one, 1).await;
+    assert_eq!(
+        again[0].4[0],
+        (DETECTED, list(&[A, B, new, more, odd, last]))
+    );
+    net.end();
+}
+
+/// With the Ethernet Inactivity Timer, which can come later, an address that is not used is
+/// reported as removed, and as detected when it is used again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_smf_hears_of_an_address_that_is_not_used_3509() {
+    let mut net = Net::new(Settings::default()).await;
+    let mut rules = net.rules(1, &uplink(&[]), &downlink(b"factory", &[]));
+    rules.push(urr(6, 5, &[macar()]));
+    let one = net.session(1, &rules).await;
+    assert_eq!(net.modifies(one, &[measured_by(1, 5)]).await, ACCEPTED);
+    let changed = |kind| macs_only(one, 5, vec![(kind, list(&[A]))]);
+    net.up(one, &frame(HOST, A), 1).await.unwrap();
+    assert_eq!(net.reported(one, 1).await, changed(DETECTED));
+    let timer = urr(13, 5, &[tlv(146, &[0, 0, 0, 1])]);
+    assert_eq!(net.modifies(one, &[timer]).await, ACCEPTED);
+    assert_eq!(net.reported(one, 1).await, changed(REMOVED));
+    net.up(one, &frame(HOST, A), 1).await.unwrap();
+    assert_eq!(net.reported(one, 1).await, changed(DETECTED));
+    assert_eq!(net.reported(one, 1).await, changed(REMOVED));
+    net.end();
+}
+
+/// A URR can also measure volume; and MACAR has no effect in an IP session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_urr_for_volume_and_addresses_3509() {
+    let mut net = Net::new(Settings::default()).await;
+    let period = [tlv(64, &[0, 0, 0, 1])];
+    // VOLUM; then PERIO and MACAR.
+    let both = [tlv(62, &[2]), tlv(37, &[0, 8, 0])];
+    let mut rules = net.rules(1, &uplink(&[]), &downlink(b"factory", &[]));
+    rules.push(urr(6, 5, &both));
+    let one = net.session(1, &rules).await;
+    assert_eq!(net.modifies(one, &[measured_by(1, 5)]).await, ACCEPTED);
+    net.up(one, &frame(HOST, A), 1).await.unwrap();
+    let detected = vec![(DETECTED, list(&[A]))];
+    let report = (1, 5, vec![0, 0x40, 0], true, detected);
+    assert_eq!(net.reported(one, 1).await, [report]);
+
+    let ue = tlv(93, &[2, 10, 45, 0, 7]);
+    let up = uplink(std::slice::from_ref(&ue));
+    let mut rules = net.rules(2, &up, &[tlv(20, &[CORE]), ue]);
+    let event = [tlv(62, &[4]), tlv(37, &[1, 8, 0])];
+    rules.push(urr(6, 5, &[&event[..], &period].concat()));
+    let two = net.session(2, &rules).await;
+    assert_eq!(net.modifies(two, &[measured_by(1, 5)]).await, ACCEPTED);
+    let report = (2, 5, vec![1, 0, 0], true, vec![]);
+    assert_eq!(net.reported(two, 1).await, [report]);
+    net.end();
 }
 
 /// The kernel answers an ARP request of a UE on a real TAP device.

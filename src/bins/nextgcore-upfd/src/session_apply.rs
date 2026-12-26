@@ -537,6 +537,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 // #818: a URR measuring time reports a Duration Measurement.
                 urr.set_measure_duration(u.measure_duration);
                 urr.set_time_metering(u.inactivity_detection_secs, u.immediate_start_time_metering);
+                urr.provision_mac_reports(u);
                 dp_urrs.insert(u.urr_id, Arc::new(urr));
             }
             let session = data_plane.add_established_session(
@@ -815,6 +816,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                             u.inactivity_detection_secs,
                             u.immediate_start_time_metering,
                         );
+                        urr.provision_mac_reports(u);
                         dp_urrs.insert(u.urr_id, Arc::new(urr));
                     }
                     log::info!(
@@ -855,6 +857,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                                     u.inactivity_detection_secs,
                                     u.immediate_start_time_metering,
                                 );
+                                urr.provision_mac_reports(u);
                                 urr.update_quotas(
                                     u.volume_quota_total,
                                     u.volume_quota_ul,

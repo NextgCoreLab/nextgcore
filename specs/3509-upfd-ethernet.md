@@ -1,8 +1,8 @@
-# upfd: Ethernet PDU sessions, forwarding (#3509, first part)
+# upfd: Ethernet PDU sessions (#3509)
 
 The SMF refuses Ethernet PDU sessions, and upfd refused each PDR with an Ethernet Packet Filter.
-This part is upfd alone and off by default. The reports of MAC addresses to the SMF are the next
-part, then smfd uses both, which closes the issue.
+The first part is the forwarding and the second the reports of MAC addresses, both in upfd alone and
+off by default. Then smfd uses both, which closes the issue.
 
 ## What upfd does
 
@@ -39,10 +39,30 @@ part, then smfd uses both, which closes the issue.
 At the limit of a session only its own addresses are looked through for old ones, so that a UE
 with random source addresses does not cost a look at the whole table.
 
-## Not in this part
+## Reports of MAC addresses (TS 29.244 §5.13.5)
 
-The reports (URR trigger MACAR, Ethernet Inactivity Timer), the SMF, and the UE of nextgsim. Not
-planned: ARP and Neighbor Discovery proxying, and a change of the anchor (ETHAR).
+A URR with MACAR on an uplink PDR. Nothing is queued: the URR check of each second compares the
+addresses that the switch has behind the session with those that the SMF was told
+(`mac_reports.rs`), and the difference is the report. So one second is what the UPF "can defer" to
+have several addresses in one report, a full queue loses nothing, and a report that was refused or
+not answered only changes back what the SMF was told.
+
+| question | answer |
+|---|---|
+| when is an address removed | when it was not used for longer than the Ethernet Inactivity Timer, as in the text; so not at once when it moves to another session, and never without the timer |
+| the timer is longer than the ageing of the switch | the last use is kept here too, so the timer holds |
+| a timer of 0 or 1 s | none; 2 s, as the check runs each second |
+| how many addresses are remembered | four times the limit for a session, then the one that is not used for the longest time goes: reported as removed with the timer, else without a report |
+| size | at most 64 addresses in a report, one list for each VLAN |
+| lost or refused | again after 10 s; not for the causes 66 to 69 and 76, which would come again |
+| a URR that does not measure volume | no Volume Measurement in its reports |
+| a query, or the final report of a removed URR | usage alone; what is new comes with the next check, and after the removal not at all |
+| VLAN tags | the VID; PCP and DEI are those of a frame, not of an address |
+
+## Not in these parts
+
+The SMF, and the UE of nextgsim. Not planned: ARP and Neighbor Discovery proxying (#3554), and a
+change of the anchor (ETHAR).
 
 ## Mixed releases
 

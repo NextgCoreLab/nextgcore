@@ -481,3 +481,20 @@ async fn redcap_comes_from_the_gnb_2936() {
     assert_eq!(capped, crate::context::REDCAP_UE_AMBR_CAP_BPS);
     rig.server.udm_override = None;
 }
+
+/// The scripts of the paging demos find the cell a UE answers in by this text.
+#[test]
+fn the_log_line_of_an_initial_ue_message() {
+    let message = crate::ngap_asn1::InitialUeMessageData {
+        ran_ue_ngap_id: 7,
+        nas_pdu: vec![0; 23],
+        user_location_info: cell_of(None),
+        rrc_establishment_cause: 3,
+        ue_context_request: false,
+        redcap_indication: false,
+    };
+    assert_eq!(
+        initial_ue_message_log_line(&message),
+        "Initial UE Message: ran_ue_ngap_id=7, nas_pdu_len=23, tac=116, nci=0x51200"
+    );
+}
