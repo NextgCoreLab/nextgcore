@@ -365,6 +365,41 @@ async fn a_page_is_not_replaced_and_not_wasted_3494() {
     server.forget_ue(id);
 }
 
+/// A UE that the same notification deregisters is not paged for the information. One whose
+/// restriction is lifted is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_that_is_deregistered_is_not_paged_for_information_3494() {
+    let _deregistrations = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
+    let _locks = locks().await;
+    let mut server = capturing_ngap_server().await;
+    let id = 3_494_215;
+    let supi = subscribed(&mut server, id);
+    set(&server, id, |s| s.cm_idle = true);
+    let deregistered = || {
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().expect("ctx");
+        let (ours, others): (Vec<_>, Vec<_>) = ctx
+            .network_dereg_drain()
+            .into_iter()
+            .partition(|d| d.amf_ue_ngap_id == id);
+        others.into_iter().for_each(|d| ctx.network_dereg_add(d));
+        ours.len()
+    };
+    let bar = json!({
+        "op": "ADD", "path": "/odbPacketServices", "newValue": "ALL_PACKET_SERVICES",
+    });
+    let lifted = json!({ "op": "REMOVE", "path": "/odbPacketServices" });
+    for (minute, other, ends) in [(1, bar, 1), (2, lifted, 0)] {
+        let update = change(Steering, &at(protected(&supi, &steering(false)), minute));
+        assert_eq!(notify(&supi, &[update, other]).await, 204);
+        assert_eq!(deregistered(), ends, "{minute}");
+        assert_eq!(pumped(&mut server).await, []);
+        assert_eq!(page_of(id).is_some(), ends == 0, "{minute}");
+    }
+    end_page(id);
+    server.forget_ue(id);
+}
+
 /// What does not go to the UE: information that cannot be coded, while the other change of
 /// the notification is applied; one that is withdrawn; one that no value came with, which
 /// refuses the notification; and any for a UE registered for emergency services only.
