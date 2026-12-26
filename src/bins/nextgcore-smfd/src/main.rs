@@ -6318,11 +6318,6 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         false => None,
     };
     let short = |why: session_types::Shortage| why.note(&dnn, sst, snssai_sd.as_deref());
-    // Only IPv6 would do, and no UPF can serve it now.
-    if router.is_none() && !configured.may_have_ipv4(requested_type) {
-        short(session_types::Shortage::Tunnel);
-        return sm_context_shortage_error(pdu_session_id, pti, reject_to);
-    }
     // Authorise the requested SSC mode instead of echoing it (TS 23.502 §4.3.5).
     let selected_ssc = match authorize_ssc_mode(requested_ssc) {
         Ok(mode) => mode,
@@ -10522,29 +10517,36 @@ fn complete_sm_context_release(sm_context_ref: &str) -> Option<String> {
     status_uri
 }
 
-/// The UPF for a session with IPv6 and this SMF's end of the tunnel to it (#2668): the one
-/// that a session gets anyway, or else the least loaded one, that has shown its tunnel to work.
+/// The UPF for a session with IPv6 and this SMF's end of the tunnel to it (#2668).
 async fn router_side() -> Option<RouterSide> {
     let tunnel = cp_tunnel::global()?;
-    let mut upf = None;
-    if let Some(first) = pfcp_path::select_upf().await {
-        upf = tunnel.works(&first).await.then_some(first);
-    }
-    if upf.is_none() {
-        let mut working = Vec::new();
-        for other in pfcp_path::global_pool() {
-            if tunnel.works(&other).await {
-                working.push(other);
-            }
-        }
-        let candidates = pfcp_path::upf_candidates(&working).await;
-        upf = pfcp_path::select_least_loaded(&candidates).map(|n| working[n].clone());
-    }
+    let upf = upf_with_tunnel(&tunnel, cfg!(feature = "compute-aware-upf")).await?;
     Some(RouterSide {
-        upf: upf?,
+        upf,
         teid: tunnel.reserve(),
         tunnel,
     })
+}
+
+/// The UPF that a new session gets, if it has shown its tunnel to work. Where the UPF is
+/// chosen from the pool (`from_pool`, see [`pfcp_path::select_upf`]), it is chosen from those
+/// that have.
+async fn upf_with_tunnel(
+    tunnel: &cp_tunnel::CpTunnel,
+    from_pool: bool,
+) -> Option<Arc<pfcp_path::PfcpClient>> {
+    let pool = pfcp_path::global_pool();
+    if !from_pool || pool.len() <= 1 {
+        let upf = pfcp_path::select_upf().await?;
+        return tunnel.works(&upf).await.then_some(upf);
+    }
+    let mut working = Vec::new();
+    for upf in pool {
+        if tunnel.works(&upf).await {
+            working.push(upf);
+        }
+    }
+    pfcp_path::select_upf_from(&working).await
 }
 
 /// A prefix for the session `sess_id` (#2668), which holds it from then on.

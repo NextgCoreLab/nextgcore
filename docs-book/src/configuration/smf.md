@@ -478,9 +478,9 @@ The subscription (`pduSessionTypes` in the UDM's `sm-data`) can take types away,
 | IPv6 | IPv4 alone | refused, cause #50 |
 | IPv4 | IPv6 alone | refused, cause #51 |
 
-**The UPF must show that it can.** No feature bit tells it, so the SMF sends a packet with a random value through each UPF and back, in a PFCP session of its own that is deleted at once. It does so after each new association, up to 5 times, 1 s apart, and every 60 s while nothing comes back. Until it has come back the UPF counts as one without IPv6. With several UPFs, a session with IPv6 goes to one that has shown it. The gauge `smf_upf_cp_tunnel_works{upf="..."}` is 1 or 0 for each UPF, and the log has a line at each change.
+**The UPF must show that it can.** No feature bit tells it, so the SMF sends a packet with a random value through each UPF and back, in a PFCP session of its own that is deleted at once. It does so after each new association, up to 5 times, 1 s apart, and every 60 s while nothing comes back. Until it has come back the UPF counts as one without IPv6. In a build with `compute-aware-upf`, which spreads sessions over several UPFs, a session with IPv6 goes to one that has shown it. The gauge `smf_upf_cp_tunnel_works{upf="..."}` is 1 or 0 for each UPF, and the log has a line at each change.
 
-**When something is missing for a time**, the UE is not told that the DNN is without it, because it would not ask again until it is switched off:
+**When something is missing for a time** that the DNN and the subscription both allow, the UE is not told that the DNN is without it, because it would not ask again until it is switched off:
 
 | Missing | IPv4v6 | IPv6 alone | IPv4 alone |
 |---|---|---|---|

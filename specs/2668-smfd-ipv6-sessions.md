@@ -22,6 +22,9 @@ Two different things keep a UE from an IP version:
   session of its own. A request for it alone is refused with #26 and a back-off timer of 30 to
   62 s, at random. The timer holds the UE back from the whole DNN, so it is short.
 
+The subscription is looked at first: what it does not allow is a limit, whether the UPF has the
+tunnel or not.
+
 Each shortage is counted (`smf_session_ip_shortages_total{reason}`) and logged. An IPv4 request
 without a free address keeps the 10 minutes it had.
 
@@ -63,8 +66,8 @@ and a G-PDU with a random value that must come back on the TEID it was sent for,
 - The session is deleted in every case and is in no count, report or state file.
 - `smf_upf_cp_tunnel_works{upf}` and one log line per change.
 
-A session with IPv6 gets the UPF that a session gets anyway, or if that one has no tunnel, the
-least loaded one that has.
+A session with IPv6 gets the UPF that every session gets, if that one has the tunnel. Where the
+UPF is chosen from a pool (`compute-aware-upf`), it is chosen from those that have it.
 
 ## The other NFs (#3052)
 

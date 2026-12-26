@@ -187,6 +187,10 @@ async fn a_session_gets_the_type_it_may_have_2668() {
         (V6_ONLY, false, all, both, not_now),
         (V6_ONLY, false, all, v4, not_supported(51)),
         (BOTH, false, "IPV4", both, Made(IPV4, Some(50))),
+        (BOTH, false, "IPV4", v6, not_subscribed(50)),
+        (BOTH, false, "IPV6", v4, not_subscribed(51)),
+        ("[]", false, all, both, Made(IPV4, Some(50))),
+        ("[]", false, all, v6, not_supported(50)),
         (BOTH, false, "IPV6", both, not_now),
         // The subscription narrows it, and does not widen it.
         (BOTH, true, "IPV4", both, Made(IPV4, Some(50))),
@@ -370,7 +374,8 @@ async fn a_ue_gets_the_other_ip_version_later_2668() {
     side_effects_settled().await;
 }
 
-/// A session with IPv6 goes to a UPF that can serve it, also when others go elsewhere.
+/// Where sessions are spread over the pool, one with IPv6 goes to a UPF that has the tunnel.
+/// Else it goes where every session goes, or has no IPv6.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_with_ipv6_gets_a_upf_that_has_the_tunnel_2668() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
@@ -385,15 +390,22 @@ async fn a_session_with_ipv6_gets_a_upf_that_has_the_tunnel_2668() {
     pfcp_path::set_global_pool(upfs.clone());
     let _config = Configured::new(POOLS, BOTH);
     let tunnel = tunnel_to(&upfs[0], false).await;
-    let chosen = || async { router_side().await.map(|r| r.upf.peer()) };
-    assert_eq!(chosen().await, None);
+    let chosen = || async {
+        let from = |pool| upf_with_tunnel(&tunnel, pool);
+        [from(false).await, from(true).await].map(|upf| upf.map(|u| u.peer()))
+    };
+    let [first, _, last] = [0, 1, 2].map(|n| Some(upfs[n].peer()));
+    assert_eq!(chosen().await, [None, None]);
     tunnel.works_for_test(&upfs[2], true).await;
-    assert_eq!(chosen().await, Some(upfs[2].peer()));
-    // The one that every session gets, once it can.
+    assert_eq!(chosen().await, [None, last]);
+    // Two that can: the less loaded one.
     tunnel.works_for_test(&upfs[0], true).await;
-    assert_eq!(chosen().await, Some(upfs[0].peer()));
-    upfs[0].set_assoc_state_for_test(false, None, None).await;
-    assert_eq!(chosen().await, Some(upfs[2].peer()));
+    assert_eq!(chosen().await, [first, first]);
+    upfs[0].set_assoc_state_for_test(true, Some(90), None).await;
+    upfs[2].set_assoc_state_for_test(true, Some(10), None).await;
+    assert_eq!(chosen().await[1], last);
+    upfs[2].set_assoc_state_for_test(false, None, None).await;
+    assert_eq!(chosen().await[1], first);
     pfcp_path::clear_global_upf_for_test();
 }
 
