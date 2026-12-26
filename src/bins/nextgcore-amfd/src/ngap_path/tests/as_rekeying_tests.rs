@@ -88,6 +88,15 @@ async fn has_authenticated(server: &mut NgapServer, id: u64, ran: u32, tmsi: u32
     uplink(server, id, ran, &response).await;
 }
 
+/// The messages sent for UE `id`. The NAS timers of the UEs of other tests, in the store that
+/// all share, run out too.
+fn sent_for(server: &mut NgapServer, id: u64) -> Vec<Vec<u8>> {
+    let ue = Some(crate::ngap_asn1::UeAssociation::Amf(id));
+    let sent = take_sent_ngap(server).into_iter().map(|(_, pdu)| pdu);
+    sent.filter(|pdu| crate::ngap_asn1::ue_association_key(pdu) == ue)
+        .collect()
+}
+
 /// The SECURITY MODE COMMANDs sent, and no other NAS message.
 fn commands(server: &mut NgapServer) -> Vec<Vec<u8>> {
     let sent = downlink_nas(server);
@@ -518,8 +527,6 @@ async fn a_gnb_that_does_not_answer_does_not_hold_the_ue_3458() {
     let _paging = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
     let _guamis = super::serve_only_local_guami();
     let server = &mut rig.server;
-    // The NAS timers of the UEs of other tests, in the store all share, run out too.
-    server.ue_auth_state = Arc::new(crate::ue_store::UeStore::new());
 
     let (id, ran) = (34_580_010, 34_590);
     authenticated_while(server, id, ran, Runs::Modification).await;
@@ -537,7 +544,7 @@ async fn a_gnb_that_does_not_answer_does_not_hold_the_ue_3458() {
     };
     passes(server, one_run * retransmissions);
     server.process_nas_timers().await.expect("timers");
-    assert!(take_sent_ngap(server).is_empty(), "not before the limit");
+    assert!(sent_for(server, id).is_empty(), "not before the limit");
     gnb_answers(server, ASSOC, id, ran, None).await;
     gnb_answers(server, ASSOC, id, ran, None).await;
     server.process_waiting_as_keys().await;
@@ -550,10 +557,9 @@ async fn a_gnb_that_does_not_answer_does_not_hold_the_ue_3458() {
         s.retx.as_mut().expect("T3560").deadline = Instant::now();
     });
     server.process_nas_timers().await.expect("timers");
-    let sent = take_sent_ngap(server);
-    let sent: Vec<_> = sent
+    let sent: Vec<_> = sent_for(server, id)
         .iter()
-        .map(|(_, pdu)| super::handler_tests::decode_sent(pdu))
+        .map(|pdu| super::handler_tests::decode_sent(pdu))
         .collect();
     let release = super::handler_tests::Sent::Other(Some(g::ID_UE_CONTEXT_RELEASE as u16));
     assert_eq!(sent, [release], "no command");
