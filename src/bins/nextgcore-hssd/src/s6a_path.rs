@@ -941,11 +941,8 @@ pub fn subscription_data_from_db(
 ) -> s6a::SubscriptionData {
     let mut sub = s6a::SubscriptionData {
         subscriber_status: db.subscriber_status as u32,
-        operator_determined_barring: if db.subscriber_status == 1 {
-            Some(db.operator_determined_barring as u32)
-        } else {
-            None
-        },
+        // A bit mask on S6a (TS 29.272 §7.3.30), the number of the bit in the record.
+        operator_determined_barring: db.barring_bit().map(|bit| 1 << bit),
         access_restriction_data: Some(db.access_restriction_data as u32),
         network_access_mode: db.network_access_mode as u32,
         subscribed_rau_tau_timer: (db.subscribed_rau_tau_timer.max(0) as u32) * 60, // minutes -> seconds
@@ -2391,6 +2388,24 @@ mod tests {
 
         let result = process_resync(&opc, &k, &rand, &auts);
         assert_eq!(result.unwrap_err(), S6aFailure::AuthDataUnavailable);
+    }
+
+    /// #2973: the record has the number of the barring, the AVP its bit.
+    #[test]
+    fn a_bar_is_sent_as_its_bit_2973() {
+        let sent = |status, barring| {
+            let db = nextgcore_dbi::NextgcoreSubscriptionData {
+                subscriber_status: status,
+                operator_determined_barring: barring,
+                ..Default::default()
+            };
+            subscription_data_from_db(&db).operator_determined_barring
+        };
+        assert_eq!(sent(1, 0), Some(0b1), "all packet oriented services");
+        assert_eq!(sent(1, 2), Some(0b100));
+        assert_eq!(sent(1, 8), Some(0b1_0000_0000));
+        assert_eq!(sent(0, 0), None, "service granted");
+        assert_eq!((sent(1, 9), sent(1, -1)), (None, None));
     }
 
     #[test]

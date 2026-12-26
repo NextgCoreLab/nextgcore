@@ -5244,8 +5244,30 @@ fn handle_application_dataset(
 // Data builders (from nudr_handler.rs, adapted for direct SBI response)
 // ============================================================================
 
+/// The `odbPacketServices` of the subscriber (TS 29.571 §5.7.3.2), if the operator bars
+/// packet services (#2973). The other bars are about calls.
+fn packet_services_bar(
+    data: &nextgcore_dbi::types::NextgcoreSubscriptionData,
+) -> Option<&'static str> {
+    match data.barring_bit()? {
+        0 => Some("ALL_PACKET_SERVICES"),
+        1 => Some("ROAMER_ACCESS_HPLMN_AP"),
+        2 => Some("ROAMER_ACCESS_VPLMN_AP"),
+        _ => None,
+    }
+}
+
+/// The bit "NR in 5GS Not Allowed" of the access restriction data (TS 29.272 §7.3.31).
+const NR_IN_5GS_NOT_ALLOWED: i32 = 1 << 10;
+
 fn build_am_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
     let mut am = serde_json::Map::new();
+    if let Some(bar) = packet_services_bar(data) {
+        am.insert("odbPacketServices".to_string(), bar.into());
+    }
+    if data.access_restriction_data & NR_IN_5GS_NOT_ALLOWED != 0 {
+        am.insert("ratRestrictions".to_string(), serde_json::json!(["NR"]));
+    }
     let gpsis = subscriber_gpsis(data);
     if !gpsis.is_empty() {
         am.insert("gpsis".to_string(), serde_json::Value::Array(gpsis));
@@ -5408,6 +5430,10 @@ fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
             );
         }
         sm_entry.insert("singleNssai".to_string(), serde_json::Value::Object(snssai));
+        // The same as in the am-data (TS 29.503 Table 6.1.6.2.8-1, NOTE 2).
+        if let Some(bar) = packet_services_bar(data) {
+            sm_entry.insert("odbPacketServices".to_string(), bar.into());
+        }
         let mut dnn_configs = serde_json::Map::new();
         for sess in &slice.session {
             if let Some(dnn) = &sess.name {
@@ -9160,6 +9186,41 @@ udr:
         assert_eq!(stored(), Some(0x60), "the second one read the old SQN");
     }
 
+    /// #2973: the operator's bar is in the am-data and in every entry of the sm-data, and a
+    /// record without one is served as before.
+    #[test]
+    fn a_bar_is_in_the_am_data_and_the_sm_data_2973() {
+        use nextgcore_dbi::types::{NextgcoreSliceData, NextgcoreSubscriptionData};
+        let served = |status, barring, restrictions| {
+            let data = NextgcoreSubscriptionData {
+                subscriber_status: status,
+                operator_determined_barring: barring,
+                access_restriction_data: restrictions,
+                slice: vec![NextgcoreSliceData::default(); 2],
+                ..Default::default()
+            };
+            (build_am_data(&data), build_sm_data(&data))
+        };
+        // 32 is what the web form writes: handover to non-3GPP access not allowed.
+        for (status, barring) in [(0, 0), (0, 1), (1, 3), (1, 8), (1, 9)] {
+            let (am, sm) = served(status, barring, 32);
+            assert_eq!(am, json!({}), "{status} {barring}");
+            assert!(sm[0].get("odbPacketServices").is_none());
+        }
+        for (barring, bar) in [
+            (0, "ALL_PACKET_SERVICES"),
+            (1, "ROAMER_ACCESS_HPLMN_AP"),
+            (2, "ROAMER_ACCESS_VPLMN_AP"),
+        ] {
+            let (am, sm) = served(1, barring, 0);
+            assert_eq!(am, json!({ "odbPacketServices": bar }));
+            assert_eq!(sm[0]["odbPacketServices"], bar);
+            assert_eq!(sm[1]["odbPacketServices"], bar);
+        }
+        let (am, _) = served(0, 0, 1 << 10 | 32);
+        assert_eq!(am, json!({ "ratRestrictions": ["NR"] }));
+    }
+
     /// #3202: the Closed Access Groups of the record are the `cagData` of the am-data.
     #[test]
     fn the_am_data_has_the_closed_access_groups_3202() {
@@ -12035,6 +12096,43 @@ udr:
             out.push(v);
         }
         out
+    }
+
+    /// #2973: setting and lifting a bar in the subscriber record is told.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bar_set_and_lifted_is_told_2973() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, _l, _p, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        let supi = "imsi-001019900029731";
+        let provision = |status: i32| {
+            let mut record = ambr_document("001019900029731", 1, 2);
+            record.insert("subscriber_status", status);
+            record.insert("operator_determined_barring", 0);
+            nextgcore_dbi::test_store::provision_subscriber_document(supi, record);
+        };
+        provision(0);
+        let (udm, port, mut rx) = status_listener(204).await;
+        subscribe_am_data(&client, supi, port).await;
+        let bar = "ALL_PACKET_SERVICES";
+        for (status, change) in [
+            (
+                1,
+                json!({"op": "ADD", "path": "/odbPacketServices", "newValue": bar}),
+            ),
+            (
+                0,
+                json!({"op": "REMOVE", "path": "/odbPacketServices", "origValue": bar}),
+            ),
+        ] {
+            provision(status);
+            assert_eq!(am_data_watch_pass().await, 1);
+            let told = drain(&mut rx);
+            assert_eq!(told[0]["notifyItems"][0]["changes"], json!([change]));
+        }
+        remove_watchers_of(supi);
+        udm.stop().await.expect("stop");
+        udr.stop().await.expect("stop");
     }
 
     /// #1775, TS 23.502 §4.5.1 / TS 29.505 §5.4.2.6: a provisioning change of a
