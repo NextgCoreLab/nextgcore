@@ -2229,7 +2229,11 @@ pub fn parse_establishment_request(buf: &[u8]) -> Option<EstablishmentRequest> {
         match iei >> 4 {
             // PDU session type (type-1 TV, half-octet IEI 0x9)
             0x9 => {
-                req.requested_pdu_session_type = Some(iei & 0x07);
+                // The unused values are read as IPv4v6 (Table 9.11.4.11.1).
+                req.requested_pdu_session_type = Some(match iei & 0x07 {
+                    0 | 6 => pdu_session_type::IPV4V6,
+                    value => value,
+                });
                 i += 1;
             }
             // SSC mode (type-1 TV, half-octet IEI 0xA)
@@ -3134,6 +3138,17 @@ mod tests {
         assert_eq!(req.integrity_max_rate, (0xFF, 0xFF));
         assert_eq!(req.requested_pdu_session_type, Some(3)); // IPv4v6
         assert_eq!(req.requested_ssc_mode, Some(2));
+    }
+
+    /// #2672, TS 24.501 Table 9.11.4.11.1.
+    #[test]
+    fn an_unused_session_type_is_ipv4v6_2672() {
+        let read = |value: u8| {
+            let buf = [0x2E, 5, 2, 0xC1, 0xFF, 0xFF, 0x90 | value];
+            parse_establishment_request(&buf).and_then(|r| r.requested_pdu_session_type)
+        };
+        let types: Vec<_> = (0..8).filter_map(read).collect();
+        assert_eq!(types, [3, 1, 2, 3, 4, 5, 3, 7]);
     }
 
     #[test]

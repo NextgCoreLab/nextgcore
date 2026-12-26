@@ -477,6 +477,8 @@ The subscription (`pduSessionTypes` in the UDM's `sm-data`) can take types away,
 | nothing | | IPv4, or IPv6 when that is allowed alone |
 | IPv6 | IPv4 alone | refused, cause #50 |
 | IPv4 | IPv6 alone | refused, cause #51 |
+| IPv4, IPv6, IPv4v6 or nothing | neither IPv4 nor IPv6, such as when the DNN has IPv4 alone and the subscription IPv6 alone | refused, cause #28 |
+| Ethernet or Unstructured | | refused, cause #28 |
 
 **The UPF must show that it can.** No feature bit tells it, so the SMF sends a packet with a random value through each UPF and back, in a PFCP session of its own that is deleted at once. It does so after each new association, up to 5 times, 1 s apart, and every 60 s while nothing comes back. Until it has come back the UPF counts as one without IPv6. In a build with `compute-aware-upf`, which spreads sessions over several UPFs, a session with IPv6 goes to one that has shown it. The gauge `smf_upf_cp_tunnel_works{upf="..."}` is 1 or 0 for each UPF, and the log has a line at each change.
 

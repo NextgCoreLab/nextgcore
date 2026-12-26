@@ -1,5 +1,5 @@
 use super::*;
-use pdu_session_type::{ETHERNET, IPV4, IPV4V6, IPV6};
+use pdu_session_type::{ETHERNET, IPV4, IPV4V6, IPV6, UNSTRUCTURED};
 
 fn parsed(yaml: &str) -> Result<Vec<DnnTypes>, String> {
     parse(serde_yaml::from_str(yaml).map_err(|e| e.to_string())?)
@@ -37,10 +37,9 @@ fn the_type_is_one_that_is_allowed_2668() {
     for (allowed, requested, want) in [
         (v4, Some(IPV4), Ok((IPV4, None))),
         (v4, Some(IPV4V6), Ok((IPV4, Some(50)))),
-        (v4, Some(IPV6), Err(Some(50))),
-        (v4, Some(ETHERNET), Err(Some(50))),
+        (v4, Some(IPV6), Err(50)),
         (v4, None, Ok((IPV4, None))),
-        (v6, Some(IPV4), Err(Some(51))),
+        (v6, Some(IPV4), Err(51)),
         (v6, Some(IPV4V6), Ok((IPV6, Some(51)))),
         (v6, Some(IPV6), Ok((IPV6, None))),
         (v6, None, Ok((IPV6, None))),
@@ -49,12 +48,29 @@ fn the_type_is_one_that_is_allowed_2668() {
         (both, Some(IPV4V6), Ok((IPV4V6, None))),
         (both, Some(IPV4), Ok((IPV4, None))),
         (both, Some(IPV6), Ok((IPV6, None))),
-        (v4.and(v6), Some(IPV4), Err(None)),
         // The subscription takes IPv6 away.
         (both.and(v4), Some(IPV4V6), Ok((IPV4, Some(50)))),
-        (both.and(v4), Some(IPV6), Err(Some(50))),
+        (both.and(v4), Some(IPV6), Err(50)),
     ] {
         assert_eq!(allowed.select(requested), want, "{allowed:?} {requested:?}");
+    }
+}
+
+/// #2672, TS 24.501 §6.4.1.4.1: #28 for a type that is not IP, whatever the DNN has, and for
+/// each request when the DNN and the subscription have no IP version in common.
+#[test]
+fn an_unknown_type_is_refused_with_28_2672() {
+    let v4 = Allowed::IPV4;
+    let v6 = Allowed::of(false, true, false);
+    let both = Allowed::of(false, false, true);
+    let none = v4.and(v6);
+    for allowed in [v4, v6, both, none] {
+        for requested in [UNSTRUCTURED, ETHERNET, 7] {
+            assert_eq!(allowed.select(Some(requested)), Err(28), "{allowed:?}");
+        }
+    }
+    for requested in [Some(IPV4), Some(IPV6), Some(IPV4V6), None] {
+        assert_eq!(none.select(requested), Err(28), "{requested:?}");
     }
 }
 
@@ -68,7 +84,7 @@ fn a_shortage_is_no_limit_2668() {
     let both = Allowed::of(false, false, true);
     let (all, no_v4, no_v6, none) = ((true, true), (false, true), (true, false), (false, false));
     let short = Err(Refused::NoneLeft);
-    let limited = |cause| Err(Refused::NotAllowed(Some(cause)));
+    let limited = |cause| Err(Refused::NotAllowed(cause));
     for (allowed, requested, there, want) in [
         (both, Some(IPV4V6), all, Ok((IPV4V6, None))),
         (both, Some(IPV4V6), no_v6, Ok((IPV4, None))),

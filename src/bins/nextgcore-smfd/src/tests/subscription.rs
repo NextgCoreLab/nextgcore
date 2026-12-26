@@ -145,7 +145,7 @@ async fn a_create_follows_the_subscription_2731() {
         (
             up,
             configured("internet", types("IPV6")),
-            (403, "PDUTYPE_DENIED", 51),
+            (403, "PDUTYPE_DENIED", 28),
         ),
         (
             up,
