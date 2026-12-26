@@ -178,32 +178,35 @@ impl<'a> From<&'a crate::context::PolicyBinding> for EventSession<'a> {
     }
 }
 
+/// The Network Identifier of a DNN and, with its leading dot, the Operator Identifier (TS
+/// 23.003 §9A), if it has one.
+pub(crate) fn split_dnn(dnn: &str) -> (&str, Option<&str>) {
+    // ".mnc<3 digits>.mcc<3 digits>.gprs"
+    const LEN: usize = ".mnc001.mcc001.gprs".len();
+    let operator = dnn
+        .len()
+        .checked_sub(LEN)
+        .filter(|at| *at > 0)
+        .and_then(|at| Some((dnn.get(..at)?, dnn.get(at..)?)))
+        .filter(|(_, oi)| {
+            oi.bytes()
+                .zip(".mnc000.mcc000.gprs".bytes())
+                .all(|(c, want)| match want {
+                    b'0' => c.is_ascii_digit(),
+                    _ => c.eq_ignore_ascii_case(&want),
+                })
+        });
+    match operator {
+        Some((ni, oi)) => (ni, Some(oi)),
+        None => (dnn, None),
+    }
+}
+
 /// Whether two DNNs name the same data network, ignoring case. A DNN may be the full
 /// one or its Network Identifier only (TS 29.571 `Dnn`): the Operator Identifiers
 /// (TS 23.003 §9A) are compared when both have one.
 pub(crate) fn same_dnn(a: &str, b: &str) -> bool {
-    fn split(dnn: &str) -> (&str, Option<&str>) {
-        // ".mnc<3 digits>.mcc<3 digits>.gprs"
-        const LEN: usize = ".mnc001.mcc001.gprs".len();
-        let operator = dnn
-            .len()
-            .checked_sub(LEN)
-            .filter(|at| *at > 0)
-            .and_then(|at| Some((dnn.get(..at)?, dnn.get(at..)?)))
-            .filter(|(_, oi)| {
-                oi.bytes()
-                    .zip(".mnc000.mcc000.gprs".bytes())
-                    .all(|(c, want)| match want {
-                        b'0' => c.is_ascii_digit(),
-                        _ => c.eq_ignore_ascii_case(&want),
-                    })
-            });
-        match operator {
-            Some((ni, oi)) => (ni, Some(oi)),
-            None => (dnn, None),
-        }
-    }
-    let ((a_ni, a_oi), (b_ni, b_oi)) = (split(a), split(b));
+    let ((a_ni, a_oi), (b_ni, b_oi)) = (split_dnn(a), split_dnn(b));
     a_ni.eq_ignore_ascii_case(b_ni)
         && match (a_oi, b_oi) {
             (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),

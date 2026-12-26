@@ -11,7 +11,7 @@ use super::eap_authentication_tests::{
 };
 use super::handler_tests::{hold_session, registration_accept_of, Sent};
 use super::ia0_emergency_tests::under_ia0;
-use super::integrity_failure_tests::{protect_uplink, service_request_for};
+use super::integrity_failure_tests::{downlink_mac_verifies, protect_uplink, service_request_for};
 use super::no_security_context_tests::identity_response;
 use super::plain_5gmm_gate_tests::{authentication_response, hxres_star, RAND};
 use super::unconfirmed_identity_tests::{as_itself, Rig};
@@ -108,6 +108,7 @@ pub(super) fn registered(rig: &mut Rig, n: u32, at: At, psis: &[u8], smf: u16) -
     s.arrived_from_eps = at == At::FromEps;
     s.secure_exchange = at == At::Connected;
     s.initial_context_setup_request_sent = at != At::Idle;
+    s.initial_context_setup_response_received = at != At::Idle;
     s.suci = "suci-0-999-70-0-0-0-0000030001".to_string();
     s.policy_association_id = Some("am-x".to_string());
     s.ue_policy_association_id = Some("ue-x".to_string());
@@ -252,19 +253,30 @@ pub(super) fn the_challenge(rig: &mut Rig, what: &str) {
 }
 
 /// The procedure on X's own connection was refused with #90, and X is as it was: still
-/// connected when `stays`, else released and in CM-IDLE.
-async fn assert_refused(rig: &mut Rig, x: &Subscriber, stays: bool, what: &str) {
+/// connected when `stays`, else released and in CM-IDLE. The reject is protected with downlink
+/// NAS COUNT `count`, or plain: when no request was verified.
+async fn assert_refused(rig: &mut Rig, x: &Subscriber, stays: bool, count: Option<u8>, what: &str) {
     let (nas, released) = answers(rig);
     let reject = [0x7E, 0x00, message_type::REGISTRATION_REJECT, 90];
     assert_eq!(nas.len(), 1, "{what}: {nas:02x?}");
-    assert_eq!(nas[0][..4], reject, "{what}");
+    let mut before = x.before.clone();
+    if let Some(count) = count {
+        let secured = [security_header::INTEGRITY_PROTECTED_AND_CIPHERED, count];
+        assert_eq!([nas[0][1], nas[0][6]], secured, "{what}");
+        assert_eq!(nas[0][7..], reject, "{what}");
+        let count = u32::from(count);
+        assert!(downlink_mac_verifies(&x.keys, &nas[0], count), "{what}");
+        before = before.replace(" dl=7 ", &format!(" dl={} ", count + 1));
+    } else {
+        assert_eq!(nas[0], reject, "{what}");
+    }
     assert_eq!(released, !stays, "{what}: the connection");
     if !stays {
         end(&mut rig.server, "complete", x.id, x.ran).await;
     }
     let s = rig.server.ue_auth_state.get(x.id).expect("X is kept");
     assert_eq!(s.is_cm_idle(), !stays, "{what}");
-    assert_eq!(held(rig, x.id), x.before, "{what}");
+    assert_eq!(held(rig, x.id), before, "{what}");
     assert_eq!(
         *rig.seen.lock().expect("seen"),
         Vec::<String>::new(),
@@ -345,7 +357,7 @@ async fn a_record_stays_with_its_subscriber() {
                 assert_ne!(s.amf_ue.kamf, [0x28; 32], "{what}: the new keys");
                 rig.server.forget_ue(x.id);
             } else {
-                assert_refused(&mut rig, &x, false, &what).await;
+                assert_refused(&mut rig, &x, false, verified.then_some(8), &what).await;
                 assert_served(&mut rig, &x, 3000 + n, 7, &what).await;
             }
         }
@@ -529,7 +541,7 @@ async fn a_ue_from_the_eps_keeps_its_connection() {
                 the_challenge(&mut rig, &what);
                 uplink(&mut rig.server, x.id, x.ran, &method.response()).await;
             }
-            assert_refused(&mut rig, &x, true, &what).await;
+            assert_refused(&mut rig, &x, true, None, &what).await;
 
             // B2
             let (_nf, _, seen) = peers(&mut rig, "").await;
@@ -745,7 +757,13 @@ async fn a_refused_emergency_registration_changes_nothing() {
                 let response = protected(&x, &Aka.response(), 6);
                 uplink(&mut rig.server, x.id, x.ran, &response).await;
             }
-            assert_refused(&mut rig, &x, false, what).await;
+            // In C4 the AUTHENTICATION REQUEST had the COUNT before.
+            let count = match what {
+                "C4" => Some(8),
+                "C6" => Some(7),
+                _ => None,
+            };
+            assert_refused(&mut rig, &x, false, count, what).await;
             rig.server
                 .emergency
                 .set_policy(crate::emergency::allow_unauthenticated_emergency());

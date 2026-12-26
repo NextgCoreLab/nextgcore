@@ -1212,9 +1212,16 @@ pub(super) async fn path_switch_smf() -> (
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
-                sink.lock()
-                    .expect("sink")
-                    .push((sm_ref.clone(), n2_type.clone()));
+                // #2681: with its transfer.
+                let info = req.http.parts.iter();
+                let info = info.filter(|p| p.content_id.as_deref() == Some("n2SmInfo"));
+                let seen = match (n2_type.as_str(), info.last()) {
+                    ("PATH_SWITCH_SETUP_FAIL", Some(part)) => {
+                        format!("{n2_type} {:02x?}", &part.data[..])
+                    }
+                    _ => n2_type.clone(),
+                };
+                sink.lock().expect("sink").push((sm_ref.clone(), seen));
                 if n2_type != "PATH_SWITCH_REQ" {
                     return SResp::no_content();
                 }
@@ -2852,8 +2859,8 @@ pub(super) fn sent_to(server: &mut NgapServer, ue: u64) -> Vec<Sent> {
         .collect()
 }
 
-const MOD_CMD: [u8; 5] = [0x2E, 0x02, 0x01, 0xCB, 0x59]; // PDU SESSION MODIFICATION COMMAND
-const MOD_TRANSFER: [u8; 4] = [0x00, 0x00, 0x01, 0x7E];
+pub(super) const MOD_CMD: [u8; 5] = [0x2E, 0x02, 0x01, 0xCB, 0x59]; // PDU SESSION MODIFICATION COMMAND
+pub(super) const MOD_TRANSFER: [u8; 4] = [0x00, 0x00, 0x01, 0x7E];
 
 /// #757 scenario 1: a CM-CONNECTED UE whose PSI 2 user plane is deactivated gets
 /// smfd's downlink-data N1N2 (`PDU_RES_SETUP_REQ`, no N1, no transfer). The AMF
@@ -5085,12 +5092,16 @@ pub(super) struct SentIcs {
     pub(super) security_key: Vec<u8>,
     /// #2033: the Allowed NSSAI, as `(sst, sd)`.
     pub(super) allowed_nssai: Vec<(u8, Option<u32>)>,
+    /// #2687: the UE Radio Capability for Paging, octet for octet.
+    pub(super) for_paging: Option<Vec<u8>>,
 }
 
 /// Decode `pdu` as an INITIAL CONTEXT SETUP REQUEST, or `None` for anything else.
 pub(super) fn decode_ics(pdu: &[u8]) -> Option<SentIcs> {
     use g::InitialContextSetupRequestProtocolIEs_EntryValue as V;
-    let Ok(g::NGAP_PDU::InitiatingMessage(m)) = nextgcore_ngap_gen::decode(pdu) else {
+    let Ok((g::NGAP_PDU::InitiatingMessage(m), _)) =
+        nextgcore_ngap_gen::decode_with_unknown_ies(pdu)
+    else {
         return None;
     };
     let g::InitiatingMessageValue::Id_InitialContextSetup(req) = m.value else {
@@ -5103,6 +5114,10 @@ pub(super) fn decode_ics(pdu: &[u8]) -> Option<SentIcs> {
         items: Vec::new(),
         security_key: Vec::new(),
         allowed_nssai: Vec::new(),
+        for_paging: crate::ngap_asn1::find_protocol_ie_value(
+            pdu,
+            g::ID_UE_RADIO_CAPABILITY_FOR_PAGING,
+        ),
     };
     for ie in req.protocol_i_es.0 {
         match ie.value {

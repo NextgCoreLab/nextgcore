@@ -810,11 +810,7 @@ async fn an_am_policy_reevaluation_keeps_a_change_made_during_its_read_2847() {
                 .unwrap()
         })
         .await;
-    let udr = sbi_path::DiscoveredEndpoint {
-        host: "127.0.0.1".to_string(),
-        port: addr.port(),
-        scheme: "http".to_string(),
-    };
+    let udr = Producer::At("127.0.0.1".to_string(), addr.port());
     let read = |ctx: &std::sync::Arc<std::sync::RwLock<crate::context::PcfContext>>| {
         ctx.read().unwrap().ue_am_modify(id, |ue_am| ue_am.clone())
     };

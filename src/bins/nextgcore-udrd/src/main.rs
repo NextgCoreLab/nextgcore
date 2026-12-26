@@ -88,7 +88,7 @@ struct Args {
     #[arg(long)]
     tls_key: Option<String>,
 
-    /// Path to the JSON snapshot file for non-subscriber resource trees
+    /// Path to the state file for non-subscriber resource trees
     /// (exposure-data, application-data, smf-registrations, subs-to-notify).
     /// When unset (the default), these trees are kept purely in-memory and are
     /// lost on restart. Also settable via NEXTGCORE_UDR_STATE_FILE.
@@ -714,6 +714,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to stop SBI server: {e}"))?;
     log::info!("SBI HTTP/2 server stopped");
+    nextgcore_udrd::data_store::store().written().await;
 
     // Close legacy SBI server
     udr_sbi_close();
@@ -901,8 +902,50 @@ async fn data_access_refusal(request: &SbiRequest, production: bool) -> Option<S
     owner_binding::nf_type_refusal_with(request, owner, reason, production).await
 }
 
+/// `request` with the one spelling of its path (#3287), which every check and handler below
+/// reads. The server has checked the scopes of the token for the path as it was sent, so a path
+/// that names another service, or needs another resource scope, than that one is refused.
+fn with_canonical_path(mut request: SbiRequest) -> Result<SbiRequest, Box<SbiResponse>> {
+    use nextgcore_sbi::message::UriComponents;
+    use nextgcore_sbi::resource_scope::required_resource_scope;
+    let sent = &request.header.uri;
+    let (path, query) = match sent.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (sent.as_str(), None),
+    };
+    if !path.contains('%') {
+        return Ok(request);
+    }
+    let refused = |detail| Box::new(send_bad_request(detail, Some("INVALID_MSG_FORMAT")));
+    let segments: Option<Vec<_>> = path.split('/').map(data_store::canonical_segment).collect();
+    let segments =
+        segments.ok_or_else(|| refused("The path has a percent-encoding that is not accepted"))?;
+    let mut uri = segments.join("/");
+    if let Some(query) = query {
+        uri = format!("{uri}?{query}");
+    }
+    let method = &request.header.method;
+    if required_resource_scope(method, &uri) != required_resource_scope(method, sent) {
+        return Err(refused("The name of a resource is percent-encoded"));
+    }
+    let checked = UriComponents::of_received(sent);
+    let served = UriComponents::of_received(&uri);
+    if (&checked.api_name, &checked.api_version) != (&served.api_name, &served.api_version) {
+        return Err(refused(
+            "The service name or the version is percent-encoded",
+        ));
+    }
+    request.header.uri = uri;
+    request.header.decompose_received();
+    Ok(request)
+}
+
 /// SBI request handler for UDR
 async fn udr_sbi_request_handler(request: SbiRequest) -> SbiResponse {
+    let request = match with_canonical_path(request) {
+        Ok(request) => request,
+        Err(refused) => return *refused,
+    };
     // #2079: a write of the UDM's context data from any other NF, and (#2303) any
     // access to the UE ID mappings from an NF other than the NEF, is refused
     // before anything is routed, counted, stored or notified.
@@ -911,8 +954,14 @@ async fn udr_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     }
     // #1334: Nudr operations, counted by outcome.
     let operation = nextgcore_udrd::metrics::classify(&request.header.method, &request.header.uri);
+    let changes = request.header.method != "GET";
     let response = if nextgcore_metrics::nf::is_ready() {
-        udr_sbi_route(request).await
+        let response = udr_sbi_route(request).await;
+        // #2978: what the answer says is there after a restart, too.
+        if changes {
+            data_store::store().written().await;
+        }
+        response
     } else {
         store_not_open()
     };
@@ -2662,11 +2711,21 @@ fn handle_smf_registrations(
                 if let Ok(mut ctx) = udr_ctx.write() {
                     ctx.sess_remove(supi, psi);
                 }
-                ds.smf_registration_remove(supi, pdu_session_id);
+            }
+            let _in_order = change_in_order();
+            let removed = if !pdu_session_id.is_empty() {
+                let one = ds.smf_registration_remove(supi, pdu_session_id);
+                one.map(|_| pdu_session_id.to_string())
+                    .into_iter()
+                    .collect()
             } else {
                 // Collection DELETE removes all registrations for the SUPI.
-                ds.smf_registrations_remove_by_supi(supi);
-            }
+                ds.smf_registrations_remove_by_supi(supi)
+            };
+            let paths = removed.iter().map(|psi| {
+                format!("/nudr-dr/v2/subscription-data/{supi}/context-data/smf-registrations/{psi}")
+            });
+            data_store::notify_subscription_data_removed(supi, &paths.collect::<Vec<_>>());
             SbiResponse::with_status(204)
         }
         _ => send_method_not_allowed(method, "context-data/smf-registrations"),
@@ -3223,8 +3282,8 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
         "ue-policy-set" => match method {
             "GET" => {
                 log::debug!("[{supi}] GET ue-policy-set");
-                // udrd-05: prefer stored UePolicySet when provisioned (udrd-04);
-                // fall back to a minimal derived default built from subscription slices.
+                // Without a stored one the set is empty: all its members are optional (TS 29.519
+                // §5.4.2.4), and the subscription has nothing for them.
                 if let Some(stored) = policy_doc_get(supi, "ue-policy-set") {
                     let stored = apply_fields_param(stored, request);
                     return SbiResponse::with_status(200)
@@ -3235,41 +3294,9 @@ async fn handle_policy_ue_data(parts: &[&str], method: &str, request: &SbiReques
                 )
                 .await
                 {
-                    Ok(data) => {
-                        // Build a minimal UePolicySet with subscribed S-NSSAIs
-                        let mut subscribed_ue_pol_sections = serde_json::Map::new();
-                        for slice in &data.slice {
-                            let snssai_key = if slice.s_nssai.has_sd() {
-                                format!("{:02x}-{:06x}", slice.s_nssai.sst, slice.s_nssai.sd.v)
-                            } else {
-                                format!("{:02x}", slice.s_nssai.sst)
-                            };
-                            subscribed_ue_pol_sections.insert(
-                                snssai_key,
-                                serde_json::json!({
-                                    "upsi": [],
-                                    "allowedRouteSelDescs": {}
-                                }),
-                            );
-                        }
-                        let response = serde_json::json!({
-                            "subscPolicySections": subscribed_ue_pol_sections
-                        });
-                        let response = apply_fields_param(response, request);
-                        SbiResponse::with_status(200)
-                            .with_body(response.to_string(), "application/json")
-                    }
-                    Err(e) => {
-                        if let Some(resp) = ue_id_rejection(&e) {
-                            return resp;
-                        }
-                        if store_error_is_outage(&e) {
-                            return store_outage(supi, "ue-policy-set", &e);
-                        }
-                        // Return empty UePolicySet as default (TS 29.519)
-                        SbiResponse::with_status(200)
-                            .with_body("{}".to_string(), "application/json")
-                    }
+                    Ok(_) => SbiResponse::with_status(200)
+                        .with_body("{}".to_string(), "application/json"),
+                    Err(e) => store_read_failure(supi, "ue-policy-set", &e),
                 }
             }
             "PUT" => policy_put(supi, "ue-policy-set", request),
@@ -4028,8 +4055,7 @@ fn check_subscription_data_member(
 // a 5xx, leaves the state, so the change is resent once a backoff has passed; a
 // subscriber failing for an hour is removed. Each subscription gets at most one
 // notification per pass, and passes run one after another, so a later change
-// cannot overtake an earlier one. Bounds, concurrency, expiry and the once-per-pass
-// persist: see `am_data_watch_pass_with` (#1775 review).
+// cannot overtake an earlier one. Bounds, concurrency and expiry: see `am_data_watch_pass_with` (#1775 review).
 
 /// The watch period env var, in milliseconds; `0` turns the watch off.
 const AM_DATA_WATCH_ENV: &str = "UDR_AM_DATA_WATCH_MS";
@@ -4210,8 +4236,7 @@ enum WatchOutcome {
 ///   [`AM_DATA_WATCH_CONCURRENCY`] at once). Each subscription gets at most one
 ///   notification per pass, and the passes run one after another, so its changes
 ///   still arrive in order;
-/// - the state is written to the store without a snapshot each, and persisted once
-///   at the end of the pass, on a blocking thread.
+/// - the pass ends when what it stored is in the state file.
 async fn am_data_watch_pass_at(now: std::time::Instant, now_epoch: i64) -> usize {
     am_data_watch_pass_with(now, now_epoch, am_data_watch_max()).await
 }
@@ -4220,7 +4245,6 @@ async fn am_data_watch_pass_at(now: std::time::Instant, now_epoch: i64) -> usize
 async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: usize) -> usize {
     use data_store::DATA_NOTIFIED_COLLECTION as NOTIFIED;
     let ds = data_store::store();
-    let mut dirty = false;
 
     remove_expired_subscriptions(now_epoch);
     let watchers = data_store::provisioned_data_watchers();
@@ -4234,7 +4258,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
         .collect();
     for (key, _) in ds.doc_list(NOTIFIED) {
         if !watched.contains(&key) {
-            dirty |= ds.doc_remove_deferred(NOTIFIED, &key);
+            ds.doc_remove(NOTIFIED, &key);
         }
     }
     let live: std::collections::HashSet<&str> =
@@ -4293,8 +4317,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             let key = data_store::notified_key(&sub.id, set);
             match ds.doc_get(NOTIFIED, &key) {
                 None => {
-                    ds.doc_put_deferred(NOTIFIED, &key, now);
-                    dirty = true;
+                    ds.doc_put(NOTIFIED, &key, now);
                 }
                 Some(told) if told == now => {}
                 Some(told) => {
@@ -4356,9 +4379,8 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
         match outcome {
             WatchOutcome::Advance(now_data, ok) => {
                 for (key, now) in now_data {
-                    ds.doc_put_deferred(NOTIFIED, &key, now);
+                    ds.doc_put(NOTIFIED, &key, now);
                 }
-                dirty = true;
                 delivered += usize::from(ok);
                 if let Some(f) = am_data_failures().as_mut() {
                     f.remove(&id);
@@ -4366,7 +4388,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             }
             WatchOutcome::Gone => {
                 ds.sub_remove(&id);
-                dirty |= forget_notified(&id);
+                forget_notified(&id);
                 if let Some(f) = am_data_failures().as_mut() {
                     f.remove(&id);
                 }
@@ -4395,26 +4417,22 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
                         AM_DATA_DEAD_AFTER.as_secs()
                     );
                     ds.sub_remove(&id);
-                    dirty |= forget_notified(&id);
+                    forget_notified(&id);
                 }
             }
         }
     }
-    if dirty {
-        let _ = tokio::task::spawn_blocking(|| data_store::store().persist_now()).await;
-    }
+    ds.written().await;
     delivered
 }
 
-/// Remove what subscription `sub_id` was last told of: whether there was anything.
-fn forget_notified(sub_id: &str) -> bool {
+/// Remove what subscription `sub_id` was last told of.
+fn forget_notified(sub_id: &str) {
     let ds = data_store::store();
-    let mut any = false;
     for set in data_store::WATCHED_DATA_SETS {
         let key = data_store::notified_key(sub_id, set);
-        any |= ds.doc_remove_deferred(data_store::DATA_NOTIFIED_COLLECTION, &key);
+        ds.doc_remove(data_store::DATA_NOTIFIED_COLLECTION, &key);
     }
-    any
 }
 
 /// The subscriptions a pass serves, out of `watchers` (sorted by id): at most `max`,
@@ -6364,6 +6382,60 @@ mod tests {
         assert_eq!(refused.status, 403);
         assert_eq!(served.status, 200, "{:?}", served.http.content);
         assert!(served.http.content.as_deref().unwrap_or("").contains(k));
+    }
+
+    /// #3287: a path whose service name or version is encoded is not served, whatever the
+    /// scope of the token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_encoded_service_or_version_is_not_served_3287() {
+        use nextgcore_sbi::test_support::oauth2 as stand_in;
+        let _store = DbiTestStore::enable().await;
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        let (udr_listener, udr_addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let mut cfg = udr_oauth2_listener(NextgcoreSbiServerConfig::new(udr_addr));
+        cfg.oauth2_jwks = Some(stand_in::jwks_for(&sk, stand_in::TEST_NRF_KID));
+        let udr = SbiServer::on_listener(cfg, udr_listener);
+        udr.start(udr_sbi_request_handler)
+            .await
+            .expect("UDR SBI server starts");
+        let client = SbiClient::with_host_port("127.0.0.1", udr_addr.port());
+        let get = |path: String, scope: &str| {
+            let token = stand_in::es256_access_token(&sk, stand_in::TEST_NRF_KID, "UDR", scope);
+            let req = SbiRequest::get(path).with_header("authorization", format!("Bearer {token}"));
+            let client = &client;
+            async move { client.send_request(req).await.expect("response").status }
+        };
+        let tail = "policy-data/ues/imsi-001019900032870/am-data";
+        nextgcore_dbi::test_store::provision_subscriber("imsi-001019900032870", &[]);
+        let plain = format!("/nudr-dr/v2/{tail}");
+        assert_eq!(get(plain.clone(), "nudr-dr").await, 200);
+        assert_eq!(get(plain, "nudr-group-id-map").await, 403);
+        for head in [
+            "nudr-dr/%762",
+            "nudr-dr/v%32",
+            "nudr%2Ddr/v2",
+            "%6Eudr-dr/v2",
+        ] {
+            for scope in ["nudr-dr", "nudr-group-id-map"] {
+                let status = get(format!("/{head}/{tail}"), scope).await;
+                assert!([400, 403].contains(&status), "{head}, {scope}: {status}");
+            }
+        }
+        udr.stop().await.expect("stop");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_service_scope_follows_the_router() {
+        let _store = DbiTestStore::enable().await;
+        nextgcore_dbi::test_store::provision_subscriber("imsi-001019900012345", &[]);
+        let served = nextgcore_sbi::test_support::oauth2::assert_service_scope_follows_the_router(
+            nextgcore_sbi::types::NfType::Udr,
+            udr_sbi_request_handler,
+            "/nudr-dr/v2/policy-data/ues/imsi-001019900012345/am-data",
+            "nudr-group-id-map",
+        )
+        .await;
+        assert_eq!(served, 200);
     }
 
     /// #1811: the REAL router behind the UDR's OAuth2 listener
@@ -10461,8 +10533,204 @@ udr:
         udr.stop().await.expect("stop");
     }
 
+    /// #2976: the UE policy set of a subscriber that has none is empty, whatever its slices,
+    /// and an unknown subscriber has none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ue_policy_set_is_not_made_up_2976() {
+        let (udr, client, _listener, _cb, _rx) = start_udr_and_listener().await;
+        let _dbi = DbiTestStore::enable().await;
+        nextgcore_dbi::test_store::provision_subscriber_document(
+            "imsi-001019900029760",
+            nextgcore_dbi::mongodb::bson::doc! {
+                "imsi": "001019900029760", "slice": [{ "sst": 1, "session": [] }],
+            },
+        );
+        let path = |supi: &str| format!("/nudr-dr/v2/policy-data/ues/{supi}/ue-policy-set");
+        let resp = client
+            .get(&path("imsi-001019900029760"))
+            .await
+            .expect("GET");
+        assert_eq!((resp.status, json_of(&resp)), (200, json!({})));
+        let resp = client
+            .get(&path("imsi-001019900029761"))
+            .await
+            .expect("GET");
+        assert_eq!(resp.status, 404);
+        assert_eq!(json_of(&resp)["cause"], "USER_NOT_FOUND");
+        udr.stop().await.expect("stop");
+    }
+
+    /// #2977: a removed SMF registration is told, all of one request together and only what
+    /// the subscriber monitors. Nothing is told when there was none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removed_smf_registration_is_told_2977() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, listener, cb_port, mut rx) = start_udr_and_listener().await;
+        let supi = "imsi-001019900002977";
+        let all = format!("/nudr-dr/v2/subscription-data/{supi}/context-data/smf-registrations");
+        let one = |psi: u8| format!("{all}/{psi}");
+        for psi in [5, 6, 7] {
+            let body = json!({
+                "smfInstanceId": "9f7d5a3e-0000-4000-8000-000000002977",
+                "pduSessionId": psi,
+                "singleNssai": { "sst": 1 },
+                "dnn": "internet",
+                "plmnId": { "mcc": "001", "mnc": "01" },
+            });
+            let resp = client.put_json(&one(psi), &body).await.expect("PUT");
+            assert_eq!(resp.status, 201);
+        }
+        for (cb, monitored) in [("all", all.clone()), ("six", one(6))] {
+            let body = json!({
+                "ueId": supi,
+                "callbackReference": format!("http://127.0.0.1:{cb_port}/cb/{cb}"),
+                "monitoredResourceUris": [monitored],
+            });
+            let subs = "/nudr-dr/v2/subscription-data/subs-to-notify";
+            assert_eq!(
+                client.post_json(subs, &body).await.expect("POST").status,
+                201
+            );
+        }
+        let gone = |notify: &serde_json::Value| -> Vec<String> {
+            let items = notify["notifyItems"].as_array().expect("items").iter();
+            items
+                .map(|item| {
+                    assert_eq!(item["changes"], json!([{ "op": "REMOVE", "path": "" }]));
+                    item["resourceId"].as_str().expect("resourceId").to_string()
+                })
+                .collect()
+        };
+        assert_eq!(client.delete(&one(5)).await.expect("DELETE").status, 204);
+        let (path, notify) = recv_notification(&mut rx).await;
+        assert_eq!((path.as_str(), gone(&notify)), ("/cb/all", vec![one(5)]));
+
+        assert_eq!(client.delete(&all).await.expect("DELETE").status, 204);
+        let mut told = Vec::new();
+        for _ in 0..2 {
+            let (path, notify) = recv_notification(&mut rx).await;
+            told.push((path, gone(&notify)));
+        }
+        told.sort();
+        let expected = [
+            ("/cb/all".to_string(), vec![one(6), one(7)]),
+            ("/cb/six".to_string(), vec![one(6)]),
+        ];
+        assert_eq!(told, expected);
+
+        for nothing in [one(5), all.clone()] {
+            assert_eq!(client.delete(&nothing).await.expect("DELETE").status, 204);
+        }
+        let more = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+        assert!(more.is_err(), "{more:?}");
+        udr.stop().await.expect("udr stops");
+        listener.stop().await.expect("listener stops");
+    }
+
+    /// #3287: however a consumer encodes a segment, it names the same resource.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_encoded_segment_names_the_same_resource_3287() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let (udr, client, listener, cb_port, mut rx) = start_udr_and_listener().await;
+        let path = |id: &str| format!("/nudr-dr/v2/policy-data/sponsor-connectivity-data/{id}");
+        let body = json!({
+            "notificationUri": format!("http://127.0.0.1:{cb_port}/cb"),
+            "monitoredResourceUris": [path("a%3ab")],
+        });
+        let subs = "/nudr-dr/v2/policy-data/subs-to-notify";
+        assert_eq!(
+            client.post_json(subs, &body).await.expect("POST").status,
+            201
+        );
+        let resp = client
+            .put_json(&path("a%3Ab"), &json!({ "aspIds": ["x"] }))
+            .await;
+        let resp = resp.expect("PUT");
+        assert_eq!(resp.status, 201);
+        assert_eq!(resp.http.get_header("Location"), Some(&path("a:b")));
+        recv_notification(&mut rx).await;
+        // An encoded slash makes no new segment, and an encoded percent sign is one.
+        let put = client
+            .put_json(&path("c%2Fd"), &json!({ "aspIds": ["y"] }))
+            .await;
+        assert_eq!(put.expect("PUT").status, 201);
+        for (id, status) in [
+            ("a:b", 200),
+            ("%61:b", 200),
+            ("c%2fd", 200),
+            ("c/d", 404),
+            ("c%252Fd", 404),
+            ("%", 400),
+            ("%2", 400),
+            ("%zz", 400),
+            ("a%FF", 400),
+            ("%2e", 400),
+            ("%2E%2e", 400),
+            ("a%0Ab", 400),
+        ] {
+            let resp = client.get(&path(id)).await.expect("GET");
+            assert_eq!(resp.status, status, "{id}");
+        }
+        udr.stop().await.expect("udr stops");
+        listener.stop().await.expect("listener stops");
+    }
+
+    /// #3287: the checks of the caller and the handler read the same path. A path that needs a
+    /// scope only once decoded is refused, because the server checked the one that was sent.
+    #[test]
+    fn the_checks_read_the_path_of_the_handler_3287() {
+        use nextgcore_sbi::resource_scope::required_resource_scope;
+        let ue = "/nudr-dr/v2/subscription-data/5G%3aa";
+        let read = |method: &str, uri: String| {
+            let mut request = SbiRequest::get(uri);
+            request.header.method = method.to_string();
+            with_canonical_path(request).map(|r| r.header.uri)
+        };
+        for (method, encoded, plain) in [
+            (
+                "GET",
+                "authentication-data/authentication%2Dsubscription",
+                "authentication-data/authentication-subscription",
+            ),
+            (
+                "GET",
+                "authentication%2ddata/authentication-subscription",
+                "authentication-data/authentication-subscription",
+            ),
+            (
+                "PUT",
+                "context-data/amf-3gpp%2Daccess",
+                "context-data/amf-3gpp-access",
+            ),
+        ] {
+            let refused = read(method, format!("{ue}/{encoded}")).expect_err(encoded);
+            assert_eq!(refused.status, 400, "{encoded}");
+            let uri = read(method, format!("{ue}/{plain}?a=%2F")).expect(plain);
+            assert_eq!(
+                uri,
+                format!("/nudr-dr/v2/subscription-data/5G:a/{plain}?a=%2F")
+            );
+            assert!(required_resource_scope(method, &uri).is_some(), "{uri}");
+        }
+        // The parsed parts are those of the path that is served.
+        let request = SbiRequest::get("/nudr-dr/v2/policy-data/ues/a%3Ab/am-data");
+        let header = with_canonical_path(request).expect("served").header;
+        assert_eq!(header.service_name.as_deref(), Some("nudr-dr"));
+        assert_eq!(header.api_version.as_deref(), Some("v2"));
+        assert_eq!(header.resource, ["policy-data", "ues", "a:b", "am-data"]);
+        // The first two segments name the service and the version, whatever the others say.
+        let request = SbiRequest::get("/nudr-dr/a/ues/%761");
+        let header = with_canonical_path(request).expect("served").header;
+        assert_eq!(header.service_name.as_deref(), Some("nudr-dr"));
+        assert_eq!(header.api_version, None);
+        assert_eq!(header.resource, ["a", "ues", "v1"]);
+        for uri in ["/nudr-dr/%762/ues", "/nudr%2Ddr/v2/ues"] {
+            assert!(read("GET", uri.into()).is_err(), "{uri}");
+        }
+    }
+
     /// The `200 {}` vs `404` question the issue asks to settle explicitly: KEPT
-    /// as `200 {}` for `am-data` and `ue-policy-set`, because those documents'
+    /// as `200 {}` for `am-data`, because its
     /// members are all optional, so "this subscriber has no AM policy data" is a
     /// representable answer — while a `404` would also be the answer for "no such
     /// subscriber", collapsing two facts a PCF may want to distinguish. `sm-data`
@@ -10479,7 +10747,7 @@ udr:
             "imsi-001019900018706",
             nextgcore_dbi::mongodb::bson::doc! { "imsi": "001019900018706" },
         );
-        for resource in ["am-data", "ue-policy-set"] {
+        for resource in ["am-data"] {
             let resp = client
                 .get(&format!("/nudr-dr/v2/policy-data/ues/{supi}/{resource}"))
                 .await

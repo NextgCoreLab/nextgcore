@@ -131,6 +131,7 @@ Counted at the Nsmf_PDUSession_CreateSMContext answer (TS 29.502 §5.2.2.2), mod
 | `smf_session_abandoned_released_total` | counter | | of those, the ones that had established a session: released (N4 session, SM policy, address, NSACF, UECM, SDM, EASDF) because the AMF never received its `smContextRef` |
 | `smf_session_failure_cause_total` | counter | `cause`: the 5GSM cause of the PDU SESSION ESTABLISHMENT REJECT (0..255, TS 24.501 §9.11.4.2), or `none` when the answer carries no N1 reject | refusals by cause |
 | `smf_limit_refusals_total` | counter | `limit` (`ue`, `session`) | sessions refused because the SMF holds as many as `global.max.ue` allows |
+| `smf_pcc_rules_not_charged_total` | counter | | PCC rules, for each session, that the PCF has charged. The SMF does not support charging, so their usage goes to no CHF (#2737) |
 
 ### SMF release-cleanup reconciler (`src/bins/nextgcore-smfd/src/reconcile.rs`, #1875)
 

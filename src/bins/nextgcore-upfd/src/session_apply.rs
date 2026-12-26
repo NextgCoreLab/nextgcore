@@ -481,9 +481,9 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                 if let Some(qfi_val) = q.qfi {
                     qer.set_qfi(qfi_val);
                 }
-                if qer.is_xr {
+                if qer.is_gbr() {
                     log::info!(
-                        "Installed XR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
+                        "Installed GBR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
                         qer.qer_id, qer.qfi, qer.ul_gbr, qer.dl_gbr
                     );
                 }
@@ -558,9 +558,8 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         .as_ref()
                         .filter(|f| !f.ch && f.teid != 0)
                         .filter(|f| {
-                            p.pdi.source_interface == data_plane::SRC_INTF_CORE
-                                || (p.pdi.source_interface == data_plane::SRC_INTF_ACCESS
-                                    && f.teid != ul_teid)
+                            p.pdi.source_interface != data_plane::SRC_INTF_ACCESS
+                                || f.teid != ul_teid
                         })
                     {
                         tunnels.insert(p.pdr_id, f.teid);
@@ -999,10 +998,10 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         .map(|q| q.qer_id)
                         .chain(updated_qers.iter().map(|u| u.qer_id))
                         .filter_map(|id| dp_qers.get(&id))
-                        .filter(|q| q.is_xr)
+                        .filter(|q| q.is_gbr())
                     {
                         log::info!(
-                            "Updated XR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
+                            "Updated GBR QER {} (QFI={:?}, GBR UL/DL={}/{} kbps) for SEID={upf_seid:#x}",
                             qer.qer_id, qer.qfi, qer.ul_gbr, qer.dl_gbr
                         );
                     }

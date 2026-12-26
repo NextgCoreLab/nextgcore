@@ -54,9 +54,11 @@ SMF ──201 multipart {SmContext, n1SmMsg, n2SmInfo}──▶ AMF ──▶ gN
 
 5. **UDM, then SM policy (PCF, or subscription / config default).** The SMF first registers with the UDM as the serving SMF (`udm::register_as_serving_smf`, `Nudm_UECM_Registration`), fetches the SM subscription data (`udm::fetch_sm_data`, `Nudm_SDM_Get sm-data`) and subscribes to changes (`udm::subscribe_sm_data`), all in `src/bins/nextgcore-smfd/src/udm.rs` (#79, #293). The subscribed Session-AMBR and default 5QI are the baseline; the PCF outranks them (TS 29.512 §4.2.2.5 / §4.2.2.6: the PCF authorises the Session-AMBR and default QoS "based on the operator's policy", with the subscribed values as input; TS 23.501 §5.7.2.7). `policy::resolve_pcf_endpoint()` then decides the source:
    - **PCF present:** `policy::sm_policy_create(...)` performs Npcf_SMPolicyControl_Create (per code comments, TS 29.512 §4.2.2) and returns a `PolicyDecision` (default 5QI, Session-AMBR UL/DL, PCC rules). A PCF *rejection* fails the session (cause #29-family); a PCF that is configured-but-**unreachable** is a hard `504` failure with cause #38 — no silent fallback.
-   - **No PCF:** the subscribed values, else `PolicyDecision::config_default_for_dnn(&dnn)` applies a documented default (DNN-derived 5QI, AMBR 100/100 Mbps). An "xr" DNN yields a delay-critical GBR XR 5QI so the XR QER path below is still exercised.
+   - **No PCF:** `default_flow::local_decision(...)` takes the subscribed values, else a documented default (5QI 9, AMBR 100/100 Mbps). A subscribed default 5QI is never a GBR one (TS 23.501 §5.7.2.7); an entry of `smf.policy.gbr_default_flows` gives the sessions of a DNN a GBR default QoS flow, for example for XR.
 
-   The decision is then post-processed: `decision.ensure_xr_for_dnn(&dnn)` (Rel-18 XR 5QI upgrade for an XR DNN) and, for a `redcapIndication` UE, a Session-AMBR cap (default 150/50 Mbps DL/UL, env-overridable) applied once so it flows to the N1 accept, the PFCP QER, and the stored binding.
+   The PCF gives the bit rates of a GBR default 5QI with it (TS 29.512 §4.2.6.3.3); without them the session is refused, because neither the NG-RAN nor the UE can be told of the flow.
+
+   The decision is then post-processed: for a `redcapIndication` UE, a Session-AMBR cap (default 150/50 Mbps DL/UL, env-overridable) applied once so it flows to the N1 accept, the PFCP QER, and the stored binding.
 
 6. **PFCP Session Establishment toward the UPF.** `pfcp_session_establish` (`main.rs`) builds and sends the N4 request. See [The PFCP session, as built](#the-pfcp-session-as-built) for the exact PDR/FAR/QER layout. On success it returns the UPF's `UP F-SEID`, the UPF N3 GTP-U TEID, and the UPF N3 address, and stores the `upf_seid` in `SmfContext.pfcp_sessions` keyed by `smContextRef`.
 
@@ -87,7 +89,7 @@ Either way the SMF then calls `pfcp_session_modify` (`main.rs`), which sends a P
 | F-SEID | `smf_n4_seid = (sess_idx \| 0x1000)` | SMF's own SEID |
 | APN/DNN, S-NSSAI | from the request | |
 | **Create QER 1** | Session-AMBR as MBR UL/DL, gates open, QFI | enforces authorized AMBR |
-| **Create QER 2** (conditional) | XR GBR UL/DL | only when the authorized 5QI is XR (82–85); GBR is the wire-stable XR signal since a 6-bit QFI cannot carry an 82–85 5QI |
+| **Create QER 2** (conditional) | GFBR and MFBR UL/DL of the default QoS flow | only when that is a GBR flow, which the Session-AMBR of QER 1 does not limit (TS 23.501 §5.7.1.8); PDR 1 and 2 then name QER 2 |
 | **Create PDR 1** (uplink) | source interface **Access(0)**, F-TEID `teid=0` (UPF allocates), outer-header-removal GTP-U/UDP/IPv4, FAR 1, QER, QFI | |
 | **Create FAR 1** (uplink) | apply-action **FORW(0x02)**, dest interface **N6/SGi(2)** | |
 | **Create PDR 2** (downlink) | source interface **Core(1)**, UE IP as destination, FAR 2 | |
@@ -165,6 +167,7 @@ Grounded in the code, not aspirational:
 - **Bespoke NAS 5GSM encoder.** `policy::build_establishment_accept` hand-writes bytes (golden-tested, byte-identical to the legacy layout) rather than using a general NAS codec.
 - **Bespoke PFCP TLV codec with a hand-rolled response parser.** PFCP messages are built/parsed via each daemon's `n4_build`; `pfcp_session_establish` walks response TLVs manually, in parallel with the typed structs in `nextgcore-pfcp`.
 - **N1/N2 carried inline in CreateSMContext.** Establishment does not use `Namf_Communication` N1N2MessageTransfer (smfd-03); network-initiated release, modification and paging do.
+- **Release on request of the AMF.** An UpdateSMContext with `release: true` starts the network-initiated release (TS 29.502 §5.2.2.3.20). With the cause `REL_DUE_TO_SUBSCRIPTION_CHANGE` the UE is told 5GSM cause #8, else #36. The SMF does not release a session by itself when the operator bars the subscriber: that is for the AMF.
 - **IPv4 only.** IPv6/Ethernet/Unstructured sessions are rejected (cause #50); the IP pool is a single `/16` bitmap with no per-DNN/per-slice pools.
 - **Userspace UPF forwarder, Linux-only TUN.** No eBPF/kernel offload; `data_plane.rs` uses `unsafe libc::read`/`write`; the macOS TUN path is a stub. The `nextgcore-tun` library is unused by the UPF.
 - **Optional NFs fail open.** A missing/unreachable NSACF (and a missing PCF) do not block the basic data path by design.

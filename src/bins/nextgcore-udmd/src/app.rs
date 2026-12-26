@@ -301,6 +301,19 @@ pub(crate) async fn peer_client(
     }
 }
 
+/// The client for a `producer` of type `target`: [`peer_client`], or one through the SCP
+/// that finds the producer and requests the token for it (#2931).
+pub(crate) async fn producer_client(
+    producer: &nextgcore_sbi::delegated::Producer,
+    target: nextgcore_sbi::types::NfType,
+) -> Arc<nextgcore_sbi::client::SbiClient> {
+    use nextgcore_sbi::delegated::Producer;
+    match producer {
+        Producer::At(host, port) => peer_client(host, *port, target).await,
+        Producer::Delegated(wanted) => Arc::new(wanted.client(oauth2_client())),
+    }
+}
+
 /// [`peer_client`] for an authority a peer supplied (#1659 review m2): a
 /// resource URI the producer handed back, such as an AMF subscription URI. With
 /// an outbound OAuth2 client it is a fresh, uncached tokened client, so a peer
@@ -8338,6 +8351,19 @@ mod tests {
             server,
             nextgcore_sbi::client::SbiClient::with_host_port("127.0.0.1", port),
         )
+    }
+
+    /// A `GET` of a resource that has only `POST` is answered 405, without the UDR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_service_scope_follows_the_router() {
+        let served = nextgcore_sbi::test_support::oauth2::assert_service_scope_follows_the_router(
+            nextgcore_sbi::types::NfType::Udm,
+            udm_sbi_request_handler,
+            "/nudm-sdm/v2/imsi-001019900067890/sdm-subscriptions",
+            "nudm-uecm",
+        )
+        .await;
+        assert_eq!(served, 405);
     }
 
     fn json_body(resp: &SbiResponse) -> serde_json::Value {

@@ -1370,6 +1370,23 @@ async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &
 /// PDN connection deletions of restarted SGW-Cs still running (#1198 review MAJOR).
 pub(crate) static SGW_RESTART_DELETIONS_RUNNING: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a task in [`SGW_RESTART_DELETIONS_RUNNING`] for as long as the task has it, however
+/// the task ends: finished, panicked, or dropped with its runtime.
+struct SgwRestartDeletionRunning;
+
+impl SgwRestartDeletionRunning {
+    fn begin() -> Self {
+        SGW_RESTART_DELETIONS_RUNNING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SgwRestartDeletionRunning {
+    fn drop(&mut self) {
+        SGW_RESTART_DELETIONS_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 /// PDN connections deleted because their SGW-C restarted (#1198 review MAJOR).
 pub(crate) static SGW_RESTART_PDN_CONNECTIONS_DELETED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -1427,8 +1444,9 @@ pub(crate) fn delete_pdn_connections_of_sgw(
 ) -> tokio::task::JoinHandle<usize> {
     use std::sync::atomic::Ordering;
     let stale = stale_pdn_connections_of_sgw(sgw, &restart);
-    SGW_RESTART_DELETIONS_RUNNING.fetch_add(1, Ordering::SeqCst);
+    let running = SgwRestartDeletionRunning::begin();
     tokio::spawn(async move {
+        let _running = running;
         let n = stale.len();
         if n > 0 {
             log::warn!(
@@ -1455,7 +1473,6 @@ pub(crate) fn delete_pdn_connections_of_sgw(
         if n > 0 {
             log::warn!("S5/S8: {n} PDN connection(s) of SGW-C {sgw} deleted ({reason})");
         }
-        SGW_RESTART_DELETIONS_RUNNING.fetch_sub(1, Ordering::SeqCst);
         n
     })
 }
@@ -1719,7 +1736,7 @@ async fn create_session(
     //
     // `has_policy_source` and not `has_gx_peer`: this daemon has Gx STATE
     // (`gsm_sm.rs`'s CCR/CCA fields) and no Gx transport, and TS 23.401 does not require
-    // a PCRF for a PGW to serve a session. `policy::PolicyDecision::config_default_for_dnn`
+    // a PCRF for a PGW to serve a session. `policy::PolicyDecision::config_default`
     // is a policy source, and it is the same one the 5G path falls back to when no PCF is
     // configured (the recorded precedence is PCF, then subscription, then config
     // default). Passing `false` here would make this endpoint answer
@@ -1751,7 +1768,7 @@ async fn create_session(
         qfi: bc.ebi,
         ambr_ul_bps: sess.session_ambr.uplink,
         ambr_dl_bps: sess.session_ambr.downlink,
-        xr_flow: None,
+        default_rates: None,
     };
     let n4 = match crate::pfcp_session_establish(
         sess.smf_n4_seid,

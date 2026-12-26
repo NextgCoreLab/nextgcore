@@ -684,6 +684,8 @@ pub struct AmfContext {
     /// latest. Bounded by the UE contexts: one entry per UE, and only a UE in the
     /// store is ever added.
     ue_ambr_modification_queue: RwLock<std::collections::BTreeSet<u64>>,
+    /// The UEs whose service area restriction in use changed, for the NGAP task.
+    service_area_update_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The RAT of each NG-RAN node's association, as its NG Setup established it
     /// (#997 review m2): an ng-eNB is E-UTRA. Read with a UE's live association to
     /// tell the LMF selection what serves the UE.
@@ -893,6 +895,9 @@ pub struct PendingNetworkDereg {
     /// value to keep this container decoupled from `gmm_build::GmmCause`. The
     /// UDM-triggered path passes `None` per TS 23.502 §4.2.2.3.3.
     pub gmm_cause: Option<u8>,
+    /// The UE stays registered, and only its PDU sessions are released, but one for emergency
+    /// services.
+    pub sessions_only: bool,
     /// The UE moved to another AMF with its context: nothing is deregistered, and only what
     /// this names is ended. The rest of the item is not used then.
     pub moved: Option<MovedAway>,
@@ -1711,6 +1716,7 @@ impl AmfContext {
             network_dereg_queue: RwLock::new(Vec::new()),
             connected_downlink_queue: RwLock::new(Vec::new()),
             ue_ambr_modification_queue: RwLock::new(std::collections::BTreeSet::new()),
+            service_area_update_queue: RwLock::new(std::collections::BTreeSet::new()),
             association_rat: RwLock::new(HashMap::new()),
             pws_n2_queue: RwLock::new(Vec::new()),
             non_ue_nrppa_queue: RwLock::new(Vec::new()),
@@ -3036,6 +3042,23 @@ impl AmfContext {
         );
         let mut q = self
             .ue_ambr_modification_queue
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q).into_iter().collect()
+    }
+
+    /// Queue the new service area restriction of a UE for the NGAP task.
+    pub fn service_area_update_add(&self, amf_ue_ngap_id: u64) {
+        self.service_area_update_queue
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(amf_ue_ngap_id);
+    }
+
+    /// Take every queued service area update (called by the NGAP server pump).
+    pub fn service_area_update_drain(&self) -> Vec<u64> {
+        let mut q = self
+            .service_area_update_queue
             .write()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q).into_iter().collect()
@@ -5149,6 +5172,9 @@ pub struct AmfUe {
     /// The UE's `SmfSelectionSubscriptionData`, kept as `am_data` is. `None` when the UDM did
     /// not give it, or for a context restored from a record without it.
     pub smf_select_data: Option<Box<serde_json::Value>>,
+    /// The policy of the PCF's AM policy association (`policy_association`). `None` without
+    /// one, or for a context restored from a record without it.
+    pub am_policy: Option<Box<crate::am_policy::AmPolicy>>,
     /// #1518: the secret each PDU session's `smContextStatusUri` token is derived
     /// from ([`crate::sbi_path::sm_context_status_token`]), one token per PSI, so the
     /// SMF of one session cannot notify about another. Minted with the UE context
@@ -5347,6 +5373,12 @@ pub struct AmfUe {
     pub ran_ue_holding_id: u64,
     /// UE Radio Capability
     pub ue_radio_capability: Vec<u8>,
+    /// The UE Radio Capability for Paging (TS 38.413 §9.3.1.68) as the NG-RAN sent it, empty
+    /// when it sent none. Kept "without needing to understand its contents" (TS 23.501
+    /// §5.4.4.3).
+    pub ue_radio_capability_for_paging: Vec<u8>,
+    /// What the registration under way asks for: carried out when it is accepted.
+    pub radio_capability_update: crate::racs::RadioCapabilityUpdate,
     /// RACS (#570): the UE set the RACS bit of its 5GMM capability IE
     /// (TS 24.501 §9.11.3.1 octet 4 bit 8), so the AMF may give it an ID.
     pub racs_supported: bool,
@@ -5476,6 +5508,7 @@ impl std::fmt::Debug for AmfUe {
         // The kept am-data carries the GPSIs: only whether it is held.
         d.field("am_data", &self.am_data.is_some());
         d.field("smf_select_data", &self.smf_select_data.is_some());
+        d.field("am_policy", &self.am_policy);
         d.field(
             "sm_context_status_key",
             &redacted(&self.sm_context_status_key),
@@ -5564,6 +5597,10 @@ impl std::fmt::Debug for AmfUe {
         d.field("ran_ue_id", &self.ran_ue_id);
         d.field("ran_ue_holding_id", &self.ran_ue_holding_id);
         d.field("ue_radio_capability", &self.ue_radio_capability);
+        d.field(
+            "ue_radio_capability_for_paging",
+            &self.ue_radio_capability_for_paging,
+        );
         d.field("racs_supported", &self.racs_supported);
         d.field("ue_radio_capability_id", &self.ue_radio_capability_id);
         d.field(
@@ -5995,6 +6032,7 @@ impl AmfUe {
             sdm_notify_token: None,
             am_data: None,
             smf_select_data: None,
+            am_policy: None,
             sm_context_status_key: Some(uuid::Uuid::new_v4().simple().to_string()),
             pre_1518_callbacks: false,
             nas: NasState::default(),
@@ -6066,6 +6104,8 @@ impl AmfUe {
             ran_ue_id,
             ran_ue_holding_id: NEXTGCORE_INVALID_POOL_ID,
             ue_radio_capability: Vec::new(),
+            ue_radio_capability_for_paging: Vec::new(),
+            radio_capability_update: Default::default(),
             racs_supported: false,
             ue_radio_capability_id: None,
             ue_radio_capability_id_known_to_ue: false,
@@ -6141,6 +6181,7 @@ impl AmfUe {
     /// Clear PCF AM policy
     pub fn pcf_am_policy_clear(&mut self) {
         self.policy_association = PolicyAssociation::default();
+        crate::am_policy::forget(self);
     }
 
     /// Check if a PCF UE Policy Association exists (Npcf_UEPolicyControl,

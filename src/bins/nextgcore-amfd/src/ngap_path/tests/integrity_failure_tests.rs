@@ -1491,10 +1491,11 @@ async fn a_failed_security_mode_control_keeps_the_old_context() {
             nas[2] ^= 0xFF;
         }
         uplink(&mut server, id, ran, &nas).await;
-        // Under the old keys, after the snapshot was taken.
+        // Under the old keys, after the snapshot was taken. The AUTHENTICATION REQUEST on a
+        // secured connection had COUNT 0.
         for count in 0..2 {
             let pdu = server.protect_nas(id, &status).expect("protected");
-            assert_eq!(pdu[6], count, "{what}");
+            assert_eq!(pdu[6], count + u8::from(verified), "{what}");
         }
         sent(&mut server);
         // It answers no command yet.
@@ -1566,8 +1567,13 @@ async fn a_failed_security_mode_control_keeps_the_old_context() {
         );
         assert!(server.sm_context_refs.contains_key(&(id, 5)), "{what}");
         let next = server.protect_nas(id, &status).expect("protected");
-        assert_eq!(next[6], 2, "{what}: the next COUNT of the old keys");
-        assert!(downlink_mac_verifies(&old, &next, 2), "{what}");
+        // The AUTHENTICATION REQUEST and REJECT on a secured connection took one each.
+        let count = if verified { 4 } else { 2 };
+        assert_eq!(next[6], count, "{what}: the next COUNT of the old keys");
+        assert!(
+            downlink_mac_verifies(&old, &next, u32::from(count)),
+            "{what}"
+        );
         if how != "released" {
             server.forget_ue(id);
             continue;
@@ -1916,7 +1922,7 @@ const STATUS_PSI_5_6: [u8; 4] = [0x50, 0x02, 0x60, 0x00];
 
 /// A SECURITY MODE COMPLETE whose NAS message container holds `initial` (RINMR, TS 24.501
 /// §5.4.2.3), protected under the context the SECURITY MODE COMMAND took into use.
-fn security_mode_complete_with(ue: &AmfUe, initial: &[u8]) -> Vec<u8> {
+pub(super) fn security_mode_complete_with(ue: &AmfUe, initial: &[u8]) -> Vec<u8> {
     let mut plain = vec![
         0x7E,
         security_header::PLAIN_NAS_MESSAGE,
@@ -1939,6 +1945,15 @@ fn hold_emergency_and_ordinary_sessions(server: &mut NgapServer, id: u64, tag: &
     super::handler_tests::hold_session(server, id, 5, &format!("{tag}-5"), 1);
     super::handler_tests::hold_session(server, id, 6, &format!("{tag}-6"), 1);
     assert!(server.emergency.assign_emergency_pdu_session(id, 5));
+}
+
+/// UE `id` was sent a new 5G-GUTI that it has not acknowledged: its 5G-TMSI.
+fn with_a_new_guti(server: &NgapServer, id: u64) -> u32 {
+    let sent = server.ue_auth_state.with_mut(id, |s| {
+        s.amf_ue.next_guti.tmsi += 0x1000;
+        s.amf_ue.next_guti.tmsi
+    });
+    sent.expect("the UE")
 }
 
 fn held_psis(server: &NgapServer, id: u64) -> Vec<u8> {
@@ -2004,8 +2019,9 @@ async fn mac_failed_emergency_service_request_is_secured_and_served() {
         let tmsi = 0x2370_1101 + idx as u32;
         seed_secured_ue(&mut server, id, ran, tmsi, (110 + idx) as u8, canary, false);
         hold_emergency_and_ordinary_sessions(&mut server, id, "em2370");
+        let new_tmsi = with_a_new_guti(&server, id);
         let ue = server.ue_auth_state.get(id).expect("UE").amf_ue;
-        let sr = service_request_for(tmsi, &STATUS_PSI_5_6);
+        let sr = service_request_for(new_tmsi, &STATUS_PSI_5_6);
         let mut nas = protect_uplink(&ue, &sr, security_header::INTEGRITY_PROTECTED, 5);
         nas[2] ^= 0xFF;
         uplink(&mut server, id, ran, &nas).await;
@@ -2057,6 +2073,8 @@ async fn mac_failed_emergency_service_request_is_secured_and_served() {
         assert!(after.reauth_rollback.is_none());
         assert!(after.secure_exchange, "canary={canary}");
         assert!(after.retx.is_none(), "canary={canary}: T3560 stopped");
+        // #2801: the request is verified now, and named the new 5G-GUTI.
+        assert_eq!(after.amf_ue.current_guti.tmsi, new_tmsi);
         forget_ue(&mut server, id);
 
         // An authentication that fails keeps everything as it was.
@@ -2195,6 +2213,7 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
             s.amf_ue.allowed_nssai = vec![crate::context::SNssai { sst: 1, sd: None }];
         });
         hold_emergency_and_ordinary_sessions(&mut server, old_id, "emi2370");
+        let new_tmsi = with_a_new_guti(&server, old_id);
         let ue = server.ue_auth_state.get(old_id).expect("UE").amf_ue;
         // A page runs for the stored context: the UE reachable again on the new
         // connection ends it there, and not before it is secured.
@@ -2214,7 +2233,7 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
                 .expect("ctx")
                 .paging_find(old_id)
         };
-        let sr = service_request_for(tmsi, &[]);
+        let sr = service_request_for(new_tmsi, &[]);
         let mut nas = protect_uplink(&ue, &sr, security_header::INTEGRITY_PROTECTED, 5);
         nas[2] ^= 0xFF;
         server.forced_amf_ue_ngap_id = Some(new_id);
@@ -2265,7 +2284,11 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
         assert_eq!(held_psis(&server, old_id), vec![5, 6], "canary={canary}");
         assert!(server.emergency.emergency_context(new_id).is_none());
         let ue = server.ue_auth_state.get(new_id).expect("UE").amf_ue;
-        let sr_full = service_request_for(tmsi, &STATUS_PSI_5_6);
+        assert_eq!(
+            ue.current_guti.tmsi, tmsi,
+            "canary={canary}: not verified yet"
+        );
+        let sr_full = service_request_for(new_tmsi, &STATUS_PSI_5_6);
         uplink(
             &mut server,
             new_id,
@@ -2297,6 +2320,7 @@ async fn idle_mac_failed_emergency_service_request_is_secured_and_served() {
         );
         assert_eq!(held_psis(&server, new_id), vec![5], "canary={canary}");
         let after = server.ue_auth_state.get(new_id).expect("UE");
+        assert_eq!(after.amf_ue.current_guti.tmsi, new_tmsi, "canary={canary}");
         assert_eq!(after.emergency_service_request, None);
         assert!(after.initial_context_setup_request_sent);
         assert_eq!(after.amf_ue.ul_count, 0);
@@ -2973,13 +2997,11 @@ async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
     )
     .await;
 
-    let out = sent(&mut server);
-    assert!(
-        out.iter()
-            .any(|s| matches!(s, Sent::DownlinkNas { nas_pdu, .. }
-            if nas_pdu.get(2) == Some(&message_type::REGISTRATION_REJECT)
-                && nas_pdu.last() == Some(&9))),
-        "REGISTRATION REJECT #9: {out:?}"
+    let nas = downlink_nas(&mut server);
+    assert_eq!(nas.len(), 1, "{nas:02x?}");
+    assert_eq!(
+        ue_reads(&secured, &nas[0]),
+        gmm_build::build_registration_reject(GmmCause::UeIdentityCannotBeDerivedByTheNetwork)
     );
     assert!(
         !server.ue_auth_state.contains(new_id),
@@ -3438,13 +3460,13 @@ async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
                 &security_mode_complete_with(&secured, &rr),
             )
             .await;
-            let out = sent(&mut server);
-            assert!(
-                out.iter()
-                    .any(|s| matches!(s, Sent::DownlinkNas { nas_pdu, .. }
-                    if nas_pdu.get(2) == Some(&message_type::REGISTRATION_REJECT)
-                        && nas_pdu.last() == Some(&9))),
-                "{label}: the second is rejected #9: {out:?}"
+            let nas = downlink_nas(&mut server);
+            assert_eq!(nas.len(), 1, "{label}: {nas:02x?}");
+            let cause = GmmCause::UeIdentityCannotBeDerivedByTheNetwork;
+            assert_eq!(
+                ue_reads(&secured, &nas[0]),
+                gmm_build::build_registration_reject(cause),
+                "{label}: the second is rejected"
             );
             assert!(!server.ue_auth_state.contains(second), "{label}");
             assert_eq!(
@@ -3984,7 +4006,7 @@ async fn expire_nas_timer(server: &mut NgapServer, id: u64, timer: NasProcTimer)
 
 /// Whether `nas`, a downlink NAS message, carries the MAC the UE computes over its
 /// sequence number and message at downlink NAS COUNT `count` (TS 24.501 §4.4.3.3).
-fn downlink_mac_verifies(ue: &AmfUe, nas: &[u8], count: u32) -> bool {
+pub(super) fn downlink_mac_verifies(ue: &AmfUe, nas: &[u8], count: u32) -> bool {
     let mac = nas_security::nas_mac_calculate(
         ue.selected_int_algorithm,
         &ue.knas_int,

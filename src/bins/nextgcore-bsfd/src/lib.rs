@@ -3710,6 +3710,19 @@ mod tests {
         (server, SbiClient::with_host_port("127.0.0.1", addr.port()))
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_service_scope_follows_the_router() {
+        bsf_context_init(1024);
+        let served = nextgcore_sbi::test_support::oauth2::assert_service_scope_follows_the_router(
+            NfType::Bsf,
+            bsf_sbi_request_handler,
+            "/nbsf-management/v1/pcfBindings?ipv4Addr=10.45.9.77",
+            "nbsf-other",
+        )
+        .await;
+        assert_eq!(served, 204, "no binding");
+    }
+
     #[test]
     fn test_yaml_oauth2_require_parses() {
         let yaml = "bsf:\n  sbi:\n    oauth2:\n      require: true\n";

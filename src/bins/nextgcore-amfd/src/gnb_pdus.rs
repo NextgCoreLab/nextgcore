@@ -609,12 +609,10 @@ pub(crate) fn handover_notify(m: &t::HandoverNotify) -> Vec<u8> {
 ///   `0`, then the four algorithm sets, each `BIT STRING (SIZE(16, ...))`: its
 ///   size-extension bit `0` and sixteen bits, fixed and at most sixteen bits,
 ///   so NOT aligned (§16.9);
-/// - id 76 PDUSessionResourceToBeSwitchedDLList (reject): [`session_list`].
+/// - id 76 PDUSessionResourceToBeSwitchedDLList (reject): [`session_list`];
+/// - id 57 PDUSessionResourceFailedToSetupListPSReq (ignore), when there is one:
+///   [`session_list`].
 pub(crate) fn path_switch_request(m: &t::PathSwitchRequest) -> Vec<u8> {
-    assert!(
-        m.failed_list.is_none(),
-        "the failed list is not derived here"
-    );
     let c = &m.ue_security_capabilities;
     let mut caps = Bits::default();
     caps.field(0, 2);
@@ -631,22 +629,25 @@ pub(crate) fn path_switch_request(m: &t::PathSwitchRequest) -> Vec<u8> {
         .iter()
         .map(|i| (i.pdu_session_id, i.transfer.as_slice()))
         .collect();
-    pdu(
-        0,
-        25,
-        0,
-        &[
-            (85, 0, crate::aper_golden::ran_ue_ngap_id(m.ran_ue_ngap_id)),
-            (
-                100,
-                0,
-                crate::aper_golden::amf_ue_ngap_id(m.source_amf_ue_ngap_id),
-            ),
-            (121, 1, user_location(&m.user_location_info)),
-            (119, 1, caps.finish()),
-            (76, 0, session_list(&sessions)),
-        ],
-    )
+    let mut ies = vec![
+        (85, 0, crate::aper_golden::ran_ue_ngap_id(m.ran_ue_ngap_id)),
+        (
+            100,
+            0,
+            crate::aper_golden::amf_ue_ngap_id(m.source_amf_ue_ngap_id),
+        ),
+        (121, 1, user_location(&m.user_location_info)),
+        (119, 1, caps.finish()),
+        (76, 0, session_list(&sessions)),
+    ];
+    if let Some(failed) = &m.failed_list {
+        let failed: Vec<(u8, &[u8])> = failed
+            .iter()
+            .map(|i| (i.pdu_session_id, i.transfer.as_slice()))
+            .collect();
+        ies.push((57, 1, session_list(&failed)));
+    }
+    pdu(0, 25, 0, &ies)
 }
 
 /// An NR-CGIList `SIZE(1..16384)`: count-1 in two aligned octets (range

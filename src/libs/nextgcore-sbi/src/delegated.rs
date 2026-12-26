@@ -7,12 +7,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::client::SbiClient;
 use crate::constants::{custom_header, discovery_header};
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse};
+use crate::oauth::OAuth2Client;
 use crate::security::SbiProfile;
 use crate::types::{NfType, SbiServiceType};
 
@@ -109,6 +110,15 @@ impl Wanted {
         self.nf_type
     }
 
+    /// A client for it. `oauth2` says who asks and signs for it; it requests no token.
+    pub fn client(&self, oauth2: Option<Arc<OAuth2Client>>) -> SbiClient {
+        let client = SbiClient::delegated(self.clone());
+        match oauth2 {
+            Some(oauth2) => client.with_oauth2(oauth2, self.nf_type),
+            None => client,
+        }
+    }
+
     /// Put into `request` what the SCP needs to find the producer for `requester` (TS 29.500
     /// §6.10.3.2).
     pub(crate) fn describe(&self, request: &mut SbiRequest, requester: (NfType, &str)) {
@@ -151,8 +161,20 @@ impl Producer {
     pub fn client(&self) -> SbiClient {
         match self {
             Self::At(host, port) => SbiClient::for_peer(host, *port),
-            Self::Delegated(wanted) => SbiClient::delegated(wanted.clone()),
+            Self::Delegated(wanted) => wanted.client(None),
         }
+    }
+
+    /// Where the resource is that `response` tells of: at the producer that the SCP chose, if
+    /// the answer names it. Asked again, the SCP could choose one that does not have it.
+    pub fn of_answer(&self, response: &SbiResponse) -> Self {
+        let named = match (self, &response.header.authority) {
+            (Self::Delegated(_), Some(authority)) => {
+                crate::client::parse_connect_target(&format!("http://{authority}")).ok()
+            }
+            _ => None,
+        };
+        named.map_or_else(|| self.clone(), |at| Self::At(at.host, at.port))
     }
 }
 
@@ -209,7 +231,11 @@ pub fn delegates() -> bool {
 pub(crate) fn check_configured(nf_type: NfType, profile: SbiProfile) -> Result<(), String> {
     let delegates = from_env().clone()?;
     let relay_or_nrf = matches!(nf_type, NfType::Nrf | NfType::Scp | NfType::Sepp);
-    if !delegates || relay_or_nrf || profile != SbiProfile::Production {
+    if !delegates || relay_or_nrf {
+        return Ok(());
+    }
+    crate::nf_instance_id::started_as(nf_type);
+    if profile != SbiProfile::Production {
         return Ok(());
     }
     match crate::oauth::cca_signing_key_default() {

@@ -191,7 +191,7 @@ pub fn build_forward_relocation_request(
     imsi_digits: Option<&str>,
     local_fteid: &Gtp2FTeidIe,
     mm_context: &Gtp2MmContextIe,
-    pdn_connections: &[Gtp2PdnConnectionIe],
+    pdn_connections: &[Gtp2Ie],
     source_to_target_container: &[u8],
     target_identification: &[u8],
     selected_plmn_id: &[u8],
@@ -221,7 +221,7 @@ pub fn build_forward_relocation_request(
     // PDN Connections (C), all at instance 0: §8.39 requires repeated IEs to share one
     // instance value, so they must NOT be numbered 0,1,2.
     for pdn in pdn_connections {
-        msg.add_ie(pdn.to_ie(0));
+        msg.add_ie(pdn.clone());
     }
 
     // SGW S11/S4 F-TEID for Control Plane (C) at instance 1 -- the reserved value, so the
@@ -680,7 +680,7 @@ mod tests {
             Some("001010000000408"),
             &local,
             &mm,
-            std::slice::from_ref(&pdn),
+            &[pdn.to_ie(0)],
             &[0xAA, 0xBB],
             &encode_enb_target_identification(
                 &[0x00, 0xF1, 0x10],

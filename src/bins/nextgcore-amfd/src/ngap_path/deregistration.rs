@@ -54,10 +54,9 @@ impl NgapServer {
             let permits = Arc::clone(&self.udm_purge_permits);
             tokio::spawn(with_priority(priority, async move {
                 let _permit = permits.acquire_owned().await;
-                let (host, port) = udm_or_selected(udm).await;
+                let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm).await;
                 if let Err(e) =
-                    crate::sbi_path::call_udm_sdm_unsubscribe(&host, port, &supi, &subscription)
-                        .await
+                    crate::sbi_path::call_udm_sdm_unsubscribe(&udm, &supi, &subscription).await
                 {
                     log::warn!("[{supi}] Nudm_SDM_Unsubscribe({subscription}) failed: {e}");
                 }
@@ -81,6 +80,63 @@ impl NgapServer {
         ) {
             self.implicit_deregistration(amf_ue_ngap_id).await;
         }
+    }
+
+    /// Release the PDU sessions of a UE, but one for emergency services, as its subscription
+    /// does not allow them any more. The SMF tells the UE.
+    pub(super) fn release_sessions_by_subscription(&mut self, amf_ue_ngap_id: u64) {
+        let (_, emergency) = self.held_and_emergency_sessions(amf_ue_ngap_id);
+        let sessions = {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.sess_list_for_ue(amf_ue_ngap_id)
+        };
+        for session in sessions {
+            let psi = session.psi;
+            let Some(sm_context_ref) = session.sm_context_ref else {
+                continue;
+            };
+            if psi < 16 && emergency & (1 << psi) != 0 {
+                continue;
+            }
+            let owner = self.recorded_smf(amf_ue_ngap_id, psi);
+            self.sbi_offload
+                .spawn_keyed_durable((amf_ue_ngap_id, psi), move || async move {
+                    let smf = smf_or_selected(owner).await;
+                    match crate::sbi_path::call_smf_release_by_subscription(&smf, &sm_context_ref)
+                        .await
+                    {
+                        Ok(()) => log::info!(
+                            "UE {amf_ue_ngap_id}: the SMF releases PSI={psi} (subscription change)"
+                        ),
+                        Err(e) => log::warn!(
+                            "UE {amf_ue_ngap_id}: the release of PSI={psi} (subscription change) \
+                             failed: {e}"
+                        ),
+                    }
+                    None
+                });
+        }
+    }
+
+    /// The network does not deregister a UE that has a PDU session for emergency services, or
+    /// is registered for them. Its other sessions are released (TS 23.502 §4.2.2.3.3, TS
+    /// 24.501 §5.5.2.1). Whether `amf_ue_ngap_id` is such a UE.
+    pub(super) fn stays_for_emergency(&mut self, amf_ue_ngap_id: u64) -> bool {
+        let is_one = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.is_emergency())
+            == Some(true)
+            || self.emergency.emergency_context(amf_ue_ngap_id).is_some()
+            || self.held_and_emergency_sessions(amf_ue_ngap_id).1 != 0;
+        if is_one {
+            log::warn!(
+                "UE {amf_ue_ngap_id}: not deregistered, as it uses emergency services; its \
+                 other PDU sessions are released"
+            );
+            self.release_sessions_by_subscription(amf_ue_ngap_id);
+        }
+        is_one
     }
 
     /// Hold a deregistration until the UE, which is in CM-IDLE, has answered a page
@@ -131,6 +187,7 @@ impl NgapServer {
                     self.deregister_unreachable_ue(ue).await;
                     continue;
                 }
+                Next::Send if self.stays_for_emergency(ue) => continue,
                 Next::Send => {
                     let sent = self
                         .send_network_initiated_deregistration(

@@ -22,6 +22,9 @@
 #                      #2720  session. ONE_TIME, ImmeRep and expiry.
 #   subscription       #2731  A DNN or session type that is not subscribed is refused, and so is a
 #                             session when the UDM does not answer. A running one stays.
+#   dns-delete         #3050  The DNS context of a session is deleted at the EASDF that has it, when
+#                             the NRF lists another one first by then. That EASDF is overloaded at
+#                             first, and asked again.
 #   admission          #2669  An address pool for each DNN. A barred subscriber's sessions are
 #                      #2973  released, and new ones refused, until the bar is lifted.
 #   up-security        #2666  The Security Indication at the create and at a Service Request. A gNB
@@ -34,6 +37,8 @@
 #                             the UE's command is not sent again.
 #   pcc-gate           #2877  A PCC rule with closed gates is closed at the UPF, and
 #                      #3155  opened again. The PCF hears of each rule that it asked about.
+#   not-charged        #2737  A PCC rule that the PCF has charged is counted, as the SMF has no
+#                             charging, and the log names the PCF and DNN once.
 #   uplink-rule        #2665  A PCC rule for what the UE sends has an uplink PDR, on the F-TEID of
 #                             the session, from the start or by a later decision.
 #   qos-flow           #2665  A PCC rule with a guaranteed bit rate gets a QoS flow at the UPF, the
@@ -75,6 +80,12 @@
 #                             subscriber (#2728).
 #   default-qos        #2723  The PCF gets the subscribed default QoS with the session and when it
 #                             changes, and the UE and the gNB what the PCF makes of it.
+#   gbr-default        #2741  The 5QI of the default QoS flow is the PCF's, whatever the DNN is called. A
+#                             GBR one has its bit rates at the UPF, the gNB and the UE, and is refused
+#                             without them. Without a PCF the configuration can give a DNN one.
+#   eps-move           #2736  The EPS PDN connection of a session is the IE of TS 29.274 that an MME
+#                             reads. With its default bearer kept back the session is refused, and
+#                             without an EPS bearer ID there is no PDN connection.
 #
 # These cases check the messages of the SMF. They carry no user traffic. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -85,9 +96,9 @@
 set -uo pipefail
 : "${NAMESPACE:?}" "${OUT:?}"
 CASE="${VERIFY_CASE:-all}"
-CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
+CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription dns-delete not-charged"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
-CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos"
+CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos gbr-default eps-move"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

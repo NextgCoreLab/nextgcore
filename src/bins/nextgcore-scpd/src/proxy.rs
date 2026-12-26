@@ -7507,6 +7507,14 @@ mod tests {
             &[("target-nf-set-id", "set1.udmset.5gc.mnc001.mcc001")],
             &[("supi", "imsi-001010000000001")],
             &[("supi", "imsi-001010000000002")],
+            &[(
+                "tai",
+                r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000001"}"#,
+            )],
+            &[(
+                "tai",
+                r#"{"plmnId":{"mcc":"001","mnc":"01"},"tac":"000002"}"#,
+            )],
         ];
         for round in 0..2 {
             for variant in variants {

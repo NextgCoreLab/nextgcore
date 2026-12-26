@@ -83,8 +83,8 @@ pub(crate) struct TakeoverUecmAnswer {
 pub(crate) struct SdmResubscription {
     pub(crate) id: String,
     pub(crate) notify_token: String,
-    /// #2370 review R2 M2: the UDM (host, port) that holds it.
-    pub(crate) udm: (String, u16),
+    /// #2370 review R2 M2: the UDM (host, port) that holds it, if known.
+    pub(crate) udm: Option<(String, u16)>,
 }
 
 /// Which of a UE's policy associations a re-issued `notificationUri` is for (#1642).
@@ -408,24 +408,19 @@ impl NgapServer {
             guami_mnc.clone(),
             amf_id_hex.clone(),
         );
-        let old_sdm_subscription = state.sdm_subscription_id.clone();
+        let old_sdm_subscription = state
+            .sdm_subscription_id
+            .clone()
+            .map(|id| (id, state.sdm_subscription_udm.clone()));
         let purge = self.await_udm_purge(&supi);
         self.sbi_offload.spawn(async move {
             if let Some(purge) = purge {
                 super::udm_purge_ended(purge).await;
             }
-            let (host, port) = match udm {
-                Some(udm) => udm,
-                None => crate::sbi_path::resolve_nf_endpoint_async(
-                    crate::sbi_path::SbiServiceType::NudmUecm,
-                )
-                .await
-                .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777)),
-            };
+            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmUecm).await;
             let result = crate::sbi_path::retry_peer_update("UECM registration", || {
                 crate::sbi_path::call_udm_uecm_registration(
-                    &host,
-                    port,
+                    &udm,
                     &uecm_supi,
                     &uecm_instance,
                     &token,
@@ -442,12 +437,12 @@ impl NgapServer {
             // #1210: the SDM subscription, after the registration: with
             // `implicitUnsubscribe` the UDM ends the old AMF's when this AMF registers.
             let sdm_subscription = if result.is_ok() {
+                let service = crate::sbi_path::SbiServiceType::NudmSdm;
                 takeover_sdm_resubscribe(
-                    &host,
-                    port,
+                    &crate::sbi_path::same_udm(&udm, service),
                     &uecm_supi,
                     &uecm_instance,
-                    old_sdm_subscription.as_deref(),
+                    old_sdm_subscription,
                 )
                 .await
             } else {
@@ -510,14 +505,17 @@ impl NgapServer {
                 })
                 .await
                 {
-                    Ok(()) => adopt.then_some(crate::sbi_offload::SbiOutcome::PolicyTokenAdopted(
-                        PolicyTokenAnswer {
-                            supi,
-                            kind: PolicyKind::Am,
-                            pol_asso_id,
-                            token,
-                        },
-                    )),
+                    Ok(answer) => {
+                        crate::am_policy::take_answer(&supi, &pol_asso_id, &answer);
+                        adopt.then_some(crate::sbi_offload::SbiOutcome::PolicyTokenAdopted(
+                            PolicyTokenAnswer {
+                                supi,
+                                kind: PolicyKind::Am,
+                                pol_asso_id,
+                                token,
+                            },
+                        ))
+                    }
                     Err(e) => {
                         log::warn!(
                             "UE {amf_ue_ngap_id}: AM policy association {pol_asso_id} not \
@@ -826,7 +824,7 @@ impl NgapServer {
                 // old subscription's URI is refused from now on.
                 if let Some(sub) = &answer.sdm_subscription {
                     s.sdm_subscription_id = Some(sub.id.clone());
-                    s.sdm_subscription_udm = Some(sub.udm.clone());
+                    s.sdm_subscription_udm = sub.udm.clone();
                     s.amf_ue.sdm_notify_token = Some(sub.notify_token.clone());
                 }
             });
@@ -990,47 +988,44 @@ async fn takeover_pcf(pinned: Option<(String, u16)>) -> (String, u16) {
 }
 
 /// #1210: subscribe to a taken-over UE's SDM data under this AMF's callback, then remove
-/// the old AMF's subscription `old` (TS 29.503 §5.2.2.3.2, §5.2.2.4.2). Returns the new
-/// subscription's id and the token of its `callbackReference` (#1748), or `None` when
-/// the UDM refused it. The old one is then left alone, so the UE keeps the
-/// notifications it has, on the token it holds.
-async fn takeover_sdm_resubscribe(
-    udm_host: &str,
-    udm_port: u16,
+/// the old AMF's subscription `old`, with the UDM that has it if known (TS 29.503
+/// §5.2.2.3.2, §5.2.2.4.2). Returns the new subscription's id and the token of its
+/// `callbackReference` (#1748), or `None` when the UDM refused it. The old one is then
+/// left alone, so the UE keeps the notifications it has, on the token it holds.
+pub(super) async fn takeover_sdm_resubscribe(
+    udm: &Producer,
     supi: &str,
     amf_instance_id: &str,
-    old: Option<&str>,
+    old: Option<(String, Option<(String, u16)>)>,
 ) -> Option<SdmResubscription> {
     // #1748: a fresh token for the new subscription's callbackReference. It is the
     // UE's only once the answer is applied (`apply_takeover_uecm`); until then the
     // UE keeps the token of the subscription it had.
     let notify_token = crate::sbi_path::new_callback_token();
-    let new = match crate::sbi_path::call_udm_sdm_subscribe(
-        udm_host,
-        udm_port,
-        supi,
-        amf_instance_id,
-        &notify_token,
-    )
-    .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            log::warn!("[{supi}] takeover SDM subscription failed: {e}");
-            return None;
-        }
-    };
-    if let Some(old) = old.filter(|old| *old != new) {
-        if let Err(e) =
-            crate::sbi_path::call_udm_sdm_unsubscribe(udm_host, udm_port, supi, old).await
+    let (new, new_at) =
+        match crate::sbi_path::call_udm_sdm_subscribe(udm, supi, amf_instance_id, &notify_token)
+            .await
         {
+            Ok(made) => made,
+            Err(e) => {
+                log::warn!("[{supi}] takeover SDM subscription failed: {e}");
+                return None;
+            }
+        };
+    if let Some((old, old_at)) = old.filter(|(old, _)| *old != new) {
+        // One that the SCP finds now may be another one.
+        let old_at = match (udm, old_at) {
+            (Producer::Delegated(_), Some((host, port))) => Producer::At(host, port),
+            _ => udm.clone(),
+        };
+        if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(&old_at, supi, &old).await {
             log::warn!("[{supi}] the old AMF's SDM subscription {old} not removed: {e}");
         }
     }
     Some(SdmResubscription {
         id: new,
         notify_token,
-        udm: (udm_host.to_string(), udm_port),
+        udm: new_at,
     })
 }
 

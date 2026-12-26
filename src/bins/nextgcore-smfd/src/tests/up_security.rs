@@ -495,16 +495,15 @@ async fn a_session_with_required_integrity_stays_in_5gs_2666() {
         let mut bindings = ctx.policy_bindings.write().unwrap();
         bindings.get_mut(&rig.r).unwrap().mapped_eps_bearer_id = Some(6);
     }
-    let retrieved = || async {
-        let resp = handle_sm_context_retrieve(&rig.r).await;
-        let body: serde_json::Value =
-            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
-        body["ueEpsPdnConnection"].clone()
-    };
+    let pgw_c = super::eps_transfer::PGW_C;
+    if let Ok(ctx) = smf_self().read() {
+        let mut uplinks = ctx.upf_ul_endpoints.write().unwrap();
+        uplinks.insert(rig.r.clone(), (1, [10, 0, 0, 8]));
+    }
+    let retrieved = || retrieve_sm_context(&rig.r, &Default::default(), pgw_c);
     enforce(&rig.r, policy(Preferred, Required));
-    let with_bearer = retrieved().await;
+    assert!(!super::eps_transfer::container(&retrieved()).is_empty());
     enforce(&rig.r, policy(Required, Required));
-    let without = retrieved().await;
-    assert!(with_bearer.is_string() && without.is_string());
-    assert_ne!(with_bearer, without);
+    let refused = super::eps_transfer::refusal(&retrieved());
+    assert_eq!(refused, (403, "TARGET_MME_CAPABILITY".to_string()));
 }

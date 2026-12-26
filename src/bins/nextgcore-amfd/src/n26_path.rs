@@ -30,9 +30,8 @@
 use crate::context::amf_self;
 use nextgcore_gtp::v2::xact::{Gtp2XactConfig, Gtp2XactMgr};
 use nextgcore_gtp::v2::{
-    Gtp2AmbrIe, Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2CauseIe, Gtp2EbiIe,
-    Gtp2FTeidIe, Gtp2Header, Gtp2Ie, Gtp2IeType, Gtp2Message, Gtp2MessageType, Gtp2MmContextIe,
-    Gtp2PdnConnectionIe,
+    Gtp2CauseIe, Gtp2FTeidIe, Gtp2Header, Gtp2Ie, Gtp2IeType, Gtp2Message, Gtp2MessageType,
+    Gtp2MmContextIe, Gtp2PdnConnectionIe,
 };
 use nextgcore_nas::eps::types::EpsGuti;
 use std::net::SocketAddr;
@@ -1890,10 +1889,7 @@ impl N26Server {
     /// EPS due to no EBI allocated"*. Sending one anyway would name an EPS bearer identity
     /// the UE was never told about, and the MME would install a bearer the UE cannot
     /// address.
-    async fn retrieve_pdn_connections(
-        &self,
-        ue: &crate::context::AmfUe,
-    ) -> Vec<Gtp2PdnConnectionIe> {
+    pub(crate) async fn retrieve_pdn_connections(&self, ue: &crate::context::AmfUe) -> Vec<Gtp2Ie> {
         let ctx = amf_self();
         let sessions: Vec<crate::context::AmfSess> = {
             let Ok(guard) = ctx.read() else {
@@ -1914,19 +1910,15 @@ impl N26Server {
             };
             // The EBI the SMF asked this AMF for (#117's `assign-ebi`). Its absence is
             // exactly step 5a's "no EBI allocated".
-            let ebi = ue
-                .assigned_ebis
-                .iter()
-                .find(|e| e.pdu_session_id == sess.psi)
-                .map(|e| e.ebi);
-            let Some(ebi) = ebi else {
+            let has_ebi = (ue.assigned_ebis.iter()).any(|e| e.pdu_session_id == sess.psi);
+            if !has_ebi {
                 log::info!(
                     "N26: PDU session {} has no assigned EPS bearer identity, so TS 23.502 \
                      §4.11.1.3.2 step 5a excludes it from the transfer",
                     sess.psi
                 );
                 continue;
-            };
+            }
 
             let Ok((smf_host, smf_port)) = crate::sbi_path::resolve_nf_endpoint_async(
                 crate::sbi_path::SbiServiceType::NsmfPdusession,
@@ -1943,17 +1935,14 @@ impl N26Server {
 
             let smf = crate::sbi_path::DialledSmf::at((smf_host, smf_port));
             match crate::sbi_path::call_smf_retrieve_sm_context(&smf, sm_ref).await {
-                Ok(Some(container)) => {
-                    match pdn_connection_from_smf_container(&container, ebi, &sess) {
-                        Some(pdn) => out.push(pdn),
-                        None => log::warn!(
-                            "N26: the SMF's ueEpsPdnConnection for PDU session {} could not be \
-                             turned into a Table 7.3.6-2 PDN Connection; excluded rather than \
-                             sent as a partial IE an MME would install",
-                            sess.psi
-                        ),
-                    }
-                }
+                Ok(Some(container)) => match pdn_connection_ie(&container) {
+                    Some(pdn) => out.push(pdn),
+                    None => log::warn!(
+                        "N26: the SMF's ueEpsPdnConnection for PDU session {} is no PDN \
+                             Connection of TS 29.274 Table 7.3.6-2 that an MME could use; excluded",
+                        sess.psi
+                    ),
+                },
                 Ok(None) => log::info!(
                     "N26: the SMF has no EPS PDN connection for PDU session {}; excluded",
                     sess.psi
@@ -2123,110 +2112,18 @@ pub async fn send_forward_relocation_request(
     Ok(seq)
 }
 
-/// Build the PDN Connection IE (Table 7.3.6-2) from the SMF's `ueEpsPdnConnection`.
-///
-/// # This decodes and re-encodes, and NOTE 5 says "transparently transfer"
-///
-/// A stated deviation, with a reason. TS 29.274 Table 7.3.6-3 NOTE 5
-/// (`29274-j60.txt:20980-20983`) has the source AMF *"transparently transfer the
-/// MME/SGSN/AMF UE EPS PDN Connections IE received from the SMF"*, which presumes the SMF
-/// hands over a conformant Table 7.3.6-2 grouped IE. **This tree's SMF does not.**
-/// `build_ue_eps_pdn_connection` (`smfd/src/main.rs:5705`, from #78) emits a positional
-/// ad-hoc layout:
-///
-/// ```text
-/// [APN length][APN bytes][PDN type][4 address octets][QCI][EBI (optional)]
-/// ```
-///
-/// Forwarding those bytes verbatim under IE type 109 would put a non-conformant blob on the
-/// N26 wire, and an MME would read the APN length octet as an IE type. So the known layout
-/// is parsed and a real grouped IE is built from it. Changing smfd to emit the conformant
-/// container instead would be the better fix and is a larger one: `ueEpsPdnConnection` is
-/// also an N11 member with its own tests
-/// (`the_retrieved_ue_eps_pdn_connection_names_the_assigned_ebi`), so it is not this
-/// issue's to move.
-///
-/// # What the SMF cannot supply, and what is sent instead
-///
-/// The layout above has no PGW-C S5/S8 control-plane F-TEID and no APN-AMBR, both of which
-/// Table 7.3.6-2 makes **mandatory**. They are filled as follows, each named at the site:
-///
-/// - **PGW S5/S8 control F-TEID**: the reserved all-zero value, for the same reason
-///   Table 7.3.6-3 mandates it for the SGW user-plane F-TEID over N26. This AMF has no
-///   PGW-C address; the SMF is the PGW-C and has not told it one. A fabricated address
-///   would have the MME send its Modify Bearer Request to a host that does not serve this
-///   session.
-/// - **APN-AMBR**: the session's AMBR is not in the container either, so `0` is sent. Zero
-///   is a legal AMBR value and means "no non-GBR bandwidth", which an MME will enforce as
-///   a policy the session was not authorised with — so it is logged as the ceiling it is.
-fn pdn_connection_from_smf_container(
-    container: &[u8],
-    ebi: u8,
-    sess: &crate::context::AmfSess,
-) -> Option<Gtp2PdnConnectionIe> {
-    // #78's positional layout, parsed defensively: a length octet longer than the buffer
-    // means the container is not the layout this function knows, and guessing would build
-    // an IE out of the wrong bytes.
-    let apn_len = *container.first()? as usize;
-    if container.len() < 1 + apn_len + 1 + 4 + 1 {
-        return None;
-    }
-    let apn = String::from_utf8_lossy(&container[1..1 + apn_len]).to_string();
-    let mut off = 1 + apn_len;
-    let _pdn_type = container[off];
-    off += 1;
-    let ue_ipv4: [u8; 4] = container[off..off + 4].try_into().ok()?;
-    off += 4;
-    let qci = container[off];
-
-    let mut pdn = Gtp2PdnConnectionIe::new();
-
-    // APN (M). `Gtp2ApnIe::from_string` applies the label-length prefixing TS 29.274 §8.6
-    // requires, so `internet.example.com` becomes 8"internet"7"example"3"com" -- the SMF's
-    // container carried the bare string.
-    pdn.add_ie(Gtp2ApnIe::from_string(&apn).to_ie(0));
-
-    // IPv4 Address (C): included only when one is assigned, which is what Table 7.3.6-2
-    // requires ("shall not be included if no IPv4 Address is assigned"). An all-zero
-    // address is the container's "none", not an address of 0.0.0.0.
-    if ue_ipv4 != [0, 0, 0, 0] {
-        pdn.add_ie(Gtp2Ie::from_slice(Gtp2IeType::IpAddress as u8, 0, &ue_ipv4));
-    }
-
-    // Linked EPS Bearer ID (M): the default bearer, i.e. the EBI the AMF assigned this
-    // session's default QoS flow.
-    pdn.add_ie(Gtp2EbiIe::new(ebi).to_ie(0));
-
-    // PGW S5/S8 IP Address for Control Plane (M) -- the reserved value; see the doc above.
-    log::info!(
-        "N26: PDU session {} is described to the MME with a RESERVED PGW-C S5/S8 \
-         control-plane F-TEID (0.0.0.0, TEID 0) and APN-AMBR 0. The SMF's \
-         ueEpsPdnConnection container (#78's layout) carries neither, and both are \
-         mandatory in TS 29.274 Table 7.3.6-2. Consequence: the MME can install the bearer \
-         and its QoS but cannot address the PGW-C for a later S5/S8 procedure, and will \
-         enforce a zero non-GBR AMBR until a bearer modification supplies a real one.",
-        sess.psi
-    );
-    pdn.add_ie(Gtp2PdnConnectionIe::n26_reserved_sgw_fteid().to_ie(0));
-
-    // Bearer Contexts (M), one per mapped EPS bearer. The container describes exactly one
-    // -- the default bearer -- because #117 assigns one EBI per session's default QoS flow.
-    let mut bearer = Gtp2BearerContextIe::new();
-    bearer.set_ebi(ebi);
-    // SGW S1/S4/S12/S11 user-plane F-TEID (C): the reserved value Table 7.3.6-3 REQUIRES
-    // over N26. There is no SGW in the 5GC and the user plane is anchored at a UPF the MME
-    // cannot address, so this is the spec's answer rather than a placeholder.
-    bearer.set_fteid(0, &Gtp2PdnConnectionIe::n26_reserved_sgw_fteid());
-    // Bearer Level QoS (M): the EPS QCI the SMF mapped from the 5QI per TS 23.502 Annex C.
-    // Bit rates are 0 because the container carries none; for a non-GBR bearer, which a
-    // default bearer is, that is the correct value rather than a missing one.
-    bearer.set_bearer_qos(&Gtp2BearerQosIe::new(qci, 0, 0, 0, 0));
-    pdn.add_ie(bearer.to_ie(0));
-
-    // Aggregate Maximum Bit Rate (APN-AMBR) (M).
-    pdn.add_ie(Gtp2AmbrIe::new(0, 0).to_ie(0));
-
-    Some(pdn)
+/// The PDN Connection IE in the SMF's `ueEpsPdnConnection` (TS 29.502 §6.1.6.3.2), octet for
+/// octet: the source AMF "shall transparently transfer" it (TS 29.274 Table 7.3.6-3 NOTE 5).
+/// `None` when it is no such IE, or has no Linked EPS Bearer ID, PGW-C F-TEID or bearer, without
+/// which the MME cannot use it.
+fn pdn_connection_ie(container: &[u8]) -> Option<Gtp2Ie> {
+    let ie = Gtp2PdnConnectionIe::from_container(container).ok()?;
+    let pdn = Gtp2PdnConnectionIe::decode(&ie.value).ok()?;
+    pdn.linked_ebi().ok()?;
+    pdn.pgw_s5s8_control_fteid().ok()?;
+    let has_bearer = !pdn.bearer_contexts().ok()?.is_empty();
+    // Repeated PDN Connections have one instance value (§8.39).
+    has_bearer.then(|| Gtp2Ie::new(Gtp2IeType::PdnConnection as u8, 0, ie.value))
 }
 
 /// Build a **Context Response** that accepts the transfer (TS 29.274 §7.3.6).
@@ -2235,7 +2132,7 @@ pub fn build_context_response(
     mme_teid: u32,
     ue: &crate::context::AmfUe,
     local_addr: SocketAddr,
-    pdn_connections: &[Gtp2PdnConnectionIe],
+    pdn_connections: &[Gtp2Ie],
 ) -> Gtp2Message {
     let header = Gtp2Header::new(
         Gtp2MessageType::ContextResponse as u8,
@@ -2271,7 +2168,7 @@ pub fn build_context_response(
     // PDN Connections (C), all at instance 0: §8.39 requires repeated IEs to share one
     // instance value, so they must NOT be numbered 0,1,2.
     for pdn in pdn_connections {
-        msg.add_ie(pdn.to_ie(0));
+        msg.add_ie(pdn.clone());
     }
 
     msg
@@ -2435,6 +2332,9 @@ pub async fn n26_open(bind: Option<SocketAddr>, restart_counter: u8) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nextgcore_gtp::v2::{
+        Gtp2AmbrIe, Gtp2ApnIe, Gtp2BearerContextIe, Gtp2BearerQosIe, Gtp2EbiIe,
+    };
 
     /// #2403 item 1: an EPS→5GS session's handover steps go to the SMF that answered its
     /// CreateSMContext, the one #2375 records, not the endpoint dialled when the SBI
@@ -2726,7 +2626,7 @@ mod tests {
         pdn.add_ie(bearer.to_ie(0));
 
         let local: SocketAddr = "10.0.0.7:2123".parse().unwrap();
-        let msg = build_context_response(11, 0xABCD, &ue, local, std::slice::from_ref(&pdn));
+        let msg = build_context_response(11, 0xABCD, &ue, local, &[pdn.to_ie(0)]);
 
         // Cause: accepted.
         let cause =
@@ -2775,12 +2675,12 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.blocking_lock();
 
         let ue = AmfUe::new(0x347_0003, 3);
-        let pdns: Vec<Gtp2PdnConnectionIe> = [5u8, 6]
+        let pdns: Vec<Gtp2Ie> = [5u8, 6]
             .into_iter()
             .map(|ebi| {
                 let mut p = Gtp2PdnConnectionIe::new();
                 p.add_ie(Gtp2EbiIe::new(ebi).to_ie(0));
-                p
+                p.to_ie(0)
             })
             .collect();
         let msg = build_context_response(1, 1, &ue, "10.0.0.7:2123".parse().unwrap(), &pdns);

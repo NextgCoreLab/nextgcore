@@ -28,6 +28,7 @@ pub mod signal; // Signal handling (nextgcore-signal.h)
 pub mod sockaddr; // Socket address (nextgcore-sockaddr.h)
 pub mod socket; // Socket operations (nextgcore-socket.h)
 pub mod sockopt; // Socket options (nextgcore-sockopt.h)
+pub mod state_log;
 pub mod state_store; // Durable JSON snapshot store for NF runtime state (issue #66)
 pub mod strings; // String utilities (nextgcore-strings.h)
 pub mod tcp; // TCP server/client (nextgcore-tcp.h)

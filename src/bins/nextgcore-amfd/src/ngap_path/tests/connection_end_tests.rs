@@ -519,8 +519,7 @@ async fn a_purge_names_the_registered_guami() {
         s.amf_ue.supi = Some(SUPI.to_string());
         register_with_udm_uecm(
             &mut s.amf_ue,
-            "127.0.0.1",
-            port,
+            &crate::test_support::loopback(port),
             SUPI,
             "999",
             "71",
@@ -568,8 +567,12 @@ async fn a_purge_after_another_amf_registered_succeeds() {
         (404, "INVALID_GUAMI", false),
     ] {
         let (nf, port, seen) = udm_answering_purges(status, cause).await;
-        let answer =
-            crate::sbi_path::call_udm_uecm_deregistration("127.0.0.1", port, SUPI, &guami).await;
+        let answer = crate::sbi_path::call_udm_uecm_deregistration(
+            &crate::test_support::loopback(port),
+            SUPI,
+            &guami,
+        )
+        .await;
         assert_eq!(answer.is_ok(), ok, "{status} {cause}: {answer:?}");
         assert_eq!(seen.lock().expect("seen").len(), 1);
         nf.stop().await.expect("stop");
@@ -630,7 +633,7 @@ async fn only_what_the_record_set_up_is_undone() {
 }
 
 /// Requests the AMF refuses, with the 5GMM cause of the REGISTRATION REJECT.
-fn refused() -> Vec<(&'static str, Vec<u8>, GmmCause)> {
+pub(super) fn refused() -> Vec<(&'static str, Vec<u8>, GmmCause)> {
     let head = |kind: u8| {
         vec![
             0x7E,

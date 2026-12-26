@@ -58,7 +58,8 @@ pub(crate) fn encoding_error(detail: &str) -> SbiResponse {
 ///   technology combinations (or secured packet) provided; 0 = HPLMN "no
 ///   change" indication
 /// - bit 3 (0x04): list type — 0 = secured packet, 1 = "PLMN ID and access
-///   technology list"
+///   technology list". The list indication applies to list type 1 only (NOTE 5), so
+///   the "no change" indication has type 1 too
 /// - bit 4 (0x08): ACK — 1 = acknowledgement requested
 /// - bit 5 (0x10): AP (additional parameters) — not produced by this AUSF
 /// - bits 6-8: spare (0)
@@ -104,26 +105,29 @@ pub fn encode_plmn_id(mcc: &str, mnc: &str) -> Result<[u8; 3], String> {
 
 /// TS 31.102 §4.2.5 EF_PLMNwAcT access technology identifier (2 octets).
 ///
-/// Octet 1: b8 UTRAN, b7 E-UTRAN, b6 E-UTRAN in NB-S1 mode only, b5 E-UTRAN
-/// in WB-S1 mode only, b4 NG-RAN, b3 satellite NG-RAN, b2-b1 RFU.
-/// Octet 2: b8 GSM, b7 GSM COMPACT, b6 cdma2000 HRPD, b5 cdma2000 1xRTT,
-/// b4 EC-GSM-IoT, b3-b1 RFU.
+/// Octet 1: b8 UTRAN, b7 E-UTRAN, b6 and b5 with b7 E-UTRAN in WB-S1 mode only and in
+/// NB-S1 mode only (table 4.2.5.1), b4 NG-RAN, b3 satellite NG-RAN, b2 and b1 satellite
+/// E-UTRAN in WB-S1 and in NB-S1 mode.
+/// Octet 2: b8 GSM, b7 GSM COMPACT, b6 cdma2000 HRPD, b5 cdma2000 1xRTT, b4 and b3 with
+/// b8 EC-GSM-IoT only and GSM without EC-GSM-IoT (table 4.2.5.2), b2-b1 RFU.
 ///
 /// The TS 29.509 `AccessTech` enum values name exactly these bit
-/// combinations (e.g. EUTRAN_IN_NBS1_MODE_ONLY = b7+b6). Unknown values are
+/// combinations (e.g. EUTRAN_IN_NBS1_MODE_ONLY = b7+b5). Unknown values are
 /// rejected (fail-closed): silently dropping one would make the AUSF MAC a
 /// different byte string than the one the UDM intends to steer with.
 fn access_tech_bits(tech: &str) -> Result<(u8, u8), String> {
     Ok(match tech {
         "NR" => (0x08, 0x00),
         "SATELLITE_NG_RAN" => (0x04, 0x00),
+        "SATELLITE_EUTRAN_IN_WBS1_MODE" => (0x02, 0x00),
+        "SATELLITE_EUTRAN_IN_NBS1_MODE" => (0x01, 0x00),
         "UTRAN" => (0x80, 0x00),
         "EUTRAN_IN_WBS1_MODE_AND_NBS1_MODE" => (0x40, 0x00),
-        "EUTRAN_IN_NBS1_MODE_ONLY" => (0x60, 0x00),
-        "EUTRAN_IN_WBS1_MODE_ONLY" => (0x50, 0x00),
-        "GSM_AND_ECGSM_IoT" => (0x00, 0x88),
-        "GSM_WITHOUT_ECGSM_IoT" => (0x00, 0x80),
-        "ECGSM_IoT_ONLY" => (0x00, 0x08),
+        "EUTRAN_IN_NBS1_MODE_ONLY" => (0x50, 0x00),
+        "EUTRAN_IN_WBS1_MODE_ONLY" => (0x60, 0x00),
+        "GSM_AND_ECGSM_IoT" => (0x00, 0x80),
+        "GSM_WITHOUT_ECGSM_IoT" => (0x00, 0x84),
+        "ECGSM_IoT_ONLY" => (0x00, 0x88),
         "GSM_COMPACT" => (0x00, 0x40),
         "CDMA_HRPD" => (0x00, 0x20),
         "CDMA_1xRTT" => (0x00, 0x10),
@@ -191,6 +195,14 @@ pub fn encode_steering_list(entries: &[serde_json::Value]) -> Result<Vec<u8>, St
                 act1 |= b1;
                 act2 |= b2;
             }
+            // Both modes is the bit of the technology alone; an "only" beside it adds nothing.
+            let names = |both: &str| arr.iter().any(|tech| tech == both);
+            if names("EUTRAN_IN_WBS1_MODE_AND_NBS1_MODE") {
+                act1 &= !0x30;
+            }
+            if names("GSM_AND_ECGSM_IoT") {
+                act2 &= !0x0C;
+            }
         }
         out.push(act1);
         out.push(act2);
@@ -216,7 +228,7 @@ struct SorMacInputs {
 ///   the AUSF cannot infer the list indication/type bits from opaque octets.
 /// - else `steeringContainer`: array → TS 24.501 PLMN/access-tech list
 ///   (list type 1), string → base64 SecuredPacket octets (list type 0).
-/// - else: HPLMN "no change" indication — P2/L2 omitted (A.17).
+/// - else: HPLMN "no change" indication (list type 1) — P2/L2 omitted (A.17).
 /// - a provided `sorHeader` (single octet, base64) always wins over the
 ///   constructed one.
 fn resolve_sor_mac_inputs(
@@ -251,7 +263,7 @@ fn resolve_sor_mac_inputs(
             (Some(octets), true, false)
         } else {
             match sor_info.get("steeringContainer") {
-                None => (None, false, false),
+                None => (None, false, true),
                 Some(serde_json::Value::Array(entries)) => {
                     let list =
                         encode_steering_list(entries).map_err(|e| Box::new(encoding_error(&e)))?;
@@ -441,13 +453,54 @@ mod tests {
     #[test]
     fn golden_steering_list_gsm_family_vector() {
         // mcc=262 mnc=02 → BCD 62 F2 20; UTRAN → octet1 b8 = 0x80,
-        // GSM_AND_ECGSM_IoT → octet2 b8|b4 = 0x88 (TS 31.102 §4.2.5).
+        // GSM_AND_ECGSM_IoT → octet2 b8 = 0x80 (TS 31.102 table 4.2.5.2).
         let entries = serde_json::json!([
             {"plmnId": {"mcc": "262", "mnc": "02"},
              "accessTechList": ["UTRAN", "GSM_AND_ECGSM_IoT"]}
         ]);
         let encoded = encode_steering_list(entries.as_array().unwrap()).expect("encode");
-        assert_eq!(encoded, [0x62, 0xF2, 0x20, 0x80, 0x88]);
+        assert_eq!(encoded, [0x62, 0xF2, 0x20, 0x80, 0x80]);
+    }
+
+    /// Every value of the enumeration AccessTech of TS 29.509, coded as in TS 31.102 §4.2.5.
+    #[test]
+    fn every_access_technology_has_its_code_2653() {
+        for (techs, code) in [
+            (&["NR"][..], [0x08, 0x00]),
+            (&["EUTRAN_IN_WBS1_MODE_AND_NBS1_MODE"], [0x40, 0x00]),
+            (&["EUTRAN_IN_NBS1_MODE_ONLY"], [0x50, 0x00]),
+            (&["EUTRAN_IN_WBS1_MODE_ONLY"], [0x60, 0x00]),
+            (&["UTRAN"], [0x80, 0x00]),
+            (&["GSM_AND_ECGSM_IoT"], [0x00, 0x80]),
+            (&["GSM_WITHOUT_ECGSM_IoT"], [0x00, 0x84]),
+            (&["ECGSM_IoT_ONLY"], [0x00, 0x88]),
+            (&["CDMA_1xRTT"], [0x00, 0x10]),
+            (&["CDMA_HRPD"], [0x00, 0x20]),
+            (&["GSM_COMPACT"], [0x00, 0x40]),
+            (&["SATELLITE_NG_RAN"], [0x04, 0x00]),
+            (&["SATELLITE_EUTRAN_IN_NBS1_MODE"], [0x01, 0x00]),
+            (&["SATELLITE_EUTRAN_IN_WBS1_MODE"], [0x02, 0x00]),
+            // Two "only" are both modes, and so is "both" beside an "only".
+            (
+                &["EUTRAN_IN_NBS1_MODE_ONLY", "EUTRAN_IN_WBS1_MODE_ONLY"],
+                [0x70, 0x00],
+            ),
+            (
+                &[
+                    "EUTRAN_IN_NBS1_MODE_ONLY",
+                    "EUTRAN_IN_WBS1_MODE_AND_NBS1_MODE",
+                ],
+                [0x40, 0x00],
+            ),
+            (&["GSM_AND_ECGSM_IoT", "ECGSM_IoT_ONLY"], [0x00, 0x80]),
+        ] {
+            let entry = serde_json::json!({
+                "plmnId": {"mcc": "001", "mnc": "01"},
+                "accessTechList": techs,
+            });
+            let encoded = encode_steering_list(&[entry]).expect("encode");
+            assert_eq!(encoded[3..], code, "{techs:?}");
+        }
     }
 
     #[test]
@@ -470,13 +523,13 @@ mod tests {
             "secured packet, no ack"
         );
         assert_eq!(
-            build_sor_header(true, false, false),
-            0x08,
+            build_sor_header(true, false, true),
+            0x0C,
             "HPLMN no-change + ack"
         );
         assert_eq!(
-            build_sor_header(false, false, false),
-            0x00,
+            build_sor_header(false, false, true),
+            0x04,
             "no-change, no ack"
         );
     }
@@ -590,8 +643,8 @@ mod tests {
         assert_eq!(response.status, 200);
         let json = body_json(&response);
 
-        // Header 0x08 (ack, list indication 0), P2/L2 omitted (A.17).
-        let expected_mac = nextgcore_kdf_sor_mac_iausf(&kausf, &[0x08], 0x0001, None);
+        // Header 0x0C (ack, list type 1, list indication 0), P2/L2 omitted (A.17).
+        let expected_mac = nextgcore_kdf_sor_mac_iausf(&kausf, &[0x0C], 0x0001, None);
         assert_eq!(
             hex_to_bytes(json["sorMacIausf"].as_str().unwrap()),
             expected_mac.to_vec()

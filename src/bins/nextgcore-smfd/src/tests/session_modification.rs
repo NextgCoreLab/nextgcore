@@ -337,3 +337,105 @@ async fn the_ue_is_told_that_its_modification_failed_2663() {
     assert!(rig.timer().is_none());
     assert_eq!(enforced_1387(&rig.r), BEFORE);
 }
+
+/// #2741: a default flow that becomes a GBR one gets a QER at the UPF, and its rates go to the
+/// NG-RAN and the UE, as a change of them does. What the NG-RAN refuses is undone, a GBR 5QI
+/// without rates changes nothing, and with a non-GBR one the QER has the Session-AMBR.
+#[tokio::test]
+async fn a_default_flow_becomes_a_gbr_one_and_back_2741() {
+    use n4_build::pfcp_ie::{CREATE_QER, QER_ID, UPDATE_PDR, UPDATE_QER};
+    use serde_json::json;
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let rig = Rig::new(14).await;
+    {
+        let ctx = smf_self();
+        let ctx = ctx.read().unwrap();
+        let mut bindings = ctx.policy_bindings.write().unwrap();
+        let b = bindings.get_mut(&rig.r).unwrap();
+        b.pcc_sdf_flow = Some(default_flow::refs(b.qfi, None));
+    }
+    let qfi = lookup_policy_binding(&rig.r).unwrap().qfi;
+    let authorised = |mut qos: serde_json::Value| {
+        qos["arp"] = json!({ "priorityLevel": 8 });
+        let rule = json!({ "sessRuleId": "SessRule-pol-1387", "authDefQos": qos });
+        let decision = json!({ "sessRules": { "SessRule-pol-1387": rule } });
+        rig.upf.clear_seen();
+        let request = policy_notify_1387(&rig.r, decision);
+        async { assert_eq!(smf_sbi_request_handler(request).await.status, 204) }
+    };
+    let ambr = (1, Some((30_000, 70_000)));
+    let body = || rig.upf.modification_bodies().last().cloned().expect("one");
+    // The 5QI and rates (MFBR DL and UL, GFBR DL and UL) for the NG-RAN, and the UE's command.
+    let told = || async {
+        until("T3591", || rig.timer().is_some()).await;
+        let timer = rig.timer().unwrap();
+        let n2 = timer.n2.expect("the N2 part").transfer;
+        let mut flows = n2_transfer::test_view::modify_request(&n2).flows;
+        assert_eq!(flows.len(), 1);
+        let (told, qos) = flows.remove(0);
+        assert_eq!(told, qfi);
+        let qos = qos.expect("the profile");
+        ((qos.five_qi, qos.gbr), timer.command)
+    };
+    let done = || async {
+        assert_eq!(rig.ran_sends("PDU_RES_MOD_RSP", &[0]).await.0, 200);
+        cancel_gsm_timer(&rig.r, T3591);
+    };
+    let rates = |gfbr_ul: u64| {
+        let m = 1_000_000;
+        (Some(2), Some((4 * m, 3 * m, 2 * m, gfbr_ul * m)))
+    };
+    let guaranteed = |mbps: u8| {
+        [
+            2, 3, 6, 0, mbps, 3, 3, 6, 0, 2, 4, 3, 6, 0, 3, 5, 3, 6, 0, 4,
+        ]
+    };
+
+    authorised(json!({
+        "5qi": 2, "gbrUl": "1 Mbps", "gbrDl": "2 Mbps", "maxbrUl": "3 Mbps", "maxbrDl": "4 Mbps",
+    }))
+    .await;
+    assert_eq!(qers_2315(&body(), UPDATE_QER), [ambr]);
+    assert_eq!(qers_2315(&body(), CREATE_QER), [(2, Some((3_000, 4_000)))]);
+    let pdrs = flat_ies(&body())
+        .into_iter()
+        .filter(|(t, _)| *t == UPDATE_PDR);
+    let named: Vec<_> = pdrs
+        .map(|(_, v)| flat_ies(&v).into_iter().filter(|(t, _)| *t == QER_ID))
+        .map(|ids| ids.map(|(_, v)| v[3]).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(named, [[2], [2]], "both PDRs of the flow");
+    let (ran, ue) = told().await;
+    assert_eq!(ran, rates(1));
+    assert!(ue.windows(20).any(|w| w == guaranteed(1)), "{ue:02x?}");
+    done().await;
+
+    // Only a rate.
+    authorised(json!({ "gbrUl": "2 Mbps" })).await;
+    let own = (2, Some((3_000, 4_000)));
+    assert_eq!(qers_2315(&body(), UPDATE_QER), [ambr, own]);
+    let (ran, ue) = told().await;
+    assert_eq!(ran, rates(2));
+    assert!(ue.windows(20).any(|w| w == guaranteed(2)), "{ue:02x?}");
+    rig.upf.clear_seen();
+    assert_eq!(rig.ran_sends("PDU_RES_MOD_FAIL", &REFUSAL).await.0, 200);
+    let held = || lookup_policy_binding(&rig.r).unwrap();
+    let flow = held().default_flow_rates().expect("a GBR flow");
+    assert_eq!(flow.gfbr_ul, 1_000_000, "undone");
+    assert_eq!(qers_2315(&body(), UPDATE_QER), [ambr, own]);
+
+    // Without a rate the session rule stays.
+    let none = json!({
+        "5qi": 1, "gbrUl": null, "gbrDl": null, "maxbrUl": null, "maxbrDl": null,
+    });
+    authorised(none).await;
+    assert_eq!(held().five_qi, 2);
+    assert_eq!(held().default_flow_rates(), Some(flow));
+    cancel_gsm_timer(&rig.r, T3591);
+
+    authorised(json!({ "5qi": 7 })).await;
+    let own = (2, Some((30_000, 70_000)));
+    assert_eq!(qers_2315(&body(), UPDATE_QER), [ambr, own]);
+    assert_eq!(told().await.0, (Some(7), None));
+    assert_eq!(held().pcc_sdf_flow.unwrap().qer_id, 2, "it keeps its QER");
+}

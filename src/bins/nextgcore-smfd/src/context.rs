@@ -369,184 +369,6 @@ pub struct Qos {
 }
 
 // ============================================================================
-// Rel-18 XR QoS Characteristics (TS 23.501 Table 5.7.4-1)
-// ============================================================================
-
-/// 5QI characteristics table entry for XR and standard flows.
-#[derive(Debug, Clone)]
-pub struct QosCharacteristics {
-    /// Resource type: 0=GBR, 1=Delay-critical GBR, 2=Non-GBR
-    pub resource_type: u8,
-    /// Priority level (1=highest)
-    pub priority_level: u8,
-    /// Packet delay budget (ms)
-    pub packet_delay_budget_ms: u16,
-    /// Packet error rate (e.g., 1e-3 stored as exponent: 3)
-    pub packet_error_rate_exp: u8,
-    /// Maximum Data Burst Volume (bytes, 0 = N/A)
-    pub max_data_burst_volume: u32,
-    /// Default averaging window (ms)
-    pub averaging_window_ms: u32,
-}
-
-impl QosCharacteristics {
-    /// Look up 5QI characteristics from the 3GPP standardized table.
-    pub fn from_5qi(five_qi: u8) -> Option<Self> {
-        match five_qi {
-            // Standard GBR 5QIs
-            1 => Some(Self {
-                resource_type: 0,
-                priority_level: 20,
-                packet_delay_budget_ms: 100,
-                packet_error_rate_exp: 2,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 2000,
-            }),
-            2 => Some(Self {
-                resource_type: 0,
-                priority_level: 40,
-                packet_delay_budget_ms: 150,
-                packet_error_rate_exp: 3,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 2000,
-            }),
-            3 => Some(Self {
-                resource_type: 0,
-                priority_level: 30,
-                packet_delay_budget_ms: 50,
-                packet_error_rate_exp: 3,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 2000,
-            }),
-            4 => Some(Self {
-                resource_type: 0,
-                priority_level: 50,
-                packet_delay_budget_ms: 300,
-                packet_error_rate_exp: 6,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 2000,
-            }),
-            65 => Some(Self {
-                resource_type: 0,
-                priority_level: 7,
-                packet_delay_budget_ms: 75,
-                packet_error_rate_exp: 2,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 2000,
-            }),
-            66 => Some(Self {
-                resource_type: 0,
-                priority_level: 20,
-                packet_delay_budget_ms: 100,
-                packet_error_rate_exp: 2,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 2000,
-            }),
-            67 => Some(Self {
-                resource_type: 0,
-                priority_level: 15,
-                packet_delay_budget_ms: 100,
-                packet_error_rate_exp: 3,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 2000,
-            }),
-            // Standard Non-GBR 5QIs
-            5 => Some(Self {
-                resource_type: 2,
-                priority_level: 10,
-                packet_delay_budget_ms: 100,
-                packet_error_rate_exp: 6,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 0,
-            }),
-            6 => Some(Self {
-                resource_type: 2,
-                priority_level: 60,
-                packet_delay_budget_ms: 300,
-                packet_error_rate_exp: 6,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 0,
-            }),
-            7 => Some(Self {
-                resource_type: 2,
-                priority_level: 70,
-                packet_delay_budget_ms: 100,
-                packet_error_rate_exp: 3,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 0,
-            }),
-            8 => Some(Self {
-                resource_type: 2,
-                priority_level: 80,
-                packet_delay_budget_ms: 300,
-                packet_error_rate_exp: 6,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 0,
-            }),
-            9 => Some(Self {
-                resource_type: 2,
-                priority_level: 90,
-                packet_delay_budget_ms: 300,
-                packet_error_rate_exp: 6,
-                max_data_burst_volume: 0,
-                averaging_window_ms: 0,
-            }),
-            // Delay-critical GBR range, TS 23.501 Table 5.7.4-1.
-            //
-            // These four were previously wrong in every field except the
-            // averaging window, and were labelled "Rel-18 XR" -- which is not
-            // what the spec assigns them to. 82/83 are Discrete Automation
-            // (83 also V2X platooning), 84 Intelligent transport systems,
-            // 85 Electricity Distribution at high voltage. Note resource_type
-            // is 1 (delay-critical GBR), not 0 (GBR).
-            82 => Some(Self {
-                resource_type: 1,
-                priority_level: 19,
-                packet_delay_budget_ms: 10,
-                packet_error_rate_exp: 4,
-                max_data_burst_volume: 255,
-                averaging_window_ms: 2000,
-            }),
-            83 => Some(Self {
-                resource_type: 1,
-                priority_level: 22,
-                packet_delay_budget_ms: 10,
-                packet_error_rate_exp: 4,
-                max_data_burst_volume: 1354,
-                averaging_window_ms: 2000,
-            }),
-            84 => Some(Self {
-                resource_type: 1,
-                priority_level: 24,
-                packet_delay_budget_ms: 30,
-                packet_error_rate_exp: 5,
-                max_data_burst_volume: 1354,
-                averaging_window_ms: 2000,
-            }),
-            85 => Some(Self {
-                resource_type: 1,
-                priority_level: 21,
-                packet_delay_budget_ms: 5,
-                packet_error_rate_exp: 5,
-                max_data_burst_volume: 255,
-                averaging_window_ms: 2000,
-            }),
-            _ => None,
-        }
-    }
-
-    /// Returns true if this 5QI is a GBR (Guaranteed Bit Rate) flow.
-    pub fn is_gbr(&self) -> bool {
-        self.resource_type == 0 || self.resource_type == 1
-    }
-
-    /// Returns true if this 5QI is an XR-specific QoS indicator.
-    pub fn is_xr(five_qi: u8) -> bool {
-        (82..=85).contains(&five_qi)
-    }
-}
-
-// ============================================================================
 // Rel-18 Energy Saving Types
 // ============================================================================
 
@@ -693,13 +515,12 @@ impl Clone for SliceQosProfile {
 pub struct UrllcConstraints;
 
 impl UrllcConstraints {
-    /// Check if 5QI is in the URLLC/XR range (80-85)
+    /// Check if 5QI is in the range 80-85
     pub fn is_urllc_5qi(five_qi: u8) -> bool {
         (80..=85).contains(&five_qi)
     }
 
-    /// Check if 5QI is strict URLLC (80-81), excluding XR-extended (82-85)
-    /// XR 5QI 82-85 have relaxed priority/delay constraints per TS 23.501
+    /// Check if 5QI is strict URLLC (80-81), without the delay-critical GBR ones (82-85)
     pub fn is_strict_urllc_5qi(five_qi: u8) -> bool {
         (80..=81).contains(&five_qi)
     }
@@ -1814,6 +1635,8 @@ pub struct PolicyBinding {
     /// (TS 23.503 §6.1.3.2.4). `arp_priority_level` is its level alone. `None` when
     /// the PCF gave none, for a session without a PCF, and in an older snapshot.
     pub def_arp: Option<crate::policy::Arp>,
+    /// #2741: the bit rates authorised for the default QoS flow. Empty in an older snapshot.
+    pub default_rates: crate::default_flow::DefaultRates,
     /// #2315: the default QoS flow's QER and QFI at the UPF, which the PDRs and QERs
     /// of the PCC rules an UpdateNotify adds name. Set by the establishment; `None`
     /// for a session moved from EPS and in an older snapshot, which an UpdateNotify
@@ -1861,6 +1684,8 @@ pub struct PolicyBinding {
     /// release: a DNS context whose session is gone is exactly the orphan the
     /// delete exists to prevent.
     pub easdf_dns_context_id: Option<String>,
+    /// #3050: the EASDF that has it. `None` in a snapshot of an earlier release.
+    pub easdf: Option<crate::easdf::Easdf>,
     /// The address of that EASDF for the UE, its first DNS server (#3059). Kept for the next
     /// accept of the session, when the UE takes it over.
     pub easdf_dns_server: Option<std::net::Ipv4Addr>,
@@ -1895,6 +1720,11 @@ pub struct PolicyBinding {
     /// binding at release, and a subscription whose session is gone is an orphan that
     /// keeps notifying a callback URI whose `smContextRef` no longer resolves.
     pub sdm_subscription_id: Option<String>,
+    /// The UDM that has the subscription, when the SCP found it (#2931): another one does not
+    /// know the id. `None`, and in a snapshot written before it existed, a discovered UDM is
+    /// asked.
+    #[serde(default)]
+    pub sdm_subscription_udm: Option<(String, u16)>,
     /// Whether the NSACF admitted this session (Nnsacf_NSAC_NumOfPDUsUpdate INCREASE,
     /// TS 29.536) at create (#959). Its release then sends the DECREASE, or the
     /// slice's PDU-session count at the NSACF only ever grows.
@@ -2129,6 +1959,14 @@ impl PolicyBinding {
         }
     }
 
+    /// The session's SDM subscription, to end it.
+    pub(crate) fn sdm_subscription(&self) -> Option<crate::udm::SdmSubscription> {
+        Some(crate::udm::SdmSubscription {
+            id: self.sdm_subscription_id.clone()?,
+            udm: self.sdm_subscription_udm.clone(),
+        })
+    }
+
     /// Per-field fallback for deserialising a durable snapshot written before a
     /// member existed (issue #191).
     ///
@@ -2164,6 +2002,7 @@ impl PolicyBinding {
             qos_not_guaranteed: Default::default(),
             ue_created_rules: Default::default(),
             def_arp: None,
+            default_rates: Default::default(),
             pcc_sdf_flow: None,
             pcc_sdf_unconfirmed: Default::default(),
             usage: Default::default(),
@@ -2172,12 +2011,14 @@ impl PolicyBinding {
             serving_amf_writer: 0,
             fsm: crate::gsm_sm::GsmFsm::new(0),
             easdf_dns_context_id: None,
+            easdf: None,
             easdf_dns_server: None,
             mapped_eps_bearer_id: None,
             easdf_reported_eas: Vec::new(),
             sst: 0,
             sd: None,
             sdm_subscription_id: None,
+            sdm_subscription_udm: None,
             nsac_admitted: false,
             nsac_nf_id: None,
             nsac_nsacf: None,
@@ -4925,6 +4766,7 @@ pub(crate) struct AmbientRestore<'held> {
     iupf: Option<(Arc<crate::pfcp_path::PfcpClient>, Vec<String>)>,
     up_hold: Option<std::time::Duration>,
     no_pcf_listed: crate::pcf_selection::NoPcfListed,
+    gbr_default_flows: Vec<crate::default_flow::GbrDefaultFlow>,
     _held: &'held TestLockGuard,
 }
 
@@ -4946,6 +4788,7 @@ impl<'held> AmbientRestore<'held> {
             iupf: crate::iupf::get_for_test(),
             up_hold: crate::up_path::hold_for_test(),
             no_pcf_listed: crate::pcf_selection::no_pcf_listed(),
+            gbr_default_flows: crate::default_flow::configured(),
             _held: held,
         }
     }
@@ -4961,6 +4804,7 @@ impl Drop for AmbientRestore<'_> {
             }
         }
         crate::pcf_selection::set_no_pcf_listed(self.no_pcf_listed);
+        crate::default_flow::configure(std::mem::take(&mut self.gbr_default_flows));
         crate::udm::set_for_test(self.udm);
         crate::easdf::set_for_test(self.easdf.take());
         crate::eps_iwk::set_for_test(self.eps_iwk);
@@ -6916,6 +6760,25 @@ mod tests {
         serde_json::from_value(serde_json::json!(token)).expect("token")
     }
 
+    /// #2931: a binding from a snapshot written before it had the UDM of its SDM subscription
+    /// restores without one, and the UDM of a newer one is kept.
+    #[test]
+    fn the_udm_of_a_subscription_is_in_the_snapshot_and_an_older_one_loads_2931() {
+        let mut held = PolicyBinding::snapshot_default();
+        held.sdm_subscription_id = Some("sub-1".to_string());
+        held.sdm_subscription_udm = Some(("udm-a.invalid".to_string(), 81));
+        let mut json = serde_json::to_value(&held).unwrap();
+        let read = |json: &serde_json::Value| {
+            let binding: PolicyBinding = serde_json::from_value(json.clone()).expect("it loads");
+            binding.sdm_subscription().expect("the subscription")
+        };
+        assert_eq!(read(&json).udm, held.sdm_subscription_udm);
+        let udm = json.as_object_mut().unwrap().remove("sdm_subscription_udm");
+        assert!(udm.is_some(), "the binding writes the member");
+        let old = read(&json);
+        assert_eq!((old.id.as_str(), old.udm), ("sub-1", None));
+    }
+
     /// #1518: a binding from a snapshot written before #1518 (no `callback_tokens`,
     /// no tokens) restores as pre-#1518, and a rewrite keeps it so; a tokened binding
     /// restores with its marker and both tokens. The marker is what decides whether
@@ -7305,6 +7168,9 @@ mod tests {
         nextgcore_amfd::sbi_path::set_pgw_discovery_nrf_for_test(Some(
             "http://127.0.0.1:2270".to_string(),
         ));
+        let flow = "[{dnn: a, five_qi: 87, gfbr_ul: 1 bps, gfbr_dl: 1 bps, mfbr_ul: 1 bps, mfbr_dl: 1 bps}]";
+        let flows = crate::default_flow::checked(serde_yaml::from_str(flow).unwrap());
+        crate::default_flow::configure(flows.unwrap());
     }
 
     /// **#2270** (R47 on #2285, 2): [`AmbientRestore`] puts back every global it
@@ -7332,6 +7198,7 @@ mod tests {
                 crate::iupf::client().map(|c| Arc::as_ptr(&c) as usize),
                 crate::up_path::hold_for_test(),
                 nextgcore_amfd::sbi_path::pgw_discovery_nrf_for_test(),
+                crate::default_flow::configured().len(),
             )
         };
         let before = now();
@@ -7348,7 +7215,8 @@ mod tests {
                     && set.3 != before.3
                     && set.4.is_some()
                     && set.5.is_some()
-                    && set.6.is_some(),
+                    && set.6.is_some()
+                    && set.7 != before.7,
                 "every global is set"
             );
         }
@@ -7380,6 +7248,8 @@ mod tests {
             "iupf::set(",
             "up_path::set_hold_for_test(",
             "set_pgw_discovery_nrf_for_test(",
+            "default_flow::configure(",
+            "set_no_pcf_listed(",
         ];
         const LOCKS: &[&str] = &[
             "PROCESS_STATE_TEST_LOCK.lock()",

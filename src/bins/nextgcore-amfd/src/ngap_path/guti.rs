@@ -12,6 +12,11 @@ impl UeNasContext {
         ue.next_guti.tmsi != 0 && ue.next_guti != ue.current_guti
     }
 
+    /// Whether a Configuration Update Command has to tell the UE something.
+    pub(super) fn has_update_owed(&self) -> bool {
+        self.guti_reallocation_owed || self.service_area_owed
+    }
+
     /// Whether `guti` is one of the valid ones.
     pub(super) fn has_guti(&self, guti: &Guti5gs) -> bool {
         self.amf_ue.current_guti == *guti
@@ -86,6 +91,18 @@ impl UeNasContext {
 }
 
 impl NgapServer {
+    /// A REGISTRATION REQUEST that may still be refused named `guti`. It is noted for the UE
+    /// that is waited for to take it, and for a copy of its record.
+    pub(super) fn guti_was_named_in_clear(&self, guti: &Guti5gs) {
+        let named = self
+            .ue_auth_state
+            .read_matching(|s| (s.guti_is_pending() && s.amf_ue.next_guti == *guti).then_some(()));
+        for (id, ()) in named {
+            self.ue_auth_state
+                .with_mut(id, |s| s.note_guti_in_clear(guti.tmsi));
+        }
+    }
+
     /// A UE in CM-IDLE that was `found` sent a message with the 5G-TMSI `tmsi`, which is not
     /// verified yet.
     pub(super) fn guti_was_sent_in_clear(

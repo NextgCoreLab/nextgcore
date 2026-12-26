@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::context::{udm_self, NfProfileConfig};
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+use nextgcore_sbi::delegated::{Producer, Wanted};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 
@@ -694,21 +695,26 @@ pub async fn udm_sbi_send_request(
 #[cfg(test)]
 pub(crate) static UDR_ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The UDR to send to (#2773): a discovered one that has not just failed, else
-/// `UDR_SBI_ADDR`, else a discovered one that did fail. With its instance ID when it was
-/// discovered.
-async fn resolve_udr() -> Result<(Option<String>, String, u16), String> {
+/// The UDR to send to: the one that the SCP finds, when it does the discovery (#2931).
+/// Else a discovered one that has not just failed, else `UDR_SBI_ADDR`, else a discovered
+/// one that did fail (#2773). With its instance ID when this UDM discovered it.
+async fn resolve_udr() -> Result<(Option<String>, Producer), String> {
+    if nextgcore_sbi::delegated::delegates() {
+        let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
+        return Ok((None, Producer::Delegated(wanted)));
+    }
     let ctx = global_context();
     let endpoint = |i: &NfInstance| instance_endpoint(i, SbiServiceType::NudrDr);
     let up = |i: &NfInstance| endpoint(i).is_some_and(|(h, p)| !ctx.endpoint_held_down(&h, p));
-    let selected = |i: &NfInstance| endpoint(i).map(|(h, p)| (Some(i.id.clone()), h, p));
+    let selected =
+        |i: &NfInstance| endpoint(i).map(|(h, p)| (Some(i.id.clone()), Producer::At(h, p)));
     let found = known_or_discovered(NfType::Udr, up).await;
     if let Some(udr) = found.first().and_then(selected) {
         return Ok(udr);
     }
     if let Some((host, port)) = env_endpoint("UDR") {
         log::debug!("no UDR discovered; using UDR_SBI_ADDR: {host}:{port}");
-        return Ok((None, host, port));
+        return Ok((None, Producer::At(host, port)));
     }
     ctx.find_nf_instances_by_type(NfType::Udr)
         .await
@@ -717,8 +723,7 @@ async fn resolve_udr() -> Result<(Option<String>, String, u16), String> {
         .ok_or_else(|| "No UDR instance discovered and UDR_SBI_ADDR not set".to_string())
 }
 
-/// Send a Nudr_DataRepository request to the UDR: a discovered one, else `UDR_SBI_ADDR`
-/// (#2773).
+/// Send a Nudr_DataRepository request to the UDR ([`resolve_udr`]).
 pub async fn udm_sbi_discover_and_send_nudr_dr(
     udm_ue_id: u64,
     stream_id: u64,
@@ -727,15 +732,13 @@ pub async fn udm_sbi_discover_and_send_nudr_dr(
     let sbi_ctx = global_context();
 
     // #235: the instance ID is kept so that a transport failure can evict its profile.
-    let (selected_instance_id, host_str, port) = resolve_udr().await?;
+    let (selected_instance_id, udr) = resolve_udr().await?;
 
     // Attach an NRF-issued Bearer token to the Nudr_DataRepository call when
     // OAuth2 enforcement is on (Wave-6 H8 Phase A); pooled/no-op otherwise.
-    let client = crate::app::peer_client(&host_str, port, NfType::Udr).await;
+    let client = crate::app::producer_client(&udr, NfType::Udr).await;
 
-    log::debug!(
-        "Sending NUDR-DR request for UE [{udm_ue_id}] stream [{stream_id}] to UDR at {host_str}:{port}"
-    );
+    log::debug!("Sending NUDR-DR request for UE [{udm_ue_id}] stream [{stream_id}] to UDR {udr:?}");
 
     match client.send_request(request).await {
         Ok(response) => Ok(response),

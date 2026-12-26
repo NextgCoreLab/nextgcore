@@ -1,8 +1,8 @@
-//! The UDM's durable state as an append-only log with compaction (#1896).
+//! The durable state of an NF as an append-only log with compaction (#1896), used by
+//! the UDM and the UDR (#2978).
 //!
-//! #1836 wrote the whole state (every SDM subscription, UDR leg, queue and told
-//! am-data) as one snapshot on every change, so a write cost, and held the state
-//! lock for, time growing with the subscriber count. Here a change appends one
+//! A snapshot ([`crate::state_store`]) writes the whole state on every change, so a
+//! write costs time growing with the subscriber count. Here a change appends one
 //! line holding only the records it changed, and is durable (`fdatasync`) before
 //! the caller answers. Load replays the lines in order.
 //!
@@ -23,8 +23,8 @@
 //! torn (#1896 R30): a last line that has content and fails its checksum may be an
 //! acknowledged record that is corrupt, and cutting it would drop an acknowledged
 //! write silently. So it, like any damaged line before it, is corruption: the open
-//! fails, the file is left as it is, and the UDM does not start (as
-//! `nextgcore_core::state_store` does for a snapshot). An append that failed
+//! fails and the file is left as it is (as [`crate::state_store`] does for a
+//! snapshot); the caller must not write over it. An append that failed
 //! part-way is cut off before the next append ([`StateLog::append`]), so it cannot
 //! run into the next line.
 //!
@@ -42,8 +42,8 @@
 //!   most once per that many appended bytes, so the cost per write stays flat
 //!   (amortised), and the log, which is the load time, stays under
 //!   2 x live + slack.
-//! - Cap: an append that would take the log past [`MAX_LOG_BYTES`] is refused
-//!   (the caller answers 500/503 and undoes the change), so a log whose
+//! - Cap: an append that would take the log past [`MAX_LOG_BYTES`], or past four
+//!   times the live state where that is more, is refused, so a log whose
 //!   compaction keeps failing cannot grow without bound.
 //! - fsync policy: `fdatasync` after every append, before the caller answers;
 //!   `fsync` of the temporary file and of the directory around a compaction or a
@@ -51,7 +51,7 @@
 //!
 //! # Migration
 //!
-//! A file holding #1836's snapshot (one JSON document, starting with `{`) opens as
+//! A file holding a snapshot (one JSON document, starting with `{`) opens as
 //! [`Opened::Legacy`]; the caller restores from it and compacts, which rewrites the
 //! file in this format atomically. A crash before the rename leaves the snapshot,
 //! migrated again at the next start.
@@ -63,7 +63,8 @@ use std::path::{Path, PathBuf};
 
 /// The slack over twice the compacted size before the log is compacted.
 pub const COMPACT_SLACK: u64 = 8 * 1024 * 1024;
-/// The largest the log may grow; an append past it is refused.
+/// The largest the log may grow, unless the live state needs more; an append past it is
+/// refused.
 pub const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
 /// The most operations a compacted line holds, so no line is unbounded.
 const OPS_PER_COMPACTED_LINE: usize = 256;
@@ -91,7 +92,7 @@ pub enum Opened {
     /// The operations of every line, in order. `torn` is the length of a cut-off
     /// last line (0 when there was none).
     Log { ops: Vec<Value>, torn: usize },
-    /// A #1836 snapshot document, to be migrated.
+    /// A snapshot document, to be migrated.
     Legacy(Value),
 }
 
@@ -105,6 +106,21 @@ pub struct StateLog {
     base_len: u64,
     slack: u64,
     cap: u64,
+}
+
+/// To write to a file that only its owner may read: it names subscribers.
+fn private() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// The cap of a log whose live state is `live` bytes: there must be room to write
+/// between two compactions.
+fn cap_for(live: u64) -> u64 {
+    live.saturating_mul(4).max(MAX_LOG_BYTES)
 }
 
 fn fsync_dir(path: &Path) -> std::io::Result<()> {
@@ -134,7 +150,7 @@ impl StateLog {
             len: bytes.len() as u64,
             base_len: bytes.len() as u64,
             slack: COMPACT_SLACK,
-            cap: MAX_LOG_BYTES,
+            cap: cap_for(bytes.len() as u64),
         };
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             let doc = serde_json::from_slice(&bytes).map_err(|e| {
@@ -227,12 +243,19 @@ impl StateLog {
             ));
         }
         let err = |e: std::io::Error| format!("state log {}: {e}", self.path.display());
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(err)?;
+        if self.len == 0 {
+            self.create_dir().map_err(err)?;
+        }
+        let mut file = private().append(true).open(&self.path).map_err(err)?;
         let on_disk = file.metadata().map_err(err)?.len();
+        if on_disk < self.len {
+            // Removed or cut by someone else. Written on, it could not be read again.
+            return Err(format!(
+                "state log {} has {on_disk} bytes, {} were written",
+                self.path.display(),
+                self.len
+            ));
+        }
         if on_disk == 0 && self.len == 0 {
             // A new file: its directory entry must survive a crash too.
             fsync_dir(&self.path).map_err(err)?;
@@ -259,10 +282,10 @@ impl StateLog {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "state".to_string());
         let tmp = self.path.with_file_name(format!(".{name}.compact.tmp"));
+        self.create_dir().map_err(err)?;
         let mut len = 0u64;
         {
-            let mut file = OpenOptions::new()
-                .create(true)
+            let mut file = private()
                 .write(true)
                 .truncate(true)
                 .open(&tmp)
@@ -280,10 +303,18 @@ impl StateLog {
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
         std::fs::rename(&tmp, &self.path).map_err(err)?;
-        fsync_dir(&self.path).map_err(err)?;
+        // The file is the new one from here on, also when the next step fails.
         self.len = len;
         self.base_len = len;
-        Ok(())
+        self.cap = cap_for(len);
+        fsync_dir(&self.path).map_err(err)
+    }
+
+    fn create_dir(&self) -> std::io::Result<()> {
+        match self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(dir) => std::fs::create_dir_all(dir),
+            None => Ok(()),
+        }
     }
 
     /// The log's length as last written whole.
@@ -311,7 +342,7 @@ mod tests {
 
     pub(crate) fn temp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
-            "udm-log-{tag}-{}-{}.log",
+            "state-log-{tag}-{}-{}.log",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -461,6 +492,47 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// #2978: the log is readable for its owner only from its first byte, in a directory
+    /// that is made for it, and so is a compacted one.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_private_2978() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_path("private");
+        let path = dir.join("state.log");
+        let mode = || std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        let (mut log, _) = StateLog::open(&path).expect("new");
+        log.append(&[put("a", json!(1))]).expect("a");
+        assert_eq!(mode(), 0o600);
+        log.compact(&[put("a", json!(1))]).expect("compact");
+        assert_eq!(mode(), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2978: when the file was removed or cut behind the log's back, an append fails and
+    /// leaves nothing that cannot be read again. A compaction writes it anew.
+    #[test]
+    fn an_append_to_a_shorter_file_fails_2978() {
+        let path = temp_path("shorter");
+        let (mut log, _) = StateLog::open(&path).expect("new");
+        log.append(&[put("a", json!(1))]).expect("a");
+        std::fs::remove_file(&path).expect("remove");
+        assert!(log.append(&[put("b", json!(2))]).is_err());
+        assert_eq!(ops_of(&path), Vec::<Value>::new());
+        let both = [put("a", json!(1)), put("b", json!(2))];
+        log.compact(&both).expect("compact");
+        log.append(&[put("c", json!(3))]).expect("c");
+        assert_eq!(ops_of(&path).len(), 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2978: a live state that is itself near the cap leaves room for the next changes.
+    #[test]
+    fn the_cap_follows_the_live_state_2978() {
+        assert_eq!(cap_for(0), MAX_LOG_BYTES);
+        assert_eq!(cap_for(MAX_LOG_BYTES), 4 * MAX_LOG_BYTES);
+    }
+
     /// A #1836 snapshot document opens as legacy, for migration.
     #[test]
     fn a_snapshot_document_opens_as_legacy_1896() {
@@ -564,7 +636,7 @@ mod tests {
         let path = temp_path("snapshot");
         let started = std::time::Instant::now();
         for _ in 0..5 {
-            nextgcore_core::state_store::write_snapshot(&path, &doc).expect("snapshot");
+            crate::state_store::write_snapshot(&path, &doc).expect("snapshot");
         }
         let snapshot_us = started.elapsed().as_secs_f64() * 1e6 / 5.0;
         let snapshot_bytes = std::fs::metadata(&path).expect("meta").len();

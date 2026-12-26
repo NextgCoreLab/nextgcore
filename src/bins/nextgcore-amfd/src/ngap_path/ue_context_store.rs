@@ -214,6 +214,10 @@ pub struct StoredUeContext {
     pub racs_supported: bool,
     pub ue_radio_capability_id: Option<Vec<u8>>,
     pub ue_radio_capability_id_known_to_ue: bool,
+    /// `AmfUe::ue_radio_capability_for_paging` (#2687). Absent when the UE has none, and in a
+    /// record written before it was stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ue_radio_capability_for_paging: Vec<u8>,
     pub assigned_ebis: Vec<AssignedEbi>,
     /// The token of the UE's current UECM registration's `deregCallbackUri` (#753).
     pub uecm_dereg_token: Option<String>,
@@ -249,6 +253,9 @@ pub struct StoredUeContext {
     /// `AmfUe::smf_select_data`. Absent in a record written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smf_select_data: Option<Box<serde_json::Value>>,
+    /// `AmfUe::am_policy`. Absent in a record written before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub am_policy: Option<Box<crate::am_policy::AmPolicy>>,
     pub policy_association: PolicyAssociation,
     pub ue_policy_association: PolicyAssociation,
     pub security: StoredSecurity,
@@ -875,6 +882,7 @@ impl NgapServer {
             racs_supported: ue.racs_supported,
             ue_radio_capability_id: ue.ue_radio_capability_id.clone(),
             ue_radio_capability_id_known_to_ue: ue.ue_radio_capability_id_known_to_ue,
+            ue_radio_capability_for_paging: ue.ue_radio_capability_for_paging.clone(),
             assigned_ebis: ue.assigned_ebis.clone(),
             uecm_dereg_token: ue.uecm_dereg_token.clone(),
             uecm_guami: ue.uecm_guami.clone(),
@@ -888,6 +896,7 @@ impl NgapServer {
             sdm_notify_token: ue.sdm_notify_token.clone(),
             am_data: ue.am_data.clone(),
             smf_select_data: ue.smf_select_data.clone(),
+            am_policy: ue.am_policy.clone(),
             policy_association: ue.policy_association.clone(),
             ue_policy_association: ue.ue_policy_association.clone(),
             security: StoredSecurity {
@@ -930,6 +939,8 @@ impl NgapServer {
         }
         let instance = self.amf_instance();
         let instance = instance.as_str();
+        // See `serve_until`: a UE that is not there may only be out of the store.
+        let may_delete = !self.message_given_up;
         let mut sessions = self.stored_sessions_by_ue();
         let mut current: HashMap<String, StoredUeContext> = HashMap::new();
         let mut held: HashSet<String> = HashSet::new();
@@ -963,7 +974,7 @@ impl NgapServer {
         again.extend(store.backend.take_unsure());
         for supi in again {
             store.persisted.remove(&supi);
-            if !held.contains(&supi) {
+            if may_delete && !held.contains(&supi) {
                 store.writer.delete(&supi, instance);
                 summary.deleted += 1;
             }
@@ -981,7 +992,7 @@ impl NgapServer {
         let gone: Vec<String> = store
             .persisted
             .keys()
-            .filter(|s| !held.contains(*s))
+            .filter(|s| may_delete && !held.contains(*s))
             .cloned()
             .collect();
         for supi in gone {
@@ -1273,12 +1284,14 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.racs_supported = rec.racs_supported;
     ue.ue_radio_capability_id = rec.ue_radio_capability_id.clone();
     ue.ue_radio_capability_id_known_to_ue = rec.ue_radio_capability_id_known_to_ue;
+    ue.ue_radio_capability_for_paging = rec.ue_radio_capability_for_paging.clone();
     ue.assigned_ebis = rec.assigned_ebis.clone();
     ue.uecm_dereg_token = rec.uecm_dereg_token.clone();
     ue.uecm_guami = rec.uecm_guami.clone();
     ue.sdm_notify_token = rec.sdm_notify_token.clone();
     ue.am_data = rec.am_data.clone();
     ue.smf_select_data = rec.smf_select_data.clone();
+    ue.am_policy = rec.am_policy.clone();
     // #1518: a record from before #1518 restores marked, with no key: its peers
     // hold the token-less URIs, which are served for it alone. Moving it to tokened
     // URIs, adopting each token once the peer accepted it, is #1642.

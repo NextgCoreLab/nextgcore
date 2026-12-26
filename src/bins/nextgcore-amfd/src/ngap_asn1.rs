@@ -905,6 +905,7 @@ pub fn build_initial_context_setup_request_asn1(
         security_key,
         nas_pdu,
         ue_ambr,
+        None,
         &[],
     )
 }
@@ -933,6 +934,7 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
     security_key: &[u8; 32],
     nas_pdu: Option<&[u8]>,
     ue_ambr: Option<(u64, u64)>,
+    rfsp: Option<u16>,
     sessions: &[CxtReqSession],
 ) -> Option<Vec<u8>> {
     use ngap_gen::{
@@ -966,6 +968,9 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
     // #235 the codec encodes a value past the root as an extension value --
     // valid ASN.1, but the extension marker is for later releases and none
     // defines a bit rate past 4 Tbit/s. Refuse it here, as before.
+    // "This IE shall be present if the PDU Session Resource Setup List IE is present"
+    // (§9.2.2.1, C-ifPDUsessionResourceSetup).
+    let ue_ambr = ue_ambr.or((!sessions.is_empty()).then_some(NO_UE_AMBR));
     if let Some((dl, ul)) = ue_ambr {
         if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE {
             log::error!(
@@ -1061,6 +1066,13 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
             bitvec::order::Msb0,
         >::from_slice(security_key))),
     ));
+    if let Some(index) = rfsp {
+        ies.push(entry(
+            ngap_gen::ID_INDEX_TO_RFSP,
+            &ngap_gen::Criticality(ngap_gen::Criticality::IGNORE),
+            Ie::Id_IndexToRFSP(ngap_gen::IndexToRFSP(index)),
+        ));
+    }
     if let Some(nas_pdu) = nas_pdu {
         ies.push(entry(
             ngap_gen::ID_NAS_PDU,
@@ -3427,17 +3439,20 @@ pub fn build_ue_context_release_command_ids_asn1(
 
 /// What a UE CONTEXT MODIFICATION REQUEST changes.
 pub enum UeContextChange<'a> {
-    /// The UE-AMBR, downlink and uplink, in bit/s.
-    UeAmbr(u64, u64),
+    /// The UE-AMBR, downlink and uplink, in bit/s, and the RFSP index in use.
+    Subscriber {
+        ue_ambr: Option<(u64, u64)>,
+        rfsp: Option<u16>,
+    },
     /// K_gNB, with the UE security capabilities (TS 33.501 §6.9.4.4).
     AsKey(&'a [u8; 32], &'a UeSecurityCapabilities),
 }
 
 /// Build a UE CONTEXT MODIFICATION REQUEST (AMF -> NG-RAN, TS 38.413 §9.2.2.7)
-/// carrying a new UE Aggregate Maximum Bit Rate (§9.3.1.58), with the generated
-/// codec (#1776).
+/// carrying a new UE Aggregate Maximum Bit Rate (§9.3.1.58) or Index to RAT/Frequency
+/// Selection Priority (§9.3.1.61), with the generated codec (#1776).
 ///
-/// `ue_ambr` is `(downlink, uplink)` in bit/s. The IEs and criticalities are as
+/// The UE-AMBR is `(downlink, uplink)` in bit/s. The IEs and criticalities are as
 /// §9.2.2.7 lists them: AMF UE NGAP ID and RAN UE NGAP ID reject, UE Aggregate
 /// Maximum Bit Rate ignore; the procedure is reject. On receipt the NG-RAN node
 /// replaces the UE-AMBR it holds and applies it to every non-GBR QoS flow of the
@@ -3474,22 +3489,33 @@ pub fn build_ue_context_modification_request_asn1(
         ),
     ];
     match *change {
-        UeContextChange::UeAmbr(dl, ul) if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE => {
-            log::error!(
-                "Failed to encode UEContextModificationRequest: UE AMBR {dl}/{ul} past \
-                 {MAX_BIT_RATE}"
-            );
-            return None;
+        UeContextChange::Subscriber { ue_ambr, rfsp } => {
+            if let Some(index) = rfsp {
+                ies.push(entry(
+                    ngap_gen::ID_INDEX_TO_RFSP,
+                    &ignore,
+                    Ie::Id_IndexToRFSP(ngap_gen::IndexToRFSP(index)),
+                ));
+            }
+            if let Some((dl, ul)) = ue_ambr {
+                if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE {
+                    log::error!(
+                        "Failed to encode UEContextModificationRequest: UE AMBR {dl}/{ul} past \
+                         {MAX_BIT_RATE}"
+                    );
+                    return None;
+                }
+                ies.push(entry(
+                    ngap_gen::ID_UE_AGGREGATE_MAXIMUM_BIT_RATE,
+                    &ignore,
+                    Ie::Id_UEAggregateMaximumBitRate(ngap_gen::UEAggregateMaximumBitRate {
+                        ue_aggregate_maximum_bit_rate_dl: ngap_gen::BitRate(dl),
+                        ue_aggregate_maximum_bit_rate_ul: ngap_gen::BitRate(ul),
+                        ie_extensions: None,
+                    }),
+                ));
+            }
         }
-        UeContextChange::UeAmbr(dl, ul) => ies.push(entry(
-            ngap_gen::ID_UE_AGGREGATE_MAXIMUM_BIT_RATE,
-            &ignore,
-            Ie::Id_UEAggregateMaximumBitRate(ngap_gen::UEAggregateMaximumBitRate {
-                ue_aggregate_maximum_bit_rate_dl: ngap_gen::BitRate(dl),
-                ue_aggregate_maximum_bit_rate_ul: ngap_gen::BitRate(ul),
-                ie_extensions: None,
-            }),
-        )),
         UeContextChange::AsKey(key, capabilities) => {
             ies.push(entry(
                 ngap_gen::ID_SECURITY_KEY,
@@ -4534,6 +4560,57 @@ pub fn build_downlink_ran_configuration_transfer(son_transfer: &[u8]) -> Option<
     ];
     push_aper_open_type(&mut pdu, &message)?;
     Some(pdu)
+}
+
+/// `pdu`, a PAGING or INITIAL CONTEXT SETUP REQUEST, with the UE Radio Capability for Paging
+/// `capability` (the IE value octet for octet, #2687) at its place in the object set. `pdu` as
+/// it is when there is none, or when the two do not go into one message.
+pub fn with_paging_capability(pdu: Vec<u8>, capability: &[u8]) -> Vec<u8> {
+    if capability.is_empty() {
+        return pdu;
+    }
+    insert_paging_capability(&pdu, capability).unwrap_or_else(|| {
+        log::warn!(
+            "UE Radio Capability for Paging not added to a message of {} octets",
+            pdu.len()
+        );
+        pdu
+    })
+}
+
+fn insert_paging_capability(pdu: &[u8], capability: &[u8]) -> Option<Vec<u8>> {
+    // The IEs that the AMF can send before it: TS 38.413 §9.4.4, InitialContextSetupRequestIEs
+    // and PagingIEs. The first of each is mandatory.
+    const BEFORE: [u16; 8] = [
+        ngap_gen::ID_SECURITY_KEY,
+        ngap_gen::ID_MOBILITY_RESTRICTION_LIST,
+        ngap_gen::ID_UE_RADIO_CAPABILITY,
+        ngap_gen::ID_INDEX_TO_RFSP,
+        ngap_gen::ID_MASKED_IMEISV,
+        ngap_gen::ID_NAS_PDU,
+        ngap_gen::ID_TAI_LIST_FOR_PAGING,
+        ngap_gen::ID_PAGING_PRIORITY,
+    ];
+    let mut ies = protocol_ies(pdu)?;
+    let at = ies.iter().rposition(|(id, ..)| BEFORE.contains(id))? + 1;
+    ies.insert(
+        at,
+        (
+            ngap_gen::ID_UE_RADIO_CAPABILITY_FOR_PAGING,
+            ngap_gen::Criticality::IGNORE,
+            capability,
+        ),
+    );
+    let mut message = vec![0x00];
+    message.extend_from_slice(&u16::try_from(ies.len()).ok()?.to_be_bytes());
+    for (id, criticality, value) in ies {
+        message.extend_from_slice(&id.to_be_bytes());
+        message.push(criticality << 6);
+        push_aper_open_type(&mut message, value)?;
+    }
+    let mut out = pdu.get(..3)?.to_vec();
+    push_aper_open_type(&mut out, &message)?;
+    Some(out)
 }
 
 /// Append `value` as an open type: its length ([`aper_length`]), then its octets.
@@ -5661,6 +5738,9 @@ pub struct PathSwitchRequestDecoded {
     pub ue_security_capabilities: Option<UeSecurityCapabilities>,
     /// The PDU sessions to switch in the downlink.
     pub pdu_session_list: Vec<PduSessionResourceSwitchItem>,
+    /// The PDU sessions the target gNB could not set up, each with its Path Switch Request
+    /// Setup Failed Transfer (#2681).
+    pub failed_list: Vec<PduSessionResourceSwitchItem>,
 }
 
 /// What a PATH SWITCH REQUEST decodes to (TS 38.413 §10.3.4.2 / §10.3.5 for a
@@ -5704,6 +5784,7 @@ pub fn decode_path_switch_request_asn1(data: &[u8]) -> PathSwitchRequestDecode {
         return PathSwitchRequestDecode::Undecodable;
     };
     let (mut ran, mut amf, mut uli, mut caps, mut sessions) = (None, None, None, None, None);
+    let mut failed_list = Vec::new();
     for entry in ies {
         match entry.value {
             Ie::Id_RAN_UE_NGAP_ID(v) => ran = Some(v.0),
@@ -5720,10 +5801,17 @@ pub fn decode_path_switch_request_asn1(data: &[u8]) -> PathSwitchRequestDecode {
                         .collect::<Vec<_>>(),
                 )
             }
+            Ie::Id_PDUSessionResourceFailedToSetupListPSReq(v) => {
+                failed_list =
+                    v.0.into_iter()
+                        .map(|item| PduSessionResourceSwitchItem {
+                            pdu_session_id: item.pdu_session_id.0,
+                            transfer: item.path_switch_request_setup_failed_transfer.0,
+                        })
+                        .collect();
+            }
             // Comprehended; the AMF does not act on them.
-            Ie::Id_PDUSessionResourceFailedToSetupListPSReq(_)
-            | Ie::Id_RRC_Resume_Cause(_)
-            | Ie::Id_RedCapIndication(_) => {}
+            Ie::Id_RRC_Resume_Cause(_) | Ie::Id_RedCapIndication(_) => {}
         }
     }
     for (present, id) in [
@@ -5764,6 +5852,7 @@ pub fn decode_path_switch_request_asn1(data: &[u8]) -> PathSwitchRequestDecode {
             user_location_info: uli,
             ue_security_capabilities: caps,
             pdu_session_list,
+            failed_list,
         },
         notify,
     }
@@ -6840,7 +6929,7 @@ pub fn decode_pdu_session_resource_notify_asn1(
 /// criticality, its IE entries (extracted by `pick`), and its not-comprehended
 /// IEs sorted into `(reject, notify)`. `None` when it does not decode or is not
 /// the message `pick` selects.
-fn decode_initiating<E>(
+pub(crate) fn decode_initiating<E>(
     data: &[u8],
     message: &str,
     pick: impl FnOnce(ngap_gen::InitiatingMessageValue) -> Option<Vec<E>>,
@@ -7001,6 +7090,10 @@ pub const MAX_QFI: u8 = 63;
 /// The largest Bit Rate TS 38.413 §9.3.1.4 defines (bit/s): BitRate is
 /// INTEGER (0..4000000000000, ...), and no release defines an extension value.
 pub const MAX_BIT_RATE: u64 = 4_000_000_000_000;
+
+/// The UE-AMBR (downlink, uplink) for a UE that has none, subscribed or authorised, where the
+/// message needs one: the highest value, which limits nothing.
+pub const NO_UE_AMBR: (u64, u64) = (MAX_BIT_RATE, MAX_BIT_RATE);
 
 /// Build an APER-encoded PDUSessionResourceSetupRequestTransfer
 /// (TS 38.413 Section 9.3.4.1) carrying the UPF N3 tunnel endpoint.
@@ -16622,6 +16715,58 @@ mod object_set_conformance_tests {
         }
     }
 
+    /// "This IE shall be present if the PDU Session Resource Setup List IE is present"
+    /// (TS 38.413 §9.2.2.1).
+    #[test]
+    fn a_context_setup_with_a_session_always_has_a_ue_ambr_2832() {
+        use ngap_gen::InitialContextSetupRequestProtocolIEs_EntryValue as Ie;
+        let ctx = create_test_context();
+        let session = CxtReqSession {
+            pdu_session_id: 5,
+            s_nssai: crate::context::SNssai { sst: 1, sd: None },
+            transfer: vec![0x00],
+        };
+        let given = (1_000_000, 500_000);
+        for (ue_ambr, sessions, wanted) in [
+            (None, vec![session.clone()], Some(NO_UE_AMBR)),
+            (Some(given), vec![session], Some(given)),
+            (None, vec![], None),
+        ] {
+            let pdu = build_initial_context_setup_request_with_sessions_asn1(
+                &ctx,
+                1,
+                2,
+                &[crate::context::SNssai { sst: 1, sd: None }],
+                &crate::context::UeSecurityCapability::default(),
+                &[0x11; 32],
+                None,
+                ue_ambr,
+                None,
+                &sessions,
+            )
+            .expect("encodes");
+            let Ok(ngap_gen::NGAP_PDU::InitiatingMessage(m)) = nextgcore_ngap_gen::decode(&pdu)
+            else {
+                panic!("not an initiating message");
+            };
+            let ngap_gen::InitiatingMessageValue::Id_InitialContextSetup(request) = m.value else {
+                panic!("not an INITIAL CONTEXT SETUP REQUEST");
+            };
+            let sent = request
+                .protocol_i_es
+                .0
+                .into_iter()
+                .find_map(|ie| match ie.value {
+                    Ie::Id_UEAggregateMaximumBitRate(v) => Some((
+                        v.ue_aggregate_maximum_bit_rate_dl.0,
+                        v.ue_aggregate_maximum_bit_rate_ul.0,
+                    )),
+                    _ => None,
+                });
+            assert_eq!(sent, wanted);
+        }
+    }
+
     #[test]
     fn ue_associated_messages_are_the_object_sets() {
         let ctx = create_test_context();
@@ -16658,13 +16803,14 @@ mod object_set_conformance_tests {
                 &[0x11; 32],
                 Some(&[0x7E]),
                 Some((1_000_000, 500_000)),
+                Some(7),
                 &[CxtReqSession {
                     pdu_session_id: 5,
                     s_nssai: crate::context::SNssai { sst: 1, sd: None },
                     transfer: vec![0x00],
                 }],
             ),
-            &[10, 85, 110, 28, 71, 0, 119, 94, 38],
+            &[10, 85, 110, 28, 71, 0, 119, 94, 31, 38],
         );
         check(
             "PDU Session Resource Release Command",
@@ -16708,9 +16854,12 @@ mod object_set_conformance_tests {
             build_ue_context_modification_request_asn1(
                 1,
                 2,
-                &UeContextChange::UeAmbr(1_000_000, 500_000),
+                &UeContextChange::Subscriber {
+                    ue_ambr: Some((1_000_000, 500_000)),
+                    rfsp: Some(256),
+                },
             ),
-            &[10, 85, 110],
+            &[10, 85, 31, 110],
         );
         check(
             "Downlink UE NRPPa Transport",

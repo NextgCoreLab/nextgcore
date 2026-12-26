@@ -1780,6 +1780,27 @@ impl Gtp2PdnConnectionIe {
         Gtp2Ie::new(Gtp2IeType::PdnConnection as u8, instance, value.freeze())
     }
 
+    /// The PDN Connection IE in an `EpsPdnCnxContainer` (TS 29.502 §6.1.6.3.2), its value octet
+    /// for octet. The clause has the container encode the IE; one with the value of the IE
+    /// only, without the four octets of its header, is read as well. The two cannot be
+    /// confused: the value starts with a nested IE, and none of those is a PDN Connection.
+    pub fn from_container(container: &[u8]) -> GtpResult<Gtp2Ie> {
+        const TYPE: u8 = Gtp2IeType::PdnConnection as u8;
+        let mut bytes = Bytes::copy_from_slice(container);
+        if container.first() != Some(&TYPE) {
+            Self::decode(&bytes)?;
+            return Ok(Gtp2Ie::new(TYPE, 0, bytes));
+        }
+        let ie = Gtp2Ie::decode(&mut bytes)?;
+        if bytes.has_remaining() {
+            return Err(GtpError::InvalidFormat(
+                "octets after the PDN Connection IE".to_string(),
+            ));
+        }
+        Self::decode(&ie.value)?;
+        Ok(ie)
+    }
+
     /// Decode the nested IEs from a grouped IE value.
     pub fn decode(value: &Bytes) -> GtpResult<Self> {
         let mut buf = value.clone();
@@ -2536,6 +2557,22 @@ mod tests {
             "a truncated MM Context must error rather than produce an all-zero K_ASME, \
              which would be a usable-looking key nobody derived"
         );
+    }
+
+    /// The container of TS 29.502 §6.1.6.3.2: the IE, or its value alone, and nothing else.
+    #[test]
+    fn a_pdn_connection_is_read_from_its_container_2736() {
+        // A Linked EPS Bearer ID, and an IE that is not known here.
+        let value = [73, 0, 1, 0, 6, 255, 0, 2, 0, 1, 2];
+        let whole = [&[109, 0, 11, 0][..], &value].concat();
+        for container in [&whole[..], &value] {
+            let ie = Gtp2PdnConnectionIe::from_container(container).unwrap();
+            assert_eq!((ie.ie_type, &ie.value[..]), (109, &value[..]));
+        }
+        let more = [&whole[..], &[0]].concat();
+        for container in [&whole[..14], &value[..10], &more, &[109]] {
+            assert!(Gtp2PdnConnectionIe::from_container(container).is_err());
+        }
     }
 
     /// The PDN Connection's mandatory members, read back through the accessors.

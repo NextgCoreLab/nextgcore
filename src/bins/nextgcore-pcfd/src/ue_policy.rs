@@ -2893,6 +2893,29 @@ mod tests {
         assert!(held_codes(&id, "002", "02").is_empty());
     }
 
+    /// #3105: the E802CSTAG bit (TS 24.501 Table D.6.5.1), and a bit that is still spare,
+    /// do not cost the UE its list, in either way that an indication comes.
+    #[test]
+    fn an_indication_with_a_new_classmark_bit_is_recorded() {
+        for octet in [0x10, 0x80] {
+            let mut container = ue_state_indication(0x01, &[1, 7]);
+            *container.last_mut().expect("the classmark") = octet;
+
+            let id = seed_pending_assoc(0x8b);
+            assert_eq!(
+                apply_ue_policy_ul_container(&id, &container),
+                UePolicyResultOutcome::StateReported(2)
+            );
+            assert_eq!(held_codes(&id, "001", "01"), vec![1, 7]);
+
+            let id = seed_pending_assoc(0x8c);
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&container);
+            assert_eq!(ingest_ue_policy_request(&id, &encoded), Some(2));
+            assert_eq!(held_codes(&id, "001", "01"), vec![1, 7]);
+        }
+    }
+
     /// The codes of the sections the PCF knows the UE to hold in one PLMN.
     fn held_codes(id: &str, mcc: &str, mnc: &str) -> Vec<u16> {
         ue_policy_held_sections(id, mcc, mnc).into_keys().collect()

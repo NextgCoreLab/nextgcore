@@ -1601,11 +1601,16 @@ pub(crate) fn own_tunnel_fars_established(
         .collect()
 }
 
-/// Whether `far` forwards toward the Core (N6 or N9).
-fn far_toward_core(far: &ParsedCreateFar) -> bool {
-    far.forwarding_parameters
-        .as_ref()
-        .is_some_and(|fp| fp.destination_interface == crate::data_plane::SRC_INTF_CORE)
+/// The Destination Interface of `far`.
+fn far_interface(far: &ParsedCreateFar) -> Option<u8> {
+    let to = far.forwarding_parameters.as_ref()?;
+    Some(to.destination_interface)
+}
+
+/// Whether a FAR with this Destination Interface can be the session's downlink tunnel: not one
+/// toward the Core (N6 or N9) or the SMF (#2668).
+fn may_be_downlink(interface: Option<u8>) -> bool {
+    interface.is_none_or(|i| i == crate::data_plane::SRC_INTF_ACCESS)
 }
 
 /// The rule ids a session holds, by kind (TS 29.244 §7.5.4, #306).
@@ -1621,10 +1626,10 @@ pub struct SessionRuleIds {
     /// bearer's S5/S8-U tunnel (Core PDR, TS 23.401 §5.4.1). An Update FAR on one of
     /// these moves that FAR only, never the session's tunnel.
     pub own_tunnel_far_ids: std::collections::HashSet<u32>,
-    /// The FARs whose Destination Interface is Core, an I-UPF's N9 tunnel among
-    /// them. An Update FAR that carries no Destination Interface keeps it (#2743),
-    /// so this tells whether its Outer Header Creation moves the downlink tunnel.
-    pub core_far_ids: std::collections::HashSet<u32>,
+    /// The Destination Interface of each FAR that has one. An Update FAR that carries
+    /// none keeps it (#2743), so this tells whether its Outer Header Creation moves
+    /// the downlink tunnel.
+    pub far_interfaces: HashMap<u32, u8>,
     /// #1389 part 3: the SRRs the session holds (only with QFQM enabled).
     pub srr_ids: std::collections::HashSet<u8>,
     /// #1682: the local F-TEID (TEID) each PDR of the session detects on, from
@@ -3320,6 +3325,20 @@ impl PfcpServer {
             return Ok(());
         }
 
+        // #2668: and so does a rule for an interface this UP function does not have, or for
+        // the SMF without a tunnel.
+        let pdis = create_pdrs.iter().map(|p| (p.pdr_id, &p.pdi));
+        if let Some((rule, why)) = crate::cp_tunnel::refused(pdis, &create_fars, &[], |_| None) {
+            log::warn!("Session Establishment from {src_addr}: {rule:?} has {why}; refused");
+            let resp_payload = crate::n4_build::build_rule_failure_response(rule);
+            let response =
+                self.establishment_refusal(smf_seid, header.sequence_number, &resp_payload);
+            self.reply(&response, src_addr)
+                .await
+                .map_err(|e| format!("Send error: {e}"))?;
+            return Ok(());
+        }
+
         // #2759: and so does a Create PDR that no packet could be found for.
         if let Some(pdr_id) = undetectable_pdr(&create_pdrs) {
             log::warn!(
@@ -3420,7 +3439,7 @@ impl PfcpServer {
             // In either case the UPF allocates a fresh non-zero TEID +
             // its N3 GTP-U address and returns it in the Created PDR so
             // uplink GTP-U traffic matches.
-            let core = pdr.pdi.source_interface == crate::data_plane::SRC_INTF_CORE;
+            let access = pdr.pdi.source_interface == crate::data_plane::SRC_INTF_ACCESS;
             let local_f_teid = if let Some(ref fteid) = pdr.pdi.local_f_teid {
                 if fteid.ch || fteid.teid == 0 {
                     // #1815: one TEID per PDR, unless PDRs share a CHOOSE ID
@@ -3451,7 +3470,7 @@ impl PfcpServer {
                             .map_err(|e| format!("Send error: {e}"))?;
                         return Ok(());
                     };
-                    if !core {
+                    if access {
                         ul_teid = teid;
                     }
                     pdr_teids.insert(pdr.pdr_id, teid);
@@ -3498,7 +3517,7 @@ impl PfcpServer {
                         }
                         chosen_teids.push(teid);
                     }
-                    if !core {
+                    if access {
                         ul_teid = teid;
                     }
                     pdr_teids.insert(pdr.pdr_id, teid);
@@ -3555,11 +3574,12 @@ impl PfcpServer {
             log::debug!("FAR {}: apply_action={:#x}", far.far_id, far.apply_action);
 
             // #1450: a FAR toward the Core with an Outer Header Creation is an
-            // I-UPF's N9 tunnel to the PSA, not the session's downlink tunnel.
+            // I-UPF's N9 tunnel to the PSA, not the session's downlink tunnel. #2668: nor is
+            // the SMF's.
             if let Some(fp) = far
                 .forwarding_parameters
                 .as_ref()
-                .filter(|fp| fp.destination_interface != crate::data_plane::SRC_INTF_CORE)
+                .filter(|fp| fp.destination_interface == crate::data_plane::SRC_INTF_ACCESS)
             {
                 if let Some(ref ohc) = fp.outer_header_creation {
                     dl_teid = ohc.teid;
@@ -3583,7 +3603,7 @@ impl PfcpServer {
             .find_map(|id| {
                 parsed_fars
                     .iter()
-                    .find(|f| f.far_id == id)
+                    .find(|f| f.far_id == id && may_be_downlink(far_interface(f)))
                     .and_then(|f| f.forwarding_parameters.as_ref())
                     .and_then(|fp| fp.outer_header_creation.as_ref())
                     .map(|ohc| (ohc.teid, ohc.ipv4))
@@ -3687,10 +3707,9 @@ impl PfcpServer {
                     &parsed_fars,
                     (dl_teid, gnb_addr),
                 ),
-                core_far_ids: parsed_fars
+                far_interfaces: parsed_fars
                     .iter()
-                    .filter(|f| far_toward_core(f))
-                    .map(|f| f.far_id)
+                    .filter_map(|f| Some((f.far_id, far_interface(f)?)))
                     .collect(),
                 srr_ids: parsed_srrs.iter().map(|r| r.srr_id).collect(),
                 pdr_teids,
@@ -4201,10 +4220,10 @@ impl PfcpServer {
         let own_tunnel_fars = own_tunnel_fars_created(&created_pdrs, &updated_pdrs, &created_fars);
         // #1450: and never a FAR toward the Core: that is an I-UPF's N9 tunnel to the
         // PSA, not a downlink.
-        // An Update FAR may leave the interface out (#2743): `core_far_ids` has it.
+        // An Update FAR may leave the interface out (#2743): `far_interfaces` has it.
         let created_tunnels: Vec<(u32, u32, Option<Ipv4Addr>)> = created_fars
             .iter()
-            .filter(|f| !own_tunnel_fars.contains(&f.far_id) && !far_toward_core(f))
+            .filter(|f| !own_tunnel_fars.contains(&f.far_id) && may_be_downlink(far_interface(f)))
             .filter_map(|f| {
                 let ohc = f
                     .forwarding_parameters
@@ -4405,6 +4424,25 @@ impl PfcpServer {
                             .chain(updated_pdrs.iter().map(|u| (u.pdr_id, u.pdi.as_ref()))),
                         src_addr,
                     ) {
+                        note_first_rule_failure(&mut failure, rule);
+                    }
+                    // #2668: a rule for an interface this UP function does not have, or
+                    // for the SMF without a tunnel, as the FAR is after the message.
+                    let pdis = created_pdrs.iter().map(|p| (p.pdr_id, &p.pdi)).chain(
+                        updated_pdrs
+                            .iter()
+                            .filter_map(|u| Some((u.pdr_id, u.pdi.as_ref()?))),
+                    );
+                    let held = |id: u32| {
+                        let created = created_fars.iter().find(|f| f.far_id == id);
+                        match created {
+                            Some(f) => far_interface(f),
+                            None => session.rules.far_interfaces.get(&id).copied(),
+                        }
+                    };
+                    let refused = crate::cp_tunnel::refused(pdis, &created_fars, &mod_fars, held);
+                    if let Some((rule, why)) = refused {
+                        log::warn!("{rule:?} on SEID {upf_seid:#x} has {why}; refused");
                         note_first_rule_failure(&mut failure, rule);
                     }
                     // #1741: every check that can reject the modification runs BEFORE
@@ -4612,27 +4650,26 @@ impl PfcpServer {
                                 session.rules.own_tunnel_far_ids.remove(&f.far_id);
                             }
                         }
-                        // Which FARs forward toward the Core, in `held_after`'s order.
-                        let core = &mut session.rules.core_far_ids;
-                        core.retain(|id| !removed_far_ids.contains(id));
-                        for (id, toward_core) in created_fars
-                            .iter()
-                            .map(|f| (f.far_id, far_toward_core(f)))
-                            .chain(mod_fars.iter().filter_map(|f| {
-                                let to = f.destination_interface?;
-                                Some((f.far_id, to == crate::data_plane::SRC_INTF_CORE))
-                            }))
-                        {
-                            if toward_core {
-                                core.insert(id);
-                            } else {
-                                core.remove(&id);
+                        // Where each FAR forwards to, in `held_after`'s order.
+                        let interfaces = &mut session.rules.far_interfaces;
+                        interfaces.retain(|id, _| !removed_far_ids.contains(id));
+                        for f in &created_fars {
+                            match far_interface(f) {
+                                Some(to) => interfaces.insert(f.far_id, to),
+                                None => interfaces.remove(&f.far_id),
+                            };
+                        }
+                        for f in &mod_fars {
+                            if let Some(to) = f.destination_interface {
+                                interfaces.insert(f.far_id, to);
                             }
                         }
                         for &(far_id, teid, ipv4) in created_tunnels.iter().chain(
                             updated_tunnels.iter().filter(|(id, ..)| {
                                 !session.rules.own_tunnel_far_ids.contains(id)
-                                    && !session.rules.core_far_ids.contains(id)
+                                    && may_be_downlink(
+                                        session.rules.far_interfaces.get(id).copied(),
+                                    )
                             }),
                         ) {
                             updated_dl_teid = Some(teid);
@@ -19891,6 +19928,8 @@ mod tests {
         let from = |src: &str| ipv6_packet_2396(17, &[], src, 40000, "2001:db8:ff::9", 5000);
         const FORWARDED: (u64, u64) = (1, 0);
         const SPOOFED: (u64, u64) = (0, 1);
+        // #2668: such a packet is for the UE's own link, and no rule sends it to the SMF.
+        const LINK_ONLY: (u64, u64) = (0, 0);
         for (what, pkt, want) in [
             ("the UE's address", from("2001:db8:7:1::1"), FORWARDED),
             (
@@ -19901,9 +19940,9 @@ mod tests {
             (
                 "link-local (a Router Solicitation)",
                 from("fe80::1"),
-                FORWARDED,
+                LINK_ONLY,
             ),
-            ("unspecified", from("::"), FORWARDED),
+            ("unspecified", from("::"), LINK_ONLY),
             ("another prefix", from("2001:db8:7:2::1"), SPOOFED),
             (
                 "a global address elsewhere",
@@ -20324,6 +20363,9 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
         let gnb: SocketAddr = "127.0.0.4:2152".parse().unwrap();
+        let prefix = crate::data_plane::UeIpv6Prefix::new(ue.parse().unwrap(), 64);
+        let session = dp.sessions.find_by_seid(upf_seid).unwrap();
+        assert!(dp.sessions.rebind_ue_ipv6(&session, prefix));
         let to_prefix = ipv6_packet_2396(17, &hop_by_hop, ue, 40000, "2001:db8::9", 5000);
         dp.handle_uplink_packet(&gpdu(&to_prefix), gnb, tun_fd)
             .await;

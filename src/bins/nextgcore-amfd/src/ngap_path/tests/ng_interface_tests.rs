@@ -433,6 +433,90 @@ async fn the_gnbs_learn_that_the_amf_stops_2685() {
     );
 }
 
+/// A registration update that comes just before the end of the wait, and whose UE context its
+/// handler has out of the store while it sends: with `limit` it is finished, and the UE is
+/// still there. If it is given up, the UE context that was stored before is not deleted.
+/// Returns whether the UE is in the store of the AMF, whether its record is stored, and
+/// how many messages went out.
+async fn stop_during_an_update(ue: u64, limit: Duration) -> (bool, bool, usize) {
+    use super::handler_tests as h;
+    use crate::ngap_path::ue_context_store::{MemoryBackend, UeContextBackend};
+    let _pcf = crate::test_support::SMF_ENV_LOCK.lock().await;
+    let (_smf, port, _calls) = h::activating_smf().await;
+    let mut server = capturing_ngap_server().await;
+    let backend = Arc::new(MemoryBackend::default());
+    server.attach_ue_context_store(Arc::clone(&backend) as Arc<dyn UeContextBackend>);
+    let supi = format!("imsi-00101{ue:010}");
+    h::registered_ue_with_guti(&mut server, ue, 105);
+    server
+        .ue_auth_state
+        .with_mut(ue, |s| s.amf_ue.supi = Some(supi.clone()));
+    h::hold_session(&mut server, ue, 1, "stop-1", port);
+    h::hold_session(&mut server, ue, 2, "stop-2", port);
+    server.mark_up_active(ue, 2);
+    set_up(&server, h::ASSOC, 1, 22).await;
+    server.flush_ue_contexts(Duration::from_secs(2)).await;
+    assert!(backend.get(&supi).is_some(), "stored while registered");
+
+    // PSI 2 is inactive at the UE, so the gNB is told to release it before the Accept.
+    let update = h::update_registration_request(
+        crate::gmm_build::registration_type::MOBILITY_UPDATING,
+        None,
+        Some(1 << 1),
+    );
+    let update = h::uplink_nas_transport(ue, 105, &h::ue_protect(&update, 0));
+    // This one would be answered with an ERROR INDICATION, but its turn comes too late.
+    let of_no_ue = h::uplink_nas_transport(ue + 50, 106, &h::service_request(None));
+    let (events, rx) = mpsc::unbounded_channel();
+    server.server_event_rx = rx;
+    for data in [update, of_no_ue] {
+        let event = ServerEvent::DataReceived {
+            association_id: h::ASSOC,
+            message: nextgcore_sctp::ReceivedMessage {
+                stream_id: 1,
+                data: data.into(),
+                ppid: 60,
+            },
+        };
+        events.send(event).expect("queued");
+    }
+    server.send_takes = Duration::from_millis(500);
+    server
+        .serve_until(Instant::now() + Duration::from_millis(200), limit)
+        .await;
+    server.send_takes = Duration::ZERO;
+    let sent = take_sent_ngap(&mut server).len();
+    let held = server.ue_auth_state.get(ue).is_some();
+    server.flush_ue_contexts(Duration::from_secs(2)).await;
+    let stored = backend.get(&supi).is_some();
+    server.forget_ue(ue);
+    (held, stored, sent)
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_message_in_hand_is_finished_when_the_amf_stops() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let finished = stop_during_an_update(26_850_001, Duration::from_secs(20)).await;
+    assert_eq!(
+        finished,
+        (true, true, 2),
+        "there, stored, and answered: the release at the gNB and the Accept"
+    );
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_given_up_when_the_amf_stops_deletes_no_ue() {
+    let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+    let given_up = stop_during_an_update(26_850_002, Duration::from_millis(100)).await;
+    assert_eq!(
+        given_up,
+        (false, true, 0),
+        "out of the AMF, but still stored"
+    );
+}
+
 fn tai() -> g::TAI {
     g::TAI {
         plmn_identity: g::PLMNIdentity(vec![0x00, 0xF1, 0x10]),

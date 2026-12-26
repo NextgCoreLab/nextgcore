@@ -493,6 +493,9 @@ async fn pre_2309_record(
     let backend = Arc::new(MemoryBackend::default());
     let mut before = storing_server(&backend).await;
     seed_registered_ue(&mut before, old_id, tmsi, supi, sm_ref, smf_port, false);
+    before.ue_auth_state.with_mut(old_id, |s| {
+        s.amf_ue.ue_radio_capability_for_paging = super::ue_connection_tests::FOR_PAGING.to_vec()
+    });
     store_now(&mut before).await;
     let rec = backend.get(supi).expect("the registered UE is stored");
     crash(&mut before, old_id);
@@ -555,6 +558,9 @@ async fn service_request_after_restore(
         .find_map(|(_, pdu)| super::handler_tests::decode_ics(pdu))
         .unwrap_or_else(|| panic!("an INITIAL CONTEXT SETUP REQUEST: {sent:02x?}"));
     assert_eq!(ics.amf_ue_ngap_id, sr_id);
+    // #2687: it is kept over the restart.
+    let kept = Some(&super::ue_connection_tests::FOR_PAGING[..]);
+    assert_eq!(ics.for_paging.as_deref(), kept);
     let nas = ics.nas_pdu.expect("the Accept rides the ICS");
     assert_eq!(
         nas.get(1),
@@ -1808,6 +1814,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         }],
         rejected_nssai: Vec::new(),
         ue_ambr: Default::default(),
+        am_policy: None,
         gmm_capability: Default::default(),
         ue_security_capability: Default::default(),
         ue_network_capability: Default::default(),
@@ -1817,6 +1824,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         racs_supported: false,
         ue_radio_capability_id: None,
         ue_radio_capability_id_known_to_ue: false,
+        ue_radio_capability_for_paging: Vec::new(),
         assigned_ebis: Vec::new(),
         uecm_dereg_token: Some("tok".to_string()),
         uecm_guami: None,
@@ -2783,6 +2791,7 @@ async fn a_live_old_amf_forgets_a_taken_over_ue_without_releasing_it() {
         let ctx = crate::context::amf_self();
         let guard = ctx.read().expect("ctx");
         guard.network_dereg_add(crate::context::PendingNetworkDereg {
+            sessions_only: false,
             moved: None,
             amf_ue_ngap_id: 6_861_701,
             reregistration_required: false,
@@ -3148,6 +3157,63 @@ async fn a_takeover_points_the_sdm_subscription_and_the_policy_associations_at_t
     assert_eq!(uep["guami"]["amfId"], "02556b");
     assert_eq!(uep["servingNfId"], instance);
     let (id, _) = peer.ue_auth_state.find_by_supi(supi).expect("taken over");
+    crash(&mut peer, id);
+}
+
+/// The AMF that took a UE over has the policy of its record, and what the PCF answers to the
+/// update of the association changes it (TS 29.507 §4.2.3.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_taken_over_ue_has_its_policy_and_the_answer_of_the_pcf_2832() {
+    use serde_json::json;
+    let (_smf, port, _seen) = fake_activating_smf().await;
+    let (_pcf, pcf_port, _asked) =
+        super::am_policy_tests::pcf(json!({}), json!({ "rfsp": 5 })).await;
+    let _env = SmfEnvGuard::acquire(port).await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let backend = Arc::new(MemoryBackend::default());
+    let (old_id, tmsi) = (2_832_701u64, 0x0283_2701u32);
+    let supi = "imsi-001010002832701";
+    // Not where the UE is.
+    let area = json!({
+        "restrictionType": "NOT_ALLOWED_AREAS",
+        "areas": [{ "tacs": ["00fff0"] }],
+    });
+
+    let mut failed = storing_server(&backend).await;
+    seed_registered_ue(&mut failed, old_id, tmsi, supi, "ref-2832-t", port, false);
+    failed.ue_auth_state.with_mut(old_id, |s| {
+        s.amf_ue.policy_association.id = Some("am-pol-2832".to_string());
+        s.policy_association_id = Some("am-pol-2832".to_string());
+        let decided = json!({ "rfsp": 7, "servAreaRes": area });
+        let policy = crate::am_policy::AmPolicy::of_answer(&decided, &s.amf_ue.nr_tai);
+        s.amf_ue.am_policy = Some(Box::new(policy));
+    });
+    let original = failed.ue_auth_state.get(old_id).expect("seeded");
+    assert_eq!(crate::am_policy::rfsp(&original.amf_ue), Some(7));
+    store_now(&mut failed).await;
+    crash(&mut failed, old_id);
+    drop(failed);
+    let backend = only(&backend, supi);
+    stored_by(&backend, supi, DEAD_AMF);
+
+    let mut peer = set_peer_server(&backend).await;
+    peer.udm_override = Some(("127.0.0.1".to_string(), port));
+    peer.pcf_override = Some(("127.0.0.1".to_string(), pcf_port));
+    peer.sent_ngap = Some(Vec::new());
+    let nas = protected_idle_service_request(&original.amf_ue, tmsi, original.amf_ue.ul_count + 1);
+    peer.handle_initial_ue_message(1, &service_request_initial_ue(nas))
+        .await
+        .expect("handled");
+    for _ in 0..3 {
+        settle_offloaded_sbi(&mut peer).await;
+    }
+    let (id, ue) = peer.ue_auth_state.find_by_supi(supi).expect("taken over");
+    assert_eq!(
+        crate::am_policy::service_area(&ue.amf_ue),
+        Some(&area),
+        "of the record"
+    );
+    assert_eq!(crate::am_policy::rfsp(&ue.amf_ue), Some(5), "of the answer");
     crash(&mut peer, id);
 }
 

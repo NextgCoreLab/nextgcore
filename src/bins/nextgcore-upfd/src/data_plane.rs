@@ -896,6 +896,8 @@ pub const FAR_ACTION_NOCP: u16 = 0x0008;
 pub const SRC_INTF_ACCESS: u8 = 0;
 /// Source interface: Core (downlink from DN)
 pub const SRC_INTF_CORE: u8 = 1;
+/// Source and Destination Interface: CP-function, the N4-u tunnel to the SMF (#2668)
+pub const SRC_INTF_CP: u8 = 3;
 
 // ============================================================================
 // PDR / FAR / QER / URR for data plane
@@ -998,12 +1000,6 @@ pub enum FarDecision {
     Drop,
     /// BUFF — buffer the packet; `nocp` requests a Downlink Data Report
     Buffer { nocp: bool, bar_id: Option<u8> },
-}
-
-/// Whether a 5QI/QFI is an XR delay-critical GBR type (82-85, Rel-18,
-/// TS 23.501 Table 5.7.4-1).
-pub fn is_xr_5qi(qfi: u8) -> bool {
-    (82..=85).contains(&qfi)
 }
 
 /// Compute the IPv4 header checksum (RFC 791 / RFC 1071) over the IHL-derived
@@ -1223,10 +1219,6 @@ pub struct DataPlaneQer {
     pub rqi: bool,
     /// Paging Policy Indicator provisioned by the SMF (TS 29.244 §8.2.116).
     pub ppi: Option<u8>,
-    /// True when this QER carries an XR delay-critical GBR 5QI (82-85,
-    /// TS 23.501 Table 5.7.4-1, Rel-18). XR flows are GBR-guaranteed and
-    /// must never be silently gate-dropped on the guaranteed share.
-    pub is_xr: bool,
     /// MBR policing bucket (uplink); None = unlimited
     ul_mbr_bucket: std::sync::Mutex<Option<TokenBucket>>,
     /// MBR policing bucket (downlink); None = unlimited
@@ -1245,7 +1237,6 @@ impl Clone for DataPlaneQer {
         qer.qfi = self.qfi;
         qer.rqi = self.rqi;
         qer.ppi = self.ppi;
-        qer.is_xr = self.is_xr;
         qer.set_mbr(self.ul_mbr, self.dl_mbr);
         qer.set_gbr(self.ul_gbr, self.dl_gbr);
         qer
@@ -1267,7 +1258,6 @@ impl DataPlaneQer {
             // policy are opt-in per QER (TS 29.244 §8.2.88, §8.2.116).
             rqi: false,
             ppi: None,
-            is_xr: false,
             ul_mbr_bucket: std::sync::Mutex::new(None),
             dl_mbr_bucket: std::sync::Mutex::new(None),
             ul_gbr_bucket: std::sync::Mutex::new(None),
@@ -1276,15 +1266,15 @@ impl DataPlaneQer {
     }
 
     /// Set the QFI. It is a label, not a 5QI (TS 23.501 §5.7.1.1), so it gives no DSCP
-    /// (#2757): that is the FAR's Transport Level Marking. Flags the QER as XR when the
-    /// QFI corresponds to an XR delay-critical GBR 5QI (82-85).
+    /// (#2757): that is the FAR's Transport Level Marking.
     pub fn set_qfi(&mut self, qfi: u8) {
         self.qfi = Some(qfi);
-        // XR / delay-critical GBR flow: either the QFI maps to an XR 5QI (82-85)
-        // or — since the XR 5QI cannot survive the 6-bit PFCP QFI field — the
-        // QER carries a guaranteed bit rate. GBR presence is the wire-stable
-        // signal that this flow needs guaranteed buckets.
-        self.is_xr = is_xr_5qi(qfi) || self.ul_gbr > 0 || self.dl_gbr > 0;
+    }
+
+    /// Whether the QER is of a GBR QoS flow, which its bit rates alone tell (#2741): the UPF
+    /// is not given the 5QI.
+    pub fn is_gbr(&self) -> bool {
+        self.ul_gbr > 0 || self.dl_gbr > 0
     }
 
     /// Set MBR (kbps) and arm the policing token buckets.
@@ -1383,15 +1373,6 @@ impl DataPlaneQer {
                 }
                 return true;
             }
-        } else if self.is_xr {
-            // XR delay-critical GBR flow installed without a provisioned GBR
-            // bucket: never silently drop it on the guaranteed share — fall
-            // through to MBR policing (or unlimited) rather than treating it
-            // as best-effort with no guarantee.
-            log::trace!(
-                "XR QER {} has no GBR bucket; relying on MBR policing",
-                self.qer_id
-            );
         }
 
         // Above GBR (or no GBR): police against MBR
@@ -2622,34 +2603,52 @@ impl UeIpv6Prefix {
     }
 }
 
-/// #2396: why an uplink packet of a session with the UE IPv6 prefix `prefix`
-/// is not the UE's, or `None` when it may be. An IPv6 source
-/// must be in the prefix, link-local (fe80::/10) or unspecified; an IPv4 packet
-/// is the IPv4 check's when the session has an IPv4 address, and refused when it
-/// has none; anything else is refused.
-fn ipv6_session_source_refusal(
+/// Why an uplink packet of a session with a UE address is not to be forwarded, or `None` when
+/// it may be (TS 23.501 §5.6.1, #2396). Its source must be the UE's IPv4 address or in the
+/// UE's IPv6 prefix. A link-local or unspecified IPv6 source is good `on_link` only, the link
+/// of the PDU session: for the UE's Router and Neighbor Solicitations to the SMF (§5.8.2.2.3,
+/// RFC 4861), and on N9 to the PSA, where that link goes on.
+fn uplink_source_refusal(
     ip_payload: &[u8],
-    prefix: UeIpv6Prefix,
     ue_ipv4: Option<Ipv4Addr>,
-) -> Option<String> {
+    ue_ipv6: Option<UeIpv6Prefix>,
+    on_link: bool,
+) -> Option<(DropReason, String)> {
+    let spoofed = |why: String| Some((DropReason::Spoofed, why));
     match ip_payload.first().map(|b| b >> 4) {
+        Some(IP_VERSION_4) => {
+            let Some(ue) = ue_ipv4 else {
+                return spoofed("an IPv4 packet on a session with no UE IPv4 address".into());
+            };
+            match ip_payload.get(12..16).filter(|_| ip_payload.len() >= 20) {
+                Some(src) if src == ue.octets() => None,
+                Some(_) => spoofed(format!("inner source is not the UE's {ue}")),
+                None => spoofed(format!(
+                    "a {}B IPv4 packet, no full header",
+                    ip_payload.len()
+                )),
+            }
+        }
         Some(IP_VERSION_6) => {
-            if ip_payload.len() < 40 {
-                return Some(format!(
+            let src = ip_payload.get(8..24).filter(|_| ip_payload.len() >= 40);
+            let Some(src) = src.and_then(|s| <[u8; 16]>::try_from(s).ok()) else {
+                return spoofed(format!(
                     "a {}B IPv6 packet, no full header",
                     ip_payload.len()
                 ));
+            };
+            let src = Ipv6Addr::from(src);
+            if src.segments()[0] & 0xffc0 == 0xfe80 || src.is_unspecified() {
+                let why = format!("inner source {src} is good on the UE's own link only");
+                return (!on_link).then_some((DropReason::UlLinkLocal, why));
             }
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&ip_payload[8..24]);
-            let src = Ipv6Addr::from(octets);
-            let link_local = src.segments()[0] & 0xffc0 == 0xfe80;
-            (!(prefix.contains(src) || link_local || src.is_unspecified()))
-                .then(|| format!("inner source {src} outside the UE prefix"))
+            match ue_ipv6 {
+                Some(prefix) if prefix.contains(src) => None,
+                Some(_) => spoofed(format!("inner source {src} outside the UE prefix")),
+                None => spoofed("an IPv6 packet on a session with no UE IPv6 prefix".into()),
+            }
         }
-        Some(IP_VERSION_4) if ue_ipv4.is_some() => None,
-        Some(IP_VERSION_4) => Some("an IPv4 packet on a session with no UE IPv4 address".into()),
-        version => Some(format!("IP version {version:?}, neither IPv4 nor IPv6")),
+        version => spoofed(format!("IP version {version:?}, neither IPv4 nor IPv6")),
     }
 }
 
@@ -2706,6 +2705,8 @@ pub struct DataPlaneSession {
     /// when its PDI carried one: what tells an NG-RAN preceding peer from a UPF
     /// (an I-UPF) for Transport Delay Reporting.
     pub pdr_source_types: RwLock<HashMap<u16, u8>>,
+    /// #2668: how many packets may still go to the SMF.
+    cp_limit: crate::cp_tunnel::Limit,
     /// #2744: this session's keys in [`SessionManager::index_remote_tunnels`]'s index.
     remote_tunnels: std::sync::Mutex<std::collections::HashSet<RemoteTunnel>>,
 }
@@ -2822,6 +2823,7 @@ impl DataPlaneSession {
             bars: RwLock::new(HashMap::new()),
             pdr_teids: Default::default(),
             pdr_source_types: RwLock::new(HashMap::new()),
+            cp_limit: Default::default(),
             remote_tunnels: Default::default(),
         }
     }
@@ -3679,11 +3681,12 @@ impl DataPlaneSession {
     /// modification created it (#3267).
     ///
     /// A PDR with an F-TEID of its own detects on that TEID only, with Source Interface
-    /// Access, or Core on an I-UPF's N9 tunnel from the PSA (#1450). An Access PDR
-    /// without one detects on the session's `ul_teid`, and on a TEID that is no
-    /// tunnel of the session (a session found by its UE address). It never takes a
-    /// packet of a tunnel that is another PDR's: a G-PDU on an I-UPF's N9 F-TEID that
-    /// misses its Core PDR is dropped, not reflected to the PSA (#2197).
+    /// Access, Core on an I-UPF's N9 tunnel from the PSA (#1450), or CP-function on the
+    /// tunnel from the SMF (#2668). An Access PDR without one detects on the session's
+    /// `ul_teid`, and on a TEID that is no tunnel of the session (a session found by its
+    /// UE address). It never takes a packet of a tunnel that is another PDR's: a G-PDU on
+    /// an I-UPF's N9 F-TEID that misses its Core PDR is dropped, not reflected to the PSA
+    /// (#2197).
     pub fn match_tunnel_pdr(
         &self,
         teid: u32,
@@ -3695,8 +3698,10 @@ impl DataPlaneSession {
         self.find_pdr(None, packet, pkt_qfi, |p| match tunnels.get(&p.pdr_id) {
             Some(own) => {
                 *own == teid
-                    && (p.source_interface == SRC_INTF_ACCESS
-                        || p.source_interface == SRC_INTF_CORE)
+                    && matches!(
+                        p.source_interface,
+                        SRC_INTF_ACCESS | SRC_INTF_CORE | SRC_INTF_CP
+                    )
             }
             None => on_session_teid && p.source_interface == SRC_INTF_ACCESS,
         })
@@ -3778,6 +3783,18 @@ impl DataPlaneSession {
         {
             return None;
         }
+        Some(GtpuForward {
+            teid: f.ohc_teid?,
+            addr: f.ohc_addr?,
+            dscp: f.dscp,
+        })
+    }
+
+    /// #2668: the GTP-U tunnel to the SMF that FAR `far_id` forwards on.
+    fn cp_tunnel(&self, far_id: u32) -> Option<GtpuForward> {
+        let fars = self.fars.read().unwrap();
+        let f = fars.get(&far_id)?;
+        (f.destination_interface == SRC_INTF_CP).then_some(())?;
         Some(GtpuForward {
             teid: f.ohc_teid?,
             addr: f.ohc_addr?,
@@ -4315,11 +4332,16 @@ pub enum DropReason {
     BufferExpired,
     /// The queue of the packet's forwarding worker is full (#2766).
     QueueFull,
+    /// Uplink IPv6 packet with a link-local or unspecified source that no PDR sends to the
+    /// SMF: the UE's own RS/ND/MLD traffic, which ends on the link of the PDU session (#2668).
+    UlLinkLocal,
+    /// More packets of one session for the SMF than `cp_tunnel::PER_SECOND` (#2668).
+    CpLimit,
 }
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 23;
 
     /// Every reason, in `as usize` order.
     pub const ALL: [DropReason; DropReason::COUNT] = [
@@ -4344,6 +4366,8 @@ impl DropReason {
         DropReason::BufferLimit,
         DropReason::BufferExpired,
         DropReason::QueueFull,
+        DropReason::UlLinkLocal,
+        DropReason::CpLimit,
     ];
 
     /// The `reason` label in the stats line and on `/metrics`.
@@ -4370,6 +4394,8 @@ impl DropReason {
             DropReason::BufferLimit => "buffer_limit",
             DropReason::BufferExpired => "buffer_expired",
             DropReason::QueueFull => "queue_full",
+            DropReason::UlLinkLocal => "ul_link_local",
+            DropReason::CpLimit => "cp_limit",
         }
     }
 }
@@ -5183,9 +5209,10 @@ impl DataPlane {
         let matched = session.match_tunnel_pdr(header.teid, pkt_tuple.as_ref(), pkt_qfi);
         // #1450: a PDR with Source Interface Core detecting on an F-TEID of its own is
         // an I-UPF's downlink from the PSA over N9 (TS 23.501 §5.6.4).
-        let from_core = matched
+        // #2668: one with Source Interface CP-function has what the SMF sends to the UE.
+        let to_ue = matched
             .as_ref()
-            .is_some_and(|m| m.source_interface == SRC_INTF_CORE);
+            .is_some_and(|m| m.source_interface != SRC_INTF_ACCESS);
         // #583: a PDR whose FAR forwards back toward the ACCESS side is a GTP-U relay, not
         // an uplink -- the indirect data forwarding tunnel of an EPS→5GS handover (TS 23.502
         // §4.11.1.2.2.3 step 3: *"The v-UPF forwards the data packets to the NG-RAN using
@@ -5194,63 +5221,31 @@ impl DataPlane {
         // anti-spoofing check below does not apply to them and they never reach the TUN.
         // #2759: its QERs, URRs and FAR apply as to any other downlink; they were
         // passed over.
-        let relay = matched
+        let destination = matched
             .as_ref()
-            .filter(|_| !from_core)
             .and_then(|m| m.far_id)
-            .is_some_and(|fid| {
-                session
-                    .fars
-                    .read()
-                    .unwrap()
-                    .get(&fid)
-                    .is_some_and(|f| f.destination_interface == SRC_INTF_ACCESS)
-            });
-        let downlink = from_core || relay;
+            .and_then(|id| Some(session.fars.read().unwrap().get(&id)?.destination_interface));
+        let relay = !to_ue && destination == Some(SRC_INTF_ACCESS);
+        // #2668: toward the SMF, on the tunnel of the FAR.
+        let to_cp = destination == Some(SRC_INTF_CP);
+        let downlink = to_ue || relay;
 
-        // --- Uplink anti-spoofing (TS 23.501 §5.6.1): the inner source IP of
-        // a G-PDU received on a tunnel MUST equal the UE IP allocated to that
-        // PDU session. A mismatch is a spoofed/misrouted packet and is dropped.
-        // (Enforced here when the session has an allocated UE IPv4; the UE IPv6
-        // prefix is checked below, #2396; a session with neither, an I-UPF's,
-        // falls through unchanged.)
-        // A downlink packet from the PSA (#1450) is addressed TO the UE.
-        if let Some(ue_ip) = session.ue_ipv4().filter(|_| !downlink) {
-            if ip_payload.len() >= 20 && (ip_payload[0] >> 4) == IP_VERSION_4 {
-                let src_ip = Ipv4Addr::new(
-                    ip_payload[12],
-                    ip_payload[13],
-                    ip_payload[14],
-                    ip_payload[15],
-                );
-                if src_ip != ue_ip {
-                    self.stats.record_drop(DropReason::Spoofed, || {
-                        format!(
-                            "UL TEID 0x{:x} from {from}: inner source is not the UE's \
-                             {ue_ip}: {}",
-                            header.teid,
-                            describe_tuple(pkt_tuple.as_ref())
-                        )
-                    });
-                    return;
-                }
-            }
-        }
-        // #2396: the same for a session with a UE IPv6 prefix, as an IPv6-only
-        // session now is in the data plane. The Access PDR's UE IP Address (S/D =
-        // source) names the prefix the UE's packets come from, and only the
-        // prefix part is matched (TS 29.244 §8.2.62): the UE picks its own
-        // interface identifier (TS 23.501 §5.8.2.2.3). A link-local or
-        // unspecified source is the UE's own Router/Neighbor Solicitation to the
-        // SMF on the PDU session's link (§5.8.2.2.3, RFC 4861), not routable past
-        // it. An IPv4 packet on a session with no IPv4 address, a truncated IPv6
-        // header and any other version are no packet of this UE either.
-        if let Some(prefix) = session.ue_ipv6().filter(|_| !downlink) {
-            if let Some(why) = ipv6_session_source_refusal(ip_payload, prefix, session.ue_ipv4()) {
-                self.stats.record_drop(DropReason::Spoofed, || {
+        // --- Uplink anti-spoofing (TS 23.501 §5.6.1): the source of a packet from the UE is
+        // an address of the PDU session. A session with no UE address, an I-UPF's, has none
+        // to compare. A packet from the PSA (#1450) or the SMF (#2668) is addressed TO the UE.
+        let ue = (session.ue_ipv4(), session.ue_ipv6());
+        let on_link = to_cp
+            || matched
+                .as_ref()
+                .and_then(|m| session.gtpu_forward(m.far_id?, false))
+                .is_some();
+        if !downlink && ue != (None, None) {
+            if let Some((reason, why)) = uplink_source_refusal(ip_payload, ue.0, ue.1, on_link) {
+                self.stats.record_drop(reason, || {
                     format!(
-                        "UL TEID 0x{:x} from {from}: {why} (UE prefix {}/{})",
-                        header.teid, prefix.prefix, prefix.len
+                        "UL TEID 0x{:x} from {from}: {why}: {}",
+                        header.teid,
+                        describe_tuple(pkt_tuple.as_ref())
                     )
                 });
                 return;
@@ -5268,7 +5263,10 @@ impl DataPlane {
         {
             // #1450: where an I-UPF sends the packet on over N9 or N3, else `None`
             // (the PSA's uplink, toward the data network).
-            let onward = far_id.and_then(|f| session.gtpu_forward(f, downlink));
+            let onward = far_id.and_then(|f| match to_cp {
+                true => session.cp_tunnel(f),
+                false => session.gtpu_forward(f, downlink),
+            });
             // Every QER of the PDR gates the packet (#1672).
             if let Some(qid) = session.check_qer_gates(&qer_ids, !downlink, payload_len) {
                 self.stats.record_drop(DropReason::QerGate, || {
@@ -5322,6 +5320,10 @@ impl DataPlane {
                 }
             }
 
+            if to_cp && !self.may_go_to_cp(&session, pkt_tuple.as_ref()) {
+                return;
+            }
+
             // Record URR usage AND honour its verdict (#80, TS 29.244 §5.2.2.2.2).
             //
             // The return value used to be discarded here and at the DL site, which is
@@ -5364,7 +5366,7 @@ impl DataPlane {
                     .await;
                 return;
             }
-            if downlink {
+            if downlink || to_cp {
                 // A downlink FAR with no GTP-U Outer Header Creation has nowhere to go.
                 self.stats.record_drop(DropReason::NoDlEndpoint, || {
                     format!(
@@ -5550,6 +5552,11 @@ impl DataPlane {
             });
             return;
         }
+        // #2668: a packet for the UE that the SMF asked for (TS 29.244 §5.3.3).
+        let to_cp = m.far_id.is_some_and(|f| session.cp_tunnel(f).is_some());
+        if to_cp && !self.may_go_to_cp(&session, dl_pkt_tuple.as_ref()) {
+            return;
+        }
         match session.dl_route(m.far_id) {
             DlRoute::Send { teid, addr } => {
                 self.send_downlink(&session, pkt, gtpu, (teid, addr), &m)
@@ -5569,6 +5576,22 @@ impl DataPlane {
                     .await;
             }
         }
+    }
+
+    /// #2668: whether one more packet of `session` may go to the SMF; if not, it is counted as
+    /// dropped. One UE must not keep the SMF busy.
+    fn may_go_to_cp(&self, session: &DataPlaneSession, packet: Option<&PacketTuple>) -> bool {
+        let may = session.cp_limit.allows(std::time::Instant::now());
+        if !may {
+            self.stats.record_drop(DropReason::CpLimit, || {
+                format!(
+                    "SEID 0x{:x} to the SMF: {}",
+                    session.upf_seid,
+                    describe_tuple(packet)
+                )
+            });
+        }
+        may
     }
 
     /// Count a downlink packet of `session` as dropped for `reason`.
@@ -7717,7 +7740,7 @@ mod tests {
         let mut v4 = vec![0x45; 20];
         v4[12..16].copy_from_slice(&[10, 45, 0, 42]);
         let refused = |p: &[u8], ue_ipv4: Option<Ipv4Addr>| {
-            ipv6_session_source_refusal(p, prefix, ue_ipv4).is_some()
+            uplink_source_refusal(p, ue_ipv4, Some(prefix), true).is_some()
         };
         let ue4 = Some(Ipv4Addr::new(10, 45, 0, 42));
         for (src, want) in [
@@ -7802,7 +7825,7 @@ mod tests {
                     let _ = t.matches_rule(r);
                 }
             }
-            let _ = ipv6_session_source_refusal(pkt, prefix, None);
+            let _ = uplink_source_refusal(pkt, None, Some(prefix), false);
             let _ = describe_ipv6(pkt);
         };
         for seed in &seeds {
@@ -8585,7 +8608,7 @@ mod tests {
 
     /// #1478 (TS 29.244 Table 7.5.4.5-1): `apply_update` changes only what the Update
     /// QER carries. RQI, PPI, the gates and the rates survive an Update without
-    /// them; a new GBR re-derives the XR flag from the kept QFI.
+    /// them; with a guaranteed rate it is of a GBR flow.
     #[test]
     fn an_update_qer_keeps_every_value_it_does_not_carry_1478() {
         let mut qer = DataPlaneQer::new(1);
@@ -8594,7 +8617,7 @@ mod tests {
         qer.ppi = Some(4);
         qer.set_mbr(64, 128);
         qer.set_qfi(9);
-        assert!(!qer.is_xr);
+        assert!(!qer.is_gbr());
 
         qer.apply_update(&crate::n4_build::ParsedUpdateQer {
             qer_id: 1,
@@ -8610,7 +8633,7 @@ mod tests {
             (32, Some(9)),
             "GBR applied, QFI kept"
         );
-        assert!(qer.is_xr, "a GBR flow is XR (set_qfi re-derived it)");
+        assert!(qer.is_gbr());
         // The kept MBR still polices: its bucket holds at most 1500 B (the burst
         // floor), so a 1501 B packet never fits, however long the runner takes.
         assert!(
@@ -8631,33 +8654,25 @@ mod tests {
         assert!(!qer.rqi);
     }
 
+    /// #2741: a QFI is no 5QI. The rates tell a GBR flow, in either direction, whose
+    /// guaranteed share passes; taken away, it is one no more.
     #[test]
-    fn test_qer_xr_qfi_flags() {
-        // XR 5QI (82-85) flags the QER as XR.
-        let mut xr = DataPlaneQer::new(2);
-        xr.set_qfi(82);
-        assert!(xr.is_xr);
-        let mut xr_split = DataPlaneQer::new(3);
-        xr_split.set_qfi(84);
-        assert!(xr_split.is_xr);
-
-        // A non-XR 5QI is not flagged.
-        let mut be = DataPlaneQer::new(1);
-        be.set_qfi(9);
-        assert!(!be.is_xr);
-        assert!(is_xr_5qi(85));
-        assert!(!is_xr_5qi(9));
-    }
-
-    #[test]
-    fn test_xr_qer_gbr_guaranteed_share_passes() {
-        // An XR delay-critical GBR flow forwards its guaranteed share.
-        let mut xr = DataPlaneQer::new(2);
-        xr.set_qfi(82);
-        xr.set_mbr(1000, 1000);
-        xr.set_gbr(500, 500);
-        assert!(xr.is_xr);
-        assert!(xr.check_rate(1000, false));
+    fn a_gbr_flow_is_told_by_its_rates_2741() {
+        let mut qer = DataPlaneQer::new(2);
+        for qfi in [18, 23, 63] {
+            qer.set_qfi(qfi);
+            assert!(!qer.is_gbr());
+        }
+        qer.set_mbr(1000, 1000);
+        qer.set_gbr(0, 500);
+        assert!(qer.is_gbr() && qer.clone().is_gbr());
+        assert!(qer.check_rate(1000, false));
+        qer.apply_update(&crate::n4_build::ParsedUpdateQer {
+            qer_id: 2,
+            gbr: Some((0, 0)),
+            ..Default::default()
+        });
+        assert!(!qer.is_gbr());
     }
 
     #[test]

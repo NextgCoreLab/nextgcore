@@ -62,13 +62,20 @@ static SEEDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 
 /// #2123 (#2120 item 3): the NF type this process first resolved its ID as,
 /// in [`nf_instance_id`]. Every daemon calls that with its own type, so this is
-/// the type it is, known before (and without) a self NF instance.
+/// the type it is, known before (and without) a self NF instance. #2931: or as it
+/// started with [`crate::delegated::SCP_DISCOVERY_ENV`] ([`started_as`]).
 static OWN_NF_TYPE: OnceLock<NfType> = OnceLock::new();
 
 /// #2123: this process's own NF type, as its first [`nf_instance_id`] call named
 /// it; `None` before that call.
 pub fn own_nf_type() -> Option<NfType> {
     OWN_NF_TYPE.get().copied()
+}
+
+/// #2931: this process starts as an `nf_type`. An NF that registers at no NRF may never ask
+/// for its ID, and still has to tell the SCP who asks.
+pub(crate) fn started_as(nf_type: NfType) {
+    let _ = OWN_NF_TYPE.set(nf_type);
 }
 
 /// Per-NF-type environment variable name, e.g. `NEXTGCORE_AMF_INSTANCE_ID`.

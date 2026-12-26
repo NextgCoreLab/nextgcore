@@ -18,7 +18,10 @@ use nextgcore_sbi::server::{send_error, send_method_not_allowed, send_not_found}
 use serde_json::{json, Value};
 
 use crate::ngap_mcast::Tmgi;
+use crate::operator_barring::{self, Bar};
+use crate::policy_end::{spawn_policy_end, PolicyKind};
 
+use crate::am_policy::InUse;
 use crate::context::{
     amf_self, AmfSess, AmfUe, AssignedEbi, EbiArp, EventArea, EventSubscription,
     LcsCorrelationRecord, NrCgi, PendingPositioningDl, PlmnId, PositioningDlKind, RanUe, Tai5gs,
@@ -1198,8 +1201,10 @@ fn handle_ue_policy_notify_callback(
             // and the AMF's own deregistration cross): there is nothing to forget, so it
             // stays a 204, as since #92.
             match forget_policy_association(supi, &resource_uri, PolicyKind::Ue) {
-                Ok((id, pcf)) => spawn_policy_delete(id, pcf, PolicyKind::Ue),
-                Err(TerminateRefusal::UnknownUe) => log::debug!(
+                Ok((id, pcf)) => {
+                    spawn_policy_end(PolicyKind::Ue, id, pcf, None);
+                }
+                Err(NotificationRefusal::UnknownUe) => log::debug!(
                     "[{supi}] UE policy terminate notification for a UE this AMF no longer \
                      holds; nothing to clear"
                 ),
@@ -1242,6 +1247,8 @@ fn handle_ue_policy_notify_callback(
 /// - An applied change of the UE-AMBR queues the UE for a UE Context Modification
 ///   at NG-RAN (#1776, TS 23.502 §4.5.1), which the NGAP task sends if the UE is
 ///   CM-CONNECTED.
+/// - An applied bar of packet services queues the UE for its deregistration, or the release
+///   of its PDU sessions, which is the AMF's to do (TS 29.503 Table 6.1.6.2.8-1, NOTE 2).
 fn handle_sdm_notify_callback(
     supi: &str,
     token: Option<&str>,
@@ -1272,6 +1279,8 @@ fn handle_sdm_notify_callback(
     let Ok(guard) = ctx.read() else {
         return context_not_found(supi);
     };
+    // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR.
+    let mut report = None;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
         if !admitted(&state.amf_ue) {
@@ -1288,13 +1297,21 @@ fn handle_sdm_notify_callback(
         Some(applied.map(|new| {
             let ue = &mut state.amf_ue;
             let before = (ue.ue_ambr.downlink, ue.ue_ambr.uplink);
+            let barred_before = Bar::of(ue, ue.am_data.as_ref());
             if let Some(doc) = new.am_data {
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
+                report = crate::am_policy::subscription_change(&current.doc, ue)
+                    .map(|change| (ue.clone(), change));
             }
+            let bar = Bar::of(ue, ue.am_data.as_ref()).filter(|bar| Some(*bar) != barred_before);
             if let Some(doc) = new.smf_select_data {
                 ue.smf_select_data = Some(Box::new(doc));
             }
-            before != (ue.ue_ambr.downlink, ue.ue_ambr.uplink)
+            let ue_ambr_changed = before != (ue.ue_ambr.downlink, ue.ue_ambr.uplink);
+            (
+                ue_ambr_changed,
+                bar.map(|bar| (bar, operator_barring::cause(ue))),
+            )
         }))
     });
     // #1776, TS 23.502 §4.5.1: a changed UE-AMBR is the UE context at NG-RAN to
@@ -1305,14 +1322,31 @@ fn handle_sdm_notify_callback(
     // that connects before the drain, on an Initial Context Setup built from what it
     // held before this change, is still brought up to date. Only an applied change
     // is queued, and a retry that changes nothing queues nothing.
-    if let Some(Some(Ok(true))) = outcome {
+    if let Some(Some(Ok((true, _)))) = outcome {
         guard.ue_ambr_modification_add(ue.id);
     }
+    if let Some(Some(Ok((_, Some((bar, cause)))))) = outcome {
+        log::info!(
+            "UE {}: the operator bars its packet services: {bar:?}",
+            ue.id
+        );
+        guard.network_dereg_add(crate::context::PendingNetworkDereg {
+            amf_ue_ngap_id: ue.id,
+            reregistration_required: false,
+            local: false,
+            gmm_cause: Some(cause as u8),
+            sessions_only: bar == Bar::Sessions,
+            moved: None,
+        });
+    }
     drop(guard);
+    if let Some((ue, change)) = report {
+        crate::am_policy::spawn_report(&ue, change);
+    }
     match outcome {
         None => context_not_found(supi),
         Some(None) => unknown_callback_token(supi, "SDM data change"),
-        Some(Some(Ok(ue_ambr_changed))) => {
+        Some(Some(Ok((ue_ambr_changed, _)))) => {
             log::info!(
                 "[{supi}] Nudm_SDM data change notification applied{}",
                 if ue_ambr_changed {
@@ -1430,21 +1464,11 @@ fn unknown_callback_token(supi: &str, what: &str) -> SbiResponse {
     )
 }
 
-/// Which of the PCF's per-UE policy associations (#1247).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PolicyKind {
-    /// Npcf_AMPolicyControl (TS 29.507).
-    Am,
-    /// Npcf_UEPolicyControl (TS 29.525).
-    Ue,
-}
-
 /// #1247: Npcf_AMPolicyControl_UpdateNotify at the AMF (TS 29.507 §4.2.4).
 ///
-/// - `update` (§4.2.4.2): the PCF changed the UE's AM policy or its triggers. This
-///   AMF does not enforce AM policies: neither the create's nor an update's servAreaRes
-///   or rfsp is applied. So the update is acknowledged with 204 ("otherwise, a 204 No
-///   Content response code shall be returned") and logged with the members it carried.
+/// - `update` (§4.2.4.2): the PCF changed the UE's AM policy or its triggers. It is
+///   enforced ([`crate::am_policy`]) and answered 204. One with a member that this AMF
+///   cannot apply is answered 400, and nothing of it is applied.
 /// - `terminate` (§4.2.4.3): answered 204, then "the NF service consumer shall remove
 ///   the context related to the policy association ... and invoke the
 ///   Npcf_AMPolicyControl_Delete". Only for an association the UE holds: the
@@ -1466,9 +1490,9 @@ fn handle_am_policy_notify_callback(
             None,
         );
     }
-    if find_ue_by_context_id(supi).is_none() {
+    let Some(ue) = find_ue_by_context_id(supi) else {
         return context_not_found(supi);
-    }
+    };
     // #1518: a tokened URI must carry the token of the UE's current association;
     // the token-less URI is served only for an association created before #1518.
     let admitted = match token {
@@ -1480,15 +1504,10 @@ fn handle_am_policy_notify_callback(
     }
     let body = parse_json_body(request).unwrap_or_default();
     if operation == "update" {
-        let members: Vec<&str> = body
-            .as_object()
-            .map(|o| o.keys().map(String::as_str).collect())
-            .unwrap_or_default();
-        log::info!(
-            "[{supi}] Npcf_AMPolicyControl UpdateNotify ({members:?}): acknowledged; this AMF \
-             does not enforce AM policies"
-        );
-        return SbiResponse::no_content();
+        return match am_policy_update(ue.id, &body) {
+            Ok(()) => SbiResponse::no_content(),
+            Err(refusal) => refusal.response(supi),
+        };
     }
     let resource_uri = body["resourceUri"].as_str().unwrap_or_default();
     log::info!(
@@ -1497,18 +1516,54 @@ fn handle_am_policy_notify_callback(
         body["cause"].as_str().unwrap_or("-")
     );
     match forget_policy_association(supi, resource_uri, PolicyKind::Am) {
-        Ok((id, pcf)) => spawn_policy_delete(id, pcf, PolicyKind::Am),
+        Ok((id, pcf)) => {
+            spawn_policy_end(PolicyKind::Am, id, pcf, None);
+        }
         Err(refusal) => return refusal.response(supi),
     }
     SbiResponse::no_content()
 }
 
-/// Why a termination request was not acted on (#1247 review).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TerminateRefusal {
-    /// The TerminationNotification has no usable `resourceUri`, which is mandatory
-    /// (TS 29.507 / TS 29.525 Table 5.6.2.x TerminationNotification): 400.
+/// Enforce the `PolicyUpdate` of a notification for the UE held as `ue_id`.
+fn am_policy_update(ue_id: u64, update: &Value) -> Result<(), NotificationRefusal> {
+    use crate::am_policy::Taken;
+    let id = association_of(update["resourceUri"].as_str().unwrap_or_default())?;
+    match crate::am_policy::take(ue_id, &id, update, false) {
+        Taken::Applied => {
+            log::info!("AM policy association {id}: UpdateNotify enforced");
+            Ok(())
+        }
+        Taken::NotHeld => Err(NotificationRefusal::NotHeld),
+        Taken::Refused(members) => {
+            log::warn!(
+                "AM policy association {id}: UpdateNotify refused, {} cannot be applied",
+                members.join(", ")
+            );
+            Err(NotificationRefusal::NotApplied(members))
+        }
+    }
+}
+
+/// The policy association that a notification's `resourceUri` names: its last segment
+/// (`.../policies/{polAssoId}`).
+fn association_of(resource_uri: &str) -> Result<String, NotificationRefusal> {
+    resource_uri
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|id| !id.is_empty() && *id != "<none>")
+        .map(str::to_string)
+        .ok_or(NotificationRefusal::NoResourceUri)
+}
+
+/// Why a notification of the PCF was not acted on (#1247 review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotificationRefusal {
+    /// It has no usable `resourceUri`, which is mandatory (TS 29.507 / TS 29.525
+    /// §5.6.2 PolicyUpdate, TerminationNotification): 400.
     NoResourceUri,
+    /// These members of a policy update cannot be applied: 400, and nothing changes.
+    NotApplied(Vec<&'static str>),
     /// No UE context for the SUPI: 404 CONTEXT_NOT_FOUND.
     UnknownUe,
     /// The UE holds no association with that id: 404, and nothing changes. The
@@ -1516,14 +1571,21 @@ enum TerminateRefusal {
     NotHeld,
 }
 
-impl TerminateRefusal {
+impl NotificationRefusal {
     fn response(self, supi: &str) -> SbiResponse {
         match self {
             Self::NoResourceUri => send_error(
                 400,
                 "Bad Request",
-                "TerminationNotification without a resourceUri",
+                "a notification without a resourceUri",
                 Some("MANDATORY_IE_MISSING"),
+            ),
+            // As a data change notification that is not applied: `sdm_notify`.
+            Self::NotApplied(members) => send_error(
+                400,
+                "Bad Request",
+                &format!("cannot be applied: {}", members.join(", ")),
+                Some("UNSPECIFIED_MSG_FAILURE"),
             ),
             Self::UnknownUe => context_not_found(supi),
             Self::NotHeld => send_error(
@@ -1537,30 +1599,28 @@ impl TerminateRefusal {
 }
 
 /// Forget the `kind` association the TerminationNotification's `resource_uri` names, if
-/// the UE `supi` holds it; its id and the PCF recorded with it, for the Delete. The id is the URI's last segment
-/// (`.../policies/{polAssoId}`). The AMF deletes it at its own PCF, never at a URI the
-/// notification supplied.
+/// the UE `supi` holds it; its id and the PCF recorded with it, for the Delete. The AMF
+/// deletes it at its own PCF, never at a URI the notification supplied.
 fn forget_policy_association(
     supi: &str,
     resource_uri: &str,
     kind: PolicyKind,
-) -> Result<(String, Option<(String, u16)>), TerminateRefusal> {
-    let id = resource_uri
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|id| !id.is_empty() && *id != "<none>")
-        .ok_or(TerminateRefusal::NoResourceUri)?
-        .to_string();
-    let ue = find_ue_by_context_id(supi).ok_or(TerminateRefusal::UnknownUe)?;
+) -> Result<(String, Option<(String, u16)>), NotificationRefusal> {
+    let id = association_of(resource_uri)?;
+    let ue = find_ue_by_context_id(supi).ok_or(NotificationRefusal::UnknownUe)?;
     let ctx = amf_self();
-    let guard = ctx.read().map_err(|_| TerminateRefusal::UnknownUe)?;
+    let guard = ctx.read().map_err(|_| NotificationRefusal::UnknownUe)?;
+    // What the PCF decided gives way to the subscribed values.
+    let mut change = None;
     let forgot = guard
         .ue_store()
         .with_mut(ue.id, |state| match kind {
             PolicyKind::Am => {
                 let pcf = state.amf_ue.policy_association.pcf.clone();
-                state.forget_am_policy_association(&id).then_some(pcf)
+                let before = InUse::by(&state.amf_ue);
+                let forgot = state.forget_am_policy_association(&id);
+                change = Some((before, InUse::by(&state.amf_ue)));
+                forgot.then_some(pcf)
             }
             PolicyKind::Ue => {
                 let pcf = state.amf_ue.ue_policy_association.pcf.clone();
@@ -1568,6 +1628,9 @@ fn forget_policy_association(
             }
         })
         .flatten();
+    if let Some((before, now)) = change {
+        before.queue_changes(&guard, ue.id, &now);
+    }
     if forgot.is_none() {
         log::warn!(
             "[{supi}] {kind:?} policy termination for {resource_uri}, which this UE does not \
@@ -1576,39 +1639,8 @@ fn forget_policy_association(
     }
     match forgot {
         Some(pcf) => Ok((id, pcf)),
-        None => Err(TerminateRefusal::NotHeld),
+        None => Err(NotificationRefusal::NotHeld),
     }
-}
-
-/// The Delete a termination request asks for (#1247), off the request's task, at the
-/// PCF recorded with the association (#2919).
-fn spawn_policy_delete(pol_asso_id: String, pcf: Option<(String, u16)>, kind: PolicyKind) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    // The resolution runs on the spawned task; the check is made on the caller's (#1933).
-    #[cfg(test)]
-    crate::test_support::assert_pcf_env_lock_held();
-    handle.spawn(async move {
-        let (host, port) = match crate::sbi_path::policy_pcf(pcf).await {
-            Ok(ep) => ep,
-            Err(e) => {
-                log::warn!("{kind:?} policy association {pol_asso_id} not deleted: {e}");
-                return;
-            }
-        };
-        let result = match kind {
-            PolicyKind::Am => {
-                crate::sbi_path::call_pcf_am_policy_delete(&host, port, &pol_asso_id).await
-            }
-            PolicyKind::Ue => {
-                crate::sbi_path::call_pcf_ue_policy_delete(&host, port, &pol_asso_id).await
-            }
-        };
-        if let Err(e) = result {
-            log::warn!("{kind:?} policy association {pol_asso_id}: Delete failed: {e}");
-        }
-    });
 }
 
 /// Encode a PlmnId as TS 29.571 JSON ({"mcc": "...", "mnc": "..."})
@@ -1631,7 +1663,7 @@ pub(crate) fn ncgi_json(ncgi: &NrCgi) -> Value {
 }
 
 /// Encode a TAI as TS 29.571 JSON (tac: 4 or 6 hex digits)
-fn tai_json(tai: &Tai5gs) -> Value {
+pub(crate) fn tai_json(tai: &Tai5gs) -> Value {
     let tac = if tai.tac > 0xFFFF {
         format!("{:06X}", tai.tac & 0xFF_FFFF)
     } else {
@@ -1641,7 +1673,7 @@ fn tai_json(tai: &Tai5gs) -> Value {
 }
 
 /// NrLocation user-location JSON for a UE (TS 29.571 UserLocation)
-fn nr_location_json(ue: &AmfUe) -> Value {
+pub(crate) fn nr_location_json(ue: &AmfUe) -> Value {
     let mut nr_location = json!({
         "tai": tai_json(&ue.nr_tai),
         "ncgi": ncgi_json(&ue.nr_cgi),
@@ -7982,6 +8014,7 @@ fn complete_move(ue_id: u64, to_release: &[u8], mut moved: crate::context::Moved
         reregistration_required: false,
         local: true,
         gmm_cause: None,
+        sessions_only: false,
         moved: Some(moved),
     });
     true
@@ -8008,6 +8041,7 @@ fn keep_after_transfer(ue_id: u64) {
             reregistration_required: false,
             local: true,
             gmm_cause: None,
+            sessions_only: false,
             moved: None,
         });
     }
@@ -11007,6 +11041,16 @@ mod tests {
     /// (CM-CONNECTED); `security` sets security_context_available.
     fn setup_ue(supi: &str, connected: bool, security: bool) -> AmfUe {
         setup_ue_with_tokens(supi, connected, security, true)
+    }
+
+    /// Give `ue` the AM policy association `am-1`: an update of it that changes nothing.
+    fn policy_update(ue: &AmfUe) -> serde_json::Value {
+        let ctx = amf_self();
+        let guard = ctx.read().expect("ctx lock");
+        guard.ue_store().with_mut(ue.id, |s| {
+            s.amf_ue.policy_association.id = Some("am-1".to_string());
+        });
+        json!({ "resourceUri": "http://pcf/npcf-am-policy-control/v1/policies/am-1" })
     }
 
     /// [`setup_ue`]; `tokens == false` is a UE context restored from a record
@@ -14612,7 +14656,7 @@ mod tests {
         let _serial = dereg_queue_test_lock().lock().await;
         let supi = "imsi-001010000015181";
         let other = "imsi-001010000015182";
-        let _ue = setup_ue(supi, true, true);
+        let ue = setup_ue(supi, true, true);
         let _other = setup_ue(other, true, true);
         let ucmf = crate::racs::notification_uri();
         let ucmf_path = &ucmf[ucmf.find("/namf-callback").expect("path")..];
@@ -14636,7 +14680,7 @@ mod tests {
             post(ucmf_path.to_string(), ucmf_body.clone()).await,
             post(
                 format!("/namf-callback/v1/{supi}/am-policy-notify/amp-{supi}/update"),
-                update.clone(),
+                policy_update(&ue),
             )
             .await,
         ];
@@ -14848,7 +14892,7 @@ mod tests {
             (ucmf_path, json!({"eventType": "DICTIONARY_ENTRY_CHANGED"})),
             (
                 format!("/namf-callback/v1/{supi}/am-policy-notify/amp-{supi}/update"),
-                json!({}),
+                policy_update(&ue),
             ),
             (
                 format!("/namf-callback/v1/{supi}/ue-policy-notify/uep-{supi}/update"),
@@ -14890,7 +14934,7 @@ mod tests {
         for (path, body, status) in [
             (
                 format!("/namf-callback/v1/{old}/am-policy-notify/update"),
-                json!({}),
+                policy_update(&old_ue),
                 204,
             ),
             (
@@ -15354,6 +15398,64 @@ mod tests {
         // The UDM's retry of the same notification: 204, and nothing more to send.
         assert_eq!(post_sdm_notify(supi, Some(&token), &body).await.status, 204);
         assert!(!queued(), "a retry queues no second modification");
+    }
+
+    /// #2973: a bar of packet services queues the UE once, for its deregistration, or for the
+    /// release of its sessions when it is one for roamers. Lifting it queues nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bar_queues_the_end_of_the_registration_2973() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let queued = |ue: u64| -> Vec<_> {
+            drain_network_deregs_for(ue)
+                .iter()
+                .map(|i| {
+                    (
+                        i.gmm_cause,
+                        i.sessions_only,
+                        i.local,
+                        i.reregistration_required,
+                    )
+                })
+                .collect()
+        };
+        let all = Some("ALL_PACKET_SERVICES");
+        let visited = Some("ROAMER_ACCESS_VPLMN_AP");
+        for (roaming, bar, item) in [
+            (false, all, Some((Some(15), false, false, false))),
+            (false, all, None),
+            (false, None, None),
+            (false, visited, None),
+            (true, visited, Some((Some(11), true, false, false))),
+            (true, all, Some((Some(11), false, false, false))),
+            (true, None, None),
+        ] {
+            let supi = format!("imsi-0010100000297{}0", 3 + u8::from(roaming));
+            let ue = match find_ue_by_context_id(&supi) {
+                Some(ue) => ue,
+                None => setup_ue(&supi, true, true),
+            };
+            amf_self()
+                .read()
+                .expect("ctx")
+                .ue_store()
+                .with_mut(ue.id, |s| {
+                    let ue = &mut s.amf_ue;
+                    ue.home_plmn_id = ue.nr_tai.plmn_id.clone();
+                    if roaming {
+                        ue.home_plmn_id = crate::context::PlmnId::new("999", "70");
+                    }
+                });
+            let change = match bar {
+                Some(bar) => json!({"op": "ADD", "path": "/odbPacketServices", "newValue": bar}),
+                None => json!({"op": "REMOVE", "path": "/odbPacketServices"}),
+            };
+            let what = format!("{change}, roaming={roaming}");
+            let body = am_data_change(&supi, json!([change]));
+            let token = format!("sdm-{supi}");
+            let resp = post_sdm_notify(&supi, Some(&token), &body).await;
+            assert_eq!(resp.status, 204, "{what}");
+            assert_eq!(queued(ue.id), Vec::from_iter(item), "{what}");
+        }
     }
 
     /// #1748: a notification is acted on only with the UE's current SDM subscription

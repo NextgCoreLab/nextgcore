@@ -309,8 +309,9 @@ impl RegistrationRequest {
 ///
 /// Supported optional IEs (encoded/decoded in TS 24.501 §8.2.7 IEI order):
 /// 5G-GUTI (0x77), Equivalent PLMNs (0x4A), TAI list (0x54), Allowed NSSAI
-/// (0x15), Rejected NSSAI (0x11), PDU session status (0x50), T3512 value
-/// (0x5E) and T3502 value (0x16). Other optional IEs from the spec table are
+/// (0x15), Rejected NSSAI (0x11), PDU session status (0x50), PDU session
+/// reactivation result (0x26) and its error cause (0x72), Service area list
+/// (0x27), T3512 value (0x5E) and T3502 value (0x16). Other optional IEs from the spec table are
 /// not modelled and are ignored on decode (see `skip_unknown_ie`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RegistrationAccept {
@@ -339,6 +340,11 @@ pub struct RegistrationAccept {
     /// PDU session reactivation result (IEI 0x26, TS 24.501 §9.11.3.42): bit n
     /// set = re-establishing the user plane of PSI n failed (§5.5.1.3.4).
     pub pdu_session_reactivation_result: Option<u16>,
+    /// PDU session reactivation result error cause (IEI 0x72, TS 24.501 §9.11.3.43): a PDU
+    /// session identity and a 5GMM cause for each session, as the octets of the IE's value.
+    pub pdu_session_reactivation_result_error_cause: Option<Vec<u8>>,
+    /// Service area list (IEI 0x27, TS 24.501 §9.11.3.49), the octets of the IE's value.
+    pub service_area_list: Option<Vec<u8>>,
     /// T3512 value
     pub t3512_value: Option<GprsTimer3>,
     /// T3502 value
@@ -392,6 +398,16 @@ impl RegistrationAccept {
             buf.put_u8(0x26); // IEI
             buf.put_u8(2); // Length
             buf.put_u16_le(result); // PSI(0)-PSI(7) in octet 3 (§9.11.3.42)
+        }
+        if let Some(ref causes) = self.pdu_session_reactivation_result_error_cause {
+            buf.put_u8(0x72); // IEI
+            buf.put_u16(causes.len() as u16);
+            buf.put_slice(causes);
+        }
+        if let Some(ref areas) = self.service_area_list {
+            buf.put_u8(0x27); // IEI
+            buf.put_u8(areas.len() as u8);
+            buf.put_slice(areas);
         }
         if let Some(ref t3512) = self.t3512_value {
             buf.put_u8(0x5E); // IEI
@@ -503,6 +519,17 @@ impl RegistrationAccept {
                         &mut msg.pdu_session_reactivation_result,
                         optional_tlv(buf, |b| b.read_lv(IeLen::AtLeast(2))?.read_u16_le())?,
                     );
+                }
+                0x72 => {
+                    buf.skip(1)?;
+                    set_first(
+                        &mut msg.pdu_session_reactivation_result_error_cause,
+                        Some(opaque_tlv_e(buf)?),
+                    );
+                }
+                0x27 => {
+                    buf.skip(1)?;
+                    set_first(&mut msg.service_area_list, Some(opaque_tlv(buf)?));
                 }
                 0x5E => {
                     buf.skip(1)?;

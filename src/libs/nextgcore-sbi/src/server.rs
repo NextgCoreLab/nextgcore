@@ -585,7 +585,7 @@ impl OAuthVerifier {
     /// audience, and — when `required_scope` is `Some` — that the token's scope
     /// authorizes the invoked service (TS 33.501 §13.4.1.2, TS 29.510
     /// §5.4.2.2.2). `required_scope` is the invoked apiName (service name);
-    /// `None` (e.g. a non-service path) skips only the scope check.
+    /// `None` skips only the scope check; the server always names one.
     /// Returns the verified token's `sub` (the consumer's NF Instance ID) so a
     /// producer can bind an authorization decision to the caller rather than
     /// merely to "a valid token exists" (issue #94). The claims used to be
@@ -1150,17 +1150,19 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
             if let Some(verifier) = &oauth {
                 // TS 33.501 §13.4.1.2: reject a token whose scope does not
                 // authorize the invoked service (the decomposed apiName, or
-                // #2640 the scope the NF set for an API that defines none).
+                // #2640 the scope the NF set for an API that defines none). A path
+                // that names no service needs a scope that no token has.
                 let required_scope = verifier
                     .service_scopes
                     .and_then(|scope_for| scope_for(&sbi_request.header.uri))
-                    .or(sbi_request.header.service_name.as_deref());
+                    .or(sbi_request.header.service_name.as_deref())
+                    .unwrap_or_default();
                 // #1811: and the resource-level scope the resource needs, if any.
                 let resource_scope = verifier.resource_scopes.and_then(|scope_for| {
                     scope_for(&sbi_request.header.method, &sbi_request.header.uri)
                 });
                 let authorized = verifier
-                    .authorize(&sbi_request, required_scope, resource_scope)
+                    .authorize(&sbi_request, Some(required_scope), resource_scope)
                     .await;
                 match authorized {
                     // Record the identity THIS PROCESS verified, so a producer can
@@ -1569,11 +1571,12 @@ async fn convert_request(
     }
 
     // Decompose the URI per TS 29.501 §4.4 so handlers get service name,
-    // API version and resource components without re-parsing the path.
+    // API version and resource components without re-parsing the path. The service
+    // name is the segment that the routers read, and the OAuth2 check below reads it.
     let mut header = crate::message::SbiHeader::with_method_uri(method, uri);
     header.authority = authority;
     header.query = query;
-    header.decompose_uri();
+    header.decompose_received();
 
     Ok(SbiRequest {
         header,
