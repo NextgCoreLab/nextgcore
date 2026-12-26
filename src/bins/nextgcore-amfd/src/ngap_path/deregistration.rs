@@ -153,6 +153,8 @@ impl NgapServer {
         self.hold_deregistration(amf_ue_ngap_id, reregistration_required, gmm_cause);
         if let Some(held) = self.held_deregistrations.last_mut() {
             held.emergency = true;
+            // It is there now, and it is paged anew after the emergency.
+            held.paged = false;
         }
         true
     }

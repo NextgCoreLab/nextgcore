@@ -553,8 +553,8 @@ pub enum NgapDirection {
 const NGAP_OUTCOMES: [&str; 3] = ["initiating", "successful", "unsuccessful"];
 
 /// NGAP elementary procedure names by procedure code (TS 38.413 §9.4.7,
-/// `ngap-17.9.asn` `id-*`). The index is the code.
-const NGAP_PROCEDURES: [&str; 76] = [
+/// `ngap-17.9.asn` `id-*`, and those of Release 18). The index is the code.
+const NGAP_PROCEDURES: [&str; 81] = [
     "AMFConfigurationUpdate",
     "AMFStatusIndication",
     "CellTrafficTrace",
@@ -631,6 +631,11 @@ const NGAP_PROCEDURES: [&str; 76] = [
     "MulticastSessionUpdate",
     "MulticastGroupPaging",
     "BroadcastSessionReleaseRequired",
+    "TimingSynchronisationStatus",
+    "TimingSynchronisationStatusReport",
+    "MTCommunicationHandling",
+    "RANPagingRequest",
+    "BroadcastSessionTransport",
 ];
 
 /// The name of NGAP procedure `code`, `unknown` past the table.

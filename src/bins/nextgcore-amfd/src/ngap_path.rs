@@ -3978,7 +3978,8 @@ impl NgapServer {
         // Namf_MBSCommunication N2MessageTransfer. Dormant when none waits.
         self.process_mbs_transfers().await;
 
-        // #3412: the answers to Distribution Setup and Release Requests.
+        // #3412, #3254: the answers to Distribution Setup and Release Requests and to
+        // Broadcast Session Transport Requests.
         self.process_mbs_distribution().await;
 
         // Page every CM-IDLE UE a Namf N1N2MessageTransfer queued (#512, TS 23.502
@@ -4699,6 +4700,10 @@ impl NgapServer {
                 // DISTRIBUTION SETUP (69) and RELEASE (70) REQUEST (TS 38.413 §8.18.1,
                 // §8.18.2): the gNB starts both, the MB-SMF answers them (#3412).
                 Box::pin(self.handle_distribution_request(association_id, data)).await?;
+            }
+            Some(80) => {
+                // BROADCAST SESSION TRANSPORT REQUEST (TS 38.413 §8.17.5), as above (#3254).
+                Box::pin(self.handle_broadcast_transport_request(association_id, data)).await?;
             }
             Some(71) | Some(72) | Some(73) | Some(74) => {
                 // MBS procedures (TS 23.247, TS 38.413 §9.2.9):

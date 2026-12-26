@@ -56,7 +56,7 @@ impl NgapServer {
         }
     }
 
-    /// Send the answers to the gNBs' Distribution requests, and forget the gNBs that are
+    /// Send the answers to the gNBs' Distribution and Broadcast Session Transport requests, and forget the gNBs that are
     /// not connected any more. Dormant without shared delivery.
     pub(crate) async fn process_mbs_distribution(&mut self) {
         let mcast = crate::context::amf_mcast();
@@ -64,9 +64,11 @@ impl NgapServer {
             let live = self.sessions.read().await.keys().copied().collect();
             mcast.distribution.keep_only(&live);
         }
-        for (association_id, pdu) in mcast.distribution.take_answers() {
+        let mut answers = mcast.distribution.take_answers();
+        answers.extend(mcast.broadcast_transport.take_answers());
+        for (association_id, pdu) in answers {
             if let Err(e) = self.send_to_association(association_id, &pdu).await {
-                log::warn!("Distribution answer not sent to association {association_id}: {e}");
+                log::warn!("MBS answer not sent to association {association_id}: {e}");
             }
         }
     }
@@ -81,27 +83,52 @@ impl NgapServer {
         // Before this request, not after it at the next pass.
         self.note_started_nodes();
         let Some(request) = crate::mbs_distribution::decode_request(data) else {
-            log::warn!("Unusable Distribution message from association {association_id}");
-            let cause =
-                ngap_gen::CauseProtocol(ngap_gen::CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT);
-            let cause = ngap_gen::Cause::Protocol(cause);
-            return self
-                .send_error_indication(association_id, None, None, cause)
-                .await;
+            return self.unusable_mbs_request(association_id).await;
         };
-        let live = self.mbs_live_gnbs().await;
-        let Some(gnb) = live
-            .into_iter()
-            .find(|l| l.association_id == association_id)
-        else {
-            log::warn!(
-                "Distribution request from association {association_id}, which is not a gNB \
-                 with NG Setup; ignored"
-            );
-            return Ok(());
-        };
-        crate::context::amf_mcast().distribution_request(association_id, gnb.node, request);
+        if let Some(node) = self.mbs_requester(association_id).await {
+            crate::context::amf_mcast().distribution_request(association_id, node, request);
+        }
         Ok(())
+    }
+
+    /// A gNB's BROADCAST SESSION TRANSPORT REQUEST (TS 38.413 §8.17.5). The answer comes
+    /// from the MB-SMF, and [`Self::process_mbs_distribution`] sends it.
+    pub(super) async fn handle_broadcast_transport_request(
+        &mut self,
+        association_id: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        // It has no session any more when it did an NG Setup before this request.
+        self.note_started_nodes();
+        let Some(request) = crate::mbs_broadcast_transport::decode_request(data) else {
+            return self.unusable_mbs_request(association_id).await;
+        };
+        if let Some(node) = self.mbs_requester(association_id).await {
+            crate::context::amf_mcast().broadcast_transport_request(association_id, node, request);
+        }
+        Ok(())
+    }
+
+    async fn unusable_mbs_request(&mut self, association_id: u64) -> Result<()> {
+        log::warn!("Unusable MBS request from association {association_id}");
+        let cause = ngap_gen::CauseProtocol(ngap_gen::CauseProtocol::ABSTRACT_SYNTAX_ERROR_REJECT);
+        self.send_error_indication(association_id, None, None, ngap_gen::Cause::Protocol(cause))
+            .await
+    }
+
+    /// The gNB of an association that asks something about MBS.
+    async fn mbs_requester(&self, association_id: u64) -> Option<RanNode> {
+        let live = self.mbs_live_gnbs().await;
+        let gnb = live
+            .into_iter()
+            .find(|l| l.association_id == association_id);
+        if gnb.is_none() {
+            log::warn!(
+                "MBS request from association {association_id}, which is not a gNB with NG \
+                 Setup; ignored"
+            );
+        }
+        gnb.map(|l| l.node)
     }
 
     /// Send what the broadcast MBS contexts need on N2 now, and hand every
@@ -1662,4 +1689,5 @@ mod tests {
     mod distribution;
     mod multicast_transfer;
     mod session_changes;
+    mod transport;
 }

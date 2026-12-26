@@ -2,8 +2,9 @@
 //!
 //! Every type here is produced at build time from `asn/ngap-17.9.asn` by the
 //! same forked `asn1-compiler` nextgsim uses (NextgCoreLab/asn1-codegen), with
-//! the APER codec. The Broadcast Session Transport transfers of Release 18 come
-//! from `asn/ngap-18-broadcast-transport.asn` (#3119). The root
+//! the APER codec. The Broadcast Session Transport procedure of Release 18 comes
+//! from `asn/ngap-18-broadcast-transport.asn` (#3119), and its PDUs from
+//! [`broadcast_transport`] (#3254). The root
 //! CHOICE therefore carries its key structurally:
 //!
 //! ```text
@@ -53,6 +54,8 @@ pub mod generated {
 }
 
 pub use generated::NGAP_PDU;
+
+pub mod broadcast_transport;
 
 /// The largest Bit Rate (bit/s) TS 38.413 §9.3.1.4 defines:
 /// `BitRate ::= INTEGER (0..4000000000000, ...)`, and no release defines a

@@ -166,6 +166,8 @@ pub struct NgapMcastContext {
     pub(crate) transfers: crate::mbs_transfer::McastTransfers,
     /// The shared delivery of multicast MBS sessions (#3412).
     pub distribution: crate::mbs_distribution::DistributionState,
+    /// The gNBs' requests for the transport of broadcast sessions (#3254).
+    pub broadcast_transport: crate::mbs_broadcast_transport::TransportState,
 }
 
 impl NgapMcastContext {
@@ -177,6 +179,7 @@ impl NgapMcastContext {
             broadcast: crate::mbs_broadcast::BroadcastState::default(),
             transfers: crate::mbs_transfer::McastTransfers::default(),
             distribution: crate::mbs_distribution::DistributionState::default(),
+            broadcast_transport: Default::default(),
         }
     }
 

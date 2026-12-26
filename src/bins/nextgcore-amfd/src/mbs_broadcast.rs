@@ -984,7 +984,7 @@ impl Releasing {
 
 /// A ContextStatusNotification carrying `containers` in `n2MbsSmInfoList`, each
 /// with the `ranId` of the node that generated it (TS 29.518 §5.6.2.5 step 1).
-fn status_notify(
+pub(crate) fn status_notify(
     context_ref: u64,
     callback_uri: &str,
     mbs_session_id: &Value,
@@ -1681,6 +1681,28 @@ impl NgapMcastContext {
             .collect()
     }
 
+    /// The contexts of the session `tmgi`, when the gNB of the association has it.
+    pub(crate) fn broadcast_contexts_at(
+        &self,
+        tmgi: &Tmgi,
+        association_id: u64,
+    ) -> Vec<crate::mbs_broadcast_transport::MbSmfContext> {
+        use BroadcastGnbState::{Established, Updating};
+        let mut inner = self.broadcast_inner();
+        let has_it = |g: &Gnb| matches!(g.state, Established | Updating);
+        let Some((ctx, _)) = inner.node_of(tmgi, association_id, has_it) else {
+            return Vec::new();
+        };
+        let of = |m: &Member| {
+            (
+                m.context_ref,
+                m.notify_uri.clone(),
+                m.mbs_session_id.clone(),
+            )
+        };
+        ctx.members.iter().map(of).collect()
+    }
+
     /// Whether the release of context `context_ref` still awaits NG-RAN Release
     /// Responses.
     pub fn broadcast_releasing(&self, context_ref: u64) -> bool {
@@ -2199,6 +2221,18 @@ pub(crate) async fn post_callback(
     parts: &[(String, Vec<u8>)],
     what: &str,
 ) -> Option<u16> {
+    let answer = send_callback(callback, callback_uri, body, parts, what).await;
+    answer.map(|r| r.status)
+}
+
+/// [`post_callback`], with the whole answer.
+pub(crate) async fn send_callback(
+    callback: nextgcore_sbi::callback::Callback,
+    callback_uri: &str,
+    body: &Value,
+    parts: &[(String, Vec<u8>)],
+    what: &str,
+) -> Option<nextgcore_sbi::message::SbiResponse> {
     use nextgcore_sbi::message::SbiPart;
     let redacted = nextgcore_sbi::log_redact::redact_last_segment(callback_uri);
     let Some((host, port, path)) = crate::namf_server::parse_http_uri(callback_uri) else {
@@ -2229,7 +2263,7 @@ pub(crate) async fn post_callback(
             } else {
                 log::warn!("{what} to {redacted} returned {}", resp.status);
             }
-            Some(resp.status)
+            Some(resp)
         }
         Err(e) => {
             log::warn!("{what} to {redacted} failed: {e}");
