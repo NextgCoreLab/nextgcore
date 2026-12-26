@@ -232,6 +232,8 @@ case "$*" in
   *"peer.pl pdr-order verify-upf") tell pdr-order "ping=yes behind=yes before=no removed=yes rest=no forwards=yes none=no unknown=1" ;;
   *"peer.pl zero-quota verify-upf") tell zero-quota "ping=yes stopped=yes trigger=000200 after=yes" ;;
   *"peer.pl n4mb verify-upf") tell n4mb "sent=3 got=3 errors=0" ;;
+  *"peer.pl smf-tunnel verify-upf")
+    tell smf-tunnel "bare=73:0100000004 interface=73:000006 solicitation=501 foreign=none spoofed=1 answer=101 qfi=9 passed=25 limited=75" ;;
   *"peer.pl report-refused verify-upf") tell report-refused "first=332 second=664 deleted=65 refused=2 unknown=1" ;;
   *"peer.pl dl-buffer verify-upf")
     tell dl-buffer "ping=yes+yes reports=5,9 idle=0 flushed=5:2,9:2 bytes=136 counted=136"
@@ -283,6 +285,7 @@ run() { # NAME CASE [FAULT]
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
 CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies pdr-order zero-quota n4mb"
+CASES+=" smf-tunnel"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 all="$(wc -w <<<"${CASES}" | xargs)"
 f=0
@@ -344,6 +347,14 @@ zero-quota zero-quota|stopped=yes|stopped=no
 zero-quota zero-quota|trigger=000200|trigger=none
 zero-quota zero-quota|after=yes|after=no
 n4mb n4mb|got=3 errors=0|got=0 errors=3
+smf-tunnel smf-tunnel|bare=73:0100000004|bare=1:none
+smf-tunnel smf-tunnel|interface=73:000006|interface=1:none
+smf-tunnel smf-tunnel|solicitation=501|solicitation=none
+smf-tunnel smf-tunnel|foreign=none spoofed=1|foreign=501 spoofed=0
+smf-tunnel smf-tunnel|answer=101 qfi=9|answer=none qfi=none
+smf-tunnel smf-tunnel|qfi=9|qfi=none
+smf-tunnel smf-tunnel|passed=25 limited=75|passed=100 limited=0
+smf-tunnel smf-tunnel|limited=75|limited=none
 report-refused report-refused|second=664|second=332
 report-refused report-refused|second=664|second=none
 report-refused report-refused|deleted=65|deleted=1

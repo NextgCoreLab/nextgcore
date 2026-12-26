@@ -558,9 +558,8 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                         .as_ref()
                         .filter(|f| !f.ch && f.teid != 0)
                         .filter(|f| {
-                            p.pdi.source_interface == data_plane::SRC_INTF_CORE
-                                || (p.pdi.source_interface == data_plane::SRC_INTF_ACCESS
-                                    && f.teid != ul_teid)
+                            p.pdi.source_interface != data_plane::SRC_INTF_ACCESS
+                                || f.teid != ul_teid
                         })
                     {
                         tunnels.insert(p.pdr_id, f.teid);

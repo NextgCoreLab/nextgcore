@@ -1592,7 +1592,8 @@ fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
     // Source Interface (mandatory)
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::SOURCE_INTERFACE) {
         if !ie.value.is_empty() {
-            pdi.source_interface = ie.value[0];
+            // Bits 5 to 8 are spare (§8.2.2).
+            pdi.source_interface = ie.value[0] & 0x0F;
         }
     }
 
@@ -1772,7 +1773,7 @@ fn parse_forwarding_parameters(data: &[u8]) -> Result<ParsedForwardingParameters
     // Destination Interface
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::DESTINATION_INTERFACE) {
         if !ie.value.is_empty() {
-            fp.destination_interface = ie.value[0];
+            fp.destination_interface = ie.value[0] & 0x0F;
         }
     }
 
@@ -1832,7 +1833,7 @@ pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
         let fp = ParsedIe::parse_all(&ie.value);
         if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::DESTINATION_INTERFACE) {
             let v = ie.value.first().ok_or("Destination Interface is empty")?;
-            far.destination_interface = Some(*v);
+            far.destination_interface = Some(*v & 0x0F);
         }
         if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::OUTER_HEADER_CREATION) {
             far.outer_header_creation = Some(if ie.value.is_empty() {
