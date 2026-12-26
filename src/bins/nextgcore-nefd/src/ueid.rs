@@ -61,9 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
-use nextgcore_sbi::server::{
-    send_bad_request, send_error, send_method_not_allowed, send_not_found,
-};
+use nextgcore_sbi::server::{send_bad_request, send_method_not_allowed, send_not_found};
 
 /// The demo key, as written under `demo:`.
 pub const DEMO_KEY: &str = "d445a-fl-t8";
@@ -339,7 +337,7 @@ pub async fn retrieve(state: &UeIdState, request: &SbiRequest) -> SbiResponse {
                 DEMO_KEY,
                 "ueid refused: {refusal:?}; no identity returned"
             );
-            let response = refusal.into_response();
+            let response = crate::northbound_token::for_the_caller(refusal).into_response();
             let counter = match response.status {
                 401 => &UNAUTHORIZED,
                 403 => &FORBIDDEN,
@@ -399,7 +397,7 @@ pub async fn retrieve(state: &UeIdState, request: &SbiRequest) -> SbiResponse {
         Lookup::Unavailable(why) => {
             return problem(
                 &UNAVAILABLE,
-                send_error(503, "Service Unavailable", &why, None),
+                crate::producer_unavailable("UE ID retrieval", &why),
             )
         }
     };
@@ -424,7 +422,7 @@ pub async fn retrieve(state: &UeIdState, request: &SbiRequest) -> SbiResponse {
         Lookup::Unavailable(why) => {
             return problem(
                 &UNAVAILABLE,
-                send_error(503, "Service Unavailable", &why, None),
+                crate::producer_unavailable("UE ID retrieval", &why),
             )
         }
     };
@@ -802,6 +800,34 @@ mod tests {
                     "{ip}: a 404 names no identity: {text}"
                 );
             }
+        });
+    }
+
+    /// #3606: the BSF, the UDM or the NRF does not answer. The AF is told nothing about them.
+    #[test]
+    fn an_af_is_not_told_which_function_is_missing_3606() {
+        runtime().block_on(async {
+            let (_b, bsf_uri, _) = stub(bsf).await;
+            let (_u, udm_uri, _) = stub(udm).await;
+            let port = nextgcore_sbi::test_support::refused_port();
+            let dead = format!("http://127.0.0.1:{port}");
+            let t = token(&signing_key(), "NEF", SERVICE_NAME);
+            for (bsf_at, udm_at) in [(&dead, &udm_uri), (&bsf_uri, &dead)] {
+                let st = state(bsf_at, udm_at).await;
+                let refused = retrieve(&st, &request(IP, Some(&t))).await;
+                assert_eq!(refused.status, 503, "BSF {bsf_at}, UDM {udm_at}");
+                crate::assert_shows_nothing_internal(&refused);
+            }
+            let st = UeIdState {
+                bsf_uri,
+                udm_uri: Some(udm_uri),
+                jwks: nextgcore_sbi::oauth::JwksCache::for_nrf(&dead),
+            };
+            let refused = retrieve(&st, &request(IP, Some(&t))).await;
+            assert_eq!(refused.status, 503, "no keys");
+            let says = body(&refused)["detail"].clone();
+            assert_eq!(says, "the access token cannot be verified at present");
+            crate::assert_shows_nothing_internal(&refused);
         });
     }
 

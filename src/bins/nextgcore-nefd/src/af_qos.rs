@@ -605,15 +605,7 @@ impl Failure {
                 }
             }
             Self::Gone => not_found(),
-            Self::Unavailable(why) => {
-                log::warn!("AS session with QoS: {why}");
-                send_error(
-                    503,
-                    "Service Unavailable",
-                    "the network function in charge cannot be reached",
-                    None,
-                )
-            }
+            Self::Unavailable(why) => crate::producer_unavailable("AS session with QoS", &why),
         }
     }
 

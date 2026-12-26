@@ -624,6 +624,7 @@ fn a_leg_that_fails_takes_the_others_with_it() {
         let refused = send("nwdaf", "POST", COLLECTION, Some(&body)).await;
         assert_eq!(refused.status, 500);
         assert_eq!(json_of(&refused)["cause"], "SUBSCRIPTION_NOT_ESTABLISHED");
+        crate::assert_shows_nothing_internal(&refused);
         assert_eq!((peer.deletes().len(), stored()), (2, 0));
     });
 }
@@ -740,6 +741,7 @@ fn a_put_that_a_producer_does_not_extend_changes_nothing() {
         later["eventsRepInfo"] = until(200);
         let refused = send("nwdaf", "PUT", &uri, Some(&later)).await;
         assert_eq!(refused.status, 503);
+        crate::assert_shows_nothing_internal(&refused);
         assert_eq!(json_of(&send("nwdaf", "GET", &uri, None).await), body);
         let left = legs(&uri);
         assert_eq!((left.len(), left[0].expires_at), (1, Some(now + 100)));

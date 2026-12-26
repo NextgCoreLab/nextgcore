@@ -646,7 +646,10 @@ async fn replace(id: &str, request: &SbiRequest) -> SbiResponse {
     let task = crate::spawn_detached(async move { replace_accepted(&id, wanted, caller).await });
     match task.await {
         Ok(response) => response,
-        Err(e) => send_internal_error(&format!("the update failed: {e}")),
+        Err(e) => {
+            log::error!("Nnef_EventExposure: the update failed: {e}");
+            send_internal_error("the request could not be completed")
+        }
     }
 }
 
@@ -769,10 +772,8 @@ async fn extend(legs: Vec<NefMonitoringSubscription>) -> Result<(), SbiResponse>
     if done == n {
         return Ok(());
     }
-    Err(crate::SouthboundOutcome::failure_response(
-        true,
-        "a producer did not take the new monDur",
-    ))
+    log::warn!("Nnef_EventExposure: {done} of {n} producers took the new monDur");
+    Err(crate::SouthboundOutcome::failure_response(true))
 }
 
 /// The bounds of a pass over the producers of one subscription.
