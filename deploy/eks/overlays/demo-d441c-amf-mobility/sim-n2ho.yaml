@@ -29,7 +29,6 @@ data:
     link_ip: 0.0.0.0
     ngap_ip: 0.0.0.0
     gtp_ip: 0.0.0.0
-    ignore_stream_ids: false
     upf_addr: upf.nextg-system.svc.cluster.local
     upf_port: 2152
     sim_position: { x: 0, y: 0, z: 0 }
