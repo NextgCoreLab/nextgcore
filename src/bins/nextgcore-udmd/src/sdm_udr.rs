@@ -5297,4 +5297,84 @@ mod tests {
         assert_eq!(the_leg().monitored, leg_resources(supi));
         clear_legs();
     }
+
+    /// #2979: the UDR lost its data. On its notification, sent to the callback of this UDM's
+    /// NF profile, the UDM makes its subscription at the UDR again and tells the AMF that
+    /// asks for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_udm_restores_after_a_data_loss_at_the_udr_2979() {
+        use nextgcore_sbi::callback::Callback;
+        use nextgcore_sbi::test_support::restoration_peers::{RestorationPeers, Subscribes};
+        use nextgcore_udrd::data_store::deliver_notification;
+
+        let (_udr, udr_base, udr) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm_base) = udm_server().await;
+        set_notify_base(None);
+        let profile = crate::data_restoration::subscribed(json!({}));
+        assert_eq!(profile, json!({}), "no address, no subscription");
+        set_notify_base(Some(udm_base.clone()));
+        sdm_subscribe("imsi-001010000002979", "http://127.0.0.1:1/cb").await;
+        let made = |udr: &Mutex<UdrState>| udr.lock().expect("udr").made;
+        assert_eq!(made(&udr), 1);
+
+        let peers = RestorationPeers::start(&[
+            ("AMF", "amf-1", Subscribes::InTheProfile),
+            ("SMF", "smf-1", Subscribes::Not),
+            ("PCF", "pcf-1", Subscribes::InTheProfile),
+        ])
+        .await;
+        let sbi = nextgcore_sbi::context::global_context();
+        sbi.set_nrf_uri(peers.uri.clone()).await;
+
+        let profile = crate::data_restoration::subscribed(json!({"nfType": "UDM"}));
+        let subscription = &profile["defaultNotificationSubscriptions"][0];
+        assert_eq!(
+            subscription["notificationType"],
+            "DATA_RESTORATION_NOTIFICATION"
+        );
+        let uri = subscription["callbackUri"].as_str().expect("callbackUri");
+        assert!(uri.starts_with(&udm_base), "at the address of this UDM");
+        let restoration = Callback::NUDR_DATA_RESTORATION;
+        let tell = |uri: String, body: Value| async move {
+            deliver_notification(restoration, &uri, &body).await
+        };
+
+        // Refused, or without a data loss: nothing is done.
+        let lost = json!({"supiRanges": [{"start": "001010000000000", "end": "001010000009999"}],
+            "lastReplicationTime": "2026-12-26T00:00:00Z", "udrGroupId": "group-1"});
+        assert_eq!(tell(format!("{uri}0"), lost.clone()).await, Ok(404));
+        assert_eq!(tell(uri.to_string(), json!([])).await, Ok(400));
+        let moved = json!({"udrRediscoveryInd": true, "noResynchronizationRequired": true});
+        assert_eq!(tell(uri.to_string(), moved).await, Ok(204));
+        assert_eq!(peers.discoveries(), 0);
+        assert_eq!(made(&udr), 1);
+
+        let lost_leg = "/nudr-dr/v2/subscription-data/subs-to-notify/77";
+        let dropped = lost_leg.to_string();
+        udr.lock().expect("udr").dropped.insert(dropped);
+        assert_eq!(tell(uri.to_string(), lost.clone()).await, Ok(204));
+        for _ in 0..500 {
+            if !peers.told().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(made(&udr), 2, "the lost subscription is made again");
+        let told = peers.told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].consumer, "amf-1");
+        assert_eq!(told[0].callback, "Nudm_UECM_dataRestorationNotification");
+        let mut forwarded = lost;
+        forwarded
+            .as_object_mut()
+            .expect("object")
+            .remove("udrGroupId");
+        assert_eq!(told[0].body, forwarded, "what the UDM's type has too");
+
+        sbi.clear_nrf_uri().await;
+        set_notify_base(None);
+        clear_legs();
+    }
 }

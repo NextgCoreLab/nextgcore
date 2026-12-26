@@ -704,6 +704,13 @@ async fn main() -> Result<()> {
             if !wait_for_store || store_open::open_until(&db_uri, &shutdown).await {
                 nextgcore_metrics::nf::set_ready(true);
                 register(host, port, sbi_scheme).await;
+                // #2979: when the listener runs, as a consumer comes back at once.
+                if let Some(loss) = nextgcore_udrd::data_store::store().lost() {
+                    tokio::spawn(nextgcore_udrd::data_restoration::tell_consumers(
+                        loss,
+                        UDR_INFO.get(),
+                    ));
+                }
                 log::info!("NextGCore UDR ready");
             }
         }

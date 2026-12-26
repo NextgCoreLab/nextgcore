@@ -932,6 +932,15 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
                     .is_some_and(|supi| crate::sdm_udr::token_matches(supi, cb.token))
             },
         ),
+        // #2979: the UDR's DataRestorationNotification.
+        nextgcore_sbi::server::OAuth2CallbackExemption::new(
+            "POST",
+            format!(
+                "/nudm-callback/v1/{}/{{token}}",
+                crate::data_restoration::SEGMENT
+            ),
+            |cb| crate::data_restoration::token_matches(cb.token),
+        ),
     ]
 }
 
@@ -1324,6 +1333,12 @@ async fn route_nudm_callback(
             crate::sdm_udr::handle_udr_data_change(supi, token, request).await
         }
         ([_, "v1", _, crate::sdm_udr::UDR_DATA_CHANGE_SEGMENT, _], _) => {
+            unmatched(Some(&["POST"]), method, uri)
+        }
+        ([_, "v1", crate::data_restoration::SEGMENT, token], "POST") => {
+            crate::data_restoration::handle(token, request)
+        }
+        ([_, "v1", crate::data_restoration::SEGMENT, _], _) => {
             unmatched(Some(&["POST"]), method, uri)
         }
         _ => unmatched(None, method, uri),
@@ -5048,7 +5063,13 @@ fn build_udm_nf_profile(
         .read()
         .map(|ctx| ctx.nf_profile_config())
         .unwrap_or_default();
-    crate::sbi_path::build_udm_nf_profile(nf_instance_id, sbi_addr, sbi_port, scheme, &config)
+    crate::data_restoration::subscribed(crate::sbi_path::build_udm_nf_profile(
+        nf_instance_id,
+        sbi_addr,
+        sbi_port,
+        scheme,
+        &config,
+    ))
 }
 
 pub(crate) async fn register_with_nrf_id(
