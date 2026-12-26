@@ -575,7 +575,9 @@ pub(crate) async fn state_lock() -> tokio::sync::MutexGuard<'static, ()> {
 /// one), durably, before the caller answers: one appended line, so the cost is
 /// the size of these records, whatever the size of the state (#1896). When the
 /// log is due, it is compacted after the write. A compaction that fails is
-/// logged: the write itself is already durable. The caller holds [`STATE_LOCK`]
+/// logged: the write itself is already durable. An append that fails, for example
+/// because the file was removed, is made good by writing the whole state anew; only
+/// when that fails too is it an error (#2978). The caller holds [`STATE_LOCK`]
 /// (`_held`) across the change and this write.
 pub(crate) async fn persist_locked(
     _held: &tokio::sync::MutexGuard<'static, ()>,
@@ -586,25 +588,31 @@ pub(crate) async fn persist_locked(
     };
     let ops: Vec<Value> = recs.iter().map(|r| record_op(*r)).collect();
     let writer = log.clone();
-    let due = tokio::task::spawn_blocking(move || {
+    let appended = tokio::task::spawn_blocking(move || {
         writer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .append(&ops)
     })
     .await
-    .map_err(|e| format!("state write task: {e}"))??;
-    if due {
-        let all = all_ops();
-        let compacted = tokio::task::spawn_blocking(move || {
-            log.lock().unwrap_or_else(|e| e.into_inner()).compact(&all)
-        })
-        .await
-        .map_err(|e| format!("compaction task: {e}"))
-        .and_then(|r| r);
-        if let Err(e) = compacted {
-            log::warn!("UDM state log not compacted: {e}");
-        }
+    .map_err(|e| format!("state write task: {e}"))
+    .and_then(|r| r);
+    if matches!(appended, Ok(false)) {
+        return Ok(());
+    }
+    // Memory has the change already, so the whole state has it too.
+    let all = all_ops();
+    let compacted = tokio::task::spawn_blocking(move || {
+        log.lock().unwrap_or_else(|e| e.into_inner()).compact(&all)
+    })
+    .await
+    .map_err(|e| format!("compaction task: {e}"))
+    .and_then(|r| r);
+    match (appended, compacted) {
+        (Ok(_), Ok(())) => {}
+        (Ok(_), Err(e)) => log::warn!("UDM state log not compacted: {e}"),
+        (Err(e), Ok(())) => log::warn!("UDM state log written anew, after: {e}"),
+        (Err(e), Err(again)) => return Err(format!("{e}; written anew: {again}")),
     }
     Ok(())
 }
@@ -3256,6 +3264,40 @@ mod tests {
             "re-pointed, same token"
         );
         clear_legs();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2978: the state file is removed between two changes. The append of the second
+    /// one fails, so the whole state is written anew: the change is accepted, and a
+    /// restart has both.
+    #[tokio::test]
+    async fn a_removed_state_file_is_written_anew_2978() {
+        let (_udr, udr_base, _udr_state) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        let path = temp_state_path("2978-removed");
+        init_state(Some(path.clone())).await.expect("state file");
+        let supi = "imsi-001010000029781";
+        let first = sdm_subscribe(supi, "http://127.0.0.1:9/cb/sdm-notify/a").await;
+        std::fs::remove_file(&path).expect("rm");
+        let second = sdm_subscribe(supi, "http://127.0.0.1:9/cb/sdm-notify/b").await;
+
+        crash().await;
+        let ops = match nextgcore_core::state_log::StateLog::open(&path)
+            .expect("opens")
+            .1
+        {
+            nextgcore_core::state_log::Opened::Log { ops, .. } => ops,
+            nextgcore_core::state_log::Opened::Legacy(_) => panic!("written as a log"),
+        };
+        let persisted = replay(ops).expect("replays");
+        for id in [&first, &second] {
+            assert!(
+                persisted.sdm_subscriptions.iter().any(|s| &s.id == id),
+                "{id} is in the file"
+            );
+        }
+        clear_legs();
+        init_state(None).await.expect("memory-only");
         let _ = std::fs::remove_file(&path);
     }
 
