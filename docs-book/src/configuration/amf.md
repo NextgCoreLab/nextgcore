@@ -287,6 +287,14 @@ amfd reads the shared `demo:` block at the root of its config file (nextgsim#458
 
 When a demo is active, amfd logs `WARN DEMO MODE ACTIVE: <key>=<mode>` and exports `nextg_demo_enabled{demo,mode} 1` on `/metrics`. The demo switches only by config plus restart.
 
+## SMF selection
+
+A new PDU session goes to an SMF that serves its S-NSSAI, DNN and TAI (TS 23.501 §6.3.2). The AMF reads this from the NF profile: `smfInfo` and `smfInfoList`, or, for an SMF without them, `sNssais` and `perPlmnSnssaiList`. An SMF whose profile has none of them serves every session. Among several, the priority of the profile decides, then that of the `SmfInfo`. When the AMF knows no such SMF it asks the NRF with `snssais`, `dnn` and `tai`.
+
+When SMFs are known, none serves the session and the NRF has none that does, the AMF sends the UE its request back at once with 5GMM cause #91 (the DNN is not supported in the slice) or #90. No other SMF gets the session. When the NRF does not answer, the AMF tries again for up to 12 seconds, as for an SMF that cannot be reached. An emergency PDU session goes to any SMF in that case. `SMF_SBI_ADDR` and `SMF_SBI_PORT` are used only when no SMF is known.
+
+A deployment with one SMF whose profile states no slices works as before, and so does one without an NRF, with `SMF_SBI_ADDR` and `SMF_SBI_PORT`. An smfd with `SMF_PGW_FQDN` set needs its other slices in [`smf.served_slices`](./smf.md): without them it is selected for the EPS interworking slice only.
+
 ## Unauthenticated emergency service
 
 > **Set this key deliberately.** `amf.emergency.allow_unauthenticated` decides whether an emergency call connects when the AMF cannot authenticate the caller. In some jurisdictions the answer is legally mandatory; in others the feature is forbidden. The shipped default is `true`, and it is not the right value everywhere.

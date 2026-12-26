@@ -1,0 +1,228 @@
+//! #2813: a new PDU session goes to an SMF that serves its S-NSSAI, DNN and TAI (TS 23.501
+//! §6.3.2), and to none when no SMF does (TS 24.501 §5.4.5.3.1 e)).
+
+use super::handler_tests::{
+    decode_sent, scripted_create_smf, sets_up, settle_establishments, ue_ready_for_sessions,
+    SeededSmfs, Sent,
+};
+use super::*;
+use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+use nextgcore_sbi::types::{NfType, SbiServiceType};
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering::SeqCst;
+
+const ASSOC: u64 = super::handler_tests::ASSOC;
+const SLICE_2: SNssai = SNssai { sst: 2, sd: None };
+
+async fn known(id: &str, port: u16, smf_info: Value) {
+    known_with(id, port, 0, Some(json!({ "smfInfo": smf_info }))).await;
+}
+
+/// `priority`: the lower, the earlier it is taken.
+async fn known_with(id: &str, port: u16, priority: u16, of_profile: Option<Value>) {
+    let mut smf = NfInstance::new(id, NfType::Smf);
+    smf.ipv4_addresses = vec!["127.0.0.1".to_string()];
+    smf.priority = priority;
+    smf.smf_info = of_profile;
+    let mut service = NfService::new("nsmf-pdusession", SbiServiceType::NsmfPdusession);
+    service.port = port;
+    smf.add_service(service);
+    global_context().add_nf_instance(smf).await;
+}
+
+/// Serves `dnn` in the slice `sst`, in the tracking area `tac`.
+fn serving(sst: u8, dnn: &str, tac: &str) -> Value {
+    json!({
+        "sNssaiSmfInfoList": [{ "sNssai": { "sst": sst }, "dnnSmfInfoList": [{ "dnn": dnn }] }],
+        "taiList": [{ "plmnId": { "mcc": "999", "mnc": "70" }, "tac": tac }],
+    })
+}
+
+/// A UE in TAC 1 asks for PSI 5 on `slice` and `dnn`, with `request_type`.
+async fn asks(
+    server: &mut NgapServer,
+    (ue, ran): (u64, u32),
+    slice: &SNssai,
+    dnn: &str,
+    request_type: Option<u8>,
+) {
+    ue_ready_for_sessions(server, ue, ran);
+    server.ue_auth_state.with_mut(ue, |s| {
+        s.amf_ue.allowed_nssai = vec![SNssai { sst: 1, sd: None }, SLICE_2];
+        s.amf_ue.nr_tai.plmn_id = PlmnId::new("999", "70");
+        s.amf_ue.nr_tai.tac = 1;
+    });
+    server.ul_named_slices.insert((ue, 5), slice.clone());
+    if let Some(kind) = request_type {
+        server.ul_request_types.insert((ue, 5), kind);
+    }
+    let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
+    server
+        .handle_5gsm_message(ASSOC, ue, ran, &request, Some(dnn))
+        .await
+        .expect("handled");
+    settle_establishments(server).await;
+}
+
+/// The UE got its request back with #91 and a back-off timer of 32 to 62 s, or with #90 and no
+/// timer: the octets after the PDU session ID (TS 24.501 §8.2.11).
+fn assert_refused(server: &mut NgapServer, cause: u8, what: &str) {
+    let sent = take_sent_ngap(server);
+    let [(_, answer)] = &sent[..] else {
+        panic!("{what}: one answer, not {}", sent.len());
+    };
+    let Sent::DownlinkNas { nas_pdu, .. } = decode_sent(answer) else {
+        panic!("{what}: a DL NAS TRANSPORT");
+    };
+    let mut request = vec![0x7E, 0, 0x68, 1, 0, 6];
+    request.extend_from_slice(&[0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF]);
+    let (echo, rest) = nas_pdu[7..].split_at(request.len());
+    assert_eq!(echo, request, "{what}");
+    match rest {
+        [0x12, 5, 0x58, 90] => assert_eq!(cause, 90, "{what}"),
+        [0x12, 5, 0x58, 91, 0x37, 1, timer] => {
+            assert_eq!(cause, 91, "{what}");
+            // Unit 2 s, value 16 to 31.
+            assert!((0x70..=0x7F).contains(timer), "{what}: {timer:#04x}");
+        }
+        _ => panic!("{what}: {rest:02x?}"),
+    }
+    assert!(server.pending_establishments.is_empty(), "{what}");
+}
+
+/// Each SMF gets the sessions it serves, and no other. A session that none serves is refused
+/// at once: with #91 when the DNN is what is missing, else with #90.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_goes_to_the_smf_that_serves_it_2813() {
+    let (_a, a, of_a) = scripted_create_smf(Vec::new()).await;
+    let (_b, b, of_b) = scripted_create_smf(Vec::new()).await;
+    let (_c, c, of_c) = scripted_create_smf(Vec::new()).await;
+    let _env = super::SmfEnvGuard::acquire(a).await;
+    let _seeded = SeededSmfs {
+        ids: &["smf-2813-a", "smf-2813-b", "smf-2813-c"],
+        held_down: ("127.0.0.1", a),
+    };
+    known("smf-2813-a", a, serving(1, "internet", "000001")).await;
+    known("smf-2813-b", b, serving(2, "ims", "000001")).await;
+    known("smf-2813-c", c, serving(2, "xr", "000002")).await;
+    let mut server = capturing_ngap_server().await;
+    let slice_1 = SNssai { sst: 1, sd: None };
+    let creates = || [of_a.load(SeqCst), of_b.load(SeqCst), of_c.load(SeqCst)];
+
+    let served = [
+        (&slice_1, "internet", [1, 0, 0]),
+        (&SLICE_2, "ims", [1, 1, 0]),
+        (&slice_1, "Internet", [2, 1, 0]),
+    ];
+    for (n, (slice, dnn, expected)) in (0u32..).zip(served) {
+        let (ue, ran) = (28_130_001 + u64::from(n), 281_301 + n);
+        asks(&mut server, (ue, ran), slice, dnn, None).await;
+        assert_eq!(creates(), expected, "{dnn} in {slice:?}");
+        assert!(sets_up(&take_sent_ngap(&mut server), 5), "{dnn}");
+        server.forget_ue(ue);
+    }
+
+    let refused = [
+        (SNssai { sst: 1, sd: None }, "ims", 91),
+        // The one of the area does not have it, and the one that has it is in another area.
+        (SLICE_2, "xr", 91),
+        (SNssai { sst: 3, sd: None }, "internet", 90),
+    ];
+    for (n, (slice, dnn, cause)) in (10u32..).zip(refused) {
+        let (ue, ran) = (28_130_001 + u64::from(n), 281_301 + n);
+        asks(&mut server, (ue, ran), &slice, dnn, None).await;
+        assert_eq!(creates(), [2, 1, 0], "{dnn}: no SMF is asked");
+        assert_refused(&mut server, cause, dnn);
+        server.forget_ue(ue);
+    }
+
+    // The SMF of the area is gone. The other one of the slice is in another area: no #91.
+    global_context().remove_nf_instance("smf-2813-b").await;
+    let ue = 28_130_015;
+    asks(&mut server, (ue, 281_315), &SLICE_2, "xr", None).await;
+    assert_refused(&mut server, 90, "no SMF for the TAI");
+    server.forget_ue(ue);
+}
+
+/// The only SMF of a DNN deregisters: the UE is refused with a back-off timer. After the SMF
+/// is back the same request gets its session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dnn_is_served_again_when_its_smf_is_back_2813() {
+    let (_a, a, of_a) = scripted_create_smf(Vec::new()).await;
+    let (_b, b, of_b) = scripted_create_smf(Vec::new()).await;
+    let _env = super::SmfEnvGuard::acquire(a).await;
+    let _seeded = SeededSmfs {
+        ids: &["smf-2813-r", "smf-2813-s"],
+        held_down: ("127.0.0.1", a),
+    };
+    known("smf-2813-r", a, serving(1, "ims", "000001")).await;
+    known("smf-2813-s", b, serving(1, "internet", "000001")).await;
+    let mut server = capturing_ngap_server().await;
+    let (ue, slice) = ((28_130_031, 281_331), SNssai { sst: 1, sd: None });
+
+    global_context().remove_nf_instance("smf-2813-r").await;
+    asks(&mut server, ue, &slice, "ims", None).await;
+    assert_refused(&mut server, 91, "its SMF is gone");
+
+    known("smf-2813-r", a, serving(1, "ims", "000001")).await;
+    asks(&mut server, ue, &slice, "ims", None).await;
+    assert!(sets_up(&take_sent_ngap(&mut server), 5));
+    assert_eq!([of_a.load(SeqCst), of_b.load(SeqCst)], [1, 0]);
+    server.forget_ue(ue.0);
+}
+
+/// An emergency session goes to an SMF that serves its slice and DNN, then to one without an
+/// `SmfInfo`, and only then to any other. A normal session never gets that last one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emergency_session_goes_to_any_smf_last_2813() {
+    let (_a, a, of_a) = scripted_create_smf(Vec::new()).await;
+    let (_b, b, of_b) = scripted_create_smf(Vec::new()).await;
+    let (_c, c, of_c) = scripted_create_smf(Vec::new()).await;
+    let _env = super::SmfEnvGuard::acquire(a).await;
+    let _seeded = SeededSmfs {
+        ids: &["smf-2813-sos", "smf-2813-plain", "smf-2813-iot"],
+        held_down: ("127.0.0.1", a),
+    };
+    // In the reverse order of their priority. The one without an SmfInfo is of another slice.
+    let sos = json!({ "smfInfo": serving(1, "sos", "000001") });
+    known_with("smf-2813-sos", a, 3, Some(sos)).await;
+    let plain = json!({ "sNssais": [{ "sst": 9 }] });
+    known_with("smf-2813-plain", b, 2, Some(plain)).await;
+    let iot = json!({ "smfInfo": serving(9, "iot", "000009") });
+    known_with("smf-2813-iot", c, 1, Some(iot)).await;
+    let mut server = capturing_ngap_server().await;
+    let kind = Some(REQUEST_TYPE_INITIAL_EMERGENCY_REQUEST);
+    let slice = SNssai { sst: 1, sd: None };
+    let steps = [
+        ("smf-2813-sos", [1, 0, 0]),
+        ("smf-2813-plain", [1, 1, 0]),
+        ("smf-2813-iot", [1, 1, 1]),
+    ];
+    for (n, (id, expected)) in (0u32..).zip(steps) {
+        let (ue, ran) = (28_130_021 + u64::from(n), 281_321 + n);
+        asks(&mut server, (ue, ran), &slice, "sos", kind).await;
+        let creates = [of_a.load(SeqCst), of_b.load(SeqCst), of_c.load(SeqCst)];
+        assert_eq!(creates, expected, "{id}");
+        assert!(sets_up(&take_sent_ngap(&mut server), 5), "{id}");
+        server.forget_ue(ue);
+        if id != "smf-2813-iot" {
+            global_context().remove_nf_instance(id).await;
+        }
+    }
+
+    let ue = 28_130_025;
+    asks(&mut server, (ue, 281_325), &slice, "sos", None).await;
+    assert_refused(&mut server, 90, "a normal session");
+    assert_eq!(of_c.load(SeqCst), 1);
+    server.forget_ue(ue);
+
+    // One without an SmfInfo that serves everything, and a better priority than the one that
+    // names the emergency DNN.
+    let sos = json!({ "smfInfo": serving(1, "sos", "000001") });
+    known_with("smf-2813-sos", a, 3, Some(sos)).await;
+    known_with("smf-2813-plain", b, 2, None).await;
+    let ue = 28_130_026;
+    asks(&mut server, (ue, 281_326), &slice, "sos", kind).await;
+    assert_eq!([of_a.load(SeqCst), of_b.load(SeqCst)], [2, 1]);
+    server.forget_ue(ue);
+}

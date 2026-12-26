@@ -235,6 +235,7 @@ impl NgapServer {
             ran_ue_ngap_id,
             sm_pdu,
             GmmCause::RestrictedServiceArea,
+            None,
             ": the UE is in a non-allowed area",
         )
         .await?;

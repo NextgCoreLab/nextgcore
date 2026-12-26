@@ -1885,7 +1885,7 @@ async fn an_establishment_with_no_smf_back_in_the_window_gets_payload_not_forwar
 /// script is created (201, `smContextRef` "est-1101"). The error bodies are
 /// SmContextCreateErrors. Returns the server, its port
 /// and the number of creates it saw. Keep the server alive.
-async fn scripted_create_smf(
+pub(super) async fn scripted_create_smf(
     script: Vec<(u16, Option<&'static str>)>,
 ) -> (
     nextgcore_sbi::server::SbiServer,
@@ -1942,7 +1942,7 @@ async fn scripted_create_smf(
 }
 
 /// Whether a PDU SESSION RESOURCE SETUP REQUEST for `psi` is among `sent`.
-fn sets_up(sent: &[(u64, Vec<u8>)], psi: u8) -> bool {
+pub(super) fn sets_up(sent: &[(u64, Vec<u8>)], psi: u8) -> bool {
     sent.iter().any(|(_, p)| {
         matches!(decode_sent(p), Sent::SetupRequest { items, .. }
             if items.first().map(|i| i.psi) == Some(psi))
@@ -2089,9 +2089,9 @@ async fn a_504_with_another_cause_is_still_rejected_26() {
 /// another test's SMF next. The cache removal is async, so
 /// it runs on a fresh runtime of its own on a scoped thread: a panicking test drops
 /// this while its own runtime is unwinding.
-struct SeededSmfs {
-    ids: &'static [&'static str],
-    held_down: (&'static str, u16),
+pub(super) struct SeededSmfs {
+    pub(super) ids: &'static [&'static str],
+    pub(super) held_down: (&'static str, u16),
 }
 
 impl Drop for SeededSmfs {

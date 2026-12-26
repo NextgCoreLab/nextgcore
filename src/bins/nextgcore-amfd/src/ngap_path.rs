@@ -34,6 +34,7 @@ use crate::ngap_asn1;
 use crate::ngap_handler::{self, time_to_wait, NgapHandlerResult};
 use crate::ngap_sm::NgapFsm;
 use crate::sbi_path::{split_authority, AusfAuthentication, SessionSmf};
+use crate::smf_selection::{SelectedSmf, SessionToServe};
 use crate::timer::{AmfTimerConfigs, AmfTimerId};
 use authentication_result::AuthenticationResult;
 use eap_authentication::EapExchange;
@@ -3456,6 +3457,16 @@ fn establishment_reject_insufficient_resources(psi: u8, pti: u8) -> Vec<u8> {
     let mut reject = vec![0x2E, psi, pti, 0xC3, 0x1A];
     reject.extend_from_slice(&ESTABLISHMENT_REJECT_BACK_OFF);
     reject
+}
+
+/// The back-off timer with 5GMM #91 for a DNN that no SMF serves in the slice now (#2813).
+/// Without one the UE would not ask for the DNN again until it is switched off (TS 24.501
+/// §6.4.1.4.3 b)), also after an SMF for it is back. 32 to 62 s in steps of 2 s, at random, so
+/// that the UEs do not all come back at once.
+fn no_smf_for_dnn_back_off() -> nextgcore_nas::common::types::GprsTimer3 {
+    use nextgcore_nas::common::types::GprsTimer3;
+    let random = uuid::Uuid::new_v4().as_bytes()[0] & 0x0F;
+    GprsTimer3::new(GprsTimer3::UNIT_2_SECONDS, 0x10 | random)
 }
 
 /// What [`NgapServer::take_contextless_ue_id`] found (#758).
@@ -14737,6 +14748,7 @@ impl NgapServer {
                                 ran_ue_ngap_id,
                                 sm_pdu,
                                 cause,
+                                None,
                                 why,
                             )
                             .await;
@@ -16374,12 +16386,14 @@ impl NgapServer {
             ran_ue_ngap_id,
             sm_pdu,
             GmmCause::PayloadWasNotForwarded,
+            None,
             why,
         )
         .await
     }
 
-    /// Send the UE its 5GSM message back with `cause`.
+    /// Send the UE its 5GSM message back with `cause`, and the back-off timer the cause has.
+    #[allow(clippy::too_many_arguments)]
     async fn answer_not_forwarded(
         &mut self,
         association_id: u64,
@@ -16387,6 +16401,7 @@ impl NgapServer {
         ran_ue_ngap_id: u32,
         sm_pdu: &[u8],
         cause: GmmCause,
+        back_off: Option<nextgcore_nas::common::types::GprsTimer3>,
         why: &str,
     ) -> Result<()> {
         let psi = sm_pdu[1];
@@ -16400,7 +16415,7 @@ impl NgapServer {
             crate::gmm_handler::payload_container_type::N1_SM_INFORMATION,
             sm_pdu,
             Some(cause),
-            None,
+            back_off,
         )
         .unwrap_or_default();
         if let Some(protected) = self.protect_nas(amf_ue_ngap_id, &plain) {
@@ -16593,11 +16608,17 @@ impl NgapServer {
         let dnn = p.dnn_override.clone();
         let generation = p.generation;
         let pinned_smf = p.smf.clone();
+        let emergency = is_emergency_request_type(p.request_type);
+        let session = SessionToServe {
+            s_nssai: p.s_nssai.clone(),
+            dnn: p.dnn_override.clone(),
+            tai: state.amf_ue.nr_tai.clone(),
+            non_3gpp: state.amf_ue.access_type == 2,
+        };
         // The session is not in the context yet, so its DNN says nothing.
         let priority = crate::sbi_path::higher_priority(
             state.sbi_priority(),
-            is_emergency_request_type(p.request_type)
-                .then(crate::sbi_path::emergency_message_priority),
+            emergency.then(crate::sbi_path::emergency_message_priority),
         );
         log::info!(
             "UE {amf_ue_ngap_id}: CreateSMContext for PDU session establishment PSI={psi} on \
@@ -16614,29 +16635,31 @@ impl NgapServer {
                 with_priority(priority, async move {
                     // #2058: the emergency session's own SMF (where its instance is now,
                     // #2309), else a selection.
-                    let smf = match pinned_smf {
+                    let selected = match pinned_smf {
                         Some(smf) => {
                             let d = smf.dial().await;
-                            (d.host, d.port)
+                            Ok(SelectedSmf::at((d.host, d.port)))
                         }
-                        None => crate::sbi_path::resolve_nf_endpoint_async(
-                            crate::sbi_path::SbiServiceType::NsmfPdusession,
-                        )
-                        .await
-                        .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777)),
+                        None => crate::smf_selection::select(session, emergency).await,
                     };
-                    let result = crate::sbi_path::call_smf_create_sm_context(
-                        &smf.0,
-                        smf.1,
-                        psi,
-                        sst,
-                        sd,
-                        dnn.as_deref(),
-                        &sm_pdu,
-                        redcap_indication,
-                        &identity,
-                    )
-                    .await;
+                    let (smf, result) = match selected {
+                        Ok(smf) => {
+                            let result = crate::sbi_path::call_smf_create_sm_context(
+                                &smf,
+                                psi,
+                                sst,
+                                sd,
+                                dnn.as_deref(),
+                                &sm_pdu,
+                                redcap_indication,
+                                &identity,
+                            )
+                            .await;
+                            (smf.endpoint, result)
+                        }
+                        // Nothing was sent.
+                        Err(e) => ((String::new(), 0), Err(e)),
+                    };
                     Some(crate::sbi_offload::SbiOutcome::Establishment(
                         EstablishmentAttempt {
                             amf_ue_ngap_id,
@@ -17211,6 +17234,30 @@ impl NgapServer {
                 Ok(())
             }
             (Err(e), Some(p), Some((association_id, ran_ue_ngap_id))) => {
+                if let crate::sbi_path::SbiError::NoSmfServes { dnn } = e {
+                    // To wait would not help: the NRF has no such SMF either (#2813,
+                    // TS 24.501 §5.4.5.3.1 e)). The UE ignores a timer with #90
+                    // (§5.4.5.3.3 g) 6)).
+                    self.pending_establishments.remove(&key);
+                    let (cause, back_off) = match dnn {
+                        true => (
+                            GmmCause::DnnNotSupportedOrNotSubscribedInTheSlice,
+                            Some(no_smf_for_dnn_back_off()),
+                        ),
+                        false => (GmmCause::PayloadWasNotForwarded, None),
+                    };
+                    return self
+                        .answer_not_forwarded(
+                            association_id,
+                            a.amf_ue_ngap_id,
+                            ran_ue_ngap_id,
+                            &p.sm_pdu,
+                            cause,
+                            back_off,
+                            &format!(": {e}"),
+                        )
+                        .await;
+                }
                 let failing_over = smf_failing_over(&e);
                 if failing_over {
                     // #1101: this SMF asked to be replaced. Its endpoint sorts last in
@@ -28443,6 +28490,7 @@ fn gmm_cause_from_sbi_error(err: &crate::sbi_path::SbiError) -> GmmCause {
         | SbiError::Timeout
         | SbiError::GatewayTimeout
         | SbiError::NfInstanceNotFound
+        | SbiError::NoSmfServes { .. }
         | SbiError::ServiceNotFound(_)
         | SbiError::ResponseParseError(_)
         | SbiError::TokenRefused { .. } => GmmCause::PayloadWasNotForwarded,
@@ -29065,6 +29113,7 @@ mod tests {
     mod serving_network_tests;
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
+    mod smf_selection_tests;
     mod transfer_verification_tests;
     mod ue_connection_tests;
     mod ue_context_modification_tests;
