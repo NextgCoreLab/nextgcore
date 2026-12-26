@@ -94,6 +94,9 @@ pub enum AssociationError {
     /// before more arrives. nextgcore patch.
     #[error("no room for the received data")]
     OutOfRoom,
+    /// The owner gave the peer up with [`Association::give_up`]. nextgcore patch.
+    #[error("the peer does not take what it is sent")]
+    NotReading,
 }
 
 /// Events of interest to the application
@@ -112,6 +115,15 @@ pub enum Event {
     Stream(StreamEvent),
     /// One or more application datagrams have been received
     DatagramReceived,
+}
+
+/// What an association has to send and did not send for the first time yet. nextgcore patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    /// Its octets, 256 for each chunk included.
+    pub octets: usize,
+    /// How many chunks left the queue so far: another number means that it moves.
+    pub taken: u64,
 }
 
 /// Whether a received chunk can be stored. nextgcore patch.
@@ -814,6 +826,24 @@ impl Association {
         }
 
         Ok(())
+    }
+
+    /// What waits to be sent, because the peer has no room or did not acknowledge enough.
+    /// nextgcore patch.
+    pub fn waiting(&self) -> Waiting {
+        let queue = &self.pending_queue;
+        Waiting {
+            octets: queue.get_num_bytes() + queue.len() * CHUNK_COST,
+            taken: queue.taken(),
+        }
+    }
+
+    /// End the association because the peer does not take what waits for it, with an ABORT,
+    /// "Out of Resource". nextgcore patch.
+    pub fn give_up(&mut self) {
+        if !self.is_closed() {
+            self.abort(OUT_OF_RESOURCE, Bytes::new(), AssociationError::NotReading);
+        }
     }
 
     /// The association ended other than by a call of `close`: end it and tell the
