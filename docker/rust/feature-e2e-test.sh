@@ -160,15 +160,14 @@ scn_redcap() {
 }
 
 scn_xr() {
-    log_scn "XR 5QI (Rel-18, TS 23.501 5.7.4) — delay-critical GBR flow 5QI 82"
+    log_scn "XR DNN (TS 23.501 5.7.2.7) — the default 5QI is the PCF's, not one from the DNN's name"
     reset_core_baseline
     export FEATURE_UE_CONFIG="$FEATURE_CFG/ue-xr.yaml"
     recreate gnb ue
-    wait_for_log nextgcore-upf "Installed XR QER"
-    assert_log nextgsim-ue   "XR PDU session requested"      "UE requests XR 5QI session"
-    assert_log nextgcore-smf "XR QoS flow bound: 5QI="       "SMF binds XR QoS flow (process_xr_qos_flow_binding)"
-    assert_log nextgcore-smf "PFCP: installing XR QER"       "SMF installs XR GBR QER via PFCP"
-    assert_log nextgcore-upf "Installed XR QER"              "UPF installs XR GBR QER in data plane"
+    wait_for_log nextgcore-smf "5QI=9,"
+    assert_log nextgcore-smf "5QI=9," "SMF sets up the session with the PCF's 5QI"
+    refute_log nextgcore-smf "of the GBR default QoS flow"  "SMF installs no GBR QER the PCF did not ask for"
+    refute_log nextgcore-upf "Installed GBR QER"            "UPF has no GBR QER"
 }
 
 scn_uav_allow() {

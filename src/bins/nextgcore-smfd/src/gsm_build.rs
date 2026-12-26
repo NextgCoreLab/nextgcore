@@ -461,7 +461,7 @@ fn encode_single_qos_flow_description(desc: &QosFlowDescription) -> Vec<u8> {
     //   octet 6: spare | E (bit 7) | number of parameters (6 bits)
     //
     // #475: this used to pack the operation code, E and a 3-bit parameter count into ONE
-    // octet, so every QoS flow description this SMF sent (the XR-flow accept's 0x79 IE)
+    // octet, so every QoS flow description this SMF sent (the accept's 0x79 IE)
     // was two octets of the wrong shape: a conformant UE read the parameter count from the
     // first parameter's identifier.
     buffer.put_u8(desc.identifier & 0x3F);
@@ -2060,7 +2060,7 @@ mod tests {
     /// parameters list, not an invented QCI.
     ///
     /// TS 23.501 Table 5.7.4-1 gives 5QIs 1..=9 the same numeric QCI; there is no
-    /// defined QCI for 5QI 82 (a delay-critical XR value). An MME would *enforce*
+    /// defined QCI for 5QI 82 (a delay-critical GBR one). An MME would *enforce*
     /// whatever QCI it was handed, so guessing one is worse than omitting the
     /// parameter — and the 7-octet minimum length of the IE is exactly this case.
     #[test]

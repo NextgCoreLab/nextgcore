@@ -146,8 +146,15 @@ NEXTGCORE_SBI_SCP=https://scp1:7777,https://scp2:7777
 
 `NEXTGCORE_SBI_SCP_DISCOVERY=scp` leaves the discovery and the selection of a producer to the SCP (TS 23.501
 Annex E, model D). It needs `NEXTGCORE_SBI_SCP`. Not set, the default, each NF discovers itself. With any
-other value, or without an SCP, an NF does not start. **No NF makes use of it yet:** the setting is checked,
-and all requests are still sent as described above. The NFs follow one by one.
+other value, or without an SCP, an NF does not start. An NF that is not listed
+here checks the setting and still discovers all its producers itself; the NFs follow one by one.
+
+| NF | The SCP finds | The NF finds, and names to the SCP |
+|---|---|---|
+| ausf | the UDM, for the authentication vector and the result | the UDM that stored a result, from its answer, to remove the result there. When it does not answer, the SCP finds another |
+| udm | the UDR | the AMF that serves a UE, and the AUSF that has its KAUSF: no other instance has the context |
+
+For what the SCP finds, the address in the environment (`UDM_SBI_ADDR`, `UDR_SBI_ADDR`) is not used.
 
 - The request names no producer. It has what the SCP needs to find one, in `3gpp-Sbi-Discovery-*`: the NF type
   and the service, what else decides on the producer, and who asks.
@@ -197,8 +204,10 @@ The SEPP has its own setting for N32, [`--n32-crl`](sepp.md).
 
 ### Durable state snapshots
 
-Ten NFs can persist their long-lived runtime state as a full-store JSON snapshot,
-rewritten on every mutation and reloaded at boot: **nrfd** (NF registry),
+Ten NFs can persist their long-lived runtime state in a file and reload it at boot. For all
+but udrd it is a full-store JSON snapshot, rewritten on every mutation; udrd appends each
+change to a log (#2978, see [UDR](./udr.md)), as udmd does with its own state file.
+They are: **nrfd** (NF registry),
 **nssfd** (NSSAI-availability subscriptions and data), **nsacfd** (admission
 counters), **udrd** (the non-subscriber resource trees), **nefd** (TS 29.122
 monitoring subscriptions and device-triggering transactions) and **nwdafd**
@@ -223,10 +232,10 @@ refusing one written by a *newer* build. Restoring only the members an older bui
 then rewriting the file would discard the rest — the same data loss the table below
 guards against, reached by downgrade instead of by corruption.
 
-They share one implementation (`nextgcore-core`'s `state_store`), which
-distinguishes three cases:
+The snapshots share one implementation (`nextgcore-core`'s `state_store`), and the logs
+another (`state_log`). Both distinguish three cases:
 
-| snapshot file | meaning | behaviour |
+| state file | meaning | behaviour |
 |---|---|---|
 | absent | first boot, or persistence disabled | start empty, persisting enabled |
 | present, valid | normal restart | state restored, persisting enabled |

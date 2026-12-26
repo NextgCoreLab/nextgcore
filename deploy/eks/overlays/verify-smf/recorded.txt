@@ -187,3 +187,13 @@ default-qos now again=204 updates=0
 default-qos before create=none
 default-qos before notified=204 triggers=SE_AMBR_CH subscribed=none command=0
 default-qos before again=204 updates=1
+gbr-default now pcf=9 upf=1:30/60:none gnb=none ue=none
+gbr-default now pcf=1 upf=2:3/4:1/2 gnb=rates ue=1
+gbr-default now rates=none session=504/EST-REJECT-38 policy=deleted
+gbr-default now configured=xr upf=2:3/4:1/2 gnb=rates ue=87
+gbr-default now configured=xr dnn=internet upf=1:100/100:none gnb=none ue=none
+gbr-default before pcf=9 upf=2:30/60:7.5/30 gnb=none ue=none
+gbr-default before pcf=1 upf=1:30/60:none gnb=none ue=none
+gbr-default before rates=none session=201/EST-ACCEPT policy=kept
+gbr-default before configured=xr upf=2:100/100:25/50 gnb=none ue=none
+gbr-default before configured=xr dnn=internet upf=1:100/100:none gnb=none ue=none

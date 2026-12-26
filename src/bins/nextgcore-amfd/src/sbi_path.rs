@@ -4154,7 +4154,7 @@ impl LmfSelectionInput {
 
 /// The RAT of the NG-RAN node serving `ue`: the RAT its live record's association
 /// set up with (NR when unknown, #997 review m2).
-fn serving_rat_type(ue: &AmfUe) -> crate::context::RatType {
+pub(crate) fn serving_rat_type(ue: &AmfUe) -> crate::context::RatType {
     crate::context::amf_self()
         .read()
         .unwrap_or_else(|e| e.into_inner())

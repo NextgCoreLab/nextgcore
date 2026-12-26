@@ -4536,6 +4536,57 @@ pub fn build_downlink_ran_configuration_transfer(son_transfer: &[u8]) -> Option<
     Some(pdu)
 }
 
+/// `pdu`, a PAGING or INITIAL CONTEXT SETUP REQUEST, with the UE Radio Capability for Paging
+/// `capability` (the IE value octet for octet, #2687) at its place in the object set. `pdu` as
+/// it is when there is none, or when the two do not go into one message.
+pub fn with_paging_capability(pdu: Vec<u8>, capability: &[u8]) -> Vec<u8> {
+    if capability.is_empty() {
+        return pdu;
+    }
+    insert_paging_capability(&pdu, capability).unwrap_or_else(|| {
+        log::warn!(
+            "UE Radio Capability for Paging not added to a message of {} octets",
+            pdu.len()
+        );
+        pdu
+    })
+}
+
+fn insert_paging_capability(pdu: &[u8], capability: &[u8]) -> Option<Vec<u8>> {
+    // The IEs that the AMF can send before it: TS 38.413 §9.4.4, InitialContextSetupRequestIEs
+    // and PagingIEs. The first of each is mandatory.
+    const BEFORE: [u16; 8] = [
+        ngap_gen::ID_SECURITY_KEY,
+        ngap_gen::ID_MOBILITY_RESTRICTION_LIST,
+        ngap_gen::ID_UE_RADIO_CAPABILITY,
+        ngap_gen::ID_INDEX_TO_RFSP,
+        ngap_gen::ID_MASKED_IMEISV,
+        ngap_gen::ID_NAS_PDU,
+        ngap_gen::ID_TAI_LIST_FOR_PAGING,
+        ngap_gen::ID_PAGING_PRIORITY,
+    ];
+    let mut ies = protocol_ies(pdu)?;
+    let at = ies.iter().rposition(|(id, ..)| BEFORE.contains(id))? + 1;
+    ies.insert(
+        at,
+        (
+            ngap_gen::ID_UE_RADIO_CAPABILITY_FOR_PAGING,
+            ngap_gen::Criticality::IGNORE,
+            capability,
+        ),
+    );
+    let mut message = vec![0x00];
+    message.extend_from_slice(&u16::try_from(ies.len()).ok()?.to_be_bytes());
+    for (id, criticality, value) in ies {
+        message.extend_from_slice(&id.to_be_bytes());
+        message.push(criticality << 6);
+        push_aper_open_type(&mut message, value)?;
+    }
+    let mut out = pdu.get(..3)?.to_vec();
+    push_aper_open_type(&mut out, &message)?;
+    Some(out)
+}
+
 /// Append `value` as an open type: its length ([`aper_length`]), then its octets.
 fn push_aper_open_type(out: &mut Vec<u8>, value: &[u8]) -> Option<()> {
     match value.len() {
@@ -5661,6 +5712,9 @@ pub struct PathSwitchRequestDecoded {
     pub ue_security_capabilities: Option<UeSecurityCapabilities>,
     /// The PDU sessions to switch in the downlink.
     pub pdu_session_list: Vec<PduSessionResourceSwitchItem>,
+    /// The PDU sessions the target gNB could not set up, each with its Path Switch Request
+    /// Setup Failed Transfer (#2681).
+    pub failed_list: Vec<PduSessionResourceSwitchItem>,
 }
 
 /// What a PATH SWITCH REQUEST decodes to (TS 38.413 §10.3.4.2 / §10.3.5 for a
@@ -5704,6 +5758,7 @@ pub fn decode_path_switch_request_asn1(data: &[u8]) -> PathSwitchRequestDecode {
         return PathSwitchRequestDecode::Undecodable;
     };
     let (mut ran, mut amf, mut uli, mut caps, mut sessions) = (None, None, None, None, None);
+    let mut failed_list = Vec::new();
     for entry in ies {
         match entry.value {
             Ie::Id_RAN_UE_NGAP_ID(v) => ran = Some(v.0),
@@ -5720,10 +5775,17 @@ pub fn decode_path_switch_request_asn1(data: &[u8]) -> PathSwitchRequestDecode {
                         .collect::<Vec<_>>(),
                 )
             }
+            Ie::Id_PDUSessionResourceFailedToSetupListPSReq(v) => {
+                failed_list =
+                    v.0.into_iter()
+                        .map(|item| PduSessionResourceSwitchItem {
+                            pdu_session_id: item.pdu_session_id.0,
+                            transfer: item.path_switch_request_setup_failed_transfer.0,
+                        })
+                        .collect();
+            }
             // Comprehended; the AMF does not act on them.
-            Ie::Id_PDUSessionResourceFailedToSetupListPSReq(_)
-            | Ie::Id_RRC_Resume_Cause(_)
-            | Ie::Id_RedCapIndication(_) => {}
+            Ie::Id_RRC_Resume_Cause(_) | Ie::Id_RedCapIndication(_) => {}
         }
     }
     for (present, id) in [
@@ -5764,6 +5826,7 @@ pub fn decode_path_switch_request_asn1(data: &[u8]) -> PathSwitchRequestDecode {
             user_location_info: uli,
             ue_security_capabilities: caps,
             pdu_session_list,
+            failed_list,
         },
         notify,
     }
@@ -6840,7 +6903,7 @@ pub fn decode_pdu_session_resource_notify_asn1(
 /// criticality, its IE entries (extracted by `pick`), and its not-comprehended
 /// IEs sorted into `(reject, notify)`. `None` when it does not decode or is not
 /// the message `pick` selects.
-fn decode_initiating<E>(
+pub(crate) fn decode_initiating<E>(
     data: &[u8],
     message: &str,
     pick: impl FnOnce(ngap_gen::InitiatingMessageValue) -> Option<Vec<E>>,

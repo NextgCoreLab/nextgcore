@@ -262,7 +262,7 @@ These tune the integrated Rel-17/18 features (set on the relevant NF container):
 | `PCF_UAV_DNN` | pcf | DNN that triggers UAV policy authorization | `uav` |
 
 Notes:
-- **XR 5QI** (Rel-18) needs no env var: a PDU session on an XR DNN (`xr`/`xr-cloud`/`xr-gaming` → 5QI 82, `xr-split` → 84, `xr-haptic` → 85) makes the SMF install a dedicated GBR XR QER and have the UPF mark its GTP-U packets EF/AF41. The DNN reaches the SMF via the UE's UL NAS Transport DNN IE.
+- **XR 5QI** (Rel-18): the 5QI of the default QoS flow is the PCF's decision, whatever the DNN is called. With a delay-critical GBR one (87 to 90 for XR) and its bit rates the SMF installs a GBR QER for the flow, and the UPF marks its GTP-U packets EF/AF41. Without a PCF, `smf.policy.gbr_default_flows` gives a DNN such a flow.
 - **MINT** (Rel-18) needs no env var; the secondary SUPI(s) the UE registers must exist in the subscriber DB.
 - See `nextgsim/docs/configuration.md` for the matching UE-side config knobs and `config/features/` for ready-to-run per-feature example configs.
 

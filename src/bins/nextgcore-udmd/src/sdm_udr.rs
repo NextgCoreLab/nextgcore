@@ -84,7 +84,7 @@
 //! subscription is still served. Without a state file all of it is memory-only, as
 //! before.
 //!
-//! The file is an append-only log (#1896, [`crate::state_log`]): a write appends
+//! The file is an append-only log (#1896, [`nextgcore_core::state_log`]): a write appends
 //! only the records it names (`Rec`: one SDM subscription, one SUPI's leg, queue
 //! or told am-data) as one checksummed line, `fdatasync`ed before the answer, and
 //! the log is compacted once it outgrows twice its live size. A write therefore
@@ -249,8 +249,8 @@ static TOLD: Mutex<Option<HashMap<String, Told>>> = Mutex::new(None);
 /// Test lock: `crate::test_support::CONTEXT_GUARD`.
 static STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The state log (#1896, [`crate::state_log`]), `None` for memory-only.
-static STATE_LOG: Mutex<Option<Arc<Mutex<crate::state_log::StateLog>>>> = Mutex::new(None);
+/// The state log (#1896, [`nextgcore_core::state_log`]), `None` for memory-only.
+static STATE_LOG: Mutex<Option<Arc<Mutex<nextgcore_core::state_log::StateLog>>>> = Mutex::new(None);
 
 /// Bumped by a (simulated) restart: a worker of an older generation stops without
 /// touching state.
@@ -575,7 +575,9 @@ pub(crate) async fn state_lock() -> tokio::sync::MutexGuard<'static, ()> {
 /// one), durably, before the caller answers: one appended line, so the cost is
 /// the size of these records, whatever the size of the state (#1896). When the
 /// log is due, it is compacted after the write. A compaction that fails is
-/// logged: the write itself is already durable. The caller holds [`STATE_LOCK`]
+/// logged: the write itself is already durable. An append that fails, for example
+/// because the file was removed, is made good by writing the whole state anew; only
+/// when that fails too is it an error (#2978). The caller holds [`STATE_LOCK`]
 /// (`_held`) across the change and this write.
 pub(crate) async fn persist_locked(
     _held: &tokio::sync::MutexGuard<'static, ()>,
@@ -586,25 +588,31 @@ pub(crate) async fn persist_locked(
     };
     let ops: Vec<Value> = recs.iter().map(|r| record_op(*r)).collect();
     let writer = log.clone();
-    let due = tokio::task::spawn_blocking(move || {
+    let appended = tokio::task::spawn_blocking(move || {
         writer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .append(&ops)
     })
     .await
-    .map_err(|e| format!("state write task: {e}"))??;
-    if due {
-        let all = all_ops();
-        let compacted = tokio::task::spawn_blocking(move || {
-            log.lock().unwrap_or_else(|e| e.into_inner()).compact(&all)
-        })
-        .await
-        .map_err(|e| format!("compaction task: {e}"))
-        .and_then(|r| r);
-        if let Err(e) = compacted {
-            log::warn!("UDM state log not compacted: {e}");
-        }
+    .map_err(|e| format!("state write task: {e}"))
+    .and_then(|r| r);
+    if matches!(appended, Ok(false)) {
+        return Ok(());
+    }
+    // Memory has the change already, so the whole state has it too.
+    let all = all_ops();
+    let compacted = tokio::task::spawn_blocking(move || {
+        log.lock().unwrap_or_else(|e| e.into_inner()).compact(&all)
+    })
+    .await
+    .map_err(|e| format!("compaction task: {e}"))
+    .and_then(|r| r);
+    match (appended, compacted) {
+        (Ok(_), Ok(())) => {}
+        (Ok(_), Err(e)) => log::warn!("UDM state log not compacted: {e}"),
+        (Err(e), Ok(())) => log::warn!("UDM state log written anew, after: {e}"),
+        (Err(e), Err(again)) => return Err(format!("{e}; written anew: {again}")),
     }
     Ok(())
 }
@@ -613,7 +621,7 @@ pub(crate) async fn persist_locked(
 /// the SDM subscriptions, the legs, the queues and the `Told` am-data. Each
 /// restored queue's worker is started. A damaged log is an error and nothing is
 /// restored (the caller fails the start, and the file is kept); a torn last write
-/// is cut off ([`crate::state_log`]). A #1836 snapshot at `path` is restored and
+/// is cut off ([`nextgcore_core::state_log`]). A #1836 snapshot at `path` is restored and
 /// migrated: the file is rewritten as a log. A log holding more operations than
 /// twice its live records is compacted, so the next load stays bounded. Call after
 /// `udm_context_init`.
@@ -622,18 +630,19 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
     let (log, snap, compact) = match path {
         None => (None, Snapshot::default(), false),
         Some(path) => {
-            let (log, opened) =
-                tokio::task::spawn_blocking(move || crate::state_log::StateLog::open(&path))
-                    .await
-                    .map_err(|e| format!("state log open task: {e}"))??;
+            let (log, opened) = tokio::task::spawn_blocking(move || {
+                nextgcore_core::state_log::StateLog::open(&path)
+            })
+            .await
+            .map_err(|e| format!("state log open task: {e}"))??;
             match opened {
-                crate::state_log::Opened::Legacy(doc) => {
+                nextgcore_core::state_log::Opened::Legacy(doc) => {
                     let snap: Snapshot = serde_json::from_value(doc)
                         .map_err(|e| format!("state file does not hold a UDM snapshot: {e}"))?;
                     log::info!("UDM state file holds a #1836 snapshot: migrated to the log");
                     (Some(log), snap, true)
                 }
-                crate::state_log::Opened::Log { ops, .. } => {
+                nextgcore_core::state_log::Opened::Log { ops, .. } => {
                     let count = ops.len();
                     let snap = replay(ops)?;
                     let live = snap.sdm_subscriptions.len()
@@ -3258,6 +3267,40 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// #2978: the state file is removed between two changes. The append of the second
+    /// one fails, so the whole state is written anew: the change is accepted, and a
+    /// restart has both.
+    #[tokio::test]
+    async fn a_removed_state_file_is_written_anew_2978() {
+        let (_udr, udr_base, _udr_state) = programmable_udr(gpsis(1)).await;
+        let _locks = setup(&udr_base).await;
+        let path = temp_state_path("2978-removed");
+        init_state(Some(path.clone())).await.expect("state file");
+        let supi = "imsi-001010000029781";
+        let first = sdm_subscribe(supi, "http://127.0.0.1:9/cb/sdm-notify/a").await;
+        std::fs::remove_file(&path).expect("rm");
+        let second = sdm_subscribe(supi, "http://127.0.0.1:9/cb/sdm-notify/b").await;
+
+        crash().await;
+        let ops = match nextgcore_core::state_log::StateLog::open(&path)
+            .expect("opens")
+            .1
+        {
+            nextgcore_core::state_log::Opened::Log { ops, .. } => ops,
+            nextgcore_core::state_log::Opened::Legacy(_) => panic!("written as a log"),
+        };
+        let persisted = replay(ops).expect("replays");
+        for id in [&first, &second] {
+            assert!(
+                persisted.sdm_subscriptions.iter().any(|s| &s.id == id),
+                "{id} is in the file"
+            );
+        }
+        clear_legs();
+        init_state(None).await.expect("memory-only");
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// **#1836 part 1, failure-path check 1.** A change whose write to the state
     /// file fails is answered 503 and nothing of it is kept: no consumer is told,
     /// and the UDR (which keeps its baseline on a 5xx) resends it.
@@ -3803,9 +3846,12 @@ mod tests {
         let before_crash = lock(&QUEUES).as_ref().and_then(|m| m.get(supi).cloned());
         crash().await;
         // What the log holds, as the next start replays it.
-        let ops = match crate::state_log::StateLog::open(&path).expect("opens").1 {
-            crate::state_log::Opened::Log { ops, .. } => ops,
-            crate::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
+        let ops = match nextgcore_core::state_log::StateLog::open(&path)
+            .expect("opens")
+            .1
+        {
+            nextgcore_core::state_log::Opened::Log { ops, .. } => ops,
+            nextgcore_core::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
         };
         let mine: Vec<&Value> = ops.iter().filter(|op| op["k"] == supi).collect();
         let persisted = replay(ops.clone()).expect("replays");
@@ -3927,9 +3973,12 @@ mod tests {
         }
         wait_idle().await;
 
-        let persisted = match crate::state_log::StateLog::open(&path).expect("opens").1 {
-            crate::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
-            crate::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
+        let persisted = match nextgcore_core::state_log::StateLog::open(&path)
+            .expect("opens")
+            .1
+        {
+            nextgcore_core::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
+            nextgcore_core::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
         };
         assert!(persisted.queues.contains_key(supi), "the queue");
         assert!(
@@ -4020,9 +4069,12 @@ mod tests {
         udm_self().read().expect("ctx").ue_remove_all();
         wait_idle().await;
 
-        let persisted = match crate::state_log::StateLog::open(&path).expect("opens").1 {
-            crate::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
-            crate::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
+        let persisted = match nextgcore_core::state_log::StateLog::open(&path)
+            .expect("opens")
+            .1
+        {
+            nextgcore_core::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
+            nextgcore_core::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
         };
         assert_eq!(
             persisted.legs.get(supi).map(|l| l.token.as_str()),

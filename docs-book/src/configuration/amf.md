@@ -148,7 +148,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 - **Multiple NRF entries** in `sbi.client.nrf` are parsed but only the first is used — additional entries are currently inert.
 - `amf.ngap.server[0]` and `amf.sbi.server[0]` are the NGAP and SBI listen addresses (#1311). `--ngap-addr` and `AMF_SBI_ADDR`/`AMF_SBI_PORT` override them; with neither, loopback (#1308). There is no `amf.metrics.server` (#1312); the metrics endpoint is `NEXTGCORE_METRICS_BIND`:`AMF_METRICS_PORT`.
 - `amf.ngap.setup_timeout_ms` (default `30000`) is how long an SCTP association may exist without a successful NG Setup (#3141), with both SCTP backends. After it the AMF sends a SHUTDOWN and counts the association in `amf_ng_setup_timeouts_total`; if the peer does not complete the SHUTDOWN within 5 s, the association is dropped. A failed NG Setup does not extend the time; the log then names the gNB's address and the cause of the last NG SETUP FAILURE. A value of 1000 or less stops the start: an NG SETUP FAILURE tells the gNB to wait 1 s before it tries again (Time to Wait). The AMF uses one association per gNB, so an additional one, which has no NG Setup of its own (TS 38.412 §7), ends as well (#2689). The log then says `additional association of gNB <id>, not supported`, and the metric counts it under `setup="additional"`.
-- `amf.ngap.removal_wait_ms` (default `1000`, 100 to 10000) and `amf.ngap.backup_amf_name` (#2685): when the AMF stops in an orderly way (SIGTERM), it deregisters at the NRF and then sends each gNB an AMF STATUS INDICATION (TS 38.413 §8.7.6) with all its GUAMIs, so that the gNBs choose another AMF of the AMF set. It keeps the associations for `removal_wait_ms` and then shuts them down; a gNB that takes nothing does not make this longer. Keep it well below the pod's `terminationGracePeriodSeconds`. `backup_amf_name` is the AMF Name of the AMF that takes the GUAMIs over (TS 23.501 §5.21.2.2.2), a PrintableString of 1 to 150 characters; without it the gNBs are told no backup AMF. A value outside these limits stops the start.
+- `amf.ngap.removal_wait_ms` (default `1000`, 100 to 10000) and `amf.ngap.backup_amf_name` (#2685): when the AMF stops in an orderly way (SIGTERM), it deregisters at the NRF and then sends each gNB an AMF STATUS INDICATION (TS 38.413 §8.7.6) with all its GUAMIs, so that the gNBs choose another AMF of the AMF set. It keeps the associations for `removal_wait_ms` and then shuts them down; a gNB that takes nothing does not make this longer. A message that is being processed at the end is finished, for at most 5 s more. Keep it well below the pod's `terminationGracePeriodSeconds`. `backup_amf_name` is the AMF Name of the AMF that takes the GUAMIs over (TS 23.501 §5.21.2.2.2), a PrintableString of 1 to 150 characters; without it the gNBs are told no backup AMF. A value outside these limits stops the start.
 - `amf.ngap.sctp` sets when the `userspace` SCTP backend gives up a gNB that stopped answering (#2673), and how many associations it holds (#2674). Every key is optional, and an unknown key or a value that cannot work (0, over an hour, `rto_max_ms` below `rto_min_ms`, `rto_initial_ms` outside them) stops the start.
 
   | Key | Default | RFC 9260 §16 | Meaning |
@@ -230,6 +230,26 @@ Under `recommended-first` and `nwdaf-mobility`, every PAGING carries an *Assista
 - **Next Paging Area Scope**: `changed` when this attempt pages fewer gNBs than the registration area (a recommended or predicted first attempt), since the next attempt pages the whole area. Otherwise `same`. It is left out on the last attempt, after which there is no next one.
 
 Each attempt is a single PDU sent to every gNB paged in that attempt, so they all receive the same value (TS 23.502 §4.2.3.3). Both values stay within INTEGER (1..16). The default `registration-area` strategy sends no Assistance Data for Paging, and its PAGING is unchanged.
+
+## Mobility restrictions
+
+The AMF enforces the restrictions of the UE's Access and Mobility Subscription data (TS 23.501 §5.3.4.1.1, #2805). They come from the UDM; the AMF has no setting for them.
+
+| Subscription data | What the AMF does |
+|---|---|
+| `forbiddenAreas`, `primaryRatRestrictions`, `ratRestrictions` | Refuses a registration there with 5GMM cause #15, or with #27 when both NR and E-UTRA are restricted. `ratRestrictions` counts only without `primaryRatRestrictions`. |
+| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session. |
+| `coreNetworkTypeRestrictions` | `5GC` is discarded, as TS 29.503 Table 6.1.6.2.4-1 asks of the AMF. |
+
+Exempt from the service area restriction:
+
+- Emergency services, which are exempt from all of these restrictions.
+- A SERVICE REQUEST of type "mobile terminated services", "emergency services", "emergency services fallback", "elevated signalling" or "high priority access" (TS 24.501 §5.6.1.5).
+- A UE with a multimedia priority (MPS) or mission critical (MCX) subscription.
+
+The specification leaves the high priority exemption to the operator. The AMF always grants it.
+
+An area is matched by its `tacs`. The AMF cannot match an `areaCode`: it logs a warning that names the member of the subscription data, and leaves the area out. An allowed area that is left out allows nothing. The same warning is given for any other value that the AMF cannot read.
 
 ## Location services
 

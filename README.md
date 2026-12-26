@@ -11,7 +11,7 @@ NextGCore is a Rust implementation of a 5G/LTE mobile core network, derived from
 - **Async/Await** - Modern async runtime using Tokio
 - **Container-Ready** - Docker Compose for 5GC and EPC, Kind manifests, a Helm chart, and an EKS deployment (`deploy/eks`)
 - **28 network functions** - 23 5GC/Rel-17+ NFs and 5 EPC NFs (see [Network Functions](#network-functions))
-- **Rel-17/18 features** - RedCap reduced-AMBR, XR delay-critical GBR 5QI (82-85), SNPN NID authorization, MINT/disaster-roaming multi-SUPI, and UAV geofence authorization wired end-to-end (see `docker/rust/README.md` → Rel-17/18 Feature Knobs / End-to-End Tests)
+- **Rel-17/18 features** - RedCap reduced-AMBR, a delay-critical GBR default QoS flow for XR (5QI 87-90), SNPN NID authorization, MINT/disaster-roaming multi-SUPI, and UAV geofence authorization wired end-to-end (see `docker/rust/README.md` → Rel-17/18 Feature Knobs / End-to-End Tests)
 
 ## New in 0.2.0
 

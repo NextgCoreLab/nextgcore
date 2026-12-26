@@ -7,6 +7,10 @@ use crate::ngap_asn1::{SonTransferTarget, UplinkRanConfigurationTransferDecode};
 /// An Overload Start or Stop that could not be sent is tried again after this time.
 const OVERLOAD_RETRY: Duration = Duration::from_secs(1);
 
+/// How long after the end of the wait of [`NgapServer::announce_removal`] the message that is
+/// being processed may take.
+const LAST_MESSAGE_LIMIT: Duration = Duration::from_secs(5);
+
 impl NgapServer {
     /// Whether `data` may be processed: the association has a successful NG Setup, or the
     /// message is one that comes without it (#2678).
@@ -188,7 +192,8 @@ impl NgapServer {
 
     /// Send AMF STATUS INDICATION with every GUAMI of this AMF to the gNBs that are set up
     /// (#2685, TS 38.413 §8.7.6, TS 23.501 §5.21.2.2.1), then go on with what they send until
-    /// `wait` is over. Nothing a gNB does, or fails to do, takes longer than that.
+    /// `wait` is over. Nothing a gNB does, or fails to do, takes longer than that, but for the
+    /// message in hand at the end ([`Self::serve_until`]).
     pub(super) async fn announce_removal(&mut self, backup_amf_name: Option<&str>, wait: Duration) {
         let gnbs = self.set_up_associations().await;
         let guamis = {
@@ -203,7 +208,8 @@ impl NgapServer {
         else {
             return;
         };
-        let all = async {
+        let until = Instant::now() + wait;
+        let tell = async {
             let mut told = 0usize;
             for association_id in &gnbs {
                 match self.send_to_association(*association_id, &pdu).await {
@@ -218,19 +224,44 @@ impl NgapServer {
                 guamis.len(),
                 gnbs.len()
             );
-            loop {
-                while let Ok(event) = self.server_event_rx.try_recv() {
+        };
+        let _over = tokio::time::timeout(wait, tell).await;
+        self.serve_until(until, LAST_MESSAGE_LIMIT).await;
+    }
+
+    /// Process what the gNBs send until `until`. A handler may have the UE context out of the
+    /// store while it waits, so the message in hand at that time is finished and only no new
+    /// one is taken. One that takes `limit` longer is given up, and then no stored context is
+    /// deleted any more: the one that is missing may be that of its UE.
+    pub(super) async fn serve_until(&mut self, until: Instant, limit: Duration) {
+        let serve = async {
+            while Instant::now() < until {
+                for supi in self.persist_ue_contexts(false).lost {
+                    self.forget_moved_ue(&supi).await;
+                }
+                while Instant::now() < until {
+                    let Ok(event) = self.server_event_rx.try_recv() else {
+                        break;
+                    };
                     if let Err(e) = self.handle_server_event(event).await {
                         log::warn!("NGAP message during the stop: {e}");
                     }
                 }
-                if let Err(e) = self.receive_n2_or_sbi_report().await {
+                let left = until.saturating_duration_since(Instant::now());
+                if let Err(e) = self.receive_within(left.min(SCTP_RECV_TIMEOUT)).await {
                     log::warn!("NGAP receive during the stop: {e}");
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
         };
-        let _over = tokio::time::timeout(wait, all).await;
+        let left = until.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(left + limit, serve).await.is_err() {
+            self.message_given_up = true;
+            log::warn!(
+                "The last NGAP message was not processed within {limit:?} after the wait; no \
+                 stored UE context is deleted any more"
+            );
+        }
     }
 
     /// UPLINK RAN CONFIGURATION TRANSFER (#2686, TS 38.413 §8.8.1.2): the SON Configuration

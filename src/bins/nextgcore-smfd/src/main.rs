@@ -32,6 +32,7 @@ use std::sync::Arc;
 mod address_pools; // #2669: the UE address pools of smf.session
 mod binding;
 mod context;
+mod default_flow; // #2741: a GBR QoS flow as the default one
 #[cfg(feature = "demo-d443a-edge-budget")]
 mod demo_d443a; // nextgsim#471: N6 delays on QOS_MON (demo d443a-edge-budget)
 #[cfg(feature = "demo-d443f-compute-upf")]
@@ -908,6 +909,9 @@ struct PolicySection {
     /// #2726: `reject` or `local_policy` for a session the NRF lists no PCF for.
     #[serde(default)]
     no_pcf_listed: pcf_selection::NoPcfListed,
+    /// #2741: the DNNs with a GBR default QoS flow, without a PCF ([`mod@default_flow`]).
+    #[serde(default)]
+    gbr_default_flows: Vec<default_flow::GbrDefaultFlowYaml>,
 }
 
 fn revalidation_lead_default() -> u32 {
@@ -985,6 +989,8 @@ struct SmfConfig {
     revalidation_lead_seconds: u32,
     /// #2726: `smf.policy.no_pcf_listed`.
     no_pcf_listed: pcf_selection::NoPcfListed,
+    /// #2741: `smf.policy.gbr_default_flows`, checked.
+    gbr_default_flows: Vec<default_flow::GbrDefaultFlow>,
 }
 
 impl Default for SmfConfig {
@@ -1013,6 +1019,7 @@ impl Default for SmfConfig {
             transport_marking: Vec::new(),
             revalidation_lead_seconds: revalidation_lead_default(),
             no_pcf_listed: Default::default(),
+            gbr_default_flows: Vec::new(),
         }
     }
 }
@@ -1111,6 +1118,7 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             config.transport_marking = transport_marking::checked(policy.transport_marking)?;
             config.revalidation_lead_seconds = policy.revalidation_lead_seconds;
             config.no_pcf_listed = policy.no_pcf_listed;
+            config.gbr_default_flows = default_flow::checked(policy.gbr_default_flows)?;
         }
         // #2208: an unusable I-UPF address fails startup.
         if let Some(i) = smf.intermediate_upf {
@@ -1314,6 +1322,7 @@ async fn main() -> Result<()> {
     transport_marking::configure(std::mem::take(&mut config.transport_marking));
     revalidation::set_lead(config.revalidation_lead_seconds);
     pcf_selection::set_no_pcf_listed(config.no_pcf_listed);
+    default_flow::configure(std::mem::take(&mut config.gbr_default_flows));
     pcc_sdf::set_enabled(config.pcc_sdf_enforcement);
     log::info!(
         "smf.policy.pcc_sdf_enforcement={}: the PCF's PCC rules are {}enforced at the UPF",
@@ -3459,33 +3468,15 @@ struct SessionQos {
     qfi: u8,
     ambr_ul_bps: u64,
     ambr_dl_bps: u64,
-    /// When the authorized flow is an XR delay-critical GBR 5QI (82-85), the
-    /// XR flow parameters that drive a dedicated XR QER in the PFCP session.
-    xr_flow: Option<XrSessionFlow>,
+    /// #2741: the bit rates of a GBR default QoS flow, which has a QER of its own.
+    default_rates: Option<qos_flow::FlowRates>,
 }
 
 impl SessionQos {
-    /// #2315: the default QoS flow's QER and QFI at the UPF: the XR QER (2) and the
-    /// XR 5QI as QFI when the flow is XR, otherwise QER 1 and the session's QFI.
+    /// #2315: the default QoS flow's QER and QFI at the UPF.
     fn sdf_flow(&self) -> pcc_sdf::FlowRefs {
-        match &self.xr_flow {
-            Some(xr) => pcc_sdf::FlowRefs {
-                qer_id: 2,
-                qfi: xr.five_qi & 0x3F,
-            },
-            None => pcc_sdf::FlowRefs {
-                qer_id: 1,
-                qfi: self.qfi,
-            },
-        }
+        default_flow::refs(self.qfi, self.default_rates)
     }
-}
-
-/// XR delay-critical GBR flow carried into the PFCP QER/PDR setup.
-struct XrSessionFlow {
-    five_qi: u8,
-    gbr_ul_bps: u64,
-    gbr_dl_bps: u64,
 }
 
 /// The URR ID this SMF provisions on every PDU session (#80).
@@ -3498,6 +3489,8 @@ const SESSION_URR_ID: u32 = 1;
 
 /// The PDR ID of a session's uplink PDR at its PSA (`pfcp_session_establish`).
 pub(crate) const UL_PDR_ID: u16 = 1;
+/// That of its downlink PDR.
+pub(crate) const DL_PDR_ID: u16 = 2;
 /// The FAR ID of a session's access-side (downlink) FAR (`pfcp_session_establish`).
 pub(crate) const DL_FAR_ID: u32 = 2;
 
@@ -3595,62 +3588,6 @@ fn session_urr_params() -> n4_build::UrrParams {
     }
 }
 
-/// Build a `binding::SessionPolicy` from a parsed `PolicyDecision` so the
-/// XR-aware QoS-flow binding can inspect the authorized 5QI/GBR.
-///
-/// The decision's PCC rules carry per-rule 5QI + GBR; when none are present
-/// (config-default), a synthetic rule from the default 5QI is emitted so an XR
-/// default 5QI still produces an XR flow.
-fn decision_to_session_policy(decision: &policy::PolicyDecision) -> binding::SessionPolicy {
-    let mut sp = binding::SessionPolicy::new();
-    let mk_rule =
-        |id: &str, five_qi: u8, arp: u8, gbr_ul: u64, gbr_dl: u64, mbr_ul: u64, mbr_dl: u64| {
-            let mut rule = binding::PccRule::new_5gc_install(id);
-            rule.set_qos(binding::PccQos {
-                qci: five_qi,
-                arp: binding::ArpParams {
-                    priority_level: arp,
-                    pre_emption_capability: binding::is_xr_5qi(five_qi),
-                    pre_emption_vulnerability: false,
-                },
-                mbr: binding::BitRate {
-                    uplink: mbr_ul,
-                    downlink: mbr_dl,
-                },
-                gbr: binding::BitRate {
-                    uplink: gbr_ul,
-                    downlink: gbr_dl,
-                },
-            });
-            rule
-        };
-
-    if decision.pcc_rules.is_empty() {
-        sp.add_rule(mk_rule(
-            "default",
-            decision.def_five_qi,
-            decision.arp_priority_level,
-            0,
-            0,
-            decision.sess_ambr_ul_bps,
-            decision.sess_ambr_dl_bps,
-        ));
-    } else {
-        for r in &decision.pcc_rules {
-            sp.add_rule(mk_rule(
-                &r.id,
-                r.five_qi,
-                decision.arp_priority_level,
-                r.gbr_ul_bps.unwrap_or(0),
-                r.gbr_dl_bps.unwrap_or(0),
-                r.mbr_ul_bps.unwrap_or(decision.sess_ambr_ul_bps),
-                r.mbr_dl_bps.unwrap_or(decision.sess_ambr_dl_bps),
-            ));
-        }
-    }
-    sp
-}
-
 /// Send PFCP Session Establishment Request to UPF and return UPF TEID.
 ///
 /// The QER enforcing the authorized Session-AMBR (TS 29.512 authSessAmbr →
@@ -3732,34 +3669,16 @@ async fn pfcp_session_establish_with(
     let qer_bytes = n4_build::build_create_qer(&session_qer);
     builder.add_tlv(pfcp_ie::CREATE_QER, &qer_bytes);
 
-    // Create QER 2 (XR delay-critical GBR, TS 23.501 §5.7.4 / TS 29.244 5.4.1):
-    // when the authorized flow is an XR 5QI (82-85), install a dedicated QER
-    // carrying the guaranteed bit rate so the UPF arms guaranteed-rate buckets
-    // and never starves the XR flow. The DSCP (EF/AF41) is
-    // the downlink FAR's (`transport_marking`). Gates open in both directions.
-    let xr_qer_id: u32 = 2;
-    if let Some(ref xr) = qos.xr_flow {
-        let xr_qer = QerParams {
-            qer_id: xr_qer_id,
-            gate_status: (0, 0),
-            mbr: Some((qos.ambr_ul_bps, qos.ambr_dl_bps)),
-            // GBR set marks this as a delay-critical guaranteed-rate (XR) flow;
-            // the UPF recognizes XR from the GBR (the XR 5QI 82-85 cannot
-            // survive the 6-bit PFCP QFI, so GBR is the wire-stable signal).
-            gbr: Some((xr.gbr_ul_bps, xr.gbr_dl_bps)),
-            qfi: Some(xr.five_qi & 0x3F),
-        };
-        let xr_qer_bytes = n4_build::build_create_qer(&xr_qer);
-        builder.add_tlv(pfcp_ie::CREATE_QER, &xr_qer_bytes);
+    // #2741: the QER of a GBR default QoS flow: its GFBR and MFBR.
+    if let Some(qer) = default_flow::qer(qos.qfi, qos.default_rates) {
+        builder.add_tlv(pfcp_ie::CREATE_QER, &n4_build::build_create_qer(&qer));
         log::info!(
-            "PFCP: installing XR QER {} (5QI={}, GBR UL/DL={}/{} bps)",
-            xr_qer_id,
-            xr.five_qi,
-            xr.gbr_ul_bps,
-            xr.gbr_dl_bps
+            "PFCP: installing QER {} of the GBR default QoS flow (QFI={}, {:?})",
+            qer.qer_id,
+            qos.qfi,
+            qos.default_rates
         );
     }
-    // PDRs bind to the XR QER when present, otherwise the Session-AMBR QER.
     let flow = qos.sdf_flow();
     let pcc_sdf::FlowRefs {
         qer_id: flow_qer_id,
@@ -4458,12 +4377,14 @@ fn session_setup_flows(
                 ..bearer_arp(b)
             },
         ),
-        gbr: None,
+        gbr: default_flow_gbr(sm_context_ref, binding),
         // #1147 review M1: the EBI↔QFI mapping (TS 23.502 §4.11.5.6 step 7), which
         // the NG-RAN keeps (TS 38.413 §8.2.1.2) for a later move back to EPS.
-        e_rab_id: binding
-            .mapped_eps_bearer_id
-            .or(default_bearer.map(|b| b.ebi).filter(|&e| e != 0)),
+        e_rab_id: binding.unless_gbr_default_flow(
+            binding
+                .mapped_eps_bearer_id
+                .or(default_bearer.map(|b| b.ebi).filter(|&e| e != 0)),
+        ),
     }];
     // #1390: a monitored default flow keeps its QoS Monitoring Request in every
     // Setup Request Transfer (re-activation, handover): the NG-RAN's state for it
@@ -4505,8 +4426,7 @@ fn bearer_arp(bearer: &context::SmfBearer) -> n2_transfer::Arp {
 /// "shall be present" for a GBR flow), whatever its rates (#1147 review m2); for a
 /// 5QI the table does not know, when it carries a guaranteed rate.
 pub(crate) fn bearer_gbr(bearer: &context::SmfBearer) -> Option<n2_transfer::Gbr> {
-    let gbr = context::QosCharacteristics::from_5qi(bearer.qos.index)
-        .map(|c| c.is_gbr())
+    let gbr = qos_flow::is_gbr(bearer.qos.index)
         .unwrap_or(bearer.qos.gbr_uplink > 0 || bearer.qos.gbr_downlink > 0);
     gbr.then_some(n2_transfer::Gbr {
         mfbr_dl: bearer.qos.mbr_downlink,
@@ -4562,14 +4482,19 @@ fn build_setup_request_transfer(
 }
 
 /// The default QoS flow alone, as establishment sets it up.
-fn default_flow(qfi: u8, five_qi: u16, arp_priority_level: u8) -> Vec<n2_transfer::QosFlowSetup> {
+fn default_flow(
+    qfi: u8,
+    five_qi: u16,
+    arp_priority_level: u8,
+    rates: Option<qos_flow::FlowRates>,
+) -> Vec<n2_transfer::QosFlowSetup> {
     vec![n2_transfer::QosFlowSetup {
         qos_monitoring: None,
         optional: Default::default(),
         qfi,
         five_qi,
         arp: n2_transfer::Arp::default_flow(arp_priority_level),
-        gbr: None,
+        gbr: rates.map(Into::into),
         e_rab_id: None,
     }]
 }
@@ -5618,7 +5543,7 @@ async fn adopt_existing_session(
         .unwrap_or(binding.pdu_session_type);
     let (epco_dns, epco_mtu) = epco_config();
     let epco_dns = dns_servers_for_ue(binding.easdf_dns_server, epco_dns);
-    let n1 = policy::build_establishment_accept(
+    let n1 = policy::build_establishment_accept_with(
         binding.psi,
         create.n1.pti,
         binding.pdu_session_type,
@@ -5639,7 +5564,9 @@ async fn adopt_existing_session(
             .then_some(policy::gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
         &epco_dns,
         epco_mtu,
-        binding.mapped_eps_bearer_id,
+        binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
+        binding.default_flow_rates(),
+        Default::default(),
     );
     log::info!(
         "ref={reference} (PSI {}): existing PDU session taken over",
@@ -6694,22 +6621,15 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             // Documented config-default fallback: dynamic PCC is not used.
             log::warn!(
                 "{none} — applying config-default policy \
-                 (DNN-derived 5QI, AMBR 100/100 Mbps)"
+                 (AMBR 100/100 Mbps without a subscription)"
             );
             fsm.transition_to(gsm_sm::GsmState::WaitPfcpEstablishment);
-            // DNN-aware default: an XR DNN (e.g. "xr") yields a delay-critical
-            // GBR XR 5QI (82-85) with a populated PCC rule, exercising the
-            // XR-aware QoS-flow binding + PFCP QER setup below even without a PCF.
             // #79: the subscribed values, when the UDM supplied any, are the
             // baseline here -- the config default is what they fall back TO, not
             // the other way round. With a PCF present its decision wins outright
             // (TS 29.512 §4.2.2.5 / §4.2.2.6), which is why this applies only on
             // this arm.
-            let mut decision = policy::PolicyDecision::config_default_for_dnn(&dnn);
-            if let Some(ref sub) = subscribed {
-                decision.apply_subscribed_baseline(sub);
-            }
-            decision
+            default_flow::local_decision(&dnn, subscribed.as_ref())
         }
         pcfs => {
             let origination = policy::origination_timestamp_for_create(
@@ -6792,13 +6712,6 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         }
     };
 
-    // ---- XR DNN → XR 5QI upgrade (Rel-18, TS 23.501 §5.7.4) ----
-    // The DNN is the only XR signal a standard UE conveys at establishment, so
-    // apply the XR delay-critical GBR 5QI here for an XR DNN regardless of the
-    // policy source. Idempotent for the config-default path (already XR) and a
-    // no-op for non-XR DNNs; it upgrades a PCF decision that doesn't model XR.
-    decision.ensure_xr_for_dnn(&dnn);
-
     // ---- RedCap session-AMBR reduction (Rel-17, TS 23.501 §5.7.1) ----
     // A RedCap UE's narrowband RF cannot sustain a normal-UE session-AMBR, so
     // cap the authorized Session-AMBR to the configured RedCap ceiling. This
@@ -6846,35 +6759,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
 
     let qfi = decision.default_qfi();
 
-    // ---- XR-aware QoS flow binding (TS 23.501 §5.7.4, Rel-18) ----
-    // Run the XR-aware binding over the authorized policy. When the authorized
-    // default 5QI or any installed PCC rule is an XR delay-critical GBR 5QI
-    // (82-85), this yields XR flow metadata (delay budget, GBR) that drives a
-    // dedicated XR QER in the PFCP session below. For non-XR sessions the
-    // metadata is empty and the default Session-AMBR QER is used unchanged.
-    let xr_policy = decision_to_session_policy(&decision);
-    let (_xr_results, _xr_flags, xr_meta) = binding::process_xr_qos_flow_binding(&xr_policy, &[]);
-    let xr_flow = xr_meta.into_iter().next();
-    if let Some(ref xr) = xr_flow {
-        log::info!(
-            "XR QoS flow bound: 5QI={}, PDB={}ms, GBR UL/DL={}/{} bps, PDB-enforcement={}",
-            xr.five_qi,
-            xr.delay_budget_ms,
-            xr.gbr_ul_bps,
-            xr.gbr_dl_bps,
-            xr.requires_pdb_enforcement
-        );
-    }
-
     let session_qos = SessionQos {
         qfi,
         ambr_ul_bps: decision.sess_ambr_ul_bps,
         ambr_dl_bps: decision.sess_ambr_dl_bps,
-        xr_flow: xr_flow.map(|xr| XrSessionFlow {
-            five_qi: xr.five_qi,
-            gbr_ul_bps: xr.gbr_ul_bps,
-            gbr_dl_bps: xr.gbr_dl_bps,
-        }),
+        default_rates: decision.default_flow_rates(),
     };
 
     // ---- N4: PFCP Session Establishment with policy-derived QoS ----
@@ -7027,17 +6916,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             fsm.transition_to(gsm_sm::GsmState::Exception);
             // Roll back the PCF SM policy association (TS 29.512 §4.2.5)
             if let Some(association) = SmPolicyAssociation::created(&decision, &sm_policy_pcf) {
-                match policy::sm_policy_delete(&association).await {
-                    Ok(()) | Err(policy::PolicyError::Rejected { status: 404, .. }) => {}
-                    Err(policy::PolicyError::Rejected { status, detail }) if status < 500 => {
-                        log::warn!("SM policy rollback delete refused: {status} {detail}");
-                    }
-                    Err(e) => {
-                        // #1875: retried until the PCF takes it.
-                        log::warn!("SM policy rollback delete failed: {e}; parked");
-                        reconcile::park(reconcile::Cleanup::SmPolicyDelete(association));
-                    }
-                }
+                delete_unused_sm_policy(association).await;
             }
             rollback();
             spawn_create_udm_rollback(&supi, pdu_session_id, sdm_subscription_id.clone());
@@ -7107,7 +6986,12 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     //
     // The AMF's authority is its `smContextStatusUri` callback root, the only
     // address this SMF has for it.
-    let mapped_eps_bearer_id = match up_security::integrity_required(up_security) {
+    //
+    // #2741: none for a session with a GBR default QoS flow, which cannot move to EPS
+    // (TS 23.501 §5.7.2.7 NOTE 3).
+    let stays_in_5gs =
+        up_security::integrity_required(up_security) || session_qos.default_rates.is_some();
+    let mapped_eps_bearer_id = match stays_in_5gs {
         true => None,
         false => {
             eps_iwk::request_ebi(
@@ -7275,6 +7159,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     qos_not_guaranteed: Default::default(),
                     ue_created_rules: Default::default(),
                     def_arp: decision.def_arp.clone(),
+                    default_rates: decision.def_rates,
                     pcc_sdf_flow: Some(session_qos.sdf_flow()),
                     pcc_sdf_unconfirmed: Default::default(),
                     usage: Default::default(),
@@ -7387,6 +7272,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         &epco_dns,
         epco_mtu,
         mapped_eps_bearer_id,
+        session_qos.default_rates,
         qos_flow::all_for_ue(&sdf_rules, &qos_flows),
     );
 
@@ -7398,6 +7284,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         qfi,
         decision.def_five_qi as u16,
         decision.arp_priority_level,
+        session_qos.default_rates,
     );
     flows.extend(qos_flows.iter().map(qos_flow::QosFlow::setup));
     let n2_sm_info = match build_setup_request_transfer(
@@ -8204,9 +8091,7 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
             _applying = Some(SmContextLock::acquire(policy_apply_locks(), sm_context_ref).await);
             let enforced = lookup_policy_binding(sm_context_ref).unwrap_or_else(|| b.clone());
             let mut decision = match answer {
-                Some(json) => {
-                    policy::merge_sm_policy_decision(enforced_policy_decision(&enforced), &json)
-                }
+                Some(json) => decision_after(sm_context_ref, &enforced, &json),
                 None => enforced_policy_decision(&enforced),
             };
             if let ue_request::Asked::Drop(rules) = &asked {
@@ -8230,11 +8115,9 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
     // Apply the authorized QoS to the N4 session QER
     let mut pcc_sdf = PccSdfOutcome::default();
     if let Some(seid) = lookup_upf_seid(sm_context_ref) {
-        let dscp = enforced.as_ref().and_then(|b| {
-            transport_marking::changed(b, decision.def_five_qi, decision.arp_priority_level)
-        });
         let smf_seid = smf_n4_seid_for(sm_context_ref);
-        if let Err(e) = pfcp_update_session_qer(smf_seid, seid, qfi, ambr_ul, ambr_dl, dscp).await {
+        let enforced = enforced.as_ref();
+        if let Err(e) = pfcp_update_session_qos(smf_seid, seid, qfi, enforced, &decision).await {
             log::error!("{e}");
             return eps_to_5gs::sm_context_error(
                 504,
@@ -8242,7 +8125,7 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                 "the UPF did not apply the modification",
             );
         }
-        if let Some(ref enf) = enforced {
+        if let Some(enf) = enforced {
             pcc_sdf = apply_pcc_sdf(sm_context_ref, enf, &decision, seid).await;
         }
     } else {
@@ -8298,7 +8181,8 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
         .as_ref()
         .zip(after.as_ref())
         .filter(|(before, after)| {
-            (before.five_qi, before.arp_priority_level) != (after.five_qi, after.arp_priority_level)
+            before.arp_priority_level != after.arp_priority_level
+                || default_flow_changed(before, after)
                 || !after.qos_unsynced.is_empty()
         });
     let legs = match qos_changed {
@@ -8306,7 +8190,7 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
             sm_context_ref,
             after,
             pti,
-            before.five_qi != after.five_qi,
+            default_flow_changed(before, after),
         )
         .map(|legs| (legs.n1, legs.n2, legs.paged)),
         None => build_modify_request_transfer(qfi, ambr_dl, ambr_ul).map(|n2| {
@@ -8716,14 +8600,10 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
     let binding = lookup_policy_binding(sm_context_ref)?;
     let upf_seid = lookup_upf_seid(sm_context_ref)?;
     let smf_seid = smf_n4_seid_for(sm_context_ref);
-    // #2395: QER 1, the Session-AMBR QER every establishment creates, with its QFI.
-    // Whether this session's establishment also created QER 2 (an XR flow,
-    // `SessionQos::xr_flow`, decided from the policy then) is recorded nowhere, and the
-    // binding's 5QI is no guide: it follows later policy updates, and an XR flow can
-    // come from a PCC rule. A PDR naming a QER the UPF does not hold is refused (TS
-    // 29.244 §6.3.3.3), so naming QER 2 on a guess could leave the session with no
-    // uplink at all; an XR session recovered here is policed at its Session-AMBR on
-    // the uplink instead.
+    // #2395: the QER and QFI of the default flow as the UPF has them, else QER 1, the
+    // Session-AMBR QER every establishment creates, with the session's QFI. The binding's 5QI
+    // is no guide: a PDR naming a QER the UPF does not hold is refused (TS 29.244 §6.3.3.3).
+    let flow = (binding.pcc_sdf_flow).unwrap_or(default_flow::refs(binding.qfi, None));
     let ul_pdr = n4_build::PdrParams {
         pdr_id: 1,
         // #2314: as at establishment.
@@ -8733,8 +8613,8 @@ async fn recover_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])>
         ue_ip_address: Some((Some(binding.ue_ip), None, true)),
         outer_header_removal: Some(0),
         far_id: Some(1),
-        qer_id: Some(1),
-        qfi: Some(binding.qfi),
+        qer_id: Some(flow.qer_id),
+        qfi: Some(flow.qfi),
         urr_ids: usage_mon::urrs_of_pdr(&binding.usage, 1),
         ..Default::default()
     };
@@ -8785,6 +8665,21 @@ fn lookup_upf_ul_endpoint(sm_context_ref: &str) -> Option<(u32, [u8; 4])> {
     })
 }
 
+/// Delete the SM policy association of a session that is not established (TS 29.512 §4.2.5).
+pub(crate) async fn delete_unused_sm_policy(association: SmPolicyAssociation) {
+    match policy::sm_policy_delete(&association).await {
+        Ok(()) | Err(policy::PolicyError::Rejected { status: 404, .. }) => {}
+        Err(policy::PolicyError::Rejected { status, detail }) if status < 500 => {
+            log::warn!("SM policy rollback delete refused: {status} {detail}");
+        }
+        Err(e) => {
+            // #1875: retried until the PCF takes it.
+            log::warn!("SM policy rollback delete failed: {e}; parked");
+            reconcile::park(reconcile::Cleanup::SmPolicyDelete(association));
+        }
+    }
+}
+
 /// Look up a clone of the policy binding for an SM context.
 fn lookup_policy_binding(sm_context_ref: &str) -> Option<context::PolicyBinding> {
     smf_self().read().ok().and_then(|ctx| {
@@ -8795,29 +8690,18 @@ fn lookup_policy_binding(sm_context_ref: &str) -> Option<context::PolicyBinding>
     })
 }
 
-/// Send a PFCP QER modification carrying an authorized Session-AMBR, and the default
-/// flow's new marking when that changes ([`transport_marking::changed`]).
-async fn pfcp_update_session_qer(
+/// Put the Session-AMBR and the default QoS of `decision` in force at the UPF
+/// ([`default_flow::modification`]).
+async fn pfcp_update_session_qos(
     smf_n4_seid: u64,
     upf_seid: u64,
     qfi: u8,
-    ambr_ul: u64,
-    ambr_dl: u64,
-    dscp: Option<Option<u8>>,
+    enforced: Option<&context::PolicyBinding>,
+    decision: &policy::PolicyDecision,
 ) -> Result<()> {
     let client = pfcp_path::client_for_session(smf_n4_seid)
         .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?;
-    let params = n4_build::SessionModificationParams {
-        update_qers: vec![n4_build::QerParams {
-            qer_id: 1,
-            gate_status: (0, 0), // Both gates open
-            mbr: Some((ambr_ul, ambr_dl)),
-            gbr: None,
-            qfi: Some(qfi),
-        }],
-        far_dscp: dscp.map(|dscp| (DL_FAR_ID, dscp)).into_iter().collect(),
-        ..Default::default()
-    };
+    let params = default_flow::modification(enforced, decision, qfi);
     let payload = n4_build::build_session_modification_request(&params);
     let (_, resp_body) = client
         .session_request(
@@ -13988,7 +13872,7 @@ async fn handle_sm_context_retrieve(sm_context_ref: &str) -> SbiResponse {
                 if up_security::integrity_required(binding.up_security) {
                     return None;
                 }
-                binding.mapped_eps_bearer_id
+                binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id)
             });
             let up_cnx_state = match sess.up_cnx_state {
                 context::UpCnxState::Activated => "ACTIVATED",
@@ -14443,18 +14327,13 @@ pub(crate) async fn signal_qos_monitoring(
         .into_iter()
         .filter(|f| f.qfi == b.qfi)
         .collect();
-    if context::QosCharacteristics::from_5qi(b.five_qi).is_some_and(|c| c.is_gbr()) {
-        match default_flow_bit_rates(sm_context_ref, b.qfi) {
-            Some(rates) => flows.iter_mut().for_each(|f| f.gbr = Some(rates)),
-            None => {
-                log::error!(
-                    "ref={sm_context_ref}: GBR default 5QI {} with no known rates; the QoS \
-                     Monitoring Request cannot describe the flow",
-                    b.five_qi
-                );
-                return QosMonitoringSignal::NotSent;
-            }
-        }
+    if qos_flow::is_gbr(b.five_qi) == Some(true) && flows.iter().any(|f| f.gbr.is_none()) {
+        log::error!(
+            "ref={sm_context_ref}: GBR default 5QI {} with no known rates; the QoS \
+             Monitoring Request cannot describe the flow",
+            b.five_qi
+        );
+        return QosMonitoringSignal::NotSent;
     }
     if flows.is_empty() {
         return QosMonitoringSignal::NotSent;
@@ -14602,14 +14481,14 @@ struct DefaultFlowLegs {
 
 /// Build [`DefaultFlowLegs`] for the default flow of `sm_context_ref` as `after`
 /// holds it, with PTI `pti` (0 for a network-requested modification, the request's
-/// for a UE-requested one). `five_qi_changed` puts the flow's description in N1.
+/// for a UE-requested one). `flow_changed` puts the flow's description in N1.
 /// Shared by the PCF/UDM notification path ([`signal_policy_change`]) and the
 /// UE-requested modification's RES_MO_RE leg, so both carry the same decision.
 fn default_flow_modification_legs(
     sm_context_ref: &str,
     after: &context::PolicyBinding,
     pti: u8,
-    mut five_qi_changed: bool,
+    mut flow_changed: bool,
 ) -> Result<DefaultFlowLegs, n2_transfer::TransferError> {
     let mut flows: Vec<_> = session_setup_flows(sm_context_ref, after)
         .into_iter()
@@ -14618,34 +14497,21 @@ fn default_flow_modification_legs(
     // #1385 review B1: a GBR default 5QI needs its four bit rates, on N1 (TS 24.501
     // §6.3.2.4 a) case 8: a GBR description lacking one is rejected) and on N2 (TS
     // 38.413 §9.3.1.12: GBR QoS Flow Information "shall be present" for a GBR flow).
-    // They come from the session's bearer for the default QFI. Without them neither
+    // `session_setup_flows` has them. Without them neither
     // leg can describe the flow validly, so the flow is left out of both and only the
     // Session-AMBR is signalled.
-    let gbr_5qi = context::QosCharacteristics::from_5qi(after.five_qi).is_some_and(|c| c.is_gbr());
-    let gbr = gbr_5qi
-        .then(|| default_flow_bit_rates(sm_context_ref, after.qfi))
-        .flatten();
-    let mut flow_left_out = false;
-    if gbr_5qi {
-        match gbr {
-            Some(rates) => {
-                for f in &mut flows {
-                    f.gbr = Some(rates);
-                }
-            }
-            None => {
-                log::error!(
-                    "ref={sm_context_ref}: default 5QI {} is a GBR 5QI but no GFBR/MFBR is \
-                     known for QFI {}; the flow cannot be described, so only the \
-                     Session-AMBR is signalled",
-                    after.five_qi,
-                    after.qfi
-                );
-                flows.clear();
-                five_qi_changed = false;
-                flow_left_out = true;
-            }
-        }
+    let gbr = flows.first().and_then(|f| f.gbr);
+    let flow_left_out = qos_flow::is_gbr(after.five_qi) == Some(true) && gbr.is_none();
+    if flow_left_out {
+        log::error!(
+            "ref={sm_context_ref}: default 5QI {} is a GBR 5QI but no GFBR/MFBR is \
+             known for QFI {}; the flow cannot be described, so only the \
+             Session-AMBR is signalled",
+            after.five_qi,
+            after.qfi
+        );
+        flows.clear();
+        flow_changed = false;
     }
     // #2665: the flows besides the default one.
     let own = qos_flow::changes_for_ue(&after.qos_unsynced, &after.pcc_sdf, &after.qos_flows);
@@ -14656,9 +14522,9 @@ fn default_flow_modification_legs(
         after.ambr_dl_bps,
         after.ambr_ul_bps,
         after.qfi,
-        five_qi_changed.then_some(policy::ModifiedFlowQos {
+        flow_changed.then_some(policy::ModifiedFlowQos {
             five_qi: after.five_qi,
-            gbr: gbr.map(|g| (g.gfbr_ul, g.gfbr_dl, g.mfbr_ul, g.mfbr_dl)),
+            gbr: gbr.map(Into::into),
         }),
         own,
     );
@@ -14705,7 +14571,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
     };
     let ambr_changed =
         (after.ambr_ul_bps, after.ambr_dl_bps) != (before.ambr_ul_bps, before.ambr_dl_bps);
-    let five_qi_changed = after.five_qi != before.five_qi;
+    let flow_changed = default_flow_changed(before, &after);
     // #1409: the ARP is not UE-facing (TS 24.501 §9.11.4.12 has no ARP parameter), but
     // the NG-RAN holds it in the flow's QoS profile (TS 38.413 §9.3.1.12), so an
     // ARP-only change is signalled too. Step 3b carries an N1 SM container in every
@@ -14713,7 +14579,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
     // restated, no QoS flow description).
     let arp_changed = after.arp_priority_level != before.arp_priority_level;
     let flows_changed = !after.qos_unsynced.is_empty();
-    if !ambr_changed && !five_qi_changed && !arp_changed && !flows_changed {
+    if !ambr_changed && !flow_changed && !arp_changed && !flows_changed {
         log::debug!(
             "ref={sm_context_ref}: the policy change leaves the Session-AMBR, the default \
              5QI and its ARP as they were; no PDU Session Modification toward the UE"
@@ -14759,7 +14625,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         );
         return;
     };
-    let legs = match default_flow_modification_legs(sm_context_ref, &after, 0, five_qi_changed) {
+    let legs = match default_flow_modification_legs(sm_context_ref, &after, 0, flow_changed) {
         Ok(legs) => legs,
         Err(e) => {
             log::error!(
@@ -14816,6 +14682,26 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         )
         .await;
     });
+}
+
+/// Whether the default QoS flow is to be described to the UE again: another 5QI, or other bit
+/// rates (#2741).
+fn default_flow_changed(before: &context::PolicyBinding, after: &context::PolicyBinding) -> bool {
+    let of = |b: &context::PolicyBinding| (b.five_qi, b.default_flow_rates());
+    of(before) != of(after)
+}
+
+/// The GBR QoS Flow Information of the session's default flow, when its 5QI is a GBR one
+/// (#2741): the rates it was authorised with, or for a session moved from EPS its bearer's.
+fn default_flow_gbr(
+    sm_context_ref: &str,
+    binding: &context::PolicyBinding,
+) -> Option<n2_transfer::Gbr> {
+    if qos_flow::is_gbr(binding.five_qi) != Some(true) {
+        return None;
+    }
+    (binding.default_flow_rates().map(Into::into))
+        .or_else(|| default_flow_bit_rates(sm_context_ref, binding.qfi))
 }
 
 /// The GFBR/MFBR of the session's bearer for the default QFI, when it carries any
@@ -14998,10 +14884,39 @@ fn enforced_policy_decision(binding: &context::PolicyBinding) -> policy::PolicyD
         def_five_qi: binding.five_qi,
         arp_priority_level: binding.arp_priority_level,
         def_arp: binding.def_arp.clone(),
+        def_rates: binding.default_rates,
         pcc_rules: binding.pcc_decisions.rules(binding.five_qi),
         pcc_decisions: binding.pcc_decisions.clone(),
         ..policy::PolicyDecision::config_default()
     }
+}
+
+/// What the session is to enforce after the PCF's delta `json` over what it does as `enforced`
+/// says. A default QoS that cannot be put in force, a GBR 5QI without its bit rates, leaves the
+/// session rule as it was (#2741, TS 29.512 §4.2.4.21).
+fn decision_after(
+    sm_context_ref: &str,
+    enforced: &context::PolicyBinding,
+    json: &serde_json::Value,
+) -> policy::PolicyDecision {
+    let mut dec = policy::merge_sm_policy_decision(enforced_policy_decision(enforced), json);
+    if dec.default_flow_lacks_rates()
+        && default_flow_bit_rates(sm_context_ref, enforced.qfi).is_none()
+    {
+        log::error!(
+            "ref={sm_context_ref}: the PCF gives the GBR 5QI {} for the default QoS flow \
+             without its bit rates; the session rule stays as it was (5QI {})",
+            dec.def_five_qi,
+            enforced.five_qi
+        );
+        dec.sess_ambr_ul_bps = enforced.ambr_ul_bps;
+        dec.sess_ambr_dl_bps = enforced.ambr_dl_bps;
+        dec.def_five_qi = enforced.five_qi;
+        dec.arp_priority_level = enforced.arp_priority_level;
+        dec.def_arp = enforced.def_arp.clone();
+        dec.def_rates = enforced.default_rates;
+    }
+    dec
 }
 
 /// Handle SM Policy Update Notification (from PCF, TS 29.512 §4.2.3.2):
@@ -15045,7 +14960,7 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
 
     // #1387: a delta over what the session ENFORCES (TS 29.512 §4.2.6.1), not a
     // replacement built from the config default -- see `merge_sm_policy_decision`.
-    let dec = policy::merge_sm_policy_decision(enforced_policy_decision(&binding), decision_json);
+    let dec = decision_after(sm_context_ref, &binding, decision_json);
     // #2208: the decision's QoS monitoring delta, applied to the PSA's SRRs.
     apply_qos_monitoring_policy(sm_context_ref, &dec);
 
@@ -15060,13 +14975,12 @@ async fn handle_sm_policy_notify(sm_context_ref: &str, request: &SbiRequest) -> 
     // #2315: and the PCC rules the UPF enforces, when they change.
     let mut pcc_sdf = PccSdfOutcome::default();
     if let Some(seid) = lookup_upf_seid(sm_context_ref) {
-        if let Err(e) = pfcp_update_session_qer(
+        if let Err(e) = pfcp_update_session_qos(
             smf_n4_seid_for(sm_context_ref),
             seid,
             binding.qfi,
-            dec.sess_ambr_ul_bps,
-            dec.sess_ambr_dl_bps,
-            transport_marking::changed(&binding, dec.def_five_qi, dec.arp_priority_level),
+            Some(&binding),
+            &dec,
         )
         .await
         {
@@ -15421,7 +15335,9 @@ async fn apply_pcc_sdf(
         &binding.pcc_sdf_unconfirmed,
         plan,
     );
-    let Some(flow) = binding.pcc_sdf_flow else {
+    // The default QoS is in force by now.
+    let flow = binding.pcc_sdf_flow;
+    let Some(flow) = flow.map(|f| default_flow::refs_after(f, dec)) else {
         // A session moved from EPS, or from before #2315, gets no SDF rule (module
         // doc); its rules are neither changed nor reported here: an EPS bearer may
         // carry them.
@@ -15711,8 +15627,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     // Rebuild the same decision the establishment path would build now, so one code
     // path decides what a subscription means (`apply_subscribed_baseline` over the
     // config default) rather than two.
-    let mut decision = policy::PolicyDecision::config_default_for_dnn(&binding.dnn);
-    decision.apply_subscribed_baseline(&subscribed);
+    let mut decision = default_flow::local_decision(&binding.dnn, Some(&subscribed));
     let unchanged = || {
         log::info!(
             "[{}] SM data notification for ref={sm_context_ref} changes nothing this \
@@ -15769,6 +15684,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
         if decision.sess_ambr_ul_bps == binding.ambr_ul_bps
             && decision.sess_ambr_dl_bps == binding.ambr_dl_bps
             && decision.def_five_qi == binding.five_qi
+            && decision.default_flow_rates() == binding.default_flow_rates()
             && decision.arp_priority_level == binding.arp_priority_level
         {
             return unchanged();
@@ -15804,7 +15720,7 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     let mut sdm_sdf_binding = None;
     if let Some(json) = answer {
         let enforced = lookup_policy_binding(sm_context_ref).unwrap_or_else(|| binding.clone());
-        decision = policy::merge_sm_policy_decision(enforced_policy_decision(&enforced), &json);
+        decision = decision_after(sm_context_ref, &enforced, &json);
         apply_qos_monitoring_policy(sm_context_ref, &decision);
         log::info!(
             "[{}] PCF re-authorised ref={sm_context_ref}: AMBR UL/DL {}/{} -> {}/{} bps, \
@@ -15829,13 +15745,12 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     let mut pcc_sdf = PccSdfOutcome::default();
     if let Some(seid) = lookup_upf_seid(sm_context_ref) {
         let enforced = sdm_sdf_binding.as_ref().unwrap_or(&binding);
-        if let Err(e) = pfcp_update_session_qer(
+        if let Err(e) = pfcp_update_session_qos(
             smf_n4_seid_for(sm_context_ref),
             seid,
             binding.qfi,
-            decision.sess_ambr_ul_bps,
-            decision.sess_ambr_dl_bps,
-            transport_marking::changed(enforced, decision.def_five_qi, decision.arp_priority_level),
+            Some(enforced),
+            &decision,
         )
         .await
         {
@@ -15853,6 +15768,9 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
                 b.ambr_ul_bps = decision.sess_ambr_ul_bps;
                 b.ambr_dl_bps = decision.sess_ambr_dl_bps;
                 b.five_qi = decision.def_five_qi;
+                b.default_rates = decision.def_rates;
+                b.pcc_sdf_flow =
+                    (b.pcc_sdf_flow).map(|flow| default_flow::refs_after(flow, &decision));
                 b.arp_priority_level = decision.arp_priority_level;
                 if let (true, Some(enf)) = (pcf_answered, sdm_sdf_binding.as_ref()) {
                     // #2315: those the UPF did not take as they were.
@@ -16072,6 +15990,7 @@ mod tests {
     mod establishment_outcome;
     mod event_options;
     mod event_targets;
+    mod gbr_default_flow;
     mod limits;
     mod log_identities;
     mod pcc_rules;
@@ -17592,7 +17511,7 @@ mod tests {
             qfi: 9,
             ambr_ul_bps: 100_000_000,
             ambr_dl_bps: 100_000_000,
-            xr_flow: None,
+            default_rates: None,
         };
         let result = pfcp_session_establish(seid, [10, 45, 3, 11], "internet", 1, &qos)
             .await
@@ -19830,7 +19749,7 @@ mod tests {
         let bytes = build_setup_request_transfer(
             0x0001_0001,
             [10, 45, 0, 1],
-            default_flow(1, 9, 8),
+            default_flow(1, 9, 8, None),
             0,
             0,
             None,
@@ -19848,7 +19767,7 @@ mod tests {
         let bytes = build_setup_request_transfer(
             0x0001_0001,
             [10, 45, 0, 1],
-            default_flow(1, 9, 8),
+            default_flow(1, 9, 8, None),
             0,
             0,
             None,
@@ -20113,7 +20032,7 @@ mod tests {
         let n2 = build_setup_request_transfer(
             0x0001_0001,
             [10, 45, 0, 1],
-            default_flow(1, 9, 8),
+            default_flow(1, 9, 8, None),
             0,
             0,
             None,
@@ -21770,6 +21689,7 @@ mod tests {
                         qos_not_guaranteed: Default::default(),
                         ue_created_rules: Default::default(),
                         def_arp: None,
+                        default_rates: Default::default(),
                         pcc_sdf_flow: None,
                         pcc_sdf_unconfirmed: Default::default(),
                         usage: Default::default(),
@@ -23581,7 +23501,7 @@ mod tests {
             qfi: 9,
             ambr_ul_bps: 100_000_000,
             ambr_dl_bps: 100_000_000,
-            xr_flow: None,
+            default_rates: None,
         };
         pfcp_session_establish(0x0797, [10, 45, 7, 97], "internet", 1, &qos)
             .await
@@ -23627,7 +23547,7 @@ mod tests {
             qfi: 9,
             ambr_ul_bps: 100_000_000,
             ambr_dl_bps: 100_000_000,
-            xr_flow: None,
+            default_rates: None,
         };
         pfcp_session_establish(0x2314, [10, 45, 23, 14], "internet", 1, &qos)
             .await
@@ -23668,7 +23588,7 @@ mod tests {
             qfi: 9,
             ambr_ul_bps: 100_000_000,
             ambr_dl_bps: 100_000_000,
-            xr_flow: None,
+            default_rates: None,
         };
         pfcp_session_establish(0x0080, [10, 45, 0, 80], "internet", 1, &qos)
             .await
@@ -23782,7 +23702,7 @@ mod tests {
             qfi: 9,
             ambr_ul_bps: 100_000_000,
             ambr_dl_bps: 100_000_000,
-            xr_flow: None,
+            default_rates: None,
         };
         pfcp_session_establish(0x0081, [10, 45, 0, 81], "internet", 1, &qos)
             .await
@@ -32913,7 +32833,7 @@ mod tests {
             arp_priority_level: Some(3),
             ..Default::default()
         };
-        let mut decision = policy::PolicyDecision::config_default_for_dnn("internet");
+        let mut decision = policy::PolicyDecision::config_default();
         let configured_5qi = decision.def_five_qi;
         decision.apply_subscribed_baseline(&subscribed);
         assert_eq!(decision.sess_ambr_ul_bps, 100_000_000);
@@ -32930,7 +32850,7 @@ mod tests {
             sess_ambr_ul_bps: Some(1_000_000),
             ..Default::default()
         };
-        let mut decision = policy::PolicyDecision::config_default_for_dnn("internet");
+        let mut decision = policy::PolicyDecision::config_default();
         let configured_dl = decision.sess_ambr_dl_bps;
         decision.apply_subscribed_baseline(&partial);
         assert_eq!(decision.sess_ambr_ul_bps, 1_000_000);
@@ -32941,7 +32861,7 @@ mod tests {
         assert_eq!(decision.def_five_qi, 9);
 
         // An empty subscription changes nothing at all.
-        let mut decision = policy::PolicyDecision::config_default_for_dnn("internet");
+        let mut decision = policy::PolicyDecision::config_default();
         let before = (
             decision.sess_ambr_ul_bps,
             decision.sess_ambr_dl_bps,
@@ -36673,12 +36593,11 @@ mod tests {
         );
     }
 
-    /// #2395: the recovered PDR 1 names QER 1, the Session-AMBR QER every establishment
-    /// creates, and its QFI, whatever the binding's 5QI says. It named QER 2 when the
-    /// binding's 5QI was an XR one (82-85), but QER 2 exists only when the
-    /// establishment's policy gave an XR flow, and the binding's 5QI follows later policy
-    /// updates: a session moved to an XR 5QI after it was established had its PDR 1
-    /// re-created naming a QER the UPF never held, which the UPF refuses (TS 29.244
+    /// #2395: the recovered PDR 1 names the QER of the default flow, else QER 1, the Session-AMBR
+    /// QER every establishment creates, and its QFI, whatever the binding's 5QI says. It named QER 2 when the
+    /// binding's 5QI was one of 82-85, but QER 2 exists only when the default flow was a GBR one
+    /// at the UPF, and the binding's 5QI follows later policy updates: a session moved to such
+    /// a 5QI had its PDR 1 re-created naming a QER the UPF never held, which it refuses (TS 29.244
     /// §6.3.3.3), leaving the session with no uplink.
     #[tokio::test]
     async fn a_recovered_uplink_pdr_names_the_session_qer_2395() {
@@ -36686,37 +36605,43 @@ mod tests {
         let _seeded = crate::context::SeededState::track();
         let upf = pfcp_path::stand_in::associated_upf().await;
         let (amf, port, _pages) = counting_amf().await;
-        const REF: &str = "91239";
-        restore_without_endpoint(REF, "imsi-001010000091239", upf.upf_seid, port);
-        // The policy moved the session to an XR 5QI after its establishment.
-        if let Ok(ctx) = smf_self().read() {
-            if let Ok(mut m) = ctx.policy_bindings.write() {
-                m.get_mut(REF).expect("restored").five_qi = 82;
+        // #2741: known for a session established since, whose default flow may have QER 2.
+        for (reference, held, named, other) in [("91239", None, 1, 2), ("91240", Some(2), 2, 1)] {
+            let supi = format!("imsi-0010100000{reference}");
+            restore_without_endpoint(reference, &supi, upf.upf_seid, port);
+            // Another 5QI, which the UPF was not told.
+            if let Ok(ctx) = smf_self().read() {
+                if let Ok(mut m) = ctx.policy_bindings.write() {
+                    let b = m.get_mut(reference).expect("restored");
+                    b.five_qi = 82;
+                    b.pcc_sdf_flow = held.map(|qer_id| pcc_sdf::FlowRefs { qer_id, qfi: 1 });
+                }
             }
+            upf.clear_seen();
+            let smf_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            handle_pfcp_session_report(
+                &smf_sock,
+                &dldr_report_packet(context::derive_cp_n4_seid(reference), 1),
+                upf.client.peer(),
+            )
+            .await;
+            let mods = upf.modification_bodies();
+            assert_recovery_mods(&mods);
+            let qer = |id: u8| [0x00, 0x6D, 0x00, 0x04, 0, 0, 0, id];
+            let qfi_1 = [0x00, 0x7C, 0x00, 0x01, 1];
+            assert!(
+                mods[1].windows(8).any(|w| w == qer(named))
+                    && !mods[1].windows(8).any(|w| w == qer(other)),
+                "PDR 1 names QER {named} alone: {:02x?}",
+                mods[1]
+            );
+            assert!(
+                mods[1].windows(5).any(|w| w == qfi_1),
+                "with the session's QFI 1: {:02x?}",
+                mods[1]
+            );
         }
-        upf.clear_seen();
-        let smf_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        handle_pfcp_session_report(
-            &smf_sock,
-            &dldr_report_packet(context::derive_cp_n4_seid(REF), 1),
-            upf.client.peer(),
-        )
-        .await;
-        let mods = upf.modification_bodies();
         amf.stop().await.expect("stop");
-        assert_recovery_mods(&mods);
-        let qer = |id: u8| [0x00, 0x6D, 0x00, 0x04, 0, 0, 0, id];
-        let qfi_1 = [0x00, 0x7C, 0x00, 0x01, 1];
-        assert!(
-            mods[1].windows(8).any(|w| w == qer(1)) && !mods[1].windows(8).any(|w| w == qer(2)),
-            "PDR 1 names QER 1, not QER 2: {:02x?}",
-            mods[1]
-        );
-        assert!(
-            mods[1].windows(5).any(|w| w == qfi_1),
-            "with the session's QFI 1: {:02x?}",
-            mods[1]
-        );
     }
 
     /// #1230 review 2: recovery is single-flight. A paging and an ACTIVATING for the
@@ -40478,7 +40403,7 @@ mod tests {
             qfi: 9,
             ambr_ul_bps: 100_000_000,
             ambr_dl_bps: 100_000_000,
-            xr_flow: None,
+            default_rates: None,
         };
         let sdf = vec![pcc_sdf::SdfRule {
             rule_id: "A".into(),
@@ -42044,7 +41969,7 @@ mod tests {
         );
         cancel_gsm_timer(&sm_context_ref, timer::SmfTimerId::T3591);
 
-        // A GBR default 5QI (82, an XR one) with the session's bearer for QFI 9 holding
+        // A GBR default 5QI (82) with the session's bearer for QFI 9 holding
         // GFBR 2/4 Mbps and MFBR 6/8 Mbps (UL/DL).
         if let Ok(ctx) = smf_self().read() {
             let sess = ctx
@@ -45208,7 +45133,7 @@ mod path_switch_ack_tests {
             &build_setup_request_transfer(
                 0x0001_0001,
                 [10, 45, 0, 1],
-                default_flow(1, 9, 8),
+                default_flow(1, 9, 8, None),
                 200_000_000,
                 100_000_000,
                 None,
@@ -45459,7 +45384,7 @@ mod path_switch_ack_tests {
         assert_eq!(flows.len(), 1);
         assert_eq!(
             flows[0].arp,
-            default_flow(1, 9, 8)[0].arp,
+            default_flow(1, 9, 8, None)[0].arp,
             "the establishment's ARP"
         );
         assert_eq!(flows[0].e_rab_id, Some(5));
@@ -45516,7 +45441,7 @@ mod path_switch_ack_tests {
             build_setup_request_transfer(
                 0x0005_0007,
                 [10, 45, 0, 9],
-                default_flow(5, 7, 3),
+                default_flow(5, 7, 3, None),
                 0,
                 0,
                 None
