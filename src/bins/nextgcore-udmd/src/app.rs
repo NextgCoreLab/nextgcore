@@ -2817,6 +2817,16 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         Err(refused) => return *refused,
     };
 
+    // #3567: after a data loss at the UDR the consumer subscribes again.
+    let again = match sub_data.get("udrRestartInd") {
+        None => false,
+        Some(serde_json::Value::Bool(again)) => *again,
+        Some(_) => {
+            let detail = "udrRestartInd is not a boolean";
+            return send_bad_request(detail, Some("OPTIONAL_IE_INCORRECT"));
+        }
+    };
+
     let lifetime = match sdm_lifetime(supi, nf_instance_id.as_deref(), &sub_data).await {
         Ok(lifetime) => lifetime,
         Err(refused) => return *refused,
@@ -2833,6 +2843,7 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
     sub.implicit = lifetime.implicit;
     sub.expiry = lifetime.expiry;
     let subscription_id = sub.id.clone();
+    let made = sub.clone();
     let of_the_udr = crate::sdm_udr::monitors_provisioned_data(&sub);
     let dropped = {
         // #1836: stored and written to the state file before the 201, so a
@@ -2897,6 +2908,10 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         crate::sdm_udr::spawn_reconcile(&other.supi);
     }
 
+    if again {
+        end_older_ones_of(&made).await;
+    }
+
     let mut created = serde_json::json!({
         "subscriptionId": subscription_id,
         "nfInstanceId": nf_instance_id,
@@ -2920,6 +2935,42 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         )
         .with_json_body(&created)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
+}
+
+/// #3567: `made` takes the place of the subscriptions that its consumer had for the same
+/// (TS 23.527 §6.7.2 step 7: the profile is overwritten): this UDM did not lose them with the
+/// UDR, and the consumer would be told each change twice.
+async fn end_older_ones_of(made: &UdmSdmSubscription) {
+    let same = |old: &UdmSdmSubscription| {
+        let covered = |uri| made.monitored_resource_uris.contains(uri);
+        old.id != made.id
+            && old.owner == made.owner
+            && old.nf_instance_id == made.nf_instance_id
+            && old.callback_reference == made.callback_reference
+            && old.monitored_resource_uris.iter().all(covered)
+    };
+    let held = crate::sdm_udr::state_lock().await;
+    let ended: Vec<String> = match udm_self().read() {
+        Ok(context) => {
+            let mut ended = Vec::new();
+            for old in context.sdm_subscriptions_for_supi(&made.supi) {
+                if same(&old) {
+                    context.sdm_subscription_remove(&old.id);
+                    ended.push(old.id);
+                }
+            }
+            ended
+        }
+        Err(_) => return,
+    };
+    let recs: Vec<_> = ended
+        .iter()
+        .map(|id| crate::sdm_udr::Rec::Sub(id))
+        .collect();
+    if let Err(e) = crate::sdm_udr::persist_locked(&held, &recs).await {
+        // A restart brings them back until the consumer ends them.
+        log::error!("replaced SDM subscriptions not removed from the state file: {e}");
+    }
 }
 
 /// Those of `uris` whose changes this UDM tells, which are the ones a subscription is
@@ -8475,13 +8526,17 @@ mod tests {
         {
             let map = store.lock().expect("store");
             assert_eq!(
-                map.get(&udr_key("amf-3gpp-access")),
-                Some(&three_gpp),
+                map.get(&udr_key("amf-3gpp-access"))
+                    .cloned()
+                    .map(crate::uecm::as_sent),
+                Some(three_gpp),
                 "the 3GPP UDR record must be untouched by the non-3GPP registration"
             );
             assert_eq!(
-                map.get(&udr_key("amf-non-3gpp-access")),
-                Some(&non_3gpp),
+                map.get(&udr_key("amf-non-3gpp-access"))
+                    .cloned()
+                    .map(crate::uecm::as_sent),
+                Some(non_3gpp),
                 "the non-3GPP registration lives in its own UDR resource"
             );
         }
