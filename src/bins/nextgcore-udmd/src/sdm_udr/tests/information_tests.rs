@@ -204,6 +204,17 @@ fn answering(status: u16) -> Arc<std::sync::atomic::AtomicU16> {
     Arc::new(status.into())
 }
 
+/// Wait until `there` is true.
+async fn until(there: impl Fn() -> bool) {
+    for _ in 0..2_000 {
+        if there() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("waited for 10 seconds");
+}
+
 /// The changes without the information for the UE, and what of that changed.
 #[test]
 fn the_information_for_the_ue_is_taken_out_of_the_changes_2790() {
@@ -678,27 +689,36 @@ async fn the_acknowledged_parameters_go_with_the_subscriber_2790() {
     crash().await;
 }
 
-/// A change that comes while the am-data is being read is not in what the UDR answers: the
-/// AMF still gets it.
+/// A change that comes while the am-data is being read is not in what the UDR answers. The
+/// AMF gets it after the answer, with a later counter, so that the UE ends with it: also
+/// when the AMF has it before (#3573), and the UE acknowledged it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
 async fn a_change_during_a_read_is_not_lost_2790() {
     let rig = Rig::new().await;
-    let combined = |supi: &str| format!("/nudm-sdm/v2/{supi}?dataset-names=AM");
-    let alone = |supi: &str| format!("/nudm-sdm/v2/{supi}/am-data");
-    for (supi, read, member) in [
-        ("imsi-001010000279011", alone("imsi-001010000279011"), ""),
-        (
-            "imsi-001010000279012",
-            combined("imsi-001010000279012"),
-            "/amData",
-        ),
-    ] {
-        let (_amf, callback, seen) = scripted_consumer(vec![], answering(204)).await;
+    let counter = |info: &Value| {
+        let counter = info.get("countersor").or(info.get("counterUpu"));
+        counter.expect("a counter").as_str().unwrap().to_string()
+    };
+    let cases = [("sorInfo", false), ("sorInfo", true), ("upuInfo", true)]
+        .into_iter()
+        .flat_map(|(member, delivered)| [(member, delivered, ""), (member, delivered, "/amData")]);
+    for (n, (member, delivered, within)) in cases.enumerate() {
+        let what = format!("{member}, delivered before: {delivered}, {within}");
+        let supi = &format!("imsi-0010100002791{n:02}");
+        let info = |value: &str| {
+            let mut doc = gpsis(1);
+            doc[member] = match member {
+                "sorInfo" => steering(value),
+                _ => parameters(value),
+            };
+            doc
+        };
+        let (old, new) = (info("01"), info("02"));
+        let amf_answers = answering(if delivered { 204 } else { 500 });
+        let (_amf, callback, seen) = scripted_consumer(vec![], amf_answers.clone()).await;
         rig.register(supi, "amf-3gpp-access", "amf-a", Some(PEI))
             .await;
-        let mut old = gpsis(1);
-        old["sorInfo"] = steering("01");
         rig.provision(supi, old.clone());
         rig.subscribe(supi, "amf-a", &callback).await;
         let held = Arc::new(tokio::sync::Semaphore::new(0));
@@ -710,31 +730,83 @@ async fn a_change_during_a_read_is_not_lost_2790() {
             udr.held = Some(held.clone());
         }
         let udm = rig.udm.clone();
+        let read = match within {
+            "" => format!("/nudm-sdm/v2/{supi}/am-data"),
+            _ => format!("/nudm-sdm/v2/{supi}?dataset-names=AM"),
+        };
         let read = tokio::spawn(async move { on_udm(&udm, "GET", &read, Value::Null).await });
-        while rig.udr.lock().unwrap().held.is_some() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        // The AUSF fails so often that the next try is far off when the read ends. Not with
-        // 503, after which it is asked less.
-        rig.ausf().status = 500;
-        let asked = rig.ausf().asked;
-        let mut new = gpsis(1);
-        new["sorInfo"] = steering("02");
+        until(|| rig.udr.lock().unwrap().held.is_none()).await;
+        // The UDR has its answer, and the information changes.
         rig.change(supi, new.clone()).await;
-        while rig.ausf().asked < asked + 5 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        if delivered {
+            wait_idle().await;
+            assert!(waiting(supi).is_empty(), "{what}");
+            assert_eq!(changes(&seen, 204).len(), 1, "{what}");
+            if member == "upuInfo" {
+                let ack = json!({"provisioningTime": "2026-01-01T00:00:00Z", "upuMacIue": XMAC});
+                assert_eq!(rig.acknowledge(supi, ack).await, 204);
+            }
+        } else {
+            until(|| !changes(&seen, 500).is_empty()).await;
         }
-        rig.ausf().status = 200;
         held.add_permits(1);
         let (status, body) = read.await.expect("read");
-        assert_eq!(status, 200);
-        let read = body.pointer(member).expect("the am-data");
-        assert_protected(&read["sorInfo"], &old["sorInfo"]);
-        assert!(changes(&seen, 204).is_empty());
+        assert_eq!(status, 200, "{what}");
+        let read = body.pointer(within).expect("the am-data");
+        assert_protected(&read[member], &old[member]);
+        assert!(delivered || changes(&seen, 204).is_empty(), "{what}");
+        amf_answers.store(204, Ordering::SeqCst);
         wait_idle().await;
+        assert!(waiting(supi).is_empty(), "{what}");
         let told = changes(&seen, 204);
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert_protected(&told[0][0]["newValue"], &new["sorInfo"]);
+        let last = &told.last().expect("told")[0]["newValue"];
+        assert_protected(last, &new[member]);
+        assert!(counter(last) > counter(&read[member]), "{what}: {told:?}");
+        assert!(told.len() <= 2, "{what}: {told:?}");
     }
+    crash().await;
+}
+
+/// A read during which something else changes, or that has the new information, sends nothing
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+async fn a_read_with_the_information_as_it_is_sends_nothing_3573() {
+    let rig = Rig::new().await;
+    let supi = "imsi-001010000279030";
+    let amf_answers = answering(204);
+    let (_amf, callback, seen) = scripted_consumer(vec![], amf_answers.clone()).await;
+    rig.register(supi, "amf-3gpp-access", "amf-a", Some(PEI))
+        .await;
+    rig.provision(supi, gpsis(1));
+    rig.subscribe(supi, "amf-a", &callback).await;
+    let before = information::marks(supi);
+    let mut new = gpsis(2);
+    new["sorInfo"] = steering("01");
+    rig.change(supi, new.clone()).await;
+    wait_idle().await;
+    let told = changes(&seen, 204).len();
+    // The answer of the UDR has the steering, and the old `gpsis`.
+    let mut read = gpsis(1);
+    read["sorInfo"] = steering("01");
+    let answer = information::protected_am_data(supi, read.to_string(), before).await;
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_protected(&answer["sorInfo"], &new["sorInfo"]);
+    assert!(waiting(supi).is_empty());
+    wait_idle().await;
+    assert_eq!(changes(&seen, 204).len(), told);
+    // This UDM is not told of the change yet: it has nothing newer to send.
+    let before = information::marks(supi);
+    read["sorInfo"] = steering("02");
+    information::protected_am_data(supi, read.to_string(), before).await;
+    assert!(waiting(supi).is_empty());
+    // Nor when a change waited before the read: it is on its way with the answer.
+    amf_answers.store(500, Ordering::SeqCst);
+    new["sorInfo"] = steering("03");
+    rig.change(supi, new).await;
+    until(|| !changes(&seen, 500).is_empty()).await;
+    let before = information::marks(supi);
+    information::protected_am_data(supi, read.to_string(), before).await;
+    assert!(waiting(supi).is_empty());
     crash().await;
 }
