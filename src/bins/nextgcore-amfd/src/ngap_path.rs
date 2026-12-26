@@ -2207,8 +2207,10 @@ impl UeNasContext {
             Some(NasRetx {
                 timer: NasProcTimer::T3560,
                 nas: RetxNas::Protected { plain, .. },
+                ngap_pdu,
                 ..
-            }) if plain.get(2) == Some(&message_type::SECURITY_MODE_COMMAND)
+            }) if !ngap_pdu.is_empty()
+                && plain.get(2) == Some(&message_type::SECURITY_MODE_COMMAND)
         )
     }
 
@@ -6590,6 +6592,11 @@ impl NgapServer {
             return Ok(());
         };
 
+        // Before anything can refuse the request.
+        if let Some(guti) = &req.guti {
+            self.guti_was_named_in_clear(guti);
+        }
+
         // An unknown element that must be understood (§7.5.1 b)). What follows it was not read,
         // so the request is not acted on.
         if let Some(iei) = req.not_comprehended {
@@ -7355,8 +7362,6 @@ impl NgapServer {
         }
 
         if matched_next_guti {
-            self.ue_auth_state
-                .with_mut(known.id, |s| s.note_guti_in_clear(presented.tmsi));
             log::info!(
                 "[{supi}] Registration presents the REALLOCATED 5G-GUTI \
                  (5G-TMSI=0x{:08x}), which the UE never acknowledged: once the UE is \
@@ -8066,52 +8071,12 @@ impl NgapServer {
                 .await?;
             return Ok(());
         };
-        // INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT is the correct header type even
-        // under NIA0: it is what tells the UE a new context is being activated and which
-        // ngKSI names it. `nas_5gs_security_encode` sees `selected_int_algorithm == 0` and
-        // emits a zero MAC, which is what NIA0 means (TS 33.501 Annex D.1).
-        let Some(smc_protected) = nas_security::nas_5gs_security_encode(
-            &mut state.amf_ue,
-            &smc_plain,
-            security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
-        ) else {
-            log::error!(
-                "UE {amf_ue_ngap_id}: could not encode the Security Mode Command for the \
-                 unauthenticated emergency registration; refusing"
-            );
-            let reject =
-                gmm_build::build_registration_reject(GmmCause::SecurityModeRejectedUnspecified);
-            self.ue_auth_state.insert(amf_ue_ngap_id, state);
-            self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
-                .await?;
-            return Ok(());
-        };
-
-        state.gmm_fsm.transition_to_security_mode();
-        self.ue_auth_state.insert(amf_ue_ngap_id, state);
-        let ngap_pdu = self
-            .send_nas_pdu(
-                association_id,
-                amf_ue_ngap_id,
-                ran_ue_ngap_id,
-                &smc_protected,
-            )
-            .await?;
-        self.arm_retx(
-            amf_ue_ngap_id,
-            NasProcTimer::T3560,
-            ngap_pdu,
-            RetxNas::Protected {
-                plain: smc_plain,
-                sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
-            },
-        );
         log::warn!(
-            "Security Mode Command with NULL algorithms (NIA0/NEA0) sent to UE \
-             {amf_ue_ngap_id}: this emergency session has NO NAS integrity or ciphering \
-             protection (TS 33.501 §6.7.3.6)"
+            "UE {amf_ue_ngap_id}: NULL algorithms (NIA0/NEA0): this emergency session has NO \
+             NAS integrity or ciphering protection (TS 33.501 §6.7.3.6)"
         );
-        Ok(())
+        self.start_security_mode_control(amf_ue_ngap_id, state, smc_plain)
+            .await
     }
 
     /// Handle Authentication Response: verify HXRES*, confirm with AUSF,
@@ -8489,37 +8454,8 @@ impl NgapServer {
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return Ok(());
         };
-        let Some(smc_protected) = nas_security::nas_5gs_security_encode(
-            &mut state.amf_ue,
-            &smc_plain,
-            security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
-        ) else {
-            self.ue_auth_state.insert(amf_ue_ngap_id, state);
-            return Ok(());
-        };
-
-        // amfd-07: reflect the live SECURITY-MODE stage in the reporting GmmState.
-        state.gmm_fsm.transition_to_security_mode();
-        self.ue_auth_state.insert(amf_ue_ngap_id, state);
-        let ngap_pdu = self
-            .send_nas_pdu(
-                association_id,
-                amf_ue_ngap_id,
-                ran_ue_ngap_id,
-                &smc_protected,
-            )
-            .await?;
-        self.arm_retx(
-            amf_ue_ngap_id,
-            NasProcTimer::T3560,
-            ngap_pdu,
-            RetxNas::Protected {
-                plain: smc_plain,
-                sht: security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT,
-            },
-        );
-        log::info!("Security Mode Command sent to UE {amf_ue_ngap_id} (protected)");
-        Ok(())
+        self.start_security_mode_control(amf_ue_ngap_id, state, smc_plain)
+            .await
     }
 
     /// Handle Authentication Failure (TS 24.501 Section 5.4.1.3.7):
@@ -8789,21 +8725,22 @@ impl NgapServer {
                     return Ok(());
                 }
                 self.as_key_after_security_mode(amf_ue_ngap_id).await;
+                self.resume_emergency_service_request(
+                    association_id,
+                    amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    nas,
+                    pending,
+                )
+                .await?;
+                // After the page was looked up, which has the old 5G-S-TMSI.
                 if let Some((_, _, tmsi)) = extract_nas_message_container(nas)
                     .and_then(|request| service_request_s_tmsi(&request))
                 {
                     self.ue_auth_state
                         .with_mut(amf_ue_ngap_id, |s| s.guti_was_used(tmsi));
                 }
-                return self
-                    .resume_emergency_service_request(
-                        association_id,
-                        amf_ue_ngap_id,
-                        ran_ue_ngap_id,
-                        nas,
-                        pending,
-                    )
-                    .await;
+                return Ok(());
             }
             log::info!(
                 "UE {amf_ue_ngap_id}: a REGISTRATION REQUEST superseded the SERVICE REQUEST \

@@ -108,6 +108,7 @@ pub(super) fn registered(rig: &mut Rig, n: u32, at: At, psis: &[u8], smf: u16) -
     s.arrived_from_eps = at == At::FromEps;
     s.secure_exchange = at == At::Connected;
     s.initial_context_setup_request_sent = at != At::Idle;
+    s.initial_context_setup_response_received = at != At::Idle;
     s.suci = "suci-0-999-70-0-0-0-0000030001".to_string();
     s.policy_association_id = Some("am-x".to_string());
     s.ue_policy_association_id = Some("ue-x".to_string());
