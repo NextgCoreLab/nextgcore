@@ -1,0 +1,97 @@
+# The SCP between the NFs. It does not register with the NRF; the NFs have its address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: scp
+  labels:
+    app.kubernetes.io/name: scp
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  selector:
+    app.kubernetes.io/name: scp
+  ports:
+    - name: sbi
+      port: 7777
+      targetPort: 7777
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scp
+  labels:
+    app.kubernetes.io/name: scp
+    app.kubernetes.io/part-of: nextgcore
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: scp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: scp
+        app.kubernetes.io/part-of: nextgcore
+    spec:
+      # #1617: the nf-tls files are group fsGroup, mode 0440, so the SCP reads its key as
+      # the image's non-root user.
+      securityContext:
+        fsGroup: 999
+      initContainers:
+        - name: wait-nrf
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z -w 2 nrf.nextg-system.svc.cluster.local 7777; do echo waiting for nrf; sleep 2; done']
+      containers:
+        - name: scp
+          image: nextgcore-rust/scp:latest
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/scp/scp.yaml"]
+          ports:
+            - containerPort: 7777
+              name: sbi
+          env:
+            - name: NEXTGCORE_NRF_TLS_CA
+              value: /etc/nextgcore/certs/ca.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_CERT
+              value: /etc/nextgcore/certs/scp.crt
+            - name: NEXTGCORE_NRF_TLS_CLIENT_KEY
+              value: /etc/nextgcore/certs/scp.key
+            - name: NEXTGCORE_NRF_TLS_SERVER_NAME
+              value: nrf
+            - name: NEXTGCORE_SBI_PROFILE
+              value: "dev"
+            - name: RUST_LOG
+              value: info
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          readinessProbe:
+            tcpSocket:
+              port: 7777
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/scp
+              readOnly: true
+            - name: nf-tls
+              mountPath: /etc/nextgcore/certs
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: verify-scp-chain-config
+            items:
+              - key: scp.yaml
+                path: scp.yaml
+        - name: nf-tls
+          secret:
+            secretName: nf-tls-scp
+            defaultMode: 0440

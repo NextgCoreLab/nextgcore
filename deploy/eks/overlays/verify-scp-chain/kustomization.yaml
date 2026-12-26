@@ -1,0 +1,33 @@
+# verify-scp-chain: the whole core behind an SCP that finds the producers (TS 23.501 Annex E,
+# model D). Not a demo, so no mode and no toggles:
+#
+#   k8s/demo-check.sh verify-scp-chain                     every case
+#   VERIFY_CASE=lost k8s/demo-check.sh verify-scp-chain    one of them (scenario.sh)
+#
+#   nfs.yaml           what each NF of the base gets for this
+#   scp.yaml           the SCP and its Service; scp-config.yaml is its configuration
+#   udm-2.yaml         a second UDM, which the scenario kills
+#   nrf.yaml           the NRF's configuration, with the CA for assertions
+#   scenario.sh        the run; see its header
+#   test-scenario.sh   the self-tests, no cluster (CI runs every overlay's)
+#
+# An example, which no other render uses. No published port, no privilege, no host path and
+# no node change of its own, so EKS, kind and OpenShift run the same render. The addresses
+# of UDM, AUSF, SMF and UDR in the environment of the base stay: they are not used for a
+# producer that the SCP finds.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nextg-demo
+resources:
+  - ../demo
+  - scp.yaml
+  - udm-2.yaml
+configMapGenerator:
+  - name: verify-scp-chain-config
+    files:
+      - scp.yaml=scp-config.yaml
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - path: nfs.yaml
+  - path: nrf.yaml

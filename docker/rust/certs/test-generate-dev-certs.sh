@@ -8,6 +8,7 @@
 #   amf and amf-2          each certificate carries its own row (names are
 #                          compared whole, not as prefixes)
 #   --loopback, "-", a,b   localhost/127.0.0.1 added; no IP; both IPs
+#   --cca NF               a second certificate, for assertions; none without it
 #   refused tables         a name twice, a malformed line, a bad UUID, NF type
 #                          or name, no row: exit 1 before any key is written
 #
@@ -106,6 +107,34 @@ check "--loopback: localhost/127.0.0.1 on every row; a,b: both IPs; -: no IP" \
 gen "${T}/l" --ids "${T}/addr.txt"
 check "without --loopback again: both rows re-issued without it" \
   '[[ ${rc} == 0 && "$(grep -c "re-issuing" "${T}/out")" == 2 ]] && all_rows_ok "${T}/l" "${T}/addr.txt"'
+
+# --cca NF: the certificate and the key for client credentials assertions.
+check "without --cca: no certificate for assertions" '! ls "${T}/a"/*-cca.* >/dev/null 2>&1'
+cca_ok() {  # cca_ok DIR TABLE NAME
+  local c="$1/$3-cca.crt" text der
+  openssl verify -CAfile "$1/ca.crt" "${c}" >/dev/null 2>&1 || return 1
+  text="$(openssl x509 -in "${c}" -noout -text)"; der="$(der_hex "${c}")"
+  [[ "$(san "${c}")" == "URI:urn:uuid:$(row "$3" 3 "$2")" ]] \
+    && [[ "${der}" == *"$(types_hex "$(row "$3" 2 "$2")")"* ]] \
+    && [[ "${der}" == *0603551d25040c300a06082b06010505070325* ]] \
+    && grep -q "prime256v1" <<<"${text}" && ! grep -q "Key Encipherment" <<<"${text}" \
+    && grep -q "BEGIN PRIVATE KEY" "$1/$3-cca.key" \
+    && [[ "$(openssl x509 -in "${c}" -noout -pubkey)" == "$(openssl pkey -in "$1/$3-cca.key" -pubout)" ]]
+}
+gen "${T}/a" --ids "${T}/smf.txt" --cca amf --cca smf
+check "--cca amf, smf: P-256, id-kp-jwt alone, the ID and type of the row, no name or address; the others kept" \
+  '[[ ${rc} == 0 && "$(grep -c "already current" "${T}/out")" == "${ROWS}" && "$(ls "${T}/a"/*-cca.crt | wc -l | tr -d " ")" == 2 ]] && cca_ok "${T}/a" "${T}/smf.txt" amf && cca_ok "${T}/a" "${T}/smf.txt" smf'
+check "--cca: keys 0600, certificates 0644, no key in the output" \
+  'modes_ok "${T}/a" && ! grep -q "PRIVATE KEY" "${T}/out"'
+gen "${T}/a" --ids "${T}/smf.txt" --cca amf --cca smf
+check "--cca again: both already current" \
+  '[[ ${rc} == 0 && "$(grep -c "already current" "${T}/out")" == $((ROWS + 2)) ]]'
+gen "${T}/a" --cca amf --cca smf
+check "--cca after the ID changed: the one of smf re-issued" \
+  '[[ ${rc} == 0 ]] && grep -q "amf-cca.crt already current" "${T}/out" && cca_ok "${T}/a" "${IDS}" smf'
+rm -rf "${T}/r"; gen "${T}/r" --cca zzz
+check "refused: --cca for a name that is not in the table" \
+  '[[ ${rc} == 1 ]] && grep -q "no such row" "${T}/out" && ! ls "${T}/r"/*.key >/dev/null 2>&1'
 
 # refused TABLE-LINE WANT NAME: exit 1, WANT in the output, no key written.
 refused() {

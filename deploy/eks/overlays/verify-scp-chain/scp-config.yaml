@@ -1,0 +1,15 @@
+scp:
+  # The ID in scp.crt (docker/rust/certs/nf-identities.txt).
+  nf_instance_id: 6b1d7e3c-0000-4000-8000-000000005c90
+  plmn_ids:
+    - { mcc: "999", mnc: "70" }
+  sbi:
+    server:
+      - address: 0.0.0.0
+        port: 7777
+    client:
+      nrf:
+        - uri: https://nrf.nextg-system.svc.cluster.local:7777
+    # The SCP checks the assertions of the NFs too.
+    oauth2:
+      cca_trust_anchors: /etc/nextgcore/certs/ca.crt

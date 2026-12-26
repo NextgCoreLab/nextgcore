@@ -205,7 +205,10 @@ if [[ -z "${needed}" ]]; then
   exit 0
 fi
 
-row_id() { awk -v n="$1" '$1 !~ /^#/ && $1 == n { print $3 }' "${TABLE}"; }
+# <nf>-cca is the certificate with which <nf> signs its client credentials assertions
+# (generate-dev-certs.sh --cca). It names the instance of <nf>, and is issued only when a
+# manifest mounts it.
+row_id() { awk -v n="${1%-cca}" '$1 !~ /^#/ && $1 == n { print $3 }' "${TABLE}"; }
 for n in ${needed}; do
   [[ "${n}" == ca || -n "$(row_id "${n}")" ]] \
     || die "Secret nf-tls-${n}: no row ${n} in ${TABLE}"
@@ -299,7 +302,12 @@ if [[ -n "${keep}" ]]; then
 else
   # --- issue a new CA and create its whole set under a new version ---------
   say "issuing a new dev PKI for ${NS} (the CA key stays in ${WORK} and is deleted on exit)"
-  bash "${CERTS_DIR}/generate-dev-certs.sh" --ids "${TABLE}" --out "${WORK}/pki" >/dev/null \
+  cca=()
+  for n in ${needed}; do
+    [[ "${n}" != *-cca ]] || cca+=(--cca "${n%-cca}")
+  done
+  bash "${CERTS_DIR}/generate-dev-certs.sh" --ids "${TABLE}" --out "${WORK}/pki" \
+    ${cca[@]+"${cca[@]}"} >/dev/null \
     || die "generate-dev-certs.sh failed"
   ver="$(sha256sum "${WORK}/pki/ca.crt" | cut -c1-16)"
   for n in ${needed}; do
