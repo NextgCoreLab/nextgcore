@@ -391,3 +391,127 @@ pub(crate) fn send_error(e: SendError) -> io::Error {
     };
     io::Error::new(kind, e)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dtls::{Credentials, HandshakeLimit};
+
+    macro_rules! credentials {
+        ($name:literal) => {
+            Credentials::from_pem(
+                include_bytes!(concat!(
+                    "../tests/rsa_test_material/test-only-",
+                    $name,
+                    ".pem"
+                )),
+                include_bytes!(concat!(
+                    "../tests/rsa_test_material/test-only-",
+                    $name,
+                    "-key.pem"
+                )),
+                include_bytes!("../tests/rsa_test_material/test-only-ca.pem"),
+                std::time::SystemTime::now(),
+            )
+            .unwrap()
+        };
+    }
+
+    /// The client's part up to its Finished, all of it under the empty key.
+    fn handshake_under_the_empty_key(sock: &KernelSctpSocket) {
+        let config = credentials!("gnb").client("amf.example").unwrap();
+        let mut session = Session::client(&config, Instant::now()).unwrap();
+        let mut buffer = vec![0; MAX_RECORD];
+        loop {
+            while let Some(step) = session.next_step() {
+                match step {
+                    Step::AddKey(key) => sock.add_auth_key(EXPORTED_KEY, key.as_ref()).unwrap(),
+                    Step::Send(record) => {
+                        sock.send(&record, NGAP_DTLS_PPID, 0).unwrap();
+                        // Epoch 1: the Finished.
+                        if record[4] == 1 {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let (n, _, flags) = sock.recv_msg(&mut buffer).unwrap();
+            if flags & crate::MSG_NOTIFICATION == 0 {
+                session.receive(Instant::now(), &buffer[..n]).unwrap();
+            }
+        }
+    }
+
+    /// A message that SCTP has already queued when the empty key is deleted still counts as
+    /// sent under that key. The session is not open before it has seen that message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_was_queued_under_the_empty_key_is_read_before_the_session_is_open() {
+        let listener = KernelSctpSocket::server_with_auth("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = KernelSctpSocket::client_with_auth(listener.local_addr(), None).unwrap();
+        let client = Arc::new(client);
+        let (accepted, peer) = listener.accept().unwrap();
+        let config = credentials!("amf").server().unwrap();
+        let permit = HandshakeLimit::new(1, 1).begin(peer.ip()).unwrap();
+        let session = Session::server(&config, permit, Instant::now());
+        let socket = Arc::new(Socket::new(accepted).unwrap());
+        let reader = Reader::new(MAX_RECORD, MAX_RECORD);
+        let mut link = Link::new(socket, None, session, reader, None);
+
+        let handshake = Arc::clone(&client);
+        let handshake =
+            tokio::task::spawn_blocking(move || handshake_under_the_empty_key(&handshake));
+        // The second wait is the one after the ChangeCipherSpec. Next comes the deletion.
+        let mut waits = 0;
+        while waits < 2 {
+            link.carry_out().await.unwrap();
+            let was_drying = link.is_drying;
+            let read = link.reader.next(&link.socket).await.unwrap();
+            assert!(link.take(read).unwrap().is_none());
+            waits += usize::from(was_drying && !link.is_drying);
+        }
+        handshake.await.unwrap();
+        let mut forged = vec![23, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 1, 0, 40];
+        forged.extend([0; 40]);
+        client.send(&forged, NGAP_DTLS_PPID, 0).unwrap();
+        while !client.is_acknowledged().unwrap() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let end = link.next().await.unwrap_err();
+        assert!(matches!(end, Over::Dtls(_)), "{end:?}");
+        assert!(!link.is_open);
+    }
+
+    /// The wait before the close_notify includes the messages that SCTP does not have yet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wait_includes_what_the_socket_has_no_room_for() {
+        struct Full;
+        impl crate::outbound::Wire for Full {
+            fn send_now(&self, _: u16, _: &[u8]) -> io::Result<()> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            async fn send(&self, _: u16, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let listener = KernelSctpSocket::server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = KernelSctpSocket::client(listener.local_addr(), None).unwrap();
+        let config = credentials!("gnb").client("amf.example").unwrap();
+        let session = Session::client(&config, Instant::now()).unwrap();
+        let outbound: Arc<Outbound> = Arc::default();
+        outbound.send(&Full, 0, b"last message").unwrap();
+        let socket = Arc::new(Socket::new(client).unwrap());
+        let reader = Reader::new(MAX_RECORD, MAX_RECORD);
+        let mut link = Link::new(socket, Some(Arc::clone(&outbound)), session, reader, None);
+        link.step = Some(Step::WaitAcked);
+
+        let early = tokio::time::timeout(Duration::from_millis(100), link.carry_out()).await;
+        assert!(early.is_err() && !link.is_drying);
+        tokio::select! {
+            done = link.carry_out() => done.unwrap(),
+            reason = outbound.run(&Full) => panic!("{reason}"),
+        }
+        assert!(link.is_drying);
+    }
+}
