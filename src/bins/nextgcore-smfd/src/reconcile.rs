@@ -85,6 +85,9 @@ pub enum Cleanup {
     SdmUnsubscribe {
         supi: String,
         subscription_id: String,
+        /// `PolicyBinding::sdm_subscription_udm`.
+        #[serde(default)]
+        udm: Option<(String, u16)>,
     },
     /// Neasdf_DNSContext_Delete (TS 29.556 §5.2.2.4) at the EASDF that has the context, when it
     /// is on record (#3050).
@@ -142,6 +145,7 @@ impl Cleanup {
             Cleanup::SdmUnsubscribe {
                 supi,
                 subscription_id,
+                ..
             } => format!(
                 "[{}] Nudm_SDM_Unsubscribe({subscription_id})",
                 crate::context::log_ue(supi)
@@ -476,13 +480,18 @@ async fn attempt(c: &Cleanup) -> Attempt {
         Cleanup::SdmUnsubscribe {
             supi,
             subscription_id,
+            udm,
         } => {
             if !crate::udm::enabled() {
                 return Attempt::Unsendable;
             }
+            let subscription = crate::udm::SdmSubscription {
+                id: subscription_id.clone(),
+                udm: udm.clone(),
+            };
             match tokio::time::timeout(
                 crate::UDM_RELEASE_TIMEOUT,
-                crate::udm::unsubscribe_sm_data(supi, subscription_id),
+                crate::udm::unsubscribe_sm_data(supi, &subscription),
             )
             .await
             {
@@ -958,6 +967,7 @@ mod tests {
             Cleanup::SdmUnsubscribe {
                 supi: "imsi-1".into(),
                 subscription_id: "sub-1".into(),
+                udm: Some(("udm-a.invalid".into(), 81)),
             },
             Cleanup::DnsContextDelete {
                 easdf: Some(easdf::Easdf {
@@ -983,5 +993,11 @@ mod tests {
             old,
             Cleanup::SmPolicyDelete(SmPolicyAssociation::by_id("pol-1"))
         );
+        // #2931: and none of the UDM.
+        let old: Cleanup = serde_json::from_value(serde_json::json!({
+            "kind": "sdmUnsubscribe", "supi": "imsi-1", "subscriptionId": "sub-1",
+        }))
+        .unwrap();
+        assert!(matches!(old, Cleanup::SdmUnsubscribe { udm: None, .. }));
     }
 }

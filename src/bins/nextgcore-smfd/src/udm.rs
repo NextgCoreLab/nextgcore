@@ -44,6 +44,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use nextgcore_sbi::delegated::Producer;
+
 /// Is the UDM leg enabled for this process?
 static UDM_ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -426,7 +428,7 @@ pub fn parse_sm_data(
 }
 
 /// #1648: the client for a Nudm service operation (UECM registration, SDM get and
-/// subscription) at `host:port`. With OAuth2 enforcement on it carries an
+/// subscription) at `udm`. With OAuth2 enforcement on it carries an
 /// NRF-issued token (TS 33.501 §13.4.1.1.2, TS 29.500 §6.7.3); these used the
 /// shared `global_context().get_client` cache, whose clients carry no token, so an
 /// OAuth2-required UDM answered every one of them 401.
@@ -434,10 +436,15 @@ pub fn parse_sm_data(
 /// Review M1: both arms reuse one client per UDM, and so its pooled connections.
 /// Off, it is the shared cache exactly as before; on, the per-peer cached tokened
 /// client.
-pub(crate) async fn udm_client(
-    host: &str,
-    port: u16,
-) -> std::sync::Arc<nextgcore_sbi::client::SbiClient> {
+///
+/// #2931: for a UDM that the SCP finds, the SCP requests the token.
+pub(crate) async fn udm_client(udm: &Producer) -> std::sync::Arc<nextgcore_sbi::client::SbiClient> {
+    let (host, port) = match udm {
+        Producer::At(host, port) => (host.as_str(), *port),
+        Producer::Delegated(wanted) => {
+            return std::sync::Arc::new(wanted.client(crate::oauth2_client()))
+        }
+    };
     match crate::tokened_peer_client(
         nextgcore_sbi::security::sbi_peer_client_config(host, port),
         nextgcore_sbi::types::NfType::Udm,
@@ -472,14 +479,14 @@ pub async fn fetch_sm_data(
     if !enabled() || crate::context::is_pei(supi) {
         return Ok(None);
     }
-    let Some((host, port)) = crate::discover_udm_sdm_endpoint().await else {
+    let Some(udm) = crate::discover_udm_sdm_endpoint().await else {
         log::warn!(
             "[{supi}] no UDM nudm-sdm endpoint: sm-data cannot be read",
             supi = crate::context::log_ue(&supi)
         );
         return Err(SmDataError::Unavailable);
     };
-    let client = udm_client(&host, port).await;
+    let client = udm_client(&udm).await;
     let path = format!("/nudm-sdm/v2/{supi}/sm-data?dnn={dnn}");
     let response = match client.get(&path).await {
         Ok(r) => r,
@@ -657,7 +664,7 @@ pub async fn register_as_serving_smf(
     if !enabled() || crate::context::is_pei(supi) {
         return false;
     }
-    let Some((host, port)) = crate::discover_udm_uecm_endpoint().await else {
+    let Some(udm) = crate::discover_udm_uecm_endpoint().await else {
         log::warn!(
             "[{supi}] no UDM nudm-uecm endpoint: cannot register as serving SMF for \
              PSI {pdu_session_id}, so the UDM holds no serving-SMF record for it",
@@ -740,7 +747,7 @@ pub async fn register_as_serving_smf(
         body.to_string(),
         nextgcore_sbi::constants::content_type::APPLICATION_JSON,
     );
-    let client = udm_client(&host, port).await;
+    let client = udm_client(&udm).await;
     match client.send_request(request).await {
         // 201 (created) and 200/204 (replaced) are all success for a PUT upsert.
         Ok(resp) if resp.is_success() => {
@@ -797,7 +804,7 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
     if !enabled() {
         return false;
     }
-    let Some((host, port)) = crate::discover_udm_uecm_endpoint().await else {
+    let Some(udm) = crate::discover_udm_uecm_endpoint().await else {
         log::warn!(
             "[{supi}] no UDM nudm-uecm endpoint: the serving-SMF record for PSI \
              {pdu_session_id} is left behind and will resolve a released session to \
@@ -807,7 +814,7 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
         return false;
     };
     let path = format!("/nudm-uecm/v1/{supi}/registrations/smf-registrations/{pdu_session_id}");
-    let client = udm_client(&host, port).await;
+    let client = udm_client(&udm).await;
     match client
         .send_request(
             nextgcore_sbi::message::SbiRequest::delete(path)
@@ -855,11 +862,19 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
     }
 }
 
+/// An SDM subscription of this SMF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdmSubscription {
+    pub id: String,
+    /// The UDM that has it, when the SCP found it and the answer names it (#2931).
+    pub udm: Option<(String, u16)>,
+}
+
 /// `Nudm_SDM_Subscribe` — ask the UDM to notify this SMF when the subscriber's SM
 /// data changes (issue #293, TS 29.503 §5.2.2.3,
 /// `POST /nudm-sdm/v2/{supi}/sdm-subscriptions`).
 ///
-/// Returns the subscription id, taken from the `Location` header the UDM must send
+/// Returns the subscription with its id, taken from the `Location` header the UDM must send
 /// (TS 29.503 §5.2.2.3.1), so the release path can delete the resource it created.
 /// `None` on any failure: a session without a subscription is a working session whose
 /// QoS simply does not follow a mid-session administrative edit, which is exactly the
@@ -885,11 +900,11 @@ pub async fn subscribe_sm_data(
     sst: u8,
     sd: Option<&str>,
     registered: bool,
-) -> Option<String> {
+) -> Option<SdmSubscription> {
     if !enabled() || crate::context::is_pei(supi) {
         return None;
     }
-    let (host, port) = crate::discover_udm_sdm_endpoint().await?;
+    let udm = crate::discover_udm_sdm_endpoint().await?;
 
     // `nfInstanceId`, `callbackReference` and `monitoredResourceUris` are the three
     // `required` members of SdmSubscription (TS 29.503). The monitored URI is the
@@ -913,7 +928,7 @@ pub async fn subscribe_sm_data(
         body.to_string(),
         nextgcore_sbi::constants::content_type::APPLICATION_JSON,
     );
-    let client = udm_client(&host, port).await;
+    let client = udm_client(&udm).await;
     let response = match client.send_request(request).await {
         Ok(resp) => resp,
         Err(e) => {
@@ -954,7 +969,11 @@ pub async fn subscribe_sm_data(
                 "[{supi}] subscribed to SM data changes (subscription {id})",
                 supi = crate::context::log_ue(&supi)
             );
-            Some(id)
+            let named = match (&udm, udm.of_answer(&response)) {
+                (Producer::Delegated(_), Producer::At(host, port)) => Some((host, port)),
+                _ => None,
+            };
+            Some(SdmSubscription { id, udm: named })
         }
         None => {
             // A subscription whose id we do not know is a resource we can never
@@ -990,11 +1009,26 @@ pub fn subscription_id_from_location(location: Option<&str>) -> Option<String> {
 /// Non-fatal, and the consequence named on failure is the one that matters: the
 /// subscription outlives the session, so the UDM keeps notifying a callback URI whose
 /// `smContextRef` no longer resolves.
-pub async fn unsubscribe_sm_data(supi: &str, subscription_id: &str) -> bool {
+///
+/// #2931: it goes to the UDM that has the subscription, if that one is known. Another one is
+/// asked only when nothing can have arrived there: a UDM that got the request and gave no
+/// answer is not gone.
+pub async fn unsubscribe_sm_data(supi: &str, subscription: &SdmSubscription) -> bool {
     if !enabled() {
         return false;
     }
-    let Some((host, port)) = crate::discover_udm_sdm_endpoint().await else {
+    let subscription_id = &subscription.id;
+    let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscription_id}");
+    let request = nextgcore_sbi::message::SbiRequest::delete(path);
+    if let Some((host, port)) = &subscription.udm {
+        let udm = Producer::At(host.clone(), *port);
+        let answer = udm_client(&udm).await.send_request(request.clone()).await;
+        match &answer {
+            Err(e) if e.may_go_elsewhere("DELETE") => {}
+            _ => return unsubscribed(supi, subscription_id, answer),
+        }
+    }
+    let Some(udm) = crate::discover_udm_sdm_endpoint().await else {
         log::warn!(
             "[{supi}] no UDM nudm-sdm endpoint: SDM subscription {subscription_id} is \
              left behind and will notify a callback whose session is gone",
@@ -1002,12 +1036,17 @@ pub async fn unsubscribe_sm_data(supi: &str, subscription_id: &str) -> bool {
         );
         return false;
     };
-    let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscription_id}");
-    let client = udm_client(&host, port).await;
-    match client
-        .send_request(nextgcore_sbi::message::SbiRequest::delete(path))
-        .await
-    {
+    let answer = udm_client(&udm).await.send_request(request).await;
+    unsubscribed(supi, subscription_id, answer)
+}
+
+/// Whether `answer` to a `Nudm_SDM_Unsubscribe` says that the subscription is gone.
+fn unsubscribed(
+    supi: &str,
+    subscription_id: &str,
+    answer: nextgcore_sbi::error::SbiResult<nextgcore_sbi::message::SbiResponse>,
+) -> bool {
+    match answer {
         Ok(resp) if resp.is_success() || resp.status == 404 => {
             log::info!(
                 "[{supi}] SDM subscription {subscription_id} deleted",
