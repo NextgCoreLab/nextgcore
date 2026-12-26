@@ -163,7 +163,8 @@ impl NgapServer {
     /// Whether it was refused.
     ///
     /// After #15 the UE is still registered and looks for another tracking area (TS 24.501
-    /// §5.5.1.3.5), so only its connection is released. After #27 it is not, and a barred one does not stay registered either.
+    /// §5.5.1.3.5), so only its connection is released. After #27 it is not, and a barred one
+    /// does not stay registered either.
     ///
     /// One with an emergency PDU session is accepted, as registered for emergency services and
     /// with that session only (§5.5.1.3.4).
