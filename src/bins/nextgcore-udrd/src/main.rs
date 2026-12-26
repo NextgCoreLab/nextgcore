@@ -902,11 +902,11 @@ async fn data_access_refusal(request: &SbiRequest, production: bool) -> Option<S
     owner_binding::nf_type_refusal_with(request, owner, reason, production).await
 }
 
-/// SBI request handler for UDR
 /// `request` with the one spelling of its path (#3287), which every check and handler below
-/// reads. The server has checked the scope of the token for the path as it was sent, so a path
-/// that needs another scope than that one is refused.
+/// reads. The server has checked the scopes of the token for the path as it was sent, so a path
+/// that names another service, or needs another resource scope, than that one is refused.
 fn with_canonical_path(mut request: SbiRequest) -> Result<SbiRequest, Box<SbiResponse>> {
+    use nextgcore_sbi::message::UriComponents;
     use nextgcore_sbi::resource_scope::required_resource_scope;
     let sent = &request.header.uri;
     let (path, query) = match sent.split_once('?') {
@@ -928,10 +928,19 @@ fn with_canonical_path(mut request: SbiRequest) -> Result<SbiRequest, Box<SbiRes
     if required_resource_scope(method, &uri) != required_resource_scope(method, sent) {
         return Err(refused("The name of a resource is percent-encoded"));
     }
+    let checked = UriComponents::parse(sent);
+    let served = UriComponents::parse(&uri);
+    if (&checked.api_name, &checked.api_version) != (&served.api_name, &served.api_version) {
+        return Err(refused(
+            "The service name or the version is percent-encoded",
+        ));
+    }
     request.header.uri = uri;
+    request.header.decompose_uri();
     Ok(request)
 }
 
+/// SBI request handler for UDR
 async fn udr_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     let request = match with_canonical_path(request) {
         Ok(request) => request,
@@ -6349,6 +6358,46 @@ mod tests {
         assert!(served.http.content.as_deref().unwrap_or("").contains(k));
     }
 
+    /// #3287: a path whose service name or version is encoded is not served, whatever the
+    /// scope of the token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_encoded_service_or_version_is_not_served_3287() {
+        use nextgcore_sbi::test_support::oauth2 as stand_in;
+        let _store = DbiTestStore::enable().await;
+        let sk = nextgcore_sbi::oauth::generate_es256_key();
+        let (udr_listener, udr_addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let mut cfg = udr_oauth2_listener(NextgcoreSbiServerConfig::new(udr_addr));
+        cfg.oauth2_jwks = Some(stand_in::jwks_for(&sk, stand_in::TEST_NRF_KID));
+        let udr = SbiServer::on_listener(cfg, udr_listener);
+        udr.start(udr_sbi_request_handler)
+            .await
+            .expect("UDR SBI server starts");
+        let client = SbiClient::with_host_port("127.0.0.1", udr_addr.port());
+        let get = |path: String, scope: &str| {
+            let token = stand_in::es256_access_token(&sk, stand_in::TEST_NRF_KID, "UDR", scope);
+            let req = SbiRequest::get(path).with_header("authorization", format!("Bearer {token}"));
+            let client = &client;
+            async move { client.send_request(req).await.expect("response").status }
+        };
+        let tail = "policy-data/ues/imsi-001019900032870/am-data";
+        nextgcore_dbi::test_store::provision_subscriber("imsi-001019900032870", &[]);
+        let plain = format!("/nudr-dr/v2/{tail}");
+        assert_eq!(get(plain.clone(), "nudr-dr").await, 200);
+        assert_eq!(get(plain, "nudr-group-id-map").await, 403);
+        for head in [
+            "nudr-dr/%762",
+            "nudr-dr/v%32",
+            "nudr%2Ddr/v2",
+            "%6Eudr-dr/v2",
+        ] {
+            for scope in ["nudr-dr", "nudr-group-id-map"] {
+                let status = get(format!("/{head}/{tail}"), scope).await;
+                assert!([400, 403].contains(&status), "{head}, {scope}: {status}");
+            }
+        }
+        udr.stop().await.expect("stop");
+    }
+
     /// #1811: the REAL router behind the UDR's OAuth2 listener
     /// (`udr_oauth2_listener`, the one `main` builds). The AuthenticationSubscription
     /// resource holds K and OPc, so a token scoped for `nudr-dr` alone -- all a
@@ -10587,6 +10636,20 @@ udr:
                 format!("/nudr-dr/v2/subscription-data/5G:a/{plain}?a=%2F")
             );
             assert!(required_resource_scope(method, &uri).is_some(), "{uri}");
+        }
+        // The parsed parts are those of the path that is served.
+        let request = SbiRequest::get("/nudr-dr/v2/policy-data/ues/a%3Ab/am-data");
+        let header = with_canonical_path(request).expect("served").header;
+        assert_eq!(header.service_name.as_deref(), Some("nudr-dr"));
+        assert_eq!(header.api_version.as_deref(), Some("v2"));
+        assert_eq!(header.resource, ["policy-data", "ues", "a:b", "am-data"]);
+        // No segment behind them turns into the version by its decoding.
+        for uri in [
+            "/nudr-dr/a/ues/%761",
+            "/nudr-dr/%762/ues",
+            "/nudr%2Ddr/v2/ues",
+        ] {
+            assert!(read("GET", uri.into()).is_err(), "{uri}");
         }
     }
 
