@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const POLICIES: &str = "/npcf-am-policy-control/v1/policies";
-const RESOURCE: &str = "http://pcf/npcf-am-policy-control/v1/policies/am-1";
+pub(super) const RESOURCE: &str = "http://pcf/npcf-am-policy-control/v1/policies/am-1";
 
 /// A PCF that answers a create with `created` and an update with `updated`. What it is asked
 /// about AM policies comes out as path and body.
@@ -59,14 +59,14 @@ async fn asked(rx: &mut UnboundedReceiver<(String, Value)>) -> (String, Value) {
         .expect("the PCF runs")
 }
 
-struct Locks {
+pub(super) struct Locks {
     _ambr: tokio::sync::MutexGuard<'static, ()>,
     _pcf: PcfEnv,
     _smf: super::SmfEnvGuard,
     _context: tokio::sync::MutexGuard<'static, ()>,
 }
 
-async fn locks(pcf_port: u16) -> Locks {
+pub(super) async fn locks(pcf_port: u16) -> Locks {
     let _context = crate::test_support::CONTEXT_GUARD.lock().await;
     let _smf = super::SmfEnvGuard::acquire(pcf_port).await;
     let _pcf = PcfEnv::set(pcf_port);
@@ -146,7 +146,7 @@ fn is_service_area_command(nas: &[u8], list: &[u8]) -> bool {
 
 /// A UE registered in TAC 1, cell 1, with a policy association `am-1` that decided nothing
 /// yet. Its subscription has RFSP index 9 and 2 Mbps / 1 Mbps.
-fn registered_ue(server: &mut NgapServer, id: u64, ran: u32) -> String {
+pub(super) fn registered_ue(server: &mut NgapServer, id: u64, ran: u32) -> String {
     let supi = format!("imsi-00101{id:010}");
     secured_registered_ue(server, id, ran);
     server.ue_auth_state.with_mut(id, |s| {
@@ -176,14 +176,14 @@ fn registered_ue(server: &mut NgapServer, id: u64, ran: u32) -> String {
 }
 
 /// The PCF's notification `op` for the UE `supi`: the status.
-async fn notify(supi: &str, op: &str, body: Value) -> u16 {
+pub(super) async fn notify(supi: &str, op: &str, body: Value) -> u16 {
     let path = format!("/namf-callback/v1/{supi}/am-policy-notify/t/{op}");
     let request = SbiRequest::post(path).with_json_body(&body).expect("json");
     namf(request).await.status
 }
 
 /// What the NGAP task does with what the SBI handlers queued.
-async fn process(server: &mut NgapServer) {
+pub(super) async fn process(server: &mut NgapServer) {
     server.process_ue_ambr_modifications().await;
     server.process_service_area_updates().await;
 }

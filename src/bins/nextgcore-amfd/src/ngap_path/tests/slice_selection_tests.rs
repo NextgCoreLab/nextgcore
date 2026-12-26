@@ -259,6 +259,21 @@ pub(super) async fn register_a_ue(
     nssai: serde_json::Value,
     nssf: Option<serde_json::Value>,
 ) -> (Option<Vec<SNssai>>, Vec<u8>, Vec<Query>) {
+    let kind = registration_type;
+    let (allowed, sent, selections) =
+        messages_to_a_ue(is_registered, kind, id, requested, nssai, nssf).await;
+    (allowed, sent.concat(), selections)
+}
+
+/// [`register_a_ue`] with the messages apart.
+pub(super) async fn messages_to_a_ue(
+    is_registered: bool,
+    registration_type: u8,
+    id: u64,
+    requested: &[SNssai],
+    nssai: serde_json::Value,
+    nssf: Option<serde_json::Value>,
+) -> (Option<Vec<SNssai>>, Vec<Vec<u8>>, Vec<Query>) {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     let (_nf, port, asked) = stand_in(nssai, nssf).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
@@ -287,7 +302,7 @@ pub(super) async fn register_a_ue(
         .map(|state| state.amf_ue.allowed_nssai.clone());
     let sent = take_sent_ngap(&mut server)
         .into_iter()
-        .flat_map(|(_, pdu)| pdu)
+        .map(|(_, pdu)| pdu)
         .collect();
     server.forget_ue(id);
     let selections = asked.lock().expect("asked").selections.clone();
@@ -537,7 +552,7 @@ pub(super) fn update_request(
 /// What an update did.
 pub(super) struct Updated {
     pub(super) sent: Vec<Sent>,
-    pdus: Vec<Vec<u8>>,
+    pub(super) pdus: Vec<Vec<u8>>,
     pub(super) allowed: Vec<SNssai>,
     /// The sessions the UE still has, of PSI 1 and 2.
     pub(super) sessions: Vec<u8>,

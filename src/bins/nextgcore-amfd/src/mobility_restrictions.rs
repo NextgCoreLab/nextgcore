@@ -25,6 +25,8 @@ pub struct Restrictions {
     pub service_area: Option<ServiceArea>,
     /// The restricted RATs, as primary RAT where the subscription tells that apart.
     pub rats: Vec<String>,
+    /// The ones restricted as secondary RAT, where the subscription tells the two apart.
+    pub secondary_rats: Option<Vec<String>>,
     /// Access to the EPC is restricted. The value for the 5GC is deprecated and discarded
     /// (TS 29.503 Table 6.1.6.2.4-1).
     pub epc: bool,
@@ -36,6 +38,7 @@ pub struct Restrictions {
 const FORBIDDEN_AREAS: &str = "forbiddenAreas";
 const SERVICE_AREA: &str = "serviceAreaRestriction";
 const PRIMARY_RATS: &str = "primaryRatRestrictions";
+const SECONDARY_RATS: &str = "secondaryRatRestrictions";
 const RATS: &str = "ratRestrictions";
 const CORE_NETWORKS: &str = "coreNetworkTypeRestrictions";
 
@@ -122,6 +125,10 @@ impl Restrictions {
         };
         found.note(name, all_are(rats, &RAT_TYPES));
         found.rats = strings(rats).map(str::to_string).collect();
+        let secondary = &data[SECONDARY_RATS];
+        found.note(SECONDARY_RATS, all_are(secondary, &RAT_TYPES));
+        found.secondary_rats = (!data[PRIMARY_RATS].is_null() || !secondary.is_null())
+            .then(|| strings(secondary).map(str::to_string).collect());
         let types = &data[CORE_NETWORKS];
         found.note(CORE_NETWORKS, all_are(types, &["5GC", "EPC"]));
         found.epc = strings(types).any(|t| t == "EPC");
@@ -207,10 +214,10 @@ impl Restrictions {
         area.is_some_and(|area| area.tacs.contains(&tac) != area.allowed)
     }
 
-    /// The value of the Service area list IE for a UE in `tai` (TS 24.501 §9.11.3.49), `None`
-    /// when all areas are allowed. The registration area is `tai` alone, so the UE gets a new
-    /// list in the next one: `tai` is always among the listed.
-    pub fn service_area_list(&self, tai: &Tai5gs) -> Option<Vec<u8>> {
+    /// The service area as a UE in `tai` and its NG-RAN node are told it, `None` when all
+    /// areas are allowed. Both keep [`MAX_LISTED`] tracking areas. The registration area is
+    /// `tai` alone, so both get a new list in the next one: `tai` is always among the listed.
+    pub fn listed_service_area(&self, tai: &Tai5gs) -> Option<ServiceArea> {
         let area = self.service_area.as_ref()?;
         let mut tacs = area.tacs.clone();
         let mut allowed = area.allowed;
@@ -225,6 +232,12 @@ impl Restrictions {
         tacs.sort_by_key(|tac| (*tac != tai.tac, *tac));
         tacs.dedup();
         tacs.truncate(MAX_LISTED);
+        Some(ServiceArea { allowed, tacs })
+    }
+
+    /// The value of the Service area list IE for a UE in `tai` (TS 24.501 §9.11.3.49).
+    pub fn service_area_list(&self, tai: &Tai5gs) -> Option<Vec<u8>> {
+        let ServiceArea { allowed, tacs } = self.listed_service_area(tai)?;
         let mut value = vec![(u8::from(!allowed) << 7) | (tacs.len() as u8 - 1)];
         value.extend(plmn_octets(tai));
         for tac in tacs {
