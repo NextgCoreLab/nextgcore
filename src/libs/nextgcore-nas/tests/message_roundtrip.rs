@@ -469,6 +469,7 @@ fn gmm_registration_accept_full_ie_roundtrip() {
         tai_list: Some(test_tai_list()),
         allowed_nssai: Some(test_nssai()),
         rejected_nssai: Some(vec![0x01, 0x01, 0x7B]),
+        configured_nssai: Some(test_nssai()),
         // #116: the 5GS network feature support IE (0x21), so the decode arm is
         // exercised in the middle of a full IE walk rather than on its own. That is the
         // property that matters here: an IE whose contents length is not consumed
@@ -485,7 +486,30 @@ fn gmm_registration_accept_full_ie_roundtrip() {
         service_area_list: Some(vec![0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x01]),
         t3512_value: Some(GprsTimer3::new(GprsTimer3::UNIT_1_HOUR, 1)),
         t3502_value: Some(GprsTimer2::new(12)),
+        nssrg_information: Some(vec![3, 1, 1, 7]),
     }));
+}
+
+/// #3274, #3285: the Configured NSSAI (0x31) and the NSSRG information (0x70) as TS 24.501
+/// Table 8.2.7.1.1 codes them.
+#[test]
+fn gmm_registration_accept_configured_nssai_bytes() {
+    let accept = RegistrationAccept {
+        rejected_nssai: Some(vec![0x10, 9]),
+        configured_nssai: Some(Nssai {
+            length: 0,
+            s_nssai_list: vec![SNssai::new(1), SNssai::with_sd(2, [0, 0, 0xA])],
+        }),
+        pdu_session_status: Some(test_pdu_session_status()),
+        nssrg_information: Some(vec![3, 1, 1, 7]),
+        ..Default::default()
+    };
+    let mut buf = BytesMut::new();
+    accept.encode(&mut buf);
+    let bytes = buf.to_vec();
+    let configured = [0x11, 2, 0x10, 9, 0x31, 7, 1, 1, 4, 2, 0, 0, 0xA, 0x50];
+    assert_eq!(bytes[2..16], configured, "{bytes:02x?}");
+    assert!(bytes.ends_with(&[0x70, 0, 4, 3, 1, 1, 7]), "{bytes:02x?}");
 }
 
 /// #116: the 5GS network feature support IE survives a full encode/decode, and its

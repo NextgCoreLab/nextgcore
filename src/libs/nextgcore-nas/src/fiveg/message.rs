@@ -329,6 +329,8 @@ pub struct RegistrationAccept {
     pub allowed_nssai: Option<Nssai>,
     /// Rejected NSSAI
     pub rejected_nssai: Option<Vec<u8>>,
+    /// Configured NSSAI for the current PLMN (IEI 0x31)
+    pub configured_nssai: Option<Nssai>,
     /// 5GS network feature support (TS 24.501 §9.11.3.5), carrying the `IWK N26`
     /// bit a UE needs in order to know which 5GS↔EPS interworking mode is on
     /// offer (§5.5.1.2.4). `None` omits the IE, which is what this core did
@@ -349,6 +351,8 @@ pub struct RegistrationAccept {
     pub t3512_value: Option<GprsTimer3>,
     /// T3502 value
     pub t3502_value: Option<GprsTimer2>,
+    /// NSSRG information (IEI 0x70, TS 24.501 §9.11.3.82), the octets of the IE's value.
+    pub nssrg_information: Option<Vec<u8>>,
 }
 
 impl RegistrationAccept {
@@ -383,6 +387,10 @@ impl RegistrationAccept {
             buf.put_u8(rejected_nssai.len() as u8);
             buf.put_slice(rejected_nssai);
         }
+        if let Some(ref configured_nssai) = self.configured_nssai {
+            buf.put_u8(0x31); // IEI
+            configured_nssai.encode(buf);
+        }
         if let Some(nfs) = self.network_feature_support {
             // 5GS network feature support (TS 24.501 §9.11.3.5): TLV, IEI 0x21.
             // Placed here to keep the §8.2.7 table order — after Rejected NSSAI
@@ -416,6 +424,11 @@ impl RegistrationAccept {
         if let Some(ref t3502) = self.t3502_value {
             buf.put_u8(0x16); // IEI
             t3502.encode(buf);
+        }
+        if let Some(ref groups) = self.nssrg_information {
+            buf.put_u8(0x70); // IEI
+            buf.put_u16(groups.len() as u16);
+            buf.put_slice(groups);
         }
     }
 
@@ -480,6 +493,14 @@ impl RegistrationAccept {
                         });
                     }
                     msg.rejected_nssai = Some(buf.read_bytes(len)?.to_vec());
+                }
+                0x31 => {
+                    buf.skip(1)?;
+                    set_first(&mut msg.configured_nssai, optional_tlv(buf, Nssai::decode)?);
+                }
+                0x70 => {
+                    buf.skip(1)?;
+                    set_first(&mut msg.nssrg_information, Some(opaque_tlv_e(buf)?));
                 }
                 0x21 => {
                     // 5GS network feature support (TLV, TS 24.501 §9.11.3.5). Only
