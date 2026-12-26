@@ -71,6 +71,9 @@ fn seed_registered_ue(
     ue.amf_ue.am_data = Some(serde_json::json!({
         "subscribedUeAmbr": { "uplink": "1 Mbps", "downlink": "2 Mbps" },
     }));
+    ue.amf_ue.smf_select_data = Some(Box::new(serde_json::json!({
+        "subscribedSnssaiInfos": { "01": { "dnnInfos": [{ "dnn": "xr" }] } },
+    })));
     if connected {
         ue.cm_idle = false;
         ue.reachability = None;
@@ -261,6 +264,8 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     );
     assert_eq!(a.sdm_notify_token, b.sdm_notify_token);
     assert_eq!(a.am_data, b.am_data);
+    assert!(b.smf_select_data.is_some());
+    assert_eq!(a.smf_select_data, b.smf_select_data);
     assert_eq!(
         after.sm_context_refs.get(&(new_id, 5)).map(String::as_str),
         Some("ref-686-a")
@@ -1818,6 +1823,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         authentication_result: None,
         sdm_notify_token: None,
         am_data: None,
+        smf_select_data: None,
         policy_association: Default::default(),
         ue_policy_association: Default::default(),
         security: super::super::ue_context_store::StoredSecurity {

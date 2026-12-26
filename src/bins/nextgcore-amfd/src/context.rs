@@ -485,6 +485,8 @@ pub struct AmfContext {
     /// `amf.allow_all_subscribed_nssai` (#2794): local policy adds every Subscribed S-NSSAI
     /// served here to the Allowed NSSAI (TS 23.501 §5.15.5.2.1).
     pub allow_all_subscribed_nssai: bool,
+    /// `amf.default_dnn`: the DNN of a slice whose subscription has no default DNN.
+    pub default_dnn: Vec<crate::smf_selection::ConfiguredDnn>,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
     /// §5.16.4.1: it "contains the S-NSSAI and Emergency DNN"), `amf.emergency.s_nssai`.
     /// `None`: the [default S-NSSAI](Self::default_s_nssai).
@@ -1654,6 +1656,7 @@ impl AmfContext {
             num_of_plmn_support: 0,
             plmn_support: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_PLMN),
             allow_all_subscribed_nssai: false,
+            default_dnn: Vec::new(),
             emergency_s_nssai: None,
             default_reject_cause: 0,
             num_of_access_control: 0,
@@ -5143,6 +5146,9 @@ pub struct AmfUe {
     /// `None` for a context whose am-data was never read here (one restored from
     /// a record without it): it is then rebuilt from those fields.
     pub am_data: Option<serde_json::Value>,
+    /// The UE's `SmfSelectionSubscriptionData`, kept as `am_data` is. `None` when the UDM did
+    /// not give it, or for a context restored from a record without it.
+    pub smf_select_data: Option<Box<serde_json::Value>>,
     /// #1518: the secret each PDU session's `smContextStatusUri` token is derived
     /// from ([`crate::sbi_path::sm_context_status_token`]), one token per PSI, so the
     /// SMF of one session cannot notify about another. Minted with the UE context
@@ -5469,6 +5475,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("sdm_notify_token", &redacted(&self.sdm_notify_token));
         // The kept am-data carries the GPSIs: only whether it is held.
         d.field("am_data", &self.am_data.is_some());
+        d.field("smf_select_data", &self.smf_select_data.is_some());
         d.field(
             "sm_context_status_key",
             &redacted(&self.sm_context_status_key),
@@ -5987,6 +5994,7 @@ impl AmfUe {
             uecm_guami: None,
             sdm_notify_token: None,
             am_data: None,
+            smf_select_data: None,
             sm_context_status_key: Some(uuid::Uuid::new_v4().simple().to_string()),
             pre_1518_callbacks: false,
             nas: NasState::default(),

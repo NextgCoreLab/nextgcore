@@ -1278,14 +1278,24 @@ fn handle_sdm_notify_callback(
             return None;
         }
         let current = crate::sdm_notify::current_am_data(&state.amf_ue);
-        Some(
-            crate::sdm_notify::applied_am_data(supi, &current, state.sdm_subscription_id(), &body)
-                .map(|doc| {
-                    let before = (state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink);
-                    crate::sdm_notify::adopt_am_data(supi, &mut state.amf_ue, doc);
-                    before != (state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink)
-                }),
-        )
+        let applied = crate::sdm_notify::applied(
+            supi,
+            &current,
+            state.amf_ue.smf_select_data.as_deref(),
+            state.sdm_subscription_id(),
+            &body,
+        );
+        Some(applied.map(|new| {
+            let ue = &mut state.amf_ue;
+            let before = (ue.ue_ambr.downlink, ue.ue_ambr.uplink);
+            if let Some(doc) = new.am_data {
+                crate::sdm_notify::adopt_am_data(supi, ue, doc);
+            }
+            if let Some(doc) = new.smf_select_data {
+                ue.smf_select_data = Some(Box::new(doc));
+            }
+            before != (ue.ue_ambr.downlink, ue.ue_ambr.uplink)
+        }))
     });
     // #1776, TS 23.502 §4.5.1: a changed UE-AMBR is the UE context at NG-RAN to
     // modify. Queued for the NGAP task, which owns SCTP and reads the CM state at
@@ -1304,7 +1314,7 @@ fn handle_sdm_notify_callback(
         Some(None) => unknown_callback_token(supi, "SDM data change"),
         Some(Some(Ok(ue_ambr_changed))) => {
             log::info!(
-                "[{supi}] Nudm_SDM data change notification applied to the am-data{}",
+                "[{supi}] Nudm_SDM data change notification applied{}",
                 if ue_ambr_changed {
                     "; the UE-AMBR changed, queued for NG-RAN (UE Context Modification)"
                 } else {
@@ -15244,7 +15254,7 @@ mod tests {
             assert_eq!(sdm_view(supi), before, "nothing applied: {changes}");
         }
         let other = json!({"notifyItems": [{
-            "resourceId": format!("/nudm-sdm/v2/{supi}/smf-select-data"),
+            "resourceId": format!("/nudm-sdm/v2/{supi}/sm-data"),
             "changes": [ambr],
         }]});
         assert_eq!(
