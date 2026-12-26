@@ -7,11 +7,13 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
     send_bad_request, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
 };
+use nextgcore_sbi::types::{NfType, SbiServiceType};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2224,7 +2226,8 @@ fn resume_ue_policy_deliveries() {
     );
     tokio::spawn(async move {
         // After a restart of the whole core the UDR may register later than the PCF.
-        // Without one, the policy would be the static default.
+        // Without one, the policy would be the static default. The NRF is asked also when the
+        // SCP does the discovery: nothing is sent to the UDR yet.
         let deadline = tokio::time::Instant::now() + UDR_WAIT;
         while tokio::time::Instant::now() < deadline
             && !matches!(
@@ -4248,8 +4251,8 @@ pub async fn handle_policy_data_change_notify(request: &SbiRequest) -> SbiRespon
     // discoverable there is nothing to re-read the decision FROM, so nothing is touched —
     // sending the old decision as a re-authorisation, or storing the failed read, would
     // both be worse than doing nothing (criterion 5).
-    let udr = match sbi_path::pcf_discover_endpoint("UDR", "nudr-dr").await {
-        Ok(Some(ep)) => ep,
+    let udr = match sbi_path::pcf_producer(NfType::Udr, SbiServiceType::NudrDr).await {
+        Ok(Some(udr)) => udr,
         Ok(None) => {
             log::warn!(
                 "Policy-data change: no UDR discoverable, so the new decisions cannot be read. \
@@ -4326,7 +4329,7 @@ impl PoliciesOfUe {
         })
     }
 
-    async fn reevaluate(self, udr: &sbi_path::DiscoveredEndpoint) {
+    async fn reevaluate(self, udr: &Producer) {
         let sm = reauthorise_sm_sessions(udr, &self.ue_id, self.sessions).await;
         let am = match self.ue_am {
             Some(ue_am) => reevaluate_am_policy(udr, ue_am).await,
@@ -4350,7 +4353,7 @@ impl PoliciesOfUe {
 /// re-authorise the sessions whose data changed (#299, TS 29.512 §4.2.3.2), or whose usage
 /// limits did (#2873).
 async fn reauthorise_sm_sessions(
-    udr: &sbi_path::DiscoveredEndpoint,
+    udr: &Producer,
     ue_id: &str,
     sessions: Vec<crate::context::PcfSess>,
 ) -> usize {
@@ -4370,7 +4373,7 @@ async fn reauthorise_sm_sessions(
 /// Store the new SmPolicyDnnData of `sessions`. Returns those whose data changed, and an
 /// SmPolicyData that was read, for what is in it for the UE: `None` when a read failed.
 async fn reread_sm_policies(
-    udr: &sbi_path::DiscoveredEndpoint,
+    udr: &Producer,
     ue_id: &str,
     sessions: Vec<crate::context::PcfSess>,
 ) -> (std::collections::BTreeSet<u64>, Option<serde_json::Value>) {
@@ -4466,7 +4469,7 @@ fn am_policy_changes(
 /// only "if the PCF decided to update" the policy), or when the AM policy
 /// data could not be read: a failed read is not "nothing provisioned", and
 /// deciding from it would revert the UE's restrictions on a transient error.
-async fn reevaluate_am_policy(udr: &sbi_path::DiscoveredEndpoint, ue_am: PcfUeAm) -> bool {
+async fn reevaluate_am_policy(udr: &Producer, ue_am: PcfUeAm) -> bool {
     let id = ue_am.association_id.clone();
     let read = tokio::time::timeout(
         UDR_REREAD_TIMEOUT,
@@ -4559,10 +4562,7 @@ async fn reevaluate_am_policy(udr: &sbi_path::DiscoveredEndpoint, ue_am: PcfUeAm
 ///
 /// A section whose contents changed is replaced under the same UPSC, and one the
 /// policy no longer has is deleted (TS 24.501 §D.2.1.2, #2840).
-async fn reevaluate_ue_policy(
-    udr: &sbi_path::DiscoveredEndpoint,
-    assoc: ue_policy::UePolicyAssociation,
-) -> bool {
+async fn reevaluate_ue_policy(udr: &Producer, assoc: ue_policy::UePolicyAssociation) -> bool {
     let id = assoc.pol_asso_id.clone();
     let supi = assoc.supi.clone();
     if !ue_policy::delivery_enabled() {
@@ -11433,11 +11433,7 @@ mod tests {
                     .unwrap()
             })
             .await;
-        let ep = |port| sbi_path::DiscoveredEndpoint {
-            host: "127.0.0.1".to_string(),
-            port,
-            scheme: "http".to_string(),
-        };
+        let ep = |port| Producer::At("127.0.0.1".to_string(), port);
         let supi = "imsi-001010000028649";
         let read = sbi_path::pcf_udr_get_am_policy_data_from(&ep(addr.port()), supi).await;
         assert!(

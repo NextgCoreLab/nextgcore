@@ -145,6 +145,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
   - a malformed `mcc` or `mnc` in any `guami`, `tai` or `plmn_support` entry: a YAML number, or a string that is not 3 (MCC) or 2-3 (MNC) digits (#2115). The error names the entry, e.g. `amf.guami[0].plmn_id.mcc=1 reached the configuration as a number, not a string`.
 - **PLMN digits are strings (#2115):** write `mcc` and `mnc` quoted (`mcc: "001"`, `mnc: "070"`). A YAML number is refused at load, even one that lost nothing (`mcc: 999`): once a value is a number its leading zeros are gone (a YAML 1.1 re-dump turns `"001"` into `1`), the AMF cannot know which PLMN was meant, and MNC 70 and 070 are different PLMNs (TS 23.003 §2.2). The AMF used to accept the number and read its digits from the left, so `mcc: 1` configured MCC 100. A 2-digit MNC is encoded with the filler digit per standard PLMN encoding. The Helm chart refuses a numeric `global.plmn` on the deploy side with the same rule and renders it quoted (#2069).
 - **Empty security lists:** if `security` is omitted, the integrity/ciphering preference lists in the AMF context stay empty; supply explicit orders (as in the example) for deterministic algorithm selection.
+- **Policy associations end at the PCF that holds them (#2835).** When a UE is deregistered, or its AM or UE policy association is terminated or replaced, the AMF deletes the association at the PCF it was created at. If the PCF does not answer, or answers with a 5xx or 429, the AMF tries again up to four times (after 1, 2, 4 and 8 s, or after the `Retry-After` of a 429 or 503, at most 10 s), then logs a warning. Deletes that are still waiting are lost when the AMF stops.
 - **Multiple NRF entries** in `sbi.client.nrf` are parsed but only the first is used — additional entries are currently inert.
 - `amf.ngap.server[0]` and `amf.sbi.server[0]` are the NGAP and SBI listen addresses (#1311). `--ngap-addr` and `AMF_SBI_ADDR`/`AMF_SBI_PORT` override them; with neither, loopback (#1308). There is no `amf.metrics.server` (#1312); the metrics endpoint is `NEXTGCORE_METRICS_BIND`:`AMF_METRICS_PORT`.
 - `amf.ngap.setup_timeout_ms` (default `30000`) is how long an SCTP association may exist without a successful NG Setup (#3141), with both SCTP backends. After it the AMF sends a SHUTDOWN and counts the association in `amf_ng_setup_timeouts_total`; if the peer does not complete the SHUTDOWN within 5 s, the association is dropped. A failed NG Setup does not extend the time; the log then names the gNB's address and the cause of the last NG SETUP FAILURE. A value of 1000 or less stops the start: an NG SETUP FAILURE tells the gNB to wait 1 s before it tries again (Time to Wait). The AMF uses one association per gNB, so an additional one, which has no NG Setup of its own (TS 38.412 §7), ends as well (#2689). The log then says `additional association of gNB <id>, not supported`, and the metric counts it under `setup="additional"`.
@@ -230,6 +231,26 @@ Under `recommended-first` and `nwdaf-mobility`, every PAGING carries an *Assista
 - **Next Paging Area Scope**: `changed` when this attempt pages fewer gNBs than the registration area (a recommended or predicted first attempt), since the next attempt pages the whole area. Otherwise `same`. It is left out on the last attempt, after which there is no next one.
 
 Each attempt is a single PDU sent to every gNB paged in that attempt, so they all receive the same value (TS 23.502 §4.2.3.3). Both values stay within INTEGER (1..16). The default `registration-area` strategy sends no Assistance Data for Paging, and its PAGING is unchanged.
+
+## Mobility restrictions
+
+The AMF enforces the restrictions of the UE's Access and Mobility Subscription data (TS 23.501 §5.3.4.1.1, #2805). They come from the UDM; the AMF has no setting for them.
+
+| Subscription data | What the AMF does |
+|---|---|
+| `forbiddenAreas`, `primaryRatRestrictions`, `ratRestrictions` | Refuses a registration there with 5GMM cause #15, or with #27 when both NR and E-UTRA are restricted. `ratRestrictions` counts only without `primaryRatRestrictions`. |
+| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session. |
+| `coreNetworkTypeRestrictions` | `5GC` is discarded, as TS 29.503 Table 6.1.6.2.4-1 asks of the AMF. |
+
+Exempt from the service area restriction:
+
+- Emergency services, which are exempt from all of these restrictions.
+- A SERVICE REQUEST of type "mobile terminated services", "emergency services", "emergency services fallback", "elevated signalling" or "high priority access" (TS 24.501 §5.6.1.5).
+- A UE with a multimedia priority (MPS) or mission critical (MCX) subscription.
+
+The specification leaves the high priority exemption to the operator. The AMF always grants it.
+
+An area is matched by its `tacs`. The AMF cannot match an `areaCode`: it logs a warning that names the member of the subscription data, and leaves the area out. An allowed area that is left out allows nothing. The same warning is given for any other value that the AMF cannot read.
 
 ## Location services
 

@@ -24,6 +24,7 @@ pub mod mbs_broadcast; // #1796: Namf_MBSBroadcast contexts + NGAP Broadcast Ses
 pub mod mbs_distribution; // #3412: shared delivery of multicast MBS sessions
 pub mod mbs_transfer; // #2838: Namf_MBSCommunication N2MessageTransfer to the multicast session procedures
 pub mod metrics;
+pub mod mobility_restrictions; // where a UE may register and use services (TS 23.501 §5.3.4.1.1)
 pub mod n26_build; // #408: Forward Relocation build/parse (TS 29.274 §7.3.1-§7.3.4)
 pub mod n26_eps_to_5gs; // #418: EPS→5GS handover, AMF as target (TS 23.502 §4.11.1.2.2)
 pub mod n26_path; // #347: the N26 leg toward an MME (TS 23.502 §4.11.1.3.2)
@@ -39,6 +40,7 @@ pub mod ngap_types; // #417 B3.1: NGAP domain values (moved from nextgcore-ngap)
 pub mod nrf_subscription; // #668: NF status subscriptions at the NRF (TS 29.510 §5.2.2.5)
 pub mod nsac; // #1876: NSAC UE counts out as well as in, with a reconciler
 pub mod nwdaf_mobility; // nextgsim#464: UE Mobility analytics for paging (TS 23.501 §5.4.3.1)
+pub(crate) mod policy_end; // the end of AM and UE policy associations (TS 23.502 §4.16.3.2)
 pub mod positioning; // LCS: LMF positioning relay (NRPPa N2 / LPP N1) — TS 23.273
 pub mod racs; // #570: RACS on the AMF (TS 23.501 §5.4.4.1a, TS 29.673)
 pub(crate) mod sbi_offload; // #796: SBI work off the NGAP task

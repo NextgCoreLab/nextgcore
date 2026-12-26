@@ -39,6 +39,8 @@ use authentication_result::AuthenticationResult;
 use eap_authentication::EapExchange;
 use nextgcore_ngap_gen::generated as ngap_gen;
 use nextgcore_sbi::message_priority::with_priority;
+
+use crate::policy_end::{spawn_policy_end, PolicyKind};
 use registration_steps::{
     create_ue_policy_at_pcf, Identified, RegistrationProcedure, RunningCompletion, RunningStep,
     StepKind, StepResult, TransferredContext, UePolicyJob, MAX_REGISTRATION_STEPS,
@@ -374,6 +376,8 @@ const UE_TIMER_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 /// Non-3GPP access uses 0x02; both match the stored `AmfUe::access_type`.
 const ACCESS_TYPE_3GPP: u8 = 0x01;
 
+/// What a UE is refused where it is.
+mod area_restrictions;
 /// The AS key after a new authentication on a live connection.
 mod as_rekeying;
 /// The authentication result that the UDM holds.
@@ -8788,26 +8792,7 @@ impl NgapServer {
                                 stored.eea,
                                 stored.eia
                             );
-                            // Security Mode Reject (#23), then abort the
-                            // registration and release the UE context.
-                            //
-                            // The FIRST of the two sends is best-effort as well (#359):
-                            // this is the only refusal path in the file that emits two NAS
-                            // messages, so a `?` on the Security Mode Reject skipped the
-                            // Registration Reject AND the release. Bidding-down is an
-                            // ATTACK signal, which makes it the worst arm to abandon
-                            // half-applied.
-                            let reject = gmm_build::build_security_mode_reject(
-                                GmmCause::UeSecurityCapabilitiesMismatch,
-                            );
-                            self.deliver_nas_best_effort(
-                                association_id,
-                                amf_ue_ngap_id,
-                                ran_ue_ngap_id,
-                                &reject,
-                                "the Security Mode Reject",
-                            )
-                            .await;
+                            // The registration ends with #23.
                             let reg_reject = gmm_build::build_registration_reject(
                                 GmmCause::UeSecurityCapabilitiesMismatch,
                             );
@@ -9268,6 +9253,7 @@ impl NgapServer {
                     || !slice_gone.is_empty())
                 .then_some(remaining),
                 reactivation_result: ies.uplink_data_status.map(|_| failed),
+                area_restricted: 0,
                 activated,
             },
             activate,
@@ -9549,6 +9535,12 @@ impl NgapServer {
         amf_ue_ngap_id: u64,
         ran_ue_ngap_id: u32,
     ) -> Result<()> {
+        if self
+            .refuse_update_here(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
+            .await?
+        {
+            return Ok(());
+        }
         let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
             return Ok(());
         };
@@ -9644,7 +9636,7 @@ impl NgapServer {
         // past it, and the gNB got a K_gNB the UE did not have. Without an SMC the
         // current COUNT is the request's: the IMEISV is asked for only after an SMC.
         let ul_count = state.smc_complete_ul_count.unwrap_or(state.amf_ue.ul_count);
-        let Some(ies) = ies else {
+        let Some(mut ies) = ies else {
             return self
                 .send_registration_accept_reconciled(
                     association_id,
@@ -9658,6 +9650,7 @@ impl NgapServer {
                 )
                 .await;
         };
+        let area_restricted = self.take_area_restricted(amf_ue_ngap_id, &state.amf_ue, &mut ies);
         let mut plan = self.reconcile_update_sessions(
             amf_ue_ngap_id,
             ies,
@@ -9665,6 +9658,10 @@ impl NgapServer {
             &slice_gone,
             SessionReconcile::RegistrationUpdate,
         );
+        if area_restricted != 0 {
+            *plan.outcome.reactivation_result.get_or_insert(0) |= area_restricted;
+            plan.outcome.area_restricted = area_restricted;
+        }
         if moved_in == Some(true) {
             plan.outcome.pdu_session_status = Some(plan.remaining);
         }
@@ -9757,6 +9754,7 @@ impl NgapServer {
             &mut state.amf_ue,
             reconciled.as_ref().and_then(|r| r.pdu_session_status),
             reconciled.as_ref().and_then(|r| r.reactivation_result),
+            reconciled.as_ref().map_or(0, |r| r.area_restricted),
         ) else {
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return Ok(());
@@ -11175,6 +11173,26 @@ impl NgapServer {
             }
         });
 
+        if area_restrictions::service_request_is_restricted(plain) {
+            let mut here = state.amf_ue.clone();
+            serving_network::apply_initial_ue_message(&mut here, initial_ue);
+            if self.service_is_restricted(old_id, &here) {
+                state.secure_exchange = true;
+                if let Some((_, _, tmsi)) = service_request_s_tmsi(plain) {
+                    state.guti_was_used(tmsi);
+                }
+                self.move_idle_context(old_id, state, association_id, amf_ue_ngap_id, initial_ue);
+                return self
+                    .refuse_service_request_here(
+                        association_id,
+                        amf_ue_ngap_id,
+                        ran_ue_ngap_id,
+                        sr_ies,
+                    )
+                    .await;
+            }
+        }
+
         // The UE is back: its record moves to the new NGAP IDs and leaves CM-IDLE.
         self.ue_auth_state.remove(old_id);
         state.seed_location_baseline();
@@ -11950,6 +11968,16 @@ impl NgapServer {
         // #922: the ACTIVATINGs run off the NGAP task, and the rest of the procedure
         // (`finish_connected_service_request`) runs when the last one is answered.
         let ies = self.connected_service_request_ies(amf_ue_ngap_id, nas, sec_hdr);
+        if area_restrictions::service_request_is_restricted(nas)
+            && self
+                .ue_auth_state
+                .get(amf_ue_ngap_id)
+                .is_some_and(|s| self.service_is_restricted(amf_ue_ngap_id, &s.amf_ue))
+        {
+            return self
+                .refuse_service_request_here(association_id, amf_ue_ngap_id, ran_ue_ngap_id, ies)
+                .await;
+        }
         self.serve_connected_service_request(association_id, amf_ue_ngap_id, ran_ue_ngap_id, ies)
             .await
     }
@@ -13396,62 +13424,30 @@ impl NgapServer {
     /// - UE Policy Association: `Npcf_UEPolicyControl_Delete` (TS 29.525 §4.2.4,
     ///   TS 23.502 §4.16.13.1), Wave-6 E7.
     ///
-    /// Each delete runs on a background task: a PCF hiccup must never delay or fail
-    /// the release that follows. Only an association that was actually created is
+    /// Each delete runs on a task of its own ([`crate::policy_end`]): a PCF that does not
+    /// answer must never delay or fail the release that follows. Only an association that was actually created is
     /// deleted, so with `AMF_UE_POLICY_ASSOC=off` nothing extra is sent. Reads the
     /// association ids from `ue_auth_state`, so call it before the entry is removed.
     fn terminate_policy_associations(&self, amf_ue_ngap_id: u64) {
         let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) else {
             return;
         };
-        // The resolutions below run on background tasks, so the check is made here,
-        // on the caller's, for any association there is to delete (#1933).
-        #[cfg(test)]
-        if state.policy_association_id.is_some() || state.ue_policy_association_id.is_some() {
-            crate::test_support::assert_pcf_env_lock_held();
-        }
         let priority = state.sbi_priority();
-        if let Some(pol_asso_id) = state.policy_association_id {
-            let pcf = state.amf_ue.policy_association.pcf.clone();
-            tokio::spawn(with_priority(priority, async move {
-                let (pcf_host, pcf_port) = match crate::sbi_path::policy_pcf(pcf).await {
-                    Ok(ep) => ep,
-                    Err(e) => {
-                        log::warn!(
-                            "AM policy association {pol_asso_id} not deleted \
-                             (PCF endpoint resolution failed): {e}"
-                        );
-                        return;
-                    }
-                };
-                if let Err(e) =
-                    crate::sbi_path::call_pcf_am_policy_delete(&pcf_host, pcf_port, &pol_asso_id)
-                        .await
-                {
-                    log::warn!("Npcf_AMPolicyControl_Delete({pol_asso_id}) failed: {e}");
-                }
-            }));
-        }
-        if let Some(pol_asso_id) = state.ue_policy_association_id {
-            let pcf = state.amf_ue.ue_policy_association.pcf.clone();
-            tokio::spawn(with_priority(priority, async move {
-                let (pcf_host, pcf_port) = match crate::sbi_path::policy_pcf(pcf).await {
-                    Ok(ep) => ep,
-                    Err(e) => {
-                        log::warn!(
-                            "UE policy association {pol_asso_id} not deleted \
-                             (PCF endpoint resolution failed): {e}"
-                        );
-                        return;
-                    }
-                };
-                if let Err(e) =
-                    crate::sbi_path::call_pcf_ue_policy_delete(&pcf_host, pcf_port, &pol_asso_id)
-                        .await
-                {
-                    log::warn!("Npcf_UEPolicyControl_Delete({pol_asso_id}) failed: {e}");
-                }
-            }));
+        for (kind, id, pcf) in [
+            (
+                PolicyKind::Am,
+                state.policy_association_id,
+                state.amf_ue.policy_association.pcf.clone(),
+            ),
+            (
+                PolicyKind::Ue,
+                state.ue_policy_association_id,
+                state.amf_ue.ue_policy_association.pcf.clone(),
+            ),
+        ] {
+            if let Some(id) = id {
+                spawn_policy_end(kind, id, pcf, priority);
+            }
         }
     }
 
@@ -14111,6 +14107,18 @@ impl NgapServer {
 
         match action {
             Ok(crate::gmm_handler::UlTransportAction::RouteToSmf { .. }) => {
+                if self
+                    .refuse_session_request_here(
+                        association_id,
+                        amf_ue_ngap_id,
+                        ran_ue_ngap_id,
+                        &container,
+                        request_type,
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
                 // #1036, TS 24.501 §5.4.5.2.5 a) 12): an "initial request" for a PSI
                 // the AMF holds a routing context for, e.g. the UE retransmitting its
                 // establishment after the Accept was lost, releases that session
@@ -18277,6 +18285,41 @@ impl NgapServer {
         })?
     }
 
+    /// `nas`, a message that ends a procedure, as the UE accepts it: once the secure exchange
+    /// of NAS messages is established on the connection, the UE discards what is not
+    /// protected (TS 24.501 §4.4.4.2). Before, and when it is protected already, as it is.
+    ///
+    /// Until the SECURITY MODE COMPLETE after another authentication the UE is on the 5G NAS
+    /// security context of before (§5.4.2.5), which the rollback keeps.
+    fn protect_reject<'a>(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        nas: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        if nas.get(1) != Some(&security_header::PLAIN_NAS_MESSAGE) {
+            return nas.into();
+        }
+        let under_kept = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if !s.secure_exchange {
+                return None;
+            }
+            let kept = s.reauth_rollback.as_mut().filter(|r| r.authenticated);
+            Some(kept.map(|kept| {
+                nas_security::nas_5gs_security_encode(
+                    &mut kept.context.amf_ue,
+                    nas,
+                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+                )
+            }))
+        });
+        let protected = match under_kept.flatten() {
+            None => return nas.into(),
+            Some(Some(protected)) => protected,
+            Some(None) => self.protect_nas(amf_ue_ngap_id, nas),
+        };
+        protected.map_or(nas.into(), Into::into)
+    }
+
     /// Build a Downlink NAS Transport NGAP PDU and send it.
     /// Returns the NGAP PDU bytes for retransmission arming.
     async fn send_nas_pdu(
@@ -19528,11 +19571,12 @@ impl NgapServer {
         nas_reject: &[u8],
         nas_cause: u8,
     ) -> Result<()> {
+        let nas_reject = self.protect_reject(amf_ue_ngap_id, nas_reject);
         self.deliver_nas_best_effort(
             association_id,
             amf_ue_ngap_id,
             ran_ue_ngap_id,
-            nas_reject,
+            &nas_reject,
             "the NAS reject",
         )
         .await;
@@ -19564,7 +19608,8 @@ impl NgapServer {
             })
             .unwrap_or(true);
         if keep {
-            self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, reject)
+            let reject = self.protect_reject(amf_ue_ngap_id, reject);
+            self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
                 .await?;
             return Ok(());
         }
@@ -24245,6 +24290,21 @@ impl NgapServer {
         if !release || paged || self.deregistration_is_held(amf_ue_ngap_id) {
             return Ok(());
         }
+        log::info!(
+            "UE {amf_ue_ngap_id}: registration update complete with no follow-on request and \
+             no user plane; NAS signalling connection released (TS 24.501 §5.3.1.3)"
+        );
+        self.release_connection(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
+            .await
+    }
+
+    /// Release the NG connection of a UE that stays registered.
+    async fn release_connection(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+    ) -> Result<()> {
         let Some(cmd) = crate::ngap_asn1::build_ue_context_release_command_asn1(
             amf_ue_ngap_id,
             ran_ue_ngap_id,
@@ -24255,10 +24315,6 @@ impl NgapServer {
         };
         self.send_to_association(association_id, &cmd).await?;
         self.note_release_command(association_id, amf_ue_ngap_id, ran_ue_ngap_id);
-        log::info!(
-            "UE {amf_ue_ngap_id}: registration update complete with no follow-on request and \
-             no user plane; NAS signalling connection released (TS 24.501 §5.3.1.3)"
-        );
         Ok(())
     }
 
@@ -26326,11 +26382,13 @@ fn registration_accept_once(
     amf_ue: &mut crate::context::AmfUe,
     pdu_session_status: Option<u16>,
     reactivation_result: Option<u16>,
+    area_restricted: u16,
 ) -> Option<Vec<u8>> {
     let accept = gmm_build::build_registration_accept_for_sessions(
         amf_ue,
         pdu_session_status,
         reactivation_result,
+        area_restricted,
     );
     amf_ue.rejected_nssai.clear();
     amf_ue.rejected_nssai_in_plmn.clear();
@@ -26514,18 +26572,6 @@ async fn subscribe_to_udm_sdm(
 async fn end_replaced_sdm_subscription(udm_host: &str, udm_port: u16, supi: &str, old: &str) {
     if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(udm_host, udm_port, supi, old).await {
         log::warn!("[{supi}] Nudm_SDM_Unsubscribe({old}) of the replaced subscription failed: {e}");
-    }
-}
-
-/// #2370 review: delete the AM policy association `old` that a registration's new one
-/// replaced (Npcf_AMPolicyControl_Delete, TS 29.507 §4.2.4; TS 23.502 §4.16.3.2). The
-/// PCF would otherwise keep it, and its policy decisions, for a UE that no longer has it.
-/// A failure is logged: the registration has its new association either way.
-async fn end_replaced_am_policy_association(pcf_host: &str, pcf_port: u16, supi: &str, old: &str) {
-    if let Err(e) = crate::sbi_path::call_pcf_am_policy_delete(pcf_host, pcf_port, old).await {
-        log::warn!(
-            "[{supi}] Npcf_AMPolicyControl_Delete({old}) of the replaced association failed: {e}"
-        );
     }
 }
 
@@ -27067,6 +27113,8 @@ struct UpdateSessionOutcome {
     /// The PDU session reactivation result: `Some` when the UE sent an Uplink
     /// data status. Bit n set = PSI n failed.
     reactivation_result: Option<u16>,
+    /// The ones of these that failed because the UE is in a non-allowed area.
+    area_restricted: u16,
     /// The sessions activated at their SMFs, with the transfers for the gNB.
     activated: Vec<crate::ngap_asn1::CxtReqSession>,
 }
@@ -28865,6 +28913,8 @@ fn end_ng_connection(
 
 #[cfg(test)]
 mod tests {
+    /// #2805: what a UE is refused where it is.
+    mod area_restriction_tests;
     /// #2810: the AS key after a new authentication on a live connection.
     mod as_rekeying_tests;
     mod association_loss_tests;
@@ -28905,8 +28955,11 @@ mod tests {
     mod off_task_smf_tests;
     /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod plain_5gmm_gate_tests;
+    mod policy_end_tests;
     mod poll_wake_tests;
     mod positioning_reach_tests;
+    /// #3473: a reject on a connection whose NAS messages are secured.
+    mod protected_reject_tests;
     mod racs_handler_tests;
     mod racs_mapping_tests;
     /// #2797: the SBI calls of a registration, off the NGAP task.
@@ -49031,8 +49084,8 @@ mod tests {
         let ie = [0x11u8, 0x02, 0x11, 0x02];
         let carries = |pdu: &[u8]| pdu.windows(ie.len()).any(|w| w == ie);
 
-        let first = registration_accept_once(&mut ue, None, None).expect("accept");
-        let second = registration_accept_once(&mut ue, None, None).expect("accept");
+        let first = registration_accept_once(&mut ue, None, None, 0).expect("accept");
+        let second = registration_accept_once(&mut ue, None, None, 0).expect("accept");
 
         assert!(
             carries(&first),

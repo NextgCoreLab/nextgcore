@@ -630,7 +630,7 @@ async fn only_what_the_record_set_up_is_undone() {
 }
 
 /// Requests the AMF refuses, with the 5GMM cause of the REGISTRATION REJECT.
-fn refused() -> Vec<(&'static str, Vec<u8>, GmmCause)> {
+pub(super) fn refused() -> Vec<(&'static str, Vec<u8>, GmmCause)> {
     let head = |kind: u8| {
         vec![
             0x7E,

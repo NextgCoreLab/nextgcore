@@ -1566,8 +1566,13 @@ async fn a_failed_security_mode_control_keeps_the_old_context() {
         );
         assert!(server.sm_context_refs.contains_key(&(id, 5)), "{what}");
         let next = server.protect_nas(id, &status).expect("protected");
-        assert_eq!(next[6], 2, "{what}: the next COUNT of the old keys");
-        assert!(downlink_mac_verifies(&old, &next, 2), "{what}");
+        // The AUTHENTICATION REJECT on a secured connection took one.
+        let count = 2 + u8::from(verified && how == "wrong RES*");
+        assert_eq!(next[6], count, "{what}: the next COUNT of the old keys");
+        assert!(
+            downlink_mac_verifies(&old, &next, u32::from(count)),
+            "{what}"
+        );
         if how != "released" {
             server.forget_ue(id);
             continue;
@@ -1916,7 +1921,7 @@ const STATUS_PSI_5_6: [u8; 4] = [0x50, 0x02, 0x60, 0x00];
 
 /// A SECURITY MODE COMPLETE whose NAS message container holds `initial` (RINMR, TS 24.501
 /// §5.4.2.3), protected under the context the SECURITY MODE COMMAND took into use.
-fn security_mode_complete_with(ue: &AmfUe, initial: &[u8]) -> Vec<u8> {
+pub(super) fn security_mode_complete_with(ue: &AmfUe, initial: &[u8]) -> Vec<u8> {
     let mut plain = vec![
         0x7E,
         security_header::PLAIN_NAS_MESSAGE,
@@ -2991,13 +2996,11 @@ async fn a_context_gone_while_the_ue_authenticates_is_not_resumed() {
     )
     .await;
 
-    let out = sent(&mut server);
-    assert!(
-        out.iter()
-            .any(|s| matches!(s, Sent::DownlinkNas { nas_pdu, .. }
-            if nas_pdu.get(2) == Some(&message_type::REGISTRATION_REJECT)
-                && nas_pdu.last() == Some(&9))),
-        "REGISTRATION REJECT #9: {out:?}"
+    let nas = downlink_nas(&mut server);
+    assert_eq!(nas.len(), 1, "{nas:02x?}");
+    assert_eq!(
+        ue_reads(&secured, &nas[0]),
+        gmm_build::build_registration_reject(GmmCause::UeIdentityCannotBeDerivedByTheNetwork)
     );
     assert!(
         !server.ue_auth_state.contains(new_id),
@@ -3456,13 +3459,13 @@ async fn two_connections_naming_one_guti_move_the_context_at_most_once() {
                 &security_mode_complete_with(&secured, &rr),
             )
             .await;
-            let out = sent(&mut server);
-            assert!(
-                out.iter()
-                    .any(|s| matches!(s, Sent::DownlinkNas { nas_pdu, .. }
-                    if nas_pdu.get(2) == Some(&message_type::REGISTRATION_REJECT)
-                        && nas_pdu.last() == Some(&9))),
-                "{label}: the second is rejected #9: {out:?}"
+            let nas = downlink_nas(&mut server);
+            assert_eq!(nas.len(), 1, "{label}: {nas:02x?}");
+            let cause = GmmCause::UeIdentityCannotBeDerivedByTheNetwork;
+            assert_eq!(
+                ue_reads(&secured, &nas[0]),
+                gmm_build::build_registration_reject(cause),
+                "{label}: the second is rejected"
             );
             assert!(!server.ue_auth_state.contains(second), "{label}");
             assert_eq!(
@@ -4002,7 +4005,7 @@ async fn expire_nas_timer(server: &mut NgapServer, id: u64, timer: NasProcTimer)
 
 /// Whether `nas`, a downlink NAS message, carries the MAC the UE computes over its
 /// sequence number and message at downlink NAS COUNT `count` (TS 24.501 §4.4.3.3).
-fn downlink_mac_verifies(ue: &AmfUe, nas: &[u8], count: u32) -> bool {
+pub(super) fn downlink_mac_verifies(ue: &AmfUe, nas: &[u8], count: u32) -> bool {
     let mac = nas_security::nas_mac_calculate(
         ue.selected_int_algorithm,
         &ue.knas_int,

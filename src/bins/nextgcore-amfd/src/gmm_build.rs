@@ -451,7 +451,7 @@ fn encode_gprs_timer2_seconds(seconds: u64) -> Option<nextgcore_types::GprsTimer
 }
 
 pub fn build_registration_accept(amf_ue: &AmfUe) -> Option<Vec<u8>> {
-    build_registration_accept_for_sessions(amf_ue, None, None)
+    build_registration_accept_for_sessions(amf_ue, None, None, 0)
 }
 
 /// [`build_registration_accept`] with the session IEs of a mobility or periodic
@@ -459,11 +459,14 @@ pub fn build_registration_accept(amf_ue: &AmfUe) -> Option<Vec<u8>> {
 /// - `pdu_session_status`: the AMF's view after the request's releases, included
 ///   when the UE sent its own PDU session status;
 /// - `reactivation_result`: bit n set when re-establishing PSI n's user plane
-///   failed, included when the UE sent an Uplink data status.
+///   failed, included when the UE sent an Uplink data status;
+/// - `area_restricted`: the ones of these that failed because the UE is in a non-allowed
+///   area, told with 5GMM cause #28.
 pub fn build_registration_accept_for_sessions(
     amf_ue: &AmfUe,
     pdu_session_status: Option<u16>,
     reactivation_result: Option<u16>,
+    area_restricted: u16,
 ) -> Option<Vec<u8>> {
     // nas-06 Phase 2 (Tier C, REGISTRATION-CRITICAL): encoded via nextgcore-nas. Byte-
     // identical to the prior hand-rolled output — 5GS registration result LV
@@ -613,6 +616,12 @@ pub fn build_registration_accept_for_sessions(
             network_feature_support,
             pdu_session_status: pdu_session_status.map(|psi| PduSessionStatus { length: 2, psi }),
             pdu_session_reactivation_result: reactivation_result,
+            pdu_session_reactivation_result_error_cause: (area_restricted != 0).then(|| {
+                let restricted = (1..16u8).filter(|psi| area_restricted & (1 << psi) != 0);
+                let cause = GmmCause::RestrictedServiceArea as u8;
+                restricted.flat_map(|psi| [psi, cause]).collect()
+            }),
+            service_area_list: crate::mobility_restrictions::service_area_list(amf_ue),
             t3512_value,
             t3502_value: None,
         });
@@ -816,9 +825,7 @@ pub fn build_registration_reject_with_backoff(
 
 /// Build Security Mode Reject message (TS 24.501 Section 8.2.27).
 ///
-/// Sent as a plain NAS message when the AMF aborts the security-mode procedure,
-/// e.g. on detection of a UE-security-capabilities mismatch / bidding-down
-/// attack (TS 33.501 Section 6.7.2 → 5GMM cause #23).
+/// The UE sends it, and the AMF does not: the tests build the one of a UE with it.
 pub fn build_security_mode_reject(gmm_cause: GmmCause) -> Vec<u8> {
     // nas-06 Phase 1: encoded via nextgcore-nas (plain header + mandatory 5GMM cause).
     // Byte-identical to the prior hand-rolled output; locked by

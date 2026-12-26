@@ -1000,12 +1000,6 @@ pub enum FarDecision {
     Buffer { nocp: bool, bar_id: Option<u8> },
 }
 
-/// Whether a 5QI/QFI is an XR delay-critical GBR type (82-85, Rel-18,
-/// TS 23.501 Table 5.7.4-1).
-pub fn is_xr_5qi(qfi: u8) -> bool {
-    (82..=85).contains(&qfi)
-}
-
 /// Compute the IPv4 header checksum (RFC 791 / RFC 1071) over the IHL-derived
 /// header length, treating the checksum field (bytes 10-11) as zero. Returns
 /// the 16-bit ones-complement value to be stored in network byte order.
@@ -1223,10 +1217,6 @@ pub struct DataPlaneQer {
     pub rqi: bool,
     /// Paging Policy Indicator provisioned by the SMF (TS 29.244 §8.2.116).
     pub ppi: Option<u8>,
-    /// True when this QER carries an XR delay-critical GBR 5QI (82-85,
-    /// TS 23.501 Table 5.7.4-1, Rel-18). XR flows are GBR-guaranteed and
-    /// must never be silently gate-dropped on the guaranteed share.
-    pub is_xr: bool,
     /// MBR policing bucket (uplink); None = unlimited
     ul_mbr_bucket: std::sync::Mutex<Option<TokenBucket>>,
     /// MBR policing bucket (downlink); None = unlimited
@@ -1245,7 +1235,6 @@ impl Clone for DataPlaneQer {
         qer.qfi = self.qfi;
         qer.rqi = self.rqi;
         qer.ppi = self.ppi;
-        qer.is_xr = self.is_xr;
         qer.set_mbr(self.ul_mbr, self.dl_mbr);
         qer.set_gbr(self.ul_gbr, self.dl_gbr);
         qer
@@ -1267,7 +1256,6 @@ impl DataPlaneQer {
             // policy are opt-in per QER (TS 29.244 §8.2.88, §8.2.116).
             rqi: false,
             ppi: None,
-            is_xr: false,
             ul_mbr_bucket: std::sync::Mutex::new(None),
             dl_mbr_bucket: std::sync::Mutex::new(None),
             ul_gbr_bucket: std::sync::Mutex::new(None),
@@ -1276,15 +1264,15 @@ impl DataPlaneQer {
     }
 
     /// Set the QFI. It is a label, not a 5QI (TS 23.501 §5.7.1.1), so it gives no DSCP
-    /// (#2757): that is the FAR's Transport Level Marking. Flags the QER as XR when the
-    /// QFI corresponds to an XR delay-critical GBR 5QI (82-85).
+    /// (#2757): that is the FAR's Transport Level Marking.
     pub fn set_qfi(&mut self, qfi: u8) {
         self.qfi = Some(qfi);
-        // XR / delay-critical GBR flow: either the QFI maps to an XR 5QI (82-85)
-        // or — since the XR 5QI cannot survive the 6-bit PFCP QFI field — the
-        // QER carries a guaranteed bit rate. GBR presence is the wire-stable
-        // signal that this flow needs guaranteed buckets.
-        self.is_xr = is_xr_5qi(qfi) || self.ul_gbr > 0 || self.dl_gbr > 0;
+    }
+
+    /// Whether the QER is of a GBR QoS flow, which its bit rates alone tell (#2741): the UPF
+    /// is not given the 5QI.
+    pub fn is_gbr(&self) -> bool {
+        self.ul_gbr > 0 || self.dl_gbr > 0
     }
 
     /// Set MBR (kbps) and arm the policing token buckets.
@@ -1383,15 +1371,6 @@ impl DataPlaneQer {
                 }
                 return true;
             }
-        } else if self.is_xr {
-            // XR delay-critical GBR flow installed without a provisioned GBR
-            // bucket: never silently drop it on the guaranteed share — fall
-            // through to MBR policing (or unlimited) rather than treating it
-            // as best-effort with no guarantee.
-            log::trace!(
-                "XR QER {} has no GBR bucket; relying on MBR policing",
-                self.qer_id
-            );
         }
 
         // Above GBR (or no GBR): police against MBR
@@ -8585,7 +8564,7 @@ mod tests {
 
     /// #1478 (TS 29.244 Table 7.5.4.5-1): `apply_update` changes only what the Update
     /// QER carries. RQI, PPI, the gates and the rates survive an Update without
-    /// them; a new GBR re-derives the XR flag from the kept QFI.
+    /// them; with a guaranteed rate it is of a GBR flow.
     #[test]
     fn an_update_qer_keeps_every_value_it_does_not_carry_1478() {
         let mut qer = DataPlaneQer::new(1);
@@ -8594,7 +8573,7 @@ mod tests {
         qer.ppi = Some(4);
         qer.set_mbr(64, 128);
         qer.set_qfi(9);
-        assert!(!qer.is_xr);
+        assert!(!qer.is_gbr());
 
         qer.apply_update(&crate::n4_build::ParsedUpdateQer {
             qer_id: 1,
@@ -8610,7 +8589,7 @@ mod tests {
             (32, Some(9)),
             "GBR applied, QFI kept"
         );
-        assert!(qer.is_xr, "a GBR flow is XR (set_qfi re-derived it)");
+        assert!(qer.is_gbr());
         // The kept MBR still polices: its bucket holds at most 1500 B (the burst
         // floor), so a 1501 B packet never fits, however long the runner takes.
         assert!(
@@ -8631,33 +8610,25 @@ mod tests {
         assert!(!qer.rqi);
     }
 
+    /// #2741: a QFI is no 5QI. The rates tell a GBR flow, in either direction, whose
+    /// guaranteed share passes; taken away, it is one no more.
     #[test]
-    fn test_qer_xr_qfi_flags() {
-        // XR 5QI (82-85) flags the QER as XR.
-        let mut xr = DataPlaneQer::new(2);
-        xr.set_qfi(82);
-        assert!(xr.is_xr);
-        let mut xr_split = DataPlaneQer::new(3);
-        xr_split.set_qfi(84);
-        assert!(xr_split.is_xr);
-
-        // A non-XR 5QI is not flagged.
-        let mut be = DataPlaneQer::new(1);
-        be.set_qfi(9);
-        assert!(!be.is_xr);
-        assert!(is_xr_5qi(85));
-        assert!(!is_xr_5qi(9));
-    }
-
-    #[test]
-    fn test_xr_qer_gbr_guaranteed_share_passes() {
-        // An XR delay-critical GBR flow forwards its guaranteed share.
-        let mut xr = DataPlaneQer::new(2);
-        xr.set_qfi(82);
-        xr.set_mbr(1000, 1000);
-        xr.set_gbr(500, 500);
-        assert!(xr.is_xr);
-        assert!(xr.check_rate(1000, false));
+    fn a_gbr_flow_is_told_by_its_rates_2741() {
+        let mut qer = DataPlaneQer::new(2);
+        for qfi in [18, 23, 63] {
+            qer.set_qfi(qfi);
+            assert!(!qer.is_gbr());
+        }
+        qer.set_mbr(1000, 1000);
+        qer.set_gbr(0, 500);
+        assert!(qer.is_gbr() && qer.clone().is_gbr());
+        assert!(qer.check_rate(1000, false));
+        qer.apply_update(&crate::n4_build::ParsedUpdateQer {
+            qer_id: 2,
+            gbr: Some((0, 0)),
+            ..Default::default()
+        });
+        assert!(!qer.is_gbr());
     }
 
     #[test]

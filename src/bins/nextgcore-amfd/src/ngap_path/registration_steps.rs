@@ -677,6 +677,16 @@ async fn complete_with_subscription(
     let supi = done.supi.clone();
     let (serving_mcc, serving_mnc) = plmn_mcc_mnc_strings(&ue.amf_ue.nr_tai.plmn_id);
 
+    // TS 23.501 §5.3.4.1.1. The update of a registered UE is asked about before its Accept
+    // ([`NgapServer::refuse_update_here`]). An initial registration ends the one the UE had
+    // (TS 24.501 §5.5.1.2.8 f)), so nothing is left of it when this one is refused.
+    let is_initial = ue.amf_ue.registration_type == gmm_build::registration_type::INITIAL;
+    if (is_initial || !ue.registered) && !ue.is_emergency() {
+        if let Some(cause) = area_restrictions::refusal(&ue.amf_ue, Some(&am_data.document)) {
+            return Err(cause);
+        }
+    }
+
     // 3) Npcf_AMPolicyControl_Create
     #[cfg(test)]
     crate::test_support::assert_pcf_env_lock_held();
@@ -1172,7 +1182,7 @@ impl NgapServer {
             let old_pcf = held.pcf.replace(pcf.clone());
             let old = state.policy_association_id.replace(id.clone());
             if let Some(old) = old.filter(|old| *old != id) {
-                self.end_am_policy_association(&supi, old, old_pcf.unwrap_or(pcf));
+                self.end_policy_association(PolicyKind::Am, old, old_pcf.unwrap_or(pcf));
             }
         }
         let Admission {
@@ -1289,7 +1299,7 @@ impl NgapServer {
             self.end_sdm_subscription(&supi, id, udm);
         }
         if let Some(AmPolicyAssociation { id, pcf, .. }) = am_policy {
-            self.end_am_policy_association(&supi, id, pcf);
+            self.end_policy_association(PolicyKind::Am, id, pcf);
         }
         let registered = self
             .ue_auth_state
@@ -1337,12 +1347,16 @@ impl NgapServer {
         });
     }
 
-    /// Delete an AM policy association at the PCF that holds it, off the NGAP task.
-    fn end_am_policy_association(&mut self, supi: &str, id: String, (host, port): (String, u16)) {
-        let supi = supi.to_string();
-        self.spawn_cleanup(async move {
-            end_replaced_am_policy_association(&host, port, &supi, &id).await;
-        });
+    /// Delete a policy association at the PCF that holds it, off the NGAP task.
+    pub(super) fn end_policy_association(
+        &mut self,
+        kind: PolicyKind,
+        id: String,
+        pcf: (String, u16),
+    ) {
+        let _cleanup = spawn_policy_end(kind, id, Some(pcf), None);
+        #[cfg(test)]
+        self.cleanups.extend(_cleanup);
     }
 
     /// As many at once as purges, together with them, and each for [`CLEANUP_LIMIT`] at most.
@@ -1351,7 +1365,7 @@ impl NgapServer {
         let _cleanup = tokio::spawn(async move {
             let _permit = permits.acquire_owned().await;
             if tokio::time::timeout(CLEANUP_LIMIT, work).await.is_err() {
-                log::warn!("a peer did not answer the end of a subscription or association");
+                log::warn!("a peer did not answer the end of a subscription");
             }
         });
         #[cfg(test)]
@@ -1477,12 +1491,8 @@ impl NgapServer {
             }
             None => Some((id, pcf)),
         };
-        if let Some((id, (host, port))) = ended {
-            self.spawn_cleanup(async move {
-                if let Err(e) = crate::sbi_path::call_pcf_ue_policy_delete(&host, port, &id).await {
-                    log::warn!("[{supi}] Npcf_UEPolicyControl_Delete({id}) failed: {e}");
-                }
-            });
+        if let Some((id, pcf)) = ended {
+            self.end_policy_association(PolicyKind::Ue, id, pcf);
         }
     }
 }

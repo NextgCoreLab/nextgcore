@@ -301,6 +301,19 @@ pub(crate) async fn peer_client(
     }
 }
 
+/// The client for a `producer` of type `target`: [`peer_client`], or one through the SCP
+/// that finds the producer and requests the token for it (#2931).
+pub(crate) async fn producer_client(
+    producer: &nextgcore_sbi::delegated::Producer,
+    target: nextgcore_sbi::types::NfType,
+) -> Arc<nextgcore_sbi::client::SbiClient> {
+    use nextgcore_sbi::delegated::Producer;
+    match producer {
+        Producer::At(host, port) => peer_client(host, *port, target).await,
+        Producer::Delegated(wanted) => Arc::new(wanted.client(oauth2_client())),
+    }
+}
+
 /// [`peer_client`] for an authority a peer supplied (#1659 review m2): a
 /// resource URI the producer handed back, such as an AMF subscription URI. With
 /// an outbound OAuth2 client it is a fresh, uncached tokened client, so a peer

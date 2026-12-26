@@ -1167,6 +1167,8 @@ pub struct SessionModificationParams {
     pub query_urr_ids: Vec<u32>,
     /// PDRs of which only the URR IDs are replaced (pdr_id, urr_ids), #3157.
     pub update_pdr_urrs: Vec<(u16, Vec<u32>)>,
+    /// PDRs of which only the QER IDs are replaced (pdr_id, qer_ids), #2741.
+    pub update_pdr_qers: Vec<(u16, Vec<u32>)>,
     /// TSC Management Information IEs (IE 199, TS 29.244 §7.5.4.18), #321.
     ///
     /// The codec lives in `nextgcore-pfcp`; this builder emits its bytes under the
@@ -1257,6 +1259,15 @@ pub fn build_session_modification_request(params: &SessionModificationParams) ->
         pdr.add_pdr_id(*pdr_id);
         for urr_id in urr_ids {
             pdr.add_urr_id(*urr_id);
+        }
+        builder.add_tlv(pfcp_ie::UPDATE_PDR, &pdr.build());
+    }
+
+    for (pdr_id, qer_ids) in &params.update_pdr_qers {
+        let mut pdr = PfcpMessageBuilder::new();
+        pdr.add_pdr_id(*pdr_id);
+        for qer_id in qer_ids {
+            pdr.add_qer_id(*qer_id);
         }
         builder.add_tlv(pfcp_ie::UPDATE_PDR, &pdr.build());
     }

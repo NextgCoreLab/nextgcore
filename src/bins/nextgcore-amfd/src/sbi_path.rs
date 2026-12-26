@@ -4154,7 +4154,7 @@ impl LmfSelectionInput {
 
 /// The RAT of the NG-RAN node serving `ue`: the RAT its live record's association
 /// set up with (NR when unknown, #997 review m2).
-fn serving_rat_type(ue: &AmfUe) -> crate::context::RatType {
+pub(crate) fn serving_rat_type(ue: &AmfUe) -> crate::context::RatType {
     crate::context::amf_self()
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -5738,7 +5738,7 @@ pub async fn call_pcf_ue_policy_delete(
         .map_err(|e| SbiError::RequestFailed(format!("UE policy delete failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("UE policy delete", &response));
+        return Err(peer_status("UE policy delete", &response));
     }
 
     log::info!("Npcf_UEPolicyControl_Delete OK (polAssoId={pol_asso_id})");
@@ -5882,7 +5882,7 @@ pub async fn call_pcf_am_policy_delete(
         .map_err(|e| SbiError::RequestFailed(format!("AM policy delete failed: {e}")))?;
 
     if !response.is_success() {
-        return Err(status_failure("AM policy delete", &response));
+        return Err(peer_status("AM policy delete", &response));
     }
 
     log::info!("Npcf_AMPolicyControl_Delete OK (polAssoId={pol_asso_id})");

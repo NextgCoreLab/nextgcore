@@ -17,7 +17,7 @@
 //!   that resolves the serving SMF through the UDM had nothing to resolve.
 //! - **No `sm-data` retrieval**, so the subscribed session-AMBR and default 5QI
 //!   were never consulted. QoS came from the AMF's request body and
-//!   `policy::PolicyDecision::config_default_for_dnn` — a *local config* default.
+//!   `default_flow::local_decision` — a *local config* default.
 //!   Behind a real UDM that means the SMF applies the operator's file instead of
 //!   the subscriber's profile.
 //!

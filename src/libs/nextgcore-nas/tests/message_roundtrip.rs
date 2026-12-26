@@ -415,6 +415,43 @@ fn gmm_registration_accept_new_ie_bytes() {
     assert_eq!(buf.to_vec(), expected);
 }
 
+/// #2805: the reactivation result error cause (0x72, TLV-E) and the Service area list (0x27,
+/// TLV), between the reactivation result and T3512 as in TS 24.501 Table 8.2.7.1.1.
+#[test]
+fn gmm_registration_accept_service_area_2805() {
+    let accept = RegistrationAccept {
+        registration_result: RegistrationResult {
+            sms_allowed: false,
+            emergency_registered: false,
+            disaster_roaming_as_normal: false,
+            value: RegistrationResultValue::ThreeGppAccess,
+        },
+        pdu_session_reactivation_result: Some(1 << 5),
+        pdu_session_reactivation_result_error_cause: Some(vec![5, 28]),
+        service_area_list: Some(vec![0x80, 0x00, 0xF1, 0x10, 0, 0, 1]),
+        ..Default::default()
+    };
+    let mut buf = BytesMut::new();
+    accept.encode(&mut buf);
+    let expected: &[u8] = &[
+        0x01, 0x01, // 5GS registration result
+        0x26, 0x02, 0x20, 0x00, // PSI 5
+        0x72, 0x00, 0x02, 0x05, 0x1C, // PSI 5: #28
+        0x27, 0x07, 0x80, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x01,
+    ];
+    assert_eq!(buf.to_vec(), expected);
+    roundtrip_5gmm(FiveGmmMessage::RegistrationAccept(accept));
+
+    // Cut short, neither is read as something else.
+    for end in [7, 10, 12, 19] {
+        let mut cut = bytes::Bytes::copy_from_slice(&expected[..end]);
+        assert!(
+            RegistrationAccept::decode(&mut cut).is_err(),
+            "{end} octets"
+        );
+    }
+}
+
 /// nas-10: full round-trip with Equivalent PLMNs (two entries) and Rejected
 /// NSSAI populated alongside the previously-supported IEs.
 #[test]
@@ -444,6 +481,8 @@ fn gmm_registration_accept_full_ie_roundtrip() {
         }),
         pdu_session_status: Some(test_pdu_session_status()),
         pdu_session_reactivation_result: Some((1 << 1) | (1 << 9)),
+        pdu_session_reactivation_result_error_cause: Some(vec![1, 28, 9, 28]),
+        service_area_list: Some(vec![0x00, 0x00, 0xF1, 0x10, 0x00, 0x00, 0x01]),
         t3512_value: Some(GprsTimer3::new(GprsTimer3::UNIT_1_HOUR, 1)),
         t3502_value: Some(GprsTimer2::new(12)),
     }));

@@ -75,6 +75,9 @@
 #                             subscriber (#2728).
 #   default-qos        #2723  The PCF gets the subscribed default QoS with the session and when it
 #                             changes, and the UE and the gNB what the PCF makes of it.
+#   gbr-default        #2741  The 5QI of the default QoS flow is the PCF's, whatever the DNN is called. A
+#                             GBR one has its bit rates at the UPF, the gNB and the UE, and is refused
+#                             without them. Without a PCF the configuration can give a DNN one.
 #
 # These cases check the messages of the SMF. They carry no user traffic. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -87,7 +90,7 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="upf-away silent-upf stray-complete pcf-ends second-create no-supi event-targets events subscription"
 CASES+=" admission up-security modification failed-activation ran-refusal pcc-gate uplink-rule qos-flow ue-qos policy-access iupf-unanswered"
-CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos"
+CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos gbr-default"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

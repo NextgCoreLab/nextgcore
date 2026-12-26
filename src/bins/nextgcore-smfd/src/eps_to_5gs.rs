@@ -1363,6 +1363,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         // No authorized default from a PCF; and the EPS bearers' rules,
                         // not QER 1, are this session's at the UPF (#2315).
                         def_arp: None,
+                        default_rates: Default::default(),
                         pcc_sdf_flow: None,
                         pcc_sdf_unconfirmed: Default::default(),
                         usage: Default::default(),
@@ -5037,8 +5038,7 @@ mod tests {
             let flows = bearers
                 .iter()
                 .map(|b| {
-                    let gbr = crate::context::QosCharacteristics::from_5qi(b.qos.index)
-                        .map(|c| c.is_gbr())
+                    let gbr = crate::qos_flow::is_gbr(b.qos.index)
                         .unwrap_or(b.qos.gbr_uplink > 0 || b.qos.gbr_downlink > 0)
                         .then_some(Gbr {
                             mfbr_dl: b.qos.mbr_downlink,

@@ -5,6 +5,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+use nextgcore_sbi::delegated::{Producer, Wanted};
+use nextgcore_sbi::error::{SbiError, SbiResult};
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
 
 // #92: the serving-AMF GUAMI (`AmfGuami`) and the association store the three Namf
@@ -1602,6 +1605,12 @@ pub struct DiscoveredEndpoint {
     pub scheme: String,
 }
 
+impl From<DiscoveredEndpoint> for Producer {
+    fn from(ep: DiscoveredEndpoint) -> Self {
+        Self::At(ep.host, ep.port)
+    }
+}
+
 /// RFC 3986 percent-encoding for a query-string value.
 ///
 /// Issue #101: was a local copy. It now delegates to nextgcore-sbi's shared
@@ -2013,6 +2022,19 @@ pub async fn pcf_discover_endpoint(
         .and_then(|json| parse_first_endpoint(&json, service_name)))
 }
 
+/// A producer of `service`: the one that the SCP finds, when it does the discovery (#2931),
+/// else as [`pcf_discover_endpoint`].
+pub(crate) async fn pcf_producer(
+    nf_type: NfType,
+    service: SbiServiceType,
+) -> Result<Option<Producer>, String> {
+    if nextgcore_sbi::delegated::delegates() {
+        return Ok(Some(Producer::Delegated(Wanted::new(nf_type, service))));
+    }
+    let found = pcf_discover_endpoint(nf_type.to_str(), service.to_name()).await?;
+    Ok(found.map(Producer::from))
+}
+
 /// The NRF's SearchResult for `target_nf_type` / `service_name` (TS 29.510
 /// §6.2.6.2.2), or `Ok(None)` when no NRF is configured.
 async fn nrf_search(
@@ -2109,16 +2131,49 @@ pub(crate) fn client_for(
     ep: &DiscoveredEndpoint,
     target: NfType,
 ) -> nextgcore_sbi::client::SbiClient {
+    producer_client(&ep.clone().into(), target)
+}
+
+/// [`client_for`] for a `producer`, which may be one that the SCP finds.
+pub(crate) fn producer_client(
+    producer: &Producer,
+    target: NfType,
+) -> nextgcore_sbi::client::SbiClient {
     use nextgcore_sbi::client::SbiClient;
     use std::time::Duration;
-    crate::app::attach_oauth2(
-        SbiClient::new(
-            nextgcore_sbi::security::sbi_peer_client_config(&ep.host, ep.port)
-                .with_connect_timeout(Duration::from_secs(2))
-                .with_request_timeout(Duration::from_secs(3)),
-        ),
-        target,
-    )
+    let config = |host: &str, port| {
+        nextgcore_sbi::security::sbi_peer_client_config(host, port)
+            .with_connect_timeout(Duration::from_secs(2))
+            .with_request_timeout(Duration::from_secs(3))
+    };
+    let client = match producer {
+        Producer::At(host, port) => SbiClient::new(config(host, *port)),
+        // The host is not used.
+        Producer::Delegated(wanted) => {
+            SbiClient::delegated_with(config("producer.invalid", 0), wanted.clone())
+        }
+    };
+    crate::app::attach_oauth2(client, target)
+}
+
+/// Send `request` to `udr`. One that the SCP found is remembered from its answer, as one
+/// that the NRF listed is.
+pub(crate) async fn udr_send(udr: &Producer, request: SbiRequest) -> SbiResult<SbiResponse> {
+    let client = producer_client(udr, NfType::Udr);
+    let answer = client.send_request(request).await?;
+    if let (Producer::Delegated(_), Producer::At(host, port)) = (udr, udr.of_answer(&answer)) {
+        let config = nextgcore_sbi::security::sbi_peer_client_config(&host, port);
+        let ep = DiscoveredEndpoint {
+            scheme: config.scheme.as_str().to_string(),
+            host,
+            port,
+        };
+        let nrf_uri = global_context().get_nrf_uri().await.unwrap_or_default();
+        let id = answer.http.producer_nf_instance_id();
+        remember_udr(&nrf_uri, id.as_deref(), &ep, None);
+        *NRF_SAID_NO_UDR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    Ok(answer)
 }
 
 /// The path this PCF serves its `Nudr_DM_Notification` (PolicyDataChangeNotification)
@@ -2221,9 +2276,30 @@ pub enum UdrError {
     /// #1639: the NRF did not answer, no UDR is known, and
     /// `pcf.policy.udr_required` is true.
     Unknown(String),
+    /// The SCP answered that the NRF lists no UDR (#2931).
+    NoneListed(String),
+    /// The SCP did not come to know from the NRF whether there is a UDR.
+    NotDiscovered(String),
     /// Anything else: the NRF discovery failed, or the UDR's answer could not be
     /// read.
     Other(String),
+}
+
+impl UdrError {
+    /// `what` got no answer from a UDR. With the kind of the error only: its text can have
+    /// the URI, which has the SUPI.
+    fn unanswered(what: &str, error: &SbiError) -> Self {
+        match error {
+            SbiError::NoProducer(_) => Self::NoneListed("the NRF lists no UDR".to_string()),
+            SbiError::DiscoveryFailed(_) => {
+                Self::NotDiscovered("UDR discovery by the SCP failed".to_string())
+            }
+            _ => {
+                let why = nextgcore_sbi::log_redact::SendFailure::of(error);
+                Self::NoAnswer(format!("{what} failed: {why}"))
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for UdrError {
@@ -2233,6 +2309,8 @@ impl std::fmt::Display for UdrError {
             UdrError::NoAnswer(e)
             | UdrError::Unavailable(e)
             | UdrError::Unknown(e)
+            | UdrError::NoneListed(e)
+            | UdrError::NotDiscovered(e)
             | UdrError::Other(e) => f.write_str(e),
         }
     }
@@ -2534,11 +2612,22 @@ async fn discover_create_udr() -> Result<Option<DiscoveredEndpoint>, UdrError> {
             None,
         ),
     };
+    udr_when_none_is_found(&nrf_uri, why, listing, deadline).await
+}
+
+/// [`discover_create_udr`] after a discovery that found no UDR, for the reason `why`.
+/// `listing` is as there: `None` when the NRF did not say that there is none.
+async fn udr_when_none_is_found(
+    nrf_uri: &str,
+    why: String,
+    listing: Option<Option<u64>>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<DiscoveredEndpoint>, UdrError> {
     let listed_none = listing.is_some();
-    let Some(cached) = cached_udr(&nrf_uri) else {
+    let Some(cached) = cached_udr(nrf_uri) else {
         // The NRF answers now that none is deployed, or said so in an answer that
         // is still valid.
-        if listed_none || nrf_said_no_udr(&nrf_uri) {
+        if listed_none || nrf_said_no_udr(nrf_uri) {
             log::warn!("{why}, and the NRF says no UDR is deployed; local default");
             return Ok(None);
         }
@@ -2552,7 +2641,7 @@ async fn discover_create_udr() -> Result<Option<DiscoveredEndpoint>, UdrError> {
     };
     let (host, port) = (cached.ep.host.clone(), cached.ep.port);
     if let (true, Some(id)) = (listed_none, cached.nf_instance_id.as_deref()) {
-        let profile = tokio::time::timeout_at(deadline, Box::pin(udr_profile(&nrf_uri, id)))
+        let profile = tokio::time::timeout_at(deadline, Box::pin(udr_profile(nrf_uri, id)))
             .await
             .unwrap_or_else(|_| UdrProfile::Unknown("NFProfile retrieval timed out".to_string()));
         match profile {
@@ -2562,7 +2651,7 @@ async fn discover_create_udr() -> Result<Option<DiscoveredEndpoint>, UdrError> {
                      deregistered; forgotten, local default"
                 );
                 forget_udr();
-                note_no_udr(&nrf_uri, listing.flatten());
+                note_no_udr(nrf_uri, listing.flatten());
                 return Ok(None);
             }
             UdrProfile::Status(status)
@@ -2601,22 +2690,71 @@ async fn discover_create_udr() -> Result<Option<DiscoveredEndpoint>, UdrError> {
 ///   unrestricted default in place of the subscriber's policy.
 async fn bounded_udr_read<G, F>(get: G) -> Result<Option<serde_json::Value>, UdrError>
 where
-    G: FnOnce(DiscoveredEndpoint) -> F,
+    G: Fn(Producer) -> F,
     F: std::future::Future<Output = Result<Option<serde_json::Value>, UdrError>>,
 {
-    let deadline = tokio::time::Instant::now() + UDR_CREATE_READ_TIMEOUT;
+    let read = read_at_a_udr(get).await?;
+    Ok(read.and_then(|(_, document)| document))
+}
+
+/// [`bounded_udr_read`], with the UDR that was read: `None` when there is none.
+///
+/// When the SCP does the discovery (#2931) it is asked first. If the NRF lists no UDR or fails
+/// there, what a discovery by this PCF would do is done ([`udr_when_none_is_found`]).
+async fn read_at_a_udr<G, F>(
+    get: G,
+) -> Result<Option<(Producer, Option<serde_json::Value>)>, UdrError>
+where
+    G: Fn(Producer) -> F,
+    F: std::future::Future<Output = Result<Option<serde_json::Value>, UdrError>>,
+{
+    let start = tokio::time::Instant::now();
+    let deadline = start + UDR_CREATE_READ_TIMEOUT;
+    let read = |udr: Producer| {
+        let answer = Box::pin(get(udr.clone()));
+        async move {
+            match tokio::time::timeout_at(deadline, answer).await {
+                Ok(document) => document.map(|document| Some((udr, document))),
+                Err(_) => Err(UdrError::NoAnswer(format!(
+                    "the nudr-dr GET to {} got no answer within the {UDR_CREATE_READ_TIMEOUT:?} \
+                     bound",
+                    udr_name(&udr)
+                ))),
+            }
+        }
+    };
+    if nextgcore_sbi::delegated::delegates() {
+        let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
+        let (why, listing) = match read(Producer::Delegated(wanted)).await {
+            Err(UdrError::NoneListed(why)) => (why, Some(None)),
+            Err(UdrError::NotDiscovered(why)) => (why, None),
+            done => return done,
+        };
+        let nrf_uri = global_context().get_nrf_uri().await.unwrap_or_default();
+        if listing.is_some() && cached_udr(&nrf_uri).is_none() {
+            note_no_udr(&nrf_uri, None);
+        }
+        let by = start + UDR_DISCOVERY_TIMEOUT;
+        let known = Box::pin(udr_when_none_is_found(&nrf_uri, why, listing, by)).await?;
+        return match known {
+            Some(udr) => read(udr.into()).await,
+            None => Ok(None),
+        };
+    }
     // #1607 review: boxed, so the read's state machine lives on the heap. Inline,
     // it roughly doubled the SM create future (20 -> 36 KB) and the router's, and
     // the pcfd suite overflowed a test thread's stack.
-    let Some(ep) = Box::pin(discover_create_udr()).await? else {
-        return Ok(None);
-    };
-    let (host, port) = (ep.host.clone(), ep.port);
-    match tokio::time::timeout_at(deadline, Box::pin(get(ep))).await {
-        Ok(result) => result,
-        Err(_) => Err(UdrError::NoAnswer(format!(
-            "the nudr-dr GET to {host}:{port} got no answer within the {UDR_CREATE_READ_TIMEOUT:?} bound"
-        ))),
+    match Box::pin(discover_create_udr()).await? {
+        Some(udr) => read(udr.into()).await,
+        None => Ok(None),
+    }
+}
+
+/// `udr` for a log line.
+fn udr_name(udr: &Producer) -> String {
+    match udr {
+        Producer::At(host, port) => format!("{host}:{port}"),
+        Producer::Delegated(_) => "the UDR that the SCP finds".to_string(),
     }
 }
 
@@ -2630,10 +2768,9 @@ pub async fn pcf_udr_get_sm_policy_data(
     snssai_sd: Option<u32>,
     dnn: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    let Some(ep) = pcf_discover_endpoint("UDR", "nudr-dr").await? else {
+    let Some(udr) = pcf_producer(NfType::Udr, SbiServiceType::NudrDr).await? else {
         return Ok(None);
     };
-    let client = client_for(&ep, NfType::Udr);
     let snssai = match snssai_sd {
         Some(sd) => format!("{{\"sst\":{snssai_sst},\"sd\":\"{sd:06x}\"}}"),
         None => format!("{{\"sst\":{snssai_sst}}}"),
@@ -2644,10 +2781,9 @@ pub async fn pcf_udr_get_sm_policy_data(
         percent_encode(&snssai),
         percent_encode(dnn),
     );
-    let resp = client
-        .get(&path)
+    let resp = udr_send(&udr, SbiRequest::get(&path))
         .await
-        .map_err(|e| UdrError::NoAnswer(format!("nudr-dr GET failed: {e}")))?;
+        .map_err(|e| UdrError::unanswered("nudr-dr GET", &e))?;
     match resp.status {
         200 => {
             let body = resp.http.content.ok_or("empty nudr-dr body")?;
@@ -2674,7 +2810,7 @@ pub async fn pcf_udr_get_sm_policy_data(
 ///   notification handler erase a session's stored policy data whenever the UDR was
 ///   briefly unreachable, and send a re-authorisation carrying the local default.
 pub async fn pcf_udr_sm_policy_from(
-    ep: &DiscoveredEndpoint,
+    udr: &Producer,
     supi: &str,
     sst: u8,
     sd: Option<u32>,
@@ -2689,18 +2825,18 @@ pub async fn pcf_udr_sm_policy_from(
         percent_encode(&snssai),
         percent_encode(dnn)
     );
-    udr_get_sm_data(ep, supi, &query).await
+    udr_get_sm_data(udr, supi, &query).await
 }
 
 /// GET `sm-data` of `supi`, or with `below` what is under it or its query. `Ok(None)` is a 404.
 async fn udr_get_sm_data(
-    ep: &DiscoveredEndpoint,
+    udr: &Producer,
     supi: &str,
     below: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
     let path = sm_data_path(supi) + below;
-    let resp = client_for(ep, NfType::Udr).get(&path).await;
-    let resp = resp.map_err(|e| no_sm_data_answer("read", &e))?;
+    let resp = udr_send(udr, SbiRequest::get(&path)).await;
+    let resp = resp.map_err(|e| UdrError::unanswered("nudr-dr read", &e))?;
     match resp.status {
         200 => {
             let body = resp.http.content.ok_or("empty nudr-dr body")?;
@@ -2718,39 +2854,31 @@ fn sm_data_path(supi: &str) -> String {
     format!("/nudr-dr/v2/policy-data/ues/{ue}/sm-data")
 }
 
-/// With the kind of the error only: its text can have the URI, which has the SUPI.
-fn no_sm_data_answer(what: &str, error: &nextgcore_sbi::error::SbiError) -> UdrError {
-    let kind = nextgcore_sbi::log_redact::SendFailure::of(error);
-    UdrError::NoAnswer(format!("nudr-dr {what} failed: {kind}"))
-}
-
 /// GET the UsageMonData of the limit `id` (#2873, TS 29.519 §5.2.6).
 pub async fn pcf_udr_get_usage_mon(
-    ep: &DiscoveredEndpoint,
+    udr: &Producer,
     supi: &str,
     id: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
     let below = format!("/{}", percent_encode(id));
-    let read = udr_get_sm_data(ep, supi, &below);
+    let read = udr_get_sm_data(udr, supi, &below);
     let answer = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, read).await;
     answer.map_err(|_| UdrError::NoAnswer("the UDR gave no answer in time".to_string()))?
 }
 
 /// PUT the UsageMonData of the limit `id`.
 pub async fn pcf_udr_put_usage_mon(
-    ep: &DiscoveredEndpoint,
+    udr: &Producer,
     supi: &str,
     id: &str,
     doc: &serde_json::Value,
 ) -> Result<(), UdrError> {
     let path = format!("{}/{}", sm_data_path(supi), percent_encode(id));
-    let request = nextgcore_sbi::message::SbiRequest::put(&path)
-        .with_body(doc.to_string(), "application/json");
-    let client = client_for(ep, NfType::Udr);
-    let answer = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, client.send_request(request))
+    let request = SbiRequest::put(&path).with_body(doc.to_string(), "application/json");
+    let answer = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, udr_send(udr, request))
         .await
         .map_err(|_| UdrError::NoAnswer("the UDR gave no answer in time".to_string()))?
-        .map_err(|e| no_sm_data_answer("write", &e))?;
+        .map_err(|e| UdrError::unanswered("nudr-dr write", &e))?;
     match answer.status {
         200..=299 => Ok(()),
         other => Err(UdrError::Status(other)),
@@ -2785,7 +2913,7 @@ pub async fn pcf_udr_sm_policy(
     sd: Option<u32>,
     dnn: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    bounded_udr_read(|ep| async move { pcf_udr_sm_policy_from(&ep, supi, sst, sd, dnn).await })
+    bounded_udr_read(|udr| async move { pcf_udr_sm_policy_from(&udr, supi, sst, sd, dnn).await })
         .await
 }
 
@@ -2796,28 +2924,26 @@ pub async fn pcf_udr_sm_policy(
 /// `Ok(None)` on 404 or when no UDR is reachable — the caller (E3 rule source)
 /// then falls back to the static default rule set, fail-closed.
 pub async fn pcf_udr_get_ue_policy_set(supi: &str) -> Result<Option<serde_json::Value>, UdrError> {
-    let Some(ep) = pcf_discover_endpoint("UDR", "nudr-dr").await? else {
+    let Some(udr) = pcf_producer(NfType::Udr, SbiServiceType::NudrDr).await? else {
         return Ok(None);
     };
-    pcf_udr_get_ue_policy_set_from(&ep, supi).await
+    pcf_udr_get_ue_policy_set_from(&udr, supi).await
 }
 
 /// [`pcf_udr_get_ue_policy_set`] against an already discovered UDR (#1261), so a
 /// re-evaluation tells "not provisioned" (`Ok(None)`, a 404) from "the read failed"
 /// (`Err`), as [`pcf_udr_sm_policy_from`] does.
 pub async fn pcf_udr_get_ue_policy_set_from(
-    ep: &DiscoveredEndpoint,
+    udr: &Producer,
     supi: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    let client = client_for(ep, NfType::Udr);
     let path = format!(
         "/nudr-dr/v2/policy-data/ues/{}/ue-policy-set",
         percent_encode(supi),
     );
-    let resp = client
-        .get(&path)
+    let resp = udr_send(udr, SbiRequest::get(&path))
         .await
-        .map_err(|e| no_ue_policy_answer("GET", &e))?;
+        .map_err(|e| UdrError::unanswered("nudr-dr ue-policy-set GET", &e))?;
     match resp.status {
         200 => {
             let body = resp.http.content.ok_or("empty ue-policy-set body")?;
@@ -2831,13 +2957,6 @@ pub async fn pcf_udr_get_ue_policy_set_from(
         }
         other => Err(UdrError::Status(other)),
     }
-}
-
-/// Logged by the callers, so with the kind of the error only: its text can have the URI,
-/// which has the SUPI.
-fn no_ue_policy_answer(what: &str, error: &nextgcore_sbi::error::SbiError) -> UdrError {
-    let kind = nextgcore_sbi::log_redact::SendFailure::of(error);
-    UdrError::NoAnswer(format!("nudr-dr ue-policy-set {what} failed: {kind}"))
 }
 
 /// How [`pcf_udr_change_ue_policy_set`] changes a document.
@@ -2856,30 +2975,27 @@ pub async fn pcf_udr_change_ue_policy_set(
     supi: &str,
     change: impl FnOnce(Option<&serde_json::Value>) -> Option<DocumentChange>,
 ) -> Result<(), UdrError> {
-    let late = |_| UdrError::NoAnswer("the UDR gave no answer in time".to_string());
-    let Some(ep) = Box::pin(discover_create_udr()).await? else {
+    let read = read_at_a_udr(|udr| async move { pcf_udr_get_ue_policy_set_from(&udr, supi).await });
+    let Some((udr, document)) = Box::pin(read).await? else {
         return Ok(());
     };
-    let read = pcf_udr_get_ue_policy_set_from(&ep, supi);
-    let document = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, read)
-        .await
-        .map_err(late)??;
     let path = format!(
         "/nudr-dr/v2/policy-data/ues/{}/ue-policy-set",
         percent_encode(supi),
     );
     let request = match change(document.as_ref()) {
         None => return Ok(()),
-        Some(DocumentChange::Put(document)) => nextgcore_sbi::message::SbiRequest::put(&path)
-            .with_body(document.to_string(), "application/json"),
-        Some(DocumentChange::Patch(patch)) => nextgcore_sbi::message::SbiRequest::patch(&path)
-            .with_body(patch.to_string(), "application/merge-patch+json"),
+        Some(DocumentChange::Put(document)) => {
+            SbiRequest::put(&path).with_body(document.to_string(), "application/json")
+        }
+        Some(DocumentChange::Patch(patch)) => {
+            SbiRequest::patch(&path).with_body(patch.to_string(), "application/merge-patch+json")
+        }
     };
-    let client = client_for(&ep, NfType::Udr);
-    let answer = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, client.send_request(request))
+    let answer = tokio::time::timeout(UDR_CREATE_READ_TIMEOUT, udr_send(&udr, request))
         .await
-        .map_err(late)?
-        .map_err(|e| no_ue_policy_answer("change", &e))?;
+        .map_err(|_| UdrError::NoAnswer("the UDR gave no answer in time".to_string()))?
+        .map_err(|e| UdrError::unanswered("nudr-dr ue-policy-set change", &e))?;
     match answer.status {
         200..=299 => Ok(()),
         other => Err(UdrError::Other(format!(
@@ -2894,24 +3010,23 @@ pub async fn pcf_udr_change_ue_policy_set(
 /// default set); `Err` when the discovered UDR answered a 5xx (#1597) or gave no
 /// answer (#1613).
 pub async fn pcf_udr_ue_policy_set(supi: &str) -> Result<Option<serde_json::Value>, UdrError> {
-    bounded_udr_read(|ep| async move { pcf_udr_get_ue_policy_set_from(&ep, supi).await }).await
+    bounded_udr_read(|udr| async move { pcf_udr_get_ue_policy_set_from(&udr, supi).await }).await
 }
 
 /// GET the UE's AmPolicyData (TS 29.519 §5.2.4, `policy-data/ues/{ueId}/am-data`) from an
 /// already discovered UDR (#1261, #2864): `Ok(None)` only for a 404, `Err` for a failed
 /// read. The errors do not carry the request URI, which names the subscriber.
 pub async fn pcf_udr_get_am_policy_data_from(
-    ep: &DiscoveredEndpoint,
+    udr: &Producer,
     supi: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
     let path = format!(
         "/nudr-dr/v2/policy-data/ues/{}/am-data",
         percent_encode(supi)
     );
-    let resp = client_for(ep, NfType::Udr).get(&path).await.map_err(|e| {
-        let why = nextgcore_sbi::log_redact::SendFailure::of(&e);
-        UdrError::NoAnswer(format!("nudr-dr AM policy data GET failed: {why}"))
-    })?;
+    let resp = udr_send(udr, SbiRequest::get(&path))
+        .await
+        .map_err(|e| UdrError::unanswered("nudr-dr AM policy data GET", &e))?;
     match resp.status {
         200 => {
             let body = resp.http.content.ok_or("empty AM policy data body")?;
@@ -2930,7 +3045,7 @@ pub async fn pcf_udr_get_am_policy_data_from(
 /// provisioned or no UDR is deployed; `Err` when the discovered UDR answered a 5xx
 /// (#1597) or gave no answer (#1613), so the caller does not decide from an outage.
 pub async fn pcf_udr_am_policy_data(supi: &str) -> Result<Option<serde_json::Value>, UdrError> {
-    bounded_udr_read(|ep| async move { pcf_udr_get_am_policy_data_from(&ep, supi).await }).await
+    bounded_udr_read(|udr| async move { pcf_udr_get_am_policy_data_from(&udr, supi).await }).await
 }
 
 /// How a BSF binding deregistration ended (#1877).
@@ -2945,6 +3060,9 @@ pub enum BsfDeregistration {
 }
 
 /// Nbsf_Management_Deregister (TS 29.521 §5.2.2.3) of `binding_id`.
+///
+/// This PCF names the BSF also when the SCP does the discovery (#2931): a binding, and a
+/// query for it, are to come to the same BSF each time.
 pub async fn pcf_deregister_bsf_binding(binding_id: &str) -> BsfDeregistration {
     let ep = match pcf_discover_endpoint("BSF", "nbsf-management").await {
         Ok(Some(ep)) => ep,
@@ -2998,7 +3116,7 @@ pub fn build_ue_policy_n1n2_request(
     updp_pdu: &[u8],
     failure_uri: Option<&str>,
 ) -> nextgcore_sbi::message::SbiRequest {
-    use nextgcore_sbi::message::{SbiPart, SbiRequest};
+    use nextgcore_sbi::message::SbiPart;
     let mut body = serde_json::json!({
         "n1MessageContainer": {
             "n1MessageClass": "UPDP",
@@ -3500,7 +3618,7 @@ mod tests {
     fn a_ue_policy_read_or_write_that_fails_does_not_name_the_ue_2862() {
         let uri = "/nudr-dr/v2/policy-data/ues/imsi-001010000002862/ue-policy-set";
         let error = nextgcore_sbi::error::SbiError::ClientError(uri.to_string());
-        let why = no_ue_policy_answer("change", &error).to_string();
+        let why = UdrError::unanswered("change", &error).to_string();
         assert!(why.contains("transport") && !why.contains("imsi"), "{why}");
     }
 
