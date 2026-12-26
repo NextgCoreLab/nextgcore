@@ -2,8 +2,10 @@
 //! the service that it provides, and the PEMCs find it by that service.
 //!
 //! Only an AS that the operator names (`--application-server`) registers. Its registration
-//! ends at the expiration time, unless it is updated before.
+//! ends at the expiration time, unless it is updated before. The subscriptions of these AS
+//! to service switches are in the same registry.
 
+use crate::service_switch::Subscription;
 use crate::{bad_member, caller_supi, context, uri_param};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
@@ -32,26 +34,31 @@ struct Registration {
 }
 
 #[derive(Default)]
-struct Registry {
-    allowed: HashSet<String>,
+pub(crate) struct Registry {
+    pub(crate) allowed: HashSet<String>,
     registrations: BTreeMap<String, Registration>,
+    /// #3586
+    pub(crate) switches: BTreeMap<String, Subscription>,
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
-/// The registry without the registrations whose time is over.
-fn with_registry<T>(now: u64, use_it: impl FnOnce(&mut Registry) -> T) -> T {
+/// The registry without the registrations and subscriptions whose time is over.
+pub(crate) fn with_registry<T>(now: u64, use_it: impl FnOnce(&mut Registry) -> T) -> T {
     let mut held: MutexGuard<'_, _> = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let registry = held.get_or_insert_with(Registry::default);
     registry.registrations.retain(|_, r| r.expires_at > now);
+    registry.switches.retain(|_, s| s.expires_at > now);
     use_it(registry)
 }
 
-/// Name the identities that may register as an AS. Forgets every registration.
+/// Name the identities that may register as an AS. Forgets every registration
+/// and subscription.
 pub fn init(allowed: impl IntoIterator<Item = String>) {
     let registry = Registry {
         allowed: allowed.into_iter().filter(|id| !id.is_empty()).collect(),
         registrations: BTreeMap::new(),
+        switches: BTreeMap::new(),
     };
     *REGISTRY.lock().unwrap_or_else(|e| e.into_inner()) = Some(registry);
 }
@@ -60,18 +67,26 @@ pub fn init(allowed: impl IntoIterator<Item = String>) {
 struct Given {
     service_id: Option<String>,
     connectivity: Option<String>,
-    expires_at: Option<u64>,
+    expires_at: u64,
 }
 
-fn read(request: &SbiRequest) -> Result<(Value, Given), Box<SbiResponse>> {
+pub(crate) fn read_json(request: &SbiRequest) -> Result<Value, Box<SbiResponse>> {
     let content = request.http.content.as_deref().unwrap_or("");
-    let data: Value = serde_json::from_str(content).map_err(|e| {
+    serde_json::from_str(content).map_err(|e| {
         Box::new(send_bad_request(
             &format!("Invalid JSON: {e}"),
             Some("INVALID_JSON"),
         ))
-    })?;
-    let text = |name: &str, longest: usize| match data.get(name) {
+    })
+}
+
+/// The member `name`, an identifier or an address.
+pub(crate) fn text(
+    data: &Value,
+    name: &str,
+    longest: usize,
+) -> Result<Option<String>, Box<SbiResponse>> {
+    match data.get(name) {
         None => Ok(None),
         Some(v) => v
             .as_str()
@@ -79,24 +94,29 @@ fn read(request: &SbiRequest) -> Result<(Value, Given), Box<SbiResponse>> {
             .filter(|s| !s.contains(|c: char| c.is_whitespace() || c.is_control()))
             .map(|s| Some(s.to_string()))
             .ok_or_else(|| bad_member(name, "a string without spaces that is short enough")),
+    }
+}
+
+fn read(request: &SbiRequest, now: u64) -> Result<(Value, Given), Box<SbiResponse>> {
+    let data = read_json(request)?;
+    let given = Given {
+        service_id: text(&data, "serviceId", MAX_SERVICE_ID)?,
+        connectivity: text(&data, "connectivityInfo", MAX_CONNECTIVITY)?,
+        expires_at: granted(&data, now)?,
     };
-    let expires_at = match data.get("expirationTime") {
+    Ok((data, given))
+}
+
+/// The time granted for the proposed `expirationTime`: at most the lifetime of a PIN from
+/// now.
+pub(crate) fn granted(data: &Value, now: u64) -> Result<u64, Box<SbiResponse>> {
+    let proposed = match data.get("expirationTime") {
         None => None,
         Some(v) => Some(
             v.as_u64()
                 .ok_or_else(|| bad_member("expirationTime", "a time in epoch seconds"))?,
         ),
     };
-    let given = Given {
-        service_id: text("serviceId", MAX_SERVICE_ID)?,
-        connectivity: text("connectivityInfo", MAX_CONNECTIVITY)?,
-        expires_at,
-    };
-    Ok((data, given))
-}
-
-/// The time granted for `proposed`: at most the lifetime of a PIN from now.
-fn granted(proposed: Option<u64>, now: u64) -> Result<u64, Box<SbiResponse>> {
     let lifetime = context::pin_self()
         .read()
         .map_or(context::DEFAULT_PIN_LIFETIME_SECS, |c| {
@@ -110,22 +130,24 @@ fn granted(proposed: Option<u64>, now: u64) -> Result<u64, Box<SbiResponse>> {
     }
 }
 
-fn missing(name: &str) -> Box<SbiResponse> {
+pub(crate) fn missing(name: &str) -> Box<SbiResponse> {
     Box::new(send_bad_request(
         &format!("Missing {name}"),
         Some("MANDATORY_IE_MISSING"),
     ))
 }
 
-fn not_allowed() -> Box<SbiResponse> {
-    log::warn!("application server registration refused: the caller is not one that may register");
+pub(crate) fn not_allowed() -> Box<SbiResponse> {
+    log::warn!(
+        "request of an application server refused: the caller is not one that this server allows"
+    );
     Box::new(send_forbidden(
         "The caller is no application server of this PIN server",
         Some("AS_NOT_ALLOWED"),
     ))
 }
 
-fn with_body(status: u16, body: &Value) -> SbiResponse {
+pub(crate) fn with_body(status: u16, body: &Value) -> SbiResponse {
     SbiResponse::with_status(status)
         .with_json_body(body)
         .unwrap_or_else(|_| SbiResponse::with_status(status))
@@ -148,7 +170,7 @@ fn register(request: &SbiRequest) -> Result<SbiResponse, Box<SbiResponse>> {
     if !with_registry(now, |r| r.allowed.contains(&caller)) {
         return Err(not_allowed());
     }
-    let (data, given) = read(request)?;
+    let (data, given) = read(request, now)?;
     match data.get("asId").and_then(Value::as_str) {
         None => return Err(missing("asId")),
         Some(id) if id != caller => return Err(not_allowed()),
@@ -160,7 +182,7 @@ fn register(request: &SbiRequest) -> Result<SbiResponse, Box<SbiResponse>> {
         connectivity: given
             .connectivity
             .ok_or_else(|| missing("connectivityInfo"))?,
-        expires_at: granted(given.expires_at, now)?,
+        expires_at: given.expires_at,
     };
     let id = uuid::Uuid::new_v4().simple().to_string();
     let body = registration_json(&id, &registration);
@@ -264,12 +286,11 @@ fn own_registration(
             Ok(SbiResponse::with_status(204))
         }
         _ => {
-            let (_, given) = read(request)?;
-            // An update keeps the registration alive, also one that changes nothing else.
-            let expires_at = granted(given.expires_at, now)?;
+            let (_, given) = read(request, now)?;
             with_registry(now, |registry| {
                 let live = registry.registrations.get_mut(id)?;
-                live.expires_at = expires_at;
+                // An update keeps the registration alive, also one that changes nothing else.
+                live.expires_at = given.expires_at;
                 if let Some(service_id) = given.service_id {
                     live.service_id = service_id;
                 }

@@ -3,23 +3,23 @@ use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+pub(super) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// A PIN with elements that listen at one address, each at a path of its own. `/no…` refuses
 /// a role, `/odd…` answers without a decision, every other path accepts.
-struct Home<'a> {
+pub(super) struct Home<'a> {
     rt: tokio::runtime::Runtime,
-    base: String,
-    seen: Seen,
-    pin: String,
+    pub(super) base: String,
+    pub(super) seen: Seen,
+    pub(super) pin: String,
     _server: SbiServer,
     _lab: Lab<'a>,
 }
 
-const OWNER: &str = "imsi-owner-3368";
+pub(super) const OWNER: &str = "imsi-owner-3368";
 
 impl Home<'_> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let lab = Lab::new();
         PRODUCTION.store(false, Ordering::Relaxed);
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -65,7 +65,13 @@ impl Home<'_> {
         home
     }
 
-    fn call(&self, method: &str, path: &str, caller: Option<&str>, body: Value) -> (u16, Value) {
+    pub(super) fn call(
+        &self,
+        method: &str,
+        path: &str,
+        caller: Option<&str>,
+        body: Value,
+    ) -> (u16, Value) {
         let mut request = SbiRequest::get(format!("/pinapp/v1/{path}"));
         request.header.method = method.into();
         if let Some(caller) = caller {
@@ -78,7 +84,13 @@ impl Home<'_> {
     }
 
     /// Register an element that listens at `name`; without a name it has no address.
-    fn element(&self, caller: &str, kind: &str, name: &str, capabilities: Value) -> String {
+    pub(super) fn element(
+        &self,
+        caller: &str,
+        kind: &str,
+        name: &str,
+        capabilities: Value,
+    ) -> String {
         let mut body = full_registration(json!({
             "elementType": kind,
             "capabilities": capabilities,
@@ -103,7 +115,7 @@ impl Home<'_> {
     }
 
     /// What was sent to `name`, once there is something.
-    fn sent_to(&self, name: &str) -> Vec<Value> {
+    pub(super) fn sent_to(&self, name: &str) -> Vec<Value> {
         for _ in 0..500 {
             let seen = self.seen.lock().unwrap().clone();
             let to: Vec<Value> = seen

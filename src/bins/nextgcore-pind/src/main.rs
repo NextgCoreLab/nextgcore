@@ -77,6 +77,7 @@ mod context;
 mod element_update;
 mod notify;
 mod role_change;
+mod service_switch;
 
 pub use context::*;
 
@@ -526,6 +527,17 @@ async fn pin_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "POST" => role_change::handle(pin_id, &request).await,
             _ => send_method_not_allowed(method, "pins/{id}/configuration"),
         },
+        // #3586: an application session goes to another element (§8.7.2.1).
+        ["pinapp", "v1", "pins", pin_id, "service-switch"] => match method {
+            "POST" => service_switch::handle(pin_id, &request).await,
+            _ => send_method_not_allowed(method, "pins/{id}/service-switch"),
+        },
+        ["pinapp", "v1", "service-switch-subscriptions"] => {
+            service_switch::collection(method, &request)
+        }
+        ["pinapp", "v1", "service-switch-subscriptions", id] => {
+            service_switch::subscription(method, id, &request)
+        }
         // #3373: the application servers of the elements (§8.8).
         ["pinapp", "v1", "application-servers"] => application_server::collection(method, &request),
         ["pinapp", "v1", "application-servers", id] => {
@@ -1382,6 +1394,8 @@ mod tests {
     mod element_update;
     /// #3368
     mod role_change;
+    /// #3586
+    mod service_switch;
 
     /// A precomputed, UNSIGNED JWT (`header.payload.sig`) whose payload decodes
     /// to `AccessTokenClaims { sub: "imsi-token-owner-001", .. }`: a header no
