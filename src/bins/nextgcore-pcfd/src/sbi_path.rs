@@ -2159,8 +2159,8 @@ pub(crate) fn producer_client(
 /// Send `request` to `udr`. One that the SCP found is remembered from its answer, as one
 /// that the NRF listed is.
 pub(crate) async fn udr_send(udr: &Producer, request: SbiRequest) -> SbiResult<SbiResponse> {
-    let sent = producer_client(udr, NfType::Udr).send_request(request);
-    let answer = sent.await?;
+    let client = producer_client(udr, NfType::Udr);
+    let answer = client.send_request(request).await?;
     if let (Producer::Delegated(_), Producer::At(host, port)) = (udr, udr.of_answer(&answer)) {
         let config = nextgcore_sbi::security::sbi_peer_client_config(&host, port);
         let ep = DiscoveredEndpoint {
