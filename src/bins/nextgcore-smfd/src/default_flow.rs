@@ -98,6 +98,12 @@ impl context::PolicyBinding {
         let ambr = (self.ambr_ul_bps, self.ambr_dl_bps);
         self.default_rates.of_flow(self.five_qi, ambr)
     }
+
+    /// `ebi` for the NG-RAN, the UE and the AMF. `None` as long as the default QoS flow is a GBR
+    /// one: such a session does not move to EPS (TS 23.501 §5.7.2.7 NOTE 3).
+    pub(crate) fn unless_gbr_default_flow(&self, ebi: Option<u8>) -> Option<u8> {
+        ebi.filter(|_| is_gbr(self.five_qi) != Some(true))
+    }
 }
 
 /// One entry of `smf.policy.gbr_default_flows`.

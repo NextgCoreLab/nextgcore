@@ -4380,9 +4380,11 @@ fn session_setup_flows(
         gbr: default_flow_gbr(sm_context_ref, binding),
         // #1147 review M1: the EBI↔QFI mapping (TS 23.502 §4.11.5.6 step 7), which
         // the NG-RAN keeps (TS 38.413 §8.2.1.2) for a later move back to EPS.
-        e_rab_id: binding
-            .mapped_eps_bearer_id
-            .or(default_bearer.map(|b| b.ebi).filter(|&e| e != 0)),
+        e_rab_id: binding.unless_gbr_default_flow(
+            binding
+                .mapped_eps_bearer_id
+                .or(default_bearer.map(|b| b.ebi).filter(|&e| e != 0)),
+        ),
     }];
     // #1390: a monitored default flow keeps its QoS Monitoring Request in every
     // Setup Request Transfer (re-activation, handover): the NG-RAN's state for it
@@ -5541,7 +5543,7 @@ async fn adopt_existing_session(
         .unwrap_or(binding.pdu_session_type);
     let (epco_dns, epco_mtu) = epco_config();
     let epco_dns = dns_servers_for_ue(binding.easdf_dns_server, epco_dns);
-    let n1 = policy::build_establishment_accept(
+    let n1 = policy::build_establishment_accept_with(
         binding.psi,
         create.n1.pti,
         binding.pdu_session_type,
@@ -5562,7 +5564,9 @@ async fn adopt_existing_session(
             .then_some(policy::gsm_cause::PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED),
         &epco_dns,
         epco_mtu,
-        binding.mapped_eps_bearer_id,
+        binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
+        binding.default_flow_rates(),
+        Default::default(),
     );
     log::info!(
         "ref={reference} (PSI {}): existing PDU session taken over",
@@ -13851,7 +13855,7 @@ async fn handle_sm_context_retrieve(sm_context_ref: &str) -> SbiResponse {
                 if up_security::integrity_required(binding.up_security) {
                     return None;
                 }
-                binding.mapped_eps_bearer_id
+                binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id)
             });
             let up_cnx_state = match sess.up_cnx_state {
                 context::UpCnxState::Activated => "ACTIVATED",

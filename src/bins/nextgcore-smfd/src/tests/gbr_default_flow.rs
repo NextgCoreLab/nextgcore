@@ -230,3 +230,55 @@ async fn a_gbr_default_flow_has_no_eps_bearer_id_2741() {
     }
     amf.stop().await.ok();
 }
+
+/// A session that got its EPS bearer ID before the default flow became a GBR one gives it to
+/// nobody until the flow is a non-GBR one again: not to the NG-RAN, to the UE that takes the
+/// session over, or to the AMF for a move to EPS. The session keeps it for its release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gbr_default_flow_hides_the_eps_bearer_id_2741() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _upf = pfcp_path::stand_in::associated_upf().await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    std::env::remove_var("PCF_URI");
+    let supi = "imsi-001010000027413";
+    assert_eq!(asks(supi, 5, "internet").await.status, 201);
+    let (reference, _) = session(supi, 5);
+    for (five_qi, given) in [(9, true), (1, false), (9, true)] {
+        if let Ok(ctx) = smf_self().read() {
+            let mut bindings = ctx.policy_bindings.write().unwrap();
+            let b = bindings.get_mut(&reference).unwrap();
+            b.mapped_eps_bearer_id = Some(6);
+            b.five_qi = five_qi;
+            b.default_rates.merge(&gbr(five_qi));
+        }
+        let setup = activation_response(&reference);
+        let n2 = part(&setup, "n2SmInfo").expect("the transfer");
+        let e_rab_id = setup_request(&n2).flows[0].2;
+        assert_eq!(e_rab_id, given.then_some(6), "5QI {five_qi}");
+
+        let retrieved = handle_sm_context_retrieve(&reference).await;
+        let body: Value = serde_json::from_str(retrieved.http.content.as_deref().unwrap()).unwrap();
+        use base64::Engine as _;
+        let connection = base64::engine::general_purpose::STANDARD
+            .decode(body["ueEpsPdnConnection"].as_str().unwrap())
+            .unwrap();
+        // The APN with its length, the PDN type, the address, the QCI and the EBI.
+        assert_eq!(connection.len(), 9 + 6 + usize::from(given));
+        assert_eq!(connection.last() == Some(&6), given, "5QI {five_qi}");
+
+        let takes_over = create(supi, 5, 1, 1, "status", "EXISTING_PDU_SESSION");
+        let taken = handle_sm_context_create(&takes_over).await;
+        assert_eq!(taken.status, 201);
+        let n1 = part(&taken, "n1SmMsg").expect("the accept");
+        let mapped = n1
+            .windows(4)
+            .any(|w| w[..2] == [gsm_build::IEI_MAPPED_EPS_BEARER_CONTEXTS, 0] && w[3] == 6 << 4);
+        assert_eq!(mapped, given, "5QI {five_qi}: {n1:02x?}");
+        let rates = n1.windows(25).any(|w| w == described(five_qi));
+        assert_eq!(rates, !given, "5QI {five_qi}: {n1:02x?}");
+        assert_eq!(session(supi, 5).1.mapped_eps_bearer_id, Some(6));
+    }
+}
