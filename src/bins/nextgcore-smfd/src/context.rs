@@ -1586,8 +1586,6 @@ pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> String {
     format!("ue-{:08x}", name as u32)
 }
 
-/// SMF Context - main context structure for SMF
-/// Port of smf_context_t from context.h
 /// The PDU session type in the state file: a number, but "ETHERNET" for that type (#3509). An
 /// SMF of before would go on with a session of type 5 as an IPv4 session with the address
 /// 0.0.0.0. It cannot read the name, so it ends the session and tells the AMF.
@@ -2280,6 +2278,8 @@ pub fn mint_sm_context_ref(index: u32) -> String {
     format!("{index}-{}", crate::owner_binding::unguessable_id())
 }
 
+/// SMF Context - main context structure for SMF
+/// Port of smf_context_t from context.h
 pub struct SmfContext {
     /// CTF configuration
     pub ctf_config: CtfConfig,

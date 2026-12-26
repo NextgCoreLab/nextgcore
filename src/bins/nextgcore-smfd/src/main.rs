@@ -4454,13 +4454,6 @@ async fn pfcp_modify_with(
     }
 }
 
-/// A failed PFCP Session Establishment or Modification (`what`) as an error whose
-/// message says why, as before #2315: "PFCP {what} rejected: cause N (name)" for a
-/// rejection, "PFCP {what} failed: {reason}" for a timeout, a lost association or a
-/// local error. The [`pfcp_path::PfcpRequestError`] stays its source, so
-/// `downcast_ref` still finds it ([`pcc_sdf::classify_pfcp_failure`], the
-/// establishment's fallback). A bare `context("...")` printed the context alone and
-/// every caller's `{e}` lost the reason (#2315 review R2 m1).
 /// Whether the UPF refused a session with cause 76, Service not supported (TS 29.244 Table
 /// 8.2.1-1), as upfd does an Ethernet session of a network without a TAP device.
 fn upf_has_no_network(e: &anyhow::Error) -> bool {
@@ -4470,6 +4463,13 @@ fn upf_has_no_network(e: &anyhow::Error) -> bool {
     )
 }
 
+/// A failed PFCP Session Establishment or Modification (`what`) as an error whose
+/// message says why, as before #2315: "PFCP {what} rejected: cause N (name)" for a
+/// rejection, "PFCP {what} failed: {reason}" for a timeout, a lost association or a
+/// local error. The [`pfcp_path::PfcpRequestError`] stays its source, so
+/// `downcast_ref` still finds it ([`pcc_sdf::classify_pfcp_failure`], the
+/// establishment's fallback). A bare `context("...")` printed the context alone and
+/// every caller's `{e}` lost the reason (#2315 review R2 m1).
 fn pfcp_request_error(what: &str, e: pfcp_path::PfcpRequestError) -> anyhow::Error {
     let message = match &e {
         pfcp_path::PfcpRequestError::Rejected { cause } => format!(

@@ -371,11 +371,12 @@ The PCF can limit how much a subscriber uses (#3157, TS 29.512 §4.2.6.5.3, feat
 
 ## Charging
 
-The SMF charges PDU sessions offline at a CHF (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). Quotas (online charging) are not supported yet: a rule with `online: true` is reported like an offline one, and nothing stops its traffic.
+The SMF charges PDU sessions offline at a CHF (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). Quotas (online charging) are not supported yet: a rule with `online: true` is reported like an offline one, and nothing stops its traffic. A warning says so, once for a PCF and DNN.
 
 ```yaml
 smf:
   charging:
+    enabled: true
     chf: https://chf.5gc.example:443   # optional
     time_limit_seconds: 1800
     volume_limit_bytes: 1000000000
@@ -385,6 +386,7 @@ smf:
 
 | Key | Default | Meaning |
 |---|---|---|
+| `enabled` | `true` | `false` turns charging off for new PDU sessions, whatever CHF is configured, listed or named by the PCF. |
 | `chf` | none | The apiRoot of the CHF. Without it the SMF asks the NRF every 30 s for the CHFs, or leaves the choice to the SCP with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`. A CHF that the PCF names (`chargingInfo`) comes first in each case. |
 | `time_limit_seconds` | 1800 | The longest time without a report of a session. 0 is no limit, as below. |
 | `volume_limit_bytes` | 1000000000 | The charged traffic of a session after which it is reported. |
@@ -393,11 +395,15 @@ smf:
 
 Triggers that the CHF gives in an answer replace the limits and the default triggers for that session. An unknown key or a `chf` that is not a URI stops the start.
 
-**When it is off.** Without a CHF nothing is charged, and the UPF gets no URR for it. The log has one line when that begins: `Charging is off: no CHF is configured …`. Sessions that exist when a CHF appears are not charged; new ones are.
+**Which CHF of the NRF.** One that serves the subscriber: its `chfInfo` can limit it to ranges of SUPIs, GPSIs and home networks (`plmnRangeList`), and its `sNssais` to slices. Of these, the priority and the capacity decide. With delegated discovery the SCP gets the SUPI, the GPSI and the slice, but not the home network.
+
+**When it is off.** With `enabled: false`, and without a CHF, nothing is charged, and the UPF gets no URR for it. The log has one line when that begins, `Charging is off` with the reason. A CHF that is registered at the NRF is used without a setting; `enabled: false` is the way not to use it. Sessions that are charged already when the SMF restarts with `enabled: false` stay so until they end. Sessions that exist when a CHF appears are not charged; new ones are.
 
 **What is reported.** The UPF counts the traffic of each rating group (and service, with `SER_ID_LEVEL`) with a URR of its own. A charging session is opened when the PDU session is established, updated when a limit or an immediate trigger is met, and ended with the PDU session. Changes of PLMN, RAT, time zone and Session-AMBR are reported at once; changes of location, AMF and QoS wait for the next report.
 
-**When the CHF is down.** Establishment does not wait for the CHF and does not fail. A request without an answer is sent again after 1 s, then 2 s and so on up to 60 s, and usage goes on being counted. After the end of the PDU session it is tried five times, about 30 s; then the last usage of the session is lost, with a warning. A stop of the SMF in this time loses it, too. With a state file, the charging of the sessions that go on survives a restart.
+**When the CHF is down.** Establishment does not wait for the CHF and does not fail. A request without an answer is sent again after 1 s, then 2 s and so on up to 60 s, and usage goes on being counted. After the end of the PDU session it is tried five times, about 30 s; then the last usage of the session is lost, with a warning. A stop of the SMF in this time loses it, too. The last usage comes with the UPF's answer to the deletion of the session, whoever ends it. A UPF that is lost gives none: the SMF waits 10 s, sends what it knows and logs a warning.
+
+**At a restart of the SMF.** With a state file the charging of the sessions that go on is continued, and a request without an answer is sent again. Without one the SMF knows neither the PDU sessions nor their charging sessions: these stay open at the CHF until it closes them itself, and usage not reported yet is lost.
 
 **When the CHF refuses** a session (a 4xx such as `CHARGING_NOT_APPLICABLE`), the PDU session goes on without charging, with a warning.
 

@@ -247,6 +247,11 @@ impl Net {
         until(what, || done(&self.pcf())).await;
     }
 
+    /// The session has ended already.
+    pub(super) async fn stop(self) {
+        self.server.stop().await.ok();
+    }
+
     /// Release the session, and end.
     pub(super) async fn release(self) -> Value {
         assert_eq!(

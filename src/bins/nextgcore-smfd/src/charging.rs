@@ -18,6 +18,8 @@ use crate::policy::PccDecisions;
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// `false` turns charging off, whatever CHF there is.
+    pub enabled: bool,
     /// The apiRoot of the CHF. Without it the NRF is asked for one.
     pub chf: Option<String>,
     pub time_limit_seconds: u32,
@@ -31,6 +33,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            enabled: true,
             chf: None,
             default_rating_group: None,
             time_limit_seconds: 1800,
@@ -53,7 +56,8 @@ pub fn check(settings: &Settings) -> Result<(), String> {
 }
 
 pub fn configure(settings: Settings) {
-    crate::chf::configure(settings.chf.as_deref().and_then(crate::chf::api_root));
+    let chf = settings.chf.as_deref().and_then(crate::chf::api_root);
+    crate::chf::configure(settings.enabled, chf);
     *SETTINGS.lock().unwrap_or_else(PoisonError::into_inner) = Some(settings);
 }
 
@@ -86,6 +90,16 @@ fn charges(decisions: &PccDecisions, decision: &Value) -> bool {
         (Some(true), _) | (_, Some(true)) => true,
         _ => (decisions.offline, decisions.online) != (Some(false), Some(false)),
     }
+}
+
+/// Whether the PCF wants a quota for the traffic of PCC rule `id`, which there is not yet.
+fn wants_quota(decisions: &PccDecisions, id: &str) -> bool {
+    let decision = decisions_of(decisions, id).next();
+    decision.is_some_and(|d| match (d["offline"].as_bool(), d["online"].as_bool()) {
+        (_, Some(online)) => online,
+        (Some(true), None) => false,
+        _ => decisions.online == Some(true),
+    })
 }
 
 /// The charging decisions that PCC rule `id` names.
@@ -144,9 +158,16 @@ pub fn needs_pdrs(decisions: &PccDecisions, id: &str) -> bool {
     (decisions.pcc_rules.keys()).any(|other| key_of(decisions, other) != own)
 }
 
-/// The pairs of PCF and DNN there was a warning about.
-static WARNED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
-/// How many: after that, the rules are only counted.
+/// What there was a warning about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum About {
+    NotCharged,
+    NoQuota,
+}
+
+/// The warnings there were, each with the PCF and the DNN.
+static WARNED: Mutex<BTreeSet<(About, String, String)>> = Mutex::new(BTreeSet::new());
+/// How many: after that, there are none.
 const WARNED_MAX: usize = 256;
 static RULES: AtomicU64 = AtomicU64::new(0);
 
@@ -168,20 +189,30 @@ pub(crate) fn decided(sm_context_ref: &str, before: &PccDecisions) {
     let now = &binding.pcc_decisions;
     let before = charged(before);
     let new = charged(now);
-    let new = new.difference(&before);
+    let new = new.difference(&before).copied();
     let is_counted = binding.usage.charging.is_some();
-    let new = new
-        .filter(|id| !is_counted || key_of(now, id).is_none())
-        .count();
-    if new == 0 {
+    let (counted, uncounted): (Vec<&str>, Vec<&str>) =
+        new.partition(|id| is_counted && key_of(now, id).is_some());
+    let pcf = (binding.sm_policy_pcf.nf_instance_id).unwrap_or_else(|| "at PCF_URI".into());
+    if counted.iter().any(|id| wants_quota(now, id))
+        && first_for(About::NoQuota, &pcf, &binding.dnn)
+    {
+        log::warn!(
+            "PCF {pcf} wants online charging for traffic of DNN {}, and there is no quota yet: \
+             its usage is reported as with offline charging, and nothing stops it. This is \
+             logged once for a PCF and DNN.",
+            binding.dnn
+        );
+    }
+    if uncounted.is_empty() {
         return;
     }
-    RULES.fetch_add(new as u64, Ordering::Relaxed);
-    let pcf = (binding.sm_policy_pcf.nf_instance_id).unwrap_or_else(|| "at PCF_URI".into());
-    if first_for(&pcf, &binding.dnn) {
-        let why = match is_counted {
-            true => "gives no rating group for it (smf.charging.default_rating_group)",
-            false => "there is no CHF for the session",
+    RULES.fetch_add(uncounted.len() as u64, Ordering::Relaxed);
+    if first_for(About::NotCharged, &pcf, &binding.dnn) {
+        let why = match (is_counted, settings().enabled) {
+            (true, _) => "gives no rating group for it (smf.charging.default_rating_group)",
+            (false, true) => "there is no CHF for the session",
+            (false, false) => "smf.charging.enabled is false",
         };
         log::warn!(
             "PCF {pcf} has traffic of DNN {} charged, and {why}: the traffic is carried and its \
@@ -192,9 +223,18 @@ pub(crate) fn decided(sm_context_ref: &str, before: &PccDecisions) {
     }
 }
 
-fn first_for(pcf: &str, dnn: &str) -> bool {
+fn first_for(about: About, pcf: &str, dnn: &str) -> bool {
     let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
-    warned.len() < WARNED_MAX && warned.insert((pcf.into(), dnn.to_ascii_lowercase()))
+    warned.len() < WARNED_MAX && warned.insert((about, pcf.into(), dnn.to_ascii_lowercase()))
+}
+
+/// Whether there was a warning that traffic of `dnn` has no quota. It is forgotten.
+#[cfg(test)]
+pub(crate) fn take_no_quota_warning(dnn: &str) -> bool {
+    let mut warned = WARNED.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = warned.len();
+    warned.retain(|(about, _, of)| *about != About::NoQuota || of != dnn);
+    warned.len() < before
 }
 
 pub(crate) fn render(out: &mut String) {
@@ -202,7 +242,7 @@ pub(crate) fn render(out: &mut String) {
         out,
         "smf_pcc_rules_not_charged_total",
         "counter",
-        "PCC rules that the PCF has charged and whose usage goes to no CHF: there is none, or the rule has no rating group",
+        "PCC rules that the PCF has charged and whose usage goes to no CHF: there is none, charging is off, or the rule has no rating group",
         RULES.load(Ordering::Relaxed),
     );
 }
@@ -211,8 +251,12 @@ pub(crate) fn render(out: &mut String) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn each_pcf_and_dnn_is_named_once_2737() {
+    #[tokio::test]
+    async fn each_pcf_and_dnn_is_named_once_2737() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        WARNED.lock().unwrap().clear();
+        let first_for = |pcf: &str, dnn: &str| first_for(About::NotCharged, pcf, dnn);
+        assert!(super::first_for(About::NoQuota, "pcf-2737-a", "internet"));
         assert!(first_for("pcf-2737-a", "internet"));
         assert!(!first_for("pcf-2737-a", "Internet"));
         assert!(first_for("pcf-2737-a", "ims"));
@@ -221,6 +265,35 @@ mod tests {
         let named = (0..2 * WARNED_MAX).filter(|n| first_for("pcf-2737-c", &n.to_string()));
         assert!(named.count() < WARNED_MAX);
         assert_eq!(WARNED.lock().unwrap().len(), WARNED_MAX);
+        WARNED.lock().unwrap().clear();
+    }
+
+    /// A quota is wanted by a rule with `online`, or by the session's default for a rule that
+    /// leaves the method open.
+    #[test]
+    fn a_rule_wants_a_quota_2737() {
+        let wants = |of_session: Value, of_rule: Value| {
+            let mut decision = serde_json::json!({
+                "pccRules": { "r": { "pccRuleId": "r", "refChgData": ["c"] } },
+                "chgDecs": { "c": { "chgId": "c", "ratingGroup": 7 } },
+            });
+            crate::policy::merge_patch(&mut decision, &of_session);
+            crate::policy::merge_patch(&mut decision["chgDecs"]["c"], &of_rule);
+            let mut held = PccDecisions::default();
+            held.apply(&decision);
+            assert!(key_of(&held, "r").is_some(), "it is reported in each case");
+            wants_quota(&held, "r")
+        };
+        let (on, off) = (serde_json::json!(true), serde_json::json!(false));
+        let online = |v: &Value| serde_json::json!({ "online": v });
+        let offline = serde_json::json!({ "offline": on });
+        let open = serde_json::json!({});
+        assert!(wants(open.clone(), online(&on)));
+        assert!(wants(online(&on), open.clone()));
+        assert!(!wants(online(&on), offline.clone()));
+        assert!(!wants(online(&on), online(&off)));
+        assert!(!wants(open.clone(), open.clone()));
+        assert!(!wants(offline, open));
     }
 
     /// A decision that leaves the method open has the default one of the session, which the PCF

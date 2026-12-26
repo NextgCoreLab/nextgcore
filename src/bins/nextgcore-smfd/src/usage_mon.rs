@@ -251,7 +251,7 @@ pub struct Unanswered {
 }
 
 impl UsageMonitoring {
-    fn live(&self) -> impl Iterator<Item = &Urr> {
+    pub(crate) fn live(&self) -> impl Iterator<Item = &Urr> {
         self.urrs.iter().filter(|u| !u.ended)
     }
 
@@ -527,6 +527,13 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
         .map(|(pdr, _)| *pdr)
         .collect();
     plan
+}
+
+/// The IDs of the URRs that the session would get.
+#[cfg(test)]
+pub(crate) fn planned_ids_for_test(b: &PolicyBinding) -> Vec<u32> {
+    let plan = plan(&b.usage, &b.pcc_decisions, &b.pcc_sdf);
+    plan.create.iter().map(|u| u.id).collect()
 }
 
 /// Bring the URRs at the UPF in line with the decisions and the PCC rules that session `r`

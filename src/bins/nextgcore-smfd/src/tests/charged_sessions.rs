@@ -962,6 +962,152 @@ async fn the_user_and_the_addresses_are_told_2737() {
     chf.stop().await;
 }
 
+/// `enabled: false` turns charging off, also with a CHF that is configured, that the PCF names,
+/// and that the NRF lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn charging_is_turned_off_2737() {
+    alone!(_state);
+    let chf = Chf::start(limits(0)).await;
+    let uri = chf::find(&wanted_by("imsi-001010000027370"), None);
+    let Ok(chf::Chf::At(uri)) = uri else {
+        panic!("{uri:?}")
+    };
+    charging::configure(charging::Settings {
+        enabled: false,
+        chf: Some(uri.clone()),
+        ..limits(0)
+    });
+    assert!(chf::watch().is_none(), "the NRF is not asked");
+    let named = json!({ "chargingInfo": { "primaryChfAddress": uri } });
+    let net = Net::new(6, merged(all_traffic(), named)).await;
+    let b = net.binding();
+    assert!(b.usage.charging.is_none() && b.usage.urrs.is_empty());
+    net.release().await;
+    assert_eq!(chf.got().requests.len(), 0);
+    chf.stop().await;
+}
+
+/// The last counters of the UPF are in the Termination, whoever ends the session: the PCF, or
+/// the AMF, whose release the one for the UDM is, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_ends_it_the_last_usage_comes_2737() {
+    alone!(_state);
+    for by_pcf in [true, false] {
+        let chf = Chf::start(limits(0)).await;
+        let net = Net::new(13, all_traffic()).await;
+        chf.until("the Initial", |g| g.requests.len() == 1).await;
+        net.uplink(OTHER, 3).await;
+        net.until_counted(3000).await;
+        let r = net.reference.clone();
+        let answer = match by_pcf {
+            true => {
+                let body = json!({ "resourceUri": "http://pcf/x", "cause": "UNSPECIFIED" });
+                let request = SbiRequest::post("/").with_json_body(&body).unwrap();
+                handle_sm_policy_terminate(&r, &request)
+            }
+            false => release_for_amf(&r, None),
+        };
+        assert_eq!(answer.status, 204);
+        // The UPF has deleted the session before the UE answers.
+        until("the user plane is released", || {
+            lookup_policy_binding(&r).is_none_or(|b| b.usage.live().next().is_none())
+        })
+        .await;
+        abandon_gsm_procedure_for_test(&r).await;
+        chf.until("the Termination", Got::done).await;
+        assert_eq!(chf.got().octets(10), 3000, "by the PCF: {by_pcf}");
+        settle_sm_policy_deletes_for_test().await;
+        net.stop().await;
+        chf.stop().await;
+    }
+}
+
+/// A UPF that is lost gives no last counters. The Termination has what was known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_upf_does_not_keep_the_session_open_2737() {
+    alone!(_state);
+    let chf = Chf::start(limits(0)).await;
+    let net = Net::new(14, all_traffic()).await;
+    chf.until("the Initial", |g| g.requests.len() == 1).await;
+    net.uplink(OTHER, 3).await;
+    net.until_counted(3000).await;
+    // The CHF has these; the next ones are at the UPF only.
+    let uri = chf.got().requests[0].1["notifyUri"].clone();
+    let ask = json!({ "notificationType": "REAUTHORIZATION" });
+    assert_eq!(notified(uri.as_str().unwrap(), ask).await, 204);
+    chf.until("the Update", |g| g.octets(10) == 3000).await;
+    net.uplink(OTHER, 1).await;
+    net.until_counted(4000).await;
+    let r = net.reference.clone();
+    let upf = pfcp_path::global_client().expect("the UPF");
+    upf.teardown_association("a test").await;
+    abandon_gsm_procedure_for_test(&r).await;
+    assert!(lookup_policy_binding(&r).is_none());
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !chf.got().done() {
+        assert!(std::time::Instant::now() < deadline, "the Termination");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let got = chf.all();
+    let (_, last, _) = got.requests.last().unwrap();
+    assert_eq!((triggers(last), got.octets(10)), (vec!["FINAL"], 3000));
+    settle_sm_policy_deletes_for_test().await;
+    net.stop().await;
+    chf.stop().await;
+}
+
+/// A rule with online charging has no quota yet: its usage is reported all the same, and the log
+/// says so. An offline rule gives no such line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_online_rule_is_reported_without_a_quota_2737() {
+    alone!(_state);
+    let online = json!({ "chgDecs": { "c": { "online": true, "offline": false } } });
+    for (created, warned) in [
+        (all_traffic(), false),
+        (merged(all_traffic(), online), true),
+    ] {
+        let chf = Chf::start(limits(0)).await;
+        charging::take_no_quota_warning("internet");
+        let net = Net::new(11, created).await;
+        assert_eq!(net.binding().dnn, "internet");
+        assert_eq!(charging::take_no_quota_warning("internet"), warned);
+        net.uplink(OTHER, 2).await;
+        net.until_counted(2000).await;
+        net.release().await;
+        chf.until("the Termination", Got::done).await;
+        assert_eq!(chf.got().octets(10), 2000);
+        chf.stop().await;
+    }
+}
+
+/// The URR IDs of charging are those of no other use: 1 is the session's, 2 that of the MAC
+/// addresses. So it is for a session of an earlier SMF, whose state has no last ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_urr_ids_do_not_collide_2737() {
+    alone!(_state);
+    let chf = Chf::start(limits(5000)).await;
+    let net = Net::new(15, all_traffic()).await;
+    let used = |b: &context::PolicyBinding| -> Vec<u32> { b.usage.live().map(|u| u.id).collect() };
+    assert_eq!(used(&net.binding()), [0x101, 0x102]);
+    let mut older = serde_json::to_value(net.binding()).unwrap();
+    older.as_object_mut().unwrap().remove("usage");
+    let mut older: context::PolicyBinding = serde_json::from_value(older).unwrap();
+    assert_eq!(older.usage.last_urr_id, 0);
+    older.usage.charging = net.binding().usage.charging;
+    let ids = usage_mon::planned_ids_for_test(&older);
+    assert_eq!(ids, [0x101, 0x102]);
+    // What an SMF without charging reads: each URR has the members it knows.
+    let stored = serde_json::to_value(net.binding().usage).unwrap();
+    for urr in stored["urrs"].as_array().unwrap() {
+        assert_eq!(urr["umId"], "", "a limit that no decision has: {urr}");
+        assert!(urr["id"].is_u64() && urr["ended"].is_boolean() && urr["reports"].is_array());
+        assert!(urr["thresholds"].is_object());
+    }
+    net.release().await;
+    chf.until("the Termination", Got::done).await;
+    chf.stop().await;
+}
+
 /// `smf.charging` is read; an address that is none, and a name that is not known, stop the start.
 #[test]
 fn the_settings_are_checked_2737() {
@@ -984,6 +1130,8 @@ fn the_settings_are_checked_2737() {
         (given.time_limit_seconds, given.max_condition_changes),
         (1800, 20)
     );
+    assert!(given.enabled);
+    assert!(!load("{ enabled: false }").unwrap().charging.enabled);
     assert_eq!(load("{}").unwrap().charging, charging::Settings::default());
     let error = load("{ chf: 'ftp://chf.example' }")
         .err()
@@ -1116,6 +1264,8 @@ async fn the_scp_finds_the_chf_2737() {
     assert_eq!(header(0, kind).as_deref(), Some("CHF"));
     let supi = header(0, "3gpp-Sbi-Discovery-supi");
     assert_eq!(supi.as_deref(), Some("imsi-001010000027378"));
+    let gpsi = header(0, "3gpp-Sbi-Discovery-gpsi");
+    assert_eq!(gpsi.as_deref(), Some("msisdn-14155550178"));
     assert_eq!(header(1, "3gpp-Sbi-Target-apiRoot").as_deref(), Some(CHF));
     assert_eq!(header(1, kind), None);
 }
@@ -1127,7 +1277,10 @@ async fn in_a_process_of_its_own_2737() {
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     // The SMF has its ID before it sends anything; the SCP is told who asks.
     nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Smf);
-    let session = wanted_by("imsi-001010000027378");
+    let session = chf::Session {
+        gpsi: Some("msisdn-14155550178".into()),
+        ..wanted_by("imsi-001010000027378")
+    };
     let found = chf::find(&session, None).unwrap();
     assert_eq!(found, chf::Chf::Delegated);
     let (response, created) = chf::create(&found, &session, &json!({})).await.unwrap();

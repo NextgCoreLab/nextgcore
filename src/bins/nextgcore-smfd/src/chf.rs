@@ -13,7 +13,7 @@ use nextgcore_sbi::delegated::{delegates, Factor, Wanted};
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::selection::{order_profiles, Among};
-use nextgcore_sbi::subscriber::Subscriber;
+use nextgcore_sbi::subscriber::{list, range_pattern, subscriber_infos, Subscriber};
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use nextgcore_sbi::uri_encode::uri_authority;
 use serde_json::{json, Value};
@@ -59,6 +59,8 @@ pub enum NoChf {
 
 #[derive(Default)]
 struct Known {
+    /// `smf.charging.enabled` is false.
+    off: bool,
     configured: Option<String>,
     /// The NRF is asked ([`watch`]).
     watched: bool,
@@ -69,6 +71,7 @@ struct Known {
 }
 
 static KNOWN: Mutex<Known> = Mutex::new(Known {
+    off: false,
     configured: None,
     watched: false,
     listed: None,
@@ -99,8 +102,10 @@ fn named(address: &str) -> Option<String> {
     }
 }
 
-pub fn configure(uri: Option<String>) {
-    known().configured = uri;
+pub fn configure(enabled: bool, uri: Option<String>) {
+    let mut known = known();
+    known.off = !enabled;
+    known.configured = uri;
 }
 
 /// Whether there may be a CHF for `session`. No request is made.
@@ -114,6 +119,7 @@ pub fn may_be_there(session: &Session) -> bool {
 fn say(found: &Result<Chf, NoChf>) {
     static SAID: AtomicU8 = AtomicU8::new(0);
     let state = match found {
+        _ if known().off => 3,
         Ok(_) => 1,
         Err(NoChf::None) if known().listed.as_ref().is_none_or(Vec::is_empty) => 2,
         // There is one, but not for this session.
@@ -124,6 +130,9 @@ fn say(found: &Result<Chf, NoChf>) {
     }
     match state {
         1 => log::info!("Charging: there is a CHF, new PDU sessions are charged"),
+        3 => log::info!(
+            "Charging is off (smf.charging.enabled is false); new PDU sessions are not charged"
+        ),
         _ => log::info!(
             "Charging is off: no CHF is configured (smf.charging.chf), named by the PCF, or \
              found through the NRF; new PDU sessions are not charged"
@@ -133,6 +142,9 @@ fn say(found: &Result<Chf, NoChf>) {
 
 /// The CHF for `session`, another one than `not` if there is one.
 pub fn find(session: &Session, not: Option<&Chf>) -> Result<Chf, NoChf> {
+    if known().off {
+        return Err(NoChf::None);
+    }
     if let Some(root) = session.named_by_pcf.as_deref().and_then(named) {
         return Ok(Chf::At(root));
     }
@@ -171,17 +183,54 @@ fn service_of(profile: &Value) -> Option<&Value> {
         .find(|s| s["serviceName"] == SERVICE.to_name())
 }
 
+impl Session {
+    fn subscriber(&self) -> Subscriber<'_> {
+        Subscriber {
+            supi: self.supi.as_deref(),
+            gpsi: self.gpsi.as_deref(),
+            routing_indicator: None,
+        }
+    }
+}
+
 /// Whether a CHF serves the session by its profile: `chfInfo` (TS 29.510 §6.1.6.2.32) and the
 /// slices. What a profile does not state does not limit it.
 fn serves(profile: &Value, session: &Session) -> bool {
-    let subscriber = Subscriber {
-        supi: session.supi.as_deref(),
-        gpsi: session.gpsi.as_deref(),
-        routing_indicator: None,
-    };
+    let subscriber = session.subscriber();
+    let infos = subscriber_infos(profile);
+    // One entry has to cover the subscriber in all.
+    let covers = |info: &&Value| subscriber.is_in(info) && has_plmn_of(info, session);
     service_of(profile).is_some()
         && subscriber.is_served_by(profile)
+        && (infos.is_empty() || infos.iter().any(covers))
         && profile_serves_snssai(profile, None, session.sst, session.sd.as_deref())
+}
+
+/// Whether the `plmnRangeList` of a `chfInfo` has the home network of the subscriber (TS 32.255
+/// §5.1.9.2). A SUPI does not say how long its MNC is; the bounds of a range do.
+fn has_plmn_of(info: &Value, session: &Session) -> bool {
+    let imsi = (session.supi.as_deref()).and_then(|supi| supi.strip_prefix("imsi-"));
+    let (Some(ranges), Some(imsi)) = (list(info, "plmnRangeList"), imsi) else {
+        return true;
+    };
+    let plmn = |digits: usize| imsi.get(..digits);
+    ranges.iter().any(|range| {
+        if let Some(pattern) = range["pattern"].as_str() {
+            let pattern = range_pattern(pattern);
+            let has = |plmn: &str| {
+                let pattern = pattern.as_ref();
+                pattern.is_some_and(|p| p.is_match(plmn.as_bytes()))
+            };
+            return [5, 6].into_iter().filter_map(plmn).any(has);
+        }
+        let (start, end) = (range["start"].as_str(), range["end"].as_str());
+        let (Some(start), Some(end)) = (start, end) else {
+            return false;
+        };
+        matches!(start.len(), 5 | 6)
+            && start.len() == end.len()
+            && plmn(start.len()).is_some_and(|plmn| (start..=end).contains(&plmn))
+    })
 }
 
 fn endpoint_of(profile: &Value) -> Option<Chf> {
@@ -199,7 +248,7 @@ fn endpoint_of(profile: &Value) -> Option<Chf> {
 /// configured CHF, and with an SCP that does the discovery, there is nothing to ask.
 pub fn watch() -> Option<tokio::task::JoinHandle<()>> {
     let mut known = known();
-    if known.configured.is_some() || delegates() {
+    if known.off || known.configured.is_some() || delegates() {
         return None;
     }
     known.watched = true;
@@ -303,9 +352,9 @@ async fn delegated(session: &Session, body: &Value) -> Result<SbiResponse, Faile
     if let Some(sd) = session.sd.as_deref().filter(|sd| valid_sd(sd)) {
         snssai["sd"] = sd.into();
     }
-    let wanted = Wanted::new(NfType::Chf, SERVICE)
-        .with(Factor::Supi, session.supi.as_deref().unwrap_or_default())
-        .with(Factor::Snssais, json!([snssai]).to_string());
+    let wanted =
+        Wanted::new(NfType::Chf, SERVICE).with(Factor::Snssais, json!([snssai]).to_string());
+    let wanted = session.subscriber().add_to(wanted);
     let request = request(CHARGING_DATA, body)?;
     let client = wanted.client(crate::oauth2_client());
     let answer = client
@@ -348,7 +397,7 @@ pub(crate) struct ForTest;
 #[cfg(test)]
 impl ForTest {
     pub(crate) fn configured(uri: &str) -> Self {
-        configure(Some(api_root(uri).expect("a URI")));
+        configure(true, Some(api_root(uri).expect("a URI")));
         Self
     }
 
@@ -438,7 +487,7 @@ mod tests {
             "192.0.2.1:8080",
             "another one"
         );
-        configure(api_root("http://192.0.2.9:81/x/"));
+        configure(true, api_root("http://192.0.2.9:81/x/"));
         assert_eq!(host(find(&mine, None)), "192.0.2.9:81/x");
         let named = |address: &str| Session {
             named_by_pcf: Some(address.into()),
@@ -454,6 +503,44 @@ mod tests {
             "192.0.2.9:81/x",
             "no address"
         );
+    }
+
+    /// A CHF for some home networks serves their subscribers only; the bounds say how long the
+    /// MNC is. One entry of its data has to cover the subscriber in all.
+    #[test]
+    fn a_chf_serves_the_plmns_of_its_ranges_2737() {
+        let serves = |info: Value, supi: &str| {
+            let profile = profile("a", "192.0.2.1", json!({ "chfInfo": info }));
+            super::serves(&profile, &session(supi))
+        };
+        let plmns = |ranges: Value| json!({ "plmnRangeList": ranges });
+        let short = plmns(json!([{ "start": "00101", "end": "00103" }]));
+        assert!(serves(short.clone(), "imsi-001010000000007"));
+        assert!(serves(short.clone(), "imsi-001039999999999"));
+        assert!(!serves(short.clone(), "imsi-001040000000007"));
+        assert!(serves(short, "nai-user@example.org"), "not known");
+        let long = plmns(json!([{ "start": "310410", "end": "310410" }]));
+        assert!(serves(long.clone(), "imsi-310410000000007"));
+        assert!(!serves(long, "imsi-310411000000007"));
+        let pattern = plmns(json!([{ "pattern": "^0010[12]$" }, { "pattern": "310410" }]));
+        assert!(serves(pattern.clone(), "imsi-001020000000007"));
+        assert!(serves(pattern.clone(), "imsi-310410000000007"));
+        assert!(!serves(pattern, "imsi-001030000000007"));
+        assert!(!serves(
+            plmns(json!([{ "start": "00101" }])),
+            "imsi-001010000000007"
+        ));
+
+        let supis = json!([{ "start": "001010000000000", "end": "001019999999999" }]);
+        let own = json!({ "supiRangeList": supis.clone() });
+        assert!(serves(own, "imsi-001010000000007"));
+        let two = json!({ "chfInfo": null, "chfInfoList": {
+            "a": { "supiRangeList": supis, "plmnRangeList": [{ "start": "00102", "end": "00102" }] },
+            "b": { "plmnRangeList": [{ "start": "00103", "end": "00103" }] },
+        } });
+        let two = profile("a", "192.0.2.1", two);
+        assert!(!super::serves(&two, &session("imsi-001010000000007")));
+        assert!(super::serves(&two, &session("imsi-001030000000007")));
     }
 
     /// While the NRF has not answered, there may be a CHF; once it lists none, there is none.

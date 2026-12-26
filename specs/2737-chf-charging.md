@@ -72,6 +72,52 @@ No CHF configured, given by the PCF, or listed: no charging, no URR, and one lin
 that begins, not one per session. While the NRF does not answer, what it said before holds; if it
 never answered, sessions are charged, since the CHF may be there.
 
+### Which CHF
+
+A CHF that the NRF lists is used only if one entry of its `chfInfo` (TS 29.510 §6.1.6.2.32) covers
+the subscriber in all that it states: `supiRangeList`, `gpsiRangeList` and `plmnRangeList`, the home
+networks (TS 32.255 §5.1.9.2). A SUPI does not say whether its MNC has two or three digits; the
+bounds of the range do, and a pattern is compared with both. Its slices count, too. Then comes the
+order of `order_profiles`. The list that is kept in the background has the whole profiles.
+
+The SCP gets the SUPI, the GPSI and the slice. `chf-supported-plmn` is not sent: the length of the
+MNC is not known. The other CHF that the second PR tries is chosen in the same way.
+
+### Online rules before the third PR
+
+A rule with `online: true` is counted and reported like an offline one, so its traffic is not
+free. There is no quota that stops it. The log has a warning, once for a PCF and DNN, and the
+manual says it.
+
+### The last usage
+
+The last counters are in the UPF's answer to the Session Deletion. A release by the UE or the AMF, by
+the PCF and by the UDM all go through `n4_release.rs`, which gives them to the charging session, and
+the Termination waits for them, 10 s at most. A UPF that is lost gives none: the Termination goes out
+with what is known, and the log says so.
+
+### Restart of the SMF
+
+With a state file, a charging session goes on with its number, its URRs and the request without an
+answer. What the first PR does not keep is a charging session whose PDU session has ended: a stop in
+the 30 s of its last attempts loses it. Without a state file the charging sessions of the SMF
+stay open at the CHF, which has to close them itself.
+
+An SMF of before reads the state file: the new members are ignored, and a charging URR is one of
+a limit without a name, which no decision has, so it is removed at the UPF with the next decision. The
+PDU session goes on. Its charging session gets no Termination.
+
+### URR IDs
+
+1 is the URR of the session, 2 that of the MAC addresses (#3509). Those of usage monitoring and
+charging have one counter that starts above 256 and is kept with the session. A session without that
+counter, from an older state file, starts there as well.
+
+### The notifyUri
+
+`/nsmf-callback/v1/{ref}/charging-notify/{token}`: a token of its own for each charging session,
+checked as for the other callbacks, redacted in logs, and for the NF type CHF alone.
+
 ### One request at a time
 
 The requests of a session are numbered (`invocationSequenceNumber`) and sent one after the other.
@@ -84,7 +130,7 @@ again and gets the same usage; if that happens four times in a row it is over, t
 
 ### Settings
 
-`smf.charging`: `chf` (the apiRoot), `time_limit_seconds` (1800), `volume_limit_bytes` (10^9),
+`smf.charging`: `enabled` (true; false turns it off, also with a CHF at the NRF), `chf` (the apiRoot), `time_limit_seconds` (1800), `volume_limit_bytes` (10^9),
 `max_condition_changes` (20), each 0 for none, and `default_rating_group` (none: traffic without a
 rating group of the PCF is not charged). An unknown name or a bad URI stops the start.
 
