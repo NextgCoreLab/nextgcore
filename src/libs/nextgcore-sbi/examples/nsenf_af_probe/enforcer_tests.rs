@@ -94,6 +94,8 @@ struct Run {
     p: String,
     e: String,
     reports: u64,
+    /// The time of the last position in the truth log.
+    truth_ms: u64,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<i32>,
 }
@@ -137,6 +139,7 @@ impl Run {
             pcf,
             senf,
             reports: 0,
+            truth_ms: 0,
             stop,
             task,
         }
@@ -144,12 +147,22 @@ impl Run {
 
     /// The drone is at `east` m, and a report lists `objects` (id, east).
     async fn report(&mut self, east: f64, objects: &[(&str, f64)]) {
+        // The probe drops a position that is not later than the last one.
+        while now_ms() <= self.truth_ms {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.truth_ms = now_ms();
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.dir.join("truth.jsonl"))
             .unwrap();
-        writeln!(f, r#"{{"t_ms":{},"x":{east},"y":50.0,"z":30}}"#, now_ms()).unwrap();
+        writeln!(
+            f,
+            r#"{{"t_ms":{},"x":{east},"y":50.0,"z":30}}"#,
+            self.truth_ms
+        )
+        .unwrap();
         let north = 0.000_452_2; // 50 m
         let objects: Vec<Value> = objects
             .iter()
