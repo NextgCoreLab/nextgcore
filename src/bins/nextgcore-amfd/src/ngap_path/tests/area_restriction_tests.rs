@@ -1,7 +1,7 @@
 //! What a UE is refused where it is, through the handlers (#2805).
 
 use super::authenticated_supi_tests::{answers, protected, registered, At};
-use super::connection_end_tests::{rig, uplink};
+use super::connection_end_tests::{rig, uplink, ASSOC};
 use super::handler_tests::{dl_nas_message_type, registration_accept_of, Sent};
 use super::integrity_failure_tests::{service_request_for, ue_reads};
 use super::slice_selection_tests::{establishment, register_as, update, update_request, Before};
@@ -278,6 +278,8 @@ async fn a_refused_service_request_takes_the_new_guti_2805() {
 /// A 5GSM message with a Request type goes back to the UE with #28, and no SMF gets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_request_from_a_non_allowed_area_goes_back_2805() {
+    // The one of `secured_registered_ue`.
+    use super::handler_tests::ASSOC;
     let mut server = capturing_ngap_server().await;
     let nowhere = area("ALLOWED_AREAS", &[]);
     for (n, (request_type, priority, back)) in (0u32..).zip([
