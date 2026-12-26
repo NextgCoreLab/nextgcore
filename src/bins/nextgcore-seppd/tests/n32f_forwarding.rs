@@ -35,6 +35,7 @@ fn reset_home(peer_api_root: &str) {
     c.node_remove_all();
     c.set_sender(HOME);
     c.set_serving_plmn_ids(vec![PlmnId::new(999, 70, 2)]);
+    c.topology = None;
     let mut node = c.node_add(PEER).unwrap();
     node.plmn_ids = vec![PlmnId::new(1, 1, 2)];
     node.handshake_state = HandshakeState::Established;
@@ -359,6 +360,82 @@ async fn a_body_crosses_byte_for_byte() {
             assert_eq!(got, Some(content_type));
         }
     }
+}
+
+/// #2954: with topology hiding the peer SEPP gets no internal name or address of this
+/// PLMN, and the consumer NF its own names back. What is of the other PLMN stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_peer_sepp_gets_no_internal_name_2954() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|req| {
+        let mut answer = SbiResponse::with_status(201);
+        answer.http.binary_content = req.http.binary_content.clone();
+        answer.http.set_header("Content-Type", "application/json");
+        answer
+            .http
+            .set_header("Location", format!("{REMOTE_NF}/nudm-sdm/v2/x/1"));
+        answer
+    })
+    .await;
+    reset_home(&root);
+    let hiding = nextgcore_seppd::topology::Hiding::new(
+        &["core.example".to_string()],
+        &["10.0.0.0/8".to_string()],
+        &[7; 32],
+        "5gc.mnc070.mcc999.3gppnetwork.org",
+        Some(HOME),
+    )
+    .unwrap();
+    sepp_self().write().unwrap().topology = Some(Arc::new(hiding));
+    let (_sbi, nf) = consumer().await;
+
+    let body = format!(
+        r#"{{"callbackReference":"https://amf1.core.example:7777/cb","other":"http://10.1.2.3/x","theirs":"{REMOTE_NF}/y"}}"#
+    );
+    let mut request = SbiRequest::post(
+        "/nudm-sdm/v2/x/sdm-subscriptions?fqdn=amf1.core.example&u=http%3A%2F%2F10.1.2.3%2F",
+    );
+    request.http.binary_content = Some(body.clone().into_bytes().into());
+    for (name, value) in [
+        ("Content-Type", "application/json"),
+        ("3gpp-Sbi-Target-apiRoot", REMOTE_NF),
+        ("Via", "2.0 SCP-scp1.core.example"),
+        ("User-Agent", "AMF-1234 amf1.core.example"),
+        (
+            "3gpp-Sbi-Binding",
+            "bl=nf-instance; uriprefix=https://amf1.core.example/p",
+        ),
+    ] {
+        request.http.set_header(name, value);
+    }
+    let answer = nf.send_request(request).await.unwrap();
+    assert_eq!(answer.status, 201);
+    assert_eq!(answer.http.binary_content.as_deref(), Some(body.as_bytes()));
+    let location = answer.http.get_header("location").unwrap();
+    assert_eq!(location, &format!("{REMOTE_NF}/nudm-sdm/v2/x/1"));
+
+    let sent = seen.lock().unwrap().pop().expect("the peer SEPP got it");
+    let text = String::from_utf8(sent.http.binary_content.clone().unwrap().to_vec()).unwrap();
+    let query = sent.header.query.clone().unwrap();
+    let all = format!("{:?} {query} {text}", sent.http.headers);
+    for internal in ["core.example", "10.1.2.3", "SCP-", "1234"] {
+        assert!(!all.contains(internal), "{internal} in {all}");
+    }
+    assert!(text.contains(&format!("{REMOTE_NF}/y")), "{text}");
+    assert!(text.contains(":7777/cb"), "{text}");
+    let header = |name| sent.http.get_header(name).map(String::as_str);
+    assert_eq!(header("via"), Some("2.0 SEPP-sepp.home.example"));
+    assert_eq!(header("3gpp-sbi-target-apiroot"), Some(REMOTE_NF));
+
+    // A body that cannot be searched is not sent.
+    let mut request = SbiRequest::post("/nudm-sdm/v2/x/sdm-subscriptions");
+    request.http.binary_content = Some(vec![0x1f, 0x8b].into());
+    request.http.set_header("Content-Encoding", "gzip");
+    request
+        .http
+        .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+    assert_eq!(nf.send_request(request).await.unwrap().status, 415);
+    assert!(seen.lock().unwrap().is_empty(), "not sent");
 }
 
 /// A context in PRINS mode with the peer SEPP.

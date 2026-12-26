@@ -367,25 +367,36 @@ impl Writer {
         body: &[u8],
         is_foreign: &impl Fn(&str) -> bool,
     ) -> Option<(String, Vec<u8>)> {
-        let change = |text: &[u8]| {
-            let mut json: Value = serde_json::from_slice(text).ok()?;
-            (self.rewrite(&mut json, is_foreign) > 0).then(|| json.to_string())
-        };
-        if multipart::is_multipart_related(content_type) {
-            let message = multipart::decode(content_type, body).ok()?;
-            let json = change(message.json?.as_bytes())?;
-            let boundary = multipart::generate_boundary();
-            return Some((
-                multipart::content_type_with_boundary(&boundary),
-                multipart::encode(Some(&json), &message.parts, &boundary),
-            ));
-        }
-        let media_type = content_type.split(';').next()?.trim().to_ascii_lowercase();
-        if !media_type.ends_with("json") {
-            return None;
-        }
-        Some((content_type.to_string(), change(body)?.into_bytes()))
+        change_json(content_type, body, |json| self.rewrite(json, is_foreign))
     }
+}
+
+/// A body of `content_type` with its JSON changed by `change`, which returns how many
+/// changes it made: JSON of any kind, or the JSON part of a `multipart/related` body. `None`
+/// without a change; else the body with its `Content-Type`.
+pub(crate) fn change_json(
+    content_type: &str,
+    body: &[u8],
+    change: impl FnOnce(&mut Value) -> usize,
+) -> Option<(String, Vec<u8>)> {
+    let changed = |text: &[u8]| {
+        let mut json: Value = serde_json::from_slice(text).ok()?;
+        (change(&mut json) > 0).then(|| json.to_string())
+    };
+    if multipart::is_multipart_related(content_type) {
+        let message = multipart::decode(content_type, body).ok()?;
+        let json = changed(message.json?.as_bytes())?;
+        let boundary = multipart::generate_boundary();
+        return Some((
+            multipart::content_type_with_boundary(&boundary),
+            multipart::encode(Some(&json), &message.parts, &boundary),
+        ));
+    }
+    let media_type = content_type.split(';').next()?.trim().to_ascii_lowercase();
+    if !media_type.ends_with("json") {
+        return None;
+    }
+    Some((content_type.to_string(), changed(body)?.into_bytes()))
 }
 
 /// Number of stored mappings (diagnostics and tests).
