@@ -2673,6 +2673,47 @@ async fn a_late_success_for_an_earlier_request_is_released_not_applied() {
     server.forget_ue(ue);
 }
 
+/// #3518: the SMF's reject that comes after the request was answered #90 does not reach the UE
+/// as a second answer, also when the UE has asked again since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_reject_of_the_smf_is_no_second_answer_3518() {
+    let mut server = capturing_ngap_server().await;
+    let (ue, ran) = (35_180_020u64, 351_820);
+    ue_ready_for_sessions(&mut server, ue, ran);
+    let request = [0x2E, 0x05, 0x01, 0xC1, 0xFF, 0xFF];
+    for asked_again in [false, true] {
+        defer_request(&mut server, ue, ran, &request).await;
+        let earlier = server.pending_establishments[&(ue, 5)].generation;
+        server.pending_establishments.remove(&(ue, 5));
+        if asked_again {
+            defer_request(&mut server, ue, ran, &request).await;
+        }
+        let reject = vec![0x2E, 0x05, 0x01, 0xC3, 27];
+        server
+            .apply_establishment_attempt(EstablishmentAttempt {
+                amf_ue_ngap_id: ue,
+                psi: 5,
+                generation: earlier,
+                sst: 1,
+                sd: None,
+                dnn: None,
+                smf: ("127.0.0.1".to_string(), 1),
+                result: Err(crate::sbi_path::SbiError::SmfRefused {
+                    status: 403,
+                    cause: None,
+                    producer: None,
+                    n1: Some(reject),
+                }),
+            })
+            .await
+            .expect("applied");
+        assert!(take_sent_ngap(&mut server).is_empty(), "{asked_again}");
+        let waits = server.pending_establishments.contains_key(&(ue, 5));
+        assert_eq!(waits, asked_again, "the new request goes on");
+    }
+    server.forget_ue(ue);
+}
+
 /// #877 re-review M1: a departed UE's attempt stops holding a permit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::await_holding_lock)]

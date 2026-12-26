@@ -298,7 +298,7 @@ When SMFs are known, none serves the session and the NRF has none that does, the
 | #91 | An SMF serves the slice in the TAI, but none serves the DNN there | does not ask for this DNN and slice again until the back-off timer that comes with it has run out: 32 to 62 seconds, at random, so that the UEs do not all come back at once |
 | #90 | No SMF serves the slice, or none in the TAI | may ask again when it wants to |
 
-A DNN that is not subscribed also gives #91, but without a timer. When an SMF refuses the session, the UE gets the reject of the SMF with its cause.
+A DNN that is not subscribed also gives #91, but without a timer. When an SMF refuses the session, the UE gets the reject of the SMF with its cause, and follows the rules of that cause (TS 24.501 §6.4.1.4). Some last until it is switched off.
 
 When the NRF does not answer, the AMF tries again for up to 12 seconds, as for an SMF that cannot be reached.
 
