@@ -6329,6 +6329,7 @@ impl NgapServer {
                 .await?;
             }
             message_type::REGISTRATION_COMPLETE => {
+                self.forward_sor_acknowledgement(ul_nas.amf_ue_ngap_id, &inner, integrity_verified);
                 self.ue_auth_state.with_mut(ul_nas.amf_ue_ngap_id, |state| {
                     if matches!(
                         state.retx,
@@ -9842,6 +9843,10 @@ impl NgapServer {
         };
         // The Accept has the service area restriction in use.
         state.service_area_owed = false;
+        // TS 33.501 §6.14.2.1 step 11. Behind the other IEs, as in TS 24.501 Table 8.2.7.1.1.
+        let kind = state.amf_ue.registration_type;
+        let emergency = self.is_emergency_registered(amf_ue_ngap_id, kind);
+        plain.extend(crate::steering::accept_ie(&mut state.amf_ue, emergency));
         // #570: the UE radio capability ID, or its deletion indication, for a UE that
         // set the RACS bit (TS 24.501 §5.5.1.2.4). T3550 is armed below in every case.
         let racs_ies = crate::racs::nas_ies_for(
@@ -29203,8 +29208,8 @@ mod tests {
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
     mod no_security_context_tests;
     mod off_task_smf_tests;
-    /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod operator_barring_tests;
+    /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod plain_5gmm_gate_tests;
     mod policy_end_tests;
     mod poll_wake_tests;
@@ -29226,6 +29231,8 @@ mod tests {
     /// #2793, #2794, #2815: the slices of a registration and of its PDU sessions.
     mod slice_selection_tests;
     mod smf_selection_tests;
+    /// #3494: steering of roaming through the AMF.
+    mod steering_tests;
     mod transfer_verification_tests;
     mod ue_connection_tests;
     mod ue_context_modification_tests;

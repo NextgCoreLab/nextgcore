@@ -279,6 +279,15 @@ The AMF acts on `odbPacketServices` of the UE's Access and Mobility Subscription
 
 A UE that has a PDU session for emergency services, or is registered for them, is not deregistered by the network, for whatever reason. Its other PDU sessions are released (TS 23.502 §4.2.2.3.3). The AMF does not deregister it later when the emergency session ends. A bar then refuses its next registration update.
 
+## Steering of roaming
+
+When the UDM gives `sorInfo` with the Access and Mobility Subscription data of a registration, the AMF sends it to the UE in the REGISTRATION ACCEPT and passes the acknowledgement of the UE on to the UDM (TS 33.501 §6.14.2.1, #3494). The AMF has no setting for it and does not judge the content.
+
+- Information that cannot be coded is left out with a warning, and the registration goes on. `sorCmci` and the SNPN lists are sent only in a whole `sorTransparentContainer`.
+- A UE that is registered for emergency services only gets none.
+- An acknowledgement that the UDM does not take is tried again, for 5 minutes at most. A restart of the AMF drops one that it still waits for.
+- Not supported yet: information that comes while the UE is registered, and the UE parameters update (`upuInfo`).
+
 ## Location services
 
 - **Reaching a UE (#2827, #2828).** `Namf_MT` EnableUEReachability, and `Namf_Location` ProvideLocationInfo with `reqCurrentLoc`, page a CM-IDLE UE and answer when it is back, or when the paging has ended (25 s with the default T3513, 30 s at most). Requests for one UE at the same time share the page. EnableUEReachability answers 504 `UE_NOT_RESPONDING` when the UE does not come back, and `UE_NOT_REACHABLE` when it cannot be paged. ProvideLocationInfo then gives the last known location with `currentLoc: false`, as it does for a CM-CONNECTED UE: the AMF does not ask the gNB for a location (#2684).

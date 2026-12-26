@@ -83,6 +83,7 @@ pub mod test_support; // Shared test helpers (NOT cfg(test): other crates' tests
 pub mod throttle; // less traffic to a producer that answers 503 or 429 (#2922)
 pub mod tls;
 pub mod types; // Event-driven pub-sub (B6.1)
+pub mod ue_containers; // the SOR and UPU containers, shared by ausfd and amfd (#3494)
 pub mod uri_encode; // Percent-encoding for URI queries and form bodies (issue #101)
 pub mod user_consent; // the user consent at the UDM, read and followed (#2893, #2906)
 
