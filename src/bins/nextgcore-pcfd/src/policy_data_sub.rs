@@ -11,7 +11,13 @@
 //! A UDR group has the data of a specific set of SUPIs (TS 23.501 §3.1), and a UDR tells only of
 //! what it has. So there is one subscription in each UDR group that the NRF lists, and the UDRs
 //! of a group share it. UDRs that name no group are taken together when they have the same
-//! ranges of subscribers, or none ([`pcf_discover_udrs`]).
+//! ranges of subscribers, or none ([`pcf_discover_udrs`]). A UDR whose data sets do not have the
+//! policy data of UEs gets none.
+//!
+//! Two parts can have the same subscribers: two groups with the same ranges, or a group next to
+//! a UDR for everybody. Both UDRs may then tell of a change. The second notification does no
+//! harm: for each the PCF reads the policy data again, and tells the SMF, AMF or UE only of what
+//! is new to it. At worst, with both at the same time, they get the same decision twice.
 //!
 //! # What the maintainer does
 //!
@@ -38,9 +44,10 @@
 //! That one has the subscription too, or says with a 404 that a new one is needed. A UDR that got
 //! the request and gave no answer is not gone.
 //!
-//! How the subscribers are divided the PCF asks the NRF itself. With several groups the request
-//! names a UDR of the group to the SCP. If the NRF does not answer the PCF, or lists one group,
-//! the SCP chooses.
+//! How the subscribers are divided the PCF asks the NRF itself. With several groups, or when some
+//! UDRs have no policy data, the request names a UDR of the group to the SCP. If the NRF does not
+//! answer the PCF, or lists one group and nothing else, the SCP chooses. A subscription follows
+//! this: when one group is left, any UDR may answer for it again.
 //!
 //! # Off every request path
 //!
@@ -76,7 +83,7 @@ use tokio::time::Instant;
 
 use crate::sbi_path::{
     pcf_discover_udrs, policy_data_notify_uri, policy_data_subscription_body, udr_send,
-    uri_path_only, ListedUdr,
+    uri_path_only, ListedUdr, ListedUdrs,
 };
 
 /// The first pause after a failed subscribe attempt.
@@ -119,19 +126,24 @@ impl Target {
         }
     }
 
+    /// The UDR with this NF instance ID, for which the SCP is asked.
+    fn named(id: String) -> Self {
+        let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
+        Self {
+            udr: Producer::Delegated(wanted.with(Factor::TargetNfInstanceId, id.clone())),
+            nf_instance_id: Some(id),
+        }
+    }
+
     /// `udr`, for which the SCP is asked if it does the discovery.
     fn at(udr: &ListedUdr, delegated: bool) -> Self {
-        let nf_instance_id = udr.nf_instance_id.clone();
-        let udr = if delegated {
-            let id = nf_instance_id.clone().unwrap_or_default();
-            let wanted = Wanted::new(NfType::Udr, SbiServiceType::NudrDr);
-            Producer::Delegated(wanted.with(Factor::TargetNfInstanceId, id))
-        } else {
-            udr.ep.clone().into()
-        };
-        Self {
-            udr,
-            nf_instance_id,
+        match &udr.nf_instance_id {
+            Some(id) if delegated => Self::named(id.clone()),
+            None if delegated => Self::any(),
+            id => Self {
+                udr: udr.ep.clone().into(),
+                nf_instance_id: id.clone(),
+            },
         }
     }
 }
@@ -512,12 +524,12 @@ async fn keep_one(
 /// registered any more, and check the others. An error says what could not be done now.
 pub async fn look(stopping: &Stopping) -> Result<(), String> {
     let delegated = delegates();
-    let groups = match pcf_discover_udrs(DISCOVERY_TIMEOUT).await {
-        Ok(groups) => groups,
+    let ListedUdrs { groups, others } = match pcf_discover_udrs(DISCOVERY_TIMEOUT).await {
+        Ok(listed) => listed,
         // The SCP can find a UDR without this answer.
         Err(why) if delegated => {
             log::debug!("policy-data subscription: UDR discovery failed: {why}");
-            Vec::new()
+            ListedUdrs::default()
         }
         Err(why) => return Err(format!("UDR discovery failed: {why}")),
     };
@@ -526,11 +538,11 @@ pub async fn look(stopping: &Stopping) -> Result<(), String> {
     }
     let mut unmatched = held();
     let mut work: Vec<BoxedWork> = Vec::new();
-    // With one group, the SCP may choose the UDR, and any of them has the subscription.
-    let any = delegated && groups.len() <= 1 && unmatched.len() <= 1;
-    if groups.is_empty() || any {
+    // With one group and nothing else, the SCP may choose the UDR.
+    let any = delegated && groups.len() <= 1 && !others;
+    if groups.is_empty() {
         // Nothing says that a UDR is gone.
-        let target = || delegated.then(Target::any);
+        let target = || any.then(Target::any);
         if unmatched.is_empty() {
             work.push(Box::pin(keep_one(None, target(), stopping.clone())));
         }
@@ -540,22 +552,39 @@ pub async fn look(stopping: &Stopping) -> Result<(), String> {
         return all_of(work).await;
     }
     for group in &groups {
-        let target = group.first().map(|udr| Target::at(udr, delegated));
+        let target = match any {
+            true => Some(Target::any()),
+            false => group.first().map(|udr| Target::at(udr, delegated)),
+        };
         let found = unmatched
             .iter()
             .enumerate()
-            .find_map(|(at, sub)| Some((at, sub.udr_in(group, delegated)?)));
+            .find_map(|(at, sub)| Some((at, Some(sub.udr_in(group, delegated)?))));
+        // The SCP did not say which UDR it found. With one group it is one of that.
+        let not_said = |sub: &Subscription| any && sub.target.nf_instance_id.is_none();
+        let found = found.or_else(|| Some((unmatched.iter().position(not_said)?, None)));
         let kept = found.map(|(at, udr)| {
             let mut sub = unmatched.swap_remove(at);
-            // Not any UDR any more, when the SCP looks for it anew.
-            sub.target = Target::at(udr, delegated);
+            // What the SCP looks for when it does not reach the UDR.
+            let id = sub.target.nf_instance_id.take();
+            sub.target = match udr {
+                Some(udr) if !any => Target::at(udr, delegated),
+                _ => Target {
+                    nf_instance_id: udr.and_then(|udr| udr.nf_instance_id.clone()).or(id),
+                    ..Target::any()
+                },
+            };
             update(&sub);
             sub
         });
         work.push(Box::pin(keep_one(kept, target, stopping.clone())));
     }
     // First the ends: a UDR that is still up sends no second copy of a notification.
-    let ends = unmatched.into_iter().map(|sub| -> BoxedWork {
+    let ends = unmatched.into_iter().map(|mut sub| -> BoxedWork {
+        // The same resource at a UDR of another group is not this subscription.
+        if let (true, Some(id)) = (delegated, sub.target.nf_instance_id.clone()) {
+            sub.target = Target::named(id);
+        }
         Box::pin(async move {
             log::warn!(
                 "the UDR of a policy-data subscription is no longer registered for it; the \

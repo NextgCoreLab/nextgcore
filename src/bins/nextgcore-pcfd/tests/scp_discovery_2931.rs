@@ -382,13 +382,73 @@ async fn each_group_is_named_to_the_scp(scp: &Peer, nrf: &Peer) {
     nrf.answers([]);
     scp.answers([from_udr(200), from_udr(200)]);
     assert_eq!(look(&running).await, Ok(()));
-    assert_eq!(held().len(), 2);
+    let all = held();
+    assert_eq!(all.len(), 2);
+    let first_one = all.iter().find(|sub| sub.resource == kept.resource);
+    scp.answers([udr_is_down(), from_udr(200)]);
+    let looked = audit(first_one.expect("still held")).await;
+    assert_eq!(looked, Check::Held(None));
+    let still_named = [line("GET", None), line("GET", Some(UDR_ID))];
+    assert_eq!(named(), still_named, "nor that one is left");
 
-    // One group is left.
+    // One group is left. Its UDR goes too, and any other UDR of the group may answer.
     nrf.answers([found(vec![second()])]);
-    scp.answers([from_udr(204), from_udr(200)]);
+    scp.answers([from_udr(204), udr_is_down(), from_udr(200)]);
     assert_eq!(look(&running).await, Ok(()));
-    assert_eq!(named(), [line("DELETE", None), line("GET", None)]);
+    let to_any = [line("DELETE", None), line("GET", None), line("GET", None)];
+    assert_eq!(named(), to_any);
+    let second_one = held().pop().expect("that of the second");
+    assert_eq!(held().len(), 1);
+
+    // Only the other group is listed now. The old UDR may still answer, but not for it. When it
+    // does not, no UDR of the other group is asked to delete it.
+    let of_the_first = || created("9");
+    nrf.answers([found(vec![first()])]);
+    scp.answers([udr_is_down(), no_udr(), of_the_first()]);
+    assert_eq!(look(&running).await, Ok(()));
+    let anew = [
+        line("DELETE", None),
+        line("DELETE", Some(other_id)),
+        line("POST", None),
+    ];
+    assert_eq!(named(), anew);
+    let first_one = held().pop().expect("a new one");
+    assert_eq!(held().len(), 1);
+    assert!(!first_one
+        .notify_token
+        .matches(second_one.notify_token.as_str()));
+
+    // A UDR without policy data gets no subscription, and the SCP may not choose it.
+    let mut without = second();
+    without["udrInfo"]["supportedDataSets"] = serde_json::json!(["SUBSCRIPTION"]);
+    nrf.answers([found(vec![first(), without.clone()])]);
+    scp.answers([udr_is_down(), from_udr(404), of_the_first()]);
+    assert_eq!(look(&running).await, Ok(()));
+    let at_the_first = [
+        line("GET", None),
+        line("GET", Some(UDR_ID)),
+        line("POST", Some(UDR_ID)),
+    ];
+    assert_eq!(named(), at_the_first);
+    assert_eq!(held().len(), 1);
+    scp.answers([from_udr(204)]);
+    unsubscribe().await;
+    nrf.answers([found(vec![without])]);
+    scp.answers([]);
+    assert!(look(&running).await.is_err(), "no UDR has policies");
+    assert!(named().is_empty());
+
+    // The SCP does not say which UDR it found: with one group it is one of that.
+    let not_said = || {
+        SbiResponse::with_status(201)
+            .with_header("Location", format!("{SUBSCRIPTIONS}/10"))
+            .with_body("{}", "application/json")
+    };
+    nrf.answers([found(vec![first()]), found(vec![first()])]);
+    scp.answers([not_said(), SbiResponse::with_status(200)]);
+    assert_eq!(look(&running).await, Ok(()));
+    assert_eq!(look(&running).await, Ok(()));
+    assert_eq!(named(), [line("POST", None), line("GET", None)]);
     assert_eq!(held().len(), 1);
     scp.answers([from_udr(204)]);
     unsubscribe().await;

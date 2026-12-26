@@ -2104,12 +2104,19 @@ impl FoundUdr {
         }
     }
 
-    /// Whose data the UDR has: its UDR groups (TS 29.510 `UdrInfo`), or its ranges where it
-    /// names no group. Empty for one that serves everybody.
-    fn whose_data(&self) -> BTreeSet<String> {
+    /// Whose policy data the UDR has: its UDR groups (TS 29.510 `UdrInfo`), or its ranges where
+    /// it names no group. Empty for one that serves everybody. `None` when it has other data
+    /// only: "If not provided, the UDR supports all data sets."
+    fn whose_policy_data(&self) -> Option<BTreeSet<String>> {
         use nextgcore_sbi::subscriber::{list, subscriber_infos, GPSI_RANGES, SUPI_RANGES};
         let Serves::Profile(Some(profile)) = &self.serves else {
-            return BTreeSet::new();
+            return Some(BTreeSet::new());
+        };
+        let has_policies = |info: &&serde_json::Value| {
+            list(info, "supportedDataSets").is_none_or(|sets| {
+                let of_ues = |set: &serde_json::Value| set == "POLICY" || set == "P_UE";
+                sets.iter().any(of_ues)
+            })
         };
         let of_entry = |info: &serde_json::Value| {
             if let Some(group) = info.get("groupId").and_then(|v| v.as_str()) {
@@ -2126,10 +2133,9 @@ impl FoundUdr {
                 })
                 .collect()
         };
-        subscriber_infos(profile)
-            .into_iter()
-            .flat_map(of_entry)
-            .collect()
+        let all = subscriber_infos(profile);
+        let with: Vec<_> = all.iter().copied().filter(has_policies).collect();
+        (all.is_empty() || !with.is_empty()).then(|| with.into_iter().flat_map(of_entry).collect())
     }
 }
 
@@ -2207,23 +2213,35 @@ pub struct ListedUdr {
     pub ep: DiscoveredEndpoint,
 }
 
-/// The UDRs with `nudr-dr` that the NRF lists, those with the data of the same subscribers
-/// together (#3529), in an order that does not depend on that of the NRF. They are remembered
-/// for the create path (#1621 review M1 and round 2).
+/// The UDRs that the NRF listed, by what they have.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListedUdrs {
+    /// Those with the policy data of UEs, the ones for the same subscribers together (#3529).
+    pub groups: Vec<Vec<ListedUdr>>,
+    /// There are others, without policy data of UEs.
+    pub others: bool,
+}
+
+/// The UDRs with `nudr-dr` that the NRF lists, in an order that does not depend on that of the
+/// NRF. They are remembered for the create path (#1621 review M1 and round 2).
 ///
 /// The discovery is bounded by `within`: the shared NRF client waits 30 s for an answer, longer
 /// than the caller can afford (#1458 review).
-pub async fn pcf_discover_udrs(within: std::time::Duration) -> Result<Vec<Vec<ListedUdr>>, String> {
+pub async fn pcf_discover_udrs(within: std::time::Duration) -> Result<ListedUdrs, String> {
     let nrf_uri = global_context().get_nrf_uri().await;
     let json = tokio::time::timeout(within, nrf_search("UDR", "nudr-dr"))
         .await
         .map_err(|_| format!("NRF discovery did not answer within {within:?}"))??;
     let (Some(nrf_uri), Some(json)) = (nrf_uri, json) else {
-        return Ok(Vec::new());
+        return Ok(ListedUdrs::default());
     };
     let mut groups: Vec<(BTreeSet<String>, Vec<ListedUdr>)> = Vec::new();
+    let mut others = false;
     for udr in note_udr_search(&nrf_uri, &json) {
-        let data = udr.whose_data();
+        let Some(data) = udr.whose_policy_data() else {
+            others = true;
+            continue;
+        };
         let udr = ListedUdr {
             nf_instance_id: udr.nf_instance_id,
             ep: udr.ep,
@@ -2233,7 +2251,8 @@ pub async fn pcf_discover_udrs(within: std::time::Duration) -> Result<Vec<Vec<Li
             None => groups.push((data, vec![udr])),
         }
     }
-    Ok(groups.into_iter().map(|(_, udrs)| udrs).collect())
+    let groups = groups.into_iter().map(|(_, udrs)| udrs).collect();
+    Ok(ListedUdrs { groups, others })
 }
 
 /// Build a bounded-timeout SBI client for a discovered endpoint. Attaches an
@@ -3780,14 +3799,25 @@ mod tests {
             for (name, value) in info.as_object().expect("an object") {
                 udr[name] = value.clone();
             }
-            listed_udrs(&json!({ "nfInstances": [udr] }))[0].whose_data()
+            listed_udrs(&json!({ "nfInstances": [udr] }))[0].whose_policy_data()
         };
         let range = |start: &str, end: &str| json!({"start": start, "end": end});
         let supis = |ranges: serde_json::Value| of(json!({"udrInfo": {"supiRanges": ranges}}));
         let (low, high) = (range("1", "4"), range("5", "8"));
 
         let everybody = of(json!({}));
-        assert!(everybody.is_empty());
+        assert_eq!(everybody, Some(BTreeSet::new()));
+        // Only what it has policies of counts.
+        let sets = |sets: &[&str]| json!({"groupId": "g1", "supportedDataSets": sets});
+        for other in [&["SUBSCRIPTION"][..], &["APPLICATION", "P_BDT"]] {
+            assert_eq!(of(json!({"udrInfo": sets(other)})), None, "{other:?}");
+            let two = json!({"udrInfo": sets(other), "udrInfoList": {"1": {"groupId": "g2"}}});
+            assert_eq!(of(two), of(json!({"udrInfo": {"groupId": "g2"}})));
+        }
+        for policy in [&[][..], &["POLICY"], &["SUBSCRIPTION", "P_UE"]] {
+            let g1 = of(json!({"udrInfo": {"groupId": "g1"}}));
+            assert_eq!(of(json!({"udrInfo": sets(policy)})), g1, "{policy:?}");
+        }
         for info in [
             json!({}),
             json!({"supiRanges": []}),

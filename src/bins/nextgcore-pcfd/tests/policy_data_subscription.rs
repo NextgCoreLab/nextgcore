@@ -982,3 +982,33 @@ async fn a_udr_that_refuses_a_renewal_gets_few_requests_3529() {
     assert_eq!(notify(&old).await, 404, "the token of the one that is over");
     udr.server.stop().await.ok();
 }
+
+/// #3529: a UDR that has no policy data gets no subscription, and does not keep the others from
+/// being complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_udr_without_policy_data_gets_no_subscription_3529() {
+    let nrf = Nrf::start().await;
+    let (a, b) = (Udr::start(None).await, Udr::start(None).await);
+    let with_sets = |id: &str, sets: &[&str]| {
+        let mut info = group(id);
+        info["supportedDataSets"] = serde_json::json!(sets);
+        info
+    };
+    nrf.register_divided(&[
+        (&a, with_sets("g1", &["SUBSCRIPTION"])),
+        (&b, with_sets("g2", &["SUBSCRIPTION", "POLICY"])),
+    ]);
+    let _pcfd = spawn_pcfd("sets", &nrf, Some(1)).await;
+    eventually(Duration::from_secs(30), "the one with policies", || {
+        posts(&[&a, &b]) == [0, 1]
+    })
+    .await;
+    let seen = nrf.udr_discoveries();
+    eventually(Duration::from_secs(20), "three more looks", || {
+        nrf.udr_discoveries() >= seen + 3
+    })
+    .await;
+    assert_eq!(posts(&[&a, &b]), [0, 1]);
+    a.server.stop().await.ok();
+    b.server.stop().await.ok();
+}
