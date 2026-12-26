@@ -2171,10 +2171,6 @@ impl crate::ue_store::UeIdentity for UeNasContext {
         &mut self.amf_ue
     }
 
-    fn ran_ue_ngap_id(&self) -> u32 {
-        self.ran_ue_ngap_id
-    }
-
     fn is_provisional(&self) -> bool {
         self.pending_idle_move.is_some()
     }
@@ -5141,6 +5137,16 @@ impl NgapServer {
         Ok(())
     }
 
+    /// The UE-associated connections of the gNB on `association_id`: the AMF and RAN UE NGAP
+    /// ID of each. A UE in CM-IDLE has none (TS 23.501 §5.3.3.2.2), and its record keeps the
+    /// IDs of the last one, which the gNB can have given to another UE since.
+    fn connections_of(&self, association_id: u64) -> Vec<(u64, u32)> {
+        self.ue_auth_state.read_matching(|state| {
+            (state.association_id == association_id && !state.is_cm_idle())
+                .then_some(state.ran_ue_ngap_id)
+        })
+    }
+
     /// The UEs of the UE-associated connections that `items` name, only those of
     /// `association_id`: a gNB cannot name another gNB's UE. An item with both ids must match
     /// both.
@@ -5150,9 +5156,7 @@ impl NgapServer {
         items: &[crate::ngap_types::UeAssociatedLogicalNgConnectionItem],
         what: &str,
     ) -> Vec<u64> {
-        let on_this_gnb: Vec<(u64, u32)> = self.ue_auth_state.read_matching(|state| {
-            (state.association_id == association_id).then_some(state.ran_ue_ngap_id)
-        });
+        let on_this_gnb = self.connections_of(association_id);
         items
             .iter()
             .filter_map(|item| {
@@ -26299,10 +26303,9 @@ impl NgapServer {
             // on THIS association, so its PDUs stay on the one stream §7 asks for. With
             // two streams there is only stream 1, so the lookup is skipped.
             crate::ngap_asn1::UeAssociation::Ran(ran) if outbound > 2 => self
-                .ue_auth_state
-                .snapshot()
+                .connections_of(association_id)
                 .into_iter()
-                .find(|(_, s)| s.association_id == association_id && s.ran_ue_ngap_id == ran)
+                .find(|(_, ran_ue_ngap_id)| *ran_ue_ngap_id == ran)
                 .map(|(amf_ue_ngap_id, _)| amf_ue_ngap_id)
                 .unwrap_or(u64::from(ran)),
             crate::ngap_asn1::UeAssociation::Ran(ran) => u64::from(ran),
