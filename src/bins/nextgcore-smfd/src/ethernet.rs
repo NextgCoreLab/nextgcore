@@ -959,7 +959,7 @@ async fn report(r: &str) {
                 crate::apply_pcf_update_answer(r, answer, "MAC address report").await;
                 wait = FIRST_WAIT;
             }
-            Err(policy::PolicyError::Rejected { status, .. }) if status < 500 && status != 429 => {
+            Err(policy::PolicyError::Rejected { status, .. }) if status < 500 => {
                 with_reports(r, |reports, _| reports.settled(&change));
                 log::warn!(
                     "ref={r}: the PCF refused a change of the MAC addresses, which is not \

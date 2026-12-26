@@ -249,6 +249,10 @@ fn a_flow_that_cannot_be_enforced_is_refused_3509() {
             .unwrap()
     };
     assert!(flow(json!(["0009", "0007"])).is_ok());
+    let alone = flow(json!(["", "0007"])).unwrap();
+    let ethertype = tlv(136, &[8, 0]);
+    let filter = [ethertype, tlv(135, &[7, 0, 7])].concat();
+    assert_eq!(s_tags.filters(&alone, false), [filter]);
     assert!(flow(json!(["0009", "0008"])).is_err());
 }
 

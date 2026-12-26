@@ -497,16 +497,20 @@ struct Pcf {
     server: nextgcore_sbi::server::SbiServer,
     updates: Arc<std::sync::Mutex<Vec<Value>>>,
     answers: Arc<std::sync::Mutex<Vec<u16>>>,
+    decision: Arc<std::sync::Mutex<Value>>,
 }
 
 impl Pcf {
     async fn new(created: Value) -> Self {
         let updates: Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
         let answers: Arc<std::sync::Mutex<Vec<u16>>> = Default::default();
-        let (seen, next) = (updates.clone(), answers.clone());
+        let decision = Arc::new(std::sync::Mutex::new(json!({})));
+        let (seen, next, decides) = (updates.clone(), answers.clone(), decision.clone());
         let (server, addr) =
             nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
                 let (seen, next, created) = (seen.clone(), next.clone(), created.clone());
+                let body = decides.lock().unwrap().to_string();
+                let answer = SbiResponse::with_status(200).with_body(body, "application/json");
                 async move {
                     let body = req.http.content.as_deref().unwrap_or("null");
                     let json = "application/json";
@@ -522,7 +526,10 @@ impl Pcf {
                     seen.lock()
                         .unwrap()
                         .push(serde_json::from_str(body).unwrap());
-                    SbiResponse::with_status(status).with_body("{}", json)
+                    match status {
+                        200 => answer,
+                        _ => SbiResponse::with_status(status).with_body("{}", json),
+                    }
                 }
             })
             .await;
@@ -531,6 +538,7 @@ impl Pcf {
             server,
             updates,
             answers,
+            decision,
         }
     }
 
@@ -610,22 +618,57 @@ async fn the_pcf_hears_of_the_mac_addresses_3509() {
     crate::ethernet::on_session_report(seid + 1, &usage_report(2, &[reported(IN_USE, &[b], None)]));
     asks(json!(["UE_MAC_CH"])).await;
     assert_eq!(pcf.gets(1).await, [told(first, None)]);
-    // A 503 is sent again, a 400 is not.
-    *pcf.answers.lock().unwrap() = vec![503];
+    // A 500 is sent again, more often than one try to send it does.
+    *pcf.answers.lock().unwrap() = vec![500; 5];
     sees(IN_USE, &[a, b]);
-    let new = told(second, None);
-    assert_eq!(pcf.gets(2).await, [new.clone(), new]);
+    assert_eq!(pcf.gets(6).await, vec![told(second, None); 6]);
+    // A 400 is not: the next that the PCF hears is that the address is in use again.
     *pcf.answers.lock().unwrap() = vec![400];
     sees(GONE, &[b]);
     assert_eq!(pcf.gets(1).await, [told(None, second)]);
-    // No longer asked for, and then again: all that are in use.
-    asks(json!([])).await;
     sees(IN_USE, &[b]);
+    assert_eq!(pcf.gets(1).await, [told(second, None)]);
+    let both_told = || async {
+        until("both are told", || {
+            let binding = contexts_of(supi).remove(0).1;
+            let stored = serde_json::to_value(&binding).unwrap();
+            stored["ethernet"]["reports"]["told"]
+                .as_array()
+                .unwrap()
+                .len()
+                == 2
+        })
+        .await
+    };
+    both_told().await;
+    // No longer asked for, and then again: all that are in use.
+    let hears_of_both = |mut all: Vec<Value>| {
+        all.sort_by_key(|u| u["ueMac"].to_string());
+        assert_eq!(all, [told(first, None), told(second, None)]);
+    };
+    asks(json!([])).await;
     side_effects_settled().await;
     asks(json!(["UE_MAC_CH"])).await;
-    let mut all = pcf.gets(2).await;
-    all.sort_by_key(|u| u["ueMac"].to_string());
-    assert_eq!(all, [told(first, None), told(second, None)]);
+    hears_of_both(pcf.gets(2).await);
+    both_told().await;
+    // The same when it asks in its answer to a change of the subscription.
+    asks(json!([])).await;
+    side_effects_settled().await;
+    let (udm, _, answer, _) = udm_answering().await;
+    let ambr = json!({ "sessionAmbr": { "uplink": "7 Mbps", "downlink": "8 Mbps" } });
+    *answer.lock().unwrap() = configured("internet", ambr);
+    *pcf.decision.lock().unwrap() = json!({ "policyCtrlReqTriggers": ["UE_MAC_CH"] });
+    let changed = SbiRequest::post("/").with_body(r#"{"notifyItems":[]}"#, "application/json");
+    assert_eq!(
+        handle_sdm_notification(&reference, &changed).await.status,
+        204
+    );
+    let mut all = pcf.gets(3).await;
+    assert_eq!(
+        all.remove(0)["repPolicyCtrlReqTriggers"],
+        json!(["SE_AMBR_CH"])
+    );
+    hears_of_both(all);
 
     // The state file has them: what the PCF did not hear before a restart, it hears after it.
     let change = |edit: &dyn Fn(&mut Value)| {
@@ -637,16 +680,7 @@ async fn the_pcf_hears_of_the_mac_addresses_3509() {
         edit(&mut stored["ethernet"]["reports"]);
         *b = serde_json::from_value(stored).unwrap();
     };
-    until("both are told", || {
-        let binding = contexts_of(supi).remove(0).1;
-        let stored = serde_json::to_value(&binding).unwrap();
-        stored["ethernet"]["reports"]["told"]
-            .as_array()
-            .unwrap()
-            .len()
-            == 2
-    })
-    .await;
+    both_told().await;
     change(&|_| ());
     crate::ethernet::restored();
     side_effects_settled().await;
@@ -665,6 +699,7 @@ async fn the_pcf_hears_of_the_mac_addresses_3509() {
     assert_eq!(lines, Vec::<String>::new());
     std::env::remove_var("PCF_URI");
     pcf.server.stop().await.ok();
+    udm.stop().await.ok();
 }
 
 /// A PCC rule with a flow of frames.
