@@ -11,6 +11,7 @@ use source_scan::{functions, functions_of_the_nfs, functions_under};
 /// File, function, and why it asks the NRF.
 const QUERIES: &[(&str, &str, &str)] = &[
     ("amfd/mbs_distribution.rs", "mbsmfs", NOT_YET),
+    ("amfd/peer_amf.rs", "amf_profile", "looks at the profile of an AMF that has the keys of a UE"),
     ("amfd/sbi_path.rs", "amf_nrf_discover_qualified_at", NOT_YET),
     ("amfd/sbi_path.rs", "discover_smf_by_pgw", "the SMF that has the PDN connection of a UE"),
     ("amfd/sbi_path.rs", "peer_amf_from_nrf", "the AMF of a GUAMI, which has the UE context"),
