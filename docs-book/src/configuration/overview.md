@@ -128,8 +128,7 @@ NEXTGCORE_SBI_SCP=https://scp1:7777,https://scp2:7777
 ```
 
 - The NF still discovers and selects the producer, and requests the token for it. It names the producer
-  to the SCP in `3gpp-Sbi-Target-apiRoot`. Discovery delegated to the SCP (model D) is not supported by
-  the NFs yet; `nextgcore-scpd` serves both models.
+  to the SCP in `3gpp-Sbi-Target-apiRoot`. See [below](#discovery-by-the-scp) for the other way.
 - The scheme must be the one of the [SBI profile](#sbi-security-profile-issue-63): `https` under
   `production`. With a value that cannot be used an NF does not start, and it never goes past the SCP:
   when none can be connected to, the request fails.
@@ -142,6 +141,22 @@ NEXTGCORE_SBI_SCP=https://scp1:7777,https://scp2:7777
 - Requests to the NRF go there directly. So do those of the NRF, the SCP and the SEPP, and those to an
   AF or an edge application server outside the core.
 - Producers see the SCP's certificate, and take the consumer from its access token.
+
+### Discovery by the SCP
+
+`NEXTGCORE_SBI_SCP_DISCOVERY=scp` leaves the discovery and the selection of a producer to the SCP (TS 23.501
+Annex E, model D). It needs `NEXTGCORE_SBI_SCP`. Not set, the default, each NF discovers itself. With any
+other value, or without an SCP, an NF does not start. **No NF makes use of it yet:** the setting is checked,
+and all requests are still sent as described above. The NFs follow one by one.
+
+- The request names no producer. It has what the SCP needs to find one, in `3gpp-Sbi-Discovery-*`: the NF type
+  and the service, what else decides on the producer, and who asks.
+- The NF requests no access token. The SCP requests it for the NF, and for that the request has the scope
+  (`3gpp-Sbi-Access-Scope`) and an assertion that the NF signs (`3gpp-Sbi-Client-Credentials`, TS 33.501
+  §13.4.1.3.2), valid for 60 seconds. Under `production` an NF does not start without the key for it,
+  `NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE`; the NRF, SCP and SEPP need none.
+- The SCP selects another producer when one cannot be reached, and sends less to an overloaded one. The NF
+  does not try again. It tells an error of the SCP, such as "no producer", from an answer of the producer.
 
 ### Redirects between NFs
 

@@ -30,6 +30,12 @@ pub enum SbiError {
     #[error("the SCP does not reach the producer: {0}")]
     TargetNotReached(String),
 
+    /// The SCP that was to find a producer found none: 400 `NF_DISCOVERY_FAILURE` (TS 29.500
+    /// §6.10.3.2). It is what an empty result of a discovery of this NF is, and says nothing
+    /// of a resource.
+    #[error("no producer: {0}")]
+    NoProducer(String),
+
     /// The request was handed to the peer and the exchange then failed: the
     /// stream or connection was reset, or the response was cut off. The peer may
     /// have processed the request, so it is not resent to another producer, and it

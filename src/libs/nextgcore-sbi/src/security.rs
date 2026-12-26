@@ -360,6 +360,7 @@ pub fn apply_sbi_security_policy(
     nrf_uri: &str,
 ) -> SbiResult<crate::server::SbiServerConfig> {
     crate::scp::check_configured().map_err(SbiError::ServerError)?;
+    crate::delegated::check_configured(nf_type, profile).map_err(SbiError::ServerError)?;
     if profile == SbiProfile::Dev {
         log::warn!(
             "SBI security profile is DEV ({SBI_PROFILE_ENV}): serving cleartext h2c with \

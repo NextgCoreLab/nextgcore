@@ -47,6 +47,7 @@ pub mod cert_reload; // a listener uses renewed TLS files without a restart (#29
 pub mod constants;
 pub mod context;
 pub mod datetime; // TS 29.571 DateTime <-> epoch seconds (issue #94)
+pub mod delegated; // the SCP discovers the producer for this NF (#2931)
 pub mod error;
 pub mod gad; // TS 29.572 GAD shapes and typed velocity, shared by lmfd and senfd (nextgsim#469)
 #[cfg(feature = "6g-extensions")]

@@ -1,5 +1,6 @@
 //! The SBI client of an NF that sends its requests through this SCP (`NEXTGCORE_SBI_SCP`,
-//! #2931), against the real router. The producers are on the loopback.
+//! #2931), against the real router, with and without `NEXTGCORE_SBI_SCP_DISCOVERY`. The
+//! producers are on the loopback.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -7,15 +8,17 @@ use std::time::Duration;
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
+use nextgcore_sbi::delegated::{Factor, Wanted};
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::oauth::OAuth2Client;
 use nextgcore_sbi::scp::Scps;
 use nextgcore_sbi::security::SbiProfile;
 use nextgcore_sbi::test_support::down_port;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::next_hop_tests::{scp, Peer};
+use crate::next_hop_tests::{scp, udm, Peer};
 use crate::proxy::{ScpProxy, ScpProxyConfig};
 
 const CONTEXTS: &str = "/nsmf-pdusession/v1/sm-contexts";
@@ -217,4 +220,158 @@ fn of_method(method: &str, uri: &str) -> SbiRequest {
     let mut request = SbiRequest::get(uri);
     request.header.method = method.to_string();
     request
+}
+
+// ----------------------------------------------------------------------------
+// Delegated discovery
+// ----------------------------------------------------------------------------
+
+const AMF: &str = "0a000000-0000-4000-8000-000000000001";
+const REGISTRATIONS: &str = "/nudm-uecm/v1/registrations";
+
+/// The requests that an NRF got, and the SCP that asks it.
+struct Net {
+    scp: (nextgcore_sbi::server::SbiServer, u16),
+    _nrf: nextgcore_sbi::server::SbiServer,
+    at_nrf: Arc<std::sync::Mutex<Vec<SbiRequest>>>,
+}
+
+impl Net {
+    /// The NRF knows the UDMs on these ports, and gives a token.
+    async fn with_udms(ports: &[u16]) -> Self {
+        let profile = |(n, port): (usize, &u16)| {
+            let more = serde_json::json!({"nfInstanceId": format!("udm-{n}"), "priority": n});
+            udm(*port, more)
+        };
+        let udms: Vec<_> = ports.iter().enumerate().map(profile).collect();
+        let found = serde_json::json!({"validityPeriod": 60, "nfInstances": udms}).to_string();
+        let token = serde_json::json!({
+            "access_token": "for-the-amf", "token_type": "Bearer", "expires_in": 300
+        })
+        .to_string();
+        let at_nrf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = at_nrf.clone();
+        let (nrf, port) = crate::next_hop_tests::serve(move |request: SbiRequest| {
+            let body = match request.header.uri.as_str() {
+                "/oauth2/token" => &token,
+                _ => &found,
+            };
+            let answer = SbiResponse::ok().with_body(body.clone(), "application/json");
+            kept.lock().unwrap().push(request);
+            async move { answer }
+        })
+        .await;
+        let proxy = Arc::new(ScpProxy::new(ScpProxyConfig {
+            nrf_uri: Some(format!("http://127.0.0.1:{port}")),
+            own_fqdn: "scp1".to_string(),
+            sbi_profile: SbiProfile::Dev,
+            ..ScpProxyConfig::default()
+        }));
+        let scp = crate::next_hop_tests::serve(move |request| {
+            let proxy = proxy.clone();
+            async move { proxy.handle(request).await }
+        })
+        .await;
+        Self {
+            scp,
+            _nrf: nrf,
+            at_nrf,
+        }
+    }
+
+    /// The AMF, which leaves the discovery of a UDM to this SCP.
+    fn amf(&self) -> SbiClient {
+        let mut config = SbiClientConfig::new("producer.invalid", 0)
+            .with_request_timeout(Duration::from_secs(5));
+        let scp = format!("http://127.0.0.1:{}", self.scp.1);
+        config.scps = Scps::parse(&scp, SbiProfile::Dev).expect("SCPs");
+        let wanted = Wanted::new(NfType::Udm, SbiServiceType::NudmUecm)
+            .with(Factor::Supi, "imsi-999700000000001");
+        let key = p256::ecdsa::SigningKey::from_slice(&[9; 32]).unwrap();
+        // Its own NRF is not there: only the SCP asks one.
+        let oauth2 = OAuth2Client::new("http://127.0.0.1:1", AMF, NfType::Amf)
+            .with_cca_signing_key(Arc::new(key));
+        SbiClient::delegated_with(config, wanted).with_oauth2(Arc::new(oauth2), NfType::Udm)
+    }
+}
+
+/// The whole way: the SCP discovers by what the NF said, requests the token with the NF's
+/// assertion, and names the producer. The producer gets the token, not the assertion or the factors.
+#[tokio::test]
+async fn the_scp_finds_the_producer_and_the_token_2931() {
+    let udm = Peer::ok().await;
+    let net = Net::with_udms(&[down_port().port(), udm.port]).await;
+    let answer = net
+        .amf()
+        .send_request(SbiRequest::post(REGISTRATIONS))
+        .await;
+    let answer = answer.expect("the UDM that is there answers");
+    assert_eq!(answer.status, 200);
+    let authority = format!("127.0.0.1:{}", udm.port);
+    assert_eq!(answer.header.authority, Some(authority));
+
+    let got = udm.one();
+    let token = got.http.get_header("Authorization").map(String::as_str);
+    assert_eq!(token, Some("Bearer for-the-amf"));
+    for name in got
+        .http
+        .headers
+        .keys()
+        .map(|name| name.to_ascii_lowercase())
+    {
+        let for_the_scp =
+            name.starts_with("3gpp-sbi-discovery-") || name == "3gpp-sbi-client-credentials";
+        assert!(!for_the_scp, "{name}");
+    }
+
+    let at_nrf = net.at_nrf.lock().unwrap();
+    let at = |path: &str| at_nrf.iter().find(|r| r.header.uri.starts_with(path));
+    let discovery = at("/nnrf-disc/").expect("a discovery");
+    for (name, value) in [
+        ("target-nf-type", "UDM"),
+        ("service-names", "nudm-uecm"),
+        ("requester-nf-type", "AMF"),
+        ("requester-nf-instance-id", AMF),
+        ("supi", "imsi-999700000000001"),
+    ] {
+        let asked = discovery.http.get_param(name).map(String::as_str);
+        assert_eq!(asked, Some(value), "{name}");
+    }
+    let token = at("/oauth2/token").expect("a token request");
+    let body = token.http.content.as_deref().unwrap_or_default();
+    assert!(body.contains(&format!("nfInstanceId={AMF}")), "{body}");
+    assert!(body.contains("&cca=ey"), "the assertion of the AMF: {body}");
+}
+
+/// No producer, and none that can be reached: each its own error, and no missing resource.
+#[tokio::test]
+async fn without_a_producer_the_nf_is_told_which_it_is_2931() {
+    let request = || SbiRequest::post(REGISTRATIONS);
+    let none = Net::with_udms(&[]).await;
+    let error = none.amf().send_request(request()).await.expect_err("none");
+    assert!(matches!(error, SbiError::NoProducer(_)), "{error}");
+
+    let gone = Net::with_udms(&[down_port().port()]).await;
+    let error = gone.amf().send_request(request()).await.expect_err("gone");
+    assert!(matches!(error, SbiError::TargetNotReached(_)), "{error}");
+
+    let udm = Peer::start(SbiResponse::with_status(404)).await;
+    let there = Net::with_udms(&[udm.port]).await;
+    let answer = there.amf().send_request(request()).await.expect("its own");
+    assert_eq!(answer.status, 404);
+}
+
+/// A producer that asks for a pause gets one, and the NF learns that nothing was sent.
+#[tokio::test]
+async fn the_scp_holds_back_for_the_nf_2931() {
+    let busy = SbiResponse::with_status(503).with_header("Retry-After", "7");
+    let udm = Peer::start(busy).await;
+    let net = Net::with_udms(&[udm.port]).await;
+    let amf = net.amf();
+    let first = amf.send_request(SbiRequest::post(REGISTRATIONS)).await;
+    assert_eq!(first.expect("its own answer").status, 503);
+    let second = amf.send_request(SbiRequest::post(REGISTRATIONS)).await;
+    let error = second.expect_err("held back");
+    assert!(matches!(error, SbiError::ServiceUnavailable(_)), "{error}");
+    assert_eq!(udm.take().len(), 1);
 }

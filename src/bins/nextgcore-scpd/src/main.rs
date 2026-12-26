@@ -30,6 +30,7 @@ mod next_hop;
 mod next_hop_tests;
 #[cfg(test)]
 mod nf_client_tests;
+mod overload;
 mod proxy;
 mod sbi_path;
 mod sbi_response;

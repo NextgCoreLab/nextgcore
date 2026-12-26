@@ -194,7 +194,17 @@ pub fn status_throttle() -> &'static StatusThrottle {
 /// the producer is the one `3gpp-Sbi-Target-apiRoot` names, if any. A path that is no
 /// known API, such as a callback, counts as "other": it can hold a token.
 pub fn producer_key(request: &SbiRequest, host: &str, port: u16) -> String {
-    let uri = request.header.uri.as_str();
+    let named = request
+        .http
+        .get_header(crate::constants::custom_header::TARGET_APIROOT)
+        .and_then(|root| root.split_once("://"))
+        .map(|(_, rest)| rest.trim_end_matches('/').to_ascii_lowercase());
+    let authority = named.unwrap_or_else(|| format!("{host}:{port}"));
+    key_of(&request.header.uri, &authority)
+}
+
+/// The producer at `authority` and the service of `uri`.
+pub fn key_of(uri: &str, authority: &str) -> String {
     let path = match uri.split_once("://") {
         Some((_, rest)) => rest.split_once('/').map_or("", |(_, p)| p),
         None => uri.trim_start_matches('/'),
@@ -204,15 +214,7 @@ pub fn producer_key(request: &SbiRequest, host: &str, port: u16) -> String {
         Some(_) => name,
         None => "other",
     };
-    let named = request
-        .http
-        .get_header(crate::constants::custom_header::TARGET_APIROOT)
-        .and_then(|root| root.split_once("://"))
-        .map(|(_, rest)| rest.trim_end_matches('/').to_ascii_lowercase());
-    match named {
-        Some(authority) => format!("{authority} {service}"),
-        None => format!("{host}:{port} {service}"),
-    }
+    format!("{authority} {service}")
 }
 
 #[cfg(test)]
