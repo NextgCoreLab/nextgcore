@@ -16,6 +16,10 @@ use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::types::NfType;
 use serde_json::{json, Value};
 
+mod restored;
+#[cfg(test)]
+mod restored_tests;
+
 // ---------------------------------------------------------------------------
 // ProblemDetails (RFC 7807 / TS 29.500)
 // ---------------------------------------------------------------------------
@@ -517,16 +521,22 @@ fn cached_prior_amf_registration(supi: &str, access: UecmAccess) -> Option<Value
     let ctx = udm_self();
     let context = ctx.read().ok()?;
     let ue = context.ue_find_by_supi(supi)?;
-    let (amf_id, callback) = match access {
-        UecmAccess::ThreeGpp => (ue.amf_instance_id.clone()?, ue.dereg_callback_uri),
+    let (amf_id, callback, registered) = match access {
+        UecmAccess::ThreeGpp => (
+            ue.amf_instance_id.clone()?,
+            ue.dereg_callback_uri,
+            ue.amf_registered,
+        ),
         UecmAccess::Non3Gpp => (
             ue.non_3gpp_amf_instance_id.clone()?,
             ue.non_3gpp_dereg_callback_uri,
+            ue.non_3gpp_amf_registered,
         ),
     };
     Some(json!({
         "amfInstanceId": amf_id,
         "deregCallbackUri": callback,
+        "registrationTime": registered,
     }))
 }
 
@@ -551,14 +561,17 @@ fn cache_amf_registration(supi: &str, body: Option<&Value>, access: UecmAccess) 
         };
         let amf_instance_id = field("amfInstanceId");
         let dereg_callback_uri = field("deregCallbackUri");
+        let registered = field("registrationTime");
         match access {
             UecmAccess::ThreeGpp => {
                 ue.amf_instance_id = amf_instance_id;
                 ue.dereg_callback_uri = dereg_callback_uri;
+                ue.amf_registered = registered;
             }
             UecmAccess::Non3Gpp => {
                 ue.non_3gpp_amf_instance_id = amf_instance_id;
                 ue.non_3gpp_dereg_callback_uri = dereg_callback_uri;
+                ue.non_3gpp_amf_registered = registered;
             }
         }
         context.ue_update(&ue);
@@ -827,32 +840,48 @@ pub async fn process_amf_registration(
         return problem.into_response();
     }
 
+    let reason = match restored::Reason::of(body) {
+        Ok(reason) => reason,
+        Err(problem) => return problem.into_response(),
+    };
+    let resource = access.amf_resource();
+
     let _one_at_a_time = amf_registration_lock(supi).await;
     // udmd-02: read the prior registration before overwriting.
-    let prior = match read_prior_amf_registration(supi, client, access).await {
-        Ok(prior) => prior,
+    let prior = match read_context_resource(supi, client, resource).await {
+        Ok(Some(stored)) => Some(stored),
+        // As `read_prior_amf_registration`. But an AMF that restores its registration may be
+        // the outdated one: an AMF that the cache names without a time is not told to release
+        // the UE then.
+        Ok(None) => cached_prior_amf_registration(supi, access).filter(|cached| {
+            let restored = matches!(reason, restored::Reason::Synchronized(_));
+            !(restored && cached["registrationTime"].is_null())
+        }),
         Err(unavailable) => return unavailable,
     };
+    if reason.is_outdated(supi, resource, prior.as_ref(), body, "amfInstanceId") {
+        log::debug!("[{supi}] {resource} not restored: another AMF registered later");
+        return restored::refused_amf();
+    }
     // udmd-06: remember whether a prior registration existed for status-code choice.
     let is_update = prior.is_some();
 
     // udmd-01: persist the validated registration to UDR.
-    let mut stored = body.clone();
+    let mut stored = restored::to_store(body);
     if let Some(stored) = stored.as_object_mut() {
         stored.retain(|member, _| !REQUEST_ONLY_INDS.contains(&member.as_str()));
     }
     if let Some(resp) = udr_write_outcome(
         supi,
         "AMF context PUT",
-        client
-            .context_put(supi, access.amf_resource(), &stored)
-            .await,
+        client.context_put(supi, resource, &stored).await,
     ) {
         return resp;
     }
+    reason.note(supi, resource, &stored, "amfInstanceId");
 
     // Local cache (UDR is the system of record).
-    cache_amf_registration(supi, Some(body), access);
+    cache_amf_registration(supi, Some(&stored), access);
 
     // udmd-02: notify the old AMF if the serving AMF changed. After the cache names the
     // new one: a notification to the AMF that serves the UE is not sent (#2776).
@@ -877,17 +906,19 @@ pub async fn process_amf_registration(
     // #83: the UE's AMF context data set just changed, so SDM subscribers
     // monitoring it get a ModificationNotification and EE subscribers get a
     // MonitoringReport. Queued here, after the UDR write it reports; the
-    // operation does not wait for the consumers (#2776).
-    crate::notify::notify_amf_registration(
-        supi,
-        if is_update {
-            crate::notify::UeContextEvent::AmfContextUpdated
-        } else {
-            crate::notify::UeContextEvent::AmfRegistered
-        },
-        body,
-    )
-    .await;
+    // operation does not wait for the consumers (#2776). What is only restored is no change.
+    if reason == restored::Reason::New || replaced.is_some() {
+        crate::notify::notify_amf_registration(
+            supi,
+            if is_update {
+                crate::notify::UeContextEvent::AmfContextUpdated
+            } else {
+                crate::notify::UeContextEvent::AmfRegistered
+            },
+            body,
+        )
+        .await;
+    }
 
     // udmd-06: 201 on create, 200 on update.
     let status = if is_update { 200 } else { 201 };
@@ -1197,23 +1228,39 @@ pub async fn process_smf_registration(
         return problem.into_response();
     }
 
+    let reason = match restored::Reason::of(body) {
+        Ok(reason) => reason,
+        Err(problem) => return problem.into_response(),
+    };
+
     let resource = smf_registration_resource(pdu_session_id);
     let one_at_a_time = nf_registration_lock(supi).await;
 
     // udmd-06: check whether a prior registration exists.
     let prior = read_context_resource(supi, client, &resource).await;
+    let prior = match (reason, prior) {
+        (restored::Reason::Synchronized(_), Err(unavailable)) => return unavailable,
+        (_, prior) => prior,
+    };
+    let known = prior.as_ref().ok().and_then(Option::as_ref);
+    if reason.is_outdated(supi, &resource, known, body, "smfInstanceId") {
+        log::debug!("[{supi}] {resource} not restored: another SMF registered later");
+        return restored::refused_nf();
+    }
     let is_update = matches!(prior, Ok(Some(_)));
     let prior = prior.ok().flatten();
     let replaced = replaced_nf(prior.as_ref(), body, "smfInstanceId");
 
     // udmd-01: persist the per-PDU-session registration to UDR.
+    let stored = restored::to_store(body);
     if let Some(resp) = udr_write_outcome(
         supi,
         "SMF context PUT",
-        client.context_put(supi, &resource, body).await,
+        client.context_put(supi, &resource, &stored).await,
     ) {
         return resp;
     }
+    reason.note(supi, &resource, &stored, "smfInstanceId");
     drop(one_at_a_time);
     if let Some(prior) = &prior {
         tell_old_smf(supi, pdu_session_id, prior, body, client).await;
@@ -1227,9 +1274,11 @@ pub async fn process_smf_registration(
     // #83: the UE's SMF context data set just changed, so SDM subscribers
     // monitoring it get a ModificationNotification and EE subscribers get a
     // MonitoringReport. Queued here, after the UDR write it reports; the
-    // operation does not wait for the consumers (#2776).
-    crate::notify::notify_ue_context_change(supi, crate::notify::UeContextEvent::SmfRegistered)
-        .await;
+    // operation does not wait for the consumers (#2776). What is only restored is no change.
+    if reason == restored::Reason::New || replaced.is_some() {
+        crate::notify::notify_ue_context_change(supi, crate::notify::UeContextEvent::SmfRegistered)
+            .await;
+    }
 
     // udmd-06: 201 on create, 200 on update.
     let status = if is_update { 200 } else { 201 };
@@ -1500,19 +1549,34 @@ pub async fn process_smsf_registration(
         log::warn!("[{supi}] SMSF registration rejected: {}", problem.detail);
         return problem.into_response();
     }
+    let reason = match restored::Reason::of(body) {
+        Ok(reason) => reason,
+        Err(problem) => return problem.into_response(),
+    };
     let resource = access.smsf_resource();
     let one_at_a_time = nf_registration_lock(supi).await;
     let prior = read_context_resource(supi, client, resource).await;
+    let prior = match (reason, prior) {
+        (restored::Reason::Synchronized(_), Err(unavailable)) => return unavailable,
+        (_, prior) => prior,
+    };
+    let known = prior.as_ref().ok().and_then(Option::as_ref);
+    if reason.is_outdated(supi, resource, known, body, "smsfInstanceId") {
+        log::debug!("[{supi}] {resource} not restored: another SMSF registered later");
+        return restored::refused_nf();
+    }
     let is_update = matches!(prior, Ok(Some(_)));
     let prior = prior.ok().flatten();
     let replaced = replaced_nf(prior.as_ref(), body, "smsfInstanceId");
+    let stored = restored::to_store(body);
     if let Some(resp) = udr_write_outcome(
         supi,
         "SMSF context PUT",
-        client.context_put(supi, resource, body).await,
+        client.context_put(supi, resource, &stored).await,
     ) {
         return resp;
     }
+    reason.note(supi, resource, &stored, "smsfInstanceId");
     drop(one_at_a_time);
     note_registered(supi, body, "smsfInstanceId").await;
     if replaced.is_some() {
@@ -1520,7 +1584,7 @@ pub async fn process_smsf_registration(
     }
     let status = if is_update { 200 } else { 201 };
     let mut resp = SbiResponse::with_status(status)
-        .with_json_body(body)
+        .with_json_body(&stored)
         .unwrap_or_else(|_| SbiResponse::with_status(status));
     if status == 201 {
         resp = resp.with_header(
@@ -1822,6 +1886,17 @@ impl MockUdr {
     fn calls(&self) -> Vec<UdrCall> {
         self.calls.lock().unwrap().clone()
     }
+}
+
+/// `stored` as the NF sent it: without the time of the registration, which it must have.
+#[cfg(test)]
+pub(crate) fn as_sent(mut stored: Value) -> Value {
+    let time = stored
+        .as_object_mut()
+        .expect("object")
+        .remove("registrationTime");
+    assert!(time.is_some_and(|time| time.is_string()));
+    stored
 }
 
 #[cfg(test)]
@@ -2377,7 +2452,11 @@ mod tests {
         });
         let (put_supi, put_body) = put.expect("an AMF context PUT was issued to UDR");
         assert_eq!(put_supi, supi);
-        assert_eq!(put_body, body, "PUT carries the received registration body");
+        assert_eq!(
+            as_sent(put_body),
+            body,
+            "PUT carries the received registration body"
+        );
     }
 
     #[tokio::test]
@@ -2408,7 +2487,7 @@ mod tests {
         let (put_supi, resource, put_body) = put.expect("an SMF context PUT was issued to UDR");
         assert_eq!(put_supi, supi);
         assert_eq!(resource, "smf-registrations/5");
-        assert_eq!(put_body, body);
+        assert_eq!(as_sent(put_body), body);
     }
 
     #[tokio::test]
@@ -2611,7 +2690,11 @@ mod tests {
             let body = json!({ "deregReason": reason, "accessType": access.access_type() });
             let to = "http://amf-1.example.org:7777/dereg".to_string();
             assert_eq!(told, [(to, body)], "case {n}: once, not by the same AMF");
-            assert_eq!(mock.stored_doc(resource), Some(stored), "case {n}");
+            assert_eq!(
+                mock.stored_doc(resource).map(as_sent),
+                Some(stored),
+                "case {n}"
+            );
         }
 
         let mock = Arc::new(MockUdr::new());
@@ -2697,7 +2780,11 @@ mod tests {
                 })
                 .collect();
             assert_eq!(patches, [pei]);
-            assert_eq!(mock.stored_doc(resource), Some(new), "AMF 2 is registered");
+            assert_eq!(
+                mock.stored_doc(resource).map(as_sent),
+                Some(new),
+                "AMF 2 is registered"
+            );
 
             // The digits of the AMF ID are hexadecimal, in either case.
             assert_eq!(send(other("/amfId", "cafe41"), purge()).await, done);
@@ -2749,7 +2836,10 @@ mod tests {
                 },
             );
             assert_eq!((purged.status, registered.status), statuses);
-            assert_eq!(mock.stored_doc(access.amf_resource()), Some(new.clone()));
+            assert_eq!(
+                mock.stored_doc(access.amf_resource()).map(as_sent),
+                Some(new.clone())
+            );
             let cached = cached_prior_amf_registration(supi, access).expect("cached");
             assert_eq!(cached["amfInstanceId"], "amf-2");
         }
@@ -3339,7 +3429,10 @@ mod tests {
             let (registered, deregistered) = tokio::join!(registered, deregistered);
             assert!(registered.is_success());
             assert_eq!(deregistered.status, status);
-            assert_eq!(mock.stored_doc("smf-registrations/5"), Some(new.clone()));
+            assert_eq!(
+                mock.stored_doc("smf-registrations/5").map(as_sent),
+                Some(new.clone())
+            );
         }
     }
 
@@ -4040,12 +4133,12 @@ mod tests {
 
         // The 3GPP record is byte-identical to what was registered.
         assert_eq!(
-            mock.stored_doc("amf-3gpp-access").as_ref(),
+            mock.stored_doc("amf-3gpp-access").map(as_sent).as_ref(),
             Some(&three_gpp),
             "the non-3GPP registration overwrote the 3GPP record"
         );
         assert_eq!(
-            mock.stored_doc("amf-non-3gpp-access").as_ref(),
+            mock.stored_doc("amf-non-3gpp-access").map(as_sent).as_ref(),
             Some(&non_3gpp),
             "the non-3GPP registration must be stored under its own resource"
         );
@@ -4396,7 +4489,7 @@ mod tests {
             assert_eq!(resp.status, 200, "the SMSF registration reads back");
             let got: Value =
                 serde_json::from_str(resp.http.content.as_deref().expect("body")).unwrap();
-            assert_eq!(got, body);
+            assert_eq!(as_sent(got), body);
 
             let resp = process_smsf_deregistration("imsi-1", &anyone(), &client, access).await;
             assert_eq!(resp.status, 204);

@@ -134,9 +134,14 @@ async fn restore(lost: &Value) {
     let Some(nrf_uri) = nextgcore_sbi::context::global_context().get_nrf_uri().await else {
         return;
     };
+    let member = |name: &str, of_the_udr: &str| {
+        let value = lost.get(of_the_udr)?.clone();
+        Some((name.to_string(), value))
+    };
     let members = FORWARDED
         .iter()
-        .filter_map(|name| Some((name.to_string(), lost.get(*name)?.clone())));
+        .filter_map(|name| member(name, name))
+        .chain(member("dataToResync", "udmDataToResync"));
     let body = Value::Object(members.collect::<Map<_, _>>());
     let callback = Callback::NUDM_DATA_RESTORATION;
     let mut tell = Tell::new(NfType::Udm, CONSUMERS, callback, body);

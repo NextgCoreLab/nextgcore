@@ -2240,6 +2240,7 @@ mod tests {
     use super::*;
 
     mod information_tests;
+    mod restored_tests;
     mod upstream_tests;
 
     /// #1865 (R32 on #1936 M1): a restored SDM subscription keeps its verified
@@ -5457,7 +5458,8 @@ mod tests {
 
         // Refused, or without a data loss: nothing is done.
         let lost = json!({"supiRanges": [{"start": "001010000000000", "end": "001010000009999"}],
-            "lastReplicationTime": "2026-12-26T00:00:00Z", "udrGroupId": "group-1"});
+            "lastReplicationTime": "2026-12-26T00:00:00Z", "udrGroupId": "group-1",
+            "udmDataToResync": ["UDM_UECM_REGISTRATION"]});
         assert_eq!(tell(format!("{uri}0"), lost.clone()).await, Ok(404));
         assert_eq!(tell(uri.to_string(), json!([])).await, Ok(400));
         let moved = json!({"udrRediscoveryInd": true, "noResynchronizationRequired": true});
@@ -5477,10 +5479,10 @@ mod tests {
         assert_eq!(told[0].consumer, "amf-1");
         assert_eq!(told[0].callback, "Nudm_UECM_dataRestorationNotification");
         let mut forwarded = lost;
-        forwarded
-            .as_object_mut()
-            .expect("object")
-            .remove("udrGroupId");
+        let members = forwarded.as_object_mut().expect("object");
+        members.remove("udrGroupId");
+        let data = members.remove("udmDataToResync").expect("sent");
+        members.insert("dataToResync".to_string(), data);
         assert_eq!(told[0].body, forwarded, "what the UDM's type has too");
         // The UDR, and each type of consumer once.
         let types = ["AMF", "AUSF", "NEF", "SMF", "SMSF", "UDR"];
