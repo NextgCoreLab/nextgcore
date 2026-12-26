@@ -46,6 +46,7 @@ impl Waiting {
 pub(crate) struct Outbound {
     waiting: Mutex<Waiting>,
     changed: Notify,
+    emptied: Notify,
 }
 
 impl Outbound {
@@ -71,6 +72,18 @@ impl Outbound {
         Ok(())
     }
 
+    /// Completes when nothing waits.
+    #[cfg(any(test, feature = "kernel"))]
+    pub(crate) async fn emptied(&self) {
+        loop {
+            let emptied = self.emptied.notified();
+            if self.waiting.lock().unwrap().messages.is_empty() {
+                return;
+            }
+            emptied.await;
+        }
+    }
+
     /// Send what waits. Ends only when the association has to be aborted, and says why.
     pub(crate) async fn run(&self, wire: &impl Wire) -> String {
         let mut give_up = Instant::now() + MAX_WAIT;
@@ -83,6 +96,7 @@ impl Outbound {
                 waiting.messages.front().cloned()
             };
             let Some((stream_id, data)) = first else {
+                self.emptied.notify_waiters();
                 self.changed.notified().await;
                 give_up = Instant::now() + MAX_WAIT;
                 continue;
@@ -227,6 +241,25 @@ mod tests {
         let why = running.await.unwrap();
         assert_eq!(why, "the peer took nothing for 30 s");
         assert!(started.elapsed() <= MAX_WAIT / 9, "{:?}", started.elapsed());
+    }
+
+    /// Whoever waits for the last message goes on when the socket has taken it.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_queue_is_reported() {
+        let (socket, outbound, _running) = start(0);
+        outbound.emptied().await;
+        for n in 0..2 {
+            outbound.send(&*socket, 0, &[n]).unwrap();
+        }
+        let waiting = Arc::clone(&outbound);
+        let waiting = tokio::spawn(async move { waiting.emptied().await });
+        for taken in [false, true] {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(!waiting.is_finished());
+            socket.make_room(1);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(waiting.is_finished(), taken);
+        }
     }
 
     /// The memory for one association has a limit, which ends it at once.
