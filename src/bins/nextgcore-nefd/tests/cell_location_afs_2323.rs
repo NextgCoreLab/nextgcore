@@ -17,6 +17,7 @@ fn run(tag: &str, text: &str) -> Option<(bool, String)> {
         .arg("-c")
         .arg(&path)
         .args(["--sbi-addr", "127.0.0.1", "--sbi-port", "1"])
+        .args(["--nrf-uri", ""])
         .env("NEXTGCORE_SBI_PROFILE", "dev")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
         .env_remove("NEXTGCORE_SBI_ADVERTISE")
@@ -61,6 +62,16 @@ fn a_malformed_cell_location_afs_fails_startup_2323() {
             "af-policy",
             "nef:\n  af_policy:\n    - af: af-1\n      events: [LOCATION]\n",
             "nef.af_policy[0].events must be a list of monitoring types",
+        ),
+        (
+            "user-consent",
+            "nef:\n  user_consent:\n    required: maybe\n",
+            "nef.user_consent.required must be true or false",
+        ),
+        (
+            "user-consent-no-nrf",
+            "nef:\n  user_consent:\n    required: true\n",
+            "nef.user_consent.required needs --nrf-uri",
         ),
     ] {
         let (ok, err) = run(tag, text).expect("nefd exits on a malformed allow-list");

@@ -65,6 +65,7 @@ mod af_delivery;
 mod af_notify; // #3024: how an AF is called at its notificationDestination
 mod af_policy; // nef.af_policy: what each AF may monitor
 mod af_qos; // #3025: AF sessions with QoS (TS 29.122 AsSessionWithQoS)
+mod consent;
 mod context;
 mod location_accuracy; // #2323: T8 accuracy -> AMF locationFilterList, under nef.cell_location_afs
 mod location_info; // #2636: AMF UserLocation -> TS 29.122 LocationInfo, under the negotiated features
@@ -566,6 +567,12 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     let af_qos = af_qos::AfQosPolicies::from_root(&config_root)
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    // #3600: whether a location goes to an AF only with the user's consent.
+    let consent_required =
+        consent::required(&config_root).map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    if consent_required && args.nrf_uri.trim().is_empty() {
+        anyhow::bail!("nef.user_consent.required needs --nrf-uri, where the UDM is looked up");
+    }
     // nextgsim#480: UE ID retrieval, decided once here, before the route can be
     // reached and before the NRF registration that advertises it.
     #[cfg(feature = "demo-d445a-fl-t8")]
@@ -707,6 +714,16 @@ async fn main() -> Result<()> {
         );
     }
 
+    if consent_required {
+        let ended = consent::end_unchecked();
+        if ended > 0 {
+            log::warn!(
+                "{ended} restored location subscription(s) were made without a check of the \
+                 user consent and were removed"
+            );
+        }
+    }
+
     let shutdown = Arc::new(AtomicBool::new(false));
     setup_signal_handlers(shutdown.clone());
 
@@ -813,6 +830,15 @@ async fn main() -> Result<()> {
     let notify_base = nef_notify_base(args.notify_base.as_deref(), &sbi, sbi_scheme)
         .map_err(|why| anyhow::anyhow!(why))?;
     log::info!("Callback base: {notify_base}");
+    if consent_required {
+        consent::require(&args.nrf_uri, &notify_base, &nf_instance_id);
+        log::info!("the user consent is required for locations (nef.user_consent.required)");
+        if let Some(why) =
+            consent::unused_option(args.udm_sdm_uri.as_deref(), args.udm_uri.as_deref())
+        {
+            log::warn!("{why}");
+        }
+    }
     if let Ok(mut context) = nef_self().write() {
         context.set_notify_base(notify_base);
     }
@@ -846,6 +872,9 @@ async fn main() -> Result<()> {
             refresh_live_subscriptions_with(Arc::new(now_unix_secs)).await;
         }
     });
+    if consent_required {
+        tokio::spawn(consent::refresh_forever());
+    }
     // #3025: a restored session with QoS that the configuration does not cover ends. With
     // no configuration at all they are kept, as the monitoring subscriptions are.
     if !config_root.is_null() {
@@ -978,6 +1007,11 @@ async fn nef_sbi_request_handler(request: SbiRequest) -> SbiResponse {
                 _ => send_method_not_allowed(method, "notify/{subscriptionId}/..."),
             }
         }
+        // #3600: the UDM tells of a changed user consent.
+        ["nnef-eventexposure", "v1", "notify", consent::CALLBACK_SEGMENT, token] => match method {
+            "POST" => consent::handle_change(token, &request),
+            _ => send_method_not_allowed(method, "notify/sdm-notify/{token}"),
+        },
         // The token-less URI of before #1518: served only for a subscription
         // persisted from then (`admits_notify`).
         ["nnef-eventexposure", "v1", "notify", nef_sub_id] => match method {
@@ -1255,7 +1289,8 @@ async fn handle_monitoring_subscription_create_inner(
     // #2636, #3020, TS 29.122 §5.2.7: the features common to the AF and this NEF,
     // and only what this NEF does, are what the 201 says, what is stored and what
     // the notifications follow.
-    if let Err(why) = t8_features::grant_monitoring(&mut data) {
+    let consent = api == NorthboundApi::T8MonitoringEvent && consent::is_required();
+    if let Err(why) = t8_features::grant_monitoring(&mut data, consent) {
         return send_bad_request(
             &format!("supportedFeatures {why}"),
             Some("OPTIONAL_IE_INCORRECT"),
@@ -1387,6 +1422,11 @@ async fn handle_monitoring_subscription_create_inner(
     if let Some(refused) = policy_refusal(owner_id.as_deref(), &asked) {
         return refused;
     }
+    // #3600: and whether it can be told when the user takes the consent back.
+    let consent = match consent::question(api, &monitoring_type, &offered, af_target.as_ref()) {
+        Ok(question) => question,
+        Err(refused) => return *refused,
+    };
 
     // Snapshot endpoint config out of the context so no lock is held across
     // the southbound await.
@@ -1475,6 +1515,15 @@ async fn handle_monitoring_subscription_create_inner(
         },
     };
 
+    let consent = match (consent, &target) {
+        (Some(question), SouthboundTarget::Supi(supi)) => match question.ask(supi).await {
+            Ok(consent) => consent,
+            Err(refused) => return *refused,
+        },
+        (Some(_), _) => return consent::not_granted(),
+        (None, _) => Default::default(),
+    };
+
     let sub =
         NefMonitoringSubscription::new(scs_as_id, &monitoring_type, &notification_destination, raw)
             .with_af_target(af_target)
@@ -1513,6 +1562,7 @@ async fn handle_monitoring_subscription_create_inner(
     let sub = NefMonitoringSubscription {
         establishing: true,
         nnef,
+        consent: consent.clone(),
         ..sub
     };
     let sub_id = sub.id.clone();
@@ -1527,6 +1577,14 @@ async fn handle_monitoring_subscription_create_inner(
             return send_error(507, "Insufficient Storage", err.detail(), Some(err.cause()))
         }
         Err(err) => return send_internal_error(err.detail()),
+    }
+
+    // #3600: from here on a revocation finds the subscription.
+    if consent::is_gone(&consent) {
+        if let Ok(c) = nef_self().read() {
+            c.subscription_remove(&sub_id);
+        }
+        return consent::not_granted();
     }
 
     let (southbound, pending) = match &built {
@@ -1574,6 +1632,17 @@ async fn handle_monitoring_subscription_create_inner(
             if let Ok(c) = ctx.read() {
                 c.subscription_defer(&sub_id, pending);
             }
+        }
+    }
+
+    // #3600: the user took the consent back while it was made.
+    let revoked = |s: &NefMonitoringSubscription| {
+        s.id == sub_id && s.establishing && s.consent == consent::Consent::Revoked
+    };
+    if let Ok(c) = ctx.read() {
+        if !c.subscriptions_where(revoked).is_empty() {
+            c.subscription_remove(&sub_id);
+            return consent::not_granted();
         }
     }
 
@@ -2196,6 +2265,7 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
         ),
     ];
     exemptions.extend(af_qos::oauth2_callback_exemptions());
+    exemptions.push(consent::oauth2_callback_exemption());
     exemptions
 }
 
@@ -2243,6 +2313,10 @@ async fn handle_producer_notification(
     let Some(mut notification) = build_monitoring_notification(&sub, &producer_body) else {
         return SbiResponse::no_content();
     };
+    // #3600: nothing about a user who has not agreed.
+    if !consent::admits_report(&sub).await {
+        return SbiResponse::no_content();
+    }
     // #3018: no more reports than the AF asked for.
     let mut last = false;
     let reports = match sub.northbound_api {
@@ -8222,7 +8296,7 @@ mod tests {
     }
 
     /// #1518: the composition root registers the tokened producer route, #3025 the PCF's
-    /// two, each behind a verified peer, and nothing else.
+    /// two, each behind a verified peer, #3600 the UDM's, and nothing else.
     #[test]
     fn the_nef_registers_its_callback_exemption_1518() {
         let routes: Vec<String> = oauth2_callback_exemptions()
@@ -8235,6 +8309,7 @@ mod tests {
                 "POST /nnef-eventexposure/v1/notify/{var}/nef-ee-notify/{token}",
                 "POST /nef-qos-callback/v1/{var}/nef-ee-notify/{token}/notify",
                 "POST /nef-qos-callback/v1/{var}/nef-ee-notify/{token}/terminate",
+                "POST /nnef-eventexposure/v1/notify/sdm-notify/{token}",
             ]
         );
     }
