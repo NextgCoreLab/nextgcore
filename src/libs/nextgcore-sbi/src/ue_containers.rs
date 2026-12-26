@@ -520,6 +520,15 @@ mod tests {
             let info = json!({ "sorTransparentContainer": ie(bad) });
             assert!(sor_container(&info).is_err(), "{bad:?}");
         }
+        // The length is one too short, one too long, and wrong in its first octet.
+        for length in [16_u16, 18, 0x0111] {
+            let mut bad = whole.clone();
+            bad[1..3].copy_from_slice(&length.to_be_bytes());
+            let info = json!({ "sorTransparentContainer": ie(&bad) });
+            assert!(sor_container(&info).is_err(), "length {length}");
+            let info = json!({ "upuTransparentContainer": ie(&bad) });
+            assert!(upu_container(&info).is_err(), "length {length}");
+        }
     }
 
     /// What cannot be coded is an error, and the error does not show the content.

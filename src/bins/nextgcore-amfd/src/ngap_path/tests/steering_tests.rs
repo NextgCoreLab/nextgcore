@@ -232,6 +232,11 @@ async fn a_registration_goes_on_without_steering_3494() {
         info[member] = value;
         Some(info)
     };
+    // A container of 17 octets whose length field says `length`.
+    let of_length = |length: u8| {
+        let ie = [&[0x73, 0, length][..], &[0x02; 17]].concat();
+        json!(nextgcore_crypt::base64::encode(&ie))
+    };
     let cases = [
         None,
         without("ackInd"),
@@ -244,6 +249,8 @@ async fn a_registration_goes_on_without_steering_3494() {
             json!([{ "plmnId": { "mcc": "1", "mnc": "01" } }]),
         ),
         with("sorTransparentContainer", json!("cwAB")),
+        with("sorTransparentContainer", of_length(16)),
+        with("sorTransparentContainer", of_length(18)),
     ];
     for (n, info) in (10u32..).zip(cases) {
         let (nf, _) = udm(&mut rig, am_data(info.as_ref()), &[204]).await;
