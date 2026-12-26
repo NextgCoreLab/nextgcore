@@ -1814,6 +1814,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         }],
         rejected_nssai: Vec::new(),
         ue_ambr: Default::default(),
+        am_policy: None,
         gmm_capability: Default::default(),
         ue_security_capability: Default::default(),
         ue_network_capability: Default::default(),

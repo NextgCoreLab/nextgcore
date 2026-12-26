@@ -905,6 +905,7 @@ pub fn build_initial_context_setup_request_asn1(
         security_key,
         nas_pdu,
         ue_ambr,
+        None,
         &[],
     )
 }
@@ -933,6 +934,7 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
     security_key: &[u8; 32],
     nas_pdu: Option<&[u8]>,
     ue_ambr: Option<(u64, u64)>,
+    rfsp: Option<u16>,
     sessions: &[CxtReqSession],
 ) -> Option<Vec<u8>> {
     use ngap_gen::{
@@ -1061,6 +1063,13 @@ pub fn build_initial_context_setup_request_with_sessions_asn1(
             bitvec::order::Msb0,
         >::from_slice(security_key))),
     ));
+    if let Some(index) = rfsp {
+        ies.push(entry(
+            ngap_gen::ID_INDEX_TO_RFSP,
+            &ngap_gen::Criticality(ngap_gen::Criticality::IGNORE),
+            Ie::Id_IndexToRFSP(ngap_gen::IndexToRFSP(index)),
+        ));
+    }
     if let Some(nas_pdu) = nas_pdu {
         ies.push(entry(
             ngap_gen::ID_NAS_PDU,
@@ -3427,17 +3436,20 @@ pub fn build_ue_context_release_command_ids_asn1(
 
 /// What a UE CONTEXT MODIFICATION REQUEST changes.
 pub enum UeContextChange<'a> {
-    /// The UE-AMBR, downlink and uplink, in bit/s.
-    UeAmbr(u64, u64),
+    /// The UE-AMBR, downlink and uplink, in bit/s, and the RFSP index in use.
+    Subscriber {
+        ue_ambr: Option<(u64, u64)>,
+        rfsp: Option<u16>,
+    },
     /// K_gNB, with the UE security capabilities (TS 33.501 §6.9.4.4).
     AsKey(&'a [u8; 32], &'a UeSecurityCapabilities),
 }
 
 /// Build a UE CONTEXT MODIFICATION REQUEST (AMF -> NG-RAN, TS 38.413 §9.2.2.7)
-/// carrying a new UE Aggregate Maximum Bit Rate (§9.3.1.58), with the generated
-/// codec (#1776).
+/// carrying a new UE Aggregate Maximum Bit Rate (§9.3.1.58) or Index to RAT/Frequency
+/// Selection Priority (§9.3.1.61), with the generated codec (#1776).
 ///
-/// `ue_ambr` is `(downlink, uplink)` in bit/s. The IEs and criticalities are as
+/// The UE-AMBR is `(downlink, uplink)` in bit/s. The IEs and criticalities are as
 /// §9.2.2.7 lists them: AMF UE NGAP ID and RAN UE NGAP ID reject, UE Aggregate
 /// Maximum Bit Rate ignore; the procedure is reject. On receipt the NG-RAN node
 /// replaces the UE-AMBR it holds and applies it to every non-GBR QoS flow of the
@@ -3474,22 +3486,33 @@ pub fn build_ue_context_modification_request_asn1(
         ),
     ];
     match *change {
-        UeContextChange::UeAmbr(dl, ul) if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE => {
-            log::error!(
-                "Failed to encode UEContextModificationRequest: UE AMBR {dl}/{ul} past \
-                 {MAX_BIT_RATE}"
-            );
-            return None;
+        UeContextChange::Subscriber { ue_ambr, rfsp } => {
+            if let Some(index) = rfsp {
+                ies.push(entry(
+                    ngap_gen::ID_INDEX_TO_RFSP,
+                    &ignore,
+                    Ie::Id_IndexToRFSP(ngap_gen::IndexToRFSP(index)),
+                ));
+            }
+            if let Some((dl, ul)) = ue_ambr {
+                if dl > MAX_BIT_RATE || ul > MAX_BIT_RATE {
+                    log::error!(
+                        "Failed to encode UEContextModificationRequest: UE AMBR {dl}/{ul} past \
+                         {MAX_BIT_RATE}"
+                    );
+                    return None;
+                }
+                ies.push(entry(
+                    ngap_gen::ID_UE_AGGREGATE_MAXIMUM_BIT_RATE,
+                    &ignore,
+                    Ie::Id_UEAggregateMaximumBitRate(ngap_gen::UEAggregateMaximumBitRate {
+                        ue_aggregate_maximum_bit_rate_dl: ngap_gen::BitRate(dl),
+                        ue_aggregate_maximum_bit_rate_ul: ngap_gen::BitRate(ul),
+                        ie_extensions: None,
+                    }),
+                ));
+            }
         }
-        UeContextChange::UeAmbr(dl, ul) => ies.push(entry(
-            ngap_gen::ID_UE_AGGREGATE_MAXIMUM_BIT_RATE,
-            &ignore,
-            Ie::Id_UEAggregateMaximumBitRate(ngap_gen::UEAggregateMaximumBitRate {
-                ue_aggregate_maximum_bit_rate_dl: ngap_gen::BitRate(dl),
-                ue_aggregate_maximum_bit_rate_ul: ngap_gen::BitRate(ul),
-                ie_extensions: None,
-            }),
-        )),
         UeContextChange::AsKey(key, capabilities) => {
             ies.push(entry(
                 ngap_gen::ID_SECURITY_KEY,
@@ -16721,13 +16744,14 @@ mod object_set_conformance_tests {
                 &[0x11; 32],
                 Some(&[0x7E]),
                 Some((1_000_000, 500_000)),
+                Some(7),
                 &[CxtReqSession {
                     pdu_session_id: 5,
                     s_nssai: crate::context::SNssai { sst: 1, sd: None },
                     transfer: vec![0x00],
                 }],
             ),
-            &[10, 85, 110, 28, 71, 0, 119, 94, 38],
+            &[10, 85, 110, 28, 71, 0, 119, 94, 31, 38],
         );
         check(
             "PDU Session Resource Release Command",
@@ -16771,9 +16795,12 @@ mod object_set_conformance_tests {
             build_ue_context_modification_request_asn1(
                 1,
                 2,
-                &UeContextChange::UeAmbr(1_000_000, 500_000),
+                &UeContextChange::Subscriber {
+                    ue_ambr: Some((1_000_000, 500_000)),
+                    rfsp: Some(256),
+                },
             ),
-            &[10, 85, 110],
+            &[10, 85, 31, 110],
         );
         check(
             "Downlink UE NRPPa Transport",

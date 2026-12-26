@@ -6,6 +6,7 @@
 //! integration tests instead of hand-rolled lenient mocks; `src/main.rs` is a
 //! thin wrapper around [`run`].
 
+pub mod am_policy; // the AM policy of the PCF (TS 29.507)
 pub mod amf_sm;
 pub mod congestion; // NAS-level congestion control posture (TS 24.501 §5.3.5)
 pub mod context;

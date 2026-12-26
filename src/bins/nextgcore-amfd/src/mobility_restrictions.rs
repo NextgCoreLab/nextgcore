@@ -85,6 +85,15 @@ fn strings(list: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
+fn plmn_octets(tai: &Tai5gs) -> [u8; 3] {
+    let p = &tai.plmn_id;
+    [
+        (p.mcc2 << 4) | p.mcc1,
+        (p.mnc3 << 4) | p.mcc3,
+        (p.mnc2 << 4) | p.mnc1,
+    ]
+}
+
 /// Whether `list` is absent, or an array of `values` only.
 fn all_are(list: &Value, values: &[&str]) -> bool {
     let is_one = |v: &Value| v.as_str().is_some_and(|v| values.contains(&v));
@@ -105,23 +114,7 @@ impl Restrictions {
             return found;
         };
         found.forbidden_tacs = found.tacs(FORBIDDEN_AREAS, &data[FORBIDDEN_AREAS]);
-        let area = &data[SERVICE_AREA];
-        let allowed = match area["restrictionType"].as_str() {
-            Some("ALLOWED_AREAS") => Some(true),
-            Some("NOT_ALLOWED_AREAS") => Some(false),
-            _ => None,
-        };
-        // The type is there if and only if the areas are (TS 29.571 Table 5.4.4.18-1).
-        let has_neither = area["restrictionType"].is_null() && area["areas"].is_null();
-        let is_readable = match allowed {
-            Some(_) => area["areas"].is_array(),
-            None => has_neither && (area.is_null() || area.is_object()),
-        };
-        found.note(SERVICE_AREA, is_readable);
-        found.service_area = allowed.map(|allowed| ServiceArea {
-            allowed,
-            tacs: found.tacs(SERVICE_AREA, &area["areas"]),
-        });
+        found.take_service_area(&data[SERVICE_AREA]);
         // TS 29.503 Table 6.1.6.2.4-1, NOTE 2: the one for the primary RAT comes first.
         let (name, rats) = match &data[PRIMARY_RATS] {
             Value::Null => (RATS, &data[RATS]),
@@ -133,6 +126,37 @@ impl Restrictions {
         found.note(CORE_NETWORKS, all_are(types, &["5GC", "EPC"]));
         found.epc = strings(types).any(|t| t == "EPC");
         found
+    }
+
+    /// The restrictions of `ue` in use: the service area that the PCF decided on takes the
+    /// place of the subscribed one (TS 23.501 §5.3.4.1.2).
+    pub fn in_use(ue: &AmfUe) -> Self {
+        let mut found = Self::of(ue.am_data.as_ref());
+        if let Some(area) = crate::am_policy::service_area(ue) {
+            found.unreadable.retain(|member| *member != SERVICE_AREA);
+            found.take_service_area(area);
+        }
+        found
+    }
+
+    /// Take a `ServiceAreaRestriction` (TS 29.571 §5.4.4.18).
+    fn take_service_area(&mut self, area: &Value) {
+        let allowed = match area["restrictionType"].as_str() {
+            Some("ALLOWED_AREAS") => Some(true),
+            Some("NOT_ALLOWED_AREAS") => Some(false),
+            _ => None,
+        };
+        // The type is there if and only if the areas are (TS 29.571 Table 5.4.4.18-1).
+        let has_neither = area["restrictionType"].is_null() && area["areas"].is_null();
+        let is_readable = match allowed {
+            Some(_) => area["areas"].is_array(),
+            None => has_neither && (area.is_null() || area.is_object()),
+        };
+        self.note(SERVICE_AREA, is_readable);
+        self.service_area = allowed.map(|allowed| ServiceArea {
+            allowed,
+            tacs: self.tacs(SERVICE_AREA, &area["areas"]),
+        });
     }
 
     /// Keep the name of a member with a value that is not readable, once.
@@ -202,17 +226,24 @@ impl Restrictions {
         tacs.dedup();
         tacs.truncate(MAX_LISTED);
         let mut value = vec![(u8::from(!allowed) << 7) | (tacs.len() as u8 - 1)];
-        let p = &tai.plmn_id;
-        value.extend([
-            (p.mcc2 << 4) | p.mcc1,
-            (p.mnc3 << 4) | p.mcc3,
-            (p.mnc2 << 4) | p.mnc1,
-        ]);
+        value.extend(plmn_octets(tai));
         for tac in tacs {
             value.extend_from_slice(&tac.to_be_bytes()[1..]);
         }
         Some(value)
     }
+}
+
+/// Whether the AMF can enforce all of a `ServiceAreaRestriction`: it knows the tracking areas,
+/// and no number of them is given, which it does not count (#3474).
+pub(crate) fn service_area_is_enforceable(area: &Value) -> bool {
+    let mut found = Restrictions::default();
+    found.take_service_area(area);
+    let has_limit = |limit: &str| !area[limit].is_null();
+    area.is_object()
+        && found.unreadable.is_empty()
+        && !has_limit("maxNumOfTAs")
+        && !has_limit("maxNumOfTAsForNotAllowedAreas")
 }
 
 /// Whether the UE is registered, or registers, for emergency services: no restriction is for
@@ -226,7 +257,7 @@ fn is_for_emergency(ue: &AmfUe) -> bool {
 pub fn service_is_restricted(ue: &AmfUe) -> bool {
     !is_for_emergency(ue)
         && !ue.priority_subscription
-        && Restrictions::of(ue.am_data.as_ref()).service_is_restricted(ue.nr_tai.tac)
+        && Restrictions::in_use(ue).service_is_restricted(ue.nr_tai.tac)
 }
 
 /// The Service area list IE's value for `ue`.
@@ -234,7 +265,15 @@ pub fn service_area_list(ue: &AmfUe) -> Option<Vec<u8>> {
     if is_for_emergency(ue) {
         return None;
     }
-    Restrictions::of(ue.am_data.as_ref()).service_area_list(&ue.nr_tai)
+    Restrictions::in_use(ue).service_area_list(&ue.nr_tai)
+}
+
+/// The Service area list IE's value for a UE whose restriction ended: "All TAIs belonging to
+/// the PLMNs in the registration area are in the allowed area" (TS 24.501 §9.11.3.49).
+pub fn all_areas_allowed(ue: &AmfUe) -> Vec<u8> {
+    let mut value = vec![0x60];
+    value.extend(plmn_octets(&ue.nr_tai));
+    value
 }
 
 #[cfg(test)]

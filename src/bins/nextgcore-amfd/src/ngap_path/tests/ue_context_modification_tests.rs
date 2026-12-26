@@ -176,7 +176,10 @@ fn the_request_carries_both_ids_and_the_ue_ambr_1776() {
     let pdu = crate::ngap_asn1::build_ue_context_modification_request_asn1(
         (1u64 << 40) - 1,
         u32::MAX,
-        &crate::ngap_asn1::UeContextChange::UeAmbr(10_000_000, 5_000_000),
+        &crate::ngap_asn1::UeContextChange::Subscriber {
+            ue_ambr: Some((10_000_000, 5_000_000)),
+            rfsp: None,
+        },
     )
     .expect("encodes");
     let g::NGAP_PDU::InitiatingMessage(m) = nextgcore_ngap_gen::decode(&pdu).expect("decodes")
@@ -212,7 +215,10 @@ fn the_request_carries_both_ids_and_the_ue_ambr_1776() {
         crate::ngap_asn1::build_ue_context_modification_request_asn1(
             1,
             1,
-            &crate::ngap_asn1::UeContextChange::UeAmbr(crate::ngap_asn1::MAX_BIT_RATE + 1, 1)
+            &crate::ngap_asn1::UeContextChange::Subscriber {
+                ue_ambr: Some((crate::ngap_asn1::MAX_BIT_RATE + 1, 1)),
+                rfsp: None,
+            }
         )
         .is_none(),
         "a rate past the root"
