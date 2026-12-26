@@ -356,3 +356,25 @@ async fn a_message_under_the_old_keys_before_the_complete_is_discarded_3486() {
     assert_eq!((again[1], again[6]), (new_context, 1));
     assert!(downlink_mac_verifies(&s.amf_ue, &again, 1));
 }
+
+/// Claimed keys are of the UE that a 5G-GUTI names, and protect nothing for the UE on this
+/// connection until it shows that it has them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_keys_protect_nothing_3486() {
+    let mut rig = rig().await;
+    let x = ciphering(&mut rig, 3550, At::Connected);
+    let request = gmm_build::build_identity_request(mobile_identity_type::SUCI);
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        s.claimed_identity = Some(Box::new(ClaimedIdentity {
+            supi: X.to_string(),
+            suci: None,
+            pei: None,
+            guti: s.amf_ue.current_guti.clone(),
+            issued_here: true,
+            keys_of: Some(x.id + 1),
+        }));
+    });
+    assert_eq!(rig.server.protect_when_secure(x.id, &request), request);
+    let state = rig.server.ue_auth_state.get(x.id).expect("X");
+    assert_eq!(state.amf_ue.dl_count, 7, "no COUNT is used");
+}
