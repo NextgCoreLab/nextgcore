@@ -362,21 +362,12 @@ async fn a_barred_session_is_released_for_the_amf_2973() {
         let request = SbiRequest::post("/modify").with_body(body.to_string(), "application/json");
         let resp = handle_sm_context_update(&r, &request).await;
         assert_eq!(resp.status, 204, "{body}");
-        let command = lookup_policy_binding(&r).and_then(|b| b.release_command);
-        if let Some(command) = command {
-            assert_eq!(
-                command,
-                policy::build_release_command(psi, 0, cause),
-                "{body}"
-            );
-        }
         until("the release", || lookup_policy_binding(&r).is_none()).await;
         side_effects_settled().await;
-        assert_eq!(
-            sent(&posts, "/n1-n2-messages").len(),
-            1,
-            "{body}: the UE is told"
-        );
+        let told = sent(&posts, "/n1-n2-messages");
+        assert_eq!(told.len(), 1, "{body}: the UE is told once");
+        let command = policy::build_release_command(psi, 0, cause);
+        assert_eq!(told[0]["n1"], serde_json::json!(command), "{body}");
     }
     stop_udm_leg();
     amf_srv.stop().await.ok();

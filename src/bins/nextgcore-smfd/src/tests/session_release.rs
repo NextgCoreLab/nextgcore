@@ -6,7 +6,7 @@ use gsm_build::message_type as mt;
 
 pub(super) type Posts = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
 
-/// An AMF that records every request and answers an N1N2MessageTransfer with `answer`.
+/// An AMF that records every request, with the N1 message as `n1`, and answers an N1N2MessageTransfer with `answer`.
 pub(super) async fn amf(
     answer: (u16, &'static str),
 ) -> (nextgcore_sbi::server::SbiServer, u16, Posts) {
@@ -17,7 +17,12 @@ pub(super) async fn amf(
             let sink = sink.clone();
             async move {
                 let body = req.http.content.as_deref().unwrap_or("null");
-                let body = serde_json::from_str(body).unwrap_or_default();
+                let mut body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let parts = &req.http.parts;
+                let n1 = |p: &&SbiPart| p.content_id.as_deref() == Some("n1SmMsg");
+                if let Some(n1) = parts.iter().find(n1) {
+                    body["n1"] = serde_json::json!(n1.data.as_ref());
+                }
                 let uri = req.header.uri.clone();
                 let transfer = uri.ends_with("/n1-n2-messages");
                 sink.lock().unwrap().push((uri, body));
@@ -230,6 +235,68 @@ async fn a_release_by_the_pcf_tells_the_ue_and_the_gnb_2735() {
     let ctx = smf_self();
     assert!(ctx.read().unwrap().ipv4_pool.reserve(ip), "free again");
     ctx.read().unwrap().ipv4_pool.release(ip);
+    srv.stop().await.ok();
+}
+
+/// #2973, TS 29.502 §5.2.2.3.20: the AMF asks for the release, and asks again while it runs.
+/// The UE gets one command, and the PCF and the UDM hear of one end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_for_the_amf_runs_once_2973() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let upf = pfcp_path::stand_in::associated_upf().await;
+    let (srv, port, posts) = amf((200, "N1_N2_TRANSFER_INITIATED")).await;
+    let (pcf_srv, pcf_seen) = spawn_recording_pcf(Err(204)).await;
+    let (udm_srv, udm_seen) = spawn_slow_udm(std::time::Duration::ZERO).await;
+    let supi = "imsi-001010000029731";
+    let r = seed_established_session(supi, 5, std::net::Ipv4Addr::new(10, 45, 9, 126));
+    set_policy_id(&r, "pol-2973");
+    set_amf_1385(&r, port);
+    mark_up_cnx_state(&r, context::UpCnxState::Activated);
+    let ask = || async {
+        let body = r#"{ "release": true, "cause": "REL_DUE_TO_SUBSCRIPTION_CHANGE" }"#;
+        let request = SbiRequest::post("/modify").with_body(body, "application/json");
+        handle_sm_context_update(&r, &request).await.status
+    };
+    assert_eq!((ask().await, ask().await), (204, 204));
+    until("the release command", || {
+        !sent(&posts, "/n1-n2-messages").is_empty()
+    })
+    .await;
+    assert_eq!(ask().await, 204);
+
+    let done = n1(5, 0, mt::PDU_SESSION_RELEASE_COMPLETE, &[]);
+    assert_eq!(handle_n1_sm_message(&r, &done).await.status, 204);
+    assert_eq!(settled_policy_deletes(&pcf_seen, "pol-2973", 1).await, 1);
+    side_effects_settled().await;
+    assert!(lookup_policy_binding(&r).is_none());
+    let transfers = sent(&posts, "/n1-n2-messages");
+    assert_eq!(transfers.len(), 1, "one command: {transfers:?}");
+    let command = policy::build_release_command(5, 0, 8);
+    assert_eq!(transfers[0]["n1"], serde_json::json!(command));
+    assert_eq!(
+        transfers[0]["n2InfoContainer"]["smInfo"]["n2InfoContent"]["ngapIeType"],
+        "PDU_RES_REL_CMD"
+    );
+    assert_eq!(sent(&posts, "/sm-status").len(), 1);
+    let n4_ends = pfcp_path::pfcp_message_type::SESSION_DELETION_REQUEST;
+    assert_eq!(upf.seen().iter().filter(|t| **t == n4_ends).count(), 1);
+    for end in ["/smf-registrations/5", "/sdm-subscriptions/sub-5"] {
+        let udm = udm_seen.lock().unwrap();
+        let ends = udm
+            .iter()
+            .filter(|(m, u)| m == "DELETE" && u.contains(supi) && u.ends_with(end));
+        assert_eq!(ends.count(), 1, "{end}: {udm:?}");
+    }
+    // It is over.
+    assert_eq!(ask().await, 404);
+    stop_udm_leg();
+    std::env::remove_var("PCF_URI");
+    udm_srv.stop().await.ok();
+    pcf_srv.stop().await.ok();
     srv.stop().await.ok();
 }
 
