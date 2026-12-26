@@ -14,8 +14,8 @@
 //!   - Compatible with standard SCTP implementations (Open5GS, srsRAN, etc.)
 //!   - Docker: use `38412:38412/sctp` port mapping
 //!
-//! - `dtls` (part of `kernel`): DTLS over SCTP (RFC 6083) for N2, the protocol part only. No
-//!   transport uses it yet.
+//! - `dtls` (part of `kernel`): DTLS over SCTP (RFC 6083) for N2, the protocol part. The
+//!   transport for it is in `kernel`; the userspace one has no SCTP-AUTH, which DTLS needs.
 //!
 //! # Docker SCTP Setup
 //! To enable kernel SCTP in Docker:
@@ -48,20 +48,26 @@ pub use kernel::KernelSctpSocket;
 pub mod kernel_server;
 
 #[cfg(all(feature = "kernel", feature = "sctp-proto"))]
-pub use kernel_server::{Admission, KernelSctpServer, Refusal};
+pub use kernel_server::{Admission, DtlsCounts, KernelSctpServer, Refusal, ServerDtls};
 
-#[cfg(any(test, all(feature = "kernel", feature = "sctp-proto")))]
+// DTLS over it (#2688), for the server and for a gNB.
+#[cfg(feature = "kernel")]
+pub mod kernel_dtls;
+#[cfg(feature = "kernel")]
+mod kernel_io;
+
+#[cfg(any(test, feature = "kernel"))]
 mod outbound;
 
 /// The most octets that wait in either server for one association, what each message or chunk
 /// costs besides its data included.
-#[cfg(any(test, feature = "sctp-proto"))]
+#[cfg(any(test, feature = "sctp-proto", feature = "kernel"))]
 pub(crate) const MAX_WAITING: usize = 4 << 20;
 /// How long nothing of that is taken before the peer is given up.
-#[cfg(any(test, feature = "sctp-proto"))]
+#[cfg(any(test, feature = "sctp-proto", feature = "kernel"))]
 pub(crate) const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-// DTLS over SCTP for N2 (#2688), without a transport yet
+// DTLS over SCTP for N2 (#2688), without the transport
 #[cfg(feature = "dtls")]
 pub mod dtls;
 

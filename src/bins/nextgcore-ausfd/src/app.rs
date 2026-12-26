@@ -147,6 +147,8 @@ struct AusfSection {
     /// AMF's network: `MCC-MNC` or `MCC-MNC-NID` (#2650)
     #[serde(default)]
     serving_networks: Vec<String>,
+    /// The subscribers that the profile at the NRF says this AUSF serves (#3511)
+    served_subscribers: Option<nextgcore_sbi::subscriber::ServedSubscribers>,
     sbi: Option<SbiYaml>,
 }
 
@@ -331,9 +333,14 @@ pub async fn run() -> Result<()> {
                     })?;
                     if let Some(ausf) = yaml.ausf {
                         let networks = parse_serving_networks(&ausf.serving_networks)?;
+                        let served = ausf.served_subscribers.unwrap_or_default();
+                        let served = served
+                            .info(nextgcore_sbi::types::NfType::Ausf)
+                            .map_err(|e| anyhow::anyhow!("ausf.served_subscribers.{e}"))?;
                         if let Ok(mut context) = ausf_self().write() {
                             context.set_disaster_roaming(ausf.disaster_roaming);
                             context.set_serving_networks(networks);
+                            context.set_ausf_info(served);
                         }
                         if let Some(sbi) = ausf.sbi {
                             // Override the advertised/bind SBI address with the
@@ -2427,7 +2434,11 @@ async fn register_with_nrf(
             .to_string();
 
     // Build NF Profile for registration
-    let nf_profile = build_nf_profile(&nf_instance_id, sbi_addr, sbi_port, sbi_scheme);
+    let served = ausf_self().read().map_or(None, |c| c.ausf_info().cloned());
+    let nf_profile = nextgcore_sbi::subscriber::with_info(
+        build_nf_profile(&nf_instance_id, sbi_addr, sbi_port, sbi_scheme),
+        served,
+    );
 
     let path = format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}");
     log::debug!("NRF registration: PUT {path}");

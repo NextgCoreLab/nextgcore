@@ -1,0 +1,704 @@
+//! Which subscribers an NF serves (#3511): the SUPI and GPSI ranges and the Routing
+//! Indicators in the `ausfInfo`, `udmInfo` or `udrInfo` of its profile (TS 29.510 §6.1.6.2.6
+//! to §6.1.6.2.10). The NRF compares them in a discovery, and an NF that selects a producer by
+//! itself compares them the same way. [`ServedSubscribers`] is the setting of the producer.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+
+use crate::types::NfType;
+
+/// The entries of the list `name` of `v`. An empty list counts as absent (`minItems: 1`).
+pub fn list<'a>(v: &'a Value, name: &str) -> Option<&'a Vec<Value>> {
+    v.get(name)?.as_array().filter(|l| !l.is_empty())
+}
+
+/// The `name` data of a profile: the single attribute (`smfInfo`) and each entry of the
+/// map (`smfInfoList`).
+pub fn infos<'a>(profile: &'a Value, name: &str) -> Vec<&'a Value> {
+    let map = profile
+        .get(format!("{name}List"))
+        .and_then(Value::as_object);
+    let entries = map.into_iter().flat_map(Map::values);
+    profile.get(name).into_iter().chain(entries).collect()
+}
+
+/// The data of a profile that says which subscribers the NF serves, by the NF type:
+/// `udmInfo` and `udmInfoList` of a UDM, and so on.
+pub fn subscriber_infos(profile: &Value) -> Vec<&Value> {
+    infos(profile, &subscriber_info_name(profile))
+}
+
+fn subscriber_info_name(profile: &Value) -> String {
+    let nf_type = profile.get("nfType").and_then(Value::as_str);
+    let mut name: String = nf_type
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    name.push_str("Info");
+    name
+}
+
+/// The attributes with the SUPI ranges, and those with the GPSI ranges. The CHF names
+/// its own differently (TS 29.510 Table 6.1.6.2.32-1).
+pub const SUPI_RANGES: [&str; 2] = ["supiRanges", "supiRangeList"];
+pub const GPSI_RANGES: [&str; 2] = ["gpsiRanges", "gpsiRangeList"];
+
+/// Every list of SUPI or GPSI ranges in the profile's subscriber data, with its JSON
+/// Pointer.
+pub fn range_lists(profile: &Value) -> Vec<(String, &Vec<Value>)> {
+    let mut lists = Vec::new();
+    for (at, info) in infos_at(profile, &subscriber_info_name(profile)) {
+        for ranges in SUPI_RANGES.iter().chain(&GPSI_RANGES) {
+            if let Some(l) = list(info, ranges) {
+                lists.push((format!("{at}/{ranges}"), l));
+            }
+        }
+    }
+    lists
+}
+
+/// As [`infos`], each with its JSON Pointer.
+pub fn infos_at<'a>(profile: &'a Value, name: &str) -> Vec<(String, &'a Value)> {
+    let single = profile.get(name).map(|info| (format!("/{name}"), info));
+    let map = profile
+        .get(format!("{name}List"))
+        .and_then(Value::as_object);
+    let entries = map.into_iter().flatten().map(|(key, info)| {
+        let key = key.replace('~', "~0").replace('/', "~1");
+        (format!("/{name}List/{key}"), info)
+    });
+    single.into_iter().chain(entries).collect()
+}
+
+/// Whom a producer is looked for. An attribute that is `None` is not compared.
+///
+/// Not `Debug`: a subscriber's identity goes into no log.
+#[derive(Clone, Copy, Default)]
+pub struct Subscriber<'a> {
+    pub supi: Option<&'a str>,
+    pub gpsi: Option<&'a str>,
+    /// The Routing Indicator of the SUCI (TS 23.003 §2.2B).
+    pub routing_indicator: Option<&'a str>,
+}
+
+impl Subscriber<'_> {
+    /// Whether the NF of `profile` serves the subscriber: one entry of its subscriber data
+    /// covers it in all that is asked for (TS 29.510 Table 6.2.3.2.3.1-1). A profile without
+    /// such data serves everybody.
+    pub fn is_served_by(&self, profile: &Value) -> bool {
+        // R32 on #1957: one over the limit is excluded rather than compiled.
+        if (self.supi.is_some() || self.gpsi.is_some()) && too_many_range_patterns(profile) {
+            return false;
+        }
+        let infos = subscriber_infos(profile);
+        infos.is_empty() || infos.iter().any(|info| self.is_in(info))
+    }
+
+    /// Whether `info`, one entry of an NF's subscriber data, covers the subscriber.
+    ///
+    /// **An entry that declares no ranges covers everybody.** A deployment with one instance
+    /// normally declares nothing, so failing closed here would turn the first query with a
+    /// SUPI into an outage rather than a refinement. One that does declare ranges, but none
+    /// covering the subscriber, does not cover it: that is the point of the comparison.
+    pub fn is_in(&self, info: &Value) -> bool {
+        // Each is `^[0-9]{1,4}$`; every digit counts, "012" is not "12" (TS 23.003 §2.2B).
+        let routing_indicator = |wanted: &str| {
+            list(info, "routingIndicators")
+                .is_none_or(|l| l.iter().filter_map(Value::as_str).any(|v| v == wanted))
+        };
+        self.supi.is_none_or(|id| in_ranges(info, id, SUPI_RANGES))
+            && self.gpsi.is_none_or(|id| in_ranges(info, id, GPSI_RANGES))
+            && self.routing_indicator.is_none_or(routing_indicator)
+    }
+}
+
+/// Whether the ranges that `info` has under `names` cover `id`.
+fn in_ranges(info: &Value, id: &str, names: [&str; 2]) -> bool {
+    let ranges: Vec<&Value> = names
+        .iter()
+        .filter_map(|name| info.get(*name)?.as_array())
+        .flatten()
+        .collect();
+    if ranges.is_empty() {
+        return true;
+    }
+    // #1879: a `pattern` range matches the whole identity string; a `start`/`end` range
+    // compares its digit run, and does not apply to an identity with none (a `nai-` GPSI).
+    let digits = identity_digits(id);
+    let mut saw_evaluatable = false;
+    for range in ranges {
+        let verdict = identity_in_pattern(id, range)
+            .or_else(|| digits.and_then(|d| identity_in_range(d, range)));
+        match verdict {
+            Some(true) => return true,
+            Some(false) => saw_evaluatable = true,
+            None => {}
+        }
+    }
+    // Only ranges that cannot apply to this identity (malformed bounds, or numeric bounds
+    // against a non-numeric identity): not a refusal.
+    !saw_evaluatable
+}
+
+/// The digit run that identifies a subscriber, with the scheme prefix removed:
+/// `imsi-001010000000001` -> `001010000000001`, `msisdn-14155550100` ->
+/// `14155550100`. Returns `None` when no leading digit run is present (e.g. a
+/// `nai-` GPSI), which makes range matching inapplicable rather than false.
+fn identity_digits(id: &str) -> Option<&str> {
+    let rest = id.split_once('-').map_or(id, |(_, rest)| rest);
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or(rest, |end| &rest[..end]);
+    (!digits.is_empty()).then_some(digits)
+}
+
+/// Whether `digits` falls inside one `SupiRange`/`IdentityRange`
+/// (TS29510_Nnrf_NFManagement.yaml SupiRange: `oneOf [{start,end}, {pattern}]`).
+///
+/// Comparison is NUMERIC, not lexical: both bounds are constrained to
+/// `^[0-9]+$` precisely so they denote numbers, and `"100" < "99"` as strings
+/// would silently mis-bucket subscribers. Identities exceeding u128 are
+/// compared by (length, lexical) order, which is equivalent for digit strings.
+///
+/// The `pattern` alternative is [`identity_in_pattern`]'s; this returns `None`
+/// for it (and for a range whose bounds are not digit strings).
+fn identity_in_range(digits: &str, range: &Value) -> Option<bool> {
+    let start = range.get("start").and_then(|v| v.as_str())?;
+    let end = range.get("end").and_then(|v| v.as_str())?;
+    if !start.bytes().all(|b| b.is_ascii_digit()) || !end.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let cmp = |a: &str, b: &str| {
+        let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+    };
+    Some(cmp(digits, start).is_ge() && cmp(digits, end).is_le())
+}
+
+/// Longest `SupiRange`/`IdentityRange` `pattern` that is compiled (#1879).
+/// TS 29.510 sets no limit; real patterns are a PLMN prefix and a digit class.
+pub const MAX_RANGE_PATTERN_LEN: usize = 512;
+/// Most `pattern` ranges one profile may declare across all its SUPI and GPSI
+/// ranges (R32 on #1957 M1): the NRF refuses more at NFRegister/NFUpdate
+/// (400), and a profile over it is excluded rather than compiled. Real profiles declare a
+/// handful.
+pub const MAX_RANGE_PATTERNS_PER_PROFILE: usize = 64;
+
+/// Whether the profile declares more patterns than [`MAX_RANGE_PATTERNS_PER_PROFILE`].
+pub fn too_many_range_patterns(profile: &Value) -> bool {
+    let lists = range_lists(profile);
+    let ranges = lists.iter().flat_map(|(_, ranges)| ranges.iter());
+    ranges.filter(|r| r.get("pattern").is_some()).count() > MAX_RANGE_PATTERNS_PER_PROFILE
+}
+
+/// Compiled-program and lazy-DFA budgets per pattern, so one registered profile
+/// cannot make every selection that reaches it expensive (#1879).
+const RANGE_PATTERN_SIZE_LIMIT: usize = 256 * 1024;
+/// Patterns kept compiled; the cache is cleared rather than grown past this.
+const RANGE_PATTERN_CACHE_CAP: usize = 1024;
+
+/// A range `pattern` compiled for a full match, or `None` when it cannot be
+/// evaluated faithfully: too long, beyond the size budgets, or using ECMA-262
+/// syntax the linear-time engine does not have (backreferences, lookaround).
+///
+/// TS 29.510 §6.1.6.2.9 / §6.1.6.2.10: the pattern is "a regular expression
+/// according to the ECMA-262 dialect", and an identity is in the range "if and
+/// only if the SUPI \[GPSI\] string fully matches" it, hence `^(?:...)$`. The
+/// engine is the `regex` crate in byte mode without Unicode, so `\d`, `\w` and
+/// `\s` are ASCII classes as in ECMA-262 (without the `u` flag), and matching
+/// is linear in the identity's length whatever the pattern: no catastrophic
+/// backtracking for a peer to trigger.
+pub fn range_pattern(pattern: &str) -> Option<std::sync::Arc<regex::bytes::Regex>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Cache = HashMap<String, Option<Arc<regex::bytes::Regex>>>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    if pattern.len() > MAX_RANGE_PATTERN_LEN {
+        return None;
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(pattern) {
+        return hit.clone();
+    }
+    // R32 on #1957 M1: compiled OUTSIDE the lock, so one slow compile never
+    // serialises other discoveries behind it.
+    let build = |re: &str| {
+        regex::bytes::RegexBuilder::new(re)
+            .unicode(false)
+            .size_limit(RANGE_PATTERN_SIZE_LIMIT)
+            .dfa_size_limit(RANGE_PATTERN_SIZE_LIMIT)
+            .nest_limit(32)
+            .build()
+    };
+    // R32 on #1957: the pattern must parse ON ITS OWN first. An unbalanced
+    // `)` would otherwise close the `^(?:` wrap early (`imsi-001)|(?:` became
+    // `^(?:imsi-001)|(?:)$`, matching every identity); ECMA-262 rejects such a
+    // pattern too. A pattern that parses alone is balanced, so wrapping it
+    // cannot change its grouping.
+    let compiled = build(pattern)
+        .and_then(|_| build(&format!("^(?:{pattern})$")))
+        .map_err(|e| {
+            // debug, not warn: the pattern is whatever a registrant sent.
+            log::debug!("Range pattern {pattern:?} is not evaluated: {e}");
+        })
+        .ok()
+        .map(Arc::new);
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= RANGE_PATTERN_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), compiled.clone());
+    compiled
+}
+
+/// Whether the full identity string `id` (`imsi-...`, `msisdn-...`, `nai-...`)
+/// is in a `pattern` range (#1879): `None` when `range` is not the pattern form.
+/// A pattern that cannot be evaluated is `Some(false)`: it excludes the
+/// candidate rather than letting it serve identities it may not own, since
+/// serving one tenant's SUPI from another tenant's UDM is the failure this
+/// filter exists to prevent.
+fn identity_in_pattern(id: &str, range: &Value) -> Option<bool> {
+    let pattern = range.get("pattern").and_then(|v| v.as_str())?;
+    Some(range_pattern(pattern).is_some_and(|re| re.is_match(id.as_bytes())))
+}
+
+/// The setting `served_subscribers` of an AUSF, a UDM or a UDR: what its profile says about
+/// the subscribers it serves. What is not given is not restricted.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServedSubscribers {
+    supi_ranges: Option<Vec<ServedRange>>,
+    gpsi_ranges: Option<Vec<ServedRange>>,
+    routing_indicators: Option<Vec<String>>,
+    group_id: Option<String>,
+}
+
+/// One range: `start` and `end`, or a `pattern` (TS 29.510 §6.1.6.2.9).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServedRange {
+    start: Option<String>,
+    end: Option<String>,
+    pattern: Option<String>,
+}
+
+impl ServedSubscribers {
+    /// The `ausfInfo`, `udmInfo` or `udrInfo` of an NF of type `nf`; `None` when nothing is
+    /// set. An error says which part of the setting is wrong.
+    pub fn info(&self, nf: NfType) -> Result<Option<Value>, String> {
+        let not_for = |given: bool, name: &str| match given {
+            true => Err(format!("{name}: the {} profile has none", nf.to_str())),
+            false => Ok(()),
+        };
+        // TS 29.510 Tables 6.1.6.2.6-1 and 6.1.6.2.8-1.
+        not_for(
+            nf == NfType::Ausf && self.gpsi_ranges.is_some(),
+            "gpsi_ranges",
+        )?;
+        let of_a_udr = nf == NfType::Udr && self.routing_indicators.is_some();
+        not_for(of_a_udr, "routing_indicators")?;
+
+        let mut info = Map::new();
+        let lists = [
+            ("supi_ranges", "supiRanges", &self.supi_ranges),
+            ("gpsi_ranges", "gpsiRanges", &self.gpsi_ranges),
+        ];
+        let mut patterns = 0;
+        for (name, attribute, ranges) in lists {
+            let Some(ranges) = ranges else { continue };
+            not_empty(name, ranges.len())?;
+            let range = |(at, r): (usize, &ServedRange)| {
+                r.checked().map_err(|why| format!("{name}[{at}]: {why}"))
+            };
+            let checked: Result<Vec<Value>, String> =
+                ranges.iter().enumerate().map(range).collect();
+            info.insert(attribute.to_string(), checked?.into());
+            patterns += ranges.iter().filter(|r| r.pattern.is_some()).count();
+        }
+        if patterns > MAX_RANGE_PATTERNS_PER_PROFILE {
+            return Err(format!(
+                "{patterns} patterns, at most {MAX_RANGE_PATTERNS_PER_PROFILE} are possible"
+            ));
+        }
+        if let Some(indicators) = &self.routing_indicators {
+            not_empty("routing_indicators", indicators.len())?;
+            let is_one = |v: &&String| (1..=4).contains(&v.len()) && is_number(v);
+            if let Some(wrong) = indicators.iter().find(|v| !is_one(v)) {
+                return Err(format!(
+                    "routing_indicators: {wrong:?} is not 1 to 4 digits"
+                ));
+            }
+            info.insert("routingIndicators".to_string(), json!(indicators));
+        }
+        if let Some(group) = &self.group_id {
+            if group.trim().is_empty() {
+                return Err("group_id: is empty".to_string());
+            }
+            info.insert("groupId".to_string(), json!(group));
+        }
+        Ok((!info.is_empty()).then_some(Value::Object(info)))
+    }
+}
+
+/// `minItems: 1`. An empty list could be meant as "nobody", and the profile cannot say that.
+fn not_empty(name: &str, len: usize) -> Result<(), String> {
+    match len {
+        0 => Err(format!("{name}: is empty; leave it out to serve all")),
+        _ => Ok(()),
+    }
+}
+
+fn is_number(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl ServedRange {
+    fn checked(&self) -> Result<Value, String> {
+        match (&self.start, &self.end, &self.pattern) {
+            (Some(start), Some(end), None) => {
+                if !is_number(start) || !is_number(end) {
+                    return Err("start and end are digits only, without \"imsi-\"".to_string());
+                }
+                let range = json!({ "start": start, "end": end });
+                match identity_in_range(start, &range) {
+                    Some(true) => Ok(range),
+                    _ => Err("start is after end".to_string()),
+                }
+            }
+            (None, None, Some(pattern)) => match range_pattern(pattern) {
+                Some(_) => Ok(json!({ "pattern": pattern })),
+                None => Err(format!(
+                    "the pattern cannot be used: no valid expression, longer than \
+                     {MAX_RANGE_PATTERN_LEN} characters, or with a look-around or a back-reference"
+                )),
+            },
+            _ => Err("either start and end, or pattern".to_string()),
+        }
+    }
+}
+
+/// `profile` with the `info` of [`ServedSubscribers::info`], as `ausfInfo` of an AUSF.
+pub fn with_info(mut profile: Value, info: Option<Value>) -> Value {
+    if let Some(info) = info {
+        let name = subscriber_info_name(&profile);
+        profile[name] = info;
+    }
+    profile
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_identity_range_numeric_not_lexical() {
+        // The trap this guards: as STRINGS "100" < "99", so a lexical compare
+        // would place 100 outside {99..101}. Both bounds are ^[0-9]+$ precisely
+        // because they denote numbers.
+        let range = json!({"start": "99", "end": "101"});
+        assert_eq!(identity_in_range("100", &range), Some(true));
+        assert_eq!(identity_in_range("98", &range), Some(false));
+        assert_eq!(identity_in_range("102", &range), Some(false));
+        // Inclusive at both bounds.
+        assert_eq!(identity_in_range("99", &range), Some(true));
+        assert_eq!(identity_in_range("101", &range), Some(true));
+        // Leading zeros do not change the value.
+        let padded = json!({"start": "0099", "end": "0101"});
+        assert_eq!(identity_in_range("00100", &padded), Some(true));
+        // A pattern-only range is not evaluatable => None, never a false verdict.
+        assert_eq!(identity_in_range("100", &json!({"pattern": "^1.*$"})), None);
+        // Identities far beyond u128 still order correctly (length, then lexical).
+        let big = json!({
+            "start": "100000000000000000000000000000000000000000",
+            "end":   "300000000000000000000000000000000000000000"
+        });
+        assert_eq!(
+            identity_in_range("200000000000000000000000000000000000000000", &big),
+            Some(true)
+        );
+        assert_eq!(
+            identity_in_range("400000000000000000000000000000000000000000", &big),
+            Some(false)
+        );
+    }
+
+    /// #1879: the `pattern` form matches the WHOLE identity string as an
+    /// ECMA-262 expression; anything it cannot evaluate faithfully is a
+    /// non-match, never "serves everyone".
+    /// REVERT-VERIFIED: with the `^(?:...)$` anchoring dropped the partial
+    /// matches ("imsi-0010" inside a longer SUPI) are accepted; with
+    /// `identity_in_pattern` returning `None` every assertion on a pattern
+    /// range fails.
+    #[test]
+    fn a_pattern_range_is_a_full_ecma_match_1879() {
+        let p = |pattern: &str| json!({ "pattern": pattern });
+        let tenant_a = p("imsi-00101[0-9]{10}");
+        assert_eq!(
+            identity_in_pattern("imsi-001010000000001", &tenant_a),
+            Some(true)
+        );
+        assert_eq!(
+            identity_in_pattern("imsi-001020000000001", &tenant_a),
+            Some(false)
+        );
+        // A full match: neither a prefix nor a substring is enough.
+        assert_eq!(
+            identity_in_pattern("imsi-0010100000000012", &tenant_a),
+            Some(false)
+        );
+        assert_eq!(
+            identity_in_pattern("imsi-00101", &p("imsi-0010")),
+            Some(false)
+        );
+        // ECMA-262 classes are ASCII without the u flag.
+        assert_eq!(
+            identity_in_pattern("msisdn-4915112345", &p(r"msisdn-49\d+")),
+            Some(true)
+        );
+        assert_eq!(
+            identity_in_pattern("msisdn-49\u{0663}", &p(r"msisdn-49\d+")),
+            Some(false)
+        );
+        // Alternation is grouped, so the anchors bind both arms.
+        let either = p("imsi-001.*|imsi-002.*");
+        assert_eq!(identity_in_pattern("imsi-0021", &either), Some(true));
+        assert_eq!(identity_in_pattern("xx-imsi-0021", &either), Some(false));
+        // Not the pattern form.
+        assert_eq!(
+            identity_in_pattern("imsi-1", &json!({"start": "1", "end": "2"})),
+            None
+        );
+        // Unevaluatable: a backreference, lookahead, invalid, oversize or
+        // over-budget pattern is a non-match, each against an identity it
+        // WOULD match if it were evaluated.
+        let long = "a".repeat(MAX_RANGE_PATTERN_LEN + 1);
+        for (bad, id) in [
+            (r"(a)\1", "aa"),
+            ("imsi-(?=001).*", "imsi-001"),
+            ("(", "("),
+            (long.as_str(), long.as_str()),
+            ("(?:[0-9]{1,1000}){1,1000}", "1"),
+        ] {
+            assert_eq!(identity_in_pattern(id, &p(bad)), Some(false), "{bad}");
+        }
+        // R32 on #1957: an unbalanced `)` cannot escape the full-match wrap.
+        // REVERT-VERIFIED: with the bare-pattern parse removed this matches
+        // every identity (`^(?:imsi-001)|(?:)$`).
+        assert_eq!(
+            identity_in_pattern("imsi-999990000000001", &p("imsi-001)|(?:")),
+            Some(false)
+        );
+        assert_eq!(
+            identity_in_pattern("imsi-001", &p("imsi-001)|(?:")),
+            Some(false)
+        );
+        // The same shapes within budget do match, so the refusals above are the
+        // budget's and not the identity's.
+        assert_eq!(
+            identity_in_pattern("1", &p("(?:[0-9]{1,10}){1,10}")),
+            Some(true)
+        );
+        assert_eq!(identity_in_pattern("aaa", &p(&"a".repeat(3))), Some(true));
+    }
+
+    #[test]
+    fn test_identity_digits_strips_scheme_prefix() {
+        assert_eq!(
+            identity_digits("imsi-001010000000001"),
+            Some("001010000000001")
+        );
+        assert_eq!(identity_digits("msisdn-14155550100"), Some("14155550100"));
+        // Bare digits (no prefix) are accepted as-is.
+        assert_eq!(identity_digits("001010000000001"), Some("001010000000001"));
+        // A non-numeric GPSI has no digit run to range-match on.
+        assert_eq!(identity_digits("nai-user@example.com"), None);
+    }
+
+    fn of(supi: &str) -> Subscriber<'_> {
+        Subscriber {
+            supi: Some(supi),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_profile_serves_the_subscribers_that_one_entry_covers_3511() {
+        let ranges = |start: &str, end: &str| json!([{ "start": start, "end": end }]);
+        let two = json!({"nfType": "UDM", "udmInfoList": {
+            "a": {"supiRanges": ranges("999700000000000", "999700000000999"),
+                  "routingIndicators": ["12"]},
+            "b": {"supiRanges": [{"pattern": "^nai-.+@b\\.example$"}],
+                  "gpsiRanges": ranges("4915100", "4915199"),
+                  "routingIndicators": ["0012", "7"]},
+        }});
+        assert!(of("imsi-999700000000999").is_served_by(&two));
+        assert!(!of("imsi-999700000001000").is_served_by(&two));
+        assert!(of("nai-u@b.example").is_served_by(&two));
+        let only = |ranges: Value| json!({"nfType": "UDM", "udmInfo": {"supiRanges": ranges}});
+        let b = only(json!([{"pattern": "^nai-.+@b\\.example$"}]));
+        assert!(!of("nai-u@c.example").is_served_by(&b));
+        let digits = only(ranges("1", "2"));
+        assert!(
+            of("nai-u@c.example").is_served_by(&digits),
+            "digits say nothing of a NAI"
+        );
+
+        let with_ri = |supi, ri| Subscriber {
+            supi: Some(supi),
+            routing_indicator: Some(ri),
+            ..Default::default()
+        };
+        assert!(with_ri("imsi-999700000000001", "12").is_served_by(&two));
+        assert!(!with_ri("imsi-999700000000001", "0012").is_served_by(&two));
+        assert!(
+            !with_ri("imsi-999700000000001", "7").is_served_by(&two),
+            "the Routing Indicator of the other entry"
+        );
+        let gpsi = Subscriber {
+            gpsi: Some("msisdn-4915200"),
+            ..Default::default()
+        };
+        assert!(gpsi.is_served_by(&two), "entry a says nothing of GPSIs");
+
+        // Nothing is said: everybody is served.
+        for profile in [
+            json!({"nfType": "UDM"}),
+            json!({"nfType": "UDM", "udmInfo": {"groupId": "g"}}),
+            json!({"nfType": "UDM", "udmInfo": {"supiRanges": []}}),
+            // Not the data of this NF type.
+            json!({"nfType": "UDM", "ausfInfo": {"supiRanges": ranges("1", "2")}}),
+        ] {
+            assert!(with_ri("imsi-1", "9").is_served_by(&profile), "{profile}");
+        }
+
+        let patterns = vec![json!({"pattern": "imsi-.*"}); MAX_RANGE_PATTERNS_PER_PROFILE + 1];
+        let many = json!({"nfType": "AUSF", "ausfInfo": {"supiRanges": patterns}});
+        assert!(!of("imsi-1").is_served_by(&many));
+        assert!(Subscriber::default().is_served_by(&many));
+    }
+
+    fn info(nf: NfType, setting: Value) -> Result<Option<Value>, String> {
+        let setting: ServedSubscribers =
+            serde_json::from_value(setting).map_err(|e| format!("not read: {e}"))?;
+        setting.info(nf)
+    }
+
+    #[test]
+    fn the_setting_becomes_the_info_of_the_profile_3511() {
+        let ranges = json!([{"start": "001010000000000", "end": "001010000000999"},
+                            {"pattern": "^imsi-00102[0-9]{10}$"}]);
+        let setting = json!({"supi_ranges": ranges, "gpsi_ranges": [{"start": "49", "end": "50"}],
+                             "routing_indicators": ["0", "0012"], "group_id": "udm-1"});
+        let expected = json!({"supiRanges": ranges, "gpsiRanges": [{"start": "49", "end": "50"}],
+                              "routingIndicators": ["0", "0012"], "groupId": "udm-1"});
+        assert_eq!(
+            info(NfType::Udm, setting).as_ref(),
+            Ok(&Some(expected.clone()))
+        );
+        let profile = with_info(json!({"nfType": "UDM"}), Some(expected.clone()));
+        assert_eq!(profile, json!({"nfType": "UDM", "udmInfo": expected}));
+
+        assert_eq!(info(NfType::Udr, json!({})), Ok(None));
+        assert_eq!(
+            with_info(json!({"nfType": "UDR"}), None),
+            json!({"nfType": "UDR"})
+        );
+
+        let most = vec![json!({"pattern": "imsi-1"}); MAX_RANGE_PATTERNS_PER_PROFILE];
+        assert!(info(NfType::Udm, json!({"supi_ranges": most})).is_ok());
+    }
+
+    #[test]
+    fn a_wrong_setting_is_refused_with_its_place_3511() {
+        let one = json!([{"start": "1", "end": "2"}]);
+        let half = vec![json!({"pattern": "imsi-1"}); MAX_RANGE_PATTERNS_PER_PROFILE / 2 + 1];
+        let long = "1".repeat(MAX_RANGE_PATTERN_LEN + 1);
+        for (nf, setting, place) in [
+            (
+                NfType::Ausf,
+                json!({"gpsi_ranges": one}),
+                "gpsi_ranges: the AUSF",
+            ),
+            (
+                NfType::Udr,
+                json!({"routing_indicators": ["1"]}),
+                "routing_indicators: the UDR",
+            ),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": []}),
+                "supi_ranges: is empty",
+            ),
+            (
+                NfType::Udm,
+                json!({"routing_indicators": []}),
+                "routing_indicators: is empty",
+            ),
+            (
+                NfType::Udm,
+                json!({"routing_indicators": [""]}),
+                "is not 1 to 4 digits",
+            ),
+            (
+                NfType::Udm,
+                json!({"routing_indicators": ["1", "12345"]}),
+                "\"12345\"",
+            ),
+            (NfType::Udm, json!({"routing_indicators": ["1a"]}), "\"1a\""),
+            (NfType::Udm, json!({"group_id": " "}), "group_id"),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": [{"start": "1", "end": "2"}, {"start": "3"}]}),
+                "supi_ranges[1]: either",
+            ),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": [{"start": "1", "end": "2", "pattern": "1"}]}),
+                "supi_ranges[0]: either",
+            ),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": [{"start": "imsi-1", "end": "imsi-2"}]}),
+                "digits only",
+            ),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": [{"start": "10", "end": "9"}]}),
+                "after end",
+            ),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": [{"pattern": "imsi-("}]}),
+                "cannot be used",
+            ),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": [{"pattern": "(a)\\1"}]}),
+                "cannot be used",
+            ),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": [{"pattern": long}]}),
+                "cannot be used",
+            ),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": half, "gpsi_ranges": half}),
+                "at most 64",
+            ),
+            (NfType::Udm, json!({"supi_range": one}), "unknown field"),
+            (
+                NfType::Udm,
+                json!({"supi_ranges": [{"from": "1", "end": "2"}]}),
+                "unknown field",
+            ),
+        ] {
+            let refused = info(nf, setting.clone()).expect_err(&setting.to_string());
+            assert!(refused.contains(place), "{setting}: {refused}");
+        }
+    }
+}

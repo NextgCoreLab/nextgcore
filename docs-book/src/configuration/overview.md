@@ -153,7 +153,7 @@ checks the setting when it starts, and finds its producers, if it has any, itsel
 
 | NF | The SCP finds | The NF finds, and names to the SCP |
 |---|---|---|
-| amf | the AUSF, for an authentication, the UDM, for the subscription data, the registration of the UE and the subscription to changes, and the NSSF | the AUSF that has the vector of a UE, from its answer, for the rest of the authentication. The UDM that has the subscription, from its answer, to delete it there. When the SCP does not reach it, it finds another. The SMF and the PCF of a UE, the AMF that a 5G-GUTI names, the NSACF, which counts the UEs of all AMFs, the LMF, the NWDAF and the UCMF |
+| amf | the AUSF, for an authentication, the UDM, for the subscription data, the registration of the UE and the subscription to changes, the NSSF, the SMF of a new PDU session, by its slice, DNN, tracking area and access type, and the PCF of a UE | the AUSF that has the vector of a UE, from its answer, for the rest of the authentication. The UDM that has the subscription, from its answer, to delete it there. When the SCP does not reach it, it finds another. The SMF that has a PDU session and the PCF that has the policies of a UE, from their answers, the SMF of a PDN connection that comes from EPS, the AMF that a 5G-GUTI names, the NSACF, which counts the UEs of all AMFs, the LMF, the NWDAF and the UCMF |
 | ausf | the UDM, for the authentication vector and the result | the UDM that stored a result, from its answer, to remove the result there. When it does not answer, the SCP finds another |
 | dccf, nwdaf | the UDM, for the consent of a user and the subscription to its changes | the UDM that has the subscription, from its answer, to delete it there. The producers of the data that they collect: the choice needs their profiles |
 | lmf | the NEF, for the Application Layer IDs of a UE | the AMF that serves the UE, as its consumer names it, and has the subscriptions of the LMF |
@@ -425,6 +425,33 @@ Before routing, before the callback exemption and before any OAuth2 or resource-
 This is so a router and a per-path check can never disagree on which resource a path names (#1934: `//` once skipped a resource scope).
 
 A percent-encoded `/` (`%2F`) or `\` (`%5C`) inside a segment is accepted. A resource URI variable that is a free-form string (TS 29.519 `{appId}`, TS 29.122 `{scsAsId}`, `{afId}`) may carry one. No router or per-path check in this tree decodes a path before splitting it, so an encoded separator is one segment to all of them. A router that decodes must do so per segment, after splitting. The HTTP/3 prototype transport applies the same check.
+
+## Served subscribers
+
+A network can divide its subscribers over several AUSFs, UDMs or UDRs. `served_subscribers` of each says in its profile at the NRF whom it serves (TS 29.510 §6.1.6.2.6 to §6.1.6.2.8). For example:
+
+```yaml
+udm:
+  served_subscribers:
+    supi_ranges:
+      - start: "001010000000000"
+        end: "001010000499999"
+      - pattern: "^imsi-00102[0-9]{10}$"
+    gpsi_ranges:
+      - start: "4915100000000"
+        end: "4915199999999"
+    routing_indicators: ["0", "0012"]
+    group_id: "udm-group-1"
+```
+
+- A range has `start` and `end`, digits only and both inclusive, or a `pattern` that has to match the whole identity with its prefix (`imsi-`, `nai-`, `msisdn-`). At most 64 patterns of 512 characters each. Look-around and back-references are not possible.
+- `routing_indicators` have 1 to 4 digits each, and every digit counts: `0012` is not `12`.
+- Put the numbers in quotes. A number without them can be refused, and the start then fails.
+- What is left out is not restricted. With only a `group_id`, the NRF gives the NF for every subscriber: it does not know the subscribers of a group (#3528).
+- Give all instances with the same subscribers the same values.
+- An instance without the setting serves everybody. When only some instances have it, the NRF still gives the others for every subscriber.
+
+The NRF uses these values when a discovery names a subscriber or a Routing Indicator. The AMF, AUSF, SMF, PCF and UDM of this project do not name them yet when they look for an AUSF, a UDM or a UDR (#3511). So do not divide the subscribers between instances with different data yet.
 
 ## Common parameters and code defaults
 

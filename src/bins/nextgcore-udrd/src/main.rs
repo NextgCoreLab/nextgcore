@@ -154,6 +154,8 @@ struct UdrSection {
     sbi: Option<SbiYaml>,
     /// #87: `udr.group_id_map` — the Nudr_GroupIDmap assignments.
     group_id_map: Option<Vec<GroupIdMapYaml>>,
+    /// #3511: the subscribers that the profile at the NRF says this UDR serves.
+    served_subscribers: Option<nextgcore_sbi::subscriber::ServedSubscribers>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -163,6 +165,9 @@ struct UdrYaml {
 
 /// Global shutdown flag
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// The `udrInfo` of `udr.served_subscribers` (#3511).
+static UDR_INFO: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
 
 /// #87: the configured Nudr_GroupIDmap assignments, longest-prefix first.
 static GROUP_ID_MAP: std::sync::RwLock<Vec<GroupIdMapYaml>> = std::sync::RwLock::new(Vec::new());
@@ -438,6 +443,15 @@ async fn main() -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => anyhow::bail!("cannot read the configuration file {}: {e}", args.config),
     };
+    let section = config_yaml.as_ref().and_then(|yaml| yaml.udr.as_ref());
+    if let Some(served) = section.and_then(|udr| udr.served_subscribers.as_ref()) {
+        let info = served
+            .info(nextgcore_sbi::types::NfType::Udr)
+            .map_err(|e| anyhow::anyhow!("udr.served_subscribers.{e}"))?;
+        if let Some(info) = info {
+            let _ = UDR_INFO.set(info);
+        }
+    }
 
     // Initialize logging
     init_logging(&args)?;
@@ -5939,7 +5953,10 @@ async fn register_with_nrf(
         nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Udr)
             .to_string();
 
-    let nf_profile = build_udr_nf_profile(&nf_instance_id, sbi_addr, sbi_port, sbi_scheme);
+    let nf_profile = nextgcore_sbi::subscriber::with_info(
+        build_udr_nf_profile(&nf_instance_id, sbi_addr, sbi_port, sbi_scheme),
+        UDR_INFO.get().cloned(),
+    );
 
     let path = format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}");
     let response = client

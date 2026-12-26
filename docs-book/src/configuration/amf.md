@@ -114,7 +114,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 | `AMF_N26_ADDR` / `AMF_N26_PORT` | Opens the N26 GTPv2-C endpoint for EPS↔5GS interworking (idle-mode context transfer, connected-mode handover). Unset = no N26. Port default `2124`. A bind failure is logged and N26 stays off; the AMF still serves 5GC. |
 | `AMF_N26_MME_ADDR` | Comma-separated target MME N26 endpoints for 5GS→EPS Forward Relocation; a bare address gets port `2123`. Malformed entries are skipped with a log. |
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
-| `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). |
+| `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). The same for `PCF_SBI_ADDR` / `PCF_SBI_PORT` and `SMF_SBI_ADDR` / `SMF_SBI_PORT` when a UE registers or asks for a PDU session. |
 | `AMF_PEER_SBI_ADDR` / `AMF_PEER_SBI_PORT` | Fallback peer AMF (UE context transfer by 5G-GUTI) when the NRF cannot discover one. Port default `7777`. |
 | `LMF_SBI_ADDR` / `LMF_SBI_PORT` | Fallback LMF when none is discoverable via the NRF. |
 | `NWDAF_SBI_ADDR` / `NWDAF_SBI_PORT` | Fallback NWDAF for `paging.strategy: nwdaf-mobility` when none serving `nnwdaf-analyticsinfo` is discoverable via the NRF (logged when used). Port default `7777`. |
@@ -168,6 +168,17 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
   The `userspace` backend stores at most 512 KiB of received data for one association, its own bookkeeping of 256 bytes for each DATA chunk included. The window it advertises closes before that, so a gNB that follows RFC 9260 waits and loses nothing. If the store is full and nothing in it can be read, because a message is longer than that or never ends, the association is ended with an ABORT ("Out of Resource") and counted in `amf_sctp_associations_out_of_room_total`. INITs from one address are answered up to 64 per second, after a burst of 256; `amf_sctp_inits_dropped_total` counts the others. These limits cannot be configured.
 
   With the `kernel` backend a gNB that keeps its association up but does not read holds nobody else (#2675). What its socket has no room for waits in the AMF. When more than 4 MiB wait, or when the gNB takes nothing for 30 s, its association is aborted, handled as lost, and counted in `amf_sctp_associations_not_reading_total`. The `userspace` backend has the same two limits. These limits cannot be configured either.
+
+## Slice groups and the Configured NSSAI (#3285, #3274)
+
+The subscription can put S-NSSAIs into groups (NSSRG, `subscribedNsSrgList` of the `additionalSnssaiData` in the am-data). Then the S-NSSAIs of the Allowed NSSAI have at least one group in common (TS 23.501 §5.15.12.1). The order in the UE's request decides which ones. One that does not fit is in no rejected list, since the UE can have it without the others.
+
+The Registration Accept has a new Configured NSSAI in two cases:
+
+- the NSSF was asked, because the UE requested a subscribed S-NSSAI that this AMF does not serve, and it answered with a `configuredNssai`;
+- the requested S-NSSAIs have no group in common. The AMF then makes it from the subscription. It does not when the UE does not support the groups and the UDM sends `suppressNssrgInd`: this UE has every S-NSSAI on purpose.
+
+A UE that supports the groups (5GMM capability, NSSRG bit) gets every S-NSSAI and the groups of each. Another UE gets the default S-NSSAIs and those with all groups of the default ones, or every one when the UDM sends `suppressNssrgInd`. On the radio interface a group is a number from 0 to 255 (TS 24.501 §9.11.3.82), so **write the groups in the subscription as decimal numbers**. With another name the AMF still applies the group, but cannot tell it to the UE: it logs a warning, and configures the UE as one without support.
 
 ## Network Slice Admission Control (#1876)
 
@@ -241,8 +252,10 @@ The AMF enforces the restrictions of the UE's Access and Mobility Subscription d
 | Subscription data | What the AMF does |
 |---|---|
 | `forbiddenAreas`, `primaryRatRestrictions`, `ratRestrictions` | Refuses a registration there with 5GMM cause #15, or with #27 when both NR and E-UTRA are restricted. Refuses a handover to such a tracking area, or to a gNB (NR) or ng-eNB (E-UTRA) with a restricted RAT, and a handover to EPS when E-UTRA is restricted: the source gets a HANDOVER PREPARATION FAILURE with `ho-target-not-allowed`, and the UE stays there with its sessions (#3521). `ratRestrictions` counts only without `primaryRatRestrictions`. |
-| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session, and a handover into the area goes on. |
+| `serviceAreaRestriction` | Registers the UE and sends it the Service area list. In a non-allowed area it refuses a SERVICE REQUEST of type "signalling" or "data" and a request to establish or modify a PDU session with #28, and sets up no user plane in a registration update. The UE can still release a PDU session, and a handover into the area goes on. The AMF also refuses the request of an SMF to set up or modify a PDU session there, and to make the UE reachable, with `UE_IN_NON_ALLOWED_AREA` (#3474). With `maxNumOfTAs` or `maxNumOfTAsForNotAllowedAreas` the AMF adds the tracking areas that the UE visits to its allowed area until that number is reached; it starts again at each initial registration. |
 | `coreNetworkTypeRestrictions` | `EPC` refuses a handover to EPS in the same way (#3521). `5GC` is discarded, as TS 29.503 Table 6.1.6.2.4-1 asks of the AMF. |
+
+A change that the UDM or the PCF notifies is used at once (#3474). A connected UE and its gNB get it with a Configuration Update Command, an idle UE at its next connection. A UE that may not be registered any more where it is, is deregistered with the same cause. The AMF refuses the UDM's notification of a value that it cannot read. A NF that subscribed to the reachability of the UE is told `REGULATORY_ONLY` when the UE is in a non-allowed area, and `REACHABLE` when it no longer is.
 
 Exempt from the service area restriction:
 
@@ -279,14 +292,19 @@ The AMF acts on `odbPacketServices` of the UE's Access and Mobility Subscription
 
 A UE that has a PDU session for emergency services, or is registered for them, is not deregistered by the network, for whatever reason. Its other PDU sessions are released (TS 23.502 §4.2.2.3.3). The AMF does not deregister it later when the emergency session ends. A bar then refuses its next registration update.
 
-## Steering of roaming
+## Steering of roaming and UE parameters update
 
 When the UDM gives `sorInfo` with the Access and Mobility Subscription data of a registration, the AMF sends it to the UE in the REGISTRATION ACCEPT and passes the acknowledgement of the UE on to the UDM (TS 33.501 §6.14.2.1, #3494). The AMF has no setting for it and does not judge the content.
 
 - Information that cannot be coded is left out with a warning, and the registration goes on. `sorCmci` and the SNPN lists are sent only in a whole `sorTransparentContainer`.
 - A UE that is registered for emergency services only gets none.
+- `upuInfo`, and `sorInfo` that comes in a notification while the UE is registered, go in a DL NAS TRANSPORT of their own, after the registration is complete and the context of the UE is set up (TS 33.501 §6.14.2.2, §6.15.2.1). The AMF answers the notification when it has taken the information in, not when the UE has it. If the information cannot be coded, the other changes of the notification still apply; without any other change the answer is 400.
+- An idle UE is paged once for new information. If it does not answer, or cannot be paged, the information waits for its next connection.
+- Newer information replaces what still waits. While the UE owes the acknowledgement of one, a newer one of the same kind waits until it has come or the connection has ended.
+- After a registration update that needs no connection, the AMF keeps the connection for 5 seconds at most for the acknowledgement.
+- What waits stays through a registration that brings nothing newer. A new primary authentication drops it with a warning, because the UE has another K_AUSF then and would find a wrong MAC (TS 33.501 §6.14.2.1).
+- What waits is held in memory only. It is lost with a restart of the AMF, and, with a warning, when the UE is deregistered or moves to another AMF. The UDM can give it again with the subscription data of a registration.
 - An acknowledgement that the UDM does not take is tried again, for 5 minutes at most. A restart of the AMF drops one that it still waits for.
-- Not supported yet: information that comes while the UE is registered, and the UE parameters update (`upuInfo`).
 
 ## Location services
 
@@ -326,6 +344,13 @@ When the NRF does not answer, the AMF tries again for up to 12 seconds, as for a
 An emergency PDU session goes to an SMF that serves the slice and DNN of `amf.emergency`. With none it goes to an SMF without an `SmfInfo`, and as the last step to any known SMF: the log then has the warning "No SMF serves the slice and DNN of the emergency PDU session". Give one SMF the emergency slice and DNN when this line appears.
 
 `SMF_SBI_ADDR` and `SMF_SBI_PORT` are used only when no SMF is known.
+
+With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP selects the SMF, from the profiles that the NRF gives it for the S-NSSAI, the DNN, the tracking area and the access type (`access-type`, which an NRF of this version or later looks at). The differences:
+
+- When the SCP finds no SMF, the UE gets 5GMM cause #90 at once and no back-off timer, never #91: the SCP does not say whether only the DNN is missing.
+- An emergency session for which it finds none goes to any other SMF that serves the tracking area and the access type.
+- When the SCP or the NRF cannot be reached, the request is tried again for a while, as when no SMF can be reached.
+- The SMF is the one that the answer names. When it names none, the session is refused with #90, and `amf_sbi_producer_not_named` counts it. The SCP of this project always names it.
 
 A deployment with one SMF whose profile states no slices works as before, and so does one without an NRF, with `SMF_SBI_ADDR` and `SMF_SBI_PORT`. An smfd with `SMF_PGW_FQDN` set needs its other slices in [`smf.served_slices`](./smf.md): without them it is selected for the EPS interworking slice only.
 

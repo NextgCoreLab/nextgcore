@@ -59,6 +59,14 @@ pub fn serves_tai(info: &Value, tai: &Value) -> bool {
         || ranges.is_some_and(|l| l.iter().any(|r| range_contains(r, tai)))
 }
 
+/// Whether an `SmfInfo` supports `access_type`, if that is given. Without `accessType` "it shall
+/// be assumed the both access types are supported" (TS 29.510 Table 6.1.6.2.12-1).
+pub fn serves_access(info: &Value, access_type: Option<&str>) -> bool {
+    access_type.is_none_or(|wanted| {
+        list(info, "accessType").is_none_or(|held| held.iter().any(|a| a == wanted))
+    })
+}
+
 /// Whether one `xxxInfo` object serves a TAI of `wanted`, a `TaiRange` with `start` and
 /// `end`. A `pattern` in the profile is not compared with it.
 pub fn serves_part_of(info: &Value, wanted: &Value) -> bool {

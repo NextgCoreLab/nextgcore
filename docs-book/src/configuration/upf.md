@@ -89,6 +89,13 @@ Defaults below are the real clap `default_value`s from the source.
 | `--nrf-uri` | string | `""` (empty = disabled) | Opt-in NRF base URI (e.g. `http://127.0.0.10:7777`). When set, the UPF registers a UPF NFProfile and PATCHes a real PFCP-session `/load` gauge on each heartbeat (code comment cites TS 29.510 §5.2.2.3.2). Empty disables the SBI/NRF plane entirely; NRF failures are log-only and never affect packet forwarding. |
 | `--nat-exclude` | list | empty | DN prefixes the UE subnet is **not** source-NATed toward (#1455): comma-separated IPv4 prefixes or addresses, e.g. `10.60.0.0/24`; `UPF_NAT_EXCLUDE` when the flag is not given. Traffic to them leaves with the UE's own address, so a DN server, EAS or AF can identify the UE by it (TS 23.502 §4.15.10). The exclusions go in a nat chain of their own, `UPF-NAT-EXCLUDE`, flushed and refilled at every start and jumped to from the head of `POSTROUTING`, so they also win over a MASQUERADE a container wrapper installed first (the k8s, Helm and EKS manifests do). Any exclusion that cannot be installed refuses startup. Empty: the single MASQUERADE as before (the UPF only flushes a `UPF-NAT-EXCLUDE` an earlier run left). Duplicates are merged; `0.0.0.0/0` turns NAT off everywhere and is logged as a warning. See the notes below. |
 | `--session-metrics` | `off`\|`seid`\|`seid-ue-ip` | `off` | Per-session byte counters on `/metrics` (#1455): `upf_session_ul_bytes_total` / `upf_session_dl_bytes_total`, one series per live PFCP session, labelled `seid="0x.."` (the UPF SEID as upfd logs it); `seid-ue-ip` also adds `ue_ipv4`. Never a SUPI. `UPF_SESSION_METRICS` when the flag is not given; an unknown value refuses startup. **Unbounded cardinality** (one series per session; `--max-sessions` does not cap it): opt-in, for deployments with few sessions. Off: `/metrics` is unchanged. |
+| `--ethernet-tap` | list | empty | Network instances with [Ethernet PDU sessions](#ethernet-pdu-sessions), each with its TAP device: `name=device`, with commas between them, e.g. `factory=tap0`. `UPF_ETHERNET_TAP` when the flag is not given. Empty: no Ethernet PDU sessions, and nothing below has an effect. |
+| `--ethernet-ue-to-ue` | bool | `true` | Whether frames go from one Ethernet PDU session to another of the same network instance. `false` holds for broadcast and multicast frames too: they then go to N6 alone. |
+| `--ethernet-pin-addresses` | bool | `false` | Keep a MAC address behind the session, or behind N6, where it was learned, until it is not used for `--ethernet-ageing-secs`. Otherwise it moves to where it is used (TS 23.501 §5.8.2.5.3). |
+| `--ethernet-max-addresses` | u32, from 1 | `64` | The most MAC addresses that are learned behind one session, all VLANs together. |
+| `--ethernet-max-moves` | u32 | `10` | How many MAC addresses may move to one session in a minute. `0`: none. |
+| `--ethernet-max-floods` | u32 | `200` | How many frames for a broadcast, multicast or unknown address one session may send in a second. From N6 come ten times as many. `0`: none. |
+| `--ethernet-ageing-secs` | u32, from 1 | `300` | How long a MAC address is known without use. |
 
 ### Environment variables
 
@@ -100,6 +107,7 @@ Defaults below are the real clap `default_value`s from the source.
 | `UPF_SESSION_METRICS` | `off` | `--session-metrics` when the flag is not given. |
 | `UPF_WORKERS` | unset | `--workers` when the flag is not given. |
 | `UPF_MAX_SESSIONS` | `1024` | `--max-sessions` when the flag is not given. |
+| `UPF_ETHERNET_TAP`, `UPF_ETHERNET_UE_TO_UE`, `UPF_ETHERNET_PIN_ADDRESSES`, `UPF_ETHERNET_MAX_ADDRESSES`, `UPF_ETHERNET_MAX_MOVES`, `UPF_ETHERNET_MAX_FLOODS`, `UPF_ETHERNET_AGEING_SECS` | unset | The `--ethernet-...` flag of the same name when it is not given. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4317` | OTLP endpoint for OpenTelemetry tracing (initialization is best-effort; failure is ignored). |
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
@@ -111,7 +119,7 @@ Defaults below are the real clap `default_value`s from the source.
 - **Reports:** the data plane emits Downlink Data Reports (on first buffered downlink packet) and Error Indication Reports over N4. URRs provisioned by the SMF are measured and enforced (Volume/Time Quota, #80), Usage Reports are sent, and an explicit Query URR IE is honoured (#428). The usage of a report that the SMF refuses, or never answers, goes back to its URRs and is in their next report. When the refusal is "Session context not found", the UPF also deletes the session, unless it was established less than 12 s ago (#2763). A Session Deletion Response carries each URR's final report (TERMR, TS 29.244 §6.3.4.3). The report is taken once the data plane has removed the session, so it includes what the session forwarded while the deletion was being applied (#2301). A Query URR Reference (IE 125) beside a Query URR or QAURR is echoed in every usage report that answers the query (#1835). This includes the final report of a URR the same message removes when the query covers it, which then sets IMMER beside TERMR (#1852). A Session Modification carrying both the QAURR flag and a Query URR IE, which TS 29.244 Table 7.5.4.1-1 NOTE 3 makes exclusive, is rejected with cause Mandatory IE incorrect (offending IE PFCPSMReq-Flags), and nothing in it is applied (#1816).
 - **Buffered downlink packets** (TS 29.244 §5.2.3.1): a session holds the number of packets its BAR suggests, else 512, within the limits above for all sessions. The first packet of each QoS flow of a FAR with BUFF and NOCP raises a Downlink Data Report (#2750). One that the SMF does not answer, or refuses for a reason that may pass, is raised again while the packets wait: after 2 s, doubled up to 60 s (#2749). After each Session Modification a buffered packet is handled by the FAR of its own PDR as it is then: sent with that flow's QFI and marking and counted by its URRs, kept, or dropped (#2748).
 - **A failed task ends the UPF:** when the data plane, the PFCP server, the session event, the report, the downlink buffer or the URR check task ends while no shutdown was requested, the UPF logs the reason, deregisters from the NRF, shuts down and exits with a failure code, so that its supervisor restarts it (#3142).
-- **Rules that cannot be applied:** a PDR, FAR or URR with an IE that this UPF does not implement and that changes which packets match, or what happens to them (Application ID, Ethernet Packet Filter, Framed-Route, Activate Predefined Rules, Redirect Information, Duplicating Parameters, FAR ID for Quota Action and others), is refused with Rule creation/modification failure, naming the rule (#2756). So is a PDR without a local F-TEID in a session without a UE IP address (#2759). Other IEs that are not read, for statistics or reports, are logged once.
+- **Rules that cannot be applied:** a PDR, FAR or URR with an IE that this UPF does not implement and that changes which packets match, or what happens to them (Application ID, Ethernet Packet Filter without `--ethernet-tap`, Framed-Route, Activate Predefined Rules, Redirect Information, Duplicating Parameters, FAR ID for Quota Action and others), is refused with Rule creation/modification failure, naming the rule (#2756). So is a PDR without a local F-TEID in a session without a UE IP address (#2759). Other IEs that are not read, for statistics or reports, are logged once.
 - **Sessions without a UE IP address** (an I-UPF's, a data forwarding tunnel, an MB-SMF's N4mb session) are found by their F-TEIDs. An Access PDR whose FAR forwards to Access is a relay: its G-PDUs go to the tunnel of the FAR, under its QERs and URRs (#2759).
 - **The tunnel to the SMF** (N4-u, TS 29.244 §5.3.1, #2668): a FAR with Destination Interface CP-function sends the packets of its PDR to the GTP-U tunnel of its Outer Header Creation, and a PDR with Source Interface CP-function takes what the SMF sends back, on its own F-TEID. It is for the Router and Neighbor Solicitations of a UE, which the SMF answers. Only what a PDR of the SMF names goes there, and of one session at most 20 packets at once and then 10 a second, uplink and downlink together; the others are dropped as `cp_limit` in `upf_dataplane_dropped_packets_by_reason_total`. A PDR with Source Interface CP-function and no local F-TEID, a FAR to the CP-function without a TEID and an address, and a rule for an interface that this UPF does not have (it has Access, Core and CP-function, and as a destination SGi-LAN/N6-LAN, which is N6 like Core) are refused with Rule creation/modification failure, naming the rule.
 - **Source of uplink packets** (TS 23.501 §5.6.1): of a session with a UE address, only packets from its IPv4 address or its IPv6 prefix are forwarded. Others are dropped as `spoofed`, also IPv6 packets of a session with no IPv6 prefix. A link-local or unspecified IPv6 source is taken only toward the SMF or, on N9, the PSA, and else dropped as `ul_link_local`: that is the UE's own traffic on its link, such as multicast listener reports, and no sign of an attack.
@@ -126,6 +134,78 @@ Defaults below are the real clap `default_value`s from the source.
 - **`--nat-exclude` applies to new flows.** NAT is decided on a connection's first packet, so a flow that was already masqueraded (for instance across a UPF restart that added the exclusion) stays NATed while its conntrack entry lives. Flush conntrack, or wait for the flow to end.
 - **`--session-metrics seid-ue-ip` puts UE addresses on `/metrics`.** The listener is unauthenticated. It binds loopback by default (`NEXTGCORE_METRICS_BIND`), but the shipped compose files and manifests set `0.0.0.0` inside the container or pod network, so anything that can reach the pod can read them. Use `seid` unless the deployment needs to join a session to the address a DN saw.
 - **Validation status:** UPF behavior has been exercised in the project's matched-simulator Docker E2E suite (UE→UPF GTP-U traffic). This is internal test validation, not third-party conformance certification.
+
+## Ethernet PDU sessions
+
+Off by default (#3509). With `--ethernet-tap factory=tap0` the UPF is a bridge for the network
+instance `factory`: the TAP device is its N6 interface, and each Ethernet PDU session is one
+more (TS 23.501 §5.6.10.2 and §5.8.2.5.3). **The SMF of this release still refuses Ethernet
+sessions, so the setting has no effect yet for a UE.**
+
+**The network.** The UPF creates the device, or opens one that is there, sets its MTU to 1400
+and brings it up. It gets no address. Connect it to the data network by a bridge, in the network
+namespace of the UPF:
+
+```bash
+ip link add br0 type bridge && ip link set br0 up
+ip link set eth1 master br0      # the interface to the data network
+ip tuntap add dev tap0 mode tap  # before the UPF starts, so that it stays in the bridge
+ip link set tap0 master br0
+```
+
+- A frame may carry 1400 octets after its header and VLAN tags, as an IP packet on N6. Hosts in
+  the data network need an MTU of at most 1400 too: there is no fragmentation for Ethernet, and
+  larger frames are dropped as `oversize`.
+- The UPF needs `/dev/net/tun`, `NET_ADMIN` and the `ip` command, as for its TUN device. The UPF
+  of the compose files, of `k8s/manifests`, which the EKS, kind and OpenShift profiles use, and of
+  the Helm chart has them where it has a data plane. With `--no-dataplane` (the control-plane-only
+  profiles, and the phases `p1` and `p1b` on OpenShift) there are no Ethernet sessions.
+- None of these files connects the pod or container to a second network. That is for the
+  deployment to add, for instance with a network attachment for `eth1`.
+
+**Forwarding.**
+
+- The UPF learns which MAC address is behind which session, or behind N6, from the source of
+  each frame, for each VLAN on its own (C-TAG and S-TAG).
+- A frame for a known address goes there, also from one session to another. One for a broadcast,
+  multicast or unknown address goes to N6 and to the other sessions of its VLAN. A session is in
+  a VLAN when one of its downlink filters names it, or when its UE uses it. Frames without a tag
+  go to all sessions.
+- The rules of a session come first: only a frame that its PDRs, QERs and FARs let through is
+  learned from, and only one that goes somewhere is counted in its URRs.
+- Frames to the addresses 01-80-C2-00-00-00 to -0F (spanning tree, LLDP, IEEE 802.1X) are not
+  forwarded, as by any bridge (IEEE 802.1Q §8.6.3).
+- VLAN tags go through as they are. A rule that is to add or to remove one is refused.
+
+**Which addresses a UE may use.**
+
+- By default any, as TS 23.501 has it, and an address moves to where it is used, so that a
+  device can go from one UE to another. A UE can then also take the address of another UE or of
+  the gateway, for as long as its owner does not send.
+- When all uplink PDRs of a session have filters with MAC addresses, these are its allowed ones.
+  The UPF drops frames from others, and gives an allowed address to no other session.
+- `--ethernet-pin-addresses true` keeps each address where it was first seen. A device that
+  changes the UE is then out of reach until its address is too old.
+
+**Metrics.** They are there with Ethernet only, and have no addresses:
+`upf_ethernet_addresses`, `upf_ethernet_address_moves_total` and
+`upf_ethernet_flooded_frames_total`, for each network instance, and these reasons of
+`upf_dataplane_dropped_packets_by_reason_total`:
+
+| Reason | The frame |
+|---|---|
+| `eth_malformed` | is cut off, has a group address as its source, or is for a reserved address |
+| `eth_source_taken` | is from an address that another session is allowed, or that is pinned elsewhere |
+| `eth_address_limit` | has one more source address than `--ethernet-max-addresses` |
+| `eth_move_limit` | has one more moved address than `--ethernet-max-moves` |
+| `eth_flood_limit` | is one more than `--ethernet-max-floods` |
+| `eth_no_port` | is for an address behind the interface it came from, or for no other interface |
+
+**What the SMF sees.** With a TAP device the UPF sets MACD in the Packet Inspection
+functionality of its association (TS 29.244 §8.2.250). A session for a network instance without
+a TAP device is refused with cause 76, Service not supported. Without `--ethernet-tap` all is as
+in earlier releases: MACD is not set, and a PDR for Ethernet is refused with cause 73. Reports of
+the MAC addresses in use, and ARP and Neighbor Discovery proxying, are not implemented.
 
 ## Parsed-but-inert summary
 

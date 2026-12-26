@@ -202,10 +202,14 @@ fn far_id(far: &[u8]) -> Option<u32> {
 /// The GTP-U peer of a (Update) Forwarding Parameters IE (its address, and a second
 /// IPv6 one for a dual-stack header), and whether its Destination Interface is
 /// Access (§8.2.24, value 0); `access_default` when the IE has none.
+/// `None` for the tunnel to this SMF (#2668): when it fails, the session's own go on.
 fn peer_of(fp: &[u8], access_default: Option<bool>) -> Option<((IpAddr, Option<IpAddr>), bool)> {
+    let interface = find_ie(fp, pfcp_ie::DESTINATION_INTERFACE).and_then(|v| v.first());
+    if interface.is_some_and(|di| di & 0x0f == crate::cp_tunnel::CP_FUNCTION) {
+        return None;
+    }
     let addrs = find_ie(fp, pfcp_ie::OUTER_HEADER_CREATION).and_then(outer_header_ips)?;
-    let access = find_ie(fp, pfcp_ie::DESTINATION_INTERFACE)
-        .and_then(|v| v.first())
+    let access = interface
         .map(|di| di & 0x0f == 0)
         .or(access_default)
         .unwrap_or(false);

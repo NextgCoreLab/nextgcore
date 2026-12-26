@@ -121,6 +121,15 @@ pub mod pfcp_ie {
     pub const F_TEID: u16 = 21;
     pub const NETWORK_INSTANCE: u16 = 22;
     pub const SDF_FILTER: u16 = 23;
+    pub const ETHERNET_PACKET_FILTER: u16 = 132;
+    pub const MAC_ADDRESS: u16 = 133;
+    pub const C_TAG: u16 = 134;
+    pub const S_TAG: u16 = 135;
+    pub const ETHERTYPE: u16 = 136;
+    pub const ETHERNET_FILTER_ID: u16 = 138;
+    pub const ETHERNET_FILTER_PROPERTIES: u16 = 139;
+    pub const ETHERNET_PDU_SESSION_INFORMATION: u16 = 142;
+    pub const PACKET_INSPECTION_FUNCTIONALITY: u16 = 360;
     pub const PRECEDENCE: u16 = 29;
     pub const VOLUME_THRESHOLD: u16 = 31;
     pub const TIME_THRESHOLD: u16 = 32;
@@ -1582,6 +1591,11 @@ pub struct ParsedPdi {
     /// #2208: the Source Interface Type (3GPP Interface Type IE 160, TS 29.244
     /// §8.2.118, Table 7.5.2.2-2), its 6-bit value: 11-14 N3, 15/21/23 N9.
     pub source_interface_type: Option<u8>,
+    /// #3509: the Ethernet Packet Filters. A frame matches the PDI if it matches any of them.
+    pub ethernet_filters: Vec<crate::ethernet::ParsedEthernetFilter>,
+    /// #3509: ETHI of the Ethernet PDU Session Information (§8.2.103): all downlink frames for
+    /// the session.
+    pub ethernet_session: bool,
 }
 
 /// Parse PDI IE
@@ -1631,6 +1645,13 @@ fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
         .iter()
         .map(|ie| ParsedSdfFilter::parse(&ie.value))
         .collect();
+
+    pdi.ethernet_filters = ParsedIe::find_all_ies(&ies, pfcp_ie::ETHERNET_PACKET_FILTER)
+        .iter()
+        .map(|ie| crate::ethernet::ParsedEthernetFilter::parse(&ie.value))
+        .collect::<Result<_, _>>()?;
+    pdi.ethernet_session = ParsedIe::find_ie(&ies, pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION)
+        .is_some_and(|ie| ie.value.first().is_some_and(|v| v & 1 != 0));
 
     Ok(pdi)
 }
@@ -1801,6 +1822,7 @@ pub struct ParsedUpdateFar {
     pub far_id: u32,
     pub apply_action: Option<u16>,
     pub destination_interface: Option<u8>,
+    pub network_instance: Option<String>,
     /// `Some(None)`: removed (null length).
     pub outer_header_creation: Option<Option<ParsedOuterHeaderCreation>>,
     /// `Some(None)`: removed (null length).
@@ -1834,6 +1856,9 @@ pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
         if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::DESTINATION_INTERFACE) {
             let v = ie.value.first().ok_or("Destination Interface is empty")?;
             far.destination_interface = Some(*v & 0x0F);
+        }
+        if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::NETWORK_INSTANCE) {
+            far.network_instance = Some(String::from_utf8_lossy(&ie.value).to_string());
         }
         if let Some(ie) = ParsedIe::find_ie(&fp, pfcp_ie::OUTER_HEADER_CREATION) {
             far.outer_header_creation = Some(if ie.value.is_empty() {
@@ -2281,6 +2306,9 @@ pub struct OptionalFeatures {
     /// QFQM: per QoS flow per UE QoS monitoring for packet delay (§5.24.4),
     /// `--qos-flow-monitoring` (#1389 part 3).
     pub qfqm: bool,
+    /// Ethernet Packet Filters (#3509), `--ethernet-tap`. They have no bit in the UP Function
+    /// Features but MACD of the Packet Inspection functionality (§8.2.250).
+    pub macd: bool,
 }
 
 /// UP Function Features actually implemented by this UPF.
@@ -2314,6 +2342,11 @@ pub fn upf_function_features(opt: OptionalFeatures) -> Vec<u8> {
 /// the UN6DM feature" (Tables 7.4.4.2-1, 7.4.4.4-1).
 fn add_up_features(builder: &mut PfcpMessageBuilder, opt: OptionalFeatures) {
     builder.add_tlv(pfcp_ie::UP_FUNCTION_FEATURES, &upf_function_features(opt));
+    if opt.macd {
+        // IPBD and MACD. Without the IE the SMF decides for itself what this UP function can
+        // (Table 7.4.4.2-1 NOTE 1); with it, SDF filters need their bit too.
+        builder.add_u8(pfcp_ie::PACKET_INSPECTION_FUNCTIONALITY, 0x03);
+    }
     if opt.un6dm {
         use nextgcore_pfcp::qos_monitoring::{N6DelayMeasurementProtocols, TypedIe};
         let mut v = bytes::BytesMut::new();

@@ -755,6 +755,8 @@ pub struct AusfContext {
     disaster_roaming: bool,
     /// `ausf.serving_networks` (#2650)
     serving_networks: Vec<crate::nausf_handler::Network>,
+    /// The `ausfInfo` of `ausf.served_subscribers` (#3511)
+    ausf_info: Option<serde_json::Value>,
     /// Context initialized flag
     initialized: AtomicBool,
 }
@@ -771,6 +773,7 @@ impl AusfContext {
             },
             disaster_roaming: false,
             serving_networks: Vec::new(),
+            ausf_info: None,
             initialized: AtomicBool::new(false),
         }
     }
@@ -792,6 +795,14 @@ impl AusfContext {
 
     pub fn set_serving_networks(&mut self, networks: Vec<crate::nausf_handler::Network>) {
         self.serving_networks = networks;
+    }
+
+    pub fn ausf_info(&self) -> Option<&serde_json::Value> {
+        self.ausf_info.as_ref()
+    }
+
+    pub fn set_ausf_info(&mut self, info: Option<serde_json::Value>) {
+        self.ausf_info = info;
     }
 
     /// Initialize the AUSF context

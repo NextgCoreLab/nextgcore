@@ -28,6 +28,7 @@ use crate::context::{
     UeContextTransferState, UeN1N2InfoSubscription, UnsupportedAreaKind, EBI_ASSIGNABLE,
     NEXTGCORE_INVALID_POOL_ID,
 };
+use crate::mobility_restrictions;
 use crate::namf_handler::{
     self, AccessType, DeregistrationData, DeregistrationReason, N1N2MessageTransferCause,
     N1N2MessageTransferReqData, N2InfoContainer, NgapIeType,
@@ -1247,6 +1248,9 @@ fn handle_ue_policy_notify_callback(
 /// - An applied change of the UE-AMBR queues the UE for a UE Context Modification
 ///   at NG-RAN (#1776, TS 23.502 §4.5.1), which the NGAP task sends if the UE is
 ///   CM-CONNECTED.
+/// - An applied change of the mobility restrictions queues the UE for a CONFIGURATION UPDATE
+///   COMMAND, which its NG-RAN node gets its new list with (TS 23.501 §5.3.4.1.2). A UE that
+///   may not be registered any more where it is, is deregistered.
 /// - An applied bar of packet services queues the UE for its deregistration, or the release
 ///   of its PDU sessions, which is the AMF's to do (TS 29.503 Table 6.1.6.2.8-1, NOTE 2).
 fn handle_sdm_notify_callback(
@@ -1279,8 +1283,11 @@ fn handle_sdm_notify_callback(
     let Ok(guard) = ctx.read() else {
         return context_not_found(supi);
     };
-    // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR.
+    // It reads the UE store, which is locked below.
+    let rat = crate::sbi_path::serving_rat_type(&ue);
+    // TS 29.507 §4.2.3.2: the PCF decides on a changed subscribed UE-AMBR or service area.
     let mut report = None;
+    let mut for_ue = false;
     let outcome = guard.ue_store().with_mut(ue.id, |state| {
         // Again under the lock: a re-subscription may have replaced the token.
         if !admitted(&state.amf_ue) {
@@ -1296,8 +1303,10 @@ fn handle_sdm_notify_callback(
         );
         Some(applied.map(|new| {
             let ue = &mut state.amf_ue;
-            let before = (ue.ue_ambr.downlink, ue.ue_ambr.uplink);
+            let before = InUse::by(ue);
             let barred_before = Bar::of(ue, ue.am_data.as_ref());
+            let refused_before = mobility_restrictions::refusal(ue, rat);
+            for_ue = crate::steering::take_in(new.for_ue, ue);
             if let Some(doc) = new.am_data {
                 crate::sdm_notify::adopt_am_data(supi, ue, doc);
                 report = crate::am_policy::subscription_change(&current.doc, ue)
@@ -1307,11 +1316,15 @@ fn handle_sdm_notify_callback(
             if let Some(doc) = new.smf_select_data {
                 ue.smf_select_data = Some(Box::new(doc));
             }
-            let ue_ambr_changed = before != (ue.ue_ambr.downlink, ue.ue_ambr.uplink);
-            (
-                ue_ambr_changed,
-                bar.map(|bar| (bar, operator_barring::cause(ue))),
-            )
+            let refused = mobility_restrictions::refusal(ue, rat);
+            let refused = refused.filter(|_| refused_before.is_none());
+            let ends = match (bar, refused) {
+                (Some(Bar::Registration), _) | (Some(_), None) => {
+                    bar.map(|bar| (bar, operator_barring::cause(ue)))
+                }
+                (_, refused) => refused.map(|cause| (Bar::Registration, cause)),
+            };
+            (before, InUse::by(ue), ends, ue.clone())
         }))
     });
     // #1776, TS 23.502 §4.5.1: a changed UE-AMBR is the UE context at NG-RAN to
@@ -1322,13 +1335,24 @@ fn handle_sdm_notify_callback(
     // that connects before the drain, on an Initial Context Setup built from what it
     // held before this change, is still brought up to date. Only an applied change
     // is queued, and a retry that changes nothing queues nothing.
-    if let Some(Some(Ok((true, _)))) = outcome {
-        guard.ue_ambr_modification_add(ue.id);
+    if let Some(Some(Ok((before, now, ends, _)))) = &outcome {
+        if !matches!(ends, Some((Bar::Registration, _))) {
+            before.queue_changes(&guard, ue.id, now);
+            // Not for a UE that is deregistered now: it is not paged for the information.
+            if for_ue {
+                guard.ue_information_add(ue.id);
+            }
+        }
     }
-    if let Some(Some(Ok((_, Some((bar, cause)))))) = outcome {
+    if let Some(Some(Ok((_, _, Some((bar, cause)), _)))) = outcome {
         log::info!(
-            "UE {}: the operator bars its packet services: {bar:?}",
-            ue.id
+            "UE {}: its changed subscription does not allow its {}: 5GMM #{}",
+            ue.id,
+            match bar {
+                Bar::Registration => "registration",
+                Bar::Sessions => "PDU sessions",
+            },
+            cause as u8
         );
         guard.network_dereg_add(crate::context::PendingNetworkDereg {
             amf_ue_ngap_id: ue.id,
@@ -1340,17 +1364,23 @@ fn handle_sdm_notify_callback(
         });
     }
     drop(guard);
+    if let Some(Some(Ok((before, now, _, ue)))) = &outcome {
+        if before != now {
+            fire_area_reachability(ue);
+        }
+    }
     if let Some((ue, change)) = report {
         crate::am_policy::spawn_report(&ue, change);
     }
     match outcome {
         None => context_not_found(supi),
         Some(None) => unknown_callback_token(supi, "SDM data change"),
-        Some(Some(Ok((ue_ambr_changed, _)))) => {
+        Some(Some(Ok((before, now, _, ue)))) => {
             log::info!(
-                "[{supi}] Nudm_SDM data change notification applied{}",
-                if ue_ambr_changed {
-                    "; the UE-AMBR changed, queued for NG-RAN (UE Context Modification)"
+                "UE {}: Nudm_SDM data change notification applied{}",
+                ue.id,
+                if before != now {
+                    ", and queued for the UE and the NG-RAN"
                 } else {
                     ""
                 }
@@ -1619,7 +1649,7 @@ fn forget_policy_association(
                 let pcf = state.amf_ue.policy_association.pcf.clone();
                 let before = InUse::by(&state.amf_ue);
                 let forgot = state.forget_am_policy_association(&id);
-                change = Some((before, InUse::by(&state.amf_ue)));
+                change = Some((before, InUse::by(&state.amf_ue), state.amf_ue.clone()));
                 forgot.then_some(pcf)
             }
             PolicyKind::Ue => {
@@ -1628,8 +1658,13 @@ fn forget_policy_association(
             }
         })
         .flatten();
-    if let Some((before, now)) = change {
+    let changed = change.and_then(|(before, now, ue)| {
         before.queue_changes(&guard, ue.id, &now);
+        (before != now).then_some(ue)
+    });
+    drop(guard);
+    if let Some(ue) = changed {
+        fire_area_reachability(&ue);
     }
     if forgot.is_none() {
         log::warn!(
@@ -3845,6 +3880,9 @@ pub fn fire_registration_state_report(ue: &AmfUe, registered: bool) {
     );
 }
 
+/// A `UeReachability` (TS 29.518 §6.2.6.3.7).
+const REGULATORY_ONLY: &str = "REGULATORY_ONLY";
+
 /// The `reachabilityFilter` of one REACHABILITY_REPORT `AmfEvent` (#1641, TS 29.518
 /// Table 6.2.6.2.3-1). `Ok(None)` when absent. An unknown string (the type is
 /// extensible, `anyOf` string) is read as the default, "UE Reachability Status
@@ -3875,6 +3913,16 @@ fn parse_reachability_filter(
     }
 }
 
+/// The reachability state of a UE that can be reached: in a non-allowed area it is reachable
+/// "only for regulatory prioritized service" (TS 29.518 §5.3.1).
+pub(crate) fn reachable_state(ue: &AmfUe) -> &'static str {
+    if mobility_restrictions::service_is_restricted(ue) {
+        REGULATORY_ONLY
+    } else {
+        "REACHABLE"
+    }
+}
+
 /// The UE's reachability state now (#1641, TS 29.518 §5.3.1): from its live NGAP
 /// record, where an idle UE within its mobile reachable timer is REACHABLE. A UE
 /// with no NGAP record is REACHABLE only with a RAN UE context.
@@ -3882,7 +3930,7 @@ fn current_reachability(ue: &AmfUe) -> &'static str {
     let record = amf_self().read().ok().and_then(|g| g.ue_store().get(ue.id));
     match record {
         Some(state) => state.reachability_state(),
-        None if ue_ran_context(ue).is_some() => "REACHABLE",
+        None if ue_ran_context(ue).is_some() => reachable_state(ue),
         None => "UNREACHABLE",
     }
 }
@@ -3929,6 +3977,10 @@ pub(crate) fn first_reachability_report(
     if let Some(state) = report.as_ref().and_then(|r| r["reachability"].as_str()) {
         sub.reported_reachability
             .insert(key.clone(), state.to_string());
+    } else if current_reachability(&ue) == REGULATORY_ONLY {
+        // Not reachable for DL traffic, which [`fire_area_reachability`] tells the end of.
+        sub.reported_reachability
+            .insert(key.clone(), REGULATORY_ONLY.to_string());
     }
     Some(FirstReachability {
         ue,
@@ -4240,12 +4292,9 @@ fn fire_reachability(ue: &AmfUe, state: &str, on_connection: bool) {
         )
     };
     for sub in subs {
-        let wanted = if sub.reachable_for_dl_traffic() {
-            on_connection && state == "REACHABLE"
-        } else {
-            true
-        };
-        if !wanted {
+        let for_dl_traffic = sub.reachable_for_dl_traffic();
+        // A change to REGULATORY_ONLY is recorded for both ([`fire_area_reachability`]).
+        if for_dl_traffic && state != REGULATORY_ONLY && !(on_connection && state == "REACHABLE") {
             continue;
         }
         let changed = match ctx.read() {
@@ -4254,9 +4303,41 @@ fn fire_reachability(ue: &AmfUe, state: &str, on_connection: bool) {
             }
             Err(_) => true,
         };
-        if changed || sub.reachable_for_dl_traffic() {
+        if (changed && !for_dl_traffic) || (for_dl_traffic && state == "REACHABLE") {
             deliver_reachability_report(sub, reachability_report_for(ue, state));
         }
+    }
+}
+
+/// The location or the service area restriction of `ue`, which can be reached, changed. Report
+/// that it is reachable only for regulatory prioritized service now, or that this ended
+/// (TS 23.502 §4.15.4.2).
+pub(crate) fn fire_area_reachability(ue: &AmfUe) {
+    let state = current_reachability(ue);
+    if state == REGULATORY_ONLY {
+        return fire_reachability(ue, state, false);
+    }
+    let Some(key) = reachability_key(ue).filter(|_| state == "REACHABLE") else {
+        return;
+    };
+    let ctx = amf_self();
+    let was_restricted: Vec<EventSubscription> = {
+        let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+        let mut subs = guard.event_subscriptions_matching_ue(
+            "REACHABILITY_REPORT",
+            ue.supi.as_deref(),
+            ue.gpsi.as_deref(),
+            ue.pei.as_deref(),
+        );
+        subs.retain(|s| {
+            let told = s.reported_reachability.get(key);
+            told.is_some_and(|told| told == REGULATORY_ONLY)
+                && guard.event_subscription_record_reachability(&s.subscription_id, key, state)
+        });
+        subs
+    };
+    for sub in was_restricted {
+        deliver_reachability_report(sub, reachability_report_for(ue, state));
     }
 }
 
@@ -4264,7 +4345,7 @@ fn fire_reachability(ue: &AmfUe, state: &str, on_connection: bool) {
 /// from CM-IDLE). REACHABLE to every "UE Reachable for DL Traffic" subscription;
 /// to a "UE Reachability Status Change" one only if it last heard otherwise.
 pub fn fire_reachable_on_connection(ue: &AmfUe) {
-    fire_reachability(ue, "REACHABLE", true);
+    fire_reachability(ue, reachable_state(ue), true);
     crate::deferred_location::ue_connected(ue);
 }
 
@@ -5534,12 +5615,39 @@ fn ue_not_reachable_error() -> SbiResponse {
 /// values per Table 6.1.5.6.3.1-1), and UE_NOT_REACHABLE is not one: before #1704
 /// that notification carried it.
 fn n1n2_transfer_error_504(cause: &str, detail: &str) -> SbiResponse {
-    let problem = ProblemDetails::with_status(504)
-        .with_title("Gateway Timeout")
+    n1n2_transfer_error(504, "Gateway Timeout", cause, detail)
+}
+
+/// The `cause` of a request that a non-allowed area restricts (TS 29.518 Table 6.1.7.3-1).
+const UE_IN_NON_ALLOWED_AREA: &str = "UE_IN_NON_ALLOWED_AREA";
+const NON_ALLOWED_AREA: &str = "The UE is reachable only for regulatory prioritized service";
+
+/// Whether a transfer for the session `sess` of `ue` is refused because the UE is in a
+/// non-allowed area. In it the network may not start "SM signalling [...] to obtain user
+/// services" (TS 23.501 §5.3.4.1.1). A session for emergency services is a regulatory
+/// prioritized service, and to release a session is to obtain none.
+fn transfer_is_restricted(
+    ue: &AmfUe,
+    sess: &crate::context::AmfSess,
+    transfer: &N1N2MessageTransferReqData,
+) -> bool {
+    const PDU_SESSION_RELEASE_COMMAND: u8 = 0xD3;
+    let releases = match (&transfer.n2_info, &transfer.n1_message) {
+        (Some(n2), _) => n2.ngap_ie_type == NgapIeType::PduResRelCmd,
+        (None, n1) => n1.as_ref().and_then(|n1| n1.get(3)) == Some(&PDU_SESSION_RELEASE_COMMAND),
+    };
+    let is_for_emergency = sess.dnn.as_deref() == Some(crate::emergency::EMERGENCY_DNN);
+    !releases && !is_for_emergency && mobility_restrictions::service_is_restricted(ue)
+}
+
+/// An N1N2MessageTransferError.
+fn n1n2_transfer_error(status: u16, title: &str, cause: &str, detail: &str) -> SbiResponse {
+    let problem = ProblemDetails::with_status(i32::from(status))
+        .with_title(title)
         .with_detail(detail)
         .with_cause(cause);
     let body = json!({ "error": problem });
-    match SbiResponse::with_status(504).with_json_body(&body) {
+    match SbiResponse::with_status(status).with_json_body(&body) {
         Ok(resp) => resp.with_header("content-type", "application/problem+json"),
         Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
     }
@@ -6791,6 +6899,15 @@ pub fn handle_n1_n2_message_transfer_request(
         n1n2_failure_txf_notif_uri: failure_uri.clone(),
         skip_ind,
     };
+
+    if transfer_is_restricted(&ue, &sess, &req_data) {
+        log::info!(
+            "UE {}: N1N2MessageTransfer for PDU session {psi} refused: the UE is in a \
+             non-allowed area (TS 23.502 §4.2.3.3 step 3b)",
+            ue.id
+        );
+        return n1n2_transfer_error(403, "Forbidden", UE_IN_NON_ALLOWED_AREA, NON_ALLOWED_AREA);
+    }
 
     let result = namf_handler::handle_n1_n2_message_transfer(
         &ue,
@@ -9083,7 +9200,8 @@ fn amf_status_subscription_not_found(subscription_id: &str) -> SbiResponse {
 /// Namf_MT_EnableUEReachability (TS 29.518 §5.4.2.2). A CM-IDLE UE is paged first (#2827):
 /// 200 once it is CM-CONNECTED, 504 UE_NOT_RESPONDING when it does not answer, and 504
 /// UE_NOT_REACHABLE at once when it cannot be paged (§6.3.7.3). Requests for a UE that is
-/// being paged share the page.
+/// being paged share the page. In a non-allowed area the UE is made reachable for regulatory
+/// prioritized service alone, and another request gets 403 UE_IN_NON_ALLOWED_AREA.
 async fn handle_enable_ue_reachability(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
     let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
@@ -9097,7 +9215,7 @@ async fn handle_enable_ue_reachability(ue_context_id: &str, request: &SbiRequest
         return mandatory_ie_missing("reachability");
     };
     match reachability {
-        "UNREACHABLE" | "REACHABLE" | "REGULATORY_ONLY" => {}
+        "UNREACHABLE" | "REACHABLE" | REGULATORY_ONLY => {}
         _ => {
             return mandatory_ie_incorrect(
                 "reachability",
@@ -9106,22 +9224,31 @@ async fn handle_enable_ue_reachability(ue_context_id: &str, request: &SbiRequest
         }
     }
 
+    let state = reachable_state(&ue);
+    if state == REGULATORY_ONLY && reachability != REGULATORY_ONLY {
+        return send_error(
+            403,
+            "Forbidden",
+            NON_ALLOWED_AREA,
+            Some(UE_IN_NON_ALLOWED_AREA),
+        );
+    }
     if !ue_ng_connected(&ue) {
         let (cause, detail) = if !ue_pageable(&ue) {
             ("UE_NOT_REACHABLE", "The UE is not reachable for paging")
         } else if crate::namf_handler::reach_by_page(&ue).await.is_none() {
             ("UE_NOT_RESPONDING", "The UE does not respond to paging")
         } else {
-            return reachable();
+            return reachable(state);
         };
         return send_error(504, "Gateway Timeout", detail, Some(cause));
     }
-    reachable()
+    reachable(state)
 }
 
 /// 200 with an `EnableUeReachabilityRspData`.
-fn reachable() -> SbiResponse {
-    match SbiResponse::ok().with_json_body(&json!({ "reachability": "REACHABLE" })) {
+fn reachable(state: &str) -> SbiResponse {
+    match SbiResponse::ok().with_json_body(&json!({ "reachability": state })) {
         Ok(resp) => resp,
         Err(e) => send_error(500, "Internal Server Error", &e.to_string(), None),
     }

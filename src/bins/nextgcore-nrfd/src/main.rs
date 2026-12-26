@@ -4086,6 +4086,16 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     if tai == Some(None) {
         return send_bad_request("tai must be a Tai in JSON", Some("INVALID_QUERY_PARAM"));
     }
+    let access_type = param("access-type");
+    if !matches!(
+        access_type.as_deref(),
+        None | Some("3GPP_ACCESS" | "NON_3GPP_ACCESS")
+    ) {
+        return send_bad_request(
+            "access-type must be 3GPP_ACCESS or NON_3GPP_ACCESS",
+            Some("INVALID_QUERY_PARAM"),
+        );
+    }
     let target_plmn_list = match json_array_param("target-plmn-list") {
         Ok(v) => v,
         Err(e) => return send_bad_request(&e, Some("INVALID_QUERY_PARAM")),
@@ -4147,6 +4157,7 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         snssais,
         dnn: param("dnn"),
         tai: tai.flatten(),
+        access_type,
         target_plmn_list,
         target_nf_instance_id: param("target-nf-instance-id"),
         target_nf_fqdn: param("target-nf-fqdn"),

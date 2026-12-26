@@ -46,6 +46,7 @@ pub mod dl_buffer;
 // nextgsim#476: the d443f-compute-upf demo's LCI source.
 #[cfg(feature = "demo-d443f-compute-upf")]
 pub mod demo_d443f;
+pub mod ethernet;
 pub mod event;
 pub mod gtp_path;
 pub mod mcast;

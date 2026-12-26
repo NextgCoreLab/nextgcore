@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
-use nextgcore_sbi::delegated::{Factor, Wanted};
+use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::oauth::OAuth2Client;
@@ -341,6 +341,35 @@ async fn the_scp_finds_the_producer_and_the_token_2931() {
     let body = token.http.content.as_deref().unwrap_or_default();
     assert!(body.contains(&format!("nfInstanceId={AMF}")), "{body}");
     assert!(body.contains("&cca=ey"), "the assertion of the AMF: {body}");
+}
+
+/// The NF learns from each answer that makes a resource where that is, also when the first
+/// producer is not there. An NF that is not told has made a resource that it cannot reach.
+#[tokio::test]
+async fn the_nf_is_told_where_its_resource_is_2931() {
+    let made = SbiResponse::with_status(201);
+    let elsewhere = "http://udm.example.org:8080/nudm-uecm/v1/registrations/7";
+    for (location, host) in [
+        (None, "127.0.0.1"),
+        (Some("/nudm-uecm/v1/registrations/7"), "127.0.0.1"),
+        // The producer says itself where it is.
+        (Some(elsewhere), "udm.example.org"),
+    ] {
+        let mut answer = made.clone();
+        if let Some(location) = location {
+            answer = answer.with_header("Location", location);
+        }
+        let udm = Peer::start(answer).await;
+        let port = if host == "127.0.0.1" { udm.port } else { 8080 };
+        let net = Net::with_udms(&[down_port().port(), udm.port]).await;
+        let request = SbiRequest::post(REGISTRATIONS);
+        let answer = net.amf().send_request(request).await.expect("an answer");
+        let wanted = Wanted::new(NfType::Udm, SbiServiceType::NudmUecm);
+        let there = Producer::Delegated(wanted).of_answer(&answer);
+        assert_eq!(there, Producer::At(host.to_string(), port), "{location:?}");
+        let id = answer.http.producer_nf_instance_id();
+        assert_eq!(id.as_deref(), Some("udm-1"), "{location:?}");
+    }
 }
 
 /// No producer, and none that can be reached: each its own error, and no missing resource.

@@ -686,6 +686,8 @@ pub struct AmfContext {
     ue_ambr_modification_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose service area restriction in use changed, for the NGAP task.
     service_area_update_queue: RwLock<std::collections::BTreeSet<u64>>,
+    /// UEs that a notification of the UDM has information for (#3494), for the NGAP task.
+    ue_information_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose SMFs are to be told that this AMF serves them still, each with the bits
     /// of its PDU sessions (#3301).
     smf_correction_queue: RwLock<std::collections::BTreeMap<u64, u16>>,
@@ -1728,6 +1730,7 @@ impl AmfContext {
             connected_downlink_queue: RwLock::new(Vec::new()),
             ue_ambr_modification_queue: RwLock::new(std::collections::BTreeSet::new()),
             service_area_update_queue: RwLock::new(std::collections::BTreeSet::new()),
+            ue_information_queue: RwLock::new(std::collections::BTreeSet::new()),
             smf_correction_queue: RwLock::new(std::collections::BTreeMap::new()),
             association_rat: RwLock::new(HashMap::new()),
             pws_n2_queue: RwLock::new(Vec::new()),
@@ -3094,6 +3097,23 @@ impl AmfContext {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q).into_iter().collect()
+    }
+
+    /// Queue the UE for the NGAP task, to send it what the UDM has for it.
+    pub fn ue_information_add(&self, amf_ue_ngap_id: u64) {
+        self.ue_information_queue
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(amf_ue_ngap_id);
+    }
+
+    /// Take every queued UE of [`Self::ue_information_add`] (the NGAP server pump).
+    pub fn ue_information_drain(&self) -> std::collections::BTreeSet<u64> {
+        let mut q = self
+            .ue_information_queue
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
     }
 
     /// #1776: drop the queued UE-AMBR modifications of these UEs (a deregistration).
@@ -5034,6 +5054,9 @@ pub struct GmmCapability {
     pub ho_attach: bool,
     /// S1 mode
     pub s1_mode: bool,
+    /// Network Slice Simultaneous Registration Groups (TS 24.501 §9.11.3.1 octet 7 bit 1).
+    #[serde(default)]
+    pub nssrg: bool,
 }
 
 /// Policy association
@@ -5204,11 +5227,14 @@ pub struct AmfUe {
     /// The UE's `SmfSelectionSubscriptionData`, kept as `am_data` is. `None` when the UDM did
     /// not give it, or for a context restored from a record without it.
     pub smf_select_data: Option<Box<serde_json::Value>>,
-    /// The steering of roaming information of a registration, on its way to the UE and back.
+    /// The information of the UDM for the UE, on its way to it and back (#3494).
     pub steering: Option<Box<crate::steering::Steering>>,
     /// The policy of the PCF's AM policy association (`policy_association`). `None` without
     /// one, or for a context restored from a record without it.
     pub am_policy: Option<Box<crate::am_policy::AmPolicy>>,
+    /// The tracking areas that the AMF assigned to the UE's limited allowed area since its
+    /// initial registration (TS 23.501 §5.3.4.1.2).
+    pub assigned_tacs: Vec<u32>,
     /// #1518: the secret each PDU session's `smContextStatusUri` token is derived
     /// from ([`crate::sbi_path::sm_context_status_token`]), one token per PSI, so the
     /// SMF of one session cannot notify about another. Minted with the UE context
@@ -5328,6 +5354,9 @@ pub struct AmfUe {
     /// Rejected NSSAI: not available in the current PLMN. Like [`Self::rejected_nssai`] it
     /// belongs to one registration procedure; it is not stored.
     pub rejected_nssai_in_plmn: Vec<SNssai>,
+    /// The new Configured NSSAI that the next Registration Accept has. As
+    /// [`Self::rejected_nssai_in_plmn`].
+    pub configured_nssai: Option<Box<crate::configured_nssai::ConfiguredNssai>>,
     /// Policy association
     pub policy_association: PolicyAssociation,
     /// UE Policy Association (Npcf_UEPolicyControl, TS 29.525 §4.2.2 —
@@ -5549,6 +5578,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("steering", &self.steering);
         d.field("smf_select_data", &self.smf_select_data.is_some());
         d.field("am_policy", &self.am_policy);
+        d.field("assigned_tacs", &self.assigned_tacs);
         d.field(
             "sm_context_status_key",
             &redacted(&self.sm_context_status_key),
@@ -5594,6 +5624,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("allowed_nssai", &self.allowed_nssai);
         d.field("rejected_nssai", &self.rejected_nssai);
         d.field("rejected_nssai_in_plmn", &self.rejected_nssai_in_plmn);
+        d.field("configured_nssai", &self.configured_nssai);
         d.field("policy_association", &self.policy_association);
         d.field("ue_policy_association", &self.ue_policy_association);
         d.field("gmm_capability", &self.gmm_capability);
@@ -6081,6 +6112,7 @@ impl AmfUe {
             steering: None,
             smf_select_data: None,
             am_policy: None,
+            assigned_tacs: Vec::new(),
             sm_context_status_key: Some(uuid::Uuid::new_v4().simple().to_string()),
             pre_1518_callbacks: false,
             nas: NasState::default(),
@@ -6118,6 +6150,7 @@ impl AmfUe {
             allowed_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai_in_plmn: Vec::new(),
+            configured_nssai: None,
             policy_association: PolicyAssociation::default(),
             ue_policy_association: PolicyAssociation::default(),
             gmm_capability: GmmCapability::default(),

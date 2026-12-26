@@ -78,6 +78,7 @@ pub mod resource_scope; // resource/operation-level OAuth2 scopes, both ends (#1
 pub mod revocation; // certificate revocation lists for TLS peers (#2928)
 pub mod scp;
 pub mod security;
+pub mod subscriber; // which subscribers an NF serves, compared and set (#3511)
 pub mod sweep; // one bounded per-peer sweep for refresh/renew/release passes (#2186)
 pub mod test_support; // Shared test helpers (NOT cfg(test): other crates' tests use it)
 pub mod throttle; // less traffic to a producer that answers 503 or 429 (#2922)

@@ -60,6 +60,8 @@ pub enum GlobalMetric {
     UnauthenticatedUeDropped,
     /// Records of unauthenticated emergency UEs dropped to make room for a new one
     UnauthenticatedEmergencyUeDropped,
+    /// Contexts made at an NF that the SCP chose and its answer does not name (#2931)
+    ProducerNotNamed,
 }
 
 impl GlobalMetric {
@@ -88,6 +90,7 @@ impl GlobalMetric {
             Self::SonTransferNoTarget => "amf_ngap_son_transfer_no_target",
             Self::UnauthenticatedUeDropped => "amf_unauthenticated_ue_dropped",
             Self::UnauthenticatedEmergencyUeDropped => "amf_unauthenticated_emergency_ue_dropped",
+            Self::ProducerNotNamed => "amf_sbi_producer_not_named",
         }
     }
 
@@ -139,6 +142,10 @@ impl GlobalMetric {
             Self::UnauthenticatedEmergencyUeDropped => {
                 "Number of UEs registered for emergency services unauthenticated and released \
                  without a PDU session, because the limit on such UEs was reached"
+            }
+            Self::ProducerNotNamed => {
+                "Number of SM contexts and policy associations lost because the answer did not name \
+                 the SMF or PCF that the SCP chose"
             }
         }
     }
@@ -298,6 +305,7 @@ impl AmfMetrics {
             GlobalMetric::SonTransferNoTarget,
             GlobalMetric::UnauthenticatedUeDropped,
             GlobalMetric::UnauthenticatedEmergencyUeDropped,
+            GlobalMetric::ProducerNotNamed,
         ] {
             global_counters.insert(metric, AtomicU64::new(0));
         }
@@ -1092,6 +1100,13 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
         "counter",
         GlobalMetric::UnauthenticatedEmergencyUeDropped.description(),
         g.get(GlobalMetric::UnauthenticatedEmergencyUeDropped),
+    );
+    write_metric(
+        out,
+        GlobalMetric::ProducerNotNamed.name(),
+        "counter",
+        GlobalMetric::ProducerNotNamed.description(),
+        g.get(GlobalMetric::ProducerNotNamed),
     );
     // #1876: NSAC UE admissions and the DECREASE reconciler.
     crate::nsac::render(out);

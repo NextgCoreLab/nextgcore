@@ -27,7 +27,7 @@ pub(in crate::ngap_path) struct List {
     pub(in crate::ngap_path) no_epc: bool,
 }
 
-const PLMN_001_01: [u8; 3] = [0x00, 0xF1, 0x10];
+pub(super) const PLMN_001_01: [u8; 3] = [0x00, 0xF1, 0x10];
 const PLMN_310_410: [u8; 3] = [0x13, 0x00, 0x14];
 
 /// The list with the serving PLMN alone.
@@ -136,16 +136,16 @@ pub(in crate::ngap_path) fn told(pdu: &[u8]) -> Option<(u8, Option<List>)> {
     Some((m.procedure_code.0, list))
 }
 
-const DOWNLINK_NAS: u8 = 4;
+pub(super) const DOWNLINK_NAS: u8 = 4;
 const HANDOVER: u8 = 13;
 const SETUP: u8 = 14;
 
-fn all_told(server: &mut NgapServer) -> Vec<(u8, Option<List>)> {
+pub(super) fn all_told(server: &mut NgapServer) -> Vec<(u8, Option<List>)> {
     let sent = take_sent_ngap(server);
     sent.iter().filter_map(|(_, pdu)| told(pdu)).collect()
 }
 
-fn area(kind: &str, tacs: &[u32]) -> Value {
+pub(super) fn area(kind: &str, tacs: &[u32]) -> Value {
     let tacs: Vec<String> = tacs.iter().map(|tac| format!("{tac:06X}")).collect();
     json!({ "restrictionType": kind, "areas": [{ "tacs": tacs }] })
 }
@@ -381,7 +381,7 @@ async fn a_change_while_idle_waits_for_the_setup_2683() {
             s.amf_ue.am_data = Some(before.clone());
             // What the last connection had.
             let held = MobilityRestrictionList::of(&s.amf_ue, PlmnId::new("001", "01"), false);
-            s.gnb_restrictions = Some(held).filter(MobilityRestrictionList::is_needed);
+            s.gnb_restrictions = Some(Box::new(held)).filter(|l| l.is_needed());
             s.amf_ue.am_data = Some(after.clone());
         });
         {
@@ -513,7 +513,7 @@ async fn a_handover_has_the_list_of_the_target_2683() {
             s.amf_ue.allowed_nssai = vec![SNssai { sst: 1, sd: None }];
             s.amf_ue.am_data = Some(data.clone());
             let list = MobilityRestrictionList::of(&s.amf_ue, PlmnId::new("001", "01"), false);
-            s.gnb_restrictions = Some(list).filter(MobilityRestrictionList::is_needed);
+            s.gnb_restrictions = Some(Box::new(list)).filter(|l| l.is_needed());
         });
         let held = |server: &NgapServer| {
             let state = server.ue_auth_state.get(ue).expect("the UE");
@@ -619,7 +619,7 @@ async fn a_handover_has_the_list_of_the_target_2683() {
             assert_eq!(now.1, PlmnId::new("310", "410"), "{what}");
             let state = server.ue_auth_state.get(ue).expect("the UE");
             let current = server.restriction_list(ue, &state.amf_ue);
-            assert_eq!(now.0, Some(current), "{what}");
+            assert_eq!(now.0.as_deref(), Some(&current), "{what}");
         } else {
             assert_eq!(now, before, "{what}");
         }

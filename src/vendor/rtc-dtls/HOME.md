@@ -32,6 +32,10 @@ default.
    `State::marshal_binary`, `State::unmarshal_binary` and the crate `rkyv`. Nobody here writes the
    keys of a session to octets, and `rkyv` implements `PartialEq` for types of `std`, which stops
    other crates of the workspace from compiling (`assert_eq!(list, vec![])`).
+5. **Log level** (`src/conn/mod.rs`, `src/handshake/handshake_message_{client,server}_hello.rs`):
+   lines that a peer causes with what it sends are `debug`, upstream has them as `warn`. One
+   ClientHello can have thousands of unknown extensions, each with a line, before the peer has
+   shown a certificate. `nextgcore-sctp` logs the end of a handshake itself.
 
 Tests in `libs/nextgcore-sctp/src/dtls_tests.rs` that fail without a patch:
 
@@ -41,6 +45,7 @@ Tests in `libs/nextgcore-sctp/src/dtls_tests.rs` that fail without a patch:
 | 2 | `records_are_taken_in_any_order` |
 | 3 | `a_record_that_does_not_decrypt_ends_the_open_session`, `an_open_session_takes_nothing_of_the_old_epoch` |
 | 4 | `comparing_types_of_std_needs_no_annotation` (does not compile) |
+| 5 | `a_peer_cannot_fill_the_log` |
 
 ## Taking a new release
 
