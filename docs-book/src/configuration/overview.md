@@ -159,7 +159,7 @@ checks the setting when it starts, and finds its producers, if it has any, itsel
 | lmf | the NEF, for the Application Layer IDs of a UE | the AMF that serves the UE, as its consumer names it, and has the subscriptions of the LMF |
 | mbsmf | none | the AMF: a new broadcast context waits until an older one of the same TMGI is deleted there. The AMF that serves an NG-RAN node of a multicast session |
 | nssf | none | the NSSFs of the home PLMN: it leaves itself out, and those that do not name that PLMN |
-| pcf | the UDR, for the policy data and the subscription to their changes, and the NWDAF | whether there is a UDR at all, when the SCP finds none for a subscriber. The UDR that has the subscription, from its answer, to renew, check and delete it there. When the SCP does not reach it, it finds another. The AMF that serves a UE. The BSF: a binding and the queries for it have to come to the same one |
+| pcf | the UDR, for the policy data and the subscription to their changes, and the NWDAF | whether there is a UDR at all, when the SCP finds none for a subscriber. The UDR groups, for a subscription in each; with several, a UDR of each. The UDR that has a subscription, from its answer, to renew, check and delete it there. When the SCP does not reach it, it finds another, or with several groups the same one at its new address. The AMF that serves a UE. The BSF: a binding and the queries for it have to come to the same one |
 | smf | the UDM, for the subscription data, the registration as serving SMF and the subscription to changes | the UDM that has that subscription, from its answer, to delete it there. When the SCP does not reach it, it finds another. The PCF of a session, by its set and its notifications. The NSACF, which counts the sessions of all SMFs, and the EASDF that has the DNS context |
 | tsctsf | none | the PCF, the same one for each request: an application session is only at the PCF that made it, and the NRF does not know which PCF has a PDU session |
 | udm | the UDR | the AMF that serves a UE, and the AUSF that has its KAUSF: no other instance has the context. The consumers to tell of a data loss of the UDR |
@@ -468,7 +468,7 @@ Who compares the subscriber with these values:
 | amf, smf | the UDM | the SUPI |
 | nwdaf, dccf | the UDM, for the consent of a user | the SUPI or the GPSI |
 | ausf | the UDM | the Routing Indicator, from the AMF or the SUCI, and the SUPI once it is known |
-| pcf | the UDR of the policy data | the SUPI |
+| pcf | the UDR of the policy data | the SUPI. The changes of the policy data it subscribes to in each part of the subscribers |
 | udm | the UDR | the SUPI or the GPSI |
 | nrf | what a discovery asks for | what the discovery names |
 
@@ -478,10 +478,9 @@ Who compares the subscriber with these values:
 
 For a UE with the default Routing Indicator `0` the AMF takes an AUSF that lists `0`, if there is one, else any (TS 23.501 §6.3.4). With discovery by the SCP it is any: the request does not name the `0`.
 
-Two NFs do not follow a division of the subscribers yet:
+One NF does not follow a division of the subscribers yet:
 
 - The NEF sends all requests to the one UDM and the one UDR of its options (#3548), and reaches only the subscribers of these.
-- The PCF subscribes to the changes of the policy data at one UDR only (#3529). It does not learn of changes at another one.
 
 ## Common parameters and code defaults
 
