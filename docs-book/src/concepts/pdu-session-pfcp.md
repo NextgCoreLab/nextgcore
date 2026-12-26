@@ -167,6 +167,7 @@ Grounded in the code, not aspirational:
 - **Bespoke NAS 5GSM encoder.** `policy::build_establishment_accept` hand-writes bytes (golden-tested, byte-identical to the legacy layout) rather than using a general NAS codec.
 - **Bespoke PFCP TLV codec with a hand-rolled response parser.** PFCP messages are built/parsed via each daemon's `n4_build`; `pfcp_session_establish` walks response TLVs manually, in parallel with the typed structs in `nextgcore-pfcp`.
 - **N1/N2 carried inline in CreateSMContext.** Establishment does not use `Namf_Communication` N1N2MessageTransfer (smfd-03); network-initiated release, modification and paging do.
+- **Release on request of the AMF.** An UpdateSMContext with `release: true` starts the network-initiated release (TS 29.502 §5.2.2.3.20). With the cause `REL_DUE_TO_SUBSCRIPTION_CHANGE` the UE is told 5GSM cause #8, else #36. The SMF does not release a session by itself when the operator bars the subscriber: that is for the AMF.
 - **IPv4 only.** IPv6/Ethernet/Unstructured sessions are rejected (cause #50); the IP pool is a single `/16` bitmap with no per-DNN/per-slice pools.
 - **Userspace UPF forwarder, Linux-only TUN.** No eBPF/kernel offload; `data_plane.rs` uses `unsafe libc::read`/`write`; the macOS TUN path is a stub. The `nextgcore-tun` library is unused by the UPF.
 - **Optional NFs fail open.** A missing/unreachable NSACF (and a missing PCF) do not block the basic data path by design.

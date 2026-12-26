@@ -2791,6 +2791,7 @@ async fn a_live_old_amf_forgets_a_taken_over_ue_without_releasing_it() {
         let ctx = crate::context::amf_self();
         let guard = ctx.read().expect("ctx");
         guard.network_dereg_add(crate::context::PendingNetworkDereg {
+            sessions_only: false,
             moved: None,
             amf_ue_ngap_id: 6_861_701,
             reregistration_required: false,
