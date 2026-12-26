@@ -197,7 +197,10 @@ pub(crate) fn pdu_session_resource_release_command(
 /// octet; S-NSSAI (§9.3.1.24) extension `0`, presence sD, iE-Extensions `0`,
 /// then SST unaligned in eight bits, SD (the low 24 bits of `sd`, the AMF
 /// keeping only those) in three aligned octets; then the transfer, an OCTET
-/// STRING with its length. `None` for an AMF UE NGAP ID past 2^40-1.
+/// STRING with its length. Last, when given, id 110 UEAggregateMaximumBitRate (ignore):
+/// extension `0`, iE-Extensions `0`, BitRate DL, BitRate UL. `None` for an AMF UE NGAP ID
+/// past 2^40-1 or a bit rate past the root.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn pdu_session_resource_setup_request(
     amf: u64,
     ran: u32,
@@ -206,6 +209,7 @@ pub(crate) fn pdu_session_resource_setup_request(
     sd: Option<u32>,
     nas: Option<&[u8]>,
     transfer: &[u8],
+    ambr: Option<(u64, u64)>,
 ) -> Option<Vec<u8>> {
     let mut list = Bits::default();
     list.octets(&[0]).field(0, 3).octets(&[psi]);
@@ -222,6 +226,16 @@ pub(crate) fn pdu_session_resource_setup_request(
         ies.push((38, 0, crate::aper_golden::open_value(nas)));
     }
     ies.push((74, 0, list.finish()));
+    if let Some((dl, ul)) = ambr {
+        if dl.max(ul) > 4_000_000_000_000 {
+            return None;
+        }
+        let mut rates = Bits::default();
+        rates.bit(false).bit(false);
+        crate::aper_golden::bit_rate(&mut rates, dl);
+        crate::aper_golden::bit_rate(&mut rates, ul);
+        ies.push((110, 1, rates.finish()));
+    }
     Some(crate::aper_golden::pdu(0, 29, 0, &ies))
 }
 
@@ -440,8 +454,17 @@ mod tests {
         // `000` pad -> `00`, `05`; S-NSSAI `0 1 0` + SST `00000001`, pad ->
         // `40 20`; SD `00 01 02`; transfer `02 ab cd`.
         assert_eq!(
-            pdu_session_resource_setup_request(42, 1001, 5, 1, Some(0x0102), None, &[0xab, 0xcd])
-                .expect("in range"),
+            pdu_session_resource_setup_request(
+                42,
+                1001,
+                5,
+                1,
+                Some(0x0102),
+                None,
+                &[0xab, 0xcd],
+                None
+            )
+            .expect("in range"),
             [
                 0x00, 0x1d, 0x00, 0x1f, 0x00, 0x00, 0x03, 0x00, 0x0a, 0x00, 0x02, 0x00, 0x2a, 0x00,
                 0x55, 0x00, 0x03, 0x40, 0x03, 0xe9, 0x00, 0x4a, 0x00, 0x0b, 0x00, 0x00, 0x05, 0x40,

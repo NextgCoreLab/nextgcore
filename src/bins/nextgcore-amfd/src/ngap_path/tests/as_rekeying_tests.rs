@@ -29,6 +29,7 @@ fn connected_ue(server: &mut NgapServer, id: u64, ran: u32, tmsi: u32) {
     server.ue_auth_state.with_mut(id, |s| {
         s.initial_context_setup_request_sent = true;
         s.initial_context_setup_response_received = true;
+        s.gnb_has_ue_ambr = true;
         s.amf_ue.kamf = OLD_KAMF;
         s.amf_ue.kgnb = OLD_KGNB;
         s.amf_ue.init_next_hop_chain();

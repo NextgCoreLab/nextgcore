@@ -198,7 +198,7 @@ assert_log_contains "bsf" "NextGCore BSF ready" \
 assert_log_contains "upf" "NextGCore UPF ready" \
     "UPF started successfully"
 
-assert_log_contains "udr" "MongoDB connected" \
+assert_log_contains "udr" "Subscriber store open" \
     "UDR connected to MongoDB"
 
 # --- #1617: every NF registered at the NRF over TLS with its certificate ---
@@ -258,7 +258,7 @@ assert_log_contains "amf" "Calling AUSF authenticate" \
 # The AMF logs the AV delivery as "AUSF auth response: ctx_id=..., RAND=..."
 # (sbi_path.rs). The old pattern looked for the word "success" on that line,
 # which never appears there -- the success verdict comes later, from the 5G-AKA
-# confirmation ("AUTHENTICATION_SUCCESS"), asserted separately below.
+# confirmation ("success=true"), asserted separately below.
 assert_log_contains "amf" "AUSF auth response" \
     "AMF got AUSF authentication vector"
 
@@ -271,7 +271,7 @@ assert_log_contains "amf" "Received Authentication Response" \
 assert_log_contains "amf" "HXRES.*verification passed" \
     "AMF HXRES* verification passed"
 
-assert_log_contains "amf" "AUTHENTICATION_SUCCESS" \
+assert_log_contains "amf" "AUSF 5G-AKA confirmation: success=true" \
     "AUSF 5G-AKA authentication succeeded"
 
 assert_log_contains "amf" "NAS security context established" \

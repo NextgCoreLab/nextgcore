@@ -52,7 +52,8 @@
 //! TS 23.502 §4.5.1 has the AMF update "UE context stored at AN to modify the
 //! UE-AMBR": the Namf handler queues the UE, and the NGAP task sends a CM-CONNECTED
 //! UE's NG-RAN node a UE CONTEXT MODIFICATION REQUEST with the UE-AMBR it then
-//! holds (TS 38.413 §8.3.4). A CM-IDLE UE's next Initial Context Setup carries it.
+//! holds (TS 38.413 §8.3.4). The node of a UE
+//! without a session, or CM-IDLE, gets it with the first session.
 //! A change of the mobility restrictions goes to both in the same way, with a
 //! CONFIGURATION UPDATE COMMAND, and one that does not allow the UE where it is ends its
 //! registration (TS 23.501 §5.3.4.1.2).

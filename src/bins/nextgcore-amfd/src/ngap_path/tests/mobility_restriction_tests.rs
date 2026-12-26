@@ -511,6 +511,7 @@ async fn a_handover_has_the_list_of_the_target_2683() {
         registered_ue(&mut server, ue, ran);
         server.ue_auth_state.with_mut(ue, |s| {
             s.amf_ue.allowed_nssai = vec![SNssai { sst: 1, sd: None }];
+            s.gnb_has_ue_ambr = false;
             s.amf_ue.am_data = Some(data.clone());
             let list = MobilityRestrictionList::of(&s.amf_ue, PlmnId::new("001", "01"), false);
             s.gnb_restrictions = Some(Box::new(list)).filter(|l| l.is_needed());
@@ -615,6 +616,9 @@ async fn a_handover_has_the_list_of_the_target_2683() {
         process(&mut server).await;
         let changed = all_told(&mut server);
         let now = held(&server);
+        // The HANDOVER REQUEST had the UE-AMBR (#3501).
+        let owes_ambr = server.ue_ambr_owed(ue).is_some();
+        assert_eq!(owes_ambr, !end.starts_with("notify"), "{what}");
         if end.starts_with("notify") {
             assert_eq!(now.1, PlmnId::new("310", "410"), "{what}");
             let state = server.ue_auth_state.get(ue).expect("the UE");

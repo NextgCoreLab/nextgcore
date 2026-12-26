@@ -77,6 +77,9 @@ const Profile = new Schema({
       }],
 
       lbo_roaming_allowed: Boolean,
+      // Networks behind the UE, "192.0.2.0/24" and "2001:db8::/32" (TS 23.501 5.6.14).
+      ipv4_framed_routes: { $type: [String], default: undefined },
+      ipv6_framed_routes: { $type: [String], default: undefined },
       // nextgcore #264: DnnInfo.defaultDnnIndicator (TS 29.503). Which DNN a UE
       // gets inside this slice when it requests none (TS 23.501 5.6.1). Distinct
       // from the slice-level `default_indicator` above, which picks the slice.

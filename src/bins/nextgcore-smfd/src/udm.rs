@@ -184,12 +184,10 @@ impl SubscribedSmData {
     ) -> Result<Allowed, SmDataError> {
         let subscribed = Allowed::subscribed(&self.pdu_session_types);
         let allowed = configured.and(subscribed);
-        // When the two have none in common, the subscription says what the UE may ask for.
-        let why = |cause: Option<u8>| {
-            let cause = cause.or_else(|| subscribed.select(requested).err().flatten());
-            SmDataError::PduTypeNotSubscribed(cause)
-        };
-        allowed.select(requested).map(|_| allowed).map_err(why)
+        let selected = allowed.select(requested);
+        selected
+            .map(|_| allowed)
+            .map_err(SmDataError::PduTypeNotSubscribed)
     }
 
     /// The SSC mode of the session (#2731): the one the UE asked for (`requested`, 0 for
@@ -286,7 +284,7 @@ pub enum SmDataError {
     /// Neither the DNN nor the wildcard DNN is subscribed.
     DnnNotSubscribed,
     /// No session of the type is subscribed; the 5GSM cause says which one is.
-    PduTypeNotSubscribed(Option<u8>),
+    PduTypeNotSubscribed(u8),
     /// Neither of the addresses that it may have is there now (#2668).
     NoAddressLeft,
     /// The SSC mode is not subscribed; `allowed` is what the UE may ask for.
