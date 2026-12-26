@@ -686,6 +686,9 @@ pub struct AmfContext {
     ue_ambr_modification_queue: RwLock<std::collections::BTreeSet<u64>>,
     /// The UEs whose service area restriction in use changed, for the NGAP task.
     service_area_update_queue: RwLock<std::collections::BTreeSet<u64>>,
+    /// The UEs whose SMFs are to be told that this AMF serves them still, each with the bits
+    /// of its PDU sessions (#3301).
+    smf_correction_queue: RwLock<std::collections::BTreeMap<u64, u16>>,
     /// The RAT of each NG-RAN node's association, as its NG Setup established it
     /// (#997 review m2): an ng-eNB is E-UTRA. Read with a UE's live association to
     /// tell the LMF selection what serves the UE.
@@ -908,6 +911,14 @@ pub struct PendingNetworkDereg {
 pub struct MovingAway {
     /// The PDU sessions the other AMF was given.
     pub sessions: Vec<u8>,
+    /// How many transfers have no RegistrationStatusUpdate yet. Each ends with one.
+    pub transfers: u32,
+    /// The NAS COUNT of the Registration Request the latest one came with. The same request
+    /// again is the same transfer, whose answer was lost.
+    pub request: Option<u32>,
+    /// When one of several transfers failed. The UE is kept for the others, for a limited
+    /// time.
+    pub failed: Option<std::time::Instant>,
     /// The UDM has another serving AMF: when it said so. The context is kept for the
     /// other AMF's RegistrationStatusUpdate, for a limited time.
     pub other_amf_registered: Option<std::time::Instant>,
@@ -1717,6 +1728,7 @@ impl AmfContext {
             connected_downlink_queue: RwLock::new(Vec::new()),
             ue_ambr_modification_queue: RwLock::new(std::collections::BTreeSet::new()),
             service_area_update_queue: RwLock::new(std::collections::BTreeSet::new()),
+            smf_correction_queue: RwLock::new(std::collections::BTreeMap::new()),
             association_rat: RwLock::new(HashMap::new()),
             pws_n2_queue: RwLock::new(Vec::new()),
             non_ue_nrppa_queue: RwLock::new(Vec::new()),
@@ -3042,6 +3054,26 @@ impl AmfContext {
         );
         let mut q = self
             .ue_ambr_modification_queue
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q).into_iter().collect()
+    }
+
+    /// Have the NGAP task tell the SMFs of these PDU sessions of a UE that this AMF serves it
+    /// (#3301).
+    pub fn smf_correction_add(&self, amf_ue_ngap_id: u64, sessions: u16) {
+        *self
+            .smf_correction_queue
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(amf_ue_ngap_id)
+            .or_default() |= sessions;
+    }
+
+    /// Take what [`Self::smf_correction_add`] queued (called by the NGAP server pump).
+    pub fn smf_correction_drain(&self) -> Vec<(u64, u16)> {
+        let mut q = self
+            .smf_correction_queue
             .write()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q).into_iter().collect()
@@ -5256,6 +5288,11 @@ pub struct AmfUe {
     pub handed_over_event_subscriptions: Vec<String>,
     /// Another AMF was given this context and has not said yet whether the UE is there.
     pub moving_away: Option<MovingAway>,
+    /// The PDU sessions, one bit each (bit n: PSI n), whose SMFs can have an AMF this
+    /// context was given to as the serving one, though the UE is here (#3301).
+    pub smfs_to_correct: u16,
+    /// The UDM has said that another AMF serves the UE, which is about to be dropped.
+    pub served_elsewhere: bool,
     /// Set on a context another AMF prepared here over Namf_Communication, and what it
     /// takes to undo that. `None` for every UE that registered here.
     pub prepared_by_peer: Option<PreparedByPeer>,
@@ -5541,6 +5578,8 @@ impl std::fmt::Debug for AmfUe {
             &self.handed_over_event_subscriptions,
         );
         d.field("moving_away", &self.moving_away);
+        d.field("smfs_to_correct", &self.smfs_to_correct);
+        d.field("served_elsewhere", &self.served_elsewhere);
         d.field("prepared_by_peer", &self.prepared_by_peer);
         d.field("guami_index", &self.guami_index);
         d.field("gnb_ostream_id", &self.gnb_ostream_id);
@@ -5661,6 +5700,11 @@ pub struct UrspPolicyRule {
 }
 
 impl AmfUe {
+    /// The bit of PDU session `psi` (TS 24.007 §11.2.3.1b: 1 to 15) in a set of sessions.
+    pub(crate) fn psi_bit(psi: u8) -> u16 {
+        1u16.checked_shl(psi.into()).unwrap_or(0)
+    }
+
     /// Record that the UE's location (`nr_tai`/`nr_cgi`) was acquired now.
     ///
     /// Called wherever the AMF stores a User Location Information the RAN just
@@ -6056,6 +6100,8 @@ impl AmfUe {
             amf_ue_context_transfer_state: UeContextTransferState::Initial,
             handed_over_event_subscriptions: Vec::new(),
             moving_away: None,
+            smfs_to_correct: 0,
+            served_elsewhere: false,
             prepared_by_peer: None,
             guami_index: None,
             gnb_ostream_id: 0,

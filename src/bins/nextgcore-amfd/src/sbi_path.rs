@@ -2618,7 +2618,8 @@ pub async fn call_smf_update_serving_amf(
         .await
         .map_err(|e| SbiError::RequestFailed(format!("SMF serving-AMF update failed: {e}")))?;
     if !response.is_success() {
-        return Err(peer_status("SMF serving-AMF update", &response));
+        let what = "SMF serving-AMF update";
+        return Err(sm_context_lost(&response).unwrap_or_else(|| peer_status(what, &response)));
     }
     Ok(())
 }

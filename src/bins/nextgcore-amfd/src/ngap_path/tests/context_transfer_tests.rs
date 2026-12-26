@@ -2,20 +2,23 @@
 //! the PCF, the old AMF, the gNB and the UE are told on either side.
 
 use super::handler_tests::{
-    decode_ics, forget_amf_sessions, hold_session, holds_session, registration_accept_of,
-    secured_registered_ue, transfer_for, SentIcs, ASSOC,
+    decode_ics, forget_amf_sessions, hold_session, holds_session, n1n2_transfer,
+    registration_accept_of, secured_registered_ue, transfer_for, SentIcs, ASSOC, MOD_CMD,
+    MOD_TRANSFER,
 };
 use super::integrity_failure_tests::PcfEnv;
 use super::*;
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-type Calls = Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
+pub(super) type Calls = Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
 
 /// A stand-in for every peer of the AMF. It records each request as method, path and body.
 /// The SMF refuses any update of an SM context `refuse-*`, and does not answer one of
-/// `silent-*`. With `no_udm`, the UDM refuses the registration.
-async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u16, Calls) {
+/// `silent-*`. It takes its time for one of `slow-*`, and records `DONE` with its name then,
+/// refuses the first one of `flaky-*` with a 503, and has no context `lost-*`. With `no_udm`,
+/// the UDM refuses the registration.
+pub(super) async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u16, Calls) {
     use nextgcore_sbi::message::{SbiRequest as SReq, SbiResponse as SResp};
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     let calls = Calls::default();
@@ -49,6 +52,21 @@ async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u16, Calls) {
                     if sm_ref.starts_with("silent-") {
                         tokio::time::sleep(Duration::from_secs(10)).await;
                     }
+                    if sm_ref.starts_with("slow-") {
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        let done = ("DONE".to_string(), sm_ref.to_string(), Value::Null);
+                        sink.lock().expect("sink").push(done);
+                    }
+                    if sm_ref.starts_with("lost-") {
+                        let cause = Some("CONTEXT_NOT_FOUND");
+                        return nextgcore_sbi::server::send_error(404, "Not Found", "", cause);
+                    }
+                    let asked = |(_, u, _): &&(String, String, Value)| *u == uri;
+                    if sm_ref.starts_with("flaky-")
+                        && sink.lock().expect("sink").iter().filter(asked).count() == 1
+                    {
+                        return SResp::with_status(503);
+                    }
                     if body["upCnxState"] == "ACTIVATING" {
                         return ok(json!({
                             "upCnxState": "ACTIVATING",
@@ -60,6 +78,9 @@ async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u16, Calls) {
                     return SResp::no_content();
                 }
                 if uri.ends_with("/am-data") {
+                    if uri.contains(SLOW_AT_UDM) {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
                     return ok(json!({ "nssai": {
                         "defaultSingleNssais": [{ "sst": 1 }],
                         "singleNssais": [{ "sst": 2 }],
@@ -82,8 +103,11 @@ async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u16, Calls) {
     (server, addr.port(), calls)
 }
 
+/// The UDM takes its time for the data of this UE.
+const SLOW_AT_UDM: &str = "33010004";
+
 /// The bodies of the calls whose path ends with `end`.
-fn bodies(calls: &Calls, end: &str) -> Vec<Value> {
+pub(super) fn bodies(calls: &Calls, end: &str) -> Vec<Value> {
     let calls = calls.lock().expect("calls");
     calls
         .iter()
@@ -93,7 +117,7 @@ fn bodies(calls: &Calls, end: &str) -> Vec<Value> {
 }
 
 /// A `PduSessionContext` of SM context `sm_ref` at the SMF on `port`.
-fn session(port: u16, psi: u8, sm_ref: &str, sst: u8) -> Value {
+pub(super) fn session(port: u16, psi: u8, sm_ref: &str, sst: u8) -> Value {
     json!({
         "pduSessionId": psi,
         "smContextRef":
@@ -110,12 +134,15 @@ struct Move {
     /// Its session IEs (TS 24.501 §8.2.6), when it sent one.
     ies: Option<ServiceRequestSessionIes>,
     no_udm: bool,
+    /// The connection ends when this is so.
+    ends: Option<fn(&NgapServer, &Calls) -> bool>,
 }
 
 const MOBILITY: Move = Move {
     registration_type: crate::gmm_build::registration_type::MOBILITY_UPDATING,
     ies: None,
     no_udm: false,
+    ends: None,
 };
 
 struct Moved {
@@ -153,6 +180,8 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
     let mut server = capturing_ngap_server().await;
     server.udm_override = Some(("127.0.0.1".to_string(), port));
     secured_registered_ue(&mut server, id, 61);
+    // The one that ends is of no other test.
+    let association = if how.ends.is_some() { 33_010 } else { ASSOC };
     let supi = format!("imsi-00101{id:010}");
     let old = PendingContextTransfer {
         peer_host: "127.0.0.1".to_string(),
@@ -161,8 +190,10 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
         supi: supi.clone(),
         ue_context: json!({ "supi": supi, "sessionContextList": sessions(port) }),
         to_release: Vec::new(),
+        own_updates: Arc::default(),
     };
     server.ue_auth_state.with_mut(id, |state| {
+        state.association_id = association;
         state.registered = false;
         state.registration_session_ies = how.ies;
         state.pending_context_transfer = Some(old);
@@ -176,12 +207,22 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
     });
 
     let started = Instant::now();
-    let _ = server.complete_registration(ASSOC, id, 61).await;
+    server.steps_run_free = how.ends.is_some();
+    let _ = server.complete_registration(association, id, 61).await;
+    if let Some(now) = how.ends {
+        while !now(&server, &calls) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never so");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server.reset_ue_associations_of(association, "loss").await;
+        assert!(!server.ue_auth_state.contains(id), "its record is gone");
+        server.steps_run_free = false;
+    }
     server.settle_steps().await;
     let took = started.elapsed();
     super::drive_sbi(&mut server).await;
     // The status update runs on its own.
-    for _ in 0..100 {
+    for _ in 0..250 {
         if !bodies(&calls, "/transfer-update").is_empty() {
             break;
         }
@@ -396,7 +437,67 @@ async fn a_failed_move_leaves_the_sessions_alone() {
     );
 }
 
-/// UE `id` with PDU sessions 1 to 3 has moved to another AMF, which said `moved`. Returns
+/// #3301: the connection ends while the SMFs are told of this AMF, or after they have
+/// answered. The old AMF hears NOT_TRANSFERRED when that is over: it tells the SMFs that it
+/// serves the UE, and its word must be the last. An SMF that does not answer holds that up for
+/// a limited time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_old_amf_hears_of_a_failed_move_after_the_smfs() {
+    fn asked(_: &NgapServer, calls: &Calls) -> bool {
+        bodies(calls, "/modify").len() == 2
+    }
+    fn answered(server: &NgapServer, calls: &Calls) -> bool {
+        let done = calls.lock().expect("calls").iter().any(|c| c.0 == "DONE");
+        // The completion has its result, which nothing has applied yet.
+        done && server.registration_offload.in_flight() == 0
+    }
+    type When = fn(&NgapServer, &Calls) -> bool;
+    let cases: [(u64, &str, When); 3] = [
+        (33_010_001, "slow-1", asked),
+        (33_010_002, "slow-1", answered),
+        (33_010_003, "silent-1", asked),
+    ];
+    for (id, first, ends) in cases {
+        let ended = Move {
+            ends: Some(ends),
+            ..MOBILITY
+        };
+        let moved = move_in(id, ended, |port| {
+            json!([session(port, 1, first, 1), session(port, 2, "fast-2", 1)])
+        })
+        .await;
+        let failed = json!({ "transferStatus": "NOT_TRANSFERRED" });
+        assert_eq!(moved.status(), failed, "{id}");
+        assert!(moved.sessions.is_empty(), "{id}");
+        let calls = moved.calls.lock().expect("calls");
+        let at = |end: &str| calls.iter().position(|(_, uri, _)| uri.ends_with(end));
+        if first == "slow-1" {
+            assert!(at("slow-1") < at("/transfer-update"), "{id}: {calls:?}");
+            let done = calls.iter().position(|c| c.0 == "DONE").expect("answered");
+            assert!(Some(done) < at("/transfer-update"), "{id}: {calls:?}");
+        }
+        assert!(moved.took < Duration::from_secs(5), "{id}");
+    }
+}
+
+/// #3301: the connection ends before the SMFs are asked. They are not told of this AMF any
+/// more, and the old AMF hears at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_that_has_failed_reaches_no_smf() {
+    let ended = Move {
+        ends: Some(|_, calls| !calls.lock().expect("calls").is_empty()),
+        ..MOBILITY
+    };
+    let moved = move_in(33_010_004, ended, |port| {
+        json!([session(port, 1, "keep-1", 1)])
+    })
+    .await;
+    assert_eq!(moved.status()["transferStatus"], "NOT_TRANSFERRED");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(bodies(&moved.calls, "/modify").is_empty());
+}
+
+/// UE `id` with PDU sessions 1 to 3 to another AMF, which said `moved`. Returns
 /// what the peers were asked, and whether anything of the UE is left.
 async fn move_away(id: u64, moved: crate::context::MovedAway) -> (Vec<(String, Value)>, bool) {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
@@ -526,16 +627,25 @@ async fn a_ue_that_came_back_is_not_dropped_by_a_late_status_update() {
         state.amf_ue.handed_over_event_subscriptions = vec!["kept".to_string()];
         state.amf_ue.moving_away = Some(crate::context::MovingAway {
             sessions: vec![1],
-            other_amf_registered: None,
+            transfers: 1,
+            ..Default::default()
         });
+        state.amf_ue.smfs_to_correct = crate::context::AmfUe::psi_bit(1);
     });
     hold_session(&mut server, id, 1, "held-1", port);
 
     let _ = server.complete_registration(ASSOC, id, 63).await;
     server.settle_steps().await;
+    server.process_smf_corrections();
     super::drive_sbi(&mut server).await;
     let ue = server.ue_auth_state.get(id).expect("registered here");
     assert_eq!(ue.amf_ue.moving_away, None);
+    // #3301: the other AMF may have told the SMF that it serves the UE.
+    let at_smf = bodies(&calls, "/modify");
+    let last = at_smf.iter().rfind(|b| b.get("servingNfId").is_some());
+    let last = last.expect("the SMF hears that the UE is here");
+    assert_eq!(last["servingNfId"], json!(amf_instance_id()));
+    assert_ne!(ue.amf_ue.smfs_to_correct, 0, "again when that AMF says so");
     assert!(ue.amf_ue.handed_over_event_subscriptions.is_empty());
     drop(ue);
 
@@ -554,4 +664,257 @@ async fn a_ue_that_came_back_is_not_dropped_by_a_late_status_update() {
     assert!(bodies(&calls, "/release").is_empty());
     server.forget_ue(id);
     forget_amf_sessions(id);
+}
+
+/// This AMF, which gave the context of UE `id` to another one. Its three sessions are at one
+/// SMF, as the SM contexts `refs`.
+struct OldAmf {
+    server: NgapServer,
+    calls: Calls,
+    id: u64,
+    supi: String,
+}
+
+impl OldAmf {
+    async fn new(id: u64, refs: [&str; 3], port: u16, calls: Calls) -> Self {
+        crate::context::amf_context_init(64, 1024, 4096);
+        let mut server = capturing_ngap_server().await;
+        server.udm_override = Some(("127.0.0.1".to_string(), port));
+        let supi = format!("imsi-00101{id:010}");
+        secured_registered_ue(&mut server, id, 64);
+        server.ue_auth_state.with_mut(id, |s| {
+            s.amf_ue.supi = Some(supi.clone());
+            s.amf_ue.uecm_dereg_token = Some(format!("tok-{supi}"));
+            s.amf_ue.current_guti = guti_from(&local_guami(), id as u32);
+            s.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
+            s.amf_ue.nr_tai.tac = 1;
+        });
+        for (psi, sm_ref) in (1..).zip(refs) {
+            hold_session(&mut server, id, psi, sm_ref, port);
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            let mut held = ctx.sess_find_by_psi(id, psi).expect("held");
+            held.dnn = Some("internet".to_string());
+            ctx.sess_update(&held);
+        }
+        Self {
+            server,
+            calls,
+            id,
+            supi,
+        }
+    }
+
+    async fn asked(&self, what: &str, body: Value) -> u16 {
+        use nextgcore_sbi::message::SbiRequest;
+        let request = SbiRequest::post(what).with_json_body(&body).expect("json");
+        let answer = crate::namf_server::namf_request_handler(request).await;
+        answer.status
+    }
+
+    async fn transfer(&self) {
+        let path = format!("/namf-comm/v1/ue-contexts/{}/transfer", self.supi);
+        let body = json!({ "reason": "MOBI_REG_UE_VALIDATED", "accessType": "3GPP_ACCESS" });
+        assert_eq!(self.asked(&path, body).await, 200);
+    }
+
+    async fn status(&self, status: &str) {
+        let path = format!("/namf-comm/v1/ue-contexts/{}/transfer-update", self.supi);
+        let body = json!({ "transferStatus": status });
+        assert_eq!(self.asked(&path, body).await, 200);
+    }
+
+    async fn udm_names_another_amf(&self) {
+        let path = format!("/namf-callback/v1/{0}/dereg-notify/tok-{0}", self.supi);
+        let reason = "UE_REGISTRATION_AREA_CHANGE";
+        let body = json!({ "deregReason": reason, "accessType": "3GPP_ACCESS" });
+        assert_eq!(self.asked(&path, body).await, 204);
+    }
+
+    /// Three SMFs have refused the first update. The next one waits for the NGAP task, which
+    /// does nothing meanwhile.
+    async fn refused_once(&self) {
+        for _ in 0..500 {
+            if self.told().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(self.told().len(), 3);
+    }
+
+    /// Do what is queued, as `poll` does.
+    async fn settle(&mut self) {
+        self.server.process_smf_corrections();
+        super::drive_sbi(&mut self.server).await;
+    }
+
+    /// The SM contexts whose SMF was told that this AMF serves the UE, sorted. Each time it is
+    /// told all of it.
+    fn told(&self) -> Vec<String> {
+        let calls = self.calls.lock().expect("calls");
+        let mut told = Vec::new();
+        for (_, uri, body) in calls.iter() {
+            let Some(path) = uri.strip_suffix("/modify") else {
+                continue;
+            };
+            let amf_id = crate::sbi_path::amf_id_hex(&local_guami().amf_id);
+            assert_eq!(body["servingNfId"], json!(amf_instance_id()), "{body}");
+            assert_eq!(body["guami"]["amfId"], json!(amf_id), "{body}");
+            let uri = body["smContextStatusUri"].as_str().expect("a status URI");
+            assert!(uri.contains(&self.supi), "{uri}");
+            told.push(path.rsplit('/').next().unwrap_or(path).to_string());
+        }
+        told.sort();
+        told
+    }
+
+    fn forget(mut self) {
+        self.server.forget_ue(self.id);
+        forget_amf_sessions(self.id);
+    }
+}
+
+/// #3301: the move of a UE failed, and the SMFs may have the other AMF as the serving one.
+/// The AMF that keeps the UE tells the SMF of each session it gave away that it serves the
+/// UE, again after a 503. A session that the SMF does not have ends here. Downlink data pages
+/// the UE, which is CM-IDLE, afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_smfs_hear_that_a_ue_did_not_move() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_peers, port, calls) = peers(false).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let _paging = crate::context::PAGING_MAP_TEST_LOCK.lock().await;
+    let _strategy = crate::test_support::PAGING_STRATEGY_LOCK.lock().await;
+    let _guamis = super::serve_only_local_guami();
+    let refs = ["held-1", "flaky-2", "lost-3"];
+    let mut amf = OldAmf::new(33_010_011, refs, port, calls).await;
+    let id = amf.id;
+    amf.server.ue_auth_state.with_mut(id, |s| s.cm_idle = true);
+
+    amf.settle().await;
+    amf.transfer().await;
+    amf.settle().await;
+    assert!(amf.told().is_empty(), "the other AMF has it");
+    amf.status("NOT_TRANSFERRED").await;
+    amf.settle().await;
+    assert_eq!(amf.told(), ["flaky-2", "flaky-2", "held-1", "lost-3"]);
+    assert!(holds_session(&amf.server, id, 1) && holds_session(&amf.server, id, 2));
+    assert!(!holds_session(&amf.server, id, 3), "ended");
+
+    let modify = Some(("PDU_RES_MOD_REQ", Some(&MOD_TRANSFER[..])));
+    let answer = n1n2_transfer(&amf.supi, 1, modify, Some(&MOD_CMD)).await;
+    assert_eq!(answer.status, 202, "the UE is paged");
+    let ctx = crate::context::amf_self();
+    let paged = ctx.read().expect("ctx").paging_remove(id);
+    assert!(paged.is_some());
+
+    // The same said again, for no transfer.
+    amf.status("NOT_TRANSFERRED").await;
+    amf.settle().await;
+    assert_eq!(amf.told().len(), 4, "nothing is due");
+    amf.forget();
+}
+
+/// #3301: what happens before an update goes out wins: another move, and what the UDM says.
+/// The sessions of a move that stopped the updates are due when it fails too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_that_moves_again_is_left_to_the_other_amf() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_peers, port, calls) = peers(false).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let _serial = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
+    let _guamis = super::serve_only_local_guami();
+    let refs = ["flaky-1", "flaky-2", "flaky-3"];
+    let mut amf = OldAmf::new(33_010_012, refs, port, calls).await;
+
+    amf.transfer().await;
+    amf.status("NOT_TRANSFERRED").await;
+    amf.server.process_smf_corrections();
+    amf.refused_once().await;
+    {
+        // The next AMF is not given this one: a session without a DNN is not transferred.
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().expect("ctx");
+        let mut held = ctx.sess_find_by_psi(amf.id, 3).expect("held");
+        held.dnn = None;
+        ctx.sess_update(&held);
+    }
+    amf.transfer().await;
+    super::drive_sbi(&mut amf.server).await;
+    assert_eq!(amf.told().len(), 3, "it moves again");
+    amf.status("NOT_TRANSFERRED").await;
+    amf.settle().await;
+    assert_eq!(amf.told().len(), 6);
+
+    // The UDM names another AMF before the updates go out.
+    amf.transfer().await;
+    amf.status("NOT_TRANSFERRED").await;
+    amf.udm_names_another_amf().await;
+    amf.settle().await;
+    assert_eq!(amf.told().len(), 6, "it is served elsewhere");
+    let ctx = crate::context::amf_self();
+    ctx.read().expect("ctx").network_dereg_drain();
+    amf.forget();
+}
+
+/// #3301: the UE comes back from CM-IDLE on another NG connection, with another AMF UE NGAP
+/// ID, while the SMFs are told. The updates go on for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_updates_follow_a_ue_to_its_next_connection() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_peers, port, calls) = peers(false).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let _guamis = super::serve_only_local_guami();
+    let refs = ["flaky-1", "flaky-2", "flaky-3"];
+    let mut amf = OldAmf::new(33_010_015, refs, port, calls).await;
+    amf.transfer().await;
+    amf.status("NOT_TRANSFERRED").await;
+    amf.server.process_smf_corrections();
+    amf.refused_once().await;
+
+    let (old, new) = (amf.id, 33_010_016);
+    let state = amf.server.ue_auth_state.remove(old).expect("the UE");
+    amf.server.ue_auth_state.insert(new, state);
+    amf.server.rekey_ue_sessions(old, new);
+    amf.id = new;
+    amf.settle().await;
+    assert_eq!(amf.told().len(), 6);
+    amf.forget();
+}
+
+/// #3301: two AMFs were given the context. When one fails, the other goes on, and is not
+/// disturbed. The UE stays here when nothing is heard of that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_of_two_moves_fails() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_peers, port, calls) = peers(false).await;
+    let _env = super::SmfEnvGuard::acquire(port).await;
+    let _serial = crate::context::DEREG_QUEUE_TEST_LOCK.lock().await;
+    let _guamis = super::serve_only_local_guami();
+    let refs = ["held-1", "held-2", "held-3"];
+    for (id, second) in [(33_010_013, true), (33_010_014, false)] {
+        let mut amf = OldAmf::new(id, refs, port, Arc::clone(&calls)).await;
+        calls.lock().expect("calls").clear();
+        amf.transfer().await;
+        amf.transfer().await;
+        amf.status("NOT_TRANSFERRED").await;
+        amf.settle().await;
+        assert!(amf.told().is_empty(), "one is open");
+        if second {
+            amf.status("TRANSFERRED").await;
+        }
+        // The guard time is 400 ms in tests.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        amf.settle().await;
+        assert_eq!(amf.told().len(), if second { 0 } else { 3 });
+        let queued = {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().expect("ctx");
+            ctx.network_dereg_drain()
+        };
+        let moved = queued.iter().any(|q| q.moved.is_some());
+        assert_eq!(moved, second, "{queued:?}");
+        amf.forget();
+    }
 }

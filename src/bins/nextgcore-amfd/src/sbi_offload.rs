@@ -159,6 +159,11 @@ pub(crate) struct Requeuer {
 }
 
 impl Requeuer {
+    /// The key of this job as it is now: a rekey is followed.
+    pub(crate) fn key(&self) -> SbiKey {
+        key_of(&self.cell)
+    }
+
     /// Run `wait` on its own task, holding no permit and not the key, then queue
     /// the job it yields as durable keyed work for this job's key (as it is then:
     /// a rekey is followed). The current job should return right after this.
