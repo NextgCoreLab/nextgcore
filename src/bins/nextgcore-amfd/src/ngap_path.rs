@@ -390,6 +390,7 @@ mod guti;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
 mod location_reporting;
 mod mbs_broadcast;
+mod ng_interface;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
 mod running_authentication;
@@ -419,6 +420,10 @@ mod proc_code {
     pub const OVERLOAD_START: u16 = g::ID_OVERLOAD_START as u16;
     pub const OVERLOAD_STOP: u16 = g::ID_OVERLOAD_STOP as u16;
     pub const PATH_SWITCH_REQUEST: u16 = g::ID_PATH_SWITCH_REQUEST as u16;
+    pub const NG_SETUP: u16 = g::ID_NG_SETUP as u16;
+    pub const RAN_CONFIGURATION_UPDATE: u16 = g::ID_RAN_CONFIGURATION_UPDATE as u16;
+    pub const UPLINK_RAN_CONFIGURATION_TRANSFER: u16 =
+        g::ID_UPLINK_RAN_CONFIGURATION_TRANSFER as u16;
 }
 
 /// Uplink NRPPa transports (NGAP procedures 50/47, TS 38.413 Sections
@@ -849,6 +854,10 @@ pub struct GnbSession {
     shutdown_since: Option<Instant>,
     /// What the peer has done about NG Setup, while it has not succeeded.
     setup_tried: NgSetupTried,
+    /// The gNB holds an OVERLOAD START that no OVERLOAD STOP has ended (#2680).
+    told_overload: bool,
+    /// When an Overload Start or Stop that could not be sent is tried again.
+    overload_retry: Option<Instant>,
 }
 
 impl GnbSession {
@@ -863,6 +872,8 @@ impl GnbSession {
             started: Instant::now(),
             shutdown_since: None,
             setup_tried: NgSetupTried::Nothing,
+            told_overload: false,
+            overload_retry: None,
         }
     }
 }
@@ -2724,9 +2735,6 @@ pub struct NgapServer {
     /// an emergency registration has somewhere to record its context; before this the
     /// handler was constructed only inside its own unit tests.
     emergency: crate::emergency::EmergencyHandler,
-    /// Whether an NGAP Overload Start has been broadcast and not yet stopped, so the
-    /// signal is sent on transitions only (TS 38.413 §8.7.6/§8.7.7).
-    ngap_overload_declared: bool,
     /// The (UE, PSI) pairs whose user plane this AMF has set up on the UE's
     /// current NG connection: a PDU SESSION RESOURCE SETUP REQUEST, or an Initial
     /// Context Setup carrying the session, went out, and neither a release, a
@@ -3634,7 +3642,6 @@ impl NgapServer {
             ho_command_wait: handover_smf_wait_from_env("AMF_HANDOVER_COMMAND_SMF_WAIT_MS"),
             eps_ho_in_flight: HashMap::new(),
             emergency,
-            ngap_overload_declared: false,
             up_active: std::collections::HashSet::new(),
             last_session_sweep: std::time::Instant::now(),
             ng_setup_timeout: DEFAULT_NG_SETUP_TIMEOUT,
@@ -3758,7 +3765,7 @@ impl NgapServer {
 
         // Keep the RAN's view of overload in step with the NAS congestion posture.
         // A no-op unless the posture just changed, and the posture is off by default.
-        self.sync_ngap_overload().await?;
+        self.sync_ngap_overload().await;
 
         self.process_ue_associated_handoffs().await;
 
@@ -4137,7 +4144,9 @@ impl NgapServer {
             );
 
             // Process the NGAP message
-            self.process_ngap_message(association_id, data).await?;
+            if self.has_ng_setup_for(association_id, data).await? {
+                self.process_ngap_message(association_id, data).await?;
+            }
         } else {
             log::warn!("Received data for unknown association {association_id}");
         }
@@ -4145,7 +4154,7 @@ impl NgapServer {
         Ok(())
     }
 
-    /// Process an NGAP message
+    /// Process an NGAP message that [`Self::has_ng_setup_for`] has let through
     async fn process_ngap_message(&mut self, association_id: u64, data: &[u8]) -> Result<()> {
         if data.len() < 3 {
             log::warn!("NGAP message too short from association {association_id}");
@@ -4572,19 +4581,20 @@ impl NgapServer {
                 self.handle_ue_radio_capability_id_mapping(association_id, data)
                     .await?;
             }
+            Some(proc_code::UPLINK_RAN_CONFIGURATION_TRANSFER) if data[0] == 0x00 => {
+                Box::pin(self.handle_uplink_ran_configuration_transfer(association_id, data))
+                    .await?;
+            }
             Some(19) | Some(44) | Some(48) | Some(52) => {
                 // Expected gNB-initiated procedures the AMF accepts without a
                 // response (TS 38.413): NAS Non Delivery Indication (19), UE Radio
                 // Capability Info Indication (44), Uplink RAN Configuration
-                // Transfer (48), Secondary RAT Data Usage Report (52). Accept and
-                // log rather than answering with an (incorrect) Error Indication.
+                // Transfer (48, an outcome of it: it has none), Secondary RAT Data Usage
+                // Report (52). Accept and log rather than answering with an (incorrect) Error Indication.
                 //
                 // Deliberately still log-only. 19 and 44 terminate at the AMF and
-                // need no relay; 48 is an inter-gNB transfer with no target
-                // resolution defined for this deployment, and 52 needs a charging
-                // consumer that does not exist here. Each would otherwise be a
-                // sender into a path with no receiver — the failure mode of adding
-                // a caller to a stub. See the spec for why they were left.
+                // need no relay, and 52 needs a charging consumer that does not exist
+                // here.
                 log::info!(
                     "NGAP procedure {procedure_code:?} from association {association_id} accepted (no AMF response required)"
                 );
@@ -4864,6 +4874,10 @@ impl NgapServer {
 
                 match result {
                     NgapHandlerResult::Success => {
+                        // §8.7.1.1: NG Setup "clears AMF overload state information at the
+                        // NG-RAN node", so one that is still wanted is sent again (#2680).
+                        session.told_overload = false;
+                        session.overload_retry = None;
                         log::info!(
                             "NG Setup successful for gNB {} (association {})",
                             session.gnb.gnb_id,
@@ -17380,7 +17394,9 @@ impl NgapServer {
                 let sessions = self.sessions.read().await;
                 sessions
                     .values()
-                    .filter(|s| item.target_gnb_ids.contains(&s.gnb.gnb_id))
+                    .filter(|s| {
+                        s.gnb.state.ng_setup_success && item.target_gnb_ids.contains(&s.gnb.gnb_id)
+                    })
                     .map(|s| (s.gnb.gnb_id, s.association_id))
                     .collect()
             };
@@ -17426,6 +17442,7 @@ impl NgapServer {
         let sessions = self.sessions.read().await;
         sessions
             .values()
+            .filter(|session| session.gnb.state.ng_setup_success)
             .filter(|session| {
                 // The RAT filter applies to cases 2 and 3. It does NOT apply
                 // when globalRanNodeList named the nodes explicitly: the spec
@@ -18391,37 +18408,6 @@ impl NgapServer {
             Some(crate::congestion::backoff_secs())
         } else {
             None
-        }
-    }
-
-    /// Keep the NGAP overload signal in step with the NAS congestion posture
-    /// (TS 38.413 §8.7.6/§8.7.7).
-    ///
-    /// Sent only on a TRANSITION, so a sustained overload does not re-broadcast Overload
-    /// Start to every gNB on every poll. This also gives `send_overload_start` /
-    /// `send_overload_stop` their first production caller: both were `pub async fn` with
-    /// no callers at all, so the AMF could declare NAS congestion to a UE while telling
-    /// the RAN nothing.
-    async fn sync_ngap_overload(&mut self) -> Result<()> {
-        let registered = crate::context::amf_self()
-            .read()
-            .map(|ctx| ctx.amf_ue_count())
-            .unwrap_or(0);
-        let congested = crate::congestion::is_active(registered);
-        if congested == self.ngap_overload_declared {
-            return Ok(());
-        }
-        self.ngap_overload_declared = congested;
-        if congested {
-            let reduce = crate::congestion::ngap_reduce_percent();
-            log::warn!(
-                "NAS congestion entered ({registered} registered UEs): broadcasting NGAP \
-                 Overload Start, asking for a {reduce}% reduction"
-            );
-            self.send_overload_start(reduce).await
-        } else {
-            log::info!("NAS congestion cleared: broadcasting NGAP Overload Stop");
-            self.send_overload_stop().await
         }
     }
 
@@ -20165,48 +20151,6 @@ impl NgapServer {
             ei.cause,
             ei.criticality_diagnostics
         );
-        Ok(())
-    }
-
-    // ========================================================================
-    // AMF-initiated Overload Start / Stop (TS 38.413 Sections 8.7.6/8.7.7)
-    // ========================================================================
-
-    /// Broadcast an AMF-initiated Overload Start to every connected gNB
-    /// (TS 38.413 Section 8.7.6). `reduce_percent` is the requested traffic
-    /// reduction (OverloadResponse = Overload Action, here the percentage
-    /// variant `OverloadStartNSSAIList`-less form via OverloadResponse).
-    pub async fn send_overload_start(&mut self, reduce_percent: u8) -> Result<()> {
-        let bytes = match crate::ngap_asn1::build_overload_start_asn1(reduce_percent) {
-            Some(b) => b,
-            None => {
-                log::error!("Failed to build OverloadStart");
-                return Ok(());
-            }
-        };
-        let assoc_ids: Vec<u64> = self.sessions.read().await.keys().copied().collect();
-        for assoc_id in assoc_ids {
-            self.send_to_association(assoc_id, &bytes).await?;
-        }
-        log::info!("OverloadStart broadcast (reduce {reduce_percent}%)");
-        Ok(())
-    }
-
-    /// Broadcast an AMF-initiated Overload Stop to every connected gNB
-    /// (TS 38.413 Section 8.7.7).
-    pub async fn send_overload_stop(&mut self) -> Result<()> {
-        let bytes = match crate::ngap_asn1::build_overload_stop_asn1() {
-            Some(b) => b,
-            None => {
-                log::error!("Failed to build OverloadStop");
-                return Ok(());
-            }
-        };
-        let assoc_ids: Vec<u64> = self.sessions.read().await.keys().copied().collect();
-        for assoc_id in assoc_ids {
-            self.send_to_association(assoc_id, &bytes).await?;
-        }
-        log::info!("OverloadStop broadcast");
         Ok(())
     }
 
@@ -22518,6 +22462,9 @@ impl NwdafFirstAttempt {
 fn session_is_ran_node(session: &GnbSession, id: &crate::ngap_types::GlobalRanNodeId) -> bool {
     use crate::ngap_types::GlobalRanNodeId;
     let gnb = &session.gnb;
+    if !gnb.state.ng_setup_success {
+        return false;
+    }
     match id {
         GlobalRanNodeId::GlobalGnbId {
             plmn_identity,
@@ -22554,7 +22501,8 @@ pub(crate) fn eps_handover_target_association(
     sessions
         .iter()
         .find(|(_, s)| {
-            s.gnb.gnb_id_presence
+            s.gnb.state.ng_setup_success
+                && s.gnb.gnb_id_presence
                 && s.gnb.gnb_id == target.gnb_id
                 && s.gnb.gnb_id_len == target.gnb_id_len
                 && s.gnb.plmn_id == plmn
@@ -23558,6 +23506,7 @@ impl NgapServer {
         session.gnb.gnb_id = gnb_id;
         session.gnb.gnb_id_len = gnb_id_len;
         session.gnb.gnb_id_presence = true;
+        session.gnb.state.ng_setup_success = true;
         session.gnb.plmn_id = plmn;
         self.sessions.write().await.insert(association_id, session);
     }
@@ -25789,6 +25738,7 @@ impl NgapServer {
             .read()
             .await
             .values()
+            .filter(|session| session.gnb.state.ng_setup_success)
             .filter(|session| {
                 tais.iter().any(|(plmn, tac)| {
                     session.gnb.supported_ta_list.iter().any(|ta| {
@@ -28490,6 +28440,15 @@ pub async fn amf_ngap_flush_ue_contexts() {
     }
 }
 
+/// Tell the gNBs that this AMF stops (#2685, TS 23.501 §5.21.2.2.1), and give them `wait` to
+/// choose another one.
+pub async fn amf_ngap_announce_removal(backup_amf_name: Option<&str>, wait: Duration) {
+    if let Some(handle) = NGAP_SERVER.get() {
+        let mut server = handle.inner.lock().await;
+        server.announce_removal(backup_amf_name, wait).await;
+    }
+}
+
 /// Close NGAP path
 pub async fn amf_ngap_close() {
     if let Some(handle) = NGAP_SERVER.get() {
@@ -28942,6 +28901,7 @@ mod tests {
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
     mod new_guti_tests;
+    mod ng_interface_tests;
     mod ng_setup_timeout_tests;
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
     mod no_security_context_tests;
@@ -34156,6 +34116,7 @@ mod tests {
         let mut session = GnbSession::new(association_id, association_id, addr);
         session.gnb.gnb_id = gnb_id;
         session.gnb.gnb_id_presence = true;
+        session.gnb.state.ng_setup_success = true;
         // #399: the gNB's OWN PLMN, which `ngap_handler::handle_ng_setup_request`
         // populates in production from the NG SETUP REQUEST's Global RAN Node ID
         // (`gnb.plmn_id = request.plmn_id`). Left at the 000/00 default, this
@@ -38451,6 +38412,7 @@ mod tests {
             let gnb = &mut sessions.get_mut(assoc).expect("seeded").gnb;
             gnb.gnb_id = if ng_enb_id.is_none() { value } else { 0 };
             gnb.gnb_id_presence = ng_enb_id.is_none();
+            gnb.state.ng_setup_success = true;
             gnb.gnb_id_len = 22;
             gnb.ng_enb_id = *ng_enb_id;
             gnb.plmn_id = (*node_plmn).clone();
@@ -38547,6 +38509,7 @@ mod tests {
             gnb.gnb_id = value;
             gnb.gnb_id_len = len;
             gnb.gnb_id_presence = presence;
+            gnb.state.ng_setup_success = presence;
             gnb.plmn_id = node_plmn.clone();
         }
         let target_of = |p: &PlmnId, len: u8| {
@@ -38852,6 +38815,7 @@ mod tests {
         gnb.gnb_id = gnb_id;
         gnb.gnb_id_len = 22;
         gnb.gnb_id_presence = true;
+        gnb.state.ng_setup_success = true;
         gnb.plmn_id = PlmnId::new("001", "01");
     }
 
@@ -54989,6 +54953,7 @@ mod eps_to_5gs_tests {
         session.gnb.gnb_id = GNB_ID;
         session.gnb.gnb_id_len = 22;
         session.gnb.gnb_id_presence = true;
+        session.gnb.state.ng_setup_success = true;
         session.gnb.plmn_id = PlmnId::new("999", "70");
         ngap.sessions.write().await.insert(ASSOC, session);
 
@@ -55516,6 +55481,7 @@ mod eps_to_5gs_tests {
         session.gnb.gnb_id = GNB_ID;
         session.gnb.gnb_id_len = 22;
         session.gnb.gnb_id_presence = true;
+        session.gnb.state.ng_setup_success = true;
         session.gnb.plmn_id = PlmnId::new("999", "70");
         ngap.sessions.write().await.insert(ASSOC, session);
         let (ue, _, _) = ngap
@@ -55718,6 +55684,7 @@ mod eps_to_5gs_tests {
             session.gnb.gnb_id = GNB_ID;
             session.gnb.gnb_id_len = 22;
             session.gnb.gnb_id_presence = true;
+            session.gnb.state.ng_setup_success = true;
             session.gnb.plmn_id = PlmnId::new("999", "70");
             ngap.sessions.write().await.insert(assoc, session);
 
@@ -55919,6 +55886,7 @@ mod eps_to_5gs_tests {
         session.gnb.gnb_id = GNB_ID;
         session.gnb.gnb_id_len = 22;
         session.gnb.gnb_id_presence = true;
+        session.gnb.state.ng_setup_success = true;
         session.gnb.plmn_id = PlmnId::new("999", "70");
         ngap.sessions.write().await.insert(CANCEL_ASSOC, session);
         let (amf_ue_ngap_id, _, _) = ngap

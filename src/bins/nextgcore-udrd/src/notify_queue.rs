@@ -109,6 +109,8 @@ fn backoff(failures: u32) -> Duration {
 
 /// One attempt: the status of the answer, or why there is none.
 async fn attempt(sub: &StoredSub, payload: &Value) -> Result<u16, String> {
+    // The consumer learns of a change only when a restart keeps it.
+    store().written().await;
     deliver_notification(sub.kind.callback(), &sub.notify_uri, payload).await
 }
 

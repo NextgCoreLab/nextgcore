@@ -8,9 +8,8 @@ use serde_json::Value;
 /// future and an `exp` in the past alike.
 pub const CCA_CLOCK_SKEW_SECS: u64 = 60;
 
-/// Default of `nrf.sbi.oauth2.cca_max_lifetime`. The specifications name no
-/// value; the CCAs of our own NFs live 60 s.
-pub const CCA_MAX_LIFETIME_SECS: u64 = 600;
+/// Default of `nrf.sbi.oauth2.cca_max_lifetime`.
+pub use nextgcore_sbi::cca_x5c::CCA_MAX_LIFETIME_SECS;
 
 /// The check of the times that a CCA failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

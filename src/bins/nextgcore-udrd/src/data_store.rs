@@ -14,14 +14,16 @@
 //! second map lock — see the documented ABBA lock-order rule).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 
 use crate::app_data::{subscription_asks_for, DataSet};
 use crate::notify_queue;
+use crate::state_writer::StateWriter;
 
+use nextgcore_core::state_log::{Opened, StateLog};
 use nextgcore_sbi::client::SbiClient;
 use serde_json::Value;
 
@@ -56,7 +58,7 @@ impl SubKind {
         }
     }
 
-    /// Stable string tag used in the on-disk snapshot.
+    /// Stable string tag used in the state file.
     fn as_tag(self) -> &'static str {
         match self {
             SubKind::SubscriptionData => "SubscriptionData",
@@ -99,6 +101,66 @@ pub struct StoredSub {
     pub owner: Option<String>,
 }
 
+impl StoredSub {
+    /// As it is in the state file.
+    fn record(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "kind": self.kind.as_tag(),
+            "notify_uri": self.notify_uri,
+            "body": self.body,
+            "owner": self.owner,
+        })
+    }
+
+    fn from_record(record: &Value) -> Option<Self> {
+        let text = |key: &str| record.get(key).and_then(Value::as_str);
+        Some(Self {
+            id: text("id")?.to_string(),
+            kind: SubKind::from_tag(text("kind")?)?,
+            notify_uri: text("notify_uri")?.to_string(),
+            body: record.get("body").cloned().unwrap_or(Value::Null),
+            owner: text("owner").map(str::to_string),
+        })
+    }
+}
+
+/// The key of a record, as one string in the state file: the parts of a pair are separated
+/// by a character that is in neither.
+trait Key: std::hash::Hash + Eq + Sized {
+    fn flat(&self) -> String;
+    fn from_flat(flat: &str) -> Option<Self>;
+}
+
+impl Key for String {
+    fn flat(&self) -> String {
+        self.clone()
+    }
+    fn from_flat(flat: &str) -> Option<Self> {
+        Some(flat.to_string())
+    }
+}
+
+impl Key for (String, String) {
+    fn flat(&self) -> String {
+        format!("{}\u{1f}{}", self.0, self.1)
+    }
+    fn from_flat(flat: &str) -> Option<Self> {
+        let (a, b) = flat.split_once('\u{1f}')?;
+        Some((a.to_string(), b.to_string()))
+    }
+}
+
+/// The record `key` of `tree` is now `value`, for the state file.
+fn put_op(tree: &str, key: String, value: Value) -> Value {
+    serde_json::json!({ "t": tree, "k": key, "v": value })
+}
+
+/// The record `key` of `tree` is gone, for the state file.
+fn del_op(tree: &str, key: String) -> Value {
+    serde_json::json!({ "t": tree, "k": key })
+}
+
 /// Where one stored document lives, for [`UdrDataStore::update`].
 #[derive(Debug, Clone, Copy)]
 pub enum DocRef<'a> {
@@ -128,33 +190,62 @@ fn usage_mon_key(supi: &str, id: &str) -> String {
     format!("{supi}\u{1f}{id}")
 }
 
-/// Change the document at `key` while no other request can read or write the map
-/// (#2971). `change` gets the stored document and returns the new one; `Err` stores
-/// nothing. Returns the new document and whether it differs from the stored one.
-fn update_in<K: std::hash::Hash + Eq, E>(
-    map: &RwLock<HashMap<K, Value>>,
-    key: K,
-    change: impl FnOnce(Option<&Value>) -> Result<Value, E>,
-) -> Result<(Value, bool), E> {
-    let mut map = map.write().expect("lock");
-    let stored = map.get(&key);
-    let new = change(stored)?;
-    let changed = stored != Some(&new);
-    if changed {
-        map.insert(key, new.clone());
-    }
-    Ok((new, changed))
+/// The names of the trees in the state file.
+mod tree {
+    pub const AMF_3GPP: &str = "amf_3gpp";
+    pub const EXPOSURE_AM: &str = "exposure_am";
+    pub const EXPOSURE_SM: &str = "exposure_sm";
+    pub const PFDS: &str = "pfds";
+    pub const INFLUENCE: &str = "influence";
+    pub const SMF_REGISTRATIONS: &str = "smf_registrations";
+    pub const POLICY_AM: &str = "policy_am";
+    pub const POLICY_SM: &str = "policy_sm";
+    pub const POLICY_UE: &str = "policy_ue";
+    pub const AUTH_STATUS: &str = "auth_status";
+    pub const SUBS: &str = "subs";
+    pub const DOCS: &str = "docs";
+    /// Those that a snapshot of an earlier release has as an object of key and value.
+    pub const KEYED: [&str; 11] = [
+        AMF_3GPP,
+        EXPOSURE_AM,
+        EXPOSURE_SM,
+        PFDS,
+        INFLUENCE,
+        SMF_REGISTRATIONS,
+        POLICY_AM,
+        POLICY_SM,
+        POLICY_UE,
+        AUTH_STATUS,
+        DOCS,
+    ];
 }
 
 /// In-memory UDR data store for non-subscriber-DB resource trees.
 ///
-/// When a `state_path` is configured (via [`UdrDataStore::with_state_path`] /
-/// [`init_store`]), every mutation snapshots the full store to that JSON file
-/// (atomic temp+rename) so the resource trees survive a process restart. With
-/// no path configured the store is purely in-memory and all persistence is a
-/// no-op, preserving the previous behaviour (and the Docker/E2E default).
+/// With a state file ([`UdrDataStore::with_state_path`], [`init_store`]) each change is
+/// appended to it as the records that it changed (#2978), so the resource trees survive a
+/// restart. [`UdrDataStore::written`] waits until that is done. Without one the store is in
+/// memory only.
 #[derive(Default)]
 pub struct UdrDataStore {
+    trees: Arc<Trees>,
+    /// Writes the state file, when there is one.
+    writer: Option<StateWriter>,
+    /// Issue #66: the state file that could not be read. It is never written, so that it is
+    /// not replaced by the empty state that failing to read it produced.
+    unreadable: Option<PathBuf>,
+}
+
+impl std::ops::Deref for UdrDataStore {
+    type Target = Trees;
+    fn deref(&self) -> &Trees {
+        &self.trees
+    }
+}
+
+/// What the store holds. The thread that writes the state file reads it, too.
+#[derive(Default)]
+pub struct Trees {
     /// supi -> full Amf3GppAccessRegistration
     amf_3gpp: RwLock<HashMap<String, Value>>,
     /// ueId -> AccessAndMobilityData
@@ -185,288 +276,265 @@ pub struct UdrDataStore {
     next_auth_status_seq: AtomicU64,
     /// subId -> subscription
     subs: RwLock<HashMap<String, StoredSub>>,
-    /// Subscription id allocator
-    next_sub_id: AtomicU64,
     /// #87: generic `(collection, key) -> document` store for the TS 29.505 /
     /// 29.519 resources that are plain CRUD documents — `amf-non-3gpp-access`,
     /// `smsf-*`, `ip-sm-gw`, `pp-data`, the policy documents beyond am/sm/ue,
     /// and the application-data sets.
     ///
     /// One map rather than fifteen typed ones: they differ only in their
-    /// resource name, and a typed field per resource would mean a new snapshot
-    /// key, a new `restore_from` arm and three near-identical accessors each. The
-    /// pre-existing typed maps are left alone so the on-disk snapshot keys they
-    /// own do not move.
+    /// resource name, and a typed field per resource would mean a new tree in the state
+    /// file and three near-identical accessors each. The pre-existing typed maps are left
+    /// alone so their names in the state file do not move.
     docs: RwLock<HashMap<(String, String), Value>>,
-    /// Optional on-disk snapshot path. `None` => purely in-memory.
-    state_path: Option<PathBuf>,
-    /// Issue #66: set when `load` could not read the snapshot. While set,
-    /// `persist` REFUSES to write, so an unreadable file is never replaced by the
-    /// empty state that failing to read it produced. `AtomicBool` because
-    /// `persist` takes `&self` (the store lives behind a `OnceLock`).
-    state_unreadable: std::sync::atomic::AtomicBool,
+}
+
+impl Trees {
+    /// Every record, for the state file.
+    fn all_ops(&self) -> Vec<Value> {
+        fn of<K: Key>(ops: &mut Vec<Value>, tree: &str, map: &RwLock<HashMap<K, Value>>) {
+            let map = map.read().expect("lock");
+            ops.extend(map.iter().map(|(k, v)| put_op(tree, k.flat(), v.clone())));
+        }
+        let mut ops = Vec::new();
+        of(&mut ops, tree::AMF_3GPP, &self.amf_3gpp);
+        of(&mut ops, tree::EXPOSURE_AM, &self.exposure_am);
+        of(&mut ops, tree::EXPOSURE_SM, &self.exposure_sm);
+        of(&mut ops, tree::PFDS, &self.pfds);
+        of(&mut ops, tree::INFLUENCE, &self.influence);
+        of(&mut ops, tree::SMF_REGISTRATIONS, &self.smf_registrations);
+        of(&mut ops, tree::POLICY_AM, &self.policy_am);
+        of(&mut ops, tree::POLICY_SM, &self.policy_sm);
+        of(&mut ops, tree::POLICY_UE, &self.policy_ue);
+        of(&mut ops, tree::DOCS, &self.docs);
+        let auth = self.auth_status.read().expect("lock");
+        ops.extend(auth.iter().map(|(k, event)| auth_status_op(k, event)));
+        drop(auth);
+        let subs = self.subs.read().expect("lock");
+        ops.extend(
+            subs.iter()
+                .map(|(id, s)| put_op(tree::SUBS, id.clone(), s.record())),
+        );
+        ops
+    }
+
+    /// Carry out one operation of the state file. A record that is not of the form that this
+    /// store writes is skipped, as one of an older release; an unknown tree is an error.
+    fn apply(&self, op: &Value) -> Result<(), String> {
+        fn to<K: Key>(map: &RwLock<HashMap<K, Value>>, key: &str, value: Option<&Value>) {
+            let Some(key) = K::from_flat(key) else {
+                return;
+            };
+            let mut map = map.write().expect("lock");
+            match value {
+                Some(value) => map.insert(key, value.clone()),
+                None => map.remove(&key),
+            };
+        }
+        let text = |member: &str| op.get(member).and_then(Value::as_str).unwrap_or_default();
+        let (name, key, value) = (text("t"), text("k"), op.get("v"));
+        match name {
+            tree::AMF_3GPP => to(&self.amf_3gpp, key, value),
+            tree::EXPOSURE_AM => to(&self.exposure_am, key, value),
+            tree::EXPOSURE_SM => to(&self.exposure_sm, key, value),
+            tree::PFDS => to(&self.pfds, key, value),
+            tree::INFLUENCE => to(&self.influence, key, value),
+            tree::SMF_REGISTRATIONS => to(&self.smf_registrations, key, value),
+            tree::POLICY_AM => to(&self.policy_am, key, value),
+            tree::POLICY_SM => to(&self.policy_sm, key, value),
+            tree::POLICY_UE => to(&self.policy_ue, key, value),
+            tree::DOCS => to(&self.docs, key, value),
+            tree::AUTH_STATUS => {
+                let Some(key) = Key::from_flat(key) else {
+                    return Ok(());
+                };
+                let mut map = self.auth_status.write().expect("lock");
+                let Some(value) = value else {
+                    map.remove(&key);
+                    return Ok(());
+                };
+                // {seq, event}; an older state file has the event alone.
+                let seq = value.get("seq").and_then(Value::as_u64);
+                let (seq, event) = match (seq, value.get("event")) {
+                    (Some(seq), Some(event)) => (seq, event.clone()),
+                    _ => (0, value.clone()),
+                };
+                map.insert(key, (seq, event));
+                // Above every restored one, so that a later one is the latest.
+                self.next_auth_status_seq
+                    .fetch_max(seq + 1, Ordering::SeqCst);
+            }
+            tree::SUBS => {
+                let mut map = self.subs.write().expect("lock");
+                match value {
+                    Some(value) => {
+                        if let Some(sub) = StoredSub::from_record(value) {
+                            map.insert(sub.id.clone(), sub);
+                        }
+                    }
+                    None => {
+                        map.remove(key);
+                    }
+                }
+            }
+            other => return Err(format!("the state file has an unknown tree {other:?}")),
+        }
+        Ok(())
+    }
+}
+
+fn auth_status_op(key: &(String, String), (seq, event): &(u64, Value)) -> Value {
+    let value = serde_json::json!({ "seq": seq, "event": event });
+    put_op(tree::AUTH_STATUS, key.flat(), value)
+}
+
+/// The operations that make the state of `doc`, the JSON document that earlier releases
+/// wrote, and that an operator may write. Unknown and missing members are tolerated.
+fn ops_of_snapshot(doc: &Value) -> Vec<Value> {
+    let mut ops = Vec::new();
+    for name in tree::KEYED {
+        let records = doc.get(name).and_then(Value::as_object);
+        let records = records.into_iter().flatten();
+        ops.extend(records.map(|(k, v)| put_op(name, k.clone(), v.clone())));
+    }
+    let subs = doc.get(tree::SUBS).and_then(Value::as_array);
+    for sub in subs.into_iter().flatten() {
+        let id = sub.get("id").and_then(Value::as_str).unwrap_or_default();
+        ops.push(put_op(tree::SUBS, id.to_string(), sub.clone()));
+    }
+    ops
+}
+
+/// The trees that the state file at `path` has, the log to write on, and whether to write
+/// it anew first.
+fn load(path: &Path) -> Result<(Trees, StateLog, bool), String> {
+    use nextgcore_core::state_store::{sweep_stale_temps, STALE_TEMP_AGE};
+    // Of the releases that wrote a snapshot.
+    sweep_stale_temps(path, STALE_TEMP_AGE);
+    let (log, opened) = StateLog::open(path)?;
+    let (ops, snapshot) = match opened {
+        Opened::Legacy(doc) => (ops_of_snapshot(&doc), true),
+        Opened::Log { ops, .. } => (ops, false),
+    };
+    let trees = Trees::default();
+    for op in &ops {
+        trees.apply(op)?;
+    }
+    let out_of_date = ops.len() > 2 * trees.all_ops().len().max(1);
+    Ok((trees, log, snapshot || out_of_date))
 }
 
 impl UdrDataStore {
-    /// Construct a store that snapshots to `path` on every mutation. If the
-    /// file already exists it is loaded so prior state is restored.
+    /// A store with the state of the file at `path`, that writes its changes there.
+    ///
+    /// Issue #66: when the file is not readable, the store starts empty and leaves the file
+    /// as it is, for inspection or recovery.
     pub fn with_state_path(path: impl Into<PathBuf>) -> Self {
-        let mut store = UdrDataStore {
-            state_path: Some(path.into()),
-            ..Default::default()
-        };
-        store.load();
-        store
+        let path = path.into();
+        let opened = load(&path).and_then(|(trees, log, rewrite)| {
+            let trees = Arc::new(trees);
+            let all = Arc::clone(&trees);
+            let writer = StateWriter::start(log, rewrite, move || all.all_ops());
+            writer.map(|w| (trees, w)).map_err(|e| e.to_string())
+        });
+        match opened {
+            Ok((trees, writer)) => Self {
+                trees,
+                writer: Some(writer),
+                unreadable: None,
+            },
+            Err(e) => {
+                log::error!(
+                    "UDR state load failed, starting EMPTY and refusing to overwrite the \
+                     file: {e}"
+                );
+                Self {
+                    unreadable: Some(path),
+                    ..Default::default()
+                }
+            }
+        }
     }
 
     // -- persistence -------------------------------------------------------
 
-    /// Serialize the full store as a single JSON snapshot document.
-    fn snapshot(&self) -> Value {
-        let amf_3gpp: HashMap<String, Value> = self.amf_3gpp.read().expect("lock").clone();
-        let exposure_am: HashMap<String, Value> = self.exposure_am.read().expect("lock").clone();
-        // (ueId, psi) tuple keys are flattened to "ueId\u{1f}psi" strings so the
-        // map round-trips through JSON object keys without ambiguity.
-        let exposure_sm: HashMap<String, Value> = self
-            .exposure_sm
-            .read()
-            .expect("lock")
-            .iter()
-            .map(|((ue, psi), v)| (format!("{ue}\u{1f}{psi}"), v.clone()))
-            .collect();
-        // Same \u{1f} key flattening as exposure_sm. The insertion seq rides
-        // along so `auth_status_latest_for_supi` still orders correctly after a
-        // restart.
-        let auth_status: HashMap<String, Value> = self
-            .auth_status
-            .read()
-            .expect("lock")
-            .iter()
-            .map(|((supi, snn), (seq, v))| {
-                (
-                    format!("{supi}\u{1f}{snn}"),
-                    serde_json::json!({ "seq": seq, "event": v }),
-                )
-            })
-            .collect();
-        let pfds: HashMap<String, Value> = self.pfds.read().expect("lock").clone();
-        let influence: HashMap<String, Value> = self.influence.read().expect("lock").clone();
-        let smf_registrations: HashMap<String, Value> = self
-            .smf_registrations
-            .read()
-            .expect("lock")
-            .iter()
-            .map(|((supi, psi), v)| (format!("{supi}\u{1f}{psi}"), v.clone()))
-            .collect();
-        // Same \u{1f} key flattening as the tuple-keyed maps above.
-        let docs: HashMap<String, Value> = self
-            .docs
-            .read()
-            .expect("lock")
-            .iter()
-            .map(|((collection, key), v)| (format!("{collection}\u{1f}{key}"), v.clone()))
-            .collect();
-        let policy_am: HashMap<String, Value> = self.policy_am.read().expect("lock").clone();
-        let policy_sm: HashMap<String, Value> = self.policy_sm.read().expect("lock").clone();
-        let policy_ue: HashMap<String, Value> = self.policy_ue.read().expect("lock").clone();
-        let subs: Vec<Value> = self
-            .subs
-            .read()
-            .expect("lock")
-            .values()
-            .map(|s| {
-                serde_json::json!({
-                    "id": s.id,
-                    "kind": s.kind.as_tag(),
-                    "notify_uri": s.notify_uri,
-                    "body": s.body,
-                    "owner": s.owner,
-                })
-            })
-            .collect();
-        serde_json::json!({
-            "version": 1,
-            "next_sub_id": self.next_sub_id.load(Ordering::SeqCst),
-            "amf_3gpp": amf_3gpp,
-            "exposure_am": exposure_am,
-            "exposure_sm": exposure_sm,
-            "pfds": pfds,
-            "influence": influence,
-            "smf_registrations": smf_registrations,
-            "docs": docs,
-            "policy_am": policy_am,
-            "policy_sm": policy_sm,
-            "policy_ue": policy_ue,
-            "auth_status": auth_status,
-            "next_auth_status_seq": self.next_auth_status_seq.load(Ordering::SeqCst),
-            "subs": subs,
-        })
-    }
-
-    /// Persist the current store to disk. No-op when no path is configured.
-    /// Failures are logged, never propagated (best-effort durability — the
-    /// in-memory store remains authoritative for the live process).
-    fn persist(&self) {
-        let Some(path) = self.state_path.as_ref() else {
-            return;
-        };
-        // Issue #66: a failed load left this store EMPTY, so writing now would
-        // replace the unreadable file with nothing and make the loss permanent --
-        // for the UDR, every subscriber's AMF and SMF registration. Refuse, and
-        // keep saying so on every mutation rather than once at boot.
-        if self
-            .state_unreadable
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+    /// Queue what a change did for the state file, if there is one. Called with the lock of
+    /// the changed map held: see [`StateWriter::queue`].
+    fn save(&self, ops: impl FnOnce() -> Vec<Value>) {
+        if let Some(writer) = &self.writer {
+            writer.queue(ops());
+        } else if let Some(path) = &self.unreadable {
+            // Issue #66: at every change, not once at the start.
             log::error!(
                 "UDR refusing to persist to {}: its previous contents could not be read, \
                  and overwriting them with the current (empty) state would make the loss \
                  permanent. Move the file aside to start fresh.",
                 path.display()
             );
-            return;
-        }
-        // #2151: snapshot under the path's write lock, so concurrent persists
-        // publish in snapshot order.
-        if let Err(e) = nextgcore_core::state_store::write_snapshot_with(path, || self.snapshot()) {
-            log::warn!("UDR state persist failed: {e}");
         }
     }
 
-    /// Load state from the configured path into this (empty) store. No-op when
-    /// no path is set or the file does not exist yet.
-    fn load(&mut self) {
-        let Some(path) = self.state_path.clone() else {
-            return;
-        };
-        match nextgcore_core::state_store::read_snapshot(&path) {
-            // Restored.
-            Ok(Some(doc)) => self.restore_from(&doc),
-            // No file yet: a first boot, not a problem.
-            Ok(None) => {}
-            // Issue #66: unreadable or malformed. This USED to be a `warn!` and a
-            // silent empty start, after which the first mutation rewrote the file
-            // from that empty state and the loss became permanent. Now the store
-            // is marked unreadable so `persist` refuses, leaving the file intact
-            // for inspection or recovery.
-            Err(e) => {
-                log::error!(
-                    "UDR state load failed, starting EMPTY and refusing to overwrite the \
-                     file: {e}"
-                );
-                self.state_unreadable
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+    /// Wait until every change made so far is in the state file. A write that fails is
+    /// logged and not waited for: the store goes on in memory.
+    pub async fn written(&self) {
+        if let Some(writer) = &self.writer {
+            writer.written().await;
         }
     }
 
-    /// Restore in-memory maps from a snapshot document (used by `load` and by
-    /// tests). Unknown/missing fields are tolerated.
-    fn restore_from(&self, doc: &Value) {
-        let obj_map = |key: &str| -> HashMap<String, Value> {
-            doc.get(key)
-                .and_then(Value::as_object)
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-                .unwrap_or_default()
-        };
-        *self.amf_3gpp.write().expect("lock") = obj_map("amf_3gpp");
-        *self.exposure_am.write().expect("lock") = obj_map("exposure_am");
-        {
-            let mut sm = self.exposure_sm.write().expect("lock");
-            sm.clear();
-            if let Some(m) = doc.get("exposure_sm").and_then(Value::as_object) {
-                for (k, v) in m {
-                    if let Some((ue, psi)) = k.split_once('\u{1f}') {
-                        sm.insert((ue.to_string(), psi.to_string()), v.clone());
-                    }
-                }
-            }
+    /// Store `doc` in the tree `name`; true when there was none under `key`.
+    fn insert<K: Key>(
+        &self,
+        name: &str,
+        map: &RwLock<HashMap<K, Value>>,
+        key: K,
+        doc: Value,
+    ) -> bool {
+        let mut map = map.write().expect("lock");
+        self.save(|| vec![put_op(name, key.flat(), doc.clone())]);
+        map.insert(key, doc).is_none()
+    }
+
+    fn remove<K: Key>(&self, name: &str, map: &RwLock<HashMap<K, Value>>, key: K) -> Option<Value> {
+        let mut map = map.write().expect("lock");
+        let removed = map.remove(&key)?;
+        self.save(|| vec![del_op(name, key.flat())]);
+        Some(removed)
+    }
+
+    /// Remove every record of the tree `name` that `gone` selects; how many there were.
+    fn remove_all<K: Key, V>(
+        &self,
+        name: &str,
+        map: &RwLock<HashMap<K, V>>,
+        gone: impl Fn(&K, &V) -> bool,
+    ) -> Vec<K> {
+        let mut map = map.write().expect("lock");
+        let removed: Vec<K> = map.extract_if(|k, v| gone(k, v)).map(|(k, _)| k).collect();
+        if !removed.is_empty() {
+            self.save(|| removed.iter().map(|k| del_op(name, k.flat())).collect());
         }
-        *self.pfds.write().expect("lock") = obj_map("pfds");
-        *self.influence.write().expect("lock") = obj_map("influence");
-        *self.policy_am.write().expect("lock") = obj_map("policy_am");
-        *self.policy_sm.write().expect("lock") = obj_map("policy_sm");
-        *self.policy_ue.write().expect("lock") = obj_map("policy_ue");
-        {
-            let mut sr = self.smf_registrations.write().expect("lock");
-            sr.clear();
-            if let Some(m) = doc.get("smf_registrations").and_then(Value::as_object) {
-                for (k, v) in m {
-                    if let Some((supi, psi)) = k.split_once('\u{1f}') {
-                        sr.insert((supi.to_string(), psi.to_string()), v.clone());
-                    }
-                }
-            }
+        removed
+    }
+
+    /// Change the document at `key` while no other request can read or write the map
+    /// (#2971). `change` gets the stored document and returns the new one; `Err` stores
+    /// nothing. Returns the new document and whether it differs from the stored one.
+    fn update_in<K: Key, E>(
+        &self,
+        name: &str,
+        map: &RwLock<HashMap<K, Value>>,
+        key: K,
+        change: impl FnOnce(Option<&Value>) -> Result<Value, E>,
+    ) -> Result<(Value, bool), E> {
+        let mut map = map.write().expect("lock");
+        let stored = map.get(&key);
+        let new = change(stored)?;
+        let changed = stored != Some(&new);
+        if changed {
+            self.save(|| vec![put_op(name, key.flat(), new.clone())]);
+            map.insert(key, new.clone());
         }
-        {
-            let mut docs = self.docs.write().expect("lock");
-            docs.clear();
-            if let Some(m) = doc.get("docs").and_then(Value::as_object) {
-                for (k, v) in m {
-                    if let Some((collection, key)) = k.split_once('\u{1f}') {
-                        docs.insert((collection.to_string(), key.to_string()), v.clone());
-                    }
-                }
-            }
-        }
-        {
-            let mut au = self.auth_status.write().expect("lock");
-            au.clear();
-            let mut max_seq = 0u64;
-            if let Some(m) = doc.get("auth_status").and_then(Value::as_object) {
-                for (k, v) in m {
-                    if let Some((supi, snn)) = k.split_once('\u{1f}') {
-                        // Snapshot form is {seq, event}; tolerate a bare event
-                        // document so an older state file still loads.
-                        let (seq, event) =
-                            match (v.get("seq").and_then(Value::as_u64), v.get("event")) {
-                                (Some(s), Some(e)) => (s, e.clone()),
-                                _ => (0, v.clone()),
-                            };
-                        max_seq = max_seq.max(seq);
-                        au.insert((supi.to_string(), snn.to_string()), (seq, event));
-                    }
-                }
-            }
-            // Resume the counter above every restored value, so a post-restart
-            // PUT never ties an existing entry and break `latest_for_supi`.
-            let resume = doc
-                .get("next_auth_status_seq")
-                .and_then(Value::as_u64)
-                .unwrap_or(max_seq + 1)
-                .max(max_seq + 1);
-            self.next_auth_status_seq.store(resume, Ordering::SeqCst);
-        }
-        {
-            let mut subs = self.subs.write().expect("lock");
-            subs.clear();
-            if let Some(arr) = doc.get("subs").and_then(Value::as_array) {
-                for s in arr {
-                    let (Some(id), Some(kind), Some(uri)) = (
-                        s.get("id").and_then(Value::as_str),
-                        s.get("kind")
-                            .and_then(Value::as_str)
-                            .and_then(SubKind::from_tag),
-                        s.get("notify_uri").and_then(Value::as_str),
-                    ) else {
-                        continue;
-                    };
-                    subs.insert(
-                        id.to_string(),
-                        StoredSub {
-                            id: id.to_string(),
-                            kind,
-                            notify_uri: uri.to_string(),
-                            body: s.get("body").cloned().unwrap_or(Value::Null),
-                            owner: s.get("owner").and_then(Value::as_str).map(str::to_string),
-                        },
-                    );
-                }
-            }
-        }
-        if let Some(n) = doc.get("next_sub_id").and_then(Value::as_u64) {
-            self.next_sub_id.store(n, Ordering::SeqCst);
-        }
+        Ok((new, changed))
     }
 
     /// Read, change and write the document at `at` as one step (#2971): a PUT, PATCH
@@ -479,64 +547,51 @@ impl UdrDataStore {
         change: impl FnOnce(Option<&Value>) -> Result<Value, E>,
     ) -> Result<(Value, bool), E> {
         let own = str::to_string;
-        let done = match at {
-            DocRef::Amf3gpp(supi) => update_in(&self.amf_3gpp, own(supi), change),
+        match at {
+            DocRef::Amf3gpp(supi) => {
+                self.update_in(tree::AMF_3GPP, &self.amf_3gpp, own(supi), change)
+            }
             DocRef::SmfRegistration(supi, psi) => {
-                update_in(&self.smf_registrations, (own(supi), own(psi)), change)
+                let key = (own(supi), own(psi));
+                self.update_in(
+                    tree::SMF_REGISTRATIONS,
+                    &self.smf_registrations,
+                    key,
+                    change,
+                )
             }
-            DocRef::PolicyAm(supi) => update_in(&self.policy_am, own(supi), change),
-            DocRef::PolicySm(supi) => update_in(&self.policy_sm, own(supi), change),
-            DocRef::PolicyUe(supi) => update_in(&self.policy_ue, own(supi), change),
-            DocRef::ExposureAm(ue_id) => update_in(&self.exposure_am, own(ue_id), change),
-            DocRef::Influence(id) => update_in(&self.influence, own(id), change),
+            DocRef::PolicyAm(supi) => {
+                self.update_in(tree::POLICY_AM, &self.policy_am, own(supi), change)
+            }
+            DocRef::PolicySm(supi) => {
+                self.update_in(tree::POLICY_SM, &self.policy_sm, own(supi), change)
+            }
+            DocRef::PolicyUe(supi) => {
+                self.update_in(tree::POLICY_UE, &self.policy_ue, own(supi), change)
+            }
+            DocRef::ExposureAm(ue_id) => {
+                self.update_in(tree::EXPOSURE_AM, &self.exposure_am, own(ue_id), change)
+            }
+            DocRef::Influence(id) => {
+                self.update_in(tree::INFLUENCE, &self.influence, own(id), change)
+            }
             DocRef::Doc(collection, key) => {
-                update_in(&self.docs, (own(collection), own(key)), change)
+                let key = (own(collection), own(key));
+                self.update_in(tree::DOCS, &self.docs, key, change)
             }
-        }?;
-        if done.1 {
-            self.persist();
         }
-        Ok(done)
     }
 
     // -- generic resource documents (#87) ----------------------------------
 
     /// Store `doc` under `(collection, key)`; returns true when newly created.
     pub fn doc_put(&self, collection: &str, key: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.docs.write().expect("lock");
-            map.insert((collection.to_string(), key.to_string()), doc)
-                .is_none()
-        };
-        self.persist();
-        created
-    }
-
-    /// [`Self::doc_put`] without the snapshot write (#1775 review MAJOR-2): a caller
-    /// making many writes in one go (the am-data watch pass) persists once, with
-    /// [`Self::persist_now`], instead of rewriting the whole state file per write.
-    pub fn doc_put_deferred(&self, collection: &str, key: &str, doc: Value) {
-        self.docs
-            .write()
-            .expect("lock")
-            .insert((collection.to_string(), key.to_string()), doc);
-    }
-
-    /// [`Self::doc_remove`] without the snapshot write; see
-    /// [`Self::doc_put_deferred`]. Whether a document was removed.
-    pub fn doc_remove_deferred(&self, collection: &str, key: &str) -> bool {
-        self.docs
-            .write()
-            .expect("lock")
-            .remove(&(collection.to_string(), key.to_string()))
-            .is_some()
-    }
-
-    /// Write the snapshot now, after deferred writes. No-op when no path is
-    /// configured. Synchronous file I/O: an async caller runs it on a blocking
-    /// thread.
-    pub fn persist_now(&self) {
-        self.persist();
+        self.insert(
+            tree::DOCS,
+            &self.docs,
+            (collection.to_string(), key.to_string()),
+            doc,
+        )
     }
 
     /// Read the document at `(collection, key)`.
@@ -550,14 +605,8 @@ impl UdrDataStore {
 
     /// Remove the document at `(collection, key)`, returning it when present.
     pub fn doc_remove(&self, collection: &str, key: &str) -> Option<Value> {
-        let removed = {
-            let mut map = self.docs.write().expect("lock");
-            map.remove(&(collection.to_string(), key.to_string()))
-        };
-        if removed.is_some() {
-            self.persist();
-        }
-        removed
+        let key = (collection.to_string(), key.to_string());
+        self.remove(tree::DOCS, &self.docs, key)
     }
 
     /// Every `(key, document)` in `collection`, ordered by key so a collection
@@ -607,17 +656,14 @@ impl UdrDataStore {
             let removed = of_doc
                 .and_then(Value::as_object_mut)
                 .and_then(|m| m.remove(id));
+            if let (Some(_), Some(doc)) = (&removed, map.get(supi)) {
+                self.save(|| vec![put_op(tree::POLICY_SM, supi.to_string(), doc.clone())]);
+            }
             removed.is_some()
         };
         let stored = match doc {
             Some(doc) => !self.doc_put(USAGE_MON, &key, doc),
-            None => {
-                let removed = self.doc_remove(USAGE_MON, &key).is_some();
-                if own && !removed {
-                    self.persist();
-                }
-                removed
-            }
+            None => self.doc_remove(USAGE_MON, &key).is_some(),
         };
         stored || own
     }
@@ -625,34 +671,15 @@ impl UdrDataStore {
     /// Remove every document in `collection` whose key starts with `prefix`.
     /// Used to purge a UE's per-AF or per-id documents in one step.
     pub fn doc_remove_prefix(&self, collection: &str, prefix: &str) -> usize {
-        let removed = {
-            let mut map = self.docs.write().expect("lock");
-            let keys: Vec<(String, String)> = map
-                .keys()
-                .filter(|(c, k)| c == collection && k.starts_with(prefix))
-                .cloned()
-                .collect();
-            for k in &keys {
-                map.remove(k);
-            }
-            keys.len()
-        };
-        if removed > 0 {
-            self.persist();
-        }
-        removed
+        let gone = |(c, k): &(String, String), _: &Value| c == collection && k.starts_with(prefix);
+        self.remove_all(tree::DOCS, &self.docs, gone).len()
     }
 
     // -- amf-3gpp-access ---------------------------------------------------
 
     /// Store a registration; returns true when newly created.
     pub fn amf_3gpp_put(&self, supi: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.amf_3gpp.write().expect("lock");
-            map.insert(supi.to_string(), doc).is_none()
-        };
-        self.persist();
-        created
+        self.insert(tree::AMF_3GPP, &self.amf_3gpp, supi.to_string(), doc)
     }
 
     pub fn amf_3gpp_get(&self, supi: &str) -> Option<Value> {
@@ -660,20 +687,13 @@ impl UdrDataStore {
     }
 
     pub fn amf_3gpp_remove(&self, supi: &str) -> Option<Value> {
-        let removed = self.amf_3gpp.write().expect("lock").remove(supi);
-        self.persist();
-        removed
+        self.remove(tree::AMF_3GPP, &self.amf_3gpp, supi.to_string())
     }
 
     // -- exposure-data -----------------------------------------------------
 
     pub fn exposure_am_put(&self, ue_id: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.exposure_am.write().expect("lock");
-            map.insert(ue_id.to_string(), doc).is_none()
-        };
-        self.persist();
-        created
+        self.insert(tree::EXPOSURE_AM, &self.exposure_am, ue_id.to_string(), doc)
     }
 
     pub fn exposure_am_get(&self, ue_id: &str) -> Option<Value> {
@@ -681,19 +701,16 @@ impl UdrDataStore {
     }
 
     pub fn exposure_am_remove(&self, ue_id: &str) -> Option<Value> {
-        let removed = self.exposure_am.write().expect("lock").remove(ue_id);
-        self.persist();
-        removed
+        self.remove(tree::EXPOSURE_AM, &self.exposure_am, ue_id.to_string())
     }
 
     pub fn exposure_sm_put(&self, ue_id: &str, psi: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.exposure_sm.write().expect("lock");
-            map.insert((ue_id.to_string(), psi.to_string()), doc)
-                .is_none()
-        };
-        self.persist();
-        created
+        self.insert(
+            tree::EXPOSURE_SM,
+            &self.exposure_sm,
+            (ue_id.to_string(), psi.to_string()),
+            doc,
+        )
     }
 
     pub fn exposure_sm_get(&self, ue_id: &str, psi: &str) -> Option<Value> {
@@ -705,13 +722,11 @@ impl UdrDataStore {
     }
 
     pub fn exposure_sm_remove(&self, ue_id: &str, psi: &str) -> Option<Value> {
-        let removed = self
-            .exposure_sm
-            .write()
-            .expect("lock")
-            .remove(&(ue_id.to_string(), psi.to_string()));
-        self.persist();
-        removed
+        self.remove(
+            tree::EXPOSURE_SM,
+            &self.exposure_sm,
+            (ue_id.to_string(), psi.to_string()),
+        )
     }
 
     // -- authentication-status ---------------------------------------------
@@ -720,19 +735,14 @@ impl UdrDataStore {
     /// this created the resource rather than replacing one (TS 29.505
     /// authentication-status; the AuthEvent shape is TS 29.503).
     pub fn auth_status_put(&self, supi: &str, serving_network_name: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.auth_status.write().expect("lock");
-            map.insert(
-                (supi.to_string(), serving_network_name.to_string()),
-                (
-                    self.next_auth_status_seq.fetch_add(1, Ordering::SeqCst),
-                    doc,
-                ),
-            )
-            .is_none()
-        };
-        self.persist();
-        created
+        let key = (supi.to_string(), serving_network_name.to_string());
+        let mut map = self.auth_status.write().expect("lock");
+        let event = (
+            self.next_auth_status_seq.fetch_add(1, Ordering::SeqCst),
+            doc,
+        );
+        self.save(|| vec![auth_status_op(&key, &event)]);
+        map.insert(key, event).is_none()
     }
 
     pub fn auth_status_get(&self, supi: &str, serving_network_name: &str) -> Option<Value> {
@@ -765,42 +775,24 @@ impl UdrDataStore {
     }
 
     pub fn auth_status_remove(&self, supi: &str, serving_network_name: &str) -> Option<Value> {
-        let removed = self
-            .auth_status
-            .write()
-            .expect("lock")
-            .remove(&(supi.to_string(), serving_network_name.to_string()))
-            .map(|(_, doc)| doc);
-        self.persist();
-        removed
+        let key = (supi.to_string(), serving_network_name.to_string());
+        let mut map = self.auth_status.write().expect("lock");
+        let (_, doc) = map.remove(&key)?;
+        self.save(|| vec![del_op(tree::AUTH_STATUS, key.flat())]);
+        Some(doc)
     }
 
     /// Remove every stored `AuthEvent` for a SUPI (collection-form DELETE).
     /// Returns how many were removed.
     pub fn auth_status_remove_all_for_supi(&self, supi: &str) -> usize {
-        let removed = {
-            let mut map = self.auth_status.write().expect("lock");
-            let keys: Vec<_> = map.keys().filter(|(s, _)| s == supi).cloned().collect();
-            for k in &keys {
-                map.remove(k);
-            }
-            keys.len()
-        };
-        if removed > 0 {
-            self.persist();
-        }
-        removed
+        self.remove_all(tree::AUTH_STATUS, &self.auth_status, |(s, _), _| s == supi)
+            .len()
     }
 
     // -- application-data --------------------------------------------------
 
     pub fn pfd_put(&self, app_id: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.pfds.write().expect("lock");
-            map.insert(app_id.to_string(), doc).is_none()
-        };
-        self.persist();
-        created
+        self.insert(tree::PFDS, &self.pfds, app_id.to_string(), doc)
     }
 
     pub fn pfd_get(&self, app_id: &str) -> Option<Value> {
@@ -808,9 +800,7 @@ impl UdrDataStore {
     }
 
     pub fn pfd_remove(&self, app_id: &str) -> Option<Value> {
-        let removed = self.pfds.write().expect("lock").remove(app_id);
-        self.persist();
-        removed
+        self.remove(tree::PFDS, &self.pfds, app_id.to_string())
     }
 
     /// Every application ID with its PFD data, ordered by ID.
@@ -819,12 +809,12 @@ impl UdrDataStore {
     }
 
     pub fn influence_put(&self, influence_id: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.influence.write().expect("lock");
-            map.insert(influence_id.to_string(), doc).is_none()
-        };
-        self.persist();
-        created
+        self.insert(
+            tree::INFLUENCE,
+            &self.influence,
+            influence_id.to_string(),
+            doc,
+        )
     }
 
     pub fn influence_get(&self, influence_id: &str) -> Option<Value> {
@@ -836,9 +826,7 @@ impl UdrDataStore {
     }
 
     pub fn influence_remove(&self, influence_id: &str) -> Option<Value> {
-        let removed = self.influence.write().expect("lock").remove(influence_id);
-        self.persist();
-        removed
+        self.remove(tree::INFLUENCE, &self.influence, influence_id.to_string())
     }
 
     /// Every influence ID with its traffic influence data, ordered by ID.
@@ -852,13 +840,12 @@ impl UdrDataStore {
     /// Returns true when newly created. The document is stored verbatim so a
     /// later GET returns the actual registered values, not a hardcoded summary.
     pub fn smf_registration_put(&self, supi: &str, psi: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.smf_registrations.write().expect("lock");
-            map.insert((supi.to_string(), psi.to_string()), doc)
-                .is_none()
-        };
-        self.persist();
-        created
+        self.insert(
+            tree::SMF_REGISTRATIONS,
+            &self.smf_registrations,
+            (supi.to_string(), psi.to_string()),
+            doc,
+        )
     }
 
     /// Get the full SmfRegistration document for a single (supi, psi).
@@ -889,27 +876,18 @@ impl UdrDataStore {
 
     /// Remove the SmfRegistration document for (supi, psi).
     pub fn smf_registration_remove(&self, supi: &str, psi: &str) -> Option<Value> {
-        let removed = self
-            .smf_registrations
-            .write()
-            .expect("lock")
-            .remove(&(supi.to_string(), psi.to_string()));
-        self.persist();
-        removed
+        self.remove(
+            tree::SMF_REGISTRATIONS,
+            &self.smf_registrations,
+            (supi.to_string(), psi.to_string()),
+        )
     }
 
     /// Remove all SmfRegistration documents for a SUPI (UE deletion).
     pub fn smf_registrations_remove_by_supi(&self, supi: &str) -> usize {
-        let removed = {
-            let mut map = self.smf_registrations.write().expect("lock");
-            let before = map.len();
-            map.retain(|(s, _), _| s != supi);
-            before - map.len()
-        };
-        if removed > 0 {
-            self.persist();
-        }
-        removed
+        let gone = |(s, _): &(String, String), _: &Value| s == supi;
+        self.remove_all(tree::SMF_REGISTRATIONS, &self.smf_registrations, gone)
+            .len()
     }
 
     // -- policy-data (TS 29.519) -------------------------------------------
@@ -917,12 +895,7 @@ impl UdrDataStore {
     /// Store/replace provisioned AmPolicyData for a SUPI.
     /// Returns true when newly created, false when replaced.
     pub fn policy_am_put(&self, supi: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.policy_am.write().expect("lock");
-            map.insert(supi.to_string(), doc).is_none()
-        };
-        self.persist();
-        created
+        self.insert(tree::POLICY_AM, &self.policy_am, supi.to_string(), doc)
     }
 
     /// Retrieve provisioned AmPolicyData for a SUPI, or `None` if not set.
@@ -933,12 +906,7 @@ impl UdrDataStore {
     /// Store/replace provisioned SmPolicyData for a SUPI.
     /// Returns true when newly created, false when replaced.
     pub fn policy_sm_put(&self, supi: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.policy_sm.write().expect("lock");
-            map.insert(supi.to_string(), doc).is_none()
-        };
-        self.persist();
-        created
+        self.insert(tree::POLICY_SM, &self.policy_sm, supi.to_string(), doc)
     }
 
     /// Retrieve provisioned SmPolicyData for a SUPI, or `None` if not set.
@@ -949,12 +917,7 @@ impl UdrDataStore {
     /// Store/replace provisioned UePolicySet for a SUPI.
     /// Returns true when newly created, false when replaced.
     pub fn policy_ue_put(&self, supi: &str, doc: Value) -> bool {
-        let created = {
-            let mut map = self.policy_ue.write().expect("lock");
-            map.insert(supi.to_string(), doc).is_none()
-        };
-        self.persist();
-        created
+        self.insert(tree::POLICY_UE, &self.policy_ue, supi.to_string(), doc)
     }
 
     /// Retrieve provisioned UePolicySet for a SUPI, or `None` if not set.
@@ -980,8 +943,6 @@ impl UdrDataStore {
         body: Value,
         owner: Option<String>,
     ) -> StoredSub {
-        // Still counted, so a state file keeps the field older builds read.
-        self.next_sub_id.fetch_add(1, Ordering::SeqCst);
         let id = crate::owner_binding::unguessable_id();
         let sub = StoredSub {
             id: id.clone(),
@@ -990,9 +951,15 @@ impl UdrDataStore {
             body,
             owner,
         };
-        self.subs.write().expect("lock").insert(id, sub.clone());
-        self.persist();
+        let mut map = self.subs.write().expect("lock");
+        self.save_sub(&sub);
+        map.insert(id, sub.clone());
         sub
+    }
+
+    /// Called with the lock of the subscriptions held.
+    fn save_sub(&self, sub: &StoredSub) {
+        self.save(|| vec![put_op(tree::SUBS, sub.id.clone(), sub.record())]);
     }
 
     pub fn sub_get(&self, sub_id: &str) -> Option<StoredSub> {
@@ -1002,42 +969,30 @@ impl UdrDataStore {
     /// Replace an existing subscription's notify URI/body. Returns false when
     /// the subscription does not exist or is of a different kind.
     pub fn sub_replace(&self, sub_id: &str, kind: SubKind, notify_uri: &str, body: Value) -> bool {
-        let replaced = {
-            let mut map = self.subs.write().expect("lock");
-            match map.get_mut(sub_id) {
-                Some(sub) if sub.kind == kind => {
-                    sub.notify_uri = notify_uri.to_string();
-                    sub.body = body;
-                    true
-                }
-                _ => false,
+        let mut map = self.subs.write().expect("lock");
+        match map.get_mut(sub_id) {
+            Some(sub) if sub.kind == kind => {
+                sub.notify_uri = notify_uri.to_string();
+                sub.body = body;
+                self.save_sub(sub);
+                true
             }
-        };
-        if replaced {
-            self.persist();
+            _ => false,
         }
-        replaced
     }
 
     /// Patch an existing subscription's body in place (already-merged body).
     pub fn sub_set_body(&self, sub_id: &str, body: Value, notify_uri: Option<String>) -> bool {
-        let updated = {
-            let mut map = self.subs.write().expect("lock");
-            match map.get_mut(sub_id) {
-                Some(sub) => {
-                    if let Some(uri) = notify_uri {
-                        sub.notify_uri = uri;
-                    }
-                    sub.body = body;
-                    true
-                }
-                None => false,
-            }
+        let mut map = self.subs.write().expect("lock");
+        let Some(sub) = map.get_mut(sub_id) else {
+            return false;
         };
-        if updated {
-            self.persist();
+        if let Some(uri) = notify_uri {
+            sub.notify_uri = uri;
         }
-        updated
+        sub.body = body;
+        self.save_sub(sub);
+        true
     }
 
     /// Read, change and write a subscription's body as one step (#2971). `None` when
@@ -1047,26 +1002,25 @@ impl UdrDataStore {
         sub_id: &str,
         change: impl FnOnce(&StoredSub) -> Result<Value, E>,
     ) -> Option<Result<(), E>> {
-        {
-            let mut map = self.subs.write().expect("lock");
-            let sub = map.get_mut(sub_id)?;
-            let body = match change(sub) {
-                Ok(body) => body,
-                Err(e) => return Some(Err(e)),
-            };
-            if let Some(uri) = body.get("callbackReference").and_then(Value::as_str) {
-                sub.notify_uri = uri.to_string();
-            }
-            sub.body = body;
+        let mut map = self.subs.write().expect("lock");
+        let sub = map.get_mut(sub_id)?;
+        let body = match change(sub) {
+            Ok(body) => body,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Some(uri) = body.get("callbackReference").and_then(Value::as_str) {
+            sub.notify_uri = uri.to_string();
         }
-        self.persist();
+        sub.body = body;
+        self.save_sub(sub);
         Some(Ok(()))
     }
 
     pub fn sub_remove(&self, sub_id: &str) -> Option<StoredSub> {
-        let removed = self.subs.write().expect("lock").remove(sub_id);
-        self.persist();
-        removed
+        let mut map = self.subs.write().expect("lock");
+        let removed = map.remove(sub_id)?;
+        self.save(|| vec![del_op(tree::SUBS, removed.id.clone())]);
+        Some(removed)
     }
 
     /// List subscriptions of a kind matching a predicate (copies out).
@@ -1086,35 +1040,16 @@ impl UdrDataStore {
 
     /// Remove every subscription that has expired at `now_epoch`; returns their IDs.
     pub fn subs_remove_expired(&self, now_epoch: i64) -> Vec<String> {
-        let mut removed = Vec::new();
-        self.subs.write().expect("lock").retain(|id, s| {
-            let expired = sub_expired(s, now_epoch);
-            if expired {
-                removed.push(id.clone());
-            }
-            !expired
-        });
-        if !removed.is_empty() {
-            self.persist();
-        }
-        removed
+        self.remove_all(tree::SUBS, &self.subs, |_, s| sub_expired(s, now_epoch))
     }
 
     /// Remove all SubscriptionData subscriptions for a ue-id; returns count.
     pub fn subs_remove_by_ue(&self, ue_id: &str) -> usize {
-        let removed = {
-            let mut map = self.subs.write().expect("lock");
-            let before = map.len();
-            map.retain(|_, s| {
-                !(s.kind == SubKind::SubscriptionData
-                    && s.body.get("ueId").and_then(Value::as_str) == Some(ue_id))
-            });
-            before - map.len()
+        let gone = |_: &String, s: &StoredSub| {
+            s.kind == SubKind::SubscriptionData
+                && s.body.get("ueId").and_then(Value::as_str) == Some(ue_id)
         };
-        if removed > 0 {
-            self.persist();
-        }
-        removed
+        self.remove_all(tree::SUBS, &self.subs, gone).len()
     }
 }
 
@@ -1124,12 +1059,12 @@ static STORE: OnceLock<UdrDataStore> = OnceLock::new();
 /// Global UDR data store singleton.
 ///
 /// If [`init_store`] has not been called, this lazily initialises a purely
-/// in-memory store (no on-disk snapshot), matching the previous behaviour.
+/// in-memory store (no state file), matching the previous behaviour.
 pub fn store() -> &'static UdrDataStore {
     STORE.get_or_init(UdrDataStore::default)
 }
 
-/// Initialise the global store with an on-disk snapshot path, loading any
+/// Initialise the global store with the path of its state file, loading any
 /// previously persisted state. Must be called before the first [`store`] use
 /// to take effect; returns `false` if the store was already initialised (in
 /// which case the existing store, including its path, is left untouched).
@@ -2153,7 +2088,7 @@ mod tests {
             .contains_key("originalCallbackReference"));
     }
 
-    /// Unique snapshot path per test so concurrent runs do not collide.
+    /// Unique state file path per test so concurrent runs do not collide.
     fn temp_state_path(tag: &str) -> std::path::PathBuf {
         let pid = std::process::id();
         let nanos = std::time::SystemTime::now()
@@ -2229,8 +2164,6 @@ mod tests {
     /// empty snapshot -- destroying every subscriber's AMF and SMF registration
     /// along with the operator's only chance of recovering them.
     ///
-    /// Revert-verified: dropping the `state_unreadable` guard from `persist` fails
-    /// the "contents survive" assertion.
     #[test]
     fn a_corrupt_state_file_is_not_destroyed_by_the_next_write() {
         let path = temp_state_path("corrupt");
@@ -2239,56 +2172,19 @@ mod tests {
         std::fs::write(&path, original).expect("seed corrupt file");
 
         let store = UdrDataStore::with_state_path(&path);
-        assert!(
-            store
-                .state_unreadable
-                .load(std::sync::atomic::Ordering::Relaxed),
-            "a corrupt snapshot must mark the store unreadable"
-        );
+        assert!(store.unreadable.is_some(), "marked unreadable");
         // The store is empty, as it must be -- nothing could be read.
         assert!(store.amf_3gpp_get("imsi-001010000000001").is_none());
 
-        // A mutation now persists... and must NOT touch the file.
+        // A change must NOT touch the file.
         store.amf_3gpp_put("imsi-001010000000002", json!({"amfInstanceId": "amf-2"}));
+        drop(store);
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             original,
             "the unreadable file must survive so an operator can recover it"
         );
 
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// PUT a value, then re-open the store from the same path and confirm the
-    /// value survived the simulated restart (across every resource tree).
-    /// **#1775 review MAJOR-2**: the deferred writes the am-data watch makes do not
-    /// rewrite the state file each; the one `persist_now` at the end of the pass
-    /// writes them all, and they survive a restart.
-    ///
-    /// REVERT-VERIFIED: with `doc_put_deferred` persisting, the file exists before
-    /// `persist_now` ("no snapshot per write").
-    #[test]
-    fn deferred_writes_are_persisted_once_1775() {
-        let path = temp_state_path("deferred");
-        let _ = std::fs::remove_file(&path);
-        {
-            let s = UdrDataStore::with_state_path(&path);
-            for i in 0..3 {
-                s.doc_put_deferred(DATA_NOTIFIED_COLLECTION, &i.to_string(), json!({"i": i}));
-            }
-            assert!(s.doc_remove_deferred(DATA_NOTIFIED_COLLECTION, "0"));
-            assert!(!path.exists(), "no snapshot per write");
-            s.persist_now();
-            assert!(path.exists());
-        }
-        let s = UdrDataStore::with_state_path(&path);
-        assert_eq!(
-            s.doc_list(DATA_NOTIFIED_COLLECTION)
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect::<Vec<_>>(),
-            vec!["1".to_string(), "2".to_string()]
-        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2345,6 +2241,8 @@ mod tests {
         assert!(item.get("newValue").is_none() && item.get("origValue").is_none());
     }
 
+    /// PUT a value, then re-open the store from the same path and confirm the
+    /// value survived the simulated restart (across every resource tree).
     #[test]
     fn test_persistence_survives_restart() {
         let path = temp_state_path("restart");
@@ -2416,13 +2314,10 @@ mod tests {
         };
         let s = UdrDataStore::with_state_path(&path);
         assert_eq!(s.sub_get(&id).and_then(|x| x.owner).as_deref(), Some(owner));
+        let mut sub = s.sub_get(&id).unwrap().record();
         drop(s);
-        let mut doc: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        for sub in doc["subs"].as_array_mut().unwrap() {
-            sub.as_object_mut().unwrap().remove("owner");
-        }
-        std::fs::write(&path, doc.to_string()).unwrap();
+        sub.as_object_mut().unwrap().remove("owner");
+        std::fs::write(&path, json!({ "subs": [sub] }).to_string()).unwrap();
         let s = UdrDataStore::with_state_path(&path);
         assert_eq!(s.sub_get(&id).unwrap().owner, None);
         let _ = std::fs::remove_file(&path);
@@ -2448,43 +2343,190 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// No configured path => no file written, store stays in-memory.
-    #[test]
-    fn test_no_path_is_pure_memory() {
-        let s = UdrDataStore::default();
-        s.amf_3gpp_put("imsi-1", json!({"a": 1}));
-        // snapshot() works regardless, but persist() is a no-op without a path.
-        s.persist();
-        assert!(s.state_path.is_none());
+    /// Every tree with a record or two, one of each changed and one removed again.
+    fn fill(s: &UdrDataStore) {
+        for ue in ["imsi-1", "imsi-2"] {
+            s.amf_3gpp_put(ue, json!({"amfInstanceId": "a"}));
+            s.exposure_am_put(ue, json!({"roamingStatus": true}));
+            s.exposure_sm_put(ue, "7", json!({"dnn": "ims"}));
+            s.pfd_put(ue, json!({"pfds": []}));
+            s.influence_put(ue, json!({"dnn": "ims"}));
+            s.smf_registration_put(ue, "7", json!({"pduSessionId": 7}));
+            s.smf_registration_put(ue, "8", json!({"pduSessionId": 8}));
+            s.policy_am_put(ue, json!({"suppFeat": "1"}));
+            s.policy_sm_put(
+                ue,
+                json!({"smPolicySnssaiData": {}, "umData": {"a": {}, "b": {}}}),
+            );
+            s.policy_ue_put(ue, json!({"subscPolicySections": {}}));
+            s.auth_status_put(ue, "net-1", json!({"n": 1}));
+            s.auth_status_put(ue, "net-2", json!({"n": 2}));
+            s.doc_put("smsf", ue, json!({"smsfInstanceId": "s"}));
+            s.doc_put("pp", &format!("{ue}-1"), json!({}));
+            s.doc_put("pp", &format!("{ue}-2"), json!({}));
+        }
+        let of_ue = |ue: &str| json!({"ueId": ue, "callbackReference": "http://cb/1"});
+        let sub = |ue| {
+            s.sub_create(SubKind::SubscriptionData, "http://cb/1", of_ue(ue))
+                .id
+        };
+        let (a, b, c) = (sub("imsi-1"), sub("imsi-1"), sub("imsi-2"));
+        let past = json!({"expiry": "2020-01-01T00:00:00Z"});
+        s.sub_create(SubKind::AppData, "http://cb/2", past);
+
+        // Each way to change a record.
+        let set = |v: &'static str| move |_: Option<&Value>| Ok::<_, ()>(json!({ "set": v }));
+        for at in [
+            DocRef::Amf3gpp("imsi-1"),
+            DocRef::SmfRegistration("imsi-1", "7"),
+            DocRef::PolicyAm("imsi-1"),
+            DocRef::PolicySm("imsi-3"),
+            DocRef::PolicyUe("imsi-1"),
+            DocRef::ExposureAm("imsi-1"),
+            DocRef::Influence("imsi-1"),
+            DocRef::Doc("smsf", "imsi-1"),
+        ] {
+            assert_eq!(s.update(at, set("1")).map(|(_, changed)| changed), Ok(true));
+        }
+        assert!(s.usage_mon_set("imsi-1", "a", Some(json!({"limitId": "a"}))));
+        assert!(s.usage_mon_set("imsi-1", "b", None));
+        assert!(s.sub_replace(
+            &c,
+            SubKind::SubscriptionData,
+            "http://cb/3",
+            of_ue("imsi-2")
+        ));
+        assert!(s.sub_set_body(&c, json!({"ueId": "imsi-2"}), Some("http://cb/4".into())));
+        let body = json!({"ueId": "imsi-2", "callbackReference": "http://cb/5"});
+        assert_eq!(s.sub_update(&c, |_| Ok::<_, ()>(body)), Some(Ok(())));
+
+        // Each way to remove one.
+        assert!(s.sub_remove(&a).is_some() && s.sub_get(&b).is_some());
+        assert_eq!(s.subs_remove_by_ue("imsi-1"), 1);
+        assert_eq!(s.subs_remove_expired(now_epoch()).len(), 1);
+        assert!(s.amf_3gpp_remove("imsi-2").is_some());
+        assert!(s.exposure_am_remove("imsi-2").is_some());
+        assert!(s.exposure_sm_remove("imsi-2", "7").is_some());
+        assert!(s.pfd_remove("imsi-2").is_some() && s.influence_remove("imsi-2").is_some());
+        assert!(s.smf_registration_remove("imsi-1", "8").is_some());
+        assert_eq!(s.smf_registrations_remove_by_supi("imsi-2"), 2);
+        assert!(s.auth_status_remove("imsi-1", "net-1").is_some());
+        assert_eq!(s.auth_status_remove_all_for_supi("imsi-2"), 2);
+        assert!(s.doc_remove("smsf", "imsi-2").is_some());
+        assert_eq!(s.doc_remove_prefix("pp", "imsi-1"), 2);
     }
 
-    /// Snapshot/restore round-trips through JSON without a file.
-    #[test]
-    fn test_snapshot_restore_roundtrip() {
-        let s = UdrDataStore::default();
-        s.amf_3gpp_put("imsi-1", json!({"x": 1}));
-        s.exposure_sm_put("imsi-1", "7", json!({"dnn": "ims"}));
-        s.policy_am_put("imsi-1", json!({"suppFeat": "1"}));
-        s.policy_sm_put("imsi-1", json!({"smPolicySnssaiData": {}}));
-        s.policy_ue_put("imsi-1", json!({"subscPolicySections": {}}));
-        let snap = s.snapshot();
+    fn sorted(trees: &Trees) -> Vec<String> {
+        let mut all: Vec<String> = trees.all_ops().iter().map(Value::to_string).collect();
+        all.sort();
+        all
+    }
 
-        let t = UdrDataStore::default();
-        t.restore_from(&snap);
-        assert_eq!(t.amf_3gpp_get("imsi-1"), Some(json!({"x": 1})));
+    /// #2978: a store that is opened on the file has what the one before had, for each tree
+    /// and each way to change it.
+    #[test]
+    fn every_change_is_in_the_state_file_2978() {
+        let path = temp_state_path("every");
+        let s = UdrDataStore::with_state_path(&path);
+        fill(&s);
+        let had = sorted(&s);
+        drop(s);
+        let s = UdrDataStore::with_state_path(&path);
+        assert_eq!(sorted(&s), had);
+        let trees: std::collections::BTreeSet<_> = had
+            .iter()
+            .map(|op| serde_json::from_str::<Value>(op).unwrap()["t"].to_string())
+            .collect();
+        assert_eq!(trees.len(), 12, "of each tree something is left: {trees:?}");
+        // The latest event stays the latest.
+        s.auth_status_put("imsi-1", "net-0", json!({"n": 3}));
         assert_eq!(
-            t.exposure_sm_get("imsi-1", "7"),
-            Some(json!({"dnn": "ims"}))
+            s.auth_status_latest_for_supi("imsi-1"),
+            Some(json!({"n": 3}))
         );
-        assert_eq!(t.policy_am_get("imsi-1"), Some(json!({"suppFeat": "1"})));
-        assert_eq!(
-            t.policy_sm_get("imsi-1"),
-            Some(json!({"smPolicySnssaiData": {}}))
-        );
-        assert_eq!(
-            t.policy_ue_get("imsi-1"),
-            Some(json!({"subscPolicySections": {}}))
-        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2978: the file of an earlier release, one JSON document, is read, and is a log after
+    /// that.
+    #[test]
+    fn a_snapshot_of_an_earlier_release_is_read_2978() {
+        let path = temp_state_path("snapshot");
+        let sub = json!({"id": "s1", "kind": "PolicyData", "notify_uri": "http://cb/1", "body": {}, "owner": "nf"});
+        let doc = json!({
+            "version": 1,
+            "next_sub_id": 4,
+            "amf_3gpp": {"imsi-1": {"amfInstanceId": "a"}},
+            "exposure_sm": {"imsi-1\u{1f}5": {"dnn": "ims"}},
+            "docs": {"smsf\u{1f}imsi-1": {"smsfInstanceId": "s"}},
+            "auth_status": {
+                "imsi-1\u{1f}net-1": {"seq": 8, "event": {"n": 1}},
+                "imsi-1\u{1f}net-2": {"n": 2},
+            },
+            "next_auth_status_seq": 9,
+            "subs": [sub, {"id": "s2", "kind": "NoSuchKind", "notify_uri": "http://cb/2"}],
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        for _ in 0..2 {
+            let s = UdrDataStore::with_state_path(&path);
+            assert_eq!(
+                s.amf_3gpp_get("imsi-1"),
+                Some(json!({"amfInstanceId": "a"}))
+            );
+            assert_eq!(
+                s.exposure_sm_get("imsi-1", "5"),
+                Some(json!({"dnn": "ims"}))
+            );
+            assert_eq!(
+                s.doc_get("smsf", "imsi-1"),
+                Some(json!({"smsfInstanceId": "s"}))
+            );
+            assert_eq!(
+                s.auth_status_latest_for_supi("imsi-1"),
+                Some(json!({"n": 1}))
+            );
+            assert_eq!(s.auth_status_get("imsi-1", "net-2"), Some(json!({"n": 2})));
+            assert_eq!(s.sub_get("s1").map(|s| s.record()), Some(sub.clone()));
+            assert!(s.sub_get("s2").is_none());
+            drop(s);
+            let opened = StateLog::open(&path).expect("opens").1;
+            assert!(matches!(opened, Opened::Log { .. }), "{opened:?}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2978: with 10,000 UEs a change writes its record and no more, and takes no longer than
+    /// one write to the disk.
+    #[tokio::test]
+    async fn a_change_writes_only_its_record_2978() {
+        let path = temp_state_path("load");
+        let s = UdrDataStore::with_state_path(&path);
+        let supi = |n: usize| format!("imsi-00101{n:010}");
+        let registration = |n: usize| json!({"amfInstanceId": format!("{n:036}"), "ratType": "NR"});
+        for n in 0..10_000 {
+            s.amf_3gpp_put(&supi(n), registration(n));
+            s.smf_registration_put(&supi(n), "1", json!({"pduSessionId": 1, "dnn": "internet"}));
+        }
+        s.written().await;
+        let len = || std::fs::metadata(&path).expect("the state file").len();
+        let before = len();
+        let mut took: Vec<Duration> = Vec::new();
+        for n in 0..50 {
+            let start = std::time::Instant::now();
+            s.amf_3gpp_put(&supi(n), registration(n + 1));
+            s.written().await;
+            took.push(start.elapsed());
+        }
+        let bytes = (len() - before) / 50;
+        assert!((100..200).contains(&bytes), "{bytes} bytes for one change");
+        // The median: one slow fdatasync of a busy host does not count.
+        took.sort();
+        assert!(took[25] < Duration::from_millis(500), "{:?}", took[25]);
+        drop(s);
+        let s = UdrDataStore::with_state_path(&path);
+        assert_eq!(s.amf_3gpp_get(&supi(49)), Some(registration(50)));
+        assert_eq!(s.trees.all_ops().len(), 20_000);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A `Pei` is `imei-<15>` OR `imeisv-<16>`. Stripping only `imeisv-`

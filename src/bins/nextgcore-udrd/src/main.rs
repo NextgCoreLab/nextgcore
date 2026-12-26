@@ -88,7 +88,7 @@ struct Args {
     #[arg(long)]
     tls_key: Option<String>,
 
-    /// Path to the JSON snapshot file for non-subscriber resource trees
+    /// Path to the state file for non-subscriber resource trees
     /// (exposure-data, application-data, smf-registrations, subs-to-notify).
     /// When unset (the default), these trees are kept purely in-memory and are
     /// lost on restart. Also settable via NEXTGCORE_UDR_STATE_FILE.
@@ -714,6 +714,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to stop SBI server: {e}"))?;
     log::info!("SBI HTTP/2 server stopped");
+    nextgcore_udrd::data_store::store().written().await;
 
     // Close legacy SBI server
     udr_sbi_close();
@@ -911,8 +912,14 @@ async fn udr_sbi_request_handler(request: SbiRequest) -> SbiResponse {
     }
     // #1334: Nudr operations, counted by outcome.
     let operation = nextgcore_udrd::metrics::classify(&request.header.method, &request.header.uri);
+    let changes = request.header.method != "GET";
     let response = if nextgcore_metrics::nf::is_ready() {
-        udr_sbi_route(request).await
+        let response = udr_sbi_route(request).await;
+        // #2978: what the answer says is there after a restart, too.
+        if changes {
+            data_store::store().written().await;
+        }
+        response
     } else {
         store_not_open()
     };
@@ -4028,8 +4035,7 @@ fn check_subscription_data_member(
 // a 5xx, leaves the state, so the change is resent once a backoff has passed; a
 // subscriber failing for an hour is removed. Each subscription gets at most one
 // notification per pass, and passes run one after another, so a later change
-// cannot overtake an earlier one. Bounds, concurrency, expiry and the once-per-pass
-// persist: see `am_data_watch_pass_with` (#1775 review).
+// cannot overtake an earlier one. Bounds, concurrency and expiry: see `am_data_watch_pass_with` (#1775 review).
 
 /// The watch period env var, in milliseconds; `0` turns the watch off.
 const AM_DATA_WATCH_ENV: &str = "UDR_AM_DATA_WATCH_MS";
@@ -4210,8 +4216,7 @@ enum WatchOutcome {
 ///   [`AM_DATA_WATCH_CONCURRENCY`] at once). Each subscription gets at most one
 ///   notification per pass, and the passes run one after another, so its changes
 ///   still arrive in order;
-/// - the state is written to the store without a snapshot each, and persisted once
-///   at the end of the pass, on a blocking thread.
+/// - the pass ends when what it stored is in the state file.
 async fn am_data_watch_pass_at(now: std::time::Instant, now_epoch: i64) -> usize {
     am_data_watch_pass_with(now, now_epoch, am_data_watch_max()).await
 }
@@ -4220,7 +4225,6 @@ async fn am_data_watch_pass_at(now: std::time::Instant, now_epoch: i64) -> usize
 async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: usize) -> usize {
     use data_store::DATA_NOTIFIED_COLLECTION as NOTIFIED;
     let ds = data_store::store();
-    let mut dirty = false;
 
     remove_expired_subscriptions(now_epoch);
     let watchers = data_store::provisioned_data_watchers();
@@ -4234,7 +4238,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
         .collect();
     for (key, _) in ds.doc_list(NOTIFIED) {
         if !watched.contains(&key) {
-            dirty |= ds.doc_remove_deferred(NOTIFIED, &key);
+            ds.doc_remove(NOTIFIED, &key);
         }
     }
     let live: std::collections::HashSet<&str> =
@@ -4293,8 +4297,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             let key = data_store::notified_key(&sub.id, set);
             match ds.doc_get(NOTIFIED, &key) {
                 None => {
-                    ds.doc_put_deferred(NOTIFIED, &key, now);
-                    dirty = true;
+                    ds.doc_put(NOTIFIED, &key, now);
                 }
                 Some(told) if told == now => {}
                 Some(told) => {
@@ -4356,9 +4359,8 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
         match outcome {
             WatchOutcome::Advance(now_data, ok) => {
                 for (key, now) in now_data {
-                    ds.doc_put_deferred(NOTIFIED, &key, now);
+                    ds.doc_put(NOTIFIED, &key, now);
                 }
-                dirty = true;
                 delivered += usize::from(ok);
                 if let Some(f) = am_data_failures().as_mut() {
                     f.remove(&id);
@@ -4366,7 +4368,7 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             }
             WatchOutcome::Gone => {
                 ds.sub_remove(&id);
-                dirty |= forget_notified(&id);
+                forget_notified(&id);
                 if let Some(f) = am_data_failures().as_mut() {
                     f.remove(&id);
                 }
@@ -4395,26 +4397,22 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
                         AM_DATA_DEAD_AFTER.as_secs()
                     );
                     ds.sub_remove(&id);
-                    dirty |= forget_notified(&id);
+                    forget_notified(&id);
                 }
             }
         }
     }
-    if dirty {
-        let _ = tokio::task::spawn_blocking(|| data_store::store().persist_now()).await;
-    }
+    ds.written().await;
     delivered
 }
 
-/// Remove what subscription `sub_id` was last told of: whether there was anything.
-fn forget_notified(sub_id: &str) -> bool {
+/// Remove what subscription `sub_id` was last told of.
+fn forget_notified(sub_id: &str) {
     let ds = data_store::store();
-    let mut any = false;
     for set in data_store::WATCHED_DATA_SETS {
         let key = data_store::notified_key(sub_id, set);
-        any |= ds.doc_remove_deferred(data_store::DATA_NOTIFIED_COLLECTION, &key);
+        ds.doc_remove(data_store::DATA_NOTIFIED_COLLECTION, &key);
     }
-    any
 }
 
 /// The subscriptions a pass serves, out of `watchers` (sorted by id): at most `max`,

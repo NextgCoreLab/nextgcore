@@ -1,6 +1,7 @@
 //! Indirect communication: the requests of this NF to its peers go through an SCP (TS
 //! 23.501 Annex E, model C; TS 29.500 §6.10.2). The NF discovers and selects the producer
-//! itself, and names it to the SCP in `3gpp-Sbi-Target-apiRoot`.
+//! itself, and names it to the SCP in `3gpp-Sbi-Target-apiRoot`. For the producers that the
+//! SCP finds see [`crate::delegated`].
 //!
 //! [`SCP_ENV`] switches it on, for each NF that builds its clients with
 //! [`crate::security::sbi_peer_client_config`]. An NF talks to its NRF directly, and to an
@@ -103,16 +104,19 @@ impl Hop {
     }
 
     /// `request` for the producer at `origin` as this SCP gets it (TS 29.500 §6.10.2.2). A
-    /// target that the caller named stays.
-    pub(crate) fn relayed(&self, request: &SbiRequest, origin: &str) -> SbiRequest {
+    /// target that the caller named stays. Without an origin the SCP finds the producer.
+    pub(crate) fn relayed(&self, request: &SbiRequest, origin: Option<&str>) -> SbiRequest {
         let mut relayed = request.clone();
         let uri = &request.header.uri;
         let absolute = uri.find("://").map(|at| {
             let path = uri[at + 3..].find('/').map_or(uri.len(), |n| at + 3 + n);
             uri.split_at(path)
         });
-        let (origin, path) = absolute.unwrap_or((origin, uri));
-        if relayed.http.target_apiroot().is_none() {
+        let (origin, path) = match absolute {
+            Some((origin, path)) => (Some(origin), path),
+            None => (origin, uri.as_str()),
+        };
+        if let (Some(origin), None) = (origin, relayed.http.target_apiroot()) {
             relayed.http.set_target_apiroot(origin);
         }
         relayed.header.uri = format!("{}{}{path}", self.origin, self.prefix);
@@ -193,6 +197,13 @@ pub fn made_by_relay(response: &SbiResponse) -> bool {
     nf_type.is_some_and(|t| t.eq_ignore_ascii_case("SCP") || t.eq_ignore_ascii_case("SEPP"))
 }
 
+/// The `cause` of a `ProblemDetails`.
+pub(crate) fn cause(response: &SbiResponse) -> Option<String> {
+    let body = response.http.content.as_deref()?;
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    Some(body.get("cause")?.as_str()?.to_string())
+}
+
 /// What `response` of `scp` says of the way to the producer at `origin`. `None` is an answer
 /// for the caller.
 ///
@@ -202,11 +213,9 @@ pub(crate) fn failure(response: &SbiResponse, scp: &str, origin: &str) -> Option
     if !matches!(response.status, 502 | 504) || !made_by_relay(response) {
         return None;
     }
-    let body = response.http.content.as_deref().unwrap_or_default();
-    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let cause = body.get("cause").and_then(|cause| cause.as_str());
+    let cause = cause(response);
     let what = || format!("{origin}, by the SCP {scp}");
-    match (response.status, cause) {
+    match (response.status, cause.as_deref()) {
         (504, Some("TARGET_NF_NOT_REACHABLE")) => Some(SbiError::TargetNotReached(what())),
         (504, None) => Some(SbiError::Timeout),
         (502, None | Some("TARGET_NF_NOT_REACHABLE")) => Some(SbiError::SentButFailed(what())),
@@ -249,4 +258,4 @@ pub fn check_configured() -> Result<(), String> {
 
 #[cfg(test)]
 #[path = "scp_tests.rs"]
-mod tests;
+pub(crate) mod tests;

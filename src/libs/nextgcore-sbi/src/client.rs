@@ -22,6 +22,7 @@ use tokio_rustls::TlsConnector;
 use crate::callback::Callback;
 use crate::conn_limits::ConnectionLimits;
 use crate::constants::custom_header;
+use crate::delegated::Wanted;
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse, TlsExporterSecret};
 use crate::oauth::{OAuth2Client, TokenConsumer, TokenPlmns};
@@ -479,6 +480,8 @@ pub struct SbiClient {
     /// an SCP from suspending the resend for its healthy peers.
     /// #2031: bounded ([`record_refusal`]), with a type-wide backstop.
     token_refusals: Arc<StdMutex<HashMap<RefusalKey, Instant>>>,
+    /// The producer that the SCP is to find. This client then has no address of one.
+    wanted: Option<Arc<Wanted>>,
 }
 
 /// #1986: how long a persistent `invalid_token` refusal (the fresh token was
@@ -577,7 +580,51 @@ impl SbiClient {
             target_policy: None,
             follow_redirects: true,
             token_refusals: Arc::new(StdMutex::new(HashMap::new())),
+            wanted: None,
         }
+    }
+
+    /// A client for the producer that the SCP of this NF finds for each request (#2931,
+    /// [`crate::delegated`]). A request has a path only, and the answer names the producer: in
+    /// `3gpp-Sbi-Target-apiRoot`, and here in the authority of its header.
+    ///
+    /// With [`Self::with_oauth2`] it asks for no token: the SCP does.
+    pub fn delegated(wanted: Wanted) -> Self {
+        let config = crate::security::sbi_peer_client_config("producer.invalid", 0);
+        Self::delegated_with(config, wanted)
+    }
+
+    /// [`Self::delegated`] with the SCPs and the limits of `config`. Its host is not used.
+    pub fn delegated_with(config: SbiClientConfig, wanted: Wanted) -> Self {
+        let mut client = Self::new(config);
+        client.wanted = Some(Arc::new(wanted));
+        client
+    }
+
+    /// This NF, for the SCP that asks the NRF for it.
+    pub(crate) fn requester(&self) -> Option<(NfType, String)> {
+        if let Some(oauth2) = &self.oauth2 {
+            let own = oauth2.self_consumer();
+            return Some((own.nf_type, own.nf_instance_id));
+        }
+        if let (Some(nf_type), Some(id)) = (self.client_nf_type, &self.client_nf_id) {
+            return Some((nf_type, id.clone()));
+        }
+        let nf_type = crate::nf_instance_id::own_nf_type()?;
+        let id = crate::nf_instance_id::nf_instance_id(nf_type);
+        Some((nf_type, id.to_string()))
+    }
+
+    /// The assertion of the NF `id`, which is this one, for the NRF and a `producer`.
+    pub(crate) fn cca_for(&self, producer: NfType, id: &str) -> Option<String> {
+        if let Some(oauth2) = &self.oauth2 {
+            return oauth2.build_delegation_cca(producer);
+        }
+        let key = crate::oauth::cca_signing_key_default()?;
+        let chain = crate::oauth::cca_cert_chain_default();
+        Some(crate::oauth::mint_delegation_cca(
+            &key, id, producer, &chain,
+        ))
     }
 
     /// Check every redirect and alternate target against `policy` before it is
@@ -1024,7 +1071,7 @@ impl SbiClient {
 
     /// When a request sent now is given up. Sent to another producer, or again by the
     /// [`RetryPolicy`], it starts anew.
-    fn request_deadline(&self) -> tokio::time::Instant {
+    pub(crate) fn request_deadline(&self) -> tokio::time::Instant {
         tokio::time::Instant::now() + self.config.request_timeout
     }
 
@@ -1080,6 +1127,10 @@ impl SbiClient {
                     .http
                     .set_header(custom_header::MESSAGE_PRIORITY, priority.to_string());
             }
+        }
+        if let Some(wanted) = &self.wanted {
+            // Boxed, as below.
+            return Box::pin(self.send_delegated(wanted, request)).await;
         }
         // The token is ours to replace only when this client attaches it: OAuth2
         // applies to the request, and the caller set no Authorization. It is
@@ -1678,6 +1729,12 @@ impl SbiClient {
             }
         }
 
+        self.stamp_request(request);
+        Ok(())
+    }
+
+    /// The headers of [`Self::prepare_request`] that need no token.
+    pub(crate) fn stamp_request(&self, request: &mut SbiRequest) {
         // ── sbi-03: stamp User-Agent with this NF's identity ─────────────────
         // TS 29.500 Table 5.2.2.2-1: User-Agent should be on every SBI request
         // to identify the requester NF type. Only set when an identity was
@@ -1722,8 +1779,6 @@ impl SbiClient {
             let traceparent = format!("00-{}-{}-01", hex::encode(trace_id), hex::encode(span_id),);
             request.http.set_header("traceparent", traceparent);
         }
-
-        Ok(())
     }
 
     /// sbi-05 retry wrapper. Only entered when `max_attempts > 1`. Re-runs the
@@ -1977,7 +2032,7 @@ impl SbiClient {
         if let Some(scps) = &self.config.scps {
             let origin = target.map_or_else(|| self.config.base_uri(), ConnectTarget::base_uri);
             // Boxed, as below.
-            return Box::pin(self.send_through(scps, request, &origin, deadline)).await;
+            return Box::pin(self.send_through(scps, request, Some(&origin), deadline)).await;
         }
         let (pooled, connection) = match target {
             None => {
@@ -1991,15 +2046,15 @@ impl SbiClient {
     }
 
     /// [`Self::send_once`] to the producer at `origin` through an SCP. The next one is
-    /// tried when an SCP cannot be connected to.
+    /// tried when an SCP cannot be connected to. Without an origin the SCP finds the producer.
     ///
     /// What an SCP says of the way to the producer is an error here, as without an SCP, and
     /// not an answer of the producer ([`crate::scp::failure`]).
-    async fn send_through(
+    pub(crate) async fn send_through(
         &self,
         scps: &crate::scp::Scps,
         request: &SbiRequest,
-        origin: &str,
+        origin: Option<&str>,
         deadline: tokio::time::Instant,
     ) -> SbiResult<SbiResponse> {
         let priority = crate::message_priority::stated_priority(&request.http)
@@ -2026,13 +2081,25 @@ impl SbiClient {
             };
             hop.connected(true);
             hop.note_overload(&response, Instant::now());
-            if let Some(failure) = crate::scp::failure(&response, &hop.origin, origin) {
+            let failure = match origin {
+                Some(origin) => crate::scp::failure(&response, &hop.origin, origin),
+                None => crate::delegated::failure(&response, &hop.origin),
+            };
+            if let Some(failure) = failure {
                 return Err(failure);
             }
             // The SCP chose another producer: the resource is there (TS 29.500 §5.2.3.2.4).
-            let other = response.http.target_apiroot();
-            let other = other.and_then(|root| parse_connect_target(root).ok());
-            if let Some(other) = other.filter(|o| !o.base_uri().eq_ignore_ascii_case(origin)) {
+            // It says so in an absolute `Location` alone, if there is one.
+            let location = || response.http.get_header("Location");
+            let named = response.http.target_apiroot().or_else(|| {
+                (origin.is_none() && response.status == 201)
+                    .then(location)
+                    .flatten()
+            });
+            let other = named.and_then(|root| parse_connect_target(root).ok());
+            let known =
+                |o: &ConnectTarget| origin.is_some_and(|at| o.base_uri().eq_ignore_ascii_case(at));
+            if let Some(other) = other.filter(|o| !known(o)) {
                 response.header.authority =
                     Some(crate::uri_encode::uri_authority(&other.host, other.port));
             }
@@ -2559,7 +2626,7 @@ pub(crate) fn nf_instance_of(value: &str) -> Option<String> {
 /// service-level scope plus the resource-level scope the operation needs, if
 /// any (TS 29.500 §6.7.3; [`crate::resource_scope`]). A producer that enforces
 /// a resource scope refuses a token for the service alone.
-fn request_access_scope(request: &SbiRequest) -> String {
+pub(crate) fn request_access_scope(request: &SbiRequest) -> String {
     crate::resource_scope::access_token_scope(
         &derive_scope_from_uri(&request.header.uri),
         &request.header.method,

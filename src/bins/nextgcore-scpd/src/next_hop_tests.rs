@@ -53,12 +53,12 @@ impl Peer {
     }
 
     /// An NRF that finds these profiles, whatever it is asked.
-    async fn nrf(profiles: serde_json::Value) -> Self {
+    pub(crate) async fn nrf(profiles: serde_json::Value) -> Self {
         let found = serde_json::json!({"validityPeriod": 60, "nfInstances": profiles});
         Self::start(SbiResponse::ok().with_body(found.to_string(), "application/json")).await
     }
 
-    fn uri(&self) -> String {
+    pub(crate) fn uri(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
 
@@ -134,12 +134,14 @@ impl Scp {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    async fn send(&self, request: SbiRequest) -> SbiResponse {
+    pub(crate) async fn send(&self, request: SbiRequest) -> SbiResponse {
         let mut config = SbiClientConfig::new("127.0.0.1", self.port)
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(Duration::from_secs(5));
         config.sends_learned_binding = false;
         SbiClient::new(config)
+            // Every request gets to the SCP.
+            .without_overload_shedding()
             .send_request(request)
             .await
             .expect("an answer")
@@ -175,7 +177,7 @@ fn discovery(target: &str) -> SbiRequest {
         .with_header("Authorization", "Bearer consumer")
 }
 
-fn udm(port: u16, more: serde_json::Value) -> serde_json::Value {
+pub(crate) fn udm(port: u16, more: serde_json::Value) -> serde_json::Value {
     let mut profile = serde_json::json!({
         "nfInstanceId": "udm-1", "nfType": "UDM", "nfStatus": "REGISTERED",
         "ipv4Addresses": ["127.0.0.1"],
@@ -346,10 +348,13 @@ async fn a_request_passes_two_scps_3069() {
 async fn the_next_scp_gets_what_it_needs_3069() {
     let next = Peer::ok().await;
     let nrf = Peer::nrf(serde_json::json!([udm(9, serde_json::json!({}))])).await;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let key = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).unwrap();
+    let cca = nextgcore_sbi::oauth::mint_cca(&key, "smf-1", "NRF", now, 60, &[]);
     let request = || {
         discovery("UDM")
             .with_header(BINDING, "bl=nf-instance; nfinst=udm-1")
-            .with_header(CCA, "a.b.c")
+            .with_header(CCA, &cca)
     };
 
     let selecting = scp("scp1", None, &[all_through(next.uri(), false)], Some(&nrf)).await;
@@ -370,7 +375,7 @@ async fn the_next_scp_gets_what_it_needs_3069() {
         header(&got, "3gpp-Sbi-Discovery-target-nf-type").as_deref(),
         Some("UDM")
     );
-    assert_eq!(header(&got, CCA).as_deref(), Some("a.b.c"));
+    assert_eq!(header(&got, CCA).as_deref(), Some(cca.as_str()));
     assert!(nrf.take().is_empty(), "the next SCP does the discovery");
 
     // With a target it can still select again.

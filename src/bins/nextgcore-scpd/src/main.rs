@@ -30,6 +30,7 @@ mod next_hop;
 mod next_hop_tests;
 #[cfg(test)]
 mod nf_client_tests;
+mod overload;
 mod proxy;
 mod sbi_path;
 mod sbi_response;
@@ -292,7 +293,10 @@ async fn main() -> Result<()> {
         log::warn!(
             "The PLMN of this SCP is not known (--plmn-id / SCP_PLMN_IDS / scp.plmn_ids): it \
              cannot tell a target in another PLMN and will connect to it directly, not \
-             through a SEPP (TS 29.500 §6.1.4.3.3)"
+             through a SEPP (TS 29.500 §6.1.4.3.3). It also cannot check the PLMN of a \
+             requester: under the production SBI profile it refuses a discovery with \
+             3gpp-Sbi-Discovery-requester-plmn-list, and one from a SEPP without a client \
+             credentials assertion"
         );
     }
 
