@@ -233,6 +233,8 @@ pub struct ConfigurationUpdateCommandParam {
     pub nitz: bool,
     /// Include GUTI
     pub guti: bool,
+    /// Include the service area restriction in use
+    pub service_area: bool,
 }
 
 // ============================================================================
@@ -1155,7 +1157,10 @@ pub fn build_configuration_update_command(
             guti,
             tai_list: None,
             allowed_nssai: None,
-            service_area_list: None,
+            service_area_list: param.service_area.then(|| {
+                use crate::mobility_restrictions::{all_areas_allowed, service_area_list};
+                service_area_list(amf_ue).unwrap_or_else(|| all_areas_allowed(amf_ue))
+            }),
             full_name_for_network: None,
             short_name_for_network: None,
             local_time_zone: None,
@@ -2086,6 +2091,7 @@ mod tests {
             acknowledgement_requested: true,
             nitz: false,
             guti: true,
+            service_area: false,
         };
         let mut expected = vec![0x7e, 0x00, 0x54, 0xd3];
         let g = encode_guti(&ue.next_guti);

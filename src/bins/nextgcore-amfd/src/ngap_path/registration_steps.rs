@@ -485,6 +485,7 @@ struct AmPolicyAssociation {
     id: String,
     pcf: (String, u16),
     token: String,
+    policy: Box<crate::am_policy::AmPolicy>,
 }
 
 struct Admission {
@@ -685,29 +686,39 @@ async fn complete_with_subscription(
         }
     }
 
-    // 3) Npcf_AMPolicyControl_Create
-    #[cfg(test)]
-    crate::test_support::assert_pcf_env_lock_held();
-    let pcf = endpoint(until, crate::sbi_path::SbiServiceType::NpcfAmPolicyControl).await;
-    // #1518: the association's own token for its notificationUri.
-    let token = crate::sbi_path::new_callback_token();
-    let id = within(
-        until,
-        crate::sbi_path::call_pcf_am_policy_create(
-            &pcf.0,
-            pcf.1,
+    // 3) Npcf_AMPolicyControl_Create. TS 29.507 §4.2.2.1: "it does not apply for Emergency
+    // Registered UEs".
+    if ue.amf_ue.registration_type != gmm_build::registration_type::EMERGENCY {
+        #[cfg(test)]
+        crate::test_support::assert_pcf_env_lock_held();
+        let pcf = endpoint(until, crate::sbi_path::SbiServiceType::NpcfAmPolicyControl).await;
+        // #1518: the association's own token for its notificationUri.
+        let token = crate::sbi_path::new_callback_token();
+        let request = crate::am_policy::create_request(
+            &ue.amf_ue,
             &supi,
-            &serving_mcc,
-            &serving_mnc,
-            &token,
-        ),
-    )
-    .await
-    .map_err(|e| {
-        log::error!("[{supi}] Npcf_AMPolicyControl_Create failed: {e}");
-        gmm_cause_from_sbi_error(&e)
-    })?;
-    done.am_policy = Some(AmPolicyAssociation { id, pcf, token });
+            &am_data,
+            (&serving_mcc, &serving_mnc),
+            served,
+            &crate::sbi_path::am_policy_notification_uri(&supi, Some(&token)),
+        );
+        let (id, answer) = within(
+            until,
+            crate::sbi_path::call_pcf_am_policy_create(&pcf.0, pcf.1, &request),
+        )
+        .await
+        .map_err(|e| {
+            log::error!("Npcf_AMPolicyControl_Create failed: {e}");
+            gmm_cause_from_sbi_error(&e)
+        })?;
+        let policy = crate::am_policy::AmPolicy::of_answer(&answer, &ue.amf_ue.nr_tai);
+        done.am_policy = Some(AmPolicyAssociation {
+            id,
+            pcf,
+            token,
+            policy: Box::new(policy),
+        });
+    }
     // The UE policy association is created after the Registration Accept
     // ([`NgapServer::create_ue_policy_association`], #91).
 
@@ -1173,7 +1184,14 @@ impl NgapServer {
         }
         // One of the registration before stands.
         state.sdm_subscription_due = state.sdm_subscription_id.is_none();
-        if let Some(AmPolicyAssociation { id, pcf, token }) = am_policy {
+        if let Some(AmPolicyAssociation {
+            id,
+            pcf,
+            token,
+            policy,
+        }) = am_policy
+        {
+            state.amf_ue.am_policy = Some(policy);
             let held = &mut state.amf_ue.policy_association;
             held.id = Some(id.clone());
             held.notify_token = Some(token);
@@ -1245,6 +1263,7 @@ impl NgapServer {
         // #1776 review: the subscribed value replaced the RedCap cap the Registration
         // Request set; a RedCap UE stays capped.
         state.amf_ue.cap_ue_ambr_for_redcap();
+        crate::am_policy::enforce_ue_ambr(&mut state.amf_ue);
 
         // GPSI (UDM am-data `gpsis`, TS 29.503 §5.2.2.2.1) — the UE's external
         // identity, conveyed onward on N11 (issue #205). Assigned unconditionally

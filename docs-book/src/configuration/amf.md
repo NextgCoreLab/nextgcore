@@ -250,6 +250,19 @@ The specification leaves the high priority exemption to the operator. The AMF al
 
 An area is matched by its `tacs`. The AMF cannot match an `areaCode`: it logs a warning that names the member of the subscription data, and leaves the area out. An allowed area that is left out allows nothing. The same warning is given for any other value that the AMF cannot read.
 
+## AM policy of the PCF
+
+At a registration the AMF creates an AM policy association at the PCF (TS 29.507, #2832). It sends the subscribed service area restriction, RFSP index and UE-AMBR, and uses what the PCF answers in their place for as long as the association exists. There is no setting for it. An emergency registration has no association.
+
+| Decision of the PCF | What the AMF does |
+|---|---|
+| `servAreaRes` | Enforces it like the subscribed one ([Mobility restrictions](#mobility-restrictions)). A connected UE gets a changed one in a Configuration Update Command at once, an idle one at its next connection. |
+| `rfsp`, `ueAmbr` | Sends them to the gNB in the Initial Context Setup Request, and changed ones in a UE Context Modification Request. |
+| `triggers` | Reports `LOC_CH` and `PRA_CH`, and to a PCF with the feature UE-AMBR_Authorization a changed subscribed UE-AMBR (`UE_AMBR_CH`). |
+| `pras` | Reports the presence in areas that are given by tracking areas or NR cells, and `UNKNOWN` for others. |
+
+A policy update with a member that the AMF cannot apply is answered `400`, and nothing of it is applied. In the answer to a create or update such a member is left out with a warning. That is so for an area given by an `areaCode` or by a maximum number of tracking areas.
+
 ## Location services
 
 - **Reaching a UE (#2827, #2828).** `Namf_MT` EnableUEReachability, and `Namf_Location` ProvideLocationInfo with `reqCurrentLoc`, page a CM-IDLE UE and answer when it is back, or when the paging has ended (25 s with the default T3513, 30 s at most). Requests for one UE at the same time share the page. EnableUEReachability answers 504 `UE_NOT_RESPONDING` when the UE does not come back, and `UE_NOT_REACHABLE` when it cannot be paged. ProvideLocationInfo then gives the last known location with `currentLoc: false`, as it does for a CM-CONNECTED UE: the AMF does not ask the gNB for a location (#2684).
