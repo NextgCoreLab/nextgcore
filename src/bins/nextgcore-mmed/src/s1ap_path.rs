@@ -216,6 +216,8 @@ impl S1apServer {
                 // S1AP PPID 18 (TS 36.412), NOT NGAP's 60. This is why
                 // SctpServerConfig carries a ppid at all.
                 ppid: nextgcore_sctp::NEXTGCORE_SCTP_S1AP_PPID,
+                // No limit of its own.
+                max_associations: u32::MAX,
                 ..Default::default()
             };
             let mut server = nextgcore_sctp::KernelSctpServer::bind(addr, config)

@@ -7,7 +7,7 @@ use super::*;
 use nextgcore_ngap_gen::generated as g;
 
 /// A new association on which nothing has come yet.
-async fn associated(server: &NgapServer, association_id: u64) {
+pub(super) async fn associated(server: &NgapServer, association_id: u64) {
     let addr = "127.0.0.1:38412".parse().expect("address");
     let new = server.handle_new_association(association_id, addr);
     new.await.expect("session");
@@ -52,7 +52,7 @@ fn error_cause(pdu: &[u8]) -> Option<g::Cause> {
 }
 
 /// An NG SETUP REQUEST of gNB 1 of PLMN 999-70 for the tracking area `tac`.
-fn setup_request(tac: u8) -> Vec<u8> {
+pub(super) fn setup_request(tac: u8) -> Vec<u8> {
     let mut ies = ngap_asn1::tests::baseline_request_ies();
     ies.supported_ta_list[0].tac = [0, 0, tac];
     crate::gnb_pdus::ng_setup_request(&ies)
