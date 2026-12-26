@@ -213,11 +213,9 @@ fn t8(who: Option<&str>, member: &str, id: &str) -> SbiRequest {
     }
 }
 
-fn nnef(who: &str, event: &str, member: &str, id: &str) -> SbiRequest {
-    let mut sub = json!({ "eventId": event });
-    sub[member] = json!(id);
-    let body =
-        json!({"notifUri": "http://af.example.com/n", "notifId": "n1", "nefEventSubs": [sub]});
+fn nnef(who: &str, event: &str, supi: &str) -> SbiRequest {
+    let sub = json!({ "event": event, "eventFilter": { "tgtUe": { "supis": [supi] } } });
+    let body = json!({"notifUri": "http://af.example.com/n", "notifId": "n1", "eventsSubs": [sub]});
     let request = SbiRequest::post("/nnef-eventexposure/v1/subscriptions");
     verified(request.with_json_body(&body).unwrap(), who)
 }
@@ -235,9 +233,9 @@ fn a_refusal_comes_before_any_southbound_call() {
         t8(None, "msisdn", "491700000001"),
         // `af1` is not the scsAsId of this one.
         t8(Some("inside"), "supi", supi),
-        nnef(AF, "LOCATION_REPORT", "msisdn", "491700000002"),
-        nnef(AF, "UE_REACHABILITY", "msisdn", "491700000001"),
-        nnef(OTHER, "LOCATION_REPORT", "msisdn", "491700000001"),
+        nnef(AF, "UE_MOBILITY", supi),
+        nnef("inside", "UE_REACHABILITY", supi),
+        nnef(OTHER, "LOCATION_REPORT", supi),
     ];
     let got = answers(policies(LIST, true).unwrap(), refused);
     let text = got[0].0.http.content.clone();
@@ -253,12 +251,12 @@ fn a_refusal_comes_before_any_southbound_call() {
     // The stand-in knows no GPSI: 404 is the UDM's answer.
     let covered = vec![
         t8(Some(AF), "msisdn", "491700000001"),
-        nnef(AF, "LOCATION_REPORT", "externalId", "x@fl.example.com"),
-        nnef("inside", "LOCATION_REPORT", "supi", supi),
+        nnef("inside", "UE_MOBILITY", supi),
+        nnef("inside", "LOCATION_REPORT", supi),
     ];
     let got = answers(policies(LIST, true).unwrap(), covered);
     let status: Vec<u16> = got.iter().map(|(a, _)| a.status).collect();
-    assert_eq!(status, [404, 404, 201]);
+    assert_eq!(status, [404, 201, 201]);
     assert!(got[0].1 > 0, "the UDM was asked");
 
     // No list: `production` refuses, `dev` does not.

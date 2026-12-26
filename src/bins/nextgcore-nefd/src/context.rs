@@ -216,6 +216,68 @@ pub struct NefMonitoringSubscription {
     /// arrives before the answer is not lost. Not persisted until the answer is there.
     #[serde(skip)]
     pub establishing: bool,
+    /// #3019: the `Nnef_EventExposure` subscription that this is a part of. `None` for one
+    /// made on T8.
+    #[serde(default)]
+    pub nnef: Option<NnefLeg>,
+}
+
+/// #3019: what a [`NefMonitoringSubscription`] is in a [`NnefSubscription`]: one event at
+/// one UE.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NnefLeg {
+    /// The id of the [`NnefSubscription`].
+    pub subscription: String,
+    /// The `NefEvent`.
+    pub event: String,
+    /// The create or change that makes it is not finished. Not persisted until it is.
+    #[serde(skip)]
+    pub uncommitted: bool,
+}
+
+impl NnefLeg {
+    pub fn new(subscription: &str, event: &str) -> Self {
+        Self {
+            subscription: subscription.to_string(),
+            event: event.to_string(),
+            uncommitted: true,
+        }
+    }
+}
+
+/// #3019: an "Individual Network Exposure Event Subscription" (TS 29.591 §5.1.3.3). Its
+/// legs are the [`NefMonitoringSubscription`]s whose [`NnefLeg`] names it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct NnefSubscription {
+    pub id: String,
+    /// The verified identity that made it (#110).
+    pub owner_id: Option<String>,
+    /// The `NefEventExposureSubsc` as granted.
+    pub representation: serde_json::Value,
+    /// Stored while its legs are being made.
+    #[serde(skip)]
+    pub establishing: bool,
+    /// Held by a change or a removal, so that they come one after the other.
+    #[serde(skip)]
+    pub changing: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl NnefSubscription {
+    pub fn new(owner_id: Option<String>, representation: serde_json::Value) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            owner_id,
+            representation,
+            establishing: true,
+            changing: Arc::default(),
+        }
+    }
+
+    /// Whether `caller` may act on it: the one that made it. One made without a verified
+    /// identity is anyone's who knows its id, as nothing else is known of its owner.
+    pub fn is_owned_by(&self, caller: Option<&str>) -> bool {
+        self.owner_id.is_none() || self.owner_id.as_deref() == caller
+    }
 }
 
 impl NefMonitoringSubscription {
@@ -262,6 +324,7 @@ impl NefMonitoringSubscription {
             expires_at: None,
             reports_left: None,
             establishing: false,
+            nnef: None,
         }
     }
 
@@ -438,6 +501,8 @@ impl NefContextError {
 pub struct NefContext {
     /// Northbound monitoring subscriptions (by NEF subscription ID).
     subscriptions: RwLock<HashMap<String, NefMonitoringSubscription>>,
+    /// #3019: the `Nnef_EventExposure` subscriptions, by ID.
+    nnef_subscriptions: RwLock<HashMap<String, NnefSubscription>>,
     /// Device triggering transactions (by transaction ID).
     transactions: RwLock<HashMap<String, NefTriggerTransaction>>,
     /// #2260: UE ID Mapping Information Provisionings (TS 29.522 §5.25), by ppId.
@@ -498,6 +563,7 @@ impl NefContext {
     pub fn new() -> Self {
         Self {
             subscriptions: RwLock::new(HashMap::new()),
+            nnef_subscriptions: RwLock::new(HashMap::new()),
             transactions: RwLock::new(HashMap::new()),
             ueid_provisionings: RwLock::new(HashMap::new()),
             udr_uri: None,
@@ -536,6 +602,9 @@ impl NefContext {
             return;
         }
         if let Ok(mut subs) = self.subscriptions.write() {
+            subs.clear();
+        }
+        if let Ok(mut subs) = self.nnef_subscriptions.write() {
             subs.clear();
         }
         if let Ok(mut txns) = self.transactions.write() {
@@ -681,6 +750,16 @@ impl NefContext {
         let subs: Vec<NefMonitoringSubscription> = self
             .subscriptions
             .read()
+            .map(|m| {
+                let made = |s: &&NefMonitoringSubscription| {
+                    !s.establishing && !s.nnef.as_ref().is_some_and(|leg| leg.uncommitted)
+                };
+                m.values().filter(made).cloned().collect()
+            })
+            .unwrap_or_default();
+        let nnef: Vec<NnefSubscription> = self
+            .nnef_subscriptions
+            .read()
             .map(|m| m.values().filter(|s| !s.establishing).cloned().collect())
             .unwrap_or_default();
         let txns: Vec<NefTriggerTransaction> = self
@@ -691,6 +770,8 @@ impl NefContext {
         serde_json::json!({
             "version": 1,
             "subscriptions": subs,
+            // #3019: what the legs among `subscriptions` belong to.
+            "nnefSubscriptions": nnef,
             "transactions": txns,
             // #2086: the producer-side subscriptions still owed a DELETE.
             "parkedUnsubscribes": crate::southbound_reconcile::snapshot(),
@@ -741,6 +822,7 @@ impl NefContext {
                 }
             }
         }
+        self.restore_nnef(doc);
         let mut ownerless = 0usize;
         if let Some(arr) = doc.get("transactions").and_then(|v| v.as_array()) {
             if let Ok(mut txns) = self.transactions.write() {
@@ -795,6 +877,56 @@ impl NefContext {
             crate::southbound_reconcile::restore(refs);
         }
         restored
+    }
+
+    /// #3019: restore the `Nnef_EventExposure` subscriptions, after their legs. A leg from
+    /// before them is one of its own, under its old id. What has lost its other half (the
+    /// file was cut or edited) is dropped, and a producer subscription is owed its DELETE.
+    fn restore_nnef(&self, doc: &serde_json::Value) {
+        let mut stored: HashMap<String, NnefSubscription> = doc
+            .get("nnefSubscriptions")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| match serde_json::from_value(v.clone()) {
+                Ok(sub) => Some(sub),
+                Err(e) => {
+                    log::warn!("skipping unreadable Nnef_EventExposure subscription record: {e}");
+                    None
+                }
+            })
+            .map(|sub: NnefSubscription| (sub.id.clone(), sub))
+            .collect();
+        let Ok(mut subs) = self.subscriptions.write() else {
+            return;
+        };
+        for leg in subs.values_mut() {
+            if leg.northbound_api == crate::NorthboundApi::NnefEventExposure && leg.nnef.is_none() {
+                let sub = crate::nnef_events::from_legacy(leg);
+                stored.insert(sub.id.clone(), sub);
+            }
+        }
+        subs.retain(|id, leg| {
+            let of = leg.nnef.as_ref().map(|l| &l.subscription);
+            let kept = of.is_none_or(|of| stored.contains_key(of));
+            if !kept {
+                log::warn!(
+                    "dropping the leg {id}: its Nnef_EventExposure subscription is not stored"
+                );
+                if let Some(southbound) = leg.southbound.clone() {
+                    crate::southbound_reconcile::owe(southbound);
+                }
+            }
+            kept
+        });
+        let has_leg = |id: &String| {
+            let mut legs = subs.values().filter_map(|leg| leg.nnef.as_ref());
+            legs.any(|leg| leg.subscription == *id)
+        };
+        stored.retain(|id, _| has_leg(id));
+        if let Ok(mut nnef) = self.nnef_subscriptions.write() {
+            nnef.extend(stored);
+        }
     }
 
     /// #2086: detach the state file (a test's own, so later tests write nowhere).
@@ -911,6 +1043,78 @@ impl NefContext {
             .unwrap_or_default();
         own.sort_by(|a, b| a.id.cmp(&b.id));
         own
+    }
+
+    /// #3019: a `Nnef_EventExposure` subscription whose legs are about to be made. Not
+    /// persisted before [`Self::nnef_commit`].
+    pub fn nnef_insert(&self, sub: NnefSubscription) {
+        if let Ok(mut subs) = self.nnef_subscriptions.write() {
+            subs.insert(sub.id.clone(), sub);
+        }
+    }
+
+    pub fn nnef_find(&self, id: &str) -> Option<NnefSubscription> {
+        self.nnef_subscriptions.read().ok()?.get(id).cloned()
+    }
+
+    /// The legs of the `Nnef_EventExposure` subscription `id`, in the order of their ids.
+    pub fn nnef_legs(&self, id: &str) -> Vec<NefMonitoringSubscription> {
+        let of = |s: &&NefMonitoringSubscription| {
+            s.nnef.as_ref().is_some_and(|leg| leg.subscription == id)
+        };
+        let mut legs: Vec<_> = self
+            .subscriptions
+            .read()
+            .map(|subs| subs.values().filter(of).cloned().collect())
+            .unwrap_or_default();
+        legs.sort_by(|a, b| a.id.cmp(&b.id));
+        legs
+    }
+
+    /// The subscription `id` is now `representation`, with the legs `legs`, which notify
+    /// `notif_uri` with `notif_id`. False when it is gone.
+    pub fn nnef_commit(
+        &self,
+        id: &str,
+        representation: serde_json::Value,
+        notif_id: &str,
+        notif_uri: &str,
+        legs: &[String],
+    ) -> bool {
+        {
+            let (Ok(mut nnef), Ok(mut subs)) =
+                (self.nnef_subscriptions.write(), self.subscriptions.write())
+            else {
+                return false;
+            };
+            let Some(sub) = nnef.get_mut(id) else {
+                return false;
+            };
+            sub.representation = representation;
+            sub.establishing = false;
+            for leg in legs {
+                if let Some(leg) = subs.get_mut(leg) {
+                    leg.scs_as_id = notif_id.to_string();
+                    leg.notification_destination = notif_uri.to_string();
+                    if let Some(of) = leg.nnef.as_mut() {
+                        of.uncommitted = false;
+                    }
+                }
+            }
+        }
+        self.persist();
+        true
+    }
+
+    /// Remove the `Nnef_EventExposure` subscription `id`, without its legs.
+    pub fn nnef_remove(&self, id: &str) {
+        let removed = match self.nnef_subscriptions.write() {
+            Ok(mut subs) => subs.remove(id).is_some(),
+            Err(_) => false,
+        };
+        if removed {
+            self.persist();
+        }
     }
 
     /// Remove a monitoring subscription by NEF subscription ID.
