@@ -322,7 +322,7 @@ async fn each_peer_gets_the_prefix_in_its_own_form_3052() {
     let stand_in: StandInUpf = stand_in::associated_upf().await;
     smf_context_init(64, 256, 512);
     let _config = Configured::new(POOLS, BOTH);
-    let _tunnel = tunnel_to(&stand_in.client, true).await;
+    let tunnel = tunnel_to(&stand_in.client, true).await;
     let (nrf, easdf_srv, asked) = easdf::tests::spawn_nrf_and_easdf().await;
     let policy = json!({ "smPolicyId": "pol-2668" });
     let (pcf, policies) = spawn_recording_pcf_with(Ok(policy)).await;
@@ -335,7 +335,8 @@ async fn each_peer_gets_the_prefix_in_its_own_form_3052() {
         asked.lock().unwrap().clear();
         let psi = 4 + n as u8;
         let request = create(supi, psi, Some(requested), "INITIAL_REQUEST");
-        assert_eq!(handle_sm_context_create(&request).await.status, 201);
+        let made = handle_sm_context_create(&request).await;
+        assert_eq!(made.status, 201);
         let binding = lookup_policy_binding_by(supi, psi).unwrap();
         let six = prefix(n);
         assert_eq!(binding.ue_ipv6, Some(six));
@@ -357,6 +358,18 @@ async fn each_peer_gets_the_prefix_in_its_own_form_3052() {
         let created: serde_json::Value = serde_json::from_str(&created.unwrap().2).unwrap();
         assert_eq!(created["ueIpv6Prefix"], format!("{six}/64"));
         assert_eq!(created["ueIpv4Addr"], json!(v4));
+
+        // The UE is told the EASDF's address that it can ask: in the accept (TS 24.008
+        // §10.5.6.3, containers 000DH and 0003H), and over IPv6 by its router.
+        let told = part(&made, "n1SmMsg").unwrap();
+        let told = |a: &[u8]| told.windows(a.len()).any(|w| w == a);
+        let easdf_v6: Ipv6Addr = easdf::tests::EASDF_ADDRESS_V6.parse().unwrap();
+        assert!(told(&[&[0, 3, 16][..], &easdf_v6.octets()].concat()));
+        assert_eq!(told(&[0, 0x0D, 4, 10, 60, 0, 53]), v4.is_some());
+        assert_eq!(
+            tunnel.router_for_test(binding.router.unwrap()).dns,
+            [easdf_v6]
+        );
 
         let body = stand_in.establishment_bodies().remove(0);
         let pdrs = create_pdrs(&body);
@@ -703,7 +716,10 @@ async fn packets_go_both_ways_through_a_real_upf_2668() {
         };
         send(&ask).await;
         let answer = gnb.gets("the prefix, asked for", advertised).await;
-        assert_eq!(answer, ndp::answer(&ask, &router_of(six)).unwrap());
+        assert_eq!(
+            answer,
+            ndp::answer(&ask, &router_of(six, Default::default())).unwrap()
+        );
         send(&who).await;
         gnb.gets("a Neighbor Advertisement", |p| p[40] == 136).await;
 

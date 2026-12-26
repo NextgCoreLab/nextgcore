@@ -1710,6 +1710,9 @@ pub struct PolicyBinding {
     /// The address of that EASDF for the UE, its first DNS server (#3059). Kept for the next
     /// accept of the session, when the UE takes it over.
     pub easdf_dns_server: Option<std::net::Ipv4Addr>,
+    /// And its IPv6 address (#3052).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub easdf_dns_server_v6: Option<Ipv6Addr>,
     /// The EPS Bearer Identity the AMF assigned this session's default QoS flow
     /// (#117), or `None` when EPS interworking is off or the assignment failed.
     ///
@@ -1923,6 +1926,14 @@ impl PolicyBinding {
         SessionAddress::of(self.ue_ip, self.ue_ipv6)
     }
 
+    /// The addresses of [`Self::easdf`] for the UE.
+    pub fn easdf_dns_servers(&self) -> SessionAddress {
+        SessionAddress {
+            v4: self.easdf_dns_server,
+            v6: self.easdf_dns_server_v6,
+        }
+    }
+
     /// The session's SM policy association, with the PCF it is at (#2724).
     pub fn sm_policy(&self) -> Option<crate::sm_policy_association::SmPolicyAssociation> {
         let sm_policy_id = self.sm_policy_id.clone()?;
@@ -2040,6 +2051,7 @@ impl PolicyBinding {
             easdf_dns_context_id: None,
             easdf: None,
             easdf_dns_server: None,
+            easdf_dns_server_v6: None,
             mapped_eps_bearer_id: None,
             easdf_reported_eas: Vec::new(),
             sst: 0,

@@ -1215,29 +1215,37 @@ fn epco_config() -> (&'static [std::net::IpAddr], Option<u16>) {
 /// that a UE with the addresses `ue` can reach.
 fn dns_servers_for_ue(
     ue: SessionAddress,
-    easdf: Option<std::net::Ipv4Addr>,
+    easdf: SessionAddress,
     configured: &[std::net::IpAddr],
 ) -> Vec<std::net::IpAddr> {
-    let easdf = easdf.map(std::net::IpAddr::V4);
-    let others = configured.iter().copied().filter(|a| Some(*a) != easdf);
-    let reachable = |a: &std::net::IpAddr| match a.is_ipv4() {
+    use std::net::IpAddr;
+    let v4 = easdf.v4.map(IpAddr::V4);
+    let mut servers: Vec<IpAddr> = v4.into_iter().chain(easdf.v6.map(IpAddr::V6)).collect();
+    let others = configured.iter().filter(|a| !servers.contains(a));
+    let others: Vec<IpAddr> = others.copied().collect();
+    servers.extend(others);
+    servers.retain(|a| match a.is_ipv4() {
         true => ue.v4.is_some(),
         false => ue.v6.is_some(),
-    };
-    easdf.into_iter().chain(others).filter(reachable).collect()
+    });
+    servers
 }
 
-/// What the router of a session with `prefix` advertises.
-fn router_of(prefix: std::net::Ipv6Addr) -> ndp::Advertised {
+/// What the router of a session with `prefix` advertises: the DNS servers are those of the
+/// accept.
+fn router_of(prefix: std::net::Ipv6Addr, easdf: SessionAddress) -> ndp::Advertised {
     let (dns, mtu) = epco_config();
-    let v6 = |a: &std::net::IpAddr| match a {
-        std::net::IpAddr::V6(a) => Some(*a),
-        std::net::IpAddr::V4(_) => None,
-    };
+    let ue = SessionAddress::of([0; 4], Some(prefix));
+    let servers = dns_servers_for_ue(ue, easdf, dns).into_iter();
     ndp::Advertised {
         prefix,
         mtu: mtu.filter(|m| *m >= 1280),
-        dns: dns.iter().filter_map(v6).collect(),
+        dns: servers
+            .filter_map(|a| match a {
+                std::net::IpAddr::V6(a) => Some(a),
+                std::net::IpAddr::V4(_) => None,
+            })
+            .collect(),
     }
 }
 
@@ -1975,7 +1983,7 @@ fn restore_routers(tunnel: &cp_tunnel::CpTunnel) {
     let bindings = ctx.policy_bindings.read();
     for b in bindings.iter().flat_map(|b| b.values()) {
         if let (Some(ends), Some(prefix)) = (b.router, b.ue_ipv6) {
-            tunnel.restore(ends, router_of(prefix));
+            tunnel.restore(ends, router_of(prefix, b.easdf_dns_servers()));
         }
     }
 }
@@ -5725,7 +5733,7 @@ async fn adopt_existing_session(
         .requested_pdu_session_type
         .unwrap_or(binding.pdu_session_type);
     let (epco_dns, epco_mtu) = epco_config();
-    let epco_dns = dns_servers_for_ue(binding.ue_address(), binding.easdf_dns_server, epco_dns);
+    let epco_dns = dns_servers_for_ue(binding.ue_address(), binding.easdf_dns_servers(), epco_dns);
     let n1 = policy::build_establishment_accept_with(
         binding.psi,
         create.n1.pti,
@@ -7089,14 +7097,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         Vec::new()
     };
 
-    let router_ends;
+    let router_side;
     let (upf_teid, upf_addr) = match est_result {
         Ok(result) => {
-            // #2668: from here on the UE's solicitations are answered.
-            router_ends =
-                (router.zip(result.router).zip(ue_ipv6)).map(|((side, (teid, ip)), prefix)| {
-                    side.teid.open(teid, ip.into(), router_of(prefix))
-                });
+            router_side = router.zip(result.router).zip(ue_ipv6);
             log::info!(
                 "PFCP session established: UPF SEID={:#x}, TEID=0x{:08x}, addr={}.{}.{}.{}",
                 result.upf_seid,
@@ -7196,7 +7200,16 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         &easdf_report_uri(&sm_context_ref, &easdf_report_token),
     )
     .await;
-    let easdf_dns_server = easdf_context.as_ref().and_then(|c| c.dns_server);
+    let easdf_dns_servers = easdf_context.as_ref().map(|c| SessionAddress {
+        v4: c.dns_server,
+        v6: c.dns_server_v6,
+    });
+    let easdf_dns_servers = easdf_dns_servers.unwrap_or_default();
+    // #2668: from here on the UE's solicitations are answered.
+    let router_ends = router_side.map(|((side, (teid, ip)), prefix)| {
+        let router = router_of(prefix, easdf_dns_servers);
+        side.teid.open(teid, ip.into(), router)
+    });
     let (easdf_dns_context_id, easdf) = easdf_context.map(|c| (c.id, c.easdf)).unzip();
 
     // ---- #117: 5GS↔EPS interworking, EBI assignment (TS 23.502 §4.11.1.4.1) ----
@@ -7397,7 +7410,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     fsm: fsm.clone(),
                     easdf_dns_context_id: easdf_dns_context_id.clone(),
                     easdf,
-                    easdf_dns_server,
+                    easdf_dns_server: easdf_dns_servers.v4,
+                    easdf_dns_server_v6: easdf_dns_servers.v6,
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
                     sst,
@@ -7477,7 +7491,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         .as_deref()
         .and_then(|s| u32::from_str_radix(s, 16).ok());
     let (epco_dns, epco_mtu) = epco_config();
-    let epco_dns = dns_servers_for_ue(ue, easdf_dns_server, epco_dns);
+    let epco_dns = dns_servers_for_ue(ue, easdf_dns_servers, epco_dns);
     let n1_sm_msg = policy::build_establishment_accept_with(
         pdu_session_id,
         pti,
@@ -21950,6 +21964,7 @@ mod tests {
                         easdf_dns_context_id: None,
                         easdf: None,
                         easdf_dns_server: None,
+                        easdf_dns_server_v6: None,
                         mapped_eps_bearer_id: None,
                         easdf_reported_eas: Vec::new(),
                         sst: 1,

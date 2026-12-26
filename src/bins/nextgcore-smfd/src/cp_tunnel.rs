@@ -320,6 +320,14 @@ impl CpTunnel {
         self.note(client.recovery_time_stamp_key(), shown);
     }
 
+    #[cfg(test)]
+    pub fn router_for_test(&self, ends: Ends) -> Advertised {
+        match &locked(&self.teids)[&ends.smf_teid] {
+            Use::Session(e, router) if *e == ends => router.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// The tunnels of sessions, and the TEIDs given out.
     #[cfg(test)]
     pub fn open_for_test(&self) -> (Vec<Ends>, usize) {
