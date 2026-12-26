@@ -79,6 +79,33 @@ async fn policy_data_survives_a_restart_with_a_state_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #2978: a change that was answered is there after the process was killed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_change_survives_a_kill() {
+    let tag = "udrd-2978";
+    let dir = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("udr-state.json");
+    let category = |n: usize| format!("{{\"subscCats\":[\"{n}\"]}}");
+    for round in 0..3 {
+        // Dropped, and so killed, right after the last answer.
+        let udrd = start(tag, Some(&state)).await;
+        let sbi = SbiClient::new(SbiClientConfig::new("127.0.0.1", udrd.port()));
+        if round > 0 {
+            let answer = sbi.get(AM_POLICY).await.expect("an answer to GET");
+            let kept = answer.http.content.unwrap_or_default();
+            assert_eq!(kept, category(100 * (round - 1) + 9));
+        }
+        for n in 0..10 {
+            let body = category(100 * round + n);
+            let request = SbiRequest::put(AM_POLICY).with_body(body, "application/json");
+            let answer = sbi.send_request(request).await.expect("an answer to PUT");
+            assert!([201, 204].contains(&answer.status), "{}", answer.status);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A body of 64 levels is stored, a deeper one is refused, and what was stored is there
 /// after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

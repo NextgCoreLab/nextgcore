@@ -182,8 +182,10 @@ The SEPP has its own setting for N32, [`--n32-crl`](sepp.md).
 
 ### Durable state snapshots
 
-Ten NFs can persist their long-lived runtime state as a full-store JSON snapshot,
-rewritten on every mutation and reloaded at boot: **nrfd** (NF registry),
+Ten NFs can persist their long-lived runtime state in a file and reload it at boot. For all
+but udrd it is a full-store JSON snapshot, rewritten on every mutation; udrd appends each
+change to a log (#2978, see [UDR](./udr.md)), as udmd does with its own state file.
+They are: **nrfd** (NF registry),
 **nssfd** (NSSAI-availability subscriptions and data), **nsacfd** (admission
 counters), **udrd** (the non-subscriber resource trees), **nefd** (TS 29.122
 monitoring subscriptions and device-triggering transactions) and **nwdafd**
@@ -208,10 +210,10 @@ refusing one written by a *newer* build. Restoring only the members an older bui
 then rewriting the file would discard the rest — the same data loss the table below
 guards against, reached by downgrade instead of by corruption.
 
-They share one implementation (`nextgcore-core`'s `state_store`), which
-distinguishes three cases:
+The snapshots share one implementation (`nextgcore-core`'s `state_store`), and the logs
+another (`state_log`). Both distinguish three cases:
 
-| snapshot file | meaning | behaviour |
+| state file | meaning | behaviour |
 |---|---|---|
 | absent | first boot, or persistence disabled | start empty, persisting enabled |
 | present, valid | normal restart | state restored, persisting enabled |

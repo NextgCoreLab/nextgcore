@@ -84,7 +84,7 @@
 //! subscription is still served. Without a state file all of it is memory-only, as
 //! before.
 //!
-//! The file is an append-only log (#1896, [`crate::state_log`]): a write appends
+//! The file is an append-only log (#1896, [`nextgcore_core::state_log`]): a write appends
 //! only the records it names (`Rec`: one SDM subscription, one SUPI's leg, queue
 //! or told am-data) as one checksummed line, `fdatasync`ed before the answer, and
 //! the log is compacted once it outgrows twice its live size. A write therefore
@@ -249,8 +249,8 @@ static TOLD: Mutex<Option<HashMap<String, Told>>> = Mutex::new(None);
 /// Test lock: `crate::test_support::CONTEXT_GUARD`.
 static STATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The state log (#1896, [`crate::state_log`]), `None` for memory-only.
-static STATE_LOG: Mutex<Option<Arc<Mutex<crate::state_log::StateLog>>>> = Mutex::new(None);
+/// The state log (#1896, [`nextgcore_core::state_log`]), `None` for memory-only.
+static STATE_LOG: Mutex<Option<Arc<Mutex<nextgcore_core::state_log::StateLog>>>> = Mutex::new(None);
 
 /// Bumped by a (simulated) restart: a worker of an older generation stops without
 /// touching state.
@@ -613,7 +613,7 @@ pub(crate) async fn persist_locked(
 /// the SDM subscriptions, the legs, the queues and the `Told` am-data. Each
 /// restored queue's worker is started. A damaged log is an error and nothing is
 /// restored (the caller fails the start, and the file is kept); a torn last write
-/// is cut off ([`crate::state_log`]). A #1836 snapshot at `path` is restored and
+/// is cut off ([`nextgcore_core::state_log`]). A #1836 snapshot at `path` is restored and
 /// migrated: the file is rewritten as a log. A log holding more operations than
 /// twice its live records is compacted, so the next load stays bounded. Call after
 /// `udm_context_init`.
@@ -622,18 +622,19 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
     let (log, snap, compact) = match path {
         None => (None, Snapshot::default(), false),
         Some(path) => {
-            let (log, opened) =
-                tokio::task::spawn_blocking(move || crate::state_log::StateLog::open(&path))
-                    .await
-                    .map_err(|e| format!("state log open task: {e}"))??;
+            let (log, opened) = tokio::task::spawn_blocking(move || {
+                nextgcore_core::state_log::StateLog::open(&path)
+            })
+            .await
+            .map_err(|e| format!("state log open task: {e}"))??;
             match opened {
-                crate::state_log::Opened::Legacy(doc) => {
+                nextgcore_core::state_log::Opened::Legacy(doc) => {
                     let snap: Snapshot = serde_json::from_value(doc)
                         .map_err(|e| format!("state file does not hold a UDM snapshot: {e}"))?;
                     log::info!("UDM state file holds a #1836 snapshot: migrated to the log");
                     (Some(log), snap, true)
                 }
-                crate::state_log::Opened::Log { ops, .. } => {
+                nextgcore_core::state_log::Opened::Log { ops, .. } => {
                     let count = ops.len();
                     let snap = replay(ops)?;
                     let live = snap.sdm_subscriptions.len()
@@ -3803,9 +3804,12 @@ mod tests {
         let before_crash = lock(&QUEUES).as_ref().and_then(|m| m.get(supi).cloned());
         crash().await;
         // What the log holds, as the next start replays it.
-        let ops = match crate::state_log::StateLog::open(&path).expect("opens").1 {
-            crate::state_log::Opened::Log { ops, .. } => ops,
-            crate::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
+        let ops = match nextgcore_core::state_log::StateLog::open(&path)
+            .expect("opens")
+            .1
+        {
+            nextgcore_core::state_log::Opened::Log { ops, .. } => ops,
+            nextgcore_core::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
         };
         let mine: Vec<&Value> = ops.iter().filter(|op| op["k"] == supi).collect();
         let persisted = replay(ops.clone()).expect("replays");
@@ -3927,9 +3931,12 @@ mod tests {
         }
         wait_idle().await;
 
-        let persisted = match crate::state_log::StateLog::open(&path).expect("opens").1 {
-            crate::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
-            crate::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
+        let persisted = match nextgcore_core::state_log::StateLog::open(&path)
+            .expect("opens")
+            .1
+        {
+            nextgcore_core::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
+            nextgcore_core::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
         };
         assert!(persisted.queues.contains_key(supi), "the queue");
         assert!(
@@ -4020,9 +4027,12 @@ mod tests {
         udm_self().read().expect("ctx").ue_remove_all();
         wait_idle().await;
 
-        let persisted = match crate::state_log::StateLog::open(&path).expect("opens").1 {
-            crate::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
-            crate::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
+        let persisted = match nextgcore_core::state_log::StateLog::open(&path)
+            .expect("opens")
+            .1
+        {
+            nextgcore_core::state_log::Opened::Log { ops, .. } => replay(ops).expect("replays"),
+            nextgcore_core::state_log::Opened::Legacy(_) => panic!("rewritten as a log"),
         };
         assert_eq!(
             persisted.legs.get(supi).map(|l| l.token.as_str()),
