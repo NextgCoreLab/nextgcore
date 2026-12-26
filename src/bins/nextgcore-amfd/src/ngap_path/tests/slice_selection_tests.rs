@@ -17,7 +17,7 @@ pub(super) type Query = std::collections::HashMap<String, serde_json::Value>;
 /// released one with its cause, and each count at the NSACF as `updateFlag` and SST. Of each
 /// SM context the `dnn` too, and of each SDM subscription its body.
 #[derive(Default)]
-struct Asked {
+pub(super) struct Asked {
     selections: Vec<Query>,
     session_slices: Vec<serde_json::Value>,
     session_dnns: Vec<Option<String>>,
@@ -38,7 +38,7 @@ fn am_data_of(nssai: &serde_json::Value) -> serde_json::Value {
 
 /// A stand-in for every NF a registration and a session need. Its UDM answers `nssai` as the
 /// subscribed slices, and its NSSF `nssf`, or 503 with none.
-async fn stand_in(
+pub(super) async fn stand_in(
     nssai: serde_json::Value,
     nssf: Option<serde_json::Value>,
 ) -> (
@@ -156,10 +156,10 @@ async fn stand_in_with(
 }
 
 /// Points the AMF's NSSF and NSACF calls at a stand-in while held, under `SmfEnvGuard`.
-struct NssfEnv;
+pub(super) struct NssfEnv;
 
 impl NssfEnv {
-    fn set(port: u16) -> Self {
+    pub(super) fn set(port: u16) -> Self {
         std::env::set_var("NSSF_SBI_ADDR", "127.0.0.1");
         std::env::set_var("NSSF_SBI_PORT", port.to_string());
         std::env::set_var("NSACF_SBI_ADDR", "127.0.0.1");

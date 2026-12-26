@@ -486,6 +486,7 @@ struct AmPolicyAssociation {
     id: String,
     pcf: (String, u16),
     token: String,
+    policy: Box<crate::am_policy::AmPolicy>,
 }
 
 struct Admission {
@@ -550,6 +551,20 @@ async fn endpoint(
         .unwrap_or_else(|_| ("127.0.0.1".to_string(), 7777))
 }
 
+/// The NG-RAN node gets the RFSP index and the UE-AMBR in use, which are not the ones it has.
+fn queue_ue_context_modification(amf_ue_ngap_id: u64) {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.ue_ambr_modification_add(amf_ue_ngap_id);
+}
+
+/// What a completion has to know of the emergency services.
+struct Emergency {
+    dnn: String,
+    /// The registration is, or updates, one for emergency services.
+    registered: bool,
+}
+
 /// The calls that complete the registration of `ue`, a copy of its record (TS 23.502
 /// §4.2.2.2.2 steps 14a to 14c and 16, §4.2.11.2). It ends by `deadline`, and says what it
 /// did at the peers also when a call failed.
@@ -557,14 +572,14 @@ async fn complete_at_peers(
     mut ue: Box<UeNasContext>,
     supi: String,
     udm: Option<(String, u16)>,
-    emergency_dnn: String,
+    emergency: Emergency,
     deadline: Instant,
 ) -> Completed {
     let mut done = Completed::nothing(supi);
     done.access_type = nsac_access_type(ue.amf_ue.access_type);
     if Instant::now() < deadline {
         done.outcome =
-            make_completion_calls(&mut done, &mut ue, udm, &emergency_dnn, deadline.into()).await;
+            make_completion_calls(&mut done, &mut ue, udm, &emergency, deadline.into()).await;
     }
     done
 }
@@ -595,7 +610,7 @@ async fn make_completion_calls(
     done: &mut Completed,
     ue: &mut UeNasContext,
     udm: Option<(String, u16)>,
-    emergency_dnn: &str,
+    emergency: &Emergency,
     until: tokio::time::Instant,
 ) -> std::result::Result<Admission, GmmCause> {
     let supi = done.supi.clone();
@@ -669,7 +684,7 @@ async fn make_completion_calls(
 
     with_priority(
         priority,
-        complete_with_subscription(done, ue, am_data, emergency_dnn, &served, until),
+        complete_with_subscription(done, ue, am_data, emergency, &served, until),
     )
     .await
 }
@@ -679,7 +694,7 @@ async fn complete_with_subscription(
     done: &mut Completed,
     ue: &mut UeNasContext,
     am_data: crate::sbi_path::AmDataResponse,
-    emergency_dnn: &str,
+    emergency: &Emergency,
     served: &crate::context::UecmGuami,
     until: tokio::time::Instant,
 ) -> std::result::Result<Admission, GmmCause> {
@@ -696,29 +711,39 @@ async fn complete_with_subscription(
         }
     }
 
-    // 3) Npcf_AMPolicyControl_Create
-    #[cfg(test)]
-    crate::test_support::assert_pcf_env_lock_held();
-    let pcf = endpoint(until, crate::sbi_path::SbiServiceType::NpcfAmPolicyControl).await;
-    // #1518: the association's own token for its notificationUri.
-    let token = crate::sbi_path::new_callback_token();
-    let id = within(
-        until,
-        crate::sbi_path::call_pcf_am_policy_create(
-            &pcf.0,
-            pcf.1,
+    // 3) Npcf_AMPolicyControl_Create. TS 29.507 §4.2.2.1: "it does not apply for Emergency
+    // Registered UEs".
+    if !emergency.registered {
+        #[cfg(test)]
+        crate::test_support::assert_pcf_env_lock_held();
+        let pcf = endpoint(until, crate::sbi_path::SbiServiceType::NpcfAmPolicyControl).await;
+        // #1518: the association's own token for its notificationUri.
+        let token = crate::sbi_path::new_callback_token();
+        let request = crate::am_policy::create_request(
+            &ue.amf_ue,
             &supi,
-            &serving_mcc,
-            &serving_mnc,
-            &token,
-        ),
-    )
-    .await
-    .map_err(|e| {
-        log::error!("[{supi}] Npcf_AMPolicyControl_Create failed: {e}");
-        gmm_cause_from_sbi_error(&e)
-    })?;
-    done.am_policy = Some(AmPolicyAssociation { id, pcf, token });
+            &am_data,
+            (&serving_mcc, &serving_mnc),
+            served,
+            &crate::sbi_path::am_policy_notification_uri(&supi, Some(&token)),
+        );
+        let (id, answer) = within(
+            until,
+            crate::sbi_path::call_pcf_am_policy_create(&pcf.0, pcf.1, &request),
+        )
+        .await
+        .map_err(|e| {
+            log::error!("Npcf_AMPolicyControl_Create failed: {e}");
+            gmm_cause_from_sbi_error(&e)
+        })?;
+        let policy = crate::am_policy::AmPolicy::of_answer(&answer, &ue.amf_ue.nr_tai);
+        done.am_policy = Some(AmPolicyAssociation {
+            id,
+            pcf,
+            token,
+            policy: Box::new(policy),
+        });
+    }
     // The UE policy association is created after the Registration Accept
     // ([`NgapServer::create_ue_policy_association`], #91).
 
@@ -742,7 +767,7 @@ async fn complete_with_subscription(
         serving_network: serde_json::json!({ "mcc": serving_mcc, "mnc": serving_mnc }),
     };
     let sessions =
-        context_transfer::take_over_sessions(ue, &allowed, emergency_dnn, &serving, until).await;
+        context_transfer::take_over_sessions(ue, &allowed, &emergency.dnn, &serving, until).await;
     Ok(Admission {
         am_data,
         smf_select_data: ue.amf_ue.smf_select_data.take(),
@@ -1076,13 +1101,16 @@ impl NgapServer {
             },
         );
         let udm = self.pinned_udm();
-        let emergency_dnn = self.emergency.emergency_dnn().to_string();
+        let emergency = Emergency {
+            dnn: self.emergency.emergency_dnn().to_string(),
+            registered: self.is_emergency_registered(amf_ue_ngap_id, copy.amf_ue.registration_type),
+        };
         self.begin_step(
             amf_ue_ngap_id,
             StepKind::Completion,
             move |deadline| async move {
                 StepResult::Completion(Box::new(
-                    complete_at_peers(copy, supi, udm, emergency_dnn, deadline).await,
+                    complete_at_peers(copy, supi, udm, emergency, deadline).await,
                 ))
             },
         );
@@ -1160,6 +1188,7 @@ impl NgapServer {
         else {
             return Ok(());
         };
+        let gnb_has = crate::am_policy::for_gnb(&state.amf_ue);
         if let UecmRegistration::Yes { token, guami } = uecm {
             state.amf_ue.uecm_dereg_token = token;
             state.amf_ue.uecm_guami = Some(guami);
@@ -1178,7 +1207,14 @@ impl NgapServer {
         }
         // One of the registration before stands.
         state.sdm_subscription_due = state.sdm_subscription_id.is_none();
-        if let Some(AmPolicyAssociation { id, pcf, token }) = am_policy {
+        if let Some(AmPolicyAssociation {
+            id,
+            pcf,
+            token,
+            policy,
+        }) = am_policy
+        {
+            state.amf_ue.am_policy = Some(policy);
             let held = &mut state.amf_ue.policy_association;
             held.id = Some(id.clone());
             held.notify_token = Some(token);
@@ -1250,6 +1286,7 @@ impl NgapServer {
         // #1776 review: the subscribed value replaced the RedCap cap the Registration
         // Request set; a RedCap UE stays capped.
         state.amf_ue.cap_ue_ambr_for_redcap();
+        crate::am_policy::enforce_ue_ambr(&mut state.amf_ue);
 
         // GPSI (UDM am-data `gpsis`, TS 29.503 §5.2.2.2.1) — the UE's external
         // identity, conveyed onward on N11 (issue #205). Assigned unconditionally
@@ -1272,6 +1309,15 @@ impl NgapServer {
         state.amf_ue.next_guti.amf_set_id = own_amf_id.set;
         state.amf_ue.next_guti.amf_pointer = own_amf_id.pointer;
 
+        if state.initial_context_setup_request_sent
+            && gnb_has != crate::am_policy::for_gnb(&state.amf_ue)
+        {
+            queue_ue_context_modification(amf_ue_ngap_id);
+        }
+        if !self.is_emergency_registered(amf_ue_ngap_id, state.amf_ue.registration_type) {
+            // The UE was registered for emergency services before.
+            self.emergency.release_emergency(amf_ue_ngap_id);
+        }
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
         match sessions {
             Some(sessions) => self.adopt_sessions(amf_ue_ngap_id, sessions),
@@ -1350,6 +1396,57 @@ impl NgapServer {
             let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm).await;
             end_replaced_sdm_subscription(&udm, &supi, &id).await;
         });
+    }
+
+    /// Whether a UE whose latest registration is of type `kind` is registered for emergency
+    /// services. An update leaves it so; an initial registration does not.
+    pub(super) fn is_emergency_registered(&self, amf_ue_ngap_id: u64, kind: u8) -> bool {
+        use gmm_build::registration_type::{EMERGENCY, INITIAL};
+        let held = || self.emergency.emergency_context(amf_ue_ngap_id).is_some();
+        kind == EMERGENCY || (kind != INITIAL && held())
+    }
+
+    /// End the policy associations that a UE has from a normal registration, when it is
+    /// registered for emergency services now. An AM policy association "only applies for
+    /// normally registered UEs" (TS 29.507 §4.2.2.1), and "AM and UE policy for the UE are
+    /// not required for Emergency Registration" (TS 23.502 §4.12.2.3).
+    pub(super) fn end_policies_of_emergency_registered(&mut self, amf_ue_ngap_id: u64) {
+        let kind = self
+            .ue_auth_state
+            .with_mut(amf_ue_ngap_id, |s| s.amf_ue.registration_type);
+        if !kind.is_some_and(|kind| self.is_emergency_registered(amf_ue_ngap_id, kind)) {
+            return;
+        }
+        let ended = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            let before = crate::am_policy::for_gnb(&s.amf_ue);
+            let am = s.policy_association_id.take();
+            let am = am.map(|id| (PolicyKind::Am, id, s.amf_ue.policy_association.pcf.take()));
+            let ue = s.ue_policy_association_id.take();
+            let ue = ue.map(|id| {
+                (
+                    PolicyKind::Ue,
+                    id,
+                    s.amf_ue.ue_policy_association.pcf.take(),
+                )
+            });
+            s.amf_ue.pcf_am_policy_clear();
+            s.amf_ue.pcf_ue_policy_clear();
+            // Else the INITIAL CONTEXT SETUP REQUEST that follows has the values.
+            let tell_gnb = s.initial_context_setup_request_sent
+                && before != crate::am_policy::for_gnb(&s.amf_ue);
+            (am.into_iter().chain(ue), s.sbi_priority(), tell_gnb)
+        });
+        let Some((ended, priority, tell_gnb)) = ended else {
+            return;
+        };
+        for (kind, id, pcf) in ended {
+            let _cleanup = spawn_policy_end(kind, id, pcf, priority);
+            #[cfg(test)]
+            self.cleanups.extend(_cleanup);
+        }
+        if tell_gnb {
+            queue_ue_context_modification(amf_ue_ngap_id);
+        }
     }
 
     /// Delete a policy association at the PCF that holds it, off the NGAP task.

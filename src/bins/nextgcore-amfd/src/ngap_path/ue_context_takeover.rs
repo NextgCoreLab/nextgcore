@@ -505,14 +505,17 @@ impl NgapServer {
                 })
                 .await
                 {
-                    Ok(()) => adopt.then_some(crate::sbi_offload::SbiOutcome::PolicyTokenAdopted(
-                        PolicyTokenAnswer {
-                            supi,
-                            kind: PolicyKind::Am,
-                            pol_asso_id,
-                            token,
-                        },
-                    )),
+                    Ok(answer) => {
+                        crate::am_policy::take_answer(&supi, &pol_asso_id, &answer);
+                        adopt.then_some(crate::sbi_offload::SbiOutcome::PolicyTokenAdopted(
+                            PolicyTokenAnswer {
+                                supi,
+                                kind: PolicyKind::Am,
+                                pol_asso_id,
+                                token,
+                            },
+                        ))
+                    }
                     Err(e) => {
                         log::warn!(
                             "UE {amf_ue_ngap_id}: AM policy association {pol_asso_id} not \

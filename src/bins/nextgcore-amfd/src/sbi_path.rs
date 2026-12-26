@@ -5618,28 +5618,27 @@ pub async fn call_udm_sdm_subscribe(
     Ok((sub_id, answered_at(udm, &response)))
 }
 
+/// The JSON body of `response`, null without a valid one.
+fn json_of(response: &SbiResponse) -> serde_json::Value {
+    let content = response.http.content.as_deref();
+    content
+        .and_then(|c| serde_json::from_str(c).ok())
+        .unwrap_or_default()
+}
+
 /// Npcf_AMPolicyControl_Create: POST /npcf-am-policy-control/v1/policies
-/// (TS 29.507 4.2.2.2). Returns the policy association ID.
+/// (TS 29.507 §4.2.2.1). Returns the policy association ID and the PCF's
+/// `PolicyAssociation`.
 pub async fn call_pcf_am_policy_create(
     pcf_host: &str,
     pcf_port: u16,
-    supi: &str,
-    serving_plmn_mcc: &str,
-    serving_plmn_mnc: &str,
-    // #1518: the token for the association's `notificationUri`.
-    notify_token: &str,
-) -> SbiResult<String> {
+    // The `PolicyAssociationRequest` ([`crate::am_policy::create_request`]).
+    request: &serde_json::Value,
+) -> SbiResult<(String, serde_json::Value)> {
     let client = peer_client(nextgcore_sbi::types::NfType::Pcf, pcf_host, pcf_port);
 
-    let body = serde_json::json!({
-        "notificationUri": am_policy_notification_uri(supi, Some(notify_token)),
-        "supi": supi,
-        "servingPlmn": { "mcc": serving_plmn_mcc, "mnc": serving_plmn_mnc },
-        "suppFeat": ""
-    });
-
     let response = client
-        .post_json("/npcf-am-policy-control/v1/policies", &body)
+        .post_json("/npcf-am-policy-control/v1/policies", request)
         .await
         .map_err(|e| SbiError::RequestFailed(format!("AM policy create failed: {e}")))?;
 
@@ -5661,8 +5660,8 @@ pub async fn call_pcf_am_policy_create(
         })
         .unwrap_or_else(|| "1".to_string());
 
-    log::info!("[{supi}] Npcf_AMPolicyControl_Create OK (polAssoId={assoc_id})");
-    Ok(assoc_id)
+    log::info!("Npcf_AMPolicyControl_Create OK (polAssoId={assoc_id})");
+    Ok((assoc_id, json_of(&response)))
 }
 
 /// Wave-6 E7 kill-switch for the UE Policy Association at registration:
@@ -5839,21 +5838,32 @@ pub async fn call_pcf_am_policy_update_serving_amf(
     pol_asso_id: &str,
     notification_uri: &str,
     guami: &serde_json::Value,
-) -> SbiResult<()> {
-    let client = peer_client(nextgcore_sbi::types::NfType::Pcf, pcf_host, pcf_port);
+) -> SbiResult<serde_json::Value> {
     let body = serde_json::json!({ "notificationUri": notification_uri, "guami": guami });
+    call_pcf_am_policy_update(pcf_host, pcf_port, pol_asso_id, &body).await
+}
+
+/// Npcf_AMPolicyControl_Update (TS 29.507 §4.2.3) with the `PolicyAssociationUpdateRequest`
+/// `changes`. The answer is the PCF's `PolicyUpdate`.
+pub(crate) async fn call_pcf_am_policy_update(
+    pcf_host: &str,
+    pcf_port: u16,
+    pol_asso_id: &str,
+    changes: &serde_json::Value,
+) -> SbiResult<serde_json::Value> {
+    let client = peer_client(nextgcore_sbi::types::NfType::Pcf, pcf_host, pcf_port);
     let response = client
         .post_json(
             &format!("/npcf-am-policy-control/v1/policies/{pol_asso_id}/update"),
-            &body,
+            changes,
         )
         .await
         .map_err(|e| SbiError::RequestFailed(format!("AM policy update failed: {e}")))?;
     if !response.is_success() {
         return Err(peer_status("AM policy update", &response));
     }
-    log::info!("Npcf_AMPolicyControl_Update OK (polAssoId={pol_asso_id}): new serving AMF");
-    Ok(())
+    log::info!("Npcf_AMPolicyControl_Update OK (polAssoId={pol_asso_id})");
+    Ok(json_of(&response))
 }
 
 /// Npcf_UEPolicyControl_Update toward a new serving AMF (#1210): POST
@@ -9732,7 +9742,7 @@ mod body_cap_tests {
         let cap = MAX_PCF_RESPONSE_BODY;
         let guami = serde_json::json!({});
         assert_capped_at("AM policy create", &len, cap, || async {
-            s(call_pcf_am_policy_create("127.0.0.1", port, "imsi-1674", "001", "01", "t").await)
+            s(call_pcf_am_policy_create("127.0.0.1", port, &serde_json::json!({})).await)
         })
         .await;
         assert_capped_at("UE policy create", &len, cap, || async {

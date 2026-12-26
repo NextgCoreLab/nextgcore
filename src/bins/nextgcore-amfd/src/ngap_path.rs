@@ -1638,6 +1638,9 @@ pub struct UeNasContext {
     /// says: the UE answered a page (TS 33.501 §6.12.3), or was taken over from another AMF
     /// (TS 23.501 §5.21.2.3).
     guti_reallocation_owed: bool,
+    /// The UE does not know the service area restriction in use: a Configuration Update
+    /// Command tells it (TS 23.501 §5.3.4.1.2).
+    service_area_owed: bool,
     /// The UE's pending 5G-GUTI was seen in clear: it is not given to the UE again
     /// (TS 33.501 §6.12.3).
     pending_guti_in_clear: bool,
@@ -1992,13 +1995,17 @@ impl UeNasContext {
         self.sdm_subscription_id.as_deref()
     }
 
+    /// Whether `pol_asso_id` is the UE's AM policy association.
+    pub(crate) fn holds_am_policy_association(&self, pol_asso_id: &str) -> bool {
+        self.policy_association_id.as_deref() == Some(pol_asso_id)
+            || self.amf_ue.policy_association.id.as_deref() == Some(pol_asso_id)
+    }
+
     /// #1247: forget the AM policy association `pol_asso_id` after the PCF terminated it
     /// (TS 29.507 §4.2.4.3), in both places it is held. False when the UE holds another
     /// association, or none.
     pub(crate) fn forget_am_policy_association(&mut self, pol_asso_id: &str) -> bool {
-        if self.policy_association_id.as_deref() != Some(pol_asso_id)
-            && self.amf_ue.policy_association.id.as_deref() != Some(pol_asso_id)
-        {
+        if !self.holds_am_policy_association(pol_asso_id) {
             return false;
         }
         self.policy_association_id = None;
@@ -2342,6 +2349,7 @@ impl UeNasContext {
             taken_over: false,
             peers_stale: false,
             guti_reallocation_owed: false,
+            service_area_owed: false,
             pending_guti_in_clear: false,
             location_evaluated: None,
             secure_exchange: false,
@@ -3899,6 +3907,7 @@ impl NgapServer {
         // Send the UE Context Modifications the Nudm_SDM notify handler queued for
         // a changed subscribed UE-AMBR (#1776, TS 23.502 §4.5.1). Dormant when none.
         self.process_ue_ambr_modifications().await;
+        self.process_service_area_updates().await;
         self.process_waiting_as_keys().await;
         self.process_location_reporting().await;
     }
@@ -6295,11 +6304,11 @@ impl NgapServer {
                         state.amf_ue.current_guti.tmsi
                     );
                 });
-                // A new 5G-GUTI that waited for this procedure first.
+                // A new 5G-GUTI or service area that waited for this procedure first.
                 if self
                     .ue_auth_state
                     .get(ul_nas.amf_ue_ngap_id)
-                    .is_some_and(|s| s.guti_reallocation_owed)
+                    .is_some_and(|s| s.has_update_owed())
                 {
                     self.reallocate_guti_via_configuration_update(
                         association_id,
@@ -6372,11 +6381,11 @@ impl NgapServer {
                         );
                     }
                 });
-                // A new 5G-GUTI that waited for this procedure first.
+                // A new 5G-GUTI or service area that waited for this procedure first.
                 if self
                     .ue_auth_state
                     .get(ul_nas.amf_ue_ngap_id)
-                    .is_some_and(|s| s.guti_reallocation_owed)
+                    .is_some_and(|s| s.has_update_owed())
                 {
                     self.reallocate_guti_via_configuration_update(
                         association_id,
@@ -9423,6 +9432,7 @@ impl NgapServer {
                 &kgnb,
                 Some(protected),
                 ue_ambr,
+                crate::am_policy::rfsp(&state.amf_ue),
                 sessions,
             )
         };
@@ -9549,6 +9559,7 @@ impl NgapServer {
         {
             return Ok(());
         }
+        self.end_policies_of_emergency_registered(amf_ue_ngap_id);
         let Some(mut state) = self.ue_auth_state.remove(amf_ue_ngap_id) else {
             return Ok(());
         };
@@ -9767,6 +9778,8 @@ impl NgapServer {
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return Ok(());
         };
+        // The Accept has the service area restriction in use.
+        state.service_area_owed = false;
         // #570: the UE radio capability ID, or its deletion indication, for a UE that
         // set the RACS bit (TS 24.501 §5.5.1.2.4). T3550 is armed below in every case.
         let racs_ies = crate::racs::nas_ies_for(
@@ -10064,6 +10077,7 @@ impl NgapServer {
                 &kgnb,
                 Some(&protected),
                 ue_ambr,
+                crate::am_policy::rfsp(&state.amf_ue),
                 &sessions,
             )
         };
@@ -10247,6 +10261,10 @@ impl NgapServer {
                  Registration Accept has egressed; the PCF would deliver URSP first (#91)"
             );
             return UePolicyCreate::Skipped("Registration Accept not yet sent");
+        }
+        // TS 23.502 §4.12.2.3: not required for an Emergency Registration.
+        if self.is_emergency_registered(amf_ue_ngap_id, state.amf_ue.registration_type) {
+            return UePolicyCreate::Skipped("registered for emergency services");
         }
         let Some(supi) = state.amf_ue.supi.clone() else {
             return UePolicyCreate::Skipped("no SUPI");
@@ -11560,6 +11578,7 @@ impl NgapServer {
                 &kgnb,
                 Some(&protected),
                 ue_ambr,
+                crate::am_policy::rfsp(&state.amf_ue),
                 &sessions,
             )
         };
@@ -12272,6 +12291,9 @@ impl NgapServer {
     /// `AMF_GUTI_REALLOCATION` is set. While another NAS procedure waits for the UE's
     /// answer it stays owed: `retx` is the one retransmission slot, and the end of a
     /// registration or a configuration update calls again.
+    ///
+    /// The command also tells the UE a service area that it does not know yet
+    /// (`service_area_owed`), alone when no 5G-GUTI is owed.
     async fn reallocate_guti_via_configuration_update(
         &mut self,
         association_id: u64,
@@ -12279,7 +12301,7 @@ impl NgapServer {
         ran_ue_ngap_id: u32,
     ) -> Result<()> {
         let due = self.ue_auth_state.get(amf_ue_ngap_id).is_some_and(|s| {
-            s.retx.is_none() && (s.guti_reallocation_owed || guti_reallocation_enabled())
+            s.retx.is_none() && (s.has_update_owed() || guti_reallocation_enabled())
         });
         if !due {
             return Ok(());
@@ -12306,8 +12328,8 @@ impl NgapServer {
             },
         );
         log::info!(
-            "Configuration Update Command sent to UE {amf_ue_ngap_id}: 5G-GUTI reallocation, \
-             T3555 armed"
+            "Configuration Update Command sent to UE {amf_ue_ngap_id} (5G-GUTI, service \
+             area), T3555 armed"
         );
         Ok(())
     }
@@ -12909,13 +12931,18 @@ impl NgapServer {
             }
             // A fresh 5G-TMSI, kept in next_guti until the UE acknowledges: the old GUTI
             // stays current meanwhile, so a UE that never answers is still addressable.
-            state.prepare_new_guti(&served);
+            let service_area = std::mem::take(&mut state.service_area_owed);
+            if state.guti_reallocation_owed || !service_area {
+                state.prepare_new_guti(&served);
+            }
             let param = crate::gmm_build::ConfigurationUpdateCommandParam {
                 // Acknowledgement requested: without it there is no COMPLETE, so the
                 // AMF could never know whether the UE adopted the new identity.
                 acknowledgement_requested: true,
                 registration_requested: false,
-                guti: true,
+                // The COMPLETE makes a pending 5G-GUTI the valid one, so it goes along.
+                guti: state.guti_is_pending(),
+                service_area,
                 ..Default::default()
             };
             gmm_build::build_configuration_update_command(&state.amf_ue, &param)
@@ -15431,10 +15458,17 @@ impl NgapServer {
             return Ok(());
         }
         let ue_ambr = (state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink);
+        let rfsp = crate::am_policy::rfsp(&state.amf_ue);
+        if ue_ambr == (0, 0) && rfsp.is_none() {
+            return Ok(()); // There is no value that takes one back.
+        }
         let pdu = crate::ngap_asn1::build_ue_context_modification_request_asn1(
             amf_ue_ngap_id,
             state.ran_ue_ngap_id,
-            &crate::ngap_asn1::UeContextChange::UeAmbr(ue_ambr.0, ue_ambr.1),
+            &crate::ngap_asn1::UeContextChange::Subscriber {
+                ue_ambr: Some(ue_ambr).filter(|(dl, ul)| *dl > 0 || *ul > 0),
+                rfsp,
+            },
         )
         .ok_or_else(|| anyhow::anyhow!("the UE Context Modification Request did not encode"))?;
         self.send_to_association(state.association_id, &pdu).await?;
@@ -15442,11 +15476,45 @@ impl NgapServer {
             .with_mut(amf_ue_ngap_id, |s| s.as_rekeying.modification_sent());
         log::info!(
             "UE {amf_ue_ngap_id}: UE Context Modification Request sent with UE-AMBR \
-             DL {} / UL {} bps (TS 38.413 §8.3.4)",
+             DL {} / UL {} bps, RFSP index {rfsp:?} (TS 38.413 §8.3.4)",
             ue_ambr.0,
             ue_ambr.1
         );
         Ok(())
+    }
+
+    /// Tell each UE whose service area restriction in use changed the new one (TS 23.501
+    /// §5.3.4.1.2): "For the UE in CM-CONNECTED state the AMF updates the UE [...]
+    /// immediately", and another one when it is connected and set up again.
+    async fn process_service_area_updates(&mut self) {
+        let pending = {
+            let ctx = crate::context::amf_self();
+            let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+            guard.service_area_update_drain()
+        };
+        for amf_ue_ngap_id in pending {
+            let id = self.ue_id_now(amf_ue_ngap_id);
+            let connected = self
+                .ue_auth_state
+                .with_mut(id, |s| {
+                    s.service_area_owed = true;
+                    let is_set_up = !s.is_cm_idle()
+                        && s.is_bound()
+                        && s.registered
+                        && s.initial_context_setup_response_received;
+                    is_set_up.then_some((s.association_id, s.ran_ue_ngap_id))
+                })
+                .flatten();
+            let Some((association_id, ran_ue_ngap_id)) = connected else {
+                continue;
+            };
+            if let Err(e) = self
+                .reallocate_guti_via_configuration_update(association_id, id, ran_ue_ngap_id)
+                .await
+            {
+                log::warn!("UE {id}: the new service area restriction was not sent: {e}");
+            }
+        }
     }
 
     /// #1776: the NG-RAN node's UE CONTEXT MODIFICATION RESPONSE or FAILURE
@@ -16780,9 +16848,13 @@ impl NgapServer {
                 Some(then) => crate::context::LocationChange::between(then, &now),
             };
             state.location_evaluated = Some(now.clone());
-            evaluated = Some((state.amf_ue.clone(), change, now));
+            let report = crate::am_policy::observe(&mut state.amf_ue);
+            evaluated = Some((state.amf_ue.clone(), change, now, report));
         });
-        if let Some((amf_ue, change, now)) = evaluated {
+        if let Some((amf_ue, change, now, report)) = evaluated {
+            if let Some(report) = report {
+                crate::am_policy::spawn_report(&amf_ue, report);
+            }
             crate::namf_server::fire_location_change_report(&amf_ue, change, &now);
         }
     }
@@ -21574,9 +21646,12 @@ impl NgapServer {
             amf_ue_ngap_id: required.amf_ue_ngap_id,
             handover_type: required.handover_type,
             cause: required.cause,
-            ue_ambr: crate::ngap_types::UeAmbrInfo {
-                dl: state.amf_ue.ue_ambr.downlink.max(1),
-                ul: state.amf_ue.ue_ambr.uplink.max(1),
+            ue_ambr: match (state.amf_ue.ue_ambr.downlink, state.amf_ue.ue_ambr.uplink) {
+                (0, 0) => crate::ngap_types::UeAmbrInfo {
+                    dl: crate::ngap_asn1::NO_UE_AMBR.0,
+                    ul: crate::ngap_asn1::NO_UE_AMBR.1,
+                },
+                (dl, ul) => crate::ngap_types::UeAmbrInfo { dl, ul },
             },
             ue_security_capabilities: ue_caps_to_ngap_for_ue(&state.amf_ue),
             security_context: crate::ngap_types::SecurityContext {
@@ -24265,7 +24340,7 @@ impl NgapServer {
         if let Some(ran_ue_ngap_id) = self
             .ue_auth_state
             .get(amf_ue_ngap_id)
-            .filter(|s| s.guti_reallocation_owed)
+            .filter(UeNasContext::has_update_owed)
             .map(|s| s.ran_ue_ngap_id)
         {
             self.reallocate_guti_via_configuration_update(
@@ -28927,6 +29002,8 @@ fn end_ng_connection(
 
 #[cfg(test)]
 mod tests {
+    /// #2832: the AM policy of the PCF.
+    mod am_policy_tests;
     /// #2805: what a UE is refused where it is.
     mod area_restriction_tests;
     /// #2810: the AS key after a new authentication on a live connection.
@@ -34130,6 +34207,7 @@ mod tests {
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
             None,
+            None,
             &[],
         )
         .expect("ics");
@@ -34142,6 +34220,7 @@ mod tests {
             &caps,
             &key,
             Some(&[0x7E, 0x00, 0x4E]),
+            None,
             None,
             &[crate::ngap_asn1::CxtReqSession {
                 pdu_session_id: 5,
@@ -35760,6 +35839,7 @@ mod tests {
     async fn the_pcfs_policy_notifications_are_served_and_a_termination_deletes() {
         let (_pcf, port, seen) = recording_nf().await;
         let _env = SmfEnvGuard::acquire(port).await;
+        let _queue = crate::test_support::UE_AMBR_MODIFICATION_LOCK.lock().await;
         set_pcf_env(port);
         let ngap = test_ngap_server().await;
         let (id, supi) = (12_470_001u64, "imsi-001010001247001");
@@ -38459,6 +38539,21 @@ mod tests {
         let g::InitiatingMessageValue::Id_HandoverResourceAllocation(request) = m.value else {
             panic!("not a HandoverRequest");
         };
+        // The UE has no UE-AMBR, and the IE is mandatory: no limit, and not the lowest one.
+        let ambr = request
+            .protocol_i_es
+            .0
+            .iter()
+            .find_map(|ie| match &ie.value {
+                g::HandoverRequestProtocolIEs_EntryValue::Id_UEAggregateMaximumBitRate(v) => {
+                    Some((
+                        v.ue_aggregate_maximum_bit_rate_dl.0,
+                        v.ue_aggregate_maximum_bit_rate_ul.0,
+                    ))
+                }
+                _ => None,
+            });
+        assert_eq!(ambr, Some(crate::ngap_asn1::NO_UE_AMBR));
         let slices: Vec<(u8, Vec<u8>, Option<Vec<u8>>)> = request
             .protocol_i_es
             .0
