@@ -1,19 +1,19 @@
-//! A reject on a connection with the secure exchange of NAS messages established, as the UE
-//! reads it: "no NAS signalling messages shall be processed" there that are not protected
-//! (#3473, TS 24.501 §4.4.4.2). The NAS messages are ciphered, with 5G-EA2.
+//! A reject, and a request of the authentication or the identification, on a connection with
+//! the secure exchange of NAS messages established, as the UE reads it: "no NAS signalling messages shall be processed" there that are not protected
+//! (#3473, #3486, TS 24.501 §4.4.4.2). The NAS messages are ciphered, with 5G-EA2.
 
 use super::authenticated_supi_tests::{
-    answers, as_suci, as_x, registered, At, Method, Subscriber, Y,
+    answers, as_suci, as_x, registered, At, Method, Subscriber, X, Y,
 };
 use super::connection_end_tests::{refused, rig, uplink};
-use super::eap_authentication_tests::Ausf;
+use super::eap_authentication_tests::{eap, eap_answer, fails, goes_on, Ausf, DATA};
 use super::integrity_failure_tests::{
     authentication_response, downlink_mac_verifies, protect_uplink, security_mode_complete_with,
     ue_reads,
 };
-use super::unconfirmed_identity_tests::{as_itself, Rig};
+use super::unconfirmed_identity_tests::{as_itself, naming, Rig};
 use super::*;
-use crate::gmm_build::registration_type::{INITIAL, MOBILITY_UPDATING};
+use crate::gmm_build::registration_type::{EMERGENCY, INITIAL, MOBILITY_UPDATING};
 
 const ASSOC: u64 = super::connection_end_tests::ASSOC;
 
@@ -171,12 +171,12 @@ async fn a_new_authentication_is_rejected_under_the_old_context_3473() {
         } else {
             gmm_build::build_authentication_reject()
         };
-        assert_eq!(ue_opens(&x.keys, &nas, 7, &what), reject, "{what}");
+        assert_eq!(ue_opens(&x.keys, &nas, 8, &what), reject, "{what}");
         assert!(released, "{what}");
-        // The COUNT is used, for the UE that stays registered.
+        // The COUNTs are used, for the UE that stays registered.
         let after = rig.server.ue_auth_state.get(x.id).map(|s| s.amf_ue);
         let after = after.map(|ue| (ue.knas_enc, ue.dl_count));
-        let stays = (kind != INITIAL).then_some((x.keys.knas_enc, 8));
+        let stays = (kind != INITIAL).then_some((x.keys.knas_enc, 9));
         assert_eq!(after, stays, "{what}");
     }
 }
@@ -202,4 +202,157 @@ async fn a_reject_before_the_secure_exchange_is_plain_3473() {
         .get(x.id)
         .map(|s| s.amf_ue.dl_count);
     assert_eq!(count, Some(7), "no COUNT is used");
+}
+
+/// The timer of the message that X has not answered runs out once.
+async fn sent_again(rig: &mut Rig, x: &Subscriber) {
+    rig.server.ue_auth_state.with_mut(x.id, |s| {
+        let retx = s.retx.as_mut().expect("a timer runs");
+        retx.deadline = Instant::now() - Duration::from_secs(1);
+    });
+    rig.server.process_nas_timers().await.expect("timers");
+}
+
+/// The AUTHENTICATION REQUESTs of both methods, the second one of EAP-AKA' too, and the
+/// AUTHENTICATION REJECT at the end. Each transmission has a NAS COUNT of its own (TS 24.501
+/// §4.4.3.1), and the UE, still registered, is reached with the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_authentication_is_under_the_current_context_3486() {
+    let mut rig = rig().await;
+    for (n, method) in (3510u32..).zip([Method::Aka, Method::Eap]) {
+        let what = format!("{method:?}");
+        let x = ciphering(&mut rig, n, At::Connected);
+        let _ausf = Ausf::of(&rig, vec![method.starts(), goes_on(8), fails(8)]).await;
+        from_x(&mut rig, &x, &as_suci(Y, MOBILITY_UPDATING), 5).await;
+        let (nas, _) = answer(&mut rig, &what);
+        let request = ue_opens(&x.keys, &nas, 7, &what);
+        assert_eq!(request[2], message_type::AUTHENTICATION_REQUEST, "{what}");
+        sent_again(&mut rig, &x).await;
+        let (nas, _) = answer(&mut rig, &what);
+        assert_eq!(ue_opens(&x.keys, &nas, 8, &what), request, "{what}");
+
+        let mut count = 9;
+        let last = if matches!(method, Method::Eap) {
+            from_x(&mut rig, &x, &method.response(), 6).await;
+            let (nas, _) = answer(&mut rig, &what);
+            let second = ue_opens(&x.keys, &nas, 9, &what);
+            assert_eq!(second[2], message_type::AUTHENTICATION_REQUEST, "{what}");
+            assert_ne!(second, request, "{what}");
+            sent_again(&mut rig, &x).await;
+            let (nas, _) = answer(&mut rig, &what);
+            assert_eq!(ue_opens(&x.keys, &nas, 10, &what), second, "{what}");
+            count = 11;
+            eap_answer(&eap(2, 8, &DATA))
+        } else {
+            let mut wrong = authentication_response();
+            *wrong.last_mut().expect("RES*") ^= 0xFF;
+            wrong
+        };
+        from_x(&mut rig, &x, &last, 7).await;
+        let (nas, _) = answer(&mut rig, &what);
+        let reject = ue_opens(&x.keys, &nas, count, &what);
+        assert_eq!(reject[2], message_type::AUTHENTICATION_REJECT, "{what}");
+        let after = rig
+            .server
+            .ue_auth_state
+            .get(x.id)
+            .map(|s| s.amf_ue.dl_count);
+        assert_eq!(after, Some(u32::from(count) + 1), "{what}");
+    }
+}
+
+/// The IDENTITY REQUEST for the SUCI, when the 5G-GUTI of the request is not known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_identification_is_under_the_current_context_3486() {
+    let mut rig = rig().await;
+    let x = ciphering(&mut rig, 3520, At::Connected);
+    from_x(&mut rig, &x, &naming(0x3486_0000), 5).await;
+    let request = [0x7E, 0, message_type::IDENTITY_REQUEST, 1];
+    let (nas, _) = answer(&mut rig, "first");
+    assert_eq!(ue_opens(&x.keys, &nas, 7, "first"), request);
+    sent_again(&mut rig, &x).await;
+    let (nas, _) = answer(&mut rig, "again");
+    assert_eq!(ue_opens(&x.keys, &nas, 8, "again"), request);
+}
+
+/// The AUTHENTICATION RESULT with the EAP-Failure, before an emergency registration goes on
+/// under the current context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_authentication_result_is_under_the_current_context_3486() {
+    let _policy = crate::emergency::emergency_policy_test_guard().await;
+    let mut rig = Rig::new().await;
+    let allowed = crate::emergency::allow_unauthenticated_emergency();
+    rig.server.emergency.set_policy(allowed);
+    let x = ciphering(&mut rig, 3521, At::Connected);
+    let _ausf = Ausf::of(&rig, vec![Method::Eap.starts(), fails(7)]).await;
+    from_x(&mut rig, &x, &as_x(&x, EMERGENCY), 5).await;
+    answer(&mut rig, "the challenge");
+    from_x(&mut rig, &x, &Method::Eap.response(), 6).await;
+    let (nas, released) = answers(&mut rig);
+    assert!(!released);
+    let kinds: Vec<u8> = (8u8..)
+        .zip(&nas)
+        .map(|(count, nas)| ue_opens(&x.keys, nas, count, "in order")[2])
+        .collect();
+    let expected = [
+        message_type::AUTHENTICATION_RESULT,
+        message_type::REGISTRATION_ACCEPT,
+    ];
+    assert_eq!(kinds, expected);
+    let result = ue_opens(&x.keys, &nas[0], 8, "the result");
+    assert_eq!(result[6..], eap(4, 7, &[]), "the EAP-Failure");
+}
+
+/// With no message verified on the connection they are plain, also when sent again, and use no
+/// NAS COUNT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_before_the_secure_exchange_is_plain_3486() {
+    let mut rig = rig().await;
+    let cases = [
+        (as_suci(Y, INITIAL), message_type::AUTHENTICATION_REQUEST),
+        (naming(0x3486_0001), message_type::IDENTITY_REQUEST),
+    ];
+    for (n, (request, kind)) in (3530u32..).zip(cases) {
+        let x = ciphering(&mut rig, n, At::FromEps);
+        let _ausf = Ausf::of(&rig, vec![Method::Aka.starts()]).await;
+        uplink(&mut rig.server, x.id, x.ran, &request).await;
+        rig.server.settle_steps().await;
+        let (first, _) = answer(&mut rig, "plain");
+        assert_eq!(first[..3], [0x7E, 0, kind]);
+        sent_again(&mut rig, &x).await;
+        assert_eq!(answer(&mut rig, "again").0, first);
+        let count = rig
+            .server
+            .ue_auth_state
+            .get(x.id)
+            .map(|s| s.amf_ue.dl_count);
+        assert_eq!(count, Some(7), "no COUNT is used");
+    }
+}
+
+/// After the authentication of an initial registration only the new keys are held. Until the
+/// SECURITY MODE COMPLETE a message under the ones of before is discarded, with no answer,
+/// and the SECURITY MODE COMMAND is still the one that is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_under_the_old_keys_before_the_complete_is_discarded_3486() {
+    let mut rig = rig().await;
+    let x = ciphering(&mut rig, 3540, At::Connected);
+    let answers_of = vec![Method::Aka.starts(), Method::Aka.confirms(Some(X))];
+    let _ausf = Ausf::of(&rig, answers_of).await;
+    from_x(&mut rig, &x, &as_suci(Y, INITIAL), 5).await;
+    answer(&mut rig, "the challenge");
+    from_x(&mut rig, &x, &authentication_response(), 6).await;
+    let new_context = security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT;
+    let (command, _) = answer(&mut rig, "the command");
+    assert_eq!((command[1], command[6]), (new_context, 0));
+    for (count, request) in [(7, as_suci(Y, INITIAL)), (8, as_x(&x, MOBILITY_UPDATING))] {
+        from_x(&mut rig, &x, &request, count).await;
+        assert_eq!(answers(&mut rig), (vec![], false), "COUNT {count}");
+    }
+    let s = rig.server.ue_auth_state.get(x.id).expect("goes on");
+    assert!(s.awaits_security_mode_complete());
+    sent_again(&mut rig, &x).await;
+    let (again, _) = answer(&mut rig, "the command again");
+    assert_eq!((again[1], again[6]), (new_context, 1));
+    assert!(downlink_mac_verifies(&s.amf_ue, &again, 1));
 }

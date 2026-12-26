@@ -2200,6 +2200,16 @@ impl UeNasContext {
         self.pending_idle_move.is_some()
     }
 
+    /// The record with the 5G NAS security context that the UE has in use. After another
+    /// authentication that is the one of before, until the SECURITY MODE COMPLETE (TS 24.501
+    /// §5.4.2.5).
+    fn context_the_ue_uses(&mut self) -> &mut AmfUe {
+        match &mut self.reauth_rollback {
+            Some(kept) if kept.authenticated => &mut kept.context.amf_ue,
+            _ => &mut self.amf_ue,
+        }
+    }
+
     /// A SECURITY MODE COMMAND is unanswered.
     fn awaits_security_mode_complete(&self) -> bool {
         matches!(
@@ -7004,8 +7014,7 @@ impl NgapServer {
                 // the UE's current NAS security context needs neither identification nor
                 // a fresh authentication (TS 23.502 §4.2.2.2.2 step 9: authentication is
                 // optional). It is accepted under that context, as the periodic update
-                // above is. Re-authenticating instead would send an AUTHENTICATION REQUEST
-                // in the clear to a UE whose NAS security is active.
+                // above is.
                 let accept_under_current_context = integrity_protected
                     && !guti_mapped_from_eps
                     && req.registration_type
@@ -7165,20 +7174,14 @@ impl NgapServer {
         // (TS 24.501 Section 5.4.3) and arm T3570
         log::info!("Registration with unknown 5G-GUTI: requesting SUCI");
         let identity_request = gmm_build::build_identity_request(mobile_identity_type::SUCI);
-        let ngap_pdu = self
-            .send_nas_pdu(
-                association_id,
-                amf_ue_ngap_id,
-                ran_ue_ngap_id,
-                &identity_request,
-            )
-            .await?;
-        self.arm_retx(
+        self.send_common_procedure(
+            association_id,
             amf_ue_ngap_id,
+            ran_ue_ngap_id,
+            identity_request,
             NasProcTimer::T3570,
-            ngap_pdu,
-            RetxNas::Plain,
-        );
+        )
+        .await?;
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             s.identity_requested = Some(mobile_identity_type::SUCI);
         });
@@ -7738,20 +7741,14 @@ impl NgapServer {
                 state.gmm_fsm.transition_to_authentication();
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
 
-                let ngap_pdu = self
-                    .send_nas_pdu(
-                        association_id,
-                        amf_ue_ngap_id,
-                        ran_ue_ngap_id,
-                        &auth_request,
-                    )
-                    .await?;
-                self.arm_retx(
+                self.send_common_procedure(
+                    association_id,
                     amf_ue_ngap_id,
+                    ran_ue_ngap_id,
+                    auth_request,
                     NasProcTimer::T3560,
-                    ngap_pdu,
-                    RetxNas::Plain,
-                );
+                )
+                .await?;
                 log::info!("Authentication Request sent to UE {amf_ue_ngap_id}");
             }
             Err(e) => {
@@ -18289,13 +18286,15 @@ impl NgapServer {
         })?
     }
 
-    /// `nas`, a message that ends a procedure, as the UE accepts it: once the secure exchange
-    /// of NAS messages is established on the connection, the UE discards what is not
-    /// protected (TS 24.501 §4.4.4.2). Before, and when it is protected already, as it is.
+    /// `nas`, a message of a registration or of the authentication or identification in it, as
+    /// the UE accepts it: once the secure exchange of NAS messages is established on the
+    /// connection, the UE discards what is not protected (TS 24.501 §4.4.4.2). Before, and
+    /// when it is protected already, as it is.
     ///
     /// Until the SECURITY MODE COMPLETE after another authentication the UE is on the 5G NAS
-    /// security context of before (§5.4.2.5), which the rollback keeps.
-    fn protect_reject<'a>(
+    /// security context of before (§5.4.2.5), which the rollback keeps
+    /// ([`UeNasContext::context_the_ue_uses`]).
+    fn protect_when_secure<'a>(
         &mut self,
         amf_ue_ngap_id: u64,
         nas: &'a [u8],
@@ -18303,25 +18302,47 @@ impl NgapServer {
         if nas.get(1) != Some(&security_header::PLAIN_NAS_MESSAGE) {
             return nas.into();
         }
-        let under_kept = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
-            if !s.secure_exchange {
+        let protected = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            // Claimed keys are of a UE that is not known to be on this connection.
+            if !s.secure_exchange || s.claimed_keys_of().is_some() {
                 return None;
             }
-            let kept = s.reauth_rollback.as_mut().filter(|r| r.authenticated);
-            Some(kept.map(|kept| {
-                nas_security::nas_5gs_security_encode(
-                    &mut kept.context.amf_ue,
-                    nas,
-                    security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
-                )
-            }))
+            let in_use = s.context_the_ue_uses();
+            if !in_use.security_context_available {
+                return None;
+            }
+            nas_security::nas_5gs_security_encode(
+                in_use,
+                nas,
+                security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            )
         });
-        let protected = match under_kept.flatten() {
-            None => return nas.into(),
-            Some(Some(protected)) => protected,
-            Some(None) => self.protect_nas(amf_ue_ngap_id, nas),
+        protected.flatten().map_or(nas.into(), Into::into)
+    }
+
+    /// Send `plain`, a request of the authentication or the identification of the UE, as the
+    /// UE accepts it ([`Self::protect_when_secure`]), and again until it is answered.
+    async fn send_common_procedure(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        plain: Vec<u8>,
+        timer: NasProcTimer,
+    ) -> Result<()> {
+        let nas = self.protect_when_secure(amf_ue_ngap_id, &plain);
+        let again = match &nas {
+            std::borrow::Cow::Borrowed(_) => RetxNas::Plain,
+            std::borrow::Cow::Owned(_) => RetxNas::Protected {
+                plain: plain.clone(),
+                sht: security_header::INTEGRITY_PROTECTED_AND_CIPHERED,
+            },
         };
-        protected.map_or(nas.into(), Into::into)
+        let ngap_pdu = self
+            .send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &nas)
+            .await?;
+        self.arm_retx(amf_ue_ngap_id, timer, ngap_pdu, again);
+        Ok(())
     }
 
     /// Build a Downlink NAS Transport NGAP PDU and send it.
@@ -19575,7 +19596,7 @@ impl NgapServer {
         nas_reject: &[u8],
         nas_cause: u8,
     ) -> Result<()> {
-        let nas_reject = self.protect_reject(amf_ue_ngap_id, nas_reject);
+        let nas_reject = self.protect_when_secure(amf_ue_ngap_id, nas_reject);
         self.deliver_nas_best_effort(
             association_id,
             amf_ue_ngap_id,
@@ -19612,7 +19633,7 @@ impl NgapServer {
             })
             .unwrap_or(true);
         if keep {
-            let reject = self.protect_reject(amf_ue_ngap_id, reject);
+            let reject = self.protect_when_secure(amf_ue_ngap_id, reject);
             self.send_nas_pdu(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject)
                 .await?;
             return Ok(());
