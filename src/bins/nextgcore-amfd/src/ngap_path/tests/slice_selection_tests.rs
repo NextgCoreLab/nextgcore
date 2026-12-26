@@ -623,11 +623,18 @@ async fn update(id: u64, request: Vec<u8>, nssai: serde_json::Value, before: Bef
     server.forget_ue(id);
     super::handler_tests::forget_amf_sessions(id);
     let asked = asked.lock().expect("asked");
+    let sent: Vec<_> = pdus
+        .iter()
+        .map(|p| super::handler_tests::decode_sent(p))
+        .collect();
+    let plain = security_header::PLAIN_NAS_MESSAGE;
+    let is_plain = |s: &Sent| matches!(s, Sent::DownlinkNas { nas_pdu, .. } if nas_pdu[1] == plain);
+    assert!(
+        !sent.iter().any(is_plain),
+        "the update was verified: {sent:02x?}"
+    );
     Updated {
-        sent: pdus
-            .iter()
-            .map(|p| super::handler_tests::decode_sent(p))
-            .collect(),
+        sent,
         pdus,
         allowed,
         sessions,
