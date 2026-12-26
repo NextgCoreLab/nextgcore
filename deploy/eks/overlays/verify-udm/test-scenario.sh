@@ -123,7 +123,7 @@ def answer(status, body=None):
 supi = 'imsi-999700000000001'
 if path == f'/nudm-sdm/v2/{supi}/ue-context-in-amf-data':
     if FAULT == 'no-ue' or os.path.exists(down):
-        answer(503 if FAULT not in ('no-ue', 'outage-404') else 404, {'cause': 'x'})
+        answer({'no-ue': 404, 'outage-404': 404, 'outage-503': 503}.get(FAULT, 504), {'cause': 'x'})
     amf = {'amfInstanceId': 'amf-1', 'guami': {}, 'accessType': '3GPP_ACCESS'}
     if FAULT == 'raw': answer(200, {'amfInstanceId': 'amf-1', 'guami': {}, 'deregCallbackUri': 'http://amf/x'})
     if FAULT == 'extra': amf['deregCallbackUri'] = 'http://amf/x'
@@ -278,6 +278,7 @@ tells-all|smdata consent|another purpose: notified
 no-uc-data|consent|given: notified, 404
 keeps-consent|consent|revoked: notified, 200 CONSENT_GIVEN
 outage-404|outage|without a UDR: 404
+outage-503|outage|without a UDR: 503
 udr-stays-down|outage|the UDR did not start again
 no-key|key|udm.yaml or ue.yaml has not the lines to change
 barred|key|registered=no causes=7; right key: not registered

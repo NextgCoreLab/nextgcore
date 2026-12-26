@@ -867,16 +867,32 @@ fn json_body(resp: &SbiResponse) -> Option<Value> {
         .and_then(|b| serde_json::from_str::<Value>(b).ok())
 }
 
+/// Why there is no leg at the UDR: the status of its answer, if it gave one, and a text for
+/// the log.
+struct NoLeg {
+    answered: Option<u16>,
+    why: String,
+}
+
 /// Create `supi`'s leg at the UDR.
-async fn udr_subscribe(base: &str, supi: &str) -> Result<UdrLeg, String> {
+async fn udr_subscribe(base: &str, supi: &str) -> Result<UdrLeg, NoLeg> {
+    let unusable = |answered: u16, why: String| NoLeg {
+        answered: Some(answered),
+        why,
+    };
+    let not_reached = |why: String| NoLeg {
+        answered: None,
+        why,
+    };
     let token = uuid::Uuid::new_v4().simple().to_string();
     let body = leg_body(base, supi, &token);
     let request = SbiRequest::post("/nudr-dr/v2/subscription-data/subs-to-notify")
         .with_json_body(&body)
-        .map_err(|e| format!("body: {e}"))?;
-    let resp = udr_call(supi, request).await?;
+        .map_err(|e| not_reached(format!("body: {e}")))?;
+    let resp = udr_call(supi, request).await.map_err(not_reached)?;
     if resp.status != 201 {
-        return Err(format!("UDR answered {}", resp.status));
+        let why = format!("UDR answered {}", resp.status);
+        return Err(unusable(resp.status, why));
     }
     let created = json_body(&resp);
     let location = resp
@@ -890,7 +906,7 @@ async fn udr_subscribe(base: &str, supi: &str) -> Result<UdrLeg, String> {
                 .and_then(|v| v["subscriptionId"].as_str().map(String::from))
                 .map(|id| format!("/nudr-dr/v2/subscription-data/subs-to-notify/{id}"))
         })
-        .ok_or("201 without a Location or subscriptionId")?;
+        .ok_or_else(|| unusable(201, "201 without a Location or subscriptionId".into()))?;
     // An absolute Location keeps only its path: the call goes to the UDR again.
     let subscription_path = match location.split_once("://") {
         Some((_, rest)) => rest
@@ -944,13 +960,15 @@ pub fn spawn_reconcile(supi: &str) {
 /// Reconcile `supi`'s leg, and wait until it is there: whether the UDR tells this UDM of
 /// changes now. True as well without an address for the UDR to call, which is logged; the
 /// UDR is not asked then. The wait ends after 3 s (`CALL_TIMEOUT`); a UDR that is asked
-/// for longer counts as one that failed. It holds only the lock of this SUPI.
-pub async fn leg_is_made(supi: &str) -> bool {
+/// for longer counts as one that was not reached. It holds only the lock of this SUPI.
+///
+/// The error is the status that the UDR answered, if it did.
+pub async fn leg_is_made(supi: &str) -> Result<(), Option<u16>> {
     let (made, answer) = tokio::sync::oneshot::channel();
     let generation = GENERATION.load(Ordering::SeqCst);
     spawn_reconcile_attempt(supi.to_string(), 0, generation, Some(made));
     let answer = tokio::time::timeout(CALL_TIMEOUT, answer).await;
-    matches!(answer, Ok(Ok(true)))
+    answer.ok().and_then(Result::ok).unwrap_or(Err(None))
 }
 
 /// The most reconciles of one SUPI in a row whose UDR subscribe failed; after them
@@ -1008,12 +1026,12 @@ pub async fn reconcile(supi: &str, generation: u64) -> bool {
 }
 
 /// Whom to tell whether there is a leg.
-type LegMade = tokio::sync::oneshot::Sender<bool>;
+type LegMade = tokio::sync::oneshot::Sender<Result<(), Option<u16>>>;
 
 /// [`reconcile`]. `made` is told as soon as it is known whether there is a leg, before the
 /// data is read; it is dropped untold when no leg is wanted any more.
 async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) -> bool {
-    let tell = |there: bool| {
+    let tell = |there: Result<(), Option<u16>>| {
         if let Some(made) = made {
             // The subscriber may have gone.
             let _ = made.send(there);
@@ -1058,23 +1076,26 @@ async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) 
                             true
                         }
                     };
-                    tell(kept);
+                    tell(kept.then_some(()).ok_or(None));
                     if kept {
                         Box::pin(resync(supi, generation)).await;
                     }
                 }
                 // Retried with backoff for the subscriptions that stand.
                 Err(e) => {
-                    tell(false);
-                    log::warn!("[{supi}] UDR data subscription not made: {e}; retried");
+                    tell(Err(e.answered));
+                    log::warn!(
+                        "[{supi}] UDR data subscription not made: {}; retried",
+                        e.why
+                    );
                     retry = true;
                 }
             },
             (true, None, None) => {
                 log::warn!("no advertised SBI address: data changes are not subscribed at the UDR");
-                tell(true);
+                tell(Ok(()));
             }
-            (true, Some(_), _) => tell(true),
+            (true, Some(_), _) => tell(Ok(())),
             (false, Some(old), _) => {
                 let kept = {
                     let held = STATE_LOCK.lock().await;
@@ -2219,6 +2240,7 @@ mod tests {
     use super::*;
 
     mod information_tests;
+    mod upstream_tests;
 
     /// #1865 (R32 on #1936 M1): a restored SDM subscription keeps its verified
     /// creator; one written before #1865 is bound to the nfInstanceId it names,
@@ -2442,7 +2464,7 @@ mod tests {
         let supi = "imsi-001010000339809";
         assert_eq!(subscribe_to(supi, contexts[0]).await.status, 201);
         let resp = subscribe_to_all(supi, &["ue-context-in-amf-data", "am-data"]).await;
-        assert_eq!(resp.status, 503);
+        assert_eq!(resp.status, 502);
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert_eq!(held(supi), 1);
         // Nor does it matter that another subscription of the subscriber has no UDR yet.
@@ -2498,7 +2520,12 @@ mod tests {
         let (_udr, working, _) = changing_udr(0, 201).await;
         let _locks = setup(&working).await;
         let path = temp_state_path("3398");
-        for (slow_ms, status) in [(0, 500), (0, 404), (0, 200), (3_500, 201)] {
+        for (slow_ms, status, told_status, cause) in [
+            (0, 500, 502, "INBOUND_SERVER_ERROR"),
+            (0, 404, 500, "SYSTEM_FAILURE"),
+            (0, 200, 500, "SYSTEM_FAILURE"),
+            (3_500, 201, 504, "TARGET_NF_NOT_REACHABLE"),
+        ] {
             let what = format!("{status} after {slow_ms} ms");
             init_state(Some(path.clone())).await.expect("state file");
             set_notify_base(Some("http://127.0.0.1:9".to_string()));
@@ -2506,11 +2533,11 @@ mod tests {
             let port = |base: &str| base.rsplit(':').next().expect("port").to_string();
             std::env::set_var("UDR_SBI_PORT", port(&base));
             let resp = subscribe_to(supi, "uc-data").await;
-            assert_eq!(resp.status, 503, "{what}");
+            assert_eq!(resp.status, told_status, "{what}");
             assert!(resp.http.get_header("location").is_none(), "{what}");
             let problem = resp.http.content.as_deref().expect("a body");
             let problem: Value = serde_json::from_str(problem).expect("JSON");
-            assert_eq!(problem["cause"], "SERVICE_UNAVAILABLE", "{what}");
+            assert_eq!(problem["cause"], cause, "{what}");
             assert_eq!(asked.load(Ordering::SeqCst), 1, "{what}");
             wait_idle().await;
             assert_eq!(held(), 0, "{what}");
@@ -2544,7 +2571,7 @@ mod tests {
             drop(other);
         };
         let (resp, ()) = tokio::join!(subscribe_to(supi, "uc-data"), before);
-        assert_eq!(resp.status, 503);
+        assert_eq!(resp.status, 504);
         wait_idle().await;
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert!(leg(supi).is_none(), "deleted again");
@@ -4838,7 +4865,7 @@ mod tests {
         // #3398: one that is refused, as the UDR does not subscribe, costs nobody a place.
         let (_refusing, refusing, _) = changing_udr(0, 500).await;
         std::env::set_var("UDR_SBI_PORT", refusing.rsplit(':').next().expect("port"));
-        assert_eq!(subscribe_to(&supi(8), "am-data").await.status, 503);
+        assert_eq!(subscribe_to(&supi(8), "am-data").await.status, 502);
         wait_idle().await;
         let held: Vec<usize> = (0..8).map(|i| held_ids(&supi(i)).len()).collect();
         let of_3 = held_ids(&supi(3));
@@ -5171,7 +5198,7 @@ mod tests {
     }
 
     /// #3355 (TS 29.503 §5.2.2.2.24): the consent as the UDR has it, for one purpose with
-    /// `uc-purpose`. 404 when there is none, 503 when the UDR cannot say.
+    /// `uc-purpose`. 404 when there is none, 5xx when the UDR cannot say.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
     async fn the_user_consent_is_read_by_purpose_3355() {
@@ -5209,11 +5236,11 @@ mod tests {
         udr.lock().expect("udr").down = true;
         assert_eq!(
             get(supi, "").await.0,
-            503,
+            502,
             "not known is not \"no consent\""
         );
         server.stop().await.expect("stop");
-        assert_eq!(get(supi, "").await.0, 503, "nor is no answer");
+        assert_eq!(get(supi, "").await.0, 504, "nor is no answer");
     }
 
     /// #3355 (TS 23.288 §6.2.9): a revocation reaches who subscribed to the consent, for a
@@ -5456,7 +5483,8 @@ mod tests {
             .remove("udrGroupId");
         assert_eq!(told[0].body, forwarded, "what the UDM's type has too");
         // The UDR, and each type of consumer once.
-        assert_eq!(peers.discoveries(), 1 + 5);
+        let types = ["AMF", "AUSF", "NEF", "SMF", "SMSF", "UDR"];
+        assert_eq!(peers.discovered(), types);
 
         // An AMF that does not take it is told three times.
         peers.answers("amf-1", 503);
