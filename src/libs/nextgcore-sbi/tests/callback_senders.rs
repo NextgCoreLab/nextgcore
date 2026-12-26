@@ -6,7 +6,9 @@
 //! a path of an API (`"/nudm-sdm/v2/…"`) is no sender. A function that this test finds and
 //! that sends no callback goes in [`NO_CALLBACK`], with the reason.
 
-use std::path::{Path, PathBuf};
+mod source_scan;
+
+use source_scan::{functions, functions_of_the_nfs};
 
 /// File, function, and why its POST has no `3gpp-Sbi-Callback`.
 const NO_CALLBACK: &[(&str, &str, &str)] = &[
@@ -45,54 +47,6 @@ const POSTS: &[&str] = &[
     "SReq::post(",
 ];
 
-/// The functions in `text` outside its test modules, each with its name.
-fn functions(text: &str) -> Vec<(String, String)> {
-    let mut found: Vec<(String, String)> = Vec::new();
-    // The indentation at which a test module or function ends.
-    let mut in_test: Option<usize> = None;
-    let mut test_next = false;
-    for line in text.lines() {
-        let code = line.trim_start();
-        let indent = line.len() - code.len();
-        if let Some(end) = in_test {
-            if indent == end && code.starts_with('}') {
-                in_test = None;
-            }
-            continue;
-        }
-        if code.starts_with("//") {
-            continue;
-        }
-        if code.starts_with("#[") {
-            test_next |= code.starts_with("#[cfg(test)]") || code.contains("::test");
-            continue;
-        }
-        if test_next {
-            if code.ends_with('{') {
-                in_test = Some(indent);
-                test_next = false;
-                continue;
-            }
-            // An item without a body, or the first line of a long signature.
-            if code.ends_with(';') || code.ends_with(',') && !code.contains("fn ") {
-                test_next = false;
-            }
-            continue;
-        }
-        let words: Vec<&str> = code.split_whitespace().collect();
-        let at = words.iter().position(|w| *w == "fn");
-        if let Some(name) = at.filter(|at| *at < 5).and_then(|at| words.get(at + 1)) {
-            let name = name.split(['(', '<']).next().unwrap_or_default();
-            found.push((name.to_string(), String::new()));
-        }
-        if let Some((_, body)) = found.last_mut() {
-            body.push_str(code);
-            body.push('\n');
-        }
-    }
-    found
-}
-
 /// Whether `body` sends a callback that does not say so.
 fn sends_an_untyped_callback(body: &str) -> bool {
     let of_a_callback = ["notif", "callback"]
@@ -107,41 +61,13 @@ fn sends_an_untyped_callback(body: &str) -> bool {
     of_a_callback && !to_an_api && POSTS.iter().any(|post| body.contains(post))
 }
 
-fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).expect("a directory").flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
-            if name != "tests" {
-                sources(&path, found);
-            }
-        } else if name.ends_with(".rs") && !name.contains("test") {
-            found.push(path);
-        }
-    }
-}
-
 #[test]
 fn every_callback_names_its_type_3445() {
-    let bins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bins");
-    let mut files = Vec::new();
-    for nf in std::fs::read_dir(&bins).expect("bins/").flatten() {
-        let src = nf.path().join("src");
-        if src.is_dir() {
-            sources(&src, &mut files);
-        }
-    }
     let (mut untyped, mut typed) = (Vec::new(), 0);
-    for file in files {
-        let text = std::fs::read_to_string(&file).expect("a source file");
-        let file = file.strip_prefix(&bins).expect("under bins/");
-        let file = file.to_string_lossy().replace("/src/", "/");
-        let file = file.trim_start_matches("nextgcore-").to_string();
-        for (name, body) in functions(&text) {
-            typed += usize::from(body.contains(".notify_json(") || body.contains("allback::"));
-            if sends_an_untyped_callback(&body) {
-                untyped.push((file.clone(), name));
-            }
+    for (file, name, body) in functions_of_the_nfs() {
+        typed += usize::from(body.contains(".notify_json(") || body.contains("allback::"));
+        if sends_an_untyped_callback(&body) {
+            untyped.push((file, name));
         }
     }
     assert!(typed > 25, "the scan found only {typed} senders");

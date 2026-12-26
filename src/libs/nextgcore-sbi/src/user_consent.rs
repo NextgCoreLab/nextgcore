@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use crate::callback_auth::CallbackToken;
 use crate::client::SbiClient;
 use crate::context::{global_context, search_result_validity};
+use crate::delegated::{delegates, Producer, Wanted};
 use crate::error::SbiResult;
 use crate::log_redact::SendFailure;
 use crate::message::SbiResponse;
@@ -30,7 +31,7 @@ use crate::nf_addressing::{service_host, service_port};
 use crate::oauth::OAuth2Client;
 use crate::selection::{order_profiles, Among};
 use crate::service_list::services_of;
-use crate::types::NfType;
+use crate::types::{NfType, SbiServiceType};
 use crate::uri_encode::{decode_query_value, encode_query_value};
 
 /// How long an answer is good while a subscription reports changes.
@@ -68,12 +69,10 @@ pub type Revoked = Box<dyn Fn(&str, &BTreeSet<String>) + Send + Sync>;
 /// A subscription to changes, at the UDM that has it.
 #[derive(Clone)]
 struct Subscription {
-    udm: Endpoint,
+    udm: Producer,
     path: String,
     ends: Instant,
 }
-
-type Endpoint = (String, u16);
 
 impl Subscription {
     /// How long answers are good with it.
@@ -112,7 +111,7 @@ pub struct UserConsents {
     known: Mutex<HashMap<String, Known>>,
     locks: Vec<tokio::sync::Mutex<()>>,
     /// The UDM that the NRF named, and until when that is valid.
-    udm: Mutex<Option<(Endpoint, Instant)>>,
+    udm: Mutex<Option<(Producer, Instant)>>,
 }
 
 impl UserConsents {
@@ -166,7 +165,7 @@ impl UserConsents {
     /// The SUPI of the user with the GPSI `gpsi` (Nudm_SDM_Get of the identifier translation);
     /// `None` when the UDM knows none.
     pub async fn supi_of(&self, gpsi: &str) -> Result<Option<String>, String> {
-        let udm = self.client(&self.discovered_udm().await?).await;
+        let udm = self.client(&self.udm().await?).await;
         let gpsi = encode_query_value(gpsi);
         let path = format!("/nudm-sdm/v2/{gpsi}/id-translation-result");
         let answer = answer_to(udm.get(&path)).await.inspect_err(|_| {
@@ -321,8 +320,8 @@ impl UserConsents {
         supi: &str,
         subscriptions: &mut Vec<Subscription>,
     ) -> Result<(BTreeSet<String>, Duration), String> {
-        let endpoint = self.discovered_udm().await?;
-        let udm = self.client(&endpoint).await;
+        let producer = self.udm().await?;
+        let udm = self.client(&producer).await;
         let given = given_at(&udm, supi).await?;
         if given.is_empty() {
             return Ok((given, WITHOUT_SUBSCRIPTION));
@@ -333,7 +332,7 @@ impl UserConsents {
                 return Ok((given, good_for));
             }
         }
-        match self.subscribe(&endpoint, &udm, supi).await {
+        match self.subscribe(&producer, &udm, supi).await {
             Ok(made) => {
                 // A UDM that grants less is asked again after a minute.
                 let good_for = made.good_for().max(WITHOUT_SUBSCRIPTION);
@@ -351,7 +350,7 @@ impl UserConsents {
     /// Nudm_SDM_Subscribe for the consent of `supi`.
     async fn subscribe(
         &self,
-        endpoint: &Endpoint,
+        producer: &Producer,
         udm: &SbiClient,
         supi: &str,
     ) -> Result<Subscription, String> {
@@ -378,13 +377,13 @@ impl UserConsents {
             .and_then(crate::datetime::rfc3339_to_epoch)
             .unwrap_or(asked)
             .min(asked);
-        // Only its last segment is taken: requests go to the UDM that the NRF named.
+        // Only its last segment is taken: requests go to the UDM that the NRF or the SCP named.
         let location = response.http.get_header("location");
         let id = location
             .and_then(|l| l.trim_end_matches('/').rsplit('/').next())
             .unwrap_or_default();
         Ok(Subscription {
-            udm: endpoint.clone(),
+            udm: producer.of_answer(&response),
             path: format!("{collection}/{id}"),
             ends: Instant::now() + Duration::from_secs(ends.saturating_sub(now)),
         })
@@ -411,8 +410,13 @@ impl UserConsents {
         }
     }
 
-    /// A UDM that the NRF knows, asked for when the last answer is no longer valid.
-    async fn discovered_udm(&self) -> Result<Endpoint, String> {
+    /// The UDM that the SCP finds, or one that the NRF knows. The NRF is asked when its last
+    /// answer is no longer valid.
+    async fn udm(&self) -> Result<Producer, String> {
+        if delegates() {
+            let wanted = Wanted::new(NfType::Udm, SbiServiceType::NudmSdm);
+            return Ok(Producer::Delegated(wanted));
+        }
         if let Some((udm, until)) = &*self.cached_udm() {
             if Instant::now() < *until {
                 return Ok(udm.clone());
@@ -441,13 +445,20 @@ impl UserConsents {
         let udm = order_profiles(udms, "nudm-sdm", Among::ByCapacity)
             .into_iter()
             .find_map(sdm_endpoint)
+            .map(|(host, port)| Producer::At(host, port))
             .ok_or("the NRF knows no UDM with nudm-sdm")?;
         *self.cached_udm() = Some((udm.clone(), Instant::now() + search_result_validity(&found)));
-        Ok(udm.clone())
+        Ok(udm)
     }
 
-    /// The shared client for `udm`.
-    async fn client(&self, (host, port): &Endpoint) -> Arc<SbiClient> {
+    /// The shared client for `udm`, or one for the SCP to find it.
+    async fn client(&self, udm: &Producer) -> Arc<SbiClient> {
+        let (host, port) = match udm {
+            Producer::At(host, port) => (host, port),
+            Producer::Delegated(wanted) => {
+                return Arc::new(wanted.client(self.consumer.oauth2.clone()));
+            }
+        };
         let sbi = global_context();
         match &self.consumer.oauth2 {
             Some(oauth2) => {
@@ -458,7 +469,7 @@ impl UserConsents {
         }
     }
 
-    fn cached_udm(&self) -> MutexGuard<'_, Option<(Endpoint, Instant)>> {
+    fn cached_udm(&self) -> MutexGuard<'_, Option<(Producer, Instant)>> {
         self.udm.lock().unwrap_or_else(|e| e.into_inner())
     }
 

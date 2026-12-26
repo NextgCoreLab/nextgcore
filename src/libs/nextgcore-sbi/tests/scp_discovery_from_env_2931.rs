@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use nextgcore_sbi::delegated::{delegates, Producer, Wanted};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::nf_instance_id::{nf_instance_id, own_nf_type};
 use nextgcore_sbi::oauth::set_cca_signing_key;
 use nextgcore_sbi::security::{apply_sbi_security_profile, SbiProfile};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
@@ -29,7 +30,15 @@ async fn the_scp_is_asked_and_the_start_needs_a_key_2931() {
     std::env::set_var("NEXTGCORE_SBI_SCP_DISCOVERY", "scp");
 
     assert!(delegates());
-    let own_id = nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Amf);
+    let start = |nf_type, profile| {
+        let config = SbiServerConfig::new(addr);
+        apply_sbi_security_profile(config, profile, nf_type, "https://nrf:1")
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+    };
+    // The start tells the type of this NF: without an NRF nothing else may.
+    assert_eq!(own_nf_type(), None);
+    assert_eq!(start(NfType::Amf, SbiProfile::Dev), Ok(()));
     let wanted = Wanted::new(NfType::Ausf, SbiServiceType::NausfAuth);
     let client = Producer::Delegated(wanted).client();
     let request = SbiRequest::post("/nausf-auth/v1/ue-authentications");
@@ -38,21 +47,16 @@ async fn the_scp_is_asked_and_the_start_needs_a_key_2931() {
         let got = got.lock().unwrap();
         let header = |name: &str| got[0].http.get_header(name).cloned();
         let requester = header("3gpp-Sbi-Discovery-requester-nf-instance-id");
-        assert_eq!(requester.as_deref(), Some(own_id));
+        assert_eq!(requester.as_deref(), Some(nf_instance_id(NfType::Amf)));
+        let requester = header("3gpp-Sbi-Discovery-requester-nf-type");
+        assert_eq!(requester.as_deref(), Some("AMF"));
         let target = header("3gpp-Sbi-Discovery-target-nf-type");
         assert_eq!(target.as_deref(), Some("AUSF"));
     }
 
-    let start = |nf_type, profile| {
-        let config = SbiServerConfig::new(addr);
-        apply_sbi_security_profile(config, profile, nf_type, "https://nrf:1")
-            .map(|_| ())
-            .map_err(|why| why.to_string())
-    };
     let for_the_key = |started: Result<(), String>| {
         started.is_err_and(|why| why.contains("NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE"))
     };
-    assert_eq!(start(NfType::Amf, SbiProfile::Dev), Ok(()));
     assert!(for_the_key(start(NfType::Amf, SbiProfile::Production)));
     // They delegate nothing.
     assert!(!for_the_key(start(NfType::Scp, SbiProfile::Production)));
