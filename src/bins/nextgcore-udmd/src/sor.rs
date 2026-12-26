@@ -147,98 +147,132 @@ pub(crate) async fn inject_sor_info(
     };
 
     // No steering source anywhere → byte-identical passthrough (default-safe).
-    let (steering_container, ack_ind) = match resolve_steering_source(&am_data, config) {
-        Some(source) => source,
-        None => return raw,
-    };
-
-    // Fail-closed: from here a `steeringContainer` must never leave without a
-    // matching `sorMacIausf`. Drop any UDR-provisioned (unprotected) sorInfo up
-    // front; it is re-added only after the AUSF returns the MAC.
-    if let Some(obj) = am_data.as_object_mut() {
-        obj.remove("sorInfo");
-    }
-
-    let sor_info_request = serde_json::json!({
-        "steeringContainer": steering_container,
-        "ackInd": ack_ind,
-    });
-
-    // TS 33.501 §6.14.2.1 step 9: the UDM SHALL invoke Nausf_SoRProtection.
-    // 33.501 defines NO unprotected delivery path, so any AUSF failure means
-    // WITHHOLD (fail-closed) — never emit an unprotected steering list.
-    let ausf_response =
-        match udm_ausf_send_sor_protect(supi, ausf_instance_id.as_deref(), &sor_info_request).await
-        {
-            Ok(resp) if resp.is_success() => resp,
-            Ok(resp) => {
-                log::warn!(
-                    "[{supi}] Nausf_SoRProtection returned {} — withholding sorInfo \
-                     (fail-closed, TS 33.501 §6.14.2.1)",
-                    resp.status
-                );
-                return withhold(am_data);
-            }
-            Err(e) => {
-                log::warn!(
-                    "[{supi}] Nausf_SoRProtection call failed: {e} — withholding sorInfo \
-                     (fail-closed, TS 33.501 §6.14.2.1)"
-                );
-                return withhold(am_data);
-            }
+    let Some((steering_container, ack_ind)) = resolve_steering_source(&am_data, config) else {
+        // A `sorInfo` without a list cannot be protected.
+        return match am_data.get("sorInfo") {
+            Some(_) => withhold(am_data),
+            None => raw,
         };
+    };
 
-    let security_info: serde_json::Value = match ausf_response
-        .http
-        .content
-        .as_deref()
-        .and_then(|b| serde_json::from_str(b).ok())
+    // Fail-closed: a `steeringContainer` must never leave without a matching
+    // `sorMacIausf`. What the UDR gave (unprotected) is replaced, or dropped.
+    match protect(
+        supi,
+        &steering_container,
+        ack_ind,
+        ausf_instance_id.as_deref(),
+    )
+    .await
     {
-        Some(value) => value,
-        None => {
-            log::warn!(
-                "[{supi}] SoRProtection response had no parseable SorSecurityInfo — withholding"
-            );
-            return withhold(am_data);
-        }
-    };
-
-    let Some(sor_info) =
-        build_sor_info(&steering_container, ack_ind, &security_info, &now_rfc3339())
-    else {
-        log::warn!("[{supi}] SorSecurityInfo missing sorMacIausf/counterSor — withholding");
-        return withhold(am_data);
-    };
-
-    // §6.14.2.1 step 10: pin the expected SoR-XMAC-I_UE for the F-06 ack verify.
-    if ack_ind {
-        store_expected_xmac(supi, &security_info);
-    }
-
-    if let Some(obj) = am_data.as_object_mut() {
-        obj.insert("sorInfo".to_string(), sor_info);
+        Ok(sor_info) => am_data["sorInfo"] = sor_info,
+        Err(_) => return withhold(am_data),
     }
     serde_json::to_string(&am_data).unwrap_or_else(|_| withhold(am_data.clone()))
 }
 
-/// F-04 entry point called from `handle_get_am_data`: reads the udmd `sor`
-/// config + this UE's authenticating AUSF from the process-global context (in a
-/// short guard scope, never held across the AUSF await — the
-/// nf-context-lock-deadlocks learning), then delegates to `inject_sor_info`.
-pub async fn maybe_inject_sor_info(supi: &str, raw: String) -> String {
-    let (config, ausf_instance_id) = {
-        let ctx = udm_self();
-        let guard = match ctx.read() {
-            Ok(guard) => guard,
-            Err(_) => return raw,
-        };
+/// Why the AUSF did not protect information for the UE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unprotected {
+    /// No answer, 408, 429 or 5xx: it may be tried again.
+    NoAnswer,
+    /// Any other answer.
+    Refused,
+}
+
+/// The JSON of the AUSF's answer `sent` to a Protect request of `service`.
+pub(crate) fn security_info(
+    service: &str,
+    sent: Result<nextgcore_sbi::message::SbiResponse, String>,
+) -> Result<serde_json::Value, Unprotected> {
+    let answer = sent.map_err(|e| {
+        // The error may name the path of the request, and the subscriber in it.
+        log::debug!("{service} call failed: {e}");
+        log::warn!("{service} got no answer — the information for the UE is withheld");
+        Unprotected::NoAnswer
+    })?;
+    if !answer.is_success() {
+        log::warn!(
+            "{service} returned {} — the information for the UE is withheld",
+            answer.status
+        );
+        return Err(match answer.status {
+            408 | 429 | 500.. => Unprotected::NoAnswer,
+            _ => Unprotected::Refused,
+        });
+    }
+    let content = answer.http.content.as_deref();
+    let info = content.and_then(|body| serde_json::from_str(body).ok());
+    info.ok_or_else(|| {
+        log::warn!("the answer of {service} is not JSON — the information for the UE is withheld");
+        Unprotected::Refused
+    })
+}
+
+/// The protected `SorInfo` of `steering_container` for `supi`. The expected acknowledgement
+/// is kept when one is asked for.
+///
+/// TS 33.501 §6.14.2.1 step 9: the UDM SHALL invoke Nausf_SoRProtection. 33.501 defines NO
+/// unprotected delivery path, so without the MAC of the AUSF there is no `SorInfo`.
+pub(crate) async fn protect(
+    supi: &str,
+    steering_container: &serde_json::Value,
+    ack_ind: bool,
+    ausf_instance_id: Option<&str>,
+) -> Result<serde_json::Value, Unprotected> {
+    let request = serde_json::json!({
+        "steeringContainer": steering_container,
+        "ackInd": ack_ind,
+    });
+    let sent = udm_ausf_send_sor_protect(supi, ausf_instance_id, &request).await;
+    let security = security_info("Nausf_SoRProtection", sent)?;
+    let sor_info = build_sor_info(steering_container, ack_ind, &security, &now_rfc3339());
+    let sor_info = sor_info.ok_or_else(|| {
+        log::warn!("SorSecurityInfo missing sorMacIausf/counterSor — withholding");
+        Unprotected::Refused
+    })?;
+    // §6.14.2.1 step 10: pin the expected SoR-XMAC-I_UE for the F-06 ack verify.
+    if ack_ind {
+        store_expected_xmac(supi, &security);
+    }
+    Ok(sor_info)
+}
+
+/// The steering configured for all, and the AUSF that authenticated `supi`. Nothing when
+/// the context cannot be read. (A short guard scope, never held across the AUSF await.)
+fn config_and_ausf(supi: &str) -> (Option<SorSteeringConfig>, Option<String>) {
+    let Ok(context) = udm_self().read().map(|context| {
+        let ue = context.ue_find_by_supi(supi);
         (
-            guard.sor_steering(),
-            guard
-                .ue_find_by_supi(supi)
-                .and_then(|ue| ue.ausf_instance_id),
+            context.sor_steering(),
+            ue.and_then(|ue| ue.ausf_instance_id),
         )
+    }) else {
+        return (None, None);
     };
+    context
+}
+
+/// The protected `SorInfo` for `supi` with the `am_data` of the UDR: `None` when there is
+/// no steering for it.
+pub(crate) async fn protect_for(
+    supi: &str,
+    am_data: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, Unprotected> {
+    let (config, ausf) = config_and_ausf(supi);
+    let Some((container, ack_ind)) = resolve_steering_source(am_data, config) else {
+        return Ok(None);
+    };
+    protect(supi, &container, ack_ind, ausf.as_deref())
+        .await
+        .map(Some)
+}
+
+/// F-04 entry point: [`inject_sor_info`] with the steering configured for all and the AUSF
+/// that authenticated the UE. It is a part of the am-data of every registration, also when
+/// the UE acknowledged it (`sdm_udr::information`).
+pub async fn maybe_inject_sor_info(supi: &str, raw: String) -> String {
+    let (config, ausf_instance_id) = config_and_ausf(supi);
     inject_sor_info(supi, raw, config, ausf_instance_id).await
 }
 

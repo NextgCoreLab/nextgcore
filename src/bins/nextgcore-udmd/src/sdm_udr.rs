@@ -108,6 +108,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub(crate) mod information;
+
 /// The path segment of the UDR data-change callback; the leg's token follows it,
 /// so the shared log redaction hides it.
 pub const UDR_DATA_CHANGE_SEGMENT: &str = "udr-data-change";
@@ -233,10 +235,30 @@ struct Told {
     /// The read is still to be made ([`refresh_legs`] retries it).
     #[serde(default)]
     resync: bool,
+    /// #2790: the members of the am-data for the UE itself whose change is still to be sent
+    /// ([`information`]), with `seq` at the change. A UDM of an older version leaves this and
+    /// the next member out when it reads the record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waiting: BTreeMap<String, u64>,
+    /// #2790: the UE parameters that the UE acknowledged last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acknowledged: Option<information::UeParameters>,
 }
 
-/// SUPI -> its [`Told`]. Exists while the SUPI has a leg or one is being made;
-/// removed with the leg's last SDM subscription, so bounded like [`LEGS`].
+impl Told {
+    /// What stays when the SUPI has no leg any more: what its UE acknowledged.
+    fn without_leg(&self) -> Option<Told> {
+        let acknowledged = Some(self.acknowledged.clone()?);
+        Some(Told {
+            acknowledged,
+            ..Told::default()
+        })
+    }
+}
+
+/// SUPI -> its [`Told`]. Exists while the SUPI has a leg or one is being made, so bounded
+/// like [`LEGS`]. After that only what its UE acknowledged is kept, if anything: one small
+/// entry for a subscriber with UE parameters (`information::sweep_acknowledged`).
 ///
 /// Test lock: `crate::test_support::CONTEXT_GUARD`.
 static TOLD: Mutex<Option<HashMap<String, Told>>> = Mutex::new(None);
@@ -677,10 +699,12 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
             }
         };
     }
+    let mut snap_queues = snap.queues;
+    let mut snap_told = snap.told;
+    information::restore(&mut snap_queues, &mut snap_told);
     *lock(&LEGS) = Some(snap.legs);
-    *lock(&TOLD) = Some(snap.told);
-    let queues: HashMap<String, VecDeque<Queued>> = snap
-        .queues
+    *lock(&TOLD) = Some(snap_told);
+    let queues: HashMap<String, VecDeque<Queued>> = snap_queues
         .into_iter()
         .filter(|(_, q)| !q.is_empty())
         .map(|(supi, mut q)| {
@@ -705,6 +729,7 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
     for supi in workers {
         spawn_worker(supi);
     }
+    information::spawn_all();
     if enabled {
         log::info!(
             "UDM state restored: {restored} SDM subscriptions, {} UDR legs",
@@ -1048,7 +1073,7 @@ async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) 
                     let held = STATE_LOCK.lock().await;
                     if current() {
                         set_leg(supi, None);
-                        set_told(supi, None);
+                        set_told(supi, told(supi).and_then(|told| told.without_leg()));
                         if let Err(e) =
                             persist_locked(&held, &[Rec::Leg(supi), Rec::Told(supi)]).await
                         {
@@ -1061,10 +1086,10 @@ async fn reconcile_and_tell(supi: &str, generation: u64, made: Option<LegMade>) 
                     udr_unsubscribe(supi, &old).await;
                 }
             }
-            (false, None, _) if told(supi).is_some() => {
+            (false, None, _) if told(supi).is_some_and(|t| t.without_leg() != Some(t)) => {
                 let held = STATE_LOCK.lock().await;
                 if current() {
-                    set_told(supi, None);
+                    set_told(supi, told(supi).and_then(|told| told.without_leg()));
                     let _ = persist_locked(&held, &[Rec::Told(supi)]).await;
                 }
             }
@@ -1239,11 +1264,13 @@ async fn resync(supi: &str, generation: u64) {
             // A change was accepted while reading: the read may be older than it.
             continue;
         }
-        let changes: BySet<Vec<Value>> = fresh
+        let mut changes: BySet<Vec<Value>> = fresh
             .iter()
             .filter_map(|(set, new)| Some((set.clone(), data_set_diff(now.docs.get(set)?, new))))
             .filter(|(_, changes)| !changes.is_empty())
             .collect();
+        let for_the_ue = information::take_out(&mut changes);
+        let saved_told = now.clone();
         let saved_queue = lock(&QUEUES).as_ref().and_then(|m| m.get(supi).cloned());
         let started = if changes.is_empty() {
             false
@@ -1256,6 +1283,7 @@ async fn resync(supi: &str, generation: u64) {
         };
         now.docs = fresh;
         now.resync = false;
+        information::mark(&mut now, for_the_ue);
         set_told(supi, Some(now));
         if let Err(e) = persist_locked(&held, &[Rec::Queue(supi), Rec::Told(supi)]).await {
             log::error!("[{supi}] re-derived data changes not written: {e}");
@@ -1264,7 +1292,7 @@ async fn resync(supi: &str, generation: u64) {
                 supi,
                 Some(Told {
                     resync: true,
-                    ..before
+                    ..saved_told
                 }),
             );
             restore_queue(supi, saved_queue);
@@ -1274,6 +1302,7 @@ async fn resync(supi: &str, generation: u64) {
         if started {
             spawn_worker(supi.to_string());
         }
+        information::spawn(supi);
         return;
     }
 }
@@ -1427,6 +1456,7 @@ pub async fn refresh_legs() -> Vec<(String, Refreshed)> {
             spawn_reconcile(&supi);
         }
     }
+    information::sweep_acknowledged().await;
     out
 }
 
@@ -1790,8 +1820,33 @@ async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &BySet<Vec<Value
     if items.is_empty() {
         return Delivery::Done;
     }
+    match tell(supi, sub, items).await {
+        Answer::Taken | Answer::Gone => Delivery::Done,
+        Answer::Refused(status) => {
+            log::warn!("[{supi}] the data change was refused ({status}); not resent");
+            Delivery::Done
+        }
+        Answer::None => Delivery::Retry,
+    }
+}
+
+/// A consumer's answer to a notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// 2xx.
+    Taken,
+    /// 404, or it has no callback: the subscription is gone, and was removed.
+    Gone,
+    /// Another status that a resend would not change.
+    Refused(u16),
+    /// No answer, 408, 429 or 5xx.
+    None,
+}
+
+/// Send `items` to `sub`.
+async fn tell(supi: &str, sub: &UdmSdmSubscription, items: Vec<Value>) -> Answer {
     let Some(callback) = sub.callback_reference.as_deref() else {
-        return Delivery::Done;
+        return Answer::Gone;
     };
     let target = nextgcore_sbi::log_redact::redact_last_segment(callback);
     let body = modification_notification(&sub.id, items);
@@ -1807,7 +1862,7 @@ async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &BySet<Vec<Value
     match sent {
         Ok(Ok(resp)) if (200..300).contains(&resp.status) => {
             log::info!("[{supi}] data change notified to {target}: {}", resp.status);
-            Delivery::Done
+            Answer::Taken
         }
         Ok(Ok(resp)) if resp.status == 404 => {
             log::info!(
@@ -1825,29 +1880,23 @@ async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &BySet<Vec<Value
                 }
             }
             spawn_reconcile(supi);
-            Delivery::Done
+            Answer::Gone
         }
         Ok(Ok(resp)) if matches!(resp.status, 408 | 429) || resp.status >= 500 => {
             log::warn!(
                 "[{supi}] {target} answered {} to the data change; resent",
                 resp.status
             );
-            Delivery::Retry
+            Answer::None
         }
-        Ok(Ok(resp)) => {
-            log::warn!(
-                "[{supi}] {target} refused the data change ({}); not resent",
-                resp.status
-            );
-            Delivery::Done
-        }
+        Ok(Ok(resp)) => Answer::Refused(resp.status),
         Ok(Err(e)) => {
             log::warn!("[{supi}] data change not delivered: {e}; resent");
-            Delivery::Retry
+            Answer::None
         }
         Err(_) => {
             log::warn!("[{supi}] data change to {target} timed out; resent");
-            Delivery::Retry
+            Answer::None
         }
     }
 }
@@ -1898,7 +1947,14 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
     }
     let saved_queue = lock(&QUEUES).as_ref().and_then(|m| m.get(supi).cloned());
     let saved_told = told(supi);
-    let started = match enqueue_locked(supi, changes.clone(), false) {
+    let mut passed_on = changes.clone();
+    let for_the_ue = information::take_out(&mut passed_on);
+    let enqueued = if passed_on.is_empty() {
+        Ok(false)
+    } else {
+        enqueue_locked(supi, passed_on, false)
+    };
+    let started = match enqueued {
         Ok(started) => started,
         Err(()) => {
             log::warn!(
@@ -1922,6 +1978,7 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
             }
         }
     }
+    information::mark(&mut t, for_the_ue);
     set_told(supi, Some(t));
     if let Err(e) = persist_locked(&held, &[Rec::Queue(supi), Rec::Told(supi)]).await {
         // Nothing kept: the UDR keeps its baseline and resends.
@@ -1934,6 +1991,7 @@ pub async fn handle_udr_data_change(supi: &str, token: &str, request: &SbiReques
     if started {
         spawn_worker(supi.to_string());
     }
+    information::spawn(supi);
     SbiResponse::with_status(204)
 }
 
@@ -2140,6 +2198,7 @@ pub(crate) fn clear_legs() {
     *lock(&LEGS) = None;
     *lock(&QUEUES) = None;
     *lock(&TOLD) = None;
+    information::clear();
 }
 
 /// `supi`'s leg's token, if any (tests).
@@ -2151,6 +2210,8 @@ pub(crate) fn leg_token(supi: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod information_tests;
 
     /// #1865 (R32 on #1936 M1): a restored SDM subscription keeps its verified
     /// creator; one written before #1865 is bound to the nfInstanceId it names,
@@ -4183,7 +4244,11 @@ mod tests {
             };
         }
         if path.ends_with("/am-data") {
-            return SbiResponse::ok().with_json_body(&gpsis(1)).unwrap();
+            return match udr.docs.get(path) {
+                Some(Value::Null) => SbiResponse::with_status(404),
+                Some(doc) => SbiResponse::ok().with_json_body(doc).unwrap(),
+                None => SbiResponse::ok().with_json_body(&gpsis(1)).unwrap(),
+            };
         }
         if path.contains("/provisioned-data/") {
             return match udr.docs.get(path) {

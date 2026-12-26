@@ -2,6 +2,7 @@
 //!
 //! Port of src/udm/context.c - UDM context with UE list, session list, and hash tables
 
+use crate::sdm_udr::information::UeParameters;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -189,6 +190,8 @@ pub struct UdmUe {
     /// Wave-6 F-05: the Counter_UPU value used to protect the outstanding UPU
     /// payload, pinned alongside `expected_upu_xmac_iue` for replay defence.
     pub last_upu_counter: Option<u16>,
+    /// #2790: what the outstanding acknowledgement is of, when the device is known.
+    pub(crate) upu_sent: Option<UeParameters>,
     /// Wave-6 F-06: recorded SoR acknowledgement state (TS 33.501 §6.14.2.1
     /// steps 13-15). Set once the UE's SoR-MAC-I_UE verifies against
     /// `expected_sor_xmac_iue` (or on `ueNotReachable`); the expected XMAC is
@@ -232,6 +235,7 @@ struct UeRemainder {
     last_sor_counter: Option<u16>,
     expected_upu_xmac_iue: Option<[u8; 16]>,
     last_upu_counter: Option<u16>,
+    upu_sent: Option<UeParameters>,
     sor_ack: Option<SorUpuAckState>,
     upu_ack: Option<SorUpuAckState>,
     ack_awaited_since: Option<Instant>,
@@ -251,6 +255,7 @@ impl UeRemainder {
             last_sor_counter: ue.last_sor_counter,
             expected_upu_xmac_iue: ue.expected_upu_xmac_iue,
             last_upu_counter: ue.last_upu_counter,
+            upu_sent: ue.upu_sent.clone(),
             sor_ack: ue.sor_ack.clone(),
             upu_ack: ue.upu_ack.clone(),
             ack_awaited_since: ue.ack_awaited_since,
@@ -263,6 +268,7 @@ impl UeRemainder {
         ue.last_sor_counter = self.last_sor_counter;
         ue.expected_upu_xmac_iue = self.expected_upu_xmac_iue;
         ue.last_upu_counter = self.last_upu_counter;
+        ue.upu_sent = self.upu_sent;
         ue.sor_ack = self.sor_ack;
         ue.upu_ack = self.upu_ack;
         ue.ack_awaited_since = self.ack_awaited_since;
@@ -385,6 +391,7 @@ impl UdmUe {
             last_sor_counter: None,
             expected_upu_xmac_iue: None,
             last_upu_counter: None,
+            upu_sent: None,
             sor_ack: None,
             upu_ack: None,
             ack_awaited_since: None,
@@ -848,11 +855,8 @@ pub struct SorSteeringConfig {
 /// UDR passthrough (the default-safety mechanism — matched-sim configs carry
 /// no `upu` section, so nothing changes).
 ///
-/// HONESTY MARKER: this makes the protected-payload PRODUCTION real. The
-/// spec-primary UPU delivery vehicle — Nudm_SDM_Notification after registration
-/// (TS 33.501 §6.15.2.1 step 5) — is DEFERRED until udmd grows SDM
-/// data-change-notification machinery (it has none today). This item does not
-/// implement the async post-registration delivery.
+/// It is the default for the subscribers whose data in the UDR has no `upuInfo`. A change of
+/// that data goes to a registered UE at once (#2790, `sdm_udr::information`).
 #[derive(Debug, Clone)]
 pub struct UpuConfig {
     /// TS 29.509 `UpuData[]` — an array of `UpuData` objects
@@ -1316,6 +1320,7 @@ impl UdmContext {
         if let Some(mut ue) = self.ue_find_by_supi(supi) {
             ue.expected_upu_xmac_iue = Some(xmac);
             ue.last_upu_counter = Some(counter);
+            ue.upu_sent = None;
             ue.ack_awaited_since = Some(Instant::now());
             return self.ue_update(&ue);
         }
@@ -1324,10 +1329,19 @@ impl UdmContext {
         if let Some(mut ue) = self.ue_add(supi) {
             ue.expected_upu_xmac_iue = Some(xmac);
             ue.last_upu_counter = Some(counter);
+            ue.upu_sent = None;
             ue.ack_awaited_since = Some(Instant::now());
             return self.ue_update(&ue);
         }
         false
+    }
+
+    /// #2790: what the UE parameters are that `supi` was sent last.
+    pub(crate) fn upu_set_sent(&self, supi: &str, sent: Option<UeParameters>) {
+        if let Some(mut ue) = self.ue_find_by_supi(supi) {
+            ue.upu_sent = sent;
+            self.ue_update(&ue);
+        }
     }
 
     /// F-06: peek the outstanding expected UPU-XMAC-I_UE + pinned Counter_UPU
@@ -1358,6 +1372,7 @@ impl UdmContext {
             // Single-use: consume the expected XMAC so a replayed ack fails.
             ue.expected_upu_xmac_iue = None;
             ue.last_upu_counter = None;
+            ue.upu_sent = None;
             return self.ue_update(&ue);
         }
         false
