@@ -4,7 +4,7 @@ use super::authenticated_supi_tests::{answers, kind, registered, At};
 use super::connection_end_tests::rig;
 use super::handler_tests::{dl_nas_message_type, registration_accept_of, Sent};
 use super::integrity_failure_tests::ue_reads;
-use super::slice_selection_tests::{register_as, update, update_request, Before};
+use super::slice_selection_tests::{register_a_ue, update, update_request, Before};
 use super::unconfirmed_identity_tests::Rig;
 use super::*;
 use crate::gmm_build::registration_type::{EMERGENCY, INITIAL, MOBILITY_UPDATING};
@@ -88,7 +88,7 @@ async fn a_barred_subscriber_is_not_registered_2973() {
         ("ROAMER_ACCESS_VPLMN_AP", INITIAL, false),
         ("ROAMER_ACCESS_HPLMN_AP", INITIAL, false),
     ]) {
-        let (allowed, sent, _) = register_as(kind, n, &s1, barred(bar), None).await;
+        let (allowed, sent, _) = register_a_ue(false, kind, n, &s1, barred(bar), None).await;
         assert_eq!(allowed.is_none(), refused, "{bar}, type {kind}");
         let reject = [0x7E, 0, message_type::REGISTRATION_REJECT, 15];
         let told = sent.windows(4).any(|w| w == reject);
@@ -137,7 +137,7 @@ async fn a_bar_ends_the_registration_or_the_sessions_2973() {
             "emergency registration",
             At::Connected,
             false,
-            vec![modify(5)],
+            vec![modify(5), modify(6)],
         ),
         (
             "sessions only",
@@ -152,7 +152,7 @@ async fn a_bar_ends_the_registration_or_the_sessions_2973() {
         rig.server.ue_auth_state.with_mut(x.id, |s| {
             s.initial_context_setup_response_received = true;
         });
-        if how.starts_with("emergency") {
+        if how == "emergency session" {
             let dnn = rig.server.emergency.emergency_dnn().to_string();
             let ctx = crate::context::amf_self();
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
