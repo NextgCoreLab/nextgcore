@@ -971,10 +971,12 @@ pub(crate) async fn post(uri: &str, body: &str) -> Result<u16, String> {
             nextgcore_sbi::log_redact::redact_callback_uri(uri)
         )
     })?;
-    let request = nextgcore_sbi::message::SbiRequest::post(notify_path(uri)).with_body(
-        body,
-        nextgcore_sbi::constants::content_type::APPLICATION_JSON,
-    );
+    let request = nextgcore_sbi::callback::Callback::NSMF_EVENT_EXPOSURE
+        .request(notify_path(uri))
+        .with_body(
+            body,
+            nextgcore_sbi::constants::content_type::APPLICATION_JSON,
+        );
     let client = nextgcore_sbi::client::SbiClient::new(
         nextgcore_sbi::security::sbi_peer_client_config(&host, port)
             .with_connect_timeout(std::time::Duration::from_secs(2))

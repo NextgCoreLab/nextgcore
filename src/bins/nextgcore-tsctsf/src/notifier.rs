@@ -33,6 +33,7 @@ const PAUSE: Duration = if cfg!(test) {
 const SWEEP_ABOVE: usize = 1024;
 
 struct Notification {
+    callback: nextgcore_sbi::callback::Callback,
     kind: &'static str,
     body: serde_json::Value,
 }
@@ -56,7 +57,12 @@ fn targets() -> std::sync::MutexGuard<'static, HashMap<String, Target>> {
 
 /// Queue `body` for `target`. False when the target is paused and the
 /// notification was dropped.
-pub fn send(target: &str, kind: &'static str, body: serde_json::Value) -> bool {
+pub fn send(
+    target: &str,
+    callback: nextgcore_sbi::callback::Callback,
+    kind: &'static str,
+    body: serde_json::Value,
+) -> bool {
     let mut targets = targets();
     let now = Instant::now();
     if targets.len() >= SWEEP_ABOVE {
@@ -74,7 +80,11 @@ pub fn send(target: &str, kind: &'static str, body: serde_json::Value) -> bool {
             loggable_target(target)
         );
     }
-    entry.waiting.push_back(Notification { kind, body });
+    entry.waiting.push_back(Notification {
+        callback,
+        kind,
+        body,
+    });
     if !entry.sending {
         entry.sending = true;
         crate::spawn_detached(send_queue(target.to_string()));
@@ -89,7 +99,7 @@ async fn send_queue(target: String) {
         let answered = {
             // The semaphore is never closed.
             let _permit = UNDER_WAY.acquire().await;
-            crate::post_notification(&target, next.kind, &next.body).await
+            crate::post_notification(&target, next.callback, next.kind, &next.body).await
         };
         record(&target, answered);
     }
@@ -150,6 +160,8 @@ pub async fn settled(target: &str) {
 mod tests {
     use super::*;
 
+    const TYPE: nextgcore_sbi::callback::Callback = nextgcore_sbi::callback::Callback::NTSCTSF_ASTI;
+
     /// A target that does not answer is paused after three failures, and gets
     /// one more try after the pause.
     #[tokio::test]
@@ -157,14 +169,24 @@ mod tests {
         // Not a usable URI, so each attempt fails without a peer.
         let target = "http://:0/a_target_that_does_not_answer_3127";
         for n in 0..FAILURES_TO_PAUSE {
-            assert!(send(target, "test", serde_json::json!(n)), "try {n}");
+            assert!(send(target, TYPE, "test", serde_json::json!(n)), "try {n}");
             settled(target).await;
         }
-        assert!(!send(target, "test", serde_json::json!("paused")));
+        assert!(!send(target, TYPE, "test", serde_json::json!("paused")));
         tokio::time::sleep(PAUSE + Duration::from_millis(50)).await;
-        assert!(send(target, "test", serde_json::json!("after the pause")));
+        assert!(send(
+            target,
+            TYPE,
+            "test",
+            serde_json::json!("after the pause")
+        ));
         settled(target).await;
-        assert!(!send(target, "test", serde_json::json!("paused again")));
+        assert!(!send(
+            target,
+            TYPE,
+            "test",
+            serde_json::json!("paused again")
+        ));
     }
 
     #[test]

@@ -1089,6 +1089,10 @@ mod tests {
         smf.start(move |req: message::SbiRequest| {
             let tx = tx.clone();
             async move {
+                nextgcore_sbi::test_support::assert_callback(
+                    &req,
+                    Some("Neasdf_DNSContext_dnsContextNotification"),
+                );
                 let body = req.http.content.as_deref().unwrap_or("null");
                 let _ = tx.send(serde_json::from_str(body).unwrap_or_default());
                 message::SbiResponse::with_status(204)

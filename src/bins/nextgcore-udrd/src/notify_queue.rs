@@ -109,7 +109,7 @@ fn backoff(failures: u32) -> Duration {
 
 /// One attempt: the status of the answer, or why there is none.
 async fn attempt(sub: &StoredSub, payload: &Value) -> Result<u16, String> {
-    deliver_notification(&sub.notify_uri, payload).await
+    deliver_notification(sub.kind.callback(), &sub.notify_uri, payload).await
 }
 
 /// The task of a queue. When it stops before the queue has ended, because the
@@ -214,6 +214,10 @@ mod tests {
             let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
             let server = SbiServer::on_listener(SbiServerConfig::new(addr), listener);
             let handler = move |req: SbiRequest| {
+                nextgcore_sbi::test_support::assert_callback(
+                    &req,
+                    Some("Nudr_DataRepository_policyDataChangeNotification; apiversion=2"),
+                );
                 let body = req.http.content.as_deref().unwrap_or_default();
                 sink.lock()
                     .unwrap()

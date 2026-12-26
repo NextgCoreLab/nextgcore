@@ -4091,7 +4091,15 @@ async fn forward_notification_to_af(
         }
     };
     let client = SbiClient::new(bounded(config));
-    match client.post_json(&path, &notification).await {
+    let sent = match api {
+        // An AF outside the 5GC, over T8: no SBI callback (TS 29.122 §5.2.8).
+        NorthboundApi::T8MonitoringEvent => client.post_json(&path, &notification).await,
+        NorthboundApi::NnefEventExposure => {
+            let callback = nextgcore_sbi::callback::Callback::NNEF_EVENT_EXPOSURE;
+            client.notify_json(callback, &path, &notification).await
+        }
+    };
+    match sent {
         Ok(response) if response.is_success() => {
             // nextgsim#480: the nefd step of the demo's ordered amfd -> nefd -> AF
             // chain, at info while the demo is on. Debug otherwise, as before.

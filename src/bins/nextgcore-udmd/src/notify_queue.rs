@@ -40,6 +40,7 @@ pub(crate) enum Wanted {
 
 #[derive(Debug)]
 pub(crate) struct Notification {
+    pub kind: nextgcore_sbi::callback::Callback,
     pub supi: String,
     pub callback: String,
     pub body: Value,
@@ -128,7 +129,7 @@ async fn send_in_order(key: Key) {
 
 /// One attempt: the status of the answer. The error does not name the callback whole.
 async fn post(n: &Notification) -> Result<u16, String> {
-    let sent = crate::sbi_path::udm_sbi_send_callback_notification(&n.callback, &n.body);
+    let sent = crate::sbi_path::udm_sbi_send_callback_notification(n.kind, &n.callback, &n.body);
     match tokio::time::timeout(SEND_TIMEOUT, sent).await {
         Ok(answer) => answer.map(|resp| resp.status),
         Err(_) => Err(format!("no answer in {} s", SEND_TIMEOUT.as_secs())),
@@ -252,6 +253,7 @@ mod tests {
 
     fn to(supi: &str, callback: &str, n: usize, wanted: Wanted) -> Notification {
         Notification {
+            kind: nextgcore_sbi::callback::Callback::NUDM_SDM,
             supi: supi.to_string(),
             callback: callback.to_string(),
             body: json!({ "n": n }),

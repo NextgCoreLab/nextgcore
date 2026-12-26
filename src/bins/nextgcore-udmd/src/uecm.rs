@@ -389,6 +389,7 @@ impl UdrClient {
         match self {
             UdrClient::Live => {
                 crate::notify_queue::send(crate::notify_queue::Notification {
+                    kind: nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
                     supi: supi.to_string(),
                     callback: callback_uri.to_string(),
                     body,
@@ -409,6 +410,7 @@ impl UdrClient {
             UdrClient::Live => {
                 let wanted = pdu_session_id.to_string();
                 crate::notify_queue::send(crate::notify_queue::Notification {
+                    kind: nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
                     supi: supi.to_string(),
                     callback: callback_uri.to_string(),
                     body,
@@ -1805,6 +1807,17 @@ impl MockUdr {
 
 #[cfg(test)]
 mod tests {
+    /// #3445: the old AMF is told with the callback type of TS 29.500 Table B-1.
+    #[tokio::test]
+    async fn a_deregistration_names_its_type_3445() {
+        crate::context::udm_context_init(64, 64);
+        let mut amf = nextgcore_sbi::test_support::CallbackSink::start().await;
+        let access = super::UecmAccess::ThreeGpp;
+        let supi = "imsi-001010000034450";
+        super::UdrClient::Live.tell_old_amf(supi, access, false, "amf-old", &amf.uri());
+        assert_eq!(amf.next().await, "Nudm_UECM_DeregistrationNotification");
+    }
+
     /// #789 review: the old AMF's dereg-notify URI carries its bearer token. Neither a
     /// failed send nor a UE context names it. What the queue logs: `notify_queue`'s tests.
     #[tokio::test]
@@ -1814,6 +1827,7 @@ mod tests {
 
         // The shared sender's errors name the URI redacted too.
         let err = crate::sbi_path::udm_sbi_send_callback_notification(
+            nextgcore_sbi::callback::Callback::NUDM_UECM_DEREGISTRATION,
             &format!("dereg-notify/{token}"),
             &json!({}),
         )

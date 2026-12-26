@@ -164,6 +164,7 @@ async fn the_sbi_transport_posts_the_notify_to_the_target_uri() {
     sink.start(move |r: SbiRequest| {
         let g = g.clone();
         async move {
+            nextgcore_sbi::test_support::assert_callback(&r, Some("Nsenf_SensingService_Notify"));
             let body = r.http.content.clone().unwrap_or_default();
             g.lock().unwrap().push((r.header.uri.clone(), body));
             SbiResponse::with_status(204)

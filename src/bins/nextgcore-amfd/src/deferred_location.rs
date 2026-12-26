@@ -422,7 +422,9 @@ async fn notify(request: &Request, ue: Option<&AmfUe>, outcome: Outcome<'_>) {
     };
     let body = notified_pos_info(request, ue, &outcome);
     for again in [true, false] {
-        let failure = match notify_client(&host, port).post_json(&path, &body).await {
+        let kind = nextgcore_sbi::callback::Callback::NAMF_LOCATION;
+        let client = notify_client(&host, port);
+        let failure = match client.notify_json(kind, &path, &body).await {
             Ok(response) if response.is_success() => return,
             Ok(response) => SendFailure::Status(response.status),
             Err(e) => SendFailure::of(&e),

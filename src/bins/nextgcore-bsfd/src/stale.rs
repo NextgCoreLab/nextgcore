@@ -172,7 +172,14 @@ async fn ask(batch: Batch) {
             .with_request_timeout(Duration::from_secs(3)),
     );
     let body = serde_json::json!({ "bindingIds": batch.ids });
-    let answer = match client.post_json(&path, &body).await {
+    let answer = match client
+        .notify_json(
+            nextgcore_sbi::callback::Callback::NBSF_MANAGEMENT_STALE_REGISTRATION,
+            &path,
+            &body,
+        )
+        .await
+    {
         Ok(resp) => match verdict(resp.status, resp.http.content.as_deref()) {
             Some(answer) => answer,
             None => {

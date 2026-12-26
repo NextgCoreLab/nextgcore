@@ -21,6 +21,15 @@ pub enum Collection {
 }
 
 impl Collection {
+    /// What a notification to a subscriber of the collection is.
+    pub fn callback(self) -> nextgcore_sbi::callback::Callback {
+        use nextgcore_sbi::callback::Callback;
+        match self {
+            Self::Analytics => Callback::NDCCF_ANALYTICS,
+            Self::Data => Callback::NDCCF_DATA,
+        }
+    }
+
     pub fn segment(self) -> &'static str {
         match self {
             Self::Analytics => "analytics-subscriptions",

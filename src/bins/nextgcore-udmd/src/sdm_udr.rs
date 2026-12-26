@@ -1788,7 +1788,11 @@ async fn deliver(supi: &str, sub: &UdmSdmSubscription, changes: &BySet<Vec<Value
     let body = modification_notification(&sub.id, items);
     let sent = tokio::time::timeout(
         CALL_TIMEOUT,
-        crate::sbi_path::udm_sbi_send_callback_notification(callback, &body),
+        crate::sbi_path::udm_sbi_send_callback_notification(
+            nextgcore_sbi::callback::Callback::NUDM_SDM,
+            callback,
+            &body,
+        ),
     )
     .await;
     match sent {
@@ -2509,10 +2513,14 @@ mod tests {
     }
 
     async fn post(uri: &str, body: &Value) -> u16 {
-        crate::sbi_path::udm_sbi_send_callback_notification(uri, body)
-            .await
-            .expect("answered")
-            .status
+        crate::sbi_path::udm_sbi_send_callback_notification(
+            nextgcore_sbi::callback::Callback::NUDM_SDM,
+            uri,
+            body,
+        )
+        .await
+        .expect("answered")
+        .status
     }
 
     /// The locks, a dev profile, fresh UDM and AMF contexts, the UDR env pointed at
@@ -2825,8 +2833,12 @@ mod tests {
             &json!({"gpsis": ["msisdn-1"]}),
             &json!({"gpsis": ["msisdn-2"]}),
         );
-        let answered =
-            nextgcore_udrd::data_store::deliver_notification(&udm_callback, &notify).await;
+        let answered = nextgcore_udrd::data_store::deliver_notification(
+            nextgcore_sbi::callback::Callback::NUDR_SUBSCRIPTION_DATA,
+            &udm_callback,
+            &notify,
+        )
+        .await;
         assert_eq!(answered, Ok(204), "answered before the consumer");
         // Each answers within the UDM's bound, and is told once.
         tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -3158,7 +3170,12 @@ mod tests {
 
         let first = udr_notify(supi, &udm_callback, &gpsis(1), &gpsis(2));
         assert_eq!(
-            nextgcore_udrd::data_store::deliver_notification(&udm_callback, &first).await,
+            nextgcore_udrd::data_store::deliver_notification(
+                nextgcore_sbi::callback::Callback::NUDR_SUBSCRIPTION_DATA,
+                &udm_callback,
+                &first
+            )
+            .await,
             Ok(204)
         );
         wait_answers(&seen, 503, 1).await;
@@ -3198,7 +3215,12 @@ mod tests {
         );
         let second = udr_notify(supi, &udm_callback, &gpsis(2), &gpsis(3));
         assert_eq!(
-            nextgcore_udrd::data_store::deliver_notification(&udm_callback, &second).await,
+            nextgcore_udrd::data_store::deliver_notification(
+                nextgcore_sbi::callback::Callback::NUDR_SUBSCRIPTION_DATA,
+                &udm_callback,
+                &second
+            )
+            .await,
             Ok(204),
             "the restored leg admits the UDR"
         );

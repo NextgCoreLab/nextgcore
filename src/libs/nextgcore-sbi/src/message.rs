@@ -428,8 +428,8 @@ impl SbiHttpMessage {
     }
 
     /// Set the `3gpp-Sbi-Callback` header identifying a notification callback.
-    pub fn set_callback(&mut self, callback: impl Into<String>) {
-        self.set_header(custom_header::CALLBACK, callback);
+    pub fn set_callback(&mut self, callback: crate::callback::Callback) {
+        self.set_header(custom_header::CALLBACK, callback.header_value());
     }
 
     /// Get the `3gpp-Sbi-Message-Priority` header (TS 29.500 Section
@@ -1654,7 +1654,7 @@ mod tests {
     #[test]
     fn test_custom_sbi_header_accessors() {
         let mut http = SbiHttpMessage::new();
-        http.set_callback("Nsmf_PDUSession_StatusNotify");
+        http.set_callback(crate::callback::Callback::NAMF_EVENT_EXPOSURE);
         http.set_message_priority(40); // clamped to 31
         http.set_routing_binding("bl=nf-instance; nfinst=54804518");
         http.set_binding("bl=nf-set; nfset=set1.smfset.5gc.mnc012.mcc345");
@@ -1662,7 +1662,7 @@ mod tests {
 
         assert_eq!(
             http.callback().map(String::as_str),
-            Some("Nsmf_PDUSession_StatusNotify")
+            Some("Namf_EventExposure_Notify")
         );
         assert_eq!(http.message_priority(), Some(31));
         assert!(http.routing_binding().is_some());

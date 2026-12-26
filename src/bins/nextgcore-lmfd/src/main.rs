@@ -2896,7 +2896,9 @@ async fn post_event_notify(
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(Duration::from_secs(3)),
     );
-    let request = SbiRequest::post(path).with_body(json, "application/json");
+    let request = nextgcore_sbi::callback::Callback::NLMF_LOCATION_EVENT
+        .request(path)
+        .with_body(json, "application/json");
     client
         .send_request(request)
         .await

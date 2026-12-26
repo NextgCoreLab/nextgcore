@@ -1308,8 +1308,9 @@ fn send_to_consumer(
         .map(|i| path[i..].to_string())
         .unwrap_or_else(|| "/".to_string());
     let client = SbiClient::for_peer(&host, port);
+    let callback = sub.resource.collection.callback();
     Some(tokio::spawn(async move {
-        match client.post_json(&path_owned, &notif).await {
+        match client.notify_json(callback, &path_owned, &notif).await {
             // The consumer no longer has the subscription (TS 29.500 §6.2.3: a
             // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
             // may for any other 404), so neither does this DCCF.
@@ -1682,6 +1683,12 @@ mod data_management_tests {
                 async move {
                     if let Some(body) = req.http.content.as_deref() {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                            let kind = if v.get("anaNotifCorrId").is_some() {
+                                "Ndccf_DataManagement_dccfAnalyticsNotification"
+                            } else {
+                                "Ndccf_DataManagement_dccfDataNotification"
+                            };
+                            nextgcore_sbi::test_support::assert_callback(&req, Some(kind));
                             sink.lock().unwrap_or_else(|e| e.into_inner()).push(v);
                         }
                     }

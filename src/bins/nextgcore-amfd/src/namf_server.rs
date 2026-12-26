@@ -3601,12 +3601,19 @@ async fn deliver_event_notifications(
 
     let client = notify_client(&host, port);
 
-    let response = client.post_json(&path, &body).await.map_err(|e| {
-        format!(
-            "notify POST to {logged_uri} failed: {}",
-            nextgcore_sbi::log_redact::SendFailure::of(&e)
+    let response = client
+        .notify_json(
+            nextgcore_sbi::callback::Callback::NAMF_EVENT_EXPOSURE,
+            &path,
+            &body,
         )
-    })?;
+        .await
+        .map_err(|e| {
+            format!(
+                "notify POST to {logged_uri} failed: {}",
+                nextgcore_sbi::log_redact::SendFailure::of(&e)
+            )
+        })?;
 
     if response.is_success() {
         // INFO, like N1MessageNotify's delivery line: the operator's record
@@ -5143,7 +5150,11 @@ async fn deliver_subscription_id_change(
     }
 
     let response = notify_client(&host, port)
-        .post_json(&path, &body)
+        .notify_json(
+            nextgcore_sbi::callback::Callback::NAMF_EVENT_EXPOSURE_SUBSCRIPTION_ID_CHANGE,
+            &path,
+            &body,
+        )
         .await
         .map_err(|e| format!("subsChange POST to {logged} failed: {e}"))?;
     if response.is_success() {
@@ -5512,7 +5523,14 @@ pub fn send_n1n2_failure_notification(notify_uri: String, cause: &str, n1n2_msg_
             "n1n2MsgDataUri": n1n2_msg_data_uri,
         });
         let client = notify_client(&host, port);
-        match client.post_json(&path, &body).await {
+        match client
+            .notify_json(
+                nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_N1N2_TRANSFER_FAILURE,
+                &path,
+                &body,
+            )
+            .await
+        {
             Ok(resp) if resp.is_success() => {
                 log::info!(
                     "N1N2 failure notification delivered to {notify_uri}",
@@ -5576,13 +5594,16 @@ pub(crate) fn build_n2_info_notify_request(
     if let Some(corr) = lcs_correlation_id {
         notification["lcsCorrelationId"] = json!(corr);
     }
-    Ok(SbiRequest::post(path)
-        .with_json_body(&notification)?
-        .with_part(SbiPart::with_content(
-            N2_INFO_NOTIFY_NRPPA_CONTENT_ID,
-            nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
-            bytes::Bytes::copy_from_slice(nrppa_pdu),
-        )))
+    Ok(
+        nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_N1N2_MESSAGE
+            .request(path)
+            .with_json_body(&notification)?
+            .with_part(SbiPart::with_content(
+                N2_INFO_NOTIFY_NRPPA_CONTENT_ID,
+                nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
+                bytes::Bytes::copy_from_slice(nrppa_pdu),
+            )),
+    )
 }
 
 /// Build the NonUeN2InfoNotify for an uplink non-UE-associated NRPPa PDU (#807,
@@ -5615,13 +5636,16 @@ pub fn build_non_ue_nrppa_info_notify_request(
     if let Some(node) = ran_node_id {
         notification["ranNodeId"] = node.clone();
     }
-    Ok(SbiRequest::post(path)
-        .with_json_body(&notification)?
-        .with_part(SbiPart::with_content(
-            N2_INFO_NOTIFY_NRPPA_CONTENT_ID,
-            nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
-            bytes::Bytes::copy_from_slice(nrppa_pdu),
-        )))
+    Ok(
+        nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_N2_INFO
+            .request(path)
+            .with_json_body(&notification)?
+            .with_part(SbiPart::with_content(
+                N2_INFO_NOTIFY_NRPPA_CONTENT_ID,
+                nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
+                bytes::Bytes::copy_from_slice(nrppa_pdu),
+            )),
+    )
 }
 
 /// POST a non-UE NRPPa NonUeN2InfoNotify (#807). Fire-and-forget, like
@@ -5817,13 +5841,16 @@ pub(crate) fn build_non_ue_n2_info_notify_request(
     if let Some(corr) = notif_correlation_id {
         notification["notifCorrelationId"] = json!(corr);
     }
-    Ok(SbiRequest::post(path)
-        .with_json_body(&notification)?
-        .with_part(SbiPart::with_content(
-            NON_UE_N2_INFO_NOTIFY_PWS_CONTENT_ID,
-            nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
-            bytes::Bytes::copy_from_slice(ngap_pdu),
-        )))
+    Ok(
+        nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_N2_INFO
+            .request(path)
+            .with_json_body(&notification)?
+            .with_part(SbiPart::with_content(
+                NON_UE_N2_INFO_NOTIFY_PWS_CONTENT_ID,
+                nextgcore_sbi::constants::content_type::APPLICATION_NGAP,
+                bytes::Bytes::copy_from_slice(ngap_pdu),
+            )),
+    )
 }
 
 /// POST a NonUeN2InfoNotify to a PWS consumer's registered
@@ -5991,13 +6018,16 @@ pub fn build_n1_message_notify_request(
     if let Some(supi) = supi {
         notification["supi"] = json!(supi);
     }
-    Ok(SbiRequest::post(path)
-        .with_json_body(&notification)?
-        .with_part(SbiPart::with_content(
-            N1_MESSAGE_NOTIFY_CONTENT_ID,
-            nextgcore_sbi::constants::content_type::APPLICATION_5GNAS,
-            bytes::Bytes::copy_from_slice(n1_payload),
-        )))
+    Ok(
+        nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_N1N2_MESSAGE
+            .request(path)
+            .with_json_body(&notification)?
+            .with_part(SbiPart::with_content(
+                N1_MESSAGE_NOTIFY_CONTENT_ID,
+                nextgcore_sbi::constants::content_type::APPLICATION_5GNAS,
+                bytes::Bytes::copy_from_slice(n1_payload),
+            )),
+    )
 }
 
 /// POST an N1MessageNotify to the LMF's registered `n1NotifyCallbackUri`
@@ -11052,6 +11082,11 @@ mod tests {
         server
             .start(move |req: SbiRequest| {
                 let tx = tx.clone();
+                let of = req.http.callback().cloned().unwrap_or_default();
+                assert!(of.starts_with("Namf_"), "{}: {of:?}", req.header.uri);
+                if req.header.uri.contains("/namf-status/") {
+                    assert_eq!(of, "Namf_Communication_AMFStatusChangeNotify");
+                }
                 async move {
                     let _ = tx
                         .send((
@@ -20829,6 +20864,21 @@ mod tests {
             reporting_threshold: None,
             location_filters: Vec::new(),
         };
+        let mut nf = nextgcore_sbi::test_support::CallbackSink::start().await;
+        let there = EventSubscription {
+            notify_uri: nf.uri(),
+            subs_change_notify_uri: Some(nf.uri()),
+            ..sub.clone()
+        };
+        let uri = "http://amf/namf-evts/v1/subscriptions/x".to_string();
+        let changed = there.clone();
+        deliver_subscription_id_change(changed, "SUBSCRIPTION_ID_CHANGE", uri)
+            .await
+            .expect("delivered");
+        assert_eq!(
+            nf.next().await,
+            "Namf_EventExposure_onSubscriptionIdChangeEvtReport"
+        );
         let err = deliver_subscription_id_change(
             sub,
             "SUBSCRIPTION_ID_CHANGE",
@@ -20839,6 +20889,61 @@ mod tests {
         assert!(!err.contains("secret1440"), "the token is logged: {err}");
         assert!(err.contains("ee-amf-subs-change/<redacted>"), "{err}");
         assert!(err.contains("failed"), "the reason is kept: {err}");
+    }
+
+    /// #3445: what the AMF sends to a callback URI names its type.
+    #[tokio::test]
+    async fn the_notifications_name_their_type_3445() {
+        let mut nf = nextgcore_sbi::test_support::CallbackSink::start().await;
+        super::send_n1n2_failure_notification(nf.uri(), "UE_NOT_RESPONDING", "/m/1".to_string());
+        assert_eq!(nf.next().await, "Namf_Communication_onN1N2TransferFailure");
+        let status = crate::mbs_broadcast::BroadcastNotify {
+            context_ref: 1,
+            callback_uri: nf.uri(),
+            body: json!({}),
+            parts: Vec::new(),
+        };
+        crate::mbs_broadcast::send_notify(&status).await;
+        assert_eq!(
+            nf.next().await,
+            "Namf_MBSBroadcast_contextStatusNotification"
+        );
+        crate::mbs_transfer::dispatch(vec![(nf.uri(), json!({}))]);
+        assert_eq!(nf.next().await, "Namf_MBSCommunication_notification");
+
+        let node = json!({});
+        for (request, wanted) in [
+            (
+                build_n1_message_notify_request("/cb", None, "LPP", None, None, &[1]),
+                "Namf_Communication_onN1N2MessageNotify",
+            ),
+            (
+                build_n2_info_notify_request("/cb", "s", None, None, &[1]),
+                "Namf_Communication_onN1N2MessageNotify",
+            ),
+            (
+                build_non_ue_nrppa_info_notify_request("/cb", "s", None, None, &[1]),
+                "Namf_Communication_onN2InfoNotify",
+            ),
+            (
+                super::build_non_ue_n2_info_notify_request(
+                    "/cb",
+                    "s",
+                    "PWS",
+                    1,
+                    1,
+                    &node,
+                    false,
+                    None,
+                    None,
+                    &[1],
+                ),
+                "Namf_Communication_onN2InfoNotify",
+            ),
+        ] {
+            let request = request.expect("built");
+            assert_eq!(request.http.callback().map(String::as_str), Some(wanted));
+        }
     }
 
     /// **#1641 review (M1)**: a transferred REACHABILITY_REPORT subscription keeps its

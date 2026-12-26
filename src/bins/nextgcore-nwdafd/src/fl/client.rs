@@ -1298,7 +1298,11 @@ impl Client {
                 return Err("the subscription moved on or is gone".to_string());
             };
             let client = crate::notification_dispatcher::notify_client(&host, port);
-            let post = client.post_json(&path, &body);
+            let post = client.notify_json(
+                nextgcore_sbi::callback::Callback::NNWDAF_ML_MODEL_TRAINING,
+                &path,
+                &body,
+            );
             let budget = self.notify_budget;
             match tokio::time::timeout(budget, post).await {
                 Ok(Ok(r)) if (200..300).contains(&r.status) => return Ok(()),

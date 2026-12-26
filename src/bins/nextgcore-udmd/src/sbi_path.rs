@@ -1089,6 +1089,7 @@ fn parse_callback_uri(uri: &str) -> Option<(String, u16, String)> {
 /// having one implementation means a fix to the URI parsing or the client reaches
 /// every notification the UDM sends.
 pub async fn udm_sbi_send_callback_notification(
+    callback: nextgcore_sbi::callback::Callback,
     callback_uri: &str,
     body: &serde_json::Value,
 ) -> Result<SbiResponse, String> {
@@ -1103,7 +1104,7 @@ pub async fn udm_sbi_send_callback_notification(
     })?;
     let client = global_context().get_callback_client(&host, port).await;
     client
-        .post_json(&path, body)
+        .notify_json(callback, &path, body)
         .await
         .map_err(|e| format!("Notification POST to {} failed: {e}", logged_uri()))
 }

@@ -13355,7 +13355,14 @@ async fn send_sm_context_status_notification(
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
     let _ = state_writer::written().await;
-    match client.post_json(&path, &body).await {
+    match client
+        .notify_json(
+            nextgcore_sbi::callback::Callback::NSMF_SM_CONTEXT_STATUS,
+            &path,
+            &body,
+        )
+        .await
+    {
         Ok(resp) => log::info!(
             "SmContextStatusNotification ({resource_status}) → {status_uri}: status={}",
             resp.status,
@@ -21625,6 +21632,19 @@ mod tests {
             build_sm_context_status_notification("RELEASED", Some("PDU_SESSION_HANDED_OVER"));
         assert_eq!(with_cause["statusInfo"]["resourceStatus"], "RELEASED");
         assert_eq!(with_cause["statusInfo"]["cause"], "PDU_SESSION_HANDED_OVER");
+    }
+
+    /// #3445: the notifications to an AMF and to an event consumer name their type.
+    #[tokio::test]
+    async fn the_notifications_name_their_type_3445() {
+        let mut nf = nextgcore_sbi::test_support::CallbackSink::start().await;
+        send_sm_context_status_notification(Some(&nf.uri()), "RELEASED", None).await;
+        assert_eq!(
+            nf.next().await,
+            "Nsmf_PDUSession_smContextStatusNotification"
+        );
+        assert_eq!(event_exposure::post(&nf.uri(), "{}").await, Ok(204));
+        assert_eq!(nf.next().await, "Nsmf_EventExposure_myNotification");
     }
 
     /// A missing smContextStatusUri is a silent no-op (notifications disabled).

@@ -23,6 +23,8 @@ async fn af(answers: Vec<SbiResponse>) -> Af {
         .start(move |req: SbiRequest| {
             let (sink, answers) = (sink.clone(), answers.clone());
             async move {
+                // Over T8, no SBI header.
+                nextgcore_sbi::test_support::assert_callback(&req, None);
                 let body = req.http.content.as_deref().unwrap_or("null");
                 sink.lock()
                     .unwrap()
@@ -159,5 +161,18 @@ fn a_full_queue_loses_the_oldest_2638() {
         let mut wanted = vec![json!(0), json!(0)];
         wanted.extend((3..=WAITING + 2).map(|n| json!(n)));
         assert_eq!(af.got(), wanted);
+    });
+}
+
+/// #3445: a notification of `Nnef_EventExposure` names its type.
+#[test]
+fn a_notification_to_an_nf_names_its_type_3445() {
+    let _guard = lock_globals();
+    reset_context();
+    block_on(async {
+        let mut nf = nextgcore_sbi::test_support::CallbackSink::start().await;
+        let api = NorthboundApi::NnefEventExposure;
+        send("sub-3445", api, nf.uri(), json!({"notifId": "n"}));
+        assert_eq!(nf.next().await, "Nnef_EventExposure_myNotification");
     });
 }

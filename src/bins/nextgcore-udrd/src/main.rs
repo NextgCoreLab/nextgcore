@@ -4314,7 +4314,13 @@ async fn am_data_watch_pass_with(now: std::time::Instant, now_epoch: i64, max: u
             let _permit = limit.acquire_owned().await.ok();
             let payload = data_store::data_change_notify(&sub, &supi, changed);
             let target = nextgcore_sbi::log_redact::redact_last_segment(&sub.notify_uri);
-            let outcome = match data_store::deliver_notification(&sub.notify_uri, &payload).await {
+            let outcome = match data_store::deliver_notification(
+                sub.kind.callback(),
+                &sub.notify_uri,
+                &payload,
+            )
+            .await
+            {
                 Ok(status) if (200..300).contains(&status) => {
                     log::info!("[{supi}] provisioned data change notified to {target}: {status}");
                     WatchOutcome::Advance(now_data, true)

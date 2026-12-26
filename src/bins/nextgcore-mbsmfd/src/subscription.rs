@@ -649,7 +649,11 @@ impl SubscriptionStore {
 ///
 /// Failures are logged as warnings; the caller must not depend on delivery
 /// confirmation (spec allows best-effort for outbound notify). [mbsmfd-05]
-pub async fn send_notify_post(notify_uri: &str, body: &impl Serialize) {
+pub async fn send_notify_post(
+    callback: nextgcore_sbi::callback::Callback,
+    notify_uri: &str,
+    body: &impl Serialize,
+) {
     let body_val = match serde_json::to_value(body) {
         Ok(v) => v,
         Err(e) => {
@@ -673,7 +677,7 @@ pub async fn send_notify_post(notify_uri: &str, body: &impl Serialize) {
     let sbi_ctx = nextgcore_sbi::context::global_context();
     let client = sbi_ctx.get_callback_client(&host, port).await;
 
-    match client.post_json(&path, &body_val).await {
+    match client.notify_json(callback, &path, &body_val).await {
         Ok(rsp) if rsp.status / 100 == 2 => {
             log::debug!(
                 "[sub] notification delivered to {notify_uri} ({})",

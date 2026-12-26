@@ -1688,7 +1688,14 @@ fn spawn_bsf_notifications(
                     .with_connect_timeout(Duration::from_secs(2))
                     .with_request_timeout(Duration::from_secs(3)),
             );
-            let delivered = match client.post_json(&path, &body).await {
+            let delivered = match client
+                .notify_json(
+                    nextgcore_sbi::callback::Callback::NBSF_MANAGEMENT,
+                    &path,
+                    &body,
+                )
+                .await
+            {
                 Ok(resp) if resp.is_success() => {
                     log::debug!(
                         "BsfNotification delivered to {uri} for {sub_id} (status {})",
@@ -6118,6 +6125,10 @@ mod tests {
         pcf.start(move |req: SbiRequest| {
             let (ended, asked) = (Arc::clone(&pcf_ended), Arc::clone(&pcf_asked));
             async move {
+                nextgcore_sbi::test_support::assert_callback(
+                    &req,
+                    Some("Nbsf_Management_StaleRegNotif"),
+                );
                 let body: serde_json::Value =
                     serde_json::from_str(req.http.content.as_deref().unwrap_or("{}")).unwrap();
                 let mut ids: Vec<String> = serde_json::from_value(body["bindingIds"].clone())
@@ -6559,6 +6570,10 @@ mod tests {
         cb.start(move |req: SbiRequest| {
             let sink = Arc::clone(&sink);
             async move {
+                nextgcore_sbi::test_support::assert_callback(
+                    &req,
+                    Some("Nbsf_Management_myNotification"),
+                );
                 if let Some(body) = req.http.content.as_deref() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
                         sink.lock().unwrap_or_else(|e| e.into_inner()).push(v);
@@ -6709,6 +6724,10 @@ mod tests {
         cb.start(move |req: SbiRequest| {
             let sink = Arc::clone(&sink);
             async move {
+                nextgcore_sbi::test_support::assert_callback(
+                    &req,
+                    Some("Nbsf_Management_myNotification"),
+                );
                 if let Some(body) = req.http.content.as_deref() {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
                         sink.lock().unwrap_or_else(|e| e.into_inner()).push(v);
