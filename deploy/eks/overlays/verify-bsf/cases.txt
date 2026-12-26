@@ -8,3 +8,9 @@ same-pcf first=201
 same-pcf other_dnn=403 cause=EXISTING_BINDING_INFO_FOUND pcf=pcf1.example.com
 same-pcf per_dnn=201
 same-pcf at_once=40 taken=1 refused=39
+pairs no_pair=400 cause=MANDATORY_IE_MISSING
+pairs told=\+session:internet,\+session:ims,-session:internet,-session:ims
+combination subscribed=201 later_event=left_out
+combination known=\+pair:internet
+combination sessions=40 told=\+pair:internet,-pair:internet
+consumers allowed=5G_DDNMF,AF,MBSF,NEF,NWDAF,PCF,SCP,SMF,TSCTSF

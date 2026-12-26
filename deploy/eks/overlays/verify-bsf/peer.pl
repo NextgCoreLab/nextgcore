@@ -340,7 +340,9 @@ sub posts { # PATH BODY: where the resource is
     stop("not created: $r->{status}") unless $r->{status} eq '201';
     return $r;
 }
-sub subscription { return { supi => $SUPI, notifUri => at('consumer') . '/notify', notifCorreId => 'c-1', events => [@_] } }
+sub pair { return { snssai => { sst => 1 }, dnn => $_[0] } }
+sub subscription { return { supi => $SUPI, notifUri => at('consumer') . '/notify', notifCorreId => 'c-1', events => [@_],
+    snssaiDnnPairs => pair('internet') } }
 sub events { # of a BsfNotification: NAME[MEMBERS of the binding]
     my @e = map { my $i = ($_->{pcfForPduSessInfos} || [$_->{pcfForUeInfo}])->[0];
         ($_->{event} =~ /PDU_SESSION/ ? 'session[' : 'ue[') . join('+', sort keys %$i) . ']' } @{ $_[0]{eventNotifs} || [] };
@@ -380,6 +382,56 @@ sub case_same_pcf {
     my %n;
     $n{ answer($_)->{status} }++ for @calls;
     show(at_once => scalar @calls, taken => $n{201}, refused => $n{403});
+}
+
+sub short { # of a BsfNotification: +session:DNN, -session:DNN, +pair:DNN, -pair:DNN or +ue
+    return map {
+        my $e = $_;
+        ($e->{event} =~ /_DEREG/ ? '-' : '+') . ($e->{pcfForUeInfo} ? 'ue'
+            : $e->{matchSnssaiDnns} ? 'pair:' . join('+', map { $_->{dnn} } @{ $e->{matchSnssaiDnns} })
+            : 'session:' . $e->{pcfForPduSessInfos}[0]{dnn})
+    } @{ $_[0]{eventNotifs} || [] };
+}
+sub told { # what the consumer was told, until a UE binding made now
+    posts('pcf-ue-bindings', { supi => $SUPI, pcfForUeIpEndPoints => @PCF });
+    my $all = sub { map { short($_->{json}) } sort { $a->{at} <=> $b->{at} } seen('consumer', qr{^/notify}) };
+    run(10, sub { grep { $_ eq '+ue' } $all->() });
+    return join(',', grep { $_ ne '+ue' } $all->()) || 'none';
+}
+sub session { my ($n, $dnn) = @_; return posts('pcfBindings', { %SESSION, ipv4Addr => "10.45.30.$n", ipv6Prefix => "2001:db8:$n\::/64",
+    dnn => $dnn })->{headers}{location} }
+
+sub case_pairs {
+    start();
+    my @session = map { "PCF_PDU_SESSION_BINDING_$_" } qw(REGISTRATION DEREGISTRATION);
+    my $none = subscription(@session);
+    delete $none->{snssaiDnnPairs};
+    my $r = ask('POST', "$BSF/subscriptions", $none);
+    show(no_pair => $r->{status}, cause => $r->{json}{cause});
+    posts('subscriptions', { %{ subscription(@session, $EVENTS[1]) }, addSnssaiDnnPairs => [pair('ims')], gpsi => 'msisdn-1' });
+    my @at = map { session($_, (qw(internet ims edge))[$_ - 1]) } 1 .. 3;
+    posts('pcfBindings', { %SESSION, ipv4Addr => '10.45.30.4', gpsi => 'msisdn-2' });
+    ask('DELETE', $_) for @at;
+    show(told => told());
+}
+
+sub case_combination {
+    start();
+    my @pair = map { "SNSSAI_DNN_BINDING_$_" } qw(REGISTRATION DEREGISTRATION);
+    my $s = ask('POST', "$BSF/subscriptions", subscription(@pair, 'A_LATER_EVENT', $EVENTS[1]));
+    show(subscribed => $s->{status}, later_event => (grep { $_ eq 'A_LATER_EVENT' } @{ $s->{json}{events} || [] }) ? 'taken' : 'left_out');
+    my @calls = map { call('POST', "$BSF/pcfBindings", { %SESSION, ipv4Addr => "10.45.30.$_", ipv6Prefix => "2001:db8:$_\::/64" }) } 100 .. 139;
+    my @at = map { answer($_)->{headers}{location} } @calls;
+    my $late = ask('POST', "$BSF/subscriptions", { %{ subscription(@pair) }, notifUri => at('consumer') . '/late' });
+    show(known => join(',', short($late->{json})) || 'none');
+    answer($_) for map { call('DELETE', $_) } @at;
+    show(sessions => scalar @at, told => told());
+}
+
+sub case_consumers {
+    start();
+    my ($profile) = map { $_->{json} } grep { $_->{method} eq 'PUT' } seen('nrf', qr{/nf-instances/});
+    show(allowed => join ',', sort @{ $profile->{nfServices}[0]{allowedNfTypes} });
 }
 
 sub case_self_test {

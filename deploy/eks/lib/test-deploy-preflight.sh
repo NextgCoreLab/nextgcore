@@ -42,6 +42,7 @@ cat >"${T}/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
 case "$*" in
   "config current-context") echo "kind-nextg" ;;
+  *" --ignore-not-found "*) ;; # as kubectl: no output and exit 0
   *) echo 'Error from server (NotFound): not found' >&2; exit 1 ;;
 esac
 STUB
