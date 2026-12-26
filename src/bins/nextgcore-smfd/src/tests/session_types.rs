@@ -1,0 +1,71 @@
+use super::*;
+use pdu_session_type::{ETHERNET, IPV4, IPV4V6, IPV6};
+
+fn parsed(yaml: &str) -> Result<Vec<DnnTypes>, String> {
+    parse(serde_yaml::from_str(yaml).map_err(|e| e.to_string())?)
+}
+
+/// Without an entry a DNN has IPv4 alone; the closest entry counts.
+#[test]
+fn ipv6_is_off_until_a_dnn_names_it_2668() {
+    let types =
+        parsed("[{dnn: ims, allowed: [IPV6]}, {dnn: ims, s_nssai: {sst: 2}, allowed: [IPV4V6]}]")
+            .unwrap();
+    let of = |dnn, sst| Allowed::configured(&types, dnn, Some((sst, None)));
+    assert_eq!(of("internet", 1), Allowed::IPV4);
+    assert_eq!(of("IMS", 1), Allowed::of(false, true, false));
+    assert_eq!(of("ims", 2), Allowed::of(true, true, true));
+    for wrong in [
+        "[{dnn: ims, allowed: []}]",
+        "[{dnn: ims, allowed: [ETHERNET]}]",
+        "[{dnn: '', allowed: [IPV4]}]",
+        "[{dnn: ims}]",
+        "[{dnn: ims, allowed: [IPV4], type: IPV6}]",
+        "[{allowed: [IPV4]}, {allowed: [IPV6]}]",
+        "[{s_nssai: {sst: 1, sd: 12}, allowed: [IPV4]}]",
+    ] {
+        assert!(parsed(wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn the_type_is_one_that_is_allowed_2668() {
+    let v4 = Allowed::IPV4;
+    let v6 = Allowed::of(false, true, false);
+    let either = Allowed::of(true, true, false);
+    let both = Allowed::of(false, false, true);
+    for (allowed, requested, want) in [
+        (v4, Some(IPV4), Ok((IPV4, None))),
+        (v4, Some(IPV4V6), Ok((IPV4, Some(50)))),
+        (v4, Some(IPV6), Err(Some(50))),
+        (v4, Some(ETHERNET), Err(Some(50))),
+        (v4, None, Ok((IPV4, None))),
+        (v6, Some(IPV4), Err(Some(51))),
+        (v6, Some(IPV4V6), Ok((IPV6, Some(51)))),
+        (v6, Some(IPV6), Ok((IPV6, None))),
+        (v6, None, Ok((IPV6, None))),
+        (either, Some(IPV6), Ok((IPV6, None))),
+        (either, Some(IPV4V6), Ok((IPV4, Some(50)))),
+        (both, Some(IPV4V6), Ok((IPV4V6, None))),
+        (both, Some(IPV4), Ok((IPV4, None))),
+        (both, Some(IPV6), Ok((IPV6, None))),
+        (v4.and(v6), Some(IPV4), Err(None)),
+        // The UPF or the subscription takes IPv6 away.
+        (both.and(v4), Some(IPV4V6), Ok((IPV4, Some(50)))),
+        (both.and(v4), Some(IPV6), Err(Some(50))),
+    ] {
+        assert_eq!(allowed.select(requested), want, "{allowed:?} {requested:?}");
+    }
+}
+
+#[test]
+fn a_subscription_names_types_2668() {
+    let of = |types: &[&str]| {
+        let types: Vec<String> = types.iter().map(ToString::to_string).collect();
+        Allowed::subscribed(&types)
+    };
+    assert_eq!(of(&[]), Allowed::of(true, true, true));
+    assert_eq!(of(&["IPV4V6"]), Allowed::of(true, true, true));
+    assert_eq!(of(&["IPV4", "ETHERNET"]), Allowed::IPV4);
+    assert!(!of(&["ETHERNET"]).has_ipv6());
+}

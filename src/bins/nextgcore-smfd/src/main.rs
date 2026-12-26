@@ -66,6 +66,7 @@ mod n4_identity; // #797: the PFCP Node ID and CP F-SEID address
 mod n4_release; // #2658: N4 session deletions until the UPF confirms them
 mod n6_delay; // #1502: N6 delay measurement, provisioned over N4 association (TS 29.244 §5.33.8)
 use nextgcore_sbi::owner_binding; // #1860, on the shared #1865 helper
+mod ipv6_pools; // #2668: a /64 for each IPv6 session
 mod iupf; // #2208: an intermediate UPF on N9 (TS 23.502 §4.3.5.4)
 mod kept_client; // #3266: one SBI client per PCF, NSACF and NRF
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
@@ -87,6 +88,7 @@ mod serving_smf_change; // #2777: another SMF has the PDU session (TS 29.503 §5
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
 mod session_metrics; // #1368: PDU session establishment counters (TS 28.552 §5.3.1)
 mod session_modification;
+mod session_types; // #2668: the PDU session types of a DNN
 pub mod slicing; // Rel-17: per-slice QoS profiles
 mod sm_policy_association; // #2724: an SM policy association and the PCF it is at
 mod smf_sm;
