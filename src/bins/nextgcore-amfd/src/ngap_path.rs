@@ -121,11 +121,10 @@ enum ModifyIndicationAnswer {
 }
 
 enum NgapTransport {
-    /// Boxed: the userspace server is several hundred bytes, the kernel one a few
-    /// handles (clippy `large_enum_variant` under `kernel-sctp`).
+    // Both boxed: each is hundreds of bytes (clippy `large_enum_variant` under `kernel-sctp`).
     Userspace(Box<SctpServer>),
     #[cfg(feature = "kernel-sctp")]
-    Kernel(nextgcore_sctp::KernelSctpServer),
+    Kernel(Box<nextgcore_sctp::KernelSctpServer>),
 }
 
 impl NgapTransport {
@@ -164,7 +163,7 @@ impl NgapTransport {
                     let server = nextgcore_sctp::KernelSctpServer::bind(addr, config)
                         .await
                         .map_err(|e| anyhow::anyhow!("Failed to bind kernel SCTP server: {e}"))?;
-                    Ok(Self::Kernel(server))
+                    Ok(Self::Kernel(Box::new(server)))
                 }
                 #[cfg(not(feature = "kernel-sctp"))]
                 {
