@@ -458,16 +458,24 @@ Who compares the subscriber with these values:
 
 | NF | Looks for | By |
 |---|---|---|
+| amf | the AUSF | the Routing Indicator of the SUCI, or the SUPI for a UE without a SUCI |
+| amf, smf | the UDM | the SUPI |
+| nwdaf, dccf | the UDM, for the consent of a user | the SUPI or the GPSI |
 | ausf | the UDM | the Routing Indicator, from the AMF or the SUCI, and the SUPI once it is known |
 | pcf | the UDR of the policy data | the SUPI |
 | udm | the UDR | the SUPI or the GPSI |
 | nrf | what a discovery asks for | what the discovery names |
 
 - An NF compares the profiles that it has from the NRF, and puts no subscriber into its own discovery. With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the request names the subscriber to the SCP (`3gpp-Sbi-Discovery-supi`, `-gpsi`, `-routing-indicator`), and the SCP to the NRF.
-- When no known instance serves the subscriber, the NF asks the NRF once more. The AUSF and the UDM do so at most once in 10 s while they know the same instances, so a new one can be found up to 10 s late. Then the request fails as without a producer. An address such as `UDM_SBI_ADDR` is not used then.
+- When no known instance serves the subscriber, the NF asks the NRF once more. The AMF, the AUSF and the UDM do so at most once in 10 s while they know the same instances, so a new one can be found up to 10 s late. Then the request fails as without a producer. An address such as `UDM_SBI_ADDR` is not used then.
 - A request that does not reach its producer goes only to another one that serves the subscriber.
 
-These NFs do not compare yet: the AMF, for the AUSF and the UDM, and the SMF, the NWDAF and the DCCF, for the UDM (#3511). The NEF sends all requests to the one UDM and the one UDR of its options (#3548). The PCF subscribes to the changes of the policy data at one UDR only (#3529). So do not divide the subscribers between AUSFs, UDMs or UDRs with different data yet.
+For a UE with the default Routing Indicator `0` the AMF takes an AUSF that lists `0`, if there is one, else any (TS 23.501 §6.3.4). With discovery by the SCP it is any: the request does not name the `0`.
+
+Two NFs do not follow a division of the subscribers yet:
+
+- The NEF sends all requests to the one UDM and the one UDR of its options (#3548), and reaches only the subscribers of these.
+- The PCF subscribes to the changes of the policy data at one UDR only (#3529). It does not learn of changes at another one.
 
 ## Common parameters and code defaults
 

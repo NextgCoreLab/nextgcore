@@ -536,8 +536,9 @@ async fn udm_by(
     until: tokio::time::Instant,
     udm: Option<(String, u16)>,
     service: crate::sbi_path::SbiServiceType,
+    supi: &str,
 ) -> Producer {
-    tokio::time::timeout_at(until, udm_or_selected(udm, service))
+    tokio::time::timeout_at(until, udm_or_selected(udm, service, supi))
         .await
         .unwrap_or_else(|_| default_producer())
 }
@@ -622,7 +623,7 @@ async fn make_completion_calls(
     let (guami_plmn, own_amf_id) = own_guami(&ue.amf_ue);
     let guami = uecm_guami(&guami_plmn, &own_amf_id);
     let served = guami.clone();
-    let udm = udm_by(until, udm, crate::sbi_path::SbiServiceType::NudmUecm).await;
+    let udm = udm_by(until, udm, crate::sbi_path::SbiServiceType::NudmUecm, &supi).await;
 
     // 1) Nudm_UECM_Registration (amf-3gpp-access), under this AMF's pinnable
     // nfInstanceId and a fresh deregCallbackUri token (#753).
@@ -650,7 +651,7 @@ async fn make_completion_calls(
     };
 
     // 2) Nudm_SDM_Get (am-data and smf-select-data) + Nudm_SDM_Subscribe
-    let udm = crate::sbi_path::same_udm(&udm, crate::sbi_path::SbiServiceType::NudmSdm);
+    let udm = crate::sbi_path::same_udm(&udm, crate::sbi_path::SbiServiceType::NudmSdm, &supi);
     let (am_data, smf_select_data) = tokio::join!(
         within(
             until,
@@ -917,7 +918,7 @@ async fn reselect_slices(
             None,
         ),
         None => {
-            let udm = udm_by(until, udm, crate::sbi_path::SbiServiceType::NudmSdm).await;
+            let udm = udm_by(until, udm, crate::sbi_path::SbiServiceType::NudmSdm, &supi).await;
             let asked = crate::sbi_path::call_udm_sdm_get_am_data(&udm, &supi);
             let (asked, smf_select_data) =
                 tokio::join!(within(until, asked), smf_select_data(until, &udm, &supi));
@@ -1425,7 +1426,7 @@ impl NgapServer {
     ) {
         let supi = supi.to_string();
         self.spawn_cleanup(async move {
-            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm).await;
+            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm, &supi).await;
             end_replaced_sdm_subscription(&udm, &supi, &id).await;
         });
     }

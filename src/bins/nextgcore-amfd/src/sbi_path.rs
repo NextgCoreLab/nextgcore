@@ -8,6 +8,8 @@ use nextgcore_sbi::constants::content_type;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
+use nextgcore_sbi::search_again::SearchAgain;
+use nextgcore_sbi::subscriber::Subscriber;
 
 use crate::context::{AmfSess, AmfUe, RanUe};
 
@@ -807,6 +809,7 @@ async fn amf_nrf_discover_qualified_at(
             nextgcore_sbi::nf_addressing::read_instance_addresses(&mut instance, nf_json);
             instance.lmf_info = nf_json.get("lmfInfo").cloned();
             instance.smf_info = crate::smf_selection::of_profile(nf_json);
+            instance.subscriber_info = nextgcore_sbi::subscriber::of_profile(nf_json);
             // #2256: where an LMF takes uplink positioning messages it has no
             // subscription for (TS 29.518 §5.2.2.3.5.3, §5.2.2.3.6.3).
             instance.default_notification_subscriptions = nf_json
@@ -2794,6 +2797,13 @@ pub(crate) fn producer_client(producer: &Producer, nf: nextgcore_sbi::types::NfT
     }
 }
 
+/// [`producer_client`] for an AUSF or a UDM. A request that does not reach it goes only to
+/// another one that serves `ue_id`, a SUPI or a SUCI (#3511).
+fn client_for(producer: &Producer, nf: nextgcore_sbi::types::NfType, ue_id: &str) -> SbiClient {
+    let subscriber = Subscriber::named(ue_id).at_a_udm();
+    producer_client(producer, nf).with_failover_among(subscriber.instances())
+}
+
 /// Where the producer is that gave `response`: `None` when the SCP found it and does not
 /// name it.
 fn answered_at(producer: &Producer, response: &SbiResponse) -> Option<(String, u16)> {
@@ -3330,7 +3340,7 @@ pub async fn call_ausf_authenticate_with_resync(
         resync.is_some()
     );
 
-    let client = producer_client(ausf, nextgcore_sbi::types::NfType::Ausf);
+    let client = client_for(ausf, nextgcore_sbi::types::NfType::Ausf, suci);
 
     let mut body = serde_json::json!({
         "supiOrSuci": suci,
@@ -3657,6 +3667,18 @@ pub async fn call_ausf_5g_aka_confirm(
 /// Unlike `resolve_nf_endpoint`, this is safe to call from async context
 /// (no `Handle::block_on`).
 pub async fn resolve_nf_endpoint_async(service_type: SbiServiceType) -> SbiResult<(String, u16)> {
+    resolve_nf_endpoint_of(service_type, Subscriber::default()).await
+}
+
+/// Nothing answers there: a request to it fails at once.
+const NOWHERE: (&str, u16) = ("127.0.0.1", 0);
+
+/// [`resolve_nf_endpoint_async`], for an AUSF or a UDM that serves `subscriber` (#3511). When
+/// the NRF knows only others it is [`NOWHERE`].
+async fn resolve_nf_endpoint_of(
+    service_type: SbiServiceType,
+    subscriber: Subscriber<'_>,
+) -> SbiResult<(String, u16)> {
     // #1974: the AUSF endpoint is process-global; see `test_support::AUSF_ENV_LOCK`.
     #[cfg(test)]
     if matches!(service_type, SbiServiceType::NausfAuth) {
@@ -3716,15 +3738,13 @@ pub async fn resolve_nf_endpoint_async(service_type: SbiServiceType) -> SbiResul
         SbiServiceType::NnsacfNsac => nextgcore_sbi::selection::Among::Fixed,
         _ => nextgcore_sbi::selection::Among::ByCapacity,
     };
-    let endpoint_from_cache =
-        |instances: Vec<NfInstance>| instances.first()?.endpoint_for(nextgcore_service_type);
-
-    let instances = sbi_ctx
-        .find_nf_instances_by_service_among(nextgcore_service_type, among)
-        .await;
-    if let Some(ep) = endpoint_from_cache(instances) {
-        return Ok(ep);
-    }
+    let endpoint_from_cache = |instances: &[NfInstance]| {
+        let found = match service_type {
+            SbiServiceType::NausfAuth => subscriber.ausf_of(instances),
+            _ => instances.iter().find(|nf| subscriber.is_served_at(nf)),
+        };
+        found?.endpoint_for(nextgcore_service_type)
+    };
 
     // Cache miss: perform on-demand NRF discovery (TS 29.510 §5.3.2) for this
     // exact service and re-check. Without this, an NF that registered with the
@@ -3740,17 +3760,30 @@ pub async fn resolve_nf_endpoint_async(service_type: SbiServiceType) -> SbiResul
         SbiServiceType::NnsacfNsac => "NSACF",
         _ => "",
     };
-    if !target_nf_type.is_empty()
-        && amf_nrf_discover(target_nf_type, service_type.service_name())
-            .await
-            .is_ok()
-    {
-        let instances = sbi_ctx
-            .find_nf_instances_by_service_among(nextgcore_service_type, among)
-            .await;
-        if let Some(ep) = endpoint_from_cache(instances) {
-            return Ok(ep);
+    let any = subscriber.at_a_udm();
+    let known = || sbi_ctx.find_nf_instances_by_service_among(nextgcore_service_type, among);
+    let usable =
+        |nf: &NfInstance| any.is_served_at(nf) && nf.endpoint_for(nextgcore_service_type).is_some();
+    let search = || async {
+        if let Err(e) = amf_nrf_discover(target_nf_type, service_type.service_name()).await {
+            log::debug!("{target_nf_type} discovery failed: {e}");
         }
+    };
+    // #3511: a SUCI comes from a UE that is not authenticated yet.
+    static SEARCHES: [SearchAgain; 3] = [const { SearchAgain::new() }; 3];
+    let searches = match target_nf_type {
+        "AUSF" => &SEARCHES[0],
+        "UDM" => &SEARCHES[1],
+        _ => &SEARCHES[2],
+    };
+    let instances = searches.unless_served(known, usable, search).await;
+    if let Some(ep) = endpoint_from_cache(&instances) {
+        return Ok(ep);
+    }
+    if !instances.is_empty() && !instances.iter().any(|nf| any.is_served_at(nf)) {
+        let known = instances.len();
+        log::warn!("none of the {known} known {target_nf_type}s serves the subscriber");
+        return Ok((NOWHERE.0.to_string(), NOWHERE.1));
     }
 
     let host = std::env::var(env_addr).map_err(|_| SbiError::NfInstanceNotFound)?;
@@ -3764,6 +3797,11 @@ pub async fn resolve_nf_endpoint_async(service_type: SbiServiceType) -> SbiResul
 /// A producer of `service` when the SCP does the discovery (#2931) and `service` is one that
 /// this AMF leaves to it; `None` when the AMF selects the producer itself.
 pub(crate) fn found_by_the_scp(service: SbiServiceType) -> Option<Producer> {
+    found_by_the_scp_for(service, Subscriber::default())
+}
+
+/// [`found_by_the_scp`], one that serves `subscriber`.
+fn found_by_the_scp_for(service: SbiServiceType, subscriber: Subscriber<'_>) -> Option<Producer> {
     use nextgcore_sbi::types::{NfType, SbiServiceType as Service};
     let (nf, service) = match service {
         SbiServiceType::NausfAuth => (NfType::Ausf, Service::NausfAuth),
@@ -3773,7 +3811,10 @@ pub(crate) fn found_by_the_scp(service: SbiServiceType) -> Option<Producer> {
         SbiServiceType::NpcfAmPolicyControl => (NfType::Pcf, Service::NpcfAmPolicyControl),
         _ => return None,
     };
-    wanted_from_the_scp(nf, service).map(Producer::Delegated)
+    let wanted = wanted_from_the_scp(nf, service)?;
+    // Any AUSF of the network can serve the default Routing Indicator (TS 23.501 §6.3.4). The
+    // NRF would leave out each that lists only others.
+    Some(Producer::Delegated(subscriber.at_a_udm().add_to(wanted)))
 }
 
 /// What the SCP is asked for when it does the discovery (#2931); `None` when this AMF does.
@@ -3812,17 +3853,23 @@ pub(crate) async fn ue_policy_pcf(am_pcf: Option<(String, u16)>) -> Producer {
 
 /// A producer of `service`: one that the SCP finds, or as [`resolve_nf_endpoint_async`].
 pub(crate) async fn producer(service: SbiServiceType) -> SbiResult<Producer> {
-    if let Some(found) = found_by_the_scp(service) {
+    producer_for(service, "").await
+}
+
+/// [`producer`], an AUSF or a UDM that serves `ue_id`, a SUPI or a SUCI (#3511).
+pub(crate) async fn producer_for(service: SbiServiceType, ue_id: &str) -> SbiResult<Producer> {
+    let subscriber = Subscriber::named(ue_id);
+    if let Some(found) = found_by_the_scp_for(service, subscriber) {
         return Ok(found);
     }
-    let (host, port) = resolve_nf_endpoint_async(service).await?;
+    let (host, port) = resolve_nf_endpoint_of(service, subscriber).await?;
     Ok(Producer::At(host, port))
 }
 
-/// The UDM for requests of `service` after others went to `udm`: the same one, unless the SCP
-/// finds it.
-pub(crate) fn same_udm(udm: &Producer, service: SbiServiceType) -> Producer {
-    match (udm, found_by_the_scp(service)) {
+/// The UDM for requests of `service` about `supi` after others went to `udm`: the same one,
+/// unless the SCP finds it.
+pub(crate) fn same_udm(udm: &Producer, service: SbiServiceType, supi: &str) -> Producer {
+    match (udm, found_by_the_scp_for(service, Subscriber::named(supi))) {
         (Producer::Delegated(_), Some(found)) => found,
         _ => udm.clone(),
     }
@@ -3858,8 +3905,8 @@ pub(crate) async fn pcf_is_usable(pcf: &(String, u16)) -> bool {
 /// # Why this is not an arm of [`resolve_nf_endpoint_async`]
 ///
 /// That resolver answers "where is *an* NF of this type", which is the right
-/// question for the AUSF, UDM, SMF, PCF and NSACF — any instance serves any
-/// subscriber. It is the **wrong** question here. There is exactly one AMF that
+/// question for the AUSF, UDM, SMF, PCF and NSACF — any instance that serves the
+/// subscriber will do. It is the **wrong** question here. There is exactly one AMF that
 /// holds this UE's context, and `find_nf_instances_by_service` returns
 /// `instances.first()`, i.e. an arbitrary one. Fetching a UE context from the
 /// wrong AMF would import another subscriber's MM context under this UE's
@@ -5506,7 +5553,7 @@ pub async fn call_udm_uecm_registration(
     pei: Option<&str>,
 ) -> SbiResult<()> {
     use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
-    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
 
     let mut body = serde_json::json!({
         "amfInstanceId": amf_instance_id,
@@ -5642,7 +5689,7 @@ const SDM_FEATURES: &str = "400";
 /// are v1. This consumer emitted v1 against a UDM that advertised v1, so the
 /// pair agreed with each other and disagreed with the spec.
 pub async fn call_udm_sdm_get_am_data(udm: &Producer, supi: &str) -> SbiResult<AmDataResponse> {
-    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
     let path = format!("/nudm-sdm/v2/{supi}/am-data?supported-features={SDM_FEATURES}");
     let response = client
         .get(&path)
@@ -5679,7 +5726,7 @@ pub async fn call_udm_sdm_get_smf_select_data(
     udm: &Producer,
     supi: &str,
 ) -> SbiResult<serde_json::Value> {
-    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
     let path = format!("/nudm-sdm/v2/{supi}/smf-select-data");
     let failed = |e: String| SbiError::RequestFailed(format!("SDM smf-select-data failed: {e}"));
     let response = client.get(&path).await.map_err(|e| failed(e.to_string()))?;
@@ -5750,7 +5797,7 @@ pub async fn call_udm_sdm_subscribe(
     amf_instance_id: &str,
     notify_token: &str,
 ) -> SbiResult<(String, Option<(String, u16)>)> {
-    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
 
     let body = serde_json::json!({
         "nfInstanceId": amf_instance_id,
@@ -6084,7 +6131,7 @@ pub(crate) async fn call_udm_sdm_ack(
     resource: &str,
     info: &serde_json::Value,
 ) -> SbiResult<()> {
-    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
     let path = format!("/nudm-sdm/v2/{supi}/am-data/{resource}");
     let failed = |e| SbiError::RequestFailed(format!("SDM {resource} failed: {e}"));
     let response = client.put_json(&path, info).await.map_err(failed)?;
@@ -6106,12 +6153,12 @@ pub async fn call_udm_sdm_unsubscribe(
     subscription_id: &str,
 ) -> SbiResult<()> {
     let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscription_id}");
-    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
     let mut answer = client.delete(&path).await;
     if let (Producer::At(..), Err(e)) = (udm, &answer) {
         if let (true, Some(any)) = (
             e.may_go_elsewhere("DELETE"),
-            found_by_the_scp(SbiServiceType::NudmSdm),
+            found_by_the_scp_for(SbiServiceType::NudmSdm, Subscriber::named(supi)),
         ) {
             let client = producer_client(&any, nextgcore_sbi::types::NfType::Udm);
             answer = client.delete(&path).await;
@@ -6392,7 +6439,7 @@ pub async fn call_udm_uecm_deregistration(
     supi: &str,
     guami: &crate::context::UecmGuami,
 ) -> SbiResult<()> {
-    let client = producer_client(udm, nextgcore_sbi::types::NfType::Udm);
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
 
     let body = serde_json::json!({
         "guami": {

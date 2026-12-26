@@ -3405,14 +3405,15 @@ async fn udm_purge_ended(mut done: tokio::sync::watch::Receiver<()>) {
     while done.changed().await.is_ok() {}
 }
 
-/// `udm`, or the UDM that is selected for `service`, by this AMF or by the SCP.
+/// `udm`, or a UDM that serves `supi`, selected for `service` by this AMF or by the SCP.
 async fn udm_or_selected(
     udm: Option<(String, u16)>,
     service: crate::sbi_path::SbiServiceType,
+    supi: &str,
 ) -> Producer {
     match udm {
         Some((host, port)) => Producer::At(host, port),
-        None => crate::sbi_path::producer(service)
+        None => crate::sbi_path::producer_for(service, supi)
             .await
             .unwrap_or_else(|_| default_producer()),
     }
@@ -7875,7 +7876,8 @@ impl NgapServer {
             amf_ue_ngap_id,
             StepKind::Authentication,
             move |_| async move {
-                let ausf = crate::sbi_path::producer(crate::sbi_path::SbiServiceType::NausfAuth)
+                let service = crate::sbi_path::SbiServiceType::NausfAuth;
+                let ausf = crate::sbi_path::producer_for(service, &asked)
                     .await
                     .unwrap_or_else(|_| default_producer());
                 let answer = crate::sbi_path::call_ausf_authenticate_with_resync(
@@ -20280,7 +20282,7 @@ impl NgapServer {
                     awaited_permits.acquire_owned().await
                 } => (permit, true),
             };
-            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmUecm).await;
+            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmUecm, &supi).await;
             if let Some(token) = token {
                 restore_udm_registration(&udm, &supi, &guami, &token, &wanted, waited).await;
                 return;
@@ -29442,6 +29444,8 @@ mod tests {
     mod smf_selection_tests;
     /// #3494: steering of roaming through the AMF.
     mod steering_tests;
+    /// #3511: the AUSF and the UDM that serve the UE.
+    mod subscriber_selection_tests;
     mod transfer_verification_tests;
     /// #3501: when the NG-RAN node gets the UE-AMBR.
     mod ue_ambr_tests;
