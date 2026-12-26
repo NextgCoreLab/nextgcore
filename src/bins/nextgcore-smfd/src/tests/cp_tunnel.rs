@@ -163,6 +163,8 @@ struct State {
     sessions: HashMap<u64, u32>,
     established: u64,
     deletes: bool,
+    /// The packets that came to its tunnel since it is the UPF it is now.
+    came: u32,
 }
 
 struct FakeUpf {
@@ -221,11 +223,12 @@ impl State {
     }
 
     /// What it sends back to the SMF for a packet on its TEID.
-    fn forward(&self, mut d: Vec<u8>, seen: u32) -> Option<Vec<u8>> {
+    fn forward(&mut self, mut d: Vec<u8>) -> Option<Vec<u8>> {
+        self.came += 1;
         let mut teid = *self.sessions.values().next()?;
         match self.tunnel {
             Tunnel::Works => {}
-            Tunnel::LosesTheFirst if seen > 1 => {}
+            Tunnel::LosesTheFirst if self.came > 1 => {}
             Tunnel::ChangesTheValue => *d.last_mut().unwrap() ^= 1,
             Tunnel::WrongTeid => teid ^= 1,
             _ => return None,
@@ -250,6 +253,7 @@ impl FakeUpf {
             sessions: HashMap::new(),
             established: 0,
             deletes: true,
+            came: 0,
         }));
         let client = PfcpClient::new(
             n4_socket.clone(),
@@ -281,11 +285,9 @@ impl FakeUpf {
         let model = state.clone();
         let user = tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
-            let mut seen = 0;
             while let Ok((len, from)) = gtpu.recv_from(&mut buf).await {
                 assert_eq!(buf[4..8], UPF_TEID.to_be_bytes());
-                seen += 1;
-                let back = locked(&model).forward(buf[..len].to_vec(), seen);
+                let back = locked(&model).forward(buf[..len].to_vec());
                 if let Some(d) = back {
                     let _ = gtpu.send_to(&d, from).await;
                 }
@@ -314,7 +316,8 @@ impl FakeUpf {
     }
 
     fn set(&self, tunnel: Tunnel) {
-        locked(&self.state).tunnel = tunnel;
+        let mut state = locked(&self.state);
+        (state.tunnel, state.came) = (tunnel, 0);
     }
 
     async fn until(&self, what: &str, done: impl Fn(&State) -> bool) {
