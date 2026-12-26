@@ -5205,7 +5205,7 @@ pub struct AmfUe {
     /// not give it, or for a context restored from a record without it.
     pub smf_select_data: Option<Box<serde_json::Value>>,
     /// The steering of roaming information of a registration, on its way to the UE and back.
-    pub steering: crate::steering::Steering,
+    pub steering: Option<Box<crate::steering::Steering>>,
     /// The policy of the PCF's AM policy association (`policy_association`). `None` without
     /// one, or for a context restored from a record without it.
     pub am_policy: Option<Box<crate::am_policy::AmPolicy>>,
@@ -6078,7 +6078,7 @@ impl AmfUe {
             uecm_guami: None,
             sdm_notify_token: None,
             am_data: None,
-            steering: Default::default(),
+            steering: None,
             smf_select_data: None,
             am_policy: None,
             sm_context_status_key: Some(uuid::Uuid::new_v4().simple().to_string()),

@@ -363,7 +363,7 @@ fn steering_prints_no_container_3494() {
     crate::steering::take_from(&mut am_data(Some(&info)), &mut ue);
     assert_eq!(
         format!("{:?}", ue.steering),
-        "Steering { waiting: true, unacknowledged: false }"
+        "Some(Steering { waiting: true, unacknowledged: false })"
     );
 }
 

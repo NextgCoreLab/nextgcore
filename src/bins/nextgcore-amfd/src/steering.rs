@@ -56,7 +56,7 @@ impl std::fmt::Debug for Steering {
 /// registration goes on without it.
 pub(crate) fn take_from(am_data: &mut Value, ue: &mut AmfUe) {
     let info = am_data.as_object_mut().and_then(|d| d.remove("sorInfo"));
-    ue.steering.waiting = info.and_then(|info| {
+    let waiting = info.and_then(|info| {
         let time = info.get("provisioningTime").and_then(Value::as_str);
         let coded = time
             .ok_or_else(|| "SorInfo.provisioningTime is mandatory".to_string())
@@ -69,13 +69,16 @@ pub(crate) fn take_from(am_data: &mut Value, ue: &mut AmfUe) {
             })
             .ok()
     });
+    if waiting.is_some() || ue.steering.is_some() {
+        ue.steering.get_or_insert_default().waiting = waiting;
+    }
 }
 
 /// The IE for the REGISTRATION ACCEPT that is built now, if there is something to send. It
 /// is given once: a repeated ACCEPT is the stored message. An ACCEPT also ends the wait for
 /// the acknowledgement of an earlier one.
 pub(crate) fn accept_ie(ue: &mut AmfUe, emergency_registered: bool) -> Vec<u8> {
-    let waiting = std::mem::take(&mut ue.steering).waiting;
+    let waiting = ue.steering.take().and_then(|s| s.waiting);
     let Some((container, time)) = waiting.filter(|_| !emergency_registered) else {
         return Vec::new();
     };
@@ -83,7 +86,7 @@ pub(crate) fn accept_ie(ue: &mut AmfUe, emergency_registered: bool) -> Vec<u8> {
         return Vec::new();
     };
     if container[0] & ACK_REQUESTED != 0 {
-        ue.steering.unacknowledged = Some(time);
+        ue.steering.get_or_insert_default().unacknowledged = Some(time);
     }
     let mut ie = vec![SOR_CONTAINER_IEI];
     ie.extend(length.to_be_bytes());
@@ -104,7 +107,8 @@ pub(crate) fn acknowledgement(
         log::warn!("the acknowledgement of a UE in an unprotected message is not used");
         return None;
     }
-    let Some(time) = ue.steering.unacknowledged.take() else {
+    let owed = ue.steering.as_mut().and_then(|s| s.unacknowledged.take());
+    let Some(time) = owed else {
         log::warn!("a UE acknowledges steering of roaming information it was not asked about");
         return None;
     };
