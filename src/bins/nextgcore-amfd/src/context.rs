@@ -486,6 +486,8 @@ pub struct AmfContext {
     /// `amf.allow_all_subscribed_nssai` (#2794): local policy adds every Subscribed S-NSSAI
     /// served here to the Allowed NSSAI (TS 23.501 §5.15.5.2.1).
     pub allow_all_subscribed_nssai: bool,
+    /// `amf.inter_amf_handover`: N2 handovers between this AMF and others.
+    pub inter_amf_handover: bool,
     /// `amf.default_dnn`: the DNN of a slice whose subscription has no default DNN.
     pub default_dnn: Vec<crate::smf_selection::ConfiguredDnn>,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
@@ -1670,6 +1672,7 @@ impl AmfContext {
             num_of_plmn_support: 0,
             plmn_support: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_PLMN),
             allow_all_subscribed_nssai: false,
+            inter_amf_handover: true,
             default_dnn: Vec::new(),
             emergency_s_nssai: None,
             default_reject_cause: 0,
@@ -4778,25 +4781,12 @@ pub struct AmfGnb {
     pub rat_type: RatType,
 }
 
-/// Which operation of another AMF prepared a UE context here (TS 29.518 §5.2.2.2). Each is
-/// undone by its own operation only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PreparedBy {
-    /// CreateUEContext, undone by ReleaseUEContext.
-    Create,
-    /// RelocateUEContext, undone by CancelRelocateUEContext.
-    Relocate,
-}
-
 /// A UE context another AMF prepared here ([`AmfUe::prepared_by_peer`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedByPeer {
-    pub operation: PreparedBy,
     /// The verified identity of the NF that prepared it, as
     /// `owner_binding::owner_for_new_resource` returned it.
     pub owner: Option<String>,
-    /// The event subscriptions taken over with the context.
-    pub event_subscriptions: Vec<String>,
 }
 
 impl AmfGnb {
@@ -5332,7 +5322,7 @@ pub struct AmfUe {
     pub smfs_to_correct: u16,
     /// The UDM has said that another AMF serves the UE, which is about to be dropped.
     pub served_elsewhere: bool,
-    /// Set on a context another AMF prepared here over Namf_Communication, and what it
+    /// Set on a context another AMF prepared here with RelocateUEContext, and what it
     /// takes to undo that. `None` for every UE that registered here.
     pub prepared_by_peer: Option<PreparedByPeer>,
     /// GUAMI pointer index
@@ -6104,6 +6094,15 @@ impl AmfUe {
                 &self.nh,
             ),
         )
+    }
+
+    /// The 5G-GUTI to page the UE with: the one that it certainly has, else the first one that
+    /// it was sent (TS 24.501 §5.4.4.6 b)). Its 5G-TMSI is 0 when it has none of this AMF.
+    pub fn paging_guti(&self) -> &Guti5gs {
+        match self.current_guti.tmsi {
+            0 => &self.next_guti,
+            _ => &self.current_guti,
+        }
     }
 
     pub fn advance_next_hop(&mut self) -> (u8, [u8; NEXTGCORE_SHA256_DIGEST_SIZE]) {

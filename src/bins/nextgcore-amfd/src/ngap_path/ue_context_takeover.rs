@@ -63,6 +63,20 @@ pub(crate) struct TakeoverAnswer {
     pub(crate) record: Option<Box<StoredUeContext>>,
 }
 
+/// Subscription data of a UE that another AMF handed over, read at the UDM.
+#[derive(Debug)]
+pub(crate) struct ArrivedSubscription {
+    ue: u64,
+    supi: String,
+    data: ArrivedData,
+}
+
+#[derive(Debug)]
+enum ArrivedData {
+    AccessAndMobility(serde_json::Value),
+    SmfSelection(Box<serde_json::Value>),
+}
+
 /// The UDM's answer to a takeover's UECM registration.
 #[derive(Debug)]
 pub(crate) struct TakeoverUecmAnswer {
@@ -76,6 +90,8 @@ pub(crate) struct TakeoverUecmAnswer {
     /// accepted it. #1748: with the token its `callbackReference` ends in, the UE's
     /// from now on (a context from before #1518 is moved to a tokened URI this way).
     pub(crate) sdm_subscription: Option<SdmResubscription>,
+    /// The UDM, when the UE came without its subscription data.
+    pub(crate) read_subscription_at: Option<Producer>,
 }
 
 /// #1748: the SDM subscription a takeover or restore made, as the UDM accepted it.
@@ -388,12 +404,12 @@ impl NgapServer {
         let (guami_mcc, guami_mnc) = plmn_mcc_mnc_strings(&plmn);
         if taken_over {
             log::info!(
-                "UE {amf_ue_ngap_id} ({supi}) taken over: registering with the UDM and telling \
+                "UE {amf_ue_ngap_id} taken over: registering with the UDM and telling \
                  its SMFs this AMF serves it"
             );
         } else {
             log::info!(
-                "UE {amf_ue_ngap_id} ({supi}) restored after this AMF's restart: giving the UDM \
+                "UE {amf_ue_ngap_id} restored after this AMF's restart: giving the UDM \
                  and the PCF this process's callback addresses (its SMFs had them at restore)"
             );
         }
@@ -412,6 +428,9 @@ impl NgapServer {
             .sdm_subscription_id
             .clone()
             .map(|id| (id, state.sdm_subscription_udm.clone()));
+        // A UE that another AMF handed over comes without its subscription data.
+        let lacks_subscription = state.from_amf == super::peer_handover::FromAmf::Arrived
+            && state.amf_ue.am_data.is_none();
         let purge = self.await_udm_purge(&supi);
         let pei = state.amf_ue.pei.clone();
         self.sbi_offload.spawn(async move {
@@ -435,19 +454,15 @@ impl NgapServer {
             })
             .await;
             if let Err(e) = &result {
-                log::warn!("[{uecm_supi}] takeover UECM registration failed: {e}");
+                log::warn!("UE {amf_ue_ngap_id}: takeover UECM registration failed: {e}");
             }
             // #1210: the SDM subscription, after the registration: with
             // `implicitUnsubscribe` the UDM ends the old AMF's when this AMF registers.
+            let service = crate::sbi_path::SbiServiceType::NudmSdm;
+            let sdm = crate::sbi_path::same_udm(&udm, service, &uecm_supi);
             let sdm_subscription = if result.is_ok() {
-                let service = crate::sbi_path::SbiServiceType::NudmSdm;
-                takeover_sdm_resubscribe(
-                    &crate::sbi_path::same_udm(&udm, service, &uecm_supi),
-                    &uecm_supi,
-                    &uecm_instance,
-                    old_sdm_subscription,
-                )
-                .await
+                takeover_sdm_resubscribe(&sdm, &uecm_supi, &uecm_instance, old_sdm_subscription)
+                    .await
             } else {
                 None
             };
@@ -462,6 +477,7 @@ impl NgapServer {
                     },
                     accepted: result.is_ok(),
                     sdm_subscription,
+                    read_subscription_at: lacks_subscription.then_some(sdm),
                 },
             ))
         });
@@ -478,7 +494,12 @@ impl NgapServer {
             "plmnId": { "mcc": guami_mcc, "mnc": guami_mnc },
             "amfId": amf_id_hex,
         });
+        // Each association is at the PCF that made it, if that is known.
         let pcf = self.pcf_for_takeover();
+        let ue_pcf = pcf
+            .clone()
+            .or_else(|| state.amf_ue.ue_policy_association.pcf.clone());
+        let pcf = pcf.or_else(|| state.amf_ue.policy_association.pcf.clone());
         // #1518: the association's token, restored with it. #1642: an association
         // without one (made before #1518, or carried over without it) is re-issued a
         // tokened URI here, and the token is its own only once the PCF accepted it:
@@ -533,7 +554,7 @@ impl NgapServer {
             let (token, adopt) = token_for(&state.amf_ue.ue_policy_association.notify_token);
             let uri = crate::sbi_path::ue_policy_notification_uri(&supi, Some(&token));
             self.sbi_offload.spawn(async move {
-                let (host, port) = takeover_pcf(pcf).await;
+                let (host, port) = takeover_pcf(ue_pcf).await;
                 match crate::sbi_path::retry_peer_update("UE policy update", || {
                     crate::sbi_path::call_pcf_ue_policy_update_serving_amf(
                         &host,
@@ -818,10 +839,11 @@ impl NgapServer {
         self.spawn_smf_serving_updates(amf_ue_ngap_id, &state, ServingSince::Restore);
     }
 
-    pub(super) fn apply_takeover_uecm(&mut self, answer: TakeoverUecmAnswer) {
+    pub(super) fn apply_takeover_uecm(&mut self, mut answer: TakeoverUecmAnswer) {
         if !answer.accepted {
             return;
         }
+        let read_subscription_at = answer.read_subscription_at.take();
         if let Some((id, _)) = self.ue_auth_state.find_by_supi(&answer.supi) {
             self.ue_auth_state.with_mut(id, |s| {
                 s.amf_ue.uecm_dereg_token = Some(answer.token.clone());
@@ -838,6 +860,60 @@ impl NgapServer {
             if answer.sdm_subscription.is_some() {
                 self.clear_pre_1518_once_migrated(id);
             }
+            if let Some(udm) = read_subscription_at {
+                self.read_arrived_subscription(udm, id, &answer.supi);
+            }
+        }
+    }
+
+    /// Read the subscription data of UE `ue`, each kind tried again on its own as the other
+    /// updates of a takeover are.
+    fn read_arrived_subscription(&self, udm: Producer, ue: u64, supi: &str) {
+        use crate::sbi_offload::SbiOutcome::ArrivedSubscription as Read;
+        use crate::sbi_path::{
+            call_udm_sdm_get_am_data, call_udm_sdm_get_smf_select_data, retry_peer_update,
+        };
+        let (at, of) = (udm.clone(), supi.to_string());
+        self.sbi_offload.spawn(async move {
+            let read = || call_udm_sdm_get_am_data(&at, &of);
+            let read = retry_peer_update("Reading the am-data of a UE that arrived", read).await;
+            let data = ArrivedData::AccessAndMobility(read.ok()?.document);
+            Some(Read(ArrivedSubscription { ue, supi: of, data }))
+        });
+        let of = supi.to_string();
+        self.sbi_offload.spawn(async move {
+            let read = || call_udm_sdm_get_smf_select_data(&udm, &of);
+            let read = retry_peer_update("Reading its SMF selection data", read).await;
+            let data = ArrivedData::SmfSelection(Box::new(read.ok()?));
+            Some(Read(ArrivedSubscription { ue, supi: of, data }))
+        });
+    }
+
+    pub(super) fn apply_arrived_subscription(&mut self, read: ArrivedSubscription) {
+        let ArrivedSubscription { ue, supi, data } = read;
+        let adopted = self.ue_auth_state.with_mut(ue, |s| {
+            if s.amf_ue.supi.as_deref() != Some(supi.as_str()) {
+                return false;
+            }
+            // A registration of the UE may have brought either meanwhile.
+            match data {
+                ArrivedData::AccessAndMobility(mut data) if s.amf_ue.am_data.is_none() => {
+                    crate::steering::take_from(&mut data, &mut s.amf_ue);
+                    crate::sdm_notify::adopt_am_data(&supi, &mut s.amf_ue, data);
+                    true
+                }
+                ArrivedData::SmfSelection(data) if s.amf_ue.smf_select_data.is_none() => {
+                    s.amf_ue.smf_select_data = Some(data);
+                    false
+                }
+                _ => false,
+            }
+        });
+        if adopted == Some(true) {
+            // The gNB and the UE learn the restrictions in them.
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.service_area_update_add(ue);
         }
     }
 
@@ -872,7 +948,7 @@ impl NgapServer {
             return;
         };
         log::info!(
-            "UE {id} ({supi}) is served by another AMF of the set now; its context is \
+            "UE {id} is served by another AMF of the set now; its context is \
              forgotten here, its sessions and policies stay with the new AMF"
         );
         if !state.cm_idle && state.is_bound() {
@@ -1015,7 +1091,7 @@ pub(super) async fn takeover_sdm_resubscribe(
         {
             Ok(made) => made,
             Err(e) => {
-                log::warn!("[{supi}] takeover SDM subscription failed: {e}");
+                log::warn!("takeover SDM subscription failed: {e}");
                 return None;
             }
         };
@@ -1026,7 +1102,7 @@ pub(super) async fn takeover_sdm_resubscribe(
             _ => udm.clone(),
         };
         if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(&old_at, supi, &old).await {
-            log::warn!("[{supi}] the old AMF's SDM subscription {old} not removed: {e}");
+            log::warn!("The old AMF's SDM subscription {old} not removed: {e}");
         }
     }
     Some(SdmResubscription {

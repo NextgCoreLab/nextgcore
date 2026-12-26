@@ -129,12 +129,12 @@ pub(super) fn correct_later(amf_ue_ngap_id: u64, psi: u8) {
 }
 
 /// A PDU session of the transferred context, with the SMF that holds it.
-struct TransferredSession {
-    psi: u8,
+pub(super) struct TransferredSession {
+    pub(super) psi: u8,
     sm_ref: String,
     smf: SessionSmf,
-    s_nssai: SNssai,
-    dnn: Option<String>,
+    pub(super) s_nssai: SNssai,
+    pub(super) dnn: Option<String>,
     ebis: Vec<AssignedEbi>,
 }
 
@@ -164,7 +164,9 @@ pub(super) struct ServingAmf {
 
 /// The sessions in `ue_context` (TS 29.518 `sessionContextList`), and the PDU session IDs
 /// of those this AMF cannot use: without an SM context or a slice, or on another access.
-fn transferred_sessions(ue_context: &serde_json::Value) -> (Vec<TransferredSession>, Vec<u8>) {
+pub(super) fn transferred_sessions(
+    ue_context: &serde_json::Value,
+) -> (Vec<TransferredSession>, Vec<u8>) {
     let mut sessions: Vec<TransferredSession> = Vec::new();
     let mut unusable = Vec::new();
     let listed = ue_context["sessionContextList"].as_array();
@@ -351,36 +353,12 @@ impl NgapServer {
         });
         let mut adopted = Vec::new();
         for TakenSession { session, nonce } in taken {
-            let TransferredSession {
-                psi,
-                sm_ref,
-                smf,
-                s_nssai,
-                dnn,
-                ebis,
-            } = session;
-            if !record_amf_session(amf_ue_ngap_id, psi, &sm_ref, s_nssai.sst, s_nssai.sd) {
+            let psi = session.psi;
+            if self.record_transferred_session(amf_ue_ngap_id, session, Some(&nonce)) {
+                adopted.push(psi);
+            } else {
                 refused.push(psi);
-                continue;
             }
-            self.sm_context_refs.insert((amf_ue_ngap_id, psi), sm_ref);
-            self.sm_context_smfs.insert((amf_ue_ngap_id, psi), smf);
-            self.sync_session_smf((amf_ue_ngap_id, psi));
-            record_status_nonce(amf_ue_ngap_id, psi, Some(&nonce));
-            {
-                let ctx = crate::context::amf_self();
-                let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(mut sess) = guard.sess_find_by_psi(amf_ue_ngap_id, psi) {
-                    sess.dnn = dnn;
-                    guard.sess_update(&sess);
-                }
-            }
-            self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
-                let held = &mut s.amf_ue.assigned_ebis;
-                held.retain(|e| e.pdu_session_id != psi);
-                held.extend(ebis);
-            });
-            adopted.push(psi);
         }
         log::info!(
             "UE {amf_ue_ngap_id}: PDU sessions taken over from the old AMF: {adopted:?}; to be \
@@ -390,6 +368,45 @@ impl NgapServer {
             s.sessions_moved_in = Some(!refused.is_empty());
         });
         self.commit_context_transfer(amf_ue_ngap_id, refused);
+    }
+
+    /// Put `session`, which another AMF had, on the record of the UE. `nonce` is of the
+    /// `smContextStatusUri` its SMF has, if it has one of this AMF. False when there is no room.
+    pub(super) fn record_transferred_session(
+        &mut self,
+        amf_ue_ngap_id: u64,
+        session: TransferredSession,
+        nonce: Option<&str>,
+    ) -> bool {
+        let TransferredSession {
+            psi,
+            sm_ref,
+            smf,
+            s_nssai,
+            dnn,
+            ebis,
+        } = session;
+        if !record_amf_session(amf_ue_ngap_id, psi, &sm_ref, s_nssai.sst, s_nssai.sd) {
+            return false;
+        }
+        self.sm_context_refs.insert((amf_ue_ngap_id, psi), sm_ref);
+        self.sm_context_smfs.insert((amf_ue_ngap_id, psi), smf);
+        self.sync_session_smf((amf_ue_ngap_id, psi));
+        record_status_nonce(amf_ue_ngap_id, psi, nonce);
+        {
+            let ctx = crate::context::amf_self();
+            let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut sess) = guard.sess_find_by_psi(amf_ue_ngap_id, psi) {
+                sess.dnn = dnn;
+                guard.sess_update(&sess);
+            }
+        }
+        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            let held = &mut s.amf_ue.assigned_ebis;
+            held.retain(|e| e.pdu_session_id != psi);
+            held.extend(ebis);
+        });
+        true
     }
 
     /// Another AMF has the UE now (TS 29.518 §5.2.2.2.2.1): end what `moved` names at the

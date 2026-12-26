@@ -288,7 +288,7 @@ impl NgapServer {
                 (true, false) => Next::Unreachable,
                 // The network pages no UE whose mobile reachable timer has expired
                 // (TS 24.501 §5.3.7).
-                _ if s.mobile_reachable_expired => Next::Unreachable,
+                _ if s.mobile_reachable_expired || !s.has_paging_identity() => Next::Unreachable,
                 _ => Next::Page(Box::new(s.amf_ue.clone())),
             });
         }

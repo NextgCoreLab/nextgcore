@@ -235,6 +235,8 @@ pub struct ConfigurationUpdateCommandParam {
     pub guti: bool,
     /// Include the service area restriction in use
     pub service_area: bool,
+    /// Include the registration area
+    pub tai_list: bool,
 }
 
 // ============================================================================
@@ -525,14 +527,7 @@ pub fn build_registration_accept_for_sessions(
 
     // TAI list (single TAI, list type 00 = one PLMN). The nextgcore-nas encoder backfills
     // the length octet; one TAC -> num-elements field 0, matching encode_tai_list.
-    let tai = &amf_ue.nr_tai;
-    let tai_list = Some(nextgcore_ftypes::TaiList {
-        length: 0,
-        elements: vec![nextgcore_ftypes::TaiListElement::PartialTaiList0 {
-            plmn_id: to_nextgcore_plmn(&tai.plmn_id),
-            tacs: vec![[(tai.tac >> 16) as u8, (tai.tac >> 8) as u8, tai.tac as u8]],
-        }],
-    });
+    let tai_list = Some(registration_area(amf_ue));
 
     // Allowed NSSAI; omitted when empty. The Requested NSSAI is never sent in its place
     // (#2794): it is what the UE asks for, not what it is allowed.
@@ -1113,6 +1108,19 @@ pub fn build_security_mode_command_after(
     Some(nextgcore_msg::build_5gmm_message(&msg).to_vec())
 }
 
+/// The registration area of `amf_ue`: the tracking area it is in.
+fn registration_area(amf_ue: &AmfUe) -> nextgcore_ftypes::TaiList {
+    let tai = &amf_ue.nr_tai;
+    let [_, a, b, c] = tai.tac.to_be_bytes();
+    nextgcore_ftypes::TaiList {
+        length: 0,
+        elements: vec![nextgcore_ftypes::TaiListElement::PartialTaiList0 {
+            plmn_id: to_nextgcore_plmn(&tai.plmn_id),
+            tacs: vec![[a, b, c]],
+        }],
+    }
+}
+
 /// Build Configuration Update Command message
 pub fn build_configuration_update_command(
     amf_ue: &AmfUe,
@@ -1156,7 +1164,7 @@ pub fn build_configuration_update_command(
         nextgcore_msg::ConfigurationUpdateCommand {
             configuration_update_indication,
             guti,
-            tai_list: None,
+            tai_list: param.tai_list.then(|| registration_area(amf_ue)),
             allowed_nssai: None,
             service_area_list: param.service_area.then(|| {
                 use crate::mobility_restrictions::{all_areas_allowed, service_area_list};
@@ -2088,6 +2096,7 @@ mod tests {
             nitz: false,
             guti: true,
             service_area: false,
+            tai_list: false,
         };
         let mut expected = vec![0x7e, 0x00, 0x54, 0xd3];
         let g = encode_guti(&ue.next_guti);

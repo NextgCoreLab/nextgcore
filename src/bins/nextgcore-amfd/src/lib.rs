@@ -47,6 +47,7 @@ pub mod nrf_subscription; // #668: NF status subscriptions at the NRF (TS 29.510
 pub mod nsac; // #1876: NSAC UE counts out as well as in, with a reconciler
 pub mod nwdaf_mobility; // nextgsim#464: UE Mobility analytics for paging (TS 23.501 §5.4.3.1)
 mod operator_barring; // the operator determined barring of packet services (TS 23.015)
+mod peer_amf; // the keys of a UE from another AMF (TS 33.501 §6.9.2.3.3)
 pub(crate) mod policy_end; // the end of AM and UE policy associations (TS 23.502 §4.16.3.2)
 pub mod positioning; // LCS: LMF positioning relay (NRPPa N2 / LPP N1) — TS 23.273
 pub mod racs; // #570: RACS on the AMF (TS 23.501 §5.4.4.1a, TS 29.673)
@@ -463,6 +464,9 @@ struct AmfSection {
     /// #2794, TS 23.501 §5.15.5.2.1: by local policy, add every Subscribed S-NSSAI served
     /// here to the Allowed NSSAI, not only the requested ones. Off when absent.
     allow_all_subscribed_nssai: Option<bool>,
+    /// N2 handovers between this AMF and others of the PLMN (TS 23.502 §4.9.1.3). On when
+    /// absent.
+    inter_amf_handover: Option<bool>,
     /// TS 23.501 §5.6.1: the DNN of a PDU session for which the UE names none, on a slice
     /// whose subscription has no default DNN.
     default_dnn: Option<Vec<DefaultDnnYaml>>,
@@ -1128,6 +1132,7 @@ impl AmfApp {
             ctx.plmn_support = plmns;
         }
         ctx.allow_all_subscribed_nssai = amf_section.allow_all_subscribed_nssai.unwrap_or(false);
+        ctx.inter_amf_handover = amf_section.inter_amf_handover.unwrap_or(true);
         ctx.default_dnn = default_dnns(amf_section.default_dnn.as_deref().unwrap_or_default())?;
         // #2033: the emergency S-NSSAI. SST 0 is no slice (TS 23.501 §5.15.2.2), refused
         // as `plmn_support` refuses it; unset is the default S-NSSAI.
@@ -1958,6 +1963,12 @@ pub async fn run() -> Result<()> {
     // it BEFORE the NF profile is built. Otherwise the AMF registers an `http://`
     // URL for a TLS listener and every peer that discovers it fails to connect.
     sbi_path::set_sbi_tls_active(sbi_profile.is_production());
+    if !sbi_profile.is_production() && namf_server::inter_amf_handover::is_on() {
+        log::warn!(
+            "SBI profile dev: in a handover between AMFs the keys of the UE are taken without \
+             mutual TLS. Never use this outside of a test network"
+        );
+    }
     // #273: perform the producer half of TS 29.500 §6.4. The heartbeat worker
     // registered below publishes this AMF's UE load (registered UEs against
     // `max_num_of_ue`) to the process reporter on every tick, and this makes each
@@ -2738,7 +2749,8 @@ mod tests {
         };
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai.yaml",
-            "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  emergency:\n    \
+            "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  \
+             inter_amf_handover: false\n  emergency:\n    \
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
              - { s_nssai: { sst: 2 }, dnn: ims }\n",
         );
@@ -2765,6 +2777,7 @@ mod tests {
                 .allow_all_subscribed_nssai
         };
         assert!(policy());
+        assert!(!namf_server::inter_amf_handover::is_on());
         let default_dnn = || {
             let ctx = context::amf_self();
             let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
@@ -2800,6 +2813,7 @@ mod tests {
             .expect("loads");
         remove_fixture(&path);
         assert!(!policy());
+        assert!(namf_server::inter_amf_handover::is_on());
         assert_eq!(default_dnn(), vec![]);
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai-sst0.yaml",

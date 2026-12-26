@@ -432,6 +432,8 @@ mod location_reporting;
 mod mbs_broadcast;
 mod mobility_restriction_list;
 mod ng_interface;
+/// The target side of a handover between AMFs.
+mod peer_handover;
 /// #2797: the SBI calls of a registration, off the NGAP task.
 pub(crate) mod registration_steps;
 mod running_authentication;
@@ -1639,6 +1641,8 @@ pub struct UeNasContext {
     /// `registered` at the HandoverNotify; taken by the first Registration Accept,
     /// which reports the registration and access type this AMF now serves.
     arrived_from_eps: bool,
+    /// Whether another AMF handed the UE over (TS 23.502 §4.9.1.3).
+    from_amf: peer_handover::FromAmf,
     /// UDM SDM subscription ID (from Nudm_SDM_Subscribe)
     sdm_subscription_id: Option<String>,
     /// #2370 review R2 M2: the UDM (host, port) holding `sdm_subscription_id`, where it
@@ -2269,7 +2273,7 @@ impl crate::ue_store::UeIdentity for UeNasContext {
     }
 
     fn is_provisional(&self) -> bool {
-        self.pending_idle_move.is_some()
+        UeNasContext::is_provisional(self)
     }
 
     /// Not registered, no authentication and no integrity check gave the UE an identity, and
@@ -2293,8 +2297,10 @@ impl UeNasContext {
     /// context it stands in for, so it is not the UE until the authentication and the
     /// security mode control succeed: identity lookups, event reports, the census and
     /// the context store skip it.
+    ///
+    /// So is the record of a UE that another AMF is handing over, until it arrives.
     pub(crate) fn is_provisional(&self) -> bool {
-        self.pending_idle_move.is_some()
+        self.pending_idle_move.is_some() || self.from_amf == peer_handover::FromAmf::Prepared
     }
 
     /// The record with the 5G NAS security context that the UE has in use. After another
@@ -2379,8 +2385,10 @@ impl UeNasContext {
     /// Whether the UE has a registration area to be paged in: it registered over an NG
     /// association, or its registration was restored after an AMF restart (#686). A
     /// context created over Namf for a UE no gNB has signalled for has neither.
+    ///
+    /// Nor has one that another AMF handed over before it got the area of this AMF.
     pub(crate) fn has_registration_area(&self) -> bool {
-        self.is_bound() || self.restored
+        (self.is_bound() || self.restored) && self.has_paging_identity()
     }
 
     /// Create a per-UE NAS context. `use_nextgcore_nas_security` is the Wave-6
@@ -2434,6 +2442,7 @@ impl UeNasContext {
             pending_context_transfer: None,
             sessions_moved_in: None,
             arrived_from_eps: false,
+            from_amf: peer_handover::FromAmf::No,
             restored: false,
             protected_registration_request: None,
             taken_over: false,
@@ -2809,6 +2818,10 @@ pub struct NgapServer {
     /// The Mobility Restriction List that the target of a handover got, by UE. It is the one
     /// of the UE's NG-RAN node once the UE has arrived.
     handover_restrictions: HashMap<u64, crate::mobility_restriction_list::MobilityRestrictionList>,
+    /// The UEs that other AMFs hand over, by the AMF UE NGAP ID here.
+    peer_handovers: HashMap<u64, peer_handover::PeerHandover>,
+    /// The UEs that came that way and have not registered here, with the time to wait for it.
+    arrivals: HashMap<u64, Instant>,
     /// The PDU sessions an intra-5GS HandoverRequest offered the target, per UE (#804,
     /// #964): the sessions a cancel or failure tells the SMF CANCELLED.
     handover_prepared_psis: HashMap<u64, Vec<u8>>,
@@ -3806,6 +3819,8 @@ impl NgapServer {
             handover_target_transfers: HashMap::new(),
             handover_pending_target: HashMap::new(),
             handover_restrictions: HashMap::new(),
+            peer_handovers: HashMap::new(),
+            arrivals: HashMap::new(),
             handover_prepared_psis: HashMap::new(),
             pending_source_releases: Vec::new(),
             handover_source_hold: handover_source_hold_from_env(),
@@ -3958,6 +3973,7 @@ impl NgapServer {
         self.process_smf_join_deadlines().await;
         self.process_supersede_barriers().await;
         self.process_handover_deadlines().await;
+        self.process_peer_handovers().await;
         self.process_pending_establishments().await;
 
         // Relay any PWS warning containers the Namf non-UE N2 transfer handler
@@ -7243,7 +7259,10 @@ impl NgapServer {
                         == crate::gmm_build::registration_type::MOBILITY_UPDATING
                     && state.registered
                     && state.amf_ue.security_context_available
-                    && req.guti.as_ref() == Some(&state.amf_ue.current_guti);
+                    && (req.guti.as_ref() == Some(&state.amf_ue.current_guti)
+                        // Handed over, it has the 5G-GUTI of the other AMF. The security
+                        // context is the one in use, whichever AMF named the UE.
+                        || state.from_amf == peer_handover::FromAmf::Arrived);
                 state.reauth_rollback = if accept_under_current_context {
                     None
                 } else {
@@ -10199,12 +10218,14 @@ impl NgapServer {
                 }
             }
             // #91: AFTER the Accept is on the wire, never before.
-            let arrived_from_eps = self
+            let moved_in = self
                 .ue_auth_state
                 .with_mut(amf_ue_ngap_id, |s| {
                     s.registration_accept_sent = true;
                     s.left_cm_idle = false;
+                    let from_amf = std::mem::replace(&mut s.from_amf, peer_handover::FromAmf::No);
                     std::mem::take(&mut s.arrived_from_eps)
+                        || from_amf == peer_handover::FromAmf::Arrived
                 })
                 .unwrap_or(false);
             // #1700: the first Accept to a UE that arrived from the EPS is where this
@@ -10212,7 +10233,7 @@ impl NgapServer {
             // registration's Accept is (TS 29.518 §6.2, `29518-k00.txt:24000-24008`):
             // ACCESS_TYPE_REPORT and REGISTRATION_STATE_REPORT, once. The handover
             // already reported CONNECTED and REACHABLE (#1645).
-            if arrived_from_eps {
+            if moved_in {
                 if let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) {
                     crate::namf_server::fire_access_type_report(&state.amf_ue, "3GPP_ACCESS");
                     crate::namf_server::fire_registration_state_report(&state.amf_ue, true);
@@ -13207,6 +13228,8 @@ impl NgapServer {
                 // The COMPLETE makes a pending 5G-GUTI the valid one, so it goes along.
                 guti: state.guti_is_pending(),
                 service_area,
+                // Handed over, the UE has the registration area of the other AMF.
+                tai_list: state.from_amf == peer_handover::FromAmf::Arrived,
                 ..Default::default()
             };
             gmm_build::build_configuration_update_command(&state.amf_ue, &param)
@@ -16006,6 +16029,25 @@ impl NgapServer {
     ) {
         use crate::context::ConnectedN2;
         use crate::namf_handler::PagedN2;
+        let named = |s: &mut UeNasContext| s.has_paging_identity();
+        if self.ue_auth_state.with_mut(amf_ue.id, named) == Some(false) {
+            log::info!(
+                "UE {}: went CM-IDLE without a 5G-GUTI of this AMF: its N1N2 transfer for PSI {} \
+                 is not delivered",
+                amf_ue.id,
+                item.pdu_session_id
+            );
+            if let Some(uri) = item.failure_notify_uri {
+                let supi = amf_ue.supi.as_deref().unwrap_or("unknown");
+                let transfer = format!("/namf-comm/v1/ue-contexts/{supi}/n1-n2-messages");
+                crate::namf_server::send_n1n2_failure_notification(
+                    uri,
+                    "UE_NOT_RESPONDING",
+                    transfer,
+                );
+            }
+            return;
+        }
         let (n2, paged) = match &item.n2 {
             // #1643 review: the SMF's answer to the UE's own procedure, N1 only.
             _ if item.n1_only => (None, PagedN2::N1Only),
@@ -16989,6 +17031,9 @@ impl NgapServer {
                 }
                 crate::sbi_offload::SbiOutcome::TakeoverUecm(answer) => {
                     self.apply_takeover_uecm(answer);
+                }
+                crate::sbi_offload::SbiOutcome::ArrivedSubscription(answer) => {
+                    self.apply_arrived_subscription(answer);
                 }
                 crate::sbi_offload::SbiOutcome::LateSdmSubscription(answer) => {
                     self.apply_late_sdm_subscription(answer);
@@ -19726,6 +19771,8 @@ impl NgapServer {
         // #922: nor does any NGAP step wait for its SMF answers.
         self.smf_joins
             .retain(|_, j| j.amf_ue_ngap_id != amf_ue_ngap_id);
+        self.peer_handovers.remove(&amf_ue_ngap_id);
+        self.arrivals.remove(&amf_ue_ngap_id);
         // #742 review: a UE ended mid-handover (release, NG Reset, implicit
         // deregistration) takes its preparation state with it.
         self.forget_handover_preparation(amf_ue_ngap_id);
@@ -21114,10 +21161,8 @@ impl NgapServer {
         self.supersede_handover_in_progress(required.amf_ue_ngap_id)
             .await;
         self.forget_handover_preparation(required.amf_ue_ngap_id);
-        if let Some(bytes) = crate::ngap_asn1::build_handover_preparation_failure_asn1(&failure) {
-            self.send_to_association(association_id, &bytes).await?;
-        }
-        Ok(())
+        self.send_preparation_failure(association_id, &failure)
+            .await
     }
 
     /// Start an intra-5GS N2 preparation at the SMFs (#964, TS 23.502 §4.9.1.3.2 step
@@ -21260,10 +21305,7 @@ impl NgapServer {
             )),
             criticality_diagnostics: None,
         };
-        if let Some(bytes) = crate::ngap_asn1::build_handover_preparation_failure_asn1(&failure) {
-            self.send_to_association(source_assoc, &bytes).await?;
-        }
-        Ok(())
+        self.send_preparation_failure(source_assoc, &failure).await
     }
 
     /// One SMF answered an N2 handover step for one session (#964). A stale answer, for a
@@ -21525,10 +21567,9 @@ impl NgapServer {
                 ),
                 criticality_diagnostics: None,
             };
-            if let Some(b) = crate::ngap_asn1::build_handover_preparation_failure_asn1(&failure) {
-                self.send_to_association(cmd.source_assoc, &b).await?;
-            }
-            return Ok(());
+            return self
+                .send_preparation_failure(cmd.source_assoc, &failure)
+                .await;
         }
         // TS 38.413 §9.2.3.2, TS 23.502 §4.9.1.3.2 step 12: every session the source
         // offered that is not handed over goes in the PDU Session Resource to Release
@@ -21588,7 +21629,12 @@ impl NgapServer {
         let source_assoc = cmd.source_assoc;
         match crate::ngap_asn1::build_handover_command_generated(&command).ok_or(()) {
             Ok(bytes) => {
-                if let Err(e) = self.send_to_association(source_assoc, &bytes).await {
+                let sent = if self.peer_handovers.contains_key(&ue) {
+                    self.answer_peer_amf(ue, &command)
+                } else {
+                    self.send_to_association(source_assoc, &bytes).await
+                };
+                if let Err(e) = sent {
                     // The source never learns the handover was prepared, so it will not
                     // execute it: the target releases what it admitted and the SMFs are
                     // told the handover failed, rather than both holding a preparation
@@ -21605,6 +21651,8 @@ impl NgapServer {
                     self.release_cancelled_handover_target(ue, "HO_FAILURE")
                         .await;
                     self.forget_handover_preparation(ue);
+                    let cause = crate::ngap_types::CauseRadioNetwork::HandoverCancelled;
+                    self.fail_peer_handover(ue, crate::ngap_types::Cause::RadioNetwork(cause));
                     return Ok(());
                 }
                 log::info!(
@@ -21952,9 +22000,14 @@ impl NgapServer {
         // NCC on the next handover, which is exactly the key separation the
         // vertical derivation exists to provide. `expect` is sound: the UE was
         // resolved above and this is the single-threaded NGAP receive loop.
+        // The AMF that hands a UE over has derived the pair for this target already, and the UE
+        // gets its NCC from it (TS 33.501 §6.9.2.3.3): that pair is used as it is.
         let (ho_ncc, ho_nh) = self
             .ue_auth_state
-            .with_mut(required.amf_ue_ngap_id, |s| s.amf_ue.advance_next_hop())
+            .with_mut(required.amf_ue_ngap_id, |s| match s.from_amf {
+                peer_handover::FromAmf::Prepared => (s.amf_ue.nhcc, s.amf_ue.nh),
+                _ => s.amf_ue.advance_next_hop(),
+            })
             .expect("the UE was resolved at the top of this handler");
 
         // #743: each PDU session goes to the target with ITS OWN S-NSSAI (TS 38.413
@@ -22047,14 +22100,15 @@ impl NgapServer {
 
         // #417: the GENERATED codec.
         let (racs_id, _) = self.racs_ies_for(required.amf_ue_ngap_id);
+        // These have prepared: whatever ends the preparation from here on tells their SMFs.
+        self.handover_prepared_psis.insert(
+            required.amf_ue_ngap_id,
+            ready.iter().map(|(psi, _)| *psi).collect(),
+        );
         match crate::ngap_asn1::build_handover_request_generated(&ho_request).ok_or(()) {
             Ok(bytes) => {
                 // #570: the UE Radio Capability ID, when the UE has one (TS 38.413 §9.2.3.4).
                 let bytes = crate::racs::add_capability_ies(bytes, racs_id.as_deref(), None);
-                self.handover_prepared_psis.insert(
-                    required.amf_ue_ngap_id,
-                    ready.iter().map(|(psi, _)| *psi).collect(),
-                );
                 if let Err(e) = self.send_to_association(target_assoc, &bytes).await {
                     // The target never saw the request: the SMFs that prepared are told
                     // the handover failed, and the source gets its answer now rather than
@@ -22099,10 +22153,10 @@ impl NgapServer {
                     ),
                     criticality_diagnostics: None,
                 };
-                if let Some(b) = crate::ngap_asn1::build_handover_preparation_failure_asn1(&failure)
-                {
-                    self.send_to_association(association_id, &b).await?;
-                }
+                self.cancel_handover_at_smfs(required.amf_ue_ngap_id, "HO_FAILURE");
+                self.forget_handover_preparation(required.amf_ue_ngap_id);
+                self.send_preparation_failure(association_id, &failure)
+                    .await?;
             }
         }
         Ok(())
@@ -22392,11 +22446,8 @@ impl NgapServer {
                 cause: failure.cause,
                 criticality_diagnostics: None,
             };
-            if let Some(bytes) =
-                crate::ngap_asn1::build_handover_preparation_failure_asn1(&prep_failure)
-            {
-                self.send_to_association(source_assoc, &bytes).await?;
-            }
+            self.send_preparation_failure(source_assoc, &prep_failure)
+                .await?;
         }
         Ok(())
     }
@@ -22500,7 +22551,10 @@ impl NgapServer {
             .ue_auth_state
             .get(notify.amf_ue_ngap_id)
             .map(|s| (s.association_id, s.ran_ue_ngap_id))
-            .filter(|pair| *pair != (association_id, notify.ran_ue_ngap_id));
+            .filter(|pair| *pair != (association_id, notify.ran_ue_ngap_id))
+            // The source gNB of a handover from another AMF is that AMF's to release.
+            .filter(|_| !self.peer_handovers.contains_key(&notify.amf_ue_ngap_id));
+        self.arrive_from_peer_amf(notify.amf_ue_ngap_id).await;
 
         // #2397: an N1 mode to N1 mode handover (intra- or inter-AMF), not an inter-system
         // change from S1 mode.
@@ -22620,6 +22674,14 @@ impl NgapServer {
         if notify.user_location_info.is_some() {
             self.report_location_change(notify.amf_ue_ngap_id);
         }
+        // From another AMF: the UE had no connection here before.
+        if self.peer_handovers.contains_key(&notify.amf_ue_ngap_id) {
+            self.location_reporting_due(notify.amf_ue_ngap_id);
+            if let Some(state) = self.ue_auth_state.get(notify.amf_ue_ngap_id) {
+                crate::namf_server::fire_connectivity_state_report(&state.amf_ue, true);
+                crate::namf_server::fire_reachable_on_connection(&state.amf_ue);
+            }
+        }
         if let Some(state) = self.ue_auth_state.get(notify.amf_ue_ngap_id) {
             crate::namf_server::fire_presence_in_aoi_report(&state.amf_ue);
         }
@@ -22669,6 +22731,8 @@ impl NgapServer {
                  the handover completed"
             );
         }
+        // Before the first request of this AMF to them: each SMF has to know who serves the UE.
+        self.finish_peer_handover(ue);
         let sessions_relayed = self.complete_handover_at_smfs(ue, &handed_over);
         // #778 follow-up: on the target exactly the handed-over sessions have a user
         // plane, set up by the HANDOVER REQUEST and admitted in the Acknowledge. A
@@ -28811,6 +28875,18 @@ pub(crate) fn algorithm_order_to_mask(order: &[u8], default_mask: u8) -> u8 {
     mask
 }
 
+/// The NIA and NEA numbers that this AMF selects from for a NAS security context.
+pub(crate) fn allowed_nas_algorithms(ctx: &crate::context::AmfContext) -> (Vec<u8>, Vec<u8>) {
+    let numbers = |order: &[u8], default_mask: u8| {
+        let mask = algorithm_order_to_mask(order, default_mask);
+        (0..8).filter(|n| mask & (1 << n) != 0).collect()
+    };
+    (
+        numbers(&ctx.integrity_order, 0x0E),
+        numbers(&ctx.ciphering_order, 0x0F),
+    )
+}
+
 /// The 5GMM cause of the REGISTRATION REJECT after the AUSF, UDM or PCF request `err`.
 fn gmm_cause_from_sbi_error(err: &crate::sbi_path::SbiError) -> GmmCause {
     use crate::sbi_path::SbiError;
@@ -29438,6 +29514,7 @@ mod tests {
     mod no_security_context_tests;
     mod off_task_smf_tests;
     mod operator_barring_tests;
+    mod peer_handover_tests;
     /// #2373: a plain 5GMM message on an existing NAS signalling connection.
     mod plain_5gmm_gate_tests;
     mod policy_end_tests;

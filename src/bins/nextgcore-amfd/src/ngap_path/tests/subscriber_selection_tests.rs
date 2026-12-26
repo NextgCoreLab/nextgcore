@@ -191,6 +191,31 @@ async fn the_udm(rig: &mut Rig, nrf: &Nrf) {
         }
     }
 
+    // A UE that another AMF handed over.
+    for (supi, asked, other) in [(OF_A, &a, &b), (OF_B, &b, &a)] {
+        let id = ids.next().unwrap();
+        let mut ue = UeNasContext::new(id, id as u32, ASSOC, false);
+        ue.amf_ue.supi = Some(supi.to_string());
+        ue.from_amf = peer_handover::FromAmf::Arrived;
+        ue.taken_over = true;
+        rig.server.ue_auth_state.insert(id, ue);
+        let service = ue_context_takeover::TakeoverVia::Service;
+        rig.server.complete_takeover(id, service);
+        drive_sbi(&mut rig.server).await;
+        let sdm = format!("/nudm-sdm/v2/{supi}");
+        let mut got = asked.got();
+        got.sort();
+        let expected = [
+            format!("GET {sdm}/am-data?supported-features=400"),
+            format!("GET {sdm}/smf-select-data"),
+            format!("POST {sdm}/sdm-subscriptions"),
+            format!("PUT /nudm-uecm/v1/{supi}/registrations/amf-3gpp-access"),
+        ];
+        assert_eq!(got, expected);
+        assert_eq!(other.got(), [""; 0], "{supi}");
+        rig.server.forget_ue(id);
+    }
+
     let read = |supi: &'static str| async move {
         let udm = udm_or_selected(None, SbiServiceType::NudmSdm, supi).await;
         call_udm_sdm_get_am_data(&udm, supi).await.is_ok()

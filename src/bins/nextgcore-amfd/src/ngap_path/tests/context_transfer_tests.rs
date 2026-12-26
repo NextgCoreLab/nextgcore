@@ -81,10 +81,22 @@ pub(super) async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u1
                     if uri.contains(SLOW_AT_UDM) {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
+                    let asked = |(_, u, _): &&(String, String, Value)| *u == uri;
+                    if uri.contains(FLAKY_AT_UDM)
+                        && sink.lock().expect("sink").iter().filter(asked).count() == 1
+                    {
+                        return SResp::with_status(503);
+                    }
                     return ok(json!({ "nssai": {
                         "defaultSingleNssais": [{ "sst": 1 }],
                         "singleNssais": [{ "sst": 2 }],
                     }}));
+                }
+                if uri.ends_with("/smf-select-data") {
+                    if uri.contains(FLAKY_AT_UDM) {
+                        return ok(json!({ "subscribedSnssaiInfos": {} }));
+                    }
+                    return SResp::with_status(503);
                 }
                 if uri.ends_with("/transfer-update") {
                     return ok(json!({ "regStatusTransferComplete": true }));
@@ -102,6 +114,9 @@ pub(super) async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u1
         .expect("peers start");
     (server, addr.port(), calls)
 }
+
+/// The UDM refuses the first read of the data of this UE with a 503.
+pub(super) const FLAKY_AT_UDM: &str = "28390012";
 
 /// The UDM takes its time for the data of this UE.
 const SLOW_AT_UDM: &str = "33010004";
