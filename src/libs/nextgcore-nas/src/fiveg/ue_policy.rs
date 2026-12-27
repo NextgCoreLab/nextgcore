@@ -166,13 +166,13 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
-    /// Fails unless the reader was consumed exactly.
     fn array<const N: usize>(&mut self) -> NasResult<[u8; N]> {
         let mut out = [0; N];
         out.copy_from_slice(self.take(N)?);
         Ok(out)
     }
 
+    /// Fails unless the reader was consumed exactly.
     fn finish(self, scope: &str) -> NasResult<()> {
         if self.remaining() != 0 {
             return Err(NasError::DecodingError(format!(
