@@ -953,3 +953,35 @@ async fn a_ue_whose_record_is_out_at_its_turn_is_restored_3567() {
     assert_eq!(rig.sent(), [put(1, "reg-1", SINCE), put(2, "reg-2", SINCE)]);
     rig.udm.stop().await.expect("stop");
 }
+
+/// The UDM of one UE does not answer: the others are restored, and it still waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_without_a_udm_holds_up_no_other_3567() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let is_down = Arc::clone(&down);
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let rig = rig(move |_, what| {
+        let fails = what.contains(&supi(1)) && is_down.load(relaxed);
+        fails.then(|| SbiResponse::with_status(504))
+    })
+    .await;
+    for n in 1..=3 {
+        rig.add(ue(n));
+    }
+    let loss = DataLoss::of(json!({ "dataToResync": ["UDM_UECM_REGISTRATION"] }));
+    let store = Arc::clone(&rig.store);
+    rig.restoration
+        .begin(loss.ok().unwrap(), store, rig.at.clone());
+    for _ in 0..200 {
+        if rig.restoration.counts().restored == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let counts = rig.restoration.counts();
+    assert_eq!((counts.restored, counts.waiting), (2, 1));
+    down.store(false, relaxed);
+    rig.settle().await;
+    assert_eq!(rig.restoration.counts().restored, 3);
+    rig.udm.stop().await.expect("stop");
+}

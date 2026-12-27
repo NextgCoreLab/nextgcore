@@ -388,3 +388,60 @@ async fn another_loss_gives_all_the_tries_again_3567() {
     assert_eq!(udm.keys().len(), 3 + usize::from(TRIES));
     assert_eq!(run.counts().given_up, 1);
 }
+
+/// UEs whose own UDM does not answer hold up the others for a second each, and no longer. They
+/// are not given up.
+#[tokio::test(start_paused = true)]
+async fn a_ue_without_a_udm_holds_up_nobody_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |key, _| match key % 20 == 0 && clock.elapsed() < secs(3600) {
+        true => Outcome::Busy(None),
+        false => Outcome::Done,
+    };
+    run.add(0..200, None, udm.send(answer));
+    tokio::time::sleep(secs(20)).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.waiting), (190, 10));
+    tokio::time::sleep(secs(3000)).await;
+    let tried = udm.sent().iter().filter(|(_, at)| *at > secs(60)).count();
+    assert!(
+        tried < 70,
+        "{tried}: at most one a minute, after the first ones"
+    );
+
+    // One of the others comes meanwhile.
+    run.add([501], None, udm.send(answer));
+    tokio::time::sleep(secs(130)).await;
+    assert_eq!(run.counts().restored, 191);
+    over(&run).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.given_up), (201, 0));
+}
+
+/// The time that a UDM asks for is kept, whoever is served meanwhile.
+#[tokio::test(start_paused = true)]
+async fn the_time_that_the_udm_says_holds_for_everybody_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let answer = |key, _| match key {
+        0 => Outcome::Busy(Some(secs(30))),
+        _ => Outcome::Done,
+    };
+    run.add(0..20, None, udm.send(answer));
+    tokio::time::sleep(secs(100)).await;
+    let of_0: Vec<u64> = udm
+        .sent()
+        .iter()
+        .filter(|(k, _)| *k == 0)
+        .map(|(_, at)| at.as_secs())
+        .collect();
+    assert_eq!(run.counts().restored, 19);
+    assert!(of_0.windows(2).all(|w| w[1] - w[0] >= 30), "{of_0:?}");
+    run.add([50], None, udm.send(answer));
+    tokio::time::sleep(secs(1)).await;
+    assert_eq!(run.counts().restored, 19, "it waits as well");
+    tokio::time::sleep(secs(60)).await;
+    assert_eq!(run.counts().restored, 20);
+}

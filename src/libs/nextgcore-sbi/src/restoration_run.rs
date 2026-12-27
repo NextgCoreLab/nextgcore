@@ -75,7 +75,7 @@ pub enum Outcome {
     Done,
     /// Another NF registered the UE later: no error, and not tried again.
     Outdated,
-    /// The UDM cannot serve anybody now. With the time that it asks to wait.
+    /// No answer, or the UDM cannot serve anybody now. With the time that it asks to wait.
     Busy(Option<Duration>),
     /// The UDM refuses this UE.
     Refused,
@@ -131,8 +131,10 @@ pub struct Counts {
 struct Tries {
     count: u8,
     served: u64,
-    /// The last answer was [`Outcome::Failed`].
+    /// It waits because of a failure that is not the UDM's for all.
     failed: bool,
+    /// The last request had no answer, or one that is about the UDM.
+    unanswered: bool,
 }
 
 struct State<K> {
@@ -156,6 +158,10 @@ struct State<K> {
     /// Nobody is started before; and how long the last pause was.
     paused_until: Option<Instant>,
     pause: Duration,
+    /// The log has a warning of this pause, and when the last one was written: one a minute at
+    /// most, as each UE of a UDM that is down can make a short pause.
+    pause_told: bool,
+    pause_told_at: Option<Instant>,
     counts: Counts,
 }
 
@@ -174,12 +180,37 @@ impl<K> Default for State<K> {
             late_told: false,
             paused_until: None,
             pause: Duration::ZERO,
+            pause_told: false,
+            pause_told_at: None,
             counts: Counts::default(),
         }
     }
 }
 
 impl<K: Eq + Hash> State<K> {
+    /// Nobody is sent for `wait`, or for twice the last pause.
+    fn pause(&mut self, wait: Option<Duration>) {
+        let now = Instant::now();
+        // Several requests that were under way together make one pause.
+        if self.paused_until.is_some_and(|until| until > now) {
+            return;
+        }
+        let told_lately = |at: Instant| now - at < LONGEST_PAUSE;
+        if !self.pause_told && !self.pause_told_at.is_some_and(told_lately) {
+            self.pause_told = true;
+            self.pause_told_at = Some(now);
+            log::warn!(
+                "The UDM cannot take the restored data of the UEs now: {} wait",
+                self.open.len()
+            );
+        }
+        self.pause = (self.pause * 2).clamp(FIRST_PAUSE, LONGEST_PAUSE);
+        let wait = wait.map_or(self.pause, |wait| {
+            wait.clamp(FIRST_PAUSE, 60 * LONGEST_PAUSE)
+        });
+        self.paused_until = Some(now + wait);
+    }
+
     /// The UE is not open any more.
     fn close(&mut self, key: &K) {
         if self.open.remove(key).is_some_and(|tries| tries.failed) {
@@ -255,10 +286,15 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
             state.open.entry(key.clone()).or_default().count = 0;
             if state.sent.contains(&key) {
                 state.again.insert(key);
-            } else if !known {
-                state.queue.push_back(key);
-            } else if let Some(at) = state.refused.iter().position(|other| *other == key) {
-                state.refused.swap_remove(at);
+            } else if known {
+                if let Some(at) = state.refused.iter().position(|other| *other == key) {
+                    state.refused.swap_remove(at);
+                    state.queue.push_back(key);
+                }
+            } else if state.paused_until.is_some() {
+                // One is tried at a time now. Those without an answer can be many.
+                state.queue.push_front(key);
+            } else {
                 state.queue.push_back(key);
             }
         }
@@ -383,44 +419,43 @@ impl<K: Clone + Eq + Hash + Send + 'static> Run<K> {
         let mut state = self.state();
         state.sent.remove(&key);
         let again = state.again.remove(&key);
-        if let Outcome::Busy(wait) = outcome {
-            let longer = (state.pause * 2).clamp(FIRST_PAUSE, LONGEST_PAUSE);
-            if state.paused_until.is_none() {
-                log::warn!(
-                    "The UDM cannot take the restored data of the UEs now: {} wait",
-                    state.open.len()
-                );
-            }
-            // Several requests that were under way together make one pause.
-            if state
-                .paused_until
-                .is_none_or(|until| until <= Instant::now())
-            {
-                state.pause = longer;
-                let wait = wait.map_or(longer, |wait| wait.clamp(FIRST_PAUSE, 60 * LONGEST_PAUSE));
-                state.paused_until = Some(Instant::now() + wait);
-            }
-            if state.open.contains_key(&key) {
-                state.queue.push_front(key);
+        let served = state.served;
+        // No answer for this UE again, while others were served: that is no reason for them
+        // to wait. Its UDM may be another one than theirs.
+        let is_alone = outcome == Outcome::Busy(None)
+            && state
+                .open
+                .get(&key)
+                .is_some_and(|tries| tries.unanswered && served > tries.served);
+        if let (Outcome::Busy(wait), false) = (outcome, is_alone) {
+            state.pause(wait);
+            if let Some(tries) = state.open.get_mut(&key) {
+                tries.unanswered = true;
+                tries.served = served;
+                // Another one is the next to be tried.
+                state.queue.push_back(key);
             }
             return;
         }
         // An answer to a request from before the pause does not end it.
-        if state
-            .paused_until
-            .is_some_and(|until| until <= Instant::now())
-        {
+        let is_over = |until: Instant| until <= Instant::now();
+        if !is_alone && state.paused_until.is_some_and(is_over) {
             state.paused_until = None;
             state.pause = Duration::ZERO;
-            log::info!("The UDM answers again: {} UEs are left", state.open.len());
+            if std::mem::take(&mut state.pause_told) {
+                log::info!("The UDM answers again: {} UEs are left", state.open.len());
+            }
         }
-        let served = state.served;
         let Some(tries) = state.open.get_mut(&key) else {
             return;
         };
+        let outcome = match is_alone {
+            true => Outcome::Failed,
+            false => outcome,
+        };
         let failed = outcome == Outcome::Failed;
         let before = std::mem::replace(&mut tries.failed, failed);
-        if outcome == Outcome::Refused || (failed && served > tries.served) {
+        if outcome == Outcome::Refused || (failed && !is_alone && served > tries.served) {
             tries.count += 1;
         }
         tries.served = served;
