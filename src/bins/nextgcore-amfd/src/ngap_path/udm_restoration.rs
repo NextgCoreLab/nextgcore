@@ -316,7 +316,8 @@ impl UdmRestoration {
         tokio::spawn(async move { this.take_in(&loss, store, udm).await });
     }
 
-    async fn take_in(
+    /// What [`Self::begin`] does. When it returns, the affected UEs are in the run.
+    pub(super) async fn take_in(
         self: &Arc<Self>,
         loss: &DataLoss,
         store: Arc<UeStore>,

@@ -104,6 +104,33 @@ impl Rig {
         self.settle().await;
     }
 
+    /// Until the UDM got a request of `method` for this UE. It may not be answered yet.
+    async fn saw(&self, method: &str, n: u64) {
+        let is_it = |what: &str| what.starts_with(method) && what.contains(&supi(n));
+        for _ in 0..1000 {
+            if self
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(what, _)| is_it(what))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no {method}of UE {n}");
+    }
+
+    /// The loss is taken in when this returns.
+    async fn take_in(&self, loss: Value) {
+        let loss = DataLoss::of(loss).ok().unwrap();
+        let store = Arc::clone(&self.store);
+        self.restoration
+            .take_in(&loss, store, self.at.clone())
+            .await;
+    }
+
     /// Until no UE waits, and no request came for a while: longer than the UEs are looked for.
     async fn settle(&self) {
         let mut quiet = 0;
@@ -732,24 +759,27 @@ async fn another_loss_meanwhile_restores_again_3567() {
     ] {
         let case = format!("{slow}{status:?} {first} {second}");
         let is_first = std::sync::atomic::AtomicBool::new(true);
+        let (answers, may_answer) = std::sync::mpsc::channel::<()>();
+        let may_answer = std::sync::Mutex::new(may_answer);
         let rig = rig(move |_, what| {
             let relaxed = std::sync::atomic::Ordering::Relaxed;
             if !what.starts_with(slow) || !is_first.swap(false, relaxed) {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(600));
+            // Not before the other notification is taken in.
+            let told = tokio::task::block_in_place(|| {
+                let may_answer = may_answer.lock().unwrap();
+                may_answer.recv_timeout(Duration::from_secs(8))
+            });
+            told.expect("the other notification");
             status.map(SbiResponse::with_status)
         })
         .await;
         rig.add(ue(1));
-        let begin = |loss: Value| {
-            let loss = DataLoss::of(loss).ok().unwrap();
-            rig.restoration
-                .begin(loss, Arc::clone(&rig.store), rig.at.clone());
-        };
-        begin(first);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        begin(second);
+        rig.take_in(first).await;
+        rig.saw(slow, 1).await;
+        rig.take_in(second).await;
+        answers.send(()).unwrap();
         rig.settle().await;
         let sent = rig.sent();
         let count = |method: &str| sent.iter().filter(|s| s.starts_with(method)).count();
@@ -856,10 +886,9 @@ async fn the_turn_is_asked_before_the_subscription_too_3567() {
     })
     .await;
     rig.add(ue(1));
-    let loss = DataLoss::of(json!({})).ok().unwrap();
-    rig.restoration
-        .begin(loss, Arc::clone(&rig.store), rig.at.clone());
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    rig.take_in(json!({})).await;
+    rig.saw("PUT ", 1).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(rig.sent(), [put(1, "reg-1", SINCE)]);
     rig.store
         .with_mut(1, |ue| ue.amf_ue.uecm_registration_running = false);
@@ -1274,29 +1303,21 @@ async fn what_is_restored_is_owed_no_more_3567() {
     .await;
     rig.add(ue(1));
     rig.add(ue(2));
-    let begin = |loss: Value| {
-        let loss = DataLoss::of(loss).ok().unwrap();
-        let store = Arc::clone(&rig.store);
-        rig.restoration.begin(loss, store, rig.at.clone());
-    };
-    begin(json!({}));
+    rig.take_in(json!({})).await;
+    // This comes only after the answer to its registration is noted.
+    rig.saw("POST ", 1).await;
     let is_put = |what: &str| what.starts_with("PUT ") && what.contains(&supi(1));
     let puts = || {
         let seen = rig.seen.lock().unwrap();
         seen.iter().filter(|(what, _)| is_put(what)).count()
     };
-    for _ in 0..200 {
-        if puts() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    assert_eq!(puts(), 1);
     // Its own registration, which the UDM has.
     rig.store.with_mut(1, |ue| {
         ue.amf_ue.uecm_dereg_token = Some("own".to_string());
     });
-    begin(json!({ "dataToResync": ["UDM_SDM_SUBSCRIBE"] }));
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    rig.take_in(json!({ "dataToResync": ["UDM_SDM_SUBSCRIBE"] }))
+        .await;
     down.store(false, relaxed);
     rig.settle().await;
     assert_eq!(puts(), 1);
