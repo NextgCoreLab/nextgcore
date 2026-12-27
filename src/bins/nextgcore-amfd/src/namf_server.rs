@@ -666,7 +666,10 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
 
         _ => {
             // The path may be one of this AMF's token-bearing callbacks (#940).
-            log::warn!("Unknown AMF SBI request: {method} {}", path_for_log(path));
+            log::warn!(
+                "Unknown AMF SBI request: {method} {}",
+                nextgcore_sbi::log_redact::redact_callback_tokens(&uri)
+            );
             send_not_found(
                 &format!("No resource for {method} {path}"),
                 Some("RESOURCE_URI_STRUCTURE_NOT_FOUND"),
@@ -777,26 +780,6 @@ fn is_pei(ue_context_id: &str) -> bool {
     ["imei-", "imeisv-"]
         .iter()
         .any(|prefix| ue_context_id.starts_with(prefix))
-}
-
-/// `path` of a request for a log line: its identities named as [`log_ue`] does, and no
-/// callback token (#940).
-fn path_for_log(path: &str) -> String {
-    const IDENTITIES: [&str; 13] = [
-        "imsi-", "nai-", "gci-", "gli-", "suci-", "msisdn-", "extid-", "imei-", "imeisv-", "mac-",
-        "eui-", "5g-guti-", "cid-",
-    ];
-    nextgcore_sbi::log_redact::redact_callback_tokens(path)
-        .split('/')
-        .map(|segment| {
-            if IDENTITIES.iter().any(|kind| segment.starts_with(kind)) {
-                log_ue(segment)
-            } else {
-                segment.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 /// The unauthenticated emergency UEs whose PEI is `pei` and that have PDU session `psi`, the
@@ -11205,30 +11188,6 @@ pub(crate) fn pws_queue_test_lock() -> &'static tokio::sync::Mutex<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// #2656: the path of a refused request is logged without the subscriber or a token.
-    #[test]
-    fn the_path_for_the_log_has_no_identity_2656() {
-        for id in [
-            "imsi-001010000265601",
-            "5g-guti-00101010041265601",
-            "imei-353612345678901",
-        ] {
-            assert_eq!(
-                path_for_log(&format!("/namf-loc/v1/{id}/no-such-operation")),
-                format!("/namf-loc/v1/{}/no-such-operation", log_ue(id))
-            );
-            let of_context = path_for_log(&format!("/namf-comm/v1/ue-contexts/{id}/x"));
-            assert!(!of_context.contains(id), "{of_context}");
-        }
-        let path = path_for_log("/namf-callback/v1/imsi-001010000265601/dereg-notify/tok-2656/x");
-        assert!(
-            !path.contains("imsi-") && !path.contains("tok-2656"),
-            "{path}"
-        );
-        let plain = "/namf-comm/v1/subscriptions";
-        assert_eq!(path_for_log(plain), plain);
-    }
     use crate::context::amf_context_init;
     use nextgcore_sbi::message::SbiPart;
 

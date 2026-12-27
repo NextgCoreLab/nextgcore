@@ -1015,6 +1015,7 @@ pub(crate) mod tests {
     /// the key stays admitting for good.
     #[tokio::test]
     async fn a_panic_while_admitting_leaves_the_slot_2036() {
+        nextgcore_core::test_log::init();
         let _g = NSAC_TEST_LOCK.lock().await;
         clear_for_test();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -1037,6 +1038,10 @@ pub(crate) mod tests {
         let parked = parked();
         clear_for_test();
 
+        // #2656: the line of it does not say whose admission it was.
+        let supi = key_2036().0;
+        let of_it = format!("NSAC admission of {} at", log_ue(&supi));
+        assert!(!nextgcore_core::test_log::captured(&of_it).is_empty());
         assert_eq!(superseded, Outcome::Superseded);
         assert!(panicked);
         assert!(!still_admitting, "the slot is left");
