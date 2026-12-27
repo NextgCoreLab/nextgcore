@@ -23,3 +23,8 @@ services:
     environment:
       AMF_SNPN_ALLOWED_NIDS: "${AMF_SNPN_ALLOWED_NIDS:-}"
       AMF_UAV_GEOFENCE: "${AMF_UAV_GEOFENCE:-}"
+
+  # Which subscriber a `ue-xxxxxxxx` of the log is, for scn_mint (#2656).
+  udm:
+    environment:
+      RUST_LOG: info,nextgcore_udmd::app=debug
