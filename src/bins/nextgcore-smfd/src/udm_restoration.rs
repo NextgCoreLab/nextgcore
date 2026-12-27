@@ -120,7 +120,7 @@ fn has_user_plane(sm_context_ref: &str) -> bool {
 }
 
 /// Change the session at `sm_context_ref` if it `is_it`. Whether there is one.
-fn change_session(
+pub(crate) fn change_session(
     sm_context_ref: &str,
     is_it: impl Fn(&PolicyBinding) -> bool,
     change: impl FnOnce(&mut PolicyBinding),
@@ -531,7 +531,7 @@ fn is_refused_as_older(answer: &nextgcore_sbi::error::SbiResult<SbiResponse>) ->
     })
 }
 
-fn is_same(one: &Option<CallbackToken>, other: &Option<CallbackToken>) -> bool {
+pub(crate) fn is_same(one: &Option<CallbackToken>, other: &Option<CallbackToken>) -> bool {
     match (one, other) {
         (Some(one), Some(other)) => one.matches(other.as_str()),
         (one, other) => one.is_none() && other.is_none(),

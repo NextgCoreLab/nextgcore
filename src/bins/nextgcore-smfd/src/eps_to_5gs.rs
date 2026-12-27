@@ -25,6 +25,7 @@
 
 use crate::context::{self, smf_self, SmfSess};
 use crate::eps_iwk;
+use nextgcore_sbi::callback_auth::CallbackToken;
 use nextgcore_sbi::message::SbiResponse;
 
 /// PDR id of the S5/S8-U uplink the EPS establishment installed (`gtp_handler::create_session`
@@ -1121,7 +1122,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
     // one's admission.
     let nsac_sst = sess.s_nssai.sst;
     let nsac_sd = sess.s_nssai.sd.map(|sd| format!("{sd:06x}"));
-    let nsac_plmn = sess.serving_plmn_id.mcc_mnc();
+    let nsac_plmn = crate::serving_plmn_of(body);
     let (nsac_admitted, nsac_nf_id, nsac_nsacf) = if existing.is_some() {
         crate::lookup_policy_binding(&sm_context_ref)
             .map(|b| (b.nsac_admitted, b.nsac_nf_id, b.nsac_nsacf))
@@ -1400,13 +1401,12 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         nsac_nf_id: nsac_nf_id.clone(),
                         nsac_nsacf: nsac_nsacf.clone(),
                         nsac_plmn: nsac_plmn.clone(),
-                        // #1518: made since, and hands out no callback URI (no SM
-                        // policy association, no SDM subscription), so no token-less
-                        // URI is served for it either.
+                        // #1518: made since, so no token-less URI is served for it.
                         callback_tokens: true,
                         sm_policy_notify_token: None,
-                        sdm_notify_token: None,
-                        dereg_notify_token: None,
+                        // For when the move is complete (#3584).
+                        sdm_notify_token: Some(CallbackToken::mint()),
+                        dereg_notify_token: Some(CallbackToken::mint()),
                         network_paging: None,
                         release_command: None,
                         emergency: false,
@@ -2025,25 +2025,7 @@ async fn handle_completed_inner(
     if was_eps {
         // Execution step 10: *"If the SMF has not yet registered for this PDU Session ID, then
         // the SMF registers with the UDM using Nudm_UECM_Registration"*.
-        let binding = smf_self().read().ok().and_then(|ctx| {
-            ctx.policy_bindings
-                .read()
-                .ok()
-                .and_then(|b| b.get(sm_context_ref).cloned())
-        });
-        if let Some(b) = binding {
-            crate::udm::register_as_serving_smf(
-                &b.supi,
-                b.psi,
-                &b.dnn,
-                b.sst,
-                b.sd.as_deref(),
-                None,
-                crate::udm::EpsInterworkingInd::from_body(&serde_json::json!({})),
-                None,
-            )
-            .await;
-        }
+        crate::moved_to_5gs::tell_the_udm(sm_context_ref);
         log::info!(
             "SM Context Update (COMPLETED) for ref={sm_context_ref}: EPS→5GS executed — DL \
              switched to the NG-RAN (end markers on S5/S8-U), S5/S8-U uplink released"
@@ -2232,6 +2214,8 @@ mod tests {
     use nextgcore_sbi::message::SbiRequest;
     use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
     use std::time::Duration;
+
+    mod told_to_the_udm;
 
     const IMSI: &str = "001010000004750";
     const PGW_FQDN: &str = "pgw475.epc.test";
@@ -4792,8 +4776,8 @@ mod tests {
         assert_eq!(after_cancel, vec!["INC", "DEC"], "and out at the cancel");
     }
 
-    /// #1518: a PDU session moved from EPS was handed no callback URI (no SM policy
-    /// association, no SDM subscription), so its binding is marked as made since
+    /// #1518: a PDU session moved from EPS hands out callback URIs with a token only,
+    /// so its binding is marked as made since
     /// #1518 and the token-less callback URIs of before are refused for it: without
     /// the mark, anyone could terminate it at `sm-policy-notify/{ref}/terminate`.
     ///
@@ -4810,7 +4794,7 @@ mod tests {
         let reference = prepare_eps_to_5gs_with_forwarding(pgw_c).await;
         let binding = crate::lookup_policy_binding(&reference).expect("the move's binding");
         assert!(binding.callback_tokens, "a binding made since #1518");
-        assert!(binding.sm_policy_notify_token.is_none() && binding.sdm_notify_token.is_none());
+        assert!(binding.sm_policy_notify_token.is_none());
         let mut refused = Vec::new();
         for path in [
             format!("/nsmf-callback/v1/sm-policy-notify/{reference}/terminate"),
