@@ -625,6 +625,25 @@ pub enum TmgiRefusal {
     LimitReached(usize),
 }
 
+/// Why an MBS session was not created (#3120); nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateRefusal {
+    /// The TMGI names a session already.
+    AlreadyCreated,
+    /// There are as many sessions as `--max-sessions` allows.
+    Full,
+    /// The consumer may not use the TMGI.
+    Tmgi(TmgiRefusal),
+    /// The context cannot be used: a lock is poisoned.
+    Unavailable,
+}
+
+impl From<TmgiRefusal> for CreateRefusal {
+    fn from(refusal: TmgiRefusal) -> Self {
+        Self::Tmgi(refusal)
+    }
+}
+
 impl TmgiPool {
     pub fn new() -> Self {
         Self::default()
@@ -863,6 +882,9 @@ pub struct MbSmfContext {
     /// #1796: `{scheme}://{advertised host:port}`, the base of the `notifyUri`s
     /// this MB-SMF gives the AMF; `None` until startup sets it.
     amf_notify_base: RwLock<Option<String>>,
+    /// #3120: `{scheme}://{advertised host:port}`, the apiRoot of the resource URIs
+    /// given to consumers; `None` when no address is advertised.
+    api_root: RwLock<Option<String>>,
     /// #2266: this context's [`MAX_AMF_NOTIFY_TOKENS`] and
     /// [`MAX_PENDING_NOTIFY_TOKENS`]. Always those constants, except in a test
     /// that builds its context with `Self::with_notify_token_caps_for_test`:
@@ -890,6 +912,7 @@ impl MbSmfContext {
             amf_creates: Mutex::new(HashSet::new()),
             amf_notify_tokens: Mutex::new(HashMap::new()),
             amf_notify_base: RwLock::new(None),
+            api_root: RwLock::new(None),
             notify_token_cap: MAX_AMF_NOTIFY_TOKENS,
             pending_notify_token_cap: MAX_PENDING_NOTIFY_TOKENS,
         }
@@ -916,6 +939,20 @@ impl MbSmfContext {
     /// #1796: the base of the AMF `notifyUri`s, once set.
     pub fn amf_notify_base(&self) -> Option<String> {
         self.amf_notify_base.read().ok()?.clone()
+    }
+
+    /// #3120: set the apiRoot of the resource URIs, from the advertised SBI address.
+    pub fn set_api_root(&self, root: impl Into<String>) {
+        if let Ok(mut r) = self.api_root.write() {
+            *r = Some(root.into());
+        }
+    }
+
+    /// #3120: the URI of the resource at `path` (TS 29.501 §4.4.1). Without an
+    /// advertised address it is the path alone, which is relative to the request.
+    pub fn resource_uri(&self, path: &str) -> String {
+        let root = self.api_root.read().ok().and_then(|r| r.clone());
+        root.unwrap_or_default() + path
     }
 
     /// #1796: a fresh ContextStatusNotify token for session `id`, or `None` at
@@ -1307,7 +1344,6 @@ impl MbSmfContext {
     ) -> Option<MbsSession> {
         self.session_add_claiming(tmgi, session_type, owner, |_| true)
             .ok()
-            .flatten()
     }
 
     /// [`Self::session_add_owned`], also claiming the TMGI for `owner` in the
@@ -1315,29 +1351,20 @@ impl MbSmfContext {
     /// Allocate can hand it out between the check and the add: an unallocated
     /// or expired TMGI becomes the creator's (`Err` when that is one more than a
     /// consumer may hold), and one allocated to a consumer `may_use` refuses is
-    /// `Err`, adding nothing. `Ok(None)` is the existing
-    /// refusals (cap, duplicate TMGI).
+    /// `Err`, adding nothing.
     pub fn session_add_claiming(
         &self,
         tmgi: Tmgi,
         session_type: MbsSessionType,
         owner: Option<String>,
         may_use: impl Fn(Option<&str>) -> bool,
-    ) -> Result<Option<MbsSession>, TmgiRefusal> {
+    ) -> Result<MbsSession, CreateRefusal> {
         let Ok(mut session_list) = self.session_list.write() else {
-            return Ok(None);
+            return Err(CreateRefusal::Unavailable);
         };
         let Ok(mut tmgi_hash) = self.tmgi_hash.write() else {
-            return Ok(None);
+            return Err(CreateRefusal::Unavailable);
         };
-
-        if session_list.len() >= self.max_sessions {
-            log::error!(
-                "Maximum number of MBS sessions [{}] reached",
-                self.max_sessions
-            );
-            return Ok(None);
-        }
 
         // #76: a duplicate TMGI used to overwrite `tmgi_hash` silently, so the
         // earlier session stayed in `session_list` reachable by NOTHING — its TMGI
@@ -1350,7 +1377,14 @@ impl MbSmfContext {
                 "MBS session create refused: TMGI {tmgi:?} already identifies session {:?}",
                 tmgi_hash.get(&tmgi)
             );
-            return Ok(None);
+            return Err(CreateRefusal::AlreadyCreated);
+        }
+        if session_list.len() >= self.max_sessions {
+            log::error!(
+                "Maximum number of MBS sessions [{}] reached",
+                self.max_sessions
+            );
+            return Err(CreateRefusal::Full);
         }
         {
             let now = now_unix();
@@ -1374,7 +1408,7 @@ impl MbSmfContext {
         session_list.insert(id, session.clone());
 
         log::info!("MBS session added (id={id}, type={session_type:?})");
-        Ok(Some(session))
+        Ok(session)
     }
 
     /// Remove a session's LOCAL state.
@@ -2840,7 +2874,6 @@ mod tests {
             Some(a.into()),
             |_| true,
         )
-        .unwrap()
         .unwrap();
         assert_eq!(ctx.tmgi_allocation(&tmgi), Some(Some(a.to_string())));
         // Another consumer cannot open a session on it either.
@@ -2854,7 +2887,6 @@ mod tests {
             Some(a.into()),
             |_| true,
         )
-        .unwrap()
         .unwrap();
         assert!(ctx
             .session_add_claiming(
@@ -2866,8 +2898,7 @@ mod tests {
                 Some("b".into()),
                 |o| o == Some("b"),
             )
-            .map(|s| s.is_none())
-            .unwrap_or(true));
+            .is_err());
         // The pool forgets the TMGI (expired), but the session still names it.
         ctx.tmgi_pool
             .lock()

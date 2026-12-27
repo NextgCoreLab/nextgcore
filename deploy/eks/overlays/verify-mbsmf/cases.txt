@@ -36,6 +36,10 @@ ingress start=200 ll_ssm=192\.0\.2\.7/232\.1\.2\.3 c_teid=16909060
 ingress release=204 deletions=1
 ingress refused=500/UNSPECIFIED_NF_FAILURE ignored=500/UNSPECIFIED_NF_FAILURE silent=504/TARGET_NF_NOT_REACHABLE undeleted=500/UNSPECIFIED_NF_FAILURE deletions=0,1,0,1 sessions=0
 ingress again=201 action=0100 sessions=1
+# create-answers (#3120, #3121): at most two sessions; the TMGI is allocated for 3600 s.
+create-answers allocated=201 tmgi=same lifetime=3600 location=http://127\.0\.0\.1:7812/nmbsmf-mbssession/v1/mbs-sessions/ID
+create-answers named=201 lifetime=none subscription=http://127\.0\.0\.1:7812/nmbsmf-mbssession/v1/mbs-sessions/subscriptions/ID n4mb=state
+create-answers duplicate=403/MBS_SESSION_ALREADY_CREATED full=500/INSUFFICIENT_RESOURCES sessions=2
 # mb-upf-restart (#3113): the second establishment restores (04) the session with the C-TEID and the
 # low layer SSM, and the ingress tunnel, that it had.
 mb-upf-restart create=201 heartbeat=yes associations=1

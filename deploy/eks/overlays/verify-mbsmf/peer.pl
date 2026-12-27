@@ -625,6 +625,23 @@ sub case_ingress {
     show(again => create('310802', 'BROADCAST')->{status}, action => unpack('H*', join '', find((pfcp(50))[-1], 3, 44)), sessions => sessions());
 }
 
+# The answers to a create: the lifetime of a TMGI that the MB-SMF allocated, the absolute URIs, and
+# why there is no session. `n4mb` is what a consumer reads of the session at the MB-UPF.
+sub case_create_answers {
+    start(MB_UPF_ADDR => '127.0.0.1', UPF_PFCP_PORT => mb_upf(), ARGS => ['--max-sessions', 2]);
+    my $at = now;
+    my $r = ask('POST', $SESSIONS, { mbsSession => { tmgiAllocReq => \'true', serviceType => 'MULTICAST' } });
+    my $s = $r->{json}{mbsSession};
+    my $ends = seconds($s->{expirationTime});
+    my $uri = sub { my ($r) = @_; ($r->{headers}{location} // 'none') =~ s{[^/]+$}{ID}r };
+    show(allocated => $r->{status}, tmgi => ($s->{tmgi}{mbsServiceId} // 'none') eq $s->{mbsSessionId}{tmgi}{mbsServiceId} ? 'same' : 'other',
+        lifetime => defined $ends ? abs($ends - $at - 3600) <= 2 ? 3600 : 'other' : 'none', location => $uri->($r));
+    my $n4mb = ask('GET', $r->{headers}{location})->{json}{n4mbSession};
+    show(named => ($r = create('312001', 'MULTICAST'))->{status}, lifetime => $r->{json}{mbsSession}{expirationTime},
+        subscription => $uri->(subscribe('subscriptions', '312001', 'n', 'BROADCAST_DELIVERY_STATUS')), n4mb => join(',', sort keys %{ $n4mb || {} }) || 'none');
+    show(duplicate => said(create('312001', 'MULTICAST')), full => said(create('312002', 'MULTICAST')), sessions => sessions());
+}
+
 # The MB-UPF restarts: its heartbeats say so, and it gets the session again with its addresses.
 sub case_mb_upf_restart {
     start(MB_UPF_ADDR => '127.0.0.1', UPF_PFCP_PORT => mb_upf());

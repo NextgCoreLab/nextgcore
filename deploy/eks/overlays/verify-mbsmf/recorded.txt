@@ -3,6 +3,7 @@
 # that the case expiry starts it with, and ends; for n4mb, no-mb-upf and ingress it is 005047f16.
 # For mb-upf-restart and deletion-retry `now` is the MB-SMF of #3113 and `before` is efbc539b4.
 # For ran-tunnels and session-change `now` is the MB-SMF of #3118 and `before` is that of #3113.
+# For create-answers `now` is the MB-SMF of #3120 and #3121 and `before` is 57840a516.
 # n4mb: the MB-SMF is real and the UPF is not. A small PFCP responder accepted the session without
 # an answer to the MBS IEs, and in a second run refused it with cause 73 and PDR 1; `now` was the
 # same. The UPF of the image has not been seen in this case yet.
@@ -52,6 +53,12 @@ ingress before start=200 ll_ssm=127.0.0.1/239.1.98.227 c_teid=197787649
 ingress before release=204 deletions=0
 ingress before refused=201/none ignored=400/CREATION_FAILED silent=400/CREATION_FAILED undeleted=400/CREATION_FAILED deletions=0,0,0,0 sessions=1
 ingress before again=400 action=0200 sessions=1
+create-answers now allocated=201 tmgi=same lifetime=3600 location=http://127.0.0.1:7812/nmbsmf-mbssession/v1/mbs-sessions/ID
+create-answers now named=201 lifetime=none subscription=http://127.0.0.1:7812/nmbsmf-mbssession/v1/mbs-sessions/subscriptions/ID n4mb=state
+create-answers now duplicate=403/MBS_SESSION_ALREADY_CREATED full=500/INSUFFICIENT_RESOURCES sessions=2
+create-answers before allocated=201 tmgi=other lifetime=none location=/nmbsmf-mbssession/v1/mbs-sessions/ID
+create-answers before named=201 lifetime=none subscription=/nmbsmf-mbssession/v1/mbs-sessions/subscriptions/ID n4mb=cTeid,localSeid,remoteSeid,state
+create-answers before duplicate=400/CREATION_FAILED full=400/CREATION_FAILED sessions=2
 mb-upf-restart now create=201 heartbeat=yes associations=1
 mb-upf-restart now associations=2 establishments=2 flags=04 transport=000102030404e801020304c0000207 tunnel=019c47c0000207
 mb-upf-restart now start=200 ll_ssm=192.0.2.7/232.1.2.3 c_teid=16909060 new=201
