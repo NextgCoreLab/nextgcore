@@ -948,7 +948,7 @@ fn handle_datagram(inner: &Arc<N26Inner>, data: &[u8], peer: SocketAddr) {
 ///   Response (the MME UE id);
 /// - or, with TEID 0 (the AMF had no response yet, §5.5.2), by the IMSI.
 ///
-/// The UE context [`handle_forward_relocation_request`] installed is released: its bearers,
+/// The UE context `handle_forward_relocation_request` installed is released: its bearers,
 /// PDN connections, the eNB UE context and the MME UE. This MME creates no Serving GW
 /// session for an N26 arrival before the UE lands, so there is none to delete. Answered
 /// "Request accepted", or "IMSI/IMEI not known" (§7.3.17) when nothing matches.

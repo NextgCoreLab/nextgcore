@@ -1239,7 +1239,7 @@ pub fn downlink_data_notification_for_bearer(
 const STALE_S1U_RELEASES_PER_WINDOW: usize = 2;
 
 /// Downlink Data Notifications answered Unable to page UE because the UE hit
-/// [`STALE_S1U_RELEASES_PER_WINDOW`] (#1049 review).
+/// `STALE_S1U_RELEASES_PER_WINDOW` (#1049 review).
 pub static DDN_RELEASES_CAPPED_TOTAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 

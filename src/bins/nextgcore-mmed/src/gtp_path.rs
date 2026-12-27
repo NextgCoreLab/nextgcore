@@ -569,7 +569,7 @@ impl GtpcServer {
     /// Exposed for the N26 endpoint (#347), which must advertise the **same** value: §18
     /// makes the counter a property of the *node*, so two interfaces reporting different
     /// numbers would tell a peer the MME had restarted when it had not. That is not
-    /// hypothetical — [`advance_persistent_restart_counter`] INCREMENTS and persists, so
+    /// hypothetical — `advance_persistent_restart_counter` INCREMENTS and persists, so
     /// having N26 call it again at startup would produce exactly that disagreement.
     pub fn restart_counter(&self) -> u8 {
         self.inner.restart_counter
@@ -1308,7 +1308,7 @@ pub fn send_delete_all_sessions(
 /// A UE-initiated detach (#1103, TS 23.401 §5.3.8.2.1 step 2): a Delete Session
 /// Request, Operation Indication set, for every PDN connection of
 /// `pending.mme_ue_id`, each recorded so that its response or its N3
-/// exhaustion reaches [`crate::nas_dispatch::on_detach_delete_answered`].
+/// exhaustion reaches `crate::nas_dispatch::on_detach_delete_answered`.
 /// Returns how many went out: with none in flight the caller completes the
 /// detach itself.
 pub fn send_delete_all_sessions_for_detach(ctx: &MmeContext, pending: PendingDetach) -> usize {

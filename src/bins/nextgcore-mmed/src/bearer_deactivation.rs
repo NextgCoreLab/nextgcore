@@ -26,8 +26,8 @@
 //! that loses its response must not hold the Serving GW (Open5GS keys on the
 //! NAS accept too).
 //!
-//! Lock order: [`PENDING`] is taken before any context pool lock and never
-//! under one ([`settle`] takes pool write locks while holding it; no path takes
+//! Lock order: `PENDING` is taken before any context pool lock and never
+//! under one (`settle` takes pool write locks while holding it; no path takes
 //! `PENDING` while holding a pool lock).
 //!
 //! An ECM-IDLE UE whose last PDN connection is not being deleted is handled by

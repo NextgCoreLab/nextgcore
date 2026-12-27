@@ -12514,6 +12514,8 @@ mod tests {
     /// code that deletes everything.
     #[test]
     fn restart_deletion_removes_only_the_restarted_peers_contexts() {
+        // Its session deletion goes to the configured SGW-U, which another test may count (#3703).
+        let _ambient = crate::pfcp_path::process_state_test_guard_blocking();
         let ctx = sgwc_self();
         let restarted: SocketAddr = "10.53.0.1:2123".parse().unwrap();
         let survivor: SocketAddr = "10.53.0.2:2123".parse().unwrap();
