@@ -7,7 +7,7 @@
 //! a PDR for one application would match all traffic of the UE. Any other IE that
 //! is not read (statistics, reports) is logged once.
 
-use crate::n4_build::{pfcp_ie, FailedRule, ParsedIe};
+use crate::n4_build::{pfcp_ie, proxying, FailedRule, ParsedIe};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
@@ -115,7 +115,7 @@ const FORWARDING: Group = Group {
         (41, "Forwarding Policy"),
         (98, "Header Enrichment"),
         (131, "Linked Traffic Endpoint ID"),
-        (137, "Proxying"),
+        (pfcp_ie::PROXYING, "Proxying"),
         (293, "IP Address and Port Number Replacement"),
         (351, "N6 Routing Information"),
         (361, "Header Handling Control Rule"),
@@ -170,14 +170,17 @@ impl Group {
             LazyLock::new(Default::default);
         let mut refusal = None;
         for ie in ies {
-            if ethernet
-                && matches!(
-                    ie.ie_type,
-                    pfcp_ie::ETHERNET_PACKET_FILTER
-                        | pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION
-                        | pfcp_ie::ETHERNET_INACTIVITY_TIMER
-                )
-            {
+            let for_ethernet = match ie.ie_type {
+                pfcp_ie::ETHERNET_PACKET_FILTER
+                | pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION
+                | pfcp_ie::ETHERNET_INACTIVITY_TIMER => true,
+                // #3554: for ARP, not for IPv6 Neighbour Solicitations.
+                pfcp_ie::PROXYING => {
+                    (ie.value.first()).is_some_and(|flags| flags & proxying::INS == 0)
+                }
+                _ => false,
+            };
+            if ethernet && for_ethernet {
                 continue;
             }
             if let Some((_, name)) = self.refused.iter().find(|(t, _)| *t == ie.ie_type) {

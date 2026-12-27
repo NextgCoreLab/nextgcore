@@ -542,6 +542,7 @@ async fn pfcp_create_indirect_forwarding(
             destination_interface: Some(0), // Access: toward the target NG-RAN
             outer_header_creation: Some((0x0100, target.0, Some(target.1), None)),
             network_instance: None,
+            arp_proxy: false,
         }],
         create_qers: ebis
             .iter()
@@ -607,6 +608,7 @@ async fn pfcp_create_n3_indirect_forwarding(
             destination_interface: Some(0), // Access: toward the target NG-RAN
             outer_header_creation: Some((0x0100, target.0, Some(target.1), None)),
             network_instance: None,
+            arp_proxy: false,
         }],
         create_qers: qfis
             .iter()

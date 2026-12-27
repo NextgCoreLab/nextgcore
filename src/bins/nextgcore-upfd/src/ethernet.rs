@@ -7,13 +7,15 @@
 //!
 //! The MAC addresses are data of the subscriber: they are in no log line and in no metric.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::arp_cache::{Arp, Claims};
 use crate::cp_tunnel::N6_LAN;
 use crate::data_plane::{DropReason, PacketTuple, SRC_INTF_ACCESS, SRC_INTF_CORE};
 use crate::n4_build::{
@@ -518,6 +520,7 @@ pub(crate) struct Forwarding<'a> {
     interface: Option<u8>,
     network: Option<&'a str>,
     header: Option<&'a ParsedOuterHeaderCreation>,
+    arp_proxy: Option<bool>,
 }
 
 impl<'a> From<&'a ParsedCreateFar> for Forwarding<'a> {
@@ -528,6 +531,7 @@ impl<'a> From<&'a ParsedCreateFar> for Forwarding<'a> {
             interface: to.map(|to| to.destination_interface),
             network: to.and_then(|to| to.network_instance.as_deref()),
             header: to.and_then(|to| to.outer_header_creation.as_ref()),
+            arp_proxy: to.and_then(|to| to.arp_proxy),
         }
     }
 }
@@ -540,18 +544,24 @@ impl<'a> From<&'a ParsedUpdateFar> for Forwarding<'a> {
             interface: far.destination_interface,
             network: far.network_instance.as_deref(),
             header: header.and_then(|h| h.as_ref()),
+            arp_proxy: far.arp_proxy,
         }
     }
 }
 
 /// The first FAR of an Ethernet PDU session that this UP function cannot apply, and why: it puts
 /// VLAN tags on (TS 29.244 §8.2.56: C-TAG and S-TAG), or its frames go to another data network.
+/// In a session of another type, one that wants ARP requests answered.
 pub(crate) fn refused_far<'a>(
     network: Option<&str>,
     fars: impl IntoIterator<Item = Forwarding<'a>>,
 ) -> Option<(FailedRule, String)> {
-    let network = network?;
     fars.into_iter().find_map(|far| {
+        let Some(network) = network else {
+            let why = "ARP proxying in a session of another type";
+            let refused = far.arp_proxy == Some(true);
+            return refused.then(|| (FailedRule::Far(far.far_id), why.into()));
+        };
         let why = if far.header.is_some_and(|h| h.description & 0xc000 != 0) {
             "a VLAN tag to add"
         } else if matches!(far.interface, Some(SRC_INTF_CORE | N6_LAN))
@@ -604,6 +614,11 @@ impl Default for Settings {
 pub const N6_FLOOD: u32 = 10;
 /// The most addresses that are learned behind N6. Frames to others are flooded.
 const MAX_N6_ADDRESSES: usize = 16_384;
+/// How many ARP requests of an interface are remembered until the reply, and from N6. An idle UE
+/// is paged before it can reply.
+const MOST_ASKED: usize = 64;
+const MOST_ASKED_N6: usize = 1024;
+const REPLY_WITHIN: Duration = Duration::from_secs(10);
 
 /// An interface of a switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -622,7 +637,16 @@ pub enum Route {
         /// The sessions, and whether each is in the VLAN of the frame without a filter that
         /// names it.
         sessions: Vec<(u64, bool)>,
+        /// Who has the address that the frame, an ARP request, asks for.
+        holder: Option<Holder>,
     },
+}
+
+/// A device that has an IPv4 address, and where it is (#3554).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Holder {
+    pub(crate) port: Port,
+    pub(crate) mac: Mac,
 }
 
 /// So many events in a period, and as many at once.
@@ -652,6 +676,8 @@ struct Interface {
     vlans: HashMap<Vlan, usize>,
     moves: Bucket,
     floods: Bucket,
+    /// The last addresses that devices behind it asked all others for.
+    asked: VecDeque<(Vlan, Ipv4Addr, Instant)>,
 }
 
 impl Interface {
@@ -677,6 +703,8 @@ struct Table {
     /// The sessions that are allowed a single address, and those with a range.
     owners: HashMap<Mac, Vec<u64>>,
     range_owners: HashSet<u64>,
+    /// The IPv4 addresses of the devices in `addresses`.
+    claims: Claims,
 }
 
 impl Table {
@@ -688,6 +716,7 @@ impl Table {
     }
 
     fn forget(&mut self, key: &Key) {
+        self.claims.forget(key);
         if let Some((port, _)) = self.addresses.remove(key) {
             if let Some(interface) = self.interface(port) {
                 interface.forget(key);
@@ -767,6 +796,55 @@ impl Table {
         Ok(held.is_some())
     }
 
+    /// Note the IPv4 address that the sender of `arp` has, if the sender is known behind `port`.
+    fn learn_ip(&mut self, port: Port, key: Key, arp: &Arp, now: Instant, settings: &Settings) {
+        let Some(ip) = arp.claimed() else { return };
+        if self.addresses.get(&key).map(|(at, _)| *at) != Some(port) {
+            return;
+        }
+        let (most, ageing) = match port {
+            Port::N6 => (MAX_N6_ADDRESSES, settings.ageing),
+            Port::Session(_) => (settings.max_addresses, settings.ageing),
+        };
+        if self.claims.claim(port, key, ip, most, now, ageing) {
+            return;
+        }
+        // Those behind N6 are too many to look at for a frame.
+        if let Port::Session(seid) = port {
+            self.expire_session(seid, now, ageing);
+            self.claims.claim(port, key, ip, most, now, ageing);
+        }
+    }
+
+    /// Whether a device behind `port` asked all others for `ip` a moment ago.
+    fn was_asked(&mut self, port: Port, vlan: Vlan, ip: Ipv4Addr, now: Instant) -> bool {
+        self.interface(port).is_some_and(|i| {
+            i.asked.iter().any(|(v, asked, at)| {
+                (*v, *asked) == (vlan, ip) && now.saturating_duration_since(*at) <= REPLY_WITHIN
+            })
+        })
+    }
+
+    /// The one device that has the address which `arp` asks for, unless it is behind `port`.
+    fn holder(
+        &self,
+        port: Port,
+        vlan: Vlan,
+        arp: &Arp,
+        now: Instant,
+        settings: &Settings,
+    ) -> Option<Holder> {
+        let macs = (self.claims).holders(vlan, arp.asked()?, now, settings.ageing);
+        let mut known = macs.filter_map(|mac| {
+            let port = self.find(&(vlan, mac), now, settings.ageing)?;
+            Some(Holder { port, mac })
+        });
+        // With two, the devices that ask have to notice.
+        let holder = known.next().filter(|_| known.next().is_none())?;
+        let between_ues = port != Port::N6 && holder.port != Port::N6;
+        (holder.port != port && (settings.ue_to_ue || !between_ues)).then_some(holder)
+    }
+
     /// Forget the addresses that were not used for `ageing`.
     fn expire(&mut self, now: Instant, ageing: Duration) {
         let keys: Vec<Key> = self.addresses.keys().copied().collect();
@@ -784,6 +862,8 @@ impl Table {
         for key in keys {
             if self.find(&key, now, ageing).is_none() {
                 self.forget(&key);
+            } else {
+                self.claims.forget_old(&key, now, ageing);
             }
         }
     }
@@ -816,6 +896,7 @@ pub struct Switch {
     table: Mutex<Table>,
     moves: AtomicU64,
     floods: AtomicU64,
+    arp_answers: AtomicU64,
 }
 
 impl Switch {
@@ -828,6 +909,7 @@ impl Switch {
             table: Default::default(),
             moves: AtomicU64::new(0),
             floods: AtomicU64::new(0),
+            arp_answers: AtomicU64::new(0),
         }
     }
 
@@ -876,10 +958,9 @@ impl Switch {
     pub(crate) fn remove_session(&self, seid: u64) {
         let mut table = self.table();
         table.disown(seid);
-        if let Some(session) = table.sessions.remove(&seid) {
-            for key in &session.addresses {
-                table.addresses.remove(key);
-            }
+        let session = table.sessions.remove(&seid);
+        for key in session.iter().flat_map(|s| &s.addresses) {
+            table.forget(key);
         }
     }
 
@@ -902,10 +983,21 @@ impl Switch {
         if table.learn(port, (vlan, frame.source), now, settings)? {
             self.moves.fetch_add(1, Ordering::Relaxed);
         }
+        let arp = Arp::of(frame);
+        let key = (vlan, frame.source);
+        let claimed = arp.and_then(|arp| arp.claimed());
+        if let Some(ip) = claimed {
+            table.claims.renew(&key, ip, now, settings.ageing);
+        }
         let from_session = port != Port::N6;
         if !frame.is_to_group() {
             if let Some(to) = table.find(&(vlan, frame.destination), now, settings.ageing) {
                 let between_ues = from_session && to != Port::N6;
+                if let Some((arp, ip)) = arp.filter(Arp::is_reply).zip(claimed) {
+                    if table.was_asked(to, vlan, ip, now) {
+                        table.learn_ip(port, key, &arp, now, settings);
+                    }
+                }
                 return if to == port || (between_ues && !settings.ue_to_ue) {
                     Err(DropReason::EthNoPort)
                 } else {
@@ -922,7 +1014,8 @@ impl Switch {
         if !interface.floods.takes(now, most, second) {
             return Err(DropReason::EthFloodLimit);
         }
-        self.floods.fetch_add(1, Ordering::Relaxed);
+        let arp = arp.filter(|_| frame.destination == BROADCAST);
+        let holder = arp.and_then(|arp| table.holder(port, vlan, &arp, now, settings));
         let sessions = table.sessions.iter();
         let sessions = sessions
             .filter(|(seid, _)| !from_session || settings.ue_to_ue && port != Port::Session(**seid))
@@ -930,7 +1023,33 @@ impl Switch {
         Ok(Route::Flood {
             n6: from_session,
             sessions: sessions.collect(),
+            holder,
         })
+    }
+
+    /// Note that a frame which [`Self::receive`] had flooded is, and gets no answer instead.
+    pub(crate) fn flooded(&self, port: Port, frame: &Frame, now: Instant) {
+        self.floods.fetch_add(1, Ordering::Relaxed);
+        let arp = Arp::of(frame).filter(|_| frame.destination == BROADCAST);
+        let Some(arp) = arp else { return };
+        let vlan = frame.vlan();
+        let mut table = self.table();
+        table.learn_ip(port, (vlan, frame.source), &arp, now, &self.settings);
+        let most = match port {
+            Port::N6 => MOST_ASKED_N6,
+            Port::Session(_) => MOST_ASKED,
+        };
+        if let Some((interface, ip)) = table.interface(port).zip(arp.asked()) {
+            if interface.asked.len() >= most {
+                interface.asked.pop_front();
+            }
+            interface.asked.push_back((vlan, ip, now));
+        }
+    }
+
+    /// Count one that got an answer instead (#3554).
+    pub(crate) fn count_answered(&self) {
+        self.arp_answers.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The addresses behind a session, and when each was last used.
@@ -1027,6 +1146,18 @@ pub fn render_prometheus(switches: &[Arc<Switch>]) -> String {
         "counter",
         "Frames for a broadcast, multicast or unknown address, sent to all interfaces of the VLAN",
         &|s| vec![("", s.floods.load(Ordering::Relaxed))],
+    );
+    family(
+        "upf_ethernet_arp_addresses",
+        "gauge",
+        "IPv4 addresses known from the ARP packets of the devices",
+        &|s| vec![("", s.table().claims.total() as u64)],
+    );
+    family(
+        "upf_ethernet_arp_answers_total",
+        "counter",
+        "ARP requests that the UPF answered for the device with the address",
+        &|s| vec![("", s.arp_answers.load(Ordering::Relaxed))],
     );
     out
 }
@@ -1300,10 +1431,12 @@ mod tests {
     /// Where a frame goes: the SEIDs in order, 0 for N6. Of a flooded one, the sessions that are
     /// in its VLAN.
     fn goes(s: &Switch, port: Port, bytes: &[u8], now: Instant) -> Result<Vec<u64>, DropReason> {
-        let mut to = match s.receive(port, &Frame::parse(bytes).unwrap(), now)? {
+        let frame = Frame::parse(bytes).unwrap();
+        let mut to = match s.receive(port, &frame, now)? {
             Route::To(Port::N6) => vec![0],
             Route::To(Port::Session(seid)) => vec![seid],
-            Route::Flood { n6, sessions } => {
+            Route::Flood { n6, sessions, .. } => {
+                s.flooded(port, &frame, now);
                 let sessions = sessions.into_iter().filter(|(_, in_vlan)| *in_vlan);
                 n6.then_some(0)
                     .into_iter()
@@ -1609,15 +1742,19 @@ mod tests {
         goes(&s, S1, &plain(BROADCAST, A), now).unwrap();
         goes(&s, S2, &plain(BROADCAST, A), now).unwrap();
         goes(&s, Port::N6, &plain(A, HOST), now).unwrap();
+        holder(&s, S2, &asks((B, IP_B), IP_HOST, 0), now);
+        s.count_answered();
         let body = render_prometheus(&[Arc::new(s)]);
         let values: Vec<&str> = body.lines().filter(|l| !l.starts_with('#')).collect();
         assert_eq!(
             values,
             [
-                "upf_ethernet_addresses{network_instance=\"factory\",interface=\"session\"} 1",
+                "upf_ethernet_addresses{network_instance=\"factory\",interface=\"session\"} 2",
                 "upf_ethernet_addresses{network_instance=\"factory\",interface=\"n6\"} 1",
                 "upf_ethernet_address_moves_total{network_instance=\"factory\"} 1",
-                "upf_ethernet_flooded_frames_total{network_instance=\"factory\"} 2",
+                "upf_ethernet_flooded_frames_total{network_instance=\"factory\"} 3",
+                "upf_ethernet_arp_addresses{network_instance=\"factory\"} 1",
+                "upf_ethernet_arp_answers_total{network_instance=\"factory\"} 1",
             ]
         );
     }
@@ -1683,5 +1820,329 @@ mod tests {
         assert_eq!(of(&[&n3, &unnamed], far), Some("lab".into()));
         assert_eq!(of(&[&n3, &unnamed], &[]), Some(String::new()));
         assert_eq!(of(&[&n3], far), None, "no Ethernet");
+    }
+
+    type Ip = [u8; 4];
+    const IP_A: Ip = [10, 0, 0, 1];
+    const IP_B: Ip = [10, 0, 0, 2];
+    const IP_HOST: Ip = [10, 0, 0, 9];
+
+    fn arp_packet(op: u8, (mac, ip): (Mac, Ip), target: Ip) -> Vec<u8> {
+        let head = [0, 1, 8, 0, 6, 4, 0, op];
+        [&head[..], &mac, &ip, &[0; 6], &target].concat()
+    }
+
+    /// An ARP request for `target`, to all in the VLAN.
+    fn asks(sender: (Mac, Ip), target: Ip, vid: u16) -> Vec<u8> {
+        let tags = [(C_TAG_TYPE, vid)];
+        let tags = if vid == 0 { &[][..] } else { &tags };
+        frame(
+            BROADCAST,
+            sender.0,
+            tags,
+            0x0806,
+            &arp_packet(1, sender, target),
+        )
+    }
+
+    /// Who has the address that `bytes` asks for; and it is flooded, whether one has or not.
+    fn holder(s: &Switch, port: Port, bytes: &[u8], now: Instant) -> Option<(Port, Mac)> {
+        let frame = Frame::parse(bytes).unwrap();
+        match s.receive(port, &frame, now) {
+            Ok(Route::Flood { holder, .. }) => {
+                s.flooded(port, &frame, now);
+                holder.map(|h| (h.port, h.mac))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_device_is_known_by_its_arp_packets_3554() {
+        let (s, now) = (switch(Settings::default()), Instant::now());
+        // Nobody is known, and then the one who asked.
+        assert_eq!(holder(&s, S1, &asks((A, IP_A), IP_HOST, 0), now), None);
+        let from_n6 = asks((HOST, IP_HOST), IP_A, 0);
+        assert_eq!(holder(&s, Port::N6, &from_n6, now), Some((S1, A)));
+        let from_two = asks((B, IP_B), IP_HOST, 0);
+        assert_eq!(holder(&s, S2, &from_two, now), Some((Port::N6, HOST)));
+        assert_eq!(
+            holder(&s, S2, &asks((B, IP_B), IP_A, 0), now),
+            Some((S1, A))
+        );
+        // One behind the same interface answers for itself.
+        let beside = asks((C, [10, 0, 0, 3]), IP_A, 0);
+        assert_eq!(holder(&s, S1, &beside, now), None);
+        // A request for one device alone is not for the UPF.
+        let mut to_a = asks((HOST, IP_HOST), IP_A, 0);
+        to_a[..6].copy_from_slice(&A);
+        assert_eq!(goes(&s, Port::N6, &to_a, now), Ok(vec![1]));
+
+        // Not between UEs where they are apart.
+        let apart = switch(Settings {
+            ue_to_ue: false,
+            ..Default::default()
+        });
+        holder(&apart, S1, &asks((A, IP_A), IP_HOST, 0), now);
+        assert_eq!(holder(&apart, S2, &asks((B, IP_B), IP_A, 0), now), None);
+        let from_n6 = asks((HOST, IP_HOST), IP_A, 0);
+        assert_eq!(holder(&apart, Port::N6, &from_n6, now), Some((S1, A)));
+    }
+
+    /// What only one device hears is no proof that the sender has the address: the one that
+    /// really has it could not object. The reply to a request that all heard is.
+    #[test]
+    fn an_address_is_learned_from_what_all_devices_hear_3554() {
+        let (s, start) = (switch(Settings::default()), Instant::now());
+        let after = |secs| start + Duration::from_secs(secs);
+        holder(&s, Port::N6, &asks((HOST, IP_HOST), IP_B, 0), start);
+        let own = [10, 0, 0, 4];
+        let to_host = |op| frame(HOST, A, &[], 0x0806, &arp_packet(op, (A, own), IP_HOST));
+        let known = |now| {
+            s.table()
+                .claims
+                .holders((0, 0), own.into(), now, s.settings.ageing)
+                .count()
+        };
+        for op in [1, 2] {
+            assert_eq!(goes(&s, S1, &to_host(op), start), Ok(vec![0]));
+            assert_eq!(known(start), 0, "operation {op}");
+        }
+        // A request that the UPF answers is not heard by the others either.
+        let request = asks((A, own), IP_HOST, 0);
+        let request = Frame::parse(&request).unwrap();
+        let to = s.receive(S1, &request, start).unwrap();
+        assert!(matches!(
+            to,
+            Route::Flood {
+                holder: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(known(start), 0);
+
+        // The host asks for it; another device did not, nor in this VLAN, nor in time.
+        holder(&s, Port::N6, &asks((HOST, IP_HOST), own, 7), start);
+        holder(&s, S2, &asks((B, IP_B), own, 0), start);
+        assert_eq!(goes(&s, S1, &to_host(2), start), Ok(vec![0]));
+        assert_eq!(known(start), 0);
+        holder(&s, Port::N6, &asks((HOST, IP_HOST), own, 0), start);
+        goes(&s, S1, &to_host(2), after(11)).unwrap();
+        assert_eq!(known(after(11)), 0);
+        holder(&s, Port::N6, &asks((HOST, IP_HOST), own, 0), after(11));
+        goes(&s, S1, &to_host(1), after(12)).unwrap();
+        assert_eq!(known(after(12)), 0, "no reply");
+        goes(&s, S1, &to_host(2), after(12)).unwrap();
+        assert_eq!(known(after(12)), 1);
+        // It is renewed by any ARP packet, and not after its time.
+        goes(&s, S1, &to_host(1), after(300)).unwrap();
+        assert_eq!(known(after(600)), 1);
+        goes(&s, S1, &plain(HOST, A), after(500)).unwrap();
+        goes(&s, S1, &to_host(2), after(601)).unwrap();
+        assert_eq!(known(after(601)), 0);
+
+        // An interface remembers so many requests of its own, and none of another.
+        for last in 0..100 {
+            holder(&s, S2, &asks((B, IP_B), [10, 0, 1, last], 0), start);
+        }
+        assert_eq!(s.table().sessions[&2].asked.len(), MOST_ASKED);
+        assert_eq!(s.table().n6.asked.len(), 4);
+    }
+
+    #[test]
+    fn a_packet_that_is_no_proper_arp_teaches_nothing_3554() {
+        let (s, now) = (switch(Settings::default()), Instant::now());
+        let good = arp_packet(1, (A, IP_A), IP_HOST);
+        let with = |at: usize, value: u8| {
+            let mut packet = good.clone();
+            packet[at] = value;
+            packet
+        };
+        let mut wrong = vec![good[..27].to_vec(), Vec::new()];
+        // Another hardware, protocol, length and operation, and another device than the source.
+        wrong.extend([(1, 6), (2, 9), (4, 8), (5, 16), (7, 3), (13, 0xb)].map(|(a, v)| with(a, v)));
+        for packet in wrong {
+            let bytes = frame(BROADCAST, A, &[], 0x0806, &packet);
+            assert_eq!(holder(&s, S1, &bytes, now), None);
+        }
+        for of_none in [[127, 0, 0, 1], [224, 0, 0, 5], [255; 4], [0, 0, 0, 1]] {
+            holder(&s, S1, &asks((A, of_none), IP_HOST, 0), now);
+        }
+        // Of another Ethertype.
+        holder(&s, S1, &frame(BROADCAST, A, &[], 0x88b5, &good), now);
+        assert_eq!(s.table().claims.total(), 0);
+    }
+
+    /// A session has so many addresses, which leave when they are not used, with the device and
+    /// with the session. None of it takes from another session.
+    #[test]
+    fn a_session_has_so_many_ip_addresses_3554() {
+        let s = switch(Settings {
+            max_addresses: 4,
+            max_floods: u32::MAX,
+            ..Default::default()
+        });
+        let start = Instant::now();
+        let claims = |port, mac, last, now| {
+            holder(&s, port, &asks((mac, [10, 0, 1, last]), IP_HOST, 0), now);
+        };
+        let known = |last, now| {
+            let request = asks((HOST, IP_HOST), [10, 0, 1, last], 0);
+            holder(&s, Port::N6, &request, now).map(|(port, _)| port)
+        };
+        for last in 1..=40 {
+            claims(S1, A, last, start);
+        }
+        let behind = |port| s.table().claims.behind(port);
+        assert_eq!(
+            (behind(S1), known(4, start), known(5, start)),
+            (4, Some(S1), None)
+        );
+        claims(S2, B, 50, start);
+        assert_eq!((behind(S2), known(50, start)), (1, Some(S2)));
+
+        // The ones that are too old make room. The device itself is still there.
+        let later = start + Duration::from_secs(200);
+        claims(S1, A, 1, later);
+        let after = start + Duration::from_secs(301);
+        assert_eq!((known(1, after), known(2, after)), (Some(S1), None));
+        claims(S1, A, 41, after);
+        assert_eq!((behind(S1), known(41, after)), (2, Some(S1)));
+        s.expire(after);
+        assert_eq!(behind(S2), 0);
+
+        // With the device to another session, and with the session.
+        s.receive(S2, &Frame::parse(&plain(HOST, A)).unwrap(), after)
+            .unwrap();
+        assert_eq!((behind(S1), known(41, after)), (0, None));
+        claims(S2, A, 41, after);
+        assert_eq!(known(41, after), Some(S2));
+        s.remove_session(2);
+        assert_eq!((behind(S2), known(41, after)), (0, None));
+        let table = s.table();
+        assert_eq!(table.claims.total(), table.claims.behind(Port::N6));
+        assert_eq!(table.addresses.len(), table.n6.addresses.len());
+    }
+
+    /// RFC 5227: a probe and an announcement are for every device. A probe says of nobody that
+    /// it has an address.
+    #[test]
+    fn every_device_hears_of_a_conflict_3554() {
+        let (s, now) = (switch(Settings::default()), Instant::now());
+        holder(&s, S1, &asks((A, IP_A), IP_HOST, 0), now);
+        let nobody = [0; 4];
+        assert_eq!(holder(&s, S2, &asks((B, nobody), IP_A, 0), now), None);
+        assert_eq!(s.table().claims.total(), 1);
+        assert_eq!(holder(&s, S2, &asks((B, IP_B), IP_B, 0), now), None);
+        // The announcement did say so.
+        let request = asks((HOST, IP_HOST), IP_B, 0);
+        assert_eq!(holder(&s, Port::N6, &request, now), Some((S2, B)));
+        // One for an address that another has, too.
+        assert_eq!(holder(&s, S2, &asks((B, IP_A), IP_A, 0), now), None);
+    }
+
+    /// While two devices have an address, a request for it is forwarded.
+    #[test]
+    fn a_conflict_ends_when_the_older_entry_is_too_old_3554() {
+        let (s, start) = (switch(Settings::default()), Instant::now());
+        let after = |secs| start + Duration::from_secs(secs);
+        let asked = |now| holder(&s, Port::N6, &asks((HOST, IP_HOST), IP_A, 0), now);
+        let claims = |port, mac, now| holder(&s, port, &asks((mac, IP_A), IP_HOST, 0), now);
+        claims(S1, A, start);
+        assert_eq!(asked(start), Some((S1, A)));
+        claims(S2, B, after(100));
+        assert_eq!(asked(after(100)), None);
+        // A third one changes nothing.
+        claims(Port::Session(3), C, after(150));
+        s.receive(S1, &Frame::parse(&plain(HOST, A)).unwrap(), after(290))
+            .unwrap();
+        assert_eq!(asked(after(300)), None);
+        assert_eq!(asked(after(301)), Some((S2, B)));
+        assert_eq!(asked(after(401)), None);
+    }
+
+    /// An address is known in the VLAN and in the network instance where it was seen.
+    #[test]
+    fn an_ip_address_is_of_its_vlan_and_network_3554() {
+        let (s, now) = (switch(Settings::default()), Instant::now());
+        let other = switch(Settings::default());
+        holder(&s, S1, &asks((A, IP_A), IP_HOST, 7), now);
+        let asked = |s: &Switch, vid| holder(s, Port::N6, &asks((HOST, IP_HOST), IP_A, vid), now);
+        assert_eq!(asked(&s, 7), Some((S1, A)));
+        assert_eq!(
+            (asked(&s, 0), asked(&s, 8), asked(&other, 7)),
+            (None, None, None)
+        );
+        // Another device has it in another VLAN: that is no conflict.
+        holder(&s, S2, &asks((B, IP_A), IP_HOST, 8), now);
+        assert_eq!((asked(&s, 7), asked(&s, 8)), (Some((S1, A)), Some((S2, B))));
+    }
+
+    #[test]
+    fn a_reply_is_as_the_device_would_give_it_3554() {
+        let padding = [0; 18];
+        let request = [asks((HOST, IP_HOST), IP_A, 7), padding.to_vec()].concat();
+        let reply = crate::arp_cache::reply(&request, &Frame::parse(&request).unwrap(), A);
+        let head = [0, 1, 8, 0, 6, 4, 0, 2];
+        let packet = [&head[..], &A, &IP_A, &HOST, &IP_HOST, &padding].concat();
+        assert_eq!(reply, frame(HOST, A, &[(C_TAG_TYPE, 7)], 0x0806, &packet));
+    }
+
+    /// The Proxying IE of a FAR (TS 29.244 §8.2.97): ARP in an Ethernet session, and no IPv6.
+    #[test]
+    fn a_far_with_proxying_3554() {
+        use crate::n4_build::{pfcp_ie, ParsedIe};
+        let far = |outer, inner, value: Option<&[u8]>| {
+            let proxying = value.map(|v| ie(137, v)).unwrap_or_default();
+            let to = [ie(42, &[1]), proxying].concat();
+            let body = [ie(108, &[0, 0, 0, 1]), ie(44, &[2, 0]), ie(inner, &to)].concat();
+            ie(outer, &body)
+        };
+        let create = |value| far(pfcp_ie::CREATE_FAR, pfcp_ie::FORWARDING_PARAMETERS, value);
+        let update = |value| {
+            far(
+                pfcp_ie::UPDATE_FAR,
+                pfcp_ie::UPDATE_FORWARDING_PARAMETERS,
+                value,
+            )
+        };
+        for (value, applied) in [
+            (None, true),
+            (Some(&[0][..]), true),
+            (Some(&[1]), true),
+            (Some(&[2]), false),
+            (Some(&[3]), false),
+            (Some(&[]), false),
+        ] {
+            for bytes in [create(value), update(value)] {
+                let ies = ParsedIe::parse_all(&bytes);
+                let refused = |ethernet| crate::unapplied_ie::refused_rule(&ies, ethernet);
+                assert_eq!(refused(true).is_none(), applied, "{value:?}");
+                assert_eq!(refused(false).is_none(), value.is_none(), "{value:?}");
+            }
+        }
+        for (value, want) in [
+            (None, None),
+            (Some(&[0][..]), Some(false)),
+            (Some(&[1]), Some(true)),
+        ] {
+            let created = crate::n4_build::parse_create_far(&create(value)[4..]).unwrap();
+            let updated = crate::n4_build::parse_update_far(&update(value)[4..]).unwrap();
+            assert_eq!(
+                created.forwarding_parameters.as_ref().unwrap().arp_proxy,
+                want
+            );
+            assert_eq!(updated.arp_proxy, want);
+            let refused = |network| {
+                let created = refused_far(network, [Forwarding::from(&created)]).is_some();
+                let updated = refused_far(network, [Forwarding::from(&updated)]).is_some();
+                assert_eq!(created, updated);
+                created
+            };
+            assert_eq!(
+                (refused(Some("lab")), refused(None)),
+                (false, want == Some(true))
+            );
+        }
     }
 }
