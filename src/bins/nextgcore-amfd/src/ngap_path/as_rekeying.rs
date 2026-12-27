@@ -161,7 +161,10 @@ impl NgapServer {
         mut state: UeNasContext,
         plain: Vec<u8>,
     ) -> Result<()> {
-        state.gmm_fsm.transition_to_security_mode();
+        // The one for the EPS NAS algorithms is a part of the procedure that runs.
+        if !state.eps_algorithms.second_runs() {
+            state.gmm_fsm.transition_to_security_mode();
+        }
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
         // No NGAP PDU: it was not sent yet.
         self.arm_retx(
@@ -217,6 +220,10 @@ impl NgapServer {
             return;
         };
         let protected = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            if s.eps_algorithms.second_runs() {
+                // The context is in use, so its COUNTs go on.
+                return nas_security::encode_in_current_context(&mut s.amf_ue, plain, *sht);
+            }
             nas_security::nas_5gs_security_encode(&mut s.amf_ue, plain, *sht)
         });
         let Some(protected) = protected.flatten() else {

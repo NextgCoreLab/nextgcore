@@ -297,6 +297,37 @@ pub fn nas_5gs_security_encode(
     encoded
 }
 
+/// Protect `message` with the 5G NAS security context in use and its NAS COUNTs, under the header
+/// type `security_header_type`, also when that is one for a new 5G NAS security context.
+///
+/// A SECURITY MODE COMMAND always has such a type (TS 24.501 §5.4.2.2), and only the first one of
+/// a context starts its COUNTs: a COUNT is used once with a key (TS 33.501 §6.4.3.1). The type is
+/// outside the MAC (TS 24.501 §4.4.3.3).
+pub(crate) fn encode_in_current_context(
+    amf_ue: &mut AmfUe,
+    message: &[u8],
+    security_header_type: u8,
+) -> Option<Vec<u8>> {
+    let mut encoded =
+        nas_5gs_security_encode(amf_ue, message, of_current_context(security_header_type))?;
+    *encoded.get_mut(1)? = security_header_type;
+    Some(encoded)
+}
+
+/// The security header type that protects as `security_header_type` does, without a new 5G NAS
+/// security context.
+pub(crate) fn of_current_context(security_header_type: u8) -> u8 {
+    match security_header_type {
+        security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT => {
+            security_header::INTEGRITY_PROTECTED
+        }
+        security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT => {
+            security_header::INTEGRITY_PROTECTED_AND_CIPHERED
+        }
+        other => other,
+    }
+}
+
 /// Hand-rolled NAS security encoder (the pre-nas-06 production path).
 ///
 /// PRESERVED UNCHANGED. Selected when the `use_nextgcore_nas_security` canary is OFF

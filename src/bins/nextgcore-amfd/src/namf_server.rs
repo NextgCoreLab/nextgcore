@@ -7434,6 +7434,24 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
             "ueSecurityCapability": base64::engine::general_purpose::STANDARD.encode(caps),
         }],
     });
+    if let Some(eps) = ue.eps_nas_algorithms {
+        ue_context["mmContextList"][0]["epsNasSecurityMode"] = json!({
+            "integrityAlgorithm": format!("EIA{}", eps.integrity),
+            "cipheringAlgorithm": format!("EEA{}", eps.ciphering),
+        });
+    }
+    let s1 = &ue.ue_network_capability;
+    if (s1.eea, s1.eia) != (0, 0) {
+        // The IE from its first octet, the IEI (TS 24.301 §9.9.3.34).
+        let ie: &[u8] = &[0x17, 4, s1.eea, s1.eia, s1.uea, s1.uia];
+        let ie = if (s1.uea, s1.uia) == (0, 0) {
+            &[0x17, 2, s1.eea, s1.eia]
+        } else {
+            ie
+        };
+        ue_context["mmContextList"][0]["s1UeNetworkCapability"] =
+            json!(base64::engine::general_purpose::STANDARD.encode(ie));
+    }
     if !ue.allowed_nssai.is_empty() {
         ue_context["mmContextList"][0]["allowedNssai"] =
             ue.allowed_nssai.iter().map(snssai_to_json).collect();
@@ -22090,6 +22108,63 @@ mod subscription_owner_tests_1865 {
 #[cfg(test)]
 mod tests_transfer_smf_2385 {
     use super::*;
+
+    /// #3717, TS 29.518 Table 6.1.6.2.25-1: the target AMF gets the EPS NAS algorithms that the UE
+    /// has, and its S1 UE network capability. It takes them as it reads them.
+    #[test]
+    fn a_transfer_has_the_eps_algorithms_of_the_ue_3717() {
+        use crate::context::{EpsNasAlgorithms, UeNetworkCapability};
+        let moved = |ue: &AmfUe, change: &dyn Fn(&mut Value)| {
+            let mut json = build_ue_context_json(ue, &[]);
+            json["seafData"] = json!({
+                "ngKsi": { "tsc": "NATIVE", "ksi": 3 },
+                "keyAmf": { "keyType": "KAMF", "keyVal": "a1".repeat(32) },
+                "nh": "b2".repeat(32),
+                "ncc": 5,
+            });
+            change(&mut json);
+            let read = crate::peer_amf::ReceivedSecurity::read(&json, &[2], &[2]);
+            let mut target = AmfUe::new(2, 1);
+            let Ok(read) = read else {
+                panic!("a good context");
+            };
+            read.apply(&mut target);
+            (
+                target.eps_nas_algorithms,
+                target.ue_network_capability.clone(),
+            )
+        };
+        let mut ue = AmfUe::new(1, NEXTGCORE_INVALID_POOL_ID);
+        ue.selected_int_algorithm = 2;
+        ue.selected_enc_algorithm = 2;
+        let nothing = (None, UeNetworkCapability::default());
+        assert_eq!(moved(&ue, &|_| {}), nothing);
+        assert!(build_ue_context_json(&ue, &[])["mmContextList"][0]
+            .get("epsNasSecurityMode")
+            .is_none());
+
+        ue.eps_nas_algorithms = Some(EpsNasAlgorithms {
+            integrity: 1,
+            ciphering: 3,
+        });
+        for value in [&[0xE0, 0x60][..], &[0xE0, 0x60, 0xC0, 0x40]] {
+            ue.ue_network_capability = UeNetworkCapability::read(value).unwrap();
+            let expected = (ue.eps_nas_algorithms, ue.ue_network_capability.clone());
+            assert_eq!(moved(&ue, &|_| {}), expected);
+        }
+        let mm = build_ue_context_json(&ue, &[])["mmContextList"][0].clone();
+        let mode = json!({ "integrityAlgorithm": "EIA1", "cipheringAlgorithm": "EEA3" });
+        assert_eq!(mm["epsNasSecurityMode"], mode);
+        assert_eq!(mm["s1UeNetworkCapability"], "FwTgYMBA");
+
+        // Not readable: as absent, so that the UE is told again.
+        let unreadable = moved(&ue, &|json| {
+            let mm = &mut json["mmContextList"][0];
+            mm["epsNasSecurityMode"]["integrityAlgorithm"] = json!("EIA9");
+            mm["s1UeNetworkCapability"] = json!("FwTg");
+        });
+        assert_eq!(unreadable, nothing);
+    }
 
     /// The source AMF sends the context's resource URI as `smContextRef` (a "Uri",
     /// apiRoot included), the SMF instance as `hsmfId`, and the Binding Indication as

@@ -368,6 +368,16 @@ With N26 (`AMF_N26_ADDR`), an idle UE moves to EPS as TS 33.501 §8.5.2 says:
 
 Update `mmed` and `amfd` together where N26 is on.
 
+A UE with S1 mode gets its EPS NAS algorithms from the AMF where N26 is on (TS 33.501 §6.7.2, #3717), and the
+MME gets the same ones. They are selected from what the UE supports in EPS, in the order of
+`security.integrity_order` and `security.ciphering_order`. At its first registration this takes a second
+NAS security mode control. When a UE rejects it, or does not
+answer the first command of it, it is not started again for that subscriber for one hour. The log has one
+warning then. A command that takes a new security
+context into use still has the algorithms, since it is sent anyway; it goes without them only after the UE
+failed that one too. An answer that comes later, also to a repeated command, or a restart of the AMF ends
+this time.
+
 ## Registration with AMF re-allocation (#3274)
 
 A UE can ask for a subscribed slice that this AMF does not serve. The AMF asks the NSSF, which can name other AMFs. When one of them serves all slices that the NSSF allows, the registration goes on there (TS 23.502 §4.2.2.2.3 step 7 (A)). `inter_amf_handover: false` turns this off in both directions.

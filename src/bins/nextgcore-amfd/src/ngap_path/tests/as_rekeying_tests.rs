@@ -23,7 +23,7 @@ fn old_nh() -> [u8; 32] {
 }
 
 /// A registered UE whose gNB has its context, on the keys above. The first NH is unused.
-fn connected_ue(server: &mut NgapServer, id: u64, ran: u32, tmsi: u32) {
+pub(super) fn connected_ue(server: &mut NgapServer, id: u64, ran: u32, tmsi: u32) {
     crate::context::amf_context_init(64, 1024, 4096);
     seed_secured_ue(server, id, ran, tmsi, 81, false, true);
     server.ue_auth_state.with_mut(id, |s| {
@@ -42,7 +42,7 @@ fn connected_ue(server: &mut NgapServer, id: u64, ran: u32, tmsi: u32) {
 
 /// The keys of a UE CONTEXT MODIFICATION REQUEST as the gNB reads them: Security Key and the
 /// NR algorithms of the UE Security Capabilities.
-fn sent_keys(server: &mut NgapServer, id: u64) -> Vec<(u64, Option<Vec<u8>>, bool)> {
+pub(super) fn sent_keys(server: &mut NgapServer, id: u64) -> Vec<(u64, Option<Vec<u8>>, bool)> {
     let mut found = Vec::new();
     for (association, pdu) in take_sent_ngap(server) {
         let Ok(g::NGAP_PDU::InitiatingMessage(m)) = nextgcore_ngap_gen::decode(&pdu) else {
@@ -150,13 +150,13 @@ fn next_hop(server: &NgapServer, id: u64) -> (u8, [u8; 32]) {
         .next_hop_preview()
 }
 
-struct Rig {
-    server: NgapServer,
+pub(super) struct Rig {
+    pub(super) server: NgapServer,
     _ausf: nextgcore_sbi::server::SbiServer,
     _env: AusfEnvGuard,
 }
 
-async fn rig() -> Rig {
+pub(super) async fn rig() -> Rig {
     let (ausf, port) = authenticating_ausf().await;
     let env = AusfEnvGuard::acquire(port).await;
     crate::context::amf_context_init(64, 1024, 4096);
