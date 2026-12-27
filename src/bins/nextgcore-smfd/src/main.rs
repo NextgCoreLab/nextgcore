@@ -3065,11 +3065,6 @@ fn parse_host_port(uri: &str) -> Option<(String, u16)> {
     }
 }
 
-// =============================================================================
-// Callback URIs and their tokens (#1518)
-// =============================================================================
-
-/// The Nudm_SDM `callbackReference` of the session at `sm_context_ref` (#1518):
 /// The serving PLMN that a create of the AMF names: MCC and MNC.
 fn serving_plmn_of(create: &serde_json::Value) -> Option<(String, String)> {
     let plmns = [&create["servingNetwork"], &create["guami"]["plmnId"]];
@@ -3079,6 +3074,11 @@ fn serving_plmn_of(create: &serde_json::Value) -> Option<(String, String)> {
     })
 }
 
+// =============================================================================
+// Callback URIs and their tokens (#1518)
+// =============================================================================
+
+/// The Nudm_SDM `callbackReference` of the session at `sm_context_ref` (#1518):
 /// `{apiRoot}/nsmf-callback/v1/{smContextRef}/sdm-notify/{token}`.
 fn sdm_notify_uri(
     sm_context_ref: &str,
