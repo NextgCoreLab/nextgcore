@@ -46,6 +46,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::session_types::Allowed;
 use nextgcore_sbi::delegated::Producer;
+use nextgcore_sbi::error::SbiResult;
+use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 
 /// Is the UDM leg enabled for this process?
 static UDM_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -587,7 +589,7 @@ pub async fn fetch_sm_data(
 /// four values are not two: `WITHOUT_N26` and `WITH_N26` differ in *mechanism* and
 /// `IWK_NON_3GPP` is a different interface again. Collapsing them would discard the
 /// distinction the next issue (#62, the N26 leg) needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum EpsInterworkingInd {
     /// `NONE`, or the member absent — the default. Not the same as "unknown": TS 29.502
     /// gives no default, and an absent indication means the AMF is not asking for
@@ -703,19 +705,14 @@ pub async fn register_as_serving_smf(
         return false;
     };
 
-    let mut body = serde_json::json!({
-        "smfInstanceId": smf_instance_id(),
-        "pduSessionId": pdu_session_id,
-        "singleNssai": { "sst": sst },
-        "plmnId": { "mcc": mcc, "mnc": mnc },
-        "dnn": dnn,
-    });
-    if let Some(sd) = sd {
-        body["singleNssai"]["sd"] = serde_json::json!(sd);
-    }
-    if let Some(uri) = dereg_callback_uri {
-        body["deregCallbackUri"] = serde_json::json!(uri);
-    }
+    let body = registration_body(
+        pdu_session_id,
+        dnn,
+        (sst, sd),
+        (mcc, mnc),
+        eps_interworking,
+        dereg_callback_uri,
+    );
 
     // `pgwFqdn` (TS 29.503 `SmfRegistration`, optional) — the non-N26 interworking
     // bootstrap (#116). It is how an MME, resolving the subscriber through the
@@ -739,7 +736,6 @@ pub async fn register_as_serving_smf(
     if eps_interworking.is_interworking() {
         match configured_pgw_fqdn() {
             Some(fqdn) => {
-                body["pgwFqdn"] = serde_json::json!(fqdn);
                 log::info!(
                     "[{supi}] PSI {pdu_session_id} is EPS-interworking-capable \
                      (epsInterworkingInd={}): registering pgwFqdn={fqdn} so an MME can \
@@ -761,13 +757,7 @@ pub async fn register_as_serving_smf(
         }
     }
 
-    let path = format!("/nudm-uecm/v1/{supi}/registrations/smf-registrations/{pdu_session_id}");
-    let request = nextgcore_sbi::message::SbiRequest::put(path).with_body(
-        body.to_string(),
-        nextgcore_sbi::constants::content_type::APPLICATION_JSON,
-    );
-    let client = udm_client(&udm).await;
-    match client.send_request(request).await {
+    match put_registration(&udm, supi, pdu_session_id, &body).await {
         // 201 (created) and 200/204 (replaced) are all success for a PUT upsert.
         Ok(resp) if resp.is_success() => {
             log::info!(
@@ -795,6 +785,48 @@ pub async fn register_as_serving_smf(
             false
         }
     }
+}
+
+/// The `SmfRegistration` of a PDU session.
+pub(crate) fn registration_body(
+    pdu_session_id: u8,
+    dnn: &str,
+    (sst, sd): (u8, Option<&str>),
+    (mcc, mnc): (&str, &str),
+    eps_interworking: EpsInterworkingInd,
+    dereg_callback_uri: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "smfInstanceId": smf_instance_id(),
+        "pduSessionId": pdu_session_id,
+        "singleNssai": { "sst": sst },
+        "plmnId": { "mcc": mcc, "mnc": mnc },
+        "dnn": dnn,
+    });
+    if let Some(sd) = sd {
+        body["singleNssai"]["sd"] = serde_json::json!(sd);
+    }
+    if let Some(uri) = dereg_callback_uri {
+        body["deregCallbackUri"] = serde_json::json!(uri);
+    }
+    if let Some(fqdn) = configured_pgw_fqdn().filter(|_| eps_interworking.is_interworking()) {
+        body["pgwFqdn"] = serde_json::json!(fqdn);
+    }
+    body
+}
+
+pub(crate) async fn put_registration(
+    udm: &Producer,
+    supi: &str,
+    pdu_session_id: u8,
+    body: &serde_json::Value,
+) -> SbiResult<SbiResponse> {
+    let path = format!("/nudm-uecm/v1/{supi}/registrations/smf-registrations/{pdu_session_id}");
+    let request = SbiRequest::put(path).with_body(
+        body.to_string(),
+        nextgcore_sbi::constants::content_type::APPLICATION_JSON,
+    );
+    udm_client(udm).await.send_request(request).await
 }
 
 /// `Nudm_UECM_Deregistration` — remove the serving-SMF record when the PDU session
@@ -881,6 +913,30 @@ pub async fn deregister_serving_smf(supi: &str, pdu_session_id: u8) -> bool {
     }
 }
 
+/// The registration of a PDU session that the UDM took from this SMF (#3567).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UdmRegistration {
+    /// The serving PLMN, MCC and MNC.
+    pub plmn: (String, String),
+    pub eps_interworking: EpsInterworkingInd,
+    /// When the UDM got it last, in UNIX seconds.
+    pub at: i64,
+    /// The UDM has a later one, of another SMF.
+    pub outdated: bool,
+}
+
+impl UdmRegistration {
+    /// The one that the UDM took just now.
+    pub fn now(plmn: (String, String), eps_interworking: EpsInterworkingInd) -> Self {
+        Self {
+            plmn,
+            eps_interworking,
+            at: crate::udm_restoration::now(),
+            outdated: false,
+        }
+    }
+}
+
 /// An SDM subscription of this SMF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdmSubscription {
@@ -925,30 +981,8 @@ pub async fn subscribe_sm_data(
     }
     let udm = crate::discover_udm_sdm_endpoint(supi).await?;
 
-    // `nfInstanceId`, `callbackReference` and `monitoredResourceUris` are the three
-    // `required` members of SdmSubscription (TS 29.503). The monitored URI is the
-    // same `sm-data` resource `fetch_sm_data` reads, scoped to this session's DNN, so
-    // the UDM notifies about the document this session actually depends on.
-    let mut monitored = format!("/nudm-sdm/v2/{supi}/sm-data?dnn={dnn}&sst={sst}");
-    if let Some(sd) = sd {
-        monitored.push_str(&format!("&sd={sd}"));
-    }
-    let mut body = serde_json::json!({
-        "nfInstanceId": smf_instance_id(),
-        "callbackReference": callback_uri,
-        "monitoredResourceUris": [monitored],
-    });
-    if registered {
-        body["implicitUnsubscribe"] = true.into();
-    }
-
-    let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions");
-    let request = nextgcore_sbi::message::SbiRequest::post(path).with_body(
-        body.to_string(),
-        nextgcore_sbi::constants::content_type::APPLICATION_JSON,
-    );
-    let client = udm_client(&udm).await;
-    let response = match client.send_request(request).await {
+    let body = subscription_body(supi, callback_uri, dnn, (sst, sd), registered);
+    let response = match post_subscription(&udm, supi, &body).await {
         Ok(resp) => resp,
         Err(e) => {
             log::warn!(
@@ -968,31 +1002,13 @@ pub async fn subscribe_sm_data(
         );
         return None;
     }
-    let id =
-        subscription_id_from_location(response.http.get_header("Location").map(String::as_str))
-            .or_else(|| {
-                response
-                    .http
-                    .content
-                    .as_deref()
-                    .and_then(|c| serde_json::from_str::<serde_json::Value>(c).ok())
-                    .and_then(|v| {
-                        v.get("subscriptionId")
-                            .and_then(|s| s.as_str())
-                            .map(str::to_string)
-                    })
-            });
-    match id {
-        Some(id) => {
+    let made = subscription_of(&udm, &response);
+    match &made {
+        Some(SdmSubscription { id, .. }) => {
             log::info!(
                 "[{supi}] subscribed to SM data changes (subscription {id})",
                 supi = crate::context::log_ue(&supi)
             );
-            let named = match (&udm, udm.of_answer(&response)) {
-                (Producer::Delegated(_), Producer::At(host, port)) => Some((host, port)),
-                _ => None,
-            };
-            Some(SdmSubscription { id, udm: named })
         }
         None => {
             // A subscription whose id we do not know is a resource we can never
@@ -1003,9 +1019,64 @@ pub async fn subscribe_sm_data(
                  (no Location header): the subscription is an ORPHAN this SMF cannot delete",
                 supi = crate::context::log_ue(&supi)
             );
-            None
         }
     }
+    made
+}
+
+/// The `SdmSubscription` of a session to its SM data.
+pub(crate) fn subscription_body(
+    supi: &str,
+    callback_uri: &str,
+    dnn: &str,
+    (sst, sd): (u8, Option<&str>),
+    registered: bool,
+) -> serde_json::Value {
+    // `nfInstanceId`, `callbackReference` and `monitoredResourceUris` are the three
+    // `required` members of SdmSubscription (TS 29.503). The monitored URI is the
+    // same `sm-data` resource `fetch_sm_data` reads, scoped to this session's DNN, so
+    // the UDM notifies about the document this session actually depends on.
+    let mut monitored = format!("/nudm-sdm/v2/{supi}/sm-data?dnn={dnn}&sst={sst}");
+    if let Some(sd) = sd {
+        monitored.push_str(&format!("&sd={sd}"));
+    }
+    let mut body = serde_json::json!({
+        "nfInstanceId": smf_instance_id(),
+        "callbackReference": callback_uri,
+        "monitoredResourceUris": [monitored],
+    });
+    if registered {
+        body["implicitUnsubscribe"] = true.into();
+    }
+    body
+}
+
+pub(crate) async fn post_subscription(
+    udm: &Producer,
+    supi: &str,
+    body: &serde_json::Value,
+) -> SbiResult<SbiResponse> {
+    let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions");
+    let request = SbiRequest::post(path).with_body(
+        body.to_string(),
+        nextgcore_sbi::constants::content_type::APPLICATION_JSON,
+    );
+    udm_client(udm).await.send_request(request).await
+}
+
+/// The subscription that `udm` made, by its answer; `None` when that names no id.
+pub(crate) fn subscription_of(udm: &Producer, response: &SbiResponse) -> Option<SdmSubscription> {
+    let location = response.http.get_header("Location").map(String::as_str);
+    let id = subscription_id_from_location(location).or_else(|| {
+        let content = response.http.content.as_deref()?;
+        let content = serde_json::from_str::<serde_json::Value>(content).ok()?;
+        content["subscriptionId"].as_str().map(str::to_string)
+    })?;
+    let named = match (udm, udm.of_answer(response)) {
+        (Producer::Delegated(_), Producer::At(host, port)) => Some((host, port)),
+        _ => None,
+    };
+    Some(SdmSubscription { id, udm: named })
 }
 
 /// Take the last non-empty path segment of a `Location` header as the resource id.

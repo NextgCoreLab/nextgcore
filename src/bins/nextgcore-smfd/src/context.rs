@@ -1789,6 +1789,9 @@ pub struct PolicyBinding {
     /// asked.
     #[serde(default)]
     pub sdm_subscription_udm: Option<(String, u16)>,
+    /// #3567: the registration that the UDM has. `None` when it took none, and in a snapshot
+    /// written before it was kept.
+    pub udm_registration: Option<crate::udm::UdmRegistration>,
     /// Whether the NSACF admitted this session (Nnsacf_NSAC_NumOfPDUsUpdate INCREASE,
     /// TS 29.536) at create (#959). Its release then sends the DECREASE, or the
     /// slice's PDU-session count at the NSACF only ever grows.
@@ -2107,6 +2110,7 @@ impl PolicyBinding {
             sd: None,
             sdm_subscription_id: None,
             sdm_subscription_udm: None,
+            udm_registration: None,
             nsac_admitted: false,
             nsac_nf_id: None,
             nsac_nsacf: None,

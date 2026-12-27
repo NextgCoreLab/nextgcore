@@ -640,6 +640,12 @@ pub fn render(out: &mut String) {
     RECONCILED.render(out);
 }
 
+/// The parked cleanups.
+#[cfg(test)]
+pub fn parked_for_test() -> Vec<Cleanup> {
+    lock().iter().map(|p| p.cleanup.clone()).collect()
+}
+
 /// Forget every parked cleanup (a test's own, before and after it).
 #[cfg(test)]
 pub fn clear_for_test() {

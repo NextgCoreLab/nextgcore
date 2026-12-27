@@ -35,6 +35,12 @@ impl Drop for BeingCreated {
     }
 }
 
+/// The references of the sessions whose create runs.
+pub(crate) fn references() -> Vec<String> {
+    let creates = all();
+    creates.iter().flat_map(|c| c.keys().cloned()).collect()
+}
+
 /// Whether `token` is that of a session whose create runs.
 pub(crate) fn being_created(sm_context_ref: &str, token: &str) -> bool {
     let creates = all();

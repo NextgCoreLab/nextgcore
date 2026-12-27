@@ -34,7 +34,7 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ("scpd/proxy.rs", "discover", "the SCP does it for the others"),
     ("smfd/chf.rs", "ask", NOT_WITH_THE_SETTING),
     ("smfd/easdf.rs", "ask_nrf", "the EASDF that has the DNS context of a session"),
-    ("smfd/main.rs", "discover_udm_service_endpoint", NOT_WITH_THE_SETTING),
+    ("smfd/main.rs", "search_udms", "with the setting only to know who may notify a data loss"),
     ("smfd/pcf_selection.rs", "ask", "needs the profiles of the PCFs, for their set and their notifications"),
     ("smfd/policy.rs", "resolve_nsacf_endpoint", "one NSACF for all SMFs: it counts the sessions"),
     ("tsctsf/actuation.rs", "resolve_pcf_endpoint", "always the same PCF: it has the application session"),

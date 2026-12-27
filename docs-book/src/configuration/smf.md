@@ -80,6 +80,7 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.policy.no_pcf_listed` | `reject` or `local_policy` | `reject` | What a PDU session gets when the NRF answers and lists no PCF for its S-NSSAI, DNN and SUPI (#2726). `reject`: it is refused (504, 5GSM cause #38). `local_policy`: it gets the policy of this SMF, for a network without dynamic PCC. An NRF that does not answer is a failure with both: the PCFs from its earlier answers are used while they are valid, and without any the session is refused. With neither `PCF_URI` nor an NRF the local policy applies always. |
 | `smf.policy.gbr_default_flows` | list | empty | A GBR default QoS flow for the PDU sessions of a DNN that have no PCF (TS 23.501 §5.7.2.7, #2741). Each entry has `dnn`, `five_qi` (a standardised GBR one, for example 87 to 90 for XR), `gfbr_ul`, `gfbr_dl`, `mfbr_ul`, `mfbr_dl` (such as `10 Mbps`) and, optionally, `arp_priority_level` (else the subscribed one). It comes before the subscribed 5QI, which is never a GBR one. With a PCF the PCF's default QoS applies and this is not used. Such a session gets no EPS bearer ID, so it does not move to EPS. An invalid entry, or two for one DNN, stops the start. |
 | `smf.sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (TS 33.501 §13.4.1, TS 29.510 §5.4.2, per code comments). Read by a separate generic YAML scan: true if *any* top-level section sets it, or if `NEXTGCORE_SBI_OAUTH2_REQUIRE=1/true/yes`. With no NRF URI configured the producer side fails closed (503). |
+| `smf.udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm-smfudm_restoration) | How fast the PDU sessions are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
 
 ### Internal defaults not settable via YAML
 
@@ -420,6 +421,20 @@ Such a session counts in `smf_charging_sessions_lost_total`.
 | `smf_pcc_rules_not_charged_total` | PCC rules, for each session, that the PCF has charged and whose usage goes to no CHF. The first one for a PCF and DNN is also a warning |
 
 Not supported: roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
+
+## Restoration at the UDM (`smf.udm_restoration`)
+
+When a UDR has lost data, the UDM tells the SMF which UEs may be affected (TS 23.527 §6.7.2, #3567). The SMF then gives the UDM the registrations and the SDM subscriptions of their PDU sessions again. **Update the UDM before the SMF:** an older UDM ignores that a registration is a restoration.
+
+The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` have the same meaning and defaults as [at the AMF](amf.md#restoration-at-the-udm), for PDU sessions and not for UEs. The defaults are not measured. The pauses, the UEs without a UDM, the limit with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`, and when a session is given up, are described there too.
+
+- **Alarm on `smf_udm_restoration_waiting_sessions`.** It is the number of PDU sessions that the UDM may not know. It has to go down after a data loss. `smf_udm_restoration_sessions_total{result}` counts the ones that wait no longer: `restored`, `registered_elsewhere` and `given_up`.
+- **A session that is registered elsewhere** has a later registration at another SMF, says the UDM. The session is not released here, as the UDM may have lost what it needs to know that. The SMF registers it as soon as it is active here: its user plane is activated, or the UE asks for a modification.
+- **A session that ends meanwhile** is deregistered again if the UDM may have got it. This is a [release cleanup](#release-cleanup-reconciler-1875).
+- **Which sessions are affected:** all identifiers of the notification apply together. The SMF compares the SUPI, the GPSI and the home PLMN of the UE, and the slice and DNN of the session. It does not know the Reset-ID and the UDM group of a UE, so with `resetIds`, `udmGroupId` or `anyUeInd` each session matches; the log says so.
+- **Sessions from before the update** to this release are not restored: their state file does not say what the UDM has. The same is true for a session whose registration the UDM did not take when it was established.
+- The sessions that wait are not stored. After a restart of the SMF they are not restored until the next notification.
+- The SMF has this only with the UDM interaction on. It is notified at `/nsmf-callback/v1/data-restoration-notify/{token}`, which is in its NRF profile. Without an access token it takes the notification only from a UDM, by its client certificate and the NRF.
 
 ## P-CSCF restoration (#1398)
 
