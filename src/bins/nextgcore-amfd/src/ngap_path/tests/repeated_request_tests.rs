@@ -166,6 +166,22 @@ async fn a_registration_does_not_wait_for_the_tries_of_a_purge_3415() {
     assert_eq!(udm.seen().len(), 1, "one try");
 }
 
+/// The same for a purge that still waits for its place: it passes the queue, for one try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_purge_that_is_waited_for_has_one_try_3415() {
+    let udm = Peer::that_answers(|_, _| busy()).await;
+    let mut ngap = test_ngap_server().await;
+    ngap.udm_override = udm.at();
+    ngap.udm_purge_permits = Arc::new(tokio::sync::Semaphore::new(0));
+    ngap.spawn_udm_purge(supi(7), guami(), None);
+    let ended = ngap.await_udm_purge(&supi(7)).expect("it is queued");
+    tokio::time::timeout(Duration::from_secs(5), udm_purge_ended(ended))
+        .await
+        .expect("the purge ends");
+    tokio::time::sleep(PEER_UPDATE_RETRY_AFTER_CAP * 2).await;
+    assert_eq!(udm.seen().len(), 1, "one try");
+}
+
 /// A later purge of the subscriber replaces the one that waits for another try.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_later_purge_replaces_the_earlier_one_3415() {
