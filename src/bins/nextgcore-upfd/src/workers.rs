@@ -751,6 +751,7 @@ mod tests {
                 updated_fars: vec![far],
                 updated_qers: Vec::new(),
                 updated_urrs: Vec::new(),
+                removed_bar_ids: Vec::new(),
                 updated_bars: Vec::new(),
                 drop_buffered: false,
                 refiltered_pdrs: Vec::new(),

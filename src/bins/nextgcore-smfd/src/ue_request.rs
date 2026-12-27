@@ -96,24 +96,7 @@ impl<'a> Octets<'a> {
 /// The value of the optional IE `iei` of a PDU SESSION MODIFICATION REQUEST (TS 24.501
 /// §8.3.7); `Err` when it does not end within the message.
 fn optional_ie(n1: &[u8], iei: u8) -> Result<Option<&[u8]>, ()> {
-    let mut rest = Octets(n1.get(4..).unwrap_or_default());
-    while let Some(at) = rest.octet() {
-        let len = match at {
-            IEI_5GSM_CAUSE => Some(1),
-            0x55 | 0x13 => Some(2),
-            // TS 24.007 §11.2.4: type 1 and 2, type 6, type 4.
-            0x80.. => Some(0),
-            0x70..=0x7F => rest.length(),
-            _ => rest.octet().map(usize::from),
-        };
-        match len.and_then(|len| rest.take(len)) {
-            Some(value) if at == iei => return Ok(Some(value)),
-            Some(_) => {}
-            None if at == iei => return Err(()),
-            None => break,
-        }
-    }
-    Ok(None)
+    crate::gsm_ies::modification(n1).value_of(iei)
 }
 
 /// The QoS rules and the QoS flow descriptions IE of a PDU SESSION MODIFICATION COMMAND, which

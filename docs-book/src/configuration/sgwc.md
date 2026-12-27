@@ -141,7 +141,7 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
   | `SGWC_RESTART_COUNTER_FILE` | `/var/lib/nextgcore/sgwc-restart-counter` | Persisted TS 23.007 §18 restart counter, advanced on every start. |
   | `SGWC_RESTART_COUNTER` | unset | Test override of the restart counter (u8). |
   | `SGWC_RESTART_DELETE_CONTEXTS` | off | `1`/`true`/`yes` deletes contexts when a peer's restart is detected. Off by default because a misfiring heuristic would drop live sessions (#53). |
-  | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4317` | OTLP endpoint for OpenTelemetry traces. |
+  | `OTEL_EXPORTER_OTLP_ENDPOINT` | none | No effect: no exporter is built in (#2932). |
 
 - **Context limits** (#2376): the SGW-C holds at most 1024 UEs, 4096 PDN connections
   (sessions), 16384 bearers and 32768 tunnels by default, set at startup from

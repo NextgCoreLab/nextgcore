@@ -203,27 +203,6 @@ pub struct PlmnId {
 }
 
 impl PlmnId {
-    /// `(mcc, mnc)` as digit strings, `None` for the unset (all-zero) PLMN (#1164
-    /// follow-up). A filler `0xf` third MNC digit is a two-digit MNC.
-    pub fn mcc_mnc(&self) -> Option<(String, String)> {
-        if *self == Self::default() {
-            return None;
-        }
-        let d = |v: u8| char::from_digit(u32::from(v), 10);
-        let mcc: String = [self.mcc1, self.mcc2, self.mcc3]
-            .into_iter()
-            .map(d)
-            .collect::<Option<String>>()?;
-        let mut mnc: String = [self.mnc1, self.mnc2]
-            .into_iter()
-            .map(d)
-            .collect::<Option<String>>()?;
-        if self.mnc3 != 0xf {
-            mnc.push(d(self.mnc3)?);
-        }
-        Some((mcc, mnc))
-    }
-
     pub fn new(mcc: &str, mnc: &str) -> Self {
         let mcc_bytes: Vec<u8> = mcc
             .chars()
@@ -1123,8 +1102,6 @@ pub struct SmfSess {
     /// `up_cnx_state` is from a snapshot, which can be a second behind the UPF, and
     /// nothing has set it since.
     pub up_cnx_restored: bool,
-    /// Serving PLMN ID
-    pub serving_plmn_id: PlmnId,
     /// Home PLMN ID
     pub home_plmn_id: PlmnId,
     /// EPS TAI
@@ -1266,7 +1243,6 @@ impl SmfSess {
             data_change_subscription: DataChangeSubscription::default(),
             up_cnx_state: UpCnxState::default(),
             up_cnx_restored: false,
-            serving_plmn_id: PlmnId::default(),
             home_plmn_id: PlmnId::default(),
             e_tai: EpsTai::default(),
             e_cgi: ECgi::default(),
@@ -1760,6 +1736,9 @@ pub struct PolicyBinding {
     /// what the release, update and retrieve paths already key off; a value only on
     /// the session would be invisible to them.
     pub mapped_eps_bearer_id: Option<u8>,
+    /// #2664: the session is from EPS, and no modification that the UE asked for has been
+    /// completed. `false` in an older snapshot.
+    pub first_ue_modification_pending: bool,
     /// EAS address(es) the EASDF last reported for this session (#114).
     ///
     /// Recorded, not yet acted on: inserting a UL-CL toward the reported EAS is
@@ -1842,6 +1821,8 @@ pub struct PolicyBinding {
     /// still running.
     #[serde(skip)]
     pub network_paging: Option<NetworkPaging>,
+    /// The UP F-SEID of the PFCP session that has a BAR (#3241).
+    pub bar_at: Option<u64>,
     /// Whether this is an emergency PDU session (#2729): a UE has one at most, whatever
     /// its PDU session ID (TS 29.502 §5.2.2.2.1).
     pub emergency: bool,
@@ -1895,6 +1876,10 @@ pub struct UeUnreachable {
     /// The step 3c Apply Action the downlink FAR was set to, once the UPF took it;
     /// `None` while it buffers and notifies as before.
     pub upf_action: Option<u16>,
+    /// The Estimated Maximum Wait time of the AMF (#3241): the record ends with it.
+    pub wait: Option<std::time::Duration>,
+    /// The UPF took it.
+    pub is_extended: bool,
     /// Notified when the record ends, so its hold task stops waiting (#1773 R13 m4).
     pub ended: std::sync::Arc<tokio::sync::Notify>,
 }
@@ -2105,6 +2090,7 @@ impl PolicyBinding {
             easdf_dns_server: None,
             easdf_dns_server_v6: None,
             mapped_eps_bearer_id: None,
+            first_ue_modification_pending: false,
             easdf_reported_eas: Vec::new(),
             sst: 0,
             sd: None,
@@ -2121,6 +2107,7 @@ impl PolicyBinding {
             sdm_notify_token: None,
             dereg_notify_token: None,
             network_paging: None,
+            bar_at: None,
             release_command: None,
             emergency: false,
             easdf_report_token: None,
@@ -2306,6 +2293,8 @@ pub struct SmfContext {
     pub mtu: u16,
     /// #2666: `smf.up_security`, checked.
     pub up_security: Vec<crate::up_security::LocalPolicy>,
+    /// #2664: `smf.always_on`, checked.
+    pub always_on: Vec<crate::always_on::Entry>,
     /// #2813: `smf.served_slices`, checked.
     pub served_slices: Vec<crate::served_slices::ServedSlice>,
 
@@ -2553,6 +2542,7 @@ impl SmfContext {
             mtu: 0,
             up_security: Vec::new(),
             served_slices: Vec::new(),
+            always_on: Vec::new(),
             smf_ue_list: RwLock::new(HashMap::new()),
             sess_list: RwLock::new(HashMap::new()),
             bearer_list: RwLock::new(HashMap::new()),

@@ -1802,6 +1802,11 @@ pub struct UeNasContext {
     /// ([`NgapServer::abort_release_ue`]) or a released connection puts it back instead
     /// of ending the UE context. Only for a registered context, the one there is to keep.
     reauth_rollback: Option<Box<ReauthRollback>>,
+    /// The record with the 5G NAS security context that was in use when an authentication
+    /// succeeded, until the SECURITY MODE COMPLETE, when `reauth_rollback` has none: after an
+    /// initial registration there is no 5GMM context to put back, but the UE is still on those
+    /// keys (TS 24.501 §5.4.2.5).
+    keys_before: Option<Box<AmfUe>>,
     /// #2370 review m5: a SERVICE REQUEST from a UE with an emergency PDU session failed
     /// the integrity check, and the AMF is securing the connection before serving it
     /// (TS 24.501 §4.4.4.3): authentication, then security mode control with RINMR. Taken
@@ -2046,6 +2051,7 @@ impl std::fmt::Debug for UeNasContext {
         d.field("ue_policy_container", &self.ue_policy_container);
         d.field("secure_exchange", &self.secure_exchange);
         d.field("reauth_rollback", &self.reauth_rollback.is_some());
+        d.field("keys_before", &self.keys_before.is_some());
         d.field("emergency_service_request", &self.emergency_service_request);
         d.field("pending_idle_move", &self.pending_idle_move);
         d.field("claimed_identity", &self.claimed_identity.is_some());
@@ -2214,6 +2220,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.location_reports = location_reports;
     live.emergency_service_request = emergency_service_request;
     live.reauth_rollback = None;
+    live.keys_before = None;
     live.pending_idle_move = None;
 
     let u = &mut live.amf_ue;
@@ -2319,10 +2326,38 @@ impl UeNasContext {
     /// authentication that is the one of before, until the SECURITY MODE COMPLETE (TS 24.501
     /// §5.4.2.5).
     fn context_the_ue_uses(&mut self) -> &mut AmfUe {
-        match &mut self.reauth_rollback {
-            Some(kept) if kept.authenticated => &mut kept.context.amf_ue,
-            _ => &mut self.amf_ue,
+        if self.keys_of_before().is_some() {
+            return self.keys_of_before().expect("there is one");
         }
+        &mut self.amf_ue
+    }
+
+    /// The record with the 5G NAS security context of before an authentication, while the UE
+    /// has not taken the one of it into use.
+    fn keys_of_before(&mut self) -> Option<&mut AmfUe> {
+        if let Some(kept) = &mut self.keys_before {
+            return Some(kept);
+        }
+        let kept = self.reauth_rollback.as_mut()?;
+        kept.authenticated.then_some(&mut kept.context.amf_ue)
+    }
+
+    /// The SECURITY MODE REJECT in `nas`, protected with the keys of before (TS 24.501
+    /// §5.4.2.5), while a SECURITY MODE COMMAND is unanswered. Nothing else is taken from
+    /// those keys.
+    fn security_mode_reject_of_before(&mut self, sec_hdr: u8, nas: &[u8]) -> Option<Vec<u8>> {
+        if !self.awaits_security_mode_complete() {
+            return None;
+        }
+        let held = self.keys_of_before()?;
+        // On a copy: another message leaves the NAS COUNTs as they are.
+        let mut keys = held.clone();
+        let plain = nas_security::nas_5gs_security_decode(&mut keys, sec_hdr, nas).ok()?;
+        if plain.get(2) != Some(&message_type::SECURITY_MODE_REJECT) {
+            return None;
+        }
+        *held = keys;
+        Some(plain)
     }
 
     /// A SECURITY MODE COMMAND is unanswered.
@@ -2471,6 +2506,7 @@ impl UeNasContext {
             location_reports: None,
             identity_requested: None,
             reauth_rollback: None,
+            keys_before: None,
             emergency_service_request: None,
             pending_idle_move: None,
             claimed_identity: None,
@@ -2556,6 +2592,7 @@ impl UeNasContext {
     ) -> UeNasContext {
         let mut kept = self.clone();
         kept.reauth_rollback = None;
+        kept.keys_before = None;
         let mut live = self.clone();
         live.seed_location_baseline();
         let baseline = live.location_evaluated.clone();
@@ -6325,7 +6362,7 @@ impl NgapServer {
                 );
                 return Ok(());
             };
-            let decoded =
+            let mut decoded =
                 nas_security::nas_5gs_security_decode(&mut state.amf_ue, sec_hdr, &ul_nas.nas_pdu);
             let mac_failed = std::mem::take(&mut state.amf_ue.mac_failed);
             // #2370 review m2: both decoders set `mac_failed` only on their way to
@@ -6334,6 +6371,16 @@ impl NgapServer {
                 !(decoded.is_ok() && mac_failed),
                 "a NAS decoder returned Ok with mac_failed set"
             );
+            let is_mac_failure = matches!(
+                decoded,
+                Err(nas_security::NasSecurityError::MacVerificationFailed)
+            );
+            if is_mac_failure && state.secure_exchange {
+                if let Some(plain) = state.security_mode_reject_of_before(sec_hdr, &ul_nas.nas_pdu)
+                {
+                    decoded = Ok(plain);
+                }
+            }
             // #2373: the first uplink that passes the integrity check under the UE's
             // context establishes the secure exchange for this connection
             // ([`UeNasContext::secure_exchange`]); a SECURITY MODE COMPLETE among them.
@@ -8581,10 +8628,18 @@ impl NgapServer {
         // The UE is genuine. Its initial registration ends the 5GMM context it had here
         // (TS 24.501 §5.5.1.2.8 f)), so there is none to put back. After any other request
         // the old context stays valid until the SECURITY MODE COMPLETE (§5.4.2.5).
+        // Its keys do too, in every registration.
         if state.amf_ue.registration_type == crate::gmm_build::registration_type::INITIAL {
-            state.reauth_rollback = None;
+            let rollback = state.reauth_rollback.take().filter(|r| r.authenticated);
+            if let Some(rollback) = rollback.filter(|_| state.keys_before.is_none()) {
+                state.keys_before = Some(Box::new(rollback.context.amf_ue.clone()));
+            }
         } else if let Some(rollback) = state.reauth_rollback.as_mut() {
             rollback.authenticated(&state.amf_ue);
+        }
+        let is_secured = state.secure_exchange && state.amf_ue.security_context_available;
+        if is_secured && state.keys_of_before().is_none() {
+            state.keys_before = Some(Box::new(state.amf_ue.clone()));
         }
 
         // #361: 5G-AKA has succeeded, so an emergency registration held for this UE is an
@@ -9017,6 +9072,7 @@ impl NgapServer {
             s.smc_complete_ul_count = Some(s.amf_ue.ul_count);
             // The UE took the new 5G NAS security context into use, so the old one is gone.
             s.reauth_rollback = None;
+            s.keys_before = None;
         });
 
         // #2370 review m5: the security mode control was for a SERVICE REQUEST, unless
@@ -11087,6 +11143,7 @@ impl NgapServer {
         state.secure_exchange = false;
         state.retx = None;
         state.reauth_rollback = None;
+        state.keys_before = None;
         state.emergency_service_request = None;
         state.pending_idle_move = Some(old_id);
         // A handover is the held context's: this connection has keys of its own.
@@ -20891,6 +20948,7 @@ impl NgapServer {
                         cause: crate::ngap_types::Cause::Protocol(
                             crate::ngap_types::CauseProtocol::AbstractSyntaxErrorReject,
                         ),
+                        failure_container: None,
                         criticality_diagnostics: Some(crate::ngap_asn1::domain_diagnostics(
                             &report,
                         )),
@@ -20932,6 +20990,7 @@ impl NgapServer {
                         cause: crate::ngap_types::Cause::RadioNetwork(
                             crate::ngap_types::CauseRadioNetwork::HoTargetNotAllowed,
                         ),
+                        failure_container: None,
                         criticality_diagnostics: None,
                     };
                     if let Some(bytes) =
@@ -21055,6 +21114,7 @@ impl NgapServer {
                 cause: crate::ngap_types::Cause::RadioNetwork(
                     crate::ngap_types::CauseRadioNetwork::UnknownLocalUeNgapId,
                 ),
+                failure_container: None,
                 criticality_diagnostics: None,
             };
             if let Some(bytes) = crate::ngap_asn1::build_handover_preparation_failure_asn1(&failure)
@@ -21245,6 +21305,7 @@ impl NgapServer {
             amf_ue_ngap_id: required.amf_ue_ngap_id,
             ran_ue_ngap_id: required.ran_ue_ngap_id,
             cause: crate::ngap_types::Cause::RadioNetwork(cause),
+            failure_container: None,
             criticality_diagnostics: None,
         };
         self.supersede_handover_in_progress(required.amf_ue_ngap_id)
@@ -21393,6 +21454,7 @@ impl NgapServer {
             cause: cause.unwrap_or(crate::ngap_types::Cause::RadioNetwork(
                 crate::ngap_types::CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem,
             )),
+            failure_container: None,
             criticality_diagnostics: None,
         };
         self.send_preparation_failure(source_assoc, &failure).await
@@ -21655,6 +21717,7 @@ impl NgapServer {
                 cause: crate::ngap_types::Cause::RadioNetwork(
                     crate::ngap_types::CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem,
                 ),
+                failure_container: None,
                 criticality_diagnostics: None,
             };
             return self
@@ -22092,11 +22155,21 @@ impl NgapServer {
         // resolved above and this is the single-threaded NGAP receive loop.
         // The AMF that hands a UE over has derived the pair for this target already, and the UE
         // gets its NCC from it (TS 33.501 §6.9.2.3.3): that pair is used as it is.
-        let (ho_ncc, ho_nh) = self
+        // A K_gNB of a new K_AMF that no gNB has yet goes there in place of the next hop. The
+        // chain starts from it when the UE arrives, and stays as it is when it does not.
+        let ((ho_ncc, ho_nh), new_security_context) = self
             .ue_auth_state
-            .with_mut(required.amf_ue_ngap_id, |s| match s.from_amf {
-                peer_handover::FromAmf::Prepared => (s.amf_ue.nhcc, s.amf_ue.nh),
-                _ => s.amf_ue.advance_next_hop(),
+            .with_mut(required.amf_ue_ngap_id, |s| {
+                let is_prepared = s.from_amf == peer_handover::FromAmf::Prepared;
+                let key = s.as_key_for_next_gnb().filter(|_| !is_prepared);
+                let pair = match &key {
+                    Some(key) => (0, *key.kgnb),
+                    None if is_prepared => (s.amf_ue.nhcc, s.amf_ue.nh),
+                    None => s.amf_ue.advance_next_hop(),
+                };
+                let is_new = key.is_some();
+                s.as_rekeying.target_is_given(key);
+                (pair, is_new)
             })
             .expect("the UE was resolved at the top of this handler");
 
@@ -22150,6 +22223,7 @@ impl NgapServer {
                 next_hop_chaining_count: ho_ncc,
                 next_hop: ho_nh,
             },
+            new_security_context,
             pdu_session_list: ready
                 .iter()
                 .map(
@@ -22241,6 +22315,7 @@ impl NgapServer {
                     cause: crate::ngap_types::Cause::Protocol(
                         crate::ngap_types::CauseProtocol::Unspecified,
                     ),
+                    failure_container: None,
                     criticality_diagnostics: None,
                 };
                 self.cancel_handover_at_smfs(required.amf_ue_ngap_id, "HO_FAILURE");
@@ -22537,6 +22612,7 @@ impl NgapServer {
                 amf_ue_ngap_id: failure.amf_ue_ngap_id,
                 ran_ue_ngap_id,
                 cause: failure.cause,
+                failure_container: failure.failure_container,
                 criticality_diagnostics: None,
             };
             self.send_preparation_failure(source_assoc, &prep_failure)
@@ -22675,7 +22751,7 @@ impl NgapServer {
             }
             state.association_id = association_id;
             state.ran_ue_ngap_id = notify.ran_ue_ngap_id;
-            state.as_rekeying.gnb_changed();
+            state.as_keys_at_new_gnb();
             location_reporting::gnb_changed(state);
             if from_n1_mode {
                 state.gnb_restrictions = at_target.map(Box::new);
@@ -23298,6 +23374,7 @@ impl NgapServer {
                     cause: crate::ngap_types::Cause::RadioNetwork(
                         crate::ngap_types::CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem,
                     ),
+                    failure_container: None,
                     criticality_diagnostics: None,
                 };
                 let pdu = crate::ngap_asn1::build_handover_preparation_failure_asn1(&failure)?;
@@ -24531,7 +24608,8 @@ impl NgapServer {
         // for an Acknowledge -- a request that ends in a PATH SWITCH REQUEST FAILURE leaves
         // the UE on its source with its key chain where it was. Read now, after the SMF
         // answers, so a UE that went CM-IDLE meanwhile is failed, not moved.
-        let Some((allowed_nssai, ue_caps, (ncc, nh))) = self
+        // A K_gNB of a new K_AMF that no gNB has yet goes in place of the next hop (§6.9.2.3.2).
+        let Some((allowed_nssai, ue_caps, (ncc, nh), new_key)) = self
             .ue_auth_state
             .get(amf_ue_ngap_id)
             .filter(|s| !s.is_cm_idle())
@@ -24545,12 +24623,18 @@ impl NgapServer {
                         sd: s.sd.map(|sd| sd.to_be_bytes()[1..4].try_into().unwrap()),
                     })
                     .collect::<Vec<_>>();
+                let new_key = state.as_key_for_next_gnb();
+                // Shared with the N2 path (AmfUe::advance_next_hop) so the two cannot
+                // derive keys differently.
+                let pair = match &new_key {
+                    Some(key) => (0, *key.kgnb),
+                    None => state.amf_ue.next_hop_preview(),
+                };
                 (
                     allowed_nssai,
                     ue_caps_to_ngap_for_ue(&state.amf_ue),
-                    // Shared with the N2 path (AmfUe::advance_next_hop) so the two cannot
-                    // derive keys differently.
-                    state.amf_ue.next_hop_preview(),
+                    pair,
+                    new_key,
                 )
             })
         else {
@@ -24605,6 +24689,7 @@ impl NgapServer {
                         next_hop_chaining_count: ncc,
                         next_hop: nh,
                     },
+                    new_security_context: new_key.is_some(),
                     switched_list,
                     released_list: released_items(&not_switched, unswitched_cause),
                     allowed_nssai: allowed_for_ack,
@@ -24627,12 +24712,15 @@ impl NgapServer {
                 // §9.2.3.8, and an Xn handover produces no HandoverNotify, so this is the
                 // AMF's only notice that the UE relocated). `with_mut`, so it persists.
                 self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
-                    let committed = state.amf_ue.advance_next_hop();
-                    debug_assert_eq!(committed, (ncc, nh), "the previewed NH is the one sent");
+                    if new_key.is_none() {
+                        let committed = state.amf_ue.advance_next_hop();
+                        debug_assert_eq!(committed, (ncc, nh), "the previewed NH is the one sent");
+                    }
+                    state.as_rekeying.target_is_given(new_key);
                     state.seed_location_baseline();
                     state.ran_ue_ngap_id = req.ran_ue_ngap_id;
                     state.association_id = association_id;
-                    state.as_rekeying.gnb_changed();
+                    state.as_keys_at_new_gnb();
                     location_reporting::gnb_changed(state);
                     if let Some(uli) = &req.user_location_info {
                         apply_user_location(&mut state.amf_ue, uli);
@@ -25051,6 +25139,7 @@ impl NgapServer {
                 state.left_cm_idle = false;
                 // #2370 review R2 M1: the secure exchange is the connection's.
                 state.secure_exchange = false;
+                state.keys_before = None;
                 state.smc_complete_ul_count = None;
                 state.as_rekeying = Default::default();
                 state.location_reports = None;
@@ -29541,6 +29630,7 @@ fn end_ng_connection(
     // the NAS signalling connection"), and so is the COUNT of its SECURITY MODE COMPLETE
     // (#2390).
     state.secure_exchange = false;
+    state.keys_before = None;
     state.smc_complete_ul_count = None;
     state.as_rekeying = Default::default();
     state.location_reports = None;
@@ -39781,6 +39871,7 @@ mod tests {
             cause: crate::ngap_types::Cause::RadioNetwork(
                 crate::ngap_types::CauseRadioNetwork::CellNotAvailable,
             ),
+            failure_container: None,
             criticality_diagnostics: None,
         });
         let failure = match crate::ngap_asn1::decode_handover_failure_asn1(&bytes) {
@@ -39890,6 +39981,7 @@ mod tests {
                             cause: crate::ngap_types::Cause::RadioNetwork(
                                 crate::ngap_types::CauseRadioNetwork::Unspecified,
                             ),
+                            failure_container: None,
                             criticality_diagnostics: None,
                         });
                     server
@@ -40104,6 +40196,7 @@ mod tests {
             cause: crate::ngap_types::Cause::RadioNetwork(
                 crate::ngap_types::CauseRadioNetwork::Unspecified,
             ),
+            failure_container: None,
             criticality_diagnostics: None,
         });
         server
@@ -42046,6 +42139,7 @@ mod tests {
             cause: crate::ngap_types::Cause::RadioNetwork(
                 crate::ngap_types::CauseRadioNetwork::NoRadioResourcesAvailableInTargetCell,
             ),
+            failure_container: None,
             criticality_diagnostics: None,
         });
         let _ = server.handle_handover_failure(target, &failure).await;

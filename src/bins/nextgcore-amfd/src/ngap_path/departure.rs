@@ -11,7 +11,7 @@ use crate::context::Tai5gs;
 use crate::namf_server::handover_to_amf::{
     is_elsewhere, may_arrive, stays, HandoverAway, NotPrepared, Offer, TargetAmf, IN_TARGET,
 };
-use crate::namf_server::inter_amf_handover::Prepared;
+use crate::namf_server::inter_amf_handover::{Prepared, Refusal};
 use crate::ngap_types::{
     Cause, CauseRadioNetwork, HandoverCommand, HandoverPreparationFailure, HandoverRequired,
     PduSessionResourceHandoverItem, PduSessionResourceReleaseItem, TargetId,
@@ -191,7 +191,7 @@ impl NgapServer {
             // Not `refuse_handover_preparation`, which ends the handover that the right gNB may
             // have asked for.
             let cause = Cause::RadioNetwork(CauseRadioNetwork::InconsistentRemoteUeNgapId);
-            let failure = failure(&required, cause);
+            let failure = failure(&required, cause.into());
             return self
                 .send_preparation_failure(association_id, &failure)
                 .await;
@@ -279,9 +279,9 @@ impl NgapServer {
                 let id = &amf.nf_instance_id;
                 match answer {
                     Ok(prepared) => self.command_departure(ue, amf, prepared).await,
-                    Err(NotPrepared::Refused(cause)) => {
+                    Err(NotPrepared::Refused(refusal)) => {
                         let why = format!("AMF {id} refuses the UE");
-                        self.fail_departure(ue, cause, &why).await;
+                        self.fail_departure(ue, refusal, &why).await;
                     }
                     Err(NotPrepared::NotSent(why)) => {
                         let why = format!("AMF {id} was not given the UE: {why}");
@@ -404,13 +404,14 @@ impl NgapServer {
     }
 
     /// HANDOVER PREPARATION FAILURE: the UE stays here.
-    async fn fail_departure(&mut self, id: u64, cause: Cause, why: &str) {
+    async fn fail_departure(&mut self, id: u64, refusal: impl Into<Refusal>, why: &str) {
+        let refusal = refusal.into();
         let Some(departure) = self.departures.remove(&id) else {
             return;
         };
         stays(id);
         log::warn!("UE {id}: the handover to another AMF has failed: {why}");
-        let failure = failure(&departure.required, cause);
+        let failure = failure(&departure.required, refusal);
         let to = departure.association_id;
         if let Err(e) = self.send_preparation_failure(to, &failure).await {
             log::warn!("UE {id}: HANDOVER PREPARATION FAILURE not sent: {e}");
@@ -640,11 +641,12 @@ impl NgapServer {
     }
 }
 
-fn failure(required: &HandoverRequired, cause: Cause) -> HandoverPreparationFailure {
+fn failure(required: &HandoverRequired, refusal: Refusal) -> HandoverPreparationFailure {
     HandoverPreparationFailure {
         amf_ue_ngap_id: required.amf_ue_ngap_id,
         ran_ue_ngap_id: required.ran_ue_ngap_id,
-        cause,
+        cause: refusal.cause,
+        failure_container: refusal.container,
         criticality_diagnostics: None,
     }
 }

@@ -62,7 +62,7 @@ Everything else is configured by flags.
 | `NEF_RECONCILE_INTERVAL_SECS` | `30` | How often deferred southbound legs are retried. |
 | `NEF_PENDING_LEG_DEADLINE_SECS` | `300` | How long a deferred southbound leg is retried before it expires and is removed (#111). |
 | `NEF_SOUTHBOUND_LIFETIME_SECS` | `3600` | Expiry asked for on every southbound subscription, and granted again by each refresh (minimum 60, and at least four `NEF_RECONCILE_INTERVAL_SECS` ticks) (#2102). |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4317` | OpenTelemetry OTLP exporter. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | No effect: no exporter is built in (#2932). |
 
 ## Behavior notes
 

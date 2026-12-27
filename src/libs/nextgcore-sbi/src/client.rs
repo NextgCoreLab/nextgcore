@@ -30,6 +30,7 @@ use crate::overload::{OverloadRegistry, SendDecision, ShedPolicy};
 use crate::revocation::{Crls, Revocation};
 use crate::throttle::{producer_key, status_throttle, Outcome};
 use crate::tls;
+use crate::trace_context::{Trace, TRACEPARENT};
 use crate::types::{NfType, UriScheme};
 
 /// Fill an `N`-byte buffer with CSPRNG output, never returning all-zero
@@ -49,12 +50,12 @@ fn random_nonzero_bytes<const N: usize>() -> [u8; N] {
 
 /// Generate a random 16-byte W3C trace-id (sbi-09). Random, not clock-derived,
 /// so trace-ids are unpredictable and collision-resistant under load.
-fn new_trace_id() -> [u8; 16] {
+pub(crate) fn new_trace_id() -> [u8; 16] {
     random_nonzero_bytes::<16>()
 }
 
 /// Generate a random 8-byte W3C span ID (sbi-09).
-fn new_span_id() -> [u8; 8] {
+pub(crate) fn new_span_id() -> [u8; 8] {
     random_nonzero_bytes::<8>()
 }
 
@@ -1821,20 +1822,11 @@ impl SbiClient {
         }
 
         // G32/G43: Propagate W3C traceparent header for distributed tracing.
-        // If the incoming request already carries a traceparent (set by caller)
-        // we respect it; otherwise we generate a new child span. When a
-        // correlation_id was extracted from an inbound traceparent trace-id we
-        // reuse it here so the outbound trace-id matches the inbound one.
-        if request.http.get_header("traceparent").is_none() {
-            // Generate a minimal traceparent for a new trace with a sampled
-            // root span (flags=01). The inbound-traceparent reuse path is the
-            // guard above: a caller-supplied traceparent is left untouched.
-            // sbi-09: trace-id and span-id are CSPRNG-random (W3C Trace
-            // Context), not derived from the wall clock.
-            let trace_id = new_trace_id();
-            let span_id = new_span_id();
-            let traceparent = format!("00-{}-{}-01", hex::encode(trace_id), hex::encode(span_id),);
-            request.http.set_header("traceparent", traceparent);
+        // One the caller set is left as it is. Otherwise the request belongs to the
+        // trace of the work it is sent for (#2932), and to a new one outside of any.
+        if request.http.get_header(TRACEPARENT).is_none() {
+            let traceparent = Trace::current_or_new().traceparent();
+            request.http.set_header(TRACEPARENT, traceparent);
         }
     }
 

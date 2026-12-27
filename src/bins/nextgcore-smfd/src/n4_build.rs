@@ -1149,6 +1149,12 @@ pub struct SessionModificationParams {
     /// FARs whose Apply Action alone is updated (far_id, [`apply_action`] flags):
     /// #1707's step 3c policy toward a UE the AMF reported unreachable.
     pub update_fars_apply_action: Vec<(u32, u16)>,
+    /// The BAR to create, with nothing but its ID (#3241).
+    pub create_bar: Option<u8>,
+    /// FARs that get a BAR (far_id, bar_id).
+    pub far_bars: Vec<(u32, u8)>,
+    /// The DL Buffering Duration of a BAR (bar_id, octet 5 of TS 29.244 §8.2.29).
+    pub buffering_duration: Option<(u8, u8)>,
     /// FARs to remove
     pub remove_far_ids: Vec<u32>,
     /// QERs to create
@@ -1324,6 +1330,24 @@ pub fn build_session_modification_request(params: &SessionModificationParams) ->
     for (far_id, action) in &params.update_fars_apply_action {
         let far_bytes = build_update_far_apply_action(*far_id, *action);
         builder.add_tlv(pfcp_ie::UPDATE_FAR, &far_bytes);
+    }
+
+    if let Some(bar_id) = params.create_bar {
+        let mut bar = PfcpMessageBuilder::new();
+        bar.add_u8(pfcp_ie::BAR_ID, bar_id);
+        builder.add_tlv(pfcp_ie::CREATE_BAR, &bar.build());
+    }
+    for (far_id, bar_id) in &params.far_bars {
+        let mut far = PfcpMessageBuilder::new();
+        far.add_far_id(*far_id);
+        far.add_u8(pfcp_ie::BAR_ID, *bar_id);
+        builder.add_tlv(pfcp_ie::UPDATE_FAR, &far.build());
+    }
+    if let Some((bar_id, octet)) = params.buffering_duration {
+        let mut bar = PfcpMessageBuilder::new();
+        bar.add_u8(pfcp_ie::BAR_ID, bar_id);
+        bar.add_u8(pfcp_ie::DL_BUFFERING_DURATION, octet);
+        builder.add_tlv(pfcp_ie::UPDATE_BAR_REQUEST, &bar.build());
     }
 
     // Remove FARs

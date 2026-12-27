@@ -110,6 +110,16 @@ As the NRF of the producer, this NRF accepts a request for a consumer of another
 
 A nextgcore NRF accepts such a request only from its SEPP. So `nrf.other_nrf` without `nrf.sepp_uri`, where this NRF asks the other one directly, does not work between two nextgcore NRFs: it needs an NRF on the other side that accepts a direct request.
 
+## The group of a subscriber
+
+A profile with a `groupId` and without `supiRanges` leaves it to the NRF which SUPIs the NF serves, and without `gpsiRanges` which GPSIs (TS 29.510 Table 6.1.6.2.7-1 NOTE 1). For a discovery with a `supi` or a `gpsi` that finds such a profile, the NRF asks a UDR for the group of the subscriber (Nudr_GroupIDmap_Query, TS 23.501 §6.3.1) and leaves out the NFs of other groups (#3528).
+
+- The UDR is one that is registered here with the service `nudr-group-id-map`. The groups are in its `udr.group_id_map`; give all UDRs the same map, as any of them can be asked. A GPSI needs an entry of its own there, with a prefix such as `msisdn-49`.
+- When the group is not known, the NFs of all groups are given: without such a UDR, without an entry for the subscriber, or without an answer. A discovery waits at most 1 s for it. Then, or after an error, no UDR is asked for 10 s, and a warning says so.
+- A group is kept for 5 min, that there is none for 30 s, for 10,000 subscribers at most. A change of the map can take that long to count.
+- A UDR that requires access tokens needs `nrf.sbi.oauth2.require: true` here, so that the NRF gets one for itself.
+- No line of the log names the subscriber.
+
 ## NF profile limits
 
 NFRegister and NFUpdate are held to these limits. TS 29.510 has none: the values are ours, they are not configurable, and a profile of our own NFs stays far below them.
@@ -158,7 +168,7 @@ copies, and the queues. `nrf_status_notifications_dropped_total` counts what a s
 - Consumer side: an NF signs its CCA with the ES256 key at `NEXTGCORE_SBI_CCA_SIGNING_KEY_FILE` (resolved process-wide in `nextgcore-sbi`, generated `0600` on first use if absent, and an error — never a silent replacement — if malformed). Its public half must be registered here under `cca_trusted_keys`, keyed by that NF's `nfInstanceId`.
 - **Status notifications follow `NEXTGCORE_SBI_PROFILE`** (#1869, TS 33.501 §13.1.0). Under **production** NFStatusSubscribe refuses an `nfStatusNotificationUri` that is not `https` with **400** `MANDATORY_IE_INCORRECT` and `invalidParams` `[{"param": "/nfStatusNotificationUri"}]`, storing nothing. A stored `http` subscription (e.g. restored from an older build) is not dialled either, so no access token is put on a cleartext request. An `https` subscriber is dialled with the profile CA and the NRF's client certificate (`NEXTGCORE_SBI_TLS_CA`, `NEXTGCORE_SBI_TLS_CLIENT_CERT` / `_KEY`). Under **dev** any URI is accepted and dialled on its own scheme, as before. The shipped k8s and helm NRF set the profile to match their NFs (`dev`, or helm's `global.sbiProfile`).
 - **The NRF is not exempt from its own policy.** With `nrf.sbi.oauth2.require = true` the NRF requests tokens from itself for its outbound status notifications, and that request is authenticated like any other: give the NRF a CCA signing key and register its own public key under `cca_trusted_keys`. It deliberately does **not** self-exempt by `nfInstanceId` — a token request arriving over the network claiming to be the NRF is indistinguishable from a spoofed one, so exempting that identity would reopen the bypass this closes.
-- `OTEL_EXPORTER_OTLP_ENDPOINT` sets the OpenTelemetry export target (default `http://jaeger:4317`).
+- `OTEL_EXPORTER_OTLP_ENDPOINT` has no effect: no exporter is built in.
 - `NRF_METRICS_PORT` (default `9090`) and `NEXTGCORE_METRICS_BIND` (default `127.0.0.1`, #837) place the Prometheus `/metrics` endpoint (#1334; families in the Observability chapter). The Kind manifests reach it through the `nrf-metrics` ClusterIP Service; the `nrf` SBI Service is ClusterIP too (#1365), so no node port is opened for either.
 
 ## Honesty notes
@@ -187,6 +197,7 @@ copies, and the queues. `nrf_status_notifications_dropped_total` counts what a s
   - **k8s/ (and deploy/eks/, which builds on it):** a static entry in `k8s/manifests/configmap.yaml` for the AMF of `amf.yaml` (999/70, region 2, set 1) and its `NEXTGCORE_AMF_INSTANCE_ID` (`6b1d7e3c-0000-4000-8000-000000000af0`). Change it with the AMF's GUAMI or ID. Demo overlays that replace `nrf.yaml` have no allowlist and run `dev`.
   - The entry names the AMF's instance, so another AMF cannot claim its set. No other NF of these stacks sends an `nfSetIdList`, so none needs an entry. If you add one that does (an SMF or PCF set, for example), list its set too: once an allowlist is present, an unlisted `nfSetIdList` claim is refused.
   - The nrfd test `the_helm_chart_provisions_its_amf_for_its_amf_set_2052` (and its k8s twin) parses both renders through nrfd's own parser and checks, under the production profile, that the AMF's `guamiList` is admitted. `backupInfoAmfFailure` and `backupInfoAmfRemoval` are not checked, since there an AMF names the GUAMIs it backs up. Profiles restored from the state file are not re-checked.
+- **MBS (feature Query-MBS, #3629).** A discovery of an MB-SMF with `mbs-session-id-list` finds those that have one of the sessions: by a TMGI in their `tmgiRangeList`, or by the TMGI or the SSM of an entry in their `mbsSessionList`. With `tai` the MB-SMF has to serve it, or for a listed session with MBS service areas one of these areas. `area-session-id` picks one area of a listed session. When none has the session the answer is empty. An MB-SMF that registers neither attribute has no session, and is found only without the parameter. A discovery of an MB-UPF with `mbsmf-serving-area` finds those that serve this area, or any. A value that is not valid is refused with `400 INVALID_QUERY_PARAM`.
 - **Requests through an SCP or a SEPP.** An SCP and a SEPP must add themselves to `Via` on each request they relay (TS 29.500 Table 5.2.2.2-1); scpd and seppd do. A request with the certificate of an SCP or a SEPP and a `Via` header is one that it relays, whatever the header says. Without `Via` it is a request of the SCP or the SEPP itself: its registration and heartbeat, its own tokens and subscriptions, and, for an SCP, delegated discovery.
   - NFs register, update and deregister at the NRF directly. A relayed NFRegister, NFUpdate or NFDeregister is refused `400 INVALID_CLIENT`.
   - A relayed access token request needs the consumer's client credentials assertion (TS 33.501 §13.3.8), over the certificate of an SCP.

@@ -6,6 +6,7 @@ use crate::access::{domain_patterns, Access, Consumer};
 use crate::json_limits::{
     json_bytes, json_depth, MAX_PATCH_OPERATIONS, MAX_PROFILE_BYTES, MAX_PROFILE_DEPTH,
 };
+use crate::mbs_sessions::MbsQuery;
 use crate::nf_sm::{nrf_nf_fsm_fini, nrf_nf_fsm_init, NfSmContext, NfState};
 use crate::saver::Saver;
 use crate::selection::{
@@ -17,7 +18,8 @@ use crate::serving_area::{
 use crate::timer::deadline_after;
 use nextgcore_sbi::service_list::{self, services_of, set_services};
 use nextgcore_sbi::subscriber::{
-    range_lists, subscriber_infos, too_many_range_patterns, Subscriber, MAX_RANGE_PATTERN_LEN,
+    group_without_ranges, range_lists, subscriber_infos, too_many_range_patterns, Subscriber,
+    GPSI_RANGES, MAX_RANGE_PATTERN_LEN, SUPI_RANGES,
 };
 pub use nextgcore_sbi::subscriber::{range_pattern, MAX_RANGE_PATTERNS_PER_PROFILE};
 use serde::Deserialize;
@@ -2224,6 +2226,11 @@ pub struct DiscoveryQuery {
     pub supi: Option<String>,
     /// gpsi — as `supi`, matched against `gpsiRanges`.
     pub gpsi: Option<String>,
+    /// The NF group of the `supi` for the target NF type, once it is known
+    /// ([`crate::subscriber_groups`]).
+    pub supi_group: Option<String>,
+    /// As `supi_group`, of the `gpsi`.
+    pub gpsi_group: Option<String>,
     /// routing-indicator — matched against the profile's `routingIndicators`.
     pub routing_indicator: Option<String>,
     /// data-set: the `DataSetId` that the UDR must support.
@@ -2237,6 +2244,8 @@ pub struct DiscoveryQuery {
     /// Whether requester-features have "Service-Map" (TS 29.510 Table 6.2.9-1): the
     /// answer then has the services as the map `nfServiceList`.
     pub service_map: bool,
+    /// mbs-session-id-list, area-session-id and mbsmf-serving-area (#3629).
+    pub mbs: MbsQuery,
     /// What is known of the requester beside its NF type, for the `allowedXXX` lists.
     pub consumer: Consumer,
 }
@@ -2422,7 +2431,15 @@ fn identity_matches(info: &serde_json::Value, query: &DiscoveryQuery) -> bool {
         data_set: query.data_set.as_deref(),
     };
     let group = info.get("groupId").and_then(|v| v.as_str());
+    // A profile without ranges has the subscribers of its group (#3528).
+    let is_of_group = |known: &Option<String>, ranges| {
+        let of = group_without_ranges(info, ranges);
+        of.zip(known.as_deref())
+            .is_none_or(|(of, known)| of == known)
+    };
     subscriber.is_in(info)
+        && is_of_group(&query.supi_group, SUPI_RANGES)
+        && is_of_group(&query.gpsi_group, GPSI_RANGES)
         && (query.group_id_list.is_empty()
             || group.is_none_or(|group| query.group_id_list.iter().any(|g| g == group)))
 }
@@ -2519,9 +2536,13 @@ fn profile_matches<'a>(
         return None;
     }
     let access_type = query.access_type.as_deref();
+    let nf_type = doc["nfType"].as_str().unwrap_or_default();
     let serves_ue = |info: &serde_json::Value| {
-        tai.is_none_or(|tai| serves_tai(info, tai)) && serves_access(info, access_type)
+        query.mbs.is_served(nf_type, info, tai) && serves_access(info, access_type)
     };
+    if !query.mbs.is_for(doc) {
+        return None;
+    }
     if !profile_serves(doc, serves_ue) {
         return None;
     }

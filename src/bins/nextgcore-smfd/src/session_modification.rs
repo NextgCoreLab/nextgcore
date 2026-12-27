@@ -310,6 +310,12 @@ impl AnsweredModification {
 /// changed since is still to be sent.
 pub(crate) fn confirmed_by_ue(sm_context_ref: &str, answered: &AnsweredModification) {
     let settled = answered.settled();
+    // #2664: one that the UE asked for has its PTI.
+    let asked_for = policy::parse_n1_sm_header(&answered.command).is_some_and(|h| h.pti != 0);
+    let binding = lookup_policy_binding(sm_context_ref);
+    if asked_for && binding.is_some_and(|b| b.first_ue_modification_pending) {
+        update_binding(sm_context_ref, |b| b.first_ue_modification_pending = false);
+    }
     if lookup_policy_binding(sm_context_ref).is_none_or(|b| b.qos_unsynced.is_empty()) {
         return;
     }

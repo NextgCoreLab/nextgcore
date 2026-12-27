@@ -117,7 +117,7 @@ nextgcore/
 │   │   ├── nextgcore-core/        # Core types, state store
 │   │   ├── nextgcore-sbi/         # HTTP/2 SBI client + server, OAuth2, TLS
 │   │   ├── nextgcore-crypt/       # 5G cryptography (SUCI, AKA, PQC)
-│   │   ├── nextgcore-metrics/     # Prometheus + OpenTelemetry
+│   │   ├── nextgcore-metrics/     # Prometheus metrics
 │   │   ├── nextgcore-*-gen/       # NGAP, S1AP, NRPPa, LPP, NR RRC, LTE RRC codecs generated from the 3GPP ASN.1
 │   │   └── ...
 │   ├── tests/               # Mock-based flow tests

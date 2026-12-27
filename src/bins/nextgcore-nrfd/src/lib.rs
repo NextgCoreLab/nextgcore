@@ -12,6 +12,7 @@ pub mod cca_time;
 pub mod context;
 pub mod event;
 pub mod json_limits;
+pub mod mbs_sessions;
 pub mod metrics;
 pub mod nf_sm;
 pub mod nnrf_build;
@@ -24,6 +25,7 @@ pub mod sbi_path;
 pub mod searches;
 pub mod selection;
 pub mod serving_area;
+pub mod subscriber_groups;
 pub mod timer;
 pub mod token_refusal_log;
 

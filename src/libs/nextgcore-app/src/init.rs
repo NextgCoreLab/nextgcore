@@ -381,11 +381,10 @@ pub fn nextgcore_app_config_read(file: &str) -> Result<NextgcoreYamlDocument, In
 ///
 /// Consolidates the three lines that appear verbatim in every NF `main`:
 /// 1. `env_logger` initialisation (respects `RUST_LOG`; falls back to `log_level`).
-/// 2. OpenTelemetry / OTLP tracing setup (no-op when the collector is absent).
+/// 2. The log line that no OpenTelemetry exporter is built in.
 /// 3. `ctrlc` / SIGTERM signal handler that sets `shutdown` to `true`.
 ///
 /// # Arguments
-/// * `service_name` — value of `env!("CARGO_PKG_NAME")` from the calling binary.
 /// * `log_level`    — default log level string (e.g. `"info"`).
 /// * `shutdown`     — shared `AtomicBool`; the signal handler stores `true` here.
 ///
@@ -398,10 +397,9 @@ pub fn nextgcore_app_config_read(file: &str) -> Result<NextgcoreYamlDocument, In
 /// use nextgcore_app::init::nf_common_init;
 ///
 /// let shutdown = Arc::new(AtomicBool::new(false));
-/// nf_common_init("my-nf", "info", shutdown.clone()).expect("init failed");
+/// nf_common_init("info", shutdown.clone()).expect("init failed");
 /// ```
 pub fn nf_common_init(
-    service_name: &str,
     log_level: &str,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), InitError> {
@@ -409,12 +407,8 @@ pub fn nf_common_init(
     //    (the shared NF behaviour, #691).
     nextgcore_core::log::nf_log_builder(log_level).init();
 
-    // 2. OpenTelemetry — best-effort; failures are logged but not fatal.
-    let otel_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .unwrap_or_else(|_| "http://jaeger:4317".to_string());
-    let _ = nextgcore_metrics::otel::init_otel(
-        nextgcore_metrics::otel::OtelConfig::new(service_name).with_endpoint(otel_endpoint),
-    );
+    // 2. Say that no OpenTelemetry exporter is built in (#2932).
+    nextgcore_metrics::otel::log_otel_state();
 
     // 3. Signal handler — graceful shutdown on Ctrl-C / SIGTERM.
     ctrlc::set_handler(move || {

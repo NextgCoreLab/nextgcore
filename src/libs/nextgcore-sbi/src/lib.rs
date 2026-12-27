@@ -90,6 +90,7 @@ pub mod sweep; // one bounded per-peer sweep for refresh/renew/release passes (#
 pub mod test_support; // Shared test helpers (NOT cfg(test): other crates' tests use it)
 pub mod throttle; // less traffic to a producer that answers 503 or 429 (#2922)
 pub mod tls;
+pub mod trace_context; // one trace ID for the requests of one procedure (#2932)
 pub mod types; // Event-driven pub-sub (B6.1)
 pub mod ue_containers; // the SOR and UPU containers, shared by ausfd and amfd (#3494)
 pub mod uri_encode; // Percent-encoding for URI queries and form bodies (issue #101)
@@ -99,6 +100,7 @@ pub mod client;
 pub mod client_cache; // at most so many clients, the least used one dropped (#2921)
 mod conn_end; // how an HTTP/2 connection's end is logged (#1338)
 pub mod conn_limits; // time-outs and connection limits of the SBI listener (#2911)
+pub mod failed_accepts; // at most one WARN per client and minute (#3151)
 pub mod selection; // producers by priority and capacity (#2919)
 pub mod server;
 pub mod service_list;
