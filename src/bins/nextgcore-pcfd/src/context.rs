@@ -743,6 +743,9 @@ pub struct PcfSess {
     /// older snapshots.
     #[serde(default)]
     pub ip_domain: Option<String>,
+    /// #3563: the networks behind the UE. `#[serde(default)]` for older snapshots.
+    #[serde(default)]
+    pub framed_routes: crate::framed_routes::FramedRoutes,
     /// #1541: the QoS constraints of the VPLMN in home-routed roaming
     /// (`vplmnQos`, TS 29.512 VPLMN-QoS-Control), last reported by the SMF;
     /// `None` when none apply. Only held when the feature was negotiated.
@@ -851,6 +854,7 @@ impl PcfSess {
             authorised_session_data: None,
             demo_ambr_cap: None,
             ip_domain: None,
+            framed_routes: Default::default(),
             vplmn_qos: None,
         }
     }

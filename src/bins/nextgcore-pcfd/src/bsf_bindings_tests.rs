@@ -132,6 +132,43 @@ fn the_patch_says_all_the_session_has_2869() {
     assert_eq!(one["ipv6Prefix"], "2001:db8:7::/64");
 }
 
+/// #3563: the BSF finds the UE of an address behind it by the framed routes of the binding. A
+/// PcfBindingPatch has no attribute for them (TS 29.521 Table 5.6.2.3-1).
+#[test]
+fn the_registration_has_the_framed_routes_3563() {
+    let info = PcfSelfInfo {
+        sbi_addr: "10.45.0.10".to_string(),
+        sbi_port: 7777,
+        fqdn: None,
+        nf_instance_id: "pcf-3563".to_string(),
+    };
+    let mut sess = PcfSess::new(1, 1, 5);
+    sess.framed_routes.ipv4 = vec!["192.168.1.0/24".to_string()];
+    let binding = |sess: &PcfSess| {
+        let ue = UeAddresses::of(sess);
+        build_pcf_binding_body(Some(&info), "imsi-1", "internet", 1, None, &ue)
+    };
+    let without_an_address = binding(&sess);
+    assert!(without_an_address.get("ipv4FrameRouteList").is_none());
+    sess.set_ipv4addr("10.45.0.7");
+    let b = binding(&sess);
+    assert_eq!(
+        b["ipv4FrameRouteList"],
+        serde_json::json!(["192.168.1.0/24"])
+    );
+    assert!(b.get("ipv6FrameRouteList").is_none(), "1..N");
+    sess.framed_routes.ipv6 = vec!["2001:db8:a::/48".to_string()];
+    let b = binding(&sess);
+    assert_eq!(
+        b["ipv6FrameRouteList"],
+        serde_json::json!(["2001:db8:a::/48"])
+    );
+    let patch = build_pcf_binding_patch(&info, &UeAddresses::of(&sess));
+    for list in ["ipv4FrameRouteList", "ipv6FrameRouteList"] {
+        assert!(patch.get(list).is_none(), "{list}");
+    }
+}
+
 #[test]
 fn the_mac_addresses_of_a_session_are_bounded_and_checked_2869() {
     let mut sess = PcfSess::new(1, 1, 5);

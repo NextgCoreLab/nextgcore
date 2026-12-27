@@ -32,6 +32,7 @@ pub mod emergency_dnn;
 pub mod eth_flow; // #3545: the flows of an AF as the PCC rules have them
 pub mod event;
 pub mod event_queue; // #2868: reports of policy control events, sent by a task per subscription
+pub mod framed_routes; // #3563: the networks behind the UE of a session
 /// nextgsim#798: the geofence Session-AMBR policy (demo-only).
 #[cfg(feature = "demo-d442f-geofence-policy")]
 pub mod geofence_policy;

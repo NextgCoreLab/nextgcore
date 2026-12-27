@@ -1652,6 +1652,8 @@ pub struct PolicyBinding {
     /// #3509: what an Ethernet session has beyond the others. `None` for an IP session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ethernet: Option<crate::ethernet::Session>,
+    /// #3563: the networks behind the UE.
+    pub framed_routes: crate::framed_routes::Held,
     pub dnn: String,
     /// QFI of the default QoS flow
     pub qfi: u8,
@@ -2094,6 +2096,7 @@ impl PolicyBinding {
             ue_ipv6: None,
             router: None,
             ethernet: None,
+            framed_routes: Default::default(),
             dnn: String::new(),
             qfi: 0,
             five_qi: 0,

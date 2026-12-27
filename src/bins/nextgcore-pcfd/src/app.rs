@@ -3687,6 +3687,15 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
         .get("ipv6AddressPrefix")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let framed_routes = match crate::framed_routes::FramedRoutes::of(&policy_data) {
+        Ok(routes) => routes,
+        Err(list) => {
+            return send_bad_request(
+                &format!("{list} is no list of IP prefixes"),
+                Some("OPTIONAL_IE_INCORRECT"),
+            )
+        }
+    };
     // TS 29.512 §5.6.2.3 `SmPolicyContextData.subsSessAmbr` — the subscribed
     // session-AMBR, which the SMF is the only NF that holds (#310). Read here because
     // it is the PCF's ONLY input for it: `SmPolicyDnnData`, the UDR's policy-data
@@ -3801,6 +3810,7 @@ pub async fn handle_sm_policy_create(request: &SbiRequest) -> SbiResponse {
                     log::warn!("SM policy create: unparseable ipv6AddressPrefix {prefix}");
                 }
             }
+            sess.framed_routes = framed_routes.clone();
             // Baseline for TS 29.523 `AC_TY_CH`: without recording the access type
             // the session was created on, the first update carrying an accessType
             // has nothing to compare against and would either report a change that
@@ -4124,6 +4134,9 @@ pub async fn handle_sm_policy_get(sm_policy_id: &str, request: &SbiRequest) -> S
             ];
             for (member, value) in more.into_iter().filter(|(_, v)| !v.is_null()) {
                 context_data.insert(member.to_string(), value);
+            }
+            for (member, routes) in sess.framed_routes.members() {
+                context_data.insert(member.to_string(), serde_json::json!(routes));
             }
             SbiResponse::with_status(200)
                 .with_json_body(&serde_json::json!({
@@ -6352,6 +6365,8 @@ struct BindingKeys<'a> {
 ///   contains the IPv6 address. One scan of the session list: the IPv4 index has
 ///   one slot per address, so it cannot answer for a private IPv4 two sessions
 ///   share.
+/// - One in a framed route of a session selects it too (#3563, TS 29.513 §6.2 NOTE 2), unless
+///   another session holds the address itself or has a longer route to it.
 /// - `sliceInfo`, `supi` and `dnn` must match (DNN as received, NOTE 2 of Table
 ///   5.6.2.36-1, against the DNN or full DNN, ignoring ASCII case, TS 23.003
 ///   §9.1). Filtered inside the scan, so only matching sessions are cloned.
@@ -6382,15 +6397,7 @@ fn binding_candidates(
         None => None,
     };
     let mut candidates = context.sess_find_all(|sess| {
-        let address_matches = match &keys.address {
-            BindingAddress::V4(ip) => sess.ipv4addr_string.is_some() && sess.ipv4addr == *ip,
-            BindingAddress::V6(ip) => sess.ipv6prefix.is_some_and(|(len, prefix)| {
-                crate::context::ipv6_prefix_contains(&prefix, len, ip)
-            }),
-            BindingAddress::Mac(mac) => sess.ue_macs.contains(mac),
-            BindingAddress::None => true,
-        };
-        address_matches
+        nearness(sess, &keys.address).is_some()
             && keys.slice.as_ref().is_none_or(|s| sess.s_nssai == *s)
             && ue_sm_id.is_none_or(|id| sess.pcf_ue_sm_id == id)
             && keys.dnn.is_none_or(|dnn| {
@@ -6419,7 +6426,35 @@ fn binding_candidates(
             candidates.retain(|s| s.ip_domain.is_none());
         }
     }
+    let nearest = candidates
+        .iter()
+        .filter_map(|s| nearness(s, &keys.address))
+        .max();
+    candidates.retain(|s| nearness(s, &keys.address) == nearest);
     Ok(candidates)
+}
+
+/// How `sess` has `address`: as its own, which counts most, or in a framed route of this length.
+fn nearness(sess: &PcfSess, address: &BindingAddress) -> Option<u8> {
+    let (is_own, route) = match address {
+        BindingAddress::V4(ip) => (
+            sess.ipv4addr_string.is_some() && sess.ipv4addr == *ip,
+            sess.framed_routes.longest_v4(*ip),
+        ),
+        BindingAddress::V6(ip) => (
+            sess.ipv6prefix.is_some_and(|(len, prefix)| {
+                crate::context::ipv6_prefix_contains(&prefix, len, ip)
+            }),
+            sess.framed_routes.longest_v6(*ip),
+        ),
+        BindingAddress::Mac(mac) => (sess.ue_macs.contains(mac), None),
+        BindingAddress::None => (true, None),
+    };
+    if is_own {
+        Some(u8::MAX)
+    } else {
+        route
+    }
 }
 
 /// #1583: why [`binding_candidates`] found nothing for a SUPI it does not know.
@@ -13151,6 +13186,71 @@ mod tests {
             .and_then(|app| pcf_self().read().ok()?.sess_find_by_id(app.sess_id))
             .map(|sess| sess.sm_policy_id);
         (resp.status, bound, cause)
+    }
+
+    /// #3563, TS 29.513 §6.2 NOTE 2: an AF can name a host behind the UE. The UE whose own
+    /// address it is comes first, then the one with the longest route.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // the guard of the process-global PCF context
+    async fn an_af_session_binds_by_a_framed_route_3563() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let create = |n: u8, ip: &str, routes: serde_json::Value| {
+            let extra = serde_json::json!({
+                "ipv4Address": ip,
+                "ipv4FrameRouteList": routes,
+                "ipv6FrameRouteList": [format!("2001:db8:a{n}::/48")],
+            });
+            let supi = format!("imsi-00101000003563{n}");
+            async move { sm_create_1527(&supi, 1, 9, extra).await }
+        };
+        let wide = create(1, "10.163.3.1", serde_json::json!(["172.21.0.0/16"])).await;
+        let long = create(2, "10.163.3.2", serde_json::json!(["172.21.5.0/24"])).await;
+        let own = create(3, "172.21.5.9", serde_json::json!(["172.22.0.0/16"])).await;
+        let also = create(4, "10.163.3.4", serde_json::json!(["172.22.0.0/16"])).await;
+        let any = serde_json::json!({});
+        for (ip, session) in [
+            ("172.21.4.1", Some(&wide)),
+            ("172.21.5.1", Some(&long)),
+            ("172.21.5.9", Some(&own)),
+            ("10.163.3.2", Some(&long)),
+            ("172.22.0.1", None),
+            ("172.23.0.1", None),
+        ] {
+            let (status, bound, _) = af_bind_1583(ip, any.clone()).await;
+            let expected = if session.is_some() { 201 } else { 500 };
+            assert_eq!((status, bound.as_ref()), (expected, session), "{ip}");
+        }
+        // What else the AF says has to match too.
+        let supi = serde_json::json!({ "supi": "imsi-001010000035634" });
+        let (status, bound, _) = af_bind_1583("172.22.0.1", supi.clone()).await;
+        assert_eq!((status, bound), (201, Some(also.clone())));
+        assert_eq!(af_bind_1583("172.21.4.1", supi).await.0, 500);
+        let mut by_v6 = af_create_body(
+            "http://127.0.0.1:9/af-notif/3563",
+            ("ueIpv6", "2001:db8:a4:7::9"),
+        );
+        by_v6["suppFeat"] = "0".into();
+        let uri = "/npcf-policyauthorization/v1/app-sessions";
+        let resp = pcf_sbi_request_handler(make_request("POST", uri, Some(by_v6))).await;
+        assert_eq!(resp.status, 201);
+
+        let uri = format!("/npcf-smpolicycontrol/v1/sm-policies/{also}");
+        let got = pcf_sbi_request_handler(make_request("GET", &uri, None)).await;
+        let got: serde_json::Value =
+            serde_json::from_str(got.http.content.as_deref().unwrap()).unwrap();
+        let list = &got["context"]["ipv4FrameRouteList"];
+        assert_eq!(list, &serde_json::json!(["172.22.0.0/16"]));
+
+        let mut wrong = full_create_body("imsi-001010000035635", 1);
+        wrong["ipv6FrameRouteList"] = serde_json::json!(["172.21.0.0/16"]);
+        let uri = "/npcf-smpolicycontrol/v1/sm-policies";
+        let refused = pcf_sbi_request_handler(make_request("POST", uri, Some(wrong))).await;
+        assert_eq!(refused.status, 400);
+        let cause = problem_cause_of(&refused).unwrap();
+        assert_eq!(cause, "OPTIONAL_IE_INCORRECT");
     }
 
     /// #1583: TS 29.514 §4.2.2.2 NOTE 4/5/7 and TS 29.512 NOTE 11. Two sessions share

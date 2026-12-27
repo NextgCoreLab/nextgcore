@@ -552,6 +552,22 @@ A subscriber can have an IPv4 address, an IPv6 prefix, or both, for a DNN and sl
 - A changed address is used from the next session on; the log says so.
 - An address that cannot be read, such as an `ipv6Prefix` that is no /64, refuses the session.
 
+### Framed routes
+
+A subscriber can have networks behind the UE, such as a branch office behind a router with a SIM: `ipv4FrameRouteList` and `ipv6FrameRouteList` of the UDM's session management data (#3563, TS 23.501 §5.6.14). With the `udrd` of this project they are `ipv4_framed_routes` and `ipv6_framed_routes` of the session in the [subscriber's document](./udr.md). The SMF needs no setting for them. It gives them to the [UPF](./upf.md#framed-routes), and to the PCF, which tells the BSF.
+
+- An IPv4 session has the IPv4 routes, an IPv6 session the IPv6 routes, an IPv4v6 session both, and an Ethernet session none.
+- Only a UPF that announces `FRRT` gets them. With several UPFs the session goes to one of those. The `upfd` of this project has it since the same release.
+- **A session does not fail because of a route.** It is set up without the ones it cannot have, with a warning that names the session, and `smf_framed_routes_not_applied_total` counts them by `reason`:
+  - `unusable`: the entry is no prefix;
+  - `pool`: the route has addresses of a subnet of `smf.session`, of any DNN, unless it is inside that subnet and the UE's own address is in it;
+  - `taken`: a session of another subscriber has the same route;
+  - `upf`: no UPF for the session announces `FRRT`;
+  - `refused`: the UPF refused one of them, and the session has none. The UPF's documentation has the reasons.
+- **A new session of the same subscriber takes the routes over.** The older session with one of them is released first, with 5GSM cause #36.
+- **A change of the routes in the subscription** releases the session with 5GSM cause #39, so that the UE establishes it again and gets the new ones.
+- A PDN connection that starts in EPS has no framed routes, also after its move to 5GS, until the session is established again there. The same is true for a session from the state file of an older SMF.
+
 ## Served slices (`smf.served_slices`)
 
 The slices and DNNs that the SMF registers with the NRF as its `smfInfo` (TS 29.510 §6.1.6.2.12). An AMF gives the SMF new PDU sessions of these only (TS 23.501 §6.3.2, #2813). The SMF itself refuses nothing because of this list.

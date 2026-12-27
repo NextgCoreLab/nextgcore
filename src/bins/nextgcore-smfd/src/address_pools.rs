@@ -270,6 +270,12 @@ impl Ipv4Pools {
         self.strays.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn subnets(&self) -> impl Iterator<Item = (Ipv4Addr, u8)> + '_ {
+        self.pools
+            .iter()
+            .map(|(entry, _)| (entry.net, entry.prefix))
+    }
+
     fn pool_of(&self, addr: Ipv4Addr) -> Option<&Ipv4Pool> {
         self.pools
             .iter()

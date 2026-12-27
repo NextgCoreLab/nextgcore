@@ -180,6 +180,10 @@ impl Ipv6Pools {
         }
     }
 
+    pub fn subnets(&self) -> impl Iterator<Item = (Ipv6Addr, u8)> + '_ {
+        self.pools.iter().map(|p| (prefix(p.first), p.len))
+    }
+
     fn table(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }

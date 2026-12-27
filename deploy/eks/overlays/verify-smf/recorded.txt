@@ -46,7 +46,7 @@ events now once=1 once_after=404 at_once=PDU_SES_EST-5,PDU_SES_EST-5 before_expi
 events before create=0.0 create_with_silent_consumer=9.0 heard=EST-2,EST-3,REL-3
 events before once=3 once_after=200 at_once= before_expiry=2 after_expiry=1 short_after=200
 subscription now subscribed=201/EST-ACCEPT ambr=30Mbps/60Mbps
-subscription now dnn=403/EST-REJECT-27 type=403/EST-REJECT-51
+subscription now dnn=403/EST-REJECT-27 type=403/EST-REJECT-28
 subscription now silent=500/EST-REJECT-38 again=201/EST-ACCEPT
 subscription now notified=204 session=200 upf=2
 subscription now sessions=2 registrations=2
@@ -62,7 +62,7 @@ dns-delete before created=1/0
 dns-delete before release=204 deletes=0/1
 dns-delete before again=0/1
 admission now internet=10.45.0.2 ims=10.46.0.2 other=403/EST-REJECT-27
-admission now barred=204 commands=REL-COMMAND-8,REL-COMMAND-8 upf=0 create=403/EST-REJECT-8
+admission now barred=204 commands=none upf=2 create=403/EST-REJECT-8
 admission now unbarred=201/EST-ACCEPT
 admission before internet=10.45.0.2 ims=10.45.0.3 other=201/EST-ACCEPT
 admission before barred=204 commands= upf=3 create=201/EST-ACCEPT
@@ -264,3 +264,15 @@ charging-online now create_asks=yes quotas=0,5000
 charging-online now used=10:5000:QUOTA_EXHAUSTED:ONLINE_CHARGING asks=yes quotas=0,5000,0
 charging-online before create_asks=none quotas=none
 charging-online before used=none asks=none quotas=none
+framed-routes now answer=201/EST-ACCEPT uplink=203.0.113.0/24 downlink=203.0.113.0/24 pcf=203.0.113.0/24 of_a_pool=1
+framed-routes now other_ue=1 answer=201/EST-ACCEPT uplink=none downlink=none pcf=none taken=1
+framed-routes now second=1 answer=201/EST-ACCEPT uplink=203.0.113.0/24 downlink=203.0.113.0/24 pcf=203.0.113.0/24
+framed-routes now older=1 n1=REL-COMMAND-36 cause=36 upf=no
+framed-routes now changed=204 n1=REL-COMMAND-39 cause=39 upf=no
+framed-routes now refused=1 answer=201/EST-ACCEPT uplink=none downlink=none pcf=198.51.100.0/24 left=1
+framed-routes before answer=201/EST-ACCEPT uplink=none downlink=none pcf=none of_a_pool=none
+framed-routes before other_ue=1 answer=201/EST-ACCEPT uplink=none downlink=none pcf=none taken=none
+framed-routes before second=1 answer=201/EST-ACCEPT uplink=none downlink=none pcf=none
+framed-routes before older=1 n1=none cause=none upf=yes
+framed-routes before changed=204 n1=none cause=none upf=yes
+framed-routes before refused=1 answer=201/EST-ACCEPT uplink=none downlink=none pcf=none left=none
