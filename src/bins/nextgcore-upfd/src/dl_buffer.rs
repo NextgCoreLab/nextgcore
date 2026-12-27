@@ -1,9 +1,11 @@
 //! The downlink packets buffered under BUFF FARs (TS 29.244 §5.2.3.1), of every
-//! session, under one lock.
+//! session, under one lock; and the uplink ones that wait for a quota (§5.32.2).
 //!
 //! A lock of this module is taken last: nothing here takes one of the data plane's.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::os::unix::io::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -12,10 +14,20 @@ use std::time::{Duration, Instant};
 /// §5.2.3.1, #2750).
 pub type Flow = (u32, Option<u8>);
 
+/// Where an uplink packet came from and goes to (#3626).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Uplink {
+    /// The sender of the G-PDU.
+    pub from: SocketAddr,
+    pub tun_fd: RawFd,
+}
+
 struct Packet {
+    /// The whole G-PDU, of an uplink packet.
     data: Arc<[u8]>,
     flow: Flow,
     since: Instant,
+    uplink: Option<Uplink>,
 }
 
 /// Extended buffering of a session, as the CP function wants it (#3241, TS 29.244
@@ -192,6 +204,29 @@ impl DlBuffers {
     /// Buffer `pkt` of `flow` in session `seid`, which may hold `capacity` packets, or fewer
     /// if [`Extension::count`] says so.
     pub fn push(&self, seid: u64, flow: Flow, pkt: &[u8], capacity: usize, now: Instant) -> Pushed {
+        self.insert(seid, flow, (pkt, None), capacity, now)
+    }
+
+    /// The same for the G-PDU of an uplink packet: under the same limits, and never reported.
+    pub fn push_uplink(
+        &self,
+        seid: u64,
+        far_id: u32,
+        (gpdu, uplink): (&[u8], Uplink),
+        capacity: usize,
+        now: Instant,
+    ) -> Pushed {
+        self.insert(seid, (far_id, None), (gpdu, Some(uplink)), capacity, now)
+    }
+
+    fn insert(
+        &self,
+        seid: u64,
+        flow: Flow,
+        (pkt, uplink): (&[u8], Option<Uplink>),
+        capacity: usize,
+        now: Instant,
+    ) -> Pushed {
         let mut inner = self.lock();
         let held = inner.sessions.get(&seid).map_or(0, |s| s.packets.len());
         let bytes = cost(pkt);
@@ -220,8 +255,13 @@ impl DlBuffers {
         }
         let session = inner.sessions.entry(seid).or_default();
         let data = pkt.into();
-        let since = now;
-        session.packets.insert(seq, Packet { data, flow, since });
+        let packet = Packet {
+            data,
+            flow,
+            since: now,
+            uplink,
+        };
+        session.packets.insert(seq, packet);
         session.flows.entry(flow).or_default().packets += 1;
         Pushed::Buffered { evicted }
     }
@@ -411,15 +451,41 @@ impl DlBuffers {
         }
     }
 
-    /// The packets of `seid` with their numbers, oldest first.
+    /// The downlink packets of `seid` with their numbers, oldest first.
     pub fn peek(&self, seid: u64) -> Vec<(u64, Arc<[u8]>)> {
         let inner = self.lock();
         let packets = inner.sessions.get(&seid).map(|s| &s.packets);
         packets
             .into_iter()
             .flatten()
+            .filter(|(_, p)| p.uplink.is_none())
             .map(|(seq, p)| (*seq, p.data.clone()))
             .collect()
+    }
+
+    /// The uplink packets of `seid` with their numbers, oldest first.
+    pub fn peek_uplink(&self, seid: u64) -> Vec<(u64, Arc<[u8]>, Uplink)> {
+        let inner = self.lock();
+        let packets = inner.sessions.get(&seid).map(|s| &s.packets);
+        packets
+            .into_iter()
+            .flatten()
+            .filter_map(|(seq, p)| Some((*seq, p.data.clone(), p.uplink?)))
+            .collect()
+    }
+
+    /// Discard the uplink packets of all sessions: how many there were.
+    pub fn clear_uplink(&self) -> usize {
+        let mut inner = self.lock();
+        let of = |(seid, s): (&u64, &SessionBuffer)| {
+            let uplink = s.packets.iter().filter(|(_, p)| p.uplink.is_some());
+            uplink.map(|(seq, _)| (*seid, *seq)).collect::<Vec<_>>()
+        };
+        let all: Vec<_> = inner.sessions.iter().flat_map(of).collect();
+        for (seid, seq) in &all {
+            inner.remove(*seid, *seq);
+        }
+        all.len()
     }
 
     /// Take packet `seq` of `seid` out, for the one caller that gets `true`.
@@ -455,6 +521,28 @@ mod tests {
     const A: Flow = (2, Some(1));
     const B: Flow = (2, Some(5));
     const OTHER_FAR: Flow = (3, Some(1));
+
+    /// #3626: the uplink packets are kept beside the others and leave without them, when the
+    /// forwarding ends.
+    #[test]
+    fn uplink_packets_are_told_apart_3626() {
+        let b = DlBuffers::default();
+        let now = Instant::now();
+        let from = "192.0.2.1:2152".parse().unwrap();
+        let to = Uplink { from, tun_fd: 7 };
+        b.push(1, A, &[1], 8, now);
+        for seid in [1, 2] {
+            b.push_uplink(seid, 20, (&[2], to), 8, now);
+        }
+        assert_eq!(b.peek(1).len(), 1);
+        let [(_, data, uplink)] = &b.peek_uplink(1)[..] else {
+            panic!("one uplink packet");
+        };
+        assert_eq!((&data[..], *uplink), (&[2][..], to));
+        assert_eq!(b.clear_uplink(), 2);
+        assert_eq!((b.len(1), b.len(2)), (1, 0));
+        assert_eq!(b.bytes(), 1 + PACKET_OVERHEAD);
+    }
 
     #[test]
     fn packets_are_kept_in_order_and_taken_once() {
