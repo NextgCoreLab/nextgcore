@@ -1247,7 +1247,7 @@ pub struct SmContextCreateResponse {
     /// #2385: the 201's `3gpp-Sbi-Binding`, the context's Binding Indication (TS
     /// 29.500 §6.12.2).
     pub binding: Option<String>,
-    /// #3628: the SMF has the AMF-RESYNCHED feature ([`takes_amf_resynched`]).
+    /// #3628: the SMF has the AMF-RESYNCHED feature.
     pub amf_resynched: bool,
 }
 
@@ -2752,7 +2752,7 @@ where
 /// rather than to the AMF that failed (TS 23.501 §5.21.2.3: the new AMF updates the
 /// peers).
 ///
-/// Whether the SMF has the AMF-RESYNCHED feature ([`takes_amf_resynched`]).
+/// Whether the SMF has the AMF-RESYNCHED feature.
 pub async fn call_smf_update_serving_amf(
     smf: &DialledSmf,
     sm_context_ref: &str,
@@ -7206,7 +7206,7 @@ pub struct EpsHandoverCreated {
     pub api_root: Option<SmContextApiRoot>,
     /// #2385: the 201's `3gpp-Sbi-Binding` ([`SmContextCreateResponse::binding`]).
     pub binding: Option<String>,
-    /// #3628: the SMF has the AMF-RESYNCHED feature ([`takes_amf_resynched`]).
+    /// #3628: the SMF has the AMF-RESYNCHED feature.
     pub amf_resynched: bool,
 }
 

@@ -56566,6 +56566,7 @@ mod eps_to_5gs_tests {
                                     "pduSessionId": 5,
                                     "sNssai": { "sst": 1, "sd": "000001" },
                                     "hoState": "PREPARING",
+                                    "supportedFeatures": body["supportedFeatures"],
                                     "n2SmInfo": { "contentId": "n2SmInfo" },
                                     "n2SmInfoType": "PDU_RES_SETUP_REQ",
                                     "allocatedEbiList": [{ "epsBearerId": 5,
@@ -56794,6 +56795,7 @@ mod eps_to_5gs_tests {
                 endpoint: ("127.0.0.1".to_string(), pgw_port),
                 instance: Some("smf-2375-pgw".to_string()),
                 shared: false,
+                amf_resynched: true,
                 ..Default::default()
             }),
             "the session's SMF: where it was created, and the instance its 201 names"
