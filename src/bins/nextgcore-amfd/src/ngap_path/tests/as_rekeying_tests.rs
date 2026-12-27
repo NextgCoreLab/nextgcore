@@ -561,6 +561,7 @@ async fn a_handover_request_brings_the_key_of_a_new_kamf_3469() {
                             crate::ngap_types::CauseRadioNetwork::CellNotAvailable,
                         ),
                         criticality_diagnostics: None,
+                        failure_container: None,
                     });
                 let handled = server.handle_handover_failure(NEW_GNB, &failure).await;
                 handled.expect("handled");
