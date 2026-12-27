@@ -517,6 +517,12 @@ fn apply_create_session_response(
 ) {
     let ctx = crate::context::mme_self();
 
+    // #3703: a PDN connection from 5GS. The answer counts also when its UE is gone.
+    if let Some(pending) = crate::gtp_path::take_pending_move(sequence_number) {
+        crate::moved_ue::answered(ctx, pending.sess_id, Some(data));
+        return;
+    }
+
     if data.cause != gtp2_cause::REQUEST_ACCEPTED {
         // TS 29.274 §8.4: 16 is "Request accepted". Anything else means no bearer
         // was created, and the UE is owed the mapped ESM cause rather than a wait.
@@ -536,7 +542,53 @@ fn apply_create_session_response(
         );
         return;
     };
+    store_created_session(ctx, mme_ue_id, data);
 
+    // #329: continue the procedure that asked for this session. Everything above is
+    // bookkeeping the response supplies; everything below is the UE's answer, which
+    // before #329 was never sent because nothing tracked what the request was for.
+    let Some(pending) = crate::gtp_path::take_pending_create(sequence_number) else {
+        // Either a response to a request this MME did not send, or a duplicate whose
+        // record a first copy already consumed. Both are reasons not to continue: the
+        // TEIDs above are idempotent, an Attach Accept is not.
+        log::debug!(
+            "S11 Create Session Response (seq={sequence_number}) has no pending create \
+             record; TEIDs applied, no procedure continued"
+        );
+        return;
+    };
+
+    // The PAA is the UE's IP address, and it is the reason the UE attached at all.
+    // Stored BEFORE the Attach Accept is built: `esm_build::encode_pdn_address` reads
+    // `sess.paa`, so an accept built first would carry an unset address and the UE
+    // would complete an attach with no usable bearer.
+    store_paa(ctx, pending.sess_id, data);
+
+    match pending.create_action {
+        crate::s11_build::GtpCreateAction::AttachRequest => {
+            continue_attach(ctx, mme_ue_id, &pending);
+        }
+        other => {
+            // A standalone PDN connectivity request and a path switch each have
+            // their own continuation, and none of them is an Attach Accept. Naming the
+            // action rather than staying silent, because "session created and nothing
+            // happened" is otherwise indistinguishable from a missing call site — which
+            // is exactly the defect #329 fixed.
+            log::info!(
+                "S11 session created for create action {other:?}; no attach continuation \
+                 applies (its own procedure owns the next step)"
+            );
+        }
+    }
+}
+
+/// Keep what an accepted Create Session Response gives: the Serving GW's S11 and S1-U endpoints,
+/// and the PDN GW's Change Reporting Action.
+pub(crate) fn store_created_session(
+    ctx: &crate::context::MmeContext,
+    mme_ue_id: u64,
+    data: &CreateSessionResponseData,
+) {
     if let Ok(mut pool) = ctx.mme_ue_pool.write() {
         if let Some(ue) = pool.get_mut(&mme_ue_id) {
             log::info!(
@@ -584,43 +636,6 @@ fn apply_create_session_response(
         apply_change_reporting_action(ctx, mme_ue_id, &sess_ids, data.change_reporting_action)
     {
         crate::s1ap_path::s1ap_send(send);
-    }
-
-    // #329: continue the procedure that asked for this session. Everything above is
-    // bookkeeping the response supplies; everything below is the UE's answer, which
-    // before #329 was never sent because nothing tracked what the request was for.
-    let Some(pending) = crate::gtp_path::take_pending_create(sequence_number) else {
-        // Either a response to a request this MME did not send, or a duplicate whose
-        // record a first copy already consumed. Both are reasons not to continue: the
-        // TEIDs above are idempotent, an Attach Accept is not.
-        log::debug!(
-            "S11 Create Session Response (seq={sequence_number}) has no pending create \
-             record; TEIDs applied, no procedure continued"
-        );
-        return;
-    };
-
-    // The PAA is the UE's IP address, and it is the reason the UE attached at all.
-    // Stored BEFORE the Attach Accept is built: `esm_build::encode_pdn_address` reads
-    // `sess.paa`, so an accept built first would carry an unset address and the UE
-    // would complete an attach with no usable bearer.
-    store_paa(ctx, pending.sess_id, data);
-
-    match pending.create_action {
-        crate::s11_build::GtpCreateAction::AttachRequest => {
-            continue_attach(ctx, mme_ue_id, &pending);
-        }
-        other => {
-            // A TAU, a standalone PDN connectivity request and a path switch each have
-            // their own continuation, and none of them is an Attach Accept. Naming the
-            // action rather than staying silent, because "session created and nothing
-            // happened" is otherwise indistinguishable from a missing call site — which
-            // is exactly the defect #329 fixed.
-            log::info!(
-                "S11 session created for create action {other:?}; no attach continuation \
-                 applies (its own procedure owns the next step)"
-            );
-        }
     }
 }
 
@@ -830,8 +845,8 @@ fn reject_create_session(
         GtpCreateAction::AttachRequest => NasCreateAction::InAttachRequest,
         GtpCreateAction::UplinkNasTransport => NasCreateAction::InPdnConnectivity,
         other => {
-            // A TAU or a path switch owns its own failure handling; neither is
-            // answered with an ESM reject.
+            // A path switch owns its own failure handling; it is not answered
+            // with an ESM reject.
             log::warn!(
                 "Create Session for create action {other:?} rejected (GTP cause {gtp_cause}); \
                  that procedure handles the failure itself"

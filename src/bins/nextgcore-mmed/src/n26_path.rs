@@ -34,6 +34,7 @@
 //! fits the caller.
 
 use crate::context::{mme_self, EpsGuti, MmeContext};
+use crate::moved_ue::MovedTau;
 use crate::n26_build::{self, ContextResponseData};
 use bytes::Bytes;
 use nextgcore_gtp::v2::xact::{Gtp2XactConfig, Gtp2XactMgr};
@@ -159,8 +160,8 @@ pub fn server() -> Option<&'static N26Server> {
 pub struct PendingContextRequest {
     /// The UE whose context is being fetched.
     pub mme_ue_id: u64,
-    /// The eNB UE context the TAU ACCEPT has to be answered on.
-    pub enb_ue_id: u64,
+    /// Its TAU REQUEST.
+    pub tau: MovedTau,
 }
 
 static PENDING_CONTEXT_REQUESTS: OnceLock<Mutex<HashMap<u32, PendingContextRequest>>> =
@@ -177,6 +178,13 @@ fn pending_context_requests() -> &'static Mutex<HashMap<u32, PendingContextReque
 /// is why the caller treats them the same way.
 pub fn take_pending_context_request(seq: u32) -> Option<PendingContextRequest> {
     pending_context_requests().lock().ok()?.remove(&seq)
+}
+
+/// Whether the Context Response for `mme_ue_id`'s TAU is still to come (#3703).
+pub fn context_response_to_come(mme_ue_id: u64) -> bool {
+    pending_context_requests()
+        .lock()
+        .is_ok_and(|map| map.values().any(|p| p.mme_ue_id == mme_ue_id))
 }
 
 fn record_pending_context_request(seq: u32, pending: PendingContextRequest) {
@@ -1150,6 +1158,22 @@ fn handle_forward_relocation_request(
             return;
         }
     };
+    if !HANDOVER_FROM_5GS_PREPARED.load(Ordering::SeqCst) {
+        log::warn!(
+            "N26 Forward Relocation Request from {peer} (seq={seq}) refused: this MME does not \
+             ask the target eNB for the UE's resources yet, so the UE stays in 5GS"
+        );
+        let reject = n26_build::build_forward_relocation_response(
+            seq,
+            amf_teid,
+            n26_build::CAUSE_RELOCATION_FAILURE,
+            None,
+            &[],
+            &[],
+        );
+        send_response_from(inner, peer, &reject);
+        return;
+    }
     let enb_ue_id = ctx.enb_ue_add(enb_id, crate::context::INVALID_UE_S1AP_ID);
     let mme_ue_id = ctx.mme_ue_add(enb_ue_id);
 
@@ -1283,6 +1307,32 @@ fn handle_forward_relocation_request(
     record_forward_relocation_source(mme_ue_id, ForwardRelocationSource { peer, amf_teid });
 }
 
+/// Whether a handover from 5GS is prepared. Off: the preparation below neither sends the target
+/// eNB a HANDOVER REQUEST nor gives the PDN connections to the Serving GW, so an accepted one
+/// sent the UE to an eNB that did not expect it. Refused, the UE stays in 5GS. #3706 finishes the
+/// preparation and takes this away; the tests of the finished parts set it.
+static HANDOVER_FROM_5GS_PREPARED: AtomicBool = AtomicBool::new(false);
+
+/// The parts of the preparation that exist run until this drops. Callers hold
+/// [`crate::gtp_path::S11_TEST_LOCK`].
+#[cfg(test)]
+struct HandoverFrom5gsPrepared;
+
+#[cfg(test)]
+impl HandoverFrom5gsPrepared {
+    fn set() -> Self {
+        HANDOVER_FROM_5GS_PREPARED.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for HandoverFrom5gsPrepared {
+    fn drop(&mut self) {
+        HANDOVER_FROM_5GS_PREPARED.store(false, Ordering::SeqCst);
+    }
+}
+
 /// [`FORWARD_RELOCATION_TAC_NOT_ANNOUNCED`] in the Prometheus text format, for the
 /// MME's `/metrics` (#858 review, MINOR A).
 pub fn render_metrics() -> String {
@@ -1384,7 +1434,7 @@ fn send_response_from(inner: &Arc<N26Inner>, peer: SocketAddr, msg: &Gtp2Message
 pub fn send_context_request(
     ctx: &MmeContext,
     mme_ue_id: u64,
-    enb_ue_id: u64,
+    tau: MovedTau,
     guti: &EpsGuti,
     complete_tau_request: &[u8],
     ue_validated: bool,
@@ -1438,13 +1488,7 @@ pub fn send_context_request(
     // Recorded BEFORE the send, so a send that fails after the datagram left the socket
     // cannot lose the record of what it was for -- the #359 lesson, applied the same way
     // `gtp_path::send_create_session_request` applies it.
-    record_pending_context_request(
-        seq,
-        PendingContextRequest {
-            mme_ue_id,
-            enb_ue_id,
-        },
-    );
+    record_pending_context_request(seq, PendingContextRequest { mme_ue_id, tau });
 
     match server.send_request(peer, &msg) {
         Ok(seq) => {
@@ -1511,6 +1555,12 @@ pub(crate) fn handle_context_response(
         return;
     }
 
+    // Not acknowledged, so the AMF keeps the context (#3703).
+    if pending.tau.too_late(std::time::Instant::now()) {
+        reject_inter_system_tau(ctx, pending, "the old AMF answered too late");
+        return;
+    }
+
     if let Err(why) = install_transferred_context(ctx, pending.mme_ue_id, &data) {
         log::error!(
             "N26 Context Response from {peer} was accepted by the AMF but could not be \
@@ -1542,10 +1592,9 @@ pub(crate) fn handle_context_response(
         }
     }
 
-    // Steps 8-11 then 16-18: Modify Bearer toward the SGW for the transferred bearers,
-    // then the TAU ACCEPT. Both are the existing S11 and NAS paths -- this procedure
-    // supplies the context they were always missing for an inter-system move.
-    crate::nas_dispatch::continue_inter_system_tau(ctx, pending.mme_ue_id, pending.enb_ue_id);
+    // Steps 8-14, then the TAU ACCEPT (step 17): a Create Session Request for every PDN
+    // connection, and the UE is answered when the Serving GW has.
+    crate::moved_ue::start(ctx, pending.mme_ue_id, pending.tau);
 }
 
 /// Install a transferred context, for tests, through the **production** function.
@@ -1615,6 +1664,12 @@ fn install_transferred_context(
         }
     }
 
+    let kept: Vec<(u8, u32)> = connections
+        .iter()
+        .map(|c| (c.linked_ebi, c.pgw_s5c_teid))
+        .collect();
+    crate::moved_ue::replace_older_context(ctx, mme_ue_id, &kept);
+
     // Then the sessions and bearers.
     for conn in &connections {
         let sess_id = ctx.sess_add(mme_ue_id, 0);
@@ -1627,6 +1682,7 @@ fn install_transferred_context(
                 .get_mut(&sess_id)
                 .ok_or_else(|| format!("session {sess_id} vanished after sess_add"))?;
             sess.apn = conn.apn.clone();
+            sess.linked_ebi = Some(conn.linked_ebi);
             sess.pgw_s5c_teid = conn.pgw_s5c_teid;
             if let Some(v4) = conn.pgw_s5c_ipv4 {
                 // `context::IpAddr` is mmed's own optional-v4/optional-v6 pair, not
@@ -1659,7 +1715,14 @@ fn install_transferred_context(
                     .get_mut(&bearer_id)
                     .ok_or_else(|| format!("bearer {bearer_id} vanished after bearer_add"))?;
                 b.ebi = bearer.ebi;
-                b.qos.qci = bearer.qci;
+                b.qos.qci = bearer.qos.qci;
+                b.qos.arp.priority_level = bearer.qos.pl;
+                b.qos.arp.pre_emption_capability = u8::from(bearer.qos.pci);
+                b.qos.arp.pre_emption_vulnerability = u8::from(bearer.qos.pvi);
+                b.qos.mbr.uplink = bearer.qos.mbr_ul;
+                b.qos.mbr.downlink = bearer.qos.mbr_dl;
+                b.qos.gbr.uplink = bearer.qos.gbr_ul;
+                b.qos.gbr.downlink = bearer.qos.gbr_dl;
                 if let Some(teid) = bearer.pgw_s5u_teid {
                     b.pgw_s5u_teid = teid;
                 }
@@ -1715,7 +1778,7 @@ pub fn reject_inter_system_tau(ctx: &MmeContext, pending: PendingContextRequest,
          retrying a move that cannot succeed.",
         pending.mme_ue_id
     );
-    let Some(enb_ue) = ctx.enb_ue_find_by_id(pending.enb_ue_id) else {
+    let Some(enb_ue) = ctx.enb_ue_find_by_id(pending.tau.enb_ue_id) else {
         log::warn!("the eNB UE context for the rejected TAU is gone; no TAU Reject can be sent");
         return;
     };
@@ -1941,7 +2004,7 @@ mod tests {
             seq,
             PendingContextRequest {
                 mme_ue_id: 0x618_0001,
-                enb_ue_id: 0x618_0002,
+                tau: MovedTau::for_test(0x618_0002),
             },
         );
         let rsp = nextgcore_amfd::n26_path::build_context_response_reject(
@@ -2080,6 +2143,7 @@ mod tests {
     #[test]
     fn a_retransmitted_forward_relocation_request_installs_once_and_is_answered_alike() {
         let _guard = lock_s11();
+        let _prepared = HandoverFrom5gsPrepared::set();
         const IMSI: &str = "001010000000840";
         let ctx = mme_self();
         ctx.init();
@@ -2135,6 +2199,7 @@ mod tests {
     #[test]
     fn the_cache_answers_only_its_own_message_type_and_an_unknown_notification_is_refused() {
         let _guard = lock_s11();
+        let _prepared = HandoverFrom5gsPrepared::set();
         const IMSI: &str = "001010000000841";
         let ctx = mme_self();
         ctx.init();
@@ -2234,8 +2299,15 @@ mod tests {
         let _guard = lock_s11();
         set_for_test(false);
         let ctx = mme_self();
-        let err = send_context_request(ctx, 1, 1, &EpsGuti::default(), &[0x07], true)
-            .expect_err("the switch is off");
+        let err = send_context_request(
+            ctx,
+            1,
+            MovedTau::for_test(1),
+            &EpsGuti::default(),
+            &[0x07],
+            true,
+        )
+        .expect_err("the switch is off");
         assert!(
             err.contains(N26_ENV_VAR),
             "the refusal must name the switch so an operator can find it, got {err:?}"
@@ -2270,12 +2342,12 @@ mod tests {
             0x5347,
             PendingContextRequest {
                 mme_ue_id: 11,
-                enb_ue_id: 22,
+                tau: MovedTau::for_test(22),
             },
         );
         let first = take_pending_context_request(0x5347).expect("the first take succeeds");
         assert_eq!(first.mme_ue_id, 11);
-        assert_eq!(first.enb_ue_id, 22);
+        assert_eq!(first.tau.enb_ue_id, 22);
         assert!(
             take_pending_context_request(0x5347).is_none(),
             "a second Context Response with the same sequence number must find nothing: \
@@ -2531,6 +2603,10 @@ mod tests {
             let mut bearer = nextgcore_gtp::v2::Gtp2BearerContextIe::new();
             bearer.set_ebi(5);
             bearer.set_bearer_qos(&nextgcore_gtp::v2::Gtp2BearerQosIe::new(9, 0, 0, 0, 0));
+            bearer.set_fteid(
+                1,
+                &Gtp2FTeidIe::new_ipv4(5, 0x3542_0BD0 + n, [10, 3, 5, 42]),
+            );
             pdn.add_ie(bearer.to_ie(0));
             pdn.add_ie(Gtp2AmbrIe::new(1_000, 2_000).to_ie(0));
             let data = ContextResponseData {
@@ -2619,6 +2695,7 @@ mod tests {
     fn a_forward_relocation_request_is_answered_per_its_target_identification() {
         use nextgcore_gtp::v2::{Gtp2FTeidIe, Gtp2IeType, Gtp2Message};
         let _guard = lock_s11();
+        let _prepared = HandoverFrom5gsPrepared::set();
         let ctx = mme_self();
         ctx.init();
         // A connected eNB that is NOT the target: before #741 the request would land on it.
@@ -2735,6 +2812,15 @@ mod tests {
             crate::n26_build::CAUSE_REQUEST_ACCEPTED,
             "the named, connected eNB admits the UE"
         );
+        // #3703: until a preparation asks the eNB (#3706), it is refused like that too.
+        drop(_prepared);
+        let before = ctx.mme_ue_pool.read().unwrap().len();
+        assert_eq!(
+            ask(0x7_4106, &named).0,
+            crate::n26_build::CAUSE_RELOCATION_FAILURE,
+            "the UE stays in 5GS"
+        );
+        assert_eq!(ctx.mme_ue_pool.read().unwrap().len(), before);
         server.close();
         ctx.enb_remove(bystander);
     }
@@ -2755,6 +2841,7 @@ mod tests {
     async fn a_relocation_cancel_from_the_source_amf_releases_the_prepared_context() {
         use nextgcore_gtp::v2::{Gtp2FTeidIe, Gtp2IeType};
         let _guard = lock_s11();
+        let _prepared = HandoverFrom5gsPrepared::set();
         let ctx = mme_self();
         ctx.init();
         clear_forward_relocation_sources_for_test();

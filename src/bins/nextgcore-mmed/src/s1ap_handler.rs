@@ -4588,13 +4588,10 @@ pub fn handle_erab_release_indication(
         let Some(bearer) = ctx.bearer_find_by_id(bearer_id) else {
             continue;
         };
-        let is_default = ctx.sess_find_by_id(bearer.sess_id).and_then(|sess| {
-            sess.bearer_list
-                .iter()
-                .filter_map(|id| ctx.bearer_find_by_id(*id))
-                .map(|b| b.ebi)
-                .min()
-        }) == Some(bearer.ebi);
+        let is_default = ctx
+            .sess_find_by_id(bearer.sess_id)
+            .and_then(|sess| ctx.default_ebi(&sess))
+            == Some(bearer.ebi);
         if is_default {
             log::warn!(
                 "E-RAB Release Indication from eNB {enb_id} releases E-RAB {}, the DEFAULT bearer \
