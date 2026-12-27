@@ -146,6 +146,17 @@ impl Oci {
         })
     }
 
+    /// When it was generated, in seconds since the epoch; `None` without a usable timestamp.
+    /// Also in the form of RFC 3339, which NFs of nextgcore sent before (#2924). One with a
+    /// fraction of a second is not used, as two can be of one second.
+    fn generated_at(&self) -> Option<i64> {
+        let text = self.timestamp.as_deref()?.trim_matches('"').trim();
+        crate::datetime::http_date_to_epoch(text).or_else(|| {
+            let is_whole = !text.contains('.');
+            is_whole.then(|| crate::datetime::rfc3339_to_epoch_signed(text))?
+        })
+    }
+
     /// Emit the `3gpp-Sbi-Oci` header value.
     pub fn to_header(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -156,7 +167,7 @@ impl Oci {
             parts.push(format!("Period-of-Validity: {secs}s"));
         }
         parts.push(format!(
-            "Overload-Reduction-Metric: {}",
+            "Overload-Reduction-Metric: {}%",
             self.reduction_metric
         ));
         for (k, v) in &self.extra {
@@ -625,6 +636,9 @@ impl OverloadRegistry {
     /// A metric of `0` is stored like any other: §6.4.3.3 uses it to signal
     /// recovery, so it must overwrite a previous non-zero entry rather than being
     /// dropped as uninteresting.
+    ///
+    /// Answers can arrive out of order: one with the timestamp of the entry that applies, or
+    /// an older one, changes nothing (§6.4.3.4.2), and the entry expires when it would have.
     pub fn record(&self, target: &str, oci_headers: &[String], now: Instant) -> usize {
         let mut stored = 0;
         let mut entries = self.entries();
@@ -644,6 +658,13 @@ impl OverloadRegistry {
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join(";");
+            let is_newer = |entry: &OciEntry| match (oci.generated_at(), entry.oci.generated_at()) {
+                (Some(new), Some(stored)) => new > stored || entry.expires_at <= now,
+                _ => true,
+            };
+            if !per_target.get(&scope_key).is_none_or(is_newer) {
+                continue;
+            }
             per_target.insert(
                 scope_key,
                 OciEntry {
@@ -958,13 +979,12 @@ impl OverloadReporter {
             oci.period_of_validity_secs = Some(validity);
         }
         // §6.4.3.4.2 requires a Timestamp so the receiver can tell a new OCI
-        // from a restatement. Generated per emission from the shared TS 29.571
-        // DateTime helper rather than cached: a cached one would make every
-        // response look like the same OCI, and §6.4.3.4.2 says the receiver
-        // "shall discard" an OCI whose timestamp is not newer.
-        oci.timestamp = Some(crate::datetime::epoch_to_rfc3339(
-            crate::datetime::now_epoch_secs(),
-        ));
+        // from a restatement. Generated per emission rather than cached: a cached one
+        // would make every response look like the same OCI, and §6.4.3.4.2 says the
+        // receiver "shall discard" an OCI whose timestamp is not newer. The form is that
+        // of §5.2.3.2.9, an HTTP-date in quotes.
+        let now = crate::datetime::epoch_to_http_date(crate::datetime::now_epoch_secs());
+        oci.timestamp = Some(format!("\"{now}\""));
         if let Ok(scope) = self.scope.lock() {
             oci.extra = scope.clone();
         }
@@ -1515,8 +1535,13 @@ mod tests {
             parsed
                 .timestamp
                 .as_deref()
-                .is_some_and(|t| t.ends_with('Z')),
+                .is_some_and(|t| t.starts_with('"') && t.ends_with(" GMT\"")),
             "§6.4.3.4.2 requires a Timestamp so the receiver can collate occurrences"
+        );
+        assert!(parsed.generated_at().is_some(), "{header}");
+        assert!(
+            header.contains("Overload-Reduction-Metric: 75%;"),
+            "{header}"
         );
         assert_eq!(
             parsed.extra,
@@ -1621,6 +1646,56 @@ mod tests {
             assert_eq!(kept(), 1);
             over();
             assert_eq!(kept(), 0);
+        }
+    }
+
+    /// #2924: the report with the most recent timestamp counts, in whichever order they come, and
+    /// one that is repeated does not extend it.
+    #[test]
+    fn an_older_report_does_not_replace_a_newer_one_2924() {
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let http = |second: u8| format!("\"Fri, 25 Dec 2026 08:49:{second} GMT\"");
+        let rfc3339 = |second: u8| format!("2026-12-25T08:49:{second}Z");
+        for form in [&http as &dyn Fn(u8) -> String, &rfc3339] {
+            let registry = OverloadRegistry::new();
+            let report = |second: u8, metric: u8, scope: &str, now| {
+                let oci = format!(
+                    "Timestamp: {}; Period-of-Validity: 10s; Overload-Reduction-Metric: {metric}%{scope}",
+                    form(second)
+                );
+                registry.record("p", &[oci], now)
+            };
+            let metric = |now| registry.effective_oci("p", now).map(|o| o.reduction_metric);
+            assert_eq!(report(20, 80, "", at(0)), 1);
+            assert_eq!(report(19, 30, "", at(1)), 0, "older");
+            assert_eq!(report(20, 40, "", at(2)), 0, "the same");
+            assert_eq!(report(19, 90, "; DNN: x", at(2)), 1, "another scope");
+            assert_eq!(metric(at(9)), Some(80));
+            assert_eq!(report(21, 0, "", at(9)), 1, "newer");
+            assert_eq!(report(20, 80, "", at(9)), 0);
+            assert_eq!(metric(at(9)), Some(0));
+            // The first one of a validity that has ended is no reason to refuse another.
+            assert_eq!(report(20, 50, "", at(19)), 1);
+            assert_eq!(metric(at(19)), Some(50));
+        }
+    }
+
+    /// #2924: without a time that can be compared the last one counts.
+    #[test]
+    fn a_report_without_a_usable_timestamp_replaces_the_last_2924() {
+        let now = Instant::now();
+        let known = "Timestamp: \"Fri, 25 Dec 2026 08:49:37 GMT\"; ";
+        for other in ["", "Timestamp: x; ", "Timestamp: 2026-12-25T08:49:37.5Z; "] {
+            for (first, second) in [(known, other), (other, known), (other, other)] {
+                let registry = OverloadRegistry::new();
+                for (time, metric) in [(first, 10), (second, 20)] {
+                    let oci = format!("{time}Overload-Reduction-Metric: {metric}%");
+                    assert_eq!(registry.record("p", &[oci], now), 1, "{first}{second}");
+                }
+                let applies = registry.effective_oci("p", now);
+                assert_eq!(applies.map(|o| o.reduction_metric), Some(20));
+            }
         }
     }
 

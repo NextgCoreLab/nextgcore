@@ -155,7 +155,7 @@ Only one UDR can see that every mapping is 1:1, and a mapping is also looked up 
 - a UDR whose `supportedDataSets` has `APPLICATION` or `A_ALIM`, or that names no data sets;
 - of these, the one with `anyUeInd: true` in its `udrInfo`, if there is one (TS 29.510 `UdrInfo`, NOTE 3).
 
-When UDRs of several groups are left, nothing says which one has the mappings. The requests then fail, and the log asks for `--udr-uri`. The UDR of nextgcore has no setting for `anyUeInd`, so with several groups of it the option is needed.
+When UDRs of several groups are left, nothing says which one has the mappings. The requests then fail, and the log asks for `--udr-uri`. At the UDR of nextgcore set `udr.served_subscribers.any_ue: true` in one group (#3602). When mappings exist already, choose the group that has them: they are not moved.
 
 ## Nnef_EventExposure
 
@@ -174,7 +174,7 @@ The service of TS 29.591 §5.1 for other NFs (#3019). An example of a request:
 
 | Event | In `NefEvent` | The notification says |
 |---|---|---|
-| `UE_MOBILITY` | yes | `ueMobilityInfos`: the SUPI, the time and the location. The location is the tracking area; `ncgi`, which the schema demands, has no cell in it, and `ignoreNcgi` is true |
+| `UE_MOBILITY` | yes | `ueMobilityInfos`: the SUPI, the time and the location. The location is the tracking area; `ncgi`, which the schema demands, has no cell in it, and `ignoreNcgi` is true. For a UE in an E-UTRA cell of the 5GC the same holds for `ecgi` and `ignoreEcgi` (#3667) |
 | `LOCATION_REPORT`, `UE_REACHABILITY`, `LOSS_OF_CONNECTIVITY` | no, extensions of this NEF | the event and its time; TS 29.591 has no member for more, nor for the UE |
 
 - **What is refused.** An event outside this table is refused with 400 `MANDATORY_IE_INCORRECT`, and `invalidParams` names the entry. The same goes for what the NEF would not apply: a target other than `supis`, `appIds` or an area in the filter, and `repPeriod`, `sampRatio`, `partitionCriteria`, `grpRepTime`, `immRep: true`, a periodic `notifMethod` or `dataAccProfId`. A request to mute gets 403 `MUTING_INSTR_NOT_ACCEPTED`. A list with one such entry is refused as a whole.

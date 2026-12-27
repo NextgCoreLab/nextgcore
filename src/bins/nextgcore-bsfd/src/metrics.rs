@@ -77,8 +77,8 @@ pub struct BsfCensus {
     pub ue_bindings: usize,
     pub mbs_bindings: usize,
     pub subscriptions: usize,
-    /// PDU session bindings whose PCF does not answer (#3009).
-    pub unanswered: usize,
+    /// Bindings whose PCF does not answer (#3009): of PDU sessions, UEs and MBS sessions.
+    pub unanswered: [usize; 3],
     /// The most bindings held of each kind (#3011).
     pub limits: crate::context::BindingLimits,
 }
@@ -98,13 +98,15 @@ pub fn render_bsf_families(out: &mut String, census: &BsfCensus) {
     ] {
         let _ = writeln!(out, "bsf_pcf_bindings{{binding=\"{kind}\"}} {n}");
     }
-    write_metric(
+    write_header(
         out,
         "bsf_pcf_bindings_unanswered",
         "gauge",
-        "PDU session bindings whose PCF has not said for an hour whether they are valid",
-        census.unanswered as f64,
+        "PCF bindings whose PCF has not said for an hour whether they are valid, by kind",
     );
+    for (kind, n) in ["pdu", "ue", "mbs"].into_iter().zip(census.unanswered) {
+        let _ = writeln!(out, "bsf_pcf_bindings_unanswered{{binding=\"{kind}\"}} {n}");
+    }
     write_header(
         out,
         "bsf_pcf_bindings_limit",
@@ -134,13 +136,14 @@ fn census() -> BsfCensus {
     let Ok(ctx) = ctx.read() else {
         return BsfCensus::default();
     };
+    let now = crate::context::now_epoch();
     BsfCensus {
         pdu_bindings: ctx.sess_count(),
         ue_bindings: ctx.ue_binding_count(),
         mbs_bindings: ctx.mbs_binding_count(),
         subscriptions: ctx.subscription_count(),
         limits: ctx.limits(),
-        unanswered: ctx.unanswered_count(crate::context::now_epoch()),
+        unanswered: crate::stale::Kind::ALL.map(|kind| ctx.unanswered_count(kind, now)),
     }
 }
 

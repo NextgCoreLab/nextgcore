@@ -429,6 +429,7 @@ pub struct ServedSubscribers {
     gpsi_ranges: Option<Vec<ServedRange>>,
     routing_indicators: Option<Vec<String>>,
     group_id: Option<String>,
+    any_ue: Option<bool>,
 }
 
 /// One range: `start` and `end`, or a `pattern` (TS 29.510 §6.1.6.2.9).
@@ -455,6 +456,7 @@ impl ServedSubscribers {
         )?;
         let of_a_udr = nf == NfType::Udr && self.routing_indicators.is_some();
         not_for(of_a_udr, "routing_indicators")?;
+        not_for(nf != NfType::Udr && self.any_ue.is_some(), "any_ue")?;
 
         let mut info = Map::new();
         let lists = [
@@ -492,6 +494,10 @@ impl ServedSubscribers {
                 return Err("group_id: is empty".to_string());
             }
             info.insert("groupId".to_string(), json!(group));
+        }
+        // Absent is false.
+        if self.any_ue == Some(true) {
+            info.insert("anyUeInd".to_string(), json!(true));
         }
         Ok((!info.is_empty()).then_some(Value::Object(info)))
     }
@@ -870,6 +876,13 @@ mod tests {
             json!({"nfType": "UDR"})
         );
 
+        // TS 29.510 Table 6.1.6.2.6-1 (#3602). Absent is false.
+        let any_ue = |any: bool| json!({"group_id": "g", "any_ue": any});
+        let expected = json!({"groupId": "g", "anyUeInd": true});
+        assert_eq!(info(NfType::Udr, any_ue(true)), Ok(Some(expected)));
+        let expected = json!({"groupId": "g"});
+        assert_eq!(info(NfType::Udr, any_ue(false)), Ok(Some(expected)));
+
         let most = vec![json!({"pattern": "imsi-1"}); MAX_RANGE_PATTERNS_PER_PROFILE];
         assert!(info(NfType::Udm, json!({"supi_ranges": most})).is_ok());
     }
@@ -890,6 +903,8 @@ mod tests {
                 json!({"routing_indicators": ["1"]}),
                 "routing_indicators: the UDR",
             ),
+            (NfType::Ausf, json!({"any_ue": false}), "any_ue: the AUSF"),
+            (NfType::Udm, json!({"any_ue": true}), "any_ue: the UDM"),
             (
                 NfType::Udm,
                 json!({"supi_ranges": []}),

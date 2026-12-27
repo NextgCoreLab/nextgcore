@@ -256,3 +256,7 @@ charging before create=none other_chf=0 dnn=none urrs=0
 charging before update=none again=none used=none
 charging before down=201/EST-ACCEPT slow=no create=none
 charging before release=none used=none
+charging-kept now moved=10:5100 created=0
+charging-kept now kept=10:700 again=yes
+charging-kept before moved=none created=0
+charging-kept before kept=none again=none

@@ -18,7 +18,15 @@ const MAX_CELLS: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Area {
     Tais(Vec<([u8; 3], u32)>),
-    Cells(Vec<([u8; 3], u64)>),
+    Cells(Vec<AreaCell>),
+}
+
+/// An NR or E-UTRA cell of an [`Area`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AreaCell {
+    pub(crate) plmn: [u8; 3],
+    pub(crate) eutra: bool,
+    pub(crate) cell: u64,
 }
 
 fn plmn_octets(p: &PlmnId) -> [u8; 3] {
@@ -38,9 +46,13 @@ impl Area {
         }
         Some(if area.tracking_area_list.is_empty() {
             let cells: BTreeSet<_> = area
-                .ncgi_list
+                .cells
                 .iter()
-                .map(|c| (plmn_octets(&c.plmn_id), c.cell_id & 0xF_FFFF_FFFF))
+                .map(|c| AreaCell {
+                    plmn: plmn_octets(&c.plmn_id),
+                    eutra: c.eutra,
+                    cell: c.cell_id & 0xF_FFFF_FFFF,
+                })
                 .collect();
             Self::Cells(cells.into_iter().collect())
         } else {

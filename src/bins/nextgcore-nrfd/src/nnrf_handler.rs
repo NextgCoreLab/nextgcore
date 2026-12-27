@@ -303,6 +303,12 @@ impl NfProfile {
             .unwrap_or_default()
     }
 
+    /// The SNPNs of this profile (`snpnList`), as [`Self::plmns`].
+    pub fn snpns(&self) -> Vec<serde_json::Value> {
+        let list = self.attributes.get("snpnList");
+        list.and_then(|v| v.as_array()).cloned().unwrap_or_default()
+    }
+
     /// Profile-level `allowedNfTypes` (TS 29.510 Table 6.1.6.2.2-1): the NF
     /// types permitted to access this NF instance. An empty/absent list means
     /// "no restriction" (any consumer type may access). Read from the verbatim

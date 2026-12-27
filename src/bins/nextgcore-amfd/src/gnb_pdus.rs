@@ -199,6 +199,9 @@ fn cause_value(c: &t::Cause) -> Vec<u8> {
 /// `0`, iE-Extensions `0`, the PLMN and TAC `OCTET STRING (SIZE(3))`, aligned.
 /// With a NID, iE-Extensions `1`: `SIZE (1..65535)` of one entry, id-NID 263,
 /// criticality reject, and the open type of a `BIT STRING (SIZE(44))`, six octets.
+///
+/// From an E-UTRA cell: userLocationInformationEUTRA `00`, whose fields are the same, with
+/// an EUTRACellIdentity `BIT STRING (SIZE(28))`.
 pub(crate) fn user_location(loc: &t::UserLocationInformation) -> Vec<u8> {
     let t::UserLocationInformation::Nr {
         nr_cgi_plmn,
@@ -206,7 +209,10 @@ pub(crate) fn user_location(loc: &t::UserLocationInformation) -> Vec<u8> {
         tai_plmn,
         tai_tac,
         nid,
-    } = loc;
+    } = loc
+    else {
+        return eutra_user_location(loc);
+    };
     let mut b = Bits::default();
     b.field(1, 2).field(0, 2).bit(nid.is_some());
     nr_cgi(&mut b, *nr_cgi_plmn, *nr_cell_identity);
@@ -217,6 +223,25 @@ pub(crate) fn user_location(loc: &t::UserLocationInformation) -> Vec<u8> {
         let nid: Vec<u8> = nid.collect::<Result<_, _>>().expect("hexadecimal digits");
         b.octets(&[0x00, 0x00, 0x01, 0x07, 0x00, 0x06]).octets(&nid);
     }
+    b.finish()
+}
+
+fn eutra_user_location(loc: &t::UserLocationInformation) -> Vec<u8> {
+    let t::UserLocationInformation::Eutra {
+        cgi,
+        tai_plmn,
+        tai_tac,
+    } = loc
+    else {
+        unreachable!("an NR location");
+    };
+    let cell = (cgi.eutra_cell_identity << 4).to_be_bytes();
+    let mut b = Bits::default();
+    // The choice index; extension, timeStamp and iE-Extensions; and the two of the CGI.
+    b.field(0, 2).field(0, 3).field(0, 2);
+    b.octets(&cgi.plmn_identity).octets(&cell[..3]);
+    b.field(u64::from(cell[3] >> 4), 4);
+    b.field(0, 2).octets(tai_plmn).octets(tai_tac);
     b.finish()
 }
 
@@ -665,6 +690,17 @@ fn nr_cells(list: &t::PwsCellList) -> &[t::NrCgi] {
         t::PwsCellList::Nr(cells) => cells,
         t::PwsCellList::Eutra(_) => panic!("E-UTRA cell lists are not derived here"),
     }
+}
+
+/// NG REMOVAL REQUEST (§9.2.6.16): initiatingMessage, id-NGRemoval 81, reject; id 27
+/// GlobalRANNodeID (reject); and `more` IEs: id, criticality and value.
+pub(crate) fn ng_removal_request(
+    node: Option<&t::GlobalRanNodeId>,
+    more: &[(u16, u8, Vec<u8>)],
+) -> Vec<u8> {
+    let node = node.map(|id| (27, 0, global_ran_node_id_value(id)));
+    let ies: Vec<_> = node.into_iter().chain(more.iter().cloned()).collect();
+    pdu(0, 81, 0, &ies)
 }
 
 fn global_ran_node_id_value(id: &t::GlobalRanNodeId) -> Vec<u8> {

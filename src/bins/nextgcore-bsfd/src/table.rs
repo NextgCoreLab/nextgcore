@@ -12,6 +12,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::context::{ipv4_cidr, normalize_mac, parse_query_ipv6};
 use crate::context::{BindingFilter, BsfSess, Ipv6Prefix};
+use crate::stale::CleanUp;
 
 /// Key to the bindings that have it. Several bindings may share one: a PDU session
 /// set up again for the same address, or equal addresses in two IP domains.
@@ -213,15 +214,6 @@ impl SessTable {
         Some(sess)
     }
 
-    /// Set when the PCF of binding `id` is asked next, and since when it has not
-    /// answered (#3009). Neither is a key.
-    pub fn set_stale_check(&mut self, id: u64, at: Option<i64>, unanswered_since: Option<i64>) {
-        if let Some(sess) = self.rows.get_mut(&id) {
-            sess.stale_check_at = at;
-            sess.unanswered_since = unanswered_since;
-        }
-    }
-
     fn index(&mut self, keys: SessKeys, id: u64) {
         if let Some(k) = keys.ipv4 {
             self.ipv4.add(k, id);
@@ -327,6 +319,41 @@ impl SessTable {
             && self.ipv6_nets.lens.is_empty()
             && self.mac.0.is_empty()
             && self.supi.0.is_empty()
+    }
+}
+
+/// A table with bindings that a PCF is asked about (`stale`). What it changes is no key.
+pub(crate) trait AskedAbout {
+    /// The binding ids with their [`CleanUp`], without the bindings that expired before `now`.
+    fn clean_ups(&self, now: i64) -> impl Iterator<Item = (&str, &CleanUp)>;
+    fn clean_up_mut(&mut self, binding_id: &str) -> Option<&mut CleanUp>;
+}
+
+impl AskedAbout for SessTable {
+    fn clean_ups(&self, now: i64) -> impl Iterator<Item = (&str, &CleanUp)> {
+        let live = self.values().filter(move |sess| !sess.is_expired(now));
+        live.map(|sess| (sess.binding_id.as_str(), &sess.clean_up))
+    }
+
+    fn clean_up_mut(&mut self, binding_id: &str) -> Option<&mut CleanUp> {
+        let id = self.binding_id.get(binding_id)?;
+        Some(&mut self.rows.get_mut(id)?.clean_up)
+    }
+}
+
+/// A binding of a [`KeyedTable`] that has a [`CleanUp`].
+pub(crate) trait HasCleanUp: Keyed {
+    fn clean_up(&self) -> &CleanUp;
+    fn clean_up_mut(&mut self) -> &mut CleanUp;
+}
+
+impl<T: HasCleanUp> AskedAbout for KeyedTable<T> {
+    fn clean_ups(&self, _now: i64) -> impl Iterator<Item = (&str, &CleanUp)> {
+        self.values().map(|row| (row.binding_id(), row.clean_up()))
+    }
+
+    fn clean_up_mut(&mut self, binding_id: &str) -> Option<&mut CleanUp> {
+        self.rows.get_mut(binding_id).map(T::clean_up_mut)
     }
 }
 

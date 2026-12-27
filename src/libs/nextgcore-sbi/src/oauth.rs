@@ -896,7 +896,7 @@ pub struct AccessTokenRequest {
     /// Target NF Instance ID (optional)
     #[serde(rename = "targetNfInstanceId", skip_serializing_if = "Option::is_none")]
     pub target_nf_instance_id: Option<String>,
-    /// The PLMN of the consumer, with a producer of another PLMN (see [`TokenPlmns`])
+    /// The PLMN that the consumer asks for (see [`TokenPlmns`])
     #[serde(
         rename = "requesterPlmn",
         default,
@@ -1033,22 +1033,35 @@ impl CachedToken {
     }
 }
 
-/// The PLMNs of a service request from one PLMN into another. A token request names both
-/// (TS 29.510 Table 6.3.5.2.2-1, `requesterPlmn` and `targetPlmn`: "shall be included when
-/// the NF service consumer in one PLMN requests a service access authorization for an NF
-/// service producer from a different PLMN").
+/// The PLMNs that a token request names (TS 29.510 Table 6.3.5.2.2-1): both for a service
+/// request from one PLMN into another (`requesterPlmn` and `targetPlmn`: "shall be included
+/// when the NF service consumer in one PLMN requests a service access authorization for an NF
+/// service producer from a different PLMN"), and `requesterPlmn` alone for a consumer that
+/// serves several.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TokenPlmns {
     /// The consumer's PLMN, on behalf of which the requests are sent, if it is known.
     requester: Option<PlmnId>,
-    /// The producer's PLMN.
-    target: PlmnId,
+    /// The producer's PLMN, if it is another one.
+    target: Option<PlmnId>,
 }
 
 impl TokenPlmns {
     /// The PLMNs of a request from `requester` to `target`. `None` inside one PLMN.
     pub fn between(requester: Option<PlmnId>, target: PlmnId) -> Option<Self> {
-        (requester.as_ref() != Some(&target)).then_some(Self { requester, target })
+        (requester.as_ref() != Some(&target)).then_some(Self {
+            requester,
+            target: Some(target),
+        })
+    }
+
+    /// Inside one network whose NF serves more than one PLMN ID: "the PLMN ID on behalf of
+    /// which service requests using the requested access token will be sent".
+    pub fn on_behalf_of(requester: PlmnId) -> Self {
+        Self {
+            requester: Some(requester),
+            target: None,
+        }
     }
 }
 
@@ -1080,7 +1093,7 @@ pub struct TokenConsumer {
     /// Sent with the token request; an NRF believes it only from a TLS terminator
     /// it trusts. Never a value the consumer sent.
     pub forwarded_cert: Option<String>,
-    /// The consumer's PLMN and the producer's, for a token to use in another PLMN.
+    /// The PLMNs that the token request names, see [`TokenPlmns`].
     pub plmns: Option<TokenPlmns>,
 }
 
@@ -1120,15 +1133,16 @@ impl TokenConsumer {
         self
     }
 
-    /// Ask for a token to use in another PLMN. `None` is the consumer's own PLMN.
+    /// Name these PLMNs in the token request. `None`: the consumer has one PLMN, and the
+    /// producer is in it.
     pub fn with_plmns(mut self, plmns: Option<TokenPlmns>) -> Self {
         self.plmns = plmns;
         self
     }
 
     /// The consumer part of a token's cache key: the instance ID, a UUID without
-    /// regard to case, the NF type the token was requested for, and its PLMNs when it
-    /// is for another PLMN: the producers and the claims of that token are others.
+    /// regard to case, the NF type the token was requested for, and the PLMNs that the
+    /// request names: the producers and the claims of that token are others.
     fn cache_key(&self) -> String {
         let mut key = format!(
             "{}\u{1f}{}",
@@ -1139,7 +1153,7 @@ impl TokenConsumer {
             let digits = |digits: &[u8]| -> String {
                 digits.iter().map(|d| char::from(b'0' + d % 10)).collect()
             };
-            for plmn in [requester.as_ref(), Some(target)] {
+            for plmn in [requester.as_ref(), target.as_ref()] {
                 key.push('\u{1f}');
                 if let Some(plmn) = plmn {
                     key += &format!("{}-{}", digits(&plmn.mcc), digits(&plmn.mnc));
@@ -1432,8 +1446,10 @@ pub fn verify_access_token(
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(parts[1])
         .map_err(|e| SbiError::AuthorizationFailed(format!("Invalid JWT payload: {e}")))?;
-    let claims: AccessTokenClaims = serde_json::from_slice(&payload_bytes)
-        .map_err(|e| SbiError::AuthorizationFailed(format!("Invalid token claims: {e}")))?;
+    // The parser's message can quote a claim.
+    let claims: AccessTokenClaims = serde_json::from_slice(&payload_bytes).map_err(|_| {
+        SbiError::AuthorizationFailed("a claim of the token is missing or of a wrong type".into())
+    })?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1530,7 +1546,8 @@ pub fn authorize_bearer_aud(
 /// of strings; in 5G SBA (TS 29.510 §6.3.5.2.4) the NRF sets it to the target
 /// NF's type or NF Instance ID. The token is accepted when any audience entry
 /// equals `expected`. Returns `AuthorizationFailed` otherwise so the SBI
-/// server maps it to 401.
+/// server maps it to 401. The answer passes other NFs, so the text of the error does not have
+/// what the token says (#2629).
 pub fn check_audience(aud: &serde_json::Value, expected: &str) -> SbiResult<()> {
     let matches = match aud {
         serde_json::Value::String(s) => s == expected,
@@ -1543,7 +1560,7 @@ pub fn check_audience(aud: &serde_json::Value, expected: &str) -> SbiResult<()> 
         Ok(())
     } else {
         Err(SbiError::AuthorizationFailed(format!(
-            "token audience {aud} does not include expected audience '{expected}'"
+            "the token's audience does not include '{expected}'"
         )))
     }
 }
@@ -1562,7 +1579,7 @@ pub fn check_token_scope(scope_claim: &str, required: &str) -> SbiResult<()> {
         Ok(())
     } else {
         Err(SbiError::AuthorizationFailed(format!(
-            "token scope '{scope_claim}' does not authorize the requested service '{required}'"
+            "the token's scope does not authorize the requested service '{required}'"
         )))
     }
 }
@@ -1963,7 +1980,7 @@ impl OAuth2Client {
         request.target_nf_instance_id = target_nf_instance_id.map(str::to_string);
         if let Some(TokenPlmns { requester, target }) = &consumer.plmns {
             request.requester_plmn = requester.clone();
-            request.target_plmn = Some(target.clone());
+            request.target_plmn = target.clone();
         }
         // Issue #64 gaps 1+2: authenticate this NF to the token endpoint. Absent
         // a CCA (and absent a client certificate the NRF can see) the NRF has
@@ -3744,6 +3761,37 @@ mod tests {
 
         // Non-string/array aud (malformed) is rejected.
         assert!(check_audience(&serde_json::json!(42), "UDM").is_err());
+    }
+
+    /// #2629: the answer that has these texts passes other NFs, so they say what is expected and
+    /// not what the token has.
+    #[test]
+    fn a_refusal_does_not_quote_the_token_2629() {
+        let sk = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let of_wrong_type = {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+            use p256::ecdsa::{signature::Signer, Signature};
+            let claims = r#"{"iss":"i","sub":"s","aud":"a","scope":"s","exp":"HIDDEN"}"#;
+            let input = format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"k"}"#),
+                URL_SAFE_NO_PAD.encode(claims)
+            );
+            let signature: Signature = sk.sign(input.as_bytes());
+            let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
+            verify_access_token_with_jwks(&token, &jwks_for(&sk, "k"))
+        };
+        for (refusal, says) in [
+            (of_wrong_type.map(|_| ()), "a claim of the token"),
+            (
+                check_audience(&serde_json::json!(["HIDDEN"]), "UDM"),
+                "'UDM'",
+            ),
+            (check_token_scope("HIDDEN", "nudm-sdm"), "'nudm-sdm'"),
+        ] {
+            let text = refusal.expect_err("refused").to_string();
+            assert!(text.contains(says) && !text.contains("HIDDEN"), "{text}");
+        }
     }
 
     /// The fixed test token (see `build_es256_token`) has `aud == "UDM"`.

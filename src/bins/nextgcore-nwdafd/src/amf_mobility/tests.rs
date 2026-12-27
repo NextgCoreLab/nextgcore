@@ -193,7 +193,7 @@ fn the_amf_endpoint_comes_from_its_namf_evts_service() {
 }
 
 #[test]
-fn only_location_reports_with_an_nr_cell_are_samples() {
+fn only_location_reports_with_a_cell_are_samples() {
     let mut n = amf_notification(SUPI, "000000010", "000001", "2026-11-11T10:00:00Z");
     n["reportList"]
         .as_array_mut()
@@ -213,6 +213,82 @@ fn only_location_reports_with_an_nr_cell_are_samples() {
     assert_eq!((supi.as_str(), *cell), (SUPI, 0x10));
     assert_eq!(*ts, 1_794_391_200, "the report's own timeStamp");
     assert_eq!(loc["nrLocation"]["tai"]["tac"], json!("000001"));
+}
+
+/// An E-UTRA cell is a sample too, and is not the NR cell of the same number (#3667).
+#[test]
+fn an_e_utra_cell_is_not_the_nr_cell_of_the_same_number_3667() {
+    let nr = |id: &str| json!({ "nrLocation": { "ncgi": { "nrCellId": id } } });
+    let e_utra = |id: &str| json!({ "eutraLocation": { "ecgi": { "eutraCellId": id } } });
+    assert_eq!(cell_of(&nr("000000010")), Some(0x10));
+    assert_eq!(cell_of(&e_utra("0000010")), Some(E_UTRA | 0x10));
+    // The largest of each.
+    assert_eq!(cell_of(&nr("FFFFFFFFF")), Some(E_UTRA - 1));
+    assert_eq!(cell_of(&e_utra("fffffff")), Some(E_UTRA | 0xFFF_FFFF));
+    let mut both = nr("000000010");
+    both["eutraLocation"] = e_utra("0000020")["eutraLocation"].clone();
+    assert_eq!(cell_of(&both), Some(0x10));
+    both["nrLocation"]["ignoreNcgi"] = json!(true);
+    assert_eq!(cell_of(&both), Some(E_UTRA | 0x20));
+    both["eutraLocation"]["ignoreEcgi"] = json!(true);
+    assert_eq!(cell_of(&both), None);
+    // Not in the pattern of the type.
+    for id in ["", "10", "1000000010", "00000001g", "+00000010"] {
+        assert_eq!(cell_of(&nr(id)), None, "{id}");
+    }
+    for id in ["", "000000010", "+000010"] {
+        assert_eq!(cell_of(&e_utra(id)), None, "{id}");
+    }
+}
+
+/// A UE goes from an NR cell to the E-UTRA cell of the same number and back, twice: both are
+/// in the statistics, and the E-UTRA cell is the prediction (#3667).
+#[tokio::test]
+async fn a_ue_between_nr_and_e_utra_has_mobility_analytics_3667() {
+    let _serving = ServingOnThisThread::new();
+    let ctx = fresh_ctx("e-utra");
+    let plmn = json!({ "mcc": "001", "mnc": "01" });
+    let e_utra = json!({ "eutraLocation": {
+        "tai": { "plmnId": plmn, "tac": "000002" },
+        "ecgi": { "plmnId": plmn, "eutraCellId": "0000010" },
+    }});
+    assert_eq!(describe(&e_utra), "00101-0000010 tac=000002");
+    for second in 0..5 {
+        let at = format!("2026-11-11T10:00:0{second}Z");
+        let mut body = amf_notification(SUPI, "000000010", "000001", &at);
+        if second % 2 == 1 {
+            body["reportList"][0]["location"] = e_utra.clone();
+        } else {
+            let nr = &body["reportList"][0]["location"];
+            assert_eq!(describe(nr), "00101-000000010 tac=000001");
+        }
+        assert_eq!(notify(&ctx, callback_token(), &body).status, 204);
+    }
+    let future = chrono::Utc::now() + chrono::Duration::seconds(300);
+    let period = json!({ "endTs": future.to_rfc3339() }).to_string();
+    let period = nextgcore_sbi::uri_encode::encode_query_value(&period);
+    for (extra, expected) in [
+        (String::new(), vec![None, Some(&e_utra)]),
+        (format!("&ana-req={period}"), vec![Some(&e_utra)]),
+    ] {
+        let get = ue_mobility_get(&[SUPI], &extra);
+        let answer = handle_analytics_info_query_with_ctx(&ctx, &get).await;
+        assert_eq!(answer.status, 200);
+        let body: Value = serde_json::from_str(answer.http.content.as_deref().unwrap()).unwrap();
+        let mobility = &body["ueMobs"][0];
+        assert_valid_ue_mobility(mobility);
+        let infos = mobility["locInfos"].as_array().unwrap();
+        assert_eq!(infos.len(), expected.len(), "{body}");
+        for (info, expected) in infos.iter().zip(expected) {
+            match expected {
+                Some(location) => assert_eq!(&info["loc"], location),
+                None => assert_eq!(info["loc"]["nrLocation"]["ncgi"]["nrCellId"], "000000010"),
+            }
+        }
+        if !extra.is_empty() {
+            assert_eq!(infos[0]["confidence"], 100);
+        }
+    }
 }
 
 /// The forged-notify criterion: a notify on a token this NWDAF did not hand out

@@ -3,7 +3,7 @@
 //! Port of src/amf/ngap-handler.c - NGAP message handling functions
 
 use crate::context::{
-    AmfContext, AmfGnb, NgapCause, NrCgi, PlmnId, SNssai, SupportedTa, Tai5gs,
+    AmfContext, AmfGnb, NgapCause, NgranCgi, PlmnId, SNssai, SupportedTa, Tai5gs,
     UavAuthorizationContext,
 };
 use crate::ngap_types::{NgReset, ResetType, UeAssociatedLogicalNgConnectionItem};
@@ -142,7 +142,7 @@ pub struct InitialUeMessage {
     /// NR TAI
     pub nr_tai: Tai5gs,
     /// NR CGI
-    pub nr_cgi: NrCgi,
+    pub nr_cgi: NgranCgi,
     /// RRC Establishment Cause
     pub rrc_establishment_cause: u8,
     /// UE Context Request
@@ -171,7 +171,7 @@ pub struct UplinkNasTransport {
     /// NR TAI
     pub nr_tai: Tai5gs,
     /// NR CGI
-    pub nr_cgi: NrCgi,
+    pub nr_cgi: NgranCgi,
 }
 
 /// Parsed UE Context Release Request
@@ -199,7 +199,7 @@ pub struct UeContextReleaseComplete {
     /// NR TAI
     pub nr_tai: Tai5gs,
     /// NR CGI
-    pub nr_cgi: NrCgi,
+    pub nr_cgi: NgranCgi,
 }
 
 /// Parsed Initial Context Setup Response
@@ -286,7 +286,7 @@ pub struct PathSwitchRequest {
     pub source_amf_ue_ngap_id: u64,
     /// User Location Information
     pub nr_tai: Tai5gs,
-    pub nr_cgi: NrCgi,
+    pub nr_cgi: NgranCgi,
     /// UE Security Capabilities
     pub ue_security_capabilities: Option<UeSecurityCapabilities>,
     /// PDU Session Resource to be Switched List

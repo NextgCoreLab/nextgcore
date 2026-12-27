@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::context::{amf_self, AmfContext, AmfUe, Bitrate, RatType, Tai5gs, UecmGuami};
 use crate::mobility_restrictions::{service_area_is_enforceable, Restrictions};
-use crate::namf_server::{ncgi_json, nr_location_json, tai_json};
+use crate::namf_server::{tai_json, user_location_json};
 use crate::ngap_path::parse_bitrate_bps;
 use crate::sbi_path::AmDataResponse;
 
@@ -213,10 +213,10 @@ pub(crate) fn create_request(
     let optional = [
         ("gpsi", am_data.gpsi.as_ref().map(|gpsi| json!(gpsi))),
         ("pei", ue.pei.as_ref().map(|pei| json!(pei))),
-        // Both members of an `NrLocation` are mandatory.
+        // Both members of an `NrLocation` or `EutraLocation` are mandatory.
         (
             "userLoc",
-            (ue.nr_cgi.cell_id != 0).then(|| nr_location_json(ue)),
+            (ue.nr_cgi.cell_id != 0).then(|| user_location_json(ue)),
         ),
         (
             "groupIds",
@@ -282,7 +282,7 @@ pub(crate) fn observe(ue: &mut AmfUe) -> Option<Value> {
         policy.tai = Some(ue.nr_tai.clone());
         if policy.has_trigger("LOC_CH") && ue.nr_cgi.cell_id != 0 {
             triggers.push("LOC_CH");
-            report["userLoc"] = nr_location_json(ue);
+            report["userLoc"] = user_location_json(ue);
         }
     }
     if policy.has_trigger("PRA_CH") {
@@ -308,12 +308,17 @@ pub(crate) fn observe(ue: &mut AmfUe) -> Option<Value> {
 }
 
 /// The `PresenceState` (TS 29.571 §5.4.3.20) of `ue` in a presence reporting area, which is
-/// given by its tracking areas and NR cells. Of one given otherwise it is not known.
+/// given by its tracking areas and cells. Of one given otherwise it is not known.
 fn presence(area: &Value, ue: &AmfUe) -> &'static str {
     let listed = |member: &str| area[member].as_array().into_iter().flatten();
+    let (cells, cell_id) = if ue.nr_cgi.eutra {
+        ("ecgiList", "eutraCellId")
+    } else {
+        ("ncgiList", "nrCellId")
+    };
     let here = [
         ("trackingAreaList", "tac", tai_json(&ue.nr_tai)),
-        ("ncgiList", "nrCellId", ncgi_json(&ue.nr_cgi)),
+        (cells, cell_id, ue.nr_cgi.to_json()),
     ];
     // A TAC has 4 or 6 digits, of either case.
     let number = |v: &Value| u64::from_str_radix(v.as_str()?, 16).ok();
@@ -321,7 +326,9 @@ fn presence(area: &Value, ue: &AmfUe) -> &'static str {
         listed(member)
             .any(|a| a["plmnId"] == own["plmnId"] && number(&a[*code]) == number(&own[*code]))
     });
-    let is_known = here.iter().any(|(m, ..)| listed(m).next().is_some())
+    let is_known = ["trackingAreaList", "ncgiList", "ecgiList"]
+        .iter()
+        .any(|m| listed(m).next().is_some())
         && listed("globalRanNodeIdList").next().is_none()
         && listed("globaleNbIdList").next().is_none();
     match (is_in, is_known) {
@@ -506,6 +513,7 @@ mod tests {
         let plmn = json!({ "mcc": "001", "mnc": "01" });
         let ta = |tac: &str| json!([{ "plmnId": plmn, "tac": tac }]);
         let cell = |id: &str| json!([{ "plmnId": plmn, "nrCellId": id }]);
+        let in_eutra = |id: &str| json!([{ "plmnId": plmn, "eutraCellId": id }]);
         let foreign = json!([{ "plmnId": { "mcc": "002", "mnc": "01" }, "tac": "000001" }]);
         for (area, state) in [
             (json!({ "trackingAreaList": ta("000001") }), "IN_AREA"),
@@ -514,6 +522,7 @@ mod tests {
             (json!({ "trackingAreaList": foreign }), "OUT_OF_AREA"),
             (json!({ "ncgiList": cell("000000012") }), "IN_AREA"),
             (json!({ "ncgiList": cell("000000013") }), "OUT_OF_AREA"),
+            (json!({ "ecgiList": in_eutra("0000012") }), "OUT_OF_AREA"),
             (
                 json!({ "trackingAreaList": ta("000002"), "ncgiList": cell("000000012") }),
                 "IN_AREA",
@@ -525,6 +534,16 @@ mod tests {
             (json!({ "praId": "x" }), "UNKNOWN"),
         ] {
             assert_eq!(presence(&area, &ue()), state, "{area}");
+        }
+        // #2690: the same UE in an E-UTRA cell.
+        let mut ue = ue();
+        ue.nr_cgi.eutra = true;
+        for (area, state) in [
+            (json!({ "ecgiList": in_eutra("0000012") }), "IN_AREA"),
+            (json!({ "ecgiList": in_eutra("0000013") }), "OUT_OF_AREA"),
+            (json!({ "ncgiList": cell("000000012") }), "OUT_OF_AREA"),
+        ] {
+            assert_eq!(presence(&area, &ue), state, "{area}");
         }
     }
 

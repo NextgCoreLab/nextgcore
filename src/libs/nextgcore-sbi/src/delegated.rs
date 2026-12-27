@@ -174,15 +174,14 @@ impl Producer {
         }
     }
 
-    /// Where the resource is that `response` tells of: at the producer that the SCP chose, if
-    /// the answer names it. Asked again, the SCP could choose one that does not have it.
+    /// Where the resource is that `response` tells of: at the producer that gave it. The client
+    /// names that one in the answer when it is another than this: the one that the SCP chose, or
+    /// that the client sent the request to because this one could not be reached. Any other
+    /// producer does not have the resource.
     pub fn of_answer(&self, response: &SbiResponse) -> Self {
-        let named = match (self, &response.header.authority) {
-            (Self::Delegated(_), Some(authority)) => {
-                crate::client::parse_connect_target(&format!("http://{authority}")).ok()
-            }
-            _ => None,
-        };
+        let named = response.header.authority.as_ref().and_then(|authority| {
+            crate::client::parse_connect_target(&format!("http://{authority}")).ok()
+        });
         named.map_or_else(|| self.clone(), |at| Self::At(at.host, at.port))
     }
 }

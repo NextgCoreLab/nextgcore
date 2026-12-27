@@ -34,7 +34,8 @@
 //! bindings first and subscriptions with them.
 
 use crate::notify::{Outbox, SessionChange, Side, SnssaiDnnPair};
-use crate::table::{Keyed, KeyedTable, SessTable};
+use crate::stale::{Batch, CleanUp, CleanUpCallback, Kind};
+use crate::table::{AskedAbout, HasCleanUp, Keyed, KeyedTable, SessTable};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -121,6 +122,8 @@ pub struct PcfUeBinding {
     /// #1937: the verified identity of the PCF that registered it
     /// (`nextgcore_sbi::owner_binding`); only it may update or delete it.
     pub owner: Option<String>,
+    /// When its PCF is asked whether it is still valid (#3210).
+    pub clean_up: CleanUp,
 }
 
 /// PCF for MBS binding (TS 29.521 §4.2.2.4, pcf-mbs-bindings resource).
@@ -143,6 +146,8 @@ pub struct PcfMbsBinding {
     /// #1937: the verified identity of the PCF that registered it
     /// (`nextgcore_sbi::owner_binding`); only it may update or delete it.
     pub owner: Option<String>,
+    /// When its PCF is asked whether it is still valid (#3210).
+    pub clean_up: CleanUp,
 }
 
 fn ue_supi_key(supi: &str) -> String {
@@ -172,6 +177,26 @@ impl Keyed for PcfMbsBinding {
 
     fn keys(&self) -> Vec<String> {
         mbs_session_key(&self.mbs_session_id).into_iter().collect()
+    }
+}
+
+impl HasCleanUp for PcfUeBinding {
+    fn clean_up(&self) -> &CleanUp {
+        &self.clean_up
+    }
+
+    fn clean_up_mut(&mut self) -> &mut CleanUp {
+        &mut self.clean_up
+    }
+}
+
+impl HasCleanUp for PcfMbsBinding {
+    fn clean_up(&self) -> &CleanUp {
+        &self.clean_up
+    }
+
+    fn clean_up_mut(&mut self) -> &mut CleanUp {
+        &mut self.clean_up
     }
 }
 
@@ -512,15 +537,8 @@ pub struct BsfSess {
     /// SBI management features
     pub management_features: u64,
 
-    /// Where the BSF asks the PCF whether this binding is still valid (#3009,
-    /// PcfBinding.cleanUpCallbackUri). Held only when the PCF supports
-    /// "StaleRegistration".
-    pub clean_up_callback: Option<CleanUpCallback>,
-    /// When it asks next (Unix epoch seconds); `None`: never.
-    pub stale_check_at: Option<i64>,
-    /// When the first question was asked that the PCF has not answered for this
-    /// binding (Unix epoch seconds).
-    pub unanswered_since: Option<i64>,
+    /// When its PCF is asked whether it is still valid (#3009).
+    pub clean_up: CleanUp,
 
     /// #1937: the verified identity of the PCF that registered this binding
     /// (`nextgcore_sbi::owner_binding`); only it may update or deregister it
@@ -528,16 +546,6 @@ pub struct BsfSess {
     /// (dev), or for a binding restored from before #1937, which is frozen
     /// under the production profile.
     pub owner: Option<String>,
-}
-
-/// A `cleanUpCallbackUri`. It may hold a token of the PCF, so `Debug` does not show it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CleanUpCallback(pub String);
-
-impl fmt::Debug for CleanUpCallback {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CleanUpCallback(..)")
-    }
 }
 
 /// SBI feature flag for binding update
@@ -573,19 +581,9 @@ impl BsfSess {
             pcf_diam_host: None,
             pcf_diam_realm: None,
             owner: None,
-            clean_up_callback: None,
-            stale_check_at: None,
-            unanswered_since: None,
+            clean_up: CleanUp::default(),
             management_features: SBI_NBSF_MANAGEMENT_BINDING_UPDATE,
         }
-    }
-
-    /// Set or clear the clean-up callback, and with it the time of the first
-    /// question (#3009).
-    pub fn set_clean_up_callback(&mut self, uri: Option<&str>) {
-        self.clean_up_callback = uri.map(|u| CleanUpCallback(u.to_string()));
-        self.stale_check_at = uri.and_then(|_| crate::stale::next_check(now_epoch()));
-        self.unanswered_since = None;
     }
 
     /// Set IPv4 address from string
@@ -955,6 +953,8 @@ pub struct BsfContext {
     limits: BindingLimits,
     /// Context initialized flag
     initialized: AtomicBool,
+    /// Which kind of binding is asked about first in the next pass (#3210)
+    stale_turn: AtomicUsize,
     /// UE policy bindings (pcf-ue-bindings, keyed by binding_id, bsfd-11)
     ue_binding_list: RwLock<KeyedTable<PcfUeBinding>>,
     /// MBS bindings (pcf-mbs-bindings, keyed by binding_id, bsfd-12)
@@ -1198,6 +1198,7 @@ impl BsfContext {
             next_sess_id: AtomicUsize::new(1),
             limits: BindingLimits::default(),
             initialized: AtomicBool::new(false),
+            stale_turn: AtomicUsize::new(0),
             ue_binding_list: RwLock::new(KeyedTable::new()),
             mbs_binding_list: RwLock::new(KeyedTable::new()),
             notify_failures: RwLock::new(HashMap::new()),
@@ -1450,70 +1451,44 @@ impl BsfContext {
     }
 
     /// The bindings whose PCF is to be asked at `now` whether they are still valid
-    /// (#3009), at most `max_batches` callback URIs with one batch each. Their next
-    /// question is moved to the retry time, so one that is not answered comes again.
-    pub fn take_stale_batches(&self, now: i64, max_batches: usize) -> Vec<crate::stale::Batch> {
-        let Ok(sess_list) = self.sess_list.read() else {
-            return Vec::new();
-        };
-        let mut batches: HashMap<String, Vec<String>> = HashMap::new();
-        let mut taken = Vec::new();
-        for sess in sess_list.values() {
-            if sess.is_expired(now) || sess.stale_check_at.is_none_or(|at| at > now) {
-                continue;
-            }
-            let Some(CleanUpCallback(uri)) = &sess.clean_up_callback else {
-                continue;
-            };
-            if batches.len() >= max_batches && !batches.contains_key(uri) {
-                continue;
-            }
-            let ids = batches.entry(uri.clone()).or_default();
-            if ids.len() < crate::stale::MAX_IDS {
-                ids.push(sess.binding_id.clone());
-                taken.push((sess.id, sess.unanswered_since.unwrap_or(now)));
-            }
-        }
-        drop(sess_list);
-        // Most passes take none, and then no lookup waits for this one.
-        if !taken.is_empty() {
-            if let Ok(mut sess_list) = self.sess_list.write() {
-                for (id, since) in taken {
-                    let retry = crate::stale::next_retry(now);
-                    sess_list.set_stale_check(id, Some(retry), Some(since));
-                }
-            }
+    /// (#3009), at most `max_batches` batches. A batch has bindings of one kind and one
+    /// callback URI, and a URI has one batch per kind. Their next question is moved to the
+    /// retry time, so one that is not answered comes again.
+    ///
+    /// When there is no room for all, each kind comes first in every third pass (#3210).
+    pub fn take_stale_batches(&self, now: i64, max_batches: usize) -> Vec<Batch> {
+        let first = self.stale_turn.fetch_add(1, Ordering::Relaxed);
+        let mut batches = Vec::new();
+        for n in 0..Kind::ALL.len() {
+            let kind = Kind::ALL[first.wrapping_add(n) % Kind::ALL.len()];
+            let room = max_batches - batches.len();
+            batches.extend(match kind {
+                Kind::PduSession => take_due(&self.sess_list, kind, now, room),
+                Kind::Ue => take_due(&self.ue_binding_list, kind, now, room),
+                Kind::MbsSession => take_due(&self.mbs_binding_list, kind, now, room),
+            });
         }
         batches
-            .into_iter()
-            .map(|(uri, ids)| crate::stale::Batch { uri, ids })
-            .collect()
     }
 
     /// The PCF said at `now` that these bindings are valid: the registration
     /// expiration time starts again (TS 29.521 §4.2.8.2).
-    pub fn confirm_bindings(&self, binding_ids: &[String], now: i64) {
-        let Ok(mut sess_list) = self.sess_list.write() else {
-            return;
-        };
-        for id in binding_ids {
-            if let Some(id) = sess_list.by_binding_id(id).map(|s| s.id) {
-                sess_list.set_stale_check(id, crate::stale::next_check(now), None);
-            }
+    pub fn confirm_bindings(&self, kind: Kind, binding_ids: &[String], now: i64) {
+        match kind {
+            Kind::PduSession => confirm(&self.sess_list, binding_ids, now),
+            Kind::Ue => confirm(&self.ue_binding_list, binding_ids, now),
+            Kind::MbsSession => confirm(&self.mbs_binding_list, binding_ids, now),
         }
     }
 
-    /// How many bindings the PCF has not confirmed for [`crate::stale::UNANSWERED_SECS`]
-    /// after it was first asked (#3009).
-    pub fn unanswered_count(&self, now: i64) -> usize {
-        let Ok(sess_list) = self.sess_list.read() else {
-            return 0;
-        };
-        let long = |since: i64| now - since >= crate::stale::UNANSWERED_SECS;
-        sess_list
-            .values()
-            .filter(|s| s.unanswered_since.is_some_and(long))
-            .count()
+    /// How many bindings of `kind` the PCF has not confirmed for
+    /// [`crate::stale::UNANSWERED_SECS`] after it was first asked (#3009).
+    pub fn unanswered_count(&self, kind: Kind, now: i64) -> usize {
+        match kind {
+            Kind::PduSession => unanswered(&self.sess_list, now),
+            Kind::Ue => unanswered(&self.ue_binding_list, now),
+            Kind::MbsSession => unanswered(&self.mbs_binding_list, now),
+        }
     }
 
     /// Find session by pool index
@@ -1742,6 +1717,64 @@ impl BsfContext {
     }
 }
 
+/// [`BsfContext::take_stale_batches`] of one table.
+fn take_due<T: AskedAbout>(
+    list: &RwLock<T>,
+    kind: Kind,
+    now: i64,
+    max_batches: usize,
+) -> Vec<Batch> {
+    let mut batches: HashMap<String, Vec<String>> = HashMap::new();
+    if max_batches == 0 {
+        return Vec::new();
+    }
+    if let Ok(list) = list.read() {
+        for (id, clean_up) in list.clean_ups(now) {
+            let Some(CleanUpCallback(uri)) = clean_up.is_due(now) else {
+                continue;
+            };
+            if batches.len() >= max_batches && !batches.contains_key(uri) {
+                continue;
+            }
+            let ids = batches.entry(uri.clone()).or_default();
+            if ids.len() < crate::stale::MAX_IDS {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    // Most passes take none, and then no lookup waits for this one.
+    if !batches.is_empty() {
+        if let Ok(mut list) = list.write() {
+            for id in batches.values().flatten() {
+                if let Some(clean_up) = list.clean_up_mut(id) {
+                    clean_up.is_asked(now);
+                }
+            }
+        }
+    }
+    let batches = batches.into_iter();
+    batches.map(|(uri, ids)| Batch { kind, uri, ids }).collect()
+}
+
+fn confirm<T: AskedAbout>(list: &RwLock<T>, binding_ids: &[String], now: i64) {
+    if let Ok(mut list) = list.write() {
+        for id in binding_ids {
+            if let Some(clean_up) = list.clean_up_mut(id) {
+                clean_up.confirm(now);
+            }
+        }
+    }
+}
+
+fn unanswered<T: AskedAbout>(list: &RwLock<T>, now: i64) -> usize {
+    let count = |list: &T| {
+        list.clean_ups(now)
+            .filter(|(_, c)| c.is_unanswered(now))
+            .count()
+    };
+    list.read().map(|list| count(&list)).unwrap_or(0)
+}
+
 impl BsfContext {
     /// Install a binding loaded from the database (startup restore path).
     ///
@@ -1749,9 +1782,7 @@ impl BsfContext {
     /// session-id allocator past the loaded id to avoid collisions.
     pub fn install_loaded_binding(&self, mut sess: BsfSess) {
         // #3009: its PCF is asked about it; age alone does not remove it.
-        if sess.clean_up_callback.is_some() {
-            sess.stale_check_at = crate::stale::next_check(now_epoch());
-        }
+        sess.clean_up.confirm(now_epoch());
         let id = sess.id;
         if let Ok(mut sess_list) = self.sess_list.write() {
             sess_list.put(sess);
@@ -1848,7 +1879,7 @@ pub fn sess_to_doc(sess: &BsfSess) -> nextgcore_dbi::mongodb::bson::Document {
     if let Some(ref v) = sess.owner {
         d.insert("owner", v);
     }
-    if let Some(CleanUpCallback(ref v)) = sess.clean_up_callback {
+    if let Some(CleanUpCallback(ref v)) = sess.clean_up.callback {
         d.insert("clean_up_callback", v);
     }
     if let Some(ref v) = sess.pcf_diam_realm {
@@ -1940,7 +1971,7 @@ pub fn doc_to_sess(doc: &nextgcore_dbi::mongodb::bson::Document) -> BsfSess {
         sess.owner = Some(v.to_string());
     }
     if let Ok(v) = doc.get_str("clean_up_callback") {
-        sess.clean_up_callback = Some(CleanUpCallback(v.to_string()));
+        sess.clean_up.callback = Some(CleanUpCallback(v.to_string()));
     }
     if let Ok(v) = doc.get_str("pcf_diam_realm") {
         sess.pcf_diam_realm = Some(v.to_string());
@@ -2453,6 +2484,7 @@ mod tests {
             recovery_time: None,
             management_features: 0,
             owner: None,
+            clean_up: CleanUp::default(),
         };
         assert!(ctx.ue_binding_add(ue("a")).is_ok());
         assert_eq!(ctx.ue_binding_add(ue("b")), Err(BindingRefused::Full));
@@ -2469,6 +2501,7 @@ mod tests {
             recovery_time: None,
             management_features: 0,
             owner: None,
+            clean_up: CleanUp::default(),
         };
         assert!(ctx.mbs_binding_add(mbs("a")).is_ok());
         assert_eq!(ctx.mbs_binding_add(mbs("b")), Err(BindingRefused::Full));
@@ -3104,6 +3137,7 @@ mod tests {
             recovery_time: None,
             management_features: 0x1,
             owner: None,
+            clean_up: CleanUp::default(),
         };
         ctx.ue_binding_add(b.clone()).unwrap();
 
@@ -3166,6 +3200,7 @@ mod tests {
             recovery_time: None,
             management_features: 0x1,
             owner: None,
+            clean_up: CleanUp::default(),
         };
         ctx.mbs_binding_add(b1.clone()).unwrap();
 
@@ -3188,6 +3223,7 @@ mod tests {
             recovery_time: None,
             management_features: 0x1,
             owner: None,
+            clean_up: CleanUp::default(),
         };
         ctx.mbs_binding_add(b2).unwrap();
         assert_eq!(ctx.mbs_binding_find_by_mbs_session_id(&id_abc).len(), 2);
@@ -3284,7 +3320,7 @@ mod tests {
         let mut dated = BsfSess::new(12);
         dated.expiry_epoch = Some(now + 100);
         let mut asked = BsfSess::new(13);
-        asked.clean_up_callback = Some(CleanUpCallback("http://pcf:7777/x/t".to_string()));
+        asked.clean_up.callback = Some(CleanUpCallback("http://pcf:7777/x/t".to_string()));
         let dated_id = dated.binding_id.clone();
         for sess in [plain, dated, asked] {
             ctx.install_loaded_binding(sess);
@@ -3293,10 +3329,10 @@ mod tests {
         assert_eq!(ctx.sweep_expired(now + year), vec![dated_id]);
         assert!(ctx
             .sess_find(11)
-            .is_some_and(|s| s.stale_check_at.is_none()));
+            .is_some_and(|s| s.clean_up.check_at.is_none()));
         assert!(ctx
             .sess_find(13)
-            .is_some_and(|s| s.stale_check_at.is_some()));
+            .is_some_and(|s| s.clean_up.check_at.is_some()));
     }
 
     /// #3009: a binding whose PCF does not answer is counted after an hour of
@@ -3309,16 +3345,92 @@ mod tests {
         let mut sess = ctx
             .sess_add_by_ip_address(Some("10.30.9.20"), None)
             .unwrap();
-        sess.set_clean_up_callback(Some("http://pcf:7777/x/t"));
-        sess.stale_check_at = Some(now);
+        sess.clean_up = CleanUp::at(Some("http://pcf:7777/x/t"));
+        sess.clean_up.check_at = Some(now);
         assert!(ctx.sess_update(&sess));
         let hour = crate::stale::UNANSWERED_SECS;
         assert_eq!(ctx.take_stale_batches(now, 1).len(), 1);
         assert_eq!(ctx.take_stale_batches(now + 600, 1).len(), 1, "again");
-        assert_eq!(ctx.unanswered_count(now + hour - 1), 0);
-        assert_eq!(ctx.unanswered_count(now + hour), 1);
-        ctx.confirm_bindings(&[sess.binding_id], now + hour);
-        assert_eq!(ctx.unanswered_count(now + hour), 0);
+        assert_eq!(ctx.unanswered_count(Kind::PduSession, now + hour - 1), 0);
+        assert_eq!(ctx.unanswered_count(Kind::PduSession, now + hour), 1);
+        ctx.confirm_bindings(Kind::PduSession, &[sess.binding_id], now + hour);
+        assert_eq!(ctx.unanswered_count(Kind::PduSession, now + hour), 0);
+    }
+
+    /// #3210: UE and MBS session bindings are asked about as well, never with those of
+    /// another kind in one question. Without room for all, each kind has its turn, and each
+    /// is counted for itself.
+    #[test]
+    fn each_kind_of_binding_has_its_turn_3210() {
+        let mut ctx = BsfContext::new();
+        ctx.init(10);
+        let now = now_epoch();
+        let clean_up = || {
+            let mut clean_up = CleanUp::at(Some("http://pcf:7777/x/t"));
+            assert!(clean_up.is_due(now).is_none(), "not at once");
+            clean_up.check_at = Some(now);
+            clean_up
+        };
+        let added = ctx.sess_add_by_ip_address(Some("10.30.9.21"), None);
+        let mut sess = added.unwrap();
+        sess.clean_up = clean_up();
+        assert!(ctx.sess_update(&sess));
+        for (id, clean_up) in [("ue", clean_up()), ("ue-plain", CleanUp::at(None))] {
+            let binding = PcfUeBinding {
+                binding_id: id.to_string(),
+                clean_up,
+                ..Default::default()
+            };
+            ctx.ue_binding_add(binding).unwrap();
+        }
+        for (id, clean_up) in [("mbs", clean_up()), ("mbs-plain", CleanUp::at(None))] {
+            let binding = PcfMbsBinding {
+                binding_id: id.to_string(),
+                mbs_session_id: serde_json::json!({ "ssm": id }),
+                pcf_fqdn: None,
+                pcf_ip: Vec::new(),
+                pcf_id: None,
+                pcf_set_id: None,
+                bind_level: None,
+                recovery_time: None,
+                management_features: 0,
+                owner: None,
+                clean_up,
+            };
+            ctx.mbs_binding_add(binding).unwrap();
+        }
+        let ids = [sess.binding_id.as_str(), "ue", "mbs"];
+        let hour = crate::stale::UNANSWERED_SECS;
+        // The PDU session binding is due in every pass, and there is room for one question.
+        let mut asked = Vec::new();
+        for _ in 0..3 {
+            let mut sess = ctx.sess_find(sess.id).unwrap();
+            sess.clean_up.check_at = Some(now);
+            assert!(ctx.sess_update(&sess));
+            asked.extend(ctx.take_stale_batches(now, 1));
+        }
+        for (kind, id) in Kind::ALL.into_iter().zip(ids) {
+            let of_kind: Vec<&Batch> = asked.iter().filter(|b| b.kind == kind).collect();
+            assert_eq!(of_kind.len(), 1, "{kind:?}");
+            assert_eq!(of_kind[0].ids, [id]);
+            assert_eq!(ctx.unanswered_count(kind, now + hour - 1), 0);
+        }
+        let mut all = ctx.take_stale_batches(now + crate::stale::RETRY_SECS, 8);
+        all.sort_by_key(|b| Kind::ALL.iter().position(|kind| *kind == b.kind));
+        assert_eq!(all.len(), 3, "each comes again");
+        for (batch, id) in all.iter().zip(ids) {
+            assert_eq!(batch.ids, [id]);
+            // Since the first question, not since the last one.
+            assert_eq!(ctx.unanswered_count(batch.kind, now + hour), 1);
+            let of_all = ids.map(str::to_string);
+            for other in Kind::ALL.into_iter().filter(|kind| *kind != batch.kind) {
+                ctx.confirm_bindings(other, &[id.to_string()], now + hour);
+            }
+            assert_eq!(ctx.unanswered_count(batch.kind, now + hour), 1, "not it");
+            ctx.confirm_bindings(batch.kind, &of_all, now + hour);
+            assert_eq!(ctx.unanswered_count(batch.kind, now + hour), 0);
+        }
+        assert!(ctx.take_stale_batches(now + hour, 8).is_empty());
     }
 
     /// #3009: the questions are bounded: one batch per callback URI, at most
@@ -3332,8 +3444,8 @@ mod tests {
         let due = |n: usize, uri: &str| {
             let addr = format!("10.30.{}.{}", 90 + n / 250, n % 250);
             let mut sess = ctx.sess_add_by_ip_address(Some(&addr), None).unwrap();
-            sess.set_clean_up_callback(Some(uri));
-            sess.stale_check_at = Some(now);
+            sess.clean_up = CleanUp::at(Some(uri));
+            sess.clean_up.check_at = Some(now);
             assert!(ctx.sess_update(&sess));
         };
         for n in 0..crate::stale::MAX_IDS + 1 {

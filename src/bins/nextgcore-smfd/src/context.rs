@@ -2162,6 +2162,9 @@ struct Snapshot {
     /// process's records, so the global context's.
     #[serde(rename = "pendingN4Deletions")]
     pending_n4_deletions: Vec<crate::n4_release::Pending>,
+    /// #2737: the ended sessions whose last usage no CHF has taken. The process's, too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kept_charging: Vec<crate::usage_mon::Kept>,
 }
 
 /// A UPF's N3 uplink F-TEID.
@@ -2721,6 +2724,18 @@ impl SmfContext {
     /// The largest boot epoch; EPC SEIDs stay below the 5G base (2^48).
     const MAX_BOOT_EPOCH: u64 = 0xFFFF;
 
+    /// The state as it is written, and read again.
+    #[cfg(test)]
+    pub(crate) fn state_for_test(&self) -> serde_json::Value {
+        serde_json::to_value(self.snapshot()).expect("JSON")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_for_test(&self, doc: &serde_json::Value) {
+        let restored = self.restore_from(doc, std::path::Path::new("test"));
+        restored.expect("it is read");
+    }
+
     /// Start this incarnation's boot epoch after `previous` (#718 review n3) and
     /// move the EPC SEID counter into it.
     fn begin_boot_epoch(&self, previous: u64) {
@@ -2872,6 +2887,12 @@ impl SmfContext {
             pending_cleanups: crate::reconcile::snapshot(),
             pending_n4_deletions: if self.is_global {
                 crate::n4_release::snapshot()
+            } else {
+                Vec::new()
+            },
+            // After the bindings: one that ends meanwhile is then in both, not in none.
+            kept_charging: if self.is_global {
+                crate::usage_mon::kept()
             } else {
                 Vec::new()
             },
@@ -3044,10 +3065,29 @@ impl SmfContext {
         // "1" again: it overwrote the restored `pfcp_sessions["1"]` and was
         // established under the same CP SEID the UPF had retained for the old one,
         // so the old session's Session Reports reached the new UE.
+        // #2737: absent before it existed.
+        let kept: Vec<crate::usage_mon::Kept> = (doc.get("keptCharging"))
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| match serde_json::from_value(v.clone()) {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    log::warn!("skipping an unreadable ended charging session: {e}");
+                    None
+                }
+            })
+            // One that ended while the snapshot was taken is in both.
+            .filter(|k: &crate::usage_mon::Kept| {
+                let binding = policy_bindings.get(&k.reference);
+                binding.is_none_or(|b| b.usage.charging.is_none())
+            })
+            .collect();
         let max_ref = pfcp_sessions
             .keys()
             .chain(policy_bindings.keys())
             .chain(cp_n4_seids.keys())
+            .chain(kept.iter().map(|k| &k.reference))
             .filter_map(|r| sm_context_ref_index(r).map(u64::from))
             .max();
         if let Some(max_ref) = max_ref {
@@ -3057,8 +3097,12 @@ impl SmfContext {
         let max_seid = cp_n4_seids
             .values()
             .copied()
+            .chain(kept.iter().map(|k| k.usage.smf_seid))
             .filter(|seid| *seid < FIVE_G_CP_SEID_BASE)
             .max();
+        if self.is_global {
+            crate::usage_mon::restore_kept(kept);
+        }
         if let Some(max_seid) = max_seid {
             self.n4_seid_generator
                 .fetch_max(max_seid.saturating_add(1), Ordering::SeqCst);

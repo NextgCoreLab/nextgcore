@@ -370,6 +370,19 @@ The PCF can limit how much a subscriber uses (#3157, TS 29.512 §4.2.6.5.3, feat
 - Limits of PCC rules need `smf.policy.pcc_sdf_enforcement`; without it only the limit of the session counts.
 - Not supported: `monitoringTime` and the thresholds for after it (a warning is logged), sessions that came from EPS, and the dedicated bearers of a session that moved to EPS.
 
+## Traffic to an edge site
+
+The SMF does not steer the traffic of a PCC rule to a DNAI (TS 23.501 §5.6.7), and does not offer
+the PCF the feature TSC. A PCF that sends `routeToLocs` all the same is told so:
+
+- the QoS and the gate of the rule are enforced, and its traffic stays on the path of the session;
+- the rule is reported `ACTIVE` with `DNAI_STEERING_ERROR`, once, and again when its locations change.
+  A change that brings the locations is applied but for them: `ACTIVE` does not mean here that the rule
+  stays as it was.
+
+With `smf.policy.pcc_sdf_enforcement: false` no rule is enforced, and none is reported.
+`upPathChgEvent` in a rule is ignored: the path does not change, so there is nothing to notify.
+
 ## Charging
 
 The SMF charges PDU sessions offline at a CHF (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). Quotas (online charging) are not supported yet: a rule with `online: true` is reported like an offline one, and nothing stops its traffic. A warning says so, once for a PCF and DNN.
@@ -383,6 +396,10 @@ smf:
     volume_limit_bytes: 1000000000
     max_condition_changes: 20
     default_rating_group: 1            # optional
+    failure_handling: continue
+    attempts: 4
+    keep_sessions: 10000
+    keep_hours: 24
 ```
 
 | Key | Default | Meaning |
@@ -393,8 +410,12 @@ smf:
 | `volume_limit_bytes` | 1000000000 | The charged traffic of a session after which it is reported. |
 | `max_condition_changes` | 20 | How many changes of location, AMF, QoS and so on wait in containers before they are reported. |
 | `default_rating_group` | none | The rating group of traffic that has none from the PCF. Without it such traffic is not charged. |
+| `failure_handling` | `continue` | What happens to a PDU session when no CHF answers, see below: `continue`, `terminate` or `retry_and_terminate`. |
+| `attempts` | 4 | How often a request is sent without an answer before another CHF is tried and `failure_handling` applies. With 4 that is after about 7 s, and later if the CHF takes the connection and does not answer. |
+| `keep_sessions` | 10000 | How many PDU sessions that have ended are kept when no CHF took their last usage in `attempts` tries. |
+| `keep_hours` | 24 | How long such a session is kept. |
 
-Triggers that the CHF gives in an answer replace the limits and the default triggers for that session. An unknown key or a `chf` that is not a URI stops the start.
+Triggers that the CHF gives in an answer replace the limits and the default triggers for that session. An unknown key, a `chf` that is not a URI, or 0 for `attempts`, `keep_sessions` or `keep_hours` stops the start.
 
 **Which CHF of the NRF.** One that serves the subscriber: its `chfInfo` can limit it to ranges of SUPIs, GPSIs and home networks (`plmnRangeList`), and its `sNssais` to slices. Of these, the priority and the capacity decide. With delegated discovery the SCP gets the SUPI, the GPSI and the slice, but not the home network.
 
@@ -402,9 +423,22 @@ Triggers that the CHF gives in an answer replace the limits and the default trig
 
 **What is reported.** The UPF counts the traffic of each rating group (and service, with `SER_ID_LEVEL`) with a URR of its own. A charging session is opened when the PDU session is established, updated when a limit or an immediate trigger is met, and ended with the PDU session. Changes of PLMN, RAT, time zone and Session-AMBR are reported at once; changes of location, AMF and QoS wait for the next report.
 
-**When the CHF is down.** Establishment does not wait for the CHF and does not fail. A request without an answer is sent again after 1 s, then 2 s and so on up to 60 s, and usage goes on being counted. After the end of the PDU session it is tried five times, about 30 s; then the last usage of the session is lost, with a warning. A stop of the SMF in this time loses it, too. The last usage comes with the UPF's answer to the deletion of the session, whoever ends it. A UPF that is lost gives none: the SMF waits 10 s, sends what it knows and logs a warning.
+**When the CHF is down.** Establishment does not wait for the CHF and does not fail. A request without an answer is sent again after 1 s, then 2 s and so on up to 60 s, and usage goes on being counted. After `attempts` tries:
 
-Such a session counts in `smf_charging_sessions_lost_total`.
+- **Another CHF** goes on with the session if the CHF has said that it supports that (`sessionFailover: FAILOVER_SUPPORTED` in an answer). It is one that the NRF lists and that serves the subscriber, the `secondaryChfAddress` of the PCF, or one that the SCP finds. If it does not know the session, the session is opened there with the same usage. A configured `chf` has no other one. The first request of a session goes to another CHF at each try, whatever the CHFs support. If a CHF took a request and its answer was lost, two CHFs can have the same usage: the Charging ID and the numbers of the containers (`localSequenceNumber`) are the same at both, so the billing can find it.
+- **`failure_handling`** says what happens to the PDU session if no other CHF answers. What the CHF says in an answer (`failureHandling`) comes before the setting.
+
+| Value | The PDU session |
+|---|---|
+| `continue` | goes on, and its usage is kept |
+| `retry_and_terminate` | is released if no other CHF answers either, with 5GSM cause #38 |
+| `terminate` | is released, and no other CHF is asked |
+
+With the last two a UE can establish the session again while the CHF is still down; it is released again after the attempts.
+
+**The last usage** comes with the UPF's answer to the deletion of the session, whoever ends it. If no CHF takes it, it is kept and sent again, every 5 minutes at the longest. With a state file (`--state-file`) it is kept over a restart of the SMF, too; without one a restart loses it. If more than `keep_sessions` wait after `attempts` tries, the oldest one is lost, and each one is lost after `keep_hours`, with a warning. Sessions that have only just ended do not count, so a release of many sessions at once loses nothing while a CHF answers. After a restart each kept session is sent again before one of them is dropped. A kept session takes about 2.5 kB in the state file, which is written as a whole. `smf_charging_sessions_kept` says how many wait after `attempts` tries; for some seconds after a session has ended it does not count there. A UPF that is lost gives no last usage: the SMF waits 10 s, sends what it knows and logs a warning.
+
+A PDU session whose usage is lost counts in `smf_charging_sessions_lost_total`.
 
 **When the NRF lists no CHF any more**, or the SCP finds none, after there was one, the SMF takes it as down and not as taken away: a CHF that crashed looks the same. PDU sessions go on being counted, new ones too, and are reported when a CHF for them is there again. The log has one warning when this begins (`Charging: no CHF is found any more`) and one line when it ends. After a restart the charged sessions of the state file say that there was one.
 
@@ -416,6 +450,7 @@ Such a session counts in `smf_charging_sessions_lost_total`.
 
 | Metric | Counts |
 |---|---|
+| `smf_charging_sessions_kept` | PDU sessions that have ended and whose last usage no CHF took in `attempts` tries (a gauge). It stays above 0 while the CHF is down, and a normal release of many sessions does not raise it |
 | `smf_charging_requests_failed_total` | Charging Data Requests that the CHF did not answer or did not take |
 | `smf_charging_sessions_lost_total` | PDU sessions of whose usage a part went to no CHF: none took it, the CHF refused the session, or the UPF did not give the last of it. Any increase is usage that is not billed |
 | `smf_pcc_rules_not_charged_total` | PCC rules, for each session, that the PCF has charged and whose usage goes to no CHF. The first one for a PCF and DNN is also a warning |
@@ -779,6 +814,10 @@ and event (TS 23.502 §4.15.1), so the subscription stays until it expires or it
 Without `SMF_UDM=true` the SMF asks no UDM, does not know the groups, and answers a `groupId` with `400`.
 
 With the feature PduSessionStatus (`"supportedFeatures": "4"`), `PDU_SES_EST` and `PDU_SES_REL` also have the DNN, the PDU session type, the IPv4 address and the IPv6 prefix of the session (#2734).
+
+The events sent are `PDU_SES_EST`, `PDU_SES_REL` and `QOS_MON`. A subscription to another one, such
+as `UP_PATH_CH`, is stored and answered with `201`, and no notification follows for that event:
+TS 29.508 has no error for an event that an SMF does not detect.
 
 Notifications are sent in order for each subscription, and no session waits for them. After a
 failure the SMF waits 1 s, twice as long after each further one, at most 60 s. Subscriptions and

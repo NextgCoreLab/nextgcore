@@ -275,8 +275,8 @@ async fn the_answer_names_the_producer_2931() {
     }
 }
 
-/// What the answer tells of is at the producer that gave it. One that the NF found itself, or
-/// that the answer does not name, stays as it is.
+/// What the answer tells of is at the producer that gave it, whoever found that one (#3532). One
+/// that the answer does not name is the one that was asked.
 #[test]
 fn a_resource_is_at_the_producer_that_answered_2931() {
     let delegated = Producer::Delegated(a_udm());
@@ -290,11 +290,12 @@ fn a_resource_is_at_the_producer_that_answered_2931() {
         let mut answer = SbiResponse::with_status(201);
         answer.header.authority = named.map(str::to_string);
         let at = at.map(|(host, port)| Producer::At(host.to_string(), port));
-        assert_eq!(
-            delegated.of_answer(&answer),
-            at.unwrap_or_else(|| delegated.clone())
-        );
-        assert_eq!(found.of_answer(&answer), found);
+        for asked in [&delegated, &found] {
+            assert_eq!(
+                asked.of_answer(&answer),
+                at.clone().unwrap_or(asked.clone())
+            );
+        }
     }
 }
 

@@ -29,7 +29,18 @@ version and the extraction command here when you do.
 
 Release 18 added these transfers and messages, so the Release 17 module does not
 have them, and its `NGAP-PDU` does not have the procedure:
-`src/broadcast_transport.rs` makes and reads the PDU around the messages. They were copied by hand from the text of the
+`src/broadcast_transport.rs` and `src/later_procedure.rs` make and read the PDU around the messages. They were copied by hand from the text of the
 specification; the comments are not kept. The module name is ours: the file
 imports what it uses from `ngap-17.9.asn`, which stays unchanged. Delete this file
 when the full module moves to Release 18 or later.
+
+# ngap-18-ng-removal.asn provenance
+
+| field | value |
+|---|---|
+| specification | 3GPP TS 38.413 (NGAP), V19.3.0, modules `NGAP-PDU-Contents` and `NGAP-Constants` |
+| content | `NGRemovalRequest`, `NGRemovalResponse`, `NGRemovalFailure`, their IE sets, and the procedure code |
+
+As the file above: Release 18 added the procedure (§8.7.9), the text was copied by
+hand, the module name is ours, `src/ng_removal.rs` has the PDUs, and the file goes when
+the full module moves to Release 18 or later.

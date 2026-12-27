@@ -1,6 +1,6 @@
 //! What a UE is told of its session after the establishment: the mapped EPS bearer context
 //! (#3483), all QoS flows when it takes the session over (#3482), and one command when the
-//! user plane is set up during a modification (#3245).
+//! user plane is set up during a modification (#3245), and what a replaced command had (#3658).
 
 use super::qos_flows::{modified, modify_response, own, video_rule, Session};
 use super::session_modification::part;
@@ -343,5 +343,238 @@ async fn a_takeover_tells_the_ue_all_flows_3482() {
     assert!(now.qos_unsynced.ue_rules.is_empty() && now.qos_unsynced.ue_flows.is_empty());
     set_up(&s).await;
     assert!(s.rig.binding().qos_unsynced.is_empty());
+    s.end().await;
+}
+
+fn ambr(uplink: &str) -> Value {
+    json!({ "sessRules": { "s": { "authSessAmbr": { "uplink": uplink, "downlink": "4 Mbps" } } } })
+}
+
+/// The mapped context of `command` and the default flow's description, which is the first.
+fn default_flow_in(s: &Session, command: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let ies = ies(command, 4);
+    let description = value(&ies, 0x79).filter(|d| d[0] == s.rig.binding().qfi);
+    (value(&ies, 0x75), description.map(|d| d[..9].to_vec()))
+}
+
+/// With 5QI `five_qi`, on EPS bearer 6.
+fn told(s: &Session, five_qi: u8) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let description = vec![s.rig.binding().qfi, 0x20, 0x42, 1, 1, five_qi, 7, 1, 0x60];
+    (created(five_qi), Some(description))
+}
+
+/// A command has the default flow until the UE has confirmed one that has it as it is now.
+#[tokio::test]
+async fn a_later_command_has_the_unconfirmed_default_flow_3658() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let complete = mt::PDU_SESSION_MODIFICATION_COMPLETE;
+    let s = Session::new(77).await;
+    update_binding(&s.rig.reference, |b| b.mapped_eps_bearer_id = Some(6));
+    let unconfirmed = || s.rig.binding().qos_unsynced.ue_default_flow;
+
+    let (_, _, first, _) = s.notify(default_qos(7, json!({}))).await;
+    let (_, _, second, _) = s.notify(ambr("3 Mbps")).await;
+    for command in [&first, &second] {
+        assert_eq!(default_flow_in(&s, command), told(&s, 7), "{command:02x?}");
+    }
+    // The second is the one that T3591 repeats, and its answer counts.
+    assert_eq!(running(&s).unwrap().command, second);
+    assert_eq!(s.ue_answers(complete, &[]).await, 204);
+    assert!(unconfirmed());
+    s.confirmed().await;
+    assert!(!unconfirmed());
+    let (_, _, third, _) = s.notify(ambr("5 Mbps")).await;
+    assert_eq!(default_flow_in(&s, &third), (None, None));
+    s.confirmed().await;
+
+    // Back to 5QI 7 before the UE has answered: it may have the 5.
+    s.notify(default_qos(5, json!({}))).await;
+    let (_, _, back, _) = s.notify(default_qos(7, json!({}))).await;
+    assert_eq!(default_flow_in(&s, &back), told(&s, 7));
+    s.confirmed().await;
+
+    // The deletion of the context as well.
+    let (_, _, gone, _) = s.notify(default_qos(69, json!({}))).await;
+    let (_, _, again, _) = s.notify(ambr("6 Mbps")).await;
+    for command in [&gone, &again] {
+        let (context, description) = default_flow_in(&s, command);
+        assert_eq!(context, Some(DELETED.to_vec()));
+        assert_eq!(description, told(&s, 69).1);
+    }
+    s.confirmed().await;
+    assert!(!unconfirmed());
+    s.end().await;
+}
+
+/// The UE never answers, or refuses the command: the next one has the default flow again, as
+/// the state file keeps it. A QoS Monitoring Request replaces a command too.
+#[tokio::test]
+async fn a_default_flow_the_ue_did_not_take_is_told_again_3658() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let s = Session::new(78).await;
+    update_binding(&s.rig.reference, |b| b.mapped_eps_bearer_id = Some(6));
+    s.notify(default_qos(7, json!({}))).await;
+    cancel_gsm_timer(&s.rig.reference, T3591);
+    let kept = serde_json::to_value(&s.rig.binding().qos_unsynced).unwrap();
+    assert_eq!(kept["ueDefaultFlow"], true);
+    let restored: qos_flow::Unsynced = serde_json::from_value(kept).unwrap();
+    assert_eq!(restored, s.rig.binding().qos_unsynced);
+    let (_, _, next, _) = s.notify(ambr("3 Mbps")).await;
+    assert_eq!(default_flow_in(&s, &next), told(&s, 7));
+
+    let reject = mt::PDU_SESSION_MODIFICATION_COMMAND_REJECT;
+    assert_eq!(s.ue_answers(reject, &[0x1F]).await, 204);
+    side_effects_settled().await;
+    let (_, _, next, _) = s.notify(ambr("5 Mbps")).await;
+    assert_eq!(default_flow_in(&s, &next), told(&s, 7));
+
+    // With the flows of PCC rules, for the UE and the NG-RAN.
+    s.notify(own("A", 101, "BIDIRECTIONAL", 5, json!({}))).await;
+    let of_rule = *s.qfis().last().unwrap();
+    s.sent.lock().unwrap().clear();
+    let start = n2_transfer::QosMonitoringRequest::Both;
+    let sent = signal_qos_monitoring(&s.rig.reference, start).await;
+    assert_eq!(sent, QosMonitoringSignal::Sent);
+    let (command, transfer) = s.next_transfer().await;
+    assert_eq!(default_flow_in(&s, &command), told(&s, 7));
+    let flow = [of_rule, 0x20, 0x41, 1, 1, 5];
+    let described = value(&ies(&command, 4), 0x79).unwrap();
+    assert!(described.windows(6).any(|w| w == flow), "{described:02x?}");
+    assert!(modified(&transfer).0.iter().any(|f| f.0 == of_rule));
+
+    // And the flow that is released.
+    s.confirmed().await;
+    s.notify(json!({ "pccRules": { "A": null } })).await;
+    s.sent.lock().unwrap().clear();
+    signal_qos_monitoring(&s.rig.reference, start).await;
+    let (_, transfer) = s.next_transfer().await;
+    assert_eq!(modified(&transfer).1, [of_rule]);
+    s.end().await;
+}
+
+/// The accept of a takeover has the default flow, so no command has to.
+#[tokio::test]
+async fn a_takeover_tells_the_ue_the_default_flow_3658() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let s = Session::new(10).await;
+    s.notify(default_qos(7, json!({}))).await;
+    assert!(s.rig.binding().qos_unsynced.ue_default_flow);
+    let request = create(
+        &s.rig.binding().supi,
+        10,
+        9,
+        1,
+        "new",
+        "EXISTING_PDU_SESSION",
+    );
+    assert_eq!(handle_sm_context_create(&request).await.status, 201);
+    assert!(!s.rig.binding().qos_unsynced.ue_default_flow);
+    s.end().await;
+}
+
+/// The same for a change of the subscription, without a PCF.
+#[tokio::test]
+async fn a_subscribed_default_flow_is_told_until_confirmed_3658() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let s = Session::new(79).await;
+    update_binding(&s.rig.reference, |b| {
+        b.sm_policy_id = None;
+        b.mapped_eps_bearer_id = Some(6);
+    });
+    let (udm, _, answer, _) = super::subscription::udm_answering().await;
+    for uplink in ["3 Mbps", "5 Mbps"] {
+        s.sent.lock().unwrap().clear();
+        *answer.lock().unwrap() = super::subscription::configured(
+            "internet",
+            json!({
+                "5gQosProfile": { "5qi": 7, "arp": { "priorityLevel": 8,
+                    "preemptCap": "NOT_PREEMPT", "preemptVuln": "PREEMPTABLE" } },
+                "sessionAmbr": { "uplink": uplink, "downlink": "4 Mbps" },
+            }),
+        );
+        let changed = SbiRequest::post("/").with_body(r#"{"notifyItems":[]}"#, "application/json");
+        let status = handle_sdm_notification(&s.rig.reference, &changed)
+            .await
+            .status;
+        assert_eq!(status, 204);
+        let (command, _) = s.next_transfer().await;
+        assert_eq!(default_flow_in(&s, &command), told(&s, 7), "{uplink}");
+    }
+    udm::set_for_test(false);
+    udm.stop().await.ok();
+    s.end().await;
+}
+
+/// A GBR default flow without known bit rates cannot be described. The answer to a command
+/// without it does not confirm it.
+#[tokio::test]
+async fn a_default_flow_left_out_stays_unconfirmed_3658() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let s = Session::new(80).await;
+    update_binding(&s.rig.reference, |b| {
+        b.five_qi = 1;
+        b.qos_unsynced.ue_default_flow = true;
+    });
+    let before = context::PolicyBinding {
+        ambr_ul_bps: 1,
+        ..s.rig.binding()
+    };
+    signal_policy_change(&s.rig.reference, &before);
+    let (command, _) = s.next_transfer().await;
+    assert_eq!(default_flow_in(&s, &command), (None, None));
+    let complete = mt::PDU_SESSION_MODIFICATION_COMPLETE;
+    assert_eq!(s.ue_answers(complete, &[]).await, 204);
+    assert!(s.rig.binding().qos_unsynced.ue_default_flow);
+
+    // Nothing is sent when it is all that has changed.
+    let before = context::PolicyBinding {
+        five_qi: 9,
+        ..s.rig.binding()
+    };
+    signal_policy_change(&s.rig.reference, &before);
+    assert!(running(&s).is_none());
+    s.end().await;
+}
+
+/// New bit rates of the default flow are told until they are confirmed, as a new 5QI is, and
+/// the answer to a command with the former ones does not confirm them.
+#[tokio::test]
+async fn new_rates_of_the_default_flow_are_told_until_confirmed_3658() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let s = Session::new(81).await;
+    let rates = |gbr: &str| {
+        let rates = json!({ "gbrUl": gbr, "gbrDl": gbr, "maxbrUl": "3 Mbps", "maxbrDl": "3 Mbps" });
+        default_qos(1, rates)
+    };
+    let unconfirmed = || s.rig.binding().qos_unsynced.ue_default_flow;
+    let (_, _, first, _) = s.notify(rates("1 Mbps")).await;
+    s.confirmed().await;
+    assert!(!unconfirmed());
+
+    let (_, _, second, _) = s.notify(rates("2 Mbps")).await;
+    assert!(unconfirmed());
+    let (_, _, third, _) = s.notify(ambr("5 Mbps")).await;
+    let described = |command: &[u8]| {
+        let of_default = value(&ies(command, 4), 0x79).filter(|d| d[0] == s.rig.binding().qfi);
+        of_default.expect("the default flow")
+    };
+    assert_ne!(described(&second), described(&first));
+    assert_eq!(described(&third), described(&second));
+
+    // Changed again, and the UE answers before the command with it is sent.
+    update_binding(&s.rig.reference, |b| {
+        b.change_default_flow(|b| b.five_qi = 7);
+    });
+    let complete = mt::PDU_SESSION_MODIFICATION_COMPLETE;
+    for _ in 0..2 {
+        assert_eq!(s.ue_answers(complete, &[]).await, 204);
+    }
+    assert!(unconfirmed());
     s.end().await;
 }

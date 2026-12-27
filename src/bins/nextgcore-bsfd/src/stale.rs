@@ -1,8 +1,8 @@
-//! Clean-up of stale PDU session bindings (#3009; TS 29.521 §4.2.8.2, feature
-//! "StaleRegistration" of Table 5.8-1).
+//! Clean-up of stale bindings of PDU sessions (#3009), UEs and MBS sessions (#3210):
+//! TS 29.521 §4.2.8.2, feature "StaleRegistration" of Table 5.8-1.
 //!
-//! A binding lives as long as its PDU session, and only the PCF knows how long that
-//! is. So the BSF never removes one by age alone. From time to time it asks the PCF,
+//! A binding lives as long as its PDU session, UE context or MBS session, and only the PCF
+//! knows how long that is. So the BSF never removes one by age alone. From time to time it asks the PCF,
 //! at the `cleanUpCallbackUri` of the registration, whether its bindings are still
 //! valid, and removes those the PCF calls invalid. No answer, an error, and an answer
 //! that says nothing usable (204 included: the clause leaves it for further study)
@@ -15,15 +15,15 @@
 //!
 //! Each binding is asked about at a random time in the second half of the interval
 //! ([`next_check`]), so bindings registered together are not all due together. One
-//! request carries up to [`MAX_IDS`] ids of one callback URI, at most [`MAX_IN_FLIGHT`]
-//! requests run at once, and one URI has one request per pass.
+//! request carries up to [`MAX_IDS`] ids of one kind and one callback URI, at most
+//! [`MAX_IN_FLIGHT`] requests run at once, and one URI has one request per kind and pass.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
-use crate::context::bsf_self;
+use crate::context::{bsf_self, now_epoch};
 
 /// How long a binding goes unasked about, unless configured.
 pub const DEFAULT_INTERVAL_SECS: i64 = 3600;
@@ -78,9 +78,84 @@ pub fn next_retry(now: i64) -> i64 {
     spread(now, RETRY_SECS)
 }
 
+/// A `cleanUpCallbackUri`. It may hold a token of the PCF, so `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CleanUpCallback(pub String);
+
+impl std::fmt::Debug for CleanUpCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CleanUpCallback(..)")
+    }
+}
+
+/// Where and when the PCF of a binding is asked whether it is still valid.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanUp {
+    /// `cleanUpCallbackUri`. Held only when the PCF supports "StaleRegistration".
+    pub callback: Option<CleanUpCallback>,
+    /// When the BSF asks next (Unix epoch seconds); `None`: never.
+    pub check_at: Option<i64>,
+    /// When the first question was asked that the PCF has not answered for this
+    /// binding (Unix epoch seconds).
+    pub unanswered_since: Option<i64>,
+}
+
+impl CleanUp {
+    /// Ask at `uri`, the first time after the interval; without one, never.
+    pub fn at(uri: Option<&str>) -> Self {
+        let mut clean_up = Self {
+            callback: uri.map(|uri| CleanUpCallback(uri.to_string())),
+            ..Self::default()
+        };
+        clean_up.confirm(now_epoch());
+        clean_up
+    }
+
+    /// Registered or confirmed at `now`.
+    pub fn confirm(&mut self, now: i64) {
+        self.check_at = self.callback.as_ref().and_then(|_| next_check(now));
+        self.unanswered_since = None;
+    }
+
+    /// Where to ask, when it is time for it at `now`.
+    pub fn is_due(&self, now: i64) -> Option<&CleanUpCallback> {
+        let due = self.check_at.is_some_and(|at| at <= now);
+        self.callback.as_ref().filter(|_| due)
+    }
+
+    /// A question goes out at `now`.
+    pub fn is_asked(&mut self, now: i64) {
+        self.check_at = Some(next_retry(now));
+        self.unanswered_since.get_or_insert(now);
+    }
+
+    /// Whether the questions bring no answer since [`UNANSWERED_SECS`].
+    pub fn is_unanswered(&self, now: i64) -> bool {
+        self.unanswered_since
+            .is_some_and(|since| now - since >= UNANSWERED_SECS)
+    }
+}
+
+/// The kinds of bindings, each with its own resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `pcfBindings`
+    PduSession,
+    /// `pcf-ue-bindings`
+    Ue,
+    /// `pcf-mbs-bindings`
+    MbsSession,
+}
+
+impl Kind {
+    pub const ALL: [Self; 3] = [Self::PduSession, Self::Ue, Self::MbsSession];
+}
+
 /// Bindings to ask one callback URI about.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Batch {
+    /// The kind of all of them.
+    pub kind: Kind,
     /// The `cleanUpCallbackUri`.
     pub uri: String,
     /// The `bindingIds`, 1 to [`MAX_IDS`].
@@ -201,27 +276,50 @@ async fn ask(batch: Batch) {
         }
     };
     let (stale, valid) = split(&batch.ids, &answer);
-    let removed = bsf_self()
-        .read()
-        .map(|ctx| {
-            ctx.confirm_bindings(&valid, crate::context::now_epoch());
-            stale
-                .into_iter()
-                .filter(|id| {
-                    ctx.sess_find_by_binding_id(id)
-                        .is_some_and(|sess| ctx.sess_remove(sess.id).is_some())
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if !removed.is_empty() {
+    if let Ok(ctx) = bsf_self().read() {
+        ctx.confirm_bindings(batch.kind, &valid, now_epoch());
+    }
+    let mut removed = 0;
+    for id in stale {
+        removed += usize::from(remove(batch.kind, id).await);
+    }
+    if removed > 0 {
         log::info!(
-            "{} stale PCF binding(s) removed: the PCF at {shown} says they are not valid",
-            removed.len()
+            "{removed} stale PCF binding(s) ({:?}) removed: the PCF at {shown} says they are not \
+             valid",
+            batch.kind
         );
     }
-    for id in removed {
-        crate::context::unpersist_binding_async(id).await;
+}
+
+/// Remove a binding that is not valid, as if its PCF had deregistered it: the subscribers of
+/// the BSF are told. `false`: it was gone already.
+async fn remove(kind: Kind, id: String) -> bool {
+    let ctx = bsf_self();
+    match kind {
+        Kind::PduSession => {
+            // The main loop sends the event of a session.
+            let removed = ctx.read().ok().and_then(|ctx| {
+                let sess = ctx.sess_find_by_binding_id(&id)?;
+                ctx.sess_remove(sess.id)
+            });
+            if removed.is_none() {
+                return false;
+            }
+            crate::context::unpersist_binding_async(id).await;
+            true
+        }
+        Kind::Ue => {
+            let removed = ctx.read().ok().and_then(|ctx| ctx.ue_binding_remove(&id));
+            if let Some(binding) = &removed {
+                crate::send_ue_event(crate::notify::UE_DEREGISTERED, binding);
+            }
+            removed.is_some()
+        }
+        Kind::MbsSession => {
+            let removed = ctx.read().ok().and_then(|ctx| ctx.mbs_binding_remove(&id));
+            removed.is_some()
+        }
     }
 }
 

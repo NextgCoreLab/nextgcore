@@ -105,23 +105,26 @@ impl context::PolicyBinding {
         ebi.filter(|_| is_gbr(self.five_qi) != Some(true))
     }
 
-    /// The contents of the Mapped EPS bearer contexts IE that takes the UE from the context of
-    /// `before` to the one of this session (#3483, TS 24.501 §6.3.2.2): empty when it stays as
-    /// it is. A 5QI without a QCI has none.
-    pub(crate) fn mapped_context_change(&self, before: &Self) -> Vec<u8> {
-        let of = |b: &Self| {
-            let ebi = b.unless_gbr_default_flow(b.mapped_eps_bearer_id)?;
-            Some((ebi, gsm_build::qci_for_5qi(b.five_qi)?))
+    /// The contents of the Mapped EPS bearer contexts IE that gives the UE the context of this
+    /// session (#3483, TS 24.501 §6.3.2.2), whatever it has: created, which replaces one with
+    /// the same identity, or deleted when the default flow has none, which the UE also takes
+    /// without one (§6.3.2.4 a)). Empty for a session that is not mapped.
+    pub(crate) fn mapped_context(&self) -> Vec<u8> {
+        let Some(ebi) = self.mapped_eps_bearer_id else {
+            return Vec::new();
         };
-        match (of(before), of(self)) {
-            (was, now) if was == now => Vec::new(),
-            // It replaces one with the same identity (§6.3.2.4, "Create new EPS bearer").
-            (_, Some((ebi, _))) => {
-                gsm_build::encode_mapped_eps_bearer_context(ebi, self.five_qi).unwrap_or_default()
-            }
-            (Some((ebi, _)), None) => gsm_build::delete_mapped_eps_bearer_context(ebi),
-            (None, None) => Vec::new(),
-        }
+        self.unless_gbr_default_flow(Some(ebi))
+            .and_then(|ebi| gsm_build::encode_mapped_eps_bearer_context(ebi, self.five_qi))
+            .unwrap_or_else(|| gsm_build::delete_mapped_eps_bearer_context(ebi))
+    }
+
+    /// Change the binding with `change`. When that gives the default flow another 5QI or other
+    /// bit rates, the UE is to be told until it has confirmed it (#3658).
+    pub(crate) fn change_default_flow(&mut self, change: impl FnOnce(&mut Self)) {
+        let of = |b: &Self| (b.five_qi, b.default_flow_rates());
+        let before = of(self);
+        change(self);
+        self.qos_unsynced.ue_default_flow |= of(self) != before;
     }
 }
 

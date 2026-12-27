@@ -97,6 +97,8 @@ A request is checked against the registered profile of its consumer (TS 33.501 ย
 
 `aud` is the target NF type when every registered producer of the type that offers the service allows it to the consumer. When only some do, or the token has a resource-level scope, it is the list of their instance IDs. A consumer that uses such a token at another producer gets a 403 with `invalid_token`; NFs of nextgcore then ask for a new token once.
 
+`consumerPlmnId` is the `requesterPlmn` of the request, and `consumerSnpnId` its `requesterSnpnList` entry, as the profile of the consumer has it (#3286). A request that names neither gets the first PLMN of the profile, or its first SNPN when it has no PLMN. The AUSF compares `consumerPlmnId` with the serving network name of the UE (TS 33.501 ยง6.1.2).
+
 `retrieve-key` takes the `issuer` of the token (its `iss`) and its `headerParameters`, of which `kid` must be there and `alg` is compared when it is. The answer is `rawPubKey`: the DER SubjectPublicKeyInfo of the key in base64, as RFC 7250 has a raw public key. TS 29.510 does not name the encoding, so this is our reading of it. An issuer that is not this NRF is answered 404 `UNKNOWN_ISSUER`, a key it does not have 400 `KEY_IDENTIFICATION_FAIL`.
 
 ## Access tokens for another PLMN
