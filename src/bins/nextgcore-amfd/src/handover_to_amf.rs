@@ -230,7 +230,13 @@ impl TargetAmf {
     /// A client that reaches this AMF only: no SCP and no redirect, which would give the keys to
     /// another one. The server has to prove by its certificate to be the instance that the NRF
     /// names. The `dev` profile has no TLS to do that with.
-    pub(super) fn client(&self, wait: std::time::Duration) -> SbiClient {
+    fn client(&self, wait: std::time::Duration) -> SbiClient {
+        crate::attach_oauth2(self.client_without_token(wait), NfType::Amf)
+    }
+
+    /// [`Self::client`] for a callback, for which the NRF issues no access token (TS 33.501
+    /// §13.4.1).
+    pub(super) fn client_without_token(&self, wait: std::time::Duration) -> SbiClient {
         let profile = SbiProfile::resolve();
         let limit = crate::sbi_path::max_response_body_for(NfType::Amf);
         let config = sbi_client_config_for_profile(&self.host, self.port, profile)
@@ -238,7 +244,6 @@ impl TargetAmf {
             .with_request_timeout(wait)
             .with_max_response_body(limit);
         let client = SbiClient::new(config).without_redirects();
-        let client = crate::attach_oauth2(client, NfType::Amf);
         if profile == SbiProfile::Dev {
             return client;
         }

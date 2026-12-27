@@ -43,8 +43,9 @@ static ACCEPTS_ANY: AtomicBool = AtomicBool::new(false);
 static IS_OFFERED: AtomicBool = AtomicBool::new(false);
 
 /// What the start decides: whether this AMF offers to take registrations from others. It does
-/// when it can tell who asks: with an NRF, and with mutual TLS (`production`) or access tokens
-/// (`oauth2`). `accept_any` is the value of [`ACCEPT_ANY`], which is refused in `production`.
+/// when it can tell who asks: with an NRF, and with mutual TLS (`production`). `accept_any` is
+/// the value of [`ACCEPT_ANY`], which is refused in `production`. With `oauth2` in the dev
+/// profile the listener lets no such request through: there is no access token for a callback.
 pub(crate) fn configure(
     production: bool,
     oauth2: bool,
@@ -85,7 +86,7 @@ fn decide(
     }
     Ok((
         accepts_any,
-        has_nrf && (production || oauth2 || accepts_any),
+        has_nrf && (production || (accepts_any && !oauth2)),
     ))
 }
 
@@ -218,7 +219,7 @@ impl Passed {
 
     /// N1MessageNotify, once: a second one could find the UE there.
     pub(crate) async fn send(self) -> PassedOn {
-        let client = self.target.client(ANSWER_WAIT);
+        let client = self.target.client_without_token(ANSWER_WAIT);
         let answer = tokio::time::timeout(ANSWER_WAIT, client.send_request(self.request)).await;
         match answer {
             Err(_) => PassedOn::Unknown("it does not answer".into()),

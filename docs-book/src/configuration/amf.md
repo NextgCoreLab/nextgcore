@@ -81,7 +81,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `time.t3512.value` | u64 (seconds) | `540` | Periodic registration update timer sent to the UE in the Registration Accept (GPRS Timer 3). The mobile-reachable timer is derived from it (T3512 + 240 s) unless `AMF_MOBILE_REACHABLE_SECS` overrides it. |
 | `time.t3502.value` | u64 (seconds) | none | Parsed and stored, but not yet signalled to the UE. |
 | `emergency.allow_unauthenticated` | bool | **`true`** | Whether an EMERGENCY registration the network could not authenticate (e.g. the AUSF is unreachable) proceeds as an unauthenticated, emergency-only registration, or is refused. **This is a regulatory setting** — see [Unauthenticated emergency service](#unauthenticated-emergency-service) below. `AMF_EMERGENCY_ALLOW_UNAUTHENTICATED` overrides it. |
-| `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. See [Handover between AMFs](#handover-between-amfs-2823). |
+| `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. The same for registrations that go on at another AMF. See [Handover between AMFs](#handover-between-amfs-2823) and [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
 | `emergency.s_nssai` | `{ sst, sd }` | the default S-NSSAI | The S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501 §5.16.4.1). An unauthenticated emergency registration has no Allowed NSSAI, and its NAS Registration Accept carries none (TS 23.502 §4.12.2.3). The NGAP Initial Context Setup Request and Handover Request still need one (TS 38.413, mandatory, 1 to 8 entries), so they name this S-NSSAI (#2033). Without that, the Accept never reached the UE. When unset, the first configured `plmn_support` S-NSSAI is used, else SST 1. Under the production SBI profile, startup logs a warning naming the fallback (#2041). The key is not required: an AMF that offers no emergency service still starts. SST 0 **fails startup**. Emergency requests also go to the SMF on this S-NSSAI (#2041). |
 | `paging.strategy` | `registration-area`, `recommended-first` or `nwdaf-mobility` | `registration-area` | Which gNBs a CM-IDLE UE is paged on (#1442, nextgsim#464). `registration-area` pages every gNB serving the UE's registration area on every attempt. `recommended-first` first pages the gNBs the RAN recommended at the UE's last release. `nwdaf-mobility` first pages the gNB of the cell the NWDAF predicts and the gNB of the UE's last known cell. See [Paging strategy](#paging-strategy). Any other value fails startup. Read at startup only: a change needs a restart. |
 
@@ -117,6 +117,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
 | `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). The same for `PCF_SBI_ADDR` / `PCF_SBI_PORT` and `SMF_SBI_ADDR` / `SMF_SBI_PORT` when a UE registers or asks for a PDU session. |
 | `AMF_PEER_SBI_ADDR` / `AMF_PEER_SBI_PORT` | Fallback peer AMF (UE context transfer by 5G-GUTI) when the NRF cannot discover one. Port default `7777`. |
+| `AMF_UNSAFE_ACCEPT_ANY_AMF` | **Unsafe, for test networks only.** `1`/`true`/`yes`/`on`: take a registration with the keys of the UE from whoever sends it. Off by default; the AMF warns of it at the start. In the `production` profile the start fails when it is set. See [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
 | `LMF_SBI_ADDR` / `LMF_SBI_PORT` | Fallback LMF when none is discoverable via the NRF. |
 | `NWDAF_SBI_ADDR` / `NWDAF_SBI_PORT` | Fallback NWDAF for `paging.strategy: nwdaf-mobility` when none serving `nnwdaf-analyticsinfo` is discoverable via the NRF (logged when used). Port default `7777`. |
 | `UCMF_SBI_ADDR` / `UCMF_SBI_PORT` | Fallback UCMF for RACS (UE Radio Capability ID resolution) when none is discoverable via the NRF. Port default `7777`. |
@@ -310,6 +311,27 @@ When a gNB asks for a handover to a gNB that is not connected to this AMF, the A
 - **Meanwhile.** An N1N2MessageTransfer and an EBI assignment for the UE get `409` with `TEMPORARY_REJECT_HANDOVER_ONGOING`.
 - **After the HANDOVER COMMAND.** The UE gets no NAS message from this AMF. A deregistration, a configuration update, a message of an SMF or LMF, and the answer to a late message of the UE wait. They are sent when the UE stays, and dropped when it has arrived at the other AMF.
 - **The end.** The other AMF says that the UE has arrived. It has to be the one that got the UE, by its certificate or its access token. This AMF drops the UE, releases the PDU sessions that did not go along, and releases the UE at the gNB after the time in `AMF_HANDOVER_SOURCE_HOLD_MS`. When nothing is heard for 25 s, or the gNB cancels the handover, the other AMF is told to release the UE.
+
+## Registration with AMF re-allocation (#3274)
+
+A UE can ask for a subscribed slice that this AMF does not serve. The AMF asks the NSSF, which can name other AMFs. When one of them serves all slices that the NSSF allows, the registration goes on there (TS 23.502 §4.2.2.2.3 step 7 (A)). `inter_amf_handover: false` turns this off in both directions.
+
+- **Which AMF.** One of `candidateAmfList`, else one of the AMF Set in `targetAmfSet`. The NRF has to have its profile: registered, of a PLMN in `guami`, with the tracking area of the UE and the slices, and with a default notification subscription for `N1_MESSAGES` of the class `5GMM`. An AMF of an earlier release has no such subscription.
+- **What this AMF tells the NRF.** The slices of `plmn_support` as `perPlmnSnssaiList`, the areas of `tai`, and the subscription. The subscription is there only when the AMF can tell who sends a registration: in the `production` profile with an NRF.
+- **What it gets.** An N1MessageNotify with the complete REGISTRATION REQUEST, the UE context with the K_AMF, the answer of the NSSF, and the context of the old AMF when there was one. It goes directly to the AMF, over mutual TLS, never through an SCP. The sender is checked as in a [handover](#handover-between-amfs-2823), before the request is read. Otherwise it is refused with `403`.
+- **The gNB** has to be connected to both AMFs. The first message of the other AMF has the Old AMF IE (TS 38.413 §8.6.2), and a new AMF UE NGAP ID.
+- **When it is not taken.** The other AMF refuses, or cannot be reached: the registration goes on here with the slices served here.
+- **When there is no answer** within 4 s, or an error `5xx`: the other AMF can have sent something to the UE. This AMF drops the UE and its keys and releases its connection, and the UE has to register again.
+
+A registration stays here without a question to other AMFs:
+
+- when the UE is registered here already, or its SUPI is;
+- when the UE did not give its PEI in the SECURITY MODE COMPLETE;
+- for an emergency registration, a periodic update, a UE without integrity protection, in an SNPN, or with reduced capability (RedCap).
+
+A registration that came from another AMF is not passed on again. The rerouting through the gNB (step 7 (B)) is not supported.
+
+The `dev` profile has no mutual TLS, so no registration is taken from others. For a test of it set `AMF_UNSAFE_ACCEPT_ANY_AMF=1` at the other AMF, with `sbi.oauth2.require` off. Then anyone who reaches the SBI can give it a UE with keys of their choice.
 
 ## Mobility restrictions
 

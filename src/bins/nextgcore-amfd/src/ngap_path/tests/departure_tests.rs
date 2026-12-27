@@ -1836,4 +1836,5 @@ async fn in_production_2839() {
     let offer = Offer::new(&ue_of(&server, ue), &away, &required, json!({})).expect("an offer");
     let answer = amf.create(offer, Duration::from_secs(5)).await;
     assert!(matches!(answer, Err(NotPrepared::NotSent(_))), "{answer:?}");
+    super::reallocation_tests::passes_on_in_production(&dir, TARGET_AMF).await;
 }

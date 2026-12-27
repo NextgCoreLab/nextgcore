@@ -1245,3 +1245,61 @@ async fn a_reallocation_logs_no_key_3274() {
     let ids = rig.ues_of(&supi(ue));
     rig.forget(&ids);
 }
+
+/// In the `production` profile: over TLS to the instance `id`, whose certificate is `right` in
+/// `dir`, and without an access token, which no NRF issues for a callback. `departure_tests`
+/// runs it with its certificates.
+pub(super) async fn passes_on_in_production(dir: &std::path::Path, id: &str) {
+    use crate::namf_server::amf_reallocation::{Passed, PassedOn, PassedWith};
+    let nrf = nextgcore_sbi::test_support::down_port();
+    let nrf = format!("https://127.0.0.1:{}", nrf.port());
+    assert!(crate::OAUTH2_CLIENT
+        .set(Some(crate::amf_oauth2_client(&nrf)))
+        .is_ok());
+    let file = |name: String| dir.join(name).to_string_lossy().into_owned();
+    let mut ue = AmfUe::new(1, 1);
+    ue.supi = Some(supi(1));
+    for (name, is_right) in [("right", true), ("wrong", false), ("scp", false)] {
+        let got: Arc<std::sync::Mutex<Vec<SbiRequest>>> = Arc::default();
+        let sink = Arc::clone(&got);
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let config = nextgcore_sbi::server::SbiServerConfig::new(addr)
+            .with_tls(file(format!("{name}.key")), file(format!("{name}.crt")));
+        let config = nextgcore_sbi::server::SbiServerConfig {
+            verify_client: true,
+            verify_client_cacert: Some(file("ca.crt".into())),
+            ..config
+        };
+        let there = nextgcore_sbi::server::SbiServer::on_listener(config, listener);
+        let handler = move |request: SbiRequest| {
+            sink.lock().expect("sink").push(request);
+            async { SbiResponse::no_content() }
+        };
+        there.start(handler).await.expect("it starts");
+        let amf = crate::namf_server::handover_to_amf::TargetAmf {
+            nf_instance_id: id.to_string(),
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+        };
+        let with = PassedWith {
+            registration_request: &initial(),
+            ran_ue_ngap_id: RAN,
+            ran_node: json!({}),
+            nssf: &Default::default(),
+            from_old_amf: None,
+        };
+        let passed = Passed::new(amf, CALLBACK, &ue, &with).expect("a request");
+        let outcome = passed.send().await;
+        let got = got.lock().expect("got");
+        if is_right {
+            assert_eq!(outcome, PassedOn::Taken);
+            assert!(got[0].peer_cert_nf_instance_id.is_some());
+        } else {
+            assert!(
+                matches!(outcome, PassedOn::NotTaken(_)),
+                "{name}: {outcome:?}"
+            );
+            assert!(got.is_empty(), "{name}");
+        }
+    }
+}
