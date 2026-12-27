@@ -1857,6 +1857,10 @@ pub struct PolicyBinding {
     /// pages again, and the AMF answers again.
     #[serde(skip)]
     pub ue_unreachable: Option<UeUnreachable>,
+    /// The UPF reported downlink data that it buffers, and the user plane has not been
+    /// activated since (#3543).
+    #[serde(skip)]
+    pub dl_data_pending: bool,
 }
 
 /// The AMF's indication that a UE is unreachable (#1707, TS 23.502 §4.2.3.3 step 3c),
@@ -1868,6 +1872,11 @@ pub struct UeUnreachable {
     /// session of the UE. A failure notification with UE_NOT_REACHABLE_FOR_SESSION
     /// names this non-3GPP session only (TS 29.518 Table 6.1.6.3.x), so `false`.
     pub ue_wide: bool,
+    /// The UE is in a non-allowed area, so it is reachable only for regulatory prioritized
+    /// service (#3543): this does not hold an emergency session.
+    pub regulatory_only: bool,
+    /// When the record was made.
+    pub since: std::time::Instant,
     /// The token in the subscription's `eventNotifyUri`
     /// (`{ref}/ue-reachability/{token}`). One per record, so a notification for a
     /// record already cleared changes nothing.
@@ -2126,6 +2135,7 @@ impl PolicyBinding {
             sm_policy_pcf: crate::policy::PcfIdentity::default(),
             told_pcf: None,
             ue_unreachable: None,
+            dl_data_pending: false,
             access: Default::default(),
             revalidation_timer: 0,
         }

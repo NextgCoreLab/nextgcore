@@ -495,6 +495,9 @@ pub struct AmfContext {
     pub allow_all_subscribed_nssai: bool,
     /// `amf.inter_amf_handover`: N2 handovers between this AMF and others.
     pub inter_amf_handover: bool,
+    /// `amf.security.horizontal_derivation_at_handover`: a handover to another AMF gives it a K_AMF
+    /// derived from the one in use (TS 33.501 §6.9.2.3.3).
+    pub horizontal_derivation_at_handover: bool,
     /// `amf.default_dnn`: the DNN of a slice whose subscription has no default DNN.
     pub default_dnn: Vec<crate::smf_selection::ConfiguredDnn>,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
@@ -1685,6 +1688,7 @@ impl AmfContext {
             equivalent_plmns: HashMap::new(),
             allow_all_subscribed_nssai: false,
             inter_amf_handover: true,
+            horizontal_derivation_at_handover: false,
             default_dnn: Vec::new(),
             emergency_s_nssai: None,
             default_reject_cause: 0,

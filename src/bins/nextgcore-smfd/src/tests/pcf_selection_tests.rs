@@ -415,6 +415,50 @@ fn the_setting_for_no_pcf_is_read_2726() {
     assert_eq!(read("no_pcf_listed: maybe"), Err(()));
 }
 
+/// The back-off timer of the reject that `answer` carries, in seconds.
+fn back_off(answer: &SbiResponse) -> u32 {
+    let n1 = super::session_modification::part(answer, "n1SmMsg").unwrap();
+    assert_eq!(n1[5..7], [0x37, 1]);
+    seconds_of(n1[7])
+}
+
+/// The time that the GPRS timer 3 `timer` stands for (TS 24.008 Table 10.5.163a).
+fn seconds_of(timer: u8) -> u32 {
+    let unit = match timer >> 5 {
+        0b011 => 2,
+        0b100 => 30,
+        unit => panic!("unit {unit:#05b}"),
+    };
+    unit * u32::from(timer & 0x1F)
+}
+
+/// #3535: the timer follows `Retry-After` within limits, and is not the same for all UEs.
+#[test]
+fn the_back_off_of_an_overloaded_pcf_3535() {
+    for (retry_after, lowest, longest) in [
+        (None, 30, 62),
+        (Some(0), 10, 42),
+        (Some(10), 10, 42),
+        (Some(40), 40, 90),
+        (Some(300), 300, 600),
+        (Some(u64::MAX), 300, 600),
+    ] {
+        let wait = retry_after.map(std::time::Duration::from_secs);
+        let all: std::collections::BTreeSet<_> = (0..=u16::MAX)
+            .map(|random| seconds_of(policy::overload_back_off(wait, random)))
+            .collect();
+        let limits = (all.first().copied(), all.last().copied());
+        assert_eq!(limits, (Some(lowest), Some(longest)), "{retry_after:?}");
+        assert!(all.len() > 9, "{retry_after:?}: {all:?}");
+    }
+    // Not where TS 24.501 §6.4.1.4.1 leaves the timer out.
+    let to = policy::RejectTo {
+        emergency: true,
+        ..Default::default()
+    };
+    assert_eq!(policy::build_overload_reject(5, 1, None, to).len(), 5);
+}
+
 /// #2728: a refusal by policy is told from a failure of the PCF, to the AMF and to the UE,
 /// and a failure that may pass is tried once more, at another PCF if there is one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -463,6 +507,12 @@ async fn a_failing_pcf_does_not_deny_the_subscriber_2728() {
         let answer = asks(supi, 5, json!({})).await;
         let expected = (code, cause.to_string(), Some(gsm));
         assert_eq!(outcome(&answer), expected, "{answers:?}");
+        if gsm == 26 {
+            // #3535: not the 10 minutes of a full SMF.
+            let range = if requests == 1 { 60..=120 } else { 30..=62 };
+            let seconds = back_off(&answer);
+            assert!(range.contains(&seconds), "{answers:?}: {seconds} s");
+        }
         assert_eq!(pcf.creates(), requests, "{answers:?}");
         assert!(contexts_of(supi).is_empty(), "{answers:?}");
         pcf.server.stop().await.ok();

@@ -107,6 +107,7 @@ mod smf_sm;
 mod state_writer; // #3232: the durable state is written off the request path
 mod static_address; // #2732: the address of the subscription
 mod timer;
+mod traffic_influence; // #2739: the steering a PCC rule asks for (TS 23.501 §5.6.7)
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
 mod udm_restoration; // #3567: the sessions are registered again after a data loss at the UDR
@@ -7164,6 +7165,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     )
                     .await;
                     let (status, cause, gsm) = e.of_create();
+                    if let policy::PolicyError::Overloaded { retry_after, .. } = e {
+                        let (psi, to) = (pdu_session_id, reject_to);
+                        let n1 = policy::build_overload_reject(psi, pti, retry_after, to);
+                        return sm_context_create_error_with_n1(status, cause, &n1);
+                    }
                     return sm_context_create_error(
                         status,
                         cause,
@@ -7350,6 +7356,14 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // #2877: held, and reported as enforced only in part.
     let partly = pcc_sdf::partly_enforced(&sdf_rules, &[]);
     establish_rule_reports.extend(pcc_sdf::not_enforced_reports(&partly, &[]));
+    if pcc_sdf::enabled() {
+        establish_rule_reports.extend(traffic_influence::not_steered(
+            &sm_context_ref,
+            &held_pcc_decisions,
+            &policy::PccDecisions::default(),
+            &establish_rule_reports,
+        ));
+    }
     // #3155: what the PCF asked to be told of, once the UPF has it.
     let allocated_rules = if pcc_sdf::enabled() && !decision.is_config_default {
         let failed: Vec<String> = decision
@@ -7713,6 +7727,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     release_command: None,
                     emergency: is_emergency_request(&req_body),
                     ue_unreachable: None,
+                    dl_data_pending: false,
                     // #1713 review: held only when a DNS context was created with it.
                     easdf_report_token: easdf_dns_context_id
                         .is_some()
@@ -7927,6 +7942,7 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
             if let Some(b) = bindings.get_mut(sm_context_ref) {
                 b.network_paging = None;
+                b.dl_data_pending &= state == context::UpCnxState::Deactivated;
                 outdated = b.udm_registration.as_ref().is_some_and(|r| r.outdated);
             }
         }
@@ -10499,11 +10515,26 @@ enum GsmTimerExpiry {
     Exhausted,
 }
 
+/// The sessions whose T3591 is due at `now` and whose UE is in a non-allowed area (#3543): the
+/// modification waits, without an attempt, until the AMF takes a transfer for the session.
+fn modifications_that_wait(now: std::time::Instant) -> Vec<String> {
+    let mut due: Vec<String> = Vec::new();
+    if let Ok(timers) = gsm_procedure_timers().lock() {
+        let of_t3591 = timers
+            .iter()
+            .filter(|(_, t)| t.timer_id == timer::SmfTimerId::T3591 && t.deadline <= now);
+        due.extend(of_t3591.map(|(reference, _)| reference.clone()));
+    }
+    due.retain(|reference| ue_reachability::is_restricted(reference));
+    due
+}
+
 /// Collect the timers due at `now`, advancing or dropping each.
 ///
 /// Pure over the timer map so the retransmission decision is testable without
 /// waiting 16 seconds or driving the main loop: the caller does the sending.
 fn expire_gsm_timers(now: std::time::Instant) -> Vec<(String, GsmProcedureTimer, GsmTimerExpiry)> {
+    let waiting = modifications_that_wait(now);
     let Ok(mut timers) = gsm_procedure_timers().lock() else {
         return Vec::new();
     };
@@ -10519,6 +10550,10 @@ fn expire_gsm_timers(now: std::time::Instant) -> Vec<(String, GsmProcedureTimer,
         let duration = config
             .map(|c| c.duration)
             .unwrap_or_else(|| std::time::Duration::from_secs(16));
+        if entry.timer_id == timer::SmfTimerId::T3591 && waiting.contains(reference) {
+            entry.deadline = now + duration;
+            continue;
+        }
         if entry.attempts < max_count {
             entry.attempts += 1;
             entry.deadline = now + duration;
@@ -11885,7 +11920,7 @@ async fn run_network_release(sm_context_ref: &str, command: &[u8]) {
     let Some(binding) = lookup_policy_binding(sm_context_ref) else {
         return;
     };
-    let reachable = binding.ue_unreachable.is_none();
+    let reachable = !ue_reachability::is_unreachable(sm_context_ref);
     match binding.sm_context_status_uri.filter(|_| reachable) {
         Some(amf_uri) => {
             send_release_command(
@@ -12009,7 +12044,9 @@ impl N1Delivery {
             .unwrap_or_default();
         let cause = body["cause"].as_str().or(body["error"]["cause"].as_str());
         match cause {
-            Some("N1_MSG_NOT_TRANSFERRED" | "UE_NOT_REACHABLE") => N1Delivery::NotTransferred,
+            Some("N1_MSG_NOT_TRANSFERRED" | "UE_NOT_REACHABLE" | "UE_IN_NON_ALLOWED_AREA") => {
+                N1Delivery::NotTransferred
+            }
             _ => N1Delivery::Pending,
         }
     }
@@ -12381,8 +12418,10 @@ async fn trigger_network_initiated_service_request(seid: u64, qfi: Option<u8>) {
         return;
     };
 
+    session_modification::update_in_memory(&sm_context_ref, |b| b.dl_data_pending = true);
     // #1707, TS 23.502 §4.2.3.3 step 3a: "The SMF does not contact the AMF: if the SMF
-    // had previously been notified that the UE is unreachable".
+    // had previously been notified that the UE is unreachable", or is "reachable only for
+    // regulatory prioritized service" (#3543).
     if ue_reachability::ue_unreachable_holds(&sm_context_ref) {
         log::info!(
             "Downlink Data Report for ref={sm_context_ref}: the AMF reported the UE \
@@ -12403,6 +12442,27 @@ async fn trigger_network_initiated_service_request(seid: u64, qfi: Option<u8>) {
         PagingStart::Report,
     )
     .await;
+}
+
+/// Page the UE for the downlink data that the UPF has for `sm_context_ref`, if that still
+/// waits: the UPF does not report it again (#3543).
+pub(crate) async fn page_for_downlink_data(sm_context_ref: &str) {
+    let Some(binding) = lookup_policy_binding(sm_context_ref).filter(|b| b.dl_data_pending) else {
+        return;
+    };
+    if up_cnx_state_of(sm_context_ref) != Some(context::UpCnxState::Deactivated)
+        || network_paging_pending(sm_context_ref)
+        || ue_reachability::ue_unreachable_holds(sm_context_ref)
+    {
+        return;
+    }
+    let Some(amf_uri) = binding.sm_context_status_uri else {
+        return;
+    };
+    log::info!("ref={sm_context_ref}: the UE is reachable again, paging it for the waiting data");
+    recover_upf_ul_endpoint(sm_context_ref).await;
+    let (supi, psi, start) = (&binding.supi, binding.psi, PagingStart::Report);
+    send_n1_n2_paging_request(&amf_uri, supi, psi, None, sm_context_ref, start).await;
 }
 
 /// The JSON part and the N2 SM information of a network-triggered Service Request's
@@ -12635,7 +12695,8 @@ async fn send_n1_n2_paging_request(
                     });
                 }
                 None => {
-                    settle_network_paging(sm_context_ref, &token, PagingAnswer::of_response(&resp))
+                    settle_network_paging(sm_context_ref, &token, PagingAnswer::of_response(&resp));
+                    ue_reachability::note_refusal(sm_context_ref, &resp);
                 }
             }
         }
@@ -12702,6 +12763,7 @@ async fn send_n1n2_honouring_paging_conflict(
     let resp = namf_client(config.clone())
         .send_request(request.clone())
         .await?;
+    ue_reachability::note_refusal(&sm_context_ref, &resp);
     if let Some(wait) = n1n2_paging_conflict_retry_after(&resp) {
         let retry = retry_n1n2_after_paging_conflict(config, request, sm_context_ref, wait, None);
         match retries {
@@ -12824,6 +12886,7 @@ async fn retry_n1n2_after_paging_conflict(
                 Some(next) => wait = next,
                 None => {
                     log::info!("N1N2MessageTransfer retried: status={}", resp.status);
+                    ue_reachability::note_refusal(&sm_context_ref, &resp);
                     match PagingAnswer::of_response(&resp) {
                         PagingAnswer::TemporarilyRejected => {
                             return N1n2RetryEnd::TemporarilyRejected
@@ -13309,6 +13372,12 @@ async fn send_n1_n2_message_transfer(
     use nextgcore_sbi::constants::content_type;
     use nextgcore_sbi::message::{SbiPart, SbiRequest as SReq};
 
+    // The AMF takes a release there: it gives the UE no service.
+    let releases = n1.get(3) == Some(&gsm_build::message_type::PDU_SESSION_RELEASE_COMMAND);
+    if !releases && ue_reachability::is_restricted(sm_context_ref) {
+        log::info!("ref={sm_context_ref}: no 5GSM message, the UE is in a non-allowed area");
+        return N1Delivery::NotTransferred;
+    }
     let Some(uri) = amf_uri else {
         log::warn!(
             "No AMF callback URI for UE {supi} PSI {psi}: cannot transfer the \
@@ -14068,14 +14137,16 @@ async fn handle_sm_context_release(
         );
     }
 
-    release_context(sm_context_ref, Release::Requested).await
+    release_context(sm_context_ref, Release::ByAmf).await
 }
 
 /// Why an SM context ends, and so whom [`release_context`] tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Release<'a> {
-    /// The AMF asked for it, or the network ends it.
-    Requested,
+    /// The AMF asked for it, and so is not told (#3552, TS 29.502 §5.2.2.5.1).
+    ByAmf,
+    /// The network ends it.
+    ByNetwork,
     /// The create with this `smContextStatusUri` replaces it (#2729). The old AMF callback
     /// is told only if it is another one, since the new session is under the same URI
     /// otherwise.
@@ -14158,7 +14229,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
         .as_ref()
         .and_then(|b| b.sm_context_status_uri.clone());
     match why {
-        Release::MovedAway { by_epdg: false } => {}
+        Release::ByAmf | Release::MovedAway { by_epdg: false } => {}
         Release::Replaced(new_uri) if new_uri == status_uri.as_deref() => {}
         Release::Replaced(_) | Release::MovedAway { by_epdg: true } => {
             send_sm_context_status_notification(
@@ -14168,7 +14239,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
             )
             .await
         }
-        Release::Requested => {
+        Release::ByNetwork => {
             send_sm_context_status_notification(status_uri.as_deref(), "RELEASED", None).await
         }
     }
@@ -15333,6 +15404,11 @@ async fn send_n1_n2_modify_transfer(
     use nextgcore_sbi::constants::content_type;
     use nextgcore_sbi::message::{SbiPart, SbiRequest as SReq};
 
+    if ue_reachability::is_restricted(sm_context_ref) {
+        log::info!("ref={sm_context_ref}: the modification waits, the UE is in a non-allowed area");
+        return;
+    }
+
     let Some((host, port)) = policy::split_host_port(amf_uri) else {
         log::warn!(
             "AMF URI '{amf_uri}' is not a valid URI — skipping N1N2MessageTransfer",
@@ -15858,6 +15934,26 @@ fn psa_uplink(sm_context_ref: &str) -> Option<pcc_sdf::Uplink> {
 /// `binding` enforces, put to the UPF of `upf_seid` against those it enforces
 /// (`binding.pcc_sdf`), in one Session Modification ([`pcc_sdf::update`]).
 async fn apply_pcc_sdf(
+    sm_context_ref: &str,
+    binding: &context::PolicyBinding,
+    dec: &policy::PolicyDecision,
+    upf_seid: u64,
+) -> PccSdfOutcome {
+    let mut outcome = pcc_sdf_at_upf(sm_context_ref, binding, dec, upf_seid).await;
+    if outcome.enforcing {
+        let not_steered = traffic_influence::not_steered(
+            sm_context_ref,
+            &dec.pcc_decisions,
+            &binding.pcc_decisions,
+            &outcome.rule_reports,
+        );
+        outcome.rule_reports.extend(not_steered);
+    }
+    outcome
+}
+
+/// [`apply_pcc_sdf`], but for what a rule asks for besides its enforcement at the UPF.
+async fn pcc_sdf_at_upf(
     sm_context_ref: &str,
     binding: &context::PolicyBinding,
     dec: &policy::PolicyDecision,
@@ -16641,6 +16737,7 @@ mod tests {
     mod limits;
     mod log_identities;
     mod modification_command;
+    mod non_allowed_area;
     mod pcc_rules;
     mod pcf_selection_tests;
     mod policy_triggers;
@@ -16652,6 +16749,7 @@ mod tests {
     mod session_release;
     mod static_address;
     pub(crate) mod subscription;
+    mod traffic_influence;
     mod udm_by_subscriber;
     mod ue_qos_request;
     pub(crate) mod up_security;
@@ -22408,6 +22506,7 @@ mod tests {
                         release_command: None,
                         emergency: false,
                         ue_unreachable: None,
+                        dl_data_pending: false,
                         easdf_report_token: Some(test_callback_token(&format!(
                             "eas-{sm_context_ref}"
                         ))),
@@ -22623,6 +22722,8 @@ mod tests {
             if let Some(binding) = ctx.policy_bindings.write().unwrap().get_mut(a) {
                 binding.ue_unreachable = Some(context::UeUnreachable {
                     ue_wide: true,
+                    regulatory_only: false,
+                    since: std::time::Instant::now(),
                     notify_token: token.clone(),
                     amf_uri: "http://127.0.0.1:9".to_string(),
                     subscription_id: None,

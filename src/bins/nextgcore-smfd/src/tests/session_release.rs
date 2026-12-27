@@ -322,6 +322,8 @@ async fn a_release_by_the_pcf_does_not_page_the_ue_2735() {
             let mut bindings = ctx.policy_bindings.write().unwrap();
             bindings.get_mut(&r).unwrap().ue_unreachable = Some(context::UeUnreachable {
                 ue_wide: true,
+                regulatory_only: false,
+                since: std::time::Instant::now(),
                 notify_token: nextgcore_sbi::callback_auth::CallbackToken::mint(),
                 amf_uri: String::new(),
                 subscription_id: None,

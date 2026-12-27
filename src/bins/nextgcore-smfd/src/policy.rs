@@ -2652,6 +2652,32 @@ pub fn build_shortage_reject(psi: u8, pti: u8, to: RejectTo) -> Vec<u8> {
     establishment_reject(psi, pti, cause, None, Some(timer), to)
 }
 
+/// The back-off timer, a GPRS timer 3, for a PCF that is overloaded (#3535): from its
+/// `Retry-After` within 10 s to 5 min, or 30 s without one, and up to as much again (32 s at
+/// least) by `random`, so that the UEs refused together do not come back together.
+pub(crate) fn overload_back_off(retry_after: Option<Duration>, random: u16) -> u8 {
+    let lowest = retry_after.map_or(30, |wait| wait.as_secs().clamp(10, 300));
+    let seconds = lowest + u64::from(random) % lowest.max(32);
+    match seconds {
+        ..=62 => (0b011 << 5) | seconds.div_ceil(2) as u8, // unit 2 s
+        _ => (0b100 << 5) | seconds.div_ceil(30) as u8,    // unit 30 s, 20 at most
+    }
+}
+
+/// The reject for a session that an overloaded PCF did not decide on (#3535): #26 with a
+/// timer of [`overload_back_off`], as an overload is often over within seconds.
+pub(crate) fn build_overload_reject(
+    psi: u8,
+    pti: u8,
+    retry_after: Option<Duration>,
+    to: RejectTo,
+) -> Vec<u8> {
+    let [a, b, ..] = *uuid::Uuid::new_v4().as_bytes();
+    let timer = overload_back_off(retry_after, u16::from_be_bytes([a, b]));
+    let cause = gsm_cause::INSUFFICIENT_RESOURCES;
+    establishment_reject(psi, pti, cause, None, Some(timer), to)
+}
+
 /// Build a PDU Session Establishment Reject with a 5GSM cause
 /// (TS 24.501 §8.3.3 Table 8.3.3.1.1).
 ///

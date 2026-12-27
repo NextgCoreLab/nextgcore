@@ -374,6 +374,9 @@ struct Request {
     ue: u64,
     ncc: u8,
     nh: Vec<u8>,
+    /// The New Security Context Indicator.
+    is_new: bool,
+    nas_container: Option<Vec<u8>>,
     container: Vec<u8>,
     slices: usize,
     sessions: Vec<(u8, Vec<u8>)>,
@@ -390,6 +393,8 @@ fn handover_request(pdu: &[u8]) -> Option<Request> {
         ue: 0,
         ncc: 0,
         nh: Vec::new(),
+        is_new: false,
+        nas_container: None,
         container: Vec::new(),
         slices: 0,
         sessions: decoded_handover_request_transfers(pdu).unwrap_or_default(),
@@ -403,6 +408,8 @@ fn handover_request(pdu: &[u8]) -> Option<Request> {
                 got.nh = c.next_hop_nh.0.into_vec();
             }
             Ie::Id_SourceToTarget_TransparentContainer(c) => got.container = c.0,
+            Ie::Id_NewSecurityContextInd(_) => got.is_new = true,
+            Ie::Id_NASC(c) => got.nas_container = Some(c.0),
             Ie::Id_AllowedNSSAI(l) => got.slices = l.0.len(),
             _ => {}
         }
@@ -412,7 +419,12 @@ fn handover_request(pdu: &[u8]) -> Option<Request> {
 
 /// `nas` with the uplink NAS COUNT `count`, protected by the UE with the keys of [`KAMF`].
 fn protected(nas: &[u8], count: u8) -> Vec<u8> {
-    let key = nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(2, 2, &KAMF);
+    protected_with(&KAMF, nas, count)
+}
+
+/// The same with the keys of `kamf`.
+fn protected_with(kamf: &[u8; 32], nas: &[u8], count: u8) -> Vec<u8> {
+    let key = nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(2, 2, kamf);
     let mut data = vec![count];
     data.extend_from_slice(nas);
     let up = nas_security::direction::UPLINK;
@@ -462,6 +474,7 @@ async fn a_ue_comes_from_another_amf_2839() {
     let request = asked.request.as_ref().expect("a HANDOVER REQUEST");
     let id = request.ue;
     assert_eq!((request.ncc, &request.nh[..]), (5, &NH[..]), "as received");
+    assert!(!request.is_new && request.nas_container.is_none());
     assert_eq!(request.container, [1, 2]);
     assert_eq!(request.slices, 1, "SST 9 is not served here");
     let of = |psi: u8| (psi, ho_request_transfer_for(&format!("keep-{psi}")));
@@ -815,17 +828,32 @@ async fn what_this_amf_cannot_take_is_refused_2839() {
             PREPARED_CAUSE,
         ),
         (
-            "a changed K_AMF",
+            "a changed K_AMF whose NCC is not 0",
             "keep-1",
             "/ueContext/seafData/keyAmfChangeInd",
             json!(true),
             PREPARED_CAUSE,
         ),
         (
-            "an algorithm that is not allowed",
+            "a derived K_AMF without a new AS key",
             "keep-1",
-            "/ueContext/mmContextList/0/nasSecurityMode/integrityAlgorithm",
-            json!("NIA0"),
+            "/ueContext/seafData/keyAmfHDerivationInd",
+            json!(true),
+            PREPARED_CAUSE,
+        ),
+        (
+            "a UE with NIA0 only",
+            "keep-1",
+            "/ueContext/mmContextList",
+            json!([{
+                "accessType": "3GPP_ACCESS",
+                "nasSecurityMode":
+                    { "integrityAlgorithm": "NIA0", "cipheringAlgorithm": "NEA0" },
+                "nasDownlinkCount": 7,
+                "nasUplinkCount": 4,
+                "ueSecurityCapability": "LgSAgAAA",
+                "allowedNssai": [{ "sst": 1 }],
+            }]),
             PREPARED_CAUSE,
         ),
         (
@@ -1162,4 +1190,121 @@ async fn the_switch_is_off_2839() {
     let answer = asked.answer().await;
     assert_eq!(answer.status, 403);
     assert_eq!(json_of(&answer)["error"]["cause"], "HANDOVER_FAILURE");
+}
+
+/// #3578: a UE comes with a derived K_AMF, with a new K_AMF that its gNB has no key of, or with
+/// NAS algorithms that are not allowed here. The target gNB gets what the UE needs, and both
+/// sides go on with the same keys and NAS COUNTs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ue_comes_with_another_nas_security_context_3578() {
+    use nextgcore_crypt::kdf;
+    let mut rig = rig().await;
+    // The K_AMF that the UE has, and its downlink NAS COUNT at the other AMF.
+    let (of_ue, count) = ([0xA0u8; 32], 7u8);
+    let hex = |key: &[u8]| key.iter().map(|o| format!("{o:02x}")).collect::<String>();
+    for (n, derived, new_as_key, nia) in [
+        (28_390_070u64, true, true, "NIA2"),
+        (28_390_071, true, true, "NIA0"),
+        (28_390_072, false, true, "NIA2"),
+        (28_390_073, false, true, "NIA0"),
+        (28_390_074, false, false, "NIA0"),
+    ] {
+        let what = format!("derived {derived}, new AS key {new_as_key}, {nia}");
+        // The other AMF.
+        let kamf = match derived {
+            true => kdf::nextgcore_kdf_kamf_prime(&of_ue, 1, u32::from(count)),
+            false => of_ue,
+        };
+        let kgnb = kdf::nextgcore_kdf_kgnb_and_kn3iwf(&kamf, u32::MAX, 1);
+        let mut body = rig.body(n, &["keep-1"]);
+        let context = &mut body["ueContext"];
+        context["seafData"]["keyAmf"]["keyVal"] = json!(hex(&kamf));
+        context["mmContextList"][0]["nasSecurityMode"]["integrityAlgorithm"] = json!(nia);
+        if new_as_key {
+            context["seafData"]["nh"] = json!(hex(&kgnb));
+            context["seafData"]["ncc"] = json!(0);
+            context["seafData"]["keyAmfChangeInd"] = json!(true);
+        }
+        if derived {
+            context["seafData"]["keyAmfHDerivationInd"] = json!(true);
+        }
+        let asked = rig.ask(SOURCE_AMF, &body).await;
+        let request = asked.request.as_ref().expect("a HANDOVER REQUEST");
+        let id = request.ue;
+        assert_eq!(request.is_new, new_as_key, "{what}");
+        let pair = match new_as_key {
+            true => (0, &kgnb),
+            false => (5, &NH),
+        };
+        assert_eq!((request.ncc, &request.nh[..]), (pair.0, &pair.1[..]));
+
+        // The UE reads the container.
+        let changed = derived || nia == "NIA0";
+        assert_eq!(request.nas_container.is_some(), changed, "{what}");
+        let key = kdf::nextgcore_kdf_nas_5gs(2, 2, &kamf);
+        let down = nas_security::direction::DOWNLINK;
+        if let Some(container) = &request.nas_container {
+            let content = [0x02, u8::from(derived) << 4 | 3, count];
+            let mac = nas_security::nas_mac_calculate(2, &key, u32::MAX, 1, down, &content);
+            assert_eq!(container[..], [&mac[..], &content[..]].concat(), "{what}");
+        }
+        let (up_count, down_count) = match (derived, changed) {
+            (true, _) => (0, 1),
+            (false, true) => (5, count + 1),
+            (false, false) => (5, count),
+        };
+
+        rig.gnb_admits(id, &[(1, vec![0xAA])]).await;
+        assert_eq!(asked.answer().await.status, 201, "{what}");
+        rig.arrives(id).await;
+        let ue = ue_of(&rig, id);
+        assert_eq!((ue.kamf, ue.as_kamf), (kamf, None), "{what}");
+        let stored = match new_as_key {
+            true => (1, kdf::nextgcore_kdf_nh_gnb(&kamf, &kgnb)),
+            false => (5, NH),
+        };
+        assert_eq!((ue.nhcc, ue.nh), stored, "{what}");
+
+        // Its first messages in both directions.
+        take_sent_ngap(&mut rig.server);
+        let update = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+        let update = update_registration_request(update, None, None);
+        let uplink = uplink_nas_transport(id, RAN, &protected_with(&kamf, &update, up_count));
+        let handled = rig.server.handle_uplink_nas_transport(TARGET, &uplink);
+        handled.await.expect("handled");
+        rig.server.settle_steps().await;
+        drive_sbi(&mut rig.server).await;
+        let nas = nas_for(&mut rig.server, id);
+        assert_eq!(nas.len(), 1, "{what}: {nas:x?}");
+        assert!(registration_accept_of(&nas[0]).guti.is_some(), "{what}");
+        assert_eq!(nas[0][6], down_count, "{what}");
+        let count = u32::from(down_count);
+        let mac = nas_security::nas_mac_calculate(2, &key, count, 1, down, &nas[0][6..]);
+        assert_eq!(nas[0][2..6], mac, "{what}");
+        rig.end(id);
+    }
+}
+
+/// #3578: the gNB refuses a UE with a new K_AMF. Nothing of it is left, and it can come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_ue_leaves_no_new_key_3578() {
+    let mut rig = rig().await;
+    let n = 28_390_075;
+    let mut body = rig.body(n, &["keep-1"]);
+    body["ueContext"]["seafData"]["ncc"] = json!(0);
+    body["ueContext"]["seafData"]["keyAmfChangeInd"] = json!(true);
+    body["ueContext"]["seafData"]["keyAmfHDerivationInd"] = json!(true);
+    let asked = rig.ask(SOURCE_AMF, &body).await;
+    let id = asked.request.as_ref().expect("a HANDOVER REQUEST").ue;
+    assert_eq!(rig.release(Some(SOURCE_AMF), n).await.0, 204);
+    rig.is_gone(id, "released");
+    asked.answer.abort();
+    // Now without.
+    let asked = rig.ask(SOURCE_AMF, &rig.body(n, &["keep-1"])).await;
+    let request = asked.request.as_ref().expect("a HANDOVER REQUEST");
+    assert!(!request.is_new && request.nas_container.is_none());
+    assert_eq!((request.ncc, &request.nh[..]), (5, &NH[..]));
+    let id = request.ue;
+    assert_eq!(rig.release(Some(SOURCE_AMF), n).await.0, 204);
+    rig.is_gone(id, "released");
 }

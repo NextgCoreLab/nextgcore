@@ -761,7 +761,7 @@ async fn a_chf_that_crashed_is_waited_for_2737() {
     })
     .await;
     let first = std::mem::replace(&mut net.reference, second);
-    let released = release_context(&first, Release::Requested).await;
+    let released = release_context(&first, Release::ByNetwork).await;
     assert_eq!(released.status, 204);
     chf.until("the first ends", Got::done).await;
     assert_eq!(chf.got().octets(10), 4000);
@@ -1635,7 +1635,7 @@ async fn the_failure_handling_ends_the_session_2737() {
                 .await;
             assert!(!released(&net), "case {n}");
             assert!(second.got().requests.len() >= at_second, "case {n}");
-            let response = release_context(&net.reference, Release::Requested).await;
+            let response = release_context(&net.reference, Release::ByNetwork).await;
             assert_eq!(response.status, 204);
         }
         first.got().answers.clear();
@@ -2118,7 +2118,7 @@ async fn a_session_without_a_pcf_is_charged_2737() {
     chf.until("the Initials", |g| g.requests.len() == 2).await;
     net.uplink(OTHER, 2).await;
     net.until_counted(2000).await;
-    let released = release_context(&net.reference, Release::Requested).await;
+    let released = release_context(&net.reference, Release::ByNetwork).await;
     assert_eq!(released.status, 204);
     chf.until("the Termination", Got::done).await;
     assert_eq!(chf.got().octets(99), 2000);

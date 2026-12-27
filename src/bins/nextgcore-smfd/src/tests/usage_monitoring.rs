@@ -260,7 +260,7 @@ impl Net {
     /// Release the session, and end.
     pub(super) async fn release(self) -> Value {
         assert_eq!(
-            release_context(&self.reference, Release::Requested)
+            release_context(&self.reference, Release::ByNetwork)
                 .await
                 .status,
             204
@@ -882,7 +882,7 @@ async fn an_allowance_of_pcfd_is_used_up_3157() {
     })
     .await;
     assert_eq!(
-        release_context(&net.reference, Release::Requested)
+        release_context(&net.reference, Release::ByNetwork)
             .await
             .status,
         204

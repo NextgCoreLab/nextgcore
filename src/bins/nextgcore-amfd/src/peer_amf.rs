@@ -321,50 +321,112 @@ pub(crate) struct ReceivedSecurity {
     nia: u8,
     nea: u8,
     capability: UeSecurityCapability,
+    /// The K_AMF was derived from the one that the UE has (`keyAmfHDerivationInd`).
+    derived: bool,
+    /// The NH is a K_gNB of the K_AMF, which no gNB has had (`keyAmfChangeInd`).
+    new_as_key: bool,
+    /// The NAS algorithms are others than the UE uses now.
+    other_algorithms: bool,
 }
+
+/// What the target gNB of a handover gets for the NAS security context that
+/// [`ReceivedSecurity::apply`] took into use. No `Debug`: it has a key.
+pub(crate) struct ForTarget {
+    /// The Intra N1 mode NAS transparent container, for the UE.
+    pub(crate) nas_container: Option<[u8; NASC_LEN]>,
+    /// The K_gNB of a K_AMF that no gNB has had, to go with NCC 0.
+    pub(crate) new_as_key: Option<[u8; 32]>,
+}
+
+/// The value part of the Intra N1 mode NAS transparent container (TS 24.501 §9.11.2.6).
+const NASC_LEN: usize = 7;
 
 /// NAS COUNTs have 24 bits (TS 33.501 §6.4.3.1).
 const NAS_COUNT_MAX: u64 = 0xFF_FFFF;
 
 impl ReceivedSecurity {
-    /// Reads `ue_context`. `integrity` and `ciphering` are the algorithms allowed here.
-    ///
-    /// Refused: a K_AMF that the UE does not have yet (`keyAmfHDerivationInd`) or that its gNB
-    /// does not (`keyAmfChangeInd`), and algorithms that are not allowed here. Each needs a NAS
-    /// container for the UE, which this AMF does not make. The reason names no value.
+    /// Reads the `ue_context` of a UE in a handover (TS 33.501 §6.9.2.3.3). `integrity` and
+    /// `ciphering` are the algorithms allowed here. When those of the UE are not, others are
+    /// selected. The reason of a refusal names no value.
     pub(crate) fn read(
         ue_context: &Value,
         integrity: &[u8],
         ciphering: &[u8],
     ) -> Result<Self, &'static str> {
-        let read = Self::read_without_next_hop(ue_context, integrity, ciphering)?;
+        let mut read = Self::read_context(ue_context)?;
         let seaf = &ue_context["seafData"];
         let nh = key(&seaf["nh"]).ok_or("seafData.nh is missing or malformed")?;
         let ncc = seaf["ncc"].as_u64().filter(|ncc| *ncc <= 7);
         let ncc = ncc.ok_or("seafData.ncc is missing or malformed")?;
-        Ok(Self {
-            next_hop: Some((nh, ncc as u8)),
-            ..read
-        })
+        if read.derived && !read.new_as_key {
+            return Err("a derived K_AMF without keyAmfChangeInd");
+        }
+        if read.new_as_key && ncc != 0 {
+            return Err("a changed K_AMF with an NCC that is not 0");
+        }
+        read.next_hop = Some((nh, ncc as u8));
+        read.select_algorithms(integrity, ciphering)?;
+        Ok(read)
     }
 
-    /// The same of a UE whose gNB has no key yet: it gets the K_gNB of the K_AMF and the uplink
-    /// NAS COUNT (TS 33.501 Annex A.9).
+    /// Reads the `ue_context` of a UE that registers, whose gNB has no key yet: it gets the K_gNB
+    /// of the K_AMF and the uplink NAS COUNT (TS 33.501 Annex A.9).
+    ///
+    /// Refused: a K_AMF that the UE does not have yet or that its gNB does not, and algorithms
+    /// that are not allowed here. No handover command goes to this UE that could tell it.
     pub(crate) fn read_without_next_hop(
         ue_context: &Value,
         integrity: &[u8],
         ciphering: &[u8],
     ) -> Result<Self, &'static str> {
-        let seaf = &ue_context["seafData"];
-        for (name, why) in [
-            ("keyAmfHDerivationInd", "a derived K_AMF is not supported"),
-            ("keyAmfChangeInd", "a changed K_AMF is not supported"),
-        ] {
-            match seaf.get(name) {
-                None | Some(Value::Bool(false)) => {}
-                _ => return Err(why),
+        let read = Self::read_context(ue_context)?;
+        if read.derived || read.new_as_key {
+            return Err("a derived or changed K_AMF is not supported in a registration");
+        }
+        if !integrity.contains(&read.nia) || !ciphering.contains(&read.nea) {
+            return Err("the NAS algorithms of the UE are not allowed here");
+        }
+        Ok(read)
+    }
+
+    /// Replaces the algorithms that are not allowed here by those that a SECURITY MODE COMMAND
+    /// would name.
+    fn select_algorithms(
+        &mut self,
+        integrity: &[u8],
+        ciphering: &[u8],
+    ) -> Result<(), &'static str> {
+        const NONE: &str = "the UE has no NAS algorithm that is allowed here";
+        use crate::nas_security::{select_encryption_algorithm, select_integrity_algorithm};
+        use crate::ngap_path::{algorithm_order_to_mask, wire_caps_to_mask};
+        let before = (self.nia, self.nea);
+        if !integrity.contains(&self.nia) {
+            let of_ue = wire_caps_to_mask(self.capability.ia);
+            self.nia = select_integrity_algorithm(of_ue, algorithm_order_to_mask(integrity, 0))
+                .filter(|nia| *nia != 0)
+                .ok_or(NONE)?;
+        }
+        if !ciphering.contains(&self.nea) {
+            let of_ue = wire_caps_to_mask(self.capability.ea);
+            let here = algorithm_order_to_mask(ciphering, 0);
+            self.nea = select_encryption_algorithm(of_ue, here);
+            if of_ue & here & (1 << self.nea) == 0 {
+                return Err(NONE);
             }
         }
+        self.other_algorithms = before != (self.nia, self.nea);
+        Ok(())
+    }
+
+    fn read_context(ue_context: &Value) -> Result<Self, &'static str> {
+        let seaf = &ue_context["seafData"];
+        let is_set = |name: &str| match seaf.get(name) {
+            None => Ok(false),
+            Some(Value::Bool(set)) => Ok(*set),
+            Some(_) => Err("an indication in seafData is no boolean"),
+        };
+        let derived = is_set("keyAmfHDerivationInd")?;
+        let new_as_key = is_set("keyAmfChangeInd")?;
         if seaf["keyAmf"]["keyType"] != "KAMF" {
             return Err("seafData.keyAmf is no K_AMF");
         }
@@ -386,9 +448,6 @@ impl ReceivedSecurity {
         let nia = algorithm(&mode["integrityAlgorithm"], "NIA");
         let nea = algorithm(&mode["cipheringAlgorithm"], "NEA");
         let (nia, nea) = nia.zip(nea).ok_or("nasSecurityMode is malformed")?;
-        if !integrity.contains(&nia) || !ciphering.contains(&nea) {
-            return Err("the NAS algorithms of the UE are not allowed here");
-        }
         let capability = mm["ueSecurityCapability"].as_str();
         let capability = capability
             .and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok())
@@ -413,12 +472,15 @@ impl ReceivedSecurity {
                 eea: octet(2),
                 eia: octet(3),
             },
+            derived,
+            new_as_key,
+            other_algorithms: false,
         })
     }
 
     /// Puts the context in use for `ue`. {NH, NCC} stay as received: they go to the target gNB
-    /// (TS 33.501 §6.9.2.3.3).
-    pub(crate) fn apply(self, ue: &mut AmfUe) {
+    /// (TS 33.501 §6.9.2.3.3), with what is returned.
+    pub(crate) fn apply(self, ue: &mut AmfUe) -> ForTarget {
         ue.replace_kamf(self.kamf);
         ue.as_kamf = None;
         if let Some((nh, ncc)) = self.next_hop {
@@ -432,13 +494,51 @@ impl ReceivedSecurity {
         ue.dl_count = self.dl_count;
         ue.selected_int_algorithm = self.nia;
         ue.selected_enc_algorithm = self.nea;
-        ue.ue_security_capability = self.capability;
+        ue.ue_security_capability = self.capability.clone();
         // TS 33.501 Annex A.8.
         let nas_key = |kind, algorithm| {
             nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(kind, algorithm, &self.kamf)
         };
         ue.knas_enc = nas_key(0x01, self.nea);
         ue.knas_int = nas_key(0x02, self.nia);
+        let nas_container = (self.derived || self.other_algorithms).then(|| {
+            let container = self.nas_container(&ue.knas_int);
+            // TS 24.501 §4.4.2.3. The UE sets its COUNTs to zero too when K_AMF is new.
+            if self.derived {
+                (ue.ul_count, ue.ul_count_established) = (0, false);
+                ue.dl_count = 0;
+            }
+            ue.dl_count += 1;
+            container
+        });
+        let new_as_key = self.next_hop.filter(|_| self.new_as_key);
+        ForTarget {
+            nas_container,
+            new_as_key: new_as_key.map(|(kgnb, _)| kgnb),
+        }
+    }
+
+    /// The Intra N1 mode NAS transparent container (TS 24.501 §9.11.2.6). It has the downlink
+    /// NAS COUNT as received, from which the UE derives a new K_AMF. The NAS MAC is over what
+    /// follows it (§4.4.3.3 b)), with COUNT 2^32-1 (TS 33.501 §6.9.2.3.3).
+    fn nas_container(&self, knas_int: &[u8; 16]) -> [u8; NASC_LEN] {
+        const ACCESS_3GPP: u8 = 1;
+        const DOWNLINK: u8 = 1;
+        let content = [
+            self.nea << 4 | self.nia,
+            u8::from(self.derived) << 4 | self.tsc << 3 | self.ksi,
+            self.dl_count as u8,
+        ];
+        let [a, b, c, d] = crate::nas_security::nas_mac_calculate(
+            self.nia,
+            knas_int,
+            u32::MAX,
+            ACCESS_3GPP,
+            DOWNLINK,
+            &content,
+        );
+        let [e, f, g] = content;
+        [a, b, c, d, e, f, g]
     }
 }
 
