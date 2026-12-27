@@ -1005,6 +1005,13 @@ pub mod cbr_instance {
     pub const BC_S2B_U_PGW_F_TEID: u8 = 4;
 }
 
+/// A prefix with the interface identifier for the UE's link-local address, which the PAA has to
+/// have (TS 29.274 Table 7.2.2-1).
+fn with_ue_interface_id(prefix: Ipv6Addr) -> Ipv6Addr {
+    let id = u64::from_be_bytes(crate::ndp::UE_INTERFACE_ID);
+    Ipv6Addr::from_bits(prefix.to_bits() | u128::from(id))
+}
+
 /// Build Create Session Response message
 /// Port of smf_s5c_build_create_session_response
 pub fn build_create_session_response(
@@ -1017,16 +1024,12 @@ pub fn build_create_session_response(
     epco: Option<&[u8]>,
     include_ambr: bool,
     include_bearer_qos: bool,
+    cause: Gtp2Cause,
 ) -> Vec<u8> {
     let mut builder =
         Gtp2MessageBuilder::new(gtp2_message_type::CREATE_SESSION_RESPONSE).teid(sess.sgw_s5c_teid);
 
     // Cause
-    let cause = if sess.ue_session_type != sess.session_type as u8 {
-        Gtp2Cause::NewPdnTypeDueToNetworkPreference
-    } else {
-        Gtp2Cause::RequestAccepted
-    };
     builder = builder.add_cause(cause);
 
     // The PGW's own control-plane F-TEID, "PGW S5/S8/S2a/S2b F-TEID for PMIP based
@@ -1061,7 +1064,7 @@ pub fn build_create_session_response(
         }
         PduSessionType::Ipv6 => {
             if let Some((prefix_len, addr)) = sess.ipv6_prefix {
-                Paa::ipv6(prefix_len, addr)
+                Paa::ipv6(prefix_len, with_ue_interface_id(addr))
             } else {
                 Paa::ipv6(64, Ipv6Addr::UNSPECIFIED)
             }
@@ -1069,7 +1072,7 @@ pub fn build_create_session_response(
         PduSessionType::Ipv4v6 => {
             let ipv4 = sess.ipv4_addr.unwrap_or(Ipv4Addr::UNSPECIFIED);
             let (prefix_len, ipv6) = sess.ipv6_prefix.unwrap_or((64, Ipv6Addr::UNSPECIFIED));
-            Paa::ipv4v6(ipv4, prefix_len, ipv6)
+            Paa::ipv4v6(ipv4, prefix_len, with_ue_interface_id(ipv6))
         }
         _ => Paa::ipv4(Ipv4Addr::UNSPECIFIED),
     };
@@ -1573,6 +1576,7 @@ mod tests {
             None,
             false,
             false,
+            Gtp2Cause::RequestAccepted,
         );
         #[rustfmt::skip]
         let expected: &[u8] = &[
@@ -1616,6 +1620,7 @@ mod tests {
             None,
             false,
             false,
+            Gtp2Cause::RequestAccepted,
         );
         // F-TEID, instance 1, interface 32 (S2b PGW GTP-C), right after the Cause.
         assert_eq!(
@@ -1771,6 +1776,7 @@ mod tests {
                 None,
                 false,
                 true,
+                Gtp2Cause::RequestAccepted,
             )),
             expected,
             "Create Session Response"
@@ -1840,6 +1846,7 @@ mod tests {
             None,
             false,
             false,
+            Gtp2Cause::RequestAccepted,
         );
         let mut bytes = bytes::Bytes::from(msg);
         let decoded = nextgcore_gtp::v2::Gtp2Message::decode(&mut bytes).expect("decode");

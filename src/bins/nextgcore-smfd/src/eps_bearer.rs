@@ -598,8 +598,8 @@ pub async fn activate(
         })?;
         let ue_ipv4 = sess.ipv4_addr.ok_or_else(|| {
             NotSent(
-                Gtp2Cause::ContextNotFound,
-                "the session has no PDN address".into(),
+                Gtp2Cause::ServiceNotSupported,
+                "the session has no IPv4 address, and a dedicated bearer is for IPv4 alone".into(),
             )
         })?;
         (sess, peer, linked_ebi, ue_ipv4)

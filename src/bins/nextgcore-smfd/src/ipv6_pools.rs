@@ -193,12 +193,28 @@ impl Ipv6Pools {
         self.allocate_at(dnn, slice, unix_now())
     }
 
+    /// Whether [`Self::allocate_for`] would give a prefix now.
+    pub fn has_free(&self, dnn: &str, slice: Option<(u8, Option<&str>)>) -> bool {
+        self.find(dnn, slice, unix_now()).is_ok()
+    }
+
     fn allocate_at(
         &self,
         dnn: &str,
         slice: Option<(u8, Option<&str>)>,
         now: u64,
     ) -> Result<Ipv6Addr, NoAddress> {
+        let (mut table, net) = self.find(dnn, slice, now)?;
+        table.taken.insert(net, Taken::default());
+        Ok(prefix(net))
+    }
+
+    fn find(
+        &self,
+        dnn: &str,
+        slice: Option<(u8, Option<&str>)>,
+        now: u64,
+    ) -> Result<(MutexGuard<'_, Table>, u64), NoAddress> {
         let ranked: Vec<(u8, usize)> = (self.pools.iter().enumerate())
             .filter_map(|(n, p)| Some((rank(&p.dnn, &p.slice, dnn, slice)?, n)))
             .collect();
@@ -211,8 +227,7 @@ impl Ipv6Pools {
             .filter(|(rank, _)| *rank == best)
             .find_map(|(_, n)| table.free(*n, &self.pools[*n]))
             .ok_or(NoAddress::Exhausted)?;
-        table.taken.insert(net, Taken::default());
-        Ok(prefix(net))
+        Ok((table, net))
     }
 
     /// The prefix of a restored session, also when no pool has it any more. `false` when it

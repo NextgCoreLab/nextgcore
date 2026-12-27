@@ -452,9 +452,8 @@ pub async fn release_epc_pdn_connections_scoped(
             .await;
         log::warn!(
             "S5/S8 Delete Bearer Request to {peer} (seq {seq}): LBI {ebi}, SGW TEID {:#x}, \
-             PDN address {:?}, after {reason}",
-            sess.sgw_s5c_teid,
-            sess.ipv4_addr
+             after {reason}",
+            sess.sgw_s5c_teid
         );
         if let Ok(ctx) = global.read() {
             ctx.sess_remove(sess.id);

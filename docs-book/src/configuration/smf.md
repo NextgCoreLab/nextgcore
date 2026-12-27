@@ -280,6 +280,7 @@ A released session's UE address goes back to the pool only when the UPF has conf
 - **Retried.** An unconfirmed deletion is sent again every 30 s while the UPF is associated, and as soon as the UPF is associated again with its sessions kept.
 - **Ended** when the UPF accepts it, answers that it has no such session (cause 65), or has lost its sessions: it restarted, the association was released, or a new one was set up without session retention.
 - **Durable.** Kept in the state snapshot (`pendingN4Deletions`) when the durable state is configured.
+- **PDN connections (#3542).** Those of S5/S8 are not restored after a restart. The snapshot has the N4 session of each as an unconfirmed deletion, so the next SMF deletes them at the UPF, whatever their type, and does not give their addresses out before that. The SMF logs a warning at its start with the number of sessions that wait and their UPFs, and one each time a UPF that is associated does not answer.
 - **An establishment without an answer (#3169)** is kept in the same way, because the UPF may have set the session up. A late answer names the session, and it is deleted. Without one, the SMF sends the establishment again, twice, when the UPF is associated again with its sessions kept, and deletes what comes of it. A UPF that replaces a session by its CP F-SEID, as nextgcore-upfd does, then has nothing left. With a UPF that keeps such sessions side by side nobody can tell, and the address stays held until the UPF answers or loses its sessions. The same goes for the establishment at an I-UPF (`intermediate_upf`, #3229); no address waits for that one, and the PDU session is served by its PSA alone.
 
 ### What to watch
@@ -633,7 +634,26 @@ The UE may ask for the missing one in a second session. The back-off timer holds
 - **The SMF's port** takes packets only on TEIDs it has given out, and only from the UPF of that session.
 - **A released prefix** rests for 10 minutes after the UPF has confirmed the deletion. No other UE gets it in that time, a restart with a state file included. A UPF that restarted, or whose association was lost, confirms nothing: the prefixes of its sessions are kept until its next association, and the 10 minutes start then. [When a UPF does not come back](#when-a-upf-does-not-come-back) holds for them too.
 - **State file.** The prefixes are in it. An earlier release of the SMF reads such a file but ignores the prefixes, those that rest or wait for a UPF included, and its next write drops them. After an upgrade that follows, a prefix can be given out again without its rest. Release the sessions with IPv6 before a downgrade.
-- **5GS only.** A session with IPv6 gets no EPS bearer identity and does not move to EPS.
+- **Between 5GS and EPS.** A session with IPv6 gets no EPS bearer identity and does not move to EPS. A PDN connection with IPv6 does not move to 5GS: the UE is not given the 5GS parameters for it.
+
+### IPv6 in EPS
+
+The same entries decide for a PDN connection on S5/S8 (#3542, TS 23.401 §5.3.1.1). An entry with an `s_nssai` does not count there. **An entry that allows IPv6 gives it to every subscriber of that APN in EPS:** the SMF does not read the PDN type of the subscription there, and `mmed` does not compare it with the request (#3688).
+
+| The UE asks for | Answer, with the cause of TS 29.274 §8.4 |
+|---|---|
+| a type that is allowed | that type |
+| IPv4v6, and one of the two is allowed | that one, cause 18 |
+| IPv4v6, and both are allowed but not together, or the MME does not set the Dual Address Bearer Flag | IPv4, cause 19: a second connection with IPv6 is possible |
+| IPv4v6, and there is no free prefix, no UPF that has shown its tunnel, or no free IPv4 address | the other one, cause 18 |
+| IPv4 or IPv6 alone, and it is not allowed; Non-IP; Ethernet | refused, cause 83 |
+| IPv4 or IPv6 alone, and no address of it is free | refused, cause 84 |
+| IPv6 alone, and no UPF has shown its tunnel | refused, cause 73 |
+
+- **Address.** As in 5GS the UE makes its own address in its /64. Its Router Solicitations are answered. The SMF is not told when the UE can be reached after an attach, so it also sends three Router Advertisements unasked, each 3 to 16 s after the one before, and one after a change of the downlink.
+- **What the UE is told.** `sgwcd` answers `mmed` with cause 16 for 18 and 19 alike (#3687), so the UE gets "PDN type IPv4 only allowed" or "IPv6 only allowed" and does not ask for the second connection by itself.
+- **Dedicated bearers** are for IPv4 only so far. A connection with IPv6 alone has its default bearer only, and with IPv4v6 all IPv6 packets use the default bearer.
+- **Restart of the SMF.** PDN connections do not outlive it, whatever their type. With a state file the next SMF deletes them at the UPF ([Unconfirmed session deletions](#unconfirmed-session-deletions-2658)), and their addresses are free again after that, a prefix 10 minutes later. Without one the UPF deletes them with the new association, before it takes a new session, and their addresses and prefixes can be given out again at once.
 
 ## Ethernet sessions (`smf.ethernet`)
 

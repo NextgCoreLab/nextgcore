@@ -427,8 +427,11 @@ pub fn build_create_session_request(
     // Indication (C, §8.12): Change Reporting Support Indication. TS 23.401 §5.9.2:
     // the MME says in the Create Session Request whether it supports location
     // change reporting, and since #593 it does (Change Notification Request).
+    // #3542, TS 23.401 §5.3.2.1: the Dual Address Bearer Flag for PDN type IPv4v6, without
+    // which the PGW gives one IP version. This MME hands no UE over to an SGSN.
     let indication = Gtp2IndicationIe {
         crsi: true,
+        daf: sess.ue_request_pdn_type == crate::esm_build::PdnType::Ipv4v6,
         ..Default::default()
     };
     msg.add_ie(typed_ie(|buf| indication.encode(buf, 0))?);
@@ -1280,6 +1283,45 @@ mod tests {
             .get_ie(Gtp2IeType::Indication as u8, 0)
             .expect("the Indication IE must be present");
         assert!(Gtp2IndicationIe::decode(&indication.value).unwrap().crsi);
+    }
+
+    /// #3542, TS 29.274 Table 7.2.1-1: the Dual Address Bearer Flag goes with PDN type IPv4v6,
+    /// and with no other.
+    #[test]
+    fn the_dual_address_bearer_flag_goes_with_ipv4v6_3542() {
+        use crate::esm_build::PdnType;
+        let mme_ue = MmeUe {
+            imsi_len: 1,
+            ..Default::default()
+        };
+        let bearer = MmeBearer {
+            ebi: 5,
+            ..Default::default()
+        };
+        for (pdn_type, daf) in [
+            (PdnType::Ipv4v6, true),
+            (PdnType::Ipv4, false),
+            (PdnType::Ipv6, false),
+        ] {
+            let sess = MmeSess {
+                apn: "internet".to_string(),
+                ue_request_pdn_type: pdn_type,
+                ..Default::default()
+            };
+            let msg = build_create_session_request(
+                &sess,
+                &mme_ue,
+                &SgwUe::default(),
+                GtpCreateAction::AttachRequest,
+                1,
+                &[&bearer],
+                "127.0.0.1:2123".parse().unwrap(),
+            )
+            .expect("build");
+            let ie = msg.get_ie(Gtp2IeType::Indication as u8, 0).unwrap();
+            let got = Gtp2IndicationIe::decode(&ie.value).unwrap().daf;
+            assert_eq!(got, daf, "{pdn_type:?}");
+        }
     }
 
     #[test]
