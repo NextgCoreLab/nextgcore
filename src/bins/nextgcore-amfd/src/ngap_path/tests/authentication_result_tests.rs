@@ -108,6 +108,7 @@ async fn a_failed_security_mode_control_removes_the_result_3162() {
                 }
             }
             assert!(!rig.server.ue_auth_state.contains(ue.0), "{what}");
+            super::repeated_request_tests::all_ended(&rig.server.udm_purge_permits).await;
             let expected = vec![the_result(method); asked];
             assert_eq!(ausf.removed(asked).await, expected, "{what}");
         }

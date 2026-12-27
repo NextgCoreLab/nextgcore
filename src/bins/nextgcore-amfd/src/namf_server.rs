@@ -13479,7 +13479,8 @@ mod tests {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let supi = "imsi-001010000282901";
         let ue = setup_ue(supi, true, true);
-        for (seconds, minutes) in [(0u64, 0u64), (59, 0), (630, 10), (40_000 * 60, 32_767)] {
+        // 45 s is no minute, and far enough from one when the clock goes on meanwhile.
+        for (seconds, minutes) in [(0u64, 0u64), (45, 0), (630, 10), (40_000 * 60, 32_767)] {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")

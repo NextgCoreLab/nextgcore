@@ -239,7 +239,7 @@ fn unsubscription_of(n: u32, id: &str) -> String {
 }
 
 /// Wait until none of what was started with `places` runs any more.
-async fn all_ended(places: &Arc<tokio::sync::Semaphore>) {
+pub(super) async fn all_ended(places: &Arc<tokio::sync::Semaphore>) {
     let ended = async {
         while Arc::strong_count(places) > 1 {
             tokio::time::sleep(Duration::from_millis(5)).await;
