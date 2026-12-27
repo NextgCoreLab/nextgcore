@@ -563,7 +563,9 @@ pub(crate) fn partly_enforced(rules: &[SdfRule], installed: &[SdfRule]) -> Vec<N
 /// R2 m6, §4.2.3.16, §4.2.4.15): `inactive`, INACTIVE (a new rule not installed, or
 /// one that "can no longer be enforced"), and `retained`, ACTIVE (a modification not
 /// taken, the rule "retained as active without any modification"), one report per
-/// status and failure code, in the order given.
+/// status and failure code, in the order given. A rule in force but for the steering it asks
+/// for is ACTIVE too, with the rest of its modification applied
+/// ([`crate::traffic_influence`]).
 pub(crate) fn not_enforced_reports(
     inactive: &[NotEnforcedRule],
     retained: &[NotEnforcedRule],

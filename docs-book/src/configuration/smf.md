@@ -370,6 +370,19 @@ The PCF can limit how much a subscriber uses (#3157, TS 29.512 §4.2.6.5.3, feat
 - Limits of PCC rules need `smf.policy.pcc_sdf_enforcement`; without it only the limit of the session counts.
 - Not supported: `monitoringTime` and the thresholds for after it (a warning is logged), sessions that came from EPS, and the dedicated bearers of a session that moved to EPS.
 
+## Traffic to an edge site
+
+The SMF does not steer the traffic of a PCC rule to a DNAI (TS 23.501 §5.6.7), and does not offer
+the PCF the feature TSC. A PCF that sends `routeToLocs` all the same is told so:
+
+- the QoS and the gate of the rule are enforced, and its traffic stays on the path of the session;
+- the rule is reported `ACTIVE` with `DNAI_STEERING_ERROR`, once, and again when its locations change.
+  A change that brings the locations is applied but for them: `ACTIVE` does not mean here that the rule
+  stays as it was.
+
+With `smf.policy.pcc_sdf_enforcement: false` no rule is enforced, and none is reported.
+`upPathChgEvent` in a rule is ignored: the path does not change, so there is nothing to notify.
+
 ## Charging
 
 The SMF charges PDU sessions offline at a CHF (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). Quotas (online charging) are not supported yet: a rule with `online: true` is reported like an offline one, and nothing stops its traffic. A warning says so, once for a PCF and DNN.
@@ -779,6 +792,10 @@ and event (TS 23.502 §4.15.1), so the subscription stays until it expires or it
 Without `SMF_UDM=true` the SMF asks no UDM, does not know the groups, and answers a `groupId` with `400`.
 
 With the feature PduSessionStatus (`"supportedFeatures": "4"`), `PDU_SES_EST` and `PDU_SES_REL` also have the DNN, the PDU session type, the IPv4 address and the IPv6 prefix of the session (#2734).
+
+The events sent are `PDU_SES_EST`, `PDU_SES_REL` and `QOS_MON`. A subscription to another one, such
+as `UP_PATH_CH`, is stored and answered with `201`, and no notification follows for that event:
+TS 29.508 has no error for an event that an SMF does not detect.
 
 Notifications are sent in order for each subscription, and no session waits for them. After a
 failure the SMF waits 1 s, twice as long after each further one, at most 60 s. Subscriptions and
