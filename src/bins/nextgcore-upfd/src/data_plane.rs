@@ -4324,6 +4324,8 @@ pub struct DataPlane {
     pub tun: Option<TunDevice>,
     /// #1455: DN prefixes not source-NATed (`--nat-exclude`); read by [`Self::init`].
     pub nat_exclude: Vec<crate::nat_exclude::Prefix>,
+    /// `--ue-ipv6-subnets`: what [`Self::init`] routes to the TUN device (#3539).
+    pub ue_ipv6_subnets: Vec<String>,
     /// GTP-U socket
     pub gtpu_socket: Option<Arc<TokioUdpSocket>>,
     /// IPv6 GTP-U socket, when the UPF has an IPv6 N3 address (`--gtpu-addr6`, #918).
@@ -4875,6 +4877,7 @@ impl DataPlane {
             mark_delay_for_test: std::sync::Mutex::new(None),
             tun: None,
             nat_exclude: Vec::new(),
+            ue_ipv6_subnets: Vec::new(),
             gtpu_socket: None,
             gtpu_socket6: None,
             sessions: SessionManager::new(),
@@ -5065,13 +5068,17 @@ impl DataPlane {
         log::info!("Configuring TUN IP: {tun_ip}/{tun_prefix}");
         tun.configure_ip(tun_ip, tun_prefix)?;
 
+        crate::ue_ipv6_subnets::install(
+            &self.ue_ipv6_subnets,
+            tun.name(),
+            crate::ue_ipv6_subnets::system_ip,
+        );
+
         // Setup NAT for UE subnet
-        let subnet = Ipv4Addr::new(tun_ip.octets()[0], tun_ip.octets()[1], 0, 0);
-        log::info!("Setting up NAT for subnet: {subnet}/{tun_prefix}");
         #[cfg(target_os = "linux")]
         self.install_nat(
             tun.name(),
-            subnet,
+            tun_ip,
             tun_prefix,
             &mut crate::nat_exclude::SystemIptables,
         )?;
@@ -5114,18 +5121,22 @@ impl DataPlane {
         Ok(())
     }
 
-    /// Install the N6 NAT for the UE subnet `subnet/prefix` on `tun`: this data
+    /// Install the N6 NAT for the UE subnet, that of `tun_ip/prefix` (#2767), on `tun`: this data
     /// plane's `--nat-exclude` prefixes, then the MASQUERADE (#1455; see
     /// [`crate::nat_exclude::install`]). An exclusion that cannot be installed
     /// refuses to start.
     pub fn install_nat(
         &self,
         tun: &str,
-        subnet: Ipv4Addr,
+        tun_ip: Ipv4Addr,
         prefix: u8,
         ipt: &mut impl crate::nat_exclude::Iptables,
     ) -> io::Result<()> {
-        crate::nat_exclude::install(&format!("{subnet}/{prefix}"), tun, &self.nat_exclude, ipt)
+        let subnet = crate::nat_exclude::Prefix::parse(&format!("{tun_ip}/{prefix}"))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            .to_string();
+        log::info!("Setting up NAT for subnet: {subnet}");
+        crate::nat_exclude::install(&subnet, tun, &self.nat_exclude, ipt)
     }
 
     /// The GTP-U socket for a destination of `dst`'s address family (#918).
@@ -6931,7 +6942,8 @@ impl DataPlane {
     /// Container it arrived with (TS 29.244 §8.2.56 NOTE 1), its N3/N9 Delay
     /// Result raised by Transport Delay Reporting on the uplink. A packet that
     /// arrived with no container gets one from the QER's QFI, as every G-PDU on
-    /// N3 and N9 carries one (TS 29.281 §5.2.2.7).
+    /// N3 and N9 carries one (TS 29.281 §5.2.2.7). Other extension headers go on as they
+    /// came (#3624).
     #[allow(clippy::too_many_arguments)]
     async fn forward_gtpu(
         &self,
@@ -6967,7 +6979,10 @@ impl DataPlane {
             }
         };
         let to = SocketAddr::new(fwd.addr, GTPU_PORT);
-        let Some(out) = build_relay_gpdu(fwd.teid, container, payload) else {
+        // The PDU Session Container first (TS 29.281 Figure 5.2.1-3 NOTE 4).
+        let mut headers: Vec<_> = container.map(|c| (0x85, c)).into_iter().collect();
+        headers.extend(extension_headers(pkt).filter(|(kind, _)| goes_on(*kind)));
+        let Some(out) = build_gpdu(fwd.teid, &headers, payload) else {
             self.stats.record_drop(DropReason::Oversize, || {
                 format!("I-UPF forward to {to}: the G-PDU does not fit a GTP-U header")
             });
@@ -7459,23 +7474,35 @@ pub fn pdu_session_container_of(
 /// (TS 29.281 §5.2.2.7: between its length octet and its Next Extension Header
 /// Type, padding included), as received.
 pub fn pdu_session_container_content(gtp_bytes: &[u8]) -> Option<&[u8]> {
-    if gtp_bytes.len() < 12 || gtp_bytes[0] & 0x04 == 0 {
-        return None;
-    }
-    let mut next = gtp_bytes[11];
+    let mut headers = extension_headers(gtp_bytes);
+    headers.find_map(|(kind, content)| (kind == 0x85).then_some(content))
+}
+
+/// The type and the content of each extension header of a GTP-U message, up to one that does
+/// not fit.
+fn extension_headers(gtp_bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let has_any = gtp_bytes.len() >= 12 && gtp_bytes[0] & 0x04 != 0;
+    let mut next = if has_any { gtp_bytes[11] } else { 0 };
     let mut offset = 12usize;
-    while next != 0 {
+    std::iter::from_fn(move || {
+        let kind = (next != 0).then_some(next)?;
         let len = *gtp_bytes.get(offset)? as usize * 4;
         if len < 4 || offset + len > gtp_bytes.len() {
             return None;
         }
-        if next == 0x85 {
-            return Some(&gtp_bytes[offset + 1..offset + len - 1]);
-        }
+        let content = &gtp_bytes[offset + 1..offset + len - 1];
         next = gtp_bytes[offset + len - 1];
         offset += len;
-    }
-    None
+        Some((kind, content))
+    })
+}
+
+/// #3624: whether an intermediate node sends an extension header of type `kind` on as it came:
+/// bits 8 and 7 are 00 or 10 (TS 29.281 Figure 5.2.1-2), or it is the PDCP PDU Number, with
+/// which the source gNB of a handover tells the target what the UE has not acknowledged
+/// (§5.2.2.2). The PDU Session Container is handled apart.
+fn goes_on(kind: u8) -> bool {
+    kind != 0x85 && (kind & 0x40 == 0 || kind == 0xC0)
 }
 
 /// #1450: the G-PDU an I-UPF sends on: `payload` (empty for a dummy G-PDU) on
@@ -7490,30 +7517,35 @@ pub fn pdu_session_container_content(gtp_bytes: &[u8]) -> Option<&[u8]> {
 /// `None` when it does not fit (#2197 review m1): a container past one
 /// extension header's 255 4-octet units, or a Length past 65535.
 pub fn build_relay_gpdu(teid: u32, container: Option<&[u8]>, payload: &[u8]) -> Option<Vec<u8>> {
-    let Some(content) = container else {
+    let headers: Vec<_> = container.map(|c| (0x85, c)).into_iter().collect();
+    build_gpdu(teid, &headers, payload)
+}
+
+/// A G-PDU with these extension headers: the type and the content of each.
+fn build_gpdu(teid: u32, headers: &[(u8, &[u8])], payload: &[u8]) -> Option<Vec<u8>> {
+    if headers.is_empty() {
         let len = u16::try_from(payload.len()).ok()?;
         let mut pkt = build_gtpu_header(teid, len).to_vec();
         pkt.extend_from_slice(payload);
         return Some(pkt);
-    };
-    let mut padded = content.to_vec();
-    while !(padded.len() + 2).is_multiple_of(4) {
-        padded.push(0);
     }
-    let ext_len = padded.len() + 2;
-    let units = u8::try_from(ext_len / 4).ok()?;
-    let total_len = u16::try_from(4 + ext_len + payload.len()).ok()?;
-    let mut pkt = Vec::with_capacity(12 + ext_len + payload.len());
-    // Version 1, PT 1, E 1 (TS 29.281 §5.1).
-    pkt.push(0x34);
-    pkt.push(gtpu_msg_type::GPDU);
-    pkt.extend_from_slice(&total_len.to_be_bytes());
+    // Version 1, PT 1, E 1 (TS 29.281 §5.1); the Length is written at the end.
+    let size: usize = headers.iter().map(|(_, content)| content.len() + 5).sum();
+    let mut pkt = Vec::with_capacity(12 + size + payload.len());
+    pkt.extend_from_slice(&[0x34, gtpu_msg_type::GPDU, 0, 0]);
     pkt.extend_from_slice(&teid.to_be_bytes());
-    pkt.extend_from_slice(&[0, 0, 0, 0x85]);
-    pkt.push(units);
-    pkt.extend_from_slice(&padded);
+    pkt.extend_from_slice(&[0, 0, 0]);
+    for (kind, content) in headers {
+        // With its Length and the type of the next one, a multiple of 4 octets (§5.2.1).
+        let units = (content.len() + 2).div_ceil(4);
+        pkt.extend_from_slice(&[*kind, u8::try_from(units).ok()?]);
+        pkt.extend_from_slice(content);
+        pkt.resize(pkt.len() + units * 4 - 2 - content.len(), 0);
+    }
     pkt.push(0);
     pkt.extend_from_slice(payload);
+    let length = u16::try_from(pkt.len() - 8).ok()?;
+    pkt[2..4].copy_from_slice(&length.to_be_bytes());
     Some(pkt)
 }
 

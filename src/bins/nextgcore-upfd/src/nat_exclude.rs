@@ -464,6 +464,32 @@ mod tests {
         );
     }
 
+    /// #2767: the subnet is the TUN address masked with its prefix length, in the MASQUERADE
+    /// and in the exclusions.
+    #[test]
+    fn the_nat_is_for_the_subnet_of_the_tun_address_2767() {
+        let mut dp = crate::data_plane::DataPlane::new(Default::default());
+        dp.nat_exclude = prefixes("10.60.0.0/24");
+        for (address, prefix, subnet) in [
+            ([10, 45, 3, 1], 24, "10.45.3.0/24"),
+            ([10, 45, 0, 129], 25, "10.45.0.128/25"),
+            ([10, 45, 0, 1], 16, "10.45.0.0/16"),
+            ([10, 45, 0, 1], 8, "10.0.0.0/8"),
+        ] {
+            let mut ipt = Fake::default();
+            dp.install_nat("ogstun", Ipv4Addr::from(address), prefix, &mut ipt)
+                .expect("ok");
+            let excluded = format!("-s {subnet} -d 10.60.0.0/24 -j ACCEPT");
+            assert_eq!(ipt.chain, Some(vec![excluded]));
+            let masquerade = format!("-s {subnet} ! -o ogstun -j MASQUERADE");
+            assert_eq!(ipt.postrouting[1], masquerade);
+        }
+        let mut ipt = Fake::default();
+        let refused = dp.install_nat("ogstun", Ipv4Addr::new(10, 45, 0, 1), 33, &mut ipt);
+        assert!(refused.is_err());
+        assert!(ipt.calls.is_empty());
+    }
+
     #[test]
     fn the_setting_reads_the_flag_then_the_env_dedupes_and_refuses_bad_entries() {
         assert_eq!(setting("", None), Ok(vec![]));
