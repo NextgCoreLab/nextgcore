@@ -302,14 +302,16 @@ fn sender_fteid(mme_ue: &MmeUe, local: std::net::SocketAddr) -> S11BuildResult<G
     }
 }
 
-/// The Bearer QoS IE for a bearer's subscribed QoS (TS 29.274 §8.15).
+/// The Bearer QoS IE for a bearer's subscribed QoS (TS 29.274 §8.15). The context has its rates
+/// in bit/s, the IE in kbit/s, rounded up (#3703).
 pub(crate) fn bearer_qos(bearer: &MmeBearer) -> Gtp2BearerQosIe {
+    let kbps = |bps: u64| bps.div_ceil(1000);
     let mut qos = Gtp2BearerQosIe::new(
         bearer.qos.qci,
-        bearer.qos.mbr.uplink,
-        bearer.qos.mbr.downlink,
-        bearer.qos.gbr.uplink,
-        bearer.qos.gbr.downlink,
+        kbps(bearer.qos.mbr.uplink),
+        kbps(bearer.qos.mbr.downlink),
+        kbps(bearer.qos.gbr.uplink),
+        kbps(bearer.qos.gbr.downlink),
     );
     qos.pl = bearer.qos.arp.priority_level;
     // The context stores the GTP spelling (TS 29.274 §8.15: PCI/PVI 1 =
@@ -1164,6 +1166,24 @@ mod tests {
             assert_eq!(ie.value[0] & 0x41, arp_bits, "PCI {pci} PVI {pvi}");
             assert_eq!((ie.value[0] >> 2) & 0x0f, 8, "priority level");
         }
+    }
+
+    /// #3703, TS 29.274 §8.15: the rates of the IE are in kbit/s, five octets each and rounded
+    /// up. The context has bit/s.
+    #[test]
+    fn the_rates_of_the_bearer_qos_are_in_kbit_s_3703() {
+        let mut bearer = crate::context::MmeBearer::default();
+        bearer.qos.qci = 1;
+        bearer.qos.mbr.uplink = 256_000;
+        bearer.qos.mbr.downlink = 10_000_000_000;
+        bearer.qos.gbr.uplink = 64_001;
+        bearer.qos.gbr.downlink = 0;
+        let ie = super::typed_ie(|buf| super::bearer_qos(&bearer).encode(buf, 0)).unwrap();
+        assert_eq!(ie.value[1], 1, "QCI");
+        assert_eq!(ie.value[2..7], [0, 0, 0, 1, 0], "MBR uplink: 256");
+        assert_eq!(ie.value[7..12], [0, 0, 0x98, 0x96, 0x80], "MBR downlink: 10 000 000");
+        assert_eq!(ie.value[12..17], [0, 0, 0, 0, 65], "GBR uplink: rounded up");
+        assert_eq!(ie.value[17..22], [0; 5], "GBR downlink: none");
     }
 
     /// #1186 review, TS 29.274 §8.16: the Bearer Resource Command's Flow QoS is

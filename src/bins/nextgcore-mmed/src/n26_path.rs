@@ -1719,10 +1719,10 @@ fn install_transferred_context(
                 b.qos.arp.priority_level = bearer.qos.pl;
                 b.qos.arp.pre_emption_capability = u8::from(bearer.qos.pci);
                 b.qos.arp.pre_emption_vulnerability = u8::from(bearer.qos.pvi);
-                b.qos.mbr.uplink = bearer.qos.mbr_ul;
-                b.qos.mbr.downlink = bearer.qos.mbr_dl;
-                b.qos.gbr.uplink = bearer.qos.gbr_ul;
-                b.qos.gbr.downlink = bearer.qos.gbr_dl;
+                b.qos.mbr.uplink = bearer.qos.mbr_ul.saturating_mul(1000);
+                b.qos.mbr.downlink = bearer.qos.mbr_dl.saturating_mul(1000);
+                b.qos.gbr.uplink = bearer.qos.gbr_ul.saturating_mul(1000);
+                b.qos.gbr.downlink = bearer.qos.gbr_dl.saturating_mul(1000);
                 if let Some(teid) = bearer.pgw_s5u_teid {
                     b.pgw_s5u_teid = teid;
                 }

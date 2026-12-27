@@ -299,6 +299,11 @@ fn every_pdn_connection_goes_to_the_serving_gw_before_the_accept_3703() {
     }
     answer(&sgw, &asked[0], 16, &[6]);
     let ctx = mme_self();
+    // The context has bit/s, as after any other procedure: the eNB and the UE get these.
+    let id = ctx.bearer_of_ue_by_ebi(ue.mme_ue_id, 5).unwrap();
+    let qos = ctx.bearer_find_by_id(id).unwrap().qos;
+    assert_eq!((qos.mbr.uplink, qos.mbr.downlink), (1_000_000, 2_000_000));
+    assert_eq!((qos.gbr.uplink, qos.gbr.downlink), (300_000, 400_000));
     let has_user_plane = |ebi| {
         let id = ctx.bearer_of_ue_by_ebi(ue.mme_ue_id, ebi).unwrap();
         ctx.bearer_find_by_id(id).unwrap().sgw_s1u_teid == sgw_u(ebi)
