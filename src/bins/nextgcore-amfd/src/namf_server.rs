@@ -21814,6 +21814,7 @@ mod subscription_owner_tests_1865 {
     #[tokio::test]
     async fn a_restored_subscription_is_not_made_twice_3628() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         amf_context_init(64, 1024, 4096);
         let supi = "imsi-001010000362801";
         let wanted = |change: Value| {

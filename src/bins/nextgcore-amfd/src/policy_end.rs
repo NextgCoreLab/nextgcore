@@ -6,24 +6,17 @@
 //! AMF forgets it at once. So a delete that fails is tried again: at the same PCF, off the
 //! task that ended the association, a limited number of times and for a limited time.
 
-use std::future::Future;
-use std::time::Duration;
-
 use nextgcore_sbi::message_priority::with_priority;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 pub(crate) use crate::ngap_path::ue_context_takeover::PolicyKind;
-use crate::sbi_path::{retry_peer_update, SbiError, SbiResult};
+use crate::peer_end::end_at_peer;
+use crate::sbi_path::{SbiError, SbiResult};
 
 /// How many deletes wait for an answer at once.
 const MAX_DELETES: usize = 64;
 static DELETES: Semaphore = Semaphore::const_new(MAX_DELETES);
-
-/// The time limit of one try.
-const TRY_LIMIT: Duration = Duration::from_secs(10);
-/// The time limit of all the tries for one association, with the wait for a free place.
-const END_LIMIT: Duration = Duration::from_secs(300);
 
 /// Delete the policy association `id` on a task of its own, at `pcf`, the PCF recorded
 /// with it. Without a recorded one (an association from before the PCF was recorded) the
@@ -45,20 +38,8 @@ pub(crate) fn spawn_policy_end(
 
 async fn end_policy(kind: PolicyKind, id: String, pcf: Option<(String, u16)>) {
     let what = format!("the delete of {kind:?} policy association {id}");
-    // A place is held for a try and not for the wait before the next one.
-    let tries = retry_peer_update(&what, || async {
-        let _place = DELETES.acquire().await;
-        in_time(TRY_LIMIT, delete(kind, &id, pcf.clone())).await
-    });
-    if tokio::time::timeout(END_LIMIT, tries).await.is_err() {
-        log::warn!("{what} did not succeed within {END_LIMIT:?}; giving up");
-    }
-}
-
-async fn in_time(limit: Duration, call: impl Future<Output = SbiResult<()>>) -> SbiResult<()> {
-    tokio::time::timeout(limit, call)
-        .await
-        .unwrap_or(Err(SbiError::Timeout))
+    let end = || delete(kind, &id, pcf.clone());
+    end_at_peer(&what, &DELETES, end).await;
 }
 
 /// One try. An association that the PCF does not have (404) is ended: an earlier try whose

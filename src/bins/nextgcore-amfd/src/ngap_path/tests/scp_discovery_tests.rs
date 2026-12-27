@@ -264,13 +264,18 @@ async fn in_a_process_of_its_own_2931() {
         assert_eq!(gmm_cause_from_sbi_error(&refused), cause, "{supi}");
     }
 
+    let places = Arc::new(tokio::sync::Semaphore::new(1));
     let old = (
         "sub-old".to_string(),
         Some(("udm-b.invalid".to_string(), 82)),
     );
-    let made = takeover_sdm_resubscribe(&udm, SUPI, "amf", Some(old)).await;
+    let made = takeover_sdm_resubscribe(&udm, SUPI, "amf", Some(old), Arc::clone(&places)).await;
     let made = made.expect("subscribed");
     assert_eq!((made.id.as_str(), made.udm), ("sub-gone", at_a("udm", 81)));
+    // The SCP of this test counts its requests when all of them have ended.
+    while Arc::strong_count(&places) > 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// The rest of an authentication is at the AUSF that started it, so one that the SCP does not

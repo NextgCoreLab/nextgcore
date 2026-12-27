@@ -434,6 +434,7 @@ impl NgapServer {
             && state.amf_ue.am_data.is_none();
         let purge = self.await_udm_purge(&supi);
         let pei = state.amf_ue.pei.clone();
+        let places = Arc::clone(&self.udm_purge_permits);
         self.sbi_offload.spawn(async move {
             if let Some(purge) = purge {
                 super::udm_purge_ended(purge).await;
@@ -462,8 +463,14 @@ impl NgapServer {
             let service = crate::sbi_path::SbiServiceType::NudmSdm;
             let sdm = crate::sbi_path::same_udm(&udm, service, &uecm_supi);
             let sdm_subscription = if result.is_ok() {
-                takeover_sdm_resubscribe(&sdm, &uecm_supi, &uecm_instance, old_sdm_subscription)
-                    .await
+                takeover_sdm_resubscribe(
+                    &sdm,
+                    &uecm_supi,
+                    &uecm_instance,
+                    old_sdm_subscription,
+                    places,
+                )
+                .await
             } else {
                 None
             };
@@ -1077,12 +1084,14 @@ async fn takeover_pcf(pinned: Option<(String, u16)>) -> (String, u16) {
 /// the old AMF's subscription `old`, with the UDM that has it if known (TS 29.503
 /// §5.2.2.3.2, §5.2.2.4.2). Returns the new subscription's id and the token of its
 /// `callbackReference` (#1748), or `None` when the UDM refused it. The old one is then
-/// left alone, so the UE keeps the notifications it has, on the token it holds.
+/// left alone, so the UE keeps the notifications it has, on the token it holds. The removal
+/// is not waited for; `places` limits how many are sent at once.
 pub(super) async fn takeover_sdm_resubscribe(
     udm: &Producer,
     supi: &str,
     amf_instance_id: &str,
     old: Option<(String, Option<(String, u16)>)>,
+    places: Arc<tokio::sync::Semaphore>,
 ) -> Option<SdmResubscription> {
     // #1748: a fresh token for the new subscription's callbackReference. It is the
     // UE's only once the answer is applied (`apply_takeover_uecm`); until then the
@@ -1104,9 +1113,8 @@ pub(super) async fn takeover_sdm_resubscribe(
             (Producer::Delegated(_), Some((host, port))) => Producer::At(host, port),
             _ => udm.clone(),
         };
-        if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(&old_at, supi, &old).await {
-            log::warn!("The old AMF's SDM subscription {old} not removed: {e}");
-        }
+        let end = super::spawn_sdm_unsubscribe(places, None, Some(old_at), supi.to_string(), old);
+        drop(end);
     }
     Some(SdmResubscription {
         id: new,
