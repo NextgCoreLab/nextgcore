@@ -425,6 +425,22 @@ fn failure(sent: &[Vec<u8>], what: &str) -> u8 {
     cause.expect("a radio network cause")
 }
 
+/// The Target to Source Failure Transparent Container of a HANDOVER PREPARATION FAILURE.
+fn failure_container(pdu: &[u8]) -> Option<Vec<u8>> {
+    let Ok(g::NGAP_PDU::UnsuccessfulOutcome(o)) = nextgcore_ngap_gen::decode(pdu) else {
+        panic!("no failure");
+    };
+    let g::UnsuccessfulOutcomeValue::Id_HandoverPreparation(failure) = o.value else {
+        panic!("another failure");
+    };
+    use g::HandoverPreparationFailureProtocolIEs_EntryValue as Ie;
+    let mut ies = failure.protocol_i_es.0.into_iter();
+    ies.find_map(|ie| match ie.value {
+        Ie::Id_TargettoSource_Failure_TransparentContainer(container) => Some(container.0),
+        _ => None,
+    })
+}
+
 fn refusal(status: u16, body: &Value) -> Does {
     let answer = SbiResponse::with_status(status).with_json_body(body);
     Does::Answers(Box::new(answer.expect("json")))
@@ -839,6 +855,93 @@ async fn a_handover_that_is_not_prepared_2839() {
         404
     );
     rig.end(ue);
+}
+
+/// What the target gNB has for the source gNB in its refusal gets there as it came, and nothing
+/// when the other AMF names a part that is not there or has no octets (#2692).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_container_of_a_refusal_reaches_the_source_gnb_2692() {
+    let mut rig = rig().await;
+    let port = rig.port;
+    let refused = |part: Option<&[u8]>, is_named: bool| {
+        let mut body = json!({ "ngapCause": { "group": 0, "value": NOT_ALLOWED } });
+        if is_named {
+            let mut content = part_of("container");
+            content["ngapIeType"] = json!("TAR_TO_SRC_FAIL_CONTAINER");
+            body["targetToSourceFailureData"] = content;
+        }
+        let answer = SbiResponse::with_status(403).with_json_body(&body);
+        let mut answer = answer.expect("json");
+        if let Some(octets) = part {
+            let kind = nextgcore_sbi::constants::content_type::APPLICATION_NGAP;
+            let octets = octets.to_vec().into();
+            answer = answer.with_part(SbiPart::with_content("container", kind, octets));
+        }
+        Does::Answers(Box::new(answer))
+    };
+    let octets = [0xC1u8, 0, 0xFE];
+    let cases = [
+        ("a container", refused(Some(&octets), true), Some(&octets)),
+        ("not named", refused(Some(&octets), false), None),
+        ("no part", refused(None, true), None),
+        ("no octets", refused(Some(&[]), true), None),
+        ("none", refused(None, false), None),
+    ];
+    for (ue, (what, amf_does, wanted)) in (28_391_170u64..).zip(cases) {
+        rig.set_nrf(Ok(vec![amf(TARGET_AMF, port)]));
+        rig.set(amf_does);
+        rig.ue(ue, &[1]);
+        let sent = rig.asks(&required(ue, &[1])).await;
+        assert_eq!(failure(&sent, what), NOT_ALLOWED, "{what}");
+        let got = failure_container(&sent[0]);
+        assert_eq!(got.as_deref(), wanted.map(|w| &w[..]), "{what}");
+        rig.is_here(ue, what);
+        rig.end(ue);
+    }
+}
+
+/// The same between two gNBs of this AMF (TS 38.413 §8.4.1.3, #2692).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_container_of_a_target_gnb_reaches_the_source_gnb_2692() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let mut server = capturing_ngap_server().await;
+    let (source, target, ran) = (28_391_190u64, 28_391_191u64, 42u32);
+    let gnb = 0x7_2692u32;
+    seed_gnb_session_with_id(&server, source, 0x7_2691).await;
+    seed_gnb_session_with_id(&server, target, gnb).await;
+    let (_smf, port, _seen) = handover_smf().await;
+    for (ue, container) in (28_391_192u64..).zip([Some(vec![0xC1u8, 0, 0xFE]), None]) {
+        let mut state = UeNasContext::new(ue, ran, source, false);
+        state.registered = true;
+        state.amf_ue.allowed_nssai = vec![SNssai { sst: 1, sd: None }];
+        server.ue_auth_state.insert(ue, state);
+        let sm_ref = format!("ref-{ue}");
+        server.sm_context_refs.insert((ue, 1), sm_ref);
+        let smf = ("127.0.0.1".to_string(), port).into();
+        server.sm_context_smfs.insert((ue, 1), smf);
+        let required = handover_required_pdu(ue, ran, gnb, &[1]);
+        let handled = server.handle_handover_required(source, &required).await;
+        handled.expect("handled");
+        drive_sbi(&mut server).await;
+        let sent = take_sent_ngap(&mut server);
+        assert_eq!((sent.len(), sent[0].0), (1, target), "the HANDOVER REQUEST");
+
+        let refused = crate::gnb_pdus::handover_failure(&crate::ngap_types::HandoverFailure {
+            amf_ue_ngap_id: ue,
+            cause: crate::ngap_types::Cause::RadioNetwork(CauseRadioNetwork::CellNotAvailable),
+            failure_container: container.clone(),
+            criticality_diagnostics: None,
+        });
+        let handled = server.handle_handover_failure(target, &refused).await;
+        handled.expect("handled");
+        let sent = take_sent_ngap(&mut server);
+        assert_eq!((sent.len(), sent[0].0), (1, source));
+        let cause = failure(std::slice::from_ref(&sent[0].1), "the same AMF");
+        assert_eq!(cause, CauseRadioNetwork::CellNotAvailable as u8);
+        assert_eq!(failure_container(&sent[0].1), container);
+        drive_sbi(&mut server).await;
+        server.forget_ue(ue);
+    }
 }
 
 /// The source waits longer than the other AMF takes.

@@ -574,6 +574,7 @@ async fn a_handover_has_the_list_of_the_target_2683() {
                     crate::gnb_pdus::handover_failure(&crate::ngap_types::HandoverFailure {
                         amf_ue_ngap_id: ue,
                         cause: cause(),
+                        failure_container: None,
                         criticality_diagnostics: None,
                     });
                 let handled = server.handle_handover_failure(TARGET, &failure).await;

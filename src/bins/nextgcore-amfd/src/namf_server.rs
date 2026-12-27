@@ -8848,7 +8848,7 @@ fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiR
             403,
             "Forbidden",
             &format!("A UE context already exists for '{ue_context_id}'"),
-            Some("CONTEXT_NOT_FOUND"),
+            Some("HANDOVER_FAILURE"),
         );
     }
 
@@ -17207,6 +17207,36 @@ mod tests {
         );
     }
 
+    /// #2824: the relocation of a UE that this AMF has already is a failed one, not one of an
+    /// unknown context (TS 29.518 Table 6.1.3.2.4.6.2-2). The UE stays as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relocating_a_ue_that_is_here_is_a_handover_failure_2824() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        let [registered, relocated] = ["imsi-001010000282401", "imsi-001010000282402"];
+        let held = setup_ue(registered, true, true);
+        let first = namf_request_handler(relocate_request(relocated)).await;
+        assert_eq!(first.status, 201);
+        for supi in [registered, relocated, relocated] {
+            let before = find_ue_by_context_id(supi).expect("held").id;
+            let resp = namf_request_handler(relocate_request(supi)).await;
+            assert_eq!(
+                (resp.status, problem_cause(&resp).as_str()),
+                (403, "HANDOVER_FAILURE")
+            );
+            assert!(resp.http.get_header("location").is_none());
+            assert_eq!(find_ue_by_context_id(supi).expect("held").id, before);
+        }
+        assert_eq!(find_ue_by_context_id(registered).expect("held").id, held.id);
+        let resp = namf_request_handler(cancel_relocate_request(relocated)).await;
+        assert_eq!(resp.status, 204);
+        // One that is not here any more can come again.
+        let again = namf_request_handler(relocate_request(relocated)).await;
+        assert_eq!(again.status, 201);
+        let resp = namf_request_handler(cancel_relocate_request(relocated)).await;
+        assert_eq!(resp.status, 204);
+    }
+
     fn relocate_request(supi: &str) -> SbiRequest {
         let mut body = create_ue_context_body(supi, "imeisv-0000000000740040");
         body["forwardRelocationRequest"] = json!({ "contentId": "fwdReloc" });
@@ -17281,6 +17311,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancel_relocate_ue_context_releases_the_relocated_context() {
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        amf_context_init(64, 1024, 4096);
         // Distinct SUPI per the process-global note.
         let supi = "imsi-001010000740040";
         let relocated = namf_request_handler(relocate_request(supi)).await;
