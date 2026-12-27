@@ -4052,7 +4052,7 @@ fn extract_patch_validity_time(patch: &serde_json::Value) -> Option<String> {
 /// Implements the query parameter matrix: target-nf-type + requester-nf-type
 /// (both mandatory per the OpenAPI, missing => 400 MANDATORY_QUERY_PARAM_MISSING),
 /// service-names and nsi-list (comma-separated), snssais / target-plmn-list (JSON in query),
-/// tai (JSON), dnn, target-nf-instance-id, target-nf-fqdn, limit, and of the requester its
+/// tai (JSON), dnn, nsac-sai, target-nf-instance-id, target-nf-fqdn, limit, and of the requester its
 /// requester-snssais, requester-plmn-list, requester-snpn-list,
 /// requester-nf-instance-fqdn and requester-nf-instance-id.
 ///
@@ -4124,6 +4124,13 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     if nsi_list.iter().any(String::is_empty) {
         return send_bad_request(
             "nsi-list must be a list of NSI IDs",
+            Some("INVALID_QUERY_PARAM"),
+        );
+    }
+    let nsac_sai = raw("nsac-sai").map(String::from);
+    if nsac_sai.as_ref().is_some_and(|area| area.trim().is_empty()) {
+        return send_bad_request(
+            "nsac-sai must name an NSAC service area",
             Some("INVALID_QUERY_PARAM"),
         );
     }
@@ -4200,6 +4207,7 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         dnn: param("dnn"),
         tai: tai.flatten(),
         access_type,
+        nsac_sai,
         target_plmn_list,
         target_nf_instance_id: param("target-nf-instance-id"),
         target_nf_fqdn: param("target-nf-fqdn"),
@@ -4280,11 +4288,12 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     let mut result = serde_json::json!({
         "validityPeriod": policy.disc_validity_period,
         "nfInstances": nf_instances,
-        // "Service-Map" and "Query-MBS", 6 and 16 (TS 29.510 Table 6.2.9-1). A feature is named
+        // "Service-Map", "Query-MBS" and "Query-eNS-PH2" (nsac-sai), 6, 16 and 43 (TS 29.510
+        // Table 6.2.9-1). A feature is named
         // only with all its parameters; of these the NRF reads a part: Query-Params-Ext1
         // (limit), Query-Params-Ext2 (target-nf-set-id), Query-eNA-PH2
         // (ml-analytics-info-list), Enh-PCSCF-Disc (supi, gpsi, group-id-list).
-        "nrfSupportedFeatures": "8020",
+        "nrfSupportedFeatures": "40000008020",
     });
     // TS 29.510 Table 6.2.6.2.2-1: how many NFs matched, when the answer has fewer, and
     // where the consumer can read them all (/searches/{searchId}/complete).

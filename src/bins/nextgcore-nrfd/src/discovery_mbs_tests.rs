@@ -50,7 +50,7 @@ async fn a_session_leads_to_its_mb_smf_3629() {
         assert_eq!(answer.status, 200);
         let body: Value = answer.json_body().expect("a SearchResult");
         // Query-MBS is the feature 16.
-        assert_eq!(body["nrfSupportedFeatures"], "8020");
+        assert_eq!(body["nrfSupportedFeatures"], "40000008020");
         let found = body["nfInstances"].as_array().expect("a list");
         let found: Vec<_> = found.iter().map(|nf| &nf["nfInstanceId"]).collect();
         assert_eq!(found, expected);
