@@ -928,3 +928,253 @@ async fn a_new_run_starts_without_a_pause_3567() {
     assert_eq!(run.counts().restored, 2);
     assert!(clock.elapsed() < secs(2), "{:?}", clock.elapsed());
 }
+
+// ----------------------------------------------------------------------------
+// #3647: the SCP names the UDM
+// ----------------------------------------------------------------------------
+
+/// The SCP says which UDM it is, as its answer to a request of [`Restore::send`] does.
+fn named(udm: &str, outcome: Outcome) -> Outcome {
+    let answer =
+        SbiResponse::with_status(504).with_header("3gpp-Sbi-Producer-Id", format!("nfinst={udm}"));
+    crate::delegated::note_producer(Some(&answer));
+    outcome
+}
+
+fn behind_the_scp(_: u32) -> Vec<Place> {
+    vec![Place::Scp]
+}
+
+/// One of two groups is down: the UEs of the other are done as fast as without it, and few
+/// requests go to the one that is down. The NF gives the UEs to the SCP all the time.
+#[tokio::test(start_paused = true)]
+async fn a_udm_behind_the_scp_has_a_pause_of_its_own_3647() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |key: u32, at: &Place| {
+        assert_eq!(*at, Place::Scp);
+        match key % 2 {
+            0 if clock.elapsed() < secs(1800) => named("gone", Outcome::Busy(None)),
+            0 => named("gone", Outcome::Done),
+            _ => named("up", Outcome::Done),
+        }
+    };
+    run.add(0..400, None, udm.at(behind_the_scp, answer));
+    tokio::time::sleep(secs(10)).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.waiting), (200, 200));
+    let first = udm.sent().len();
+    tokio::time::sleep(secs(1700)).await;
+    let looks = udm.sent().len() - first;
+    assert!((25..40).contains(&looks), "{looks}");
+    // A UE of the other group that comes later does not wait.
+    run.add([1001], None, udm.send(|_, _| unreachable!()));
+    tokio::time::sleep(secs(1)).await;
+    assert_eq!(run.counts().restored, 201);
+    over(&run).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.given_up), (401, 0));
+    let took = udm.start.elapsed();
+    assert!(took < secs(1800 + 60 + 10), "{took:?}");
+}
+
+/// Without a name nobody knows whose UDM it is, and all wait. The first answer that has one
+/// ends that, also when it is of a UDM that is down.
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_a_name_shows_that_the_scp_is_there_3647() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |key: u32, _: &Place| match key < 100 {
+        _ if clock.elapsed() < secs(600) => Outcome::Busy(None),
+        true if clock.elapsed() < secs(1200) => named("gone", Outcome::Busy(None)),
+        _ => named("up", Outcome::Done),
+    };
+    run.add(0..200, None, udm.at(behind_the_scp, answer));
+    tokio::time::sleep(secs(599)).await;
+    assert!(udm.sent().len() < 40, "{}", udm.sent().len());
+    // The next look is at most a minute later, and it can be one of the UDM that is down.
+    tokio::time::sleep(secs(66)).await;
+    assert_eq!(run.counts().restored, 100);
+    over(&run).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.given_up), (200, 0));
+}
+
+/// The SCP itself is gone while the UEs wait for a UDM: they go on waiting, and all are done
+/// when it is back.
+#[tokio::test(start_paused = true)]
+async fn the_scp_can_go_while_a_udm_is_down_3647() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |_: u32, _: &Place| match clock.elapsed().as_secs() {
+        0..=299 => named("gone", Outcome::Busy(None)),
+        300..=899 => Outcome::Busy(None),
+        _ => named("gone", Outcome::Done),
+    };
+    run.add(0..100, None, udm.at(behind_the_scp, answer));
+    tokio::time::sleep(secs(890)).await;
+    let late = udm.sent().into_iter().filter(|(_, at)| *at > secs(300));
+    let late = late.count();
+    assert!(late < 40, "{late}");
+    over(&run).await;
+    assert_eq!(run.counts().restored, 100);
+    assert!(udm.start.elapsed() < secs(900 + 60 + 10));
+}
+
+/// Two UDMs of one group are down, and the SCP names one or the other. No UE goes back and
+/// forth without a pause.
+#[tokio::test(start_paused = true)]
+async fn a_group_of_two_that_are_down_waits_3647() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let turn = Mutex::new(0);
+    let answer = move |_: u32, _: &Place| {
+        let mut turn = turn.lock().unwrap();
+        *turn += 1;
+        match clock.elapsed() < secs(1200) {
+            true => named(["a", "b"][*turn % 2], Outcome::Busy(None)),
+            false => named("a", Outcome::Done),
+        }
+    };
+    run.add(0..100, None, udm.at(behind_the_scp, answer));
+    tokio::time::sleep(secs(1199)).await;
+    // Each UE once, and then one for each UDM in a minute.
+    let sent = udm.sent().len();
+    assert!((120..165).contains(&sent), "{sent}");
+    over(&run).await;
+    assert_eq!(run.counts().restored, 100);
+    assert!(udm.start.elapsed() < secs(1200 + 60 + 10));
+}
+
+/// A UDM that fails for all of its group is no reason to give one of them up, though the UEs
+/// of another UDM behind the same SCP are served.
+#[tokio::test(start_paused = true)]
+async fn a_failure_of_a_named_udm_is_no_try_3647() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |key: u32, _: &Place| match key % 2 {
+        0 if clock.elapsed() < secs(600) => named("fails", Outcome::Failed),
+        0 => named("fails", Outcome::Done),
+        _ => named("up", Outcome::Done),
+    };
+    run.add(0..20, None, udm.at(behind_the_scp, answer));
+    for more in 0..20 {
+        tokio::time::sleep(secs(25)).await;
+        run.add([1001 + 2 * more], None, udm.send(|_, _| unreachable!()));
+    }
+    over(&run).await;
+    let counts = run.counts();
+    assert_eq!((counts.restored, counts.given_up), (40, 0));
+}
+
+/// A UE that waited for a UDM and has an answer of another one does not wait for the first one
+/// any more, also when it has to have another try.
+#[tokio::test(start_paused = true)]
+async fn a_ue_that_another_udm_answers_does_not_wait_3647() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let moved = Arc::new(Mutex::new(Vec::new()));
+    let seen = moved.clone();
+    let answer = move |key: u32, _: &Place| {
+        if key == 0 && clock.elapsed() > secs(600) {
+            seen.lock().unwrap().push(clock.elapsed());
+            return named("up", Outcome::Refused);
+        }
+        named("gone", Outcome::Busy(None))
+    };
+    run.add(0..3, None, udm.at(behind_the_scp, answer));
+    tokio::time::sleep(secs(1200)).await;
+    let counts = run.counts();
+    assert_eq!((counts.waiting, counts.given_up), (2, 1));
+    // Five tries, with the pauses of a UE that is refused and not those of the UDM.
+    let moved = moved.lock().unwrap();
+    assert_eq!(moved.len(), 5);
+    let took = moved[4] - moved[0];
+    assert!(took < secs(40), "{took:?}");
+}
+
+/// The UDM that was down leaves the NRF: its UEs have none then, until there is another one.
+#[tokio::test(start_paused = true)]
+async fn a_named_udm_can_leave_3647() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |_: u32, _: &Place| match clock.elapsed().as_secs() {
+        0..=299 => named("gone", Outcome::Busy(None)),
+        300..=899 => Outcome::NoUdm,
+        _ => named("new", Outcome::Done),
+    };
+    run.add(0..100, None, udm.at(behind_the_scp, answer));
+    tokio::time::sleep(secs(899)).await;
+    let late = udm.sent().into_iter().filter(|(_, at)| *at > secs(300));
+    let late = late.count();
+    assert!((100..130).contains(&late), "each UE once, then one: {late}");
+    over(&run).await;
+    assert_eq!(run.counts().restored, 100);
+    assert!(udm.start.elapsed() < secs(900 + 60 + 10));
+}
+
+/// The same with the client of an NF: each request asks the SCP for one attempt, and only the
+/// UDM that its error names has a pause.
+#[tokio::test]
+async fn the_requests_of_a_run_ask_the_scp_for_one_attempt_3647() {
+    struct Nf(Arc<crate::client::SbiClient>);
+    impl Restore<u32> for Nf {
+        async fn places(&self, _: &u32) -> Vec<Place> {
+            vec![Place::Scp]
+        }
+
+        async fn send(&self, key: u32, _: Place) -> Outcome {
+            let request = crate::message::SbiRequest::put(format!("/nudm-uecm/v1/{key}/x"));
+            Outcome::of_answer(&self.0.send_request(request).await)
+        }
+    }
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let (_scp, addr) =
+        crate::test_support::sbi_server_on_free_port(move |request: crate::message::SbiRequest| {
+            let once = request.http.get_header("3gpp-Sbi-Retry-Info").cloned();
+            seen.lock().unwrap().push(once);
+            let is_down = request.header.uri.contains("/2/");
+            async move {
+                let problem = json!({ "status": 504, "cause": "TARGET_NF_NOT_REACHABLE" });
+                match is_down {
+                    true => SbiResponse::with_status(504)
+                        .with_body(problem.to_string(), "application/problem+json")
+                        .with_header("Server", "SCP-scp1.5gc.local")
+                        .with_header("3gpp-Sbi-Producer-Id", "nfinst=gone; nfservinst=s"),
+                    false => SbiResponse::with_status(201),
+                }
+            }
+        })
+        .await;
+    let mut config = crate::client::SbiClientConfig::new("producer.invalid", 0);
+    let scp = format!("http://127.0.0.1:{}", addr.port());
+    config.scps = crate::scp::Scps::parse(&scp, crate::security::SbiProfile::Dev).expect("SCPs");
+    let wanted = crate::delegated::Wanted::new(
+        crate::types::NfType::Udm,
+        crate::types::SbiServiceType::NudmUecm,
+    );
+    let oauth2 = crate::oauth::OAuth2Client::new("http://nrf", "amf-1", crate::types::NfType::Amf);
+    let client = crate::client::SbiClient::delegated_with(config, wanted)
+        .with_oauth2(Arc::new(oauth2), crate::types::NfType::Udm);
+
+    let run = Run::new(at_once());
+    run.add(0..6, None, Nf(Arc::new(client)));
+    let start = Instant::now();
+    while run.counts().restored < 5 {
+        assert!(start.elapsed() < secs(20), "{:?}", run.counts());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let paused: Vec<_> = run.state().pauses.keys().cloned().collect();
+    assert_eq!(paused, [Some(nf("gone"))]);
+    assert_eq!(run.counts().waiting, 1);
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().all(|r| r.as_deref() == Some("no-retries")));
+}

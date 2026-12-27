@@ -165,8 +165,8 @@ pub enum Place {
     Nf(String),
     /// The one of the configuration.
     Configured,
-    /// The SCP, which finds the UDM. It does not say which one did not answer, so all the
-    /// UDMs behind it count as one.
+    /// The SCP, which finds the UDM. When its answer names the UDM, the UE is one of
+    /// [`Self::Nf`] for the run, though it is still sent to the SCP. The others count as one.
     Scp,
 }
 
@@ -186,7 +186,7 @@ pub trait Restore<K>: Send + Sync + 'static {
     /// front. This is asked often, also for UEs that have to wait.
     fn places(&self, key: &K) -> impl Future<Output = Vec<Place>> + Send;
 
-    /// Give `at` the data of the UE.
+    /// Give `at` the data of the UE. The requests are sent in this task, not in one of their own.
     fn send(&self, key: K, at: Place) -> impl Future<Output = Outcome> + Send;
 }
 
@@ -202,6 +202,9 @@ struct Tries {
     unanswered: bool,
     /// These places know no UDM for it.
     no_udm: Option<Vec<Place>>,
+    /// The last UDM that the SCP named as one that could not serve it, or the SCP when it named
+    /// none then.
+    behind_the_scp: Option<Place>,
 }
 
 /// The UEs that the same places serve, in the order of their turn.
@@ -362,11 +365,21 @@ impl<K: Clone + Eq + Hash> State<K> {
         probe.map_or(Way::Closed(until), Way::Probe)
     }
 
+    /// The `places` that the NF knows, or the UDM that the SCP named.
+    fn known_places(&self, key: &K, places: Vec<Place>) -> Vec<Place> {
+        let named = self.open.get(key).and_then(|t| t.behind_the_scp.clone());
+        match named {
+            Some(udm) if places == [Place::Scp] => vec![udm],
+            _ => places,
+        }
+    }
+
     /// Put a UE that these places serve into its lane.
-    fn sort(&mut self, key: K, mut places: Vec<Place>) {
+    fn sort(&mut self, key: K, places: Vec<Place>) {
         if self.sent.contains(&key) {
             return;
         }
+        let mut places = self.known_places(&key, places);
         let Some(tries) = self.open.get_mut(&key) else {
             return;
         };
@@ -450,6 +463,7 @@ impl<K: Clone + Eq + Hash> State<K> {
         probe: Option<&Option<Place>>,
         places: Vec<Place>,
     ) -> Option<Place> {
+        let places = self.known_places(key, places);
         let mut sorted = places.clone();
         sorted.sort();
         sorted.dedup();
@@ -508,12 +522,15 @@ impl<K: Clone + Eq + Hash> State<K> {
         }
     }
 
+    /// `outcome` is that of the UE of [`Next::Send`], which went to `at` as [`Self::admit`]
+    /// says. `asked` is the UDM that the SCP named, `at` without one.
     fn note(
         &mut self,
         key: K,
         lane: Vec<Place>,
         probe: Option<Option<Place>>,
         at: Place,
+        asked: Place,
         outcome: Outcome,
     ) {
         let has_no_udm = probe == Some(None);
@@ -527,8 +544,16 @@ impl<K: Clone + Eq + Hash> State<K> {
             }
         }
         if let Outcome::Busy(wait) = outcome {
+            let is_other = asked != at;
+            if is_probe && is_other && at == Place::Scp {
+                // The SCP answers.
+                self.end_pause(&place);
+            } else if is_probe {
+                self.pause(place, wait);
+            }
             // Several requests that were under way together make one pause.
-            if is_probe || !self.pauses.contains_key(&place) {
+            let place = Some(asked.clone());
+            if !self.pauses.contains_key(&place) {
                 self.pause(place, wait);
             }
             if has_no_udm {
@@ -536,6 +561,9 @@ impl<K: Clone + Eq + Hash> State<K> {
             }
             if let Some(tries) = self.open.get_mut(&key) {
                 tries.unanswered = true;
+                if is_other {
+                    tries.behind_the_scp = Some(asked);
+                }
             }
             if is_probe {
                 // Another UDM may serve the others by now.
@@ -563,6 +591,8 @@ impl<K: Clone + Eq + Hash> State<K> {
             }
             if let Some(tries) = self.open.get_mut(&key) {
                 tries.unanswered = true;
+                let by_the_scp = tries.behind_the_scp.take().is_some();
+                let lane = if by_the_scp { vec![Place::Scp] } else { lane };
                 tries.no_udm.get_or_insert(lane);
             }
             self.put_back(key);
@@ -577,20 +607,20 @@ impl<K: Clone + Eq + Hash> State<K> {
             self.refused.push(key);
             return;
         }
-        let served = self.served.entry(at.clone()).or_default();
+        let served = self.served.entry(asked.clone()).or_default();
         let Some(tries) = self.open.get_mut(&key) else {
             return;
         };
         let failed = outcome == Outcome::Failed;
         let before = std::mem::replace(&mut tries.failed, failed);
         let others_were_served = match &tries.answered {
-            Some((place, before)) => *place == at && *served > *before,
+            Some((place, before)) => *place == asked && *served > *before,
             None => false,
         };
         if outcome == Outcome::Refused || (failed && others_were_served) {
             tries.count += 1;
         }
-        tries.answered = Some((at, *served));
+        tries.answered = Some((asked, *served));
         (tries.unanswered, tries.no_udm) = (false, None);
         let last = tries.count >= TRIES;
         if !failed && !nobody_was_asked {
@@ -818,10 +848,17 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Run<K> {
         probe: Option<Option<Place>>,
     ) {
         let places = work.places(&key).await;
+        let by_the_scp = places == [Place::Scp];
         let at = self.state().admit(&key, probe.as_ref(), places);
         if let Some(at) = at {
-            let outcome = work.send(key.clone(), at.clone()).await;
-            self.state().note(key, lane, probe, at, outcome);
+            let (outcome, asked) = if by_the_scp {
+                let sent = work.send(key.clone(), Place::Scp);
+                let (outcome, named) = crate::delegated::sent_once(sent).await;
+                (outcome, named.map_or(Place::Scp, Place::Nf))
+            } else {
+                (work.send(key.clone(), at.clone()).await, at.clone())
+            };
+            self.state().note(key, lane, probe, at, asked, outcome);
         }
         self.to_sort.notify_one();
     }

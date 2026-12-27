@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::client::SbiClient;
 use crate::constants::{custom_header, discovery_header};
@@ -208,6 +209,31 @@ pub(crate) fn failure(response: &SbiResponse, scp: &str) -> Option<SbiError> {
     })
 }
 
+tokio::task_local! {
+    /// The producer that the last answer names, see [`sent_once`].
+    static NAMED: Arc<Mutex<Option<String>>>;
+}
+
+/// Run `f`, whose delegated requests are sent to one producer each (TS 29.500 §5.2.3.3.13).
+/// With its result the NF instance ID of the producer that the SCP selected for the last of
+/// them, if the answer names it. An error does so too then (§6.10.3.4).
+///
+/// The requests of a task that `f` spawns do not count.
+pub(crate) async fn sent_once<F: Future>(f: F) -> (F::Output, Option<String>) {
+    let named = Arc::<Mutex<Option<String>>>::default();
+    let output = NAMED.scope(named.clone(), Box::pin(f)).await;
+    let named = named.lock().unwrap_or_else(|e| e.into_inner()).take();
+    (output, named)
+}
+
+/// Keep the producer that `response` names for [`sent_once`], or none.
+pub(crate) fn note_producer(response: Option<&SbiResponse>) {
+    let _ = NAMED.try_with(|named| {
+        let id = response.and_then(|response| response.http.producer_nf_instance_id());
+        *named.lock().unwrap_or_else(|e| e.into_inner()) = id;
+    });
+}
+
 /// Whether [`SCP_DISCOVERY_ENV`], here `value`, switches delegated discovery on.
 fn parse(value: &str, scp_is_set: bool) -> Result<bool, String> {
     match value.trim() {
@@ -283,6 +309,10 @@ impl SbiClient {
         }
         if let Some(cca) = self.cca_for(wanted.nf_type, &id) {
             http.set_header(custom_header::CLIENT_CREDENTIALS, cca);
+        }
+        if NAMED.try_with(|_| ()).is_ok() {
+            http.set_header("3gpp-Sbi-Retry-Info", "no-retries");
+            note_producer(None);
         }
         let scps = self.config().scps.as_deref().ok_or_else(|| {
             SbiError::ScpUnreachable(format!("{} is not set", crate::scp::SCP_ENV))

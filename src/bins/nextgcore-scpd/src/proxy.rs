@@ -2377,6 +2377,7 @@ impl ScpProxy {
                         reason.why
                     );
                     overloaded = Some(overloaded_response(&target, &reason));
+                    attempts.note_held_back(producer.producer_id());
                     held_back.push(producer.target);
                     continue;
                 }
@@ -2411,6 +2412,8 @@ impl ScpProxy {
                     .await;
                 if outcome.was_tried() {
                     attempts.note(&producer.nf_instance_id, producer_id.as_deref());
+                } else if matches!(outcome, ForwardOutcome::Undeliverable(_)) {
+                    attempts.note_held_back(producer_id.clone());
                 }
                 match outcome {
                     ForwardOutcome::Answered(response) | ForwardOutcome::Final { response, .. } => {
