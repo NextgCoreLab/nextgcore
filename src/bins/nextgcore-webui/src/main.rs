@@ -1896,6 +1896,7 @@ mod tests {
         for (uri, expected) in [
             (store.uri(""), StatusCode::INTERNAL_SERVER_ERROR),
             ("not a URI".into(), StatusCode::INTERNAL_SERVER_ERROR),
+            (String::new(), StatusCode::INTERNAL_SERVER_ERROR),
             (
                 "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=150".into(),
                 StatusCode::SERVICE_UNAVAILABLE,
