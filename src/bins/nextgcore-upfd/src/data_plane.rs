@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 
 use crate::dl_buffer::{DlBuffers, Flow, Pushed};
 use crate::ethernet::{Frame, Port, Route, Switch};
+use crate::framed_routes::Route as FramedRoute;
 use crate::gtp_path::{
     build_supported_extension_headers_notification, gtpu_msg_type, parse_gtpu_header,
     GtpuHeaderDesc,
@@ -967,6 +968,8 @@ pub struct DataPlanePdr {
     /// are any, an uplink G-PDU carrying a QFI in its PDU Session Container must
     /// carry one of them to match this PDR
     pub qfis: Vec<u8>,
+    /// #3563: the PDI's framed routes, if it has any.
+    pub framed: Option<Arc<crate::framed_routes::PdrRoutes>>,
 }
 
 /// The PDR a packet matched (#1450): see [`DataPlaneSession::match_tunnel_pdr`].
@@ -2811,6 +2814,9 @@ pub struct DataPlaneSession {
     pub(crate) ethernet: Option<Arc<Switch>>,
     /// #2744: this session's keys in [`SessionManager::index_remote_tunnels`]'s index.
     remote_tunnels: std::sync::Mutex<std::collections::HashSet<RemoteTunnel>>,
+    /// #3563: the framed routes of its PDRs, each one once. Written only by
+    /// [`DataPlane::follow_framed_routes`].
+    framed_routes: RwLock<Arc<[FramedRoute]>>,
 }
 
 /// #2744: a GTP-U tunnel endpoint of a peer, `(address, TEID)`. Only the two together
@@ -2848,6 +2854,43 @@ impl DataPlaneSession {
     /// The session's UE IPv6 prefix (#2396), copied out of its lock.
     pub fn ue_ipv6(&self) -> Option<UeIpv6Prefix> {
         *self.ue_ipv6.read().unwrap()
+    }
+
+    /// #3563: the framed routes of the session.
+    pub fn framed_routes(&self) -> Arc<[FramedRoute]> {
+        self.framed_routes.read().unwrap().clone()
+    }
+
+    fn has_framed_routes(&self) -> bool {
+        !self.framed_routes.read().unwrap().is_empty()
+    }
+
+    /// Whether `ip` is the UE's own: its address, one in its prefix, or one of its link.
+    fn is_ue_address(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(ip) => self.ue_ipv4() == Some(ip),
+            IpAddr::V6(ip) => {
+                let of_its_link = ip.segments()[0] & 0xffc0 == 0xfe80 || ip.is_unspecified();
+                of_its_link || self.ue_ipv6().is_some_and(|p| p.contains(ip))
+            }
+        }
+    }
+
+    /// Whether `pdr` of a session with framed routes is for `packet`, by the address on the
+    /// UE's side (TS 29.244 §5.16). A packet `from_n6` for a framed route is not for a PDR
+    /// without that route.
+    fn is_for(&self, pdr: &DataPlanePdr, packet: Option<&PacketTuple>, from_n6: bool) -> bool {
+        let uplink = pdr.source_interface == SRC_INTF_ACCESS;
+        let ip = packet.map(|p| if uplink { p.source() } else { p.destination() });
+        match (&pdr.framed, ip) {
+            (Some(framed), Some(ip)) => {
+                framed.routes.iter().any(|r| r.contains(ip))
+                    || (framed.with_ue && self.is_ue_address(ip))
+            }
+            (Some(_), None) => false,
+            (None, Some(ip)) => !from_n6 || self.is_ue_address(ip),
+            (None, None) => true,
+        }
     }
 
     /// The downlink tunnel `(DL TEID, gNB address)`, copied out of its lock.
@@ -2936,6 +2979,7 @@ impl DataPlaneSession {
             cp_limit: Default::default(),
             ethernet: None,
             remote_tunnels: Default::default(),
+            framed_routes: Default::default(),
         }
     }
 
@@ -3035,6 +3079,8 @@ pub struct SessionManager {
     extra_ul_teids: RwLock<HashMap<u32, u64>>,
     /// #2744: the SEID of the session that sends to each remote tunnel.
     remote_tunnels: RwLock<HashMap<RemoteTunnel, u64>>,
+    /// #3563: the SEID of the session that has each framed route.
+    framed_routes: RwLock<crate::framed_routes::Index>,
     /// Next TEID to allocate
     next_teid: AtomicU64,
     /// Next SEID to allocate
@@ -3050,6 +3096,7 @@ impl SessionManager {
             ue_ipv6_map: RwLock::new(Default::default()),
             extra_ul_teids: RwLock::new(HashMap::new()),
             remote_tunnels: RwLock::new(HashMap::new()),
+            framed_routes: Default::default(),
             next_teid: AtomicU64::new(1),
             next_seid: AtomicU64::new(1),
         }
@@ -3332,6 +3379,30 @@ impl SessionManager {
         })
     }
 
+    /// The session that a downlink packet to `ip` is for: the one whose UE has the address,
+    /// else the one with the longest framed route to it (#3563).
+    pub fn find_by_destination(&self, ip: IpAddr) -> Option<Arc<DataPlaneSession>> {
+        let ue = match ip {
+            IpAddr::V4(ip) => self.find_by_ue_ip(ip),
+            IpAddr::V6(ip) => self.find_by_ue_ipv6(ip),
+        };
+        ue.or_else(|| {
+            let seid = self.framed_routes.read().unwrap().find(ip)?;
+            self.find_by_seid(seid)
+        })
+    }
+
+    /// How many framed routes the sessions have.
+    pub fn framed_route_count(&self) -> usize {
+        self.framed_routes.read().unwrap().len()
+    }
+
+    /// The addresses of the GTP-U peers that the sessions send to.
+    pub fn remote_peers(&self) -> HashSet<IpAddr> {
+        let tunnels = self.remote_tunnels.read().unwrap();
+        tunnels.keys().map(|(ip, _)| *ip).collect()
+    }
+
     /// #2396: move `session`'s UE IPv6 prefix to `p`, as an Update PDR's PDI names
     /// it, in one critical section over the IPv6 index ([`Self::rebind_ue_ip`]'s
     /// counterpart). Returns `false`, changing nothing, when `p` is another
@@ -3566,7 +3637,27 @@ pub struct PacketTuple {
     pub ipv6: Option<([u32; 4], [u32; 4])>,
 }
 
+/// The IPv6 address of four big-endian words.
+fn ipv6_of(words: [u32; 4]) -> IpAddr {
+    let bits = words.iter().fold(0, |bits, w| bits << 32 | u128::from(*w));
+    Ipv6Addr::from(bits).into()
+}
+
 impl PacketTuple {
+    pub fn source(&self) -> IpAddr {
+        match self.ipv6 {
+            Some((src, _)) => ipv6_of(src),
+            None => Ipv4Addr::from(self.src_ip).into(),
+        }
+    }
+
+    pub fn destination(&self) -> IpAddr {
+        match self.ipv6 {
+            Some((_, dst)) => ipv6_of(dst),
+            None => Ipv4Addr::from(self.dst_ip).into(),
+        }
+    }
+
     /// Extract 5-tuple from an IPv4 packet payload (starting at IP header)
     ///
     /// `None` for anything but an IPv4 packet (#2396): an IPv6 packet read as
@@ -3821,7 +3912,7 @@ impl DataPlaneSession {
     fn match_tunnel(&self, teid: u32, inner: Inner, pkt_qfi: Option<u8>) -> Option<TunnelMatch> {
         let tunnels = self.pdr_teids.read().unwrap().clone();
         let on_session_teid = teid == self.ul_teid || !tunnels.values().any(|t| *t == teid);
-        self.find_pdr(None, inner, pkt_qfi, |p| match tunnels.get(&p.pdr_id) {
+        let detects = |p: &DataPlanePdr| match tunnels.get(&p.pdr_id) {
             Some(own) => {
                 *own == teid
                     && matches!(
@@ -3830,13 +3921,23 @@ impl DataPlaneSession {
                     )
             }
             None => on_session_teid && p.source_interface == SRC_INTF_ACCESS,
+        };
+        let packet = match inner {
+            Inner::Ip(packet) => packet,
+            Inner::Frame(_) => None,
+        };
+        self.find_pdr(None, inner, pkt_qfi, |p| {
+            detects(p) && (p.framed.is_none() || self.is_for(p, packet, false))
         })
     }
 
     /// The PDR a downlink packet from the data network matches (TS 29.244 §8.2.24:
     /// Source Interface Core).
     fn match_downlink(&self, packet: Option<&PacketTuple>) -> Option<TunnelMatch> {
-        self.find_pdr(Some(SRC_INTF_CORE), Inner::Ip(packet), None, |_| true)
+        let has_routes = self.has_framed_routes();
+        self.find_pdr(Some(SRC_INTF_CORE), Inner::Ip(packet), None, |p| {
+            !has_routes || self.is_for(p, packet, true)
+        })
     }
 
     /// The same for a frame, from N6 or from another PDU session (#3509).
@@ -4470,6 +4571,8 @@ pub struct DataPlane {
     pub(crate) running: RwLock<Vec<crate::workers::Worker>>,
     /// #3509: the network instances with Ethernet.
     switches: Vec<Arc<Switch>>,
+    /// #3563: the framed routes in the kernel.
+    pub(crate) kernel_routes: crate::framed_routes::Kernel,
 }
 
 /// Data plane statistics
@@ -4979,6 +5082,7 @@ impl DataPlane {
             settle_limit: crate::workers::SETTLE_LIMIT,
             running: RwLock::default(),
             switches: Vec::new(),
+            kernel_routes: Default::default(),
         }
     }
 
@@ -5148,6 +5252,17 @@ impl DataPlane {
             tun.name(),
             crate::ue_ipv6_subnets::system_ip,
         );
+
+        let pool = FramedRoute::new(tun_ip.into(), tun_prefix);
+        let pools = self
+            .ue_ipv6_subnets
+            .iter()
+            .filter_map(|s| FramedRoute::subnet(s));
+        self.kernel_routes.start(
+            tun.name(),
+            pool.into_iter().chain(pools).collect(),
+            crate::ue_ipv6_subnets::system_ip,
+        )?;
 
         // Setup NAT for UE subnet
         #[cfg(target_os = "linux")]
@@ -5593,8 +5708,14 @@ impl DataPlane {
             self.refuse_extension_header(&header, ext, from).await;
             return;
         }
-        if !downlink && ue != (None, None) {
-            if let Some((reason, why)) = uplink_source_refusal(ip_payload, ue.0, ue.1, on_link) {
+        if !downlink && (ue != (None, None) || session.has_framed_routes()) {
+            // #3563: or one behind the UE.
+            let is_behind = || {
+                let source = pkt_tuple.as_ref().map(PacketTuple::source);
+                source.is_some_and(|ip| self.is_behind(&session, ip))
+            };
+            let refusal = uplink_source_refusal(ip_payload, ue.0, ue.1, on_link);
+            if let Some((reason, why)) = refusal.filter(|_| !is_behind()) {
                 self.stats.record_drop(reason, || {
                     format!(
                         "UL TEID 0x{:x} from {from}: {why}: {}",
@@ -5886,10 +6007,10 @@ impl DataPlane {
             _ => None,
         };
 
-        // Find session by destination UE IP
+        // Find the session by the destination
         let session = match (dst_ip, dst_ipv6) {
-            (Some(ip), _) => self.sessions.find_by_ue_ip(ip),
-            (None, Some(ip)) => self.sessions.find_by_ue_ipv6(ip),
+            (Some(ip), _) => self.sessions.find_by_destination(ip.into()),
+            (None, Some(ip)) => self.sessions.find_by_destination(ip.into()),
             (None, None) => None,
         };
 
@@ -6566,6 +6687,7 @@ impl DataPlane {
                 outer_header_removal: Some(0), // GTP-U/UDP/IPv4
                 sdf_rules: None,               // match all
                 qfis: Vec::new(),
+                framed: None,
             },
             DataPlanePdr {
                 ethernet_filters: None,
@@ -6578,6 +6700,7 @@ impl DataPlane {
                 outer_header_removal: None,
                 sdf_rules: None, // match all
                 qfis: Vec::new(),
+                framed: None,
             },
         ];
         pdrs.sort_by_key(|p| p.precedence);
@@ -6679,6 +6802,7 @@ impl DataPlane {
         session.ethernet = ethernet;
         session.allow_sources();
         let published = self.sessions.add_session(session);
+        self.follow_framed_routes(&published);
         log::info!(
             "Added data plane session: SEID={upf_seid:#x}, SMF_SEID={smf_seid:#x}, UE={ue_ip:?}, \
              UL_TEID=0x{ul_teid:x}, DL_TEID=0x{dl_teid:x}, gNB={gnb_addr}, QFI={qfi:?}, with its \
@@ -6757,8 +6881,104 @@ impl DataPlane {
         }
     }
 
+    /// Whether `ip` is in a network behind the UE of `session`, and no other session has the
+    /// address (#3563).
+    fn is_behind(&self, session: &DataPlaneSession, ip: IpAddr) -> bool {
+        session.framed_routes().iter().any(|r| r.contains(ip))
+            && self
+                .sessions
+                .find_by_destination(ip)
+                .is_some_and(|holder| holder.upf_seid == session.upf_seid)
+    }
+
+    /// #3563: bring the index of framed routes, and the kernel, up to date with the PDRs of
+    /// `session`, and take the kernel's routes to a peer that the session sends to now. Called
+    /// when the session is added and after each modification.
+    pub(crate) fn follow_framed_routes(&self, session: &DataPlaneSession) {
+        let mut now: Vec<FramedRoute> = Vec::new();
+        for pdr in session.pdrs.read().unwrap().iter() {
+            now.extend(pdr.framed.iter().flat_map(|f| &f.routes));
+        }
+        now.sort_unstable();
+        now.dedup();
+        self.set_framed_routes(session, now);
+        let tunnels = session.remote_tunnels.lock().unwrap();
+        let peers: HashSet<IpAddr> = tunnels.iter().map(|(ip, _)| *ip).collect();
+        drop(tunnels);
+        peers.into_iter().for_each(|ip| self.keep_reachable(ip));
+    }
+
+    fn set_framed_routes(&self, session: &DataPlaneSession, mut now: Vec<FramedRoute>) {
+        let before = session.framed_routes();
+        if *before == *now {
+            return;
+        }
+        let mut index = self.sessions.framed_routes.write().unwrap();
+        for gone in before.iter().filter(|r| !now.contains(r)) {
+            if index.remove(*gone, session.upf_seid) {
+                self.kernel_routes.remove(*gone);
+            }
+        }
+        now.retain(|route| {
+            let added = index.insert(*route, session.upf_seid);
+            if !added {
+                // The PFCP layer refuses this before it gets here.
+                log::error!(
+                    "SEID {:#x}: another session has the framed route {route}",
+                    session.upf_seid
+                );
+            }
+            added
+        });
+        for new in now.iter().filter(|r| !before.contains(r)) {
+            self.kernel_routes.add(*new);
+        }
+        *session.framed_routes.write().unwrap() = now.into();
+        drop(index);
+        for peer in self.sessions.remote_peers() {
+            self.keep_reachable(peer);
+        }
+    }
+
+    /// #3563: no framed route takes the packets for the peer `ip`.
+    pub fn keep_reachable(&self, ip: IpAddr) {
+        for route in self.sessions.framed_routes.read().unwrap().routes_with(ip) {
+            self.kernel_routes.withdraw(route);
+        }
+    }
+
+    /// #3563: what the framed routes of a request are checked against, but for the N4 peers.
+    pub fn surroundings(&self) -> crate::framed_routes::Surroundings {
+        let tun = self.tun.as_ref().map(|t| t.name());
+        let (own, links) = crate::framed_routes::own_networks(tun);
+        crate::framed_routes::Surroundings {
+            own,
+            links,
+            peers: self.sessions.remote_peers().into_iter().collect(),
+            ue_subnets: self.kernel_routes.ue_subnets().to_vec(),
+        }
+    }
+
+    /// The framed routes, in Prometheus text format (#3563).
+    pub fn render_framed_routes(&self) -> String {
+        format!(
+            "# HELP upf_framed_routes Framed routes of the sessions\n\
+             # TYPE upf_framed_routes gauge\n\
+             upf_framed_routes {}\n\
+             # HELP upf_framed_routes_not_installed_total Framed routes that the kernel does \
+             not route to the TUN device\n\
+             # TYPE upf_framed_routes_not_installed_total counter\n\
+             upf_framed_routes_not_installed_total {}\n",
+            self.sessions.framed_route_count(),
+            self.kernel_routes.missing()
+        )
+    }
+
     /// Remove a session from PFCP deletion
     pub fn remove_session_from_pfcp(&self, upf_seid: u64) {
+        if let Some(session) = self.sessions.find_by_seid(upf_seid) {
+            self.set_framed_routes(&session, Vec::new());
+        }
         if self.qos_flow_active() {
             self.with_qos_flow_monitor(|m| m.remove_session(upf_seid));
         }
@@ -8847,6 +9067,7 @@ mod tests {
             outer_header_removal: None,
             sdf_rules: None,
             qfis: Vec::new(),
+            framed: None,
         };
         *session.pdrs.write().unwrap() = vec![
             pdr(1, &[1, 2]),
@@ -8920,6 +9141,7 @@ mod tests {
             outer_header_removal: None,
             sdf_rules: None,
             qfis: Vec::new(),
+            framed: None,
         }]);
         let pkt = PacketTuple {
             src_ip: 0,
@@ -8949,6 +9171,7 @@ mod tests {
             outer_header_removal: None,
             sdf_rules: Some(vec![rule]),
             qfis: Vec::new(),
+            framed: None,
         }]);
         let pkt = PacketTuple {
             src_ip: 0,
@@ -8979,6 +9202,7 @@ mod tests {
                 outer_header_removal: None,
                 sdf_rules: Some(vec![rule]),
                 qfis: Vec::new(),
+                framed: None,
             },
             DataPlanePdr {
                 ethernet_filters: None,
@@ -8991,6 +9215,7 @@ mod tests {
                 outer_header_removal: None,
                 sdf_rules: None, // wildcard
                 qfis: Vec::new(),
+                framed: None,
             },
         ]);
         // TCP packet — doesn't match UDP SDF rule, falls through to wildcard
@@ -9021,6 +9246,7 @@ mod tests {
                 outer_header_removal: None,
                 sdf_rules: None,
                 qfis: Vec::new(),
+                framed: None,
             },
             DataPlanePdr {
                 ethernet_filters: None,
@@ -9033,6 +9259,7 @@ mod tests {
                 outer_header_removal: None,
                 sdf_rules: None,
                 qfis: Vec::new(),
+                framed: None,
             },
         ]);
         // Should match pdr_id=2 first (it's at index 0) even though higher precedence number
@@ -9055,6 +9282,7 @@ mod tests {
             outer_header_removal: None,
             sdf_rules: None,
             qfis: Vec::new(),
+            framed: None,
         }]);
         let result = session.match_pdr_with_packet(SRC_INTF_CORE, None, None);
         assert!(result.is_none());
@@ -9164,6 +9392,7 @@ mod tests {
             outer_header_removal: None,
             sdf_rules: None,
             qfis: Vec::new(),
+            framed: None,
         }]);
         session.fars.write().unwrap().insert(
             2,
@@ -9225,6 +9454,7 @@ mod tests {
             outer_header_removal: None,
             sdf_rules: None,
             qfis: Vec::new(),
+            framed: None,
         }]);
         // A Core PDR is invisible to an Access (uplink) lookup.
         assert!(session
@@ -9366,6 +9596,7 @@ mod tests {
                 outer_header_removal: None,
                 sdf_rules: None,
                 qfis: vec![5],
+                framed: None,
             },
             DataPlanePdr {
                 ethernet_filters: None,
@@ -9378,6 +9609,7 @@ mod tests {
                 outer_header_removal: None,
                 sdf_rules: None,
                 qfis: Vec::new(),
+                framed: None,
             },
         ]);
         // Packet with QFI 9 must skip the QFI=5 PDR and hit the wildcard
@@ -9403,6 +9635,7 @@ mod tests {
             outer_header_removal: None,
             sdf_rules: Some(vec![rule]),
             qfis: Vec::new(),
+            framed: None,
         }]);
         // Without packet info an SDF-filtered PDR must NOT match
         assert!(session
@@ -9737,6 +9970,7 @@ mod tests {
                 outer_header_removal: Some(0),
                 sdf_rules: None,
                 qfis: Vec::new(),
+                framed: None,
             },
         );
         Arc::make_mut(&mut session.pdr_teids.write().unwrap()).insert(0x55, 0x833);
@@ -14209,6 +14443,7 @@ mod tests {
                     outer_header_removal: None,
                     sdf_rules: Some(vec![rule]),
                     qfis: Vec::new(),
+                    framed: None,
                 },
             );
             session.fars.write().unwrap().insert(

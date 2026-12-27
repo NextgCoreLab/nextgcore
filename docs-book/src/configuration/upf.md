@@ -120,7 +120,7 @@ Defaults below are the real clap `default_value`s from the source.
 - **Reports:** the data plane emits Downlink Data Reports (on first buffered downlink packet) and Error Indication Reports over N4. URRs provisioned by the SMF are measured and enforced (Volume/Time Quota, #80), Usage Reports are sent, and an explicit Query URR IE is honoured (#428). The usage of a report that the SMF refuses, or never answers, goes back to its URRs and is in their next report. When the refusal is "Session context not found", the UPF also deletes the session, unless it was established less than 12 s ago (#2763). A Session Deletion Response carries each URR's final report (TERMR, TS 29.244 §6.3.4.3). The report is taken once the data plane has removed the session, so it includes what the session forwarded while the deletion was being applied (#2301). A Query URR Reference (IE 125) beside a Query URR or QAURR is echoed in every usage report that answers the query (#1835). This includes the final report of a URR the same message removes when the query covers it, which then sets IMMER beside TERMR (#1852). A Session Modification carrying both the QAURR flag and a Query URR IE, which TS 29.244 Table 7.5.4.1-1 NOTE 3 makes exclusive, is rejected with cause Mandatory IE incorrect (offending IE PFCPSMReq-Flags), and nothing in it is applied (#1816).
 - **Buffered downlink packets** (TS 29.244 §5.2.3.1): a session holds the number of packets its BAR suggests, else 512, within the limits above for all sessions. The first packet of each QoS flow of a FAR with BUFF and NOCP raises a Downlink Data Report (#2750). One that the SMF does not answer, or refuses for a reason that may pass, is raised again while the packets wait: after 2 s, doubled up to 60 s (#2749). After each Session Modification a buffered packet is handled by the FAR of its own PDR as it is then: sent with that flow's QFI and marking and counted by its URRs, kept, or dropped (#2748).
 - **A failed task ends the UPF:** when the data plane, the PFCP server, the session event, the report, the downlink buffer or the URR check task ends while no shutdown was requested, the UPF logs the reason, deregisters from the NRF, shuts down and exits with a failure code, so that its supervisor restarts it (#3142).
-- **Rules that cannot be applied:** a PDR, FAR or URR with an IE that this UPF does not implement and that changes which packets match, or what happens to them (Application ID, Ethernet Packet Filter without `--ethernet-tap`, Framed-Route, Activate Predefined Rules, Redirect Information, Duplicating Parameters, FAR ID for Quota Action and others), is refused with Rule creation/modification failure, naming the rule (#2756). So is a PDR without a local F-TEID in a session without a UE IP address (#2759). Other IEs that are not read, for statistics or reports, are logged once.
+- **Rules that cannot be applied:** a PDR, FAR or URR with an IE that this UPF does not implement and that changes which packets match, or what happens to them (Application ID, Ethernet Packet Filter without `--ethernet-tap`, Activate Predefined Rules, Redirect Information, Duplicating Parameters, FAR ID for Quota Action and others), is refused with Rule creation/modification failure, naming the rule (#2756). So is a PDR without a local F-TEID in a session without a UE IP address (#2759). Other IEs that are not read, for statistics or reports, are logged once.
 - **Sessions without a UE IP address** (an I-UPF's, a data forwarding tunnel, an MB-SMF's N4mb session) are found by their F-TEIDs. An Access PDR whose FAR forwards to Access is a relay: its G-PDUs go to the tunnel of the FAR, under its QERs and URRs (#2759). Such a tunnel and an I-UPF send on the GTP-U extension headers that are for the end of the tunnel, such as the PDCP SN of a handover (#3624).
 - **The tunnel to the SMF** (N4-u, TS 29.244 §5.3.1, #2668): a FAR with Destination Interface CP-function sends the packets of its PDR to the GTP-U tunnel of its Outer Header Creation, and a PDR with Source Interface CP-function takes what the SMF sends back, on its own F-TEID. It is for the Router and Neighbor Solicitations of a UE, which the SMF answers. Only what a PDR of the SMF names goes there, and of one session at most 20 packets at once and then 10 a second, uplink and downlink together; the others are dropped as `cp_limit` in `upf_dataplane_dropped_packets_by_reason_total`. A PDR with Source Interface CP-function and no local F-TEID, a FAR to the CP-function without a TEID and an address, and a rule for an interface that this UPF does not have (it has Access, Core and CP-function, and as a destination SGi-LAN/N6-LAN, which is N6 like Core) are refused with Rule creation/modification failure, naming the rule.
 - **Source of uplink packets** (TS 23.501 §5.6.1): of a session with a UE address, only packets from its IPv4 address or its IPv6 prefix are forwarded. Others are dropped as `spoofed`, also IPv6 packets of a session with no IPv6 prefix. A link-local or unspecified IPv6 source is taken only toward the SMF or, on N9, the PSA, and else dropped as `ul_link_local`: that is the UE's own traffic on its link, such as multicast listener reports, and no sign of an attack.
@@ -137,6 +137,50 @@ Defaults below are the real clap `default_value`s from the source.
 - **`--nat-exclude` applies to new flows.** NAT is decided on a connection's first packet, so a flow that was already masqueraded (for instance across a UPF restart that added the exclusion) stays NATed while its conntrack entry lives. Flush conntrack, or wait for the flow to end.
 - **`--session-metrics seid-ue-ip` puts UE addresses on `/metrics`.** The listener is unauthenticated. It binds loopback by default (`NEXTGCORE_METRICS_BIND`), but the shipped compose files and manifests set `0.0.0.0` inside the container or pod network, so anything that can reach the pod can read them. Use `seid` unless the deployment needs to join a session to the address a DN saw.
 - **Validation status:** UPF behavior has been exercised in the project's matched-simulator Docker E2E suite (UE→UPF GTP-U traffic). This is internal test validation, not third-party conformance certification.
+
+## Framed routes
+
+A network behind a UE, such as a branch office behind a router with a SIM, is reached through the
+PDU session of that UE (#3563, TS 23.501 §5.6.14, TS 29.244 §5.16). The SMF gives its routes in
+the PDRs, as Framed-Route and Framed-IPv6-Route. The UPF needs no setting for it and announces
+`FRRT` in its UP Function Features. Without such routes in a PDR nothing changes.
+
+- **Downlink:** a packet goes to the session whose UE has the address, else to the one with the
+  longest framed route to it. It matches only the PDRs that have the route.
+- **Uplink:** the source may be the UE's own address, or one in a framed route of the session that
+  is not another session's. Any other one is dropped as `spoofed`.
+- **Kernel:** the UPF adds each route to its TUN device with `ip route add ... proto 153`, or
+  `ip -6 route add`, and removes it with the session. This needs `NET_ADMIN`, which the UPF has
+  already for its TUN device, and for IPv6 a kernel with IPv6. A route inside `--tun-ip` with
+  `--tun-prefix`, or inside `--ue-ipv6-subnets`, is there already. When the kernel has the route on
+  another device, that one stays: the UPF logs a warning and counts it, and the session goes on
+  without packets from the data network for that route. Routes that an earlier run left on the TUN
+  device are removed at the start.
+- **Announcing** the routes beyond the host of the UPF, with BGP or a static route in the data
+  network, is for the deployment to do.
+- **NAT:** only the subnet of `--tun-ip` is source-NATed. Packets from a framed route leave with
+  their own address.
+
+A rule with a framed route that cannot be is refused with cause 73, Rule creation/modification
+failure, and the answer names the PDR and the IE. These are:
+
+- one that is no prefix, or that has addresses of a host, a link or a group: `0.0.0.0/0`, `::/0`,
+  loopback, link-local, multicast;
+- one that has an address of the UPF, or of an N3, N9 or N4 peer that it knows, or that overlaps a
+  network on one of its interfaces;
+- one that overlaps the subnets of the UEs, unless it is inside one of them and the UE's own
+  address is in it;
+- exactly the route of another session. One that holds the other is fine: the longer one counts;
+- more than 32 routes in a session, and any in an Ethernet PDU session.
+
+When a gNB or an SMF turns up later with an address in a framed route, the UPF takes that route out
+of the kernel, with a warning, so that it can still answer. The UPF cannot know the other addresses
+that its host needs, such as the NRF, a DNS server or a router two hops away: do not provision
+routes that have them.
+
+`upf_framed_routes` is the number of framed routes of all sessions, and
+`upf_framed_routes_not_installed_total` counts those that did not get into the kernel or were taken
+out of it.
 
 ## Ethernet PDU sessions
 

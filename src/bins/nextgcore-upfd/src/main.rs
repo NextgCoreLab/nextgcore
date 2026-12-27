@@ -501,7 +501,7 @@ fn render_metrics() -> String {
     };
     let kernel_drops = METRICS_SOURCES
         .get()
-        .map(|src| src.data_plane.render_kernel_drops())
+        .map(|src| src.data_plane.render_kernel_drops() + &src.data_plane.render_framed_routes())
         .unwrap_or_default();
     // #581: the user-plane counters. Before install there is no data plane and no
     // packet has been forwarded, so a zeroed set is the accurate rendering.

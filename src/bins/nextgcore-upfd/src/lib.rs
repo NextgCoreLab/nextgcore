@@ -48,6 +48,7 @@ pub mod dl_buffer;
 pub mod demo_d443f;
 pub mod ethernet;
 pub mod event;
+pub mod framed_routes;
 pub mod gtp_path;
 pub mod mac_reports;
 mod malformed;
