@@ -156,13 +156,17 @@ pub struct Tai5gs {
     pub tac: u32,
 }
 
-/// NR CGI (NR Cell Global Identity)
+/// A cell of the NG-RAN (`NGRAN-CGI`, TS 38.413 §9.3.1.73): an NR one of a gNB, or an E-UTRA
+/// one of an ng-eNB.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct NrCgi {
+pub struct NgranCgi {
     /// PLMN ID
     pub plmn_id: PlmnId,
-    /// NR Cell ID (36 bits)
+    /// The NR (36 bits) or E-UTRA (28 bits) cell identity. 0 is no cell.
     pub cell_id: u64,
+    /// It is an E-UTRA cell.
+    #[serde(default)]
+    pub eutra: bool,
 }
 
 /// S-NSSAI (Single Network Slice Selection Assistance Information)
@@ -1277,15 +1281,15 @@ pub struct EventArea {
     /// **This is the evaluable form**, because `AmfUe::nr_tai` is written from the
     /// InitialUEMessage's own `UserLocationInformation` — a real TAI from a real gNB.
     pub tracking_area_list: Vec<Tai5gs>,
-    /// `PresenceInfo.ncgiList` — *"the list of NR cell Ids that constitutes the area"*
-    /// (`29571-k00.txt:5253-5259`).
+    /// `PresenceInfo.ncgiList` and `ecgiList` — *"the list of NR cell Ids that constitutes
+    /// the area"* (`29571-k00.txt:5253-5259`), and the E-UTRA ones.
     ///
     /// Evaluable, but with a caveat that is load-bearing: `AmfUe::nr_cgi` has exactly
     /// ONE production writer (`ngap_path::handle_handover_notify`) — the registration
     /// path logs the InitialUEMessage's cell identity and drops it. So a DEFAULT
     /// `nr_cgi` means "never learned", not "not in the area", and the evaluator answers
     /// `UNKNOWN` rather than `OUT_OF_AREA` for it.
-    pub ncgi_list: Vec<NrCgi>,
+    pub cells: Vec<NgranCgi>,
     /// Set when the consumer named an `AmfEventArea` alternative this AMF cannot
     /// evaluate. See [`UnsupportedAreaKind`].
     pub unsupported_kind: Option<UnsupportedAreaKind>,
@@ -1299,7 +1303,7 @@ impl EventArea {
     /// alternative. Both report `UNKNOWN`.
     pub fn is_evaluable(&self) -> bool {
         self.unsupported_kind.is_none()
-            && (!self.tracking_area_list.is_empty() || !self.ncgi_list.is_empty())
+            && (!self.tracking_area_list.is_empty() || !self.cells.is_empty())
     }
 
     /// A stable identity for this area within one subscription, used as the key for
@@ -1529,8 +1533,8 @@ pub enum ReportClaim {
 }
 
 /// A UE location as the LOCATION_REPORT change gate compares it (#1424, #1737): the
-/// TAI, the NR cell, and the NGAP association of the serving RAN node.
-pub type LocationBaseline = (Tai5gs, NrCgi, u64);
+/// TAI, the cell, and the NGAP association of the serving RAN node.
+pub type LocationBaseline = (Tai5gs, NgranCgi, u64);
 
 /// The most UEs one subscription records a reported reachability for (#1641 review
 /// m6). An any-UE subscription is the only one that reaches it.
@@ -1564,7 +1568,7 @@ impl ReachabilityFilter {
 pub struct LocationChange {
     /// The TAI changed (`TAI`).
     pub tai: bool,
-    /// The NR cell changed (`CELL_ID`).
+    /// The cell changed (`CELL_ID`).
     pub cell: bool,
     /// The serving RAN node changed (`RAN_NODE`).
     pub ran_node: bool,
@@ -4860,7 +4864,7 @@ pub struct RanUe {
     /// Saved TAI
     pub saved_nr_tai: Tai5gs,
     /// Saved NR CGI
-    pub saved_nr_cgi: NrCgi,
+    pub saved_nr_cgi: NgranCgi,
     /// UE context release action
     pub ue_ctx_rel_action: NgapUeCtxRelAction,
     /// Part of NG reset requested flag
@@ -4891,7 +4895,7 @@ impl RanUe {
             source_ue_id: NEXTGCORE_INVALID_POOL_ID,
             target_ue_id: NEXTGCORE_INVALID_POOL_ID,
             saved_nr_tai: Tai5gs::default(),
-            saved_nr_cgi: NrCgi::default(),
+            saved_nr_cgi: NgranCgi::default(),
             ue_ctx_rel_action: NgapUeCtxRelAction::Invalid,
             part_of_ng_reset_requested: false,
             psimask_activated: 0,
@@ -5358,10 +5362,10 @@ pub struct AmfUe {
     pub guami_index: Option<usize>,
     /// gNB output stream ID
     pub gnb_ostream_id: u16,
-    /// NR TAI
+    /// The tracking area of the UE, on NR or E-UTRA
     pub nr_tai: Tai5gs,
-    /// NR CGI
-    pub nr_cgi: NrCgi,
+    /// The cell of the UE, an NR or an E-UTRA one
+    pub nr_cgi: NgranCgi,
     /// When `nr_tai`/`nr_cgi` were last learnt from the RAN, in seconds since the
     /// Unix epoch; 0 while unknown. Written by [`AmfUe::stamp_location_now`]; read as
     /// `NrLocation.ueLocationTimestamp` (TS 29.571 §5.4.4.9), `lastActTime` and the
@@ -6205,7 +6209,7 @@ impl AmfUe {
             gnb_ostream_id: 0,
             nr_tai: Tai5gs::default(),
             recommended_paging: Vec::new(),
-            nr_cgi: NrCgi::default(),
+            nr_cgi: NgranCgi::default(),
             ue_location_timestamp: 0,
             last_visited_plmn_id: PlmnId::default(),
             requested_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),

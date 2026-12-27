@@ -17,6 +17,8 @@ struct Got {
     requests: Vec<(String, Value, u16)>,
     /// The answers to the next requests; when there is none left, it takes them.
     answers: Vec<(u16, Value)>,
+    /// How long it takes for an answer.
+    slow: Duration,
     created: usize,
     /// The resource of each Charging ID.
     resources: BTreeMap<u64, usize>,
@@ -111,6 +113,7 @@ fn triggers(of: &Value) -> Vec<&str> {
 }
 
 struct Chf {
+    uri: String,
     got: Arc<Mutex<Got>>,
     server: SbiServer,
     _known: chf::ForTest,
@@ -124,11 +127,20 @@ impl Chf {
         let (socket, at) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let server = SbiServer::on_listener(SbiServerConfig::new(at), socket);
         let serving = got.clone();
-        let serve = move |r: SbiRequest| std::future::ready(serving.lock().unwrap().serve(&r));
+        let serve = move |r: SbiRequest| {
+            let serving = serving.clone();
+            async move {
+                let slow = serving.lock().unwrap().slow;
+                tokio::time::sleep(slow).await;
+                let answer = serving.lock().unwrap().serve(&r);
+                answer
+            }
+        };
         server.start(serve).await.expect("the CHF starts");
         let uri = format!("http://127.0.0.1:{}", at.port());
         charging::configure(settings);
         Self {
+            uri: uri.clone(),
             got,
             server,
             _known: chf::ForTest::configured(&uri),
@@ -387,15 +399,20 @@ async fn the_session_does_not_wait_for_a_chf_2737() {
     // The CHF has 30 s for each answer. Another session that ends meanwhile takes nothing away.
     usage_mon::age_ended_for_test(seid);
     other.usage.smf_seid += 1000;
-    usage_mon::session_ends(&mut other);
+    usage_mon::session_ends("other", &mut other);
     usage_mon::forget_charging(other.usage.smf_seid);
     assert!(usage_mon::ended_charging(seid, |_, _| ()).is_some());
     let gone = || usage_mon::ended_charging(seid, |_, _| ()).is_none();
+    // After its longest time it is given up.
+    let hours = i64::from(charging::settings().keep_hours);
+    usage_mon::ended_charging(seid, |s, _| s.ended_at -= hours * 3_600_000);
+    let lost = charging_session::lost_for_test();
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     while !gone() {
         assert!(std::time::Instant::now() < deadline, "it ends");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(charging_session::lost_for_test(), lost + 1);
     drop(silent);
     chf.stop().await;
 }
@@ -790,7 +807,9 @@ async fn usage_without_a_chf_is_counted_as_lost_2737() {
         let is_over = || net.binding().usage.charging.is_none_or(|s| s.over);
         assert!(!is_over(), "the NRF has not answered yet");
         if restored {
+            let first = charging_session::task_for_test(net.binding().usage.smf_seid);
             charging_session::restored();
+            until("one task", || first.upgrade().is_none()).await;
         }
         // One for others only.
         let others = json!({ "sNssais": [{ "sst": 9 }] });
@@ -1293,6 +1312,26 @@ fn the_settings_are_checked_2737() {
         .to_string();
     assert!(error.contains("smf.charging.chf"), "{error}");
     assert!(load("{ volume_limit: 5 }").is_err());
+    use charging::FailureHandling::*;
+    assert_eq!(given.failure_handling, Continue);
+    for (name, handling) in [
+        ("terminate", Terminate),
+        ("continue", Continue),
+        ("retry_and_terminate", RetryAndTerminate),
+    ] {
+        let given = load(&format!("{{ failure_handling: {name}, attempts: 2 }}"))
+            .unwrap()
+            .charging;
+        assert_eq!((given.failure_handling, given.attempts), (handling, 2));
+    }
+    for wrong in [
+        "failure_handling: retry",
+        "attempts: 0",
+        "keep_sessions: 0",
+        "keep_hours: 0",
+    ] {
+        assert!(load(&format!("{{ {wrong} }}")).is_err(), "{wrong}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1413,7 +1452,7 @@ async fn the_scp_finds_the_chf_2737() {
     scp.stop().await.ok();
     let seen = seen.lock().unwrap();
     let header = |n: usize, name: &str| seen[n].http.get_header(name).cloned();
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 5);
     let kind = "3gpp-Sbi-Discovery-target-nf-type";
     assert_eq!(header(0, kind).as_deref(), Some("CHF"));
     let supi = header(0, "3gpp-Sbi-Discovery-supi");
@@ -1422,6 +1461,594 @@ async fn the_scp_finds_the_chf_2737() {
     assert_eq!(gpsi.as_deref(), Some("msisdn-14155550178"));
     assert_eq!(header(2, "3gpp-Sbi-Target-apiRoot").as_deref(), Some(CHF));
     assert_eq!(header(2, kind), None);
+    assert!(seen[3].header.uri.ends_with("/chargingdata/5/update"));
+    assert_eq!(header(3, kind).as_deref(), Some("CHF"));
+    assert_eq!(header(3, "3gpp-Sbi-Target-apiRoot"), None);
+}
+
+/// The CHFs `all` at the NRF, the first one with the best priority.
+fn at_the_nrf(all: &[&Chf]) -> Vec<Value> {
+    let profile = |(n, chf): (usize, &&Chf)| {
+        let port: u16 = chf.uri.rsplit(':').next().unwrap().parse().unwrap();
+        json!({
+            "nfInstanceId": format!("chf-{n}"), "nfType": "CHF", "nfStatus": "REGISTERED",
+            "priority": n,
+            "nfServices": [{
+                "serviceName": "nchf-convergedcharging", "scheme": "http",
+                "ipEndPoints": [{ "ipv4Address": "127.0.0.1", "port": port }],
+            }],
+        })
+    };
+    all.iter().enumerate().map(profile).collect()
+}
+
+fn failing(status: u16) -> Vec<(u16, Value)> {
+    vec![(status, json!({})); 1000]
+}
+
+/// Two CHFs. The first one takes the Initial with `says`, and then answers nothing but 503.
+async fn first_fails(psi: u8, settings: charging::Settings, says: Value) -> (Chf, Chf, Net) {
+    let first = Chf::start(settings.clone()).await;
+    let second = Chf::start(settings).await;
+    chf::configure(true, None);
+    second._known.lists(at_the_nrf(&[&first, &second]));
+    first.got().answers = vec![(0, says)];
+    let net = Net::new(psi, all_traffic()).await;
+    first.until("the Initial", |g| g.taken().count() == 1).await;
+    first.got().answers = failing(503);
+    (first, second, net)
+}
+
+fn released(net: &Net) -> bool {
+    lookup_policy_binding(&net.reference).is_none_or(|b| b.release_command.is_some())
+}
+
+const FAILOVER: &str = "FAILOVER_SUPPORTED";
+
+/// The CHF supports a failover: after the attempts another one goes on with the session, at the
+/// same resource, with the request as it was. The PDU session does not notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_chf_goes_on_with_the_session_2737() {
+    alone!(_state);
+    let says = json!({ "sessionFailover": FAILOVER });
+    let (first, second, net) = first_fails(4, limits(3000), says).await;
+    let id = net.binding().usage.charging.unwrap().charging_id;
+    second.got().resources.insert(id.into(), 1);
+    net.uplink(OTHER, 4).await;
+    second.until("the Update", |g| g.taken().count() == 1).await;
+    net.until_counted(4000).await;
+    until("it is there", || {
+        let session = net.binding().usage.charging.unwrap();
+        session.resource.unwrap().starts_with(&second.uri) && session.unanswered.is_none()
+    })
+    .await;
+    let sent = first.got().requests.len();
+    assert_eq!(sent, 1 + charging::settings().attempts as usize);
+    let (operation, moved, _) = second.got().requests[0].clone();
+    assert_eq!(operation, "update");
+    assert_eq!(moved["retransmissionIndicator"], true);
+    assert_eq!(moved["invocationSequenceNumber"], 2);
+    let same = |name: &str| first.got().requests[1].1[name] == moved[name];
+    assert!(same("multipleUnitUsage") && same("notifyUri"));
+    net.uplink(OTHER, 4).await;
+    net.until_counted(8000).await;
+    assert!(!released(&net));
+    net.release().await;
+    second.until("the Termination", Got::done).await;
+    assert_eq!(second.got().octets(10), 8000);
+    assert_eq!(first.got().requests.len(), sent, "nothing more");
+    first.stop().await;
+    second.stop().await;
+}
+
+/// The other CHF does not know the session: it is opened there, with the same usage. The same
+/// for a Termination, of which a 404 there does not say that it was taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_chf_opens_the_session_2737() {
+    alone!(_state);
+    for ended in [false, true] {
+        let says = json!({ "sessionFailover": FAILOVER });
+        let volume = if ended { 0 } else { 3000 };
+        let (first, second, net) = first_fails(5, limits(volume), says).await;
+        let id = net.binding().usage.charging.unwrap().charging_id;
+        second.got().resources.insert(id.into(), 1);
+        second.got().answers = vec![(404, json!({}))];
+        net.uplink(OTHER, 4).await;
+        net.until_counted(4000).await;
+        if !ended {
+            second.until("the Update", |g| g.taken().count() == 2).await;
+        }
+        net.release().await;
+        second.until("the Termination", Got::done).await;
+        let got = second.all();
+        let operation = if ended { "release" } else { "update" };
+        assert_eq!(got.operations()[..2], [(operation, 404), ("create", 201)]);
+        let at_first = first.all();
+        let created = at_first
+            .operations()
+            .iter()
+            .filter(|o| o.0 == "create")
+            .count();
+        assert_eq!(created, 1, "it is not asked again");
+        assert_eq!(got.octets(10), 4000);
+        first.stop().await;
+        second.stop().await;
+    }
+}
+
+/// A CHF that does not say that it supports a failover keeps the session. When it is back it gets
+/// all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_failover_the_chf_is_waited_for_2737() {
+    alone!(_state);
+    let (first, second, net) = first_fails(6, limits(3000), json!({})).await;
+    net.uplink(OTHER, 4).await;
+    net.until_counted(4000).await;
+    first.until("more attempts", |g| g.requests.len() > 6).await;
+    assert!(second.got().requests.is_empty() && !released(&net));
+    first.got().answers.clear();
+    first.until("the Update", |g| g.taken().count() == 2).await;
+    net.release().await;
+    first.until("the Termination", Got::done).await;
+    assert_eq!(first.got().octets(10), 4000);
+    first.stop().await;
+    second.stop().await;
+}
+
+/// `failure_handling` ends the PDU session of which no CHF takes the usage, `retry_and_terminate`
+/// once the other CHF does not either. What the CHF says comes first. The usage is not lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_failure_handling_ends_the_session_2737() {
+    alone!(_state);
+    use charging::FailureHandling::{self, *};
+    let answer = |handling: &str| json!({ "sessionFailover": FAILOVER, "invocationResult": { "failureHandling": handling } });
+    let failover = json!({ "sessionFailover": FAILOVER });
+    let cases: [(FailureHandling, Value, bool, usize); 5] = [
+        (Terminate, failover.clone(), true, 0),
+        (RetryAndTerminate, failover.clone(), true, 2),
+        (Continue, answer("TERMINATE"), true, 0),
+        (Terminate, answer("CONTINUE"), false, 2),
+        (Continue, failover, false, 2),
+    ];
+    for (n, (handling, says, ends, at_second)) in cases.into_iter().enumerate() {
+        let settings = charging::Settings {
+            failure_handling: handling,
+            attempts: 2,
+            ..limits(3000)
+        };
+        let (first, second, net) = first_fails(7, settings, says).await;
+        let id = net.binding().usage.charging.unwrap().charging_id;
+        second.got().resources.insert(id.into(), 1);
+        second.got().answers = failing(503);
+        net.uplink(OTHER, 4).await;
+        first.until("the attempts", |g| g.requests.len() >= 3).await;
+        if ends {
+            until("it is released", || released(&net)).await;
+            let sent = second.got().requests.len();
+            assert!(
+                sent >= at_second && (sent == 0) == (at_second == 0),
+                "case {n}: {sent}"
+            );
+        } else {
+            first
+                .until("a second round", |g| g.requests.len() > 5)
+                .await;
+            assert!(!released(&net), "case {n}");
+            assert!(second.got().requests.len() >= at_second, "case {n}");
+            let response = release_context(&net.reference, Release::ByNetwork).await;
+            assert_eq!(response.status, 204);
+        }
+        first.got().answers.clear();
+        second.got().answers.clear();
+        until("the Termination", || {
+            first.got().done() || second.got().done()
+        })
+        .await;
+        let octets = first.got().octets(10) + second.got().octets(10);
+        assert_eq!(octets, 4000, "case {n}");
+        settle_sm_policy_deletes_for_test().await;
+        net.stop().await;
+        first.stop().await;
+        second.stop().await;
+    }
+}
+
+/// Each of the other CHFs is tried once before the PDU session is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_other_chf_is_tried_2737() {
+    alone!(_state);
+    let settings = charging::Settings {
+        failure_handling: charging::FailureHandling::RetryAndTerminate,
+        attempts: 2,
+        ..limits(3000)
+    };
+    let says = json!({ "sessionFailover": FAILOVER });
+    let third = Chf::start(settings.clone()).await;
+    let (first, second, net) = first_fails(13, settings, says).await;
+    third._known.lists(at_the_nrf(&[&first, &second, &third]));
+    let id = net.binding().usage.charging.unwrap().charging_id;
+    for chf in [&second, &third] {
+        chf.got().resources.insert(id.into(), 1);
+        chf.got().answers = failing(503);
+    }
+    net.uplink(OTHER, 4).await;
+    until("it is released", || released(&net)).await;
+    let sent = [&first, &second, &third].map(|chf| chf.got().requests.len());
+    // The last usage goes on trying.
+    assert!(sent.iter().all(|n| *n >= 2), "{sent:?}");
+    settle_sm_policy_deletes_for_test().await;
+    net.stop().await;
+    for chf in [first, second, third] {
+        chf.stop().await;
+    }
+}
+
+/// That no CHF is listed any more is no answer either. That the NRF has not said anything yet
+/// ends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chf_that_is_gone_ends_the_session_2737() {
+    alone!(_state);
+    let settings = charging::Settings {
+        failure_handling: charging::FailureHandling::Terminate,
+        attempts: 2,
+        ..limits(0)
+    };
+    let chf = Chf::start(settings).await;
+    chf::configure(true, None);
+    let _known = chf::ForTest::listed(None);
+    let net = Net::new(11, all_traffic()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!released(&net), "the NRF has not answered");
+    let there = at_the_nrf(&[&chf]);
+    chf.got().answers = vec![(503, json!({})); 1];
+    chf._known.lists(there.clone());
+    chf._known.lists(Vec::new());
+    until("it is released", || released(&net)).await;
+    chf.got().answers.clear();
+    chf._known.lists(there);
+    chf.until("the Termination", Got::done).await;
+    settle_sm_policy_deletes_for_test().await;
+    net.stop().await;
+    chf.stop().await;
+}
+
+/// The CHF is down when the PDU session ends, for longer than the attempts. The last usage is
+/// kept, over a restart too, and goes out when the CHF is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_usage_is_kept_over_a_restart_2737() {
+    alone!(_state);
+    let chf = Chf::start(limits(0)).await;
+    let net = Net::new(8, all_traffic()).await;
+    chf.until("the Initial", |g| g.taken().count() == 1).await;
+    chf.got().answers = failing(503);
+    net.uplink(OTHER, 4).await;
+    net.until_counted(4000).await;
+    let (r, seid) = (net.reference.clone(), net.binding().usage.smf_seid);
+    let lost = charging_session::lost_for_test();
+    net.release().await;
+    chf.until("more than five", |g| g.requests.len() > 7).await;
+    let written = || smf_self().read().unwrap().state_for_test();
+    let state = written();
+    let kept = state["keptCharging"].as_array().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (&kept[0]["reference"], &kept[0]["complete"]),
+        (&json!(r), &json!(true))
+    );
+    let mut metrics = String::new();
+    charging_session::render(&mut metrics);
+    assert!(
+        metrics.contains("\nsmf_charging_sessions_kept 1\n"),
+        "{metrics}"
+    );
+
+    // The SMF stops, and the CHF comes back.
+    usage_mon::forget_all_for_test();
+    let gone = |seid| usage_mon::ended_charging(seid, |_, _| ()).is_none();
+    assert!(gone(seid) && written().get("keptCharging").is_none());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before = std::mem::take(&mut chf.got().requests);
+    chf.got().answers.clear();
+    // It starts with the state file: that, and one that it cannot read.
+    let mut state = json!({ "version": state["version"], "keptCharging": kept });
+    let index = context::sm_context_ref_index(&r).unwrap() + 1000;
+    let r = context::mint_sm_context_ref(index);
+    state["keptCharging"][0]["reference"] = r.as_str().into();
+    let unreadable = json!({ "reference": "7" });
+    state["keptCharging"]
+        .as_array_mut()
+        .unwrap()
+        .push(unreadable);
+    let ctx = smf_self();
+    ctx.read().unwrap().restore_for_test(&state);
+    charging_session::restored();
+    chf.until("the Termination", Got::done).await;
+    let got = chf.all();
+    assert_eq!(got.operations(), [("release", 204)]);
+    let (last, now) = (&before.last().unwrap().1, &got.requests[0].1);
+    let but_for = |body: &Value| merged(body.clone(), json!({ "notifyUri": null }));
+    assert_eq!(but_for(now), but_for(last), "as it was, and sent again");
+    assert_eq!(now["retransmissionIndicator"], true);
+    assert_eq!(got.octets(10), 4000);
+    until("it is forgotten", || gone(seid)).await;
+    assert_eq!(charging_session::lost_for_test(), lost);
+    assert!(
+        ctx.read().unwrap().next_sess_index() > index.into(),
+        "its reference is not used again"
+    );
+
+    let _seeded = context::SeededState::track();
+    // The binding is still there while the UE has not answered the release.
+    let mut binding = context::PolicyBinding::snapshot_default();
+    (binding.usage.smf_seid, binding.usage.ended) = (seid, true);
+    state["policyBindings"] = json!({ r.clone(): binding });
+    ctx.read().unwrap().restore_for_test(&state);
+    assert!(!gone(seid));
+    // Both have it: the snapshot was taken while it ended.
+    usage_mon::forget_all_for_test();
+    let charging = state["keptCharging"][0]["usage"]["charging"].clone();
+    state["policyBindings"][r.as_str()]["usage"]["charging"] = charging;
+    ctx.read().unwrap().restore_for_test(&state);
+    assert!(gone(seid));
+    chf.stop().await;
+}
+
+/// The SMF stops before the UPF gives its last count: that is still taken after the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_count_that_comes_after_the_restart_is_taken_2737() {
+    alone!(_state);
+    let chf = Chf::start(limits(0)).await;
+    let net = Net::new(9, all_traffic()).await;
+    chf.until("the Initial", |g| g.taken().count() == 1).await;
+    let mut binding = net.binding();
+    let (seid, urr) = (binding.usage.smf_seid + 5000, binding.usage.charging_urrs());
+    binding.usage.smf_seid = seid;
+    usage_mon::session_ends("5000", &mut binding);
+    let state = smf_self().read().unwrap().state_for_test();
+    let state = json!({ "version": state["version"], "keptCharging": state["keptCharging"] });
+    assert_eq!(state["keptCharging"][0]["complete"], false);
+    usage_mon::forget_all_for_test();
+    smf_self().read().unwrap().restore_for_test(&state);
+    charging_session::restored();
+    let reports: Vec<u8> = (urr.iter())
+        .flat_map(|id| {
+            let mut report = usage_report(*id, Some(1), 700);
+            // The one of a Session Deletion Response.
+            report[1] = 79;
+            report
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!chf.got().done(), "the last count is waited for");
+    usage_mon::on_session_deleted(seid, &reports);
+    chf.until("the Termination", Got::done).await;
+    assert_eq!(chf.got().octets(10), 700);
+    net.stop().await;
+    chf.stop().await;
+}
+
+/// A session that the CHF has, and whose resource the SMF knows.
+async fn charged_at(chf: &Chf) -> Net {
+    let net = Net::new(10, all_traffic()).await;
+    chf.until("the Initial", |g| g.taken().count() == 1).await;
+    let resource = || net.binding().usage.charging.and_then(|s| s.resource);
+    until("its resource is known", || resource().is_some()).await;
+    net
+}
+
+/// `n` sessions like that of `net` end, with the SEIDs from `first` on.
+async fn all_end(net: &Net, first: u64, n: u64) {
+    for seid in first..first + n {
+        let mut binding = net.binding();
+        binding.usage.smf_seid = seid;
+        usage_mon::session_ends(&seid.to_string(), &mut binding);
+        charging_session::start_for_test(seid);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Those of the `n` sessions from `first` on that wait for a CHF.
+fn still_there(first: u64, n: u64) -> Vec<u64> {
+    let is_there = |n: &u64| usage_mon::ended_charging(first + n, |_, _| ()).is_some();
+    (0..n).filter(is_there).collect()
+}
+
+fn keep(sessions: usize) -> charging::Settings {
+    charging::Settings {
+        keep_sessions: sessions,
+        attempts: 2,
+        ..limits(0)
+    }
+}
+
+/// While no CHF takes the last usage, no more sessions are kept than set: the oldest ones are
+/// lost, and that is counted. The same while the NRF has not named a CHF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_is_kept_is_bounded_2737() {
+    alone!(_state);
+    for nrf_answers in [true, false] {
+        let chf = Chf::start(keep(2)).await;
+        let _known = (!nrf_answers).then(|| {
+            chf::configure(true, None);
+            chf::ForTest::listed(None)
+        });
+        let net = match nrf_answers {
+            true => charged_at(&chf).await,
+            false => Net::new(10, all_traffic()).await,
+        };
+        chf.got().answers = failing(500);
+        let lost = charging_session::lost_for_test();
+        let first = net.binding().usage.smf_seid + 6000;
+        all_end(&net, first, 4).await;
+        assert_eq!(still_there(first, 4), [0, 1, 2, 3], "nothing failed yet");
+        for seid in first..first + 4 {
+            usage_mon::on_session_deleted(seid, &[]);
+        }
+        until("two are lost", || still_there(first, 4).len() <= 2).await;
+        assert_eq!(still_there(first, 4), [2, 3]);
+        let now_lost = || charging_session::lost_for_test() - lost;
+        until("two are counted", || now_lost() == 2).await;
+        assert_eq!(usage_mon::kept_count(), 2);
+        usage_mon::forget_all_for_test();
+        net.stop().await;
+        chf.stop().await;
+    }
+}
+
+/// The state file has the ones that wait, and no more those that were dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_state_file_has_those_that_wait_2737() {
+    alone!(_state);
+    let chf = Chf::start(keep(1)).await;
+    let net = charged_at(&chf).await;
+    let first = net.binding().usage.smf_seid + 6400;
+    for seid in first..first + 2 {
+        let mut binding = net.binding();
+        binding.usage.smf_seid = seid;
+        usage_mon::session_ends(&seid.to_string(), &mut binding);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let dir = std::env::temp_dir().join(format!("smfd-2737-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.json");
+    let ctx = smf_self();
+    ctx.write().unwrap().set_state_file(path.clone()).unwrap();
+    let kept = || {
+        let file = std::fs::read_to_string(&path).unwrap_or_default();
+        let state: Value = serde_json::from_str(&file).unwrap_or_default();
+        let kept = state["keptCharging"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let kept = kept
+            .iter()
+            .map(|k| (k["usage"]["smfSeid"].as_u64(), k["waits"] == true));
+        kept.collect::<Vec<_>>()
+    };
+    usage_mon::waits_for_chf(first);
+    let is_marked = || kept() == [(Some(first), true), (Some(first + 1), false)];
+    until("one waits", is_marked).await;
+    usage_mon::waits_for_chf(first + 1);
+    until("one is dropped", || kept() == [(Some(first + 1), true)]).await;
+    ctx.write().unwrap().clear_state_file_for_test();
+    std::fs::remove_dir_all(&dir).unwrap();
+    usage_mon::forget_all_for_test();
+    net.stop().await;
+    chf.stop().await;
+}
+
+/// A session has one task: the one before ends, also when it had nothing to do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_task_that_sleeps_is_replaced_2737() {
+    alone!(_state);
+    let chf = Chf::start(limits(0)).await;
+    let net = charged_at(&chf).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = charging_session::task_for_test(net.binding().usage.smf_seid);
+    assert!(first.upgrade().is_some());
+    charging_session::restored();
+    until("one task", || first.upgrade().is_none()).await;
+    net.release().await;
+    chf.until("the Termination", Got::done).await;
+    chf.stop().await;
+}
+
+/// One that the CHF refuses in the end is lost and does not wait: it takes no other's place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_termination_does_not_wait_2737() {
+    alone!(_state);
+    let chf = Chf::start(keep(1)).await;
+    let net = charged_at(&chf).await;
+    let mut binding = net.binding();
+    let seid = binding.usage.smf_seid + 6300;
+    binding.usage.smf_seid = seid;
+    usage_mon::session_ends("6300", &mut binding);
+    usage_mon::ended_charging(seid, |s, _| s.over = true).expect("it ended");
+    usage_mon::waits_for_chf(seid);
+    assert_eq!(usage_mon::kept_count(), 0);
+    usage_mon::forget_all_for_test();
+    net.stop().await;
+    chf.stop().await;
+}
+
+/// Many sessions end at once, more than may be kept, and the CHF is slow and takes each one only
+/// at the second try, the last of `attempts`: it gets all of them, and none counts as kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mass_release_loses_nothing_2737() {
+    alone!(_state);
+    let chf = Chf::start(keep(1)).await;
+    let net = charged_at(&chf).await;
+    chf.got().slow = Duration::from_millis(800);
+    chf.got().answers = vec![(500, json!({})); 6];
+    let lost = charging_session::lost_for_test();
+    let first = net.binding().usage.smf_seid + 6100;
+    all_end(&net, first, 6).await;
+    assert_eq!(still_there(first, 6).len(), 6, "the UPF has the last count");
+    for seid in first..first + 6 {
+        usage_mon::on_session_deleted(seid, &[]);
+    }
+    let releases = |g: &Got| g.taken().filter(|(o, ..)| o == "release").count();
+    until("all are taken", || {
+        assert_eq!(usage_mon::kept_count(), 0);
+        still_there(first, 6).is_empty()
+    })
+    .await;
+    assert_eq!(releases(&chf.got()), 6);
+    assert_eq!(charging_session::lost_for_test(), lost);
+    net.stop().await;
+    chf.stop().await;
+}
+
+/// The SMF starts with more kept sessions than set: a CHF that is there gets all of them. If it
+/// is down, too, the bound holds after the attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_with_too_many_kept_2737() {
+    alone!(_state);
+    for is_down in [false, true] {
+        let chf = Chf::start(keep(10)).await;
+        let net = charged_at(&chf).await;
+        // After a 503 the client would hold requests back.
+        chf.got().answers = failing(500);
+        let first = net.binding().usage.smf_seid + 6200;
+        all_end(&net, first, 4).await;
+        for seid in first..first + 4 {
+            usage_mon::on_session_deleted(seid, &[]);
+        }
+        until("they wait", || usage_mon::kept_count() == 4).await;
+        let mut state = smf_self().read().unwrap().state_for_test();
+        usage_mon::forget_all_for_test();
+        assert_eq!(usage_mon::kept_count(), 0);
+
+        // The tasks of before may still be there.
+        let first = first + 100;
+        for (n, kept) in (0..).zip(state["keptCharging"].as_array_mut().unwrap()) {
+            kept["usage"]["smfSeid"] = (first + n).into();
+            // The first one had only just ended, or an SMF of before wrote it.
+            if n == 0 {
+                kept.as_object_mut().unwrap().remove("waits").unwrap();
+            }
+        }
+        let state = json!({ "version": state["version"], "keptCharging": state["keptCharging"] });
+        charging::configure(charging::Settings {
+            chf: Some(chf.uri.clone()),
+            ..keep(2)
+        });
+        if !is_down {
+            chf.got().answers.clear();
+        }
+        let lost = charging_session::lost_for_test();
+        smf_self().read().unwrap().restore_for_test(&state);
+        assert_eq!(usage_mon::kept_count(), 3, "for the gauge");
+        (first..first + 4).for_each(charging_session::start_for_test);
+        let left = if is_down { vec![2, 3] } else { vec![] };
+        until("the rest", || still_there(first, 4) == left).await;
+        assert_eq!(usage_mon::kept_count(), left.len());
+        let now_lost = || charging_session::lost_for_test() - lost;
+        until("they are counted", || now_lost() == left.len() as u64).await;
+        usage_mon::forget_all_for_test();
+        net.stop().await;
+        chf.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -1454,6 +2081,19 @@ async fn in_a_process_of_its_own_2737() {
     assert_eq!(created, want);
     let updated = chf::post(&format!("{created}/update"), &json!({})).await;
     assert_eq!(updated.unwrap().status, 200);
+    // Another one can go on: the SCP finds it.
+    let other = chf::other_than(&session, &created, &[]).unwrap();
+    assert_eq!(
+        chf::other_than(&session, &created, std::slice::from_ref(&other)),
+        None
+    );
+    let of = (
+        "http://chf-gone.invalid:81/nchf-convergedcharging/v3/chargingdata/5",
+        "update",
+    );
+    let moved = chf::go_on_at(&other, &session, of, &json!({})).await;
+    let (response, at) = moved.unwrap();
+    assert_eq!((response.status, at.as_deref()), (200, Some(want)));
     // Once it has found one, none is one that is down.
     let none = chf::create(&found, &session, &none).await.unwrap_err();
     assert!(!none.no_chf && !none.perhaps_processed);

@@ -28,6 +28,38 @@ pub struct Settings {
     /// The rating group of the traffic that has none from the PCF. Without it, that traffic is
     /// not charged.
     pub default_rating_group: Option<u32>,
+    /// What happens to a PDU session whose requests no CHF answers, until its CHF says it.
+    pub failure_handling: FailureHandling,
+    /// How often a request is sent to a CHF before that applies.
+    pub attempts: u32,
+    /// How many ended PDU sessions are kept whose last usage no CHF has taken, and how long.
+    pub keep_sessions: usize,
+    pub keep_hours: u32,
+}
+
+/// `FailureHandling` (TS 32.291 Table 6.1.6.3.11-1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureHandling {
+    /// The PDU session is released.
+    Terminate,
+    /// It goes on, and its usage is kept.
+    #[default]
+    Continue,
+    /// It is released if no other CHF answers either.
+    RetryAndTerminate,
+}
+
+impl FailureHandling {
+    /// By its name in the API; one of a later release is not known.
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "TERMINATE" => Some(Self::Terminate),
+            "CONTINUE" => Some(Self::Continue),
+            "RETRY_AND_TERMINATE" => Some(Self::RetryAndTerminate),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -39,6 +71,10 @@ impl Default for Settings {
             time_limit_seconds: 1800,
             volume_limit_bytes: 1_000_000_000,
             max_condition_changes: 20,
+            failure_handling: FailureHandling::Continue,
+            attempts: 4,
+            keep_sessions: 10_000,
+            keep_hours: 24,
         }
     }
 }
@@ -50,6 +86,9 @@ pub fn check(settings: &Settings) -> Result<(), String> {
     match settings.chf.as_deref() {
         Some(uri) if crate::chf::api_root(uri).is_none() => {
             Err(format!("chf {uri:?} is not an http or https URI"))
+        }
+        _ if settings.attempts == 0 || settings.keep_sessions == 0 || settings.keep_hours == 0 => {
+            Err("attempts, keep_sessions and keep_hours are 1 or more".into())
         }
         _ => Ok(()),
     }

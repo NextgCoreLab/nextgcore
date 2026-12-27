@@ -4784,13 +4784,10 @@ pub fn determine_location_input(
     // in the NRF.
     let amf_id = nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Amf);
     let mut input = serde_json::json!({ "supi": supi, "amfId": amf_id });
-    // The cell the AMF has the UE in: `InputData.ncgi` (TS 29.572 §6.1.6.2.2). This is
+    // The cell the AMF has the UE in: `InputData.ncgi` or `ecgi` (TS 29.572 §6.1.6.2.2). This is
     // the E-CID starting point for the LMF's solve, and the AMF is the only party
     // that has it.
-    input["ncgi"] = serde_json::json!({
-        "plmnId": { "mcc": ue.nr_cgi.plmn_id.mcc(), "mnc": ue.nr_cgi.plmn_id.mnc() },
-        "nrCellId": format!("{:09X}", ue.nr_cgi.cell_id & 0xF_FFFF_FFFF),
-    });
+    input[ue.nr_cgi.member()] = ue.nr_cgi.to_json();
     if let Some(gpsi) = ue.gpsi.as_deref() {
         input["gpsi"] = serde_json::json!(gpsi);
     }

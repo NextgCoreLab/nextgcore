@@ -2448,10 +2448,7 @@ fn oauth2_gate(
     if !claims.iss.eq_ignore_ascii_case(nrf_instance_id()) {
         return Err(claim_mismatch(
             "iss",
-            format!(
-                "the access token was not issued by this NRF ({:?})",
-                claims.iss
-            ),
+            "the access token was not issued by this NRF".to_string(),
         ));
     }
     let for_this_nrf = |aud: &str| aud == "NRF" || aud.eq_ignore_ascii_case(nrf_instance_id());
@@ -2465,7 +2462,7 @@ fn oauth2_gate(
     if !aud_ok {
         return Err(claim_mismatch(
             "aud",
-            format!("the access token's audience {} is not this NRF", claims.aud),
+            "the access token's audience is not this NRF".to_string(),
         ));
     }
     if nextgcore_sbi::oauth::check_token_scope(&claims.scope, service).is_err() {
@@ -13114,6 +13111,14 @@ mod tests {
         assert_eq!(
             refused(bearer(json!("AMF"), "nnrf-nfm")),
             Some(SbiRefusal::Forbidden)
+        );
+        // #2629: the claim is named and not quoted.
+        let of_another = bearer(json!("HIDDEN"), "nnrf-nfm");
+        let r = *oauth2_gate(nfm, of_another.as_deref(), true, &jwks).expect_err("refused");
+        let body = r.http.content.unwrap_or_default();
+        assert!(
+            body.contains(r#""param":"aud""#) && !body.contains("HIDDEN"),
+            "{body}"
         );
     }
 

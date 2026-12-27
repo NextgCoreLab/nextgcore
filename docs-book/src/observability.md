@@ -138,6 +138,7 @@ Counted at the Nsmf_PDUSession_CreateSMContext answer (TS 29.502 §5.2.2.2), mod
 | `smf_limit_refusals_total` | counter | `limit` (`ue`, `session`) | sessions refused because the SMF holds as many as `global.max.ue` allows |
 | `smf_pcc_rules_not_charged_total` | counter | | PCC rules, for each session, that the PCF has charged and whose usage goes to no CHF (#2737) |
 | `smf_charging_requests_failed_total` | counter | | Charging Data Requests that the CHF did not answer or did not take (#2737) |
+| `smf_charging_sessions_kept` | gauge | | Ended PDU sessions whose last usage no CHF took in `smf.charging.attempts` tries (#2737) |
 | `smf_charging_sessions_lost_total` | counter | | PDU sessions of whose usage a part went to no CHF: none took it, the CHF refused the session, or the UPF did not give the last of it (#2737) |
 
 ### SMF release-cleanup reconciler (`src/bins/nextgcore-smfd/src/reconcile.rs`, #1875)
@@ -212,7 +213,7 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `bsf_subscription_operations_total` | counter | `operation` (`subscribe`, `modify`, `unsubscribe`), `result` | event subscription operations |
 | `bsf_pcf_bindings` | gauge | `binding` | bindings held |
 | `bsf_pcf_bindings_limit` | gauge | `binding` | the most bindings held; a create past it is a 500 `INSUFFICIENT_RESOURCES` |
-| `bsf_pcf_bindings_unanswered` | gauge | | PDU-session bindings whose PCF was asked whether they are valid and has not confirmed them for an hour (#3009): a PCF that is gone, or that came back with another NF instance ID |
+| `bsf_pcf_bindings_unanswered` | gauge | `binding` | bindings whose PCF was asked whether they are valid and has not confirmed them for an hour (#3009, #3210): a PCF that is gone, or that came back with another NF instance ID |
 | `bsf_subscriptions` | gauge | | event subscriptions held |
 | `nssf_selections_total` | counter | `result` | Nnssf_NSSelection_Get answered (TS 29.531 §5.2) |
 | `nssf_selection_refusals_total` | counter | `reason` | Nnssf_NSSelection_Get refusals: every 403 `SNSSAI_NOT_SUPPORTED` (each scenario's TS 29.531 step 2b) and every 400 for a missing or incorrect `subscribedNssai`, `requestedNssai`, `sNssaiForMapping` or `supi`, by reason (`subscribed_nssai_missing`, `subscribed_nssai_incorrect`, `requested_nssai_incorrect`, `snssai_for_mapping_missing`, `supi_incorrect`, `no_permitted_snssai`, `subscription_unconfirmed`, `restricted_for_home_plmn`, `unavailable_in_ta`, `no_nsi_for_snssai`, `refused_by_home_nssf`, `no_snssai_mapping`). Generic request errors are in `nssf_selections_total` only |

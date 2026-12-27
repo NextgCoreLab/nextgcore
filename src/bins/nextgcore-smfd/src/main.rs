@@ -10629,7 +10629,7 @@ fn take_sm_policy(sm_context_ref: &str) -> Option<SmPolicyAssociation> {
     let taken = ctx.policy_bindings.write().ok().and_then(|mut b| {
         let b = b.get_mut(sm_context_ref)?;
         let association = b.sm_policy();
-        usage_mon::session_ends(b);
+        usage_mon::session_ends(sm_context_ref, b);
         b.sm_policy_id = None;
         b.sm_policy_uri = None;
         association
@@ -10954,7 +10954,7 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
     let ctx = handle.read().ok()?;
     let binding = ctx.policy_bindings.write().ok().and_then(|mut b| {
         let mut binding = b.remove(sm_context_ref)?;
-        usage_mon::session_ends(&mut binding);
+        usage_mon::session_ends(sm_context_ref, &mut binding);
         close_router(binding.router);
         Some(binding)
     });

@@ -41,7 +41,7 @@ use bytes::{Buf, Bytes, BytesMut};
 
 use crate::error::{SbiError, SbiResult};
 use crate::message::{SbiRequest, SbiResponse};
-use crate::server::SbiRequestHandler;
+use crate::server::{OAuthVerifier, SbiRequestHandler, SbiServerConfig};
 
 /// ALPN protocol identifier for HTTP/3 (RFC 9114 §3.1).
 const ALPN_H3: &[u8] = b"h3";
@@ -58,29 +58,28 @@ pub struct Http3ServerConfig {
     pub cert_der: Vec<u8>,
     /// DER-encoded private key (PKCS#8 or SEC1).
     pub key_der: Vec<u8>,
-    /// The largest request body, in bytes, the server buffers; a larger one is
-    /// answered 413 `MAX_JSON_SIZE_EXCEEDED` before the handler runs, as on the
-    /// HTTP/2 server's `max_request_body_size` (#2483).
-    /// [`Http3ServerConfig::new`] sets [`crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE`].
-    pub max_request_body_size: usize,
+    /// What the HTTP/2 server of the NF checks of a request, and this one too: the access
+    /// token (`require_oauth2` and the `oauth2_` settings, #3500) and the size of the body
+    /// (`max_request_body_size`, #2483). The rest of it is not read, but for
+    /// `verify_client`: this server asks for no client certificate and does not start then.
+    pub checks: SbiServerConfig,
 }
 
 impl Http3ServerConfig {
-    /// A config for `addr` with this certificate and key, and the default body
-    /// cap ([`crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE`]).
-    pub fn new(addr: SocketAddr, cert_der: Vec<u8>, key_der: Vec<u8>) -> Self {
+    /// A config for `addr` with this certificate and key, and the checks of an HTTP/2 server
+    /// with `checks`.
+    pub fn new(
+        addr: SocketAddr,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        checks: SbiServerConfig,
+    ) -> Self {
         Self {
             addr,
             cert_der,
             key_der,
-            max_request_body_size: crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE,
+            checks,
         }
-    }
-
-    /// The same config with a body cap of `bytes` (#2483).
-    pub fn with_max_request_body_size(mut self, bytes: usize) -> Self {
-        self.max_request_body_size = bytes;
-        self
     }
 }
 
@@ -104,6 +103,11 @@ impl Http3LoopbackServer {
         config: Http3ServerConfig,
         handler: H,
     ) -> SbiResult<Self> {
+        if config.checks.verify_client {
+            return Err(SbiError::TlsError(
+                "the HTTP/3 server does not verify client certificates".into(),
+            ));
+        }
         let cert = rustls::pki_types::CertificateDer::from(config.cert_der);
         let key = rustls::pki_types::PrivateKeyDer::try_from(config.key_der)
             .map_err(|e| SbiError::TlsError(format!("invalid private key DER: {e}")))?;
@@ -127,14 +131,17 @@ impl Http3LoopbackServer {
         let local_addr = endpoint.local_addr()?;
 
         let handler = Arc::new(handler);
-        let max_body = config.max_request_body_size;
+        let checks = Arc::new(Checks {
+            oauth: OAuthVerifier::from_config(&config.checks),
+            max_body: config.checks.max_request_body_size,
+        });
         let accept_endpoint = endpoint.clone();
         tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
-                let handler = Arc::clone(&handler);
+                let (handler, checks) = (Arc::clone(&handler), Arc::clone(&checks));
                 tokio::spawn(async move {
                     if let Ok(connection) = incoming.await {
-                        serve_connection(connection, handler, max_body).await;
+                        serve_connection(connection, handler, checks).await;
                     }
                 });
             }
@@ -158,12 +165,18 @@ impl Http3LoopbackServer {
     }
 }
 
+/// What is checked of each request before the handler gets it.
+struct Checks {
+    oauth: Option<OAuthVerifier>,
+    max_body: usize,
+}
+
 /// Serve one QUIC connection: resolve HTTP/3 request streams and dispatch
 /// each to the handler on its own task (streams multiplex like HTTP/2).
 async fn serve_connection<H: SbiRequestHandler>(
     connection: quinn::Connection,
     handler: Arc<H>,
-    max_body: usize,
+    checks: Arc<Checks>,
 ) {
     // #2321: the QUIC peer, for `SbiRequest::peer_addr`.
     let peer = connection.remote_address();
@@ -175,10 +188,10 @@ async fn serve_connection<H: SbiRequestHandler>(
     loop {
         match h3_conn.accept().await {
             Ok(Some(resolver)) => {
-                let handler = Arc::clone(&handler);
+                let (handler, checks) = (Arc::clone(&handler), Arc::clone(&checks));
                 tokio::spawn(async move {
                     if let Ok((request, stream)) = resolver.resolve_request().await {
-                        let _ = serve_request(request, stream, handler, peer, max_body).await;
+                        let _ = serve_request(request, stream, handler, peer, &checks).await;
                     }
                 });
             }
@@ -196,7 +209,7 @@ async fn serve_request<H, S>(
     mut stream: h3::server::RequestStream<S, Bytes>,
     handler: Arc<H>,
     peer: SocketAddr,
-    max_body: usize,
+    checks: &Checks,
 ) -> SbiResult<()>
 where
     H: SbiRequestHandler,
@@ -238,6 +251,11 @@ where
         }
     }
 
+    if let Some(refusal) = crate::server::content_coding_refusal(&http) {
+        return send_sbi_response(&mut stream, refusal).await;
+    }
+
+    let max_body = checks.max_body;
     let mut body = BytesMut::new();
     while let Some(mut chunk) = stream
         .recv_data()
@@ -279,7 +297,7 @@ where
         parts.uri.path().to_string(),
     );
     header.decompose_received();
-    let sbi_request = SbiRequest {
+    let mut sbi_request = SbiRequest {
         header,
         http,
         correlation_id,
@@ -287,22 +305,24 @@ where
         // evaluation doc); rustls exposes one, but SEPP-over-HTTP/3 has no
         // spec basis yet.
         tls_exporter_secret: None,
-        // Both are identities THIS PROCESS verified (see `SbiRequest`), and the
-        // HTTP/3 listener verifies neither: its rustls config is built
-        // `with_no_client_auth()`, so there is no peer certificate to read an NF
-        // Instance ID from, and it carries no OAuth2 verifier, so no token `sub`
-        // is ever attested. `None` is therefore the only truthful value; the
-        // HTTP/2 server fills them from mTLS and `OAuth2Verifier::authorize`.
+        // The HTTP/3 listener asks for no client certificate, so none is verified.
         peer_cert_nf_instance_id: None,
         peer_cert_nf_types: Vec::new(),
         peer_cert_present: false,
         peer_cert_uri_sans: Vec::new(),
         peer_cert_dns_sans: Vec::new(),
         peer_cert_der: None,
+        // Set by `OAuthVerifier::admit` below, when a token is required.
         oauth2_subject: None,
         oauth2_scope: None,
         peer_addr: Some(peer),
     };
+
+    if let Some(verifier) = &checks.oauth {
+        if let Err(refusal) = verifier.admit(&mut sbi_request).await {
+            return send_sbi_response(&mut stream, refusal).await;
+        }
+    }
 
     // As the HTTP/2 server: the requests the handler sends inherit both.
     let sbi_response = crate::message_priority::in_trace(
@@ -416,7 +436,7 @@ impl Http3Client {
     /// `SendRequest` handle and opens its own request stream on the shared
     /// QUIC connection.
     pub async fn get_raw(&self, path: &str) -> SbiResult<(u16, HashMap<String, String>, Bytes)> {
-        self.request_raw(http::Method::GET, path, None).await
+        self.request_raw(http::Method::GET, path, &[], None).await
     }
 
     /// Issue a POST of `body` (with `content_type`) and return the raw response,
@@ -427,7 +447,8 @@ impl Http3Client {
         content_type: &str,
         body: Bytes,
     ) -> SbiResult<(u16, HashMap<String, String>, Bytes)> {
-        self.request_raw(http::Method::POST, path, Some((content_type, body)))
+        let headers = [("content-type", content_type)];
+        self.request_raw(http::Method::POST, path, &headers, Some(body))
             .await
     }
 
@@ -435,12 +456,13 @@ impl Http3Client {
         &self,
         method: http::Method,
         path: &str,
-        body: Option<(&str, Bytes)>,
+        headers: &[(&str, &str)],
+        body: Option<Bytes>,
     ) -> SbiResult<(u16, HashMap<String, String>, Bytes)> {
         let uri = format!("https://{}{}", self.authority, path);
         let mut builder = http::Request::builder().method(method).uri(&uri);
-        if let Some((content_type, _)) = &body {
-            builder = builder.header(http::header::CONTENT_TYPE, *content_type);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
         }
         let request = builder.body(()).map_err(|e| {
             // #2576: never the path.
@@ -462,7 +484,7 @@ impl Http3Client {
         // then stop reading, so a failure to send the rest is kept and returned
         // only if no response arrives.
         let mut send_failure = None;
-        if let Some((_, data)) = body {
+        if let Some(data) = body {
             if let Err(e) = stream.send_data(data).await {
                 send_failure = Some(SbiError::SentButFailed(format!("h3 send_data: {e}")));
             }
@@ -567,12 +589,136 @@ mod tests {
                 SocketAddr::from(([127, 0, 0, 1], 0)),
                 cert_der.clone(),
                 key_der,
+                SbiServerConfig::default(),
             ),
             handler,
         )
         .await
         .expect("http3 server");
         (server, cert_der)
+    }
+
+    /// #3500, #2927: the same requests get the same answers from both servers: with no token, with
+    /// one for another producer or service, or without the scope of the resource, with a good
+    /// one, to a callback, and with a content coding.
+    #[tokio::test]
+    async fn both_servers_make_the_same_checks_3500() {
+        use crate::test_support::oauth2::{es256_access_token, jwks_for};
+        let whose = |request: SbiRequest| async move {
+            let subject = request.oauth2_subject.unwrap_or_default();
+            let scope = request.oauth2_scope.unwrap_or_default();
+            SbiResponse::ok().with_body(format!("{subject}|{scope}"), "text/plain")
+        };
+        let sk = p256::ecdsa::SigningKey::from_slice(&[9u8; 32]).expect("a key");
+        let mut checks = SbiServerConfig::default()
+            .with_expected_audience("UDM")
+            .with_oauth2_resource_scopes(|_, uri| uri.contains("/am-data").then_some("nudm-sdm:am"))
+            .with_oauth2_callback_exemption(crate::callback_auth::OAuth2CallbackExemption::new(
+                "POST",
+                "/nx-callback/v1/dereg-notify/{token}",
+                |callback| callback.token == "0123456789abcdef0123456789abcdef",
+            ));
+        checks.require_oauth2 = true;
+        checks.oauth2_jwks = Some(jwks_for(&sk, "k"));
+
+        let (listener, addr) = crate::test_support::bound_listener().into_parts();
+        let mut config = checks.clone();
+        config.addr = addr;
+        let h2_server = crate::server::SbiServer::on_listener(config, listener);
+        h2_server.start(whose).await.expect("HTTP/2 server");
+        let h2 = SbiClient::with_host_port("127.0.0.1", addr.port());
+        let (cert_der, key_der) = self_signed();
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let config = Http3ServerConfig::new(any, cert_der.clone(), key_der, checks);
+        let h3_server = Http3LoopbackServer::start(config, whose)
+            .await
+            .expect("HTTP/3 server");
+        let h3 = Http3Client::connect(h3_server.local_addr(), &cert_der)
+            .await
+            .expect("connect");
+
+        let token =
+            |aud: &str, scope: &str| format!("Bearer {}", es256_access_token(&sk, "k", aud, scope));
+        let good = token("UDM", "nudm-sdm");
+        let read = "/nudm-sdm/v1/x";
+        let callback = |last: char| {
+            format!("/nx-callback/v1/dereg-notify/0123456789abcdef0123456789abcde{last}")
+        };
+        for (path, token, coding, status) in [
+            (read.to_string(), None, None, 401),
+            (
+                read.to_string(),
+                Some("Bearer a.b.c".to_string()),
+                None,
+                401,
+            ),
+            (read.to_string(), Some(token("AMF", "nudm-sdm")), None, 403),
+            (read.to_string(), Some(token("UDM", "nudm-uecm")), None, 403),
+            (format!("{read}/am-data"), Some(good.clone()), None, 403),
+            (
+                format!("{read}/am-data"),
+                Some(token("UDM", "nudm-sdm nudm-sdm:am")),
+                None,
+                200,
+            ),
+            (read.to_string(), Some(good.clone()), None, 200),
+            (read.to_string(), Some(good.clone()), Some("identity"), 200),
+            (read.to_string(), Some(good.clone()), Some("gzip"), 415),
+            (callback('f'), None, None, 200),
+            (callback('0'), None, None, 401),
+        ] {
+            let mut headers = vec![("content-type", "application/json")];
+            headers.extend(token.as_deref().map(|token| ("authorization", token)));
+            headers.extend(coding.map(|coding| ("content-encoding", coding)));
+            let mut request = SbiRequest::post(&path).with_body("{}", "application/json");
+            for (name, value) in &headers {
+                request = request.with_header(*name, *value);
+            }
+            let of_h2 = h2.send_request(request).await.expect("HTTP/2 answer");
+            let (h3_status, h3_headers, h3_body) = h3
+                .request_raw(http::Method::POST, &path, &headers, Some(Bytes::from("{}")))
+                .await
+                .expect("HTTP/3 answer");
+            assert_eq!(
+                (of_h2.status, h3_status),
+                (status, status),
+                "{path} {token:?}"
+            );
+            for name in ["www-authenticate", "accept-encoding", "content-type"] {
+                assert_eq!(
+                    of_h2.http.get_header(name),
+                    h3_headers.get(name),
+                    "{path} {name}"
+                );
+            }
+            let body = String::from_utf8_lossy(&h3_body).to_string();
+            assert_eq!(of_h2.http.content.unwrap_or_default(), body, "{path}");
+            let is_a_callback = path.contains("callback");
+            if status == 200 && !is_a_callback {
+                assert!(body.starts_with("consumer|nudm-sdm"), "{body}");
+            }
+            if status == 415 {
+                assert_eq!(
+                    h3_headers.get("accept-encoding").map(String::as_str),
+                    Some("identity")
+                );
+            }
+        }
+        h3.close().await;
+        h3_server.stop().await;
+        h2_server.stop().await.expect("stop");
+    }
+
+    /// #3500: it asks for no client certificate, so it does not start where one is needed.
+    #[tokio::test]
+    async fn it_does_not_start_where_a_client_certificate_is_checked_3500() {
+        let (cert_der, key_der) = self_signed();
+        let mut checks = SbiServerConfig::default();
+        checks.verify_client = true;
+        let any = SocketAddr::from(([127, 0, 0, 1], 0));
+        let config = Http3ServerConfig::new(any, cert_der, key_der, checks);
+        let started = Http3LoopbackServer::start(config, counting_handler).await;
+        assert!(matches!(started, Err(SbiError::TlsError(_))));
     }
 
     static SEEN_1939: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -796,8 +942,7 @@ mod tests {
         Box::pin(async move { SbiResponse::ok() })
     }
 
-    /// An HTTP/3 server on `max_body` bytes (`None`: [`Http3ServerConfig::new`]'s
-    /// default) serving `handler`.
+    /// An HTTP/3 server on `max_body` bytes (`None`: that of [`SbiServerConfig::default`]) serving `handler`.
     async fn start_http3_capped(
         max_body: Option<usize>,
         handler: fn(
@@ -806,14 +951,16 @@ mod tests {
             -> std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + Send>>,
     ) -> (Http3LoopbackServer, Http3Client) {
         let (cert_der, key_der) = self_signed();
-        let mut config = Http3ServerConfig::new(
+        let mut checks = SbiServerConfig::default();
+        if let Some(bytes) = max_body {
+            checks = checks.with_max_request_body_size(bytes);
+        }
+        let config = Http3ServerConfig::new(
             SocketAddr::from(([127, 0, 0, 1], 0)),
             cert_der.clone(),
             key_der,
+            checks,
         );
-        if let Some(bytes) = max_body {
-            config = config.with_max_request_body_size(bytes);
-        }
         let server = Http3LoopbackServer::start(config, handler)
             .await
             .expect("http3 server");
@@ -887,11 +1034,6 @@ mod tests {
         client.close().await;
         server.stop().await;
 
-        assert_eq!(
-            Http3ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), vec![], vec![])
-                .max_request_body_size,
-            crate::server::DEFAULT_MAX_REQUEST_BODY_SIZE
-        );
         let (server, client) = start_http3_capped(None, counting_post_handler_2483).await;
         assert_eq!(
             post_len_2483(&client, 65).await,

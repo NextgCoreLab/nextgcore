@@ -1,0 +1,69 @@
+-- The NG Removal procedure, which Release 18 added. See PROVENANCE.md.
+
+NGAP-NG-Removal {
+itu-t (0) identified-organization (4) etsi (0) mobileDomain (0)
+ngran-Access (22) modules (3) ngap (1) version1 (1) ngap-PDU-Contents (1) ngRemoval (1) }
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+IMPORTS
+
+	AMFName,
+	Cause,
+	CriticalityDiagnostics,
+	Extended-AMFName,
+	GlobalRANNodeID
+FROM NGAP-IEs
+
+	ProtocolIE-Container{},
+	NGAP-PROTOCOL-IES
+FROM NGAP-Containers
+
+	ProcedureCode
+FROM NGAP-CommonDataTypes
+
+	id-AMFName,
+	id-Cause,
+	id-CriticalityDiagnostics,
+	id-Extended-AMFName,
+	id-GlobalRANNodeID
+FROM NGAP-Constants;
+
+id-NGRemoval		ProcedureCode ::= 81
+
+NGRemovalRequest ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {NGRemovalRequestIEs} },
+	...
+}
+
+NGRemovalRequestIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-GlobalRANNodeID				CRITICALITY reject	TYPE GlobalRANNodeID			PRESENCE mandatory	},
+	...
+}
+
+NGRemovalResponse ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {NGRemovalResponseIEs} },
+	...
+}
+
+NGRemovalResponseIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-AMFName						CRITICALITY reject	TYPE AMFName					PRESENCE mandatory	}|
+	{ ID id-CriticalityDiagnostics		CRITICALITY ignore	TYPE CriticalityDiagnostics		PRESENCE optional	}|
+	{ ID id-Extended-AMFName			CRITICALITY ignore	TYPE Extended-AMFName			PRESENCE optional	},
+	...
+}
+
+NGRemovalFailure ::= SEQUENCE {
+	protocolIEs		ProtocolIE-Container		{ {NGRemovalFailureIEs} },
+	...
+}
+
+NGRemovalFailureIEs NGAP-PROTOCOL-IES ::= {
+	{ ID id-Cause						CRITICALITY ignore	TYPE Cause						PRESENCE mandatory	}|
+	{ ID id-CriticalityDiagnostics		CRITICALITY ignore	TYPE CriticalityDiagnostics		PRESENCE optional	},
+	...
+}
+
+END

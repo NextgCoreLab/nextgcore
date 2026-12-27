@@ -179,6 +179,9 @@ pub struct PccDecisions {
     pub online: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chf_address: Option<String>,
+    /// `secondaryChfAddress`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_chf_address: Option<String>,
     /// #2737: there was a CHF for the session when it was established, so its traffic is
     /// counted by charging key.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -254,8 +257,12 @@ impl PccDecisions {
         self.offline = self.offline.or(flag("offline"));
         self.online = self.online.or(flag("online"));
         if self.chf_address.is_none() {
-            let address = json["chargingInfo"]["primaryChfAddress"].as_str();
-            self.chf_address = address.filter(|a| !a.is_empty()).map(str::to_string);
+            let address = |name: &str| {
+                let address = json["chargingInfo"][name].as_str();
+                address.filter(|a| !a.is_empty()).map(str::to_string)
+            };
+            self.chf_address = address("primaryChfAddress");
+            self.second_chf_address = address("secondaryChfAddress");
         }
         let mut triggers = self.policy_ctrl_req_triggers.iter();
         if !triggers.any(|t| t == "RE_TIMEOUT") {

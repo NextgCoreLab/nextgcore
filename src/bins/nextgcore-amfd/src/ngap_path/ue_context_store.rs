@@ -80,8 +80,8 @@
 use super::ue_context_writer::UeContextWriter;
 use super::{NgapServer, SessionSmf, UeNasContext};
 use crate::context::{
-    AssignedEbi, Bitrate, GmmCapability, Guti5gs, NrCgi, PlmnId, PolicyAssociation, SNssai, Tai5gs,
-    UeNetworkCapability, UeSecurityCapability,
+    AssignedEbi, Bitrate, GmmCapability, Guti5gs, NgranCgi, PlmnId, PolicyAssociation, SNssai,
+    Tai5gs, UeNetworkCapability, UeSecurityCapability,
 };
 use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Bson, DateTime, Document};
 use nextgcore_dbi::mongodb::options::{FindOneOptions, ReplaceOptions};
@@ -190,7 +190,7 @@ pub struct StoredUeContext {
     pub home_plmn_id: PlmnId,
     pub guti: Guti5gs,
     pub tai: Tai5gs,
-    pub cgi: NrCgi,
+    pub cgi: NgranCgi,
     /// When `tai`/`cgi` were acquired (`AmfUe::ue_location_timestamp`, seconds; 0 =
     /// unknown). Defaulted, so a record an AMF without the field wrote still reads,
     /// with the age unknown (nextgsim#488).
