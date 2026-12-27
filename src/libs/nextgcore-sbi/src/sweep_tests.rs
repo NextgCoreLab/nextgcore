@@ -676,7 +676,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "nextgcore-smfd/src/main.rs",
-        "spawn_release_side_effects_with",
+        "spawn_release_side_effects",
         1,
         PROCEDURE,
     ),
