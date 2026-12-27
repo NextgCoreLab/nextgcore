@@ -78,6 +78,17 @@ pub(super) async fn ends(reference: &str, state: &str) -> u16 {
     handle_sm_context_update(reference, &update).await.status
 }
 
+/// The target has no resources for the session.
+async fn refuse(reference: &str) {
+    let body = json!({
+        "n2SmInfoType": "HANDOVER_RES_ALLOC_FAIL",
+        "n2SmInfo": { "contentId": "n2SmInfo" },
+    });
+    let update = ho_update(reference, body, Some(vec![]));
+    let resp = handle_sm_context_update(reference, &update).await;
+    assert_eq!(resp.status, 403);
+}
+
 /// The rule IDs in the IEs `ie` (grouped, with the ID first) of a modification.
 fn ids(body: &[u8], ie: u16) -> Vec<u16> {
     let (mut at, mut found) = (body, vec![]);
@@ -226,8 +237,17 @@ async fn a_cancelled_way_back_leaves_the_session_in_eps_3698() {
     };
     let before = state();
     let new = json!({ "smContextStatusUri": "http://127.0.0.1:9/new" });
-    for state_at_end in ["CANCELLED", "COMPLETED"] {
+    for (is_refused, state_at_end) in [
+        (false, "CANCELLED"),
+        (true, "CANCELLED"),
+        (true, "COMPLETED"),
+    ] {
         stand_in.clear_seen();
+        if is_refused {
+            // Then the MME asks for another cell.
+            assert_eq!(prepare(supi, &octets, new.clone()).await.status, 201);
+            refuse(&reference).await;
+        }
         let resp = prepare(supi, &octets, new.clone()).await;
         assert_eq!(resp.status, 201);
         // The answer binds it to the AMF that asked.
@@ -238,7 +258,11 @@ async fn a_cancelled_way_back_leaves_the_session_in_eps_3698() {
         let bodies = stand_in.modification_bodies();
         assert_eq!((bodies.len(), ids(&bodies[0], CREATE_PDR)), (1, vec![0x17]));
         let taken = [(qfi, false), (7, false)];
-        assert_eq!(acknowledge(&reference, GNB, &taken).await, [5, 7]);
+        if (is_refused, state_at_end) == (true, "CANCELLED") {
+            refuse(&reference).await;
+        } else {
+            assert_eq!(acknowledge(&reference, GNB, &taken).await, [5, 7]);
+        }
         stand_in.clear_seen();
         assert_eq!(ends(&reference, state_at_end).await, 200);
         let bodies = stand_in.modification_bodies();
@@ -283,7 +307,7 @@ async fn a_flow_without_an_eps_bearer_does_not_come_back_3698() {
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _seeded = crate::context::SeededState::track();
     let _rules = pcc_sdf::EnforcementForTest::on();
-    let _stand_in = stand_in::associated_upf().await;
+    let stand_in = stand_in::associated_upf().await;
     nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     smf_context_init(64, 256, 512);
     eps_iwk::set_for_test(true);
@@ -310,10 +334,17 @@ async fn a_flow_without_an_eps_bearer_does_not_come_back_3698() {
     let qfi = contexts_of(supi)[0].1.qfi;
     let (octets, teid) = connection(&reference);
     sgw.modify(teid, (0x3698, Ipv4Addr::LOCALHOST)).await;
-    let resp = prepare(supi, &octets, json!({})).await;
+    let forward = json!({ "indirectForwardingFlag": true });
+    let resp = prepare(supi, &octets, forward).await;
     let offered = test_view::setup_request(&resp.http.parts[0].data).qfis();
     assert_eq!(offered, [qfi]);
-    assert_eq!(acknowledge(&reference, GNB, &[(qfi, false)]).await, [5]);
+    stand_in.clear_seen();
+    assert_eq!(acknowledge(&reference, GNB, &[(qfi, true)]).await, [5]);
+    // The forwarded packets of bearer 5 are marked with the QFI (TS 29.244 §8.2.89).
+    let bodies = stand_in.modification_bodies();
+    assert_eq!(ids(&bodies[0], CREATE_PDR), [0x55]);
+    assert_ne!(qfi, 5);
+    assert!(bodies[0].windows(5).any(|w| w == [0, 124, 0, 1, qfi]));
     assert_eq!(flows(), 1, "the move can still be cancelled");
     assert_eq!(ends(&reference, "COMPLETED").await, 200);
     until("the flow has ended", || flows() == 0).await;
@@ -323,8 +354,7 @@ async fn a_flow_without_an_eps_bearer_does_not_come_back_3698() {
 }
 
 /// A PDN connection that began in EPS: a repeated preparation has the SM context and the tunnel of
-/// the first one. After its time in 5GS it goes to EPS and back like any other. The indirect
-/// forwarding has the QFI of the flow, under the bearer's rule ID.
+/// the first one, also after a refusal. After its time in 5GS it goes to EPS and back like any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pdn_connection_goes_to_5gs_more_than_once_3698() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
@@ -363,6 +393,9 @@ async fn a_pdn_connection_goes_to_5gs_more_than_once_3698() {
         references.push(body_of(&resp)["smContextRef"].as_str().unwrap().to_string());
         let n2 = test_view::setup_request(&resp.http.parts[0].data);
         references.push(format!("{:x}", n2.ul.teid));
+        if references.len() == 2 {
+            refuse(&references[0]).await;
+        }
     }
     assert_eq!(references[..2], references[2..]);
     assert_eq!(stand_in.modification_bodies().len(), 1, "one uplink tunnel");
@@ -383,7 +416,8 @@ async fn a_pdn_connection_goes_to_5gs_more_than_once_3698() {
     stand_in.clear_seen();
     let qfi = contexts_of(&supi)[0].1.qfi;
     assert_eq!(acknowledge(&reference, GNB, &[(qfi, true)]).await, [5]);
-    assert_eq!(ids(&stand_in.modification_bodies()[0], CREATE_PDR), [0x55]);
+    let bodies = stand_in.modification_bodies();
+    assert_eq!(ids(&bodies[0], CREATE_PDR), [0x55]);
     assert_eq!(ends(&reference, "COMPLETED").await, 200);
     let (now, _) = sess();
     assert_eq!((now.id, now.ipv4_addr), (first.id, first.ipv4_addr));
@@ -437,6 +471,12 @@ async fn a_moved_session_ends_with_its_sgw_3701() {
 
         sgw.modify(teid, SGW_U).await;
         let held = in_use();
+        if collides {
+            // The UE has a record from an earlier attach too.
+            let ctx = smf_self();
+            let imsi = [0x09, 0x91, 0x07, 0, 0, 0x54, 0x23, 0xf1];
+            ctx.read().unwrap().ue_add_by_imsi(&imsi).unwrap();
+        }
         if collides {
             // The UPF is slow: the new connection does not wait for the end of the old one.
             stand_in.delay_deletions(1_000);

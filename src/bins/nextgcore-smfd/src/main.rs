@@ -9220,7 +9220,7 @@ fn handover_preparing_response(sm_context_ref: &str, required: Option<&[u8]>) ->
 /// (`HANDOVER_PREP_FAIL`) carrying the target's cause. The session's preparation is
 /// dropped; its user plane stays as it is.
 fn handover_allocation_failed_response(sm_context_ref: &str, alloc_fail: &[u8]) -> SbiResponse {
-    let Some(mut sess) = smf_self()
+    let Some(sess) = smf_self()
         .read()
         .ok()
         .and_then(|ctx| ctx.sess_find_by_sm_context_ref(sm_context_ref))
@@ -9244,9 +9244,8 @@ fn handover_allocation_failed_response(sm_context_ref: &str, alloc_fail: &[u8]) 
             );
         }
     };
-    sess.handover = context::HandoverInfo::default();
     if let Ok(ctx) = smf_self().read() {
-        ctx.sess_modify(sess.id, |s| s.handover = context::HandoverInfo::default());
+        ctx.sess_modify(sess.id, |s| s.handover.refuse());
     }
     log::warn!(
         "SM Context Update (HANDOVER_RES_ALLOC_FAIL) for ref={sm_context_ref}: the target \

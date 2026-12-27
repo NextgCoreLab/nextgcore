@@ -970,6 +970,22 @@ impl HandoverInfo {
     pub fn creates_sm_context(&self) -> bool {
         self.eps_to_5gs && self.amf_before.is_none()
     }
+
+    /// The target has refused the session. For a move from EPS this keeps what is installed, for
+    /// the cancellation or the next preparation.
+    pub fn refuse(&mut self) {
+        let refused = std::mem::take(self);
+        if refused.eps_to_5gs {
+            *self = Self {
+                eps_to_5gs: true,
+                n3_ul_pdr_id: refused.n3_ul_pdr_id,
+                forwarding_ids: refused.forwarding_ids,
+                dedicated_ebis: refused.dedicated_ebis,
+                amf_before: refused.amf_before,
+                ..Self::default()
+            };
+        }
+    }
 }
 
 /// The AMF that an SM context is bound to, and where it is told of the context's end.
