@@ -150,6 +150,17 @@ mme:
 
 **Security.** SBc-AP has no application-layer authentication. Run it on a private network, or under TS 33.210 network domain security (NDS/IP, IPsec), as for S1-MME. The `cbc` allowlist keeps unconfigured peers off; it is not authentication. The Helm chart, the k8s manifests and the compose files publish no port for it (no `ports:` or NodePort for 29168).
 
+## A UE from 5GS
+
+With N26 on, an idle UE that comes from 5GS keeps its PDU sessions as PDN connections (TS 23.502 §4.11.1.3.2, #3703).
+
+- `mmed` creates each PDN connection at the SGW-C, with all its bearers and the F-TEIDs of the PDN GW that the AMF gave.
+- The TRACKING AREA UPDATE ACCEPT waits for the SGW-C, at most 10 s after the request. It names the bearers that have a user plane.
+- A PDN connection that the SGW-C refuses, does not answer in time, or that has no F-TEID of its PDN GW is given up. An answer that comes later is deleted at the gateways. The UE sets the connection up again.
+- Update `sgwcd` before `mmed`: an older `sgwcd` takes the request for a new PDN connection.
+
 ## Not supported
+
+- **A handover from 5GS (#3706).** The Forward Relocation Request of an AMF is answered "Relocation failure", and the UE stays in 5GS. An idle UE moves, and so does a UE that goes from EPS to 5GS by a handover.
 
 - **SBc-AP: the Warning Indications (#1071).** Write-Replace Warning Indication and Stop Warning Indication (TS 29.168 §4.3.3C / §4.3.3D, "if supported by the MME") are not sent; the CBC's "send indication" flags are accepted and not acted on. The Extended Repetition Period is clamped to the S1AP Repetition Period range (4095 s).

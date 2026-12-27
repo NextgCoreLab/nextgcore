@@ -142,7 +142,7 @@ pub(crate) fn tell_pgw(sess: &SgwcSess, mme: (SocketAddr, u32, u32)) {
     // Before the request goes out: the answer can be faster than this thread.
     gtp_path::register_pending_s5c(seq, sess.id, continuation);
     if let Err(e) = server.send_request(pgw, &msg, sess.id) {
-        log::error!("S5/S8 Modify Bearer Request to {pgw}: {e}");
+        log::error!("S5/S8 Modify Bearer Request of session {}: {e}", sess.id);
         if gtp_path::take_pending_s5c(seq).is_some() {
             failed(
                 gtp_cause::REMOTE_PEER_NOT_RESPONDING,

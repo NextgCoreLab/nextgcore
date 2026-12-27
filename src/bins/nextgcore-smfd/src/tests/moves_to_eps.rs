@@ -412,7 +412,7 @@ async fn an_amf_without_the_ue_does_not_hold_the_end_in_eps_3700() {
         let started = std::time::Instant::now();
         sgw.delete(teid).await;
         assert!(started.elapsed() < Duration::from_secs(2));
-        // Two requests of at most 3 s each.
+        // Two requests, connected at once: at most 3 s each for the answer.
         drain_release_side_effects(Duration::from_secs(9)).await;
         assert_eq!(RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst), 0);
         assert!(contexts_of(&supi).is_empty());
