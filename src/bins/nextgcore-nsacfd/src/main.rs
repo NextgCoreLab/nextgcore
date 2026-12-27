@@ -1010,6 +1010,33 @@ struct AcuOperationItem {
     /// see [`primary`]. Read as it is, so that no value of it fails a request.
     #[serde(default)]
     local_max_number: Option<serde_json::Value>,
+    /// The UE had this S-NSSAI in another NSAC service area (#3008).
+    #[serde(default)]
+    ue_reg_ind: Option<bool>,
+    /// Roaming information elements. Parsed and logged so a roaming request
+    /// round-trips and is diagnosable; they do not yet drive per-PLMN quota
+    /// selection — see the spec's Ceilings.
+    #[serde(default)]
+    plmn_id: Option<serde_json::Value>,
+    #[serde(default)]
+    plmn_id_nid: Option<serde_json::Value>,
+    #[serde(default)]
+    serving_plmn_id: Option<serde_json::Value>,
+    #[serde(default)]
+    nsac_mode: Option<String>,
+    #[serde(default)]
+    number_exceed_info: Option<serde_json::Value>,
+}
+
+impl AcuOperationItem {
+    /// Whether this operation carries any roaming IE, for the log line.
+    fn has_roaming_info(&self) -> bool {
+        self.plmn_id.is_some()
+            || self.plmn_id_nid.is_some()
+            || self.serving_plmn_id.is_some()
+            || self.nsac_mode.is_some()
+            || self.number_exceed_info.is_some()
+    }
 }
 
 /// UeACRequestInfo (TS 29.536 §6.1.6.2.9): a SUPI + its operation list.
@@ -1029,21 +1056,6 @@ struct UeACRequestInfo {
     /// and deregistered on its first release.
     #[serde(default)]
     additional_an_type: Option<String>,
-    /// Roaming information elements (TS 29.536 Table 6.1.6.2.9-1). Parsed and
-    /// logged so a roaming request round-trips and is diagnosable; they do not yet
-    /// drive per-PLMN quota selection — see the spec's Ceilings.
-    #[serde(default)]
-    plmn_id: Option<serde_json::Value>,
-    #[serde(default)]
-    plmn_id_nid: Option<serde_json::Value>,
-    #[serde(default)]
-    ue_reg_ind: Option<bool>,
-    #[serde(default)]
-    serving_plmn_id: Option<serde_json::Value>,
-    #[serde(default)]
-    nsac_mode: Option<String>,
-    #[serde(default)]
-    number_exceed_info: Option<serde_json::Value>,
     acu_operation_list: Vec<AcuOperationItem>,
 }
 
@@ -1094,16 +1106,6 @@ impl UeACRequestInfo {
 
     fn release_set(&self) -> AccessSet {
         release_set(self.an_type.as_deref(), self.additional_an_type.as_deref())
-    }
-
-    /// Whether this request carries any roaming IE, for the log line.
-    fn has_roaming_info(&self) -> bool {
-        self.plmn_id.is_some()
-            || self.plmn_id_nid.is_some()
-            || self.ue_reg_ind.is_some()
-            || self.serving_plmn_id.is_some()
-            || self.nsac_mode.is_some()
-            || self.number_exceed_info.is_some()
     }
 }
 
@@ -1547,28 +1549,31 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
             nf_id: &req.nf_id,
             supi: &info.supi,
             accesses,
-            registered: info.ue_reg_ind == Some(true),
+            registered: false,
         };
         let leaving = moved::Ue {
             accesses: info.release_set(),
             ..ue
         };
-        if info.has_roaming_info() {
-            log::debug!(
-                "[{}] UE AC carries roaming info: plmnId={:?} plmnIdNid={:?} ueRegInd={:?} \
-                 servingPlmnId={:?} nsacMode={:?} numberExceedInfo={:?}",
-                info.supi,
-                info.plmn_id,
-                info.plmn_id_nid,
-                info.ue_reg_ind,
-                info.serving_plmn_id,
-                info.nsac_mode,
-                info.number_exceed_info
-            );
-        }
         for op in &info.acu_operation_list {
             total_ops += 1;
             let s_nssai = &op.snssai.0;
+            let ue = moved::Ue {
+                registered: op.ue_reg_ind == Some(true),
+                ..ue
+            };
+            if op.has_roaming_info() {
+                log::debug!(
+                    "[{}] UE AC carries roaming info: plmnId={:?} plmnIdNid={:?} \
+                     servingPlmnId={:?} nsacMode={:?} numberExceedInfo={:?}",
+                    info.supi,
+                    op.plmn_id,
+                    op.plmn_id_nid,
+                    op.serving_plmn_id,
+                    op.nsac_mode,
+                    op.number_exceed_info
+                );
+            }
             log::debug!(
                 "[{}] UE AC {} S-NSSAI[SST:{} SD:{:?}] access={}",
                 info.supi,
@@ -5643,20 +5648,23 @@ nsacf:
                     "supi": "imsi-88",
                     "anType": "3GPP_ACCESS",
                     "additionalAnType": "NON_3GPP_ACCESS",
-                    "plmnId": {"mcc": "262", "mnc": "01"},
-                    "plmnIdNid": {"mcc": "262", "mnc": "01", "nid": "000000000000000000000000000000000"},
-                    "ueRegInd": true,
-                    "servingPlmnId": {"mcc": "310", "mnc": "260"},
-                    "nsacMode": "NSAC_MODE_1",
-                    "numberExceedInfo": {"numberOfUEsExceed": false},
-                    "acuOperationList": [{"updateFlag": "INCREASE", "snssai": {"sst": 62}}]
+                    "acuOperationList": [{
+                        "updateFlag": "INCREASE",
+                        "snssai": {"sst": 62},
+                        "plmnId": {"mcc": "262", "mnc": "01"},
+                        "plmnIdNid": {"mcc": "262", "mnc": "01", "nid": "000000000000000000000000000000000"},
+                        "ueRegInd": true,
+                        "servingPlmnId": {"mcc": "310", "mnc": "260"},
+                        "nsacMode": "NSAC_MODE_1",
+                        "numberExceedInfo": {"numberOfUEsExceed": false}
+                    }]
                 }]}),
             )
             .await
             .expect("response");
         assert_eq!(
             resp.status, 204,
-            "a request carrying every Table 6.1.6.2.9-1 IE must be admitted"
+            "a request carrying every IE of Table 6.1.6.2.5-1 must be admitted"
         );
 
         // Positive proof the body was really applied rather than silently dropped:

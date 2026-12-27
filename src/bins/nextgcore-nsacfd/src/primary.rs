@@ -147,11 +147,8 @@ async fn more(
 }
 
 /// Ask the primary NSACF for a higher limit. `Ok(false)` when it has none to give.
-async fn ask(slice: &SNssai, counted: Counted, mut info: Value) -> Result<bool, Failure> {
-    // With this indication the primary NSACF may keep the UE itself, without a higher limit.
-    if let Some(info) = info.as_object_mut() {
-        info.remove("ueRegInd");
-    }
+async fn ask(slice: &SNssai, counted: Counted, info: Value) -> Result<bool, Failure> {
+    // Not as `MOVED`: the primary NSACF may then keep the UE itself, without a higher limit.
     match request(slice, counted, "INCREASE", info, own_id()).await? {
         Answered::Share { higher } => Ok(higher),
         Answered::NothingLeft => Ok(false),
@@ -266,7 +263,12 @@ pub fn note<T>(slice: &SNssai, counted: Counted, ended: &Result<T, Failure>, the
     }
 }
 
-/// One operation at the primary NSACF, for the UE or session of `info`. `nf_id` is the NF that
+/// The operation for a UE that had the slice in another area: an INCREASE with `ueRegInd`
+/// (TS 29.536 Table 6.1.6.2.5-1).
+pub const MOVED: &str = "INCREASE of a UE that moved";
+
+/// One operation at the primary NSACF, for the UE or session of `info`: a flag of TS 29.536
+/// §6.1.6.3.3, or [`MOVED`]. `nf_id` is the NF that
 /// has it. A limit in the answer is put in force.
 pub async fn request(
     slice: &SNssai,
@@ -282,8 +284,12 @@ pub async fn request(
     };
     let (resource, infos, admissions, number) = counted.names();
     // An NSACF that is not the primary one knows by the limit that it is asked as one.
-    info["acuOperationList"] =
-        json!([{ "updateFlag": flag, "snssai": slice.to_json(), HELD: held.limit }]);
+    let mut operation = json!({ "updateFlag": flag, "snssai": slice.to_json(), HELD: held.limit });
+    if flag == MOVED {
+        operation["updateFlag"] = json!("INCREASE");
+        operation["ueRegInd"] = json!(true);
+    }
+    info["acuOperationList"] = json!([operation]);
     let mut body = json!({
         infos: [info],
         "nfId": nf_id,

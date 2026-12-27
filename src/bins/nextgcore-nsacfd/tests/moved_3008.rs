@@ -57,9 +57,11 @@ fn last(link: &Link) -> (Value, Value, Value, Value) {
     let (_, agent, body) = link.requests().pop().unwrap();
     assert_eq!(agent, format!("NSACF-{A}"));
     let info = &body["ueACRequestInfo"][0];
-    let flag = info["acuOperationList"][0]["updateFlag"].clone();
+    assert_eq!(info["ueRegInd"], Value::Null, "it is of the operation");
+    let operation = &info["acuOperationList"][0];
+    let flag = operation["updateFlag"].clone();
     let (nf, access) = (body["nfId"].clone(), info["anType"].clone());
-    (flag, nf, access, info["ueRegInd"].clone())
+    (flag, nf, access, operation["ueRegInd"].clone())
 }
 
 fn sent(flag: &str, nf: &str, access: &str, indication: Value) -> (Value, Value, Value, Value) {
@@ -105,6 +107,32 @@ async fn a_ue_that_moves_gets_an_entry_at_the_primary_3008() {
         assert_eq!(room(&p).await, room_then, "{amf} {access}");
     }
     assert_eq!(a.moved(FIRST, "INCREASE", "m3", ON_3GPP).await, ADMITTED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_indication_is_of_one_operation_3008() {
+    let (p, link, a) = full_area("one-operation").await;
+    let before = link.requests().len();
+    let mut info = json!({
+        "supi": "m1",
+        "anType": ON_3GPP,
+        // Not a member of UeACRequestInfo.
+        "ueRegInd": true,
+        "acuOperationList": [{ "updateFlag": "INCREASE", "snssai": { "sst": 1 } }],
+    });
+    let send = |info: &Value| {
+        let body = json!({ "nfId": FIRST, "ueACRequestInfo": [info] });
+        let a = &a;
+        async move { a.post("/nnsacf-nsac/v1/slices/ues", &body).await.0 }
+    };
+    assert_eq!(send(&info).await, REFUSED);
+    for (_, _, body) in &link.requests()[before..] {
+        let operation = &body["ueACRequestInfo"][0]["acuOperationList"][0];
+        assert_eq!(operation["ueRegInd"], Value::Null);
+    }
+    info["acuOperationList"][0]["ueRegInd"] = json!(true);
+    assert_eq!(send(&info).await, ADMITTED);
+    assert_eq!(room(&p).await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
