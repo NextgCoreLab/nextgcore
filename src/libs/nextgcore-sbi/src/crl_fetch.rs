@@ -736,8 +736,13 @@ mod tests {
         assert!((490..=500).contains(&wait), "{wait}");
         assert!(take(60, 2000).is_err(), "it is older");
         assert_eq!(fetcher.changes(), 1);
-        assert_eq!(take(40, 1_000_000).unwrap(), MAX_AGE);
-        assert_eq!(fetcher.changes(), 2);
+        let later = || list(now - 40, now + 1_000_000);
+        let (first, mut same) = (later(), later());
+        same.der.clone_from(&first.der);
+        for list in [first, same] {
+            assert_eq!(fetcher.0.take(&wanted, list).unwrap(), MAX_AGE);
+            assert_eq!(fetcher.changes(), 2, "the same list is no change");
+        }
         assert!(take(30, 0).is_err(), "it has ended");
         let used = fetcher.lists(&[vec![1]]);
         assert_eq!(used[0].this_update.as_secs(), now - 40);
@@ -771,6 +776,36 @@ mod tests {
         assert_eq!(usable(few.to_vec()), few);
         let many = (0..9).map(|i| format!("http://a.example/{i}"));
         assert_eq!(usable(many.collect()).len(), MAX_POINTS_PER_CERTIFICATE);
+    }
+
+    /// RFC 5280 §4.2.1.13: a list for some reasons only, or of another issuer, does not
+    /// have every certificate that the CA revoked.
+    #[test]
+    fn a_distribution_point_has_the_whole_list_of_the_ca_3456() {
+        use x509_cert::der::{asn1::Ia5String, Encode};
+        use x509_cert::ext::pkix::crl::dp::{DistributionPoint, Reasons};
+        let names = |url: &str| {
+            let url = Ia5String::new(url).unwrap();
+            vec![GeneralName::UniformResourceIdentifier(url)]
+        };
+        let point = |url| DistributionPoint {
+            distribution_point: Some(DistributionPointName::FullName(names(url))),
+            reasons: None,
+            crl_issuer: None,
+        };
+        let mut some = point("http://a/some");
+        some.reasons = Some(Reasons::KeyCompromise.into());
+        let mut other = point("http://a/other");
+        other.crl_issuer = Some(names("http://another-ca"));
+        let points = CrlDistributionPoints(vec![some, other, point("http://a/whole")]);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(
+            &[2, 5, 29, 31],
+            points.to_der().unwrap(),
+        )];
+        let certificate = params.self_signed(&key).unwrap();
+        assert_eq!(distribution_points(certificate.der()), ["http://a/whole"]);
     }
 
     #[tokio::test]

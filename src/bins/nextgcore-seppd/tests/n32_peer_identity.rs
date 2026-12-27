@@ -3120,6 +3120,48 @@ async fn a_peer_is_checked_with_the_list_that_its_certificate_names_3456() {
     }
 }
 
+/// The real program with `--n32-crl-host` asks for the list that the certificate of a peer
+/// names, and does not say that nothing is checked. The option is enough for the lenient flag.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_option_makes_seppd_fetch_the_lists_3456() {
+    let lists = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = lists.local_addr().unwrap().to_string();
+    let ca = Pki::with_lists_at(format!("http://{host}/ca.crl"));
+    let (cert, key) = ca.issue(&["localhost", HOME]);
+    let port = free_port();
+    let log = ca.path("log");
+    let mut seppd = tokio::process::Command::new(env!("CARGO_BIN_EXE_nextgcore-seppd"))
+        .args(["-c", "/nonexistent/sepp.yaml", "--sbi-addr", "127.0.0.1"])
+        .args(["--sbi-port", &free_port().to_string(), "--sender", HOME])
+        .args(["--n32-addr", "127.0.0.1", "--n32-port", &port.to_string()])
+        .args(["--tls", "--tls-cert", &cert, "--tls-key", &key])
+        .args(["--n32-mtls-cacert", &ca.path("ca.crt")])
+        .args(["--n32-crl-host", &host])
+        .arg("--n32-allow-insecure-crl-failure")
+        .env("NEXTGCORE_SBI_PROFILE", "dev")
+        .env("SEPP_METRICS_PORT", "0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let dial = async {
+        loop {
+            Peer::of(&ca, &[A], port, &ca).try_negotiate(A).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let asked = tokio::select! {
+        _ = lists.accept() => true,
+        () = dial => false,
+        () = tokio::time::sleep(Duration::from_secs(30)) => false,
+    };
+    seppd.kill().await.unwrap();
+    let log = std::fs::read_to_string(&log).unwrap();
+    assert!(asked, "{log}");
+    assert!(!log.contains("not checked for revocation"), "{log}");
+}
+
 /// The most connections that one client of the SBI library opens.
 const POOLED: usize = 4;
 
