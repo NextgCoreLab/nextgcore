@@ -107,6 +107,7 @@ mod smf_sm;
 mod state_writer; // #3232: the durable state is written off the request path
 mod static_address; // #2732: the address of the subscription
 mod timer;
+mod traffic_influence; // #2739: the steering a PCC rule asks for (TS 23.501 §5.6.7)
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
 mod udm_restoration; // #3567: the sessions are registered again after a data loss at the UDR
@@ -7350,6 +7351,14 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // #2877: held, and reported as enforced only in part.
     let partly = pcc_sdf::partly_enforced(&sdf_rules, &[]);
     establish_rule_reports.extend(pcc_sdf::not_enforced_reports(&partly, &[]));
+    if pcc_sdf::enabled() {
+        establish_rule_reports.extend(traffic_influence::not_steered(
+            &sm_context_ref,
+            &held_pcc_decisions,
+            &policy::PccDecisions::default(),
+            &establish_rule_reports,
+        ));
+    }
     // #3155: what the PCF asked to be told of, once the UPF has it.
     let allocated_rules = if pcc_sdf::enabled() && !decision.is_config_default {
         let failed: Vec<String> = decision
@@ -15863,6 +15872,26 @@ async fn apply_pcc_sdf(
     dec: &policy::PolicyDecision,
     upf_seid: u64,
 ) -> PccSdfOutcome {
+    let mut outcome = pcc_sdf_at_upf(sm_context_ref, binding, dec, upf_seid).await;
+    if outcome.enforcing {
+        let not_steered = traffic_influence::not_steered(
+            sm_context_ref,
+            &dec.pcc_decisions,
+            &binding.pcc_decisions,
+            &outcome.rule_reports,
+        );
+        outcome.rule_reports.extend(not_steered);
+    }
+    outcome
+}
+
+/// [`apply_pcc_sdf`], but for what a rule asks for besides its enforcement at the UPF.
+async fn pcc_sdf_at_upf(
+    sm_context_ref: &str,
+    binding: &context::PolicyBinding,
+    dec: &policy::PolicyDecision,
+    upf_seid: u64,
+) -> PccSdfOutcome {
     if !pcc_sdf::enabled() {
         return PccSdfOutcome::default();
     }
@@ -16652,6 +16681,7 @@ mod tests {
     mod session_release;
     mod static_address;
     pub(crate) mod subscription;
+    mod traffic_influence;
     mod udm_by_subscriber;
     mod ue_qos_request;
     pub(crate) mod up_security;
