@@ -104,6 +104,7 @@ mod state_writer; // #3232: the durable state is written off the request path
 mod timer;
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
+mod udm_restoration; // #3567: the sessions are registered again after a data loss at the UDR
 mod ue_access; // #2722, #2727: the access of a session, for the PCF
 mod ue_reachability; // #1707: UE unreachable after paging (TS 23.502 §4.2.3.3 steps 3a, 3c)
 mod ue_request; // #2740: the QoS a UE asks for
@@ -187,6 +188,7 @@ fn render_metrics() -> String {
     pcc_sdf::render_metrics(&mut out);
     charging::render(&mut out);
     charging_session::render(&mut out);
+    udm_restoration::render(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
     #[cfg(feature = "demo-d443f-compute-upf")]
@@ -919,6 +921,8 @@ struct SmfSection {
     policy: Option<PolicySection>,
     /// #2737: `smf.charging`.
     charging: Option<charging::Settings>,
+    /// #3567: how fast the sessions are registered again at the UDM after a data loss.
+    udm_restoration: Option<nextgcore_sbi::restoration_run::Pace>,
 }
 
 /// #2315: `smf.policy`.
@@ -1029,6 +1033,8 @@ struct SmfConfig {
     gbr_default_flows: Vec<default_flow::GbrDefaultFlow>,
     /// #2737: `smf.charging`.
     charging: charging::Settings,
+    /// `smf.udm_restoration`, checked.
+    udm_restoration: nextgcore_sbi::restoration_run::Pace,
 }
 
 impl Default for SmfConfig {
@@ -1063,6 +1069,7 @@ impl Default for SmfConfig {
             no_pcf_listed: Default::default(),
             gbr_default_flows: Vec::new(),
             charging: Default::default(),
+            udm_restoration: Default::default(),
         }
     }
 }
@@ -1180,6 +1187,11 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             charging::check(&charging)
                 .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.charging.{e}"))?;
             config.charging = charging;
+        }
+        if let Some(pace) = smf.udm_restoration {
+            pace.check()
+                .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.udm_restoration: {e}"))?;
+            config.udm_restoration = pace;
         }
         // #2208: an unusable I-UPF address fails startup.
         if let Some(i) = smf.intermediate_upf {
@@ -1414,6 +1426,7 @@ async fn main() -> Result<()> {
     pcf_selection::set_no_pcf_listed(config.no_pcf_listed);
     default_flow::configure(std::mem::take(&mut config.gbr_default_flows));
     charging::configure(std::mem::take(&mut config.charging));
+    udm_restoration::configure(config.udm_restoration);
     pcc_sdf::set_enabled(config.pcc_sdf_enforcement);
     log::info!(
         "smf.policy.pcc_sdf_enforcement={}: the PCF's PCC rules are {}enforced at the UPF",
@@ -2461,6 +2474,11 @@ fn build_smf_nf_profile(
     if let Some(info) = served_slices::smf_info(&served.served_slices, udm::configured_pgw_fqdn()) {
         profile["smfInfo"] = info;
     }
+    if udm::enabled() {
+        let notified =
+            nextgcore_sbi::data_restoration::default_subscription(&udm_restoration::callback_uri());
+        profile["defaultNotificationSubscriptions"] = serde_json::json!([notified]);
+    }
     profile
 }
 
@@ -2781,55 +2799,67 @@ async fn discover_udm_service_endpoint(service: SbiServiceType, supi: &str) -> O
         return Some(Producer::Delegated(wanted));
     }
     let service = service.to_name();
-    let sbi_ctx = global_context();
-    let nrf_uri = match sbi_ctx.get_nrf_uri().await {
-        Some(uri) => Some((uri, true)),
-        None => std::env::var("NRF_URI").ok().map(|uri| (uri, false)),
-    };
-
-    if let Some((nrf_uri, from_context)) = nrf_uri {
-        if let Some((nrf_host, nrf_port)) = parse_host_port(&nrf_uri) {
-            // #1617: as in smf_nrf_register, an NRF_URI-only NRF still gets the
-            // NRF client TLS.
-            let client = match (
-                from_context,
-                nextgcore_sbi::client::SbiClient::for_nrf_uri(&nrf_uri),
-            ) {
-                (false, Some(c)) => std::sync::Arc::new(c),
-                _ => sbi_ctx.get_client(&nrf_host, nrf_port).await,
-            };
-            let path = format!(
-                "/nnrf-disc/v1/nf-instances\
-                 ?target-nf-type=UDM&requester-nf-type=SMF&service-names={service}"
-            );
-            match client.get(&path).await {
-                Ok(resp) if resp.status == 200 => {
-                    let body = resp.http.content.as_deref().unwrap_or_default();
-                    let mut found: serde_json::Value =
-                        serde_json::from_str(body).unwrap_or_default();
-                    let only_others = keep_those_that_serve(&mut found, subscriber);
-                    if let Some(ep) = udm_service_endpoint_from_search_result(&found, service) {
-                        log::debug!("UDM {service} discovered via NRF at {}:{}", ep.0, ep.1);
-                        return Some(Producer::At(ep.0, ep.1));
-                    }
-                    if only_others {
-                        log::warn!("none of the UDMs that the NRF knows serves the subscriber");
-                        return None;
-                    }
-                    log::debug!("NRF returned no usable UDM {service} endpoint");
-                }
-                Ok(resp) => log::debug!("NRF UDM discovery returned status {}", resp.status),
-                Err(e) => log::debug!("NRF UDM discovery failed: {e}"),
-            }
+    if let Some(mut found) = search_udms(service).await {
+        let only_others = keep_those_that_serve(&mut found, subscriber);
+        if let Some(ep) = udm_service_endpoint_from_search_result(&found, service) {
+            log::debug!("UDM {service} discovered via NRF at {}:{}", ep.0, ep.1);
+            return Some(Producer::At(ep.0, ep.1));
         }
+        if only_others {
+            log::warn!("none of the UDMs that the NRF knows serves the subscriber");
+            return None;
+        }
+        log::debug!("NRF returned no usable UDM {service} endpoint");
     }
+    configured_udm()
+}
 
+/// The UDM of `UDM_SBI_ADDR` and `UDM_SBI_PORT`.
+fn configured_udm() -> Option<Producer> {
     let host = std::env::var("UDM_SBI_ADDR").ok()?;
     let port = std::env::var("UDM_SBI_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(7777);
     Some(Producer::At(host, port))
+}
+
+/// The `SearchResult` of the NRF for UDMs with one of `services`, separated by commas. `None`
+/// without an NRF, or an answer of it.
+async fn search_udms(services: &str) -> Option<serde_json::Value> {
+    let sbi_ctx = global_context();
+    let (nrf_uri, from_context) = match sbi_ctx.get_nrf_uri().await {
+        Some(uri) => (uri, true),
+        None => (std::env::var("NRF_URI").ok()?, false),
+    };
+    let (nrf_host, nrf_port) = parse_host_port(&nrf_uri)?;
+    // #1617: as in smf_nrf_register, an NRF_URI-only NRF still gets the
+    // NRF client TLS.
+    let client = match (
+        from_context,
+        nextgcore_sbi::client::SbiClient::for_nrf_uri(&nrf_uri),
+    ) {
+        (false, Some(c)) => std::sync::Arc::new(c),
+        _ => sbi_ctx.get_client(&nrf_host, nrf_port).await,
+    };
+    let path = format!(
+        "/nnrf-disc/v1/nf-instances\
+         ?target-nf-type=UDM&requester-nf-type=SMF&service-names={services}"
+    );
+    match client.get(&path).await {
+        Ok(resp) if resp.status == 200 => {
+            let body = resp.http.content.as_deref().unwrap_or_default();
+            Some(serde_json::from_str(body).unwrap_or_default())
+        }
+        Ok(resp) => {
+            log::debug!("NRF UDM discovery returned status {}", resp.status);
+            None
+        }
+        Err(e) => {
+            log::debug!("NRF UDM discovery failed: {e}");
+            None
+        }
+    }
 }
 
 /// Drop the profiles of a `SearchResult` that do not serve the subscriber. Whether it had only
@@ -3225,6 +3255,12 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
             SessionCallback::DeregNotify,
             "UDM",
         ),
+        // Nudm_UECM DataRestorationNotification (TS 29.503 §5.3.2.12), #3567.
+        OAuth2CallbackExemption::for_verified_peer(
+            "POST",
+            format!("{}/{{token}}", udm_restoration::CALLBACK_PATH),
+            |cb, peer| async move { udm_restoration::may_notify(&cb.token, &peer).await },
+        ),
         // Nchf_ConvergedCharging_Notify (TS 32.291 §5.2.2.5), #2737.
         route(
             "/nsmf-callback/v1/{var}/charging-notify/{token}".to_string(),
@@ -3438,6 +3474,13 @@ async fn smf_sbi_route(request: SbiRequest) -> SbiResponse {
                 ))
                 .await
             }
+        };
+    }
+
+    if let ["nsmf-callback", "v1", "data-restoration-notify", token] = parts[..] {
+        return match method {
+            "POST" => udm_restoration::handle_notification(token, &request),
+            _ => send_not_found("Unknown endpoint", None),
         };
     }
 
@@ -6845,6 +6888,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         Some(&dereg_notify_uri(&sm_context_ref, &dereg_notify_token)),
     )
     .await;
+    let udm_registration = serving_plmn
+        .clone()
+        .filter(|_| registered)
+        .map(|plmn| udm::UdmRegistration::now(plmn, eps_interworking));
     // #2731: "The SMF checks the validity of the UE request" against the subscription. An
     // emergency session has none to follow (TS 23.501 §5.16.4).
     let emergency = is_emergency_request(&req_body);
@@ -7624,6 +7671,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     sd: snssai_sd.clone(),
                     sdm_subscription_id: sdm_subscription.as_ref().map(|s| s.id.clone()),
                     sdm_subscription_udm: sdm_subscription.as_ref().and_then(|s| s.udm.clone()),
+                    udm_registration,
                     nsac_admitted,
                     nsac_nf_id: nsac_nf_id.clone(),
                     nsac_nsacf: nsac_nsacf.clone(),
@@ -7838,6 +7886,7 @@ fn up_cnx_state_of(sm_context_ref: &str) -> Option<context::UpCnxState> {
 /// #1631: every caller records what the AMF or the NG-RAN said about the user
 /// plane, so a network-triggered paging in progress has ended: it is dropped.
 fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
+    let mut outdated = false;
     if let Ok(ctx) = smf_self().read() {
         ctx.sess_modify_by_sm_context_ref(sm_context_ref, |sess| {
             sess.up_cnx_state = state;
@@ -7846,8 +7895,12 @@ fn mark_up_cnx_state(sm_context_ref: &str, state: context::UpCnxState) {
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
             if let Some(b) = bindings.get_mut(sm_context_ref) {
                 b.network_paging = None;
+                outdated = b.udm_registration.as_ref().is_some_and(|r| r.outdated);
             }
         }
+    }
+    if outdated && state == context::UpCnxState::Activated {
+        udm_restoration::is_active(sm_context_ref);
     }
     // #1707: a UE whose user plane is being activated is reachable.
     if matches!(
@@ -13484,6 +13537,9 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
         policy::parse_n1_sm_header(n1).and_then(|hdr| refuse_by_pti(sm_context_ref, &hdr))
     {
         return answer;
+    }
+    if matches!(intent, N1SmIntent::ModificationRequested { .. }) {
+        udm_restoration::is_active(sm_context_ref);
     }
 
     match intent {
@@ -22246,6 +22302,7 @@ mod tests {
                         // has nothing to unsubscribe.
                         sdm_subscription_id: None,
                         sdm_subscription_udm: None,
+                        udm_registration: None,
                         nsac_admitted: false,
                         nsac_nf_id: None,
                         nsac_nsacf: None,
@@ -22302,6 +22359,7 @@ mod tests {
                 "POST /nsmf-callback/v1/{var}/sm-policy-notify/{token}/terminate",
                 "POST /nsmf-callback/v1/{var}/sdm-notify/{token}",
                 "POST /nsmf-callback/v1/{var}/dereg-notify/{token}",
+                "POST /nsmf-callback/v1/data-restoration-notify/{token}",
                 "POST /nsmf-callback/v1/{var}/charging-notify/{token}",
                 "POST /nsmf-callback/v1/{var}/ue-reachability/{token}",
                 "POST /nsmf-callback/v1/{var}/easdf-dns-report/{token}",
@@ -23655,6 +23713,8 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_str(created.http.content.as_deref().unwrap_or("null")).expect("json");
         let sm_context_ref = body["smContextRef"].as_str().unwrap_or_default();
+        let binding = lookup_policy_binding(sm_context_ref).expect("the session");
+        assert_eq!(binding.udm_registration, None);
         let released = handle_sm_context_release(sm_context_ref, None).await;
         let requests = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         udm::set_for_test(false);
@@ -23809,6 +23869,11 @@ mod tests {
             "the monitored resource is the sm-data document this session depends on, \
              got {body}"
         );
+        // #3567: what the UDM took is recorded, to give it again after a data loss.
+        let registration = lookup_policy_binding(&sm_context_ref).and_then(|b| b.udm_registration);
+        let registration = registration.expect("the UDM took the registration");
+        assert_eq!(registration.plmn, ("001".to_string(), "01".to_string()));
+        assert!(!registration.outdated && udm_restoration::now() - registration.at < 60);
         // The subscription id is recorded on the binding, or the release could not
         // delete it (the orphan case `subscribe_sm_data` warns about).
         assert_eq!(

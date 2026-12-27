@@ -1395,6 +1395,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         sd: sd_hex.clone(),
                         sdm_subscription_id: None,
                         sdm_subscription_udm: None,
+                        udm_registration: None,
                         nsac_admitted,
                         nsac_nf_id: nsac_nf_id.clone(),
                         nsac_nsacf: nsac_nsacf.clone(),
@@ -2021,6 +2022,7 @@ async fn handle_completed_inner(
             });
         }
     }
+    crate::udm_restoration::is_active(sm_context_ref);
     if was_eps {
         // Execution step 10: *"If the SMF has not yet registered for this PDU Session ID, then
         // the SMF registers with the UDM using Nudm_UECM_Registration"*.
