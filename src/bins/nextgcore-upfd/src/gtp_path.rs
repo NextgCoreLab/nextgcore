@@ -98,7 +98,9 @@ pub struct GtpuHeaderDesc {
     pub seq_num: Option<u16>,
     /// The first extension header of a type that this UPF does not know and must (#2764).
     pub unknown_required: Option<u8>,
-    /// The first one that it must know only where the GTP-U tunnel ends.
+    /// The first one that it must know only where the GTP-U tunnel ends. In a G-PDU this is
+    /// also the PDCP PDU Number: the source gNB of a handover sends it on an indirect
+    /// forwarding tunnel (§5.2.2.2, and NOTE 1 of Figure 5.2.1-3 for the SGW in that role).
     pub unknown_required_at_end: Option<u8>,
     /// Total header length in bytes (including optional fields and extensions)
     pub header_len: usize,
@@ -106,6 +108,8 @@ pub struct GtpuHeaderDesc {
 
 /// The only extension header that this UPF reads (TS 29.281 §5.2.2.7).
 const PDU_SESSION_CONTAINER: u8 = 0x85;
+
+const PDCP_PDU_NUMBER: u8 = 0xC0;
 
 /// Parse GTP-U header from packet data.
 ///
@@ -152,8 +156,10 @@ pub fn parse_gtpu_header(data: &[u8]) -> Result<GtpuHeaderDesc, GtpPathError> {
         // Bits 8 and 7 tell who must know the type (Figure 5.2.1-2).
         match next >> 6 {
             _ if next == PDU_SESSION_CONTAINER => {}
-            0b11 => header.unknown_required = header.unknown_required.or(Some(next)),
-            0b10 => {
+            0b11 if next != PDCP_PDU_NUMBER || header.msg_type != gtpu_msg_type::GPDU => {
+                header.unknown_required = header.unknown_required.or(Some(next));
+            }
+            0b10 | 0b11 => {
                 header.unknown_required_at_end = header.unknown_required_at_end.or(Some(next));
             }
             _ => {}
@@ -390,7 +396,9 @@ mod tests {
             (0x04, None, None),
             (0x40, None, None),
             (0x84, None, Some(0x84)),
-            (0xC0, Some(0xC0), None),
+            (0xC0, None, Some(0xC0)),
+            (0xC1, Some(0xC1), None),
+            (0xC2, Some(0xC2), None),
             (0x85, None, None),
         ] {
             let alone = with_extensions(&[0, 0, 0, ext, 1, 0, 9, 0, 0x45]);
@@ -403,6 +411,11 @@ mod tests {
                 assert_eq!(unknown, (everywhere, at_end), "{ext:#x}");
             }
         }
+        // The PDCP PDU Number is an exception in a G-PDU only.
+        let mut echo = with_extensions(&[0, 0, 0, 0xC0, 1, 0, 9, 0]);
+        echo[1] = gtpu_msg_type::ECHO_REQUEST;
+        let h = parse_gtpu_header(&echo).unwrap();
+        assert_eq!(h.unknown_required, Some(0xC0));
         // Of two the first is named.
         let two = with_extensions(&[0, 0, 0, 0xC1, 1, 0, 0, 0xC2, 1, 0, 0, 0]);
         assert_eq!(
@@ -410,7 +423,7 @@ mod tests {
             Some(0xC1)
         );
         // Without the E flag the type is not one (§5.1).
-        let mut no_e = with_extensions(&[0, 7, 0, 0xC0, 0x45]);
+        let mut no_e = with_extensions(&[0, 7, 0, 0xC1, 0x45]);
         no_e[0] = 0x32;
         let h = parse_gtpu_header(&no_e).unwrap();
         assert_eq!((h.unknown_required, h.header_len), (None, 12));

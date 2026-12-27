@@ -841,41 +841,66 @@ async fn an_i_upf_marks_n3_and_n9_as_the_far_says_2757() {
     assert_eq!(tos, Some(10 << 2), "the default");
 }
 
-/// A G-PDU as [`gpdu`] makes it, with an extension header of the type `ext` behind the PDU
-/// Session Container.
-fn with_unknown(teid: u32, ext: u8, inner: &[u8]) -> Vec<u8> {
-    let mut pkt = gpdu(teid, &PduSessionContainer::ul(QFI), &[]);
-    *pkt.last_mut().unwrap() = ext;
-    pkt.extend_from_slice(&[1, 0, 0, 0]);
+/// A G-PDU with an extension header of each of `types`, 4 octets long.
+fn with_headers(teid: u32, types: &[u8], inner: &[u8]) -> Vec<u8> {
+    let mut pkt = vec![0x34, gtpu_msg_type::GPDU, 0, 0];
+    pkt.extend_from_slice(&teid.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0, 0]);
+    for ext in types {
+        // 0x10 and the QFI are a UL PDU Session Container.
+        pkt.extend_from_slice(&[*ext, 1, 0x10, QFI]);
+    }
+    pkt.push(0);
     pkt.extend_from_slice(inner);
     let length = pkt.len() as u16 - 8;
     pkt[2..4].copy_from_slice(&length.to_be_bytes());
     pkt
 }
 
-/// #2764: an I-UPF is an intermediate node (TS 29.281 §5.2.1): it sends a G-PDU on whose
-/// unknown extension header it need not know, also one that only the end of the tunnel must,
-/// and refuses the one that every node must know, telling the sender on port 2152.
+/// #2764: an I-UPF is an intermediate node (TS 29.281 §5.2.1), and so is a UPF with an indirect
+/// forwarding tunnel: it sends a G-PDU on whose unknown extension header it need not know, also
+/// one that only the end of the tunnel must, and the PDCP PDU Number of a handover. It refuses
+/// the one that every node must know, telling the sender on port 2152.
 #[tokio::test]
 async fn an_i_upf_refuses_only_what_every_node_must_know_2764() {
     let r = i_upf().await;
-    for (n, ext) in [0x04, 0x40, 0x84].into_iter().enumerate() {
-        r.send_as_gnb(&with_unknown(UL_TEID, ext, &inner_ul()))
-            .await;
-        let got = recv(&r.psa).await.expect("sent on");
-        assert!(got.ends_with(&inner_ul()), "{ext:#x}");
-        let sent = r.dp.stats.ul_packets.load(Ordering::Relaxed);
-        assert_eq!(sent, n as u64 + 1);
-    }
-    assert_eq!(r.dp.stats.drops(DropReason::ExtensionHeader), 0);
+    let session = r.dp.sessions.find_by_seid(SEID).unwrap();
+    for tunnel in ["N3 to N9", "indirect forwarding"] {
+        if tunnel == "indirect forwarding" {
+            let to_access = far(1, SRC_INTF_ACCESS, PSA_TEID, r.psa_ip);
+            session.fars.write().unwrap().insert(1, to_access);
+        }
+        let before = r.dp.stats.drops(DropReason::ExtensionHeader);
+        for types in [
+            &[0x85, 0x04][..],
+            &[0x85, 0x40],
+            &[0x85, 0x84],
+            &[0x85, 0xC0],
+            &[0xC0, 0x85],
+            &[0xC0],
+        ] {
+            r.send_as_gnb(&with_headers(UL_TEID, types, &inner_ul()))
+                .await;
+            let got = recv(&r.psa).await;
+            let got = got.unwrap_or_else(|| panic!("{tunnel}: {types:x?} is sent on"));
+            assert!(got.ends_with(&inner_ul()), "{tunnel}: {types:x?}");
+        }
+        assert_eq!(r.dp.stats.drops(DropReason::ExtensionHeader), before);
 
-    r.send_as_gnb(&with_unknown(UL_TEID, 0xC0, &inner_ul()))
+        for types in [&[0xC1][..], &[0x85, 0xC2], &[0xC0, 0xC1]] {
+            r.send_as_gnb(&with_headers(UL_TEID, types, &inner_ul()))
+                .await;
+            let notification = recv(&r.gnb).await.expect("the sender is told");
+            let want = [0x32, 31, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 141, 1, 0x85];
+            assert_eq!(notification, want);
+        }
+        assert!(recv(&r.psa).await.is_none(), "{tunnel}: not sent on");
+        assert_eq!(r.dp.stats.drops(DropReason::ExtensionHeader), before + 3);
+    }
+    // N9 to N3.
+    r.send_as_psa(&with_headers(N9_TEID, &[0x85, 0xC0], &inner_ul()))
         .await;
-    let notification = recv(&r.gnb).await.expect("the sender is told");
-    let want = [0x32, 31, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 141, 1, 0x85];
-    assert_eq!(notification, want);
-    assert!(recv(&r.psa).await.is_none(), "not sent on");
-    assert_eq!(r.dp.stats.drops(DropReason::ExtensionHeader), 1);
+    assert!(recv(&r.gnb).await.expect("sent on").ends_with(&inner_ul()));
 }
 
 /// #2764: where the tunnel ends, the UPF must know both kinds, in an Echo Request too. An End
@@ -888,31 +913,32 @@ async fn a_psa_refuses_unknown_extension_headers_at_a_limited_rate_2764() {
     // The PSA's uplink goes to the data network, not into another tunnel.
     session.fars.write().unwrap().get_mut(&1).unwrap().ohc_teid = None;
     let drops = || r.dp.stats.drops(DropReason::ExtensionHeader);
-    r.send_as_gnb(&with_unknown(UL_TEID, 0x40, &inner_ul()))
+    r.send_as_gnb(&with_headers(UL_TEID, &[0x85, 0x40], &inner_ul()))
         .await;
     assert_eq!(
         (drops(), r.dp.stats.ul_packets.load(Ordering::Relaxed)),
         (0, 1)
     );
 
-    let mut echo = with_unknown(0, 0x84, &[]);
+    let mut echo = with_headers(0, &[0x84], &[]);
     echo[1] = gtpu_msg_type::ECHO_REQUEST;
     let refused = [
-        with_unknown(UL_TEID, 0x84, &inner_ul()),
-        with_unknown(UL_TEID, 0xC0, &inner_ul()),
+        with_headers(UL_TEID, &[0x85, 0x84], &inner_ul()),
+        with_headers(UL_TEID, &[0x85, 0xC0], &inner_ul()),
+        with_headers(UL_TEID, &[0x85, 0xC1], &inner_ul()),
         echo,
     ];
     for pkt in &refused {
         r.send_as_gnb(pkt).await;
         assert_eq!(recv(&r.gnb).await.expect("told")[1], 31);
     }
-    assert_eq!(drops(), 3);
+    assert_eq!(drops(), 4);
     for kind in [gtpu_msg_type::END_MARKER, gtpu_msg_type::ERROR_INDICATION] {
-        let mut pkt = with_unknown(UL_TEID, 0xC0, &[]);
+        let mut pkt = with_headers(UL_TEID, &[0xC0], &[]);
         pkt[1] = kind;
         r.send_as_gnb(&pkt).await;
     }
-    assert_eq!(drops(), 5);
+    assert_eq!(drops(), 6);
     assert!(recv(&r.gnb).await.is_none(), "not answered");
     assert_eq!(r.dp.stats.ul_packets.load(Ordering::Relaxed), 1);
 
@@ -924,7 +950,7 @@ async fn a_psa_refuses_unknown_extension_headers_at_a_limited_rate_2764() {
         told += 1;
     }
     assert!((15..60).contains(&told), "{told} of 100 told");
-    assert_eq!(drops(), 105);
+    assert_eq!(drops(), 106);
 }
 
 /// #2764: a G-PDU whose extension header does not fit is malformed, and nothing of it is sent
