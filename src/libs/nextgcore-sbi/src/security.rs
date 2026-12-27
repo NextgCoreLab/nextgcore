@@ -2655,6 +2655,11 @@ mod audience_binding_guards {
                 "register_with_nrf(ctx, &host, port, &id, sbi_scheme)",
             ),
             (
+                "nextgcore-ucmfd/src/main.rs",
+                "sbi_config",
+                "register_with_nrf(&host, port, sbi_scheme, &id)",
+            ),
+            (
                 "nextgcore-udmd/src/app.rs",
                 "sbi_server_config",
                 "register_with_nrf(&host, port, sbi_scheme)",
@@ -2750,6 +2755,7 @@ mod audience_binding_guards {
                 "pub fn build_udm_nf_profile(",
             ),
             ("nextgcore-udrd/src/main.rs", "fn build_udr_nf_profile("),
+            ("nextgcore-ucmfd/src/main.rs", "fn nf_profile("),
         ] {
             let text = read(rel);
             let start = text

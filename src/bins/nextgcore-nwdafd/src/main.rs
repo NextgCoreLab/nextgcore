@@ -593,12 +593,52 @@ async fn main() -> Result<()> {
         );
     }
 
+    let addr: SocketAddr = nextgcore_core::sockaddr::parse_listen_addr(&sbi_addr, sbi_port)
+        .context("Invalid SBI address")?;
+    // #1308: loopback by default; say which setting opens it to remote peers.
+    nextgcore_core::sockaddr::warn_if_loopback_listener("SBI", &addr, "--sbi-addr");
+
+    let mut sbi_server_config = NextgcoreSbiServerConfig::new(addr);
+    if args.tls {
+        let cert = args
+            .tls_cert
+            .as_deref()
+            .unwrap_or("/etc/nextgcore/tls/server.crt");
+        let key = args
+            .tls_key
+            .as_deref()
+            .unwrap_or("/etc/nextgcore/tls/server.key");
+        sbi_server_config = sbi_server_config.with_tls(key, cert);
+    }
+    let require_oauth2 = oauth2_required(&args.config);
+    // #1665: the outbound token client follows the SBI security profile as well
+    // as the knob. The production profile's AMF/AUSF/SMF/UDM demand a token on
+    // every service request (TS 33.501 §13.4.1.1.2), whatever this listener asks.
+    let sbi_profile = nextgcore_sbi::security::SbiProfile::resolve();
+    let _ = OAUTH2_CLIENT.set(outbound_oauth2_client(
+        sbi_profile,
+        require_oauth2,
+        Some(&args.nrf_uri),
+    ));
+    // #1667: the same client gives this NF's own NRF calls their access token.
+    nextgcore_sbi::nrf_tls::set_nrf_oauth2_client(OAUTH2_CLIENT.get().cloned().flatten());
+    if require_oauth2 {
+        sbi_server_config = apply_oauth2_enforcement(sbi_server_config, &args.nrf_uri);
+    }
+    // #1795: the listener follows the SBI security profile.
+    let sbi_server_config = sbi_listener_config(
+        sbi_server_config,
+        sbi_profile,
+        &nextgcore_sbi::security::SbiSecurityPolicy::for_profile(sbi_profile),
+        &args.nrf_uri,
+    )
+    .map_err(|e| anyhow::anyhow!("SBI security profile: {e}"))?;
     // Issue #109: the model URL notified to MLModelProvision consumers has to
     // resolve back to this NF, so record our own SBI base. Uses the advertised
     // address rather than the bind address: `0.0.0.0` is what we listen on, not
     // somewhere a consumer can fetch from. nextgsim#466's eventNotifyUri uses it too.
+    // #3685: with the scheme of the listener, after the profile.
     let sbi_base = {
-        let scheme = if args.tls { "https" } else { "http" };
         let host = match sbi.advertise.as_deref() {
             Some(host) => host,
             None => {
@@ -610,14 +650,11 @@ async fn main() -> Result<()> {
                 "127.0.0.1"
             }
         };
-        let base = format!(
-            "{scheme}://{}",
-            nextgcore_sbi::uri_encode::uri_authority(host, sbi_port)
-        );
+        let base = nextgcore_sbi::uri_encode::uri_base(sbi_server_config.scheme, host, sbi_port);
         let ctx = nwdaf_self();
         let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
         guard.set_sbi_base_uri(&base);
-        log::info!("SBI base URI for model provisioning: {base}");
+        log::info!("Callback base: {base}");
         base
     };
     #[cfg(not(any(
@@ -721,46 +758,6 @@ async fn main() -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     setup_signal_handlers(shutdown.clone());
 
-    let addr: SocketAddr = nextgcore_core::sockaddr::parse_listen_addr(&sbi_addr, sbi_port)
-        .context("Invalid SBI address")?;
-    // #1308: loopback by default; say which setting opens it to remote peers.
-    nextgcore_core::sockaddr::warn_if_loopback_listener("SBI", &addr, "--sbi-addr");
-
-    let mut sbi_server_config = NextgcoreSbiServerConfig::new(addr);
-    if args.tls {
-        let cert = args
-            .tls_cert
-            .as_deref()
-            .unwrap_or("/etc/nextgcore/tls/server.crt");
-        let key = args
-            .tls_key
-            .as_deref()
-            .unwrap_or("/etc/nextgcore/tls/server.key");
-        sbi_server_config = sbi_server_config.with_tls(key, cert);
-    }
-    let require_oauth2 = oauth2_required(&args.config);
-    // #1665: the outbound token client follows the SBI security profile as well
-    // as the knob. The production profile's AMF/AUSF/SMF/UDM demand a token on
-    // every service request (TS 33.501 §13.4.1.1.2), whatever this listener asks.
-    let sbi_profile = nextgcore_sbi::security::SbiProfile::resolve();
-    let _ = OAUTH2_CLIENT.set(outbound_oauth2_client(
-        sbi_profile,
-        require_oauth2,
-        Some(&args.nrf_uri),
-    ));
-    // #1667: the same client gives this NF's own NRF calls their access token.
-    nextgcore_sbi::nrf_tls::set_nrf_oauth2_client(OAUTH2_CLIENT.get().cloned().flatten());
-    if require_oauth2 {
-        sbi_server_config = apply_oauth2_enforcement(sbi_server_config, &args.nrf_uri);
-    }
-    // #1795: the listener follows the SBI security profile.
-    let sbi_server_config = sbi_listener_config(
-        sbi_server_config,
-        sbi_profile,
-        &nextgcore_sbi::security::SbiSecurityPolicy::for_profile(sbi_profile),
-        &args.nrf_uri,
-    )
-    .map_err(|e| anyhow::anyhow!("SBI security profile: {e}"))?;
     // #1791: the NFProfile advertises the scheme this listener serves.
     let sbi_scheme = sbi_server_config.scheme;
     // #1421: the callbacks this NWDAF subscribed for are admitted on their own

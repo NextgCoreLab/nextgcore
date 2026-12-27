@@ -59,7 +59,7 @@ use nextgcore_sbi::server::{
     send_bad_request, send_error, send_internal_error, send_method_not_allowed, send_not_found,
     SbiServer, SbiServerConfig as NextgcoreSbiServerConfig,
 };
-use nextgcore_sbi::types::NfType;
+use nextgcore_sbi::types::{NfType, UriScheme};
 use racs_id::RacsId;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -419,16 +419,13 @@ fn metrics_addr(value: Option<&str>) -> SocketAddr {
 /// #1322: `{scheme}://<advertised host>:<port>`, or why the UCMF must not start
 /// (a wildcard bind with nothing reachable to advertise).
 fn ucmf_api_root(
-    scheme: &str,
+    scheme: UriScheme,
     sbi: &nextgcore_core::sockaddr::SbiEndpoint,
 ) -> Result<String, String> {
     let host = sbi
         .registration_host()
         .map_err(|why| format!("refusing to start: {why}"))?;
-    Ok(format!(
-        "{scheme}://{}",
-        nextgcore_sbi::uri_encode::uri_authority(host, sbi.port)
-    ))
+    Ok(nextgcore_sbi::uri_encode::uri_base(scheme, host, sbi.port))
 }
 
 fn api_root() -> &'static str {
@@ -542,10 +539,7 @@ async fn main() -> Result<()> {
         .context("installing the signal handler")?;
     }
 
-    let scheme = if args.tls { "https" } else { "http" };
-    // #1322: the advertised host, apart from the bind; never a wildcard. Checked
-    // before the listener starts: the UCMF refuses to start rather than hand
-    // 0.0.0.0 to a peer in a Location or resource URI.
+    // #1322: the advertised host, apart from the bind; never a wildcard.
     let sbi = nextgcore_core::sockaddr::SbiEndpoint::resolve(
         Some(&args.sbi_addr),
         Some(args.sbi_port),
@@ -555,7 +549,6 @@ async fn main() -> Result<()> {
         None,
         args.sbi_port,
     );
-    let _ = API_ROOT.set(ucmf_api_root(scheme, &sbi).map_err(|why| anyhow::anyhow!(why))?);
     let addr: SocketAddr =
         nextgcore_core::sockaddr::parse_listen_addr(&args.sbi_addr, args.sbi_port)
             .context("Invalid SBI address")?;
@@ -607,7 +600,14 @@ async fn main() -> Result<()> {
     // #2141 (R40 M1): the NRF the shared lookup asks, and (below) the
     // requester it names, are set before the listener serves.
     global_context().set_nrf_uri(&settings.nrf_uri).await;
+    // #1791: the NFProfile advertises the scheme this listener serves.
+    let sbi_scheme = sbi_config.scheme;
     let sbi_server = SbiServer::new(sbi_config);
+    // #1322: checked before the listener starts: the UCMF refuses to start rather than
+    // hand 0.0.0.0 to a peer in a Location or resource URI. #3685: with the scheme of the
+    // listener, after the profile.
+    let _ = API_ROOT.set(ucmf_api_root(sbi_scheme, &sbi).map_err(|why| anyhow::anyhow!(why))?);
+    log::info!("Callback base: {}", api_root());
     start_serving(&global_context(), &nf_instance_id, || {
         sbi_server.start(ucmf_sbi_request_handler)
     })
@@ -639,7 +639,7 @@ async fn main() -> Result<()> {
                 move || {
                     let (host, id) = (host.clone(), id.clone());
                     async move {
-                        register_with_nrf(&host, port, scheme, &id)
+                        register_with_nrf(&host, port, sbi_scheme, &id)
                             .await
                             .map(|()| Some(id))
                     }
@@ -680,13 +680,13 @@ async fn main() -> Result<()> {
 }
 
 /// The TS 29.510 NFProfile this UCMF registers.
-fn nf_profile(nf_instance_id: &str, sbi_addr: &str, sbi_port: u16, scheme: &str) -> Value {
+fn nf_profile(nf_instance_id: &str, sbi_addr: &str, sbi_port: u16, scheme: UriScheme) -> Value {
     let service = |name: &str, version: &str, allowed: &[&str]| {
         json!({
             "serviceInstanceId": format!("{nf_instance_id}-{name}"),
             "serviceName": name,
             "versions": [{"apiVersionInUri": "v1", "apiFullVersion": version}],
-            "scheme": scheme,
+            "scheme": scheme.as_str(),
             "nfServiceStatus": "REGISTERED",
             "ipEndPoints": [{"ipv4Address": sbi_addr, "port": sbi_port}],
             "allowedNfTypes": allowed,
@@ -726,7 +726,7 @@ fn nf_profile(nf_instance_id: &str, sbi_addr: &str, sbi_port: u16, scheme: &str)
 async fn register_with_nrf(
     sbi_addr: &str,
     sbi_port: u16,
-    scheme: &str,
+    scheme: UriScheme,
     nf_instance_id: &str,
 ) -> Result<(), String> {
     let sbi_ctx = global_context();
@@ -2980,7 +2980,7 @@ mod tests {
 
     #[test]
     fn the_nf_profile_advertises_both_ucmf_services() {
-        let p = nf_profile("id-1", "10.0.0.9", 7777, "http");
+        let p = nf_profile("id-1", "10.0.0.9", 7777, UriScheme::Http);
         assert_eq!(p["nfType"], "UCMF");
         let names: Vec<&str> = p["nfServices"]
             .as_array()
@@ -3000,7 +3000,7 @@ mod tests {
     /// never to an SCP in its own right (it asks on the consumer's behalf).
     #[test]
     fn no_scp_holds_a_provisioning_token_of_its_own_1939() {
-        let p = nf_profile("id-1", "10.0.0.9", 7777, "http");
+        let p = nf_profile("id-1", "10.0.0.9", 7777, UriScheme::Http);
         assert_eq!(p["nfServices"][1]["serviceName"], "nucmf-provisioning");
         assert_eq!(
             p["nfServices"][1]["allowedNfTypes"],
@@ -3535,6 +3535,7 @@ mod tests {
 mod tests_api_root_1322 {
     use super::ucmf_api_root;
     use nextgcore_core::sockaddr::SbiEndpoint;
+    use nextgcore_sbi::types::UriScheme;
 
     #[test]
     fn the_api_root_is_the_advertised_host_never_a_wildcard() {
@@ -3544,11 +3545,11 @@ mod tests_api_root_1322 {
             advertise: advertise.map(str::to_string),
         };
         assert_eq!(
-            ucmf_api_root("https", &ep("0.0.0.0", Some("10.0.0.39"))).unwrap(),
+            ucmf_api_root(UriScheme::Https, &ep("0.0.0.0", Some("10.0.0.39"))).unwrap(),
             "https://10.0.0.39:7777"
         );
         for wildcard in ["0.0.0.0", "::"] {
-            let e = ucmf_api_root("http", &ep(wildcard, None)).unwrap_err();
+            let e = ucmf_api_root(UriScheme::Http, &ep(wildcard, None)).unwrap_err();
             assert!(e.starts_with("refusing to start"), "{e}");
         }
     }
@@ -3564,7 +3565,7 @@ mod tests_nf_profile_host_kind_1324 {
     #[test]
     fn the_nf_profile_carries_its_host_by_type() {
         for host in nextgcore_sbi::nf_addressing::SAMPLE_HOSTS {
-            let profile = nf_profile("id", host, 7777, "http");
+            let profile = nf_profile("id", host, 7777, UriScheme::Http);
             let problems =
                 nextgcore_sbi::nf_addressing::profile_addressing_problems(&profile, host);
             assert!(problems.is_empty(), "{host}: {problems:?}\n{profile}");

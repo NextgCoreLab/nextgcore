@@ -3846,7 +3846,11 @@ mod tests {
     /// #2791: a registration of a UE that is not reachable is not reported as reachability;
     /// the change of the AMF context is told as ever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
     async fn an_unreachable_ue_is_not_reported_as_reachable_2791() {
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         crate::udm_context_init(1024, 4096);
         let (server, uri, seen) = ee_stub().await;

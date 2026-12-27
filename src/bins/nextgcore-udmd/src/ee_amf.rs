@@ -1749,6 +1749,42 @@ mod tests {
         }
     }
 
+    /// The callback for a change of the subscription, with the scheme of a listener under
+    /// `production`, is one that amfd takes there. One in clear is not.
+    #[test]
+    fn amfd_takes_the_callback_of_this_udm_under_production_3685() {
+        nextgcore_sbi::test_support::run_in_production(
+            "ee_amf::tests::amfd_takes_the_callback_of_this_udm_under_production",
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "run by amfd_takes_the_callback_of_this_udm_under_production_3685"]
+    async fn amfd_takes_the_callback_of_this_udm_under_production() {
+        use nextgcore_sbi::types::UriScheme::{Http, Https};
+        nextgcore_amfd::test_support::init_context();
+        let supi = "imsi-001010000003685";
+        let sub = UdmEeSubscription::for_ue(
+            supi,
+            "https://nef.example.org/cb".to_string(),
+            json!({}).to_string(),
+        );
+        let events = [json!({ "type": "LOSS_OF_CONNECTIVITY" })];
+        let own_id = nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Udm).to_string();
+        for (scheme, status) in [(Https, 201), (Http, 400)] {
+            let base = nextgcore_sbi::uri_encode::uri_base(scheme, "udm.example.org", 7777);
+            set_notify_base(Some(base.clone()));
+            let body = subscribe_body_at(&sub, &events, "token", 0);
+            let asked = SbiRequest::post("/namf-evts/v1/subscriptions").with_json_body(&body);
+            let mut asked = asked.expect("a body");
+            asked.peer_cert_present = true;
+            asked.peer_cert_nf_instance_id = Some(own_id.clone());
+            asked.peer_cert_nf_types = vec!["UDM".to_string()];
+            let resp = nextgcore_amfd::namf_request_handler(asked).await;
+            assert_eq!(resp.status, status, "{base}: {:?}", resp.http.content);
+        }
+    }
+
     /// **#1822 item 6.** A test that caches an AMF through `real_amf` leaves none
     /// behind: dropping [`setup`]'s guard removes it, under the context lock. Before,
     /// the AMF outlived its server and #1771's Namf_MT test had to clear it.
