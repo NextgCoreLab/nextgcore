@@ -17130,21 +17130,8 @@ impl NgapServer {
         let generation = p.generation;
         let pinned_smf = p.smf.clone();
         let emergency = is_emergency_request_type(p.request_type);
-        let session = SessionToServe {
-            s_nssai: p.s_nssai.clone(),
-            dnn: p.dnn_override.clone(),
-            tai: state.amf_ue.nr_tai.clone(),
-            non_3gpp: state.amf_ue.access_type == 2,
-            // An emergency session goes wherever it can.
-            instances: match emergency {
-                true => Vec::new(),
-                false => crate::slice_information::instance_ids(&state.amf_ue, &p.s_nssai),
-            },
-            nrfs: match emergency {
-                true => Vec::new(),
-                false => crate::slice_information::instance_nrfs(&state.amf_ue, &p.s_nssai),
-            },
-        };
+        let session =
+            SessionToServe::of(&state.amf_ue, &p.s_nssai, p.dnn_override.clone(), emergency);
         // The session is not in the context yet, so its DNN says nothing.
         let priority = crate::sbi_path::higher_priority(
             state.sbi_priority(),

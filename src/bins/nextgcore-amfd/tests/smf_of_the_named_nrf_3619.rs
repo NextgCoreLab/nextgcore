@@ -70,16 +70,13 @@ struct Nrf {
 }
 
 impl Nrf {
-    /// With a certificate for the host `tls`, or in clear.
-    async fn start(tls: Option<(String, String)>) -> Self {
+    /// With this key and certificate.
+    async fn start((key, certificate): (String, String)) -> Self {
         let smfs: Arc<Mutex<Vec<Value>>> = Arc::default();
         let asked: Arc<Mutex<Vec<SbiRequest>>> = Arc::default();
         let (answer, sink) = (smfs.clone(), asked.clone());
         let (server, addr) = sbi_server_on_free_port_with(
-            move |addr| match tls {
-                Some((key, certificate)) => SbiServerConfig::new(addr).with_tls(key, certificate),
-                None => SbiServerConfig::new(addr),
-            },
+            |addr| SbiServerConfig::new(addr).with_tls(key, certificate),
             move |request: SbiRequest| {
                 sink.lock().unwrap().push(request);
                 let found = answer.lock().unwrap().clone();
@@ -152,12 +149,15 @@ async fn goes_to(sst: u8, id: &str, nrf: &str) -> Result<u16, SbiError> {
 async fn the_smf_comes_from_the_nrf_that_the_nssf_named_3619() {
     let pki = Pki::new();
     let here = pki.issue("127.0.0.1");
-    let own = Nrf::start(None).await;
-    let named = Nrf::start(Some(here.clone())).await;
-    let unlisted = Nrf::start(Some(here)).await;
+    let named = Nrf::start(here.clone()).await;
+    let unlisted = Nrf::start(here).await;
     // Its certificate names the own NRF and not the address it is at.
-    let wrong = Nrf::start(Some(pki.issue(OWN_NAME))).await;
-    std::env::set_var(OTHER_NRFS_ENV, format!("{},{}", named.api(), wrong.api()));
+    let of_own_name = pki.issue(OWN_NAME);
+    let wrong = Nrf::start(of_own_name.clone()).await;
+    // So does the one of the own NRF, which has a configured name. The operator lists that too.
+    let own = Nrf::start(of_own_name).await;
+    let listed = [named.api(), wrong.api(), own.api()].join(",");
+    std::env::set_var(OTHER_NRFS_ENV, listed);
     set_sbi_profile_override(SbiProfile::Dev);
     set_nrf_client_tls_override(Some(NrfClientTls {
         ca_cert: pki.path("ca.pem"),
@@ -167,8 +167,9 @@ async fn the_smf_comes_from_the_nrf_that_the_nssf_named_3619() {
         error: None,
     }));
     let ctx = global_context();
-    let own_uri = format!("http://127.0.0.1:{}", own.port);
-    ctx.set_nrf_uri(own_uri.clone()).await;
+    let own_uri = own.api();
+    ctx.set_nrf_uri(format!("https://127.0.0.1:{}", own.port))
+        .await;
     ctx.clear_nf_instances().await;
 
     // The SMF that only the named NRF has goes before one of the own NRF that serves any
@@ -226,6 +227,12 @@ async fn the_smf_comes_from_the_nrf_that_the_nssf_named_3619() {
         "{error:?}"
     );
     assert!(wrong.asked().is_empty());
+    // The own NRF is no other one, though its URI has the path of the API.
+    let error = goes_to(3, "", &own_uri).await;
+    assert!(
+        matches!(error, Err(SbiError::NoSmfServes { .. })),
+        "{error:?}"
+    );
     let error = goes_to(3, "", &named.api()).await;
     assert!(
         matches!(error, Err(SbiError::NoSmfServes { .. })),

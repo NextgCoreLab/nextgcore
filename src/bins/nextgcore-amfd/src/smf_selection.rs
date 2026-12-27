@@ -14,8 +14,9 @@ use nextgcore_sbi::types::{NfType, SbiServiceType};
 use nextgcore_sbi::uri_encode::encode_query_value;
 use serde_json::{json, Map, Value};
 
-use crate::context::{SNssai, Tai5gs};
+use crate::context::{AmfUe, SNssai, Tai5gs};
 use crate::sbi_path::{self, SbiError, SbiResult};
+use crate::slice_information::{instance_ids, instance_nrfs};
 use crate::slice_selection::{normal, snssai_to_json};
 
 /// The members of the `SmfSelectionSubscriptionData` (TS 29.503 §6.1.6.2.5) this AMF acts on.
@@ -130,6 +131,25 @@ pub struct SessionToServe {
     pub instances: Vec<String>,
     /// The URIs of the NRFs that the NSSF named for these instances.
     pub nrfs: Vec<String>,
+}
+
+impl SessionToServe {
+    /// One of `ue`, where it is now. An emergency session goes wherever it can, so it has no
+    /// instance.
+    pub(crate) fn of(ue: &AmfUe, s_nssai: &SNssai, dnn: Option<String>, emergency: bool) -> Self {
+        let (instances, nrfs) = match emergency {
+            true => Default::default(),
+            false => (instance_ids(ue, s_nssai), instance_nrfs(ue, s_nssai)),
+        };
+        Self {
+            s_nssai: s_nssai.clone(),
+            dnn,
+            tai: ue.nr_tai.clone(),
+            non_3gpp: ue.access_type == 2,
+            instances,
+            nrfs,
+        }
+    }
 }
 
 /// The SMF for a new PDU session.
