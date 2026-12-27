@@ -64,7 +64,7 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `bsf.limits.pdu_session_bindings` | usize | `100000` | The most PDU-session bindings held, after `--max-sess` (#3011). See [Limits](#limits). |
 | `bsf.limits.ue_bindings` | usize | `100000` | The most UE bindings held (#3011). |
 | `bsf.limits.mbs_bindings` | usize | `100000` | The most MBS-session bindings held (#3011). |
-| `bsf.stale_registration.check_interval` | u32 (seconds) | `3600` | How long a PDU session binding goes before its PCF is asked whether it is still valid (#3009; see [Lifetime of a binding](#lifetime-of-a-binding)). `0` turns the questions off; 1 to 59 fails startup. |
+| `bsf.stale_registration.check_interval` | u32 (seconds) | `3600` | How long a binding goes before its PCF is asked whether it is still valid (#3009, #3210; see [Lifetime of a binding](#lifetime-of-a-binding)). `0` turns the questions off; 1 to 59 fails startup. |
 | `bsf.sbi.oauth2.require` | bool | `false` | SBI OAuth2 bearer-token enforcement. When `true`, incoming requests must carry an NRF-issued token whose audience includes `BSF`, verified against the NRF JWKS (TS 33.501 §13.4.1 per code comment); with no NRF URI configured the server fails closed with 503 (per code comment). Also installs a process-wide OAuth2 client so outbound SBI calls attach tokens. Unlike NSACF, there is **no** CLI override flag for this knob. The outbound token client is also installed, with the knob off, under the `production` SBI profile (#1665; see [Configuration Overview](./overview.md)). |
 
 ### Parsed-but-inert / decorative YAML fields
@@ -98,7 +98,7 @@ Runtime knobs with real defaults from the clap `Args` struct in `src/bins/nextgc
 ## Behavior notes
 
 - **Create/validation semantics** (`POST /nbsf-management/v1/pcfBindings`): mandatory `dnn` + `snssai` (TS 29.521 PcfBinding, per code comment), at least one UE address (`ipv4Addr`/`ipv6Prefix`/`macAddr48` — MAC-only Ethernet bindings are valid), and at least one PCF address (`pcfFqdn`, non-empty `pcfIpEndPoints`, or `pcfDiamHost`+`pcfDiamRealm`; `bsfd-05`), each violation returning 400 `MANDATORY_IE_MISSING`. An address that does not parse is 400 `MANDATORY_IE_INCORRECT`. When the table is full, creation fails with 500 `INSUFFICIENT_RESOURCES` (#3011). Success is 201 with a `Location` header; every binding ID is random and cannot be guessed (#3010), so an ID from before a restart names no binding: DELETE and PATCH answer it 404.
-- **Feature negotiation and duplicate detection**: the BSF supports `0x6` — BindingUpdate + SamePcf, not MultiUeAddr — and, on PDU-session bindings, StaleRegistration (`0x100`, #3009) (TS 29.521 Table 5.8-1 per code comment) — and echoes the negotiated intersection per session. With SamePcf negotiated and `paraCom` present, a binding is rejected when one that has not expired has the same value for each attribute that `paraCom` has (#3016): `{supi}` alone asks for one PCF per UE. An empty `paraCom` stands for the `dnn`, `snssai` and `supi` of the binding itself. The answer is 403 `EXISTING_BINDING_INFO_FOUND` with `pcfSmFqdn`/`pcfSmIpEndPoints` extensions; MBS binding creation likewise rejects a duplicate `mbsSessionId` with 403.
+- **Feature negotiation and duplicate detection**: the BSF supports `0x106` — BindingUpdate + SamePcf + StaleRegistration (#3009, #3210), not MultiUeAddr (TS 29.521 Table 5.8-1 per code comment) — and echoes the negotiated intersection per session. With SamePcf negotiated and `paraCom` present, a binding is rejected when one that has not expired has the same value for each attribute that `paraCom` has (#3016): `{supi}` alone asks for one PCF per UE. An empty `paraCom` stands for the `dnn`, `snssai` and `supi` of the binding itself. The answer is 403 `EXISTING_BINDING_INFO_FOUND` with `pcfSmFqdn`/`pcfSmIpEndPoints` extensions; MBS binding creation likewise rejects a duplicate `mbsSessionId` with 403.
 - **Discovery semantics**: `GET /pcfBindings` requires a UE-address query parameter (TS 29.521 §4.2.4.2 per code comment) — SUPI/GPSI/DNN-only queries get 400 `MANDATORY_QUERY_PARAM_MISSING`, and an address that does not parse gets 400 `MANDATORY_QUERY_PARAM_INCORRECT` (#3161); no match returns **204** (not 404); multiple matches return 400 `MULTIPLE_BINDING_INFO_FOUND`. MBS discovery uses the `mbs-session-id` query parameter (TS 29.521 §4.2.4.4 per code comment), accepting legacy `mbsSessionId` leniently. PATCH bodies must be `application/merge-patch+json` (TS 29.521 §5.2 per code comment); `application/json` and an absent Content-Type are accepted leniently, anything else is 415.
 - **Event subscriptions and notifications** (#98, TS 29.521 §4.2.6–§4.2.8). `POST /nbsf-management/v1/subscriptions` creates a subscription (201 + `Location`), `PUT /subscriptions/{subId}` replaces it (200; 404 when unknown) and `DELETE` removes it (204; 404 when unknown). `BsfSubscription` requires **four** members — `events`, `notifUri`, `notifCorreId` and `supi` — and a `notifUri` that is not an absolute `http(s)` URI is refused at ingress rather than failing silently at every notification.
   - On PCF-binding **register** and **deregister** (both PDU-session and UE bindings) the BSF POSTs a `BsfNotification` to each matching subscriber. The `notifCorreId` + `eventNotifs` form is emitted, so both members are always present — `BsfNotification`'s `oneOf` is satisfied by neither branch if `eventNotifs` appears without `notifCorreId`. The notification carries the binding identity (`pcfForPduSessInfos` or `pcfForUeInfo`), not just an id, so a consumer can tell **which** PCF now serves the session — the point of a PCF watching for a binding created by a different PCF. Every attribute that the binding holds is sent (#3015): `pcfFqdn`, `pcfIpEndPoints`, `pcfId`, `pcfSetId` and `bindLevel`, and for a PDU session also `ipv4Addr`, `ipDomain`, `ipv6Prefixes` and `macAddrs`.
@@ -133,22 +133,24 @@ the number of bindings.
 
 ## Lifetime of a binding
 
-A PDU-session binding stays until its PCF removes it (#3009). Age alone does not end it: a PDU session
-can last for days, and only the PCF knows whether it still exists. Two things end a binding earlier:
+A binding stays until its PCF removes it (#3009). Age alone does not end it: a PDU session can last for
+days, and only the PCF knows whether it still exists. The same holds for the bindings of a UE and of an
+MBS session (#3210). Two things end a binding earlier:
 
-- **The `expiry` its PCF gave**, an RFC 3339 time that is not in the TS 29.521 `PcfBinding`.
+- **The `expiry` its PCF gave** for a PDU session, an RFC 3339 time that is not in the TS 29.521
+  `PcfBinding`.
 - **The PCF calling it invalid** (TS 29.521 §4.2.8.2, feature StaleRegistration). A PCF that negotiated
-  the feature and gave a `cleanUpCallbackUri` is asked there, with up to 100 `bindingIds` in a request.
+  the feature and gave a `cleanUpCallbackUri` is asked there, with up to 100 `bindingIds` of one kind in a request.
   The BSF removes the bindings the PCF calls invalid, and asks about the others again later. No answer,
   an error, a 204 and an answer not in the form of `BsfNotificationRsp` remove nothing; the BSF asks
   again after 2.5 to 5 minutes. Subscribers are told about such a removal as about a deregistration.
-  `bsf_pcf_bindings_unanswered` counts the bindings whose PCF has not confirmed them for an hour after it
+  `bsf_pcf_bindings_unanswered` counts, for each kind, the bindings whose PCF has not confirmed them for an hour after it
   was first asked.
 
 Each binding is asked about at a random time in the second half of `check_interval`, and at most 8
 requests run at once, so bindings registered together do not cause a burst.
 
-pcfd gives a `cleanUpCallbackUri` with every registration. The URI ends in the PCF's NF instance ID, and
+pcfd registers PDU sessions only, and gives a `cleanUpCallbackUri` with every registration. The URI ends in the PCF's NF instance ID, and
 a PCF with another ID answers 404. So the bindings a crashed PCF left behind are cleaned up only when it
 comes back **with the same instance ID**: set `NEXTGCORE_PCF_INSTANCE_ID` (a UUID v4, one per PCF).
 Without it pcfd takes a new ID at each start and those bindings stay until the BSF restarts, counted in
