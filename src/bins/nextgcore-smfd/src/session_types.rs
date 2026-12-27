@@ -147,6 +147,18 @@ impl Allowed {
         }
     }
 
+    /// The same IP versions, but not in one session.
+    pub fn one_at_a_time(self) -> Self {
+        Self {
+            ipv4v6: false,
+            ..self
+        }
+    }
+
+    pub fn has_both_at_once(self) -> bool {
+        self.ipv4v6
+    }
+
     /// Whether a session may have an IPv6 prefix.
     pub fn has_ipv6(self) -> bool {
         self.ipv6
@@ -264,7 +276,7 @@ impl Shortage {
     }
 
     /// Count it, and tell the operator, who has to do something about it.
-    pub fn note(self, dnn: &str, sst: u8, sd: Option<&str>) {
+    pub fn note(self, dnn: &str, slice: Option<(u8, Option<&str>)>) {
         crate::session_metrics::observe_shortage(self);
         let what = match self {
             Self::Ipv4Address => "no IPv4 address is free; add a subnet to smf.session",
@@ -276,10 +288,11 @@ impl Shortage {
                 "the UPF has no TAP device for this network instance; see its --ethernet-tap"
             }
         };
-        let sd = sd.unwrap_or("none");
-        log::warn!(
-            "DNN {dnn}, SST {sst}, SD {sd}: a session goes without a type that it may have: {what}"
-        );
+        let of = match slice {
+            Some((sst, sd)) => format!("SST {sst}, SD {}", sd.unwrap_or("none")),
+            None => "in EPS".into(),
+        };
+        log::warn!("DNN {dnn}, {of}: a session goes without a type that it may have: {what}");
     }
 }
 

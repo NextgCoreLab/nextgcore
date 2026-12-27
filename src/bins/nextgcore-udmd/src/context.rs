@@ -697,6 +697,9 @@ pub struct UdmEeSubscription {
     /// derived with [`UdmEeSubscription::set_raw`]. `None`: none was asked for, and
     /// the subscription lasts until it is deleted.
     pub expiry: Option<u64>,
+    /// #3628: the consumer gave it again after a data loss, and it has no `amf_leg` since. The
+    /// AMF may know it.
+    pub restored: bool,
 }
 
 fn take_expired(list: &mut HashMap<String, UdmEeSubscription>, now: u64) -> Vec<UdmEeSubscription> {
@@ -804,6 +807,7 @@ impl UdmEeSubscription {
             amf_leg: None,
             owner: None,
             expiry: None,
+            restored: false,
         };
         sub.set_raw(raw);
         sub
@@ -1996,6 +2000,38 @@ impl UdmContext {
         ee_list.get(id).cloned()
     }
 
+    /// #3628: the subscription that `again` of the same consumer replaces, for the same UE: the
+    /// one with `old_id`. Only when there is none, one that is the same: the same callback,
+    /// `notifyCorrelationId` and `monitoringConfigurations`. The callback alone is not enough,
+    /// as a consumer may use one for several subscriptions.
+    pub fn ee_subscription_held(
+        &self,
+        again: &UdmEeSubscription,
+        old_id: Option<&str>,
+    ) -> Option<UdmEeSubscription> {
+        let ee_list = self.ee_subscription_list.read().ok()?;
+        let now = now_unix_secs();
+        let of_the_same = |s: &UdmEeSubscription| {
+            s.ue_identity == again.ue_identity && s.owner == again.owner && !s.is_expired(now)
+        };
+        let by_id = old_id.and_then(|id| ee_list.get(id));
+        if let Some(held) = by_id.filter(|s| of_the_same(s)) {
+            return Some(held.clone());
+        }
+        let asked = |s: &UdmEeSubscription| -> Option<[serde_json::Value; 2]> {
+            let mut body: serde_json::Value = serde_json::from_str(&s.raw).ok()?;
+            let members = ["notifyCorrelationId", "monitoringConfigurations"];
+            Some(members.map(|member| body[member].take()))
+        };
+        let wanted = asked(again)?;
+        let is_same = |s: &&UdmEeSubscription| {
+            of_the_same(s)
+                && s.callback_reference == again.callback_reference
+                && asked(s).as_ref() == Some(&wanted)
+        };
+        ee_list.values().find(is_same).cloned()
+    }
+
     /// udmd#0: Remove an EE subscription by ID.
     pub fn ee_subscription_remove(&self, id: &str) -> Option<UdmEeSubscription> {
         let mut ee_list = self.ee_subscription_list.write().ok()?;
@@ -2079,6 +2115,7 @@ impl UdmContext {
         };
         match list.get_mut(id) {
             Some(sub) => {
+                sub.restored &= leg.is_none();
                 sub.amf_leg = leg;
                 true
             }

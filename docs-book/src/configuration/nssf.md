@@ -70,6 +70,7 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `nssf.home_nssf[]` (home_plmn, uri) | list | absent → the NRF is asked | Where the NSSFs of the home PLMNs of roaming UEs are (TS 23.502 §4.3.2.2.3.3 step 2), for home-routed sessions: see "Home-routed sessions" below. `uri` is `http(s)://host[:port]` without a path; the transport is that of the SBI profile. Several entries for one home PLMN are tried in their order. `home_plmn` is written as in `nssf.snssai_restrictions[]`. An entry that cannot be used fails start-up, naming the field (#2982). |
 | `nssf.amf_set_id` | string | absent | Target AMF Set for AMF re-selection, emitted as `targetAmfSet` (TS 29.531 §5.2.2.2.2 step 2a per code comment). CLI `--target-amf-set` overrides the YAML value. When neither is set, `targetAmfSet` is **omitted** (#93): it previously derived `<mcc>-<mnc>-01-001` from the UE's serving-PLMN TAI, which is syntactically valid and an AMF set nobody deployed, so the AMF re-selected against a set that does not exist. It is also suppressed when a `candidateAmfList` is present, since TS 29.531 §6.1.6.2.2 makes those two alternative ways to steer re-selection and the candidate list is the more specific one. |
 | `nssf.nssai_mapping[]` (serving, home) | list | absent → `pdn-connection` answers 403 | VPLMN→HPLMN S-NSSAI mapping served as `mappingOfNssai` on `slice-info-request-for-pdn-connection` (TS 29.531 §5.2.2.2.5, feature RSIPCE). Operator-provisioned because nothing in this core derives it — the registration path only echoes a mapping the consumer supplied. With no entries the scenario answers the spec's own 403 `SNSSAI_NOT_SUPPORTED` (§5.2.2.2.5 step 2b) rather than a fabricated mapping. |
+| `nssf.snssai_replacement_file` | path | absent → no `SNSSAI_REPLACEMENT_REPORT` | The file with the S-NSSAIs that are unavailable and those that take their place (#2994): see "Network Slice Replacement" below. A file that is missing or wrong fails the start. |
 | `nssf.supported_snssai_list` | list | absent → **no restriction (allow-all)** | Optional explicit set of S-NSSAIs supported in this PLMN (TS 29.531 §6.2.3.2.3.1 per code comment). When present, an NSSAIAvailability PUT/PATCH reporting an S-NSSAI outside the set is rejected with 403 `SNSSAI_NOT_SUPPORTED`. Absent means allow-all (matched-sim back-compat), **not** an empty set. |
 | `nssf.supported_snssai_list[].sst` | u8 | **required** | Slice/Service Type of the S-NSSAI. |
 | `nssf.supported_snssai_list[].sd` | string | absent (no SD) | Slice Differentiator as a hex string. The reserved value `FFFFFF` (and any non-hex string) is treated as "no SD". |
@@ -84,6 +85,32 @@ Unknown YAML keys are silently ignored by serde. In the shipped example file:
 - **`nssf.sbi.tls.*` (enabled/cert/key/ca/min_version) is inert.** TLS is CLI-flag-only, and even those flags only populate a legacy config (next section).
 
 Note this differs from some sibling NFs: `nssf.sbi.server[]` **is** read here (and wins over the CLI flags), and there is no `--nrf-uri` CLI fallback.
+
+## Network Slice Replacement (`nssf.snssai_replacement_file`)
+
+With this file you tell the AMFs which S-NSSAI to use in place of one that is overloaded or taken down (TS 23.501 §5.15.19, TS 29.531 §5.3.2.5.1, #2994). The NSSF does not detect this itself: the file is the only input.
+
+```yaml
+- snssai: { sst: 1, sd: "000001" }        # unavailable
+  alternative: { sst: 1, sd: "000002" }   # takes its place
+- snssai: { sst: 2 }
+  alternative: { sst: 1 }
+  percent_of_ues: 30
+```
+
+| Member | Default | Description |
+|---|---|---|
+| `snssai`, `alternative` | required | The two S-NSSAIs. `sd` has six hexadecimal digits. An alternative must not be replaced itself. |
+| `home_plmn` (`mcc`, `mnc`) | absent → serving PLMN | The home PLMN of both S-NSSAIs. Only a consumer that subscribed with this `plmnId` hears of the entry. |
+| `new_ues_only` | `false` | The replacement applies to UEs that register from now on (`newUesInd`). |
+| `percent_of_ues` | absent → all UEs | The replacement applies to this part of the registered UEs (`percValueNumUes`, 0 to 100). Not together with `new_ues_only`. |
+| `ends_for_new_ues_only` | `false` | When the S-NSSAI is back, PDU sessions on the alternative stay there (`NEW_UES_TERMINATION`), and do not move back (`ALL_UES_TERMINATION`). |
+
+- **The file is read every second.** Remove an entry when the S-NSSAI is available again. Write `[]` when nothing is replaced. A change counts when two readings in a row give the same text. A file that is wrong, empty or gone changes nothing, and the log has an error.
+- **In Kubernetes** mount the ConfigMap as a directory. A `subPath` mount does not follow a change of the ConfigMap.
+- **Consumers** that subscribed to `SNSSAI_REPLACEMENT_REPORT` get `altNssai` with the entries that are new, changed or ended, for the S-NSSAIs of their `nsrpSubscribeInfo`. A new subscription hears within about a second of what is in force. A notification that fails is sent again after 2 s, 4 s and so on, at most a minute apart.
+- **After a restart** a consumer hears only of what changed meanwhile, if the NSSF has a state file.
+- **The AMF of this project does not subscribe to this event yet** (nextgcore #3692). The NSSF's own answers to a slice selection do not change with the file.
 
 ## Command-line flags
 

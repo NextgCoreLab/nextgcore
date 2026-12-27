@@ -61,6 +61,7 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `ausf.sbi.oauth2.require` | bool | `false` | SBI OAuth2 enforcement (Wave-6 H8; TS 33.501 §13.4.1, TS 29.510 §5.4.2 per code comment). Not part of the typed structs: `oauth2_required()` re-reads the file as a raw YAML value, root-key agnostic (true iff **any** top-level section sets `sbi.oauth2.require: true`). When on, incoming requests need an NRF-issued Bearer token with audience `AUSF` and outbound Nudm calls attach tokens. The `NEXTGCORE_SBI_OAUTH2_REQUIRE` env var, **when set to any value**, wins in both directions. |
 | `ausf.disaster_roaming` | bool | `false` | Whether an authentication with `disasterRoamingInd: true` is served (TS 33.501 §6.1.2, #2651). If not, it is refused with 403 `SERVING_NETWORK_NOT_AUTHORIZED` and the UDM is not asked. |
 | `ausf.serving_networks` | list of strings | absent → any | The serving networks an authentication may name when neither the network header nor a verified token tells the AMF's network (#2650). Each is `MCC-MNC` or, for an SNPN, `MCC-MNC-NID` with a NID of 11 hexadecimal digits. Anything else fails the start. |
+| `ausf.udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm) | How fast the authentication results are given to the UDM again after a data loss (#3628). An unknown key, or a value that cannot work, stops the start. |
 | `ausf.served_subscribers` | object | absent → everybody | Which subscribers the profile at the NRF says this AUSF serves (`ausfInfo`): `supi_ranges`, `routing_indicators`, `group_id`. See [Served subscribers](overview.md#served-subscribers). A wrong value stops the start. |
 
 ### Parsed-but-inert / decorative YAML fields
@@ -119,6 +120,16 @@ From the clap `Args` struct in `src/bins/nextgcore-ausfd/src/app.rs`:
   To size it, take the subscribers that may authenticate at the same time at the busiest moment, for example after a restart of a gNB or an AMF, and leave room for those whose UE never answers: each holds its place for `--auth-timeout`. An entry takes at most 3 KB, so the default needs up to 12 MB when full.
 - **KAUSF (`--max-kausf`).** The AUSF keeps the latest KAUSF of each subscriber, with the SoR and UPU counters, for Nausf_SoRProtection and Nausf_UPUProtection (TS 33.501 §6.14.1). It has no time limit. Set the flag to at least the number of subscribers this AUSF serves. An entry takes roughly half a kilobyte, so the default needs about 32 MB when full. When it is full, the KAUSF of the oldest authentication is removed and wiped. SoR and UPU protection for that UE then get 404 `CONTEXT_NOT_FOUND` until it authenticates again; its registration is not affected. `ausf_kausf_evicted_total` counts each one, and the log warns at most once a minute.
 - **A late DELETE.** The AMF may delete an authentication result hours later, when it purges the UE (TS 29.509 §5.2.2.2.5). The KAUSF entry keeps the `authCtxId` and the NF that started the authentication, without a key of its own, so the DELETE is still answered 204 and passed on to the UDM. After a newer authentication or an eviction it gets 404.
+
+## Restoration at the UDM
+
+When a UDR has lost data, the UDM tells the AUSF which UEs may be affected (TS 23.527 §6.7.2, #3628). The AUSF then gives the UDM the results of their authentications again. **Update the UDM before the AUSF:** an older UDM lets an old result replace a later one of another AUSF.
+
+- What the AUSF has is the latest successful authentication of a UE, as long as its KAUSF is kept (`--max-kausf`) and the AMF has not deleted it. After a restart it has none.
+- `ausf.udm_restoration` has the keys, the defaults and the pauses of [`amf.udm_restoration`](amf.md#restoration-at-the-udm).
+- **Alarm on `ausf_udm_restoration_waiting_ues`** when it does not go down after a data loss. `ausf_udm_restoration_ues_total{result}` counts the UEs that wait no longer: `restored`, `authenticated_elsewhere` (the UDM has a later result) and `given_up`.
+- The notification can name the data to restore. No such name is about the AUSF (TS 29.503 Table 6.2.6.3.8-1), so with `dataToResync` the AUSF does nothing.
+- The AUSF is notified at `/nausf-callback/v1/data-restoration-notify/{token}`, which is in its NRF profile. Without an access token it takes the notification only from a UDM, by its client certificate and the NRF.
 
 ## Metrics endpoint (#1334)
 

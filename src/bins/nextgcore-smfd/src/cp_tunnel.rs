@@ -44,6 +44,9 @@ const WAIT: Duration = Duration::from_secs(1);
 /// How long a no holds before the UPF is asked again.
 const AGAIN: Duration = Duration::from_secs(60);
 
+/// MAX_INITIAL_RTR_ADVERTISEMENTS (RFC 4861 §10).
+const FIRST_ADVERTISEMENTS: u32 = 3;
+
 /// A session's tunnel, both ends. Kept with the session, also in the state file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +175,13 @@ fn g_pdu(teid: u32, packet: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A random time between two unsolicited advertisements: MIN_DELAY_BETWEEN_RAS to
+/// MAX_INITIAL_RTR_ADVERT_INTERVAL (RFC 4861 §10).
+pub fn advertisement_gap() -> Duration {
+    let [a, b, ..] = random();
+    Duration::from_millis(3_000 + u64::from(u16::from_be_bytes([a, b])) % 13_001)
+}
+
 fn random() -> [u8; 16] {
     *uuid::Uuid::new_v4().as_bytes()
 }
@@ -182,7 +192,7 @@ impl CpTunnel {
         Self::bind_toward(bind, address, crate::gtp_path::GTPU_PORT).await
     }
 
-    async fn bind_toward(
+    pub(crate) async fn bind_toward(
         bind: SocketAddr,
         address: Ipv4Addr,
         upf_port: u16,
@@ -298,6 +308,22 @@ impl CpTunnel {
         };
         if let Some((packet, to)) = packet {
             self.send(&packet, to).await;
+        }
+    }
+
+    /// The first advertisements of a session in EPS (#3542, RFC 4861 §6.2.4): nothing tells
+    /// this SMF when the UE can be reached, so there are some, `gap` before each. A UE that asks
+    /// is answered at any time.
+    pub async fn advertise_first(&self, ends: Ends, gap: impl Fn() -> Duration) {
+        for _ in 0..FIRST_ADVERTISEMENTS {
+            tokio::time::sleep(gap()).await;
+            let open = locked(&self.teids)
+                .get(&ends.smf_teid)
+                .is_some_and(|u| matches!(u, Use::Session(e, _) if *e == ends));
+            if !open {
+                return;
+            }
+            self.advertise(ends.smf_teid).await;
         }
     }
 

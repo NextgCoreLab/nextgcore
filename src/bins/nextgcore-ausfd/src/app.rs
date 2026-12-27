@@ -153,6 +153,8 @@ struct AusfSection {
     serving_networks: Vec<String>,
     /// The subscribers that the profile at the NRF says this AUSF serves (#3511)
     served_subscribers: Option<nextgcore_sbi::subscriber::ServedSubscribers>,
+    /// How fast the results are given to the UDM again after a data loss (#3628)
+    udm_restoration: Option<nextgcore_sbi::restoration_run::Pace>,
     sbi: Option<SbiYaml>,
 }
 
@@ -334,6 +336,8 @@ pub async fn run() -> Result<()> {
                         let served = served
                             .info(nextgcore_sbi::types::NfType::Ausf)
                             .map_err(|e| anyhow::anyhow!("ausf.served_subscribers.{e}"))?;
+                        crate::udm_restoration::configure(ausf.udm_restoration.unwrap_or_default())
+                            .map_err(|e| anyhow::anyhow!("ausf.udm_restoration: {e}"))?;
                         if let Ok(mut context) = ausf_self().write() {
                             context.set_disaster_roaming(ausf.disaster_roaming);
                             context.set_serving_networks(networks);
@@ -404,7 +408,8 @@ pub async fn run() -> Result<()> {
         &sbi_addr,
         "--sbi-addr (or ausf.sbi.server[0].address in the config file)",
     );
-    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr);
+    let mut sbi_server_config = NextgcoreSbiServerConfig::new(sbi_addr)
+        .with_oauth2_callback_exemptions(vec![crate::udm_restoration::oauth2_callback_exemption()]);
     // #3689: `--tls` reaches the listener under `dev`. The certificate of the profile wins
     // under `production`.
     if args.tls {
@@ -570,6 +575,7 @@ async fn ausf_sbi_route(request: SbiRequest) -> SbiResponse {
     // - /nausf-auth/v1/ue-authentications/{authCtxId}/eap-session
     // - /nausf-sorprotection/v1/{supi}/ue-sor      (TS 29.509, F-03)
     // - /nausf-upuprotection/v1/{supi}/ue-upu      (TS 29.509, F-03)
+    // - /nausf-callback/v1/data-restoration-notify/{token}
 
     if parts.len() < 3 {
         return send_not_found("Invalid path", None);
@@ -578,6 +584,10 @@ async fn ausf_sbi_route(request: SbiRequest) -> SbiResponse {
     let service = parts[0];
     let _version = parts[1];
     let resource = parts[2];
+
+    if service == "nausf-callback" {
+        return crate::udm_restoration::route(method, &parts[2..], &request);
+    }
 
     match (service, resource, method) {
         // UE Authentication Service (nausf-auth)
@@ -2073,7 +2083,6 @@ impl UdmFailure {
 /// asked again, at most once in a while ([`SearchAgain`]), and then it is an error.
 pub(crate) async fn choose_udm(subscriber: Subscriber<'_>) -> Result<Producer, String> {
     let subscriber = subscriber.at_a_udm();
-    let sbi_ctx = nextgcore_sbi::context::global_context();
     let service = nextgcore_sbi::types::SbiServiceType::NudmUeau;
     if nextgcore_sbi::delegated::delegates() {
         let udm = nextgcore_sbi::types::NfType::Udm;
@@ -2081,16 +2090,7 @@ pub(crate) async fn choose_udm(subscriber: Subscriber<'_>) -> Result<Producer, S
         return Ok(Producer::Delegated(wanted));
     }
     let serves = |udm: &NfInstance| subscriber.is_served_at(udm);
-    // #664: a cache miss (startup discovery failed, or the last UDM was evicted
-    // as unreachable) re-discovers.
-    static SEARCHES: SearchAgain = SearchAgain::new();
-    let known = || sbi_ctx.find_nf_instances_by_service(service);
-    let search = || async {
-        if let Err(e) = discover_nf_from_nrf("UDM", "nudm-ueau").await {
-            log::warn!("UDM re-discovery failed: {e}");
-        }
-    };
-    let instances = SEARCHES.unless_served(known, serves, search).await;
+    let instances = known_udms(subscriber).await;
     if !instances.is_empty() && !instances.iter().any(serves) {
         return Err(format!(
             "none of the {} known UDMs serves the subscriber",
@@ -2102,6 +2102,32 @@ pub(crate) async fn choose_udm(subscriber: Subscriber<'_>) -> Result<Producer, S
     if let Some((host, port)) = discovered {
         return Ok(Producer::At(host, port));
     }
+    configured_udm()
+}
+
+/// The UDMs that the NRF listed. When none of them serves the `subscriber`, the NRF is asked
+/// again before, but not often.
+pub(crate) async fn known_udms(subscriber: Subscriber<'_>) -> Vec<NfInstance> {
+    let subscriber = subscriber.at_a_udm();
+    let sbi_ctx = nextgcore_sbi::context::global_context();
+    // #664: a cache miss (startup discovery failed, or the last UDM was evicted
+    // as unreachable) re-discovers.
+    static SEARCHES: SearchAgain = SearchAgain::new();
+    let service = nextgcore_sbi::types::SbiServiceType::NudmUeau;
+    let known = || sbi_ctx.find_nf_instances_by_service(service);
+    let serves = |udm: &NfInstance| subscriber.is_served_at(udm);
+    SEARCHES.unless_served(known, serves, search_udms).await
+}
+
+/// Ask the NRF for the UDMs.
+pub(crate) async fn search_udms() {
+    if let Err(e) = discover_nf_from_nrf("UDM", "nudm-ueau").await {
+        log::warn!("UDM re-discovery failed: {e}");
+    }
+}
+
+/// The UDM of `UDM_SBI_ADDR`/`UDM_SBI_PORT`.
+pub(crate) fn configured_udm() -> Result<Producer, String> {
     let host = std::env::var("UDM_SBI_ADDR")
         .map_err(|_| "no UDM discovered and UDM_SBI_ADDR not set".to_string())?;
     let port = std::env::var("UDM_SBI_PORT")
@@ -2464,7 +2490,7 @@ fn build_nf_profile(
         }
     }
 
-    nextgcore_sbi::nf_profiles::visible_to_nwdaf(
+    let profile = nextgcore_sbi::nf_profiles::visible_to_nwdaf(
         nextgcore_sbi::nf_addressing::classify_profile_host(
             serde_json::json!({
                 "nfInstanceId": nf_instance_id,
@@ -2477,7 +2503,10 @@ fn build_nf_profile(
             }),
             sbi_addr,
         ),
-    )
+    );
+    // #3628: a UDM says there that it may have lost data.
+    let base = nextgcore_sbi::uri_encode::uri_base(scheme, sbi_addr, sbi_port);
+    crate::udm_restoration::subscribed(profile, &base)
 }
 
 /// Register AUSF with NRF (B23.4)

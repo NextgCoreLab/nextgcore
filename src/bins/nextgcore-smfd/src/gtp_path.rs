@@ -624,6 +624,7 @@ impl GtpPathManager {
         epco: Option<&[u8]>,
         include_ambr: bool,
         include_bearer_qos: bool,
+        cause: Gtp2Cause,
     ) -> GtpSendResult {
         let message = build_create_session_response(
             sess,
@@ -635,6 +636,7 @@ impl GtpPathManager {
             epco,
             include_ambr,
             include_bearer_qos,
+            cause,
         );
 
         self.set_xact_response(xact_id, message.clone());

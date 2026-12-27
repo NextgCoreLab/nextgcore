@@ -203,6 +203,8 @@ Each NF's `metrics.rs`. Every `result` is `success` for a 2xx answer, else `fail
 | `ausf_authentications_dropped_total` | counter | | running authentications dropped, the oldest first, because the limit `--max-ue` was reached (#2642) |
 | `ausf_kausf_evicted_total` | counter | | KAUSF anchors of the oldest authentications removed because `--max-kausf` were stored (#2642) |
 | `ausf_udm_reports_given_up_total` | counter | `report` (`result`, `removal`) | authentication results, and removals of one, that the UDM was not told after all tries (#2645, #2649) |
+| `ausf_udm_restoration_waiting_ues` | gauge | | UEs whose authentication result is not yet restored at the UDM after a data loss, see [the AUSF](configuration/ausf.md#restoration-at-the-udm) |
+| `ausf_udm_restoration_ues_total` | counter | `result` | UEs that left the restoration: `restored`, `authenticated_elsewhere`, `given_up` |
 | `udm_operations_total` | counter | `service` (a TS 29.503 Nudm service), `operation` (`generate_auth_data`, `auth_event`, `auth_event_cancel`, `amf_registration`, `amf_registration_update`, `amf_deregistration`, `smf_registration`, `smf_deregistration`, `get_registrations`, `get`, `subscribe`, `unsubscribe`, `modify_subscription`, `other`), `result` | Nudm operations answered |
 | `udm_ue_contexts`, `udm_amf_registered_ues`, `udm_pdu_sessions`, `udm_sdm_subscriptions` | gauge | | UE contexts, UEs with an AMF registered for 3GPP access, SMF-registered PDU sessions, SDM subscriptions |
 | `udm_ue_contexts_dropped_total` | counter | | UE contexts dropped, the longest idle first, because the limit `global.max.ue` was reached (#2769) |

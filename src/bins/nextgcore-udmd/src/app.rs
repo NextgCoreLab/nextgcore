@@ -3481,6 +3481,45 @@ async fn ee_subscribed_supi(ue_identity: &str) -> Result<Option<String>, Box<Sbi
     }
 }
 
+/// #3628: put `again` in the place of the subscription that it restores, if this UDM still has
+/// that. It keeps its ID, and what the AMF has for it.
+fn replace_ee_subscription(again: &UdmEeSubscription, old_id: Option<&str>) -> Option<String> {
+    if !again.restored {
+        return None;
+    }
+    let udm = udm_self();
+    let udm = udm.read().ok()?;
+    let held = udm.ee_subscription_held(again, old_id)?;
+    let id = held.id;
+    let again = UdmEeSubscription {
+        id: id.clone(),
+        restored: held.amf_leg.is_none(),
+        ..again.clone()
+    };
+    udm.ee_subscription_update(again).then_some(id)
+}
+
+/// Store a new EE subscription. Returns its ID, or the answer when there is no room.
+async fn store_ee_subscription(sub: UdmEeSubscription) -> Result<String, Box<SbiResponse>> {
+    let id = sub.id.clone();
+    let stored = udm_self()
+        .read()
+        .ok()
+        .and_then(|context| context.ee_subscription_store(sub));
+    let Some(lapsed) = stored else {
+        // TS 29.500 Table 5.2.7.2-1 (#2788).
+        return Err(Box::new(send_problem(
+            500,
+            "INSUFFICIENT_RESOURCES",
+            "the EE subscription could not be stored",
+        )));
+    };
+    for sub in lapsed {
+        crate::ee_amf::release_with(&sub, false).await;
+    }
+    Ok(id)
+}
+
 /// udmd#0: Nudm_EE CreateEeSubscription (TS 29.503 5.5.2.2 / 6.4).
 pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("EE Subscribe: {ue}", ue = log_ue(ue_identity));
@@ -3497,6 +3536,18 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
     let mut ee_sub: serde_json::Value = match serde_json::from_str(body) {
         Ok(p) => p,
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
+    };
+    // #3628: whether the consumer gives a subscription again after a data loss, and which.
+    let restored = match crate::uecm::Reason::of(&ee_sub) {
+        Ok(reason) => reason != crate::uecm::Reason::New,
+        Err(problem) => return problem.into_response(),
+    };
+    let old_id = match ee_sub.as_object_mut() {
+        Some(members) => {
+            members.retain(|member, _| !crate::uecm::REQUEST_ONLY.contains(&member.as_str()));
+            members.remove("subscriptionId")
+        }
+        None => None,
     };
     // #2125: the expiry asked for, granted (capped) before anything is stored;
     // the granted one is what is stored and echoed (TS 29.503 §5.5.2.2.2).
@@ -3537,22 +3588,15 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
     let mut sub = UdmEeSubscription::for_ue(ue_identity, callback_reference, ee_sub.to_string());
     sub.supi = supi;
     sub.owner = owner;
-    let subscription_id = sub.id.clone();
-    let stored = udm_self()
-        .read()
-        .ok()
-        .and_then(|context| context.ee_subscription_store(sub));
-    let Some(lapsed) = stored else {
-        // TS 29.500 Table 5.2.7.2-1 (#2788).
-        return send_problem(
-            500,
-            "INSUFFICIENT_RESOURCES",
-            "the EE subscription could not be stored",
-        );
+    sub.restored = restored;
+    let old_id = old_id.as_ref().and_then(|id| id.as_str());
+    let subscription_id = match replace_ee_subscription(&sub, old_id) {
+        Some(id) => id,
+        None => match store_ee_subscription(sub).await {
+            Ok(id) => id,
+            Err(refused) => return *refused,
+        },
     };
-    for sub in lapsed {
-        crate::ee_amf::release_with(&sub, false).await;
-    }
     // #1440 (TS 23.502 §4.15.3.2.3 step 3a): an AMF-detected event is subscribed
     // at the UE's serving AMF, after this answers, so the consumer's timeout is
     // never spent on the AMF; until the AMF confirms, the UDM reports it itself.
@@ -5040,7 +5084,7 @@ pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse 
         None => return send_bad_request("Missing request body", Some("MISSING_BODY")),
     };
 
-    let auth_event: serde_json::Value = match serde_json::from_str(body) {
+    let mut auth_event: serde_json::Value = match serde_json::from_str(body) {
         Ok(p) => p,
         Err(e) => return send_bad_request(&format!("Invalid JSON: {e}"), Some("INVALID_JSON")),
     };
@@ -5073,9 +5117,33 @@ pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse 
 
     log::info!("Auth Event: success={success}");
 
+    // #3628: whether the AUSF gives a result again after a data loss.
+    let restored = match crate::uecm::Reason::of(&auth_event) {
+        Ok(reason) => reason != crate::uecm::Reason::New,
+        Err(problem) => return problem.into_response(),
+    };
+    if let Some(members) = auth_event.as_object_mut() {
+        members.retain(|member, _| !crate::uecm::REQUEST_ONLY.contains(&member.as_str()));
+    }
     let Some((network, event_id)) = auth_event_of(supi, &auth_event) else {
         return wrong_serving_network();
     };
+    if restored {
+        // The UE may have been authenticated by another AUSF since.
+        match crate::sbi_path::udm_nudr_dr_query_auth_status(supi, network).await {
+            Ok(r) if r.is_success() => {
+                let stored = r.http.content.as_deref().unwrap_or_default();
+                let stored = serde_json::from_str(stored).unwrap_or_default();
+                if is_newer(&stored, &auth_event) {
+                    let detail = "a later authentication is stored";
+                    return send_problem(403, "MODIFICATION_NOT_ALLOWED", detail);
+                }
+            }
+            Ok(r) if r.status == 404 => {}
+            Ok(r) => return crate::upstream::failed("UDR", Some(r.status)),
+            Err(_) => return crate::upstream::failed("UDR", None),
+        }
+    }
 
     // Record the auth event in the local UE context.
     {
@@ -5103,6 +5171,7 @@ pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse 
     // udmd-09: PUT the AuthEvent to UDR authentication-status (TS 29.505
     // §6.3.3 / TS 29.503 §5.4.2). Best-effort: log but do not fail the
     // 201 if UDR is unavailable (matched-sim has no udrd auth-status resource).
+    // One that is restored is there for the UDR only, and the AUSF tries it again.
     match crate::udm_nudr_dr_send_auth_status_put(supi, &auth_event).await {
         Ok(r) if r.is_success() => {
             log::debug!("[{supi}] Auth status persisted to UDR ({})", r.status);
@@ -5113,12 +5182,18 @@ pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse 
                 r.status,
                 ue = log_ue(supi)
             );
+            if restored {
+                return crate::upstream::failed("UDR", Some(r.status));
+            }
         }
         Err(e) => {
             log::warn!(
                 "[{ue}] UDR auth-status PUT failed: {e} (degraded)",
                 ue = log_ue(supi)
             );
+            if restored {
+                return crate::upstream::failed("UDR", None);
+            }
         }
     }
 
@@ -9778,6 +9853,8 @@ mod tests {
         statuses: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
         /// The UDR answers every authentication-status request 503.
         status_down: std::sync::atomic::AtomicBool,
+        /// The UDR takes no authentication-status, but gives those that it has.
+        status_read_only: std::sync::atomic::AtomicBool,
     }
 
     async fn mock_udr_ueau(state: Arc<UeauUdrState>, request: SbiRequest) -> SbiResponse {
@@ -9786,7 +9863,8 @@ mod tests {
         let path = uri.split('?').next().unwrap_or(&uri).to_string();
         if path.contains("authentication-status") {
             use std::sync::atomic::Ordering::SeqCst;
-            if state.status_down.load(SeqCst) {
+            let refused = method == "PUT" && state.status_read_only.load(SeqCst);
+            if refused || state.status_down.load(SeqCst) {
                 return SbiResponse::with_status(503);
             }
             let network = path.rsplit('/').next().unwrap_or_default();
@@ -9912,6 +9990,69 @@ mod tests {
             assert_eq!(confirm(event(name, 1)).await.0, 400, "{name}");
             assert_eq!(delete(other_id.clone(), event(name, 1)).await, 400);
         }
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+    }
+
+    /// #3628: after a data loss the AUSF gives a result again. It does not replace a later one,
+    /// and the AUSF learns when the UDR did not take it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_restored_authentication_event_replaces_no_later_one_3628() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let state = Arc::new(UeauUdrState::default());
+        let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
+        let udr = SbiServer::on_listener(NextgcoreSbiServerConfig::new(addr), listener);
+        let of_udr = Arc::clone(&state);
+        udr.start(move |req| mock_udr_ueau(Arc::clone(&of_udr), req))
+            .await
+            .expect("mock UDR starts");
+        std::env::set_var("UDR_SBI_ADDR", "127.0.0.1");
+        std::env::set_var("UDR_SBI_PORT", addr.port().to_string());
+
+        let give = |second: u32, mark: serde_json::Value| async move {
+            let mut event = auth_event();
+            event["timeStamp"] = format!("2026-01-01T00:00:{second:02}Z").into();
+            if !mark.is_null() {
+                event["udrRestartInd"] = mark;
+                event["lastSynchronizationTime"] = "2026-01-01T00:01:00Z".into();
+            }
+            let request = SbiRequest::post("/").with_json_body(&event).unwrap();
+            let answer = handle_auth_event("imsi-001010000036280", &request).await;
+            let body = answer.http.content.as_deref().unwrap_or("null");
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let cause = body["cause"].as_str().unwrap_or_default().to_string();
+            (answer.status, cause)
+        };
+        let stored = || state.statuses.lock().unwrap().values().next().cloned();
+        let time = || stored().map(|event| event["timeStamp"].clone());
+
+        // The UDR lost it.
+        assert_eq!(give(1, true.into()).await.0, 201);
+        let mut expected = auth_event();
+        expected["timeStamp"] = "2026-01-01T00:00:01Z".into();
+        assert_eq!(stored(), Some(expected), "without the marks of the request");
+        // The same one is there, or a later one.
+        assert_eq!(give(1, true.into()).await.0, 201);
+        assert_eq!(give(5, serde_json::Value::Null).await.0, 201);
+        let refused = (403, "MODIFICATION_NOT_ALLOWED".to_string());
+        assert_eq!(give(1, true.into()).await, refused);
+        assert_eq!(time(), Some("2026-01-01T00:00:05Z".into()));
+        assert_eq!(give(7, "yes".into()).await.0, 400);
+        // The UDR is down, or does not store: that is an error for a restoration only.
+        for fails in [&state.status_down, &state.status_read_only] {
+            fails.store(true, SeqCst);
+            assert_eq!(give(8, true.into()).await.0, 502);
+            assert_eq!(give(8, serde_json::Value::Null).await.0, 201);
+            fails.store(false, SeqCst);
+        }
+        assert_eq!(time(), Some("2026-01-01T00:00:05Z".into()));
         std::env::remove_var("UDR_SBI_ADDR");
         std::env::remove_var("UDR_SBI_PORT");
     }

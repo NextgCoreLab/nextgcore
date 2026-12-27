@@ -305,7 +305,9 @@ dispatch-only gating makes "unrun" and "unrunnable" indistinguishable from outsi
   unchanged: fixing it would be a second answer to a question `mmed` and `sgwcd` each answer
   their own way.
 * **The PGW-C serves IPv4 only.** `create_session` sets `session_type = Ipv4` because
-  `ipv4_pool` is the only pool it has, so an IPv6 or IPv4v6 PDN type gets cause 18.
+  `ipv4_pool` is the only pool it has, so an IPv4v6 PDN type gets cause 18. (Corrected by #3542:
+  one for IPv6 alone is refused with cause 83, and an APN can be given IPv6, see
+  `3542-smfd-ipv6-pdn-connections.md`.)
   Pre-existing from #52; `pgwc.yaml` declares no v6 subnet rather than advertising a
   capability the S5/S8 path does not have.
 * **Neither new metrics endpoint is scraped by Prometheus.** `prometheus.yml` covers the

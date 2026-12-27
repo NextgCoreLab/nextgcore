@@ -4,6 +4,7 @@
 
 use crate::availability::{self, Area, Entry};
 use crate::home_nssf::{HomeAnswers, NsiInformation};
+use crate::replacement::Replacement;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -162,7 +163,7 @@ pub struct NssaiAvailabilityInfo {
 }
 
 /// NSSAI availability change subscription (TS 29.531 NssfEventSubscriptionCreateData)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NssfSubscription {
     pub subscription_id: String,
     /// Callback URI for NssfEventNotification POSTs (mandatory)
@@ -182,10 +183,13 @@ pub struct NssfSubscription {
     /// honoured only when it is EARLIER than the NSSF's own bound.
     pub expiry: Option<String>,
     /// The events this NSSF accepted for the subscription
-    /// (`acceptedEvents`, TS 29.531 Table 6.2.6.2.9-1). Persisted via
-    /// `to_persist_json`/`from_persist_json`, which are hand-written for this
-    /// type; an older snapshot restores it empty.
+    /// (`acceptedEvents`, TS 29.531 Table 6.2.6.2.9-1). Empty in a snapshot from
+    /// before #2994: such a subscription is one to the status change.
     pub accepted_events: Vec<String>,
+    /// `additionalEvents`, as the consumer wrote them.
+    pub additional_events: Vec<String>,
+    /// For a subscription to the Network Slice Replacement (#2994).
+    pub replacement: Option<crate::replacement::Interest>,
     pub amf_id: Option<String>,
     pub amf_set_id: Option<String>,
     /// #1909: the verified NF Instance ID of the consumer that created the
@@ -207,7 +211,21 @@ impl NssfSubscription {
         if !self.accepted_events.is_empty() {
             v["acceptedEvents"] = serde_json::json!(self.accepted_events);
         }
+        // TS 29.531 §6.2.8: ONSSAI is bit 1, NSRP bit 7. The features that both sides have.
+        let features = u8::from(self.onssai) | (u8::from(self.replacement.is_some()) << 6);
+        if features != 0 {
+            v["supportedFeatures"] = serde_json::json!(format!("{features:x}"));
+        }
         v
+    }
+
+    /// Whether the consumer hears of changes of the NSSAI availability.
+    pub fn reports_status_changes(&self) -> bool {
+        self.accepted_events.is_empty()
+            || self
+                .accepted_events
+                .iter()
+                .any(|e| e == "SNSSAI_STATUS_CHANGE_REPORT")
     }
 
     /// Whether this subscription's expiry has passed.
@@ -258,6 +276,18 @@ impl NssfSubscription {
         if let Some(ref o) = self.owner {
             obj.insert("owner".into(), serde_json::json!(o));
         }
+        obj.insert(
+            "acceptedEvents".into(),
+            serde_json::json!(self.accepted_events),
+        );
+        obj.insert(
+            "additionalEvents".into(),
+            serde_json::json!(self.additional_events),
+        );
+        if let Some(interest) = &self.replacement {
+            obj.insert("nsrpSubscribeInfo".into(), interest.to_json());
+            obj.insert("toldReplacements".into(), interest.told_to_persist().into());
+        }
         v
     }
 
@@ -267,6 +297,15 @@ impl NssfSubscription {
         let nf_nssai_availability_uri = v.get("nfNssaiAvailabilityUri")?.as_str()?.to_string();
         let event = v.get("event")?.as_str()?.to_string();
         let str_at = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string());
+        let strings_at = |k: &str| {
+            let strings = v.get(k).and_then(|x| x.as_array()).into_iter().flatten();
+            strings.filter_map(|s| Some(s.as_str()?.to_string()))
+        };
+        let replacement = v.get("nsrpSubscribeInfo").and_then(|info| {
+            let mut interest = crate::replacement::Interest::from_json(info).ok()?;
+            interest.restore_told(&v["toldReplacements"]);
+            Some(interest)
+        });
         Some(NssfSubscription {
             subscription_id,
             nf_nssai_availability_uri,
@@ -274,7 +313,9 @@ impl NssfSubscription {
             onssai: v.get("onssai").and_then(|x| x.as_bool()).unwrap_or(false),
             event,
             expiry: str_at("expiry"),
-            accepted_events: Vec::new(),
+            accepted_events: strings_at("acceptedEvents").collect(),
+            additional_events: strings_at("additionalEvents").collect(),
+            replacement,
             amf_id: str_at("amfId"),
             amf_set_id: str_at("amfSetId"),
             owner: str_at("owner"),
@@ -371,6 +412,9 @@ pub struct NssfContext {
     /// that home PLMN. Default empty = no restrictions (matched-sim
     /// back-compat; `restrictedSnssaiList` is absent when this map is empty).
     per_plmn_snssai_restrictions: RwLock<HashMap<(String, String), Vec<SNssai>>>,
+    /// The S-NSSAIs that are replaced (#2994). `None`: there is no
+    /// `nssf.snssai_replacement_file`, so this NSSF does not report the event.
+    replacements: RwLock<Option<Vec<Replacement>>>,
     /// Next NSI ID
     next_nsi_id: AtomicUsize,
     /// Maximum number of NF instances (pool size)
@@ -399,6 +443,7 @@ impl NssfContext {
             target_amf_set: RwLock::new(None),
             plmn_supported_snssai_restriction: RwLock::new(None),
             per_plmn_snssai_restrictions: RwLock::new(HashMap::new()),
+            replacements: RwLock::default(),
             next_nsi_id: AtomicUsize::new(1),
             max_num_of_nf: 0,
             initialized: AtomicBool::new(false),
@@ -750,6 +795,37 @@ impl NssfContext {
         updated
     }
 
+    pub fn replacements(&self) -> Option<Vec<Replacement>> {
+        let replacements = self.replacements.read();
+        replacements.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_replacements(&self, replacements: Option<Vec<Replacement>>) {
+        *self.replacements.write().unwrap_or_else(|e| e.into_inner()) = replacements;
+    }
+
+    /// The live subscriptions to the Network Slice Replacement.
+    pub fn replacement_subscriptions(&self, now_secs: u64) -> Vec<NssfSubscription> {
+        let subs = self.subscriptions.read().unwrap_or_else(|e| e.into_inner());
+        subs.values()
+            .filter(|s| s.replacement.is_some() && !s.is_expired_at(now_secs))
+            .cloned()
+            .collect()
+    }
+
+    /// The consumer of the subscription `id` knows `told` now.
+    pub fn replacement_told(&self, id: &str, told: Vec<Replacement>) {
+        {
+            let subs = self.subscriptions.write();
+            let mut subs = subs.unwrap_or_else(|e| e.into_inner());
+            let Some(interest) = subs.get_mut(id).and_then(|s| s.replacement.as_mut()) else {
+                return;
+            };
+            interest.was_told(told);
+        }
+        self.persist();
+    }
+
     /// NFs with an NSSAI availability document stored (#1334, `/metrics`).
     pub fn nssai_availability_count(&self) -> usize {
         self.nssai_availability.read().map(|m| m.len()).unwrap_or(0)
@@ -772,7 +848,7 @@ impl NssfContext {
             .read()
             .map(|subs| {
                 subs.values()
-                    .filter(|s| !s.is_expired_at(now))
+                    .filter(|s| !s.is_expired_at(now) && s.reports_status_changes())
                     .filter(|s| s.area.is_empty() || s.area.overlaps(changed))
                     .cloned()
                     .collect()
@@ -1209,6 +1285,7 @@ mod tests {
             amf_id: None,
             amf_set_id: None,
             owner: Some("aaaaaaaa-1909-4000-8000-0000000000a1".to_string()),
+            ..Default::default()
         };
         let doc = sub.to_persist_json();
         assert_eq!(
@@ -1243,6 +1320,7 @@ mod tests {
             amf_id: None,
             amf_set_id: None,
             owner: None,
+            ..Default::default()
         };
         ctx.subscription_add(sub);
         assert_eq!(ctx.subscription_count(), 1);
@@ -1315,6 +1393,7 @@ mod tests {
                 amf_id: Some("amf-1".to_string()),
                 amf_set_id: None,
                 owner: None,
+                ..Default::default()
             });
             ctx.set_nssai_availability(
                 "amf-1",
@@ -1374,6 +1453,7 @@ mod tests {
                 amf_id: None,
                 amf_set_id: None,
                 owner: None,
+                ..Default::default()
             });
             assert!(ctx.subscription_remove("sub-x"));
         }
@@ -1403,6 +1483,7 @@ mod tests {
             amf_id: None,
             amf_set_id: None,
             owner: None,
+            ..Default::default()
         });
         ctx.persist(); // no-op without a path
         assert!(ctx.state_path.is_none());

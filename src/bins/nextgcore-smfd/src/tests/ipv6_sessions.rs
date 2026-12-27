@@ -13,10 +13,10 @@ use serde_json::json;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-const POOLS: &str = "[{subnet: 10.60.0.0/16}, {subnet: '2001:db8:7::/48'}]";
-const BOTH: &str = "[{dnn: internet, allowed: [IPV4V6]}]";
-const EITHER: &str = "[{dnn: internet, allowed: [IPV4, IPV6]}]";
-const V6_ONLY: &str = "[{dnn: internet, allowed: [IPV6]}]";
+pub(super) const POOLS: &str = "[{subnet: 10.60.0.0/16}, {subnet: '2001:db8:7::/48'}]";
+pub(super) const BOTH: &str = "[{dnn: internet, allowed: [IPV4V6]}]";
+pub(super) const EITHER: &str = "[{dnn: internet, allowed: [IPV4, IPV6]}]";
+pub(super) const V6_ONLY: &str = "[{dnn: internet, allowed: [IPV6]}]";
 use policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
 
 fn prefix(n: u16) -> Ipv6Addr {
@@ -75,7 +75,7 @@ pub(super) fn in_use() -> (u32, Vec<Ipv6Addr>) {
 }
 
 /// A tunnel whose UPF has shown that it works, or not.
-async fn tunnel_to(client: &PfcpClient, works: bool) -> Arc<CpTunnel> {
+pub(super) async fn tunnel_to(client: &PfcpClient, works: bool) -> Arc<CpTunnel> {
     let any = "127.0.0.1:0".parse().unwrap();
     let tunnel = CpTunnel::bind(any, Ipv4Addr::new(127, 0, 0, 9)).await;
     let tunnel = tunnel.unwrap();
@@ -494,6 +494,13 @@ pub(super) fn all_of(body: &[u8], kind: u16) -> Vec<&[u8]> {
     found
 }
 
+/// How many of the rules that a session is made with are for what this SMF sends to the UE.
+pub(super) fn from_smf_rules(establishment: &[u8]) -> usize {
+    let pdrs = create_pdrs(establishment).into_iter();
+    pdrs.filter(|p| id_of(p, ie::PDR_ID) == FROM_ROUTER_PDR_ID)
+        .count()
+}
+
 /// What the UPF, the PCF and the EASDF are told of a session with both, and of one with IPv6
 /// alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -741,7 +748,7 @@ fn the_configuration_of_ipv6_is_checked_2668() {
 }
 
 /// An IPv6 UDP packet.
-fn udp(from: Ipv6Addr, to: Ipv6Addr) -> Vec<u8> {
+pub(super) fn udp(from: Ipv6Addr, to: Ipv6Addr) -> Vec<u8> {
     let head = [
         &[0x60, 0, 0, 0, 0, 8, 17, 64][..],
         &from.octets(),
@@ -761,12 +768,65 @@ pub(super) fn from_gnb(teid: u32, qfi: u8, packet: &[u8]) -> Vec<u8> {
     nextgcore_upfd::data_plane::build_relay_gpdu(teid, Some(&c.encode_content()), packet).unwrap()
 }
 
+/// A UPF that has shown its tunnel to work, and this SMF's side of it.
+pub(super) struct RealUpf {
+    pub(super) upf: super::iupf_e2e_tests::Upf,
+    pub(super) tunnel: Arc<CpTunnel>,
+    stop: Arc<AtomicBool>,
+    watching: tokio::task::JoinHandle<()>,
+    others: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl RealUpf {
+    pub(super) async fn start() -> Self {
+        let upf = upf(41).await;
+        let n4 = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = Arc::new(PfcpClient::new(n4.clone(), upf.pfcp, [127, 0, 0, 1]));
+        let listener = spawn_pfcp_listener(n4, vec![client.clone()]);
+        pfcp_path::set_global_pool(vec![client.clone()]);
+        client.associate().await.unwrap();
+
+        let (free, own) = bind_2152(43).await;
+        drop(free);
+        let tunnel = CpTunnel::bind((own, 2152).into(), own).await.unwrap();
+        cp_tunnel::set_global(Some(tunnel.clone()));
+        let serving = tokio::spawn(tunnel.clone().serve());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let stopped = move || stopped.load(Ordering::SeqCst);
+        let watching = tokio::spawn(cp_tunnel::watch(tunnel.clone(), client.clone(), 0, stopped));
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !tunnel.works(&client).await {
+            assert!(std::time::Instant::now() < end, "the UPF's tunnel works");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Self {
+            upf,
+            tunnel,
+            stop,
+            watching,
+            others: [serving, listener],
+        }
+    }
+
+    pub(super) async fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.watching.await.unwrap();
+        self.others.iter().for_each(|task| task.abort());
+        pfcp_path::clear_global_upf_for_test();
+    }
+}
+
 /// A gNB, with the TEID it gave the session.
-struct Gnb(tokio::net::UdpSocket, Ipv4Addr, u32);
+pub(super) struct Gnb(
+    pub(super) tokio::net::UdpSocket,
+    pub(super) Ipv4Addr,
+    pub(super) u32,
+);
 
 impl Gnb {
     /// The next packet on its TEID that is `expected`.
-    async fn gets(&self, what: &str, expected: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    pub(super) async fn gets(&self, what: &str, expected: impl Fn(&[u8]) -> bool) -> Vec<u8> {
         let wait = Duration::from_secs(10);
         let got = tokio::time::timeout(wait, async {
             loop {
@@ -805,7 +865,7 @@ impl Gnb {
     }
 }
 
-fn is_advertisement(packet: &[u8], six: Ipv6Addr) -> bool {
+pub(super) fn is_advertisement(packet: &[u8], six: Ipv6Addr) -> bool {
     packet[6] == 58 && packet[40] == 134 && packet.windows(16).any(|w| w == six.octets())
 }
 
@@ -828,27 +888,8 @@ async fn packets_go_both_ways_through_a_real_upf_2668() {
     std::env::remove_var("PCF_URI");
     iupf::set(None);
     let _config = Configured::new(POOLS, BOTH);
-    let upf = upf(41).await;
-    let n4 = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-    let client = Arc::new(PfcpClient::new(n4.clone(), upf.pfcp, [127, 0, 0, 1]));
-    let listener = spawn_pfcp_listener(n4, vec![client.clone()]);
-    pfcp_path::set_global_pool(vec![client.clone()]);
-    client.associate().await.unwrap();
-
-    let (free, own) = bind_2152(43).await;
-    drop(free);
-    let tunnel = CpTunnel::bind((own, 2152).into(), own).await.unwrap();
-    cp_tunnel::set_global(Some(tunnel.clone()));
-    let serving = tokio::spawn(tunnel.clone().serve());
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
-    let stopped = move || stopped.load(Ordering::SeqCst);
-    let watching = tokio::spawn(cp_tunnel::watch(tunnel.clone(), client.clone(), 0, stopped));
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    while !tunnel.works(&client).await {
-        assert!(std::time::Instant::now() < end, "the UPF's tunnel works");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let real = RealUpf::start().await;
+    let (upf, tunnel) = (&real.upf, &real.tunnel);
 
     let mut last = None;
     for (n, requested) in [(1, IPV4V6), (2, IPV6)] {
@@ -956,9 +997,5 @@ async fn packets_go_both_ways_through_a_real_upf_2668() {
     wait_until(|| upf.dp.sessions.find_by_seid(last.unwrap()).is_none()).await;
     assert_eq!(upf.sessions.load(Ordering::SeqCst), 0);
 
-    stop.store(true, Ordering::SeqCst);
-    watching.await.unwrap();
-    serving.abort();
-    listener.abort();
-    pfcp_path::clear_global_upf_for_test();
+    real.stop().await;
 }

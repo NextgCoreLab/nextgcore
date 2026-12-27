@@ -25,6 +25,8 @@
 use crate::address_pools::NoAddress;
 use crate::context::{SmfBearer, SmfSess, SmfUe};
 use crate::gtp_build::{gtp2_rat_type, BearerQos, FTeid, Gtp2Cause, Paa};
+use crate::pdn_type::Asked;
+use crate::session_types::{self, Shortage};
 
 // ============================================================================
 // GTPv2-C Request Parsing Structures
@@ -51,6 +53,8 @@ pub struct CreateSessionRequest {
     pub selection_mode: Option<u8>,
     /// PDN Type
     pub pdn_type: u8,
+    /// #3542: the Dual Address Bearer Flag of the Indication IE.
+    pub dual_address_bearer: bool,
     /// PAA (PDN Address Allocation)
     pub paa: Option<Paa>,
     /// AMBR
@@ -397,25 +401,7 @@ pub fn handle_create_session_request(
         let _ = selection_mode;
     }
 
-    // Store the UE's REQUESTED session type from the PAA, converted into the numbering
-    // `session_type` uses.
-    //
-    // `Paa::pdn_type` is the GTP PDN Type IE (TS 29.274 §8.34: 1=IPv4, 2=IPv6,
-    // 3=IPv4v6); `PduSessionType` is the NAS/5G enum, where `Ipv4 == 0`.
-    // `build_create_session_response` compares `ue_session_type != session_type as u8` to
-    // decide between cause 16 and cause 18 "New PDN type due to network preference", so
-    // storing the raw GTP value made EVERY IPv4 session answer 18 — a spurious "the
-    // network chose differently" on a request the network honoured exactly.
-    //
-    // Latent until #52, because nothing called this handler or that builder in
-    // production. Found by driving a real Create Session Request into the new socket.
-    if let Some(ref paa) = req.paa {
-        sess.ue_session_type = match paa.pdn_type {
-            2 => crate::context::PduSessionType::Ipv6,
-            3 => crate::context::PduSessionType::Ipv4v6,
-            _ => crate::context::PduSessionType::Ipv4,
-        } as u8;
-    }
+    sess.ue_session_type = req.pdn_type;
 
     // Set SGW S5C TEID and IP
     if let Some(ref f_teid) = req.sender_f_teid {
@@ -793,60 +779,13 @@ pub mod tft_code {
 }
 
 // ============================================================================
-// Indication Flags
-// ============================================================================
-
-/// Indication flags from GTPv2-C
-#[derive(Debug, Clone, Default)]
-pub struct IndicationFlags {
-    /// Handover Indication
-    pub handover_indication: bool,
-    /// Direct Forwarding Indication
-    pub direct_forwarding_indication: bool,
-    /// Operation Indication
-    pub operation_indication: bool,
-    /// ISRAI (Idle mode Signalling Reduction Activation Indication)
-    pub israi: bool,
-    /// SGWCI (SGW Change Indication)
-    pub sgwci: bool,
-    /// SQCI (Subscribed QoS Change Indication)
-    pub sqci: bool,
-    /// UIMSI (Unauthenticated IMSI)
-    pub uimsi: bool,
-    /// CFSI (Change F-TEID support Indication)
-    pub cfsi: bool,
-}
-
-impl IndicationFlags {
-    /// Parse indication flags from bytes
-    pub fn parse(data: &[u8]) -> Self {
-        let mut flags = Self::default();
-
-        if !data.is_empty() {
-            flags.handover_indication = (data[0] & 0x01) != 0;
-            flags.direct_forwarding_indication = (data[0] & 0x02) != 0;
-            flags.operation_indication = (data[0] & 0x04) != 0;
-            flags.israi = (data[0] & 0x08) != 0;
-        }
-
-        if data.len() > 1 {
-            flags.sgwci = (data[1] & 0x01) != 0;
-            flags.sqci = (data[1] & 0x02) != 0;
-            flags.uimsi = (data[1] & 0x04) != 0;
-            flags.cfsi = (data[1] & 0x08) != 0;
-        }
-
-        flags
-    }
-}
-
-// ============================================================================
 // S5/S8 wire dispatch (#52)
 // ============================================================================
 
 use crate::gtp_build::gtp2_message_type;
 use nextgcore_gtp::v2::{
-    Gtp2AmbrIe, Gtp2ApnIe, Gtp2BearerContextIe, Gtp2FTeidIe, Gtp2IeType, Gtp2Message, Gtp2PaaIe,
+    Gtp2AmbrIe, Gtp2ApnIe, Gtp2BearerContextIe, Gtp2FTeidIe, Gtp2IeType, Gtp2IndicationIe,
+    Gtp2Message, Gtp2PaaIe,
 };
 
 /// Extended PCO (TS 29.274 §8.128). Read by numeric type because the shared library's
@@ -917,6 +856,10 @@ fn parse_create_session_request(msg: &Gtp2Message) -> Result<CreateSessionReques
         .and_then(|ie| ie.value.first().copied())
         .map(|v| v & 0x07)
         .unwrap_or(1);
+    req.dual_address_bearer = msg
+        .get_ie(Gtp2IeType::Indication as u8, 0)
+        .and_then(|ie| Gtp2IndicationIe::decode(&ie.value).ok())
+        .is_some_and(|flags| flags.daf);
 
     // The PAA the SGW-C sends is a REQUEST, not an assignment: TS 23.401 §5.3.2.1
     // makes address allocation a PGW function. It is parsed so the handler's
@@ -1348,7 +1291,7 @@ async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &
     }
     if sess.upf_n4_seid != 0 {
         if let Err(e) =
-            crate::pfcp_session_delete(sess.smf_n4_seid, sess.upf_n4_seid, sess.ipv4_addr).await
+            crate::pfcp_session_delete(sess.smf_n4_seid, sess.upf_n4_seid, sess.address()).await
         {
             log::warn!(
                 "PDN connection {} ({reason}): the PGW-U session was not deleted ({e})",
@@ -1360,10 +1303,9 @@ async fn delete_pdn_connection_locally(sess: &crate::context::SmfSess, reason: &
         ctx.sess_remove(sess.id);
     }
     log::info!(
-        "PDN connection {} (APN {:?}, address {:?}) deleted: {reason}",
+        "PDN connection {} (APN {:?}) deleted: {reason}",
         sess.id,
-        sess.session_name,
-        sess.ipv4_addr
+        sess.session_name
     );
 }
 
@@ -1582,12 +1524,7 @@ async fn create_session(
         Ok(req) => req,
         Err(cause) => {
             log::warn!("S5/S8 Create Session Request from {peer} rejected: cause {cause:?}");
-            let response = crate::gtp_build::build_error_message(
-                gtp2_message_type::CREATE_SESSION_RESPONSE,
-                0,
-                cause,
-            );
-            server.send_response_public(peer, &response).await;
+            refuse(server, sequence_number, peer, cause).await;
             return;
         }
     };
@@ -1596,12 +1533,13 @@ async fn create_session(
     // association is about to go, and an EPC session would not survive the restart.
     if crate::SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
         log::warn!("S5/S8 Create Session Request from {peer} refused: the PGW-C is shutting down");
-        let response = crate::gtp_build::build_error_message(
-            gtp2_message_type::CREATE_SESSION_RESPONSE,
-            0,
+        refuse(
+            server,
+            sequence_number,
+            peer,
             Gtp2Cause::NoResourcesAvailable,
-        );
-        server.send_response_public(peer, &response).await;
+        )
+        .await;
         return;
     }
 
@@ -1633,12 +1571,7 @@ async fn create_session(
             "S5/S8 Create Session Request from {peer}, APN '{apn}' refused: its user plane \
              integrity protection is required"
         );
-        let response = crate::gtp_build::build_error_message(
-            gtp2_message_type::CREATE_SESSION_RESPONSE,
-            0,
-            Gtp2Cause::ServiceDenied,
-        );
-        server.send_response_public(peer, &response).await;
+        refuse(server, sequence_number, peer, Gtp2Cause::ServiceDenied).await;
         return;
     }
 
@@ -1649,22 +1582,54 @@ async fn create_session(
             "S5/S8 Create Session Request from {peer}, APN '{apn}' refused: a PDU session to it \
              needs a secondary authentication"
         );
-        let response = crate::gtp_build::build_error_message(
-            gtp2_message_type::CREATE_SESSION_RESPONSE,
-            0,
+        refuse(
+            server,
+            sequence_number,
+            peer,
             Gtp2Cause::UserAuthenticationFailed,
-        );
-        server.send_response_public(peer, &response).await;
+        )
+        .await;
         return;
     }
 
+    // #3542: its type, by what the APN may have and what there is.
+    let configured = session_types::configured(&apn, None);
+    let asked = match Asked::new(req.pdn_type, req.dual_address_bearer, configured) {
+        Ok(asked) => asked,
+        Err(cause) => {
+            log::warn!(
+                "S5/S8 Create Session Request from {peer}, APN '{apn}' refused: PDN type {} is \
+                 not allowed",
+                req.pdn_type
+            );
+            refuse(server, sequence_number, peer, cause).await;
+            return;
+        }
+    };
+    let router = match asked.may_use_ipv6() {
+        true => Box::pin(crate::router_side()).await,
+        false => None,
+    };
+    let short = |why: Shortage| why.note(&apn, None);
+    if router.is_none() && asked.wants_ipv6(true) {
+        short(Shortage::Tunnel);
+    }
+
     // The PDN Address. Allocated HERE, by the anchor, which is the whole point.
-    let given = context.read().map_or(Err(NoAddress::Exhausted), |ctx| {
-        ctx.ipv4_pool.allocate_for(&apn, None)
+    let given = asked.may_have_ipv4().then(|| {
+        context.read().map_or(Err(NoAddress::Exhausted), |ctx| {
+            ctx.ipv4_pool.allocate_for(&apn, None)
+        })
     });
     let ue_ipv4 = match given {
-        Ok(address) => address,
-        Err(why) => {
+        Some(Ok(address)) => Some(address),
+        _ if router.is_some() && asked.wants_ipv6(false) => {
+            if given.is_some() {
+                short(Shortage::Ipv4Address);
+            }
+            None
+        }
+        Some(Err(why)) => {
             log::error!("S5/S8 Create Session Request from {peer}, APN '{apn}': {why}");
             let cause = match why {
                 NoAddress::NoPool => Gtp2Cause::MissingOrUnknownApn,
@@ -1677,19 +1642,17 @@ async fn create_session(
                     Gtp2Cause::AllDynamicAddressesAreOccupied
                 }
             };
-            let response = crate::gtp_build::build_error_message(
-                gtp2_message_type::CREATE_SESSION_RESPONSE,
-                0,
-                cause,
-            );
-            server.send_response_public(peer, &response).await;
+            refuse(server, sequence_number, peer, cause).await;
+            return;
+        }
+        None => {
+            let cause = Gtp2Cause::NoResourcesAvailable;
+            refuse(server, sequence_number, peer, cause).await;
             return;
         }
     };
 
-    log::info!(
-        "S5/S8 Create Session Request from {peer}: APN '{apn}', allocated PDN address {ue_ipv4}"
-    );
+    log::info!("S5/S8 Create Session Request from {peer}: APN '{apn}'");
 
     // The UE and the session. `pdn_connection_add` is the EPS entry into the session model
     // — it sets `epc = true` and takes the APN and RAT type — and had no production
@@ -1725,10 +1688,32 @@ async fn create_session(
     if let Some(ref sender) = req.sender_f_teid {
         sess.sgw_s5c_teid = sender.teid;
     }
-    sess.ipv4_addr = Some(ue_ipv4);
-    // What this PGW-C actually serves: IPv4 only, because `ipv4_pool` is the only address
-    // pool it has. An IPv6 or IPv4v6 request therefore legitimately gets cause 18.
-    sess.session_type = crate::context::PduSessionType::Ipv4;
+    sess.ipv4_addr = ue_ipv4;
+    // The session holds its prefix, and frees it when it ends.
+    let wants_ipv6 = router.is_some() && asked.wants_ipv6(ue_ipv4.is_some());
+    let prefix = match wants_ipv6 {
+        true => crate::allocate_prefix(Some(sess.id), &apn, None, None),
+        false => None,
+    };
+    if wants_ipv6 && prefix.is_none() {
+        short(Shortage::Ipv6Prefix);
+    }
+    let has_free = || {
+        let ctx = context.read();
+        ctx.is_ok_and(|ctx| ctx.ipv6_pool.has_free(&apn, None))
+    };
+    let ipv6 = prefix.is_some() || (router.is_some() && !wants_ipv6 && has_free());
+    let Some((selected, accept_cause)) = asked.choose(ue_ipv4.is_some(), ipv6) else {
+        let cause = Gtp2Cause::AllDynamicAddressesAreOccupied;
+        let taken = (ue_ipv4, Some(sess.id));
+        release_and_reject(server, &context, taken, peer, sequence_number, cause).await;
+        return;
+    };
+    let router = router.filter(|_| prefix.is_some());
+    sess.session_type = crate::context::PduSessionType::of(selected);
+    if let Some(prefix) = prefix {
+        sess.set_ipv6_prefix(64, prefix);
+    }
     if let Some((ul_kbps, dl_kbps)) = req.ambr {
         sess.session_ambr.uplink = u64::from(ul_kbps) * 1000;
         sess.session_ambr.downlink = u64::from(dl_kbps) * 1000;
@@ -1786,12 +1771,16 @@ async fn create_session(
         ambr_dl_bps: sess.session_ambr.downlink,
         default_rates: None,
     };
-    let n4 = match crate::pfcp_session_establish(
+    let n4 = match crate::pfcp_session_establish_with(
         sess.smf_n4_seid,
-        ue_ipv4.octets(),
+        sess.address(),
         &apn,
         1,
         &session_qos,
+        &[],
+        &[],
+        router.as_ref(),
+        None,
     )
     .await
     {
@@ -1891,7 +1880,9 @@ async fn create_session(
     // were installed with above.
     bearer.qfi = bc.ebi;
     let eps_psi = crate::eps_iwk::pdu_session_id_from_pco(req.pco.as_deref(), req.epco.as_deref());
-    let mapped_pco = eps_psi.map(|psi| {
+    // #3542: a move to 5GS would lose the prefix, so the UE is not told that it can move.
+    let stays_in_eps = eps_psi.is_some() && prefix.is_some();
+    let mapped_pco = eps_psi.filter(|_| !stays_in_eps).map(|psi| {
         sess.eps_psi = Some(psi);
         sess.s_nssai = crate::eps_iwk::interworking_snssai();
         let extended = req.epco.is_some();
@@ -1913,6 +1904,12 @@ async fn create_session(
             if extended { "ePCO" } else { "PCO" }
         );
         (pco, extended)
+    });
+    // From here on the UE's solicitations are answered.
+    let opened = router.zip(n4.router).zip(prefix);
+    sess.router = opened.map(|((side, (teid, ip)), prefix)| {
+        let router = crate::router_of(prefix, Default::default());
+        side.teid.open(teid, ip.into(), router)
     });
     crate::context::interleave("create_session");
     if let Ok(ctx) = context.read() {
@@ -1949,12 +1946,15 @@ async fn create_session(
         ctx.ue_modify(smf_ue.id, |u| {
             crate::context::merge_changed!(u, smf_ue, ue_found; msisdn, msisdn_bcd);
         });
-        ctx.sess_modify(sess.id, |s| {
+        let stored = ctx.sess_modify(sess.id, |s| {
             crate::context::merge_changed!(s, sess, sess_created;
                 sgw_s5c_teid, sgw_s5c_interface_type, sgw_s5c_ip, sgw_restart_counter,
                 sgw_attached_at, ipv4_addr, session_type, ue_session_type, session_ambr,
-                session_qos, upf_n4_seid, eps_psi, s_nssai);
+                session_qos, upf_n4_seid, eps_psi, s_nssai, router);
         });
+        if stored.is_none() {
+            crate::close_router(sess.router);
+        }
     }
     n4.record.established();
 
@@ -1969,6 +1969,7 @@ async fn create_session(
     let (pco, epco) = match mapped_pco.as_ref() {
         Some((mapped, true)) => (req.pco.as_deref(), Some(mapped.as_slice())),
         Some((mapped, false)) => (Some(mapped.as_slice()), req.epco.as_deref()),
+        None if stays_in_eps => (None, None),
         None => (req.pco.as_deref(), req.epco.as_deref()),
     };
     let response = crate::gtp_build::build_create_session_response(
@@ -1981,16 +1982,22 @@ async fn create_session(
         epco,
         true,
         true,
+        accept_cause,
     );
     // The response echoes the request's sequence number: it is a triggered message.
     let response = with_sequence_number(response, sequence_number);
     server.send_response_public(peer, &response).await;
     log::info!(
-        "S5/S8 Create Session Response to {peer}: PAA {ue_ipv4} (allocated here), PGW-U TEID \
-         {:#x}, EBI {}",
+        "S5/S8 Create Session Response to {peer}: {:?}, {accept_cause:?}, PGW-U TEID {:#x}, EBI {}",
+        sess.session_type,
         n4.upf_teid,
         bearer.ebi
     );
+
+    if let (Some(ends), Some(tunnel)) = (sess.router, crate::cp_tunnel::global()) {
+        let gap = crate::cp_tunnel::advertisement_gap;
+        tokio::spawn(async move { tunnel.advertise_first(ends, gap).await });
+    }
 
     // #619: the PCC rules this PGW-C applies to the PDN connection become dedicated
     // bearers (§5.4.1) right behind the Create Session Response, which is TS 23.401
@@ -2207,7 +2214,7 @@ async fn delete_session(
     // does not answer must not stop the SMF answering the SGW-C, or the SGW-C retransmits
     // into a session that is already half gone.
     if let Err(e) =
-        crate::pfcp_session_delete(sess.smf_n4_seid, sess.upf_n4_seid, sess.ipv4_addr).await
+        crate::pfcp_session_delete(sess.smf_n4_seid, sess.upf_n4_seid, sess.address()).await
     {
         log::warn!("S5/S8 Delete Session for TEID {teid_str}: the PGW-U teardown failed ({e})");
     }
@@ -2398,6 +2405,11 @@ async fn modify_bearer(
                             "S5/S8 Modify Bearer for TEID {teid_str}: the PGW-U downlink was not \
                              re-pointed ({e}); answering so the SGW-C is not left on T3"
                         );
+                    } else if let (Some(ends), Some(tunnel)) =
+                        (sess.router, crate::cp_tunnel::global())
+                    {
+                        // #3542
+                        tunnel.advertise(ends.smf_teid).await;
                     }
                 }
             }
@@ -2672,7 +2684,7 @@ fn new_bearer_request(
 async fn release_and_reject(
     server: &crate::gtp_path::S5S8Server,
     context: &std::sync::Arc<crate::context::HealingRwLock<crate::context::SmfContext>>,
-    (ue_ipv4, sess_id): (std::net::Ipv4Addr, Option<u64>),
+    (ue_ipv4, sess_id): (Option<std::net::Ipv4Addr>, Option<u64>),
     peer: std::net::SocketAddr,
     sequence_number: u32,
     cause: Gtp2Cause,
@@ -2681,14 +2693,24 @@ async fn release_and_reject(
         if let Some(id) = sess_id {
             ctx.sess_remove(id);
         }
-        ctx.ipv4_pool.release(ue_ipv4);
+        if let Some(address) = ue_ipv4 {
+            ctx.ipv4_pool.release(address);
+        }
     }
-    let response =
-        crate::gtp_build::build_error_message(gtp2_message_type::CREATE_SESSION_RESPONSE, 0, cause);
-    // A refusal is a triggered message too: it must echo the sequence number, or the
-    // SGW-C waits out T3 on a rejection it already received.
-    let response = with_sequence_number(response, sequence_number);
-    server.send_response_public(peer, &response).await;
+    refuse(server, sequence_number, peer, cause).await;
+}
+
+/// Refuse a Create Session Request.
+async fn refuse(
+    server: &crate::gtp_path::S5S8Server,
+    sequence_number: u32,
+    peer: std::net::SocketAddr,
+    cause: Gtp2Cause,
+) {
+    // It must echo the sequence number, or the SGW-C waits out T3 on a rejection it
+    // already received.
+    let kind = gtp2_message_type::CREATE_SESSION_RESPONSE;
+    reject(server, kind, 0, sequence_number, peer, cause).await;
 }
 
 /// Set the sequence number of an encoded GTPv2-C message.
@@ -2821,6 +2843,7 @@ mod tests {
             None,
             false,
             false,
+            Gtp2Cause::RequestAccepted,
         );
         let answer = gtp_path::parse_s5c_create_session_response(&decode_gtp(&csrsp));
         assert_eq!(answer.cause, 16);
@@ -4247,28 +4270,6 @@ mod tests {
             }
             _ => panic!("Expected dedicated bearer deleted"),
         }
-    }
-
-    #[test]
-    fn test_indication_flags_parse() {
-        let data = vec![0x03, 0x05];
-        let flags = IndicationFlags::parse(&data);
-
-        assert!(flags.handover_indication);
-        assert!(flags.direct_forwarding_indication);
-        assert!(!flags.operation_indication);
-        assert!(flags.sgwci);
-        assert!(!flags.sqci);
-        assert!(flags.uimsi);
-    }
-
-    #[test]
-    fn test_indication_flags_empty() {
-        let data: Vec<u8> = vec![];
-        let flags = IndicationFlags::parse(&data);
-
-        assert!(!flags.handover_indication);
-        assert!(!flags.sgwci);
     }
 
     #[test]
