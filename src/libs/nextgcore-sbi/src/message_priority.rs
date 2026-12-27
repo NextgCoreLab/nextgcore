@@ -11,6 +11,10 @@ use crate::trace_context::Trace;
 
 /// The priority of a request without the header (TS 29.500 §6.8.4).
 pub const DEFAULT_PRIORITY: u8 = 24;
+/// The priority of the requests with which an NF ends its registrations when it stops
+/// (#3415): above the default, so that a `Retry-After` of the producer does not hold them
+/// back. The NF does not wait and cannot repeat them.
+pub const SHUTDOWN_PRIORITY: u8 = 16;
 /// The lowest priority; 0 is the highest (TS 29.500 §6.8.4).
 pub const LOWEST_PRIORITY: u8 = 31;
 
