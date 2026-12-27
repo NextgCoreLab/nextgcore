@@ -5174,7 +5174,7 @@ mod tests {
         // + QMDRM (13/3) and UN6DM (14/2).
         let ten = [0x10, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x04, 0x02];
         // Every bit of octets 11-16 set: the named ones decode, the rest
-        // (RATP..MPQUIC-UDP, octet 12, the rest of 13-14, 15-16) are ignored.
+        // (RATP..MPQUIC-UDP, the rest of octet 12, the rest of 13-14, 15-16) are ignored.
         let sixteen = [
             0x10, 0x01, 0x00, 0x00, 0x02, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         ];
@@ -5195,6 +5195,7 @@ mod tests {
                 mbsn4: true,
                 psuprm: true,
                 eppi: true,
+                dbdm: true,
                 qmdrm: true,
                 un6dm: true,
                 ..Default::default()
