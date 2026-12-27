@@ -4775,8 +4775,8 @@ mod tests {
     /// Each request for an AuthEvent: method, path and body
     static UDM_EVENTS_2645: std::sync::Mutex<Vec<(String, String, serde_json::Value)>> =
         std::sync::Mutex::new(Vec::new());
-    /// What the mock UDM answers to the next ones: a status, after a time. Then
-    /// 201 with a Location, or 204.
+    /// What the mock UDM answers to the next ones: a status, after a time; with a
+    /// Location only for 201. Then 201 with a Location, or 204.
     static UDM_EVENT_ANSWERS_2649: std::sync::Mutex<Vec<(u16, Duration)>> =
         std::sync::Mutex::new(Vec::new());
 
@@ -4809,7 +4809,7 @@ mod tests {
             };
             if let Some((status, after)) = scripted {
                 tokio::time::sleep(after).await;
-                if status >= 300 {
+                if status != 201 {
                     return SbiResponse::with_status(status);
                 }
             }
@@ -5446,6 +5446,72 @@ mod tests {
             let (ctx_id, _) = authenticate_1872(SUPI_2642, amf_a_2642()).await;
             delete_2645(&ctx_id).await;
             assert!(events_2645(0).await.is_empty());
+            udm.stop().await.ok();
+        })
+        .await
+        .expect("no hang");
+    }
+
+    /// #3293: a result whose answer was lost may be stored at the UDM. On a DELETE it is
+    /// sent again until the UDM says where it is, and then removed.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global AUSF state (current-thread test)
+    async fn a_result_with_a_lost_answer_is_removed_3293() {
+        /// Longer than the AUSF waits in a test
+        const LOST: (u16, u64) = (201, 20_000);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::lock_context();
+        let _lock = TEST_MUTEX.lock().await;
+        let _limits = Limits2642::set(8, 8);
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let udm = start_udm_2642().await;
+            let tries = 1 + crate::udm_report::PAUSES.len();
+            let never = vec![LOST; 1 + tries];
+            // The answers; the requests after the first POST; removals given up
+            for (answers, requests, lost) in [
+                (&[LOST][..], &["POST", "PUT"][..], 0),
+                (&[(504, 0)], &["POST", "PUT"], 0),
+                // The repeat fails once, or the removal does
+                (&[LOST, (503, 0)], &["POST", "POST", "PUT"], 0),
+                (&[LOST, LOST], &["POST", "POST", "PUT"], 0),
+                (&[LOST, (201, 0), (503, 0)], &["POST", "PUT", "PUT"], 0),
+                // The repeat is refused for good, or the UDM never answers
+                (&[LOST, (403, 0)], &["POST"], 1),
+                (&never, &vec!["POST"; tries], 1),
+                // The answer says not where the result is, once or again
+                (&[(204, 0)], &["POST", "PUT"], 0),
+                (&[(204, 0), (204, 0)], &["POST"], 1),
+                // Not stored, so nothing is removed
+                (&[(503, 0)], &[], 0),
+            ] {
+                script_2649(answers);
+                let given_up = crate::metrics::udm_reports_given_up("removal");
+                let ctx_id = complete_2645(SUPI_2642, true).await;
+                while UDM_EVENTS_2645.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                delete_2645(&ctx_id).await;
+                if lost == 1 {
+                    while crate::metrics::udm_reports_given_up("removal") == given_up {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                let events = events_2645(1 + requests.len()).await;
+                let verbs: Vec<&str> = events.iter().map(|(verb, ..)| verb.as_str()).collect();
+                assert_eq!(verbs[1..], *requests, "{answers:?}");
+                let now = crate::metrics::udm_reports_given_up("removal");
+                assert_eq!(now - given_up, lost, "{answers:?}");
+                let (_, _, told) = &events[0];
+                for (verb, path, event) in &events {
+                    if verb == "POST" {
+                        assert_eq!(event, told, "the same result");
+                        continue;
+                    }
+                    let posts = verbs.iter().filter(|verb| **verb == "POST").count();
+                    assert_eq!(*path, event_path_2645(SUPI_2642, posts - 1));
+                    assert_eq!(event["authRemovalInd"], true);
+                }
+            }
             udm.stop().await.ok();
         })
         .await

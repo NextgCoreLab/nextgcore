@@ -194,7 +194,7 @@ def ue3_legs(udm, before):
     EE Subscribe already has its own forwarded line (as many distinct EE ids as
     subscribes), and no later EE Subscribe comes before the next new EE id, which is
     then ue3's. scenario.sh serialises the joins so that this holds on a correct run."""
-    subs = every(udm, r'EE Subscribe: ueIdentity=(imsi-\d+)')
+    subs = every(udm, r'Request for ue-[0-9a-f]{8}: POST /nudm-ee/v1/(imsi-\d+)/ee-subscriptions')
     fwd = [x for x in every(udm, r'EE subscription (\S+) \(.*LOSS_OF_CONNECTIVITY.*\) forwarded to AMF (\S+): (\S+)')
            if x[0] < before]
     mine = [x for x in subs if x[2].group(1) == UE3_SUPI and x[0] < before]
@@ -725,7 +725,7 @@ def _fixture(d, af=None, nef=None, udm=None, amf=None, extra=None):
           (61, f'{P}all arms done: canary_rows=0 refused_frames=0 exclusions=1 readmissions=1')]
     U = []
     for n in (1, 2, 3):
-        U.append((2 * n, f'EE Subscribe: ueIdentity=imsi-99970000000000{n}'))
+        U.append((2 * n, f'Request for ue-0a1b2c3d: POST /nudm-ee/v1/imsi-99970000000000{n}/ee-subscriptions'))
         U.append((2 * n + 1, f'EE subscription usub{n} (["LOSS_OF_CONNECTIVITY"]) forwarded to AMF amf-1: '
                              f'http://amf:7777/namf-evts/v1/subscriptions/asub{n}'))
     M = [(29, 'Deregistration Accept sent to UE 3'),
@@ -891,7 +891,7 @@ def self_test():
         ("the amfd delivery on another member's leg", edit('amf.log', 'sub=asub3', 'sub=asub1')),
         ('a second amfd delivery on another leg', lambda d: (_fixture(d), open(os.path.join(d, 'amf.log'), 'a').write(
             '2026-11-13T06:00:31.000Z x Event notification delivered: sub=asub2, status=204\n'))),
-        ("no udmd EE Subscribe for ue3", without('udm.log', 'ueIdentity=imsi-999700000000003')),
+        ("no udmd EE Subscribe for ue3", without('udm.log', 'POST /nudm-ee/v1/imsi-999700000000003/')),
         ('the exclusion before the Deregistration Accept', edit('amf.log', '06:00:29.100Z', '06:00:31.900Z')),
         ('round 4 before the exclusion', edit('af.log', '06:00:32.400Z', '06:00:31.100Z')),
         ('the scorecard ran 5 rounds', edit('af.log', 'rounds=10 r1_mse', 'rounds=5 r1_mse')),
@@ -959,8 +959,9 @@ def self_test():
     # amfd delivered on (the reviewer's false fail and false pass).
     def interleaved(d, sub='asub3'):
         _fixture(d)
-        U = ['EE Subscribe: ueIdentity=imsi-999700000000001', 'fwd 1', 'EE Subscribe: ueIdentity=imsi-999700000000002',
-             'EE Subscribe: ueIdentity=imsi-999700000000003', 'fwd 2', 'fwd 3']
+        sub1, sub2, sub3 = (f'Request for ue-0a1b2c3d: POST /nudm-ee/v1/imsi-99970000000000{n}/ee-subscriptions'
+                            for n in (1, 2, 3))
+        U = [sub1, 'fwd 1', sub2, sub3, 'fwd 2', 'fwd 3']
         rows = []
         for k, u in enumerate(U):
             if u.startswith('fwd'):
@@ -984,7 +985,8 @@ def self_test():
         _fixture(d)
         u = os.path.join(d, 'udm.log')
         lines = open(u).read().splitlines()
-        lines.insert(5, '2026-11-13T06:00:06.900Z x EE Subscribe: ueIdentity=imsi-999700000000004')
+        lines.insert(5, '2026-11-13T06:00:06.900Z x '
+                        'Request for ue-0a1b2c3d: POST /nudm-ee/v1/imsi-999700000000004/ee-subscriptions')
         open(u, 'w').write('\n'.join(lines) + '\n')
     o = expect("a later subscribe before ue3's leg: ambiguous", 'main', later_sub, False, fails='chain')
     assert "ue3's leg is ambiguous" in o, o
@@ -1028,7 +1030,7 @@ def self_test():
     def subscribed_anyway(d):
         strag(d)
         open(os.path.join(d, 'udm.log'), 'w').write(
-            '2026-11-13T06:00:04.000Z x EE Subscribe: ueIdentity=imsi-999700000000003\n')
+            '2026-11-13T06:00:04.000Z x EE Subscribe: ue-0a1b2c3d\n')
     expect('no-t8 does not hold when udmd shows a subscribe', 'no-t8', subscribed_anyway, False)
     expect('nefd-down holds: legs up, Accept, no delivery, straggler', 'nefd-down', lambda d: strag(d, t8='on'), True)
     expect('nefd-down does not hold without the Accept', 'nefd-down', lambda d: strag(d, t8='on', accept=False), False)

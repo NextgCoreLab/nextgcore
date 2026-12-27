@@ -48,6 +48,10 @@ patches:
     target:
       kind: Deployment
       name: ue
+  - path: patches/udm-log-level.yaml
+    target:
+      kind: Deployment
+      name: udm
   - path: patches/upf-af.yaml
     target:
       kind: Deployment

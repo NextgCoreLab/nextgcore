@@ -203,7 +203,8 @@ scn_mint() {
     assert_log nextgsim-ue   "MINT enabled:"                                           "UE MINT secondary subscription active"
     assert_log nextgsim-ue   "MINT registration: including disaster-roaming indication" "UE registers for disaster roaming (registration type 7)"
     assert_log nextgcore-amf "MINT disaster-roaming indication present"                 "AMF accepts disaster-roaming registration"
-    assert_log nextgcore-udm "AMF Registration: SUPI=imsi-999700000000002"              "UDM registers secondary SUPI (UECM)"
+    # At debug level (docker-compose.features.yml): the lines at info level name no subscriber.
+    assert_log nextgcore-udm "PUT /nudm-uecm/v1/imsi-999700000000002/registrations/amf-3gpp-access" "UDM registers secondary SUPI (UECM)"
 }
 
 scn_snpn_accept() {

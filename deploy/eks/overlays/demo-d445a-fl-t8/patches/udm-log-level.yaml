@@ -1,0 +1,14 @@
+# udmd names no subscriber at info level (#2656). checks.py finds ue3's
+# subscription by its SUPI, which the request line at debug level has.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: udm
+spec:
+  template:
+    spec:
+      containers:
+        - name: udm
+          env:
+            - name: RUST_LOG
+              value: info,nextgcore_udmd::app=debug
