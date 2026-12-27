@@ -244,6 +244,75 @@ async fn the_affected_sessions_are_restored_3567() {
     rig.udm.stop().await.expect("stop");
 }
 
+/// Another notification while a session waits for its turn: what is owed for it adds up, and
+/// what was done for the first one is owed again. Another session with the same reference
+/// starts with nothing.
+#[tokio::test]
+async fn what_is_owed_adds_up_3567() {
+    // None has its turn before the test ends.
+    let restoration = UdmRestoration::new(Pace {
+        starts_within: Duration::from_secs(1_000_000),
+        ..Pace::default()
+    });
+    let mut b = PolicyBinding::snapshot_default();
+    b.dereg_notify_token = Some(token("one"));
+    let nothing = || Owed::of(&b);
+    let owed = |now: Owed| {
+        restoration.add(vec![("of".to_string(), now)], None);
+        lock(&restoration.owed)["of"].clone()
+    };
+    let what = |owed: &Owed| {
+        let subscription = owed.subscription.clone().unwrap_or_default();
+        (owed.registration, subscription, owed.active, owed.sent)
+    };
+    let first = owed(Owed {
+        registration: true,
+        active: true,
+        ..nothing()
+    });
+    restoration.note("of", &first, |owed| owed.sent = true);
+    let subscription = |id: &str| Owed {
+        subscription: Some(id.to_string()),
+        ..nothing()
+    };
+    let second = owed(subscription("old"));
+    assert_eq!(what(&second), (true, "old".to_string(), true, true));
+    // The answer to a request that was sent before the second notification.
+    restoration.note("of", &first, |owed| owed.registration = false);
+    assert!(lock(&restoration.owed)["of"].registration);
+    let third = owed(Owed {
+        registration: true,
+        ..nothing()
+    });
+    assert_eq!(what(&third), (true, "old".to_string(), true, true));
+    let renewed = owed(subscription("new"));
+    assert_eq!(what(&renewed), (true, "new".to_string(), true, true));
+    restoration.note("of", &renewed, |owed| owed.registration = false);
+    let left = lock(&restoration.owed)["of"].clone();
+    assert_eq!(what(&left), (false, "new".to_string(), true, true));
+
+    let other = owed(Owed {
+        session: Some(token("other")),
+        ..subscription("its-own")
+    });
+    assert_eq!(what(&other), (false, "its-own".to_string(), false, false));
+}
+
+/// A session that was registered outside the impacted period has lost nothing.
+#[test]
+fn a_session_of_another_time_is_not_affected_3567() {
+    let mut b = PolicyBinding::snapshot_default();
+    b.udm_registration = Some(UdmRegistration {
+        plmn: ("001".to_string(), "01".to_string()),
+        eps_interworking: EpsInterworkingInd::None,
+        at: SYNCHRONIZED,
+        outdated: false,
+    });
+    let since = |time: &str| is_affected(&loss(json!({ "lastReplicationTime": time })), &b);
+    assert!(since(SINCE));
+    assert!(!since("2023-11-14T22:13:21Z"));
+}
+
 /// Only what the UDM asks for is given again, and with `rediscoveryInd` the UDM of the
 /// subscription is forgotten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -326,12 +395,43 @@ async fn a_refused_session_stays_and_is_registered_when_active_3567() {
     assert!(!is_outdated(&of[0]) && is_outdated(&of[1]));
     // It is registered: there is nothing more to do.
     crate::mark_up_cnx_state(&of[0], UpCnxState::Activated);
+    RESTORATION.is_active(&of[0]);
     // A PDU SESSION MODIFICATION REQUEST of the UE.
     let _ = crate::handle_n1_sm_message(&of[1], &[0x2e, PSI, 1, 0xc9]).await;
     settle(&RESTORATION, &rig.seen).await;
     let sent = rig.sent();
     assert_eq!(sent, [format!("{}-", post(2)), put(2, "-")]);
     assert!(!is_outdated(&of[1]));
+    rig.udm.stop().await.expect("stop");
+}
+
+/// A handover that is complete makes the session active too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_registers_an_outdated_session_3567() {
+    let held = PROCESS_STATE_TEST_LOCK.lock().await;
+    let ambient = AmbientRestore::new(&held);
+    let upf = crate::pfcp_path::stand_in::associated_upf().await;
+    let rig = rig(&ambient, |_| None).await;
+    let of = add(1);
+    change(&of, |b| {
+        b.udm_registration.as_mut().unwrap().outdated = true
+    });
+    let smf = smf_self();
+    let sessions = |upf_seid: Option<u64>| {
+        let smf = smf.read().unwrap();
+        let mut all = smf.pfcp_sessions.write().unwrap();
+        match upf_seid {
+            Some(seid) => all.insert(of.clone(), seid),
+            None => all.remove(&of),
+        }
+    };
+    sessions(Some(upf.upf_seid));
+    let target = Some((0x75, [10, 0, 0, 5]));
+    let completed = crate::eps_to_5gs::handle_completed(&of, target).await;
+    assert_eq!(completed.status, 200);
+    settle(&RESTORATION, &rig.seen).await;
+    sessions(None);
+    assert_eq!(rig.sent(), [format!("{}-", post(1)), put(1, "-")]);
     rig.udm.stop().await.expect("stop");
 }
 
@@ -424,7 +524,10 @@ async fn a_session_that_ends_before_the_next_try_3567() {
     .await;
     let of = add(1);
     rig.restoration.begin(loss(json!({})));
-    while lock(&rig.seen).is_empty() {
+    for _ in 0..4000 {
+        if !lock(&rig.seen).is_empty() {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     end(&of);
@@ -480,6 +583,43 @@ async fn a_subscription_that_no_session_has_is_ended_3567() {
     };
     assert_eq!(parked, [expected]);
     rig.udm.stop().await.expect("stop");
+}
+
+/// The session gets another subscription while its old one is given again: it keeps that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_of_its_own_is_kept_3567() {
+    let held = PROCESS_STATE_TEST_LOCK.lock().await;
+    let ambient = AmbientRestore::new(&held);
+    let of = Arc::new(Mutex::new(String::new()));
+    let gets = Arc::clone(&of);
+    let rig = rig(&ambient, move |what| {
+        if what.starts_with("POST ") {
+            change(&lock(&gets), |b| {
+                b.sdm_subscription_id = Some("own".to_string());
+            });
+        }
+        None
+    })
+    .await;
+    *lock(&of) = add(1);
+    rig.notify(json!({})).await;
+    let id = session(&lock(&of)).unwrap().sdm_subscription_id;
+    assert_eq!(id.as_deref(), Some("own"));
+    let parked = crate::reconcile::parked_for_test();
+    let is_new = |c: &Cleanup| matches!(c, Cleanup::SdmUnsubscribe { subscription_id, .. } if subscription_id == "new");
+    assert!(parked.len() == 1 && is_new(&parked[0]), "{parked:?}");
+    rig.udm.stop().await.expect("stop");
+}
+
+/// Only the refusal of an older registration says that another SMF has the session.
+#[test]
+fn another_refusal_says_nothing_about_another_smf_3567() {
+    assert!(is_refused_as_older(&Ok(refused())));
+    let other = crate::problem_response(403, "UNKNOWN_5GS_SUBSCRIPTION", "no such UE");
+    assert!(!is_refused_as_older(&Ok(other)));
+    let failed = crate::problem_response(500, "MODIFICATION_NOT_ALLOWED", "it failed");
+    assert!(!is_refused_as_older(&Ok(failed)));
+    assert!(!is_refused_as_older(&Ok(SbiResponse::with_status(403))));
 }
 
 /// The registration is taken and the subscription needs another try: the registration is not
@@ -573,6 +713,9 @@ async fn the_notification_of_the_udm_is_taken_3567() {
     }
     settle(&RESTORATION, &rig.seen).await;
     assert!(rig.sent().is_empty());
+    assert_eq!(send("POST", &path, "{}").await.status, 204);
+    settle(&RESTORATION, &rig.seen).await;
+    assert_eq!(rig.sent().len(), 2);
     crate::udm::set_for_test(false);
     assert_eq!(profile().get("defaultNotificationSubscriptions"), None);
     rig.udm.stop().await.expect("stop");
@@ -712,6 +855,15 @@ async fn in_a_process_of_its_own_3567() {
     assert_eq!(count(&a, "PUT "), 3);
     assert_eq!(restoration.counts().given_up, 0);
 
+    // They are asked for again at once when the UEs have another UDM group.
+    restoration.udms.all().await;
+    nrf.searches();
+    let moved = json!({ "rediscoveryInd": true, "noResynchronizationRequired": true });
+    restoration.take_in(&loss(moved)).await;
+    restoration.udms.all().await;
+    restoration.udms.all().await;
+    assert_eq!(nrf.searches(), 1);
+
     // Without an answer of the NRF the UDMs of before are kept.
     nrf.fails();
     restoration.udms.forget().await;
@@ -727,6 +879,16 @@ async fn in_a_process_of_its_own_3567() {
     assert!(!may_notify("wrong", &peer("udm-a", "UDM")).await);
     nrf.lists(vec![of(&a, "udm-a", 1, 3)]);
     assert!(may_notify(TOKEN.as_str(), &peer("udm-a", "UDM")).await);
+    assert!(!may_notify(TOKEN.as_str(), &peer("udm-x", "UDM")).await);
+    // The server asks the same.
+    let exemptions = crate::oauth2_callback_exemptions();
+    let path = format!("{CALLBACK_PATH}/{}", TOKEN.as_str());
+    for (id, may) in [("udm-a", true), ("udm-x", false)] {
+        let peer = peer(id, "UDM");
+        let admits = nextgcore_sbi::callback_auth::admits_without_bearer_from;
+        let admitted = admits(&exemptions, "POST", &path, Some(&peer)).await;
+        assert_eq!(admitted, may, "{id}");
+    }
     for of in &sessions {
         let id = session(of).unwrap().sdm_subscription_id;
         assert_eq!(id.as_deref(), Some("new"));
