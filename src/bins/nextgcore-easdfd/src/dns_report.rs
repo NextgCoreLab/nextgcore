@@ -93,24 +93,27 @@ pub async fn send(notify_uri: &str, context: &str, body: serde_json::Value) {
         .map(|c| c.report_wait())
         .unwrap_or_default();
     let shown = nextgcore_sbi::log_redact::redact_last_segment(notify_uri);
-    let Some((host, port, path)) = crate::split_uri(notify_uri) else {
-        log::warn!("DNS message report: unparseable notification URI {shown}");
-        metrics::REPORTS.inc(&["failed"]);
-        return;
+    let to = match nextgcore_sbi::callback::CallbackUri::new(notify_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!("No DNS message report to {shown}: {why}");
+            metrics::REPORTS.inc(&["failed"]);
+            return;
+        }
     };
     let Ok(permit) = IN_FLIGHT.try_acquire() else {
         log::debug!("DNS message report to {shown} dropped: too many are being sent");
         metrics::REPORTS.inc(&["dropped"]);
         return;
     };
-    let peer = format!("{host}:{port}");
-    let client = crate::report_client(&host, port);
+    let peer = to.origin();
+    let client = nextgcore_sbi::client::SbiClient::new(to.client_config());
     let context = context.to_string();
     let sending = tokio::spawn(async move {
         let _permit = permit;
         let post = client.notify_json(
             nextgcore_sbi::callback::Callback::NEASDF_DNS_CONTEXT,
-            &path,
+            to.path(),
             &body,
         );
         let (result, answered) = match tokio::time::timeout(REPORT_TIMEOUT, post).await {

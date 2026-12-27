@@ -21,6 +21,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -37,6 +38,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+#[cfg(test)]
+mod callback_uri_tests;
 mod context;
 mod registrations;
 #[cfg(feature = "sla-observe")]
@@ -1268,6 +1271,17 @@ fn eac_owner(request: &SbiRequest, nf_id: &str) -> Result<Option<String>, Box<Sb
     Ok(caller)
 }
 
+/// Whether an EAC notification can be sent to `uri`. If not, the log says why (#3666).
+fn keeps_eac_callback(uri: &str, nf_id: &str) -> bool {
+    match CallbackUri::new(uri) {
+        Ok(_) => true,
+        Err(why) => {
+            log::warn!("EAC callback of nfId={nf_id} not kept: {why}");
+            false
+        }
+    }
+}
+
 /// POST /nnsacf-nsac/v1/slices/ues  (NumOfUEsUpdate, TS 29.536 §6.1.3.2)
 async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
     let req: UeACRequestData = match parse_request_body(request) {
@@ -1307,6 +1321,8 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
     // EAC implicit subscription (TS 29.536 §5.2.2.3.2): a value registers the
     // callback keyed by AMF nfId; an explicit null unsubscribes; absent = no change.
     match &req.eac_notification_uri {
+        // The UEs of the request are counted all the same.
+        Some(Some(uri)) if !keeps_eac_callback(uri, &req.nf_id) => {}
         Some(Some(uri)) => {
             // TS 29.536 §5.2.2.2.2: on the FIRST subscription the NSACF "shall
             // immediately send an EAC notification ... including the most recent
@@ -2356,11 +2372,8 @@ fn validate_subscription_doc(
     data: &serde_json::Value,
 ) -> Result<(String, Vec<SNssai>), Box<SbiResponse>> {
     let mut missing = Vec::new();
-    if data
-        .get("eventNotifyUri")
-        .and_then(|v| v.as_str())
-        .is_none()
-    {
+    let uri = data.get("eventNotifyUri").and_then(|v| v.as_str());
+    if uri.is_none() {
         missing.push("eventNotifyUri");
     }
     if data.get("nfId").and_then(|v| v.as_str()).is_none() {
@@ -2385,6 +2398,14 @@ fn validate_subscription_doc(
             "Bad Request",
             &format!("Missing mandatory attribute(s): {}", missing.join(", ")),
             Some("MANDATORY_IE_MISSING"),
+        )));
+    }
+    if let Some(Err(why)) = uri.map(CallbackUri::new) {
+        return Err(Box::new(problem_details(
+            400,
+            "Bad Request",
+            &format!("eventNotifyUri is {}", why.reason()),
+            Some("MANDATORY_IE_INCORRECT"),
         )));
     }
     if let Some(resp) = invalid_expiry(data) {
@@ -2648,26 +2669,6 @@ async fn handle_slice_ee_unsubscribe(subscription_id: &str, request: &SbiRequest
     }
 }
 
-/// Split an absolute URI into (host, port, path)
-fn split_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (default_port, rest) = if let Some(r) = uri.strip_prefix("https://") {
-        (443u16, r)
-    } else if let Some(r) = uri.strip_prefix("http://") {
-        (80u16, r)
-    } else {
-        (80u16, uri)
-    };
-    let (host_port, path) = match rest.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}")),
-        None => (rest, "/".to_string()),
-    };
-    if let Some((host, port_str)) = host_port.rsplit_once(':') {
-        Some((host.to_string(), port_str.parse().ok()?, path))
-    } else {
-        Some((host_port.to_string(), default_port, path))
-    }
-}
-
 /// POST one notification body to a subscriber with bounded timeouts. Whether it was
 /// taken.
 async fn deliver_notification(
@@ -2675,22 +2676,23 @@ async fn deliver_notification(
     notification_uri: String,
     body: serde_json::Value,
 ) -> bool {
-    let Some((host, port, path)) = split_uri(&notification_uri) else {
-        log::warn!(
-            "Invalid notificationUri '{notification_uri}'",
-            notification_uri = nextgcore_sbi::log_redact::redact_last_segment(&notification_uri)
-        );
-        return false;
+    let to = match CallbackUri::new(&notification_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            let shown = nextgcore_sbi::log_redact::redact_last_segment(&notification_uri);
+            log::warn!("No notification to {shown}: {why}");
+            return false;
+        }
     };
     let client = SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(NOTIFY_CONNECT_TIMEOUT)
             .with_request_timeout(NOTIFY_REQUEST_TIMEOUT),
     );
     // Slice-event-exposure notifications are consumed by AMFs; attach an
     // NRF-issued token when OAuth2 enforcement is on (no-op otherwise).
     let client = attach_oauth2(client, NfType::Amf);
-    let taken = match client.notify_json(callback, &path, &body).await {
+    let taken = match client.notify_json(callback, to.path(), &body).await {
         Ok(resp) if resp.status == 204 || resp.is_success() => {
             log::debug!(
                 "Notification delivered to {notification_uri}",
@@ -4120,8 +4122,8 @@ nsacf:
     /// from the same `nfId` is not re-notified.
     #[tokio::test]
     async fn subscribe_time_dispatches_actually_arrive_at_the_consumer() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, _ctx_guard) = start_nsacf_server().await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
@@ -4319,8 +4321,8 @@ nsacf:
 
     #[tokio::test]
     async fn test_http_slice_ee_subscription_and_eac_notification() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, _ctx_guard) = start_nsacf_server().await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
@@ -5568,6 +5570,7 @@ nsacf:
     /// not in between. The numbers are the example of TS 29.536 §5.3.2.4.1.
     #[test]
     fn a_threshold_is_reported_in_both_directions_2998() {
+        nextgcore_sbi::test_support::use_dev_profile();
         use context::ReportCause::{Change, Subscribed, Tick};
         for threshold in [
             json!({"numericValNumUes": 100}),
@@ -5605,6 +5608,7 @@ nsacf:
     /// #2999: PERIODIC is paced by the clock and not by the event.
     #[test]
     fn a_periodic_subscription_is_paced_by_the_clock_2999() {
+        nextgcore_sbi::test_support::use_dev_profile();
         use context::ReportCause::{Change, Tick};
         let mut sub = subscription_96(
             json!({"eventTrigger": "PERIODIC", "notificationPeriod": 30}),
@@ -5620,6 +5624,7 @@ nsacf:
     /// cannot be read has passed (#856 review), and `maxReports` is a limit.
     #[test]
     fn a_subscription_is_over_at_its_expiry_or_its_last_report() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let mut sub = subscription_96(json!({}), json!({"maxReports": 2}));
         assert!(!sub.is_expired(1_000));
         for (expiry, over) in [
@@ -5681,6 +5686,7 @@ nsacf:
     /// a bad expiry gets 201.
     #[tokio::test]
     async fn subscribe_refuses_an_unreadable_expiry() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _ctx_guard = GLOBAL_CTX_TEST_LOCK.lock().await;
         nsacf_context_init(64);
         let post = |doc: &serde_json::Value| {
@@ -5763,6 +5769,7 @@ nsacf:
     /// answering 405, and neither resets the report budget.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn subscription_modify_patch_and_put_are_implemented() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nsacf_context_init(64);
         let doc = subscription_doc(
             "http://127.0.0.1:9/cb",
@@ -5894,6 +5901,7 @@ nsacf:
     /// subscription with its last one, and an expired one is removed in silence.
     #[test]
     fn time_alone_sends_periodic_reports_and_ends_subscriptions_2999() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let ctx = context_96(3);
         let mut sub = subscription_96(
             json!({"eventTrigger": "PERIODIC", "notificationPeriod": 60}),
@@ -5927,6 +5935,7 @@ nsacf:
     /// #2999: the number of subscriptions has a limit.
     #[test]
     fn subscriptions_have_a_limit_2999() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let ctx = context_96(0);
         let mut sub = subscription_96(json!({}), json!({}));
         for i in 0..context::MAX_SUBSCRIPTIONS {
@@ -5942,6 +5951,7 @@ nsacf:
     /// releases and a new limit.
     #[test]
     fn a_reached_threshold_is_told_at_once_and_after_a_new_limit_2998() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let ctx = context_96(4);
         let slice = SNssai::new(96, None);
         let sub = subscription_96(
@@ -5968,6 +5978,7 @@ nsacf:
     /// each access type of a slice with a limit per access type.
     #[test]
     fn reports_are_per_access_type_3001() {
+        nextgcore_sbi::test_support::use_dev_profile();
         use context::AccessType::{NonThreeGpp, ThreeGpp};
         let ctx = context_96(3);
         admit_96(&ctx, 7, NonThreeGpp);
@@ -6024,6 +6035,7 @@ nsacf:
     /// is raised, which the answer shows.
     #[tokio::test]
     async fn an_event_that_cannot_be_served_is_refused_3001() {
+        nextgcore_sbi::test_support::use_dev_profile();
         for (event, status, cause) in [
             (
                 json!({"accessTypeFilter": []}),
@@ -6204,6 +6216,7 @@ nsacf:
     /// the recorded "the helper is tested and the wiring is not" gap.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn modify_verbs_are_routed_not_405() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nsacf_context_init(64);
         let doc = subscription_doc("http://127.0.0.1:9/cb", json!({}), json!({}));
         let (event_type, snssais) = validate_subscription_doc(&doc).expect("valid");
@@ -6376,6 +6389,7 @@ mod subscription_owner_tests_1865 {
     /// owner's second PATCH (after its own PUT) gets 403.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_the_subscriber_manages_its_slice_ee_subscription_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nsacf_context_init(64);
         let rsp = nsacf_sbi_request_handler(with_identity(
             SbiRequest::post("/nnsacf-slice-ee/v1/subscriptions").with_body(

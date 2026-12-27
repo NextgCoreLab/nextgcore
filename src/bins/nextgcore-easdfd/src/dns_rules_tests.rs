@@ -28,7 +28,7 @@ fn body(rules: Value) -> Value {
         "ueIpv4Addr": "10.45.0.2",
         "dnn": "internet",
         "sNssai": { "sst": 1, "sd": "00000a" },
-        "notifyUri": "http://smf.example.com:80/dns/1",
+        "notifyUri": "https://smf.example.com:80/dns/1",
         "dnsRules": rules,
     })
 }
@@ -483,7 +483,7 @@ async fn a_change_of_the_rule_ends_the_wait_3330() {
     fresh_easdf();
     let id = context_that_holds().await;
     let (first, second) = (held_query(&id).await, held_query(&id).await);
-    let other = json!([{ "op": "replace", "path": "/notifyUri", "value": "http://smf:80/2" }]);
+    let other = json!([{ "op": "replace", "path": "/notifyUri", "value": "https://smf:80/2" }]);
     assert_eq!(patch(&id, other).await, 204);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(!first.is_finished() && !second.is_finished());

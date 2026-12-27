@@ -15,6 +15,7 @@
 //! typed IEs so a malformed configuration is refused at ingress instead of being
 //! stored verbatim and discovered later.
 
+use nextgcore_sbi::callback::{CallbackUri, CallbackUriRefused};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -33,13 +34,15 @@ pub enum IeError {
     MandatoryIeIncorrect(&'static str),
     /// An optional member of an update is of the wrong type or out of range.
     OptionalIeIncorrect(&'static str),
+    /// Nothing can be sent to `notificationTargetAddr`, and why.
+    TargetRefused(CallbackUriRefused),
 }
 
 impl IeError {
     pub fn cause(&self) -> &'static str {
         match self {
             Self::MandatoryIeMissing(_) => "MANDATORY_IE_MISSING",
-            Self::MandatoryIeIncorrect(_) => "MANDATORY_IE_INCORRECT",
+            Self::MandatoryIeIncorrect(_) | Self::TargetRefused(_) => "MANDATORY_IE_INCORRECT",
             Self::OptionalIeIncorrect(_) => "OPTIONAL_IE_INCORRECT",
         }
     }
@@ -54,7 +57,19 @@ impl IeError {
             Self::MandatoryIeIncorrect(m) | Self::OptionalIeIncorrect(m) => {
                 format!("IE '{m}' is present but not a valid value")
             }
+            Self::TargetRefused(why) => format!("notificationTargetAddr is {}", why.reason()),
         }
+    }
+}
+
+/// Whether a notification can be sent to `target`. An empty one names no target.
+fn usable_target(target: Option<&str>) -> Result<(), IeError> {
+    match target
+        .filter(|t| !t.trim().is_empty())
+        .map(CallbackUri::new)
+    {
+        Some(Err(why)) => Err(IeError::TargetRefused(why)),
+        _ => Ok(()),
     }
 }
 
@@ -194,6 +209,7 @@ impl TimeSyncExposureConfig {
         if self.notification_target_addr.trim().is_empty() {
             return Err(IeError::MandatoryIeMissing("notificationTargetAddr"));
         }
+        usable_target(Some(&self.notification_target_addr))?;
         if self.up_node_id.trim().is_empty() {
             return Err(IeError::MandatoryIeMissing("upNodeId"));
         }
@@ -337,6 +353,7 @@ impl CapsSubscription {
         if self.notification_target_addr.trim().is_empty() {
             return Err(IeError::MandatoryIeMissing("notificationTargetAddr"));
         }
+        usable_target(Some(&self.notification_target_addr))?;
         let has_dnn_snssai =
             self.dnn.as_deref().is_some_and(|d| !d.trim().is_empty()) && self.snssai.is_some();
         let has_af_service = self
@@ -390,6 +407,7 @@ impl AstiConfig {
         if self.af_id.trim().is_empty() {
             return Err(IeError::MandatoryIeMissing("afId"));
         }
+        usable_target(self.notification_target_addr.as_deref())?;
         let has_target = [
             self.supi.as_deref(),
             self.gpsi.as_deref(),
@@ -458,6 +476,7 @@ impl QosTscSession {
         if self.af_id.trim().is_empty() {
             return Err(IeError::MandatoryIeMissing("afId"));
         }
+        usable_target(self.notification_target_addr.as_deref())?;
         let has_target = [
             self.ue_ipv4.as_deref(),
             self.ue_ipv6.as_deref(),
@@ -570,6 +589,7 @@ impl QosTscSubscription {
         if self.notification_target_addr.trim().is_empty() {
             return Err(IeError::MandatoryIeMissing("notificationTargetAddr"));
         }
+        usable_target(Some(&self.notification_target_addr))?;
         Ok(())
     }
 }
@@ -1091,6 +1111,7 @@ mod tests {
     /// distinction tells a consumer whether its JSON is malformed or incomplete.
     #[test]
     fn a_config_missing_a_required_ie_names_the_member() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let mut cfg = valid_config();
         cfg.notification_target_addr.clear();
         let err = cfg.validate().expect_err("absent target address");
@@ -1127,6 +1148,7 @@ mod tests {
     /// not a serde type error that names nothing.
     #[test]
     fn an_out_of_range_time_domain_names_the_member() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let mut cfg = valid_config();
         cfg.time_domain = Some(256);
         let err = cfg.validate().expect_err("domain > 255");
@@ -1179,6 +1201,7 @@ mod tests {
     /// must be.
     #[test]
     fn a_caps_subscription_accepts_either_scope_and_refuses_neither() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let base = CapsSubscription {
             subscription_id: String::new(),
             notification_target_addr: "http://af/notify".to_string(),

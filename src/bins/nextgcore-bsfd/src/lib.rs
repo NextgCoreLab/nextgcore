@@ -12,8 +12,10 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::oauth::{JwksCache, OAuth2Client};
+use nextgcore_sbi::security::SbiProfile;
 use nextgcore_sbi::server::{
     send_bad_request, send_method_not_allowed, send_not_found, SbiServer,
     SbiServerConfig as NextgcoreSbiServerConfig,
@@ -27,6 +29,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub mod bsf_sm;
+#[cfg(test)]
+mod callback_uri_tests;
 pub mod context;
 pub mod event;
 pub mod metrics;
@@ -1177,10 +1181,11 @@ fn table_full(kind: &str) -> SbiResponse {
     )
 }
 
-/// 400 when a `cleanUpCallbackUri` is not one the BSF can POST to. The value is not
-/// repeated: it may hold a token.
+/// 400 when a `cleanUpCallbackUri` is not an absolute URI. The value is not repeated: it may
+/// hold a token. An `http` one does not refuse the binding under the production profile: the
+/// PCF is not asked then ([`stale`]).
 fn refuse_clean_up_callback(uri: &str) -> Option<SbiResponse> {
-    if split_notify_uri(uri).is_some() {
+    if CallbackUri::under(uri, SbiProfile::Dev).is_ok() {
         return None;
     }
     Some(nextgcore_sbi::server::send_error(
@@ -1365,9 +1370,9 @@ fn parse_bsf_subscription(
     // accepting it would create a subscription guaranteed to fail silently at
     // every notification.
     let notif_uri = notif_uri.expect("checked above");
-    if !(notif_uri.starts_with("http://") || notif_uri.starts_with("https://")) {
+    if let Err(why) = CallbackUri::new(notif_uri) {
         return Err(Box::new(nextgcore_sbi::server::send_bad_request(
-            &format!("notifUri must be an absolute http(s) URI, got {notif_uri}"),
+            &format!("notifUri is {}", why.reason()),
             Some("MANDATORY_IE_INCORRECT"),
         )));
     }
@@ -1604,26 +1609,6 @@ async fn handle_bsf_subscription_delete(sub_id: &str, request: &SbiRequest) -> S
     }
 }
 
-/// Split an absolute notification URI into `(host, port, path)`.
-fn split_notify_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (scheme_default, rest) = if let Some(r) = uri.strip_prefix("https://") {
-        (443u16, r)
-    } else if let Some(r) = uri.strip_prefix("http://") {
-        (80u16, r)
-    } else {
-        return None;
-    };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().ok()?),
-        None => (authority.to_string(), scheme_default),
-    };
-    Some((host, port, path.to_string()))
-}
-
 /// Tell the subscribers what has happened to the PDU session bindings since the last
 /// call (TS 29.521 §4.2.8.2). Called after every change of the table; the change
 /// itself was written down with it.
@@ -1679,22 +1664,22 @@ async fn send_notification(sub: &context::BsfSubscription, events: Vec<serde_jso
         "notifCorreId": sub.notif_corre_id,
         "eventNotifs": events,
     });
-    let delivered = match split_notify_uri(&sub.notif_uri) {
+    let delivered = match CallbackUri::new(&sub.notif_uri) {
         // #2084: it can never be delivered, so it counts as a failure.
-        None => {
-            log::warn!("subscription {sub_id}: unusable notifUri {shown}");
+        Err(why) => {
+            log::warn!("subscription {sub_id}: no notification to {shown}: {why}");
             false
         }
-        Some((host, port, path)) => {
+        Ok(to) => {
             let client = nextgcore_sbi::client::SbiClient::new(
-                nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+                to.client_config()
                     .with_connect_timeout(Duration::from_secs(2))
                     .with_request_timeout(Duration::from_secs(3)),
             );
             match client
                 .notify_json(
                     nextgcore_sbi::callback::Callback::NBSF_MANAGEMENT,
-                    &path,
+                    to.path(),
                     &body,
                 )
                 .await
@@ -5002,6 +4987,7 @@ mod tests {
     /// with everything the BSF holds of them, and so is its replacement.
     #[tokio::test]
     async fn a_subscription_is_told_what_is_there_already_3013() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let (_srv, client) = start_bsf().await;
         let supi = "imsi-001010000003013";
         let events = [
@@ -5892,6 +5878,7 @@ mod tests {
     /// not recorded at create (`owner: None`) the foreign callers pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_bsf_subscription_is_managed_only_by_its_creator_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         bsf_context_init(1024);
         const OWNER: &str = "aaaaaaaa-1865-4000-8000-0000000000b1";
         const OTHER: &str = "0e0e0e0e-1865-4000-8000-0000000000ff";
@@ -6290,6 +6277,7 @@ mod tests {
     /// REVERT-VERIFIED: with the clamp removed, this fails: 2099 is confirmed.
     #[tokio::test]
     async fn a_suggested_subscription_expiry_is_confirmed_within_the_validity_2084() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let (server, client) = start_bsf().await;
         let far = {
             let mut d = bsf_sub_doc(
@@ -6417,6 +6405,7 @@ mod tests {
     /// answers the spec's status codes, replacing the 405 fallthrough.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bsf_subscription_crud_lifecycle() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let (server, client) = start_bsf().await;
 
         // POST -> 201 + Location
@@ -6504,6 +6493,7 @@ mod tests {
     /// `supi` included, which is what makes a subscription UE-scoped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bsf_subscription_create_enforces_the_four_mandatory_members() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let (server, client) = start_bsf().await;
         let full = bsf_sub_doc(
             "http://127.0.0.1:9/cb",
@@ -6586,8 +6576,8 @@ mod tests {
     /// — and a test that only counted notifications would pass either way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ue_binding_register_deregister_delivers_notifications() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, client) = start_bsf().await;
 
@@ -6783,33 +6773,6 @@ mod tests {
             c.subscription_remove("sub-98s");
         }
         drop(ctx);
-    }
-
-    /// The notification URI splitter handles the forms a consumer may send.
-    #[test]
-    fn notify_uri_split_handles_default_ports_and_paths() {
-        assert_eq!(
-            split_notify_uri("http://host:8080/cb/x"),
-            Some(("host".to_string(), 8080, "/cb/x".to_string()))
-        );
-        // No explicit port: the scheme's default, so a consumer that omits :80
-        // is still reachable rather than silently dropped.
-        assert_eq!(
-            split_notify_uri("http://host/cb"),
-            Some(("host".to_string(), 80, "/cb".to_string()))
-        );
-        assert_eq!(
-            split_notify_uri("https://host/cb"),
-            Some(("host".to_string(), 443, "/cb".to_string()))
-        );
-        // No path at all: root.
-        assert_eq!(
-            split_notify_uri("http://host:9"),
-            Some(("host".to_string(), 9, "/".to_string()))
-        );
-        // Not an absolute http(s) URI.
-        assert_eq!(split_notify_uri("/relative"), None);
-        assert_eq!(split_notify_uri("ftp://host/x"), None);
     }
 }
 

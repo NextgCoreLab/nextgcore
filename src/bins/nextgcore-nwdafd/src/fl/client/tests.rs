@@ -1162,9 +1162,7 @@ async fn the_notif_uri_is_never_quoted() {
 fn a_notif_uri_in_clear_is_refused_in_production_3265() {
     let parsed = |uri: &str| notif_uri(Some(&json!(uri)));
     assert!(parsed("https://nf/cb").is_ok());
-    let refused = parsed(&format!("http://nf/{TOKEN}"))
-        .err()
-        .expect("refused");
+    let refused = parsed(&format!("http://nf/{TOKEN}")).expect_err("refused");
     let refused = refused.http.content.expect("a problem");
     assert!(
         refused.contains("https") && !refused.contains(TOKEN),

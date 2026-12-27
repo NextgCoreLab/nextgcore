@@ -1179,7 +1179,7 @@ mod tests {
         let got = delivered(&got, MAX_SUBSCRIPTIONS).await;
         assert_eq!(got.len(), MAX_SUBSCRIPTIONS);
         for (uri, body) in got {
-            assert_eq!(uri, "http://af.local:8080/sensing/notify");
+            assert_eq!(uri, "https://af.local:8080/sensing/notify");
             assert_eq!(
                 body,
                 json!({"notificationCorrelationId": "s-p-1", "terminationCause": TERMINATION_CAUSE})
@@ -1216,7 +1216,7 @@ mod tests {
             json!({"notificationCorrelationId": "s-p-1", "reportId": 0, "objects": []}),
             "the correlation id is echoed; no objects without the tracker"
         );
-        assert_eq!(got[0].0, "http://af.local:8080/sensing/notify");
+        assert_eq!(got[0].0, "https://af.local:8080/sensing/notify");
     }
 
     #[tokio::test]
@@ -1381,7 +1381,7 @@ mod tests {
         let mut other = s_p();
         other["afId"] = json!("af-detect-only");
         other["sensingType"] = json!("OBJECT_DETECTION");
-        other["notificationTargetAddress"] = json!("http://af.local/n");
+        other["notificationTargetAddress"] = json!("https://af.local/n");
         let r = call(&n, "PUT", &loc, Some(&other), None);
         assert_eq!(
             (r.status, problem(&r)["cause"].clone()),

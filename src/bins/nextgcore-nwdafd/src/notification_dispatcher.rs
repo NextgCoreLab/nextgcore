@@ -1989,8 +1989,8 @@ mod ml_prov_version_tests {
 
     #[tokio::test]
     async fn a_new_model_version_is_notified_once_and_the_old_url_keeps_its_bytes() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, seen) = consumer().await;
         let ctx = mtlf(port, "mlsub-468-a");
@@ -2063,8 +2063,8 @@ mod ml_prov_version_tests {
     /// ML-provision subscriptions; the same context as an MTLF does.
     #[tokio::test]
     async fn an_anlf_role_dispatches_no_ml_provision_notifies() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, seen) = consumer().await;
         let ctx = mtlf(port, "mlsub-468-role");
@@ -2111,8 +2111,8 @@ mod ml_prov_version_tests {
     /// TS 29.500 §6.2.3. The next tick sends nothing to it.
     #[tokio::test]
     async fn a_notify_answered_404_removes_the_ml_provision_subscription() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         for (status, body) in [
             (404, None),
@@ -2150,8 +2150,8 @@ mod ml_prov_version_tests {
     /// pending and the next tick notifies it again.
     #[tokio::test]
     async fn a_notify_answered_500_or_another_400_is_retried() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         for (status, body) in [
             (500, None),
@@ -2237,8 +2237,8 @@ mod ml_prov_version_tests {
     /// and the next tick sends nothing to it.
     #[tokio::test]
     async fn an_events_notify_answered_404_removes_the_subscription() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         for (i, (status, body)) in [
             (404, None),
@@ -2294,8 +2294,8 @@ mod ml_prov_version_tests {
     /// events subscription stays and is notified again, but not at once (#2891).
     #[tokio::test]
     async fn an_events_notify_answered_5xx_or_another_4xx_is_retried() {
-        // #1666: the notification client follows the SBI profile, and this
-        // drives it at a loopback plaintext peer, i.e. a dev deployment.
+        // The consumer here is a loopback peer in clear. An `http` callback URI is
+        // for a dev deployment only (#3666).
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         for (status, body) in [
             (500, None),
