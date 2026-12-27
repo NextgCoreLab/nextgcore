@@ -10,7 +10,7 @@
 
 use nextgcore_sbi::security::{SbiProfile, SBI_PROFILE_ENV};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -581,6 +581,8 @@ fn validate_subscriber(sub: &Subscriber) -> Result<(), String> {
 struct AppState {
     db_uri: String,
     db_name: String,
+    /// The subscribers, once the store has answered (#3165): one client for the process.
+    subscribers: Mutex<Option<Collection>>,
     /// Bearer token every `/api` request must present (issue #118).
     ///
     /// `None` means `--insecure-dev`: authentication is disabled. Kept as an
@@ -592,24 +594,69 @@ struct AppState {
 type SharedState = Arc<AppState>;
 
 impl AppState {
+    fn new(db_uri: String, db_name: String, api_token: Option<String>) -> Self {
+        Self {
+            db_uri,
+            db_name,
+            subscribers: Mutex::default(),
+            api_token,
+        }
+    }
+
     /// Run `calls` on the subscribers, off the async threads.
     async fn db<T: Send + 'static>(
-        &self,
+        self: &Arc<Self>,
         calls: impl FnOnce(&Collection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let (uri, name) = (self.db_uri.clone(), self.db_name.clone());
-        nextgcore_dbi::run_blocking(move || calls(&db_subscribers(&uri, &name)?)).await
+        let state = Arc::clone(self);
+        nextgcore_dbi::run_blocking(move || calls(&state.subscribers()?)).await
+    }
+
+    /// The subscribers. Blocking, as all calls on them: see [`nextgcore_dbi::run_blocking`].
+    fn subscribers(&self) -> Result<Collection> {
+        let known = || {
+            let known = self.subscribers.lock();
+            known.unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some(subscribers) = &*known() {
+            return Ok(subscribers.clone());
+        }
+        // Not under the lock: with a store that does not answer, each request would wait for
+        // all before it.
+        let store = Store::connect(&self.db_uri).context("failed to connect to MongoDB")?;
+        let new = store.with_database(&self.db_name).collection("subscribers");
+        Ok(known().get_or_insert(new).clone())
     }
 }
 
-/// The answer when the store failed. For a call without an answer in time it says that a
-/// write may have been done.
+/// The answer when the store failed: 503 when it cannot be reached or does not answer in
+/// time. For a call without an answer in time it says that a write may have been done.
 fn store_failure(e: &anyhow::Error) -> Response {
-    let text = match e.downcast_ref::<DbiError>() {
+    let cause = e.downcast_ref::<DbiError>();
+    let text = match cause {
         Some(timeout @ DbiError::Timeout(_)) => format!("{e}: {timeout}"),
         _ => e.to_string(),
     };
-    (StatusCode::INTERNAL_SERVER_ERROR, text).into_response()
+    let status = if cause.is_some_and(is_unavailable) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, text).into_response()
+}
+
+fn is_unavailable(e: &DbiError) -> bool {
+    use mongodb::error::ErrorKind;
+    match e {
+        DbiError::Timeout(_) | DbiError::Busy => true,
+        DbiError::MongoDb(e) => matches!(
+            *e.kind,
+            ErrorKind::ServerSelection { .. }
+                | ErrorKind::Io(_)
+                | ErrorKind::ConnectionPoolCleared { .. }
+        ),
+        _ => false,
+    }
 }
 
 /// Require a valid bearer token on every `/api` request (issue #118).
@@ -747,7 +794,7 @@ async fn update_subscriber(
                 }
             }
             Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            Err(e) => return store_failure(&e),
         }
     }
 
@@ -788,13 +835,6 @@ async fn subscriber_count(State(state): State<SharedState>) -> Response {
 // ---------------------------------------------------------------------------
 // Database operations (using nextgcore-dbi patterns via direct MongoDB)
 // ---------------------------------------------------------------------------
-
-/// The subscribers in database `db_name` at `uri`. Blocking, as all below: see
-/// [`nextgcore_dbi::run_blocking`].
-fn db_subscribers(uri: &str, db_name: &str) -> Result<Collection> {
-    let store = Store::connect(uri).context("failed to connect to MongoDB")?;
-    Ok(store.with_database(db_name).collection("subscribers"))
-}
 
 fn db_list_subscribers(coll: &Collection) -> Result<Vec<Subscriber>> {
     let mut subs = Vec::new();
@@ -1114,11 +1154,7 @@ async fn main() -> Result<()> {
     let api_token = resolve_api_token(&args)?;
     let tls = resolve_tls(&args)?;
 
-    let state: SharedState = Arc::new(AppState {
-        db_uri: args.db_uri,
-        db_name: args.db_name,
-        api_token,
-    });
+    let state: SharedState = Arc::new(AppState::new(args.db_uri, args.db_name, api_token));
 
     let app = build_router(state);
 
@@ -1713,14 +1749,15 @@ mod tests {
     const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     async fn serve_test_router(api_token: Option<String>) -> u16 {
-        let state: SharedState = Arc::new(AppState {
-            // Port 1 so any handler that DID run cannot reach a real database,
-            // with the selection timeouts bounded, to keep the test short.
-            db_uri: "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=150&connectTimeoutMS=150"
-                .to_string(),
-            db_name: "nextgcore-test".to_string(),
-            api_token,
-        });
+        // Port 1 so any handler that DID run cannot reach a real database,
+        // with the selection timeouts bounded, to keep the test short.
+        let uri = "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=150&connectTimeoutMS=150";
+        serve_test_router_at(uri.to_string(), api_token).await
+    }
+
+    async fn serve_test_router_at(db_uri: String, api_token: Option<String>) -> u16 {
+        let db_name = "nextgcore-test".to_string();
+        let state: SharedState = Arc::new(AppState::new(db_uri, db_name, api_token));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind");
@@ -1752,11 +1789,11 @@ mod tests {
             }
             Some(doc! { "ok": 1, "n": n, "nModified": 0 })
         });
-        let state: SharedState = Arc::new(AppState {
-            db_uri: store.uri("socketTimeoutMS=300"),
-            db_name: "nextgcore-test".to_string(),
-            api_token: None,
-        });
+        let state: SharedState = Arc::new(AppState::new(
+            store.uri("socketTimeoutMS=300"),
+            "nextgcore-test".to_string(),
+            None,
+        ));
         let create = || create_subscriber(State(state.clone()), Json(good_subscriber()));
         let delay = std::time::Duration::from_millis;
         store.answer_after(delay(250));
@@ -1816,20 +1853,96 @@ mod tests {
             }
             None
         });
-        let state: SharedState = Arc::new(AppState {
-            db_uri: store.uri("socketTimeoutMS=300"),
-            db_name: "nextgcore-test".to_string(),
-            api_token: None,
-        });
+        let state: SharedState = Arc::new(AppState::new(
+            store.uri("socketTimeoutMS=300"),
+            "nextgcore-test".to_string(),
+            None,
+        ));
         let started = std::time::Instant::now();
         let answer = create_subscriber(State(state), Json(good_subscriber())).await;
         assert!(started.elapsed() < std::time::Duration::from_secs(3));
-        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = axum::body::to_bytes(answer.into_body(), 4096)
             .await
             .unwrap();
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("may have been done"), "{body}");
+    }
+
+    /// #3165: with a store that takes connections and never answers, the dashboard is still
+    /// served, by the one thread of this runtime, and a request for data gets 503 in time.
+    /// Requests use one client, also after the store worked again.
+    #[tokio::test]
+    async fn a_store_that_never_answers_stops_only_the_data_3165() {
+        let store = nextgcore_dbi::fake_mongo::FakeMongo::start(|command| {
+            let name = command.keys().next()?;
+            (name == "count").then(|| nextgcore_dbi::mongodb::bson::doc! { "ok": 1, "n": 7 })
+        });
+        let options = "socketTimeoutMS=600&serverSelectionTimeoutMS=600";
+        let port = serve_test_router_at(store.uri(options), None).await;
+        let get = |path: &'static str| {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            tokio::task::spawn_blocking(move || http_status(port, &request))
+        };
+        let many = |path: &'static str| (0..20).map(|_| get(path)).collect::<Vec<_>>();
+
+        // At the first connection, then with a client.
+        for connected in [false, true] {
+            store.be_silent(true);
+            let started = std::time::Instant::now();
+            let data = many("/api/subscribers/count");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let page = get("/").await.expect("a status");
+            assert!(page.contains("200"), "{page}");
+            assert!(data.iter().all(|d| !d.is_finished()), "the page came first");
+            for data in data {
+                let status = data.await.expect("a status");
+                assert!(status.contains("503"), "{connected}: {status}");
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(4));
+
+            store.be_silent(false);
+            let status = get("/api/subscribers/count").await.expect("a status");
+            assert!(status.contains("200"), "{connected}: {status}");
+        }
+        let pings = || {
+            let commands = store.commands();
+            commands.iter().filter(|c| c.contains_key("ping")).count()
+        };
+        let before = pings();
+        for data in many("/api/subscribers/count") {
+            assert!(data.await.expect("a status").contains("200"));
+        }
+        assert_eq!(pings(), before, "no new client");
+    }
+
+    /// Only a store that is away gives 503.
+    #[tokio::test]
+    async fn an_error_of_the_store_is_no_503_3165() {
+        let store = nextgcore_dbi::fake_mongo::FakeMongo::start(|_| {
+            let error = nextgcore_dbi::mongodb::bson::doc! {
+                "ok": 0, "code": 13, "codeName": "Unauthorized", "errmsg": "not authorized",
+            };
+            Some(error)
+        });
+        for (uri, expected) in [
+            (store.uri(""), StatusCode::INTERNAL_SERVER_ERROR),
+            ("not a URI".into(), StatusCode::INTERNAL_SERVER_ERROR),
+            (String::new(), StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                "mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=150".into(),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let state: SharedState = Arc::new(AppState::new(uri, "test".into(), None));
+            let answer = subscriber_count(State(state.clone())).await;
+            assert_eq!(answer.status(), expected);
+            // An update without a key reads the stored one first.
+            let mut sub = good_subscriber();
+            sub.security.k.clear();
+            let update = update_subscriber(State(state), Path(sub.imsi.clone()), Json(sub));
+            assert_eq!(update.await.status(), expected);
+        }
     }
 
     /// **Acceptance criterion 1.** Every `/api/subscribers*` route rejects a
