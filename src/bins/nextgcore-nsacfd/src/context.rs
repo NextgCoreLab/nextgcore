@@ -1243,10 +1243,31 @@ impl NsacfContext {
         supi: &str,
         accesses: AccessSet,
     ) -> ReleaseOutcome {
+        self.release_entry(s_nssai, supi, accesses, |ue| ue.entry_to_release(nf_id))
+    }
+
+    /// As [`Self::release_ue`], but never the entry of another NF, also when it is the only one.
+    pub fn release_ue_of(
+        &self,
+        s_nssai: &SNssai,
+        nf_id: &str,
+        supi: &str,
+        accesses: AccessSet,
+    ) -> ReleaseOutcome {
+        self.release_entry(s_nssai, supi, accesses, |ue| ue.entry_of(nf_id))
+    }
+
+    fn release_entry(
+        &self,
+        s_nssai: &SNssai,
+        supi: &str,
+        accesses: AccessSet,
+        entry: impl Fn(&mut UeEntries) -> Option<&mut AccessSet>,
+    ) -> ReleaseOutcome {
         let threshold = self.eac_threshold();
         let release = |quota: &mut SliceQuota| {
             quota.ues.change(supi, |entries| {
-                entries.entry_to_release(nf_id)?.remove_all(accesses);
+                entry(entries)?.remove_all(accesses);
                 entries.prune();
                 Some(())
             })?;

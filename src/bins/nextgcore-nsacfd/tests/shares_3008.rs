@@ -18,7 +18,8 @@ const REFUSED: u16 = 403;
 
 fn primary(ues: u64, sessions: u64, step: u64) -> String {
     slice(&format!(
-        "role: primary, max_ues: {ues}, max_pdu_sessions: {sessions}, grant_step: {step}"
+        "role: primary, max_ues: {ues}, max_pdu_sessions: {sessions}, grant_step: {step}, \
+         reserved_ues: 0"
     ))
 }
 
@@ -144,7 +145,7 @@ async fn without_the_primary_the_share_stays_3008() {
     link.lead_to(&p);
     assert_eq!(a.ue("INCREASE", "a3").await.0, ADMITTED, "it is back");
     let log = a.log();
-    for (line, times) in [("No answer of the primary", 1), ("answers again", 1)] {
+    for (line, times) in [("No help from the primary", 1), ("answers again", 1)] {
         assert_eq!(log.matches(line).count(), times, "{line} in {log}");
     }
 }
@@ -285,7 +286,8 @@ async fn the_request_has_the_ue_and_not_what_is_of_the_amf_3008() {
             "anType": "3GPP_ACCESS",
             "additionalAnType": "NON_3GPP_ACCESS",
             "plmnId": { "mcc": "001", "mnc": "01" },
-            "ueRegInd": true,
+            // Prohibited (TS 29.536 §6.1.6.2.3), and not passed on.
+            "ueRegInd": false,
             "acuOperationList": [
                 { "updateFlag": "INCREASE", "snssai": { "sst": 7 } },
                 { "updateFlag": "INCREASE", "snssai": { "sst": 1, "sd": "00000a" } },
@@ -458,6 +460,8 @@ fn a_start_without_what_a_role_needs_names_the_setting_3008() {
         ("role: primary, max_ues: 5, max_ues_3gpp: 3", "access type"),
         ("role: primary, max_ues: 5, grant_step: 0", "grant_step"),
         ("max_ues: 5, grant_step: 2", "grant_step"),
+        ("max_ues: 5, reserved_ues: 2", "reserved_ues"),
+        ("role: primary, max_ues: 5, reserved_ues: 6", "reserved_ues"),
         ("role: primary }\n    - { sst: 2, max_ues: 5", "every slice"),
     ] {
         let log = failed_start(&slice(settings), P, "state");
@@ -469,4 +473,52 @@ fn a_start_without_what_a_role_needs_names_the_setting_3008() {
     let areas = "  nsac_service_areas: [ENTIRE_PLMN]\n";
     let log = failed_start(&(distributed + areas), P, "state");
     assert!(log.contains("nsacf.nsac_service_areas"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_that_is_not_the_primary_is_logged_3008() {
+    let distributed_too = slice("role: distributed, primary_uri: 'http://127.0.0.1:1'");
+    for other in [distributed_too, slice("max_ues: 5")] {
+        let b = Nsacf::start("wrong-b", B, &other).await;
+        let link = Link::to(&b).await;
+        let a = Nsacf::start("wrong-a", A, &distributed(&link)).await;
+        assert_eq!(a.ue("INCREASE", "a0").await.0, REFUSED);
+        assert_eq!(a.ue("INCREASE", "a1").await.0, REFUSED);
+        assert_eq!(link.answers()[0]["cause"], "SLICE_NOT_FOUND");
+        let warned = "not the primary NSACF of S-NSSAI[1]";
+        assert_eq!(a.log().matches(warned).count(), 1, "{}", a.log());
+    }
+}
+
+/// The slice is not in the configuration any more, but in the state file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slice_that_is_only_in_the_state_file_has_no_part_in_a_hierarchy_3008() {
+    let p = Nsacf::start("gone-p", P, &primary(4, 0, 2)).await;
+    let link = Link::to(&p).await;
+    let a = Nsacf::start("gone-a", A, &distributed(&link)).await;
+    assert_eq!(a.ue("INCREASE", "a0").await.0, ADMITTED);
+    a.written("a0").await;
+
+    let other = |role: &str| format!("nsacf:\n  slice_quotas:\n    - {{ sst: 2, {role} }}\n");
+    let nrf = discovery_nrf().await;
+    let config = other("max_ues: 1") + &format!("  nrf:\n    uri: {}\n", nrf.uri());
+    let p = p.restart_with(&config).await;
+    link.lead_to(&p);
+    nrf.has_profiles(1).await;
+    assert_eq!(nrf.profile(P).get("nsacfInfo"), None);
+    assert_eq!(fill(&a, "a-", 0).await, 1, "no share any more");
+    // What it gave stays given.
+    assert_eq!(fill(&p, "p", 0).await, 2);
+    p.written("p1").await;
+    let p = p.restart_with(&primary(4, 0, 2)).await;
+    link.lead_to(&p);
+    assert_eq!(p.ue("DECREASE", "p0").await.0, ADMITTED);
+    assert_eq!(p.ue("INCREASE", "p2").await.0, ADMITTED);
+    assert_eq!(p.ue("INCREASE", "p3").await.0, REFUSED);
+
+    // A distributed one goes on with the share that it has, and asks nobody.
+    let asked = link.requests().len();
+    let a = a.restart_with(&other("max_ues: 1")).await;
+    assert_eq!(fill(&a, "new", 0).await, 0);
+    assert_eq!(link.requests().len(), asked);
 }

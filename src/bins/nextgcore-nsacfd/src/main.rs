@@ -41,6 +41,7 @@ use std::time::Duration;
 #[cfg(test)]
 mod callback_uri_tests;
 mod context;
+mod moved;
 mod primary;
 mod registrations;
 mod shares;
@@ -102,6 +103,8 @@ struct SliceQuotaYaml {
     role: Option<String>,
     /// How many UEs, and how many sessions, a primary NSACF gives a distributed one at once.
     grant_step: Option<u64>,
+    /// With `role: primary`: how many UEs it does not give to others.
+    reserved_ues: Option<u64>,
     /// The primary NSACF of a distributed one. Absent: the NRF names it.
     primary_uri: Option<String>,
 }
@@ -144,6 +147,10 @@ impl SliceQuotaYaml {
             "a limit per access type is of one NSACF, so role primary has none"
         } else if role != Role::Primary && self.grant_step.is_some() {
             "grant_step needs role primary"
+        } else if role != Role::Primary && self.reserved_ues.is_some() {
+            "reserved_ues needs role primary"
+        } else if self.reserved_ues > Some(self.max_ues.unwrap_or(u64::MAX)) {
+            "reserved_ues is more than max_ues"
         } else if self.grant_step == Some(0) {
             "grant_step is 0"
         } else if role != Role::Distributed && self.primary_uri.is_some() {
@@ -565,7 +572,7 @@ async fn main() -> Result<()> {
                         c.configure_roaming(&s_nssai, roaming);
                         let added =
                             c.quota_add_with_limits(s_nssai.clone(), max_ues, max_pdu, limits);
-                        c.configure_role(&s_nssai, role, q.grant_step);
+                        c.configure_role(&s_nssai, role, q.grant_step, q.reserved_ues);
                         added.is_some()
                     })
                     .unwrap_or(false);
@@ -754,6 +761,7 @@ async fn main() -> Result<()> {
     sla_observe::spawn_if_enabled(sla_raw);
 
     tokio::spawn(run_periodic_reports());
+    moved::release_later();
     if let Some(changed) = with_nsacf_context(|c| c.state_writer()).flatten() {
         let save = || {
             with_nsacf_context(|c| c.save_state());
@@ -1310,6 +1318,10 @@ fn element_of(request: &SbiRequest, member: &str, index: usize) -> serde_json::V
     body[member][index].take()
 }
 
+fn names_a_limit(operations: &[AcuOperationItem]) -> bool {
+    operations.iter().any(|op| op.local_max_number.is_some())
+}
+
 /// Whether an UPDATE was refused because the limit of the slice is reached.
 fn update_is_full(outcome: &UpdateOutcome) -> bool {
     matches!(
@@ -1457,8 +1469,11 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
     }
 
     log::debug!("UE AC request from nfId={}", req.nf_id);
-    let requested = primary::Requested::by(request, Counted::Ues, Some(&req.nf_id)).await;
-    let mut requested = match requested {
+    let mut operations = req.ue_ac_request_info.iter();
+    let names_a_limit = operations.any(|info| names_a_limit(&info.acu_operation_list));
+    let nf_id = Some(req.nf_id.as_str());
+    let requested = primary::Requested::by(request, Counted::Ues, nf_id, names_a_limit);
+    let mut requested = match requested.await {
         Ok(requested) => requested,
         Err(refused) => return *refused,
     };
@@ -1526,6 +1541,16 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
         // (nsacf-05 accept-and-default). #95: `additionalAnType` joins it, so a
         // dual-access UE is recorded on both accesses.
         let accesses = info.access_set();
+        let ue = moved::Ue {
+            nf_id: &req.nf_id,
+            supi: &info.supi,
+            accesses,
+            registered: info.ue_reg_ind == Some(true),
+        };
+        let leaving = moved::Ue {
+            accesses: info.release_set(),
+            ..ue
+        };
         if info.has_roaming_info() {
             log::debug!(
                 "[{}] UE AC carries roaming info: plmnId={:?} plmnIdNid={:?} ueRegInd={:?} \
@@ -1553,7 +1578,7 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
             match (op.update_flag.as_str(), &mut requested) {
                 // Of a distributed NSACF (#3008).
                 ("INCREASE", Some(requested)) => {
-                    let raised = requested.increase(s_nssai, op.local_max_number.as_ref());
+                    let raised = requested.increase_for(s_nssai, op.local_max_number.as_ref(), ue);
                     if let Err(reason) = raised {
                         failures.push(AcFailure::new(&info.supi, s_nssai, reason, None));
                     }
@@ -1565,12 +1590,7 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                         })
                         .unwrap_or((AdmissionResult::RejectedSliceNotAvailable, None))
                     };
-                    let full = |(result, _): &(AdmissionResult, _)| {
-                        *result == AdmissionResult::RejectedQuotaExceeded
-                    };
-                    let (result, eac) = waiting
-                        .admit(s_nssai, Counted::Ues, as_received, admit, full)
-                        .await;
+                    let (result, eac) = waiting.admit_ue(s_nssai, ue, as_received, admit).await;
                     match result {
                         AdmissionResult::Admitted => {
                             if let Some(eac) = eac {
@@ -1586,6 +1606,12 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                         )),
                     }
                 }
+                ("UPDATE", Some(_))
+                    if with_nsacf_context(|c| c.is_primary(s_nssai)) != Some(true) =>
+                {
+                    let reason = AcuFailureReason::SliceNotFound;
+                    failures.push(AcFailure::new(&info.supi, s_nssai, reason, None));
+                }
                 ("UPDATE", _) => {
                     // Set the UE's access set to exactly what the request names
                     // (nsacf-06, generalised to a set by #95).
@@ -1595,10 +1621,7 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                         })
                         .unwrap_or(UpdateOutcome::NotFound)
                     };
-                    match waiting
-                        .admit(s_nssai, Counted::Ues, as_received, update, update_is_full)
-                        .await
-                    {
+                    match waiting.update_ue(s_nssai, ue, as_received, update).await {
                         UpdateOutcome::Updated(eac) => {
                             if let Some(eac) = eac {
                                 spawn_eac_notifications(eac);
@@ -1622,11 +1645,13 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                 // DECREASE (validate_flags guarantees the only remaining flag).
                 // nsacf-10: clean release / idempotent member-absent → success;
                 // S-NSSAI not NSAC-subject → SLICE_NOT_FOUND failure.
-                _ => match with_nsacf_context(|c| {
-                    c.release_ue(s_nssai, &req.nf_id, &info.supi, info.release_set())
-                })
-                .unwrap_or(ReleaseOutcome::SliceNotFound)
-                {
+                (_, requested) => match match requested {
+                    Some(requested) => requested.release(s_nssai, leaving),
+                    None => with_nsacf_context(|c| {
+                        c.release_ue(s_nssai, &req.nf_id, &info.supi, leaving.accesses)
+                    })
+                    .unwrap_or(ReleaseOutcome::SliceNotFound),
+                } {
                     ReleaseOutcome::Released(eac) => {
                         if let Some(eac) = eac {
                             spawn_eac_notifications(eac);
@@ -1649,7 +1674,10 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
                         );
                         spawn_event_reports(s_nssai);
                     }
-                    ReleaseOutcome::MemberAbsent => { /* idempotent: counts as admitted */ }
+                    // Idempotent: counts as admitted. The primary NSACF may have the entry.
+                    ReleaseOutcome::MemberAbsent => {
+                        waiting.release_ue(s_nssai, leaving).await;
+                    }
                     ReleaseOutcome::SliceNotFound => failures.push(AcFailure::new(
                         &info.supi,
                         s_nssai,
@@ -1704,7 +1732,11 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
         req.supported_features
     );
     let nf_id = req.nf_id.as_deref().unwrap_or_default();
-    let requested = primary::Requested::by(request, Counted::PduSessions, req.nf_id.as_deref());
+    let mut operations = req.pdu_ac_request_info.iter();
+    let names_a_limit = operations.any(|info| names_a_limit(&info.acu_operation_list));
+    let of_the_smf = req.nf_id.as_deref();
+    let requested =
+        primary::Requested::by(request, Counted::PduSessions, of_the_smf, names_a_limit);
     let mut requested = match requested.await {
         Ok(requested) => requested,
         Err(refused) => return *refused,
@@ -4339,9 +4371,6 @@ nsacf:
     /// from the same `nfId` is not re-notified.
     #[tokio::test]
     async fn subscribe_time_dispatches_actually_arrive_at_the_consumer() {
-        // The consumer here is a loopback peer in clear. An `http` callback URI is
-        // for a dev deployment only (#3666).
-        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, _ctx_guard) = start_nsacf_server().await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
 
@@ -4538,9 +4567,6 @@ nsacf:
 
     #[tokio::test]
     async fn test_http_slice_ee_subscription_and_eac_notification() {
-        // The consumer here is a loopback peer in clear. An `http` callback URI is
-        // for a dev deployment only (#3666).
-        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (server, port, _ctx_guard) = start_nsacf_server().await;
         let client = SbiClient::with_host_port("127.0.0.1", port);
 
