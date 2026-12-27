@@ -143,6 +143,7 @@ mod served; // who may act for a UE or an EAS
 mod services;
 mod types;
 mod ue_location; // #3044: eees-uelocation over the monitoring events of the NEF
+mod ue_position; // where a UE is, compared with the service area of an EES or EAS
 
 use acr::{
     ACRUpdateData, AcrContextError, AcrDecReq, AcrDetermReq, AcrInitReq, AcrState, AcrStatus,
@@ -160,6 +161,7 @@ use services::{
     EECContextPushRes, SessionContexts,
 };
 use types::{cause, EasDiscoveryReq, EasDiscoveryResp, EasDiscoverySubscription, EasRegistration};
+use ue_position::UePosition;
 
 /// Interval (seconds) between lifecycle sweeps that drop expired registrations.
 const LIFECYCLE_SWEEP_INTERVAL_SECS: u64 = 30;
@@ -1546,8 +1548,8 @@ async fn handle_eas_deregister(registration_id: &str, request: &SbiRequest) -> S
 /// Deserializes the spec `EasDiscoveryReq` (mandatory `requestorId`), applies
 /// the `easDiscoveryFilter` (`easChars`, `acChars`, `appGroupProfile`), and
 /// returns an `EasDiscoveryResp` carrying full `EASProfile`s as `discoveredEas[].eas` with
-/// the negotiated `suppFeat`. No invented `distanceScore`. UE-location filtering
-/// from `locInf`/NEF is DEFERRED (eesd-09).
+/// the negotiated `suppFeat`. No invented `distanceScore`. An EAS that does not serve
+/// where the UE is, by `locInf` or else by the NEF, is left out (#3044).
 async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
     log::info!("EAS Discovery");
 
@@ -1580,10 +1582,26 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
     #[cfg(not(feature = "demo-d443b-eas-lifecycle"))]
     let supp_feat = types::negotiate_supp_feat(req.supp_feat.as_deref());
     let ctx = ees_self();
+    let filter = req.eas_discovery_filter.as_ref();
+    let position = if filter.is_some_and(|f| f.names_an_area()) {
+        UePosition::default()
+    } else {
+        let stated = req.loc_inf.as_ref().map(UePosition::of_location_info);
+        let found = ctx.read().map(|c| c.eas_discover_filter(filter));
+        let found = found.unwrap_or_default();
+        position_for_choice(
+            request,
+            &req.requestor_id,
+            req.ue_id.as_deref(),
+            stated.filter(|p| !p.is_unknown()),
+            &found,
+        )
+        .await
+    };
     let lookup = || -> Vec<types::DiscoveredEas> {
         ctx.read()
             .map(|c| {
-                c.eas_discover_filter(req.eas_discovery_filter.as_ref())
+                c.eas_discover_at(filter, &position)
                     .into_iter()
                     .map(types::DiscoveredEas::of)
                     .collect()
@@ -1623,6 +1641,30 @@ async fn handle_eas_discover(request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(200)
         .with_json_body(&resp)
         .unwrap_or_else(|_| SbiResponse::with_status(200))
+}
+
+/// Where the UE `ue` is, for the choice among `candidates`: as the request `stated`, or else
+/// as the NEF says, which is asked at most once, and only if a candidate has a service area
+/// (#3044). A position that is not known excludes no EAS.
+async fn position_for_choice(
+    request: &SbiRequest,
+    requester: &str,
+    ue: Option<&str>,
+    stated: Option<UePosition>,
+    candidates: &[types::EasProfile],
+) -> UePosition {
+    if let Some(stated) = stated {
+        return stated;
+    }
+    let areas = candidates.iter().filter_map(|p| p.svc_area.as_ref());
+    let areas: Vec<_> = areas.filter_map(|a| a.top_serv_ar.as_ref()).collect();
+    let Some(ue) = ue.filter(|_| !areas.is_empty()) else {
+        return UePosition::default();
+    };
+    let cell = areas.iter().any(|a| a.ncgis.is_some() || a.ecgis.is_some());
+    let location = ue_location::for_choice(request, requester, ue, cell).await;
+    let location = location.as_ref().map(UePosition::of_location_info);
+    location.unwrap_or_default()
 }
 
 /// #1865: refuse `request` unless it comes from the consumer that created
@@ -2464,10 +2506,24 @@ async fn handle_acr_determine(request: &SbiRequest) -> SbiResponse {
     }
     let by = verified_consumer(request);
     let ctx = ees_self();
+    let of_app = ctx.read().map(|c| match req.eas_id.as_deref() {
+        Some(id) => c.eas_discover(Some(id), None),
+        None => Vec::new(),
+    });
+    let of_app = of_app.unwrap_or_default();
+    // The T-EAS has to serve where the UE will be, if the request says that.
+    let position = position_for_choice(
+        request,
+        &req.requestor_id,
+        req.ue_id.as_deref(),
+        req.expected_loc_area.as_ref().map(UePosition::of_expected),
+        &of_app,
+    )
+    .await;
     match ctx
         .read()
         .map_err(|_| AcrContextError::Internal)
-        .and_then(|c| c.acr_determine(&req, by.as_deref()))
+        .and_then(|c| c.acr_determine(&req, &position, by.as_deref()))
     {
         Ok(state) => {
             // D5: fire TARGET_INFORMATION callbacks to matching acrevents
@@ -7038,7 +7094,9 @@ mod tests {
         .expect("AcrDetermReq");
         assert!(
             matches!(
-                ctx.read().unwrap().acr_determine(&req, None),
+                ctx.read()
+                    .unwrap()
+                    .acr_determine(&req, &UePosition::default(), None),
                 Err(acr::AcrContextError::NoTEasAvailable)
             ),
             "one registration of the application is not a relocation target"
@@ -7049,7 +7107,7 @@ mod tests {
         let state = ctx
             .read()
             .unwrap()
-            .acr_determine(&req, None)
+            .acr_determine(&req, &UePosition::default(), None)
             .expect("a same-application alternative exists");
         assert_eq!(
             state.t_eas_id.as_deref(),

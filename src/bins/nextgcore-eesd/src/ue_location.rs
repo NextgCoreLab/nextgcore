@@ -9,6 +9,8 @@
 //! - a subscription: with one at the NEF, renewed every [`RENEW_AFTER`] seconds. So a NEF that
 //!   lost it is noticed, and one that outlives this EES ends soon.
 //!
+//! The choice of an EAS for a UE uses the location too ([`for_choice`]).
+//!
 //! What the EES may see of whom, and the user consent, is the NEF's to decide (`nef.af_policy`):
 //! the EES does not call the 5GC NFs directly here (TS 29.558 §5.3.2.2.3).
 //!
@@ -46,6 +48,8 @@ const NEF_LIFETIME: i64 = 600;
 const RENEW_AFTER: i64 = 300;
 /// How long an EAS waits for a location.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the choice of an EAS waits for one. It goes on without.
+const CHOICE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SUBSCRIPTIONS: usize = 4096;
 /// The requests of one pass to the NEF. After one that it does not answer no more are started.
 const LIMITS: SweepLimits = SweepLimits {
@@ -605,11 +609,7 @@ async fn fetch_with(
     let accuracy = text(&body, "gran")?.map(str::to_string);
     let gpsi = served_ue(&Actor::of(request), None, given).ok_or_else(|| Box::new(not_served()))?;
     let gpsi = nameable(gpsi)?;
-    let known = state().watches.values().find_map(|w| {
-        let current = matches!(w.of, For::Subscription(_)) && w.current && w.ends_at > now_epoch();
-        (current && w.gpsi == gpsi && w.accuracy == accuracy).then(|| w.last.clone())?
-    });
-    let location = match known {
+    let location = match known(&gpsi, &accuracy) {
         Some(location) => location,
         None => one_report(service, gpsi, accuracy)
             .await
@@ -620,6 +620,53 @@ async fn fetch_with(
         answer["suppFeat"] = json!("0");
     }
     Ok(with_body(200, &answer))
+}
+
+/// The location of the UE that a subscription here has now, with this accuracy.
+fn known(gpsi: &str, accuracy: &Option<String>) -> Option<Value> {
+    state().watches.values().find_map(|w| {
+        let current = matches!(w.of, For::Subscription(_)) && w.current && w.ends_at > now_epoch();
+        (current && w.gpsi == gpsi && w.accuracy == *accuracy).then(|| w.last.clone())?
+    })
+}
+
+/// The `LocationInfo` of the UE `given`, for the choice of an EAS that `requester` asks for:
+/// the EEC of the UE, or an EAS that serves it. With the cell when `cell`, if the NEF allows
+/// it. `None` for anybody else, without a NEF, and when no location comes in time: it is
+/// optional there (TS 24.558 §5.3.2.2.2 d) 1)).
+pub async fn for_choice(
+    request: &SbiRequest,
+    requester: &str,
+    given: &str,
+    cell: bool,
+) -> Option<Value> {
+    let service = service()?;
+    let actor = Actor::of(request);
+    let ctx = ees_self();
+    let is_eec = ctx
+        .read()
+        .is_ok_and(|c| c.is_eec_of(&actor, requester, &[given]));
+    let gpsi = match is_eec {
+        true => given.to_string(),
+        false => served_ue(&actor, Some(requester), given)?,
+    };
+    t8_target(&gpsi)?;
+    let accuracy = cell.then(|| "CGI_ECGI".to_string());
+    if let Some(location) = known(&gpsi, &accuracy) {
+        return Some(location);
+    }
+    let asked = one_report(&service, gpsi, accuracy);
+    match tokio::time::timeout(CHOICE_TIMEOUT, asked).await {
+        Ok(Ok(location)) => Some(location),
+        Ok(Err(e)) => {
+            log::warn!("UE location: an EAS is chosen without it: {e:?}");
+            None
+        }
+        Err(_) => {
+            log::warn!("UE location: an EAS is chosen without it: no report in time");
+            None
+        }
+    }
 }
 
 async fn one_report(
