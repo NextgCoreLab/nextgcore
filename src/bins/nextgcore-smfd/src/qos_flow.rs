@@ -553,11 +553,18 @@ pub struct Unsynced {
     pub ue_flows: BTreeSet<u8>,
     /// QFIs, at the NG-RAN.
     pub ran_flows: BTreeSet<u8>,
+    /// #3658: the default flow and its mapped EPS bearer context, at the UE.
+    pub ue_default_flow: bool,
 }
 
 impl Unsynced {
     pub(crate) fn is_empty(&self) -> bool {
-        self.ue_rules.is_empty() && self.ue_flows.is_empty() && self.ran_flows.is_empty()
+        !self.ue_default_flow && !self.has_own_flows()
+    }
+
+    /// Whether there is something besides the default flow.
+    pub(crate) fn has_own_flows(&self) -> bool {
+        !(self.ue_rules.is_empty() && self.ue_flows.is_empty() && self.ran_flows.is_empty())
     }
 
     /// Add what differs between the rules and flows `before` and `after`.

@@ -2824,6 +2824,20 @@ pub struct ModifiedFlowQos {
     pub ebi: Option<u8>,
 }
 
+impl ModifiedFlowQos {
+    /// The description that tells the UE of it.
+    pub(crate) fn description(&self, qfi: u8) -> crate::gsm_build::QosFlowDescription {
+        let mut params = crate::qos_flow::description_params(self.five_qi, self.gbr);
+        params.extend(self.ebi.map(crate::qos_flow::ebi_param));
+        crate::gsm_build::QosFlowDescription {
+            identifier: qfi,
+            code: crate::gsm_build::qos_flow_description_code::CREATE_NEW_QOS_FLOW_DESCRIPTION,
+            e_bit: true,
+            params,
+        }
+    }
+}
+
 /// Build the PDU SESSION MODIFICATION COMMAND of a NETWORK-requested modification
 /// (#1385, TS 24.501 §6.3.2.2; TS 23.502 §4.3.3.2 step 3b), for a policy change the
 /// PCF made.
@@ -2893,10 +2907,7 @@ pub fn build_modification_command_with(
     mapped_eps: &[u8],
     own: crate::qos_flow::AuthorizedQos,
 ) -> Vec<u8> {
-    use crate::gsm_build::{
-        encode_qos_flow_descriptions, encode_qos_rules, qos_flow_description_code,
-        QosFlowDescription,
-    };
+    use crate::gsm_build::{encode_qos_flow_descriptions, encode_qos_rules};
     let mut msg = build_modification_command(psi, pti, ambr_dl_bps, ambr_ul_bps);
     msg.extend(always_on.map(|indication| indication as u8));
     if !own.rules.is_empty() {
@@ -2911,15 +2922,7 @@ pub fn build_modification_command_with(
     }
     let mut descriptions = own.descriptions;
     if let Some(flow) = flow {
-        let mut params = crate::qos_flow::description_params(flow.five_qi, flow.gbr);
-        params.extend(flow.ebi.map(crate::qos_flow::ebi_param));
-        let default = QosFlowDescription {
-            identifier: qfi,
-            code: qos_flow_description_code::CREATE_NEW_QOS_FLOW_DESCRIPTION,
-            e_bit: true,
-            params,
-        };
-        descriptions.insert(0, default);
+        descriptions.insert(0, flow.description(qfi));
     }
     if !descriptions.is_empty() {
         let descriptions = encode_qos_flow_descriptions(&descriptions);
