@@ -427,9 +427,6 @@ fn easdf_info_list(
         if tls {
             info.insert("dnsSecurityProtocols".into(), serde_json::json!(["TLS"]));
         }
-        if info.is_empty() {
-            continue;
-        }
         match network.info_items() {
             Ok(Some(items)) => {
                 info.insert("sNssaiEasdfInfoList".into(), items);
@@ -440,9 +437,12 @@ fn easdf_info_list(
                 continue;
             }
         }
+        // Also without anything to say: it is for every data network, and the SMF would take
+        // the others for all there are (#3060).
         list.insert((list.len() + 1).to_string(), info.into());
     }
-    (!list.is_empty()).then(|| list.into())
+    let says_something = |info: &serde_json::Value| info != &serde_json::json!({});
+    list.values().any(says_something).then(|| list.into())
 }
 
 /// Load the YAML config. Without the file all settings come from CLI flags and defaults. One
@@ -2703,6 +2703,15 @@ easdf:
         assert_eq!(
             info("{}", true),
             Some(json!({ "1": { "dnsSecurityProtocols": ["TLS"] } }))
+        );
+        // #3060: the data network of a listener without an address, and one for all.
+        let yaml = "listeners: [{address: 127.0.0.1}, \
+             {address: 127.0.0.2, dnn: b, s_nssai: {sst: 1}}]";
+        assert_eq!(
+            info(yaml, false),
+            Some(json!({ "1": {}, "2": { "sNssaiEasdfInfoList": [{
+                "sNssai": { "sst": 1 }, "dnnEasdfInfoList": [{ "dnn": "b" }],
+            }] } }))
         );
         // A DNN alone cannot be said in the profile, and is not made to look like all.
         let yaml = "listeners: [{address: 10.0.0.1}, {address: 10.0.0.2, dnn: a}, \
