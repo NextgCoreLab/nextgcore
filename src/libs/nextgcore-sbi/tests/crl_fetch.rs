@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine;
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::crl_fetch::CrlFetcher;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -170,6 +171,17 @@ impl Lists {
     }
 }
 
+/// Wait until the lists of `fetcher` have changed `times`.
+async fn changed(fetcher: &CrlFetcher, times: u64) {
+    for _ in 0..500 {
+        if fetcher.changes() >= times {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the lists changed {} times", fetcher.changes());
+}
+
 fn checked_with(fetcher: &CrlFetcher) -> Revocation {
     Revocation {
         path: None,
@@ -297,9 +309,7 @@ async fn a_server_is_checked_with_the_list_that_its_certificate_names_3456() {
             assert!(!dials().await, "there is no list yet");
             lists.wait_for("/ca.crl", 1).await;
             lists.put("/ca.crl", &ca.list(&[21], 60, YEAR as i64));
-            while fetcher.changes() == 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            changed(&fetcher, 1).await;
         }
         assert_eq!(dials().await, taken, "{serial}");
         server.stop().await.unwrap();
@@ -335,19 +345,24 @@ async fn a_list_that_does_not_count_is_not_used_3456() {
     lists.put("/ended", &ca.list(&[], 60, -5));
     lists.put("/no-list", b"<html></html>");
     lists.put("/cut", &good[..good.len() - 1]);
-    lists.put("/large", &[good.clone(), vec![0; 5 * 1024 * 1024]].concat());
+    // What comes before a list in PEM is not part of it: it is only too large.
+    let base64 = base64::engine::general_purpose::STANDARD.encode(&good);
+    let pem = format!("-----BEGIN X509 CRL-----\n{base64}\n-----END X509 CRL-----\n");
+    lists.put("/pem", pem.as_bytes());
+    lists.put("/large", ("a line\n".repeat(1024 * 1024) + &pem).as_bytes());
     lists.put("/good", &good);
     let elsewhere = format!("302 Found\r\nlocation: {}", lists.url("/good"));
-    lists.answer("/moved", &elsewhere, b"");
-    let paths = [
+    lists.answer("/moved", &elsewhere, &good);
+    lists.answer("/failed", "500 Internal Server Error", &good);
+    for path in [
         "/other-ca",
         "/ended",
         "/no-list",
         "/cut",
         "/large",
         "/moved",
-    ];
-    for path in paths {
+        "/failed",
+    ] {
         let fetcher = lists.fetcher();
         let rig = Rig::new(&ca, checked_with(&fetcher)).await;
         let client = ca.issue(10, &[lists.url(path)]);
@@ -359,6 +374,9 @@ async fn a_list_that_does_not_count_is_not_used_3456() {
         rig.server.stop().await.unwrap();
     }
     assert_eq!(lists.asked("/good"), 0);
+    let rig = Rig::new(&ca, checked_with(&lists.fetcher())).await;
+    rig.becomes(&ca.issue(10, &[lists.url("/pem")]), true).await;
+    rig.server.stop().await.unwrap();
 }
 
 /// Only the certificates of a configured CA say where a list is, and only on a host that
@@ -407,12 +425,24 @@ async fn a_ca_below_the_configured_one_is_checked_too_3456() {
         let rig = Rig::new(&root, checked_with(&fetcher)).await;
         // The client itself tries again when it is refused, and can find the lists then.
         rig.takes(&client).await;
-        while fetcher.changes() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        changed(&fetcher, 2).await;
         assert_eq!(rig.takes(&client).await, taken, "{serial}");
         rig.server.stop().await.unwrap();
     }
+}
+
+/// A list that has ended does not hide an older one that has not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_has_ended_comes_last_3456() {
+    let ca = Ca::new("ca");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.crl"), ca.list(&[], 60, -5)).unwrap();
+    std::fs::write(dir.path().join("b.crl"), ca.list(&[], 90, YEAR as i64)).unwrap();
+    let mut revocation = checked_with(&CrlFetcher::new(&["127.0.0.1:1"]).unwrap());
+    revocation.path = Some(dir.path().to_str().unwrap().to_string());
+    let rig = Rig::new(&ca, revocation).await;
+    assert!(rig.takes(&ca.issue(10, &[])).await);
+    rig.server.stop().await.unwrap();
 }
 
 /// A list of the operator does until the first fetch; then the later one counts.
@@ -436,9 +466,7 @@ async fn of_a_given_and_a_fetched_list_the_later_counts_3456() {
         revocation.path = Some(path.to_str().unwrap().to_string());
         let rig = Rig::new(&ca, revocation).await;
         assert_eq!(rig.takes(&client).await, !given.0);
-        while fetcher.changes() == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        changed(&fetcher, 1).await;
         assert!(!rig.takes(&client).await);
         rig.server.stop().await.unwrap();
     }
@@ -457,6 +485,8 @@ async fn the_lenient_policy_takes_a_client_until_a_list_names_it_3456() {
     // Also when the list has ended.
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(!rig.takes(&client).await);
+    let another = ca.issue(11, &[lists.url("/ca.crl")]);
+    assert!(rig.takes(&another).await);
     // A list of another CA says nothing about it.
     let other = Ca::new("other");
     let dir = tempfile::tempdir().unwrap();

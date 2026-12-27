@@ -744,21 +744,62 @@ mod tests {
         assert!(fetcher.lists(&[vec![2]]).is_empty());
     }
 
+    /// The first few URLs that can be used, whatever else the certificate has.
+    #[test]
+    fn a_certificate_names_a_few_distribution_points_3456() {
+        let fetcher = CrlFetcher::new(&["a.example", "b.example:81"]).unwrap();
+        let usable = |urls: Vec<String>| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["nf".to_string()]).unwrap();
+            let point = |url| rcgen::CrlDistributionPoint { uris: vec![url] };
+            params.crl_distribution_points = urls.into_iter().map(point).collect();
+            let certificate = params.self_signed(&key).unwrap();
+            fetcher.0.usable_points(certificate.der())
+        };
+        let long = format!("http://a.example/{}", "x".repeat(MAX_URL));
+        for url in [
+            "https://a.example/1",
+            "https://b.example:81/1",
+            "ldap://a.example/cn=1",
+            "http://b.example/1",
+            "a.example",
+            &long,
+        ] {
+            assert!(usable(vec![url.to_string()]).is_empty(), "{url}");
+        }
+        let few = ["HTTP://A.example/1", "http://b.example:81/1"].map(String::from);
+        assert_eq!(usable(few.to_vec()), few);
+        let many = (0..9).map(|i| format!("http://a.example/{i}"));
+        assert_eq!(usable(many.collect()).len(), MAX_POINTS_PER_CERTIFICATE);
+    }
+
     #[tokio::test]
     async fn one_ca_has_a_limited_number_of_distribution_points_3456() {
         let fetcher = CrlFetcher::new(&["127.0.0.1:1"]).unwrap();
+        let named = |name: usize, root| Point {
+            key: vec![root, name as u8],
+            ..point(&format!("http://127.0.0.1:1/{name}"), root)
+        };
         let start = |name: usize, root| {
-            let wanted = point(&format!("http://127.0.0.1:1/{name}"), root);
-            fetcher.0.clone().start(wanted);
+            fetcher.0.clone().start(named(name, root));
         };
         start(0, 2);
-        (0..MAX_POINTS_PER_CA + 3).for_each(|name| start(name, 1));
-        let points = fetcher.0.points();
-        assert_eq!(points.len(), MAX_POINTS_PER_CA + 1);
-        let has = |name: usize, root| {
-            points.contains_key(&point(&format!("http://127.0.0.1:1/{name}"), root))
-        };
-        assert!(has(0, 2) && !has(2, 1) && has(3, 1));
+        (0..MAX_POINTS_PER_CA).for_each(|name| start(name, 1));
+        // A certificate needs the list of the first one again.
+        fetcher.lists(&[named(0, 1).key]);
+        (0..2).for_each(|name| start(MAX_POINTS_PER_CA + name, 1));
+        {
+            let points = fetcher.0.points();
+            assert_eq!(points.len(), MAX_POINTS_PER_CA + 1);
+            let has = |name, root| points.contains_key(&named(name, root));
+            assert!(has(0, 2) && has(0, 1) && !has(1, 1) && !has(2, 1) && has(3, 1));
+        }
+        // The fetches of those that were given up have ended.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let alive = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        assert_eq!(alive, MAX_POINTS_PER_CA + 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -766,7 +807,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let client = Client::builder(TokioExecutor::new()).build_http();
+        let start = tokio::time::Instant::now();
         let answer = fetch(&client, &point(&url, 1)).await;
+        assert_eq!(start.elapsed().as_secs(), FETCH_TIMEOUT.as_secs());
         assert_eq!(answer.unwrap_err(), "no answer in time");
     }
 
