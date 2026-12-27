@@ -2135,6 +2135,8 @@ async fn handle_completed_inner(
         // The QoS flows that had no EPS bearer have ended, and the PCF is told.
         let accepted = prepared.map(|h| h.accepted_qfis).unwrap_or_default();
         crate::session_modification::handed_over(sm_context_ref, &accepted);
+        // As after the move to EPS (#3542).
+        crate::advertise_prefix(sm_context_ref).await;
     } else if was_eps {
         crate::moved_to_5gs::announce(sm_context_ref);
         // Execution step 10: *"If the SMF has not yet registered for this PDU Session ID, then

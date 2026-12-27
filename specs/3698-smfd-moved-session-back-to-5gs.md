@@ -22,6 +22,7 @@ A preparation that the MME repeated made a second SM context and a second uplink
   of the EPS bearer identity. No new admission at the NSACF, no new registration at the UDM.
 - **QoS flows without an EPS bearer** did not go to EPS. They are not offered to the target. At
   COMPLETED their PCC rules end and the PCF is told.
+- **IPv6.** The UE is told its prefix again at COMPLETED, as after a move to EPS.
 - **CANCELLED.** The session stays in EPS. The SM context belongs to the AMF from before again.
 - **A repeated preparation** has the SM context and the tunnel of the first one, for every session.
 - **A refusal of the target** keeps what is installed on record, so that CANCELLED removes it and a new
