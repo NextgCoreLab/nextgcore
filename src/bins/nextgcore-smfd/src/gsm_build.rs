@@ -1121,7 +1121,7 @@ pub fn build_pdu_session_establishment_accept_extended(
     // Extended protocol configuration options (optional, IEI = 0x7B)
     // Build ePCO with DNS servers and MTU
     if !dns_servers.is_empty() || mtu.is_some() {
-        let epco = build_epco(dns_servers, mtu);
+        let epco = build_epco(dns_servers, &[], mtu);
         if !epco.is_empty() {
             builder.write_tlv_e(0x7B, &epco);
         }
@@ -1137,8 +1137,13 @@ pub fn build_pdu_session_establishment_accept_extended(
     Some(builder.build())
 }
 
-/// Build Extended Protocol Configuration Options (ePCO) for establishment accept
-pub(crate) fn build_epco(dns_servers: &[std::net::IpAddr], mtu: Option<u16>) -> Vec<u8> {
+/// Build Extended Protocol Configuration Options (ePCO) for establishment accept.
+/// `dns_security` is what [`crate::dns_security::for_ue`] gives.
+pub(crate) fn build_epco(
+    dns_servers: &[std::net::IpAddr],
+    dns_security: &[u8],
+    mtu: Option<u16>,
+) -> Vec<u8> {
     let mut buffer = BytesMut::with_capacity(64);
 
     // Configuration protocol byte (0x80 = PPP with extensions)
@@ -1159,6 +1164,8 @@ pub(crate) fn build_epco(dns_servers: &[std::net::IpAddr], mtu: Option<u16>) -> 
             }
         }
     }
+
+    buffer.put_slice(dns_security);
 
     // IPv4 Link MTU (Protocol ID = 0x0010)
     if let Some(mtu_val) = mtu {

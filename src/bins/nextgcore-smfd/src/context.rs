@@ -1729,6 +1729,9 @@ pub struct PolicyBinding {
     /// And its IPv6 address (#3052).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub easdf_dns_server_v6: Option<Ipv6Addr>,
+    /// Its DNS security information for the UE (#3423), as it gave it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub easdf_dns_security: Vec<String>,
     /// The EPS Bearer Identity the AMF assigned this session's default QoS flow
     /// (#117), or `None` when EPS interworking is off or the assignment failed.
     ///
@@ -2109,6 +2112,7 @@ impl PolicyBinding {
             easdf: None,
             easdf_dns_server: None,
             easdf_dns_server_v6: None,
+            easdf_dns_security: Vec::new(),
             mapped_eps_bearer_id: None,
             first_ue_modification_pending: false,
             easdf_reported_eas: Vec::new(),
@@ -5948,6 +5952,7 @@ mod tests {
         b.fsm.state = state;
         b.easdf_dns_context_id = Some("dns-ctx-9".to_string());
         b.easdf_dns_server = Some(Ipv4Addr::new(10, 60, 0, 53));
+        b.easdf_dns_security = vec!["ADEAAgAA".to_string()];
         b
     }
 
@@ -7022,6 +7027,7 @@ mod tests {
         );
         assert_eq!(b.easdf_dns_context_id.as_deref(), Some("dns-ctx-9"));
         assert_eq!(b.easdf_dns_server, Some(Ipv4Addr::new(10, 60, 0, 53)));
+        assert_eq!(b.easdf_dns_security, ["ADEAAgAA"]);
         assert_eq!(
             b.fsm.state,
             crate::gsm_sm::GsmState::Operational,

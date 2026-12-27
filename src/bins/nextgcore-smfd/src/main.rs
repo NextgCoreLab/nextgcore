@@ -46,6 +46,7 @@ mod default_flow; // #2741: a GBR QoS flow as the default one
 mod demo_d443a; // nextgsim#471: N6 delays on QOS_MON (demo d443a-edge-budget)
 #[cfg(feature = "demo-d443f-compute-upf")]
 mod demo_d443f; // nextgsim#476: UPF load and selection lines (demo d443f-compute-upf)
+mod dns_security;
 mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
@@ -1277,6 +1278,23 @@ fn dns_servers_for_ue(
         false => ue.v6.is_some(),
     });
     servers
+}
+
+/// What a UE with `support` is told of the security of the EASDF with the addresses `easdf`
+/// (#3423): `info`, when `servers`, those for the UE, have that EASDF.
+fn dns_security_for_ue(
+    servers: &[std::net::IpAddr],
+    easdf: SessionAddress,
+    info: &[String],
+    support: &dns_security::Support,
+) -> Vec<u8> {
+    use std::net::IpAddr;
+    let v4 = easdf.v4.map(IpAddr::V4);
+    let mut of_easdf = v4.into_iter().chain(easdf.v6.map(IpAddr::V6));
+    if !of_easdf.any(|a| servers.contains(&a)) {
+        return Vec::new();
+    }
+    dns_security::for_ue(info, support)
 }
 
 /// What the router of a session with `prefix` advertises: the DNS servers are those of the
@@ -5945,6 +5963,12 @@ async fn adopt_existing_session(
         .unwrap_or(binding.pdu_session_type);
     let (epco_dns, epco_mtu) = epco_config();
     let epco_dns = dns_servers_for_ue(binding.ue_address(), binding.easdf_dns_servers(), epco_dns);
+    let dns_security = dns_security_for_ue(
+        &epco_dns,
+        binding.easdf_dns_servers(),
+        &binding.easdf_dns_security,
+        &create.n1.dns_security,
+    );
     let n1 = policy::build_establishment_accept_with(
         binding.psi,
         create.n1.pti,
@@ -5966,6 +5990,7 @@ async fn adopt_existing_session(
         (requested != binding.pdu_session_type && !binding.either_ip_allowed)
             .then(|| session_types::only_allowed(binding.pdu_session_type)),
         &epco_dns,
+        &dns_security,
         epco_mtu,
         binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
         binding.default_flow_rates(),
@@ -6449,6 +6474,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // #2666: the UE's maximum data rate for integrity protection.
     let integrity_max_rate;
     let always_on_requested;
+    let dns_security_support;
     let (pti, requested_type, requested_ssc) =
         match resolve_binary_ref(request, &req_body["n1SmMsg"]) {
             Some(n1_bytes) => match policy::parse_establishment_request(&n1_bytes) {
@@ -6470,6 +6496,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     );
                     integrity_max_rate = req.integrity_max_rate;
                     always_on_requested = req.always_on_requested;
+                    dns_security_support = req.dns_security.clone();
                     if req.pti == PTI_RESERVED {
                         // TS 24.501 §7.3.1 d): ignored, so nothing for the UE.
                         return eps_to_5gs::sm_context_error(
@@ -7492,6 +7519,8 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         v6: c.dns_server_v6,
     });
     let easdf_dns_servers = easdf_dns_servers.unwrap_or_default();
+    let easdf_dns_security = easdf_context.as_ref().map(|c| c.dns_security.clone());
+    let easdf_dns_security = easdf_dns_security.unwrap_or_default();
     // #2668: from here on the UE's solicitations are answered.
     let router_ends = router_side.map(|((side, (teid, ip)), prefix)| {
         let router = router_of(prefix, easdf_dns_servers);
@@ -7705,6 +7734,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     easdf,
                     easdf_dns_server: easdf_dns_servers.v4,
                     easdf_dns_server_v6: easdf_dns_servers.v6,
+                    easdf_dns_security: easdf_dns_security.clone(),
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
                     first_ue_modification_pending: false,
@@ -7794,6 +7824,12 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         .and_then(|s| u32::from_str_radix(s, 16).ok());
     let (epco_dns, epco_mtu) = epco_config();
     let epco_dns = dns_servers_for_ue(ue, easdf_dns_servers, epco_dns);
+    let dns_security = dns_security_for_ue(
+        &epco_dns,
+        easdf_dns_servers,
+        &easdf_dns_security,
+        &dns_security_support,
+    );
     let n1_sm_msg = policy::build_establishment_accept_with(
         pdu_session_id,
         pti,
@@ -7811,6 +7847,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         // TS 24.501 §8.3.2.2: when it is not the type that the UE asked for.
         type_cause,
         &epco_dns,
+        &dns_security,
         epco_mtu,
         mapped_eps_bearer_id,
         session_qos.default_rates,
@@ -16724,6 +16761,7 @@ mod tests {
     mod always_on;
     mod charged_sessions;
     mod easdf_context;
+    mod easdf_selection;
     mod emergency_without_supi;
     mod eps_transfer;
     mod establishment_outcome;
@@ -22476,6 +22514,7 @@ mod tests {
                         easdf: None,
                         easdf_dns_server: None,
                         easdf_dns_server_v6: None,
+                        easdf_dns_security: Vec::new(),
                         mapped_eps_bearer_id: None,
                         first_ue_modification_pending: false,
                         easdf_reported_eas: Vec::new(),
