@@ -90,6 +90,7 @@ pub mod sweep; // one bounded per-peer sweep for refresh/renew/release passes (#
 pub mod test_support; // Shared test helpers (NOT cfg(test): other crates' tests use it)
 pub mod throttle; // less traffic to a producer that answers 503 or 429 (#2922)
 pub mod tls;
+pub mod trace_context; // one trace ID for the requests of one procedure (#2932)
 pub mod types; // Event-driven pub-sub (B6.1)
 pub mod ue_containers; // the SOR and UPU containers, shared by ausfd and amfd (#3494)
 pub mod uri_encode; // Percent-encoding for URI queries and form bodies (issue #101)

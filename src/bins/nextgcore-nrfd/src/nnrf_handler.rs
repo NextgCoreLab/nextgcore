@@ -6,6 +6,7 @@ use crate::access::{domain_patterns, Access, Consumer};
 use crate::json_limits::{
     json_bytes, json_depth, MAX_PATCH_OPERATIONS, MAX_PROFILE_BYTES, MAX_PROFILE_DEPTH,
 };
+use crate::mbs_sessions::MbsQuery;
 use crate::nf_sm::{nrf_nf_fsm_fini, nrf_nf_fsm_init, NfSmContext, NfState};
 use crate::saver::Saver;
 use crate::selection::{
@@ -2243,6 +2244,8 @@ pub struct DiscoveryQuery {
     /// Whether requester-features have "Service-Map" (TS 29.510 Table 6.2.9-1): the
     /// answer then has the services as the map `nfServiceList`.
     pub service_map: bool,
+    /// mbs-session-id-list, area-session-id and mbsmf-serving-area (#3629).
+    pub mbs: MbsQuery,
     /// What is known of the requester beside its NF type, for the `allowedXXX` lists.
     pub consumer: Consumer,
 }
@@ -2533,9 +2536,13 @@ fn profile_matches<'a>(
         return None;
     }
     let access_type = query.access_type.as_deref();
+    let nf_type = doc["nfType"].as_str().unwrap_or_default();
     let serves_ue = |info: &serde_json::Value| {
-        tai.is_none_or(|tai| serves_tai(info, tai)) && serves_access(info, access_type)
+        query.mbs.is_served(nf_type, info, tai) && serves_access(info, access_type)
     };
+    if !query.mbs.is_for(doc) {
+        return None;
+    }
     if !profile_serves(doc, serves_ue) {
         return None;
     }

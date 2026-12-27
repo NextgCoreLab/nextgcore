@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use nextgcore_nrfd::access::{self, Access, Claims, Consumer};
 use nextgcore_nrfd::cca_time::{check_cca_times, CcaTimeFault, CCA_MAX_LIFETIME_SECS};
+use nextgcore_nrfd::mbs_sessions::MbsQuery;
 use nextgcore_nrfd::nnrf_handler::{
     canonical_nf_instance_id, outlives_a_restart, same_nf_instance_id, with_services_as,
     ConsumerInstance,
@@ -1891,14 +1892,7 @@ async fn main() -> Result<()> {
 
     // Initialize logging
     init_logging(&args)?;
-    // G32/G43: Initialize OpenTelemetry tracing (Jaeger/OTLP exporter)
-    let _otel = nextgcore_metrics::otel::init_otel(
-        nextgcore_metrics::otel::OtelConfig::new(env!("CARGO_PKG_NAME")).with_endpoint(
-            std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                .unwrap_or_else(|_| "http://jaeger:4317".to_string()),
-        ),
-    )
-    .ok();
+    nextgcore_metrics::otel::log_otel_state();
 
     log::info!("NextGCore NRF v{} starting...", env!("CARGO_PKG_VERSION"));
 
@@ -4120,6 +4114,12 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     if tai == Some(None) {
         return send_bad_request("tai must be a Tai in JSON", Some("INVALID_QUERY_PARAM"));
     }
+    // An empty value is one that is not valid, not none.
+    let raw = |name: &str| request.http.params.get(name).map(String::as_str);
+    let mbs = match MbsQuery::of(raw) {
+        Ok(mbs) => mbs,
+        Err(e) => return send_bad_request(e, Some("INVALID_QUERY_PARAM")),
+    };
     let access_type = param("access-type");
     if !matches!(
         access_type.as_deref(),
@@ -4220,6 +4220,7 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         ml_analytics_info_list,
         service_map: param("requester-features")
             .is_some_and(|f| has_feature(&f, service_list::DISCOVERY_SERVICE_MAP)),
+        mbs,
         consumer,
     };
 
@@ -4271,11 +4272,11 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     let mut result = serde_json::json!({
         "validityPeriod": policy.disc_validity_period,
         "nfInstances": nf_instances,
-        // "Service-Map" alone, the feature 6 (TS 29.510 Table 6.2.9-1). A feature is named
+        // "Service-Map" and "Query-MBS", 6 and 16 (TS 29.510 Table 6.2.9-1). A feature is named
         // only with all its parameters; of these the NRF reads a part: Query-Params-Ext1
         // (limit), Query-Params-Ext2 (target-nf-set-id), Query-eNA-PH2
         // (ml-analytics-info-list), Enh-PCSCF-Disc (supi, gpsi, group-id-list).
-        "nrfSupportedFeatures": "20",
+        "nrfSupportedFeatures": "8020",
     });
     // TS 29.510 Table 6.2.6.2.2-1: how many NFs matched, when the answer has fewer, and
     // where the consumer can read them all (/searches/{searchId}/complete).
@@ -7408,6 +7409,9 @@ mod discovery_access_tests;
 
 #[cfg(test)]
 mod discovery_area_tests;
+
+#[cfg(test)]
+mod discovery_mbs_tests;
 
 #[cfg(test)]
 mod group_discovery_tests;

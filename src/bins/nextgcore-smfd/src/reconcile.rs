@@ -39,6 +39,7 @@ use crate::context::PolicyBinding;
 use crate::easdf;
 use crate::policy;
 use crate::sm_policy_association::SmPolicyAssociation;
+use nextgcore_core::backoff::ParkedAt;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -199,15 +200,14 @@ fn pending() -> &'static Mutex<VecDeque<Parked>> {
 #[derive(Debug, Clone)]
 struct Parked {
     cleanup: Cleanup,
-    /// Wall-clock, so a test can set it back past [`MAX_AGE`].
-    since: std::time::SystemTime,
+    since: ParkedAt,
 }
 
 impl Parked {
     fn new(cleanup: Cleanup) -> Self {
         Parked {
             cleanup,
-            since: std::time::SystemTime::now(),
+            since: ParkedAt::now(),
         }
     }
 }
@@ -534,7 +534,7 @@ pub async fn reconcile_once() -> usize {
     let mut live = Vec::new();
     for p in batch {
         let c = &p.cleanup;
-        if p.since.elapsed().unwrap_or_default() > MAX_AGE {
+        if p.since.elapsed() > MAX_AGE {
             log::error!("{}: expired after {MAX_AGE:?}", c.describe());
             RECONCILED.inc(&[c.kind(), "expired"]);
             ended += 1;
@@ -929,7 +929,7 @@ mod tests {
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         clear_for_test();
         park(decrease_at(9, 7));
-        lock()[0].since = std::time::SystemTime::now() - MAX_AGE - Duration::from_secs(1);
+        lock()[0].since.backdate(MAX_AGE + Duration::from_secs(1));
         let expired = || RECONCILED.get(&["nsac_decrease", "expired"]);
         let before = expired();
         reconcile_once().await;

@@ -219,6 +219,10 @@ pub mod pfcp_ie {
     pub const DOWNLINK_DATA_NOTIFICATION_DELAY: u16 = 46;
     /// Update BAR within Session Modification Request (TS 29.244 7.5.4.11)
     pub const UPDATE_BAR: u16 = 86;
+    /// The Update BAR of a Session Report Response, which has a type of its own (§7.5.9.2).
+    pub const UPDATE_BAR_IN_REPORT_RESPONSE: u16 = 12;
+    pub const DL_BUFFERING_DURATION: u16 = 47;
+    pub const DL_BUFFERING_SUGGESTED_PACKET_COUNT: u16 = 48;
     /// UR-SEQN (TS 29.244 8.2.60)
     pub const UR_SEQN: u16 = 104;
     /// Suggested Buffering Packets Count (TS 29.244 8.2.103)
@@ -2366,6 +2370,7 @@ pub struct OptionalFeatures {
 /// Only features with working code paths are advertised (TS 29.244 8.2.25):
 /// - FTUP: F-TEID allocation in the UP function (CHOOSE flag handling)
 /// - EMPU: sending of End Marker packets
+/// - DLBD and DBDM: extended buffering of downlink packets (#3241)
 /// - GPQM, UN6DM and QFQM, only when the operator enabled them ([`OptionalFeatures`]).
 ///
 /// Encoded with the nextgcore-pfcp library codec at minimal length: 8 feature
@@ -2376,6 +2381,8 @@ pub fn upf_function_features(opt: OptionalFeatures) -> Vec<u8> {
     let features = nextgcore_pfcp::types::UpFunctionFeatures {
         ftup: true,
         empu: true,
+        dlbd: true,
+        dbdm: true,
         gpqm: opt.gpqm,
         un6dm: opt.un6dm,
         qfqm: opt.qfqm,
@@ -2773,6 +2780,33 @@ pub fn parse_recovery_time_stamp(payload: &[u8]) -> Option<u32> {
     })
 }
 
+/// The DL Buffering Duration (#3241, TS 29.244 §8.2.29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferingDuration {
+    /// "the timer is stopped"
+    Stopped,
+    For(std::time::Duration),
+    Infinite,
+}
+
+impl BufferingDuration {
+    fn parse(octet: u8) -> Self {
+        let value = u64::from(octet & 0x1f);
+        let unit = match octet >> 5 {
+            0 => 2,
+            2 => 10 * 60,
+            3 => 60 * 60,
+            4 => 10 * 60 * 60,
+            7 => return Self::Infinite,
+            _ => 60,
+        };
+        match value {
+            0 => Self::Stopped,
+            _ => Self::For(std::time::Duration::from_secs(value * unit)),
+        }
+    }
+}
+
 /// Parsed Create BAR (TS 29.244 7.5.2.6)
 #[derive(Debug, Clone, Default)]
 pub struct ParsedCreateBar {
@@ -2785,6 +2819,9 @@ pub struct ParsedCreateBar {
 /// outer `None` means "keep", `Some(None)` removes the value (null length).
 #[derive(Debug, Clone, Default)]
 pub struct ParsedUpdateBar {
+    pub buffering_duration: Option<BufferingDuration>,
+    /// The DL Buffering Suggested Packet Count (§8.2.30).
+    pub extended_count: Option<u16>,
     pub bar_id: u8,
     pub suggested_buffering_packets_count: Option<Option<u8>>,
     pub ddn_delay: Option<Option<u8>>,
@@ -2797,6 +2834,9 @@ impl From<ParsedCreateBar> for ParsedUpdateBar {
             bar_id: b.bar_id,
             suggested_buffering_packets_count: Some(b.suggested_buffering_packets_count),
             ddn_delay: Some(b.ddn_delay),
+            // Not in a Create BAR.
+            buffering_duration: None,
+            extended_count: None,
         }
     }
 }
@@ -2805,12 +2845,22 @@ impl From<ParsedCreateBar> for ParsedUpdateBar {
 pub fn parse_update_bar(data: &[u8]) -> Result<ParsedUpdateBar, &'static str> {
     let ies = ParsedIe::parse_all(data);
     let value = |ie_type| ParsedIe::find_ie(&ies, ie_type).map(|ie| ie.value.first().copied());
+    let count = ParsedIe::find_ie(&ies, pfcp_ie::DL_BUFFERING_SUGGESTED_PACKET_COUNT);
+    let count = match count.map(|ie| &ie.value[..]) {
+        None | Some([]) => None,
+        Some([count]) => Some(u16::from(*count)),
+        Some([high, low]) => Some(u16::from_be_bytes([*high, *low])),
+        Some(_) => return Err("DL Buffering Suggested Packet Count of more than two octets"),
+    };
     Ok(ParsedUpdateBar {
         bar_id: value(pfcp_ie::BAR_ID)
             .ok_or("BAR ID missing")?
             .ok_or("BAR ID empty")?,
         suggested_buffering_packets_count: value(pfcp_ie::SUGGESTED_BUFFERING_PACKETS_COUNT),
         ddn_delay: value(pfcp_ie::DOWNLINK_DATA_NOTIFICATION_DELAY),
+        buffering_duration: value(pfcp_ie::DL_BUFFERING_DURATION)
+            .map(|octet| octet.map_or(BufferingDuration::Stopped, BufferingDuration::parse)),
+        extended_count: count,
     })
 }
 

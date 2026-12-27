@@ -66,7 +66,7 @@ From the clap `Args` struct in `src/bins/nextgcore-lmfd/src/main.rs`:
 
 ## Behavior notes
 
-- **Environment variables.** `NEXTGCORE_SBI_OAUTH2_REQUIRE` (`1`/`true`/`TRUE`/`yes` = on) overrides the YAML OAuth2 knob in both directions and is how the `docker-compose.oauth2.yml` overlay enables enforcement. `OTEL_EXPORTER_OTLP_ENDPOINT` sets the OpenTelemetry OTLP exporter endpoint (default `http://jaeger:4317`). `RUST_LOG`, when set, overrides `--log-level` via env_logger.
+- **Environment variables.** `NEXTGCORE_SBI_OAUTH2_REQUIRE` (`1`/`true`/`TRUE`/`yes` = on) overrides the YAML OAuth2 knob in both directions and is how the `docker-compose.oauth2.yml` overlay enables enforcement. `OTEL_EXPORTER_OTLP_ENDPOINT` has no effect: no exporter is built in. `RUST_LOG`, when set, overrides `--log-level` via env_logger.
 - **NRF registration is best-effort, no retry.** At startup the LMF PUTs an NFProfile (`nfType: LMF`, service `nlmf-loc`, `allowedNfTypes: [AMF, SCP]`, `heartBeatTimer: 10`) to `/nnrf-nfm/v1/nf-instances/{id}`. On failure it logs a warning and **operates without NRF** — and the heartbeat worker is only spawned after a successful registration. On success it heartbeats every 5 s, PATCHing a real `/load` gauge derived from the active positioning-session count saturated at 100 (TS 29.510 §5.2.2.3.2 per code comment) — no fabricated CPU numbers.
 - **Positioning reference points are REQUIRED (#103).** Every geometric solver reads the cell/TRP registry, and before #103 the only writer was test code — so a deployed LMF had an empty registry and could never produce a fix. Provision them under `lmf.positioning`:
 

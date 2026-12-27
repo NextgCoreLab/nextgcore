@@ -633,6 +633,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             updated_fars,
             updated_qers,
             updated_urrs,
+            removed_bar_ids,
             updated_bars,
             drop_buffered,
             refiltered_pdrs,
@@ -1048,32 +1049,25 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     );
                 }
 
-                if !updated_bars.is_empty() {
-                    let mut dp_bars = session.bars.write().unwrap();
-                    for b in &updated_bars {
-                        let bar = dp_bars.entry(b.bar_id).or_insert(DataPlaneBar {
-                            bar_id: b.bar_id,
-                            suggested_buffering_packets_count: None,
-                            ddn_delay: None,
-                        });
-                        // #2743: what an Update BAR does not carry keeps its value.
-                        if let Some(count) = b.suggested_buffering_packets_count {
-                            bar.suggested_buffering_packets_count = count;
-                        }
-                        if let Some(delay) = b.ddn_delay {
-                            bar.ddn_delay = delay;
-                        }
-                    }
-                }
-
                 // DROBU: discard buffered DL packets without forwarding
                 if drop_buffered {
                     let dropped = data_plane.dl_buffers.clear(upf_seid);
+                    // The CP function minds the time itself (Table 7.5.4.1-1 NOTE 1).
+                    data_plane
+                        .dl_buffers
+                        .end_extension(upf_seid, std::time::Instant::now());
                     if dropped > 0 {
                         log::info!(
                             "DROBU: discarded {dropped} buffered DL packets for SEID={upf_seid:#x}"
                         );
                     }
+                }
+                for id in removed_bar_ids {
+                    data_plane.remove_bar(&session, id);
+                }
+                data_plane.update_extension(&session);
+                for b in &updated_bars {
+                    data_plane.update_bar(&session, b);
                 }
             }
 
@@ -1330,6 +1324,7 @@ mod tests {
                 updated_fars: Vec::new(),
                 updated_qers: Vec::new(),
                 updated_urrs: Vec::new(),
+                removed_bar_ids: Vec::new(),
                 updated_bars: Vec::new(),
                 drop_buffered: false,
                 refiltered_pdrs: Vec::new(),
@@ -1383,6 +1378,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1474,6 +1470,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1500,6 +1497,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1529,6 +1527,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1791,6 +1790,7 @@ mod tests {
                 ],
                 updated_qers: Vec::new(),
                 updated_urrs: Vec::new(),
+                removed_bar_ids: Vec::new(),
                 updated_bars: Vec::new(),
                 drop_buffered: false,
                 refiltered_pdrs: Vec::new(),
@@ -1869,6 +1869,7 @@ mod tests {
             updated_fars: vec![update_of(f)],
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
@@ -1984,6 +1985,7 @@ mod tests {
             ))],
             updated_qers: Vec::new(),
             updated_urrs: Vec::new(),
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered,
             refiltered_pdrs: Vec::new(),
@@ -2089,6 +2091,7 @@ mod tests {
             updated_fars: Vec::new(),
             updated_qers: Vec::new(),
             updated_urrs: vec![u],
+            removed_bar_ids: Vec::new(),
             updated_bars: Vec::new(),
             drop_buffered: false,
             refiltered_pdrs: Vec::new(),
