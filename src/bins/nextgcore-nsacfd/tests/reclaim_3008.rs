@@ -138,6 +138,23 @@ async fn ues_that_come_while_a_share_is_lowered_keep_the_total_3008() {
     assert_eq!(9 + of_b + more, 10);
 }
 
+/// The NSACF is counted for the second time, and then the primary confirms its old share.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_that_is_confirmed_while_it_is_lowered_stays_given_3008() {
+    let net = Network::start("confirmed").await;
+    assert_eq!(net.a.ue("INCREASE", "a0").await.0, ADMITTED);
+    net.to_a.slow(COUNT, Duration::from_millis(300), None);
+    let of_b = tokio::spawn(net.b.request("INCREASE", "b0"));
+    net.to_a.answered(3).await;
+    assert_eq!(limits(&net.to_a)[0]["maxUesNumber"], 5);
+    let of_a = 1 + fill(&net.a, "a-").await;
+    let of_b = usize::from(of_b.await.unwrap().0 == ADMITTED);
+    // The primary has the second number by now.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let more = fill(&net.b, "b-").await + fill(&net.p, "p").await;
+    assert_eq!((of_a, of_a + of_b + more), (10, 10));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_the_answer_the_share_is_not_given_again_3008() {
     let net = Network::start("lost").await;

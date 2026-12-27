@@ -45,17 +45,17 @@ fn the_shares_of_others_and_how_much_is_missing_3008() {
     let ues = Counted::Ues;
     assert_eq!(ctx.shares_to_lower(&with_sd, ues, Some(B)), None);
     assert!(give(&ctx, &with_sd, A) && give(&ctx, &slice(None), B));
-    let given = |nf: &str, s_nssai: &SNssai| Given {
-        nf: nf.to_ascii_lowercase(),
-        s_nssai: s_nssai.clone(),
-        share: 4,
+    let shares = |asker| {
+        let (s_nssai, needed, shares) = ctx.shares_to_lower(&slice(None), ues, asker).unwrap();
+        assert_eq!((s_nssai, needed), (slice(None), 4));
+        let of = |given: Given| (given.nf, given.s_nssai, given.share);
+        shares.into_iter().map(of).collect::<Vec<_>>()
     };
+    let given = |nf: &str, s_nssai: &SNssai| (nf.to_ascii_lowercase(), s_nssai.clone(), 4);
     // It is named to A as A has it, with the SD.
     let of_a = given(A, &with_sd);
-    let expected = Some((slice(None), 4, vec![of_a.clone()]));
-    assert_eq!(ctx.shares_to_lower(&slice(None), ues, Some(B)), expected);
-    let all = ctx.shares_to_lower(&slice(None), ues, None).unwrap().2;
-    assert_eq!(all, [of_a, given(B, &slice(None))]);
+    assert_eq!(shares(Some(B)), std::slice::from_ref(&of_a));
+    assert_eq!(shares(None), [of_a, given(B, &slice(None))]);
     assert_eq!(
         ctx.shares_to_lower(&with_sd, Counted::PduSessions, None),
         None
@@ -96,6 +96,11 @@ fn the_ledger_is_lowered_only_from_what_was_seen_3008() {
     assert!(ctx.lower_share(&own, ues, &seen, 2).is_none());
     let seen = ctx.shares_to_lower(&own, ues, None).unwrap().2.remove(0);
     assert_eq!(seen.share, 8);
+    // It got the same share again: its limit was lower when it asked.
+    let again = ctx.give_share(&own, ues, A, Some(5));
+    assert!(matches!(again, Answer::Share(8, _)), "{again:?}");
+    assert!(ctx.lower_share(&own, ues, &seen, 5).is_none());
+    let seen = ctx.shares_to_lower(&own, ues, None).unwrap().2.remove(0);
     assert!(ctx.lower_share(&own, ues, &seen, 0).is_some());
     assert_eq!(ctx.shares_to_lower(&own, ues, None), None);
 }

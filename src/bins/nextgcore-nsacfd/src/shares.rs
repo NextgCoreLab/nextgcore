@@ -53,7 +53,14 @@ pub enum Counted {
 
 /// The shares given, by the NF instance ID of the distributed NSACF and its S-NSSAI. It can
 /// have several under one S-NSSAI of the primary that has no SD.
-type Ledger = BTreeMap<(String, String), u64>;
+type Ledger = BTreeMap<(String, String), Entry>;
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    share: u64,
+    /// The last answer with this share, see [`Shares::answers`].
+    answer: u64,
+}
 
 /// The role of a [`SliceQuota`], and what a primary NSACF gave of it.
 #[derive(Debug, Clone, Default)]
@@ -70,6 +77,8 @@ pub struct Shares {
     pub at_primary: AtPrimary,
     /// Of a distributed one: how often the primary replaced its limits since the start.
     replaced: u64,
+    /// Of a primary one: how many shares it answered since the start.
+    answers: u64,
     ues: Ledger,
     pdu_sessions: Ledger,
 }
@@ -97,9 +106,17 @@ impl Shares {
         }
     }
 
+    /// Write what the answer to an asker says into the ledger.
+    fn answer(&mut self, counted: Counted, asker: (String, String), share: u64) {
+        self.answers += 1;
+        let answer = self.answers;
+        let entry = Entry { share, answer };
+        self.ledger_mut(counted).insert(asker, entry);
+    }
+
     fn given(&self, counted: Counted) -> u64 {
         let shares = self.ledger(counted).values();
-        shares.fold(0, |sum, share| sum.saturating_add(*share))
+        shares.fold(0, |sum, entry| sum.saturating_add(entry.share))
     }
 
     /// The members of the state file. None for an independent NSACF.
@@ -108,7 +125,8 @@ impl Shares {
             return;
         }
         let list = |ledger: &Ledger| -> Value {
-            let share = |((nf, slice), share): (&(String, String), &u64)| json!([nf, slice, share]);
+            let share =
+                |((nf, slice), entry): (&(String, String), &Entry)| json!([nf, slice, entry.share]);
             ledger.iter().map(share).collect()
         };
         quota["role"] = json!(self.role.name());
@@ -121,7 +139,8 @@ impl Shares {
         let ledger = |member: &str| -> Ledger {
             let share = |entry: &Value| {
                 let text = |at: usize| entry.get(at)?.as_str().map(String::from);
-                Some(((text(0)?, text(1)?), entry.get(2)?.as_u64()?))
+                let share = entry.get(2)?.as_u64()?;
+                Some(((text(0)?, text(1)?), Entry { share, answer: 0 }))
             };
             let entries = quota.get(member).and_then(Value::as_array);
             entries.into_iter().flatten().filter_map(share).collect()
@@ -134,6 +153,7 @@ impl Shares {
             reserved: None,
             at_primary: AtPrimary::load(quota),
             replaced: 0,
+            answers: 0,
             ues: ledger("givenUes"),
             pdu_sessions: ledger("givenPduSessions"),
         }
@@ -190,16 +210,17 @@ impl SliceQuota {
         held: Option<u64>,
     ) -> Option<u64> {
         let room = self.own_limit(counted).saturating_sub(self.kept(counted));
-        let share = self.shares.ledger(counted).get(&asker).copied();
-        let share = share.unwrap_or_default();
+        let entry = self.shares.ledger(counted).get(&asker);
+        let share = entry.map_or(0, |entry| entry.share);
         let held = held.unwrap_or(share);
         if held < share {
+            self.shares.answer(counted, asker, share);
             return Some(share);
         }
         let wanted = held.saturating_add(self.step(counted));
         let new = wanted.min(share.saturating_add(room));
         if new > share {
-            self.shares.ledger_mut(counted).insert(asker, new);
+            self.shares.answer(counted, asker, new);
         }
         (new > held).then_some(new)
     }
@@ -220,6 +241,7 @@ pub struct Given {
     /// The S-NSSAI as that NSACF has it.
     pub s_nssai: SNssai,
     pub share: u64,
+    answer: u64,
 }
 
 /// What a primary NSACF answers.
@@ -394,15 +416,17 @@ impl NsacfContext {
             if quota.shares.role() != Role::Primary {
                 return None;
             }
-            let given = |((nf, slice), share): (&(String, String), &u64)| {
+            let given = |((nf, slice), entry): (&(String, String), &Entry)| {
                 Some(Given {
                     nf: nf.clone(),
                     s_nssai: SNssai::from_path_segment(slice)?,
-                    share: *share,
+                    share: entry.share,
+                    answer: entry.answer,
                 })
             };
             let others = quota.shares.ledger(counted).iter();
-            let others = others.filter(|(key, share)| Some(*key) != asker.as_ref() && **share > 0);
+            let others =
+                others.filter(|(key, entry)| Some(*key) != asker.as_ref() && entry.share > 0);
             let others: Vec<Given> = others.filter_map(given).collect();
             // After a lower limit in the configuration more is given than there is.
             let used = quota.shares.given(counted);
@@ -414,7 +438,8 @@ impl NsacfContext {
     }
 
     /// Write into the ledger that an NSACF has `now` instead of what `given` says. `None` when
-    /// it got another share meanwhile.
+    /// it got an answer meanwhile, also one with the same share: it may have that one again, after
+    /// its limit was lowered.
     pub fn lower_share(
         &self,
         s_nssai: &SNssai,
@@ -426,13 +451,14 @@ impl NsacfContext {
         let lowered = self.with_quota(s_nssai, |quota| {
             let key = (given.nf.clone(), given.s_nssai.to_key());
             let ledger = quota.shares.ledger_mut(counted);
-            if ledger.get(&key) != Some(&given.share) || now >= given.share {
+            let entry = ledger.get_mut(&key)?;
+            if entry.answer != given.answer || now >= entry.share {
                 return None;
             }
-            match now {
-                0 => ledger.remove(&key),
-                _ => ledger.insert(key, now),
-            };
+            entry.share = now;
+            if now == 0 {
+                ledger.remove(&key);
+            }
             Some(update_eac(quota, threshold))
         });
         self.state_changed();
