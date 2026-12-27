@@ -382,9 +382,9 @@ fn data_plane_far_from_parsed(f: &crate::n4_build::ParsedCreateFar) -> data_plan
         ohc_addr: ohc.and_then(ohc_address),
         bar_id: f.bar_id,
         dscp: f.forwarding_parameters.as_ref().and_then(|fp| fp.dscp),
-        arp_proxy: (f.forwarding_parameters.as_ref())
-            .and_then(|fp| fp.arp_proxy)
-            .unwrap_or(false),
+        proxying: (f.forwarding_parameters.as_ref())
+            .and_then(|fp| fp.proxying)
+            .unwrap_or(0),
     }
 }
 
@@ -414,8 +414,8 @@ fn apply_update_far(far: &mut data_plane::DataPlaneFar, u: &crate::n4_build::Par
     if let Some(dscp) = u.dscp {
         far.dscp = dscp;
     }
-    if let Some(arp_proxy) = u.arp_proxy {
-        far.arp_proxy = arp_proxy;
+    if let Some(proxying) = u.proxying {
+        far.proxying = proxying;
     }
 }
 
@@ -1173,7 +1173,7 @@ mod tests {
                     port: None,
                 }),
                 dscp: None,
-                arp_proxy: None,
+                proxying: None,
             }),
             bar_id: None,
         }
@@ -1191,7 +1191,7 @@ mod tests {
             bar_id: f.bar_id.map(Some),
             send_end_marker: false,
             dscp: None,
-            arp_proxy: None,
+            proxying: None,
         }
     }
 
@@ -1224,7 +1224,7 @@ mod tests {
             network_instance: None,
             outer_header_creation: None,
             dscp: None,
-            arp_proxy: None,
+            proxying: None,
         });
         PfcpSessionEvent::SessionEstablished {
             upf_seid: seid,
