@@ -100,6 +100,8 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 | `--no-color` | off | Disable colored log output. |
 | `-d, --daemon` | off | Run in daemon mode. |
 
+At `info` and above the log names no subscriber (#2656): a UE is written as `ue-<8 hex digits>`, a hash with a key made at each start. The name is made of the SUCI until the UE is authenticated and of the SUPI after that. At `debug` one line for each authentication says which SUPI a name stands for. Callback tokens and calculated MACs are logged at no level.
+
 ## Environment overrides
 
 | Variable | Effect |

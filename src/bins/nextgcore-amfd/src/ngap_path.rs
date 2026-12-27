@@ -2517,8 +2517,9 @@ impl UeNasContext {
     /// the UE's if it was that subscriber's, and is dropped otherwise.
     fn authenticated_as(&mut self, supi: &str) {
         log::debug!(
-            "UE {}: {} in the log is {supi}",
+            "UE {}, {} so far, is {} in the log from now on: {supi}",
             self.amf_ue.id,
+            self.amf_ue.log_name(),
             log_ue(supi)
         );
         if let Some(claim) = self.claimed_identity.take() {
