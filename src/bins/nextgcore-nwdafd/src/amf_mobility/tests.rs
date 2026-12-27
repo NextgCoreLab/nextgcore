@@ -633,7 +633,7 @@ async fn amfd_location_reports_reach_ue_mobility_over_http() {
     assert_eq!(cell_ids(&body["ueMobs"][0]), ["000000042"]);
     assert_eq!(
         body["ueMobs"][0]["locInfos"][0]["loc"]["nrLocation"]["tai"]["tac"],
-        json!("0466")
+        json!("000466")
     );
 
     for s in [nwdaf, nrf, amf] {
