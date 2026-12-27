@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use nextgcore_sbi::callback::{CallbackUri, CallbackUriRefused};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -83,6 +84,8 @@ pub enum SubscError {
     Missing(&'static str),
     /// This mandatory attribute has the wrong type.
     Incorrect(&'static str),
+    /// Nothing can be sent to this callback URI, and why.
+    Callback(&'static str, CallbackUriRefused),
     /// This optional attribute cannot be used, and why.
     OptionalIncorrect(&'static str),
     /// This attribute asks for something the DCCF does not do.
@@ -133,10 +136,12 @@ impl DataManagementSubsc {
         if !spec.is_object() {
             return Err(SubscError::Incorrect(spec_name));
         }
+        let uri = mandatory_text(uri_name)?;
+        CallbackUri::new(&uri).map_err(|why| SubscError::Callback(uri_name, why))?;
         let sub = Self {
             collection,
             spec: spec.clone(),
-            notif_uri: mandatory_text(uri_name)?,
+            notif_uri: uri,
             notif_corr_id: mandatory_text(corr_name)?,
             target_nf_id: optional_text("targetNfId")?,
             target_nf_set_id: optional_text("targetNfSetId")?,
@@ -693,14 +698,14 @@ mod tests {
 
     fn analytics() -> Value {
         json!({
-            "anaNotifCorrId": "corr-1", "anaNotifUri": "http://consumer/cb",
+            "anaNotifCorrId": "corr-1", "anaNotifUri": "https://consumer/cb",
             "anaSub": {"eventSubscriptions": [{"event": "SERVICE_EXPERIENCE"}, {"event": "NF_LOAD"}]}
         })
     }
 
     fn data() -> Value {
         json!({
-            "dataNotifCorrId": "corr-1", "dataNotifUri": "http://consumer/cb",
+            "dataNotifCorrId": "corr-1", "dataNotifUri": "https://consumer/cb",
             "dataSub": {"amfDataSub": {"eventList": [{"type": "LOCATION_REPORT"}]}}
         })
     }
@@ -713,7 +718,7 @@ mod tests {
             (Collection::Data, data(), analytics()),
         ] {
             let sub = parsed(collection, body.clone());
-            assert_eq!(sub.notif_uri, "http://consumer/cb");
+            assert_eq!(sub.notif_uri, "https://consumer/cb");
             assert_eq!(sub.notif_corr_id, "corr-1");
             assert_eq!(sub.to_json(), body);
             for name in collection.names() {

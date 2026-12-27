@@ -8,6 +8,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{ProblemDetails, SbiRequest, SbiResponse};
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+mod callback_uri_tests;
 // lmfd-05/06: codec decode glue — NRPPa APER → CellMeasurement, LPP UPER →
 // CellMeasurement.  Exposes the two inbound binary-report route helpers used
 // by `handle_nrppa_binary_report` and `handle_lpp_binary_report` below.
@@ -2221,6 +2224,13 @@ async fn handle_determine_location_with(request: &SbiRequest, production: bool) 
                 "ldrType PERIODIC requires periodicEventInfo and hgmlcCallBackURI",
             );
         }
+        if let Some(Err(why)) = input.hgmlc_call_back_uri.as_deref().map(CallbackUri::new) {
+            return problem(
+                400,
+                nlmf::cause::MANDATORY_IE_INCORRECT,
+                &format!("hgmlcCallBackURI is {}", why.reason()),
+            );
+        }
         // #2077: the LDR belongs to its verified creator, and an existing one
         // is replaced only by its owner, so no other NF can re-point a UE's
         // deferred location at its own hgmlcCallBackURI.
@@ -2878,54 +2888,25 @@ async fn post_event_notify(
     hgmlc_uri: &str,
     body: &nlmf::EventNotifyDataExt,
 ) -> Result<u16, String> {
-    let (host, port, path) = split_callback_uri(hgmlc_uri).ok_or_else(|| {
+    let to = CallbackUri::new(hgmlc_uri).map_err(|why| {
         // #2576: the URI may carry the H-GMLC's callback token.
         let uri = nextgcore_sbi::log_redact::redact_callback_uri(hgmlc_uri);
-        format!("invalid hgmlcCallBackURI: {uri}")
+        format!("hgmlcCallBackURI {uri}: {why}")
     })?;
     let json = serde_json::to_string(body).map_err(|e| e.to_string())?;
     let client = SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(Duration::from_secs(3)),
     );
     let request = nextgcore_sbi::callback::Callback::NLMF_LOCATION_EVENT
-        .request(path)
+        .request(to.path())
         .with_body(json, "application/json");
     client
         .send_request(request)
         .await
         .map(|resp| resp.status)
         .map_err(|e| e.to_string())
-}
-
-/// A8: split an absolute callback URI (`http[s]://host[:port]/path`) into
-/// (host, port, path). Defaults the port from the scheme (80/443) and the path
-/// to `/` when absent. `None` on an unparseable authority.
-fn split_callback_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (is_https, rest) = if let Some(r) = uri.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = uri.strip_prefix("http://") {
-        (false, r)
-    } else {
-        (false, uri)
-    };
-    let (authority, path) = match rest.split_once('/') {
-        Some((a, p)) => (a, format!("/{p}")),
-        None => (rest, "/".to_string()),
-    };
-    if authority.is_empty() {
-        return None;
-    }
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        (h.to_string(), p.parse().ok()?)
-    } else {
-        (authority.to_string(), if is_https { 443u16 } else { 80 })
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host, port, path))
 }
 
 /// The GAD shape for an answer to `input`, one its consumer supports (lmfd-04).
@@ -3311,6 +3292,13 @@ async fn handle_location_context_transfer(request: &SbiRequest) -> SbiResponse {
             "ldrType PERIODIC requires periodicEventInfo",
         );
     };
+    if let Err(why) = CallbackUri::new(&data.hgmlc_call_back_uri) {
+        return problem(
+            400,
+            nlmf::cause::MANDATORY_IE_INCORRECT,
+            &format!("hgmlcCallBackURI is {}", why.reason()),
+        );
+    }
     if data.supi.is_none() && data.gpsi.is_none() {
         return problem(
             400,
@@ -5833,6 +5821,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_location_context_transfer_204() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let body = r#"{
             "amfId": "amf-01",
@@ -5950,6 +5939,7 @@ mod tests {
     /// foreign certificate" fails.
     #[tokio::test]
     async fn an_ldr_is_replaced_and_cancelled_only_by_its_owner_2077() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
         // Both are LMFs, so what refuses the stranger is the owner check.
@@ -6420,6 +6410,7 @@ mod tests {
     /// relocation, and the stored record made it look live.
     #[tokio::test]
     async fn test_context_transfer_rearms_periodic_reporting() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
 
@@ -6577,6 +6568,7 @@ mod tests {
     /// reader of the issue does not "fix" it.
     #[tokio::test]
     async fn test_dummy_event_class_is_accepted_because_the_yaml_defines_it() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
 
@@ -7305,6 +7297,7 @@ lmf:
     /// #103: a PERIODIC LDR is accepted.
     #[tokio::test]
     async fn a_periodic_ldr_is_still_accepted() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
         {
@@ -7373,6 +7366,7 @@ lmf:
     /// reporting task.
     #[tokio::test]
     async fn a_failed_periodic_activation_does_not_report_3088() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
         lmf_self().read().unwrap().set_cell_coord(
@@ -7533,6 +7527,7 @@ lmf:
 
     #[tokio::test]
     async fn test_determine_location_deferred_ldr_registers_and_cancellable() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         seed_fix("imsi-001010000000013", 40.0);
         let body = format!(
@@ -7602,6 +7597,7 @@ lmf:
     /// is 200.
     #[tokio::test]
     async fn determine_location_admits_only_a_verified_amf_2214() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
         const GMLC: &str = "bbbbbbbb-2214-4000-8000-0000000000b1";
@@ -7853,6 +7849,7 @@ lmf:
     /// immediate request is 200 and "production: anonymous immediate" fails.
     #[tokio::test]
     async fn an_anonymous_determine_location_is_refused_under_production_2214() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         lmf_context_init(1024);
         let supi = "imsi-001010000022141";
@@ -9212,29 +9209,6 @@ mod a8_event_notify_tests {
     }
 
     // -- A8 unit: callback-URI splitter (host/port/path + scheme defaults). ---
-    #[test]
-    fn test_split_callback_uri() {
-        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
-        assert_eq!(
-            split_callback_uri("http://10.0.0.5:8080/gmlc/cb"),
-            Some(("10.0.0.5".to_string(), 8080, "/gmlc/cb".to_string()))
-        );
-        assert_eq!(
-            split_callback_uri("https://gmlc.example/cb"),
-            Some(("gmlc.example".to_string(), 443, "/cb".to_string()))
-        );
-        assert_eq!(
-            split_callback_uri("http://host:9/"),
-            Some(("host".to_string(), 9, "/".to_string()))
-        );
-        assert_eq!(
-            split_callback_uri("http://host"),
-            Some(("host".to_string(), 80, "/".to_string()))
-        );
-        // Unparseable authority / port → None (never a silent misroute).
-        assert_eq!(split_callback_uri("http://:80/x"), None);
-        assert_eq!(split_callback_uri("http://host:notaport/x"), None);
-    }
 }
 
 // ===========================================================================
@@ -11765,6 +11739,7 @@ mod positioning_chain_strict_peer {
     ///   handed by lmfd's N2 notify route to the exchange waiting on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_non_ue_nrppa_round_trip_through_real_amfd() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
         let _serial = chain_lock().lock().await;
         lmf_context_init(1024);

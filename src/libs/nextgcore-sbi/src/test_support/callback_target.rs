@@ -60,3 +60,29 @@ impl FirstOctet {
         }
     }
 }
+
+/// `send` posts to the callback URI it is given. It uses TLS for an `https` one, and no TLS for
+/// an `http` one, under the `dev` profile.
+pub async fn the_scheme_decides_on_tls<F: std::future::Future<Output = ()>>(
+    send: impl Fn(String) -> F,
+) {
+    use_dev_profile();
+    for (scheme, tls) in [("https", true), ("http", false)] {
+        let consumer = FirstOctet::listen().await;
+        send(consumer.uri(scheme)).await;
+        assert_eq!(consumer.was_tls().await, tls, "{scheme}");
+    }
+}
+
+/// `refusal` is the text of the answer that refuses a subscription with the callback URI it is
+/// given, if there is one. An `http` URI is refused under the `production` profile only, and
+/// one without a scheme always.
+pub fn the_profile_decides_on_http(refusal: impl Fn(&str) -> Option<String>) {
+    let says = |uri: &str, what: &str| refusal(uri).is_some_and(|text| text.contains(what));
+    let https_only = crate::security::SbiProfile::resolve().is_production();
+    let unusable = |uri: &str| says(uri, "not an https URI") || says(uri, "not an absolute http");
+    assert_eq!(says("http://nf.example/cb", "not an https URI"), https_only);
+    assert!(says("nf.example/cb", "not an absolute http or https URI"));
+    assert!(!unusable("https://nf.example/cb"));
+    assert!(https_only || !unusable("http://nf.example/cb"));
+}

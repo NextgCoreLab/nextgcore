@@ -13,6 +13,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use data_mgmt::Collection;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -22,6 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+mod callback_uri_tests;
 mod consent;
 mod context;
 mod coordination;
@@ -868,6 +871,10 @@ fn parse_subsc(
             SubscError::Incorrect(name) => {
                 bad_request(&format!("{name} is incorrect"), "MANDATORY_IE_INCORRECT")
             }
+            SubscError::Callback(name, why) => bad_request(
+                &format!("{name} is {}", why.reason()),
+                "MANDATORY_IE_INCORRECT",
+            ),
             SubscError::OptionalIncorrect(name) => {
                 bad_request(&format!("{name} is incorrect"), "OPTIONAL_IE_INCORRECT")
             }
@@ -1286,24 +1293,18 @@ fn send_to_consumer(
     notif: serde_json::Value,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let (sub_id, notify_uri) = (sub.id, sub.resource.notif_uri.as_str());
-    let Some((host, port)) = parse_host_port(notify_uri) else {
-        log::warn!(
-            "[DCCF] subscriber {sub_id} has an unparseable callback URI: {}",
-            nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
-        );
-        return None;
+    let to = match CallbackUri::new(notify_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            let shown = nextgcore_sbi::log_redact::redact_last_segment(notify_uri);
+            log::warn!("[DCCF] subscriber {sub_id}: nothing is sent to {shown}: {why}");
+            return None;
+        }
     };
-    let path = notify_uri
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let path_owned = path
-        .find('/')
-        .map(|i| path[i..].to_string())
-        .unwrap_or_else(|| "/".to_string());
-    let client = SbiClient::for_peer(&host, port);
+    let client = SbiClient::new(to.client_config());
     let callback = sub.resource.collection.callback();
     Some(tokio::spawn(async move {
-        match client.notify_json(callback, &path_owned, &notif).await {
+        match client.notify_json(callback, to.path(), &notif).await {
             // The consumer no longer has the subscription (TS 29.500 §6.2.3: a
             // 404 to a notification should end it, SUBSCRIPTION_NOT_FOUND, and
             // may for any other 404), so neither does this DCCF.

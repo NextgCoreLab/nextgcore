@@ -192,6 +192,7 @@ async fn the_authentication_data_has_no_tag_2981() {
 /// a relay. Its conditions are checked as its own, and another NF is refused as without them.
 #[tokio::test]
 async fn the_condition_of_an_owner_with_a_certificate_is_checked_2981() {
+    nextgcore_sbi::test_support::use_dev_profile();
     type Caller = (&'static str, &'static [&'static str], Option<&'static str>);
     const RELAY: &str = "eeeeeeee-2981-4000-8000-0000000000e1";
     let direct = |id| -> Caller { (id, &["PCF"], None) };

@@ -7,11 +7,14 @@
 //!
 //! UDR is a stateless data repository that queries the database directly.
 
+#[cfg(test)]
+mod callback_uri_tests;
 mod conditional;
 mod store_open;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::oauth::JwksCache;
 use nextgcore_sbi::server::{
@@ -257,6 +260,9 @@ fn handle_group_id_map(parts: &[&str], method: &str, request: &SbiRequest) -> Sb
                     else {
                         return missing_mandatory("callbackReference");
                     };
+                    if let Err(refused) = check_callback_uri("callbackReference", uri) {
+                        return *refused;
+                    }
                     if let Err(refused) = check_expiry(&body) {
                         return *refused;
                     }
@@ -294,6 +300,9 @@ fn handle_group_id_map(parts: &[&str], method: &str, request: &SbiRequest) -> Sb
                     else {
                         return missing_mandatory("callbackReference");
                     };
+                    if let Err(refused) = check_callback_uri("callbackReference", uri) {
+                        return *refused;
+                    }
                     if let Err(refused) =
                         sub_for_caller(subs_id, SubKind::GroupIdMap, request, "Modify")
                     {
@@ -1212,6 +1221,14 @@ fn missing_mandatory(attr: &str) -> SbiResponse {
         &format!("Missing mandatory attribute: {attr}"),
         Some("MANDATORY_IE_MISSING"),
     )
+}
+
+/// 400 when no notification can be sent to `uri`, the attribute `attr` of a subscription.
+fn check_callback_uri(attr: &str, uri: &str) -> Result<(), Box<SbiResponse>> {
+    CallbackUri::new(uri).map(drop).map_err(|why| {
+        let detail = format!("{attr} is {}", why.reason());
+        Box::new(send_bad_request(&detail, Some("MANDATORY_IE_INCORRECT")))
+    })
 }
 
 /// Parse a JSON request body, or produce a 400 ProblemDetails.
@@ -3547,6 +3564,9 @@ fn handle_policy_subs_to_notify(parts: &[&str], method: &str, request: &SbiReque
             let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                 return missing_mandatory("notificationUri");
             };
+            if let Err(refused) = check_callback_uri("notificationUri", uri) {
+                return *refused;
+            }
             if body
                 .get("monitoredResourceUris")
                 .and_then(|v| v.as_array())
@@ -3583,6 +3603,9 @@ fn handle_policy_subs_to_notify(parts: &[&str], method: &str, request: &SbiReque
             let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                 return missing_mandatory("notificationUri");
             };
+            if let Err(refused) = check_callback_uri("notificationUri", uri) {
+                return *refused;
+            }
             if let Err(refused) = sub_for_caller(subs_id, SubKind::PolicyData, request, "Modify") {
                 return *refused;
             }
@@ -3876,6 +3899,9 @@ async fn handle_subscription_data_subs(
                 let Some(cb) = body.get("callbackReference").and_then(|v| v.as_str()) else {
                     return missing_mandatory("callbackReference");
                 };
+                if let Err(refused) = check_callback_uri("callbackReference", cb) {
+                    return *refused;
+                }
                 if body
                     .get("monitoredResourceUris")
                     .and_then(|v| v.as_array())
@@ -4043,9 +4069,10 @@ fn check_subscription_data_member(
     let bad = |what: &str, cause: &str| Err(Box::new(send_bad_request(what, Some(cause))));
     match key {
         "expiry" => check_expiry(&serde_json::json!({ "expiry": value })),
-        "callbackReference" if !value.is_string() => {
-            bad("callbackReference is not a URI", "MANDATORY_IE_INCORRECT")
-        }
+        "callbackReference" => match value.as_str() {
+            Some(uri) => check_callback_uri(key, uri),
+            None => bad("callbackReference is not a URI", "MANDATORY_IE_INCORRECT"),
+        },
         "monitoredResourceUris"
             if !value
                 .as_array()
@@ -4517,6 +4544,9 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                 let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                     return missing_mandatory("notificationUri");
                 };
+                if let Err(refused) = check_callback_uri("notificationUri", uri) {
+                    return *refused;
+                }
                 if body
                     .get("monitoredResourceUris")
                     .and_then(|v| v.as_array())
@@ -4547,6 +4577,9 @@ async fn handle_exposure_data(parts: &[&str], method: &str, request: &SbiRequest
                 let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                     return missing_mandatory("notificationUri");
                 };
+                if let Err(refused) = check_callback_uri("notificationUri", uri) {
+                    return *refused;
+                }
                 if let Err(refused) =
                     sub_for_caller(sub_id, SubKind::ExposureData, request, "Modify")
                 {
@@ -4798,6 +4831,9 @@ async fn handle_application_data(
                     let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                         return missing_mandatory("notificationUri");
                     };
+                    if let Err(refused) = check_callback_uri("notificationUri", uri) {
+                        return *refused;
+                    }
                     // oneOf: dnns / snssais / internalGroupIds / supis
                     if !["dnns", "snssais", "internalGroupIds", "supis"]
                         .iter()
@@ -4849,6 +4885,9 @@ async fn handle_application_data(
                     let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                         return missing_mandatory("notificationUri");
                     };
+                    if let Err(refused) = check_callback_uri("notificationUri", uri) {
+                        return *refused;
+                    }
                     if let Err(refused) =
                         sub_for_caller(sub_id, SubKind::AppInfluence, request, "Modify")
                     {
@@ -4962,6 +5001,9 @@ async fn handle_application_data(
                 let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                     return missing_mandatory("notificationUri");
                 };
+                if let Err(refused) = check_callback_uri("notificationUri", uri) {
+                    return *refused;
+                }
                 if let Err(refused) = check_expiry(&body).and_then(|()| check_data_filters(&body)) {
                     return *refused;
                 }
@@ -4985,6 +5027,9 @@ async fn handle_application_data(
                 let Some(uri) = body.get("notificationUri").and_then(|v| v.as_str()) else {
                     return missing_mandatory("notificationUri");
                 };
+                if let Err(refused) = check_callback_uri("notificationUri", uri) {
+                    return *refused;
+                }
                 if let Err(refused) = sub_for_caller(sub_id, SubKind::AppData, request, "Modify") {
                     return *refused;
                 }
@@ -6170,6 +6215,7 @@ mod tests {
     /// and the id is not the next integer.
     #[tokio::test]
     async fn a_subscription_is_managed_by_its_creator_only_1861() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let ue = "imsi-001010000001861";
         let cb = "http://pcf-a.example/cb";
         let evil = "http://evil.example/cb";
@@ -6283,6 +6329,7 @@ mod tests {
     /// kind is not reachable through a different tree.
     #[tokio::test]
     async fn collection_operations_and_other_trees_respect_the_owner_1861() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let ue = "imsi-001010000011861";
         let coll = "/nudr-dr/v2/subscription-data/subs-to-notify";
         let create = |cb: &str| json!({"ueId": ue, "callbackReference": cb, "monitoredResourceUris": ["/y"]});
@@ -6355,6 +6402,7 @@ mod tests {
     /// #1861: a caller whose token and certificate disagree subscribes nothing.
     #[tokio::test]
     async fn a_subscribe_with_disagreeing_identities_creates_nothing_1861() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let cb = "http://disagree-1861.example/cb";
         let mut req = as_nf_1861(
             "POST",
@@ -11432,6 +11480,7 @@ udr:
     /// update, which leaves the subscription as it was.
     #[tokio::test]
     async fn a_filter_that_cannot_be_applied_is_refused_2967() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let base = "/nudr-dr/v2/application-data/subs-to-notify";
         let cb = "http://pcf-2967.example/cb";
         let send = |method: &'static str, uri: String, body: serde_json::Value| async move {

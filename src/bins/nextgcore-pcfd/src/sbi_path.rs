@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
 use nextgcore_sbi::error::{SbiError, SbiResult};
@@ -395,18 +396,6 @@ pub fn pcf_sbi_is_running() -> bool {
 // Outbound notification delivery (real HTTP POST — TS 29.507/29.512/29.514)
 // ---------------------------------------------------------------------------
 
-/// Extract the path component of a URI ("/a/b" from "http://h:p/a/b").
-fn uri_path(uri: &str) -> String {
-    let stripped = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    match stripped.find('/') {
-        Some(idx) => stripped[idx..].to_string(),
-        None => String::new(),
-    }
-}
-
 /// POST a notification body to `{notification_uri}{suffix}` with bounded
 /// connect/request timeouts. Returns the HTTP status on success.
 pub async fn send_notification_post(
@@ -599,15 +588,17 @@ pub(crate) async fn send_notification_post_answer(
     use nextgcore_sbi::client::SbiClient;
     use std::time::Duration;
 
-    let (host, port) = parse_uri_host_port(notification_uri)?;
-    let path = format!("{}{}", uri_path(notification_uri), suffix);
+    let to = CallbackUri::new(&format!("{notification_uri}{suffix}")).map_err(|why| {
+        let shown = nextgcore_sbi::log_redact::redact_callback_uri(notification_uri);
+        format!("no notification to {shown}: {why}")
+    })?;
     let client = SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(Duration::from_secs(2))
             .with_request_timeout(timeout),
     );
     let resp = client
-        .notify_json(callback, &path, body)
+        .notify_json(callback, to.path(), body)
         .await
         .map_err(|e| {
             // #2575: `path` is the consumer's callback path, token included
@@ -4288,15 +4279,6 @@ mod tests {
         let (host, port) = parse_uri_host_port("https://nrf.example.com:443").unwrap();
         assert_eq!(host, "nrf.example.com");
         assert_eq!(port, 443);
-    }
-
-    #[test]
-    fn test_uri_path_extraction() {
-        assert_eq!(
-            uri_path("http://1.2.3.4:7777/nsmf-callback/v1/sm-policy-notify/3"),
-            "/nsmf-callback/v1/sm-policy-notify/3"
-        );
-        assert_eq!(uri_path("http://1.2.3.4:7777"), "");
     }
 
     /// #2315 review R2: the SMF's `ruleReports` (TS 29.512 `RuleReport`) as smfd

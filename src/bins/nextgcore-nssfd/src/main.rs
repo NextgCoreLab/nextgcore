@@ -11,6 +11,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::oauth::{JwksCache, OAuth2Client, TokenPlmns};
@@ -28,6 +29,8 @@ use std::time::Duration;
 mod availability;
 #[cfg(test)]
 mod availability_tests;
+#[cfg(test)]
+mod callback_uri_tests;
 mod context;
 mod event;
 mod home_nssf;
@@ -897,26 +900,6 @@ fn parse_query_params(uri: &str) -> HashMap<String, String> {
             )
         })
         .collect()
-}
-
-/// Split an absolute URI into (host, port, path-with-query)
-fn split_uri(uri: &str) -> Option<(String, u16, String)> {
-    let (scheme_default_port, rest) = if let Some(r) = uri.strip_prefix("https://") {
-        (443u16, r)
-    } else if let Some(r) = uri.strip_prefix("http://") {
-        (80u16, r)
-    } else {
-        (80u16, uri)
-    };
-    let (host_port, path) = match rest.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}")),
-        None => (rest, "/".to_string()),
-    };
-    if let Some((host, port_str)) = host_port.rsplit_once(':') {
-        Some((host.to_string(), port_str.parse().ok()?, path))
-    } else {
-        Some((host_port.to_string(), scheme_default_port, path))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3017,6 +3000,12 @@ fn subscription_from_json(
             missing.join(", ")
         )));
     }
+    if let Some(Err(why)) = uri.map(CallbackUri::new) {
+        return Err(BadIe {
+            detail: format!("nfNssaiAvailabilityUri is {}", why.reason()),
+            cause: "MANDATORY_IE_INCORRECT",
+        });
+    }
 
     // `taiList` and `taiRangeList` are optional, and naming no area means all of them.
     // #2988: a range that cannot be read is refused, or the consumer would get either
@@ -3139,13 +3128,15 @@ async fn send_availability_notification(
     sub: context::NssfSubscription,
     data: Vec<serde_json::Value>,
 ) {
-    let Some((host, port, path)) = split_uri(&sub.nf_nssai_availability_uri) else {
-        log::warn!(
-            "Subscription {}: invalid nfNssaiAvailabilityUri '{}'",
-            sub.subscription_id,
-            nextgcore_sbi::log_redact::redact_last_segment(&sub.nf_nssai_availability_uri)
-        );
-        return;
+    let to = match CallbackUri::new(&sub.nf_nssai_availability_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!(
+                "Subscription {} is not notified: {why}",
+                sub.subscription_id
+            );
+            return;
+        }
     };
 
     let body = serde_json::json!({
@@ -3154,7 +3145,7 @@ async fn send_availability_notification(
     });
 
     let client = SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(NOTIFY_CONNECT_TIMEOUT)
             .with_request_timeout(NOTIFY_REQUEST_TIMEOUT),
     );
@@ -3165,7 +3156,7 @@ async fn send_availability_notification(
     match client
         .notify_json(
             nextgcore_sbi::callback::Callback::NNSSF_NSSAI_AVAILABILITY,
-            &path,
+            to.path(),
             &body,
         )
         .await
@@ -3837,18 +3828,6 @@ mod tests {
             selection_instance.versions,
             vec!["v2".to_string()],
             "the self instance advertised the default v1 while the profile said v2"
-        );
-    }
-
-    #[test]
-    fn test_split_uri() {
-        assert_eq!(
-            split_uri("http://10.0.0.1:8080/notify/cb"),
-            Some(("10.0.0.1".to_string(), 8080, "/notify/cb".to_string()))
-        );
-        assert_eq!(
-            split_uri("https://amf.example/cb"),
-            Some(("amf.example".to_string(), 443, "/cb".to_string()))
         );
     }
 
@@ -6143,6 +6122,7 @@ nssf:
     /// matching, and the sweep removes it.
     #[test]
     fn subscription_expiry_is_assigned_enforced_and_swept() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = context::nssf_test_guard(512);
         let created = subscription_from_json(
             "sub-94-expiry",
@@ -6237,6 +6217,7 @@ nssf:
     /// #94 criterion 5: `taiList` is optional, and `acceptedEvents` is returned.
     #[test]
     fn subscription_create_treats_tai_list_as_optional_and_returns_accepted_events() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = context::nssf_test_guard(512);
 
         // Only the two members the schema marks required.
@@ -7727,6 +7708,7 @@ mod subscription_owner_tests_1909 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[allow(clippy::await_holding_lock)]
     async fn an_availability_subscription_is_managed_only_by_its_creator_1909() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = context::nssf_test_guard(512);
 
         // A certificate and token that disagree create nothing.

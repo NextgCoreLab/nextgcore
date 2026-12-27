@@ -2126,27 +2126,31 @@ mod audience_binding_guards {
             .expect("crate is at <root>/libs/nextgcore-sbi")
             .join("bins");
         // Each file, and the profile-aware constructors its production code must
-        // use instead (how many of each the fix introduced).
-        let files: [(&str, usize, usize); 16] = [
-            ("nextgcore-bsfd/src/lib.rs", 0, 1),
-            ("nextgcore-dccfd/src/coordination.rs", 1, 0),
-            ("nextgcore-dccfd/src/main.rs", 1, 0),
-            ("nextgcore-easdfd/src/main.rs", 1, 0),
-            ("nextgcore-lmfd/src/main.rs", 0, 1),
-            ("nextgcore-lmfd/src/namf_client.rs", 0, 1),
-            ("nextgcore-mbsmfd/src/namf_client.rs", 0, 1),
-            ("nextgcore-nefd/src/main.rs", 0, 2),
-            ("nextgcore-nsacfd/src/main.rs", 0, 1),
-            ("nextgcore-nssfd/src/main.rs", 0, 1),
-            ("nextgcore-nwdafd/src/model_artefact.rs", 0, 1),
+        // use instead (how many of each the fix introduced). The last number is that of the
+        // clients from a `CallbackUri`, where the scheme of the consumer decides (#3666).
+        let files: [(&str, usize, usize, usize); 19] = [
+            ("nextgcore-bsfd/src/lib.rs", 0, 0, 1),
+            ("nextgcore-bsfd/src/stale.rs", 0, 0, 1),
+            ("nextgcore-dccfd/src/coordination.rs", 1, 0, 0),
+            ("nextgcore-dccfd/src/main.rs", 0, 0, 1),
+            ("nextgcore-easdfd/src/dns_report.rs", 0, 0, 1),
+            ("nextgcore-lmfd/src/main.rs", 0, 0, 1),
+            ("nextgcore-lmfd/src/namf_client.rs", 0, 1, 0),
+            ("nextgcore-mbsmfd/src/namf_client.rs", 0, 1, 0),
+            ("nextgcore-nefd/src/main.rs", 0, 2, 0),
+            ("nextgcore-nsacfd/src/main.rs", 0, 0, 1),
+            ("nextgcore-nssfd/src/main.rs", 0, 0, 1),
+            ("nextgcore-nwdafd/src/model_artefact.rs", 0, 1, 0),
             // Its download moved to model_artefact.rs (nextgsim#482).
-            ("nextgcore-nwdafd/src/model_retrain.rs", 0, 0),
-            ("nextgcore-nwdafd/src/notification_dispatcher.rs", 0, 1),
-            ("nextgcore-pcfd/src/sbi_path.rs", 0, 2),
-            ("nextgcore-ucmfd/src/main.rs", 0, 1),
-            ("nextgcore-udrd/src/data_store.rs", 0, 1),
+            ("nextgcore-nwdafd/src/model_retrain.rs", 0, 0, 0),
+            ("nextgcore-nwdafd/src/notification_dispatcher.rs", 0, 1, 0),
+            ("nextgcore-pcfd/src/sbi_path.rs", 0, 2, 1),
+            ("nextgcore-senfd/src/notify.rs", 0, 0, 1),
+            ("nextgcore-tsctsf/src/main.rs", 0, 0, 1),
+            ("nextgcore-ucmfd/src/main.rs", 0, 0, 1),
+            ("nextgcore-udrd/src/data_store.rs", 0, 0, 1),
         ];
-        for (rel, for_peer, peer_config) in files {
+        for (rel, for_peer, peer_config, callback) in files {
             let path = bins.join(rel);
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -2161,7 +2165,8 @@ mod audience_binding_guards {
             }
             assert!(
                 production.matches("SbiClient::for_peer(").count() >= for_peer
-                    && production.matches("sbi_peer_client_config(").count() >= peer_config,
+                    && production.matches("sbi_peer_client_config(").count() >= peer_config
+                    && production.matches("client_config()").count() >= callback,
                 "{rel} should reach its peers through the profile-aware constructors; if \
                  the calls moved, move this guard with them rather than deleting it"
             );

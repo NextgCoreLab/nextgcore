@@ -469,7 +469,7 @@ async fn under_oauth2_the_verified_token_subject_owns_the_subscription() {
     let mut bound = subscription::tests::s_p();
     bound["afId"] = serde_json::json!("af-detect-only");
     bound["sensingType"] = serde_json::json!("OBJECT_DETECTION");
-    bound["notificationTargetAddress"] = serde_json::json!("http://af.local/n");
+    bound["notificationTargetAddress"] = serde_json::json!("https://af.local/n");
     let post_bound = |t: String| {
         bearer(
             SbiRequest::post(nsenf::COLLECTION).with_body(bound.to_string(), "application/json"),
