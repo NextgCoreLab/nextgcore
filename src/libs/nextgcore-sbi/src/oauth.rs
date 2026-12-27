@@ -1347,6 +1347,9 @@ pub struct AccessTokenClaims {
     pub scope: String,
     /// Expiration time (seconds since epoch)
     pub exp: u64,
+    /// What the token says of the producer.
+    #[serde(flatten)]
+    pub producer: crate::producer_claims::ProducerClaims,
 }
 
 /// Parses a single ES256 JWK (`kty=EC, crv=P-256`) into a P-256 verifying key.
@@ -3596,6 +3599,7 @@ mod tests {
             aud: serde_json::Value::String("SMF".to_string()),
             scope: "nsmf-pdusession".to_string(),
             exp: 1700000000,
+            producer: Default::default(),
         };
 
         let json = serde_json::to_string(&claims).unwrap();

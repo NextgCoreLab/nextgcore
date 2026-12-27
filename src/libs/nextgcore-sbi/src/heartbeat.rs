@@ -588,6 +588,14 @@ pub fn registered_profile() -> Option<serde_json::Value> {
     REGISTERED_PROFILE.lock().ok().and_then(|slot| slot.clone())
 }
 
+/// [`registered_profile`] without a copy.
+pub(crate) fn with_registered_profile<T>(read: impl FnOnce(Option<&serde_json::Value>) -> T) -> T {
+    let slot = REGISTERED_PROFILE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    read(slot.as_ref())
+}
+
 /// Forget the recorded profile.
 ///
 /// **Only for use in tests.** NOT gated behind `cfg(test)`, for the reason

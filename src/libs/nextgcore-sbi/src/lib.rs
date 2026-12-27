@@ -76,6 +76,7 @@ pub mod oauth;
 pub mod overload;
 pub mod owner_binding; // a resource is managed by the consumer that created it (#1865)
 pub mod peer_cert; // NF identity from a verified TLS peer certificate (issue #186)
+pub mod producer_claims; // the issuer and the producer that a token names (#2913)
 #[cfg(feature = "6g-extensions")]
 pub mod pubsub;
 mod redirect; // redirects to a known producer are followed (#2925)
