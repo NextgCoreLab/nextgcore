@@ -68,6 +68,7 @@ pub mod session_metrics;
 pub mod timer;
 pub mod transport_delay;
 pub mod tsn_bridge;
+pub mod ue_ipv6_subnets;
 mod unapplied_ie;
 pub mod upf_sm;
 pub mod workers;

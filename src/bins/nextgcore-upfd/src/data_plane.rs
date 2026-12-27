@@ -4324,6 +4324,8 @@ pub struct DataPlane {
     pub tun: Option<TunDevice>,
     /// #1455: DN prefixes not source-NATed (`--nat-exclude`); read by [`Self::init`].
     pub nat_exclude: Vec<crate::nat_exclude::Prefix>,
+    /// `--ue-ipv6-subnets`: what [`Self::init`] routes to the TUN device (#3539).
+    pub ue_ipv6_subnets: Vec<String>,
     /// GTP-U socket
     pub gtpu_socket: Option<Arc<TokioUdpSocket>>,
     /// IPv6 GTP-U socket, when the UPF has an IPv6 N3 address (`--gtpu-addr6`, #918).
@@ -4875,6 +4877,7 @@ impl DataPlane {
             mark_delay_for_test: std::sync::Mutex::new(None),
             tun: None,
             nat_exclude: Vec::new(),
+            ue_ipv6_subnets: Vec::new(),
             gtpu_socket: None,
             gtpu_socket6: None,
             sessions: SessionManager::new(),
@@ -5065,13 +5068,17 @@ impl DataPlane {
         log::info!("Configuring TUN IP: {tun_ip}/{tun_prefix}");
         tun.configure_ip(tun_ip, tun_prefix)?;
 
+        crate::ue_ipv6_subnets::install(
+            &self.ue_ipv6_subnets,
+            tun.name(),
+            crate::ue_ipv6_subnets::system_ip,
+        );
+
         // Setup NAT for UE subnet
-        let subnet = Ipv4Addr::new(tun_ip.octets()[0], tun_ip.octets()[1], 0, 0);
-        log::info!("Setting up NAT for subnet: {subnet}/{tun_prefix}");
         #[cfg(target_os = "linux")]
         self.install_nat(
             tun.name(),
-            subnet,
+            tun_ip,
             tun_prefix,
             &mut crate::nat_exclude::SystemIptables,
         )?;
@@ -5114,18 +5121,22 @@ impl DataPlane {
         Ok(())
     }
 
-    /// Install the N6 NAT for the UE subnet `subnet/prefix` on `tun`: this data
+    /// Install the N6 NAT for the UE subnet, that of `tun_ip/prefix` (#2767), on `tun`: this data
     /// plane's `--nat-exclude` prefixes, then the MASQUERADE (#1455; see
     /// [`crate::nat_exclude::install`]). An exclusion that cannot be installed
     /// refuses to start.
     pub fn install_nat(
         &self,
         tun: &str,
-        subnet: Ipv4Addr,
+        tun_ip: Ipv4Addr,
         prefix: u8,
         ipt: &mut impl crate::nat_exclude::Iptables,
     ) -> io::Result<()> {
-        crate::nat_exclude::install(&format!("{subnet}/{prefix}"), tun, &self.nat_exclude, ipt)
+        let subnet = crate::nat_exclude::Prefix::parse(&format!("{tun_ip}/{prefix}"))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            .to_string();
+        log::info!("Setting up NAT for subnet: {subnet}");
+        crate::nat_exclude::install(&subnet, tun, &self.nat_exclude, ipt)
     }
 
     /// The GTP-U socket for a destination of `dst`'s address family (#918).

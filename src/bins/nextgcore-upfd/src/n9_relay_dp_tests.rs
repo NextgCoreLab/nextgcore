@@ -573,6 +573,86 @@ async fn an_n9_downlink_is_not_judged_by_the_ue_source_check() {
     assert_eq!(r.dp.stats.drops(DropReason::Spoofed), 1);
 }
 
+/// #2768: a PDR from the access side whose FAR forwards to the access side is a relay. Its QERs
+/// and URRs apply as on every other path: a closed gate, an MBR, a volume threshold, and a
+/// quota, which is reported once. Without them each packet is sent on and none is measured.
+#[tokio::test]
+async fn an_access_to_access_relay_obeys_its_qers_and_urrs_2768() {
+    let mut r = i_upf().await;
+    let session = r.dp.sessions.find_by_seid(SEID).unwrap();
+    let to_access = far(1, SRC_INTF_ACCESS, PSA_TEID, r.psa_ip);
+    session.fars.write().unwrap().insert(1, to_access);
+    let pkt = gpdu(UL_TEID, &PduSessionContainer::ul(QFI), &inner_ul());
+    let size = inner_ul().len() as u64;
+    let give = |qer: Option<DataPlaneQer>, urr: Option<DataPlaneUrr>| {
+        for p in session.pdrs.write().unwrap().iter_mut() {
+            p.qer_ids = qer.iter().map(|q| q.qer_id).collect();
+            p.urr_ids = urr.iter().map(|u| u.urr_id).collect();
+        }
+        *session.qers.write().unwrap() = qer.into_iter().map(|q| (q.qer_id, q)).collect();
+        *session.urrs.write().unwrap() = urr.into_iter().map(|u| (u.urr_id, Arc::new(u))).collect();
+    };
+
+    // What smfd sends for an indirect forwarding tunnel: an open QER, no URR.
+    give(Some(DataPlaneQer::new(1)), None);
+    for _ in 0..3 {
+        r.send_as_gnb(&pkt).await;
+        assert!(recv(&r.psa).await.is_some(), "sent on");
+    }
+    assert_eq!(r.dp.stats.dropped_packets.load(Ordering::Relaxed), 0);
+
+    // The packets go toward a UE, so the downlink gate is theirs.
+    let mut closed = DataPlaneQer::new(1);
+    closed.dl_gate_open = false;
+    give(Some(closed), None);
+    r.send_as_gnb(&pkt).await;
+    assert!(recv(&r.psa).await.is_none(), "the gate is closed");
+    assert_eq!(r.dp.stats.drops(DropReason::QerGate), 1);
+
+    let mut limited = DataPlaneQer::new(1);
+    limited.set_mbr(0, 1);
+    give(Some(limited), None);
+    for _ in 0..200 {
+        r.send_as_gnb(&pkt).await;
+    }
+    let dropped = r.dp.stats.drops(DropReason::QerGate) - 1;
+    assert!((1..200).contains(&dropped), "{dropped} of 200 over the MBR");
+    while recv(&r.psa).await.is_some() {}
+
+    let threshold = DataPlaneUrr::new(2);
+    let two = size * 2;
+    (threshold.volume_threshold_total_raw).store(two, Ordering::Relaxed);
+    give(None, Some(threshold));
+    let measured = session.urrs.read().unwrap()[&2].clone();
+    r.send_as_gnb(&pkt).await;
+    assert_eq!(measured.report_due(), None);
+    r.send_as_gnb(&pkt).await;
+    assert_eq!(measured.usage().dl_bytes, two);
+    let due = measured.report_due();
+    assert_eq!(due, Some(UrrReportReason::VolumeThreshold));
+    while recv(&r.psa).await.is_some() {}
+
+    // Two packets and a half may pass: the third passes the quota.
+    let urr = DataPlaneUrr::new(3);
+    urr.set_quotas(Some(size * 5 / 2), None, None, None);
+    give(None, Some(urr));
+    for _ in 0..5 {
+        r.send_as_gnb(&pkt).await;
+    }
+    let mut passed = 0;
+    while recv(&r.psa).await.is_some() {
+        passed += 1;
+    }
+    assert_eq!(passed, 2);
+    assert_eq!(r.dp.stats.drops(DropReason::QuotaExhausted), 3);
+    let report = r._reports.try_recv();
+    assert!(
+        matches!(report, Ok(UpfReportEvent::QuotaExhausted { urr_id: 3, .. })),
+        "{report:?}"
+    );
+    assert!(r._reports.try_recv().is_err(), "reported once");
+}
+
 /// #2197 review m4: a PSA sample comes only from a packet the QERs, FAR and
 /// URRs let through: one a closed UL gate drops measures nothing.
 ///

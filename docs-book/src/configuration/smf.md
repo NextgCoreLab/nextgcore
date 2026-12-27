@@ -506,7 +506,7 @@ To turn IPv6 on:
 
 1. Upgrade the UPFs first. The SMF is the UE's IPv6 router and talks to it through the UPF, which an earlier `upfd` cannot do.
 2. Open UDP port 2152 between the SMF and its UPFs, in both directions.
-3. Route the IPv6 subnet to each UPF, and on it to its TUN device (`ip -6 route add 2001:db8:45::/48 dev ogstun`, IPv6 forwarding on). `upfd` sets up only the IPv4 subnet by itself.
+3. Route the IPv6 subnet to each UPF, turn IPv6 forwarding on there, and give each `upfd` the subnet with `--ue-ipv6-subnets 2001:db8:45::/48` (or `UPF_UE_IPV6_SUBNETS`), so that it routes it to its TUN device. The Helm chart and `k8s/manifests/upf.yaml` turn IPv6 off in the UPF's pod (`disable_ipv6`): change that line of their wrapper first.
 4. Set the three sections above and restart the SMF. It does not start when an IPv6 type is allowed without an IPv6 subnet or without an IPv4 address in `smf.gtpu`.
 
 The subscription (`pduSessionTypes` in the UDM's `sm-data`) can take types away, never add one. What the UE gets:
