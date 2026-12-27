@@ -696,7 +696,10 @@ pub(super) async fn update(
     let (allowed, information) = server
         .ue_auth_state
         .get(id)
-        .map(|state| (state.amf_ue.allowed_nssai, state.amf_ue.slice_information))
+        .map(|state| {
+            let ue = &state.amf_ue;
+            (ue.allowed_nssai.clone(), ue.slice_information.clone())
+        })
         .unwrap_or_default();
     server.forget_ue(id);
     super::handler_tests::forget_amf_sessions(id);
