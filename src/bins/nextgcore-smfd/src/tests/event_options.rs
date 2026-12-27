@@ -55,6 +55,9 @@ fn session(supi: &str) -> event_exposure::EventSession<'_> {
         dnn: "internet",
         sst: 1,
         sd: None,
+        session_type: policy::pdu_session_type::IPV4,
+        ipv4: [10, 45, 0, 5],
+        ipv6: None,
     }
 }
 

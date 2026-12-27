@@ -93,6 +93,7 @@ mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
+mod sdm_renewal; // #2733: the UDM subscriptions are renewed before they expire
 mod served_slices; // #2813: the slices and DNNs of the smfInfo
 mod serving_smf_change; // #2777: another SMF has the PDU session (TS 29.503 §5.3.2.3.2)
 mod session_address; // #2668: the addresses of a session
@@ -104,6 +105,7 @@ pub mod slicing; // Rel-17: per-slice QoS profiles
 mod sm_policy_association; // #2724: an SM policy association and the PCF it is at
 mod smf_sm;
 mod state_writer; // #3232: the durable state is written off the request path
+mod static_address; // #2732: the address of the subscription
 mod timer;
 mod transport_marking; // #2757: the DSCP of a QoS flow, from its 5QI and ARP (TS 29.244 §5.4.13)
 mod udm; // #79: Nudm_UECM_Registration + Nudm_SDM_Get sm-data
@@ -1880,6 +1882,7 @@ async fn main() -> Result<()> {
         start_cp_tunnel(address, &pfcp_clients).await?;
     }
     drop(event_exposure::spawn_sweeper());
+    drop(sdm_renewal::spawn());
     // #1028 review m2: paths still failed at the last shutdown are held again.
     up_path::rearm_restored_holds();
     resume_interrupted_releases();
@@ -5422,7 +5425,9 @@ fn subscription_refusal(
         E::SliceNotSubscribed => (403, "SNSSAI_DENIED", gsm::MISSING_OR_UNKNOWN_DNN_IN_A_SLICE),
         E::DnnNotSubscribed => (403, "DNN_DENIED", gsm::MISSING_OR_UNKNOWN_DNN),
         E::PduTypeNotSubscribed(cause) => (403, "PDUTYPE_DENIED", cause),
-        E::NoAddressLeft => return sm_context_shortage_error(psi, pti, reject_to),
+        E::NoAddressLeft | E::StaticAddressInUse => {
+            return sm_context_shortage_error(psi, pti, reject_to)
+        }
         E::IntegrityRateTooLow => (
             403,
             "INTEGRITY_PROTECTED_MDR_NOT_ACCEPTABLE",
@@ -6593,32 +6598,17 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                 // is using hands the same address to a second UE.
                 context.persist();
             }
-            // It may do with a prefix alone.
-            Some(Err(address_pools::NoAddress::Exhausted)) if may_have_ipv6 => {
+            // It may do with a prefix alone, or have an address in its subscription (#2732).
+            Some(Err(address_pools::NoAddress::Exhausted)) => {
                 n4_release::log_held_addresses(context.ipv4_pool.held_after_release());
                 short(session_types::Shortage::Ipv4Address);
                 ue_ip_octets = [0; 4];
             }
-            Some(Err(why)) => {
+            Some(Err(why @ address_pools::NoAddress::NoPool)) => {
                 log::error!(
                     "DNN {dnn}, SST {sst}, SD {}: {why}",
                     snssai_sd.as_deref().unwrap_or("none")
                 );
-                let (status, cause, gsm_cause) = match why {
-                    address_pools::NoAddress::NoPool => (
-                        403,
-                        "DNN_NOT_SUPPORTED",
-                        policy::gsm_cause::MISSING_OR_UNKNOWN_DNN,
-                    ),
-                    address_pools::NoAddress::Exhausted => {
-                        n4_release::log_held_addresses(context.ipv4_pool.held_after_release());
-                        (
-                            500,
-                            "INSUFFICIENT_RESOURCES",
-                            policy::gsm_cause::INSUFFICIENT_RESOURCES,
-                        )
-                    }
-                };
                 // #78: the session was registered a few lines above, before the
                 // address was available. Un-register it: an SM context the create
                 // answered 500 for is one the AMF will never release.
@@ -6626,11 +6616,11 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     context.sess_remove(sess_id);
                 }
                 return sm_context_create_error(
-                    status,
-                    cause,
+                    403,
+                    "DNN_NOT_SUPPORTED",
                     pdu_session_id,
                     pti,
-                    gsm_cause,
+                    policy::gsm_cause::MISSING_OR_UNKNOWN_DNN,
                     reject_to,
                 );
             }
@@ -6930,10 +6920,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     let checked = checked.and_then(|subscribed| {
         let security = up_security(subscribed.as_ref().and_then(|s| s.up_security))?;
         let Some(sub) = &subscribed else {
-            return Ok((subscribed, selected_ssc, security, configured, None));
+            return Ok((subscribed, Ok(selected_ssc), security, configured, None));
         };
         let types = sub.allowed_types(configured, requested_type)?;
-        let ssc = sub.select_ssc_mode(requested_ssc, ALLOWED_SSC_MODE_BITMAP)?;
+        let ssc = sub.select_ssc_mode(requested_ssc, ALLOWED_SSC_MODE_BITMAP);
         let ethernet = sub.ethernet.clone();
         Ok((subscribed, ssc, security, types, Some(ethernet)))
     });
@@ -6941,7 +6931,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // frees it when it ends.
     let checked = checked.and_then(|(subscribed, ssc, security, allowed, for_ethernet)| {
         use session_types::{Refused, Shortage};
-        let has_v4 = ue_ip_octets != [0; 4];
+        let fixed = subscribed.as_ref().map(|s| s.static_address);
+        let fixed = fixed.unwrap_or_default();
+        let has_v4 = ue_ip_octets != [0; 4] || fixed.v4.is_some();
         let prefix = match (allowed.wants_ipv6(requested_type, has_v4), &router) {
             (false, _) => None,
             (true, None) => {
@@ -6950,7 +6942,10 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             }
             (true, Some(_)) => {
                 let slice = (sst, snssai_sd.as_deref());
-                let prefix = allocate_prefix(registered_sess_id, &dnn, slice);
+                let prefix = allocate_prefix(registered_sess_id, &dnn, slice, fixed.v6);
+                if prefix.is_none() && fixed.v6.is_some() {
+                    return Err(udm::SmDataError::StaticAddressInUse);
+                }
                 if prefix.is_none() {
                     short(Shortage::Ipv6Prefix);
                 }
@@ -6976,9 +6971,21 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             (_, sub) => sub.flatten(),
         };
         let either = allowed.has_either();
-        Ok(((subscribed, ssc, security, types, either), prefix, ethernet))
+        let fixed = fixed.for_type(types.0);
+        // TS 23.501 §5.6.9.3
+        let ssc = match fixed.is_none() {
+            true => ssc?,
+            false => 1,
+        };
+        // The pool can have given this session its static address already.
+        let to_take = fixed.v4.filter(|v4| v4.octets() != ue_ip_octets);
+        if to_take.is_some_and(|v4| !static_address::take_ipv4(v4)) {
+            return Err(udm::SmDataError::StaticAddressInUse);
+        }
+        let ip = (fixed.v4, prefix);
+        Ok(((subscribed, ssc, security, types, either), ip, ethernet))
     });
-    let ((subscribed, selected_ssc, up_security, types, either_ip), ue_ipv6, for_ethernet) =
+    let ((subscribed, selected_ssc, up_security, types, either_ip), ip, for_ethernet) =
         match checked {
             Ok(checked) => checked,
             Err(why) => {
@@ -7005,15 +7012,18 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             }
         };
     let (selected_type, type_cause) = types;
+    let (static_ipv4, ue_ipv6) = ip;
     // The subscription may have left an IPv4 address without a use.
-    let ue_ip_octets = match selected_type {
-        policy::pdu_session_type::IPV6 | policy::pdu_session_type::ETHERNET => {
+    use policy::pdu_session_type::{ETHERNET, IPV6};
+    let ue_ip_octets = match static_ipv4 {
+        None if ![IPV6, ETHERNET].contains(&selected_type) => ue_ip_octets,
+        Some(v4) if v4.octets() == ue_ip_octets => ue_ip_octets,
+        other => {
             if let Ok(ctx) = ctx.read() {
                 SessionAddress::of(ue_ip_octets, None).release(&ctx);
             }
-            [0; 4]
+            other.map_or([0; 4], |a| a.octets())
         }
-        _ => ue_ip_octets,
     };
     let rollback = || rollback_sm_context_create(&rollback_ref, registered_sess_id, ue_ip_octets);
     let ue = SessionAddress::of(ue_ip_octets, ue_ipv6);
@@ -7682,6 +7692,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     sd: snssai_sd.clone(),
                     sdm_subscription_id: sdm_subscription.as_ref().map(|s| s.id.clone()),
                     sdm_subscription_udm: sdm_subscription.as_ref().and_then(|s| s.udm.clone()),
+                    sdm_subscription_expiry: sdm_subscription.as_ref().and_then(|s| s.expiry),
                     udm_registration,
                     nsac_admitted,
                     nsac_nf_id: nsac_nf_id.clone(),
@@ -7734,6 +7745,9 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
             dnn: &dnn,
             sst,
             sd: snssai_sd.as_deref(),
+            session_type: selected_type,
+            ipv4: ue_ip_octets,
+            ipv6: ue_ipv6,
         },
     );
 
@@ -10817,15 +10831,20 @@ async fn upf_with_tunnel(
     pfcp_path::select_upf_from(&working).await
 }
 
-/// A prefix for the session `sess_id` (#2668), which holds it from then on.
+/// A prefix for the session `sess_id` (#2668), or its static one `fixed`, which it holds from
+/// then on.
 fn allocate_prefix(
     sess_id: Option<u64>,
     dnn: &str,
     (sst, sd): (u8, Option<&str>),
+    fixed: Option<std::net::Ipv6Addr>,
 ) -> Option<std::net::Ipv6Addr> {
     let handle = smf_self();
     let ctx = handle.read().ok()?;
-    let prefix = ctx.ipv6_pool.allocate_for(dnn, Some((sst, sd))).ok()?;
+    let prefix = match fixed {
+        Some(fixed) => Some(fixed).filter(|a| ctx.ipv6_pool.take(*a))?,
+        None => ctx.ipv6_pool.allocate_for(dnn, Some((sst, sd))).ok()?,
+    };
     let held = sess_id.and_then(|id| ctx.sess_modify(id, |s| s.set_ipv6_prefix(64, prefix)));
     if held.is_none() {
         ctx.ipv6_pool.release(prefix);
@@ -11507,10 +11526,7 @@ fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription: Option<udm::
     let mut binding = context::PolicyBinding::snapshot_default();
     binding.supi = supi.to_string();
     binding.psi = psi;
-    if let Some(subscription) = sdm_subscription {
-        binding.sdm_subscription_id = Some(subscription.id);
-        binding.sdm_subscription_udm = subscription.udm;
-    }
+    binding.has_sdm_subscription(sdm_subscription);
     let in_flight = ReleaseInFlight::begin(&binding.supi, binding.psi);
     let running = SideEffectsRunning::begin();
     tokio::spawn(async move {
@@ -16147,7 +16163,12 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     // make the leg silently useless against a UDM that reports it differently.
     let items = body["notifyItems"].as_array().map(Vec::len).unwrap_or(0);
     log::debug!("Nudm_SDM_Notification ref={sm_context_ref}: {items} notify item(s)");
+    follow_sm_data(sm_context_ref, binding).await
+}
 
+/// The subscription of the session `binding` may have changed: read it, and apply it as
+/// described at [`handle_sdm_notification`].
+async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -> SbiResponse {
     // Scoped to the DNN *and* the S-NSSAI the session was created for: `sm-data` is
     // one entry per S-NSSAI, so a guessed slice would apply another slice's
     // session-AMBR to this session.
@@ -16184,6 +16205,15 @@ async fn handle_sdm_notification(sm_context_ref: &str, request: &SbiRequest) -> 
     };
 
     event_exposure::groups_are(sm_context_ref, &subscribed.group_ids);
+    if subscribed
+        .static_address
+        .differs_from(&binding.ue_address())
+    {
+        log::info!(
+            "ref={sm_context_ref}: the subscription has another static address, for the next \
+             session of the UE"
+        );
+    }
 
     // Rebuild the same decision the establishment path would build now, so one code
     // path decides what a subscription means (`apply_subscribed_baseline` over the
@@ -16577,6 +16607,7 @@ mod tests {
     mod eps_transfer;
     mod establishment_outcome;
     mod ethernet_sessions;
+    mod event_contents;
     mod event_options;
     mod event_targets;
     mod extended_buffering;
@@ -16593,6 +16624,7 @@ mod tests {
     mod serving_smf_change;
     mod session_modification;
     mod session_release;
+    mod static_address;
     pub(crate) mod subscription;
     mod udm_by_subscriber;
     mod ue_qos_request;
@@ -22329,6 +22361,7 @@ mod tests {
                         // has nothing to unsubscribe.
                         sdm_subscription_id: None,
                         sdm_subscription_udm: None,
+                        sdm_subscription_expiry: None,
                         udm_registration: None,
                         nsac_admitted: false,
                         nsac_nf_id: None,

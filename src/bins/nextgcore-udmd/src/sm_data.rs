@@ -11,6 +11,49 @@ pub(crate) struct SmDataFilter {
     dnn: Option<String>,
 }
 
+/// `singleNssai` and `dnn` of an `SdmSubscription`: the part of the sm-data that it is for (TS
+/// 29.503 Table 6.1.6.2.3-1, #2733).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SdmFilter {
+    single_nssai: Option<Value>,
+    dnn: Option<String>,
+}
+
+impl SdmFilter {
+    /// Of the document `subscription`; `Err` names the member that cannot be read.
+    pub(crate) fn of(subscription: &Value) -> Result<Self, &'static str> {
+        let single_nssai = subscription.get("singleNssai").cloned();
+        if single_nssai
+            .as_ref()
+            .is_some_and(|s| asked_slice(s).is_none())
+        {
+            return Err("singleNssai");
+        }
+        let dnn = match subscription.get("dnn") {
+            None => None,
+            Some(Value::String(dnn)) if !dnn.is_empty() => Some(dnn.clone()),
+            Some(_) => return Err("dnn"),
+        };
+        Ok(Self { single_nssai, dnn })
+    }
+
+    /// Write it to the document of the subscription.
+    pub(crate) fn tell(&self, subscription: &mut Value) {
+        if let Some(slice) = &self.single_nssai {
+            subscription["singleNssai"] = slice.clone();
+        }
+        if let Some(dnn) = &self.dnn {
+            subscription["dnn"] = dnn.as_str().into();
+        }
+    }
+
+    /// Whether a subscription with it is told all that one with `other` is.
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        *self == Self::default() || self == other
+    }
+}
+
 /// The SD that `single-nssai` asks for (TS 29.503 Table 6.1.3.8.3.1-1).
 #[derive(Debug, PartialEq)]
 enum Sd {
@@ -85,6 +128,23 @@ impl SmDataFilter {
                 let sd = param("sd").unwrap_or_else(|| NO_SD.to_string());
                 Some(json!({ "sst": sst, "sd": sd }).to_string())
             })
+        })
+    }
+
+    /// The filter for a monitored URI with `query` in a subscription with `members`. What the
+    /// query says of the slice or the DNN goes before.
+    pub(crate) fn of_monitored(query: &str, members: &SdmFilter) -> Result<Self, &'static str> {
+        let of_query = Self::of_uri_query(query)?;
+        let slice = members.single_nssai.as_ref().and_then(asked_slice);
+        // A slice without an SD is just that one here (TS 29.571 §5.4.4.2).
+        let slice = slice.map(|(sst, sd)| match sd {
+            Sd::Any => (sst, Sd::Is(NO_SD.to_string())),
+            one => (sst, one),
+        });
+        let dnn = members.dnn.as_deref().map(network_identifier);
+        Ok(Self {
+            slice: of_query.slice.or(slice),
+            dnn: of_query.dnn.or(dnn),
         })
     }
 
@@ -186,6 +246,22 @@ mod tests {
         for wrong in ["", "1", "{}", r#"{"sst":"1"}"#, r#"{"sst":1,"sd":10}"#] {
             let param = |name: &str| (name == "single-nssai").then(|| wrong.to_string());
             assert_eq!(SmDataFilter::new(param), Err("single-nssai"), "{wrong}");
+        }
+    }
+
+    /// A subscription for all of it takes the place of any, one for a part only of its like.
+    #[test]
+    fn a_filter_covers_its_like_2733() {
+        let of = |document: Value| SdmFilter::of(&document).expect("a filter");
+        let (all, internet) = (of(json!({})), of(json!({ "dnn": "internet" })));
+        let ims = of(json!({ "dnn": "ims" }));
+        for (filter, other, covers) in [
+            (&all, &internet, true),
+            (&internet, &internet, true),
+            (&internet, &ims, false),
+            (&internet, &all, false),
+        ] {
+            assert_eq!(filter.covers(other), covers, "{filter:?} {other:?}");
         }
     }
 

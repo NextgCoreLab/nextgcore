@@ -474,6 +474,17 @@ smf:
 - The UPF needs the same subnets: its TUN address, routes and NAT (see [UPF](./upf.md)).
 - After a change of the subnets, a session restored from the state file keeps its address until it ends, also when that is in no pool any more. The log has their number at the start.
 
+### Static addresses
+
+A subscriber can have an IPv4 address, an IPv6 prefix, or both, for a DNN and slice: `staticIpAddress` of the UDM's session management data (#2732). With the `udrd` of this project it is the `ue` object of the session in the subscriber's document: `"ue": {"ipv4": "10.99.0.7", "ipv6": "2001:db8:99:7::"}`. A session gets that address and SSC mode 1, also when the pool is exhausted.
+
+- Use addresses outside the subnets of `smf.session`. One inside a pool can be with another UE when the subscriber comes, and nothing reserves it before that.
+- The UPF needs a route and NAT for these addresses, as for the subnets.
+- One session at a time has the address. A second one is refused with the 5GSM cause #26 and a back-off timer of 30 to 62 s.
+- The UE gets the /64 of an IPv6 address, and chooses the rest itself.
+- A changed address is used from the next session on; the log says so.
+- An address that cannot be read, such as an `ipv6Prefix` that is no /64, refuses the session.
+
 ## Served slices (`smf.served_slices`)
 
 The slices and DNNs that the SMF registers with the NRF as its `smfInfo` (TS 29.510 §6.1.6.2.12). An AMF gives the SMF new PDU sessions of these only (TS 23.501 §6.3.2, #2813). The SMF itself refuses nothing because of this list.
@@ -766,6 +777,8 @@ a UE are the `internalGroupIds` in its sm-data. They are read when a session is 
 again when the UDM notifies a change. For a group the maximum number of reports holds for each member
 and event (TS 23.502 §4.15.1), so the subscription stays until it expires or its consumer removes it.
 Without `SMF_UDM=true` the SMF asks no UDM, does not know the groups, and answers a `groupId` with `400`.
+
+With the feature PduSessionStatus (`"supportedFeatures": "4"`), `PDU_SES_EST` and `PDU_SES_REL` also have the DNN, the PDU session type, the IPv4 address and the IPv6 prefix of the session (#2734).
 
 Notifications are sent in order for each subscription, and no session waits for them. After a
 failure the SMF waits 1 s, twice as long after each further one, at most 60 s. Subscriptions and

@@ -316,6 +316,12 @@ impl Ipv4Pools {
         self.pool_of(addr).is_none() && self.strays().insert(addr, Stray::default()).is_none()
     }
 
+    /// The static address `addr` for a session (#2732), in a pool or not. `false` when it is
+    /// with a session, or held for a UPF, or not one for a UE.
+    pub fn take(&self, addr: Ipv4Addr) -> bool {
+        self.reserve(addr) || self.keep_outside(addr)
+    }
+
     /// Its session has released `addr`: see [`Ipv4Pool::release`].
     pub fn release(&self, addr: Ipv4Addr) -> bool {
         if let Some(pool) = self.pool_of(addr) {

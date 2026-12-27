@@ -226,6 +226,23 @@ impl Ipv6Pools {
         free
     }
 
+    /// The static prefix `addr` for a session (#2732), in a pool or not. It may have it again
+    /// at once: the rest is for a prefix that the next UE gets. `false` when it is with a
+    /// session, or held for a UPF.
+    pub fn take(&self, addr: Ipv6Addr) -> bool {
+        let net = network(addr);
+        let mut table = self.table();
+        if table.taken.get(&net).is_some_and(|t| t.resting) {
+            table.resting.retain(|(resting, _)| *resting != net);
+            table.taken.remove(&net);
+        }
+        let free = !table.taken.contains_key(&net);
+        if free {
+            table.taken.insert(net, Taken::default());
+        }
+        free
+    }
+
     /// Its session has ended: the prefix rests, once no UPF may forward for it any more.
     pub fn release(&self, addr: Ipv6Addr) -> bool {
         self.release_at(addr, unix_now())

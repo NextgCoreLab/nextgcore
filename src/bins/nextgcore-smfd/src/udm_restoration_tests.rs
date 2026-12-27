@@ -224,8 +224,10 @@ async fn the_affected_sessions_are_restored_3567() {
     let subscription = &seen[position("POST")].1;
     assert_eq!(subscription["nfInstanceId"], own);
     assert_eq!(subscription["implicitUnsubscribe"], true);
-    let monitored = subscription["monitoredResourceUris"][0].as_str().unwrap();
-    assert!(monitored.ends_with("sm-data?dnn=internet&sst=1&sd=010203"));
+    let monitored = json!([format!("/nudm-sdm/v2/{}/sm-data", supi(1))]);
+    assert_eq!(subscription["monitoredResourceUris"], monitored);
+    assert_eq!(subscription["singleNssai"], slices[0]);
+    assert_eq!(subscription["dnn"], "internet");
 
     let sent = rig.sent();
     assert_eq!(sent.len(), 4, "{sent:?}");

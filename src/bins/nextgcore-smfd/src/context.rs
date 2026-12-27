@@ -1768,6 +1768,9 @@ pub struct PolicyBinding {
     /// asked.
     #[serde(default)]
     pub sdm_subscription_udm: Option<(String, u16)>,
+    /// #2733: the expiry that the UDM confirmed for it.
+    #[serde(default)]
+    pub sdm_subscription_expiry: Option<crate::udm::SdmExpiry>,
     /// #3567: the registration that the UDM has. `None` when it took none, and in a snapshot
     /// written before it was kept.
     pub udm_registration: Option<crate::udm::UdmRegistration>,
@@ -2034,7 +2037,15 @@ impl PolicyBinding {
         Some(crate::udm::SdmSubscription {
             id: self.sdm_subscription_id.clone()?,
             udm: self.sdm_subscription_udm.clone(),
+            expiry: self.sdm_subscription_expiry,
         })
+    }
+
+    /// The session has the SDM subscription `made`.
+    pub(crate) fn has_sdm_subscription(&mut self, made: Option<crate::udm::SdmSubscription>) {
+        self.sdm_subscription_expiry = made.as_ref().and_then(|s| s.expiry);
+        self.sdm_subscription_udm = made.as_ref().and_then(|s| s.udm.clone());
+        self.sdm_subscription_id = made.map(|s| s.id);
     }
 
     /// Per-field fallback for deserialising a durable snapshot written before a
@@ -2096,6 +2107,7 @@ impl PolicyBinding {
             sd: None,
             sdm_subscription_id: None,
             sdm_subscription_udm: None,
+            sdm_subscription_expiry: None,
             udm_registration: None,
             nsac_admitted: false,
             nsac_nf_id: None,
