@@ -14,6 +14,7 @@ use std::time::Duration;
 
 mod client_pool;
 mod context;
+mod enc_block_index;
 mod event;
 mod handshake_sm;
 mod indirect;
@@ -1007,22 +1008,13 @@ async fn main() -> Result<()> {
     // Main event loop (async)
     run_event_loop_async(&mut sepp_sm, shutdown).await?;
 
-    // Graceful shutdown
+    // Graceful shutdown: first the consumer-facing SBI server, so that no request needs the
+    // N32-f contexts any more.
     log::info!("Shutting down...");
-    for link in &peer_links {
-        link.abort();
-    }
-
-    // Stop the N32 listener
-    if let Some(server) = n32_listener.take() {
-        let _ = server.stop().await;
-        log::info!("N32 listener stopped");
-    }
-
-    // Stop the consumer-facing SBI server
     let _ = sbi_server.stop().await;
-    sepp_sbi_close();
     log::info!("SBI server closed");
+    peer_link::end(peer_links, n32_listener.take()).await;
+    sepp_sbi_close();
 
     // Cleanup state machine
     sepp_sm.fini();

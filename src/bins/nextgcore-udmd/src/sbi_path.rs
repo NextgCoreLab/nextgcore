@@ -1158,6 +1158,11 @@ fn parse_callback_uri(uri: &str) -> Option<(String, u16, String)> {
     Some((host, port, path))
 }
 
+/// Whether a notification can be sent to `uri`: an absolute http or https URI.
+pub(crate) fn is_callback_uri(uri: &str) -> bool {
+    parse_callback_uri(uri).is_some()
+}
+
 /// POST a notification body to an absolute `callbackReference` supplied by a
 /// consumer.
 ///

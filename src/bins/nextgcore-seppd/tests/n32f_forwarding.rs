@@ -16,6 +16,7 @@ use nextgcore_seppd::context::{sepp_self, N32fSecurityInfo, PlmnId, SecurityCapa
 use nextgcore_seppd::handshake_sm::HandshakeState;
 use nextgcore_seppd::n32_server::{forward_via_n32f, start_n32_listener, start_sbi_server};
 use nextgcore_seppd::n32c_handler::{derive_n32f_key_material, N32fRole};
+use nextgcore_seppd::peer_link;
 use nextgcore_seppd::prins::{self, PrinsContext};
 
 const HOME: &str = "sepp.home.example";
@@ -803,4 +804,119 @@ async fn a_request_from_inside_does_not_come_back_into_this_plmn() {
     }
     assert!(at_nrf.lock().unwrap().is_empty());
     assert!(at_peer.lock().unwrap().is_empty());
+}
+
+/// #2956: a request with a member `encBlockIndex` in its JSON is refused and not sent, in
+/// TLS and in PRINS mode (TS 33.501 §5.9.3.2, TS 29.500 §6.10.8.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_enc_block_index_is_not_sent_2956() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (_peer, root, seen) = recorder(|_| SbiResponse::with_status(204)).await;
+    reset_home(&root);
+    let (_sbi, nf) = consumer().await;
+    for prins in [false, true] {
+        if prins {
+            use_prins();
+        }
+        for (body, param) in [
+            (r#"{"encBlockIndex":0}"#, "/encBlockIndex"),
+            (r#"{"a":[{"encBlockIndex":0}]}"#, "/a/0/encBlockIndex"),
+            (r#"{"a":{"\u0065ncBlockInde\u0078":0}}"#, "/a/encBlockIndex"),
+        ] {
+            let mut request = SbiRequest::post("/nausf-auth/v1/ue-authentications");
+            request.http.set_content(body);
+            request.http.set_header("Content-Type", "application/json");
+            request
+                .http
+                .set_header("3gpp-Sbi-Target-apiRoot", REMOTE_NF);
+            let answer = nf.send_request(request).await.unwrap();
+            assert_eq!(answer.status, 400, "{body}");
+            let server = answer.http.get_header("server").map(String::as_str);
+            assert_eq!(server, Some("SEPP-sepp.home.example"));
+            let problem = answer.http.content.as_deref().or(answer
+                .http
+                .binary_content
+                .as_deref()
+                .map(|b| std::str::from_utf8(b).unwrap()));
+            let problem: serde_json::Value = serde_json::from_str(problem.unwrap()).unwrap();
+            assert_eq!(problem["cause"], "OPTIONAL_IE_INCORRECT");
+            assert_eq!(
+                problem["invalidParams"],
+                serde_json::json!([{ "param": param }])
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "prins: {prins}");
+    }
+}
+
+/// #2957: a SEPP that stops tells each peer in PRINS mode, by the id that the peer gave the
+/// context (TS 29.573 §5.2.4). Its own N32 listener is closed before, or the peer would get a
+/// new context at once. A peer that does not answer delays the end by 2 seconds at most.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sepp_that_stops_ends_its_contexts_2957() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let port = free_port();
+    let listener = start_n32_listener("127.0.0.1", port, None).await.unwrap();
+    // The task of a peer, which has to end first. It gets to an await only now and then.
+    let running = Arc::new(());
+    let held = running.clone();
+    let link = tokio::spawn(async move {
+        let _held = held;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            tokio::task::yield_now().await;
+        }
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    let (_peer, addr) = nextgcore_sbi::test_support::sbi_server_on_free_port(move |req| {
+        let req: SbiRequest = req;
+        let open = std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        let body = req.http.content.unwrap_or_default();
+        let ended = Arc::strong_count(&running) == 1;
+        keep.lock()
+            .unwrap()
+            .push((req.header.uri, body, open, ended));
+        async { SbiResponse::with_status(200) }
+    })
+    .await;
+    // It takes the connection, and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_root = format!("http://{}", silent.local_addr().unwrap());
+
+    reset_home(&format!("http://{addr}"));
+    use_prins();
+    {
+        let ctx = sepp_self();
+        let c = ctx.read().unwrap();
+        let security = c.node_find_by_receiver(PEER).unwrap().n32f_security;
+        for (name, root, prins) in [
+            ("sepp.silent.example", Some(silent_root), true),
+            ("sepp.unknown.example", None, true),
+            ("sepp.tls.example", Some(format!("http://{addr}")), false),
+        ] {
+            let mut node = c.node_add(name).unwrap();
+            node.handshake_state = HandshakeState::Established;
+            node.peer_api_root = root;
+            node.negotiated_security_scheme = SecurityCapability::Tls;
+            if prins {
+                node.negotiated_security_scheme = SecurityCapability::Prins;
+                node.n32f_security = security.clone();
+            }
+            assert!(c.node_update(&node));
+        }
+    }
+    let start = std::time::Instant::now();
+    peer_link::end(vec![link], Some(listener)).await;
+    let time = start.elapsed();
+    assert!(time < std::time::Duration::from_secs(5), "{time:?}");
+
+    let seen = seen.lock().unwrap();
+    let path = "/n32c-handshake/v1/n32f-terminate".to_string();
+    let body = r#"{"n32fContextId":"0b"}"#.to_string();
+    assert_eq!(*seen, [(path, body, false, true)]);
+    let ctx = sepp_self();
+    let nodes = ctx.read().unwrap().node_list();
+    assert_eq!(nodes.len(), 4);
+    assert!(nodes.iter().all(|node| node.n32f_security.is_none()));
 }
