@@ -149,7 +149,7 @@ impl Scp {
 }
 
 /// All targets through the SCP at `uri`.
-fn all_through(uri: String, delegate_discovery: bool) -> NextHopScpYaml {
+pub(crate) fn all_through(uri: String, delegate_discovery: bool) -> NextHopScpYaml {
     NextHopScpYaml {
         uri,
         domains: None,
@@ -161,14 +161,14 @@ fn header(request: &SbiRequest, name: &str) -> Option<String> {
     request.http.get_header(name).cloned()
 }
 
-fn cause(response: &SbiResponse) -> String {
+pub(crate) fn cause(response: &SbiResponse) -> String {
     let body: serde_json::Value =
         serde_json::from_str(response.http.content.as_deref().unwrap_or("null")).expect("JSON");
     body["cause"].as_str().unwrap_or_default().to_string()
 }
 
 /// A discovery request without what a token needs.
-fn discovery(target: &str) -> SbiRequest {
+pub(crate) fn discovery(target: &str) -> SbiRequest {
     SbiRequest::post(PATH)
         .with_header("3gpp-Sbi-Discovery-target-nf-type", target)
         .with_header("3gpp-Sbi-Discovery-requester-nf-type", "AMF")

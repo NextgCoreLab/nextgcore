@@ -20948,6 +20948,7 @@ impl NgapServer {
                         cause: crate::ngap_types::Cause::Protocol(
                             crate::ngap_types::CauseProtocol::AbstractSyntaxErrorReject,
                         ),
+                        failure_container: None,
                         criticality_diagnostics: Some(crate::ngap_asn1::domain_diagnostics(
                             &report,
                         )),
@@ -20989,6 +20990,7 @@ impl NgapServer {
                         cause: crate::ngap_types::Cause::RadioNetwork(
                             crate::ngap_types::CauseRadioNetwork::HoTargetNotAllowed,
                         ),
+                        failure_container: None,
                         criticality_diagnostics: None,
                     };
                     if let Some(bytes) =
@@ -21112,6 +21114,7 @@ impl NgapServer {
                 cause: crate::ngap_types::Cause::RadioNetwork(
                     crate::ngap_types::CauseRadioNetwork::UnknownLocalUeNgapId,
                 ),
+                failure_container: None,
                 criticality_diagnostics: None,
             };
             if let Some(bytes) = crate::ngap_asn1::build_handover_preparation_failure_asn1(&failure)
@@ -21302,6 +21305,7 @@ impl NgapServer {
             amf_ue_ngap_id: required.amf_ue_ngap_id,
             ran_ue_ngap_id: required.ran_ue_ngap_id,
             cause: crate::ngap_types::Cause::RadioNetwork(cause),
+            failure_container: None,
             criticality_diagnostics: None,
         };
         self.supersede_handover_in_progress(required.amf_ue_ngap_id)
@@ -21450,6 +21454,7 @@ impl NgapServer {
             cause: cause.unwrap_or(crate::ngap_types::Cause::RadioNetwork(
                 crate::ngap_types::CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem,
             )),
+            failure_container: None,
             criticality_diagnostics: None,
         };
         self.send_preparation_failure(source_assoc, &failure).await
@@ -21712,6 +21717,7 @@ impl NgapServer {
                 cause: crate::ngap_types::Cause::RadioNetwork(
                     crate::ngap_types::CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem,
                 ),
+                failure_container: None,
                 criticality_diagnostics: None,
             };
             return self
@@ -22309,6 +22315,7 @@ impl NgapServer {
                     cause: crate::ngap_types::Cause::Protocol(
                         crate::ngap_types::CauseProtocol::Unspecified,
                     ),
+                    failure_container: None,
                     criticality_diagnostics: None,
                 };
                 self.cancel_handover_at_smfs(required.amf_ue_ngap_id, "HO_FAILURE");
@@ -22605,6 +22612,7 @@ impl NgapServer {
                 amf_ue_ngap_id: failure.amf_ue_ngap_id,
                 ran_ue_ngap_id,
                 cause: failure.cause,
+                failure_container: failure.failure_container,
                 criticality_diagnostics: None,
             };
             self.send_preparation_failure(source_assoc, &prep_failure)
@@ -23366,6 +23374,7 @@ impl NgapServer {
                     cause: crate::ngap_types::Cause::RadioNetwork(
                         crate::ngap_types::CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem,
                     ),
+                    failure_container: None,
                     criticality_diagnostics: None,
                 };
                 let pdu = crate::ngap_asn1::build_handover_preparation_failure_asn1(&failure)?;
@@ -39862,6 +39871,7 @@ mod tests {
             cause: crate::ngap_types::Cause::RadioNetwork(
                 crate::ngap_types::CauseRadioNetwork::CellNotAvailable,
             ),
+            failure_container: None,
             criticality_diagnostics: None,
         });
         let failure = match crate::ngap_asn1::decode_handover_failure_asn1(&bytes) {
@@ -39971,6 +39981,7 @@ mod tests {
                             cause: crate::ngap_types::Cause::RadioNetwork(
                                 crate::ngap_types::CauseRadioNetwork::Unspecified,
                             ),
+                            failure_container: None,
                             criticality_diagnostics: None,
                         });
                     server
@@ -40185,6 +40196,7 @@ mod tests {
             cause: crate::ngap_types::Cause::RadioNetwork(
                 crate::ngap_types::CauseRadioNetwork::Unspecified,
             ),
+            failure_container: None,
             criticality_diagnostics: None,
         });
         server
@@ -42127,6 +42139,7 @@ mod tests {
             cause: crate::ngap_types::Cause::RadioNetwork(
                 crate::ngap_types::CauseRadioNetwork::NoRadioResourcesAvailableInTargetCell,
             ),
+            failure_container: None,
             criticality_diagnostics: None,
         });
         let _ = server.handle_handover_failure(target, &failure).await;

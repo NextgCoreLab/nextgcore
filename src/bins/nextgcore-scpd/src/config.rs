@@ -8,6 +8,7 @@
 //! The schema deliberately covers only keys the SCP can act on:
 //! - `scp.sbi.server[0].address` / `.port` — the SBI listen/advertised endpoint
 //! - `scp.sbi.client.nrf[0].uri` — the NRF for Model D delegated discovery
+//! - `scp.sbi.client.nrf[1..].uri` — further NRFs that a consumer may name
 //! - `scp.sbi.tls.enabled` / `.cert` / `.key` — SBI TLS
 //! - `scp.sbi.oauth2.cca_trust_anchors` — CAs to verify consumers' assertions with
 //! - `scp.fqdn` — the SCP identity used for `Via` / loop detection
@@ -207,6 +208,14 @@ impl ScpYaml {
                 .clone(),
         )
     }
+
+    /// The NRF URIs after the first.
+    pub fn other_nrf_uris(&self) -> Vec<String> {
+        let client = self.section().sbi.as_ref().and_then(|s| s.client.as_ref());
+        let nrfs = client.and_then(|client| client.nrf.as_deref());
+        let others = nrfs.unwrap_or_default().iter().skip(1);
+        others.map(|nrf| nrf.uri.clone()).collect()
+    }
 }
 
 /// Parse the SCP YAML document.
@@ -314,6 +323,25 @@ scp:
         assert!(short.plmn_ids().is_err());
         // A mistyped name would leave the targets of the entry to a direct connection.
         assert!(parse("scp:\n  next_hop_scps: [{uri: 'http://a', domain: [x]}]\n").is_err());
+    }
+
+    #[test]
+    fn the_nrfs_after_the_first_are_the_others_3079() {
+        let nrfs = |uris: &str| {
+            let yaml = format!("scp:\n  sbi:\n    client:\n      nrf: [{uris}]\n");
+            let cfg = parse(&yaml).expect("valid yaml");
+            (cfg.nrf_uri(), cfg.other_nrf_uris())
+        };
+        let uri = |uri: &str| uri.to_string();
+        assert_eq!(nrfs("{uri: 'http://a'}"), (Some(uri("http://a")), vec![]));
+        assert_eq!(
+            nrfs("{uri: 'http://a'}, {uri: 'http://b'}, {uri: 'http://c'}"),
+            (
+                Some(uri("http://a")),
+                vec![uri("http://b"), uri("http://c")]
+            )
+        );
+        assert!(ScpYaml::default().other_nrf_uris().is_empty());
     }
 
     #[test]

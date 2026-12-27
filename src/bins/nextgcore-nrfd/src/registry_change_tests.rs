@@ -296,27 +296,39 @@ fn a_shipped_profile_shows_the_nf_to_the_nwdaf_and_opens_no_service() {
     }
 }
 
-/// A heartbeat that changes nothing does not write the state file; one that ends a
-/// suspension does.
-#[test]
-fn a_profile_that_stays_the_same_is_not_stored_again() {
+/// #2705, #2711: a heartbeat that changes nothing, or only the load, does not write the
+/// state file; one that ends a suspension does, and it writes the load too.
+#[tokio::test]
+async fn a_profile_with_only_another_load_is_not_written_again() {
     let id = "27050000-0000-4000-8000-00000000000a";
     let path = std::env::temp_dir().join(format!("nrfd-2705-{}.json", std::process::id()));
     let manager = nextgcore_nrfd::NfInstanceManager::with_state_path(&path);
-    let store = |status: &str| {
-        let doc = json!({"nfInstanceId": id, "nfType": "SMF", "nfStatus": status});
+    let store = |status: &str, load: u32| {
+        let doc = json!({
+            "nfInstanceId": id, "nfType": "SMF", "nfStatus": status, "load": load,
+            "loadTimeStamp": format!("2026-12-26T00:00:{load}Z"),
+            "nfServices": [{"serviceInstanceId": "s", "load": load}],
+            "nfServiceList": {"m": {"serviceInstanceId": "m", "load": load}},
+        });
         let profile = NfProfile::from_json(&doc).expect("a valid profile");
         let _ = manager.change(
             id,
             |_| Ok::<_, std::convert::Infallible>(Some(profile)),
             |_, _| {},
         );
+        manager.saved()
     };
-    store("SUSPENDED");
+    store("SUSPENDED", 10).await;
     std::fs::remove_file(&path).expect("the state file was written");
-    store("SUSPENDED");
-    assert!(!path.exists(), "nothing changed");
-    store("REGISTERED");
-    assert!(path.exists(), "the status changed");
-    let _ = std::fs::remove_file(&path);
+    store("SUSPENDED", 10).await;
+    store("SUSPENDED", 20).await;
+    assert_eq!(manager.get(id).expect("stored").to_json()["load"], 20);
+    store("REGISTERED", 20).await;
+    let text = std::fs::read_to_string(&path).expect("the status changed");
+    let state: Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(state["profiles"][0]["load"], 20);
+    std::fs::remove_file(&path).expect("written");
+    store("REGISTERED", 30).await;
+    drop(manager);
+    assert!(!path.exists(), "nothing has to survive a restart");
 }

@@ -6,6 +6,7 @@
 //! - NF status notifications
 //! - Subscription management
 
+mod profile_tag;
 mod retrieve_key;
 
 use anyhow::{Context, Result};
@@ -13,7 +14,8 @@ use clap::Parser;
 use nextgcore_nrfd::access::{self, Access, Claims, Consumer};
 use nextgcore_nrfd::cca_time::{check_cca_times, CcaTimeFault, CCA_MAX_LIFETIME_SECS};
 use nextgcore_nrfd::nnrf_handler::{
-    canonical_nf_instance_id, same_nf_instance_id, with_services_as, ConsumerInstance,
+    canonical_nf_instance_id, outlives_a_restart, same_nf_instance_id, with_services_as,
+    ConsumerInstance,
 };
 use nextgcore_nrfd::other_plmns::{OtherPlmns, TokenRequest};
 use nextgcore_nrfd::searches::{searches, Part};
@@ -1430,6 +1432,22 @@ fn nrf_instance_id() -> &'static str {
     nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Nrf)
 }
 
+/// Make the value of `--nf-instance-id` the ID of this NRF, which is the issuer of its access
+/// tokens (TS 29.510 §6.3.5.2.4). Issue #187: it beats both environment sources. To call
+/// before anything reads the ID: with another one, the tokens issued before a restart are no
+/// longer valid, so the start fails instead (#2702). An empty value is no value.
+fn pin_instance_id(flag: Option<&str>) -> Result<()> {
+    let Some(id) = flag.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        nextgcore_sbi::nf_instance_id::seed(id),
+        "--nf-instance-id {id} came too late: this NRF already runs as {}",
+        nrf_instance_id()
+    );
+    Ok(())
+}
+
 fn nrf_self_uri() -> &'static str {
     NRF_SELF_URI
         .get()
@@ -1899,6 +1917,9 @@ async fn main() -> Result<()> {
     nrf_context_init(args.max_ue);
     log::info!("NRF context initialized (max_ue={})", args.max_ue);
 
+    // Before the registry is restored, which reads the ID (#2702).
+    pin_instance_id(args.nf_instance_id.as_deref())?;
+
     // Initialise the NF registry, optionally restoring persisted profiles and
     // subscriptions. Path precedence: --state-file, then NEXTGCORE_NRF_STATE_FILE.
     // With neither set the registry stays purely in-memory (previous behaviour).
@@ -1992,22 +2013,6 @@ async fn main() -> Result<()> {
     );
     NRF_SELF_URI.set(self_uri).ok();
 
-    // The NRF's NF Instance ID is the OAuth2 token issuer (TS 29.510
-    // §6.3.5.2.4). Issue #187: `--nf-instance-id` seeds the shared resolver, so
-    // it keeps its meaning and keeps beating both environment sources, and every
-    // read in this process observes the one value.
-    if let Some(ref id) = args.nf_instance_id {
-        if !nextgcore_sbi::nf_instance_id::seed(id) {
-            // Seeding after something already resolved the ID would silently
-            // leave the NRF issuing tokens under an ID the operator did not ask
-            // for, so say so rather than discarding the flag quietly.
-            log::warn!(
-                "--nf-instance-id {id} was IGNORED: this NF's instance ID had already been \
-                 resolved to {}. The flag must be applied before anything reads the ID.",
-                nrf_instance_id()
-            );
-        }
-    }
     log::info!("NRF NF Instance ID: {}", nrf_instance_id());
 
     // Initialize NRF state machine
@@ -2317,6 +2322,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("Failed to stop SBI server: {e}"))?;
     log::info!("SBI HTTP/2 server stopped");
+    nf_manager().saved().await;
 
     // Close legacy SBI server
     nrf_sbi_close();
@@ -2856,6 +2862,7 @@ async fn handle_nf_register(nf_instance_id: &str, request: &SbiRequest) -> SbiRe
     let Ok((before, _)) = change_registry(nf_instance_id, HeartbeatTimer::SignOfLife, |_| {
         Ok::<_, std::convert::Infallible>(Some(nf_profile.clone()))
     });
+    nf_manager().saved().await;
     log::info!(
         "NF {nf_instance_id} ({}) registered (heartbeat every {hb}s)",
         nf_profile.nf_type
@@ -2870,10 +2877,7 @@ async fn handle_nf_register(nf_instance_id: &str, request: &SbiRequest) -> SbiRe
         ),
         Some(_) => SbiResponse::with_status(200),
     };
-    let status = response.status;
-    response
-        .with_json_body(&nf_profile.to_json())
-        .unwrap_or_else(|_| SbiResponse::with_status(status))
+    profile_tag::answer(response, &nf_profile.to_json())
 }
 
 /// Handle NF Profile Retrieval request
@@ -2894,9 +2898,8 @@ async fn handle_nf_profile_retrieval(nf_instance_id: &str, request: &SbiRequest)
             let features = request.http.params.get("requester-features");
             let as_map =
                 features.is_some_and(|f| has_feature(f, service_list::MANAGEMENT_SERVICE_MAP));
-            SbiResponse::with_status(200)
-                .with_json_body(&with_services_as(&profile.to_json(), as_map))
-                .unwrap_or_else(|_| SbiResponse::with_status(200))
+            let document = with_services_as(&profile.to_json(), as_map);
+            profile_tag::answer(SbiResponse::with_status(200), &document)
         }
         None => send_not_found(
             &format!("NF instance {nf_instance_id} not found"),
@@ -2947,6 +2950,7 @@ async fn handle_nf_deregister(nf_instance_id: &str, request: &SbiRequest) -> Sbi
     });
     match removed {
         Ok(_) => {
+            nf_manager().saved().await;
             log::info!("NF {nf_instance_id} deregistered successfully");
             SbiResponse::with_status(204) // No Content
         }
@@ -2962,8 +2966,10 @@ async fn handle_nf_deregister(nf_instance_id: &str, request: &SbiRequest) -> Sbi
 /// content type are dispatched on shape (array => JSON Patch, object =>
 /// merge patch). Success returns 200 OK with the full updated NFProfile
 /// (TS 29.510 also allows 204; we return the profile for visibility).
-/// A failed RFC 6902 `test` op maps to 409 Conflict (RFC 5789 §2.2);
-/// malformed/inapplicable patches map to 400 ProblemDetails.
+/// A failed RFC 6902 `test` op maps to 409 Conflict (RFC 5789 §2.2), and so does an
+/// operation on a location the profile does not have (§5.2.2.3.1B, #2715); malformed
+/// patches map to 400 ProblemDetails. An `If-Match` of another version of the profile is
+/// answered 412 (#2706).
 /// Issue #22 NES: does this NFUpdate body explicitly set
 /// `nfStatus=SUSPENDED`? Such a PATCH is a self-suspension (energy saving)
 /// the NRF must honor rather than treat as a liveness signal that
@@ -3020,7 +3026,9 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
         .unwrap_or_default()
         .to_ascii_lowercase();
 
-    // Read, patched, checked and stored as one step (§5.2.2.3.1B: "executed
+    let if_match = request.http.get_header("if-match").map(String::as_str);
+
+    // Read, compared, patched, checked and stored as one step (§5.2.2.3.1B: "executed
     // atomically"): no other change of the profile is lost, and an NF that was
     // deregistered meanwhile stays so.
     let updated = change_registry(nf_instance_id, HeartbeatTimer::SignOfLife, |stored| {
@@ -3030,14 +3038,34 @@ async fn handle_nf_update(nf_instance_id: &str, request: &SbiRequest) -> SbiResp
                 Some("NF_NOT_FOUND"),
             )));
         };
+        if if_match.is_some_and(|wanted| !profile_tag::matches(wanted, &profile.to_json())) {
+            return Err(Box::new(send_error(
+                412,
+                "Precondition Failed",
+                "the NF profile is not the one that If-Match names",
+                None,
+            )));
+        }
         patched_profile(&registrant, profile, &patch, &content_type).map(Some)
     });
-    match updated {
-        Ok((_, updated)) => SbiResponse::with_status(200)
-            .with_json_body(&updated.map(|p| p.to_json()))
-            .unwrap_or_else(|_| SbiResponse::with_status(200)),
-        Err(refused) => *refused,
+    let (before, after) = match updated {
+        Ok(profiles) => profiles,
+        Err(refused) => return *refused,
+    };
+    // A heartbeat does not wait for the writes that others need.
+    if outlives_a_restart(before.as_ref(), after.as_ref()) {
+        nf_manager().saved().await;
     }
+    let updated = after.map(|p| p.to_json()).unwrap_or_default();
+    let response = SbiResponse::with_status(200);
+    // "An Etag header shall not be included in HTTP responses for Heart-Beat operation"
+    // (TS 29.510 §6.1.2.2.4).
+    if profile_tag::is_heartbeat(&patch) {
+        return response
+            .with_json_body(&updated)
+            .unwrap_or_else(|_| SbiResponse::with_status(200));
+    }
+    profile_tag::answer(response, &updated)
 }
 
 /// The profile an NFUpdate makes of the stored one, or the refusal to send.
@@ -3074,6 +3102,9 @@ fn patched_profile(
                 &msg,
                 Some("PATCH_TEST_FAILED"),
             )))
+        }
+        Err(PatchError::Absent(msg)) => {
+            return Err(Box::new(send_error(409, "Conflict", &msg, None)))
         }
         Err(PatchError::Malformed(msg)) => {
             return Err(Box::new(send_bad_request(&msg, Some("INVALID_MSG_FORMAT"))))
@@ -3717,6 +3748,7 @@ async fn handle_subscription_create_under(
 
     // Store the subscription in the manager
     manager.add_subscription(subscription_data);
+    manager.saved().await;
 
     arm_subscription_timer(&subscription_id, Duration::from_secs(validity_duration));
 
@@ -3891,6 +3923,7 @@ async fn handle_subscription_delete(subscription_id: &str, request: &SbiRequest)
             nextgcore_nrfd::NrfTimerId::SubscriptionValidity,
             subscription_id,
         );
+        manager.saved().await;
         log::info!("Subscription {subscription_id} removed");
         SbiResponse::with_status(204) // No Content
     } else {
@@ -3986,6 +4019,7 @@ async fn handle_subscription_update(subscription_id: &str, request: &SbiRequest)
     }
 
     arm_subscription_timer(subscription_id, Duration::from_secs(validity_duration));
+    manager.saved().await;
     log::info!(
         "Subscription {subscription_id} validity extended to {validity_time} \
          ({validity_duration}s); timer re-armed"
@@ -7360,6 +7394,9 @@ mod profile_limit_tests;
 
 #[cfg(test)]
 mod registry_change_tests;
+
+#[cfg(test)]
+mod profile_update_tests;
 
 #[cfg(test)]
 mod discovery_access_tests;

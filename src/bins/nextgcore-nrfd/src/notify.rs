@@ -3,7 +3,9 @@
 
 use crate::access::Access;
 use crate::metrics::observe_dropped_notifications;
-use crate::nnrf_build::{ConditionEvent, Notification, NotificationEventType, StatusEvent};
+use crate::nnrf_build::{
+    context_of, ConditionEvent, Notification, NotificationEventType, StatusEvent,
+};
 use crate::nnrf_handler::{
     nf_manager, visible_to, with_services_as, without_authorization_attributes, NfProfile,
     SubscriptionData,
@@ -398,17 +400,24 @@ impl Queue {
     /// Send the notifications one after the other, until none waits or the subscription
     /// is gone.
     async fn work_off(mut self) {
+        // It does not change while the subscription is there.
+        let Some(context) = nf_manager()
+            .find_subscription(&self.subscription_id)
+            .map(|subscription| context_of(&subscription).len())
+        else {
+            return;
+        };
         // The notification last tried, and how often.
         let mut tried = (None, 0);
         // Only the size is kept while this waits for its turn, not the notification.
-        while let Some(size) = self.next().map(|n| sending_kib(&n)) {
+        while let Some(size) = self.next().map(|n| sending_kib(&n, context)) {
             let Ok(turn) = self.sending.acquire_many(size).await else {
                 return;
             };
             let Some(notification) = self.next() else {
                 return;
             };
-            if sending_kib(&notification) > size {
+            if sending_kib(&notification, context) > size {
                 continue; // Another one by now, which needs more.
             }
             // Read anew each time: the subscription may have ended meanwhile.
@@ -442,9 +451,10 @@ impl Queue {
     }
 }
 
-/// What sending the notification takes of [`SENDING`].
-fn sending_kib(notification: &Notification) -> u32 {
-    let kib = notification.text.len() / 1024 + 1;
+/// What sending the notification takes of [`SENDING`], with a subscription context of
+/// `context` bytes.
+fn sending_kib(notification: &Notification, context: usize) -> u32 {
+    let kib = (notification.text.len() + context) / 1024 + 1;
     u32::try_from(kib.min(MAX_SENDING_KIB)).unwrap_or(u32::MAX)
 }
 

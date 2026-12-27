@@ -4,7 +4,7 @@
 //! The requests and what their answers mean are here. The handover runs on the NGAP task
 //! (`ngap_path/departure.rs`).
 
-use super::inter_amf_handover::{cause_from_json, cause_json, Prepared};
+use super::inter_amf_handover::{cause_from_json, cause_json, Prepared, Refusal};
 use super::*;
 use crate::ngap_types::{Cause, CauseRadioNetwork, HandoverRequired};
 use crate::peer_amf::NRF_WAIT;
@@ -43,7 +43,7 @@ pub(crate) enum NotPrepared {
     /// Nothing of the request left this AMF.
     NotSent(String),
     /// The other AMF says no. It has nothing of the UE.
-    Refused(Cause),
+    Refused(Refusal),
     /// It can have the UE prepared: it has to be told that the handover is given up.
     Unknown(String),
 }
@@ -291,8 +291,11 @@ impl TargetAmf {
             300..=499 => {
                 let body = response.http.content.as_deref();
                 let body = body.and_then(|b| serde_json::from_str::<Value>(b).ok());
-                let cause = body.and_then(|b| cause_from_json(&b["ngapCause"]));
-                Err(NotPrepared::Refused(cause.unwrap_or(IN_TARGET)))
+                let body = body.unwrap_or_default();
+                Err(NotPrepared::Refused(Refusal {
+                    cause: cause_from_json(&body["ngapCause"]).unwrap_or(IN_TARGET),
+                    container: part_of(&response, &body["targetToSourceFailureData"]),
+                }))
             }
             status => Err(NotPrepared::Unknown(format!("it answers {status}"))),
         }
@@ -354,16 +357,19 @@ impl TargetAmf {
 pub(crate) const IN_TARGET: Cause =
     Cause::RadioNetwork(CauseRadioNetwork::HoFailureInTarget5gcNgranNodeOrTargetSystem);
 
+/// The octets that the `N2InfoContent` `content` of `response` names.
+fn part_of(response: &SbiResponse, content: &Value) -> Option<Vec<u8>> {
+    let id = content["ngapData"]["contentId"].as_str()?;
+    let mut parts = response.http.parts.iter();
+    let part = parts.find(|p| p.content_id.as_deref() == Some(id))?;
+    (!part.data.is_empty()).then(|| part.data.to_vec())
+}
+
 /// A `UeContextCreatedData`, as far as it is about the `offered` PDU sessions. `None` when it
 /// has no container for the source gNB or takes none of them.
 fn read_prepared(response: &SbiResponse, offered: &[u8]) -> Option<Prepared> {
     let body: Value = serde_json::from_str(response.http.content.as_deref()?).ok()?;
-    let part = |content: &Value| {
-        let id = content["ngapData"]["contentId"].as_str()?;
-        let parts = &mut response.http.parts.iter();
-        let part = parts.find(|p| p.content_id.as_deref() == Some(id))?;
-        (!part.data.is_empty()).then(|| part.data.to_vec())
-    };
+    let part = |content: &Value| part_of(response, content);
     let list = |name: &str| {
         let mut sessions: Vec<(u8, Vec<u8>)> = Vec::new();
         for session in body[name].as_array().into_iter().flatten() {

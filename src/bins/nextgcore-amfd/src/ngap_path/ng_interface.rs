@@ -75,6 +75,7 @@ impl NgapServer {
                         amf_ue_ngap_id,
                         ran_ue_ngap_id,
                         cause,
+                        failure_container: None,
                         criticality_diagnostics: None,
                     },
                 )

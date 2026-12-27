@@ -5202,13 +5202,13 @@ pub fn decode_handover_failure_asn1(data: &[u8]) -> NasTransportDecode<HandoverF
     let Some((reject, notify)) = classify_unknown_ies(&unknown, "Handover Failure") else {
         return NasTransportDecode::Undecodable;
     };
-    let (mut amf, mut cause) = (None, None);
+    let (mut amf, mut cause, mut failure_container) = (None, None, None);
     for entry in failure.protocol_i_es.0 {
         match entry.value {
             Ie::Id_AMF_UE_NGAP_ID(v) => amf = Some(v.0),
             Ie::Id_Cause(v) => cause = Some(domain_cause(&v)),
-            Ie::Id_CriticalityDiagnostics(_)
-            | Ie::Id_TargettoSource_Failure_TransparentContainer(_) => {}
+            Ie::Id_TargettoSource_Failure_TransparentContainer(v) => failure_container = Some(v.0),
+            Ie::Id_CriticalityDiagnostics(_) => {}
         }
     }
     let report = |cause_protocol, diagnostics| {
@@ -5235,6 +5235,7 @@ pub fn decode_handover_failure_asn1(data: &[u8]) -> NasTransportDecode<HandoverF
         message: HandoverFailure {
             amf_ue_ngap_id,
             cause: cause.unwrap_or(Cause::Misc(CauseMisc::Unspecified)),
+            failure_container,
             criticality_diagnostics: None,
         },
         error_indication: (!notify.is_empty()).then(|| {
@@ -7144,6 +7145,15 @@ pub fn build_handover_preparation_failure_asn1(
             id: ProtocolIE_ID(ngap_gen::ID_CRITICALITY_DIAGNOSTICS),
             criticality: ignore(),
             value: Ie::Id_CriticalityDiagnostics(generated_diagnostics_from(diag)),
+        });
+    }
+    if let Some(container) = &msg.failure_container {
+        ies.push(Entry {
+            id: ProtocolIE_ID(ngap_gen::ID_TARGETTO_SOURCE_FAILURE_TRANSPARENT_CONTAINER),
+            criticality: ignore(),
+            value: Ie::Id_TargettoSource_Failure_TransparentContainer(
+                ngap_gen::TargettoSource_Failure_TransparentContainer(container.clone()),
+            ),
         });
     }
     let pdu = ngap_gen::NGAP_PDU::UnsuccessfulOutcome(ngap_gen::UnsuccessfulOutcome {
@@ -9062,6 +9072,7 @@ pub(crate) mod tests {
                     amf_ue_ngap_id: amf,
                     ran_ue_ngap_id: ran,
                     cause,
+                    failure_container: None,
                     criticality_diagnostics: None,
                 };
                 assert_eq!(
@@ -9109,6 +9120,7 @@ pub(crate) mod tests {
                 let bytes = crate::gnb_pdus::handover_failure(&HandoverFailure {
                     amf_ue_ngap_id: amf,
                     cause,
+                    failure_container: None,
                     criticality_diagnostics: None,
                 });
                 let NasTransportDecode::Proceed {
@@ -9154,6 +9166,7 @@ pub(crate) mod tests {
             amf_ue_ngap_id: 1,
             ran_ue_ngap_id: 2,
             cause: Cause::RadioNetwork(CauseRadioNetwork::Unspecified),
+            failure_container: None,
             criticality_diagnostics: None,
         })
         .expect("build");
@@ -9232,6 +9245,7 @@ pub(crate) mod tests {
         let failure = crate::gnb_pdus::handover_failure(&HandoverFailure {
             amf_ue_ngap_id: 1,
             cause: Cause::Misc(CauseMisc::Unspecified),
+            failure_container: None,
             criticality_diagnostics: None,
         });
         assert!(matches!(
@@ -17038,6 +17052,7 @@ mod object_set_conformance_tests {
                 amf_ue_ngap_id: 1,
                 ran_ue_ngap_id: 2,
                 cause: Cause::RadioNetwork(CauseRadioNetwork::Unspecified),
+                failure_container: None,
                 criticality_diagnostics: Some(CriticalityDiagnostics {
                     procedure_code: Some(12),
                     triggering_message: Some(0),

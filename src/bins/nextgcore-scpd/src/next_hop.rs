@@ -163,7 +163,7 @@ pub(crate) fn plain_host(host: &str) -> String {
 }
 
 /// Whether two apiRoots are of the same host and port.
-fn same_authority(a: &ApiRoot, b: &ApiRoot) -> bool {
+pub(crate) fn same_authority(a: &ApiRoot, b: &ApiRoot) -> bool {
     a.port == b.port && plain_host(&a.host) == plain_host(&b.host)
 }
 

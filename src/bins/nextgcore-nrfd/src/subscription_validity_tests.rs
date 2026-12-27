@@ -207,6 +207,7 @@ fn a_restart_between_renewal_and_old_end_keeps_the_renewed_one() {
     let nrf = file.open();
     nrf.add_subscription(granted("s", HOUR, Some("af")));
     assert!(nrf.set_subscription_validity("s", 3 * HOUR));
+    drop(nrf);
     file.pass(HOUR / 2);
     let nrf = file.open();
     assert_left(restored_validity(&nrf, "s"), 5 * HOUR / 2);

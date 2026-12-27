@@ -17,7 +17,7 @@ use super::context_transfer::transferred_sessions;
 use super::ue_context_takeover::TakeoverVia;
 use super::*;
 use crate::namf_server::inter_amf_handover::{
-    take_asked, Arrival, Asked, ForArrival, Prepared, PREPARATION_WAIT,
+    take_asked, Arrival, Asked, ForArrival, Prepared, Refusal, PREPARATION_WAIT,
 };
 use crate::ngap_types::{Cause, CauseRadioNetwork, HandoverPreparationFailure};
 
@@ -59,7 +59,7 @@ pub(super) struct PeerHandover {
     /// Until it the UE has to be prepared, and after that to arrive.
     deadline: Instant,
     /// Of the CreateUEContext, until it is answered.
-    answer: Option<oneshot::Sender<std::result::Result<Prepared, Cause>>>,
+    answer: Option<oneshot::Sender<std::result::Result<Prepared, Refusal>>>,
 }
 
 impl PeerHandover {
@@ -108,18 +108,18 @@ impl NgapServer {
     async fn start_peer_handover(
         &mut self,
         arrival: Arrival,
-        answer: oneshot::Sender<std::result::Result<Prepared, Cause>>,
+        answer: oneshot::Sender<std::result::Result<Prepared, Refusal>>,
     ) {
         if let Err(why) = self.is_free_for(&arrival).await {
             log::warn!("Handover from another AMF refused: {why}");
-            let _ = answer.send(Err(Cause::RadioNetwork(
-                CauseRadioNetwork::HoTargetNotAllowed,
-            )));
+            let cause = Cause::RadioNetwork(CauseRadioNetwork::HoTargetNotAllowed);
+            let _ = answer.send(Err(cause.into()));
             return;
         }
         let Some(target) = self.find_association_for_target(&arrival.target).await else {
             log::warn!("Handover from another AMF refused: its target gNB is not connected here");
-            let _ = answer.send(Err(Cause::RadioNetwork(CauseRadioNetwork::UnknownTargetId)));
+            let cause = Cause::RadioNetwork(CauseRadioNetwork::UnknownTargetId);
+            let _ = answer.send(Err(cause.into()));
             return;
         };
         let (id, slices) = {
@@ -152,9 +152,8 @@ impl NgapServer {
         });
         if sessions.is_empty() || allowed.is_empty() {
             log::warn!("Handover from another AMF refused: none of its slices is served here");
-            let _ = answer.send(Err(Cause::RadioNetwork(
-                CauseRadioNetwork::SliceNotSupported,
-            )));
+            let cause = Cause::RadioNetwork(CauseRadioNetwork::SliceNotSupported);
+            let _ = answer.send(Err(cause.into()));
             return;
         }
 
@@ -291,7 +290,11 @@ impl NgapServer {
         source_assoc: u64,
         failure: &HandoverPreparationFailure,
     ) -> Result<()> {
-        if self.fail_peer_handover(failure.amf_ue_ngap_id, failure.cause) {
+        let refusal = Refusal {
+            cause: failure.cause,
+            container: failure.failure_container.clone(),
+        };
+        if self.fail_peer_handover(failure.amf_ue_ngap_id, refusal) {
             return Ok(());
         }
         if let Some(bytes) = crate::ngap_asn1::build_handover_preparation_failure_asn1(failure) {
@@ -303,14 +306,18 @@ impl NgapServer {
     /// The handover of UE `id` from another AMF is not prepared: tell that AMF, if it waits, and
     /// drop the UE. False when no other AMF hands it over. The SMFs and the target gNB were told
     /// before, by what found the failure.
-    pub(super) fn fail_peer_handover(&mut self, id: u64, cause: Cause) -> bool {
+    pub(super) fn fail_peer_handover(&mut self, id: u64, refusal: impl Into<Refusal>) -> bool {
         let Some(peer) = self.peer_handovers.remove(&id) else {
             return false;
         };
+        let refusal = refusal.into();
+        log::warn!(
+            "UE {id}: the handover from another AMF has ended: {:?}",
+            refusal.cause
+        );
         if let Some(answer) = peer.answer {
-            let _ = answer.send(Err(cause));
+            let _ = answer.send(Err(refusal));
         }
-        log::warn!("UE {id}: the handover from another AMF has ended: {cause:?}");
         // The sessions and the policy associations are the other AMF's.
         self.forget_ue(id);
         true

@@ -791,6 +791,9 @@ pub struct HandoverFailure {
     pub amf_ue_ngap_id: u64,
     /// Cause
     pub cause: Cause,
+    /// The value of the Target to Source Failure Transparent Container (§9.3.1.186), as the
+    /// target gave it
+    pub failure_container: Option<Vec<u8>>,
     /// Criticality Diagnostics (optional)
     pub criticality_diagnostics: Option<CriticalityDiagnostics>,
 }
@@ -824,6 +827,9 @@ pub struct HandoverPreparationFailure {
     pub ran_ue_ngap_id: u32,
     /// Cause
     pub cause: Cause,
+    /// The value of the Target to Source Failure Transparent Container (§9.3.1.186), as the
+    /// target gave it
+    pub failure_container: Option<Vec<u8>>,
     /// Criticality Diagnostics (optional)
     pub criticality_diagnostics: Option<CriticalityDiagnostics>,
 }

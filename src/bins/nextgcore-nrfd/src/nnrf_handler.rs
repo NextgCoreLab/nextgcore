@@ -7,6 +7,7 @@ use crate::json_limits::{
     json_bytes, json_depth, MAX_PATCH_OPERATIONS, MAX_PROFILE_BYTES, MAX_PROFILE_DEPTH,
 };
 use crate::nf_sm::{nrf_nf_fsm_fini, nrf_nf_fsm_init, NfSmContext, NfState};
+use crate::saver::Saver;
 use crate::selection::{
     infos, keep_only_slices, plmn_eq, served_slices, serves_dnn, service_serves, snssai_eq,
 };
@@ -1078,29 +1079,65 @@ fn since_epoch() -> Duration {
         .unwrap_or_default()
 }
 
+/// The state file's content: the registered profiles, with their live status, and the
+/// subscriptions.
+fn snapshot(
+    profiles: &RwLock<HashMap<String, NfProfile>>,
+    subscriptions: &RwLock<HashMap<String, HeldSubscription>>,
+) -> serde_json::Value {
+    let profiles = profiles.read().unwrap_or_else(|e| e.into_inner());
+    let profiles: Vec<_> = profiles.values().map(NfProfile::to_json).collect();
+    let subscriptions = subscriptions.read().unwrap_or_else(|e| e.into_inner());
+    let subscriptions: Vec<_> = subscriptions.values().map(|s| s.to_json()).collect();
+    serde_json::json!({
+        "version": 1,
+        "profiles": profiles,
+        "subscriptions": subscriptions,
+    })
+}
+
+/// Whether the change of a profile has to survive a restart. The load does not (#2711): the
+/// NF sends it again with its next heartbeat.
+pub fn outlives_a_restart(before: Option<&NfProfile>, after: Option<&NfProfile>) -> bool {
+    let without_load = |profile: &NfProfile| {
+        let drop_load = |of: &mut serde_json::Value| {
+            if let Some(attributes) = of.as_object_mut() {
+                attributes.remove("load");
+                attributes.remove("loadTimeStamp");
+            }
+        };
+        let mut document = profile.to_json();
+        drop_load(&mut document);
+        if let Some(serde_json::Value::Array(services)) = document.get_mut(service_list::ARRAY) {
+            services.iter_mut().for_each(drop_load);
+        }
+        if let Some(serde_json::Value::Object(services)) = document.get_mut(service_list::MAP) {
+            services.values_mut().for_each(drop_load);
+        }
+        document
+    };
+    before.map(without_load) != after.map(without_load)
+}
+
 /// NF Instance manager
 ///
 /// When a `state_path` is configured, registered NFProfiles and subscriptions
-/// are snapshotted to a JSON file on every change (atomic temp+rename) and
-/// reloaded on startup, so they survive an NRF restart. With no path the
-/// manager is purely in-memory (the previous behaviour and the E2E default).
+/// are written to a JSON file after every change that has to survive a restart
+/// ([`outlives_a_restart`]; atomic temp+rename) and reloaded on startup. A thread of its
+/// own writes; [`Self::saved`] waits for it. With no path the manager is purely in-memory
+/// (the E2E default).
 pub struct NfInstanceManager {
     /// NF instances by ID (state machine context)
     instances: RwLock<HashMap<String, NfSmContext>>,
     /// NF profiles by ID
-    profiles: RwLock<HashMap<String, NfProfile>>,
+    profiles: Arc<RwLock<HashMap<String, NfProfile>>>,
     /// Subscriptions by ID
-    subscriptions: RwLock<HashMap<String, HeldSubscription>>,
+    subscriptions: Arc<RwLock<HashMap<String, HeldSubscription>>>,
     /// Held for the whole of one change to an NF profile, from reading the stored
     /// one to telling the subscribers ([`Self::change`]).
     changes: std::sync::Mutex<()>,
-    /// Optional on-disk snapshot path. `None` => purely in-memory.
-    state_path: Option<PathBuf>,
-    /// Issue #66: set when `load` could not read the snapshot. While set,
-    /// `persist` REFUSES to write, so an unreadable file is never replaced by the
-    /// empty state that failing to read it produced. `AtomicBool` because
-    /// `persist` takes `&self`.
-    state_unreadable: std::sync::atomic::AtomicBool,
+    /// Writes the state file. `None`: the registry is only in memory.
+    saver: Option<Saver>,
 }
 
 impl NfInstanceManager {
@@ -1108,93 +1145,73 @@ impl NfInstanceManager {
     pub fn new() -> Self {
         Self {
             instances: RwLock::new(HashMap::new()),
-            profiles: RwLock::new(HashMap::new()),
-            subscriptions: RwLock::new(HashMap::new()),
+            profiles: Default::default(),
+            subscriptions: Default::default(),
             changes: std::sync::Mutex::new(()),
-            state_path: None,
-            state_unreadable: std::sync::atomic::AtomicBool::new(false),
+            saver: None,
         }
     }
 
-    /// Create a manager that snapshots to `path`, loading any prior state.
+    /// Create a manager that keeps its state in `path`, loading any prior state.
     pub fn with_state_path(path: impl Into<PathBuf>) -> Self {
-        let mut mgr = Self::new();
-        mgr.state_path = Some(path.into());
-        mgr.load();
-        mgr
+        let path = path.into();
+        let mut manager = Self::new();
+        // Issue #66: a file that cannot be read left the registry EMPTY. Writing that would
+        // make the loss permanent, so the file is then never written.
+        let readable = manager.load(&path);
+        let profiles = Arc::clone(&manager.profiles);
+        let subscriptions = Arc::clone(&manager.subscriptions);
+        manager.saver = Some(Saver::start(move || {
+            if !readable {
+                log::error!(
+                    "NRF refusing to persist to {}: its previous contents could not be read, \
+                     and overwriting them with the current state would make the loss \
+                     permanent. Move the file aside to start fresh.",
+                    path.display()
+                );
+                return;
+            }
+            let state = snapshot(&profiles, &subscriptions);
+            if let Err(e) = nextgcore_core::state_store::write_snapshot(&path, &state) {
+                log::warn!("NRF state persist failed: {e}");
+            }
+        }));
+        manager
     }
 
     // -- persistence -------------------------------------------------------
 
-    /// Serialize registered profiles (full NFProfile docs, reflecting live
-    /// status) and subscriptions to a single snapshot document.
-    fn snapshot(&self) -> serde_json::Value {
-        let profiles: Vec<serde_json::Value> = self
-            .profiles
-            .read()
-            .map(|p| p.values().map(|prof| prof.to_json()).collect())
-            .unwrap_or_default();
-        let subscriptions: Vec<serde_json::Value> = self
-            .subscriptions
-            .read()
-            .map(|s| s.values().map(HeldSubscription::to_json).collect())
-            .unwrap_or_default();
-        serde_json::json!({
-            "version": 1,
-            "profiles": profiles,
-            "subscriptions": subscriptions,
-        })
-    }
-
-    /// Persist the current manager state. No-op without a configured path.
-    fn persist(&self) {
-        let Some(path) = self.state_path.as_ref() else {
-            return;
-        };
-        // Issue #66: a failed load left this context EMPTY, so writing now would
-        // replace the unreadable file with nothing and make the loss permanent --
-        // here, the whole NF registry. Refuse, and keep saying so.
-        if self
-            .state_unreadable
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            log::error!(
-                "NRF refusing to persist to {}: its previous contents could not be read, \
-                 and overwriting them with the current (empty) state would make the loss \
-                 permanent. Move the file aside to start fresh.",
-                path.display()
-            );
-            return;
-        }
-        // #2151: snapshot under the path's write lock, so concurrent persists
-        // publish in snapshot order.
-        if let Err(e) = nextgcore_core::state_store::write_snapshot_with(path, || self.snapshot()) {
-            log::warn!("NRF state persist failed: {e}");
+    /// The state has changed in a way that has to survive a restart. Only tells the thread
+    /// that writes.
+    fn changed(&self) {
+        if let Some(saver) = &self.saver {
+            saver.changed();
         }
     }
 
-    /// Load state from the configured path (no-op when unset/not-yet-created).
-    fn load(&mut self) {
-        let Some(path) = self.state_path.clone() else {
-            return;
-        };
-        match nextgcore_core::state_store::read_snapshot(&path) {
+    /// Wait until the changes made so far are in the state file, or their write has failed.
+    /// To call before a change is confirmed to the NF that asked for it.
+    pub async fn saved(&self) {
+        if let Some(saver) = &self.saver {
+            saver.saved().await;
+        }
+    }
+
+    /// Load the state from `path`. `false` when there is a file and it cannot be read.
+    fn load(&self, path: &std::path::Path) -> bool {
+        match nextgcore_core::state_store::read_snapshot(path) {
             Ok(Some(doc)) => self.restore_from(&doc),
             // No file yet: a first boot, not a problem.
             Ok(None) => {}
-            // Issue #66: unreadable or malformed. This USED to be a `warn!` and a
-            // silent empty start, after which the first mutation rewrote the file
-            // from that empty state and made the loss permanent. Now the context
-            // is marked unreadable so `persist` refuses and the file survives.
             Err(e) => {
                 log::error!(
                     "NRF state load failed, starting EMPTY and refusing to overwrite the \
                      file: {e}"
                 );
-                self.state_unreadable
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return false;
             }
         }
+        true
     }
 
     /// Restore profiles (re-instantiating their FSMs) and subscriptions from a
@@ -1292,7 +1309,7 @@ impl NfInstanceManager {
             }
         };
         if removed {
-            self.persist();
+            self.changed();
         }
         removed
     }
@@ -1307,7 +1324,8 @@ impl NfInstanceManager {
     ///
     /// `make` gets the stored profile and returns the one to store, or `None` to
     /// remove the NF; an error leaves the registry as it is. A profile that is the
-    /// same, as after a heartbeat, is not stored again. `then` gets the profile
+    /// same, as after a heartbeat, is not stored again, and one with only another load is not
+    /// written to the state file. `then` gets the profile
     /// before and after. The next change of any NF waits for both, so none
     /// is lost, and `then` sees the changes in the order they were stored in.
     ///
@@ -1323,7 +1341,12 @@ impl NfInstanceManager {
         let after = make(before.as_ref())?;
         match after {
             Some(_) if after == before => {}
-            Some(ref profile) => self.store(profile.clone()),
+            Some(ref profile) => {
+                self.store(profile.clone());
+                if outlives_a_restart(before.as_ref(), Some(profile)) {
+                    self.changed();
+                }
+            }
             None => {
                 self.remove_instance(id);
             }
@@ -1340,6 +1363,7 @@ impl NfInstanceManager {
     pub fn register(&self, profile: NfProfile) -> Result<(), String> {
         let _one_at_a_time = self.one_change();
         self.store(profile);
+        self.changed();
         Ok(())
     }
 
@@ -1365,7 +1389,6 @@ impl NfInstanceManager {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, profile);
-        self.persist();
     }
 
     /// Deregister an NF
@@ -1404,7 +1427,7 @@ impl NfInstanceManager {
             }
         };
         if added {
-            self.persist();
+            self.changed();
         }
         added
     }
@@ -1440,7 +1463,7 @@ impl NfInstanceManager {
             }
         };
         if updated {
-            self.persist();
+            self.changed();
         }
         updated
     }
@@ -1464,7 +1487,7 @@ impl NfInstanceManager {
             }
         };
         if removed {
-            self.persist();
+            self.changed();
         }
         removed
     }
@@ -1508,7 +1531,7 @@ impl NfInstanceManager {
             Err(_) => false,
         };
         if removed {
-            self.persist();
+            self.changed();
         }
         removed
     }
@@ -1857,12 +1880,15 @@ pub struct Snssai {
 
 /// Patch application failure, mapped to HTTP statuses by the caller:
 /// `Malformed` -> 400 Bad Request, `TestFailed` -> 409 Conflict
-/// (RFC 5789 §2.2 error-handling guidance for failed `test` ops),
+/// (RFC 5789 §2.2 error-handling guidance for failed `test` ops), `Absent` -> 409 Conflict
+/// (TS 29.510 §5.2.2.3.1B: "to change value of a non-existing IE"),
 /// `TooLarge` -> 413 Content Too Large.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchError {
-    /// Structurally invalid patch document or inapplicable operation.
+    /// Structurally invalid patch document.
     Malformed(String),
+    /// An operation names a location the document does not have (#2715).
+    Absent(String),
     /// An RFC 6902 `test` operation did not match.
     TestFailed(String),
     /// The operations add more than [`MAX_PROFILE_BYTES`].
@@ -1873,6 +1899,7 @@ impl std::fmt::Display for PatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PatchError::Malformed(m) => write!(f, "malformed patch: {m}"),
+            PatchError::Absent(m) => write!(f, "no such location: {m}"),
             PatchError::TestFailed(m) => write!(f, "test operation failed: {m}"),
             PatchError::TooLarge(m) => write!(f, "patch too large: {m}"),
         }
@@ -1923,19 +1950,19 @@ fn pointer_get<'a>(
     let mut current = doc;
     for token in pointer_tokens(path)? {
         current = match current {
-            serde_json::Value::Object(map) => map.get(&token).ok_or_else(|| {
-                PatchError::Malformed(format!("path {path:?}: no member {token:?}"))
-            })?,
+            serde_json::Value::Object(map) => map
+                .get(&token)
+                .ok_or_else(|| PatchError::Absent(format!("path {path:?}: no member {token:?}")))?,
             serde_json::Value::Array(arr) => {
                 let idx: usize = token.parse().map_err(|_| {
                     PatchError::Malformed(format!("path {path:?}: bad array index {token:?}"))
                 })?;
                 arr.get(idx).ok_or_else(|| {
-                    PatchError::Malformed(format!("path {path:?}: index {idx} out of bounds"))
+                    PatchError::Absent(format!("path {path:?}: index {idx} out of bounds"))
                 })?
             }
             _ => {
-                return Err(PatchError::Malformed(format!(
+                return Err(PatchError::Absent(format!(
                     "path {path:?}: {token:?} indexes a scalar"
                 )))
             }
@@ -1957,19 +1984,19 @@ fn pointer_parent<'a>(
     let mut current = doc;
     for token in tokens {
         current = match current {
-            serde_json::Value::Object(map) => map.get_mut(&token).ok_or_else(|| {
-                PatchError::Malformed(format!("path {path:?}: no member {token:?}"))
-            })?,
+            serde_json::Value::Object(map) => map
+                .get_mut(&token)
+                .ok_or_else(|| PatchError::Absent(format!("path {path:?}: no member {token:?}")))?,
             serde_json::Value::Array(arr) => {
                 let idx: usize = token.parse().map_err(|_| {
                     PatchError::Malformed(format!("path {path:?}: bad array index {token:?}"))
                 })?;
                 arr.get_mut(idx).ok_or_else(|| {
-                    PatchError::Malformed(format!("path {path:?}: index {idx} out of bounds"))
+                    PatchError::Absent(format!("path {path:?}: index {idx} out of bounds"))
                 })?
             }
             _ => {
-                return Err(PatchError::Malformed(format!(
+                return Err(PatchError::Absent(format!(
                     "path {path:?}: {token:?} indexes a scalar"
                 )))
             }
@@ -2004,14 +2031,14 @@ fn pointer_add(
                 })?
             };
             if idx > arr.len() {
-                return Err(PatchError::Malformed(format!(
+                return Err(PatchError::Absent(format!(
                     "path {path:?}: index {idx} out of bounds for add"
                 )));
             }
             arr.insert(idx, value);
             Ok(())
         }
-        _ => Err(PatchError::Malformed(format!(
+        _ => Err(PatchError::Absent(format!(
             "path {path:?}: parent is a scalar"
         ))),
     }
@@ -2025,20 +2052,20 @@ fn pointer_remove(
     let (parent, token) = pointer_parent(doc, path)?;
     match parent {
         serde_json::Value::Object(map) => map.remove(&token).ok_or_else(|| {
-            PatchError::Malformed(format!("path {path:?}: no member {token:?} to remove"))
+            PatchError::Absent(format!("path {path:?}: no member {token:?} to remove"))
         }),
         serde_json::Value::Array(arr) => {
             let idx: usize = token.parse().map_err(|_| {
                 PatchError::Malformed(format!("path {path:?}: bad array index {token:?}"))
             })?;
             if idx >= arr.len() {
-                return Err(PatchError::Malformed(format!(
+                return Err(PatchError::Absent(format!(
                     "path {path:?}: index {idx} out of bounds for remove"
                 )));
             }
             Ok(arr.remove(idx))
         }
-        _ => Err(PatchError::Malformed(format!(
+        _ => Err(PatchError::Absent(format!(
             "path {path:?}: parent is a scalar"
         ))),
     }
@@ -3469,14 +3496,6 @@ mod tests {
             apply_json_patch(&mut doc, &json!([])),
             Err(PatchError::Malformed(_))
         ));
-        // replace on a non-existent member.
-        assert!(matches!(
-            apply_json_patch(
-                &mut doc,
-                &json!([{"op": "replace", "path": "/zzz", "value": 1}])
-            ),
-            Err(PatchError::Malformed(_))
-        ));
         // Unknown op.
         assert!(matches!(
             apply_json_patch(
@@ -4023,7 +4042,6 @@ mod tests {
             "nfStatus": "REGISTERED"
         });
         mgr.register(NfProfile::from_json(&doc).unwrap()).unwrap();
-        mgr.persist(); // no-op without a path
-        assert!(mgr.state_path.is_none());
+        assert!(mgr.saver.is_none());
     }
 }
