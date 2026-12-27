@@ -260,6 +260,22 @@ pub(super) fn hold_session(
     );
 }
 
+/// The SM context `sm_ref` as the 201 of the SMF at `smf_port` leaves it, or without a record
+/// of its SMF.
+pub(super) fn record_session(
+    server: &mut NgapServer,
+    ue: u64,
+    psi: u8,
+    sm_ref: &str,
+    smf_port: Option<u16>,
+) {
+    record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1);
+    server.sm_context_refs.insert((ue, psi), sm_ref.to_string());
+    let authority = smf_port.map(|port| format!("127.0.0.1:{port}"));
+    server.record_session_smf((ue, psi), authority.as_deref(), None, false, None, None);
+    server.sync_session_smf((ue, psi));
+}
+
 /// One PDU SESSION RESOURCE SETUP REQUEST item: PSI, S-NSSAI (SST, SD), transfer.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SetupItem {

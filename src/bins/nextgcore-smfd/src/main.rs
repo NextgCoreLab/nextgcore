@@ -11034,9 +11034,10 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
 /// session) left one serving-SMF registration and SDM subscription per session at the
 /// UDM.
 fn release_sm_context_locally(sm_context_ref: &str) -> Option<String> {
+    let is_announced = moved_to_5gs::is_announced(sm_context_ref);
     let binding = take_sm_context(sm_context_ref)??;
     let status_uri = binding.sm_context_status_uri.clone();
-    spawn_release_side_effects(sm_context_ref, binding);
+    spawn_release_side_effects(sm_context_ref, binding, is_announced);
     status_uri
 }
 
@@ -11453,13 +11454,9 @@ fn udm_release_permits() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
 /// Run [`release_side_effects`] in its own task, marked in flight. The UDM cleanup
 /// runs first, under its own bound [`UDM_RELEASE_FANOUT`] and outside the fan-out
 /// bound (#912 review N1): a create for the same PSI may be waiting on it, and it
-/// must not queue behind other releases' EASDF and AMF work.
-fn spawn_release_side_effects(sm_context_ref: &str, binding: context::PolicyBinding) {
-    spawn_release_side_effects_with(sm_context_ref, binding, true);
-}
-
-/// [`spawn_release_side_effects`], announcing PDU_SES_REL only when `announce`.
-fn spawn_release_side_effects_with(
+/// must not queue behind other releases' EASDF and AMF work. PDU_SES_REL is announced only
+/// when `announce`.
+fn spawn_release_side_effects(
     sm_context_ref: &str,
     binding: context::PolicyBinding,
     announce: bool,
@@ -11600,7 +11597,7 @@ fn spawn_create_udm_rollback(supi: &str, psi: u8, sdm_subscription: Option<udm::
 async fn rollback_established_create(sm_context_ref: &str) {
     release_user_plane(sm_context_ref).await;
     if let Some(Some(binding)) = take_sm_context(sm_context_ref) {
-        spawn_release_side_effects_with(sm_context_ref, binding, false);
+        spawn_release_side_effects(sm_context_ref, binding, false);
     }
 }
 
@@ -14165,6 +14162,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
         let ue_ip = ue_address_for(sm_context_ref);
         (seid, n4_release::Deletion::begin(smf_n4_seid, seid, ue_ip))
     });
+    let is_announced = moved_to_5gs::is_announced(sm_context_ref);
     let Some(binding) = take_sm_context(sm_context_ref) else {
         log::warn!("SM Context Release ref={sm_context_ref}: already released by another path");
         return SbiResponse::with_status(204);
@@ -14265,7 +14263,7 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
             // The AMF may have given this EBI to the new session of the same ID.
             binding.mapped_eps_bearer_id = None;
         }
-        release_side_effects(sm_context_ref, &binding, true).await;
+        release_side_effects(sm_context_ref, &binding, is_announced).await;
     }
 
     SbiResponse::with_status(204)
@@ -24754,7 +24752,7 @@ mod tests {
         let spawners: [fn(); 9] = [
             || {
                 let binding = context::PolicyBinding::snapshot_default();
-                spawn_release_side_effects("cut-off", binding)
+                spawn_release_side_effects("cut-off", binding, true)
             },
             || spawn_create_udm_rollback("imsi-001010000009122", 5, None),
             || spawn_abandoned_create_release("cut-off".into()),
@@ -44632,7 +44630,7 @@ mod tests {
         assert!(qos_mon::active_on(&reference));
         cancel_gsm_timer(&reference, timer::SmfTimerId::T3591);
         let binding = lookup_policy_binding(&reference).unwrap();
-        spawn_release_side_effects_with(&reference, binding, false);
+        spawn_release_side_effects(&reference, binding, false);
         assert!(!qos_mon::active_on(&reference), "forgotten at release");
         qos_mon::quiesce_for_test().await;
         cancel_gsm_timer_for_test(&reference);

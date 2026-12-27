@@ -323,7 +323,7 @@ async fn a_ue_with_emergency_services_is_handed_over_3521() {
 }
 
 /// An SMF with a PDN connection for each session.
-async fn retrieving_smf() -> (nextgcore_sbi::server::SbiServer, u16) {
+pub(super) async fn retrieving_smf() -> (nextgcore_sbi::server::SbiServer, u16) {
     use base64::Engine as _;
     use nextgcore_sbi::message::{SbiRequest, SbiResponse};
     use nextgcore_sbi::server::{SbiServer, SbiServerConfig};

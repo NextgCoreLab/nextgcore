@@ -381,11 +381,11 @@ pub struct TargetGnb {
 /// 7.3.1-2).
 #[derive(Debug, Clone)]
 pub struct InboundPdnConnection {
-    /// The IE **contents**, unaltered. This is what the SMF receives as `ueEpsPdnConnection`:
-    /// TS 29.502 §6.1.6.3.2 makes `EpsPdnCnxContainer` *"the UeEpsPdnConnection IE specified
-    /// in Table 7.3.1-2 ... of TS 29.274"*, so the MME's own bytes are forwarded rather than a
-    /// re-encoding the AMF could get subtly wrong.
-    pub contents: Vec<u8>,
+    /// The IE as it came from the MME, with the four octets of its header (TS 29.274 §8.2.1).
+    /// This is what the SMF receives as `ueEpsPdnConnection`: TS 29.502 §6.1.6.3.2 makes
+    /// `EpsPdnCnxContainer` *"the UeEpsPdnConnection IE specified in Table 7.3.1-2 ... of TS
+    /// 29.274"*.
+    pub ie: Vec<u8>,
     /// APN (mandatory), in dotted form.
     pub apn: String,
     /// Linked EPS Bearer ID (mandatory) — the default bearer.
@@ -515,9 +515,9 @@ pub fn parse_target_gnb(value: &[u8]) -> Result<TargetGnb, String> {
     })
 }
 
-/// Parse one PDN Connection IE's contents (Table 7.3.1-2).
-fn parse_inbound_pdn_connection(contents: &[u8]) -> Result<InboundPdnConnection, String> {
-    let pdn = Gtp2PdnConnectionIe::decode(&Bytes::copy_from_slice(contents))
+/// Parse one PDN Connection IE (Table 7.3.1-2).
+fn parse_inbound_pdn_connection(ie: &Gtp2Ie) -> Result<InboundPdnConnection, String> {
+    let pdn = Gtp2PdnConnectionIe::decode(&ie.value)
         .map_err(|e| format!("PDN Connection undecodable: {e}"))?;
     let apn_ie = pdn
         .apn()
@@ -541,8 +541,10 @@ fn parse_inbound_pdn_connection(contents: &[u8]) -> Result<InboundPdnConnection,
         .filter_map(|b| b.ebi().ok())
         .collect();
     let apn_ambr_kbps = pdn.apn_ambr().ok().map(|a| (a.uplink, a.downlink));
+    let mut whole = BytesMut::with_capacity(ie.encoded_len());
+    ie.encode(&mut whole);
     Ok(InboundPdnConnection {
-        contents: contents.to_vec(),
+        ie: whole.to_vec(),
         apn,
         linked_ebi,
         pgw_node_name,
@@ -602,7 +604,7 @@ pub fn parse_eps_to_5gs_forward_relocation_request(
             continue;
         }
         pdn_connections.push(
-            parse_inbound_pdn_connection(&ie.value)
+            parse_inbound_pdn_connection(ie)
                 .map_err(|e| RelocationRefusal::new(CAUSE_MANDATORY_IE_INCORRECT, e))?,
         );
     }

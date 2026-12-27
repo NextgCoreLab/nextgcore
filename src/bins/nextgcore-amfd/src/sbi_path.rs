@@ -7058,7 +7058,7 @@ pub struct EpsHandoverCreate {
     pub guami: Option<serde_json::Value>,
     /// `servingNetwork` as (mcc, mnc).
     pub serving_plmn: Option<(String, String)>,
-    /// `ueEpsPdnConnection` — the MME's PDN Connection IE contents.
+    /// `ueEpsPdnConnection` — the MME's PDN Connection IE, with its header.
     pub ue_eps_pdn_connection: Vec<u8>,
     /// `targetId` — TS 29.571 `NgRanTargetId` (step 4: *"Target ID corresponds to Target ID
     /// provided by the MME"*).

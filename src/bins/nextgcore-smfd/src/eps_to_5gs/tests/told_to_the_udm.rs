@@ -30,8 +30,8 @@ fn sm_data(downlink: &str) -> Value {
     json!([{ "singleNssai": name, "dnnConfigurations": { "*": config } }])
 }
 
-struct Move {
-    reference: String,
+pub(super) struct Move {
+    pub(super) reference: String,
     seen: Seen,
     downlink: Arc<Mutex<&'static str>>,
     udm: SbiServer,
@@ -42,7 +42,7 @@ struct Move {
 
 /// A session of EPS whose move to 5GS is prepared. The UDM answers `answer`, or takes what it
 /// gets where that is `None`.
-async fn eps_move_to_udm(
+pub(super) async fn eps_move_to_udm(
     _held: &AmbientRestore<'_>,
     answer: impl Fn(&str) -> Option<SbiResponse> + Send + Sync + 'static,
 ) -> Move {
@@ -113,14 +113,14 @@ impl Move {
         crate::lookup_policy_binding(&self.reference).expect("the session")
     }
 
-    async fn end(self) {
+    pub(super) async fn end(self) {
         self.s5.close();
         self.udm.stop().await.expect("stop");
         drop(self.upf);
     }
 }
 
-async fn settled() {
+pub(super) async fn settled() {
     crate::drain_release_side_effects(Duration::from_secs(20)).await;
 }
 

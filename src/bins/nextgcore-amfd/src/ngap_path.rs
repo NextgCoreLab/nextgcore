@@ -14262,7 +14262,7 @@ impl NgapServer {
                         .sm_context_smfs
                         .get(&(owner, sess.psi))
                         .cloned()
-                        .or_else(|| transferred_smf(sess));
+                        .or_else(|| named_smf(sess));
                     Some((sess.psi, sm_ref, smf))
                 })
                 .collect()
@@ -25261,7 +25261,7 @@ impl NgapServer {
 
     /// The SMF recorded for UE `amf_ue_ngap_id`'s PSI `psi` SM context: the one that
     /// answered its Create (#669), else, #2385, the one a UE context transfer named
-    /// ([`transferred_smf`]). Takes the context lock: not for a caller holding it.
+    /// ([`named_smf`]). Takes the context lock: not for a caller holding it.
     fn recorded_smf(&self, amf_ue_ngap_id: u64, psi: u8) -> Option<SessionSmf> {
         if let Some(smf) = self.sm_context_smfs.get(&(amf_ue_ngap_id, psi)) {
             return Some(smf.clone());
@@ -25275,7 +25275,7 @@ impl NgapServer {
         guard
             .sess_find_by_psi(amf_ue_id, psi)
             .as_ref()
-            .and_then(transferred_smf)
+            .and_then(named_smf)
     }
 
     /// #2385: keep UE `key.0`'s PSI `key.1` session record in step with its SMF, for a
@@ -27961,10 +27961,10 @@ pub(crate) fn note_session_smf(sess: &mut crate::context::AmfSess, smf: &Session
     sess.smf_binding = smf.binding.clone();
 }
 
-/// #2385: the SMF a UE context transfer named for `sess` (TS 29.518 Table
-/// 6.1.6.2.19-1): its `smContextRef` resource URI, `hsmfId` and `smfBindingInfo`.
-/// `None` for a bare reference, as an AMF before #2385 sends.
-fn transferred_smf(sess: &crate::context::AmfSess) -> Option<SessionSmf> {
+/// #2385: the SMF that `sess` names: the one [`note_session_smf`] recorded, or that a UE
+/// context transfer gave (TS 29.518 Table 6.1.6.2.19-1: its `smContextRef` resource URI,
+/// `hsmfId` and `smfBindingInfo`). `None` for a bare reference, as an AMF before #2385 sends.
+pub(crate) fn named_smf(sess: &crate::context::AmfSess) -> Option<SessionSmf> {
     SessionSmf::of_transferred(
         sess.sm_context_resource_uri.as_deref()?,
         sess.sm_context_ref.as_deref()?,
@@ -29743,6 +29743,7 @@ mod tests {
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
     pub(super) mod mobility_restriction_tests;
+    mod move_to_eps_tests;
     mod n2_dtls_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
@@ -55740,6 +55741,13 @@ mod eps_to_5gs_tests {
         v.to_vec()
     }
 
+    /// The whole IE: type 109, the length, instance 0 and the contents (TS 29.274 §8.2.1).
+    fn pdn_connection_ie() -> Vec<u8> {
+        let contents = pdn_connection_contents();
+        let header = [109, 0, contents.len() as u8, 0];
+        [&header[..], &contents].concat()
+    }
+
     /// A Figure 8.38-5 MM Context: KSI 3, EIA2/EEA1, K_ASME, NH with NCC 2.
     fn mm_context_contents() -> Vec<u8> {
         let mut v = vec![(4 << 5) | 0x10 | 0x03, 0x00, (2 << 4) | 1];
@@ -56027,8 +56035,8 @@ mod eps_to_5gs_tests {
                         .expect("ueEpsPdnConnection")
                 )
                 .unwrap(),
-            pdn_connection_contents(),
-            "the SMF receives the MME's PDN Connection IE byte for byte"
+            pdn_connection_ie(),
+            "the SMF receives the MME's PDN Connection IE, header included (#3508)"
         );
         assert_eq!(body["hoState"], "PREPARING");
         assert_eq!(body["supi"], "imsi-001010000004180");
