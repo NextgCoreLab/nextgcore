@@ -645,6 +645,16 @@ pub fn build_s5c_create_session_request(
         msg.add_ie(paa.to_ie(0));
     }
 
+    // Indication (C): the MME's Dual Address Bearer Flag (#3542). Without it the PGW gives an
+    // IPv4v6 request one IP version.
+    if sess.dual_address_bearer {
+        let indication = Gtp2IndicationIe {
+            daf: true,
+            ..Default::default()
+        };
+        msg.add_ie(indication.to_ie(0));
+    }
+
     // APN-AMBR (C, instance 0)
     let mut ambr_buf = bytes::BytesMut::new();
     Gtp2AmbrIe::new(sess.ambr_ul, sess.ambr_dl).encode(&mut ambr_buf, 0);
@@ -1228,6 +1238,22 @@ mod tests {
         assert_eq!(qos.pl, 8);
         let s5u = bc.fteid(2).unwrap().unwrap();
         assert_eq!(s5u.interface_type, f_teid_interface::S5_S8_SGW_GTP_U);
+    }
+
+    /// #3542, TS 29.274 Table 7.2.1-1: the Dual Address Bearer Flag is on S5/S8 when the MME
+    /// set it. The IE is left out when no flag in it is set.
+    #[test]
+    fn the_dual_address_bearer_flag_goes_on_s5_3542() {
+        let ambient = crate::pfcp_path::process_state_test_guard_blocking();
+        let (_, mut sess) = provision(&ambient, &[0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x17]);
+        let flag_of = |sess: &SgwcSess| {
+            let decoded = round_trip(&build_s5c_create_session_request(sess, 14).unwrap());
+            let ie = decoded.get_ie(Gtp2IeType::Indication as u8, 0)?;
+            Some(Gtp2IndicationIe::decode(&ie.value).unwrap().daf)
+        };
+        assert_eq!(flag_of(&sess), None);
+        sess.dual_address_bearer = true;
+        assert_eq!(flag_of(&sess), Some(true));
     }
 
     /// #491, TS 29.274 Table 7.2.1-1: the S5/S8 Create Session Request carries a

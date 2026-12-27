@@ -1867,6 +1867,7 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
         );
     }
     sess.requested_paa = parsed.paa.clone();
+    sess.dual_address_bearer = parsed.indication.as_ref().is_some_and(|i| i.daf);
     if let Some(ref ambr) = parsed.ambr {
         sess.ambr_ul = ambr.uplink;
         sess.ambr_dl = ambr.downlink;
@@ -1879,6 +1880,7 @@ fn dispatch_create_session_request(server: &GtpcServer, msg: &Gtp2Message, peer:
     let applied = ctx.sess_modify(sess.id, |s| {
         s.paa.pdn_type = sess.paa.pdn_type;
         s.requested_paa = sess.requested_paa.clone();
+        s.dual_address_bearer = sess.dual_address_bearer;
         s.ambr_ul = sess.ambr_ul;
         s.ambr_dl = sess.ambr_dl;
         s.serving_network = sess.serving_network.clone();
@@ -7106,6 +7108,45 @@ mod tests {
         .unwrap();
         let (third, _) = next_csr(&pgw);
         assert_eq!(recovery(&third), None, "the PGW has it");
+        sgwc_self().set_pgw_s5c_peer(None);
+        server.close();
+    }
+
+    /// #3542: the MME's Dual Address Bearer Flag reaches the PGW, and only when it was set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_dual_address_bearer_flag_reaches_the_pgw_3542() {
+        use nextgcore_gtp::v2::Gtp2IndicationIe;
+        let ambient = crate::pfcp_path::process_state_test_guard().await;
+        let _sgwu = stand_in_sgwu(
+            &ambient,
+            crate::sxa_handler::pfcp_cause::REQUEST_ACCEPTED,
+            Duration::ZERO,
+        )
+        .await;
+        let pgw = with_stand_in_pgw().await;
+        let server = test_server(&ambient, 1000, 1);
+        set_s11_server(server.clone());
+        let sock = client();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        for (n, daf) in [(0u8, true), (1, false)] {
+            let imsi = [0x31, 0x31, 0x31, 0x31, 0x31, 0x35, 0x42 + n];
+            let mut request = csr(0x3542 + u32::from(n), &imsi);
+            let indication = Gtp2IndicationIe {
+                daf,
+                crsi: true,
+                ..Default::default()
+            };
+            request.add_ie(indication.to_ie(0));
+            sock.send_to(&request.encode(), server.local_addr())
+                .unwrap();
+            recv_s11(&sock).await.expect("create session response");
+        }
+        let at_pgw = pgw_wait(&pgw, Gtp2MessageType::CreateSessionRequest, 2).await;
+        let flags = at_pgw.iter().map(|m| {
+            let ie = m.get_ie(Gtp2IeType::Indication as u8, 0)?;
+            Some(Gtp2IndicationIe::decode(&ie.value).unwrap().daf)
+        });
+        assert_eq!(flags.collect::<Vec<_>>(), [Some(true), None]);
         sgwc_self().set_pgw_s5c_peer(None);
         server.close();
     }
