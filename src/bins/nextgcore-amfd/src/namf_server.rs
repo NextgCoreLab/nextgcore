@@ -3086,6 +3086,11 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
     let Some(subscription) = body.get("subscription") else {
         return mandatory_ie_missing("subscription");
     };
+    let is_restored = match body.get("udrRestartInd") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(is_restored)) => *is_restored,
+        Some(_) => return optional_ie_incorrect("udrRestartInd", "not a boolean"),
+    };
 
     // Mandatory attributes per TS 29.518 Table 6.2.6.2.3-1
     let Some(notify_uri) = subscription.get("eventNotifyUri").and_then(Value::as_str) else {
@@ -3270,6 +3275,28 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         location_filters: events.location_filters,
     };
 
+    if is_restored {
+        let (kept, replaced) = {
+            let Ok(guard) = ctx.read() else {
+                return send_error(500, "Internal Server Error", "context lock poisoned", None);
+            };
+            guard.event_subscriptions_remove_expired();
+            guard.event_subscription_of_restored(&sub)
+        };
+        for id in &replaced {
+            log::info!("Event subscription {id} is replaced: its consumer restored it");
+            cancel_periodic_location_reports(id);
+        }
+        // It has made its first reports.
+        if let Some(kept) = kept {
+            log::info!(
+                "Event subscription {} is kept: its consumer restored it",
+                kept.subscription_id
+            );
+            return event_subscription_created(&kept, &[]);
+        }
+    }
+
     let mut sub = sub;
     let mut first = first_reports(&mut sub, &events.immediate_types);
 
@@ -3300,12 +3327,18 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         notify_uri = nextgcore_sbi::log_redact::redact_last_segment(notify_uri)
     );
 
+    event_subscription_created(&sub, &first.in_answer)
+}
+
+/// The answer to the subscribe that made `sub`, with its immediate `reports`.
+fn event_subscription_created(sub: &EventSubscription, reports: &[Value]) -> SbiResponse {
+    let subscription_id = &sub.subscription_id;
     let mut response_body = json!({
-        "subscription": subscription_echo_json(&sub),
+        "subscription": subscription_echo_json(sub),
         "subscriptionId": subscription_id,
     });
-    if !first.in_answer.is_empty() {
-        response_body["reportList"] = json!(first.in_answer);
+    if !reports.is_empty() {
+        response_body["reportList"] = json!(reports);
     }
 
     let location = format!("/namf-evts/v1/subscriptions/{subscription_id}");
@@ -21772,6 +21805,120 @@ mod subscription_owner_tests_1865 {
         let owner_delete = as_token(SbiRequest::delete(uri.clone()), &OWNER.to_uppercase());
         assert_eq!(namf_request_handler(owner_delete).await.status, 204);
         assert_eq!(stored(), None);
+    }
+
+    /// #3628, TS 29.518 §5.3.2.2.2: a consumer that restores its subscription with
+    /// `udrRestartInd` gets the one that is here, and no second one is made. One that asks for
+    /// something else replaces it. Only the consumer's own one with the same callback about the
+    /// same UEs is meant, and nothing changes without the indication.
+    #[tokio::test]
+    async fn a_restored_subscription_is_not_made_twice_3628() {
+        let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
+        amf_context_init(64, 1024, 4096);
+        let supi = "imsi-001010000362801";
+        let wanted = |change: Value| {
+            let mut body = serde_json::json!({
+                "eventList": [{"type": "CONNECTIVITY_STATE_REPORT"}],
+                "eventNotifyUri": "http://127.0.0.1:9/notify-3628",
+                "notifyCorrelationId": "c-3628",
+                "nfId": OWNER,
+                "supi": supi,
+                "options": {
+                    "trigger": "PERIODIC", "repPeriod": 3600, "maxReports": 9, "expiry": "2099-01-01T00:00:00Z",
+                },
+            });
+            for (name, value) in change.as_object().expect("an object") {
+                body[name] = value.clone();
+            }
+            body
+        };
+        let subscribe = |subscription: Value, restored: Value, who: &'static str| async move {
+            let body = serde_json::json!({
+                "subscription": subscription, "udrRestartInd": restored,
+            });
+            let request = SbiRequest::post("/namf-evts/v1/subscriptions").with_json_body(&body);
+            namf_request_handler(as_cert(request.unwrap(), who)).await
+        };
+        let made = |resp: SbiResponse| {
+            assert_eq!(resp.status, 201, "{:?}", resp.http.content);
+            let id = body(&resp)["subscriptionId"].as_str().unwrap().to_string();
+            let location = resp.http.get_header("location").cloned();
+            let expected = format!("/namf-evts/v1/subscriptions/{id}");
+            assert_eq!(location, Some(expected));
+            super::EventSubscriptionGuard::id(id)
+        };
+        let find = |id: &str| amf_self().read().unwrap().event_subscription_find(id);
+        let yes = serde_json::json!(true);
+
+        // Of one that is not here a new one is made.
+        let first = made(subscribe(wanted(json!({})), yes.clone(), OWNER).await);
+        let first = first.subscription_id();
+        let _others = [
+            made(subscribe(wanted(json!({})), yes.clone(), OTHER).await),
+            made(
+                subscribe(
+                    wanted(json!({ "notifyCorrelationId": "x" })),
+                    yes.clone(),
+                    OWNER,
+                )
+                .await,
+            ),
+            made(subscribe(wanted(json!({ "supi": "imsi-1" })), yes.clone(), OWNER).await),
+            made(
+                subscribe(
+                    wanted(json!({ "eventNotifyUri": "http://h/x" })),
+                    yes.clone(),
+                    OWNER,
+                )
+                .await,
+            ),
+            made(subscribe(wanted(json!({})), json!(false), OWNER).await),
+        ];
+        for other in &_others {
+            assert_ne!(other.subscription_id(), first);
+            assert!(find(other.subscription_id()).is_some());
+        }
+        // That last one has the same callback: it goes, so that the first one is alone.
+        amf_self()
+            .read()
+            .unwrap()
+            .event_subscription_remove(_others[4].subscription_id());
+
+        // It is kept, with the reports that were made, and has the new expiry.
+        let claimed = amf_self().read().unwrap().event_subscription_claim_report(
+            first,
+            Some(9),
+            "CONNECTIVITY_STATE_REPORT",
+            supi,
+        );
+        assert_eq!(
+            claimed,
+            crate::context::ReportClaim::Granted { ended: false }
+        );
+        let again = wanted(json!({ "options": {
+            "trigger": "PERIODIC", "repPeriod": 3600, "maxReports": 9, "expiry": "2098-01-01T00:00:00Z",
+        }}));
+        let resp = subscribe(again, yes.clone(), OWNER).await;
+        assert!(body(&resp).get("reportList").is_none());
+        assert_eq!(body(&resp)["subscriptionId"], first);
+        let kept = find(first).expect("it is kept");
+        let expiry = super::rfc3339_to_system_time("2098-01-01T00:00:00Z");
+        assert_eq!((kept.expiry, kept.reports_made.len()), (expiry, 1));
+        assert!(super::periodic_location_timer_running(first));
+
+        // Another event: the old one and its timer end.
+        let changed = json!({ "eventList": [{"type": "REGISTRATION_STATE_REPORT"}] });
+        let second = made(subscribe(wanted(changed), yes, OWNER).await);
+        assert_ne!(second.subscription_id(), first);
+        assert!(find(first).is_none());
+        assert!(!super::periodic_location_timer_running(first));
+        for other in &_others[..4] {
+            assert!(find(other.subscription_id()).is_some());
+        }
+
+        let refused = subscribe(wanted(json!({})), json!("true"), OWNER).await;
+        assert_eq!(refused.status, 400);
+        assert_eq!(body(&refused)["cause"], "OPTIONAL_IE_INCORRECT");
     }
 
     /// REVERT-VERIFIED: with the read, replace or delete check removed, the

@@ -360,6 +360,7 @@ pub fn apply_sbi_security_policy(
     nrf_uri: &str,
 ) -> SbiResult<crate::server::SbiServerConfig> {
     crate::scp::check_configured().map_err(SbiError::ServerError)?;
+    crate::other_nrfs::check_configured().map_err(SbiError::ServerError)?;
     crate::delegated::check_configured(nf_type).map_err(SbiError::ServerError)?;
     if profile == SbiProfile::Dev {
         log::warn!(

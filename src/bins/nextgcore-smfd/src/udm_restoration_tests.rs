@@ -783,6 +783,161 @@ fn the_counts_are_metrics_3567() {
     assert!(crate::render_metrics().contains("smf_udm_restoration_waiting_sessions"));
 }
 
+/// #3628: the sessions of a UE that its AMF registered again go before the others, whichever
+/// session of the UE the AMF names, and also before the run starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sessions_of_a_ue_that_the_amf_restored_go_first_3628() {
+    let held = PROCESS_STATE_TEST_LOCK.lock().await;
+    let ambient = AmbientRestore::new(&held);
+    let rig = rig(&ambient, |_| None).await;
+    let restoration = UdmRestoration::new(Pace {
+        starts_within: Duration::from_secs(1_000_000),
+        ..Pace::default()
+    });
+    let of: Vec<String> = (1..=5).map(add).collect();
+    // The third one is another session of the UE of the second one, and the fifth one lost
+    // nothing.
+    change(&of[2], |b| {
+        (b.supi, b.psi) = (supi(2), PSI + 1);
+    });
+    change(&of[4], |b| b.sst = 2);
+    let lost = json!({ "sNssaiList": [{ "sst": 1, "sd": "010203" }] });
+    restoration.take_in(&loss(lost)).await;
+    assert_eq!(restoration.counts().waiting, 4);
+    for ignored in [&of[4], "no-session"] {
+        assert!(!restoration.amf_resynched(ignored), "{ignored}");
+    }
+    assert!(restoration.amf_resynched(&of[1]));
+    for _ in 0..500 {
+        if restoration.counts().waiting == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // None of the others follows.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let counts = restoration.counts();
+    assert_eq!((counts.waiting, counts.restored), (2, 2));
+    let sent = rig.sent();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(sent.iter().all(|what| what.contains(&supi(2))), "{sent:?}");
+    // It has nothing to restore any more.
+    assert!(!restoration.amf_resynched(&of[1]));
+    rig.udm.stop().await.expect("stop");
+}
+
+/// #3628, TS 29.502 §5.2.2.3.29: the update of the AMF restores a session that waits, and is
+/// ignored when none does. Without the indication nothing has another turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_says_that_the_amf_restored_the_ue_3628() {
+    let held = PROCESS_STATE_TEST_LOCK.lock().await;
+    let ambient = AmbientRestore::new(&held);
+    let refuses = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let refuse = Arc::clone(&refuses);
+    let rig = rig(&ambient, move |_| {
+        let refused = || crate::problem_response(404, "USER_NOT_FOUND", "not known now");
+        refuse.load(Ordering::Relaxed).then(refused)
+    })
+    .await;
+    let of = [add(1), add(2)];
+    let update = |of: &str, body: Value| {
+        let mut request = SbiRequest::post(format!("/nsmf-pdusession/v1/sm-contexts/{of}/modify"));
+        request.http.content = Some(body.to_string());
+        let of = of.to_string();
+        async move { crate::handle_sm_context_update(&of, &request).await }
+    };
+    let resynched = json!({ "amfResynchedInd": true });
+    // Nothing waits.
+    let answer = update(&of[0], resynched.clone()).await;
+    assert_eq!((answer.status, answer.http.content), (204, None));
+    assert_eq!(lock(&rig.seen).len(), 0);
+
+    RESTORATION.begin(loss(json!({ "supiRanges": supis_of(1) })));
+    let tries = |n: usize| {
+        let seen = Arc::clone(&rig.seen);
+        async move {
+            let start = std::time::Instant::now();
+            while lock(&seen).len() < n {
+                assert!(start.elapsed() < Duration::from_secs(20), "{n}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            start.elapsed()
+        }
+    };
+    // The third try is two seconds after the second one.
+    tries(2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(update(&of[0], json!({})).await.status, 200);
+    for other in [
+        json!({ "amfResynchedInd": false }),
+        json!({ "amfResynchedInd": "true" }),
+    ] {
+        assert_eq!(update(&of[0], other).await.status, 204);
+    }
+    assert_eq!(update(&of[1], resynched.clone()).await.status, 204);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(lock(&rig.seen).len(), 2);
+    refuses.store(false, Ordering::Relaxed);
+    assert_eq!(update(&of[0], resynched).await.status, 204);
+    let took = tries(4).await;
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    settle(&RESTORATION, &rig.seen).await;
+    let sent = rig.sent();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[1..], [put(1, SINCE), put(1, SINCE), put(1, SINCE)]);
+    rig.udm.stop().await.expect("stop");
+}
+
+fn supis_of(n: u64) -> Value {
+    let digits = supi(n)["imsi-".len()..].to_string();
+    json!([{ "start": digits, "end": digits }])
+}
+
+/// #3628: AMF-RESYNCHED is feature 39 of Nsmf_PDUSession (TS 29.502 Table 6.1.8-1). It is
+/// answered to an AMF that has it, also to one that takes the UE over.
+#[tokio::test]
+async fn the_feature_is_negotiated_3628() {
+    let common = |asked: Value| common_features(&json!({ "supportedFeatures": asked }));
+    for asked in ["4000000000", "7fffffffff", "C000000001"] {
+        assert_eq!(common(asked.into()).as_deref(), Some("4000000000"));
+    }
+    for asked in [
+        json!("3FFFFFFFFF"),
+        json!("8000000000"),
+        json!(""),
+        json!(39),
+    ] {
+        assert_eq!(common(asked.clone()), None, "{asked}");
+    }
+    assert_eq!(common_features(&json!({})), None);
+
+    let held = PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = AmbientRestore::new(&held);
+    smf_context_init(64, 256, 512);
+    let _seeded = SeededState::track();
+    let of = add(1);
+    for (features, status, answered) in [
+        (Some("4000000000"), 200, json!("4000000000")),
+        (Some("1"), 204, Value::Null),
+        (None, 204, Value::Null),
+    ] {
+        let mut body = json!({
+            "servingNfId": "amf-3628",
+            "smContextStatusUri": "http://127.0.0.1:9/namf-callback/v1/sm-context-status/1",
+        });
+        if let Some(features) = features {
+            body["supportedFeatures"] = features.into();
+        }
+        let mut request = SbiRequest::post(format!("/nsmf-pdusession/v1/sm-contexts/{of}/modify"));
+        request.http.content = Some(body.to_string());
+        let answer = crate::handle_sm_context_update(&of, &request).await;
+        assert_eq!(answer.status, status);
+        let body = answer.http.content.unwrap_or_default();
+        let body: Value = serde_json::from_str(&body).unwrap_or_default();
+        assert_eq!(body["supportedFeatures"], answered);
+    }
+}
+
 /// The UDMs that the NRF of a process lists: that needs a process of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_group_waits_for_its_own_udms_3567() {

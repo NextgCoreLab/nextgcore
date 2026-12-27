@@ -272,7 +272,7 @@ pub(super) fn record_session(
     record_amf_session(ue, psi, sm_ref, SLICE.0, SLICE.1);
     server.sm_context_refs.insert((ue, psi), sm_ref.to_string());
     let authority = smf_port.map(|port| format!("127.0.0.1:{port}"));
-    server.record_session_smf((ue, psi), authority.as_deref(), None, false, None, None);
+    server.record_session_smf((ue, psi), authority.as_deref(), SessionSmf::default());
     server.sync_session_smf((ue, psi));
 }
 
@@ -1940,7 +1940,10 @@ pub(super) async fn scripted_create_smf(
                     return SResp::with_status(*status)
                         .with_body(error.to_string(), "application/json");
                 }
+                let asked = req.http.content.as_deref().unwrap_or_default();
+                let asked: serde_json::Value = serde_json::from_str(asked).unwrap_or_default();
                 let body = serde_json::json!({
+                    "supportedFeatures": asked["supportedFeatures"],
                     "smContextRef": "est-1101",
                     "n1SmMsg": base64::engine::general_purpose::STANDARD
                         .encode([0x2E, 0x05, 0x01, 0xC2]),
@@ -2239,6 +2242,7 @@ async fn the_session_records_the_smf_instance_that_created_it_2309() {
             endpoint: ("127.0.0.1".to_string(), port),
             instance: Some("smf-2309-creator".to_string()),
             shared: false,
+            amf_resynched: true,
             ..Default::default()
         }),
         "the SMF instance is recorded"
@@ -8669,6 +8673,7 @@ async fn a_session_created_at_a_shared_endpoint_is_marked_shared_2309() {
             endpoint: ("127.0.0.1".to_string(), port),
             instance: None,
             shared: true,
+            amf_resynched: true,
             ..Default::default()
         }),
         "marked shared"

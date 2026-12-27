@@ -532,6 +532,7 @@ pub(crate) fn eps_ho_session_smf(
         shared: created.smf_shared,
         api_root: created.api_root.clone(),
         binding: created.binding.clone(),
+        amf_resynched: created.amf_resynched,
     }
     .session_target()
 }

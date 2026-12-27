@@ -498,6 +498,7 @@ The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` 
 - **A session that ends meanwhile** is deregistered again if the UDM may have got it. This is a [release cleanup](#release-cleanup-reconciler-1875).
 - **Which sessions are affected:** all identifiers of the notification apply together. The SMF compares the SUPI, the GPSI and the home PLMN of the UE, and the slice and DNN of the session. It does not know the Reset-ID and the UDM group of a UE, so with `resetIds`, `udmGroupId` or `anyUeInd` each session matches; the log says so.
 - **Sessions from before the update** to this release are not restored: their state file does not say what the UDM has. The same is true for a session whose registration the UDM did not take when it was established.
+- **The AMF can say that it restored a UE** (TS 23.527 §6.7.4, #3628), with `amfResynchedInd` in an update of an SM context. The sessions of this UE that wait then have their turn before the others, and do not wait for the random start of the run. `per_second`, `at_once` and the pause of a UDM that does not answer hold for them too. When no session of the UE waits, the SMF ignores it.
 - The sessions that wait are not stored. After a restart of the SMF they are not restored until the next notification.
 - The SMF has this only with the UDM interaction on. It is notified at `/nsmf-callback/v1/data-restoration-notify/{token}`, which is in its NRF profile. Without an access token it takes the notification only from a UDM, by its client certificate and the NRF.
 

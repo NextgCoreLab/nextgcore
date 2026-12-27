@@ -424,6 +424,82 @@ async fn the_ngap_task_registers_the_active_ues_3567() {
     rig.udm.stop().await.expect("stop");
 }
 
+/// #3628, TS 23.527 §6.7.4: the SMFs of a UE that was restored are told of it, once and only
+/// if they have the feature. Those of a UE that the UDM refuses are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_smfs_of_a_restored_ue_are_told_3628() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
+    // The UDM of the rig is the SMF too.
+    let rig = rig(|_, what| {
+        what.contains(&supi(3)).then(|| {
+            let problem = json!({ "cause": "INVALID_GUAMI" });
+            SbiResponse::with_status(403)
+                .with_json_body(&problem)
+                .unwrap()
+        })
+    })
+    .await;
+    let mut server = test_ngap_server().await;
+    server.udm_override = rig.at.clone();
+    server.udm_restoration = Arc::clone(&rig.restoration);
+    server.ue_auth_state = Arc::clone(&rig.store);
+    for (n, psi, amf_resynched) in [
+        (1, 5, true),
+        (1, 6, true),
+        (1, 7, false),
+        (2, 5, true),
+        (3, 5, true),
+    ] {
+        let smf = SessionSmf {
+            endpoint: rig.at.clone().unwrap(),
+            amf_resynched,
+            ..Default::default()
+        };
+        server
+            .sm_context_refs
+            .insert((n, psi), format!("s{n}{psi}"));
+        server.sm_context_smfs.insert((n, psi), smf);
+    }
+    let told = |rig: &Rig| {
+        let seen = std::mem::take(&mut *rig.seen.lock().unwrap());
+        let mut told: Vec<String> = seen
+            .iter()
+            .filter(|(what, _)| what.contains("/sm-contexts/"))
+            .map(|(what, body)| {
+                assert_eq!(*body, json!({ "amfResynchedInd": true }));
+                what.clone()
+            })
+            .collect();
+        told.sort();
+        told
+    };
+    let look = |server: &mut NgapServer| {
+        server.udm_restoration_looked = std::time::Instant::now() - Duration::from_secs(2);
+        server.register_active_ues_at_the_udm();
+    };
+    // Nobody is restored.
+    rig.add(ue(1));
+    look(&mut server);
+    rig.settle().await;
+    assert_eq!(told(&rig), [""; 0]);
+
+    // UE 2 has no data to restore, as it is not registered at the UDM.
+    let mut not_registered = ue(2);
+    not_registered.amf_ue.uecm_dereg_token = None;
+    rig.add(not_registered);
+    rig.add(ue(3));
+    rig.notify(json!({})).await;
+    assert_eq!(told(&rig), [""; 0], "the NGAP task did not look yet");
+    look(&mut server);
+    rig.settle().await;
+    let to = |of: &str| format!("POST /nsmf-pdusession/v1/sm-contexts/{of}/modify");
+    assert_eq!(told(&rig), [to("s15"), to("s16")]);
+    look(&mut server);
+    rig.settle().await;
+    assert_eq!(told(&rig), [""; 0], "once");
+    rig.udm.stop().await.expect("stop");
+}
+
 /// The UE leaves, or registers again, while its registration is given to the UDM. The UDM
 /// may have got the two in either order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

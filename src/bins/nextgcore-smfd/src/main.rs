@@ -8006,12 +8006,15 @@ async fn establish_sm_context(
     // (PDUSessionResourceSetupRequestTransfer) are carried as multipart/related
     // binary parts (5gnas + ngap) referenced by RefToBinaryData, per TS 29.502
     // §6.1.2.2.2 / §6.1.2.4.
-    let response_body = serde_json::json!({
+    let mut response_body = serde_json::json!({
         "smContextRef": sm_context_ref,
         "pduSessionId": pdu_session_id,
         "upCnxState": "ACTIVATING",
         "n2SmInfoType": "PDU_RES_SETUP_REQ"
     });
+    if let Some(features) = udm_restoration::common_features(&req_body) {
+        response_body["supportedFeatures"] = features.into();
+    }
 
     // #475: step 7's response for an EPS→5GS preparation is built by
     // `eps_to_5gs::handle_create`, which a PREPARING create with a PDN connection is routed
@@ -9795,6 +9798,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
     }
 
     let n2_sm_info_type = req_body["n2SmInfoType"].as_str().unwrap_or("");
+    let has_resynched = udm_restoration::amf_resynched(sm_context_ref, &req_body);
 
     // TS 23.502 §4.2.3.3 steps 3a and 3b: a message from an AMF while a paging is
     // waiting re-invokes its transfer toward that AMF: a new AMF (#1705), or any AMF
@@ -9837,19 +9841,26 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
     // inter-AMF change", with the new AMF's `smContextStatusUri`. The status
     // notifications, and the N1N2 transfers this SMF addresses at that URI's authority,
     // go to the new AMF from now on: the old one failed or handed the UE over.
+    let nothing_else = n2_sm_info_type.is_empty()
+        && req_body["upCnxState"].is_null()
+        && req_body["n1SmMsg"].is_null()
+        && req_body["hoState"].is_null()
+        && req_body["release"].is_null();
     if let (Some(serving), Some(status_uri)) = (
         req_body["servingNfId"].as_str(),
         req_body["smContextStatusUri"].as_str(),
     ) {
         record_serving_amf(sm_context_ref, serving, status_uri);
-        let nothing_else = n2_sm_info_type.is_empty()
-            && req_body["upCnxState"].is_null()
-            && req_body["n1SmMsg"].is_null()
-            && req_body["hoState"].is_null()
-            && req_body["release"].is_null();
         if nothing_else {
-            return SbiResponse::with_status(204);
+            let Some(features) = udm_restoration::common_features(&req_body) else {
+                return SbiResponse::with_status(204);
+            };
+            let body = serde_json::json!({ "supportedFeatures": features });
+            return SbiResponse::with_status(200).with_body(body.to_string(), "application/json");
         }
+    }
+    if has_resynched && nothing_else {
+        return SbiResponse::with_status(204);
     }
     if req_body["release"].as_bool() == Some(true) {
         return release_for_amf(sm_context_ref, req_body["cause"].as_str());
@@ -32465,7 +32476,12 @@ mod tests {
             gsm_build::message_type::PDU_SESSION_ESTABLISHMENT_REQUEST,
             &[0x91, 0x00],
         );
-        let resp = handle_sm_context_create(&create_request(supi, psi, &n1_msg)).await;
+        let mut request = create_request(supi, psi, &n1_msg);
+        let body = request.http.content.as_deref().expect("a body");
+        let mut body: serde_json::Value = serde_json::from_str(body).expect("JSON");
+        body["supportedFeatures"] = "4000000001".into();
+        request.http.content = Some(body.to_string());
+        let resp = handle_sm_context_create(&request).await;
         assert_eq!(
             resp.status, 201,
             "the stand-in UPF answers Session Establishment, so the create must succeed"
@@ -32483,6 +32499,8 @@ mod tests {
             .as_str()
             .expect("smContextRef is mandatory")
             .to_string();
+        // #3628: AMF-RESYNCHED is the one of the two features that this SMF has.
+        assert_eq!(root["supportedFeatures"], "4000000000");
 
         // (2) The session fill-in ran. Both values are read back off the
         // registered session, so they can only be there if the create wrote them
