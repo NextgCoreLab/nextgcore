@@ -1,9 +1,9 @@
-//! PDN connections with IPv6 that start in EPS (#3542), over the S5/S8 socket. The last test has
-//! a real UPF and packets.
+//! PDN connections with IPv6 that start in EPS (#3542), over the S5/S8 socket. The last two tests
+//! have a real UPF, one with packets.
 
 use super::ipv6_sessions::{
-    from_smf_rules, in_use, is_advertisement, shortages, tunnel_to, Configured, Gnb, RealUpf, BOTH,
-    EITHER, POOLS, V6_ONLY,
+    create, from_smf_rules, in_use, is_advertisement, shortages, tunnel_to, Configured, Gnb,
+    RealUpf, BOTH, EITHER, POOLS, V6_ONLY,
 };
 use super::iupf_e2e_tests::{bind_2152, has_net};
 use super::*;
@@ -358,7 +358,7 @@ async fn the_next_smf_deletes_the_pdn_connections_3542() {
         all.retain(|p| p.smf_seid == sess.smf_n4_seid);
         all
     };
-    assert_eq!(written(), [expected.clone()]);
+    assert_eq!(written(), std::slice::from_ref(&expected));
     // One that moves to 5GS has an SM context, which the file has.
     let of_context = |seids: Option<(u64, u64)>| {
         let ctx = smf_self();
@@ -547,6 +547,91 @@ async fn a_solicitation_is_answered_in_eps_through_a_real_upf_3542() {
 
         sgw.delete(teid_of(&answer)).await;
         assert_eq!((in_use(), real.tunnel.open_for_test().1), ((0, vec![]), 0));
+    }
+    drop(sgw);
+    real.stop().await;
+}
+
+/// With a real UPF: an SMF that is killed leaves its PDN connections there. The next one deletes
+/// them, with an association in which the UPF keeps its sessions and with one in which it does
+/// not. Until then nobody gets the address, and after that a new connection works with it.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_address_of_before_a_restart_works_again_3542() {
+    const TEST: &str = "the_address_of_before_a_restart_works_again_3542";
+    if ![41, 42, 43].into_iter().all(|net| has_net(net, TEST)) {
+        return;
+    }
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _n4 = pfcp_path::N4_TEST_LOCK.lock().await;
+    let _seeded = crate::context::SeededState::track();
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    std::env::remove_var("PCF_URI");
+    iupf::set(None);
+    let pools = "[{subnet: 10.61.0.0/29}, {subnet: '2001:db8:7::/48'}]";
+    let _config = Configured::new(pools, BOTH);
+    {
+        // One IPv4 address is left.
+        let ctx = smf_self();
+        let pool = &ctx.read().unwrap().ipv4_pool;
+        let all: Vec<_> = std::iter::from_fn(|| pool.allocate()).collect();
+        assert!(pool.release(all[0]));
+    }
+    let real = RealUpf::start().await;
+    let client = pfcp_path::n4_clients().remove(0);
+    let sgw = Sgw::new().await;
+    let at_upf = |sess: &context::SmfSess| {
+        let seid = sess.upf_n4_seid;
+        real.upf.dp.sessions.find_by_seid(seid).is_some()
+    };
+    let recorded = |sess: &context::SmfSess| n4_release::is_recorded(sess.smf_n4_seid);
+    for kept in [false, true] {
+        if kept {
+            // A PDU session, for which the SMF asks the UPF to keep its sessions.
+            let request = create("imsi-001010000035421", 5, Some(IPV6), "INITIAL_REQUEST");
+            assert_eq!(handle_sm_context_create(&request).await.status, 201);
+        }
+        let answer = sgw.create(0x73, IPV4V6, true, SGW_U, &[]).await;
+        let (old, got) = (session(&answer), accepted(&answer));
+        assert_eq!((got.cause, got.v4), (16, old.ipv4_addr), "{kept}");
+        wait_until(|| at_upf(&old)).await;
+
+        // The SMF is killed, and the next one reads the file.
+        {
+            let ctx = smf_self();
+            let ctx = ctx.read().unwrap();
+            let left = ctx.state_for_test()["pendingN4Deletions"].take();
+            let left: Vec<n4_release::Pending> = serde_json::from_value(left).unwrap();
+            assert_eq!(left.len(), 1);
+            ctx.sess_remove(old.id).unwrap();
+            assert!(ctx.ipv4_pool.take(old.ipv4_addr.unwrap()));
+            assert!(ctx.ipv6_pool.take(old.address().v6.unwrap()));
+            n4_release::restore(left, &ctx, |_| false);
+        }
+        let none_left = sgw.create(0x74, IPV4, false, SGW_U, &[]).await;
+        assert_eq!(cause(&none_left), 84, "the UPF still has it");
+        assert!(at_upf(&old) && recorded(&old));
+
+        client.associate().await.unwrap();
+        wait_until(|| !recorded(&old)).await;
+        assert!(!recorded(&old), "{kept}");
+        wait_until(|| !at_upf(&old)).await;
+        assert!(!at_upf(&old), "{kept}: deleted at the UPF");
+
+        let answer = sgw.create(0x74, IPV4, false, SGW_U, &[]).await;
+        let (new, got) = (session(&answer), accepted(&answer));
+        assert_eq!((got.cause, got.v4), (16, old.ipv4_addr), "{kept}");
+        wait_until(|| at_upf(&new)).await;
+        assert!(at_upf(&new));
+        sgw.delete(teid_of(&answer)).await;
+        // The tunnel is tried again in the new association.
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !real.tunnel.works(&client).await {
+            assert!(std::time::Instant::now() < end, "the UPF's tunnel works");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     drop(sgw);
     real.stop().await;
