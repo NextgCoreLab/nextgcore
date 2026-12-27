@@ -1333,7 +1333,7 @@ impl SmfSess {
         self.ipv4_addr = Some(addr);
     }
 
-    /// Set IPv6 prefix
+    /// The addresses of the UE.
     pub fn address(&self) -> SessionAddress {
         SessionAddress {
             v4: self.ipv4_addr,
@@ -1341,6 +1341,7 @@ impl SmfSess {
         }
     }
 
+    /// Set IPv6 prefix
     pub fn set_ipv6_prefix(&mut self, prefix_len: u8, addr: Ipv6Addr) {
         self.ipv6_prefix = Some((prefix_len, addr));
     }
