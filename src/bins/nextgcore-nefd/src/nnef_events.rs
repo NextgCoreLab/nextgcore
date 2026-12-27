@@ -932,25 +932,50 @@ pub(crate) fn notification(sub: &NefMonitoringSubscription, reports: &[&Value]) 
 /// The `UeMobilityInfo` of a location report. The SUPI is the one the consumer named, not
 /// the producer's. Without `appId` it holds for every application (§5.1.6.2.10).
 fn mobility(sub: &NefMonitoringSubscription, report: &Value, at: &str) -> Option<Value> {
-    let nr = report.get("location")?.get("nrLocation")?;
-    let tai = nr.get("tai")?;
-    // The consumer has TA level. `ncgi` is mandatory in `NrLocation`, so it is there, with
-    // no cell in it, and `ignoreNcgi` says so (TS 29.571 Table 5.4.4.9-1).
-    let mut location = json!({
-        "tai": tai,
-        "ncgi": { "plmnId": tai.get("plmnId")?, "nrCellId": "000000000" },
-        "ignoreNcgi": true,
-    });
-    for name in ["ageOfLocationInformation", "ueLocationTimestamp"] {
-        if let Some(value) = present(nr, name) {
-            location[name] = value.clone();
-        }
-    }
-    let ts = present(nr, "ueLocationTimestamp").and_then(Value::as_str);
+    let (location, ts) = tracking_area(report.get("location")?)?;
     Some(json!({
         "supi": supi_of(sub)?,
-        "ueTrajs": [{ "ts": ts.unwrap_or(at), "location": { "nrLocation": location } }],
+        "ueTrajs": [{ "ts": ts.unwrap_or(at), "location": location }],
     }))
+}
+
+/// The tracking area in a `UserLocation`, as a `UserLocation`, and since when it is known.
+/// The consumer has TA level. The cell is mandatory in an `NrLocation` and an
+/// `EutraLocation`, so it is there, with no cell in it, and `ignoreNcgi` or `ignoreEcgi` says
+/// so (TS 29.571 Tables 5.4.4.9-1 and 5.4.4.8-1, #3667).
+fn tracking_area(location: &Value) -> Option<(Value, Option<&str>)> {
+    let accesses = [
+        ("nrLocation", "ncgi", "nrCellId", "000000000", "ignoreNcgi"),
+        (
+            "eutraLocation",
+            "ecgi",
+            "eutraCellId",
+            "0000000",
+            "ignoreEcgi",
+        ),
+    ];
+    accesses
+        .iter()
+        .find_map(|(access, cell, id, none, ignore)| {
+            let of = present(location, access)?;
+            // Only an `EutraLocation` can have it.
+            if of.get("ignoreTai") == Some(&json!(true)) {
+                return None;
+            }
+            let tai = present(of, "tai")?;
+            let mut area = json!({
+                "tai": tai,
+                *cell: { "plmnId": present(tai, "plmnId")?, *id: none },
+                *ignore: true,
+            });
+            for name in ["ageOfLocationInformation", "ueLocationTimestamp"] {
+                if let Some(value) = present(of, name) {
+                    area[name] = value.clone();
+                }
+            }
+            let ts = present(of, "ueLocationTimestamp").and_then(Value::as_str);
+            Some((json!({ *access: area }), ts))
+        })
 }
 
 /// The event of a subscription from before #3019, which kept the monitoring type only.

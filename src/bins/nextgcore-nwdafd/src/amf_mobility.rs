@@ -17,7 +17,7 @@
 //!    NF-status and deregistration callbacks use (#940, #753). An unknown token is
 //!    404 and ingests nothing. The token is redacted from SBI log lines
 //!    (`nextgcore_sbi::log_redact`).
-//! 3. **Ingest.** Each `LOCATION_REPORT` with an `nrLocation` goes into
+//! 3. **Ingest.** Each `LOCATION_REPORT` with an NR or an E-UTRA cell goes into
 //!    [`AnalyticsEngine::ingest_ue_location`](crate::analytics::AnalyticsEngine::ingest_ue_location).
 //! 4. **Answer.** `Nnwdaf_AnalyticsInfo` `UE_MOBILITY` builds TS 29.520
 //!    `UeMobility` (`TS29520_Nnwdaf_EventsSubscription.yaml:1180-1208`) from the
@@ -511,10 +511,11 @@ pub fn spawn_subscriber(nrf_uri: String, sbi_base: String, nf_id: String) {
     ));
 }
 
-/// One `LOCATION_REPORT` with an NR cell.
+/// One `LOCATION_REPORT` with a cell.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocationSample {
     pub supi: String,
+    /// The cell in the history ([`cell_of`]).
     pub cell: u64,
     /// The TS 29.571 `UserLocation`.
     pub loc: Value,
@@ -540,9 +541,32 @@ impl LocationSample {
     }
 }
 
+/// Set in the history's number of an E-UTRA cell. An NR cell identity has 36 bits and an
+/// E-UTRA one 28 (TS 29.571 Table 5.4.2-1), so the two never have the same number (#3667).
+const E_UTRA: u64 = 1 << 36;
+
+/// The number of the cell of a `UserLocation` in the history: the NR cell, or else the
+/// E-UTRA cell. `None` without a cell, or when its flag says to ignore it.
+fn cell_of(loc: &Value) -> Option<u64> {
+    let cell = |access: &str, cell: &str, id: &str, ignore: &str, digits: usize| {
+        let of = loc.get(access)?;
+        let id = of.get(cell)?.get(id)?.as_str()?;
+        let is_one = id.len() == digits && id.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_one || of.get(ignore) == Some(&json!(true)) {
+            return None;
+        }
+        u64::from_str_radix(id, 16).ok()
+    };
+    let nr = cell("nrLocation", "ncgi", "nrCellId", "ignoreNcgi", 9);
+    nr.or_else(|| {
+        let e_utra = cell("eutraLocation", "ecgi", "eutraCellId", "ignoreEcgi", 7);
+        e_utra.map(|id| id | E_UTRA)
+    })
+}
+
 /// The `LOCATION_REPORT`s of an `AmfEventNotification` that carry a SUPI and an
-/// NR cell. Other report types and reports without an `nrLocation` are skipped:
-/// the history is keyed by NR cell.
+/// NR or an E-UTRA cell. Other report types and reports without such a cell are
+/// skipped: the history is keyed by cell.
 pub fn location_samples(notification: &Value, now: u64) -> Vec<LocationSample> {
     let Some(reports) = notification.get("reportList").and_then(Value::as_array) else {
         return Vec::new();
@@ -553,9 +577,7 @@ pub fn location_samples(notification: &Value, now: u64) -> Vec<LocationSample> {
         .filter_map(|r| {
             let supi = r.get("supi").and_then(Value::as_str)?;
             let loc = r.get("location")?;
-            let nr = loc.get("nrLocation")?;
-            let cell_hex = nr.pointer("/ncgi/nrCellId").and_then(Value::as_str)?;
-            let cell = u64::from_str_radix(cell_hex, 16).ok()?;
+            let cell = cell_of(loc)?;
             let ts = r
                 .get("timeStamp")
                 .and_then(Value::as_str)
@@ -572,16 +594,22 @@ pub fn location_samples(notification: &Value, now: u64) -> Vec<LocationSample> {
         .collect()
 }
 
-/// `PLMN-nrCellId tac=<tac>` of a `UserLocation`, for the ingest log line.
+/// `PLMN-<cell> tac=<tac>` of a `UserLocation`, for the ingest log line. An E-UTRA cell has 7
+/// digits, an NR cell 9.
 fn describe(loc: &Value) -> String {
-    let nr = &loc["nrLocation"];
-    let plmn = &nr["ncgi"]["plmnId"];
+    let is_nr = cell_of(loc).is_some_and(|cell| cell & E_UTRA == 0);
+    let (of, cell) = match is_nr {
+        true => (&loc["nrLocation"], &loc["nrLocation"]["ncgi"]),
+        false => (&loc["eutraLocation"], &loc["eutraLocation"]["ecgi"]),
+    };
+    let id = if is_nr { "nrCellId" } else { "eutraCellId" };
+    let plmn = &cell["plmnId"];
     format!(
         "{}{}-{} tac={}",
         plmn["mcc"].as_str().unwrap_or("?"),
         plmn["mnc"].as_str().unwrap_or("?"),
-        nr["ncgi"]["nrCellId"].as_str().unwrap_or("?"),
-        nr["tai"]["tac"].as_str().unwrap_or("?"),
+        cell[id].as_str().unwrap_or("?"),
+        of["tai"]["tac"].as_str().unwrap_or("?"),
     )
 }
 
@@ -601,7 +629,7 @@ pub fn holds_callback_token(token: &str) -> bool {
 /// - not serving UE_MOBILITY, or a token this process did not hand out: 404,
 ///   nothing ingested;
 /// - a body that is not JSON or has no `reportList`: 400;
-/// - otherwise 204, every `LOCATION_REPORT` with an NR cell ingested, if consent is required
+/// - otherwise 204, every `LOCATION_REPORT` with a cell ingested, if consent is required
 ///   ([`crate::user_consent`]) only those of users who agreed.
 pub fn handle_location_notify(
     ctx: &Arc<RwLock<NwdafContext>>,
