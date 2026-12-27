@@ -84,6 +84,9 @@ TS 32.290 §5.5.1.1 and §5.5.2, TS 32.291 Tables 6.1.6.3.11-1 and 6.1.6.3.12-1.
   the NRF has not named a CHF yet nothing is released.
 - An ended PDU session waits for the CHF in `keptCharging` of the state file, with its URRs until
   the UPF has given the last count. `keep_sessions` and `keep_hours` bound that; the oldest goes first.
+  Only a session whose request went out `attempts` times since the end counts for `keep_sessions` and
+  the gauge, not one that is just ending. The state file has that mark (`waits`). A restart drops none:
+  the bound applies again when a request has failed `attempts` times.
   A reference of a kept session is not given again, since the N4 SEID is made of it.
 - After a restart the kept sessions begin 10 ms apart on average, not all at once.
 - TS 32.290 lets the SMF mark stored requests, but TS 32.291 has no member for it.

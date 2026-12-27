@@ -682,8 +682,29 @@ struct Ended {
     since: Instant,
 }
 
-fn ended() -> std::sync::MutexGuard<'static, HashMap<u64, Ended>> {
-    static MAP: std::sync::OnceLock<Mutex<HashMap<u64, Ended>>> = std::sync::OnceLock::new();
+/// The sessions that ended, by the SMF's N4 SEID.
+#[derive(Default)]
+struct AllEnded {
+    sessions: HashMap<u64, Ended>,
+    /// Those that no CHF took the last usage of, the oldest first ([`waits_for_chf`]).
+    waiting: BTreeSet<(i64, u64)>,
+}
+
+impl std::ops::Deref for AllEnded {
+    type Target = HashMap<u64, Ended>;
+    fn deref(&self) -> &Self::Target {
+        &self.sessions
+    }
+}
+
+impl std::ops::DerefMut for AllEnded {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.sessions
+    }
+}
+
+fn ended() -> std::sync::MutexGuard<'static, AllEnded> {
+    static MAP: std::sync::OnceLock<Mutex<AllEnded>> = std::sync::OnceLock::new();
     MAP.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -696,11 +717,15 @@ pub(crate) struct Kept {
     pub(crate) reference: String,
     pub(crate) usage: UsageMonitoring,
     complete: bool,
+    /// No CHF took the last usage ([`waits_for_chf`]).
+    #[serde(default)]
+    waits: bool,
 }
 
 /// The ended sessions that a restart has to keep.
 pub(crate) fn kept() -> Vec<Kept> {
     let ended = ended();
+    let waits: BTreeSet<u64> = ended.waiting.iter().map(|(_, seid)| *seid).collect();
     let mut kept: Vec<Kept> = (ended.values())
         .filter(|e| e.usage.charging.is_some())
         .map(|e| Kept {
@@ -717,15 +742,20 @@ pub(crate) fn kept() -> Vec<Kept> {
                 ..Default::default()
             },
             complete: e.complete,
+            waits: waits.contains(&e.usage.smf_seid),
         })
         .collect();
     kept.sort_by_key(|k| k.usage.smf_seid);
     kept
 }
 
+/// All of `kept`, also if these are more than may wait: a CHF may take them now.
 pub(crate) fn restore_kept(kept: Vec<Kept>) {
     let mut ended = ended();
     for k in kept {
+        if let Some(charging) = k.usage.charging.as_ref().filter(|_| k.waits) {
+            ended.waiting.insert((charging.ended_at, k.usage.smf_seid));
+        }
         let e = Ended {
             r: k.reference,
             for_policy: false,
@@ -737,34 +767,39 @@ pub(crate) fn restore_kept(kept: Vec<Kept>) {
     }
 }
 
-/// How many ended sessions the CHF has not all of.
+/// How many ended sessions wait for a CHF that did not take their last usage.
 pub(crate) fn kept_count() -> usize {
-    let ended = ended();
-    ended
-        .values()
-        .filter(|e| e.usage.charging.is_some())
-        .count()
+    ended().waiting.len()
 }
 
-/// No more than `most` ended sessions wait for a CHF: take the oldest ones out.
-fn take_oldest(all: &mut HashMap<u64, Ended>, most: usize) -> Vec<ChargingSession> {
-    let of = |e: &Ended| e.usage.charging.as_ref().map(|c| c.ended_at);
-    let mut kept: Vec<(i64, u64)> = (all.iter())
-        .filter_map(|(seid, e)| Some((of(e)?, *seid)))
-        .collect();
-    let too_many = kept.len().saturating_sub(most);
-    if too_many == 0 {
-        return Vec::new();
+/// The last request of the ended session `smf_seid` went out as often as is set, and no CHF took
+/// it. No more than `keep_sessions` wait like this: the oldest ones are lost. A session that is
+/// only about to end is none of them, however many there are.
+pub(crate) fn waits_for_chf(smf_seid: u64) {
+    let most = charging::settings().keep_sessions;
+    let mut ended = ended();
+    let ended_at = |e: &Ended| {
+        let session = e.usage.charging.as_ref().filter(|c| !c.over);
+        session.map(|c| c.ended_at)
+    };
+    let Some(at) = ended.get(&smf_seid).and_then(ended_at) else {
+        return;
+    };
+    let is_new = ended.waiting.insert((at, smf_seid));
+    let mut dropped = Vec::new();
+    while ended.waiting.len() > most {
+        let Some((_, oldest)) = ended.waiting.pop_first() else {
+            break;
+        };
+        let session = ended.get_mut(&oldest).and_then(|e| e.usage.charging.take());
+        dropped.extend(session.map(|s| *s));
+        taken(&mut ended, oldest);
     }
-    kept.sort_unstable();
-    let oldest = kept.into_iter().take(too_many);
-    oldest
-        .filter_map(|(_, seid)| {
-            let session = all.get_mut(&seid)?.usage.charging.take();
-            taken(all, seid);
-            session.map(|s| *s)
-        })
-        .collect()
+    drop(ended);
+    if is_new || !dropped.is_empty() {
+        persist();
+    }
+    charging_session::given_up(&dropped);
 }
 
 fn with_ended<T>(smf_seid: u64, f: impl FnOnce(&mut Ended) -> T) -> Option<T> {
@@ -772,7 +807,7 @@ fn with_ended<T>(smf_seid: u64, f: impl FnOnce(&mut Ended) -> T) -> Option<T> {
 }
 
 /// Who had to take something of an ended session is done with it.
-fn taken(all: &mut HashMap<u64, Ended>, smf_seid: u64) {
+fn taken(all: &mut AllEnded, smf_seid: u64) {
     if (all.get(&smf_seid)).is_some_and(|e| !e.for_policy && e.usage.charging.is_none()) {
         all.remove(&smf_seid);
     }
@@ -806,9 +841,7 @@ pub(crate) fn session_ends(r: &str, binding: &mut PolicyBinding) {
             since: Instant::now(),
         },
     );
-    let dropped = take_oldest(&mut ended, charging::settings().keep_sessions);
     drop(ended);
-    charging_session::given_up(&dropped);
     charging_session::wake(smf_seid);
 }
 
@@ -904,6 +937,7 @@ pub(crate) fn forget_all_for_test() {
     let mut ended = ended();
     ended.values_mut().for_each(|e| e.usage.charging = None);
     ended.retain(|_, e| e.for_policy);
+    ended.waiting.clear();
 }
 
 /// The ended session `smf_seid` has been kept for its longest time.
@@ -918,8 +952,9 @@ pub(crate) fn age_ended_for_test(smf_seid: u64) {
 /// The CHF has all of the ended session `smf_seid`, or will not get it.
 pub(crate) fn forget_charging(smf_seid: u64) {
     let mut ended = ended();
-    if let Some(e) = ended.get_mut(&smf_seid) {
-        e.usage.charging = None;
+    let session = ended.get_mut(&smf_seid);
+    if let Some(session) = session.and_then(|e| e.usage.charging.take()) {
+        ended.waiting.remove(&(session.ended_at, smf_seid));
     }
     taken(&mut ended, smf_seid);
     drop(ended);

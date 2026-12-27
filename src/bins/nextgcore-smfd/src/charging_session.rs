@@ -1237,6 +1237,9 @@ impl Sending {
         };
         let failed = matches!(&outcome, Outcome::Failed(..) | Outcome::Waits(_, true));
         self.outcome(r, smf_seid, (id, &request), outcome).await;
+        if self.ended && self.attempts >= charging::settings().attempts {
+            usage_mon::waits_for_chf(smf_seid);
+        }
         if failed {
             self.here += 1;
             if self.here >= charging::settings().attempts {
@@ -1445,6 +1448,11 @@ pub(crate) fn handle_notify(r: &str, request: &SbiRequest) -> SbiResponse {
     }
     wake(smf_seid);
     SbiResponse::with_status(204)
+}
+
+#[cfg(test)]
+pub(crate) fn start_for_test(smf_seid: u64) {
+    start("", smf_seid);
 }
 
 #[cfg(test)]
