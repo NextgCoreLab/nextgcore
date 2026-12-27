@@ -8,6 +8,7 @@ use super::ipv6_sessions::{
     POOLS,
 };
 use super::iupf_e2e_tests::{bind_2152, has_net, n6_read};
+use super::moves_back_to_5gs::{acknowledge, connection, ends, prepare};
 use super::session_modification::part;
 use super::session_release::{contexts_of, sent, until, Posts};
 use super::*;
@@ -504,15 +505,42 @@ async fn packets_follow_a_session_to_eps_through_a_real_upf_3542() {
         let server: Ipv6Addr = "2001:db8:99::1".parse().unwrap();
         let out = udp(own, server);
         sgw_u.0.send_to(&from_sgw(&out), to).await.unwrap();
-        assert_eq!(n6_read(real.upf.n6.1).await, Some(out));
+        assert_eq!(n6_read(real.upf.n6.1).await, Some(out.clone()));
         let back = udp(server, own);
         let n6 = real.upf.n6.1;
         let written = unsafe { libc::write(n6, back.as_ptr().cast(), back.len()) };
         assert_eq!(written, back.len() as isize);
         sgw_u.gets("the server's packet", |p| p == back).await;
 
+        // Back to 5GS (#3698), at another gNB.
+        let (octets, _) = connection(&reference);
+        let resp = prepare(&supi, &octets, json!({})).await;
+        assert_eq!(resp.status, 201);
+        let (socket, ip) = bind_2152(42).await;
+        let gnb = Gnb(socket, ip, 0x7c0 + n);
+        let endpoint = (gnb.2, gnb.1.octets());
+        assert_eq!(
+            acknowledge(&reference, endpoint, &[(binding.qfi, false)]).await,
+            [5]
+        );
+        assert_eq!(ends(&reference, "COMPLETED").await, 200);
+        gnb.gets("the prefix, back in 5GS", advertised).await;
+        let given = n2_transfer::test_view::setup_request(&resp.http.parts[0].data);
+        let up = from_gnb(given.ul.teid, binding.qfi, &out);
+        gnb.0.send_to(&up, to).await.unwrap();
+        assert_eq!(n6_read(n6).await, Some(out));
+        let written = unsafe { libc::write(n6, back.as_ptr().cast(), back.len()) };
+        assert_eq!(written, back.len() as isize);
+        gnb.gets("the server's packet in 5GS", |p| p == back).await;
+
         let seid = lookup_upf_seid(&reference).unwrap();
-        sgw.delete(control).await;
+        if idle {
+            release_context(&reference, Release::ByAmf).await;
+        } else {
+            sgw.modify(control, (sgw_u.2, sgw_u.1)).await;
+            sgw_u.gets("the prefix, in EPS again", advertised).await;
+            sgw.delete(control).await;
+        }
         until("the UPF has no session", || {
             real.upf.dp.sessions.find_by_seid(seid).is_none()
         })

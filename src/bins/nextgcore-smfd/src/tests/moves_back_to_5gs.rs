@@ -171,7 +171,7 @@ async fn a_session_goes_back_to_5gs_3698() {
             assert_eq!((after.psi, after.router), (5, before.router));
             assert_eq!(connection(&reference).0, octets, "it can go to EPS again");
         }
-        start_network_release_for_test(&reference).await;
+        release_context(&reference, Release::ByNetwork).await;
         until("the new AMF is told", || {
             sent(&amf.posts, "/new").len() == n
         })
@@ -181,11 +181,6 @@ async fn a_session_goes_back_to_5gs_3698() {
     }
     assert!(sent(&amf.posts, "/status").is_empty());
     amf.server.stop().await.ok();
-}
-
-/// The end of a session as the network starts it.
-async fn start_network_release_for_test(reference: &str) {
-    release_context(reference, Release::ByNetwork).await;
 }
 
 /// A bearer that was activated in EPS gets a QoS flow. The move is cancelled first: the session
@@ -275,6 +270,53 @@ async fn a_cancelled_way_back_leaves_the_session_in_eps_3698() {
     assert_eq!(bodies.len(), 1);
     assert!(ids(&bodies[0], CREATE_PDR).is_empty());
     assert_eq!(session_of(&reference).dedicated_dl_ebis, [7]);
+    release_context(&reference, Release::ByAmf).await;
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
+/// A QoS flow without an EPS bearer has not gone to EPS with the UE. It is not offered to the
+/// target, and ends when the UE is in 5GS again, not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flow_without_an_eps_bearer_does_not_come_back_3698() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let _rules = pcc_sdf::EnforcementForTest::on();
+    let _stand_in = stand_in::associated_upf().await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    eps_iwk::set_for_test(true);
+    let sgw = Sgw::new().await;
+    let amf = Amf::new().await;
+    let supi = "imsi-001010000036985";
+    let (reference, _) = establish(supi, IPV4, amf.port).await;
+    mark_up_cnx_state(&reference, context::UpCnxState::Activated);
+    let set = |f: &dyn Fn(&mut context::PolicyBinding)| {
+        let ctx = smf_self();
+        let ctx = ctx.read().unwrap();
+        let mut bindings = ctx.policy_bindings.write().unwrap();
+        f(bindings.get_mut(&reference).unwrap());
+    };
+    let token = format!("smp-{reference}");
+    set(&|b| b.sm_policy_notify_token = Some(test_callback_token(&token)));
+    let rule = super::qos_flows::own("A", 101, "DOWNLINK", 7, json!({}));
+    let resp = smf_sbi_request_handler(policy_notify_1387(&reference, rule)).await;
+    assert!(resp.status < 300, "{}", resp.status);
+    let flows = || contexts_of(supi)[0].1.qos_flows.len();
+    until("the rule has its flow", || flows() == 1).await;
+    // The NG-RAN and the UE have it.
+    set(&|b| b.qos_unsynced = Default::default());
+    let qfi = contexts_of(supi)[0].1.qfi;
+    let (octets, teid) = connection(&reference);
+    sgw.modify(teid, (0x3698, Ipv4Addr::LOCALHOST)).await;
+    let resp = prepare(supi, &octets, json!({})).await;
+    let offered = test_view::setup_request(&resp.http.parts[0].data).qfis();
+    assert_eq!(offered, [qfi]);
+    assert_eq!(acknowledge(&reference, GNB, &[(qfi, false)]).await, [5]);
+    assert_eq!(flows(), 1, "the move can still be cancelled");
+    assert_eq!(ends(&reference, "COMPLETED").await, 200);
+    until("the flow has ended", || flows() == 0).await;
     release_context(&reference, Release::ByAmf).await;
     ends_settled().await;
     amf.server.stop().await.ok();
