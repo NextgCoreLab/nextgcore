@@ -7,6 +7,7 @@
 //! configured (`--state-file`).
 
 use crate::registrations::{Members, PduSession, Registration, UeEntries, UNKNOWN_NF};
+use crate::shares::{Counted, Shares};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -385,6 +386,8 @@ pub struct SliceQuota {
     pub(crate) pdu_sessions: Members<PduSession>,
     /// Whether EAC mode is currently active for this slice
     pub(crate) eac_active: bool,
+    /// Its role in the hierarchical architecture (#3008).
+    pub(crate) shares: Shares,
 }
 
 impl SliceQuota {
@@ -402,6 +405,7 @@ impl SliceQuota {
             ues: Members::default(),
             pdu_sessions: Members::default(),
             eac_active: false,
+            shares: Shares::default(),
         }
     }
 
@@ -1066,6 +1070,22 @@ impl NsacfContext {
         quota
     }
 
+    /// Run `f` on the quota that `s_nssai` falls under.
+    pub(crate) fn with_quota<T>(
+        &self,
+        s_nssai: &SNssai,
+        f: impl FnOnce(&mut SliceQuota) -> T,
+    ) -> Option<T> {
+        let id = self.quota_id_for(s_nssai)?;
+        self.quota_list.write().ok()?.get_mut(&id).map(f)
+    }
+
+    /// Run `f` on every quota.
+    pub(crate) fn change_quotas(&self, f: impl FnMut(&mut SliceQuota)) {
+        let mut quotas = self.quota_list.write().unwrap_or_else(|e| e.into_inner());
+        quotas.values_mut().for_each(f);
+    }
+
     /// The access types the UE `supi` holds in the slice.
     pub fn ue_accesses(&self, s_nssai: &SNssai, supi: &str) -> AccessSet {
         let id = self.quota_id_for(s_nssai);
@@ -1176,7 +1196,7 @@ impl NsacfContext {
 
             if accesses.is_empty() {
                 (AdmissionResult::Admitted, None)
-            } else if !already_member && quota.current_ues() >= quota.max_ues {
+            } else if !already_member && quota.current_ues() >= quota.own_limit(Counted::Ues) {
                 // Aggregate is checked first so it keeps the plain reason; it
                 // applies only to a NEW member, because adding an access to an
                 // existing one does not change the aggregate count.
@@ -1356,7 +1376,9 @@ impl NsacfContext {
             let new = accesses.difference(held.unwrap_or_default());
             if accesses.is_empty() {
                 AdmissionResult::Admitted
-            } else if held.is_none() && quota.current_pdu_sessions() >= quota.max_pdu_sessions {
+            } else if held.is_none()
+                && quota.current_pdu_sessions() >= quota.own_limit(Counted::PduSessions)
+            {
                 AdmissionResult::RejectedQuotaExceeded
             } else if let Some(full) = quota.pdu_access_full(new) {
                 AdmissionResult::RejectedQuotaExceededPerAccess(full)
@@ -1636,16 +1658,23 @@ impl NsacfContext {
         Some(Arc::clone(self.state_writer.get_or_init(Arc::default)))
     }
 
-    fn state_changed(&self) {
+    pub(crate) fn state_changed(&self) {
         match self.state_writer.get() {
             Some(writer) => writer.notify_one(),
-            None => self.save_state(),
+            None => {
+                self.save_state();
+            }
         }
     }
 
+    /// Whether there is a state file that could not be read.
+    pub fn state_is_unreadable(&self) -> bool {
+        self.state_unreadable.load(Ordering::Relaxed)
+    }
+
     /// Write quotas + memberships to the state file (atomic tmp+rename), on this thread.
-    /// Best-effort: failures are logged, never fatal.
-    pub fn save_state(&self) {
+    /// Best-effort: failures are logged, never fatal. False when the state is not in the file.
+    pub fn save_state(&self) -> bool {
         // #2151: each snapshot is numbered as it is taken, under SNAPSHOT_LOCK, and the
         // write is skipped when a later-numbered one already reached the file.
         static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1653,9 +1682,9 @@ impl NsacfContext {
         let path = match self.state_file.read() {
             Ok(p) => match p.clone() {
                 Some(p) => p,
-                None => return,
+                None => return true,
             },
-            Err(_) => return,
+            Err(_) => return false,
         };
         let snapshotting = SNAPSHOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Issue #66: a failed load left the quota set EMPTY, so writing now would
@@ -1670,7 +1699,7 @@ impl NsacfContext {
                  permanent. Move the file aside to start fresh.",
                 path.display()
             )));
-            return;
+            return false;
         }
         // Copied first, so that no admission waits for the serialisation.
         let quotas = self.quotas_snapshot();
@@ -1711,7 +1740,7 @@ impl NsacfContext {
                         (k.clone(), serde_json::json!([v.owner(), replaced]))
                     })
                     .collect();
-                serde_json::json!({
+                let mut quota = serde_json::json!({
                     "id": q.id,
                     "sst": q.s_nssai.sst,
                     "sd": q.s_nssai.sd,
@@ -1729,7 +1758,9 @@ impl NsacfContext {
                     "pduSessionsAccess": serde_json::Value::Object(pdu_access),
                     "pduSessionsBySmf": serde_json::Value::Object(pdu_by_smf),
                     "eacActive": q.eac_active,
-                })
+                });
+                q.shares.save(&mut quota);
+                quota
             })
             .collect();
         let state = serde_json::json!({
@@ -1745,6 +1776,7 @@ impl NsacfContext {
                 writer.notify_one();
             }
         }
+        !failed
     }
 
     fn log_state_write(&self, written: Result<(), String>) {
@@ -1863,6 +1895,7 @@ impl NsacfContext {
                     .get("eacActive")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                quota.shares = Shares::load(q);
 
                 // #2996: earlier versions wrote one more quota of a configured
                 // S-NSSAI at each restart. They are one, with the members of all.
@@ -1916,10 +1949,10 @@ fn by_nf_from_json(entries: Option<&serde_json::Value>) -> Vec<(String, AccessSe
 
 /// Update the quota's EAC flag against the threshold; returns the transition
 /// (if any). Must be called with the quota mutably borrowed.
-fn update_eac(quota: &mut SliceQuota, threshold_percent: u8) -> Option<EacTransition> {
+pub(crate) fn update_eac(quota: &mut SliceQuota, threshold_percent: u8) -> Option<EacTransition> {
     // u128: a slice without a limit has u64::MAX. One with the limit 0 is full.
     let should_be_active = u128::from(quota.current_ues()) * 100
-        >= u128::from(quota.max_ues) * u128::from(threshold_percent);
+        >= u128::from(quota.own_limit(Counted::Ues)) * u128::from(threshold_percent);
     if should_be_active != quota.eac_active {
         quota.eac_active = should_be_active;
         Some(EacTransition {

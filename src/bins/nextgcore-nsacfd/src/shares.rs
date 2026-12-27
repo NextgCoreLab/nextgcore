@@ -1,0 +1,264 @@
+//! The shares of the limit of a slice in the hierarchical architecture (#3008, TS 23.501
+//! §5.15.11.1.2, TS 23.502 §4.2.11.2a and §4.2.11.4a).
+//!
+//! The primary NSACF of an S-NSSAI has the limit of the network. A distributed one starts with
+//! nothing and gets a share when it needs one. The primary keeps a ledger of the shares: with
+//! its own UEs and sessions they are never more than the limit.
+
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+
+use crate::context::{update_eac, EacTransition, NsacfContext, SNssai, SliceQuota};
+
+/// The most that is given at once. A slice without a limit has room for more than some
+/// receivers can read as a number.
+const MAX_STEP: u64 = i32::MAX as u64;
+
+/// What an NSACF is for an S-NSSAI (TS 29.536 §4.1A).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Role {
+    /// It has a limit of its own, and asks nobody.
+    #[default]
+    Independent,
+    /// Its limit is a share, from the primary NSACF.
+    Distributed,
+    /// It has the limit of the network, and counts UEs and sessions of its own too.
+    Primary,
+}
+
+impl Role {
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Independent, Self::Distributed, Self::Primary]
+            .into_iter()
+            .find(|role| role.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Independent => "independent",
+            Self::Distributed => "distributed",
+            Self::Primary => "primary",
+        }
+    }
+}
+
+/// What is counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Counted {
+    Ues,
+    PduSessions,
+}
+
+/// The shares given, by the NF instance ID of the distributed NSACF and its S-NSSAI. It can
+/// have several under one S-NSSAI of the primary that has no SD.
+type Ledger = BTreeMap<(String, String), u64>;
+
+/// The role of a [`SliceQuota`], and what a primary NSACF gave of it.
+#[derive(Debug, Clone, Default)]
+pub struct Shares {
+    pub role: Role,
+    /// How much the primary gives at once; without it a tenth of the limit.
+    step: Option<u64>,
+    ues: Ledger,
+    pdu_sessions: Ledger,
+}
+
+impl Shares {
+    fn ledger(&self, counted: Counted) -> &Ledger {
+        match counted {
+            Counted::Ues => &self.ues,
+            Counted::PduSessions => &self.pdu_sessions,
+        }
+    }
+
+    fn given(&self, counted: Counted) -> u64 {
+        let shares = self.ledger(counted).values();
+        shares.fold(0, |sum, share| sum.saturating_add(*share))
+    }
+
+    /// The members of the state file. None for an independent NSACF.
+    pub fn save(&self, quota: &mut Value) {
+        if self.role == Role::Independent {
+            return;
+        }
+        let list = |ledger: &Ledger| -> Value {
+            let share = |((nf, slice), share): (&(String, String), &u64)| json!([nf, slice, share]);
+            ledger.iter().map(share).collect()
+        };
+        quota["role"] = json!(self.role.name());
+        quota["givenUes"] = list(&self.ues);
+        quota["givenPduSessions"] = list(&self.pdu_sessions);
+    }
+
+    pub fn load(quota: &Value) -> Self {
+        let ledger = |member: &str| -> Ledger {
+            let share = |entry: &Value| {
+                let text = |at: usize| entry.get(at)?.as_str().map(String::from);
+                Some(((text(0)?, text(1)?), entry.get(2)?.as_u64()?))
+            };
+            let entries = quota.get(member).and_then(Value::as_array);
+            entries.into_iter().flatten().filter_map(share).collect()
+        };
+        let role = quota.get("role").and_then(Value::as_str);
+        Self {
+            role: role.and_then(Role::parse).unwrap_or_default(),
+            step: None,
+            ues: ledger("givenUes"),
+            pdu_sessions: ledger("givenPduSessions"),
+        }
+    }
+}
+
+impl SliceQuota {
+    fn limit(&self, counted: Counted) -> u64 {
+        match counted {
+            Counted::Ues => self.max_ues,
+            Counted::PduSessions => self.max_pdu_sessions,
+        }
+    }
+
+    /// How many UEs or sessions this NSACF may have itself: its limit without what it gave.
+    pub fn own_limit(&self, counted: Counted) -> u64 {
+        self.limit(counted)
+            .saturating_sub(self.shares.given(counted))
+    }
+
+    /// The new share of `asker`, or `None` when there is no more for it.
+    ///
+    /// `held` is the limit that the asker has now, if it says so. When the ledger has more, the
+    /// asker lost its state, or an answer did not reach it: it gets that share again.
+    fn give(
+        &mut self,
+        counted: Counted,
+        asker: (String, String),
+        held: Option<u64>,
+    ) -> Option<u64> {
+        let limit = self.limit(counted);
+        let count = match counted {
+            Counted::Ues => self.current_ues(),
+            Counted::PduSessions => self.current_pdu_sessions(),
+        };
+        let room = self.own_limit(counted).saturating_sub(count);
+        let share = self.shares.ledger(counted).get(&asker).copied();
+        let share = share.unwrap_or_default();
+        let held = held.unwrap_or(share);
+        if held < share {
+            return Some(share);
+        }
+        let step = self.shares.step.unwrap_or(limit.div_ceil(10));
+        let wanted = held.saturating_add(step.clamp(1, MAX_STEP));
+        let new = wanted.min(share.saturating_add(room));
+        if new > share {
+            let ledger = match counted {
+                Counted::Ues => &mut self.shares.ues,
+                Counted::PduSessions => &mut self.shares.pdu_sessions,
+            };
+            ledger.insert(asker, new);
+        }
+        (new > held).then_some(new)
+    }
+}
+
+/// What a primary NSACF answers.
+#[derive(Debug)]
+pub enum Answer {
+    /// The new limit of the asker.
+    Share(u64, Option<EacTransition>),
+    NothingLeft,
+    /// It is not the primary NSACF of the slice.
+    NotPrimary,
+}
+
+impl NsacfContext {
+    /// Set the role of exactly this S-NSSAI. Only a primary keeps a ledger.
+    pub fn configure_role(&self, s_nssai: &SNssai, role: Role, step: Option<u64>) {
+        self.change_quotas(|quota| {
+            if quota.s_nssai != *s_nssai {
+                return;
+            }
+            let ledger = std::mem::take(&mut quota.shares);
+            quota.shares = match role {
+                Role::Primary => ledger,
+                _ => Shares::default(),
+            };
+            quota.shares.role = role;
+            quota.shares.step = step;
+        });
+    }
+
+    /// The limits for UEs and sessions that a distributed NSACF has from the state file. Zero
+    /// when it was no distributed one before.
+    pub fn restored_share(&self, s_nssai: &SNssai) -> (u64, u64) {
+        let mut held = (0, 0);
+        self.change_quotas(|q| {
+            if q.s_nssai == *s_nssai && q.shares.role == Role::Distributed {
+                held = (q.max_ues, q.max_pdu_sessions);
+            }
+        });
+        held
+    }
+
+    /// The slices with a role in a hierarchy.
+    pub fn hierarchy(&self) -> Vec<(SNssai, Role)> {
+        let mut slices: Vec<(SNssai, Role)> = Vec::new();
+        self.change_quotas(|q| {
+            if q.shares.role != Role::Independent {
+                slices.push((q.s_nssai.clone(), q.shares.role));
+            }
+        });
+        slices.sort_by_key(|(s_nssai, _)| (s_nssai.sst, s_nssai.sd));
+        slices
+    }
+
+    /// The S-NSSAI and the limit to name to the primary NSACF, when this is a distributed one
+    /// for `s_nssai`.
+    pub fn held_share(&self, s_nssai: &SNssai, counted: Counted) -> Option<(SNssai, u64)> {
+        self.with_quota(s_nssai, |quota| {
+            let distributed = quota.shares.role == Role::Distributed;
+            distributed.then(|| (quota.s_nssai.clone(), quota.limit(counted)))
+        })?
+    }
+
+    /// Put the share that the primary NSACF gave in force.
+    pub fn take_share(
+        &self,
+        s_nssai: &SNssai,
+        counted: Counted,
+        share: u64,
+    ) -> Option<EacTransition> {
+        let threshold = self.eac_threshold();
+        let eac = self.with_quota(s_nssai, |quota| {
+            match counted {
+                Counted::Ues => quota.max_ues = share,
+                Counted::PduSessions => quota.max_pdu_sessions = share,
+            }
+            update_eac(quota, threshold)
+        });
+        self.state_changed();
+        eac.flatten()
+    }
+
+    /// The answer of a primary NSACF to `asker`, which `held` this limit for `s_nssai`. The
+    /// caller writes the state file before it sends it.
+    pub fn give_share(
+        &self,
+        s_nssai: &SNssai,
+        counted: Counted,
+        asker: &str,
+        held: Option<u64>,
+    ) -> Answer {
+        let threshold = self.eac_threshold();
+        let asker = (asker.to_ascii_lowercase(), s_nssai.to_key());
+        let answer = self.with_quota(s_nssai, |quota| {
+            if quota.shares.role != Role::Primary {
+                return Answer::NotPrimary;
+            }
+            match quota.give(counted, asker, held) {
+                Some(share) => Answer::Share(share, update_eac(quota, threshold)),
+                None => Answer::NothingLeft,
+            }
+        });
+        answer.unwrap_or(Answer::NotPrimary)
+    }
+}
