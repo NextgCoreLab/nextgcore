@@ -317,6 +317,8 @@ pub struct MediaSubComponent {
     pub mar_bw_dl: Option<String>,
     pub flow_usage: FlowUsage,
     pub f_descs: Vec<String>,
+    /// `ethfDescs`.
+    pub eth_flows: Vec<crate::eth_flow::EthFlow>,
 }
 
 /// Flow Usage
@@ -347,12 +349,30 @@ impl FlowUsage {
 /// (TS 29.512 §5.6.2.9 FlowInformation).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FlowInfo {
-    /// IPFilterRule packet filter (TS 29.514 flowDescription).
+    /// IPFilterRule packet filter, as for the downlink. Empty for an Ethernet flow.
     pub flow_description: String,
+    /// `ethFlowDescription`, as for the downlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eth_flow_description: Option<serde_json::Value>,
     /// "UPLINK" | "DOWNLINK" | "BIDIRECTIONAL".
     pub flow_direction: String,
     /// Packet filter identifier (unique within the rule).
     pub pack_filt_id: String,
+}
+
+impl FlowInfo {
+    /// The TS 29.512 `FlowInformation`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let (member, description) = match &self.eth_flow_description {
+            Some(ethernet) => ("ethFlowDescription", ethernet.clone()),
+            None => ("flowDescription", self.flow_description.clone().into()),
+        };
+        serde_json::json!({
+            member: description,
+            "flowDirection": self.flow_direction,
+            "packFiltId": self.pack_filt_id,
+        })
+    }
 }
 
 /// TS 29.571 `Arp`: the priority level (1..15) and the pre-emption capability and
@@ -444,17 +464,7 @@ impl AfPccRule {
     /// the companion QosData (keyed by its `qosId`). The gate is not in it
     /// ([`af_pcc_rules_to_decision`]).
     pub fn to_json(&self) -> serde_json::Value {
-        let flows: Vec<serde_json::Value> = self
-            .flow_infos
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "flowDescription": f.flow_description,
-                    "flowDirection": f.flow_direction,
-                    "packFiltId": f.pack_filt_id,
-                })
-            })
-            .collect();
+        let flows: Vec<serde_json::Value> = self.flow_infos.iter().map(FlowInfo::to_json).collect();
         serde_json::json!({
             "pccRuleId": self.pcc_rule_id,
             "precedence": self.precedence,
@@ -605,9 +615,19 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
             let mut flow_infos = Vec::new();
             for (sc_idx, sc) in &flows {
                 for (fd_idx, fd) in sc.f_descs.iter().enumerate() {
+                    let as_downlink = crate::eth_flow::uplink_as_downlink(fd);
                     flow_infos.push(FlowInfo {
-                        flow_description: fd.clone(),
+                        flow_description: as_downlink.unwrap_or_else(|| fd.clone()),
+                        eth_flow_description: None,
                         flow_direction: flow_direction_from_desc(fd).to_string(),
+                        pack_filt_id: format!("pf-{rule_key}-{sc_idx}-{fd_idx}"),
+                    });
+                }
+                for (fd_idx, flow) in sc.eth_flows.iter().enumerate() {
+                    flow_infos.push(FlowInfo {
+                        flow_description: String::new(),
+                        eth_flow_description: Some(flow.description.clone()),
+                        flow_direction: flow.direction.as_wire().to_string(),
                         pack_filt_id: format!("pf-{rule_key}-{sc_idx}-{fd_idx}"),
                     });
                 }
@@ -827,8 +847,7 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
 /// UE_MAC_CH for an Ethernet session (TS 29.512 Table 5.6.3.6-1): a MAC address is the
 /// only UE address it has, and the SMF reports none without the trigger (#2869).
 pub fn add_mac_trigger(triggers: &mut Vec<String>, sess: &PcfSess) {
-    let ethernet = sess.pdu_session_type == crate::context::PduSessionType::Ethernet;
-    if ethernet && !triggers.iter().any(|t| t == "UE_MAC_CH") {
+    if sess.is_ethernet() && !triggers.iter().any(|t| t == "UE_MAC_CH") {
         triggers.push("UE_MAC_CH".to_string());
     }
 }

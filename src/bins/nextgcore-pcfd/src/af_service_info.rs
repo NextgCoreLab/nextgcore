@@ -190,9 +190,10 @@ fn is_whole(component: &Value) -> bool {
         .is_some_and(|subs| {
             !subs.is_empty()
                 && subs.values().all(|sub| {
-                    sub.get("fDescs")
-                        .and_then(Value::as_array)
-                        .is_some_and(|d| !d.is_empty())
+                    let flows = |m: &str| sub.get(m).and_then(Value::as_array);
+                    ["fDescs", "ethfDescs"]
+                        .iter()
+                        .any(|m| flows(m).is_some_and(|d| !d.is_empty()))
                 })
         });
     let qos = ["qosReference", "medType"]
@@ -338,6 +339,9 @@ mod tests {
         );
         assert!(change(json!({ "medCompN": 1, "medType": "AUDIO",
             "medSubComps": { "1": { "fNum": 1, "fDescs": ["a"] } } }))
+        .is_ok());
+        assert!(change(json!({ "medCompN": 1, "medType": "AUDIO",
+            "medSubComps": { "1": { "fNum": 1, "ethfDescs": [{ "ethType": "88F7" }] } } }))
         .is_ok());
         assert_eq!(change(json!(null)).unwrap().touched, these(&[1]));
         assert_eq!(

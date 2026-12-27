@@ -796,6 +796,10 @@ pub fn next_demo_cap_generation() -> u64 {
 }
 
 impl PcfSess {
+    pub(crate) fn is_ethernet(&self) -> bool {
+        self.pdu_session_type == PduSessionType::Ethernet
+    }
+
     pub fn new(id: u64, pcf_ue_sm_id: u64, psi: u8) -> Self {
         Self {
             owner: None,

@@ -167,6 +167,7 @@ pub(crate) fn authorize(
                 let (flow_description, flow_direction) = packet_filter(info)?;
                 rule.flow_infos.push(FlowInfo {
                     flow_description,
+                    eth_flow_description: None,
                     flow_direction,
                     pack_filt_id: ue.name("pf", &sess.sm_policy_id),
                 });

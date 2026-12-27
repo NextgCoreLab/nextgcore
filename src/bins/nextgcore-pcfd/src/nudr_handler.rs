@@ -60,7 +60,8 @@ pub enum ChargingMethod {
 
 /// A PCC rule of the subscriber store, with the QoS of its own (#2850).
 ///
-/// A flow without a description names no traffic and is left out (#2851). `None` when the rule
+/// A flow without a description, or with an Ethernet one that is wrong, names no traffic and is
+/// left out (#2851, #3545). `None` when the rule
 /// has no other: without any flow it would not be the rule that was meant.
 fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> Option<PccRule> {
     let id = r.id.clone()?;
@@ -71,7 +72,9 @@ fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> Option<PccRule> {
             true => "the rule is not used",
             false => "the rule is used without them",
         };
-        log::warn!("provisioned PCC rule {id}: {left_out} flow(s) have no description, {what}");
+        log::warn!(
+            "provisioned PCC rule {id}: {left_out} flow(s) have no valid description, {what}"
+        );
         if flows.is_empty() {
             return None;
         }
@@ -98,15 +101,27 @@ fn provisioned_rule(r: &nextgcore_dbi::NextgcorePccRule) -> Option<PccRule> {
 }
 
 fn provisioned_flow(f: &nextgcore_dbi::NextgcoreFlow) -> Option<FlowDescription> {
-    let description = f.description.clone().filter(|d| !d.trim().is_empty())?;
+    let description = f.description.clone().filter(|d| !d.trim().is_empty());
+    let (description, ethernet) = match (description, &f.ethernet) {
+        (Some(description), None) => (description, None),
+        (None, Some(ethernet)) => {
+            let read = serde_json::from_str(ethernet).map_err(|e| e.to_string());
+            let flow = read.and_then(|v| crate::eth_flow::EthFlow::read(&v));
+            let flow = flow.inspect_err(|e| log::warn!("provisioned Ethernet flow: {e}"));
+            (String::new(), Some(flow.ok()?))
+        }
+        // None, or two that would be two flows.
+        _ => return None,
+    };
     let direction = match f.direction {
         1 => FlowDirection::Downlink,
         2 => FlowDirection::Uplink,
-        _ => FlowDirection::Bidirectional,
+        _ => (ethernet.as_ref()).map_or(FlowDirection::Bidirectional, |e| e.direction),
     };
     Some(FlowDescription {
         direction,
         description,
+        ethernet: ethernet.map(|e| e.description),
     })
 }
 
@@ -245,7 +260,11 @@ pub struct PccRule {
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FlowDescription {
     pub direction: FlowDirection,
+    /// Empty for an Ethernet flow.
     pub description: String,
+    /// An `EthFlowDescription`, as for the downlink (#3545).
+    #[serde(default)]
+    pub ethernet: Option<serde_json::Value>,
 }
 
 /// Flow Direction
@@ -255,6 +274,17 @@ pub enum FlowDirection {
     Bidirectional,
     Uplink,
     Downlink,
+}
+
+impl FlowDirection {
+    /// The TS 29.512 `FlowDirection`.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            FlowDirection::Bidirectional => "BIDIRECTIONAL",
+            FlowDirection::Uplink => "UPLINK",
+            FlowDirection::Downlink => "DOWNLINK",
+        }
+    }
 }
 
 #[cfg(test)]
