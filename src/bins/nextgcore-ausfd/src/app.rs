@@ -1263,8 +1263,8 @@ async fn caller_has_type(
 }
 
 /// #1964: authenticate (TS 29.509 §5.2.2.2, 5G-AKA / EAP-AKA' initiation) is
-/// for one of `consumers`, the AMF (the SEAF) or for NSWO the NSWOF, never the UDM's, though both hold `nausf-auth` and its
-/// ue-authentications scope for Deregister. Which NF is calling:
+/// for one of `consumers`, the AMF (the SEAF) or for NSWO the NSWOF, never the UDM's, though
+/// all hold `nausf-auth` and its ue-authentications scope. Which NF is calling:
 /// - by the shared rule ([`caller_has_type`], #2099): a client certificate this
 ///   AUSF verified naming NF types (not a relay's), which must include one of them;
 ///   relayed by an SCP or identified by a token alone, the NRF profile of the
@@ -5378,7 +5378,13 @@ mod tests {
                 };
                 assert_eq!((ue.kausf, ue.kseaf), ([0; 32], [0; 32]));
                 assert_eq!(ue.eap_session.as_ref().unwrap().kausf, [0; 32]);
-                assert!(!format!("{ue:?}").contains(&format!("{:?}", &keys.msk[..4])));
+                let msk = format!("{:?}", &keys.msk[..4]);
+                let msk = msk.trim_end_matches(']');
+                let session = ue.eap_session.as_ref().unwrap();
+                assert!(session.msk == Some(keys.msk));
+                for shown in [format!("{ue:?}"), format!("{session:?}")] {
+                    assert!(!shown.contains(msk));
+                }
                 assert_eq!(kausf(), before);
                 let r = handle_auth_context_delete(&ctx_id, &nswof_2657()).await;
                 assert_eq!(r.status, 204);
@@ -5454,10 +5460,8 @@ mod tests {
                 info
             };
             let sepp = || {
-                let mut request = nswof_2657();
-                request.peer_cert_nf_types = vec!["SEPP".into()];
-                request.oauth2_subject = Some(NSWOF_2657.into());
-                request
+                let visited = Some(("001", "01"));
+                via_sepp_1948(Some(NSWOF_2657), visited, ("999", "70"))
             };
             let network = Some("SERVING_NETWORK_NOT_AUTHORIZED");
             for (caller, info, cause) in [
@@ -5469,11 +5473,15 @@ mod tests {
                 (amf_a_2642(), info("5G:NSWO", Some(true)), None),
                 (sepp(), info("5G:NSWO", Some(true)), None),
             ] {
+                let is_relayed = relayed_by(&caller, "SEPP");
                 let r =
                     handle_ue_authentication(&authenticate_2657(caller, SUPI_EAP, info.clone()))
                         .await;
                 assert_eq!(r.status, 403, "{info}: {:?}", r.http.content);
-                assert_eq!(json_2643(&r)["cause"].as_str(), cause, "{info}");
+                let r = json_2643(&r);
+                assert_eq!(r["cause"].as_str(), cause, "{info}");
+                let detail = r["detail"].as_str().unwrap();
+                assert_eq!(detail.contains("through a SEPP"), is_relayed, "{detail}");
             }
             assert!(UDM_ASKED_2651.lock().unwrap().is_empty());
 
