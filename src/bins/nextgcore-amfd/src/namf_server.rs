@@ -14070,6 +14070,18 @@ mod tests {
         ] {
             assert_eq!((&read.id, &read.pcf), (&sent.id, &sent.pcf));
         }
+        // #3619: with one slice it is known what the instances are for.
+        let slice = ue.allowed_nssai[1].clone();
+        let ids = |ue: &AmfUe| crate::slice_information::instance_ids(ue, &slice);
+        assert_eq!(ids(&read), [""; 0]);
+        let mut one = context.clone();
+        one["mmContextList"][0]["allowedNssai"] = json!([{ "sst": 2, "sd": "abcdef" }]);
+        apply_ue_context_json(&mut read, &one);
+        assert_eq!(ids(&read), ["a"]);
+        one["mmContextList"][0]["accessType"] = json!("NON_3GPP_ACCESS");
+        one["mmContextList"][0]["nsInstanceList"] = json!(["b"]);
+        apply_ue_context_json(&mut read, &one);
+        assert_eq!(ids(&read), ["a"]);
         amf_self().read().unwrap().amf_ue_unpublish(ue.id);
     }
 

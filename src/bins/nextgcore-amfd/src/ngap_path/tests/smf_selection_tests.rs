@@ -257,7 +257,8 @@ async fn a_session_goes_to_an_smf_of_its_instance_3619() {
         held_down: ("127.0.0.1", c),
     };
     let with = |nsi: Value| {
-        let info = serving(1, "internet", "000001");
+        // The emergency DNN too.
+        let info = serving(1, "*", "000001");
         Some(json!({ "smfInfo": info, "nsiList": nsi }))
     };
     known_with("smf-3619-other", a, 1, with(json!(["x"]))).await;
@@ -401,7 +402,10 @@ async fn the_nrf_is_asked_for_an_smf_of_the_instance_3619() {
         asked.lock().unwrap().clear();
         let before = [of_a.load(SeqCst), of_b.load(SeqCst)];
         let (ue, ran) = (36_190_101 + u64::from(n), 361_921 + n);
+        let start = std::time::Instant::now();
         asks_in(&mut server, (ue, ran), &slice, "internet", None, &[id]).await;
+        // The slow one takes 8 s.
+        assert!(start.elapsed().as_secs() < 7, "case {n}");
         assert_eq!(*asked.lock().unwrap(), questions, "case {n}");
         let creates = [of_a.load(SeqCst) - before[0], of_b.load(SeqCst) - before[1]];
         assert_eq!(creates, expected, "case {n}");
