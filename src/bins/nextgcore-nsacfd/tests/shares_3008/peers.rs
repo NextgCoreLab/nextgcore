@@ -278,13 +278,17 @@ async fn serve<F: Future<Output = SbiResponse> + Send + 'static>(
     handler: impl Fn(SbiRequest) -> F + Send + Sync + Clone + 'static,
 ) -> (SbiServer, u16) {
     use_dev_profile();
-    let port = free_port();
-    let server = SbiServer::new(SbiServerConfig::new(SocketAddr::from((
-        [127, 0, 0, 1],
-        port,
-    ))));
-    server.start(handler).await.unwrap();
-    (server, port)
+    // A connection of another test can take the port before it is bound here.
+    for _ in 0..20 {
+        let port = free_port();
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        let server = SbiServer::new(SbiServerConfig::new(address));
+        match server.start(handler.clone()).await {
+            Ok(()) => return (server, port),
+            Err(why) => eprintln!("port {port}: {why}"),
+        }
+    }
+    panic!("no port");
 }
 
 /// Path, User-Agent and body of a request.
@@ -295,6 +299,8 @@ struct Passed {
     port: u16,
     hold: Duration,
     refused: Option<(String, u16)>,
+    /// What the paths with this end do: keep the answer back, and answer this.
+    slow: Option<(String, Duration, Option<u16>)>,
     requests: Vec<Received>,
     answers: Vec<Value>,
 }
@@ -343,6 +349,23 @@ impl Link {
         self.passed.lock().unwrap().refused = Some((supi.to_string(), status));
     }
 
+    /// Pass each request to a path with this end on, and keep its answer back for this time. The
+    /// NSACF then gets `instead`, if there is one.
+    pub fn slow(&self, path: &str, time: Duration, instead: Option<u16>) {
+        self.passed.lock().unwrap().slow = Some((path.to_string(), time, instead));
+    }
+
+    /// Wait until the NSACF has answered as many requests.
+    pub async fn answered(&self, count: usize) {
+        for _ in 0..400 {
+            if self.passed.lock().unwrap().answers.len() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("not {count} answers");
+    }
+
     pub fn requests(&self) -> Vec<Received> {
         self.passed.lock().unwrap().requests.clone()
     }
@@ -371,13 +394,20 @@ async fn pass_on(request: SbiRequest, passed: Arc<Mutex<Passed>>) -> SbiResponse
         }
         passed.port
     };
-    let (status, answer) = send(client_for(port), path, body, Some(&agent)).await;
-    let hold = {
+    let (mut status, answer) = send(client_for(port), path.clone(), body, Some(&agent)).await;
+    let (hold, slow) = {
         let mut passed = passed.lock().unwrap();
         passed.answers.push(answer.clone());
-        passed.hold
+        (passed.hold, passed.slow.clone())
     };
     tokio::time::sleep(hold).await;
+    if let Some((_, time, instead)) = slow.filter(|(end, ..)| path.ends_with(end.as_str())) {
+        tokio::time::sleep(time).await;
+        status = instead.unwrap_or(status);
+    }
+    if status == 204 {
+        return SbiResponse::with_status(status);
+    }
     SbiResponse::with_status(status)
         .with_json_body(&answer)
         .unwrap()

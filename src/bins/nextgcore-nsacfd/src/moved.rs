@@ -280,6 +280,10 @@ impl Waiting {
             }
             let held = with_nsacf_context(|c| c.held_share(s_nssai, Counted::Ues)).flatten();
             let Some((slice, _)) = held else {
+                // The primary NSACF itself, for a UE of its own area.
+                if crate::reclaim::free(s_nssai, Counted::Ues, None, self.until()).await {
+                    continue;
+                }
                 return REFUSED;
             };
             let (reply, placed) = oneshot::channel();

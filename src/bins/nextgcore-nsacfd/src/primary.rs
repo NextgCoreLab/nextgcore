@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::moved::Ue;
+use crate::reclaim;
 use crate::shares::{Answer, Counted, Role};
 use crate::{
     attach_oauth2, spawn_eac_notifications, spawn_event_reports, with_nsacf_context,
@@ -101,11 +102,14 @@ impl Waiting {
             if !full(&outcome) {
                 return outcome;
             }
+            let until = *self.until.get_or_insert(asked_at + PATIENCE);
             let held = with_nsacf_context(|c| c.held_share(s_nssai, counted)).flatten();
             let Some((slice, _)) = held else {
+                if reclaim::free(s_nssai, counted, None, until).await {
+                    continue;
+                }
                 return outcome;
             };
-            let until = *self.until.get_or_insert(asked_at + PATIENCE);
             if !more(slice, counted, info(), asked_at, until).await {
                 return outcome;
             }
@@ -272,14 +276,14 @@ pub async fn request(
     nf_id: &str,
 ) -> Result<Answered, Failure> {
     // Not before it is the turn of this request: the one before may have changed it.
-    let held = with_nsacf_context(|c| c.held_share(slice, counted)).flatten();
-    let Some((_, held)) = held else {
+    let held = with_nsacf_context(|c| c.held(slice, counted)).flatten();
+    let Some(held) = held else {
         return Ok(Answered::NothingLeft);
     };
     let (resource, infos, admissions, number) = counted.names();
     // An NSACF that is not the primary one knows by the limit that it is asked as one.
     info["acuOperationList"] =
-        json!([{ "updateFlag": flag, "snssai": slice.to_json(), HELD: held }]);
+        json!([{ "updateFlag": flag, "snssai": slice.to_json(), HELD: held.limit }]);
     let mut body = json!({
         infos: [info],
         "nfId": nf_id,
@@ -338,15 +342,15 @@ pub async fn request(
             spawn_eac_notifications(eac);
         }
         spawn_event_reports(slice);
-        let slice = slice.to_key();
-        log::info!("The share of S-NSSAI[{slice}] for {counted:?} is {share} now, was {held}");
+        let (slice, was) = (slice.to_key(), held.limit);
+        log::info!("The share of S-NSSAI[{slice}] for {counted:?} is {share} now, was {was}");
     }
     Ok(Answered::Share {
-        higher: share > held,
+        higher: share > held.limit,
     })
 }
 
-fn own_id() -> &'static str {
+pub fn own_id() -> &'static str {
     nextgcore_sbi::nf_instance_id::nf_instance_id(NfType::Nsacf)
 }
 
@@ -365,21 +369,37 @@ async fn client_of(slice: &SNssai) -> Result<Arc<SbiClient>, String> {
         Some(endpoint) => (endpoint.clone(), MAX_VALIDITY),
         None => discover(slice).await?,
     };
-    let config = nextgcore_sbi::security::sbi_peer_client_config(&host, port)
-        .with_connect_timeout(PATIENCE)
-        .with_request_timeout(PATIENCE);
-    // The User-Agent tells the primary NSACF that an NSACF asks.
-    let client = SbiClient::new(config).with_client_identity(NfType::Nsacf, own_id());
-    let client = Arc::new(attach_oauth2(client, NfType::Nsacf));
+    let client = client_to(&host, port);
     let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
     found.insert(slice.clone(), (now + validity, Arc::clone(&client)));
     Ok(client)
 }
 
+/// A client for another NSACF.
+pub fn client_to(host: &str, port: u16) -> Arc<SbiClient> {
+    let config = nextgcore_sbi::security::sbi_peer_client_config(host, port)
+        .with_connect_timeout(PATIENCE)
+        .with_request_timeout(PATIENCE);
+    // The User-Agent tells the other one that an NSACF asks.
+    let client = SbiClient::new(config).with_client_identity(NfType::Nsacf, own_id());
+    Arc::new(attach_oauth2(client, NfType::Nsacf))
+}
+
 /// Ask the NRF for the primary NSACF of `slice` (TS 23.501 §6.3.22).
 async fn discover(slice: &SNssai) -> Result<((String, u16), Duration), String> {
+    let snssais = json!([slice.to_json()]).to_string();
+    let wanted = [("snssais", snssais.as_str()), ("nsac-sai", ENTIRE_PLMN)];
+    let found = search(&wanted).await;
+    let (result, validity) = found.map_err(|why| format!("no primary_uri is set, and {why}"))?;
+    let endpoint = primary_in(&result, slice, own_id());
+    let endpoint = endpoint.ok_or("the NRF names none")?;
+    Ok((endpoint, validity))
+}
+
+/// The NSACFs that the NRF has for `wanted`, as a `SearchResult`, and how long it is valid.
+pub async fn search(wanted: &[(&str, &str)]) -> Result<(Value, Duration), String> {
     let nrf = global_context().get_nrf_uri().await;
-    let nrf = nrf.ok_or("neither primary_uri nor an NRF is configured")?;
+    let nrf = nrf.ok_or("no NRF is configured")?;
     let config = nextgcore_sbi::nrf_tls::nrf_client_config_for_uri(&nrf);
     let config = config.ok_or("the URI of the NRF is not valid")?;
     let client = SbiClient::new(
@@ -388,25 +408,20 @@ async fn discover(slice: &SNssai) -> Result<((String, u16), Duration), String> {
             .with_request_timeout(PATIENCE),
     );
     let mut request = SbiRequest::get("/nnrf-disc/v1/nf-instances");
-    let snssais = json!([slice.to_json()]).to_string();
-    for (name, value) in [
-        ("target-nf-type", "NSACF"),
-        ("requester-nf-type", "NSACF"),
-        ("snssais", snssais.as_str()),
-        ("nsac-sai", ENTIRE_PLMN),
-    ] {
-        request.http.set_param(name, value);
+    let types = [("target-nf-type", "NSACF"), ("requester-nf-type", "NSACF")];
+    for (name, value) in types.iter().chain(wanted) {
+        request.http.set_param(*name, *value);
     }
     let answer = client.send_request(request).await;
     let answer = answer.map_err(|e| format!("NRF: {e}"))?;
+    if answer.status != 200 {
+        return Err(format!("the NRF names none, status {}", answer.status));
+    }
     let result = answer.http.content.as_deref().unwrap_or_default();
     let result: Value = serde_json::from_str(result).unwrap_or_default();
-    let endpoint = primary_in(&result, slice, own_id());
-    let endpoint =
-        endpoint.ok_or_else(|| format!("the NRF names none, status {}", answer.status))?;
     let validity = result["validityPeriod"].as_u64();
     let validity = validity.map_or(VALIDITY, Duration::from_secs);
-    Ok((endpoint, validity.min(MAX_VALIDITY)))
+    Ok((result, validity.min(MAX_VALIDITY)))
 }
 
 /// The primary NSACF of `slice` in a `SearchResult`, other than `own_id`. The profile has to say
@@ -424,12 +439,17 @@ fn primary_in(result: &Value, slice: &SNssai, own_id: &str) -> Option<(String, u
         if owner_binding::same_nf_instance_id(id, own_id) || !is_primary_of(profile, slice) {
             return None;
         }
-        let services = nextgcore_sbi::service_list::services_of(profile);
-        let service = services.into_iter().find(|s| s["serviceName"] == SERVICE);
-        let host = nextgcore_sbi::nf_addressing::service_host(profile, service)?;
-        let port = nextgcore_sbi::nf_addressing::service_port(service);
-        Some((host, port.unwrap_or(7813)))
+        endpoint_of(profile, SERVICE)
     })
+}
+
+/// Host and port of a service in the profile of an NSACF.
+pub fn endpoint_of(profile: &Value, service: &str) -> Option<(String, u16)> {
+    let services = nextgcore_sbi::service_list::services_of(profile);
+    let service = services.into_iter().find(|s| s["serviceName"] == service);
+    let host = nextgcore_sbi::nf_addressing::service_host(profile, service)?;
+    let port = nextgcore_sbi::nf_addressing::service_port(service);
+    Some((host, port.unwrap_or(7813)))
 }
 
 /// Whether the profile names `slice` in a `snssaiListForEntirePlmn` (TS 29.510 §6.1.6.2.81).
@@ -466,6 +486,8 @@ pub struct Requested {
     asker: String,
     counted: Counted,
     admissions: Vec<Value>,
+    /// How long it waits for shares that come back.
+    until: Instant,
 }
 
 impl Requested {
@@ -510,13 +532,14 @@ impl Requested {
             asker,
             counted,
             admissions: Vec::new(),
+            until: Instant::now() + reclaim::PATIENCE,
         }))
     }
 
     /// The INCREASE of a UE: a higher limit for the asker, and no entry for the UE. One that
     /// was registered in another area gets an entry when no higher limit is possible, or when
     /// it is counted here already (TS 23.502 §4.2.11.2a step 6).
-    pub fn increase_for(
+    pub async fn increase_for(
         &mut self,
         s_nssai: &SNssai,
         held: Option<&Value>,
@@ -524,10 +547,10 @@ impl Requested {
     ) -> Result<(), crate::AcuFailureReason> {
         let is_primary = with_nsacf_context(|c| c.is_primary(s_nssai)) == Some(true);
         if !ue.registered || !is_primary {
-            return self.increase(s_nssai, held);
+            return self.increase(s_nssai, held).await;
         }
         let counted = with_nsacf_context(|c| c.ue_accesses(s_nssai, ue.supi));
-        if counted.is_none_or(|a| a.is_empty()) && self.increase(s_nssai, held).is_ok() {
+        if counted.is_none_or(|a| a.is_empty()) && self.increase(s_nssai, held).await.is_ok() {
             return Ok(());
         }
         let admitted = with_nsacf_context(|c| c.admit_ue(s_nssai, ue.nf_id, ue.supi, ue.accesses));
@@ -553,17 +576,27 @@ impl Requested {
         with_nsacf_context(release).unwrap_or(ReleaseOutcome::SliceNotFound)
     }
 
-    /// Raise the limit of the asker for `s_nssai`; else why not.
-    pub fn increase(
+    /// Raise the limit of the asker for `s_nssai`; else why not. When nothing is left, others
+    /// give back what they do not use.
+    pub async fn increase(
         &mut self,
         s_nssai: &SNssai,
         held: Option<&Value>,
     ) -> Result<(), crate::AcuFailureReason> {
         use crate::AcuFailureReason::{ExceedMaxPduNum, ExceedMaxUeNum, SliceNotFound};
         let held = held.and_then(Value::as_u64);
-        let (asker, counted) = (&self.asker, self.counted);
-        let answer = with_nsacf_context(|c| c.give_share(s_nssai, counted, asker, held));
-        match answer.unwrap_or(Answer::NotPrimary) {
+        let (asker, counted) = (self.asker.as_str(), self.counted);
+        let give = || {
+            let answer = with_nsacf_context(|c| c.give_share(s_nssai, counted, asker, held));
+            answer.unwrap_or(Answer::NotPrimary)
+        };
+        let mut answer = give();
+        if matches!(answer, Answer::NothingLeft)
+            && reclaim::free(s_nssai, counted, Some(asker), self.until).await
+        {
+            answer = give();
+        }
+        match answer {
             Answer::Share(share, eac) => {
                 if let Some(eac) = eac {
                     spawn_eac_notifications(eac);
