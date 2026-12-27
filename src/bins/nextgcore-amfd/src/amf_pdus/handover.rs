@@ -300,31 +300,33 @@ pub(crate) fn handover_request(m: &t::HandoverRequest) -> Vec<u8> {
         s_nssai(&mut sessions, &s.s_nssai);
         sessions.open(&s.transfer);
     }
-    pdu(
-        0,
-        13,
-        0,
-        &[
-            (10, 0, amf_ue_ngap_id(m.amf_ue_ngap_id)),
-            (29, 0, handover_type(m.handover_type)),
-            (15, 1, cause(&m.cause)),
-            (110, 0, ambr.finish()),
-            (
-                119,
-                0,
-                ue_security_capabilities(&m.ue_security_capabilities),
-            ),
-            (93, 0, security_context(&m.security_context)),
-            (73, 0, sessions.finish()),
-            (0, 0, allowed_nssai(&m.allowed_nssai)),
-            (
-                101,
-                0,
-                crate::aper_golden::open_value(&m.source_to_target_container),
-            ),
-            (28, 0, guami(&m.guami)),
-        ],
-    )
+    let mut ies = vec![
+        (10, 0, amf_ue_ngap_id(m.amf_ue_ngap_id)),
+        (29, 0, handover_type(m.handover_type)),
+        (15, 1, cause(&m.cause)),
+        (110, 0, ambr.finish()),
+        (
+            119,
+            0,
+            ue_security_capabilities(&m.ue_security_capabilities),
+        ),
+        (93, 0, security_context(&m.security_context)),
+    ];
+    if m.new_security_context {
+        // ENUMERATED {true, ...}: the extension bit.
+        ies.push((41, 0, vec![0x00]));
+    }
+    ies.extend([
+        (73, 0, sessions.finish()),
+        (0, 0, allowed_nssai(&m.allowed_nssai)),
+        (
+            101,
+            0,
+            crate::aper_golden::open_value(&m.source_to_target_container),
+        ),
+        (28, 0, guami(&m.guami)),
+    ]);
+    pdu(0, 13, 0, &ies)
 }
 
 /// HANDOVER COMMAND (§9.2.3.2): successfulOutcome, id-HandoverPreparation
@@ -403,6 +405,9 @@ pub(crate) fn path_switch_request_acknowledge(
         ies.push((119, 0, ue_security_capabilities(c)));
     }
     ies.push((93, 0, security_context(&m.security_context)));
+    if m.new_security_context {
+        ies.push((41, 0, vec![0x00]));
+    }
     let switched: Vec<(u8, &[u8])> = m
         .switched_list
         .iter()
@@ -676,6 +681,7 @@ mod tests {
                 next_hop_chaining_count: 0,
                 next_hop: [0; 32],
             },
+            new_security_context: false,
             pdu_session_list: vec![t::PduSessionResourceSetupItemHoReq {
                 pdu_session_id: 1,
                 s_nssai: t::SNssai { sst: 1, sd: None },
@@ -727,6 +733,7 @@ mod tests {
                 next_hop_chaining_count: 3,
                 next_hop: [0xa5; 32],
             },
+            new_security_context: false,
             switched_list: vec![t::PduSessionResourceSwitchedItem {
                 pdu_session_id: 1,
                 transfer: vec![0x00, 0x01],

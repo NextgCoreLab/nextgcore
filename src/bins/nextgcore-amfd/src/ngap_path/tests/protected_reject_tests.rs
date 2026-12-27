@@ -330,9 +330,9 @@ async fn a_request_before_the_secure_exchange_is_plain_3486() {
     }
 }
 
-/// After the authentication of an initial registration only the new keys are held. Until the
-/// SECURITY MODE COMPLETE a message under the ones of before is discarded, with no answer,
-/// and the SECURITY MODE COMMAND is still the one that is sent again.
+/// After the authentication of an initial registration a message under the keys of before is
+/// discarded until the SECURITY MODE COMPLETE, with no answer, if it is no SECURITY MODE
+/// REJECT, and the SECURITY MODE COMMAND is still the one that is sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_under_the_old_keys_before_the_complete_is_discarded_3486() {
     let mut rig = rig().await;
@@ -355,6 +355,82 @@ async fn a_message_under_the_old_keys_before_the_complete_is_discarded_3486() {
     let (again, _) = answer(&mut rig, "the command again");
     assert_eq!((again[1], again[6]), (new_context, 1));
     assert!(downlink_mac_verifies(&s.amf_ue, &again, 1));
+}
+
+/// A UE that refuses the SECURITY MODE COMMAND says so under the keys that it had before
+/// (TS 24.501 §5.4.2.5). That ends the procedure at once, in every kind of registration. A
+/// SECURITY MODE REJECT that nothing verifies, or that was not asked for, changes nothing
+/// (#3504).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_security_mode_reject_under_the_keys_of_before_ends_the_procedure_3504() {
+    let mut rig = rig().await;
+    let secured = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+    let new_context =
+        security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT;
+    let reject = [0x7E, 0x00, message_type::SECURITY_MODE_REJECT, 23];
+    for (n, kind) in (3560..).zip([INITIAL, MOBILITY_UPDATING, EMERGENCY]) {
+        let x = ciphering(&mut rig, n, At::Connected);
+        let answers_of = vec![Method::Aka.starts(), Method::Aka.confirms(Some(X))];
+        let _ausf = Ausf::of(&rig, answers_of).await;
+        // A UE that names itself by its SUCI is authenticated again.
+        from_x(&mut rig, &x, &as_suci(Y, kind), 5).await;
+        answer(&mut rig, "the challenge");
+        // Under the keys in use, but there is no command yet.
+        from_x(&mut rig, &x, &reject, 6).await;
+        assert_eq!(answers(&mut rig), (vec![], false), "type {kind}: too early");
+        from_x(&mut rig, &x, &authentication_response(), 7).await;
+        answer(&mut rig, "the command");
+
+        let mut forged = protect_uplink(&x.keys, &reject, secured, 8);
+        forged[3] ^= 0xFF;
+        let replayed = protect_uplink(&x.keys, &reject, secured, 7);
+        // The header is for the keys that the UE refuses.
+        let new = protect_uplink(&x.keys, &reject, new_context, 8);
+        for (what, nas) in [("forged", forged), ("replayed", replayed), ("new", new)] {
+            uplink(&mut rig.server, x.id, x.ran, &nas).await;
+            rig.server.settle_steps().await;
+            assert_eq!(answers(&mut rig), (vec![], false), "type {kind}: {what}");
+            let s = rig.server.ue_auth_state.get(x.id).expect("goes on");
+            assert!(s.awaits_security_mode_complete(), "type {kind}: {what}");
+        }
+
+        from_x(&mut rig, &x, &reject, 8).await;
+        let (nas, released) = answers(&mut rig);
+        assert!(released, "type {kind}: {nas:02x?}");
+        let left = rig.server.ue_auth_state.get(x.id);
+        assert!(left.is_none_or(|s| s.retx.is_none()), "type {kind}: T3560");
+        rig.server.forget_ue(x.id);
+    }
+}
+
+/// The keys of before are gone with the SECURITY MODE COMPLETE, and with the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_keys_of_before_do_not_outlive_the_control_3504() {
+    let mut rig = rig().await;
+    for (n, completes) in [(3570, true), (3571, false)] {
+        let x = ciphering(&mut rig, n, At::Connected);
+        let answers_of = vec![Method::Aka.starts(), Method::Aka.confirms(Some(X))];
+        let _ausf = Ausf::of(&rig, answers_of).await;
+        let request = as_suci(Y, INITIAL);
+        from_x(&mut rig, &x, &request, 5).await;
+        answer(&mut rig, "the challenge");
+        from_x(&mut rig, &x, &authentication_response(), 6).await;
+        answer(&mut rig, "the command");
+        let s = rig.server.ue_auth_state.get(x.id).expect("X");
+        assert_eq!(s.keys_before.expect("kept").knas_int, x.keys.knas_int);
+        if completes {
+            let complete = security_mode_complete_with(&s.amf_ue, &request);
+            uplink(&mut rig.server, x.id, x.ran, &complete).await;
+        } else {
+            rig.server
+                .ue_auth_state
+                .with_mut(x.id, |s| end_ng_connection(x.id, s, Vec::new()));
+        }
+        let left = rig.server.ue_auth_state.get(x.id);
+        assert!(left.is_none_or(|s| s.keys_before.is_none()), "{completes}");
+        rig.server.forget_ue(x.id);
+        take_sent_ngap(&mut rig.server);
+    }
 }
 
 /// Claimed keys are of the UE that a 5G-GUTI names, and protect nothing for the UE on this

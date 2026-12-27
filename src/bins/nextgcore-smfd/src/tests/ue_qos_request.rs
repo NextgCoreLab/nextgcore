@@ -16,7 +16,7 @@ const FILTER: [u8; 16] = [
 /// The same as the PCF gets it.
 const AS_FLOW: &str = "permit out 17 from 192.0.2.1 5004 to assigned";
 /// "Create new QoS flow description": 5QI 1 with 1 Mbps guaranteed in each direction.
-const VOICE: [u8; 16] = [0, 0x20, 0x43, 1, 1, 1, 2, 3, 6, 0, 1, 3, 3, 6, 0, 1];
+pub(super) const VOICE: [u8; 16] = [0, 0x20, 0x43, 1, 1, 1, 2, 3, 6, 0, 1, 3, 3, 6, 0, 1];
 
 /// The Requested QoS rules IE with one rule, whose octets after its length are `body`.
 fn rule_ie(qri: u8, body: &[u8]) -> Vec<u8> {
@@ -24,18 +24,18 @@ fn rule_ie(qri: u8, body: &[u8]) -> Vec<u8> {
     [&[0x7A, 0, len, qri, 0, rule][..], body].concat()
 }
 
-fn flow_ie(description: &[u8]) -> Vec<u8> {
+pub(super) fn flow_ie(description: &[u8]) -> Vec<u8> {
     [&[0x79, 0, description.len() as u8][..], description].concat()
 }
 
 /// "Create new QoS rule" with [`FILTER`], precedence 101, on the flow `qfi`.
-fn create(qfi: u8) -> Vec<u8> {
+pub(super) fn create(qfi: u8) -> Vec<u8> {
     rule_ie(0, &[&[0x21][..], &FILTER, &[101, qfi]].concat())
 }
 
 impl Session {
     /// The 5GSM message answering the UE's request with the optional IEs `ies`, and the status.
-    async fn asks(&self, pti: u8, ies: &[u8]) -> (u16, Vec<u8>) {
+    pub(super) async fn asks(&self, pti: u8, ies: &[u8]) -> (u16, Vec<u8>) {
         use base64::Engine as _;
         let psi = self.rig.binding().psi;
         let n1 = [&[0x2E, psi, pti, 0xC9][..], ies].concat();
@@ -69,7 +69,7 @@ impl Session {
 }
 
 /// The PCF's rule for [`create`] with [`VOICE`].
-fn granted() -> Value {
+pub(super) fn granted() -> Value {
     let rates = json!({ "gbrUl": "1 Mbps", "gbrDl": "1 Mbps" });
     let mut decision = own("ue-1", 101, "BIDIRECTIONAL", 1, rates);
     decision["pccRules"]["ue-1"]["flowInfos"] = json!([

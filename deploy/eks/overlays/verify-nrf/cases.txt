@@ -39,6 +39,7 @@ udm-two-entries  subscribers    disc      target-nf-type=UDM&requester-nf-type=A
 udm-no-entry     subscribers    disc      target-nf-type=UDM&requester-nf-type=AMF&supi=imsi-999700000000300  -
 chf-supi         subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&supi=imsi-999700000000150  charging
 chf-other-supi   subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&supi=imsi-999700000000200  -
+chf-nai          subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&supi=nai-999700000000150@example.org  -
 chf-other-gpsi   subscribers    disc      target-nf-type=CHF&requester-nf-type=SMF&gpsi=msisdn-99123  -
 pcf-supi         subscribers    disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=policy&supi=imsi-999700000000150  policy
 pcf-other-supi   subscribers    disc      target-nf-type=PCF&requester-nf-type=SMF&target-nf-instance-id=policy&supi=imsi-999700000000200  -

@@ -1736,6 +1736,9 @@ pub struct PolicyBinding {
     /// what the release, update and retrieve paths already key off; a value only on
     /// the session would be invisible to them.
     pub mapped_eps_bearer_id: Option<u8>,
+    /// #2664: the session is from EPS, and no modification that the UE asked for has been
+    /// completed. `false` in an older snapshot.
+    pub first_ue_modification_pending: bool,
     /// EAS address(es) the EASDF last reported for this session (#114).
     ///
     /// Recorded, not yet acted on: inserting a UL-CL toward the reported EAS is
@@ -2087,6 +2090,7 @@ impl PolicyBinding {
             easdf_dns_server: None,
             easdf_dns_server_v6: None,
             mapped_eps_bearer_id: None,
+            first_ue_modification_pending: false,
             easdf_reported_eas: Vec::new(),
             sst: 0,
             sd: None,
@@ -2286,6 +2290,8 @@ pub struct SmfContext {
     pub mtu: u16,
     /// #2666: `smf.up_security`, checked.
     pub up_security: Vec<crate::up_security::LocalPolicy>,
+    /// #2664: `smf.always_on`, checked.
+    pub always_on: Vec<crate::always_on::Entry>,
     /// #2813: `smf.served_slices`, checked.
     pub served_slices: Vec<crate::served_slices::ServedSlice>,
 
@@ -2533,6 +2539,7 @@ impl SmfContext {
             mtu: 0,
             up_security: Vec::new(),
             served_slices: Vec::new(),
+            always_on: Vec::new(),
             smf_ue_list: RwLock::new(HashMap::new()),
             sess_list: RwLock::new(HashMap::new()),
             bearer_list: RwLock::new(HashMap::new()),

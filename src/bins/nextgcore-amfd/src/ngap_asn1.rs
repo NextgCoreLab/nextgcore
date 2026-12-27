@@ -5371,6 +5371,17 @@ pub fn build_handover_request_generated(msg: &HandoverRequest) -> Option<Vec<u8>
                 ie_extensions: None,
             }),
         ),
+    ];
+    if msg.new_security_context {
+        ies.push(entry(
+            ngap_gen::ID_NEW_SECURITY_CONTEXT_IND,
+            reject(),
+            Ie::Id_NewSecurityContextInd(ngap_gen::NewSecurityContextInd(
+                ngap_gen::NewSecurityContextInd::TRUE,
+            )),
+        ));
+    }
+    ies.extend([
         entry(
             ngap_gen::ID_PDU_SESSION_RESOURCE_SETUP_LIST_HO_REQ,
             reject(),
@@ -5425,7 +5436,7 @@ pub fn build_handover_request_generated(msg: &HandoverRequest) -> Option<Vec<u8>
                 ie_extensions: None,
             }),
         ),
-    ];
+    ]);
     if let Some(list) = &msg.restrictions {
         // Before the GUAMI, the last one above.
         ies.insert(
@@ -6081,6 +6092,15 @@ pub fn build_path_switch_request_acknowledge_generated(
             ie_extensions: None,
         }),
     ));
+    if msg.new_security_context {
+        ies.push(entry(
+            ngap_gen::ID_NEW_SECURITY_CONTEXT_IND,
+            reject(),
+            Ie::Id_NewSecurityContextInd(ngap_gen::NewSecurityContextInd(
+                ngap_gen::NewSecurityContextInd::TRUE,
+            )),
+        ));
+    }
     ies.push(entry(
         ngap_gen::ID_PDU_SESSION_RESOURCE_SWITCHED_LIST,
         ignore(),
@@ -14917,6 +14937,7 @@ mod handover_3b_ii_tests {
                 next_hop_chaining_count: ncc,
                 next_hop: [ncc ^ 0x5A; 32],
             },
+            new_security_context: ncc == 0,
             pdu_session_list: (1..=sessions)
                 .map(|psi| PduSessionResourceSetupItemHoReq {
                     pdu_session_id: psi,
@@ -15569,6 +15590,7 @@ mod path_switch_tests {
                 next_hop_chaining_count: 3,
                 next_hop: [0xA5; 32],
             },
+            new_security_context: released == 1,
             switched_list: (1..=switched)
                 .map(|psi| PduSessionResourceSwitchedItem {
                     pdu_session_id: psi,

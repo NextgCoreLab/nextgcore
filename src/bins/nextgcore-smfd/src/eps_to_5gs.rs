@@ -1392,6 +1392,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         easdf_dns_server_v6: None,
                         easdf_reported_eas: Vec::new(),
                         mapped_eps_bearer_id: Some(default_bearer.ebi),
+                        first_ue_modification_pending: true,
                         sst: sess.s_nssai.sst,
                         sd: sd_hex.clone(),
                         sdm_subscription_id: None,
@@ -4795,6 +4796,7 @@ mod tests {
         let reference = prepare_eps_to_5gs_with_forwarding(pgw_c).await;
         let binding = crate::lookup_policy_binding(&reference).expect("the move's binding");
         assert!(binding.callback_tokens, "a binding made since #1518");
+        assert!(binding.first_ue_modification_pending, "#2664");
         assert!(binding.sm_policy_notify_token.is_none());
         let mut refused = Vec::new();
         for path in [

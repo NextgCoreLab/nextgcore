@@ -35,13 +35,20 @@ enum Does {
     Answers(u16),
     /// It has the request, and is silent.
     Nothing,
-    AnswersLate,
 }
+
+/// The requests whose path ends with this get no answer while the lock is held.
+type Held = (&'static str, Arc<tokio::sync::Mutex<()>>);
+
+/// How long a test waits for what it needs next.
+const WAIT: Duration = Duration::from_secs(10);
+const SLICE_SELECTION: &str = "/network-slice-information";
 
 struct Peers {
     nrf: Result<Vec<Value>, u16>,
     nssf: Option<Value>,
     amf: Does,
+    held: Vec<Held>,
     got: Vec<SbiRequest>,
 }
 
@@ -102,11 +109,17 @@ async fn answer(peers: Shared, request: SbiRequest) -> SbiResponse {
     let path = request.header.uri.split('?').next().unwrap_or("");
     let (path, method) = (path.to_string(), request.header.method.clone());
     let wanted = request.http.params.get("target-nf-instance-id").cloned();
-    let (nrf, nssf, does) = {
+    let (nrf, nssf, does, held) = {
         let mut peers = peers.lock().expect("peers");
         peers.got.push(request);
-        (peers.nrf.clone(), peers.nssf.clone(), peers.amf)
+        // The last one: a test can hold the same requests again.
+        let held = peers.held.iter().rfind(|(end, _)| path.ends_with(end));
+        let held = held.cloned();
+        (peers.nrf.clone(), peers.nssf.clone(), peers.amf, held)
     };
+    if let Some((_, gate)) = held {
+        drop(gate.lock().await);
+    }
     let ok = |body: Value| SbiResponse::ok().with_json_body(&body).expect("json");
     let nssai = json!({
         "defaultSingleNssais": [slice(1)], "singleNssais": [slice(3)],
@@ -130,10 +143,6 @@ async fn answer(peers: Shared, request: SbiRequest) -> SbiResponse {
             Does::Answers(status) => SbiResponse::with_status(status),
             Does::Nothing => {
                 tokio::time::sleep(Duration::from_secs(20)).await;
-                SbiResponse::no_content()
-            }
-            Does::AnswersLate => {
-                tokio::time::sleep(Duration::from_millis(400)).await;
                 SbiResponse::no_content()
             }
         };
@@ -183,6 +192,7 @@ async fn rig() -> Rig {
         nrf: Ok(Vec::new()),
         nssf: Some(selection(&[1, 3], names(&[OTHER_AMF]))),
         amf: Does::Answers(204),
+        held: Vec::new(),
         got: Vec::new(),
     }));
     let shared = Arc::clone(&peers);
@@ -315,6 +325,23 @@ impl Rig {
         self.peers().got.iter().filter(is_it).cloned().collect()
     }
 
+    /// The requests to `end` that come from now on are answered when the guard is dropped.
+    fn holds(&self, end: &'static str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        self.peers().held.push((end, Arc::clone(&gate)));
+        gate.try_lock_owned().expect("it is new")
+    }
+
+    /// The answers are handled until `n` requests to `end` have come.
+    async fn asked(&mut self, end: &str, n: usize) {
+        let started = Instant::now();
+        while self.got(end).len() < n {
+            assert!(started.elapsed() < WAIT, "{end} is not asked");
+            self.server.process_registration_answers().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     fn passed_on(&self) -> Vec<SbiRequest> {
         self.got(CALLBACK)
     }
@@ -326,10 +353,8 @@ impl Rig {
 
     /// The old AMF is told these outcomes, which run on their own.
     async fn told_old_amf(&self) -> Vec<Value> {
-        for _ in 0..100 {
-            if !self.got("/transfer-update").is_empty() {
-                break;
-            }
+        let started = Instant::now();
+        while self.got("/transfer-update").is_empty() && started.elapsed() < WAIT {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let of = |r: &SbiRequest| body_of(r)["transferStatus"].clone();
@@ -739,22 +764,25 @@ async fn a_pause_holds_for_a_registration_that_is_being_placed_3274() {
     let mut rig = rig().await;
     rig.peers().amf = Does::Answers(500);
     let (first, second) = (3_274_105, 3_274_106);
+    let outcome = rig.holds(CALLBACK);
     rig.ue(first, &initial());
     rig.completes_security(first, &initial()).await;
-    while rig.passed_on().is_empty() {
-        rig.server.process_registration_answers().await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    // The AMF of the second one is selected before the outcome of the first is known.
+    rig.asked(CALLBACK, 1).await;
+    // The question for the second one is asked before the outcome of the first is known, and
+    // answered after that.
+    let selection = rig.holds(SLICE_SELECTION);
     rig.ue(second, &initial());
     rig.completes_security(second, &initial()).await;
+    assert!(rig.server.silent_amfs.at(Instant::now()).is_empty());
     rig.server.forget_ue(first);
+    drop(outcome);
     let started = Instant::now();
     while rig.server.silent_amfs.at(Instant::now()).is_empty() {
-        assert!(started.elapsed() < Duration::from_secs(5), "no pause");
+        assert!(started.elapsed() < WAIT, "no pause");
         rig.server.process_registration_answers().await;
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+    drop(selection);
     rig.server.settle_steps().await;
     assert!(rig.server.ue_auth_state.contains(second));
     assert_eq!(rig.passed_on().len(), 1);
@@ -811,15 +839,12 @@ fn decoded_release(pdu: &[u8]) -> (u64, u32, g::Cause) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ue_on_its_way_is_not_served_here_3274() {
     let mut rig = rig().await;
-    rig.peers().amf = Does::AnswersLate;
     for (ue, is_lost) in [(3_274_040, false), (3_274_041, true)] {
         rig.peers().got.clear();
+        let answer = rig.holds(CALLBACK);
         rig.ue(ue, &initial());
         rig.completes_security(ue, &initial()).await;
-        while rig.passed_on().is_empty() {
-            rig.server.process_registration_answers().await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        rig.asked(CALLBACK, 1).await;
         assert!(rig.server.is_passed_on(ue));
         // An IDENTITY REQUEST would be the answer to a request that is not understood.
         let nas = as_itself(74);
@@ -839,6 +864,7 @@ async fn a_ue_on_its_way_is_not_served_here_3274() {
         if is_lost {
             rig.server.forget_ue(ue);
         }
+        drop(answer);
         rig.server.settle_steps().await;
         assert!(rig.at_gnb().is_empty());
         assert!(!rig.server.ue_auth_state.contains(ue));
@@ -852,12 +878,14 @@ async fn a_ue_on_its_way_is_not_served_here_3274() {
 async fn an_overdue_question_leaves_the_registration_here_3274() {
     let ue = 3_274_045;
     let mut rig = rig().await;
+    let selection = rig.holds(SLICE_SELECTION);
     rig.ue(ue, &initial());
     rig.completes_security(ue, &initial()).await;
     let left = rig.server.step_deadline(ue).expect("a step") - Instant::now();
     assert!(left <= Duration::from_secs(3), "{left:?}");
     rig.server.steps_are_overdue();
     rig.server.process_registration_answers().await;
+    drop(selection);
     rig.server.settle_steps().await;
     assert!(rig.passed_on().is_empty());
     let ics = ics_of(&rig.at_gnb());
@@ -873,10 +901,7 @@ async fn an_overdue_answer_ends_the_registration_3274() {
     rig.peers().amf = Does::Nothing;
     rig.ue(ue, &initial());
     rig.completes_security(ue, &initial()).await;
-    while rig.passed_on().is_empty() {
-        rig.server.process_registration_answers().await;
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    rig.asked(CALLBACK, 1).await;
     rig.server.steps_are_overdue();
     rig.server.process_registration_answers().await;
     let sent = rig.at_gnb();
@@ -1045,6 +1070,7 @@ async fn the_old_amf_is_told_the_outcome_once_3274() {
     rig.server.silent_amfs = Default::default();
     rig.peers().amf = Does::Answers(403);
     rig.peers().got.clear();
+    let answer = rig.holds(CALLBACK);
     let ue = 3_274_073;
     let nas = update(ue as u32);
     rig.ue(ue, &nas);
@@ -1053,11 +1079,10 @@ async fn the_old_amf_is_told_the_outcome_once_3274() {
         .ue_auth_state
         .with_mut(ue, |s| s.pending_context_transfer = Some(old));
     rig.completes_security(ue, &nas).await;
-    while !rig.server.is_passed_on(ue) {
-        rig.server.process_registration_answers().await;
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    rig.asked(CALLBACK, 1).await;
+    assert!(rig.server.is_passed_on(ue));
     rig.server.forget_ue(ue);
+    drop(answer);
     rig.server.settle_steps().await;
     assert_eq!(rig.told_old_amf().await, vec![json!("NOT_TRANSFERRED")]);
 }
@@ -1332,7 +1357,9 @@ async fn the_context_is_kept_without_the_keys_3274() {
     request.oauth2_subject = Some(FIRST_AMF.to_string());
     let nrf = format!("http://127.0.0.1:{}", rig.port);
     let taken = async {
+        let started = Instant::now();
         loop {
+            assert!(started.elapsed() < WAIT, "the NGAP task is not asked");
             if let Some((received, _)) = amf_reallocation::take_asked().pop() {
                 return received.ue_context;
             }

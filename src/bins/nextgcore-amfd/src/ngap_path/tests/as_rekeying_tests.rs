@@ -310,47 +310,282 @@ async fn the_key_waits_for_a_running_procedure() {
     server.forget_ue(id);
 }
 
-/// The UE moves with an Xn handover while the key is at the old gNB. The new gNB gets the next
-/// hop of the chain the UE is on, and then the key.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_path_switch_before_the_answer_keeps_the_old_chain_and_the_key_follows() {
-    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    for refused in [false, true] {
-        let mut server = capturing_ngap_server().await;
-        let (id, ran) = (28_100_005, 2_810_005);
-        connected_ue(&mut server, id, ran, 0x2810_0005);
-        server.ue_auth_state.with_mut(id, |s| {
-            s.amf_ue.replace_kamf([0xB0; 32]);
-        });
-        server.as_key_after_security_mode(id).await;
-        let key = sent_keys(&mut server, id);
-        assert_eq!(key.len(), 1);
-        if refused {
-            let xn = g::CauseRadioNetwork::XN_HANDOVER_TRIGGERED;
-            gnb_answers(&mut server, ASSOC, id, ran, Some(xn)).await;
-        }
+/// Where the key of the new K_AMF is when the UE goes to another gNB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Key {
+    /// The gNB was not sent it yet.
+    Due,
+    Unanswered,
+    Refused,
+    /// A further authentication: its SECURITY MODE COMMAND is unanswered.
+    Commanded,
+    /// There is no new K_AMF.
+    None,
+}
 
-        let (_smf, port, _calls) = path_switch_smf().await;
-        let session = (id, 1);
-        let smf = ("127.0.0.1".to_string(), port).into();
-        server.sm_context_refs.insert(session, "ps2810".to_string());
-        server.sm_context_smfs.insert(session, smf);
+const ALL_KEYS: [Key; 5] = [
+    Key::Due,
+    Key::Unanswered,
+    Key::Refused,
+    Key::Commanded,
+    Key::None,
+];
+
+/// The {NCC, NH} of a gNB, and whether it is a K_gNB of a new K_AMF.
+type Hop = (u8, Vec<u8>, bool);
+
+/// A UE with a session at the SMF on `port`, whose `key` is as named, and what the next gNB
+/// has to get.
+async fn ue_with(server: &mut NgapServer, id: u64, ran: u32, key: Key, port: u16) -> Hop {
+    connected_ue(server, id, ran, 0x3469_0000 + ran);
+    let smf = ("127.0.0.1".to_string(), port).into();
+    server
+        .sm_context_refs
+        .insert((id, 1), format!("sm3469-{id}"));
+    server.sm_context_smfs.insert((id, 1), smf);
+    let count = server.ue_auth_state.with_mut(id, |s| {
+        s.amf_ue.allowed_nssai = vec![crate::context::SNssai { sst: 1, sd: None }];
+        if key != Key::None {
+            s.amf_ue.replace_kamf([0xB0; 32]);
+        }
+        s.amf_ue.ul_count
+    });
+    match key {
+        Key::Due => {
+            server
+                .ue_auth_state
+                .with_mut(id, |s| s.as_rekeying.due = count);
+        }
+        Key::Unanswered | Key::Refused => {
+            server.as_key_after_security_mode(id).await;
+            assert_eq!(sent_keys(server, id).len(), 1);
+        }
+        Key::Commanded | Key::None => {}
+    }
+    if key == Key::Refused {
+        let xn = g::CauseRadioNetwork::XN_HANDOVER_TRIGGERED;
+        gnb_answers(server, ASSOC, id, ran, Some(xn)).await;
+    }
+    if key == Key::Commanded {
+        server
+            .ue_auth_state
+            .with_mut(id, |s| s.as_rekeying.due = count);
+        let plain = vec![0x7E, 0, message_type::SECURITY_MODE_COMMAND];
+        let sht = security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT;
+        let nas = RetxNas::Protected { plain, sht };
+        server.arm_retx(id, NasProcTimer::T3560, vec![0], nas);
+    }
+    match key {
+        Key::Commanded | Key::None => {
+            let nh = nextgcore_kdf_nh_gnb(&OLD_KAMF, &old_nh());
+            (2, nh.to_vec(), false)
+        }
+        _ => (0, kgnb_from(&[0xB0; 32], count.expect("UE")).to_vec(), true),
+    }
+}
+
+/// The Security Context that `association` got in a PATH SWITCH REQUEST ACKNOWLEDGE or a
+/// HANDOVER REQUEST.
+fn hop_at(server: &mut NgapServer, association: u64, what: &str) -> Hop {
+    let sent = take_sent_ngap(server);
+    let to_it: Vec<_> = sent.iter().filter(|(to, _)| *to == association).collect();
+    assert_eq!(to_it.len(), 1, "{what}");
+    let (mut hop, mut is_new) = (None, false);
+    match nextgcore_ngap_gen::decode(&to_it[0].1).expect("decodes") {
+        g::NGAP_PDU::SuccessfulOutcome(m) => {
+            let g::SuccessfulOutcomeValue::Id_PathSwitchRequest(ack) = m.value else {
+                panic!("{what}: no acknowledge");
+            };
+            for ie in ack.protocol_i_es.0 {
+                use g::PathSwitchRequestAcknowledgeProtocolIEs_EntryValue as Ie;
+                match ie.value {
+                    Ie::Id_SecurityContext(c) => hop = Some(c),
+                    Ie::Id_NewSecurityContextInd(_) => is_new = true,
+                    _ => {}
+                }
+            }
+        }
+        g::NGAP_PDU::InitiatingMessage(m) => {
+            let g::InitiatingMessageValue::Id_HandoverResourceAllocation(request) = m.value else {
+                panic!("{what}: no request");
+            };
+            for ie in request.protocol_i_es.0 {
+                use g::HandoverRequestProtocolIEs_EntryValue as Ie;
+                match ie.value {
+                    Ie::Id_SecurityContext(c) => hop = Some(c),
+                    Ie::Id_NewSecurityContextInd(_) => is_new = true,
+                    _ => {}
+                }
+            }
+        }
+        _ => panic!("{what}: a failure"),
+    }
+    let hop = hop.expect("mandatory");
+    let ncc = hop.next_hop_chaining_count.0;
+    (ncc, hop.next_hop_nh.0.into_vec(), is_new)
+}
+
+/// The UE is at `gnb`, which was given `given`. With the key of the new K_AMF in it the chain
+/// starts from that key, and no UE CONTEXT MODIFICATION REQUEST brings it a second time.
+async fn chain_after(server: &mut NgapServer, id: u64, given: &Hop, key: Key, gnb: u64) {
+    if given.2 {
+        let kgnb: [u8; 32] = given.1.clone().try_into().expect("256 bits");
+        let nh = nextgcore_kdf_nh_gnb(&[0xB0; 32], &kgnb);
+        assert_eq!(keys(server, id), (kgnb, nh, 1), "{key:?}");
+        let next = (2, nextgcore_kdf_nh_gnb(&[0xB0; 32], &nh));
+        assert_eq!(next_hop(server, id), next, "{key:?}");
+    } else {
+        let nh = given.1.clone().try_into().expect("256 bits");
+        assert_eq!(keys(server, id), (OLD_KGNB, nh, given.0), "{key:?}");
+    }
+    let _ = take_sent_ngap(server);
+    server.waiting_as_keys.insert(id);
+    server.process_waiting_as_keys().await;
+    assert_eq!(sent_keys(server, id), [], "{key:?}");
+    if key == Key::Commanded {
+        // It follows the security mode control.
+        server.ue_auth_state.with_mut(id, |s| s.retx = None);
+        server.process_waiting_as_keys().await;
+        let sent = sent_keys(server, id);
+        assert_eq!((sent.len(), sent[0].0), (1, gnb), "{key:?}");
+    }
+}
+
+/// #3469, §6.9.2.3.2: a PATH SWITCH REQUEST ACKNOWLEDGE has the K_gNB of a new K_AMF that no
+/// gNB has confirmed, with NCC 0 and a New Security Context Indicator. While a security mode
+/// control runs it has the next hop (§6.9.5.1 rule 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_path_switch_brings_the_key_of_a_new_kamf_3469() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_smf, port, _calls) = path_switch_smf().await;
+    for (n, key) in (0u32..).zip(ALL_KEYS) {
+        let mut server = capturing_ngap_server().await;
+        let (id, ran) = (34_690_000 + u64::from(n), 34_690 + n);
+        let wanted = ue_with(&mut server, id, ran, key, port).await;
+        let before = keys(&server, id);
         let switch = super::path_switch_request_pdu(id, 88, &[1]);
         let handled = server.handle_path_switch_request(NEW_GNB, &switch).await;
         handled.expect("handled");
-        drive_sbi(&mut server).await;
-        let nh = nextgcore_kdf_nh_gnb(&OLD_KAMF, &old_nh());
-        assert_eq!(keys(&server, id), (OLD_KGNB, nh, 2), "refused={refused}");
-
-        let _ = take_sent_ngap(&mut server);
+        // Its SMF has not answered: no key goes to the gNB of before.
         server.waiting_as_keys.insert(id);
         server.process_waiting_as_keys().await;
-        // drive_sbi may have sent it already; then it waits for its answer.
-        gnb_answers(&mut server, NEW_GNB, id, 88, None).await;
-        let new = kgnb_from(&[0xB0; 32], 4);
-        assert_eq!(key[0].1.as_deref(), Some(&new[..]));
-        let new_nh = nextgcore_kdf_nh_gnb(&[0xB0; 32], &new);
-        assert_eq!(keys(&server, id), (new, new_nh, 1), "refused={refused}");
+        assert!(take_sent_ngap(&mut server).is_empty(), "{key:?}");
+        assert_eq!(keys(&server, id), before, "{key:?}");
+        drive_sbi(&mut server).await;
+        let given = hop_at(&mut server, NEW_GNB, "the acknowledge");
+        assert_eq!(given, wanted, "{key:?}");
+        // The gNB of before answers late.
+        gnb_answers(&mut server, ASSOC, id, ran, Some(0)).await;
+        chain_after(&mut server, id, &given, key, NEW_GNB).await;
+        server.forget_ue(id);
+    }
+}
+
+/// A path switch that fails leaves the UE and the key where they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_path_switch_leaves_the_key_due_3469() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let mut server = capturing_ngap_server().await;
+    let (id, ran) = (34_690_010, 34_700);
+    let down = nextgcore_sbi::test_support::down_port();
+    let wanted = ue_with(&mut server, id, ran, Key::Due, down.port()).await;
+    let switch = super::path_switch_request_pdu(id, 88, &[1]);
+    let handled = server.handle_path_switch_request(NEW_GNB, &switch).await;
+    handled.expect("handled");
+    drive_sbi(&mut server).await;
+    let _ = take_sent_ngap(&mut server);
+    assert_eq!(keys(&server, id), (OLD_KGNB, old_nh(), 1));
+    server.waiting_as_keys.insert(id);
+    server.process_waiting_as_keys().await;
+    assert_eq!(sent_keys(&mut server, id), [(ASSOC, Some(wanted.1), true)]);
+    server.forget_ue(id);
+}
+
+/// A SECURITY MODE COMMAND waits for the end of a path switch (§6.9.5.1 rule 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_security_mode_command_waits_for_a_path_switch_3469() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let mut rig = rig().await;
+    let _guamis = super::serve_only_local_guami();
+    let server = &mut rig.server;
+    let (_smf, port, _calls) = path_switch_smf().await;
+    let (id, ran) = (34_690_020, 34_710);
+    let tmsi = 0x3469_0000 + ran;
+    ue_with(server, id, ran, Key::None, port).await;
+    let switch = super::path_switch_request_pdu(id, 88, &[1]);
+    let handled = server.handle_path_switch_request(NEW_GNB, &switch).await;
+    handled.expect("handled");
+    has_authenticated(server, id, ran, tmsi, INITIAL).await;
+    server.process_waiting_as_keys().await;
+    assert_eq!(commands(server), [[0u8; 0]; 0], "it waits");
+    drive_sbi(server).await;
+    let _ = take_sent_ngap(server);
+    server.waiting_as_keys.insert(id);
+    server.process_waiting_as_keys().await;
+    let s = server.ue_auth_state.get(id).expect("UE");
+    assert!(s.awaits_security_mode_complete(), "sent");
+    server.forget_ue(id);
+}
+
+/// #3469, §6.9.2.3.3: the same for the target gNB of an N2 handover. Until the UE is there the
+/// keys stay; a handover that fails leaves the key to be given again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_request_brings_the_key_of_a_new_kamf_3469() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    let (_smf, port, _seen) = handover_smf().await;
+    for (n, key) in (0u32..).zip(ALL_KEYS) {
+        let mut server = capturing_ngap_server().await;
+        let (source_gnb, target_gnb) = (0x7_3469, 0x7_3470);
+        seed_gnb_session_with_id(&server, ASSOC, source_gnb).await;
+        seed_gnb_session_with_id(&server, NEW_GNB, target_gnb).await;
+        let (id, ran) = (34_690_030 + u64::from(n), 34_720 + n);
+        let mut wanted = ue_with(&mut server, id, ran, key, port).await;
+        let _ = take_sent_ngap(&mut server);
+        for fails in [true, false] {
+            let what = format!("{key:?}, fails={fails}");
+            let before = keys(&server, id);
+            let required = handover_required_pdu(id, ran, target_gnb, &[1]);
+            let handled = server.handle_handover_required(ASSOC, &required).await;
+            handled.expect("handled");
+            drive_sbi(&mut server).await;
+            let given = hop_at(&mut server, NEW_GNB, &what);
+            assert_eq!(given, wanted, "{what}");
+            if given.2 {
+                assert_eq!(keys(&server, id), before, "{what}: not there yet");
+            }
+            if fails {
+                let failure =
+                    crate::gnb_pdus::handover_failure(&crate::ngap_types::HandoverFailure {
+                        amf_ue_ngap_id: id,
+                        cause: crate::ngap_types::Cause::RadioNetwork(
+                            crate::ngap_types::CauseRadioNetwork::CellNotAvailable,
+                        ),
+                        criticality_diagnostics: None,
+                        failure_container: None,
+                    });
+                let handled = server.handle_handover_failure(NEW_GNB, &failure).await;
+                handled.expect("handled");
+                drive_sbi(&mut server).await;
+                if given.2 {
+                    assert_eq!(keys(&server, id), before, "{what}");
+                } else {
+                    // An NH is not given twice.
+                    let nh = given.1.try_into().expect("256 bits");
+                    let nh = nextgcore_kdf_nh_gnb(&OLD_KAMF, &nh);
+                    wanted = (given.0 + 1, nh.to_vec(), false);
+                }
+                let _ = take_sent_ngap(&mut server);
+                continue;
+            }
+            let ack = handover_ack_pdu(id, 9, &[(1, vec![0xA1])]);
+            let handled = server.handle_handover_request_acknowledge(NEW_GNB, &ack);
+            handled.await.expect("handled");
+            drive_sbi(&mut server).await;
+            let notify = super::handover_notify_pdu(id, 9);
+            let arrived = server.handle_handover_notify(NEW_GNB, &notify).await;
+            arrived.expect("handled");
+            chain_after(&mut server, id, &given, key, NEW_GNB).await;
+        }
         server.forget_ue(id);
     }
 }

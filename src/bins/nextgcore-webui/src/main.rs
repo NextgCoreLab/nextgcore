@@ -1274,6 +1274,7 @@ async fn serve_tls(
     acceptor: tokio_rustls::TlsAcceptor,
     app: Router,
 ) -> Result<()> {
+    let failed_accepts = Arc::new(nextgcore_sbi::failed_accepts::FailedAccepts::default());
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -1284,11 +1285,12 @@ async fn serve_tls(
         };
         let acceptor = acceptor.clone();
         let service = app.clone();
+        let failed_accepts = failed_accepts.clone();
         tokio::spawn(async move {
             let tls_stream = match acceptor.accept(stream).await {
                 Ok(s) => s,
                 Err(e) => {
-                    log::warn!("TLS handshake with {peer} failed: {e}");
+                    failed_accepts.log("webui", peer, &e);
                     return;
                 }
             };

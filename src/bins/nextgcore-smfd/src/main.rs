@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod address_pools; // #2669: the UE address pools of smf.session
+mod always_on; // #2664: always-on PDU sessions (TS 23.501 §5.6.13)
 mod binding;
 mod charging; // #2737: the charging decisions of the PCF
 mod charging_session; // #2737: the charging session at the CHF
@@ -60,6 +61,7 @@ mod gn_build;
 mod gn_handler;
 mod gsm_build;
 mod gsm_handler;
+mod gsm_ies; // #2671: the optional IEs of a 5GSM message
 mod gsm_sm;
 mod gtp_build;
 mod gtp_handler;
@@ -908,6 +910,8 @@ struct SmfSection {
     session: Option<Vec<address_pools::SessionYaml>>,
     /// #2666: the user plane security per DNN and S-NSSAI, for a subscription without one.
     up_security: Option<Vec<up_security::UpSecurityYaml>>,
+    /// #2664: the always-on PDU sessions per DNN and S-NSSAI.
+    always_on: Option<Vec<always_on::AlwaysOnYaml>>,
     /// #2813: the slices and DNNs that the NRF is told.
     served_slices: Option<Vec<served_slices::ServedSliceYaml>>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
@@ -1005,6 +1009,8 @@ struct SmfConfig {
     gtpu_addr: Option<std::net::Ipv4Addr>,
     /// `smf.up_security`.
     up_security: Vec<up_security::LocalPolicy>,
+    /// `smf.always_on`.
+    always_on: Vec<always_on::Entry>,
     /// `smf.served_slices`.
     served_slices: Vec<served_slices::ServedSlice>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
@@ -1052,6 +1058,7 @@ impl Default for SmfConfig {
             dns_servers: Vec::new(),
             mtu: None,
             up_security: Vec::new(),
+            always_on: Vec::new(),
             served_slices: Vec::new(),
             pools: Default::default(),
             session_types: Vec::new(),
@@ -1164,6 +1171,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         }
         config.up_security = up_security::parse(smf.up_security.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.up_security {e}"))?;
+        config.always_on = always_on::parse(smf.always_on.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.always_on {e}"))?;
         config.served_slices = served_slices::parse(smf.served_slices.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.served_slices {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
@@ -1571,6 +1580,7 @@ async fn main() -> Result<()> {
     // Before the state is restored: its addresses go back into these pools.
     if let Ok(mut ctx) = smf_self().write() {
         ctx.up_security = config.up_security.clone();
+        ctx.always_on = config.always_on.clone();
         ctx.served_slices = config.served_slices.clone();
         let warning = served_slices::warning(&ctx.served_slices, udm::configured_pgw_fqdn());
         if let Some(text) = warning {
@@ -5948,6 +5958,11 @@ async fn adopt_existing_session(
         binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
         binding.default_flow_rates(),
         Default::default(),
+        always_on::indication(
+            &binding.dnn,
+            (binding.sst, binding.sd.as_deref()),
+            create.n1.always_on_requested,
+        ),
     );
     log::info!(
         "ref={reference} (PSI {}): existing PDU session taken over",
@@ -6421,6 +6436,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
     // a base64 string. `resolve_binary_ref` accepts both.
     // #2666: the UE's maximum data rate for integrity protection.
     let integrity_max_rate;
+    let always_on_requested;
     let (pti, requested_type, requested_ssc) =
         match resolve_binary_ref(request, &req_body["n1SmMsg"]) {
             Some(n1_bytes) => match policy::parse_establishment_request(&n1_bytes) {
@@ -6441,6 +6457,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                         req.integrity_max_rate
                     );
                     integrity_max_rate = req.integrity_max_rate;
+                    always_on_requested = req.always_on_requested;
                     if req.pti == PTI_RESERVED {
                         // TS 24.501 §7.3.1 d): ignored, so nothing for the UE.
                         return eps_to_5gs::sm_context_error(
@@ -7660,6 +7677,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     easdf_dns_server_v6: easdf_dns_servers.v6,
                     easdf_reported_eas: Vec::new(),
                     mapped_eps_bearer_id,
+                    first_ue_modification_pending: false,
                     sst,
                     sd: snssai_sd.clone(),
                     sdm_subscription_id: sdm_subscription.as_ref().map(|s| s.id.clone()),
@@ -7762,6 +7780,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         mapped_eps_bearer_id,
         session_qos.default_rates,
         qos_flow::all_for_ue(&sdf_rules, &qos_flows),
+        always_on::indication(&dnn, (sst, snssai_sd.as_deref()), always_on_requested),
     );
 
     // ---- N2 SM Information: real-APER PDUSessionResourceSetupRequestTransfer ----
@@ -8685,17 +8704,28 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                 || default_flow_changed(before, after)
                 || !after.qos_unsynced.is_empty()
         });
+    let always_on = (after.as_ref()).and_then(|b| always_on::in_modification(b, n1_sm_msg));
     let legs = match qos_changed {
         Some((before, after)) => default_flow_modification_legs(
             sm_context_ref,
             after,
             pti,
             default_flow_changed(before, after),
+            always_on,
         )
         .map(|legs| (legs.n1, legs.n2, legs.paged)),
         None => build_modify_request_transfer(qfi, ambr_dl, ambr_ul).map(|n2| {
             (
-                policy::build_modification_command(psi, pti, ambr_dl, ambr_ul),
+                policy::build_modification_command_with(
+                    psi,
+                    pti,
+                    ambr_dl,
+                    ambr_ul,
+                    always_on,
+                    qfi,
+                    None,
+                    Default::default(),
+                ),
                 n2,
                 None,
             )
@@ -15010,6 +15040,7 @@ fn default_flow_modification_legs(
     after: &context::PolicyBinding,
     pti: u8,
     mut flow_changed: bool,
+    always_on: Option<always_on::Indication>,
 ) -> Result<DefaultFlowLegs, n2_transfer::TransferError> {
     let mut flows: Vec<_> = session_setup_flows(sm_context_ref, after)
         .into_iter()
@@ -15042,6 +15073,7 @@ fn default_flow_modification_legs(
         pti,
         after.ambr_dl_bps,
         after.ambr_ul_bps,
+        always_on,
         after.qfi,
         flow_changed.then_some(policy::ModifiedFlowQos {
             five_qi: after.five_qi,
@@ -15146,7 +15178,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         );
         return;
     };
-    let legs = match default_flow_modification_legs(sm_context_ref, &after, 0, flow_changed) {
+    let legs = match default_flow_modification_legs(sm_context_ref, &after, 0, flow_changed, None) {
         Ok(legs) => legs,
         Err(e) => {
             log::error!(
@@ -16538,6 +16570,7 @@ async fn handle_amf_status_change(sm_context_ref: &str) -> SbiResponse {
 
 #[cfg(test)]
 mod tests {
+    mod always_on;
     mod charged_sessions;
     mod easdf_context;
     mod emergency_without_supi;
@@ -22288,6 +22321,7 @@ mod tests {
                         easdf_dns_server: None,
                         easdf_dns_server_v6: None,
                         mapped_eps_bearer_id: None,
+                        first_ue_modification_pending: false,
                         easdf_reported_eas: Vec::new(),
                         sst: 1,
                         sd: Some("010203".to_string()),

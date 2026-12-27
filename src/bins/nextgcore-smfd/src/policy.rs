@@ -21,6 +21,7 @@
 
 use crate::session_address::SessionAddress;
 use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
+use crate::{always_on, gsm_ies};
 use nextgcore_sbi::client::SbiClient;
 use std::time::Duration;
 
@@ -2222,6 +2223,8 @@ pub struct EstablishmentRequest {
     pub requested_pdu_session_type: Option<u8>,
     /// Requested SSC mode (IEI 0xA-, TS 24.501 §9.11.4.16)
     pub requested_ssc_mode: Option<u8>,
+    /// Always-on PDU session requested (IEI 0xB-, TS 24.501 §9.11.4.4)
+    pub always_on_requested: Option<bool>,
 }
 
 /// Parse a PDU Session Establishment Request N1 SM container.
@@ -2234,73 +2237,35 @@ pub fn parse_establishment_request(buf: &[u8]) -> Option<EstablishmentRequest> {
     if buf.len() < 6 {
         return None;
     }
-    let mut req = EstablishmentRequest {
+    let ies = gsm_ies::establishment_request(buf);
+    // A reserved value is as no IE (§7.7.1); the unused ones have a meaning for the network
+    // (Tables 9.11.4.11.1 and 9.11.4.16.1).
+    let session_type = ies.clone().half_octet(0x90).map(|value| value & 0x07);
+    let ssc_mode = ies.clone().half_octet(0xA0).map(|value| value & 0x07);
+    Some(EstablishmentRequest {
         psi: hdr.psi,
         pti: hdr.pti,
         integrity_max_rate: (buf[4], buf[5]),
-        requested_pdu_session_type: None,
-        requested_ssc_mode: None,
-    };
-
-    // Optional IEs
-    let mut i = 6;
-    while i < buf.len() {
-        let iei = buf[i];
-        match iei >> 4 {
-            // PDU session type (type-1 TV, half-octet IEI 0x9)
-            0x9 => {
-                // The unused values are read as IPv4v6 (Table 9.11.4.11.1).
-                req.requested_pdu_session_type = Some(match iei & 0x07 {
-                    0 | 6 => pdu_session_type::IPV4V6,
-                    value => value,
-                });
-                i += 1;
-            }
-            // SSC mode (type-1 TV, half-octet IEI 0xA)
-            0xA => {
-                req.requested_ssc_mode = Some(iei & 0x07);
-                i += 1;
-            }
-            _ => match iei {
-                // Maximum number of supported packet filters (TV, 3 octets)
-                0x55 => i += 3,
-                // Extended protocol configuration options (TLV-E, 2-octet len)
-                0x7B => {
-                    if i + 3 > buf.len() {
-                        break;
-                    }
-                    let len = u16::from_be_bytes([buf[i + 1], buf[i + 2]]) as usize;
-                    i += 3 + len;
-                }
-                // Everything else in this message is TLV (1-octet len)
-                _ => {
-                    if i + 2 > buf.len() {
-                        break;
-                    }
-                    let len = buf[i + 1] as usize;
-                    i += 2 + len;
-                }
-            },
-        }
-    }
-    Some(req)
+        requested_pdu_session_type: match session_type {
+            Some(0 | 6) => Some(pdu_session_type::IPV4V6),
+            Some(7) => None,
+            other => other,
+        },
+        requested_ssc_mode: match ssc_mode {
+            Some(unused @ 4..=6) => Some(unused - 3),
+            Some(0 | 7) => None,
+            other => other,
+        },
+        always_on_requested: always_on::requested(ies),
+    })
 }
 
 /// The Integrity protection maximum data rate (UL, DL) of a PDU SESSION MODIFICATION
 /// REQUEST (TS 24.501 §8.3.7, IEI 13).
 pub fn modification_integrity_rate(buf: &[u8]) -> Option<(u8, u8)> {
-    let mut ies = buf.get(4..)?;
-    // It has only these before it.
-    loop {
-        let len = match *ies.first()? {
-            0x13 => return Some((*ies.get(1)?, *ies.get(2)?)),
-            0x28 => 2 + usize::from(*ies.get(1)?),
-            0x59 => 2,
-            0x55 => 3,
-            iei if iei >> 4 == 0xB => 1,
-            _ => return None,
-        };
-        ies = ies.get(len..)?;
+    match gsm_ies::modification(buf).value_of(0x13) {
+        Ok(Some(&[ul, dl])) => Some((ul, dl)),
+        _ => None,
     }
 }
 
@@ -2409,6 +2374,7 @@ pub fn build_establishment_accept(
         mapped_eps_bearer_id,
         None,
         Default::default(),
+        None,
     )
 }
 
@@ -2442,6 +2408,8 @@ pub fn build_establishment_accept_with(
     // The bit rates of a GBR default flow (#2741).
     default_rates: Option<crate::qos_flow::FlowRates>,
     own: crate::qos_flow::AuthorizedQos,
+    // #2664.
+    always_on: Option<always_on::Indication>,
 ) -> Vec<u8> {
     use crate::gsm_build::{
         encode_qos_flow_descriptions, encode_qos_rules, pf_component_type, pf_direction,
@@ -2546,6 +2514,7 @@ pub fn build_establishment_accept_with(
     msg.push(0x22);
     msg.push(snssai.len() as u8);
     msg.extend_from_slice(&snssai);
+    msg.extend(always_on.map(|indication| indication as u8));
 
     // Authorized QoS flow descriptions (IEI 0x79, TLV-E), TS 24.501 §6.4.1.3: of the default
     // flow when its QFI is not its 5QI, or it is a GBR one, whose bit rates the UE needs.
@@ -2881,16 +2850,19 @@ pub fn build_modification_command_for_flow(
     flow: Option<ModifiedFlowQos>,
 ) -> Vec<u8> {
     let own = Default::default();
-    build_modification_command_with(psi, pti, ambr_dl_bps, ambr_ul_bps, qfi, flow, own)
+    build_modification_command_with(psi, pti, ambr_dl_bps, ambr_ul_bps, None, qfi, flow, own)
 }
 
 /// [`build_modification_command_for_flow`] with the changes `own` to the QoS rules and flow
-/// descriptions of the flows besides the default one (#2665).
+/// descriptions of the flows besides the default one (#2665), and with the Always-on PDU
+/// session indication (#2664).
+#[allow(clippy::too_many_arguments)]
 pub fn build_modification_command_with(
     psi: u8,
     pti: u8,
     ambr_dl_bps: u64,
     ambr_ul_bps: u64,
+    always_on: Option<always_on::Indication>,
     qfi: u8,
     flow: Option<ModifiedFlowQos>,
     own: crate::qos_flow::AuthorizedQos,
@@ -2900,6 +2872,7 @@ pub fn build_modification_command_with(
         QosFlowDescription,
     };
     let mut msg = build_modification_command(psi, pti, ambr_dl_bps, ambr_ul_bps);
+    msg.extend(always_on.map(|indication| indication as u8));
     if !own.rules.is_empty() {
         // TLV-E, before the flow descriptions (Table 8.3.9.1.1).
         let rules = encode_qos_rules(&own.rules);
@@ -3173,7 +3146,8 @@ mod tests {
             parse_establishment_request(&buf).and_then(|r| r.requested_pdu_session_type)
         };
         let types: Vec<_> = (0..8).filter_map(read).collect();
-        assert_eq!(types, [3, 1, 2, 3, 4, 5, 3, 7]);
+        // 7 is reserved, so there is no such IE.
+        assert_eq!(types, [3, 1, 2, 3, 4, 5, 3]);
     }
 
     #[test]

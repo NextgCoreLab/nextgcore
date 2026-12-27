@@ -621,6 +621,30 @@ smf:
 - An emergency session is not refused or released for this: "required" is "preferred" for it, and an unauthenticated UE gets "not needed".
 - An unknown key or value, a missing one, and two entries for the same DNN and slice stop the start with an error that names the entry.
 
+## Always-on PDU sessions (`smf.always_on`)
+
+A UE sets up the user plane of an always-on session each time it becomes connected, also without data to send (#2664, TS 23.501 §5.6.13). The UE can ask for such a session, and this list decides. Without an entry for the session it is not allowed.
+
+| Key | Meaning |
+|-----|---------|
+| `policy` | `not_allowed`; `allowed`: always-on when the UE asks for it; `required`: always-on for every UE. |
+| `dnn`, `s_nssai` | The sessions the entry is for, as in `smf.session`. The entry that names a session most closely is used. |
+
+```yaml
+smf:
+  always_on:
+    - dnn: ims
+      policy: allowed
+    - dnn: tsn
+      s_nssai: { sst: 2 }
+      policy: required
+```
+
+- The UE is told in the PDU SESSION ESTABLISHMENT ACCEPT: "required" when the session is always-on, "not allowed" when it is not and the UE asked. A UE that did not ask for a session that is not always-on is told nothing.
+- A session that has moved from EPS had no such request. Its UE is told in the answer to the first modification that it asks for (TS 24.501 §6.3.2.2).
+- A changed list holds for the sessions established after the restart of the SMF, and for one that its UE takes over with a new request.
+- An unknown key or value, a missing `policy`, and two entries for the same DNN and slice stop the start with an error that names the entry.
+
 ## Parsed-but-inert YAML sections
 
 The example file follows an Open5GS-style layout, but the typed deserializer reads only some of it (unknown keys are silently dropped). The following sections in the shipped example currently have **no effect** on `nextgcore-smfd`:

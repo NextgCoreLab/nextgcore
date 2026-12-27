@@ -266,44 +266,49 @@ impl<'a> Subscriber<'a> {
     }
 }
 
-/// Whether the ranges that `info` has under `names` cover `id`.
-fn in_ranges(info: &Value, id: &str, names: [&str; 2]) -> bool {
-    let ranges: Vec<&Value> = names
-        .iter()
-        .filter_map(|name| info.get(*name)?.as_array())
-        .flatten()
-        .collect();
-    if ranges.is_empty() {
-        return true;
-    }
-    // #1879: a `pattern` range matches the whole identity string; a `start`/`end` range
-    // compares its digit run, and does not apply to an identity with none (a `nai-` GPSI).
-    let digits = identity_digits(id);
-    let mut saw_evaluatable = false;
-    for range in ranges {
-        let verdict = identity_in_pattern(id, range)
-            .or_else(|| digits.and_then(|d| identity_in_range(d, range)));
-        match verdict {
-            Some(true) => return true,
-            Some(false) => saw_evaluatable = true,
-            None => {}
-        }
-    }
-    // Only ranges that cannot apply to this identity (malformed bounds, or numeric bounds
-    // against a non-numeric identity): not a refusal.
-    !saw_evaluatable
+/// The ranges that `info` has under `names`.
+fn ranges_of<'a>(info: &'a Value, names: [&str; 2]) -> Vec<&'a Value> {
+    let lists = names.iter().filter_map(|name| list(info, name));
+    lists.flatten().collect()
 }
 
-/// The digit run that identifies a subscriber, with the scheme prefix removed:
-/// `imsi-001010000000001` -> `001010000000001`, `msisdn-14155550100` ->
-/// `14155550100`. Returns `None` when no leading digit run is present (e.g. a
-/// `nai-` GPSI), which makes range matching inapplicable rather than false.
+/// The `groupId` of `info` when it has no ranges under `names` ([`SUPI_RANGES`] or
+/// [`GPSI_RANGES`]): "the SUPIs served by this UDM instance are determined by the NRF" then
+/// (TS 29.510 Table 6.1.6.2.7-1 NOTE 1).
+pub fn group_without_ranges<'a>(info: &'a Value, names: [&str; 2]) -> Option<&'a str> {
+    let group = info.get("groupId")?.as_str()?;
+    ranges_of(info, names).is_empty().then_some(group)
+}
+
+/// Whether the ranges that `info` has under `names` cover `id`. One that has none covers
+/// everybody; the others only whom a range names (NOTE 1 of the tables).
+///
+/// `start` and `end` are for a numeric range, "e.g., IMSI ranges" (TS 29.510 Table
+/// 6.1.6.2.9-1): only a `pattern` has a NAI or an External Identifier (#3540).
+fn in_ranges(info: &Value, id: &str, names: [&str; 2]) -> bool {
+    let ranges = ranges_of(info, names);
+    let digits = identity_digits(id);
+    ranges.is_empty()
+        || ranges.into_iter().any(|range| {
+            identity_in_pattern(id, range)
+                .or_else(|| identity_in_range(digits?, range))
+                .unwrap_or(false)
+        })
+}
+
+/// Whether `id` is no number, and `info` has only ranges of numbers under `names`: then they
+/// do not have it, and say nothing of it either.
+pub(crate) fn only_numbers_for(info: &Value, id: &str, names: [&str; 2]) -> bool {
+    let ranges = ranges_of(info, names);
+    identity_digits(id).is_none() && ranges.iter().all(|range| range.get("pattern").is_none())
+}
+
+/// The number of an identity that is one: `imsi-001010000000001`, `msisdn-14155550100`, or the
+/// digits alone. `None` for any other, also for `nai-001010000000001@example.com`.
 fn identity_digits(id: &str) -> Option<&str> {
-    let rest = id.split_once('-').map_or(id, |(_, rest)| rest);
-    let digits = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .map_or(rest, |end| &rest[..end]);
-    (!digits.is_empty()).then_some(digits)
+    let kinds = ["imsi-", "msisdn-"];
+    let number = kinds.iter().find_map(|kind| id.strip_prefix(kind));
+    Some(number.unwrap_or(id)).filter(|number| is_number(number))
 }
 
 /// Whether `digits` falls inside one `SupiRange`/`IdentityRange`
@@ -694,8 +699,88 @@ mod tests {
         assert_eq!(identity_digits("msisdn-14155550100"), Some("14155550100"));
         // Bare digits (no prefix) are accepted as-is.
         assert_eq!(identity_digits("001010000000001"), Some("001010000000001"));
-        // A non-numeric GPSI has no digit run to range-match on.
-        assert_eq!(identity_digits("nai-user@example.com"), None);
+        for no_number in [
+            "nai-user@example.com",
+            "nai-001010000000001@example.com",
+            "extid-14155550100@example.com",
+            "imsi-00101000000000x",
+            "imsi-",
+            "",
+        ] {
+            assert_eq!(identity_digits(no_number), None, "{no_number}");
+        }
+    }
+
+    /// #3540: `start` and `end` name numbers, so a NAI or an External Identifier is in none of
+    /// them, whatever digits it has. A `pattern` names any identity.
+    #[test]
+    fn only_a_pattern_has_an_identity_that_is_no_number_3540() {
+        let digits = json!({"start": "001010000000000", "end": "001010000000999"});
+        let numbers = json!({"start": "4915100", "end": "4915199"});
+        let of_a_domain = json!({"pattern": "^(nai|extid)-.+@a\\.example$"});
+        let letters = json!({"start": "a", "end": "z"});
+        // Whether it is served with digits, with a pattern, and with both.
+        for (id, expected) in [
+            ("imsi-001010000000001", [true, false, true]),
+            ("imsi-001010000001000", [false, false, false]),
+            ("nai-u@a.example", [false, true, true]),
+            ("nai-001010000000001@a.example", [false, true, true]),
+            ("nai-001010000000001@b.example", [false, false, false]),
+            ("gci-001010000000001", [false, false, false]),
+            ("msisdn-4915150", [true, false, true]),
+            ("extid-u@a.example", [false, true, true]),
+            ("extid-4915150@b.example", [false, false, false]),
+        ] {
+            let subscriber = Subscriber::named(id);
+            for (names, range) in [(SUPI_RANGES, &digits), (GPSI_RANGES, &numbers)] {
+                let is_supi = names == SUPI_RANGES;
+                if subscriber.supi.is_some() != is_supi {
+                    continue;
+                }
+                for name in names {
+                    let with = |ranges: Value| subscriber.is_in(&json!({ name: ranges }));
+                    let got = [
+                        with(json!([range])),
+                        with(json!([of_a_domain])),
+                        with(json!([range, of_a_domain])),
+                    ];
+                    assert_eq!(got, expected, "{id} {name}");
+                    // Bounds that are no numbers have nobody, as a pattern that cannot be read.
+                    assert!(!with(json!([letters])), "{id}");
+                    assert!(!with(json!([{"start": "1"}])), "{id}");
+                    assert!(with(json!([])), "{id}");
+                }
+                assert!(subscriber.is_in(&json!({"groupId": "g"})), "{id}");
+            }
+        }
+    }
+
+    /// #3528: a group says whom an NF serves where the profile has no ranges for the identity.
+    #[test]
+    fn a_group_stands_for_the_ranges_that_are_absent_3528() {
+        let ranges = json!([{"pattern": "x"}]);
+        for (info, supi, gpsi) in [
+            (json!({"groupId": "g"}), Some("g"), Some("g")),
+            (
+                json!({"groupId": "g", "supiRanges": ranges}),
+                None,
+                Some("g"),
+            ),
+            (
+                json!({"groupId": "g", "gpsiRangeList": ranges}),
+                Some("g"),
+                None,
+            ),
+            (
+                json!({"groupId": "g", "supiRanges": []}),
+                Some("g"),
+                Some("g"),
+            ),
+            (json!({"supiRanges": ranges}), None, None),
+        ] {
+            assert_eq!(group_without_ranges(&info, SUPI_RANGES), supi, "{info}");
+            assert_eq!(group_without_ranges(&info, GPSI_RANGES), gpsi, "{info}");
+        }
     }
 
     fn of(supi: &str) -> Subscriber<'_> {
@@ -722,10 +807,7 @@ mod tests {
         let b = only(json!([{"pattern": "^nai-.+@b\\.example$"}]));
         assert!(!of("nai-u@c.example").is_served_by(&b));
         let digits = only(ranges("1", "2"));
-        assert!(
-            of("nai-u@c.example").is_served_by(&digits),
-            "digits say nothing of a NAI"
-        );
+        assert!(!of("nai-u@c.example").is_served_by(&digits));
 
         let with_ri = |supi, ri| Subscriber {
             supi: Some(supi),
