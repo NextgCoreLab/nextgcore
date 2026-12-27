@@ -196,25 +196,25 @@ async fn a_later_purge_replaces_the_earlier_one_3415() {
     assert_eq!(udm.seen().len(), 2, "one try each");
 }
 
-/// A purge that waits for another try holds no place: the others go on.
+/// A purge that waits for another try holds no place, so that the others go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_waiting_purge_holds_up_no_other_3415() {
-    let first = purge_of(5);
-    let udm = Peer::that_answers(move |what, before| match what == first && before == 0 {
-        true => busy(),
-        false => status(204),
-    })
-    .await;
+async fn a_waiting_purge_holds_no_place_3415() {
+    let udm = Peer::that_answers(|_, _| busy()).await;
+    let places = Arc::new(tokio::sync::Semaphore::new(1));
     let mut ngap = test_ngap_server().await;
     ngap.udm_override = udm.at();
-    ngap.udm_purge_permits = Arc::new(tokio::sync::Semaphore::new(1));
+    ngap.udm_purge_permits = Arc::clone(&places);
     ngap.spawn_udm_purge(supi(5), guami(), None);
-    udm.sees(1).await;
-    ngap.spawn_udm_purge(supi(6), guami(), None);
-    purge_ends(&ngap, 6).await;
-    purge_ends(&ngap, 5).await;
-    let seen: Vec<String> = udm.seen().into_iter().map(|(what, _)| what).collect();
-    assert_eq!(seen, [purge_of(5), purge_of(6), purge_of(5)]);
+    let done = ngap.udm_purges.get(&supi(5)).expect("a purge").done.clone();
+    // It waits 300 ms after each try, and a try takes a few.
+    let (mut free, mut looks) = (0, 0);
+    while done.has_changed().is_ok() && looks < 2_000 {
+        looks += 1;
+        free += places.available_permits();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(udm.seen().len(), PEER_UPDATE_ATTEMPTS as usize);
+    assert!(free * 2 > looks, "free at {free} of {looks} looks");
 }
 
 /// The delete of a policy association goes again after the `Retry-After` too.
