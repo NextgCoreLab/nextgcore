@@ -108,7 +108,9 @@ fn at_once() -> Pace {
 }
 
 async fn over(run: &Run<u32>) {
+    let start = Instant::now();
     while run.state().running {
+        assert!(start.elapsed() < secs(20_000), "the run does not end");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -755,4 +757,26 @@ async fn only_an_answer_ends_a_pause_3567() {
             assert_eq!(run.counts().restored, 200);
         }
     }
+}
+
+/// A UE that fails at another UDM than before: what that one served earlier does not count.
+#[tokio::test(start_paused = true)]
+async fn a_failure_at_another_udm_is_no_try_3567() {
+    let udm = Udm::new(Duration::ZERO);
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let places = move |key| {
+        let moved = key != 0 || clock.elapsed() > secs(100);
+        vec![nf(if moved { "b" } else { "a" })]
+    };
+    let answer = |key, _: &Place| match key {
+        0 => Outcome::Failed,
+        _ => Outcome::Done,
+    };
+    run.add(0..20, None, udm.at(places, answer));
+    tokio::time::sleep(secs(600)).await;
+    let sent = udm.sent();
+    let at_b = sent.iter().filter(|(k, at)| *k == 0 && *at > secs(100));
+    assert!(at_b.count() > 5);
+    assert_eq!(run.state().open[&0].count, 0);
 }

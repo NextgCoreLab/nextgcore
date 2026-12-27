@@ -1077,25 +1077,29 @@ async fn in_a_process_of_its_own_3567() {
         profile
     };
     // The UEs 1 to 3 have a UDM that never comes back, and another one later. 4 and 5 have
-    // one, and 6 to 8 have none that is known.
+    // one. The first one is the one to prefer.
     let gone = Peer::start(|_| SbiResponse::with_status(503)).await;
     let (a, b, c) = (
         Peer::start(answer).await,
         Peer::start(answer).await,
         Peer::start(answer).await,
     );
-    let mut profiles = vec![of(&gone, "udm-gone", 1, 3), of(&b, "udm-b", 4, 5)];
-    nrf.lists(profiles.clone());
+    let mut first = of(&gone, "udm-gone", 1, 3);
+    first["priority"] = 1.into();
+    let mut second = of(&a, "udm-a", 1, 3);
+    second["priority"] = 10.into();
+    let third = of(&b, "udm-b", 4, 5);
+    nrf.lists(vec![first.clone(), third.clone()]);
     let store = Store::new(crate::ue_store::UeStore::new());
-    for n in 1..=8 {
+    for n in 1..=5 {
         store.insert(n, ue(n));
     }
     let restoration = UdmRestoration::new(Pace {
         starts_within: Duration::ZERO,
         ..Pace::default()
     });
-    let loss = DataLoss::of(json!({})).ok().unwrap();
-    restoration.begin(loss, Arc::clone(&store), None);
+    let loss = || DataLoss::of(json!({})).ok().unwrap();
+    restoration.begin(loss(), Arc::clone(&store), None);
     let restored = |count: u64| {
         let restoration = Arc::clone(&restoration);
         async move {
@@ -1114,20 +1118,87 @@ async fn in_a_process_of_its_own_3567() {
         got.iter().filter(|line| line.starts_with(method)).count()
     };
     assert_eq!(count(&b, "PUT "), 2);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(restoration.counts().waiting, 6);
-    // The first one, one because UDMs serve no UE 6 to 8, and one because a UDM fails.
-    assert!(nrf.searches() <= 3, "not one for each UE");
-
-    profiles.push(of(&a, "udm-a", 1, 3));
-    profiles.push(of(&c, "udm-c", 6, 8));
-    nrf.lists(profiles);
-    restored(8).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(restoration.counts().waiting, 3);
+    assert!(count(&gone, "PUT ") >= 3);
+    // The first one, and one because a UDM fails. More are not made in 10 s.
+    assert_eq!(nrf.searches(), 2);
+    nrf.lists(vec![first, second, third]);
+    restored(5).await;
     assert_eq!(count(&a, "PUT "), 3);
+
+    // No UDM is known at all: one search for all the UEs.
+    nrf.lists(Vec::new());
+    crate::sbi_path::renew_udms().await;
+    for n in 1..=5 {
+        store.remove(n);
+    }
+    for n in 6..=8 {
+        store.insert(n, ue(n));
+    }
+    nrf.searches();
+    restoration.begin(loss(), Arc::clone(&store), None);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(restoration.counts().waiting, 3);
+    assert_eq!(nrf.searches(), 1);
+    nrf.lists(vec![of(&c, "udm-c", 6, 8)]);
+    // As for the registration of another UE.
+    crate::sbi_path::renew_udms().await;
+    restored(8).await;
     assert_eq!(count(&c, "PUT "), 3);
     assert_eq!(restoration.counts().given_up, 0);
-    for n in 1..=8 {
+    for n in 6..=8 {
         let ue = store.get(n).expect("it is there");
         assert_eq!(ue.sdm_subscription_id.as_deref(), Some("new"), "{n}");
     }
+}
+
+/// The UE has its next registration already when the answer to the restored one comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_during_the_request_is_given_too_3567() {
+    let rig = rig(|store, what| {
+        if what.starts_with("PUT ") {
+            store.with_mut(1, |ue| {
+                ue.amf_ue.uecm_dereg_token = Some("reg-new".to_string());
+            });
+        }
+        None
+    })
+    .await;
+    rig.add(ue(1));
+    rig.notify(json!({ "dataToResync": ["UDM_UECM_REGISTRATION"] }))
+        .await;
+    let sent = [put(1, "reg-1", SINCE), put(1, "reg-new", SINCE)];
+    assert_eq!(rig.sent(), sent);
+    rig.udm.stop().await.expect("stop");
+}
+
+/// The record of a UE comes back under another ID after it was out for a moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_is_back_under_another_id_is_found_3567() {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let mut rig = rig(move |store, what| {
+        if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let other = if what.contains(&supi(1)) { 2 } else { 1 };
+            let ue = store.remove(other).expect("it is there");
+            let store = Arc::clone(store);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                store.insert(70 + other, ue);
+            });
+        }
+        None
+    })
+    .await;
+    rig.restoration = UdmRestoration::new(Pace {
+        at_once: 1,
+        starts_within: Duration::ZERO,
+        ..Pace::default()
+    });
+    rig.add(ue(1));
+    rig.add(ue(2));
+    rig.notify(json!({ "dataToResync": ["UDM_UECM_REGISTRATION"] }))
+        .await;
+    assert_eq!(rig.sent(), [put(1, "reg-1", SINCE), put(2, "reg-2", SINCE)]);
+    rig.udm.stop().await.expect("stop");
 }
