@@ -1,5 +1,6 @@
 //! What the NSSF says about the slices of a UE beside which of them are allowed: the Network
-//! Slice AS Groups (NSAG, TS 23.501 §5.15.14, TS 24.501 §4.6.2.2, #3393).
+//! Slice AS Groups (NSAG, TS 23.501 §5.15.14, TS 24.501 §4.6.2.2, #3393), and the Network Slice
+//! instances (NSI, TS 23.501 §5.15.5.2.1, #3619).
 
 use bytes::{BufMut as _, BytesMut};
 use serde_json::Value;
@@ -36,6 +37,47 @@ pub struct SliceGroup {
     tais: Vec<Tai5gs>,
 }
 
+/// A Network Slice instance that the NSSF selected for an S-NSSAI (`NsiInformation`, TS 29.531
+/// §6.1.6.2.7).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SliceInstance {
+    pub s_nssai: SNssai,
+    /// `nsiId`.
+    pub id: Option<String>,
+    /// `nrfId`, the NRF to discover the NFs of the instance at. `None` when another AMF gave the
+    /// ID: the UE context has no place for it.
+    pub nrf: Option<String>,
+}
+
+impl SliceInstance {
+    /// Those of an `AllowedSnssai` (§6.1.6.2.5).
+    pub(crate) fn of_allowed(entry: &Value) -> Vec<Self> {
+        let Some(s_nssai) = snssai_from_json(&entry["allowedSnssai"]) else {
+            return Vec::new();
+        };
+        let list = entry["nsiInformationList"].as_array();
+        let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        list.into_iter()
+            .flatten()
+            .map(|info| Self {
+                s_nssai: s_nssai.clone(),
+                id: text(&info["nsiId"]),
+                nrf: text(&info["nrfId"]),
+            })
+            .filter(|one| one.id.is_some() || one.nrf.is_some())
+            .collect()
+    }
+
+    /// The `NsiInformation`. `None` without an NRF, which it has to have.
+    pub(crate) fn to_json(&self) -> Option<Value> {
+        let mut info = serde_json::json!({ "nrfId": self.nrf.as_ref()? });
+        if let Some(id) = &self.id {
+            info["nsiId"] = id.as_str().into();
+        }
+        Some(info)
+    }
+}
+
 /// The last answer of the NSSF for a UE. It stays when a later question has no answer.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SliceInformation {
@@ -46,6 +88,9 @@ pub struct SliceInformation {
     /// The next REGISTRATION ACCEPT has the groups.
     #[serde(skip)]
     due: bool,
+    /// Absent in a record written before they were kept.
+    #[serde(default)]
+    instances: Vec<SliceInstance>,
 }
 
 /// Whether `ue` supports the groups. They are given over 3GPP access only (TS 24.501
@@ -58,6 +103,52 @@ pub(crate) fn knows_groups(ue: &AmfUe) -> bool {
 pub(crate) fn has_groups(ue: &AmfUe) -> bool {
     let held = ue.slice_information.as_ref();
     held.is_some_and(|held| !held.groups.is_empty())
+}
+
+/// The IDs of the network slice instances that the NSSF selected for `slice` of `ue`.
+pub(crate) fn instance_ids(ue: &AmfUe, slice: &SNssai) -> Vec<String> {
+    let mut ids = Vec::new();
+    let held = ue.slice_information.iter().flat_map(|held| &held.instances);
+    for one in held.filter(|one| normal(&one.s_nssai) == normal(slice)) {
+        ids.extend(one.id.clone().filter(|id| !ids.contains(id)));
+    }
+    ids
+}
+
+/// The `nsInstanceList` of the UE context (TS 29.518 Table 6.1.6.2.34-1): the IDs for the slices
+/// that `ue` is allowed.
+pub(crate) fn for_another_amf(ue: &AmfUe) -> Vec<String> {
+    let mut ids = Vec::new();
+    for id in ue.allowed_nssai.iter().flat_map(|s| instance_ids(ue, s)) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Take the `nsInstanceList` of an `MmContext` over to `ue`. The list does not say which slice an
+/// ID is for, so it is of use only when the UE is allowed one slice.
+pub(crate) fn take_over(ue: &mut AmfUe, mm_context: &Value) {
+    let list = |name: &str| mm_context[name].as_array().map(Vec::as_slice);
+    let Some([slice]) = list("allowedNssai") else {
+        return;
+    };
+    let Some(s_nssai) = snssai_from_json(slice) else {
+        return;
+    };
+    let ids = list("nsInstanceList").unwrap_or_default().iter();
+    let instances: Vec<SliceInstance> = ids
+        .filter_map(|id| id.as_str().filter(|id| !id.is_empty()))
+        .map(|id| SliceInstance {
+            s_nssai: s_nssai.clone(),
+            id: Some(id.to_string()),
+            nrf: None,
+        })
+        .collect();
+    if !instances.is_empty() {
+        ue.slice_information.get_or_insert_default().instances = instances;
+    }
 }
 
 /// Whether the NSSF has not answered yet for the tracking area `ue` is in.
@@ -85,7 +176,18 @@ impl SliceInformation {
             asked_in: ue.nr_tai.clone(),
             groups,
             due: false,
+            instances: Vec::new(),
         })
+    }
+
+    /// What `ue` has, for an answer that says nothing about the groups.
+    pub(crate) fn as_held(ue: &AmfUe) -> Box<Self> {
+        ue.slice_information.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn with_instances(mut self: Box<Self>, instances: &[SliceInstance]) -> Box<Self> {
+        self.instances = instances.to_vec();
+        self
     }
 
     pub(crate) fn has_groups(&self) -> bool {

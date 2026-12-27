@@ -299,6 +299,8 @@ pub struct NssfAnswer {
     /// `nsagInfos`, the slice groups. `None` for an answer that another AMF passed on, whose
     /// message has no place for them.
     pub nsag_infos: Option<Vec<serde_json::Value>>,
+    /// `nsiInformationList` of the allowed ones.
+    pub instances: Vec<crate::slice_information::SliceInstance>,
 }
 
 impl NssfAnswer {
@@ -311,14 +313,21 @@ impl NssfAnswer {
                 .filter_map(snssai_from_json)
                 .collect()
         };
+        // This AMF asks about 3GPP access only.
+        let allowed: Vec<&serde_json::Value> = v["allowedNssaiList"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|per_access| per_access["allowedSnssaiList"].as_array())
+            .flatten()
+            .collect();
         Self {
-            // This AMF asks about 3GPP access only.
-            allowed: v["allowedNssaiList"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|per_access| per_access["allowedSnssaiList"].as_array())
-                .flatten()
+            instances: allowed
+                .iter()
+                .flat_map(|s| crate::slice_information::SliceInstance::of_allowed(s))
+                .collect(),
+            allowed: allowed
+                .iter()
                 .filter_map(|s| snssai_from_json(&s["allowedSnssai"]))
                 .collect(),
             rejected_in_plmn: list("rejectedNssaiInPlmn"),
@@ -349,10 +358,16 @@ impl NssfAnswer {
     pub(crate) fn add_to_container(&self, container: &mut serde_json::Value) {
         use serde_json::{json, Value};
         let slices = |list: &[SNssai]| -> Vec<Value> { list.iter().map(snssai_to_json).collect() };
-        let allowed: Vec<Value> = slices(&self.allowed)
-            .into_iter()
-            .map(|s| json!({ "allowedSnssai": s }))
-            .collect();
+        let allowed = self.allowed.iter().map(|s| {
+            let mut one = json!({ "allowedSnssai": snssai_to_json(s) });
+            let of_it = self.instances.iter().filter(|i| i.s_nssai == *s);
+            let instances: Vec<Value> = of_it.filter_map(|i| i.to_json()).collect();
+            if !instances.is_empty() {
+                one["nsiInformationList"] = instances.into();
+            }
+            one
+        });
+        let allowed: Vec<Value> = allowed.collect();
         if !allowed.is_empty() {
             container["allowedNssai"] =
                 json!({ "allowedSnssaiList": allowed, "accessType": "3GPP_ACCESS" });
@@ -387,8 +402,8 @@ impl NssfAnswer {
         Some(answer).filter(|answer| !answer.allowed.is_empty())
     }
 
-    /// What it says about the slices of `ue` beside which are allowed. `None` when it does not
-    /// say whether there are slice groups.
+    /// What it says about the slices of `ue` beside which are allowed. `None` when it says
+    /// nothing of it. When it does not say whether there are slice groups, `ue` keeps its own.
     pub(crate) fn information(
         &self,
         ue: &AmfUe,
@@ -402,12 +417,13 @@ impl NssfAnswer {
                 .collect(),
             false => self.configured.iter().map(|c| c.s_nssai.clone()).collect(),
         };
-        let infos = self.nsag_infos.as_ref()?;
-        Some(crate::slice_information::SliceInformation::of(
-            ue,
-            infos,
-            &configured,
-        ))
+        use crate::slice_information::SliceInformation;
+        let information = match &self.nsag_infos {
+            Some(infos) => SliceInformation::of(ue, infos, &configured),
+            None if self.instances.is_empty() => return None,
+            None => SliceInformation::as_held(ue),
+        };
+        Some(information.with_instances(&self.instances))
     }
 
     /// The new Configured NSSAI for `ue`, which had slice groups and has none by `now`: with it
@@ -747,6 +763,50 @@ mod tests {
         // An answer that allows nothing served here changes nothing.
         assert_eq!(apply_nssf(own.clone(), &NssfAnswer::default()), own);
     }
+
+    /// #3619, TS 29.518 §6.1.6.2.42: the instances go to another AMF with the slices. Without
+    /// them the message says nothing of them. Neither says whether there are slice groups, so
+    /// the UE keeps its own.
+    #[test]
+    fn the_slice_instances_are_passed_on() {
+        let nsi = serde_json::json!([{ "nrfId": "http://192.0.2.1", "nsiId": "a" }]);
+        let answer = |nsi: Option<&serde_json::Value>| {
+            let mut one = serde_json::json!({ "allowedSnssai": { "sst": 1 } });
+            if let Some(nsi) = nsi {
+                one["nsiInformationList"] = nsi.clone();
+            }
+            NssfAnswer::from_json(&serde_json::json!({ "allowedNssaiList": [{
+                "allowedSnssaiList": [one, { "allowedSnssai": { "sst": 2 } }],
+                "accessType": "3GPP_ACCESS",
+            }]}))
+        };
+        let mut ue = AmfUe::default();
+        ue.gmm_capability.nsag = true;
+        let groups = serde_json::json!({ "nsagIds": [7], "snssaiList": [{ "sst": 1 }] });
+        ue.slice_information = Some(crate::slice_information::SliceInformation::of(
+            &ue,
+            &[groups],
+            &[s(1)],
+        ));
+        for nsi in [Some(&nsi), None] {
+            let mut container = serde_json::json!({});
+            answer(nsi).add_to_container(&mut container);
+            let list = &container["allowedNssai"]["allowedSnssaiList"];
+            assert_eq!(list[0].get("nsiInformationList"), nsi);
+            assert_eq!(list[1].get("nsiInformationList"), None);
+            let got = NssfAnswer::from_container(&container).expect("the slices");
+            assert_eq!(got.instances, answer(nsi).instances);
+            assert_eq!(got.instances.len(), usize::from(nsi.is_some()));
+            let information = got.information(&ue, &Subscription::default());
+            let wanted = nsi.map(|_| {
+                crate::slice_information::SliceInformation::as_held(&ue)
+                    .with_instances(&got.instances)
+            });
+            assert_eq!(information, wanted);
+            assert!(information.is_none_or(|i| i.has_groups()));
+        }
+    }
+
     /// `list` of `(sst, groups, default)`.
     fn in_groups(list: &[(u8, &[&str], bool)]) -> Vec<Subscribed> {
         list.iter()

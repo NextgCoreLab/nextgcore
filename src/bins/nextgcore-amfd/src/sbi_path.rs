@@ -10738,28 +10738,6 @@ mod tests_session_smf_2309 {
         (server, addr.port(), hits)
     }
 
-    /// Puts back the NRF URI a test replaced, even when the test panics.
-    struct NrfUriBack(Option<String>);
-
-    impl Drop for NrfUriBack {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .build()
-                        .expect("cleanup runtime");
-                    rt.block_on(async {
-                        match previous {
-                            Some(uri) => global_context().set_nrf_uri(uri).await,
-                            None => global_context().clear_nrf_uri().await,
-                        }
-                    });
-                });
-            });
-        }
-    }
-
     /// Following the instance costs nothing when it has not moved: an instance
     /// cached at the recorded endpoint, and a session with no instance ID, are
     /// dialled with no NRF lookup. Only an instance missing from the cache is
@@ -10772,7 +10750,7 @@ mod tests_session_smf_2309 {
         let _cache = nf_cache_test_lock().lock().await;
         let _cached = Cached(&["smf-2309-same"]);
         let (nrf, nrf_port, hits) = counting_nrf().await;
-        let _back = NrfUriBack(global_context().get_nrf_uri().await);
+        let _back = crate::test_support::NrfUriBack(global_context().get_nrf_uri().await);
         global_context()
             .set_nrf_uri(format!("http://127.0.0.1:{nrf_port}"))
             .await;

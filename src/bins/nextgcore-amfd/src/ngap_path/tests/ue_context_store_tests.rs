@@ -75,11 +75,16 @@ fn seed_registered_ue(
     }));
     let infos = serde_json::json!({ "nsagIds": [7], "snssaiList": [{ "sst": 1 }] });
     ue.amf_ue.gmm_capability.nsag = true;
-    ue.amf_ue.slice_information = Some(crate::slice_information::SliceInformation::of(
+    let instances = crate::slice_information::SliceInstance::of_allowed(&serde_json::json!({
+        "allowedSnssai": { "sst": 1 },
+        "nsiInformationList": [{ "nrfId": "http://192.0.2.1", "nsiId": "a" }],
+    }));
+    let information = crate::slice_information::SliceInformation::of(
         &ue.amf_ue,
         &[infos],
         &[SNssai { sst: 1, sd: None }],
-    ));
+    );
+    ue.amf_ue.slice_information = Some(information.with_instances(&instances));
     ue.amf_ue.smf_select_data = Some(Box::new(serde_json::json!({
         "subscribedSnssaiInfos": { "01": { "dnnInfos": [{ "dnn": "xr" }] } },
     })));
@@ -279,6 +284,8 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     assert_eq!(a.smf_select_data, b.smf_select_data);
     assert!(crate::slice_information::has_groups(b));
     assert_eq!(a.slice_information, b.slice_information);
+    let slice = SNssai { sst: 1, sd: None };
+    assert_eq!(crate::slice_information::instance_ids(b, &slice), ["a"]);
     assert_eq!(
         after.sm_context_refs.get(&(new_id, 5)).map(String::as_str),
         Some("ref-686-a")

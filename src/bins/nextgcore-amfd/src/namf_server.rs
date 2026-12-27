@@ -7438,6 +7438,10 @@ fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
         ue_context["mmContextList"][0]["allowedNssai"] =
             ue.allowed_nssai.iter().map(snssai_to_json).collect();
     }
+    let instances = crate::slice_information::for_another_amf(ue);
+    if !instances.is_empty() {
+        ue_context["mmContextList"][0]["nsInstanceList"] = json!(instances);
+    }
     if let Some(supi) = &ue.supi {
         ue_context["supi"] = json!(supi);
     }
@@ -8562,6 +8566,11 @@ pub(crate) fn apply_ue_context_json(ue: &mut AmfUe, ue_context: &Value) -> Optio
             held.id = Some(id);
             held.pcf = Some(pcf);
         }
+    }
+    let contexts = ue_context["mmContextList"].as_array();
+    let of_3gpp = |c: &&Value| c["accessType"] == "3GPP_ACCESS";
+    if let Some(context) = contexts.and_then(|list| list.iter().find(of_3gpp)) {
+        crate::slice_information::take_over(ue, context);
     }
     supi
 }
@@ -13939,6 +13948,12 @@ mod tests {
                 sd: Some(0xABCDEF),
             },
         ];
+        let instances = crate::slice_information::SliceInstance::of_allowed(&json!({
+            "allowedSnssai": { "sst": 2, "sd": "ABCDEF" },
+            "nsiInformationList": [{ "nrfId": "http://192.0.2.1", "nsiId": "a" }],
+        }));
+        let held = crate::slice_information::SliceInformation::default();
+        ue.slice_information = Some(Box::new(held).with_instances(&instances));
         ue.policy_association.id = Some("am-1".to_string());
         ue.policy_association.pcf = Some(("192.0.2.7".to_string(), 7777));
         ue.ue_policy_association.id = Some("ue-1".to_string());
@@ -13993,8 +14008,11 @@ mod tests {
                 "nasUplinkCount",
                 "ueSecurityCapability",
                 "allowedNssai",
+                "nsInstanceList",
             ],
         );
+        let instances = &context["mmContextList"][0]["nsInstanceList"];
+        assert_eq!(*instances, json!(["a"]));
         let session = &context["sessionContextList"][0];
         only(
             session,
@@ -14052,6 +14070,18 @@ mod tests {
         ] {
             assert_eq!((&read.id, &read.pcf), (&sent.id, &sent.pcf));
         }
+        // #3619: with one slice it is known what the instances are for.
+        let slice = ue.allowed_nssai[1].clone();
+        let ids = |ue: &AmfUe| crate::slice_information::instance_ids(ue, &slice);
+        assert_eq!(ids(&read), [""; 0]);
+        let mut one = context.clone();
+        one["mmContextList"][0]["allowedNssai"] = json!([{ "sst": 2, "sd": "abcdef" }]);
+        apply_ue_context_json(&mut read, &one);
+        assert_eq!(ids(&read), ["a"]);
+        one["mmContextList"][0]["accessType"] = json!("NON_3GPP_ACCESS");
+        one["mmContextList"][0]["nsInstanceList"] = json!(["b"]);
+        apply_ue_context_json(&mut read, &one);
+        assert_eq!(ids(&read), ["a"]);
         amf_self().read().unwrap().amf_ue_unpublish(ue.id);
     }
 
