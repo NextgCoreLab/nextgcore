@@ -229,6 +229,8 @@ case "$*" in
   *"peer.pl path-switch verify-upf") tell path-switch "ping=yes old=GGGE new=GGG third=GGG markers=1" ;;
   *"peer.pl dscp verify-upf") tell dscp "ping=yes n3=8 updated=10 n6=10 n9=18 teids=101,101" ;;
   *"peer.pl rule-ies verify-upf") tell rule-ies "create=73 rule=000002 sessions=0 ping=yes update=73 far=0100000002 after=yes" ;;
+  *"peer.pl malformed-messages verify-upf")
+    tell malformed-messages "ping=yes version=11:none:none header=51:68:none ie=51:68:7 rule=51:66:2 sessions=0 told=8d0185 unknown=1 malformed=2 passed=0 after=yes" ;;
   *"peer.pl pdr-order verify-upf") tell pdr-order "ping=yes behind=yes before=no removed=yes rest=no forwards=yes none=no unknown=1" ;;
   *"peer.pl zero-quota verify-upf") tell zero-quota "ping=yes stopped=yes trigger=000200 after=yes" ;;
   *"peer.pl n4mb verify-upf") tell n4mb "sent=3 got=3 errors=0" ;;
@@ -284,7 +286,7 @@ run() { # NAME CASE [FAULT]
   PATH="${T}/bin:${PATH}" STUB="${T}/$1/stub" FAULT="${3:-}" NAMESPACE=nextg-demo VERIFY_CASE="$2" VERIFY_POLL=0 \
     OUT="${T}/$1" "${here}/scenario.sh" >"${T}/$1/log" 2>&1
 }
-CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies pdr-order zero-quota n4mb"
+CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 all="$(wc -w <<<"${CASES}" | xargs)"
@@ -338,6 +340,14 @@ dscp dscp|teids=101,101|teids=101,none
 rule-ies rule-ies|create=73 rule=000002 sessions=0|create=1 rule=none sessions=1
 rule-ies rule-ies|update=73 far=0100000002|update=1 far=none
 rule-ies rule-ies|after=yes|after=no
+malformed-messages malformed-messages|version=11:none:none|version=none
+malformed-messages malformed-messages|header=51:68:none ie=51:68:7|header=51:1:none ie=51:1:none
+malformed-messages malformed-messages|rule=51:66:2|rule=51:1:none
+malformed-messages malformed-messages|sessions=0|sessions=3
+malformed-messages malformed-messages|told=8d0185|told=none
+malformed-messages malformed-messages|unknown=1|unknown=none
+malformed-messages malformed-messages|malformed=2 passed=0|malformed=0 passed=1
+malformed-messages malformed-messages|after=yes|after=no
 pdr-order pdr-order|behind=yes|behind=no
 pdr-order pdr-order|before=no|before=yes
 pdr-order pdr-order|removed=yes|removed=no

@@ -20,7 +20,10 @@ use tokio::sync::mpsc;
 
 use crate::dl_buffer::{DlBuffers, Flow, Pushed};
 use crate::ethernet::{Frame, Port, Route, Switch};
-use crate::gtp_path::{gtpu_msg_type, parse_gtpu_header};
+use crate::gtp_path::{
+    build_supported_extension_headers_notification, gtpu_msg_type, parse_gtpu_header,
+    GtpuHeaderDesc,
+};
 use crate::mac_reports::{MacChanges, MacReports};
 
 // ============================================================================
@@ -4382,6 +4385,8 @@ pub struct DataPlane {
     transport_delay_active: AtomicBool,
     /// #2746: when this UPF started.
     started: std::time::Instant,
+    /// How many Supported Extension Headers Notifications are sent (#2764).
+    notifications: crate::cp_tunnel::Limit,
     /// #2746: how long after the start a G-PDU on an unknown TEID gets no Error
     /// Indication (TS 23.527 §4.3.2, §4.3.4). Zero: none is held back.
     pub error_indication_holdoff: std::time::Duration,
@@ -4491,6 +4496,8 @@ pub enum DropReason {
     UlLinkLocal,
     /// More packets of one session for the SMF than `cp_tunnel::PER_SECOND` (#2668).
     CpLimit,
+    /// An extension header of a type that this UPF does not know and must (#2764).
+    ExtensionHeader,
     /// A frame that is cut off, comes from no single MAC address, or is for one that no bridge
     /// forwards (#3509, IEEE 802.1Q §8.6.3).
     EthMalformed,
@@ -4510,7 +4517,7 @@ pub enum DropReason {
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 29;
+    pub const COUNT: usize = 30;
     /// Those from here on are for Ethernet PDU sessions alone.
     const FIRST_ETHERNET: usize = DropReason::EthMalformed as usize;
 
@@ -4539,6 +4546,7 @@ impl DropReason {
         DropReason::QueueFull,
         DropReason::UlLinkLocal,
         DropReason::CpLimit,
+        DropReason::ExtensionHeader,
         DropReason::EthMalformed,
         DropReason::EthSourceTaken,
         DropReason::EthAddressLimit,
@@ -4573,6 +4581,7 @@ impl DropReason {
             DropReason::QueueFull => "queue_full",
             DropReason::UlLinkLocal => "ul_link_local",
             DropReason::CpLimit => "cp_limit",
+            DropReason::ExtensionHeader => "extension_header",
             DropReason::EthMalformed => "eth_malformed",
             DropReason::EthSourceTaken => "eth_source_taken",
             DropReason::EthAddressLimit => "eth_address_limit",
@@ -4894,6 +4903,7 @@ impl DataPlane {
             ),
             transport_delay_active: AtomicBool::new(false),
             started: std::time::Instant::now(),
+            notifications: Default::default(),
             error_indication_holdoff: std::time::Duration::ZERO,
             default_dscp: 0,
             dl_buffers: DlBuffers::default(),
@@ -5243,6 +5253,32 @@ impl DataPlane {
         }
     }
 
+    /// Discard a message with an extension header of the unknown type `ext`, and tell the
+    /// sender of a request or a G-PDU which types are known (TS 29.281 §5.2.1, #2764). Anybody
+    /// may have sent it, so only some are answered.
+    async fn refuse_extension_header(&self, header: &GtpuHeaderDesc, ext: u8, from: SocketAddr) {
+        self.stats.record_drop(DropReason::ExtensionHeader, || {
+            format!(
+                "GTP-U message type {} from {from}, TEID=0x{:x}: extension header {ext:#04x}",
+                header.msg_type, header.teid
+            )
+        });
+        let answered = [gtpu_msg_type::ECHO_REQUEST, gtpu_msg_type::GPDU];
+        if !answered.contains(&header.msg_type)
+            || !self.notifications.allows(std::time::Instant::now())
+        {
+            return;
+        }
+        // To the GTP-U port, whatever port it came from (§4.4.2.5).
+        let mut to = from;
+        to.set_port(GTPU_PORT);
+        if let Some(sock) = self.socket_for(&to) {
+            let _ = sock
+                .send_to(&build_supported_extension_headers_notification(), to)
+                .await;
+        }
+    }
+
     /// Handle uplink packet (from gNB via GTP-U, to TUN)
     pub(crate) async fn handle_uplink_packet(&self, pkt: &[u8], from: SocketAddr, tun_fd: RawFd) {
         // Parse GTP-U header
@@ -5258,6 +5294,14 @@ impl DataPlane {
                 return;
             }
         };
+
+        // #2764: nothing is done with a message of which not all that must be is understood.
+        let echo = header.msg_type == gtpu_msg_type::ECHO_REQUEST;
+        let at_end = header.unknown_required_at_end.filter(|_| echo);
+        if let Some(ext) = header.unknown_required.or(at_end) {
+            self.refuse_extension_header(&header, ext, from).await;
+            return;
+        }
 
         match header.msg_type {
             gtpu_msg_type::ECHO_REQUEST => {
@@ -5465,6 +5509,14 @@ impl DataPlane {
                 .as_ref()
                 .and_then(|m| session.gtpu_forward(m.far_id?, false))
                 .is_some();
+        // #2764: the tunnel ends here, unless the packet goes on in another one.
+        if let Some(ext) = header
+            .unknown_required_at_end
+            .filter(|_| !downlink && !on_link)
+        {
+            self.refuse_extension_header(&header, ext, from).await;
+            return;
+        }
         if !downlink && ue != (None, None) {
             if let Some((reason, why)) = uplink_source_refusal(ip_payload, ue.0, ue.1, on_link) {
                 self.stats.record_drop(reason, || {
@@ -8133,6 +8185,16 @@ mod tests {
             "IPv4 on an IPv4v6 session: the IPv4 check's"
         );
         assert!(refused(&[0x50; 40], ue4), "version 5");
+
+        // #2752: the same of a session with an IPv4 address alone.
+        let ipv4_only = |p: &[u8]| uplink_source_refusal(p, ue4, None, true).is_some();
+        assert!(!ipv4_only(&v4), "the UE's own");
+        assert!(ipv4_only(&v6("2001:db8:7:1::1")), "an IPv6 packet");
+        assert!(ipv4_only(&v4[..10]), "10 octets");
+        assert!(ipv4_only(&v4[..19]), "19 octets");
+        assert!(ipv4_only(&[0x50; 40]), "version 5");
+        v4[15] = 43;
+        assert!(ipv4_only(&v4), "another UE's");
         assert!(refused(&[], ue4), "empty");
     }
 

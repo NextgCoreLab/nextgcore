@@ -840,3 +840,110 @@ async fn an_i_upf_marks_n3_and_n9_as_the_far_says_2757() {
     let (_, tos) = recv_marked(&r.psa, wait).await.expect("on N9");
     assert_eq!(tos, Some(10 << 2), "the default");
 }
+
+/// A G-PDU as [`gpdu`] makes it, with an extension header of the type `ext` behind the PDU
+/// Session Container.
+fn with_unknown(teid: u32, ext: u8, inner: &[u8]) -> Vec<u8> {
+    let mut pkt = gpdu(teid, &PduSessionContainer::ul(QFI), &[]);
+    *pkt.last_mut().unwrap() = ext;
+    pkt.extend_from_slice(&[1, 0, 0, 0]);
+    pkt.extend_from_slice(inner);
+    let length = pkt.len() as u16 - 8;
+    pkt[2..4].copy_from_slice(&length.to_be_bytes());
+    pkt
+}
+
+/// #2764: an I-UPF is an intermediate node (TS 29.281 §5.2.1): it sends a G-PDU on whose
+/// unknown extension header it need not know, also one that only the end of the tunnel must,
+/// and refuses the one that every node must know, telling the sender on port 2152.
+#[tokio::test]
+async fn an_i_upf_refuses_only_what_every_node_must_know_2764() {
+    let r = i_upf().await;
+    for (n, ext) in [0x04, 0x40, 0x84].into_iter().enumerate() {
+        r.send_as_gnb(&with_unknown(UL_TEID, ext, &inner_ul()))
+            .await;
+        let got = recv(&r.psa).await.expect("sent on");
+        assert!(got.ends_with(&inner_ul()), "{ext:#x}");
+        let sent = r.dp.stats.ul_packets.load(Ordering::Relaxed);
+        assert_eq!(sent, n as u64 + 1);
+    }
+    assert_eq!(r.dp.stats.drops(DropReason::ExtensionHeader), 0);
+
+    r.send_as_gnb(&with_unknown(UL_TEID, 0xC0, &inner_ul()))
+        .await;
+    let notification = recv(&r.gnb).await.expect("the sender is told");
+    let want = [0x32, 31, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 141, 1, 0x85];
+    assert_eq!(notification, want);
+    assert!(recv(&r.psa).await.is_none(), "not sent on");
+    assert_eq!(r.dp.stats.drops(DropReason::ExtensionHeader), 1);
+}
+
+/// #2764: where the tunnel ends, the UPF must know both kinds, in an Echo Request too. An End
+/// Marker or an Error Indication with one is discarded without an answer. Of many only some are
+/// answered.
+#[tokio::test]
+async fn a_psa_refuses_unknown_extension_headers_at_a_limited_rate_2764() {
+    let r = i_upf_with_ue(Some(Ipv4Addr::new(10, 45, 14, 50))).await;
+    let session = r.dp.sessions.find_by_seid(SEID).unwrap();
+    // The PSA's uplink goes to the data network, not into another tunnel.
+    session.fars.write().unwrap().get_mut(&1).unwrap().ohc_teid = None;
+    let drops = || r.dp.stats.drops(DropReason::ExtensionHeader);
+    r.send_as_gnb(&with_unknown(UL_TEID, 0x40, &inner_ul()))
+        .await;
+    assert_eq!(
+        (drops(), r.dp.stats.ul_packets.load(Ordering::Relaxed)),
+        (0, 1)
+    );
+
+    let mut echo = with_unknown(0, 0x84, &[]);
+    echo[1] = gtpu_msg_type::ECHO_REQUEST;
+    let refused = [
+        with_unknown(UL_TEID, 0x84, &inner_ul()),
+        with_unknown(UL_TEID, 0xC0, &inner_ul()),
+        echo,
+    ];
+    for pkt in &refused {
+        r.send_as_gnb(pkt).await;
+        assert_eq!(recv(&r.gnb).await.expect("told")[1], 31);
+    }
+    assert_eq!(drops(), 3);
+    for kind in [gtpu_msg_type::END_MARKER, gtpu_msg_type::ERROR_INDICATION] {
+        let mut pkt = with_unknown(UL_TEID, 0xC0, &[]);
+        pkt[1] = kind;
+        r.send_as_gnb(&pkt).await;
+    }
+    assert_eq!(drops(), 5);
+    assert!(recv(&r.gnb).await.is_none(), "not answered");
+    assert_eq!(r.dp.stats.ul_packets.load(Ordering::Relaxed), 1);
+
+    for _ in 0..100 {
+        r.send_as_gnb(&refused[0]).await;
+    }
+    let mut told = 0;
+    while recv(&r.gnb).await.is_some() {
+        told += 1;
+    }
+    assert!((15..60).contains(&told), "{told} of 100 told");
+    assert_eq!(drops(), 105);
+}
+
+/// #2764: a G-PDU whose extension header does not fit is malformed, and nothing of it is sent
+/// on. Its header was sent to the PSA as the packet of the UE.
+#[tokio::test]
+async fn a_cut_extension_header_is_not_sent_on_2764() {
+    let r = i_upf().await;
+    let good = gpdu(UL_TEID, &PduSessionContainer::ul(QFI), &inner_ul());
+    let mut empty = good.clone();
+    empty[12] = 0;
+    let mut too_long = good.clone();
+    too_long[12] = 0xff;
+    let mut short = good.clone();
+    short[3] -= 1;
+    for bad in [empty, too_long, short] {
+        r.send_as_gnb(&bad).await;
+    }
+    assert!(recv(&r.psa).await.is_none());
+    assert_eq!(r.dp.stats.drops(DropReason::MalformedGtpu), 3);
+    r.send_as_gnb(&good).await;
+    assert!(recv(&r.psa).await.is_some());
+}

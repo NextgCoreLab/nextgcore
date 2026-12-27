@@ -159,6 +159,7 @@ sub on_n3 {
     }
     my %e = (at => now, teid => $teid, tos => $tos, qfi => $qfi);
     if ($type == 26) { push @events, { %e, kind => 'error' } }
+    elsif ($type == 31) { push @events, { %e, kind => 'headers', list => unpack 'H*', substr $p, $at } }
     elsif ($type == 254) { push @events, { %e, kind => 'marker' } }
     elsif ($type == 255) {
         my $inner = substr $p, $at;
@@ -467,6 +468,47 @@ sub case_rule_ies {
     my $change = modify($s, update_far(2, undef, ie(38, "\0\0\1a")));
     show(create => cause($r), rule => $failed->($r), sessions => $sessions, ping => $ping,
         update => cause($change), far => $failed->($change), after => reach($s));
+}
+
+# Messages with a fault: what is the sender told, and is anything of them done?
+sub case_malformed_messages {
+    associate();
+    my $s = session(ue => '10.45.0.7');
+    my $ping = reach($s);
+    my $sessions = metric('upf_pfcp_sessions');
+    my $answer = sub { # PFCP: the type, the Cause and the Offending IE
+        my ($since, $a) = (now);
+        $socket{n4}->send($_[0], 0, $n4_upf);
+        run(2, sub { ($a) = seen('pfcp', $since); $a });
+        return $a ? join ':', $a->{type}, map { my $v = $a->{ie}{$_}; $v ? hex unpack 'H*', $v->[0] : 'none' } 19, 40 : 'none';
+    };
+    my $establishment = sub { # the rules, without the last CUT octets
+        my ($rules, $cut) = @_;
+        my $body = $NODE . ie(57, pack('CQ>', 2, ++$next_seid) . inet_aton($me)) . $rules;
+        return pfcp(50, 0, ++$seq, substr $body, 0, length($body) - $cut);
+    };
+    my $rules = rules({ ue => '10.45.0.8', gnb_teid => 0x102, gnb => $me, qfi => 9 }); # the last one is a QER
+    my $whole = $establishment->($rules, 0);
+    my @told = (
+        version => $answer->("\x41" . substr $whole, 1),
+        header => $answer->(substr $whole, 0, length($whole) - 2),
+        ie => $answer->($establishment->($rules, 2)),
+        rule => $answer->($establishment->($rules . ie(1, ie(56, pack 'n', 9), ie(29, pack 'N', 1), ie(108, pack 'N', 1)), 0)),
+        sessions => grown($sessions, metric('upf_pfcp_sessions')));
+
+    # G-PDUs with one extension header: of the unknown type 0xC0, empty, and longer than the packet.
+    my @before = map { dropped($_) } qw(extension_header malformed_gtpu);
+    my $since = now;
+    for ([0xC0, 1], [0x85, 0], [0x85, 255]) {
+        my ($type, $units) = @$_;
+        my $rest = pack('nCC', 0, 0, $type) . pack('CCCC', $units, 0x10, 9, 0) . inner($s->{ue}, 5000, "$s->{ue} fault");
+        $socket{n3}->send(pack('CCnN', 0x34, 255, length $rest, $s->{teid}) . $rest, 0, $n3_upf);
+    }
+    run(2);
+    my ($headers) = seen('headers', $since);
+    show(ping => $ping, @told, told => $headers ? $headers->{list} : 'none',
+        unknown => grown($before[0], dropped('extension_header')), malformed => grown($before[1], dropped('malformed_gtpu')),
+        passed => scalar(grep { $_->{text} eq 'fault' } seen('dn', $since)), after => reach($s));
 }
 
 # Uplink PDRs that come and go on the tunnel of PDR 1, with a FAR that drops, or later forwards:
