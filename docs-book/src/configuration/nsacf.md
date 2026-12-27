@@ -60,6 +60,60 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `nsacf.slice_quotas[].max_ues_3gpp`, `.max_ues_n3gpp` | u64 | absent (no limit of its own) | Maximum registered UEs on one access type, besides `max_ues`. |
 | `nsacf.slice_quotas[].max_pdu_3gpp`, `.max_pdu_n3gpp` | u64 | absent (no limit of its own) | Maximum PDU sessions on one access type, besides `max_pdu_sessions`. |
 | `nsacf.slice_quotas[].roaming_quotas` | list of `{mcc, mnc, max_ues, max_pdu_sessions}` | empty | The quota of each visited PLMN, which `roaming-quotas/query` answers (#3002). An `mnc` has two or three digits, and `01` is not `001`. At least one of the two limits is needed. A wrong or repeated entry fails startup. The quotas are not taken off the limits of the slice. |
+| `nsacf.slice_quotas[].role` | `independent`, `distributed`, `primary` | `independent` | What this NSACF is for the slice when several share its limit (#3008), see [Several NSACFs for one slice](#several-nsacfs-for-one-slice). |
+| `nsacf.slice_quotas[].grant_step` | u64 | a tenth of the limit | With `role: primary`: how many UEs, and how many PDU sessions, a distributed NSACF gets at once. |
+| `nsacf.slice_quotas[].primary_uri` | string | the NRF names it | With `role: distributed`: host and port of the primary NSACF. The scheme follows the SBI profile, as for every peer. |
+| `nsacf.nsac_service_areas` | list of strings | empty | The names of the NSAC service areas of this NSACF, for its NRF profile (`nsacfInfo.nsacSaiList`). `ENTIRE_PLMN` is reserved for a primary NSACF, which registers it itself when it has no area of its own. |
+
+## Several NSACFs for one slice
+
+By default an NSACF has the role `independent`: its limits are its own, and it asks nobody. In the hierarchical architecture (TS 23.501 §5.15.11.1.2, TS 23.502 §4.2.11.2a and §4.2.11.4a) one NSACF is the `primary` of a slice and has the limit of the whole network. The others are `distributed`, one for each service area.
+
+- A distributed NSACF starts with nothing. It asks the primary at the first UE or PDU session, and again each time its share is used up. UEs below the share never wait.
+- The primary gives `grant_step` more, or what is left. What it gave and what it counts itself is never more than the limit. A share stays where it was given, also when it is not used any more.
+- When the primary has nothing left, or does not answer in one second, the limit counts as reached and the UE is refused. UEs that come meanwhile wait for the same request.
+- A primary NSACF can serve AMFs and SMFs of its own area too. It counts these UEs and sessions itself.
+- Both keep the shares over a restart. A distributed NSACF that lost its state file gets the share again that the primary has for it.
+
+An example with the areas north and south, and 1000 UEs together. The primary NSACF, which needs `--state-file`:
+
+```yaml
+nsacf:
+  nrf:
+    uri: https://nrf.example:7777
+  slice_quotas:
+    - sst: 1
+      role: primary
+      max_ues: 1000
+      max_pdu_sessions: 2000
+      grant_step: 50
+```
+
+The NSACF of the area north. The one of the area south has `[south]` and another instance ID:
+
+```yaml
+# In the environment: NEXTGCORE_NSACF_INSTANCE_ID=5d4e4f0a-6c0b-4b57-9d53-0c8f6f1b2a01
+nsacf:
+  nrf:
+    uri: https://nrf.example:7777
+  nsac_service_areas: [north]
+  slice_quotas:
+    - sst: 1
+      role: distributed
+```
+
+Then name the NSACF of its area to each AMF (`NSACF_SBI_ADDR`, `NSACF_SBI_PORT`) and each SMF (`NSACF_URI`). An AMF or SMF that finds the NSACF with the NRF does not know the areas yet, and may take the primary.
+
+The NSACF does not start when these settings do not fit together:
+
+- `distributed` needs a fixed NF instance ID: `NEXTGCORE_NSACF_INSTANCE_ID` or `NEXTGCORE_NF_INSTANCE_ID`. The primary keeps the shares by it.
+- `primary` needs `--state-file`, and a file that can be read. Without it a restart would give everything out again.
+- `max_ues` and `max_pdu_sessions` are set at the primary only, which has no limits per access type. A distributed NSACF can have these, for its area.
+- One NSACF is either independent for all its slices or has one of the two other roles for all (TS 29.510 §6.1.6.2.81 NOTE 6). It can be primary for one slice and distributed for another.
+
+On the wire, a distributed NSACF sends the request of the UE to `/slices/ues` or `/slices/pdus` of the primary, with its limit in `localMaxNumber`, which is not of TS 29.536. When the primary gave more than that, the asker did not get an earlier answer, and it gets the same share again. The answer has the new limit in `ueAdmissionList` or `pduAdmissionList`. Only an NSACF gets one: it says so in its `User-Agent`, and the primary checks it as for `local-configs/update`. Both announce the feature `HNSAC`.
+
+Not there yet: the primary does not take unused shares back, does not keep a UE that moves to an area without room (`ueRegInd`), and reports only its own counts to the consumers of `Nnsacf_SliceEventExposure`. The admission modes for roaming are not supported.
 
 ### Parsed-but-inert / decorative YAML fields
 
@@ -86,14 +140,14 @@ Runtime knobs with real defaults from the clap `Args` struct in `main.rs`:
 | `--tls-key` | path | `/etc/nextgcore/tls/server.key` (when `--tls`) | TLS private key file. |
 | `--max-quotas` | usize | `64` | Maximum number of slice quotas in the context pool. |
 | `--nrf-uri` | string | `http://127.0.0.1:7777` | NRF URI fallback when `nsacf.nrf.uri` is absent. |
-| `--state-file` | path | unset | File for persisting admission counters across restarts (loaded at startup, written in the background after a change, at most once a second, and at shutdown; a crash can lose the changes of that second, #3006; when it cannot be written, that is tried again every second, and logged when it begins and when it ends). The limits of `nsacf.slice_quotas` are then put on the restored counts of exactly the same S-NSSAI (#2996). Without it the counts start at zero after a restart, which a warning at startup says. |
+| `--state-file` | path | unset | File for persisting admission counters across restarts (loaded at startup, written in the background after a change, at most once a second, and at shutdown; a crash can lose the changes of that second, #3006; when it cannot be written, that is tried again every second, and logged when it begins and when it ends). With `role: primary` a share is in the file before the answer is sent (#3008). The limits of `nsacf.slice_quotas` are then put on the restored counts of exactly the same S-NSSAI (#2996). Without it the counts start at zero after a restart, which a warning at startup says. |
 | `--eac-threshold` | u8 | `80` | Early Admission Control activation threshold, percent of max UEs (TS 23.502 §4.2.9.5 per code comment). |
 | `--oauth2-require` | bool | unset (follow config) | Dev override for `nsacf.sbi.oauth2.require`; wins over the config value in either direction. |
 
 ## Behavior notes
 
 - **Admission result encoding** (TS 29.536 §6.1.3.2.3.1 per code comment): HTTP **204** = all requested S-NSSAIs admitted; **200** with `acuFailureList` keyed by SUPI = partial failure; **403** ProblemDetails = total failure. Failure reasons include `SLICE_NOT_FOUND`, `EXCEED_MAX_UE_NUM[_3GPP/_N3GPP]`, `EXCEED_MAX_PDU_NUM[_3GPP/_N3GPP]`.
-- **Supported features**: the NSACF advertises `supportedFeatures: "0"` — no optional TS 29.536 §6.1.8 features; HNSAC/VHNSAC home/visited delegation is **not** supported.
+- **Supported features**: the NSACF advertises `supportedFeatures: "0"` — no optional TS 29.536 §6.1.8 features. With a `role` for its slices it is `"1"` for `nnsacf-nsac`: `HNSAC` (#3008). `VHNSAC`, the delegation to a home network, is **not** supported.
 - **Slice event exposure** (`Nnsacf_SliceEventExposure`, TS 29.536 §5.3.2). `POST /nnsacf-slice-ee/v1/subscriptions` creates a subscription; `PATCH` (RFC 6902 JSON Patch, `application/json-patch+json`) and `PUT` on `.../subscriptions/{id}` modify and replace it, and `DELETE` removes it. **PATCH and PUT used to answer 405** (#96), so a consumer had to delete and re-create to change anything. A modification never resets the report budget, so `maxReports` cannot be refreshed by patching, and a PATCH whose result no longer validates is rejected without committing.
 - **Report triggers** (#96). Every trigger field is honoured, and note which object each lives on: `eventTrigger`, `notifThreshold`, `notificationPeriod` and `immediateFlag` are on the nested `event` (`SACEvent`), while `notifyCorrelationId`, `maxReports` and `expiry` are top-level on `SACEventSubscription`.
   - `THRESHOLD` reports each time the count reaches `notifThreshold` and each time it falls below it again (TS 29.536 §5.3.2.4.1, #2998), and nothing in between. A threshold that is reached already when the subscription is made or modified is notified at once, and a new limit of the slice counts as a change. Any single met member of the `SACInfo` threshold reaches it, so a consumer that sets two is not silenced. A subscription with no threshold at all reports each change rather than never reporting.
