@@ -213,7 +213,7 @@ pub(super) fn video_rule(qri: u8, qfi: u8) -> Vec<u8> {
 
 /// The QoS flow description of a GBR 5QI 1 with guaranteed and maximum rates in Mbps, UL
 /// before DL (TS 24.501 Figure 9.11.4.12.2).
-pub(super) fn voice_description(qfi: u8, gfbr: [u8; 2], mfbr: [u8; 2]) -> Vec<u8> {
+fn voice_description(qfi: u8, gfbr: [u8; 2], mfbr: [u8; 2]) -> Vec<u8> {
     let mut out = vec![qfi, 0x20, 0x45, 1, 1, 1];
     for (id, mbps) in (2u8..).zip([gfbr, mfbr].concat()) {
         out.extend([id, 3, 6, 0, mbps]);

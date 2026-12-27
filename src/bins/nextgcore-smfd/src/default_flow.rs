@@ -116,7 +116,9 @@ impl context::PolicyBinding {
         match (of(before), of(self)) {
             (was, now) if was == now => Vec::new(),
             // It replaces one with the same identity (§6.3.2.4, "Create new EPS bearer").
-            (_, Some((ebi, _))) => gsm_build::encode_mapped_eps_bearer_context(ebi, self.five_qi),
+            (_, Some((ebi, _))) => {
+                gsm_build::encode_mapped_eps_bearer_context(ebi, self.five_qi).unwrap_or_default()
+            }
             (Some((ebi, _)), None) => gsm_build::delete_mapped_eps_bearer_context(ebi),
             (None, None) => Vec::new(),
         }

@@ -1171,7 +1171,8 @@ mod tests {
         let contents = crate::gsm_build::encode_mapped_eps_bearer_context(
             flow.assigned_ebi().expect("ebi"),
             flow.qos.index,
-        );
+        )
+        .expect("5QI 9 has a QCI");
         assert_eq!(contents[0] >> 4, 6, "the EBI reaches the wire encoding");
     }
 }

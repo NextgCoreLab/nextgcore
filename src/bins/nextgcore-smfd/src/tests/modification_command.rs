@@ -109,14 +109,14 @@ async fn a_command_has_the_changed_mapped_context_3483() {
 /// names the bearer in the default flow's, also when its QFI is its 5QI.
 #[test]
 fn an_accept_maps_the_default_flow_to_its_bearer_3483() {
-    let accept = |ebi| {
+    let accept = |five_qi, ebi| {
         policy::build_establishment_accept(
             5,
             1,
             1,
             1,
             9,
-            9,
+            five_qi,
             1_000_000,
             1_000_000,
             [10, 45, 0, 2],
@@ -130,14 +130,41 @@ fn an_accept_maps_the_default_flow_to_its_bearer_3483() {
             ebi,
         )
     };
-    let mapped = ies_of_accept(&accept(Some(6)));
+    let mapped = ies_of_accept(&accept(9, Some(6)));
     let order: Vec<u8> = mapped.iter().map(|(iei, _)| *iei).collect();
     assert_eq!(order, [0x29, 0x22, 0x75, 0x79, 0x7B, 0x25]);
     assert_eq!(value(&mapped, 0x75), created(9));
     let described = vec![9, 0x20, 0x42, 1, 1, 9, 7, 1, 0x60];
     assert_eq!(value(&mapped, 0x79), Some(described));
-    let order: Vec<u8> = ies_of_accept(&accept(None)).iter().map(|i| i.0).collect();
+    let order: Vec<u8> = ies_of_accept(&accept(9, None))
+        .iter()
+        .map(|i| i.0)
+        .collect();
     assert_eq!(order, [0x29, 0x22, 0x7B, 0x25]);
+    // 5QI 69 has no QCI, so no context: an empty one is an error to the UE.
+    let without_qci = ies_of_accept(&accept(69, Some(6)));
+    let order: Vec<u8> = without_qci.iter().map(|i| i.0).collect();
+    assert_eq!(order, [0x29, 0x22, 0x79, 0x7B, 0x25]);
+}
+
+/// The accept of a takeover, as the command, has no mapped context for a 5QI without a QCI.
+#[tokio::test]
+async fn a_takeover_creates_no_empty_mapped_context_3483() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    for (psi, five_qi, context) in [(8, 69, None), (9, 7, created(7))] {
+        let s = Session::new(psi).await;
+        update_binding(&s.rig.reference, |b| b.mapped_eps_bearer_id = Some(6));
+        s.notify(default_qos(five_qi, json!({}))).await;
+        s.confirmed().await;
+        let supi = s.rig.binding().supi;
+        let request = create(&supi, psi, 9, 1, "new", "EXISTING_PDU_SESSION");
+        let answer = handle_sm_context_create(&request).await;
+        assert_eq!(answer.status, 201);
+        let accept = part(&answer, "n1SmMsg").expect("the accept");
+        assert_eq!(value(&ies_of_accept(&accept), 0x75), context);
+        s.end().await;
+    }
 }
 
 fn running(s: &Session) -> Option<GsmProcedureTimer> {

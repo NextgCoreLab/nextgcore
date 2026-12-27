@@ -2525,8 +2525,10 @@ pub fn build_establishment_accept_with(
     // the same `encode_mapped_eps_bearer_context`, so they cannot drift.
     // It comes before the flow descriptions (Table 8.3.2.1.1): the UE ignores an IE that is
     // out of sequence (§7.6.2).
-    if let Some(ebi) = mapped_eps_bearer_id {
-        let mapped = crate::gsm_build::encode_mapped_eps_bearer_context(ebi, five_qi);
+    // A flow whose 5QI has no QCI has none.
+    let mapped = mapped_eps_bearer_id
+        .and_then(|ebi| crate::gsm_build::encode_mapped_eps_bearer_context(ebi, five_qi));
+    if let Some(mapped) = mapped {
         push_mapped_eps_bearer_contexts(&mut msg, &mapped);
     }
 
