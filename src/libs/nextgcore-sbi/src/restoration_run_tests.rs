@@ -734,6 +734,10 @@ async fn a_ue_that_has_to_wait_has_another_turn_3567() {
     let counts = run.counts();
     assert_eq!((counts.restored, counts.given_up), (100, 0));
     assert!(clock.elapsed() < secs(640));
+    // After 1, 2, 4 ... 32 s each, not again and again.
+    let sent = udm.sent();
+    let looks = sent.iter().filter(|(key, _)| *key == 5).count();
+    assert!((20..30).contains(&looks), "{looks}");
 }
 
 /// A UE for which no UDM was asked does not show that the UDM answers: the pause goes on with
