@@ -65,20 +65,24 @@ fn spawn(task: impl std::future::Future<Output = ()> + Send + 'static) {
     drop(RUNTIME.spawn(task));
 }
 
-/// The consumer has deleted the subscription: what it has not got yet is not sent any more.
+/// The subscription is deleted, or has expired: what waits for it is not sent any more.
 pub(crate) fn forget(subscription_id: &str) {
     DELIVERY.forget(subscription_id);
 }
 
 /// One POST, with bounded timeouts, to the URI that the subscription has now, or had (`uri`)
-/// when it has ended since.
+/// when its last report has ended it since. That one ended before its expiry, and is owed
+/// what it has not got yet.
 async fn post(id: &str, uri: &str, body: &Value) -> Attempt {
-    let changed = crate::context::amf_self()
+    let stored = crate::context::amf_self()
         .read()
         .ok()
-        .and_then(|ctx| ctx.event_subscription_find(id))
-        .map(|sub| sub.notify_uri);
-    let uri = changed.as_deref().unwrap_or(uri);
+        .and_then(|ctx| ctx.event_subscription_find(id));
+    let expiry = stored.as_ref().and_then(|sub| sub.expiry);
+    if expiry.is_some_and(|at| at <= std::time::SystemTime::now()) {
+        return Attempt::Expired;
+    }
+    let uri = stored.as_ref().map_or(uri, |sub| &sub.notify_uri);
     // #2575: the URI carries the consumer's callback token, so it is named redacted, and the
     // client's error by its kind only: an invalid-URI error quotes the whole URI.
     let logged_uri = redact_callback_uri(uri);

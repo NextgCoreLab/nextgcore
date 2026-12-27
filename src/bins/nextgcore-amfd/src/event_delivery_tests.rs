@@ -217,3 +217,57 @@ async fn waiting_reports_go_to_the_new_uri_2638() {
         (1, vec!["1".into(), "2".into()])
     );
 }
+
+/// The subscription expires while its reports wait: they are not sent, whether it has been
+/// removed meanwhile or not, and do not count as given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_sent_after_the_expiry_2638() {
+    for swept in [false, true] {
+        let busy = status(503).with_header("Retry-After", "1");
+        let consumer = Consumer::that_answers(vec![busy]).await;
+        let supi = "imsi-001010000263806";
+        let id = consumer
+            .subscribe(supi, json!({ "trigger": "CONTINUOUS" }))
+            .await;
+        report(supi, 1);
+        report(supi, 2);
+        consumer.gets(1).await;
+        let ctx = crate::context::amf_self();
+        {
+            let guard = ctx.read().expect("context");
+            let mut sub = guard.event_subscription_find(&id).expect("stored");
+            let events = sub.events.clone();
+            sub.expiry = Some(std::time::SystemTime::now());
+            assert!(guard.event_subscription_update(sub, &events));
+            if swept {
+                guard.event_subscriptions_remove_expired();
+                assert!(guard.event_subscription_find(&id).is_none());
+            }
+        }
+        sent(&id).await;
+        assert_eq!(consumer.got(), ["1"], "swept: {swept}");
+    }
+}
+
+/// Its last report ended the subscription before the expiry: the consumer still gets what
+/// it had not got by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_report_is_sent_after_the_expiry_2638() {
+    let busy = status(503).with_header("Retry-After", "3");
+    let consumer = Consumer::that_answers(vec![busy]).await;
+    let supi = "imsi-001010000263807";
+    let expiry = std::time::SystemTime::now() + Duration::from_secs(2);
+    let options = json!({
+        "trigger": "CONTINUOUS",
+        "maxReports": 2,
+        "expiry": crate::namf_server::system_time_to_rfc3339(expiry),
+    });
+    let id = consumer.subscribe(supi, options).await;
+    for n in 1..=3 {
+        report(supi, n);
+    }
+    consumer.gets(1).await;
+    sent(&id).await;
+    assert!(std::time::SystemTime::now() > expiry);
+    assert_eq!(consumer.got(), ["1", "1", "2"]);
+}

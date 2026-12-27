@@ -103,3 +103,13 @@ fn the_answers_worth_another_attempt_2638() {
         assert_eq!(Attempt::of(status, retry_after), wanted, "{status}");
     }
 }
+
+/// What an expired subscription does not get is not counted as given up.
+#[tokio::test]
+async fn an_expired_subscription_is_not_given_up_on_2638() {
+    delivery!(DELIVERY, GIVEN_UP);
+    let task = DELIVERY.queue("s", || async { Attempt::Expired });
+    task.expect("the task").await;
+    assert!(!DELIVERY.is_busy("s"));
+    assert!(given_up(&GIVEN_UP).is_empty(), "{:?}", given_up(&GIVEN_UP));
+}

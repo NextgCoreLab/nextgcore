@@ -31,14 +31,24 @@ pub(crate) fn send(sub_id: &str, api: NorthboundApi, destination: String, body: 
     let id = sub_id.to_string();
     let task = DELIVERY.queue(sub_id, move || {
         let (id, destination, body) = (id.clone(), destination.clone(), body.clone());
-        async move { crate::forward_notification_to_af(&id, api, destination, body).await }
+        async move {
+            // One that its last report has ended is not stored any more, and is owed that.
+            let stored = crate::context::nef_self()
+                .read()
+                .ok()
+                .and_then(|c| c.subscription_find(&id));
+            if stored.is_some_and(|sub| sub.has_expired(crate::now_unix_secs())) {
+                return Attempt::Expired;
+            }
+            crate::forward_notification_to_af(&id, api, destination, body).await
+        }
     });
     if let Some(task) = task {
         drop(crate::spawn_detached(task));
     }
 }
 
-/// The AF has deleted `sub_id`: what it has not got yet is not sent any more.
+/// `sub_id` is deleted, or has expired: what waits for it is not sent any more.
 pub(crate) fn forget(sub_id: &str) {
     DELIVERY.forget(sub_id);
 }

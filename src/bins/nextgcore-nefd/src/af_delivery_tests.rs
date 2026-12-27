@@ -165,6 +165,42 @@ fn a_full_queue_loses_the_oldest_2638() {
     });
 }
 
+/// The subscription expires while its notifications wait: they are not sent, whether the
+/// sweep has removed it meanwhile or not.
+#[test]
+fn nothing_is_sent_after_the_expiry_2638() {
+    with_context(async {
+        for swept in [false, true] {
+            let af = af(vec![status(503).with_header("Retry-After", "2")]).await;
+            let end = crate::now_unix_secs() + if swept { 100 } else { 2 };
+            let mut sub = crate::context::NefMonitoringSubscription::new(
+                "af1",
+                "LOCATION_REPORTING",
+                &af.uri,
+                "{}",
+            );
+            sub.expires_at = Some(end);
+            let stored = nef_self().read().unwrap().subscription_insert(sub.clone());
+            stored.expect("stored");
+            af.notify(&sub.id, json!(1));
+            af.notify(&sub.id, json!(2));
+            while af.got().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if swept {
+                crate::remove_ended_subscriptions(end);
+                assert!(nef_self()
+                    .read()
+                    .unwrap()
+                    .subscription_find(&sub.id)
+                    .is_none());
+            }
+            sent(&sub.id).await;
+            assert_eq!(af.got(), [json!(1)], "swept: {swept}");
+        }
+    });
+}
+
 /// #3445: a notification of `Nnef_EventExposure` names its type.
 #[test]
 fn a_notification_to_an_nf_names_its_type_3445() {

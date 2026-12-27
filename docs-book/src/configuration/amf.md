@@ -446,7 +446,7 @@ The notifications of one `Namf_EventExposure` subscription are sent one after th
 - A consumer can get a notification twice, when its answer was lost.
 - `maxReports` counts a report once, however often it is sent.
 - A notification that waited more than 5 minutes for its turn is not sent any more. At most 4096 wait for one subscription; then the oldest is dropped.
-- When the consumer unsubscribes, what still waits is not sent. When it changes `eventNotifyUri`, what waits goes to the new URI.
+- When the consumer unsubscribes, or the subscription expires, what still waits is not sent. When the last report of `maxReports` or a `ONE_TIME` report ended the subscription first, what still waits is sent. When it changes `eventNotifyUri`, what waits goes to the new URI.
 - A warning and `amf_event_notifications_given_up_total` count what was not delivered. Nothing is kept over a restart.
 
 ## Event subscriptions for a group

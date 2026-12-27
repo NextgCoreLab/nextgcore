@@ -39,6 +39,8 @@ pub enum Attempt {
     Delivered,
     /// Another attempt gives the same.
     Refused,
+    /// Not sent: the subscription has expired. That is not given up on.
+    Expired,
     /// Worth another attempt, after the time the consumer asked for, if it did.
     Failed(Option<Duration>),
 }
@@ -69,7 +71,7 @@ struct Notification {
 #[derive(Default)]
 struct Queue {
     waiting: VecDeque<Notification>,
-    /// The consumer has deleted the subscription.
+    /// The subscription is deleted, or has expired.
     forgotten: bool,
 }
 
@@ -135,7 +137,7 @@ impl OrderedDelivery {
         Some(task.run())
     }
 
-    /// The consumer has deleted `subscription`: what it has not got yet is not sent any more.
+    /// `subscription` is deleted, or has expired: what waits for it is not sent any more.
     pub fn forget(&self, subscription: &str) {
         if let Some(queue) = self.queues().get_mut(subscription) {
             queue.waiting.clear();
@@ -167,7 +169,7 @@ impl OrderedDelivery {
         let mut wait = self.limits.first_wait;
         for attempt in 1..=self.limits.attempts {
             match (next.send)().await {
-                Attempt::Delivered => return Ok(()),
+                Attempt::Delivered | Attempt::Expired => return Ok(()),
                 Attempt::Refused => return Err("refused"),
                 Attempt::Failed(_) if attempt == self.limits.attempts => break,
                 Attempt::Failed(Some(asked)) if asked > self.limits.longest_wait => {

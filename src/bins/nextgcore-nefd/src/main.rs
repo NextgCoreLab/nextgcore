@@ -2652,6 +2652,9 @@ fn remove_ended_subscriptions(now: u64) -> Vec<SouthboundRef> {
             if let Ok(c) = nef_self().read() {
                 c.subscription_remove(&sub.id);
             }
+            if sub.has_expired(now) {
+                af_delivery::forget(&sub.id);
+            }
             if let Some(leg) = &sub.nnef {
                 nnef_events::leg_finished(&leg.subscription);
             }
