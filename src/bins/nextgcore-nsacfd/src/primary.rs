@@ -1,7 +1,7 @@
 //! The requests between a distributed and the primary NSACF of a slice (#3008, TS 29.536
 //! §5.2.2.2.3 and §5.2.2.4.3). The shares are in [`crate::shares`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
@@ -14,13 +14,15 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use crate::moved::Ue;
 use crate::shares::{Answer, Counted, Role};
 use crate::{
-    attach_oauth2, spawn_eac_notifications, spawn_event_reports, with_nsacf_context, SNssai,
+    attach_oauth2, spawn_eac_notifications, spawn_event_reports, with_nsacf_context,
+    AdmissionResult, ReleaseOutcome, SNssai,
 };
 
 /// How long a UE or session waits for the primary NSACF, and how long one request to it takes.
-const PATIENCE: Duration = Duration::from_secs(1);
+pub const PATIENCE: Duration = Duration::from_secs(1);
 
 /// How long an NSACF that the NRF named is asked, unless the NRF says so.
 const VALIDITY: Duration = Duration::from_secs(60);
@@ -64,8 +66,6 @@ pub static SETTINGS: OnceLock<Settings> = OnceLock::new();
 #[derive(Default)]
 struct Asked {
     last: Option<(Instant, bool)>,
-    /// The primary NSACF did not answer, and why is logged.
-    failing: bool,
 }
 
 /// One request at a time for each slice and count: those that wait meanwhile use its result.
@@ -80,7 +80,7 @@ static FOUND: LazyLock<StdMutex<HashMap<SNssai, (Instant, Arc<SbiClient>)>>> =
 /// for all its UEs and slices together.
 #[derive(Default)]
 pub struct Waiting {
-    until: Option<Instant>,
+    pub until: Option<Instant>,
 }
 
 impl Waiting {
@@ -133,30 +133,8 @@ async fn more(
     }
     // On its own: it goes on for those that wait when the consumer of this UE has gone.
     let request = tokio::spawn(async move {
-        let answer = tokio::time::timeout(PATIENCE, ask(&slice, counted, info)).await;
-        let answer = answer.unwrap_or_else(|_| Err(format!("no answer in {PATIENCE:?}")));
-        if let Err(why) = &answer {
-            FOUND
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&slice);
-            let level = match asked.failing {
-                true => log::Level::Debug,
-                false => log::Level::Warn,
-            };
-            log::log!(
-                level,
-                "No answer of the primary NSACF for S-NSSAI[{}], the limit counts as reached: \
-                 {why}",
-                slice.to_key()
-            );
-        } else if asked.failing {
-            log::info!(
-                "The primary NSACF for S-NSSAI[{}] answers again",
-                slice.to_key()
-            );
-        }
-        asked.failing = answer.is_err();
+        let answer = ask(&slice, counted, info).await;
+        note(&slice, counted, &answer, "The limit counts as reached");
         let more = answer.unwrap_or(false);
         asked.last = Some((Instant::now(), more));
         more
@@ -164,61 +142,172 @@ async fn more(
     matches!(tokio::time::timeout_at(until, request).await, Ok(Ok(true)))
 }
 
-/// Ask the primary NSACF for a higher limit and put it in force. `Ok(false)` when it has none
-/// to give.
-async fn ask(slice: &SNssai, counted: Counted, mut info: Value) -> Result<bool, String> {
-    // Not before it is the turn of this request: the one before may have changed it.
-    let held = with_nsacf_context(|c| c.held_share(slice, counted)).flatten();
-    let Some((_, held)) = held else {
-        return Ok(false);
-    };
-    let (resource, infos, admissions, number) = counted.names();
+/// Ask the primary NSACF for a higher limit. `Ok(false)` when it has none to give.
+async fn ask(slice: &SNssai, counted: Counted, mut info: Value) -> Result<bool, Failure> {
     // With this indication the primary NSACF may keep the UE itself, without a higher limit.
     if let Some(info) = info.as_object_mut() {
         info.remove("ueRegInd");
     }
+    match request(slice, counted, "INCREASE", info, own_id()).await? {
+        Answered::Share { higher } => Ok(higher),
+        Answered::NothingLeft => Ok(false),
+        Answered::Done => Err(Failure::refused("no limit in the answer".into())),
+    }
+}
+
+/// What the primary NSACF did.
+pub enum Answered {
+    /// It gave a limit, which is in force now.
+    Share {
+        higher: bool,
+    },
+    /// It did what was asked for the UE.
+    Done,
+    NothingLeft,
+}
+
+pub struct Failure {
+    why: String,
+    /// It may have done what was asked.
+    pub unknown: bool,
+    /// It refused this request, and may do what another one asks.
+    pub refused: bool,
+}
+
+impl Failure {
+    fn refused(why: String) -> Self {
+        Self {
+            why,
+            unknown: false,
+            refused: true,
+        }
+    }
+
+    fn not_sent(why: String) -> Self {
+        Self {
+            why,
+            unknown: false,
+            refused: false,
+        }
+    }
+
+    fn unknown(why: String) -> Self {
+        Self {
+            why,
+            unknown: true,
+            refused: false,
+        }
+    }
+}
+
+/// Log how a request ended: once when the primary NSACF does not answer any more, and once when
+/// it does again. A client that failed is not used again.
+pub fn note<T>(slice: &SNssai, counted: Counted, ended: &Result<T, Failure>, then: &str) {
+    static FAILING: LazyLock<StdMutex<HashSet<(SNssai, Counted)>>> =
+        LazyLock::new(StdMutex::default);
+    let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (slice.clone(), counted);
+    let slice_key = slice.to_key();
+    match ended {
+        Err(Failure { why, .. }) => {
+            let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+            found.remove(slice);
+            let level = match failing.insert(key) {
+                true => log::Level::Warn,
+                false => log::Level::Debug,
+            };
+            log::log!(
+                level,
+                "No help from the primary NSACF for S-NSSAI[{slice_key}]: {why}. {then}"
+            );
+        }
+        Ok(_) if failing.remove(&key) => {
+            log::info!("The primary NSACF for S-NSSAI[{slice_key}] answers again");
+        }
+        Ok(_) => {}
+    }
+}
+
+/// One operation at the primary NSACF, for the UE or session of `info`. `nf_id` is the NF that
+/// has it. A limit in the answer is put in force.
+pub async fn request(
+    slice: &SNssai,
+    counted: Counted,
+    flag: &str,
+    mut info: Value,
+    nf_id: &str,
+) -> Result<Answered, Failure> {
+    // Not before it is the turn of this request: the one before may have changed it.
+    let held = with_nsacf_context(|c| c.held_share(slice, counted)).flatten();
+    let Some((_, held)) = held else {
+        return Ok(Answered::NothingLeft);
+    };
+    let (resource, infos, admissions, number) = counted.names();
+    // An NSACF that is not the primary one knows by the limit that it is asked as one.
     info["acuOperationList"] =
-        json!([{ "updateFlag": "INCREASE", "snssai": slice.to_json(), HELD: held }]);
+        json!([{ "updateFlag": flag, "snssai": slice.to_json(), HELD: held }]);
     let mut body = json!({
         infos: [info],
-        "nfId": own_id(),
+        "nfId": nf_id,
         "supportedFeatures": HNSAC,
     });
     if let Some([area]) = SETTINGS.get().map(|s| s.areas.as_slice()) {
         body["nsacServiceArea"] = json!(area);
     }
-    let client = client_of(slice).await?;
-    let response = client
-        .post_json(&format!("/nnsacf-nsac/v1/slices/{resource}"), &body)
-        .await
-        .map_err(|e| e.to_string())?;
+    let post = async {
+        let client = client_of(slice).await.map_err(Failure::not_sent)?;
+        client
+            .post_json(&format!("/nnsacf-nsac/v1/slices/{resource}"), &body)
+            .await
+            .map_err(|e| Failure::unknown(e.to_string()))
+    };
+    let response = tokio::time::timeout(PATIENCE, post).await;
+    let late = |_| Err(Failure::unknown(format!("no answer in {PATIENCE:?}")));
+    let response = response.unwrap_or_else(late)?;
     let answer = response.http.content.as_deref().unwrap_or_default();
     let answer: Value = serde_json::from_str(answer).unwrap_or_default();
-    if response.status == 403 && answer["cause"] == "ALL_SLICE_FAILED" {
-        log::debug!(
-            "The primary NSACF has no more of S-NSSAI[{}]",
-            slice.to_key()
-        );
-        return Ok(false);
+    let status = response.status;
+    if status == 403 && answer["cause"] == "ALL_SLICE_FAILED" {
+        let slice = slice.to_key();
+        log::debug!("The primary NSACF has no more of S-NSSAI[{slice}]");
+        return Ok(Answered::NothingLeft);
+    }
+    if !matches!(status, 200 | 204) {
+        let cause = answer["cause"].as_str().unwrap_or("no cause");
+        let slice = slice.to_key();
+        let why = match cause {
+            "SLICE_NOT_FOUND" => {
+                format!("the NSACF that was asked is not the primary NSACF of S-NSSAI[{slice}]")
+            }
+            _ => format!("status {status}, {cause}"),
+        };
+        return Err(match status {
+            500.. => Failure::unknown(why),
+            _ => Failure::refused(why),
+        });
     }
     let share = answer[admissions].as_array().and_then(|all| {
         let of_slice = |a: &&Value| SNssai::from_json(&a["snssai"]).as_ref() == Some(slice);
         all.iter().find(of_slice)?[number].as_u64()
     });
-    let Some(share) = share.filter(|_| response.status == 200) else {
-        let cause = answer["cause"].as_str().unwrap_or("no limit in the answer");
-        return Err(format!("status {}, {cause}", response.status));
+    let Some(share) = share else {
+        if answer.get("acuFailureList").is_some() {
+            return Ok(Answered::NothingLeft);
+        }
+        return Ok(Answered::Done);
     };
-    let eac = with_nsacf_context(|c| c.take_share(slice, counted, share)).flatten();
-    if let Some(eac) = eac {
-        spawn_eac_notifications(eac);
+    let taken = with_nsacf_context(|c| c.take_share(slice, counted, held, share)).flatten();
+    if let Some(eac) = taken {
+        if let Some(eac) = eac {
+            spawn_eac_notifications(eac);
+        }
+        spawn_event_reports(slice);
+        let slice = slice.to_key();
+        log::info!("The share of S-NSSAI[{slice}] for {counted:?} is {share} now, was {held}");
     }
-    spawn_event_reports(slice);
-    log::info!(
-        "The share of S-NSSAI[{}] for {counted:?} is {share} now, was {held}",
-        slice.to_key()
-    );
-    Ok(share > held)
+    Ok(Answered::Share {
+        higher: share > held,
+    })
 }
 
 fn own_id() -> &'static str {
@@ -345,29 +434,35 @@ pub struct Requested {
 
 impl Requested {
     /// `None` when `request` is not from an NSACF, or this one has no part in a hierarchy: the UEs
-    /// of the request are then counted here. The 403 when the NSACF is not a verified one.
+    /// of the request are then counted here. Not so when it `names_a_limit`, and so asks for a
+    /// share: then it learns that this is not the primary NSACF. The 403 when the NSACF is not a verified one.
     pub async fn by(
         request: &SbiRequest,
         counted: Counted,
         nf_id: Option<&str>,
+        names_a_limit: bool,
     ) -> Result<Option<Self>, Box<SbiResponse>> {
         // `<NF type>-<ID>` (TS 29.500 §5.2.2.2).
         let agent = request
             .http
             .get_header(nextgcore_sbi::constants::header::USER_AGENT);
-        let agent = agent.and_then(|agent| agent.split(['-', '/', ' ']).next());
-        let is_nsacf = agent.is_some_and(|nf_type| nf_type.eq_ignore_ascii_case("NSACF"));
-        if !is_nsacf || !in_a_hierarchy() {
+        let mut agent = agent.into_iter().flat_map(|a| a.splitn(2, ['-', '/', ' ']));
+        let is_nsacf = agent
+            .next()
+            .is_some_and(|nf_type| nf_type.eq_ignore_ascii_case("NSACF"));
+        if !is_nsacf || !(names_a_limit || in_a_hierarchy()) {
             return Ok(None);
         }
+        let named = agent.next().and_then(|id| id.split(['/', ' ']).next());
+        let named = named.filter(|id| !id.is_empty()).map(String::from);
         const OPERATION: &str = "share of a slice (TS 29.536 §5.2.2.2.3: a distributed NSACF only)";
         let refused = owner_binding::nf_type_refusal(request, NfType::Nsacf, OPERATION).await;
         if let Some(refused) = refused {
             return Err(Box::new(refused));
         }
-        // The verified ID. `nfId` can be that of the AMF, whose request it passes on.
+        // `nfId` can be that of the AMF, whose request it passes on.
         let verified = owner_binding::owner_for_new_resource(request, OPERATION)?;
-        let Some(asker) = verified.or_else(|| nf_id.map(String::from)) else {
+        let Some(asker) = verified.or(named).or_else(|| nf_id.map(String::from)) else {
             return Err(Box::new(crate::problem_details(
                 400,
                 "Bad Request",
@@ -382,8 +477,47 @@ impl Requested {
         }))
     }
 
-    /// Raise the limit of the asker for `s_nssai`; else why not. No entry is made for the UE
-    /// (TS 23.502 §4.2.11.2a step 6).
+    /// The INCREASE of a UE: a higher limit for the asker, and no entry for the UE. One that
+    /// was registered in another area gets an entry when no higher limit is possible, or when
+    /// it is counted here already (TS 23.502 §4.2.11.2a step 6).
+    pub fn increase_for(
+        &mut self,
+        s_nssai: &SNssai,
+        held: Option<&Value>,
+        ue: Ue<'_>,
+    ) -> Result<(), crate::AcuFailureReason> {
+        let is_primary = with_nsacf_context(|c| c.is_primary(s_nssai)) == Some(true);
+        if !ue.registered || !is_primary {
+            return self.increase(s_nssai, held);
+        }
+        let counted = with_nsacf_context(|c| c.ue_accesses(s_nssai, ue.supi));
+        if counted.is_none_or(|a| a.is_empty()) && self.increase(s_nssai, held).is_ok() {
+            return Ok(());
+        }
+        let admitted = with_nsacf_context(|c| c.admit_ue(s_nssai, ue.nf_id, ue.supi, ue.accesses));
+        match admitted.unwrap_or((AdmissionResult::RejectedSliceNotAvailable, None)) {
+            (AdmissionResult::Admitted, eac) => {
+                if let Some(eac) = eac {
+                    spawn_eac_notifications(eac);
+                }
+                spawn_event_reports(s_nssai);
+                Ok(())
+            }
+            (rejected, _) => Err(crate::rejection_reason(rejected, false)),
+        }
+    }
+
+    /// The DECREASE of a UE that has no entry at the asker. Only the entry of `nf_id` goes: a
+    /// late request must not end a newer entry, which another NF made.
+    pub fn release(&self, s_nssai: &SNssai, ue: Ue<'_>) -> ReleaseOutcome {
+        let release = |c: &crate::NsacfContext| match c.is_primary(s_nssai) {
+            true => c.release_ue_of(s_nssai, ue.nf_id, ue.supi, ue.accesses),
+            false => ReleaseOutcome::SliceNotFound,
+        };
+        with_nsacf_context(release).unwrap_or(ReleaseOutcome::SliceNotFound)
+    }
+
+    /// Raise the limit of the asker for `s_nssai`; else why not.
     pub fn increase(
         &mut self,
         s_nssai: &SNssai,

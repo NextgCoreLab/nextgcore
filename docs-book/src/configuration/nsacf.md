@@ -62,6 +62,7 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 | `nsacf.slice_quotas[].roaming_quotas` | list of `{mcc, mnc, max_ues, max_pdu_sessions}` | empty | The quota of each visited PLMN, which `roaming-quotas/query` answers (#3002). An `mnc` has two or three digits, and `01` is not `001`. At least one of the two limits is needed. A wrong or repeated entry fails startup. The quotas are not taken off the limits of the slice. |
 | `nsacf.slice_quotas[].role` | `independent`, `distributed`, `primary` | `independent` | What this NSACF is for the slice when several share its limit (#3008), see [Several NSACFs for one slice](#several-nsacfs-for-one-slice). |
 | `nsacf.slice_quotas[].grant_step` | u64 | a tenth of the limit | With `role: primary`: how many UEs, and how many PDU sessions, a distributed NSACF gets at once. |
+| `nsacf.slice_quotas[].reserved_ues` | u64 | a tenth of the limit | With `role: primary`: how many UEs it never gives to distributed NSACFs. They are for the UEs that it counts itself, and for those that move between areas. |
 | `nsacf.slice_quotas[].primary_uri` | string | the NRF names it | With `role: distributed`: host and port of the primary NSACF. The scheme follows the SBI profile, as for every peer. |
 | `nsacf.nsac_service_areas` | list of strings | empty | The names of the NSAC service areas of this NSACF, for its NRF profile (`nsacfInfo.nsacSaiList`). `ENTIRE_PLMN` is reserved for a primary NSACF, which registers it itself when it has no area of its own. |
 
@@ -70,9 +71,11 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 By default an NSACF has the role `independent`: its limits are its own, and it asks nobody. In the hierarchical architecture (TS 23.501 §5.15.11.1.2, TS 23.502 §4.2.11.2a and §4.2.11.4a) one NSACF is the `primary` of a slice and has the limit of the whole network. The others are `distributed`, one for each service area.
 
 - A distributed NSACF starts with nothing. It asks the primary at the first UE or PDU session, and again each time its share is used up. UEs below the share never wait.
-- The primary gives `grant_step` more, or what is left. What it gave and what it counts itself is never more than the limit. A share stays where it was given, also when it is not used any more.
+- The primary gives `grant_step` more, or what is left without `reserved_ues`. What it gave and what it counts itself is never more than the limit. A share stays where it was given, also when it is not used any more.
 - When the primary has nothing left, or does not answer in one second, the limit counts as reached and the UE is refused. UEs that come meanwhile wait for the same request.
 - A primary NSACF can serve AMFs and SMFs of its own area too. It counts these UEs and sessions itself.
+- A UE that had the slice in another area is not refused when the share of the new area is used up and the primary has nothing more to give: the primary counts it itself, in the reserved part. The AMF has to say so with `ueRegInd`. The distributed NSACF keeps a note of the UE and passes its later requests on.
+- A DECREASE for a UE that the distributed NSACF does not have goes to the primary. Without an answer it is sent again every 5 seconds, also after a restart.
 - Both keep the shares over a restart. A distributed NSACF that lost its state file gets the share again that the primary has for it.
 
 An example with the areas north and south, and 1000 UEs together. The primary NSACF, which needs `--state-file`:
@@ -111,9 +114,11 @@ The NSACF does not start when these settings do not fit together:
 - `max_ues` and `max_pdu_sessions` are set at the primary only, which has no limits per access type. A distributed NSACF can have these, for its area.
 - One NSACF is either independent for all its slices or has one of the two other roles for all (TS 29.510 §6.1.6.2.81 NOTE 6). It can be primary for one slice and distributed for another.
 
-On the wire, a distributed NSACF sends the request of the UE to `/slices/ues` or `/slices/pdus` of the primary, with its limit in `localMaxNumber`, which is not of TS 29.536. When the primary gave more than that, the asker did not get an earlier answer, and it gets the same share again. The answer has the new limit in `ueAdmissionList` or `pduAdmissionList`. Only an NSACF gets one: it says so in its `User-Agent`, and the primary checks it as for `local-configs/update`. Both announce the feature `HNSAC`.
+On the wire, a distributed NSACF sends the request of the UE to `/slices/ues` or `/slices/pdus` of the primary, with its limit in `localMaxNumber`, which is not of TS 29.536. When the primary gave more than that, the asker did not get an earlier answer, and it gets the same share again. The answer has the new limit in `ueAdmissionList` or `pduAdmissionList`. Only an NSACF gets one: it says so in its `User-Agent`, and the primary checks it as for `local-configs/update`. An NSACF that is asked and is not the primary of the slice answers `SLICE_NOT_FOUND`, and the asker logs a warning once. Both announce the feature `HNSAC`.
 
-Not there yet: the primary does not take unused shares back, does not keep a UE that moves to an area without room (`ueRegInd`), and reports only its own counts to the consumers of `Nnsacf_SliceEventExposure`. The admission modes for roaming are not supported.
+A slice that is in the state file and no longer in the configuration has no role: the NSACF gives and asks no shares of it, and does not register it. What was given stays given, for the case that the slice comes back.
+
+Not there yet: our AMF does not send `ueRegInd`, the primary does not take unused shares back, and it reports only its own counts to the consumers of `Nnsacf_SliceEventExposure`. The admission modes for roaming are not supported.
 
 ### Parsed-but-inert / decorative YAML fields
 

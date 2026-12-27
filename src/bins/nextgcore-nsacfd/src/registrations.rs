@@ -158,6 +158,12 @@ impl UeEntries {
             .map(|(_, set)| set)
     }
 
+    /// The entry of `nf_id`, and of no other NF.
+    pub fn entry_of(&mut self, nf_id: &str) -> Option<&mut AccessSet> {
+        let own = self.0.iter_mut().find(|(nf, _)| nf == nf_id);
+        own.map(|(_, set)| set)
+    }
+
     /// Keep only `counted` access types.
     pub fn restrict(&mut self, counted: AccessSet) {
         for (_, set) in &mut self.0 {

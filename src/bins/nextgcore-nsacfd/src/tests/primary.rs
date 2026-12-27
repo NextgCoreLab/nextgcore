@@ -16,7 +16,7 @@ fn primary(limit: u64, step: Option<u64>) -> NsacfContext {
     let mut ctx = NsacfContext::new();
     ctx.init(8);
     ctx.quota_add(slice(1, None), limit, limit).unwrap();
-    ctx.configure_role(&slice(1, None), Role::Primary, step);
+    ctx.configure_role(&slice(1, None), Role::Primary, step, Some(0));
     ctx
 }
 
@@ -128,7 +128,7 @@ fn another_role_gives_nothing_and_has_no_ledger_3008() {
     give(&ctx, NSACF, Some(0));
     let own = slice(1, None);
     for role in [Role::Independent, Role::Distributed] {
-        ctx.configure_role(&own, role, None);
+        ctx.configure_role(&own, role, None, None);
         let answer = ctx.give_share(&own, Counted::Ues, NSACF, Some(0));
         assert!(matches!(answer, Answer::NotPrimary), "{role:?}");
         let limit = ctx.with_quota(&own, |q| q.own_limit(Counted::Ues));
@@ -217,7 +217,7 @@ async fn in_production_3008() {
     crate::nsacf_context_init(8);
     with_nsacf_context(|c| {
         c.quota_add(own.clone(), 5, 5);
-        c.configure_role(&own, Role::Primary, Some(5));
+        c.configure_role(&own, Role::Primary, Some(5), None);
     });
     let request = |agent: Option<&str>, certificate: Option<(&str, &str)>| {
         let mut request = SbiRequest::post("/nnsacf-nsac/v1/slices/ues");
@@ -231,7 +231,7 @@ async fn in_production_3008() {
         request
     };
     let by = |request: SbiRequest| async move {
-        Requested::by(&request, Counted::Ues, Some("the-nf-id")).await
+        Requested::by(&request, Counted::Ues, Some("the-nf-id"), false).await
     };
     // An NSACF by its certificate, whatever `nfId` says.
     let agent = Some("NSACF-x");
@@ -247,4 +247,49 @@ async fn in_production_3008() {
         let asked = by(request(agent, Some((NSACF, "AMF")))).await;
         assert!(matches!(asked, Ok(None)), "{agent:?}");
     }
+}
+
+/// TS 23.502 §4.2.11.2a NOTE 2.
+#[test]
+fn a_part_of_the_limit_is_not_given_3008() {
+    let own = slice(1, None);
+    let with_reserve = |limit, reserved| {
+        let ctx = primary(limit, Some(100));
+        ctx.configure_role(&own, Role::Primary, Some(100), reserved);
+        ctx
+    };
+    for (limit, reserved, given) in [
+        (20, None, 18),
+        (9, None, 9),
+        (10, Some(4), 6),
+        (10, Some(0), 10),
+    ] {
+        let ctx = with_reserve(limit, reserved);
+        assert_eq!(give(&ctx, NSACF, Some(0)), Some(given), "{limit}");
+    }
+    assert_eq!(give(&with_reserve(10, Some(10)), NSACF, Some(0)), None);
+    // Its own UEs are in the reserved part first.
+    for (ues, given) in [(3, 6), (5, 5)] {
+        let ctx = with_reserve(10, Some(4));
+        for ue in 0..ues {
+            let (admitted, _) =
+                ctx.admit_ue(&own, "amf", &format!("imsi-{ue}"), crate::AccessSet::all());
+            assert_eq!(admitted, crate::AdmissionResult::Admitted);
+        }
+        assert_eq!(give(&ctx, NSACF, Some(0)), Some(given), "{ues}");
+    }
+    // Sessions do not move.
+    let sessions = with_reserve(20, None).give_share(&own, Counted::PduSessions, NSACF, Some(0));
+    assert!(matches!(sessions, Answer::Share(20, _)), "{sessions:?}");
+}
+
+/// Two requests at the same time: the answer to the first one comes last.
+#[test]
+fn an_old_answer_does_not_lower_the_limit_3008() {
+    let ctx = primary(0, None);
+    let own = slice(1, None);
+    assert!(ctx.take_share(&own, Counted::Ues, 0, 10).is_some());
+    assert!(ctx.take_share(&own, Counted::Ues, 0, 5).is_none());
+    ctx.configure_role(&own, Role::Distributed, None, None);
+    assert_eq!(ctx.held_share(&own, Counted::Ues), Some((own, 10)));
 }

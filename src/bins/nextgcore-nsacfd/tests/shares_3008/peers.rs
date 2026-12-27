@@ -128,6 +128,12 @@ impl Nsacf {
         Self::with_files(self.files, &tag, &id, &config).await
     }
 
+    /// As [`Self::restart`], with another configuration.
+    pub async fn restart_with(mut self, config: &str) -> Self {
+        self.config = config.to_string();
+        self.restart().await
+    }
+
     pub async fn restart_without_state(self) -> Self {
         let (tag, id, config) = (self.tag, self.id, self.config);
         drop(self.process);
@@ -192,6 +198,32 @@ impl Nsacf {
         self.request(flag, supi).await
     }
 
+    /// The request of `amf` for a UE that had the slice in another area.
+    pub async fn moved(&self, amf: &str, flag: &str, supi: &str, access: &str) -> u16 {
+        let mut info = json!({
+            "supi": supi,
+            "anType": access,
+            "acuOperationList": [{ "updateFlag": flag, "snssai": { "sst": 1 } }],
+        });
+        if flag == "INCREASE" {
+            info["ueRegInd"] = json!(true);
+        }
+        let body = json!({ "nfId": amf, "ueACRequestInfo": [info] });
+        self.post("/nnsacf-nsac/v1/slices/ues", &body).await.0
+    }
+
+    /// Wait until `member` is not in the state file.
+    pub async fn not_written(&self, member: &str) {
+        for _ in 0..400 {
+            let state = self.state();
+            if !state.is_null() && !state.to_string().contains(&format!("\"{member}\"")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{member} is still in {}", self.state());
+    }
+
     pub async fn session(&self, flag: &str, supi: &str, id: u64) -> (u16, Value) {
         let info = json!({
             "supi": supi,
@@ -251,6 +283,7 @@ type Received = (String, String, Value);
 struct Passed {
     port: u16,
     hold: Duration,
+    refused: String,
     requests: Vec<Received>,
     answers: Vec<Value>,
 }
@@ -294,6 +327,11 @@ impl Link {
         self.passed.lock().unwrap().hold = time;
     }
 
+    /// Answer 400 to each request of a UE whose SUPI begins so.
+    pub fn refuse(&self, supi: &str) {
+        self.passed.lock().unwrap().refused = supi.to_string();
+    }
+
     pub fn requests(&self) -> Vec<Received> {
         self.passed.lock().unwrap().requests.clone()
     }
@@ -314,6 +352,11 @@ async fn pass_on(request: SbiRequest, passed: Arc<Mutex<Passed>>) -> SbiResponse
         let mut passed = passed.lock().unwrap();
         let received = (path.clone(), agent.clone(), body.clone());
         passed.requests.push(received);
+        let supi = body["ueACRequestInfo"][0]["supi"].as_str();
+        let refused = &passed.refused;
+        if !refused.is_empty() && supi.is_some_and(|supi| supi.starts_with(refused)) {
+            return SbiResponse::with_status(400);
+        }
         passed.port
     };
     let (status, answer) = send(client_for(port), path, body, Some(&agent)).await;

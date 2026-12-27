@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::context::{update_eac, EacTransition, NsacfContext, SNssai, SliceQuota};
+use crate::moved::AtPrimary;
 
 /// The most that is given at once. A slice without a limit has room for more than some
 /// receivers can read as a number.
@@ -57,14 +58,29 @@ type Ledger = BTreeMap<(String, String), u64>;
 /// The role of a [`SliceQuota`], and what a primary NSACF gave of it.
 #[derive(Debug, Clone, Default)]
 pub struct Shares {
-    pub role: Role,
+    role: Role,
+    /// The configuration has the slice. Without it, the role and the ledger of the state file are
+    /// only kept: what was given stays given.
+    configured: bool,
     /// How much the primary gives at once; without it a tenth of the limit.
     step: Option<u64>,
+    /// How many UEs the primary keeps for its own entries; without it a tenth of the limit.
+    reserved: Option<u64>,
+    /// Of a distributed one.
+    pub at_primary: AtPrimary,
     ues: Ledger,
     pdu_sessions: Ledger,
 }
 
 impl Shares {
+    /// The role that is in force.
+    pub fn role(&self) -> Role {
+        match self.configured {
+            true => self.role,
+            false => Role::Independent,
+        }
+    }
+
     fn ledger(&self, counted: Counted) -> &Ledger {
         match counted {
             Counted::Ues => &self.ues,
@@ -87,6 +103,7 @@ impl Shares {
             ledger.iter().map(share).collect()
         };
         quota["role"] = json!(self.role.name());
+        self.at_primary.save(quota);
         quota["givenUes"] = list(&self.ues);
         quota["givenPduSessions"] = list(&self.pdu_sessions);
     }
@@ -103,7 +120,10 @@ impl Shares {
         let role = quota.get("role").and_then(Value::as_str);
         Self {
             role: role.and_then(Role::parse).unwrap_or_default(),
+            configured: false,
             step: None,
+            reserved: None,
+            at_primary: AtPrimary::load(quota),
             ues: ledger("givenUes"),
             pdu_sessions: ledger("givenPduSessions"),
         }
@@ -139,7 +159,13 @@ impl SliceQuota {
             Counted::Ues => self.current_ues(),
             Counted::PduSessions => self.current_pdu_sessions(),
         };
-        let room = self.own_limit(counted).saturating_sub(count);
+        // "The Primary NSACF always reserves part of the global maximum number for its own use"
+        // (TS 23.502 §4.2.11.2a NOTE 2): for UEs that move. Its own entries are in that part.
+        let reserved = match counted {
+            Counted::Ues => self.shares.reserved.unwrap_or(limit / 10),
+            Counted::PduSessions => 0,
+        };
+        let room = self.own_limit(counted).saturating_sub(count.max(reserved));
         let share = self.shares.ledger(counted).get(&asker).copied();
         let share = share.unwrap_or_default();
         let held = held.unwrap_or(share);
@@ -171,18 +197,34 @@ pub enum Answer {
 }
 
 impl NsacfContext {
-    /// Set the role of exactly this S-NSSAI. Only a primary keeps a ledger.
-    pub fn configure_role(&self, s_nssai: &SNssai, role: Role, step: Option<u64>) {
+    /// Set the role of exactly this S-NSSAI. Only a primary keeps a ledger, and only one that
+    /// stays a distributed one its entries at the primary.
+    pub fn configure_role(
+        &self,
+        s_nssai: &SNssai,
+        role: Role,
+        step: Option<u64>,
+        reserved: Option<u64>,
+    ) {
         self.change_quotas(|quota| {
             if quota.s_nssai != *s_nssai {
                 return;
             }
-            let ledger = std::mem::take(&mut quota.shares);
+            let before = std::mem::take(&mut quota.shares);
             quota.shares = match role {
-                Role::Primary => ledger,
+                Role::Primary => Shares {
+                    at_primary: AtPrimary::default(),
+                    ..before
+                },
+                Role::Distributed if before.role == Role::Distributed => Shares {
+                    at_primary: before.at_primary,
+                    ..Default::default()
+                },
                 _ => Shares::default(),
             };
+            quota.shares.reserved = reserved;
             quota.shares.role = role;
+            quota.shares.configured = true;
             quota.shares.step = step;
         });
     }
@@ -203,8 +245,8 @@ impl NsacfContext {
     pub fn hierarchy(&self) -> Vec<(SNssai, Role)> {
         let mut slices: Vec<(SNssai, Role)> = Vec::new();
         self.change_quotas(|q| {
-            if q.shares.role != Role::Independent {
-                slices.push((q.s_nssai.clone(), q.shares.role));
+            if q.shares.role() != Role::Independent {
+                slices.push((q.s_nssai.clone(), q.shares.role()));
             }
         });
         slices.sort_by_key(|(s_nssai, _)| (s_nssai.sst, s_nssai.sd));
@@ -215,28 +257,37 @@ impl NsacfContext {
     /// for `s_nssai`.
     pub fn held_share(&self, s_nssai: &SNssai, counted: Counted) -> Option<(SNssai, u64)> {
         self.with_quota(s_nssai, |quota| {
-            let distributed = quota.shares.role == Role::Distributed;
+            let distributed = quota.shares.role() == Role::Distributed;
             distributed.then(|| (quota.s_nssai.clone(), quota.limit(counted)))
         })?
     }
 
-    /// Put the share that the primary NSACF gave in force.
+    pub fn is_primary(&self, s_nssai: &SNssai) -> bool {
+        self.with_quota(s_nssai, |quota| quota.shares.role() == Role::Primary) == Some(true)
+    }
+
+    /// Put the share that the primary NSACF gave in force, in the place of `held`. `None` when
+    /// the limit is another one by now: then the answer is an old one.
     pub fn take_share(
         &self,
         s_nssai: &SNssai,
         counted: Counted,
+        held: u64,
         share: u64,
-    ) -> Option<EacTransition> {
+    ) -> Option<Option<EacTransition>> {
         let threshold = self.eac_threshold();
-        let eac = self.with_quota(s_nssai, |quota| {
+        let taken = self.with_quota(s_nssai, |quota| {
+            if quota.limit(counted) != held {
+                return None;
+            }
             match counted {
                 Counted::Ues => quota.max_ues = share,
                 Counted::PduSessions => quota.max_pdu_sessions = share,
             }
-            update_eac(quota, threshold)
+            Some(update_eac(quota, threshold))
         });
         self.state_changed();
-        eac.flatten()
+        taken.flatten()
     }
 
     /// The answer of a primary NSACF to `asker`, which `held` this limit for `s_nssai`. The
@@ -251,7 +302,7 @@ impl NsacfContext {
         let threshold = self.eac_threshold();
         let asker = (asker.to_ascii_lowercase(), s_nssai.to_key());
         let answer = self.with_quota(s_nssai, |quota| {
-            if quota.shares.role != Role::Primary {
+            if quota.shares.role() != Role::Primary {
                 return Answer::NotPrimary;
             }
             match quota.give(counted, asker, held) {

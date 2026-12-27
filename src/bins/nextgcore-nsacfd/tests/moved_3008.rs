@@ -1,0 +1,245 @@
+//! #3008: a UE that had the slice in another NSAC service area, and finds the share of the new
+//! one used up (TS 23.502 §4.2.11.2a).
+
+#[allow(dead_code)]
+#[path = "shares_3008/peers.rs"]
+mod peers;
+
+use std::time::Duration;
+
+use peers::{slice, Link, Nsacf};
+use serde_json::{json, Value};
+
+const A: &str = "aaaaaaaa-3008-4000-8000-00000000000a";
+const B: &str = "aaaaaaaa-3008-4000-8000-00000000000b";
+const P: &str = "aaaaaaaa-3008-4000-8000-0000000000f0";
+const FIRST: &str = "aaaaaaaa-3008-4000-8000-0000000000a2";
+const SECOND: &str = "aaaaaaaa-3008-4000-8000-0000000000a3";
+const ON_3GPP: &str = "3GPP_ACCESS";
+const ON_WLAN: &str = "NON_3GPP_ACCESS";
+const ADMITTED: u16 = 204;
+const REFUSED: u16 = 403;
+
+/// Three in all: one is for an area, and two for UEs that move.
+fn primary() -> String {
+    slice("role: primary, max_ues: 3, grant_step: 1, reserved_ues: 2")
+}
+
+fn distributed(link: &Link) -> String {
+    let uri = format!("http://127.0.0.1:{}", link.port());
+    slice(&format!("role: distributed, primary_uri: '{uri}'"))
+}
+
+/// A primary NSACF, and one with a full share of one UE.
+async fn full_area(tag: &str) -> (Nsacf, Link, Nsacf) {
+    let p = Nsacf::start(&format!("{tag}-p"), P, &primary()).await;
+    let link = Link::to(&p).await;
+    let a = Nsacf::start(&format!("{tag}-a"), A, &distributed(&link)).await;
+    assert_eq!(a.ue("INCREASE", "a0").await.0, ADMITTED);
+    assert_eq!(a.ue("INCREASE", "new").await.0, REFUSED);
+    (p, link, a)
+}
+
+/// How many more UEs the primary NSACF admits itself. They leave again.
+async fn room(p: &Nsacf) -> usize {
+    let mut room = 0;
+    while p.ue("INCREASE", &format!("probe{room}")).await.0 == ADMITTED {
+        room += 1;
+    }
+    for n in 0..room {
+        assert_eq!(p.ue("DECREASE", &format!("probe{n}")).await.0, ADMITTED);
+    }
+    room
+}
+
+/// Flag, AMF, access type and indication of the last request to the primary NSACF.
+fn last(link: &Link) -> (Value, Value, Value, Value) {
+    let (_, agent, body) = link.requests().pop().unwrap();
+    assert_eq!(agent, format!("NSACF-{A}"));
+    let info = &body["ueACRequestInfo"][0];
+    let flag = info["acuOperationList"][0]["updateFlag"].clone();
+    let (nf, access) = (body["nfId"].clone(), info["anType"].clone());
+    (flag, nf, access, info["ueRegInd"].clone())
+}
+
+fn sent(flag: &str, nf: &str, access: &str, indication: Value) -> (Value, Value, Value, Value) {
+    (flag.into(), nf.into(), access.into(), indication)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ue_that_moves_gets_an_entry_at_the_primary_3008() {
+    let (p, link, a) = full_area("moves").await;
+    assert_eq!(a.moved(FIRST, "INCREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(last(&link), sent("INCREASE", FIRST, ON_3GPP, true.into()));
+    assert_eq!(link.answers().pop(), Some(Value::Null), "no limit in it");
+    assert_eq!(room(&p).await, 1);
+
+    // The same again: it is counted once, also when there is room in the area by now.
+    let asked = link.requests().len();
+    assert_eq!(a.moved(FIRST, "INCREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(a.ue("DECREASE", "a0").await.0, ADMITTED);
+    assert_eq!(a.moved(FIRST, "INCREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(link.requests().len(), asked);
+    assert_eq!(
+        a.ue("INCREASE", "a0").await.0,
+        ADMITTED,
+        "its place is free"
+    );
+
+    // Its second access type and a second AMF are of the same entry.
+    assert_eq!(a.moved(FIRST, "INCREASE", "m1", ON_WLAN).await, ADMITTED);
+    assert_eq!(a.moved(SECOND, "INCREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(room(&p).await, 1);
+
+    assert_eq!(a.moved(FIRST, "INCREASE", "m2", ON_3GPP).await, ADMITTED);
+    assert_eq!(a.moved(FIRST, "INCREASE", "m3", ON_3GPP).await, REFUSED);
+
+    // It leaves with its last entry.
+    for (amf, access, room_then) in [
+        (FIRST, ON_3GPP, 0),
+        (SECOND, ON_3GPP, 0),
+        (FIRST, ON_WLAN, 1),
+    ] {
+        assert_eq!(a.moved(amf, "DECREASE", "m1", access).await, ADMITTED);
+        assert_eq!(last(&link), sent("DECREASE", amf, access, Value::Null));
+        assert_eq!(room(&p).await, room_then, "{amf} {access}");
+    }
+    assert_eq!(a.moved(FIRST, "INCREASE", "m3", ON_3GPP).await, ADMITTED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_higher_limit_goes_before_an_entry_at_the_primary_3008() {
+    let config = slice("role: primary, max_ues: 4, grant_step: 1, reserved_ues: 2");
+    let p = Nsacf::start("higher-p", P, &config).await;
+    let link = Link::to(&p).await;
+    let a = Nsacf::start("higher-a", A, &distributed(&link)).await;
+    for (ue, limit) in [("m1", 1.into()), ("m2", 2.into()), ("m3", Value::Null)] {
+        assert_eq!(a.moved(FIRST, "INCREASE", ue, ON_3GPP).await, ADMITTED);
+        let answer = link.answers().pop().unwrap();
+        assert_eq!(answer["ueAdmissionList"][0]["maxNumUes"], limit, "{ue}");
+    }
+    assert_eq!(room(&p).await, 1);
+    // One of the area leaves without the primary NSACF.
+    let asked = link.requests().len();
+    assert_eq!(a.moved(FIRST, "DECREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(link.requests().len(), asked);
+}
+
+/// An UPDATE is of the entry at the primary NSACF, where the UE is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_access_type_changes_where_the_entry_is_3008() {
+    let (p, link, a) = full_area("access").await;
+    assert_eq!(a.moved(FIRST, "INCREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(a.moved(FIRST, "UPDATE", "m1", ON_WLAN).await, ADMITTED);
+    assert_eq!(last(&link).0, "UPDATE");
+    assert_eq!(a.moved(FIRST, "DECREASE", "m1", ON_WLAN).await, ADMITTED);
+    assert_eq!(room(&p).await, 2);
+    a.not_written("uesAtPrimary").await;
+}
+
+/// The UE is refused, so its entry must not stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_whose_answer_is_lost_is_released_3008() {
+    let (p, link, a) = full_area("lost").await;
+    link.hold(Duration::from_secs(60));
+    assert_eq!(a.moved(FIRST, "INCREASE", "m1", ON_3GPP).await, REFUSED);
+    assert_eq!(room(&p).await, 1, "it has the entry");
+    link.hold(Duration::ZERO);
+    a.written("uesToRelease").await;
+    a.not_written("uesToRelease").await;
+    assert_eq!(room(&p).await, 2);
+    assert_eq!(last(&link), sent("DECREASE", FIRST, ON_3GPP, Value::Null));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_without_an_answer_is_sent_again_also_after_a_restart_3008() {
+    let (p, link, a) = full_area("release").await;
+    assert_eq!(a.moved(FIRST, "INCREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(a.moved(FIRST, "INCREASE", "m2", ON_3GPP).await, ADMITTED);
+    a.written("m2").await;
+    let a = a.restart().await;
+    link.lead_to_nothing();
+    assert_eq!(a.moved(FIRST, "DECREASE", "m1", ON_3GPP).await, ADMITTED);
+    a.written("uesToRelease").await;
+    let a = a.restart().await;
+    assert_eq!(room(&p).await, 0);
+    link.lead_to(&p);
+    a.not_written("uesToRelease").await;
+    assert_eq!(room(&p).await, 1, "m2 is still there");
+    assert_eq!(a.moved(FIRST, "DECREASE", "m2", ON_3GPP).await, ADMITTED);
+    assert_eq!(room(&p).await, 2);
+}
+
+/// The UE is in the area of the primary NSACF by now, with another AMF.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_release_does_not_end_a_newer_entry_3008() {
+    let (p, link, a) = full_area("late").await;
+    assert_eq!(a.moved(FIRST, "INCREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(p.moved(SECOND, "INCREASE", "m1", ON_3GPP).await, ADMITTED);
+    for _ in 0..2 {
+        assert_eq!(a.moved(FIRST, "DECREASE", "m1", ON_3GPP).await, ADMITTED);
+        assert_eq!(last(&link).0, "DECREASE");
+        assert_eq!(room(&p).await, 1);
+    }
+    // At its own NSACF the only entry goes whoever asks.
+    assert_eq!(p.moved(FIRST, "DECREASE", "m1", ON_3GPP).await, ADMITTED);
+    assert_eq!(room(&p).await, 2);
+}
+
+/// Two distributed NSACFs, each with the other as its primary.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_of_an_nsacf_is_not_passed_on_3008() {
+    let nowhere = slice("role: distributed, primary_uri: 'http://127.0.0.1:1'");
+    let b = Nsacf::start("circle-b", B, &nowhere).await;
+    let to_b = Link::to(&b).await;
+    let a = Nsacf::start("circle-a", A, &distributed(&to_b)).await;
+    let to_a = Link::to(&a).await;
+    let b = b.restart_with(&distributed(&to_a)).await;
+    to_b.lead_to(&b);
+    for flag in ["INCREASE", "DECREASE", "UPDATE"] {
+        a.moved(FIRST, flag, "m1", ON_3GPP).await;
+    }
+    assert_eq!(to_b.requests().len(), 2, "{:?}", to_b.requests());
+    assert!(to_a.requests().is_empty(), "{:?}", to_a.requests());
+    for answer in to_b.answers() {
+        assert_eq!(answer["cause"], "SLICE_NOT_FOUND");
+    }
+
+    // An UPDATE that would be an admission, as the slice does not count the old access type.
+    let counts_3gpp = distributed(&to_a).replace("sst: 1,", "sst: 1, access_types: [3GPP_ACCESS],");
+    let b = b.restart_with(&counts_3gpp).await;
+    let body = json!({ "nfId": FIRST, "ueACRequestInfo": [{
+        "supi": "m2",
+        "anType": ON_3GPP,
+        "acuOperationList": [{ "updateFlag": "UPDATE", "snssai": { "sst": 1 } }],
+    }]});
+    let path = "/nnsacf-nsac/v1/slices/ues";
+    assert_eq!(b.post(path, &body).await.0, REFUSED);
+    assert_eq!(to_a.requests().len(), 1, "of an AMF it is passed on");
+    let agent = format!("NSACF-{A}");
+    let (status, answer) = b.post_as(Some(&agent), path, &body).await;
+    assert_eq!(
+        (status, &answer["cause"]),
+        (REFUSED, &json!("SLICE_NOT_FOUND"))
+    );
+    assert_eq!(to_a.requests().len(), 1);
+}
+
+/// More of them than are sent at once, and all before the other one.
+#[tokio::test(flavor = "multi_thread")]
+async fn releases_that_are_refused_do_not_hold_up_another_one_3008() {
+    let (p, link, a) = full_area("refused").await;
+    assert_eq!(a.moved(FIRST, "INCREASE", "z", ON_3GPP).await, ADMITTED);
+    link.refuse("b");
+    for n in 0..20 {
+        let ue = format!("b{n}");
+        assert_eq!(a.moved(FIRST, "DECREASE", &ue, ON_3GPP).await, ADMITTED);
+    }
+    link.lead_to_nothing();
+    assert_eq!(a.moved(FIRST, "DECREASE", "z", ON_3GPP).await, ADMITTED);
+    a.written("z").await;
+    link.lead_to(&p);
+    a.not_written("z").await;
+    assert_eq!(room(&p).await, 2);
+    a.written("b19").await;
+}
