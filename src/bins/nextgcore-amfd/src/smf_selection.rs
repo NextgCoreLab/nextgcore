@@ -1053,6 +1053,33 @@ mod tests {
         }
     }
 
+    /// #3619: the named NRF counts before the own one, and any other one only when the own one
+    /// did not give the SMF.
+    #[test]
+    fn which_nrf_gave_an_smf() {
+        use GivenBy::{NamedNrf, OtherNrf, OwnNrf};
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        let mut asked = Asked {
+            own: ids(&["own", "both"]),
+            ..Default::default()
+        };
+        let named = "https://nrf2:443".to_string();
+        asked.found.insert(named.clone(), ids(&["other", "both"]));
+        for (id, of_the_instance, of_another) in [
+            ("own", OwnNrf, OwnNrf),
+            ("both", NamedNrf, OwnNrf),
+            ("other", NamedNrf, OtherNrf),
+            ("of nobody", OwnNrf, OwnNrf),
+        ] {
+            let named = std::slice::from_ref(&named);
+            assert_eq!(asked.given_by(named, id), of_the_instance, "{id}");
+            assert_eq!(asked.given_by(&[], id), of_another, "{id}");
+        }
+        asked.keep(&ids(&["other"]));
+        assert_eq!(asked.given_by(&[named], "both"), OwnNrf);
+        assert_eq!(asked.given_by(&[], "other"), OtherNrf);
+    }
+
     /// #3619: a pause is for one question or one NRF, and ends. There is room for many, and
     /// without room there is no pause.
     #[test]
