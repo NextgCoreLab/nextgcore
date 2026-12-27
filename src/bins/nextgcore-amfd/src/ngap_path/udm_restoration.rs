@@ -502,7 +502,6 @@ impl UdmRestoration {
                         log::warn!("A UE left while it was restored, and its purge failed: {e}");
                     }
                     told_again = true;
-                    self.note(supi, owed, |owed| owed.registration = Some(Lost::Any));
                     continue;
                 }
                 return done;

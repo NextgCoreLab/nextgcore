@@ -201,6 +201,9 @@ async fn an_overload_is_no_try_3567() {
         .map(|w| (w[1].1 - w[0].1).as_secs())
         .collect();
     assert_eq!(gaps.iter().max(), Some(&60));
+    // Those that were under way together made one pause.
+    let first: Vec<&u64> = gaps.iter().filter(|gap| **gap > 0).take(4).collect();
+    assert_eq!(first, [&1, &2, &4, &8]);
 }
 
 /// The time that the UDM asks for is kept, also when an earlier request is answered.
@@ -502,7 +505,7 @@ async fn a_group_that_is_down_holds_up_no_other_3567() {
         let work = Slow {
             work,
             until: secs(3600),
-            of: nf("down"),
+            of: |at| *at == nf("down"),
             takes: Duration::from_millis(takes),
         };
         run.add(0..2000, None, work);
@@ -539,7 +542,7 @@ async fn a_group_that_is_down_holds_up_no_other_3567() {
 struct Slow {
     work: Work,
     until: Duration,
-    of: Place,
+    of: fn(&Place) -> bool,
     takes: Duration,
 }
 
@@ -549,7 +552,7 @@ impl Restore<u32> for Slow {
     }
 
     async fn send(&self, key: u32, at: Place) -> Outcome {
-        let is_slow = at == self.of && self.work.udm.start.elapsed() < self.until;
+        let is_slow = (self.of)(&at) && self.work.udm.start.elapsed() < self.until;
         let outcome = self.work.send(key, at).await;
         if is_slow {
             tokio::time::sleep(self.takes).await;
@@ -779,4 +782,126 @@ async fn a_failure_at_another_udm_is_no_try_3567() {
     let at_b = sent.iter().filter(|(k, at)| *k == 0 && *at > secs(100));
     assert!(at_b.count() > 5);
     assert_eq!(run.state().open[&0].count, 0);
+}
+
+/// The count of the UEs that wait for a failure goes down with each that is served, while the
+/// run goes on.
+#[tokio::test(start_paused = true)]
+async fn the_failing_ues_are_counted_3567() {
+    let udm = Udm::new(Duration::ZERO);
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |key, _| match key < 5 && clock.elapsed() < secs(60 * u64::from(key)) {
+        true => Outcome::Failed,
+        false => Outcome::Done,
+    };
+    run.add(0..10, None, udm.send(answer));
+    for (at, failing) in [(30, 4), (100, 3), (160, 2), (220, 1)] {
+        tokio::time::sleep_until(clock + secs(at)).await;
+        assert_eq!(run.state().failing, failing, "{at}");
+    }
+    over(&run).await;
+}
+
+/// The UE that would show whether a UDM answers has another UDM by then: it goes there, and
+/// not to the one that is down.
+#[tokio::test(start_paused = true)]
+async fn nobody_is_sent_to_a_udm_that_serves_it_no_more_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let late = Arc::new(Mutex::new(0));
+    let sent_late = late.clone();
+    let places = move |_| match clock.elapsed() > secs(600) {
+        true => vec![nf("new")],
+        false => vec![nf("gone")],
+    };
+    let answer = move |_, at: &Place| {
+        if *at == nf("new") {
+            return Outcome::Done;
+        }
+        if clock.elapsed() > secs(600) {
+            *sent_late.lock().unwrap() += 1;
+        }
+        Outcome::Busy(None)
+    };
+    run.add(0..200, None, udm.at(places, answer));
+    over(&run).await;
+    assert_eq!(run.counts().restored, 200);
+    assert_eq!(*late.lock().unwrap(), 0);
+    assert!(clock.elapsed() < secs(675), "{:?}", clock.elapsed());
+}
+
+/// Those that show whether a UDM answers take no place from the others, however many UDMs
+/// are down and however long they take.
+#[tokio::test(start_paused = true)]
+async fn many_udms_that_are_down_take_no_place_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let places = |key| match key < 200 {
+        true => vec![nf(&format!("down-{}", key % 100))],
+        false => vec![nf("up")],
+    };
+    let answer = move |key, _: &Place| match key < 200 && clock.elapsed() < secs(3600) {
+        true => Outcome::Busy(None),
+        false => Outcome::Done,
+    };
+    let work = Slow {
+        work: udm.at(places, answer),
+        until: secs(3600),
+        of: |at| *at != nf("up"),
+        takes: secs(30),
+    };
+    run.add(0..200, None, work);
+    tokio::time::sleep(secs(2000)).await;
+    for _ in 0..10 {
+        run.add(200..300, None, udm.send(|_, _| unreachable!()));
+        tokio::time::sleep(secs(9)).await;
+        assert_eq!(run.counts().waiting, 200);
+    }
+    over(&run).await;
+}
+
+/// One of those without a UDM finds one, which does not answer: the others are looked at
+/// again all the same.
+#[tokio::test(start_paused = true)]
+async fn a_udm_that_is_found_is_a_reason_to_look_again_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let places = move |key| match (clock.elapsed() < secs(300), key) {
+        (true, _) => Vec::new(),
+        (_, 50) => vec![nf("up")],
+        _ => vec![nf("down")],
+    };
+    let answer = |_, at: &Place| match *at == nf("up") {
+        true => Outcome::Done,
+        false => Outcome::Busy(None),
+    };
+    run.add(0..51, None, udm.at(places, answer));
+    tokio::time::sleep(secs(365)).await;
+    assert_eq!(run.counts().restored, 1);
+}
+
+/// The next run knows nothing of the pauses of the last one.
+#[tokio::test(start_paused = true)]
+async fn a_new_run_starts_without_a_pause_3567() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let clock = udm.start;
+    let answer = move |key, at: &Place| match *at == nf("a") && key == 1 {
+        true => Outcome::Busy(Some(secs(600))),
+        false => Outcome::Done,
+    };
+    let places = |key| match key {
+        1 => vec![nf("a"), nf("b")],
+        _ => vec![nf("a")],
+    };
+    run.add([1], None, udm.at(places, answer));
+    over(&run).await;
+    run.add([2], None, udm.at(places, answer));
+    over(&run).await;
+    assert_eq!(run.counts().restored, 2);
+    assert!(clock.elapsed() < secs(2), "{:?}", clock.elapsed());
 }

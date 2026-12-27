@@ -425,7 +425,6 @@ impl<K: Clone + Eq + Hash> State<K> {
     fn admit(
         &mut self,
         key: &K,
-        lane: &[Place],
         probe: Option<&Option<Place>>,
         places: Vec<Place>,
     ) -> Option<Place> {
@@ -453,15 +452,12 @@ impl<K: Clone + Eq + Hash> State<K> {
                 }
                 place
             }
-            _ if sorted != lane => {
-                // Another UDM serves the UE, or one of them is gone. That can be so for the
-                // others as well.
-                if let Some(pause) = probe.and_then(|place| self.pauses.get_mut(place)) {
+            // Another UDM serves the UE now.
+            Some(Some(place)) if !places.contains(place) => {
+                if let Some(pause) = self.pauses.get_mut(&Some(place.clone())) {
                     pause.probing = false;
                 }
-                let others = self.take_lanes(|other| other.places == lane);
                 self.put_back(key.clone());
-                self.unsorted.extend(others);
                 None
             }
             Some(place) => place.clone(),
@@ -556,10 +552,7 @@ impl<K: Clone + Eq + Hash> State<K> {
         self.sent.remove(&key);
         let again = self.again.remove(&key);
         if outcome == Outcome::Later && self.open.contains_key(&key) {
-            match again {
-                true => self.unsorted.push_back(key),
-                false => self.refused.push(key),
-            }
+            self.refused.push(key);
             return;
         }
         let served = self.served.entry(at.clone()).or_default();
@@ -679,11 +672,6 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Run<K> {
             }
         }
         if !known.is_empty() {
-            let is_known = |key: &K| known.contains(key);
-            let refused = std::mem::take(&mut state.refused);
-            let (now, later) = refused.into_iter().partition::<Vec<_>, _>(is_known);
-            state.unsorted.extend(now);
-            state.refused = later;
             let sent: Vec<K> = state.sent.intersection(&known).cloned().collect();
             state.again.extend(sent);
         }
@@ -808,7 +796,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Run<K> {
         probe: Option<Option<Place>>,
     ) {
         let places = work.places(&key).await;
-        let at = self.state().admit(&key, &lane, probe.as_ref(), places);
+        let at = self.state().admit(&key, probe.as_ref(), places);
         if let Some(at) = at {
             let outcome = work.send(key.clone(), at.clone()).await;
             self.state().note(key, lane, probe, at, outcome);

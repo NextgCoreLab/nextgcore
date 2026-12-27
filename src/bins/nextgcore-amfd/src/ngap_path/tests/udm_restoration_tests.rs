@@ -1259,3 +1259,47 @@ async fn a_registration_that_has_no_answer_at_first_is_given_3567() {
     assert_eq!(rig.sent(), sent);
     rig.udm.stop().await.expect("stop");
 }
+
+/// The registration of a UE is restored. When only the subscriptions are lost afterwards,
+/// while the run waits for another UE, it is not given once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_restored_is_owed_no_more_3567() {
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let is_down = Arc::clone(&down);
+    let rig = rig(move |_, what| {
+        let is_next = what.starts_with("POST ") || what.contains(&supi(2));
+        (is_next && is_down.load(relaxed)).then(|| SbiResponse::with_status(504))
+    })
+    .await;
+    rig.add(ue(1));
+    rig.add(ue(2));
+    let begin = |loss: Value| {
+        let loss = DataLoss::of(loss).ok().unwrap();
+        let store = Arc::clone(&rig.store);
+        rig.restoration.begin(loss, store, rig.at.clone());
+    };
+    begin(json!({}));
+    let is_put = |what: &str| what.starts_with("PUT ") && what.contains(&supi(1));
+    let puts = || {
+        let seen = rig.seen.lock().unwrap();
+        seen.iter().filter(|(what, _)| is_put(what)).count()
+    };
+    for _ in 0..200 {
+        if puts() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Its own registration, which the UDM has.
+    rig.store.with_mut(1, |ue| {
+        ue.amf_ue.uecm_dereg_token = Some("own".to_string());
+    });
+    begin(json!({ "dataToResync": ["UDM_SDM_SUBSCRIBE"] }));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    down.store(false, relaxed);
+    rig.settle().await;
+    assert_eq!(puts(), 1);
+    assert_eq!(rig.restoration.counts().restored, 2);
+    rig.udm.stop().await.expect("stop");
+}
