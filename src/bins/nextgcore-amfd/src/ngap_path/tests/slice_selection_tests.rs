@@ -586,6 +586,7 @@ pub(super) struct Updated {
     pub(super) sent: Vec<Sent>,
     pub(super) pdus: Vec<Vec<u8>>,
     pub(super) allowed: Vec<SNssai>,
+    information: Option<Box<crate::slice_information::SliceInformation>>,
     /// The sessions the UE still has, of PSI 1 and 2.
     pub(super) sessions: Vec<u8>,
     selections: usize,
@@ -692,10 +693,10 @@ pub(super) async fn update(
         .map(|(_, p)| p)
         .collect();
     let sessions = (1..=2).filter(|p| holds_session(&server, id, *p)).collect();
-    let allowed = server
+    let (allowed, information) = server
         .ue_auth_state
         .get(id)
-        .map(|state| state.amf_ue.allowed_nssai.clone())
+        .map(|state| (state.amf_ue.allowed_nssai, state.amf_ue.slice_information))
         .unwrap_or_default();
     server.forget_ue(id);
     super::handler_tests::forget_amf_sessions(id);
@@ -714,6 +715,7 @@ pub(super) async fn update(
         sent,
         pdus,
         allowed,
+        information,
         sessions,
         selections: asked.selections.len(),
         released: asked.released.clone(),
@@ -1620,6 +1622,13 @@ async fn an_update_in_a_new_tracking_area_asks_the_nssf() {
         assert_eq!(told, groups.map(|g| g.to_vec()), "case {n}");
         let accept = registration_accept_of(got.accept());
         assert_eq!(accept.configured_nssai.is_some(), configured, "case {n}");
+        match n {
+            // Told, and not to be told again.
+            0 | 2 => assert_eq!(got.information, held_in(1), "case {n}"),
+            // Asked again at the next update.
+            5 => assert_eq!(got.information, held_in(2)),
+            _ => {}
+        }
     }
     // Without the setting nothing is asked.
     let got = update(7_339_336, request(), subscription(), Before::default()).await;
