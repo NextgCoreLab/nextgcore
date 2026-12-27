@@ -6,9 +6,10 @@ use base64::Engine;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::constants::content_type;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
-use nextgcore_sbi::delegated::Producer;
+use nextgcore_sbi::delegated::{Factor, Producer};
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
+use nextgcore_sbi::oauth::TokenPlmns;
 use nextgcore_sbi::restoration_run::Place;
 use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::subscriber::Subscriber;
@@ -532,6 +533,11 @@ pub fn amf_nf_profile_json(
     // does not encode the profile's region and set (TS 23.003 §2.10.1), so GUAMIs
     // of another set than the first are left out, with a WARN: one `AmfInfo`
     // describes one AMF Set.
+    let plmns = served_plmns();
+    if !plmns.is_empty() {
+        let plmns = plmns.iter().map(plmn_json).collect::<Vec<_>>();
+        nf_profile["plmnList"] = plmns.into();
+    }
     if let Some(slices) = served_slices_json() {
         nf_profile["perPlmnSnssaiList"] = slices;
     }
@@ -555,6 +561,43 @@ pub fn amf_nf_profile_json(
     nf_profile["defaultNotificationSubscriptions"] = notified.into();
 
     nf_profile
+}
+
+/// The PLMNs that this AMF serves (`plmnList`, TS 29.510 Table 6.1.6.2.2-1), each once: those
+/// of its GUAMIs, the first one before all, of its slices and of its tracking areas.
+fn served_plmns() -> Vec<crate::context::PlmnId> {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let of_guamis = ctx.served_guami.iter().map(|guami| &guami.plmn_id);
+    let of_slices = ctx.plmn_support.iter().map(|support| &support.plmn_id);
+    let of_areas = ctx.served_tai.iter().flat_map(|served| {
+        let first = (!served.list0.tac.is_empty()).then_some(&served.list0.plmn_id);
+        let others = served.list2.tai.iter().map(|tai| &tai.plmn_id);
+        first.into_iter().chain(others)
+    });
+    let mut plmns: Vec<crate::context::PlmnId> = Vec::new();
+    for plmn in of_guamis.chain(of_slices).chain(of_areas) {
+        if !plmns.contains(plmn) {
+            plmns.push(plmn.clone());
+        }
+    }
+    plmns
+}
+
+fn plmn_json(plmn: &crate::context::PlmnId) -> serde_json::Value {
+    serde_json::json!({ "mcc": plmn.mcc(), "mnc": plmn.mnc() })
+}
+
+/// The PLMN to name in the token request for a UE that `serving` serves, when this AMF has
+/// more than one: "this IE shall contain the PLMN ID on behalf of which service requests using
+/// the requested access token will be sent" (TS 29.510 Table 6.3.5.2.2-1, `requesterPlmn`).
+/// `None` also for one that this AMF does not have: the NRF gives no token for it.
+fn plmn_to_name(serving: &crate::context::PlmnId) -> Option<nextgcore_sbi::message::PlmnId> {
+    let served = served_plmns();
+    if served.len() < 2 || !served.contains(serving) {
+        return None;
+    }
+    serde_json::from_value(plmn_json(serving)).ok()
 }
 
 /// `perPlmnSnssaiList` (TS 29.510 Table 6.1.6.2.2-1): the slices that this AMF serves, for an AMF
@@ -2854,6 +2897,26 @@ fn client_for(producer: &Producer, nf: nextgcore_sbi::types::NfType, ue_id: &str
     producer_client(producer, nf).with_failover_among(subscriber.instances())
 }
 
+/// `client`, of an AUSF, for the authentication of a UE that `serving` serves: the AUSF
+/// compares the PLMN in the access token with the serving network name (TS 33.501 §6.1.2).
+fn on_behalf_of(client: SbiClient, serving: &crate::context::PlmnId) -> SbiClient {
+    client.with_token_plmns(plmn_to_name(serving).map(TokenPlmns::on_behalf_of))
+}
+
+/// `producer`, asked for by the SCP as [`on_behalf_of`] does: the SCP requests the token.
+pub(crate) fn found_on_behalf_of(
+    producer: &Producer,
+    serving: &crate::context::PlmnId,
+) -> Producer {
+    match (producer, plmn_to_name(serving)) {
+        (Producer::Delegated(wanted), Some(_)) => {
+            let list = serde_json::json!([plmn_json(serving)]).to_string();
+            Producer::Delegated(wanted.clone().with(Factor::RequesterPlmnList, list))
+        }
+        _ => producer.clone(),
+    }
+}
+
 /// Where the producer is that gave `response`: `None` when the SCP found it and does not
 /// name it.
 fn answered_at(producer: &Producer, response: &SbiResponse) -> Option<(String, u16)> {
@@ -3383,6 +3446,7 @@ pub async fn call_ausf_authenticate_with_resync(
     ausf: &Producer,
     suci: &str,
     serving_network_name: &str,
+    serving: &crate::context::PlmnId,
     resync: Option<([u8; 16], [u8; 14])>,
 ) -> SbiResult<(AusfAuthentication, (String, u16))> {
     log::info!(
@@ -3391,7 +3455,9 @@ pub async fn call_ausf_authenticate_with_resync(
         ue = log_ue(&suci)
     );
 
+    let ausf = &found_on_behalf_of(ausf, serving);
     let client = client_for(ausf, nextgcore_sbi::types::NfType::Ausf, suci);
+    let client = on_behalf_of(client, serving);
 
     let mut body = serde_json::json!({
         "supiOrSuci": suci,
@@ -3556,10 +3622,12 @@ fn eap_session_link(body: &serde_json::Value) -> SbiResult<Option<String>> {
 /// (POST /nausf-auth/v1/ue-authentications/{authCtxId}/eap-session).
 pub async fn call_ausf_eap_session(
     (ausf_host, ausf_port): (&str, u16),
+    serving: &crate::context::PlmnId,
     auth_ctx_id: &str,
     eap_response: Option<&[u8]>,
 ) -> SbiResult<EapSessionAnswer> {
     let client = peer_client(nextgcore_sbi::types::NfType::Ausf, ausf_host, ausf_port);
+    let client = on_behalf_of(client, serving);
     let payload = eap_response.map(|p| base64::engine::general_purpose::STANDARD.encode(p));
     let path = format!("/nausf-auth/v1/ue-authentications/{auth_ctx_id}/eap-session");
     let response = client
@@ -3622,10 +3690,12 @@ pub struct AusfConfirmResponse {
 pub async fn call_ausf_remove_result(
     ausf_host: &str,
     ausf_port: u16,
+    serving: &crate::context::PlmnId,
     auth_ctx_id: &str,
     eap: bool,
 ) -> SbiResult<()> {
     let client = peer_client(nextgcore_sbi::types::NfType::Ausf, ausf_host, ausf_port);
+    let client = on_behalf_of(client, serving);
     let method = if eap {
         "eap-session"
     } else {
@@ -3647,6 +3717,7 @@ pub async fn call_ausf_remove_result(
 pub async fn call_ausf_5g_aka_confirm(
     ausf_host: &str,
     ausf_port: u16,
+    serving: &crate::context::PlmnId,
     auth_ctx_id: &str,
     res_star: &[u8; 16],
 ) -> SbiResult<AusfConfirmResponse> {
@@ -3654,6 +3725,7 @@ pub async fn call_ausf_5g_aka_confirm(
     log::info!("Calling AUSF 5G-AKA confirmation: ctx_id={auth_ctx_id}");
 
     let client = peer_client(nextgcore_sbi::types::NfType::Ausf, ausf_host, ausf_port);
+    let client = on_behalf_of(client, serving);
 
     let body = serde_json::json!({
         "resStar": hex::encode(res_star)
@@ -10210,6 +10282,7 @@ mod body_cap_tests {
                 &crate::test_support::loopback(port),
                 "suci-0-001-01-0-0-0-1",
                 "5G:mnc001.mcc001.3gppnetwork.org",
+                &crate::context::PlmnId::new("001", "01"),
                 None,
             )
             .await)
@@ -10219,7 +10292,16 @@ mod body_cap_tests {
             "5G AKA confirmation",
             &len,
             MAX_SMALL_RESPONSE_BODY,
-            || async { s(call_ausf_5g_aka_confirm("127.0.0.1", port, "ctx-1674", &[0; 16]).await) },
+            || async {
+                s(call_ausf_5g_aka_confirm(
+                    "127.0.0.1",
+                    port,
+                    &crate::context::PlmnId::new("001", "01"),
+                    "ctx-1674",
+                    &[0; 16],
+                )
+                .await)
+            },
         )
         .await;
         server.stop().await.expect("stop");

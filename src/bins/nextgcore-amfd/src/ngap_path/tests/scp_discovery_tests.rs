@@ -293,6 +293,7 @@ async fn authentication(rig: &mut Rig) {
         &ausf,
         suci,
         "5G:mnc001.mcc001.3gppnetwork.org",
+        &PlmnId::new("001", "01"),
         None,
     )
     .await;

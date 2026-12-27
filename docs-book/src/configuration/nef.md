@@ -155,7 +155,7 @@ Only one UDR can see that every mapping is 1:1, and a mapping is also looked up 
 - a UDR whose `supportedDataSets` has `APPLICATION` or `A_ALIM`, or that names no data sets;
 - of these, the one with `anyUeInd: true` in its `udrInfo`, if there is one (TS 29.510 `UdrInfo`, NOTE 3).
 
-When UDRs of several groups are left, nothing says which one has the mappings. The requests then fail, and the log asks for `--udr-uri`. The UDR of nextgcore has no setting for `anyUeInd`, so with several groups of it the option is needed.
+When UDRs of several groups are left, nothing says which one has the mappings. The requests then fail, and the log asks for `--udr-uri`. At the UDR of nextgcore set `udr.served_subscribers.any_ue: true` in one group (#3602). When mappings exist already, choose the group that has them: they are not moved.
 
 ## Nnef_EventExposure
 

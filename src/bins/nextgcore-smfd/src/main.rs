@@ -5916,6 +5916,7 @@ async fn adopt_existing_session(
         b.sm_context_status_uri = create.status_uri.clone();
         b.qos_unsynced.ue_rules.clear();
         b.qos_unsynced.ue_flows.clear();
+        b.qos_unsynced.ue_default_flow = false;
     });
     let Some(binding) = taken_over else {
         return refuse(500, "SYSTEM_FAILURE", policy::gsm_cause::NETWORK_FAILURE);
@@ -8721,16 +8722,13 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
         .as_ref()
         .zip(after.as_ref())
         .filter(|(before, after)| {
-            before.arp_priority_level != after.arp_priority_level
-                || default_flow_changed(before, after)
-                || !after.qos_unsynced.is_empty()
-        });
+            before.arp_priority_level != after.arp_priority_level || !after.qos_unsynced.is_empty()
+        })
+        .map(|(_, after)| after);
     let always_on = (after.as_ref()).and_then(|b| always_on::in_modification(b, n1_sm_msg));
     let legs = match qos_changed {
-        Some((before, after)) => {
-            { default_flow_modification_legs(sm_context_ref, before, after, pti, always_on) }
-                .map(|legs| (legs.n1, legs.n2, legs.paged))
-        }
+        Some(after) => default_flow_modification_legs(sm_context_ref, after, pti, always_on)
+            .map(|legs| (legs.n1, legs.n2, legs.paged)),
         None => build_modify_request_transfer(qfi, ambr_dl, ambr_ul).map(|n2| {
             (
                 policy::build_modification_command_with(
@@ -10603,7 +10601,7 @@ fn take_sm_policy(sm_context_ref: &str) -> Option<SmPolicyAssociation> {
     let taken = ctx.policy_bindings.write().ok().and_then(|mut b| {
         let b = b.get_mut(sm_context_ref)?;
         let association = b.sm_policy();
-        usage_mon::session_ends(b);
+        usage_mon::session_ends(sm_context_ref, b);
         b.sm_policy_id = None;
         b.sm_policy_uri = None;
         association
@@ -10928,7 +10926,7 @@ pub(crate) fn take_sm_context(sm_context_ref: &str) -> Option<Option<context::Po
     let ctx = handle.read().ok()?;
     let binding = ctx.policy_bindings.write().ok().and_then(|mut b| {
         let mut binding = b.remove(sm_context_ref)?;
-        usage_mon::session_ends(&mut binding);
+        usage_mon::session_ends(sm_context_ref, &mut binding);
         close_router(binding.router);
         Some(binding)
     });
@@ -14917,18 +14915,15 @@ pub(crate) async fn signal_qos_monitoring(
     for f in &mut flows {
         f.qos_monitoring = Some(request);
     }
-    let n1 = policy::build_network_modification_command(
-        b.psi,
-        b.ambr_dl_bps,
-        b.ambr_ul_bps,
-        b.qfi,
-        None,
-    );
+    // It may replace a command that the UE or the NG-RAN has yet to confirm (#3658).
+    let n1 = modification_command(sm_context_ref, &b, 0, None);
     let paged = flows.first().map(|f| (f.five_qi, f.arp));
+    let (own_flows, released) = qos_flow::changes_for_ran(&b.qos_unsynced, &b.qos_flows);
+    flows.extend(own_flows);
     let n2 = match n2_transfer::modify_request_transfer_with_qos(
         (b.ambr_dl_bps, b.ambr_ul_bps),
         &flows,
-        &[],
+        &released,
     ) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -15055,20 +15050,60 @@ struct DefaultFlowLegs {
     flow_left_out: bool,
 }
 
+/// What the UE is told of the default flow of `binding`. `None` when the bit rates of a GBR one
+/// are not known.
+fn default_flow_for_ue(
+    sm_context_ref: &str,
+    binding: &context::PolicyBinding,
+) -> Option<policy::ModifiedFlowQos> {
+    let gbr = default_flow_gbr(sm_context_ref, binding);
+    let known = qos_flow::is_gbr(binding.five_qi) != Some(true) || gbr.is_some();
+    known.then(|| policy::ModifiedFlowQos {
+        five_qi: binding.five_qi,
+        gbr: gbr.map(Into::into),
+        ebi: binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
+    })
+}
+
+/// The PDU SESSION MODIFICATION COMMAND with the Session-AMBR of `binding` and all that the UE
+/// has not confirmed of its QoS (#2665, #3658): the UE may not get the one that this replaces.
+fn modification_command(
+    sm_context_ref: &str,
+    binding: &context::PolicyBinding,
+    pti: u8,
+    always_on: Option<always_on::Indication>,
+) -> Vec<u8> {
+    let unsynced = &binding.qos_unsynced;
+    let mut flow = None;
+    let mut mapped = Vec::new();
+    if unsynced.ue_default_flow {
+        flow = default_flow_for_ue(sm_context_ref, binding);
+        mapped = binding.mapped_context();
+    }
+    policy::build_modification_command_with(
+        binding.psi,
+        pti,
+        binding.ambr_dl_bps,
+        binding.ambr_ul_bps,
+        always_on,
+        binding.qfi,
+        flow,
+        &mapped,
+        qos_flow::changes_for_ue(unsynced, &binding.pcc_sdf, &binding.qos_flows),
+    )
+}
+
 /// Build [`DefaultFlowLegs`] for the default flow of `sm_context_ref` as `after`
 /// holds it, with PTI `pti` (0 for a network-requested modification, the request's
-/// for a UE-requested one). N1 describes the flow, and its mapped EPS bearer context, when
-/// they are not as in `before`.
+/// for a UE-requested one). N1 is [`modification_command`].
 /// Shared by the PCF/UDM notification path ([`signal_policy_change`]) and the
 /// UE-requested modification's RES_MO_RE leg, so both carry the same decision.
 fn default_flow_modification_legs(
     sm_context_ref: &str,
-    before: &context::PolicyBinding,
     after: &context::PolicyBinding,
     pti: u8,
     always_on: Option<always_on::Indication>,
 ) -> Result<DefaultFlowLegs, n2_transfer::TransferError> {
-    let mut flow_changed = default_flow_changed(before, after);
     let mut flows: Vec<_> = session_setup_flows(sm_context_ref, after)
         .into_iter()
         .filter(|f| f.qfi == after.qfi)
@@ -15090,26 +15125,10 @@ fn default_flow_modification_legs(
             after.qfi
         );
         flows.clear();
-        flow_changed = false;
     }
     // #2665: the flows besides the default one.
-    let own = qos_flow::changes_for_ue(&after.qos_unsynced, &after.pcc_sdf, &after.qos_flows);
     let (own_flows, released) = qos_flow::changes_for_ran(&after.qos_unsynced, &after.qos_flows);
-    let n1 = policy::build_modification_command_with(
-        after.psi,
-        pti,
-        after.ambr_dl_bps,
-        after.ambr_ul_bps,
-        always_on,
-        after.qfi,
-        flow_changed.then_some(policy::ModifiedFlowQos {
-            five_qi: after.five_qi,
-            gbr: gbr.map(Into::into),
-            ebi: after.unless_gbr_default_flow(after.mapped_eps_bearer_id),
-        }),
-        &after.mapped_context_change(before),
-        own,
-    );
+    let n1 = modification_command(sm_context_ref, after, pti, always_on);
     let paged = own_flows
         .first()
         .or(flows.first())
@@ -15131,13 +15150,13 @@ fn default_flow_modification_legs(
 /// Tell the UE and the NG-RAN about a policy change the session now enforces (#1385,
 /// TS 23.502 §4.3.3.2 step 3b): one Namf_Communication_N1N2MessageTransfer carrying
 /// - N1: PDU SESSION MODIFICATION COMMAND, PTI 0 (TS 24.501 §6.3.2.2), the new
-///   Session-AMBR and, when the default flow's 5QI changed, its QoS flow description;
+///   Session-AMBR and what the UE has not confirmed ([`modification_command`]);
 /// - N2: PDUSessionResourceModifyRequestTransfer (TS 38.413 §9.3.4.3) with the
 ///   Session-AMBR and the default flow's QoS Flow Level QoS Parameters.
 ///
 /// `before` is the binding as it was before the change; the binding now holds the
-/// change. Nothing is sent unless the Session-AMBR, the default 5QI or ARP, or another QoS
-/// flow (#2665) actually changed: the QER update alone covers the rest, and a command that changes nothing
+/// change. Nothing is sent unless the Session-AMBR or the default ARP changed, or the UE or
+/// the NG-RAN has yet to confirm a QoS flow (#2665, #3658): the QER update alone covers the rest, and a command that changes nothing
 /// would cost the UE a 5GSM procedure for nothing.
 ///
 /// T3591 is armed with the command, as for a UE-requested modification, and
@@ -15153,15 +15172,13 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
     };
     let ambr_changed =
         (after.ambr_ul_bps, after.ambr_dl_bps) != (before.ambr_ul_bps, before.ambr_dl_bps);
-    let flow_changed = default_flow_changed(before, &after);
     // #1409: the ARP is not UE-facing (TS 24.501 §9.11.4.12 has no ARP parameter), but
     // the NG-RAN holds it in the flow's QoS profile (TS 38.413 §9.3.1.12), so an
     // ARP-only change is signalled too. Step 3b carries an N1 SM container in every
     // SMF-requested modification, so the command goes with it (its Session-AMBR
     // restated, no QoS flow description).
     let arp_changed = after.arp_priority_level != before.arp_priority_level;
-    let flows_changed = !after.qos_unsynced.is_empty();
-    if !ambr_changed && !flow_changed && !arp_changed && !flows_changed {
+    if !ambr_changed && !arp_changed && after.qos_unsynced.is_empty() {
         log::debug!(
             "ref={sm_context_ref}: the policy change leaves the Session-AMBR, the default \
              5QI and its ARP as they were; no PDU Session Modification toward the UE"
@@ -15207,7 +15224,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         );
         return;
     };
-    let legs = match default_flow_modification_legs(sm_context_ref, before, &after, 0, None) {
+    let legs = match default_flow_modification_legs(sm_context_ref, &after, 0, None) {
         Ok(legs) => legs,
         Err(e) => {
             log::error!(
@@ -15218,7 +15235,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         }
     };
     // Without the flow there is no 5QI or ARP to carry either.
-    if legs.flow_left_out && !ambr_changed && !flows_changed {
+    if legs.flow_left_out && !ambr_changed && !after.qos_unsynced.has_own_flows() {
         return;
     }
     let DefaultFlowLegs { n1, n2, paged, .. } = legs;
@@ -15264,13 +15281,6 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         )
         .await;
     });
-}
-
-/// Whether the default QoS flow is to be described to the UE again: another 5QI, or other bit
-/// rates (#2741).
-fn default_flow_changed(before: &context::PolicyBinding, after: &context::PolicyBinding) -> bool {
-    let of = |b: &context::PolicyBinding| (b.five_qi, b.default_flow_rates());
-    of(before) != of(after)
 }
 
 /// The GBR QoS Flow Information of the session's default flow, when its 5QI is a GBR one
@@ -16369,10 +16379,12 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
     if let Ok(ctx) = smf_self().read() {
         if let Ok(mut bindings) = ctx.policy_bindings.write() {
             if let Some(b) = bindings.get_mut(sm_context_ref) {
-                b.ambr_ul_bps = decision.sess_ambr_ul_bps;
-                b.ambr_dl_bps = decision.sess_ambr_dl_bps;
-                b.five_qi = decision.def_five_qi;
-                b.default_rates = decision.def_rates;
+                b.change_default_flow(|b| {
+                    b.ambr_ul_bps = decision.sess_ambr_ul_bps;
+                    b.ambr_dl_bps = decision.sess_ambr_dl_bps;
+                    b.five_qi = decision.def_five_qi;
+                    b.default_rates = decision.def_rates;
+                });
                 b.pcc_sdf_flow =
                     (b.pcc_sdf_flow).map(|flow| default_flow::refs_after(flow, &decision));
                 b.arp_priority_level = decision.arp_priority_level;

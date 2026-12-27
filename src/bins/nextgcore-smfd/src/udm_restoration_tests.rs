@@ -239,7 +239,12 @@ async fn the_affected_sessions_are_restored_3567() {
         assert_eq!(at >= before, restored, "{n}: {at}");
         let id = if restored { "new" } else { "old-4" };
         assert_eq!(b.sdm_subscription_id.as_deref(), Some(id));
-        assert_eq!(b.sdm_subscription_udm.is_none(), restored);
+        // #3532: the new one is at the UDM that made it.
+        let (host, port) = match restored {
+            true => ("127.0.0.1", rig.udm.config().addr.port()),
+            false => ("192.0.2.1", 1),
+        };
+        assert_eq!(b.sdm_subscription_udm, Some((host.to_string(), port)));
     }
     let counts = rig.restoration.counts();
     assert_eq!((counts.waiting, counts.restored), (0, 2));
@@ -581,7 +586,8 @@ async fn a_subscription_that_no_session_has_is_ended_3567() {
     let expected = Cleanup::SdmUnsubscribe {
         supi: supi(1),
         subscription_id: "new".to_string(),
-        udm: None,
+        // #3532: the UDM that made it.
+        udm: Some(("127.0.0.1".to_string(), rig.udm.config().addr.port())),
     };
     assert_eq!(parked, [expected]);
     rig.udm.stop().await.expect("stop");

@@ -97,6 +97,9 @@
 #   charging           #2737  The CHF that serves the subscriber, of two at the NRF, hears of a session,
 #                             of its usage at the volume limit, again as it did not take that, and of
 #                             the rest at the end. Without a CHF that answers a session is there as fast.
+#   charging-kept      #2737  The CHF of a session goes away: another one goes on with it. No CHF is
+#                             there when the session ends, and the SMF is killed: the last usage is
+#                             reported when a CHF is back.
 #
 # These cases check the messages of the SMF. They carry no user traffic but Router Solicitations. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -113,6 +116,7 @@ CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-
 CASES+=" ipv6"
 CASES+=" ethernet"
 CASES+=" charging"
+CASES+=" charging-kept"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

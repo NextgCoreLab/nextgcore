@@ -105,6 +105,9 @@ async fn each_plmn_has_its_own_token() {
                 "token-4",
             ),
             (TokenPlmns::between(None, home.clone()), "token-5"),
+            // The PLMN of a consumer of several, with a producer of its own network.
+            (Some(TokenPlmns::on_behalf_of(home.clone())), "token-6"),
+            (Some(TokenPlmns::on_behalf_of(third.clone())), "token-7"),
         ] {
             let got = token_at_producer(&ctx, port, &oauth2, target.clone()).await;
             assert_eq!(got, token, "{round}: {target:?}");
@@ -120,12 +123,14 @@ async fn each_plmn_has_its_own_token() {
         (json("requesterPlmn"), json("targetPlmn"))
     };
     let id = |mcc: &str, mnc: &str| Some(json!({"mcc": mcc, "mnc": mnc}));
-    assert_eq!(forms.len(), 5, "one token request each");
+    assert_eq!(forms.len(), 7, "one token request each");
     assert_eq!(named(0), (None, None), "the own PLMN");
     assert_eq!(named(1), (id("999", "70"), id("001", "01")));
     assert_eq!(named(2), (id("999", "70"), id("001", "010")));
     assert_eq!(named(3), (id("999", "71"), id("001", "01")));
     assert_eq!(named(4), (None, id("001", "01")));
+    assert_eq!(named(5), (id("001", "01"), None));
+    assert_eq!(named(6), (id("001", "010"), None));
     server.stop().await.expect("stop");
 }
 

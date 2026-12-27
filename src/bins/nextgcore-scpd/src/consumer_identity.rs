@@ -17,8 +17,8 @@ use nextgcore_sbi::cca_x5c::{
     CCA_MAX_LIFETIME_SECS,
 };
 use nextgcore_sbi::constants::{custom_header, discovery_header};
-use nextgcore_sbi::message::SbiRequest;
-use nextgcore_sbi::oauth::TokenConsumer;
+use nextgcore_sbi::message::{PlmnId, SbiRequest};
+use nextgcore_sbi::oauth::{TokenConsumer, TokenPlmns};
 use nextgcore_sbi::owner_binding::{same_nf_instance_id, RELAY_NF_TYPES};
 use nextgcore_sbi::peer_cert::nf_types_from_der;
 use nextgcore_sbi::types::NfType;
@@ -332,6 +332,7 @@ impl Sender {
         if *proof == Proof::Certificate {
             token = token.with_forwarded_cert(forwarded_client_cert(request));
         }
+        token = token.with_plmns(named_plmn(request).map(TokenPlmns::on_behalf_of));
         Ok(Some(Consumer {
             token,
             proof: *proof,
@@ -553,6 +554,18 @@ pub fn claimed_consumer(request: &SbiRequest) -> Result<(&str, NfType), Refusal>
             "not a known NF type",
         ))?;
     Ok((id, nf_type))
+}
+
+/// The PLMN that a consumer here asks for with the producer: the token is to name it (TS 29.510
+/// Table 6.3.5.2.2-1, `requesterPlmn`), and the NRF checks that the consumer is of it. `None`
+/// for a list of several, and for a consumer of another PLMN.
+pub(crate) fn named_plmn(request: &SbiRequest) -> Option<PlmnId> {
+    if is_from_a_sepp(request) {
+        return None;
+    }
+    let list = header(request, discovery_header::REQUESTER_PLMN_LIST)?;
+    let [plmn] = <[PlmnId; 1]>::try_from(serde_json::from_str::<Vec<_>>(list).ok()?).ok()?;
+    Some(plmn)
 }
 
 fn check_instance(claimed: &str, shown: &str) -> Result<(), Refusal> {

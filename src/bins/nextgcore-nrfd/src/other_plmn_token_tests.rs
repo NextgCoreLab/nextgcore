@@ -151,6 +151,81 @@ async fn target_plmn_selects_the_producers() {
     }
 }
 
+/// #3286: the token names the network that its consumer asks for, one of its profile.
+#[tokio::test]
+async fn the_token_names_the_network_that_the_consumer_asks_for() {
+    let (both, snpn_only) = (id(9, 1), id(9, 2));
+    let snpn = |nid: &str| json!({"mcc": "999", "mnc": "70", "nid": nid});
+    let (first, second) = (snpn("000000000b1"), snpn("000000000b2"));
+    let mut nfs = Registered(Vec::new());
+    let ausf = id(9, 3);
+    for (id, nf_type, plmns) in [
+        (&ausf, "AUSF", &[OWN, OWN_TOO][..]),
+        (&both, "AMF", &[OWN, OWN_TOO]),
+        (&snpn_only, "AMF", &[]),
+    ] {
+        nfs.add(id, nf_type, plmns);
+        let mut profile = nf_manager().get(id).expect("registered").to_json();
+        profile["snpnList"] = json!([first, second]);
+        let profile = NfProfile::from_json(&profile).expect("a profile");
+        nf_manager().register(profile).expect("registered");
+    }
+    let policy = policy(others(None, &[]));
+    let none = Value::Null;
+    for (consumer, more, of_plmn, of_snpn) in [
+        (&both, json!({}), plmn(OWN), none.clone()),
+        (
+            &both,
+            json!({"requesterPlmn": plmn(OWN)}),
+            plmn(OWN),
+            none.clone(),
+        ),
+        (
+            &both,
+            json!({"requesterPlmn": plmn(OWN_TOO)}),
+            plmn(OWN_TOO),
+            none.clone(),
+        ),
+        // Not the first PLMN beside it: that one was not asked for.
+        (
+            &both,
+            json!({"requesterSnpnList": [second]}),
+            none.clone(),
+            second.clone(),
+        ),
+        (
+            &both,
+            json!({"requesterPlmn": plmn(OWN_TOO), "requesterSnpnList": [first]}),
+            plmn(OWN_TOO),
+            first.clone(),
+        ),
+        (&snpn_only, json!({}), none.clone(), first.clone()),
+        (
+            &snpn_only,
+            json!({"requesterSnpnList": [second]}),
+            none.clone(),
+            second.clone(),
+        ),
+    ] {
+        let request = ask((consumer, "AMF"), consumer, more.clone());
+        let claims = answer(&request, &policy).await.expect("a token");
+        assert_eq!(claims["consumerPlmnId"], of_plmn, "{more}");
+        assert_eq!(claims["consumerSnpnId"], of_snpn, "{more}");
+    }
+    for (consumer, more) in [
+        (&both, json!({"requesterPlmn": plmn("001-01")})),
+        (&both, json!({"requesterSnpnList": [snpn("000000000b3")]})),
+        (&snpn_only, json!({"requesterPlmn": plmn(OWN)})),
+    ] {
+        let request = ask((consumer, "AMF"), consumer, more.clone());
+        assert_eq!(
+            answer(&request, &policy).await,
+            refused("invalid_request"),
+            "{more}"
+        );
+    }
+}
+
 type Seen = Arc<Mutex<Vec<SbiRequest>>>;
 
 /// Another NRF, or the SEPP before it, which gives `answer`.
