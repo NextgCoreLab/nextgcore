@@ -1181,7 +1181,11 @@ mod tests {
         let ie = super::typed_ie(|buf| super::bearer_qos(&bearer).encode(buf, 0)).unwrap();
         assert_eq!(ie.value[1], 1, "QCI");
         assert_eq!(ie.value[2..7], [0, 0, 0, 1, 0], "MBR uplink: 256");
-        assert_eq!(ie.value[7..12], [0, 0, 0x98, 0x96, 0x80], "MBR downlink: 10 000 000");
+        assert_eq!(
+            ie.value[7..12],
+            [0, 0, 0x98, 0x96, 0x80],
+            "MBR downlink: 10 000 000"
+        );
         assert_eq!(ie.value[12..17], [0, 0, 0, 0, 65], "GBR uplink: rounded up");
         assert_eq!(ie.value[17..22], [0; 5], "GBR downlink: none");
     }

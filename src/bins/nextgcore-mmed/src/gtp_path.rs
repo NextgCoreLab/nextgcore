@@ -124,12 +124,13 @@ impl Drop for S11TestRoute {
 
 #[cfg(test)]
 fn test_route(ctx: Option<&MmeContext>) -> Option<(&'static GtpcServer, SocketAddr)> {
-    if let Some(ctx) = ctx {
-        if !std::ptr::eq(ctx, crate::context::mme_self()) {
-            return None;
-        }
-    }
-    *S11_TEST_ROUTE.lock().unwrap_or_else(|e| e.into_inner())
+    let route = *S11_TEST_ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+    // A context of a test's own has the route when it names its Serving GW.
+    route.filter(|(_, peer)| {
+        ctx.is_none_or(|ctx| {
+            std::ptr::eq(ctx, crate::context::mme_self()) || ctx.sgwc_list.first() == Some(peer)
+        })
+    })
 }
 
 /// What a sent Create Session Request was for, so its response can continue the

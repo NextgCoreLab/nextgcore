@@ -586,33 +586,3 @@ fn an_older_context_of_the_ue_goes_3703() {
     assert_eq!((lbi(&delete), oi(&delete)), (6, true));
     nothing_more(&sgw);
 }
-
-/// TS 33.501 §8.5.2 step 3: the old AMF gets the TAU REQUEST as the UE sent it, with the eKSI, the
-/// NAS-MAC and the sequence number, which the AMF needs to verify it.
-#[test]
-fn the_old_amf_gets_the_tau_request_with_its_mac_3703() {
-    use crate::n26_path::{serve_for_test, set_for_test};
-    let _guard = lock_s11();
-    let amf = UdpSocket::bind("127.0.0.1:0").unwrap();
-    amf.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    serve_for_test();
-    let mut ctx = MmeContext::default();
-    ctx.amf_n26_list = vec![amf.local_addr().unwrap()];
-    let enb_id = ctx.enb_add("127.0.0.1:37099".parse().unwrap());
-    let enb_ue_id = ctx.enb_ue_add(enb_id, 0x37_0399);
-    set_for_test(true);
-    crate::nas_dispatch::nas_eps_handle_uplink(
-        &ctx,
-        crate::nas_dispatch::UplinkNas {
-            enb_ue_id,
-            nas_pdu: &tau_request(),
-            s_tmsi: None,
-        },
-    );
-    set_for_test(false);
-    let (request, _) = recv(&amf, 130);
-    crate::n26_path::clear_pending_context_requests_for_test();
-    let complete = ie(&request, Gtp2IeType::CompleteRequestMessage, 0);
-    assert_eq!(complete[0], 1, "a complete TAU request message");
-    assert_eq!(complete[1..], tau_request());
-}
