@@ -1926,6 +1926,68 @@ mod tests {
         clear(supi);
     }
 
+    /// #3628: one callback for all subscriptions of a consumer to a UE. Each takes its own place,
+    /// and none that of another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM/AMF state
+    async fn restored_subscriptions_with_one_callback_stay_apart_3628() {
+        let supi = "imsi-001010000036284";
+        let _guard = setup(supi);
+        // Subscription `n`, which differs from the others in the time of its event only.
+        let of = |n: usize, more: Value| {
+            let mut body = json!({ "callbackReference": "http://127.0.0.1:1/one",
+                "udrRestartInd": true,
+                "monitoringConfigurations": { "1": { "eventType": "LOSS_OF_CONNECTIVITY",
+                    "lossConnectivityCfg": { "maxDetectionTime": n } } } });
+            for (member, value) in more.as_object().expect("members") {
+                body[member] = value.clone();
+            }
+            body
+        };
+        let subscribe = |body: Value| async move {
+            let request = SbiRequest::post("/").with_json_body(&body).expect("json");
+            let request = crate::app::as_test_consumer(&request);
+            let answer = crate::app::handle_ee_subscribe(supi, &request).await;
+            assert_eq!(answer.status, 201);
+            let body = answer.http.content.as_deref().unwrap_or("null");
+            let body: Value = serde_json::from_str(body).expect("json");
+            let id = body["eeSubscription"]["subscriptionId"].as_str();
+            id.expect("an ID").to_string()
+        };
+        let events = |id: &str| {
+            let raw: Value = serde_json::from_str(&stored(id).expect("held").raw).expect("json");
+            raw["monitoringConfigurations"].clone()
+        };
+
+        // This UDM has none of them any more, so their old IDs say nothing.
+        let mut ids = Vec::new();
+        for n in 0..8 {
+            let old = json!({ "subscriptionId": format!("lost-{n}") });
+            ids.push(subscribe(of(n, old)).await);
+        }
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!(events(id), of(n, json!({}))["monitoringConfigurations"]);
+        }
+        // Again, as after an answer that was lost.
+        for (n, id) in ids.iter().enumerate() {
+            let old = json!({ "subscriptionId": format!("lost-{n}") });
+            assert_eq!(&subscribe(of(n, old)).await, id);
+        }
+        // The ID comes first: with the events that the next one has, too.
+        for (n, id) in ids.iter().enumerate() {
+            let next = of((n + 1) % 8, json!({ "subscriptionId": id }));
+            assert_eq!(&subscribe(next).await, id);
+        }
+        for (n, id) in ids.iter().enumerate() {
+            let next = of((n + 1) % 8, json!({}));
+            assert_eq!(events(id), next["monitoringConfigurations"]);
+        }
+        // The same events under another correlation ID are another subscription.
+        let new = subscribe(of(0, json!({ "notifyCorrelationId": "b" }))).await;
+        assert!(!ids.contains(&new));
+        clear(supi);
+    }
+
     /// **#1449 review 5.** The subscribe answers at once even when the serving AMF
     /// never answers: the leg is made after the 201, and until then (here: never)
     /// the UDM reports LoC itself.

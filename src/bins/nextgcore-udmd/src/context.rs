@@ -2000,8 +2000,10 @@ impl UdmContext {
         ee_list.get(id).cloned()
     }
 
-    /// #3628: the subscription that `again` of the same consumer replaces: the one with
-    /// `old_id`, or with the same callback, for the same UE.
+    /// #3628: the subscription that `again` of the same consumer replaces, for the same UE: the
+    /// one with `old_id`. Only when there is none, one that is the same: the same callback,
+    /// `notifyCorrelationId` and `monitoringConfigurations`. The callback alone is not enough,
+    /// as a consumer may use one for several subscriptions.
     pub fn ee_subscription_held(
         &self,
         again: &UdmEeSubscription,
@@ -2009,14 +2011,25 @@ impl UdmContext {
     ) -> Option<UdmEeSubscription> {
         let ee_list = self.ee_subscription_list.read().ok()?;
         let now = now_unix_secs();
-        let is_it = |s: &&UdmEeSubscription| {
-            s.ue_identity == again.ue_identity
-                && s.owner == again.owner
-                && !s.is_expired(now)
-                && (old_id == Some(s.id.as_str())
-                    || s.callback_reference == again.callback_reference)
+        let of_the_same = |s: &UdmEeSubscription| {
+            s.ue_identity == again.ue_identity && s.owner == again.owner && !s.is_expired(now)
         };
-        ee_list.values().find(is_it).cloned()
+        let by_id = old_id.and_then(|id| ee_list.get(id));
+        if let Some(held) = by_id.filter(|s| of_the_same(s)) {
+            return Some(held.clone());
+        }
+        let asked = |s: &UdmEeSubscription| -> Option<[serde_json::Value; 2]> {
+            let mut body: serde_json::Value = serde_json::from_str(&s.raw).ok()?;
+            let members = ["notifyCorrelationId", "monitoringConfigurations"];
+            Some(members.map(|member| body[member].take()))
+        };
+        let wanted = asked(again)?;
+        let is_same = |s: &&UdmEeSubscription| {
+            of_the_same(s)
+                && s.callback_reference == again.callback_reference
+                && asked(s).as_ref() == Some(&wanted)
+        };
+        ee_list.values().find(is_same).cloned()
     }
 
     /// udmd#0: Remove an EE subscription by ID.
