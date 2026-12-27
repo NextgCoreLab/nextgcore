@@ -1607,8 +1607,8 @@ impl SbiClient {
             // rather than reusing a connection to the overloaded producer.
             Some(target) => {
                 self.prepare_request(&mut request).await?;
-                self.send_once(&request, Some(&target), self.request_deadline())
-                    .await
+                let deadline = self.request_deadline();
+                Box::pin(self.send_once(&request, Some(&target), deadline)).await
             }
             None if self.retry.max_attempts <= 1 => {
                 // Fast path: a single attempt, no retry loop, no request clone.
@@ -1940,7 +1940,10 @@ impl SbiClient {
         }
         loop {
             moved_to.clone_from(&target);
-            let response = match self.send_once(&request, target.as_ref(), deadline).await {
+            // Boxed with what it calls: the futures of a request are large, and every NF sends
+            // its requests deep inside a procedure (#3451).
+            let sent = Box::pin(self.send_once(&request, target.as_ref(), deadline));
+            let response = match sent.await {
                 Ok(response) => response,
                 Err(e) => {
                     // The new place is no better than the old one.
@@ -2093,7 +2096,7 @@ impl SbiClient {
         }
         let (pooled, connection) = match target {
             None => {
-                let (slot, connection) = self.get_connection(deadline).await?;
+                let (slot, connection) = Box::pin(self.get_connection(deadline)).await?;
                 (Some((self, slot)), connection)
             }
             Some(t) => (None, self.before(deadline, self.connect_to(t)).await?),
@@ -2941,6 +2944,21 @@ mod tests {
     /// #2910: `request_timeout` covers the body too. A peer that sends the
     /// headers and then nothing, or half a body, gives `Timeout` in time, with and
     /// without a size limit, and the pooled connection is not used again.
+    /// #3451: what sends a request does not have the whole exchange on its stack.
+    #[test]
+    fn the_future_of_a_request_is_small_3451() {
+        let client = SbiClient::with_host_port("127.0.0.1", 1);
+        let get = || SbiRequest::get("/nnrf-nfm/v1/nf-instances");
+        let mut moved_to = None;
+        let sent = client.send_following_redirects(get(), &mut moved_to);
+        assert!(std::mem::size_of_val(&sent) < 6_000);
+        drop(sent);
+        let sent = client.send_with_overload_reaction(get());
+        assert!(std::mem::size_of_val(&sent) < 9_000);
+        let sent = client.send_request(get());
+        assert!(std::mem::size_of_val(&sent) < 7_000);
+    }
+
     #[tokio::test]
     async fn a_stalled_response_body_times_out() {
         for sent in [&b""[..], &b"{\"a\":"[..]] {

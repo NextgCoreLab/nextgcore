@@ -992,15 +992,17 @@ async fn udm_sbi_route(request: SbiRequest) -> SbiResponse {
     let service = parts[0];
     let _version = parts[1];
 
+    // Boxed, here and at the handlers, so that a request does not need the stack of all of
+    // them together (#3451).
     match service {
-        "nudm-uecm" => route_nudm_uecm(&parts, method, &request, uri).await,
-        "nudm-sdm" => route_nudm_sdm(&parts, method, &request, uri).await,
-        "nudm-ueau" => route_nudm_ueau(&parts, method, &request, uri).await,
-        "nudm-ee" => route_nudm_ee(&parts, method, &request, uri).await,
-        "nudm-pp" => route_nudm_pp(&parts, method, &request, uri).await,
-        "nudm-mt" => route_nudm_mt(&parts, method, &request, uri).await,
+        "nudm-uecm" => Box::pin(route_nudm_uecm(&parts, method, &request, uri)).await,
+        "nudm-sdm" => Box::pin(route_nudm_sdm(&parts, method, &request, uri)).await,
+        "nudm-ueau" => Box::pin(route_nudm_ueau(&parts, method, &request, uri)).await,
+        "nudm-ee" => Box::pin(route_nudm_ee(&parts, method, &request, uri)).await,
+        "nudm-pp" => Box::pin(route_nudm_pp(&parts, method, &request, uri)).await,
+        "nudm-mt" => Box::pin(route_nudm_mt(&parts, method, &request, uri)).await,
         // Callback endpoints this UDM hands its peers; not a Nudm service.
-        "nudm-callback" => route_nudm_callback(&parts, method, &request, uri).await,
+        "nudm-callback" => Box::pin(route_nudm_callback(&parts, method, &request, uri)).await,
         // Defined by TS 29.503 but not implemented here: the operation is
         // recognised and answered 501, so a consumer can tell "this UDM does not
         // do that yet" from "that is not a Nudm operation".
@@ -1025,7 +1027,10 @@ fn uecm_allowed_methods(parts: &[&str]) -> Option<&'static [&'static str]> {
     match sub {
         "amf-3gpp-access" | "amf-non-3gpp-access" => match tail {
             "" => Some(&["PUT", "PATCH", "GET"]),
-            "dereg-amf" | "pei-update" | "roaming-info-update" => Some(&["POST"]),
+            // Of the registration for 3GPP access only (TS 29.503 Table 6.2.3.1-1, #2779).
+            "dereg-amf" | "pei-update" | "roaming-info-update" if sub == "amf-3gpp-access" => {
+                Some(&["POST"])
+            }
             _ => None,
         },
         "smsf-3gpp-access" | "smsf-non-3gpp-access" if tail.is_empty() => {
@@ -1059,7 +1064,7 @@ fn uecm_writer(
     }
     let sub = parts.get(4).copied()?;
     match (sub, parts.get(5).copied()) {
-        ("amf-3gpp-access" | "amf-non-3gpp-access", Some("dereg-amf")) => {
+        ("amf-3gpp-access", Some("dereg-amf")) => {
             Some((NfType::Hss, "AMF deregistration by the HSS"))
         }
         ("amf-3gpp-access" | "amf-non-3gpp-access", None | Some("")) => {
@@ -1168,33 +1173,35 @@ async fn route_nudm_sdm(
         // by the router, which is why `dataset-names` must be read through the SBI
         // query accessor rather than from the path.
         ("", "", "GET") if !supi.is_empty() => {
-            handle_get_subscription_data_sets(supi, request).await
+            Box::pin(handle_get_subscription_data_sets(supi, request)).await
         }
-        ("am-data", "", "GET") => handle_get_am_data(supi, request).await,
+        ("am-data", "", "GET") => Box::pin(handle_get_am_data(supi, request)).await,
         // udmd#1: SoR / UPU acknowledgement (TS 29.503 5.2.2.6, PUT).
-        ("am-data", "sor-ack", "PUT") => handle_sor_ack(supi, request).await,
-        ("am-data", "upu-ack", "PUT") => handle_upu_ack(supi, request).await,
-        ("smf-select-data", "", "GET") => handle_get_smf_select_data(supi, request).await,
-        ("sm-data", "", "GET") => handle_get_sm_data(supi, request).await,
-        ("nssai", "", "GET") => handle_get_nssai(supi, request).await,
-        ("sdm-subscriptions", "", "POST") => handle_sdm_subscribe(supi, request).await,
+        ("am-data", "sor-ack", "PUT") => Box::pin(handle_sor_ack(supi, request)).await,
+        ("am-data", "upu-ack", "PUT") => Box::pin(handle_upu_ack(supi, request)).await,
+        ("smf-select-data", "", "GET") => Box::pin(handle_get_smf_select_data(supi, request)).await,
+        ("sm-data", "", "GET") => Box::pin(handle_get_sm_data(supi, request)).await,
+        ("nssai", "", "GET") => Box::pin(handle_get_nssai(supi, request)).await,
+        ("sdm-subscriptions", "", "POST") => Box::pin(handle_sdm_subscribe(supi, request)).await,
         ("sdm-subscriptions", subscription_id, "DELETE") if !subscription_id.is_empty() => {
-            handle_sdm_unsubscribe(supi, subscription_id, request).await
+            Box::pin(handle_sdm_unsubscribe(supi, subscription_id, request)).await
         }
         ("sdm-subscriptions", subscription_id, "PATCH") if !subscription_id.is_empty() => {
-            handle_sdm_modify(supi, subscription_id, request).await
+            Box::pin(handle_sdm_modify(supi, subscription_id, request)).await
         }
         // GetSupiOrGpsi (TS 29.503 §5.2.2.2.14 / §6.1.3.16). This is a Nudm_SDM
         // operation, not a UECM one — it was routed under nudm-uecm before #85,
         // where a conformant consumer would never have looked for it.
-        ("id-translation-result", "", "GET") => handle_id_translation_result(supi, request).await,
+        ("id-translation-result", "", "GET") => {
+            Box::pin(handle_id_translation_result(supi, request)).await
+        }
         // #226 criterion 2: UE context in AMF data. The data is already read from
         // the UDR by the UECM path, so this is a read-through rather than new
         // storage — and it is the data set the #83 SDM notification producer
         // reports on every AMF registration and deregistration, so before this a
         // subscriber was told the resource changed and then could not read it.
         ("ue-context-in-amf-data", "", "GET") => {
-            handle_get_ue_context_in_amf_data(supi, request).await
+            Box::pin(handle_get_ue_context_in_amf_data(supi, request)).await
         }
         // #226 criterion 3: the remaining TS 29.503 per-SUPI SDM data sets. Routed
         // as READ-THROUGHS to the UDR rather than answered with a status this UDM
@@ -1203,9 +1210,11 @@ async fn route_nudm_sdm(
         // relay its 404 — which is derived rather than asserted, and starts
         // working the moment udrd grows a source. See the spec for why this is not
         // a 501.
+        ("ue-context-in-smf-data", "", "GET") => {
+            Box::pin(handle_get_ue_context_in_smf_data(supi)).await
+        }
         (
-            "ue-context-in-smf-data"
-            | "ue-context-in-smsf-data"
+            "ue-context-in-smsf-data"
             | "sms-data"
             | "sms-mng-data"
             | "trace-data"
@@ -1216,12 +1225,12 @@ async fn route_nudm_sdm(
             | "mbs-data",
             "",
             "GET",
-        ) => handle_get_sdm_data_set(supi, resource, request).await,
+        ) => Box::pin(handle_get_sdm_data_set(supi, resource, request)).await,
         // #2260: by SUPI or GPSI, at its own UDR resource (TS 29.505
         // `/subscription-data/{ueId}/lcs-privacy-data`), not under
         // provisioned-data.
-        ("lcs-privacy-data", "", "GET") => handle_get_lcs_privacy_data(supi).await,
-        ("uc-data", "", "GET") => handle_get_uc_data(supi, request).await,
+        ("lcs-privacy-data", "", "GET") => Box::pin(handle_get_lcs_privacy_data(supi)).await,
+        ("uc-data", "", "GET") => Box::pin(handle_get_uc_data(supi, request)).await,
         _ => unmatched(sdm_allowed_methods(parts), method, uri),
     }
 }
@@ -2015,6 +2024,10 @@ async fn route_uecm_registrations(
     let sub = parts.get(4).copied().unwrap_or("");
     let tail = parts.get(5).copied().unwrap_or("");
 
+    if uecm_allowed_methods(parts).is_none() {
+        return unmatched(None, method, uri);
+    }
+
     // Before the body or the UDR is read, so a refusal has no effect.
     if let Some((nf_type, what)) = uecm_writer(parts, method) {
         let refused = crate::consumer_gate::registration_refusal(request, nf_type, what).await;
@@ -2025,21 +2038,21 @@ async fn route_uecm_registrations(
 
     // amf-3gpp-access / amf-non-3gpp-access (+ the dereg-amf custom operation).
     if let Some(access) = UecmAccess::from_amf_resource(sub) {
-        // POST .../{amf-resource}/dereg-amf — TS 29.503 §5.3.2.4.2 DeregAMF.
+        // POST .../{amf-resource}/dereg-amf — TS 29.503 §5.3.2.9.2.
         if tail == "dereg-amf" {
             if method != "POST" {
                 return unmatched(uecm_allowed_methods(parts), method, uri);
             }
-            return handle_dereg_amf(supi, request).await;
+            return Box::pin(handle_dereg_amf(supi, request)).await;
         }
         if !tail.is_empty() {
             // pei-update / roaming-info-update and friends are not implemented.
             return send_not_implemented(&format!("{sub}/{tail} is not yet implemented"));
         }
         return match method {
-            "PUT" => handle_amf_registration(supi, request, access).await,
-            "PATCH" => handle_amf_registration_update(supi, request, access).await,
-            "GET" => handle_amf_registration_get(supi, access).await,
+            "PUT" => Box::pin(handle_amf_registration(supi, request, access)).await,
+            "PATCH" => Box::pin(handle_amf_registration_update(supi, request, access)).await,
+            "GET" => Box::pin(handle_amf_registration_get(supi, access)).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         };
     }
@@ -2047,9 +2060,9 @@ async fn route_uecm_registrations(
     // smsf-3gpp-access / smsf-non-3gpp-access.
     if let Some(access) = UecmAccess::from_smsf_resource(sub) {
         return match method {
-            "PUT" => handle_smsf_registration(supi, request, access).await,
-            "GET" => handle_smsf_registration_get(supi, access).await,
-            "DELETE" => handle_smsf_deregistration(supi, request, access).await,
+            "PUT" => Box::pin(handle_smsf_registration(supi, request, access)).await,
+            "GET" => Box::pin(handle_smsf_registration_get(supi, access)).await,
+            "DELETE" => Box::pin(handle_smsf_deregistration(supi, request, access)).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         };
     }
@@ -2057,20 +2070,20 @@ async fn route_uecm_registrations(
     match sub {
         "smf-registrations" => match (method, tail.is_empty()) {
             // Collection GET -> SmfRegistrationInfo (TS 29.503 §5.3.2.5).
-            ("GET", true) => handle_smf_registrations_get(supi).await,
-            ("GET", false) => handle_smf_registration_get(supi, tail).await,
-            ("PUT", false) => handle_smf_registration(supi, tail, request).await,
-            ("DELETE", false) => handle_smf_deregistration(supi, tail, request).await,
+            ("GET", true) => Box::pin(handle_smf_registrations_get(supi)).await,
+            ("GET", false) => Box::pin(handle_smf_registration_get(supi, tail)).await,
+            ("PUT", false) => Box::pin(handle_smf_registration(supi, tail, request)).await,
+            ("DELETE", false) => Box::pin(handle_smf_deregistration(supi, tail, request)).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         },
         "ip-sm-gw" => match method {
-            "PUT" => handle_ip_sm_gw_registration(supi, request).await,
-            "GET" => handle_ip_sm_gw_registration_get(supi).await,
-            "DELETE" => handle_ip_sm_gw_deregistration(supi).await,
+            "PUT" => Box::pin(handle_ip_sm_gw_registration(supi, request)).await,
+            "GET" => Box::pin(handle_ip_sm_gw_registration_get(supi)).await,
+            "DELETE" => Box::pin(handle_ip_sm_gw_deregistration(supi)).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         },
         // GET .../registrations/location -> LocationInfo (TS 29.503 §5.3.2.5).
-        "location" if method == "GET" => handle_location_info_get(supi).await,
+        "location" if method == "GET" => Box::pin(handle_location_info_get(supi)).await,
         // POST .../registrations/send-routing-info-sm needs the SMS routing
         // information the UDM does not hold (TS 29.503 §5.3.2.7).
         "send-routing-info-sm" if method == "POST" => {
@@ -2151,7 +2164,7 @@ pub async fn handle_amf_registration_get(
     crate::uecm::process_amf_registration_get(supi, &crate::uecm::UdrClient::Live, access).await
 }
 
-/// `POST .../registrations/amf-3gpp-access/dereg-amf` — TS 29.503 §5.3.2.4.2.
+/// `POST .../registrations/amf-3gpp-access/dereg-amf` — TS 29.503 §5.3.2.9.2.
 pub async fn handle_dereg_amf(supi: &str, request: &SbiRequest) -> SbiResponse {
     log::info!("AMF Deregistration (dereg-amf): {ue}", ue = log_ue(supi));
     let info = match parse_request_json(request) {
@@ -2404,7 +2417,7 @@ pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse
 /// An unrecognised token is refused with 400 naming the accepted set, rather than
 /// silently dropped — a consumer that asked for a data set and got a body without
 /// it would otherwise read the absence as "this subscriber has none".
-const SDM_DATA_SET_NAMES: [&str; 4] = ["AM", "SMF_SEL", "SM", "UEC_AMF"];
+const SDM_DATA_SET_NAMES: [&str; 5] = ["AM", "SMF_SEL", "SM", "UEC_AMF", "UEC_SMF"];
 
 /// `GET /nudm-sdm/v2/{supi}[?dataset-names=…]` — GetSupiInfo / Retrieval of
 /// Multiple Data Sets (TS 29.503 §5.2.2.2.9), answering `SubscriptionDataSets`.
@@ -2415,8 +2428,8 @@ const SDM_DATA_SET_NAMES: [&str; 4] = ["AM", "SMF_SEL", "SM", "UEC_AMF"];
 /// fan-out here would have made two places decide which member name a data set
 /// contributes, and they would eventually disagree.
 ///
-/// `UEC_AMF` is merged in separately: it lives under the UDR's `context-data`, not
-/// `provisioned-data`, so the combined read cannot supply it.
+/// `UEC_AMF` and `UEC_SMF` are merged in separately: they live under the UDR's
+/// `context-data`, not `provisioned-data`, so the combined read cannot supply them.
 pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest) -> SbiResponse {
     log::info!(
         "Get SubscriptionDataSets (multi-data-set): {ue}",
@@ -2539,12 +2552,58 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
             Err(unavailable) => return unavailable,
         }
     }
+    if wants("UEC_SMF") {
+        match ue_context_in_smf_data(supi, !provisioned.is_empty()).await {
+            Ok(value) => {
+                sets.insert("uecSmfData".to_string(), value);
+            }
+            Err(refused) => return refused,
+        }
+    }
 
     SbiResponse::with_status(200)
         .with_json_body(&serde_json::Value::Object(sets))
         .unwrap_or_else(|_| {
             nextgcore_sbi::server::send_internal_error("failed to serialise data sets")
         })
+}
+
+/// The `UeContextInSmfData` of `supi` (#2785). It is empty for a UE without a PDU session, and
+/// 404 for a subscriber that the UDR does not hold (TS 29.503 §5.2.2.2.8 step 2b), unless it
+/// is `known` that the UDR does.
+async fn ue_context_in_smf_data(supi: &str, known: bool) -> Result<serde_json::Value, SbiResponse> {
+    let data = crate::uecm::ue_context_in_smf_data(supi, &crate::uecm::UdrClient::Live).await?;
+    if known || data.as_object().is_some_and(|data| !data.is_empty()) {
+        return Ok(data);
+    }
+    let names = ("dataset-names".to_string(), "AM,SMF_SEL,SM".to_string());
+    let params = std::collections::HashMap::from([names]);
+    match crate::udm_nudr_dr_send_provisioned_data_get_with_params(supi, "", &params).await {
+        Ok(resp) if resp.is_success() => Ok(data),
+        Ok(resp) if resp.status == 404 => Err(nextgcore_sbi::server::send_not_found(
+            "no subscription data for this SUPI",
+            Some("DATA_NOT_FOUND"),
+        )),
+        Ok(resp) => Err(crate::upstream::failed("UDR", Some(resp.status))),
+        Err(e) => {
+            log::warn!(
+                "[{ue}] UDR combined provisioned-data query failed: {e}",
+                ue = log_ue(supi)
+            );
+            Err(crate::upstream::failed("UDR", None))
+        }
+    }
+}
+
+/// `GET /nudm-sdm/v2/{supi}/ue-context-in-smf-data` (#2785).
+async fn handle_get_ue_context_in_smf_data(supi: &str) -> SbiResponse {
+    log::info!("Get UE context in SMF data: {ue}", ue = log_ue(supi));
+    match ue_context_in_smf_data(supi, false).await {
+        Ok(data) => SbiResponse::with_status(200)
+            .with_json_body(&data)
+            .unwrap_or_else(|_| nextgcore_sbi::server::send_internal_error("serialize failed")),
+        Err(refused) => refused,
+    }
 }
 
 /// `GET /nudm-sdm/v2/{supi}/ue-context-in-amf-data` (#226 criterion 2).
@@ -8315,6 +8374,150 @@ mod tests {
         udm_self().write().unwrap().set_max_ue(64);
     }
 
+    /// The UE context in SMF data is read (#2785, TS 29.503 §5.2.2.2.8), alone and as the data
+    /// set `UEC_SMF`: 404 for a UE that the UDR does not know, empty without a PDU session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_ue_context_in_smf_data_is_read_2785() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr_server, store) = start_mock_udr_context_data().await;
+        let supi = "imsi-001010000002785";
+        let read = async |rest: &str| {
+            let request = SbiRequest::get(format!("/nudm-sdm/v2/{supi}{rest}"));
+            let resp = Box::pin(udm_sbi_request_handler(request)).await;
+            (resp.status, json_body(&resp))
+        };
+        let (alone, set) = ("/ue-context-in-smf-data", "?dataset-names=UEC_SMF");
+        for path in [alone, set] {
+            let (status, problem) = read(path).await;
+            assert_eq!(
+                (status, &problem["cause"]),
+                (404, &"DATA_NOT_FOUND".into()),
+                "{path}"
+            );
+        }
+        let ue = format!("/nudr-dr/v2/subscription-data/{supi}");
+        let put = |path: &str, doc| store.lock().unwrap().insert(format!("{ue}/{path}"), doc);
+        put("provisioned-data", serde_json::json!({}));
+        assert_eq!(read(alone).await, (200, serde_json::json!({})));
+        let wrapped = serde_json::json!({ "uecSmfData": {} });
+        assert_eq!(read(set).await, (200, wrapped));
+
+        let plmn = serde_json::json!({ "mcc": "001", "mnc": "01" });
+        let session = serde_json::json!({
+            "smfInstanceId": "smf-1", "singleNssai": { "sst": 1 }, "dnn": "internet",
+            "plmnId": plmn,
+        });
+        let mut registration = session.clone();
+        registration["pduSessionId"] = 5.into();
+        registration["deregCallbackUri"] = "http://smf.example.org/dereg".into();
+        put("context-data/smf-registrations/5", registration);
+        let data = serde_json::json!({ "pduSessions": { "5": session } });
+        assert_eq!(read(alone).await, (200, data.clone()));
+        let wrapped = serde_json::json!({ "uecSmfData": data });
+        assert_eq!(read(set).await, (200, wrapped));
+        udr_server.stop().await.expect("stop udr");
+        let (status, _) = read(alone).await;
+        assert_eq!(status, 504, "no answer of the UDR is no empty context");
+    }
+
+    /// #3451: a request does not have the futures of all handlers on the stack.
+    #[test]
+    fn the_future_of_a_request_is_small_3451() {
+        let supi = "imsi-001010000003451";
+        let request = SbiRequest::get(format!("/nudm-uecm/v1/{supi}/registrations"));
+        let parts = ["nudm-uecm", "v1", supi, "registrations"];
+        let uecm = route_uecm_registrations(supi, &parts, "GET", &request, "");
+        assert!(std::mem::size_of_val(&uecm) < 8_000);
+        let sdm = route_nudm_sdm(&parts, "GET", &request, "");
+        assert!(std::mem::size_of_val(&sdm) < 1_000);
+        drop((uecm, sdm));
+        assert!(std::mem::size_of_val(&udm_sbi_request_handler(request)) < 4_000);
+    }
+
+    /// The AMF gets the reason of the HSS (#2779), although its registration is still stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_amf_hears_why_the_hss_ends_its_registration_2779() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr_server, store) = start_mock_udr_context_data().await;
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let (amf, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+                let body = req.http.content.as_deref().unwrap_or("null");
+                let body: serde_json::Value = serde_json::from_str(body).expect("json");
+                sink.lock().unwrap().push((req.header.uri.clone(), body));
+                async { SbiResponse::with_status(204) }
+            })
+            .await;
+
+        let supi = "imsi-001010000002779";
+        let mut body = amf_reg_body("amf-hss", "NR");
+        body["deregCallbackUri"] = format!("http://{addr}/dereg").into();
+        let send = async |write: (&str, &str, &serde_json::Value)| {
+            let request = uecm_request(write, supi, None, None);
+            let resp = Box::pin(udm_sbi_request_handler(request)).await;
+            crate::notify_queue::wait_idle(supi).await;
+            resp.status
+        };
+        assert_eq!(send(("PUT", "amf-3gpp-access", &body)).await, 201);
+        let reason = "5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION";
+        let info = serde_json::json!({ "deregReason": reason });
+        assert_eq!(
+            send(("POST", "amf-3gpp-access/dereg-amf", &info)).await,
+            204
+        );
+        let data = serde_json::json!({ "deregReason": reason, "accessType": "3GPP_ACCESS" });
+        assert_eq!(*told.lock().unwrap(), [("/dereg".to_string(), data)]);
+        let path = format!("/nudr-dr/v2/subscription-data/{supi}/context-data/amf-3gpp-access");
+        assert_eq!(store.lock().unwrap()[&path]["purgeFlag"], true);
+        let read = SbiRequest::get(format!("/nudm-sdm/v2/{supi}/ue-context-in-amf-data"));
+        let resp = Box::pin(udm_sbi_request_handler(read)).await;
+        assert_eq!(resp.status, 404, "no AMF serves the UE");
+        amf.stop().await.expect("stop amf");
+        udr_server.stop().await.expect("stop udr");
+    }
+
+    /// The registration for non-3GPP access has no custom operation (#2779, TS 29.503 Table
+    /// 6.2.3.1-1).
+    #[tokio::test]
+    async fn the_hss_ends_no_non_3gpp_registration_2779() {
+        let none = serde_json::Value::Null;
+        for (operation, status) in [
+            ("dereg-amf", 405),
+            ("pei-update", 501),
+            ("roaming-info-update", 501),
+        ] {
+            for (access, status) in [("amf-non-3gpp-access", 404), ("amf-3gpp-access", status)] {
+                let resource = format!("{access}/{operation}");
+                let request = uecm_request(("GET", &resource, &none), "imsi-1", None, None);
+                let resp = Box::pin(udm_sbi_request_handler(request)).await;
+                assert_eq!(resp.status, status, "{resource}");
+            }
+        }
+        let body = serde_json::json!({ "deregReason": "5GS_TO_EPS_MOBILITY" });
+        let write = ("POST", "amf-non-3gpp-access/dereg-amf", &body);
+        let resp = Box::pin(udm_sbi_request_handler(uecm_request(
+            write, "imsi-1", None, None,
+        )))
+        .await;
+        assert_eq!(
+            (resp.status, &json_body(&resp)["cause"]),
+            (404, &"RESOURCE_URI_NOT_FOUND".into())
+        );
+    }
+
     /// Criterion 3: every remaining TS 29.503 per-SUPI SDM data set is ROUTED, and
     /// answers a data-derived status rather than 405 or 501.
     ///
@@ -8338,7 +8541,6 @@ mod tests {
 
         let supi = "imsi-001010000000228";
         for resource in [
-            "ue-context-in-smf-data",
             "ue-context-in-smsf-data",
             "sms-data",
             "sms-mng-data",
@@ -8377,7 +8579,7 @@ mod tests {
         }
 
         // The complement: a resource that is genuinely not a Nudm_SDM data set is
-        // still 404 RESOURCE_URI_NOT_FOUND, so routing the twelve above did not
+        // still 404 RESOURCE_URI_NOT_FOUND, so routing those above did not
         // turn the router into an accept-anything.
         let resp = client
             .get(&format!("/nudm-sdm/v2/{supi}/not-a-data-set"))
@@ -8766,7 +8968,11 @@ mod tests {
             .get(&reg("amf-3gpp-access"))
             .await
             .expect("GET after dereg");
-        assert_eq!(resp.status, 404, "the 3GPP registration is gone");
+        assert_eq!(
+            (resp.status, &json_body(&resp)["purgeFlag"]),
+            (200, &true.into()),
+            "the 3GPP registration is over"
+        );
         let resp = client
             .get(&reg("amf-non-3gpp-access"))
             .await
@@ -9065,7 +9271,9 @@ mod tests {
         };
         let put = async |psi: u8, body: &serde_json::Value| {
             let resource = format!("smf-registrations/{psi}");
-            let request = uecm_request(("PUT", &resource, body), supi, None, None);
+            let mut body = body.clone();
+            body["pduSessionId"] = psi.into();
+            let request = uecm_request(("PUT", &resource, &body), supi, None, None);
             let status = Box::pin(udm_sbi_request_handler(request)).await.status;
             crate::notify_queue::wait_idle(supi).await;
             status

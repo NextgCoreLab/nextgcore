@@ -2573,15 +2573,10 @@ async fn handle_amf_access(
     }
 }
 
-/// TS 29.505 SmfRegistration mandatory IEs (Table 6.1.6.2.3-1: smfInstanceId,
-/// pduSessionId, singleNssai, dnn, plmnId).
-const SMF_REGISTRATION_MANDATORY_IES: [&str; 5] = [
-    "smfInstanceId",
-    "pduSessionId",
-    "singleNssai",
-    "dnn",
-    "plmnId",
-];
+/// The mandatory IEs of an `SmfRegistration` (TS 29.503 Table 6.2.6.2.4-1). The `dnn` is
+/// optional (#2780).
+const SMF_REGISTRATION_MANDATORY_IES: [&str; 4] =
+    ["smfInstanceId", "pduSessionId", "singleNssai", "plmnId"];
 
 /// Handle SMF registration context.
 ///
@@ -7448,6 +7443,18 @@ udr:
             .await
             .expect("re-PUT smf-reg");
         assert_eq!(resp.status, 204, "replace must be 204");
+
+        // #2780: one without a DNN, as of an emergency session.
+        let mut emergency = reg.clone();
+        emergency.as_object_mut().unwrap().remove("dnn");
+        emergency["pduSessionId"] = json!(6);
+        let other = format!("{coll}/6");
+        let resp = client.put_json(&other, &emergency).await.expect("PUT");
+        assert_eq!(resp.status, 201);
+        let resp = client.get(&other).await.expect("GET smf-reg/6");
+        let got: serde_json::Value =
+            serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+        assert_eq!(got, emergency);
 
         // Missing mandatory IEs -> 400 MANDATORY_IE_MISSING.
         let resp = client
