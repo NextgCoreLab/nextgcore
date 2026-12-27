@@ -100,7 +100,25 @@ const SCHEMAS: &[Schema] = &[
         &["ts", "location"],
         &[("ts", ""), ("location", "UserLocation")],
     ),
-    ("UserLocation", &[], &[("nrLocation", "NrLocation")]),
+    (
+        "UserLocation",
+        &[],
+        &[
+            ("nrLocation", "NrLocation"),
+            ("eutraLocation", "EutraLocation"),
+        ],
+    ),
+    (
+        "EutraLocation",
+        &["tai", "ecgi"],
+        &[
+            ("tai", ""),
+            ("ecgi", ""),
+            ("ignoreEcgi", ""),
+            ("ageOfLocationInformation", ""),
+            ("ueLocationTimestamp", ""),
+        ],
+    ),
     (
         "NrLocation",
         &["tai", "ncgi"],
@@ -367,6 +385,61 @@ fn a_consumer_of_the_specification_is_served() {
         assert_eq!(peer.deletes().len(), 2);
         assert_eq!(stored(), 0);
         assert_eq!(send("nwdaf", "GET", &uri, None).await.status, 404);
+    });
+}
+
+/// A UE in an E-UTRA cell of the 5GC: the tracking area goes to the consumer, the cell does
+/// not (#3667).
+#[test]
+fn a_ue_in_an_e_utra_cell_has_mobility_events_3667() {
+    with_peer(Duration::ZERO, |peer| async move {
+        let uri = subscribed(&peer.body(vec![event("UE_MOBILITY", &[UE1])])).await;
+        let leg = leg_of(&uri, "UE_MOBILITY", UE1);
+        let plmn = json!({ "mcc": "001", "mnc": "01" });
+        let tai = json!({ "plmnId": plmn, "tac": "000003" });
+        let eutra = json!({
+            "tai": tai,
+            "ecgi": { "plmnId": plmn, "eutraCellId": "00000a7" },
+            "ageOfLocationInformation": 2,
+            "ueLocationTimestamp": "2026-12-26T10:00:00Z",
+            "globalNgenbId": { "plmnId": plmn, "ngeNbId": "MacroNGeNB-0000a" },
+        });
+        let at = |location: Value| {
+            let mut report = at_tac("0002");
+            report["location"] = location;
+            report
+        };
+        // None of these says a tracking area.
+        for (member, value) in [("tai", Value::Null), ("ignoreTai", json!(true))] {
+            let mut without = eutra.clone();
+            without[member] = value;
+            report(&leg, at(json!({ "eutraLocation": without }))).await;
+        }
+        report(&leg, at(json!({ "eutraLocation": eutra }))).await;
+        let got = peer.notified("/consumer/one", 1).await;
+        conforms(&got[0], "NefEventExposureNotif");
+        let trajectory = |n: usize| &got[n]["eventNotifs"][0]["ueMobilityInfos"][0]["ueTrajs"][0];
+        assert_eq!(
+            trajectory(0),
+            &json!({
+                "ts": "2026-12-26T10:00:00Z",
+                "location": { "eutraLocation": {
+                    "tai": tai,
+                    "ecgi": { "plmnId": plmn, "eutraCellId": "0000000" },
+                    "ignoreEcgi": true,
+                    "ageOfLocationInformation": 2,
+                    "ueLocationTimestamp": "2026-12-26T10:00:00Z",
+                }},
+            })
+        );
+        // With both, the NR one, as for an NR cell alone.
+        let mut both = at_tac("0002");
+        both["location"]["eutraLocation"] = eutra;
+        report(&leg, both).await;
+        let got = peer.notified("/consumer/one", 2).await;
+        let location = &got[1]["eventNotifs"][0]["ueMobilityInfos"][0]["ueTrajs"][0]["location"];
+        assert_eq!(location["nrLocation"]["tai"]["tac"], "0002");
+        assert_eq!(location.as_object().unwrap().len(), 1);
     });
 }
 
