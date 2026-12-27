@@ -41,7 +41,8 @@ struct Attempt {
 #[derive(Default)]
 pub struct Attempts {
     sent: Vec<Attempt>,
-    /// The last producer that the request was held back from, for `3gpp-Sbi-Producer-Id`.
+    /// The producer that the request was held back from and that the answer is about, for
+    /// `3gpp-Sbi-Producer-Id`.
     held_back: Option<String>,
 }
 

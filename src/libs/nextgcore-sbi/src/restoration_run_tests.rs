@@ -1073,30 +1073,37 @@ async fn a_failure_of_a_named_udm_is_no_try_3647() {
 }
 
 /// A UE that waited for a UDM and has an answer of another one does not wait for the first one
-/// any more, also when it has to have another try.
+/// any more, also when it has to have another try. The first one asks for ten minutes each time.
 #[tokio::test(start_paused = true)]
 async fn a_ue_that_another_udm_answers_does_not_wait_3647() {
-    let udm = Udm::new(Duration::from_millis(5));
-    let run = Run::new(at_once());
-    let clock = udm.start;
-    let moved = Arc::new(Mutex::new(Vec::new()));
-    let seen = moved.clone();
-    let answer = move |key: u32, _: &Place| {
-        if key == 0 && clock.elapsed() > secs(600) {
-            seen.lock().unwrap().push(clock.elapsed());
-            return named("up", Outcome::Refused);
-        }
-        named("gone", Outcome::Busy(None))
-    };
-    run.add(0..3, None, udm.at(behind_the_scp, answer));
-    tokio::time::sleep(secs(1200)).await;
-    let counts = run.counts();
-    assert_eq!((counts.waiting, counts.given_up), (2, 1));
-    // Five tries, with the pauses of a UE that is refused and not those of the UDM.
-    let moved = moved.lock().unwrap();
-    assert_eq!(moved.len(), 5);
-    let took = moved[4] - moved[0];
-    assert!(took < secs(40), "{took:?}");
+    for outcome in [Outcome::Refused, Outcome::Failed, Outcome::Later] {
+        let udm = Udm::new(Duration::from_millis(5));
+        let run = Run::new(at_once());
+        let clock = udm.start;
+        let moved = Arc::new(Mutex::new(Vec::new()));
+        let seen = moved.clone();
+        let answer = move |key: u32, _: &Place| {
+            if key != 0 || clock.elapsed() < secs(500) {
+                return named("gone", Outcome::Busy(Some(secs(600))));
+            }
+            let mut seen = seen.lock().unwrap();
+            seen.push(clock.elapsed());
+            match seen.len() {
+                5 => named("up", Outcome::Done),
+                _ => named("up", outcome),
+            }
+        };
+        run.add(0..3, None, udm.at(behind_the_scp, answer));
+        tokio::time::sleep(secs(3000)).await;
+        let counts = run.counts();
+        assert_eq!((counts.waiting, counts.restored), (2, 1), "{outcome:?}");
+        // The pauses of a UE that is refused, and not those of the UDM.
+        let moved = moved.lock().unwrap();
+        let took = moved[4] - moved[0];
+        assert!(took < secs(60), "{outcome:?}: {took:?}");
+        let others = udm.sent().into_iter().filter(|(key, _)| *key != 0).count();
+        assert!(others < 15, "{outcome:?}: {others}");
+    }
 }
 
 /// The UDM that was down leaves the NRF: its UEs have none then, until there is another one.

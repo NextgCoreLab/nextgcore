@@ -203,7 +203,7 @@ struct Tries {
     /// These places know no UDM for it.
     no_udm: Option<Vec<Place>>,
     /// The last UDM that the SCP named as one that could not serve it, or the SCP when it named
-    /// none then.
+    /// none then. `None` again after an outcome other than [`Outcome::Busy`].
     behind_the_scp: Option<Place>,
 }
 
@@ -603,9 +603,12 @@ impl<K: Clone + Eq + Hash> State<K> {
         }
         self.sent.remove(&key);
         let again = self.again.remove(&key);
-        if outcome == Outcome::Later && self.open.contains_key(&key) {
-            self.refused.push(key);
-            return;
+        if outcome == Outcome::Later {
+            if let Some(tries) = self.open.get_mut(&key) {
+                tries.behind_the_scp = None;
+                self.refused.push(key);
+                return;
+            }
         }
         let served = self.served.entry(asked.clone()).or_default();
         let Some(tries) = self.open.get_mut(&key) else {
@@ -621,7 +624,7 @@ impl<K: Clone + Eq + Hash> State<K> {
             tries.count += 1;
         }
         tries.answered = Some((asked, *served));
-        (tries.unanswered, tries.no_udm) = (false, None);
+        (tries.unanswered, tries.no_udm, tries.behind_the_scp) = (false, None, None);
         let last = tries.count >= TRIES;
         if !failed && !nobody_was_asked {
             *served += 1;
