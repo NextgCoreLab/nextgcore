@@ -325,15 +325,23 @@ impl Conditions {
 static LAST_ID: OnceLock<AtomicU32> = OnceLock::new();
 /// The first one has at least so many before that of a restored session.
 const IDS_FREE: u32 = 1 << 24;
+/// So many random numbers are tried for that.
+const FIRST_ID_TRIES: usize = 1000;
 
 /// Where the Charging IDs begin, beside those of the restored sessions.
 fn first_id(restored: &[u32], mut random: impl FnMut() -> u32) -> u32 {
-    loop {
-        let first = random();
+    let mut first = 0;
+    for _ in 0..FIRST_ID_TRIES {
+        first = random();
         if restored.iter().all(|id| id.wrapping_sub(first) >= IDS_FREE) {
             return first;
         }
     }
+    // The restored ones leave no such gap: at least not one of them.
+    while restored.contains(&first) {
+        first = first.wrapping_add(1);
+    }
+    first
 }
 
 impl ChargingSession {
@@ -1379,6 +1387,20 @@ mod tests {
         // 90 comes to 100 soon, and the end of the numbers to 3.
         assert_eq!(first(&[100, 3]), 101);
         assert_eq!(first(&[]), 7);
+    }
+
+    /// Restored IDs all over the numbers leave no gap. The start of the SMF does not hang.
+    #[test]
+    fn the_first_charging_id_is_found_without_a_gap_2737() {
+        let mut restored: Vec<u32> = (0..512).map(|n| n * (IDS_FREE / 2)).collect();
+        restored.extend([1, 2]);
+        let mut tries = 0;
+        let first = first_id(&restored, || {
+            tries += 1;
+            assert!(tries <= FIRST_ID_TRIES, "it has an end");
+            0
+        });
+        assert_eq!((first, tries), (3, FIRST_ID_TRIES));
     }
 
     /// A key that is not counted any more is closed by itself, at once if it was the last one of

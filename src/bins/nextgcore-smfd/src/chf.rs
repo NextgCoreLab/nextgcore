@@ -283,7 +283,7 @@ impl Session {
         Subscriber {
             supi: self.supi.as_deref(),
             gpsi: self.gpsi.as_deref(),
-            routing_indicator: None,
+            ..Default::default()
         }
     }
 }

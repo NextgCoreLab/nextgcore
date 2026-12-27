@@ -145,7 +145,7 @@ After a restart the request without an answer goes out with `retransmissionIndic
 knows whether it was on its way when the SMF stopped.
 
 The Charging IDs of a run begin at a random number that has no ID of a restored session among the
-next 2^24.
+next 2^24. If 1000 tries find none, it is one that is not in use itself.
 
 ### Settings
 
