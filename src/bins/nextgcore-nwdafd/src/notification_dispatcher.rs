@@ -44,6 +44,7 @@ use crate::context::{
     NwdafContext, SNssai, SeenLevel,
 };
 use crate::reporting::Method;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -124,8 +125,18 @@ pub(crate) fn nrf_client(nrf_uri: &str) -> Option<SbiClient> {
     })
 }
 
+/// The client for the callback URI of a consumer: its scheme decides on TLS (#3265).
+pub(crate) fn callback_client(uri: &CallbackUri) -> SbiClient {
+    with_timeouts(uri.client_config())
+}
+
+/// The client for another NF at `host:port`, with the notification timeouts.
 pub(crate) fn notify_client(host: &str, port: u16) -> SbiClient {
-    let config = nextgcore_sbi::security::sbi_peer_client_config(host, port)
+    with_timeouts(nextgcore_sbi::security::sbi_peer_client_config(host, port))
+}
+
+fn with_timeouts(config: nextgcore_sbi::client::SbiClientConfig) -> SbiClient {
+    let config = config
         .with_connect_timeout(Duration::from_secs(NOTIFY_CONNECT_TIMEOUT_SECS))
         .with_request_timeout(Duration::from_secs(NOTIFY_REQUEST_TIMEOUT_SECS));
     SbiClient::new(config)
@@ -703,14 +714,17 @@ enum Outcome {
 async fn post_report(sub: &AnalyticsSubscription, body: &Value) -> Outcome {
     let uri = nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri);
     let id = &sub.subscription_id;
-    let Some((host, port, path)) = parse_notify_uri(&sub.notification_uri) else {
-        log::warn!("dispatch: invalid notificationUri '{uri}' for sub={id}");
-        return Outcome::Failed;
+    let to = match CallbackUri::new(&sub.notification_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!("dispatch: notificationUri '{uri}' for sub={id} is {why}");
+            return Outcome::Failed;
+        }
     };
-    match notify_client(&host, port)
+    match callback_client(&to)
         .notify_json(
             nextgcore_sbi::callback::Callback::NNWDAF_EVENTS,
-            &path,
+            to.path(),
             body,
         )
         .await
@@ -821,11 +835,11 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
             continue;
         };
 
-        let (host, port, path) = match parse_notify_uri(&sub.notif_uri) {
-            Some(t) => t,
-            None => {
+        let to = match CallbackUri::new(&sub.notif_uri) {
+            Ok(to) => to,
+            Err(why) => {
                 log::warn!(
-                    "dispatch: invalid ML-prov notifUri '{}' for sub={}",
+                    "dispatch: ML-prov notifUri '{}' for sub={} is {why}",
                     nextgcore_sbi::log_redact::redact_last_segment(&sub.notif_uri),
                     sub.subscription_id
                 );
@@ -833,11 +847,11 @@ pub(crate) async fn dispatch_ml_prov_notifications_as(
             }
         };
 
-        let client = notify_client(&host, port);
+        let client = callback_client(&to);
         match client
             .notify_json(
                 nextgcore_sbi::callback::Callback::NNWDAF_ML_MODEL_PROVISION,
-                &path,
+                to.path(),
                 &body,
             )
             .await
@@ -893,18 +907,21 @@ async fn notify_termination(
     cause: crate::context::TerminationCause,
 ) -> bool {
     let id = &sub.subscription_id;
-    let Some((host, port, path)) = parse_notify_uri(&sub.notification_uri) else {
-        log::warn!(
-            "dispatch: invalid notificationUri '{}' for terminating sub={id}",
-            nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri)
-        );
-        return true;
+    let to = match CallbackUri::new(&sub.notification_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!(
+                "dispatch: notificationUri '{}' for terminating sub={id} is {why}",
+                nextgcore_sbi::log_redact::redact_last_segment(&sub.notification_uri)
+            );
+            return true;
+        }
     };
     let body = build_termination_callback_body(sub, cause);
-    match notify_client(&host, port)
+    match callback_client(&to)
         .notify_json(
             nextgcore_sbi::callback::Callback::NNWDAF_EVENTS,
-            &path,
+            to.path(),
             &body,
         )
         .await

@@ -1358,6 +1358,10 @@ pub(crate) fn parse_events_subscription(
             ))
         }
     };
+    nextgcore_sbi::callback::CallbackUri::new(&notification_uri).map_err(|why| {
+        let detail = format!("notificationURI is {why}");
+        (detail, "MANDATORY_IE_INCORRECT")
+    })?;
 
     let event_array = match data.get("eventSubscriptions").and_then(|v| v.as_array()) {
         Some(arr) if !arr.is_empty() => arr,
@@ -2330,6 +2334,7 @@ mod tests {
     /// 503 `NF_CONGESTION` with Retry-After, for both kinds of subscription.
     #[test]
     fn a_full_subscription_store_is_answered_503() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let mut ctx = NwdafContext::new("nwdaf-2878".to_string());
         ctx.init(1);
         let events = as_consumer(
@@ -2370,6 +2375,7 @@ mod tests {
     /// dropped (the stored owner is `None`).
     #[tokio::test]
     async fn analytics_subscriptions_are_managed_by_their_creator_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let body = |uri: &str| {
             json!({
@@ -2558,6 +2564,7 @@ mod tests {
     /// owner assertion fails).
     #[tokio::test]
     async fn ml_provision_subscriptions_are_managed_by_their_creator_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let body =
             |uri: &str| json!({ "notifUri": uri, "mLEventSubscs": [{ "mLEvent": "NF_LOAD" }] });
@@ -2891,6 +2898,7 @@ mod tests {
     /// `LOAD_LEVEL_INFORMATION` does not — the exact opposite of the GET surface.
     #[tokio::test]
     async fn test_subscription_event_stays_a_nwdaf_event() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
 
         let create = |token: &str| {
@@ -3835,6 +3843,7 @@ mod tests {
     /// conformant consumer could never set it. Duration comes from `evtReq`.
     #[tokio::test]
     async fn test_duration_comes_from_evt_req_not_expiry_time() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
 
         // A bespoke expiryTime of 1 second must NOT shorten the subscription.
@@ -3893,6 +3902,7 @@ mod tests {
     /// alternative expressly so consumers can request newer analytics types.
     #[tokio::test]
     async fn test_unrecognised_event_fails_alone_not_the_subscription() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -3937,6 +3947,7 @@ mod tests {
     /// collector) rather than rejected as an invalid analytics type.
     #[tokio::test]
     async fn test_previously_missing_spec_token_is_accepted() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -3985,6 +3996,7 @@ mod tests {
     /// `FailureEventInfo`; partial grant, the subscription itself is accepted).
     #[tokio::test]
     async fn test_honesty_subscription_fail_event_reports() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -4023,6 +4035,7 @@ mod tests {
     /// (minItems 1 in the yaml — an empty array would be schema-invalid).
     #[tokio::test]
     async fn test_honesty_supported_only_subscription_has_no_fail_reports() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -4043,6 +4056,7 @@ mod tests {
     /// appear in failEventReports — with every event declared failed.
     #[tokio::test]
     async fn test_honesty_all_unsupported_still_201_all_failed() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -4069,6 +4083,7 @@ mod tests {
     /// G2-3: the PUT (update) response also declares unsupported events failed.
     #[tokio::test]
     async fn test_honesty_subscription_update_fail_event_reports() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let create = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -4123,6 +4138,7 @@ mod tests {
     /// `nfTypes` (TS 29.520 EventSubscription) for dispatcher-side filtering.
     #[tokio::test]
     async fn test_subscription_parses_nf_filters() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let create = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -4159,6 +4175,7 @@ mod tests {
     /// subscription, and a body echoing the standard field names.
     #[tokio::test]
     async fn test_subscription_create_conformant_201() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
 
         let req = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
@@ -4272,6 +4289,7 @@ mod tests {
     /// I), never the legacy lowercase spelling.
     #[tokio::test]
     async fn test_subscription_get_emits_notification_uri_casing() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
 
         let create = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
@@ -4324,6 +4342,7 @@ mod tests {
     /// §4.5.2.2.2), and only NF_LOAD is subscribed.
     #[test]
     fn an_unprovisioned_ml_event_is_a_fail_event_report() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let (ctx, req) = ml_prov_ctx_and_post(&["NF_LOAD", "UE_MOBILITY", "QOS_SUSTAINABILITY"]);
         let resp = handle_ml_prov_subscription_create_with_ctx(&ctx, &req);
         assert_eq!(resp.status, 201, "{:?}", resp.http.content);
@@ -4352,6 +4371,7 @@ mod tests {
     /// creates no subscription.
     #[test]
     fn no_provisioned_ml_event_is_500_unavailable_for_all_events() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let (ctx, req) = ml_prov_ctx_and_post(&["UE_MOBILITY", "QOS_SUSTAINABILITY"]);
         let resp = handle_ml_prov_subscription_create_with_ctx(&ctx, &req);
         assert_eq!(resp.status, 500);
@@ -4367,6 +4387,7 @@ mod tests {
     /// 500 for none, and a 500 leaves the subscription as it was.
     #[tokio::test]
     async fn an_ml_prov_update_reports_unprovisioned_events() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let post = |events: Value| {
             SbiRequest::post("/nnwdaf-mlmodelprovision/v1/subscriptions")
@@ -4413,6 +4434,7 @@ mod tests {
     /// the `NwdafMLModelProvSubsc` representation.
     #[tokio::test]
     async fn test_ml_prov_subscribe_201() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
 
         let req = SbiRequest::post("/nnwdaf-mlmodelprovision/v1/subscriptions")
@@ -4476,6 +4498,7 @@ mod tests {
     /// DELETE removes it (204) then 404s.
     #[tokio::test]
     async fn test_ml_prov_update_and_delete() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
 
         let create = SbiRequest::post("/nnwdaf-mlmodelprovision/v1/subscriptions")
@@ -4531,6 +4554,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_subscription_put_updates_and_404s() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let create = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -4594,6 +4618,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_nf_load_threshold_parsed_from_nf_load_level() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         let create = SbiRequest::post("/nnwdaf-eventssubscription/v1/subscriptions")
             .with_json_body(&json!({
@@ -4630,6 +4655,7 @@ mod tests {
     /// threshold and not dropped without notice; other events stay.
     #[tokio::test]
     async fn a_threshold_on_a_value_that_is_not_collected_fails_the_event() {
+        nextgcore_sbi::test_support::use_dev_profile();
         nwdaf_context_init("nwdaf-test".to_string(), 1024);
         for thresholds in [
             json!([{ "nfCpuUsage": 50 }]),

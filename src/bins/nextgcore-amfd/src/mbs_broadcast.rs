@@ -2235,11 +2235,14 @@ pub(crate) async fn send_callback(
 ) -> Option<nextgcore_sbi::message::SbiResponse> {
     use nextgcore_sbi::message::SbiPart;
     let redacted = nextgcore_sbi::log_redact::redact_last_segment(callback_uri);
-    let Some((host, port, path)) = crate::namf_server::parse_http_uri(callback_uri) else {
-        log::warn!("{what}: invalid notifyUri {redacted}");
-        return None;
+    let to = match nextgcore_sbi::callback::CallbackUri::new(callback_uri) {
+        Ok(to) => to,
+        Err(why) => {
+            log::warn!("{what}: invalid notifyUri {redacted}: {why}");
+            return None;
+        }
     };
-    let mut request = match callback.request(&path).with_json_body(body) {
+    let mut request = match callback.request(to.path()).with_json_body(body) {
         Ok(r) => r,
         Err(e) => {
             log::warn!("{what}: body build failed: {e}");
@@ -2253,7 +2256,7 @@ pub(crate) async fn send_callback(
             bytes::Bytes::copy_from_slice(data),
         ));
     }
-    match crate::namf_server::notify_client(&host, port)
+    match crate::namf_server::notify_client(&to)
         .send_request(request)
         .await
     {

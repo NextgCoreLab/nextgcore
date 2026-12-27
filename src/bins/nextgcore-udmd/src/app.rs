@@ -14,6 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
@@ -2943,6 +2944,11 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         }
     }
 
+    if let Some(Err(why)) = callback_reference.as_deref().map(CallbackUri::new) {
+        let detail = format!("callbackReference is {why}");
+        return send_bad_request(&detail, Some("MANDATORY_IE_INCORRECT"));
+    }
+
     let monitored_resource_uris = match supported_uris(supi, monitored_resource_uris) {
         Ok(uris) => uris,
         Err(refused) => return *refused,
@@ -3498,6 +3504,10 @@ pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> Sbi
             )
         }
     };
+    if let Err(why) = CallbackUri::new(&callback_reference) {
+        let detail = format!("callbackReference is {why}");
+        return send_bad_request(&detail, Some("MANDATORY_IE_INCORRECT"));
+    }
     // #1438: monitoringConfigurations (M, 1..N, TS 29.503 §6.4.6.2.2) and each
     // configuration's eventType (M, §6.4.6.2.3) decide which events this
     // subscriber is sent; one check for both, shared with PATCH.
@@ -3824,6 +3834,10 @@ pub async fn handle_ee_modify(
     // The callbackReference is cached alongside the raw body, so a patch that
     // changes it must update both or the next notification goes to the old URI.
     if let Some(cb) = stored.get("callbackReference").and_then(|v| v.as_str()) {
+        if let (true, Err(why)) = (cb != sub.callback_reference, CallbackUri::new(cb)) {
+            let detail = format!("callbackReference is {why}");
+            return send_bad_request(&detail, Some("MANDATORY_IE_INCORRECT"));
+        }
         sub.callback_reference = cb.to_string();
     }
     // #1438: the monitored event types are cached too, so a patched
@@ -6637,6 +6651,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state (current-thread test)
     async fn test_sdm_subscribe_persists_and_unsubscribe_is_idempotent() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
         // Serialize on udmd's global-context/UDR-env guard: this test re-inits
         // the process-global UDM context and/or sets UDR_SBI_* env vars, which
@@ -6813,6 +6828,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state (current-thread test)
     async fn test_ee_subscribe_persists_and_unsubscribe_404_then_204() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
         // Serialize on udmd's global-context/UDR-env guard: this test re-inits
         // the process-global UDM context and/or sets UDR_SBI_* env vars, which
@@ -7352,6 +7368,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize process-global UDM state (context, UDM_NOTIFY_DISABLE, SBI profile)
     async fn sdm_subscribe_refuses_a_subscription_missing_a_mandatory_ie() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
@@ -7647,6 +7664,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize process-global UDM state (context, UDM_NOTIFY_DISABLE, SBI profile)
     async fn ee_modify_applies_the_patch_and_the_change_is_readable_back() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
@@ -8169,6 +8187,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn an_event_that_is_not_reported_is_not_subscribed() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
@@ -8246,6 +8265,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn what_a_location_subscription_can_ask_for_3023() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8376,6 +8396,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn ee_subscriptions_are_limited() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
@@ -11433,6 +11454,10 @@ mod shipped_config_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "callback_uri_tests.rs"]
+mod callback_uri_tests;
+
 /// #1865: an SDM or EE subscription is managed only by the consumer that
 /// created it, and only under the SUPI / ueIdentity it was created for. Every
 /// request goes through the real router.
@@ -11475,6 +11500,7 @@ mod subscription_owner_tests_1865 {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
     async fn an_ee_subscription_is_managed_by_its_creator_under_its_own_ue_only_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
@@ -11561,6 +11587,7 @@ mod subscription_owner_tests_1865 {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
     async fn an_sdm_subscription_is_cancelled_by_its_creator_under_its_own_supi_only_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()

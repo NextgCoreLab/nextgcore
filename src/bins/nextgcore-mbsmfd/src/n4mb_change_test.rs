@@ -810,6 +810,7 @@ async fn accepted(request: SbiRequest) -> (u16, Vec<String>, Value) {
 /// another consumer it is an event that this MB-SMF does not report.
 #[tokio::test]
 async fn the_security_context_is_an_event_for_an_smf() {
+    nextgcore_sbi::test_support::use_dev_profile();
     const SMF: &str = "aaaaaaaa-3109-4000-8000-0000000000a2";
     const AF: &str = "aaaaaaaa-3109-4000-8000-0000000000a3";
     const UNKNOWN: &str = "aaaaaaaa-3109-4000-8000-0000000000a4";

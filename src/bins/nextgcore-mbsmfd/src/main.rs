@@ -5474,6 +5474,7 @@ mod tests {
     // Subscribe → 201 + Location; unsubscribe → 204; double-delete → 404.
     #[tokio::test]
     async fn test_router_status_subscribe_and_unsubscribe() {
+        nextgcore_sbi::test_support::use_dev_profile();
         subscribed_session();
         let body = r#"{"subscription":{"mbsSessionId":{"tmgi":{"mbsServiceId":"3112ee","plmnId":{"mcc":"001","mnc":"01"}}},"eventList":[{"eventType":"BROADCAST_DELIVERY_STATUS"}],"notifyUri":"http://nef:9000/notify"}}"#;
         let rsp = mbsmf_sbi_request_handler(
@@ -5506,6 +5507,7 @@ mod tests {
     // PATCH updates an existing Status subscription; PATCH on unknown ID → 404.
     #[tokio::test]
     async fn test_router_status_subscribe_update() {
+        nextgcore_sbi::test_support::use_dev_profile();
         subscribed_session();
         let create_body = r#"{"subscription":{"mbsSessionId":{"tmgi":{"mbsServiceId":"3112ee","plmnId":{"mcc":"001","mnc":"01"}}},"eventList":[{"eventType":"BROADCAST_DELIVERY_STATUS"}],"notifyUri":"http://nef/cb","notifyCorrelationId":"corr-orig"}}"#;
         let rsp = mbsmf_sbi_request_handler(
@@ -5548,6 +5550,7 @@ mod tests {
     // ContextStatus subscribe → 201 + Location; unsubscribe → 204.
     #[tokio::test]
     async fn test_router_ctx_status_subscribe_and_unsubscribe() {
+        nextgcore_sbi::test_support::use_dev_profile();
         subscribed_session();
         let body = r#"{"subscription":{"nfcInstanceId":"smf-1","mbsSessionId":{"tmgi":{"mbsServiceId":"3112ee","plmnId":{"mcc":"001","mnc":"01"}}},"eventList":[{"eventType":"SESSION_RELEASE"}],"notifyUri":"http://smf:8080/ctx-notify"}}"#;
         let rsp = mbsmf_sbi_request_handler(
@@ -5783,6 +5786,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_router_release_fires_notify_path() {
+        nextgcore_sbi::test_support::use_dev_profile();
         subscribed_session();
 
         // Create a session.
@@ -6650,11 +6654,13 @@ mod subscription_owner_tests_1865 {
 
     #[tokio::test]
     async fn only_the_subscriber_manages_a_status_subscription_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         only_the_subscriber_manages(status_kind("own-status-1865")).await;
     }
 
     #[tokio::test]
     async fn only_the_subscriber_manages_a_context_status_subscription_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         only_the_subscriber_manages(ctx_kind("own-ctx-1865")).await;
     }
 

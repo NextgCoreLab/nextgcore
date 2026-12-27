@@ -185,6 +185,7 @@ async fn the_sessions_that_exist_are_reported_at_once_2719() {
 /// subscription to one UE is not sampled.
 #[test]
 fn the_sampling_ratio_picks_a_fixed_part_of_the_ues_2719() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let parse = |id: &str, more| {
         event_exposure::parse_subscription(&document(9, "x", more), id.to_string()).unwrap()
     };
@@ -210,6 +211,7 @@ fn the_sampling_ratio_picks_a_fixed_part_of_the_ues_2719() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn an_unusable_option_is_refused_2719() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let _g = event_exposure::lock_store();
     event_exposure::clear_for_test();
     for more in [
@@ -232,6 +234,7 @@ async fn an_unusable_option_is_refused_2719() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn the_number_of_subscriptions_is_limited_2719() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let _g = event_exposure::lock_store();
     event_exposure::clear_for_test();
     let made = document(9, "x", serde_json::json!({"expiry": in_seconds(DAY)}));

@@ -44,6 +44,7 @@ fn registrations_need_a_model_id_and_one_consumer_identifier() {
 
 #[test]
 fn subscriptions_need_model_ids_a_uri_and_a_correlation_id() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let ok = json!({
         "modelIds": [1, 2], "notificationUri": "http://m:1/cb", "notifCorrId": "c",
         "accuThreshold": 70, "eventReportReq": { "notifMethod": "PERIODIC", "repPeriod": 5 }
@@ -534,6 +535,7 @@ async fn no_retrain_detects_the_drop_but_requests_nothing() {
 /// what is not one.
 #[test]
 fn notify_bodies() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let sub = parse_subscription(&json!({
         "modelIds": [9], "notificationUri": "http://m:1/cb", "notifCorrId": "reg-1", "accuThreshold": 70
     }))
@@ -603,6 +605,7 @@ fn cause(r: &SbiResponse) -> Option<String> {
 /// be reused.
 #[test]
 fn the_anlf_subscription_map_is_capped() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let m = leak(
         Monitor::new("retrain", Role::Anlf, "http://a", "a", "http://n")
             .with_limits(8, NOTIFY_BUDGET),
@@ -1455,6 +1458,7 @@ async fn mtlf_registrations_are_deregistered_only_by_their_owner_1937() {
 /// recorded at Subscribe ("bound to the subscribing MTLF").
 #[test]
 fn anlf_subscriptions_are_managed_only_by_their_mtlf_1937() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let ctx = context("anlf-1937");
     let m = leak(Monitor::new(
         "retrain",
@@ -1549,6 +1553,7 @@ fn anlf_subscriptions_are_managed_only_by_their_mtlf_1937() {
 /// ("frozen under production", "refused under production").
 #[tokio::test]
 async fn ownerless_records_are_frozen_under_production_1937() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let (mtlf, ctx, model) = mtlf_1937();
     let anlf = leak(Monitor::new(
         "retrain",
@@ -1697,6 +1702,7 @@ fn json_of(r: &SbiResponse) -> Value {
 /// update answers the updated resource").
 #[test]
 fn anlf_subscribe_replays_a_retransmitted_create_2048() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let ctx = context("anlf-2048");
     let m = leak(
         Monitor::new("retrain", Role::Anlf, "http://a", "anlf-2048", "http://n")
@@ -1889,6 +1895,7 @@ fn anlf_subscribe_replays_a_retransmitted_create_2048() {
 /// REVERT-VERIFIED: the replay lookup skipped ("one subscription").
 #[test]
 fn concurrent_retransmissions_make_one_subscription_2048() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let m = leak(Monitor::new(
         "retrain",
         Role::Anlf,
