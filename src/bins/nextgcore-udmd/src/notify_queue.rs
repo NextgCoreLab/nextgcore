@@ -140,6 +140,11 @@ async fn post(n: &Notification) -> Result<u16, String> {
 async fn deliver(n: &Notification) -> bool {
     let what = &n.what;
     let target = nextgcore_sbi::log_redact::redact_last_segment(&n.callback);
+    // #3638: no later try can reach it either.
+    if !crate::sbi_path::is_callback_uri(&n.callback) {
+        log::warn!("{what} not sent: the callback {target:?} is not an absolute http(s) URI");
+        return false;
+    }
     let tries = match n.wanted {
         Wanted::NotServedBy(..) | Wanted::SessionNotRegisteredHere(_) => TRIES,
         _ => 1,
@@ -194,10 +199,16 @@ async fn is_wanted(n: &Notification, attempt: u32) -> Option<bool> {
     }
 }
 
-/// Tests: wait until nothing is queued or being sent for `supi`.
+/// Tests: wait until nothing is queued or being sent for `supi`, for at most 30 s. A test
+/// that waits longer has a notification that is tried again and again.
 #[cfg(test)]
 pub(crate) async fn wait_idle(supi: &str) {
+    let end = std::time::Instant::now() + Duration::from_secs(30);
     while with_queues(|q| q.waiting.keys().any(|(of, _)| of == supi)) {
+        assert!(
+            std::time::Instant::now() < end,
+            "after 30 s there is still a notification for the UE"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -400,6 +411,29 @@ mod tests {
         assert_eq!(nextgcore_core::test_log::captured("tok-2776").len(), 0);
         std::env::remove_var("UDR_SBI_ADDR");
         std::env::remove_var("UDR_SBI_PORT");
+    }
+
+    /// #3638: it is given up at once, before the UDR is asked.
+    #[tokio::test]
+    async fn a_callback_that_cannot_be_used_is_not_tried_again_3638() {
+        let supi = "imsi-001010000027766";
+        let limit = Duration::from_secs(5);
+        for callback in [
+            "",
+            "/dereg",
+            "ftp://smf.example.org/x",
+            "http:///x",
+            "http://h:x/",
+        ] {
+            for gone in [
+                Wanted::SessionNotRegisteredHere("5".to_string()),
+                Wanted::NotServedBy("amf-old".to_string(), UecmAccess::ThreeGpp),
+            ] {
+                let told = send(to(supi, callback, 1, gone));
+                let told = tokio::time::timeout(limit, told).await;
+                assert_eq!(told, Ok(Ok(false)), "{callback:?}");
+            }
+        }
     }
 
     /// #2777: an SMF that is busy is told again, unless it registered the session again
