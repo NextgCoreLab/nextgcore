@@ -4938,8 +4938,8 @@ pub(crate) fn fire_reported_presence(
             continue;
         }
         // Only areas whose verdict CHANGED go in this notification (§5.3.1
-        // `:4895-4897`). Recording happens here, before the spawn, so the gate is
-        // applied once per (UE, area) even though delivery is asynchronous.
+        // `:4895-4897`). Recording happens here, before the report is queued, so
+        // the gate is applied once per (UE, area) even though delivery is asynchronous.
         let mut changed_areas = Vec::new();
         {
             let Ok(guard) = ctx.read() else { continue };

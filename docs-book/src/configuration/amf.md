@@ -84,6 +84,8 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `time.t3502.value` | u64 (seconds) | none | Parsed and stored, but not yet signalled to the UE. |
 | `emergency.allow_unauthenticated` | bool | **`true`** | Whether an EMERGENCY registration the network could not authenticate (e.g. the AUSF is unreachable) proceeds as an unauthenticated, emergency-only registration, or is refused. **This is a regulatory setting** — see [Unauthenticated emergency service](#unauthenticated-emergency-service) below. `AMF_EMERGENCY_ALLOW_UNAUTHENTICATED` overrides it. |
 | `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. The same for registrations that go on at another AMF. See [Handover between AMFs](#handover-between-amfs-2823) and [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
+| `ask_nssf` | `when-needed` or `always` | `when-needed` | When the AMF asks the NSSF about the slices of a UE. Another value stops the start. See [What the NSSF says about the slices](#what-the-nssf-says-about-the-slices-3393). |
+| `slice_group_priority` | list of `{ nsag_id, priority }` | empty list | The priority of the slice groups (NSAG), both from 0 to 255 and 0 the highest priority. A value out of this range and an `nsag_id` named twice stop the start. |
 | `emergency.s_nssai` | `{ sst, sd }` | the default S-NSSAI | The S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501 §5.16.4.1). An unauthenticated emergency registration has no Allowed NSSAI, and its NAS Registration Accept carries none (TS 23.502 §4.12.2.3). The NGAP Initial Context Setup Request and Handover Request still need one (TS 38.413, mandatory, 1 to 8 entries), so they name this S-NSSAI (#2033). Without that, the Accept never reached the UE. When unset, the first configured `plmn_support` S-NSSAI is used, else SST 1. Under the production SBI profile, startup logs a warning naming the fallback (#2041). The key is not required: an AMF that offers no emergency service still starts. SST 0 **fails startup**. Emergency requests also go to the SMF on this S-NSSAI (#2041). |
 | `paging.strategy` | `registration-area`, `recommended-first` or `nwdaf-mobility` | `registration-area` | Which gNBs a CM-IDLE UE is paged on (#1442, nextgsim#464). `registration-area` pages every gNB serving the UE's registration area on every attempt. `recommended-first` first pages the gNBs the RAN recommended at the UE's last release. `nwdaf-mobility` first pages the gNB of the cell the NWDAF predicts and the gNB of the UE's last known cell. See [Paging strategy](#paging-strategy). Any other value fails startup. Read at startup only: a change needs a restart. |
 | `udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm) | How fast the UEs are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
@@ -213,12 +215,32 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 
 The subscription can put S-NSSAIs into groups (NSSRG, `subscribedNsSrgList` of the `additionalSnssaiData` in the am-data). Then the S-NSSAIs of the Allowed NSSAI have at least one group in common (TS 23.501 §5.15.12.1). The order in the UE's request decides which ones. One that does not fit is in no rejected list, since the UE can have it without the others.
 
-The Registration Accept has a new Configured NSSAI in two cases:
+The Registration Accept has a new Configured NSSAI in three cases:
 
 - the NSSF was asked, because the UE requested a subscribed S-NSSAI that this AMF does not serve, and it answered with a `configuredNssai`;
+- the UE had [slice groups for cell reselection](#what-the-nssf-says-about-the-slices-3393) and has none now;
 - the requested S-NSSAIs have no group in common. The AMF then makes it from the subscription. It does not when the UE does not support the groups and the UDM sends `suppressNssrgInd`: this UE has every S-NSSAI on purpose.
 
 A UE that supports the groups (5GMM capability, NSSRG bit) gets every S-NSSAI and the groups of each. Another UE gets the default S-NSSAIs and those with all groups of the default ones, or every one when the UDM sends `suppressNssrgInd`. On the radio interface a group is a number from 0 to 255 (TS 24.501 §9.11.3.82), so **write the groups in the subscription as decimal numbers**. With another name the AMF still applies the group, but cannot tell it to the UE: it logs a warning, and configures the UE as one without support.
+
+## What the NSSF says about the slices (#3393)
+
+By default (`ask_nssf: when-needed`) the AMF asks the NSSF only when a UE requests a subscribed S-NSSAI that this AMF does not serve. For most UEs it never asks, so **slice groups need `ask_nssf: always` to reach most UEs**. With `always` it asks
+
+- at each initial registration, except one for emergency services;
+- at a mobility registration update in another tracking area than the last answer was for. When the update asks for no other slices, the slices of the UE stay as they are.
+
+This costs one more request each time. Without an answer within 2 s the registration goes on as with `when-needed`, and the UE keeps the slice groups that it has. The AMF asks again at the next mobility registration update.
+
+An answer has the same effect on the Allowed NSSAI in both cases. When the NSSF allows at least one of the S-NSSAIs that the AMF selected, the ones that it does not allow are left out. When it allows none of them, the selection of the AMF stands. So with `always` the NSSF has to know the slices of all AMFs.
+
+**Slice groups (NSAG, TS 23.501 §5.15.14).** A UE that supports them (5GMM capability, NSAG bit) gets the `nsagInfos` of the NSSF in the Registration Accept. It uses them for cell reselection and random access.
+
+- A UE is told its groups in an initial registration, when they change, and with each new Configured NSSAI, which would delete them otherwise. When it has none any more, it gets its Configured NSSAI again without groups.
+- `slice_group_priority` gives the priorities. A group that it does not name has 255, the lowest one, so that the named ones go first.
+- At most 32 groups fit, and 4 of them with tracking areas. The groups with the lowest priority are left out, with a warning.
+- A `taiRangeList` cannot be told to a UE. It gets the tracking area it is in instead.
+- A change at the NSSF reaches a UE with its next question, not at once.
 
 ## Network Slice Admission Control (#1876)
 

@@ -73,6 +73,13 @@ fn seed_registered_ue(
     ue.amf_ue.am_data = Some(serde_json::json!({
         "subscribedUeAmbr": { "uplink": "1 Mbps", "downlink": "2 Mbps" },
     }));
+    let infos = serde_json::json!({ "nsagIds": [7], "snssaiList": [{ "sst": 1 }] });
+    ue.amf_ue.gmm_capability.nsag = true;
+    ue.amf_ue.slice_information = Some(crate::slice_information::SliceInformation::of(
+        &ue.amf_ue,
+        &[infos],
+        &[SNssai { sst: 1, sd: None }],
+    ));
     ue.amf_ue.smf_select_data = Some(Box::new(serde_json::json!({
         "subscribedSnssaiInfos": { "01": { "dnnInfos": [{ "dnn": "xr" }] } },
     })));
@@ -270,6 +277,8 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     assert_eq!(a.am_data, b.am_data);
     assert!(b.smf_select_data.is_some());
     assert_eq!(a.smf_select_data, b.smf_select_data);
+    assert!(crate::slice_information::has_groups(b));
+    assert_eq!(a.slice_information, b.slice_information);
     assert_eq!(
         after.sm_context_refs.get(&(new_id, 5)).map(String::as_str),
         Some("ref-686-a")
@@ -1843,6 +1852,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         sdm_notify_token: None,
         am_data: None,
         smf_select_data: None,
+        slice_information: None,
         policy_association: Default::default(),
         ue_policy_association: Default::default(),
         security: super::super::ue_context_store::StoredSecurity {

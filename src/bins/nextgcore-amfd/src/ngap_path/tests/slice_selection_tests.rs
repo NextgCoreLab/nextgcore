@@ -184,6 +184,17 @@ impl Drop for NssfEnv {
 /// The slices this AMF serves while held, under `CONTEXT_GUARD`.
 pub(super) struct Serves(Vec<crate::context::PlmnSupport>);
 
+tokio::task_local! {
+    /// `amf.ask_nssf` is `always` in here. For an [`update`], what its NSSF answers, 503 with
+    /// none, and what the UE has from it before.
+    static ALWAYS_ASKED: UpdateNssf;
+}
+
+type UpdateNssf = (
+    Option<serde_json::Value>,
+    Option<Box<crate::slice_information::SliceInformation>>,
+);
+
 impl Serves {
     pub(super) fn set(slices: &[SNssai]) -> Self {
         let ctx = crate::context::amf_self();
@@ -194,6 +205,7 @@ impl Serves {
             s_nssai: slices.to_vec(),
         }];
         ctx.num_of_plmn_support = 1;
+        ctx.always_ask_nssf = ALWAYS_ASKED.try_with(|_| ()).is_ok();
         Self(std::mem::replace(&mut ctx.plmn_support, ours))
     }
 }
@@ -203,6 +215,7 @@ impl Drop for Serves {
         let ctx = crate::context::amf_self();
         let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
         ctx.plmn_support = std::mem::take(&mut self.0);
+        ctx.always_ask_nssf = false;
         ctx.num_of_plmn_support = ctx.plmn_support.len();
     }
 }
@@ -573,6 +586,7 @@ pub(super) struct Updated {
     pub(super) sent: Vec<Sent>,
     pub(super) pdus: Vec<Vec<u8>>,
     pub(super) allowed: Vec<SNssai>,
+    information: Option<Box<crate::slice_information::SliceInformation>>,
     /// The sessions the UE still has, of PSI 1 and 2.
     pub(super) sessions: Vec<u8>,
     selections: usize,
@@ -632,7 +646,8 @@ pub(super) async fn update(
     before: Before,
 ) -> Updated {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
-    let (_nf, port, asked) = stand_in(nssai.clone(), None).await;
+    let (nssf, held) = ALWAYS_ASKED.try_with(Clone::clone).unwrap_or_default();
+    let (_nf, port, asked) = stand_in(nssai.clone(), nssf).await;
     let _env = super::SmfEnvGuard::acquire(port).await;
     let (_pcf, _nssf) = (PcfEnv::set(port), NssfEnv::set(port));
     crate::context::amf_context_init(64, 1024, 4096);
@@ -649,6 +664,7 @@ pub(super) async fn update(
         state.amf_ue.allowed_nssai = vec![s(1)];
         state.amf_ue.nr_tai.plmn_id = PlmnId::new("001", "01");
         state.amf_ue.nr_tai.tac = 1;
+        state.amf_ue.slice_information = held.clone();
         state.amf_ue.am_data = (!before.no_am_data).then(|| am_data_of(&nssai));
     });
     hold_session(&mut server, id, 1, &format!("one-{id}"), port);
@@ -677,10 +693,13 @@ pub(super) async fn update(
         .map(|(_, p)| p)
         .collect();
     let sessions = (1..=2).filter(|p| holds_session(&server, id, *p)).collect();
-    let allowed = server
+    let (allowed, information) = server
         .ue_auth_state
         .get(id)
-        .map(|state| state.amf_ue.allowed_nssai.clone())
+        .map(|state| {
+            let ue = &state.amf_ue;
+            (ue.allowed_nssai.clone(), ue.slice_information.clone())
+        })
         .unwrap_or_default();
     server.forget_ue(id);
     super::handler_tests::forget_amf_sessions(id);
@@ -699,6 +718,7 @@ pub(super) async fn update(
         sent,
         pdus,
         allowed,
+        information,
         sessions,
         selections: asked.selections.len(),
         released: asked.released.clone(),
@@ -1419,4 +1439,201 @@ async fn an_update_allows_slices_of_one_group() {
     let accept = registration_accept_of(got.accept());
     assert_eq!(accept.configured_nssai, None);
     assert_eq!(accept.nssrg_information, None);
+}
+
+/// The NSSF's answer: SST 1 is allowed, SST 1 and 3 are configured, and `nsag` are the groups.
+fn nssf_with(nsag: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "allowedNssaiList": [{
+            "allowedSnssaiList": [{ "allowedSnssai": { "sst": 1 } }],
+            "accessType": "3GPP_ACCESS",
+        }],
+        "configuredNssai": [
+            { "configuredSnssai": { "sst": 1 } },
+            { "configuredSnssai": { "sst": 3 } },
+        ],
+        "nsagInfos": nsag,
+    })
+}
+
+fn nsag_7() -> serde_json::Value {
+    serde_json::json!([{ "nsagIds": [7], "snssaiList": [{ "sst": 1 }] }])
+}
+
+/// The IE for [`nsag_7`].
+const NSAG_7: [u8; 9] = [0x7C, 0, 6, 5, 7, 2, 1, 1, 255];
+
+/// What a UE in TAC `tac` with SST 1 has of [`nsag_7`].
+fn held_in(tac: u32) -> Option<Box<crate::slice_information::SliceInformation>> {
+    let mut ue = crate::context::AmfUe::default();
+    ue.gmm_capability.nsag = true;
+    ue.nr_tai = crate::context::Tai5gs {
+        plmn_id: PlmnId::new("001", "01"),
+        tac,
+    };
+    let infos = nsag_7();
+    let infos = infos.as_array().expect("a list");
+    Some(crate::slice_information::SliceInformation::of(
+        &ue,
+        infos,
+        &[s(1)],
+    ))
+}
+
+/// **#3393, TS 23.501 §5.15.14.** The groups of an answer that the AMF needs for the slices go
+/// to a UE that supports them, behind all other IEs. The NSSF is told that it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_slice_groups_of_the_nssf_go_to_the_ue() {
+    for (n, knows) in [(0, true), (1, false)] {
+        let requested = [s(1), s(3)];
+        let answer = Some(nssf_with(nsag_7()));
+        let (_, sent, selections) = first_registration(
+            7_339_300 + n,
+            &requested,
+            grouped_subscription(),
+            answer,
+            |ue| ue.gmm_capability.nsag = knows,
+        )
+        .await;
+        let info = &selections[0]["slice-info-request-for-registration"];
+        let said = knows.then_some(&serde_json::Value::Bool(true));
+        assert_eq!(info.get("nsagSupported"), said, "case {n}");
+        assert_eq!(sent.ends_with(&NSAG_7), knows, "case {n}: {sent:02x?}");
+        assert_eq!(has(&sent, &NSAG_7), knows, "case {n}: {sent:02x?}");
+        let accept = registration_accept_of_plain(&sent);
+        assert!(accept.configured_nssai.is_some(), "case {n}");
+    }
+}
+
+/// **#3393.** `amf.ask_nssf`: with `always` the NSSF is asked for a registration whose slices
+/// are all served here, and with `when-needed` not. The Configured NSSAI goes only to a UE that
+/// has groups to delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nssf_is_asked_always_when_it_is_set() {
+    const ONE: [SNssai; 1] = [SNssai { sst: 1, sd: None }];
+    let run = |id: u64, answer: Option<serde_json::Value>, held: bool| {
+        first_registration(id, &ONE, subscription(), answer, move |ue| {
+            ue.gmm_capability.nsag = true;
+            ue.slice_information = held.then(|| held_in(1)).flatten();
+        })
+    };
+    let (allowed, sent, selections) = run(7_339_310, Some(nssf_with(nsag_7())), false).await;
+    assert_eq!((allowed, selections.len()), (Some(vec![s(1)]), 0));
+    assert!(!has(&sent, &NSAG_7));
+
+    let none = serde_json::json!([]);
+    for (id, answer, held, groups, configured) in [
+        (7_339_311, Some(nssf_with(nsag_7())), false, true, false),
+        (
+            7_339_312,
+            Some(nssf_with(none.clone())),
+            false,
+            false,
+            false,
+        ),
+        // It had groups, and has none now.
+        (7_339_313, Some(nssf_with(none)), true, false, true),
+        // No answer: that is not "no groups".
+        (7_339_314, None, true, true, false),
+        (7_339_315, None, false, false, false),
+    ] {
+        let case = run(id, answer, held);
+        let (allowed, sent, selections) = ALWAYS_ASKED.scope((None, None), case).await;
+        assert_eq!((allowed, selections.len()), (Some(vec![s(1)]), 1), "{id}");
+        assert_eq!(has(&sent, &NSAG_7), groups, "{id}: {sent:02x?}");
+        let accept = registration_accept_of_plain(&sent);
+        assert_eq!(accept.configured_nssai.is_some(), configured, "{id}");
+    }
+}
+
+/// **#3393.** An answer that was not needed is applied to the slices as one that was: a slice
+/// that the NSSF leaves out is not allowed, when it allows another one of the UE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_that_was_not_needed_counts_for_the_slices() {
+    for (id, allowed_there, wanted) in [
+        (7_339_320, serde_json::json!({ "sst": 1 }), vec![s(1)]),
+        // None of the UE's slices: the selection of the AMF stands.
+        (7_339_321, serde_json::json!({ "sst": 9 }), vec![s(1), S2A]),
+    ] {
+        let mut answer = nssf_with(serde_json::json!([]));
+        answer["allowedNssaiList"][0]["allowedSnssaiList"][0]["allowedSnssai"] = allowed_there;
+        let requested = [s(1), S2A];
+        let run = first_registration(id, &requested, subscription(), Some(answer), |_| ());
+        let (allowed, sent, selections) = ALWAYS_ASKED.scope((None, None), run).await;
+        assert_eq!((allowed, selections.len()), (Some(wanted), 1));
+        assert_eq!(registration_accept_of_plain(&sent).rejected_nssai, None);
+    }
+}
+
+/// An emergency registration does not wait for the NSSF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emergency_registration_asks_no_nssf() {
+    let emergency = crate::gmm_build::registration_type::EMERGENCY;
+    let answer = Some(nssf_with(nsag_7()));
+    let requested = [s(1)];
+    let run = register_as(emergency, 7_339_325, &requested, subscription(), answer);
+    let (allowed, _, selections) = ALWAYS_ASKED.scope((None, None), run).await;
+    assert_eq!((allowed, selections.len()), (Some(vec![s(1)]), 0));
+}
+
+/// **#3393.** A registration update that asks for no other slices: with `always` the NSSF is
+/// asked in a new tracking area only, and the slices and the session of the UE stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_in_a_new_tracking_area_asks_the_nssf() {
+    let request = || {
+        let mut request = update_request(MOBILITY, None, None, None);
+        request.extend([0x10, 5, 0, 0, 0, 0, 0x20]);
+        request
+    };
+    let other = serde_json::json!([{ "nsagIds": [8], "snssaiList": [{ "sst": 1 }] }]);
+    let none = serde_json::json!([]);
+    let nsag_8 = {
+        let mut ie = NSAG_7;
+        ie[4] = 8;
+        ie
+    };
+    // The answer, the area of the last one, the requests, the groups and a Configured NSSAI.
+    for (n, answer, held, asked, groups, configured) in [
+        (0, Some(nssf_with(nsag_7())), None, 1, Some(NSAG_7), false),
+        (
+            1,
+            Some(nssf_with(other.clone())),
+            held_in(2),
+            1,
+            Some(nsag_8),
+            false,
+        ),
+        // It has them already.
+        (2, Some(nssf_with(nsag_7())), held_in(2), 1, None, false),
+        (3, Some(nssf_with(none)), held_in(2), 1, None, true),
+        // The same tracking area.
+        (4, Some(nssf_with(other)), held_in(1), 0, None, false),
+        // No answer.
+        (5, None, held_in(2), 1, None, false),
+    ] {
+        let run = update(7_339_330 + n, request(), subscription(), Before::default());
+        let got = ALWAYS_ASKED.scope((answer, held), run).await;
+        assert_eq!(got.selections, asked, "case {n}");
+        assert_eq!(
+            (got.allowed.as_slice(), &got.sessions[..]),
+            (&[s(1)][..], &[1][..])
+        );
+        let told = got.pdus.iter().find_map(|p| {
+            let at = p.windows(3).position(|w| w == [0x7C, 0, 6])?;
+            p.get(at..at + 9).map(<[u8]>::to_vec)
+        });
+        assert_eq!(told, groups.map(|g| g.to_vec()), "case {n}");
+        let accept = registration_accept_of(got.accept());
+        assert_eq!(accept.configured_nssai.is_some(), configured, "case {n}");
+        match n {
+            // Told, and not to be told again.
+            0 | 2 => assert_eq!(got.information, held_in(1), "case {n}"),
+            // Asked again at the next update.
+            5 => assert_eq!(got.information, held_in(2)),
+            _ => {}
+        }
+    }
+    // Without the setting nothing is asked.
+    let got = update(7_339_336, request(), subscription(), Before::default()).await;
+    assert_eq!(got.selections, 0);
 }

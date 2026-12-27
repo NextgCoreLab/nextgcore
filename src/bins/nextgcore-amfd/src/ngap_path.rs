@@ -7403,7 +7403,9 @@ impl NgapServer {
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 if accept_under_current_context {
                     // It can ask for other slices (TS 24.501 §5.5.1.3.2).
-                    if self.begin_slice_selection(amf_ue_ngap_id, &req.requested_nssai) {
+                    if self.begin_slice_selection(amf_ue_ngap_id, &req.requested_nssai)
+                        || self.begin_slice_information(amf_ue_ngap_id)
+                    {
                         return Ok(());
                     }
                     log::info!(
@@ -10165,6 +10167,11 @@ impl NgapServer {
         }
         let configured = state.amf_ue.configured_nssai.as_ref();
         let nssrg_ie = configured.and_then(|c| c.nssrg_ie());
+        let nsag_ie = {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            crate::slice_information::accept_ie(&state.amf_ue, &ctx.slice_group_priority)
+        };
         let Some(mut plain) = registration_accept_once(
             &mut state.amf_ue,
             reconciled.as_ref().and_then(|r| r.pdu_session_status),
@@ -10199,6 +10206,8 @@ impl NgapServer {
         let carries_guti = state.amf_ue.next_guti.tmsi != 0;
         plain.extend(racs_ies);
         plain.extend(nssrg_ie.into_iter().flatten());
+        plain.extend(nsag_ie.into_iter().flatten());
+        crate::slice_information::told(&mut state.amf_ue);
         let Some(protected) = nas_security::nas_5gs_security_encode(
             &mut state.amf_ue,
             &plain,
@@ -27482,6 +27491,9 @@ struct ParsedRegistrationRequest {
     s1_mode: bool,
     /// It supports slice groups (NSSRG, §9.11.3.1 octet 7 bit 1). `None` without the IE.
     nssrg: Option<bool>,
+    /// It supports slice groups for cell reselection and random access (NSAG, bit 6 of the same
+    /// octet). As `nssrg`.
+    nsag: Option<bool>,
     /// Whether the UE supports LPP in N1 mode (octet 3 bit 3 of the same IE);
     /// `None` without the IE (#3089).
     lpp: Option<bool>,
@@ -27537,6 +27549,9 @@ impl ParsedRegistrationRequest {
         // mobility update (§5.5.1.2.2, §5.5.1.3.2).
         if let Some(nssrg) = self.nssrg {
             ue.gmm_capability.nssrg = nssrg;
+        }
+        if let Some(nsag) = self.nsag {
+            ue.gmm_capability.nsag = nsag;
         }
         // #570: RACS (§5.4.4.1). An ID the UE presents is one it already holds.
         ue.racs_supported = self.racs_supported;
@@ -28523,7 +28538,9 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                     req.lpp = contents.first().map(|octet3| octet3 & 0x04 != 0);
                     req.racs_supported = crate::racs::gmm_capability_supports_racs(contents);
                     // Octet 7 of the IE, whose contents start with octet 3.
-                    req.nssrg = Some(contents.get(4).is_some_and(|octet7| octet7 & 0x01 != 0));
+                    let octet7 = contents.get(4).copied().unwrap_or(0);
+                    req.nssrg = Some(octet7 & 0x01 != 0);
+                    req.nsag = Some(octet7 & 0x20 != 0);
                 }
                 pos += 2 + len;
             }
@@ -30555,22 +30572,24 @@ mod tests {
         assert_eq!(req.lpp, None);
     }
 
-    /// #3285: the NSSRG bit (5GMM capability octet 7 bit 1, TS 24.501 §9.11.3.1) is read. An
-    /// IE that ends before it says that the UE does not support the slice groups, and a
+    /// #3285, #3393: the NSSRG and the NSAG bit (5GMM capability octet 7 bits 1 and 6, TS
+    /// 24.501 §9.11.3.1) are read. An IE that ends before it says that the UE does not support the slice groups, and a
     /// request without the IE says nothing.
     #[test]
-    fn the_parser_reads_the_nssrg_bit() {
+    fn the_parser_reads_the_nssrg_and_the_nsag_bit() {
         let (nas, _) = eps_mobility_registration_request(false);
         let iei = nas
             .windows(3)
             .position(|w| w == [0x10, 0x01, 0x01])
             .expect("the capability IE is in the fixture");
         let mut state = UeNasContext::new(1, 1, 1, false);
-        for (contents, nssrg) in [
-            (&[1, 0, 0, 0, 1][..], true),
-            (&[1, 0, 0, 0, 0xFE], false),
-            (&[1, 1, 1, 1], false),
-            (&[0xFE, 0, 0, 0, 0xFF, 0, 0], true),
+        for (contents, nssrg, nsag) in [
+            (&[1, 0, 0, 0, 1][..], true, false),
+            (&[1, 0, 0, 0, 0xFE], false, true),
+            (&[1, 0, 0, 0, 0x20], false, true),
+            (&[1, 0, 0, 0, 0xDF], true, false),
+            (&[1, 1, 1, 0x20], false, false),
+            (&[0xFE, 0, 0, 0, 0xFF, 0, 0], true, true),
         ] {
             let ie = [&[0x10, contents.len() as u8][..], contents].concat();
             let mut nas = nas.clone();
@@ -30579,13 +30598,15 @@ mod tests {
             assert_eq!(req.nssrg, Some(nssrg), "{contents:02x?}");
             req.store_ies(&mut state);
             assert_eq!(state.amf_ue.gmm_capability.nssrg, nssrg);
+            assert_eq!(state.amf_ue.gmm_capability.nsag, nsag, "{contents:02x?}");
         }
         let mut without = nas.clone();
         without.drain(iei..iei + 3);
         let req = parse_registration_request_pdu(&without).expect("parse");
-        assert_eq!(req.nssrg, None);
+        assert_eq!((req.nssrg, req.nsag), (None, None));
         req.store_ies(&mut state);
         assert!(state.amf_ue.gmm_capability.nssrg);
+        assert!(state.amf_ue.gmm_capability.nsag);
     }
 
     /// #116 criterion 2: the LIVE parser captures the UE's S1-mode capability.

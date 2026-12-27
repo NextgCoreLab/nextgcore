@@ -210,6 +210,8 @@ pub struct Selection {
     pub no_common_group: Vec<SNssai>,
     /// The new Configured NSSAI for the UE, when it gets one.
     pub configured: Option<Box<ConfiguredNssai>>,
+    /// What else the NSSF said, when it was asked and answered.
+    pub information: Option<Box<crate::slice_information::SliceInformation>>,
 }
 
 impl Selection {
@@ -294,6 +296,9 @@ pub struct NssfAnswer {
     /// `candidateAmfList`, `targetAmfSet`: the AMFs for the UE.
     pub candidate_amfs: Vec<String>,
     pub target_amf_set: Option<String>,
+    /// `nsagInfos`, the slice groups. `None` for an answer that another AMF passed on, whose
+    /// message has no place for them.
+    pub nsag_infos: Option<Vec<serde_json::Value>>,
 }
 
 impl NssfAnswer {
@@ -336,6 +341,7 @@ impl NssfAnswer {
                 .filter_map(|id| id.as_str().map(str::to_string))
                 .collect(),
             target_amf_set: v["targetAmfSet"].as_str().map(str::to_string),
+            nsag_infos: Some(v["nsagInfos"].as_array().cloned().unwrap_or_default()),
         }
     }
 
@@ -374,7 +380,51 @@ impl NssfAnswer {
     pub(crate) fn from_container(container: &serde_json::Value) -> Option<Self> {
         let mut answer = container.clone();
         answer["allowedNssaiList"] = serde_json::json!([container.get("allowedNssai")?]);
-        Some(Self::from_json(&answer)).filter(|answer| !answer.allowed.is_empty())
+        let answer = Self {
+            nsag_infos: None,
+            ..Self::from_json(&answer)
+        };
+        Some(answer).filter(|answer| !answer.allowed.is_empty())
+    }
+
+    /// What it says about the slices of `ue` beside which are allowed. `None` when it does not
+    /// say whether there are slice groups.
+    pub(crate) fn information(
+        &self,
+        ue: &AmfUe,
+        subscription: &Subscription,
+    ) -> Option<Box<crate::slice_information::SliceInformation>> {
+        let configured: Vec<SNssai> = match self.configured.is_empty() {
+            true => subscription
+                .slices
+                .iter()
+                .map(|s| s.s_nssai.clone())
+                .collect(),
+            false => self.configured.iter().map(|c| c.s_nssai.clone()).collect(),
+        };
+        let infos = self.nsag_infos.as_ref()?;
+        Some(crate::slice_information::SliceInformation::of(
+            ue,
+            infos,
+            &configured,
+        ))
+    }
+
+    /// The new Configured NSSAI for `ue`, which had slice groups and has none by `now`: with it
+    /// the UE deletes them (TS 24.501 §4.6.2.2 a1) 2)).
+    pub(crate) fn without_groups(
+        &self,
+        ue: &AmfUe,
+        subscription: &Subscription,
+        now: Option<&crate::slice_information::SliceInformation>,
+    ) -> Option<Box<ConfiguredNssai>> {
+        use crate::slice_information::{has_groups, knows_groups};
+        if !knows_groups(ue) || !has_groups(ue) || now.is_none_or(|now| now.has_groups()) {
+            return None;
+        }
+        let nssrg = ue.gmm_capability.nssrg;
+        ConfiguredNssai::for_ue(self.configured.clone(), subscription, nssrg)
+            .or_else(|| ConfiguredNssai::of_subscription(subscription, nssrg))
     }
 }
 
@@ -440,6 +490,9 @@ fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
         // false".
         info["ueSupNssrgInd"] = false.into();
         info["suppressNssrgInd"] = true.into();
+    }
+    if crate::slice_information::knows_groups(ue) {
+        info["nsagSupported"] = true.into();
     }
     let tai = crate::namf_server::tai_json(tai);
     let encode = |v: &serde_json::Value| {

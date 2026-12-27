@@ -592,6 +592,44 @@ async fn the_other_amf_goes_on_with_the_registration_3274() {
     rig.forget(&[id]);
 }
 
+/// **#3393.** The message between the AMFs has no place for the slice groups. The other AMF asks
+/// the NSSF for them when `amf.ask_nssf` is `always`. The slices are the ones that came along,
+/// and stay so without an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_other_amf_asks_for_the_slice_groups_3393() {
+    let groups = |id: u8| json!([{ "nsagIds": [id], "snssaiList": [slice(3)] }]);
+    for (n, always, answers) in [(0, false, true), (1, true, true), (2, true, false)] {
+        let ue = 3_393_001 + n;
+        let mut rig = rig().await;
+        rig.peers().amf = Does::Answers(403);
+        let mut request = initial();
+        request.extend_from_slice(&[0x10, 5, 0, 0, 0, 0, 0x20]);
+        rig.registers(ue, &request).await;
+        rig.forget(&[ue]);
+        let request = rig.passed_on().pop().expect("passed on");
+        let asked = rig.got("/network-slice-information").len();
+
+        rig.is_the_other();
+        crate::context::amf_self()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .always_ask_nssf = always;
+        // SST 3 alone is allowed by this answer.
+        rig.peers().nssf = answers.then(|| selection(&[3], json!({ "nsagInfos": groups(7) })));
+        let answer = rig.takes(&request).await;
+        assert_eq!(answer.status, 204, "case {n}: {answer:?}");
+        let id = rig.ues_of(&supi(ue))[0];
+        let asked_here = rig.got("/network-slice-information").len() - asked;
+        assert_eq!(asked_here, usize::from(always), "case {n}");
+        let ics = ics_of(&rig.at_gnb());
+        assert_eq!(ics.allowed_nssai, vec![(1, None), (3, None)], "case {n}");
+        let state = rig.server.ue_auth_state.get(id).expect("the UE");
+        let has_groups = crate::slice_information::has_groups(&state.amf_ue);
+        assert_eq!(has_groups, always && answers, "case {n}");
+        rig.forget(&[id]);
+    }
+}
+
 /// The first AMF keeps the registration when the other one refuses, does not listen, is older or
 /// is not found. It goes on with the NAS COUNT it had, and the UE gets the slices served here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

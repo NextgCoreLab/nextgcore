@@ -500,6 +500,11 @@ pub struct AmfContext {
     pub horizontal_derivation_at_handover: bool,
     /// `amf.default_dnn`: the DNN of a slice whose subscription has no default DNN.
     pub default_dnn: Vec<crate::smf_selection::ConfiguredDnn>,
+    /// `amf.ask_nssf` is `always`: the NSSF is asked at each initial registration and in each
+    /// new tracking area, and not only for a slice that is not served here.
+    pub always_ask_nssf: bool,
+    /// `amf.slice_group_priority`.
+    pub slice_group_priority: crate::slice_information::Priorities,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
     /// §5.16.4.1: it "contains the S-NSSAI and Emergency DNN"), `amf.emergency.s_nssai`.
     /// `None`: the [default S-NSSAI](Self::default_s_nssai).
@@ -1715,6 +1720,8 @@ impl AmfContext {
             inter_amf_handover: true,
             horizontal_derivation_at_handover: false,
             default_dnn: Vec::new(),
+            always_ask_nssf: false,
+            slice_group_priority: Default::default(),
             emergency_s_nssai: None,
             default_reject_cause: 0,
             num_of_access_control: 0,
@@ -5147,6 +5154,9 @@ pub struct GmmCapability {
     /// Network Slice Simultaneous Registration Groups (TS 24.501 §9.11.3.1 octet 7 bit 1).
     #[serde(default)]
     pub nssrg: bool,
+    /// Network Slice AS Groups (NSAG, octet 7 bit 6).
+    #[serde(default)]
+    pub nsag: bool,
 }
 
 /// Policy association
@@ -5468,6 +5478,8 @@ pub struct AmfUe {
     /// The new Configured NSSAI that the next Registration Accept has. As
     /// [`Self::rejected_nssai_in_plmn`].
     pub configured_nssai: Option<Box<crate::configured_nssai::ConfiguredNssai>>,
+    /// What the NSSF said last about the UE's slices.
+    pub slice_information: Option<Box<crate::slice_information::SliceInformation>>,
     /// Policy association
     pub policy_association: PolicyAssociation,
     /// UE Policy Association (Npcf_UEPolicyControl, TS 29.525 §4.2.2 —
@@ -5743,6 +5755,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("rejected_nssai", &self.rejected_nssai);
         d.field("rejected_nssai_in_plmn", &self.rejected_nssai_in_plmn);
         d.field("configured_nssai", &self.configured_nssai);
+        d.field("slice_information", &self.slice_information);
         d.field("policy_association", &self.policy_association);
         d.field("ue_policy_association", &self.ue_policy_association);
         d.field("gmm_capability", &self.gmm_capability);
@@ -6294,6 +6307,7 @@ impl AmfUe {
             rejected_nssai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
             rejected_nssai_in_plmn: Vec::new(),
             configured_nssai: None,
+            slice_information: None,
             policy_association: PolicyAssociation::default(),
             ue_policy_association: PolicyAssociation::default(),
             gmm_capability: GmmCapability::default(),

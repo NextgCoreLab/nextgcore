@@ -56,6 +56,7 @@ pub mod racs; // #570: RACS on the AMF (TS 23.501 §5.4.4.1a, TS 29.673)
 pub(crate) mod sbi_offload; // #796: SBI work off the NGAP task
 pub mod sbi_path;
 pub(crate) mod sdm_notify; // #1748: Nudm_SDM data change notification (TS 29.503 §5.2.2.5.2)
+pub mod slice_information; // what the NSSF says of them (TS 23.501 §5.15.14)
 pub mod slice_selection; // the slices of a UE (TS 23.501 §5.15.5.2.1)
 pub mod smf_selection; // the DNN of a PDU session (TS 23.501 §5.6.1)
 pub mod snpn; // Rel-16: SNPN authentication (TS 23.501 §5.30)
@@ -481,6 +482,10 @@ struct AmfSection {
     /// TS 23.501 §5.6.1: the DNN of a PDU session for which the UE names none, on a slice
     /// whose subscription has no default DNN.
     default_dnn: Option<Vec<DefaultDnnYaml>>,
+    /// When the NSSF is asked: `when-needed` (the default) or `always`.
+    ask_nssf: Option<String>,
+    /// TS 23.501 §5.3.4.3.1: the priorities of the slice groups (NSAG), local policy.
+    slice_group_priority: Option<Vec<SliceGroupPriorityYaml>>,
     security: Option<SecurityYaml>,
     sbi: Option<SbiYaml>,
     /// `amf.ngap.server[]`: the first entry is the NGAP listen address unless
@@ -510,6 +515,41 @@ fn default_dnns(entries: &[DefaultDnnYaml]) -> anyhow::Result<Vec<smf_selection:
         })
     };
     entries.iter().map(one).collect()
+}
+
+/// Whether `amf.ask_nssf` is `always`.
+fn always_ask_nssf(setting: Option<&str>) -> anyhow::Result<bool> {
+    match setting {
+        None | Some("when-needed") => Ok(false),
+        Some("always") => Ok(true),
+        Some(other) => anyhow::bail!("amf.ask_nssf is when-needed or always, not {other:?}"),
+    }
+}
+
+/// An entry of `amf.slice_group_priority`.
+#[derive(Debug, Default, Deserialize)]
+struct SliceGroupPriorityYaml {
+    nsag_id: Option<i64>,
+    priority: Option<i64>,
+}
+
+/// The priorities of `amf.slice_group_priority`.
+fn slice_group_priorities(
+    entries: &[SliceGroupPriorityYaml],
+) -> anyhow::Result<slice_information::Priorities> {
+    let mut priorities = slice_information::Priorities::new();
+    for entry in entries {
+        let octet = |value: Option<i64>| value.and_then(|value| u8::try_from(value).ok());
+        let (Some(id), Some(priority)) = (octet(entry.nsag_id), octet(entry.priority)) else {
+            anyhow::bail!(
+                "amf.slice_group_priority needs an nsag_id and a priority from 0 to 255: {entry:?}"
+            );
+        };
+        if priorities.insert(id, priority).is_some() {
+            anyhow::bail!("amf.slice_group_priority names the nsag_id {id} twice");
+        }
+    }
+    Ok(priorities)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1152,6 +1192,9 @@ impl AmfApp {
         let derive_kamf = derive_kamf.and_then(|s| s.horizontal_derivation_at_handover);
         ctx.horizontal_derivation_at_handover = derive_kamf.unwrap_or(false);
         ctx.default_dnn = default_dnns(amf_section.default_dnn.as_deref().unwrap_or_default())?;
+        ctx.always_ask_nssf = always_ask_nssf(amf_section.ask_nssf.as_deref())?;
+        let priorities = amf_section.slice_group_priority.as_deref();
+        ctx.slice_group_priority = slice_group_priorities(priorities.unwrap_or_default())?;
         // #2033: the emergency S-NSSAI. SST 0 is no slice (TS 23.501 §5.15.2.2), refused
         // as `plmn_support` refuses it; unset is the default S-NSSAI.
         if let Some(n) = amf_section
@@ -2863,7 +2906,9 @@ mod tests {
              inter_amf_handover: false\n  security:\n    \
              horizontal_derivation_at_handover: true\n  emergency:\n    \
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
-             - { s_nssai: { sst: 2 }, dnn: ims }\n",
+             - { s_nssai: { sst: 2 }, dnn: ims }\n  ask_nssf: always\n  \
+             slice_group_priority:\n    - { nsag_id: 7, priority: 0 }\n    \
+             - { nsag_id: 0, priority: 255 }\n",
         );
         AmfApp::new()
             .load_config(path.to_str().expect("utf-8"))
@@ -2900,6 +2945,51 @@ mod tests {
             dnn: "ims".to_string(),
         };
         assert_eq!(default_dnn(), vec![ims]);
+        // #3393
+        let nssf = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            (ctx.always_ask_nssf, ctx.slice_group_priority.clone())
+        };
+        let priorities = slice_information::Priorities::from([(7, 0), (0, 255)]);
+        assert_eq!(nssf(), (true, priorities));
+        for (setting, wrong) in [
+            ("ask_nssf", "ask_nssf: sometimes"),
+            ("ask_nssf", "ask_nssf: ''"),
+            (
+                "slice_group_priority",
+                "slice_group_priority: [{ nsag_id: 1, priority: 256 }]",
+            ),
+            (
+                "slice_group_priority",
+                "slice_group_priority: [{ nsag_id: 256, priority: 1 }]",
+            ),
+            (
+                "slice_group_priority",
+                "slice_group_priority: [{ nsag_id: 1, priority: -1 }]",
+            ),
+            (
+                "slice_group_priority",
+                "slice_group_priority: [{ nsag_id: 1 }]",
+            ),
+            (
+                "slice_group_priority",
+                "slice_group_priority: [{ priority: 1 }]",
+            ),
+            (
+                "slice_group_priority",
+                "slice_group_priority: [{ nsag_id: 1, priority: 1 }, { nsag_id: 1, priority: 2 }]",
+            ),
+        ] {
+            let yaml = format!("amf:\n  amf_name: amf-3393\n  {wrong}\n");
+            let path = load("nextgcore-amfd-3393-nssf.yaml", &yaml);
+            let refused = AmfApp::new()
+                .load_config(path.to_str().expect("utf-8"))
+                .await;
+            remove_fixture(&path);
+            let why = format!("{:#}", refused.expect_err(wrong));
+            assert!(why.contains(&format!("amf.{setting}")), "{wrong}: {why}");
+        }
         for wrong in [
             "s_nssai: { sst: 0 }, dnn: ims",
             "s_nssai: {}, dnn: ims",
@@ -2928,6 +3018,7 @@ mod tests {
         assert!(namf_server::inter_amf_handover::is_on());
         assert!(!namf_server::handover_to_amf::derives_kamf());
         assert_eq!(default_dnn(), vec![]);
+        assert_eq!(nssf(), (false, Default::default()));
         let path = load(
             "nextgcore-amfd-2033-emergency-snssai-sst0.yaml",
             "amf:\n  amf_name: amf-2033\n  emergency:\n    s_nssai: { sst: 0 }\n",

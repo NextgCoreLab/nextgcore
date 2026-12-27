@@ -85,6 +85,8 @@ pub(super) enum StepKind {
     Completion,
     /// The slices of a registration update that asks for other ones.
     Slices,
+    /// What the NSSF says about the slices of a UE in a new tracking area.
+    SliceInformation,
     /// Which AMF serves the slices of the UE.
     Placement,
     /// The registration goes on at another AMF.
@@ -108,6 +110,7 @@ impl std::fmt::Debug for StepAnswer {
             StepResult::EapSession(_) => StepKind::EapSession,
             StepResult::Completion(_) => StepKind::Completion,
             StepResult::Slices(_) => StepKind::Slices,
+            StepResult::SliceInformation(_) => StepKind::SliceInformation,
             StepResult::Placement(_) => StepKind::Placement,
             StepResult::Reallocation(_) => StepKind::Reallocation,
         };
@@ -128,6 +131,8 @@ pub(super) enum StepResult {
     Completion(Box<Completed>),
     /// `None`: nothing could be selected, and the UE keeps its slices.
     Slices(Option<Box<Reselected>>),
+    /// `None`: the NSSF did not answer, and the UE keeps what it has.
+    SliceInformation(Option<Box<InNewArea>>),
     Placement(Box<Placed>),
     Reallocation(PassedOn),
 }
@@ -238,6 +243,10 @@ impl NgapServer {
                 StepKind::EapSession => {
                     self.registration_offload.cancel_ue(step);
                     StepResult::EapSession(Err(SbiError::Timeout))
+                }
+                StepKind::SliceInformation => {
+                    self.registration_offload.cancel_ue(step);
+                    StepResult::SliceInformation(None)
                 }
                 StepKind::Placement => {
                     self.registration_offload.cancel_ue(step);
@@ -367,6 +376,15 @@ impl NgapServer {
             }
             StepResult::Slices(done) => {
                 Box::pin(self.apply_slice_selection(association_id, ue, ran_ue_ngap_id, done)).await
+            }
+            StepResult::SliceInformation(done) => {
+                if let Some(done) = done {
+                    self.ue_auth_state.with_mut(ue, |state| {
+                        crate::slice_information::put(&mut state.amf_ue, Some(done.information));
+                        state.amf_ue.configured_nssai = done.configured;
+                    });
+                }
+                Box::pin(self.send_registration_accept(association_id, ue, ran_ue_ngap_id)).await
             }
             StepResult::Placement(placed) => {
                 Box::pin(self.apply_placement(association_id, ue, ran_ue_ngap_id, *placed)).await
@@ -852,7 +870,7 @@ async fn select_slices(
     // Allowed NSSAI (#2794, TS 23.501 §5.15.5.2.1): the Requested NSSAI chooses among the
     // Subscribed S-NSSAIs this AMF serves, and allows nothing by itself. With no S-NSSAI
     // left the registration is rejected with 5GMM cause #62 (No network slices available).
-    let (supported, add_subscribed, emergency_slice) = {
+    let (supported, add_subscribed, emergency_slice, always_ask) = {
         let ctx_arc = crate::context::amf_self();
         // Read THROUGH the poison: this replaced a `tokio::sync::RwLock`,
         // which cannot poison, so bailing here would be a new failure mode
@@ -862,6 +880,7 @@ async fn select_slices(
             crate::slice_selection::supported_in(&ctx, &ue.nr_tai.plmn_id),
             ctx.allow_all_subscribed_nssai,
             ctx.emergency_s_nssai(),
+            ctx.always_ask_nssf,
         )
     };
     let nf_id = amf_instance_id();
@@ -869,12 +888,20 @@ async fn select_slices(
     let subscribed = &subscription.slices;
     *slices = crate::slice_selection::select(requested, subscribed, &supported, add_subscribed);
     let knows_groups = ue.gmm_capability.nssrg;
-    if known.is_some() || !slices.rejected_in_area.is_empty() {
-        // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does
-        // not serve is the NSSF's to decide.
+    // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does not
+    // serve is the NSSF's to decide.
+    let is_needed = known.is_some() || !slices.rejected_in_area.is_empty();
+    // `amf.ask_nssf`: for the rest that it says.
+    let is_asked = always_ask
+        && match ue.registration_type {
+            gmm_build::registration_type::EMERGENCY => false,
+            gmm_build::registration_type::INITIAL => true,
+            _ => crate::slice_information::is_in_a_new_area(ue),
+        };
+    if is_needed || is_asked {
         let until = until.min(tokio::time::Instant::now() + NSSF_WAIT);
         let answer = within(until, async {
-            if let Some(known) = known {
+            if let Some(known) = known.filter(|k| !is_asked || k.nsag_infos.is_some()) {
                 return Ok(known.clone());
             }
             let service = crate::sbi_path::SbiServiceType::NnssfNsselection;
@@ -882,14 +909,36 @@ async fn select_slices(
             crate::slice_selection::ask_nssf(&nssf, &nf_id, ue, subscription).await
         })
         .await;
+        // The slices are the ones of the answer that another AMF passed on.
+        let answer = match (answer, known) {
+            (Ok(asked), Some(known)) => Ok(crate::slice_selection::NssfAnswer {
+                nsag_infos: asked.nsag_infos,
+                ..known.clone()
+            }),
+            (Err(_), Some(known)) => Ok(known.clone()),
+            (answer, None) => answer,
+        };
         match answer {
             Ok(answer) => {
                 *slices = crate::slice_selection::apply_nssf(std::mem::take(slices), &answer);
+                slices.information = answer.information(ue, subscription);
+                let information = slices.information.as_deref();
+                let without_groups = answer.without_groups(ue, subscription, information);
                 // §5.15.5.2.1: the AMF provides the UE with the Configured NSSAI that the
-                // NSSF returns.
-                let configured = answer.configured;
-                slices.configured = ConfiguredNssai::for_ue(configured, subscription, knows_groups);
+                // NSSF returns. Not at each registration when it is asked at each: only when
+                // the UE has groups to delete.
+                slices.configured = if is_needed {
+                    let configured = answer.configured;
+                    ConfiguredNssai::for_ue(configured, subscription, knows_groups)
+                        .or(without_groups)
+                } else {
+                    without_groups
+                };
             }
+            Err(e) if !is_needed => log::warn!(
+                "No answer from the NSSF ({e}): the registration goes on without it, and the UE \
+                 keeps the slice groups it has"
+            ),
             Err(e) => log::warn!(
                 "No slice selection from the NSSF ({e}): the requested S-NSSAIs that are not \
                  served here are rejected for the registration area, and the registration \
@@ -1004,7 +1053,70 @@ async fn reselect_slices(
     }))
 }
 
+/// What the NSSF said about the slices of a UE that is in a new tracking area.
+pub(super) struct InNewArea {
+    information: Box<crate::slice_information::SliceInformation>,
+    /// For a UE that has slice groups to delete.
+    configured: Option<Box<ConfiguredNssai>>,
+}
+
 impl NgapServer {
+    /// With `amf.ask_nssf: always`, ask the NSSF for a UE whose verified mobility registration
+    /// update comes from another tracking area than the last question was for. The slices of the
+    /// UE stay as they are: it asked for no other ones. False when there is nothing to ask.
+    pub(super) fn begin_slice_information(&mut self, amf_ue_ngap_id: u64) -> bool {
+        let always_ask = {
+            let ctx = crate::context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.always_ask_nssf
+        };
+        if !always_ask {
+            return false;
+        }
+        let Some(ue) = self.ue_auth_state.get(amf_ue_ngap_id).map(|s| s.amf_ue) else {
+            return false;
+        };
+        let subscription = ue.am_data.as_ref();
+        let subscription = subscription
+            .map(|data| crate::slice_selection::Subscription::from_json(&data["nssai"]));
+        let Some(subscription) = subscription.filter(|_| {
+            ue.supi.is_some()
+                && !ue.unauthenticated_emergency
+                && self.emergency.emergency_context(amf_ue_ngap_id).is_none()
+                && crate::slice_information::is_in_a_new_area(&ue)
+        }) else {
+            return false;
+        };
+        let kind = StepKind::SliceInformation;
+        self.begin_step(amf_ue_ngap_id, kind, move |deadline| async move {
+            let until = tokio::time::Instant::from(deadline);
+            let until = until.min(tokio::time::Instant::now() + NSSF_WAIT);
+            let answer = within(until, async {
+                let service = crate::sbi_path::SbiServiceType::NnssfNsselection;
+                let nssf = crate::sbi_path::producer(service).await?;
+                let own = amf_instance_id();
+                crate::slice_selection::ask_nssf(&nssf, &own, &ue, &subscription).await
+            })
+            .await;
+            let done = answer.map(|answer| {
+                let information = answer.information(&ue, &subscription)?;
+                let configured = answer.without_groups(&ue, &subscription, Some(&information));
+                Some(Box::new(InNewArea {
+                    information,
+                    configured,
+                }))
+            });
+            StepResult::SliceInformation(done.unwrap_or_else(|e| {
+                log::warn!(
+                    "No answer from the NSSF for a UE in a new tracking area ({e}): it keeps the \
+                     slice groups it has"
+                );
+                None
+            }))
+        });
+        true
+    }
+
     /// Select the slices of a verified mobility registration update that asks for other ones
     /// than the current Allowed NSSAI was made from (TS 24.501 §5.5.1.3.2, TS 23.501
     /// §5.15.5.2.2). False when there is nothing to select: the update names no slice or the
@@ -1087,6 +1199,7 @@ impl NgapServer {
         ue.rejected_nssai = slices.rejected_in_area;
         ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
         ue.configured_nssai = slices.configured;
+        crate::slice_information::put(ue, slices.information);
         let reject = match outcome {
             Ok(admitted) => {
                 ue.slice_admission_granted = admitted.granted;
@@ -1320,6 +1433,7 @@ impl NgapServer {
         state.amf_ue.rejected_nssai = slices.rejected_in_area;
         state.amf_ue.rejected_nssai_in_plmn = slices.rejected_in_plmn;
         state.amf_ue.configured_nssai = slices.configured;
+        crate::slice_information::put(&mut state.amf_ue, slices.information);
         state.amf_ue.slice_admission_granted = admitted.granted;
         // #1942, TS 23.502 §4.2.11.2 / TS 24.501 §5.5.1.2.4: an S-NSSAI whose
         // maximum number of UEs is reached is rejected, and the registration goes

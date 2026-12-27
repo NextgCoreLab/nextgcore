@@ -35,6 +35,12 @@ amf:
   # no default DNN (TS 23.501 5.6.1). Without an entry the SMF decides.
   # default_dnn:
   #   - { s_nssai: { sst: 1 }, dnn: internet }
+  # Ask the NSSF about the slices of each UE, not only for a slice that is not served here.
+  # The slice groups (NSAG, TS 23.501 5.15.14) need it to reach most UEs.
+  # ask_nssf: always
+  # The priorities of the slice groups, 0 the highest. A group that is not named has 255.
+  # slice_group_priority:
+  #   - { nsag_id: 1, priority: 10 }
 
   security:
     integrity_order: ["NIA2", "NIA1", "NIA0"]
