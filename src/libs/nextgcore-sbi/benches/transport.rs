@@ -169,6 +169,7 @@ fn bench_transports(c: &mut Criterion) {
                         SocketAddr::from(([127, 0, 0, 1], 0)),
                         cert_der.clone(),
                         cert.key_pair.serialize_der(),
+                        nextgcore_sbi::server::SbiServerConfig::default(),
                     ),
                     handler.clone(),
                 )
