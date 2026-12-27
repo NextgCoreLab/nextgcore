@@ -248,7 +248,7 @@ impl NgapServer {
                 StepKind::Reallocation => {
                     // One that has started ends by itself, and says then what is known.
                     if self.registration_offload.supersede_key((step, 0)) {
-                        StepResult::Reallocation(PassedOn::NotTaken("it was not asked".into()))
+                        StepResult::Reallocation(PassedOn::NotSent("it was not asked".into()))
                     } else if now < deadline + ANSWER_GRACE {
                         self.registration_steps
                             .insert(step, RunningStep { ue, kind, deadline });

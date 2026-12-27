@@ -320,8 +320,8 @@ A UE can ask for a subscribed slice that this AMF does not serve. The AMF asks t
 - **What this AMF tells the NRF.** The slices of `plmn_support` as `perPlmnSnssaiList`, the areas of `tai`, and the subscription. The subscription is there only when the AMF can tell who sends a registration: in the `production` profile with an NRF.
 - **What it gets.** An N1MessageNotify with the complete REGISTRATION REQUEST, the UE context with the K_AMF, the answer of the NSSF, and the context of the old AMF when there was one. It goes directly to the AMF, over mutual TLS, never through an SCP. The sender is checked as in a [handover](#handover-between-amfs-2823), before the request is read. Otherwise it is refused with `403`.
 - **The gNB** has to be connected to both AMFs. The first message of the other AMF has the Old AMF IE (TS 38.413 §8.6.2), and a new AMF UE NGAP ID.
-- **When it is not taken.** The other AMF refuses, or cannot be reached: the registration goes on here with the slices served here.
-- **When there is no answer** within 4 s, or an error `5xx`: the other AMF can have sent something to the UE. This AMF drops the UE and its keys and releases its connection, and the UE has to register again.
+- **When it is not taken.** The other AMF refuses, or cannot be reached, or the TLS handshake with it fails: the registration goes on here with the slices served here.
+- **When there is no answer** within 4 s, or an error `5xx`: the other AMF can have sent something to the UE. This AMF drops the UE and its keys and releases its connection, and the UE has to register again. For 60 s after that this AMF passes no registration to that AMF. Registrations go to another AMF that the NSSF names, or go on here. The pause ends earlier when that AMF answers a registration that was on its way already.
 
 A registration stays here without a question to other AMFs:
 

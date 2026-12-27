@@ -222,6 +222,13 @@ pub(super) fn seaf_data_json(ue: &AmfUe) -> Value {
     })
 }
 
+/// Whether the request that failed with `e` never left this AMF: [`TargetAmf`] uses no SCP, and a
+/// TLS error is one of the configuration or of the handshake.
+pub(super) fn is_not_sent(e: &SbiError) -> bool {
+    use SbiError::{ConnectionError, TlsError, UnexpectedPeer};
+    matches!(e, UnexpectedPeer(_) | ConnectionError(_) | TlsError(_))
+}
+
 fn hexadecimal(key: &[u8]) -> String {
     key.iter().map(|octet| format!("{octet:02x}")).collect()
 }
@@ -264,9 +271,7 @@ impl TargetAmf {
         let answer = tokio::time::timeout(wait, client.send_request(request)).await;
         let response = match answer {
             Err(_) => return Err(NotPrepared::Unknown("it does not answer".into())),
-            Ok(Err(e @ (SbiError::UnexpectedPeer(_) | SbiError::ConnectionError(_)))) => {
-                return Err(NotPrepared::NotSent(e.to_string()))
-            }
+            Ok(Err(e)) if is_not_sent(&e) => return Err(NotPrepared::NotSent(e.to_string())),
             Ok(Err(e)) => return Err(NotPrepared::Unknown(e.to_string())),
             Ok(Ok(response)) => response,
         };

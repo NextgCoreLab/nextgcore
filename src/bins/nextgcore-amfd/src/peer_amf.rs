@@ -142,6 +142,14 @@ pub(crate) struct Wanted<'a> {
     /// It has to serve all of them.
     pub(crate) slices: &'a [SNssai],
     pub(crate) tai: &'a Tai5gs,
+    /// Not one of these NF instances.
+    pub(crate) passed_over: &'a [String],
+}
+
+impl Wanted<'_> {
+    fn passes_over(&self, id: &str) -> bool {
+        self.passed_over.iter().any(|p| same_nf_instance_id(p, id))
+    }
 }
 
 /// How many candidates of the NSSF are looked up.
@@ -157,7 +165,9 @@ pub(crate) async fn amf_for_registration(
     own: Option<&str>,
 ) -> Result<Option<(TargetAmf, String)>, String> {
     let fits = |p: &Value| takes_registration(p, wanted, plmns, own);
-    for id in wanted.candidates.iter().take(MOST_CANDIDATES) {
+    let candidates = wanted.candidates.iter();
+    let candidates = candidates.filter(|id| !wanted.passes_over(id));
+    for id in candidates.take(MOST_CANDIDATES) {
         if let Some(found) = amf_profile(nrf_uri, id).await?.as_ref().and_then(fits) {
             return Ok(Some(found));
         }
@@ -209,6 +219,7 @@ fn takes_registration(
         && profile["nfStatus"] == "REGISTERED"
         && is_of_plmn(profile, plmns)
         && !own.is_some_and(|own| same_nf_instance_id(own, id))
+        && !wanted.passes_over(id)
         && serves_slices(profile, plmn, wanted.slices)
         && crate::sbi_path::info_serves_tai(&profile["amfInfo"], (&mcc, &mnc), wanted.tai.tac);
     if !fits {

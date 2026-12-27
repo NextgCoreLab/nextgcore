@@ -18,6 +18,7 @@ use crate::namf_server::amf_reallocation::{self, Passed, PassedOn, PassedWith, R
 use crate::namf_server::handover_to_amf::{HandoverAway, TargetAmf};
 use crate::peer_amf::Wanted;
 use crate::slice_selection::{NssfAnswer, Subscription};
+use nextgcore_sbi::owner_binding::same_nf_instance_id;
 
 /// The registration has to be this young for the question: the UE gives up after T3510 (15 s),
 /// and the other AMF needs time for it too.
@@ -27,6 +28,61 @@ pub(super) const PLACEMENT_LIMIT: Duration = Duration::from_secs(3);
 /// How much of [`registration_steps::REGISTRATION_LIMIT`] is over when the UE gets to the other
 /// AMF, at the most: what the first one takes until then.
 const USED_BEFORE: Duration = Duration::from_secs(6);
+
+/// How long an AMF gets no registration after one that it did not answer, or answered with a
+/// `5xx`. The UE of that one has to register again, and would come to the same AMF each time.
+pub(super) const SILENT_FOR: Duration = Duration::from_secs(60);
+/// How many of them are remembered. Above that the oldest one is forgotten.
+const MOST_SILENT: usize = 64;
+
+/// The AMFs that did not answer to a registration, by their NF instance ID, with the time until
+/// which they get none.
+#[derive(Default)]
+pub(super) struct SilentAmfs(Vec<(String, Instant)>);
+
+impl SilentAmfs {
+    /// The ones that get no registration at `now`.
+    pub(super) fn at(&self, now: Instant) -> Vec<String> {
+        let paused = self.0.iter().filter(|(_, until)| now < *until);
+        paused.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// What `amf` made of a registration.
+    pub(super) fn note(&mut self, amf: &str, outcome: &PassedOn, now: Instant) {
+        self.0.retain(|(_, until)| now < *until);
+        match outcome {
+            // It says nothing about what the AMF does with one that it gets.
+            PassedOn::NotSent(_) => {}
+            PassedOn::Taken | PassedOn::Refused(_) => self.forget(amf),
+            PassedOn::Unknown(_) => {
+                self.forget(amf);
+                if self.0.len() >= MOST_SILENT {
+                    self.0.remove(0);
+                }
+                self.0.push((amf.to_string(), now + SILENT_FOR));
+            }
+        }
+    }
+
+    fn forget(&mut self, amf: &str) {
+        self.0.retain(|(id, _)| !same_nf_instance_id(id, amf));
+    }
+
+    #[cfg(test)]
+    pub(super) fn time_passes(&mut self, time: Duration) {
+        for (_, until) in &mut self.0 {
+            *until -= time;
+        }
+    }
+}
+
+/// A registration that is on its way to another AMF.
+pub(super) struct OnItsWay {
+    /// The NF instance ID of that AMF.
+    amf: String,
+    /// The context that the old AMF of the UE gave.
+    pending: Option<PendingContextTransfer>,
+}
 
 /// Which AMF a registration goes on at. It is asked once in a registration.
 #[derive(Clone, Default)]
@@ -66,6 +122,8 @@ struct Question {
     supported: Vec<SNssai>,
     add_subscribed: bool,
     nrf: Option<String>,
+    /// The AMFs that did not answer lately.
+    silent: Vec<String>,
 }
 
 /// The 5G-GUTI that the UE names in its REGISTRATION REQUEST. `None` for one that no AMF gave it.
@@ -106,6 +164,7 @@ async fn ask(question: &Question, placed: &mut Placed) -> std::result::Result<()
         supported,
         add_subscribed,
         nrf,
+        silent,
     } = question;
     let udm = udm_or_selected(udm.clone(), NudmSdm, supi).await;
     let subscription: Subscription = crate::sbi_path::call_udm_sdm_get_nssai(&udm, supi)
@@ -140,6 +199,7 @@ async fn ask(question: &Question, placed: &mut Placed) -> std::result::Result<()
         set: answer.target_amf_set.as_deref(),
         slices: &answer.allowed,
         tai: &ue.nr_tai,
+        passed_over: silent,
     };
     let plmns = crate::peer_amf::own_plmns();
     placed.amf =
@@ -205,6 +265,7 @@ impl NgapServer {
             supported,
             add_subscribed,
             nrf,
+            silent: self.silent_amfs.at(Instant::now()),
         };
         self.ue_auth_state.insert(amf_ue_ngap_id, state.clone());
         self.begin_step(
@@ -245,6 +306,14 @@ impl NgapServer {
         let Some(state) = self.ue_auth_state.get(amf_ue_ngap_id) else {
             return false;
         };
+        // It has left another registration without an answer since it was selected.
+        let silent = self.silent_amfs.at(Instant::now());
+        if silent
+            .iter()
+            .any(|id| same_nf_instance_id(id, &amf.nf_instance_id))
+        {
+            return false;
+        }
         let Some(ran_node) = self.ran_node_json(state.association_id).await else {
             return false;
         };
@@ -272,6 +341,7 @@ impl NgapServer {
             amf.nf_instance_id,
             crate::slice_selection::shown(&nssf.allowed),
         );
+        let to = amf.nf_instance_id.clone();
         let Some(passed) = Passed::new(amf, path, &state.amf_ue, &with) else {
             return false;
         };
@@ -283,7 +353,7 @@ impl NgapServer {
             })
             .flatten();
         let step = self.next_registration_step;
-        self.passed_on.insert(step, pending);
+        self.passed_on.insert(step, OnItsWay { amf: to, pending });
         self.begin_step(
             amf_ue_ngap_id,
             registration_steps::StepKind::Reallocation,
@@ -325,7 +395,18 @@ impl NgapServer {
         connection: Option<(u64, u32)>,
         outcome: PassedOn,
     ) -> Result<()> {
-        let pending = self.passed_on.remove(&step).flatten();
+        let on_its_way = self.passed_on.remove(&step);
+        if let Some(OnItsWay { amf, .. }) = &on_its_way {
+            self.silent_amfs.note(amf, &outcome, Instant::now());
+            if let PassedOn::Unknown(why) = &outcome {
+                log::warn!(
+                    "AMF {amf} leaves open what became of a registration ({why}): it gets no \
+                     other one for {} s",
+                    SILENT_FOR.as_secs()
+                );
+            }
+        }
+        let pending = on_its_way.and_then(|on_its_way| on_its_way.pending);
         let give_back = |pending: Option<PendingContextTransfer>| {
             if let Some(pending) = pending {
                 spawn_registration_status_update(pending, false);
@@ -344,7 +425,7 @@ impl NgapServer {
                 self.forget_ue(amf_ue_ngap_id);
                 Ok(())
             }
-            PassedOn::NotTaken(why) => {
+            PassedOn::Refused(why) | PassedOn::NotSent(why) => {
                 log::warn!("UE {amf_ue_ngap_id}: the other AMF does not take it: {why}");
                 crate::namf_server::handover_to_amf::stays(amf_ue_ngap_id);
                 self.ue_auth_state

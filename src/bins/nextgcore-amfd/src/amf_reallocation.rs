@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
-use super::handover_to_amf::{seaf_data_json, TargetAmf};
+use super::handover_to_amf::{is_not_sent, seaf_data_json, TargetAmf};
 use super::inter_amf_handover::{is_on, Unusable};
 use super::*;
 use crate::context::Guti5gs;
@@ -24,7 +24,6 @@ use crate::peer_amf::ReceivedSecurity;
 use crate::slice_selection::NssfAnswer;
 use nextgcore_sbi::callback_auth::CallbackToken;
 use nextgcore_sbi::constants::content_type::APPLICATION_5GNAS;
-use nextgcore_sbi::error::SbiError;
 
 /// The longest that the first AMF waits for the answer. The UE waits for its REGISTRATION ACCEPT
 /// meanwhile (T3510, 15 s), and when the other AMF refuses, the registration goes on here.
@@ -141,8 +140,10 @@ pub(crate) struct Passed {
 pub(crate) enum PassedOn {
     /// It goes on there.
     Taken,
-    /// The other AMF has nothing of the UE: it says no, or got nothing.
-    NotTaken(String),
+    /// The other AMF says no. It has nothing of the UE.
+    Refused(String),
+    /// The other AMF got nothing.
+    NotSent(String),
     /// Nobody knows. The other AMF can have sent a message to the UE.
     Unknown(String),
 }
@@ -223,13 +224,11 @@ impl Passed {
         let answer = tokio::time::timeout(ANSWER_WAIT, client.send_request(self.request)).await;
         match answer {
             Err(_) => PassedOn::Unknown("it does not answer".into()),
-            Ok(Err(e @ (SbiError::UnexpectedPeer(_) | SbiError::ConnectionError(_)))) => {
-                PassedOn::NotTaken(e.to_string())
-            }
+            Ok(Err(e)) if is_not_sent(&e) => PassedOn::NotSent(e.to_string()),
             Ok(Err(e)) => PassedOn::Unknown(e.to_string()),
             Ok(Ok(answer)) => match answer.status {
                 200..=299 => PassedOn::Taken,
-                status @ 300..=499 => PassedOn::NotTaken(format!("it answers {status}")),
+                status @ 300..=499 => PassedOn::Refused(format!("it answers {status}")),
                 status => PassedOn::Unknown(format!("it answers {status}")),
             },
         }

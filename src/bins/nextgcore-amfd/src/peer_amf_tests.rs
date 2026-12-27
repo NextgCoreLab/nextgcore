@@ -249,6 +249,7 @@ fn a_registration_fits_an_amf_that_serves_it_3274() {
         set: None,
         slices: &wanted,
         tai: &tai,
+        passed_over: &[],
     };
     let ours = [PlmnId::new("001", "01")];
     let fits = |p: &Value| takes_registration(p, &wanted, &ours, Some(OTHER));
@@ -386,6 +387,7 @@ async fn the_nssf_says_which_amfs_are_asked_for_3274() {
             set,
             slices: &slices,
             tai: &tai,
+            passed_over: &[],
         };
         let got = amf_for_registration(&uri, &wanted, &ours, None).await;
         let got = got
@@ -393,12 +395,28 @@ async fn the_nssf_says_which_amfs_are_asked_for_3274() {
             .map(|(amf, _)| amf.nf_instance_id);
         assert_eq!(got.as_deref(), found, "{candidates:?} {set:?}");
     }
+    // One that did not answer is passed over, and another one is taken.
+    let candidates = [OTHER.to_string(), PEER.to_string()];
+    let passed_over = [OTHER.to_uppercase()];
+    for (candidates, set) in [(&candidates[..], None), (&[], Some(own_set))] {
+        let wanted = Wanted {
+            candidates,
+            set,
+            slices: &slices,
+            tai: &tai,
+            passed_over: &passed_over,
+        };
+        let got = amf_for_registration(&uri, &wanted, &ours, None).await;
+        let (amf, _) = got.expect("the NRF answers").expect("another one");
+        assert_eq!(amf.nf_instance_id, PEER, "{set:?}");
+    }
     let candidates = [PEER.to_string()];
     let wanted = Wanted {
         candidates: &candidates,
         set: None,
         slices: &slices,
         tai: &tai,
+        passed_over: &[],
     };
     let (_server, uri) = nrf(500, json!([])).await;
     assert!(amf_for_registration(&uri, &wanted, &ours, None)

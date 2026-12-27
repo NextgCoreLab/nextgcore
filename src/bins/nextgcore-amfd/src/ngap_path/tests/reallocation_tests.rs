@@ -662,6 +662,7 @@ async fn a_registration_without_an_answer_ends_here_3274() {
         let ue = 3_274_030 + n as u64;
         rig.peers().amf = does;
         rig.peers().got.clear();
+        rig.server.silent_amfs = Default::default();
         let started = Instant::now();
         let sent = rig.registers(ue, &initial()).await;
         assert!(started.elapsed() < Duration::from_secs(8));
@@ -675,6 +676,110 @@ async fn a_registration_without_an_answer_ends_here_3274() {
         assert!(!rig.server.ue_auth_state.contains(ue));
         assert_eq!(rig.at_udm(), 0);
     }
+}
+
+/// An AMF that left a registration without an answer gets none for a time: a UE that registers
+/// again is not released again. It goes on here, or at another candidate. An answer ends that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_amf_that_does_not_answer_is_not_asked_again_3274() {
+    use super::super::reallocation::SILENT_FOR;
+    const THIRD_AMF: &str = "3fa85f64-5717-4562-b3fc-2c9632743003";
+    let mut rig = rig().await;
+    let port = rig.port;
+    let (is_left, stays) = (true, false);
+    let steps = [
+        // The answer, how much time passes before, how many requests, and the outcome.
+        (Does::Answers(500), Duration::ZERO, 1, is_left),
+        (Does::Answers(204), Duration::ZERO, 0, stays),
+        (Does::Answers(204), SILENT_FOR - SILENT_FOR / 10, 0, stays),
+        // The pause is over, and starts again.
+        (Does::Answers(503), SILENT_FOR / 10, 1, is_left),
+        (Does::Answers(204), Duration::ZERO, 0, stays),
+        // Over again: a refusal leads to no pause.
+        (Does::Answers(403), SILENT_FOR, 1, stays),
+        (Does::Answers(204), Duration::ZERO, 1, is_left),
+    ];
+    for (n, (does, passes, asked, outcome)) in (0u64..).zip(steps) {
+        let ue = 3_274_090 + n;
+        rig.server.silent_amfs.time_passes(passes);
+        rig.peers().amf = does;
+        rig.peers().got.clear();
+        let sent = rig.registers(ue, &initial()).await;
+        assert_eq!(rig.passed_on().len(), asked, "step {n}");
+        assert_eq!(rig.server.ue_auth_state.contains(ue), !outcome, "step {n}");
+        if outcome == stays {
+            let ics = ics_of(&sent);
+            assert_eq!(ics.allowed_nssai, vec![(1, None)], "step {n}");
+            rig.forget(&[ue]);
+        }
+    }
+
+    // Another candidate is taken meanwhile.
+    rig.peers().amf = Does::Answers(500);
+    rig.registers(3_274_100, &initial()).await;
+    {
+        let mut peers = rig.peers();
+        peers.amf = Does::Answers(204);
+        peers.got.clear();
+        peers.nssf = Some(selection(&[1, 3], names(&[OTHER_AMF, THIRD_AMF])));
+        peers.nrf = Ok(vec![amf(OTHER_AMF, port), amf(THIRD_AMF, port)]);
+    }
+    rig.registers(3_274_101, &initial()).await;
+    assert_eq!(rig.passed_on().len(), 1);
+    let asked_for = rig.got("/nf-instances").into_iter();
+    let asked_for: Vec<_> = asked_for
+        .filter_map(|r| r.http.params.get("target-nf-instance-id").cloned())
+        .collect();
+    assert_eq!(asked_for, [THIRD_AMF]);
+}
+
+/// The pause starts for a registration that was on its way too, and for one whose UE is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_holds_for_a_registration_that_is_being_placed_3274() {
+    let mut rig = rig().await;
+    rig.peers().amf = Does::Answers(500);
+    let (first, second) = (3_274_105, 3_274_106);
+    rig.ue(first, &initial());
+    rig.completes_security(first, &initial()).await;
+    while rig.passed_on().is_empty() {
+        rig.server.process_registration_answers().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The AMF of the second one is selected before the outcome of the first is known.
+    rig.ue(second, &initial());
+    rig.completes_security(second, &initial()).await;
+    rig.server.forget_ue(first);
+    while rig.server.silent_amfs.at(Instant::now()).is_empty() {
+        rig.server.process_registration_answers().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    rig.server.settle_steps().await;
+    assert!(rig.server.ue_auth_state.contains(second));
+    assert_eq!(rig.passed_on().len(), 1);
+    rig.forget(&[second]);
+}
+
+/// What is remembered of the AMFs is limited: the oldest is forgotten, not the last.
+#[test]
+fn the_silent_amfs_are_limited_3274() {
+    use super::super::reallocation::{SilentAmfs, SILENT_FOR};
+    use crate::namf_server::amf_reallocation::PassedOn;
+    let now = Instant::now();
+    let mut silent = SilentAmfs::default();
+    let unknown = PassedOn::Unknown(String::new());
+    for n in 0..100 {
+        silent.note(&format!("amf-{n}"), &unknown, now);
+        silent.note("AMF-99", &unknown, now);
+    }
+    let paused = silent.at(now);
+    assert_eq!(paused.len(), 64);
+    assert!(paused.contains(&"AMF-99".to_string()) && paused.contains(&"amf-98".to_string()));
+    silent.note("amf-98", &PassedOn::NotSent(String::new()), now);
+    assert_eq!(silent.at(now).len(), 64, "nothing is known of it");
+    silent.note("amf-98", &PassedOn::Taken, now);
+    silent.note("amf-97", &PassedOn::Refused(String::new()), now);
+    assert_eq!(silent.at(now).len(), 62);
+    assert!(silent.at(now + SILENT_FOR).is_empty());
 }
 
 fn decoded_release(pdu: &[u8]) -> (u64, u32, g::Cause) {
@@ -932,6 +1037,7 @@ async fn the_old_amf_is_told_the_outcome_once_3274() {
     assert_eq!(rig.told_old_amf().await, vec![json!("NOT_TRANSFERRED")]);
 
     // The UE is lost on the way, and the other AMF does not have it.
+    rig.server.silent_amfs = Default::default();
     rig.peers().amf = Does::Answers(403);
     rig.peers().got.clear();
     let ue = 3_274_073;
@@ -1269,6 +1375,31 @@ async fn a_reallocation_logs_no_key_3274() {
     assert_eq!(shown, Vec::<String>::new());
     let ids = rig.ues_of(&supi(ue));
     rig.forget(&ids);
+
+    // Nor is the token of the `callbackUri`, whatever goes wrong.
+    let token = CALLBACK.rsplit('/').next().expect("a token");
+    let of_token = nextgcore_core::test_log::watch(format!("/{token}"));
+    let warned = nextgcore_core::test_log::watch("leaves open what became");
+    let down = nextgcore_sbi::test_support::down_port().port();
+    let port = rig.port;
+    rig.slices.take();
+    rig.slices = Some(Serves::set(&[S1]));
+    for (n, (does, port)) in (1u64..).zip([
+        (Does::Answers(403), port),
+        (Does::Answers(204), down),
+        (Does::Answers(500), port),
+        (Does::Nothing, port),
+    ]) {
+        rig.server.silent_amfs = Default::default();
+        rig.peers().amf = does;
+        rig.peers().nrf = Ok(vec![amf(OTHER_AMF, port)]);
+        rig.registers(ue + 20 + n, &initial()).await;
+        rig.forget(&[ue + 20 + n]);
+    }
+    assert!(warned.records().len() >= 2);
+    let shown = |line: &String| ["INFO", "WARN", "ERROR"].iter().any(|l| line.contains(l));
+    let shown: Vec<String> = of_token.records().into_iter().filter(shown).collect();
+    assert_eq!(shown, Vec::<String>::new());
 }
 
 /// In the `production` profile: over TLS to the instance `id`, whose certificate is `right` in
@@ -1284,7 +1415,12 @@ pub(super) async fn passes_on_in_production(dir: &std::path::Path, id: &str) {
     let file = |name: String| dir.join(name).to_string_lossy().into_owned();
     let mut ue = AmfUe::new(1, 1);
     ue.supi = Some(supi(1));
-    for (name, is_right) in [("right", true), ("wrong", false), ("scp", false)] {
+    for (name, is_right) in [
+        ("right", true),
+        ("wrong", false),
+        ("scp", false),
+        ("other-ca", false),
+    ] {
         let got: Arc<std::sync::Mutex<Vec<SbiRequest>>> = Arc::default();
         let sink = Arc::clone(&got);
         let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -1321,7 +1457,7 @@ pub(super) async fn passes_on_in_production(dir: &std::path::Path, id: &str) {
             assert!(got[0].peer_cert_nf_instance_id.is_some());
         } else {
             assert!(
-                matches!(outcome, PassedOn::NotTaken(_)),
+                matches!(outcome, PassedOn::NotSent(_)),
                 "{name}: {outcome:?}"
             );
             assert!(got.is_empty(), "{name}");

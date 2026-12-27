@@ -2838,9 +2838,10 @@ pub struct NgapServer {
     peer_handovers: HashMap<u64, peer_handover::PeerHandover>,
     /// The UEs that came that way and have not registered here, with the time to wait for it.
     arrivals: HashMap<u64, Instant>,
-    /// The registrations that are on their way to another AMF, by their step, with the context
-    /// that the old AMF of the UE gave.
-    passed_on: HashMap<u64, Option<PendingContextTransfer>>,
+    /// The registrations that are on their way to another AMF, by their step.
+    passed_on: HashMap<u64, reallocation::OnItsWay>,
+    /// The AMFs that no registration goes to for now.
+    silent_amfs: reallocation::SilentAmfs,
     /// The PDU sessions an intra-5GS HandoverRequest offered the target, per UE (#804,
     /// #964): the sessions a cancel or failure tells the SMF CANCELLED.
     handover_prepared_psis: HashMap<u64, Vec<u8>>,
@@ -3848,6 +3849,7 @@ impl NgapServer {
             peer_handovers: HashMap::new(),
             arrivals: HashMap::new(),
             passed_on: HashMap::new(),
+            silent_amfs: Default::default(),
             handover_prepared_psis: HashMap::new(),
             pending_source_releases: Vec::new(),
             handover_source_hold: handover_source_hold_from_env(),
