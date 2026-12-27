@@ -161,8 +161,8 @@ pub fn is_active(registered_ues: usize) -> bool {
     occupancy_threshold().is_some_and(|threshold| registered_ues >= threshold)
 }
 
-/// The T3346 back-off in seconds for one more UE that is refused: a random one of
-/// [`backoff_choices`].
+/// The T3346 back-off in seconds for one more UE that is refused: a random one around the
+/// configured value.
 pub fn backoff_secs() -> u64 {
     let choices = backoff_choices(configured_backoff_secs(), spread_percent());
     let random = u64::from(crate::context::generate_random_tmsi());
