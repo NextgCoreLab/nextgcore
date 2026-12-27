@@ -573,6 +573,58 @@ async fn an_n9_downlink_is_not_judged_by_the_ue_source_check() {
     assert_eq!(r.dp.stats.drops(DropReason::Spoofed), 1);
 }
 
+/// #3624 (TS 29.281 Figure 5.2.1-2): an I-UPF and an indirect forwarding tunnel send the
+/// extension headers that are for the end of the tunnel on as they came, behind the PDU Session
+/// Container: in a handover the target gNB needs the PDCP SN of the source gNB. One of type
+/// 01xxxxxx is left out.
+#[tokio::test]
+async fn a_relay_sends_the_other_extension_headers_on_3624() {
+    let r = i_upf().await;
+    let session = r.dp.sessions.find_by_seid(SEID).unwrap();
+    let message = |teid: u32, headers: &[u8]| {
+        let inner = inner_ul();
+        let mut pkt = vec![0x34, 255, 0, (3 + headers.len() + inner.len()) as u8];
+        pkt.extend_from_slice(&teid.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0]);
+        pkt.extend_from_slice(headers);
+        pkt.extend_from_slice(&inner);
+        pkt
+    };
+    let container = [0x85, 1, 0x10, QFI];
+    let short = [0xC0, 1, 0x01, 0x23];
+    let long = [0x03, 2, 1, 2, 3, 0, 0, 0];
+    let old_long = [0x82, 2, 1, 2, 3, 0, 0, 0];
+    let port = [0x40, 1, 0x08, 0x68];
+    let end = [0];
+    for tunnel in ["N3 to N9", "indirect forwarding"] {
+        if tunnel == "indirect forwarding" {
+            let to_access = far(1, SRC_INTF_ACCESS, PSA_TEID, r.psa_ip);
+            session.fars.write().unwrap().insert(1, to_access);
+        }
+        for (what, sent, want) in [
+            (
+                "short SN",
+                [&container[..], &short, &end].concat(),
+                [&container[..], &short, &end].concat(),
+            ),
+            (
+                "long SN in front",
+                [&long[..], &container, &end].concat(),
+                [&container[..], &long, &end].concat(),
+            ),
+            (
+                "UDP port left out",
+                [&container[..], &port, &old_long, &end].concat(),
+                [&container[..], &old_long, &end].concat(),
+            ),
+        ] {
+            r.send_as_gnb(&message(UL_TEID, &sent)).await;
+            let got = recv(&r.psa).await.expect("sent on");
+            assert_eq!(got, message(PSA_TEID, &want), "{tunnel}: {what}");
+        }
+    }
+}
+
 /// #2768: a PDR from the access side whose FAR forwards to the access side is a relay. Its QERs
 /// and URRs apply as on every other path: a closed gate, an MBR, a volume threshold, and a
 /// quota, which is reported once. Without them each packet is sent on and none is measured.
