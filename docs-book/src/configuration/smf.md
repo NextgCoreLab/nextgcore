@@ -589,6 +589,22 @@ smf:
 - With `SMF_PGW_FQDN` the interworking slice (`SMF_IWK_SNSSAI`) is always registered, for every DNN unless the list has an entry for it. **Without the list it is the only one**, and AMFs that select by slice send the SMF no sessions of other slices. The SMF logs a warning for this at the start.
 - An unknown key, an empty DNN or list of DNNs, a wrong SD and two entries for the same slice stop the start with an error that names the entry.
 
+## Network slice instances (`smf.nsi_list`)
+
+The IDs of the network slice instances (NSI IDs) that the SMF serves, for a network with several instances of one S-NSSAI (#3724). The SMF registers them with the NRF as the `nsiList` of its profile (TS 29.510 §6.1.6.2.2). An AMF that got an NSI ID from the NSSF prefers an SMF that lists it (TS 23.501 §5.15.5.2.1). The SMF itself refuses nothing because of this list.
+
+```yaml
+smf:
+  nsi_list:
+    - nsi-1
+    - "Slice A, 1"
+```
+
+- Without the list, or with an empty one, the profile has no `nsiList`, and the SMF counts as serving every instance.
+- The IDs are compared exactly, so write each as the NSSF gives it.
+- An ID can have a comma, but a discovery with `nsi-list` cannot ask for it, because the NRF splits that parameter at the commas.
+- An empty ID, one that is listed twice and a value that is no list of texts stop the start with an error.
+
 ## PDU session types (`smf.pdu_session_types`)
 
 Which types a session can have (#2668, TS 23.501 §5.8.2.2.1). Without an entry for it a DNN has IPv4 sessions only, so IPv6 and Ethernet are off until they are turned on here.

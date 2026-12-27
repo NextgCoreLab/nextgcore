@@ -101,7 +101,7 @@ mod restoration; // #193: restoration signalling for resources the UPF no longer
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
 mod sdm_renewal; // #2733: the UDM subscriptions are renewed before they expire
 mod secondary_auth; // #2670: authentication by a DN-AAA server (TS 23.502 §4.3.2.3)
-mod served_slices; // #2813: the slices and DNNs of the smfInfo
+mod served_slices; // #2813 #3724: the slices, DNNs and slice instances of the NF profile
 mod serving_smf_change; // #2777: another SMF has the PDU session (TS 29.503 §5.3.2.3.2)
 mod session_address; // #2668: the addresses of a session
 mod session_extensions; // #199-#201: IPv6 dual-stack, SSC modes, Ethernet PDU
@@ -931,6 +931,8 @@ struct SmfSection {
     secondary_authentication: Option<Vec<secondary_auth::SecondaryAuthYaml>>,
     /// #2813: the slices and DNNs that the NRF is told.
     served_slices: Option<Vec<served_slices::ServedSliceYaml>>,
+    /// #3724: the network slice instances that the NRF is told.
+    nsi_list: Option<Vec<String>>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
     pcc_rules: Option<Vec<eps_bearer::LocalPccRule>>,
     /// #1502: N6 delay measurement provisioned at the UPFs (TS 29.244 §5.33.8.2).
@@ -1034,6 +1036,8 @@ struct SmfConfig {
     secondary_auth: Vec<secondary_auth::Entry>,
     /// `smf.served_slices`.
     served_slices: Vec<served_slices::ServedSlice>,
+    /// `smf.nsi_list`.
+    nsi_list: Vec<String>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
     /// PGW-C role unbound, which is what every deployment before #52 had.
     gtpc_addr: Option<String>,
@@ -1083,6 +1087,7 @@ impl Default for SmfConfig {
             emergency_dnns: emergency_dnns::default(),
             secondary_auth: Vec::new(),
             served_slices: Vec::new(),
+            nsi_list: Vec::new(),
             pools: Default::default(),
             session_types: Vec::new(),
             ethernet: Vec::new(),
@@ -1204,6 +1209,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
         })?;
         config.served_slices = served_slices::parse(smf.served_slices.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.served_slices {e}"))?;
+        config.nsi_list = served_slices::parse_nsi_list(smf.nsi_list.unwrap_or_default())
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.nsi_list {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
         config.pcc_rules = eps_bearer::checked_pcc_rules(smf.pcc_rules.unwrap_or_default());
         // #1502: an invalid block fails startup rather than leaving the measurement
@@ -1636,6 +1643,7 @@ async fn main() -> Result<()> {
             );
         }
         ctx.served_slices = config.served_slices.clone();
+        ctx.nsi_list = config.nsi_list.clone();
         let warning = served_slices::warning(&ctx.served_slices, udm::configured_pgw_fqdn());
         if let Some(text) = warning {
             log::warn!("{text}");
@@ -2532,6 +2540,10 @@ fn build_smf_nf_profile(
     let served = served.read().unwrap_or_else(|e| e.into_inner());
     if let Some(info) = served_slices::smf_info(&served.served_slices, udm::configured_pgw_fqdn()) {
         profile["smfInfo"] = info;
+    }
+    // #3724: `minItems: 1`, and an SMF without the list serves any instance.
+    if !served.nsi_list.is_empty() {
+        profile["nsiList"] = serde_json::json!(served.nsi_list);
     }
     if udm::enabled() {
         let notified =

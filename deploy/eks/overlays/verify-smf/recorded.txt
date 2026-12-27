@@ -147,12 +147,14 @@ limits before third=201/EST-ACCEPT refused=none upf=3
 limits before after_release=201/EST-ACCEPT refused=none other=200
 older-upf now associations=1 create=201/EST-ACCEPT f_teid=05
 older-upf before associations=2 create=504/EST-REJECT-26 f_teid=none
+two-pcfs now nsi_list=Slice_A,_1;nsi-2
 two-pcfs now sessions=20 connections=kept
 two-pcfs now modification=200/MOD-COMMAND update=pcf
 two-pcfs now delete=pcf
 two-pcfs now gone=none
 two-pcfs now back=pcf
 two-pcfs now same_set=pcf3
+two-pcfs before nsi_list=none
 two-pcfs before sessions=20 connections=20
 two-pcfs before modification=403/MOD-REJECT-29 update=pcf2
 two-pcfs before delete=pcf2

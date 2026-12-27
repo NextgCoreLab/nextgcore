@@ -99,6 +99,8 @@ limits after_release=201/EST-ACCEPT refused=1 other=200
 # older-upf (#3259 #3260): UP Function Features of two octets.
 older-upf associations=1 create=201/EST-ACCEPT f_teid=05(,05)*
 # two-pcfs (#2724 #3266): the NRF changes the order of the PCFs, then the sessions' own is gone.
+# nsi_list (#3724): the network slice instances in the profile of the SMF, spaces as _.
+two-pcfs nsi_list=Slice_A,_1;nsi-2
 two-pcfs sessions=20 connections=kept
 two-pcfs modification=200/MOD-COMMAND update=pcf
 two-pcfs delete=pcf
