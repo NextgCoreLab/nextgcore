@@ -90,6 +90,15 @@ impl HandoverAway {
             arrived: false,
         }
     }
+
+    /// A registration that goes on at `amf` ([`super::amf_reallocation`]). It can be there from
+    /// the first octet on, so no NAS message is sent to the UE from here any more.
+    pub(crate) fn with_registration(amf: &TargetAmf) -> Self {
+        Self {
+            commanded: true,
+            ..Self::to(amf)
+        }
+    }
 }
 
 /// A CreateUEContext that is ready to go. No `Debug`: it has the keys.
@@ -128,15 +137,10 @@ impl Offer {
         if !list.is_empty() {
             ue_context["eventSubscriptionList"] = json!(list);
         }
-        ue_context["seafData"] = json!({
-            "ngKsi": {
-                "tsc": if ue.nas_tsc == 0 { "NATIVE" } else { "MAPPED" },
-                "ksi": ue.nas_ksi,
-            },
-            "keyAmf": { "keyType": "KAMF", "keyVal": hexadecimal(&ue.kamf) },
-            "nh": hexadecimal(&ue.nh),
-            "ncc": ue.nhcc,
-        });
+        let mut seaf_data = seaf_data_json(ue);
+        seaf_data["nh"] = json!(hexadecimal(&ue.nh));
+        seaf_data["ncc"] = json!(ue.nhcc);
+        ue_context["seafData"] = seaf_data;
 
         let mut parts: Vec<SbiPart> = Vec::new();
         let mut content = |kind: &str, id: String, data: &[u8]| {
@@ -207,6 +211,17 @@ fn path_of(supi: &str, what: &str) -> String {
     format!("/namf-comm/v1/ue-contexts/{supi}{what}")
 }
 
+/// The `SeafData` of `ue` without a next hop (TS 29.518 §6.1.6.2.49).
+pub(super) fn seaf_data_json(ue: &AmfUe) -> Value {
+    json!({
+        "ngKsi": {
+            "tsc": if ue.nas_tsc == 0 { "NATIVE" } else { "MAPPED" },
+            "ksi": ue.nas_ksi,
+        },
+        "keyAmf": { "keyType": "KAMF", "keyVal": hexadecimal(&ue.kamf) },
+    })
+}
+
 fn hexadecimal(key: &[u8]) -> String {
     key.iter().map(|octet| format!("{octet:02x}")).collect()
 }
@@ -215,7 +230,7 @@ impl TargetAmf {
     /// A client that reaches this AMF only: no SCP and no redirect, which would give the keys to
     /// another one. The server has to prove by its certificate to be the instance that the NRF
     /// names. The `dev` profile has no TLS to do that with.
-    fn client(&self, wait: std::time::Duration) -> SbiClient {
+    pub(super) fn client(&self, wait: std::time::Duration) -> SbiClient {
         let profile = SbiProfile::resolve();
         let limit = crate::sbi_path::max_response_body_for(NfType::Amf);
         let config = sbi_client_config_for_profile(&self.host, self.port, profile)

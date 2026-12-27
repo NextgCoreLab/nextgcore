@@ -35,6 +35,9 @@ use crate::namf_handler::{
     N1N2MessageTransferReqData, N2InfoContainer, NgapIeType,
 };
 
+/// The registrations that go on at another AMF.
+#[path = "amf_reallocation.rs"]
+pub(crate) mod amf_reallocation;
 /// CreateUEContext and ReleaseUEContext.
 #[path = "handover_to_amf.rs"]
 pub(crate) mod handover_to_amf;
@@ -135,6 +138,13 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
                 };
                 handover_to_amf::is_from_target(ue_id, &cb.token, &peer)
             },
+        ),
+        // Namf_Communication N1MessageNotify of an AMF that passes a registration on (TS 29.518
+        // §5.2.2.3.5).
+        OAuth2CallbackExemption::for_verified_peer(
+            "POST",
+            "/namf-callback/v1/n1-message-notify/{token}",
+            |cb, peer| async move { amf_reallocation::is_from_an_amf(&cb.token, &peer) },
         ),
         // Nsmf_PDUSession SmContextStatusNotify (TS 29.502 §5.2.2.6), #1518.
         OAuth2CallbackExemption::for_verified_peer(
@@ -546,6 +556,14 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
         //   POST /namf-callback/v1/{AMF UE NGAP ID}/n2-info-notify/{token}
         "namf-callback" if parts.len() == 5 && parts[3] == "n2-info-notify" && method == "POST" => {
             handover_to_amf::handover_completed(parts[2], parts[4], &request)
+        }
+        // Namf_Communication N1MessageNotify of another AMF, POSTed to the callbackUri of the
+        // default subscription in the NF profile (TS 23.502 §4.2.2.2.3 step 7 (A)).
+        //   POST /namf-callback/v1/n1-message-notify/{token}
+        "namf-callback"
+            if parts.len() == 4 && parts[2] == "n1-message-notify" && method == "POST" =>
+        {
+            amf_reallocation::notified(parts[3], &request).await
         }
         //   POST /namf-callback/v1/{supi}/dereg-notify/{token}   (#753)
         //   POST /namf-callback/v1/{supi}/dereg-notify           (registrations
@@ -14792,6 +14810,7 @@ mod tests {
                 "POST /namf-callback/v1/{var}/ue-policy-notify/{token}/update",
                 "POST /namf-callback/v1/{var}/ue-policy-notify/{token}/terminate",
                 "POST /namf-callback/v1/{var}/n2-info-notify/{token}",
+                "POST /namf-callback/v1/n1-message-notify/{token}",
                 "POST /namf-callback/v1/{var}/{var}/sm-context-status/{token}",
                 "POST /namf-callback/v1/nf-status-notify/{token}",
                 "POST /namf-callback/v1/{var}/dereg-notify/{token}",

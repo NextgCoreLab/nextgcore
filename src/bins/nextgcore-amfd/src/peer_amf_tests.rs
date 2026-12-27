@@ -213,3 +213,216 @@ fn an_unusable_security_context_is_refused_2839() {
         assert!(read.is_err(), "{member} = {value}");
     }
 }
+
+fn slices(ssts: &[u8]) -> Value {
+    ssts.iter().map(|sst| json!({ "sst": sst })).collect()
+}
+
+/// An AMF for a registration: it serves SST 1 and SST 3 in 001-01 with TAC 1.
+fn for_registration(id: &str) -> Value {
+    json!({
+        "nfInstanceId": id, "nfType": "AMF", "nfStatus": "REGISTERED",
+        "plmnList": [{ "mcc": "001", "mnc": "01" }],
+        "sNssais": slices(&[1, 3]),
+        "amfInfo": {
+            "amfRegionId": "2A", "amfSetId": "0c2",
+            "taiList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": "000001" }],
+        },
+        "defaultNotificationSubscriptions": [
+            { "notificationType": "N1_MESSAGES", "n1MessageClass": "LPP", "callbackUri": "http://a:1/lpp" },
+            { "notificationType": "N1_MESSAGES", "n1MessageClass": "5GMM", "callbackUri": "http://a.example:8080/5gmm" },
+        ],
+    })
+}
+
+/// #3274: what an AMF has to be to get a registration.
+#[test]
+fn a_registration_fits_an_amf_that_serves_it_3274() {
+    let tai = Tai5gs {
+        plmn_id: PlmnId::new("001", "01"),
+        tac: 1,
+    };
+    let s = |sst, sd| SNssai { sst, sd };
+    let wanted = [s(1, None), s(3, None)];
+    let wanted = Wanted {
+        candidates: &[],
+        set: None,
+        slices: &wanted,
+        tai: &tai,
+    };
+    let ours = [PlmnId::new("001", "01")];
+    let fits = |p: &Value| takes_registration(p, &wanted, &ours, Some(OTHER));
+    let (amf, path) = fits(&for_registration(PEER)).expect("it fits");
+    assert_eq!((amf.host.as_str(), amf.port), ("a.example", 8080));
+    assert_eq!(
+        (amf.nf_instance_id.as_str(), path.as_str()),
+        (PEER, "/5gmm")
+    );
+
+    let plmn = |mnc: &str| json!({ "mcc": "001", "mnc": mnc });
+    let per_plmn =
+        |mnc: &str, ssts: &[u8]| json!([{ "plmnId": plmn(mnc), "sNssaiList": slices(ssts) }]);
+    let subscriptions = for_registration(PEER)["defaultNotificationSubscriptions"].take();
+    let none = Value::Null;
+    for (what, changes, is_fit) in [
+        (
+            "itself",
+            json!({ "nfInstanceId": OTHER.to_uppercase() }),
+            false,
+        ),
+        ("an SMF", json!({ "nfType": "SMF" }), false),
+        ("suspended", json!({ "nfStatus": "SUSPENDED" }), false),
+        ("no status", json!({ "nfStatus": none }), false),
+        ("another PLMN", json!({ "plmnList": [plmn("02")] }), false),
+        (
+            "another area",
+            json!({ "amfInfo": { "taiList": [{ "plmnId": plmn("01"), "tac": "000002" }] } }),
+            false,
+        ),
+        ("one slice", json!({ "sNssais": slices(&[1]) }), false),
+        ("no slice", json!({ "sNssais": [] }), false),
+        (
+            "any SD of them",
+            json!({ "sNssais": [{ "sst": 1, "wildcardSd": true }, { "sst": 3 }] }),
+            true,
+        ),
+        (
+            "a list of the PLMN",
+            json!({ "perPlmnSnssaiList": per_plmn("01", &[1]) }),
+            false,
+        ),
+        (
+            "a list of another PLMN",
+            json!({ "sNssais": none, "perPlmnSnssaiList": per_plmn("02", &[1, 3]) }),
+            false,
+        ),
+        (
+            "no callback",
+            json!({ "defaultNotificationSubscriptions": none }),
+            false,
+        ),
+        (
+            "a callback of a service",
+            json!({
+                "defaultNotificationSubscriptions": none,
+                "nfServices": [{ "defaultNotificationSubscriptions": subscriptions }],
+            }),
+            true,
+        ),
+        (
+            "of a service in the map",
+            json!({
+                "defaultNotificationSubscriptions": none,
+                "nfServiceList": { "1": { "defaultNotificationSubscriptions": subscriptions } },
+            }),
+            true,
+        ),
+        (
+            "a bad URI",
+            json!({ "defaultNotificationSubscriptions": [{
+            "notificationType": "N1_MESSAGES", "n1MessageClass": "5GMM", "callbackUri": "x",
+        }] }),
+            false,
+        ),
+    ] {
+        let mut profile = for_registration(PEER);
+        for (name, value) in changes.as_object().expect("an object") {
+            let profile = profile.as_object_mut().expect("an object");
+            match value {
+                Value::Null => profile.remove(name),
+                value => profile.insert(name.clone(), value.clone()),
+            };
+        }
+        assert_eq!(fits(&profile).is_some(), is_fit, "{what}");
+    }
+    let mut any = for_registration(PEER);
+    any.as_object_mut().expect("an object").remove("sNssais");
+    assert!(fits(&any).is_some(), "without a list it serves any slice");
+}
+
+/// The candidates of the NSSF first; else the AMF Set, of this PLMN only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nssf_says_which_amfs_are_asked_for_3274() {
+    use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
+    set_sbi_profile_override(SbiProfile::Dev);
+    let tai = Tai5gs {
+        plmn_id: PlmnId::new("001", "01"),
+        tac: 1,
+    };
+    let slices = [SNssai { sst: 3, sd: None }];
+    let ours = [PlmnId::new("001", "01")];
+    let mut second = for_registration(OTHER);
+    second["priority"] = json!(1);
+    let mut elsewhere = for_registration("3fa85f64-5717-4562-b3fc-2c9632839003");
+    elsewhere["amfInfo"]["amfSetId"] = json!("0c3");
+    elsewhere["priority"] = json!(0);
+    let all = json!([for_registration(PEER), second, elsewhere]);
+    let (_server, uri) = nrf(200, all).await;
+    let own_set = "001-01-2a-0C2";
+    let none: [&str; 0] = [];
+    for (candidates, set, found) in [
+        (&[OTHER][..], None, Some(OTHER)),
+        (
+            &["3fa85f64-5717-4562-b3fc-2c9632839009", PEER],
+            None,
+            Some(PEER),
+        ),
+        (
+            &["3fa85f64-5717-4562-b3fc-2c9632839009"],
+            Some(own_set),
+            None,
+        ),
+        (&none, Some(own_set), Some(OTHER)),
+        (&none, Some("001-02-2a-0c2"), None),
+        (&none, Some("001-01-2a-0c4"), None),
+        (&none, Some("001-01-2a"), None),
+        (&none, Some("001-01-2a-0c2-1"), None),
+        (&none, Some("001-01-2a&x=1-0c2"), None),
+        (&none, None, None),
+    ] {
+        let candidates: Vec<String> = candidates.iter().map(|id| id.to_string()).collect();
+        let wanted = Wanted {
+            candidates: &candidates,
+            set,
+            slices: &slices,
+            tai: &tai,
+        };
+        let got = amf_for_registration(&uri, &wanted, &ours, None).await;
+        let got = got
+            .expect("the NRF answers")
+            .map(|(amf, _)| amf.nf_instance_id);
+        assert_eq!(got.as_deref(), found, "{candidates:?} {set:?}");
+    }
+    let candidates = [PEER.to_string()];
+    let wanted = Wanted {
+        candidates: &candidates,
+        set: None,
+        slices: &slices,
+        tai: &tai,
+    };
+    let (_server, uri) = nrf(500, json!([])).await;
+    assert!(amf_for_registration(&uri, &wanted, &ours, None)
+        .await
+        .is_err());
+}
+
+/// #3274: a registration has no next hop, and none is taken over.
+#[test]
+fn a_context_without_a_next_hop_is_for_a_registration_3274() {
+    let mut context = ue_context();
+    let seaf = context["seafData"].as_object_mut().expect("an object");
+    seaf.remove("nh");
+    seaf.remove("ncc");
+    assert!(ReceivedSecurity::read(&context, &[2, 1], &[0, 1]).is_err());
+    let read = ReceivedSecurity::read_without_next_hop(&context, &[2, 1], &[0, 1]);
+    let Ok(read) = read else {
+        panic!("a good context");
+    };
+    let mut ue = AmfUe::new(1, 1);
+    let before = (ue.nh, ue.nhcc);
+    read.apply(&mut ue);
+    assert_eq!((ue.kamf, ue.nh, ue.nhcc), ([0xA1; 32], before.0, before.1));
+    context["seafData"]["keyAmfHDerivationInd"] = json!(true);
+    let read = ReceivedSecurity::read_without_next_hop(&context, &[2, 1], &[0, 1]);
+    assert!(read.is_err(), "a horizontal derivation");
+}

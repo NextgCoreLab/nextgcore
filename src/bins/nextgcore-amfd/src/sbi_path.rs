@@ -530,6 +530,12 @@ pub fn amf_nf_profile_json(
     // does not encode the profile's region and set (TS 23.003 §2.10.1), so GUAMIs
     // of another set than the first are left out, with a WARN: one `AmfInfo`
     // describes one AMF Set.
+    if let Some(slices) = served_slices_json() {
+        nf_profile["perPlmnSnssaiList"] = slices;
+    }
+    if let Some(entry) = crate::namf_server::amf_reallocation::default_subscription() {
+        nf_profile["defaultNotificationSubscriptions"] = serde_json::json!([entry]);
+    }
     if let Some(amf_info) = amf_info_json() {
         if let Some(obj) = nf_profile.as_object_mut() {
             obj.insert("amfInfo".to_string(), amf_info);
@@ -543,6 +549,26 @@ pub fn amf_nf_profile_json(
     }
 
     nf_profile
+}
+
+/// `perPlmnSnssaiList` (TS 29.510 Table 6.1.6.2.2-1): the slices that this AMF serves, for an AMF
+/// that looks for one of them. `None` when none is configured: it serves any then.
+fn served_slices_json() -> Option<serde_json::Value> {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let list: Vec<serde_json::Value> = ctx
+        .plmn_support
+        .iter()
+        .filter(|p| !p.s_nssai.is_empty())
+        .map(|p| {
+            let slices = p.s_nssai.iter().map(crate::slice_selection::snssai_to_json);
+            serde_json::json!({
+                "plmnId": { "mcc": p.plmn_id.mcc(), "mnc": p.plmn_id.mnc() },
+                "sNssaiList": slices.collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    (!list.is_empty()).then(|| list.into())
 }
 
 /// Initialize AMF SBI - build self NF instance and store in SBI context
@@ -5782,6 +5808,26 @@ pub async fn call_udm_sdm_get_smf_select_data(
         .ok()
         .filter(serde_json::Value::is_object)
         .ok_or_else(|| failed("the answer is no SmfSelectionSubscriptionData".to_string()))
+}
+
+/// Nudm_SDM_Get (nssai): GET /nudm-sdm/v2/{supi}/nssai, the subscribed slices alone (TS 29.503
+/// §5.2.2.2.2).
+pub(crate) async fn call_udm_sdm_get_nssai(
+    udm: &Producer,
+    supi: &str,
+) -> SbiResult<crate::slice_selection::Subscription> {
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
+    let failed = |e: String| SbiError::RequestFailed(format!("SDM nssai failed: {e}"));
+    let response = client.get(&format!("/nudm-sdm/v2/{supi}/nssai")).await;
+    let response = response.map_err(|e| failed(e.to_string()))?;
+    if !response.is_success() {
+        return Err(peer_status("SDM nssai", &response));
+    }
+    let body = response.http.content.as_deref().unwrap_or_default();
+    let nssai = serde_json::from_str::<serde_json::Value>(body).ok();
+    let nssai = nssai.filter(serde_json::Value::is_object);
+    let nssai = nssai.ok_or_else(|| failed("the answer is no Nssai".to_string()))?;
+    Ok(crate::slice_selection::Subscription::from_json(&nssai))
 }
 
 /// Decode an `AccessAndMobilitySubscriptionData` body into the subset of it the

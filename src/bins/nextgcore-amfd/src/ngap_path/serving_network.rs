@@ -12,6 +12,7 @@ pub(super) fn apply_initial_ue_message(
     message: &crate::ngap_asn1::InitialUeMessageData,
 ) {
     apply_user_location(amf_ue, &message.user_location_info);
+    amf_ue.ue_context_request = message.ue_context_request;
     if message.redcap_indication {
         if !amf_ue.redcap_indication {
             log::info!("UE indicates RedCap (Reduced Capability) device");

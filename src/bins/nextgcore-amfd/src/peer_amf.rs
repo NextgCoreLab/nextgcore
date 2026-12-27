@@ -9,7 +9,7 @@ use nextgcore_sbi::owner_binding::{
 };
 use serde_json::Value;
 
-use crate::context::{AmfUe, PlmnId, Tai5gs, UeSecurityCapability};
+use crate::context::{AmfUe, PlmnId, SNssai, Tai5gs, UeSecurityCapability};
 use crate::namf_server::handover_to_amf::TargetAmf;
 
 /// The AMF that sent `request`, by its NF instance ID, or why its keys are not taken.
@@ -75,16 +75,21 @@ pub(crate) async fn amf_of_tai(
         None => nextgcore_sbi::context::global_context().get_nrf_uri().await,
     };
     let nrf_uri = nrf_uri.ok_or("no NRF is configured to find the target AMF")?;
-    let plmns: Vec<PlmnId> = {
-        let ctx = crate::context::amf_self();
-        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-        ctx.served_guami.iter().map(|g| g.plmn_id.clone()).collect()
-    };
-    let own = nextgcore_sbi::context::global_context()
-        .get_self_instance()
-        .await;
-    let own = own.map(|own| own.id);
-    amf_of_tai_at(&nrf_uri, tai, &plmns, own.as_deref()).await
+    let own = own_instance_id().await;
+    amf_of_tai_at(&nrf_uri, tai, &own_plmns(), own.as_deref()).await
+}
+
+/// The PLMNs of the GUAMIs of this AMF.
+pub(crate) fn own_plmns() -> Vec<PlmnId> {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.served_guami.iter().map(|g| g.plmn_id.clone()).collect()
+}
+
+/// The NF instance ID that this AMF has at the NRF.
+pub(crate) async fn own_instance_id() -> Option<String> {
+    let ctx = nextgcore_sbi::context::global_context();
+    ctx.get_self_instance().await.map(|own| own.id)
 }
 
 pub(crate) async fn amf_of_tai_at(
@@ -128,6 +133,141 @@ pub(crate) async fn amf_of_tai_at(
     Ok(found.into_iter().next().map(|(_, _, amf)| amf))
 }
 
+/// The AMF that a registration is to go to (TS 23.502 §4.2.2.2.3 step 3).
+pub(crate) struct Wanted<'a> {
+    /// `candidateAmfList` of the NSSF: NF instance IDs.
+    pub(crate) candidates: &'a [String],
+    /// `targetAmfSet` of the NSSF: `MCC-MNC-Region-Set` (TS 29.531 Table 6.1.6.2.2-1).
+    pub(crate) set: Option<&'a str>,
+    /// It has to serve all of them.
+    pub(crate) slices: &'a [SNssai],
+    pub(crate) tai: &'a Tai5gs,
+}
+
+/// How many candidates of the NSSF are looked up.
+const MOST_CANDIDATES: usize = 4;
+
+/// The AMF for a registration, and the `callbackUri` where it takes it: one of `plmns`, not
+/// `own`, that has a default subscription for the 5GMM messages of such a registration. `None`:
+/// the NRF at `nrf_uri` names none. An AMF of an earlier release has no such subscription.
+pub(crate) async fn amf_for_registration(
+    nrf_uri: &str,
+    wanted: &Wanted<'_>,
+    plmns: &[PlmnId],
+    own: Option<&str>,
+) -> Result<Option<(TargetAmf, String)>, String> {
+    let fits = |p: &Value| takes_registration(p, wanted, plmns, own);
+    for id in wanted.candidates.iter().take(MOST_CANDIDATES) {
+        if let Some(found) = amf_profile(nrf_uri, id).await?.as_ref().and_then(fits) {
+            return Ok(Some(found));
+        }
+    }
+    let Some((plmn, region, set)) = wanted.set.and_then(amf_set) else {
+        return Ok(None);
+    };
+    if !wanted.candidates.is_empty() || !plmns.contains(&plmn) {
+        return Ok(None);
+    }
+    let query = format!("amf-region-id={region}&amf-set-id={set}");
+    let mut profiles = amf_profiles(nrf_uri, &query).await?;
+    profiles.retain(|p| {
+        let is = |name: &str, id: &str| {
+            let named = p["amfInfo"][name].as_str();
+            named.is_some_and(|named| named.eq_ignore_ascii_case(id))
+        };
+        is("amfRegionId", region) && is("amfSetId", set)
+    });
+    profiles.sort_by_key(|p| p["priority"].as_u64().unwrap_or(u64::MAX));
+    Ok(profiles.iter().find_map(fits))
+}
+
+/// The parts of an `MCC-MNC-Region-Set`.
+fn amf_set(name: &str) -> Option<(PlmnId, &str, &str)> {
+    let mut parts = name.split('-');
+    let (mcc, mnc) = (parts.next()?, parts.next()?);
+    let (region, set) = (parts.next()?, parts.next()?);
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_whole = parts.next().is_none()
+        && (mcc.len() == 3 && digits(mcc))
+        && ((2..=3).contains(&mnc.len()) && digits(mnc))
+        && (region.len() == 2 && hex(region))
+        && (set.len() == 3 && hex(set));
+    is_whole.then(|| (PlmnId::new(mcc, mnc), region, set))
+}
+
+fn takes_registration(
+    profile: &Value,
+    wanted: &Wanted<'_>,
+    plmns: &[PlmnId],
+    own: Option<&str>,
+) -> Option<(TargetAmf, String)> {
+    let id = profile["nfInstanceId"].as_str()?;
+    let plmn = &wanted.tai.plmn_id;
+    let (mcc, mnc) = (plmn.mcc(), plmn.mnc());
+    let fits = profile["nfType"] == "AMF"
+        && profile["nfStatus"] == "REGISTERED"
+        && is_of_plmn(profile, plmns)
+        && !own.is_some_and(|own| same_nf_instance_id(own, id))
+        && serves_slices(profile, plmn, wanted.slices)
+        && crate::sbi_path::info_serves_tai(&profile["amfInfo"], (&mcc, &mnc), wanted.tai.tac);
+    if !fits {
+        return None;
+    }
+    let uri = registration_callback(profile)?;
+    let (host, port, path) = crate::namf_server::parse_http_uri(uri)?;
+    let nf_instance_id = id.to_string();
+    let amf = TargetAmf {
+        nf_instance_id,
+        host,
+        port,
+    };
+    Some((amf, path))
+}
+
+/// The `callbackUri` of the default subscription of an AMF, or of one of its services, for the
+/// registrations that another AMF passes on (TS 29.510 Table 6.1.6.2.4-1).
+fn registration_callback(profile: &Value) -> Option<&str> {
+    let services = profile["nfServices"].as_array().into_iter().flatten();
+    let map = profile["nfServiceList"].as_object();
+    let map = map.into_iter().flat_map(|services| services.values());
+    std::iter::once(profile)
+        .chain(services)
+        .chain(map)
+        .filter_map(|holder| holder["defaultNotificationSubscriptions"].as_array())
+        .flatten()
+        .filter(|s| s["notificationType"] == "N1_MESSAGES" && s["n1MessageClass"] == "5GMM")
+        .find_map(|s| s["callbackUri"].as_str())
+}
+
+/// Whether the NF of `profile` serves all of `slices` in `plmn`. One without a list serves any
+/// (TS 29.510 Table 6.1.6.2.2-1).
+fn serves_slices(profile: &Value, plmn: &PlmnId, slices: &[SNssai]) -> bool {
+    let per_plmn = profile["perPlmnSnssaiList"].as_array();
+    let of_plmn = per_plmn.into_iter().flatten().find(|entry| {
+        let id = &entry["plmnId"];
+        let (mcc, mnc) = (id["mcc"].as_str(), id["mnc"].as_str());
+        mcc.zip(mnc)
+            .is_some_and(|(mcc, mnc)| PlmnId::new(mcc, mnc) == *plmn)
+    });
+    let list = match (of_plmn, per_plmn, profile.get("sNssais")) {
+        (Some(entry), ..) => &entry["sNssaiList"],
+        (None, _, Some(list)) => list,
+        (None, None, None) => return true,
+        (None, Some(_), None) => return false,
+    };
+    let list = list.as_array().map(Vec::as_slice).unwrap_or_default();
+    let serves = |s: &SNssai| {
+        list.iter().any(|served| {
+            let any_sd = served["wildcardSd"] == true && served["sst"] == s.sst;
+            any_sd
+                || crate::slice_selection::snssai_from_json(served)
+                    .is_some_and(|served| served == crate::slice_selection::normal(s))
+        })
+    };
+    slices.iter().all(serves)
+}
+
 /// The AMFs that the NRF finds with `query`, within [`NRF_WAIT`].
 async fn amf_profiles(nrf_uri: &str, query: &str) -> Result<Vec<Value>, String> {
     let limit = crate::sbi_path::MAX_NRF_RESPONSE_BODY;
@@ -164,8 +304,8 @@ fn is_of_plmn(profile: &Value, plmns: &[PlmnId]) -> bool {
 /// The NAS security context of a UE, as another AMF gave it. No `Debug`: it has the keys.
 pub(crate) struct ReceivedSecurity {
     kamf: [u8; 32],
-    nh: [u8; 32],
-    ncc: u8,
+    /// The NH and its NCC, which a UE in a handover has.
+    next_hop: Option<([u8; 32], u8)>,
     tsc: u8,
     ksi: u8,
     ul_count: u32,
@@ -189,6 +329,24 @@ impl ReceivedSecurity {
         integrity: &[u8],
         ciphering: &[u8],
     ) -> Result<Self, &'static str> {
+        let read = Self::read_without_next_hop(ue_context, integrity, ciphering)?;
+        let seaf = &ue_context["seafData"];
+        let nh = key(&seaf["nh"]).ok_or("seafData.nh is missing or malformed")?;
+        let ncc = seaf["ncc"].as_u64().filter(|ncc| *ncc <= 7);
+        let ncc = ncc.ok_or("seafData.ncc is missing or malformed")?;
+        Ok(Self {
+            next_hop: Some((nh, ncc as u8)),
+            ..read
+        })
+    }
+
+    /// The same of a UE whose gNB has no key yet: it gets the K_gNB of the K_AMF and the uplink
+    /// NAS COUNT (TS 33.501 Annex A.9).
+    pub(crate) fn read_without_next_hop(
+        ue_context: &Value,
+        integrity: &[u8],
+        ciphering: &[u8],
+    ) -> Result<Self, &'static str> {
         let seaf = &ue_context["seafData"];
         for (name, why) in [
             ("keyAmfHDerivationInd", "a derived K_AMF is not supported"),
@@ -203,9 +361,7 @@ impl ReceivedSecurity {
             return Err("seafData.keyAmf is no K_AMF");
         }
         let kamf = key(&seaf["keyAmf"]["keyVal"]).ok_or("seafData.keyAmf is no K_AMF")?;
-        let nh = key(&seaf["nh"]).ok_or("seafData.nh is missing or malformed")?;
         let up_to = |v: &Value, max: u64| v.as_u64().filter(|v| *v <= max);
-        let ncc = up_to(&seaf["ncc"], 7).ok_or("seafData.ncc is missing or malformed")?;
         let ksi = up_to(&seaf["ngKsi"]["ksi"], 6).ok_or("seafData.ngKsi is malformed")?;
         let tsc = match seaf["ngKsi"]["tsc"].as_str() {
             Some("NATIVE") => 0,
@@ -235,8 +391,7 @@ impl ReceivedSecurity {
         let octet = |i: usize| capability.get(i + 2).copied().unwrap_or(0);
         Ok(Self {
             kamf,
-            nh,
-            ncc: ncc as u8,
+            next_hop: None,
             tsc,
             ksi: ksi as u8,
             ul_count: count("nasUplinkCount").ok_or("nasUplinkCount is missing or malformed")?,
@@ -258,8 +413,10 @@ impl ReceivedSecurity {
     pub(crate) fn apply(self, ue: &mut AmfUe) {
         ue.replace_kamf(self.kamf);
         ue.as_kamf = None;
-        ue.nh = self.nh;
-        ue.nhcc = self.ncc;
+        if let Some((nh, ncc)) = self.next_hop {
+            ue.nh = nh;
+            ue.nhcc = ncc;
+        }
         ue.nas_tsc = self.tsc;
         ue.nas_ksi = self.ksi;
         ue.ul_count = self.ul_count;

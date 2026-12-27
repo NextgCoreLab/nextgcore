@@ -4621,6 +4621,47 @@ pub fn build_downlink_ran_configuration_transfer(son_transfer: &[u8]) -> Option<
     Some(pdu)
 }
 
+/// `pdu`, a DOWNLINK NAS TRANSPORT or INITIAL CONTEXT SETUP REQUEST, with the Old AMF IE `name`
+/// at its place in the object set, after the two UE IDs (TS 38.413 §9.2.5.2, §9.2.2.1).
+pub(crate) fn with_old_amf(pdu: Vec<u8>, name: &str) -> Vec<u8> {
+    insert_old_amf(&pdu, name).unwrap_or_else(|| {
+        log::error!("The Old AMF IE cannot be added to a message for the gNB");
+        pdu
+    })
+}
+
+fn insert_old_amf(pdu: &[u8], name: &str) -> Option<Vec<u8>> {
+    use ngap_gen::InitiatingMessageValue as Value;
+    const AT: usize = 2;
+    let id = ngap_gen::ProtocolIE_ID(ngap_gen::ID_OLD_AMF);
+    let criticality = ngap_gen::Criticality(ngap_gen::Criticality::REJECT);
+    let name = ngap_gen::AMFName(name.to_string());
+    let mut decoded = nextgcore_ngap_gen::decode(pdu).ok()?;
+    let ngap_gen::NGAP_PDU::InitiatingMessage(message) = &mut decoded else {
+        return None;
+    };
+    match &mut message.value {
+        Value::Id_DownlinkNASTransport(message) => message.protocol_i_es.0.insert(
+            AT,
+            ngap_gen::DownlinkNASTransportProtocolIEs_Entry {
+                id,
+                criticality,
+                value: ngap_gen::DownlinkNASTransportProtocolIEs_EntryValue::Id_OldAMF(name),
+            },
+        ),
+        Value::Id_InitialContextSetup(message) => message.protocol_i_es.0.insert(
+            AT,
+            ngap_gen::InitialContextSetupRequestProtocolIEs_Entry {
+                id,
+                criticality,
+                value: ngap_gen::InitialContextSetupRequestProtocolIEs_EntryValue::Id_OldAMF(name),
+            },
+        ),
+        _ => return None,
+    }
+    nextgcore_ngap_gen::encode(&decoded).ok()
+}
+
 /// `pdu`, a PAGING or INITIAL CONTEXT SETUP REQUEST, with the UE Radio Capability for Paging
 /// `capability` (the IE value octet for octet, #2687) at its place in the object set. `pdu` as
 /// it is when there is none, or when the two do not go into one message.

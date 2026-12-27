@@ -1965,10 +1965,19 @@ pub async fn run() -> Result<()> {
     sbi_path::set_sbi_tls_active(sbi_profile.is_production());
     if !sbi_profile.is_production() && namf_server::inter_amf_handover::is_on() {
         log::warn!(
-            "SBI profile dev: in a handover between AMFs the keys of the UE are given and taken \
-             without mutual TLS. Never use this outside of a test network"
+            "SBI profile dev: in a handover or a re-allocation between AMFs the keys of the UE \
+             are given and taken without mutual TLS. Never use this outside of a test network"
         );
     }
+    // Before the NF profile is built, which offers what is decided here.
+    let accept_any = std::env::var(namf_server::amf_reallocation::ACCEPT_ANY).ok();
+    namf_server::amf_reallocation::configure(
+        sbi_profile.is_production(),
+        oauth2_required(&args.config),
+        !nrf_uri.is_empty(),
+        accept_any.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
     // #273: perform the producer half of TS 29.500 §6.4. The heartbeat worker
     // registered below publishes this AMF's UE load (registered UEs against
     // `max_num_of_ue`) to the process reporter on every tick, and this makes each
