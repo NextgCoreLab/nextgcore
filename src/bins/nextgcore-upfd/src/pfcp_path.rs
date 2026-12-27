@@ -7689,7 +7689,7 @@ mod tests {
         payload.extend_from_slice(&path_qos_control_ie());
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x10, 0x01, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x01, 0, 0, 0, 0, 0, 0x02]);
         assert!(!dp.path_qos.lock().unwrap().values().any(|m| m.is_active()));
     }
 
@@ -7734,7 +7734,7 @@ mod tests {
         payload.extend_from_slice(&path_qos_control_ie());
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x10, 0x01, 0, 0, 0x04, 0, 0, 0]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x01, 0, 0, 0x04, 0, 0, 0x02]);
         assert!(dp.path_qos.lock().unwrap().of(&SMF_NODE_IE).controls()[0].n3);
 
         // Association Update with a periodic control on an explicit peer.
@@ -7934,7 +7934,7 @@ mod tests {
         payload.extend_from_slice(&n6_delay_control_ie(1, [10, 0, 0, 1]));
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x10, 0x01, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x01, 0, 0, 0, 0, 0, 0x02]);
         assert_eq!(find(&resp, 354), None);
         assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
         let mut upd = crate::n4_build::PfcpMessageBuilder::new();
@@ -7943,7 +7943,7 @@ mod tests {
         upd.extend_from_slice(&n6_delay_control_ie(2, [10, 0, 0, 2]));
         let resp = exchange(&smf, addr, &encode_pfcp(7, None, 2, &upd)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x10, 0x01, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x01, 0, 0, 0, 0, 0, 0x02]);
         assert_eq!(find(&resp, 354), None);
         assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
     }
@@ -7966,7 +7966,7 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(
             up_features(&resp),
-            vec![0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x02]
+            vec![0x14, 0x01, 0, 0, 0, 0, 0, 0x02, 0, 0x02]
         );
         assert_eq!(find(&resp, 354), Some(vec![0x04]), "STAMP");
         assert_eq!(n6_ids(&dp), vec![1]);
@@ -17247,14 +17247,15 @@ mod tests {
             let kind = pfcp_type::SESSION_MODIFICATION_REQUEST;
             encode_pfcp(kind, Some(upf_seid), seq.get(), &body)
         };
-        let action = |action: u8| {
+        let far = |ie: u16, action: u8| {
             let far = ies(&[
                 (pfcp_ie::FAR_ID, &2u32.to_be_bytes()),
                 (pfcp_ie::APPLY_ACTION, &[action, 0]),
                 (pfcp_ie::BAR_ID, &[1]),
             ]);
-            ies(&[(pfcp_ie::UPDATE_FAR, &far)])
+            ies(&[(ie, &far)])
         };
+        let action = |action: u8| far(pfcp_ie::UPDATE_FAR, action);
         let bar = |more: &[(u16, &[u8])]| ies(&[&[(pfcp_ie::BAR_ID, &[1u8][..])], more].concat());
         let create = ies(&[(pfcp_ie::CREATE_BAR, &bar(&[]))]);
         const DURATION: u16 = pfcp_ie::DL_BUFFERING_DURATION;
@@ -17276,7 +17277,7 @@ mod tests {
         let minutes = Duration::from_secs(5 * 60);
 
         for (body, expected) in [
-            ([create, action(0x0c)].concat(), None),
+            ([create, far(pfcp_ie::CREATE_FAR, 0x0c)].concat(), None),
             // 5 minutes and 300 packets, then the count alone.
             (
                 update(&[(DURATION, &[0x25]), (COUNT, &[1, 44])]),
