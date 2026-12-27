@@ -908,9 +908,13 @@ fn start(r: &str, smf_seid: u64) {
     start_in(r, smf_seid, Duration::ZERO);
 }
 
+/// A session has one task, so that its requests go out one after the other: one that it has
+/// already ends.
 fn start_in(r: &str, smf_seid: u64, wait: Duration) {
     let woken = Arc::new(Notify::new());
-    tasks().insert(smf_seid, woken.clone());
+    if let Some(replaced) = tasks().insert(smf_seid, woken.clone()) {
+        replaced.notify_one();
+    }
     let r = r.to_string();
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
@@ -953,12 +957,16 @@ fn look(r: &str, smf_seid: u64) -> Option<Now> {
 }
 
 /// The task of the charging session of `r`.
-async fn run(r: &str, smf_seid: u64, woken: &Notify) {
+async fn run(r: &str, smf_seid: u64, woken: &Arc<Notify>) {
     let mut sending = Sending::default();
     let mut end = None;
     let mut lost = false;
     loop {
         let mut until = None;
+        let is_replaced = |t: &Arc<Notify>| !Arc::ptr_eq(t, woken);
+        if tasks().get(&smf_seid).is_some_and(is_replaced) {
+            return;
+        }
         match look(r, smf_seid) {
             None => return,
             Some(Now::Going(binding, session)) => {
@@ -1453,6 +1461,12 @@ pub(crate) fn handle_notify(r: &str, request: &SbiRequest) -> SbiResponse {
 #[cfg(test)]
 pub(crate) fn start_for_test(smf_seid: u64) {
     start("", smf_seid);
+}
+
+/// The task of session `smf_seid`, which lives as long as this can be upgraded.
+#[cfg(test)]
+pub(crate) fn task_for_test(smf_seid: u64) -> std::sync::Weak<Notify> {
+    tasks().get(&smf_seid).map(Arc::downgrade).expect("a task")
 }
 
 #[cfg(test)]

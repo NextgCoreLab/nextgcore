@@ -773,8 +773,8 @@ pub(crate) fn kept_count() -> usize {
     ended().waiting.len()
 }
 
-/// The last request of the ended session `smf_seid` went out as often as is set, and no CHF took
-/// it. No more than `keep_sessions` wait like this: the oldest ones are lost. A session that is
+/// The last request of the ended session `smf_seid` was tried as often as is set, and no CHF took
+/// it. A try that the client held back, since the CHF rejects requests, is one of them. No more than `keep_sessions` wait like this: the oldest ones are lost. A session that is
 /// only about to end is none of them, however many there are.
 pub(crate) fn waits_for_chf(smf_seid: u64) {
     let most = charging::settings().keep_sessions;
