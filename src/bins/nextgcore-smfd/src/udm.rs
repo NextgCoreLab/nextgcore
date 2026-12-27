@@ -143,6 +143,7 @@ pub struct SubscribedSmData {
     pub static_address: crate::static_address::StaticAddress,
     /// The networks behind the UE (#3563).
     pub framed_routes: crate::framed_routes::FramedRoutes,
+    pub unusable_routes: crate::framed_routes::Unusable,
     /// `secondaryAuth`: a DN-AAA server has to authenticate the UE (#2670).
     pub secondary_auth: bool,
 }
@@ -466,6 +467,7 @@ pub fn parse_sm_data(
         .filter_map(|g| g.as_str().map(str::to_string))
         .collect();
 
+    let (framed_routes, unusable_routes) = crate::framed_routes::FramedRoutes::of(config);
     let ambr = &config["sessionAmbr"];
     let qos = &config["5gQosProfile"];
     Ok(SubscribedSmData {
@@ -485,7 +487,8 @@ pub fn parse_sm_data(
         up_security,
         ethernet: crate::ethernet::Subscribed::of(config),
         static_address,
-        framed_routes: crate::framed_routes::FramedRoutes::of(config),
+        framed_routes,
+        unusable_routes,
         secondary_auth: config["secondaryAuth"] == true,
     })
 }

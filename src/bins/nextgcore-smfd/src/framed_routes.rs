@@ -89,6 +89,28 @@ impl Route {
     }
 }
 
+/// Whether a session of `session_type` has IPv4 and IPv6.
+fn families(session_type: u8) -> (bool, bool) {
+    let has = |one| [one, IPV4V6].contains(&session_type);
+    (has(IPV4), has(IPV6))
+}
+
+/// How many entries of a subscription are no prefix. The session that is set up without them
+/// tells of them, and not each reading of the subscription.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unusable {
+    pub v4: usize,
+    pub v6: usize,
+}
+
+impl Unusable {
+    /// Those that a session of `session_type` would have.
+    pub fn for_type(&self, session_type: u8) -> usize {
+        let (v4, v6) = families(session_type);
+        usize::from(v4) * self.v4 + usize::from(v6) * self.v6
+    }
+}
+
 /// The framed routes of a session or of a subscription, sorted, each once.
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
@@ -102,10 +124,10 @@ impl std::fmt::Debug for FramedRoutes {
 }
 
 impl FramedRoutes {
-    /// Of a `DnnConfiguration`. An entry that is no prefix is left out: the session is worth
-    /// more than the route.
-    pub fn of(config: &Value) -> Self {
-        let mut found = Vec::new();
+    /// Of a `DnnConfiguration`, and the entries that are no prefix. Those are left out: the
+    /// session is worth more than the route.
+    pub fn of(config: &Value) -> (Self, Unusable) {
+        let (mut found, mut unusable) = (Vec::new(), Unusable::default());
         for (list, member, ipv4) in [
             ("ipv4FrameRouteList", "ipv4Mask", true),
             ("ipv6FrameRouteList", "ipv6Prefix", false),
@@ -114,14 +136,12 @@ impl FramedRoutes {
                 let route = entry[member].as_str().and_then(Route::parse);
                 match route.filter(|r| r.addr.is_ipv4() == ipv4) {
                     Some(route) => found.push(route),
-                    None => {
-                        NOT_APPLIED.inc(&["unusable"]);
-                        log::warn!("sm-data: an entry of {list} is no prefix and is left out");
-                    }
+                    None if ipv4 => unusable.v4 += 1,
+                    None => unusable.v6 += 1,
                 }
             }
         }
-        found.into_iter().collect()
+        (found.into_iter().collect(), unusable)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -135,8 +155,7 @@ impl FramedRoutes {
     /// What a session of `session_type` has of them: "only applicable for PDU Sessions of the
     /// IP type" (TS 23.501 §5.6.14).
     pub fn for_type(&self, session_type: u8) -> Self {
-        let v4 = [IPV4, IPV4V6].contains(&session_type);
-        let v6 = [IPV6, IPV4V6].contains(&session_type);
+        let (v4, v6) = families(session_type);
         let has = |r: &&Route| if r.addr.is_ipv4() { v4 } else { v6 };
         self.iter().filter(has).copied().collect()
     }
@@ -204,13 +223,18 @@ pub(crate) fn not_applied(
     reason: &'static str,
     why: &str,
 ) {
-    if routes.is_empty() {
-        return;
+    left_out(sm_context_ref, routes.0.len(), reason, why);
+    if !routes.is_empty() {
+        log::debug!("ref={sm_context_ref}: not applied: {:?}", routes.0);
     }
-    routes.iter().for_each(|_| NOT_APPLIED.inc(&[reason]));
-    let count = routes.0.len();
-    log::warn!("ref={sm_context_ref}: set up without {count} framed route(s): {why}");
-    log::debug!("ref={sm_context_ref}: not applied: {:?}", routes.0);
+}
+
+/// The session `sm_context_ref` is set up without `count` of its routes.
+pub(crate) fn left_out(sm_context_ref: &str, count: usize, reason: &'static str, why: &str) {
+    if count > 0 {
+        (0..count).for_each(|_| NOT_APPLIED.inc(&[reason]));
+        log::warn!("ref={sm_context_ref}: set up without {count} framed route(s): {why}");
+    }
 }
 
 /// `wanted` without the routes that the new session `sm_context_ref` of `supi` cannot have,

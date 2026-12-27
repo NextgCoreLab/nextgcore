@@ -7193,6 +7193,13 @@ async fn establish_sm_context(
     let subscribed_routes = subscribed.as_ref();
     let subscribed_routes = subscribed_routes.map(|s| s.framed_routes.for_type(selected_type));
     let wanted = subscribed_routes.clone().unwrap_or_default();
+    if let Some(unusable) = subscribed.as_ref().map(|s| s.unusable_routes) {
+        let (count, why) = (
+            unusable.for_type(selected_type),
+            "their entries are no prefix",
+        );
+        framed_routes::left_out(&sm_context_ref, count, "unusable", why);
+    }
     let routes = match ctx.read() {
         Ok(ctx) => framed_routes::possible(&ctx, &sm_context_ref, &supi, ue, &wanted),
         Err(_) => FramedRoutes::default(),

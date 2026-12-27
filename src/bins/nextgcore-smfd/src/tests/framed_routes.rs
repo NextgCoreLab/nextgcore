@@ -2,7 +2,7 @@
 
 use super::ipv6_sessions::{all_of, id_of, in_use, Configured};
 use super::session_release::{amf, contexts_of, sent, until, Posts};
-use super::subscription::{configured, outcome, udm_answering, Answer};
+use super::subscription::{configured, outcome, udm_answering, Answer, Calls};
 use super::*;
 use crate::cp_tunnel::CpTunnel;
 use crate::framed_routes::{completed, FramedRoutes, Held, Route};
@@ -34,7 +34,7 @@ fn lists(v4: &[&str], v6: &[&str]) -> Value {
 
 #[test]
 fn the_routes_of_a_subscription_are_read_3563() {
-    let of = |v: Value| FramedRoutes::of(&v);
+    let of = |v: Value| FramedRoutes::of(&v).0;
     assert!(of(json!({})).is_empty());
     assert!(of(json!({ "ipv4FrameRouteList": null, "ipv6FrameRouteList": "no" })).is_empty());
     // The order and the host bits say nothing.
@@ -57,7 +57,7 @@ fn the_routes_of_a_subscription_are_read_3563() {
     ];
     assert_eq!(read, routes(&same));
     // One that is no prefix of its family leaves the others.
-    let read = of(lists(
+    let (read, unusable) = FramedRoutes::of(&lists(
         &[
             "192.168.1.0",
             "192.168.1.0/33",
@@ -68,6 +68,8 @@ fn the_routes_of_a_subscription_are_read_3563() {
         &["10.8.0.0/16", "2001:db8::/129", "2001:db8:a::/48"],
     ));
     assert_eq!(read, routes(&["10.9.0.0/16", "2001:db8:a::/48"]));
+    let counts = [IPV4, IPV6, IPV4V6, ETHERNET].map(|t| unusable.for_type(t));
+    assert_eq!(counts, [4, 2, 6, 0]);
     let data = json!([{
         "singleNssai": { "sst": 1 },
         "dnnConfigurations": { "internet": lists(&["10.9.0.0/16"], &[]) },
@@ -161,6 +163,7 @@ struct Rig {
     seen: Seen1874,
     udm: nextgcore_sbi::server::SbiServer,
     answer: Answer,
+    udm_calls: Calls,
     amf: nextgcore_sbi::server::SbiServer,
     amf_port: u16,
     posts: Posts,
@@ -187,7 +190,7 @@ async fn rig(_held: &crate::context::AmbientRestore<'_>, frrt: bool) -> Rig {
     tunnel.works_for_test(&upf.client, true).await;
     cp_tunnel::set_global(Some(tunnel));
     let (peers, seen) = create_peers_1874(CreateStage1874::Pfcp).await;
-    let (udm, _, answer, _) = udm_answering().await;
+    let (udm, _, answer, udm_calls) = udm_answering().await;
     let (amf, amf_port, posts) = amf((200, "N1_N2_TRANSFER_INITIATED")).await;
     Rig {
         upf,
@@ -195,6 +198,7 @@ async fn rig(_held: &crate::context::AmbientRestore<'_>, frrt: bool) -> Rig {
         seen,
         udm,
         answer,
+        udm_calls,
         amf,
         amf_port,
         posts,
@@ -400,6 +404,29 @@ async fn a_route_that_is_not_free_is_left_out_3563() {
     assert_eq!(count("taken") - before, 1);
     assert_eq!(contexts_of(a).len(), 1, "the other UE's session goes on");
     assert!(rig.release_commands().is_empty());
+    rig.end().await;
+}
+
+/// An entry that is no prefix is counted for the session that is set up without it, and not
+/// again when the subscription is read for a notification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unusable_entry_is_counted_once_3563() {
+    let state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let ambient = crate::context::AmbientRestore::new(&state);
+    let rig = rig(&ambient, true).await;
+    let supi = "imsi-001010000035639";
+    let good = "192.168.1.0/24";
+    rig.subscribed(&[good, "192.168.2.0"], &["x", "y"]);
+    let before = count("unusable");
+    assert_eq!(rig.make(supi, 5, IPV4).await.status, 201);
+    assert_eq!(rig.established(), [with(&[good], false)]);
+    assert_eq!(count("unusable") - before, 1);
+    let (reference, binding) = contexts_of(supi).remove(0);
+    rig.udm_calls.lock().unwrap().clear();
+    assert_eq!(changed(&reference, &binding).await, 204);
+    let calls = rig.udm_calls.lock().unwrap().clone();
+    assert!(calls.iter().any(|(_, uri)| uri.contains("/sm-data")));
+    assert_eq!(count("unusable") - before, 1);
     rig.end().await;
 }
 
