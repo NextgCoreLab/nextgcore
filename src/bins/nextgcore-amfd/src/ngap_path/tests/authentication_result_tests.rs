@@ -77,8 +77,9 @@ async fn a_failed_security_mode_control_removes_the_result_3162() {
                 request[ia] = 0x80;
             }
             let ausf = Ausf::of(&rig, vec![method.starts(), method.confirms(None)]).await;
-            // A 404 is as good as a 204. After a 500 it is not asked again.
-            let status = [204, 404, 500][usize::from(n) % 3];
+            // A 404 is as good as a 204. After a 500 it is asked again (#3699).
+            let tries = crate::sbi_path::PEER_UPDATE_ATTEMPTS as usize;
+            let (status, asked) = [(204, 1), (404, 1), (500, tries)][usize::from(n) % 3];
             ausf.removal.store(status, Ordering::SeqCst);
             let ue = rig
                 .connect(ASSOC, 3162 + u32::from(n), request.clone())
@@ -107,7 +108,8 @@ async fn a_failed_security_mode_control_removes_the_result_3162() {
                 }
             }
             assert!(!rig.server.ue_auth_state.contains(ue.0), "{what}");
-            assert_eq!(ausf.removed(1).await, [the_result(method)], "{what}");
+            let expected = vec![the_result(method); asked];
+            assert_eq!(ausf.removed(asked).await, expected, "{what}");
         }
     }
 }

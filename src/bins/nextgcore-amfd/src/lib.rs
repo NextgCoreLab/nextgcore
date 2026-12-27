@@ -48,6 +48,7 @@ pub mod nsac; // #1876: NSAC UE counts out as well as in, with a reconciler
 pub mod nwdaf_mobility; // nextgsim#464: UE Mobility analytics for paging (TS 23.501 §5.4.3.1)
 mod operator_barring; // the operator determined barring of packet services (TS 23.015)
 mod peer_amf; // the keys of a UE from another AMF (TS 33.501 §6.9.2.3.3)
+pub(crate) mod peer_end; // requests that end something at a peer, tried again (#3699)
 pub(crate) mod policy_end; // the end of AM and UE policy associations (TS 23.502 §4.16.3.2)
 pub mod positioning; // LCS: LMF positioning relay (NRPPa N2 / LPP N1) — TS 23.273
 pub mod racs; // #570: RACS on the AMF (TS 23.501 §5.4.4.1a, TS 29.673)

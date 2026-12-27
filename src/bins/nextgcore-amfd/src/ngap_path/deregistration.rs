@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::operator_barring::Bar;
-use nextgcore_sbi::log_redact::log_ue;
 
 /// A UE to deregister that was in CM-IDLE when that was asked for, or used emergency services.
 pub(super) struct HeldDeregistration {
@@ -55,22 +54,7 @@ impl NgapServer {
         let priority = state.sbi_priority();
         if let Some(subscription) = state.sdm_subscription_id {
             let udm = state.sdm_subscription_udm.or_else(|| self.pinned_udm());
-            let supi = supi.clone();
-            // As many at once as purges, together with them.
-            let permits = Arc::clone(&self.udm_purge_permits);
-            tokio::spawn(with_priority(priority, async move {
-                let _permit = permits.acquire_owned().await;
-                let udm =
-                    udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm, &supi).await;
-                if let Err(e) =
-                    crate::sbi_path::call_udm_sdm_unsubscribe(&udm, &supi, &subscription).await
-                {
-                    log::warn!(
-                        "[{ue}] Nudm_SDM_Unsubscribe({subscription}) failed: {e}",
-                        ue = log_ue(&supi)
-                    );
-                }
-            }));
+            self.end_sdm_subscription(&supi, subscription, udm, priority);
         }
         if last {
             self.remove_authentication_result(amf_ue_ngap_id);

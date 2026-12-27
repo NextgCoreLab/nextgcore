@@ -29,9 +29,6 @@ const FALLBACK_LIMIT: Duration = Duration::from_secs(4);
 /// The limit of the context transfer. The registration goes on without one, so it leaves
 /// time for the rest (TS 23.502 §4.2.2.2.2 step 4: "may").
 const TRANSFER_LIMIT: Duration = Duration::from_secs(5);
-/// The time limit of a call that ends something at a peer. The registration does not wait
-/// for it, so it is not part of [`REGISTRATION_LIMIT`].
-const CLEANUP_LIMIT: Duration = Duration::from_secs(10);
 /// How long the AMF's shutdown waits for the registrations that are being completed.
 pub(super) const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 /// How long after its deadline the answer of a completion is waited for. It ends at its
@@ -1291,7 +1288,7 @@ impl NgapServer {
             let old_udm = std::mem::replace(&mut state.sdm_subscription_udm, udm.clone());
             let old = state.sdm_subscription_id.replace(id.clone());
             if let Some(old) = old.filter(|old| *old != id) {
-                self.end_sdm_subscription(&supi, old, old_udm.or(udm));
+                self.end_sdm_subscription(&supi, old, old_udm.or(udm), None);
             }
         }
         // One of the registration before stands.
@@ -1444,7 +1441,7 @@ impl NgapServer {
             outcome,
         } = done;
         if let Some(SdmSubscription { id, udm, .. }) = sdm {
-            self.end_sdm_subscription(&supi, id, udm);
+            self.end_sdm_subscription(&supi, id, udm, None);
         }
         if let Some(AmPolicyAssociation { id, pcf, .. }) = am_policy {
             self.end_policy_association(PolicyKind::Am, id, pcf);
@@ -1484,18 +1481,23 @@ impl NgapServer {
     }
 
     /// End an SDM subscription at `udm`, which holds it, or at a selected one if that is not
-    /// known, off the NGAP task.
+    /// known. As many tries at once as purges, together with them.
     pub(super) fn end_sdm_subscription(
         &mut self,
         supi: &str,
         id: String,
         udm: Option<(String, u16)>,
+        priority: Option<u8>,
     ) {
-        let supi = supi.to_string();
-        self.spawn_cleanup(async move {
-            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmSdm, &supi).await;
-            end_replaced_sdm_subscription(&udm, &supi, &id).await;
-        });
+        let _cleanup = spawn_sdm_unsubscribe(
+            Arc::clone(&self.udm_purge_permits),
+            priority,
+            udm.map(|(host, port)| Producer::At(host, port)),
+            supi.to_string(),
+            id,
+        );
+        #[cfg(test)]
+        self.cleanups.push(_cleanup);
     }
 
     /// Whether a UE whose latest registration is of type `kind` is registered for emergency
@@ -1559,19 +1561,6 @@ impl NgapServer {
         let _cleanup = spawn_policy_end(kind, id, Some(pcf), None);
         #[cfg(test)]
         self.cleanups.extend(_cleanup);
-    }
-
-    /// As many at once as purges, together with them, and each for [`CLEANUP_LIMIT`] at most.
-    fn spawn_cleanup(&mut self, work: impl std::future::Future<Output = ()> + Send + 'static) {
-        let permits = Arc::clone(&self.udm_purge_permits);
-        let _cleanup = tokio::spawn(async move {
-            let _permit = permits.acquire_owned().await;
-            if tokio::time::timeout(CLEANUP_LIMIT, work).await.is_err() {
-                log::warn!("a peer did not answer the end of a subscription");
-            }
-        });
-        #[cfg(test)]
-        self.cleanups.push(_cleanup);
     }
 }
 

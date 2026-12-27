@@ -1,13 +1,14 @@
-//! Requests that end something at a peer are sent again after a failure (#3415): the peer
-//! would keep what they end.
+//! Requests that end something at a peer are sent again after a failure (#3415, #3699): the
+//! peer would keep what they end.
 
+use super::connection_end_tests::{rig, ASSOC};
 use super::*;
 use crate::sbi_path::{PEER_UPDATE_ATTEMPTS, PEER_UPDATE_RETRY_AFTER_CAP};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::SbiServer;
 use std::sync::Mutex;
 
-/// A UDM or PCF that keeps what it is asked, and when.
+/// A UDM, PCF or AUSF that keeps what it is asked, and when.
 struct Peer {
     _server: SbiServer,
     port: u16,
@@ -230,4 +231,181 @@ async fn a_policy_delete_goes_again_after_the_retry_after_3415() {
         assert!(seen[0].0.ends_with("/policies/p-3415"), "{seen:?}");
         assert!(seen[1].1 - seen[0].1 >= PEER_UPDATE_RETRY_AFTER_CAP);
     }
+}
+
+/// The end of an SDM subscription of subscriber `n`.
+fn unsubscription_of(n: u32, id: &str) -> String {
+    format!("DELETE /nudm-sdm/v2/{}/sdm-subscriptions/{id}", supi(n))
+}
+
+/// Wait until none of what was started with `places` runs any more.
+async fn all_ended(places: &Arc<tokio::sync::Semaphore>) {
+    let ended = async {
+        while Arc::strong_count(places) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+    ended.expect("they end");
+}
+
+/// A UE that deregisters: its SDM subscription, registration and authentication result are
+/// ended, each by a request that is repeated after a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_deregistered_ue_had_is_ended_after_a_failure_3699() {
+    let peer = Peer::that_answers(|_, before| match before {
+        0 => busy(),
+        1 => status(500),
+        _ => status(204),
+    })
+    .await;
+    let mut rig = rig().await;
+    rig.server.udm_override = peer.at();
+    let mut ue = UeNasContext::new(36_990_001, 3_699_001, ASSOC, false);
+    ue.registered = true;
+    ue.amf_ue.supi = Some(supi(11));
+    ue.amf_ue.uecm_dereg_token = Some("token".to_string());
+    ue.sdm_subscription_id = Some("sub-1".to_string());
+    ue.authentication_result = Some(Box::new(AuthenticationResult {
+        ausf: peer.at().expect("an address"),
+        auth_ctx_id: "ctx-3699".to_string(),
+        eap: false,
+        secured: true,
+    }));
+    rig.server.ue_auth_state.insert(36_990_001, ue);
+    rig.server.end_registration(36_990_001);
+    all_ended(&rig.server.udm_purge_permits).await;
+    purge_ends(&rig.server, 11).await;
+
+    let seen = peer.seen();
+    let removal = "DELETE /nausf-auth/v1/ue-authentications/ctx-3699/5g-aka-confirmation";
+    for what in [
+        unsubscription_of(11, "sub-1"),
+        purge_of(11),
+        removal.to_string(),
+    ] {
+        let at: Vec<_> = seen.iter().filter(|(w, _)| *w == what).collect();
+        assert_eq!(at.len(), 3, "{what}: {seen:?}");
+        assert!(at[1].1 - at[0].1 >= PEER_UPDATE_RETRY_AFTER_CAP, "{what}");
+    }
+    assert_eq!(seen.len(), 9, "{seen:?}");
+}
+
+/// The tries are limited, and a refusal is not asked again. 404: the UDM has ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tries_of_an_unsubscription_are_limited_3699() {
+    let mut ngap = test_ngap_server().await;
+    for (answer, tries) in [(500, PEER_UPDATE_ATTEMPTS as usize), (403, 1), (404, 1)] {
+        let udm = Peer::that_answers(move |_, _| status(answer)).await;
+        ngap.end_sdm_subscription(&supi(12), "sub-1".to_string(), udm.at(), None);
+        all_ended(&ngap.udm_purge_permits).await;
+        let expected = vec![unsubscription_of(12, "sub-1"); tries];
+        let seen: Vec<_> = udm.seen().into_iter().map(|(what, _)| what).collect();
+        assert_eq!(seen, expected, "{answer}");
+    }
+}
+
+/// One that waits for another try holds no place, so that the others go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_unsubscription_holds_no_place_3699() {
+    let udm = Peer::that_answers(|_, before| if before == 0 { busy() } else { status(204) }).await;
+    let ok = Peer::that_answers(|_, _| status(204)).await;
+    let mut ngap = test_ngap_server().await;
+    ngap.udm_purge_permits = Arc::new(tokio::sync::Semaphore::new(1));
+    ngap.end_sdm_subscription(&supi(13), "sub-1".to_string(), udm.at(), None);
+    udm.sees(1).await;
+    ngap.end_sdm_subscription(&supi(14), "sub-2".to_string(), ok.at(), None);
+    ok.sees(1).await;
+    assert_eq!(udm.seen().len(), 1, "the first one still waits");
+    all_ended(&ngap.udm_purge_permits).await;
+    assert_eq!(udm.seen().len(), 2);
+}
+
+/// A takeover from another AMF does not wait for the end of that one's subscription.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_does_not_wait_for_the_old_subscription_3699() {
+    let udm = Peer::that_answers(|what, before| match what.split_once(' ') {
+        Some(("POST", path)) => status(201).with_header("Location", format!("{path}/sub-new")),
+        _ if before == 0 => busy(),
+        _ => status(204),
+    })
+    .await;
+    let places = Arc::new(tokio::sync::Semaphore::new(1));
+    let at = crate::test_support::loopback(udm.port);
+    let old = Some(("sub-old".to_string(), udm.at()));
+    let supi = supi(15);
+    let made =
+        ue_context_takeover::takeover_sdm_resubscribe(&at, &supi, "amf", old, Arc::clone(&places));
+    assert_eq!(made.await.expect("subscribed").id, "sub-new");
+    assert!(Arc::strong_count(&places) > 1, "the end still waits");
+    all_ended(&places).await;
+    let ends = unsubscription_of(15, "sub-old");
+    let seen = udm.seen();
+    assert_eq!(seen.iter().filter(|(w, _)| *w == ends).count(), 2);
+}
+
+/// The UDM asks for a pause when the UE is purged, and the UE registers again meanwhile. Once
+/// the UDM has the new registration, no purge comes any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_purge_follows_a_new_registration_3415() {
+    let udm = Peer::that_answers(|what, _| match what.split_once(' ').expect("a method") {
+        ("PATCH", _) => busy(),
+        ("PUT", _) => status(201),
+        ("POST", path) => status(201).with_header("Location", format!("{path}/new")),
+        ("GET", path) if path.ends_with("/am-data") => status(200)
+            .with_json_body(&serde_json::json!({
+                "nssai": { "defaultSingleNssais": [{ "sst": 1 }] }
+            }))
+            .expect("json"),
+        _ => status(204),
+    })
+    .await;
+    let mut rig = rig().await;
+    rig.server.steps_run_free = true;
+    // The rig holds the lock over this and removes it.
+    std::env::set_var("PCF_SBI_PORT", udm.port.to_string());
+    rig.server.udm_override = udm.at();
+    let (old, id, ran) = (34_150_016, 34_150_017, 3_415_017);
+    let of = |id: u64| {
+        let mut ue = UeNasContext::new(id, id as u32, ASSOC, false);
+        ue.amf_ue.supi = Some(supi(16));
+        ue.amf_ue.access_type = ACCESS_TYPE_3GPP;
+        ue
+    };
+    let mut registered = of(old);
+    registered.registered = true;
+    registered.amf_ue.uecm_dereg_token = Some("token".to_string());
+    rig.server.ue_auth_state.insert(old, registered);
+    rig.server.end_registration(old);
+    rig.server.ue_auth_state.remove(old);
+    udm.sees(1).await;
+
+    let mut ue = of(id);
+    ue.ran_ue_ngap_id = ran;
+    rig.server.ue_auth_state.insert(id, ue);
+    let done = rig.server.complete_registration(ASSOC, id, ran);
+    done.await.expect("handled");
+    let registers = async {
+        while !rig
+            .server
+            .ue_auth_state
+            .get(id)
+            .is_some_and(|s| s.registration_accept_sent)
+        {
+            rig.server.process_sbi_outcomes().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let registers = tokio::time::timeout(Duration::from_secs(10), registers).await;
+    registers.expect("the UE gets a REGISTRATION ACCEPT");
+    // Longer than a purge would wait for its next try.
+    tokio::time::sleep(PEER_UPDATE_RETRY_AFTER_CAP * 3).await;
+    let of_the_registration: Vec<_> = udm
+        .seen()
+        .into_iter()
+        .map(|(what, _)| what)
+        .filter(|what| what.contains("/nudm-uecm/"))
+        .collect();
+    let expected = [purge_of(16), purge_of(16).replace("PATCH", "PUT")];
+    assert_eq!(of_the_registration, expected);
 }

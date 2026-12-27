@@ -6530,7 +6530,7 @@ pub async fn call_udm_sdm_unsubscribe(
     let response =
         answer.map_err(|e| SbiError::RequestFailed(format!("SDM unsubscribe failed: {e}")))?;
     if !response.is_success() && response.status != 404 {
-        return Err(status_failure("SDM unsubscribe", &response));
+        return Err(peer_status("SDM unsubscribe", &response));
     }
     log::info!(
         "[{ue}] Nudm_SDM_Unsubscribe OK (subscriptionId={subscription_id})",

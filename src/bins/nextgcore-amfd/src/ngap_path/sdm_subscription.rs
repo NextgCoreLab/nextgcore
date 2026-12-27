@@ -115,7 +115,7 @@ impl NgapServer {
                     s.sdm_subscription_due = false;
                 });
             }
-            (Some((id, udm, _)), None) => self.end_sdm_subscription(&supi, id, udm),
+            (Some((id, udm, _)), None) => self.end_sdm_subscription(&supi, id, udm, None),
             (None, Some(ue)) => {
                 self.ue_auth_state
                     .with_mut(ue, |s| s.sdm_subscription_due = true);
