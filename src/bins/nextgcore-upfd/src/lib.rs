@@ -50,6 +50,7 @@ pub mod ethernet;
 pub mod event;
 pub mod gtp_path;
 pub mod mac_reports;
+mod malformed;
 pub mod mcast;
 pub mod n4_build;
 pub mod n4_handler;
