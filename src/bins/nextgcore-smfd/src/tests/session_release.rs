@@ -326,6 +326,8 @@ async fn a_release_by_the_pcf_does_not_page_the_ue_2735() {
                 amf_uri: String::new(),
                 subscription_id: None,
                 upf_action: None,
+                wait: None,
+                is_extended: false,
                 ended: Default::default(),
             });
         }

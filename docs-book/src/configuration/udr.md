@@ -179,7 +179,7 @@ has the ranges and the group of `udr.served_subscribers`, `anyUeInd`, the time o
 recovery, and for a file that cannot be read the time of its last write. The UDR writes a
 missing file at its start, so the next start is a normal one and tells nobody.
 
-- **Environment variables**: `DB_URI` (MongoDB URI; read only when the YAML has no `db_uri` line), `NEXTGCORE_UDR_STATE_FILE` (state-file path; read only when `--state-file` is absent — the flag wins), `UDR_AM_DATA_WATCH_MS` (the am-data watch period in ms, default `5000`, `0` = off; #1775), `UDR_AM_DATA_WATCH_MAX_PER_PASS` (the most am-data subscriptions one pass serves, default `512`; #1775), and `OTEL_EXPORTER_OTLP_ENDPOINT` (OpenTelemetry OTLP exporter endpoint, default `http://jaeger:4317`).
+- **Environment variables**: `DB_URI` (MongoDB URI; read only when the YAML has no `db_uri` line), `NEXTGCORE_UDR_STATE_FILE` (state-file path; read only when `--state-file` is absent — the flag wins), `UDR_AM_DATA_WATCH_MS` (the am-data watch period in ms, default `5000`, `0` = off; #1775), `UDR_AM_DATA_WATCH_MAX_PER_PASS` (the most am-data subscriptions one pass serves, default `512`; #1775), and `OTEL_EXPORTER_OTLP_ENDPOINT` (no effect: no exporter is built in).
 
 ## Metrics endpoint (#1334)
 

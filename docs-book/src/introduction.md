@@ -31,7 +31,7 @@ Shared infrastructure includes `nextgcore-app` (`nf_common_init()` for common NF
 
 - **5G SA procedures** — UE registration with SUCI concealment and 5G-AKA (TS 23.502 §4.2.2), PDU session establishment with PCC-driven QoS and PFCP (TS 23.502 §4.3.2), paging and Service Request from CM-IDLE and CM-CONNECTED (§4.2.3), UE- and network-initiated de-registration, Xn and N2 handover with path switch (§4.9.1), URSP delivery (TS 29.525 / TS 24.501 Annex D), and fail-closed SoR/UPU protection (TS 33.501 §6.14/6.15).
 - **AI-native operation** — ML model lifecycle management with ONNX inference, intent-based automation, and event subscriptions for consumer NFs.
-- **Cloud native** — Docker Compose for development (20 5GC NFs in `docker-compose.yml`, the EPC in `docker-compose-epc.yml`), Kind manifests, a Helm chart and an EKS deployment, Prometheus metrics and Jaeger tracing.
+- **Cloud native** — Docker Compose for development (20 5GC NFs in `docker-compose.yml`, the EPC in `docker-compose-epc.yml`), Kind manifests, a Helm chart and an EKS deployment, and Prometheus metrics.
 
 ## Validation Honesty
 

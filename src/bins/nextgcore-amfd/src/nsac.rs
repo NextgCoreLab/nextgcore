@@ -34,6 +34,7 @@
 //! own supervision of its UE lists is what covers that case.
 
 use crate::context::SNssai;
+use nextgcore_core::backoff::ParkedAt;
 use nextgcore_sbi::log_redact::log_ue;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -273,8 +274,7 @@ fn pending() -> &'static Mutex<VecDeque<Parked>> {
 #[derive(Debug, Clone)]
 struct Parked {
     a: Admission,
-    /// Wall-clock, so a test can set it back past [`MAX_AGE`].
-    since: std::time::SystemTime,
+    since: ParkedAt,
 }
 
 /// #1961: how long an entry stays parked before it is given up (`expired`): a
@@ -697,7 +697,7 @@ pub fn park(a: Admission) {
     );
     set.push_back(Parked {
         a,
-        since: std::time::SystemTime::now(),
+        since: ParkedAt::now(),
     });
     evict(&mut set);
 }
@@ -733,7 +733,7 @@ pub async fn reconcile_once() -> usize {
     let mut live = Vec::new();
     for p in batch {
         let a = &p.a;
-        if p.since.elapsed().unwrap_or_default() > MAX_AGE {
+        if p.since.elapsed() > MAX_AGE {
             log::error!(
                 "[{}] parked NSACF DECREASE for SST={} SD={:?} expired after {MAX_AGE:?}",
                 log_ue(&a.supi),
@@ -1401,7 +1401,9 @@ pub(crate) mod tests {
         let _g = NSAC_TEST_LOCK.lock().await;
         clear_for_test();
         park(admission_toward_1961(9, "imsi-001010000019618"));
-        lock(pending())[0].since = std::time::SystemTime::now() - MAX_AGE - Duration::from_secs(1);
+        lock(pending())[0]
+            .since
+            .backdate(MAX_AGE + Duration::from_secs(1));
         let before = RECONCILED.get(&["expired"]);
         reconcile_once().await;
         let expired = RECONCILED.get(&["expired"]) - before;

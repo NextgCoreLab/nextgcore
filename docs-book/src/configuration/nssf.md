@@ -130,7 +130,7 @@ From the clap `Args` struct in `src/bins/nextgcore-nssfd/src/main.rs`:
 - **Notifications are fire-and-forget.** Availability changes spawn one Tokio task per matching subscription, POSTing `NssfEventNotification` with bounded timeouts (2 s connect, 3 s request); delivery failures are logged, never retried, and the AMF whose own update caused the change is excluded (it gets the data in its direct response).
 - **State persistence is per-mutation, not shutdown-only.** With a state file configured, subscriptions and availability documents are atomically rewritten on every add/update/delete and reloaded at startup; a corrupt or missing file is logged and skipped, starting empty.
 - **Config parse errors are silent.** The YAML is parsed with `if let Ok(...)`: a type mismatch anywhere (e.g. a non-numeric `sst`) silently discards the *entire* `nssf` section and the daemon proceeds on CLI defaults — check the startup log for the expected "NRF URI configured" / "Target AMF Set configured" lines.
-- **Environment variables:** `NEXTGCORE_NSSF_STATE_FILE` (state-file path; lower precedence than `--state-file`) and `OTEL_EXPORTER_OTLP_ENDPOINT` (OpenTelemetry OTLP exporter endpoint, default `http://jaeger:4317`). `RUST_LOG` is **not** honored by this binary.
+- **Environment variables:** `NEXTGCORE_NSSF_STATE_FILE` (state-file path; lower precedence than `--state-file`) and `OTEL_EXPORTER_OTLP_ENDPOINT` (no effect: no exporter is built in). `RUST_LOG` is **not** honored by this binary.
 
 ## Metrics endpoint (#1334)
 

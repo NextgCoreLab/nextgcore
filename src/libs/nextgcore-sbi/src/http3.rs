@@ -304,7 +304,13 @@ where
         peer_addr: Some(peer),
     };
 
-    let sbi_response = handler.handle(sbi_request).await;
+    // As the HTTP/2 server: the requests the handler sends inherit both.
+    let sbi_response = crate::message_priority::in_trace(
+        crate::trace_context::Trace::of(&sbi_request.http),
+        crate::message_priority::stated_priority(&sbi_request.http),
+        handler.handle(sbi_request),
+    )
+    .await;
     send_sbi_response(&mut stream, sbi_response).await
 }
 

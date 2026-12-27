@@ -650,7 +650,7 @@
     <div class="components-grid">
       <div class="component-card">
         <div class="component-header"><span class="component-name">nextgcore-sbi</span><span class="component-badge badge-lib">Lib</span></div>
-        <div class="component-desc">HTTP/2 SBI client/server with TLS, OpenTelemetry tracing. cfg(feature = "6g-extensions") gates for Rel-18+ SBI extensions.</div>
+        <div class="component-desc">HTTP/2 SBI client/server with TLS and W3C trace context. cfg(feature = "6g-extensions") gates for Rel-18+ SBI extensions.</div>
       </div>
       <div class="component-card">
         <div class="component-header"><span class="component-name">nextgcore-nas</span><span class="component-badge badge-lib">Lib</span></div>
@@ -803,7 +803,7 @@
 
 <span class="comment"># EKS: see deploy/eks/README.md (PROFILE=5g; e2e-internet.sh checks UE-to-internet)</span>
 
-<span class="comment"># View traces in Jaeger</span>
+<span class="comment"># Jaeger UI (empty: the NFs export no traces yet)</span>
 <span class="cmd">kubectl port-forward -n nextg-system svc/jaeger 16686:16686</span></code>
     </div>
   </div>
