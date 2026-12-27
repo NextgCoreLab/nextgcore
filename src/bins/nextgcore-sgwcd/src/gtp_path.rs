@@ -3112,7 +3112,7 @@ pub(crate) fn abandon_established_session(sess_id: u64, why: &str) {
             );
         }
     }
-    match ctx.pgw_peer_of(&sess).filter(|_| sess.moved_here) {
+    match ctx.pgw_peer_of(&sess) {
         Some(pgw) => abandon_pgw_session_at(pgw, sess.pgw_s5c_teid, lbi, why),
         None => abandon_pgw_session(sess.pgw_s5c_teid, lbi, why),
     }

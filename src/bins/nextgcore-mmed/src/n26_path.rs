@@ -1316,20 +1316,19 @@ static HANDOVER_FROM_5GS_PREPARED: AtomicBool = AtomicBool::new(false);
 /// The parts of the preparation that exist run until this drops. Callers hold
 /// [`crate::gtp_path::S11_TEST_LOCK`].
 #[cfg(test)]
-struct HandoverFrom5gsPrepared;
+struct HandoverFrom5gsPrepared(bool);
 
 #[cfg(test)]
 impl HandoverFrom5gsPrepared {
     fn set() -> Self {
-        HANDOVER_FROM_5GS_PREPARED.store(true, Ordering::SeqCst);
-        Self
+        Self(HANDOVER_FROM_5GS_PREPARED.swap(true, Ordering::SeqCst))
     }
 }
 
 #[cfg(test)]
 impl Drop for HandoverFrom5gsPrepared {
     fn drop(&mut self) {
-        HANDOVER_FROM_5GS_PREPARED.store(false, Ordering::SeqCst);
+        HANDOVER_FROM_5GS_PREPARED.store(self.0, Ordering::SeqCst);
     }
 }
 

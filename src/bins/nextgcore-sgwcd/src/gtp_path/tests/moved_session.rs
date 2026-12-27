@@ -372,5 +372,15 @@ fn the_pgw_is_the_one_the_mme_names_3703() {
     assert_eq!(at(Some([192, 0, 2, 8]), None), other);
     assert_eq!(at(None, Some(v6)), Some("[2001:db8::7]:2123".to_string()));
     assert_eq!(at(None, None), None);
+
+    // Only a connection that moved here has a PDN GW of its own.
+    let mut sess = crate::context::SgwcSess {
+        pgw_addr: Some([192, 0, 2, 8].into()),
+        ..Default::default()
+    };
+    let peer = |sess: &_| sgwc_self().pgw_peer_of(sess).map(|p| p.to_string());
+    assert_eq!(peer(&sess), configured);
+    sess.moved_here = true;
+    assert_eq!(peer(&sess), other);
     sgwc_self().set_pgw_s5c_peer(None);
 }
