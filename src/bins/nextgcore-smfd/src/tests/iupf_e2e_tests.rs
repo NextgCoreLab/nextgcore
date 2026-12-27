@@ -50,10 +50,24 @@ impl Drop for Upf {
     fn drop(&mut self) {
         self.runtime.abort();
         self.shutdown.store(true, Ordering::SeqCst);
-        unsafe {
-            libc::close(self.n6.0);
-            libc::close(self.n6.1);
-        }
+        // The aborted tasks end later, and the reader of N6 then takes its descriptor's number
+        // out of epoll. Closed before that, the number could be a socket of the next UPF, which
+        // would hear nothing more. So they are closed when no task has the data plane.
+        let (n6, dp) = (self.n6, Arc::downgrade(&self.dp));
+        std::thread::spawn(move || {
+            for _ in 0..6000 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if dp.strong_count() == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    // SAFETY: the two ends of our socket pair, which nothing uses any more.
+                    unsafe {
+                        libc::close(n6.0);
+                        libc::close(n6.1);
+                    }
+                    return;
+                }
+            }
+        });
     }
 }
 

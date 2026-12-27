@@ -229,14 +229,28 @@ impl Net {
 
     /// Wait until the UPF has counted `octets` for the session's own URR.
     pub(super) async fn until_counted(&self, octets: u64) {
+        until("all packets counted", || self.counted() == octets).await;
+    }
+
+    /// What the UPF let through.
+    pub(super) fn counted(&self) -> u64 {
         let session = self.session();
-        let counted = || {
-            let urrs = session.urrs.read().unwrap();
-            let own = urrs.get(&SESSION_URR_ID).expect("the session's URR");
-            own.acc_total_bytes
-                .load(std::sync::atomic::Ordering::SeqCst)
-        };
-        until("all packets counted", || counted() == octets).await;
+        let urrs = session.urrs.read().unwrap();
+        let own = urrs.get(&SESSION_URR_ID).expect("the session's URR");
+        own.acc_total_bytes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The UE sends `packets` to `server`, and the UPF is done with each. Returns the octets
+    /// that it let through.
+    pub(super) async fn sends(&self, server: [u8; 4], packets: usize) -> u64 {
+        let stats = &self.upf.dp.stats;
+        let load = |of: &std::sync::atomic::AtomicU64| of.load(std::sync::atomic::Ordering::SeqCst);
+        let done = || load(&stats.ul_packets) + load(&stats.dropped_packets);
+        let (before, counted) = (done(), self.counted());
+        self.uplink(server, packets).await;
+        until("each packet seen", || done() == before + packets as u64).await;
+        self.counted() - counted
     }
 
     pub(super) async fn notify(&self, decision: Value) -> u16 {

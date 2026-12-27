@@ -1799,6 +1799,16 @@ impl DataPlaneUrr {
         self.quota_exhausted.load(Ordering::Relaxed)
     }
 
+    /// Whether the next packet is stopped: the quota is used up, or it is zero (#2737).
+    fn has_no_quota(&self) -> bool {
+        let volumes = [
+            self.volume_quota_total(),
+            self.volume_quota_ul(),
+            self.volume_quota_dl(),
+        ];
+        self.is_quota_exhausted() || volumes.contains(&Some(0)) || self.time_quota_secs() == Some(0)
+    }
+
     /// Which Usage Report Trigger a report harvested from this URR now carries
     /// (TS 29.244 §8.2.19) — #80.
     ///
@@ -2232,6 +2242,19 @@ impl DataPlaneUrr {
         let mut meter = self.meter.lock().unwrap();
         if self.quota_exhausted.load(Ordering::Relaxed) {
             return UrrOutcome::QuotaAlreadyExhausted;
+        }
+        // #2737: with a quota of zero nothing goes through, so the first packet is no usage
+        // either. It is told, since the CP function may have a quota for it now.
+        let of_direction = match is_uplink {
+            true => self.volume_quota_ul(),
+            false => self.volume_quota_dl(),
+        };
+        if [self.volume_quota_total(), of_direction].contains(&Some(0))
+            || self.time_quota_secs() == Some(0)
+        {
+            self.quota_exhausted.store(true, Ordering::Relaxed);
+            self.threshold_exceeded.store(true, Ordering::Relaxed);
+            return UrrOutcome::QuotaJustExhausted;
         }
         self.acc_total_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.acc_total_pkts.fetch_add(1, Ordering::Relaxed);
@@ -4193,12 +4216,15 @@ impl DataPlaneSession {
     /// a quota the CP function provisioned is a limit on this traffic regardless of
     /// what the other rules measuring it say.
     ///
-    /// **Every** matching URR is recorded before returning, even once an exhaustion is
-    /// known: they are separate accounting rules and short-circuiting would silently
+    /// **Every** matching URR is recorded before returning, also when this packet exhausts a
+    /// quota: they are separate accounting rules and short-circuiting would silently
     /// stop measuring the others (a wrong bill rather than a lost setting).
     ///
     /// The second element is the id of the URR whose quota was exhausted, if any, so a
     /// report can name the rule that gated the traffic rather than the session.
+    ///
+    /// #2737: a packet that a quota stops is no usage for the other URRs either. They would
+    /// count what a UE goes on sending while it has none, and it would be charged.
     pub fn record_urrs(
         &self,
         urr_ids: &[u32],
@@ -4206,9 +4232,25 @@ impl DataPlaneSession {
         is_uplink: bool,
     ) -> (UrrOutcome, Option<u32>) {
         let urrs = self.urrs.read().unwrap();
+        // Those come first, a bit for each; a PDR does not name more than 64 URRs.
+        let mut without = 0u64;
+        for (n, id) in urr_ids.iter().enumerate().take(64) {
+            let none = urrs.get(id).is_some_and(|u| u.has_no_quota());
+            without |= u64::from(none) << n;
+        }
+        let is_first = |n: usize| n < 64 && without & (1 << n) != 0;
+        let of = |first: bool| {
+            let ids = urr_ids.iter().enumerate();
+            ids.filter(move |(n, _)| is_first(*n) == first)
+                .map(move |(_, id)| (first, id))
+        };
         let mut worst = UrrOutcome::Continue;
         let mut exhausted_id = None;
-        for urr_id in urr_ids {
+        let mut stopped = false;
+        for (first, urr_id) in of(true).chain(of(false)) {
+            if stopped && !first {
+                break;
+            }
             if let Some(urr) = urrs.get(urr_id) {
                 match urr.record(bytes, is_uplink) {
                     // A fresh exhaustion is the strongest outcome and always wins: it
@@ -4227,6 +4269,7 @@ impl DataPlaneSession {
                     }
                     _ => {}
                 }
+                stopped |= first && !worst.may_forward();
             }
         }
         (worst, exhausted_id)
@@ -9988,6 +10031,55 @@ mod tests {
         // And it does NOT re-report: the latch is what keeps a gated session from
         // raising one Session Report Request per dropped packet.
         assert_eq!(urr.record(1, true), UrrOutcome::QuotaAlreadyExhausted);
+    }
+
+    /// **#2737.** What a quota stops is counted by no other URR of the PDR: the packets after
+    /// the one that used it up, and all of them with a quota of zero. The order of the URRs does
+    /// not matter.
+    #[tokio::test]
+    async fn stopped_traffic_is_no_usage_for_the_other_urrs_2737() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let dp = DataPlane::new(shutdown);
+        let ue_ip = Ipv4Addr::new(10, 45, 0, 82);
+        let gnb = "127.0.0.1:2152".parse().unwrap();
+        dp.add_session_from_pfcp(0x56, 0x1056, ue_ip, 0x802, 0x202, gnb, Some(1), Some(9));
+        let session = dp.sessions.find_by_seid(0x56).expect("the session");
+        let urr = |id| {
+            let urr = Arc::new(DataPlaneUrr::new(id));
+            session.urrs.write().unwrap().insert(id, urr.clone());
+            urr
+        };
+        let (quota, other) = (urr(2), urr(3));
+        let counted = || other.acc_total_bytes.load(Ordering::Relaxed);
+        quota.set_quotas(Some(250), None, None, None);
+        let record = |ids: &[u32]| session.record_urrs(ids, 100, true).0;
+        assert_eq!(record(&[3, 2]), UrrOutcome::Continue);
+        assert_eq!(record(&[2, 3]), UrrOutcome::Continue);
+        assert_eq!(record(&[3, 2]), UrrOutcome::QuotaJustExhausted);
+        assert_eq!(counted(), 300, "the one that used it up is usage");
+        for ids in [[3, 2], [2, 3]] {
+            assert_eq!(record(&ids), UrrOutcome::QuotaAlreadyExhausted);
+        }
+        assert_eq!(counted(), 300);
+        for (total, ul, time) in [
+            (Some(0), None, None),
+            (None, Some(0), None),
+            (None, None, Some(0)),
+        ] {
+            quota.set_quotas(total, ul, None, time);
+            let first = session.record_urrs(&[3, 2], 100, true);
+            assert_eq!(
+                first,
+                (UrrOutcome::QuotaJustExhausted, Some(2)),
+                "it is told"
+            );
+            assert_eq!(counted(), 300, "{total:?} {ul:?} {time:?}");
+            let own = quota.acc_total_bytes.load(Ordering::Relaxed);
+            assert_eq!(own, 300, "nor for its own");
+        }
+        quota.set_quotas(Some(1000), None, None, None);
+        assert_eq!(record(&[3, 2]), UrrOutcome::Continue);
+        assert_eq!(counted(), 400, "a new quota");
     }
 
     /// #80 criterion 4 (downlink half): the same for downlink traffic.

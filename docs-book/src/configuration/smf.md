@@ -385,7 +385,7 @@ With `smf.policy.pcc_sdf_enforcement: false` no rule is enforced, and none is re
 
 ## Charging
 
-The SMF charges PDU sessions offline at a CHF (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). Quotas (online charging) are not supported yet: a rule with `online: true` is reported like an offline one, and nothing stops its traffic. A warning says so, once for a PCF and DNN.
+The SMF charges PDU sessions at a CHF, offline and online (Nchf_ConvergedCharging, TS 32.255, TS 32.291; #2737). The traffic of a PCC rule with `online: true` needs a quota of the CHF, see [below](#online-charging).
 
 ```yaml
 smf:
@@ -400,6 +400,8 @@ smf:
     attempts: 4
     keep_sessions: 10000
     keep_hours: 24
+    without_quota: stop
+    quota_holding_seconds: 0
 ```
 
 | Key | Default | Meaning |
@@ -414,6 +416,8 @@ smf:
 | `attempts` | 4 | How often a request is sent without an answer before another CHF is tried and `failure_handling` applies. With 4 that is after about 7 s, and later if the CHF takes the connection and does not answer. |
 | `keep_sessions` | 10000 | How many PDU sessions that have ended are kept when no CHF took their last usage in `attempts` tries. |
 | `keep_hours` | 24 | How long such a session is kept. |
+| `without_quota` | `stop` | What happens to online traffic for which the CHF gives no quota without saying what follows: `stop` or `pass`. With `pass` it goes on and its usage is reported. |
+| `quota_holding_seconds` | 0 | A quota is given back after this time without traffic, unless the CHF says a time itself. 0 is never. |
 
 Triggers that the CHF gives in an answer replace the limits and the default triggers for that session. An unknown key, a `chf` that is not a URI, or 0 for `attempts`, `keep_sessions` or `keep_hours` stops the start.
 
@@ -436,6 +440,30 @@ Triggers that the CHF gives in an answer replace the limits and the default trig
 
 With the last two a UE can establish the session again while the CHF is still down; it is released again after the attempts.
 
+### Online charging
+
+The traffic of all PCC rules of a session with `online: true` and the same rating group shares one quota.
+
+1. The SMF asks for a quota when the session is established. The UPF drops the traffic until the CHF has given one, unless the PCF lets it start at once (`sdfHandl: true`).
+2. At the threshold of the CHF, when the quota is used up, and after its validity time, the SMF reports the usage and asks for more. Without a threshold the traffic stops for the time of that request, so let the CHF send one (`volumeQuotaThreshold`, `timeQuotaThreshold`).
+3. When the quota is used up the UPF drops the traffic until there is another one. The packet that uses it up still goes through.
+
+| The CHF | The traffic of the rating group |
+|---|---|
+| marks the quota as the last (`finalUnitAction: TERMINATE`) | stops when it is used up, until the CHF asks for a request (`REAUTHORIZATION`) and gives another quota |
+| says `REDIRECT` or `RESTRICT_ACCESS` as the final action | stops as with `TERMINATE`; these two are not supported, and a warning says so once for a DNN |
+| gives no units, or a result such as `QUOTA_LIMIT_REACHED` | `without_quota` |
+| says `QUOTA_MANAGEMENT_NOT_APPLICABLE` | goes on without a quota, and its usage is reported |
+| refuses the charging session with `CHARGING_NOT_APPLICABLE` | goes on and is not charged |
+| refuses it with another 4xx, or ends it (`ABORT_CHARGING`) | `without_quota` |
+| does not answer | stops when the quota is used up. After `attempts` tries `failure_handling` applies: with `continue` it goes on without a quota, and the usage is reported when a CHF is back |
+
+Traffic that is stopped by `without_quota` stays so until the CHF asks for a request (`REAUTHORIZATION`) and gives a quota, or the UE establishes the session again.
+
+Without a CHF (none configured, listed or named by the PCF) online traffic is carried and not charged, with a warning and `smf_pcc_rules_not_charged_total`.
+
+The UPF has to be of this release or later: an older one counts packets that it drops, and they would be charged.
+
 **The last usage** comes with the UPF's answer to the deletion of the session, whoever ends it. If no CHF takes it, it is kept and sent again, every 5 minutes at the longest. With a state file (`--state-file`) it is kept over a restart of the SMF, too; without one a restart loses it. If more than `keep_sessions` wait after `attempts` tries, the oldest one is lost, and each one is lost after `keep_hours`, with a warning. Sessions that have only just ended do not count, so a release of many sessions at once loses nothing while a CHF answers. After a restart each kept session is sent again before one of them is dropped. A kept session takes about 2.5 kB in the state file, which is written as a whole. `smf_charging_sessions_kept` says how many wait after `attempts` tries; for some seconds after a session has ended it does not count there. A UPF that is lost gives no last usage: the SMF waits 10 s, sends what it knows and logs a warning.
 
 A PDU session whose usage is lost counts in `smf_charging_sessions_lost_total`.
@@ -446,16 +474,17 @@ A PDU session whose usage is lost counts in `smf_charging_sessions_lost_total`.
 
 **At a restart of the SMF.** With a state file the charging of the sessions that go on is continued, and a request without an answer is sent again, as one that the CHF may have seen (`retransmissionIndicator`). Without one the SMF knows neither the PDU sessions nor their charging sessions: these stay open at the CHF until it closes them itself, and usage not reported yet is lost.
 
-**When the CHF refuses** a session (a 4xx such as `CHARGING_NOT_APPLICABLE`), the PDU session goes on without charging, with a warning. A 401, 408 or 429 is no refusal: the request is sent again. A redirect (307, 308) is followed to a CHF that the NRF lists; else the request is sent again later.
+**When the CHF refuses** a session (a 4xx such as `CHARGING_NOT_APPLICABLE`), the PDU session goes on without charging, with a warning. For its online traffic see [above](#online-charging). A 401, 408 or 429 is no refusal: the request is sent again. A redirect (307, 308) is followed to a CHF that the NRF lists; else the request is sent again later.
 
 | Metric | Counts |
 |---|---|
 | `smf_charging_sessions_kept` | PDU sessions that have ended and whose last usage no CHF took in `attempts` tries (a gauge). It stays above 0 while the CHF is down, and a normal release of many sessions does not raise it |
 | `smf_charging_requests_failed_total` | Charging Data Requests that the CHF did not answer or did not take |
+| `smf_charging_groups_stopped_total` | Answers of a CHF that gave the online traffic of a rating group no quota |
 | `smf_charging_sessions_lost_total` | PDU sessions of whose usage a part went to no CHF: none took it, the CHF refused the session, or the UPF did not give the last of it. Any increase is usage that is not billed |
 | `smf_pcc_rules_not_charged_total` | PCC rules, for each session, that the PCF has charged and whose usage goes to no CHF. The first one for a PCF and DNN is also a warning |
 
-Not supported: roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
+Not supported: redirection and restricted access after the last quota, quotas in service specific units, roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
 
 ## Restoration at the UDM (`smf.udm_restoration`)
 

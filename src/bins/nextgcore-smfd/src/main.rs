@@ -91,6 +91,7 @@ mod property_tests;
 mod qos_flow; // #2665: the QoS flows of a session besides the default one
 mod qos_mon; // #1390: QOS_MON through per QoS flow QoS monitoring (N4 SRR, N2 id 181)
 mod qos_notification; // #3156: the NG-RAN cannot keep the QoS of a flow, or can again
+mod quota; // #2737: the quota of a rating group
 mod reconcile; // #1875: parked release-side cleanups, retried until delivered
 mod remote_anchor; // #2738: a create for a session whose anchor is another SMF
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
@@ -16770,6 +16771,7 @@ mod tests {
     mod log_identities;
     mod modification_command;
     mod non_allowed_area;
+    mod online_charging;
     mod pcc_rules;
     mod pcf_selection_tests;
     mod policy_triggers;
