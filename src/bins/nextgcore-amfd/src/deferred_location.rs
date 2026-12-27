@@ -386,7 +386,7 @@ fn notified_pos_info(request: &Request, ue: Option<&AmfUe>, outcome: &Outcome) -
         info["terminationCause"] = json!(ended);
     }
     if let Some(ue) = ue {
-        info["ncgi"] = crate::namf_server::ncgi_json(&ue.nr_cgi);
+        info[ue.nr_cgi.member()] = ue.nr_cgi.to_json();
         for (member, value) in [("gpsi", &ue.gpsi), ("pei", &ue.pei)] {
             if let Some(value) = value {
                 info[member] = json!(value);

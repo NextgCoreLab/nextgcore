@@ -2,6 +2,9 @@
 //! messages that this AMF sends to or relays between whole gNBs (TS 38.413 §8.7, §8.8).
 
 use super::*;
+use crate::ngap_asn1::ng_removal::{
+    build_ng_removal_failure, build_ng_removal_response, decode_ng_removal_request, NgRemovalDecode,
+};
 use crate::ngap_asn1::{SonTransferTarget, UplinkRanConfigurationTransferDecode};
 
 /// An Overload Start or Stop that could not be sent is tried again after this time.
@@ -100,6 +103,9 @@ impl NgapServer {
                     _ => None,
                 }
             }
+            (proc_code::NG_REMOVAL, ..) => {
+                build_ng_removal_failure(CauseProtocol::MessageNotCompatibleWithReceiverState, &[])
+            }
             _ => None,
         };
         if let Some(failure) = failure {
@@ -114,6 +120,76 @@ impl NgapServer {
             )),
         )
         .await
+    }
+
+    /// NG REMOVAL REQUEST (#2691, TS 38.413 §8.7.9): the gNB ends the NG interface, and shuts
+    /// the association down after the answer. Its UEs are released as by an NG Reset, and
+    /// the association is then as one without NG Setup: the gNB gets no page and no handover,
+    /// has to set up again before anything else, and is shut down when it does nothing.
+    pub(super) async fn handle_ng_removal_request(
+        &mut self,
+        association_id: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        use crate::ngap_types::CauseProtocol;
+        let judged = match decode_ng_removal_request(data) {
+            NgRemovalDecode::Undecodable => {
+                return self
+                    .report_transfer_syntax_error(association_id, "NG Removal Request")
+                    .await
+            }
+            NgRemovalDecode::Reject(ies) => Err((CauseProtocol::AbstractSyntaxErrorReject, ies)),
+            NgRemovalDecode::Proceed { node, notify } => {
+                let sessions = self.sessions.read().await;
+                let session = sessions.get(&association_id);
+                let is_sender = session
+                    .zip(node.as_ref())
+                    .is_some_and(|(session, node)| session_is_ran_node(session, node));
+                if is_sender {
+                    Ok(notify)
+                } else {
+                    // §10.4: a gNB cannot remove the interface of another one.
+                    Err((CauseProtocol::SemanticError, notify))
+                }
+            }
+        };
+        let answer = match judged {
+            Err((cause, ies)) => {
+                log::warn!(
+                    "NG Removal Request from association {association_id} refused: {cause:?},                      IEs {ies:?}"
+                );
+                build_ng_removal_failure(cause, &ies)
+            }
+            Ok(notify) => {
+                self.reset_ue_associations_of(association_id, "NG Removal (TS 38.413 §8.7.9)")
+                    .await;
+                self.forget_ng_setup(association_id).await;
+                log::info!("NG interface of association {association_id} removed by the gNB");
+                let ctx = crate::context::amf_self();
+                let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+                build_ng_removal_response(ctx.amf_name.as_deref().unwrap_or("AMF"), &notify)
+            }
+        };
+        match answer {
+            Some(answer) => self.send_to_association(association_id, &answer).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Erase what NG Setup and later messages configured for `association_id`. The time for a
+    /// new NG Setup starts now.
+    async fn forget_ng_setup(&mut self, association_id: u64) {
+        let now = self.now();
+        forget_association_rat(association_id);
+        if let Some(session) = self.sessions.write().await.get_mut(&association_id) {
+            let sctp_info = session.sctp_info.clone();
+            *session = GnbSession::new(session.id, association_id, session.addr);
+            session.fsm.init();
+            session.sctp_info = sctp_info;
+            session.started = now;
+        }
+        // It has none of its MBS sessions any more.
+        self.mbs_started_nodes.push(association_id);
     }
 
     /// The associations of the gNBs that are set up, in order.

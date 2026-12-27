@@ -1,13 +1,14 @@
 //! The messages of the Broadcast Session Transport procedure (TS 38.413 §8.17.5), which
-//! Release 18 added. The `NGAP-PDU` generated from the Release 17 module has no such
-//! procedure, so the PDU around them is made and read here: the CHOICE index, the procedure
-//! code, the criticality, and the message as an open type.
+//! Release 18 added.
 
 use crate::generated::{
     self as g, BroadcastSessionTransportFailure, BroadcastSessionTransportRequest,
     BroadcastSessionTransportResponse,
 };
-use asn1_codecs::{PerCodecError, PerCodecErrorCause};
+use crate::later_procedure::{
+    self as pdu, INITIATING_MESSAGE, SUCCESSFUL_OUTCOME, UNSUCCESSFUL_OUTCOME,
+};
+use asn1_codecs::PerCodecError;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -19,37 +20,18 @@ pub enum Message {
 /// Encode one PDU of the procedure.
 pub fn encode(message: &Message) -> Result<Vec<u8>, PerCodecError> {
     let (choice, value) = match message {
-        Message::Request(m) => (0x00, crate::encode_contained(m)?),
-        Message::Response(m) => (0x20, crate::encode_contained(m)?),
-        Message::Failure(m) => (0x40, crate::encode_contained(m)?),
+        Message::Request(m) => (INITIATING_MESSAGE, crate::encode_contained(m)?),
+        Message::Response(m) => (SUCCESSFUL_OUTCOME, crate::encode_contained(m)?),
+        Message::Failure(m) => (UNSUCCESSFUL_OUTCOME, crate::encode_contained(m)?),
     };
-    let reject = g::Criticality::REJECT << 6;
-    let mut pdu = vec![choice, g::ID_BROADCAST_SESSION_TRANSPORT, reject];
-    // The length of an open type (X.691 §11.9): one octet, or two from 128 on.
-    match u16::try_from(value.len()) {
-        Ok(len @ 0..=0x7F) => pdu.push(len as u8),
-        Ok(len @ 0x80..=0x3FFF) => pdu.extend((0x8000 | len).to_be_bytes()),
-        _ => return Err(error("the message is longer than 16383 octets")),
-    }
-    pdu.extend(value);
-    Ok(pdu)
+    pdu::encode(choice, g::ID_BROADCAST_SESSION_TRANSPORT, value)
 }
 
 /// Decode one PDU of the procedure, skipping IEs that the schema does not know. `None` for
 /// a PDU of another procedure.
-pub fn decode(pdu: &[u8]) -> Result<Option<Message>, PerCodecError> {
-    let [choice, g::ID_BROADCAST_SESSION_TRANSPORT, _, rest @ ..] = pdu else {
+pub fn decode(data: &[u8]) -> Result<Option<Message>, PerCodecError> {
+    let Some((choice, value)) = pdu::decode(data, g::ID_BROADCAST_SESSION_TRANSPORT)? else {
         return Ok(None);
-    };
-    let (len, value) = match rest {
-        [len @ 0..=0x7F, value @ ..] => (usize::from(*len), value),
-        [high @ 0x80..=0xBF, low, value @ ..] => {
-            (usize::from(high & 0x3F) << 8 | usize::from(*low), value)
-        }
-        _ => return Err(error("the length of the message cannot be read")),
-    };
-    let Some(value) = value.get(..len) else {
-        return Err(error("the message is cut off"));
     };
     macro_rules! message {
         ($kind:ident, $message:ident) => {
@@ -58,13 +40,9 @@ pub fn decode(pdu: &[u8]) -> Result<Option<Message>, PerCodecError> {
         };
     }
     match choice {
-        0x00 => message!(Request, BroadcastSessionTransportRequest),
-        0x20 => message!(Response, BroadcastSessionTransportResponse),
-        0x40 => message!(Failure, BroadcastSessionTransportFailure),
-        _ => Err(error("the kind of message is unknown")),
+        INITIATING_MESSAGE => message!(Request, BroadcastSessionTransportRequest),
+        SUCCESSFUL_OUTCOME => message!(Response, BroadcastSessionTransportResponse),
+        UNSUCCESSFUL_OUTCOME => message!(Failure, BroadcastSessionTransportFailure),
+        _ => Err(pdu::error("the kind of message is unknown")),
     }
-}
-
-fn error(what: &str) -> PerCodecError {
-    PerCodecError::new(PerCodecErrorCause::Generic, what)
 }

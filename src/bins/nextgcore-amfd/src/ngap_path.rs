@@ -472,6 +472,7 @@ mod proc_code {
     pub const OVERLOAD_START: u16 = g::ID_OVERLOAD_START as u16;
     pub const OVERLOAD_STOP: u16 = g::ID_OVERLOAD_STOP as u16;
     pub const PATH_SWITCH_REQUEST: u16 = g::ID_PATH_SWITCH_REQUEST as u16;
+    pub const NG_REMOVAL: u16 = g::ID_NG_REMOVAL as u16;
     pub const NG_SETUP: u16 = g::ID_NG_SETUP as u16;
     pub const RAN_CONFIGURATION_UPDATE: u16 = g::ID_RAN_CONFIGURATION_UPDATE as u16;
     pub const UPLINK_RAN_CONFIGURATION_TRANSFER: u16 =
@@ -521,13 +522,19 @@ impl std::fmt::Display for GnbIdLog {
 /// The log line of an INITIAL UE MESSAGE: which cell the UE came through. Scripts wait for
 /// this text, with the fields in this order.
 fn initial_ue_message_log_line(message: &crate::ngap_asn1::InitialUeMessageData) -> String {
-    let crate::ngap_types::UserLocationInformation::Nr {
-        nr_cell_identity,
-        tai_tac: [a, b, c],
-        ..
-    } = &message.user_location_info;
+    use crate::ngap_types::UserLocationInformation as Location;
+    let ([a, b, c], cell) = match &message.user_location_info {
+        Location::Nr {
+            nr_cell_identity,
+            tai_tac,
+            ..
+        } => (tai_tac, format!("nci=0x{nr_cell_identity:x}")),
+        Location::Eutra { cgi, tai_tac, .. } => {
+            (tai_tac, format!("eci=0x{:x}", cgi.eutra_cell_identity))
+        }
+    };
     format!(
-        "Initial UE Message: ran_ue_ngap_id={}, nas_pdu_len={}, tac={}, nci=0x{nr_cell_identity:x}",
+        "Initial UE Message: ran_ue_ngap_id={}, nas_pdu_len={}, tac={}, {cell}",
         message.ran_ue_ngap_id,
         message.nas_pdu.len(),
         u32::from_be_bytes([0, *a, *b, *c]),
@@ -1747,7 +1754,7 @@ pub struct UeNasContext {
     /// evaluation saw, the baseline the next one's `locationFilterList` is matched
     /// against ([`NgapServer::report_location_change`]). `None` until the first:
     /// a location the AMF had no earlier one for is a change in every dimension.
-    location_evaluated: Option<(crate::context::Tai5gs, crate::context::NrCgi, u64)>,
+    location_evaluated: Option<(crate::context::Tai5gs, crate::context::NgranCgi, u64)>,
     /// #2373: the secure exchange of NAS messages is established for the UE's NAS
     /// signalling connection (TS 24.501 §4.4.2.5), so no plain 5GMM message is
     /// processed from it any more (§4.4.4.3, last paragraph).
@@ -4861,6 +4868,9 @@ impl NgapServer {
                 Box::pin(self.handle_uplink_ran_configuration_transfer(association_id, data))
                     .await?;
             }
+            Some(proc_code::NG_REMOVAL) if data[0] == 0x00 => {
+                Box::pin(self.handle_ng_removal_request(association_id, data)).await?;
+            }
             Some(19) | Some(44) | Some(48) | Some(52) => {
                 // Expected gNB-initiated procedures the AMF accepts without a
                 // response (TS 38.413): NAS Non Delivery Indication (19), UE Radio
@@ -6163,7 +6173,7 @@ impl NgapServer {
         // (`ue_store.rs:113-115`), and this crate has twice had a handler mutate a clone
         // it then dropped. `None` means the UE is unknown, which the branches below
         // already answer for — a location for a UE with no context has nowhere to go.
-        // An absent or non-NR location (now delivered rather than refused) leaves the
+        // An absent or non-3GPP location (now delivered rather than refused) leaves the
         // stored one in place.
         self.ue_auth_state.with_mut(ul_nas.amf_ue_ngap_id, |state| {
             let Some(location) = &ul_nas.user_location_info else {
@@ -6172,7 +6182,7 @@ impl NgapServer {
             state.seed_location_baseline();
             apply_user_location(&mut state.amf_ue, location);
             log::debug!(
-                "UE {} location refreshed from the Uplink NAS Transport (tac={}, nci=0x{:x})",
+                "UE {} location refreshed from the Uplink NAS Transport (tac={}, cell=0x{:x})",
                 ul_nas.amf_ue_ngap_id,
                 state.amf_ue.nr_tai.tac,
                 state.amf_ue.nr_cgi.cell_id
@@ -27478,9 +27488,9 @@ fn build_sm_context_identity(
             ),
         })
     });
-    // TS 29.571 UserLocation: `nrLocation` (NrLocation) REQUIRES both `tai` and
-    // `ncgi`, so it is sent only when the AMF knows both: the serving TAI (a PLMN
-    // learned) and the serving NR CGI (NCI 0 is the never-learned default, as in
+    // TS 29.571 UserLocation: `nrLocation` and `eutraLocation` REQUIRE both the `tai` and
+    // the cell, so it is sent only when the AMF knows both: the serving TAI (a PLMN
+    // learned) and the serving cell (0 is the never-learned default, as in
     // `namf_server::parse_ncgi`). One without the other would be schema-invalid
     // (#1470 review). `nrCellId` is 9 hex digits (36 bits), as the LMF's `ncgi` is.
     let ue_location = state
@@ -27489,7 +27499,7 @@ fn build_sm_context_identity(
         .map(|ue| {
             let (tai, cgi) = (&ue.nr_tai, &ue.nr_cgi);
             serde_json::json!({
-                "nrLocation": {
+                cgi.location_member(): {
                     "tai": {
                         "plmnId": {
                             "mcc": tai.plmn_id.mcc(),
@@ -27497,13 +27507,7 @@ fn build_sm_context_identity(
                         },
                         "tac": format!("{:06x}", tai.tac),
                     },
-                    "ncgi": {
-                        "plmnId": {
-                            "mcc": cgi.plmn_id.mcc(),
-                            "mnc": cgi.plmn_id.mnc(),
-                        },
-                        "nrCellId": format!("{:09X}", cgi.cell_id & 0xF_FFFF_FFFF),
-                    },
+                    cgi.member(): cgi.to_json(),
                 }
             })
         });
@@ -28949,19 +28953,44 @@ fn forget_association_rat(association_id: u64) {
 }
 
 fn apply_user_location(amf_ue: &mut AmfUe, location: &crate::ngap_types::UserLocationInformation) {
-    let crate::ngap_types::UserLocationInformation::Nr {
-        nr_cgi_plmn,
-        nr_cell_identity,
-        tai_plmn,
-        tai_tac,
-        nid,
-    } = location;
-    amf_ue.nr_cgi.plmn_id = plmn_id_from_ngap_bytes(nr_cgi_plmn);
-    amf_ue.nr_cgi.cell_id = *nr_cell_identity;
+    use crate::ngap_types::UserLocationInformation as Location;
+    let (cell_plmn, cell_id, eutra, tai_plmn, tai_tac, nid) = match location {
+        Location::Nr {
+            nr_cgi_plmn,
+            nr_cell_identity,
+            tai_plmn,
+            tai_tac,
+            nid,
+        } => (
+            nr_cgi_plmn,
+            *nr_cell_identity,
+            false,
+            tai_plmn,
+            tai_tac,
+            nid.clone(),
+        ),
+        Location::Eutra {
+            cgi,
+            tai_plmn,
+            tai_tac,
+        } => (
+            &cgi.plmn_identity,
+            u64::from(cgi.eutra_cell_identity),
+            true,
+            tai_plmn,
+            tai_tac,
+            None,
+        ),
+    };
+    amf_ue.nr_cgi = crate::context::NgranCgi {
+        plmn_id: plmn_id_from_ngap_bytes(cell_plmn),
+        cell_id,
+        eutra,
+    };
     amf_ue.nr_tai.plmn_id = plmn_id_from_ngap_bytes(tai_plmn);
     amf_ue.nr_tai.tac =
         ((tai_tac[0] as u32) << 16) | ((tai_tac[1] as u32) << 8) | tai_tac[2] as u32;
-    amf_ue.snpn_nid = nid.clone();
+    amf_ue.snpn_nid = nid;
     amf_ue.stamp_location_now();
 }
 
@@ -29599,6 +29628,8 @@ mod tests {
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod emergency_pei_tests;
+    // #2690: UEs in the E-UTRA cells of an ng-eNB.
+    mod eutra_location_tests;
     /// #2833: event subscriptions for a group of UEs.
     mod event_group_tests;
     /// What follows when the authentication of a UE fails.
@@ -29620,6 +29651,8 @@ mod tests {
     mod n2_dtls_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
+    // #2691: a gNB that removes the NG interface.
+    mod ng_removal_tests;
     mod ng_setup_timeout_tests;
     /// #2340: security-protected uplink NAS for a UE with no NAS security context.
     mod no_security_context_tests;
@@ -49369,7 +49402,7 @@ mod tests {
     /// ceiling and #407 wrote a test pinning it.
     ///
     /// The contrast here is against `0`, which is what the field held before, and that is
-    /// a real contrast rather than a vacuous one: `NrCgi::default()` IS cell id 0, and
+    /// a real contrast rather than a vacuous one: `NgranCgi::default()` IS cell id 0, and
     /// `namf_server::ue_ncgi_is_known` treats 0 as "never learned". So "not 0, and equal
     /// to what the message carried" is exactly the distinction that matters.
     ///

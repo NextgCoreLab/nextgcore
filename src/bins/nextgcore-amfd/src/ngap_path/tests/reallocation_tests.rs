@@ -1151,6 +1151,8 @@ async fn an_unusable_registration_is_refused_3274() {
     let request = rig.a_request(ue, &initial()).await;
     rig.is_the_other();
     let of = "/registrationCtxtContainer";
+    let tai =
+        body_of(&request)["registrationCtxtContainer"]["userLocation"]["nrLocation"]["tai"].take();
     let mut cases: Vec<(String, Value, u16)> = vec![
         (
             "/n1MessageContainer/n1MessageClass".into(),
@@ -1173,6 +1175,11 @@ async fn an_unusable_registration_is_refused_3274() {
         ("/userLocation/nrLocation", Value::Null, 403),
         ("/userLocation/nrLocation/ncgi/nrCellId", json!("1"), 400),
         ("/userLocation/nrLocation/tai/tac", json!("000002"), 403),
+        (
+            "/userLocation",
+            json!({ "eutraLocation": { "tai": tai, "ecgi": { "eutraCellId": "12" } } }),
+            400,
+        ),
         ("/ueContext/supi", Value::Null, 403),
         ("/ueContext/seafData/keyAmfHDerivationInd", json!(true), 403),
         ("/ueContext/seafData/keyAmf/keyVal", json!("c7"), 403),
@@ -1257,16 +1264,24 @@ async fn an_unusable_registration_is_refused_3274() {
     rig.forget(&[other]);
     assert!(rig.at_gnb().is_empty(), "the gNB got nothing");
 
-    // It was good before the changes. An earlier registration of the UE here ends.
+    // It was good before the changes, also with an E-UTRA cell (#2690). An earlier registration of the UE here ends.
     rig.ue(other, &initial());
     rig.server.ue_auth_state.with_mut(other, |s| {
         s.ran_ue_ngap_id = RAN + 1;
         s.registered = true;
         s.amf_ue.supi = Some(supi(ue));
     });
-    assert_eq!(rig.takes(&request).await.status, 204);
+    let in_eutra = with_body(&request, |body| {
+        let cell = json!({ "plmnId": tai["plmnId"], "eutraCellId": "0000012" });
+        body["registrationCtxtContainer"]["userLocation"] =
+            json!({ "eutraLocation": { "tai": tai, "ecgi": cell } });
+    });
+    assert_eq!(rig.takes(&in_eutra).await.status, 204);
     let ids = rig.ues_of(&supi(ue));
     assert!(ids.len() == 1 && ids[0] != other, "{ids:?}");
+    let cell = rig.server.ue_auth_state.get(ids[0]).expect("the UE");
+    let cell = &cell.amf_ue.nr_cgi;
+    assert!(cell.eutra && cell.cell_id == 0x12, "{cell:?}");
     rig.forget(&ids);
 }
 
