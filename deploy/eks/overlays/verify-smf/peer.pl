@@ -1404,12 +1404,30 @@ sub case_usage {
     show(rest => $told->('delete'));
 }
 
-# Two CHFs at the NRF: the first serves other subscribers.
-sub case_charging {
+# A PCC rule for all traffic, charged offline with rating group 10.
+sub charged_rule {
     $pcf_decision = { %$pcf_decision, pccRules => { p1 => { pccRuleId => 'p1', precedence => 200, refQosData => ['q1'], refChgData => ['c1'],
             flowInfos => [{ flowDescription => 'permit out ip from any to assigned', flowDirection => 'BIDIRECTIONAL' }] } },
         qosDecs => { q1 => { qosId => 'q1', defQosFlowIndication => \'true' } },
         chgDecs => { c1 => { chgId => 'c1', ratingGroup => 10, meteringMethod => 'VOLUME', offline => \'true', online => \'false' } } };
+}
+sub chfs_at_nrf { # NAME => its chfInfo, the best one first
+    my %info = @_;
+    role(nrf => sub { my ($r) = @_;
+        return [201, $r->{json}] if $r->{method} eq 'PUT';
+        return [204] unless $r->{path} =~ m{/nf-instances\?};
+        my @chfs = $r->{path} =~ /target-nf-type=CHF/ ? sort keys %info : ();
+        return [200, { validityPeriod => 3600, nfInstances => [map { {
+            nfInstanceId => '27370000-0000-4000-8000-00000000000' . (/(\d)/ ? $1 : 1), nfType => 'CHF', nfStatus => 'REGISTERED',
+            priority => /(\d)/ ? 2 : 1, ipv4Addresses => ['127.0.0.1'], chfInfo => $info{$_},
+            nfServices => [{ serviceInstanceId => 'a', serviceName => 'nchf-convergedcharging', scheme => 'http',
+                nfServiceStatus => 'REGISTERED', versions => [{ apiVersionInUri => 'v3', apiFullVersion => '3.0.0' }],
+                ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$_}{port} }] }] } } @chfs] }];
+    });
+}
+# Two CHFs at the NRF: the first serves other subscribers.
+sub case_charging {
+    charged_rule();
     my ($charged, @answers) = (0);
     role($_ => sub { my ($r) = @_;
         my $answer = $r->{path} =~ m{/update$} && shift @answers;
@@ -1419,17 +1437,7 @@ sub case_charging {
     }) for qw(chf chf2);
     my %info = (chf => { supiRangeList => [{ start => '001010000009000', end => '001010000009999' }] },
         chf2 => { plmnRangeList => [{ start => \'"00101"', end => \'"00101"' }] });
-    role(nrf => sub { my ($r) = @_;
-        return [201, $r->{json}] if $r->{method} eq 'PUT';
-        return [204] unless $r->{path} =~ m{/nf-instances\?};
-        my @chfs = $r->{path} =~ /target-nf-type=CHF/ ? qw(chf chf2) : ();
-        return [200, { validityPeriod => 3600, nfInstances => [map { {
-            nfInstanceId => '27370000-0000-4000-8000-00000000000' . (/(\d)/ ? $1 : 1), nfType => 'CHF', nfStatus => 'REGISTERED',
-            priority => /(\d)/ ? 2 : 1, ipv4Addresses => ['127.0.0.1'], chfInfo => $info{$_},
-            nfServices => [{ serviceInstanceId => 'a', serviceName => 'nchf-convergedcharging', scheme => 'http',
-                nfServiceStatus => 'REGISTERED', versions => [{ apiVersionInUri => 'v3', apiFullVersion => '3.0.0' }],
-                ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$_}{port} }] }] } } @chfs] }];
-    });
+    chfs_at_nrf(%info);
     start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n  charging:\n    volume_limit_bytes: 5000\n");
     # The requests of a UE at the CHFs: how each member of them was, in order.
     my $told = sub { my ($ue, $op, $what) = @_;
@@ -1474,6 +1482,52 @@ sub case_charging {
     release($s);
     run(15, sub { seen('chf2', qr{/release$}) });
     show(release => $told->(2737, 'release', $number), used => $told->(2737, 'release', $used));
+}
+
+# The first CHF goes away: the other one goes on with the session. Then that one does too, the
+# session ends, and the SMF is killed and started before a CHF is back.
+sub case_charging_kept {
+    charged_rule();
+    role($_ => sub { my ($r) = @_;
+        return [201, { sessionFailover => 'FAILOVER_SUPPORTED' }, 'location', '/nchf-convergedcharging/v3/chargingdata/1'] if $r->{path} =~ m{/chargingdata$};
+        return $r->{path} =~ m{/update$} ? [200, {}] : [204];
+    }) for qw(chf chf2);
+    chfs_at_nrf(chf => undef, chf2 => undef);
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n  charging:\n    volume_limit_bytes: 5000\n",
+        ARGS => ['--state-file', $arg{state}]);
+    my $usage = sub { my ($type, $urr, $n, $octets) = @_;
+        return ie($type, ie(81, pack 'N', $urr // 257), ie(104, pack 'N', $n), ie(63, "\2\0\0"), ie(66, pack 'CQ>Q>', 5, $octets, $octets));
+    };
+    my $told = sub { my ($name, $op, $what) = @_;
+        return join(',', map { $what->($_->{json}) } seen($name, qr{/chargingdata/1/$op$})) || 'none';
+    };
+    my $again = sub { $_[0]{retransmissionIndicator} ? 'yes' : 'no' };
+    my $used = sub { join '+', map { my $u = $_; map { "$u->{ratingGroup}:$_->{totalVolume}" } @{ $u->{usedUnitContainer} || [] } }
+        @{ $_[0]{multipleUnitUsage} || [] } };
+    my $s = session(2737, 5);
+    run(5, sub { seen('chf', qr{/chargingdata$}) });
+    run(1);
+    my %urr;
+    for (map { ies($_) } map { @{ $_->{ie}{6} || [] } } got('psa', 50), got('psa', 52)) {
+        my $id = unpack 'N', $_->{81}[0];
+        $urr{ $_->{31} ? 'limit' : 'traffic' } = $id if $id != 1;
+    }
+    gone('chf');
+    $upf{psa}{queried} = $usage->(78, $urr{traffic}, 0, 5100);
+    $upf{psa}{socket}->send(pfcp(56, $s->{n4}{cp}, $next_seq++, ie(39, "\2") . $usage->(80, $urr{limit}, 0, 5100)), 0, $upf{psa}{smf});
+    run(25, sub { seen('chf2', qr{/update$}) });
+    delete $upf{psa}{queried};
+    show(moved => $told->('chf2', 'update', $used), created => scalar(() = seen('chf2', qr{/chargingdata$})));
+    gone('chf2');
+    $upf{psa}{last_usage} = $usage->(79, $urr{traffic}, 1, 700);
+    release($s);
+    run(4);
+    kill_smf();
+    launch();
+    run(2);
+    back('chf2');
+    run(20, sub { seen('chf2', qr{/release$}) });
+    show(kept => $told->('chf2', 'release', $used), again => $told->('chf2', 'release', $again));
 }
 
 sub case_pcf_choice {

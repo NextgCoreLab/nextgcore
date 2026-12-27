@@ -179,3 +179,7 @@ charging create=1 other_chf=0 dnn=internet urrs=2
 charging update=2,2 again=no,yes used=10:5100:VOLUME_LIMIT,10:5100:VOLUME_LIMIT
 charging down=201/EST-ACCEPT slow=no create=1
 charging release=3 used=10:700:FINAL
+# charging-kept (#2737): the usage that the second CHF got when the first one was gone, without a create; the usage of
+# the end, which came while no CHF was there, after the SMF was killed.
+charging-kept moved=10:5100 created=0
+charging-kept kept=10:700 again=yes

@@ -673,6 +673,7 @@ fn change(r: &str, f: impl FnOnce(&mut PolicyBinding)) -> bool {
 
 /// The usage of a session that ended, until its SM policy is deleted.
 struct Ended {
+    r: String,
     usage: UsageMonitoring,
     /// The delete of its SM policy has not taken the usage yet.
     for_policy: bool,
@@ -686,6 +687,84 @@ fn ended() -> std::sync::MutexGuard<'static, HashMap<u64, Ended>> {
     MAP.get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// An ended session that the CHF has not all of, in the durable state.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Kept {
+    pub(crate) reference: String,
+    pub(crate) usage: UsageMonitoring,
+    complete: bool,
+}
+
+/// The ended sessions that a restart has to keep.
+pub(crate) fn kept() -> Vec<Kept> {
+    let ended = ended();
+    let mut kept: Vec<Kept> = (ended.values())
+        .filter(|e| e.usage.charging.is_some())
+        .map(|e| Kept {
+            reference: e.r.clone(),
+            usage: UsageMonitoring {
+                smf_seid: e.usage.smf_seid,
+                // For a last report that is still to come.
+                urrs: match e.complete {
+                    true => Vec::new(),
+                    false => e.usage.urrs.clone(),
+                },
+                charging: e.usage.charging.clone(),
+                ended: true,
+                ..Default::default()
+            },
+            complete: e.complete,
+        })
+        .collect();
+    kept.sort_by_key(|k| k.usage.smf_seid);
+    kept
+}
+
+pub(crate) fn restore_kept(kept: Vec<Kept>) {
+    let mut ended = ended();
+    for k in kept {
+        let e = Ended {
+            r: k.reference,
+            for_policy: false,
+            complete: k.complete,
+            since: Instant::now(),
+            usage: k.usage,
+        };
+        ended.insert(e.usage.smf_seid, e);
+    }
+}
+
+/// How many ended sessions the CHF has not all of.
+pub(crate) fn kept_count() -> usize {
+    let ended = ended();
+    ended
+        .values()
+        .filter(|e| e.usage.charging.is_some())
+        .count()
+}
+
+/// No more than `most` ended sessions wait for a CHF: take the oldest ones out.
+fn take_oldest(all: &mut HashMap<u64, Ended>, most: usize) -> Vec<ChargingSession> {
+    let of = |e: &Ended| e.usage.charging.as_ref().map(|c| c.ended_at);
+    let mut kept: Vec<(i64, u64)> = (all.iter())
+        .filter_map(|(seid, e)| Some((of(e)?, *seid)))
+        .collect();
+    let too_many = kept.len().saturating_sub(most);
+    if too_many == 0 {
+        return Vec::new();
+    }
+    kept.sort_unstable();
+    let oldest = kept.into_iter().take(too_many);
+    oldest
+        .filter_map(|(_, seid)| {
+            let session = all.get_mut(&seid)?.usage.charging.take();
+            taken(all, seid);
+            session.map(|s| *s)
+        })
+        .collect()
 }
 
 fn with_ended<T>(smf_seid: u64, f: impl FnOnce(&mut Ended) -> T) -> Option<T> {
@@ -702,7 +781,7 @@ fn taken(all: &mut HashMap<u64, Ended>, smf_seid: u64) {
 /// The SM policy of `binding`, or `binding` itself, is taken out of the context: what was
 /// used goes with the policy's delete ([`last_usage`]). Called with the bindings locked, so
 /// a report finds the usage at one place or the other.
-pub(crate) fn session_ends(binding: &mut PolicyBinding) {
+pub(crate) fn session_ends(r: &str, binding: &mut PolicyBinding) {
     let smf_seid = binding.usage.smf_seid;
     let for_policy = binding.sm_policy_id.is_some();
     if smf_seid == 0 || !for_policy && binding.usage.charging.is_none() {
@@ -720,18 +799,29 @@ pub(crate) fn session_ends(binding: &mut PolicyBinding) {
     ended.insert(
         smf_seid,
         Ended {
+            r: r.to_string(),
             usage,
             for_policy,
             complete,
             since: Instant::now(),
         },
     );
+    let dropped = take_oldest(&mut ended, charging::settings().keep_sessions);
     drop(ended);
+    charging_session::given_up(&dropped);
     charging_session::wake(smf_seid);
 }
 
 /// Change the usage of the session `smf_seid` wherever it is.
 pub(crate) fn with_usage(smf_seid: u64, f: impl FnOnce(&mut UsageMonitoring)) {
+    with_usage_if(smf_seid, |u| {
+        f(u);
+        true
+    });
+}
+
+/// The same; `f` says whether it changed something, which is then written to the state file.
+pub(crate) fn with_usage_if(smf_seid: u64, f: impl FnOnce(&mut UsageMonitoring) -> bool) {
     if smf_seid == 0 {
         return;
     }
@@ -739,20 +829,26 @@ pub(crate) fn with_usage(smf_seid: u64, f: impl FnOnce(&mut UsageMonitoring)) {
     let Ok(ctx) = ctx.read() else {
         return;
     };
-    {
+    let changed = {
         let Ok(mut bindings) = ctx.policy_bindings.write() else {
             return;
         };
         let holds = |b: &&mut PolicyBinding| b.usage.smf_seid == smf_seid && !b.usage.ended;
         match bindings.values_mut().find(holds) {
             Some(b) => f(&mut b.usage),
-            None => {
-                with_ended(smf_seid, |e| f(&mut e.usage));
-                return;
-            }
+            None => with_ended(smf_seid, |e| f(&mut e.usage) && e.usage.charging.is_some())
+                .unwrap_or(false),
         }
+    };
+    if changed {
+        ctx.persist();
     }
-    ctx.persist();
+}
+
+fn persist() {
+    if let Ok(ctx) = smf_self().read() {
+        ctx.persist();
+    }
 }
 
 /// The Usage Reports of a Session Report Request.
@@ -802,6 +898,14 @@ pub(crate) fn ended_charging<T>(
     })?
 }
 
+/// No ended session waits for a CHF any more.
+#[cfg(test)]
+pub(crate) fn forget_all_for_test() {
+    let mut ended = ended();
+    ended.values_mut().for_each(|e| e.usage.charging = None);
+    ended.retain(|_, e| e.for_policy);
+}
+
 /// The ended session `smf_seid` has been kept for its longest time.
 #[cfg(test)]
 pub(crate) fn age_ended_for_test(smf_seid: u64) {
@@ -818,6 +922,15 @@ pub(crate) fn forget_charging(smf_seid: u64) {
         e.usage.charging = None;
     }
     taken(&mut ended, smf_seid);
+    drop(ended);
+    persist();
+}
+
+/// The reference and the N4 SEID of the ended sessions with a charging session.
+pub(crate) fn ended_and_charged() -> Vec<(String, u64)> {
+    let ended = ended();
+    let charged = ended.iter().filter(|(_, e)| e.usage.charging.is_some());
+    charged.map(|(seid, e)| (e.r.clone(), *seid)).collect()
 }
 
 /// The UPF deleted the session: the last usage of its URRs is in `answer`.
@@ -828,7 +941,9 @@ pub(crate) fn on_session_deleted(smf_seid: u64, answer: &[u8]) {
         u.urrs.iter_mut().for_each(|urr| urr.ended = true);
         u.pdrs.clear();
     });
-    with_ended(smf_seid, |e| e.complete = true);
+    if with_ended(smf_seid, |e| e.complete = true).is_some() {
+        persist();
+    }
     spawn_report(smf_seid);
     charging_session::wake(smf_seid);
 }

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::sync::Notify;
 
-use crate::charging::{self, Key};
+use crate::charging::{self, FailureHandling, Key};
 use crate::chf::{self, Chf, NoChf};
 use crate::context::{log_ue, PolicyBinding};
 use crate::n4_build::SessionModificationParams;
@@ -41,8 +41,10 @@ const CONTAINERS_KEPT: usize = 100;
 /// The wait before a request is sent again, doubled up to [`LONGEST_WAIT`].
 const FIRST_WAIT: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
-/// How often a request is sent after the end of the PDU session.
-const ATTEMPTS_AT_THE_END: u32 = 5;
+/// The same after the end of the PDU session: many of them may wait for the CHF.
+const LONGEST_WAIT_ENDED: Duration = Duration::from_secs(300);
+/// After a restart they begin one after the other, on average so far apart.
+const RESTORED_APART_MS: u32 = 10;
 /// How often in a row a CHF may lose a session that it opened.
 const UNKNOWN_MAX: u32 = 3;
 /// How long the end waits for the last report of the UPF.
@@ -147,6 +149,15 @@ pub struct ChargingSession {
     /// Nothing more goes to the CHF, and nothing is counted for it.
     #[serde(default)]
     pub over: bool,
+    /// When the PDU session ended, in ms since 1970.
+    #[serde(default)]
+    pub ended_at: i64,
+    /// What the CHF said last about requests without an answer: what happens to the PDU session,
+    /// and whether another CHF can go on with the charging session.
+    #[serde(default)]
+    pub failure_handling: Option<FailureHandling>,
+    #[serde(default)]
+    pub failover: bool,
     /// It is from the state file: there was a CHF for it.
     #[serde(skip)]
     pub restored: bool,
@@ -161,6 +172,7 @@ pub struct ForWhom {
     sst: u8,
     sd: Option<String>,
     named_by_pcf: Option<String>,
+    second_named: Option<String>,
 }
 
 impl ForWhom {
@@ -171,6 +183,7 @@ impl ForWhom {
             sst: b.sst,
             sd: b.sd.clone(),
             named_by_pcf: b.pcc_decisions.chf_address.clone(),
+            second_named: b.pcc_decisions.second_chf_address.clone(),
         }
     }
 
@@ -181,6 +194,7 @@ impl ForWhom {
             sst: self.sst,
             sd: self.sd.clone(),
             named_by_pcf: self.named_by_pcf.clone(),
+            second_named: self.second_named.clone(),
         }
     }
 }
@@ -374,6 +388,9 @@ impl ChargingSession {
             all_closed: false,
             aborted: false,
             over: false,
+            ended_at: 0,
+            failure_handling: None,
+            failover: false,
             restored: false,
         }
     }
@@ -625,6 +642,18 @@ impl ChargingSession {
         self.wanted = Some(wanted);
         before != self.volume_limit
     }
+
+    /// What an answer of the CHF, a good one or not, says about requests without an answer. It
+    /// takes the place of what was said before (TS 32.290 §5.5.1.1).
+    fn take_handling(&mut self, answer: &Value) {
+        let handling = answer["invocationResult"]["failureHandling"].as_str();
+        if let Some(handling) = handling.and_then(FailureHandling::named) {
+            self.failure_handling = Some(handling);
+        }
+        if let Some(failover) = answer["sessionFailover"].as_str() {
+            self.failover = failover == "FAILOVER_SUPPORTED";
+        }
+    }
 }
 
 impl Container {
@@ -731,6 +760,7 @@ pub(crate) fn expect(
         sst,
         sd: sd.map(str::to_string),
         named_by_pcf: decision.pcc_decisions.chf_address.clone(),
+        second_named: decision.pcc_decisions.second_chf_address.clone(),
     };
     decision.pcc_decisions.counted_for_chf = chf::may_be_there(&session);
 }
@@ -779,6 +809,7 @@ pub(crate) fn ends(binding: &mut PolicyBinding) {
         return;
     }
     refresh(&mut session, binding);
+    session.ended_at = now_ms();
     let own = &mut session.information["pduSessionInformation"];
     own["stopTime"] = time(now_ms() / 1000).into();
     own["sessionStopIndicator"] = true.into();
@@ -793,9 +824,31 @@ fn refresh(session: &mut ChargingSession, b: &PolicyBinding) {
     session.information["pduSessionInformation"]["startTime"] = started;
 }
 
+/// These ended sessions are not kept any longer.
+pub(crate) fn given_up(sessions: &[ChargingSession]) {
+    for session in sessions {
+        SESSIONS_LOST.fetch_add(1, Relaxed);
+        log::warn!(
+            "Charging ID {}: the last usage of the PDU session is lost: more ended sessions wait \
+             for a CHF than are kept (smf.charging.keep_sessions)",
+            session.charging_id
+        );
+    }
+}
+
 /// After a restart: go on with the charging sessions.
 pub(crate) fn restored() {
-    let sessions: Vec<(String, u64, u32, bool)> = {
+    let ended = usage_mon::ended_and_charged();
+    let ended: Vec<(String, u64, u32, bool)> = (ended.into_iter())
+        .filter_map(|(r, smf_seid)| {
+            usage_mon::ended_charging(smf_seid, |s, _| {
+                let found = s.chf_for.named_by_pcf.is_none() && !s.over;
+                (r, smf_seid, s.charging_id, found)
+            })
+        })
+        .collect();
+    let all_ended = ended.len() as u32;
+    let mut sessions: Vec<(String, u64, u32, bool)> = {
         let ctx = smf_self();
         let Ok(ctx) = ctx.read() else { return };
         let Ok(bindings) = ctx.policy_bindings.read() else {
@@ -808,12 +861,17 @@ pub(crate) fn restored() {
         });
         charged.collect()
     };
+    let going = sessions.len();
+    sessions.extend(ended);
+    if all_ended > 0 {
+        log::info!("Charging: {all_ended} ended PDU session(s) still wait for a CHF");
+    }
     if sessions.iter().any(|(.., found)| *found) {
         chf::was_there_before();
     }
     let ids: Vec<u32> = sessions.iter().map(|(_, _, id, _)| *id).collect();
     LAST_ID.get_or_init(|| AtomicU32::new(first_id(&ids, nextgcore_random32)));
-    for (r, smf_seid, ..) in sessions {
+    for (n, (r, smf_seid, ..)) in sessions.into_iter().enumerate() {
         // It may have been on its way when the SMF stopped.
         change(smf_seid, |s| {
             s.restored = true;
@@ -821,7 +879,12 @@ pub(crate) fn restored() {
                 request.sent = true;
             }
         });
-        start(&r, smf_seid);
+        let spread = all_ended.saturating_mul(RESTORED_APART_MS);
+        let wait = match n < going {
+            true => 0,
+            false => nextgcore_random32() % spread.max(1),
+        };
+        start_in(&r, smf_seid, Duration::from_millis(wait.into()));
     }
 }
 
@@ -842,10 +905,15 @@ pub(crate) fn wake(smf_seid: u64) {
 }
 
 fn start(r: &str, smf_seid: u64) {
+    start_in(r, smf_seid, Duration::ZERO);
+}
+
+fn start_in(r: &str, smf_seid: u64, wait: Duration) {
     let woken = Arc::new(Notify::new());
     tasks().insert(smf_seid, woken.clone());
     let r = r.to_string();
     tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
         run(&r, smf_seid, &woken).await;
         let mut tasks = tasks();
         if tasks.get(&smf_seid).is_some_and(|t| Arc::ptr_eq(t, &woken)) {
@@ -857,8 +925,11 @@ fn start(r: &str, smf_seid: u64) {
 /// Change the charging session, wherever it is; `None` without one.
 fn change<T>(smf_seid: u64, f: impl FnOnce(&mut ChargingSession) -> T) -> Option<T> {
     let mut out = None;
-    usage_mon::with_usage(smf_seid, |u| {
+    usage_mon::with_usage_if(smf_seid, |u| {
+        // A session that waits for a CHF is looked at again and again.
+        let before = u.charging.clone();
         out = u.charging.as_deref_mut().map(f);
+        before != u.charging
     });
     out
 }
@@ -940,15 +1011,19 @@ async fn run(r: &str, smf_seid: u64, woken: &Notify) {
                     });
                     continue;
                 }
-                if sending.attempts >= ATTEMPTS_AT_THE_END {
+                sending.ended = true;
+                let hours = charging::settings().keep_hours;
+                let kept_until = session.ended_at + i64::from(hours) * 3_600_000;
+                if now_ms() >= kept_until {
                     SESSIONS_LOST.fetch_add(u64::from(!lost), Relaxed);
                     log::warn!(
-                        "Charging ID {}: the CHF does not take the last usage of the PDU \
-                         session, which is lost",
+                        "Charging ID {}: no CHF has taken the last usage of the PDU session in \
+                         {hours} h, it is lost",
                         session.charging_id
                     );
                     return usage_mon::forget_charging(smf_seid);
                 }
+                until = Some(kept_until);
             }
         }
         match sending.not_before.filter(|at| *at > now_ms()) {
@@ -1035,9 +1110,17 @@ async fn close(r: &str, smf_seid: u64) {
 struct Sending {
     /// Of the request without an answer.
     attempts: u32,
+    /// Those of them at the CHF that has the session now.
+    here: u32,
+    /// The CHFs tried for it in place of that of `resource`, and the one that is tried now.
+    tried: Vec<Chf>,
+    /// The PDU session has ended.
+    ended: bool,
     not_before: Option<i64>,
     /// The CHF that did not take the Initial.
     failed_at: Option<Chf>,
+    /// The CHF that the next Initial goes to.
+    open_at: Option<Chf>,
     /// How often the CHF did not know the session since it took usage of it.
     unknown: u32,
 }
@@ -1052,8 +1135,8 @@ enum Outcome {
     Refused(String),
     /// Send it again.
     Failed(String, bool),
-    /// There is no CHF now to send it to.
-    Waits(&'static str),
+    /// There is no CHF now to send it to; whether that is known.
+    Waits(&'static str, bool),
     /// There is no CHF for the session.
     NoChf,
 }
@@ -1085,6 +1168,14 @@ impl Outcome {
     }
 }
 
+/// Take what the answer says about requests without an answer.
+fn hear(smf_seid: u64, answer: &Result<(SbiResponse, Option<String>), chf::Failed>) {
+    if let Ok((response, _)) = answer {
+        let answer = json_of(response);
+        change(smf_seid, |s| s.take_handling(&answer));
+    }
+}
+
 fn json_of(response: &SbiResponse) -> Value {
     let body = response.http.content.as_deref();
     body.and_then(|b| serde_json::from_str(b).ok())
@@ -1105,18 +1196,24 @@ impl Sending {
         let outcome = match (&session.resource, kind) {
             (None, _) => {
                 let whom = session.chf_for.session();
-                match chf::find(&whom, self.failed_at.as_ref()) {
+                let named = self.open_at.take().map(Ok);
+                match named.unwrap_or_else(|| chf::find(&whom, self.failed_at.as_ref())) {
                     Ok(chf) => {
                         let answer = chf::create(&chf, &whom, &body).await;
+                        hear(smf_seid, &answer);
                         self.failed_at = Some(chf);
                         Outcome::of(kind, answer)
                     }
                     Err(NoChf::None) if session.restored && !chf::is_off() => {
-                        Outcome::Waits("there is none of the CHFs of before the restart")
+                        Outcome::Waits("there is none of the CHFs of before the restart", true)
                     }
                     Err(NoChf::None) => Outcome::NoChf,
-                    Err(NoChf::NotKnown) => Outcome::Waits("the NRF has not named a CHF yet"),
-                    Err(NoChf::Down) => Outcome::Waits("the NRF lists no CHF for it any more"),
+                    Err(NoChf::NotKnown) => {
+                        Outcome::Waits("the NRF has not named a CHF yet", false)
+                    }
+                    Err(NoChf::Down) => {
+                        Outcome::Waits("the NRF lists no CHF for it any more", true)
+                    }
                 }
             }
             (Some(resource), _) => {
@@ -1124,11 +1221,61 @@ impl Sending {
                     Kind::Termination => "release",
                     _ => "update",
                 };
-                let answer = chf::post(&format!("{resource}/{operation}"), &body).await;
-                Outcome::of(kind, answer.map(|a| (a, None)))
+                let answer = match self.tried.last() {
+                    None => {
+                        let answer = chf::post(&format!("{resource}/{operation}"), &body).await;
+                        answer.map(|a| (a, None))
+                    }
+                    Some(chf) => {
+                        let whom = session.chf_for.session();
+                        chf::go_on_at(chf, &whom, (resource, operation), &body).await
+                    }
+                };
+                hear(smf_seid, &answer);
+                Outcome::of(kind, answer)
             }
         };
+        let failed = matches!(&outcome, Outcome::Failed(..) | Outcome::Waits(_, true));
         self.outcome(r, smf_seid, (id, &request), outcome).await;
+        if failed {
+            self.here += 1;
+            if self.here >= charging::settings().attempts {
+                self.here = 0;
+                self.no_answer(r, smf_seid);
+            }
+        }
+    }
+
+    /// The CHF does not answer the request, sent as often as is set (TS 32.290 §5.5.1.1, TS
+    /// 32.291 Table 6.1.6.3.11-1).
+    fn no_answer(&mut self, r: &str, smf_seid: u64) {
+        let Some(session) = change(smf_seid, |s| s.clone()) else {
+            return;
+        };
+        let id = session.charging_id;
+        let handling = session.failure_handling;
+        let handling = handling.unwrap_or(charging::settings().failure_handling);
+        // An Initial has gone to each CHF already.
+        if let Some(resource) = &session.resource {
+            if session.failover && handling != FailureHandling::Terminate {
+                let whom = session.chf_for.session();
+                if let Some(chf) = chf::other_than(&whom, resource, &self.tried) {
+                    log::warn!("Charging ID {id}: another CHF is asked to go on");
+                    self.tried.push(chf);
+                    self.not_before = None;
+                    return;
+                }
+            }
+            // From the first one again.
+            self.tried.clear();
+        }
+        if handling != FailureHandling::Continue && !session.ended {
+            if let Some(binding) = lookup_policy_binding(r) {
+                let why = format!("no CHF answers (Charging ID {id}, {handling:?})");
+                let cause = crate::policy::gsm_cause::NETWORK_FAILURE;
+                crate::start_network_release(r, &binding, cause, &why);
+            }
+        }
     }
 
     async fn outcome(
@@ -1143,6 +1290,7 @@ impl Sending {
             Outcome::Taken(answer, created) => {
                 *self = Self {
                     unknown: self.unknown * u32::from(kind == Kind::Initial),
+                    ended: self.ended,
                     ..Default::default()
                 };
                 let limits_changed = change(smf_seid, |s| {
@@ -1162,7 +1310,9 @@ impl Sending {
                     usage_mon::apply_locked(r).await;
                 }
             }
-            Outcome::Unknown if kind == Kind::Termination && request.sent => {
+            Outcome::Unknown
+                if kind == Kind::Termination && request.sent && self.tried.is_empty() =>
+            {
                 // It took the first one, and the answer was lost.
                 change(smf_seid, |s| s.over = true);
             }
@@ -1172,6 +1322,11 @@ impl Sending {
                 self.unknown += 1;
                 self.attempts += 1;
                 self.later();
+                // One that was asked to go on opens it.
+                if let Some(chf) = self.tried.pop() {
+                    self.open_at = Some(chf);
+                    self.tried.clear();
+                }
                 change(smf_seid, |s| {
                     s.resource = None;
                     if let Some(request) = s.unanswered.take() {
@@ -1198,7 +1353,7 @@ impl Sending {
                     request.number
                 );
             }
-            Outcome::Waits(why) => {
+            Outcome::Waits(why, _) => {
                 self.attempts += 1;
                 let wait = self.later();
                 log::debug!("Charging ID {id}: {kind:?} waits {wait:?}: {why}");
@@ -1247,7 +1402,10 @@ impl Sending {
     /// The next request waits longer than the one before.
     fn later(&mut self) -> Duration {
         let doubled = FIRST_WAIT * 2u32.pow(self.attempts.saturating_sub(1).min(10));
-        let wait = doubled.min(LONGEST_WAIT);
+        let wait = doubled.min(match self.ended {
+            true => LONGEST_WAIT_ENDED,
+            false => LONGEST_WAIT,
+        });
         self.not_before = Some(now_ms() + millis(wait));
         wait
     }
@@ -1309,6 +1467,13 @@ pub(crate) fn render(out: &mut String) {
         "smf_charging_sessions_lost_total",
         "PDU sessions of whose usage a part went to no CHF: none took it, or the UPF did not give the last of it",
         &SESSIONS_LOST,
+    );
+    nextgcore_metrics::nf::write_metric(
+        out,
+        "smf_charging_sessions_kept",
+        "gauge",
+        "Ended PDU sessions whose last usage no CHF has taken yet",
+        usage_mon::kept_count() as u64,
     );
 }
 
@@ -1377,6 +1542,32 @@ mod tests {
         session.changes = 0;
         session.close(&[(TIME_LIMIT.into(), true)], Conditions::default(), 40);
         assert_eq!(session.reported, 40, "also while no CHF answers");
+    }
+
+    /// What the CHF says about requests without an answer holds until it says something else.
+    #[test]
+    fn the_chf_says_what_a_failure_means_2737() {
+        let mut session = ChargingSession::new(&PolicyBinding::snapshot_default());
+        let mut hear = |answer: Value| {
+            session.take_handling(&answer);
+            (session.failure_handling, session.failover)
+        };
+        let handling = |name: &str| json!({ "invocationResult": { "failureHandling": name } });
+        assert_eq!(hear(json!({})), (None, false));
+        let terminate = Some(FailureHandling::Terminate);
+        assert_eq!(hear(handling("TERMINATE")), (terminate, false));
+        let supported = json!({ "sessionFailover": "FAILOVER_SUPPORTED" });
+        assert_eq!(hear(supported), (terminate, true));
+        assert_eq!(hear(json!({})), (terminate, true));
+        assert_eq!(hear(handling("LATER_RELEASE")), (terminate, true));
+        let retry = Some(FailureHandling::RetryAndTerminate);
+        assert_eq!(hear(handling("RETRY_AND_TERMINATE")), (retry, true));
+        let not = json!({ "sessionFailover": "FAILOVER_NOT_SUPPORTED" });
+        assert_eq!(hear(not), (retry, false));
+        assert_eq!(
+            hear(handling("CONTINUE")).0,
+            Some(FailureHandling::Continue)
+        );
     }
 
     /// A new session does not get the Charging ID of a restored one.
