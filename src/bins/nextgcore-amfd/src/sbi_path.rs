@@ -1247,6 +1247,8 @@ pub struct SmContextCreateResponse {
     /// #2385: the 201's `3gpp-Sbi-Binding`, the context's Binding Indication (TS
     /// 29.500 §6.12.2).
     pub binding: Option<String>,
+    /// #3628: the SMF has the AMF-RESYNCHED feature ([`takes_amf_resynched`]).
+    pub amf_resynched: bool,
 }
 
 /// #2309: the SMF holding a PDU session's SM context (#669). `endpoint` is where
@@ -1279,6 +1281,9 @@ pub(crate) struct SessionSmf {
     /// later answer or notification that carries one; one without it leaves it as it
     /// was (§6.12.1).
     pub binding: Option<String>,
+    /// #3628: the SMF said that it has the AMF-RESYNCHED feature, so it is told when this AMF
+    /// registered the UE at the UDM again (TS 23.527 §6.7.4).
+    pub amf_resynched: bool,
 }
 
 impl From<(String, u16)> for SessionSmf {
@@ -1538,6 +1543,8 @@ impl SessionSmf {
             shared: false,
             api_root: (!root.prefix.is_empty()).then_some(root),
             binding,
+            // The SMF says it in its answer to the new AMF.
+            amf_resynched: false,
         })
     }
 
@@ -2130,6 +2137,7 @@ fn build_create_sm_context_request(
         },
         "n1SmMsg": { "contentId": "n1SmMsg" },
         "redcapIndication": redcap_indication,
+        "supportedFeatures": PDU_SESSION_FEATURES,
     });
     let obj = body.as_object_mut().expect("json! built an object");
 
@@ -2374,6 +2382,7 @@ pub async fn call_smf_create_sm_context(
         smf_shared,
         api_root,
         binding,
+        amf_resynched: takes_amf_resynched(&response_body),
     })
 }
 
@@ -2742,11 +2751,13 @@ where
 /// makes conditional on it. The SMF's notifications and N1N2 transfers then come here
 /// rather than to the AMF that failed (TS 23.501 §5.21.2.3: the new AMF updates the
 /// peers).
+///
+/// Whether the SMF has the AMF-RESYNCHED feature ([`takes_amf_resynched`]).
 pub async fn call_smf_update_serving_amf(
     smf: &DialledSmf,
     sm_context_ref: &str,
     serving: &serde_json::Value,
-) -> SbiResult<()> {
+) -> SbiResult<bool> {
     let path = smf.path(sm_context_ref, "modify");
     let request =
         SbiRequest::post(&path).with_body(serving.to_string(), content_type::APPLICATION_JSON);
@@ -2757,7 +2768,38 @@ pub async fn call_smf_update_serving_amf(
         let what = "SMF serving-AMF update";
         return Err(sm_context_lost(&response).unwrap_or_else(|| peer_status(what, &response)));
     }
-    Ok(())
+    let answer = response.http.content.as_deref().unwrap_or_default();
+    let answer = serde_json::from_str(answer).unwrap_or_default();
+    Ok(takes_amf_resynched(&answer))
+}
+
+/// The AMF-RESYNCHED feature of Nsmf_PDUSession (TS 29.502 Table 6.1.8-1).
+const AMF_RESYNCHED: u32 = 39;
+
+/// The features of Nsmf_PDUSession that this AMF tells an SMF: AMF-RESYNCHED.
+pub(crate) const PDU_SESSION_FEATURES: &str = "4000000000";
+
+/// Whether `answer`, the body in which an SMF names the features that it has in common with
+/// this AMF, has AMF-RESYNCHED.
+fn takes_amf_resynched(answer: &serde_json::Value) -> bool {
+    let common = answer["supportedFeatures"].as_str().unwrap_or_default();
+    nextgcore_sbi::service_list::has_feature(common, AMF_RESYNCHED)
+}
+
+/// Tell the SMF that this AMF registered the UE at the UDM again after a data loss at the UDR
+/// (#3628, TS 23.527 §6.7.4, TS 29.502 §5.2.2.3.29). Should the UE wait for that at the SMF as
+/// well, it has its turn there now.
+pub async fn call_smf_amf_resynched(smf: &DialledSmf, sm_context_ref: &str) -> SbiResult<()> {
+    let body = serde_json::json!({ "amfResynchedInd": true }).to_string();
+    let request = SbiRequest::post(smf.path(sm_context_ref, "modify"))
+        .with_body(body, content_type::APPLICATION_JSON);
+    let response = send_sm_context_request(smf, request)
+        .await
+        .map_err(|e| SbiError::RequestFailed(format!("AMF-resynchronized update failed: {e}")))?;
+    match response.is_success() {
+        true => Ok(()),
+        false => Err(peer_status("SMF AMF-resynchronized update", &response)),
+    }
 }
 
 /// Ask the SMF to re-activate a session's user plane (#518): Nsmf_PDUSession_
@@ -7102,6 +7144,7 @@ pub fn build_eps_handover_create_request(create: &EpsHandoverCreate) -> SbiReque
         "targetId": create.target_id,
         "directForwardingFlag": create.direct_forwarding,
         "indirectForwardingFlag": create.indirect_forwarding,
+        "supportedFeatures": PDU_SESSION_FEATURES,
     });
     let obj = body.as_object_mut().expect("json! built an object");
     if let Some(supi) = &create.supi {
@@ -7163,6 +7206,8 @@ pub struct EpsHandoverCreated {
     pub api_root: Option<SmContextApiRoot>,
     /// #2385: the 201's `3gpp-Sbi-Binding` ([`SmContextCreateResponse::binding`]).
     pub binding: Option<String>,
+    /// #3628: the SMF has the AMF-RESYNCHED feature ([`takes_amf_resynched`]).
+    pub amf_resynched: bool,
 }
 
 /// Parse an `SmContextCreatedData` answering an EPS→5GS create.
@@ -7244,6 +7289,7 @@ pub fn parse_eps_handover_created(response: &SbiResponse) -> Result<EpsHandoverC
         allocated_ebis,
         allocated_ebi_arps,
         ebi_qfi,
+        amf_resynched: takes_amf_resynched(&root),
         ..Default::default()
     })
 }
@@ -8784,6 +8830,8 @@ mod tests {
 
         assert_eq!(body["pei"].as_str(), Some("imeisv-1234567890123456"));
         assert_eq!(body["servingNfId"].as_str(), Some("amf-instance-1"));
+        // #3628: AMF-RESYNCHED, feature 39.
+        assert_eq!(body["supportedFeatures"], "4000000000");
         assert_eq!(body["guami"]["plmnId"]["mcc"].as_str(), Some("262"));
         assert_eq!(
             body["ueLocation"]["nrLocation"]["tai"]["tac"].as_str(),
@@ -9639,6 +9687,8 @@ mod eps_handover_sbi_tests {
             "the MME's PDN Connection contents, forwarded byte for byte"
         );
         assert_eq!(body["targetId"]["tai"]["tac"], "000001");
+        // #3628: AMF-RESYNCHED, feature 39.
+        assert_eq!(body["supportedFeatures"], "4000000000");
         assert_eq!(body["supi"], "imsi-001010000004180");
         assert_eq!(body["servingNfId"], "amf-418", "step 4's 'initial AMF ID'");
         assert_eq!(body["directForwardingFlag"], false);

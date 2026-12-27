@@ -1437,7 +1437,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
     if let Some(sd) = sd_hex {
         snssai["sd"] = serde_json::json!(sd);
     }
-    let root = serde_json::json!({
+    let mut root = serde_json::json!({
         "smContextRef": sm_context_ref,
         "pduSessionId": psi,
         "sNssai": snssai,
@@ -1446,6 +1446,9 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
         "n2SmInfo": { "contentId": "n2SmInfo" },
         "n2SmInfoType": "PDU_RES_SETUP_REQ",
     });
+    if let Some(features) = crate::udm_restoration::common_features(body) {
+        root["supportedFeatures"] = features.into();
+    }
     log::info!(
         "[{supi}] EPS→5GS step 7: PDN connection APN '{dnn}' answered as PDU session {psi} \
          (ref {sm_context_ref}), EBIs {:?}, N3 UL TEID 0x{:08x}, forwarding: {}",
@@ -3287,9 +3290,14 @@ mod tests {
             "ueEpsPdnConnection": b64.encode(pdn_connection(pgw_c)),
             "directForwardingFlag": true,
             "indirectForwardingFlag": false,
+            "supportedFeatures": "4000000001",
         });
         let created = handle_create(&body).await;
         assert_eq!(created.status, 201);
+        // #3628: of the two features this SMF has AMF-RESYNCHED.
+        let root = created.http.content.as_deref().expect("a body");
+        let root: serde_json::Value = serde_json::from_str(root).expect("JSON");
+        assert_eq!(root["supportedFeatures"], "4000000000");
         let n2 = crate::n2_transfer::test_view::setup_request(&created.http.parts[0].data);
         assert!(n2.direct_forwarding_path_availability && !n2.data_forwarding_not_possible);
         let reference =

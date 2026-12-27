@@ -9,6 +9,9 @@
 //! The UDM refuses a registration when another SMF registered the PDU session later. That can
 //! be wrong, as the UDM may have lost what it needs to know which one is later. So the session
 //! is kept here, and is registered as an active one as soon as it is active here.
+//!
+//! An AMF that registered a UE again says so in an update of its SM contexts. The sessions of
+//! that UE that wait here have their turn before the others then (TS 23.527 §6.7.4, #3628).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -318,6 +321,22 @@ impl UdmRestoration {
         }
     }
 
+    /// The AMF registered the UE of the session at `sm_context_ref` again: the sessions of the
+    /// UE that wait have their turn now. Whether one waits.
+    fn amf_resynched(&self, sm_context_ref: &str) -> bool {
+        if self.run.counts().waiting == 0 {
+            return false;
+        }
+        let Some(b) = session(sm_context_ref) else {
+            return false;
+        };
+        let all = lock(&self.owed);
+        let of_the_ue = all.iter().filter(|(_, owed)| owed.supi == b.supi);
+        let waiting = of_the_ue.map(|(of, _)| of.clone()).collect();
+        drop(all);
+        self.run.first(&waiting)
+    }
+
     /// `done` of what is owed for a session, unless another notification came meanwhile: the
     /// run asks for the session again then.
     fn note(&self, of: &str, before: &Owed, done: impl FnOnce(&mut Owed)) {
@@ -613,6 +632,28 @@ pub(crate) fn configure(pace: Pace) {
 /// [`UdmRestoration::is_active`]
 pub(crate) fn is_active(sm_context_ref: &str) {
     RESTORATION.is_active(sm_context_ref);
+}
+
+/// The AMF-RESYNCHED feature of Nsmf_PDUSession (TS 29.502 Table 6.1.8-1).
+const AMF_RESYNCHED: u32 = 39;
+
+/// The features of `asked`, the body of a request of an AMF, that this SMF supports too, for
+/// the `supportedFeatures` of the answer.
+pub(crate) fn common_features(asked: &Value) -> Option<String> {
+    let asked = asked["supportedFeatures"].as_str()?;
+    let common = crate::policy::supports_feature(asked, AMF_RESYNCHED);
+    common.then(|| format!("{:x}", 1_u64 << (AMF_RESYNCHED - 1)))
+}
+
+/// `update` is the body of an update of the SM context at `sm_context_ref`. With
+/// `amfResynchedInd` the sessions of the UE that wait are restored now; without one that waits
+/// it is ignored (TS 29.502 §5.2.2.3.29). Whether the update had it, whatever its value.
+pub(crate) fn amf_resynched(sm_context_ref: &str, update: &Value) -> bool {
+    let said = &update["amfResynchedInd"];
+    if said == &Value::Bool(true) && RESTORATION.amf_resynched(sm_context_ref) {
+        log::debug!("SM context {sm_context_ref}: the AMF restored the UE, so it is restored too");
+    }
+    !said.is_null()
 }
 
 /// The token in [`callback_uri`]. A new one for each process: the NRF gets the profile again.

@@ -809,6 +809,7 @@ impl NgapServer {
                     "amfId": amf_id_hex,
                 },
                 "servingNetwork": { "mcc": serving_mcc, "mnc": serving_mnc },
+                "supportedFeatures": crate::sbi_path::PDU_SESSION_FEATURES,
             });
             let update = ServingUpdate {
                 amf_ue_ngap_id,

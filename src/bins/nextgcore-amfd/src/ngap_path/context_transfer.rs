@@ -271,13 +271,14 @@ pub(super) async fn take_over_sessions(
     let until = until.min(tokio::time::Instant::now() + SMF_WAIT);
     let mut updates = tokio::task::JoinSet::new();
     let priority = nextgcore_sbi::message_priority::served_priority();
-    for session in sessions {
+    for mut session in sessions {
         let nonce = crate::sbi_path::new_callback_token();
         let token = crate::sbi_path::sm_context_status_token(&key, session.psi, &nonce);
         let serving = serde_json::json!({
             "servingNfId": amf.instance,
             "guami": amf.guami,
             "servingNetwork": amf.serving_network,
+            "supportedFeatures": crate::sbi_path::PDU_SESSION_FEATURES,
             "smContextStatusUri":
                 crate::sbi_path::sm_context_status_uri(supi, session.psi, Some(&token)),
         });
@@ -287,12 +288,13 @@ pub(super) async fn take_over_sessions(
                 .then(crate::sbi_path::emergency_message_priority),
         );
         updates.spawn(with_priority(priority, async move {
-            let answer: SbiResult<()> = tokio::time::timeout_at(until, async {
+            let answer: SbiResult<bool> = tokio::time::timeout_at(until, async {
                 let smf = session.smf.dial().await;
                 crate::sbi_path::call_smf_update_serving_amf(&smf, &session.sm_ref, &serving).await
             })
             .await
             .unwrap_or(Err(SbiError::Timeout));
+            let answer = answer.map(|takes| session.smf.amf_resynched = takes);
             (TakenSession { session, nonce }, answer)
         }));
     }

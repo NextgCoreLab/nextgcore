@@ -16608,10 +16608,14 @@ impl NgapServer {
         self.record_session_smf(
             (amf_ue_ngap_id, psi),
             resp.smf_authority.as_deref(),
-            resp.smf_instance_id.clone(),
-            resp.smf_shared,
-            resp.api_root.clone(),
-            resp.binding.clone(),
+            SessionSmf {
+                instance: resp.smf_instance_id.clone(),
+                shared: resp.smf_shared,
+                api_root: resp.api_root.clone(),
+                binding: resp.binding.clone(),
+                amf_resynched: resp.amf_resynched,
+                ..Default::default()
+            },
         );
         // #540: also the AmfSess the Namf N1N2MessageTransfer handler
         // and the Service Request's re-activation look the session up
@@ -17752,6 +17756,7 @@ impl NgapServer {
                     shared: resp.smf_shared,
                     api_root: resp.api_root,
                     binding: resp.binding,
+                    amf_resynched: resp.amf_resynched,
                 };
                 let sm_ref = resp.sm_context_ref;
                 // Keyed on the session, so it reaches the SMF before any later
@@ -23861,10 +23866,14 @@ impl NgapServer {
             self.record_session_smf(
                 (amf_ue_ngap_id, sess.created.pdu_session_id),
                 sess.created.smf_authority.as_deref(),
-                sess.created.smf_instance_id.clone(),
-                sess.created.smf_shared,
-                sess.created.api_root.clone(),
-                sess.created.binding.clone(),
+                SessionSmf {
+                    instance: sess.created.smf_instance_id.clone(),
+                    shared: sess.created.smf_shared,
+                    api_root: sess.created.api_root.clone(),
+                    binding: sess.created.binding.clone(),
+                    amf_resynched: sess.created.amf_resynched,
+                    ..Default::default()
+                },
             );
             let used = request
                 .sessions
@@ -25318,28 +25327,13 @@ impl NgapServer {
     /// association of the PDU Session ID, S-NSSAI and the SMF ID").
     ///
     /// #2385: with the context's Location (`api_root`, where its exchanges go first)
-    /// and its Binding Indication (TS 29.500 §6.12).
-    fn record_session_smf(
-        &mut self,
-        key: (u64, u8),
-        authority: Option<&str>,
-        instance: Option<String>,
-        shared: bool,
-        api_root: Option<crate::sbi_path::SmContextApiRoot>,
-        binding: Option<String>,
-    ) {
+    /// and its Binding Indication (TS 29.500 §6.12). The endpoint of `smf` is that of
+    /// `authority`.
+    fn record_session_smf(&mut self, key: (u64, u8), authority: Option<&str>, smf: SessionSmf) {
         match authority.and_then(split_authority) {
             Some(endpoint) => {
-                self.sm_context_smfs.insert(
-                    key,
-                    SessionSmf {
-                        endpoint,
-                        instance,
-                        shared,
-                        api_root,
-                        binding,
-                    },
-                );
+                self.sm_context_smfs
+                    .insert(key, SessionSmf { endpoint, ..smf });
             }
             None => {
                 self.sm_context_smfs.remove(&key);
@@ -55556,10 +55550,14 @@ mod eps_to_5gs_tests {
                 ngap.record_session_smf(
                     (ue, sess.created.pdu_session_id),
                     sess.created.smf_authority.as_deref(),
-                    sess.created.smf_instance_id.clone(),
-                    sess.created.smf_shared,
-                    sess.created.api_root.clone(),
-                    sess.created.binding.clone(),
+                    SessionSmf {
+                        instance: sess.created.smf_instance_id.clone(),
+                        shared: sess.created.smf_shared,
+                        api_root: sess.created.api_root.clone(),
+                        binding: sess.created.binding.clone(),
+                        amf_resynched: sess.created.amf_resynched,
+                        ..Default::default()
+                    },
                 );
                 if let Some(mut amf_sess) = guard.sess_add(ue, sess.created.pdu_session_id) {
                     amf_sess.sm_context_ref = Some(sess.created.sm_context_ref.clone());
