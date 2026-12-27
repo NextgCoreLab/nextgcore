@@ -333,9 +333,23 @@ pub struct MbsSession {
     /// The tunnel of each NG-RAN node that takes the session by unicast, by
     /// [`canonical_ran_node_key`]. The MB-UPF sends a copy to each different one.
     pub ran_tunnels: BTreeMap<String, Tunnel>,
+    /// The AMFs that have a broadcast session at a node, with a tunnel or without one. A node
+    /// can be connected to several, and the session is at one AMF of each set (#3117).
+    pub ran_node_amfs: BTreeMap<String, BTreeSet<AmfToken>>,
     /// The tunnel of each UPF that takes the session by unicast over N19mb, with the SMF
     /// that named it (#3406).
     pub upf_tunnels: BTreeMap<Tunnel, String>,
+}
+
+/// The notification token of an AMF context ([`AmfMbsContext::notify_token`]). No part of it
+/// is shown.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AmfToken(pub String);
+
+impl std::fmt::Debug for AmfToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AmfToken(..)")
+    }
 }
 
 /// An NG-RAN node with shared delivery of a multicast session.
@@ -469,6 +483,25 @@ impl MbsSession {
         self.ran_tunnels.values().chain(upfs).copied().collect()
     }
 
+    /// The AMF with the notification token `token` has the session at the NG-RAN node `node`.
+    pub fn add_node_amf(&mut self, token: &str, node: &str) {
+        let amfs = self.ran_node_amfs.entry(node.to_string()).or_default();
+        amfs.insert(AmfToken(token.to_string()));
+    }
+
+    /// The AMF with the notification tokens `amf` does not have the session at `node` any more.
+    /// The tunnel of the node goes with the last AMF that has it there (#3117).
+    pub fn drop_node_amf(&mut self, amf: &[String], node: &str) {
+        if let Some(amfs) = self.ran_node_amfs.get_mut(node) {
+            amfs.retain(|a| !amf.contains(&a.0));
+            if !amfs.is_empty() {
+                return;
+            }
+        }
+        self.ran_node_amfs.remove(node);
+        self.ran_tunnels.remove(node);
+    }
+
     /// Go without `tunnels`, whoever has them.
     pub fn leave_out(&mut self, tunnels: &BTreeSet<Tunnel>) {
         self.ran_tunnels.retain(|_, t| !tunnels.contains(t));
@@ -495,6 +528,7 @@ impl MbsSession {
             consumers: HashSet::new(),
             ran_nodes: HashMap::new(),
             ran_tunnels: BTreeMap::new(),
+            ran_node_amfs: BTreeMap::new(),
             upf_tunnels: BTreeMap::new(),
             owner: None,
         }
@@ -593,6 +627,8 @@ pub const DEFAULT_MAX_TMGIS_PER_CONSUMER: u32 = 1024;
 /// allocated TMGI tracks an absolute expiry (Unix seconds) that refresh extends.
 #[derive(Debug, Default)]
 pub struct TmgiPool {
+    /// The MBS Service IDs it allocates, first and last; all without it (#3116).
+    range: Option<(u32, u32)>,
     /// Next free 3-octet service id per PLMN.
     next_id: HashMap<PlmnId, u32>,
     /// Allocated TMGI -> absolute expiry (Unix seconds).
@@ -623,6 +659,27 @@ pub enum TmgiRefusal {
     NotOwned(Tmgi),
     /// The requester would hold more TMGIs than one consumer may (this many).
     LimitReached(usize),
+    /// Not as many TMGIs are free.
+    NoneLeft,
+}
+
+/// Why an MBS session was not created (#3120); nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateRefusal {
+    /// The TMGI names a session already.
+    AlreadyCreated,
+    /// There are as many sessions as `--max-sessions` allows.
+    Full,
+    /// The consumer may not use the TMGI.
+    Tmgi(TmgiRefusal),
+    /// The context cannot be used: a lock is poisoned.
+    Unavailable,
+}
+
+impl From<TmgiRefusal> for CreateRefusal {
+    fn from(refusal: TmgiRefusal) -> Self {
+        Self::Tmgi(refusal)
+    }
 }
 
 impl TmgiPool {
@@ -664,11 +721,13 @@ impl TmgiPool {
             .next_id
             .entry(plmn.clone())
             .or_insert_with(boot_tmgi_seed);
+        let (first, last) = self.range.unwrap_or((0, 0x00FF_FFFF));
+        let size = last - first + 1;
         let mut tries = 0u32;
-        while out.len() < count as usize && tries < 1 << 24 {
+        while out.len() < count as usize && tries < size {
             tries += 1;
-            let id = *next;
-            *next = next.wrapping_add(1) & 0x00FF_FFFF;
+            let id = first + *next % size;
+            *next = (id - first + 1) % size;
             let tmgi = Tmgi {
                 mbs_service_id: [(id >> 16) as u8, (id >> 8) as u8, id as u8],
                 plmn_id: plmn.clone(),
@@ -842,6 +901,9 @@ pub struct MbSmfContext {
     tmgi_pool: Mutex<TmgiPool>,
     /// The most TMGIs one consumer may hold (`--max-tmgis-per-consumer`).
     max_tmgis_per_consumer: usize,
+    served: crate::nrf_info::Served,
+    /// Told when the `mbSmfInfo` of the NRF profile can have changed (#3116).
+    pub profile_changed: Arc<tokio::sync::Notify>,
     /// Status subscription store (NEF/MBSF/AF-facing). [mbsmfd-05]
     status_subs: Mutex<SubscriptionStore>,
     /// How long a subscription lives at most (seconds).
@@ -863,6 +925,9 @@ pub struct MbSmfContext {
     /// #1796: `{scheme}://{advertised host:port}`, the base of the `notifyUri`s
     /// this MB-SMF gives the AMF; `None` until startup sets it.
     amf_notify_base: RwLock<Option<String>>,
+    /// #3120: `{scheme}://{advertised host:port}`, the apiRoot of the resource URIs
+    /// given to consumers; `None` when no address is advertised.
+    api_root: RwLock<Option<String>>,
     /// #2266: this context's [`MAX_AMF_NOTIFY_TOKENS`] and
     /// [`MAX_PENDING_NOTIFY_TOKENS`]. Always those constants, except in a test
     /// that builds its context with `Self::with_notify_token_caps_for_test`:
@@ -883,6 +948,8 @@ impl MbSmfContext {
             next_n4mb_seid: AtomicUsize::new(0x100),
             tmgi_pool: Mutex::new(TmgiPool::new()),
             max_tmgis_per_consumer: DEFAULT_MAX_TMGIS_PER_CONSUMER as usize,
+            served: crate::nrf_info::Served::default(),
+            profile_changed: Arc::default(),
             status_subs: Mutex::new(SubscriptionStore::new()),
             max_subscription_secs: crate::subscription::DEFAULT_MAX_SUBSCRIPTION_SECS,
             context_status_subs: Mutex::new(SubscriptionStore::new()),
@@ -890,6 +957,7 @@ impl MbSmfContext {
             amf_creates: Mutex::new(HashSet::new()),
             amf_notify_tokens: Mutex::new(HashMap::new()),
             amf_notify_base: RwLock::new(None),
+            api_root: RwLock::new(None),
             notify_token_cap: MAX_AMF_NOTIFY_TOKENS,
             pending_notify_token_cap: MAX_PENDING_NOTIFY_TOKENS,
         }
@@ -916,6 +984,20 @@ impl MbSmfContext {
     /// #1796: the base of the AMF `notifyUri`s, once set.
     pub fn amf_notify_base(&self) -> Option<String> {
         self.amf_notify_base.read().ok()?.clone()
+    }
+
+    /// #3120: set the apiRoot of the resource URIs, from the advertised SBI address.
+    pub fn set_api_root(&self, root: impl Into<String>) {
+        if let Ok(mut r) = self.api_root.write() {
+            *r = Some(root.into());
+        }
+    }
+
+    /// #3120: the URI of the resource at `path` (TS 29.501 §4.4.1). Without an
+    /// advertised address it is the path alone, which is relative to the request.
+    pub fn resource_uri(&self, path: &str) -> String {
+        let root = self.api_root.read().ok().and_then(|r| r.clone());
+        root.unwrap_or_default() + path
     }
 
     /// #1796: a fresh ContextStatusNotify token for session `id`, or `None` at
@@ -1097,6 +1179,19 @@ impl MbSmfContext {
                     .collect()
             },
         )
+    }
+
+    /// `token` and the other notification tokens of its AMF context, if it has one.
+    pub fn amf_notify_tokens_beside(&self, token: &str) -> Vec<String> {
+        let mut own = vec![token.to_string()];
+        let Ok(tokens) = self.amf_notify_tokens.lock() else {
+            return own;
+        };
+        let context = tokens.get(token).and_then(|t| t.context.as_ref());
+        let same = |t: &NotifyToken| context.is_some() && t.context.as_ref() == context;
+        let others = tokens.iter().filter(|(k, t)| *k != token && same(t));
+        own.extend(others.map(|(k, _)| k.clone()));
+        own
     }
 
     /// #1930: how many notify tokens are held.
@@ -1307,7 +1402,6 @@ impl MbSmfContext {
     ) -> Option<MbsSession> {
         self.session_add_claiming(tmgi, session_type, owner, |_| true)
             .ok()
-            .flatten()
     }
 
     /// [`Self::session_add_owned`], also claiming the TMGI for `owner` in the
@@ -1315,29 +1409,20 @@ impl MbSmfContext {
     /// Allocate can hand it out between the check and the add: an unallocated
     /// or expired TMGI becomes the creator's (`Err` when that is one more than a
     /// consumer may hold), and one allocated to a consumer `may_use` refuses is
-    /// `Err`, adding nothing. `Ok(None)` is the existing
-    /// refusals (cap, duplicate TMGI).
+    /// `Err`, adding nothing.
     pub fn session_add_claiming(
         &self,
         tmgi: Tmgi,
         session_type: MbsSessionType,
         owner: Option<String>,
         may_use: impl Fn(Option<&str>) -> bool,
-    ) -> Result<Option<MbsSession>, TmgiRefusal> {
+    ) -> Result<MbsSession, CreateRefusal> {
         let Ok(mut session_list) = self.session_list.write() else {
-            return Ok(None);
+            return Err(CreateRefusal::Unavailable);
         };
         let Ok(mut tmgi_hash) = self.tmgi_hash.write() else {
-            return Ok(None);
+            return Err(CreateRefusal::Unavailable);
         };
-
-        if session_list.len() >= self.max_sessions {
-            log::error!(
-                "Maximum number of MBS sessions [{}] reached",
-                self.max_sessions
-            );
-            return Ok(None);
-        }
 
         // #76: a duplicate TMGI used to overwrite `tmgi_hash` silently, so the
         // earlier session stayed in `session_list` reachable by NOTHING — its TMGI
@@ -1350,7 +1435,14 @@ impl MbSmfContext {
                 "MBS session create refused: TMGI {tmgi:?} already identifies session {:?}",
                 tmgi_hash.get(&tmgi)
             );
-            return Ok(None);
+            return Err(CreateRefusal::AlreadyCreated);
+        }
+        if session_list.len() >= self.max_sessions {
+            log::error!(
+                "Maximum number of MBS sessions [{}] reached",
+                self.max_sessions
+            );
+            return Err(CreateRefusal::Full);
         }
         {
             let now = now_unix();
@@ -1374,7 +1466,7 @@ impl MbSmfContext {
         session_list.insert(id, session.clone());
 
         log::info!("MBS session added (id={id}, type={session_type:?})");
-        Ok(Some(session))
+        Ok(session)
     }
 
     /// Remove a session's LOCAL state.
@@ -1759,15 +1851,31 @@ impl MbSmfContext {
         if count > 0 {
             pool.check_limit(owner, count, self.max_tmgis_per_consumer)?;
         }
-        let mut expiry = pool.refresh(refresh, ttl_secs, now, may_manage)?;
-        let mut tmgis = refresh.to_vec();
-        if count > 0 {
-            let (fresh, e) =
-                pool.allocate_owned(plmn, count, ttl_secs, now, owner, |t| in_use.contains(t));
-            tmgis.extend(fresh);
-            expiry = e;
+        // One in `refresh` that has expired is not a fresh one of the same answer.
+        let taken = |t: &Tmgi| in_use.contains(t) || refresh.contains(t);
+        let (fresh, expiry) = pool.allocate_owned(plmn, count, ttl_secs, now, owner, taken);
+        let refreshed = match fresh.len() < count as usize {
+            true => Err(TmgiRefusal::NoneLeft),
+            false => pool.refresh(refresh, ttl_secs, now, may_manage),
+        };
+        if let Err(refused) = refreshed {
+            let _ = pool.deallocate(&fresh, |_| true);
+            return Err(refused);
         }
-        Ok((tmgis, expiry))
+        Ok((refresh.iter().cloned().chain(fresh).collect(), expiry))
+    }
+
+    /// What this MB-SMF serves by its configuration (#3116).
+    pub fn served(&self) -> &crate::nrf_info::Served {
+        &self.served
+    }
+
+    /// Set [`Self::served`] (startup). TMGIs are allocated from its range.
+    pub fn set_served(&mut self, served: crate::nrf_info::Served) {
+        if let Ok(mut pool) = self.tmgi_pool.lock() {
+            pool.range = served.tmgis;
+        }
+        self.served = served;
     }
 
     /// The most TMGIs one consumer may hold.
@@ -2840,7 +2948,6 @@ mod tests {
             Some(a.into()),
             |_| true,
         )
-        .unwrap()
         .unwrap();
         assert_eq!(ctx.tmgi_allocation(&tmgi), Some(Some(a.to_string())));
         // Another consumer cannot open a session on it either.
@@ -2854,7 +2961,6 @@ mod tests {
             Some(a.into()),
             |_| true,
         )
-        .unwrap()
         .unwrap();
         assert!(ctx
             .session_add_claiming(
@@ -2866,8 +2972,7 @@ mod tests {
                 Some("b".into()),
                 |o| o == Some("b"),
             )
-            .map(|s| s.is_none())
-            .unwrap_or(true));
+            .is_err());
         // The pool forgets the TMGI (expired), but the session still names it.
         ctx.tmgi_pool
             .lock()

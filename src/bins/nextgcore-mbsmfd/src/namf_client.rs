@@ -31,25 +31,34 @@ pub struct DiscoveredAmf {
     pub nf_instance_id: Option<String>,
 }
 
-/// Discover an AMF serving MBS via the NRF
-/// (`GET /nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=MB_SMF
-/// &service-names=namf-mbs-bc`).
+impl DiscoveredAmf {
+    /// Whether the MBS context `c` is at this AMF.
+    pub fn holds(&self, c: &crate::context::AmfMbsContext) -> bool {
+        (&self.host, self.port) == (&c.host, c.port)
+            || self.nf_instance_id.is_some() && self.nf_instance_id == c.nf_instance_id
+    }
+}
+
+/// The AMF sets with an AMF for a tracking area of the MBS service area `area`, each with
+/// those AMFs, the one to take first (TS 23.247 §7.3.1 step 2, #3117). They are the ones
+/// that offer Namf_MBSBroadcast; another would answer the ContextCreate with 404.
 ///
-/// `None` on ANY failure -- no NRF configured, transport error, or no instance
-/// advertising the service. The caller treats that as "no AMF to drive" and says
-/// so, rather than falling back to a hardcoded address: a wrong AMF would set up
-/// a bearer in the wrong service area.
-pub async fn discover_amf() -> Option<DiscoveredAmf> {
-    // `service-names` filters to AMFs that actually advertise the MBS broadcast
-    // service; an AMF without it would 404 the ContextCreate.
-    discover("namf-mbs-bc", "").await
+/// None on any failure: no NRF configured, a transport error, or no such AMF. The caller
+/// says so then, and does not fall back to an address of its own.
+pub async fn discover_amf_sets(area: &Value) -> Vec<Vec<DiscoveredAmf>> {
+    let found = discover(BROADCAST, "").await;
+    found.map_or_else(Vec::new, |json| amf_sets(&json, area))
 }
 
 /// The AMF with the NF instance ID `id`, for Namf_MBSCommunication.
 pub async fn discover_amf_by_id(id: &str) -> Option<DiscoveredAmf> {
     let id = nextgcore_sbi::uri_encode::encode_query_value(id);
-    discover("namf-mbs-comm", &format!("&target-nf-instance-id={id}")).await
+    let found = discover(COMMUNICATION, &format!("&target-nf-instance-id={id}")).await?;
+    parse_amf_search_result(&found, COMMUNICATION)
 }
+
+const BROADCAST: &str = "namf-mbs-bc";
+const COMMUNICATION: &str = "namf-mbs-comm";
 
 #[cfg(test)]
 tokio::task_local! {
@@ -65,7 +74,9 @@ async fn nrf_uri() -> Option<String> {
     global_context().get_nrf_uri().await
 }
 
-async fn discover(service: &str, more: &str) -> Option<DiscoveredAmf> {
+/// The `SearchResult` of `GET /nnrf-disc/v1/nf-instances` for the AMFs that offer `service`,
+/// with the query parameters `more`.
+async fn discover(service: &str, more: &str) -> Option<Value> {
     let nrf_uri = nrf_uri().await?;
     // #1617: the NRF client TLS (https + this NF's certificate) for an https
     // NRF URI or the production profile.
@@ -94,61 +105,116 @@ async fn discover(service: &str, more: &str) -> Option<DiscoveredAmf> {
         return None;
     }
 
-    let json: Value = serde_json::from_str(&response.http.content?).ok()?;
-    parse_amf_search_result(&json, service)
+    serde_json::from_str(&response.http.content?).ok()
 }
 
-/// Pick an AMF out of an NRF `SearchResult` (TS 29.510 §6.2.6.2.2).
-///
-/// Takes the first instance carrying a usable endpoint of `service`, in a fixed order by
-/// priority (#2919): a broadcast context is found again by discovering anew.
+/// Pick an AMF out of an NRF `SearchResult` (TS 29.510 §6.2.6.2.2): the first instance with a
+/// usable endpoint of `service`, in a fixed order by priority (#2919).
 fn parse_amf_search_result(json: &Value, service: &str) -> Option<DiscoveredAmf> {
-    let instances = nextgcore_sbi::selection::order_profiles(
-        json.get("nfInstances")?.as_array()?,
-        service,
-        nextgcore_sbi::selection::Among::Fixed,
-    );
-    for instance in instances {
-        let nf_instance_id = instance
-            .get("nfInstanceId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+    let instances = in_order(json, service).into_iter();
+    instances.filter_map(|p| amf_of(p, service)).next()
+}
 
-        // Prefer an ipEndPoint on the service, then fall back to the
-        // instance's own ipv4Addresses -- the same order the other consumers use.
-        let from_service = instance
-            .get("nfServices")
-            .and_then(Value::as_array)
-            .and_then(|services| {
-                services
-                    .iter()
-                    .filter(|s| {
-                        s.get("serviceName")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n == service)
-                    })
-                    // #1324: the endpoint's IPv4 or IPv6 address, else the
-                    // service's or the AMF's (IPv4, IPv6, FQDN), on the endpoint port.
-                    .find_map(|s| {
-                        let host = nextgcore_sbi::nf_addressing::service_host(instance, Some(s))?;
-                        let port =
-                            nextgcore_sbi::nf_addressing::service_port(Some(s)).unwrap_or(80);
-                        Some((host, port))
-                    })
-            });
+fn in_order<'a>(json: &'a Value, service: &str) -> Vec<&'a Value> {
+    use nextgcore_sbi::selection::{order_profiles, Among};
+    let instances = json.get("nfInstances").and_then(Value::as_array);
+    instances.map_or_else(Vec::new, |l| order_profiles(l, service, Among::Fixed))
+}
 
-        let endpoint = from_service
-            .or_else(|| Some((nextgcore_sbi::nf_addressing::profile_host(instance)?, 80)));
+/// The AMF of the NFProfile `instance`, with its endpoint of `service`.
+fn amf_of(instance: &Value, service: &str) -> Option<DiscoveredAmf> {
+    let nf_instance_id = instance
+        .get("nfInstanceId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
 
-        if let Some((host, port)) = endpoint {
-            return Some(DiscoveredAmf {
-                host,
-                port,
-                nf_instance_id,
-            });
+    // Prefer an ipEndPoint on the service, then fall back to the
+    // instance's own ipv4Addresses -- the same order the other consumers use.
+    let from_service = instance
+        .get("nfServices")
+        .and_then(Value::as_array)
+        .and_then(|services| {
+            services
+                .iter()
+                .filter(|s| {
+                    s.get("serviceName")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n == service)
+                })
+                // #1324: the endpoint's IPv4 or IPv6 address, else the
+                // service's or the AMF's (IPv4, IPv6, FQDN), on the endpoint port.
+                .find_map(|s| {
+                    let host = nextgcore_sbi::nf_addressing::service_host(instance, Some(s))?;
+                    let port = nextgcore_sbi::nf_addressing::service_port(Some(s)).unwrap_or(80);
+                    Some((host, port))
+                })
+        });
+    let (host, port) = from_service
+        .or_else(|| Some((nextgcore_sbi::nf_addressing::profile_host(instance)?, 80)))?;
+    Some(DiscoveredAmf {
+        host,
+        port,
+        nf_instance_id,
+    })
+}
+
+/// See [`discover_amf_sets`]. An AMF without `amfInfo` serves every area, and is a set of its
+/// own.
+fn amf_sets(json: &Value, area: &Value) -> Vec<Vec<DiscoveredAmf>> {
+    let list = |of: &'_ Value, member: &str| of[member].as_array().cloned().unwrap_or_default();
+    let mut tais = list(area, "taiList");
+    let cells = list(area, "ncgiList");
+    tais.extend(cells.into_iter().map(|cells| cells["tai"].clone()));
+
+    let mut sets: Vec<(Value, Vec<DiscoveredAmf>)> = Vec::new();
+    for profile in in_order(json, BROADCAST) {
+        let Some(amf) = amf_of(profile, BROADCAST) else {
+            continue;
+        };
+        // The `amfInfo` and those of `amfInfoList` are a union (TS 29.510 Table 6.1.6.2.2-1).
+        let more = profile["amfInfoList"].as_object();
+        let infos = profile.get("amfInfo").into_iter();
+        let infos: Vec<&Value> = infos
+            .chain(more.into_iter().flat_map(|m| m.values()))
+            .collect();
+        let serves = |info: &&&Value| tais.iter().any(|tai| serves_tai(info, tai));
+        let set = match infos.iter().find(serves) {
+            // The AMF Set ID is unique in a region of a PLMN (TS 23.003 §2.10.1).
+            Some(info) => json!([
+                info["guamiList"][0]["plmnId"],
+                info["amfRegionId"],
+                info["amfSetId"]
+            ]),
+            None if infos.is_empty() => json!([amf.host, amf.port]),
+            None => continue,
+        };
+        match sets.iter_mut().find(|(id, _)| *id == set) {
+            Some((_, amfs)) => amfs.push(amf),
+            None => sets.push((set, vec![amf])),
         }
     }
-    None
+    sets.into_iter().map(|(_, amfs)| amfs).collect()
+}
+
+/// Whether an `AmfInfo` serves `tai`: it is in its `taiList` or `taiRangeList`, or the AMF has
+/// neither (TS 29.510 §6.1.6.2.11). A TAC range that is a `pattern` is taken to have it: an AMF
+/// that has no NG-RAN node there refuses the ContextCreate.
+fn serves_tai(info: &Value, tai: &Value) -> bool {
+    let list = |of: &'_ Value, member: &str| of[member].as_array().cloned().unwrap_or_default();
+    let nid = |v: &Value| v["nid"].as_str().map(str::to_ascii_lowercase);
+    let same_network = |v: &Value| v["plmnId"] == tai["plmnId"] && nid(v) == nid(tai);
+    let number = |v: &Value| u32::from_str_radix(v.as_str()?, 16).ok();
+    let tac = number(&tai["tac"]);
+    let has_tac = |range: &Value| match (number(&range["start"]), number(&range["end"])) {
+        (Some(start), Some(end)) => tac.is_some_and(|tac| (start..=end).contains(&tac)),
+        _ => range.get("pattern").is_some(),
+    };
+    let (tais, ranges) = (list(info, "taiList"), list(info, "taiRangeList"));
+    tais.is_empty() && ranges.is_empty()
+        || tais
+            .iter()
+            .any(|t| same_network(t) && number(&t["tac"]) == tac)
+        || (ranges.iter()).any(|r| same_network(r) && list(r, "tacRangeList").iter().any(has_tac))
 }
 
 /// `MbsSessionId` as TS 29.571 spells it, for a Namf request body.
@@ -1695,6 +1761,104 @@ mod tests {
             parse(json!({ "nfInstances": [{ "nfInstanceId": "amf-3" }] })).is_none(),
             "an instance with no address at all must not be selected"
         );
+    }
+
+    /// The instance IDs in the AMF sets for `area`, of AMFs with these `infos` and others.
+    fn sets_for(infos: &[Value], area: Value) -> Vec<Vec<String>> {
+        let amf = |(n, members): (usize, &Value)| {
+            let mut amf = json!({ "nfInstanceId": n.to_string(), "priority": n,
+                                  "ipv4Addresses": [format!("10.0.0.{n}")] });
+            for (member, value) in members.as_object().unwrap() {
+                amf[member] = value.clone();
+            }
+            amf
+        };
+        let found: Vec<Value> = infos.iter().enumerate().map(amf).collect();
+        let sets = amf_sets(&json!({ "nfInstances": found }), &area);
+        let ids = |set: Vec<DiscoveredAmf>| set.into_iter().filter_map(|a| a.nf_instance_id);
+        sets.into_iter().map(|set| ids(set).collect()).collect()
+    }
+
+    fn plmn(mnc: &str) -> Value {
+        json!({ "mcc": "001", "mnc": mnc })
+    }
+
+    /// #3117: the members of a set are together, in their order. A set is one of its region and
+    /// its PLMN, and an AMF that tells no set is alone.
+    #[test]
+    fn the_amfs_of_an_area_are_grouped_by_their_set_3117() {
+        let amf = |region: &str, set: &str, mnc: &str| {
+            json!({ "amfInfo": { "amfRegionId": region, "amfSetId": set,
+                "guamiList": [{ "plmnId": plmn(mnc), "amfId": "010041" }] } })
+        };
+        let infos = [
+            amf("01", "001", "01"),
+            amf("01", "002", "01"),
+            amf("01", "001", "01"),
+            amf("02", "001", "01"),
+            amf("01", "001", "02"),
+            json!({}),
+            json!({}),
+        ];
+        let area = json!({ "taiList": [{ "plmnId": plmn("01"), "tac": "000001" }] });
+        let expected: [&[&str]; 6] = [&["0", "2"], &["1"], &["3"], &["4"], &["5"], &["6"]];
+        assert_eq!(sets_for(&infos, area), expected);
+    }
+
+    /// #3117: which AMFs serve an area, by each way that an AMF and an area can say theirs.
+    #[test]
+    fn an_amf_outside_the_area_is_not_taken_3117() {
+        let tai = |mnc: &str, tac: &str| json!({ "plmnId": plmn(mnc), "tac": tac });
+        let range = |tacs: Value| json!({ "plmnId": plmn("01"), "tacRangeList": [tacs] });
+        let snpn = json!({ "plmnId": plmn("01"), "nid": "0000000000A", "tac": "00000a" });
+        let serves = |members: Value, area: Value| {
+            let info = json!({ "amfInfo": members });
+            !sets_for(&[info], area).is_empty()
+        };
+        let area = json!({ "taiList": [tai("01", "000009"), tai("01", "00000a")] });
+        for (members, expected) in [
+            (json!({}), true),
+            (json!({ "taiList": [tai("01", "00000A")] }), true),
+            (json!({ "taiList": [tai("01", "00000b")] }), false),
+            (json!({ "taiList": [tai("02", "00000a")] }), false),
+            (json!({ "taiList": [snpn] }), false),
+            (
+                json!({ "taiRangeList": [range(json!({ "start": "00000a", "end": "0000ff" }))] }),
+                true,
+            ),
+            (
+                json!({ "taiRangeList": [range(json!({ "start": "000001", "end": "000009" }))] }),
+                true,
+            ),
+            (
+                json!({ "taiRangeList": [range(json!({ "start": "00000b", "end": "0000ff" }))] }),
+                false,
+            ),
+            (
+                json!({ "taiRangeList": [range(json!({ "pattern": "^0000" }))] }),
+                true,
+            ),
+            (
+                json!({ "taiList": [tai("01", "00000b")],
+                     "taiRangeList": [range(json!({ "start": "000001", "end": "0000ff" }))] }),
+                true,
+            ),
+        ] {
+            assert_eq!(serves(members.clone(), area.clone()), expected, "{members}");
+        }
+
+        let own = json!({ "taiList": [snpn] });
+        let lower = json!({ "plmnId": plmn("01"), "nid": "0000000000a", "tac": "00000a" });
+        assert!(serves(own, json!({ "taiList": [lower] })));
+        let cells = |tac| json!({ "ncgiList": [{ "tai": tai("01", tac), "cellList": [] }] });
+        let info = json!({ "taiList": [tai("01", "00000a")] });
+        assert!(serves(info.clone(), cells("00000a")));
+        assert!(!serves(info.clone(), cells("00000b")));
+
+        // One of several infos is enough.
+        let more = json!({ "amfInfo": { "taiList": [tai("01", "00000b")] },
+                           "amfInfoList": { "x": info } });
+        assert_eq!(sets_for(&[more], area).len(), 1);
     }
 
     /// #1796 (R29): after the AMF's 204 to ContextDelete the notify token is still

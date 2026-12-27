@@ -52,6 +52,9 @@ const NOTIFY_REQUEST_TIMEOUT_SECS: u64 = 3;
 // OAuth2 callback exemptions (#1421)
 // ============================================================================
 
+/// The path of the notification of a data loss at the UDR (#3567), without its token.
+pub(crate) const DATA_LOSS_PATH: &str = "/namf-callback/v1/data-restoration-notify";
+
 /// The Namf_Callback routes admitted without an OAuth2 bearer when the listener
 /// requires one: a notification carries no access token (TS 33.501 §13.4.1,
 /// TS 29.500 §6.10.7 NOTE). The one route here is authenticated by the
@@ -84,6 +87,9 @@ const NOTIFY_REQUEST_TIMEOUT_SECS: u64 = 3;
 ///
 /// The token-less URIs of associations and sessions made before #1518 stay
 /// bearer-protected.
+///
+/// `data-restoration-notify/{token}` (#3567) is in this AMF's NRF profile, which other NFs can
+/// read. It is admitted from a verified UDM only, too.
 pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExemption> {
     use nextgcore_sbi::server::OAuth2CallbackExemption;
     let am_policy = |op: &str| {
@@ -178,6 +184,15 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
                 };
                 is_verified_udm(supi, "sdmsubscription-notify", &peer).await
                     && holds_callback_token(supi, &cb.token, |ue| &ue.sdm_notify_token)
+            },
+        ),
+        // Nudm_UECM DataRestorationNotification (TS 29.503 §5.3.2.12), #3567.
+        OAuth2CallbackExemption::for_verified_peer(
+            "POST",
+            format!("{DATA_LOSS_PATH}/{{token}}"),
+            |cb, peer| async move {
+                crate::sbi_path::holds_data_loss_token(&cb.token)
+                    && is_verified_udm("-", "data-restoration-notify", &peer).await
             },
         ),
     ]
@@ -528,6 +543,14 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
             if parts.len() == 4 && parts[2] == "nf-status-notify" && method == "POST" =>
         {
             handle_nf_status_notify_callback(parts[3], &request).await
+        }
+        // Namf_Callback: Nudm_UECM DataRestorationNotification (#3567), POSTed to the
+        // default notification subscription in this AMF's NRF profile.
+        //   POST /namf-callback/v1/data-restoration-notify/{token}
+        "namf-callback"
+            if parts.len() == 4 && parts[2] == "data-restoration-notify" && method == "POST" =>
+        {
+            handle_data_loss_callback(parts[3], &request)
         }
         // Namf_Callback: Nudm_SDM Data Change Notification (#1748, TS 29.503
         // §5.2.2.5.2), POSTed to the callbackReference of the UE's SDM subscription
@@ -1280,6 +1303,30 @@ fn handle_ue_policy_notify_callback(
     }
 
     SbiResponse::no_content()
+}
+
+/// Nudm_UECM DataRestorationNotification (#3567, TS 29.503 §5.3.2.12): the UEs that it is
+/// about are restored at the UDM ([`crate::ngap_path::udm_restoration`]), after the answer.
+fn handle_data_loss_callback(token: &str, request: &SbiRequest) -> SbiResponse {
+    if !crate::sbi_path::holds_data_loss_token(token) {
+        return unknown_callback_token("-", "data restoration");
+    }
+    let Some(body) = parse_json_body(request) else {
+        return send_error(
+            400,
+            "Bad Request",
+            "a DataRestorationNotification body is required",
+            Some("INVALID_MSG_FORMAT"),
+        );
+    };
+    let loss = match nextgcore_sbi::data_loss::DataLoss::of(body) {
+        Ok(loss) => loss,
+        Err(e) => return send_error(400, "Bad Request", &e, Some("OPTIONAL_IE_INCORRECT")),
+    };
+    let ctx = amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.udm_restoration.begin(loss, ctx.ue_store(), None);
+    SbiResponse::with_status(204)
 }
 
 /// Nudm_SDM Data Change Notification (#1748, TS 29.503 §5.2.2.5.2) for the UE `supi`,
@@ -14843,7 +14890,8 @@ mod tests {
                 "POST /namf-callback/v1/{var}/{var}/sm-context-status/{token}",
                 "POST /namf-callback/v1/nf-status-notify/{token}",
                 "POST /namf-callback/v1/{var}/dereg-notify/{token}",
-                "POST /namf-callback/v1/{var}/sdmsubscription-notify/{token}"
+                "POST /namf-callback/v1/{var}/sdmsubscription-notify/{token}",
+                "POST /namf-callback/v1/data-restoration-notify/{token}"
             ]
         );
     }

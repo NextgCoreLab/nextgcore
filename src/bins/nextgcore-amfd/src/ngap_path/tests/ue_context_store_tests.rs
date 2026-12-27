@@ -57,6 +57,7 @@ fn seed_registered_ue(
         mnc: "01".to_string(),
         amf_id: "020041".to_string(),
     });
+    ue.amf_ue.udm_synchronization.at = Some(1_800_000_000);
     // #1518: the callback tokens are part of the stored context.
     ue.amf_ue.sm_context_status_key = Some(format!("smst-{supi}"));
     ue.amf_ue.policy_association.notify_token = Some(format!("amp-{supi}"));
@@ -257,6 +258,8 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     assert_eq!(a.ue_ambr, b.ue_ambr);
     assert_eq!(a.uecm_dereg_token, b.uecm_dereg_token);
     assert_eq!(a.uecm_guami, b.uecm_guami);
+    assert_eq!(a.udm_synchronization.at, Some(1_800_000_000));
+    assert_eq!(a.udm_synchronization.at, b.udm_synchronization.at);
     assert_eq!(a.sm_context_status_key, b.sm_context_status_key);
     // #1748: the SDM subscription's token and the kept am-data are stored too.
     assert!(
@@ -1830,6 +1833,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
         assigned_ebis: Vec::new(),
         uecm_dereg_token: Some("tok".to_string()),
         uecm_guami: None,
+        udm_synchronized: None,
         sm_context_status_key: None,
         callback_tokens: false,
         sdm_subscription_id: None,

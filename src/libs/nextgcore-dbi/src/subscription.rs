@@ -520,7 +520,7 @@ pub fn nextgcore_dbi_subscription_data(supi: &str) -> DbiResult<NextgcoreSubscri
 }
 
 /// The member `name` of a record as JSON text: a sub-document, or its JSON text.
-fn json_text(document: &Document, name: &str) -> Option<String> {
+pub(crate) fn json_text(document: &Document, name: &str) -> Option<String> {
     use mongodb::bson::Bson;
     match document.get(name)? {
         Bson::Document(d) => Some(Bson::Document(d.clone()).into_relaxed_extjson().to_string()),

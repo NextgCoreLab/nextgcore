@@ -317,6 +317,8 @@ pub struct MediaSubComponent {
     pub mar_bw_dl: Option<String>,
     pub flow_usage: FlowUsage,
     pub f_descs: Vec<String>,
+    /// `ethfDescs`.
+    pub eth_flows: Vec<crate::eth_flow::EthFlow>,
 }
 
 /// Flow Usage
@@ -347,12 +349,30 @@ impl FlowUsage {
 /// (TS 29.512 §5.6.2.9 FlowInformation).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FlowInfo {
-    /// IPFilterRule packet filter (TS 29.514 flowDescription).
+    /// IPFilterRule packet filter, as for the downlink. Empty for an Ethernet flow.
     pub flow_description: String,
+    /// `ethFlowDescription`, as for the downlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eth_flow_description: Option<serde_json::Value>,
     /// "UPLINK" | "DOWNLINK" | "BIDIRECTIONAL".
     pub flow_direction: String,
     /// Packet filter identifier (unique within the rule).
     pub pack_filt_id: String,
+}
+
+impl FlowInfo {
+    /// The TS 29.512 `FlowInformation`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let (member, description) = match &self.eth_flow_description {
+            Some(ethernet) => ("ethFlowDescription", ethernet.clone()),
+            None => ("flowDescription", self.flow_description.clone().into()),
+        };
+        serde_json::json!({
+            member: description,
+            "flowDirection": self.flow_direction,
+            "packFiltId": self.pack_filt_id,
+        })
+    }
 }
 
 /// TS 29.571 `Arp`: the priority level (1..15) and the pre-emption capability and
@@ -437,6 +457,9 @@ pub struct AfPccRule {
     pub flow_infos: Vec<FlowInfo>,
     pub qos_data: QosData,
     pub flow_status: FlowStatus,
+    /// The charging key of a transfer policy (#2874).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating_group: Option<u32>,
 }
 
 impl AfPccRule {
@@ -444,24 +467,31 @@ impl AfPccRule {
     /// the companion QosData (keyed by its `qosId`). The gate is not in it
     /// ([`af_pcc_rules_to_decision`]).
     pub fn to_json(&self) -> serde_json::Value {
-        let flows: Vec<serde_json::Value> = self
-            .flow_infos
-            .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "flowDescription": f.flow_description,
-                    "flowDirection": f.flow_direction,
-                    "packFiltId": f.pack_filt_id,
-                })
-            })
-            .collect();
-        serde_json::json!({
+        let flows: Vec<serde_json::Value> = self.flow_infos.iter().map(FlowInfo::to_json).collect();
+        let mut rule = serde_json::json!({
             "pccRuleId": self.pcc_rule_id,
             "precedence": self.precedence,
             "flowInfos": flows,
             "refQosData": [self.qos_data.qos_id.clone()],
-        })
+        });
+        if self.rating_group.is_some() {
+            rule["refChgData"] = serde_json::json!([af_chg_id(&self.pcc_rule_id)]);
+        }
+        rule
     }
+
+    /// The `ChargingData` it refers to, if any.
+    fn charging(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "chgId": af_chg_id(&self.pcc_rule_id),
+            "ratingGroup": self.rating_group?,
+        }))
+    }
+}
+
+/// The `chgId` of the charging decision of AF rule `pcc_rule_id`.
+pub fn af_chg_id(pcc_rule_id: &str) -> String {
+    format!("ChgData-{pcc_rule_id}")
 }
 
 /// The `tcId` of the traffic control decision of AF rule `pcc_rule_id`.
@@ -605,9 +635,19 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
             let mut flow_infos = Vec::new();
             for (sc_idx, sc) in &flows {
                 for (fd_idx, fd) in sc.f_descs.iter().enumerate() {
+                    let as_downlink = crate::eth_flow::uplink_as_downlink(fd);
                     flow_infos.push(FlowInfo {
-                        flow_description: fd.clone(),
+                        flow_description: as_downlink.unwrap_or_else(|| fd.clone()),
+                        eth_flow_description: None,
                         flow_direction: flow_direction_from_desc(fd).to_string(),
+                        pack_filt_id: format!("pf-{rule_key}-{sc_idx}-{fd_idx}"),
+                    });
+                }
+                for (fd_idx, flow) in sc.eth_flows.iter().enumerate() {
+                    flow_infos.push(FlowInfo {
+                        flow_description: String::new(),
+                        eth_flow_description: Some(flow.description.clone()),
+                        flow_direction: flow.direction.as_wire().to_string(),
                         pack_filt_id: format!("pf-{rule_key}-{sc_idx}-{fd_idx}"),
                     });
                 }
@@ -646,6 +686,7 @@ pub fn media_components_to_pcc(req: &AscReqData, sess: &PcfSess, app_id: u64) ->
                 flow_infos,
                 qos_data,
                 flow_status,
+                rating_group: None,
             });
         }
     }
@@ -817,6 +858,18 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
             decision.insert(map.to_string(), entries);
         }
     }
+    let mut chg_decs: serde_json::Map<_, _> = sess
+        .af_pcc_rules
+        .iter()
+        .filter_map(|r| Some((af_chg_id(&r.pcc_rule_id), r.charging()?)))
+        .collect();
+    let policy_dnn_data = sess.policy_dnn_data.as_ref();
+    for charging in chg_decs.values_mut() {
+        crate::sbi_path::charge_as_the_dnn(charging, policy_dnn_data);
+    }
+    if !chg_decs.is_empty() {
+        decision.insert("chgDecs".to_string(), chg_decs.into());
+    }
     decision.extend(sess.tsc_containers.to_decision_fragment());
     serde_json::json!({
         "resourceUri": crate::sbi_path::pcf_resource_uri(&format!("/npcf-smpolicycontrol/v1/sm-policies/{}", sess.sm_policy_id)),
@@ -827,8 +880,7 @@ pub fn build_af_sm_policy_notification(sess: &PcfSess) -> serde_json::Value {
 /// UE_MAC_CH for an Ethernet session (TS 29.512 Table 5.6.3.6-1): a MAC address is the
 /// only UE address it has, and the SMF reports none without the trigger (#2869).
 pub fn add_mac_trigger(triggers: &mut Vec<String>, sess: &PcfSess) {
-    let ethernet = sess.pdu_session_type == crate::context::PduSessionType::Ethernet;
-    if ethernet && !triggers.iter().any(|t| t == "UE_MAC_CH") {
+    if sess.is_ethernet() && !triggers.iter().any(|t| t == "UE_MAC_CH") {
         triggers.push("UE_MAC_CH".to_string());
     }
 }

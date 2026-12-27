@@ -150,6 +150,7 @@ pub const NEXTGCORE_GBR_STRING: &str = "gbr";
 pub const NEXTGCORE_FLOW_STRING: &str = "flow";
 pub const NEXTGCORE_DIRECTION_STRING: &str = "direction";
 pub const NEXTGCORE_DESCRIPTION_STRING: &str = "description";
+pub const NEXTGCORE_ETHERNET_STRING: &str = "ethernet";
 
 // 24-bit unsigned integer (for SD in S-NSSAI)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +302,9 @@ pub enum NextgcoreFlowDirection {
 pub struct NextgcoreFlow {
     pub direction: i32,
     pub description: Option<String>,
+    /// An Ethernet flow instead: an `EthFlowDescription` (TS 29.514) as JSON text.
+    #[serde(default)]
+    pub ethernet: Option<String>,
 }
 
 /// PCC Rule (Policy and Charging Control)

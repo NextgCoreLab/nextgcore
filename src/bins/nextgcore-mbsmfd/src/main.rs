@@ -32,6 +32,9 @@ mod n4mb_apply; // #3118, #3109: a changed session on the MB-UPF
 mod n4mb_restore; // #3113: a failed or restarted MB-UPF
 mod n4mb_rules;
 mod namf_client;
+mod nrf_info; // #3116: the mbSmfInfo of the NRF profile
+#[cfg(test)]
+mod nrf_info_test;
 mod ran_update; // #3109: a changed session on the NG-RAN
 mod reconcile; // #1817: ContextDeletes that outlived their retry budget
 mod service_info;
@@ -41,6 +44,8 @@ mod types;
 // G1-3: strict-peer round-trip integration test (conformant AMF-side client
 // harness vs the live mbsmfd ContextUpdate handler). In-crate because mbsmfd
 // is bin-only; request construction stays independent of `crate::types`.
+#[cfg(test)]
+mod amf_sets_test;
 #[cfg(test)]
 mod n4mb_change_test;
 #[cfg(test)]
@@ -52,6 +57,8 @@ mod strict_peer_test;
 // The notifications of an MBS session, read at the consumer's own server.
 #[cfg(test)]
 mod session_events_test;
+#[cfg(test)]
+mod session_resource_test;
 #[cfg(test)]
 mod shared_delivery_test;
 
@@ -359,10 +366,12 @@ async fn main() -> Result<()> {
     log::info!("Multicast/Broadcast Session Management Function (3GPP TS 23.247)");
 
     // Initialize context
+    let served = nrf_info::load(&args.config, &default_plmn()).map_err(|e| anyhow::anyhow!(e))?;
     mbsmf_context_init(args.max_sessions);
     if let Ok(mut context) = mbsmf_self().write() {
         context.set_max_tmgis_per_consumer(args.max_tmgis_per_consumer as usize);
         context.set_max_subscription_secs(args.max_subscription_secs);
+        context.set_served(served);
     }
 
     let nf_instance_id =
@@ -425,14 +434,14 @@ async fn main() -> Result<()> {
     let sbi_server = SbiServer::new(sbi_server_config);
     // #1796: the AMF's ContextStatusNotify comes back to the advertised address.
     if let Ok(context) = mbsmf_self().read() {
-        context.set_amf_notify_base(format!(
-            "{}://{}",
-            sbi_scheme,
-            nextgcore_sbi::uri_encode::uri_authority(
-                sbi.advertise.as_deref().unwrap_or("127.0.0.1"),
-                sbi_port
-            )
-        ));
+        let base = |host: &str| {
+            let authority = nextgcore_sbi::uri_encode::uri_authority(host, sbi_port);
+            format!("{sbi_scheme}://{authority}")
+        };
+        context.set_amf_notify_base(base(sbi.advertise.as_deref().unwrap_or("127.0.0.1")));
+        if let Some(host) = &sbi.advertise {
+            context.set_api_root(base(host));
+        }
     }
 
     log::info!("Starting MB-SMF SBI server on {addr}");
@@ -446,6 +455,7 @@ async fn main() -> Result<()> {
     log::info!("SBI HTTP/2 {scheme} server listening on {addr}");
 
     // Register with NRF
+    tokio::spawn(nrf_info::keep_up_to_date());
     let sbi_ctx = global_context();
     sbi_ctx.set_nrf_uri(&args.nrf_uri).await;
     // #1482: a failed attempt is retried in the background, and the heartbeat
@@ -476,6 +486,8 @@ async fn main() -> Result<()> {
                             load.min(100) as u8
                         },
                     );
+                    // A session of the meantime is not in the profile.
+                    nrf_info::changed();
                 },
             )
             .await;
@@ -556,7 +568,7 @@ async fn mbsmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
                     .await
                     .unwrap_or_else(|_| send_internal_error("The MBS session create failed"))
             }
-            "GET" => handle_mbs_session_list().await,
+            "GET" => handle_mbs_session_list(&request).await,
             _ => send_method_not_allowed(method, "mbs-sessions"),
         },
         // ContextUpdate — start/terminate MBS data reception (TS 29.532 §5.3.2.5).
@@ -592,7 +604,7 @@ async fn mbsmf_sbi_request_handler(request: SbiRequest) -> SbiResponse {
         // Per-session document: GET / PATCH / DELETE. Must come after all
         // literal 4-segment arms above. [mbsmfd-06/08]
         ["nmbsmf-mbssession", "v1", "mbs-sessions", session_id] => match method {
-            "GET" => handle_mbs_session_get(session_id).await,
+            "GET" => handle_mbs_session_get(session_id, &request).await,
             "PATCH" => handle_mbs_session_update(session_id, &request).await,
             // On its own task, as the create: half a release would keep the session.
             "DELETE" => {
@@ -817,6 +829,8 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
         .and_then(|id| id.tmgi.as_ref());
     // Whether the TMGI is taken from the pool for this create, and goes back if it fails.
     let mut tmgi_is_new = spec_tmgi.is_none();
+    // Until when the TMGI is allocated, if this create allocates it (#3120).
+    let mut expiration_time = None;
     let tmgi = match spec_tmgi {
         Some(t) => {
             let tmgi = context_tmgi_from(Some(t));
@@ -851,7 +865,10 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
                     owner.as_deref(),
                 )
             }) {
-                Some(Ok((tmgis, _expiry))) => tmgis.into_iter().next(),
+                Some(Ok((tmgis, expiry))) => {
+                    expiration_time = Some(unix_to_rfc3339(expiry));
+                    tmgis.into_iter().next()
+                }
                 Some(Err(refusal)) => return tmgi_refused("MBS Session Create", &refusal),
                 None => None,
             };
@@ -873,17 +890,14 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
         // #1863 (R32 on #1943): the TMGI is claimed for this consumer under the
         // same locks as the add; one allocated to another consumer in the
         // meantime is refused here too.
-        Ok(context) => match context.session_add_claiming(tmgi.clone(), session_type, owner, |o| {
+        Ok(context) => context.session_add_claiming(tmgi.clone(), session_type, owner, |o| {
             may_manage(o, request)
-        }) {
-            Ok(session) => session,
-            Err(refusal) => return tmgi_refused("MBS Session Create", &refusal),
-        },
-        Err(_) => None,
+        }),
+        Err(_) => Err(context::CreateRefusal::Unavailable),
     };
 
     match session {
-        Some(mut session) => {
+        Ok(mut session) => {
             let session_id = format!("mbs-sess-{}", session.id);
             log::info!("MBS Session created: {session_id} (type={session_type:?})");
 
@@ -915,6 +929,7 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
                     log::error!("[N4mb] session {} establishment failed: {e}", session.id);
                     if let Ok(context) = ctx.read() {
                         let removed = context.session_remove(session.id).is_some();
+                        context.profile_changed.notify_one();
                         if removed && tmgi_is_new {
                             let _ = context.tmgi_deallocate(std::slice::from_ref(&tmgi), |o| {
                                 may_manage(o, request)
@@ -925,13 +940,13 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
                 }
             };
 
+            nrf_info::changed();
+
             // The subscription of the create (TS 29.571 `mbsSessionSubsc`).
             let subscription = subscription.and_then(|entry| {
-                let context = ctx.read().ok()?;
-                let (id, mut document) = context
-                    .sub_add(entry.for_session(session.identity()), |e, _| {
-                        e.document.clone()
-                    })?;
+                let entry = entry.for_session(session.identity());
+                let added = ctx.read().ok()?.sub_add(entry, |e, _| e.document.clone());
+                let (id, mut document) = added?;
                 document["mbsSessionSubscUri"] = status_sub_uri(&id).into();
                 Some(document)
             });
@@ -989,6 +1004,10 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
                     area_session_policy_id: req.mbs_session.area_session_policy_id,
                     activity_status: None,
                     tmgi_alloc_req: None,
+                    tmgi: expiration_time
+                        .is_some()
+                        .then(|| spec_tmgi_from(&session.tmgi)),
+                    expiration_time,
                     ingress_tun_addr_req: None,
                 },
             };
@@ -996,12 +1015,12 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
             SbiResponse::with_status(201)
                 .with_header(
                     "Location",
-                    format!("/nmbsmf-mbssession/v1/mbs-sessions/{session_id}"),
+                    resource_uri(&format!("/nmbsmf-mbssession/v1/mbs-sessions/{session_id}")),
                 )
                 .with_json_body(&rsp)
                 .unwrap_or_else(|_| SbiResponse::with_status(201))
         }
-        None => {
+        Err(refusal) => {
             // The TMGI allocated for this create goes back: the consumer never
             // learned it, and it would count towards its limit until it expired.
             if spec_tmgi.is_none() {
@@ -1009,13 +1028,35 @@ async fn handle_mbs_session_create(request: &SbiRequest) -> SbiResponse {
                     let _ = context.tmgi_deallocate(&[tmgi], |o| may_manage(o, request));
                 }
             }
-            send_bad_request("Failed to create MBS session", Some("CREATION_FAILED"))
+            create_refused(&refusal)
         }
     }
 }
 
-/// Handle MBS Session List - now returns real session data
-async fn handle_mbs_session_list() -> SbiResponse {
+/// The answer to a create that `refusal` ended (#3120).
+fn create_refused(refusal: &context::CreateRefusal) -> SbiResponse {
+    match refusal {
+        // TS 29.532 Table 6.2.7.3-1
+        context::CreateRefusal::AlreadyCreated => nextgcore_sbi::server::send_forbidden(
+            "The TMGI names an MBS session that exists already",
+            Some("MBS_SESSION_ALREADY_CREATED"),
+        ),
+        // TS 29.500 Table 5.2.7.2-1
+        context::CreateRefusal::Full => nextgcore_sbi::server::send_error(
+            500,
+            "Internal Server Error",
+            "The MB-SMF has no room for another MBS session",
+            Some("INSUFFICIENT_RESOURCES"),
+        ),
+        context::CreateRefusal::Tmgi(refusal) => tmgi_refused("MBS Session Create", refusal),
+        context::CreateRefusal::Unavailable => {
+            send_internal_error("The MBS session cannot be stored")
+        }
+    }
+}
+
+/// The MBS sessions that the requester created (#3121). Not in TS 29.532.
+async fn handle_mbs_session_list(request: &SbiRequest) -> SbiResponse {
     log::debug!("MBS Session List");
 
     let ctx = mbsmf_self();
@@ -1023,6 +1064,7 @@ async fn handle_mbs_session_list() -> SbiResponse {
         context
             .all_sessions()
             .iter()
+            .filter(|s| may_manage(s.owner.as_deref(), request))
             .map(|s| {
                 let has_n4mb = s.n4mb_session.is_some();
                 serde_json::json!({
@@ -1043,8 +1085,9 @@ async fn handle_mbs_session_list() -> SbiResponse {
         .unwrap_or_else(|_| SbiResponse::with_status(200))
 }
 
-/// Handle MBS Session Get
-async fn handle_mbs_session_get(session_id: &str) -> SbiResponse {
+/// One MBS session, for the consumer that created it (#3121). Not in TS 29.532. The
+/// TEID and the SEIDs of its N4mb session are not shown.
+async fn handle_mbs_session_get(session_id: &str, request: &SbiRequest) -> SbiResponse {
     log::debug!("MBS Session Get: {session_id}");
 
     let pool_id = parse_session_id(session_id);
@@ -1060,14 +1103,17 @@ async fn handle_mbs_session_get(session_id: &str) -> SbiResponse {
 
     match session {
         Some(session) => {
-            let n4mb_info = session.n4mb_session.as_ref().map(|n| {
-                serde_json::json!({
-                    "localSeid": n.local_seid,
-                    "remoteSeid": n.remote_seid,
-                    "state": format!("{:?}", n.state),
-                    "cTeid": n.transport.map(|t| t.c_teid),
-                })
-            });
+            if let Some(refused) = owner_binding::refuse_non_owner(
+                session.owner.as_deref(),
+                request,
+                "MBS Session Get",
+            ) {
+                return refused;
+            }
+            let n4mb_info = session
+                .n4mb_session
+                .as_ref()
+                .map(|n| serde_json::json!({ "state": format!("{:?}", n.state) }));
 
             SbiResponse::with_status(200)
                 .with_json_body(&serde_json::json!({
@@ -1169,8 +1215,9 @@ fn tell_of_change(before: &MbsSession, after: &MbsSession) {
     ran_update::tell(before, after);
 }
 
-/// Give a broadcast session that no AMF has to the serving AMF (TS 23.247 §7.3.1 step 2).
-/// A failure is logged; the RAN does not have the session then.
+/// Give a broadcast session to the AMF sets of its service area that do not have it (TS
+/// 23.247 §7.3.1 step 2, §7.3.3 step 2). A failure is logged; the NG-RAN nodes of that AMF set
+/// do not have the session then.
 ///
 /// One runs at a time for a session. One that finds another under way has nothing to do:
 /// that one looks at the session again when it ends. On a task of its own, so that it does
@@ -1182,13 +1229,18 @@ pub(crate) async fn create_on_amf(session_id: u64) {
             let Some(sent) = find() else {
                 return;
             };
-            give_to_amf(&sent).await;
+            give_to_amfs(&sent).await;
             // Before the session is read: whoever changes it after that finds none under way.
             drop(create);
             let Some(now) = find() else {
                 return;
             };
-            if amf_leg_for(&sent) == amf_leg_for(&now) || ran_update::catch_up(&sent, &now) {
+            if amf_leg_for(&sent) == amf_leg_for(&now) {
+                return;
+            }
+            // Another area can be that of more AMFs.
+            let told = ran_update::catch_up(&sent, &now);
+            if told && sent.service_area == now.service_area {
                 return;
             }
         }
@@ -1198,7 +1250,7 @@ pub(crate) async fn create_on_amf(session_id: u64) {
     }
 }
 
-/// The right to create the AMF context of a session, until it is dropped.
+/// The right to create the AMF contexts of a session, until it is dropped.
 struct AmfCreate(u64);
 
 impl AmfCreate {
@@ -1217,8 +1269,9 @@ impl Drop for AmfCreate {
     }
 }
 
-/// One ContextCreate for `session` as it is.
-async fn give_to_amf(session: &MbsSession) {
+/// A ContextCreate for `session` as it is to one AMF of each set that has no context of it, all
+/// at the same time (#3117).
+async fn give_to_amfs(session: &MbsSession) {
     let session_id = format!("mbs-sess-{}", session.id);
     let Some(leg) = amf_leg_for(session) else {
         if session.session_type == MbsSessionType::Broadcast {
@@ -1229,28 +1282,56 @@ async fn give_to_amf(session: &MbsSession) {
         }
         return;
     };
-    let Some(amf) = namf_client::discover_amf().await else {
+    let sets = namf_client::discover_amf_sets(&leg.mbs_service_area).await;
+    let held = mbsmf_self()
+        .read()
+        .map(|c| c.amf_contexts_of(session.id))
+        .unwrap_or_default();
+    if sets.is_empty() {
         log::warn!(
-            "MBS session {session_id}: no serving AMF discovered (NRF unconfigured, \
-             unreachable, or no AMF advertises namf-mbs-bc); the RAN does not have \
-             this session"
+            "MBS session {session_id}: no AMF discovered for its service area (NRF \
+             unconfigured, unreachable, or no AMF of this area advertises namf-mbs-bc); no \
+             other NG-RAN nodes get this session"
         );
-        return;
-    };
-    let create = create_amf_mbs_context(session.id, session.tmgi.clone(), amf.clone(), leg);
-    match spawn_detached(create).await.ok().flatten() {
-        Some(context_ref) => log::info!(
-            "MBS session {session_id}: AMF {}:{} created MBS context {context_ref}",
-            amf.host,
-            amf.port
-        ),
-        None => log::warn!(
-            "MBS session {session_id}: AMF {}:{} did not create an MBS context; \
-             the RAN does not have this session",
-            amf.host,
-            amf.port
-        ),
     }
+    let has_it = |set: &Vec<namf_client::DiscoveredAmf>| {
+        set.iter().any(|amf| held.iter().any(|c| amf.holds(c)))
+    };
+    let missing = sets.into_iter().filter(|set| !has_it(set));
+    let creates: Vec<_> = missing
+        .map(|set| spawn_detached(give_to_set(session.clone(), set, leg.clone())))
+        .collect();
+    for create in creates {
+        let _ = create.await;
+    }
+}
+
+/// A ContextCreate for `session` to the first AMF of `set` that accepts it.
+async fn give_to_set(
+    session: MbsSession,
+    set: Vec<namf_client::DiscoveredAmf>,
+    leg: namf_client::AmfLeg,
+) {
+    let session_id = format!("mbs-sess-{}", session.id);
+    for amf in set {
+        let exists = |c: &MbSmfContext| c.session_find_by_id(session.id).is_some();
+        if !mbsmf_self().read().is_ok_and(|c| exists(&c)) {
+            return;
+        }
+        let (host, port) = (amf.host.clone(), amf.port);
+        let create = create_amf_mbs_context(session.id, session.tmgi.clone(), amf, leg.clone());
+        if let Some(context_ref) = create.await {
+            log::info!(
+                "MBS session {session_id}: AMF {host}:{port} created MBS context {context_ref}"
+            );
+            return;
+        }
+        log::warn!("MBS session {session_id}: AMF {host}:{port} did not create an MBS context");
+    }
+    log::warn!(
+        "MBS session {session_id}: no AMF of a set created an MBS context; the NG-RAN nodes \
+         that only this set serves do not have this session"
+    );
 }
 
 /// #1796: what the AMF is given for a newly created session, or `None` when no
@@ -1376,7 +1457,7 @@ async fn create_amf_mbs_context(
         .unwrap_or(false);
     // #3118: what the first NG-RAN nodes answered came with the 201.
     let tunnels = amf_events::tunnels(session_id, &answer, &parts);
-    let has_tunnels = n4mb_apply::store_tunnels(session_id, &tunnels);
+    let has_tunnels = n4mb_apply::store_tunnels(session_id, &record.notify_token, &tunnels);
     drop(lane);
     if recorded {
         created.settle();
@@ -1689,18 +1770,30 @@ async fn handle_amf_context_status_notify(token: &str, request: &SbiRequest) -> 
     let nodes = amf_events::nodes_without_session(session_id, &body);
     let mut tunnels = amf_events::lost_nodes(&body);
     tunnels.extend(amf_events::tunnels(session_id, &body, &request.http.parts));
-    if body.get("releasedInd").and_then(serde_json::Value::as_bool) == Some(true) {
+    let released = body.get("releasedInd").and_then(serde_json::Value::as_bool) == Some(true);
+    if released {
+        let own = ctx
+            .read()
+            .map(|c| c.amf_notify_tokens_beside(token))
+            .unwrap_or_default();
+        // The nodes of this AMF; another AMF set keeps its own (#3117).
+        let nodes = session.iter().flat_map(|s| &s.ran_node_amfs);
+        tunnels = nodes
+            .filter(|(_, amfs)| amfs.iter().any(|a| own.contains(&a.0)))
+            .map(|(node, _)| (node.clone(), amf_events::AtNode::Gone))
+            .collect();
+    }
+    if n4mb_apply::store_tunnels(session_id, token, &tunnels) {
+        spawn_detached(n4mb_apply::apply(session_id));
+    }
+    if released {
+        // After the tunnels: the other tokens of this context are known by the record.
         let dropped = ctx.read().is_ok_and(|c| c.drop_amf_context_by_token(token));
-        // A session has one AMF context, and that had all its nodes.
-        let with_tunnel = session.iter().flat_map(|s| s.ran_tunnels.keys());
-        tunnels = with_tunnel.map(|node| (node.clone(), None)).collect();
         log::warn!(
             "MBS session {session_id}: the AMF released its broadcast MBS context \
-             (record dropped: {dropped}); the RAN no longer has this session"
+             (record dropped: {dropped}); its NG-RAN nodes have this session only through \
+             another AMF"
         );
-    }
-    if n4mb_apply::store_tunnels(session_id, &tunnels) {
-        spawn_detached(n4mb_apply::apply(session_id));
     }
     if !nodes.is_empty() {
         // After the 204 (TS 23.527 §8.3.2.3 steps 4 to 6).
@@ -1712,7 +1805,11 @@ async fn handle_amf_context_status_notify(token: &str, request: &SbiRequest) -> 
     }
     // On a task of its own: what the MB-UPF accepted is stored also when the AMF does not
     // wait for it.
-    let answered = spawn_detached(amf_events::answer_transport_requests(session_id, requests));
+    let answered = spawn_detached(amf_events::answer_transport_requests(
+        session_id,
+        token.to_string(),
+        requests,
+    ));
     match answered.await {
         Ok((answers, parts)) => amf_events::transport_response(&body, answers, parts),
         Err(e) => {
@@ -1787,6 +1884,7 @@ async fn handle_mbs_session_release(session_id: &str, request: &SbiRequest) -> S
     match removed {
         Some(session) => {
             log::info!("MBS Session {session_id} released");
+            nrf_info::changed();
             // #1758: release the broadcast MBS contexts this session created on its
             // AMF(s) (TS 23.247 §7.3.2, Namf_MBSBroadcast ContextDelete). On its own
             // task, so a consumer disconnect cannot drop it; a failure is retried.
@@ -2606,7 +2704,7 @@ async fn amf_shared_delivery_setup(
     let started = match (started, unicast) {
         (Some(session), Some(tunnel)) if session.n4mb_session.is_some() => {
             let key = ran_node_key.map_or_else(|| format!("{tunnel:?}"), str::to_string);
-            let served = amf_events::serve(session.id, key, tunnel).await;
+            let served = amf_events::serve(session.id, None, key, tunnel).await;
             served.then_some(session)
         }
         (started, _) => started,
@@ -2963,6 +3061,12 @@ fn tmgi_refused(operation: &str, refusal: &context::TmgiRefusal) -> SbiResponse 
                 Some("INSUFFICIENT_RESOURCES"),
             )
         }
+        context::TmgiRefusal::NoneLeft => nextgcore_sbi::server::send_error(
+            500,
+            "Internal Server Error",
+            &format!("{operation}: the MB-SMF has not as many free TMGIs"),
+            Some("INSUFFICIENT_RESOURCES"),
+        ),
     }
 }
 
@@ -3321,7 +3425,9 @@ async fn handle_ctx_status_subscribe(request: &SbiRequest) -> SbiResponse {
     SbiResponse::with_status(201)
         .with_header(
             "Location",
-            format!("/nmbsmf-mbssession/v1/mbs-sessions/contexts/subscriptions/{sub_id}"),
+            resource_uri(&format!(
+                "/nmbsmf-mbssession/v1/mbs-sessions/contexts/subscriptions/{sub_id}"
+            )),
         )
         .with_json_body(&rsp_body)
         .unwrap_or_else(|_| SbiResponse::with_status(201))
@@ -3438,7 +3544,16 @@ async fn is_smf_with_keys(request: &SbiRequest, body: &str) -> bool {
 
 /// The resource URI of a Status subscription.
 fn status_sub_uri(sub_id: &str) -> String {
-    format!("/nmbsmf-mbssession/v1/mbs-sessions/subscriptions/{sub_id}")
+    resource_uri(&format!(
+        "/nmbsmf-mbssession/v1/mbs-sessions/subscriptions/{sub_id}"
+    ))
+}
+
+/// [`context::MbSmfContext::resource_uri`]. Not for a caller that holds the context's lock.
+fn resource_uri(path: &str) -> String {
+    mbsmf_self()
+        .read()
+        .map_or_else(|_| path.to_string(), |c| c.resource_uri(path))
 }
 
 /// The operator's limit on the lifetime of a subscription.
@@ -3669,6 +3784,7 @@ fn build_mbsmf_nf_profile(
                 "nfStatus": "REGISTERED",
                 "ipv4Addresses": [sbi_addr],
                 "nfServices": services,
+                "mbSmfInfo": nrf_info::current(),
                 "allowedNfTypes": nf_allowed,
                 "heartBeatTimer": 10
             }),
@@ -6211,8 +6327,8 @@ mod tmgi_session_owner_tests_1863 {
         let rsp = TEST_CONTEXT
             .scope(ctx.clone(), mbsmf_sbi_request_handler(request))
             .await;
-        assert_eq!(rsp.status, 400, "{:?}", rsp.http.content);
-        assert_eq!(cause(&rsp), "CREATION_FAILED");
+        assert_eq!(rsp.status, 500, "{:?}", rsp.http.content);
+        assert_eq!(cause(&rsp), "INSUFFICIENT_RESOURCES");
         assert_eq!(ctx.read().unwrap().tmgi_count(), 0);
     }
 

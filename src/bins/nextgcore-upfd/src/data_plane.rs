@@ -20,7 +20,10 @@ use tokio::sync::mpsc;
 
 use crate::dl_buffer::{DlBuffers, Flow, Pushed};
 use crate::ethernet::{Frame, Port, Route, Switch};
-use crate::gtp_path::{gtpu_msg_type, parse_gtpu_header};
+use crate::gtp_path::{
+    build_supported_extension_headers_notification, gtpu_msg_type, parse_gtpu_header,
+    GtpuHeaderDesc,
+};
 use crate::mac_reports::{MacChanges, MacReports};
 
 // ============================================================================
@@ -4324,6 +4327,8 @@ pub struct DataPlane {
     pub tun: Option<TunDevice>,
     /// #1455: DN prefixes not source-NATed (`--nat-exclude`); read by [`Self::init`].
     pub nat_exclude: Vec<crate::nat_exclude::Prefix>,
+    /// `--ue-ipv6-subnets`: what [`Self::init`] routes to the TUN device (#3539).
+    pub ue_ipv6_subnets: Vec<String>,
     /// GTP-U socket
     pub gtpu_socket: Option<Arc<TokioUdpSocket>>,
     /// IPv6 GTP-U socket, when the UPF has an IPv6 N3 address (`--gtpu-addr6`, #918).
@@ -4382,6 +4387,8 @@ pub struct DataPlane {
     transport_delay_active: AtomicBool,
     /// #2746: when this UPF started.
     started: std::time::Instant,
+    /// How many Supported Extension Headers Notifications are sent (#2764).
+    notifications: crate::cp_tunnel::Limit,
     /// #2746: how long after the start a G-PDU on an unknown TEID gets no Error
     /// Indication (TS 23.527 §4.3.2, §4.3.4). Zero: none is held back.
     pub error_indication_holdoff: std::time::Duration,
@@ -4491,6 +4498,8 @@ pub enum DropReason {
     UlLinkLocal,
     /// More packets of one session for the SMF than `cp_tunnel::PER_SECOND` (#2668).
     CpLimit,
+    /// An extension header of a type that this UPF does not know and must (#2764).
+    ExtensionHeader,
     /// A frame that is cut off, comes from no single MAC address, or is for one that no bridge
     /// forwards (#3509, IEEE 802.1Q §8.6.3).
     EthMalformed,
@@ -4510,7 +4519,7 @@ pub enum DropReason {
 
 impl DropReason {
     /// Number of reasons (the length of [`DropReason::ALL`]).
-    pub const COUNT: usize = 29;
+    pub const COUNT: usize = 30;
     /// Those from here on are for Ethernet PDU sessions alone.
     const FIRST_ETHERNET: usize = DropReason::EthMalformed as usize;
 
@@ -4539,6 +4548,7 @@ impl DropReason {
         DropReason::QueueFull,
         DropReason::UlLinkLocal,
         DropReason::CpLimit,
+        DropReason::ExtensionHeader,
         DropReason::EthMalformed,
         DropReason::EthSourceTaken,
         DropReason::EthAddressLimit,
@@ -4573,6 +4583,7 @@ impl DropReason {
             DropReason::QueueFull => "queue_full",
             DropReason::UlLinkLocal => "ul_link_local",
             DropReason::CpLimit => "cp_limit",
+            DropReason::ExtensionHeader => "extension_header",
             DropReason::EthMalformed => "eth_malformed",
             DropReason::EthSourceTaken => "eth_source_taken",
             DropReason::EthAddressLimit => "eth_address_limit",
@@ -4875,6 +4886,7 @@ impl DataPlane {
             mark_delay_for_test: std::sync::Mutex::new(None),
             tun: None,
             nat_exclude: Vec::new(),
+            ue_ipv6_subnets: Vec::new(),
             gtpu_socket: None,
             gtpu_socket6: None,
             sessions: SessionManager::new(),
@@ -4894,6 +4906,7 @@ impl DataPlane {
             ),
             transport_delay_active: AtomicBool::new(false),
             started: std::time::Instant::now(),
+            notifications: Default::default(),
             error_indication_holdoff: std::time::Duration::ZERO,
             default_dscp: 0,
             dl_buffers: DlBuffers::default(),
@@ -5065,13 +5078,17 @@ impl DataPlane {
         log::info!("Configuring TUN IP: {tun_ip}/{tun_prefix}");
         tun.configure_ip(tun_ip, tun_prefix)?;
 
+        crate::ue_ipv6_subnets::install(
+            &self.ue_ipv6_subnets,
+            tun.name(),
+            crate::ue_ipv6_subnets::system_ip,
+        );
+
         // Setup NAT for UE subnet
-        let subnet = Ipv4Addr::new(tun_ip.octets()[0], tun_ip.octets()[1], 0, 0);
-        log::info!("Setting up NAT for subnet: {subnet}/{tun_prefix}");
         #[cfg(target_os = "linux")]
         self.install_nat(
             tun.name(),
-            subnet,
+            tun_ip,
             tun_prefix,
             &mut crate::nat_exclude::SystemIptables,
         )?;
@@ -5114,18 +5131,22 @@ impl DataPlane {
         Ok(())
     }
 
-    /// Install the N6 NAT for the UE subnet `subnet/prefix` on `tun`: this data
+    /// Install the N6 NAT for the UE subnet, that of `tun_ip/prefix` (#2767), on `tun`: this data
     /// plane's `--nat-exclude` prefixes, then the MASQUERADE (#1455; see
     /// [`crate::nat_exclude::install`]). An exclusion that cannot be installed
     /// refuses to start.
     pub fn install_nat(
         &self,
         tun: &str,
-        subnet: Ipv4Addr,
+        tun_ip: Ipv4Addr,
         prefix: u8,
         ipt: &mut impl crate::nat_exclude::Iptables,
     ) -> io::Result<()> {
-        crate::nat_exclude::install(&format!("{subnet}/{prefix}"), tun, &self.nat_exclude, ipt)
+        let subnet = crate::nat_exclude::Prefix::parse(&format!("{tun_ip}/{prefix}"))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+            .to_string();
+        log::info!("Setting up NAT for subnet: {subnet}");
+        crate::nat_exclude::install(&subnet, tun, &self.nat_exclude, ipt)
     }
 
     /// The GTP-U socket for a destination of `dst`'s address family (#918).
@@ -5243,6 +5264,32 @@ impl DataPlane {
         }
     }
 
+    /// Discard a message with an extension header of the unknown type `ext`, and tell the
+    /// sender of a request or a G-PDU which types are known (TS 29.281 §5.2.1, #2764). Anybody
+    /// may have sent it, so only some are answered.
+    async fn refuse_extension_header(&self, header: &GtpuHeaderDesc, ext: u8, from: SocketAddr) {
+        self.stats.record_drop(DropReason::ExtensionHeader, || {
+            format!(
+                "GTP-U message type {} from {from}, TEID=0x{:x}: extension header {ext:#04x}",
+                header.msg_type, header.teid
+            )
+        });
+        let answered = [gtpu_msg_type::ECHO_REQUEST, gtpu_msg_type::GPDU];
+        if !answered.contains(&header.msg_type)
+            || !self.notifications.allows(std::time::Instant::now())
+        {
+            return;
+        }
+        // To the GTP-U port, whatever port it came from (§4.4.2.5).
+        let mut to = from;
+        to.set_port(GTPU_PORT);
+        if let Some(sock) = self.socket_for(&to) {
+            let _ = sock
+                .send_to(&build_supported_extension_headers_notification(), to)
+                .await;
+        }
+    }
+
     /// Handle uplink packet (from gNB via GTP-U, to TUN)
     pub(crate) async fn handle_uplink_packet(&self, pkt: &[u8], from: SocketAddr, tun_fd: RawFd) {
         // Parse GTP-U header
@@ -5258,6 +5305,14 @@ impl DataPlane {
                 return;
             }
         };
+
+        // #2764: nothing is done with a message of which not all that must be is understood.
+        let echo = header.msg_type == gtpu_msg_type::ECHO_REQUEST;
+        let at_end = header.unknown_required_at_end.filter(|_| echo);
+        if let Some(ext) = header.unknown_required.or(at_end) {
+            self.refuse_extension_header(&header, ext, from).await;
+            return;
+        }
 
         match header.msg_type {
             gtpu_msg_type::ECHO_REQUEST => {
@@ -5465,6 +5520,14 @@ impl DataPlane {
                 .as_ref()
                 .and_then(|m| session.gtpu_forward(m.far_id?, false))
                 .is_some();
+        // #2764: the tunnel ends here, unless the packet goes on in another one.
+        if let Some(ext) = header
+            .unknown_required_at_end
+            .filter(|_| !downlink && !on_link)
+        {
+            self.refuse_extension_header(&header, ext, from).await;
+            return;
+        }
         if !downlink && ue != (None, None) {
             if let Some((reason, why)) = uplink_source_refusal(ip_payload, ue.0, ue.1, on_link) {
                 self.stats.record_drop(reason, || {
@@ -6931,7 +6994,8 @@ impl DataPlane {
     /// Container it arrived with (TS 29.244 §8.2.56 NOTE 1), its N3/N9 Delay
     /// Result raised by Transport Delay Reporting on the uplink. A packet that
     /// arrived with no container gets one from the QER's QFI, as every G-PDU on
-    /// N3 and N9 carries one (TS 29.281 §5.2.2.7).
+    /// N3 and N9 carries one (TS 29.281 §5.2.2.7). Other extension headers go on as they
+    /// came (#3624).
     #[allow(clippy::too_many_arguments)]
     async fn forward_gtpu(
         &self,
@@ -6967,7 +7031,10 @@ impl DataPlane {
             }
         };
         let to = SocketAddr::new(fwd.addr, GTPU_PORT);
-        let Some(out) = build_relay_gpdu(fwd.teid, container, payload) else {
+        // The PDU Session Container first (TS 29.281 Figure 5.2.1-3 NOTE 4).
+        let mut headers: Vec<_> = container.map(|c| (0x85, c)).into_iter().collect();
+        headers.extend(extension_headers(pkt).filter(|(kind, _)| goes_on(*kind)));
+        let Some(out) = build_gpdu(fwd.teid, &headers, payload) else {
             self.stats.record_drop(DropReason::Oversize, || {
                 format!("I-UPF forward to {to}: the G-PDU does not fit a GTP-U header")
             });
@@ -7459,23 +7526,35 @@ pub fn pdu_session_container_of(
 /// (TS 29.281 §5.2.2.7: between its length octet and its Next Extension Header
 /// Type, padding included), as received.
 pub fn pdu_session_container_content(gtp_bytes: &[u8]) -> Option<&[u8]> {
-    if gtp_bytes.len() < 12 || gtp_bytes[0] & 0x04 == 0 {
-        return None;
-    }
-    let mut next = gtp_bytes[11];
+    let mut headers = extension_headers(gtp_bytes);
+    headers.find_map(|(kind, content)| (kind == 0x85).then_some(content))
+}
+
+/// The type and the content of each extension header of a GTP-U message, up to one that does
+/// not fit.
+fn extension_headers(gtp_bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let has_any = gtp_bytes.len() >= 12 && gtp_bytes[0] & 0x04 != 0;
+    let mut next = if has_any { gtp_bytes[11] } else { 0 };
     let mut offset = 12usize;
-    while next != 0 {
+    std::iter::from_fn(move || {
+        let kind = (next != 0).then_some(next)?;
         let len = *gtp_bytes.get(offset)? as usize * 4;
         if len < 4 || offset + len > gtp_bytes.len() {
             return None;
         }
-        if next == 0x85 {
-            return Some(&gtp_bytes[offset + 1..offset + len - 1]);
-        }
+        let content = &gtp_bytes[offset + 1..offset + len - 1];
         next = gtp_bytes[offset + len - 1];
         offset += len;
-    }
-    None
+        Some((kind, content))
+    })
+}
+
+/// #3624: whether an intermediate node sends an extension header of type `kind` on as it came:
+/// bits 8 and 7 are 00 or 10 (TS 29.281 Figure 5.2.1-2), or it is the PDCP PDU Number, with
+/// which the source gNB of a handover tells the target what the UE has not acknowledged
+/// (§5.2.2.2). The PDU Session Container is handled apart.
+fn goes_on(kind: u8) -> bool {
+    kind != 0x85 && (kind & 0x40 == 0 || kind == 0xC0)
 }
 
 /// #1450: the G-PDU an I-UPF sends on: `payload` (empty for a dummy G-PDU) on
@@ -7490,30 +7569,35 @@ pub fn pdu_session_container_content(gtp_bytes: &[u8]) -> Option<&[u8]> {
 /// `None` when it does not fit (#2197 review m1): a container past one
 /// extension header's 255 4-octet units, or a Length past 65535.
 pub fn build_relay_gpdu(teid: u32, container: Option<&[u8]>, payload: &[u8]) -> Option<Vec<u8>> {
-    let Some(content) = container else {
+    let headers: Vec<_> = container.map(|c| (0x85, c)).into_iter().collect();
+    build_gpdu(teid, &headers, payload)
+}
+
+/// A G-PDU with these extension headers: the type and the content of each.
+fn build_gpdu(teid: u32, headers: &[(u8, &[u8])], payload: &[u8]) -> Option<Vec<u8>> {
+    if headers.is_empty() {
         let len = u16::try_from(payload.len()).ok()?;
         let mut pkt = build_gtpu_header(teid, len).to_vec();
         pkt.extend_from_slice(payload);
         return Some(pkt);
-    };
-    let mut padded = content.to_vec();
-    while !(padded.len() + 2).is_multiple_of(4) {
-        padded.push(0);
     }
-    let ext_len = padded.len() + 2;
-    let units = u8::try_from(ext_len / 4).ok()?;
-    let total_len = u16::try_from(4 + ext_len + payload.len()).ok()?;
-    let mut pkt = Vec::with_capacity(12 + ext_len + payload.len());
-    // Version 1, PT 1, E 1 (TS 29.281 §5.1).
-    pkt.push(0x34);
-    pkt.push(gtpu_msg_type::GPDU);
-    pkt.extend_from_slice(&total_len.to_be_bytes());
+    // Version 1, PT 1, E 1 (TS 29.281 §5.1); the Length is written at the end.
+    let size: usize = headers.iter().map(|(_, content)| content.len() + 5).sum();
+    let mut pkt = Vec::with_capacity(12 + size + payload.len());
+    pkt.extend_from_slice(&[0x34, gtpu_msg_type::GPDU, 0, 0]);
     pkt.extend_from_slice(&teid.to_be_bytes());
-    pkt.extend_from_slice(&[0, 0, 0, 0x85]);
-    pkt.push(units);
-    pkt.extend_from_slice(&padded);
+    pkt.extend_from_slice(&[0, 0, 0]);
+    for (kind, content) in headers {
+        // With its Length and the type of the next one, a multiple of 4 octets (§5.2.1).
+        let units = (content.len() + 2).div_ceil(4);
+        pkt.extend_from_slice(&[*kind, u8::try_from(units).ok()?]);
+        pkt.extend_from_slice(content);
+        pkt.resize(pkt.len() + units * 4 - 2 - content.len(), 0);
+    }
     pkt.push(0);
     pkt.extend_from_slice(payload);
+    let length = u16::try_from(pkt.len() - 8).ok()?;
+    pkt[2..4].copy_from_slice(&length.to_be_bytes());
     Some(pkt)
 }
 
@@ -8133,6 +8217,16 @@ mod tests {
             "IPv4 on an IPv4v6 session: the IPv4 check's"
         );
         assert!(refused(&[0x50; 40], ue4), "version 5");
+
+        // #2752: the same of a session with an IPv4 address alone.
+        let ipv4_only = |p: &[u8]| uplink_source_refusal(p, ue4, None, true).is_some();
+        assert!(!ipv4_only(&v4), "the UE's own");
+        assert!(ipv4_only(&v6("2001:db8:7:1::1")), "an IPv6 packet");
+        assert!(ipv4_only(&v4[..10]), "10 octets");
+        assert!(ipv4_only(&v4[..19]), "19 octets");
+        assert!(ipv4_only(&[0x50; 40]), "version 5");
+        v4[15] = 43;
+        assert!(ipv4_only(&v4), "another UE's");
         assert!(refused(&[], ue4), "empty");
     }
 

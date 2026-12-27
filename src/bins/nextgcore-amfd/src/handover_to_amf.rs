@@ -82,6 +82,16 @@ impl HandoverAway {
         self.arrived = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn of_a_test(commanded: bool, arrived: bool) -> Self {
+        Self {
+            amf: "other-amf".to_string(),
+            token: "token".to_string(),
+            commanded,
+            arrived,
+        }
+    }
+
     pub(crate) fn to(amf: &TargetAmf) -> Self {
         Self {
             amf: amf.nf_instance_id.clone(),

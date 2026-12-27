@@ -1,6 +1,7 @@
 //! #3118, #3119, #3109: an MBS session that changes, and NG-RAN nodes that take it by
 //! unicast, through the SBI handler, against a stand-in MB-UPF and a stand-in AMF.
 
+use crate::amf_events::AtNode;
 use crate::n2_mbs_transfer::golden::setup_request_area_tunnel_octets;
 use crate::n4mb::test_upf::TestUpf;
 use crate::n4mb_restore::pass;
@@ -22,19 +23,19 @@ use std::sync::{Arc, Mutex};
 
 const AMF: &str = "cccccccc-3109-4000-8000-0000000000c3";
 
-fn node(gnb: &str) -> Value {
+pub(crate) fn node(gnb: &str) -> Value {
     json!({ "plmnId": { "mcc": "001", "mnc": "01" },
             "gNbId": { "bitLength": 24, "gNBValue": gnb } })
 }
 
-fn area(tac: &str) -> Value {
+pub(crate) fn area(tac: &str) -> Value {
     json!({ "taiList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": tac }] })
 }
 
 /// `MBSSessionSetupOrModResponseTransfer` by hand (TS 38.413, X.691): `0`, the tunnel is
 /// there `1`, no extensions `0`; location independent `00`, a GTP tunnel `0`, `00`; an
 /// address of 32 bits `0 00011111`, padded; the address; the TEID.
-fn response_transfer(host: u8, teid: u8) -> Vec<u8> {
+pub(crate) fn response_transfer(host: u8, teid: u8) -> Vec<u8> {
     vec![0x40, 0x0f, 0x80, 10, 0, 0, host, 0, 0, 0, teid]
 }
 
@@ -50,7 +51,7 @@ pub(crate) fn tunnel(host: u8, teid: u8) -> OuterHeaderCreation {
 }
 
 /// An `n2MbsSmInfoList` with one entry for each node, its container and the parts.
-fn containers(entries: &[(&str, &str, Vec<u8>)]) -> (Value, Vec<SbiPart>) {
+pub(crate) fn containers(entries: &[(&str, &str, Vec<u8>)]) -> (Value, Vec<SbiPart>) {
     let mut list = Vec::new();
     let mut parts = Vec::new();
     for (i, (kind, gnb, data)) in entries.iter().enumerate() {
@@ -150,7 +151,7 @@ impl Amf {
     }
 }
 
-fn json_of(request: &SbiRequest) -> Value {
+pub(crate) fn json_of(request: &SbiRequest) -> Value {
     serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap()
 }
 
@@ -186,7 +187,7 @@ async fn node_event(indication: &str, gnb: &str) {
     assert_eq!(notify_with(body, vec![]).await.status, 204);
 }
 
-async fn patch(session: &str, operations: Value) -> SbiResponse {
+pub(crate) async fn patch(session: &str, operations: Value) -> SbiResponse {
     let request =
         SbiRequest::patch(session).with_body(operations.to_string(), "application/json-patch+json");
     send(request, NEF).await
@@ -339,7 +340,11 @@ async fn a_change_is_not_refused_for_a_tunnel_that_waits() {
             teid,
         };
         let nodes = [("a", waiting(9, 99)), ("b", waiting(2, 22))];
-        crate::n4mb_apply::store_tunnels(id, &nodes.map(|(n, t)| (n.to_string(), Some(t))));
+        crate::n4mb_apply::store_tunnels(
+            id,
+            "token",
+            &nodes.map(|(n, t)| (n.to_string(), AtNode::By(t))),
+        );
         let to_qos =
             json!([{ "op": "add", "path": "/mbsServInfo", "value": service(2, "5 Mbps") }]);
         let rsp = patch(&session, to_qos).await;
@@ -588,6 +593,51 @@ async fn a_changed_broadcast_session_is_updated_at_the_amf() {
             assert_eq!(updates[1].http.parts[0].data[..], transfer[..]);
         })
         .await;
+    })
+    .await;
+}
+
+/// #3115: what happens to a session while a PATCH waits for the MB-UPF stays: an SMF that
+/// starts and one that leaves, a tunnel, and the N4mb session.
+#[tokio::test]
+async fn a_change_keeps_what_happened_to_the_session_meanwhile_3115() {
+    with_mb_upf(|upf, _| async move {
+        let session = created("311501", "MULTICAST").await;
+        let stored = || mbsmf_self().read().unwrap().all_sessions()[0].clone();
+        let id = stored().id;
+        let (stays, leaves) = ("stays", "leaves");
+        let ctx = mbsmf_self();
+        ctx.read().unwrap().session_modify(id, |s| {
+            s.consumers.insert(leaves.to_string());
+        });
+        let seid = stored().n4mb_session.unwrap().remote_seid;
+        *upf.delay.lock().unwrap() = std::time::Duration::from_millis(200);
+        let to_qos =
+            json!([{ "op": "add", "path": "/mbsServInfo", "value": service(2, "5 Mbps") }]);
+        let meanwhile = async {
+            wait(|| !upf.modifications().is_empty()).await;
+            assert_eq!(stored().serv_info, None, "the PATCH still waits");
+            ctx.read().unwrap().session_modify(id, |s| {
+                s.consumers.insert(stays.to_string());
+                s.consumers.remove(leaves);
+            });
+            let tunnel = crate::n4mb_rules::Tunnel {
+                addr: [10, 0, 0, 2].into(),
+                teid: 22,
+            };
+            crate::n4mb_apply::store_tunnels(
+                id,
+                "token",
+                &[("node".to_string(), AtNode::By(tunnel))],
+            );
+        };
+        let (rsp, ()) = tokio::join!(patch(&session, to_qos), meanwhile);
+        assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);
+        let after = stored();
+        assert_eq!(after.serv_info, Some(service(2, "5 Mbps")));
+        assert_eq!(after.consumers, [stays.to_string()].into());
+        assert_eq!(after.ran_tunnels.len(), 1);
+        assert_eq!(after.n4mb_session.unwrap().remote_seid, seid);
     })
     .await;
 }
