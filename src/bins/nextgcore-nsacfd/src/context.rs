@@ -474,7 +474,7 @@ impl SliceQuota {
     }
 
     /// Put `limits` in force and forget what they do not count. Memberships stay.
-    fn configure(&mut self, max_ues: u64, max_pdu_sessions: u64, limits: AccessLimits) {
+    pub(crate) fn configure(&mut self, max_ues: u64, max_pdu_sessions: u64, limits: AccessLimits) {
         self.max_ues = max_ues;
         self.max_pdu_sessions = max_pdu_sessions;
         self.max_ues_3gpp = limits.max_ues_3gpp;

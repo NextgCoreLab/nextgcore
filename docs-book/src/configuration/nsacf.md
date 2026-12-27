@@ -71,7 +71,9 @@ These are the fields actually deserialized by the daemon (`#[derive(Deserialize)
 By default an NSACF has the role `independent`: its limits are its own, and it asks nobody. In the hierarchical architecture (TS 23.501 §5.15.11.1.2, TS 23.502 §4.2.11.2a and §4.2.11.4a) one NSACF is the `primary` of a slice and has the limit of the whole network. The others are `distributed`, one for each service area.
 
 - A distributed NSACF starts with nothing. It asks the primary at the first UE or PDU session, and again each time its share is used up. UEs below the share never wait.
-- The primary gives `grant_step` more, or what is left without `reserved_ues`. What it gave and what it counts itself is never more than the limit. A share stays where it was given, also when it is not used any more.
+- The primary gives `grant_step` more, or what is left without `reserved_ues`. What it gave and what it counts itself is never more than the limit.
+- When nothing is left and an NSACF needs more, the primary takes unused shares back (TS 23.502 §4.2.11.6). It asks the others for their numbers and lowers their limits, those with the most unused first. Each keeps at least half of what it does not use, unless that is a single UE. UEs and sessions that are in stay in. The primary uses what comes back for UEs of its own area too.
+- To take shares back the primary needs an NRF, also when the distributed NSACFs have a `primary_uri`: it finds them by their NF instance ID. An NSACF that does not answer keeps its share, with a warning, and is left alone for 30 seconds. When nothing came back, the primary looks again after 5 seconds at the earliest. The share of an NSACF that is taken out of service is not given to others.
 - When the primary has nothing left, or does not answer in one second, the limit counts as reached and the UE is refused. UEs that come meanwhile wait for the same request.
 - A primary NSACF can serve AMFs and SMFs of its own area too. It counts these UEs and sessions itself.
 - A UE that had the slice in another area is not refused when the share of the new area is used up and the primary has nothing more to give: the primary counts it itself, in the reserved part. The AMF has to say so with `ueRegInd`. The distributed NSACF keeps a note of the UE and passes its later requests on.
@@ -118,7 +120,9 @@ On the wire, a distributed NSACF sends the request of the UE to `/slices/ues` or
 
 A slice that is in the state file and no longer in the configuration has no role: the NSACF gives and asks no shares of it, and does not register it. What was given stays given, for the case that the slice comes back.
 
-Not there yet: our AMF does not send `ueRegInd`, the primary does not take unused shares back, and it reports only its own counts to the consumers of `Nnsacf_SliceEventExposure`. The admission modes for roaming are not supported.
+To take a share back, the primary subscribes at `/nnsacf-slice-ee/v1/subscriptions` for one immediate report, sends the new limit to `/slices/local-configs/update`, and asks for the numbers again: what came in meanwhile stays given. A distributed NSACF writes the new limit into its state file before it answers.
+
+Not there yet: our AMF does not send `ueRegInd`, and the primary reports only its own counts to the consumers of `Nnsacf_SliceEventExposure`. The admission modes for roaming are not supported.
 
 ### Parsed-but-inert / decorative YAML fields
 

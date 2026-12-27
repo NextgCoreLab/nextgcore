@@ -288,9 +288,10 @@ fn a_part_of_the_limit_is_not_given_3008() {
 fn an_old_answer_does_not_lower_the_limit_3008() {
     let ctx = primary(0, None);
     let own = slice(1, None);
-    assert!(ctx.take_share(&own, Counted::Ues, 0, 10).is_some());
-    assert!(ctx.take_share(&own, Counted::Ues, 0, 5).is_none());
     ctx.configure_role(&own, Role::Distributed, None, None);
+    let held = ctx.held(&own, Counted::Ues).unwrap();
+    assert!(ctx.take_share(&own, Counted::Ues, held, 10).is_some());
+    assert!(ctx.take_share(&own, Counted::Ues, held, 5).is_none());
     assert_eq!(ctx.held_share(&own, Counted::Ues), Some((own, 10)));
 }
 

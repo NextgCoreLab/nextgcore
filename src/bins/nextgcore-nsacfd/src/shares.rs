@@ -68,6 +68,8 @@ pub struct Shares {
     reserved: Option<u64>,
     /// Of a distributed one.
     pub at_primary: AtPrimary,
+    /// Of a distributed one: how often the primary replaced its limits since the start.
+    replaced: u64,
     ues: Ledger,
     pdu_sessions: Ledger,
 }
@@ -85,6 +87,13 @@ impl Shares {
         match counted {
             Counted::Ues => &self.ues,
             Counted::PduSessions => &self.pdu_sessions,
+        }
+    }
+
+    fn ledger_mut(&mut self, counted: Counted) -> &mut Ledger {
+        match counted {
+            Counted::Ues => &mut self.ues,
+            Counted::PduSessions => &mut self.pdu_sessions,
         }
     }
 
@@ -124,6 +133,7 @@ impl Shares {
             step: None,
             reserved: None,
             at_primary: AtPrimary::load(quota),
+            replaced: 0,
             ues: ledger("givenUes"),
             pdu_sessions: ledger("givenPduSessions"),
         }
@@ -144,6 +154,31 @@ impl SliceQuota {
             .saturating_sub(self.shares.given(counted))
     }
 
+    fn count(&self, counted: Counted) -> u64 {
+        match counted {
+            Counted::Ues => self.current_ues(),
+            Counted::PduSessions => self.current_pdu_sessions(),
+        }
+    }
+
+    /// What a primary NSACF does not give: its own entries, or more.
+    ///
+    /// "The Primary NSACF always reserves part of the global maximum number for its own use"
+    /// (TS 23.502 §4.2.11.2a NOTE 2): for UEs that move. Its own entries are in that part.
+    fn kept(&self, counted: Counted) -> u64 {
+        let reserved = match counted {
+            Counted::Ues => self.shares.reserved.unwrap_or(self.max_ues / 10),
+            Counted::PduSessions => 0,
+        };
+        self.count(counted).max(reserved)
+    }
+
+    /// How much a primary NSACF gives at once.
+    fn step(&self, counted: Counted) -> u64 {
+        let tenth = self.limit(counted).div_ceil(10);
+        self.shares.step.unwrap_or(tenth).clamp(1, MAX_STEP)
+    }
+
     /// The new share of `asker`, or `None` when there is no more for it.
     ///
     /// `held` is the limit that the asker has now, if it says so. When the ledger has more, the
@@ -154,36 +189,37 @@ impl SliceQuota {
         asker: (String, String),
         held: Option<u64>,
     ) -> Option<u64> {
-        let limit = self.limit(counted);
-        let count = match counted {
-            Counted::Ues => self.current_ues(),
-            Counted::PduSessions => self.current_pdu_sessions(),
-        };
-        // "The Primary NSACF always reserves part of the global maximum number for its own use"
-        // (TS 23.502 §4.2.11.2a NOTE 2): for UEs that move. Its own entries are in that part.
-        let reserved = match counted {
-            Counted::Ues => self.shares.reserved.unwrap_or(limit / 10),
-            Counted::PduSessions => 0,
-        };
-        let room = self.own_limit(counted).saturating_sub(count.max(reserved));
+        let room = self.own_limit(counted).saturating_sub(self.kept(counted));
         let share = self.shares.ledger(counted).get(&asker).copied();
         let share = share.unwrap_or_default();
         let held = held.unwrap_or(share);
         if held < share {
             return Some(share);
         }
-        let step = self.shares.step.unwrap_or(limit.div_ceil(10));
-        let wanted = held.saturating_add(step.clamp(1, MAX_STEP));
+        let wanted = held.saturating_add(self.step(counted));
         let new = wanted.min(share.saturating_add(room));
         if new > share {
-            let ledger = match counted {
-                Counted::Ues => &mut self.shares.ues,
-                Counted::PduSessions => &mut self.shares.pdu_sessions,
-            };
-            ledger.insert(asker, new);
+            self.shares.ledger_mut(counted).insert(asker, new);
         }
         (new > held).then_some(new)
     }
+}
+
+/// The limit of a distributed NSACF when it asks for more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub limit: u64,
+    replaced: u64,
+}
+
+/// An entry of the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Given {
+    /// The NF instance ID.
+    pub nf: String,
+    /// The S-NSSAI as that NSACF has it.
+    pub s_nssai: SNssai,
+    pub share: u64,
 }
 
 /// What a primary NSACF answers.
@@ -266,18 +302,30 @@ impl NsacfContext {
         self.with_quota(s_nssai, |quota| quota.shares.role() == Role::Primary) == Some(true)
     }
 
+    /// What this distributed NSACF has now of exactly `s_nssai`.
+    pub fn held(&self, s_nssai: &SNssai, counted: Counted) -> Option<Held> {
+        self.with_quota(s_nssai, |quota| {
+            let distributed = quota.shares.role() == Role::Distributed;
+            distributed.then(|| Held {
+                limit: quota.limit(counted),
+                replaced: quota.shares.replaced,
+            })
+        })?
+    }
+
     /// Put the share that the primary NSACF gave in force, in the place of `held`. `None` when
-    /// the limit is another one by now: then the answer is an old one.
+    /// the limit is another one by now, or was replaced: then the answer is an old one.
     pub fn take_share(
         &self,
         s_nssai: &SNssai,
         counted: Counted,
-        held: u64,
+        held: Held,
         share: u64,
     ) -> Option<Option<EacTransition>> {
         let threshold = self.eac_threshold();
         let taken = self.with_quota(s_nssai, |quota| {
-            if quota.limit(counted) != held {
+            // The primary may have taken back so much that the limit is that of before.
+            if quota.limit(counted) != held.limit || quota.shares.replaced != held.replaced {
                 return None;
             }
             match counted {
@@ -311,5 +359,83 @@ impl NsacfContext {
             }
         });
         answer.unwrap_or(Answer::NotPrimary)
+    }
+
+    /// Replace limits of a distributed NSACF, as its primary says. `None` when this is none for
+    /// exactly `s_nssai`.
+    pub fn replace_limits(
+        &self,
+        s_nssai: &SNssai,
+        replace: impl FnOnce(&mut SliceQuota),
+    ) -> Option<Option<EacTransition>> {
+        let threshold = self.eac_threshold();
+        let replaced = self.with_quota(s_nssai, |quota| {
+            if quota.s_nssai != *s_nssai || quota.shares.role() != Role::Distributed {
+                return None;
+            }
+            replace(quota);
+            quota.shares.replaced += 1;
+            Some(update_eac(quota, threshold))
+        });
+        self.state_changed();
+        replaced.flatten()
+    }
+
+    /// For a primary NSACF that has nothing left of `s_nssai`: its S-NSSAI, how much it needs
+    /// back, and the shares of all but `asker`. `None` when there are none.
+    pub fn shares_to_lower(
+        &self,
+        s_nssai: &SNssai,
+        counted: Counted,
+        asker: Option<&str>,
+    ) -> Option<(SNssai, u64, Vec<Given>)> {
+        let asker = asker.map(|nf| (nf.to_ascii_lowercase(), s_nssai.to_key()));
+        self.with_quota(s_nssai, |quota| {
+            if quota.shares.role() != Role::Primary {
+                return None;
+            }
+            let given = |((nf, slice), share): (&(String, String), &u64)| {
+                Some(Given {
+                    nf: nf.clone(),
+                    s_nssai: SNssai::from_path_segment(slice)?,
+                    share: *share,
+                })
+            };
+            let others = quota.shares.ledger(counted).iter();
+            let others = others.filter(|(key, share)| Some(*key) != asker.as_ref() && **share > 0);
+            let others: Vec<Given> = others.filter_map(given).collect();
+            // After a lower limit in the configuration more is given than there is.
+            let used = quota.shares.given(counted);
+            let used = used.saturating_add(quota.kept(counted));
+            let missing = used.saturating_sub(quota.limit(counted));
+            let needed = missing.saturating_add(quota.step(counted));
+            (!others.is_empty()).then(|| (quota.s_nssai.clone(), needed, others))
+        })?
+    }
+
+    /// Write into the ledger that an NSACF has `now` instead of what `given` says. `None` when
+    /// it got another share meanwhile.
+    pub fn lower_share(
+        &self,
+        s_nssai: &SNssai,
+        counted: Counted,
+        given: &Given,
+        now: u64,
+    ) -> Option<Option<EacTransition>> {
+        let threshold = self.eac_threshold();
+        let lowered = self.with_quota(s_nssai, |quota| {
+            let key = (given.nf.clone(), given.s_nssai.to_key());
+            let ledger = quota.shares.ledger_mut(counted);
+            if ledger.get(&key) != Some(&given.share) || now >= given.share {
+                return None;
+            }
+            match now {
+                0 => ledger.remove(&key),
+                _ => ledger.insert(key, now),
+            };
+            Some(update_eac(quota, threshold))
+        });
+        self.state_changed();
+        lowered.flatten()
     }
 }

@@ -43,6 +43,7 @@ mod callback_uri_tests;
 mod context;
 mod moved;
 mod primary;
+mod reclaim;
 mod registrations;
 mod shares;
 #[cfg(feature = "sla-observe")]
@@ -721,6 +722,7 @@ async fn main() -> Result<()> {
     match sbi.registration_host() {
         Ok(host) => {
             let (host, id) = (host.to_string(), nf_instance_id.clone());
+            let _ = reclaim::OWN_URI.set(reclaim::uri_of(sbi_scheme, &host, sbi_port));
             nextgcore_sbi::heartbeat::register_or_retry(
                 "NSACF",
                 Default::default(),
@@ -1578,7 +1580,9 @@ async fn handle_ue_ac_update(request: &SbiRequest) -> SbiResponse {
             match (op.update_flag.as_str(), &mut requested) {
                 // Of a distributed NSACF (#3008).
                 ("INCREASE", Some(requested)) => {
-                    let raised = requested.increase_for(s_nssai, op.local_max_number.as_ref(), ue);
+                    let raised = requested
+                        .increase_for(s_nssai, op.local_max_number.as_ref(), ue)
+                        .await;
                     if let Err(reason) = raised {
                         failures.push(AcFailure::new(&info.supi, s_nssai, reason, None));
                     }
@@ -1764,7 +1768,9 @@ async fn handle_pdu_ac_update(request: &SbiRequest) -> SbiResponse {
             match (op.update_flag.as_str(), &mut requested) {
                 // Of a distributed NSACF (#3008).
                 ("INCREASE", Some(requested)) => {
-                    let raised = requested.increase(s_nssai, op.local_max_number.as_ref());
+                    let raised = requested
+                        .increase(s_nssai, op.local_max_number.as_ref())
+                        .await;
                     if let Err(reason) = raised {
                         failures.push(AcFailure::new(
                             &info.supi,
@@ -2211,6 +2217,10 @@ async fn handle_local_configs_update(request: &SbiRequest) -> SbiResponse {
         );
     };
 
+    if let Some(answer) = replace_share(&s_nssai, &data).await {
+        return answer;
+    }
+
     // `maxUesNumber` / `maxPdusNumber` are OPTIONAL. When omitted for a slice
     // that already has a quota, its current ceiling is KEPT rather than reset to
     // a default -- an ACUpdateData that names only `maxPdusNumber` must not
@@ -2263,6 +2273,42 @@ async fn handle_local_configs_update(request: &SbiRequest) -> SbiResponse {
             Some("INTERNAL_ERROR"),
         ),
     }
+}
+
+/// [`handle_local_configs_update`] for a distributed NSACF (#3008, TS 23.502 §4.2.11.6); `None`
+/// when this is none for the slice. The primary gives what it takes back to another NSACF, so the
+/// new limit is in the state file before the answer.
+async fn replace_share(s_nssai: &SNssai, data: &serde_json::Value) -> Option<SbiResponse> {
+    let number = |member: &str| data.get(member).and_then(|v| v.as_u64());
+    let replace = |quota: &mut SliceQuota| {
+        let limits = parse_access_limits_or_keep(data, Some(quota));
+        let max_ues = number("maxUesNumber").unwrap_or(quota.max_ues);
+        let max_pdu = number("maxPdusNumber").unwrap_or(quota.max_pdu_sessions);
+        quota.configure(max_ues, max_pdu, limits);
+        (max_ues, max_pdu)
+    };
+    let mut now = (0, 0);
+    let eac = with_nsacf_context(|c| c.replace_limits(s_nssai, |q| now = replace(q))).flatten()?;
+    if let Some(eac) = eac {
+        spawn_eac_notifications(eac);
+    }
+    spawn_event_reports(s_nssai);
+    log::info!(
+        "The primary NSACF set the share of S-NSSAI[{}] to {} UE(s) and {} PDU session(s)",
+        s_nssai.to_key(),
+        now.0,
+        now.1
+    );
+    let save = || with_nsacf_context(|c| c.save_state()).unwrap_or(false);
+    if tokio::task::spawn_blocking(save).await.unwrap_or(false) {
+        return Some(SbiResponse::with_status(204));
+    }
+    Some(problem_details(
+        500,
+        "Internal Server Error",
+        "The state file cannot be written",
+        Some("SYSTEM_FAILURE"),
+    ))
 }
 
 /// POST /nnsacf-nsac/v1/slices/roaming-quotas/query  (TS 29.536 §6.1.3.5)
@@ -3196,7 +3242,8 @@ fn build_nsacf_nf_profile(
                 // #96: AF and DCCF added. TS 29.536 §5.3.2.2.2 names both among the
                 // legitimate Slice-EE consumers, and omitting them meant the NRF would
                 // not issue either a token scoped to this service.
-                "allowedNfTypes": ["NEF", "NWDAF", "AF", "DCCF", "SCP"]
+                // And a primary NSACF, for the numbers of this one (TS 29.536 §5.3.2.2.1).
+                "allowedNfTypes": ["NEF", "NWDAF", "AF", "DCCF", "SCP", "NSACF"]
             }],
             // The NF-level list is the UNION over the services: a consumer type barred
             // here can never reach any of them.
