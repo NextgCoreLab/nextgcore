@@ -1596,6 +1596,31 @@ impl LocationChange {
 }
 
 impl EventSubscription {
+    /// Whether `restored` is this subscription again: of the same consumer, about the same UEs,
+    /// and with the same callback. The SUPI of a GPSI or PEI can be found out since.
+    fn is_restored_as(&self, restored: &Self) -> bool {
+        let same_supi = match (&self.supi, &restored.supi) {
+            (Some(one), Some(other)) => one == other,
+            _ => self.gpsi.is_some() || self.pei.is_some() || self.supi == restored.supi,
+        };
+        self.owner == restored.owner
+            && self.notify_uri == restored.notify_uri
+            && self.notify_correlation_id == restored.notify_correlation_id
+            && same_supi
+            && (&self.gpsi, &self.pei) == (&restored.gpsi, &restored.pei)
+            && (&self.group_id, self.any_ue) == (&restored.group_id, restored.any_ue)
+    }
+
+    /// Whether the events and the way of reporting are those of `other`. The expiry is not
+    /// compared.
+    fn asks_the_same(&self, other: &Self) -> bool {
+        self.events == other.events
+            && (self.one_time, self.rep_period, self.max_reports)
+                == (other.one_time, other.rep_period, other.max_reports)
+            && self.subs_change_notify_uri == other.subs_change_notify_uri
+            && self.subs_change_notify_correlation_id == other.subs_change_notify_correlation_id
+    }
+
     /// The types of the events that are in only one of `before` and this event list.
     fn changed_event_types(&self, before: &[serde_json::Value]) -> Vec<String> {
         let gone = before.iter().filter(|e| !self.events.contains(e));
@@ -3459,6 +3484,35 @@ impl AmfContext {
         } else {
             false
         }
+    }
+
+    /// `sub` is that of a subscribe with `udrRestartInd` (#3628, TS 29.518 §5.3.2.2.2): its
+    /// consumer lost what it knew of its subscriptions, and may have it here already. The
+    /// stored one, if it asks for the same, with the expiry of `sub`. Any other one of the
+    /// consumer about the same UEs with the same callback is what `sub` replaces: those are
+    /// removed, and their IDs are the second value.
+    pub(crate) fn event_subscription_of_restored(
+        &self,
+        sub: &EventSubscription,
+    ) -> (Option<EventSubscription>, Vec<String>) {
+        let mut subs = self
+            .event_subscriptions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let of_it = subs.values().filter(|s| s.is_restored_as(sub));
+        let mut ids: Vec<String> = of_it.map(|s| s.subscription_id.clone()).collect();
+        let same = |id: &String| subs.get(id).is_some_and(|s| s.asks_the_same(sub));
+        let kept = ids.iter().position(same).map(|at| ids.swap_remove(at));
+        for id in &ids {
+            subs.remove(id);
+        }
+        let kept = kept.and_then(|id| subs.get_mut(&id));
+        let kept = kept.map(|kept| {
+            kept.expiry = sub.expiry;
+            kept.clone()
+        });
+        self.event_subscriptions_changed();
+        (kept, ids)
     }
 
     /// #1726 review M1: store a subscription taken over from a transferred UE

@@ -9,6 +9,9 @@
 //! The UDM refuses a registration when another AMF registered the UE later. That can be wrong,
 //! as the UDM may have lost what it needs to know which one is later. So the UE is kept here,
 //! and is registered as an active one as soon as it is active here.
+//!
+//! The SMFs of a UE that was restored are told of it (TS 23.527 §6.7.4, #3628): the same UE may
+//! wait there, and has its turn then.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -79,6 +82,8 @@ pub struct UdmRestoration {
     rounds: std::sync::atomic::AtomicU64,
     /// Those that are registered at another AMF, as far as the UDM knows.
     outdated: Mutex<HashSet<String>>,
+    /// Those that were restored, and whose SMFs are to be told of it.
+    restored: Mutex<HashSet<String>>,
     /// The searches for UDMs, few for all the UEs together.
     searches: SearchAgain,
     /// When the UDMs were last searched because one did not answer.
@@ -291,6 +296,7 @@ impl UdmRestoration {
             owed: Mutex::default(),
             rounds: Default::default(),
             outdated: Mutex::default(),
+            restored: Mutex::default(),
             searches: SearchAgain::new(),
             renewed: Default::default(),
         })
@@ -661,6 +667,9 @@ impl Restore<String> for Work {
             configured: self.udm.clone(),
         };
         let outcome = self.of.restore(&self.store, &udm, &supi).await;
+        if outcome == Outcome::Done {
+            lock(&self.of.restored).insert(supi);
+        }
         if matches!((&outcome, &udm.at), (Outcome::Busy(_), Place::Nf(_))) {
             self.of.renew_the_udms().await;
         }
@@ -737,7 +746,41 @@ async fn restore_subscription(store: &UeStore, udm: &Udm, supi: &str, owed: &Owe
 }
 
 impl NgapServer {
-    /// Once a second: [`UdmRestoration::register_the_active`].
+    /// Tell the SMFs of the UEs that were restored since the last call. One that cannot be told
+    /// restores the UE in its own run.
+    fn tell_the_smfs_of_the_restored(&self) {
+        let restored = std::mem::take(&mut *lock(&self.udm_restoration.restored));
+        if restored.is_empty() {
+            return;
+        }
+        let found = self.ue_auth_state.read_matching(|ue| {
+            let supi = ue.amf_ue.supi.as_ref()?;
+            (restored.contains(supi) && !ue.is_provisional()).then_some(())
+        });
+        let ues: HashSet<u64> = found.into_iter().map(|(record, ())| record).collect();
+        // One pass over the sessions of all UEs, not one for each UE.
+        for (session, smf) in &self.sm_context_smfs {
+            if !smf.amf_resynched || !ues.contains(&session.0) {
+                continue;
+            }
+            let Some(sm_ref) = self.sm_context_refs.get(session).cloned() else {
+                continue;
+            };
+            let smf = smf.clone();
+            self.sbi_offload.spawn(async move {
+                let at = smf.dial().await;
+                if let Err(e) = crate::sbi_path::call_smf_amf_resynched(&at, &sm_ref).await {
+                    log::debug!(
+                        "SM context {sm_ref}: its SMF does not know of the restored UE: {e}"
+                    );
+                }
+                None
+            });
+        }
+    }
+
+    /// Once a second: [`UdmRestoration::register_the_active`], and
+    /// [`Self::tell_the_smfs_of_the_restored`].
     pub(super) fn register_active_ues_at_the_udm(&mut self) {
         if self.udm_restoration_looked.elapsed() < Duration::from_secs(1) {
             return;
@@ -746,5 +789,6 @@ impl NgapServer {
         let udm = self.pinned_udm();
         self.udm_restoration
             .register_the_active(&self.ue_auth_state, udm);
+        self.tell_the_smfs_of_the_restored();
     }
 }

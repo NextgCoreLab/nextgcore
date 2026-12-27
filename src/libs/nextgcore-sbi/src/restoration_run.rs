@@ -205,6 +205,8 @@ struct Tries {
     /// The last UDM that the SCP named as one that could not serve it, or the SCP when it named
     /// none then. `None` again after an outcome other than [`Outcome::Busy`].
     behind_the_scp: Option<Place>,
+    /// It goes before the others the next time that it is sorted.
+    first: bool,
 }
 
 /// The UEs that the same places serve, in the order of their turn.
@@ -259,6 +261,8 @@ struct State<K> {
     sent: HashSet<K>,
     again: HashSet<K>,
     running: bool,
+    /// The random start of the run is not reached: only those of [`Run::first`] have a turn.
+    held: bool,
     /// When all has to be done.
     until: Option<Instant>,
     late_told: bool,
@@ -280,6 +284,7 @@ impl<K> Default for State<K> {
             sent: HashSet::new(),
             again: HashSet::new(),
             running: false,
+            held: false,
             until: None,
             late_told: false,
             pause_told_at: None,
@@ -391,6 +396,7 @@ impl<K: Clone + Eq + Hash> State<K> {
             tries.no_udm = None;
         }
         let unanswered = tries.unanswered;
+        let first = std::mem::take(&mut tries.first);
         if places.is_empty() && !self.pauses.contains_key(&None) {
             self.pause(None, None);
         }
@@ -405,10 +411,20 @@ impl<K: Clone + Eq + Hash> State<K> {
                 self.lanes.len() - 1
             }
         };
-        match unanswered {
-            true => self.lanes[at].unanswered.push_back(key),
-            false => self.lanes[at].new.push_back(key),
+        match (first, unanswered) {
+            (true, _) => self.lanes[at].new.push_front(key),
+            (_, true) => self.lanes[at].unanswered.push_back(key),
+            _ => self.lanes[at].new.push_back(key),
         }
+    }
+
+    /// The next UE whose places are to be found.
+    fn next_to_sort(&mut self) -> Option<K> {
+        let next = self.unsorted.front()?;
+        if self.held && !self.open.get(next).is_some_and(|tries| tries.first) {
+            return None;
+        }
+        self.unsorted.pop_front()
     }
 
     /// The next UE to send. Without a `free` slot only one that shows whether a place answers
@@ -747,6 +763,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Run<K> {
             return;
         }
         state.running = true;
+        state.held = true;
         let random = match state.open.len() {
             1 => 0.0,
             _ => rand::random::<f64>(),
@@ -757,13 +774,68 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Run<K> {
         let run = self.clone();
         let start = Instant::now() + within.mul_f64(random);
         tokio::spawn(async move {
-            tokio::time::sleep_until(start).await;
             let work = Arc::new(work);
+            let begin = async {
+                tokio::time::sleep_until(start).await;
+                run.state().held = false;
+                run.to_sort.notify_one();
+                std::future::pending::<()>().await;
+            };
             tokio::select! {
+                () = begin => {}
                 () = run.sort_out(&*work) => {}
                 () = run.work_off(&work) => {}
             }
         });
+    }
+
+    /// Restore those of `keys` that wait before the others, and without the random start of the
+    /// run. The pace is kept, and so is the pause of a UDM that does not answer. A key that does
+    /// not wait is ignored. Whether one waits.
+    pub fn first(&self, keys: &HashSet<K>) -> bool {
+        let mut state = self.state();
+        let mut found = false;
+        for key in keys {
+            // One that is under way has its turn.
+            if state.sent.contains(key) {
+                continue;
+            }
+            if let Some(tries) = state.open.get_mut(key) {
+                tries.first = true;
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+        // One whose places are being found is in none of these, and keeps its mark.
+        let State {
+            unsorted,
+            lanes,
+            refused,
+            open,
+            sent,
+            ..
+        } = &mut *state;
+        let mut taken = Vec::new();
+        let mut stays = |key: &K| {
+            let goes = keys.contains(key) && open.contains_key(key) && !sent.contains(key);
+            if goes {
+                taken.push(key.clone());
+            }
+            !goes
+        };
+        unsorted.retain(&mut stays);
+        refused.retain(&mut stays);
+        for lane in lanes.iter_mut() {
+            lane.new.retain(&mut stays);
+            lane.unanswered.retain(&mut stays);
+        }
+        for key in taken {
+            unsorted.push_front(key);
+        }
+        self.to_sort.notify_one();
+        true
     }
 
     /// Finds the places of the UEs, without the pace of the requests: a UE whose UDM is down
@@ -771,7 +843,7 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Run<K> {
     async fn sort_out(&self, work: &impl Restore<K>) {
         let mut sorted = 0_u32;
         loop {
-            let key = self.state().unsorted.pop_front();
+            let key = self.state().next_to_sort();
             let Some(key) = key else {
                 self.to_send.notify_one();
                 self.to_sort.notified().await;

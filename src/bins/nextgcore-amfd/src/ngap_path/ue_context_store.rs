@@ -145,6 +145,9 @@ pub struct StoredSession {
     /// SMF gave none, or written before.
     #[serde(default)]
     pub smf_binding: Option<String>,
+    /// #3628: the SMF has the AMF-RESYNCHED feature; false when written before.
+    #[serde(default)]
+    pub smf_amf_resynched: bool,
     pub s_nssai: SNssai,
     pub dnn: Option<String>,
     /// The nonce of the session's `smContextStatusUri` token (#1518); absent for a
@@ -830,6 +833,7 @@ impl NgapServer {
                 smf_shared: smf.is_some_and(|s| s.shared),
                 smf_api_root: smf.and_then(|s| s.api_root.clone()),
                 smf_binding: smf.and_then(|s| s.binding.clone()),
+                smf_amf_resynched: smf.is_some_and(|s| s.amf_resynched),
                 s_nssai: sess.as_ref().map(|s| s.s_nssai.clone()).unwrap_or_default(),
                 status_nonce: sess
                     .as_ref()
@@ -1176,6 +1180,7 @@ impl NgapServer {
                         shared: s.smf_shared,
                         api_root: s.smf_api_root.clone(),
                         binding: s.smf_binding.clone(),
+                        amf_resynched: s.smf_amf_resynched,
                     },
                 );
             }
