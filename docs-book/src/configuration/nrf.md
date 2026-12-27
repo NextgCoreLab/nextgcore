@@ -123,11 +123,6 @@ NFRegister and NFUpdate are held to these limits. TS 29.510 has none: the values
 
 A refused request leaves the stored profile as it was. A profile from a state file that is already over a limit keeps its heartbeats and can be made smaller, but not larger.
 
-## Update of an NF profile
-
-- The answers to NFRegister, NFUpdate and the GET of a profile have an `ETag` (TS 29.510 §6.1.2.2.4). An NFUpdate with that tag in `If-Match` is refused with 412 when the profile is another one by now; without the header it is applied to whatever is stored. The answer to a heartbeat has no tag, also when its load made the profile another one, so a 412 can follow; read the profile again then.
-- An operation on an attribute the profile does not have is answered 409, a malformed patch 400 `INVALID_MSG_FORMAT`.
-
 ### Limits of the status notifications
 
 Each subscription has a queue of its own while a notification waits or is being sent. The
@@ -144,6 +139,11 @@ specification sets no limits; these are ours and are not configurable.
 The subscribers told of one change share one text, which counts once. A request being sent holds two
 copies of it, so all notifications together take at most about 50 MiB: 32 MiB of texts, 16 MiB of
 copies, and the queues. `nrf_status_notifications_dropped_total` counts what a subscriber did not get.
+
+## Update of an NF profile
+
+- The answers to NFRegister, NFUpdate and the GET of a profile have an `ETag` (TS 29.510 §6.1.2.2.4). An NFUpdate with that tag in `If-Match` is refused with 412 when the profile is another one by now; without the header it is applied to whatever is stored. The answer to a heartbeat has no tag, also when its load made the profile another one, so a 412 can follow; read the profile again then.
+- An operation on an attribute the profile does not have is answered 409, a malformed patch 400 `INVALID_MSG_FORMAT`.
 
 ## Parsed-but-inert / non-YAML settings
 
