@@ -1359,6 +1359,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         ue_ipv6: None,
                         router: None,
                         ethernet: None,
+                        framed_routes: Default::default(),
                         dnn: dnn.clone(),
                         qfi: default_bearer.ebi,
                         five_qi: default_bearer.qos.index,

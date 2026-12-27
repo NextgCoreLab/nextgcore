@@ -355,6 +355,16 @@ pub fn parse_cause(body: &[u8]) -> Option<u8> {
     find_ie(body, 19).and_then(|v| v.first().copied())
 }
 
+/// The rejection with `cause` that `body` is.
+pub fn rejection(cause: u8, body: &[u8]) -> PfcpRequestError {
+    let offending = find_ie(body, crate::n4_build::pfcp_ie::OFFENDING_IE);
+    let offending = offending.and_then(|v| v.first_chunk());
+    PfcpRequestError::Rejected {
+        cause,
+        offending_ie: offending.map(|v| u16::from_be_bytes(*v)),
+    }
+}
+
 /// Scan a flat TLV body for the first IE of the given type.
 pub fn find_ie(body: &[u8], ie_type: u16) -> Option<&[u8]> {
     let mut off = 0usize;
@@ -381,6 +391,7 @@ pub mod pfcp_cause {
     pub const SESSION_CONTEXT_NOT_FOUND: u8 = 65;
     pub const MANDATORY_IE_MISSING: u8 = 66;
     pub const NO_ESTABLISHED_PFCP_ASSOCIATION: u8 = 72;
+    pub const RULE_CREATION_MODIFICATION_FAILURE: u8 = 73;
 }
 
 /// Human-readable PFCP cause name for error reporting
@@ -406,8 +417,12 @@ pub fn cause_name(cause: u8) -> &'static str {
 pub enum PfcpRequestError {
     /// No response after N1 retransmissions — peer unreachable
     Timeout { attempts: u32 },
-    /// Peer answered with a non-accepted cause
-    Rejected { cause: u8 },
+    /// Peer answered with a non-accepted cause, and maybe the type of the IE that it is about
+    /// (Offending IE, TS 29.244 §8.2.22)
+    Rejected {
+        cause: u8,
+        offending_ie: Option<u16>,
+    },
     /// Local I/O or state error
     Local(String),
     /// No PFCP association established with the peer
@@ -420,7 +435,7 @@ impl std::fmt::Display for PfcpRequestError {
             Self::Timeout { attempts } => {
                 write!(f, "no PFCP response after {attempts} attempts")
             }
-            Self::Rejected { cause } => {
+            Self::Rejected { cause, .. } => {
                 write!(
                     f,
                     "PFCP request rejected: cause {cause} ({})",
@@ -1139,6 +1154,23 @@ pub async fn select_ethernet_upf(from_pool: bool) -> Option<Arc<PfcpClient>> {
     select_upf_from(&able).await
 }
 
+/// The UPF for a new session with framed routes (#3563), if it can have one: it announces
+/// FRRT (TS 29.244 §8.2.25). Chosen as in [`select_ethernet_upf`].
+pub async fn select_framed_upf(from_pool: bool) -> Option<Arc<PfcpClient>> {
+    let pool = global_pool();
+    if !from_pool || pool.len() <= 1 {
+        let upf = select_upf().await?;
+        return upf.takes_framed_routes().await.then_some(upf);
+    }
+    let mut able = Vec::new();
+    for upf in pool {
+        if upf.takes_framed_routes().await {
+            able.push(upf);
+        }
+    }
+    select_upf_from(&able).await
+}
+
 /// Whether a NEW session has a UPF to go to: the N4 association [`select_upf`] would
 /// use is up (#1112). The same choice as `select_upf`: the default client unless the
 /// `compute-aware-upf` feature picks from a pool of several, where any associated
@@ -1684,6 +1716,10 @@ impl PfcpClient {
     /// delivers a Session Report as that UPF's: one from a UPF that is not associated
     /// is refused with cause 72 (#1509, TS 29.244 §5.8.3).
     #[cfg(test)]
+    pub(crate) async fn set_features_for_test(&self, features: UpFunctionFeatures) {
+        self.assoc.write().await.up_function_features = Some(features);
+    }
+
     pub(crate) async fn associated_for_test(socket: Arc<UdpSocket>, peer: SocketAddr) -> Arc<Self> {
         let client = Arc::new(Self::new(socket, peer, [127, 0, 0, 1]));
         client.set_assoc_state_for_test(true, None, None).await;
@@ -2582,6 +2618,7 @@ impl PfcpClient {
         if resp.cause != nextgcore_pfcp::types::PfcpCause::RequestAccepted {
             return Err(PfcpRequestError::Rejected {
                 cause: resp.cause as u8,
+                offending_ie: None,
             });
         }
 
@@ -2718,10 +2755,18 @@ impl PfcpClient {
                     crate::n4_release::sessions_lost(self, "association released");
                     Ok(())
                 }
-                Some(cause) => Err(PfcpRequestError::Rejected { cause }),
+                Some(cause) => Err(PfcpRequestError::Rejected {
+                    cause,
+                    offending_ie: None,
+                }),
             },
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn takes_framed_routes(&self) -> bool {
+        let features = self.association().await.up_function_features;
+        features.is_some_and(|f| f.frrt)
     }
 
     /// Send one Heartbeat Request and validate the response (TS 29.244
@@ -3393,6 +3438,8 @@ pub(crate) mod stand_in {
         /// cause 64, accepting the others (#751).
         reject_modification: Arc<std::sync::atomic::AtomicU64>,
         refuse_establishments: Arc<std::sync::atomic::AtomicU8>,
+        /// #3563: the Offending IE of the refusal of a request with a framed route; 0 for none.
+        refuse_framed_routes: Arc<std::sync::atomic::AtomicU16>,
         /// Bodies of the Session Modification Requests this stand-in received, in
         /// order (#321).
         ///
@@ -3499,6 +3546,13 @@ pub(crate) mod stand_in {
         pub(crate) fn refuse_establishments(&self, cause: u8) {
             self.refuse_establishments
                 .store(cause, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Refuse each Session Establishment that has a framed route, with cause 73 and the
+        /// Offending IE `ie` (#3563); 0 for none.
+        pub(crate) fn refuse_framed_routes(&self, ie: u16) {
+            self.refuse_framed_routes
+                .store(ie, std::sync::atomic::Ordering::SeqCst);
         }
 
         /// Reject the `n`th Session Modification from now with cause 64 (#751).
@@ -3728,6 +3782,8 @@ pub(crate) mod stand_in {
         let reject_nth = reject_modification.clone();
         let refuse_establishments = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let refusals = refuse_establishments.clone();
+        let refuse_framed_routes = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let offending = refuse_framed_routes.clone();
         tokio::spawn(async move {
             let rts = 0x5EED_0289_u32;
             let mut buf = vec![0u8; 8192];
@@ -3803,6 +3859,15 @@ pub(crate) mod stand_in {
                         let refusals = refusals.load(std::sync::atomic::Ordering::SeqCst);
                         if refusals != 0 {
                             body = tlv(19, &[refusals]);
+                        }
+                        let has_a_route = |pdr: &&[u8]| {
+                            let pdi = find_ie(pdr, 2).unwrap_or_default();
+                            find_ie(pdi, 153).or(find_ie(pdi, 155)).is_some()
+                        };
+                        let offending = offending.load(std::sync::atomic::Ordering::SeqCst);
+                        let request = &buf[h.body_offset..len];
+                        if offending != 0 && create_pdrs(request).iter().any(has_a_route) {
+                            body = [tlv(19, &[73]), tlv(40, &offending.to_be_bytes())].concat();
                         }
                         // #2668: the PDR from the SMF has an F-TEID of its own.
                         for pdr in create_pdrs(&buf[h.body_offset..len]) {
@@ -3959,6 +4024,7 @@ pub(crate) mod stand_in {
             ignore_choose_id,
             reject_modification,
             refuse_establishments,
+            refuse_framed_routes,
             modification_bodies,
             establishment_bodies,
             _n4_guard: n4_guard,
@@ -5593,7 +5659,7 @@ mod tests {
         });
 
         match client.associate().await {
-            Err(PfcpRequestError::Rejected { cause }) => {
+            Err(PfcpRequestError::Rejected { cause, .. }) => {
                 assert_eq!(
                     cause,
                     nextgcore_pfcp::types::PfcpCause::NoResourcesAvailable as u8

@@ -326,9 +326,10 @@ sub pfcp {
     return pack('CCn', defined $seid ? 0x21 : 0x20, $type, length $rest) . $rest;
 }
 # A UPF: `deaf` drops every request, `drop` those of its types, and `mute` handles those of its
-# types without an answer. It `refuse_new` sessions with that cause, and `frames` says that it forwards
+# types without an answer. It `refuse_new` sessions with that cause, those with a framed route if it
+# `has_route`, and `frames` says that it forwards
 # those of Ethernet (MACD). {session}{UP SEID} = { cp, ue, prefix, qer => {ID => {gate, mbr}}, far => {ID => {action, peer, to}},
-# far_of => {PDR ID => FAR ID} }.
+# far_of => {PDR ID => FAR ID}, routes => {PDR ID => [the texts]} }.
 my %upf;
 my ($next_seid, $next_teid, $next_seq) = (0x5000, 0x100, 1);
 sub upf { my ($name, $address) = @_;
@@ -383,6 +384,7 @@ sub rules { # the state of a session after a request's IEs
             $s->{ue} = inet_ntoa(substr $ue, 1, 4) if $v4;
             $s->{prefix} = unpack 'H16', substr $ue, $v4 ? 5 : 1 if ord($ue) & 1;
         }
+        $s->{routes}{ unpack 'n', $p->{56}[0] } = [@{ $pdi->{153} || [] }, @{ $pdi->{155} || [] }];
         $s->{far_of}{ unpack 'n', $p->{56}[0] } = unpack 'N', $p->{108}[0] if $p->{108};
         $s->{f_teid}{ unpack 'n', $p->{56}[0] } = unpack 'H*', $pdi->{21}[0] if $pdi->{21};
         $s->{pdr}{ unpack 'n', $p->{56}[0] } = $p->{109} ? [map { unpack 'N', $_ } @{ $p->{109} }] : [];
@@ -422,6 +424,9 @@ sub on_pfcp {
     elsif ($type == 9) { $u->{session} = {}; $body = $node . ie(19, "\1") }
     elsif ($type == 50 && $u->{refuse_new}) {
         ($to, $body) = (unpack('xQ>', $ie->{57}[0]), $node . ie(19, pack 'C', $u->{refuse_new}));
+    }
+    elsif ($type == 50 && $u->{has_route} && grep { ies(ies($_)->{2}[0])->{153} } @{ $ie->{1} || [] }) {
+        ($to, $body) = (unpack('xQ>', $ie->{57}[0]), $node . ie(19, pack 'C', 73) . ie(40, pack 'n', 153));
     }
     elsif ($type == 50) {
         my $up = ++$next_seid;
@@ -797,7 +802,7 @@ sub dnn { my ($type, $up, $down) = @_;
 sub with_udm { return (SMF_UDM => 1, UDM_SBI_ADDR => '127.0.0.1', UDM_SBI_PORT => $role{udm}{port}) }
 sub sdm_changes { # the UDM tells that the subscription of a UE has changed
     my ($s) = @_;
-    my ($r) = grep { $_->{method} eq 'POST' && $_->{json}{monitoredResourceUris}[0] =~ /dnn=$s->{dnn}\b/ } seen('udm', qr{/\Q@{[imsi($s->{ue})]}\E/sdm-subscriptions$});
+    my ($r) = grep { $_->{method} eq 'POST' && index($_->{json}{callbackReference}, "/$s->{ref}/") > 0 } seen('udm', qr{/sdm-subscriptions$});
     return ask('POST', $r->{json}{callbackReference}, { notifyItems => [{ resourceId => $r->{json}{monitoredResourceUris}[0],
         changes => [{ op => 'REPLACE', path => '/', newValue => {} }] }] });
 }
@@ -837,9 +842,7 @@ sub case_admission {
     sdm_changes($b);
     run(3);
     my @commands = sort map { nas(n1_of($_)) } to_ue(1, $since);
-    for ($a, $b) { ran_sends($_->{ref}, 'PDU_RES_REL_RSP', "\0"); ue_sends($_->{ref}, $_->{psi}, 0, 0xD4) }
-    run(2);
-    show(barred => $told->{status}, commands => join(',', @commands), upf => at_upf(), create => outcome(answer(create(1, 8))));
+    show(barred => $told->{status}, commands => join(',', @commands) || 'none', upf => at_upf(), create => outcome(answer(create(1, 8))));
     $more = {};
     show(unbarred => outcome(answer(create(1, 8))));
 }
@@ -1881,6 +1884,50 @@ sub case_ethernet {
     run(1);
     (undef, @answer) = $asks->(5);
     show(upf => 'no_frames', @answer);
+}
+
+# Framed routes in the subscription, at a UPF that takes them and at the PCF.
+sub case_framed_routes {
+    my $u = $upf{psa};
+    $u->{features} = "\x10\x20\0\0\0\0";
+    my ($net, $other) = ('203.0.113.0/24', '198.51.100.0/24');
+    my $sm;
+    my $subscribed = sub { $sm = { internet => { %{ dnn('IPV4', 50, 100) }, ipv4FrameRouteList => [map { +{ ipv4Mask => $_ } } @_] } } };
+    role(udm => udm(\$sm));
+    my $asks = sub { my ($ue, $psi) = @_; # the session, and the routes of it at the UPF and the PCF
+        my $since = now;
+        my $c = answer(create($ue, $psi));
+        my ($n4) = sort { $b->{up} <=> $a->{up} } values %{ $u->{session} };
+        my ($policy) = map { $_->{json} } seen('pcf', qr{/sm-policies$}, $since);
+        my $pdr = sub { join('+', map { s/ .*//r } @{ $n4->{routes}{ $_[0] } || [] }) || 'none' };
+        return ({ ue => $ue, psi => $psi, dnn => 'internet', ref => reference($c), n4 => $n4 }, answer => outcome($c),
+            uplink => $pdr->(1), downlink => $pdr->(2), pcf => join('+', @{ $policy->{ipv4FrameRouteList} || [] }) || 'none');
+    };
+    my $ended = sub { my ($s, $since) = @_; # the UPF's session, and what the UE hears
+        run(10, sub { !$s->{n4} || (!$u->{session}{ $s->{n4}{up} } && to_ue($s->{ue}, $since)) });
+        my ($m) = to_ue($s->{ue}, $since);
+        my $n1 = $m && n1_of($m);
+        return (n1 => nas($n1), cause => $n1 ? unpack('x4C', $n1) : 'none', upf => $s->{n4} && $u->{session}{ $s->{n4}{up} } ? 'yes' : 'no');
+    };
+    start("  session:\n    - {subnet: 10.45.0.0/16, dnn: internet}\n    - {subnet: 10.46.0.0/16, dnn: ims}\n", with_udm());
+    my $left = sub { metric("smf_framed_routes_not_applied_total{reason=\"$_[0]\"}") };
+    $subscribed->($net, '10.46.7.0/24');
+    my ($first, @answer) = $asks->(1, 5);
+    show(@answer, of_a_pool => $left->('pool'));
+    $subscribed->($net);
+    (undef, @answer) = $asks->(2, 5);
+    show(other_ue => 1, @answer, taken => $left->('taken'));
+    my $since = now;
+    (my $second, @answer) = $asks->(1, 6);
+    show(second => 1, @answer);
+    show(older => 1, $ended->($first, $since));
+    $subscribed->($other);
+    $since = now;
+    my $told = sdm_changes($second);
+    show(changed => $told->{status}, $ended->($second, $since));
+    $u->{has_route} = 1;
+    (undef, @answer) = $asks->(3, 5);
+    show(refused => 1, @answer, left => $left->('refused'));
 }
 
 # The stand-ins against each other, without an SMF, for test-scenario.sh.

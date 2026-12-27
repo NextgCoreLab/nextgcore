@@ -400,7 +400,7 @@ async fn a_session_with_ipv6_gets_a_upf_that_has_the_tunnel_2668() {
     let _config = Configured::new(POOLS, BOTH);
     let tunnel = tunnel_to(&upfs[0], false).await;
     let chosen = || async {
-        let from = |pool| upf_with_tunnel(&tunnel, pool);
+        let from = |pool| upf_with_tunnel(&tunnel, pool, false);
         [from(false).await, from(true).await].map(|upf| upf.map(|u| u.peer()))
     };
     let [first, _, last] = [0, 1, 2].map(|n| Some(upfs[n].peer()));

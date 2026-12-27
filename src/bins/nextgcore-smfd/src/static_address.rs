@@ -8,11 +8,19 @@ use serde_json::Value;
 use crate::policy::pdu_session_type::{IPV4, IPV4V6, IPV6};
 use crate::session_address::SessionAddress;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct StaticAddress {
     pub v4: Option<Ipv4Addr>,
     /// The /64: a UE gets no longer prefix, and chooses the rest of an address itself.
     pub v6: Option<Ipv6Addr>,
+}
+
+/// Which ones there are, and not the addresses: the log has the subscription data.
+impl std::fmt::Debug for StaticAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (v4, v6) = (self.v4.is_some(), self.v6.is_some());
+        write!(f, "StaticAddress {{ v4: {v4}, v6: {v6} }}")
+    }
 }
 
 impl StaticAddress {

@@ -59,6 +59,7 @@ mod event;
 mod event_delivery; // #2720: event notifications are sent off the request path
 mod event_exposure; // #79: Nsmf_EventExposure resource model + notification
 mod extended_buffering; // #3241: buffering in the UPF for a UE that cannot be paged for a while
+mod framed_routes; // #3563: the networks behind a UE (TS 23.501 §5.6.14)
 mod gn_build;
 mod gn_handler;
 mod gsm_build;
@@ -125,6 +126,7 @@ mod up_security; // #2666: the User Plane Security Enforcement information
 mod usage_mon; // #3157: usage monitoring control
 
 use context::{smf_context_final, smf_context_init, smf_self};
+use framed_routes::FramedRoutes;
 use session_address::SessionAddress;
 use sm_policy_association::SmPolicyAssociation;
 use smf_sm::SmfFsm;
@@ -202,6 +204,7 @@ fn render_metrics() -> String {
     charging_session::render(&mut out);
     udm_restoration::render(&mut out);
     secondary_auth::render(&mut out);
+    framed_routes::render(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
     #[cfg(feature = "demo-d443f-compute-upf")]
@@ -3933,13 +3936,14 @@ async fn pfcp_session_establish(
     qos: &SessionQos,
 ) -> Result<PfcpSessionResult> {
     let ue = SessionAddress::of(ue_ip, None);
-    pfcp_session_establish_with(smf_n4_seid, ue, dnn, sst, qos, &[], &[], None, None).await
+    pfcp_session_establish_with(smf_n4_seid, ue, dnn, sst, qos, &[], &[], None, None, None).await
 }
 
 /// [`pfcp_session_establish`] with the PCF's PCC rules the UPF is to enforce on the
 /// default QoS flow (#2315, [`pcc_sdf::plan`]): their QERs and PDRs go in the same
 /// request. With a `router`, the session has IPv6 (#2668); with a `switch`, it is an Ethernet
-/// session (#3509) at that UPF.
+/// session (#3509) at that UPF. `framed` has the session's framed routes and the UPF that takes
+/// them (#3563), which is the `router`'s if there is one.
 #[allow(clippy::too_many_arguments)]
 async fn pfcp_session_establish_with(
     smf_n4_seid: u64,
@@ -3951,15 +3955,17 @@ async fn pfcp_session_establish_with(
     flows: &[qos_flow::QosFlow],
     router: Option<&RouterSide>,
     switch: Option<(&ethernet::Session, &Arc<pfcp_path::PfcpClient>)>,
+    framed: Option<(&FramedRoutes, &Arc<pfcp_path::PfcpClient>)>,
 ) -> Result<PfcpSessionResult> {
     use n4_build::{pfcp_ie, FarParams, PdrParams, PfcpMessageBuilder, QerParams};
 
     // Issue #20: pick the UPF for this NEW session — the least-loaded
     // associated pool peer when the compute-aware-upf feature is enabled,
     // the sole/default client otherwise (identical to the legacy path).
-    let client = match (router, switch) {
+    let special = switch.map(|(_, upf)| upf).or(framed.map(|(_, upf)| upf));
+    let client = match (router, special) {
         (Some(router), _) => router.upf.clone(),
-        (None, Some((_, upf))) => upf.clone(),
+        (None, Some(upf)) => upf.clone(),
         (None, None) => pfcp_path::select_upf()
             .await
             .ok_or_else(|| anyhow::anyhow!("PFCP client not initialised"))?,
@@ -4055,6 +4061,9 @@ async fn pfcp_session_establish_with(
     let of_session = |mut pdr: PdrParams| {
         if let Some(ethernet) = ethernet {
             ethernet.complete(&mut pdr, dnn);
+        }
+        if let Some((routes, _)) = framed {
+            routes.complete(&mut pdr);
         }
         pdr
     };
@@ -4244,7 +4253,7 @@ async fn pfcp_session_establish_with(
         Some(cause) => {
             return Err(pfcp_request_error(
                 "Session Establishment",
-                pfcp_path::PfcpRequestError::Rejected { cause },
+                pfcp_path::rejection(cause, &resp_body),
             ))
         }
         None => anyhow::bail!("PFCP Session Establishment Response missing mandatory Cause IE"),
@@ -4496,6 +4505,7 @@ async fn pfcp_session_modify(
         );
     }
 
+    let params = framed_routes::completed(smf_n4_seid, &params);
     let payload = build_session_modification_request(&params);
 
     let (resp_type, resp_body) = client
@@ -4555,7 +4565,8 @@ async fn pfcp_modify_with(
     if !client.is_associated().await {
         anyhow::bail!("no established PFCP association with {}", client.peer());
     }
-    let payload = n4_build::build_session_modification_request(params);
+    let params = framed_routes::completed(smf_n4_seid, params);
+    let payload = n4_build::build_session_modification_request(&params);
     let (resp_type, resp_body) = client
         .session_request(
             pfcp_path::pfcp_message_type::SESSION_MODIFICATION_REQUEST,
@@ -4576,7 +4587,7 @@ async fn pfcp_modify_with(
             }
             Err(pfcp_request_error(
                 "Session Modification",
-                pfcp_path::PfcpRequestError::Rejected { cause },
+                pfcp_path::rejection(cause, &resp_body),
             ))
         }
         None => anyhow::bail!("PFCP Session Modification Response missing mandatory Cause IE"),
@@ -4588,7 +4599,7 @@ async fn pfcp_modify_with(
 fn upf_has_no_network(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref::<pfcp_path::PfcpRequestError>(),
-        Some(pfcp_path::PfcpRequestError::Rejected { cause: 76 })
+        Some(pfcp_path::PfcpRequestError::Rejected { cause: 76, .. })
     )
 }
 
@@ -4601,7 +4612,7 @@ fn upf_has_no_network(e: &anyhow::Error) -> bool {
 /// every caller's `{e}` lost the reason (#2315 review R2 m1).
 fn pfcp_request_error(what: &str, e: pfcp_path::PfcpRequestError) -> anyhow::Error {
     let message = match &e {
-        pfcp_path::PfcpRequestError::Rejected { cause } => format!(
+        pfcp_path::PfcpRequestError::Rejected { cause, .. } => format!(
             "PFCP {what} rejected: cause {cause} ({})",
             pfcp_path::cause_name(*cause)
         ),
@@ -6641,7 +6652,7 @@ async fn establish_sm_context(
     }
     let may_have_ipv6 = configured.wants_ipv6(requested_type, false);
     let router = match may_have_ipv6 {
-        true => Box::pin(router_side()).await,
+        true => Box::pin(router_side(false)).await,
         false => None,
     };
     // #3509: the UPF for an Ethernet session.
@@ -7178,7 +7189,23 @@ async fn establish_sm_context(
     let rollback = || rollback_sm_context_create(&rollback_ref, registered_sess_id, ue_ip_octets);
     let ue = SessionAddress::of(ue_ip_octets, ue_ipv6);
     // Without a prefix the UPF is chosen as ever.
-    let router = router.filter(|_| ue_ipv6.is_some());
+    let mut router = router.filter(|_| ue_ipv6.is_some());
+    let subscribed_routes = subscribed.as_ref();
+    let subscribed_routes = subscribed_routes.map(|s| s.framed_routes.for_type(selected_type));
+    let wanted = subscribed_routes.clone().unwrap_or_default();
+    let routes = match ctx.read() {
+        Ok(ctx) => framed_routes::possible(&ctx, &sm_context_ref, &supi, ue, &wanted),
+        Err(_) => FramedRoutes::default(),
+    };
+    let mut framed = None;
+    if !routes.is_empty() {
+        framed = Box::pin(upf_for_framed_routes(&mut router)).await;
+        if framed.is_none() {
+            let why = "no UPF for the session announces FRRT";
+            framed_routes::not_applied(&sm_context_ref, &routes, "upf", why);
+        }
+    }
+    let mut framed = framed.map(|upf| (routes, upf));
     let bridge = bridge.filter(|_| selected_type == policy::pdu_session_type::ETHERNET);
 
     // #293: subscribe to changes in what was just fetched, so an administrative edit
@@ -7255,6 +7282,7 @@ async fn establish_sm_context(
                 sst,
                 sd: snssai_sd.as_deref(),
                 ue,
+                framed_routes: framed.as_ref().map(|(routes, _)| routes),
                 notification_uri: &notification_uri,
                 // #310: the PCF's only input for the subscribed session-AMBR. The
                 // UDR's policy data does not carry it (TS 29.519 §5.6.2), so a
@@ -7444,57 +7472,56 @@ async fn establish_sm_context(
             .collect::<Vec<_>>(),
     );
     let mut establish_rule_reports = pcc_sdf::not_enforced_reports(&not_enforced, &[]);
-    let est_result = match pfcp_session_establish_with(
-        smf_n4_seid,
-        ue,
-        &dnn,
-        sst,
-        &session_qos,
-        &sdf_rules,
-        &qos_flows,
-        router.as_ref(),
-        switch,
-    )
-    .await
-    {
-        Ok(res) => Ok(res),
+    if let Some((routes, _)) = &framed {
+        Box::pin(end_older_sessions_with(routes, &supi, &sm_context_ref)).await;
+    }
+    let est_result = loop {
+        let made = Box::pin(pfcp_session_establish_with(
+            smf_n4_seid,
+            ue,
+            &dnn,
+            sst,
+            &session_qos,
+            &sdf_rules,
+            &qos_flows,
+            router.as_ref(),
+            switch,
+            framed.as_ref().map(|(routes, upf)| (routes, upf)),
+        ))
+        .await;
+        let Err(e) = &made else {
+            break made;
+        };
+        // #3563: the route of a subscriber is the same in each session. A UPF that still has
+        // it, for whatever reason, must not keep the subscriber out.
+        if framed_routes::refused_by_the_upf(e) {
+            if let Some((routes, _)) = framed.take() {
+                let why = "the UPF refuses one of the session's";
+                framed_routes::not_applied(&sm_context_ref, &routes, "refused", why);
+                continue;
+            }
+        }
         // #2315 review R2 m5: only a cause that can be the rules' doing, 73 (Rule
         // creation/modification Failure) or 75 (No resources available), TS 29.244
         // Table 8.2.1-1. Another (72 no association, 74 congestion, 64 unspecified...)
         // says nothing about them: the establishment fails as it would without them,
         // and the rules are not reported INACTIVE for what was not theirs.
-        Err(e) if !sdf_rules.is_empty() && pcc_sdf::rules_may_be_the_cause(&e) => {
-            let (reason, failure_code) = pcc_sdf::classify_pfcp_failure(&e);
-            pcc_sdf::RULE_FAILURES.inc(&["establish", reason]);
-            let failed_ids: Vec<String> = sdf_rules.iter().map(|r| r.rule_id.clone()).collect();
-            for id in &failed_ids {
-                log::warn!(
-                    "PCF PCC rule {id} not installed on ref={sm_context_ref}: {e}; retrying \
-                     establishment without SDF rules"
-                );
-            }
-            held_pcc_decisions.keep_rules_as_before(&policy::PccDecisions::default(), &failed_ids);
-            sdf_rules.clear();
-            qos_flows.clear();
-            establish_rule_reports.extend(pcc_sdf::build_rule_reports(
-                &failed_ids,
-                &[],
-                failure_code,
-            ));
-            Box::pin(pfcp_session_establish_with(
-                smf_n4_seid,
-                ue,
-                &dnn,
-                sst,
-                &session_qos,
-                &[],
-                &[],
-                router.as_ref(),
-                switch,
-            ))
-            .await
+        if sdf_rules.is_empty() || !pcc_sdf::rules_may_be_the_cause(e) {
+            break made;
         }
-        Err(e) => Err(e),
+        let (reason, failure_code) = pcc_sdf::classify_pfcp_failure(e);
+        pcc_sdf::RULE_FAILURES.inc(&["establish", reason]);
+        let failed_ids: Vec<String> = sdf_rules.iter().map(|r| r.rule_id.clone()).collect();
+        for id in &failed_ids {
+            log::warn!(
+                "PCF PCC rule {id} not installed on ref={sm_context_ref}: {e}; retrying \
+                 establishment without SDF rules"
+            );
+        }
+        held_pcc_decisions.keep_rules_as_before(&policy::PccDecisions::default(), &failed_ids);
+        sdf_rules.clear();
+        qos_flows.clear();
+        establish_rule_reports.extend(pcc_sdf::build_rule_reports(&failed_ids, &[], failure_code));
     };
     // #2877: held, and reported as enforced only in part.
     let partly = pcc_sdf::partly_enforced(&sdf_rules, &[]);
@@ -7818,6 +7845,10 @@ async fn establish_sm_context(
                     ue_ipv6,
                     router: router_ends,
                     ethernet,
+                    framed_routes: framed_routes::Held {
+                        subscribed: subscribed_routes,
+                        at_upf: framed.map(|(routes, _)| routes).unwrap_or_default(),
+                    },
                     dnn: dnn.clone(),
                     qfi,
                     five_qi: decision.def_five_qi,
@@ -11011,9 +11042,11 @@ fn complete_sm_context_release(sm_context_ref: &str) -> Option<String> {
 }
 
 /// The UPF for a session with IPv6 and this SMF's end of the tunnel to it (#2668).
-async fn router_side() -> Option<RouterSide> {
+/// `framed`: the UPF has to take framed routes (#3563).
+async fn router_side(framed: bool) -> Option<RouterSide> {
     let tunnel = cp_tunnel::global()?;
-    let upf = upf_with_tunnel(&tunnel, cfg!(feature = "compute-aware-upf")).await?;
+    let from_pool = cfg!(feature = "compute-aware-upf");
+    let upf = upf_with_tunnel(&tunnel, from_pool, framed).await?;
     Some(RouterSide {
         upf,
         teid: tunnel.reserve(),
@@ -11023,23 +11056,66 @@ async fn router_side() -> Option<RouterSide> {
 
 /// The UPF that a new session gets, if it has shown its tunnel to work. Where the UPF is
 /// chosen from the pool (`from_pool`, see [`pfcp_path::select_upf`]), it is chosen from those
-/// that have.
+/// that have. `framed`: and that take framed routes.
 async fn upf_with_tunnel(
     tunnel: &cp_tunnel::CpTunnel,
     from_pool: bool,
+    framed: bool,
 ) -> Option<Arc<pfcp_path::PfcpClient>> {
     let pool = pfcp_path::global_pool();
+    let is_able = async |upf: &pfcp_path::PfcpClient| {
+        (!framed || upf.takes_framed_routes().await) && tunnel.works(upf).await
+    };
     if !from_pool || pool.len() <= 1 {
         let upf = pfcp_path::select_upf().await?;
-        return tunnel.works(&upf).await.then_some(upf);
+        return is_able(&upf).await.then_some(upf);
     }
     let mut working = Vec::new();
     for upf in pool {
-        if tunnel.works(&upf).await {
+        if is_able(&upf).await {
             working.push(upf);
         }
     }
     pfcp_path::select_upf_from(&working).await
+}
+
+/// The UPF for a new session with framed routes (#3563), or `None` when no UPF that it can have
+/// takes them. One with IPv6 has the UPF of its `router`, which may become another one here.
+async fn upf_for_framed_routes(
+    router: &mut Option<RouterSide>,
+) -> Option<Arc<pfcp_path::PfcpClient>> {
+    let Some(side) = router else {
+        return pfcp_path::select_framed_upf(cfg!(feature = "compute-aware-upf")).await;
+    };
+    if !side.upf.takes_framed_routes().await {
+        *side = router_side(true).await?;
+    }
+    Some(side.upf.clone())
+}
+
+/// End the sessions of `supi` that have one of the framed `routes` of its new session
+/// `sm_context_ref` (#3563). The subscription gives them to each session of its DNN, and a UPF
+/// to one alone, so an older one would keep the subscriber's networks from the new one. When
+/// this returns the UPF has been asked to delete them.
+async fn end_older_sessions_with(routes: &FramedRoutes, supi: &str, sm_context_ref: &str) {
+    let older = match smf_self().read() {
+        Ok(ctx) => framed_routes::older_sessions(&ctx, sm_context_ref, supi, routes),
+        Err(_) => return,
+    };
+    for (reference, binding) in older {
+        let cause = policy::gsm_cause::REGULAR_DEACTIVATION;
+        let command = policy::build_release_command(binding.psi, PTI_UNASSIGNED, cause);
+        if binding.release_command.is_some() || !record_release(&reference, &command) {
+            continue;
+        }
+        log::warn!(
+            "ref={reference} (PSI {}): the session is released: the UE has a new session, \
+             ref={sm_context_ref}, with its framed routes",
+            binding.psi
+        );
+        release_user_plane(&reference).await;
+        spawn_gsm_release(async move { run_network_release(&reference, &command).await });
+    }
 }
 
 /// A prefix for the session `sess_id` (#2668), or its static one `fixed`, which it holds from
@@ -16524,6 +16600,16 @@ async fn follow_sm_data(sm_context_ref: &str, binding: context::PolicyBinding) -
         );
     }
 
+    // #3563, TS 23.501 §5.6.14: "the SMF releases the PDU Session and may include in the
+    // release request an indication for the UE to re-establish the PDU Session".
+    let kind = binding.pdu_session_type;
+    if (binding.framed_routes).differ_from(&subscribed.framed_routes, kind) {
+        let cause = policy::gsm_cause::REACTIVATION_REQUESTED;
+        let why = "the subscription has other framed routes";
+        start_network_release(sm_context_ref, &binding, cause, why);
+        return SbiResponse::with_status(204);
+    }
+
     // Rebuild the same decision the establishment path would build now, so one code
     // path decides what a subscription means (`apply_subscribed_baseline` over the
     // config default) rather than two.
@@ -16924,6 +17010,7 @@ mod tests {
     mod event_options;
     mod event_targets;
     mod extended_buffering;
+    mod framed_routes;
     mod gbr_default_flow;
     mod ipv6_pdn_connections;
     mod ipv6_sessions;
@@ -22631,6 +22718,7 @@ mod tests {
                         ue_ipv6: None,
                         router: None,
                         ethernet: None,
+                        framed_routes: Default::default(),
                         dnn: "internet".to_string(),
                         qfi: 1,
                         five_qi: 9,
@@ -41475,6 +41563,7 @@ mod tests {
                     &[],
                     None,
                     None,
+                    None,
                 )
             };
 
@@ -41501,7 +41590,7 @@ mod tests {
             );
             assert!(matches!(
                 e.downcast_ref::<PfcpRequestError>(),
-                Some(PfcpRequestError::Rejected { cause: 72 })
+                Some(PfcpRequestError::Rejected { cause: 72, .. })
             ));
 
             let params = n4_build::SessionModificationParams::default();
@@ -41532,7 +41621,7 @@ mod tests {
             );
             assert!(matches!(
                 e.downcast_ref::<PfcpRequestError>(),
-                Some(PfcpRequestError::Rejected { cause: 64 })
+                Some(PfcpRequestError::Rejected { cause: 64, .. })
             ));
         }
 

@@ -26,7 +26,7 @@
 #                             the NRF lists another one first by then. That EASDF is overloaded at
 #                             first, and asked again.
 #   admission          #2669  An address pool for each DNN. A barred subscriber's sessions are
-#                      #2973  released, and new ones refused, until the bar is lifted.
+#                      #2973  the AMF's to release, and new ones are refused until the bar is lifted.
 #   up-security        #2666  The Security Indication at the create and at a Service Request. A gNB
 #                             that cannot do it leads to the release of the session.
 #   modification       #2660  The command that answers a UE's modification request is sent again
@@ -103,6 +103,10 @@
 #   charging-online    #2737  The UPF gets a quota of 0 for online traffic, then the one of the CHF. When
 #                             it is used up the SMF reports it, and as the CHF gives no more the quota
 #                             is 0 again.
+#   framed-routes      #3563  The networks behind a UE go from its subscription to the UPF and the PCF.
+#                             One that another UE has is left out. A new session of the UE ends the
+#                             older one that has them, a change of them too, and a UPF that refuses
+#                             them gets the session without.
 #
 # These cases check the messages of the SMF. They carry no user traffic but Router Solicitations. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -121,6 +125,7 @@ CASES+=" ethernet"
 CASES+=" charging"
 CASES+=" charging-kept"
 CASES+=" charging-online"
+CASES+=" framed-routes"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

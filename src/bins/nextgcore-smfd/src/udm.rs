@@ -141,6 +141,8 @@ pub struct SubscribedSmData {
     pub ethernet: Option<crate::ethernet::Subscribed>,
     /// The address that the UE always gets (#2732).
     pub static_address: crate::static_address::StaticAddress,
+    /// The networks behind the UE (#3563).
+    pub framed_routes: crate::framed_routes::FramedRoutes,
     /// `secondaryAuth`: a DN-AAA server has to authenticate the UE (#2670).
     pub secondary_auth: bool,
 }
@@ -483,6 +485,7 @@ pub fn parse_sm_data(
         up_security,
         ethernet: crate::ethernet::Subscribed::of(config),
         static_address,
+        framed_routes: crate::framed_routes::FramedRoutes::of(config),
         secondary_auth: config["secondaryAuth"] == true,
     })
 }
