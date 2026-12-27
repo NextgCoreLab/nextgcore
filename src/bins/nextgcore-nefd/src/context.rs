@@ -220,6 +220,9 @@ pub struct NefMonitoringSubscription {
     /// made on T8.
     #[serde(default)]
     pub nnef: Option<NnefLeg>,
+    /// #3600: the consent of the user to the retrieval of the location.
+    #[serde(default)]
+    pub consent: crate::consent::Consent,
 }
 
 /// #3019: what a [`NefMonitoringSubscription`] is in a [`NnefSubscription`]: one event at
@@ -372,6 +375,7 @@ impl NefMonitoringSubscription {
             reports_left: None,
             establishing: false,
             nnef: None,
+            consent: Default::default(),
         }
     }
 
@@ -1228,8 +1232,10 @@ impl NefContext {
             .as_mut()
             .and_then(|subs| subs.get_mut(id))
         {
-            sub.pending = pending;
-            sub.establishing = false;
+            if sub.consent != crate::consent::Consent::Revoked {
+                sub.pending = pending;
+                sub.establishing = false;
+            }
         }
         self.persist();
     }
@@ -1242,7 +1248,10 @@ impl NefContext {
             let Ok(mut subs) = self.subscriptions.write() else {
                 return (0, false);
             };
-            let Some(sub) = subs.get_mut(id) else {
+            let Some(sub) = subs
+                .get_mut(id)
+                .filter(|s| s.consent != crate::consent::Consent::Revoked)
+            else {
                 return (0, false);
             };
             let Some(left) = sub.reports_left.as_mut().filter(|_| reports > 0) else {
@@ -1254,6 +1263,45 @@ impl NefContext {
         };
         self.persist();
         claimed
+    }
+
+    /// The monitoring subscriptions for which `wanted` holds.
+    pub fn subscriptions_where(
+        &self,
+        wanted: impl Fn(&NefMonitoringSubscription) -> bool,
+    ) -> Vec<NefMonitoringSubscription> {
+        let Ok(subs) = self.subscriptions.read() else {
+            return Vec::new();
+        };
+        subs.values().filter(|s| wanted(s)).cloned().collect()
+    }
+
+    /// #3600: the user of `id` has taken the consent back. The subscription loses its leg and
+    /// its UE. Returns it as it was before, `None` when there was no consent to lose.
+    pub fn subscription_revoke_consent(&self, id: &str) -> Option<NefMonitoringSubscription> {
+        use crate::consent::Consent;
+        let before = {
+            let mut subs = self.subscriptions.write().ok()?;
+            let sub = subs
+                .get_mut(id)
+                .filter(|s| matches!(s.consent, Consent::Given { .. }))?;
+            let before = sub.clone();
+            sub.consent = Consent::Revoked;
+            sub.southbound = None;
+            sub.southbound_expiry = None;
+            sub.pending = None;
+            sub.af_target = None;
+            let mut raw: serde_json::Value = serde_json::from_str(&sub.raw).unwrap_or_default();
+            if let Some(members) = raw.as_object_mut() {
+                for ue in ["supi", "msisdn", "externalId"] {
+                    members.remove(ue);
+                }
+            }
+            sub.raw = raw.to_string();
+            before
+        };
+        self.persist();
+        Some(before)
     }
 
     /// #3018: the subscriptions that are over at `now`: expired, or with no report left (a
@@ -1290,8 +1338,8 @@ impl NefContext {
     /// reference and clear the pending leg, so the two stay mutually exclusive.
     ///
     /// Returns false when the subscription has gone -- the AF deleted it while the
-    /// reconciler was mid-retry -- so the caller can tear the producer-side
-    /// subscription down instead of leaving it orphaned.
+    /// reconciler was mid-retry -- or its user consent has (#3600), so the caller can
+    /// tear the producer-side subscription down instead of leaving it orphaned.
     pub fn subscription_promote(
         &self,
         id: &str,
@@ -1303,14 +1351,14 @@ impl NefContext {
                 return false;
             };
             match subs.get_mut(id) {
-                Some(sub) => {
+                Some(sub) if sub.consent != crate::consent::Consent::Revoked => {
                     sub.southbound = Some(southbound);
                     sub.southbound_expiry = expiry;
                     sub.pending = None;
                     sub.establishing = false;
                     true
                 }
-                None => false,
+                _ => false,
             }
         };
         if promoted {

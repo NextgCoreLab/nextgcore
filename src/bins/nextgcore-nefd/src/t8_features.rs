@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 pub(crate) const MONITORING_EVENT: u64 = 0b111 | EN_NB1;
 pub(crate) const EN_NB1: u64 = 1 << 30;
 
+/// UserConsentRevocation (27) of MonitoringEvent, supported while `nef.user_consent.required`
+/// is set (#3600), with its member `revocationNotifUri`.
+pub(crate) const USER_CONSENT_REVOCATION: u64 = 1 << 26;
+
 /// The feature of each served event (TS 29.122 Table 5.3.2.4.3-1). A location report is
 /// also an event of eLCS (18).
 const EVENT_FEATURES: &[(&str, u64)] = &[
@@ -164,9 +168,19 @@ pub(crate) fn common(body: &Value, supported: u64) -> Result<Option<u64>, String
 }
 
 /// Reduce the monitoring subscription `body` to what is granted: the common
-/// features, and no member that only works with a feature this NEF has not.
-pub(crate) fn grant_monitoring(body: &mut Value) -> Result<(), String> {
-    grant(body, MONITORING_EVENT, UNSERVED_MONITORING)
+/// features, and no member that only works with a feature this NEF has not. With
+/// `consent` it has [`USER_CONSENT_REVOCATION`].
+pub(crate) fn grant_monitoring(body: &mut Value, consent: bool) -> Result<(), String> {
+    if !consent {
+        return grant(body, MONITORING_EVENT, UNSERVED_MONITORING);
+    }
+    let notify = body.get("revocationNotifUri").cloned();
+    let supported = MONITORING_EVENT | USER_CONSENT_REVOCATION;
+    grant(body, supported, UNSERVED_MONITORING)?;
+    if let Some(notify) = notify {
+        body["revocationNotifUri"] = notify;
+    }
+    Ok(())
 }
 
 /// The same for the device triggering `body`.
@@ -204,14 +218,20 @@ mod tests {
     fn only_the_implemented_features_are_granted_3020() {
         let all = "F".repeat(24);
         let mut body = json!({ "supportedFeatures": all });
-        grant_monitoring(&mut body).unwrap();
+        grant_monitoring(&mut body, false).unwrap();
         assert_eq!(body["supportedFeatures"], "40000007");
+        let mut body = json!({ "supportedFeatures": all, "revocationNotifUri": "http://af/r" });
+        grant_monitoring(&mut body, true).unwrap();
+        assert_eq!(
+            body,
+            json!({ "supportedFeatures": "44000007", "revocationNotifUri": "http://af/r" })
+        );
         let mut body = json!({ "supportedFeatures": all });
         grant_triggering(&mut body).unwrap();
         assert_eq!(body["supportedFeatures"], "4");
         for bad in [json!("0x4"), json!(4), json!(["4"])] {
             let mut body = json!({ "supportedFeatures": bad });
-            assert!(grant_monitoring(&mut body).is_err(), "{bad}");
+            assert!(grant_monitoring(&mut body, false).is_err(), "{bad}");
             assert!(grant_triggering(&mut body).is_err(), "{bad}");
         }
     }
@@ -233,7 +253,7 @@ mod tests {
             if let Some(features) = features {
                 body["supportedFeatures"] = json!(features);
             }
-            grant_monitoring(&mut body).unwrap();
+            grant_monitoring(&mut body, false).unwrap();
             let mut names: Vec<&str> = body
                 .as_object()
                 .unwrap()
