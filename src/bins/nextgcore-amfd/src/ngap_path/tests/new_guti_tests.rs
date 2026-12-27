@@ -584,10 +584,8 @@ async fn a_ue_has_one_name_in_the_log_2656() {
     use nextgcore_sbi::log_redact::log_ue;
     init();
     let mut rig = Rig::new().await;
-    let shown = |supi: &str, line: &str| {
-        let lines = captured(&format!("[{}] {line}", log_ue(supi)));
-        assert!(!lines.is_empty(), "{line}");
-    };
+    let shown_as = |line: &str| assert!(!captured(line).is_empty(), "{line}");
+    let shown = |supi: &str, line: &str| shown_as(&format!("[{}] {line}", log_ue(supi)));
 
     let (_nf, _, _) = peers(&mut rig, "").await;
     let supi = super::authenticated_supi_tests::supi_of(56);
@@ -635,21 +633,23 @@ async fn a_ue_has_one_name_in_the_log_2656() {
         rig.server.forget_ue(x.id);
     }
 
-    // The AUSF does not answer for a UE that is known by its 5G-GUTI only.
-    let x = registered(&mut rig, 2659, At::Idle, &[], 1);
+    // The AUSF does not answer for a UE that is known by its 5G-GUTI only. That is a claim: its
+    // record has no SUPI yet.
     let supi = "imsi-999700002652659";
-    rig.server.ue_auth_state.with_mut(x.id, |s| {
-        s.suci.clear();
-        s.amf_ue.suci = None;
-        s.amf_ue.supi = Some(supi.to_string());
-    });
+    let (id, ran) = (30_002_659, 3_002_659);
+    let mut s = UeNasContext::new(id, ran, ASSOC, false);
+    s.claimed_identity = Some(Box::new(ClaimedIdentity {
+        supi: supi.to_string(),
+        suci: None,
+        pei: None,
+        guti: super::guti_from(&super::local_guami(), 0x2659),
+        issued_here: true,
+        keys_of: None,
+    }));
+    rig.server.ue_auth_state.insert(id, s);
     let _ausf = Ausf::of(&rig, vec![(500, serde_json::json!({}))]).await;
-    let first = with_a_wrong_mac(&x, &update(MOBILITY_UPDATING, x.tmsi));
-    let (id, _) = rig.connect(ASSOC, 2659, first).await;
+    rig.server.start_authentication(id, None);
     rig.server.settle_steps().await;
-    let name = log_ue(supi);
-    let line = format!("AUSF authentication failed for {name}:");
-    assert!(!captured(&line).is_empty());
+    shown_as(&format!("AUSF authentication failed for {}:", log_ue(supi)));
     rig.server.forget_ue(id);
-    rig.server.forget_ue(x.id);
 }
