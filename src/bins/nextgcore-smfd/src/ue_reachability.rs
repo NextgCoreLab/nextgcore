@@ -25,6 +25,10 @@
 //!
 //! Ending one restores the downlink FAR the policy changed, to BUFF|NOCP, and deletes
 //! the subscription.
+//!
+//! With an Estimated Maximum Wait time from the AMF the record ends after that time, and the
+//! UPF buffers for so long, unless the policy is `discard` ([`crate::extended_buffering`],
+//! #3241).
 
 use crate::context;
 use crate::n4_build::apply_action;
@@ -145,10 +149,14 @@ pub(crate) fn ue_unreachable_holds(sm_context_ref: &str) -> bool {
 /// Step 3c: the AMF said the UE of `sm_context_ref` is unreachable (`ue_wide`) or
 /// unreachable for that session. The record is made under one bindings guard, so a
 /// repeated indication makes none: a session's second, or any session's once a
-/// UE-wide one holds. (A UE-wide indication on a session holding a session-scoped
+/// UE-wide one holds. `wait` is the Estimated Maximum Wait time. (A UE-wide indication on a session holding a session-scoped
 /// record widens it.) Then, off the caller's task, the UPF policy is applied and the
 /// subscription created ([`establish`]). `true` when a record was made.
-pub(crate) fn record_ue_unreachable(sm_context_ref: &str, ue_wide: bool) -> bool {
+pub(crate) fn record_ue_unreachable(
+    sm_context_ref: &str,
+    ue_wide: bool,
+    wait: Option<std::time::Duration>,
+) -> bool {
     let Some(amf_uri) = crate::serving_amf_uri(sm_context_ref) else {
         log::warn!(
             "UE of ref={sm_context_ref} unreachable, with no serving AMF to subscribe at: \
@@ -190,6 +198,8 @@ pub(crate) fn record_ue_unreachable(sm_context_ref: &str, ue_wide: bool) -> bool
                     amf_uri: amf_uri.clone(),
                     subscription_id: None,
                     upf_action: None,
+                    wait,
+                    is_extended: false,
                     ended: ended.clone(),
                 });
                 Some((supi, token, ended))
@@ -212,7 +222,7 @@ pub(crate) fn record_ue_unreachable(sm_context_ref: &str, ue_wide: bool) -> bool
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let sm_context_ref = sm_context_ref.to_string();
         rt.spawn(async move {
-            establish(&sm_context_ref, &supi, &amf_uri, &token, &ended).await;
+            establish(&sm_context_ref, &supi, &amf_uri, &token, (wait, &ended)).await;
         });
     }
     true
@@ -262,9 +272,11 @@ async fn establish(
     supi: &str,
     amf_uri: &str,
     token: &nextgcore_sbi::callback_auth::CallbackToken,
-    ended: &tokio::sync::Notify,
+    (wait, ended): (Option<std::time::Duration>, &tokio::sync::Notify),
 ) {
-    if let Some(action) = upf_policy().far_action() {
+    let hold = wait.map_or(hold(), |wait| wait.min(hold()));
+    let is_extended = wait.is_some() && extend(sm_context_ref, token, hold).await;
+    if let Some(action) = upf_policy().far_action().filter(|_| !is_extended) {
         let smf_seid = crate::smf_n4_seid_for(sm_context_ref);
         let _far =
             crate::SmContextLock::acquire(crate::dl_far_locks(), &smf_seid.to_string()).await;
@@ -301,24 +313,65 @@ async fn establish(
         }
         Err(e) => log::warn!(
             "REACHABILITY_REPORT subscription for the UE of ref={sm_context_ref} failed ({e}): \
-             the record ends at its hold ({:?})",
-            hold()
+             the record ends at its hold ({hold:?})"
         ),
     }
     {
         let _holding = Holding::enter(token);
         tokio::select! {
-            () = tokio::time::sleep(hold()) => {}
+            () = tokio::time::sleep(hold) => {}
             () = ended.notified() => return,
         }
     }
     if let Some(record) = take_token(sm_context_ref, token) {
         log::warn!(
-            "UE of ref={sm_context_ref} recorded unreachable for {:?} with no reachability \
-             report: the record ends, and a report pages again",
-            hold()
+            "UE of ref={sm_context_ref} recorded unreachable for {hold:?} with no reachability \
+             report: the record ends, and a report pages again"
         );
         undo(sm_context_ref.to_string(), record).await;
+    }
+}
+
+/// Have the UPF buffer for `wait`, for the record that `token` names (#3241). `false`: it does
+/// not.
+async fn extend(
+    sm_context_ref: &str,
+    token: &nextgcore_sbi::callback_auth::CallbackToken,
+    wait: std::time::Duration,
+) -> bool {
+    if !crate::extended_buffering::is_possible(sm_context_ref).await {
+        return false;
+    }
+    let smf_seid = crate::smf_n4_seid_for(sm_context_ref);
+    let _far = crate::SmContextLock::acquire(crate::dl_far_locks(), &smf_seid.to_string()).await;
+    if !holds_token(sm_context_ref, token) || !session_deactivated(sm_context_ref) {
+        return false;
+    }
+    let Some(upf_seid) = crate::lookup_upf_seid(sm_context_ref) else {
+        return false;
+    };
+    let seids = (smf_seid, upf_seid);
+    if let Err(e) = crate::extended_buffering::start(sm_context_ref, seids, wait).await {
+        log::warn!("ref={sm_context_ref}: no extended buffering at the UPF ({e})");
+        return false;
+    }
+    if !update_record(sm_context_ref, token, |u| u.is_extended = true) {
+        // Cleared while the UPF was answering.
+        stop_extension_locked(sm_context_ref, smf_seid, upf_seid).await;
+    }
+    true
+}
+
+/// End the extended buffering of a session that is still DEACTIVATED, the caller holding its
+/// `dl_far_locks` entry; an activation ends it with its FORW. Not if a newer record has its
+/// own.
+async fn stop_extension_locked(sm_context_ref: &str, smf_seid: u64, upf_seid: u64) {
+    let newer = crate::lookup_policy_binding(sm_context_ref).and_then(|b| b.ue_unreachable);
+    if !session_deactivated(sm_context_ref) || newer.is_some_and(|u| u.is_extended) {
+        return;
+    }
+    if let Err(e) = crate::extended_buffering::stop(smf_seid, upf_seid).await {
+        log::warn!("ref={sm_context_ref}: the UPF did not end the extended buffering ({e})");
     }
 }
 
@@ -519,12 +572,16 @@ pub(crate) fn forget(record: context::UeUnreachable) {
 
 /// Undo what a record did: the FAR back to BUFF|NOCP, the subscription deleted.
 pub(crate) async fn undo(sm_context_ref: String, record: context::UeUnreachable) {
-    if record.upf_action.is_some() {
+    if record.upf_action.is_some() || record.is_extended {
         let smf_seid = crate::smf_n4_seid_for(&sm_context_ref);
         if let Some(upf_seid) = crate::lookup_upf_seid(&sm_context_ref) {
             let _far =
                 crate::SmContextLock::acquire(crate::dl_far_locks(), &smf_seid.to_string()).await;
-            restore_far_locked(&sm_context_ref, smf_seid, upf_seid).await;
+            if record.is_extended {
+                stop_extension_locked(&sm_context_ref, smf_seid, upf_seid).await;
+            } else {
+                restore_far_locked(&sm_context_ref, smf_seid, upf_seid).await;
+            }
         }
     }
     if let Some(id) = record.subscription_id {

@@ -1048,32 +1048,22 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
                     );
                 }
 
-                if !updated_bars.is_empty() {
-                    let mut dp_bars = session.bars.write().unwrap();
-                    for b in &updated_bars {
-                        let bar = dp_bars.entry(b.bar_id).or_insert(DataPlaneBar {
-                            bar_id: b.bar_id,
-                            suggested_buffering_packets_count: None,
-                            ddn_delay: None,
-                        });
-                        // #2743: what an Update BAR does not carry keeps its value.
-                        if let Some(count) = b.suggested_buffering_packets_count {
-                            bar.suggested_buffering_packets_count = count;
-                        }
-                        if let Some(delay) = b.ddn_delay {
-                            bar.ddn_delay = delay;
-                        }
-                    }
-                }
-
                 // DROBU: discard buffered DL packets without forwarding
                 if drop_buffered {
                     let dropped = data_plane.dl_buffers.clear(upf_seid);
+                    // The CP function minds the time itself (Table 7.5.4.1-1 NOTE 1).
+                    data_plane
+                        .dl_buffers
+                        .end_extension(upf_seid, std::time::Instant::now());
                     if dropped > 0 {
                         log::info!(
                             "DROBU: discarded {dropped} buffered DL packets for SEID={upf_seid:#x}"
                         );
                     }
+                }
+                data_plane.update_extension(&session);
+                for b in &updated_bars {
+                    data_plane.update_bar(&session, b);
                 }
             }
 

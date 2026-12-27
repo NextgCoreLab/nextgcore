@@ -2528,11 +2528,19 @@ impl PfcpServer {
                         "Session Report accepted (seq={}, tracked={removed})",
                         header.sequence_number
                     );
-                    if let Some((flow, report)) =
-                        pending.and_then(|p| Some((p.content.downlink?, p)))
-                    {
-                        if let Some(dp) = self.data_plane.read().unwrap().as_ref() {
+                    let data_plane = self.data_plane.read().unwrap().clone();
+                    if let (Some(report), Some(dp)) = (pending, data_plane) {
+                        if let Some(flow) = report.content.downlink {
                             dp.dl_buffers.report_delivered(report.upf_seid, flow);
+                        }
+                        // #3241, Table 7.5.9.1-1
+                        let bar = ParsedIe::find_ie(&ies, pfcp_ie::UPDATE_BAR_IN_REPORT_RESPONSE);
+                        let session = dp.sessions.find_by_seid(report.upf_seid);
+                        if let (Some(bar), Some(session)) = (bar, session) {
+                            match crate::n4_build::parse_update_bar(&bar.value) {
+                                Ok(bar) => dp.update_bar(&session, &bar),
+                                Err(why) => log::warn!("Session Report Response: {why}"),
+                            }
                         }
                     }
                 } else {
@@ -17218,6 +17226,159 @@ mod tests {
             UNKNOWN_SESSIONS_DELETED.load(Ordering::Relaxed),
             deleted + 1
         );
+    }
+
+    /// **#3241** (TS 29.244 §5.2.4.2). The extended buffering that a CP function asks for in
+    /// an Update BAR, of a Session Report Response and of a Session Modification Request.
+    #[tokio::test]
+    async fn a_bar_extends_the_buffering_3241() {
+        use std::time::{Duration, Instant};
+        let (server, smf, addr, mut rx, dp, upf_seid) = established_session().await;
+        let ies = |list: &[(u16, &[u8])]| {
+            let mut b = crate::n4_build::PfcpMessageBuilder::new();
+            for (ie, value) in list {
+                b.add_tlv(*ie, value);
+            }
+            b.build()
+        };
+        let seq = std::cell::Cell::new(10);
+        let modify = |body: Vec<u8>| {
+            seq.set(seq.get() + 1);
+            let kind = pfcp_type::SESSION_MODIFICATION_REQUEST;
+            encode_pfcp(kind, Some(upf_seid), seq.get(), &body)
+        };
+        let action = |action: u8| {
+            let far = ies(&[
+                (pfcp_ie::FAR_ID, &2u32.to_be_bytes()),
+                (pfcp_ie::APPLY_ACTION, &[action, 0]),
+                (pfcp_ie::BAR_ID, &[1]),
+            ]);
+            ies(&[(pfcp_ie::UPDATE_FAR, &far)])
+        };
+        let bar = |more: &[(u16, &[u8])]| ies(&[&[(pfcp_ie::BAR_ID, &[1u8][..])], more].concat());
+        let create = ies(&[(pfcp_ie::CREATE_BAR, &bar(&[]))]);
+        const DURATION: u16 = pfcp_ie::DL_BUFFERING_DURATION;
+        const COUNT: u16 = pfcp_ie::DL_BUFFERING_SUGGESTED_PACKET_COUNT;
+        let update = |more: &[(u16, &[u8])]| ies(&[(pfcp_ie::UPDATE_BAR, &bar(more))]);
+        // The time left of the extension, in seconds, and the packet count.
+        let extension = || {
+            let extension = dp.dl_buffers.extension(upf_seid)?;
+            let left = extension.until.map(|until| {
+                let left = until.saturating_duration_since(Instant::now());
+                left.as_secs_f32().round() as u64
+            });
+            Some((left, extension.count))
+        };
+        let push = || {
+            let now = Instant::now();
+            dp.dl_buffers.push(upf_seid, (2, Some(9)), &[1], 8, now)
+        };
+        let minutes = Duration::from_secs(5 * 60);
+
+        for (body, expected) in [
+            ([create, action(0x0c)].concat(), None),
+            // 5 minutes and 300 packets, then the count alone.
+            (
+                update(&[(DURATION, &[0x25]), (COUNT, &[1, 44])]),
+                Some((Some(300), Some(300))),
+            ),
+            (update(&[(COUNT, &[7])]), Some((Some(300), Some(7)))),
+            (update(&[(DURATION, &[0xe0])]), Some((None, Some(7)))),
+            (update(&[(DURATION, &[0])]), None),
+            // No time runs.
+            (update(&[(COUNT, &[7])]), None),
+            (update(&[(DURATION, &[0x45])]), Some((Some(3000), None))),
+            // Forwarded: it ends, and does not come back.
+            (action(0x02), None),
+            (action(0x0c), None),
+        ] {
+            let resp = exchange(&smf, addr, &modify(body.clone())).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            assert_eq!(extension(), expected, "{body:02x?}");
+        }
+
+        // The answer to a report.
+        push();
+        assert!(dp.dl_buffers.claim_report(upf_seid, (2, Some(9)), 2));
+        let sent = server.send_downlink_data_report(upf_seid, 0x3241, 2, (2, Some(9)));
+        sent.await.unwrap();
+        let _ = recv_report(&smf).await;
+        let seq = server.test_only_pending_seq().await;
+        let accepted = [PfcpCause::RequestAccepted as u8];
+        let answer = ies(&[
+            (pfcp_ie::CAUSE, &accepted),
+            (
+                pfcp_ie::UPDATE_BAR_IN_REPORT_RESPONSE,
+                &bar(&[(DURATION, &[0x25]), (COUNT, &[3])]),
+            ),
+        ]);
+        let kind = pfcp_type::SESSION_REPORT_RESPONSE;
+        let answer = encode_pfcp(kind, Some(upf_seid), seq, &answer);
+        let from = smf.local_addr().unwrap();
+        server.handle_message(&answer, from).await.unwrap();
+        assert_eq!(extension(), Some((Some(300), Some(3))));
+        dp.expire_buffered_dl(Instant::now() + minutes / 2);
+        assert_eq!(dp.dl_buffers.len(upf_seid), 1, "older than the usual limit");
+        dp.expire_buffered_dl(Instant::now() + minutes);
+        assert_eq!(dp.dl_buffers.len(upf_seid), 0);
+        let reason = crate::data_plane::DropReason::BufferExpired;
+        assert_eq!(dp.stats.drops(reason), 1);
+        assert_eq!(extension(), None);
+        push();
+        assert!(dp.dl_buffers.claim_report(upf_seid, (2, Some(9)), 2));
+
+        // DROBU ends it, and so does the end of the session.
+        for last in [true, false] {
+            let resp = exchange(&smf, addr, &modify(update(&[(DURATION, &[0x25])]))).await;
+            assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
+            apply_next(&mut rx, &dp).await;
+            assert!(extension().is_some());
+            if last {
+                let drobu = ies(&[(pfcp_ie::PFCPSMREQ_FLAGS, &[1])]);
+                let _ = exchange(&smf, addr, &modify(drobu)).await;
+                apply_next(&mut rx, &dp).await;
+            } else {
+                dp.remove_session_from_pfcp(upf_seid);
+            }
+            assert_eq!(extension(), None);
+        }
+    }
+
+    /// The units of TS 29.244 Table 8.2.29.1, and the lengths of §8.2.30.
+    #[test]
+    fn the_buffering_parameters_are_read_3241() {
+        use crate::n4_build::{parse_update_bar, BufferingDuration};
+        let parse = |ie: u8, value: &[u8]| {
+            let bar = [&[0, 88, 0, 1, 1, 0, ie, 0, value.len() as u8][..], value];
+            parse_update_bar(&bar.concat())
+        };
+        for (octet, secs) in [
+            (0x01, 2),
+            (0x1f, 62),
+            (0x23, 180),
+            (0x43, 1800),
+            (0x63, 10_800),
+            (0x83, 108_000),
+            (0xa3, 180),
+            (0xc3, 180),
+        ] {
+            let expected = BufferingDuration::For(std::time::Duration::from_secs(secs));
+            let bar = parse(47, &[octet]).unwrap();
+            assert_eq!(bar.buffering_duration, Some(expected), "{octet:#x}");
+        }
+        for (value, expected) in [
+            (&[0xe0u8][..], BufferingDuration::Infinite),
+            (&[0xff], BufferingDuration::Infinite),
+            (&[0], BufferingDuration::Stopped),
+            (&[], BufferingDuration::Stopped),
+        ] {
+            let bar = parse(47, value).unwrap();
+            assert_eq!(bar.buffering_duration, Some(expected), "{value:x?}");
+        }
+        assert_eq!(parse(48, &[1, 0]).unwrap().extended_count, Some(256));
+        assert_eq!(parse(48, &[9]).unwrap().extended_count, Some(9));
+        assert!(parse(48, &[0, 1, 0]).is_err());
     }
 
     /// **#2749** (TS 29.244 §5.2.3.1). A Downlink Data Report that the CP function

@@ -1407,6 +1407,7 @@ async fn handle_create_inner(body: &serde_json::Value) -> SbiResponse {
                         sdm_notify_token: None,
                         dereg_notify_token: None,
                         network_paging: None,
+                        bar_at: None,
                         release_command: None,
                         emergency: false,
                         ue_unreachable: None,

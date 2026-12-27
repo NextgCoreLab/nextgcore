@@ -1839,6 +1839,8 @@ pub struct PolicyBinding {
     /// still running.
     #[serde(skip)]
     pub network_paging: Option<NetworkPaging>,
+    /// The UP F-SEID of the PFCP session that has a BAR (#3241).
+    pub bar_at: Option<u64>,
     /// Whether this is an emergency PDU session (#2729): a UE has one at most, whatever
     /// its PDU session ID (TS 29.502 §5.2.2.2.1).
     pub emergency: bool,
@@ -1892,6 +1894,10 @@ pub struct UeUnreachable {
     /// The step 3c Apply Action the downlink FAR was set to, once the UPF took it;
     /// `None` while it buffers and notifies as before.
     pub upf_action: Option<u16>,
+    /// The Estimated Maximum Wait time of the AMF (#3241): the record ends with it.
+    pub wait: Option<std::time::Duration>,
+    /// The UPF took it.
+    pub is_extended: bool,
     /// Notified when the record ends, so its hold task stops waiting (#1773 R13 m4).
     pub ended: std::sync::Arc<tokio::sync::Notify>,
 }
@@ -2117,6 +2123,7 @@ impl PolicyBinding {
             sdm_notify_token: None,
             dereg_notify_token: None,
             network_paging: None,
+            bar_at: None,
             release_command: None,
             emergency: false,
             easdf_report_token: None,

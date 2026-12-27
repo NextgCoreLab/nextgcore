@@ -55,6 +55,7 @@ mod ethernet; // #3509: Ethernet PDU sessions
 mod event;
 mod event_delivery; // #2720: event notifications are sent off the request path
 mod event_exposure; // #79: Nsmf_EventExposure resource model + notification
+mod extended_buffering; // #3241: buffering in the UPF for a UE that cannot be paged for a while
 mod gn_build;
 mod gn_handler;
 mod gsm_build;
@@ -7632,6 +7633,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
                     sdm_notify_token: Some(sdm_notify_token.clone()),
                     dereg_notify_token: Some(dereg_notify_token.clone()),
                     network_paging: None,
+                    bar_at: None,
                     release_command: None,
                     emergency: is_emergency_request(&req_body),
                     ue_unreachable: None,
@@ -8248,8 +8250,8 @@ enum PagingAnswer {
     TemporarilyRejected,
     /// 504 UE_NOT_REACHABLE (#1707, TS 29.518 §5.2.2.3.1: "the UE is not reachable
     /// for paging"): refused, and the UE recorded unreachable (TS 23.502 §4.2.3.3
-    /// step 3c).
-    UeNotReachable,
+    /// step 3c). With the Estimated Maximum Wait time, if the AMF gave one (#3241).
+    UeNotReachable(Option<std::time::Duration>),
 }
 
 impl PagingAnswer {
@@ -8264,9 +8266,11 @@ impl PagingAnswer {
     /// [`PagingAnswer::of`], telling a temporary reject (TS 29.518 §5.2.2.3.1: 409 with
     /// the cause in the N1N2MessageTransferError's `error`) from other refusals.
     fn of_response(resp: &nextgcore_sbi::message::SbiResponse) -> Self {
-        let cause = matches!(resp.status, 409 | 504)
+        let body = matches!(resp.status, 409 | 504)
             .then(|| serde_json::from_str::<serde_json::Value>(resp.http.content.as_deref()?).ok())
-            .flatten()
+            .flatten();
+        let cause = body
+            .as_ref()
             .and_then(|b| b.pointer("/error/cause")?.as_str().map(str::to_string));
         if resp.status == 409 && cause.as_deref().is_some_and(is_temporary_reject_cause) {
             return Self::TemporarilyRejected;
@@ -8274,7 +8278,8 @@ impl PagingAnswer {
         // #1707: not UE_NOT_RESPONDING, the other 504 cause ("not responding for a
         // previous paging"), which says nothing of reachability.
         if resp.status == 504 && cause.as_deref() == Some("UE_NOT_REACHABLE") {
-            return Self::UeNotReachable;
+            let info = body.as_ref().and_then(|b| b.get("errInfo"));
+            return Self::UeNotReachable(extended_buffering::wait_in(info));
         }
         Self::of(resp.status)
     }
@@ -8301,11 +8306,9 @@ fn settle_network_paging(
     }
     // #1707: the paging is refused as any other refusal is, and, when it was this
     // paging's answer, the UE recorded unreachable.
-    let unreachable = answer == PagingAnswer::UeNotReachable;
-    let answer = if unreachable {
-        PagingAnswer::Refused
-    } else {
-        answer
+    let (unreachable, wait, answer) = match answer {
+        PagingAnswer::UeNotReachable(wait) => (true, wait, PagingAnswer::Refused),
+        _ => (false, None, answer),
     };
     let handle = smf_self();
     let Ok(ctx) = handle.read() else {
@@ -8337,7 +8340,7 @@ fn settle_network_paging(
     }
     drop(ctx);
     if ours && unreachable {
-        ue_reachability::record_ue_unreachable(sm_context_ref, true);
+        ue_reachability::record_ue_unreachable(sm_context_ref, true, wait);
     }
 }
 
@@ -12479,6 +12482,9 @@ async fn send_n1_n2_paging_request(
     }
     body["n1n2FailureTxfNotifURI"] =
         serde_json::json!(n1n2_failure_notify_uri(sm_context_ref, &token));
+    if extended_buffering::is_possible(sm_context_ref).await {
+        body["extBufSupport"] = true.into();
+    }
     let request = SReq::post(&path)
         .with_body(body.to_string(), content_type::APPLICATION_JSON)
         .with_part(nextgcore_sbi::message::SbiPart::with_content(
@@ -12520,7 +12526,9 @@ async fn send_n1_n2_paging_request(
                             // #1706 review m1: the retried transfer can be temporarily
                             // rejected too, and is held as the first answer would be.
                             N1n2RetryEnd::TemporarilyRejected => PagingAnswer::TemporarilyRejected,
-                            N1n2RetryEnd::UeNotReachable => PagingAnswer::UeNotReachable,
+                            N1n2RetryEnd::UeNotReachable(wait) => {
+                                PagingAnswer::UeNotReachable(wait)
+                            }
                             N1n2RetryEnd::Sent(status) => PagingAnswer::of(status),
                             _ => PagingAnswer::Refused,
                         };
@@ -12645,7 +12653,7 @@ enum N1n2RetryEnd {
     TemporarilyRejected,
     /// The AMF answered the resend 504 UE_NOT_REACHABLE (#1707), which records the UE
     /// unreachable.
-    UeNotReachable,
+    UeNotReachable(Option<std::time::Duration>),
     /// The session was released before the resend (#1079 review m1).
     SessionGone,
     /// The AMF asked for a longer wait than [`N1N2_RETRY_AFTER_MAX_S`] (m2).
@@ -12721,7 +12729,9 @@ async fn retry_n1n2_after_paging_conflict(
                         PagingAnswer::TemporarilyRejected => {
                             return N1n2RetryEnd::TemporarilyRejected
                         }
-                        PagingAnswer::UeNotReachable => return N1n2RetryEnd::UeNotReachable,
+                        PagingAnswer::UeNotReachable(wait) => {
+                            return N1n2RetryEnd::UeNotReachable(wait)
+                        }
                         _ => return N1n2RetryEnd::Sent(resp.status),
                     }
                 }
@@ -16448,8 +16458,13 @@ async fn handle_n1n2_transfer_failure_notification(
     // §5.3.1, `29518-k00.txt:5074-5080`), so against a conformant AMF this record
     // ends within milliseconds, and the next Downlink Data Report repeats the cycle.
     // amfd never sends this cause; only a third-party AMF reaches it.
-    if cause == "UE_NOT_REACHABLE_FOR_SESSION" {
-        ue_reachability::record_ue_unreachable(sm_context_ref, false);
+    //
+    // #3241: with an Estimated Maximum Wait time the paging failed because the UE sleeps (TS
+    // 29.518 Table 6.1.6.2.30-1), whatever the cause is.
+    let wait = extended_buffering::wait_in(body.as_ref());
+    let for_session = cause == "UE_NOT_REACHABLE_FOR_SESSION";
+    if for_session || wait.is_some() {
+        ue_reachability::record_ue_unreachable(sm_context_ref, !for_session, wait);
     }
     // The AMF's string, bounded and quoted rather than logged as sent.
     let cause: String = cause.chars().take(64).collect();
@@ -16482,6 +16497,7 @@ mod tests {
     mod ethernet_sessions;
     mod event_options;
     mod event_targets;
+    mod extended_buffering;
     mod gbr_default_flow;
     mod ipv6_sessions;
     mod limits;
@@ -22245,6 +22261,7 @@ mod tests {
                         ))),
                         dereg_notify_token: None,
                         network_paging: None,
+                        bar_at: None,
                         release_command: None,
                         emergency: false,
                         ue_unreachable: None,
@@ -22466,6 +22483,8 @@ mod tests {
                     amf_uri: "http://127.0.0.1:9".to_string(),
                     subscription_id: None,
                     upf_action: None,
+                    wait: None,
+                    is_extended: false,
                     ended: Default::default(),
                 });
             }
@@ -37660,11 +37679,11 @@ mod tests {
 
         // A repeated indication makes no second record or subscription.
         assert!(
-            !ue_reachability::record_ue_unreachable(&reference, true),
+            !ue_reachability::record_ue_unreachable(&reference, true, None),
             "a repeated indication"
         );
         assert!(
-            !ue_reachability::record_ue_unreachable(&other, true),
+            !ue_reachability::record_ue_unreachable(&other, true, None),
             "a repeated indication, on another session"
         );
 
