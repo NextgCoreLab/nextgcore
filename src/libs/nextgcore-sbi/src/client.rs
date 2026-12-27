@@ -1443,7 +1443,8 @@ impl SbiClient {
                 // profile to replace, and the NRF itself is not discovered.
                 if let Some(request) = failover_copy {
                     if err.may_go_elsewhere(&request.header.method) {
-                        if let Some(alt) = self.failover_target(&request, &evicted).await {
+                        let failed = (target_host.as_str(), target_port);
+                        if let Some(alt) = self.failover_target(&request, failed, &evicted).await {
                             log::warn!(
                                 "SBI peer {target_host}:{target_port} is unreachable ({err}); \
                                  resending once to {}:{} (re-discovered)",
@@ -1507,8 +1508,8 @@ impl SbiClient {
     /// Another instance to resend an undelivered request to (#664): one serving
     /// the request's service (the first path segment, e.g. `nsmf-pdusession`)
     /// whose endpoint is not held down. Looked up in the discovery cache first;
-    /// when it has none, the NF's registered NRF re-discovery runs and the cache
-    /// is consulted again. `None` when the failed endpoint was not a discovered
+    /// when it has none, the NF's registered NRF re-discovery, if any, runs and the
+    /// cache is consulted again. `None` when the failed endpoint was not a discovered
     /// profile, or no alternative exists.
     ///
     /// #2385: a request that carries a `3gpp-Sbi-Routing-Binding` targets a resource
@@ -1517,9 +1518,14 @@ impl SbiClient {
     /// use this information for selecting or reselecting an NF Service Producer which
     /// has access to the NF Service Resource context"). Any other instance of the
     /// service holds no such resource.
+    ///
+    /// #3704: a held-down endpoint is the last choice, after the re-discovery, as in
+    /// every lookup ([`crate::context::ENDPOINT_HOLD_DOWN`]): its NF may be back. The
+    /// endpoint that `failed` just now is none.
     async fn failover_target(
         &self,
         request: &SbiRequest,
+        failed: (&str, u16),
         evicted: &[crate::context::NfInstance],
     ) -> Option<ConnectTarget> {
         let first = evicted.first()?;
@@ -1536,7 +1542,7 @@ impl SbiClient {
             .http
             .routing_binding()
             .and_then(|b| crate::binding::parse_routing_binding(b));
-        let pick = |instances: Vec<crate::context::NfInstance>| {
+        let pick = |instances: &[crate::context::NfInstance], held_down: bool| {
             let usable = |i: &crate::context::NfInstance| {
                 if self
                     .failover_among
@@ -1546,7 +1552,9 @@ impl SbiClient {
                     return None;
                 }
                 let (host, port) = i.endpoint_for(service)?;
-                (!ctx.endpoint_held_down(&host, port)).then_some((host, port))
+                let usable = (host.as_str(), port) != failed
+                    && ctx.endpoint_held_down(&host, port) == held_down;
+                usable.then_some((host, port))
             };
             match &bound {
                 None => instances.iter().find_map(usable),
@@ -1562,15 +1570,15 @@ impl SbiClient {
                     }),
             }
         };
-        let found = match pick(ctx.find_nf_instances_by_service(service).await) {
-            Some(ep) => Some(ep),
+        let cached = ctx.find_nf_instances_by_service(service).await;
+        let found = match pick(&cached, false) {
+            Some(ep) => ep,
             None => {
-                if !ctx.rediscover(first.nf_type, service_name).await {
-                    return None;
-                }
-                pick(ctx.find_nf_instances_by_service(service).await)
+                ctx.rediscover(first.nf_type, service_name).await;
+                let cached = ctx.find_nf_instances_by_service(service).await;
+                pick(&cached, false).or_else(|| pick(&cached, true))?
             }
-        }?;
+        };
         Some(ConnectTarget {
             scheme: self.config.scheme,
             host: found.0,
@@ -3673,6 +3681,107 @@ mod tests {
         ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
     }
 
+    /// #3704: an instance that failed a moment ago is the last choice for the resend: not
+    /// before another one, but before giving up, for it may be back. The endpoint that
+    /// failed just now is none, though the NRF still lists it.
+    #[tokio::test]
+    async fn a_held_down_instance_is_the_last_choice_for_a_resend_3704() {
+        use crate::context::global_context;
+        use crate::types::NfType;
+        let _guard = crate::context::GLOBAL_FAILOVER_TEST_LOCK.lock().await;
+        let ctx = global_context();
+        let ttl = Duration::from_secs(3600);
+        let (back_hits, other_hits) = (Arc::default(), Arc::default());
+        let back = serve_fixed(200, vec![], "{}", Arc::clone(&back_hits)).await;
+        let other = serve_fixed(200, vec![], "{}", Arc::clone(&other_hits)).await;
+        let old = dead_port();
+        let old_profile = smf_profile("smf-3704-old", old.port());
+        let back_profile = smf_profile("smf-3704-back", back.port());
+        let other_profile = smf_profile("smf-3704-other", other.port());
+
+        // What is cached, what the NRF adds, and which of `back` and `other` is asked.
+        let cases = [
+            (vec![&old_profile, &back_profile], None, (1, 0)),
+            (
+                vec![&old_profile, &back_profile, &other_profile],
+                None,
+                (0, 1),
+            ),
+            (
+                vec![&old_profile, &back_profile],
+                Some(&other_profile),
+                (0, 1),
+            ),
+        ];
+        for (n, (cached, found, asked)) in cases.into_iter().enumerate() {
+            back_hits.store(0, Ordering::SeqCst);
+            other_hits.store(0, Ordering::SeqCst);
+            ctx.note_endpoint_failure("127.0.0.1", back.port(), true);
+            let cached: Vec<_> = cached.into_iter().cloned().collect();
+            ctx.replace_nf_instances(NfType::Smf, cached, ttl).await;
+            let found = found.cloned();
+            let looked = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&looked);
+            ctx.set_rediscovery_hook(Arc::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let found = found.clone();
+                Box::pin(async move {
+                    if let Some(found) = found {
+                        global_context()
+                            .add_nf_instance_with_validity(found, ttl)
+                            .await;
+                    }
+                })
+            }));
+            let client = SbiClient::new(
+                SbiClientConfig::new("127.0.0.1", old.port())
+                    .with_connect_timeout(Duration::from_millis(500)),
+            );
+            let request = SbiRequest::post("/nsmf-pdusession/v1/sm-contexts");
+            let result = client.send_request(request).await;
+            assert!(result.is_ok(), "case {n}: {result:?}");
+            let hits = (
+                back_hits.load(Ordering::SeqCst),
+                other_hits.load(Ordering::SeqCst),
+            );
+            assert_eq!(hits, asked, "case {n}");
+            // Only a case with another instance in the cache needs no NRF.
+            let looked = looked.load(Ordering::SeqCst);
+            assert_eq!(looked, usize::from(n != 1), "case {n}: the NRF is asked");
+        }
+
+        // The NRF lists only the failed one: that is not dialled a second time, which its
+        // listener, up since the question to the NRF, would see.
+        let port = old.port();
+        ctx.replace_nf_instances(NfType::Smf, vec![old_profile.clone()], ttl)
+            .await;
+        let (down, up) = (std::sync::Mutex::new(Some(old)), Arc::default());
+        let is_up: Arc<std::sync::Mutex<Option<std::net::TcpListener>>> = Arc::clone(&up);
+        ctx.set_rediscovery_hook(Arc::new(move |_, _| {
+            let down = down.lock().unwrap().take().expect("asked once");
+            *is_up.lock().unwrap() = Some(down.listen());
+            let listed = old_profile.clone();
+            Box::pin(async move {
+                global_context()
+                    .add_nf_instance_with_validity(listed, ttl)
+                    .await;
+            })
+        }));
+        let client = SbiClient::with_host_port("127.0.0.1", port);
+        let request = SbiRequest::post("/nsmf-pdusession/v1/sm-contexts");
+        let limit = Duration::from_secs(2);
+        let result = tokio::time::timeout(limit, client.send_request(request)).await;
+        assert!(matches!(result, Ok(Err(_))), "no other peer: {result:?}");
+        let up = up.lock().unwrap().take().expect("the NRF was asked");
+        up.set_nonblocking(true).unwrap();
+        assert!(up.accept().is_err(), "the failed peer is not dialled again");
+
+        ctx.replace_nf_instances(NfType::Smf, vec![], ttl).await;
+        ctx.clear_endpoint_failure("127.0.0.1", back.port());
+        ctx.clear_endpoint_failure("127.0.0.1", port);
+        ctx.set_rediscovery_hook(Arc::new(|_, _| Box::pin(async {})));
+    }
+
     /// #2385 condition 3: without a usable `3gpp-Sbi-Routing-Binding` the #664 resend
     /// is exactly as before #2385: to the first cached instance of the service that
     /// is not held down, with no binding filter. A binding that does not parse
@@ -5052,6 +5161,8 @@ mod tests {
     ) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        // #3704: an earlier test may have left this port held down.
+        crate::context::global_context().clear_endpoint_failure("127.0.0.1", addr.port());
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
