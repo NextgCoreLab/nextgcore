@@ -867,9 +867,18 @@ impl PcfSess {
         self.ipv4addr = 0;
     }
 
-    pub fn clear_ipv6prefix(&mut self) {
-        self.ipv6prefix_string = None;
-        self.ipv6prefix = None;
+    /// The `relIpv4Address` and `relIpv6AddressPrefix` of an SM policy update (TS 29.512
+    /// §4.2.4.2). One that the session does not have, or not any more, changes nothing.
+    pub fn addresses_released(&mut self, ipv4: Option<&str>, ipv6: Option<&str>) {
+        if ipv4.is_some_and(|ip| self.ipv4addr_string.as_deref() == Some(ip)) {
+            self.clear_ipv4addr();
+        }
+        // Compared as a number: one prefix can be written in several ways.
+        let released = ipv6.and_then(parse_ipv6_prefix);
+        if released.is_some() && released == self.ipv6prefix {
+            self.ipv6prefix_string = None;
+            self.ipv6prefix = None;
+        }
     }
 
     /// Set IPv4 address from string
@@ -885,21 +894,12 @@ impl PcfSess {
 
     /// Set IPv6 prefix from string
     pub fn set_ipv6prefix(&mut self, ipv6prefix: &str) -> bool {
-        // Parse format like "2001:db8::/64"
-        let parts: Vec<&str> = ipv6prefix.split('/').collect();
-        if parts.len() != 2 {
+        let Some(parsed) = parse_ipv6_prefix(ipv6prefix) else {
             return false;
-        }
-        if let (Ok(addr), Ok(len)) = (
-            parts[0].parse::<std::net::Ipv6Addr>(),
-            parts[1].parse::<u8>(),
-        ) {
-            self.ipv6prefix_string = Some(ipv6prefix.to_string());
-            self.ipv6prefix = Some((len, addr.octets()));
-            true
-        } else {
-            false
-        }
+        };
+        self.ipv6prefix_string = Some(ipv6prefix.to_string());
+        self.ipv6prefix = Some(parsed);
+        true
     }
 }
 
@@ -1493,6 +1493,25 @@ pub(crate) fn ipv6_prefix_contains(prefix: &[u8; 16], len: u8, addr: &[u8; 16]) 
     }
     let mask = 0xFFu8 << (8 - rem);
     (prefix[full_bytes] & mask) == (addr[full_bytes] & mask)
+}
+
+/// Take `address` of session `id` out of an address index. It stays when another session has it
+/// by now: the SMF can report the release after it gave the address to that one (#2852).
+fn remove_address<K, Q>(index: &mut HashMap<K, u64>, address: &Q, id: u64)
+where
+    K: std::borrow::Borrow<Q> + std::hash::Hash + Eq,
+    Q: std::hash::Hash + Eq + ?Sized,
+{
+    if index.get(address) == Some(&id) {
+        index.remove(address);
+    }
+}
+
+/// An `Ipv6Prefix` (TS 29.571 Table 5.2.2-1), "2001:db8::/64".
+fn parse_ipv6_prefix(prefix: &str) -> Option<(u8, [u8; 16])> {
+    let (address, len) = prefix.split_once('/')?;
+    let address: std::net::Ipv6Addr = address.parse().ok()?;
+    Some((len.parse().ok()?, address.octets()))
 }
 
 /// Test-visible wrapper over [`ipv6_prefix_contains`], so the masking rule can
@@ -2953,13 +2972,9 @@ impl PcfContext {
                     // stays: the new session joins it below.
                     sess_list.remove(&old.id);
                     sm_policy_id_hash.remove(&old.sm_policy_id);
-                    if old.ipv4addr != 0 && ipv4addr_hash.get(&old.ipv4addr) == Some(&old.id) {
-                        ipv4addr_hash.remove(&old.ipv4addr);
-                    }
-                    if let Some(ref prefix) = old.ipv6prefix_string {
-                        if ipv6prefix_hash.get(prefix) == Some(&old.id) {
-                            ipv6prefix_hash.remove(prefix);
-                        }
+                    remove_address(&mut ipv4addr_hash, &old.ipv4addr, old.id);
+                    if let Some(prefix) = &old.ipv6prefix_string {
+                        remove_address(&mut ipv6prefix_hash, prefix, old.id);
                     }
                     if let Some(ue_sm) = ue_sm_list.get_mut(&ue_sm_id) {
                         ue_sm.sess_ids.retain(|&sid| sid != old.id);
@@ -3141,11 +3156,9 @@ impl PcfContext {
             #[cfg(feature = "ambr-override")]
             crate::ambr_override::forget(&sess.sm_policy_id);
             sm_policy_id_hash.remove(&sess.sm_policy_id);
-            if sess.ipv4addr != 0 {
-                ipv4addr_hash.remove(&sess.ipv4addr);
-            }
-            if let Some(ref prefix_str) = sess.ipv6prefix_string {
-                ipv6prefix_hash.remove(prefix_str);
+            remove_address(&mut ipv4addr_hash, &sess.ipv4addr, id);
+            if let Some(prefix) = &sess.ipv6prefix_string {
+                remove_address(&mut ipv6prefix_hash, prefix, id);
             }
             // Remove session ID from UE SM, and the UE SM itself with its last
             // session (#892): nothing else ever removed it, so the list grew by
@@ -3366,9 +3379,7 @@ impl PcfContext {
     fn reindex_address(&self, v4: u32, v6: Option<&str>, sess: &PcfSess) {
         if v4 != sess.ipv4addr {
             let mut hash = write_through_poison(&self.ipv4addr_hash);
-            if v4 != 0 {
-                hash.remove(&v4);
-            }
+            remove_address(&mut hash, &v4, sess.id);
             if sess.ipv4addr != 0 {
                 hash.insert(sess.ipv4addr, sess.id);
             }
@@ -3376,7 +3387,7 @@ impl PcfContext {
         if v6 != sess.ipv6prefix_string.as_deref() {
             let mut hash = write_through_poison(&self.ipv6prefix_hash);
             if let Some(old) = v6 {
-                hash.remove(old);
+                remove_address(&mut hash, old, sess.id);
             }
             if let Some(new) = &sess.ipv6prefix_string {
                 hash.insert(new.clone(), sess.id);
