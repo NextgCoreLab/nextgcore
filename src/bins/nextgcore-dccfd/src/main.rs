@@ -476,9 +476,13 @@ async fn main() -> Result<()> {
     let mut sbi_config = SbiServerConfig::new(bind_addr)
         .with_oauth2_callback_exemptions(oauth2_callback_exemptions());
     if args.tls {
-        if let (Some(cert), Some(key)) = (args.tls_cert.clone(), args.tls_key.clone()) {
-            sbi_config = sbi_config.with_tls(key, cert);
-        }
+        // #3689: the default paths of the other NFs. A file that is missing stops the start.
+        let cert = args.tls_cert.as_deref();
+        let key = args.tls_key.as_deref();
+        sbi_config = sbi_config.with_tls(
+            key.unwrap_or("/etc/nextgcore/tls/server.key"),
+            cert.unwrap_or("/etc/nextgcore/tls/server.crt"),
+        );
     }
     let require_oauth2 = oauth2_required(&args.config);
     // #1665: the outbound token client follows the SBI security profile as well

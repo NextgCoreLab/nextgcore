@@ -96,7 +96,7 @@ From the clap `Args` struct in `src/bins/nextgcore-seppd/src/main.rs`:
 | `--sbi-port` | u16 | `7777` | Consumer-facing SBI server port. |
 | `--n32-addr` | string | unset | N32 listener address. The N32 listener starts **only** if both `--n32-addr` and `--n32-port` are given. |
 | `--n32-port` | u16 | unset | N32 listener port. |
-| `--tls` | flag | off | Enable TLS on both the SBI server and the N32 listener/client. |
+| `--tls` | flag | off | Enable TLS on both the SBI server and the N32 listener/client. Without `--tls-cert` and `--tls-key` seppd does not start under `dev`, and never with an N32 listener (#3689). |
 | `--tls-cert` | path | unset | TLS server certificate (PEM). |
 | `--tls-key` | path | unset | TLS server private key (PEM). |
 | `--sender` | string | unset | This SEPP's FQDN; when set it is sent as `3gpp-sbi-sender-sepp` on N32-f, otherwise the header is omitted. |

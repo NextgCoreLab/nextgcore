@@ -345,6 +345,24 @@ pub fn apply_sbi_security_profile(
     apply_sbi_security_policy(config, profile, &policy, nf_type, nrf_uri)
 }
 
+/// What the listener of `config` lacks under [`SbiProfile::Dev`], for the log: with `--tls`
+/// it serves TLS there too (#3689).
+fn dev_profile_notice(config: &crate::server::SbiServerConfig) -> String {
+    let (serves, exposed) = match config.scheme {
+        crate::types::UriScheme::Https => ("TLS", "anyone who can reach this NF"),
+        crate::types::UriScheme::Http => ("cleartext h2c", "anything on the path"),
+    };
+    let certificates = match config.verify_client {
+        true => "",
+        false => "no client-certificate verification and ",
+    };
+    format!(
+        "SBI security profile is DEV ({SBI_PROFILE_ENV}): serving {serves} with {certificates}no \
+         access-token verification. Subscriber identifiers, authentication vectors and session \
+         context are readable and modifiable by {exposed}. Do not run this in production."
+    )
+}
+
 /// [`apply_sbi_security_profile`] against an explicit policy.
 ///
 /// Split out so the production path is testable without writing to the policy's
@@ -363,13 +381,7 @@ pub fn apply_sbi_security_policy(
     crate::other_nrfs::check_configured().map_err(SbiError::ServerError)?;
     crate::delegated::check_configured(nf_type).map_err(SbiError::ServerError)?;
     if profile == SbiProfile::Dev {
-        log::warn!(
-            "SBI security profile is DEV ({SBI_PROFILE_ENV}): serving cleartext h2c with \
-             no client-certificate verification and no access-token verification. \
-             Subscriber identifiers, authentication vectors and session context are \
-             readable and modifiable by anything on the path. Do not run this in \
-             production."
-        );
+        log::warn!("{}", dev_profile_notice(&config));
         return Ok(config);
     }
 
@@ -814,6 +826,19 @@ mod profile_tests {
         // And nothing else drifted.
         assert_eq!(after.addr, before.addr);
         assert_eq!(after.max_request_body_size, before.max_request_body_size);
+    }
+
+    #[test]
+    fn the_dev_notice_says_what_the_listener_serves_3689() {
+        let clear = dev_profile_notice(&cfg());
+        assert!(clear.contains("serving cleartext h2c with no client-certificate verification"));
+        assert!(clear.contains("by anything on the path"));
+        let mut tls = cfg().with_tls("k", "c");
+        let notice = dev_profile_notice(&tls);
+        assert!(notice.contains("serving TLS with no client-certificate verification and no"));
+        assert!(!notice.contains("clear") && notice.contains("by anyone who can reach"));
+        tls.verify_client = true;
+        assert!(dev_profile_notice(&tls).contains("serving TLS with no access-token"));
     }
 
     /// **Issue #63.** The production profile refuses to start when its

@@ -41,6 +41,7 @@ p256 = { workspace = true, features = ["ecdsa", "pem", "pkcs8"] }
 elliptic-curve = { workspace = true, features = ["sec1", "pem"] }
 
 [dev-dependencies]
+nextgcore-sbi = { workspace = true, features = ["test-support"] }
 # Tests with a stopped clock.
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true

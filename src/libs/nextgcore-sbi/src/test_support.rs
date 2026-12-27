@@ -34,6 +34,8 @@ pub mod oauth2;
 pub mod restoration_peers;
 #[cfg(feature = "test-support")]
 pub mod served_subscribers;
+#[cfg(any(test, feature = "test-support"))]
+mod tls_option;
 pub mod user_consent;
 #[cfg(any(test, feature = "test-support"))]
 pub use callback_base::assert_callback_base_follows_listener;
@@ -49,6 +51,8 @@ pub use listener_profile::assert_listener_follows_sbi_profile;
 pub use nf_process::{
     claim_port, free_port_on, has_local_addr, spawn_port, NfProcess, NfSpawn, ADDR_IN_USE,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use tls_option::assert_tls_option_is_kept;
 
 /// Every port this module has handed out in this process, by either route.
 ///
