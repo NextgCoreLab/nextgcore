@@ -155,6 +155,26 @@ fn is_cca_of(cca: &str, nf_instance_id: &str) -> bool {
     })
 }
 
+/// Whether the audience of the consumer's assertion has the NF type of the producer (TS
+/// 33.501 §13.3.8.2). When the request does not say which type that is, every one but the
+/// NRF counts. The producer verifies the assertion, the SCP does not here.
+pub fn assertion_is_for_the_producer(request: &SbiRequest) -> bool {
+    let audience = header(request, custom_header::CLIENT_CREDENTIALS)
+        .and_then(|cca| jwt_part(cca, 1)?.get("aud").cloned());
+    let audience = match audience {
+        Some(serde_json::Value::Array(types)) => types,
+        one => one.into_iter().collect(),
+    };
+    let producer = header(request, discovery_header::TARGET_NF_TYPE);
+    audience
+        .iter()
+        .filter_map(|nf_type| nf_type.as_str())
+        .any(|nf_type| match producer {
+            Some(producer) => nf_type.eq_ignore_ascii_case(producer),
+            None => !nf_type.eq_ignore_ascii_case(CCA_AUDIENCE),
+        })
+}
+
 /// The NF types of the certificate that signed a CCA.
 fn nf_types_of_signer(cca: &str) -> Vec<String> {
     match jwt_part(cca, 0).map(|jose| cert_reference_from_jose_header(&jose)) {

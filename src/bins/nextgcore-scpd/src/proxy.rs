@@ -45,10 +45,14 @@ use crate::access_token::consumer_token_serves;
 use crate::binding::{binding_queries, set_query, Members, ProducerQuery, MAX_QUERIES};
 use crate::cache::BoundedCache;
 use crate::circuit_breaker::{Admission, CircuitBreaker};
-use crate::consumer_identity::{claimed_consumer, Consumer, Own, Policy, Refusal, Sender};
+use crate::consumer_identity::{
+    assertion_is_for_the_producer, claimed_consumer, Consumer, Own, Policy, Refusal, Sender,
+};
 use crate::location::absolute_location;
 use crate::next_hop::{NextHop, NextHops, NoSepp, Plmn};
+use crate::nrfs::{Nrf, Nrfs, Refused};
 use crate::overload::{Overloaded, Peer, ProducerOverload, SetDecisions};
+use crate::reselection::{no_retries, response_info_says, Attempts};
 use crate::sbi_path::{
     class_of_notification_type, discovery_cache_key, parse_search_result,
     rank_default_subscriptions, rank_nf_service_endpoints, DiscoveryCache, EndpointSelectionError,
@@ -125,6 +129,9 @@ pub struct ScpProxyConfig {
     /// (e.g. `http://127.0.0.1:7777`). When unset, Model D requests are
     /// rejected with 503.
     pub nrf_uri: Option<String>,
+    /// Further NRFs that a consumer may name in `3gpp-Sbi-Nrf-Uri` (TS 29.500 §6.10.3.2).
+    /// It may also name `nrf_uri`, and no other is ever asked.
+    pub other_nrf_uris: Vec<String>,
     /// Upstream connect timeout.
     pub connect_timeout: Duration,
     /// Upstream request timeout.
@@ -185,6 +192,7 @@ impl Default for ScpProxyConfig {
     fn default() -> Self {
         Self {
             nrf_uri: None,
+            other_nrf_uris: Vec::new(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             nf_instance_id: None,
@@ -295,6 +303,8 @@ struct WantedToken {
     /// `3gpp-Sbi-Access-Scope` when the consumer sent it, else the scope the
     /// request needs ([`delegated_token_scope`]).
     scope: String,
+    /// The client for the NRF to request it from.
+    oauth2: Arc<OAuth2Client>,
 }
 
 /// The answer to a request with delegated discovery whose consumer was not accepted. For a
@@ -466,17 +476,7 @@ impl Drop for CircuitPermit {
 /// Whether an error says that the resource moved to the producer that answered
 /// (`context-transferred=true`, TS 29.500 §5.2.3.3.8).
 fn context_transferred(response: &SbiResponse) -> bool {
-    response
-        .http
-        .get_header(custom_header::RESPONSE_INFO)
-        .is_some_and(|info| {
-            info.split([';', ',']).any(|parameter| {
-                parameter.split_once('=').is_some_and(|(name, value)| {
-                    name.trim().eq_ignore_ascii_case("context-transferred")
-                        && value.trim().eq_ignore_ascii_case("true")
-                })
-            })
-        })
+    response.status >= 400 && response_info_says(response, "context-transferred")
 }
 
 /// The listener of the SCP hands over request bodies as they came: the SCP sends
@@ -503,6 +503,15 @@ fn parse_max_forward_hops(value: &str) -> Option<(u32, Option<String>)> {
         }
     }
     Some((count, nodetype))
+}
+
+/// How many further SCPs the request may go through (TS 29.500 §6.10.10.2). `None` when it
+/// does not say so.
+fn scp_hops_left(headers: &HashMap<String, String>) -> Option<u32> {
+    let (count, nodetype) = parse_max_forward_hops(header_get(headers, MAX_FORWARD_HOPS_HEADER)?)?;
+    nodetype
+        .is_none_or(|nodetype| nodetype.eq_ignore_ascii_case("scp"))
+        .then_some(count)
 }
 
 /// `<x>` of a `3gpp-Sbi-Discovery-<x>` header name, in lower case: the name of the
@@ -611,6 +620,9 @@ struct Undeliverable {
     /// The transport error, or `None` when the SCP's own circuit breaker for this
     /// producer was Open and nothing was sent at all.
     error: Option<SbiError>,
+    /// The SCP tried to connect. That counts as the one time that a request without
+    /// retries is sent.
+    tried: bool,
 }
 
 /// The result of forwarding to **one** producer (scpd-#209).
@@ -627,7 +639,22 @@ enum ForwardOutcome {
     /// An SCP-originated answer no other candidate could improve on: a delegated
     /// token the NRF refused (same for every instance of the target NF type), or
     /// a transport failure that may have delivered the request already.
-    Final(SbiResponse),
+    Final {
+        response: SbiResponse,
+        /// The request was sent.
+        sent: bool,
+    },
+}
+
+impl ForwardOutcome {
+    /// Whether the producer had the request, or the SCP could not connect to it.
+    fn was_tried(&self) -> bool {
+        match self {
+            Self::Answered(_) => true,
+            Self::Undeliverable(undeliverable) => undeliverable.tried,
+            Self::Final { sent, .. } => *sent,
+        }
+    }
 }
 
 /// True when `err` proves the request never left the SCP, so replaying it on
@@ -1181,23 +1208,23 @@ pub struct ScpProxy {
     /// target do not re-query the NRF (TS 29.500 §6.10.3). Per-instance (not the
     /// process-global cache) so each SCP — and each test — has an isolated view.
     discovery_cache: DiscoveryCache,
-    /// Shared OAuth2 client (consumer-side, client-credentials grant against
-    /// the NRF). `Some` only when an NRF URI is configured; `None` disables
-    /// delegated token acquisition (Authorization is then left as received).
-    oauth2: Option<Arc<OAuth2Client>>,
+    /// The NRFs, each with an OAuth2 client for the tokens of the consumers. Without one
+    /// the SCP requests no token, and `Authorization` is left as received.
+    nrfs: Nrfs,
 }
 
 impl ScpProxy {
     pub fn new(config: ScpProxyConfig) -> Self {
         // The SCP asks its NRF for tokens for its consumers, lazily per
         // (consumer, target NF type, scope). It requests none for itself.
-        let oauth2 = config.nrf_uri.as_deref().map(|nrf_uri| {
-            let nf_instance_id = config
+        let nrfs = Nrfs::new(
+            config.nrf_uri.as_deref(),
+            &config.other_nrf_uris,
+            config
                 .nf_instance_id
-                .clone()
-                .unwrap_or_else(|| DEFAULT_SCP_NF_INSTANCE_ID.to_string());
-            Arc::new(OAuth2Client::new(nrf_uri, nf_instance_id, NfType::Scp))
-        });
+                .as_deref()
+                .unwrap_or(DEFAULT_SCP_NF_INSTANCE_ID),
+        );
         let max = config.max_cache_entries;
         let ttl = config.cache_ttl;
         Self {
@@ -1205,7 +1232,7 @@ impl ScpProxy {
             circuit_breakers: BoundedCache::new(max, ttl),
             overload: ProducerOverload::new(ShedPolicy::resolve()),
             discovery_cache: DiscoveryCache::with_max_entries(max),
-            oauth2,
+            nrfs,
             config,
         }
     }
@@ -1301,14 +1328,8 @@ impl ScpProxy {
         })
     }
 
-    /// scpd-04: ingress loop / hop-exhaustion guard (TS 29.500 §6.10.10).
-    /// Returns a Server-stamped error when the request must be rejected:
-    /// - own `SCP-<FQDN>` already present in a received `Via` → 400
-    ///   `MSG_LOOP_DETECTED` (§6.10.10.3);
-    /// - an scp-typed `3gpp-Sbi-Max-Forward-Hops` of `0` → 502
-    ///   `MAX_SCP_HOPS_REACHED` (§6.10.10.2).
-    ///
-    /// A normal single-hop request (no `Via`, no hop header) is never blocked.
+    /// scpd-04: the loop guard. An own `SCP-<FQDN>` in a received `Via` is answered with
+    /// 400 `MSG_LOOP_DETECTED` (TS 29.500 §6.10.10.3).
     fn ingress_guard(&self, request: &SbiRequest) -> Option<SbiResponse> {
         if let Some(via) = request.http.get_header(VIA_HEADER) {
             if self.via_lists_self(via) {
@@ -1320,45 +1341,16 @@ impl ScpProxy {
                 )));
             }
         }
-        if let Some(mfh) = request.http.get_header(MAX_FORWARD_HOPS_HEADER) {
-            if let Some((count, nodetype)) = parse_max_forward_hops(mfh) {
-                let applies = nodetype
-                    .as_deref()
-                    .map(|n| n.eq_ignore_ascii_case("scp"))
-                    .unwrap_or(true);
-                if applies && count == 0 {
-                    return Some(self.stamp_server(problem_response(
-                        502,
-                        "Bad Gateway",
-                        "Maximum number of SCP hops reached",
-                        "MAX_SCP_HOPS_REACHED",
-                    )));
-                }
-            }
-        }
         None
     }
 
-    /// scpd-04: on a forwarded request, decrement an scp-typed
-    /// `3gpp-Sbi-Max-Forward-Hops` (only when present — never added when absent,
-    /// to keep the single-hop wire unchanged) and insert this SCP's `Via`.
-    fn apply_forward_loop_headers(&self, headers: &mut HashMap<String, String>) {
-        if let Some(mfh) = header_get(headers, MAX_FORWARD_HOPS_HEADER).cloned() {
-            if let Some((count, nodetype)) = parse_max_forward_hops(&mfh) {
-                let applies = nodetype
-                    .as_deref()
-                    .map(|n| n.eq_ignore_ascii_case("scp"))
-                    .unwrap_or(true);
-                if applies {
-                    let dec = count.saturating_sub(1);
-                    let nt = nodetype.unwrap_or_else(|| "scp".to_string());
-                    header_set(
-                        headers,
-                        MAX_FORWARD_HOPS_HEADER,
-                        format!("{dec}; nodetype={nt}"),
-                    );
-                }
-            }
+    /// The loop protection of a forwarded request: this SCP's `Via`, and `to_scp`, when the
+    /// next hop is an SCP, one less in an scp-typed `3gpp-Sbi-Max-Forward-Hops` (TS 29.500
+    /// §6.10.10.2). That header is never added.
+    fn apply_forward_loop_headers(&self, headers: &mut HashMap<String, String>, to_scp: bool) {
+        if let Some(hops) = scp_hops_left(headers).filter(|_| to_scp) {
+            let value = format!("{}; nodetype=scp", hops.saturating_sub(1));
+            header_set(headers, MAX_FORWARD_HOPS_HEADER, value);
         }
         self.append_request_via(headers);
     }
@@ -1438,10 +1430,17 @@ impl ScpProxy {
     /// as received: the consumer's token serves, this SCP has no NRF, or the request
     /// does not have what a consumer adds for the SCP to request one (the target and
     /// requester NF types).
-    fn wanted_token(&self, request: &SbiRequest, now: u64) -> Result<Option<WantedToken>, Refusal> {
-        if self.oauth2.is_none() || consumer_token_serves(request, now) {
+    ///
+    /// `nrf` is the one to request it from.
+    fn wanted_token(
+        &self,
+        request: &SbiRequest,
+        now: u64,
+        nrf: Option<&Nrf>,
+    ) -> Result<Option<WantedToken>, Refusal> {
+        let Some(nrf) = nrf.filter(|_| !consumer_token_serves(request, now)) else {
             return Ok(None);
-        }
+        };
 
         let access_scope = request
             .http
@@ -1476,6 +1475,7 @@ impl ScpProxy {
         Ok(Some(WantedToken {
             target_nf_type,
             scope,
+            oauth2: nrf.oauth2.clone(),
         }))
     }
 
@@ -1536,13 +1536,25 @@ impl ScpProxy {
         self.stamp_server(identity_refusal_response(refusal, needs_token))
     }
 
+    /// The answer to a `3gpp-Sbi-Nrf-Uri` that this SCP does not follow. That NRF is not
+    /// contacted, and no other one is asked in its place: it would know other producers.
+    fn refuse_nrf(&self, refused: Refused) -> SbiResponse {
+        let mut problem = ProblemDetails::with_status(400)
+            .with_title("Bad Request")
+            .with_detail(format!("{}: {}", custom_header::NRF_URI, refused.0))
+            .with_cause("OPTIONAL_IE_INCORRECT");
+        problem.invalid_params = Some(vec![InvalidParam {
+            param: custom_header::NRF_URI.to_string(),
+            reason: Some(refused.0.to_string()),
+        }]);
+        self.stamp_server(SbiResponse::with_status(400).with_problem(&problem))
+    }
+
     /// The producer's access token for `grant`. The cache serves only a consumer
     /// this SCP verified on this request ([`Consumer::may_use_cached_token`]); for
     /// any other the NRF is asked each time.
-    async fn delegated_token(
-        oauth2: &OAuth2Client,
-        grant: &TokenGrant,
-    ) -> Result<String, SbiError> {
+    async fn delegated_token(grant: &TokenGrant) -> Result<String, SbiError> {
+        let oauth2 = &grant.wanted.oauth2;
         let (consumer, target) = (&grant.consumer.token, grant.wanted.target_nf_type);
         if grant.consumer.may_use_cached_token() {
             oauth2
@@ -1713,12 +1725,13 @@ impl ScpProxy {
     /// and select a producer. The requester identity comes from
     /// `3gpp-Sbi-Discovery-requester-nf-type` (NOT User-Agent).
     ///
-    /// Returns the producers that `query` means, in the order in which to try them.
+    /// `nrf` is the one to ask. Returns the producers that `query` means, in the order in which to try them.
     /// There is at least one.
     async fn discover(
         &self,
         request: &SbiRequest,
         query: &ProducerQuery,
+        nrf: Option<&Nrf>,
     ) -> Result<Vec<DiscoveredProducer>, SbiResponse> {
         let ProducerQuery {
             factors,
@@ -1739,10 +1752,19 @@ impl ScpProxy {
             }
         }
 
+        let nrf = nrf.ok_or_else(|| {
+            problem_response(
+                503,
+                "Service Unavailable",
+                "SCP has no NRF configured for delegated discovery",
+                "NRF_NOT_AVAILABLE",
+            )
+        })?;
+
         // Every factor is in the key, those that name the requester included: the
         // NRF applies the access lists of the producers to them (TS 29.500
-        // §6.10.3.4 NOTE 2, TS 29.510 §5.3.2.2.2).
-        let cache_key = discovery_cache_key(factors);
+        // §6.10.3.4 NOTE 2, TS 29.510 §5.3.2.2.2). Another NRF has other producers.
+        let cache_key = format!("{}|{}", nrf.uri, discovery_cache_key(factors));
 
         // The endpoint is the one of the service and API version in the request URI
         // (TS 29.510 §6.2.6.2).
@@ -1784,15 +1806,7 @@ impl ScpProxy {
             return Ok(producers);
         }
 
-        let nrf_uri = self.config.nrf_uri.as_deref().ok_or_else(|| {
-            problem_response(
-                503,
-                "Service Unavailable",
-                "SCP has no NRF configured for delegated discovery",
-                "NRF_NOT_AVAILABLE",
-            )
-        })?;
-        let nrf = ApiRoot::parse(nrf_uri).map_err(|e| {
+        let nrf = nrf.api_root.as_ref().map_err(|e| {
             problem_response(
                 503,
                 "Service Unavailable",
@@ -1803,16 +1817,13 @@ impl ScpProxy {
 
         let mut disc = SbiRequest::get(format!("{}/nnrf-disc/v1/nf-instances", nrf.prefix));
         for (name, value) in factors {
-            // `hnrf-uri` names an NRF; it is no nnrf-disc parameter.
-            if name != "hnrf-uri" {
-                disc = disc.with_param(name, value);
-            }
+            disc = disc.with_param(name, value);
         }
 
         // scpd-#211: an NRF that cannot be reached is reported as the NRF, not as
         // the target NF (TS 29.500 §6.10.8.2).
         let response = self
-            .client_for_nrf(&nrf)
+            .client_for_nrf(nrf)
             .send_request(disc)
             .await
             .map_err(|e| nrf_unreachable_response(&nrf.to_uri(), &e))?;
@@ -1880,7 +1891,7 @@ impl ScpProxy {
                 }
                 success && absolute.is_some()
             }
-            None => success || (relayed.status >= 400 && context_transferred(relayed)),
+            None => success || context_transferred(relayed),
         };
         if names_target
             && relayed
@@ -1915,6 +1926,7 @@ impl ScpProxy {
                     error: Some(SbiError::ConnectionError(
                         "in another PLMN, and the SCP knows no SEPP".to_string(),
                     )),
+                    tried: false,
                 })
             }
         }
@@ -1963,13 +1975,28 @@ impl ScpProxy {
                     "{} is not https; the production SBI profile forwards over TLS only",
                     target.to_uri()
                 ))),
+                tried: false,
             });
+        }
+
+        let to_scp = matches!(hop, NextHop::Scp { .. });
+        if to_scp && scp_hops_left(&request.http.headers) == Some(0) {
+            return ForwardOutcome::Final {
+                response: self.stamp_server(problem_response(
+                    502,
+                    "Bad Gateway",
+                    "Maximum number of SCP hops reached",
+                    "MAX_SCP_HOPS_REACHED",
+                )),
+                sent: false,
+            };
         }
 
         let Some(permit) = self.circuit_permit(&next.authority_key()) else {
             return ForwardOutcome::Undeliverable(Undeliverable {
                 target: target.to_uri(),
                 error: None,
+                tried: false,
             });
         };
 
@@ -1992,9 +2019,7 @@ impl ScpProxy {
         fwd.http.parts = request.http.parts.clone();
         fwd.http.binary_content = request.http.binary_content.clone();
 
-        // scpd-04: loop protection — decrement an scp-typed Max-Forward-Hops and
-        // insert this SCP's Via on the forwarded request (TS 29.500 §6.10.10).
-        self.apply_forward_loop_headers(&mut fwd.http.headers);
+        self.apply_forward_loop_headers(&mut fwd.http.headers, to_scp);
 
         if let Some(root) = hop.relay() {
             let kept = headers_for_relay(&request.http.headers, hop.selects());
@@ -2014,12 +2039,14 @@ impl ScpProxy {
             sets: relay.sets,
         };
 
-        // The consumer's CCA authenticates it to the NRF's token endpoint; it is
-        // not a producer-facing credential and must not travel onward
-        // (TS 29.500 §5.2.3.2: it is consumed by the token request we make on
-        // the consumer's behalf, below). An SCP that selects makes that request when
-        // this one does not, and needs the assertion for it.
-        if grant.is_some() || !hop.selects() {
+        // The consumer's assertion goes to those that it is for (TS 33.501 §13.3.8.2,
+        // §13.4.1.3): the producer when the audience has its NF type, and an SCP that
+        // selects when that SCP is to request the token. A producer in another PLMN cannot
+        // verify it (§13.3.8.1).
+        let for_the_producer =
+            !matches!(hop, NextHop::Sepp(_)) && assertion_is_for_the_producer(request);
+        let for_the_token = grant.is_none() && hop.selects();
+        if !for_the_producer && !for_the_token {
             fwd.http
                 .headers
                 .retain(|k, _| !k.eq_ignore_ascii_case(custom_header::CLIENT_CREDENTIALS));
@@ -2037,8 +2064,8 @@ impl ScpProxy {
         // producer just refused.
         let retry_fwd = grant.map(|_| fwd.clone());
 
-        if let (Some(oauth2), Some(grant)) = (self.oauth2.as_ref(), grant) {
-            match Self::delegated_token(oauth2, grant).await {
+        if let Some(grant) = grant {
+            match Self::delegated_token(grant).await {
                 Ok(token) => fwd
                     .http
                     .set_header("Authorization", format!("Bearer {token}")),
@@ -2047,9 +2074,10 @@ impl ScpProxy {
                     // for (consumer, target NF TYPE, scope), so every instance
                     // of that type would get the same refusal — reselecting
                     // would just repeat the NRF round-trip.
-                    return ForwardOutcome::Final(
-                        self.stamp_server(token_acquisition_failure_response(&e)),
-                    );
+                    return ForwardOutcome::Final {
+                        response: self.stamp_server(token_acquisition_failure_response(&e)),
+                        sent: false,
+                    };
                 }
             }
         }
@@ -2069,11 +2097,13 @@ impl ScpProxy {
                     ForwardOutcome::Undeliverable(Undeliverable {
                         target: target.to_uri(),
                         error: Some(e),
+                        tried: true,
                     })
                 } else {
-                    ForwardOutcome::Final(
-                        self.stamp_server(upstream_error_response(&target.to_uri(), &e)),
-                    )
+                    ForwardOutcome::Final {
+                        response: self.stamp_server(upstream_error_response(&target.to_uri(), &e)),
+                        sent: true,
+                    }
                 };
             }
         };
@@ -2082,18 +2112,20 @@ impl ScpProxy {
         // 401/403 + a Bearer `WWW-Authenticate`, the cached token was refused —
         // invalidate it, mint a fresh one, and retry exactly once
         // (TS 29.500 §6.10.11.2.3). If it still fails, the response is relayed.
-        // Without a fresh token there is nothing to retry with.
+        // Without a fresh token there is nothing to retry with. Neither is there a retry
+        // when the consumer or the producer wants none (§5.2.3.3.13, §5.2.3.3.8).
         if matches!(upstream.status, 401 | 403) && www_authenticate_is_bearer(&upstream) {
-            if let (Some(oauth2), Some(grant), Some(mut retry)) =
-                (self.oauth2.as_ref(), grant, retry_fwd)
-            {
+            let once = no_retries(request) || response_info_says(&upstream, "no-retry");
+            if let (Some(grant), Some(mut retry)) = (grant, retry_fwd) {
                 // #101 criterion 4: evict only THIS consumer's token. The
                 // producer refused a token minted for this consumer, which says
                 // nothing about any other consumer's — and clearing the whole
                 // cache would make one consumer's 401 re-mint the entire
                 // fleet's tokens.
                 if grant.consumer.may_use_cached_token() {
-                    oauth2
+                    grant
+                        .wanted
+                        .oauth2
                         .invalidate_token(
                             &grant.consumer.token,
                             grant.wanted.target_nf_type,
@@ -2101,8 +2133,13 @@ impl ScpProxy {
                         )
                         .await;
                 }
-                match Self::delegated_token(oauth2, grant).await {
-                    Ok(token) => {
+                let fresh = match once {
+                    true => None,
+                    false => Some(Self::delegated_token(grant).await),
+                };
+                match fresh {
+                    None => {}
+                    Some(Ok(token)) => {
                         retry
                             .http
                             .set_header("Authorization", format!("Bearer {token}"));
@@ -2110,7 +2147,7 @@ impl ScpProxy {
                             upstream = retried;
                         }
                     }
-                    Err(_) => log::warn!(
+                    Some(Err(_)) => log::warn!(
                         "SCP: no fresh access token after the producer refused the last \
                          one; relaying the producer's answer"
                     ),
@@ -2134,8 +2171,9 @@ impl ScpProxy {
 
         // scpd-02/scpd-12: tell the consumer which producer the SCP (re)selected,
         // in `nfinst=<uuid>[; nfset=<set>]` ABNF form, plus its NF group id —
-        // gated to success responses (TS 29.500 §5.2.3.2.8 / §6.10.3.4).
-        if (200..=299).contains(&upstream.status) {
+        // for a success, and for an error of a producer that has the context now
+        // (TS 29.500 §5.2.3.2.8 / §6.10.3.4).
+        if (200..=299).contains(&upstream.status) || context_transferred(&upstream) {
             // scpd-#208: PRESERVE a Producer-Id the producer or a downstream SCP
             // already supplied instead of overwriting it (§6.10.3.4). `set_header`
             // replaced it, which discarded the more authoritative value: a
@@ -2189,14 +2227,37 @@ impl ScpProxy {
     /// `queries` find follow, one query after the other. A producer is only left for the
     /// next one when the request provably never got to it. `max_producer_attempts`
     /// bounds the number of producers, the named one included, and [`MAX_QUERIES`] the
-    /// number of queries, those that find nothing included.
+    /// number of queries, those that find nothing included. `nrf` is the one to ask.
+    ///
+    /// A consumer can ask for one attempt only, and an error tells it which producers were
+    /// tried, see [`Attempts::tell`].
     async fn forward_to_first_reachable(
         &self,
         request: &SbiRequest,
         named: Option<ApiRoot>,
         queries: Vec<ProducerQuery>,
+        nrf: Option<&Nrf>,
         grant: Option<TokenGrant>,
     ) -> SbiResponse {
+        let mut attempts = Attempts::default();
+        let mut response = self
+            .try_producers(request, named, queries, nrf, grant, &mut attempts)
+            .await;
+        attempts.tell(&mut response, no_retries(request));
+        response
+    }
+
+    /// [`Self::forward_to_first_reachable`], with the attempts noted.
+    async fn try_producers(
+        &self,
+        request: &SbiRequest,
+        named: Option<ApiRoot>,
+        queries: Vec<ProducerQuery>,
+        nrf: Option<&Nrf>,
+        grant: Option<TokenGrant>,
+        attempts: &mut Attempts,
+    ) -> SbiResponse {
+        let once = no_retries(request);
         let max_attempts = self.config.max_producer_attempts.max(1);
         let asked_plmns = target_plmns(&request.http);
         let mut tried: Vec<ApiRoot> = Vec::new();
@@ -2224,11 +2285,14 @@ impl ScpProxy {
                 plmns: &asked_plmns,
                 ..RelayContext::default()
             };
-            match self
+            let outcome = self
                 .forward_once(request, &target, relay, grant.clone())
-                .await
-            {
-                ForwardOutcome::Answered(response) | ForwardOutcome::Final(response) => {
+                .await;
+            if outcome.was_tried() {
+                attempts.note_named();
+            }
+            match outcome {
+                ForwardOutcome::Answered(response) | ForwardOutcome::Final { response, .. } => {
                     return response
                 }
                 ForwardOutcome::Undeliverable(u) => {
@@ -2242,7 +2306,7 @@ impl ScpProxy {
         let mut queries = std::collections::VecDeque::from(queries);
         let mut asked = 0;
         'queries: while let Some(query) = queries.pop_front() {
-            if tried.len() >= max_attempts {
+            if tried.len() >= max_attempts || (once && !attempts.is_empty()) {
                 break;
             }
             if asked == MAX_QUERIES {
@@ -2253,7 +2317,7 @@ impl ScpProxy {
                 break;
             }
             asked += 1;
-            let producers = match self.discover(request, &query).await {
+            let producers = match self.discover(request, &query, nrf).await {
                 Ok(producers) => producers,
                 Err(response) => {
                     // The next query would not fare better at an NRF that is out of
@@ -2284,6 +2348,9 @@ impl ScpProxy {
                 );
             }
             for producer in producers {
+                if once && !attempts.is_empty() {
+                    break 'queries;
+                }
                 if tried.contains(&producer.target) || held_back.contains(&producer.target) {
                     continue;
                 }
@@ -2338,11 +2405,14 @@ impl ScpProxy {
                     notification
                 });
                 let request = notification.as_ref().unwrap_or(request);
-                match self
+                let outcome = self
                     .forward_once(request, &producer.target, relay, grant.clone())
-                    .await
-                {
-                    ForwardOutcome::Answered(response) | ForwardOutcome::Final(response) => {
+                    .await;
+                if outcome.was_tried() {
+                    attempts.note(&producer.nf_instance_id, producer_id.as_deref());
+                }
+                match outcome {
+                    ForwardOutcome::Answered(response) | ForwardOutcome::Final { response, .. } => {
                         return response
                     }
                     ForwardOutcome::Undeliverable(u) => {
@@ -2386,7 +2456,7 @@ impl ScpProxy {
         };
         let relay = RelayContext::default();
         match self.forward_by(request, scp, &hop, relay, grant).await {
-            ForwardOutcome::Answered(response) | ForwardOutcome::Final(response) => response,
+            ForwardOutcome::Answered(response) | ForwardOutcome::Final { response, .. } => response,
             ForwardOutcome::Undeliverable(u) if u.error.is_none() => {
                 self.stamp_server(circuit_open_response(&u.target))
             }
@@ -2415,7 +2485,7 @@ impl ScpProxy {
     /// Handle one inbound SBI request end-to-end (the server handler entry
     /// point).
     pub async fn handle(&self, mut request: SbiRequest) -> SbiResponse {
-        // scpd-04: reject looped / hop-exhausted requests before any forwarding.
+        // scpd-04: reject looped requests before any forwarding.
         if let Some(rejection) = self.ingress_guard(&request) {
             return rejection;
         }
@@ -2449,7 +2519,7 @@ impl ScpProxy {
                     nextgcore_sbi::log_redact::redact_callback_tokens(&request.header.uri),
                     target.to_uri()
                 );
-                self.forward_to_first_reachable(&request, Some(target), Vec::new(), None)
+                self.forward_to_first_reachable(&request, Some(target), Vec::new(), None, None)
                     .await
             }
             // No token either: a default subscription is a callback too.
@@ -2463,6 +2533,10 @@ impl ScpProxy {
                 if let Some(scp) = self.config.next_hops.selecting_scp() {
                     return self.delegate(&request, scp, None).await;
                 }
+                let nrf = match self.nrfs.asked_by(&request) {
+                    Ok(asked) => asked.discovery,
+                    Err(refused) => return self.refuse_nrf(refused),
+                };
                 let subscription = match wanted_subscription(&request.http) {
                     Ok(subscription) => subscription,
                     Err(header) => {
@@ -2482,7 +2556,7 @@ impl ScpProxy {
                     members: Members::default(),
                     subscription: Some(subscription),
                 };
-                self.forward_to_first_reachable(&request, None, vec![query], None)
+                self.forward_to_first_reachable(&request, None, vec![query], nrf, None)
                     .await
             }
             decision @ (RouteDecision::TargetApiRoot(_)
@@ -2490,7 +2564,9 @@ impl ScpProxy {
             | RouteDecision::Discover) => {
                 // Who sent the request is settled first: a refused consumer costs
                 // no NRF request and learns nothing about the producers.
-                let wanted = match self.wanted_token(&request, now) {
+                let asked = self.nrfs.asked_by(&request);
+                let token_nrf = asked.map_or(self.nrfs.own(), |asked| asked.token);
+                let wanted = match self.wanted_token(&request, now, token_nrf) {
                     Ok(wanted) => wanted,
                     Err(refusal) => return self.refuse_sender(&refusal, true),
                 };
@@ -2518,6 +2594,9 @@ impl ScpProxy {
                 // An SCP that selects also selects again when a target is down.
                 let selecting = self.config.next_hops.selecting_scp();
                 if let (None, Some(scp)) = (&named, selecting) {
+                    if let (Err(refused), true) = (asked, needs_token) {
+                        return self.refuse_nrf(refused);
+                    }
                     return self.delegate(&request, scp, grant).await;
                 }
                 // A binding names every producer with the context of the resource, so
@@ -2533,7 +2612,14 @@ impl ScpProxy {
                 if selecting.is_some() || !discovers {
                     queries.clear();
                 }
-                self.forward_to_first_reachable(&request, named, queries, grant)
+                let nrf = match asked {
+                    Ok(asked) => asked.discovery,
+                    Err(refused) if needs_token || !queries.is_empty() => {
+                        return self.refuse_nrf(refused)
+                    }
+                    Err(_) => None,
+                };
+                self.forward_to_first_reachable(&request, named, queries, nrf, grant)
                     .await
             }
             // scpd-03: SCP-originated routing rejection carries our `Server`.
@@ -6044,20 +6130,6 @@ mod tests {
         );
     }
 
-    /// scpd-04: an exhausted scp-typed Max-Forward-Hops → 502
-    /// MAX_SCP_HOPS_REACHED.
-    #[tokio::test]
-    async fn test_ingress_max_hops_reached() {
-        let proxy = ScpProxy::new(dev_config());
-        let req = SbiRequest::get("/nudm-sdm/v1/x")
-            .with_header(MAX_FORWARD_HOPS_HEADER, "0; nodetype=scp")
-            .with_header("3gpp-Sbi-Target-apiRoot", "http://127.0.0.1:1");
-        let response = proxy.handle(req).await;
-        assert_eq!(response.status, 502);
-        let problem: ProblemDetails = response.json_body().unwrap();
-        assert_eq!(problem.cause.as_deref(), Some("MAX_SCP_HOPS_REACHED"));
-    }
-
     /// #2080 (R32's audit): the probe. A consumer forges
     /// `x-forwarded-client-cert` and `x-caller-supi` (in any case) and sends them
     /// through the SCP. The producer sees neither. #2103: the
@@ -6149,10 +6221,10 @@ mod tests {
         );
     }
 
-    /// scpd-04: a normal forward decrements the scp-typed hop count and inserts
-    /// the SCP's own Via on the request seen by the producer.
+    /// scpd-04: the producer sees the SCP's own Via. #3071: the hop count is for SCPs, so
+    /// it stays as it is.
     #[tokio::test]
-    async fn test_forward_decrements_hops_and_inserts_via() {
+    async fn test_forward_keeps_hops_and_inserts_via() {
         let producer_listener = reserve_port();
         let producer_port = producer_listener.port();
         let scp_listener = reserve_port();
@@ -6172,7 +6244,7 @@ mod tests {
             .expect("roundtrip");
         assert_eq!(response.status, 200);
         let echoed: serde_json::Value = response.json_body().unwrap();
-        assert_eq!(echoed["maxHops"], "4; nodetype=scp");
+        assert_eq!(echoed["maxHops"], "5; nodetype=scp");
         assert_eq!(
             echoed["via"].as_str(),
             Some("2.0 SCP-scp.5gc.local"),
@@ -7576,7 +7648,7 @@ mod tests {
                     members: Members::default(),
                     subscription: None,
                 };
-                let producers = match proxy.discover(&request, &query).await {
+                let producers = match proxy.discover(&request, &query, proxy.nrfs.own()).await {
                     Ok(producers) => producers,
                     Err(response) => panic!("status {}", response.status),
                 };
@@ -8064,7 +8136,9 @@ mod tests {
         let (cleartext, addr) = reserve_port().into_parts();
         cleartext.set_nonblocking(true).unwrap();
 
+        const NRF: &str = "https://127.0.0.1:1";
         let proxy = ScpProxy::new(ScpProxyConfig {
+            nrf_uri: Some(NRF.to_string()),
             connect_timeout: Duration::from_millis(500),
             request_timeout: Duration::from_millis(500),
             ..production_config()
@@ -8090,7 +8164,7 @@ mod tests {
         let request = model_d_uecm_request();
         let factors = discovery_factors(&request.http);
         proxy.discovery_cache.put(
-            discovery_cache_key(&factors),
+            format!("{NRF}|{}", discovery_cache_key(&factors)),
             parse_search_result(found.to_string().as_bytes(), None),
             Duration::from_secs(60),
         );
@@ -8100,7 +8174,7 @@ mod tests {
             subscription: None,
         };
         let response = proxy
-            .forward_to_first_reachable(&request, None, vec![query], None)
+            .forward_to_first_reachable(&request, None, vec![query], proxy.nrfs.own(), None)
             .await;
 
         assert_eq!(

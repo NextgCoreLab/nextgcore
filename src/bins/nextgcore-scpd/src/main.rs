@@ -24,14 +24,18 @@ mod config;
 mod consumer_identity;
 mod context;
 mod event;
+#[cfg(test)]
+mod forwarding_tests;
 mod location;
 mod next_hop;
 #[cfg(test)]
 mod next_hop_tests;
 #[cfg(test)]
 mod nf_client_tests;
+mod nrfs;
 mod overload;
 mod proxy;
+mod reselection;
 mod sbi_path;
 mod sbi_response;
 mod scp_sm;
@@ -251,6 +255,8 @@ async fn main() -> Result<()> {
         .clone()
         .or_else(|| std::env::var("NRF_URI").ok())
         .or_else(|| scp_yaml.nrf_uri());
+    let other_nrf_uris = scp_yaml.other_nrf_uris();
+    nrfs::check_others(SbiProfile::resolve(), &other_nrf_uris).map_err(anyhow::Error::msg)?;
     if nrf_uri.is_none() {
         log::warn!(
             "No NRF URI configured (--nrf-uri / NRF_URI / scp.sbi.client.nrf): \
@@ -407,6 +413,7 @@ async fn main() -> Result<()> {
     // Start the actual HTTP/2 proxy (TS 29.500 §6.10: Model C + Model D)
     let scp_proxy = Arc::new(ScpProxy::new(ScpProxyConfig {
         nrf_uri,
+        other_nrf_uris,
         connect_timeout,
         request_timeout,
         nf_instance_id,
