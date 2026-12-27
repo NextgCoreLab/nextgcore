@@ -45,9 +45,9 @@ impl NgapServer {
     ) {
         let taken = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             let result = s.authentication_result.take_if(|result| which(result))?;
-            Some((result, s.sbi_priority()))
+            Some((result, s.amf_ue.nr_tai.plmn_id.clone(), s.sbi_priority()))
         });
-        let Some((result, priority)) = taken.flatten() else {
+        let Some((result, serving, priority)) = taken.flatten() else {
             return;
         };
         // The end of one association can end the authentications of many UEs.
@@ -56,7 +56,9 @@ impl NgapServer {
             let _permit = permits.acquire_owned().await;
             let (host, port) = &result.ausf;
             let id = &result.auth_ctx_id;
-            match crate::sbi_path::call_ausf_remove_result(host, *port, id, result.eap).await {
+            let removed =
+                crate::sbi_path::call_ausf_remove_result(host, *port, &serving, id, result.eap);
+            match removed.await {
                 Ok(()) => log::info!("UE {amf_ue_ngap_id}: authentication result removed"),
                 Err(e) => log::warn!("UE {amf_ue_ngap_id}: authentication result not removed: {e}"),
             }

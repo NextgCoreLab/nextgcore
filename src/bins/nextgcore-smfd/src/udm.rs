@@ -954,7 +954,8 @@ impl UdmRegistration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdmSubscription {
     pub id: String,
-    /// The UDM that has it, when the SCP found it and the answer names it (#2931).
+    /// The UDM that has it. `None` when the SCP found it and the answer does not name it
+    /// (#2931).
     pub udm: Option<(String, u16)>,
     /// `None` when the UDM names none (#2733).
     pub expiry: Option<SdmExpiry>,
@@ -1005,14 +1006,30 @@ pub(crate) async fn renew_subscription(
     supi: &str,
     subscription: &SdmSubscription,
 ) -> Option<SbiResult<SbiResponse>> {
-    let udm = match &subscription.udm {
-        Some((host, port)) => Producer::At(host.clone(), *port),
-        None => crate::discover_udm_sdm_endpoint(supi).await?,
-    };
     let id = &subscription.id;
     let body = serde_json::json!({ "expires": proposed_expiry() });
     let request = SbiRequest::patch(format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{id}"))
         .with_body(body.to_string(), "application/merge-patch+json");
+    send_about(supi, subscription, request).await
+}
+
+/// Send a request about `subscription` to the UDM that has it, if that one is known (#2931).
+/// Another one is asked only when nothing can have arrived there: a UDM that got the request
+/// and gave no answer is not gone. `None` without a UDM.
+async fn send_about(
+    supi: &str,
+    subscription: &SdmSubscription,
+    request: SbiRequest,
+) -> Option<SbiResult<SbiResponse>> {
+    if let Some((host, port)) = &subscription.udm {
+        let udm = Producer::At(host.clone(), *port);
+        let answer = udm_client(&udm).await.send_request(request.clone()).await;
+        match &answer {
+            Err(e) if e.may_go_elsewhere(&request.header.method) => {}
+            _ => return Some(answer),
+        }
+    }
+    let udm = crate::discover_udm_sdm_endpoint(supi).await?;
     Some(udm_client(&udm).await.send_request(request).await)
 }
 
@@ -1157,9 +1174,9 @@ pub(crate) fn subscription_of(udm: &Producer, response: &SbiResponse) -> Option<
         let content = serde_json::from_str::<serde_json::Value>(content).ok()?;
         content["subscriptionId"].as_str().map(str::to_string)
     })?;
-    let named = match (udm, udm.of_answer(response)) {
-        (Producer::Delegated(_), Producer::At(host, port)) => Some((host, port)),
-        _ => None,
+    let named = match udm.of_answer(response) {
+        Producer::At(host, port) => Some((host, port)),
+        Producer::Delegated(_) => None,
     };
     Some(SdmSubscription {
         id,
@@ -1189,9 +1206,7 @@ pub fn subscription_id_from_location(location: Option<&str>) -> Option<String> {
 /// subscription outlives the session, so the UDM keeps notifying a callback URI whose
 /// `smContextRef` no longer resolves.
 ///
-/// #2931: it goes to the UDM that has the subscription, if that one is known. Another one is
-/// asked only when nothing can have arrived there: a UDM that got the request and gave no
-/// answer is not gone.
+/// It goes to the UDM that has the subscription (`send_about`).
 pub async fn unsubscribe_sm_data(supi: &str, subscription: &SdmSubscription) -> bool {
     if !enabled() {
         return false;
@@ -1199,15 +1214,7 @@ pub async fn unsubscribe_sm_data(supi: &str, subscription: &SdmSubscription) -> 
     let subscription_id = &subscription.id;
     let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{subscription_id}");
     let request = nextgcore_sbi::message::SbiRequest::delete(path);
-    if let Some((host, port)) = &subscription.udm {
-        let udm = Producer::At(host.clone(), *port);
-        let answer = udm_client(&udm).await.send_request(request.clone()).await;
-        match &answer {
-            Err(e) if e.may_go_elsewhere("DELETE") => {}
-            _ => return unsubscribed(supi, subscription_id, answer),
-        }
-    }
-    let Some(udm) = crate::discover_udm_sdm_endpoint(supi).await else {
+    let Some(answer) = send_about(supi, subscription, request).await else {
         log::warn!(
             "[{supi}] no UDM nudm-sdm endpoint: SDM subscription {subscription_id} is \
              left behind and will notify a callback whose session is gone",
@@ -1215,7 +1222,6 @@ pub async fn unsubscribe_sm_data(supi: &str, subscription: &SdmSubscription) -> 
         );
         return false;
     };
-    let answer = udm_client(&udm).await.send_request(request).await;
     unsubscribed(supi, subscription_id, answer)
 }
 

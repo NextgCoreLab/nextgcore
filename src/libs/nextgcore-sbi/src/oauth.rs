@@ -896,7 +896,7 @@ pub struct AccessTokenRequest {
     /// Target NF Instance ID (optional)
     #[serde(rename = "targetNfInstanceId", skip_serializing_if = "Option::is_none")]
     pub target_nf_instance_id: Option<String>,
-    /// The PLMN of the consumer, with a producer of another PLMN (see [`TokenPlmns`])
+    /// The PLMN that the consumer asks for (see [`TokenPlmns`])
     #[serde(
         rename = "requesterPlmn",
         default,
@@ -1033,22 +1033,35 @@ impl CachedToken {
     }
 }
 
-/// The PLMNs of a service request from one PLMN into another. A token request names both
-/// (TS 29.510 Table 6.3.5.2.2-1, `requesterPlmn` and `targetPlmn`: "shall be included when
-/// the NF service consumer in one PLMN requests a service access authorization for an NF
-/// service producer from a different PLMN").
+/// The PLMNs that a token request names (TS 29.510 Table 6.3.5.2.2-1): both for a service
+/// request from one PLMN into another (`requesterPlmn` and `targetPlmn`: "shall be included
+/// when the NF service consumer in one PLMN requests a service access authorization for an NF
+/// service producer from a different PLMN"), and `requesterPlmn` alone for a consumer that
+/// serves several.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TokenPlmns {
     /// The consumer's PLMN, on behalf of which the requests are sent, if it is known.
     requester: Option<PlmnId>,
-    /// The producer's PLMN.
-    target: PlmnId,
+    /// The producer's PLMN, if it is another one.
+    target: Option<PlmnId>,
 }
 
 impl TokenPlmns {
     /// The PLMNs of a request from `requester` to `target`. `None` inside one PLMN.
     pub fn between(requester: Option<PlmnId>, target: PlmnId) -> Option<Self> {
-        (requester.as_ref() != Some(&target)).then_some(Self { requester, target })
+        (requester.as_ref() != Some(&target)).then_some(Self {
+            requester,
+            target: Some(target),
+        })
+    }
+
+    /// Inside one network whose NF serves more than one PLMN ID: "the PLMN ID on behalf of
+    /// which service requests using the requested access token will be sent".
+    pub fn on_behalf_of(requester: PlmnId) -> Self {
+        Self {
+            requester: Some(requester),
+            target: None,
+        }
     }
 }
 
@@ -1080,7 +1093,7 @@ pub struct TokenConsumer {
     /// Sent with the token request; an NRF believes it only from a TLS terminator
     /// it trusts. Never a value the consumer sent.
     pub forwarded_cert: Option<String>,
-    /// The consumer's PLMN and the producer's, for a token to use in another PLMN.
+    /// The PLMNs that the token request names, see [`TokenPlmns`].
     pub plmns: Option<TokenPlmns>,
 }
 
@@ -1120,15 +1133,16 @@ impl TokenConsumer {
         self
     }
 
-    /// Ask for a token to use in another PLMN. `None` is the consumer's own PLMN.
+    /// Name these PLMNs in the token request. `None`: the consumer has one PLMN, and the
+    /// producer is in it.
     pub fn with_plmns(mut self, plmns: Option<TokenPlmns>) -> Self {
         self.plmns = plmns;
         self
     }
 
     /// The consumer part of a token's cache key: the instance ID, a UUID without
-    /// regard to case, the NF type the token was requested for, and its PLMNs when it
-    /// is for another PLMN: the producers and the claims of that token are others.
+    /// regard to case, the NF type the token was requested for, and the PLMNs that the
+    /// request names: the producers and the claims of that token are others.
     fn cache_key(&self) -> String {
         let mut key = format!(
             "{}\u{1f}{}",
@@ -1139,7 +1153,7 @@ impl TokenConsumer {
             let digits = |digits: &[u8]| -> String {
                 digits.iter().map(|d| char::from(b'0' + d % 10)).collect()
             };
-            for plmn in [requester.as_ref(), Some(target)] {
+            for plmn in [requester.as_ref(), target.as_ref()] {
                 key.push('\u{1f}');
                 if let Some(plmn) = plmn {
                     key += &format!("{}-{}", digits(&plmn.mcc), digits(&plmn.mnc));
@@ -1963,7 +1977,7 @@ impl OAuth2Client {
         request.target_nf_instance_id = target_nf_instance_id.map(str::to_string);
         if let Some(TokenPlmns { requester, target }) = &consumer.plmns {
             request.requester_plmn = requester.clone();
-            request.target_plmn = Some(target.clone());
+            request.target_plmn = target.clone();
         }
         // Issue #64 gaps 1+2: authenticate this NF to the token endpoint. Absent
         // a CCA (and absent a client certificate the NRF can see) the NRF has

@@ -110,9 +110,10 @@ impl NgapServer {
             let running = s.procedure.authentication.clone();
             let running = running.ok_or("no authentication runs")?;
             s.retx = None;
-            Ok::<_, String>((running, response))
+            let serving = s.amf_ue.nr_tai.plmn_id.clone();
+            Ok::<_, String>((running, serving, response))
         });
-        let (running, response) = match taken {
+        let (running, serving, response) = match taken {
             Some(Ok(taken)) => taken,
             Some(Err(why)) => {
                 log::warn!(
@@ -134,7 +135,8 @@ impl NgapServer {
         self.begin_step(amf_ue_ngap_id, StepKind::EapSession, move |_| async move {
             let ausf = (running.ausf.0.as_str(), running.ausf.1);
             StepResult::EapSession(
-                call_ausf_eap_session(ausf, &running.auth_ctx_id, response.as_deref()).await,
+                call_ausf_eap_session(ausf, &serving, &running.auth_ctx_id, response.as_deref())
+                    .await,
             )
         });
     }

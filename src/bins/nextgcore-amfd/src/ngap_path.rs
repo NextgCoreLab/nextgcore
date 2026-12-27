@@ -8008,15 +8008,18 @@ impl NgapServer {
         // #1774: the record stays in the store while the AUSF answers. An SBI callback
         // in that window (a PCF termination, an EBI assignment) is applied to it and is
         // in the record taken after the answer, rather than refused for an unknown UE.
-        let Some((asked, subscriber, snn)) = self.ue_auth_state.get(amf_ue_ngap_id).map(|state| {
-            // Serving network name from the serving PLMN (TS 24.501 / TS 33.501
-            // 6.1.1.4), augmented with the NID when this is an SNPN (Annex I.3.2, #115).
-            (
-                state.authentication_identity(),
-                state.subscriber().map(str::to_string),
-                serving_network_name_for_ue(&state.amf_ue),
-            )
-        }) else {
+        let Some((asked, subscriber, snn, serving)) =
+            self.ue_auth_state.get(amf_ue_ngap_id).map(|state| {
+                // Serving network name from the serving PLMN (TS 24.501 / TS 33.501
+                // 6.1.1.4), augmented with the NID when this is an SNPN (Annex I.3.2, #115).
+                (
+                    state.authentication_identity(),
+                    state.subscriber().map(str::to_string),
+                    serving_network_name_for_ue(&state.amf_ue),
+                    state.amf_ue.nr_tai.plmn_id.clone(),
+                )
+            })
+        else {
             return;
         };
         self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
@@ -8033,7 +8036,7 @@ impl NgapServer {
                     .await
                     .unwrap_or_else(|_| default_producer());
                 let answer = crate::sbi_path::call_ausf_authenticate_with_resync(
-                    &ausf, &asked, &snn, resync,
+                    &ausf, &asked, &snn, &serving, resync,
                 )
                 .await;
                 StepResult::Authentication(answer.map(|(answer, ausf)| {
@@ -8523,6 +8526,7 @@ impl NgapServer {
         // It goes to the AUSF that made the challenge, also when another one is found by now
         // or this one is not registered at the NRF any more: only it has the authentication
         // (TS 29.509 Table 6.1.6.2.3-1, the "5g-aka" link).
+        let serving = state.amf_ue.nr_tai.plmn_id.clone();
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
         self.begin_step(
             amf_ue_ngap_id,
@@ -8533,6 +8537,7 @@ impl NgapServer {
                     crate::sbi_path::call_ausf_5g_aka_confirm(
                         host,
                         *port,
+                        &serving,
                         &running.auth_ctx_id,
                         &rs,
                     )
@@ -29658,6 +29663,8 @@ fn end_ng_connection(
 mod tests {
     /// #2832: the AM policy of the PCF.
     mod am_policy_tests;
+    /// #3532: the producer that answered in the place of another one.
+    mod answering_producer_tests;
     /// #2805: what a UE is refused where it is.
     mod area_restriction_tests;
     /// #2810: the AS key after a new authentication on a live connection.
@@ -29737,6 +29744,8 @@ mod tests {
     mod steering_tests;
     /// #3511: the AUSF and the UDM that serve the UE.
     mod subscriber_selection_tests;
+    /// #3286: the access token for the AUSF is of the UE's serving PLMN.
+    mod token_plmn_tests;
     mod transfer_verification_tests;
     /// #3567: the data of the UEs is restored at the UDM.
     mod udm_restoration_tests;
