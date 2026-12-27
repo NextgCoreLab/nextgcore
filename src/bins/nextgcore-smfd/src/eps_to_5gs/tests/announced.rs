@@ -12,6 +12,7 @@ type Told = Arc<Mutex<Vec<(String, u64)>>>;
 
 /// A consumer of the establishment and the release of the sessions of all UEs.
 async fn consumer() -> (SbiServer, Told) {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
     let told = Told::default();
     let sink = Arc::clone(&told);
     let (server, at) = sbi_server_on_free_port(move |request: SbiRequest| {
