@@ -59,6 +59,7 @@ mod event;
 mod event_delivery; // #2720: event notifications are sent off the request path
 mod event_exposure; // #79: Nsmf_EventExposure resource model + notification
 mod extended_buffering; // #3241: buffering in the UPF for a UE that cannot be paged for a while
+mod final_unit; // #3626: what follows the last quota
 mod framed_routes; // #3563: the networks behind a UE (TS 23.501 §5.6.14)
 mod gn_build;
 mod gn_handler;
@@ -3933,6 +3934,8 @@ fn session_urr_params() -> n4_build::UrrParams {
         // Not provisioned: the UPF neither parses nor enforces Quota Validity Time
         // (§8.2.113), so sending it would claim an enforcement that does not exist.
         quota_validity_time: None,
+        quota_far_id: None,
+        exempted: Vec::new(),
     }
 }
 
@@ -5278,6 +5281,7 @@ async fn split_pdu_session_modification(
                 outer_header_creation: ohc_of(far),
                 network_instance: None,
                 proxying: 0,
+                redirect: None,
             })
             .collect(),
         replace_pdrs: dedicated
@@ -17031,6 +17035,7 @@ mod tests {
     mod event_options;
     mod event_targets;
     mod extended_buffering;
+    mod final_unit;
     mod framed_routes;
     mod gbr_default_flow;
     mod ipv6_pdn_connections;
@@ -26340,6 +26345,7 @@ mod tests {
             outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
             network_instance: None,
             proxying: 0,
+            redirect: None,
         });
         let mut est = crate::n4_build::PfcpMessageBuilder::new();
         est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);
@@ -26446,6 +26452,7 @@ mod tests {
             outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
             network_instance: None,
             proxying: 0,
+            redirect: None,
         });
         let mut est = crate::n4_build::PfcpMessageBuilder::new();
         est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);

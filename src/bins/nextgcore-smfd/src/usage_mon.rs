@@ -37,8 +37,10 @@ use serde_json::{json, Value};
 use crate::charging::{self, Key};
 use crate::charging_session::{self, ChargingSession};
 use crate::context::{smf_self, PolicyBinding};
+use crate::final_unit::Action;
 use crate::n4_build::{
-    modify_flags, pfcp_ie, reporting_trigger, PdrParams, SessionModificationParams, UrrParams,
+    apply_action, modify_flags, pfcp_ie, reporting_trigger, FarParams, PdrParams,
+    SessionModificationParams, UrrParams,
 };
 use crate::pcc_sdf::{self, SdfRule};
 use crate::policy::{self, PccDecisions};
@@ -48,6 +50,9 @@ use crate::SESSION_URR_ID;
 
 /// The URR IDs of the limits are above this.
 const URR_ID_BASE: u32 = 0x100;
+/// The FAR of a URR for the traffic without a quota has its ID with this bit: no other FAR of a
+/// session has it, and no URR ID is used twice.
+const QUOTA_FAR: u32 = 0x4000_0000;
 /// How many ended URRs are remembered, for a report sent again after their end.
 const ENDED_KEPT: usize = 8;
 /// How many reports of one URR are remembered.
@@ -201,6 +206,10 @@ pub struct Urr {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u32>,
     pub thresholds: Thresholds,
+    /// What the UPF does without a quota. An Update URR cannot take it away, so another one is
+    /// another URR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<Action>,
     /// The UPF removed it.
     pub ended: bool,
     /// The UR-SEQNs of its last reports.
@@ -235,6 +244,19 @@ impl Urr {
         }
     }
 
+    /// The FAR for its traffic without a quota.
+    fn quota_far(&self) -> Option<FarParams> {
+        let url = self.action.as_ref()?.redirect.clone()?;
+        Some(FarParams {
+            far_id: QUOTA_FAR | self.id,
+            apply_action: apply_action::FORW,
+            // "to forward the HTTP response message" (TS 29.244 §5.4.7).
+            destination_interface: Some(crate::n4_build::interface::ACCESS),
+            redirect: Some(url),
+            ..Default::default()
+        })
+    }
+
     /// It has all limits, so that an Update URR can change each of them.
     fn gate_params(&self, gate: &Gate) -> UrrParams {
         let volumes = |v| match v {
@@ -252,6 +274,8 @@ impl Urr {
             time_threshold: Some(gate.time_threshold.unwrap_or(NO_TIME)),
             volume_quota: Some(volumes(gate.volume)),
             time_quota: Some(gate.time.unwrap_or(NO_TIME)),
+            quota_far_id: self.quota_far().map(|f| f.far_id),
+            exempted: (self.action.as_ref()).map_or_else(Vec::new, |a| a.open.clone()),
             ..Default::default()
         }
     }
@@ -436,6 +460,8 @@ struct Plan {
     create: Vec<Urr>,
     update: Vec<Urr>,
     remove: Vec<u32>,
+    /// The FARs of the URRs that are removed.
+    remove_fars: Vec<u32>,
     query: Vec<u32>,
     /// The URRs of the limits for each PDR of the session once done, and the PDRs to change.
     pdrs: BTreeMap<u16, BTreeSet<u32>>,
@@ -457,6 +483,8 @@ impl Plan {
             | modify_flags::URR_VOLUME_QUOTA
             | modify_flags::URR_TIME_QUOTA;
         SessionModificationParams {
+            create_fars: self.create.iter().filter_map(Urr::quota_far).collect(),
+            remove_far_ids: self.remove_fars.clone(),
             create_urrs: self.create.iter().map(Urr::params).collect(),
             update_urrs: (self.update.iter()).map(|u| (u.params(), limits)).collect(),
             remove_urr_ids: self.remove.clone(),
@@ -548,7 +576,13 @@ pub(crate) fn needs_pdrs(decisions: &PccDecisions, id: &str) -> bool {
         || excluded_rules(decisions).contains(id)
 }
 
-fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> Plan {
+/// `actions` is what the UPF is to do without a quota, for each rating group.
+fn plan(
+    now: &UsageMonitoring,
+    decisions: &PccDecisions,
+    rules: &[SdfRule],
+    actions: &BTreeMap<u32, Action>,
+) -> Plan {
     let limits = limits_of_pdrs(now, decisions, rules);
     let in_use: BTreeSet<&For> = limits.values().flatten().collect();
     let mut plan = Plan::default();
@@ -559,7 +593,13 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
             continue;
         };
         let urr = now.live().find(|u| u.counts_for(what));
-        match urr.filter(|u| u.thresholds.kind() == thresholds.kind()) {
+        let action = match what {
+            For::Group(group) => actions.get(group),
+            _ => None,
+        };
+        let is_same =
+            |u: &&Urr| u.thresholds.kind() == thresholds.kind() && u.action.as_ref() == action;
+        match urr.filter(is_same) {
             Some(urr) => {
                 ids.insert(what, urr.id);
                 if urr.thresholds != thresholds {
@@ -583,6 +623,7 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
                     charged,
                     group,
                     thresholds,
+                    action: action.cloned(),
                     ended: false,
                     reports: Vec::new(),
                 });
@@ -591,7 +632,15 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
     }
     let kept: BTreeSet<u32> = ids.values().copied().collect();
     let gone = now.live().map(|u| u.id).filter(|id| !kept.contains(id));
-    plan.remove = gone.chain(now.unconfirmed.iter().copied()).collect();
+    let gone: Vec<u32> = gone.collect();
+    plan.remove_fars = (now.live())
+        .filter(|u| gone.contains(&u.id))
+        .filter_map(|u| Some(u.quota_far()?.far_id))
+        .collect();
+    plan.remove = gone
+        .into_iter()
+        .chain(now.unconfirmed.iter().copied())
+        .collect();
     let asked = decisions.asked_usage();
     plan.query = (now.live())
         .filter(|u| kept.contains(&u.id) && asked.includes(&u.um_id))
@@ -635,8 +684,43 @@ pub(crate) fn hold_quotas(
 /// The IDs of the URRs that the session would get.
 #[cfg(test)]
 pub(crate) fn planned_ids_for_test(b: &PolicyBinding) -> Vec<u32> {
-    let plan = plan(&b.usage, &b.pcc_decisions, &b.pcc_sdf);
+    let plan = plan(&b.usage, &b.pcc_decisions, &b.pcc_sdf, &BTreeMap::new());
     plan.create.iter().map(|u| u.id).collect()
+}
+
+/// What the UPF is to do with the traffic of each rating group whose last quota is used up.
+async fn actions(r: &str, binding: &PolicyBinding) -> BTreeMap<u32, Action> {
+    let usage = &binding.usage;
+    let final_units = (usage.charging.as_deref()).map_or_else(Vec::new, |s| s.final_units());
+    if final_units.is_empty() {
+        return BTreeMap::new();
+    }
+    let features = match crate::pfcp_path::client_for_session(crate::smf_n4_seid_for(r)) {
+        Some(client) => client.association().await.up_function_features,
+        None => None,
+    };
+    let Some(features) = features else {
+        // Not known now: what the UPF has stays.
+        let urrs = usage.live();
+        return urrs
+            .filter_map(|u| Some((u.group?, u.action.clone()?)))
+            .collect();
+    };
+    let dns = crate::dns_servers_for_ue(
+        binding.ue_address(),
+        binding.easdf_dns_servers(),
+        crate::epco_config().0,
+    );
+    let settings = charging::settings();
+    let mut actions = BTreeMap::new();
+    for (group, final_unit) in final_units {
+        let (action, not_done) = final_unit.action(&features, &dns, &settings);
+        for why in not_done {
+            charging::action_not_done(why, &binding.dnn);
+        }
+        actions.extend(action.map(|a| (group, a)));
+    }
+    actions
 }
 
 /// Bring the URRs at the UPF in line with the decisions and the PCC rules that session `r`
@@ -653,7 +737,13 @@ pub(crate) async fn apply(r: &str) {
             binding.usage = b.usage.clone();
         });
     }
-    let plan = plan(&binding.usage, &binding.pcc_decisions, &binding.pcc_sdf);
+    let actions = actions(r, &binding).await;
+    let plan = plan(
+        &binding.usage,
+        &binding.pcc_decisions,
+        &binding.pcc_sdf,
+        &actions,
+    );
     if plan.is_empty() {
         charging_session::wake(binding.usage.smf_seid);
         return;
@@ -721,6 +811,19 @@ pub(crate) async fn apply(r: &str) {
                 "Usage monitoring on ref={r} (SEID={upf_seid:#x}) not changed, tried again with \
                  the next policy change: {e}"
             );
+            let with_action = plan.create.iter().filter(|u| u.action.is_some());
+            let groups: Vec<u32> = with_action.filter_map(|u| u.group).collect();
+            if !groups.is_empty() && refuses_the_content(&e) {
+                charging::action_not_done(
+                    "the UPF refused it, so the traffic is stopped",
+                    &binding.dnn,
+                );
+                change(r, |b| {
+                    if let Some(session) = &mut b.usage.charging {
+                        session.drop_final_units(&groups);
+                    }
+                });
+            }
             if pcc_sdf::classify_pfcp_failure(&e).0 == "timeout" {
                 change(r, |b| {
                     b.usage.unconfirmed.extend(ids(&plan.create));
@@ -729,6 +832,14 @@ pub(crate) async fn apply(r: &str) {
             }
         }
     }
+}
+
+/// Whether the UPF refused what a modification has in it. Not: no session (65), no association
+/// (72), congestion (74), or a failure of its own (77), TS 29.244 Table 8.2.1-1.
+fn refuses_the_content(e: &anyhow::Error) -> bool {
+    use crate::pfcp_path::PfcpRequestError::Rejected;
+    let error = e.downcast_ref::<crate::pfcp_path::PfcpRequestError>();
+    matches!(error, Some(Rejected { cause, .. }) if !matches!(cause, 65 | 72 | 74 | 77))
 }
 
 fn ids(urrs: &[Urr]) -> Vec<u32> {
@@ -1425,30 +1536,30 @@ mod tests {
     fn a_modification_that_timed_out_is_put_right_3157() {
         let mut now = UsageMonitoring::default();
         let volume = decisions(json!({ "umId": "m", "volumeThreshold": 10 }));
-        let first = plan(&now, &volume, &[]);
+        let first = plan(&now, &volume, &[], &BTreeMap::new());
         assert_eq!(urrs(&first), (vec![0x101], vec![], vec![], vec![1, 2]));
         now.last_urr_id = 0x101;
         now.unconfirmed.insert(0x101);
         now.unsure = true;
-        let second = plan(&now, &volume, &[]);
+        let second = plan(&now, &volume, &[], &BTreeMap::new());
         assert_eq!(
             urrs(&second),
             (vec![0x102], vec![], vec![0x101], vec![1, 2])
         );
         // Without a limit now, the PDRs that may name that URR are written, too.
-        let none = plan(&now, &PccDecisions::default(), &[]);
+        let none = plan(&now, &PccDecisions::default(), &[], &BTreeMap::new());
         assert_eq!(urrs(&none), (vec![], vec![], vec![0x101], vec![1, 2]));
         now.last_urr_id = 0x102;
         now.done(&second);
-        assert!(plan(&now, &volume, &[]).is_empty());
+        assert!(plan(&now, &volume, &[], &BTreeMap::new()).is_empty());
 
         let more = decisions(json!({ "umId": "m", "volumeThreshold": 20 }));
         assert_eq!(
-            urrs(&plan(&now, &more, &[])),
+            urrs(&plan(&now, &more, &[], &BTreeMap::new())),
             (vec![], vec![0x102], vec![], vec![])
         );
         let time = decisions(json!({ "umId": "m", "timeThreshold": 20, "inactivityTime": 5 }));
-        let third = plan(&now, &time, &[]);
+        let third = plan(&now, &time, &[], &BTreeMap::new());
         assert_eq!(urrs(&third), (vec![0x103], vec![], vec![0x102], vec![1, 2]));
         let params = third.create[0].params();
         assert_eq!(params.measurement_method, (true, false, false));
@@ -1461,7 +1572,7 @@ mod tests {
     fn a_new_pdr_names_the_urr_of_its_limit_3157() {
         let mut now = UsageMonitoring::default();
         let held = decisions(json!({ "umId": "m", "volumeThreshold": 10 }));
-        now.done(&plan(&now, &held, &[]));
+        now.done(&plan(&now, &held, &[], &BTreeMap::new()));
         let mut pdrs = [PdrParams {
             pdr_id: 1,
             urr_ids: vec![SESSION_URR_ID],
@@ -1479,7 +1590,7 @@ mod tests {
         let off = PccDecisions::default();
         for _ in 0..20 {
             for held in [&on, &off] {
-                let next = plan(&now, held, &[]);
+                let next = plan(&now, held, &[], &BTreeMap::new());
                 now.last_urr_id = next
                     .create
                     .iter()

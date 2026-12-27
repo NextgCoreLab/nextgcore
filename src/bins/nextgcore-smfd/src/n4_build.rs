@@ -1011,6 +1011,14 @@ impl PfcpMessageBuilder {
     }
 
     /// Add SDF Filter IE
+    pub fn add_redirect_url(&mut self, url: &str) -> &mut Self {
+        const URL: u8 = 2;
+        let length = (url.len() as u16).to_be_bytes();
+        let value = [&[URL], &length[..], url.as_bytes()].concat();
+        self.add_tlv(pfcp_ie::REDIRECT_INFORMATION, &value)
+    }
+
+    /// Add SDF Filter IE
     pub fn add_sdf_filter(
         &mut self,
         flow_description: Option<&str>,
@@ -1718,6 +1726,8 @@ pub struct FarParams {
     /// The requests for an IP address that the UPF answers in an Ethernet session, the flags of
     /// [`proxying`] (#3554, TS 29.244 §5.13.3).
     pub proxying: u8,
+    /// The URL that the UPF answers HTTP requests with (#3626, TS 29.244 §5.4.7).
+    pub redirect: Option<String>,
 }
 
 /// The flags of the Proxying IE (TS 29.244 §8.2.97).
@@ -1767,6 +1777,10 @@ fn build_create_far_marked(params: &FarParams, dscp: Option<u8>) -> Vec<u8> {
 
         if params.proxying != 0 {
             fp_builder.add_u8(pfcp_ie::PROXYING, params.proxying);
+        }
+
+        if let Some(url) = &params.redirect {
+            fp_builder.add_redirect_url(url);
         }
 
         builder.add_tlv(pfcp_ie::FORWARDING_PARAMETERS, &fp_builder.build());
@@ -1913,6 +1927,10 @@ pub struct UrrParams {
     /// Ethernet Inactivity Timer in seconds (IE 146): a MAC address counts as gone after this
     /// long without a frame from it (#3509).
     pub ethernet_inactivity_timer: Option<u32>,
+    /// What is done without a quota (#3626, TS 29.244 §5.2.2.2.1): the FAR ID and the Exempted
+    /// SDF Filters for Quota Action. An Update URR does not have them.
+    pub quota_far_id: Option<u32>,
+    pub exempted: Vec<String>,
 }
 
 /// Build Create URR IE
@@ -1965,6 +1983,12 @@ pub fn build_create_urr(params: &UrrParams) -> Vec<u8> {
     }
     if let Some(seconds) = params.ethernet_inactivity_timer {
         builder.add_u32(pfcp_ie::ETHERNET_INACTIVITY_TIMER, seconds);
+    }
+    if let Some(far_id) = params.quota_far_id {
+        builder.add_far_id(far_id);
+    }
+    for filter in &params.exempted {
+        builder.add_sdf_filter(Some(filter), None, None, None, None);
     }
 
     builder.build()
@@ -3082,6 +3106,7 @@ mod tests {
             outer_header_creation: Some((0x0100, 0x1234, Some([10, 0, 0, 1]), None)),
             network_instance: None,
             proxying: 0,
+            redirect: None,
         });
         let aa = decoded(&forward);
         assert!(aa.forw && !aa.bdpn && !aa.edrt, "{aa:?}");

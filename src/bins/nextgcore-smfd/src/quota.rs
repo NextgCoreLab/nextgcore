@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::charging;
+use crate::final_unit::FinalUnit;
 use crate::usage_mon::{Usage, UsageReport};
 
 const THRESHOLD: &str = "QUOTA_THRESHOLD";
@@ -127,8 +128,12 @@ pub struct Quota {
     ask: bool,
     /// More was asked for at the threshold.
     threshold_met: bool,
-    /// These are the final units.
+    /// These are the final units, and what follows them if that is not the end.
     last: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_unit: Option<FinalUnit>,
+    /// The usage of the final units was closed: any other is of traffic that needs no quota.
+    after_final: bool,
     /// In ms since 1970.
     valid_until: Option<i64>,
     /// `quotaHoldingTime`, in seconds, and since when there was no traffic.
@@ -155,6 +160,9 @@ pub struct Group {
     quota: Option<Quota>,
     mode: Mode,
     pub(crate) gate: Gate,
+    /// What the UPF has with this gate for the traffic without a quota.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follows: Option<FinalUnit>,
 }
 
 /// What an answer meant for a group, for the log.
@@ -162,8 +170,8 @@ pub struct Group {
 pub(crate) enum Answered {
     /// There is a quota, or none is needed.
     Goes,
-    /// There is none: why, and the action of the CHF that is not supported.
-    Stopped(String, Option<String>),
+    /// There is none, and why.
+    Stopped(String),
 }
 
 fn each(a: Volumes, f: impl Fn(u64, usize) -> Option<u64>) -> Volumes {
@@ -244,6 +252,7 @@ impl Group {
         quota.is_some_and(|q| match q.state {
             State::Free => false,
             State::Denied => charging::settings().without_quota.stops(),
+            State::Final => !q.after_final,
             _ => true,
         })
     }
@@ -443,6 +452,7 @@ impl Group {
         self.met.retain(|t| !triggers.contains(t));
         if let Some(quota) = &mut self.quota {
             quota.since_close = Usage::default();
+            quota.after_final = quota.state == State::Final && quota.final_unit.is_some();
             if triggers.iter().any(|t| t == VALIDITY) {
                 quota.valid_until = None;
                 quota.ask = true;
@@ -486,11 +496,11 @@ impl Group {
         );
         let time = seconds(&granted["time"]);
         let some = volumes != (None, None, None) || time.is_some();
-        let action = information["finalUnitIndication"]["finalUnitAction"].as_str();
+        let indication = &information["finalUnitIndication"];
+        let is_last = indication["finalUnitAction"].is_string();
+        let final_unit = FinalUnit::of(indication);
         let valid_for = seconds(&information["validityTime"]).filter(|s| *s > 0);
         let valid_until = valid_for.map(|s| now + i64::from(s) * 1000);
-        // One that is not supported stops the traffic, too.
-        let not_done = action.filter(|a| *a != "TERMINATE").map(str::to_string);
         let answered = match result {
             "QUOTA_MANAGEMENT_NOT_APPLICABLE" => {
                 quota.state = State::Free;
@@ -502,7 +512,7 @@ impl Group {
             | "USER_UNKNOWN"
             | "RATING_FAILED" => {
                 quota.state = State::Denied;
-                Answered::Stopped(result.into(), None)
+                Answered::Stopped(result.into())
             }
             _ if some => {
                 *quota = Quota {
@@ -515,7 +525,8 @@ impl Group {
                     time_threshold: seconds(&information["timeQuotaThreshold"])
                         .filter(|t| time.is_some_and(|time| time > *t)),
                     used: quota.since_request,
-                    last: action.is_some(),
+                    last: is_last,
+                    final_unit,
                     holding: seconds(&information["quotaHoldingTime"])
                         .or(Some(charging::settings().quota_holding_seconds))
                         .filter(|s| *s > 0),
@@ -526,20 +537,21 @@ impl Group {
                     ..Default::default()
                 };
                 match any(volumes, |v| v == 0) || time == Some(0) {
-                    true if action.is_some() => {
+                    true if is_last => {
                         quota.state = State::Final;
-                        Answered::Stopped("no units, and these are the final ones".into(), not_done)
+                        Answered::Stopped("no units, and these are the final ones".into())
                     }
                     true => {
                         quota.state = State::Denied;
-                        Answered::Stopped("no units".into(), None)
+                        Answered::Stopped("no units".into())
                     }
                     false => Answered::Goes,
                 }
             }
-            _ if action.is_some() => {
+            _ if is_last => {
                 quota.state = State::Final;
-                Answered::Stopped("no units, and these are the final ones".into(), not_done)
+                quota.final_unit = final_unit;
+                Answered::Stopped("no units, and these are the final ones".into())
             }
             _ if matches!(quota.state, State::Waiting | State::UsedUp) => {
                 quota.state = State::Denied;
@@ -547,7 +559,7 @@ impl Group {
                     true => "the answer has no units",
                     false => "the answer does not have the rating group",
                 };
-                Answered::Stopped(why.into(), None)
+                Answered::Stopped(why.into())
             }
             // The rest of what it has may be used (TS 32.290 §5.4.2).
             _ => return None,
@@ -586,10 +598,25 @@ impl Group {
         }
     }
 
+    /// What follows the quota that the group has, or had last.
+    pub(crate) fn final_unit(&self) -> Option<&FinalUnit> {
+        let quota = self.quota.as_ref()?;
+        let is_on = quota.state == State::Final || quota.last && quota.state == State::Granted;
+        quota.final_unit.as_ref().filter(|_| is_on)
+    }
+
+    /// The UPF refused it: the traffic stops after the last quota.
+    pub(crate) fn drop_final_unit(&mut self) {
+        if let Some(quota) = &mut self.quota {
+            quota.final_unit = None;
+        }
+    }
+
     /// Give the UPF another gate if it is to let something else through.
     pub(crate) fn renew_if_changed(&mut self, opened: bool) {
         let mode = self.mode(opened);
-        if mode != self.mode || self.gate.number == 0 && self.has_gate() {
+        let is_other = mode != self.mode || self.final_unit() != self.follows.as_ref();
+        if is_other || self.gate.number == 0 && self.has_gate() {
             self.mode = mode;
             self.renew();
         }
@@ -626,6 +653,7 @@ impl Group {
             *total = Some(total.map_or(left, |t| t.min(left)));
         }
         self.gate = gate;
+        self.follows = self.final_unit().cloned();
     }
 }
 

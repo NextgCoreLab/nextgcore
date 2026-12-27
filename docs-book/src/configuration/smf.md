@@ -421,7 +421,10 @@ smf:
 | `without_quota` | `stop` | What happens to online traffic for which the CHF gives no quota without saying what follows: `stop` or `pass`. With `pass` it goes on and its usage is reported. |
 | `quota_holding_seconds` | 0 | A quota is given back after this time without traffic, unless the CHF says a time itself. 0 is never. |
 
-Triggers that the CHF gives in an answer replace the limits and the default triggers for that session. An unknown key, a `chf` that is not a URI, or 0 for `attempts`, `keep_sessions` or `keep_hours` stops the start.
+| `filter_lists` | none | Filter rules by name, for a `filterId` of the CHF: what stays accessible after the last quota, see [below](#after-the-last-quota). |
+| `redirect_addresses` | none | The IP addresses and prefixes of the pages that the CHF redirects to, if it names them by a host name. |
+
+Triggers that the CHF gives in an answer replace the limits and the default triggers for that session. An unknown key, a `chf` that is not a URI, 0 for `attempts`, `keep_sessions` or `keep_hours`, a filter rule that cannot be read, or a redirect address that is no address or prefix stops the start.
 
 **Which CHF of the NRF.** One that serves the subscriber: its `chfInfo` can limit it to ranges of SUPIs, GPSIs and home networks (`plmnRangeList`), and its `sNssais` to slices. Of these, the priority and the capacity decide. With delegated discovery the SCP gets the SUPI, the GPSI and the slice, but not the home network.
 
@@ -453,12 +456,40 @@ The traffic of all PCC rules of a session with `online: true` and the same ratin
 | The CHF | The traffic of the rating group |
 |---|---|
 | marks the quota as the last (`finalUnitAction: TERMINATE`) | stops when it is used up, until the CHF asks for a request (`REAUTHORIZATION`) and gives another quota |
-| says `REDIRECT` or `RESTRICT_ACCESS` as the final action | stops as with `TERMINATE`; these two are not supported, and a warning says so once for a DNN |
+| marks it as the last with `REDIRECT` or `RESTRICT_ACCESS` | is redirected to a page or restricted when it is used up, see [below](#after-the-last-quota) |
 | gives no units, or a result such as `QUOTA_LIMIT_REACHED` | `without_quota` |
 | says `QUOTA_MANAGEMENT_NOT_APPLICABLE` | goes on without a quota, and its usage is reported |
 | refuses the charging session with `CHARGING_NOT_APPLICABLE` | goes on and is not charged |
 | refuses it with another 4xx, or ends it (`ABORT_CHARGING`) | `without_quota` |
 | does not answer | stops when the quota is used up. After `attempts` tries `failure_handling` applies: with `continue` it goes on without a quota, and the usage is reported when a CHF is back |
+
+#### After the last quota
+
+The CHF can say what follows the last quota (`finalUnitIndication`, #3626). The UPF gets it together with that quota, so there is no gap, and does it until the CHF asks for a request (`REAUTHORIZATION`) and gives another quota. Then all traffic goes on at once.
+
+| `finalUnitAction` | The traffic of the rating group |
+|---|---|
+| `REDIRECT` | HTTP requests (TCP port 80) are answered with the address of the page. DNS to the servers that the UE got, the page, and what the CHF names stay accessible. The rest is dropped, HTTPS too. |
+| `RESTRICT_ACCESS` | Only what the CHF names stays accessible. DNS is not, unless the CHF names it. |
+
+- **The page** (`redirectServer`) is a URL with `http` or `https`, or an IPv4 or IPv6 address, which becomes `http://address/`. All traffic with the page's address stays accessible. For a URL with a host name the SMF does not ask a DNS: set its addresses in `redirect_addresses`, or let the CHF send filters for them. With neither, a warning says so, and the UE is redirected to a page that it cannot load.
+- **DNS** means port 53 and 853 of `smf.dns` and of the EASDF of the session. With no `smf.dns` a UE asks another server, gets no answer, and never sees the page.
+- **What the CHF names** are rules (`restrictionFilterRule`, `restrictionFilterRuleList`) and names of `filter_lists` (`filterId`, `filterIdList`). A rule has the form `permit out 6 from 192.0.2.1 443 to assigned`, or `permit in 6 from assigned to 192.0.2.1 443`; both are for both directions. A rule that cannot be read lets nothing pass. After a `deny` the rules that follow are not used. 64 filters are used at most.
+- **The traffic stops** as with `TERMINATE` when the action cannot be done: a page with a SIP URI, no filter that can be used, an action that is not known, or a UPF that refuses it or does not announce `QUASF` (for `REDIRECT` also `QUOAC` and `TREU`). Each of these is a warning once for a DNN.
+- **Usage** of what stays accessible is reported to the CHF with `quotaManagementIndicator: OFFLINE_CHARGING`, since it is used without a quota. The CHF decides whether it costs something.
+- **At a restart of the SMF** with a state file the UPF goes on with it. Without one the SMF does not know the session any more.
+
+```yaml
+smf:
+  charging:
+    redirect_addresses: [192.0.2.10, "2001:db8:1::/64"]
+    filter_lists:
+      top-up:
+        - permit out 6 from 192.0.2.10 443 to assigned
+        - permit out 17 from 192.0.2.53 53 to assigned
+```
+
+#### Without a quota or a CHF
 
 Traffic that is stopped by `without_quota` stays so until the CHF asks for a request (`REAUTHORIZATION`) and gives a quota, or the UE establishes the session again.
 
@@ -486,7 +517,7 @@ A PDU session whose usage is lost counts in `smf_charging_sessions_lost_total`.
 | `smf_charging_sessions_lost_total` | PDU sessions of whose usage a part went to no CHF: none took it, the CHF refused the session, or the UPF did not give the last of it. Any increase is usage that is not billed |
 | `smf_pcc_rules_not_charged_total` | PCC rules, for each session, that the PCF has charged and whose usage goes to no CHF. The first one for a PCF and DNN is also a warning |
 
-Not supported: redirection and restricted access after the last quota, quotas in service specific units, roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
+Not supported: quotas in service specific units, roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
 
 ## Restoration at the UDM (`smf.udm_restoration`)
 
