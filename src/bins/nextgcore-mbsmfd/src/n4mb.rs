@@ -909,7 +909,7 @@ pub(crate) mod test_upf {
         pub answers_deletion: Arc<AtomicBool>,
         /// Sessions answered "no established association" before the next setup.
         pub forgot_association: Arc<AtomicBool>,
-        /// How long an establishment's answer takes.
+        /// How long the answer to an establishment or a modification takes.
         pub delay: Arc<Mutex<Duration>>,
         /// The cause in the answer to a Session Deletion.
         pub deletion_cause: Arc<Mutex<PfcpCause>>,
@@ -1005,6 +1005,7 @@ pub(crate) mod test_upf {
                             let Some(mut cause) = *modification.lock().unwrap() else {
                                 continue;
                             };
+                            wait = *delay.lock().unwrap();
                             let peers = req.update_fars.iter().flat_map(|f| &f.add_mbs_unicast);
                             if has_peer(peers, &refused_tunnel) {
                                 cause = PfcpCause::RuleCreationModificationFailure;
