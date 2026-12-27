@@ -158,6 +158,7 @@ checks the setting when it starts, and finds its producers, if it has any, itsel
 | dccf, nwdaf | the UDM, for the consent of a user and the subscription to its changes | the UDM that has the subscription, from its answer, to delete it there. The producers of the data that they collect: the choice needs their profiles |
 | lmf | the NEF, for the Application Layer IDs of a UE | the AMF that serves the UE, as its consumer names it, and has the subscriptions of the LMF |
 | mbsmf | none | the AMF: a new broadcast context waits until an older one of the same TMGI is deleted there. The AMF that serves an NG-RAN node of a multicast session |
+| nef | the UDM, to subscribe to the events of a UE and to resolve a GPSI | the UDM that has a subscription, from its answer, to renew and delete it there. The UDR of the UE ID mappings: all of them are at one. With `--udm-uri` or `--udr-uri` the address of the option |
 | nssf | none | the NSSFs of the home PLMN: it leaves itself out, and those that do not name that PLMN |
 | pcf | the UDR, for the policy data and the subscription to their changes, and the NWDAF | whether there is a UDR at all, when the SCP finds none for a subscriber. The UDR groups, for a subscription in each; with several, a UDR of each. The UDR that has a subscription, from its answer, to renew, check and delete it there. When the SCP does not reach it, it finds another, or with several groups the same one at its new address. The AMF that serves a UE. The BSF: a binding and the queries for it have to come to the same one |
 | smf | the UDM, for the subscription data, the registration as serving SMF and the subscription to changes | the UDM that has that subscription, from its answer, to delete it there. When the SCP does not reach it, it finds another. The PCF of a session, by its set and its notifications. The NSACF, which counts the sessions of all SMFs, and the EASDF that has the DNS context |
@@ -393,7 +394,7 @@ E2E path is unchanged:
 | `nef.sbi.oauth2.require: true` / `NEXTGCORE_SBI_OAUTH2_REQUIRE=1` | require an OAuth2 token with audience `NEF` on every northbound route; the AF-facing APIs take the scope `nnef-eventexposure` (#2640, see [NEF](nef.md)) |
 | `--verify-client` (needs `--tls`) | require and verify a client certificate; its URI SAN becomes the caller's identity |
 | `--verify-client-cacert` | CA bundle for the above |
-| `--udm-sdm-uri` | UDM used for GPSI→SUPI resolution; defaults to `--udm-uri` |
+| `--udm-sdm-uri` | UDM used for GPSI→SUPI resolution; defaults to `--udm-uri`, and without it to a UDM that serves the subscriber (#3548) |
 
 A token that is presented to a monitoring route is verified even when none is
 required, and identifies its AF from then on (#2637). A token that does not
@@ -468,19 +469,18 @@ Who compares the subscriber with these values:
 | amf, smf | the UDM | the SUPI |
 | nwdaf, dccf | the UDM, for the consent of a user | the SUPI or the GPSI |
 | ausf | the UDM | the Routing Indicator, from the AMF or the SUCI, and the SUPI once it is known |
+| nef | the UDM, without `--udm-uri` and `--udm-sdm-uri` | the SUPI or the GPSI |
 | pcf | the UDR of the policy data | the SUPI. The changes of the policy data it subscribes to in each part of the subscribers |
 | udm | the UDR | the SUPI or the GPSI |
 | nrf | what a discovery asks for | what the discovery names |
 
 - An NF compares the profiles that it has from the NRF, and puts no subscriber into its own discovery. With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the request names the subscriber to the SCP (`3gpp-Sbi-Discovery-supi`, `-gpsi`, `-routing-indicator`), and the SCP to the NRF.
-- When no known instance serves the subscriber, the NF asks the NRF once more. The AMF, the AUSF and the UDM do so at most once in 10 s while they know the same instances, so a new one can be found up to 10 s late. Then the request fails as without a producer. An address such as `UDM_SBI_ADDR` is not used then.
+- When no known instance serves the subscriber, the NF asks the NRF once more. The AMF, the AUSF, the NEF and the UDM do so at most once in 10 s while they know the same instances, so a new one can be found up to 10 s late. Then the request fails as without a producer. An address such as `UDM_SBI_ADDR` is not used then.
 - A request that does not reach its producer goes only to another one that serves the subscriber.
 
 For a UE with the default Routing Indicator `0` the AMF takes an AUSF that lists `0`, if there is one, else any (TS 23.501 §6.3.4). With discovery by the SCP it is any: the request does not name the `0`.
 
-One NF does not follow a division of the subscribers yet:
-
-- The NEF sends all requests to the one UDM and the one UDR of its options (#3548), and reaches only the subscribers of these.
+The options `--udm-uri`, `--udm-sdm-uri` and `--udr-uri` of the NEF name one UDM and one UDR for every subscriber. Leave them out when the subscribers are divided. See [NEF](nef.md) for the UDR of the UE ID mappings.
 
 ## Common parameters and code defaults
 

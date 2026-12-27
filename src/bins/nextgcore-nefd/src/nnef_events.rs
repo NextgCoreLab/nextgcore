@@ -750,13 +750,14 @@ async fn extend(legs: Vec<NefMonitoringSubscription>) -> Result<(), SbiResponse>
         .into_iter()
         .map(|leg| {
             let southbound = leg.southbound.as_ref();
-            let base = southbound.and_then(producer_of).unwrap_or_default();
+            let base = southbound.and_then(crate::producer::key_of_leg);
+            let base = base.unwrap_or_default();
             (base, leg)
         })
         .collect();
     let n = legs.len();
-    let pass = sweep(limits(), legs, now_unix_secs, |base, leg, now| {
-        crate::refresh_one_leg(base, leg, now)
+    let pass = sweep(limits(), legs, now_unix_secs, |_base, leg, now| {
+        crate::refresh_one_leg(leg, now)
     })
     .await;
     let done = pass
@@ -772,12 +773,6 @@ async fn extend(legs: Vec<NefMonitoringSubscription>) -> Result<(), SbiResponse>
         true,
         "a producer did not take the new monDur",
     ))
-}
-
-/// Where the producer subscription `leg` was made.
-fn producer_of(leg: &crate::SouthboundRef) -> Option<String> {
-    let base = leg.producer_base.clone();
-    base.or_else(|| crate::producer_uri(leg.producer))
 }
 
 /// The bounds of a pass over the producers of one subscription.
@@ -832,14 +827,14 @@ fn take(legs: &[String]) -> Vec<crate::SouthboundRef> {
 async fn unsubscribe(southbound: Vec<crate::SouthboundRef>) {
     let legs: Vec<_> = southbound
         .into_iter()
-        .map(|leg| (producer_of(&leg), leg))
+        .map(|leg| (crate::producer::key_of_leg(&leg), leg))
         .collect();
     sweep(
         limits(),
         legs,
         || (),
-        |uri, leg, ()| async move {
-            match crate::southbound_unsubscribe(uri, leg).await {
+        |_key, leg, ()| async move {
+            match crate::southbound_unsubscribe(leg).await {
                 true => (Verdict::Answered, ()),
                 false => (Verdict::PeerDown, ()),
             }

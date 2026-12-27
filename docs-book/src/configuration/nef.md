@@ -44,9 +44,9 @@ Everything else is configured by flags.
 | `--nrf-uri` | string | `http://127.0.0.1:7777` | NRF base URI. |
 | `--nf-instance-id` | string | generated | NF Instance ID (otherwise `NEXTGCORE_NF_INSTANCE_ID` / `NEXTGCORE_NEF_INSTANCE_ID`, then a UUID). |
 | `--amf-uri` | string | unset | For a network with one AMF: `LOCATION_REPORTING` and `UE_REACHABILITY` are subscribed directly at this AMF (`Namf_EventExposure`), and a UE at another AMF is not reported. Leave it unset otherwise (#3023). |
-| `--udm-uri` | string | unset | UDM base URI for `Nudm_EE`, where every monitoring type is subscribed. Unset: a subscription is stored and its southbound leg is deferred. |
-| `--udm-sdm-uri` | string | `--udm-uri` | UDM used to resolve an AF-supplied GPSI (`msisdn`/`externalId`) to a SUPI via `id-translation-result`. With neither set, GPSI-targeted requests are refused. |
-| `--udr-uri` | string | unset | #2260: UDR where AF-provisioned Ranging/SL UE ID mappings are stored (`3gpp-ueid/v1/{afId}/pp`, TS 29.522 §4.4.32.4, into TS 29.519 `application-data/ueid-mappings`), and (#2271) where Nnef_UEId mapping retrieval reads them. Unset: both answer 503. |
+| `--udm-uri` | string | unset | The UDM of a network that has one: base URI for `Nudm_EE`, where every monitoring type is subscribed. Unset: a UDM that serves the subscriber, from the NRF (#3548). While the NRF knows no UDM, a subscription is stored and its southbound leg is deferred. When it knows only UDMs for other subscribers, the request gets 503. |
+| `--udm-sdm-uri` | string | `--udm-uri` | UDM used to resolve an AF-supplied GPSI (`msisdn`/`externalId`) to a SUPI via `id-translation-result`. With neither set, a UDM that serves the GPSI, from the NRF (#3548). A GPSI that cannot be resolved is refused with 404. |
+| `--udr-uri` | string | unset | #2260: UDR where AF-provisioned Ranging/SL UE ID mappings are stored (`3gpp-ueid/v1/{afId}/pp`, TS 29.522 §4.4.32.4, into TS 29.519 `application-data/ueid-mappings`), and (#2271) where Nnef_UEId mapping retrieval reads them. Unset: the UDR with the mappings, from the NRF (#3548), see [below](#the-udr-of-the-mappings-3548). |
 | `--notify-base` | string | `{scheme of the listener}://{advertised host}:{sbi-port}` | Externally routable base of the notification callback handed to AMF/UDM. One naming no host or a wildcard host is refused. With a wildcard `--sbi-addr`, nothing to advertise and no `--notify-base`, nefd refuses to start (#1322). |
 | `--max-subscriptions` | usize | `4096` | Maximum stored northbound monitoring subscriptions. |
 | `--max-transactions` | usize | `4096` | Maximum stored device-triggering transactions. |
@@ -126,13 +126,13 @@ Everything else is configured by flags.
 An AF provisions the mapping between a Ranging/Sidelink Positioning Application Layer ID and a GPSI (TS 23.586 §4.3.10) with `POST /3gpp-ueid/v1/{afId}/pp` and a TS 29.522 `UeIdMappingInfo` body. The answer is 201 with a Location of `/3gpp-ueid/v1/{afId}/pp/{ppId}`. The resource supports GET, PUT (`UeIdMappingInfo`), PATCH (`UeIdMappingInfoPatch`) and DELETE.
 
 - The NEF stores the mapping in the UDR under the ppId (`PUT /nudr-dr/v2/application-data/ueid-mappings/{ppId}`).
-- **Nnef_UEId mapping retrieval** (#2271, TS 29.591 §4.7.2.2.3, §5.6.4.3): `POST /nnef-ueid/v1/get-ueid-mapping` with a `MapUeIdInfo` holding exactly one of `gpsi` and `appLayerId`. The NEF reads the UDR's mappings (`GET /nudr-dr/v2/application-data/ueid-mappings?gpsis=` or `?app-layer-ids=`, TS 29.519 §6.2.26) and answers 200 with the other identifier, or 204 when there is none. A mapping that is not 1:1 names no UE (500 SYSTEM_FAILURE). A UDR failure gets the TS 29.500 cause for what happened: the UDR answered 5xx, 502 INBOUND_SERVER_ERROR; it cannot be reached, 504 TARGET_NF_NOT_REACHABLE; none is configured, 500 SYSTEM_FAILURE. A request offering `suppFeat` gets `"0"` back (TS 29.591 Table 5.6.8-1 defines no features). The LMF uses it to authorise SL-RTT reports.
+- **Nnef_UEId mapping retrieval** (#2271, TS 29.591 §4.7.2.2.3, §5.6.4.3): `POST /nnef-ueid/v1/get-ueid-mapping` with a `MapUeIdInfo` holding exactly one of `gpsi` and `appLayerId`. The NEF reads the UDR's mappings (`GET /nudr-dr/v2/application-data/ueid-mappings?gpsis=` or `?app-layer-ids=`, TS 29.519 §6.2.26) and answers 200 with the other identifier, or 204 when there is none. A mapping that is not 1:1 names no UE (500 SYSTEM_FAILURE). A UDR failure gets the TS 29.500 cause for what happened: the UDR answered 5xx, 502 INBOUND_SERVER_ERROR; it cannot be reached, 504 TARGET_NF_NOT_REACHABLE; none is known, 500 SYSTEM_FAILURE. A request offering `suppFeat` gets `"0"` back (TS 29.591 Table 5.6.8-1 defines no features). The LMF uses it to authorise SL-RTT reports.
   - Consumers: the GMLC (TS 29.591 §4.7.1.3.2), and the LMF as nextgcore's stand-in for it, since this core has no GMLC. Any other caller is refused (403) on its verified NF type. The NEF profile offers `nnef-ueid` to these two types, so the NRF mints the `nnef-ueid` scope only for them. While the D445A demo serves its AF-facing `/3gpp-ueid/v1/retrieve`, which reuses that scope, the service is offered to AF consumers too. Because the scope is no longer AF-only, that route also checks that the token's subject is an AF (the NRF lists it as one) and refuses any other caller (403), a GMLC or LMF holding the scope included.
   - Not served: the `fetch` operation (`/nnef-ueid/v1/fetch`, a V-NEF fetching a roaming UE's SUPI) answers 404.
 - **The AF must be authorised for the GPSI's UE** (TS 29.522 §4.4.32.4).
   - The NEF reads the UE's Ranging and Sidelink Positioning privacy profile from the UDM by the GPSI: `GET /nudm-sdm/v2/{gpsi}/lcs-privacy-data`, member `rangingSlPrivacyData` (TS 29.503; TS 23.586 §4.3.4).
   - The AF is authorised only if ranging is not disallowed for the UE, and the profile names the AF in `rangingSlAfExternals` with an action other than `RANGINGSL_NOT_ALLOWED`.
-  - With no profile, or the AF not named, the answer is 403. If the UDM cannot be asked, it is 503.
+  - With no profile, or the AF not named, the answer is 403. If the UDM cannot be asked, or no UDR is known, it is 503.
   - An update is authorised again for its new GPSI.
   - The operator provisions the profile in the subscriber record as `ranging_sl_privacy`, a `RangingSlPrivacyData` document. udrd serves it at `subscription-data/{ueId}/lcs-privacy-data`.
 - **Only 1:1 mappings are accepted** (TS 29.522 §4.4.32.1 NOTE). The UDR enforces this for every writer.
@@ -140,6 +140,15 @@ An AF provisions the mapping between a Ranging/Sidelink Positioning Application 
   - An ID or GPSI that another mapping already has, even as an exact copy, is refused with 403, and so is the NEF's request.
 - The `{afId}` must be the caller's verified identity (mTLS certificate SAN or OAuth2 `sub`). A request without a verified identity, or naming another AF, is refused with 403 on every verb. Only the AF that made a provisioning can see or change it; under its own afId, another AF gets 404.
 - Provisionings persist in the NEF state file.
+
+### The UDR of the mappings (#3548)
+
+Only one UDR can see that every mapping is 1:1, and a mapping is also looked up by the Application Layer ID, which does not name the subscriber. So all mappings are at one UDR. Without `--udr-uri` the NEF takes from the NRF:
+
+- a UDR whose `supportedDataSets` has `APPLICATION` or `A_ALIM`, or that names no data sets;
+- of these, the one with `anyUeInd: true` in its `udrInfo`, if there is one (TS 29.510 `UdrInfo`, NOTE 3).
+
+When UDRs of several groups are left, nothing says which one has the mappings. The requests then fail, and the log asks for `--udr-uri`. The UDR of nextgcore has no setting for `anyUeInd`, so with several groups of it the option is needed.
 
 ## Nnef_EventExposure
 

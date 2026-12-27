@@ -144,6 +144,10 @@ pub struct UdmUe {
     pub non_3gpp_amf_instance_id: Option<String>,
     /// Deregistration callback URI of the **non-3GPP**-access serving AMF (#84).
     pub non_3gpp_dereg_callback_uri: Option<String>,
+    /// When the AMF registered over 3GPP access, and over non-3GPP access: `registrationTime`
+    /// as it is at the UDR (#3567).
+    pub amf_registered: Option<String>,
+    pub non_3gpp_amf_registered: Option<String>,
     /// K key (16 bytes)
     pub k: [u8; NEXTGCORE_KEY_LEN],
     /// OPc key (16 bytes)
@@ -374,6 +378,8 @@ impl UdmUe {
             dereg_callback_uri: None,
             non_3gpp_amf_instance_id: None,
             non_3gpp_dereg_callback_uri: None,
+            amf_registered: None,
+            non_3gpp_amf_registered: None,
             k: [0u8; NEXTGCORE_KEY_LEN],
             opc: [0u8; NEXTGCORE_KEY_LEN],
             topc: None,
