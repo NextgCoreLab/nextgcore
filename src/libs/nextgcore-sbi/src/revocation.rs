@@ -3,13 +3,14 @@
 //!
 //! The lists are files that something else fetches and renews: a listener looks
 //! at them as at its certificate ([`crate::cert_reload`]), a client reads them
-//! for each new connection.
+//! for each new connection. For N32 this NF can fetch lists too ([`crate::crl_fetch`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use rustls::pki_types::CertificateRevocationListDer;
 
+use crate::crl_fetch::CrlFetcher;
 use crate::error::{SbiError, SbiResult};
 
 /// The CRL file, or a directory of them, for the peers on the SBI.
@@ -28,12 +29,20 @@ pub struct Revocation {
     /// list is from the CA of a certificate in the chain. `true` accepts the peer
     /// then. A certificate that a list names is refused in both cases.
     pub lenient: bool,
+    /// Lists that are fetched from the distribution points of the certificates, besides
+    /// those in `path` (#3456). Then there is a check also without `path`.
+    pub fetcher: Option<CrlFetcher>,
 }
 
 impl Revocation {
     /// No check.
     pub fn off() -> Self {
         Self::default()
+    }
+
+    /// Whether no certificate is checked.
+    pub fn is_off(&self) -> bool {
+        self.path.is_none() && self.fetcher.is_none()
     }
 
     /// The setting for the SBI, from the environment.
@@ -56,7 +65,11 @@ impl Revocation {
                 false
             }
         };
-        Self { path, lenient }
+        Self {
+            path,
+            lenient,
+            fetcher: None,
+        }
     }
 
     /// The files the lists are in now.
@@ -107,6 +120,7 @@ impl Revocation {
         let mut crls = Crls {
             lists: Vec::new(),
             lenient: self.lenient,
+            fetcher: self.fetcher.clone(),
         };
         let Some(path) = &self.path else {
             return (crls, None);
@@ -163,6 +177,7 @@ fn read_file(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>, 
 pub struct Crls {
     lists: Vec<CertificateRevocationListDer<'static>>,
     lenient: bool,
+    fetcher: Option<CrlFetcher>,
 }
 
 /// Give `$crls` to a rustls verifier builder; those of clients and of servers
@@ -170,10 +185,14 @@ pub struct Crls {
 macro_rules! check_revocation {
     ($builder:expr, $crls:expr) => {{
         let (builder, crls): (_, &$crate::revocation::Crls) = ($builder, $crls);
-        let builder = builder.with_crls(crls.lists().iter().cloned());
-        if crls.lenient() {
+        if crls.fetcher().is_some() {
+            // `crate::crl_fetch::Checked` makes the check then.
+            builder
+        } else if crls.lenient() {
+            let builder = builder.with_crls(crls.lists().iter().cloned());
             builder.allow_unknown_revocation_status()
         } else {
+            let builder = builder.with_crls(crls.lists().iter().cloned());
             builder.enforce_revocation_expiration()
         }
     }};
@@ -192,6 +211,10 @@ impl Crls {
 
     pub(crate) fn lenient(&self) -> bool {
         self.lenient
+    }
+
+    pub(crate) fn fetcher(&self) -> Option<&CrlFetcher> {
+        self.fetcher.as_ref()
     }
 }
 
@@ -215,6 +238,7 @@ mod tests {
             let off = Revocation {
                 path: None,
                 lenient,
+                fetcher: None,
             };
             assert!(off.files().is_empty());
             assert!(off.load().unwrap().lists.is_empty());
@@ -245,6 +269,7 @@ mod tests {
             let mut setting = Revocation {
                 path: Some(path.clone()),
                 lenient: false,
+                fetcher: None,
             };
             assert!(setting.load().is_err(), "{path}");
             setting.lenient = true;

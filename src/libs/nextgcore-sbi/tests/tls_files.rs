@@ -326,6 +326,7 @@ impl Revoking {
         Revocation {
             path: Some(self.files.path(name)),
             lenient,
+            fetcher: None,
         }
     }
 

@@ -97,6 +97,7 @@ fn production_seppd_refuses_to_start_without_revocation_lists_3340() {
     for (flags, wanted) in [
         (&[][..], "Set --n32-crl to a file or a directory"),
         (&["--n32-crl=/nonexistent/crls"], "/nonexistent/crls"),
+        (&["--n32-crl-host=http://crl.example"], "--n32-crl-host: "),
     ] {
         let (ok, stderr) = run_with(flags, "production", &env)
             .unwrap_or_else(|| panic!("{flags:?}: seppd started"));
