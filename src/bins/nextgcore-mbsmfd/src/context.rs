@@ -333,9 +333,9 @@ pub struct MbsSession {
     /// The tunnel of each NG-RAN node that takes the session by unicast, by
     /// [`canonical_ran_node_key`]. The MB-UPF sends a copy to each different one.
     pub ran_tunnels: BTreeMap<String, Tunnel>,
-    /// Which AMF told the tunnel of a node of [`Self::ran_tunnels`]: a broadcast session has a
-    /// context at one AMF of each set (#3117).
-    pub ran_tunnel_amfs: BTreeMap<String, AmfToken>,
+    /// The AMFs that have a broadcast session at a node, with a tunnel or without one. A node
+    /// can be connected to several, and the session is at one AMF of each set (#3117).
+    pub ran_node_amfs: BTreeMap<String, BTreeSet<AmfToken>>,
     /// The tunnel of each UPF that takes the session by unicast over N19mb, with the SMF
     /// that named it (#3406).
     pub upf_tunnels: BTreeMap<Tunnel, String>,
@@ -343,7 +343,7 @@ pub struct MbsSession {
 
 /// The notification token of an AMF context ([`AmfMbsContext::notify_token`]). No part of it
 /// is shown.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AmfToken(pub String);
 
 impl std::fmt::Debug for AmfToken {
@@ -483,19 +483,23 @@ impl MbsSession {
         self.ran_tunnels.values().chain(upfs).copied().collect()
     }
 
-    /// The NG-RAN node `node` takes the session by `tunnel`, or not any more. The AMF with the
-    /// notification token `token` said so.
-    pub fn set_ran_tunnel(&mut self, token: Option<&str>, node: &str, tunnel: Option<Tunnel>) {
-        self.ran_tunnel_amfs.remove(node);
-        let Some(tunnel) = tunnel else {
-            self.ran_tunnels.remove(node);
-            return;
-        };
-        self.ran_tunnels.insert(node.to_string(), tunnel);
-        if let Some(token) = token {
-            let amf = AmfToken(token.to_string());
-            self.ran_tunnel_amfs.insert(node.to_string(), amf);
+    /// The AMF with the notification token `token` has the session at the NG-RAN node `node`.
+    pub fn add_node_amf(&mut self, token: &str, node: &str) {
+        let amfs = self.ran_node_amfs.entry(node.to_string()).or_default();
+        amfs.insert(AmfToken(token.to_string()));
+    }
+
+    /// The AMF with the notification tokens `amf` does not have the session at `node` any more.
+    /// The tunnel of the node goes with the last AMF that has it there (#3117).
+    pub fn drop_node_amf(&mut self, amf: &[String], node: &str) {
+        if let Some(amfs) = self.ran_node_amfs.get_mut(node) {
+            amfs.retain(|a| !amf.contains(&a.0));
+            if !amfs.is_empty() {
+                return;
+            }
         }
+        self.ran_node_amfs.remove(node);
+        self.ran_tunnels.remove(node);
     }
 
     /// Go without `tunnels`, whoever has them.
@@ -524,7 +528,7 @@ impl MbsSession {
             consumers: HashSet::new(),
             ran_nodes: HashMap::new(),
             ran_tunnels: BTreeMap::new(),
-            ran_tunnel_amfs: BTreeMap::new(),
+            ran_node_amfs: BTreeMap::new(),
             upf_tunnels: BTreeMap::new(),
             owner: None,
         }
@@ -1177,15 +1181,17 @@ impl MbSmfContext {
         )
     }
 
-    /// `token` and the other notification tokens of the same AMF context.
+    /// `token` and the other notification tokens of its AMF context, if it has one.
     pub fn amf_notify_tokens_beside(&self, token: &str) -> Vec<String> {
+        let mut own = vec![token.to_string()];
         let Ok(tokens) = self.amf_notify_tokens.lock() else {
-            return Vec::new();
+            return own;
         };
         let context = tokens.get(token).and_then(|t| t.context.as_ref());
         let same = |t: &NotifyToken| context.is_some() && t.context.as_ref() == context;
-        let beside = tokens.iter().filter(|(k, t)| *k == token || same(t));
-        beside.map(|(k, _)| k.clone()).collect()
+        let others = tokens.iter().filter(|(k, t)| *k != token && same(t));
+        own.extend(others.map(|(k, _)| k.clone()));
+        own
     }
 
     /// #1930: how many notify tokens are held.
@@ -1845,8 +1851,9 @@ impl MbSmfContext {
         if count > 0 {
             pool.check_limit(owner, count, self.max_tmgis_per_consumer)?;
         }
-        let (fresh, expiry) =
-            pool.allocate_owned(plmn, count, ttl_secs, now, owner, |t| in_use.contains(t));
+        // One in `refresh` that has expired is not a fresh one of the same answer.
+        let taken = |t: &Tmgi| in_use.contains(t) || refresh.contains(t);
+        let (fresh, expiry) = pool.allocate_owned(plmn, count, ttl_secs, now, owner, taken);
         let refreshed = match fresh.len() < count as usize {
             true => Err(TmgiRefusal::NoneLeft),
             false => pool.refresh(refresh, ttl_secs, now, may_manage),

@@ -11,8 +11,20 @@ use crate::{lane, mbsmf_self, n2_mbs_transfer, namf_client};
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
 use serde_json::{json, Value};
 
-/// The nodes that a message of the AMF is about, each with the tunnel it has now.
-pub type NodeTunnels = Vec<(String, Option<Tunnel>)>;
+/// What an AMF says of the session at an NG-RAN node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtNode {
+    /// The node takes it by this tunnel.
+    By(Tunnel),
+    /// The node has it, and names no tunnel: it takes the multicast transport, or keeps the
+    /// tunnel it has, which another AMF may have told.
+    There,
+    /// The node does not have it through this AMF.
+    Gone,
+}
+
+/// The nodes that a message of the AMF is about.
+pub type NodeTunnels = Vec<(String, AtNode)>;
 
 /// The key of the node `ran_id`. One without an ID is told apart by its tunnel.
 fn node_key(ran_id: &Value, tunnel: Option<&Tunnel>) -> Option<String> {
@@ -33,12 +45,10 @@ pub fn tunnels(session_id: u64, body: &Value, parts: &[SbiPart]) -> NodeTunnels 
                     .find(|p| p.content_id.as_deref() == content_id.as_str());
                 let data = part.map_or(&[][..], |p| &p.data);
                 match n2_mbs_transfer::setup_or_mod_response_tunnel(data) {
-                    // None is given when it takes the multicast transport, or keeps the
-                    // tunnel it has.
-                    Ok(None) => {}
+                    Ok(None) => found.extend(node_key(node, None).map(|k| (k, AtNode::There))),
                     Ok(Some(tunnel)) => {
                         let key = node_key(node, Some(&tunnel));
-                        found.extend(key.map(|k| (k, Some(tunnel))));
+                        found.extend(key.map(|k| (k, AtNode::By(tunnel))));
                     }
                     Err(e) => log::error!(
                         "MBS session {session_id}: NG-RAN node {node} gets no data, its answer \
@@ -46,7 +56,9 @@ pub fn tunnels(session_id: u64, body: &Value, parts: &[SbiPart]) -> NodeTunnels 
                     ),
                 }
             }
-            Some("MBS_SES_REL_RSP") => found.extend(node_key(node, None).map(|k| (k, None))),
+            Some("MBS_SES_REL_RSP") => {
+                found.extend(node_key(node, None).map(|k| (k, AtNode::Gone)));
+            }
             // It keeps what it has: nothing, or the session as it was before an update.
             Some("MBS_SES_FAIL") => {
                 log::warn!("MBS session {session_id}: NG-RAN node {node} refused the request")
@@ -57,12 +69,12 @@ pub fn tunnels(session_id: u64, body: &Value, parts: &[SbiPart]) -> NodeTunnels 
     found
 }
 
-/// The nodes that do not have the session any more, by the events of `body`.
+/// The nodes that do not have the session through this AMF any more, by the events of `body`.
 pub fn lost_nodes(body: &Value) -> NodeTunnels {
     let events = list(body, "operationEvents").iter();
     events
         .flat_map(|e| list(e, "ngranFailureEventList"))
-        .filter_map(|failure| Some((node_key(&failure["ngranId"], None)?, None)))
+        .filter_map(|failure| Some((node_key(&failure["ngranId"], None)?, AtNode::Gone)))
         .collect()
 }
 
@@ -161,7 +173,10 @@ pub async fn answer_transport_requests(
 /// is that of the notification of a broadcast session. Returns whether it does.
 pub async fn serve(id: u64, token: Option<&str>, key: String, tunnel: Tunnel) -> bool {
     let changed = n4mb_apply::change(id, |s| {
-        s.set_ran_tunnel(token, &key, Some(tunnel));
+        s.ran_tunnels.insert(key.clone(), tunnel);
+        if let Some(token) = token {
+            s.add_node_amf(token, &key);
+        }
         Ok(())
     })
     .await;
@@ -170,7 +185,13 @@ pub async fn serve(id: u64, token: Option<&str>, key: String, tunnel: Tunnel) ->
         // No MB-UPF has the session: the node is told that it gets no data by this tunnel.
         Ok(changed) => {
             let before = changed.before.ran_tunnels.get(&key).copied();
-            if n4mb_apply::store_tunnels(id, token.unwrap_or_default(), &[(key, before)]) {
+            let stored = mbsmf_self().read().ok().and_then(|c| {
+                c.session_modify(id, |s| match before {
+                    Some(tunnel) => s.ran_tunnels.insert(key, tunnel),
+                    None => s.ran_tunnels.remove(&key),
+                })
+            });
+            if stored.is_some() {
                 n4mb_apply::apply(id).await;
             }
             false

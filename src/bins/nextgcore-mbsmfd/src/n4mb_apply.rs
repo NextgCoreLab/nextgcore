@@ -1,6 +1,7 @@
 //! Keeps the MB-UPF in line with an MBS session that changes: its activity, its QoS
 //! flows and the tunnels of its NG-RAN nodes and UPFs (TS 29.244 §5.34.2.2, §5.34.2.4).
 
+use crate::amf_events::AtNode;
 use crate::context::{MbsSession, MbsSessionState, N4mbSessionState};
 use crate::n4mb::N4mbError;
 use crate::n4mb_rules::{Fixed, Forwarding, Media, Rules, Tunnel};
@@ -228,20 +229,26 @@ async fn modify(session: &MbsSession) -> Result<Option<Rules>, N4mbError> {
     result.map(|()| None)
 }
 
-/// Store what the NG-RAN nodes said about their tunnels for the session `id`, through the AMF
-/// whose notifications have the token `token`. A node
-/// without a tunnel is one that does not receive the session. Returns whether
-/// [`apply`] is to tell the MB-UPF: what the nodes say is stored in the order it comes
-/// in, before anything is waited for.
-pub fn store_tunnels(id: u64, token: &str, nodes: &[(String, Option<Tunnel>)]) -> bool {
+/// Store what the AMF whose notifications have the token `token` says of the session `id` at
+/// the NG-RAN nodes. Returns whether [`apply`] is to tell the MB-UPF: what the nodes say is
+/// stored in the order it comes in, before anything is waited for.
+pub fn store_tunnels(id: u64, token: &str, nodes: &[(String, AtNode)]) -> bool {
     if nodes.is_empty() {
         return false;
     }
     let stored = mbsmf_self().read().ok().and_then(|c| {
+        let own = c.amf_notify_tokens_beside(token);
         c.session_modify(id, |s| {
-            for (node, tunnel) in nodes {
-                log::info!("MBS session {id}: NG-RAN node {node} takes it by {tunnel:?}");
-                s.set_ran_tunnel(Some(token), node, *tunnel);
+            for (node, at) in nodes {
+                log::info!("MBS session {id}: an AMF says of NG-RAN node {node}: {at:?}");
+                match at {
+                    AtNode::By(tunnel) => {
+                        s.ran_tunnels.insert(node.clone(), *tunnel);
+                        s.add_node_amf(token, node);
+                    }
+                    AtNode::There => s.add_node_amf(token, node),
+                    AtNode::Gone => s.drop_node_amf(&own, node),
+                }
             }
         })
     });

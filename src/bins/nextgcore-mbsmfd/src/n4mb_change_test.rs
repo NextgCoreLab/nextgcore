@@ -1,6 +1,7 @@
 //! #3118, #3119, #3109: an MBS session that changes, and NG-RAN nodes that take it by
 //! unicast, through the SBI handler, against a stand-in MB-UPF and a stand-in AMF.
 
+use crate::amf_events::AtNode;
 use crate::n2_mbs_transfer::golden::setup_request_area_tunnel_octets;
 use crate::n4mb::test_upf::TestUpf;
 use crate::n4mb_restore::pass;
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 const AMF: &str = "cccccccc-3109-4000-8000-0000000000c3";
 
-fn node(gnb: &str) -> Value {
+pub(crate) fn node(gnb: &str) -> Value {
     json!({ "plmnId": { "mcc": "001", "mnc": "01" },
             "gNbId": { "bitLength": 24, "gNBValue": gnb } })
 }
@@ -342,7 +343,7 @@ async fn a_change_is_not_refused_for_a_tunnel_that_waits() {
         crate::n4mb_apply::store_tunnels(
             id,
             "token",
-            &nodes.map(|(n, t)| (n.to_string(), Some(t))),
+            &nodes.map(|(n, t)| (n.to_string(), AtNode::By(t))),
         );
         let to_qos =
             json!([{ "op": "add", "path": "/mbsServInfo", "value": service(2, "5 Mbps") }]);
@@ -624,7 +625,11 @@ async fn a_change_keeps_what_happened_to_the_session_meanwhile_3115() {
                 addr: [10, 0, 0, 2].into(),
                 teid: 22,
             };
-            crate::n4mb_apply::store_tunnels(id, "token", &[("node".to_string(), Some(tunnel))]);
+            crate::n4mb_apply::store_tunnels(
+                id,
+                "token",
+                &[("node".to_string(), AtNode::By(tunnel))],
+            );
         };
         let (rsp, ()) = tokio::join!(patch(&session, to_qos), meanwhile);
         assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);

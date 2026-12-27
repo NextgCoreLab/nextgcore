@@ -1299,24 +1299,39 @@ async fn give_to_amfs(session: &MbsSession) {
     };
     let missing = sets.into_iter().filter(|set| !has_it(set));
     let creates: Vec<_> = missing
-        .filter_map(|set| set.into_iter().next())
-        .map(|amf| {
-            let (host, port) = (amf.host.clone(), amf.port);
-            let create = create_amf_mbs_context(session.id, session.tmgi.clone(), amf, leg.clone());
-            (host, port, spawn_detached(create))
-        })
+        .map(|set| spawn_detached(give_to_set(session.clone(), set, leg.clone())))
         .collect();
-    for (host, port, create) in creates {
-        match create.await.ok().flatten() {
-            Some(context_ref) => log::info!(
-                "MBS session {session_id}: AMF {host}:{port} created MBS context {context_ref}"
-            ),
-            None => log::warn!(
-                "MBS session {session_id}: AMF {host}:{port} did not create an MBS context; \
-                 its NG-RAN nodes do not have this session"
-            ),
-        }
+    for create in creates {
+        let _ = create.await;
     }
+}
+
+/// A ContextCreate for `session` to the first AMF of `set` that accepts it.
+async fn give_to_set(
+    session: MbsSession,
+    set: Vec<namf_client::DiscoveredAmf>,
+    leg: namf_client::AmfLeg,
+) {
+    let session_id = format!("mbs-sess-{}", session.id);
+    for amf in set {
+        let exists = |c: &MbSmfContext| c.session_find_by_id(session.id).is_some();
+        if !mbsmf_self().read().is_ok_and(|c| exists(&c)) {
+            return;
+        }
+        let (host, port) = (amf.host.clone(), amf.port);
+        let create = create_amf_mbs_context(session.id, session.tmgi.clone(), amf, leg.clone());
+        if let Some(context_ref) = create.await {
+            log::info!(
+                "MBS session {session_id}: AMF {host}:{port} created MBS context {context_ref}"
+            );
+            return;
+        }
+        log::warn!("MBS session {session_id}: AMF {host}:{port} did not create an MBS context");
+    }
+    log::warn!(
+        "MBS session {session_id}: no AMF of a set created an MBS context; the NG-RAN nodes \
+         that only this set serves do not have this session"
+    );
 }
 
 /// #1796: what the AMF is given for a newly created session, or `None` when no
@@ -1755,25 +1770,30 @@ async fn handle_amf_context_status_notify(token: &str, request: &SbiRequest) -> 
     let nodes = amf_events::nodes_without_session(session_id, &body);
     let mut tunnels = amf_events::lost_nodes(&body);
     tunnels.extend(amf_events::tunnels(session_id, &body, &request.http.parts));
-    if body.get("releasedInd").and_then(serde_json::Value::as_bool) == Some(true) {
+    let released = body.get("releasedInd").and_then(serde_json::Value::as_bool) == Some(true);
+    if released {
         let own = ctx
             .read()
             .map(|c| c.amf_notify_tokens_beside(token))
             .unwrap_or_default();
-        let dropped = ctx.read().is_ok_and(|c| c.drop_amf_context_by_token(token));
         // The nodes of this AMF; another AMF set keeps its own (#3117).
-        let nodes = session.iter().flat_map(|s| &s.ran_tunnel_amfs);
+        let nodes = session.iter().flat_map(|s| &s.ran_node_amfs);
         tunnels = nodes
-            .filter(|(_, amf)| own.contains(&amf.0))
-            .map(|(node, _)| (node.clone(), None))
+            .filter(|(_, amfs)| amfs.iter().any(|a| own.contains(&a.0)))
+            .map(|(node, _)| (node.clone(), amf_events::AtNode::Gone))
             .collect();
-        log::warn!(
-            "MBS session {session_id}: the AMF released its broadcast MBS context \
-             (record dropped: {dropped}); its NG-RAN nodes no longer have this session"
-        );
     }
     if n4mb_apply::store_tunnels(session_id, token, &tunnels) {
         spawn_detached(n4mb_apply::apply(session_id));
+    }
+    if released {
+        // After the tunnels: the other tokens of this context are known by the record.
+        let dropped = ctx.read().is_ok_and(|c| c.drop_amf_context_by_token(token));
+        log::warn!(
+            "MBS session {session_id}: the AMF released its broadcast MBS context \
+             (record dropped: {dropped}); its NG-RAN nodes have this session only through \
+             another AMF"
+        );
     }
     if !nodes.is_empty() {
         // After the 204 (TS 23.527 §8.3.2.3 steps 4 to 6).

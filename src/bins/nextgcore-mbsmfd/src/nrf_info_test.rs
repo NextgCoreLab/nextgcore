@@ -144,6 +144,20 @@ fn a_refused_allocate_changes_nothing_3116() {
     assert!(after > before + 5000 && held.iter().all(|t| expiry(t) == after));
 }
 
+/// An expired TMGI that a request wants refreshed is not given out as a fresh one by the same
+/// request: the answer would have it twice.
+#[test]
+fn an_expired_tmgi_is_not_both_fresh_and_refreshed_3116() {
+    let mut ctx = MbSmfContext::new();
+    let one = "{tmgi: {start: '3116a0', end: '3116a0'}}";
+    ctx.set_served(served(one).unwrap());
+    let ask =
+        |refresh: &[_], ttl| ctx.tmgi_allocate_or_refresh(&plmn(), 1, refresh, ttl, None, |_| true);
+    let (expired, _) = ask(&[], 0).unwrap();
+    assert_eq!(ask(&expired, 60), Err(TmgiRefusal::NoneLeft));
+    assert_eq!(ask(&[], 60).unwrap().0, expired);
+}
+
 /// Through the registration and the SBI handler: the profile has the `mbSmfInfo`, and the
 /// create and the release of a multicast session are one NFUpdate each, sent again when the
 /// NRF fails. A broadcast session, and one in the TMGI range, are none.
