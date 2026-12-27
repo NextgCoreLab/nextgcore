@@ -378,9 +378,15 @@ pub(crate) fn confirmed_by_ue(sm_context_ref: &str, answered: &AnsweredModificat
         return;
     }
     update_binding(sm_context_ref, |b| {
-        let changes = qos_flow::changes_for_ue(&b.qos_unsynced, &b.pcc_sdf, &b.qos_flows);
+        let mut changes = qos_flow::changes_for_ue(&b.qos_unsynced, &b.pcc_sdf, &b.qos_flows);
+        let default_flow = default_flow_for_ue(sm_context_ref, b);
+        (changes.descriptions).extend(default_flow.map(|f| f.description(b.qfi)));
         let now = qos_flow::InCommand::with(&changes);
+        // Its mapped context is always in the command with it.
+        let default_flow = settled.flows.get(&b.qfi);
+        let has_default_flow = default_flow.is_some() && default_flow == now.flows.get(&b.qfi);
         let u = &mut b.qos_unsynced;
+        u.ue_default_flow &= !has_default_flow;
         (u.ue_rules).retain(|id| settled.rules.get(id) != now.rules.get(id));
         (u.ue_flows).retain(|id| settled.flows.get(id) != now.flows.get(id));
     });
@@ -518,12 +524,14 @@ pub(crate) fn store_decision(
         if let Some(b) = bindings.get_mut(sm_context_ref) {
             // #1573, #1387 review M1: all of it. A re-activation rebuilds the setup
             // transfer from the binding.
-            b.ambr_ul_bps = decision.sess_ambr_ul_bps;
-            b.ambr_dl_bps = decision.sess_ambr_dl_bps;
-            b.five_qi = decision.def_five_qi;
+            b.change_default_flow(|b| {
+                b.ambr_ul_bps = decision.sess_ambr_ul_bps;
+                b.ambr_dl_bps = decision.sess_ambr_dl_bps;
+                b.five_qi = decision.def_five_qi;
+                b.default_rates = decision.def_rates;
+            });
             b.arp_priority_level = decision.arp_priority_level;
             b.def_arp = decision.def_arp.clone();
-            b.default_rates = decision.def_rates;
             b.pcc_sdf_flow = (b.pcc_sdf_flow).map(|flow| default_flow::refs_after(flow, decision));
             // #2313, #2315: the rules the UPF did not take stay as they were.
             b.pcc_decisions = pcc_sdf.held_decisions(&decision.pcc_decisions, enforced);
