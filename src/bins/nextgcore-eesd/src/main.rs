@@ -134,6 +134,7 @@ mod eec_context; // #3042: the EEC context of a registration
 #[cfg(test)]
 mod eec_context_tests;
 mod eec_policy; // ees.eec_policy: which consumer registers for which UE
+mod eec_token; // the access tokens that an ECS gives to an EEC
 #[cfg(feature = "demo-d443b-eas-lifecycle")]
 mod instantiation; // nextgsim#472: demo d443b-eas-lifecycle (Act 1, instantiation on a discovery miss)
 mod notifier;
@@ -444,7 +445,9 @@ async fn main() -> Result<()> {
     if !auth::is_auth_configured() {
         log::warn!(
             "OAuth2 verification keys not configured: all EES operations will be rejected with \
-             401 (per-operation OAuth2 is mandatory, TS 29.558 §6)"
+             401 (per-operation OAuth2 is mandatory, TS 29.558 §6), but for an EEC with a token \
+             of ees.{}",
+            eec_token::KEY
         );
     }
 
@@ -476,6 +479,11 @@ async fn main() -> Result<()> {
         log::warn!("{warning}");
     }
     eec_policy::set_policies(eec_policies);
+    // The ECSs whose tokens the EECs bring (TS 33.558 §6.2), likewise.
+    let eec_tokens = eec_token::EecTokens::from_root(&config_root, auth::auth_keys().as_ref())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    log::info!("EEC access tokens: taken from {:?}", eec_tokens.issuers());
+    eec_token::set_tokens(eec_tokens);
     // The secret of the edgeUeIds (#3041).
     let key = edge_ue_id::EdgeUeIdKey::from_root(&config_root, production);
     edge_ue_id::set_key(key.map_err(|e| anyhow::anyhow!("{e}"))?);

@@ -11,6 +11,9 @@
 //! for any UE. The list is read at start-up only and registrations are held in
 //! memory only, so none outlives the list it was checked against.
 //!
+//! An EEC with a token of its ECS ([`crate::eec_token`]) needs no entry: the token names
+//! its UE.
+//!
 //! Without a list, the `production` SBI profile refuses every registration that
 //! names a UE and `dev` admits them all.
 
@@ -60,6 +63,10 @@ impl EecPolicies {
     /// `Err` with what is not covered, for the log only.
     pub fn check(&self, caller: Option<&str>, ue_id: Option<&str>) -> Result<(), &'static str> {
         let Some(ue_id) = ue_id else { return Ok(()) };
+        // The gate has compared the UE with the one in the token of the EEC.
+        if caller.is_some_and(crate::eec_token::is_eec) {
+            return Ok(());
+        }
         if self.list.is_none() && self.open_without_list {
             return Ok(());
         }
@@ -84,7 +91,9 @@ impl EecPolicies {
             )],
             None => vec![format!(
                 "ees.{key} is not set: every EEC registration with a ueId will be refused with \
-                 403. List the consumers with their UEs"
+                 403, unless it comes with a token of an ECS in ees.{}. List the consumers \
+                 with their UEs",
+                crate::eec_token::KEY
             )],
             Some(list) => pair_warnings(
                 key,
