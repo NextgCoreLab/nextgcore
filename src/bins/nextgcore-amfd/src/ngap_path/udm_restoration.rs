@@ -479,6 +479,9 @@ impl UdmRestoration {
         // or none, the UDM may have got the two in either order, and is told again.
         let mut sent: Option<Registered> = None;
         let mut told_again = false;
+        // A registration whose purge failed, and how often it was tried.
+        let mut unpurged: Option<Registered> = None;
+        let mut purges = 1;
         let mut record = owed.record;
         loop {
             // Before the UE is looked at: a discovery takes its time.
@@ -496,11 +499,17 @@ impl UdmRestoration {
             };
             let Some(ue) = ue else {
                 // The UE left while its registration was given again.
-                if let Some(sent) = sent.take() {
+                if let Some(sent) = sent.take().or_else(|| unpurged.take()) {
                     let ended =
                         crate::sbi_path::call_udm_uecm_deregistration(&udm, supi, &sent.guami);
                     if let Err(e) = ended.await {
                         log::warn!("A UE left while it was restored, and its purge failed: {e}");
+                        if let Some(wait) = crate::sbi_path::peer_update_retry_wait(purges, &e) {
+                            tokio::time::sleep(wait).await;
+                            purges += 1;
+                            // The UE is looked at again: it can be back by now.
+                            unpurged = Some(sent);
+                        }
                     }
                     told_again = true;
                     continue;
@@ -538,6 +547,7 @@ impl UdmRestoration {
                     })
                     .await;
                     sent = Some(ue);
+                    unpurged = None;
                 }
                 Err(SbiError::PeerStatus {
                     status: 403,

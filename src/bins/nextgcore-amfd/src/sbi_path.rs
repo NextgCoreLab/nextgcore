@@ -6787,7 +6787,7 @@ pub async fn call_udm_uecm_deregistration(
         return Ok(());
     }
     if !response.is_success() {
-        return Err(status_failure("UECM deregistration", &response));
+        return Err(peer_status("UECM deregistration", &response));
     }
     log::info!(
         "[{ue}] Nudm_UECM amf-3gpp-access purge OK",

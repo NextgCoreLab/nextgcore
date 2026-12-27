@@ -3457,53 +3457,27 @@ struct UdmPurge {
     waited: bool,
     /// Notified once something waits for the purge, so that it passes the queue.
     wanted: Arc<tokio::sync::Notify>,
-    /// It is not a purge but makes a registration again ([`NgapServer::spawn_udm_restore`]).
-    restore: bool,
 }
 
-/// [`NgapServer::spawn_udm_restore`]. `waited`: something waits for it already.
+/// One try of [`NgapServer::spawn_udm_restore`].
 async fn restore_udm_registration(
     udm: &Producer,
     supi: &str,
     guami: &crate::context::UecmGuami,
     token: &str,
-    wanted: &tokio::sync::Notify,
-    waited: bool,
-) {
-    let what = format!(
-        "[{}] the restore of the registration at the UDM",
-        log_ue(supi)
-    );
-    let mut n = 1;
-    loop {
-        let restored = crate::sbi_path::call_udm_uecm_registration(
-            udm,
-            supi,
-            &amf_instance_id(),
-            token,
-            &guami.mcc,
-            &guami.mnc,
-            &guami.amf_id,
-            None,
-            None,
-        )
-        .await;
-        let Err(e) = restored else {
-            return;
-        };
-        let Some(wait) = crate::sbi_path::peer_update_retry_wait(n, &e) else {
-            crate::sbi_path::log_peer_update_given_up(&what, n, &e);
-            return;
-        };
-        log::warn!("{what} failed (attempt {n}): {e}");
-        if waited {
-            return;
-        }
-        tokio::select! {
-            () = tokio::time::sleep(wait) => n += 1,
-            () = wanted.notified() => return,
-        }
-    }
+) -> crate::sbi_path::SbiResult<()> {
+    crate::sbi_path::call_udm_uecm_registration(
+        udm,
+        supi,
+        &amf_instance_id(),
+        token,
+        &guami.mcc,
+        &guami.mnc,
+        &guami.amf_id,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Wait until the purge that `done` reports on has ended.
@@ -20465,6 +20439,10 @@ impl NgapServer {
     /// longer than the UE's T3510 (15 s, TS 24.501 §10.2). It is not left out, although the
     /// new registration replaces the old one at the UDM: the new one can still fail before
     /// that, and the old one would then stay.
+    ///
+    /// A purge that fails is tried again ([`crate::sbi_path::peer_update_retry_wait`]), as the
+    /// UDM would keep the registration (#3415). When a registration waits for it, or a later
+    /// purge, that one goes on after a single try.
     fn spawn_udm_purge(
         &mut self,
         supi: String,
@@ -20503,7 +20481,6 @@ impl NgapServer {
                 done,
                 waited,
                 wanted: Arc::clone(&wanted),
-                restore: token.is_some(),
             },
         );
         let udm = self.pinned_udm();
@@ -20513,29 +20490,51 @@ impl NgapServer {
             // Dropped when this task ends, however it ends, which is what `done` reports.
             let _running = running;
             if let Some(earlier) = earlier {
-                if earlier.restore {
-                    earlier.wanted.notify_one();
-                }
+                // This one replaces it: no more than one try.
+                earlier.wanted.notify_one();
                 udm_purge_ended(earlier.done).await;
             }
-            let (_permit, waited) = tokio::select! {
-                permit = permits.acquire_owned() => (permit, false),
-                permit = async {
-                    wanted.notified().await;
-                    awaited_permits.acquire_owned().await
-                } => (permit, true),
+            let what = match &token {
+                Some(_) => "the restore of the registration at the UDM",
+                None => "the purge of the registration at the UDM",
             };
-            let udm = udm_or_selected(udm, crate::sbi_path::SbiServiceType::NudmUecm, &supi).await;
-            if let Some(token) = token {
-                restore_udm_registration(&udm, &supi, &guami, &token, &wanted, waited).await;
-                return;
-            }
-            if let Err(e) = crate::sbi_path::call_udm_uecm_deregistration(&udm, &supi, &guami).await
-            {
-                log::warn!(
-                    "[{ue}] UDM purge for a registration that ended failed: {e}",
-                    ue = log_ue(&supi)
-                );
+            let what = format!("[{}] {what}", log_ue(&supi));
+            let mut waited = false;
+            let mut n = 1;
+            loop {
+                // A permit is held for a try and not for the wait before the next one.
+                let answer = {
+                    let _permit = tokio::select! {
+                        permit = Arc::clone(&permits).acquire_owned() => permit,
+                        () = wanted.notified() => {
+                            waited = true;
+                            Arc::clone(&awaited_permits).acquire_owned().await
+                        }
+                    };
+                    let service = crate::sbi_path::SbiServiceType::NudmUecm;
+                    let udm = udm_or_selected(udm.clone(), service, &supi).await;
+                    match &token {
+                        Some(token) => restore_udm_registration(&udm, &supi, &guami, token).await,
+                        None => {
+                            crate::sbi_path::call_udm_uecm_deregistration(&udm, &supi, &guami).await
+                        }
+                    }
+                };
+                let Err(e) = answer else {
+                    return;
+                };
+                let Some(wait) = crate::sbi_path::peer_update_retry_wait(n, &e) else {
+                    crate::sbi_path::log_peer_update_given_up(&what, n, &e);
+                    return;
+                };
+                log::warn!("{what} failed (attempt {n}): {e}");
+                if waited {
+                    return;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => n += 1,
+                    () = wanted.notified() => return,
+                }
             }
         }));
     }
@@ -29768,6 +29767,7 @@ mod tests {
     mod reallocation_tests;
     mod registration_steps_tests;
     mod reject_path_tests;
+    mod repeated_request_tests;
     /// #3474: a UE in a non-allowed area, and a change of what restricts it.
     mod restricted_service_tests;
     /// #3281: the SBI Message Priority of the requests of a UE's procedures.
