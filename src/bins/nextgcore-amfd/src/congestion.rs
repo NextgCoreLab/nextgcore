@@ -1,4 +1,4 @@
-//! NAS-level congestion control posture (TS 24.501 §5.3.5)
+//! NAS-level congestion control posture (TS 24.501 §5.3.9)
 //!
 //! The AMF's only NAS-level overload defence is to reject a request with 5GMM cause #22
 //! ("congestion") and a T3346 back-off, so the UE waits instead of retrying immediately.
@@ -18,14 +18,11 @@
 //! sit outside `cargo test --workspace`, which is this repo's CI gate, and so would ship
 //! uncompiled.
 //!
-//! # What is deliberately NOT here
+//! # The back-off
 //!
-//! The back-off is a fixed configured value, identical for every UE. TS 24.008
-//! §10.5.7.4a's guidance is to spread retries so a fleet does not return in lockstep,
-//! which wants per-UE jitter. That is a design choice about fairness rather than a
-//! conformance requirement, it makes the value untestable without injecting a clock or a
-//! seed, and #72's criterion asks only that the back-off be carried. Left out
-//! deliberately rather than half-done.
+//! "The AMF should select the value for the timer T3346 for the rejected UEs so that
+//! timeouts are not synchronised" (§5.3.9). So each UE gets a random one of the values around
+//! `AMF_T3346_SECS` that the IE can hold, at most `AMF_T3346_SPREAD_PERCENT` away.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -98,6 +95,7 @@ fn reset_congestion_posture(guard: tokio::sync::MutexGuard<'static, ()>) -> Cong
     std::env::remove_var("AMF_NAS_CONGESTION");
     std::env::remove_var("AMF_NAS_CONGESTION_THRESHOLD");
     std::env::remove_var("AMF_T3346_SECS");
+    std::env::remove_var("AMF_T3346_SPREAD_PERCENT");
     OWNS_POSTURE.with(|o| o.set(true));
     CongestionTestGuard { _lock: guard }
 }
@@ -107,6 +105,10 @@ fn reset_congestion_posture(guard: tokio::sync::MutexGuard<'static, ()>) -> Cong
 /// 60 s: long enough to matter as load shedding, short enough that a UE refused during a
 /// transient is not stranded. TS 24.501 fixes no value.
 const DEFAULT_T3346_SECS: u64 = 60;
+
+/// How far from the configured value T3346 may be, in percent of it, when
+/// `AMF_T3346_SPREAD_PERCENT` is unset.
+const DEFAULT_T3346_SPREAD_PERCENT: u64 = 25;
 
 /// Force the congestion posture on or off (operator declaration / tests).
 ///
@@ -159,8 +161,53 @@ pub fn is_active(registered_ues: usize) -> bool {
     occupancy_threshold().is_some_and(|threshold| registered_ues >= threshold)
 }
 
-/// The T3346 back-off in seconds to impose while congested.
+/// The T3346 back-off in seconds for one more UE that is refused: a random one of
+/// [`backoff_choices`].
 pub fn backoff_secs() -> u64 {
+    let choices = backoff_choices(configured_backoff_secs(), spread_percent());
+    let random = u64::from(crate::context::generate_random_tmsi());
+    choices[(random % choices.len() as u64) as usize]
+}
+
+/// The values, in seconds, that a GPRS timer 2 can have (TS 24.008 §10.5.7.4) and that are at
+/// most `percent` of `configured` away from it. `configured` alone when there is none, and for
+/// 0, which deactivates the timer.
+fn backoff_choices(configured: u64, percent: u64) -> Vec<u64> {
+    let away = configured.saturating_mul(percent) / 100;
+    let in_range = |secs: &u64| configured.abs_diff(*secs) <= away;
+    let of_unit = |secs: u64| (1..=31u64).map(move |ticks| ticks * secs);
+    let mut choices: Vec<u64> = [2, 60, 360]
+        .into_iter()
+        .flat_map(of_unit)
+        .filter(in_range)
+        .collect();
+    choices.sort_unstable();
+    choices.dedup();
+    if choices.is_empty() || configured == 0 {
+        return vec![configured];
+    }
+    choices
+}
+
+/// `AMF_T3346_SPREAD_PERCENT`: 0, for no spread, to 100.
+fn spread_percent() -> u64 {
+    let Ok(raw) = std::env::var("AMF_T3346_SPREAD_PERCENT") else {
+        return DEFAULT_T3346_SPREAD_PERCENT;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(percent) if percent <= 100 => percent,
+        _ => {
+            log::warn!(
+                "AMF_T3346_SPREAD_PERCENT={raw:?} is not a number from 0 to 100; using \
+                 {DEFAULT_T3346_SPREAD_PERCENT}"
+            );
+            DEFAULT_T3346_SPREAD_PERCENT
+        }
+    }
+}
+
+/// The value T3346 is spread around.
+fn configured_backoff_secs() -> u64 {
     match std::env::var("AMF_T3346_SECS") {
         Ok(raw) => match raw.trim().parse::<u64>() {
             Ok(v) => v,
@@ -263,15 +310,59 @@ mod tests {
         std::env::remove_var("AMF_NAS_CONGESTION_THRESHOLD");
     }
 
+    /// Each value can be sent, is in the range, and is there once.
+    #[test]
+    fn the_back_off_is_one_of_the_values_in_the_range_2812() {
+        let even = |from: u64, to: u64| (from..=to).step_by(2).collect::<Vec<_>>();
+        for (configured, percent, expected) in [
+            (60, 25, even(46, 62)),
+            (60, 100, [even(2, 62), vec![120]].concat()),
+            (60, 0, vec![60]),
+            (600, 25, vec![480, 540, 600, 660, 720]),
+            (3600, 10, vec![3240, 3600, 3960]),
+            // More than the timer can have, less than it, and a deactivated one.
+            (11_160, 5, vec![10_800, 11_160]),
+            (100_000, 25, vec![100_000]),
+            (1, 50, vec![1]),
+            (0, 100, vec![0]),
+        ] {
+            let choices = backoff_choices(configured, percent);
+            assert_eq!(choices, expected, "{configured} s, {percent} %");
+        }
+        for secs in backoff_choices(3600, 100) {
+            assert!(
+                crate::gmm_build::encode_gprs_timer2_seconds(secs).is_some(),
+                "{secs}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unusable_spread_is_the_default_2812() {
+        let _g = guard();
+        assert_eq!(spread_percent(), DEFAULT_T3346_SPREAD_PERCENT);
+        for (raw, expected) in [
+            ("0", 0),
+            (" 100 ", 100),
+            ("101", DEFAULT_T3346_SPREAD_PERCENT),
+            ("-1", DEFAULT_T3346_SPREAD_PERCENT),
+            ("ten", DEFAULT_T3346_SPREAD_PERCENT),
+        ] {
+            std::env::set_var("AMF_T3346_SPREAD_PERCENT", raw);
+            assert_eq!(spread_percent(), expected, "{raw:?}");
+        }
+        std::env::remove_var("AMF_T3346_SPREAD_PERCENT");
+    }
+
     #[test]
     fn the_backoff_is_configurable_and_defaults() {
         let _g = guard();
-        assert_eq!(backoff_secs(), DEFAULT_T3346_SECS);
+        assert_eq!(configured_backoff_secs(), DEFAULT_T3346_SECS);
         std::env::set_var("AMF_T3346_SECS", "600");
-        assert_eq!(backoff_secs(), 600);
+        assert_eq!(configured_backoff_secs(), 600);
         std::env::set_var("AMF_T3346_SECS", "not-a-number");
         assert_eq!(
-            backoff_secs(),
+            configured_backoff_secs(),
             DEFAULT_T3346_SECS,
             "an unparseable value falls back rather than becoming 0, which would mean \
              'deactivated' on the wire"

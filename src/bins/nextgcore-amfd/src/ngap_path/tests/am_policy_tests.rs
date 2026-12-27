@@ -298,7 +298,7 @@ async fn a_registration_uses_what_the_pcf_decides_2832() {
                 assert_eq!(body[member], value, "{what}: {member}");
             }
             let tac = &body["userLoc"]["nrLocation"]["tai"]["tac"];
-            assert_eq!(tac_value(tac), Some(1), "{what}");
+            assert_eq!(tac, "000001", "{what}");
             assert!(body["guami"]["amfId"].is_string(), "{what}");
             assert!(body["notificationUri"].is_string(), "{what}");
         }
@@ -662,7 +662,7 @@ async fn the_pcf_gets_the_location_changes_it_asked_for_2832() {
     assert_eq!(body["triggers"], json!(["LOC_CH", "PRA_CH"]));
     assert_eq!(body["praStatuses"], json!({ "p1": state("p1", "IN_AREA") }));
     let tac = &body["userLoc"]["nrLocation"]["tai"]["tac"];
-    assert_eq!(tac_value(tac), Some(2));
+    assert_eq!(tac, "000002");
 
     // The area is another one now, and the UE is not in it.
     let moved = json!({ "p1": { "trackingAreaList": [{ "plmnId": plmn, "tac": "000004" }] } });

@@ -382,7 +382,7 @@ async fn a_change_of_cell_inside_the_gnb_is_reported() {
     let events = json!([{ "type": "LOCATION_REPORT", "locationFilterList": ["CELL_ID"] }]);
     let id = subscribe(port, Some(supi), events).await;
     let first = next(&mut reports).await;
-    assert_eq!(first["location"]["nrLocation"]["tai"]["tac"], "0001");
+    assert_eq!(first["location"]["nrLocation"]["tai"]["tac"], "000001");
     assert_eq!(controls(&mut ngap, ue).await, [asks(ran, CELL)]);
     assert_eq!(controls(&mut ngap, ue).await, [], "asked once");
     let second = subscribe(port, Some(supi), json!([{ "type": "LOCATION_REPORT" }])).await;

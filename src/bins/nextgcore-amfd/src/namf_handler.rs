@@ -826,7 +826,7 @@ pub fn send_event_notification(
                 "nrLocation": {
                     "tai": {
                         "plmnId": split_plmn(&tai.plmn_id),
-                        "tac": format!("{:04X}", tai.tac),
+                        "tac": crate::namf_server::tac_hex(tai.tac),
                     },
                 }
             });

@@ -102,10 +102,7 @@ pub(crate) async fn amf_of_tai_at(
         // An AMF of another PLMN would get the keys (TS 33.501 §6.9.2.3.3 is for one PLMN).
         return Ok(None);
     }
-    let area = serde_json::json!({
-        "plmnId": { "mcc": tai.plmn_id.mcc(), "mnc": tai.plmn_id.mnc() },
-        "tac": format!("{:06x}", tai.tac),
-    });
+    let area = crate::namf_server::tai_json(tai);
     let area = nextgcore_sbi::uri_encode::encode_query_value(&area.to_string());
     let profiles = amf_profiles(nrf_uri, &format!("service-names=namf-comm&tai={area}")).await?;
     let mut found: Vec<(bool, u64, TargetAmf)> = profiles

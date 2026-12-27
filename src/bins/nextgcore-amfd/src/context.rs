@@ -488,6 +488,8 @@ pub struct AmfContext {
     pub num_of_plmn_support: usize,
     /// PLMN support list
     pub plmn_support: Vec<PlmnSupport>,
+    /// `amf.plmn_support[].equivalent_plmns`: the equivalent PLMNs of a served one.
+    pub equivalent_plmns: HashMap<PlmnId, Vec<PlmnId>>,
     /// `amf.allow_all_subscribed_nssai` (#2794): local policy adds every Subscribed S-NSSAI
     /// served here to the Allowed NSSAI (TS 23.501 §5.15.5.2.1).
     pub allow_all_subscribed_nssai: bool,
@@ -1680,6 +1682,7 @@ impl AmfContext {
             served_tai: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SUPPORTED_TA),
             num_of_plmn_support: 0,
             plmn_support: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_PLMN),
+            equivalent_plmns: HashMap::new(),
             allow_all_subscribed_nssai: false,
             inter_amf_handover: true,
             default_dnn: Vec::new(),
@@ -3378,6 +3381,15 @@ impl AmfContext {
         })?;
         ctx.answered_by = Some(by);
         Some(ctx.clone())
+    }
+
+    /// Whether the UE with this 5G-S-TMSI is paged, or a REGISTRATION REQUEST has answered the
+    /// page and is still worked on.
+    pub fn paging_is_running_for(&self, amf_set_id: u16, amf_pointer: u8, tmsi: u32) -> bool {
+        let paging_map = self.paging_map.read().unwrap_or_else(|e| e.into_inner());
+        paging_map
+            .values()
+            .any(|c| c.tmsi == tmsi && c.amf_set_id == amf_set_id && c.amf_pointer == amf_pointer)
     }
 
     /// #1102: remove and return the page connection `by`'s registration answered.
@@ -6441,6 +6453,25 @@ impl AmfUe {
         self.next_guti.tmsi = allocate_unique_tmsi();
         self.next_m_tmsi = Some(self.next_guti.tmsi);
     }
+}
+
+/// The PLMNs that are equivalent to `serving` for `ue`, for the REGISTRATION ACCEPT and for the
+/// NG-RAN node. "The AMF of an SNPN shall not include a list of equivalent PLMNs" (TS 24.501
+/// §5.5.1.2.4).
+pub(crate) fn equivalent_plmns(ue: &AmfUe, serving: &PlmnId) -> Vec<PlmnId> {
+    if ue
+        .snpn_nid
+        .as_deref()
+        .is_some_and(|nid| !nid.trim().is_empty())
+    {
+        return Vec::new();
+    }
+    let ctx = amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.equivalent_plmns
+        .get(serving)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Generate a cryptographically random 5G-TMSI (CSPRNG via the OS RNG).

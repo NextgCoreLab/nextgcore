@@ -4591,7 +4591,7 @@ impl LmfSelectionInput {
     fn tai_json(&self) -> serde_json::Value {
         serde_json::json!({
             "plmnId": { "mcc": self.mcc, "mnc": self.mnc },
-            "tac": format!("{:06X}", self.tac),
+            "tac": crate::namf_server::tac_hex(self.tac),
         })
     }
 }
@@ -5661,7 +5661,7 @@ fn tai_list_of(served: &[crate::context::ServedTai]) -> Vec<serde_json::Value> {
         for (plmn, tac) in of_plmn.chain(others) {
             let tai = serde_json::json!({
                 "plmnId": { "mcc": plmn.mcc(), "mnc": plmn.mnc() },
-                "tac": format!("{tac:06x}"),
+                "tac": crate::namf_server::tac_hex(tac),
             });
             if !list.contains(&tai) {
                 list.push(tai);
@@ -10054,7 +10054,7 @@ mod tests_amf_info_2035 {
         let tai = |mnc: &str, tac: &str| serde_json::json!({ "plmnId": { "mcc": "001", "mnc": mnc }, "tac": tac });
         let wanted = [
             tai("01", "000001"),
-            tai("01", "abcdef"),
+            tai("01", "ABCDEF"),
             tai("001", "000007"),
         ];
         assert_eq!(list, wanted, "each once");

@@ -441,10 +441,7 @@ fn nssf_target(nf_id: &str, ue: &AmfUe, subscription: &Subscription) -> String {
         info["ueSupNssrgInd"] = false.into();
         info["suppressNssrgInd"] = true.into();
     }
-    let tai = serde_json::json!({
-        "plmnId": { "mcc": tai.plmn_id.mcc(), "mnc": tai.plmn_id.mnc() },
-        "tac": format!("{:06x}", tai.tac),
-    });
+    let tai = crate::namf_server::tai_json(tai);
     let encode = |v: &serde_json::Value| {
         nextgcore_sbi::uri_encode::encode_query_value(&v.to_string()).to_string()
     };

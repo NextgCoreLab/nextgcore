@@ -1854,14 +1854,15 @@ impl NgranCgi {
     }
 }
 
-/// Encode a TAI as TS 29.571 JSON (tac: 4 or 6 hex digits)
+/// The `Tac` (TS 29.571 §5.4.2) of a tracking area of the 5GS: always 6 digits, as its TAC has 3
+/// octets (TS 38.413 §9.3.3.10). One of 4 digits is of the EPS.
+pub(crate) fn tac_hex(tac: u32) -> String {
+    format!("{:06X}", tac & 0xFF_FFFF)
+}
+
+/// Encode a TAI as TS 29.571 JSON
 pub(crate) fn tai_json(tai: &Tai5gs) -> Value {
-    let tac = if tai.tac > 0xFFFF {
-        format!("{:06X}", tai.tac & 0xFF_FFFF)
-    } else {
-        format!("{:04X}", tai.tac)
-    };
-    json!({ "plmnId": plmn_id_json(&tai.plmn_id), "tac": tac })
+    json!({ "plmnId": plmn_id_json(&tai.plmn_id), "tac": tac_hex(tai.tac) })
 }
 
 /// The TS 29.571 `UserLocation` of a UE: its `NrLocation` or `EutraLocation`
@@ -9365,17 +9366,22 @@ fn handle_mt_ue_context_info(ue_context_id: &str, request: &SbiRequest) -> SbiRe
     let Some(ue) = find_ue_by_context_id(ue_context_id) else {
         return context_not_found(ue_context_id);
     };
-    // info-class query parameter is mandatory for domain selection info
-    if request.http.get_param("info-class").is_none() {
-        return mandatory_ie_missing("info-class");
+    let refused = |detail: &str, cause| send_error(400, "Bad Request", detail, Some(cause));
+    match request.http.get_param("info-class") {
+        Some(class) if class == "TADS" => {}
+        Some(_) => return refused("info-class is not TADS", "MANDATORY_QUERY_PARAM_INCORRECT"),
+        None => return refused("info-class is missing", "MANDATORY_QUERY_PARAM_MISSING"),
     }
 
-    let connected = ue_ng_connected(&ue);
+    // Each of them shall be there for TADS (TS 29.518 Table 6.3.6.2.3-1).
     let mut response_body = json!({
+        "supportVoPS": crate::gmm_build::IMS_VOPS_3GPP,
         "accessType": "3GPP_ACCESS",
         "ratType": ue.nr_cgi.rat_type(),
     });
-    if let Some(acquired) = location_acquired_at(&ue).filter(|_| connected) {
+    // "the last radio contact with the UE": the gNB sends the location with each message of the
+    // UE and at the end of the connection.
+    if let Some(acquired) = location_acquired_at(&ue) {
         response_body["lastActTime"] = json!(system_time_to_rfc3339(acquired));
     }
     match SbiResponse::ok().with_json_body(&response_body) {
@@ -14879,6 +14885,26 @@ mod tests {
         );
     }
 
+    /// The TAC of the 5GS has 3 octets, whatever its value, and is read with 4 digits too (#3498).
+    #[test]
+    fn a_tac_has_six_digits_3498() {
+        for (tac, hex) in [
+            (0, "000000"),
+            (1, "000001"),
+            (0xFFFF, "00FFFF"),
+            (0x1_0000, "010000"),
+            (0xABC_DEF, "ABCDEF"),
+        ] {
+            let mut ue = AmfUe::new(1, 1);
+            ue.nr_tai.tac = tac;
+            // For event reports, Namf_Location and the AM policy association.
+            let location = &user_location_json(&ue)["nrLocation"]["tai"]["tac"];
+            assert_eq!(location, hex, "{tac:#x}");
+            assert_eq!(parse_tac(hex), Some(tac));
+        }
+        assert_eq!(parse_tac("0001"), Some(1));
+    }
+
     /// An N2InfoNotify that comes as the handover is given up takes nothing, and one that takes
     /// the UE leaves nothing to give up.
     #[tokio::test]
@@ -18220,7 +18246,7 @@ mod tests {
             .expect("the inside area");
         assert_eq!(
             inside["presenceInfo"]["trackingAreaList"][0]["tac"].as_str(),
-            Some("0401"),
+            Some("000401"),
             "the report echoes the subscribed area's own TA list"
         );
 
@@ -19141,7 +19167,7 @@ mod tests {
         );
         assert_eq!(
             aoi["areaList"][0]["presenceInfo"]["trackingAreaList"][0]["tac"].as_str(),
-            Some("0411"),
+            Some("000411"),
             "including its TA list"
         );
         assert!(
