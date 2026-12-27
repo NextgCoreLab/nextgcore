@@ -95,6 +95,9 @@ nextgcore-amfd = { path = "../nextgcore-amfd" }
 # Response this PGW-C builds, and this PGW-C's parsers read the requests the SGW-C builds,
 # so the two ends cannot disagree on an IE instance again. Dev-only, not linked.
 nextgcore-sgwcd = { path = "../nextgcore-sgwcd" }
+# #3703: a UE that moves to EPS goes through the MME's, the SGW-C's and this PGW-C's REAL
+# handlers in one process. Dev-only, not linked.
+nextgcore-mmed = { path = "../nextgcore-mmed" }
 proptest.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
 # #1381: the coalesced-write tests run on a paused tokio clock, so which path wrote

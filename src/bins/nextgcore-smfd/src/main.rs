@@ -17010,7 +17010,7 @@ mod tests {
     mod easdf_context;
     mod easdf_selection;
     mod emergency_without_supi;
-    mod eps_transfer;
+    pub(crate) mod eps_transfer;
     mod establishment_outcome;
     mod ethernet_sessions;
     mod event_contents;
@@ -17024,6 +17024,7 @@ mod tests {
     mod limits;
     mod log_identities;
     mod modification_command;
+    mod moves_through_the_epc;
     mod moves_to_eps;
     mod non_allowed_area;
     mod online_charging;

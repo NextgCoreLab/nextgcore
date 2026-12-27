@@ -1351,6 +1351,48 @@ mod tests {
         assert!(Gtp2IndicationIe::decode(&indication.value).unwrap().crsi);
     }
 
+    /// #3703: only a UE from 5GS brings a PDN GW. The request of an attach or of another PDN
+    /// connection names none and does not ask the Serving GW to modify one.
+    #[test]
+    fn a_new_pdn_connection_names_no_pdn_gw_3703() {
+        let mme_ue = MmeUe {
+            imsi_len: 1,
+            ..Default::default()
+        };
+        let sess = MmeSess {
+            apn: "internet".to_string(),
+            linked_ebi: Some(5),
+            pgw_s5c_teid: 0x3703,
+            ..Default::default()
+        };
+        let bearer = MmeBearer {
+            ebi: 5,
+            pgw_s5u_teid: 0x3705,
+            ..Default::default()
+        };
+        for action in [
+            GtpCreateAction::AttachRequest,
+            GtpCreateAction::UplinkNasTransport,
+        ] {
+            let msg = build_create_session_request(
+                &sess,
+                &mme_ue,
+                &SgwUe::default(),
+                action,
+                1,
+                &[&bearer],
+                "127.0.0.1:2123".parse().unwrap(),
+            )
+            .expect("build");
+            let ie = msg.get_ie(Gtp2IeType::Indication as u8, 0).unwrap();
+            assert!(!Gtp2IndicationIe::decode(&ie.value).unwrap().oi);
+            assert!(msg.get_ie(Gtp2IeType::FTeid as u8, 1).is_none());
+            assert!(msg.get_ie(Gtp2IeType::Ebi as u8, 0).is_none());
+            let bearer = msg.bearer_context(0).unwrap().unwrap();
+            assert!(bearer.fteid(3).unwrap().is_none());
+        }
+    }
+
     /// #3542, TS 29.274 Table 7.2.1-1: the Dual Address Bearer Flag goes with PDN type IPv4v6,
     /// and with no other.
     #[test]
