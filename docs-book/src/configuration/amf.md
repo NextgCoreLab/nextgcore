@@ -75,6 +75,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `plmn_support[].s_nssai[].sd` | u32 | none | Slice Differentiator (optional; omitted = no SD). |
 | `security.integrity_order` | list of strings | empty list | NAS integrity preference order. Recognized: `NIA0`–`NIA3` (with or without `128-` prefix); unknown names fall back to `0` (NIA0). |
 | `security.ciphering_order` | list of strings | empty list | NAS ciphering preference order. Recognized: `NEA0`–`NEA3`; unknown names fall back to `0` (NEA0). |
+| `security.derive_kamf_at_handover` | bool | `false` | In a handover to another AMF, give it a K_AMF derived from the one in use and not that one itself (TS 33.501 §6.9.2.3.3, #3578). See [below](#from-this-amf-to-another-one-2839). |
 | `sbi.client.nrf` | list of `{uri}` | none | NRF client endpoints. Only the **first** entry's `uri` is used, seeded into the SBI context for NF registration. |
 | `sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (producer token verification + outbound Bearer-token attach; code comments cite TS 33.501 §13.4.1, TS 29.510 §5.4.2). Parsed root-key-agnostically: true if any top-level section sets it. `NEXTGCORE_SBI_OAUTH2_REQUIRE` env var takes precedence. With enforcement on but no NRF URI configured, the server fails closed (503). |
 | `nas.use_nextgcore_security` | bool | `false` | NAS-security canary knob. Default off keeps the legacy byte-for-byte NAS path. The `AMF_NAS_SECURITY` env var overrides this YAML value. |
@@ -294,10 +295,16 @@ In the `dev` profile there is no mutual TLS. A verified access token names the o
 
 `nasDownlinkCount` in the context is taken as the next downlink NAS COUNT to use (TS 24.501 §4.4.3.1). An AMF that sends the last one it used makes this AMF use a COUNT twice, and the UE discards that message.
 
+The UE can come with other keys than its gNB has, or need other NAS algorithms (#3578, TS 33.501 §6.9.2.3.3):
+
+- **A derived K_AMF** (`keyAmfHDerivationInd`). The AMF makes a NAS container from which the UE derives the same K_AMF. The NAS COUNTs start at zero.
+- **A K_AMF that the gNB has no key of** (`keyAmfChangeInd`). The target gNB gets the new key with NCC 0 and the New Security Context Indicator.
+- **NAS algorithms that are not allowed here.** The AMF selects others that the UE supports, as for a Security Mode Command, and tells the UE in the NAS container.
+
 What is refused, with `403` and the cause `HANDOVER_FAILURE`:
 
-- A K_AMF that the UE or its gNB does not have yet (`keyAmfHDerivationInd`, `keyAmfChangeInd`). The horizontal derivation of K_AMF is not supported.
-- NAS algorithms that are not in `security.integrity_order` or `security.ciphering_order`.
+- A UE that has no NAS algorithm of `security.integrity_order` or `security.ciphering_order`.
+- A derived K_AMF (`keyAmfHDerivationInd`) without `keyAmfChangeInd`, and a changed one with an `ncc` other than 0.
 - A target gNB that is not connected here, a TAI that is not in `tai`, and a UE without a slice that is served here.
 - A UE that is connected to this AMF, or that a third AMF is handing over.
 
@@ -308,8 +315,9 @@ A PDU session on a slice that is not served here stays behind, and the other AMF
 When a gNB asks for a handover to a gNB that is not connected to this AMF, the AMF looks for the one that serves the target cell. The NRF has to name it for the TAI of the target cell: an AMF of a PLMN in `guami`, registered, with the service `namf-comm`. An AMF that lists tracking areas in its profile goes before one that lists none, and then the `priority` decides. This AMF puts the areas of `tai` into its own profile (`amfInfo.taiList`). So `tai` has to cover all gNBs of the AMF: for a cell outside of it no other AMF finds this one.
 
 - **Who gets the keys.** The request goes directly to the AMF, never through an SCP, and follows no redirect. In the `production` profile the certificate of the other AMF has to have the NF instance ID that the NRF names and the NF type AMF. If not, nothing is sent, and the handover fails. In the `dev` profile there is no such check, and the keys go in clear text.
+- **Which keys.** The other AMF gets the K_AMF in use. With `security.derive_kamf_at_handover: true` it gets a derived one, so that it cannot read what this AMF and the UE have sent before. The other AMF, the gNB and the UE all have to support that: the UE gets the change in a NAS container of the handover command, and a UE that cannot use it loses the connection. When the gNB has no key of the K_AMF in use yet, the other AMF gets a new K_gNB with `keyAmfChangeInd` (#3578).
 - **Time.** The NRF has 1 s, and the other AMF 7 s. The timer of the gNB for the preparation (TNGRELOCprep) has to be longer than 8 s.
-- **When it does not start.** While a NAS procedure runs or the answer of an SMF is open, and while the gNB does not have a key of the K_AMF in use yet, the gNB gets the cause `interaction-with-other-procedure`. A message to the UE during the preparation ends it with the same cause, because the other AMF goes on with the NAS COUNT that it was given.
+- **When it does not start.** While a NAS procedure runs or the answer of an SMF is open, the gNB gets the cause `interaction-with-other-procedure`. A message to the UE during the preparation ends it with the same cause, because the other AMF goes on with the NAS COUNT that it was given.
 - **When it fails.** The gNB gets the cause of the other AMF, `unknown-targetID` when the NRF names no AMF, else `ho-failure-in-target-5GC-ngran-node-or-target-system`. When the other AMF gave no answer that can be used, it is told to release the UE. The UE stays here.
 - **Meanwhile.** An N1N2MessageTransfer and an EBI assignment for the UE get `409` with `TEMPORARY_REJECT_HANDOVER_ONGOING`.
 - **After the HANDOVER COMMAND.** The UE gets no NAS message from this AMF. A deregistration, a configuration update, a message of an SMF or LMF, and the answer to a late message of the UE wait. They are sent when the UE stays, and dropped when it has arrived at the other AMF.

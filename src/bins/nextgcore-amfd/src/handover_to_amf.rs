@@ -48,6 +48,53 @@ pub(crate) enum NotPrepared {
     Unknown(String),
 }
 
+/// Whether `amf.security.derive_kamf_at_handover` is on.
+pub(crate) fn derives_kamf() -> bool {
+    let ctx = amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.derive_kamf_at_handover
+}
+
+/// The keys that go with a UE (TS 33.501 §6.9.2.3.3). No `Debug`.
+pub(crate) enum HandedKeys {
+    /// The K_AMF in use and its next hop.
+    InUse,
+    /// The K_AMF in use, of which the gNB has no key yet, and a K_gNB of it.
+    NewAsKey([u8; 32]),
+    /// A K_AMF derived from the one in use, and a K_gNB of it.
+    Derived { kamf: [u8; 32], kgnb: [u8; 32] },
+}
+
+impl HandedKeys {
+    /// Annex A.13 with the downlink NAS COUNT of `ue`, and Annex A.9 with COUNT 2^32-1.
+    pub(crate) fn derived(ue: &AmfUe) -> Self {
+        use nextgcore_crypt::kdf;
+        const ACCESS_3GPP: u8 = 1;
+        let direction = kdf::KAMF_PRIME_DIRECTION_DOWNLINK;
+        let kamf = kdf::nextgcore_kdf_kamf_prime(&ue.kamf, direction, ue.dl_count);
+        let kgnb = kdf::nextgcore_kdf_kgnb_and_kn3iwf(&kamf, u32::MAX, ACCESS_3GPP);
+        Self::Derived { kamf, kgnb }
+    }
+
+    fn seaf_data(&self, ue: &AmfUe) -> Value {
+        let mut data = seaf_data_json(ue);
+        let (nh, ncc) = match self {
+            Self::InUse => (&ue.nh, ue.nhcc),
+            Self::NewAsKey(kgnb) | Self::Derived { kgnb, .. } => (kgnb, 0),
+        };
+        data["nh"] = json!(hexadecimal(nh));
+        data["ncc"] = json!(ncc);
+        if ncc == 0 && !matches!(self, Self::InUse) {
+            data["keyAmfChangeInd"] = json!(true);
+        }
+        if let Self::Derived { kamf, .. } = self {
+            data["keyAmf"]["keyVal"] = json!(hexadecimal(kamf));
+            data["keyAmfHDerivationInd"] = json!(true);
+        }
+        data
+    }
+}
+
 /// What a handover to another AMF puts on the record of the UE, from the CreateUEContext to its
 /// end. The Namf server answers by it.
 #[derive(Clone)]
@@ -123,13 +170,11 @@ pub(crate) struct Offer {
 }
 
 impl Offer {
-    /// The CreateUEContext for `ue`, with the {NH, NCC} and the downlink NAS COUNT that `ue`
-    /// has now. `None` when no PDU session of `required` can go along.
-    ///
-    /// The K_AMF is given as it is: the horizontal derivation is the choice of the operator
-    /// (TS 33.501 §6.9.2.3.3), and needs a NAS container.
+    /// The CreateUEContext for `ue`, with `keys` and the downlink NAS COUNT that `ue` has now.
+    /// `None` when no PDU session of `required` can go along.
     pub(crate) fn new(
         ue: &AmfUe,
+        keys: &HandedKeys,
         away: &HandoverAway,
         required: &HandoverRequired,
         target_id: Value,
@@ -147,10 +192,7 @@ impl Offer {
         if !list.is_empty() {
             ue_context["eventSubscriptionList"] = json!(list);
         }
-        let mut seaf_data = seaf_data_json(ue);
-        seaf_data["nh"] = json!(hexadecimal(&ue.nh));
-        seaf_data["ncc"] = json!(ue.nhcc);
-        ue_context["seafData"] = seaf_data;
+        ue_context["seafData"] = keys.seaf_data(ue);
 
         let mut parts: Vec<SbiPart> = Vec::new();
         let mut content = |kind: &str, id: String, data: &[u8]| {

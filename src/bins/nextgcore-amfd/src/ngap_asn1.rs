@@ -5363,6 +5363,13 @@ pub fn build_handover_request_generated(msg: &HandoverRequest) -> Option<Vec<u8>
             )),
         ));
     }
+    if let Some(container) = &msg.nas_container {
+        ies.push(entry(
+            ngap_gen::ID_NASC,
+            reject(),
+            Ie::Id_NASC(ngap_gen::NAS_PDU(container.clone())),
+        ));
+    }
     ies.extend([
         entry(
             ngap_gen::ID_PDU_SESSION_RESOURCE_SETUP_LIST_HO_REQ,
@@ -14920,6 +14927,7 @@ mod handover_3b_ii_tests {
                 next_hop: [ncc ^ 0x5A; 32],
             },
             new_security_context: ncc == 0,
+            nas_container: (ncc == 0).then(|| vec![0x5A; 7]),
             pdu_session_list: (1..=sessions)
                 .map(|psi| PduSessionResourceSetupItemHoReq {
                     pdu_session_id: psi,

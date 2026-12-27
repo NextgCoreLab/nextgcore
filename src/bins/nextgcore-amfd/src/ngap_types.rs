@@ -757,6 +757,8 @@ pub struct HandoverRequest {
     /// The key in `security_context` is a K_gNB of a new K_AMF: New Security Context Indicator
     /// (§9.3.1.55)
     pub new_security_context: bool,
+    /// The Intra N1 mode NAS transparent container (TS 24.501 §9.11.2.6), as NASC
+    pub nas_container: Option<Vec<u8>>,
     /// PDU Session Resource Setup List
     pub pdu_session_list: Vec<PduSessionResourceSetupItemHoReq>,
     /// Allowed NSSAI
