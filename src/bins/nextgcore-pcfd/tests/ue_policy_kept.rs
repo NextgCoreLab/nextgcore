@@ -340,11 +340,21 @@ async fn registers(nf: &NfProcess, supi: &str) -> String {
 
 /// The same for a UE that reports the sections `upscs`.
 async fn registers_with(nf: &NfProcess, supi: &str, upscs: &[u16]) -> String {
+    registers_as(nf, supi, upscs, Default::default()).await
+}
+
+/// The same for a UE with this UE policy classmark.
+async fn registers_as(
+    nf: &NfProcess,
+    supi: &str,
+    upscs: &[u16],
+    classmark: nas_updp::UePolicyClassmark,
+) -> String {
     let mut request = json!({
         "notificationUri": "http://127.0.0.1:9/callback", "supi": supi, "suppFeat": "0",
         "guami": {"plmnId": {"mcc": "001", "mnc": "01"}, "amfId": "020040"},
     });
-    if !upscs.is_empty() {
+    if !upscs.is_empty() || classmark != Default::default() {
         let sublist = nas_updp::UpsiSublist {
             plmn_id: nextgcore_nas::common::types::PlmnId::new([0, 0, 1], [0, 1, 0], 2),
             upscs: upscs.to_vec(),
@@ -352,9 +362,13 @@ async fn registers_with(nf: &NfProcess, supi: &str, upscs: &[u16]) -> String {
         let indication = nas_updp::UeStateIndication {
             pti: 0,
             upsi_list: nas_updp::UpsiList {
-                sublists: vec![sublist],
+                sublists: if upscs.is_empty() {
+                    vec![]
+                } else {
+                    vec![sublist]
+                },
             },
-            classmark: Default::default(),
+            classmark,
             os_ids: Vec::new(),
         };
         request["uePolReq"] = BASE64.encode(indication.encode().unwrap()).into();
@@ -427,6 +441,37 @@ async fn an_association_is_used_after_a_restart_2863() {
     let nf = start_pcf(&peer, &state).await;
     let read = send(&urls(&nf, &association), "GET", &json!({})).await;
     assert_eq!(read.status, 404, "a deleted association stays deleted");
+    drop(nf);
+    server.stop().await.ok();
+    let _ = std::fs::remove_dir_all(state.parent().unwrap());
+}
+
+/// A rule that asks for a report of its enforcement, for a UE that does not support
+/// it and for one that does (TS 24.501 Table D.6.5.1, TS 24.526 Figure 5.2.4A).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_ue_that_reports_gets_the_report_indication_3106() {
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    let (peer, server) = start_peer().await;
+    let mut rules = rules_for("ims");
+    rules["urspRules"][0]["trafficDescriptor"] = json!({"connectionCapabilities": ["ims"]});
+    rules["urspRules"][0]["reportEnforcement"] = json!(true);
+    peer.lock().unwrap().document = Some(rules);
+    let state = state_file("report");
+
+    let nf = start_pcf(&peer, &state).await;
+    let classmark = |rure_supported| nas_updp::UePolicyClassmark {
+        andsp_supported: true,
+        rure_supported,
+        ..Default::default()
+    };
+    for (n, (rure, indication)) in [(false, None), (true, Some(true))].into_iter().enumerate() {
+        let supi = format!("imsi-00101000003106{n}");
+        registers_as(&nf, &supi, &[], classmark(rure)).await;
+        eventually(&peer, "its command", commands(n + 1)).await;
+        let seen = peer.lock().unwrap();
+        let part = &seen.commands[n].list.sublists[0].instructions[0].parts[0];
+        assert_eq!(part.decode_ursp().unwrap()[0].ureri, indication);
+    }
     drop(nf);
     server.stop().await.ok();
     let _ = std::fs::remove_dir_all(state.parent().unwrap());
