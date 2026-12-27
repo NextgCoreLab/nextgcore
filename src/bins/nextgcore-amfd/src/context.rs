@@ -5124,9 +5124,6 @@ pub struct NasState {
     pub message_type: u8,
     /// Access type (3GPP or Non-3GPP)
     pub access_type: i32,
-    /// AMF TSC and KSI
-    pub amf_tsc: u8,
-    pub amf_ksi: u8,
     /// UE TSC and KSI
     pub ue_tsc: u8,
     pub ue_ksi: u8,

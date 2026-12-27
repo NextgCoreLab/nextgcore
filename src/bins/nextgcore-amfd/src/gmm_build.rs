@@ -681,8 +681,9 @@ fn iwk_n26_posture() -> nextgcore_nas::interworking::Iwk26 {
 /// two encoders emit identical bytes. amfd marks a 2-digit MNC with `mnc3 == 0xf`;
 /// nextgcore-nas derives the 0xF filler from `mnc_len == 2`, so the two agree byte-for-byte.
 pub(crate) fn to_nextgcore_plmn(p: &crate::context::PlmnId) -> nextgcore_types::PlmnId {
-    let mnc_len = if p.mnc3 == 0x0f { 2 } else { 3 };
-    nextgcore_types::PlmnId::new([p.mcc1, p.mcc2, p.mcc3], [p.mnc1, p.mnc2, p.mnc3], mnc_len)
+    // A decoded PLMN has 0 for the digit that is not there, and the two are compared.
+    let (mnc3, mnc_len) = if p.mnc3 == 0x0f { (0, 2) } else { (p.mnc3, 3) };
+    nextgcore_types::PlmnId::new([p.mcc1, p.mcc2, p.mcc3], [p.mnc1, p.mnc2, mnc3], mnc_len)
 }
 
 /// Encode a single-TAI "TAI list" per TS 24.501 Section 9.11.3.9

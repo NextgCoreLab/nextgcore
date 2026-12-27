@@ -94,6 +94,16 @@ pub fn set_for_test(on: bool) {
     N26_ENABLED.store(on, Ordering::SeqCst);
 }
 
+/// The installed N26 server exists after this: the first test that needs one installs it. Callers
+/// hold [`crate::gtp_path::S11_TEST_LOCK`].
+#[cfg(test)]
+pub(crate) fn serve_for_test() {
+    if server().is_none() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        install_server(N26Server::open(any, Gtp2XactConfig::default(), 3).unwrap());
+    }
+}
+
 struct N26Inner {
     socket: UdpSocket,
     local_addr: SocketAddr,
@@ -807,7 +817,7 @@ fn handle_datagram(inner: &Arc<N26Inner>, data: &[u8], peer: SocketAddr) {
 
     if matched.is_some() {
         if msg_type == Gtp2MessageType::ContextResponse as u8 {
-            handle_context_response(&msg, seq, peer);
+            handle_context_response(mme_self(), &msg, seq, peer);
         } else if msg_type == Gtp2MessageType::ForwardRelocationResponse as u8 {
             // #584: this MME is the SOURCE of an EPS to 5GS handover.
             for send in handle_eps_to_5gs_relocation_response(mme_self(), &msg) {
@@ -1464,7 +1474,12 @@ pub fn send_context_request(
 /// have decoded a correct message and kept no record of it — the defect #223 found in
 /// smfd, where `create_session` mutated a clone returned by `sess_add_by_apn` so the wire
 /// response was right while the SMF held nothing.
-fn handle_context_response(msg: &Gtp2Message, seq: u32, peer: SocketAddr) {
+pub(crate) fn handle_context_response(
+    ctx: &MmeContext,
+    msg: &Gtp2Message,
+    seq: u32,
+    peer: SocketAddr,
+) {
     let data = match n26_build::parse_context_response(msg) {
         Ok(data) => data,
         Err(e) => {
@@ -1480,8 +1495,6 @@ fn handle_context_response(msg: &Gtp2Message, seq: u32, peer: SocketAddr) {
         );
         return;
     };
-
-    let ctx = mme_self();
 
     if !data.accepted() {
         // TS 29.274 §7.3.6 names "IMSI/IMEI not known", "P-TMSI Signature mismatch",
@@ -2008,7 +2021,7 @@ mod tests {
         amf_ue.supi = Some(format!("imsi-{imsi}"));
         amf_ue.kamf = [0x84; 32];
         amf_ue.dl_count = 0x840;
-        amf_ue.nas.amf_ksi = 3;
+        amf_ue.nas_ksi = 3;
         amf_ue.selected_enc_algorithm = 2;
         amf_ue.selected_int_algorithm = 1;
         let mm_context = nextgcore_amfd::n26_build::build_handover_mm_context(&amf_ue, 0x840);
@@ -2322,7 +2335,7 @@ mod tests {
         amf_ue.kamf = KAMF;
         amf_ue.ul_count = UL_COUNT;
         amf_ue.dl_count = 0x0348;
-        amf_ue.nas.amf_ksi = 6;
+        amf_ue.nas_ksi = 6;
         amf_ue.selected_enc_algorithm = 2;
         amf_ue.selected_int_algorithm = 1;
 
@@ -3054,7 +3067,7 @@ mod tests {
         amf_ue.kamf = KAMF;
         amf_ue.dl_count = DL_COUNT;
         amf_ue.ul_count = UL_COUNT;
-        amf_ue.nas.amf_ksi = 7;
+        amf_ue.nas_ksi = 7;
         amf_ue.selected_enc_algorithm = 2;
         amf_ue.selected_int_algorithm = 1;
 

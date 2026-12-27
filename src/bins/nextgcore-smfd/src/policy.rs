@@ -1609,6 +1609,8 @@ pub struct SmPolicyCreateContext<'a> {
     pub sd: Option<&'a str>,
     /// Its IPv4 address and its IPv6 prefix, as far as it has them.
     pub ue: SessionAddress,
+    /// The networks behind it (#3563).
+    pub framed_routes: Option<&'a crate::framed_routes::FramedRoutes>,
     pub notification_uri: &'a str,
     /// The subscribed session-AMBR from the UDM's session-management subscription
     /// data, when the UDM leg supplied one (#310).
@@ -1803,6 +1805,13 @@ async fn create_at(
     }
     if let Some(prefix) = ctx.ue.v6 {
         body["ipv6AddressPrefix"] = format!("{prefix}/64").into();
+    }
+    // #3563, TS 29.512 §4.2.2.2.
+    for (name, ipv4) in [("ipv4FrameRouteList", true), ("ipv6FrameRouteList", false)] {
+        let routes = ctx.framed_routes.map(|r| r.of_family(ipv4));
+        if let Some(routes) = routes.filter(|r| !r.is_empty()) {
+            body[name] = routes.into();
+        }
     }
     // #2721, #2722, TS 29.512 §4.2.2.2: "if available".
     for (name, value) in ctx.access.map(|a| a.attributes()).unwrap_or_default() {

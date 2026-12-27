@@ -122,7 +122,7 @@ pub fn unverified_plain_message(message: &[u8]) -> Option<&[u8]> {
 
 /// Estimate the 24-bit candidate UL NAS COUNT from `stored_ul_count` and the
 /// received 8-bit `sqn` (TS 24.501 §4.4.3.1 / §4.4.3.5) without mutating state.
-fn candidate_ul_count(stored_ul_count: u32, sqn: u8) -> u32 {
+pub(crate) fn candidate_ul_count(stored_ul_count: u32, sqn: u8) -> u32 {
     let stored = stored_ul_count & 0x00ff_ffff;
     let current_sqn = (stored & 0xff) as u8;
     let candidate = if current_sqn > sqn {

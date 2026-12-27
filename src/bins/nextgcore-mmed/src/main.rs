@@ -50,6 +50,8 @@ mod detach_tests;
 #[cfg(test)]
 mod idle_mode_tests;
 #[cfg(test)]
+mod move_from_5gs_tests;
+#[cfg(test)]
 mod property_tests;
 
 /// NextGCore MME - Mobility Management Entity

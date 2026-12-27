@@ -3051,6 +3051,7 @@ dependencies = [
  "nextgcore-s1ap",
  "nextgcore-s1ap-gen",
  "nextgcore-sbcap-gen",
+ "nextgcore-sbi",
  "nextgcore-sctp",
  "proptest",
  "serde",

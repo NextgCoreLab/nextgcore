@@ -1607,7 +1607,7 @@ async fn create_session(
         }
     };
     let router = match asked.may_use_ipv6() {
-        true => Box::pin(crate::router_side()).await,
+        true => Box::pin(crate::router_side(false)).await,
         false => None,
     };
     let short = |why: Shortage| why.note(&apn, None);
@@ -1780,6 +1780,7 @@ async fn create_session(
         &[],
         &[],
         router.as_ref(),
+        None,
         None,
     )
     .await

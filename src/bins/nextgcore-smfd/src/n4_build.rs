@@ -1562,6 +1562,8 @@ pub struct PdrParams {
     pub outer_header_removal: Option<u8>,
     pub f_teid: Option<(u32, Option<[u8; 4]>, Option<[u8; 16]>)>,
     pub ue_ip_address: Option<(Option<[u8; 4]>, Option<[u8; 16]>, bool)>,
+    /// #3563: beside `ue_ip_address`: either matches (Table 7.5.2.2-2 NOTE 5).
+    pub framed_routes: crate::framed_routes::FramedRoutes,
     pub sdf_filters: Vec<String>,
     pub qfi: Option<u8>,
     /// Further QFIs the PDI matches (TS 29.244 Table 7.5.2.2-2: several IEs may exist).
@@ -1614,6 +1616,9 @@ pub fn build_create_pdr(params: &PdrParams) -> Vec<u8> {
     // UE IP Address
     if let Some((ipv4, ipv6, source)) = params.ue_ip_address {
         pdi_builder.add_ue_ip_address(ipv4, ipv6, source, !source);
+    }
+    for (ie, value) in params.framed_routes.iter().map(|r| r.ie()) {
+        pdi_builder.add_tlv(ie, value.as_bytes());
     }
 
     // SDF Filters

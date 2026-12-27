@@ -1081,16 +1081,7 @@ fn an_eps_to_5gs_handover_runs_against_the_amfs_own_n26_codec() {
     amf_sock
         .set_read_timeout(Some(std::time::Duration::from_secs(3)))
         .unwrap();
-    let server = crate::n26_path::N26Server::open(
-        "127.0.0.1:0".parse().unwrap(),
-        nextgcore_gtp::v2::xact::Gtp2XactConfig::default(),
-        3,
-    )
-    .unwrap();
-    assert!(
-        crate::n26_path::install_server(server),
-        "this is the only test that installs the N26 server"
-    );
+    crate::n26_path::serve_for_test();
     crate::n26_path::set_for_test(true);
 
     let (mut ctx, enb_id) = setup();

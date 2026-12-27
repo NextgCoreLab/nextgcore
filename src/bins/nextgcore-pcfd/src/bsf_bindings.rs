@@ -46,6 +46,9 @@ pub struct UeAddresses {
     pub ip_domain: Option<String>,
     pub ipv6_prefix: Option<String>,
     pub mac: Option<String>,
+    /// #3563: the networks behind the UE. In the registration alone: a PcfBindingPatch has no
+    /// such attribute, and they do not change while the session lives.
+    pub framed_routes: crate::framed_routes::FramedRoutes,
 }
 
 impl UeAddresses {
@@ -58,6 +61,10 @@ impl UeAddresses {
             mac: sess.ue_macs.first().cloned().filter(|_| !ip),
             ipv4,
             ipv6_prefix,
+            framed_routes: match ip {
+                true => sess.framed_routes.clone(),
+                false => Default::default(),
+            },
         }
     }
 
@@ -104,6 +111,9 @@ pub fn build_pcf_binding_body(
         if let Some(value) = value {
             b[name] = serde_json::json!(value);
         }
+    }
+    for (name, routes) in ue.framed_routes.members() {
+        b[name] = serde_json::json!(routes);
     }
     if let Some(info) = self_info {
         put_pcf(&mut b, info);

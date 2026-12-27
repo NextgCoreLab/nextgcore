@@ -23371,9 +23371,9 @@ pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFi
     ue.dl_count = m.dl_count;
     ue.selected_int_algorithm = m.nia;
     ue.selected_enc_algorithm = m.nea;
-    ue.nas.amf_ksi = m.ngksi;
+    ue.nas_ksi = m.ngksi;
     // TSC = 1: "mapped security context" (TS 24.501 §9.11.3.32), §8.6.2.
-    ue.nas.amf_tsc = 1;
+    ue.nas_tsc = 1;
     ue.security_context_available = true;
     ue.ue_security_capability = crate::context::UeSecurityCapability {
         ea: m.ue_5g_caps.0,
@@ -56258,7 +56258,7 @@ mod eps_to_5gs_tests {
             "K_AMF' = KDF(K_ASME, FC 0x76, NH)"
         );
         assert_eq!(
-            (ue.amf_ue.nas.amf_ksi, ue.amf_ue.nas.amf_tsc),
+            (ue.amf_ue.nas_ksi, ue.amf_ue.nas_tsc),
             (3, 1),
             "mapped ngKSI"
         );

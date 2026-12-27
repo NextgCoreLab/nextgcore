@@ -121,7 +121,7 @@ pub(crate) fn render_metrics(out: &mut String) {
 pub(crate) fn classify_pfcp_failure(err: &anyhow::Error) -> (&'static str, &'static str) {
     match err.downcast_ref::<crate::pfcp_path::PfcpRequestError>() {
         Some(crate::pfcp_path::PfcpRequestError::Timeout { .. }) => ("timeout", "NF_MAL"),
-        Some(crate::pfcp_path::PfcpRequestError::Rejected { cause }) => {
+        Some(crate::pfcp_path::PfcpRequestError::Rejected { cause, .. }) => {
             let code = if *cause == 75 { "RES_LIM" } else { "NF_MAL" };
             ("rejected", code)
         }
@@ -137,7 +137,7 @@ pub(crate) fn classify_pfcp_failure(err: &anyhow::Error) -> (&'static str, &'sta
 pub(crate) fn rules_may_be_the_cause(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<crate::pfcp_path::PfcpRequestError>(),
-        Some(crate::pfcp_path::PfcpRequestError::Rejected { cause: 73 | 75 })
+        Some(crate::pfcp_path::PfcpRequestError::Rejected { cause: 73 | 75, .. })
     )
 }
 
@@ -2643,8 +2643,10 @@ mod tests {
                 rule("E", 105, &[C], (2, 50), &[], 0),
             ],
         );
-        let res_lim =
-            anyhow::Error::new(crate::pfcp_path::PfcpRequestError::Rejected { cause: 75 });
+        let res_lim = anyhow::Error::new(crate::pfcp_path::PfcpRequestError::Rejected {
+            cause: 75,
+            offending_ie: None,
+        });
         // #2315 review R2 m2: D, removed, is in no report (a removal never fails).
         assert_eq!(
             u.on_failure("ref-1", 0x10, &res_lim),
