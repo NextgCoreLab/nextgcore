@@ -169,11 +169,33 @@ async fn an_eas_gets_the_location_that_the_amf_reports_3044() {
     let place = answer["ueLocation"].to_string();
     assert!(place.contains("000001"), "the TAC: {place}");
 
+    // Of two EASs, a discovery finds the one that serves the tracking area of the UE.
+    const ROAD: &str = "road.3044.example.com";
+    for (at, tac) in [("here", "000001"), ("there", "000002")] {
+        let tai = json!({"plmnId": {"mcc": "001", "mnc": "01"}, "tac": tac});
+        let area = json!({"topServAr": {"tais": [tai]}});
+        let eas = json!({"easId": ROAD, "endPt": {"fqdn": at}, "svcArea": area});
+        let eas = json!({"easProf": eas});
+        let made = post("eas", "eees-easregistration", "registrations", eas).await;
+        assert_eq!(made.0, 201, "{}", made.1);
+    }
+    let wanted = json!({
+        "requestorId": "eec-1",
+        "ueId": UE,
+        "easDiscoveryFilter": {"easChars": [{"easId": ROAD}]},
+    });
+    let operation = "eas-profiles/request-discovery";
+    let (status, answer) = post("eec", "eees-easdiscovery", operation, wanted).await;
+    assert_eq!(status, 200, "{answer}\n{}", logs());
+    let found = answer["discoveredEas"].as_array().unwrap();
+    assert_eq!(found.len(), 1, "{answer}");
+    assert_eq!(found[0]["eas"]["endPt"]["fqdn"], "here");
+
     // Neither log has the number of the UE.
     assert!(!logs().contains("491700000001"), "{}", logs());
     let asked = asked.lock().unwrap().clone();
     let subscribes = asked
         .iter()
         .filter(|(m, p)| m == "POST" && p.contains("/namf-evts/"));
-    assert_eq!(subscribes.count(), 1, "{asked:?}");
+    assert_eq!(subscribes.count(), 2, "one for each question: {asked:?}");
 }

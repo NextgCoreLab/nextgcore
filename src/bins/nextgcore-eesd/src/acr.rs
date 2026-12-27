@@ -129,8 +129,8 @@ pub struct AcrDetermReq {
     /// Identifier of the AC, optional.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ac_id: Option<String>,
-    /// Predicted/expected UE location or service area (ExpectedLocationArea);
-    /// passthrough.
+    /// Predicted/expected UE location or service area (ExpectedLocationArea), where the
+    /// T-EAS has to serve ([`crate::ue_position::UePosition::of_expected`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_loc_area: Option<serde_json::Value>,
     /// Target tunnel information (TunnelInfo); passthrough.

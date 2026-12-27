@@ -1,6 +1,6 @@
 //! [`crate::ue_location`] over the router, with a NEF that listens on a real socket (#3044).
 
-use super::served_tests::{Rig, APP, EAS, OTHER, UE};
+use super::served_tests::{Rig, APP, EAS, EEC, OTHER, UE};
 use super::tests::{bearer_sub, signing_key};
 use super::*;
 use nextgcore_sbi::server::SbiServerConfig;
@@ -566,4 +566,200 @@ fn a_location_is_not_given_out_after_the_nef_ended_it_3044() {
         let last = stack.nef.lock().unwrap().created.len() - 1;
         place(last, "c2");
     }
+}
+
+/// Where the EASs for the choice of one are: a TAC, and `None` for one without a service area.
+fn tac_area(tac: &str) -> Value {
+    let tai = json!({"plmnId": {"mcc": "999", "mnc": "70"}, "tac": tac});
+    json!({"topServAr": {"tais": [tai]}})
+}
+
+fn in_tac(tac: &str) -> Value {
+    json!({"plmnId": "99970", "trackingAreaId": format!("99970{tac}")})
+}
+
+impl Stack {
+    /// An EAS of `app` that serves `area` only.
+    fn eas_in(&self, app: &str, at: &str, area: Value) {
+        let body = json!({"easProf": {"easId": app, "endPt": {"fqdn": at}, "svcArea": area}});
+        let made = self
+            .rig
+            .post(EAS, "eees-easregistration", "registrations", body);
+        assert_eq!(made, 201);
+    }
+
+    /// The status, and the EASs found, for a discovery of `app` with `extra` in the body.
+    fn discover(&self, who: &str, app: &str, extra: Value) -> (u16, Vec<String>) {
+        let api = "eees-easdiscovery";
+        let mut body = json!({
+            "requestorId": "eec-1",
+            "ueId": UE,
+            "easDiscoveryFilter": {"easChars": [{"easId": app}]},
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let request = SbiRequest::post(format!("/{api}/v1/eas-profiles/request-discovery"))
+            .with_header("Authorization", bearer_sub(&signing_key(), "k1", api, who))
+            .with_body(body.to_string(), "application/json");
+        let answer = self.rt.block_on(ees_sbi_request_handler(request));
+        let body = answer.http.content.as_deref().filter(|b| !b.is_empty());
+        let body: Value = body.map_or(Value::Null, |b| serde_json::from_str(b).unwrap());
+        let found = body["discoveredEas"].as_array().into_iter().flatten();
+        let at = |e: &Value| e["eas"]["endPt"]["fqdn"].as_str().unwrap().to_string();
+        (answer.status, found.map(at).collect())
+    }
+
+    fn asked(&self) -> usize {
+        self.nef.lock().unwrap().created.len()
+    }
+
+    /// The T-EAS that the EES determines with `extra` in the body, or the status.
+    fn t_eas(&self, extra: Value) -> Result<String, u16> {
+        let api = "eees-appctxtreloc";
+        let mut body = json!({
+            "requestorId": "eec-1", "ueId": UE, "easId": ROAD, "sEasEndpoint": {"fqdn": "s"},
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let request = SbiRequest::post(format!("/{api}/v1/determine"))
+            .with_header("Authorization", bearer_sub(&signing_key(), "k1", api, EEC))
+            .with_body(body.to_string(), "application/json");
+        let answer = self.rt.block_on(ees_sbi_request_handler(request));
+        if answer.status != 204 {
+            return Err(answer.status);
+        }
+        let ctx = ees_self();
+        let state = ctx.read().unwrap().acr_find(Some(UE), None).unwrap();
+        Ok(state.t_eas_endpoint.unwrap().fqdn.unwrap())
+    }
+}
+
+const ROAD: &str = "app.road.example.com";
+
+#[test]
+fn a_discovery_leaves_out_an_eas_that_does_not_serve_where_the_ue_is_3044() {
+    let stack = Stack::new();
+    stack.nef.lock().unwrap().location = Some(in_tac("00000a"));
+    // No service area to compare with: the NEF is not asked.
+    assert_eq!(stack.discover(EEC, APP, json!({})).0, 200);
+    assert_eq!(stack.asked(), 0);
+
+    let own = |at: &str| at.to_string();
+    stack.eas_in(ROAD, "b", tac_area("00000b"));
+    stack.eas_in(ROAD, "b2", tac_area("00000b"));
+    assert_eq!(
+        stack.discover(EEC, ROAD, json!({})),
+        (204, vec![]),
+        "none serves the UE: as for any discovery without a match"
+    );
+    assert_eq!(stack.asked(), 1, "once, however many match");
+    stack.rig.eas(ROAD, "anywhere", EAS);
+    stack.eas_in(ROAD, "a", tac_area("00000a"));
+    // The one that is known to serve it comes first.
+    let here = (200, vec![own("a"), own("anywhere")]);
+    assert_eq!(stack.discover(EEC, ROAD, json!({})), here);
+    let asked = stack.nef.lock().unwrap().created[0].clone();
+    assert_eq!(asked["msisdn"], "served");
+    assert_eq!(asked["maximumNumberOfReports"], 1);
+    assert!(asked.get("accuracy").is_none(), "tracking areas will do");
+    assert_eq!(stack.asked(), 2);
+
+    // What the request says counts before the NEF: a location, or where the EAS must serve.
+    let there = stack.discover(EEC, ROAD, json!({"locInf": in_tac("00000c")}));
+    assert_eq!(there, (200, vec![own("anywhere")]));
+    let tai = json!({"plmnId": {"mcc": "999", "mnc": "70"}, "tac": "00000b"});
+    let route = json!({"easDiscoveryFilter": {"easChars": [
+        {"easId": ROAD, "svcArea": {"nwAreaInfo": {"tais": [tai]}}},
+    ]}});
+    let (status, mut found) = stack.discover(EEC, ROAD, route);
+    found.sort();
+    assert_eq!((status, found), (200, vec![own("b"), own("b2")]));
+    assert_eq!(stack.asked(), 2);
+}
+
+/// Nobody learns by the choice of an EAS where the UE of another is, and a location that does
+/// not come changes nothing.
+#[test]
+fn without_a_location_a_discovery_finds_every_eas_3044() {
+    let stack = Stack::new();
+    stack.eas_in(ROAD, "b", tac_area("00000b"));
+    let all = (200, vec!["b".to_string()]);
+    stack.nef.lock().unwrap().location = Some(in_tac("00000a"));
+    assert_eq!(stack.discover(OTHER, ROAD, json!({})), all);
+    let none = json!({"ueId": null});
+    assert_eq!(stack.discover(EEC, ROAD, none), all);
+    assert_eq!(stack.asked(), 0);
+
+    stack.nef.lock().unwrap().refuse = Some(403);
+    assert_eq!(stack.discover(EEC, ROAD, json!({})), all);
+    // The NEF accepts, and reports nothing.
+    {
+        let mut nef = stack.nef.lock().unwrap();
+        (nef.refuse, nef.location) = (None, None);
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(stack.discover(EEC, ROAD, json!({})), all);
+    assert!(start.elapsed() < Duration::from_secs(4), "a short wait");
+    assert_eq!(stack.asked(), 2);
+    ue_location::clear_for_test();
+    assert_eq!(stack.discover(EEC, ROAD, json!({})), all, "no NEF");
+}
+
+/// The cell is asked for when an EAS serves cells. A location that a subscription has is used
+/// without the NEF.
+#[test]
+fn the_choice_of_an_eas_asks_for_what_the_areas_need_3044() {
+    let stack = Stack::new();
+    let cell = |id: &str| json!({"plmnId": {"mcc": "999", "mnc": "70"}, "nrCellId": id});
+    let area = json!({"topServAr": {"ncgis": [cell("000000010")]}});
+    stack.eas_in(APP, "cell", area);
+    let mut at = in_tac("00000a");
+    at["cellId"] = json!("99970000000020");
+    stack.nef.lock().unwrap().location = Some(at);
+    stack.subscribe(json!({"locGran": "CGI_ECGI"}));
+    assert_eq!(stack.asked(), 1);
+    let (status, found) = stack.discover(EEC, APP, json!({}));
+    assert!(status == 200 && !found.contains(&"cell".to_string()));
+    assert_eq!(stack.asked(), 1, "the subscription has it");
+
+    // For the EAS that serves the UE too, which knows it by the edgeUeId.
+    let id = edge_ue_id::key().unwrap().id(UE, APP);
+    let by_eas = json!({"requestorId": APP, "ueId": id});
+    assert!(!stack
+        .discover(EAS, APP, by_eas)
+        .1
+        .contains(&"cell".to_string()));
+
+    ue_location::age_for_test(true);
+    stack.discover(EEC, APP, json!({}));
+    let asked = stack.nef.lock().unwrap().created[1].clone();
+    assert_eq!(asked["accuracy"], "CGI_ECGI");
+}
+
+#[test]
+fn a_t_eas_serves_where_the_ue_is_or_will_be_3044() {
+    let stack = Stack::new();
+    stack.nef.lock().unwrap().location = Some(in_tac("00000a"));
+    stack.eas_in(ROAD, "s", tac_area("00000a"));
+    stack.eas_in(ROAD, "b", tac_area("00000b"));
+    assert_eq!(stack.t_eas(json!({})), Err(503), "none serves the UE");
+    stack.rig.eas(ROAD, "anywhere", EAS);
+    assert_eq!(stack.t_eas(json!({})).as_deref(), Ok("anywhere"));
+    stack.eas_in(ROAD, "a", tac_area("00000a"));
+    assert_eq!(stack.t_eas(json!({})).as_deref(), Ok("a"));
+    let asked = stack.asked();
+    assert_eq!(asked, 3, "once for each");
+
+    // The expected location goes first.
+    let tai = json!({"plmnId": {"mcc": "999", "mnc": "70"}, "tac": "00000b"});
+    for expected in [
+        json!({"locInfo": in_tac("00000b")}),
+        json!({"svcArea": {"nwAreaInfo": {"tais": [tai]}}}),
+    ] {
+        let found = stack.t_eas(json!({"expectedLocArea": expected}));
+        assert_eq!(found.as_deref(), Ok("b"), "{expected}");
+    }
+    assert_eq!(stack.asked(), asked);
 }
