@@ -2968,6 +2968,7 @@ mod tests {
             ebi,
             recovery,
             &nextgcore_gtp::v2::Gtp2BearerQosIe::new(9, 0, 0, 0, 0),
+            "internet",
         )
     }
 
@@ -2978,7 +2979,21 @@ mod tests {
         requested_paa: [u8; 4],
         bearer_qos: &nextgcore_gtp::v2::Gtp2BearerQosIe,
     ) -> bytes::BytesMut {
-        s5c_csr_full(seq, sgw_c_teid, requested_paa, 5, None, bearer_qos)
+        s5c_csr_full(
+            seq,
+            sgw_c_teid,
+            requested_paa,
+            5,
+            None,
+            bearer_qos,
+            "internet",
+        )
+    }
+
+    /// [`s5c_csr`] to `apn`.
+    fn s5c_csr_to(seq: u32, sgw_c_teid: u32, apn: &str) -> bytes::BytesMut {
+        let qos = nextgcore_gtp::v2::Gtp2BearerQosIe::new(9, 0, 0, 0, 0);
+        s5c_csr_full(seq, sgw_c_teid, [0; 4], 5, None, &qos, apn)
     }
 
     /// The Create Session Request of [`s5c_csr_with`] and [`s5c_csr_with_qos`].
@@ -2989,6 +3004,7 @@ mod tests {
         ebi: u8,
         recovery: Option<u8>,
         bearer_qos: &nextgcore_gtp::v2::Gtp2BearerQosIe,
+        apn: &str,
     ) -> bytes::BytesMut {
         use nextgcore_gtp::v2::{
             Gtp2ApnIe, Gtp2BearerContextIe, Gtp2FTeidIe, Gtp2Header, Gtp2Message, Gtp2PaaIe,
@@ -3026,7 +3042,7 @@ mod tests {
             ],
         ));
         let mut buf = bytes::BytesMut::new();
-        Gtp2ApnIe::from_string("internet").encode(&mut buf, 0);
+        Gtp2ApnIe::from_string(apn).encode(&mut buf, 0);
         let mut b = buf.freeze();
         msg.add_ie(nextgcore_gtp::v2::ie::Gtp2Ie::decode(&mut b).unwrap());
         // The PAA the SGW-C proposes. TS 23.401 §5.3.2.1 makes this a REQUEST, and the
@@ -3175,6 +3191,39 @@ mod tests {
             assert_eq!(got, cause, "set: {set}");
         }
         server.close();
+    }
+
+    /// #2670: each DNN of the subscriber needs the authentication; the emergency one is served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_emergency_pdn_connection_is_served_2670() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _ambient = crate::context::AmbientRestore::new(&_state);
+        let _seeded = crate::context::SeededState::track();
+        let _upf = crate::pfcp_path::stand_in::associated_upf().await;
+        crate::context::smf_context_init(64, 256, 512);
+        let (udm, _, subscription, _) = crate::tests::subscription::udm_answering().await;
+        *subscription.lock().unwrap() = crate::tests::subscription::configured(
+            "*",
+            serde_json::json!({ "secondaryAuth": true }),
+        );
+        let server = crate::gtp_path::S5S8Server::open("127.0.0.1:0".parse().unwrap(), 3)
+            .await
+            .expect("bind");
+        let sgw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (seq, apn, cause) in [(0x7C, "internet", 92), (0x7D, "sos", 16)] {
+            let request = s5c_csr_to(seq, 0x0A0A_0A0D, apn);
+            sgw.send_to(&request, server.local_addr()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let answer =
+                tokio::time::timeout(std::time::Duration::from_secs(3), sgw.recv_from(&mut buf));
+            let (len, _) = answer.await.expect("an answer").unwrap();
+            let mut bytes = bytes::Bytes::copy_from_slice(&buf[..len]);
+            let resp = nextgcore_gtp::v2::Gtp2Message::decode(&mut bytes).unwrap();
+            let got = resp.get_ie(Gtp2IeType::Cause as u8, 0).unwrap().value[0];
+            assert_eq!(got, cause, "{apn}");
+        }
+        server.close();
+        drop(udm);
     }
 
     // ================================================================

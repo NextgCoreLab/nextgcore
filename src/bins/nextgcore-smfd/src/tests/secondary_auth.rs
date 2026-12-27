@@ -727,3 +727,56 @@ async fn a_pdn_connection_does_not_go_around_it_2670() {
     assert!(refuses("internet").await && !refuses("ims").await);
     drop(udm_srv);
 }
+
+/// The subscription asks for it on every DNN. A PDN connection for emergency services is let
+/// through all the same, and does not wait for the UDM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_emergency_pdn_connection_is_never_refused_2670() {
+    rig!(_upf);
+    let (udm_srv, _, subscription, calls) = udm_answering().await;
+    let refuses = |apn| crate::secondary_auth::refuses_pdn_connection("001010000026710", apn);
+    let config = serde_json::json!({ "secondaryAuth": true });
+    *subscription.lock().unwrap() = configured("*", config);
+    let set = |list: &[&str]| {
+        let list = list.iter().map(ToString::to_string).collect();
+        smf_self().write().unwrap().emergency_dnns = list;
+    };
+    for apn in ["sos", "SOS", "sos.mnc001.mcc001.gprs"] {
+        assert!(!refuses(apn).await, "{apn}");
+    }
+    set(&["internet"]);
+    let nobody = Set::new("always", "127.0.0.1:9".parse().unwrap());
+    assert!(
+        !refuses("internet").await,
+        "a configured name, with an entry"
+    );
+    drop(nobody);
+    assert_eq!(calls.lock().unwrap().len(), 0, "the UDM is not asked");
+
+    assert!(refuses("sos").await, "not in the list now");
+    set(&["sos"]);
+    assert!(refuses("internet").await);
+    assert!(!calls.lock().unwrap().is_empty());
+    udm::set_for_test(false);
+    drop(udm_srv);
+}
+
+#[test]
+fn the_emergency_dnns_are_read_with_the_configuration_2670() {
+    let load = |setting: &str| {
+        let path = std::env::temp_dir().join(format!("smf-sos-2670-{}.yaml", std::process::id()));
+        let yaml = format!("smf:\n  sbi:\n    server:\n      - address: 127.0.0.1\n{setting}");
+        std::fs::write(&path, yaml).unwrap();
+        let config = load_config(path.to_str().unwrap());
+        std::fs::remove_file(path).unwrap();
+        config.map(|c| c.emergency_dnns)
+    };
+    assert_eq!(load("").unwrap(), ["sos"]);
+    assert_eq!(SmfConfig::default().emergency_dnns, ["sos"]);
+    assert_eq!(load("  emergency_dnns: [help]\n").unwrap(), ["help"]);
+    let error = load("  emergency_dnns: ['']\n").unwrap_err().to_string();
+    assert!(
+        error.contains("smf.emergency_dnns has an empty DNN"),
+        "{error}"
+    );
+}

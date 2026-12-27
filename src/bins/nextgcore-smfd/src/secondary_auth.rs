@@ -194,8 +194,11 @@ fn note_no_server(dnn: &str) {
 
 /// Whether a PDN connection to `apn` is refused: a PDU session to it could need the
 /// authentication, and there is none in EPS. Its S-NSSAI is not known here, so one that needs
-/// it is enough.
+/// it is enough. One for emergency services never is, and does not wait for the UDM.
 pub(crate) async fn refuses_pdn_connection(imsi: &str, apn: &str) -> bool {
+    if crate::emergency_dnns::has(apn) {
+        return false;
+    }
     let entries = entries();
     let of_apn = |e: &&Entry| e.dnn.as_ref().is_some_and(|d| same_dnn(d, apn));
     let mut of_apn = entries.iter().filter(of_apn).peekable();

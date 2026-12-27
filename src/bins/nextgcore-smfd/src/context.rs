@@ -2321,6 +2321,8 @@ pub struct SmfContext {
     pub up_security: Vec<crate::up_security::LocalPolicy>,
     /// #2664: `smf.always_on`, checked.
     pub always_on: Vec<crate::always_on::Entry>,
+    /// #2670: `smf.emergency_dnns`, checked.
+    pub emergency_dnns: Vec<String>,
     /// #2670: `smf.secondary_authentication`, checked.
     pub secondary_auth: Vec<crate::secondary_auth::Entry>,
     /// #2813: `smf.served_slices`, checked.
@@ -2571,6 +2573,7 @@ impl SmfContext {
             up_security: Vec::new(),
             served_slices: Vec::new(),
             always_on: Vec::new(),
+            emergency_dnns: crate::emergency_dnns::default(),
             secondary_auth: Vec::new(),
             smf_ue_list: RwLock::new(HashMap::new()),
             sess_list: RwLock::new(HashMap::new()),

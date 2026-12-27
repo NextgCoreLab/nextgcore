@@ -48,6 +48,7 @@ mod demo_d443a; // nextgsim#471: N6 delays on QOS_MON (demo d443a-edge-budget)
 mod demo_d443f; // nextgsim#476: UPF load and selection lines (demo d443f-compute-upf)
 mod dns_security;
 mod easdf; // #114: EASDF selection + DNS-context lifecycle (TS 23.501 §5.6.7)
+mod emergency_dnns; // #2670: the DNNs of emergency services, for EPS
 mod eps_bearer; // #619: PGW-C dedicated EPS bearer activation over S5/S8 (TS 23.401 §5.4.1)
 mod eps_iwk; // #117: 5GS↔EPS interworking, EBI assignment over Namf_Communication
 mod eps_tft; // #619: the EPS TFT / TAD coding (TS 24.008 §10.5.6.12)
@@ -919,6 +920,8 @@ struct SmfSection {
     up_security: Option<Vec<up_security::UpSecurityYaml>>,
     /// #2664: the always-on PDU sessions per DNN and S-NSSAI.
     always_on: Option<Vec<always_on::AlwaysOnYaml>>,
+    /// #2670: the DNNs of emergency services.
+    emergency_dnns: Option<Vec<String>>,
     /// #2670: the data networks whose PDU sessions a DN-AAA server authenticates.
     secondary_authentication: Option<Vec<secondary_auth::SecondaryAuthYaml>>,
     /// #2813: the slices and DNNs that the NRF is told.
@@ -1020,6 +1023,8 @@ struct SmfConfig {
     up_security: Vec<up_security::LocalPolicy>,
     /// `smf.always_on`.
     always_on: Vec<always_on::Entry>,
+    /// `smf.emergency_dnns`.
+    emergency_dnns: Vec<String>,
     /// `smf.secondary_authentication`.
     secondary_auth: Vec<secondary_auth::Entry>,
     /// `smf.served_slices`.
@@ -1070,6 +1075,7 @@ impl Default for SmfConfig {
             mtu: None,
             up_security: Vec::new(),
             always_on: Vec::new(),
+            emergency_dnns: emergency_dnns::default(),
             secondary_auth: Vec::new(),
             served_slices: Vec::new(),
             pools: Default::default(),
@@ -1185,6 +1191,8 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.up_security {e}"))?;
         config.always_on = always_on::parse(smf.always_on.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.always_on {e}"))?;
+        config.emergency_dnns = emergency_dnns::parse(smf.emergency_dnns)
+            .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.emergency_dnns {e}"))?;
         let entries = smf.secondary_authentication.unwrap_or_default();
         config.secondary_auth = secondary_auth::parse(entries).map_err(|e| {
             anyhow::anyhow!("SMF config '{path}': smf.secondary_authentication {e}")
@@ -1614,6 +1622,7 @@ async fn main() -> Result<()> {
     if let Ok(mut ctx) = smf_self().write() {
         ctx.up_security = config.up_security.clone();
         ctx.always_on = config.always_on.clone();
+        ctx.emergency_dnns = config.emergency_dnns.clone();
         ctx.secondary_auth = config.secondary_auth.clone();
         if secondary_auth::follows_subscription(&ctx.secondary_auth) && !udm::enabled() {
             log::warn!(
