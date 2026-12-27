@@ -205,15 +205,23 @@ async fn a_refused_removal_changes_nothing_2691() {
         assert!(is_set_up(&server, id).await, "{what}");
         assert!(server.ue_auth_state.get(ue).is_some(), "{what}");
     }
-    // One that is cut off is a transfer syntax error.
-    let mut pdu = request(Some(&gnb(GNB)), &[]);
-    pdu.pop();
-    receive(&mut server, id, &pdu).await;
-    let sent = take_sent_ngap(&mut server);
-    assert_eq!(sent[0].1[..2], [0x00, g::ID_ERROR_INDICATION]);
-    // An answer is for a gNB, not from one.
-    let answers = ngap_asn1::ng_removal::build_ng_removal_response("AMF", &[]);
-    receive(&mut server, id, &answers.expect("encodes")).await;
+    // One that is cut off is a transfer syntax error. An answer is for a gNB, not from one.
+    let mut cut_off = request(Some(&gnb(GNB)), &[]);
+    cut_off.pop();
+    let an_answer = ngap_asn1::ng_removal::build_ng_removal_response("AMF", &[]);
+    for (pdu, expected) in [
+        (cut_off, g::CauseProtocol::TRANSFER_SYNTAX_ERROR),
+        (an_answer.expect("encodes"), reject),
+    ] {
+        receive(&mut server, id, &pdu).await;
+        let expected = ngap_asn1::build_error_indication_generated(
+            None,
+            None,
+            g::Cause::Protocol(g::CauseProtocol(expected)),
+        );
+        let sent = take_sent_ngap(&mut server);
+        assert_eq!(sent, [(id, expected.expect("encodes"))]);
+    }
     assert!(is_set_up(&server, id).await);
     server.ue_auth_state.remove(ue);
 }
