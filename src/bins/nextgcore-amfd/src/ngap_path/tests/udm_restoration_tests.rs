@@ -375,6 +375,7 @@ async fn a_refused_ue_that_registered_or_left_is_forgotten_3567() {
 /// The NGAP task looks for active UEs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_ngap_task_registers_the_active_ues_3567() {
+    let _sweep = crate::context::REACHABILITY_SWEEP_TEST_LOCK.lock().await;
     let rig = rig(|_, _| None).await;
     let mut server = test_ngap_server().await;
     server.udm_override = rig.at.clone();
@@ -382,9 +383,8 @@ async fn the_ngap_task_registers_the_active_ues_3567() {
     let mut active = ue(1);
     active.cm_idle = false;
     active.amf_ue.udm_synchronization.outdated = true;
-    let id = 35_670_001;
-    active.amf_ue.id = id;
-    server.ue_auth_state.insert(id, active);
+    server.ue_auth_state = Arc::clone(&rig.store);
+    rig.add(active);
     rig.restoration.is_outdated(&supi(1));
     server.udm_restoration_looked = std::time::Instant::now();
     server.register_active_ues_at_the_udm();
@@ -394,7 +394,6 @@ async fn the_ngap_task_registers_the_active_ues_3567() {
     server.process_local_timers().await.expect("timers");
     rig.settle().await;
     assert_eq!(rig.sent().len(), 2);
-    server.ue_auth_state.remove(id);
     rig.udm.stop().await.expect("stop");
 }
 
