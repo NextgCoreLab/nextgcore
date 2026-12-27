@@ -3111,6 +3111,8 @@ async fn a_takeover_points_the_sdm_subscription_and_the_policy_associations_at_t
     for _ in 0..3 {
         settle_offloaded_sbi(&mut peer).await;
     }
+    // Nothing of the takeover waits for the end of the old subscription (#3699).
+    super::repeated_request_tests::all_ended(&peer.udm_purge_permits).await;
     let instance = nextgcore_sbi::nf_instance_id::nf_instance_id(nextgcore_sbi::types::NfType::Amf);
 
     let udm = udm_seen.lock().unwrap().clone();
