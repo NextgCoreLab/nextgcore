@@ -1118,14 +1118,34 @@ pub fn build_security_mode_command_after(
 
 /// The registration area of `amf_ue`: the tracking area it is in.
 fn registration_area(amf_ue: &AmfUe) -> nextgcore_ftypes::TaiList {
-    let tai = &amf_ue.nr_tai;
-    let [_, a, b, c] = tai.tac.to_be_bytes();
+    tai_list(std::slice::from_ref(&amf_ue.nr_tai))
+}
+
+/// `tais` as a 5GS tracking area identity list: for each PLMN one partial list.
+pub(crate) fn tai_list(tais: &[crate::context::Tai5gs]) -> nextgcore_ftypes::TaiList {
+    let mut elements: Vec<nextgcore_ftypes::TaiListElement> = Vec::new();
+    for tai in tais {
+        let plmn = to_nextgcore_plmn(&tai.plmn_id);
+        let [_, a, b, c] = tai.tac.to_be_bytes();
+        let of_plmn = elements.iter_mut().find_map(|e| match e {
+            nextgcore_ftypes::TaiListElement::PartialTaiList0 { plmn_id, tacs }
+                if *plmn_id == plmn =>
+            {
+                Some(tacs)
+            }
+            _ => None,
+        });
+        match of_plmn {
+            Some(tacs) => tacs.push([a, b, c]),
+            None => elements.push(nextgcore_ftypes::TaiListElement::PartialTaiList0 {
+                plmn_id: plmn,
+                tacs: vec![[a, b, c]],
+            }),
+        }
+    }
     nextgcore_ftypes::TaiList {
         length: 0,
-        elements: vec![nextgcore_ftypes::TaiListElement::PartialTaiList0 {
-            plmn_id: to_nextgcore_plmn(&tai.plmn_id),
-            tacs: vec![[a, b, c]],
-        }],
+        elements,
     }
 }
 

@@ -4656,7 +4656,7 @@ pub(crate) fn serving_rat_type(ue: &AmfUe) -> crate::context::RatType {
         .serving_rat_of_ue(ue.id)
 }
 
-/// Does `info` (an `LmfInfo` or `SmfInfo`) serve the tracking area `tac` of the PLMN
+/// Does `info` (an `LmfInfo`, `SmfInfo` or `NsagInfo`) serve the tracking area `tac` of the PLMN
 /// `(mcc, mnc)`, by its `taiList` and `taiRangeList`? Without both it serves "any TAI in the
 /// serving network" (TS 29.510 §6.1.6.2.12, §6.1.6.2.46). A `nid` (an SNPN, TS 29.571) is not
 /// compared.
@@ -4687,7 +4687,7 @@ pub(crate) fn info_serves_tai(
 }
 
 /// A 2- or 3-octet TAC string (TS 29.571 `Tac`) as a number.
-fn parse_tac(tac: Option<&serde_json::Value>) -> Option<u32> {
+pub(crate) fn parse_tac(tac: Option<&serde_json::Value>) -> Option<u32> {
     let t = tac?.as_str()?;
     if !(t.len() == 4 || t.len() == 6) {
         return None;

@@ -91,6 +91,11 @@ impl ConfiguredNssai {
         Self::for_ue(all.collect(), subscription, knows_groups)
     }
 
+    /// Whether it has `s`.
+    pub(crate) fn has(&self, s: &SNssai) -> bool {
+        self.slices.iter().any(|c| normal(&c.s_nssai) == normal(s))
+    }
+
     /// The Configured NSSAI IE.
     pub fn to_nas(&self) -> nextgcore_nas::fiveg::ie::Nssai {
         nextgcore_nas::fiveg::ie::Nssai {
