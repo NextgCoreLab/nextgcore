@@ -194,7 +194,7 @@ impl Passed {
             "ranNodeId": with.ran_node,
             "initialAmfName": name,
             "initialAmfN2ApId": ue.id,
-            "userLocation": nr_location_json(ue),
+            "userLocation": user_location_json(ue),
             "ueContextRequest": ue.ue_context_request,
             "authenticatedInd": true,
         });
@@ -251,7 +251,7 @@ pub(crate) struct Received {
     /// The gNB knows the first AMF by it.
     pub(crate) first_amf_name: String,
     pub(crate) tai: Tai5gs,
-    pub(crate) cell: NrCgi,
+    pub(crate) cell: NgranCgi,
     pub(crate) rrc_establishment_cause: Option<u8>,
     pub(crate) ue_context_request: bool,
     pub(crate) nssf: Option<NssfAnswer>,
@@ -440,14 +440,22 @@ fn read(request: &SbiRequest) -> Result<Received, Unusable> {
         .filter(|name| crate::ngap_asn1::is_amf_name(name))
         .ok_or_else(|| incorrect("registrationCtxtContainer.initialAmfName", "is no AMF name"))?
         .to_string();
-    let location = &container["userLocation"]["nrLocation"];
-    if !location.is_object() {
-        return Err(Unusable::NotPossible("the UE is not in an NR cell"));
-    }
-    const LOCATION: &str = "registrationCtxtContainer.userLocation.nrLocation";
-    let (plmn_id, tac) = tai_from_json(&location["tai"], &format!("{LOCATION}.tai"))?;
-    let cell = parse_ncgi(&location["ncgi"])
-        .ok_or_else(|| incorrect(&format!("{LOCATION}.ncgi"), "is no NCGI"))?;
+    let location = &container["userLocation"];
+    let (access, member, parse): (_, _, fn(&Value) -> Option<NgranCgi>) =
+        if location["nrLocation"].is_object() {
+            ("nrLocation", "ncgi", parse_ncgi)
+        } else if location["eutraLocation"].is_object() {
+            ("eutraLocation", "ecgi", parse_ecgi)
+        } else {
+            return Err(Unusable::NotPossible(
+                "the UE is not in an NR or E-UTRA cell",
+            ));
+        };
+    let location = &location[access];
+    let name = |member: &str| format!("registrationCtxtContainer.userLocation.{access}.{member}");
+    let (plmn_id, tac) = tai_from_json(&location["tai"], &name("tai"))?;
+    let cell =
+        parse(&location[member]).ok_or_else(|| incorrect(&name(member), "is no cell identity"))?;
     let rrc_establishment_cause = match container.get("rrcEstCause") {
         None => None,
         Some(cause) => {

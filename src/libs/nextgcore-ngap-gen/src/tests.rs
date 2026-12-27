@@ -523,3 +523,84 @@ fn broadcast_session_transport_messages_3254() {
     assert!(decode(&[0x00, 21, 0x00, 0]).expect("not read").is_none());
     assert!(decode(&[0x60, 80, 0x00, 0]).is_err());
 }
+
+/// #2691: the messages of the NG Removal procedure (TS 38.413 §9.2.6.16 to §9.2.6.18), octet
+/// by octet.
+#[test]
+fn ng_removal_messages_2691() {
+    use generated::*;
+    use ng_removal::{decode, encode, Message};
+    // id-GlobalRANNodeID 27, reject: GlobalGNB-ID, PLMN 001/01, a gNB ID of 32 bits.
+    // GNB-ID: the index, the length above 22 in four bits, and the 32 bits from the next
+    // octet on.
+    let request = vec![
+        0x00, 81, 0x00, 16, 0, 0, 1, 0, 27, 0x00, 9, 0x00, 0x00, 0xF1, 0x10, 0x50, 0xDE, 0xAD,
+        0xBE, 0xEF,
+    ];
+    let (message, unknown) = decode(&request).expect("decodes").expect("NG Removal");
+    let Message::Request(asked) = &message else {
+        panic!("{message:?}");
+    };
+    let NGRemovalRequestProtocolIEs_EntryValue::Id_GlobalRANNodeID(GlobalRANNodeID::GlobalGNB_ID(
+        node,
+    )) = &asked.protocol_i_es.0[0].value
+    else {
+        panic!("{asked:?}");
+    };
+    let GNB_ID::GNB_ID(bits) = node.gnb_id.clone();
+    let id = bits.0.iter().fold(0u32, |id, b| id << 1 | u32::from(*b));
+    assert_eq!(
+        (node.plmn_identity.0.as_slice(), id),
+        (&[0, 0xF1, 0x10][..], 0xDEAD_BEEF)
+    );
+    assert!(unknown.is_empty());
+    assert_eq!(encode(&message).expect("encodes"), request);
+
+    // id-AMFName 1, reject: a PrintableString (SIZE(1..150, ...)), its extension bit and the
+    // length less one in eight bits, then "AMF" from the next octet on.
+    let response = [
+        0x20, 81, 0x00, 12, 0, 0, 1, 0, 1, 0x00, 5, 0x01, 0x00, 0x41, 0x4D, 0x46,
+    ];
+    let (message, _) = decode(&response).expect("decodes").expect("NG Removal");
+    let Message::Response(said) = &message else {
+        panic!("{message:?}");
+    };
+    let NGRemovalResponseProtocolIEs_EntryValue::Id_AMFName(name) = &said.protocol_i_es.0[0].value
+    else {
+        panic!("{said:?}");
+    };
+    assert_eq!(name.0, "AMF");
+    assert_eq!(encode(&message).expect("encodes"), response);
+
+    // id-Cause 15, ignore: protocol (index 3), semantic-error (4 of 7 values).
+    let failure = [0x40, 81, 0x00, 8, 0, 0, 1, 0, 15, 0x40, 1, 0x68];
+    let (message, _) = decode(&failure).expect("decodes").expect("NG Removal");
+    let Message::Failure(said) = &message else {
+        panic!("{message:?}");
+    };
+    let NGRemovalFailureProtocolIEs_EntryValue::Id_Cause(cause) = &said.protocol_i_es.0[0].value
+    else {
+        panic!("{said:?}");
+    };
+    let semantic = Cause::Protocol(CauseProtocol(CauseProtocol::SEMANTIC_ERROR));
+    assert_eq!(*cause, semantic);
+
+    // An IE that the schema does not know comes back with its criticality.
+    let mut more = request.clone();
+    more.extend([0xFF, 0xF0, 0x00, 1, 0]);
+    more[3] += 5;
+    more[6] = 2;
+    let (_, unknown) = decode(&more).expect("decodes").expect("NG Removal");
+    let ids: Vec<_> = unknown.iter().map(|ie| (ie.id, ie.criticality)).collect();
+    assert_eq!(ids, [(0xFFF0, Some(Criticality::REJECT))]);
+
+    for end in 3..request.len() {
+        assert!(decode(&request[..end]).is_err(), "cut off at {end}");
+    }
+    let mut other = request.clone();
+    other[1] = 80;
+    assert_eq!(decode(&other).expect("no error"), None);
+    other[1] = 81;
+    other[0] = 0x60;
+    assert!(decode(&other).is_err(), "no such kind of message");
+}

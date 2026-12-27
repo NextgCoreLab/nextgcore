@@ -10,8 +10,13 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let asn = manifest_dir.join("asn");
-    // The Release 17 module, and the Release 18 procedure it lacks (#3119, #3254).
-    let schemas = ["ngap-17.9.asn", "ngap-18-broadcast-transport.asn"].map(|f| asn.join(f));
+    // The Release 17 module, and the Release 18 procedures it lacks (#3119, #3254, #2691).
+    let schemas = [
+        "ngap-17.9.asn",
+        "ngap-18-broadcast-transport.asn",
+        "ngap-18-ng-removal.asn",
+    ]
+    .map(|f| asn.join(f));
     let output = out_dir.join("ngap.rs");
 
     println!("cargo:rerun-if-changed=build.rs");
