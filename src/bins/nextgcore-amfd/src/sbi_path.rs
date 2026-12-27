@@ -3974,12 +3974,7 @@ async fn resolve_nf_endpoint_of(
         return Ok((NOWHERE.0.to_string(), NOWHERE.1));
     }
 
-    let host = std::env::var(env_addr).map_err(|_| SbiError::NfInstanceNotFound)?;
-    let port = std::env::var(env_port)
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(default_port);
-    Ok((host, port))
+    configured_endpoint(env_addr, env_port, default_port).ok_or(SbiError::NfInstanceNotFound)
 }
 
 /// A producer of `service` when the SCP does the discovery (#2931) and `service` is one that
@@ -6592,6 +6587,72 @@ pub struct NsacfUeAdmissionResult {
     pub unanswered: bool,
 }
 
+/// `UeACRequestData` for one S-NSSAI (TS 29.536 §6.1.6.2.2/.9/.5), with the NSAC service area
+/// of this AMF.
+fn ue_admission_body(
+    nf_id: &str,
+    supi: &str,
+    (sst, sd): (u8, Option<u32>),
+    access_type: &str,
+    update_flag: &str,
+) -> serde_json::Value {
+    let mut snssai = serde_json::json!({ "sst": sst });
+    if let Some(sd) = sd {
+        snssai["sd"] = serde_json::Value::String(format!("{sd:06X}"));
+    }
+    let mut body = serde_json::json!({
+        "nfId": nf_id,
+        "ueACRequestInfo": [{
+            "supi": supi,
+            "anType": access_type,
+            "acuOperationList": [{ "updateFlag": update_flag, "snssai": snssai }],
+        }],
+    });
+    if let Some(area) = nsac_service_area() {
+        body["nsacServiceArea"] = area.into();
+    }
+    body
+}
+
+/// The NSAC service area of this AMF, if it belongs to one (#3008).
+pub(crate) fn nsac_service_area() -> Option<String> {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    ctx.nsac_service_area.clone()
+}
+
+/// The NSACF for `slice` in the NSAC service area `area` of this AMF (#3008): from the NRF, or
+/// the one of `NSACF_SBI_ADDR` when the NRF knows none for the area.
+pub(crate) async fn nsacf_of_area(
+    area: &str,
+    slice: &crate::context::SNssai,
+    plmn: &crate::context::PlmnId,
+) -> Option<(String, u16)> {
+    let slice = crate::slice_selection::normal(slice);
+    let wanted = nextgcore_sbi::nsacf_selection::Wanted {
+        sst: slice.sst,
+        sd: slice.sd,
+        plmn: Some((plmn.mcc(), plmn.mnc())),
+        area: area.to_string(),
+    };
+    if let Some(uri) = global_context().get_nrf_uri().await {
+        if let Some(nrf) = capped_nrf_client(&uri, MAX_NRF_RESPONSE_BODY) {
+            let found = nextgcore_sbi::nsacf_selection::nsacf_for(&uri, &nrf, "AMF", &wanted);
+            if let Some(nsacf) = found.await {
+                return Some((nsacf.host, nsacf.port));
+            }
+        }
+    }
+    configured_endpoint("NSACF_SBI_ADDR", "NSACF_SBI_PORT", 7777)
+}
+
+/// The endpoint in the environment variables `address` and `port`.
+fn configured_endpoint(address: &str, port: &str, default_port: u16) -> Option<(String, u16)> {
+    let host = std::env::var(address).ok()?;
+    let port = std::env::var(port).ok().and_then(|p| p.parse().ok());
+    Some((host, port.unwrap_or(default_port)))
+}
+
 /// Nnsacf_NSAC UE-admission query (TS 29.536 §6.1.3.2).
 ///
 /// POST {apiRoot}/nnsacf-nsac/v1/slices/ues with a nested `UeACRequestData`
@@ -6599,8 +6660,8 @@ pub struct NsacfUeAdmissionResult {
 /// an `acuOperationList[]` of `{updateFlag, snssai}`. The admission RESULT is
 /// the HTTP status (§6.1.3.2.3.1): **204** all requested S-NSSAIs admitted,
 /// **200** `UeACResponseData.acuFailureList` (a map keyed by SUPI) for partial
-/// failure, **403** ProblemDetails for total failure. `update_flag=true`
-/// requests INCREASE (enforce the per-slice UE count); false requests DECREASE.
+/// failure, **403** ProblemDetails for total failure. With `was_elsewhere` the UE had the
+/// slice at another AMF (`ueRegInd`, #3008).
 ///
 /// Degrade-open: any transport error or unexpected status returns
 /// `admitted=true`, so a missing/failing NSACF never blocks registration.
@@ -6612,33 +6673,22 @@ pub async fn call_nsacf_ue_admission(
     snssai_sst: u8,
     snssai_sd: Option<u32>,
     access_type: &str,
-    update_flag: bool,
+    was_elsewhere: bool,
 ) -> SbiResult<NsacfUeAdmissionResult> {
     let client = peer_client(nextgcore_sbi::types::NfType::Nsacf, nsacf_host, nsacf_port);
 
-    let mut snssai = serde_json::json!({ "sst": snssai_sst });
-    if let Some(sd) = snssai_sd {
-        snssai["sd"] = serde_json::Value::String(format!("{sd:06X}"));
+    let slice = (snssai_sst, snssai_sd);
+    let mut body = ue_admission_body(nf_id, supi, slice, access_type, "INCREASE");
+    if was_elsewhere {
+        body["ueACRequestInfo"][0]["acuOperationList"][0]["ueRegInd"] = true.into();
     }
-
-    // TS 29.536 §6.1.6.2.2/.9/.5 nested UeACRequestData.
-    let body = serde_json::json!({
-        "nfId": nf_id,
-        "ueACRequestInfo": [{
-            "supi": supi,
-            "anType": access_type,
-            "acuOperationList": [{
-                "updateFlag": if update_flag { "INCREASE" } else { "DECREASE" },
-                "snssai": snssai,
-            }],
-        }],
-    });
 
     let response = match client.post_json("/nnsacf-nsac/v1/slices/ues", &body).await {
         Ok(r) => r,
         Err(e) => {
             // Degrade-open: NSACF unreachable -> admit.
             log::warn!("NSACF UE admission unreachable, admitting (degrade-open): {e}");
+            nextgcore_sbi::nsacf_selection::did_not_answer(nsacf_host, nsacf_port);
             return Ok(NsacfUeAdmissionResult {
                 admitted: true,
                 counted: false,
@@ -6771,18 +6821,8 @@ async fn nsacf_ue_decrease_on(
     access_type: &str,
 ) -> crate::nsac::Outcome {
     use crate::nsac::Outcome;
-    let mut snssai = serde_json::json!({ "sst": snssai_sst });
-    if let Some(sd) = snssai_sd {
-        snssai["sd"] = serde_json::Value::String(format!("{sd:06X}"));
-    }
-    let body = serde_json::json!({
-        "nfId": nf_id,
-        "ueACRequestInfo": [{
-            "supi": supi,
-            "anType": access_type,
-            "acuOperationList": [{ "updateFlag": "DECREASE", "snssai": snssai }],
-        }],
-    });
+    let slice = (snssai_sst, snssai_sd);
+    let body = ue_admission_body(nf_id, supi, slice, access_type, "DECREASE");
     match client.post_json("/nnsacf-nsac/v1/slices/ues", &body).await {
         Ok(r) if r.is_success() || r.status == 404 => Outcome::Accepted,
         Ok(r) if (r.status == 401 || r.status == 403) && r.is_bearer_refusal() => {
@@ -8388,7 +8428,7 @@ mod tests {
                 1,
                 None,
                 "3GPP_ACCESS",
-                true,
+                false,
             )
             .await
             .expect("ok");
@@ -8403,7 +8443,7 @@ mod tests {
                 1,
                 None,
                 "3GPP_ACCESS",
-                true,
+                false,
             )
             .await
             .expect("ok");
@@ -8419,7 +8459,7 @@ mod tests {
                 1,
                 None,
                 "3GPP_ACCESS",
-                true,
+                false,
             )
             .await
             .expect("ok");
@@ -8437,7 +8477,7 @@ mod tests {
                 1,
                 None,
                 "3GPP_ACCESS",
-                true,
+                false,
             )
             .await
             .expect("ok");
@@ -8520,7 +8560,7 @@ mod tests {
                 1,
                 None,
                 "3GPP_ACCESS",
-                true,
+                false,
             ),
         )
         .await
@@ -10519,7 +10559,7 @@ mod body_cap_tests {
                 1,
                 None,
                 "3GPP_ACCESS",
-                true,
+                false,
             )
             .await
             .expect("an answer")

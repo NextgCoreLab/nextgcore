@@ -677,6 +677,9 @@ pub async fn apply_notification(nf_type: &str, action: &NotifyAction) -> NotifyO
     let NotifyAction::Evict(id) = action else {
         return NotifyOutcome::Ignored;
     };
+    if nf_type == "NSACF" {
+        nextgcore_sbi::nsacf_selection::has_changed(id);
+    }
     let ctx = global_context();
     let Some(instance) = ctx.get_nf_instance(id).await else {
         return NotifyOutcome::NotCached;

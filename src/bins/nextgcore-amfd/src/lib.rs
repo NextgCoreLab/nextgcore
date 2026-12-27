@@ -510,6 +510,8 @@ struct AmfSection {
     default_dnn: Option<Vec<DefaultDnnYaml>>,
     /// When the NSSF is asked: `when-needed` (the default) or `always`.
     ask_nssf: Option<String>,
+    /// TS 29.536 §4.1A: the NSAC service area that this AMF belongs to.
+    nsac_service_area: Option<String>,
     /// TS 23.501 §5.3.4.3.1: the priorities of the slice groups (NSAG), local policy.
     slice_group_priority: Option<Vec<SliceGroupPriorityYaml>>,
     security: Option<SecurityYaml>,
@@ -549,6 +551,17 @@ fn always_ask_nssf(setting: Option<&str>) -> anyhow::Result<bool> {
         None | Some("when-needed") => Ok(false),
         Some("always") => Ok(true),
         Some(other) => anyhow::bail!("amf.ask_nssf is when-needed or always, not {other:?}"),
+    }
+}
+
+/// The area of `amf.nsac_service_area`.
+fn nsac_service_area(setting: Option<&str>) -> anyhow::Result<Option<String>> {
+    match setting.map(str::trim) {
+        Some("" | nextgcore_sbi::nsacf_selection::ENTIRE_PLMN) => anyhow::bail!(
+            "amf.nsac_service_area is the name of one NSAC service area; leave it out when the \
+             network has none"
+        ),
+        area => Ok(area.map(str::to_string)),
     }
 }
 
@@ -1219,6 +1232,7 @@ impl AmfApp {
         ctx.horizontal_derivation_at_handover = derive_kamf.unwrap_or(false);
         ctx.default_dnn = default_dnns(amf_section.default_dnn.as_deref().unwrap_or_default())?;
         ctx.always_ask_nssf = always_ask_nssf(amf_section.ask_nssf.as_deref())?;
+        ctx.nsac_service_area = nsac_service_area(amf_section.nsac_service_area.as_deref())?;
         let priorities = amf_section.slice_group_priority.as_deref();
         ctx.slice_group_priority = slice_group_priorities(priorities.unwrap_or_default())?;
         // #2033: the emergency S-NSSAI. SST 0 is no slice (TS 23.501 §5.15.2.2), refused
@@ -2933,6 +2947,7 @@ mod tests {
              horizontal_derivation_at_handover: true\n  emergency:\n    \
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
              - { s_nssai: { sst: 2 }, dnn: ims }\n  ask_nssf: always\n  \
+             nsac_service_area: ' north '\n  \
              slice_group_priority:\n    - { nsag_id: 7, priority: 0 }\n    \
              - { nsag_id: 0, priority: 255 }\n",
         );
@@ -2979,7 +2994,16 @@ mod tests {
         };
         let priorities = slice_information::Priorities::from([(7, 0), (0, 255)]);
         assert_eq!(nssf(), (true, priorities));
+        // #3008
+        let area = || {
+            let ctx = context::amf_self();
+            let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+            ctx.nsac_service_area.clone()
+        };
+        assert_eq!(area().as_deref(), Some("north"));
         for (setting, wrong) in [
+            ("nsac_service_area", "nsac_service_area: ' '"),
+            ("nsac_service_area", "nsac_service_area: ENTIRE_PLMN"),
             ("ask_nssf", "ask_nssf: sometimes"),
             ("ask_nssf", "ask_nssf: ''"),
             (

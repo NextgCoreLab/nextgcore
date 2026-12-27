@@ -30,6 +30,7 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ("pcfd/sbi_path.rs", "nrf_search", "the BSF, the same for a binding and its queries; without the setting the UDR and the NWDAF, with it whether there is a UDR for others, and the UDR groups"),
     ("pcfd/sbi_path.rs", "pcf_discover_amf_endpoint", "the AMF that serves a UE"),
     ("sbi/data_restoration.rs", "consumers_at", "looks for all consumers with a certain default subscription"),
+    ("sbi/nsacf_selection.rs", "search", "one NSACF for all AMFs of an NSAC service area: it counts the UEs, and its profile says for which area"),
     ("sbi/owner_binding.rs", "nrf_lists_nf_type_at", "looks at the profile of a consumer"),
     ("sbi/user_consent.rs", "udm", NOT_WITH_THE_SETTING),
     ("scpd/proxy.rs", "discover", "the SCP does it for the others"),

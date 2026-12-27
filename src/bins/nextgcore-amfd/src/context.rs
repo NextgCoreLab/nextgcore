@@ -532,6 +532,8 @@ pub struct AmfContext {
     /// `amf.ask_nssf` is `always`: the NSSF is asked at each initial registration and in each
     /// new tracking area, and not only for a slice that is not served here.
     pub always_ask_nssf: bool,
+    /// `amf.nsac_service_area`: the NSAC service area of this AMF (#3008).
+    pub nsac_service_area: Option<String>,
     /// `amf.slice_group_priority`.
     pub slice_group_priority: crate::slice_information::Priorities,
     /// #2033: the S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501
@@ -1750,6 +1752,7 @@ impl AmfContext {
             horizontal_derivation_at_handover: false,
             default_dnn: Vec::new(),
             always_ask_nssf: false,
+            nsac_service_area: None,
             slice_group_priority: Default::default(),
             emergency_s_nssai: None,
             default_reject_cause: 0,

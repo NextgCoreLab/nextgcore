@@ -14,6 +14,7 @@
 use tokio::sync::oneshot;
 
 use super::context_transfer::transferred_sessions;
+use super::nsac_area::SlicesElsewhere;
 use super::ue_context_takeover::TakeoverVia;
 use super::*;
 use crate::namf_server::inter_amf_handover::{
@@ -439,6 +440,7 @@ impl NgapServer {
         }
         self.ue_auth_state.with_mut(id, |s| {
             s.from_amf = FromAmf::Arrived;
+            s.slices_elsewhere = SlicesElsewhere::of_arrival(&s.amf_ue.allowed_nssai);
             // What the HANDOVER REQUEST set up at the gNB is a UE context as after an Initial
             // Context Setup.
             s.initial_context_setup_request_sent = true;

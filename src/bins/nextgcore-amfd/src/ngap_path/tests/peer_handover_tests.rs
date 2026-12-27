@@ -8,7 +8,8 @@ use super::handler_tests::{
     uplink_nas_transport, Sent,
 };
 use super::integrity_failure_tests::PcfEnv;
-use super::slice_selection_tests::Serves;
+use super::nsac_area_tests::AreaNsacf;
+use super::slice_selection_tests::{update_request, Serves};
 use super::*;
 use crate::namf_server::inter_amf_handover::create_ue_context_in;
 use nextgcore_ngap_gen::generated as g;
@@ -1307,4 +1308,47 @@ async fn a_refused_ue_leaves_no_new_key_3578() {
     let id = request.ue;
     assert_eq!(rig.release(Some(SOURCE_AMF), n).await.0, 204);
     rig.is_gone(id, "released");
+}
+
+/// #3008, TS 23.502 §4.2.11.2a: the first registration of the UE here tells the NSACF of the
+/// area that it had the slice at the other AMF. The next one does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nsacf_learns_that_the_ue_had_the_slice_3008() {
+    let mut rig = rig().await;
+    let s2 = SNssai { sst: 2, sd: None };
+    let _both = Serves::set(&[SNssai { sst: 1, sd: None }, s2.clone()]);
+    let nsacf = AreaNsacf::start().await;
+    let n = 28_393_008;
+    let id = rig.prepared(n, &["area-1"]).await;
+    rig.arrives(id).await;
+    assert_eq!(nsacf.increases(), []);
+    rig.server.ue_auth_state.with_mut(id, |ue| {
+        let subscribed = json!([{ "sst": 1 }, { "sst": 2 }]);
+        ue.amf_ue.am_data = Some(json!({ "nssai": { "defaultSingleNssais": subscribed } }));
+    });
+    let mobility = crate::gmm_build::registration_type::MOBILITY_UPDATING;
+    let s1 = SNssai { sst: 1, sd: None };
+    for (count, requested, expected) in [
+        (5, vec![s1.clone(), s2], vec![(1, true), (2, false)]),
+        (7, vec![s1], vec![(1, false)]),
+    ] {
+        let update = update_request(mobility, Some(&requested), None, None);
+        let uplink = uplink_nas_transport(id, RAN, &protected(&update, count));
+        let handled = rig.server.handle_uplink_nas_transport(TARGET, &uplink);
+        handled.await.expect("handled");
+        rig.server.settle_steps().await;
+        drive_sbi(&mut rig.server).await;
+        assert_eq!(nsacf.increases(), expected, "NAS COUNT {count}");
+
+        let complete = [0x7E, 0, message_type::REGISTRATION_COMPLETE];
+        let uplink = uplink_nas_transport(id, RAN, &protected(&complete, count + 1));
+        let handled = rig.server.handle_uplink_nas_transport(TARGET, &uplink);
+        handled.await.expect("handled");
+        // The update names this 5G-GUTI.
+        let guti = parse_registration_request_pdu(&update).and_then(|r| r.guti);
+        rig.server.ue_auth_state.with_mut(id, |ue| {
+            ue.amf_ue.current_guti = guti.expect("a 5G-GUTI");
+        });
+    }
+    rig.end(id);
 }
