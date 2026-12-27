@@ -3052,6 +3052,7 @@ amf:
       s_nssai:
         - sst: 3
           sd: 999
+      equivalent_plmns: [ { mcc: "262", mnc: "02" } ]
   security:
     integrity_order: [ NIA3, NIA1 ]
     ciphering_order: [ NEA3, NEA1 ]
@@ -3156,10 +3157,14 @@ amf:
                 "plmn_support must reach the global context: it is the PLMN default the \
                  Allowed NSSAI selection falls back to"
             );
+            let equivalent = c.equivalent_plmns.get(&context::PlmnId::new("001", "01"));
+            let expected = vec![context::PlmnId::new("262", "02")];
+            assert_eq!(equivalent, Some(&expected), "#3522");
         }
 
         {
             let mut c = ctx_arc.write().unwrap_or_else(|e| e.into_inner());
+            c.equivalent_plmns.clear();
             c.integrity_order = saved.0;
             c.ciphering_order = saved.1;
             c.served_guami = saved.2;
