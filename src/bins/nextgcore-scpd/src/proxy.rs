@@ -2377,6 +2377,7 @@ impl ScpProxy {
                         reason.why
                     );
                     overloaded = Some(overloaded_response(&target, &reason));
+                    attempts.note_held_back(producer.producer_id());
                     held_back.push(producer.target);
                     continue;
                 }
@@ -2411,6 +2412,11 @@ impl ScpProxy {
                     .await;
                 if outcome.was_tried() {
                     attempts.note(&producer.nf_instance_id, producer_id.as_deref());
+                } else if matches!(outcome, ForwardOutcome::Undeliverable(_))
+                    && overloaded.is_none()
+                {
+                    // The answer is that of an overloaded one, if there is one.
+                    attempts.note_held_back(producer_id.clone());
                 }
                 match outcome {
                     ForwardOutcome::Answered(response) | ForwardOutcome::Final { response, .. } => {
@@ -2425,8 +2431,9 @@ impl ScpProxy {
             }
         }
 
-        // A producer is there, only not for this request now.
-        if let Some(response) = overloaded {
+        // A producer is there, only not for this request now. A consumer that wants one attempt
+        // gets the result of that, if there was one.
+        if let Some(response) = overloaded.filter(|_| !once || attempts.is_empty()) {
             return self.stamp_server(response);
         }
         self.stamp_server(match last_undeliverable {

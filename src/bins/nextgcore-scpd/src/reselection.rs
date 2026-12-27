@@ -39,16 +39,21 @@ struct Attempt {
 
 /// The producers that one request was sent to, one after the other.
 #[derive(Default)]
-pub struct Attempts(Vec<Attempt>);
+pub struct Attempts {
+    sent: Vec<Attempt>,
+    /// The producer that the request was held back from and that the answer is about, for
+    /// `3gpp-Sbi-Producer-Id`.
+    held_back: Option<String>,
+}
 
 impl Attempts {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.sent.is_empty()
     }
 
     /// The request went to the target that the consumer named.
     pub fn note_named(&mut self) {
-        self.0.push(Attempt {
+        self.sent.push(Attempt {
             nf_instance_id: None,
             producer_id: None,
         });
@@ -56,26 +61,37 @@ impl Attempts {
 
     /// The request went to a producer that the SCP selected.
     pub fn note(&mut self, nf_instance_id: &str, producer_id: Option<&str>) {
-        self.0.push(Attempt {
+        self.sent.push(Attempt {
             nf_instance_id: Some(nf_instance_id.to_string()).filter(|id| !id.is_empty()),
             producer_id: producer_id.map(str::to_string),
         });
     }
 
+    /// The SCP selected a producer and did not send it the request: it is overloaded, or could
+    /// not be reached just before.
+    pub fn note_held_back(&mut self, producer_id: Option<String>) {
+        self.held_back = producer_id;
+    }
+
     /// Tell the consumer in an error which producers had the request. With `no_retries` it
-    /// is the one of `3gpp-Sbi-Producer-Id` (§6.10.3.4), and after several ones
+    /// is the one of `3gpp-Sbi-Producer-Id` (§6.10.3.4), or else the one that the request was
+    /// held back from, and after several ones
     /// `3gpp-Sbi-Response-Info` has them. What an SCP behind this one says of that stays.
     pub fn tell(&self, response: &mut SbiResponse, no_retries: bool) {
         if response.status < 400 {
             return;
         }
         let headers = &mut response.http;
-        if let Some(id) = self.0.last().and_then(|a| a.producer_id.as_ref()) {
+        let selected = match self.sent.last() {
+            Some(attempt) => attempt.producer_id.as_ref(),
+            None => self.held_back.as_ref(),
+        };
+        if let Some(id) = selected {
             if no_retries && headers.get_header(custom_header::PRODUCER_ID).is_none() {
                 headers.set_header(custom_header::PRODUCER_ID, id.clone());
             }
         }
-        if self.0.len() < 2 || response_info_says(response, RETRANSMITTED) {
+        if self.sent.len() < 2 || response_info_says(response, RETRANSMITTED) {
             return;
         }
         let received = response.http.get_header(custom_header::RESPONSE_INFO);
@@ -88,7 +104,7 @@ impl Attempts {
             })
             .collect();
         info.push(format!("{RETRANSMITTED}=true"));
-        let tried = self.0.iter().filter_map(|a| a.nf_instance_id.as_ref());
+        let tried = self.sent.iter().filter_map(|a| a.nf_instance_id.as_ref());
         info.extend(tried.map(|id| format!("nfinst={id}")));
         response
             .http
@@ -179,5 +195,23 @@ mod tests {
         );
         assert_eq!(named(504, false, None), None);
         assert_eq!(named(307, true, None), None);
+    }
+
+    /// #3647: no attempt, but the consumer can know which producer it was.
+    #[test]
+    fn the_producer_that_got_nothing_is_named_3647() {
+        let mut attempts = Attempts::default();
+        attempts.note_held_back(Some("nfinst=held".to_string()));
+        assert!(attempts.is_empty());
+        let named = |attempts: &Attempts, no_retries| {
+            let mut response = SbiResponse::with_status(503);
+            attempts.tell(&mut response, no_retries);
+            assert!(response.http.get_header("3gpp-Sbi-Response-Info").is_none());
+            response.http.get_header("3gpp-Sbi-Producer-Id").cloned()
+        };
+        assert_eq!(named(&attempts, true).as_deref(), Some("nfinst=held"));
+        assert_eq!(named(&attempts, false), None);
+        attempts.note("a", Some("nfinst=a"));
+        assert_eq!(named(&attempts, true).as_deref(), Some("nfinst=a"));
     }
 }

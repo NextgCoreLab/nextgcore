@@ -426,7 +426,7 @@ Not supported: roaming and QoS flow based charging, the charging characteristics
 
 When a UDR has lost data, the UDM tells the SMF which UEs may be affected (TS 23.527 §6.7.2, #3567). The SMF then gives the UDM the registrations and the SDM subscriptions of their PDU sessions again. **Update the UDM before the SMF:** an older UDM ignores that a registration is a restoration.
 
-The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` have the same meaning and defaults as [at the AMF](amf.md#restoration-at-the-udm), for PDU sessions and not for UEs. The defaults are not measured. The pauses, the UEs without a UDM, the limit with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`, and when a session is given up, are described there too.
+The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` have the same meaning and defaults as [at the AMF](amf.md#restoration-at-the-udm), for PDU sessions and not for UEs. The defaults are not measured. The pauses, the UEs without a UDM, what is different with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`, and when a session is given up, are described there too.
 
 - **Alarm on `smf_udm_restoration_waiting_sessions`.** It is the number of PDU sessions that the UDM may not know. It has to go down after a data loss. `smf_udm_restoration_sessions_total{result}` counts the ones that wait no longer: `restored`, `registered_elsewhere` and `given_up`.
 - **A session that is registered elsewhere** has a later registration at another SMF, says the UDM. The session is not released here, as the UDM may have lost what it needs to know that. The SMF registers it as soon as it is active here: its user plane is activated, or the UE asks for a modification.
