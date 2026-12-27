@@ -98,6 +98,7 @@ async fn a_duplicate_and_a_full_table_are_told_apart_3120() {
 /// path, which the consumer resolves against its request.
 #[tokio::test]
 async fn the_uris_of_new_resources_are_absolute_3120() {
+    nextgcore_sbi::test_support::use_dev_profile();
     for root in [ROOT, ""] {
         let context = mb_smf(8);
         if !root.is_empty() {

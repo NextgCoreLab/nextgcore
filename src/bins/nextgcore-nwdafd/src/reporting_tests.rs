@@ -117,6 +117,7 @@ fn held(ctx: &Shared, id: &str) -> Option<AnalyticsSubscription> {
 /// The refusals: a method without what it needs, and values that cannot be used.
 #[test]
 fn a_request_that_could_not_be_served_is_refused_2881_2882() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let none = Value::Null;
     let missing = "MANDATORY_IE_MISSING";
     let incorrect = "OPTIONAL_IE_INCORRECT";
@@ -179,6 +180,7 @@ fn a_request_that_could_not_be_served_is_refused_2881_2882() {
 /// not served needs neither.
 #[test]
 fn the_method_and_the_period_in_force_2881_2882() {
+    nextgcore_sbi::test_support::use_dev_profile();
     use crate::reporting::Method::{OneTime, Periodic, Threshold};
     let own = json!({"notificationMethod": "PERIODIC", "repetitionPeriod": 30});
     let threshold = json!({"notificationMethod": "THRESHOLD", "nfLoadLvlThds": at_80()});
@@ -209,6 +211,7 @@ fn the_method_and_the_period_in_force_2881_2882() {
 /// A record of an older state file, with neither method nor threshold, stays periodic.
 #[test]
 fn an_older_record_stays_periodic_2882() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let request = body(json!({"nfLoadLvlThds": at_80()}), Value::Null);
     let sub = parsed("s", request).unwrap();
     let mut record = serde_json::to_value(&sub).unwrap();
@@ -227,6 +230,7 @@ fn an_older_record_stays_periodic_2882() {
 /// of `evtReq`.
 #[test]
 fn a_subscription_without_mon_dur_has_no_end_2880() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let event = json!({"nfLoadLvlThds": at_80(), "matchingDir": "ASCENDING"});
     let sub = parsed("s", body(event.clone(), Value::Null)).unwrap();
     assert_eq!((sub.expiry, sub.is_expired()), (u64::MAX, false));
@@ -528,6 +532,7 @@ fn an_outcome_is_not_noted_on_a_replacement_2890() {
 /// An older state file with levels that belong to no subscription.
 #[test]
 fn orphan_levels_are_not_restored_2879() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let name = format!("nextgcore-nwdaf-2879-{}.json", std::process::id());
     let path = std::env::temp_dir().join(name);
     let sub = parsed("s", body(json!({"nfLoadLvlThds": at_80()}), Value::Null)).unwrap();

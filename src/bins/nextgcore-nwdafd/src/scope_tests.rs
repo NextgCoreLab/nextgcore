@@ -78,6 +78,7 @@ fn reported(ctx: &NwdafContext, event: Value) -> Vec<(String, Value)> {
 
 #[test]
 fn the_representation_has_what_was_asked_for_2883() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let asked = json!({
         "nfInstanceIds": ["amf-1"],
         "nfTypes": ["AMF"],
@@ -211,6 +212,7 @@ fn the_offset_is_taken_from_each_report_2885() {
 /// A future period that has begun is reported from now to its end, and as statistics later.
 #[test]
 fn a_fixed_period_goes_by_2885() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let start = chrono::Utc::now() + chrono::Duration::seconds(60);
     let end = start + chrono::Duration::seconds(60);
     let event = json!({"extraReportReq": {

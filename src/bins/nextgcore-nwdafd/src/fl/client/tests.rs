@@ -170,6 +170,7 @@ fn ml_file(w: &[f64]) -> String {
 }
 
 fn sub_body(notif: &str) -> Value {
+    nextgcore_sbi::test_support::use_dev_profile();
     json!({
         "notifUri": notif,
         "notifCorreId": "corr-1",
@@ -1152,4 +1153,21 @@ async fn the_notif_uri_is_never_quoted() {
     for leak in [TOKEN, "fl-train", "nnwdaf-callback"] {
         assert!(!outcome.contains(leak), "{leak} in {outcome}");
     }
+}
+
+/// #3265: the URI has to be `https` under the production profile, and the refusal does not
+/// quote it.
+#[test]
+#[ignore = "crate::callback_uri_tests runs it in production"]
+fn a_notif_uri_in_clear_is_refused_in_production_3265() {
+    let parsed = |uri: &str| notif_uri(Some(&json!(uri)));
+    assert!(parsed("https://nf/cb").is_ok());
+    let refused = parsed(&format!("http://nf/{TOKEN}"))
+        .err()
+        .expect("refused");
+    let refused = refused.http.content.expect("a problem");
+    assert!(
+        refused.contains("https") && !refused.contains(TOKEN),
+        "{refused}"
+    );
 }

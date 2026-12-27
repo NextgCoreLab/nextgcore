@@ -426,6 +426,7 @@ async fn an_smf_gets_the_present_state_and_then_the_changes_3112() {
 /// #3112: an MBS session that does not exist cannot be subscribed to.
 #[tokio::test]
 async fn an_unknown_session_cannot_be_subscribed_to_3112() {
+    nextgcore_sbi::test_support::use_dev_profile();
     mbsmf_context_init(256);
     let events = json!([{ "eventType": "SESSION_RELEASE" }]);
     let rsp = subscribe_context("3112ff", "http://127.0.0.1:1/never", events).await;

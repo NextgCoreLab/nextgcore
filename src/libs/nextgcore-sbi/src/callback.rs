@@ -5,9 +5,14 @@
 //! [`Callback::request`]; both ask for the type. `tests/callback_senders.rs` finds a sender
 //! that uses neither.
 //!
+//! [`CallbackUri`] is where it goes (#3265): the URI that the consumer gave.
+//!
 //! [`SbiClient::notify_json`]: crate::client::SbiClient::notify_json
 
+use crate::client::{parse_connect_target, SbiClientConfig};
 use crate::message::SbiRequest;
+use crate::security::{sbi_client_config_for_profile, SbiProfile, TlsPaths};
+use crate::types::UriScheme;
 
 /// A type of callback: a name of TS 29.500 Annex B, and the major version of its API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,9 +121,181 @@ impl Callback {
     }
 }
 
+/// Why a callback URI is not used. The texts do not quote the URI: it can carry the token
+/// of the consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackUriRefused {
+    /// Not an absolute URI (TS 29.501 §4.4.3) of `http` or `https`, or one without a host.
+    NotAbsolute,
+    /// An `http` one under the production profile, where each hop is TLS (TS 33.501 §13.1.0).
+    NotHttps,
+}
+
+impl CallbackUriRefused {
+    /// The reason, for the `invalidParams` of an answer.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotAbsolute => "not an absolute http or https URI",
+            Self::NotHttps => "not an https URI, which the production SBI profile requires",
+        }
+    }
+}
+
+impl std::fmt::Display for CallbackUriRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+/// The callback URI of a consumer, once it is known that this NF can send to it (#3265).
+///
+/// `http` and `https` name different origins, and only `https` is a secured connection
+/// (RFC 9110 §4.2.1, §4.2.2), so the scheme of the URI decides on TLS. Under the production
+/// profile there is no value for an `http` URI: a subscription with one is refused, and
+/// nothing is sent to it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CallbackUri {
+    scheme: UriScheme,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+/// Without the path, which can carry the token of the consumer.
+impl std::fmt::Debug for CallbackUri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CallbackUri({})", self.origin())
+    }
+}
+
+impl CallbackUri {
+    /// `uri` under the SBI profile of this NF.
+    pub fn new(uri: &str) -> Result<Self, CallbackUriRefused> {
+        Self::under(uri, SbiProfile::resolve())
+    }
+
+    /// `uri` under `profile`.
+    pub fn under(uri: &str, profile: SbiProfile) -> Result<Self, CallbackUriRefused> {
+        let target = parse_connect_target(uri).map_err(|_| CallbackUriRefused::NotAbsolute)?;
+        if profile.is_production() && target.scheme != UriScheme::Https {
+            return Err(CallbackUriRefused::NotHttps);
+        }
+        let rest = uri.split_once("://").map_or("", |(_, rest)| rest);
+        let rest = rest.split('#').next().unwrap_or_default();
+        let path = match rest.find(['/', '?']) {
+            Some(at) if rest[at..].starts_with('?') => format!("/{}", &rest[at..]),
+            Some(at) => rest[at..].to_string(),
+            None => "/".to_string(),
+        };
+        Ok(Self {
+            scheme: target.scheme,
+            host: target.host,
+            port: target.port,
+            path,
+        })
+    }
+
+    /// The path and the query, for the request line. `/` when the URI names only a host.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// `scheme://host:port`, which carries no token.
+    pub fn origin(&self) -> String {
+        let authority = crate::uri_encode::uri_authority(&self.host, self.port);
+        format!("{}://{authority}", self.scheme)
+    }
+
+    /// The configuration of a client for it: `https` with the certificates of this NF,
+    /// `http` in clear. The requests go through the SCP, if there is one.
+    pub fn client_config(&self) -> SbiClientConfig {
+        let mut config = self.direct_config(SbiProfile::resolve(), TlsPaths::from_env());
+        config.scps = crate::scp::configured();
+        config
+    }
+
+    /// The dev profile needs no certificates, so there it uses the files that exist.
+    fn direct_config(&self, profile: SbiProfile, paths: TlsPaths) -> SbiClientConfig {
+        let mut config = sbi_client_config_for_profile(&self.host, self.port, SbiProfile::Dev);
+        if self.scheme != UriScheme::Https {
+            return config;
+        }
+        config = config.with_https();
+        let usable =
+            |path: &String| profile.is_production() || std::path::Path::new(path).is_file();
+        config.ca_cert = Some(paths.ca_cert).filter(usable);
+        let pair = paths.client_cert.filter(usable);
+        if let Some((cert, key)) = pair.zip(paths.client_key.filter(usable)) {
+            config.client_cert = Some(cert);
+            config.client_key = Some(key);
+        }
+        config
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PROFILES: [SbiProfile; 2] = [SbiProfile::Dev, SbiProfile::Production];
+
+    #[test]
+    fn a_callback_uri_is_absolute_and_https_in_production_3265() {
+        for profile in PROFILES {
+            let at = |uri: &str| CallbackUri::under(uri, profile);
+            let https = at("https://amf.example/cb/1?a=b#c").unwrap();
+            assert_eq!(https.origin(), "https://amf.example:443");
+            assert_eq!(https.path(), "/cb/1?a=b");
+            assert_eq!(at("https://[2001:db8::1]:8443?a").unwrap().path(), "/?a");
+            assert_eq!(at("https://amf").unwrap().path(), "/");
+            for uri in ["", "/cb", "amf:80/cb", "ftp://amf/cb", "https://:443/cb"] {
+                assert_eq!(at(uri), Err(CallbackUriRefused::NotAbsolute), "{uri}");
+            }
+        }
+        let http = "http://amf.example/cb";
+        let dev = CallbackUri::under(http, SbiProfile::Dev).unwrap();
+        assert_eq!(dev.origin(), "http://amf.example:80");
+        let production = CallbackUri::under(http, SbiProfile::Production);
+        assert_eq!(production, Err(CallbackUriRefused::NotHttps));
+    }
+
+    #[test]
+    fn the_scheme_of_the_callback_uri_decides_on_tls_3265() {
+        let here = tempfile::NamedTempFile::new().unwrap();
+        let here = here.path().to_str().unwrap();
+        let paths = |cert: &str| TlsPaths {
+            ca_cert: here.to_string(),
+            client_cert: Some(cert.to_string()),
+            client_key: Some(here.to_string()),
+            ..TlsPaths::default()
+        };
+        let missing = "/nonexistent/client.crt";
+        for profile in PROFILES {
+            let uri = CallbackUri::under("https://amf:8443/cb", profile).unwrap();
+            let config = uri.direct_config(profile, paths(here));
+            assert_eq!(config.scheme, UriScheme::Https);
+            assert_eq!((config.host.as_str(), config.port), ("amf", 8443));
+            assert_eq!(config.ca_cert.as_deref(), Some(here));
+            assert_eq!(config.client_cert.as_deref(), Some(here));
+            assert_eq!(config.client_key.as_deref(), Some(here));
+
+            // Only the dev profile goes on without a certificate.
+            let config = uri.direct_config(profile, paths(missing));
+            let production = profile.is_production();
+            assert_eq!(config.client_cert.is_some(), production);
+            assert_eq!(config.client_key.is_some(), production);
+        }
+        let uri = CallbackUri::under("http://amf:8080/cb", SbiProfile::Dev).unwrap();
+        let config = uri.direct_config(SbiProfile::Dev, paths(here));
+        assert_eq!(config.scheme, UriScheme::Http);
+        assert_eq!(config.ca_cert, None);
+    }
+
+    #[test]
+    fn a_callback_uri_shows_no_token_3265() {
+        let uri = CallbackUri::under("https://amf/cb/secret", SbiProfile::Dev).unwrap();
+        assert_eq!(format!("{uri:?}"), "CallbackUri(https://amf:443)");
+    }
 
     #[test]
     fn the_header_has_the_version_only_above_one_3445() {

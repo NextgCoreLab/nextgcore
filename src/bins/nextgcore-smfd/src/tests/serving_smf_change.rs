@@ -14,6 +14,13 @@ fn reason(reason: &str) -> String {
     serde_json::json!({ "deregReason": reason, "pduSessionId": 5 }).to_string()
 }
 
+/// The path of a callback URI of this SMF.
+fn uri_path(uri: &str) -> String {
+    use nextgcore_sbi::{callback::CallbackUri, security::SbiProfile};
+    let uri = CallbackUri::under(uri, SbiProfile::Dev).expect("a callback URI");
+    uri.path().to_string()
+}
+
 /// The path of the `deregCallbackUri` in the registration for `supi`.
 fn callback_of(seen: &Seen, supi: &str) -> String {
     let seen = seen.lock().unwrap();

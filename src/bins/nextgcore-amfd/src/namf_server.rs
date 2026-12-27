@@ -12,6 +12,7 @@
 //! All error outcomes carry ProblemDetails bodies per TS 29.500 §5.2.7.
 //! Malformed input returns 400 — handlers never panic on bad bodies.
 
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{ProblemDetails, SbiPart, SbiRequest, SbiResponse};
@@ -3103,8 +3104,8 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
     let Some(event_list) = subscription.get("eventList").and_then(Value::as_array) else {
         return mandatory_ie_missing("subscription.eventList");
     };
-    if parse_http_uri(notify_uri).is_none() {
-        return mandatory_ie_incorrect("subscription.eventNotifyUri", "not a valid HTTP URI");
+    if let Err(why) = CallbackUri::new(notify_uri) {
+        return mandatory_ie_incorrect("subscription.eventNotifyUri", why.reason());
     }
 
     let events = match parse_event_list(event_list) {
@@ -3193,11 +3194,8 @@ fn handle_event_subscription_create(request: &SbiRequest) -> SbiResponse {
         .and_then(Value::as_str)
         .map(String::from);
     if let Some(uri) = &subs_change_notify_uri {
-        if parse_http_uri(uri).is_none() {
-            return mandatory_ie_incorrect(
-                "subscription.subsChangeNotifyUri",
-                "not a valid HTTP URI",
-            );
+        if let Err(why) = CallbackUri::new(uri) {
+            return mandatory_ie_incorrect("subscription.subsChangeNotifyUri", why.reason());
         }
     }
     let subs_change_notify_correlation_id = subscription
@@ -3513,8 +3511,8 @@ fn handle_event_subscription_modify(subscription_id: &str, request: &SbiRequest)
                 let Some(uri) = value.and_then(Value::as_str) else {
                     return mandatory_ie_incorrect("value", "eventNotifyUri must be a string");
                 };
-                if parse_http_uri(uri).is_none() {
-                    return mandatory_ie_incorrect("value", "not a valid HTTP URI");
+                if let Err(why) = CallbackUri::new(uri) {
+                    return mandatory_ie_incorrect("value", why.reason());
                 }
                 sub.notify_uri = uri.to_string();
             }
@@ -3723,9 +3721,11 @@ fn handle_event_subscription_delete(subscription_id: &str, request: &SbiRequest)
 // Namf_EventExposure — notification delivery (TS 29.518 §6.2.5.2)
 // ============================================================================
 
-/// Build a notification SBI client with bounded connect/request timeouts
-pub(crate) fn notify_client(host: &str, port: u16) -> SbiClient {
-    let config = nextgcore_sbi::security::sbi_peer_client_config(host, port)
+/// Build a notification SBI client with bounded connect/request timeouts. The scheme of
+/// the callback URI decides on TLS (#3265).
+pub(crate) fn notify_client(uri: &CallbackUri) -> SbiClient {
+    let config = uri
+        .client_config()
         .with_connect_timeout(std::time::Duration::from_secs(NOTIFY_CONNECT_TIMEOUT_SECS))
         .with_request_timeout(std::time::Duration::from_secs(NOTIFY_REQUEST_TIMEOUT_SECS))
         // #1674: a notification is answered with a 204 or a ProblemDetails.
@@ -3839,8 +3839,8 @@ async fn deliver_event_notifications(
     // and the client's error by its kind only: an invalid-URI error quotes the
     // whole URI.
     let logged_uri = nextgcore_sbi::log_redact::redact_callback_uri(&sub.notify_uri);
-    let (host, port, path) =
-        parse_http_uri(&sub.notify_uri).ok_or_else(|| format!("bad URI {logged_uri}"))?;
+    let callback =
+        CallbackUri::new(&sub.notify_uri).map_err(|why| format!("bad URI {logged_uri}: {why}"))?;
 
     let body = json!({
         "notifyCorrelationId": sub.notify_correlation_id,
@@ -3853,12 +3853,12 @@ async fn deliver_event_notifications(
         map.remove("subsChangeNotifyCorrelationId");
     }
 
-    let client = notify_client(&host, port);
+    let client = notify_client(&callback);
 
     let response = client
         .notify_json(
             nextgcore_sbi::callback::Callback::NAMF_EVENT_EXPOSURE,
-            &path,
+            callback.path(),
             &body,
         )
         .await
@@ -5414,7 +5414,7 @@ async fn deliver_subscription_id_change(
     // The consumer's URI may carry its capability token (udmd's does,
     // nextgcore#1440); these errors are logged, so they name it redacted.
     let logged = nextgcore_sbi::log_redact::redact_callback_tokens(uri);
-    let (host, port, path) = parse_http_uri(uri).ok_or_else(|| format!("bad URI {logged}"))?;
+    let callback = CallbackUri::new(uri).map_err(|why| format!("bad URI {logged}: {why}"))?;
 
     let mut report = json!({
         "type": event_type,
@@ -5441,10 +5441,10 @@ async fn deliver_subscription_id_change(
         None => body["notifyCorrelationId"] = json!(sub.notify_correlation_id),
     }
 
-    let response = notify_client(&host, port)
+    let response = notify_client(&callback)
         .notify_json(
             nextgcore_sbi::callback::Callback::NAMF_EVENT_EXPOSURE_SUBSCRIPTION_ID_CHANGE,
-            &path,
+            callback.path(),
             &body,
         )
         .await
@@ -5850,22 +5850,25 @@ pub fn send_n1n2_failure_notification(notify_uri: String, cause: &str, n1n2_msg_
         return;
     };
     handle.spawn(async move {
-        let Some((host, port, path)) = parse_http_uri(&notify_uri) else {
-            log::warn!(
-                "Invalid n1n2FailureTxfNotifURI: {notify_uri}",
-                notify_uri = nextgcore_sbi::log_redact::redact_last_segment(&notify_uri)
-            );
-            return;
+        let callback = match CallbackUri::new(&notify_uri) {
+            Ok(callback) => callback,
+            Err(why) => {
+                log::warn!(
+                    "Invalid n1n2FailureTxfNotifURI {notify_uri}: {why}",
+                    notify_uri = nextgcore_sbi::log_redact::redact_last_segment(&notify_uri)
+                );
+                return;
+            }
         };
         let body = json!({
             "cause": cause,
             "n1n2MsgDataUri": n1n2_msg_data_uri,
         });
-        let client = notify_client(&host, port);
+        let client = notify_client(&callback);
         match client
             .notify_json(
                 nextgcore_sbi::callback::Callback::NAMF_COMMUNICATION_N1N2_TRANSFER_FAILURE,
-                &path,
+                callback.path(),
                 &body,
             )
             .await
@@ -6001,15 +6004,18 @@ pub fn send_non_ue_nrppa_info_notify(
         return;
     };
     handle.spawn(async move {
-        let Some((host, port, path)) = parse_http_uri(&callback_uri) else {
-            log::warn!(
-                "Invalid n2NotifyCallbackUri: {callback_uri}",
-                callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-            );
-            return;
+        let callback = match CallbackUri::new(&callback_uri) {
+            Ok(callback) => callback,
+            Err(why) => {
+                log::warn!(
+                    "Invalid n2NotifyCallbackUri {callback_uri}: {why}",
+                    callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
+                );
+                return;
+            }
         };
         let request = match build_non_ue_nrppa_info_notify_request(
-            &path,
+            callback.path(),
             &n2_notify_subscription_id,
             nf_id.as_deref(),
             ran_node_id.as_ref(),
@@ -6021,7 +6027,7 @@ pub fn send_non_ue_nrppa_info_notify(
                 return;
             }
         };
-        match notify_client(&host, port).send_request(request).await {
+        match notify_client(&callback).send_request(request).await {
             Ok(resp) if resp.is_success() => log::info!(
                 "NonUeN2InfoNotify (NRPPa) delivered to {callback_uri} \
                  (sub={n2_notify_subscription_id})",
@@ -6057,15 +6063,18 @@ pub fn send_n2_info_notify(
         return;
     };
     handle.spawn(async move {
-        let Some((host, port, path)) = parse_http_uri(&callback_uri) else {
-            log::warn!(
-                "Invalid n2NotifyCallbackUri: {callback_uri}",
-                callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-            );
-            return;
+        let callback = match CallbackUri::new(&callback_uri) {
+            Ok(callback) => callback,
+            Err(why) => {
+                log::warn!(
+                    "Invalid n2NotifyCallbackUri {callback_uri}: {why}",
+                    callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
+                );
+                return;
+            }
         };
         let request = match build_n2_info_notify_request(
-            &path,
+            callback.path(),
             &n2_notify_subscription_id,
             lcs_correlation_id.as_deref(),
             nf_id.as_deref(),
@@ -6077,7 +6086,7 @@ pub fn send_n2_info_notify(
                 return;
             }
         };
-        let client = notify_client(&host, port);
+        let client = notify_client(&callback);
         match client.send_request(request).await {
             Ok(resp) if resp.is_success() => {
                 log::info!(
@@ -6219,15 +6228,18 @@ pub fn send_non_ue_n2_info_notify(
         return;
     };
     handle.spawn(async move {
-        let Some((host, port, path)) = parse_http_uri(&callback_uri) else {
-            log::warn!(
-                "Invalid n2NotifyCallbackUri: {callback_uri}",
-                callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-            );
-            return;
+        let callback = match CallbackUri::new(&callback_uri) {
+            Ok(callback) => callback,
+            Err(why) => {
+                log::warn!(
+                    "Invalid n2NotifyCallbackUri {callback_uri}: {why}",
+                    callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
+                );
+                return;
+            }
         };
         let request = match build_non_ue_n2_info_notify_request(
-            &path,
+            callback.path(),
             &n2_notify_subscription_id,
             &n2_information_class,
             message_identifier,
@@ -6244,7 +6256,7 @@ pub fn send_non_ue_n2_info_notify(
                 return;
             }
         };
-        let client = notify_client(&host, port);
+        let client = notify_client(&callback);
         match client.send_request(request).await {
             Ok(resp) if resp.is_success() => {
                 log::info!(
@@ -6387,15 +6399,18 @@ pub fn send_n1_message_notify(
         return;
     };
     handle.spawn(async move {
-        let Some((host, port, path)) = parse_http_uri(&callback_uri) else {
-            log::warn!(
-                "Invalid n1NotifyCallbackUri: {callback_uri}",
-                callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
-            );
-            return;
+        let callback = match CallbackUri::new(&callback_uri) {
+            Ok(callback) => callback,
+            Err(why) => {
+                log::warn!(
+                    "Invalid n1NotifyCallbackUri {callback_uri}: {why}",
+                    callback_uri = nextgcore_sbi::log_redact::redact_last_segment(&callback_uri)
+                );
+                return;
+            }
         };
         let request = match build_n1_message_notify_request(
-            &path,
+            callback.path(),
             n1_notify_subscription_id.as_deref(),
             &n1_message_class,
             lcs_correlation_id.as_deref(),
@@ -6408,7 +6423,7 @@ pub fn send_n1_message_notify(
                 return;
             }
         };
-        let client = notify_client(&host, port);
+        let client = notify_client(&callback);
         match client.send_request(request).await {
             Ok(resp) if resp.is_success() => {
                 log::info!(
@@ -7299,13 +7314,13 @@ fn handle_n1n2_subscription_create(ue_context_id: &str, request: &SbiRequest) ->
     // Callback URIs must be resolvable HTTP URIs (we must be able to POST
     // N1MessageNotify / N2InfoNotify to them)
     if let Some(uri) = n1_notify_callback_uri {
-        if parse_http_uri(uri).is_none() {
-            return mandatory_ie_incorrect("n1NotifyCallbackUri", "not a valid HTTP URI");
+        if let Err(why) = CallbackUri::new(uri) {
+            return mandatory_ie_incorrect("n1NotifyCallbackUri", why.reason());
         }
     }
     if let Some(uri) = n2_notify_callback_uri {
-        if parse_http_uri(uri).is_none() {
-            return mandatory_ie_incorrect("n2NotifyCallbackUri", "not a valid HTTP URI");
+        if let Err(why) = CallbackUri::new(uri) {
+            return mandatory_ie_incorrect("n2NotifyCallbackUri", why.reason());
         }
     }
 
@@ -9078,11 +9093,9 @@ fn parse_amf_status_subscription_body(
     let Some(amf_status_uri) = body.get("amfStatusUri").and_then(Value::as_str) else {
         return Err(Box::new(mandatory_ie_missing("amfStatusUri")));
     };
-    if parse_http_uri(amf_status_uri).is_none() {
-        return Err(Box::new(mandatory_ie_incorrect(
-            "amfStatusUri",
-            "not a valid HTTP URI",
-        )));
+    if let Err(why) = CallbackUri::new(amf_status_uri) {
+        let refused = mandatory_ie_incorrect("amfStatusUri", why.reason());
+        return Err(Box::new(refused));
     }
     // `minItems: 1` when present (yaml:2436): an explicitly empty array is a defect,
     // and silently treating it as "all GUAMIs" would widen the subscription.
@@ -9861,15 +9874,11 @@ fn mbs_ran_nodes(
 }
 
 fn mbs_notify_uri(uri: &Value) -> Result<String, Box<SbiResponse>> {
-    uri.as_str()
-        .filter(|uri| parse_http_uri(uri).is_some())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            Box::new(mandatory_ie_incorrect(
-                "notifyUri",
-                "not an absolute http(s) URI",
-            ))
-        })
+    let uri = uri.as_str().unwrap_or_default();
+    match CallbackUri::new(uri) {
+        Ok(_) => Ok(uri.to_string()),
+        Err(why) => Err(Box::new(mandatory_ie_incorrect("notifyUri", why.reason()))),
+    }
 }
 
 /// Validate an N2MessageTransfer (`MbsN2MessageTransferReqData`, TS 29.518 §6.6.6.2.2).
@@ -10060,8 +10069,8 @@ fn handle_non_ue_n2_info_subscribe(request: &SbiRequest) -> SbiResponse {
     // The AMF must be able to POST the notification there, so an unparseable URI
     // is rejected now rather than discovered at notify time when the consumer is
     // no longer listening on an HTTP response.
-    if parse_http_uri(n2_notify_callback_uri).is_none() {
-        return mandatory_ie_incorrect("n2NotifyCallbackUri", "not a valid HTTP URI");
+    if let Err(why) = CallbackUri::new(n2_notify_callback_uri) {
+        return mandatory_ie_incorrect("n2NotifyCallbackUri", why.reason());
     }
 
     // Only the PWS classes and NRPPa are served. The other `N2InformationClass`
@@ -11527,6 +11536,7 @@ mod tests {
     /// of the API, and the changed list brings its own filters and limits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn events_of_a_subscription_are_patched_by_index_2834() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let supi = "imsi-001010000283401";
         let _ue = setup_ue(supi, true, true);
@@ -11631,6 +11641,7 @@ mod tests {
     /// #2834: a modification that cannot be made in full changes nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_patch_leaves_the_subscription_2834() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let supi = "imsi-001010000283402";
         let _ue = setup_ue(supi, true, true);
@@ -11685,6 +11696,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_event_subscription_create_delete_roundtrip() {
+        nextgcore_sbi::test_support::use_dev_profile();
         amf_context_init(64, 1024, 4096);
         let body = subscription_body(
             "imsi-001010000060001",
@@ -11730,6 +11742,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_event_subscription_missing_mandatory_attrs() {
+        nextgcore_sbi::test_support::use_dev_profile();
         amf_context_init(64, 1024, 4096);
         // Strict peer: each missing mandatory attribute is rejected with 400
         let cases = vec![
@@ -11777,6 +11790,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_event_subscription_modify() {
+        nextgcore_sbi::test_support::use_dev_profile();
         amf_context_init(64, 1024, 4096);
         let body = subscription_body(
             "imsi-001010000060002",
@@ -11874,6 +11888,7 @@ mod tests {
     /// 200 (revived) and "an expired subscription is not modified" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_modify_does_not_revive_an_expired_subscription_2133() {
+        nextgcore_sbi::test_support::use_dev_profile();
         amf_context_init(64, 1024, 4096);
         let body = subscription_body(
             "imsi-001010000021330",
@@ -12365,7 +12380,8 @@ mod tests {
             .await
             .expect("stand-in consumer starts");
         let cap = crate::sbi_path::MAX_SMALL_RESPONSE_BODY;
-        let client = notify_client("127.0.0.1", addr.port());
+        let consumer = CallbackUri::new(&format!("http://{addr}/")).expect("a callback URI");
+        let client = notify_client(&consumer);
         let at = client.get(&format!("/n/{cap}")).await;
         assert!(at.is_ok(), "a {cap}-octet answer is read: {:?}", at.err());
         let over = client.get(&format!("/n/{}", cap + 1)).await;
@@ -12982,6 +12998,7 @@ mod tests {
     /// intruder's DELETE answers 204.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_n1n2_subscription_is_cancelled_by_its_creator_only_1865() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let (owner, other) = (
             "aaaaaaaa-1865-4000-8000-0000000000a1",
             "bbbbbbbb-1865-4000-8000-0000000000b2",
@@ -13040,6 +13057,7 @@ mod tests {
     /// lookups; DELETE -> 204; second DELETE -> 404.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_n1n2_subscription_create_201_location_delete_204() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let supi = "imsi-001010000060070";
         setup_ue(supi, true, true);
 
@@ -13190,6 +13208,7 @@ mod tests {
     /// Two subscriptions on one UE coexist and are independently addressable
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_n1n2_subscription_two_coexist() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let supi = "imsi-001010000060042";
         setup_ue(supi, true, true);
 
@@ -14087,6 +14106,7 @@ mod tests {
     /// "the remaining number of reports" fails (3, not 2).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_ue_context_transfer_carries_the_remaining_max_reports_1832() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let supi = "imsi-001010000183201";
         let _ue = setup_ue(supi, true, true);
@@ -14135,6 +14155,7 @@ mod tests {
     /// UE's subscription goes with it" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_ue_context_transfer_carries_the_ue_s_event_subscriptions_1727() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let supi = "imsi-001010000172701";
         let _ue = setup_ue(supi, true, true);
@@ -14284,6 +14305,7 @@ mod tests {
     /// removed, "the handed-over subscription is released" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transferred_status_update_releases_the_handed_over_subscriptions_1727() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let _serial = dereg_queue_test_lock().lock().await;
         let (ue_sub, any) =
@@ -14300,6 +14322,7 @@ mod tests {
     /// fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_not_transferred_status_update_keeps_the_handed_over_subscriptions_1727() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let (ue_sub, any) =
             handed_over_subscriptions_after("imsi-001010000172712", "NOT_TRANSFERRED").await;
@@ -14317,6 +14340,7 @@ mod tests {
     /// was, "back to no transfer" fails.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_old_amf_told_not_transferred_keeps_the_ue_context_1731() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         let supi = "imsi-001010000173101";
         let mut ue = setup_ue(supi, true, true);
@@ -14624,6 +14648,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_namf_server_http_roundtrip() {
+        nextgcore_sbi::test_support::use_dev_profile();
         amf_context_init(64, 1024, 4096);
         let (port_listener, port_addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
         let port = port_addr.port();
@@ -17495,6 +17520,7 @@ mod tests {
     /// did nothing at all.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn amf_status_change_subscriptions_round_trip() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
 
@@ -17744,6 +17770,7 @@ mod tests {
     /// empty-target rejection below so the two discriminate.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_event_subscription_targeted_by_gpsi_pei_or_group_id_is_accepted() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
 
@@ -17805,6 +17832,7 @@ mod tests {
     /// lookup against real state — a SUPI cannot be converted into a GPSI.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_gpsi_subscription_resolves_to_the_known_ues_supi() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         // Distinct SUPI/GPSI pair: the resolution below is by value against the
         // process-global store.
@@ -20391,6 +20419,7 @@ mod tests {
     /// LMF's, and never through the PWS umbrella class.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_non_ue_nrppa_subscription_is_found_by_its_nf_id() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
         let resp = namf_request_handler(non_ue_n2_subscribe_request(json!({
@@ -20494,6 +20523,7 @@ mod tests {
     /// AMF serving an endpoint no conformant CBCF calls.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn non_ue_n2_info_subscribe_is_routed_at_the_spec_uri_and_returns_a_location() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
         clear_non_ue_n2_subscriptions();
@@ -20585,6 +20615,7 @@ mod tests {
     /// subscription that silently never fires.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn non_ue_n2_info_subscribe_rejects_half_pairs_and_unservable_classes() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
         clear_non_ue_n2_subscriptions();
@@ -20667,6 +20698,7 @@ mod tests {
     /// the `CONTEXT_NOT_FOUND` the per-UE unsubscribe uses.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn non_ue_n2_info_unsubscribe_removes_it_and_is_404_the_second_time() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
         clear_non_ue_n2_subscriptions();
@@ -20715,6 +20747,7 @@ mod tests {
     /// The umbrella `PWS` does answer for both.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_two_specific_pws_classes_do_not_answer_for_each_other() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
         clear_non_ue_n2_subscriptions();
@@ -20784,6 +20817,7 @@ mod tests {
     /// N2 information subscription" would needlessly tear down a live one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn n2_pws_sub_miss_ind_is_suppressed_once_a_pws_subscription_exists() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
         let _serial = super::pws_queue_test_lock().lock().await;
         amf_context_init(64, 1024, 4096);
@@ -21594,6 +21628,7 @@ mod tests {
     /// to learn that.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_subscription_round_trips_its_subs_change_callback_and_refuses_a_bad_uri() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _guard = crate::test_support::CONTEXT_GUARD.lock().await;
         amf_context_init(64, 1024, 4096);
         let supi = "imsi-001010000397800";
@@ -21658,6 +21693,10 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+#[path = "callback_uri_tests.rs"]
+mod callback_uri_tests;
+
 /// #1865: every AMF subscription (Namf_EventExposure, AMFStatusChange,
 /// N1N2MessageSubscribe, NonUeN2InfoSubscribe) is managed only by the consumer
 /// that created it. Every request goes through the real router.
@@ -21703,6 +21742,7 @@ mod subscription_owner_tests_1865 {
     /// dev lets them through.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_event_exposure_subscription_is_managed_by_its_creator_only_1865() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         amf_context_init(64, 1024, 4096);
         let create = SbiRequest::post("/namf-evts/v1/subscriptions")
             .with_json_body(&serde_json::json!({"subscription": {
@@ -21763,6 +21803,7 @@ mod subscription_owner_tests_1865 {
     /// matching intruder request answers 200/200/204.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_amf_status_subscription_is_managed_by_its_creator_only_1865() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         amf_context_init(64, 1024, 4096);
         let data = serde_json::json!({"amfStatusUri": "http://127.0.0.1:9/status-1865"});
         let create = SbiRequest::post("/namf-comm/v1/subscriptions")
@@ -21826,6 +21867,7 @@ mod subscription_owner_tests_1865 {
     /// intruder's Subscribe naming the owner's nfId removes the owner's one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_non_ue_n2_subscription_is_managed_by_its_creator_only_1865() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         amf_context_init(64, 1024, 4096);
         let data = serde_json::json!({
             "n2InformationClass": "PWS",

@@ -39,6 +39,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use nextgcore_sbi::callback::{CallbackUri, CallbackUriRefused};
 use nextgcore_sbi::owner_binding;
 use nextgcore_sbi::server::{send_bad_request, send_error, send_forbidden, send_not_found};
 use nextgcore_sbi::{SbiRequest, SbiResponse};
@@ -439,13 +440,18 @@ fn ok_json(status: u16, body: &Value) -> SbiResponse {
 /// The value is never echoed.
 fn notif_uri(v: Option<&Value>) -> Result<String, Refusal> {
     let s = v.ok_or_else(|| mandatory_missing("notifUri"))?;
-    s.as_str()
-        .filter(|s| {
-            s.bytes().all(|b| b.is_ascii_graphic())
-                && crate::notification_dispatcher::parse_notify_uri(s).is_some()
-        })
-        .map(str::to_string)
-        .ok_or_else(|| mandatory_incorrect("notifUri", "notifUri is not an absolute http(s) URI"))
+    let s = s.as_str().unwrap_or_default();
+    match CallbackUri::new(s) {
+        Ok(_) if s.bytes().all(|b| b.is_ascii_graphic()) => Ok(s.to_string()),
+        Err(CallbackUriRefused::NotHttps) => Err(mandatory_incorrect(
+            "notifUri",
+            "notifUri is not an https URI",
+        )),
+        _ => Err(mandatory_incorrect(
+            "notifUri",
+            "notifUri is not an absolute http(s) URI",
+        )),
+    }
 }
 
 fn corre_id(v: Option<&Value>, attr: &str) -> Result<Option<String>, Refusal> {
@@ -1265,12 +1271,12 @@ impl Client {
 
     /// Where `job`'s Notify goes, if its subscription is still at `job`'s
     /// generation.
-    fn target(&self, job: &RoundJob) -> Option<(String, u16, String)> {
+    fn target(&self, job: &RoundJob) -> Option<CallbackUri> {
         let subs = lock(&self.subs);
         let s = subs
             .get(&job.id)
             .filter(|s| s.generation == job.generation)?;
-        crate::notification_dispatcher::parse_notify_uri(&s.notif_uri)
+        CallbackUri::new(&s.notif_uri).ok()
     }
 
     async fn send_delay(&self, job: &RoundJob, cause: DelayCause, exp: Option<Duration>) {
@@ -1294,13 +1300,13 @@ impl Client {
             if attempt > 0 {
                 tokio::time::sleep(NOTIFY_BACKOFF[attempt - 1]).await;
             }
-            let Some((host, port, path)) = self.target(job) else {
+            let Some(to) = self.target(job) else {
                 return Err("the subscription moved on or is gone".to_string());
             };
-            let client = crate::notification_dispatcher::notify_client(&host, port);
+            let client = crate::notification_dispatcher::callback_client(&to);
             let post = client.notify_json(
                 nextgcore_sbi::callback::Callback::NNWDAF_ML_MODEL_TRAINING,
-                &path,
+                to.path(),
                 &body,
             );
             let budget = self.notify_budget;

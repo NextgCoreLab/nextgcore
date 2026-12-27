@@ -74,6 +74,7 @@ fn only_an_anlf_role_with_the_demo_on_runs_the_client() {
 /// ModelProvisionExt with it: the threshold is kept and echoed with `suppFeats`.
 #[test]
 fn the_subscription_body_negotiates_model_provision_ext_at_the_mtlf() {
+    nextgcore_sbi::test_support::use_dev_profile();
     let body = subscription_body("http://anlf:7777/cb", 70);
     let parsed = crate::ml_service::parse_ml_model_prov_subsc(&body).expect("parses");
     assert_eq!(parsed.ml_events, vec![AnalyticsId::NfLoad]);

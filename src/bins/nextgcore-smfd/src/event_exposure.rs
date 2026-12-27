@@ -48,6 +48,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+use nextgcore_sbi::callback::CallbackUri;
 use serde_json::Value;
 
 use crate::event_delivery;
@@ -536,6 +537,7 @@ pub fn parse_subscription(body: &Value, id: String) -> Result<EventSubscription,
         .filter(|s| !s.is_empty())
         .ok_or(ParseError::Missing("notifUri"))?
         .to_string();
+    CallbackUri::new(&notif_uri).map_err(|why| ParseError::Incorrect("notifUri", why.reason()))?;
     let event_subs = obj
         .get("eventSubs")
         .and_then(Value::as_array)
@@ -1088,43 +1090,24 @@ pub async fn post_notification(uri: &str, whom: &str, body: &Value, event: &str,
 
 /// POST `body` to `uri`: the status of the answer, or why there is none.
 pub(crate) async fn post(uri: &str, body: &str) -> Result<u16, String> {
-    let (host, port) = crate::policy::split_host_port(uri).ok_or_else(|| {
-        format!(
-            "unusable notification URI '{}'",
-            nextgcore_sbi::log_redact::redact_callback_uri(uri)
-        )
+    let to = CallbackUri::new(uri).map_err(|why| {
+        let uri = nextgcore_sbi::log_redact::redact_callback_uri(uri);
+        format!("unusable notification URI '{uri}': {why}")
     })?;
     let request = nextgcore_sbi::callback::Callback::NSMF_EVENT_EXPOSURE
-        .request(notify_path(uri))
+        .request(to.path())
         .with_body(
             body,
             nextgcore_sbi::constants::content_type::APPLICATION_JSON,
         );
     let client = nextgcore_sbi::client::SbiClient::new(
-        nextgcore_sbi::security::sbi_peer_client_config(&host, port)
+        to.client_config()
             .with_connect_timeout(std::time::Duration::from_secs(2))
             .with_request_timeout(std::time::Duration::from_secs(3)),
     );
     match client.send_request(request).await {
         Ok(resp) => Ok(resp.status),
         Err(e) => Err(e.to_string()),
-    }
-}
-
-/// The path component of a `notifUri`, defaulting to `/` when it names only an
-/// authority.
-///
-/// Split out because the consumer chooses this URI and a bare `http://host:port`
-/// is a legal `Uri` — POSTing to an empty path would produce a malformed request
-/// line rather than a failed delivery, which is much harder to diagnose.
-fn notify_path(uri: &str) -> String {
-    let without_scheme = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    match without_scheme.find('/') {
-        Some(at) => without_scheme[at..].to_string(),
-        None => "/".to_string(),
     }
 }
 
@@ -1146,6 +1129,7 @@ mod tests {
 
     #[test]
     fn the_three_required_members_are_enforced() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let sub = parse_subscription(&document(), "sub-1".into()).expect("parses");
         assert_eq!(sub.notif_id, "corr-1");
         assert_eq!(sub.events, vec!["PDU_SES_REL", "PDU_SES_EST"]);
@@ -1215,6 +1199,7 @@ mod tests {
     /// #2718, TS 29.508 Table 5.6.2.2-1: dnn, snssai and gpsi select the session too.
     #[test]
     fn dnn_slice_and_gpsi_select_the_session() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let hit = |target: Value, s: &EventSession<'_>| {
             aimed(target).expect("parses").matches("PDU_SES_REL", s)
         };
@@ -1275,6 +1260,7 @@ mod tests {
     /// #2718: a target that is absent, unusable or not supported is refused.
     #[test]
     fn a_target_that_cannot_be_served_is_refused() {
+        nextgcore_sbi::test_support::use_dev_profile();
         assert_eq!(aimed(serde_json::json!({})), Err(ParseError::NoTarget));
         assert_eq!(
             aimed(serde_json::json!({"anyUeInd": false})),
@@ -1322,6 +1308,7 @@ mod tests {
     /// #2718: a consumer that named its UE by GPSI is not told the SUPI.
     #[test]
     fn a_notification_names_the_ue_as_the_consumer_did() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let entry = |target: Value| {
             let sub = aimed(target).expect("parses");
             build_notification(&sub, "PDU_SES_REL", &session(SUPI, 5))["eventNotifs"][0].clone()
@@ -1346,6 +1333,7 @@ mod tests {
     /// consumer authorised for another.
     #[test]
     fn filters_scope_a_subscription_and_an_absent_filter_matches_anything() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let scoped = parse_subscription(&document(), "s".into()).expect("parses");
         assert!(scoped.matches("PDU_SES_REL", &session(SUPI, 5)));
         assert!(
@@ -1368,6 +1356,7 @@ mod tests {
 
     #[test]
     fn the_stored_document_is_echoed_with_sub_id_and_self() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = lock_store();
         clear_for_test();
         let sub = parse_subscription(&document(), "sub-echo".into()).expect("parses");
@@ -1400,6 +1389,7 @@ mod tests {
 
     #[test]
     fn a_put_to_an_unknown_id_does_not_create_one() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let _g = lock_store();
         clear_for_test();
         let sub = parse_subscription(&document(), "never-created".into()).expect("parses");
@@ -1412,6 +1402,7 @@ mod tests {
 
     #[test]
     fn the_notification_carries_both_required_members() {
+        nextgcore_sbi::test_support::use_dev_profile();
         let sub = parse_subscription(&document(), "s".into()).expect("parses");
         let notif = build_notification(&sub, "PDU_SES_REL", &session(SUPI, 5));
         assert_eq!(
@@ -1431,21 +1422,6 @@ mod tests {
                 .is_some_and(|t| t.contains('T')),
             "the timestamp must be an RFC 3339 DateTime, got {}",
             notifs[0]["timeStamp"]
-        );
-    }
-
-    #[test]
-    fn a_notif_uri_naming_only_an_authority_still_yields_a_usable_path() {
-        assert_eq!(
-            notify_path("http://127.0.0.1:8080/callbacks/smf"),
-            "/callbacks/smf"
-        );
-        assert_eq!(notify_path("https://nef.example.com/x"), "/x");
-        assert_eq!(
-            notify_path("http://127.0.0.1:8080"),
-            "/",
-            "a bare authority is a legal Uri, and POSTing to an empty path would be \
-             malformed rather than merely undelivered"
         );
     }
 }

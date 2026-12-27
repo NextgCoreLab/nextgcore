@@ -16,6 +16,20 @@ fn ue() -> AmfUe {
     ue
 }
 
+/// #3265: the AMF sends to `locationNotificationUri`, so that one has to be usable. What the
+/// LMF does with `hgmlcCallBackURI` is not for the AMF to say.
+#[test]
+#[ignore = "namf_server::callback_uri_tests runs it in production"]
+fn a_location_in_clear_is_refused_in_production_3265() {
+    let mut body = body();
+    body["locationNotificationUri"] = json!("https://gmlc/x");
+    assert!(status(&body).is_none());
+    body["locationNotificationUri"] = json!("http://gmlc/x");
+    let (status, problem) = status(&body).expect("refused");
+    assert_eq!(status, 400);
+    assert!(problem.contains("locationNotificationUri"), "{problem}");
+}
+
 fn status(body: &Value) -> Option<(u16, String)> {
     let refused = parse(&ue(), body).err()?;
     Some((refused.status, refused.http.content.unwrap_or_default()))

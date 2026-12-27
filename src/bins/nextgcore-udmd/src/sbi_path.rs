@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::context::{udm_self, NfProfileConfig};
+use nextgcore_sbi::callback::CallbackUri;
 use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Producer, Wanted};
@@ -1160,7 +1161,7 @@ fn parse_callback_uri(uri: &str) -> Option<(String, u16, String)> {
 
 /// Whether a notification can be sent to `uri`: an absolute http or https URI.
 pub(crate) fn is_callback_uri(uri: &str) -> bool {
-    parse_callback_uri(uri).is_some()
+    CallbackUri::new(uri).is_ok()
 }
 
 /// POST a notification body to an absolute `callbackReference` supplied by a
@@ -1178,15 +1179,11 @@ pub async fn udm_sbi_send_callback_notification(
     // A consumer's callback URI may carry its bearer token (the AMF's
     // dereg-notify, #789): errors, which are logged, name it redacted.
     let logged_uri = || nextgcore_sbi::log_redact::redact_last_segment(callback_uri);
-    let (host, port, path) = parse_callback_uri(callback_uri).ok_or_else(|| {
-        format!(
-            "callback reference is not an absolute URI: {}",
-            logged_uri()
-        )
-    })?;
-    let client = global_context().get_callback_client(&host, port).await;
+    let to = CallbackUri::new(callback_uri)
+        .map_err(|why| format!("the callback reference {} is {why}", logged_uri()))?;
+    let client = global_context().callback_client(&to);
     client
-        .notify_json(callback, &path, body)
+        .notify_json(callback, to.path(), body)
         .await
         .map_err(|e| format!("Notification POST to {} failed: {e}", logged_uri()))
 }
