@@ -27,6 +27,7 @@ pub mod congestion_loop;
 pub mod context;
 /// #1621 review B1: the operator setting `pcf.policy.emergency_dnns`.
 pub mod emergency_dnn;
+pub mod eth_flow; // #3545: the flows of an AF as the PCC rules have them
 pub mod event;
 pub mod event_queue; // #2868: reports of policy control events, sent by a task per subscription
 /// nextgsim#798: the geofence Session-AMBR policy (demo-only).

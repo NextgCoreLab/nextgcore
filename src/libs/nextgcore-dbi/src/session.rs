@@ -301,6 +301,8 @@ fn parse_pcc_rule(doc: &Document) -> NextgcorePccRule {
                     flow.description = Some(description.to_string());
                 }
 
+                flow.ethernet = crate::subscription::json_text(flow_doc, NEXTGCORE_ETHERNET_STRING);
+
                 pcc_rule.flow.push(flow);
                 pcc_rule.num_of_flow += 1;
             }

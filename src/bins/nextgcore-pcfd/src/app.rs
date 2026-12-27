@@ -5232,6 +5232,12 @@ fn parse_media_sub_component(v: &serde_json::Value) -> Option<MediaSubComponent>
                 .collect()
         })
         .unwrap_or_default();
+    // Checked when the request came ([`crate::eth_flow::check`]).
+    let eth_flows = obj
+        .get("ethfDescs")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().flat_map(crate::eth_flow::EthFlow::read).collect())
+        .unwrap_or_default();
     Some(MediaSubComponent {
         f_num,
         flow_usage: text("flowUsage")
@@ -5241,6 +5247,7 @@ fn parse_media_sub_component(v: &serde_json::Value) -> Option<MediaSubComponent>
         mar_bw_ul: text("marBwUl").map(str::to_string),
         mar_bw_dl: text("marBwDl").map(str::to_string),
         f_descs,
+        eth_flows,
     })
 }
 
@@ -5581,6 +5588,10 @@ pub async fn handle_app_session_create(request: &SbiRequest) -> SbiResponse {
 
     let ctx = pcf_self();
     let info = crate::af_service_info::of_create(req_root);
+    if let Err(why) = crate::eth_flow::check(&info, bound_sess.is_ethernet()) {
+        log::warn!("App session create refused: {why}");
+        return send_bad_request(&why, Some("INVALID_SERVICE_INFORMATION"));
+    }
     // #321: TSC management containers are recorded whether or not the request
     // carries media components. A TSCTSF time-synchronization authorisation has NO
     // medComponents at all (its AppSessionContext carries the containers and a UE
@@ -5862,6 +5873,8 @@ fn patch_app_session(
                 .any(|id| id == npcf_handler::af_rule_base_id(&r.pcc_rule_id))
         })
     })?;
+    let changed = crate::af_service_info::components_to_derive(&patched.info, &patched.touched);
+    crate::eth_flow::check(&changed, sess.is_ethernet())?;
     // #321: a PATCH carrying TSC containers reaches the SMF.
     let tsc = TSC_MEMBERS.iter().any(|m| req_root.get(m).is_some());
     if tsc {
@@ -6846,6 +6859,7 @@ mod tests {
                 flows: vec![nudr_handler::FlowDescription {
                     direction: nudr_handler::FlowDirection::Downlink,
                     description: "permit out ip from any to assigned".to_string(),
+                    ethernet: None,
                 }],
                 ..Default::default()
             }],
@@ -6902,6 +6916,7 @@ mod tests {
                 flows: vec![nudr_handler::FlowDescription {
                     direction: nudr_handler::FlowDirection::Downlink,
                     description: "permit out ip from any to assigned".to_string(),
+                    ethernet: None,
                 }],
                 ..Default::default()
             }],
@@ -15568,6 +15583,69 @@ mod tests {
             .collect();
         let expected = [("internet-n2", 1), ("internet-n4", 1)];
         assert_eq!(decided.into_iter().collect::<Vec<_>>(), expected);
+    }
+
+    /// #3545: a provisioned rule can have Ethernet flows. One that is wrong, or that is an IP flow
+    /// too, is left out.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // std test guard held across .await to serialize process-global state
+    async fn a_provisioned_rule_has_ethernet_flows_3545() {
+        use nextgcore_dbi::mongodb::bson::{doc, Bson};
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::test_support::init_context();
+        let supi = "imsi-001010000003545";
+        let rule = |flows: Vec<Bson>| doc! { "qos": { "index": 9 }, "flow": flows };
+        let uplink =
+            doc! { "ethType": "88F7", "fDir": "UPLINK", "sourceMacAddr": "0A-00-00-00-00-01" };
+        let rules = vec![
+            rule(vec![
+                doc! { "direction": 1, "ethernet": { "ethType": "88f7" } }.into(),
+                doc! { "ethernet": uplink }.into(),
+                doc! { "ethernet": r#"{"ethType":"8892","vlanTags":["0064"]}"# }.into(),
+                doc! { "ethernet": { "ethType": "IP" } }.into(),
+                doc! { "ethernet": "no JSON" }.into(),
+                doc! { "description": "permit out ip from any to assigned",
+                "ethernet": { "ethType": "88F7" } }
+                .into(),
+            ]),
+            rule(vec![doc! { "ethernet": { "fDir": "UPLINK" } }.into()]),
+        ];
+        nextgcore_dbi::test_store::provision_subscriber_document(
+            supi,
+            doc! {
+                "imsi": supi.trim_start_matches("imsi-"),
+                "slice": [{ "sst": 1, "session": [{ "name": "internet", "pcc_rule": rules }] }],
+            },
+        );
+        let create = make_request(
+            "POST",
+            "/npcf-smpolicycontrol/v1/sm-policies",
+            Some(full_create_body(supi, 5)),
+        );
+        let resp = pcf_sbi_request_handler(create).await;
+        assert_eq!(resp.status, 201);
+        let body = resp.http.content.expect("body");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let rules = body["pccRules"].as_object().expect("rules");
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        let mut flows = rules["internet-n1"]["flowInfos"].clone();
+        for flow in flows.as_array_mut().expect("flows") {
+            assert!(flow["packFiltId"].is_string());
+            flow.as_object_mut().unwrap().remove("packFiltId");
+        }
+        assert_eq!(
+            flows,
+            serde_json::json!([
+                { "ethFlowDescription": { "ethType": "88F7" }, "flowDirection": "DOWNLINK" },
+                { "ethFlowDescription": { "ethType": "88F7", "fDir": "DOWNLINK",
+                                          "destMacAddr": "0a-00-00-00-00-01" },
+                  "flowDirection": "UPLINK" },
+                { "ethFlowDescription": { "ethType": "8892", "vlanTags": ["0064"] },
+                  "flowDirection": "BIDIRECTIONAL" },
+            ])
+        );
     }
 
     /// #2853: a PDU session ID or an S-NSSAI that is out of range is refused, and not taken as

@@ -116,15 +116,13 @@ pub fn build_sm_policy_decision(
             .iter()
             .enumerate()
             .map(|(j, f)| {
-                serde_json::json!({
-                    "flowDescription": f.description,
-                    "flowDirection": match f.direction {
-                        nudr_handler::FlowDirection::Uplink => "UPLINK",
-                        nudr_handler::FlowDirection::Downlink => "DOWNLINK",
-                        _ => "BIDIRECTIONAL",
-                    },
-                    "packFiltId": format!("pf-{}-{}", rule.id, j),
-                })
+                npcf_handler::FlowInfo {
+                    flow_description: f.description.clone(),
+                    eth_flow_description: f.ethernet.clone(),
+                    flow_direction: f.direction.as_wire().to_string(),
+                    pack_filt_id: format!("pf-{}-{}", rule.id, j),
+                }
+                .to_json()
             })
             .collect();
 
