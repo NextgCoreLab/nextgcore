@@ -1007,7 +1007,7 @@ pub mod cbr_instance {
 
 /// A prefix with the interface identifier for the UE's link-local address, which the PAA has to
 /// have (TS 29.274 Table 7.2.2-1).
-fn with_ue_interface_id(prefix: Ipv6Addr) -> Ipv6Addr {
+pub(crate) fn with_ue_interface_id(prefix: Ipv6Addr) -> Ipv6Addr {
     let id = u64::from_be_bytes(crate::ndp::UE_INTERFACE_ID);
     Ipv6Addr::from_bits(prefix.to_bits() | u128::from(id))
 }

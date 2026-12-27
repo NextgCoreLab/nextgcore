@@ -617,39 +617,6 @@ async fn each_peer_gets_the_prefix_in_its_own_form_3052() {
     pcf.stop().await.ok();
 }
 
-/// The EPS side of the SMF has IPv4 alone: a session with IPv6 gets no EPS bearer ID, without
-/// which the AMF does not hand it over to EPS.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_with_ipv6_stays_in_5gs_2668() {
-    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
-    let _ambient = crate::context::AmbientRestore::new(&_state);
-    let _seeded = crate::context::SeededState::track();
-    let stand_in = stand_in::associated_upf().await;
-    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
-    smf_context_init(64, 256, 512);
-    eps_iwk::set_for_test(true);
-    let _config = Configured::new(POOLS, BOTH);
-    let _tunnel = tunnel_to(&stand_in.client, true).await;
-    let (amf, port, posts) = super::session_release::amf((200, "N1_N2_TRANSFER_INITIATED")).await;
-    for (psi, requested, asked) in [(5, IPV4, 1), (6, IPV4V6, 1), (7, IPV6, 1)] {
-        let mut request = create(
-            "imsi-001010000026696",
-            psi,
-            Some(requested),
-            "INITIAL_REQUEST",
-        );
-        let body = request.http.content.as_deref().unwrap();
-        let mut body: serde_json::Value = serde_json::from_str(body).unwrap();
-        body["smContextStatusUri"] = format!("http://127.0.0.1:{port}/status").into();
-        request.http.content = Some(body.to_string());
-        assert_eq!(handle_sm_context_create(&request).await.status, 201);
-        side_effects_settled().await;
-        let ebis = super::session_release::sent(&posts, "/assign-ebi").len();
-        assert_eq!(ebis, asked, "{requested}");
-    }
-    amf.stop().await.ok();
-}
-
 /// After a restart the solicitations of the sessions from the state file are answered.
 #[tokio::test]
 async fn a_restored_session_has_its_router_2668() {

@@ -3629,13 +3629,20 @@ pub(crate) mod stand_in {
     pub(crate) async fn client_with_silent_peer_as(
         identity: &crate::n4_identity::N4Identity,
     ) -> (Arc<PfcpClient>, UdpSocket) {
+        client_with_silent_peer_built(identity, |client| client).await
+    }
+
+    /// [`client_with_silent_peer_as`] whose client went through `build`, for its timers (#3700).
+    async fn client_with_silent_peer_built(
+        identity: &crate::n4_identity::N4Identity,
+        build: impl FnOnce(PfcpClient) -> PfcpClient,
+    ) -> (Arc<PfcpClient>, UdpSocket) {
         let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer_sock.local_addr().unwrap();
         let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client = Arc::new(
-            PfcpClient::new(Arc::new(local), peer_addr, identity.f_seid_ipv4)
-                .with_node_id(identity.node_id.clone()),
-        );
+        let client = PfcpClient::new(Arc::new(local), peer_addr, identity.f_seid_ipv4)
+            .with_node_id(identity.node_id.clone());
+        let client = Arc::new(build(client));
 
         // Pump incoming datagrams into the engine
         let c = client.clone();
@@ -3680,8 +3687,16 @@ pub(crate) mod stand_in {
         features: UpFunctionFeatures,
         identity: &crate::n4_identity::N4Identity,
     ) -> StandInUpf {
+        install_stand_in_upf_built(features, identity, |client| client).await
+    }
+
+    async fn install_stand_in_upf_built(
+        features: UpFunctionFeatures,
+        identity: &crate::n4_identity::N4Identity,
+        build: impl FnOnce(PfcpClient) -> PfcpClient,
+    ) -> StandInUpf {
         let n4_guard = N4_TEST_LOCK.lock().await;
-        let (client, upf_sock) = client_with_silent_peer_as(identity).await;
+        let (client, upf_sock) = client_with_silent_peer_built(identity, build).await;
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let modification_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
         let establishment_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3997,6 +4012,25 @@ pub(crate) mod stand_in {
     /// success path.
     pub(crate) async fn associated_upf() -> StandInUpf {
         let upf = install_stand_in_upf().await;
+        upf.client
+            .associate()
+            .await
+            .expect("the stand-in UPF must accept the association");
+        upf.clear_seen();
+        upf
+    }
+
+    /// [`associated_upf`], where an unanswered Session Establishment or Modification is given up
+    /// after `n1` times `t1` (#3700).
+    pub(crate) async fn associated_upf_timed(t1: Duration, n1: u32) -> StandInUpf {
+        let features = UpFunctionFeatures {
+            ftup: true,
+            ..Default::default()
+        };
+        let upf = install_stand_in_upf_built(features, &default_identity(), |client| {
+            client.with_establishment_timer_for_test(t1, n1)
+        })
+        .await;
         upf.client
             .associate()
             .await

@@ -1854,6 +1854,13 @@ impl Gtp2PdnConnectionIe {
         Some(bytes)
     }
 
+    /// The UE's IPv6 address, if the PDN connection has one (#3542, Table 7.3.6-2): its /64
+    /// prefix and the interface identifier that the network gave it.
+    pub fn ipv6_address(&self) -> Option<[u8; 16]> {
+        let ie = self.get_ie(Gtp2IeType::IpAddress as u8, 1)?;
+        ie.value.as_ref().try_into().ok()
+    }
+
     /// Every nested Bearer Context (Table 7.3.6-2, mandatory, `29274-j60.txt:20567`:
     /// *"Several IEs with this type and instance values may be included as necessary
     /// to represent a list of Bearers"*).
@@ -2573,6 +2580,25 @@ mod tests {
         for container in [&whole[..14], &value[..10], &more, &[109]] {
             assert!(Gtp2PdnConnectionIe::from_container(container).is_err());
         }
+    }
+
+    /// The two addresses of Table 7.3.6-2 differ in the instance. One of a wrong length is none.
+    #[test]
+    fn a_pdn_connection_has_an_address_of_each_ip_version_3542() {
+        let six = [0x20, 1, 0x0d, 0xb8, 0, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
+        let of = |instance, octets: &[u8]| {
+            let mut pdn = Gtp2PdnConnectionIe::new();
+            pdn.add_ie(Gtp2Ie::from_slice(
+                Gtp2IeType::IpAddress as u8,
+                instance,
+                octets,
+            ));
+            (pdn.ipv4_address(), pdn.ipv6_address())
+        };
+        assert_eq!(of(0, &[10, 0, 0, 2]), (Some([10, 0, 0, 2]), None));
+        assert_eq!(of(1, &six), (None, Some(six)));
+        assert_eq!(of(1, &six[..8]), (None, None));
+        assert_eq!(of(0, &six), (None, None));
     }
 
     /// The PDN Connection's mandatory members, read back through the accessors.

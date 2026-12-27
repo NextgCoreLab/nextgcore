@@ -24,7 +24,7 @@ const V4_ONLY: &str = "[]";
 const SGW_U: (u32, Ipv4Addr) = (0x3542, Ipv4Addr::LOCALHOST);
 
 /// An SGW-C, and the PGW-C it talks to.
-struct Sgw {
+pub(super) struct Sgw {
     pgw: Arc<S5S8Server>,
     socket: tokio::net::UdpSocket,
     sequence: std::cell::Cell<u32>,
@@ -40,7 +40,7 @@ struct Accepted {
 }
 
 impl Sgw {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let any = "127.0.0.1:0";
         Self {
             pgw: S5S8Server::open(any.parse().unwrap(), 1).await.unwrap(),
@@ -104,17 +104,22 @@ impl Sgw {
     }
 
     /// The downlink goes to another SGW-U, or to another endpoint of it.
-    async fn modify(&self, teid: u32, sgw_u: (u32, Ipv4Addr)) {
+    pub(super) async fn modify(&self, teid: u32, sgw_u: (u32, Ipv4Addr)) {
+        assert_eq!(self.asked_to_modify(teid, sgw_u).await, 16);
+    }
+
+    /// The cause of the answer to a Modify Bearer Request.
+    pub(super) async fn asked_to_modify(&self, teid: u32, sgw_u: (u32, Ipv4Addr)) -> u8 {
         let answer = self.ask(kind::MODIFY_BEARER_REQUEST, teid, |msg| {
             let mut bearer = Gtp2BearerContextIe::new();
             bearer.set_ebi(5);
             bearer.set_fteid(1, &Gtp2FTeidIe::new_ipv4(4, sgw_u.0, sgw_u.1.octets()));
             msg.add_bearer_context(0, &bearer);
         });
-        assert_eq!(cause(&answer.await), 16);
+        cause(&answer.await)
     }
 
-    async fn delete(&self, teid: u32) {
+    pub(super) async fn delete(&self, teid: u32) {
         let answer = self.ask(kind::DELETE_SESSION_REQUEST, teid, |msg| {
             msg.add_ie(Gtp2Ie::from_slice(Gtp2IeType::Ebi as u8, 0, &[5]));
         });
