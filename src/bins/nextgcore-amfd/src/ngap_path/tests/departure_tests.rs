@@ -152,14 +152,14 @@ impl Drop for Rig {
         let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
         ctx.served_tai = std::mem::take(&mut self.tais);
         ctx.inter_amf_handover = true;
-        ctx.derive_kamf_at_handover = false;
+        ctx.horizontal_derivation_at_handover = false;
     }
 }
 
 fn derive_kamf(on: bool) {
     let ctx = crate::context::amf_self();
     let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
-    ctx.derive_kamf_at_handover = on;
+    ctx.horizontal_derivation_at_handover = on;
 }
 
 fn hex(key: &[u8]) -> String {

@@ -48,11 +48,11 @@ pub(crate) enum NotPrepared {
     Unknown(String),
 }
 
-/// Whether `amf.security.derive_kamf_at_handover` is on.
+/// Whether `amf.security.horizontal_derivation_at_handover` is on.
 pub(crate) fn derives_kamf() -> bool {
     let ctx = amf_self();
     let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-    ctx.derive_kamf_at_handover
+    ctx.horizontal_derivation_at_handover
 }
 
 /// The keys that go with a UE (TS 33.501 §6.9.2.3.3). No `Debug`.

@@ -370,7 +370,7 @@ struct SecurityYaml {
     ciphering_order: Option<Vec<String>>,
     /// The horizontal K_AMF derivation of a handover to another AMF (TS 33.501 §6.9.2.3.3). Off
     /// when absent.
-    derive_kamf_at_handover: Option<bool>,
+    horizontal_derivation_at_handover: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1139,8 +1139,8 @@ impl AmfApp {
         ctx.allow_all_subscribed_nssai = amf_section.allow_all_subscribed_nssai.unwrap_or(false);
         ctx.inter_amf_handover = amf_section.inter_amf_handover.unwrap_or(true);
         let derive_kamf = amf_section.security.as_ref();
-        let derive_kamf = derive_kamf.and_then(|s| s.derive_kamf_at_handover);
-        ctx.derive_kamf_at_handover = derive_kamf.unwrap_or(false);
+        let derive_kamf = derive_kamf.and_then(|s| s.horizontal_derivation_at_handover);
+        ctx.horizontal_derivation_at_handover = derive_kamf.unwrap_or(false);
         ctx.default_dnn = default_dnns(amf_section.default_dnn.as_deref().unwrap_or_default())?;
         // #2033: the emergency S-NSSAI. SST 0 is no slice (TS 23.501 §5.15.2.2), refused
         // as `plmn_support` refuses it; unset is the default S-NSSAI.
@@ -2802,7 +2802,7 @@ mod tests {
             "nextgcore-amfd-2033-emergency-snssai.yaml",
             "amf:\n  amf_name: amf-2033\n  allow_all_subscribed_nssai: true\n  \
              inter_amf_handover: false\n  security:\n    \
-             derive_kamf_at_handover: true\n  emergency:\n    \
+             horizontal_derivation_at_handover: true\n  emergency:\n    \
              s_nssai: { sst: 1, sd: 8243 }\n  default_dnn:\n    \
              - { s_nssai: { sst: 2 }, dnn: ims }\n",
         );
