@@ -30,6 +30,17 @@ impl Data {
     }
 }
 
+/// Say in the `body` for a UDM that it gives again what the UDM may have lost (TS 23.527
+/// §6.7.2 step 6). `since`: when the UDM got it last, in UNIX seconds; `None` for a UE or a
+/// session that is active here.
+pub fn mark_as_restoration(body: &mut Value, since: Option<i64>) {
+    body["udrRestartInd"] = true.into();
+    if let Some(since) = since {
+        let since = crate::datetime::epoch_to_rfc3339_signed(since);
+        body["lastSynchronizationTime"] = since.into();
+    }
+}
+
 /// What an NF knows of a UE, or of one of its PDU sessions. `None` and an empty list: not
 /// known.
 ///

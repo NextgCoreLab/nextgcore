@@ -5746,16 +5746,8 @@ pub(crate) async fn restore_udm_uecm_registration(
     since: Option<i64>,
 ) -> SbiResult<()> {
     let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, guami, pei);
-    mark_as_restoration(&mut body, since);
+    nextgcore_sbi::data_loss::mark_as_restoration(&mut body, since);
     put_uecm_registration(udm, supi, &body).await
-}
-
-fn mark_as_restoration(body: &mut serde_json::Value, since: Option<i64>) {
-    body["udrRestartInd"] = true.into();
-    if let Some(since) = since {
-        let since = nextgcore_sbi::datetime::epoch_to_rfc3339_signed(since);
-        body["lastSynchronizationTime"] = since.into();
-    }
 }
 
 fn uecm_registration_body(
@@ -6055,7 +6047,7 @@ pub(crate) async fn restore_udm_sdm_subscription(
     since: Option<i64>,
 ) -> SbiResult<(String, Option<(String, u16)>)> {
     let mut body = sdm_subscription_body(supi, amf_instance_id, notify_token);
-    mark_as_restoration(&mut body, since);
+    nextgcore_sbi::data_loss::mark_as_restoration(&mut body, since);
     post_sdm_subscription(udm, supi, &body).await
 }
 

@@ -387,6 +387,25 @@ fn what_an_answer_means_3567() {
 }
 
 #[test]
+fn an_answer_is_read_3567() {
+    use crate::error::SbiError;
+    use crate::message::SbiResponse;
+    let of = |status, cause: &str| {
+        let answer = SbiResponse::with_status(status).with_header("Retry-After", "7");
+        let answer = answer.with_json_body(&json!({ "cause": cause }));
+        Outcome::of_answer(&Ok(answer.expect("JSON")))
+    };
+    assert_eq!(of(201, ""), Outcome::Done);
+    assert_eq!(of(404, "USER_NOT_FOUND"), Outcome::Refused);
+    assert_eq!(of(404, ""), Outcome::Failed);
+    assert_eq!(of(503, ""), Outcome::Busy(Some(secs(7))));
+    let none = Err(SbiError::NoProducer("none".to_string()));
+    assert_eq!(Outcome::of_answer(&none), Outcome::NoUdm);
+    let lost = Err(SbiError::ConnectionError("lost".to_string()));
+    assert_eq!(Outcome::of_answer(&lost), Outcome::Busy(None));
+}
+
+#[test]
 fn the_settings_are_checked_3567() {
     let pace = |v: serde_json::Value| -> Result<Pace, String> {
         let pace: Pace = serde_json::from_value(v).map_err(|e| e.to_string())?;

@@ -18,6 +18,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::time::Instant;
 
+use crate::error::{SbiError, SbiResult};
+use crate::message::SbiResponse;
+
 /// How fast a run is, as in the configuration of an NF. None of the defaults is measured.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -122,6 +125,25 @@ impl Outcome {
             // Also a 401, and a 403 for the access token: they are the same for every UE.
             _ => Self::Failed,
         }
+    }
+
+    /// Of the answer to a request.
+    pub fn of_answer(answer: &SbiResult<SbiResponse>) -> Self {
+        let answer = match answer {
+            Ok(answer) if answer.is_success() => return Self::Done,
+            Ok(answer) => answer,
+            Err(SbiError::NoProducer(_)) => return Self::NoUdm,
+            Err(_) => return Self::of_failure(None, None, None),
+        };
+        let content = answer.http.content.as_deref().unwrap_or_default();
+        let problem: serde_json::Value = serde_json::from_str(content).unwrap_or_default();
+        let retry_after = answer.http.get_header("Retry-After");
+        let retry_after = retry_after.and_then(|v| v.trim().parse().ok());
+        Self::of_failure(
+            Some(answer.status),
+            problem["cause"].as_str(),
+            retry_after.map(Duration::from_secs),
+        )
     }
 }
 
