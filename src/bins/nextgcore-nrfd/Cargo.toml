@@ -35,6 +35,8 @@ p256 = { workspace = true, features = ["ecdsa"] }
 
 [dev-dependencies]
 proptest.workspace = true
+# #3528: a UDR that requires access tokens, and the NRF that issues them.
+nextgcore-sbi = { workspace = true, features = ["test-support"] }
 # The capturing logger for log-content tests (#1026).
 nextgcore-core = { workspace = true, features = ["test-log"] }
 # Issue #393: build a real CA and a real leaf over a CCA signing key, so the x5c

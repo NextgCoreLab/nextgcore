@@ -10,7 +10,9 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::datetime::rfc3339_to_epoch_signed;
-use crate::subscriber::{list, Subscriber, MAX_RANGE_PATTERNS_PER_PROFILE};
+use crate::subscriber::{
+    list, only_numbers_for, Subscriber, GPSI_RANGES, MAX_RANGE_PATTERNS_PER_PROFILE, SUPI_RANGES,
+};
 
 /// `UdmDataToResynchronize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,17 +160,24 @@ impl DataLoss {
                 return false;
             }
         }
-        let is_at = |subscriber: Subscriber| subscriber.is_in(&self.body);
+        // Of a NAI or an External Identifier the NF does not know the number that ranges of
+        // numbers are about.
+        let is_at = |subscriber: Subscriber, id: &str, ranges| {
+            only_numbers_for(&self.body, id, ranges) || subscriber.is_in(&self.body)
+        };
         let gpsi_matches = |gpsi: &&str| {
-            is_at(Subscriber {
+            let subscriber = Subscriber {
                 gpsi: Some(gpsi),
                 ..Default::default()
-            })
+            };
+            is_at(subscriber, gpsi, GPSI_RANGES)
         };
-        is_at(Subscriber {
+        let subscriber = Subscriber {
             supi: Some(ue.supi),
             ..Default::default()
-        }) && (ue.gpsis.is_empty() || ue.gpsis.iter().any(gpsi_matches))
+        };
+        is_at(subscriber, ue.supi, SUPI_RANGES)
+            && (ue.gpsis.is_empty() || ue.gpsis.iter().any(gpsi_matches))
             && self.is_plmn_of(ue.supi)
             && self.names_one("sNssaiList", &ue.slices, |a, b| slice(a) == slice(b))
             && self.names_one("dnnList", &ue.dnns, |named, dnn| {

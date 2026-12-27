@@ -451,10 +451,11 @@ udm:
     group_id: "udm-group-1"
 ```
 
-- A range has `start` and `end`, digits only and both inclusive, or a `pattern` that has to match the whole identity with its prefix (`imsi-`, `nai-`, `msisdn-`). At most 64 patterns of 512 characters each. Look-around and back-references are not possible.
+- A range has `start` and `end`, digits only and both inclusive, or a `pattern` that has to match the whole identity with its prefix (`imsi-`, `nai-`, `msisdn-`, `extid-`). At most 64 patterns of 512 characters each. Look-around and back-references are not possible.
+- `start` and `end` name IMSIs or MSISDNs only. An NF whose ranges are all of this kind does not serve a NAI or an External Identifier, whatever digits it has (#3540). Give it a `pattern` for them, for example `"^nai-.+@example\\.org$"` in `supi_ranges` or `"^extid-.+@example\\.org$"` in `gpsi_ranges`.
 - `routing_indicators` have 1 to 4 digits each, and every digit counts: `0012` is not `12`.
 - Put the numbers in quotes. A number without them can be refused, and the start then fails.
-- What is left out is not restricted. With only a `group_id`, the NRF gives the NF for every subscriber: it does not know the subscribers of a group (#3528).
+- What is left out is not restricted. With a `group_id` and no `supi_ranges`, the subscribers of the group are served, and the same without `gpsi_ranges`: for a discovery that names a subscriber the NRF asks a UDR for its group ([NRF](nrf.md#the-group-of-a-subscriber), #3528). An NF that compares the profiles itself (below) does not know the groups and takes such an NF for every subscriber, so give the ranges as well, or let the SCP discover.
 - Give all instances with the same subscribers the same values.
 - An instance without the setting serves everybody. When only some instances have it, the NRF still gives the others for every subscriber.
 

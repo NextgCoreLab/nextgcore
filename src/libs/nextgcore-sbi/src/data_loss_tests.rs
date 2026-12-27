@@ -101,6 +101,25 @@ fn the_identifiers_apply_together_3567() {
         assert_eq!(affects(body.clone(), &ue()), known, "{body}");
         assert_eq!(affects(body.clone(), &nobody), unknown, "{body}");
     }
+    // #3540: an NF that selects a producer takes none of these for the UE.
+    let numbers =
+        json!({ "supiRanges": [elsewhere], "gpsiRanges": [{ "start": "1", "end": "2" }] });
+    for (supi, gpsi, affected) in [
+        (
+            "nai-001019999999999@example.com",
+            "extid-9@example.com",
+            true,
+        ),
+        ("nai-seven@example.com", "msisdn-9", false),
+        (SUPI, "extid-9@example.com", false),
+    ] {
+        let of = Affected {
+            supi,
+            gpsis: vec![gpsi],
+            ..Default::default()
+        };
+        assert_eq!(affects(numbers.clone(), &of), affected, "{supi} {gpsi}");
+    }
     let every_dnn = Affected {
         dnns: vec!["*"],
         ..ue()

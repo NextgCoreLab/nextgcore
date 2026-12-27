@@ -4181,7 +4181,7 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         .filter(|p| *p >= 1)
         .unwrap_or(1);
 
-    let query = DiscoveryQuery {
+    let mut query = DiscoveryQuery {
         target_nf_type,
         requester_nf_type,
         // style: form, explode: false => comma-separated list.
@@ -4205,6 +4205,8 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         supi: param("supi"),
         gpsi: param("gpsi"),
         routing_indicator: param("routing-indicator"),
+        supi_group: None,
+        gpsi_group: None,
         data_set: param("data-set").filter(|set| !set.is_empty()),
         // style: form, explode: false => comma-separated, as service-names.
         group_id_list: param("group-id-list")
@@ -4222,6 +4224,9 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
     };
 
     let mut all_matches = discover_profiles(&query);
+    if nextgcore_nrfd::subscriber_groups::add_to(&mut query, &all_matches).await {
+        all_matches = discover_profiles(&query);
+    }
     let total = all_matches.len();
     if let (0, Some(data_set)) = (total, &query.data_set) {
         let of_any_data = DiscoveryQuery {
@@ -7403,6 +7408,9 @@ mod discovery_access_tests;
 
 #[cfg(test)]
 mod discovery_area_tests;
+
+#[cfg(test)]
+mod group_discovery_tests;
 
 #[cfg(test)]
 mod via_tests;
