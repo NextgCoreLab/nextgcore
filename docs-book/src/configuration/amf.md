@@ -523,7 +523,7 @@ When a demo is active, amfd logs `WARN DEMO MODE ACTIVE: <key>=<mode>` and expor
 
 A new PDU session goes to an SMF that serves its S-NSSAI, DNN and TAI (TS 23.501 §6.3.2). The AMF reads this from the NF profile: `smfInfo` and `smfInfoList`, or, for an SMF without them, `sNssais` and `perPlmnSnssaiList`. An SMF whose profile has none of them serves every session. Among several, the priority of the profile decides, then that of the `SmfInfo`. When the AMF knows no such SMF it asks the NRF with `snssais`, `dnn` and `tai`.
 
-**Network slice instance (#3619).** When the NSSF gave NSI IDs for the S-NSSAI, they go before the priority. The AMF takes an SMF whose `nsiList` has one of them, else one without an `nsiList`, which serves any instance (TS 29.510 §6.1.6.2.2), and else one that lists only other instances. So a session is never refused for want of an instance. To bind the sessions to their instance, give each SMF an `nsiList`.
+**Network slice instance (#3619).** When the NSSF gave NSI IDs for the S-NSSAI, they go before the priority. The AMF takes an SMF whose `nsiList` has one of them, else one without an `nsiList`, which serves any instance (TS 29.510 §6.1.6.2.2), and else one that lists only other instances. So a session is never refused for want of an instance. To bind the sessions to their instance, give each SMF an `nsiList` ([`smf.nsi_list`](smf.md#network-slice-instances-smfnsi_list) of smfd).
 
 - The NRF is asked with `nsi-list` when the AMF knows no SMF for the session, or only ones that list other instances. That takes 2 s at most.
 - An NSI ID may have a comma, and `nsi-list` is separated by commas. For such an ID the NRF is asked without `nsi-list`, and the AMF compares the profiles itself.
