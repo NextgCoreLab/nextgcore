@@ -758,14 +758,8 @@ async fn complete_with_subscription(
     // The UE policy association is created after the Registration Accept
     // ([`NgapServer::create_ue_policy_association`], #91).
 
-    let admitted = Box::pin(select_slices(
-        &ue.amf_ue,
-        &supi,
-        &am_data.nssai,
-        until,
-        &mut done.slices,
-    ))
-    .await?;
+    let admitted =
+        select_slices(&ue.amf_ue, &supi, &am_data.nssai, until, &mut done.slices).await?;
 
     // The sessions of a UE that comes from another AMF, on the slices it has now.
     let allowed: Vec<SNssai> = done
