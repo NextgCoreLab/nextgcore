@@ -4171,6 +4171,7 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
         supi: param("supi"),
         gpsi: param("gpsi"),
         routing_indicator: param("routing-indicator"),
+        data_set: param("data-set").filter(|set| !set.is_empty()),
         // style: form, explode: false => comma-separated, as service-names.
         group_id_list: param("group-id-list")
             .map(|v| {
@@ -4188,6 +4189,19 @@ async fn handle_nf_discover(request: &SbiRequest) -> SbiResponse {
 
     let mut all_matches = discover_profiles(&query);
     let total = all_matches.len();
+    if let (0, Some(data_set)) = (total, &query.data_set) {
+        let of_any_data = DiscoveryQuery {
+            data_set: None,
+            ..query.clone()
+        };
+        let without = discover_profiles(&of_any_data).len();
+        if without > 0 {
+            log::warn!(
+                "none of the {without} matching {} instances has the data set {data_set:?}",
+                query.target_nf_type
+            );
+        }
+    }
     if total > page_size {
         // The same order for each page, whatever registers in between.
         all_matches.sort_by_cached_key(|p| p["nfInstanceId"].as_str().map(String::from));

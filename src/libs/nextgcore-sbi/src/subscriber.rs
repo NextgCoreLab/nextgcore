@@ -60,6 +60,24 @@ fn subscriber_info_name(profile: &Value) -> String {
     name
 }
 
+/// The subscription data of a UDR, a `DataSetId` (TS 29.510 Table 6.1.6.3.8-1).
+pub const SUBSCRIPTION_DATA: &str = "SUBSCRIPTION";
+/// The policy data of UEs, a `DataSetId`.
+pub const UE_POLICY_DATA: &str = "P_UE";
+
+/// Whether a UDR has the data set `wanted`, by `info`, one entry of its `udrInfo`: it names
+/// this one or the whole that this one is a part of. "If not provided, the UDR supports all
+/// data sets" (TS 29.510 Table 6.1.6.2.6-1).
+pub fn has_data_set(info: &Value, wanted: &str) -> bool {
+    let whole = match wanted.split_once('_') {
+        Some(("A", _)) => "APPLICATION",
+        Some(("P", _)) => "POLICY",
+        _ => wanted,
+    };
+    list(info, "supportedDataSets")
+        .is_none_or(|sets| sets.iter().any(|set| set == wanted || set == whole))
+}
+
 /// The attributes with the SUPI ranges, and those with the GPSI ranges. The CHF names
 /// its own differently (TS 29.510 Table 6.1.6.2.32-1).
 pub const SUPI_RANGES: [&str; 2] = ["supiRanges", "supiRangeList"];
@@ -134,6 +152,8 @@ pub struct Subscriber<'a> {
     pub gpsi: Option<&'a str>,
     /// The Routing Indicator of the SUCI (TS 23.003 §2.2B).
     pub routing_indicator: Option<&'a str>,
+    /// The `DataSetId` of what a UDR has to have of the subscriber ([`has_data_set`]).
+    pub data_set: Option<&'a str>,
 }
 
 impl<'a> Subscriber<'a> {
@@ -184,6 +204,7 @@ impl<'a> Subscriber<'a> {
     /// `wanted`, for the subscriber.
     pub fn add_to(&self, wanted: Wanted) -> Wanted {
         [
+            (Factor::DataSet, self.data_set),
             (Factor::RoutingIndicator, self.routing_indicator),
             (Factor::Supi, self.supi),
             (Factor::Gpsi, self.gpsi),
@@ -200,11 +221,13 @@ impl<'a> Subscriber<'a> {
         let owned = |v: Option<&str>| v.map(str::to_string);
         let (supi, gpsi) = (owned(self.supi), owned(self.gpsi));
         let routing_indicator = owned(self.routing_indicator);
+        let data_set = owned(self.data_set);
         Arc::new(move |nf| {
             let subscriber = Subscriber {
                 supi: supi.as_deref(),
                 gpsi: gpsi.as_deref(),
                 routing_indicator: routing_indicator.as_deref(),
+                data_set: data_set.as_deref(),
             };
             subscriber.is_served_at(nf)
         })
@@ -237,6 +260,9 @@ impl<'a> Subscriber<'a> {
         self.supi.is_none_or(|id| in_ranges(info, id, SUPI_RANGES))
             && self.gpsi.is_none_or(|id| in_ranges(info, id, GPSI_RANGES))
             && self.routing_indicator.is_none_or(routing_indicator)
+            && self
+                .data_set
+                .is_none_or(|wanted| has_data_set(info, wanted))
     }
 }
 
@@ -947,14 +973,76 @@ mod tests {
     }
 
     #[test]
+    fn a_udr_has_the_data_sets_that_it_names_or_all_3599() {
+        let served = |sets: Value, supi: &str, wanted: &str| {
+            let udr = json!({"nfType": "UDR", "udrInfo": {"supportedDataSets": sets,
+                "supiRanges": [{"start": "1", "end": "5"}]}});
+            let subscriber = Subscriber {
+                data_set: Some(wanted),
+                ..Subscriber::named(supi)
+            };
+            let mut nf = NfInstance::new("u1", NfType::Udr);
+            nf.subscriber_info = of_profile(&udr);
+            let served = subscriber.is_served_by(&udr);
+            assert_eq!(subscriber.is_served_at(&nf), served);
+            assert_eq!((subscriber.instances())(&nf), served);
+            served
+        };
+        for (sets, wanted, expected) in [
+            (json!(null), "P_UE", true),
+            (json!([]), "SUBSCRIPTION", true),
+            (json!(["P_UE"]), "P_UE", true),
+            (json!(["SUBSCRIPTION", "POLICY"]), "P_UE", true),
+            (json!(["APPLICATION"]), "A_ALIM", true),
+            (json!(["SUBSCRIPTION"]), "SUBSCRIPTION", true),
+            (json!(["SUBSCRIPTION"]), "P_UE", false),
+            (json!(["P_BDT", "APPLICATION"]), "P_UE", false),
+            (json!(["POLICY"]), "SUBSCRIPTION", false),
+            (json!(["POLICY"]), "A_ALIM", false),
+            // A part is not the whole.
+            (json!(["P_UE"]), "POLICY", false),
+        ] {
+            assert_eq!(
+                served(sets.clone(), "imsi-5", wanted),
+                expected,
+                "{sets} {wanted}"
+            );
+            assert!(!served(sets, "imsi-6", wanted), "of another subscriber");
+        }
+
+        // The data and the subscriber have to be in one entry. Without any it has everything.
+        let of_two = json!({"nfType": "UDR", "udrInfoList": {
+            "1": {"supiRanges": [{"start": "1", "end": "5"}], "supportedDataSets": ["POLICY"]},
+            "2": {"supiRanges": [{"start": "6", "end": "9"}], "supportedDataSets": ["SUBSCRIPTION"]}}});
+        for (supi, data_set, expected) in [
+            ("imsi-5", UE_POLICY_DATA, true),
+            ("imsi-6", UE_POLICY_DATA, false),
+            ("imsi-6", SUBSCRIPTION_DATA, true),
+        ] {
+            let subscriber = Subscriber {
+                data_set: Some(data_set),
+                ..Subscriber::named(supi)
+            };
+            assert_eq!(
+                subscriber.is_served_by(&of_two),
+                expected,
+                "{supi} {data_set}"
+            );
+            assert!(subscriber.is_served_by(&json!({"nfType": "UDR"})));
+        }
+    }
+
+    #[test]
     fn the_scp_is_told_the_subscriber_3511() {
         let wanted = || Wanted::new(NfType::Udm, crate::types::SbiServiceType::NudmUeau);
         let subscriber = Subscriber {
             supi: Some("imsi-1"),
             gpsi: Some("msisdn-2"),
             routing_indicator: Some("12"),
+            data_set: Some(UE_POLICY_DATA),
         };
         let expected = wanted()
+            .with(Factor::DataSet, "P_UE")
             .with(Factor::RoutingIndicator, "12")
             .with(Factor::Supi, "imsi-1")
             .with(Factor::Gpsi, "msisdn-2");

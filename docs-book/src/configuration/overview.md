@@ -475,6 +475,7 @@ Who compares the subscriber with these values:
 | nrf | what a discovery asks for | what the discovery names |
 
 - An NF compares the profiles that it has from the NRF, and puts no subscriber into its own discovery. With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the request names the subscriber to the SCP (`3gpp-Sbi-Discovery-supi`, `-gpsi`, `-routing-indicator`), and the SCP to the NRF.
+- A UDR that lists its data (`supportedDataSets`, TS 29.510) is chosen only for these: the PCF needs `POLICY` or `P_UE`, the UDM `SUBSCRIPTION`. One that lists none has everything; so has every udrd, which has no setting for it. A UDR without the data is as if the NRF had not listed it, and a warning names the data set when no other is left (#3599). The PCF then uses its local default, and the request of the UDM fails: `UDR_SBI_ADDR` is not used while the NRF lists UDRs. To the SCP the request names it in `3gpp-Sbi-Discovery-data-set`.
 - When no known instance serves the subscriber, the NF asks the NRF once more. The AMF, the AUSF, the NEF and the UDM do so at most once in 10 s while they know the same instances, so a new one can be found up to 10 s late. Then the request fails as without a producer. An address such as `UDM_SBI_ADDR` is not used then.
 - A request that does not reach its producer goes only to another one that serves the subscriber.
 

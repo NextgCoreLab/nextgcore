@@ -210,13 +210,7 @@ fn whose_application_data(udr: &NfInstance) -> Option<Whose> {
         .as_ref()
         .map(subscriber::subscriber_infos);
     let infos = infos.unwrap_or_default();
-    let has_it = |info: &&Value| {
-        let sets = subscriber::list(info, "supportedDataSets");
-        sets.is_none_or(|sets| {
-            sets.iter()
-                .any(|set| set == "APPLICATION" || set == "A_ALIM")
-        })
-    };
+    let has_it = |info: &&Value| subscriber::has_data_set(info, "A_ALIM");
     let with: Vec<&Value> = infos.iter().copied().filter(has_it).collect();
     if with.is_empty() && !infos.is_empty() {
         return None;
