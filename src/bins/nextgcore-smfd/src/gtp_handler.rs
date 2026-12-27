@@ -3201,6 +3201,7 @@ mod tests {
         let _seeded = crate::context::SeededState::track();
         let _upf = crate::pfcp_path::stand_in::associated_upf().await;
         crate::context::smf_context_init(64, 256, 512);
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let (udm, _, subscription, _) = crate::tests::subscription::udm_answering().await;
         *subscription.lock().unwrap() = crate::tests::subscription::configured(
             "*",
