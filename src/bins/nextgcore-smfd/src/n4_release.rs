@@ -613,16 +613,21 @@ pub fn sessions_lost(client: &PfcpClient, why: &str) {
 
 /// Hold the prefixes of the sessions `lost` with `client`'s UPF until [`associated_anew`]. Call
 /// it before they are released.
-pub fn keep_prefixes(client: &PfcpClient, lost: &std::collections::HashSet<String>) {
+pub fn keep_prefixes(client: &PfcpClient, lost: &crate::restoration::SessionScope) {
     let upf = client.recovery_time_stamp_key();
     let prefixes: Vec<(u64, Ipv6Addr)> = {
         let ctx = smf_self();
         let Ok(ctx) = ctx.read() else { return };
         let bindings = ctx.policy_bindings.read();
         let of = |r: &String| bindings.as_ref().ok()?.get(r)?.ue_ipv6;
-        lost.iter()
-            .filter_map(|r| Some((crate::smf_n4_seid_in(&ctx, r), of(r)?)))
-            .collect()
+        let in_5gs = lost.refs.iter();
+        let in_5gs = in_5gs.filter_map(|r| Some((crate::smf_n4_seid_in(&ctx, r), of(r)?)));
+        // #3542
+        let in_eps = lost.epc_sess_ids.iter().filter_map(|id| {
+            let sess = ctx.sess_find_by_id(*id)?;
+            Some((sess.smf_n4_seid, sess.address().v6?))
+        });
+        in_5gs.chain(in_eps).collect()
     };
     for (smf_seid, prefix) in &prefixes {
         let held = hold(SessionAddress {

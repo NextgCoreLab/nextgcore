@@ -492,3 +492,46 @@ async fn the_session_that_tries_a_upf_leaves_nothing_2668() {
     assert!(upf.probe().await);
     assert_eq!(upf.sessions(), 0);
 }
+
+/// RFC 4861 §6.2.4, §10: three advertisements at the start of a session, 3 to 16 s apart, and
+/// no more of them once the session has ended.
+#[tokio::test]
+async fn a_new_session_is_told_its_prefix_three_times_3542() {
+    let upf = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tunnel = tunnel(upf.local_addr().unwrap().port()).await;
+    let ends = tunnel.reserve().open(0x77, Ipv4Addr::LOCALHOST, router());
+    let mut buf = [0u8; 2048];
+    tunnel.advertise_first(ends, || Duration::ZERO).await;
+    for _ in 0..3 {
+        let len = upf.recv(&mut buf).await.unwrap();
+        assert_eq!(
+            buf[..len],
+            g_pdu(0x77, &ndp::router_advertisement(&router()))
+        );
+    }
+    assert!(upf.try_recv(&mut buf).is_err(), "a fourth");
+
+    // It ends before the second one. Another session has the TEID then.
+    let asked = std::cell::Cell::new(0);
+    let gap = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 2 {
+            let other = Ends {
+                upf_teid: 0x78,
+                ..ends
+            };
+            tunnel.close(ends.smf_teid);
+            tunnel.restore(other, router());
+        }
+        Duration::ZERO
+    };
+    tunnel.advertise_first(ends, gap).await;
+    assert_eq!(asked.get(), 2);
+    upf.recv(&mut buf).await.unwrap();
+    assert!(upf.try_recv(&mut buf).is_err(), "one after the end");
+
+    let gaps: Vec<_> = (0..500).map(|_| advertisement_gap()).collect();
+    let allowed = Duration::from_secs(3)..=Duration::from_secs(16);
+    assert!(gaps.iter().all(|gap| allowed.contains(gap)));
+    assert!(gaps.iter().max().unwrap().as_secs() > 9, "they differ");
+}

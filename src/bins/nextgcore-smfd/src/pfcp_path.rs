@@ -2508,12 +2508,12 @@ impl PfcpClient {
         // are alive; releasing them sent every UE in the pool a #39 and orphaned
         // their sessions on the healthy UPFs.
         let scope = self.session_scope();
+        // #2668, #3542: before the releases, which would let the prefixes go.
+        crate::n4_release::keep_prefixes(self, &scope);
         // #687: the EPC PDN connections on this PGW-U, which have no SM context. First,
         // so no fan-out deadline can cut them (#941 review M1).
         let epc_released =
             crate::restoration::release_epc_pdn_connections_in(reason, Some(&scope)).await;
-        // #2668: before the releases, which would let the prefixes go.
-        crate::n4_release::keep_prefixes(self, &scope.refs);
         let (notified, releases) =
             crate::restoration::begin_unrecoverable_release(reason, Some(&scope), deadline);
         {

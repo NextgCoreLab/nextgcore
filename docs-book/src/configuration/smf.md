@@ -633,7 +633,25 @@ The UE may ask for the missing one in a second session. The back-off timer holds
 - **The SMF's port** takes packets only on TEIDs it has given out, and only from the UPF of that session.
 - **A released prefix** rests for 10 minutes after the UPF has confirmed the deletion. No other UE gets it in that time, a restart with a state file included. A UPF that restarted, or whose association was lost, confirms nothing: the prefixes of its sessions are kept until its next association, and the 10 minutes start then. [When a UPF does not come back](#when-a-upf-does-not-come-back) holds for them too.
 - **State file.** The prefixes are in it. An earlier release of the SMF reads such a file but ignores the prefixes, those that rest or wait for a UPF included, and its next write drops them. After an upgrade that follows, a prefix can be given out again without its rest. Release the sessions with IPv6 before a downgrade.
-- **5GS only.** A session with IPv6 gets no EPS bearer identity and does not move to EPS.
+- **Between 5GS and EPS.** A session with IPv6 gets no EPS bearer identity and does not move to EPS. A PDN connection with IPv6 does not move to 5GS: the UE is not given the 5GS parameters for it.
+
+### IPv6 in EPS
+
+The same entries decide for a PDN connection on S5/S8 (#3542, TS 23.401 §5.3.1.1). An entry with an `s_nssai` does not count there. The subscription is not read for this: the MME checks the PDN type of the subscriber.
+
+| The UE asks for | Answer, with the cause of TS 29.274 §8.4 |
+|---|---|
+| a type that is allowed | that type |
+| IPv4v6, and one of the two is allowed | that one, cause 18 |
+| IPv4v6, and both are allowed but not together, or the MME does not set the Dual Address Bearer Flag | IPv4, cause 19: the UE may ask for a second connection with IPv6 |
+| IPv4v6, and there is no free prefix, no UPF that has shown its tunnel, or no free IPv4 address | the other one, cause 18 |
+| IPv4 or IPv6 alone, and it is not allowed; Non-IP; Ethernet | refused, cause 83 |
+| IPv4 or IPv6 alone, and no address of it is free | refused, cause 84 |
+| IPv6 alone, and no UPF has shown its tunnel | refused, cause 73 |
+
+- **Address.** As in 5GS the UE makes its own address in its /64. Its Router Solicitations are answered. The SMF is not told when the UE can be reached after an attach, so it also sends three Router Advertisements unasked, each 3 to 16 s after the one before, and one after a change of the downlink.
+- **Dedicated bearers** are for IPv4 only so far. A connection with IPv6 alone has its default bearer only, and with IPv4v6 all IPv6 packets use the default bearer.
+- **Restart of the SMF.** PDN connections do not outlive it, whatever their type. With a state file the next SMF deletes them at the UPF, and their addresses are free again after that, a prefix 10 minutes later. Without one the UPF deletes them with the new association, before it takes a new session, and their addresses and prefixes can be given out again at once.
 
 ## Ethernet sessions (`smf.ethernet`)
 

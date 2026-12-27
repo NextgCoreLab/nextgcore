@@ -1154,6 +1154,9 @@ pub struct SmfSess {
     pub ipv4_addr: Option<Ipv4Addr>,
     /// IPv6 prefix
     pub ipv6_prefix: Option<(u8, Ipv6Addr)>,
+    /// #3542: the tunnel to the UPF for the router's packets, of a session in EPS. One in 5GS
+    /// has it in its binding.
+    pub router: Option<crate::cp_tunnel::Ends>,
     /// Access Type
     pub an_type: AccessType,
     /// GTP RAT Type
@@ -1269,6 +1272,7 @@ impl SmfSess {
             session_qos: Qos::default(),
             ipv4_addr: None,
             ipv6_prefix: None,
+            router: None,
             an_type: AccessType::default(),
             gtp_rat_type: 0,
             sbi_rat_type: RatType::default(),
@@ -1330,6 +1334,13 @@ impl SmfSess {
     }
 
     /// Set IPv6 prefix
+    pub fn address(&self) -> SessionAddress {
+        SessionAddress {
+            v4: self.ipv4_addr,
+            v6: self.ipv6_prefix.map(|(_, prefix)| prefix),
+        }
+    }
+
     pub fn set_ipv6_prefix(&mut self, prefix_len: u8, addr: Ipv6Addr) {
         self.ipv6_prefix = Some((prefix_len, addr));
     }
@@ -2887,6 +2898,23 @@ impl SmfContext {
         // Ascending already (see `Ipv4Pools::allocated_addrs`), and as strings so
         // the file is readable by an operator diagnosing a double assignment.
         let ipv4_allocations = self.ipv4_pool.allocated_addrs();
+        let mut pending_n4_deletions = match self.is_global {
+            true => crate::n4_release::snapshot(),
+            false => Vec::new(),
+        };
+        let recorded: Vec<u64> = pending_n4_deletions.iter().map(|p| p.smf_seid).collect();
+        // One that moves to 5GS has an SM context already, which ends it.
+        let kept: std::collections::HashSet<u64> = pfcp_sessions
+            .keys()
+            .map(|r| {
+                let inherited = cp_n4_seids.get(r).copied();
+                inherited.unwrap_or_else(|| derive_cp_n4_seid(r))
+            })
+            .collect();
+        let in_eps = self.eps_sessions_to_delete().into_iter();
+        pending_n4_deletions.extend(
+            in_eps.filter(|p| !recorded.contains(&p.smf_seid) && !kept.contains(&p.smf_seid)),
+        );
 
         Snapshot {
             version: Self::SNAPSHOT_VERSION,
@@ -2905,11 +2933,7 @@ impl SmfContext {
                 .collect(),
             boot_epoch: self.boot_epoch.load(Ordering::SeqCst),
             pending_cleanups: crate::reconcile::snapshot(),
-            pending_n4_deletions: if self.is_global {
-                crate::n4_release::snapshot()
-            } else {
-                Vec::new()
-            },
+            pending_n4_deletions,
             // After the bindings: one that ends meanwhile is then in both, not in none.
             kept_charging: if self.is_global {
                 crate::usage_mon::kept()
@@ -2917,6 +2941,26 @@ impl SmfContext {
                 Vec::new()
             },
         }
+    }
+
+    /// #3542: the N4 sessions of the PDN connections in EPS, which end with this process. The
+    /// next one deletes them at their UPF, and gives no address of theirs out before that.
+    fn eps_sessions_to_delete(&self) -> Vec<crate::n4_release::Pending> {
+        let sessions = self.sess_find_all_by(|s| s.epc && s.upf_n4_seid != 0);
+        let upfs = read_through(&self.session_upfs, "session_upfs");
+        let pending = sessions.into_iter().filter_map(|s| {
+            let address = s.address();
+            Some(crate::n4_release::Pending {
+                smf_seid: s.smf_n4_seid,
+                upf_seids: vec![s.upf_n4_seid],
+                establishment: None,
+                upf: upfs.get(&s.smf_n4_seid)?.clone(),
+                address: address.v4,
+                prefix: address.v6,
+                away: false,
+            })
+        });
+        pending.collect()
     }
 
     /// Restore the three durable concerns.
@@ -4083,6 +4127,7 @@ impl SmfContext {
                 None => None,
             }
         };
+        crate::close_router(removed.as_ref().and_then(|s| s.router));
         // Issue #191: a released address that is not persisted stays held in the
         // snapshot forever, which leaks the pool across restarts.
         if removed.is_some() {
