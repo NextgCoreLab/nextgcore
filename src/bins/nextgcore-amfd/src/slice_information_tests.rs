@@ -305,6 +305,8 @@ fn the_instances_are_found_by_their_slice() {
     ];
     ue.slice_information = Some(SliceInformation::as_held(&ue).with_instances(&list));
     assert_eq!(instance_ids(&ue, &s(1)), ["a", "c"]);
+    assert_eq!(instance_nrfs(&ue, &s(1)), ["http://192.0.2.1"]);
+    assert_eq!(instance_nrfs(&ue, &s(2)), [""; 0]);
     // "ffffff" is no SD.
     let no_sd = SNssai {
         sst: 2,

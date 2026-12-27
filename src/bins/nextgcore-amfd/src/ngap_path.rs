@@ -17140,6 +17140,10 @@ impl NgapServer {
                 true => Vec::new(),
                 false => crate::slice_information::instance_ids(&state.amf_ue, &p.s_nssai),
             },
+            nrfs: match emergency {
+                true => Vec::new(),
+                false => crate::slice_information::instance_nrfs(&state.amf_ue, &p.s_nssai),
+            },
         };
         // The session is not in the context yet, so its DNN says nothing.
         let priority = crate::sbi_path::higher_priority(

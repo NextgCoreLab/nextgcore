@@ -301,6 +301,19 @@ pub fn nrf_client_config_for_uri(nrf_uri: &str) -> Option<SbiClientConfig> {
     ))
 }
 
+/// [`nrf_client_config`] for another NRF instance, at `uri`. `None` when the operator does not
+/// list it ([`crate::other_nrfs`]). Its certificate has to name the host of `uri`: the configured
+/// server name is the one of this NF's own NRF.
+pub fn other_nrf_client_config(uri: &str) -> Option<SbiClientConfig> {
+    let target = crate::client::parse_connect_target(uri).ok()?;
+    if !crate::other_nrfs::is_one(&target) {
+        return None;
+    }
+    let mut config = nrf_client_config(target.scheme, &target.host, target.port);
+    config.tls_server_name = None;
+    Some(config)
+}
+
 /// Log, once per call, how this NF will dial the NRF at `nrf_uri`. Called when
 /// an NRF URI is configured, so a broken setting shows at startup rather than as
 /// a handshake failure on the first registration.

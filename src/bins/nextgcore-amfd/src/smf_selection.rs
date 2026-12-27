@@ -2,8 +2,14 @@
 //! §5.6.1, TS 23.502 §4.3.2.2.1 step 2, TS 24.501 §5.4.5.2.3 and §5.4.5.3.1), and the SMF for
 //! it, from what the discovered SMFs say they serve (TS 23.501 §6.3.2, #2813).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::context::{global_context, NfInstance};
 use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
+use nextgcore_sbi::log_redact::target_origin;
 use nextgcore_sbi::types::{NfType, SbiServiceType};
 use nextgcore_sbi::uri_encode::encode_query_value;
 use serde_json::{json, Map, Value};
@@ -122,6 +128,8 @@ pub struct SessionToServe {
     /// The IDs of the network slice instances that the NSSF selected for the slice (#3619). An
     /// SMF of one of them is preferred, and any other will do.
     pub instances: Vec<String>,
+    /// The URIs of the NRFs that the NSSF named for these instances.
+    pub nrfs: Vec<String>,
 }
 
 /// The SMF for a new PDU session.
@@ -341,34 +349,117 @@ fn states_no_smf_info(smf: &NfInstance) -> bool {
 /// How an SMF fits the network slice instance of a session, the best one first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum InstanceFit {
-    /// Its profile lists the instance.
-    Listed,
+    /// Its profile lists the instance, or it lists none and comes from the NRF that the NSSF
+    /// named for the instance.
+    Own,
     /// Its profile lists none: "the NF can serve any NSI" (TS 29.510 §6.1.6.2.2, `nsiList`). Also
     /// when no instance is known for the session.
     Any,
-    /// Its profile lists other ones only.
+    /// Its profile lists other ones only, or it lists none and comes from an NRF that was named
+    /// for another instance.
     Other,
 }
 
-fn instance_fit(of: Option<&Value>, session: &SessionToServe) -> InstanceFit {
+/// Which NRF gave an SMF.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GivenBy {
+    /// The one of this AMF.
+    OwnNrf,
+    /// One that the NSSF named for the session.
+    NamedNrf,
+    /// One that it named for another session only.
+    OtherNrf,
+}
+
+fn instance_fit(of: Option<&Value>, session: &SessionToServe, given_by: GivenBy) -> InstanceFit {
     let listed = of.and_then(|of| list(of, "nsiList"));
     match listed {
         Some(listed) if !session.instances.is_empty() => {
             let has = |id: &String| listed.iter().any(|l| l.as_str() == Some(id.as_str()));
             match session.instances.iter().any(has) {
-                true => InstanceFit::Listed,
+                true => InstanceFit::Own,
                 false => InstanceFit::Other,
             }
         }
-        _ => InstanceFit::Any,
+        _ => match given_by {
+            GivenBy::OwnNrf => InstanceFit::Any,
+            GivenBy::NamedNrf => InstanceFit::Own,
+            GivenBy::OtherNrf => InstanceFit::Other,
+        },
     }
+}
+
+/// An NRF that the NSSF named for an instance, and that this AMF may ask.
+struct NamedNrf {
+    /// Of its URI.
+    origin: String,
+    client: SbiClient,
+}
+
+/// What the other NRFs answered, for the process.
+#[derive(Default)]
+struct Asked {
+    /// The IDs of the SMFs that each NRF gave, by its origin.
+    found: HashMap<String, HashSet<String>>,
+    /// The NRFs that failed, and the questions that had no use, with the time from which they
+    /// are asked again.
+    paused: HashMap<String, Instant>,
+}
+
+static ASKED: LazyLock<Mutex<Asked>> = LazyLock::new(Mutex::default);
+
+impl Asked {
+    /// Which NRF gave the SMF `id`, for a session whose instance is at `named`.
+    fn given_by(&self, named: &[String], id: &str) -> GivenBy {
+        let mut given_by = GivenBy::OwnNrf;
+        for (nrf, found) in &self.found {
+            if found.contains(id) {
+                if named.contains(nrf) {
+                    return GivenBy::NamedNrf;
+                }
+                given_by = GivenBy::OtherNrf;
+            }
+        }
+        given_by
+    }
+
+    fn get() -> MutexGuard<'static, Self> {
+        ASKED.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pause(&mut self, what: String) {
+        let now = Instant::now();
+        self.paused.retain(|_, until| *until > now);
+        // A question has the TAI and the DNN of the UE in it.
+        if self.paused.len() < MAX_PAUSED {
+            self.paused.insert(what, now + INSTANCE_PAUSE);
+        }
+    }
+
+    fn is_paused(&self, what: &str) -> bool {
+        self.paused
+            .get(what)
+            .is_some_and(|until| *until > Instant::now())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn forget_what_was_asked() {
+    *Asked::get() = Asked::default();
 }
 
 const SERVICE: SbiServiceType = SbiServiceType::NsmfPdusession;
 
 /// How long the NRF is asked for an SMF of the network slice instance. The session goes on
 /// without one.
-const INSTANCE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const INSTANCE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long an NRF that failed, or had no SMF of the instance, is not asked for it again while
+/// another SMF serves the session.
+const INSTANCE_PAUSE: Duration = Duration::from_secs(30);
+
+/// The most pauses at a time. Past them a question is asked each time.
+const MAX_PAUSED: usize = 1024;
 
 /// The first of `known`, which are in the order to take them, that serves `session`. One of its
 /// network slice instance goes before the others. Then the
@@ -381,12 +472,14 @@ fn best(
     emergency: bool,
 ) -> Option<((String, u16), InstanceFit)> {
     let ctx = global_context();
+    let asked = Asked::get();
     let ranked = known.iter().filter_map(|smf| {
         let of_service = smf.find_service(SERVICE).and_then(|s| s.priority);
         let priority = of_service.unwrap_or(smf.priority);
         let of_info = serving_priority(smf.smf_info.as_ref(), session, u64::from(priority))?;
         let unstated = emergency && states_no_smf_info(smf);
-        let fit = instance_fit(smf.smf_info.as_ref(), session);
+        let given_by = asked.given_by(&session.nrfs, &smf.id);
+        let fit = instance_fit(smf.smf_info.as_ref(), session, given_by);
         let rank = (
             ctx.instance_held_down(smf),
             unstated,
@@ -440,6 +533,8 @@ fn nsi_list(session: &SessionToServe) -> Option<(&'static str, String)> {
 ///
 /// One of the network slice instance of the session goes first (#3619). When all the known ones
 /// list other instances, the NRF is asked for one, and without it the session goes to one of them.
+/// When the NSSF named another NRF for the instance, that one is asked first (TS 23.502
+/// §4.3.2.2.3.2 step 3), if the operator lists it.
 ///
 /// When SMFs are known and none serves it, that is [`SbiError::NoSmfServes`], or
 /// [`SbiError::NfInstanceNotFound`] when the NRF did not answer. An emergency
@@ -447,7 +542,7 @@ fn nsi_list(session: &SessionToServe) -> Option<(&'static str, String)> {
 /// When none is known at all it is the configured SMF.
 ///
 /// When the SCP does the discovery, it is one that the SCP finds, and none of this applies.
-pub async fn select(session: SessionToServe, emergency: bool) -> SbiResult<SelectedSmf> {
+pub async fn select(mut session: SessionToServe, emergency: bool) -> SbiResult<SelectedSmf> {
     if let Some(wanted) = sbi_path::wanted_from_the_scp(NfType::Smf, SERVICE) {
         // The UE names the DNN. One that no header can have is none (TS 23.003 §9.1), and to
         // send it again would not help.
@@ -457,23 +552,29 @@ pub async fn select(session: SessionToServe, emergency: bool) -> SbiResult<Selec
         }
         return Ok(SelectedSmf::found_by_the_scp(&wanted, &session, emergency));
     }
+    let named = named_nrfs(&session).await;
+    session.nrfs = named.iter().map(|nrf| nrf.origin.clone()).collect();
     let mut known = known_smfs().await;
     let mut found = best(&known, &session, emergency);
     let mut nrf_failed = false;
-    let by_instance = nsi_list(&session);
-    let of_another = matches!(found, Some((_, InstanceFit::Other)));
-    if of_another || (found.is_none() && by_instance.is_some()) {
-        let asked = ask_nrf(&session, by_instance);
-        let asked = tokio::time::timeout(INSTANCE_WAIT, asked).await;
-        if let Err(e) = asked.unwrap_or_else(|_| Err("no answer in time".to_string())) {
-            log::warn!("The NRF was asked for an SMF of a network slice instance: {e}");
+    for nrf in &named {
+        if matches!(found, Some((_, InstanceFit::Own))) {
+            break;
         }
+        nrf_failed |= !ask_for_the_instance(&session, Some(nrf), found.is_some()).await;
+        known = known_smfs().await;
+        found = best(&known, &session, emergency);
+    }
+    let of_another = matches!(found, Some((_, InstanceFit::Other)));
+    if of_another || (found.is_none() && nsi_list(&session).is_some()) {
+        // When this fails and there is no SMF, the NRF is asked once more.
+        ask_for_the_instance(&session, None, of_another).await;
         known = known_smfs().await;
         found = best(&known, &session, emergency);
     }
     if found.is_none() {
-        let asked = ask_nrf(&session, None).await;
-        nrf_failed = asked
+        let asked = ask_nrf(&session).await;
+        nrf_failed |= asked
             .inspect_err(|e| log::warn!("The NRF was asked for an SMF: {e}"))
             .is_err();
         known = known_smfs().await;
@@ -521,7 +622,7 @@ pub async fn select(session: SessionToServe, emergency: bool) -> SbiResult<Selec
         ..session
     };
     if named_dnn && best(&known, &any_dnn, false).is_none() {
-        if let Err(e) = ask_nrf(&any_dnn, None).await {
+        if let Err(e) = ask_nrf(&any_dnn).await {
             log::warn!("The NRF was asked for an SMF of the slice: {e}");
         }
         known = known_smfs().await;
@@ -537,35 +638,109 @@ async fn known_smfs() -> Vec<NfInstance> {
 
 /// Say how the selected SMF fits the network slice instance of `session`.
 fn log_instance(session: &SessionToServe, fit: InstanceFit) {
-    if session.instances.is_empty() {
+    if session.instances.is_empty() && session.nrfs.is_empty() {
         return;
     }
     let slice = crate::slice_selection::shown(std::slice::from_ref(&session.s_nssai));
-    let ids = &session.instances;
+    let ids = match session.instances.is_empty() {
+        true => format!("at {:?}", session.nrfs),
+        false => format!("{:?}", session.instances),
+    };
     match fit {
-        InstanceFit::Listed => {
-            log::info!("PDU session on {slice}: the SMF is one of network slice instance {ids:?}")
+        InstanceFit::Own => {
+            log::info!("PDU session on {slice}: the SMF is one of network slice instance {ids}")
         }
         InstanceFit::Any => log::info!(
-            "PDU session on {slice}: the SMF lists no network slice instance, so it serves {ids:?} \
+            "PDU session on {slice}: the SMF lists no network slice instance, so it serves {ids} \
              too"
         ),
         InstanceFit::Other => log::warn!(
-            "PDU session on {slice}: no SMF of network slice instance {ids:?} is known or can be \
+            "PDU session on {slice}: no SMF of network slice instance {ids} is known or can be \
              reached, so it goes to one of another instance"
         ),
     }
 }
 
-/// Ask the NRF for the SMFs that serve `session`, with one more parameter. They are then known.
-async fn ask_nrf(
+/// The NRFs that the NSSF named for the instance of `session`, except this AMF's own one, which
+/// is asked in any case. Only ones that the operator lists: an address is no NRF because an
+/// answer says so.
+async fn named_nrfs(session: &SessionToServe) -> Vec<NamedNrf> {
+    let mut named: Vec<NamedNrf> = Vec::new();
+    if session.nrfs.is_empty() {
+        return named;
+    }
+    let own = global_context().get_nrf_uri().await;
+    let own = own.as_deref().map(target_origin);
+    for uri in &session.nrfs {
+        let origin = target_origin(uri);
+        if own.as_ref() == Some(&origin) || named.iter().any(|nrf| nrf.origin == origin) {
+            continue;
+        }
+        let Some(config) = nextgcore_sbi::nrf_tls::other_nrf_client_config(uri) else {
+            log::info!(
+                "The NRF {origin} of a network slice instance is not asked: it is not in {}",
+                nextgcore_sbi::other_nrfs::OTHER_NRFS_ENV
+            );
+            continue;
+        };
+        let config = config.with_max_response_body(sbi_path::MAX_NRF_RESPONSE_BODY);
+        named.push(NamedNrf {
+            origin,
+            client: SbiClient::new(config),
+        });
+    }
+    named
+}
+
+const PDU_SESSION: &str = sbi_path::service_name::NSMF_PDUSESSION;
+
+/// Ask the `other` NRF, or the one of this AMF, for the SMFs of the instance of `session`. They
+/// are then known. `has_another`: an SMF serves the session already, so nothing is asked in a
+/// pause. False when there was no answer.
+async fn ask_for_the_instance(
     session: &SessionToServe,
-    more: Option<(&'static str, String)>,
-) -> Result<(), String> {
-    let service = sbi_path::service_name::NSMF_PDUSESSION;
+    other: Option<&NamedNrf>,
+    has_another: bool,
+) -> bool {
+    let nrf = other.map_or("of this AMF", |other| other.origin.as_str());
     let mut query = nrf_query(session);
-    query.extend(more);
-    sbi_path::amf_nrf_discover_qualified("SMF", service, &query).await
+    query.extend(nsi_list(session));
+    let question = format!("{nrf} {query:?}");
+    if has_another {
+        let asked = Asked::get();
+        if asked.is_paused(nrf) || asked.is_paused(&question) {
+            return true;
+        }
+    }
+    let asked = async {
+        let Some(other) = other else {
+            return sbi_path::amf_nrf_discover_qualified("SMF", PDU_SESSION, &query).await;
+        };
+        let found = sbi_path::amf_nrf_discover_with(&other.client, "SMF", PDU_SESSION, &query);
+        let found = found.await?;
+        let known: HashSet<String> = known_smfs().await.into_iter().map(|smf| smf.id).collect();
+        let mut asked = Asked::get();
+        let of_it = asked.found.entry(other.origin.clone()).or_default();
+        of_it.extend(found);
+        of_it.retain(|id| known.contains(id));
+        Ok(())
+    };
+    let answer = tokio::time::timeout(INSTANCE_WAIT, asked).await;
+    if let Err(e) = answer.unwrap_or_else(|_| Err("no answer in time".to_string())) {
+        log::warn!("The NRF {nrf} was asked for an SMF of a network slice instance: {e}");
+        Asked::get().pause(nrf.to_string());
+        return false;
+    }
+    let found = best(&known_smfs().await, session, false);
+    if !matches!(found, Some((_, InstanceFit::Own))) {
+        Asked::get().pause(question);
+    }
+    true
+}
+
+/// Ask the NRF for the SMFs that serve `session`. They are then known.
+async fn ask_nrf(session: &SessionToServe) -> Result<(), String> {
+    sbi_path::amf_nrf_discover_qualified("SMF", PDU_SESSION, &nrf_query(session)).await
 }
 
 #[cfg(test)]
@@ -597,6 +772,7 @@ mod tests {
             },
             non_3gpp,
             instances: Vec::new(),
+            nrfs: Vec::new(),
         }
     }
 
@@ -763,6 +939,7 @@ mod tests {
             },
             non_3gpp: false,
             instances: Vec::new(),
+            nrfs: Vec::new(),
         };
         serving_priority(of_profile(&profile).as_ref(), &session, of_smf)
     }
@@ -771,7 +948,7 @@ mod tests {
     /// of the session. Without one the SMF serves any.
     #[test]
     fn an_smf_fits_the_instances_that_its_profile_lists() {
-        use InstanceFit::{Any, Listed, Other};
+        use InstanceFit::{Any, Other, Own as Listed};
         let mut session = of_a_ue(None, false);
         for (of, wanted, fit) in [
             (json!({ "nsiList": ["a", "b"] }), &["b"][..], Listed),
@@ -792,13 +969,26 @@ mod tests {
             profile["nfType"] = json!("SMF");
             let of = of_profile(&profile);
             assert_eq!(
-                instance_fit(of.as_ref(), &session),
+                instance_fit(of.as_ref(), &session, GivenBy::OwnNrf),
                 fit,
                 "{profile} {wanted:?}"
             );
         }
         session.instances = vec!["a".to_string()];
-        assert_eq!(instance_fit(None, &session), Any);
+        assert_eq!(instance_fit(None, &session, GivenBy::OwnNrf), Any);
+        // From the NRF of the instance: only an `nsiList` without it says otherwise.
+        assert_eq!(instance_fit(None, &session, GivenBy::NamedNrf), Listed);
+        assert_eq!(instance_fit(None, &session, GivenBy::OtherNrf), Other);
+        let other = json!({ "nsiList": ["b"] });
+        assert_eq!(
+            instance_fit(Some(&other), &session, GivenBy::NamedNrf),
+            Other
+        );
+        session.instances.clear();
+        assert_eq!(
+            instance_fit(Some(&other), &session, GivenBy::NamedNrf),
+            Listed
+        );
     }
 
     /// #3619: the parameter for the NRF, which splits it at the commas.
@@ -816,6 +1006,22 @@ mod tests {
             let wanted = wanted.map(|v| ("nsi-list", v.to_string()));
             assert_eq!(nsi_list(&session), wanted, "{ids:?}");
         }
+    }
+
+    /// #3619: a pause is for one question or one NRF, and ends. There is room for many, and
+    /// without room there is no pause.
+    #[test]
+    fn a_pause_ends_and_there_are_not_too_many() {
+        let mut asked = Asked::default();
+        asked.pause("a".to_string());
+        assert!(asked.is_paused("a") && !asked.is_paused("b"));
+        asked.paused.insert("a".to_string(), Instant::now());
+        assert!(!asked.is_paused("a"));
+        for n in 0..MAX_PAUSED + 10 {
+            asked.pause(n.to_string());
+        }
+        assert_eq!(asked.paused.len(), MAX_PAUSED);
+        assert!(asked.is_paused("0") && !asked.is_paused("a"));
     }
 
     /// TS 29.510 §6.1.6.2.12, §6.1.6.2.29: what is absent is no limit.
