@@ -25,7 +25,9 @@ use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::constants::custom_header::MAX_RSP_TIME;
 use nextgcore_sbi::error::SbiError;
 use nextgcore_sbi::log_redact::target_origin;
-use nextgcore_sbi::message::{SbiRequest as HttpRequest, SbiResponse as HttpResponse};
+use nextgcore_sbi::message::{
+    InvalidParam, ProblemDetails, SbiRequest as HttpRequest, SbiResponse as HttpResponse,
+};
 use nextgcore_sbi::revocation::Revocation;
 use nextgcore_sbi::security::{SbiProfile, TlsPaths};
 use nextgcore_sbi::server::{
@@ -37,6 +39,7 @@ use crate::client_pool::{self, Key};
 use crate::context::{
     normalized_sepp_fqdn, sepp_self, PlmnId, SecurityCapability, SeppNode, StoreRefusal,
 };
+use crate::enc_block_index;
 use crate::indirect::{self, NoPeer};
 use crate::intermediary::ApiCall;
 use crate::jose::{json_error, JoseError};
@@ -1208,6 +1211,8 @@ fn refuse_wrapped_request(message: &serde_json::Value, request: &HttpRequest) ->
 /// An unknown `n32fContextId` is 404 rather than a silent success — the peer
 /// asked us to destroy keys, and letting it believe we did when we never held
 /// them is exactly the wrong answer for a border function.
+///
+/// The answer has the id that the peer gave the context (#2957).
 fn handle_n32f_terminate(body: &str, request: &HttpRequest) -> HttpResponse {
     let json: serde_json::Value = match serde_json::from_str(body) {
         Ok(v) => v,
@@ -1272,6 +1277,10 @@ fn handle_n32f_terminate(body: &str, request: &HttpRequest) -> HttpResponse {
         );
     };
 
+    let peer_context_id = node
+        .context_with_id(context_id)
+        .map(|security| security.peer_context_id.clone());
+
     // The keys go, and with them the SEQ counters and replay windows (#2087). A
     // context that another exchange replaced meanwhile is gone already.
     if let Ok(context) = ctx.read() {
@@ -1281,7 +1290,7 @@ fn handle_n32f_terminate(body: &str, request: &HttpRequest) -> HttpResponse {
     log::info!("N32-f context {context_id} terminated: context and keys deleted");
 
     HttpResponse::ok()
-        .with_json_body(&serde_json::json!({ "n32fContextId": context_id }))
+        .with_json_body(&serde_json::json!({ "n32fContextId": peer_context_id }))
         .unwrap_or_else(|_| HttpResponse::internal_error())
 }
 
@@ -3444,6 +3453,22 @@ fn write_telescopic_names(answer: &mut HttpResponse, peer: u64) {
     }
 }
 
+/// The answer to a request with `encBlockIndex` in it (TS 29.500 §6.10.8.2).
+fn refuse_enc_block_index(param: String, own_fqdn: Option<&str>) -> HttpResponse {
+    let mut problem = ProblemDetails::with_status(400)
+        .with_title("Bad Request")
+        .with_detail("encBlockIndex is a name of N32-f, which a request must not have")
+        .with_cause("OPTIONAL_IE_INCORRECT");
+    problem.invalid_params = Some(vec![InvalidParam {
+        param,
+        reason: None,
+    }]);
+    let server = own_fqdn.map_or("SEPP".to_string(), |fqdn| format!("SEPP-{fqdn}"));
+    HttpResponse::with_status(400)
+        .with_problem(&problem)
+        .with_header("Server", server)
+}
+
 /// Consumer SBI handler: forward outbound VPLMN requests through the peer
 /// SEPP via N32-f, relaying the peer's response.
 async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
@@ -3563,6 +3588,14 @@ async fn sbi_consumer_handler(request: HttpRequest) -> HttpResponse {
     let body = body_of(&request.http);
     // Not logged: the query can have subscriber identifiers in it.
     let url = path_and_query(&request);
+    if let Some(param) = enc_block_index::find(&url, &headers, body.as_deref()) {
+        log::warn!(
+            "SBI forward {} {} refused: the JSON of the request has a member encBlockIndex",
+            logged_method(&method),
+            logged_service(&url)
+        );
+        return refuse_enc_block_index(param, own_fqdn.as_deref());
+    }
 
     match forward_via_n32f(node.id, &method, &url, &headers, body.as_deref(), None).await {
         Ok(mut answer) => {
@@ -3658,6 +3691,52 @@ pub async fn send_n32f_error(
         Ok(())
     } else {
         Err(format!("n32f-error report rejected: HTTP {status}"))
+    }
+}
+
+/// Tell each peer SEPP that its N32-f context in PRINS mode ends (TS 29.573 §5.2.4), and
+/// delete the contexts here. A peer that has not answered after `limit` is not waited for.
+pub(crate) async fn terminate_contexts(limit: Duration) {
+    let ctx = sepp_self();
+    let nodes = ctx.read().map(|context| context.node_list());
+    let mut calls = tokio::task::JoinSet::new();
+    for node in nodes.unwrap_or_default() {
+        let Some(security) = node.n32f_security else {
+            continue;
+        };
+        calls.spawn(async move {
+            let call = send_n32f_terminate(
+                &node.receiver,
+                node.peer_api_root.as_deref(),
+                &security.peer_context_id,
+            );
+            let told = tokio::time::timeout(limit, call).await;
+            match told.unwrap_or_else(|_| Err("no answer in time".to_string())) {
+                Ok(()) => log::info!("[{}] N32-f context terminated", node.receiver),
+                Err(e) => log::warn!(
+                    "[{}] the peer SEPP was not told that its N32-f context ends: {e}",
+                    node.receiver
+                ),
+            }
+            if let Ok(context) = sepp_self().read() {
+                context.node_delete_context(node.id, &security.local_context_id);
+            }
+        });
+    }
+    while calls.join_next().await.is_some() {}
+}
+
+async fn send_n32f_terminate(
+    peer_fqdn: &str,
+    peer_api_root: Option<&str>,
+    peer_context_id: &str,
+) -> Result<(), String> {
+    let api_root = peer_api_root.ok_or("no --peer-sepp gives its address")?;
+    let body = serde_json::json!({ "n32fContextId": peer_context_id }).to_string();
+    let client = n32_client(peer_fqdn, api_root, None)?;
+    match post_json(&client, "/n32c-handshake/v1/n32f-terminate", body).await? {
+        (200, _) => Ok(()),
+        (status, _) => Err(format!("HTTP {status}")),
     }
 }
 
@@ -4252,8 +4331,8 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
         assert_eq!(
-            body["n32fContextId"], "ctx-to-terminate",
-            "the response body is an N32fContextInfo naming the terminated context"
+            body["n32fContextId"], "peer-ctx-to-terminate",
+            "the response body is an N32fContextInfo with the id of the initiating SEPP (#2957)"
         );
 
         // The context and its keys are gone...
@@ -4286,6 +4365,31 @@ mod tests {
             },
             "the terminated context must no longer resolve"
         );
+    }
+
+    /// #2957: a replaced context can be ended too, and the answer has the id that the peer
+    /// gave that one.
+    #[tokio::test]
+    async fn a_replaced_context_is_answered_with_its_own_id_2957() {
+        const PEER: &str = "sepp-2957.example.com";
+        let id = tls_peer_with_context(PEER, "ctx-2957-old");
+        let mut agreed = sepp_self().read().unwrap().node_find(id).unwrap();
+        let new = agreed.n32f_security.as_mut().unwrap();
+        new.local_context_id = "ctx-2957-new".to_string();
+        new.peer_context_id = "peer-ctx-2957-new".to_string();
+        new.kid = "ctx-2957-new".to_string();
+        new.seq = Default::default();
+        store_context(&agreed, true).unwrap();
+        for name in ["ctx-2957-old", "ctx-2957-new"] {
+            let answer = handle_n32f_terminate(
+                &serde_json::json!({ "n32fContextId": name }).to_string(),
+                &from_sepp(HttpRequest::default(), &[PEER]),
+            );
+            assert_eq!(answer.status, 200, "{name}");
+            let body = answer.http.content.unwrap();
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["n32fContextId"], format!("peer-{name}"));
+        }
     }
 
     fn c_node_exists(id: u64) -> bool {

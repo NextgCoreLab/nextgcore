@@ -773,7 +773,21 @@ pub fn handle_parameter_update(
         verifying_keys: list.map(|_| keys),
         modifiable: policy.map(|policy| modifiable_ies(Some(policy))),
     };
+    if let Some(modifiable) = &update.modifiable {
+        compare_with_agreed(&node.receiver, own.as_deref(), modifiable);
+    }
     Ok((answer, update))
+}
+
+/// TS 33.501 §13.2.3.6: a local warning if the modification policy of peer SEPP `fqdn` is
+/// not the one that is configured for it.
+fn compare_with_agreed(fqdn: &str, own: Option<&Intermediaries>, modifiable: &[ApiIeMapping]) {
+    if let Some(mismatch) = own.and_then(|own| own.peer_policy_mismatch(modifiable)) {
+        log::warn!(
+            "[{fqdn}] the modification policy of the peer SEPP is not the peerModifiable of \
+             --peer-intermediary: {mismatch}"
+        );
+    }
 }
 
 /// An answer that the peer SEPP would refuse for its size is not sent: the selected
@@ -849,6 +863,8 @@ pub fn handle_exchange_params_request(
     .map_err(ExchangeParamsError::Local)?;
     let n32_context_id = canonical_n32f_context_id(&req.n32f_context_id, &local_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
+    let modifiable = modifiable_ies(policy);
+    compare_with_agreed(&node.receiver, own.as_deref(), &modifiable);
 
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
         local_context_id: local_context_id.clone(),
@@ -860,7 +876,7 @@ pub fn handle_exchange_params_request(
         jwe_cipher_suite: jwe.clone(),
         jws_cipher_suite: jws.clone(),
         verifying_keys,
-        modifiable: Arc::new(modifiable_ies(policy)),
+        modifiable: Arc::new(modifiable),
     });
 
     log::info!(
@@ -930,6 +946,8 @@ pub fn handle_exchange_params_response(
     .map_err(ExchangeParamsError::Local)?;
     let n32_context_id = canonical_n32f_context_id(&sent_req.n32f_context_id, &rsp.n32f_context_id);
     let key_material = derive_n32f_key_material(&master, &n32_context_id);
+    let modifiable = modifiable_ies(policy);
+    compare_with_agreed(&node.receiver, own.as_deref(), &modifiable);
 
     node.n32f_security = Some(crate::context::N32fSecurityInfo {
         local_context_id: sent_req.n32f_context_id.clone(),
@@ -941,7 +959,7 @@ pub fn handle_exchange_params_response(
         jwe_cipher_suite: jwe.clone(),
         jws_cipher_suite: jws.clone(),
         verifying_keys,
-        modifiable: Arc::new(modifiable_ies(policy)),
+        modifiable: Arc::new(modifiable),
     });
 
     log::info!(
@@ -1962,6 +1980,106 @@ mod tests {
             rsp.sel_sec_profiles.as_deref(),
             Some(&["profA".to_string()][..])
         );
+    }
+
+    /// #2958: a modification policy that is not the agreed one gives one warning for each
+    /// negotiation, whichever SEPP started it, and nothing else. TS 33.501 §13.2.3.6.
+    #[test]
+    fn another_modification_policy_is_a_warning_2958() {
+        const PEER: &str = "sepp-2958.example.com";
+        assert!(nextgcore_core::test_log::init());
+        let _g = crate::context::lock_global_test_state();
+        set_allow_insecure_no_tls(true);
+        let list = |name: &str| -> Vec<ApiIeMapping> {
+            serde_json::from_value(serde_json::json!([{
+                "apiSignature": "{apiRoot}/vendor/v1/x",
+                "apiMethod": "GET",
+                "IeList": [{ "ieLoc": "HEADER", "ieType": "NONSENSITIVE", "reqIe": name,
+                    "isModifiable": true }],
+            }]))
+            .unwrap()
+        };
+        let policy = |name: &str| {
+            let mut policy = local_protection_policy();
+            policy.api_ie_mapping_list.extend(list(name));
+            Some(policy)
+        };
+        let configure = |agreed: bool| {
+            let ctx = sepp_self();
+            let mut context = ctx.write().unwrap();
+            context.set_sender("sepp.local.example.com");
+            let plmn = crate::peer_policy::plmn_from_digits("x", "001", "01").unwrap();
+            let own = crate::context::SecurityCapabilityConfig {
+                tls: true,
+                prins: true,
+            };
+            let mut settings = Vec::new();
+            if agreed {
+                let text = serde_json::json!({ "peerModifiable": list("X-Agreed") });
+                settings.push((PEER.to_string(), text.to_string()));
+            }
+            context.peer_policy = crate::peer_policy::PeerPolicy::new(&[(PEER.into(), plmn)], &[])
+                .and_then(|policy| policy.with_intermediaries(&settings, &own))
+                .unwrap();
+        };
+        let request = |name: &str| SecParamExchReqData {
+            sender: Some(PEER.to_string()),
+            n32f_context_id: "00aa11bb22cc33dd".to_string(),
+            jwe_cipher_suite_list: vec!["A256GCM".to_string()],
+            jws_cipher_suite_list: vec!["ES256".to_string()],
+            protection_policy_info: policy(name),
+            sec_profiles: None,
+            ipx_provider_sec_info_list: None,
+        };
+        for (agreed, name, wanted) in [
+            (true, "x-agreed", 0),
+            (true, "X-Other", 1),
+            (false, "X-Other", 0),
+        ] {
+            configure(agreed);
+            let warnings = |what: &str, negotiation: &mut dyn FnMut()| {
+                let log = nextgcore_core::test_log::watch(PEER);
+                negotiation();
+                let mut lines = log.records();
+                lines.retain(|line| line.contains("modification policy"));
+                assert_eq!(lines.len(), wanted, "{what}, {agreed} {name}: {lines:?}");
+                for line in lines {
+                    assert!(line.starts_with("WARN"), "{line}");
+                    assert!(line.ends_with(
+                        "only configured: GET {apiRoot}/vendor/v1/x request header x-agreed; \
+                         only in its policy: GET {apiRoot}/vendor/v1/x request header x-other"
+                    ));
+                }
+            };
+            let mut node = SeppNode::new(22, PEER);
+            node.negotiated_security_scheme = SecurityCapability::Prins;
+            let mut answer = None;
+            warnings("a request", &mut || {
+                let made = handle_exchange_params_request(&mut node, &request(name), None);
+                answer = Some(made.unwrap());
+            });
+            let mut update = request(name);
+            update.jwe_cipher_suite_list.clear();
+            update.jws_cipher_suite_list.clear();
+            warnings("an update", &mut || {
+                handle_parameter_update(&node, &update).unwrap();
+            });
+            // An update of the keys alone has no policy.
+            update.protection_policy_info = None;
+            update.ipx_provider_sec_info_list = Some(Vec::new());
+            let log = nextgcore_core::test_log::watch(PEER);
+            handle_parameter_update(&node, &update).unwrap();
+            assert!(log.records().is_empty(), "{:?}", log.records());
+
+            let mut answer = answer.unwrap();
+            answer.sender = Some(PEER.to_string());
+            answer.sel_protection_policy_info = policy(name);
+            warnings("an answer", &mut || {
+                let sent = request(name);
+                handle_exchange_params_response(&mut node, &sent, &answer, None).unwrap();
+            });
+        }
+        sepp_self().write().unwrap().peer_policy = Default::default();
     }
 
     /// The selected policy has the entries of both SEPPs. If the answer would be over
