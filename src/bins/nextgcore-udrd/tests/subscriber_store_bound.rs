@@ -25,6 +25,7 @@ use nextgcore_dbi::mongodb::bson::doc;
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
+use nextgcore_sbi::test_support::left_containers::remove_left_containers;
 use nextgcore_sbi::test_support::{bound_listener, down_port, NfSpawn};
 
 const DOCKER_REQUIRED_ENV: &str = "NEXTGCORE_DOCKER_REQUIRED";
@@ -75,7 +76,7 @@ impl Mongo {
 
     /// `publish`: docker's `-p`.
     fn start_on(publish: &str) -> Mongo {
-        Self::sweep_orphans();
+        remove_left_containers(PID_LABEL);
         let label = format!("{PID_LABEL}={}", std::process::id());
         let out = docker(&[
             "run",
@@ -102,26 +103,6 @@ impl Mongo {
             .and_then(|p| p.parse().ok())
             .unwrap_or_else(|| panic!("a loopback port mapping: {mapping:?}"));
         mongo
-    }
-
-    fn sweep_orphans() {
-        let out = docker(&[
-            "ps",
-            "-a",
-            "--filter",
-            &format!("label={PID_LABEL}"),
-            "--format",
-            &format!("{{{{.ID}}}} {{{{.Label \"{PID_LABEL}\"}}}}"),
-        ]);
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut it = line.split_whitespace();
-            let (Some(id), Some(pid)) = (it.next(), it.next()) else {
-                continue;
-            };
-            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
-                let _ = docker(&["rm", "-f", "-v", id]);
-            }
-        }
     }
 
     /// The URI with no timeout options, as every shipped config writes it.

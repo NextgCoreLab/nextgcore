@@ -5,8 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
+use nextgcore_sbi::subscriber::ServedSubscribers;
 use nextgcore_sbi::test_support::divided::{supis, Nrf, Peer};
 use nextgcore_sbi::test_support::{NfProcess, NfSpawn};
+use nextgcore_sbi::types::NfType;
 use nextgcore_sbi::SbiClient;
 use serde_json::{json, Value};
 
@@ -289,6 +291,31 @@ async fn the_mappings_are_at_the_udr_with_application_data_3548() {
     }
     assert_eq!(with.got().len(), 4);
     assert_eq!((other.got(), searches(&nrf)), (vec![], 1));
+}
+
+/// #3602: of two UDR groups, the one with `any_ue` in its setting has the mappings.
+#[tokio::test]
+async fn the_mappings_are_at_the_udr_for_any_ue_3602() {
+    let nrf = Nrf::start().await;
+    let (other, with) = (Peer::start(mappings).await, Peer::start(mappings).await);
+    let of = |peer: &Peer, id: &str, served: &str| {
+        let served: ServedSubscribers = serde_yaml::from_str(served).unwrap();
+        let info = served.info(NfType::Udr).unwrap();
+        peer.profile(id, "UDR", "nudr-dr", json!({ "udrInfo": info }))
+    };
+    let plain = of(&other, "a", "group_id: a");
+    nrf.lists(vec![plain.clone(), of(&with, "b", "group_id: b")]);
+    let nef = Nef::start(&nrf, &[], &[]).await;
+    let (status, body) = nef.ue_of("app-1").await;
+    assert_ne!(status, 200, "nothing says which one: {body}");
+    assert_eq!((other.got().len(), with.got().len()), (0, 0));
+
+    nrf.lists(vec![plain, of(&with, "b", "{group_id: b, any_ue: true}")]);
+    let nef = Nef::start(&nrf, &[], &[]).await;
+    let (status, body) = nef.ue_of("app-1").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("msisdn-1"), "{body}");
+    assert_eq!((other.got().len(), with.got().len()), (0, 1));
 }
 
 /// The method and path of a request to the SCP, and what it says of the producer.

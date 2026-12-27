@@ -20,6 +20,7 @@ async fn the_profile_says_which_subscribers_are_served_3511() {
     gpsi_ranges:
       - pattern: 'msisdn-49[0-9]+'
     group_id: group-1
+    any_ue: true
 ";
     let profile = UDRD.registered_profile(served).await;
     assert_eq!(profile["nfType"], "UDR");
@@ -27,6 +28,7 @@ async fn the_profile_says_which_subscribers_are_served_3511() {
         "supiRanges": [{"start": "001010000000000", "end": "001010000000999"}],
         "gpsiRanges": [{"pattern": "msisdn-49[0-9]+"}],
         "groupId": "group-1",
+        "anyUeInd": true,
     });
     assert_eq!(profile["udrInfo"], expected);
 
