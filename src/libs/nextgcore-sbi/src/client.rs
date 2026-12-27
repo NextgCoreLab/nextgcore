@@ -2941,9 +2941,6 @@ pub(crate) mod test_hooks {
 #[cfg(test)]
 mod tests {
 
-    /// #2910: `request_timeout` covers the body too. A peer that sends the
-    /// headers and then nothing, or half a body, gives `Timeout` in time, with and
-    /// without a size limit, and the pooled connection is not used again.
     /// #3451: what sends a request does not have the whole exchange on its stack.
     #[test]
     fn the_future_of_a_request_is_small_3451() {
@@ -2959,6 +2956,9 @@ mod tests {
         assert!(std::mem::size_of_val(&sent) < 7_000);
     }
 
+    /// #2910: `request_timeout` covers the body too. A peer that sends the
+    /// headers and then nothing, or half a body, gives `Timeout` in time, with and
+    /// without a size limit, and the pooled connection is not used again.
     #[tokio::test]
     async fn a_stalled_response_body_times_out() {
         for sent in [&b""[..], &b"{\"a\":"[..]] {
