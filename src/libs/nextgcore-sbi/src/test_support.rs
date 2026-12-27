@@ -22,6 +22,8 @@ mod callback_sink;
 mod dev_pki;
 #[cfg(feature = "test-support")]
 pub mod divided;
+#[cfg(any(test, feature = "test-support"))]
+pub mod left_containers;
 mod listener_profile;
 mod nf_process;
 /// Token-minting OAuth2 stand-ins: never in a production build.

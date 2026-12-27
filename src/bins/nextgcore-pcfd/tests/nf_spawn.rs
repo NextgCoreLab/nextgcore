@@ -22,6 +22,7 @@
 
 use std::time::Duration;
 
+use nextgcore_sbi::test_support::left_containers::process_exists;
 use nextgcore_sbi::test_support::{bound_listener, claim_port, spawn_port, NfProcess, NfSpawn};
 
 const SBI_LISTENING: &str = "SBI HTTP/2 server listening on";
@@ -56,7 +57,7 @@ fn assert_replaced_and_gone(nf: &NfProcess) {
     );
     for pid in nf.replaced_pids() {
         assert!(
-            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            !process_exists(*pid),
             "the replaced spawn {pid} is still running (or unreaped)"
         );
     }

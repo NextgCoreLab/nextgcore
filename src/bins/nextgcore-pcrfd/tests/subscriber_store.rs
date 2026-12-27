@@ -96,7 +96,7 @@ impl Mongo {
             eprintln!("skipped: docker is not available (set {DOCKER_REQUIRED_ENV} to require it)");
             return None;
         }
-        Self::sweep_orphans();
+        remove_left_containers(PID_LABEL);
         let label = format!("{PID_LABEL}={}", std::process::id());
         let out = docker(&[
             "run",
@@ -123,26 +123,6 @@ impl Mongo {
             .and_then(|p| p.parse().ok())
             .unwrap_or_else(|| panic!("a loopback port mapping: {mapping:?}"));
         Some(mongo)
-    }
-
-    fn sweep_orphans() {
-        let out = docker(&[
-            "ps",
-            "-a",
-            "--filter",
-            &format!("label={PID_LABEL}"),
-            "--format",
-            &format!("{{{{.ID}}}} {{{{.Label \"{PID_LABEL}\"}}}}"),
-        ]);
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut it = line.split_whitespace();
-            let (Some(id), Some(pid)) = (it.next(), it.next()) else {
-                continue;
-            };
-            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
-                let _ = docker(&["rm", "-f", "-v", id]);
-            }
-        }
     }
 
     /// The URI with no timeout options, as the shipped pcrf.yaml writes it.
@@ -197,6 +177,7 @@ impl Mongo {
     }
 }
 
+use nextgcore_sbi::test_support::left_containers::remove_left_containers;
 use nextgcore_sbi::test_support::{free_port, NfProcess, NfSpawn};
 
 /// Start pcrfd on `db_uri` and wait for its Diameter listener.
