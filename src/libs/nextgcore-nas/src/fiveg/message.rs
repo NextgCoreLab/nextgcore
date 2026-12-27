@@ -1401,6 +1401,12 @@ impl SecurityModeCommand {
             buf.put_u8(0x38); // IEI
             abba.encode(buf);
         }
+        if let Some(ref capability) = self.replayed_s1_ue_security_capabilities {
+            // TLV, 4-7 (§8.2.25, TS 24.301 §9.9.3.36).
+            buf.put_u8(0x19); // IEI
+            buf.put_u8(capability.len() as u8);
+            buf.put_slice(capability);
+        }
     }
 
     pub fn decode(buf: &mut Bytes) -> NasResult<Self> {
@@ -1451,6 +1457,14 @@ impl SecurityModeCommand {
                 0x38 => {
                     buf.skip(1)?;
                     set_first(&mut msg.abba, optional_tlv(buf, Abba::decode)?);
+                }
+                0x19 => {
+                    // TS 24.301 §9.9.3.36: 4 to 7 octets with the IEI and the length.
+                    buf.skip(1)?;
+                    set_first(
+                        &mut msg.replayed_s1_ue_security_capabilities,
+                        optional_tlv(buf, |b| Ok(b.read_lv(IeLen::Between(2, 5))?.to_vec()))?,
+                    );
                 }
                 _ => skip_unknown_ie(buf, iei)?,
             }

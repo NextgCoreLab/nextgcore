@@ -171,6 +171,9 @@ pub struct StoredSecurity {
     pub nhcc: u8,
     pub selected_int_algorithm: u8,
     pub selected_enc_algorithm: u8,
+    /// A record without it is of a UE that was not told (TS 24.501 §5.4.2.2).
+    #[serde(default)]
+    pub eps_nas_algorithms: Option<crate::context::EpsNasAlgorithms>,
     /// The largest uplink NAS COUNT verified (TS 24.501 §4.4.3.1).
     pub ul_count: u32,
     pub ul_count_established: bool,
@@ -854,7 +857,7 @@ impl NgapServer {
     /// NAS security context, no NAS procedure waiting on the UE, and not an
     /// unauthenticated emergency registration (TS 33.501 §10.2.2, which has no key
     /// hierarchy to restore). `sessions` are its PDU sessions.
-    fn stored_ue_context(
+    pub(super) fn stored_ue_context(
         state: &UeNasContext,
         sessions: Vec<StoredSession>,
         amf_instance_id: &str,
@@ -931,6 +934,7 @@ impl NgapServer {
                 nhcc: ue.nhcc,
                 selected_int_algorithm: ue.selected_int_algorithm,
                 selected_enc_algorithm: ue.selected_enc_algorithm,
+                eps_nas_algorithms: ue.eps_nas_algorithms,
                 ul_count: ue.ul_count,
                 ul_count_established: ue.ul_count_established,
                 dl_count: ue.dl_count,
@@ -1266,6 +1270,7 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.nas_ue_tsc = sec.nas_ue_tsc;
     ue.selected_int_algorithm = sec.selected_int_algorithm;
     ue.selected_enc_algorithm = sec.selected_enc_algorithm;
+    ue.eps_nas_algorithms = sec.eps_nas_algorithms;
     ue.ul_count = sec.ul_count;
     ue.ul_count_established = sec.ul_count_established;
     ue.dl_count = (sec.dl_count + DL_COUNT_RESTORE_MARGIN) & 0x00ff_ffff;

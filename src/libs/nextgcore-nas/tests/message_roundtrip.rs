@@ -820,7 +820,7 @@ fn gmm_security_mode_command() {
         additional_5g_security_information: Some(0x01),
         eap_message: Some(EapMessage::new(vec![0x01, 0x02, 0x00, 0x04])),
         abba: Some(Abba::new(vec![0x00, 0x00])),
-        replayed_s1_ue_security_capabilities: None,
+        replayed_s1_ue_security_capabilities: Some(vec![0xE0, 0x60]),
     }));
 }
 

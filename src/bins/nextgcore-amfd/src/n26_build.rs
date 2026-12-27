@@ -388,8 +388,8 @@ pub fn build_handover_mm_context(ue: &crate::context::AmfUe, dl_count: u32) -> G
         nhi: true,
         nh: Some(nh2),
         ncc: MM_CONTEXT_NCC_AT_HANDOVER,
-        used_nas_integrity_algorithm: ue.selected_int_algorithm & 0x07,
-        used_nas_cipher: ue.selected_enc_algorithm & crate::n26_path::MAX_NAS_ALGORITHM_ID,
+        used_nas_integrity_algorithm: ue.nas_algorithms_for_mme().0 & 0x07,
+        used_nas_cipher: ue.nas_algorithms_for_mme().1 & crate::n26_path::MAX_NAS_ALGORITHM_ID,
         // Masked to the 24 bits Figure 8.38-5's three-octet fields hold. The DOWNLINK count is
         // the PRE-increment one, so it matches the key derived above -- writing the advanced
         // value here would hand the MME a COUNT that does not correspond to the K_ASME' beside

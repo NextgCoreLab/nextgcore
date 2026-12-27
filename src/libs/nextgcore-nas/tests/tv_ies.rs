@@ -54,6 +54,28 @@ fn dl_nas_transport_pdu_session_id_is_tv() {
     assert_eq!(&out[..], &wire[..6]);
 }
 
+/// nextgcore#3717, §8.2.25.8: the replayed S1 UE security capabilities are `19`, a length of 2 to 5
+/// and the octets. One with another length is as good as absent.
+#[test]
+fn security_mode_command_replayed_s1_capabilities_are_tlv() {
+    let wire = [
+        0x21, 0x00, 0x02, 0xf0, 0x70, 0x57, 0x11, 0x19, 0x02, 0xe0, 0x60,
+    ];
+    let msg = SecurityModeCommand::decode(&mut b(&wire)).unwrap();
+    let capabilities = msg.replayed_s1_ue_security_capabilities.as_deref();
+    assert_eq!(capabilities, Some(&[0xe0, 0x60][..]));
+    let mut out = BytesMut::new();
+    msg.encode(&mut out);
+    assert_eq!(&out[..], &wire[..]);
+
+    for bad in [&[0x19, 0x01, 0xe0][..], &[0x19, 0x06, 1, 2, 3, 4, 5, 6]] {
+        let wire = [&wire[..7], bad, &[0x36, 0x01, 0x01]].concat();
+        let msg = SecurityModeCommand::decode(&mut b(&wire)).unwrap();
+        assert_eq!(msg.replayed_s1_ue_security_capabilities, None);
+        assert_eq!(msg.additional_5g_security_information, Some(0x01));
+    }
+}
+
 #[test]
 fn security_mode_command_selected_eps_algorithms_is_tv() {
     // §8.2.25: selected NAS algorithms, ngKSI, replayed UE security capability

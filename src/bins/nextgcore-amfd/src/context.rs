@@ -223,6 +223,35 @@ pub struct UeNetworkCapability {
     pub eea: u8,
     /// EIA algorithms (bitmap)
     pub eia: u8,
+    /// UEA algorithms (bitmap)
+    #[serde(default)]
+    pub uea: u8,
+    /// UIA algorithms (bitmap, without the UCS2 bit)
+    #[serde(default)]
+    pub uia: u8,
+}
+
+impl UeNetworkCapability {
+    /// The value part of a UE network capability IE (TS 24.301 §9.9.3.34), `None` when it has not
+    /// the two octets of the EPS algorithms.
+    pub fn read(value: &[u8]) -> Option<Self> {
+        let octet = |i: usize| value.get(i).copied().unwrap_or(0);
+        (value.len() >= 2).then(|| Self {
+            eea: octet(0),
+            eia: octet(1),
+            uea: octet(2),
+            uia: octet(3) & 0x7f,
+        })
+    }
+}
+
+/// The NAS algorithms that the UE uses after a move to EPS (TS 33.501 §6.7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EpsNasAlgorithms {
+    /// The number of the EIA
+    pub integrity: u8,
+    /// The number of the EEA
+    pub ciphering: u8,
 }
 
 /// 5GS GUTI
@@ -5047,6 +5076,9 @@ pub struct AmfUeMemento {
     pub selected_enc_algorithm: u8,
     /// Selected integrity algorithm
     pub selected_int_algorithm: u8,
+    /// The EPS NAS algorithms that the UE has for a move to EPS: it accepted them from the AMF,
+    /// or it came from EPS with them. `None` while it was not told (TS 24.501 §5.4.2.2).
+    pub eps_nas_algorithms: Option<EpsNasAlgorithms>,
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
@@ -5074,6 +5106,7 @@ impl std::fmt::Debug for AmfUeMemento {
         d.field("nhcc", &self.nhcc);
         d.field("selected_enc_algorithm", &self.selected_enc_algorithm);
         d.field("selected_int_algorithm", &self.selected_int_algorithm);
+        d.field("eps_nas_algorithms", &self.eps_nas_algorithms);
         d.finish()
     }
 }
@@ -5547,6 +5580,9 @@ pub struct AmfUe {
     pub selected_enc_algorithm: u8,
     /// Selected integrity algorithm
     pub selected_int_algorithm: u8,
+    /// The EPS NAS algorithms that the UE has for a move to EPS: it accepted them from the AMF,
+    /// or it came from EPS with them. `None` while it was not told (TS 24.501 §5.4.2.2).
+    pub eps_nas_algorithms: Option<EpsNasAlgorithms>,
     /// UE AMBR
     pub ue_ambr: Bitrate,
     /// Number of slices
@@ -5788,6 +5824,7 @@ impl std::fmt::Debug for AmfUe {
         d.field("nh", &"<redacted>");
         d.field("selected_enc_algorithm", &self.selected_enc_algorithm);
         d.field("selected_int_algorithm", &self.selected_int_algorithm);
+        d.field("eps_nas_algorithms", &self.eps_nas_algorithms);
         d.field("ue_ambr", &self.ue_ambr);
         d.field("num_of_slice", &self.num_of_slice);
         d.field("slice", &self.slice);
@@ -6334,6 +6371,7 @@ impl AmfUe {
             nh: [0u8; NEXTGCORE_SHA256_DIGEST_SIZE],
             selected_enc_algorithm: 0,
             selected_int_algorithm: 0,
+            eps_nas_algorithms: None,
             ue_ambr: Bitrate::default(),
             num_of_slice: 0,
             slice: Vec::with_capacity(NEXTGCORE_MAX_NUM_OF_SLICE),
@@ -6455,6 +6493,15 @@ impl AmfUe {
         self.data_change_subscription.id = None;
     }
 
+    /// The (EIA, EEA) numbers for the MM context that goes to an MME (TS 33.501 §8.6.1): those
+    /// that the UE has. A UE that was not told gets the numbers of its 5G NAS algorithms.
+    pub fn nas_algorithms_for_mme(&self) -> (u8, u8) {
+        match self.eps_nas_algorithms {
+            Some(eps) => (eps.integrity, eps.ciphering),
+            None => (self.selected_int_algorithm, self.selected_enc_algorithm),
+        }
+    }
+
     /// Save memento (backup security context)
     pub fn save_memento(&mut self) {
         self.memento.ue_security_capability = self.ue_security_capability.clone();
@@ -6478,6 +6525,7 @@ impl AmfUe {
         self.memento.nhcc = self.nhcc;
         self.memento.selected_enc_algorithm = self.selected_enc_algorithm;
         self.memento.selected_int_algorithm = self.selected_int_algorithm;
+        self.memento.eps_nas_algorithms = self.eps_nas_algorithms;
     }
 
     /// Restore memento (restore security context)
@@ -6501,6 +6549,7 @@ impl AmfUe {
         self.nhcc = self.memento.nhcc;
         self.selected_enc_algorithm = self.memento.selected_enc_algorithm;
         self.selected_int_algorithm = self.memento.selected_int_algorithm;
+        self.eps_nas_algorithms = self.memento.eps_nas_algorithms;
     }
 
     // ========================================================================

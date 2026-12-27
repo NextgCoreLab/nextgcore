@@ -1068,15 +1068,42 @@ pub fn build_authentication_reject() -> Vec<u8> {
 /// Replays the UE security capability exactly as received in the
 /// Registration Request (anti-bidding-down, TS 33.501 Section 6.7.2).
 pub fn build_security_mode_command(amf_ue: &AmfUe) -> Option<Vec<u8>> {
-    build_security_mode_command_after(amf_ue, None)
+    build_security_mode_command_with(amf_ue, None, None)
 }
 
-/// [`build_security_mode_command`] after an EAP authentication: with its `eap_success` and
-/// the ABBA (TS 24.501 §5.4.2.2, §8.2.25).
-pub fn build_security_mode_command_after(
+/// The SECURITY MODE COMMAND for the 5G NAS security context in use that tells the UE its EPS NAS
+/// algorithms, with the S1 capability it sent (TS 24.501 §5.4.2.4, §8.2.25.8). The AMF has the
+/// IMEISV and the whole initial message already, so it asks for neither.
+pub fn build_eps_algorithms_command(
+    amf_ue: &AmfUe,
+    eps: crate::context::EpsNasAlgorithms,
+    s1_capability: Vec<u8>,
+) -> Vec<u8> {
+    let mut command = security_mode_command(amf_ue, None, Some((eps, s1_capability)));
+    command.imeisv_request = None;
+    command.additional_5g_security_information = None;
+    let command = nextgcore_msg::FiveGmmMessage::SecurityModeCommand(command);
+    nextgcore_msg::build_5gmm_message(&command).to_vec()
+}
+
+/// [`build_security_mode_command`] with what the UE gets besides: after an EAP authentication its
+/// `eap_success` and the ABBA (TS 24.501 §5.4.2.2, §8.2.25), and the EPS NAS algorithms with the
+/// S1 capability that the UE sent.
+pub fn build_security_mode_command_with(
     amf_ue: &AmfUe,
     eap_success: Option<&[u8]>,
+    eps: Option<(crate::context::EpsNasAlgorithms, Vec<u8>)>,
 ) -> Option<Vec<u8>> {
+    let command = security_mode_command(amf_ue, eap_success, eps);
+    let command = nextgcore_msg::FiveGmmMessage::SecurityModeCommand(command);
+    Some(nextgcore_msg::build_5gmm_message(&command).to_vec())
+}
+
+fn security_mode_command(
+    amf_ue: &AmfUe,
+    eap_success: Option<&[u8]>,
+    eps: Option<(crate::context::EpsNasAlgorithms, Vec<u8>)>,
+) -> nextgcore_msg::SecurityModeCommand {
     // nas-06 Phase 2 (Tier B, LIVE registration/security-mode path): encoded via
     // nextgcore-nas. Byte-identical to the prior hand-rolled output:
     //   - Selected NAS security algorithms (9.11.3.34: bits 8-5 ciphering, 4-1 integrity)
@@ -1095,26 +1122,25 @@ pub fn build_security_mode_command_after(
         nextgcore_types::UeSecurityCapability::new(cap.ea, cap.ia)
     };
 
-    let msg =
-        nextgcore_msg::FiveGmmMessage::SecurityModeCommand(nextgcore_msg::SecurityModeCommand {
-            selected_nas_security_algorithms: nextgcore_types::SecurityAlgorithms::new(
-                amf_ue.selected_enc_algorithm,
-                amf_ue.selected_int_algorithm,
-            ),
-            ngksi: nextgcore_types::KeySetIdentifier::new(amf_ue.nas_tsc, amf_ue.nas_ksi),
-            replayed_ue_security_capabilities: replayed,
-            imeisv_request: Some(1),
-            selected_eps_nas_security_algorithms: None,
-            // TS 24.501 §9.11.3.12 Table 9.11.3.12.1: bit 2 = RINMR (0x02),
-            // bit 1 = HDP (0x01, kept clear: amfd never requests horizontal K'AMF derivation).
-            additional_5g_security_information: Some(nextgcore_msg::ADDITIONAL_5G_SECURITY_RINMR),
-            eap_message: eap_success.map(|e| nextgcore_types::EapMessage::new(e.to_vec())),
-            abba: eap_success.map(|_| {
-                nextgcore_types::Abba::new(amf_ue.abba[..amf_ue.abba_len as usize].to_vec())
-            }),
-            replayed_s1_ue_security_capabilities: None,
-        });
-    Some(nextgcore_msg::build_5gmm_message(&msg).to_vec())
+    let (eps, s1_capability) = eps.unzip();
+    nextgcore_msg::SecurityModeCommand {
+        selected_nas_security_algorithms: nextgcore_types::SecurityAlgorithms::new(
+            amf_ue.selected_enc_algorithm,
+            amf_ue.selected_int_algorithm,
+        ),
+        ngksi: nextgcore_types::KeySetIdentifier::new(amf_ue.nas_tsc, amf_ue.nas_ksi),
+        replayed_ue_security_capabilities: replayed,
+        imeisv_request: Some(1),
+        selected_eps_nas_security_algorithms: eps
+            .map(|eps| nextgcore_types::SecurityAlgorithms::new(eps.ciphering, eps.integrity)),
+        // TS 24.501 §9.11.3.12 Table 9.11.3.12.1: bit 2 = RINMR (0x02),
+        // bit 1 = HDP (0x01, kept clear: amfd never requests horizontal K'AMF derivation).
+        additional_5g_security_information: Some(nextgcore_msg::ADDITIONAL_5G_SECURITY_RINMR),
+        eap_message: eap_success.map(|e| nextgcore_types::EapMessage::new(e.to_vec())),
+        abba: eap_success
+            .map(|_| nextgcore_types::Abba::new(amf_ue.abba[..amf_ue.abba_len as usize].to_vec())),
+        replayed_s1_ue_security_capabilities: s1_capability,
+    }
 }
 
 /// The registration area of `amf_ue`: the tracking area it is in.

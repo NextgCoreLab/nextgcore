@@ -732,6 +732,8 @@ pub struct MappedSecurity {
     pub ue_5g_caps: (u8, u8),
     /// The UE's EPS capabilities from the UE Network Capability `(EEA, EIA)`.
     pub ue_eps_caps: (u8, u8),
+    /// The EPS NAS algorithms the UE used with the source MME, for the way back (§8.4.2 step 3).
+    pub eps_algorithms: crate::context::EpsNasAlgorithms,
     /// The S1 mode to N1 mode NAS transparent container's **value part** (TS 24.501
     /// §9.11.2.9, octets 3-10), carried to the gNB as the NGAP `NASC` IE.
     pub nas_container: [u8; S1_TO_N1_CONTAINER_VALUE_LEN],
@@ -852,6 +854,10 @@ pub fn map_eps_security_context(
         nea,
         ue_5g_caps: (ea_octet, ia_octet),
         ue_eps_caps,
+        eps_algorithms: crate::context::EpsNasAlgorithms {
+            integrity: ctx.used_nas_integrity_algorithm,
+            ciphering: ctx.used_nas_cipher,
+        },
         nas_container,
         temporary_kgnb,
         stored_nh,

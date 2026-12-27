@@ -1875,6 +1875,7 @@ fn the_mongodb_backend_stores_loads_and_deletes() {
             nhcc: 0,
             selected_int_algorithm: 2,
             selected_enc_algorithm: 2,
+            eps_nas_algorithms: None,
             ul_count: 4,
             ul_count_established: true,
             dl_count: 0x0102,

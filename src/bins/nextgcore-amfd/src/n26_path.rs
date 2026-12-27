@@ -2236,8 +2236,8 @@ pub fn build_context_response_reject(
 /// - the eKSI *"value field is taken from the ngKSI"*, so `ksi_asme` is the 5GS `ngKSI`.
 /// - the EPS NAS COUNTs *"shall be set to the uplink and downlink NAS COUNT values of the
 ///   current 5G security context"* — carried across, not reset.
-/// - the EPS NAS algorithms are the ones the AMF signalled the UE; see
-///   [`MAX_NAS_ALGORITHM_ID`] for why the identifier values carry over unchanged.
+/// - the EPS NAS algorithms are the ones the AMF signalled the UE
+///   ([`crate::context::AmfUe::nas_algorithms_for_mme`]).
 pub fn build_mm_context(ue: &crate::context::AmfUe) -> Gtp2MmContextIe {
     let kasme = nextgcore_crypt::kdf::nextgcore_kdf_kasme_prime(&ue.kamf, ue.ul_count);
 
@@ -2257,8 +2257,8 @@ pub fn build_mm_context(ue: &crate::context::AmfUe) -> Gtp2MmContextIe {
         nhi: false,
         nh: None,
         ncc: 0,
-        used_nas_integrity_algorithm: ue.selected_int_algorithm & 0x07,
-        used_nas_cipher: ue.selected_enc_algorithm & MAX_NAS_ALGORITHM_ID,
+        used_nas_integrity_algorithm: ue.nas_algorithms_for_mme().0 & 0x07,
+        used_nas_cipher: ue.nas_algorithms_for_mme().1 & MAX_NAS_ALGORITHM_ID,
         // Masked to 24 bits, which is what Figure 8.38-5's three-octet fields hold. The 5GS
         // COUNT is a u32 in this tree; its top octet is the overflow counter, and truncating
         // is what the field shape requires rather than a loss this code chooses.

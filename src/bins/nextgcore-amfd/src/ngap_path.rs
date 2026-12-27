@@ -431,6 +431,7 @@ pub(crate) mod departure;
 mod deregistration;
 /// #2816: EAP-AKA', between the UE and the AUSF.
 mod eap_authentication;
+mod eps_algorithms;
 mod failed_authentication;
 mod guti;
 /// #1796: Broadcast Session Setup / Release toward NG-RAN for Namf_MBSBroadcast.
@@ -1532,28 +1533,13 @@ fn reprotected_retransmission(
         }
         _ => return None,
     };
-    let existing_context_sht = match sht {
-        security_header::INTEGRITY_PROTECTED_WITH_NEW_5G_NAS_SECURITY_CONTEXT => {
-            security_header::INTEGRITY_PROTECTED
-        }
-        security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT => {
-            security_header::INTEGRITY_PROTECTED_AND_CIPHERED
-        }
-        // An existing context must still be there: one dropped since the first copy
-        // leaves nothing to protect the message with.
-        other if !amf_ue.security_context_available => {
-            log::warn!(
-                "retransmission under security header type {other}: no NAS security context"
-            );
-            return None;
-        }
-        other => other,
-    };
-    let mut protected = nas_security::nas_5gs_security_encode(amf_ue, plain, existing_context_sht)?;
-    if let Some(header_type) = protected.get_mut(1) {
-        *header_type = sht;
+    // An existing context must still be there: one dropped since the first copy leaves nothing
+    // to protect the message with.
+    if nas_security::of_current_context(sht) == sht && !amf_ue.security_context_available {
+        log::warn!("retransmission under security header type {sht}: no NAS security context");
+        return None;
     }
-    *nas_pdu = protected;
+    *nas_pdu = nas_security::encode_in_current_context(amf_ue, plain, sht)?;
     nextgcore_ngap_gen::encode(&pdu).ok()
 }
 
@@ -1816,6 +1802,8 @@ pub struct UeNasContext {
     /// initial registration there is no 5GMM context to put back, but the UE is still on those
     /// keys (TS 24.501 §5.4.2.5).
     keys_before: Option<Box<AmfUe>>,
+    /// The EPS NAS algorithms in the NAS security mode control that runs.
+    eps_algorithms: eps_algorithms::EpsAlgorithmsControl,
     /// #2370 review m5: a SERVICE REQUEST from a UE with an emergency PDU session failed
     /// the integrity check, and the AMF is securing the connection before serving it
     /// (TS 24.501 §4.4.4.3): authentication, then security mode control with RINMR. Taken
@@ -1923,6 +1911,7 @@ fn take_nas_security_context(to: &mut AmfUe, from: &AmfUe) {
     to.knas_int = from.knas_int;
     to.knas_enc = from.knas_enc;
     to.selected_int_algorithm = from.selected_int_algorithm;
+    to.eps_nas_algorithms = from.eps_nas_algorithms;
     to.selected_enc_algorithm = from.selected_enc_algorithm;
     to.dl_count = from.dl_count;
     to.ul_count = from.ul_count;
@@ -2194,6 +2183,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
         location_evaluated,
         secure_exchange,
         smc_complete_ul_count,
+        eps_algorithms,
         as_rekeying,
         location_reports,
         emergency_service_request,
@@ -2225,6 +2215,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     live.location_evaluated = location_evaluated;
     live.secure_exchange = secure_exchange;
     live.smc_complete_ul_count = smc_complete_ul_count;
+    live.eps_algorithms = eps_algorithms;
     live.as_rekeying = as_rekeying;
     live.location_reports = location_reports;
     live.emergency_service_request = emergency_service_request;
@@ -2285,6 +2276,7 @@ fn take_connection_and_security(live: &mut UeNasContext, copy: UeNasContext) {
     u.nh = c.nh;
     u.selected_enc_algorithm = c.selected_enc_algorithm;
     u.selected_int_algorithm = c.selected_int_algorithm;
+    u.eps_nas_algorithms = c.eps_nas_algorithms;
     u.nas_tsc = c.nas_tsc;
     u.nas_ksi = c.nas_ksi;
     u.nas_ue_tsc = c.nas_ue_tsc;
@@ -2516,6 +2508,7 @@ impl UeNasContext {
             identity_requested: None,
             reauth_rollback: None,
             keys_before: None,
+            eps_algorithms: Default::default(),
             emergency_service_request: None,
             pending_idle_move: None,
             claimed_identity: None,
@@ -2646,6 +2639,7 @@ impl UeNasContext {
             u.knas_enc = [0; 16];
             u.selected_int_algorithm = 0;
             u.selected_enc_algorithm = 0;
+            u.eps_nas_algorithms = None;
             u.ul_count = 0;
             u.dl_count = 0;
             u.ul_count_established = false;
@@ -2936,6 +2930,8 @@ pub struct NgapServer {
     ho_preparation_wait: Duration,
     /// UEs whose gNB gets a new AS key when a running procedure has ended (#2810).
     waiting_as_keys: std::collections::BTreeSet<u64>,
+    /// The UEs that did not take EPS NAS algorithms.
+    eps_algorithms_refused: eps_algorithms::Refusals,
     /// UEs that information of the UDM waits for, until their state lets it go (#3494).
     ue_information_due: std::collections::BTreeSet<u64>,
     /// Releases that wait for the acknowledgement of such information.
@@ -3927,6 +3923,7 @@ impl NgapServer {
             handover_target_release_psis: HashMap::new(),
             handover_cancelled_psis: HashMap::new(),
             waiting_as_keys: Default::default(),
+            eps_algorithms_refused: Default::default(),
             ue_information_due: Default::default(),
             releases_held: Default::default(),
             location_reporting: Default::default(),
@@ -6375,8 +6372,25 @@ impl NgapServer {
                 );
                 return Ok(());
             };
+            // The answer to a SECURITY MODE COMMAND has a header type for a new 5G NAS security
+            // context. After the one for the EPS NAS algorithms the context is not new: its
+            // COUNTs go on, and a COUNT of before is a replay.
+            let of_current = sec_hdr
+                == security_header::INTEGRITY_PROTECTED_AND_CIPHERED_WITH_NEW_5G_NAS_SECURITY_CONTEXT
+                && state.eps_algorithms.answer_can_come();
+            let of_type = if of_current {
+                nas_security::of_current_context(sec_hdr)
+            } else {
+                sec_hdr
+            };
             let mut decoded =
-                nas_security::nas_5gs_security_decode(&mut state.amf_ue, sec_hdr, &ul_nas.nas_pdu);
+                nas_security::nas_5gs_security_decode(&mut state.amf_ue, of_type, &ul_nas.nas_pdu);
+            // Only a SECURITY MODE COMPLETE has this header type (TS 24.501 §9.3.1).
+            let is_complete =
+                |plain: &Vec<u8>| plain.get(2) == Some(&message_type::SECURITY_MODE_COMPLETE);
+            if of_current && decoded.as_ref().is_ok_and(|plain| !is_complete(plain)) {
+                decoded = Err(nas_security::NasSecurityError::InvalidHeader);
+            }
             let mac_failed = std::mem::take(&mut state.amf_ue.mac_failed);
             // #2370 review m2: both decoders set `mac_failed` only on their way to
             // `Err(MacVerificationFailed)`, so a decoded message always passed the check.
@@ -6580,6 +6594,17 @@ impl NgapServer {
                 .await?;
             }
             message_type::SECURITY_MODE_COMPLETE => {
+                if self
+                    .second_control_completed(
+                        association_id,
+                        ul_nas.amf_ue_ngap_id,
+                        ul_nas.ran_ue_ngap_id,
+                        &inner,
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
                 self.handle_security_mode_complete_nas(
                     association_id,
                     ul_nas.amf_ue_ngap_id,
@@ -6608,6 +6633,9 @@ impl NgapServer {
                     "Security Mode Reject from UE {} (5GMM cause #{cause}); aborting procedure",
                     ul_nas.amf_ue_ngap_id
                 );
+                if let Some(state) = self.ue_auth_state.get(ul_nas.amf_ue_ngap_id) {
+                    self.eps_algorithms_not_taken(&state, false);
+                }
                 // TS 24.501 Section 5.4.2.5: abort the procedure; the network
                 // releases the N1 signalling connection.
                 self.abort_release_ue(
@@ -6751,6 +6779,7 @@ impl NgapServer {
                 .await?;
             }
             message_type::SERVICE_REQUEST => {
+                self.end_second_control(ul_nas.amf_ue_ngap_id).await;
                 self.handle_service_request_nas(
                     association_id,
                     ul_nas.amf_ue_ngap_id,
@@ -7085,6 +7114,12 @@ impl NgapServer {
             if let Some(guti) = req.guti.as_ref().filter(|_| integrity_protected) {
                 s.guti_was_used(guti.tmsi);
             }
+            // TS 24.501 §5.4.2.7 c): this request ends a control for the EPS NAS algorithms.
+            if s.eps_algorithms.second_runs() {
+                s.retx = None;
+            }
+            s.eps_algorithms.end();
+            s.eps_algorithms.proved = integrity_protected && s.amf_ue.selected_int_algorithm != 0;
             s.registration_session_ies = session_ies;
             s.amf_ue.disaster_roaming = req.disaster_roaming;
             s.slices_reselected = None;
@@ -7182,6 +7217,12 @@ impl NgapServer {
                 .is_some_and(|s| s.amf_ue.security_context_available && s.registered);
             if has_live_context && integrity_protected {
                 log::info!("Periodic Registration Update from UE {amf_ue_ngap_id}");
+                let then = eps_algorithms::AfterControl::Update {
+                    requested: Vec::new(),
+                };
+                if !req.disaster_roaming && self.begin_second_control(amf_ue_ngap_id, then).await? {
+                    return Ok(());
+                }
                 self.send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
                     .await?;
                 return Ok(());
@@ -7402,18 +7443,22 @@ impl NgapServer {
                 };
                 self.ue_auth_state.insert(amf_ue_ngap_id, state);
                 if accept_under_current_context {
-                    // It can ask for other slices (TS 24.501 §5.5.1.3.2).
-                    if self.begin_slice_selection(amf_ue_ngap_id, &req.requested_nssai)
-                        || self.begin_slice_information(amf_ue_ngap_id)
+                    let requested = req.requested_nssai;
+                    // TS 24.501 §5.4.2.2: not for disaster roaming services.
+                    if !req.disaster_roaming
+                        && self
+                            .begin_second_control(
+                                amf_ue_ngap_id,
+                                eps_algorithms::AfterControl::Update {
+                                    requested: requested.clone(),
+                                },
+                            )
+                            .await?
                     {
                         return Ok(());
                     }
-                    log::info!(
-                        "Mobility Registration Update from UE {amf_ue_ngap_id}, integrity \
-                         verified under its current NAS security context: accepted"
-                    );
                     return self
-                        .send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
+                        .accept_update(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &requested)
                         .await;
                 }
 
@@ -7730,6 +7775,7 @@ impl NgapServer {
                     s.amf_ue.knas_enc = known.knas_enc;
                     s.amf_ue.selected_int_algorithm = known.selected_int_algorithm;
                     s.amf_ue.selected_enc_algorithm = known.selected_enc_algorithm;
+                    s.amf_ue.eps_nas_algorithms = known.eps_nas_algorithms;
                     s.amf_ue.ul_count = known.ul_count;
                     s.amf_ue.dl_count = known.dl_count;
                     s.amf_ue.ul_count_established = known.ul_count_established;
@@ -8449,7 +8495,7 @@ impl NgapServer {
         state.amf_ue.knas_int.copy_from_slice(&knas_int);
         state.amf_ue.knas_enc.copy_from_slice(&knas_enc);
 
-        let Some(smc_plain) = gmm_build::build_security_mode_command(&state.amf_ue) else {
+        let Some(smc_plain) = self.first_security_mode_command(&mut state, None) else {
             log::error!(
                 "UE {amf_ue_ngap_id}: could not build the Security Mode Command for the \
                  unauthenticated emergency registration; refusing rather than leaving the UE \
@@ -8840,10 +8886,9 @@ impl NgapServer {
         // Security Mode Command: plain inner built by gmm_build (replaying the
         // UE's actual capabilities), wrapped integrity-protected with the new
         // 5G NAS security context (TS 24.501 Section 5.4.2.2)
-        let Some(smc_plain) = gmm_build::build_security_mode_command_after(
-            &state.amf_ue,
-            confirm.eap_message.as_deref(),
-        ) else {
+        let Some(smc_plain) =
+            self.first_security_mode_command(&mut state, confirm.eap_message.as_deref())
+        else {
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return Ok(());
         };
@@ -9090,12 +9135,20 @@ impl NgapServer {
         // parameter of the K_gNB of this connection (TS 33.501 §6.8.1.1.2.2, Annex A.9).
         // Only a SECURITY MODE COMPLETE that passed the integrity check gets here
         // (TS 24.501 §4.4.4.3).
-        self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+        let told = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
             s.smc_complete_ul_count = Some(s.amf_ue.ul_count);
+            let eps = s.eps_algorithms.accepted_with_the_first();
+            if eps.is_some() {
+                s.amf_ue.eps_nas_algorithms = eps;
+            }
             // The UE took the new 5G NAS security context into use, so the old one is gone.
             s.reauth_rollback = None;
             s.keys_before = None;
+            eps.is_some()
         });
+        if told == Some(true) {
+            self.eps_algorithms_taken(amf_ue_ngap_id);
+        }
 
         // #2370 review m5: the security mode control was for a SERVICE REQUEST, unless
         // the UE has since sent a REGISTRATION REQUEST, whose own security mode control
@@ -9233,7 +9286,7 @@ impl NgapServer {
         // Applied IN PLACE (#570): this used `ue_auth_state.get`, which returns a
         // clone, so the PEI/IMEISV, the replayed Requested NSSAI and the T3560 stop
         // below were all written to a copy and dropped.
-        let Some(need_pei) = self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
+        let Some(retransmissions) = self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
             // The Requested NSSAI comes from the integrity-protected replay only (TS 24.501
             // §4.4.6). Without one the subscription and the PLMN decide.
             state.amf_ue.requested_nssai.clear();
@@ -9248,6 +9301,9 @@ impl NgapServer {
                 state.guti_was_used(guti.tmsi);
             }
             if let Some((request, session_ies)) = whole_request {
+                // What an unprotected request said is not kept beside the protected one.
+                state.amf_ue.ue_network_capability = Default::default();
+                state.eps_algorithms.proved = true;
                 request.store_ies(state);
                 state.amf_ue.requested_nssai = request.requested_nssai;
                 if session_ies.is_some() {
@@ -9262,13 +9318,14 @@ impl NgapServer {
                 }
             }
             // Stop T3560
-            if matches!(
-                state.retx,
-                Some(NasRetx {
-                    timer: NasProcTimer::T3560,
-                    ..
-                })
-            ) {
+            let mut retransmissions = 0;
+            if let Some(NasRetx {
+                timer: NasProcTimer::T3560,
+                retries,
+                ..
+            }) = &state.retx
+            {
+                retransmissions = *retries;
                 state.retx = None;
             }
 
@@ -9301,21 +9358,41 @@ impl NgapServer {
                 pos += 1;
             }
 
-            let mut need_pei = false;
-            if state.amf_ue.pei.is_none() {
-                need_pei = true;
-                state.pei_requested = true;
-            }
-            need_pei
+            retransmissions
         }) else {
             return Ok(());
         };
-        self.as_key_after_security_mode(amf_ue_ngap_id).await;
         // #1731: the UE is authenticated and the NAS security context is in use. A context
         // the old AMF transferred for another subscriber goes back now. The UE's own is
         // committed with its registration (`apply_completion`).
         self.return_foreign_context(amf_ue_ngap_id);
 
+        // TS 24.501 §5.4.2.4. Before the gNB gets a key: that one is of the last control.
+        let then = eps_algorithms::AfterControl::Registration { retransmissions };
+        if self.begin_second_control(amf_ue_ngap_id, then).await? {
+            return Ok(());
+        }
+        self.registration_is_secured(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
+            .await
+    }
+
+    /// The NAS security mode controls of a registration are done. The gNB gets its key, and the
+    /// registration goes on, with the PEI if the AMF does not have it yet.
+    async fn registration_is_secured(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+    ) -> Result<()> {
+        self.as_key_after_security_mode(amf_ue_ngap_id).await;
+        let need_pei = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            let need_pei = s.amf_ue.pei.is_none();
+            s.pei_requested |= need_pei;
+            need_pei
+        });
+        let Some(need_pei) = need_pei else {
+            return Ok(());
+        };
         if need_pei {
             // PEI not provided: Identity Request for IMEISV (protected),
             // TS 24.501 Section 5.4.3 / TS 23.502 step 11
@@ -9343,6 +9420,28 @@ impl NgapServer {
         }
 
         self.complete_registration(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
+            .await
+    }
+
+    /// Accept the registration update that the UE protected with its current 5G NAS security
+    /// context. It can ask for other slices (TS 24.501 §5.5.1.3.2).
+    async fn accept_update(
+        &mut self,
+        association_id: u64,
+        amf_ue_ngap_id: u64,
+        ran_ue_ngap_id: u32,
+        requested: &[SNssai],
+    ) -> Result<()> {
+        if self.begin_slice_selection(amf_ue_ngap_id, requested)
+            || self.begin_slice_information(amf_ue_ngap_id)
+        {
+            return Ok(());
+        }
+        log::info!(
+            "Registration Update from UE {amf_ue_ngap_id}, integrity verified under its current \
+             NAS security context: accepted"
+        );
+        self.send_registration_accept(association_id, amf_ue_ngap_id, ran_ue_ngap_id)
             .await
     }
 
@@ -11152,6 +11251,7 @@ impl NgapServer {
         state.gnb_has_ue_ambr = false;
         // #2390: no SECURITY MODE COMPLETE on this connection yet.
         state.smc_complete_ul_count = None;
+        state.eps_algorithms.end();
         state.as_rekeying = Default::default();
         state.location_reports = None;
         serving_network::apply_initial_ue_message(&mut state.amf_ue, initial_ue);
@@ -19822,6 +19922,9 @@ impl NgapServer {
                     retx.timer,
                     retx.retries
                 );
+                if retx.timer == NasProcTimer::T3560 {
+                    self.eps_algorithms_not_taken(&state, true);
+                }
                 let association_id = state.association_id;
                 // #2405: a protected message goes again at the next downlink NAS COUNT,
                 // not at the COUNT its first copy used, which the UE has already seen.
@@ -20499,8 +20602,10 @@ impl NgapServer {
         nas_cause: u8,
     ) -> Result<()> {
         if self.restore_reauth_rollback(amf_ue_ngap_id) {
-            self.ue_auth_state
-                .with_mut(amf_ue_ngap_id, |s| s.retx = None);
+            self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+                s.retx = None;
+                s.eps_algorithms.end();
+            });
             let Some(cmd) = crate::ngap_asn1::build_ue_context_release_command_asn1(
                 amf_ue_ngap_id,
                 ran_ue_ngap_id,
@@ -23376,6 +23481,7 @@ pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFi
     ue.dl_count = m.dl_count;
     ue.selected_int_algorithm = m.nia;
     ue.selected_enc_algorithm = m.nea;
+    ue.eps_nas_algorithms = Some(m.eps_algorithms);
     ue.nas_ksi = m.ngksi;
     // TSC = 1: "mapped security context" (TS 24.501 §9.11.3.32), §8.6.2.
     ue.nas_tsc = 1;
@@ -23389,6 +23495,7 @@ pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFi
     ue.ue_network_capability = crate::context::UeNetworkCapability {
         eea: m.ue_eps_caps.0,
         eia: m.ue_eps_caps.1,
+        ..Default::default()
     };
     ue.nhcc = crate::n26_eps_to_5gs::STORED_NCC_AFTER_HANDOVER_REQUEST;
     ue.nh = m.stored_nh;
@@ -25290,6 +25397,7 @@ impl NgapServer {
                 state.secure_exchange = false;
                 state.keys_before = None;
                 state.smc_complete_ul_count = None;
+                state.eps_algorithms.end();
                 state.as_rekeying = Default::default();
                 state.location_reports = None;
                 // #1442: a recommendation from an earlier release is stale; the
@@ -27494,6 +27602,8 @@ struct ParsedRegistrationRequest {
     /// write-never and the AMF could not obey §5.5.1.2.4 — which makes signalling
     /// `IWK N26` conditional on exactly this bit.
     s1_mode: bool,
+    /// The S1 UE network capability IE (IEI 0x17, TS 24.501 §9.11.3.48).
+    s1_capability: Option<crate::context::UeNetworkCapability>,
     /// It supports slice groups (NSSRG, §9.11.3.1 octet 7 bit 1). `None` without the IE.
     nssrg: Option<bool>,
     /// It supports slice groups for cell reselection and random access (NSAG, bit 6 of the same
@@ -27545,6 +27655,9 @@ impl ParsedRegistrationRequest {
         // EPC NAS support, from the UE's 5GMM capability IE (§9.11.3.1 octet 3 bit 1): the
         // Registration Accept indicates IWK N26 only to a UE that has it (§5.5.1.2.4).
         ue.gmm_capability.s1_mode = self.s1_mode;
+        if let Some(capability) = &self.s1_capability {
+            ue.ue_network_capability = capability.clone();
+        }
         // #3089: for the LMF. A request without the IE (a periodic update, or the
         // cleartext part of an initial one) says nothing about LPP.
         if self.lpp.is_some() {
@@ -28546,6 +28659,17 @@ fn parse_registration_request_pdu(nas: &[u8]) -> Option<ParsedRegistrationReques
                     let octet7 = contents.get(4).copied().unwrap_or(0);
                     req.nssrg = Some(octet7 & 0x01 != 0);
                     req.nsag = Some(octet7 & 0x20 != 0);
+                }
+                pos += 2 + len;
+            }
+            // S1 UE network capability (IEI 0x17, TLV, TS 24.501 §9.11.3.48).
+            0x17 => {
+                if pos + 1 >= nas.len() {
+                    break;
+                }
+                let len = nas[pos + 1] as usize;
+                if let Some(value) = nas.get(pos + 2..pos + 2 + len) {
+                    req.s1_capability = crate::context::UeNetworkCapability::read(value);
                 }
                 pos += 2 + len;
             }
@@ -29799,6 +29923,7 @@ fn end_ng_connection(
     state.secure_exchange = false;
     state.keys_before = None;
     state.smc_complete_ul_count = None;
+    state.eps_algorithms.end();
     state.as_rekeying = Default::default();
     state.location_reports = None;
     state.procedure = RegistrationProcedure::default();
@@ -29850,6 +29975,7 @@ mod tests {
     mod eap_authentication_tests;
     /// Handler-level tests asserting what amfd SENDS (#760, ...), in their own file.
     mod emergency_pei_tests;
+    mod eps_algorithms_tests;
     // #2690: UEs in the E-UTRA cells of an ng-eNB.
     mod eutra_location_tests;
     /// #2833: event subscriptions for a group of UEs.
@@ -56213,6 +56339,13 @@ mod eps_to_5gs_tests {
             .await
             .expect("the HandoverRequest is prepared");
         assert_eq!(target, ASSOC, "the gNB the Target Identification names");
+        // TS 33.501 §8.4.2 step 3: those the UE used with the MME, for its way back (#3717).
+        let seeded = ngap.ue_auth_state.get(amf_ue_ngap_id).expect("the UE");
+        let of_the_mme = crate::context::EpsNasAlgorithms {
+            integrity: 2,
+            ciphering: 1,
+        };
+        assert_eq!(seeded.amf_ue.eps_nas_algorithms, Some(of_the_mme));
         let hr = match nextgcore_ngap_gen::decode(&request).unwrap() {
             nextgcore_ngap_gen::NGAP_PDU::InitiatingMessage(m) => m,
             other => panic!("{other:?}"),

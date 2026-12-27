@@ -321,6 +321,9 @@ pub(crate) struct ReceivedSecurity {
     nia: u8,
     nea: u8,
     capability: UeSecurityCapability,
+    /// What the UE has for a move to EPS (TS 33.501 §6.7.2 NOTE 2a).
+    eps_algorithms: Option<crate::context::EpsNasAlgorithms>,
+    s1_capability: Option<crate::context::UeNetworkCapability>,
     /// The K_AMF was derived from the one that the UE has (`keyAmfHDerivationInd`).
     derived: bool,
     /// The NH is a K_gNB of the K_AMF, which no gNB has had (`keyAmfChangeInd`).
@@ -456,6 +459,19 @@ impl ReceivedSecurity {
             .filter(|c| usize::from(c[1]) == c.len() - 2)
             .ok_or("ueSecurityCapability is missing or malformed")?;
         let octet = |i: usize| capability.get(i + 2).copied().unwrap_or(0);
+        // What is not readable is as good as absent: the UE is told again.
+        let eps = &mm["epsNasSecurityMode"];
+        let eps_algorithms = algorithm(&eps["integrityAlgorithm"], "EIA")
+            .zip(algorithm(&eps["cipheringAlgorithm"], "EEA"))
+            .map(|(integrity, ciphering)| crate::context::EpsNasAlgorithms {
+                integrity,
+                ciphering,
+            });
+        let s1_capability = mm["s1UeNetworkCapability"]
+            .as_str()
+            .and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok())
+            .filter(|c| c.len() >= 4 && c[0] == 0x17 && usize::from(c[1]) == c.len() - 2)
+            .and_then(|c| crate::context::UeNetworkCapability::read(&c[2..]));
         Ok(Self {
             kamf,
             next_hop: None,
@@ -472,6 +488,8 @@ impl ReceivedSecurity {
                 eea: octet(2),
                 eia: octet(3),
             },
+            eps_algorithms,
+            s1_capability,
             derived,
             new_as_key,
             other_algorithms: false,
@@ -495,6 +513,10 @@ impl ReceivedSecurity {
         ue.selected_int_algorithm = self.nia;
         ue.selected_enc_algorithm = self.nea;
         ue.ue_security_capability = self.capability.clone();
+        ue.eps_nas_algorithms = self.eps_algorithms;
+        if let Some(capability) = self.s1_capability.clone() {
+            ue.ue_network_capability = capability;
+        }
         // TS 33.501 Annex A.8.
         let nas_key = |kind, algorithm| {
             nextgcore_crypt::kdf::nextgcore_kdf_nas_5gs(kind, algorithm, &self.kamf)
