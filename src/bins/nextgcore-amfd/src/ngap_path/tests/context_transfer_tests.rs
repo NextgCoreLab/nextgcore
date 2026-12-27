@@ -75,6 +75,9 @@ pub(super) async fn peers(no_udm: bool) -> (nextgcore_sbi::server::SbiServer, u1
                                 .encode(transfer_for(sm_ref)),
                         }));
                     }
+                    if sm_ref.starts_with("resynched-") {
+                        return ok(json!({ "supportedFeatures": body["supportedFeatures"] }));
+                    }
                     return SResp::no_content();
                 }
                 if uri.ends_with("/am-data") {
@@ -166,6 +169,8 @@ struct Moved {
     /// The sessions on its record.
     sessions: Vec<u8>,
     ebis: Vec<(u8, u8)>,
+    /// Those whose SMF is told of a restored UE (#3628).
+    resynched: Vec<u8>,
     took: Duration,
 }
 
@@ -255,6 +260,9 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
     let sessions = (1..=15)
         .filter(|psi| holds_session(&server, id, *psi))
         .collect();
+    let smfs = server.sm_context_smfs.iter();
+    let resynched = smfs.filter(|((ue, _), smf)| *ue == id && smf.amf_resynched);
+    let resynched = resynched.map(|((_, psi), _)| *psi).collect();
     let ebis = server.ue_auth_state.get(id).map(|state| {
         let ebis = state.amf_ue.assigned_ebis.iter();
         ebis.map(|e| (e.pdu_session_id, e.ebi)).collect()
@@ -266,6 +274,7 @@ async fn move_in(id: u64, how: Move, sessions: impl FnOnce(u16) -> Value) -> Mov
         ics,
         sessions,
         ebis: ebis.unwrap_or_default(),
+        resynched,
         took,
     }
 }
@@ -293,7 +302,7 @@ async fn a_mobility_registration_takes_the_sessions_over() {
             kept,
             session(port, 2, "slice-2", 2),
             session(port, 3, "refuse-3", 1),
-            session(port, 4, "keep-4", 1),
+            session(port, 4, "resynched-4", 1),
             non_3gpp,
             no_context,
             // The same session again, and IDs that are none.
@@ -307,11 +316,14 @@ async fn a_mobility_registration_takes_the_sessions_over() {
 
     assert_eq!(moved.sessions, [1, 4]);
     assert_eq!(moved.ebis, [(1, 5)]);
+    // #3628: the SMF of the other one did not name the feature.
+    assert_eq!(moved.resynched, [4]);
     let told = bodies(&moved.calls, "/keep-1/modify");
     assert_eq!(told.len(), 1, "{told:?}");
     let amf_id = crate::sbi_path::amf_id_hex(&super::local_guami().amf_id);
     assert_eq!(told[0]["servingNfId"], json!(amf_instance_id()));
     assert_eq!(told[0]["guami"]["amfId"], json!(amf_id));
+    assert_eq!(told[0]["supportedFeatures"], "4000000000");
     assert_eq!(
         told[0]["servingNetwork"],
         json!({ "mcc": "001", "mnc": "01" })

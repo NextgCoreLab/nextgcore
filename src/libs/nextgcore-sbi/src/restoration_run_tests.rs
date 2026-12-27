@@ -1185,3 +1185,117 @@ async fn the_requests_of_a_run_ask_the_scp_for_one_attempt_3647() {
     let requests = requests.lock().unwrap();
     assert!(requests.iter().all(|r| r.as_deref() == Some("no-retries")));
 }
+
+fn these(keys: &[u32]) -> HashSet<u32> {
+    keys.iter().copied().collect()
+}
+
+/// Until `n` requests were made.
+async fn sent(udm: &Udm, n: usize) {
+    while udm.sent().len() < n {
+        assert!(udm.start.elapsed() < secs(1000), "{:?}", udm.sent());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// #3628: [`Run::first`] brings a UE before the others that wait, and each is restored once.
+#[tokio::test(start_paused = true)]
+async fn a_ue_can_be_brought_forward_3628() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    run.add(0..100, None, udm.send(|_, _| Outcome::Done));
+    sent(&udm, 10).await;
+    assert!(run.first(&these(&[70, 80, 500])));
+    sent(&udm, 12).await;
+    let mut next = udm.keys()[10..12].to_vec();
+    next.sort_unstable();
+    assert_eq!(next, [70, 80]);
+    // The pace is kept.
+    assert!(udm.start.elapsed() >= Duration::from_millis(200));
+    // One that is restored, or that nobody added.
+    assert!(!run.first(&these(&[70, 500])));
+    over(&run).await;
+    let mut keys = udm.keys();
+    keys.sort_unstable();
+    assert_eq!(keys, (0..100).collect::<Vec<_>>());
+    assert_eq!(run.counts().restored, 100);
+}
+
+/// #3628: neither does it wait for the random start of the run, which is that of the others.
+#[tokio::test(start_paused = true)]
+async fn a_ue_that_is_brought_forward_does_not_wait_for_the_start_3628() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(Pace {
+        starts_within: secs(10_000_000),
+        ..Pace::default()
+    });
+    run.add(0..100, None, udm.send(|_, _| Outcome::Done));
+    tokio::time::sleep(secs(1)).await;
+    assert_eq!(udm.keys(), [0_u32; 0]);
+    assert!(run.first(&these(&[50])));
+    tokio::time::sleep(secs(1)).await;
+    assert!(run.first(&these(&[99])));
+    tokio::time::sleep(secs(100)).await;
+    assert_eq!(udm.keys(), [50, 99]);
+    assert_eq!(run.counts().waiting, 98);
+
+    // A run in which nobody is left ends before its start.
+    let run = Run::new(run.pace());
+    run.add(0..2, None, udm.send(|_, _| Outcome::Done));
+    assert!(run.first(&these(&[0, 1])));
+    over(&run).await;
+    assert_eq!(run.counts().restored, 2);
+}
+
+/// #3628: a UE that is under way is not sent a second time.
+#[tokio::test(start_paused = true)]
+async fn a_ue_under_way_is_not_brought_forward_3628() {
+    let udm = Udm::new(secs(5));
+    let run = Run::new(at_once());
+    run.add(0..2, None, udm.send(|_, _| Outcome::Done));
+    sent(&udm, 1).await;
+    assert!(!run.first(&these(&[0])));
+    over(&run).await;
+    assert_eq!(udm.keys(), [0, 1]);
+}
+
+/// #3628: a UE that the UDM refused waits for its next try no longer, but has no more tries.
+#[tokio::test(start_paused = true)]
+async fn a_refused_ue_that_is_brought_forward_is_tried_at_once_3628() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    run.add([7], None, udm.send(|_, _| Outcome::Refused));
+    for tries in 1..=TRIES as usize {
+        sent(&udm, tries).await;
+        assert!(udm.start.elapsed() < Duration::from_millis(500), "{tries}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(run.first(&these(&[7])), tries < TRIES as usize);
+    }
+    over(&run).await;
+    assert_eq!(udm.keys(), [7; TRIES as usize]);
+    assert_eq!(run.counts().given_up, 1);
+}
+
+/// #3628: the pause of a UDM that does not answer holds for a UE that is brought forward too.
+/// It is the one that shows whether the UDM answers again.
+#[tokio::test(start_paused = true)]
+async fn a_ue_that_is_brought_forward_waits_for_the_udm_3628() {
+    let udm = Udm::new(Duration::from_millis(5));
+    let run = Run::new(at_once());
+    let answer = |_, before| match before {
+        0 => Outcome::Busy(Some(secs(30))),
+        _ => Outcome::Done,
+    };
+    run.add(0..20, None, udm.send(answer));
+    sent(&udm, 1).await;
+    tokio::time::sleep(secs(5)).await;
+    let before = udm.sent().len();
+    assert!(run.first(&these(&[15])));
+    tokio::time::sleep(secs(5)).await;
+    assert_eq!(udm.sent().len(), before);
+    sent(&udm, before + 1).await;
+    assert_eq!(udm.sent()[before].0, 15);
+    assert!(udm.sent()[before].1 >= secs(30));
+    over(&run).await;
+    assert_eq!(run.counts().restored, 20);
+}

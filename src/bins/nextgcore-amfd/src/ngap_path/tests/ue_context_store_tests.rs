@@ -418,6 +418,7 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
                     prefix: "/pfx".to_string(),
                 }),
                 binding: Some("bl=nf-set; nfset=set-2385".to_string()),
+                amf_resynched: true,
             },
         ),
     ];
