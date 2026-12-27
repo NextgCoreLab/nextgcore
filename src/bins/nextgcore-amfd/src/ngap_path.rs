@@ -29785,11 +29785,11 @@ mod tests {
     mod integrity_failure_tests;
     /// #2684: location reporting.
     mod location_reporting_tests;
-    // #2809, #2812: which registrations NAS congestion control refuses, and for how long.
     /// #1334: the `/metrics` counters follow the NGAP and NAS on the wire.
     mod metrics_tests;
     pub(super) mod mobility_restriction_tests;
     mod n2_dtls_tests;
+    // #2809, #2812: which registrations NAS congestion control refuses, and for how long.
     mod nas_congestion_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
