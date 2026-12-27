@@ -20,6 +20,7 @@ use nextgcore_sbi::server::{
 };
 use nextgcore_sbi::types::NfType;
 use serde::Deserialize;
+use stale::CleanUp;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -662,15 +663,15 @@ async fn bsf_sbi_route(request: SbiRequest) -> SbiResponse {
 /// BSF-supported SBI feature bitmask (TS 29.521 Table 5.8-1, hex encoding).
 /// Feature 1 = MultiUeAddr (bit 0 / 0x1, not supported); feature 2 =
 /// BindingUpdate (bit 1 / 0x2, PATCH wired); feature 3 = SamePcf (bit 2 / 0x4,
-/// duplicate detection, bsfd-07). BSF advertises BindingUpdate + SamePcf.
-const BSF_SUPPORTED_FEATURES: u64 = 0x6;
+/// duplicate detection, bsfd-07). BSF advertises BindingUpdate + SamePcf, and
+/// [`STALE_REGISTRATION_BIT`].
+const BSF_SUPPORTED_FEATURES: u64 = 0x6 | STALE_REGISTRATION_BIT;
 
 /// SamePcf feature bit (TS 29.521 Table 5.8-1, feature 3 = bit 2).
 const SAME_PCF_BIT: u64 = 0x4;
 
 /// StaleRegistration feature bit (TS 29.521 Table 5.8-1, feature 9 = bit 8): the BSF
-/// asks at `cleanUpCallbackUri` whether a binding is still valid (#3009). Offered on
-/// PDU session bindings only: UE and MBS bindings are not asked about.
+/// asks at `cleanUpCallbackUri` whether a binding is still valid (#3009, #3210).
 const STALE_REGISTRATION_BIT: u64 = 0x100;
 
 /// 400 ProblemDetails for a missing mandatory PcfBinding attribute.
@@ -1048,15 +1049,14 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
         .and_then(|v| v.as_str())
         .and_then(|s| u64::from_str_radix(s, 16).ok())
         .unwrap_or(0);
-    let negotiated_features = consumer_feat & (BSF_SUPPORTED_FEATURES | STALE_REGISTRATION_BIT);
+    let negotiated_features = consumer_feat & BSF_SUPPORTED_FEATURES;
 
-    // #3009: where the PCF answers whether this binding is still valid.
-    let clean_up_callback = binding_data
-        .get("cleanUpCallbackUri")
-        .and_then(|v| v.as_str());
-    if let Some(refused) = clean_up_callback.and_then(refuse_clean_up_callback) {
-        return refused;
-    }
+    // #3009: a binding lives until its PCF removes it, or until the `expiry` the PCF
+    // gave. Age alone does not end it: the BSF asks the PCF.
+    let clean_up = match clean_up_of(&binding_data, negotiated_features) {
+        Ok(clean_up) => clean_up,
+        Err(refused) => return *refused,
+    };
 
     // bsfd-07: SamePcf duplicate detection.
     // Only when the SamePcf feature was negotiated AND paraCom is present.
@@ -1125,11 +1125,7 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
             sess.recovery_time = text("recoveryTime");
             sess.pcf_diam_host = pcf_diam_host.map(str::to_string);
             sess.pcf_diam_realm = pcf_diam_realm.map(str::to_string);
-            // #3009: a binding lives until its PCF removes it, or until the `expiry`
-            // the PCF gave. Age alone does not end it: the BSF asks the PCF.
-            if negotiated_features & STALE_REGISTRATION_BIT != 0 {
-                sess.set_clean_up_callback(clean_up_callback);
-            }
+            sess.clean_up = clean_up;
             let now = nextgcore_sbi::datetime::now_epoch_secs() as i64;
             let context = ctx.read().map_err(|_| context::BindingRefused::Full)?;
             Ok(context.sess_add_same_pcf(sess, same_pcf.as_ref(), now))
@@ -1149,7 +1145,7 @@ async fn handle_pcf_binding_create(request: &SbiRequest) -> SbiResponse {
                 "PCF Binding created (id={}, expiry={:?}, stale checks={})",
                 sess.binding_id,
                 sess.expiry,
-                sess.stale_check_at.is_some()
+                sess.clean_up.check_at.is_some()
             );
 
             send_session_events();
@@ -1193,6 +1189,30 @@ fn refuse_clean_up_callback(uri: &str) -> Option<SbiResponse> {
         "cleanUpCallbackUri is not an absolute http or https URI",
         Some("OPTIONAL_IE_INCORRECT"),
     ))
+}
+
+/// Where to ask about a new binding (#3009, #3210). `Err`: the 400 for a URI that is not one.
+fn clean_up_of(body: &serde_json::Value, features: u64) -> Result<CleanUp, Box<SbiResponse>> {
+    let uri = body.get("cleanUpCallbackUri").and_then(|v| v.as_str());
+    if let Some(refused) = uri.and_then(refuse_clean_up_callback) {
+        return Err(Box::new(refused));
+    }
+    let supported = features & STALE_REGISTRATION_BIT != 0;
+    Ok(CleanUp::at(uri.filter(|_| supported)))
+}
+
+/// Apply `cleanUpCallbackUri` of a PATCH, for a PCF that supports it.
+fn patch_clean_up(
+    clean_up: &mut CleanUp,
+    patch: &serde_json::Value,
+    features: u64,
+) -> Result<(), Box<SbiResponse>> {
+    if features & STALE_REGISTRATION_BIT != 0
+        && !matches!(patch_str(patch, "cleanUpCallbackUri"), Patch::Keep)
+    {
+        *clean_up = clean_up_of(patch, features)?;
+    }
+    Ok(())
 }
 
 /// The end points of a PCF, and its `pcfId`, `pcfSetId` and `bindLevel`, as far as
@@ -2054,18 +2074,9 @@ async fn handle_pcf_binding_update(binding_id: &str, request: &SbiRequest) -> Sb
             Patch::Keep => {}
         }
 
-        // #3009: PcfBindingPatch.cleanUpCallbackUri, for a PCF that supports it.
-        if sess.management_features & STALE_REGISTRATION_BIT != 0 {
-            match patch_str(&update_data, "cleanUpCallbackUri") {
-                Patch::Clear => sess.set_clean_up_callback(None),
-                Patch::Set(uri) => {
-                    if let Some(refused) = refuse_clean_up_callback(uri) {
-                        return refused;
-                    }
-                    sess.set_clean_up_callback(Some(uri));
-                }
-                Patch::Keep => {}
-            }
+        let features = sess.management_features;
+        if let Err(refused) = patch_clean_up(&mut sess.clean_up, &update_data, features) {
+            return *refused;
         }
 
         // supi / gpsi
@@ -2320,6 +2331,10 @@ async fn handle_pcf_ue_binding_create(request: &SbiRequest) -> SbiResponse {
         .and_then(|s| u64::from_str_radix(s, 16).ok())
         .unwrap_or(0);
     let negotiated = consumer_feat & BSF_SUPPORTED_FEATURES;
+    let clean_up = match clean_up_of(&data, negotiated) {
+        Ok(clean_up) => clean_up,
+        Err(refused) => return *refused,
+    };
 
     let binding_id = uuid::Uuid::new_v4().to_string();
     let binding = context::PcfUeBinding {
@@ -2349,6 +2364,7 @@ async fn handle_pcf_ue_binding_create(request: &SbiRequest) -> SbiResponse {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
         management_features: negotiated,
+        clean_up,
     };
 
     let ctx = bsf_self();
@@ -2502,6 +2518,9 @@ async fn handle_pcf_ue_binding_update(binding_id: &str, request: &SbiRequest) ->
     patch_opt!(b.pcf_set_id, "pcfSetId");
     patch_opt!(b.bind_level, "bindLevel");
     patch_opt!(b.recovery_time, "recoveryTime");
+    if let Err(refused) = patch_clean_up(&mut b.clean_up, &data, b.management_features) {
+        return *refused;
+    }
     match data.get("pcfForUeIpEndPoints") {
         Some(serde_json::Value::Null) => b.pcf_ip.clear(),
         Some(v) if v.is_array() => b.pcf_ip = parse_pcf_ip_endpoints(v),
@@ -2761,6 +2780,11 @@ async fn handle_pcf_mbs_binding_create(request: &SbiRequest) -> SbiResponse {
         .and_then(|v| v.as_str())
         .and_then(|s| u64::from_str_radix(s, 16).ok())
         .unwrap_or(0);
+    let negotiated = consumer_feat & BSF_SUPPORTED_FEATURES;
+    let clean_up = match clean_up_of(&data, negotiated) {
+        Ok(clean_up) => clean_up,
+        Err(refused) => return *refused,
+    };
 
     let binding_id = uuid::Uuid::new_v4().to_string();
     let binding = context::PcfMbsBinding {
@@ -2790,7 +2814,8 @@ async fn handle_pcf_mbs_binding_create(request: &SbiRequest) -> SbiResponse {
             .get("recoveryTime")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
-        management_features: consumer_feat & BSF_SUPPORTED_FEATURES,
+        management_features: negotiated,
+        clean_up,
     };
 
     let stored = ctx.read().map(|g| g.mbs_binding_add(binding.clone()));
@@ -2961,6 +2986,9 @@ async fn handle_pcf_mbs_binding_update(binding_id: &str, request: &SbiRequest) -
         return refused;
     }
 
+    if let Err(refused) = patch_clean_up(&mut b.clean_up, &data, b.management_features) {
+        return *refused;
+    }
     match patch_str(&data, "pcfFqdn") {
         Patch::Clear => b.pcf_fqdn = None,
         Patch::Set(s) => b.pcf_fqdn = Some(s.to_string()),
@@ -6088,7 +6116,7 @@ mod tests {
             let sess = held(&id).expect("stored");
             assert_eq!(sess.expiry_epoch, None, "{id}");
             assert!(!sess.is_expired(i64::MAX), "{id}");
-            assert_eq!(sess.stale_check_at, None, "no callback, no question");
+            assert_eq!(sess.clean_up.check_at, None, "no callback, no question");
             client
                 .delete(&format!("{path}/{id}"))
                 .await
@@ -6160,7 +6188,7 @@ mod tests {
             .await
             .expect("POST");
         let old_pcf = created_id(&old_pcf);
-        assert!(held(&old_pcf).is_some_and(|s| s.clean_up_callback.is_none()));
+        assert!(held(&old_pcf).is_some_and(|s| s.clean_up.callback.is_none()));
         let refused = client
             .post_json(
                 path,
@@ -6177,11 +6205,12 @@ mod tests {
             for id in [&live, &gone] {
                 let mut sess = held(id).expect("still stored");
                 assert!(
-                    sess.stale_check_at
+                    sess.clean_up
+                        .check_at
                         .is_some_and(|t| t > context::now_epoch()),
                     "a question is planned for later"
                 );
-                sess.stale_check_at = Some(0);
+                sess.clean_up.check_at = Some(0);
                 assert!(bsf_self().read().unwrap().sess_update(&sess));
             }
             stale::ask_about_due(context::now_epoch());
@@ -6209,7 +6238,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(held(&gone).is_none(), "the PCF called it invalid");
-        assert!(held(&live).is_some_and(|s| s.stale_check_at.is_some_and(|t| t > 0)));
+        assert!(held(&live).is_some_and(|s| s.clean_up.check_at.is_some_and(|t| t > 0)));
         assert!(held(&old_pcf).is_some());
         assert_eq!(*asked.lock().unwrap(), vec![ids.clone(), ids]);
 
@@ -6218,7 +6247,7 @@ mod tests {
         req.http
             .set_content(json!({ "cleanUpCallbackUri": null }).to_string());
         assert_eq!(client.send_request(req).await.expect("PATCH").status, 200);
-        assert!(held(&live).is_some_and(|s| s.stale_check_at.is_none()));
+        assert!(held(&live).is_some_and(|s| s.clean_up.check_at.is_none()));
 
         for id in [live, old_pcf] {
             client
