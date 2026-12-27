@@ -2011,32 +2011,42 @@ async fn a_derived_kamf_goes_to_the_other_amf_3578() {
         rig.ue(ue, &[1]);
         rig.server.ue_auth_state.with_mut(ue, change);
         let before = ue_of(&rig.server, ue);
-        let sent = rig.asks(&required(ue, &[1])).await;
-        assert!(is_command(&sent), "{what}: {sent:?}");
-        let body = body_of(&rig.created(ue)[0]);
-        let kamf = kdf::nextgcore_kdf_kamf_prime(&KAMF, 1, 9);
-        let kgnb = kdf::nextgcore_kdf_kgnb_and_kn3iwf(&kamf, u32::MAX, 1);
-        assert_eq!(
-            body["ueContext"]["seafData"],
-            json!({
-                "ngKsi": { "tsc": "NATIVE", "ksi": 4 },
-                "keyAmf": { "keyType": "KAMF", "keyVal": hex(&kamf) },
-                "nh": hex(&kgnb),
-                "ncc": 0,
-                "keyAmfChangeInd": true,
-                "keyAmfHDerivationInd": true,
-            }),
-            "{what}"
-        );
-        assert!(!body.to_string().contains(&hex(&KAMF)), "{what}");
-        assert_eq!(body["ueContext"]["mmContextList"][0]["nasDownlinkCount"], 9);
-        rig.cancels(ue).await;
-        rig.turn().await;
-        rig.at_gnb();
-        rig.is_here(ue, what);
-        let held = ue_of(&rig.server, ue);
-        assert_eq!((held.kamf, held.as_kamf), (KAMF, before.as_kamf), "{what}");
-        assert_eq!((held.nhcc, held.nh, held.dl_count), (2, NH, 10), "{what}");
+        // Each attempt has another COUNT, and so another K_AMF'.
+        for (attempt, count) in [(0, 9), (1, 10)] {
+            let sent = rig.asks(&required(ue, &[1])).await;
+            assert!(is_command(&sent), "{what}: {sent:?}");
+            let body = body_of(&rig.created(ue)[attempt]);
+            let kamf = kdf::nextgcore_kdf_kamf_prime(&KAMF, 1, count);
+            let kgnb = kdf::nextgcore_kdf_kgnb_and_kn3iwf(&kamf, u32::MAX, 1);
+            assert_eq!(
+                body["ueContext"]["seafData"],
+                json!({
+                    "ngKsi": { "tsc": "NATIVE", "ksi": 4 },
+                    "keyAmf": { "keyType": "KAMF", "keyVal": hex(&kamf) },
+                    "nh": hex(&kgnb),
+                    "ncc": 0,
+                    "keyAmfChangeInd": true,
+                    "keyAmfHDerivationInd": true,
+                }),
+                "{what}"
+            );
+            assert!(!body.to_string().contains(&hex(&KAMF)), "{what}");
+            assert_eq!(
+                body["ueContext"]["mmContextList"][0]["nasDownlinkCount"],
+                count
+            );
+            rig.cancels(ue).await;
+            rig.turn().await;
+            rig.at_gnb();
+            rig.is_here(ue, what);
+            let held = ue_of(&rig.server, ue);
+            assert_eq!((held.kamf, held.as_kamf), (KAMF, before.as_kamf), "{what}");
+            assert_eq!(
+                (held.nhcc, held.nh, held.dl_count),
+                (2, NH, count + 1),
+                "{what}"
+            );
+        }
         rig.end(ue);
     }
 }

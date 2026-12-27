@@ -3586,6 +3586,22 @@ fn is_emergency_request_type(request_type: Option<u8>) -> bool {
 }
 /// The spacing of the re-selection attempts within the window.
 const ESTABLISHMENT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Why NAS congestion control does not refuse a UE that connected with this RRC Establishment
+/// Cause (TS 24.501 §5.3.9 c), e) and f)).
+fn exempt_establishment_cause(cause: u8) -> Option<&'static str> {
+    use crate::ngap_types::RrcEstablishmentCause as C;
+    let is = |of: C| cause == of as u8;
+    if is(C::Emergency) {
+        Some("the lower layers indicate an emergency")
+    } else if is(C::MtAccess) {
+        Some("the UE answers a page")
+    } else if is(C::HighPriorityAccess) || is(C::MpsPriorityAccess) || is(C::McsPriorityAccess) {
+        Some("the UE connected with high priority access")
+    } else {
+        None
+    }
+}
+
 /// Record the RRC Establishment Cause of the connection `ue` is on
 /// ([`NgapServer::note_establishment_cause`]).
 fn set_establishment_cause(ue: &mut AmfUe, rrc_establishment_cause: u8) {
@@ -7032,19 +7048,21 @@ impl NgapServer {
             return Ok(());
         }
 
-        // TS 24.501 §5.3.5: NAS-level congestion control. Under overload the AMF sheds
+        // TS 24.501 §5.3.9: NAS-level congestion control. Under overload the AMF sheds
         // load by refusing the registration with 5GMM cause #22 and a T3346 back-off, so
         // the UE waits instead of retrying immediately. Without it the AMF has no
         // NAS-level defence at all: every refused UE comes straight back.
-        //
-        // EMERGENCY registrations are exempt, and that exemption is the reason this check
-        // is here rather than at the reject sites: §5.3.5 forbids applying congestion
-        // control to emergency services, and a regulatory obligation must not be shed.
-        if req.registration_type != crate::gmm_build::registration_type::EMERGENCY {
-            if let Some(backoff) = self.nas_congestion_backoff() {
+        if let Some(backoff) = self.nas_congestion_backoff() {
+            let exempt = self.congestion_exemption(amf_ue_ngap_id, &req, integrity_protected);
+            if let Some(why) = exempt {
+                log::info!(
+                    "NAS congestion: the registration of UE {amf_ue_ngap_id} goes on: {why} \
+                     (TS 24.501 §5.3.9)"
+                );
+            } else {
                 log::warn!(
                     "NAS congestion: rejecting registration from UE {amf_ue_ngap_id} with \
-                     5GMM #22 and a {backoff}s T3346 back-off (TS 24.501 §5.3.5)"
+                     5GMM #22 and a {backoff}s T3346 back-off (TS 24.501 §5.3.9)"
                 );
                 let reject = gmm_build::build_registration_reject_with_backoff(
                     GmmCause::Congestion,
@@ -19093,6 +19111,39 @@ impl NgapServer {
         }
     }
 
+    /// Why congestion control does not refuse the registration `req` of UE `amf_ue_ngap_id`,
+    /// if one of the cases of TS 24.501 §5.3.9 a), c), e) and f) applies. A UE that has no
+    /// verified request yet is known by its establishment cause only, not by its subscription.
+    fn congestion_exemption(
+        &self,
+        amf_ue_ngap_id: u64,
+        req: &ParsedRegistrationRequest,
+        integrity_protected: bool,
+    ) -> Option<&'static str> {
+        if req.registration_type == crate::gmm_build::registration_type::EMERGENCY {
+            return Some("it is for emergency services");
+        }
+        let of_ue = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            let ue = &s.amf_ue;
+            (
+                ue.rrc_establishment_cause,
+                integrity_protected && ue.priority_subscription,
+            )
+        });
+        let (cause, priority_subscription) = of_ue.unwrap_or_default();
+        if let Some(why) = cause.and_then(exempt_establishment_cause) {
+            return Some(why);
+        }
+        if priority_subscription {
+            return Some("the UE has a priority subscription");
+        }
+        let guti = req.guti.as_ref()?;
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        ctx.paging_is_running_for(guti.amf_set_id, guti.amf_pointer, guti.tmsi)
+            .then_some("the UE answers a page")
+    }
+
     /// Handle a UE Context Release Complete from a gNB (TS 38.413 §8.3.3.2).
     ///
     /// Decoded with the generated codec (#417 stage 4), which applies the §10.3.4.2
@@ -27643,16 +27694,10 @@ fn build_sm_context_identity(
         .map(|s| &s.amf_ue)
         .filter(|ue| ue.nr_tai.plmn_id != PlmnId::default() && ue.nr_cgi.cell_id != 0)
         .map(|ue| {
-            let (tai, cgi) = (&ue.nr_tai, &ue.nr_cgi);
+            let cgi = &ue.nr_cgi;
             serde_json::json!({
                 cgi.location_member(): {
-                    "tai": {
-                        "plmnId": {
-                            "mcc": tai.plmn_id.mcc(),
-                            "mnc": tai.plmn_id.mnc(),
-                        },
-                        "tac": format!("{:06x}", tai.tac),
-                    },
+                    "tai": crate::namf_server::tai_json(&ue.nr_tai),
                     cgi.member(): cgi.to_json(),
                 }
             })
@@ -29519,7 +29564,7 @@ fn handover_target_id_json(target: &crate::ngap_types::TargetId) -> Option<serde
         "ranNodeId": crate::namf_server::global_ran_node_id_json(&plmn, *gnb_id, *gnb_id_len),
         "tai": {
             "plmnId": { "mcc": tai_plmn.mcc(), "mnc": tai_plmn.mnc() },
-            "tac": format!("{tac:06x}"),
+            "tac": crate::namf_server::tac_hex(tac),
         },
     }))
 }
@@ -29800,6 +29845,8 @@ mod tests {
     pub(super) mod mobility_restriction_tests;
     mod move_to_eps_tests;
     mod n2_dtls_tests;
+    // #2809, #2812: which registrations NAS congestion control refuses, and for how long.
+    mod nas_congestion_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
     // #2691: a gNB that removes the NG interface.
@@ -44836,12 +44883,12 @@ mod tests {
         assert_eq!(got_supi, supi, "the report names THIS UE");
         assert_eq!(
             (tac.as_str(), cell.as_str()),
-            ("0001", "000000042"),
+            ("000001", "000000042"),
             "the TARGET's TAI and cell, from the HandoverNotify's ULI, not the source's \
              TAC 0466 / cell 000033333"
         );
         let (_, tac, cell) = next_location_report(&mut cell_rx).await;
-        assert_eq!((tac.as_str(), cell.as_str()), ("0001", "000000042"));
+        assert_eq!((tac.as_str(), cell.as_str()), ("000001", "000000042"));
         sink.stop().await.expect("sink stop");
         cell_sink.stop().await.expect("sink stop");
     }
@@ -44891,7 +44938,7 @@ mod tests {
             .expect("handled");
 
         let (_, tac, nci) = next_location_report(&mut cell_rx).await;
-        assert_eq!((tac.as_str(), nci.as_str()), ("0001", "000000042"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000001", "000000042"));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(500), plain_rx.recv())
                 .await
@@ -45275,7 +45322,7 @@ mod tests {
 
         let (got, tac, nci) = next_location_report(&mut cell_rx).await;
         assert_eq!(got, supi);
-        assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         assert!(
             tokio::time::timeout(Duration::from_millis(500), plain_rx.recv())
                 .await
@@ -45364,7 +45411,7 @@ mod tests {
         assert_eq!(first["type"], "LOCATION_REPORT", "{first}");
         assert_eq!(first["supi"], supi);
         let nr = &first["location"]["nrLocation"];
-        assert_eq!(nr["tai"]["tac"], "1737", "{first}");
+        assert_eq!(nr["tai"]["tac"], "001737", "{first}");
         assert_eq!(nr["ncgi"]["nrCellId"], "000017371", "{first}");
         assert!(
             nr.get("ageOfLocationInformation").is_none(),
@@ -45528,7 +45575,7 @@ mod tests {
 
         let (got, tac, nci) = next_location_report(&mut rx).await;
         assert_eq!(got, supi);
-        assert_eq!((tac.as_str(), nci.as_str()), ("1819", "000018191"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("001819", "000018191"));
         let started = std::time::Instant::now();
         let body = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -45628,7 +45675,10 @@ mod tests {
             &now,
         );
         let (_, tac, _) = next_location_report(&mut crx).await;
-        assert_eq!(tac, "181A", "the CONTINUOUS subscriber is told the change");
+        assert_eq!(
+            tac, "00181A",
+            "the CONTINUOUS subscriber is told the change"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(500), prx.recv())
                 .await
@@ -45828,7 +45878,7 @@ mod tests {
         next_location_report(&mut rx).await;
         move_ue_1832(supi, 0x1833);
         let (_, tac, _) = next_location_report(&mut rx).await;
-        assert_eq!(tac, "1833");
+        assert_eq!(tac, "001833");
         let mut ended = false;
         for _ in 0..50 {
             if !sub_stored_1832(&sub_id) {
@@ -46413,7 +46463,7 @@ mod tests {
         assert_eq!(v["reportList"][0]["supi"], supi);
         assert_eq!(
             (nr["tai"]["tac"].as_str(), nr["ncgi"]["nrCellId"].as_str()),
-            (Some("0074"), Some("000051200")),
+            (Some("000074"), Some("000051200")),
             "the UE answered: its current location"
         );
         assert!(
@@ -46503,7 +46553,7 @@ mod tests {
         let (_, tac, nci) = next_location_report(&mut rx).await;
         assert_eq!(
             (tac.as_str(), nci.as_str()),
-            ("0075", "000051300"),
+            ("000075", "000051300"),
             "the last known location"
         );
 
@@ -46512,7 +46562,7 @@ mod tests {
         let _ = ngap.handle_initial_ue_message(1, &pdu).await;
         assert!(ngap.ue_auth_state.get(new_id).is_some(), "the UE is back");
         let (_, tac, nci) = next_location_report(&mut rx).await;
-        assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         ngap.ue_auth_state.remove(new_id);
         sink.stop().await.expect("sink stop");
     }
@@ -46644,7 +46694,7 @@ mod tests {
         );
         let moved = recv(&mut cont_rx).await;
         assert_eq!(
-            moved["reportList"][0]["location"]["nrLocation"]["tai"]["tac"], "1761",
+            moved["reportList"][0]["location"]["nrLocation"]["tai"]["tac"], "001761",
             "the positive control is told"
         );
         assert!(
@@ -46777,7 +46827,7 @@ mod tests {
         for rx in [&mut once_rx, &mut cont_rx] {
             let (got, tac, nci) = next_location_report(rx).await;
             assert_eq!(got, supi);
-            assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+            assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         }
         assert!(
             crate::context::amf_self()
@@ -46922,7 +46972,7 @@ mod tests {
         );
         let (got, tac, nci) = next_location_report(&mut rx).await;
         assert_eq!(got, supi);
-        assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         assert!(page().is_none(), "the page was answered");
         ngap.ue_auth_state.remove(new_id);
         sink.stop().await.expect("sink stop");
@@ -47096,7 +47146,7 @@ mod tests {
 
         let (got, tac, nci) = next_location_report(&mut cell_rx).await;
         assert_eq!(got, supi);
-        assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         assert!(
             tokio::time::timeout(Duration::from_millis(500), plain_rx.recv())
                 .await
@@ -48316,19 +48366,19 @@ mod tests {
 
         // No baseline: the first evaluation is a report to both.
         ngap.report_location_change(ue);
-        assert_eq!(next_location_report(&mut plain_rx).await.1, "000A");
-        assert_eq!(next_location_report(&mut ran_rx).await.1, "000A");
+        assert_eq!(next_location_report(&mut plain_rx).await.1, "00000A");
+        assert_eq!(next_location_report(&mut ran_rx).await.1, "00000A");
 
         // A new TA on the same association: the TA subscriber only.
         ngap.ue_auth_state
             .with_mut(ue, |s| s.amf_ue.nr_tai.tac = 0x0B);
         ngap.report_location_change(ue);
-        assert_eq!(next_location_report(&mut plain_rx).await.1, "000B");
+        assert_eq!(next_location_report(&mut plain_rx).await.1, "00000B");
 
         // Same TA, another association: the RAN_NODE subscriber only.
         ngap.ue_auth_state.with_mut(ue, |s| s.association_id = 2);
         ngap.report_location_change(ue);
-        assert_eq!(next_location_report(&mut ran_rx).await.1, "000B");
+        assert_eq!(next_location_report(&mut ran_rx).await.1, "00000B");
         assert!(
             tokio::time::timeout(Duration::from_millis(500), plain_rx.recv())
                 .await

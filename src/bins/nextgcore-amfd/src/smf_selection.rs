@@ -353,10 +353,7 @@ fn best(known: &[NfInstance], session: &SessionToServe, emergency: bool) -> Opti
 /// percent-encoded.
 fn criteria(session: &SessionToServe) -> Vec<(Factor, String)> {
     let slices = json!([snssai_to_json(&session.s_nssai)]);
-    let tai = json!({
-        "plmnId": { "mcc": session.tai.plmn_id.mcc(), "mnc": session.tai.plmn_id.mnc() },
-        "tac": format!("{:06X}", session.tai.tac & 0x00FF_FFFF),
-    });
+    let tai = crate::namf_server::tai_json(&session.tai);
     let mut query = vec![
         (Factor::Snssais, slices.to_string()),
         (Factor::Tai, tai.to_string()),

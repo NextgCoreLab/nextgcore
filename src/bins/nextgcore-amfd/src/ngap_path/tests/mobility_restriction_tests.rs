@@ -25,6 +25,8 @@ pub(in crate::ngap_path) struct List {
     pub(in crate::ngap_path) allowed: Option<Vec<u32>>,
     pub(in crate::ngap_path) not_allowed: Option<Vec<u32>>,
     pub(in crate::ngap_path) no_epc: bool,
+    /// The restrictions of RATs and of the EPC are the same in each of them.
+    pub(in crate::ngap_path) equivalent: Vec<Vec<u8>>,
 }
 
 pub(super) const PLMN_001_01: [u8; 3] = [0x00, 0xF1, 0x10];
@@ -39,19 +41,24 @@ pub(in crate::ngap_path) fn only(serving: [u8; 3]) -> List {
 }
 
 impl List {
-    /// Every entry is for the serving PLMN.
+    /// The tracking areas are of the serving PLMN. The restrictions of RATs and of the EPC are
+    /// for it and for each equivalent PLMN.
     fn read(list: g::MobilityRestrictionList) -> Self {
         let mut read = Self {
             serving: list.serving_plmn.0,
             ..Self::default()
         };
-        assert!(list.equivalent_plm_ns.is_none());
+        let equivalent = list.equivalent_plm_ns.map(|e| e.0).unwrap_or_default();
+        read.equivalent = equivalent.into_iter().map(|plmn| plmn.0).collect();
+        let mut plmns_with_rats = Vec::new();
+        let mut no_epc_in = None;
         let tacs = |tacs: Vec<g::TAC>| -> Vec<u32> {
             let number = |tac: g::TAC| tac.0.iter().fold(0, |n, o| (n << 8) | u32::from(*o));
             tacs.into_iter().map(number).collect()
         };
         for item in list.rat_restrictions.map(|r| r.0).unwrap_or_default() {
-            assert_eq!(item.plmn_identity.0, read.serving);
+            plmns_with_rats.push(item.plmn_identity.0);
+            let before = (read.rats, read.rats_by_role);
             read.rats = Some(item.rat_restriction_information.0.into_vec()[0]);
             for entry in item.ie_extensions.map(|e| e.0).unwrap_or_default() {
                 assert_eq!((entry.id.0, entry.criticality.0), (180, 1));
@@ -62,6 +69,13 @@ impl List {
                     info.secondary_rat_restriction.0.into_vec()[0],
                 ));
             }
+            if plmns_with_rats.len() > 1 {
+                assert_eq!(before, (read.rats, read.rats_by_role));
+            }
+        }
+        if read.rats.is_some() {
+            assert_eq!(plmns_with_rats[0], read.serving);
+            assert_eq!(plmns_with_rats[1..], read.equivalent);
         }
         let forbidden = list.forbidden_area_information.map(|f| f.0);
         for item in forbidden.unwrap_or_default() {
@@ -81,6 +95,12 @@ impl List {
                     assert_eq!((entry.id.0, entry.criticality.0, kind.0), (161, 1, 0));
                     read.no_epc = true;
                 }
+                Value::Id_CNTypeRestrictionsForEquivalent(items) => {
+                    assert_eq!((entry.id.0, entry.criticality.0), (160, 1));
+                    assert!(items.0.iter().all(|item| item.cn_type.0 == 0));
+                    let plmns = items.0.into_iter().map(|item| item.plmn_identity.0);
+                    no_epc_in = Some(plmns.collect::<Vec<_>>());
+                }
                 Value::Id_NPN_MobilityInformation(
                     g::NPN_MobilityInformation::SNPN_MobilityInformation(snpn),
                 ) => {
@@ -91,6 +111,8 @@ impl List {
                 other => panic!("another extension: {other:?}"),
             }
         }
+        let expected = read.no_epc && !read.equivalent.is_empty();
+        assert_eq!(no_epc_in, expected.then(|| read.equivalent.clone()));
         read
     }
 }
@@ -148,6 +170,120 @@ pub(super) fn all_told(server: &mut NgapServer) -> Vec<(u8, Option<List>)> {
 pub(super) fn area(kind: &str, tacs: &[u32]) -> Value {
     let tacs: Vec<String> = tacs.iter().map(|tac| format!("{tac:06X}")).collect();
     json!({ "restrictionType": kind, "areas": [{ "tacs": tacs }] })
+}
+
+/// The PLMN with equivalent ones: no other test has a UE in it.
+const SHARING: [u8; 3] = [0x22, 0xF8, 0x30];
+
+fn sharing() -> PlmnId {
+    PlmnId::new("228", "03")
+}
+
+/// The equivalent PLMNs of [`sharing`], until this is dropped.
+struct Equivalent;
+
+impl Equivalent {
+    fn set(plmns: &[PlmnId]) -> Self {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        let of_ours = (sharing(), plmns.to_vec());
+        ctx.equivalent_plmns = HashMap::from([of_ours]);
+        Self
+    }
+}
+
+impl Drop for Equivalent {
+    fn drop(&mut self) {
+        let ctx = crate::context::amf_self();
+        let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
+        ctx.equivalent_plmns.clear();
+    }
+}
+
+/// The equivalent PLMNs that the REGISTRATION ACCEPT of `ue` tells it.
+fn told_to_the_ue(ue: &AmfUe) -> Option<Vec<nextgcore_nas::common::types::PlmnId>> {
+    use nextgcore_nas::fiveg::message::{parse_5gmm_message, FiveGmmMessage};
+    let accept = crate::gmm_build::build_registration_accept(ue).expect("it encodes");
+    match parse_5gmm_message(&mut accept.into()) {
+        Ok(FiveGmmMessage::RegistrationAccept(accept)) => accept.equivalent_plmns,
+        other => panic!("not a REGISTRATION ACCEPT: {other:?}"),
+    }
+}
+
+/// The UE and the NG-RAN node are told the same equivalent PLMNs, with an MNC of 2 and of 3
+/// digits. What the subscription restricts there is told to the node (#3522).
+#[tokio::test]
+async fn both_are_told_the_equivalent_plmns_3522() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let ours = sharing();
+    let mut ue = subscribed(json!({}));
+    ue.nr_tai.plmn_id = ours.clone();
+    let none = only(SHARING);
+    assert_eq!((told_to_the_ue(&ue), read_back(&ue, &ours)), (None, none));
+
+    let plmns = [PlmnId::new("310", "410"), PlmnId::new("262", "02")];
+    let _set = Equivalent::set(&plmns);
+    let nas = [
+        nextgcore_nas::common::types::PlmnId::new([3, 1, 0], [4, 1, 0], 3),
+        nextgcore_nas::common::types::PlmnId::new([2, 6, 2], [0, 2, 0], 2),
+    ];
+    assert_eq!(told_to_the_ue(&ue), Some(nas.to_vec()));
+    let list = List {
+        equivalent: vec![PLMN_310_410.to_vec(), vec![0x62, 0xF2, 0x20]],
+        ..only(SHARING)
+    };
+    assert_eq!(read_back(&ue, &ours), list);
+
+    // Every kind of restriction. `read` checks which PLMNs they are for.
+    ue.am_data = Some(json!({
+        "forbiddenAreas": [{ "tacs": ["000009"] }],
+        "serviceAreaRestriction": area("ALLOWED_AREAS", &[7]),
+        "coreNetworkTypeRestrictions": ["EPC"],
+        "primaryRatRestrictions": ["EUTRA"],
+        "secondaryRatRestrictions": ["NR"],
+    }));
+    let restricted = List {
+        forbidden: vec![9],
+        allowed: Some(vec![7]),
+        no_epc: true,
+        rats: Some(0b1000_0000),
+        rats_by_role: Some((0b1000_0000, 0b0100_0000)),
+        ..list.clone()
+    };
+    assert_eq!(read_back(&ue, &ours), restricted);
+
+    // For emergency services only the restrictions fall away.
+    let emergency = MobilityRestrictionList::of(&ue, ours.clone(), true);
+    assert!(emergency.is_needed());
+    assert_eq!(List::read(emergency.to_ngap()), list);
+
+    // Another serving PLMN has none, and neither has an SNPN (TS 24.501 §5.5.1.2.4).
+    ue.am_data = None;
+    let other = PlmnId::new("310", "410");
+    assert_eq!(read_back(&ue, &other), only(PLMN_310_410));
+    ue.nr_tai.plmn_id = other;
+    assert_eq!(told_to_the_ue(&ue), None);
+    ue.nr_tai.plmn_id = ours.clone();
+    ue.snpn_nid = Some("7AB01234567".to_string());
+    assert_eq!(told_to_the_ue(&ue), None);
+    assert!(read_back(&ue, &ours).equivalent.is_empty());
+}
+
+/// Both lists have room for 15 equivalent PLMNs.
+#[tokio::test]
+async fn fifteen_equivalent_plmns_are_told_3522() {
+    let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
+    crate::context::amf_context_init(64, 1024, 4096);
+    let plmns: Vec<_> = (10..25)
+        .map(|n| PlmnId::new("310", &n.to_string()))
+        .collect();
+    let _set = Equivalent::set(&plmns);
+    let mut ue = subscribed(json!({ "ratRestrictions": ["EUTRA"] }));
+    ue.nr_tai.plmn_id = sharing();
+    assert_eq!(told_to_the_ue(&ue).map(|told| told.len()), Some(15));
+    let list = read_back(&ue, &sharing());
+    assert_eq!((list.equivalent.len(), list.rats), (15, Some(0x80)));
 }
 
 fn subscribed(data: Value) -> AmfUe {
