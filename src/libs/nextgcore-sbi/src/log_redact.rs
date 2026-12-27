@@ -13,8 +13,10 @@
 //! retained far more widely than the NF that holds the token.
 
 /// Path segments whose NEXT segment is a callback token.
-pub const CALLBACK_TOKEN_SEGMENTS: [&str; 33] = [
+pub const CALLBACK_TOKEN_SEGMENTS: [&str; 34] = [
     "nf-status-notify",
+    // amfd's DATA_RESTORATION_NOTIFICATION callbackUri (#3567).
+    "data-restoration-notify",
     "dereg-notify",
     "amf-location-notify",
     "amf-ues-in-area-notify",

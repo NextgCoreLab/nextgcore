@@ -46,6 +46,7 @@ pub mod cca_x5c; // The CCA's x5c chain and its NF-Instance-ID binding (issue #3
 pub mod cert_reload; // a listener uses renewed TLS files without a restart (#2929)
 pub mod constants;
 pub mod context;
+pub mod data_loss;
 pub mod data_restoration; // a UDR or UDM tells its consumers of a data loss (#2979)
 pub mod datetime; // TS 29.571 DateTime <-> epoch seconds (issue #94)
 pub mod delegated; // the SCP discovers the producer for this NF (#2931)
@@ -79,6 +80,7 @@ pub mod peer_cert; // NF identity from a verified TLS peer certificate (issue #1
 pub mod pubsub;
 mod redirect; // redirects to a known producer are followed (#2925)
 pub mod resource_scope; // resource/operation-level OAuth2 scopes, both ends (#1811)
+pub mod restoration_run; // the UEs' data is given to a UDM again, paced (#3567)
 pub mod revocation; // certificate revocation lists for TLS peers (#2928)
 pub mod scp;
 pub mod search_again;

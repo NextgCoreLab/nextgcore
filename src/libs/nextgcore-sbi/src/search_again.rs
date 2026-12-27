@@ -66,6 +66,40 @@ impl SearchAgain {
         self.searched(known().await, serves)
     }
 
+    /// The same for a list of subscribers, each of which can wait: there is also no more than
+    /// one search in [`BACK_OFF`] while no producer is known at all.
+    pub async fn unless_served_lately<
+        K: Future<Output = Vec<NfInstance>>,
+        S: Future<Output = ()>,
+    >(
+        &self,
+        known: impl Fn() -> K,
+        serves: impl Fn(&NfInstance) -> bool,
+        search: impl FnOnce() -> S,
+    ) -> Vec<NfInstance> {
+        let found = known().await;
+        if found.iter().any(&serves) {
+            return found;
+        }
+        let _turn = self.turn.lock().await;
+        let found = known().await;
+        if found.iter().any(&serves) || self.is_recent(&found) {
+            return found;
+        }
+        if tokio::time::timeout(TIMEOUT, Box::pin(search()))
+            .await
+            .is_err()
+        {
+            log::warn!("the NRF did not answer a new search in {TIMEOUT:?}");
+        }
+        let found = known().await;
+        if !found.iter().any(serves) {
+            let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            *last = Some((ids(&found), Instant::now()));
+        }
+        found
+    }
+
     fn searched(
         &self,
         found: Vec<NfInstance>,
@@ -185,6 +219,39 @@ mod tests {
         }
         nrf.lists.lock().unwrap().push("a");
         assert_eq!(nrf.finds(&again, "a").await, (true, 1));
+    }
+
+    /// Many subscribers that can wait cause one search in the back-off, also when no producer
+    /// is known at all.
+    #[tokio::test(start_paused = true)]
+    async fn many_that_wait_search_once_in_the_back_off_3567() {
+        for known in [&[][..], &["b"]] {
+            let (again, nrf) = (SearchAgain::new(), Nrf::of(known));
+            let searches = || nrf.searches.load(Ordering::SeqCst);
+            let find = || async {
+                let known = || async {
+                    let known = nrf.known.lock().unwrap();
+                    let instance = |id: &&str| NfInstance::new(*id, NfType::Udm);
+                    known.iter().map(instance).collect()
+                };
+                let search = || async {
+                    nrf.searches.fetch_add(1, Ordering::SeqCst);
+                    *nrf.known.lock().unwrap() = nrf.lists.lock().unwrap().clone();
+                };
+                let serves = |nf: &NfInstance| nf.id == "a";
+                let found = again.unless_served_lately(known, serves, search).await;
+                found.iter().any(serves)
+            };
+            for _ in 0..100 {
+                assert!(!find().await);
+            }
+            assert_eq!(searches(), 1, "{known:?}");
+            nrf.lists.lock().unwrap().push("a");
+            assert!(!find().await);
+            tokio::time::advance(BACK_OFF).await;
+            assert!(find().await && find().await);
+            assert_eq!(searches(), 2, "{known:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
