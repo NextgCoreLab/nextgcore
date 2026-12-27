@@ -4013,12 +4013,19 @@ impl AmfContext {
             .cloned()
     }
 
-    /// Remove expired subscriptions; returns how many were removed.
+    /// Remove expired subscriptions, with what waits to be sent for them (#2638); returns how
+    /// many were removed.
     pub fn event_subscriptions_remove_expired(&self) -> usize {
         let now = std::time::SystemTime::now();
         if let Ok(mut subs) = self.event_subscriptions.write() {
             let before = subs.len();
-            subs.retain(|_, s| s.expiry.map(|e| e > now).unwrap_or(true));
+            subs.retain(|id, s| {
+                let live = s.expiry.is_none_or(|e| e > now);
+                if !live {
+                    crate::event_delivery::forget(id);
+                }
+                live
+            });
             let removed = before - subs.len();
             if removed > 0 {
                 self.event_subscriptions_changed();

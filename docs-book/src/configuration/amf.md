@@ -438,6 +438,17 @@ When the UDM gives `sorInfo` with the Access and Mobility Subscription data of a
 - What waits is held in memory only. It is lost with a restart of the AMF, and, with a warning, when the UE is deregistered or moves to another AMF. The UDM can give it again with the subscription data of a registration.
 - An acknowledgement that the UDM does not take is tried again, for 5 minutes at most. A restart of the AMF drops one that it still waits for.
 
+## Event notifications
+
+The notifications of one `Namf_EventExposure` subscription are sent one after the other (#2638). A consumer that does not answer delays only its own.
+
+- After no answer, 429, 500, 502, 503 or 504 the AMF tries again, up to five times over about 15 seconds, or after the `Retry-After` of the consumer of at most 60 seconds. Any other answer is final.
+- A consumer can get a notification twice, when its answer was lost.
+- `maxReports` counts a report once, however often it is sent.
+- A notification that waited more than 5 minutes for its turn is not sent any more. At most 4096 wait for one subscription; then the oldest is dropped.
+- When the consumer unsubscribes, or the subscription expires, what still waits is not sent. When the last report of `maxReports` or a `ONE_TIME` report ended the subscription first, what still waits is sent. When it changes `eventNotifyUri`, what waits goes to the new URI.
+- A warning and `amf_event_notifications_given_up_total` count what was not delivered. Nothing is kept over a restart.
+
 ## Event subscriptions for a group
 
 A `Namf_EventExposure` subscription with a `groupId` is about each registered UE that has the group in the `internalGroupIds` of its Access and Mobility Subscription data (#2833, TS 29.518 §5.3.1). There is no setting for it; the UDR takes the groups from the subscriber record.
