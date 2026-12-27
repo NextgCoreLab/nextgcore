@@ -261,25 +261,27 @@ pub fn nrf_scheme(uri_scheme: UriScheme, profile: SbiProfile) -> UriScheme {
     }
 }
 
-/// The client configuration for dialling the NRF at `host:port` with
-/// `scheme` (already decided by [`nrf_scheme`]). `http` is exactly
-/// `SbiClientConfig::new`; `https` carries [`nrf_client_tls`].
 /// #1681: the largest NRF answer a client built from [`nrf_client_config`] reads:
 /// an NFProfile echo is a few tens of KiB and a discovery SearchResult a few MiB at
 /// most (amfd's own NRF discovery bound, #1674). A larger body, announced or
 /// streamed, is refused rather than buffered.
 pub const NRF_MAX_RESPONSE_BODY: usize = 4 * 1024 * 1024;
 
+/// The client configuration for dialling the NRF at `host:port` with
+/// `scheme` (already decided by [`nrf_scheme`]). `https` carries [`nrf_client_tls`],
+/// and so does `http` when there are [`crate::other_nrfs`].
 pub fn nrf_client_config(scheme: UriScheme, host: &str, port: u16) -> SbiClientConfig {
     let mut config = SbiClientConfig::new(host, port).with_max_response_body(NRF_MAX_RESPONSE_BODY);
     // #1667: whatever builds the client from this, its requests to the NRF carry
     // the process's NRF access token when one is installed.
     config.nrf_oauth2 = true;
-    if scheme == UriScheme::Http {
+    if scheme == UriScheme::Https {
+        config = config.with_https();
+    } else if !crate::other_nrfs::any() {
         return config;
     }
+    // For an http NRF these are for the other instances it may redirect to (#3360).
     let tls = nrf_client_tls();
-    let mut config = config.with_https();
     config.ca_cert = Some(tls.ca_cert);
     config.client_cert = tls.client_cert;
     config.client_key = tls.client_key;

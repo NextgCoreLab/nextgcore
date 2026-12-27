@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tokio_rustls::TlsConnector;
 
+use crate::client::{parse_connect_target, ConnectTarget};
 use crate::error::{SbiError, SbiResult};
 use crate::message::PlmnId;
-use crate::types::NfType;
+use crate::types::{NfType, UriScheme};
 
 // ============================================================================
 // The access token URI (TS 29.510 §5.4.2.2, §6.3)
@@ -2005,27 +2006,31 @@ impl OAuth2Client {
         .await?;
         let cert = consumer.forwarded_cert.as_deref();
 
-        let (status, body_bytes) = match &self.token_uri {
-            TokenUri::Only(path) => self.post_form(&mut sender, path, &body, cert).await?,
+        let at = |path: &str| format!("{}{path}", self.nrf_uri);
+        let mut answer = match &self.token_uri {
+            TokenUri::Only(path) => {
+                let uri = at(path);
+                self.post_form(&mut sender, &uri, &body, cert).await?
+            }
             TokenUri::StandardThenOld(old) if old.in_use(Instant::now()) => {
                 let answer = self
-                    .post_form(&mut sender, Self::TOKEN_PATH_BESPOKE, &body, cert)
+                    .post_form(&mut sender, &at(Self::TOKEN_PATH_BESPOKE), &body, cert)
                     .await?;
-                if answer.0 == 404 {
+                if answer.status == 404 {
                     old.stop();
                 }
                 answer
             }
             TokenUri::StandardThenOld(old) => {
                 let answer = self
-                    .post_form(&mut sender, Self::TOKEN_PATH_STANDARD, &body, cert)
+                    .post_form(&mut sender, &at(Self::TOKEN_PATH_STANDARD), &body, cert)
                     .await?;
                 // Only an NRF that does not know the URI gets the credentials again.
-                if answer.0 == 404 {
+                if answer.status == 404 {
                     let answer = self
-                        .post_form(&mut sender, Self::TOKEN_PATH_BESPOKE, &body, cert)
+                        .post_form(&mut sender, &at(Self::TOKEN_PATH_BESPOKE), &body, cert)
                         .await?;
-                    if answer.0 != 404 && old.start(Instant::now()) {
+                    if answer.status != 404 && old.start(Instant::now()) {
                         log::info!(
                             "The NRF {} does not serve {}: access tokens are requested at {}",
                             self.nrf_uri,
@@ -2039,6 +2044,17 @@ impl OAuth2Client {
                 }
             }
         };
+        // TS 29.510 §5.4.2.2.1: the NRF may send the request to another NRF instance (#3360).
+        for _ in 0..crate::other_nrfs::MAX_REDIRECTS {
+            let Some(uri) = answer.redirected_to() else {
+                break;
+            };
+            let what = "OAuth2 HTTP/2 connection error";
+            let nrf = Some(self.nrf_uri.as_str());
+            sender = Box::pin(http2_connect(uri, self.tls.as_ref(), nrf, what)).await?;
+            answer = self.post_form(&mut sender, uri, &body, cert).await?;
+        }
+        let (status, body_bytes) = (answer.status, answer.body);
 
         if status != 200 {
             return Err(SbiError::TokenRequestRefused {
@@ -2068,13 +2084,13 @@ impl OAuth2Client {
     async fn post_form(
         &self,
         sender: &mut hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>,
-        path: &str,
+        uri: &str,
         form: &bytes::Bytes,
         forwarded_cert: Option<&str>,
-    ) -> SbiResult<(u16, bytes::Bytes)> {
+    ) -> SbiResult<NrfAnswer> {
         let mut http_request = hyper::Request::builder()
             .method(hyper::Method::POST)
-            .uri(format!("{}{path}", self.nrf_uri))
+            .uri(uri)
             .header("content-type", "application/x-www-form-urlencoded");
         if let Some(cert) = forwarded_cert {
             http_request = http_request.header("x-forwarded-client-cert", cert);
@@ -2115,24 +2131,19 @@ impl OAuth2Client {
     }
 }
 
-/// Parse a URI like "http://host:port" into "host:port" for TCP connection.
-fn parse_uri_to_addr(uri: &str) -> SbiResult<String> {
-    let without_scheme = uri
-        .strip_prefix("https://")
-        .or_else(|| uri.strip_prefix("http://"))
-        .unwrap_or(uri);
-    let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
-    if host_port.is_empty() {
-        return Err(SbiError::InvalidUri("Empty NRF URI".into()));
-    }
-    Ok(host_port.to_string())
-}
-
-/// Scheme test that decides whether a connection uses TLS. The sole TLS
-/// trigger, kept pure so it is unit-testable without sockets.
-#[inline]
-fn uri_is_https(uri: &str) -> bool {
-    uri.starts_with("https://")
+/// Where a request to `uri` goes. Read as the check of a redirect reads it
+/// ([`crate::other_nrfs`]), so what is dialled is what was admitted. A configured NRF URI
+/// may leave out the scheme: it is `http` then.
+fn dial_target(uri: &str) -> SbiResult<ConnectTarget> {
+    let target = if uri.contains("://") {
+        parse_connect_target(uri)
+    } else {
+        parse_connect_target(&format!("http://{uri}"))
+    };
+    target.map_err(|_| {
+        let origin = crate::log_redact::target_origin(uri);
+        SbiError::InvalidUri(format!("no address of an NRF: {origin}"))
+    })
 }
 
 /// Open an HTTP/2 connection to the authority in `uri` and return its request
@@ -2159,27 +2170,21 @@ async fn http2_connect(
     nrf_uri: Option<&str>,
     conn_label: &'static str,
 ) -> SbiResult<hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>> {
-    let addr = parse_uri_to_addr(uri)?;
-    let https = uri_is_https(uri);
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(&addr);
-    let host = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
+    let target = dial_target(uri)?;
     // The token and key endpoints are the NRF's (it is the authorization
     // server, TS 33.501 §13.4.1.1), so without an explicit connector they are
     // dialled with the NRF client TLS: its CA, this NF's client certificate and
     // its server name (#1617). Public roots no longer stand in for the NRF's CA.
     // Resolved before dialling (#1690 review m5): an unusable TLS configuration
     // opens no connection.
-    let tls_setup = if https {
+    let tls_setup = if target.scheme == UriScheme::Https {
         Some(match tls {
             Some(c) => (c.clone(), None),
             None => {
                 let nrf = crate::nrf_tls::nrf_client_tls();
                 let is_nrf = nrf_uri
-                    .zip(crate::nrf_tls::parse_nrf_uri(uri))
-                    .is_some_and(|(n, (_, h, p))| crate::nrf_tls::is_nrf_authority(n, &h, p));
+                    .and_then(|nrf| dial_target(nrf).ok())
+                    .is_some_and(|nrf| (nrf.host, nrf.port) == (target.host.clone(), target.port));
                 (nrf.connector()?, nrf.server_name.filter(|_| is_nrf))
             }
         })
@@ -2188,14 +2193,14 @@ async fn http2_connect(
     };
     let stream = tokio::time::timeout(
         Duration::from_secs(5),
-        tokio::net::TcpStream::connect(&addr),
+        tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
     )
     .await
     .map_err(|_| SbiError::Timeout)?
     .map_err(|e| SbiError::ConnectionError(e.to_string()))?;
 
     if let Some((connector, verify_as)) = tls_setup {
-        let server_name = verify_as.unwrap_or_else(|| host.clone());
+        let server_name = verify_as.unwrap_or(target.host);
         let server_name = rustls::pki_types::ServerName::try_from(server_name)
             .map_err(|e| SbiError::TlsError(format!("Invalid server name: {e}")))?;
         let tls_stream = tokio::time::timeout(
@@ -2694,6 +2699,20 @@ pub const JWKS_MAX_BODY: usize = 256 * 1024;
 /// How long the NRF has to answer a token or key request, body included (#2910).
 const NRF_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What the NRF answered to a token or key request.
+struct NrfAnswer {
+    status: u16,
+    location: Option<String>,
+    body: bytes::Bytes,
+}
+
+impl NrfAnswer {
+    /// The other NRF instance's URI that this answer sends the request to, if it is followed.
+    fn redirected_to(&self) -> Option<&str> {
+        crate::other_nrfs::redirected_to(self.status, self.location.as_deref())
+    }
+}
+
 /// Send `request` and read the whole answer: its status and at most `max` body
 /// bytes, all within `limit` (#2910). The limit used to cover the headers only,
 /// so an NRF that stalled in the body held the caller for ever.
@@ -2703,14 +2722,19 @@ async fn exchange(
     max: usize,
     what: &str,
     limit: Duration,
-) -> SbiResult<(u16, bytes::Bytes)> {
+) -> SbiResult<NrfAnswer> {
     tokio::time::timeout(limit, async {
         let response = sender
             .send_request(request)
             .await
             .map_err(|e| SbiError::HyperError(e.to_string()))?;
         let status = response.status().as_u16();
-        Ok((status, read_bounded_body(response, max, what).await?))
+        let location = response.headers().get(hyper::header::LOCATION);
+        Ok(NrfAnswer {
+            status,
+            location: location.and_then(|l| l.to_str().ok()).map(String::from),
+            body: read_bounded_body(response, max, what).await?,
+        })
     })
     .await
     .map_err(|_| SbiError::Timeout)?
@@ -2755,16 +2779,24 @@ async fn fetch_jwks_from(
     nrf_uri: Option<&str>,
     limit: Duration,
 ) -> SbiResult<serde_json::Value> {
-    let mut sender = http2_connect(jwks_uri, tls, nrf_uri, "JWKS HTTP/2 connection error").await?;
-
-    let http_request = hyper::Request::builder()
-        .method(hyper::Method::GET)
-        .uri(jwks_uri)
-        .body(http_body_util::Full::new(bytes::Bytes::new()))
-        .map_err(|e| SbiError::ClientError(e.to_string()))?;
-
-    let (status, body_bytes) =
-        exchange(&mut sender, http_request, JWKS_MAX_BODY, "JWKS", limit).await?;
+    let get = |uri: String| async move {
+        let what = "JWKS HTTP/2 connection error";
+        let mut sender = http2_connect(&uri, tls, nrf_uri, what).await?;
+        let http_request = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(uri)
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .map_err(|e| SbiError::ClientError(e.to_string()))?;
+        exchange(&mut sender, http_request, JWKS_MAX_BODY, "JWKS", limit).await
+    };
+    let mut answer = get(jwks_uri.to_string()).await?;
+    for _ in 0..crate::other_nrfs::MAX_REDIRECTS {
+        let Some(uri) = answer.redirected_to().map(String::from) else {
+            break;
+        };
+        answer = get(uri).await?;
+    }
+    let (status, body_bytes) = (answer.status, answer.body);
 
     if status != 200 {
         return Err(SbiError::HttpError {
@@ -3632,21 +3664,46 @@ mod tests {
         assert_eq!(url_encode("a=b&c=d"), "a%3Db%26c%3Dd");
     }
 
+    /// #3360: the address that is dialled, and the name the certificate has to carry.
     #[test]
-    fn test_parse_uri_to_addr() {
-        assert_eq!(
-            parse_uri_to_addr("http://127.0.0.10:7777").unwrap(),
-            "127.0.0.10:7777"
-        );
-        assert_eq!(
-            parse_uri_to_addr("https://nrf.local:443").unwrap(),
-            "nrf.local:443"
-        );
-        assert_eq!(
-            parse_uri_to_addr("http://nrf:7777/some/path").unwrap(),
-            "nrf:7777"
-        );
-        assert!(parse_uri_to_addr("http://").is_err());
+    fn a_request_goes_to_the_address_that_was_checked_3360() {
+        for (uri, scheme, host, port) in [
+            ("https://nrf2.example", "https", "nrf2.example", 443),
+            (
+                "http://nrf2.example/oauth2/token",
+                "http",
+                "nrf2.example",
+                80,
+            ),
+            ("https://[fd00::2]/oauth2/token", "https", "fd00::2", 443),
+            ("https://[fd00::2]:7777", "https", "fd00::2", 7777),
+            (
+                "https://nrf2.example:7777?a=b",
+                "https",
+                "nrf2.example",
+                7777,
+            ),
+            ("https://nrf2.example?a=b", "https", "nrf2.example", 443),
+            ("https://NRF2.example.:7777/", "https", "nrf2.example", 7777),
+            // The forms of a configured NRF URI.
+            ("http://127.0.0.10:7777", "http", "127.0.0.10", 7777),
+            ("https://nrf.local:443", "https", "nrf.local", 443),
+            ("http://nrf:7777/some/path", "http", "nrf", 7777),
+            ("nrf:7777", "http", "nrf", 7777),
+        ] {
+            let target = dial_target(uri).expect(uri);
+            let read = (target.scheme.as_str(), target.host.as_str(), target.port);
+            assert_eq!(read, (scheme, host, port), "{uri}");
+            rustls::pki_types::ServerName::try_from(target.host).expect(uri);
+        }
+        for bad in [
+            "http://",
+            "ftp://nrf:7777",
+            "https://a@nrf:7777",
+            "https://nrf:x",
+        ] {
+            assert!(dial_target(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -3928,14 +3985,6 @@ mod tests {
     }
 
     // --- sbi-01: TLS for OAuth2 token + JWKS over https:// ---
-
-    #[test]
-    fn test_uri_is_https_scheme_branch() {
-        // The single TLS decision point.
-        assert!(uri_is_https("https://nrf:7777/x"));
-        assert!(!uri_is_https("http://nrf:7777/x"));
-        assert!(!uri_is_https("nrf:7777"));
-    }
 
     #[test]
     fn test_oauth2_client_tls_default_off() {
