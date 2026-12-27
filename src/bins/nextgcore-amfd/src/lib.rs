@@ -3048,11 +3048,13 @@ amf:
     - plmn_id: { mcc: 001, mnc: 01 }
       tac: 363
   plmn_support:
+    - plmn_id: { mcc: "228", mnc: "03" }
+      s_nssai: [ { sst: 1 } ]
+      equivalent_plmns: [ { mcc: "262", mnc: "02" } ]
     - plmn_id: { mcc: 001, mnc: 01 }
       s_nssai:
         - sst: 3
           sd: 999
-      equivalent_plmns: [ { mcc: "262", mnc: "02" } ]
   security:
     integrity_order: [ NIA3, NIA1 ]
     ciphering_order: [ NEA3, NEA1 ]
@@ -3157,7 +3159,8 @@ amf:
                 "plmn_support must reach the global context: it is the PLMN default the \
                  Allowed NSSAI selection falls back to"
             );
-            let equivalent = c.equivalent_plmns.get(&context::PlmnId::new("001", "01"));
+            // Of a PLMN that no other test has a UE in.
+            let equivalent = c.equivalent_plmns.get(&context::PlmnId::new("228", "03"));
             let expected = vec![context::PlmnId::new("262", "02")];
             assert_eq!(equivalent, Some(&expected), "#3522");
         }

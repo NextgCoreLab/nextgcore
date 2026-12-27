@@ -172,14 +172,21 @@ pub(super) fn area(kind: &str, tacs: &[u32]) -> Value {
     json!({ "restrictionType": kind, "areas": [{ "tacs": tacs }] })
 }
 
-/// The equivalent PLMNs of 001/01, until this is dropped.
+/// The PLMN with equivalent ones: no other test has a UE in it.
+const SHARING: [u8; 3] = [0x22, 0xF8, 0x30];
+
+fn sharing() -> PlmnId {
+    PlmnId::new("228", "03")
+}
+
+/// The equivalent PLMNs of [`sharing`], until this is dropped.
 struct Equivalent;
 
 impl Equivalent {
     fn set(plmns: &[PlmnId]) -> Self {
         let ctx = crate::context::amf_self();
         let mut ctx = ctx.write().unwrap_or_else(|e| e.into_inner());
-        let of_ours = (PlmnId::new("001", "01"), plmns.to_vec());
+        let of_ours = (sharing(), plmns.to_vec());
         ctx.equivalent_plmns = HashMap::from([of_ours]);
         Self
     }
@@ -209,10 +216,10 @@ fn told_to_the_ue(ue: &AmfUe) -> Option<Vec<nextgcore_nas::common::types::PlmnId
 async fn both_are_told_the_equivalent_plmns_3522() {
     let _ctx = crate::test_support::CONTEXT_GUARD.lock().await;
     crate::context::amf_context_init(64, 1024, 4096);
-    let ours = PlmnId::new("001", "01");
+    let ours = sharing();
     let mut ue = subscribed(json!({}));
     ue.nr_tai.plmn_id = ours.clone();
-    let none = only(PLMN_001_01);
+    let none = only(SHARING);
     assert_eq!((told_to_the_ue(&ue), read_back(&ue, &ours)), (None, none));
 
     let plmns = [PlmnId::new("310", "410"), PlmnId::new("262", "02")];
@@ -224,7 +231,7 @@ async fn both_are_told_the_equivalent_plmns_3522() {
     assert_eq!(told_to_the_ue(&ue), Some(nas.to_vec()));
     let list = List {
         equivalent: vec![PLMN_310_410.to_vec(), vec![0x62, 0xF2, 0x20]],
-        ..only(PLMN_001_01)
+        ..only(SHARING)
     };
     assert_eq!(read_back(&ue, &ours), list);
 
@@ -273,9 +280,9 @@ async fn fifteen_equivalent_plmns_are_told_3522() {
         .collect();
     let _set = Equivalent::set(&plmns);
     let mut ue = subscribed(json!({ "ratRestrictions": ["EUTRA"] }));
-    ue.nr_tai.plmn_id = PlmnId::new("001", "01");
+    ue.nr_tai.plmn_id = sharing();
     assert_eq!(told_to_the_ue(&ue).map(|told| told.len()), Some(15));
-    let list = read_back(&ue, &PlmnId::new("001", "01"));
+    let list = read_back(&ue, &sharing());
     assert_eq!((list.equivalent.len(), list.rats), (15, Some(0x80)));
 }
 

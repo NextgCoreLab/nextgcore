@@ -183,7 +183,7 @@ fn backoff_choices(configured: u64, percent: u64) -> Vec<u64> {
         .collect();
     choices.sort_unstable();
     choices.dedup();
-    if choices.is_empty() || configured == 0 {
+    if choices.is_empty() {
         return vec![configured];
     }
     choices
