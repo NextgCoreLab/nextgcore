@@ -754,6 +754,9 @@ pub struct HandoverRequest {
     pub ue_security_capabilities: UeSecurityCapabilities,
     /// Security Context
     pub security_context: SecurityContext,
+    /// The key in `security_context` is a K_gNB of a new K_AMF: New Security Context Indicator
+    /// (§9.3.1.55)
+    pub new_security_context: bool,
     /// PDU Session Resource Setup List
     pub pdu_session_list: Vec<PduSessionResourceSetupItemHoReq>,
     /// Allowed NSSAI
@@ -892,6 +895,9 @@ pub struct PathSwitchRequestAcknowledge {
     pub ue_security_capabilities: Option<UeSecurityCapabilities>,
     /// Security Context
     pub security_context: SecurityContext,
+    /// The key in `security_context` is a K_gNB of a new K_AMF: New Security Context Indicator
+    /// (§9.3.1.55)
+    pub new_security_context: bool,
     /// PDU Session Resource Switched List
     pub switched_list: Vec<PduSessionResourceSwitchedItem>,
     /// PDU Session Resource Released List (optional)
