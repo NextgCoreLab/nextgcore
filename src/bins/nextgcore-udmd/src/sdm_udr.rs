@@ -392,6 +392,9 @@ struct SavedSdmSubscription {
     #[serde(default)]
     callback_reference: Option<String>,
     monitored_resource_uris: Vec<String>,
+    /// #2733: absent in a record written before it.
+    #[serde(default)]
+    filter: crate::sm_data::SdmFilter,
     /// #1865 (R32 on #1936 M1): the verified consumer that created it, so it is
     /// still that consumer's after a restart. Absent in a record written before
     /// #1865; see [`restored_owner`].
@@ -466,6 +469,7 @@ fn saved(s: UdmSdmSubscription) -> SavedSdmSubscription {
         nf_instance_id: s.nf_instance_id,
         callback_reference: s.callback_reference,
         monitored_resource_uris: s.monitored_resource_uris,
+        filter: s.filter,
         owner: s.owner,
         implicit: s.implicit,
         expiry: s.expiry,
@@ -693,6 +697,7 @@ pub async fn init_state(path: Option<std::path::PathBuf>) -> Result<usize, Strin
                 );
                 sub.id = s.id;
                 sub.owner = owner;
+                sub.filter = s.filter;
                 sub.implicit = s.implicit;
                 sub.expiry = s.expiry;
                 sub.unregistered_expiry = s.unregistered_expiry;
@@ -1586,10 +1591,14 @@ fn nssai_changes(am_data: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The changes to the part of sm-data that the `query` of a monitored URI asks for: only
-/// what differs in it. A change that does not carry the data whole is told as it is.
-fn sm_data_changes(sm_data: &[Value], query: &str) -> Vec<Value> {
-    let Ok(filter) = crate::sm_data::SmDataFilter::of_uri_query(query) else {
+/// The changes to the part of sm-data that the `query` of a monitored URI or the `members` of
+/// the subscription ask for: only what differs in it. A change that does not carry the data whole is told as it is.
+fn sm_data_changes(
+    sm_data: &[Value],
+    query: &str,
+    members: &crate::sm_data::SdmFilter,
+) -> Vec<Value> {
+    let Ok(filter) = crate::sm_data::SmDataFilter::of_monitored(query, members) else {
         return sm_data.to_vec();
     };
     let asked = |change: &Value| {
@@ -1648,7 +1657,7 @@ fn notify_items(sub: &UdmSdmSubscription, changes: &BySet<Vec<Value>>) -> Vec<Va
         };
         let changes = match data_set {
             "nssai" => nssai_changes(of("am-data")),
-            "sm-data" => sm_data_changes(of("sm-data"), query),
+            "sm-data" => sm_data_changes(of("sm-data"), query, &sub.filter),
             "uc-data" => uc_data_changes(of("uc-data"), query),
             _ => of(data_set).to_vec(),
         };
@@ -2317,6 +2326,7 @@ mod tests {
             nf_instance_id: nf.map(str::to_string),
             callback_reference: Some("http://amf/cb".into()),
             monitored_resource_uris: vec![],
+            filter: Default::default(),
             owner: owner.map(str::to_string),
             implicit: false,
             expiry: None,
@@ -3946,6 +3956,7 @@ mod tests {
             // Answers 503: the queued change stays queued.
             callback_reference: Some(format!("{amf_base}/cb/sdm-notify/m")),
             monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
+            filter: Default::default(),
             // A #1836 snapshot predates #1865: no owner.
             owner: None,
             implicit: false,
@@ -4074,6 +4085,7 @@ mod tests {
                 nf_instance_id: Some("amf-18963".to_string()),
                 callback_reference: Some("http://127.0.0.1:9/cb/sdm-notify/r".to_string()),
                 monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
+                filter: Default::default(),
                 // A record written before #1865 has no owner.
                 owner: None,
                 implicit: false,
@@ -4180,6 +4192,7 @@ mod tests {
                 nf_instance_id: Some("amf-18964".to_string()),
                 callback_reference: Some("http://127.0.0.1:9/cb/sdm-notify/s".to_string()),
                 monitored_resource_uris: vec![format!("/nudm-sdm/v2/{supi}/am-data")],
+                filter: Default::default(),
                 // A record written before #1865 has no owner.
                 owner: None,
                 implicit: false,
@@ -5154,6 +5167,113 @@ mod tests {
         let of_gpsi = told(vec![("am-data", gpsis(1), gpsis(2))]).await;
         assert_eq!(names(&of_gpsi), ["am"]);
         clear_legs();
+    }
+
+    /// #2733 (TS 29.503 Table 6.1.6.2.3-1): `singleNssai` and `dnn` of a subscription are the
+    /// filter for its sm-data, where the URI has no query. They are in the answers and in the
+    /// state file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn the_members_of_a_subscription_filter_its_sm_data_2733() {
+        let (_udr, udr_base, _seen) = stub(201).await;
+        let _locks = setup(&udr_base).await;
+        let (_udm, udm) = udm_server().await;
+        set_notify_base(Some(udm.clone()));
+        let path = temp_state_path("2733-filter");
+        init_state(Some(path.clone())).await.expect("state file");
+        let supi = "imsi-001010000027331";
+        let (_consumer, consumer, seen) = stub(204).await;
+        let slice = |sd: Option<&str>| match sd {
+            Some(sd) => json!({"sst": 1, "sd": sd}),
+            None => json!({"sst": 1}),
+        };
+        let mut ids = Vec::new();
+        for (name, data, members) in [
+            (
+                "internet",
+                "sm-data",
+                json!({"singleNssai": slice(None), "dnn": "internet"}),
+            ),
+            (
+                "ims",
+                "sm-data",
+                json!({"singleNssai": slice(None), "dnn": "ims"}),
+            ),
+            (
+                "sd",
+                "sm-data",
+                json!({"singleNssai": slice(Some("00000A")), "dnn": "internet"}),
+            ),
+            ("dnn", "sm-data", json!({"dnn": "internet"})),
+            ("slice", "sm-data", json!({"singleNssai": slice(None)})),
+            // The query goes before.
+            ("query", "sm-data?dnn=internet", json!({"dnn": "ims"})),
+            ("all", "sm-data", json!({})),
+        ] {
+            let callback = format!("{consumer}/{name}");
+            let made = subscribe_as(&udm, supi, name, data, &callback, members.clone()).await;
+            for member in ["singleNssai", "dnn"] {
+                assert_eq!(made.1.get(member), members.get(member), "{name}");
+            }
+            ids.push((id_of(made), members));
+        }
+        wait_idle().await;
+        let (id, members) = &ids[2];
+        let of_it = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{id}");
+        let (status, modified) = on_udm(&udm, "PATCH", &of_it, json!({})).await;
+        assert_eq!(
+            (status, &modified["singleNssai"]),
+            (200, &members["singleNssai"])
+        );
+        assert_eq!(modified["dnn"], members["dnn"]);
+
+        let token = leg_token(supi).expect("a leg");
+        let callback = format!("{udm}{}", data_change_path(supi, &token));
+        let (old, new) = (sm_data("1 Mbps", "2 Mbps"), sm_data("5 Mbps", "2 Mbps"));
+        let notify = udr_notify_of(supi, &callback, &[("sm-data", &old, &new)]);
+        assert_eq!(post(&callback, &notify).await, 204);
+        wait_idle().await;
+        let mut told = requests(&seen, "POST");
+        told.sort_by(|a, b| a.0.cmp(&b.0));
+        let names: Vec<_> = told.iter().map(|(path, _)| &path[1..]).collect();
+        assert_eq!(names, ["all", "dnn", "internet", "query", "slice"]);
+        let of_internet = &told[2].1["notifyItems"][0]["changes"][0]["newValue"];
+        assert_eq!(of_internet.as_array().map(Vec::len), Some(1), "one slice");
+        let configurations = of_internet[0]["dnnConfigurations"].as_object();
+        assert_eq!(configurations.map(|all| all.len()), Some(1), "one DNN");
+
+        // After a restart too, and a record from before has none.
+        let filters = || {
+            let ctx = udm_self();
+            let held = ctx.read().expect("ctx").sdm_subscriptions_for_supi(supi);
+            let mut held: Vec<_> = held.into_iter().map(|s| (s.id, s.filter)).collect();
+            held.sort_by(|a, b| a.0.cmp(&b.0));
+            held
+        };
+        let before = filters();
+        crash().await;
+        assert_eq!(init_state(Some(path.clone())).await, Ok(7));
+        assert_eq!(filters(), before);
+        let old = json!({"id": "a", "supi": supi, "monitoredResourceUris": []});
+        let old: SavedSdmSubscription = serde_json::from_value(old).expect("an older record");
+        assert_eq!(old.filter, Default::default());
+
+        for (member, wrong) in [
+            ("singleNssai", json!({"sd": "000001"})),
+            ("singleNssai", json!(1)),
+            ("dnn", json!("")),
+            ("dnn", json!(["internet"])),
+        ] {
+            let members = json!({ member: wrong });
+            let refused = subscribe_as(&udm, supi, "smf", "sm-data", NOWHERE, members).await;
+            assert_eq!(
+                (refused.0, &refused.1["cause"]),
+                (400, &json!("OPTIONAL_IE_INCORRECT"))
+            );
+        }
+        clear_legs();
+        init_state(None).await.expect("memory-only");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// #2783 (TS 29.503 §5.2.2.3.2): 501 when no change of what is asked for is notified;

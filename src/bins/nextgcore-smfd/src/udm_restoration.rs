@@ -29,7 +29,7 @@ use tokio::time::Instant;
 
 use crate::context::{smf_self, PolicyBinding, UpCnxState};
 use crate::reconcile::{park, Cleanup};
-use crate::udm::{SdmSubscription, UdmRegistration};
+use crate::udm::UdmRegistration;
 
 /// Where the UDMs notify a data loss, before the token.
 pub(crate) const CALLBACK_PATH: &str = "/nsmf-callback/v1/data-restoration-notify";
@@ -475,20 +475,19 @@ impl UdmRestoration {
         let outcome = Outcome::of_answer(&answer);
         let made = answer.ok().filter(|_| outcome == Outcome::Done);
         let made = made.and_then(|answer| crate::udm::subscription_of(&udm, &answer));
-        let Some(SdmSubscription { id, udm }) = made else {
+        let Some(made) = made else {
             // One without an id cannot be ended, and another one would not help.
             return outcome;
         };
         let is_of_the_session = change_session(of, has_the_old, |b| {
-            b.sdm_subscription_id = Some(id.clone());
-            b.sdm_subscription_udm = udm.clone();
+            b.has_sdm_subscription(Some(made.clone()));
             b.sdm_notify_token = Some(token);
         });
         if !is_of_the_session {
             park(Cleanup::SdmUnsubscribe {
                 supi: b.supi,
-                subscription_id: id,
-                udm,
+                subscription_id: made.id,
+                udm: made.udm,
             });
         }
         outcome

@@ -199,6 +199,9 @@ fn session_1390() -> event_exposure::EventSession<'static> {
         dnn: "internet",
         sst: 1,
         sd: None,
+        session_type: crate::policy::pdu_session_type::IPV4,
+        ipv4: [10, 45, 0, 5],
+        ipv6: None,
     }
 }
 
@@ -255,10 +258,10 @@ fn a_qos_mon_notification_has_one_delay_each_or_pdmf() {
 #[test]
 fn qos_monitoring_and_packet_delay_failure_report_are_negotiated() {
     use event_exposure::feature::{
-        self, PACKET_DELAY_FAILURE_REPORT as PDFR, QOS_MONITORING as QM,
+        self, PACKET_DELAY_FAILURE_REPORT as PDFR, PDU_SESSION_STATUS as PSS, QOS_MONITORING as QM,
     };
     assert_eq!(feature::negotiate(Some("80010")), QM | PDFR);
-    assert_eq!(feature::negotiate(Some("FFFFFFFF")), QM | PDFR);
+    assert_eq!(feature::negotiate(Some("FFFFFFFF")), PSS | QM | PDFR);
     assert_eq!(feature::negotiate(Some("10")), QM);
     assert_eq!(
         feature::negotiate(Some("80000")),
@@ -282,8 +285,8 @@ fn qos_monitoring_and_packet_delay_failure_report_are_negotiated() {
     };
     // The stored (and echoed) document carries the negotiated set.
     let all = parse(serde_json::json!({ "supportedFeatures": "fffff" }));
-    assert_eq!(all.features, QM | PDFR);
-    assert_eq!(all.document["supportedFeatures"], "80010");
+    assert_eq!(all.features, PSS | QM | PDFR);
+    assert_eq!(all.document["supportedFeatures"], "80014");
     let qm = parse(serde_json::json!({ "supportedFeatures": "10" }));
     assert_eq!(qm.document["supportedFeatures"], "10");
     // No supportedFeatures: none negotiated, and none echoed.

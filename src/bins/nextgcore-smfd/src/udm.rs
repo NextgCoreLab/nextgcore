@@ -139,6 +139,8 @@ pub struct SubscribedSmData {
     pub up_security: Option<crate::up_security::UpSecurity>,
     /// The limits of an Ethernet session (#3509); `None` when they cannot be kept.
     pub ethernet: Option<crate::ethernet::Subscribed>,
+    /// The address that the UE always gets (#2732).
+    pub static_address: crate::static_address::StaticAddress,
 }
 
 /// `SubscribedDefaultQos` (TS 29.571 §5.5.4.2), read from the subscription and sent to the
@@ -294,6 +296,9 @@ pub enum SmDataError {
     /// Neither of the addresses that it may have is there now (#2668), or no UPF for its
     /// frames (#3509).
     NoAddressLeft,
+    /// Another session has the static address of the subscription (#2732), or a UPF that may
+    /// still forward for one.
+    StaticAddressInUse,
     /// The SSC mode is not subscribed; `allowed` is what the UE may ask for.
     SscNotSubscribed { allowed: u8 },
     /// Integrity protection is required (#2666) and the UE has none on NR.
@@ -421,6 +426,13 @@ pub fn parse_sm_data(
         v => Some(serde::Deserialize::deserialize(v).map_err(|_| SmDataError::Unavailable)?),
     };
 
+    // Neither: the UE would get another address without a word.
+    let static_address = crate::static_address::StaticAddress::of(&config["staticIpAddress"]);
+    let static_address = static_address.map_err(|why| {
+        log::warn!("sm-data: staticIpAddress cannot be used: {why}");
+        SmDataError::Unavailable
+    })?;
+
     let group_ids = entry["internalGroupIds"].as_array();
     let group_ids = group_ids.into_iter().flatten();
     let group_ids = group_ids
@@ -445,6 +457,7 @@ pub fn parse_sm_data(
         ssc_modes,
         up_security,
         ethernet: crate::ethernet::Subscribed::of(config),
+        static_address,
     })
 }
 
@@ -943,6 +956,74 @@ pub struct SdmSubscription {
     pub id: String,
     /// The UDM that has it, when the SCP found it and the answer names it (#2931).
     pub udm: Option<(String, u16)>,
+    /// `None` when the UDM names none (#2733).
+    pub expiry: Option<SdmExpiry>,
+}
+
+/// The expiry that the UDM confirmed for a subscription (#2733), in UNIX seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SdmExpiry {
+    pub at: i64,
+    /// When this SMF asks for a later one.
+    pub renew_at: i64,
+}
+
+impl SdmExpiry {
+    /// `at`, as confirmed at `now`. One in the past, of a UDM with another time, is not renewed
+    /// at once: the next one would be over, too.
+    pub(crate) fn confirmed(at: i64, now: i64) -> Self {
+        let wait = match at.saturating_sub(now) {
+            left @ 1.. => left - left / 4,
+            _ => crate::sdm_renewal::SUBSCRIBE_AGAIN,
+        };
+        Self {
+            at,
+            renew_at: now + wait,
+        }
+    }
+
+    /// `expires` of the `SdmSubscription` in `answer`.
+    fn of(answer: &SbiResponse) -> Option<Self> {
+        let content = answer.http.content.as_deref()?;
+        let content: serde_json::Value = serde_json::from_str(content).ok()?;
+        let at = nextgcore_sbi::datetime::rfc3339_to_epoch_signed(content["expires"].as_str()?)?;
+        Some(Self::confirmed(at, crate::udm_restoration::now()))
+    }
+}
+
+/// The lifetime that this SMF proposes for a subscription, in seconds. The UDM may confirm a
+/// shorter one.
+const SDM_LIFETIME: i64 = 86_400;
+
+fn proposed_expiry() -> String {
+    nextgcore_sbi::datetime::epoch_to_rfc3339_signed(crate::udm_restoration::now() + SDM_LIFETIME)
+}
+
+/// Ask the UDM for a later expiry of `subscription` (`Nudm_SDM_ModifySubscription`, TS 29.503
+/// §5.2.2.7.2). `None` without a UDM.
+pub(crate) async fn renew_subscription(
+    supi: &str,
+    subscription: &SdmSubscription,
+) -> Option<SbiResult<SbiResponse>> {
+    let udm = match &subscription.udm {
+        Some((host, port)) => Producer::At(host.clone(), *port),
+        None => crate::discover_udm_sdm_endpoint(supi).await?,
+    };
+    let id = &subscription.id;
+    let body = serde_json::json!({ "expires": proposed_expiry() });
+    let request = SbiRequest::patch(format!("/nudm-sdm/v2/{supi}/sdm-subscriptions/{id}"))
+        .with_body(body.to_string(), "application/merge-patch+json");
+    Some(udm_client(&udm).await.send_request(request).await)
+}
+
+/// The expiry after a successful `answer` to [`renew_subscription`]. One without a content
+/// (204) took what was proposed.
+pub(crate) fn renewed_expiry(answer: &SbiResponse) -> Option<SdmExpiry> {
+    if answer.status == 204 {
+        let now = crate::udm_restoration::now();
+        return Some(SdmExpiry::confirmed(now + SDM_LIFETIME, now));
+    }
+    SdmExpiry::of(answer)
 }
 
 /// `Nudm_SDM_Subscribe` — ask the UDM to notify this SMF when the subscriber's SM
@@ -966,8 +1047,8 @@ pub struct SdmSubscription {
 /// #2770: `registered` says that the UDM took this SMF's registration for the PDU
 /// session. The subscription then ends with the last one of them
 /// (`implicitUnsubscribe`, TS 29.503 Table 6.1.6.2.3-1); the release still deletes
-/// it. Without a registration there is nothing it could end with, so the UDM is not
-/// asked for that and grants an expiry.
+/// it. Without a registration there is nothing it could end with, so an expiry is proposed
+/// instead (#2733). [`crate::sdm_renewal`] renews one that the UDM confirms.
 pub async fn subscribe_sm_data(
     supi: &str,
     callback_uri: &str,
@@ -1034,19 +1115,23 @@ pub(crate) fn subscription_body(
 ) -> serde_json::Value {
     // `nfInstanceId`, `callbackReference` and `monitoredResourceUris` are the three
     // `required` members of SdmSubscription (TS 29.503). The monitored URI is the
-    // same `sm-data` resource `fetch_sm_data` reads, scoped to this session's DNN, so
-    // the UDM notifies about the document this session actually depends on.
-    let mut monitored = format!("/nudm-sdm/v2/{supi}/sm-data?dnn={dnn}&sst={sst}");
+    // same `sm-data` resource `fetch_sm_data` reads. It has no query parameters: `singleNssai`
+    // and `dnn`, the Network Identifier only, are there for the filtering (#2733).
+    let mut slice = serde_json::json!({ "sst": sst });
     if let Some(sd) = sd {
-        monitored.push_str(&format!("&sd={sd}"));
+        slice["sd"] = sd.into();
     }
     let mut body = serde_json::json!({
         "nfInstanceId": smf_instance_id(),
         "callbackReference": callback_uri,
-        "monitoredResourceUris": [monitored],
+        "monitoredResourceUris": [format!("/nudm-sdm/v2/{supi}/sm-data")],
+        "singleNssai": slice,
+        "dnn": crate::event_exposure::split_dnn(dnn).0,
     });
     if registered {
         body["implicitUnsubscribe"] = true.into();
+    } else {
+        body["expires"] = proposed_expiry().into();
     }
     body
 }
@@ -1076,7 +1161,11 @@ pub(crate) fn subscription_of(udm: &Producer, response: &SbiResponse) -> Option<
         (Producer::Delegated(_), Producer::At(host, port)) => Some((host, port)),
         _ => None,
     };
-    Some(SdmSubscription { id, udm: named })
+    Some(SdmSubscription {
+        id,
+        udm: named,
+        expiry: SdmExpiry::of(response),
+    })
 }
 
 /// Take the last non-empty path segment of a `Location` header as the resource id.

@@ -2948,6 +2948,14 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         Err(refused) => return *refused,
     };
 
+    let filter = match crate::sm_data::SdmFilter::of(&sub_data) {
+        Ok(filter) => filter,
+        Err(member) => {
+            let detail = format!("{member} cannot be read");
+            return send_bad_request(&detail, Some("OPTIONAL_IE_INCORRECT"));
+        }
+    };
+
     // #3567: after a data loss at the UDR the consumer subscribes again.
     let again = match sub_data.get("udrRestartInd") {
         None => false,
@@ -2971,6 +2979,7 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         monitored_resource_uris.clone(),
     );
     sub.owner = owner;
+    sub.filter = filter;
     sub.implicit = lifetime.implicit;
     sub.expiry = lifetime.expiry;
     let subscription_id = sub.id.clone();
@@ -3052,6 +3061,7 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         "callbackReference": callback_reference,
         "monitoredResourceUris": monitored_resource_uris,
     });
+    made.filter.tell(&mut created);
     if let Some(implicit) = sub_data.get("implicitUnsubscribe") {
         created["implicitUnsubscribe"] = implicit.clone();
     }
@@ -3082,6 +3092,7 @@ async fn end_older_ones_of(made: &UdmSdmSubscription) {
             && old.nf_instance_id == made.nf_instance_id
             && old.callback_reference == made.callback_reference
             && old.monitored_resource_uris.iter().all(covered)
+            && made.filter.covers(&old.filter)
     };
     let held = crate::sdm_udr::state_lock().await;
     let ended: Vec<String> = match udm_self().read() {
@@ -3277,6 +3288,7 @@ pub async fn handle_sdm_modify(
         "monitoredResourceUris": sub.monitored_resource_uris,
         "implicitUnsubscribe": sub.implicit,
     });
+    sub.filter.tell(&mut modified);
     if let Some(at) = sub.ends_at() {
         modified["expires"] = nextgcore_sbi::datetime::epoch_to_rfc3339(at).into();
     }
