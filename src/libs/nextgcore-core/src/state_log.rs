@@ -570,10 +570,10 @@ mod tests {
         ]
     }
 
-    /// The bytes this process has passed to `write(2)` so far (Linux
-    /// `/proc/self/io` `wchar`).
+    /// The bytes this thread has passed to `write(2)` so far (Linux
+    /// `/proc/thread-self/io` `wchar`), and not those of the tests beside it (#3720).
     fn written_so_far() -> u64 {
-        std::fs::read_to_string("/proc/self/io")
+        std::fs::read_to_string("/proc/thread-self/io")
             .ok()
             .and_then(|io| {
                 io.lines()
@@ -617,7 +617,7 @@ mod tests {
 
     /// **#1896 load bound.** With 10 000 subscribers (each an SDM subscription, a
     /// UDR leg and told am-data) a write appends exactly as many bytes as with 100,
-    /// and the process writes about that much to disk (`wchar`): one record, not the
+    /// and the thread writes just that to disk (`wchar`): one record, not the
     /// state. The log of 10 000 loads within a bound. The time per write (one
     /// `fdatasync`) and #1836's whole-snapshot write at 10 000 are measured beside
     /// it for the PR, and printed (`--nocapture`). They are not asserted, because a
@@ -652,11 +652,11 @@ mod tests {
         assert_eq!(bytes_10k, bytes_100, "flat: the same bytes per write");
         assert!(bytes_10k < 1024, "one record: {bytes_10k} B");
         if cfg!(target_os = "linux") {
-            // 100 records' worth, with room for whatever else this process wrote
-            // meanwhile; the whole log at 10k is 12 MB per write.
-            assert!(
-                wrote_10k < 4 * 1024 * 1024,
-                "flat: {wrote_10k} B written for {writes} writes at 10k"
+            // The records and nothing else; the whole log at 10k is 12 MB per write.
+            assert_eq!(
+                wrote_10k,
+                bytes_10k * writes as u64,
+                "flat: written for {writes} writes at 10k"
             );
         }
         assert!(load_10k < 10_000.0, "10k loads in {load_10k:.0} ms");
