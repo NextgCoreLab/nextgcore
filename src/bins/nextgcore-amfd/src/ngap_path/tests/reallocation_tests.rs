@@ -48,7 +48,7 @@ struct Peers {
     nrf: Result<Vec<Value>, u16>,
     nssf: Option<Value>,
     amf: Does,
-    held: Option<Held>,
+    held: Vec<Held>,
     got: Vec<SbiRequest>,
 }
 
@@ -112,10 +112,12 @@ async fn answer(peers: Shared, request: SbiRequest) -> SbiResponse {
     let (nrf, nssf, does, held) = {
         let mut peers = peers.lock().expect("peers");
         peers.got.push(request);
-        let held = peers.held.clone();
+        // The last one: a test can hold the same requests again.
+        let held = peers.held.iter().rfind(|(end, _)| path.ends_with(end));
+        let held = held.cloned();
         (peers.nrf.clone(), peers.nssf.clone(), peers.amf, held)
     };
-    if let Some((_, gate)) = held.filter(|(end, _)| path.ends_with(end)) {
+    if let Some((_, gate)) = held {
         drop(gate.lock().await);
     }
     let ok = |body: Value| SbiResponse::ok().with_json_body(&body).expect("json");
@@ -190,7 +192,7 @@ async fn rig() -> Rig {
         nrf: Ok(Vec::new()),
         nssf: Some(selection(&[1, 3], names(&[OTHER_AMF]))),
         amf: Does::Answers(204),
-        held: None,
+        held: Vec::new(),
         got: Vec::new(),
     }));
     let shared = Arc::clone(&peers);
@@ -326,7 +328,7 @@ impl Rig {
     /// The requests to `end` that come from now on are answered when the guard is dropped.
     fn holds(&self, end: &'static str) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = Arc::new(tokio::sync::Mutex::new(()));
-        self.peers().held = Some((end, Arc::clone(&gate)));
+        self.peers().held.push((end, Arc::clone(&gate)));
         gate.try_lock_owned().expect("it is new")
     }
 
@@ -762,6 +764,7 @@ async fn a_pause_holds_for_a_registration_that_is_being_placed_3274() {
     let mut rig = rig().await;
     rig.peers().amf = Does::Answers(500);
     let (first, second) = (3_274_105, 3_274_106);
+    let outcome = rig.holds(CALLBACK);
     rig.ue(first, &initial());
     rig.completes_security(first, &initial()).await;
     rig.asked(CALLBACK, 1).await;
@@ -772,6 +775,7 @@ async fn a_pause_holds_for_a_registration_that_is_being_placed_3274() {
     rig.completes_security(second, &initial()).await;
     assert!(rig.server.silent_amfs.at(Instant::now()).is_empty());
     rig.server.forget_ue(first);
+    drop(outcome);
     let started = Instant::now();
     while rig.server.silent_amfs.at(Instant::now()).is_empty() {
         assert!(started.elapsed() < WAIT, "no pause");
