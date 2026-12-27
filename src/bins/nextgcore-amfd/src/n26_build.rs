@@ -380,10 +380,9 @@ pub fn build_handover_mm_context(ue: &crate::context::AmfUe, dl_count: u32) -> G
     let nh2 = nextgcore_crypt::kdf::nextgcore_kdf_nh_enb(&kasme, &nh1);
 
     Gtp2MmContextIe {
-        // The eKSI's value field is the ngKSI's (§8.6.1). `amf_ksi` is what this AMF assigned,
-        // not `ue_ksi` -- the latter is what the UE last CLAIMED and may name a context the
-        // AMF has since replaced.
-        ksi_asme: ue.nas.amf_ksi & 0x07,
+        // The eKSI's value field is the ngKSI's (§8.6.1): the one the AMF gave the context, not
+        // the one the UE named last.
+        ksi_asme: ue.nas_ksi & 0x07,
         // NHI SET, unlike #347's idle-mode context: a connected-mode move HAS a target eNB and
         // §8.3.2 step 4 has the MME put this pair in its S1 HANDOVER REQUEST.
         nhi: true,
@@ -660,7 +659,7 @@ mod tests {
         ue.kamf = [0x48; 32];
         ue.dl_count = 0x0408;
         ue.ul_count = 0x0409;
-        ue.nas.amf_ksi = 3;
+        ue.nas_ksi = 3;
 
         let mm = build_handover_mm_context(&ue, ue.dl_count);
         let local = Gtp2FTeidIe::new_ipv4(crate::n26_path::N26_AMF_GTP_C, 0x0408, [10, 4, 0, 8]);
@@ -1055,9 +1054,10 @@ mod tests {
         ue.kamf = KAMF;
         ue.dl_count = DL_BEFORE;
         ue.ul_count = 0x0408_00BB;
-        ue.nas.amf_ksi = 5;
+        ue.nas_ksi = 5;
 
         let mm = build_handover_mm_context(&ue, DL_BEFORE);
+        assert_eq!(mm.ksi_asme, 5, "the eKSI is the ngKSI of the context");
 
         // Computed independently from the FC and the COUNT, so a stubbed or copied key fails.
         assert_eq!(

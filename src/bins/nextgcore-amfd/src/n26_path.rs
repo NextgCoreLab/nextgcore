@@ -57,6 +57,10 @@ pub use nextgcore_gtp::v2::cause::REQUEST_ACCEPTED as CAUSE_REQUEST_ACCEPTED;
 /// right one when the 4G-GUTI an MME sent does not reverse-map to any UE this AMF serves.
 pub use nextgcore_gtp::v2::cause::IMSI_IMEI_NOT_KNOWN as CAUSE_IMSI_IMEI_NOT_KNOWN;
 
+/// GTPv2-C cause `User authentication failed` (TS 29.274 Table 8.4-1): the request of the UE that
+/// the MME forwarded did not pass the check.
+pub use nextgcore_gtp::v2::cause::USER_AUTHENTICATION_FAILED as CAUSE_USER_AUTHENTICATION_FAILED;
+
 /// GTPv2-C cause `Request rejected` (TS 29.274 Table 8.4-1).
 ///
 /// §7.3.6 requires it *"if the UE is registered to the source AMF without any PDU
@@ -1838,26 +1842,38 @@ impl N26Server {
             return;
         };
 
-        // The Complete TAU Request Message the MME forwarded. §7.3.5 says the old AMF *"may
-        // use this IE for integrity check"* -- and this AMF **does not**, which is a stated
-        // ceiling rather than an omission. The check requires running the 5G NAS integrity
-        // algorithm over those octets with this UE's KNASint at its uplink COUNT, and the
-        // uplink COUNT the TAU used is not knowable from the message: TS 24.301 §4.4.2.2
-        // (`24301-k00.txt:4457-4462`) has the UE include only the eKSI, so the AMF would
-        // have to search a COUNT window. Verifying is optional ("may"); claiming to have
-        // verified would not be.
-        if let Some(ie) = msg.get_ie(Gtp2IeType::CompleteRequestMessage as u8, 0) {
-            log::info!(
-                "N26 Context Request carries a Complete Request Message ({} octets, type={}). \
-                 NOT integrity-checked: TS 29.274 §7.3.5 makes the check optional ('may use \
-                 this IE for integrity check') and doing it needs the TAU's uplink NAS COUNT, \
-                 which TS 24.301 §4.4.2.2 does not put on the wire. The MSV flag is therefore \
-                 the only validation signal, and this AMF does not assert a check it has not \
-                 performed.",
-                ie.value.len().saturating_sub(1),
-                ie.value.first().copied().unwrap_or(0)
-            );
-        }
+        // TS 33.501 §8.5.2 step 4, TS 23.502 §4.11.1.3.2 step 5a: the UE's own request, as the MME
+        // got it, has to pass the check with the 5G NAS security context it names. It also gives
+        // the uplink NAS COUNT that K_ASME' is of (§8.6.1), so "UE validated" (the MSV flag) of the
+        // MME does not replace it: that says nothing about the 5G context.
+        // Checked in the pool, where one COUNT passes once.
+        let request = msg.get_ie(Gtp2IeType::CompleteRequestMessage as u8, 0);
+        let request = request.map(|ie| ie.value.as_ref()).unwrap_or_default();
+        let verified = ctx.read().ok().and_then(|guard| {
+            guard.amf_ue_with_mut(ue.id, |live| {
+                crate::eps_request::verify(live, request).map(|_count| live.clone())
+            })
+        });
+        let ue = match verified {
+            Some(Ok(live)) => live,
+            refused => {
+                let cause = match refused {
+                    Some(Err(why)) => {
+                        log::warn!(
+                            "N26 Context Request from {peer} (seq={seq}) for {}: the UE's request \
+                             is not verified ({why:?}); answering 'User authentication failed'",
+                            ue.log_name()
+                        );
+                        CAUSE_USER_AUTHENTICATION_FAILED
+                    }
+                    // The UE left in between.
+                    _ => CAUSE_IMSI_IMEI_NOT_KNOWN,
+                };
+                self.send(peer, &build_context_response_reject(seq, mme_teid, cause))
+                    .await;
+                return;
+            }
+        };
 
         // Steps 5a/5c: ask each EBI-bearing session's SMF for its EPS PDN connection.
         let pdn_connections = self.retrieve_pdn_connections(&ue).await;
@@ -2226,10 +2242,9 @@ pub fn build_mm_context(ue: &crate::context::AmfUe) -> Gtp2MmContextIe {
     let kasme = nextgcore_crypt::kdf::nextgcore_kdf_kasme_prime(&ue.kamf, ue.ul_count);
 
     Gtp2MmContextIe {
-        // The eKSI's value field is the ngKSI's (TS 33.501 §8.6.1). `amf_ksi` is the KSI this
-        // AMF assigned to the 5G security context -- not `ue_ksi`, which is what the UE last
-        // CLAIMED and may name a context the AMF has since replaced.
-        ksi_asme: ue.nas.amf_ksi & 0x07,
+        // The eKSI's value field is the ngKSI's (TS 33.501 §8.6.1): the one the AMF gave the
+        // context, not the one the UE named last.
+        ksi_asme: ue.nas_ksi & 0x07,
         // No NH/NCC: those are AS-level keys for a target eNB, and an idle-mode move has no
         // target eNB. `OSCI` is likewise 0 -- §8.38 (`29274-j60.txt:28234-28236`) allows the
         // old EPS security context *"only in S10 Forward Relocation Request"*.
@@ -2537,7 +2552,7 @@ mod tests {
         ue.kamf = [0x5A; 32];
         ue.ul_count = 0x11;
         ue.dl_count = 0x22;
-        ue.nas.amf_ksi = 4;
+        ue.nas_ksi = 4;
         ue.selected_enc_algorithm = 2;
         ue.selected_int_algorithm = 1;
 

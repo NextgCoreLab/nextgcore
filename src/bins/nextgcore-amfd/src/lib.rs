@@ -17,6 +17,7 @@ pub mod demo_d440a; // nextgsim#462: demo d440a-ai-paging over paging.strategy r
 #[cfg(feature = "demo-d440c-nwdaf-paging")]
 pub mod demo_d440c; // nextgsim#464: demo d440c-nwdaf-paging over paging.strategy nwdaf-mobility
 pub mod emergency; // #203: Emergency services (TS 23.167)
+mod eps_request; // the request with which an idle UE moves to EPS (TS 33.501 §8.5.2)
 pub mod event;
 mod event_delivery; // the notifications of an event subscription (TS 29.518 §5.3.2.4)
 pub mod event_targets; // which UEs an event subscription is about (TS 29.518 §6.2.6.2.2)
