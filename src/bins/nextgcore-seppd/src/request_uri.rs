@@ -10,7 +10,7 @@ use nextgcore_sbi::server::path_segment_refusal;
 use crate::prins::{IeLocation, RequestLine};
 
 /// The member name of a reference.
-const INDEX: &str = "encBlockIndex";
+pub(crate) const INDEX: &str = "encBlockIndex";
 
 /// The forms of a UE identity in a path (TS 29.571 `Supi`, `Gpsi`, `Pei`; TS
 /// 23.003 §28.7 for a SUCI; TS 29.518 `ueContextId` for a 5G-GUTI).
@@ -32,7 +32,7 @@ const NOT_A_UE: [&str; 5] = [
 ];
 
 /// `text` with its percent-encoded octets decoded, for a comparison only.
-fn decoded(text: &str) -> String {
+pub(crate) fn decoded(text: &str) -> String {
     let hex = |b: Option<&u8>| (*b? as char).to_digit(16).map(|d| d as u8);
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
