@@ -42,6 +42,7 @@ use crate::n4_build::{
 };
 use crate::pcc_sdf::{self, SdfRule};
 use crate::policy::{self, PccDecisions};
+use crate::quota::Gate;
 use crate::sm_policy_association::{RequestInfo, SmPolicyAssociation};
 use crate::SESSION_URR_ID;
 
@@ -115,6 +116,9 @@ pub struct Thresholds {
     /// Without thresholds: whether time and volume are counted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub only_counts: Option<(bool, bool)>,
+    /// In place of the others for the URR of a rating group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<Gate>,
 }
 
 /// The members of `UsageMonitoringData` a report uses up.
@@ -142,16 +146,18 @@ impl Thresholds {
             time,
             inactivity: time.and_then(|_| seconds("inactivityTime")),
             only_counts: None,
+            gate: None,
         })
     }
 
     /// What an Update URR cannot change, since an IE left out changes nothing.
-    fn kind(&self) -> (bool, bool, Option<u32>, Option<(bool, bool)>) {
+    fn kind(&self) -> (bool, bool, Option<u32>, Option<(bool, bool)>, bool) {
         (
             self.volume.is_some(),
             self.time.is_some(),
             self.inactivity,
             self.only_counts,
+            self.gate.is_some(),
         )
     }
 }
@@ -174,7 +180,13 @@ enum For {
     /// A limit of the PCF (`umId`).
     Limit(String),
     Charging(Charged),
+    /// A rating group with a quota, or with a limit of its own.
+    Group(u32),
 }
+
+/// No end, for an IE that an Update URR cannot take away.
+const NO_VOLUME: u64 = u64::MAX;
+const NO_TIME: u32 = u32::MAX;
 
 /// A URR of a limit or of a charging session at the UPF.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -185,6 +197,9 @@ pub struct Urr {
     pub um_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged: Option<Charged>,
+    /// The rating group, for the URR of its quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
     pub thresholds: Thresholds,
     /// The UPF removed it.
     pub ended: bool,
@@ -195,12 +210,16 @@ pub struct Urr {
 impl Urr {
     fn counts_for(&self, what: &For) -> bool {
         match what {
-            For::Limit(um_id) => self.charged.is_none() && self.um_id == *um_id,
+            For::Limit(um_id) => (self.charged, self.group) == (None, None) && self.um_id == *um_id,
             For::Charging(charged) => self.charged == Some(*charged),
+            For::Group(group) => self.group == Some(*group),
         }
     }
 
     fn params(&self) -> UrrParams {
+        if let Some(gate) = &self.thresholds.gate {
+            return self.gate_params(gate);
+        }
         let t = &self.thresholds;
         let (time, volume) = (t.only_counts).unwrap_or((t.time.is_some(), t.volume.is_some()));
         let trigger = |on: bool, bit| if on { bit } else { 0 };
@@ -212,6 +231,27 @@ impl Urr {
             volume_threshold: t.volume,
             time_threshold: t.time,
             inactivity_detection_time: t.inactivity,
+            ..Default::default()
+        }
+    }
+
+    /// It has all limits, so that an Update URR can change each of them.
+    fn gate_params(&self, gate: &Gate) -> UrrParams {
+        let volumes = |v| match v {
+            (None, None, None) => (Some(NO_VOLUME), None, None),
+            v => v,
+        };
+        UrrParams {
+            urr_id: self.id,
+            measurement_method: (true, true, false),
+            reporting_triggers: reporting_trigger::VOLTH
+                | reporting_trigger::TIMTH
+                | reporting_trigger::VOLQU
+                | reporting_trigger::TIMQU,
+            volume_threshold: Some(volumes(gate.volume_threshold)),
+            time_threshold: Some(gate.time_threshold.unwrap_or(NO_TIME)),
+            volume_quota: Some(volumes(gate.volume)),
+            time_quota: Some(gate.time.unwrap_or(NO_TIME)),
             ..Default::default()
         }
     }
@@ -261,8 +301,23 @@ impl UsageMonitoring {
 
     /// The live URRs of the charging session.
     pub(crate) fn charging_urrs(&self) -> Vec<u32> {
-        let own = self.live().filter(|u| u.charged.is_some());
+        let own = (self.live()).filter(|u| u.charged.is_some() || u.group.is_some());
         own.map(|u| u.id).collect()
+    }
+
+    /// The URR of rating group `group`.
+    pub(crate) fn group_urr(&self, group: u32) -> Option<u32> {
+        self.live_id(&For::Group(group))
+    }
+
+    /// Whether the UPF does not have the gates that `session` wants.
+    pub(crate) fn gates_wait(&self, session: &ChargingSession) -> bool {
+        let at_upf = |group| {
+            let urr = self.live().find(|u| u.group == Some(group))?;
+            urr.thresholds.gate
+        };
+        let mut gates = session.gates();
+        gates.any(|(group, gate)| at_upf(group) != Some(gate))
     }
 
     /// The thresholds of the URR for `what`; `None` when there is nothing to count.
@@ -270,9 +325,18 @@ impl UsageMonitoring {
         match what {
             For::Limit(um_id) => Thresholds::of(decisions.um_decs.get(um_id)?),
             For::Charging(Charged::Traffic(key)) => Some(Thresholds {
-                only_counts: Some((key.time, key.volume)),
+                // The CHF chooses what the quota is of.
+                only_counts: Some((key.time || key.online, key.volume || key.online)),
                 ..Default::default()
             }),
+            For::Group(group) => {
+                let mut gates = self.charging.as_ref()?.gates();
+                let (_, gate) = gates.find(|(of, _)| of == group)?;
+                Some(Thresholds {
+                    gate: Some(gate),
+                    ..Default::default()
+                })
+            }
             For::Charging(Charged::Session) => {
                 let limit = self.charging.as_ref()?.volume_limit()?;
                 Some(Thresholds {
@@ -306,7 +370,12 @@ impl UsageMonitoring {
             urr.reports.remove(0);
         }
         urr.reports.push(seqn);
-        if let Some(charged) = urr.charged {
+        if let Some(group) = urr.group {
+            let gate = urr.thresholds.gate.map_or(0, |g| g.number);
+            if let Some(session) = &mut self.charging {
+                session.count_group(group, report, gate);
+            }
+        } else if let Some(charged) = urr.charged {
             if let (Charged::Traffic(key), Some(session)) = (charged, &mut self.charging) {
                 session.count(key, report);
             }
@@ -383,12 +452,13 @@ impl Plan {
     }
 
     fn modification(&self) -> SessionModificationParams {
-        let thresholds = modify_flags::URR_VOLUME_THRESH | modify_flags::URR_TIME_THRESH;
+        let limits = modify_flags::URR_VOLUME_THRESH
+            | modify_flags::URR_TIME_THRESH
+            | modify_flags::URR_VOLUME_QUOTA
+            | modify_flags::URR_TIME_QUOTA;
         SessionModificationParams {
             create_urrs: self.create.iter().map(Urr::params).collect(),
-            update_urrs: (self.update.iter())
-                .map(|u| (u.params(), thresholds))
-                .collect(),
+            update_urrs: (self.update.iter()).map(|u| (u.params(), limits)).collect(),
             remove_urr_ids: self.remove.clone(),
             query_urr_ids: self.query.clone(),
             update_pdr_urrs: (self.changed_pdrs.iter())
@@ -412,9 +482,17 @@ fn limits_of_pdrs(
 ) -> BTreeMap<u16, BTreeSet<For>> {
     let is_charged = now.charging.as_ref().is_some_and(|c| c.is_open());
     let charged = |key: Option<Key>| {
+        let session = now.charging.as_ref();
+        let has_gate = |k: &Key| {
+            session.is_some_and(|s| {
+                (s.is_open() || s.refused && k.online) && s.has_gate(k.rating_group)
+            })
+        };
+        let group = key.filter(has_gate).map(|k| For::Group(k.rating_group));
         let key = key.filter(|_| is_charged);
         let of_session = key.map(|_| For::Charging(Charged::Session));
-        (key.map(|k| For::Charging(Charged::Traffic(k))).into_iter()).chain(of_session)
+        let of_key = key.map(|k| For::Charging(Charged::Traffic(k)));
+        of_key.into_iter().chain(of_session).chain(group)
     };
     let session = decisions.session_um_id();
     let excluded = excluded_rules(decisions);
@@ -494,14 +572,16 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
             None => {
                 last += 1;
                 ids.insert(what, last);
-                let (um_id, charged) = match what {
-                    For::Limit(um_id) => (um_id.clone(), None),
-                    For::Charging(charged) => (String::new(), Some(*charged)),
+                let (um_id, charged, group) = match what {
+                    For::Limit(um_id) => (um_id.clone(), None, None),
+                    For::Charging(charged) => (String::new(), Some(*charged), None),
+                    For::Group(group) => (String::new(), None, Some(*group)),
                 };
                 plan.create.push(Urr {
                     id: last,
                     um_id,
                     charged,
+                    group,
                     thresholds,
                     ended: false,
                     reports: Vec::new(),
@@ -529,6 +609,29 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
     plan
 }
 
+/// Have the charging session of `usage` hold a quota for each rating group with online traffic.
+pub(crate) fn hold_quotas(
+    usage: &mut UsageMonitoring,
+    decisions: &PccDecisions,
+    rules: &[SdfRule],
+) {
+    let own = rules
+        .iter()
+        .map(|r| charging::key_of(decisions, &r.rule_id));
+    let keys = own.chain([charging::key_of_default_flow(decisions, rules)]);
+    let online: BTreeMap<u32, bool> = (keys.flatten().filter(|k| k.online))
+        .map(|k| {
+            (
+                k.rating_group,
+                charging::may_start(decisions, k.rating_group),
+            )
+        })
+        .collect();
+    if let Some(session) = &mut usage.charging {
+        session.hold_quotas(&online);
+    }
+}
+
 /// The IDs of the URRs that the session would get.
 #[cfg(test)]
 pub(crate) fn planned_ids_for_test(b: &PolicyBinding) -> Vec<u32> {
@@ -539,9 +642,17 @@ pub(crate) fn planned_ids_for_test(b: &PolicyBinding) -> Vec<u32> {
 /// Bring the URRs at the UPF in line with the decisions and the PCC rules that session `r`
 /// holds. The caller has the session's policy lock ([`crate::policy_apply_locks`]).
 pub(crate) async fn apply(r: &str) {
-    let Some(binding) = crate::lookup_policy_binding(r) else {
+    let Some(mut binding) = crate::lookup_policy_binding(r) else {
         return;
     };
+    let before = binding.usage.clone();
+    hold_quotas(&mut binding.usage, &binding.pcc_decisions, &binding.pcc_sdf);
+    if binding.usage != before {
+        change(r, |b| {
+            hold_quotas(&mut b.usage, &b.pcc_decisions, &b.pcc_sdf);
+            binding.usage = b.usage.clone();
+        });
+    }
     let plan = plan(&binding.usage, &binding.pcc_decisions, &binding.pcc_sdf);
     if plan.is_empty() {
         charging_session::wake(binding.usage.smf_seid);
@@ -1218,6 +1329,11 @@ pub(crate) struct UsageReport {
     /// The times of the first and the last packet, in seconds since 1970.
     pub first: Option<i64>,
     pub last: Option<i64>,
+    /// Of its Usage Report Trigger.
+    pub volume_threshold: bool,
+    pub time_threshold: bool,
+    pub volume_quota: bool,
+    pub time_quota: bool,
 }
 
 /// The Usage Reports in the message `body`, which are IEs of type `ie_type` there. One
@@ -1236,6 +1352,9 @@ pub(crate) fn usage_reports(body: &[u8], ie_type: u16) -> Vec<UsageReport> {
         let volume = crate::pfcp_path::find_ie(&ie, pfcp_ie::VOLUME_MEASUREMENT);
         let mut usage = volume.map(volume_measurement).unwrap_or_default();
         usage.time = number(&ie, pfcp_ie::DURATION_MEASUREMENT).map_or(0, u64::from);
+        let trigger = crate::pfcp_path::find_ie(&ie, pfcp_ie::USAGE_REPORT_TRIGGER);
+        let trigger = trigger.unwrap_or_default();
+        let is = |octet: usize, bit: u8| trigger.get(octet).is_some_and(|o| o & bit != 0);
         // From 1900 (TS 29.244 §8.2.27, §8.2.28).
         let time = |t| Some(i64::from(number(&ie, t)?) - 2_208_988_800);
         out.push(UsageReport {
@@ -1244,6 +1363,10 @@ pub(crate) fn usage_reports(body: &[u8], ie_type: u16) -> Vec<UsageReport> {
             usage,
             first: time(pfcp_ie::TIME_OF_FIRST_PACKET),
             last: time(pfcp_ie::TIME_OF_LAST_PACKET),
+            volume_threshold: is(0, 2),
+            time_threshold: is(0, 4),
+            volume_quota: is(1, 1),
+            time_quota: is(1, 2),
         });
     }
     out

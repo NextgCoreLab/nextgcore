@@ -100,6 +100,9 @@
 #   charging-kept      #2737  The CHF of a session goes away: another one goes on with it. No CHF is
 #                             there when the session ends, and the SMF is killed: the last usage is
 #                             reported when a CHF is back.
+#   charging-online    #2737  The UPF gets a quota of 0 for online traffic, then the one of the CHF. When
+#                             it is used up the SMF reports it, and as the CHF gives no more the quota
+#                             is 0 again.
 #
 # These cases check the messages of the SMF. They carry no user traffic but Router Solicitations. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -117,6 +120,7 @@ CASES+=" ipv6"
 CASES+=" ethernet"
 CASES+=" charging"
 CASES+=" charging-kept"
+CASES+=" charging-online"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

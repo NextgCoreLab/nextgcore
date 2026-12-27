@@ -12,13 +12,15 @@ use std::time::Duration;
 
 /// What the stand-in CHF got, and what it answers.
 #[derive(Default)]
-struct Got {
+pub(super) struct Got {
     /// Of each request, its operation (`create`, `update`, `release`), body and status.
-    requests: Vec<(String, Value, u16)>,
-    /// The answers to the next requests; when there is none left, it takes them.
-    answers: Vec<(u16, Value)>,
+    pub(super) requests: Vec<(String, Value, u16)>,
+    /// The answers to the next requests; when there is none left, it takes them, with `says`. A
+    /// quota in it is for requests that ask for one.
+    pub(super) answers: Vec<(u16, Value)>,
+    pub(super) says: Value,
     /// How long it takes for an answer.
-    slow: Duration,
+    pub(super) slow: Duration,
     created: usize,
     /// The resource of each Charging ID.
     resources: BTreeMap<u64, usize>,
@@ -50,7 +52,13 @@ impl Got {
             _ => 204,
         };
         let (status, answer) = match self.answers.is_empty() {
-            true => (taken, json!({})),
+            true if operation == "release" => (taken, json!({})),
+            true => {
+                let grants = self.says.to_string().contains("grantedUnit");
+                let asks = body.to_string().contains("requestedUnit");
+                let says = Some(&self.says).filter(|_| asks || !grants);
+                (taken, says.cloned().unwrap_or_default())
+            }
             false => self.answers.remove(0),
         };
         let status = if status == 0 { taken } else { status };
@@ -73,25 +81,25 @@ impl Got {
             .collect()
     }
 
-    fn taken(&self) -> impl Iterator<Item = &(String, Value, u16)> {
+    pub(super) fn taken(&self) -> impl Iterator<Item = &(String, Value, u16)> {
         self.requests.iter().filter(|(_, _, s)| *s < 300)
     }
 
     /// The octets of `group` in what was taken.
-    fn octets(&self, group: u32) -> u64 {
+    pub(super) fn octets(&self, group: u32) -> u64 {
         let containers = self
             .taken()
             .flat_map(|(_, body, _)| containers(body, group));
         containers.filter_map(|c| c["totalVolume"].as_u64()).sum()
     }
 
-    fn done(&self) -> bool {
+    pub(super) fn done(&self) -> bool {
         self.taken().any(|(o, ..)| o == "release")
     }
 }
 
 /// The used unit containers of rating group `group`.
-fn containers(body: &Value, group: u32) -> Vec<Value> {
+pub(super) fn containers(body: &Value, group: u32) -> Vec<Value> {
     let usage = body["multipleUnitUsage"].as_array().cloned();
     let of_group = usage
         .into_iter()
@@ -107,12 +115,12 @@ fn containers(body: &Value, group: u32) -> Vec<Value> {
         .collect()
 }
 
-fn triggers(of: &Value) -> Vec<&str> {
+pub(super) fn triggers(of: &Value) -> Vec<&str> {
     let triggers = of["triggers"].as_array().into_iter().flatten();
     triggers.filter_map(|t| t["triggerType"].as_str()).collect()
 }
 
-struct Chf {
+pub(super) struct Chf {
     uri: String,
     got: Arc<Mutex<Got>>,
     server: SbiServer,
@@ -121,7 +129,7 @@ struct Chf {
 
 impl Chf {
     /// A CHF at a configured address, with these limits.
-    async fn start(settings: charging::Settings) -> Self {
+    pub(super) async fn start(settings: charging::Settings) -> Self {
         nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
         let got = Arc::new(Mutex::new(Got::default()));
         let (socket, at) = nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -147,26 +155,26 @@ impl Chf {
         }
     }
 
-    fn got(&self) -> std::sync::MutexGuard<'_, Got> {
+    pub(super) fn got(&self) -> std::sync::MutexGuard<'_, Got> {
         self.got.lock().unwrap()
     }
 
     /// All that it got, at the end.
-    fn all(&self) -> Got {
+    pub(super) fn all(&self) -> Got {
         std::mem::take(&mut self.got())
     }
 
-    async fn until(&self, what: &str, done: impl Fn(&Got) -> bool) {
+    pub(super) async fn until(&self, what: &str, done: impl Fn(&Got) -> bool) {
         until(what, || done(&self.got())).await;
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         charging::configure(Default::default());
         self.server.stop().await.ok();
     }
 }
 
-fn limits(volume: u64) -> charging::Settings {
+pub(super) fn limits(volume: u64) -> charging::Settings {
     charging::Settings {
         volume_limit_bytes: volume,
         ..Default::default()
@@ -174,7 +182,7 @@ fn limits(volume: u64) -> charging::Settings {
 }
 
 /// The PCF's rule for all traffic, in rating group 10, as pcfd gives it.
-fn all_traffic() -> Value {
+pub(super) fn all_traffic() -> Value {
     json!({
         "pccRules": { "all": {
             "pccRuleId": "all", "precedence": 200, "refQosData": ["q"], "refChgData": ["c"],
@@ -192,7 +200,7 @@ fn all_traffic() -> Value {
 }
 
 /// The rule of the video server, with the charging decision `decision`.
-fn video(decision: Value) -> Value {
+pub(super) fn video(decision: Value) -> Value {
     json!({
         "pccRules": { "v": {
             "pccRuleId": "v", "precedence": 100, "refQosData": ["q"], "refChgData": ["cv"],
@@ -211,6 +219,7 @@ macro_rules! alone {
         let _ambient = crate::context::AmbientRestore::new(&$state);
     };
 }
+pub(super) use alone;
 
 /// Opened at the establishment, reported at each volume limit, ended at the release. In all it
 /// is what the UE sent, no more and no less.
@@ -448,13 +457,13 @@ async fn without_a_chf_nothing_changes_2737() {
     chf.stop().await;
 }
 
-async fn update(net: &Net, body: Value) {
+pub(super) async fn update(net: &Net, body: Value) {
     let request = SbiRequest::post("/").with_body(body.to_string(), "application/json");
     let answer = handle_sm_context_update(&net.reference, &request).await;
     assert!(answer.status < 300, "{}", answer.status);
 }
 
-fn at_cell(cell: &str, tac: &str) -> Value {
+pub(super) fn at_cell(cell: &str, tac: &str) -> Value {
     let plmn = json!({ "mcc": "001", "mnc": "01" });
     json!({ "ueLocation": { "nrLocation": {
         "tai": { "plmnId": plmn, "tac": tac },
@@ -839,7 +848,7 @@ fn listed_for_others() -> Value {
 }
 
 /// The path and answer of a notification of the CHF.
-async fn notified(uri: &str, body: Value) -> u16 {
+pub(super) async fn notified(uri: &str, body: Value) -> u16 {
     let path = &uri[uri.find("/nsmf-callback").expect("a callback URI")..];
     let request = SbiRequest::post(path).with_body(body.to_string(), "application/json");
     smf_sbi_request_handler(request).await.status
@@ -1229,30 +1238,6 @@ async fn a_lost_upf_does_not_keep_the_session_open_2737() {
     chf.stop().await;
 }
 
-/// A rule with online charging has no quota yet: its usage is reported all the same, and the log
-/// says so. An offline rule gives no such line.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_online_rule_is_reported_without_a_quota_2737() {
-    alone!(_state);
-    let online = json!({ "chgDecs": { "c": { "online": true, "offline": false } } });
-    for (created, warned) in [
-        (all_traffic(), false),
-        (merged(all_traffic(), online), true),
-    ] {
-        let chf = Chf::start(limits(0)).await;
-        charging::take_no_quota_warning("internet");
-        let net = Net::new(11, created).await;
-        assert_eq!(net.binding().dnn, "internet");
-        assert_eq!(charging::take_no_quota_warning("internet"), warned);
-        net.uplink(OTHER, 2).await;
-        net.until_counted(2000).await;
-        net.release().await;
-        chf.until("the Termination", Got::done).await;
-        assert_eq!(chf.got().octets(10), 2000);
-        chf.stop().await;
-    }
-}
-
 /// The URR IDs of charging are those of no other use: 1 is the session's, 2 that of the MAC
 /// addresses. So it is for a session of an earlier SMF, whose state has no last ID.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1324,7 +1309,15 @@ fn the_settings_are_checked_2737() {
             .charging;
         assert_eq!((given.failure_handling, given.attempts), (handling, 2));
     }
+    let given = load("{ without_quota: pass, quota_holding_seconds: 60 }").unwrap();
+    let given = given.charging;
+    assert_eq!(given.without_quota, charging::WithoutQuota::Pass);
+    assert_eq!(given.quota_holding_seconds, 60);
+    let given = load("{ without_quota: stop }").unwrap().charging;
+    assert_eq!(given, charging::Settings::default());
     for wrong in [
+        "without_quota: redirect",
+        "quota_holding_seconds: -1",
         "failure_handling: retry",
         "attempts: 0",
         "keep_sessions: 0",

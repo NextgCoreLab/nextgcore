@@ -115,11 +115,39 @@ order of `order_profiles`. The list that is kept in the background has the whole
 The SCP gets the SUPI, the GPSI and the slice. `chf-supported-plmn` is not sent: the length of the
 MNC is not known.
 
-### Online rules before the third PR
+### Online traffic
 
-A rule with `online: true` is counted and reported like an offline one, so its traffic is not
-free. There is no quota that stops it. The log has a warning, once for a PCF and DNN, and the
-manual says it.
+TS 32.290 §5.4, TS 32.255 §5.2.1.8, TS 32.291 §6.1.6.2.1.8. The code is in `quota.rs`.
+
+- **One quota per rating group**, for all online rules of it in the session. The UPF gets one more
+  URR for the group, named by all its PDRs, which counts volume and time and has the quota and the
+  thresholds (Volume Quota, Time Quota, Volume and Time Threshold of TS 29.244). What is reported to
+  the CHF comes from the URRs of the charging keys, asked at the same moment.
+- **Before the first answer** the quota at the UPF is 0, so nothing goes through. `sdfHandl` true of
+  the PCF opens it.
+- **A quota counts from the request that it answers.** What the UPF reported since then is taken
+  off by the SMF, and what it has not reported by the UPF itself.
+- **More is asked for** (`requestedUnit` without a value: the CHF chooses) with QUOTA_THRESHOLD,
+  QUOTA_EXHAUSTED, VALIDITY_TIME and FORCED_REAUTHORISATION. Every request that reports usage of the
+  group asks too, since the CHF takes the rest of the quota back with the report (§5.4.8.1).
+- **Holding time.** upfd refuses the Quota Holding Time IE, so the SMF has the timer and asks the UPF
+  whether there was traffic. The quota is then given back (QHT), and the next packet asks for
+  another one (START_OF_SERVICE_DATA_FLOW). That packet is dropped, unless `sdfHandl` is true.
+- **Final units.** TERMINATE stops the traffic of the group. REDIRECT and RESTRICT_ACCESS need rules
+  that the UPF does not have (it refuses Redirect Information); they stop it, too.
+- **No quota and no action**: the setting `without_quota`, the Default Termination Action.
+- **No CHF answers**: the group keeps what it has. With `CONTINUE` its traffic then goes on without a
+  quota and is counted. A group that a CHF has stopped stays so.
+- **Triggers per rating group**: volume limit, time limit and the categories of the others hold in
+  place of those of the session. An empty list turns all off.
+- **upfd** did count a packet in the other URRs that a URR without quota then dropped. It would have
+  been charged. Now the URRs without a quota are looked at first, and no URR counts such a packet.
+
+A rule for a rating group that is new in the session waits for the CHF from the moment when its URR
+is at the UPF, which is right after the rule itself: a few packets may pass before. They are counted.
+
+An SMF of before reads the state of such a session. The URR of a quota is one of a limit without a
+name for it and is removed with the next decision; the traffic is then not stopped any more.
 
 ### The last usage
 
@@ -174,7 +202,7 @@ next 2^24. If 1000 tries find none, it is one that is not in use itself.
 
 `smf.charging`: `enabled` (true; false turns it off, also with a CHF at the NRF), `chf` (the apiRoot), `time_limit_seconds` (1800), `volume_limit_bytes` (10^9),
 `max_condition_changes` (20), each 0 for none, and `default_rating_group` (none: traffic without a
-rating group of the PCF is not charged). An unknown name or a bad URI stops the start.
+rating group of the PCF is not charged); `without_quota` (stop) and `quota_holding_seconds` (0). An unknown name or a bad URI stops the start.
 
 ## Where the OpenAPI file and the document differ
 
@@ -194,6 +222,7 @@ they are what a CHF parses:
 Flow based per QoS flow (QBC) and roaming; Nchf_OfflineOnlyCharging and `offlineChOnly`; the string
 charging identifier (feature SMF_Charging_Id); triggers of functions this SMF does not have
 (presence reporting areas, PS data off, I-SMF, MA PDU, MBS, satellite), handover start and cancel;
-tariff time change (the UPF has no Monitoring Time); event based metering; sessions moved from EPS,
+tariff time change (the UPF has no Monitoring Time); redirection and restricted access after the
+final units; service specific units; a quota per UPF; event based metering; sessions moved from EPS,
 whose rules are not at the UPF in this form (as for usage monitoring); the spending limits of the
 PCF (Nchf_SpendingLimitControl).
