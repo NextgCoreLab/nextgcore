@@ -9,12 +9,12 @@ use nextgcore_upfd::data_plane::{PacketTuple, SRC_INTF_CORE};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
-const VIDEO: [u8; 4] = [192, 0, 2, 1];
-const OTHER: [u8; 4] = [192, 0, 2, 9];
+pub(super) const VIDEO: [u8; 4] = [192, 0, 2, 1];
+pub(super) const OTHER: [u8; 4] = [192, 0, 2, 9];
 
 /// What the stand-in PCF answers and got.
 #[derive(Default)]
-struct Pcf {
+pub(super) struct Pcf {
     created: Value,
     /// The answers to the next updates; `{}` when there is none left.
     answers: Vec<(u16, Value)>,
@@ -60,13 +60,13 @@ impl Pcf {
     }
 
     /// The octets reported of `limit` so far.
-    fn octets(&self, limit: &str) -> u64 {
+    pub(super) fn octets(&self, limit: &str) -> u64 {
         let updates = self.taken.iter().chain(&self.deletes);
         updates.map(|u| octets_of(u, limit)).sum()
     }
 }
 
-fn octets_of(update: &Value, limit: &str) -> u64 {
+pub(super) fn octets_of(update: &Value, limit: &str) -> u64 {
     let reports = update["accuUsageReports"].as_array();
     let of_limit = reports.into_iter().flatten();
     of_limit
@@ -75,14 +75,14 @@ fn octets_of(update: &Value, limit: &str) -> u64 {
         .sum()
 }
 
-struct Net {
+pub(super) struct Net {
     upf: Upf,
     /// The GTP-U address of the UPF, and a socket to send to it.
     n3: (std::net::SocketAddr, tokio::net::UdpSocket),
     pcf: Arc<Mutex<Pcf>>,
     server: SbiServer,
     listener: tokio::task::JoinHandle<()>,
-    reference: String,
+    pub(super) reference: String,
     _sdf: pcc_sdf::EnforcementForTest,
     _n4: crate::context::TestLockGuard,
     _seeded: crate::context::SeededState,
@@ -108,7 +108,7 @@ type Answer = std::pin::Pin<Box<dyn std::future::Future<Output = SbiResponse> + 
 impl Net {
     /// A session on `created`, the PCF's first decision. The test holds
     /// `PROCESS_STATE_TEST_LOCK`.
-    async fn new(psi: u8, created: Value) -> Self {
+    pub(super) async fn new(psi: u8, created: Value) -> Self {
         let pcf = Arc::new(Mutex::new(Pcf {
             created,
             ..Default::default()
@@ -170,11 +170,15 @@ impl Net {
         }
     }
 
-    fn pcf(&self) -> std::sync::MutexGuard<'_, Pcf> {
+    pub(super) fn pcf(&self) -> std::sync::MutexGuard<'_, Pcf> {
         self.pcf.lock().unwrap()
     }
 
-    fn binding(&self) -> context::PolicyBinding {
+    pub(super) fn pcf_state(&self) -> Arc<Mutex<Pcf>> {
+        self.pcf.clone()
+    }
+
+    pub(super) fn binding(&self) -> context::PolicyBinding {
         lookup_policy_binding(&self.reference).expect("binding")
     }
 
@@ -184,7 +188,7 @@ impl Net {
     }
 
     /// The UE sends `packets` of 1000 octets to `server`.
-    async fn uplink(&self, server: [u8; 4], packets: usize) {
+    pub(super) async fn uplink(&self, server: [u8; 4], packets: usize) {
         let b = self.binding();
         let (teid, _) = lookup_upf_ul_endpoint(&self.reference).expect("the uplink F-TEID");
         let mut inner = vec![0u8; 1000];
@@ -209,7 +213,7 @@ impl Net {
     }
 
     /// The URRs of the PDR that takes a downlink packet of `server`.
-    fn urrs_for(&self, server: [u8; 4]) -> Vec<u32> {
+    pub(super) fn urrs_for(&self, server: [u8; 4]) -> Vec<u32> {
         let mut pkt = [0u8; 28];
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
@@ -224,7 +228,7 @@ impl Net {
     }
 
     /// Wait until the UPF has counted `octets` for the session's own URR.
-    async fn until_counted(&self, octets: u64) {
+    pub(super) async fn until_counted(&self, octets: u64) {
         let session = self.session();
         let counted = || {
             let urrs = session.urrs.read().unwrap();
@@ -235,7 +239,7 @@ impl Net {
         until("all packets counted", || counted() == octets).await;
     }
 
-    async fn notify(&self, decision: Value) -> u16 {
+    pub(super) async fn notify(&self, decision: Value) -> u16 {
         notify(&self.reference, decision).await
     }
 
@@ -243,8 +247,18 @@ impl Net {
         until(what, || done(&self.pcf())).await;
     }
 
+    /// The deletes until now are of another session.
+    pub(super) fn forget_deletes(&self) {
+        self.pcf().deletes.clear();
+    }
+
+    /// The session has ended already.
+    pub(super) async fn stop(self) {
+        self.server.stop().await.ok();
+    }
+
     /// Release the session, and end.
-    async fn release(self) -> Value {
+    pub(super) async fn release(self) -> Value {
         assert_eq!(
             release_context(&self.reference, Release::Requested)
                 .await
@@ -288,7 +302,7 @@ fn video_rule() -> Value {
     })
 }
 
-fn merged(mut one: Value, other: Value) -> Value {
+pub(super) fn merged(mut one: Value, other: Value) -> Value {
     policy::merge_patch(&mut one, &other);
     one
 }
@@ -523,7 +537,7 @@ fn ie(t: u16, value: &[u8]) -> Vec<u8> {
 }
 
 /// A Usage Report of `octets` downlink (TS 29.244 Table 7.5.8.3-1).
-fn usage_report(urr_id: u32, seqn: Option<u32>, octets: u64) -> Vec<u8> {
+pub(super) fn usage_report(urr_id: u32, seqn: Option<u32>, octets: u64) -> Vec<u8> {
     let mut volume = vec![0x05];
     volume.extend(octets.to_be_bytes());
     volume.extend(octets.to_be_bytes());

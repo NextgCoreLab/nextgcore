@@ -4,6 +4,8 @@
 //! changes it, the PCF is told if it provisioned the trigger for that (§4.2.6.4). A value
 //! that was not known before is recorded and is no change.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -22,6 +24,8 @@ pub struct UeAccess {
     location: Option<Value>,
     serving_nf_id: Option<String>,
     guami: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_zone: Option<String>,
 }
 
 impl UeAccess {
@@ -52,6 +56,7 @@ impl UeAccess {
         self.location = object("ueLocation").or(self.location.take());
         self.serving_nf_id = text("servingNfId").or(self.serving_nf_id.take());
         self.guami = object("guami").or(self.guami.take());
+        self.time_zone = text("ueTimeZone").or(self.time_zone.take());
 
         let another_access = differs(&before.access_type, &self.access_type);
         let another_amf = differs(&before.serving_nf_id, &self.serving_nf_id);
@@ -89,6 +94,57 @@ impl UeAccess {
             self.put(trigger, &mut to);
         }
         to
+    }
+
+    /// For the CHF (#2737): the members of a `PDUContainerInformation` (TS 32.291
+    /// §6.1.6.2.2.9), and what a change of each condition is seen by.
+    pub fn for_charging(&self) -> (Map<String, Value>, BTreeMap<String, Value>) {
+        let (mut shown, mut compared) = (Map::new(), BTreeMap::new());
+        let mut put = |name: &str, member: &str, value: &Value| {
+            if !member.is_empty() {
+                shown.insert(member.into(), value.clone());
+            }
+            compared.insert(name.to_string(), value.clone());
+        };
+        if let Some(zone) = &self.time_zone {
+            put("timeZone", "uetimeZone", &json!(zone));
+        }
+        if let Some(rat) = &self.rat_type {
+            put("ratType", "rATType", &json!(rat));
+        }
+        if let Some(network) = &self.serving_network {
+            put("plmn", "", network);
+        }
+        for (name, id) in [
+            ("tai", self.location.as_ref().and_then(tracking_area)),
+            ("cell", self.location.as_ref().and_then(cell)),
+        ] {
+            if let Some(id) = id {
+                put(name, "", &id);
+            }
+        }
+        if let Some(nf) = &self.serving_nf_id {
+            compared.insert("amf".into(), json!(nf));
+        }
+        if let Some(location) = &self.location {
+            shown.insert("userLocationInformation".into(), location.clone());
+        }
+        let mut amf = json!({ "nodeFunctionality": "AMF" });
+        if let Some(nf) = &self.serving_nf_id {
+            amf["nFName"] = json!(nf);
+        }
+        let plmn = self.guami.as_ref().map(|g| &g["plmnId"]);
+        if let Some(plmn) = plmn.or(self.serving_network.as_ref()) {
+            amf["nFPLMNID"] = json!({ "mcc": plmn["mcc"], "mnc": plmn["mnc"] });
+        }
+        if self.serving_nf_id.is_some() || self.guami.is_some() {
+            let mut node = json!({ "servingNetworkFunctionInformation": amf });
+            if let Some(id) = self.guami.as_ref().and_then(|g| g["amfId"].as_str()) {
+                node["aMFId"] = json!(id);
+            }
+            shown.insert("servingNodeID".into(), json!([node]));
+        }
+        (shown, compared)
     }
 
     /// The attributes that a report of `trigger` has (TS 29.512 §4.2.4.2, §5.6.3.6).
@@ -192,6 +248,7 @@ pub(crate) fn updated(sm_context_ref: &str, body: &Value) {
     let Some(binding) = stored else {
         return;
     };
+    crate::charging_session::wake(binding.usage.smf_seid);
     let Some(association) = binding.sm_policy() else {
         return;
     };

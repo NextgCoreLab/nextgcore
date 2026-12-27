@@ -32,6 +32,7 @@ const QUERIES: &[(&str, &str, &str)] = &[
     ("sbi/owner_binding.rs", "nrf_lists_nf_type_at", "looks at the profile of a consumer"),
     ("sbi/user_consent.rs", "udm", NOT_WITH_THE_SETTING),
     ("scpd/proxy.rs", "discover", "the SCP does it for the others"),
+    ("smfd/chf.rs", "ask", NOT_WITH_THE_SETTING),
     ("smfd/easdf.rs", "ask_nrf", "the EASDF that has the DNS context of a session"),
     ("smfd/main.rs", "discover_udm_service_endpoint", NOT_WITH_THE_SETTING),
     ("smfd/pcf_selection.rs", "ask", "needs the profiles of the PCFs, for their set and their notifications"),

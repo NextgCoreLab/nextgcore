@@ -94,6 +94,9 @@
 #   ethernet           #3509  A DNN with Ethernet sessions: no address, the filters for the allowed MAC
 #                             address and VLAN at the UPF, and the PCF hears of the addresses in use.
 #                             Refused elsewhere, and for a short time without a UPF for the frames.
+#   charging           #2737  The CHF that serves the subscriber, of two at the NRF, hears of a session,
+#                             of its usage at the volume limit, again as it did not take that, and of
+#                             the rest at the end. Without a CHF that answers a session is there as fast.
 #
 # These cases check the messages of the SMF. They carry no user traffic but Router Solicitations. cases.txt has the
 # answers. A case that fails does not stop the others. Each prints PASS or FAIL with what was
@@ -109,6 +112,7 @@ CASES+=" admission up-security modification failed-activation ran-refusal pcc-ga
 CASES+=" limits older-upf two-pcfs state-file log-identities edge-dns usage pcf-choice default-qos gbr-default eps-move"
 CASES+=" ipv6"
 CASES+=" ethernet"
+CASES+=" charging"
 K=(kubectl -n "${NAMESPACE}")
 S="${OUT}/scenario"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

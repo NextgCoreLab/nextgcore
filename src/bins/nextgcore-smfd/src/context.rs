@@ -1586,8 +1586,6 @@ pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> String {
     format!("ue-{:08x}", name as u32)
 }
 
-/// SMF Context - main context structure for SMF
-/// Port of smf_context_t from context.h
 /// The PDU session type in the state file: a number, but "ETHERNET" for that type (#3509). An
 /// SMF of before would go on with a session of type 5 as an IPv4 session with the address
 /// 0.0.0.0. It cannot read the name, so it ends the session and tells the AMF.
@@ -1952,6 +1950,8 @@ pub enum SessionCallback {
     SdmNotify,
     /// Nudm_UECM_DeregistrationNotification (TS 29.503 §5.3.2.3.2), #2777.
     DeregNotify,
+    /// Nchf_ConvergedCharging_Notify (TS 32.291 §5.2.2.5), #2737.
+    ChargingNotify,
     /// Namf_Communication N1N2TransferFailure notification (TS 29.518 §5.2.2.3.2),
     /// #1631: the `n1n2FailureTxfNotifURI` of a paging transfer.
     N1n2TransferFailure,
@@ -2006,6 +2006,10 @@ impl PolicyBinding {
                     let held = self.dereg_notify_token.as_ref();
                     held.is_some_and(|held| held.matches(token))
                 });
+            }
+            SessionCallback::ChargingNotify => {
+                let held = self.usage.charging.as_ref();
+                return presented.is_some_and(|t| held.is_some_and(|s| s.token.matches(t)));
             }
             // #1631: no token-less form was ever handed out.
             // The token-less form is matched by the DNS context, in the handler.
@@ -2274,6 +2278,8 @@ pub fn mint_sm_context_ref(index: u32) -> String {
     format!("{index}-{}", crate::owner_binding::unguessable_id())
 }
 
+/// SMF Context - main context structure for SMF
+/// Port of smf_context_t from context.h
 pub struct SmfContext {
     /// CTF configuration
     pub ctf_config: CtfConfig,
@@ -4938,6 +4944,7 @@ impl Drop for AmbientRestore<'_> {
         }
         crate::pcf_selection::set_no_pcf_listed(self.no_pcf_listed);
         crate::default_flow::configure(std::mem::take(&mut self.gbr_default_flows));
+        crate::charging::configure(Default::default());
         crate::udm::set_for_test(self.udm);
         crate::easdf::set_for_test(self.easdf.take());
         crate::eps_iwk::set_for_test(self.eps_iwk);

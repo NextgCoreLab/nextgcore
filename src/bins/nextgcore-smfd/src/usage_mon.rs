@@ -20,6 +20,9 @@
 //! no Monitoring Time), which is logged; a session moved from EPS; the dedicated bearers of a
 //! session moved to EPS.
 //!
+//! The URRs of a charging session (#2737, [`crate::charging_session`]) are kept in line here,
+//! too, since a PDR names both kinds; what they measured goes to that session.
+//!
 //! When the PCF refused an update, the next one has its usage and what came since. When there
 //! was no answer, the PCF may have counted it: then the same one is sent again with the same
 //! idempotency key (TS 29.500 §5.2.8). A PCF that does not look at the key counts it twice, as
@@ -31,6 +34,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::charging::{self, Key};
+use crate::charging_session::{self, ChargingSession};
 use crate::context::{smf_self, PolicyBinding};
 use crate::n4_build::{
     modify_flags, pfcp_ie, reporting_trigger, PdrParams, SessionModificationParams, UrrParams,
@@ -65,11 +70,11 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         *self == Self::default()
     }
 
-    fn with(&self, other: &Usage, f: impl Fn(u64, u64) -> u64) -> Self {
+    pub(crate) fn with(&self, other: &Usage, f: impl Fn(u64, u64) -> u64) -> Self {
         Self {
             total: f(self.total, other.total),
             uplink: f(self.uplink, other.uplink),
@@ -107,6 +112,9 @@ pub struct Thresholds {
     pub time: Option<u32>,
     /// `inactivityTime`: the time without a packet after which time is not counted.
     pub inactivity: Option<u32>,
+    /// Without thresholds: whether time and volume are counted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_counts: Option<(bool, bool)>,
 }
 
 /// The members of `UsageMonitoringData` a report uses up.
@@ -133,21 +141,50 @@ impl Thresholds {
             volume: any.then(|| (volumes[0], volumes[1], volumes[2])),
             time,
             inactivity: time.and_then(|_| seconds("inactivityTime")),
+            only_counts: None,
         })
     }
 
     /// What an Update URR cannot change, since an IE left out changes nothing.
-    fn kind(&self) -> (bool, bool, Option<u32>) {
-        (self.volume.is_some(), self.time.is_some(), self.inactivity)
+    fn kind(&self) -> (bool, bool, Option<u32>, Option<(bool, bool)>) {
+        (
+            self.volume.is_some(),
+            self.time.is_some(),
+            self.inactivity,
+            self.only_counts,
+        )
     }
 }
 
-/// A URR of a limit at the UPF.
+/// What a URR of a charging session counts.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum Charged {
+    /// The traffic with this key.
+    Traffic(Key),
+    /// All charged traffic, for the volume limit of the session.
+    Session,
+}
+
+/// What a URR counts for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum For {
+    /// A limit of the PCF (`umId`).
+    Limit(String),
+    Charging(Charged),
+}
+
+/// A URR of a limit or of a charging session at the UPF.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Urr {
     pub id: u32,
+    /// Empty for one of a charging session.
     pub um_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged: Option<Charged>,
     pub thresholds: Thresholds,
     /// The UPF removed it.
     pub ended: bool,
@@ -156,12 +193,20 @@ pub struct Urr {
 }
 
 impl Urr {
+    fn counts_for(&self, what: &For) -> bool {
+        match what {
+            For::Limit(um_id) => self.charged.is_none() && self.um_id == *um_id,
+            For::Charging(charged) => self.charged == Some(*charged),
+        }
+    }
+
     fn params(&self) -> UrrParams {
         let t = &self.thresholds;
+        let (time, volume) = (t.only_counts).unwrap_or((t.time.is_some(), t.volume.is_some()));
         let trigger = |on: bool, bit| if on { bit } else { 0 };
         UrrParams {
             urr_id: self.id,
-            measurement_method: (t.time.is_some(), t.volume.is_some(), false),
+            measurement_method: (time, volume, false),
             reporting_triggers: trigger(t.volume.is_some(), reporting_trigger::VOLTH)
                 | trigger(t.time.is_some(), reporting_trigger::TIMTH),
             volume_threshold: t.volume,
@@ -189,6 +234,12 @@ pub struct UsageMonitoring {
     pub pending: UsageByLimit,
     /// The part of `pending` in an update that has no answer yet, or got none.
     pub unanswered: Option<Unanswered>,
+    /// The session at the CHF.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub charging: Option<Box<ChargingSession>>,
+    /// What it was goes to the PCF and the CHF; nothing begins any more ([`session_ends`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// An update that the PCF may have processed.
@@ -200,12 +251,36 @@ pub struct Unanswered {
 }
 
 impl UsageMonitoring {
-    fn live(&self) -> impl Iterator<Item = &Urr> {
+    pub(crate) fn live(&self) -> impl Iterator<Item = &Urr> {
         self.urrs.iter().filter(|u| !u.ended)
     }
 
-    fn live_id(&self, um_id: &str) -> Option<u32> {
-        self.live().find(|u| u.um_id == um_id).map(|u| u.id)
+    fn live_id(&self, what: &For) -> Option<u32> {
+        self.live().find(|u| u.counts_for(what)).map(|u| u.id)
+    }
+
+    /// The live URRs of the charging session.
+    pub(crate) fn charging_urrs(&self) -> Vec<u32> {
+        let own = self.live().filter(|u| u.charged.is_some());
+        own.map(|u| u.id).collect()
+    }
+
+    /// The thresholds of the URR for `what`; `None` when there is nothing to count.
+    fn thresholds(&self, what: &For, decisions: &PccDecisions) -> Option<Thresholds> {
+        match what {
+            For::Limit(um_id) => Thresholds::of(decisions.um_decs.get(um_id)?),
+            For::Charging(Charged::Traffic(key)) => Some(Thresholds {
+                only_counts: Some((key.time, key.volume)),
+                ..Default::default()
+            }),
+            For::Charging(Charged::Session) => {
+                let limit = self.charging.as_ref()?.volume_limit()?;
+                Some(Thresholds {
+                    volume: Some((Some(limit), None, None)),
+                    ..Default::default()
+                })
+            }
+        }
     }
 
     /// Count a report of the UPF; not one of another URR, and none twice.
@@ -231,7 +306,11 @@ impl UsageMonitoring {
             urr.reports.remove(0);
         }
         urr.reports.push(seqn);
-        if !report.usage.is_zero() {
+        if let Some(charged) = urr.charged {
+            if let (Charged::Traffic(key), Some(session)) = (charged, &mut self.charging) {
+                session.count(key, report);
+            }
+        } else if !report.usage.is_zero() {
             let pending = self.pending.entry(urr.um_id.clone()).or_default();
             *pending = pending.with(&report.usage, u64::saturating_add);
         }
@@ -268,6 +347,14 @@ impl UsageMonitoring {
             forget -= usize::from(!keep);
             keep
         });
+        let live = self.live().filter_map(|u| match u.charged {
+            Some(Charged::Traffic(key)) => Some(key),
+            _ => None,
+        });
+        let live: Vec<Key> = live.collect();
+        if let Some(session) = &mut self.charging {
+            session.flows_ended(&live);
+        }
         self.pdrs = plan.pdrs.clone();
         self.unconfirmed.clear();
         self.unsure = false;
@@ -316,28 +403,40 @@ impl Plan {
     }
 }
 
-/// The limits that the traffic of each PDR counts for: PDRs 1 and 2 are the default flow,
+/// What the traffic of each PDR counts for: PDRs 1 and 2 are the default flow,
 /// the others are of `rules`, the PCC rules at the UPF.
-fn limits_of_pdrs(decisions: &PccDecisions, rules: &[SdfRule]) -> BTreeMap<u16, BTreeSet<String>> {
+fn limits_of_pdrs(
+    now: &UsageMonitoring,
+    decisions: &PccDecisions,
+    rules: &[SdfRule],
+) -> BTreeMap<u16, BTreeSet<For>> {
+    let is_charged = now.charging.as_ref().is_some_and(|c| c.is_open());
+    let charged = |key: Option<Key>| {
+        let key = key.filter(|_| is_charged);
+        let of_session = key.map(|_| For::Charging(Charged::Session));
+        (key.map(|k| For::Charging(Charged::Traffic(k))).into_iter()).chain(of_session)
+    };
     let session = decisions.session_um_id();
     let excluded = excluded_rules(decisions);
-    let of_rule = |id: &str| rule_limit(decisions, id).map(str::to_string);
-    let session_unless = |out: bool| session.filter(|_| !out).map(str::to_string);
+    let of_rule = |id: &str| rule_limit(decisions, id).map(|l| For::Limit(l.to_string()));
+    let session_unless = |out: bool| session.filter(|_| !out).map(|l| For::Limit(l.to_string()));
     // A rule without PDRs of its own is the default flow ([`needs_pdrs`]).
     let default: Vec<&str> = (decisions.pcc_rules.keys())
         .map(String::as_str)
         .filter(|id| pcc_sdf::enabled() && !rules.iter().any(|r| r.rule_id == **id))
         .collect();
     let default_out = default.iter().any(|id| excluded.contains(id));
-    let default: BTreeSet<String> = (default.iter())
+    let default: BTreeSet<For> = (default.iter())
         .filter_map(|id| of_rule(id))
         .chain(session_unless(default_out))
+        .chain(charged(charging::key_of_default_flow(decisions, rules)))
         .collect();
     let mut pdrs = BTreeMap::from([(1, default.clone()), (2, default)]);
     for rule in rules {
-        let limits: BTreeSet<String> = of_rule(&rule.rule_id)
+        let limits: BTreeSet<For> = of_rule(&rule.rule_id)
             .into_iter()
             .chain(session_unless(excluded.contains(rule.rule_id.as_str())))
+            .chain(charged(charging::key_of(decisions, &rule.rule_id)))
             .collect();
         for pdr in rule.dl_pdr_ids.iter().chain(&rule.ul_pdr_ids) {
             pdrs.insert(*pdr, limits.clone());
@@ -372,20 +471,19 @@ pub(crate) fn needs_pdrs(decisions: &PccDecisions, id: &str) -> bool {
 }
 
 fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> Plan {
-    let limits = limits_of_pdrs(decisions, rules);
-    let in_use: BTreeSet<&String> = limits.values().flatten().collect();
+    let limits = limits_of_pdrs(now, decisions, rules);
+    let in_use: BTreeSet<&For> = limits.values().flatten().collect();
     let mut plan = Plan::default();
     let mut last = now.last_urr_id.max(URR_ID_BASE);
-    let mut ids: BTreeMap<&str, u32> = BTreeMap::new();
-    for um_id in in_use {
-        let data = decisions.um_decs.get(um_id.as_str());
-        let Some(thresholds) = data.and_then(Thresholds::of) else {
+    let mut ids: BTreeMap<&For, u32> = BTreeMap::new();
+    for what in in_use {
+        let Some(thresholds) = now.thresholds(what, decisions) else {
             continue;
         };
-        let urr = now.live().find(|u| u.um_id == *um_id);
+        let urr = now.live().find(|u| u.counts_for(what));
         match urr.filter(|u| u.thresholds.kind() == thresholds.kind()) {
             Some(urr) => {
-                ids.insert(um_id, urr.id);
+                ids.insert(what, urr.id);
                 if urr.thresholds != thresholds {
                     plan.update.push(Urr {
                         thresholds,
@@ -395,10 +493,15 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
             }
             None => {
                 last += 1;
-                ids.insert(um_id, last);
+                ids.insert(what, last);
+                let (um_id, charged) = match what {
+                    For::Limit(um_id) => (um_id.clone(), None),
+                    For::Charging(charged) => (String::new(), Some(*charged)),
+                };
                 plan.create.push(Urr {
                     id: last,
-                    um_id: um_id.clone(),
+                    um_id,
+                    charged,
                     thresholds,
                     ended: false,
                     reports: Vec::new(),
@@ -415,7 +518,7 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
         .map(|u| u.id)
         .collect();
     for (pdr, limits) in &limits {
-        let urrs = limits.iter().filter_map(|l| ids.get(l.as_str()).copied());
+        let urrs = limits.iter().filter_map(|l| ids.get(l).copied());
         plan.pdrs.insert(*pdr, urrs.collect());
     }
     let named = |pdrs: &BTreeMap<u16, BTreeSet<u32>>, pdr: &u16| pdrs.get(pdr).cloned();
@@ -426,6 +529,13 @@ fn plan(now: &UsageMonitoring, decisions: &PccDecisions, rules: &[SdfRule]) -> P
     plan
 }
 
+/// The IDs of the URRs that the session would get.
+#[cfg(test)]
+pub(crate) fn planned_ids_for_test(b: &PolicyBinding) -> Vec<u32> {
+    let plan = plan(&b.usage, &b.pcc_decisions, &b.pcc_sdf);
+    plan.create.iter().map(|u| u.id).collect()
+}
+
 /// Bring the URRs at the UPF in line with the decisions and the PCC rules that session `r`
 /// holds. The caller has the session's policy lock ([`crate::policy_apply_locks`]).
 pub(crate) async fn apply(r: &str) {
@@ -434,6 +544,7 @@ pub(crate) async fn apply(r: &str) {
     };
     let plan = plan(&binding.usage, &binding.pcc_decisions, &binding.pcc_sdf);
     if plan.is_empty() {
+        charging_session::wake(binding.usage.smf_seid);
         return;
     }
     let Some(upf_seid) = crate::lookup_upf_seid(r) else {
@@ -491,6 +602,7 @@ pub(crate) async fn apply(r: &str) {
                 with_ended(smf_seid, |e| settle(&mut e.usage));
             }
             spawn_report(smf_seid);
+            charging_session::wake(smf_seid);
         }
         Err(e) => {
             log::warn!(
@@ -528,7 +640,7 @@ pub(crate) fn count_in_new_pdrs(
     if now.live().next().is_none() {
         return;
     }
-    let limits = limits_of_pdrs(decisions, rules);
+    let limits = limits_of_pdrs(now, decisions, rules);
     for pdr in pdrs {
         let limits = limits.get(&pdr.pdr_id).into_iter().flatten();
         pdr.urr_ids.extend(limits.filter_map(|l| now.live_id(l)));
@@ -562,6 +674,8 @@ fn change(r: &str, f: impl FnOnce(&mut PolicyBinding)) -> bool {
 /// The usage of a session that ended, until its SM policy is deleted.
 struct Ended {
     usage: UsageMonitoring,
+    /// The delete of its SM policy has not taken the usage yet.
+    for_policy: bool,
     /// Nothing more comes from the UPF.
     complete: bool,
     since: Instant,
@@ -578,32 +692,46 @@ fn with_ended<T>(smf_seid: u64, f: impl FnOnce(&mut Ended) -> T) -> Option<T> {
     ended().get_mut(&smf_seid).map(f)
 }
 
+/// Who had to take something of an ended session is done with it.
+fn taken(all: &mut HashMap<u64, Ended>, smf_seid: u64) {
+    if (all.get(&smf_seid)).is_some_and(|e| !e.for_policy && e.usage.charging.is_none()) {
+        all.remove(&smf_seid);
+    }
+}
+
 /// The SM policy of `binding`, or `binding` itself, is taken out of the context: what was
 /// used goes with the policy's delete ([`last_usage`]). Called with the bindings locked, so
 /// a report finds the usage at one place or the other.
 pub(crate) fn session_ends(binding: &mut PolicyBinding) {
     let smf_seid = binding.usage.smf_seid;
-    if smf_seid == 0 || binding.sm_policy_id.is_none() {
+    let for_policy = binding.sm_policy_id.is_some();
+    if smf_seid == 0 || !for_policy && binding.usage.charging.is_none() {
         return;
     }
+    charging_session::ends(binding);
     let usage = std::mem::take(&mut binding.usage);
     // The association names it by this.
     binding.usage.smf_seid = smf_seid;
+    binding.usage.ended = true;
     let complete = usage.live().next().is_none();
     let mut ended = ended();
-    ended.retain(|_, e| e.since.elapsed() < ENDED_SESSION_KEPT);
+    // A charging session ends by itself, after its last attempt.
+    ended.retain(|_, e| e.usage.charging.is_some() || e.since.elapsed() < ENDED_SESSION_KEPT);
     ended.insert(
         smf_seid,
         Ended {
             usage,
+            for_policy,
             complete,
             since: Instant::now(),
         },
     );
+    drop(ended);
+    charging_session::wake(smf_seid);
 }
 
 /// Change the usage of the session `smf_seid` wherever it is.
-fn with_usage(smf_seid: u64, f: impl FnOnce(&mut UsageMonitoring)) {
+pub(crate) fn with_usage(smf_seid: u64, f: impl FnOnce(&mut UsageMonitoring)) {
     if smf_seid == 0 {
         return;
     }
@@ -615,8 +743,7 @@ fn with_usage(smf_seid: u64, f: impl FnOnce(&mut UsageMonitoring)) {
         let Ok(mut bindings) = ctx.policy_bindings.write() else {
             return;
         };
-        let holds =
-            |b: &&mut PolicyBinding| b.usage.smf_seid == smf_seid && b.sm_policy_id.is_some();
+        let holds = |b: &&mut PolicyBinding| b.usage.smf_seid == smf_seid && !b.usage.ended;
         match bindings.values_mut().find(holds) {
             Some(b) => f(&mut b.usage),
             None => {
@@ -641,9 +768,56 @@ pub(crate) fn on_session_report(smf_seid: u64, payload: &[u8]) {
         );
     }
     if reports.iter().any(|r| r.urr_id != SESSION_URR_ID) {
-        with_usage(smf_seid, |u| u.count_all(&reports));
+        with_usage(smf_seid, |u| {
+            u.count_all(&reports);
+            let of_session = u.live().find(|u| u.charged == Some(Charged::Session));
+            let of_session = of_session.map(|u| u.id);
+            if let Some(session) = &mut u.charging {
+                if reports.iter().any(|r| Some(r.urr_id) == of_session) {
+                    session.volume_limit_reached();
+                }
+            }
+        });
         spawn_report(smf_seid);
+        charging_session::wake(smf_seid);
     }
+}
+
+/// Count what the UPF gave in the modification answer `body`.
+pub(crate) fn count_answer(smf_seid: u64, body: &[u8]) {
+    let reports = usage_reports(body, pfcp_ie::USAGE_REPORT_SMR);
+    with_usage(smf_seid, |u| u.count_all(&reports));
+    spawn_report(smf_seid);
+}
+
+/// The charging session of the ended session `smf_seid`, and whether the UPF has given its
+/// last report.
+pub(crate) fn ended_charging<T>(
+    smf_seid: u64,
+    f: impl FnOnce(&mut ChargingSession, bool) -> T,
+) -> Option<T> {
+    with_ended(smf_seid, |e| {
+        let complete = e.complete;
+        e.usage.charging.as_mut().map(|c| f(c, complete))
+    })?
+}
+
+/// The ended session `smf_seid` has been kept for its longest time.
+#[cfg(test)]
+pub(crate) fn age_ended_for_test(smf_seid: u64) {
+    with_ended(smf_seid, |e| {
+        let kept = ENDED_SESSION_KEPT + Duration::from_secs(1);
+        e.since = Instant::now().checked_sub(kept).expect("up that long");
+    });
+}
+
+/// The CHF has all of the ended session `smf_seid`, or will not get it.
+pub(crate) fn forget_charging(smf_seid: u64) {
+    let mut ended = ended();
+    if let Some(e) = ended.get_mut(&smf_seid) {
+        e.usage.charging = None;
+    }
+    taken(&mut ended, smf_seid);
 }
 
 /// The UPF deleted the session: the last usage of its URRs is in `answer`.
@@ -656,6 +830,7 @@ pub(crate) fn on_session_deleted(smf_seid: u64, answer: &[u8]) {
     });
     with_ended(smf_seid, |e| e.complete = true);
     spawn_report(smf_seid);
+    charging_session::wake(smf_seid);
 }
 
 /// The usage that the delete of an SM policy has to give the PCF: after the last report of
@@ -682,9 +857,12 @@ pub(crate) async fn last_usage(association: &mut SmPolicyAssociation) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    if let Some(e) = ended().remove(&smf_seid) {
-        association.usage = e.usage.pending;
+    let mut ended = ended();
+    if let Some(e) = ended.get_mut(&smf_seid) {
+        association.usage = std::mem::take(&mut e.usage.pending);
+        e.for_policy = false;
     }
+    taken(&mut ended, smf_seid);
 }
 
 /// The one task that reports for a session.
@@ -886,6 +1064,9 @@ pub(crate) struct UsageReport {
     pub urr_id: u32,
     pub seqn: Option<u32>,
     pub usage: Usage,
+    /// The times of the first and the last packet, in seconds since 1970.
+    pub first: Option<i64>,
+    pub last: Option<i64>,
 }
 
 /// The Usage Reports in the message `body`, which are IEs of type `ie_type` there. One
@@ -904,10 +1085,14 @@ pub(crate) fn usage_reports(body: &[u8], ie_type: u16) -> Vec<UsageReport> {
         let volume = crate::pfcp_path::find_ie(&ie, pfcp_ie::VOLUME_MEASUREMENT);
         let mut usage = volume.map(volume_measurement).unwrap_or_default();
         usage.time = number(&ie, pfcp_ie::DURATION_MEASUREMENT).map_or(0, u64::from);
+        // From 1900 (TS 29.244 §8.2.27, §8.2.28).
+        let time = |t| Some(i64::from(number(&ie, t)?) - 2_208_988_800);
         out.push(UsageReport {
             urr_id,
             seqn: number(&ie, pfcp_ie::UR_SEQN),
             usage,
+            first: time(pfcp_ie::TIME_OF_FIRST_PACKET),
+            last: time(pfcp_ie::TIME_OF_LAST_PACKET),
         });
     }
     out
@@ -1038,6 +1223,7 @@ mod tests {
                 time: 3,
                 ..Default::default()
             },
+            ..Default::default()
         };
         now.count_all(&[late(0x114), late(0x101), late(0x114)]);
         assert_eq!(now.pending["m"].time, 3);

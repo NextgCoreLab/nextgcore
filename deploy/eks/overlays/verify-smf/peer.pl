@@ -180,7 +180,7 @@ sub seen { my ($role, $path, $since) = @_;
 sub role {
     my ($name, $answer) = @_;
     if (!$role{$name}) {
-        my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', Listen => 256, Proto => 'tcp') || stop("no listener: $!");
+        my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1', ReuseAddr => 1, Listen => 256, Proto => 'tcp') || stop("no listener: $!");
         $role{$name} = { name => $name, port => $s->sockport, socket => $s };
         $listener{ fileno $s } = $role{$name};
     }
@@ -438,7 +438,8 @@ sub on_pfcp {
         $cause = $u->{refuse} if $s && $u->{refuse};
         if ($cause == 1 && $type == 52) { rules($s, $ie) }
         elsif ($cause == 1) { delete $u->{session}{$seid} }
-        $body = ie(19, pack 'C', $cause) . ($cause == 1 ? created($u, $ie, $s) . ($type == 54 ? $u->{last_usage} // '' : '') : '');
+        $body = ie(19, pack 'C', $cause) . ($cause == 1 ? created($u, $ie, $s) . ($type == 54 ? $u->{last_usage} // '' : '')
+            . ($ie->{77} ? $u->{queried} // '' : '') : '');
     }
     else { return }
     my $answer = $u->{answered}{$p} = pfcp($type + 1, $to, $seq, $body);
@@ -962,7 +963,7 @@ sub case_not_charged {
     open my $f, '<', $log or stop("no log: $!");
     seek $f, $from, 0;
     show(creates => join(',', map { outcome($_->{made}) } $s, $other), notify => $r->{status},
-        rules => metric('smf_pcc_rules_not_charged_total'), named => scalar(grep { /does not support charging/ } <$f>));
+        rules => metric('smf_pcc_rules_not_charged_total'), named => scalar(grep { /charged, and there is no CHF for the session/ } <$f>));
 }
 
 # Rules for what a UE sends to one address: one from the start, one later.
@@ -1401,6 +1402,78 @@ sub case_usage {
     release($s);
     run(15, sub { seen('pcf', qr{/delete$}) });
     show(rest => $told->('delete'));
+}
+
+# Two CHFs at the NRF: the first serves other subscribers.
+sub case_charging {
+    $pcf_decision = { %$pcf_decision, pccRules => { p1 => { pccRuleId => 'p1', precedence => 200, refQosData => ['q1'], refChgData => ['c1'],
+            flowInfos => [{ flowDescription => 'permit out ip from any to assigned', flowDirection => 'BIDIRECTIONAL' }] } },
+        qosDecs => { q1 => { qosId => 'q1', defQosFlowIndication => \'true' } },
+        chgDecs => { c1 => { chgId => 'c1', ratingGroup => 10, meteringMethod => 'VOLUME', offline => \'true', online => \'false' } } };
+    my ($charged, @answers) = (0);
+    role($_ => sub { my ($r) = @_;
+        my $answer = $r->{path} =~ m{/update$} && shift @answers;
+        return $answer if $answer;
+        return [201, {}, 'location', "/nchf-convergedcharging/v3/chargingdata/" . ++$charged] if $r->{path} =~ m{/chargingdata$};
+        return $r->{path} =~ m{/update$} ? [200, {}] : [204];
+    }) for qw(chf chf2);
+    my %info = (chf => { supiRangeList => [{ start => '001010000009000', end => '001010000009999' }] },
+        chf2 => { plmnRangeList => [{ start => \'"00101"', end => \'"00101"' }] });
+    role(nrf => sub { my ($r) = @_;
+        return [201, $r->{json}] if $r->{method} eq 'PUT';
+        return [204] unless $r->{path} =~ m{/nf-instances\?};
+        my @chfs = $r->{path} =~ /target-nf-type=CHF/ ? qw(chf chf2) : ();
+        return [200, { validityPeriod => 3600, nfInstances => [map { {
+            nfInstanceId => '27370000-0000-4000-8000-00000000000' . (/(\d)/ ? $1 : 1), nfType => 'CHF', nfStatus => 'REGISTERED',
+            priority => /(\d)/ ? 2 : 1, ipv4Addresses => ['127.0.0.1'], chfInfo => $info{$_},
+            nfServices => [{ serviceInstanceId => 'a', serviceName => 'nchf-convergedcharging', scheme => 'http',
+                nfServiceStatus => 'REGISTERED', versions => [{ apiVersionInUri => 'v3', apiFullVersion => '3.0.0' }],
+                ipEndPoints => [{ ipv4Address => '127.0.0.1', port => $role{$_}{port} }] }] } } @chfs] }];
+    });
+    start("    client:\n      nrf:\n        - uri: @{[at('nrf')]}\n  charging:\n    volume_limit_bytes: 5000\n");
+    # The requests of a UE at the CHFs: how each member of them was, in order.
+    my $told = sub { my ($ue, $op, $what) = @_;
+        return join(',', map { $what->($_->{json}) // 'none' } grep { ($_->{json}{subscriberIdentifier} // '') eq imsi($ue) }
+            seen('chf2', qr{/$op$})) || 'none';
+    };
+    my $number = sub { $_[0]{invocationSequenceNumber} };
+    my $used = sub { my ($body) = @_; # GROUP:OCTETS:TRIGGER of each container
+        return join '+', map { my $u = $_; map { "$u->{ratingGroup}:$_->{totalVolume}:$_->{triggers}[0]{triggerType}" } @{ $u->{usedUnitContainer} || [] } }
+            @{ $body->{multipleUnitUsage} || [] };
+    };
+    my $s = session(2737, 5);
+    run(5, sub { seen('chf2', qr{/chargingdata$}) });
+    my %urr; # by whether it has a volume threshold
+    for (map { ies($_) } map { @{ $_->{ie}{6} || [] } } got('psa', 50), got('psa', 52)) {
+        my $id = unpack 'N', $_->{81}[0];
+        $urr{ $_->{31} ? 'limit' : 'traffic' } = $id if $id != 1;
+    }
+    show(create => $told->(2737, 'chargingdata', $number), other_chf => scalar(() = seen('chf', qr{/chargingdata$})),
+        dnn => $told->(2737, 'chargingdata', sub { $_[0]{pDUSessionChargingInformation}{pduSessionInformation}{dnnId} }), urrs => scalar keys %urr);
+    my $usage = sub { my ($type, $urr, $n, $octets) = @_;
+        return ie($type, ie(81, pack 'N', $urr // 257), ie(104, pack 'N', $n), ie(63, "\2\0\0"), ie(66, pack 'CQ>Q>', 5, $octets, $octets));
+    };
+    # The volume limit: the SMF asks for the counters. The CHF does not take the first update.
+    @answers = ([503]);
+    $upf{psa}{queried} = $usage->(78, $urr{traffic}, 0, 5100);
+    $upf{psa}{socket}->send(pfcp(56, $s->{n4}{cp}, $next_seq++, ie(39, "\2") . $usage->(80, $urr{limit}, 0, 5100)), 0, $upf{psa}{smf});
+    run(8, sub { 2 == seen('chf2', qr{/update$}) });
+    delete $upf{psa}{queried};
+    show(update => $told->(2737, 'update', $number), again => $told->(2737, 'update', sub { $_[0]{retransmissionIndicator} ? 'yes' : 'no' }),
+        used => $told->(2737, 'update', $used));
+    # No CHF answers: the session is there as before, and the CHF hears of it later.
+    gone($_) for qw(chf chf2);
+    my $since = now;
+    my $made = answer(create(2738, 5));
+    my $slow = now - $since < 2 ? 'no' : 'yes';
+    run(2);
+    back($_) for qw(chf chf2);
+    run(15, sub { $told->(2738, 'chargingdata', $number) ne 'none' });
+    show(down => outcome($made), slow => $slow, create => $told->(2738, 'chargingdata', $number));
+    $upf{psa}{last_usage} = $usage->(79, $urr{traffic}, 1, 700);
+    release($s);
+    run(15, sub { seen('chf2', qr{/release$}) });
+    show(release => $told->(2737, 'release', $number), used => $told->(2737, 'release', $used));
 }
 
 sub case_pcf_choice {
