@@ -491,6 +491,12 @@ With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP selects the SMF, from the profile
 
 A deployment with one SMF whose profile states no slices works as before, and so does one without an NRF, with `SMF_SBI_ADDR` and `SMF_SBI_PORT`. An smfd with `SMF_PGW_FQDN` set needs its other slices in [`smf.served_slices`](./smf.md): without them it is selected for the EPS interworking slice only.
 
+### A session that the SMF accepts later
+
+An SMF can make the SM context first and accept or reject the PDU session later, after an exchange with the UE (TS 23.502 §4.3.2.2.1, steps 5 and 11). The AMF waits up to 90 seconds for it, then it releases the SM context.
+
+Known deviation: while the AMF waits, it drops the request that the UE sends again. TS 24.501 §5.4.5.2.5 a) 12) has the AMF release the session and start again for each "initial request" with a PDU session ID that it holds. The UE repeats its request every 16 seconds (T3580, §6.4.1.6 a)), so no exchange longer than that would come to its end. Only the same 5GSM message with the same request type, S-NSSAI and DNN is dropped. For any other request, and for a session that is accepted, the AMF does what the clause says.
+
 ## Unauthenticated emergency service
 
 > **Set this key deliberately.** `amf.emergency.allow_unauthenticated` decides whether an emergency call connects when the AMF cannot authenticate the caller. In some jurisdictions the answer is legally mandatory; in others the feature is forbidden. The shipped default is `true`, and it is not the right value everywhere.
