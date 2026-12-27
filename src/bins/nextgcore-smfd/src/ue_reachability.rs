@@ -7,6 +7,12 @@
 //! - an N1N2TransferFailure notification with UE_NOT_REACHABLE_FOR_SESSION, which
 //!   names "the non-3GPP PDU session" (TS 29.518 Table 6.1.6.3.x), for that session.
 //!
+//! A transfer refused with 403 UE_IN_NON_ALLOWED_AREA records one as well (#3543): the UE is
+//! reachable "only for regulatory prioritized service", so it holds the UE's sessions but for
+//! an emergency one. Its subscription is for "UE Reachability Status Change" (TS 29.518
+//! §5.2.2.3.1). No 5GSM command but a release is sent while it holds either
+//! ([`is_restricted`]): T3591 goes on, and sends it once the record has ended.
+//!
 //! While a record holds, a Downlink Data Report pages nothing (step 3a, "if the SMF
 //! had previously been notified that the UE is unreachable",
 //! [`ue_unreachable_holds`]). Step 3c's network policy toward the UPF is
@@ -24,7 +30,8 @@
 //!   expiry, so the AMF drops it too.
 //!
 //! Ending one restores the downlink FAR the policy changed, to BUFF|NOCP, and deletes
-//! the subscription.
+//! the subscription. After a report of REACHABLE, a session with downlink data at the UPF is
+//! paged ([`page_for_pending_data`], TS 23.502 §4.2.2.2.2 "if the SMF has pending DL data").
 //!
 //! With an Estimated Maximum Wait time from the AMF the record ends after that time, and the
 //! UPF buffers for so long, unless the policy is `discard` ([`crate::extended_buffering`],
@@ -127,9 +134,16 @@ pub(crate) fn notify_uri(
     )
 }
 
-/// Step 3a: whether a Downlink Data Report for `sm_context_ref` must not contact the
-/// AMF. The session holds a record, or another session of its UE holds a UE-wide one.
-pub(crate) fn ue_unreachable_holds(sm_context_ref: &str) -> bool {
+impl context::UeUnreachable {
+    /// Whether this record of a session holds `other` of the same UE.
+    fn holds(&self, other: &context::PolicyBinding) -> bool {
+        self.ue_wide && !(self.regulatory_only && other.emergency)
+    }
+}
+
+/// Whether a record that `filter` takes holds `sm_context_ref`: its own, or a UE-wide one of
+/// another session of its UE.
+fn is_held(sm_context_ref: &str, filter: impl Fn(&context::UeUnreachable) -> bool) -> bool {
     let handle = crate::smf_self();
     let Ok(ctx) = handle.read() else {
         return false;
@@ -140,10 +154,42 @@ pub(crate) fn ue_unreachable_holds(sm_context_ref: &str) -> bool {
     let Some(own) = bindings.get(sm_context_ref) else {
         return false;
     };
-    own.ue_unreachable.is_some()
-        || bindings
-            .values()
-            .any(|b| b.supi == own.supi && b.ue_unreachable.as_ref().is_some_and(|u| u.ue_wide))
+    let mut of_the_ue = bindings.iter().filter(|(_, b)| b.supi == own.supi);
+    of_the_ue.any(|(r, b)| {
+        let record = b.ue_unreachable.as_ref().filter(|u| filter(u));
+        record.is_some_and(|u| u.holds(own) || (r == sm_context_ref && !u.regulatory_only))
+    })
+}
+
+/// Whether the UE is reachable only for regulatory prioritized service, and the session at
+/// `sm_context_ref` is not for that (#3543): the AMF would refuse a transfer.
+pub(crate) fn is_restricted(sm_context_ref: &str) -> bool {
+    is_held(sm_context_ref, |u| u.regulatory_only)
+}
+
+/// Whether the UE is not reachable for the session at `sm_context_ref`, for any service.
+pub(crate) fn is_unreachable(sm_context_ref: &str) -> bool {
+    is_held(sm_context_ref, |u| !u.regulatory_only)
+}
+
+/// Record a refusal because the UE is in a non-allowed area, if `answer` to a transfer for
+/// `sm_context_ref` is one (#3543).
+pub(crate) fn note_refusal(sm_context_ref: &str, answer: &nextgcore_sbi::message::SbiResponse) {
+    if answer.status != 403 {
+        return;
+    }
+    let body = answer.http.content.as_deref().unwrap_or_default();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let is_emergency = crate::lookup_policy_binding(sm_context_ref).is_none_or(|b| b.emergency);
+    if body["error"]["cause"] == "UE_IN_NON_ALLOWED_AREA" && !is_emergency {
+        record(sm_context_ref, true, true, None);
+    }
+}
+
+/// Step 3a: whether a Downlink Data Report for `sm_context_ref` must not contact the
+/// AMF. The session holds a record, or another session of its UE holds a UE-wide one.
+pub(crate) fn ue_unreachable_holds(sm_context_ref: &str) -> bool {
+    is_held(sm_context_ref, |_| true)
 }
 
 /// Step 3c: the AMF said the UE of `sm_context_ref` is unreachable (`ue_wide`) or
@@ -156,6 +202,15 @@ pub(crate) fn ue_unreachable_holds(sm_context_ref: &str) -> bool {
 pub(crate) fn record_ue_unreachable(
     sm_context_ref: &str,
     ue_wide: bool,
+    wait: Option<std::time::Duration>,
+) -> bool {
+    record(sm_context_ref, ue_wide, false, wait)
+}
+
+fn record(
+    sm_context_ref: &str,
+    ue_wide: bool,
+    regulatory_only: bool,
     wait: Option<std::time::Duration>,
 ) -> bool {
     let Some(amf_uri) = crate::serving_amf_uri(sm_context_ref) else {
@@ -173,13 +228,14 @@ pub(crate) fn record_ue_unreachable(
         let Ok(mut bindings) = ctx.policy_bindings.write() else {
             return false;
         };
-        let Some(supi) = bindings.get(sm_context_ref).map(|b| b.supi.clone()) else {
+        let Some(own) = bindings.get(sm_context_ref) else {
             return false;
         };
+        let supi = own.supi.clone();
         let covered = bindings.iter().any(|(r, b)| {
             r != sm_context_ref
                 && b.supi == supi
-                && b.ue_unreachable.as_ref().is_some_and(|u| u.ue_wide)
+                && b.ue_unreachable.as_ref().is_some_and(|u| u.holds(own))
         });
         let Some(binding) = bindings.get_mut(sm_context_ref) else {
             return false;
@@ -187,6 +243,9 @@ pub(crate) fn record_ue_unreachable(
         match binding.ue_unreachable.as_mut() {
             Some(held) => {
                 held.ue_wide |= ue_wide;
+                if ue_wide {
+                    held.regulatory_only = regulatory_only;
+                }
                 None
             }
             None if covered => None,
@@ -195,6 +254,8 @@ pub(crate) fn record_ue_unreachable(
                 let ended = std::sync::Arc::new(tokio::sync::Notify::new());
                 binding.ue_unreachable = Some(context::UeUnreachable {
                     ue_wide,
+                    regulatory_only,
+                    since: std::time::Instant::now(),
                     notify_token: token.clone(),
                     amf_uri: amf_uri.clone(),
                     subscription_id: None,
@@ -214,16 +275,21 @@ pub(crate) fn record_ue_unreachable(
     log::warn!(
         "UE of ref={sm_context_ref} unreachable ({}): no paging for downlink data until the \
          AMF reports it reachable (TS 23.502 §4.2.3.3 steps 3a, 3c)",
-        if ue_wide {
-            "all its sessions"
-        } else {
-            "this session"
+        match (regulatory_only, ue_wide) {
+            (true, _) => "in a non-allowed area, all its sessions but an emergency one",
+            (_, true) => "all its sessions",
+            _ => "this session",
         }
     );
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let sm_context_ref = sm_context_ref.to_string();
         rt.spawn(async move {
-            establish(&sm_context_ref, &supi, &amf_uri, &token, (wait, &ended)).await;
+            let filter = match regulatory_only {
+                true => "UE_REACHABILITY_STATUS_CHANGE",
+                false => "UE_REACHABLE_DL_TRAFFIC",
+            };
+            let amf = (amf_uri.as_str(), filter);
+            establish(&sm_context_ref, &supi, amf, &token, (wait, &ended)).await;
         });
     }
     true
@@ -271,7 +337,7 @@ fn update_record(
 async fn establish(
     sm_context_ref: &str,
     supi: &str,
-    amf_uri: &str,
+    (amf_uri, filter): (&str, &str),
     token: &nextgcore_sbi::callback_auth::CallbackToken,
     (wait, ended): (Option<std::time::Duration>, &tokio::sync::Notify),
 ) {
@@ -301,7 +367,7 @@ async fn establish(
     if !holds_token(sm_context_ref, token) {
         return;
     }
-    match subscribe(sm_context_ref, supi, amf_uri, token).await {
+    match subscribe(sm_context_ref, supi, (amf_uri, filter), token).await {
         Ok(id) => {
             if !update_record(sm_context_ref, token, |u| {
                 u.subscription_id = Some(id.clone())
@@ -420,12 +486,12 @@ fn session_deactivated(sm_context_ref: &str) -> bool {
     })
 }
 
-/// `Namf_EventExposure_Subscribe` (TS 29.518 §5.3.2.2.2) for `supi`'s REACHABILITY_REPORT,
-/// "UE Reachable for DL Traffic", at the serving AMF. `Ok` with its `subscriptionId`.
+/// `Namf_EventExposure_Subscribe` (TS 29.518 §5.3.2.2.2) for `supi`'s REACHABILITY_REPORT with
+/// the `reachabilityFilter` `filter`, at the serving AMF. `Ok` with its `subscriptionId`.
 async fn subscribe(
     sm_context_ref: &str,
     supi: &str,
-    amf_uri: &str,
+    (amf_uri, filter): (&str, &str),
     token: &nextgcore_sbi::callback_auth::CallbackToken,
 ) -> Result<String, String> {
     let (host, port) =
@@ -441,7 +507,7 @@ async fn subscribe(
         "subscription": {
             "eventList": [{
                 "type": "REACHABILITY_REPORT",
-                "reachabilityFilter": "UE_REACHABLE_DL_TRAFFIC",
+                "reachabilityFilter": filter,
             }],
             "eventNotifyUri": notify_uri(sm_context_ref, token),
             "notifyCorrelationId": sm_context_ref,
@@ -519,8 +585,11 @@ fn take_token(
     binding.ue_unreachable.take()
 }
 
-/// Take every record of the UE of `sm_context_ref`: the UE is reachable.
-fn take_for_ue(sm_context_ref: &str) -> Vec<(String, context::UeUnreachable)> {
+/// Take every record that `ends` of the UE of `sm_context_ref`.
+fn take_for_ue(
+    sm_context_ref: &str,
+    ends: impl Fn(&context::UeUnreachable) -> bool,
+) -> Vec<(String, context::UeUnreachable)> {
     let handle = crate::smf_self();
     let Ok(ctx) = handle.read() else {
         return Vec::new();
@@ -534,15 +603,21 @@ fn take_for_ue(sm_context_ref: &str) -> Vec<(String, context::UeUnreachable)> {
     bindings
         .iter_mut()
         .filter(|(_, b)| b.supi == supi)
-        .filter_map(|(r, b)| b.ue_unreachable.take().map(|u| (r.clone(), u)))
+        .filter_map(|(r, b)| Some((r.clone(), b.ue_unreachable.take_if(|u| ends(u))?)))
         .inspect(|(_, u)| u.ended.notify_one())
         .collect()
 }
 
-/// The UE of `sm_context_ref` is reachable: its records end, each undone off the
-/// caller's task. `true` when there was one.
+/// The UE of `sm_context_ref` is reachable for that session: its records end, each undone off
+/// the caller's task, but for one that says it is reachable only for regulatory prioritized
+/// service when the session is for that. `true` when one ended.
 pub(crate) fn clear(sm_context_ref: &str, why: &str) -> bool {
-    let taken = take_for_ue(sm_context_ref);
+    let regulatory = crate::lookup_policy_binding(sm_context_ref).is_some_and(|b| b.emergency);
+    end(sm_context_ref, why, |u| !(regulatory && u.regulatory_only))
+}
+
+fn end(sm_context_ref: &str, why: &str, ends: impl Fn(&context::UeUnreachable) -> bool) -> bool {
+    let taken = take_for_ue(sm_context_ref, ends);
     if taken.is_empty() {
         return false;
     }
@@ -623,9 +698,9 @@ async fn restore_far_locked(sm_context_ref: &str, smf_seid: u64, upf_seid: u64) 
 
 /// `POST {ref}/ue-reachability/{token}`: the AMF's Namf_EventExposure notification
 /// (TS 29.518 §5.3.2.4.1, AmfEventNotification) for a record's subscription. The router
-/// has checked the token. A REACHABILITY_REPORT of REACHABLE ends the UE's records;
-/// another report changes nothing. A body that is not an AmfEventNotification is
-/// refused with nothing changed.
+/// has checked the token. A REACHABILITY_REPORT of REACHABLE ends the UE's records, and the
+/// other two say which sessions the record holds from now on. A body that is not an
+/// AmfEventNotification is refused with nothing changed.
 pub(crate) async fn handle_reachability_notify(
     sm_context_ref: &str,
     request: &nextgcore_sbi::message::SbiRequest,
@@ -642,11 +717,66 @@ pub(crate) async fn handle_reachability_notify(
             "AmfEventNotification needs a reportList array",
         );
     };
-    let reachable = reports
+    let mut states = reports
         .iter()
-        .any(|r| r["type"] == "REACHABILITY_REPORT" && r["reachability"] == "REACHABLE");
-    if reachable {
-        clear(sm_context_ref, "the AMF's REACHABILITY_REPORT");
+        .filter(|r| r["type"] == "REACHABILITY_REPORT")
+        .filter_map(|r| r["reachability"].as_str());
+    let record = crate::lookup_policy_binding(sm_context_ref).and_then(|b| b.ue_unreachable);
+    match (states.next_back(), record) {
+        (Some("REACHABLE"), Some(record)) => {
+            end(sm_context_ref, "the AMF's REACHABILITY_REPORT", |_| true);
+            if record.upf_action == Some(apply_action::DROP) {
+                // The data of this session is gone.
+                crate::session_modification::update_in_memory(sm_context_ref, |b| {
+                    b.dl_data_pending = false;
+                });
+            }
+            if record.ue_wide {
+                page_for_pending_data(sm_context_ref, record.since);
+            }
+        }
+        (Some("REGULATORY_ONLY"), Some(record)) => {
+            update_record(sm_context_ref, &record.notify_token, |u| {
+                (u.ue_wide, u.regulatory_only) = (true, true);
+            });
+        }
+        (Some("UNREACHABLE"), Some(record)) => {
+            update_record(sm_context_ref, &record.notify_token, |u| {
+                u.regulatory_only = false;
+            });
+        }
+        _ => {}
     }
     nextgcore_sbi::message::SbiResponse::with_status(204)
+}
+
+/// The least time from a refusal to the paging that a report of REACHABLE leads to: an AMF
+/// that refuses transfers for a UE it calls reachable would be asked again at once, without end.
+const PAGE_AGAIN_AFTER: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 150 } else { 5_000 });
+
+/// The AMF reports the UE of `sm_context_ref` reachable, after a record of `since`: page it for
+/// each of its sessions that the UPF has downlink data for.
+pub(crate) fn page_for_pending_data(sm_context_ref: &str, since: std::time::Instant) {
+    let Some(supi) = crate::lookup_policy_binding(sm_context_ref).map(|b| b.supi) else {
+        return;
+    };
+    let is_pending = move |b: &context::PolicyBinding| b.supi == supi && b.dl_data_pending;
+    let pending: Vec<String> = {
+        let handle = crate::smf_self();
+        let Ok(ctx) = handle.read() else {
+            return;
+        };
+        let Ok(bindings) = ctx.policy_bindings.read() else {
+            return;
+        };
+        let pending = bindings.iter().filter(|(_, b)| is_pending(b));
+        pending.map(|(r, _)| r.clone()).collect()
+    };
+    for reference in pending {
+        tokio::spawn(async move {
+            tokio::time::sleep(PAGE_AGAIN_AFTER.saturating_sub(since.elapsed())).await;
+            crate::page_for_downlink_data(&reference).await;
+        });
+    }
 }
