@@ -749,7 +749,9 @@ async fn a_pause_holds_for_a_registration_that_is_being_placed_3274() {
     rig.ue(second, &initial());
     rig.completes_security(second, &initial()).await;
     rig.server.forget_ue(first);
+    let started = Instant::now();
     while rig.server.silent_amfs.at(Instant::now()).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no pause");
         rig.server.process_registration_answers().await;
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
