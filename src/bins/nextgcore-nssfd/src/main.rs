@@ -42,6 +42,9 @@ mod nnssf_build;
 mod nnssf_handler;
 mod nsacf;
 mod nssf_sm;
+mod replacement;
+#[cfg(test)]
+mod replacement_tests;
 mod sbi_path;
 mod sbi_response;
 mod timer;
@@ -312,6 +315,9 @@ struct NssfSection {
     /// Where the NSSFs of home PLMNs are (TS 23.502 §4.3.2.2.3.3 step 2). A home PLMN
     /// that is not here is looked up in the NRF.
     home_nssf: Option<Vec<HomeNssfYaml>>,
+    /// The file with the S-NSSAIs that are replaced, for `SNSSAI_REPLACEMENT_REPORT`
+    /// (TS 29.531 §5.3.2.5.1). Without it this event is not offered.
+    snssai_replacement_file: Option<std::path::PathBuf>,
 }
 
 /// One NSSF of a home PLMN: `nssf.home_nssf[]`. Those of the same PLMN are tried in order.
@@ -492,6 +498,7 @@ async fn main() -> Result<()> {
     // How many NSIs the configuration installed. Checked after the config block
     // so the always-403 condition cannot ship silently (#93).
     let mut configured_nsi_count = 0usize;
+    let mut replacement_file = None;
     // #1312: the YAML `server[0]`, used once the command line has had its say.
     let mut yaml_sbi = nextgcore_core::sockaddr::YamlServer::default();
     if std::path::Path::new(&args.config).exists() {
@@ -561,6 +568,12 @@ async fn main() -> Result<()> {
                             if let Ok(ctx) = nssf_self().read() {
                                 ctx.set_home_nssfs(nssfs);
                             }
+                        }
+                        if let Some(file) = nssf.snssai_replacement_file {
+                            replacement::apply(
+                                replacement::load(&file).map_err(|e| anyhow::anyhow!(e))?,
+                            );
+                            replacement_file = Some(file);
                         }
                         // #93: VPLMN->HPLMN S-NSSAI mapping for the
                         // pdn-connection scenario (TS 29.531 §5.2.2.2.5).
@@ -810,6 +823,8 @@ async fn main() -> Result<()> {
         }
         Err(e) => log::warn!("NRF registration not attempted (will operate without NRF): {e}"),
     }
+
+    tokio::spawn(replacement::run(replacement_file));
 
     log::info!("NextGCore NSSF ready");
 
@@ -2956,14 +2971,19 @@ async fn handle_nssai_availability_options() -> SbiResponse {
 // Availability-change subscriptions + notifications
 // ---------------------------------------------------------------------------
 
-/// The only `NssfEventType` this NSSF has a producer for.
+/// The `NssfEventType`s that this NSSF has a producer for: the status change always, the Network
+/// Slice Replacement (#2994) when the operator gave a file with the replacements.
 ///
-/// `spawn_availability_notifications` fires on an availability change and
-/// nothing else; `SNSSAI_REPLACEMENT_REPORT`, `NSI_UNAVAILABILITY_REPORT` and
-/// `SNSSAI_VALIDITY_TIME_REPORT` have no code path that could emit them. That is
-/// what `acceptedEvents` exists to tell the consumer, so it is reported honestly
-/// rather than echoing back everything requested.
-const REPORTABLE_EVENTS: &[&str] = &["SNSSAI_STATUS_CHANGE_REPORT"];
+/// Nothing emits `NSI_UNAVAILABILITY_REPORT` and `SNSSAI_VALIDITY_TIME_REPORT`.
+/// `acceptedEvents` tells the consumer what it gets of what it asked for.
+fn reportable_events() -> &'static [&'static str] {
+    let replaces = with_nssf_context(|c| c.replacements().is_some()).unwrap_or(false);
+    if replaces {
+        &["SNSSAI_STATUS_CHANGE_REPORT", replacement::EVENT]
+    } else {
+        &["SNSSAI_STATUS_CHANGE_REPORT"]
+    }
+}
 
 /// Parse and validate `NssfEventSubscriptionCreateData`.
 ///
@@ -3037,9 +3057,10 @@ fn subscription_from_json(
             }
         }
     }
+    let reportable = reportable_events();
     let accepted_events: Vec<String> = requested
         .iter()
-        .filter(|e| REPORTABLE_EVENTS.contains(&e.as_str()))
+        .filter(|e| reportable.contains(&e.as_str()))
         .cloned()
         .collect();
     if accepted_events.is_empty() {
@@ -3049,9 +3070,23 @@ fn subscription_from_json(
         // (`acceptedEvents`), which is why only the empty intersection is refused.
         return Err(BadIe::missing(format!(
             "none of the requested event(s) {requested:?} can be reported by this NSSF; \
-             reportable events are {REPORTABLE_EVENTS:?}"
+             reportable events are {reportable:?}"
         )));
     }
+    let replacement = if accepted_events.iter().any(|e| e == replacement::EVENT) {
+        let info = v
+            .get("nsrpSubscribeInfo")
+            .filter(|info| !info.is_null())
+            .ok_or_else(|| {
+                BadIe::missing(format!(
+                    "nsrpSubscribeInfo is missing, which {} needs",
+                    replacement::EVENT
+                ))
+            })?;
+        Some(replacement::Interest::from_json(info).map_err(BadIe::optional)?)
+    } else {
+        None
+    };
 
     // TS 29.531 Table 6.2.6.2.9-1: the NSSF assigns the expiry. A
     // consumer-requested value is honoured only when EARLIER than the NSSF's own
@@ -3076,6 +3111,8 @@ fn subscription_from_json(
         event,
         expiry: Some(nextgcore_sbi::datetime::epoch_to_rfc3339(deadline)),
         accepted_events,
+        additional_events: requested.split_off(1),
+        replacement,
         amf_id: v.get("amfId").and_then(|x| x.as_str()).map(String::from),
         amf_set_id: v.get("amfSetId").and_then(|x| x.as_str()).map(String::from),
         // Set by the caller: create binds the requester, PATCH keeps the creator.
@@ -3094,6 +3131,9 @@ fn all_availability_entries() -> Vec<availability::Entry> {
 /// What a subscription is told: the current status of every area it names, from the
 /// documents of all AMFs (TS 29.531 Table 6.2.6.2.10-1).
 fn authorized_data_for(sub: &context::NssfSubscription) -> Vec<serde_json::Value> {
+    if !sub.reports_status_changes() {
+        return Vec::new();
+    }
     let entries = all_availability_entries();
     let entries: Vec<&availability::Entry> = entries.iter().collect();
     authorized_data(&entries, &sub.area, sub.onssai)
@@ -3123,11 +3163,21 @@ fn spawn_availability_notifications(changed: &availability::Area, changed_by: &s
     }
 }
 
-/// Deliver one NssfEventNotification as a real HTTP POST (bounded timeouts)
+/// Tells the consumer of `sub` the NSSAI availability `data`.
 async fn send_availability_notification(
     sub: context::NssfSubscription,
     data: Vec<serde_json::Value>,
 ) {
+    let body = serde_json::json!({
+        "subscriptionId": sub.subscription_id,
+        "authorizedNssaiAvailabilityData": data,
+    });
+    post_notification(&sub, &body).await;
+}
+
+/// Deliver one NssfEventNotification as a real HTTP POST (bounded timeouts). Whether the
+/// consumer took it.
+async fn post_notification(sub: &context::NssfSubscription, body: &serde_json::Value) -> bool {
     let to = match CallbackUri::new(&sub.nf_nssai_availability_uri) {
         Ok(to) => to,
         Err(why) => {
@@ -3135,33 +3185,33 @@ async fn send_availability_notification(
                 "Subscription {} is not notified: {why}",
                 sub.subscription_id
             );
-            return;
+            return false;
         }
     };
-
-    let body = serde_json::json!({
-        "subscriptionId": sub.subscription_id,
-        "authorizedNssaiAvailabilityData": data,
-    });
 
     let client = SbiClient::new(
         to.client_config()
             .with_connect_timeout(NOTIFY_CONNECT_TIMEOUT)
             .with_request_timeout(NOTIFY_REQUEST_TIMEOUT),
     );
-    // NSSAI-availability notifications are consumed by AMFs; attach an
+    // The consumer is an AMF, or the NSSF of a VPLMN that says so; attach an
     // NRF-issued token when OAuth2 enforcement is on (no-op otherwise).
-    let client = attach_oauth2(client, NfType::Amf);
+    let consumer = match &sub.replacement {
+        Some(interest) if interest.nf_type == "NSSF" => NfType::Nssf,
+        _ => NfType::Amf,
+    };
+    let client = attach_oauth2(client, consumer);
 
-    match client
+    let sent = client
         .notify_json(
             nextgcore_sbi::callback::Callback::NNSSF_NSSAI_AVAILABILITY,
             to.path(),
-            &body,
+            body,
         )
-        .await
-    {
-        Ok(resp) if resp.status == 204 || resp.is_success() => {
+        .await;
+    let arrived = sent.as_ref().is_ok_and(|resp| resp.is_success());
+    match sent {
+        Ok(_) if arrived => {
             log::debug!(
                 "Availability notification delivered to {} (sub {})",
                 nextgcore_sbi::log_redact::redact_last_segment(&sub.nf_nssai_availability_uri),
@@ -3183,6 +3233,7 @@ async fn send_availability_notification(
         }
     }
     client.close().await;
+    arrived
 }
 
 async fn handle_subscription_create(request: &SbiRequest) -> SbiResponse {
@@ -3333,6 +3384,12 @@ async fn handle_subscription_patch(subscription_id: &str, request: &SbiRequest) 
         "nfNssaiAvailabilityUri": existing.nf_nssai_availability_uri,
         "event": existing.event,
     });
+    if !existing.additional_events.is_empty() {
+        doc["additionalEvents"] = serde_json::json!(existing.additional_events);
+    }
+    if let Some(interest) = &existing.replacement {
+        doc["nsrpSubscribeInfo"] = interest.to_json();
+    }
     existing.area.put_into(&mut doc);
     if existing.onssai {
         doc["supportedFeatures"] = serde_json::json!("1");
@@ -3372,6 +3429,9 @@ async fn handle_subscription_patch(subscription_id: &str, request: &SbiRequest) 
 
     // #1909: a modified subscription keeps its creator.
     updated.owner = existing.owner.clone();
+    if let (Some(now), Some(before)) = (&mut updated.replacement, &existing.replacement) {
+        now.follows(before);
+    }
     with_nssf_context(|context| context.subscription_update(updated));
 
     SbiResponse::with_status(200)
