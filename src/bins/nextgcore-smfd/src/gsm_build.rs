@@ -736,6 +736,8 @@ pub const IEI_MAPPED_EPS_BEARER_CONTEXTS: u8 = 0x75;
 
 /// Operation code "Create new EPS bearer" (bits 8..7 of octet 7 = `01`).
 const MAPPED_EPS_OP_CREATE: u8 = 0b01 << 6;
+/// "Delete existing EPS bearer".
+const MAPPED_EPS_OP_DELETE: u8 = 0b10 << 6;
 
 /// E bit (bit 5 of octet 7): the parameters list is included.
 const MAPPED_EPS_E_PARAMS_INCLUDED: u8 = 1 << 4;
@@ -750,10 +752,9 @@ const EPS_PARAM_MAPPED_EPS_QOS: u8 = 0x01;
 /// numeric QCI, which is what makes 5GS↔EPS QoS mapping possible at all for them.
 /// For any other 5QI — non-standardised, or one of the higher standardised values
 /// with no EPS equivalent — there is **no defined QCI**, and this returns `None`
-/// so the caller omits the QoS parameter rather than inventing one. An EPS bearer
-/// context with an empty parameters list is legal (the IE's 7-octet minimum is
-/// exactly that case); a bearer carrying a QCI the operator never configured is
-/// not, and an MME would enforce it.
+/// rather than inventing one, which an MME would enforce. Such a flow gets no mapped EPS
+/// bearer context: one that is created without the mapped EPS QoS parameters is a semantic
+/// error (TS 24.501 §6.3.2.4 a) 4)).
 pub fn qci_for_5qi(five_qi: u8) -> Option<u8> {
     (1..=9).contains(&five_qi).then_some(five_qi)
 }
@@ -772,28 +773,15 @@ pub fn qci_for_5qi(five_qi: u8) -> Option<u8> {
 /// Returns the contents only; the caller writes the IEI and the two-octet outer
 /// length (`write_tlv_e` does both).
 ///
-/// `five_qi` is mapped through [`qci_for_5qi`]; when it has no EPS equivalent the
-/// parameters list is empty and the E bit is clear, which the spec permits and
-/// which is honest about what this SMF knows.
-pub fn encode_mapped_eps_bearer_context(ebi: u8, five_qi: u8) -> Vec<u8> {
-    let mut params: Vec<u8> = Vec::new();
-    let mut param_count = 0u8;
-    if let Some(qci) = qci_for_5qi(five_qi) {
-        // TS 24.301 §9.9.4.3: the 3-octet form of the EPS QoS IE is IEI, length
-        // and QCI, so as an EPS *parameter* the contents are the QCI alone. The
-        // optional bit-rate octets are omitted deliberately: octet 4 cannot be
-        // included without octets 5..7, and this SMF has no per-bearer MBR/GBR to
-        // put in them (the session AMBR travels in its own IE).
-        params.push(EPS_PARAM_MAPPED_EPS_QOS);
-        params.push(1);
-        params.push(qci);
-        param_count = 1;
-    }
-
-    let mut octet7 = MAPPED_EPS_OP_CREATE | (param_count & 0x0f);
-    if param_count > 0 {
-        octet7 |= MAPPED_EPS_E_PARAMS_INCLUDED;
-    }
+/// `None` when `five_qi` has no QCI ([`qci_for_5qi`]): such a flow has no mapped context.
+pub fn encode_mapped_eps_bearer_context(ebi: u8, five_qi: u8) -> Option<Vec<u8>> {
+    // TS 24.301 §9.9.4.3: the 3-octet form of the EPS QoS IE is IEI, length
+    // and QCI, so as an EPS *parameter* the contents are the QCI alone. The
+    // optional bit-rate octets are omitted deliberately: octet 4 cannot be
+    // included without octets 5..7, and this SMF has no per-bearer MBR/GBR to
+    // put in them (the session AMBR travels in its own IE).
+    let params = [EPS_PARAM_MAPPED_EPS_QOS, 1, qci_for_5qi(five_qi)?];
+    let octet7 = MAPPED_EPS_OP_CREATE | MAPPED_EPS_E_PARAMS_INCLUDED | 1;
 
     // The context length covers octet 7 onward, which is why the whole IE has a
     // 7-octet minimum: IEI + 2 outer length + EBI + 2 context length + octet 7.
@@ -804,10 +792,17 @@ pub fn encode_mapped_eps_bearer_context(ebi: u8, five_qi: u8) -> Vec<u8> {
     out.extend_from_slice(&context_len.to_be_bytes());
     out.push(octet7);
     out.extend_from_slice(&params);
-    out
+    Some(out)
 }
 
-/// Emit the Mapped EPS bearer contexts IE onto `builder` when `ebi` is set.
+/// The IE contents that delete the mapped context of the EPS bearer `ebi` (#3483): no
+/// parameters.
+pub fn delete_mapped_eps_bearer_context(ebi: u8) -> Vec<u8> {
+    vec![(ebi & 0x0f) << 4, 0, 1, MAPPED_EPS_OP_DELETE]
+}
+
+/// Emit the Mapped EPS bearer contexts IE onto `builder` when `ebi` is set and `five_qi` has
+/// a QCI.
 ///
 /// A single helper so the three N1 builders here and the live accept builder in
 /// `policy.rs` cannot disagree about the encoding — the shape of bug where two
@@ -817,8 +812,7 @@ pub fn write_mapped_eps_bearer_contexts(
     ebi: Option<u8>,
     five_qi: u8,
 ) {
-    if let Some(ebi) = ebi {
-        let contents = encode_mapped_eps_bearer_context(ebi, five_qi);
+    if let Some(contents) = ebi.and_then(|ebi| encode_mapped_eps_bearer_context(ebi, five_qi)) {
         builder.write_tlv_e(IEI_MAPPED_EPS_BEARER_CONTEXTS, &contents);
     }
 }
@@ -961,7 +955,7 @@ pub fn build_pdu_session_modification_command(
         .iter()
         .filter_map(|f| {
             f.assigned_ebi()
-                .map(|ebi| encode_mapped_eps_bearer_context(ebi, f.qos.index))
+                .and_then(|ebi| encode_mapped_eps_bearer_context(ebi, f.qos.index))
         })
         .flatten()
         .collect();
@@ -2075,38 +2069,24 @@ mod tests {
         assert!(decode_mapped_eps(&msg).is_none());
     }
 
-    /// A 5QI with no EPS equivalent yields a bearer context with an EMPTY
-    /// parameters list, not an invented QCI.
+    /// A 5QI with no EPS equivalent yields no bearer context, and not an invented QCI.
     ///
     /// TS 23.501 Table 5.7.4-1 gives 5QIs 1..=9 the same numeric QCI; there is no
     /// defined QCI for 5QI 82 (a delay-critical GBR one). An MME would *enforce*
-    /// whatever QCI it was handed, so guessing one is worse than omitting the
-    /// parameter — and the 7-octet minimum length of the IE is exactly this case.
+    /// whatever QCI it was handed. A context created without the parameter is a
+    /// semantic error (TS 24.501 §6.3.2.4 a) 4)).
     #[test]
-    fn a_five_qi_with_no_eps_equivalent_omits_the_qos_parameter_rather_than_inventing_a_qci() {
+    fn a_five_qi_with_no_eps_equivalent_has_no_mapped_context() {
         assert_eq!(qci_for_5qi(9), Some(9));
         assert_eq!(qci_for_5qi(1), Some(1));
         assert_eq!(qci_for_5qi(82), None);
         assert_eq!(qci_for_5qi(0), None);
 
-        let contents = encode_mapped_eps_bearer_context(5, 82);
-        assert_eq!(
-            contents.len(),
-            4,
-            "EBI + 2-octet length + octet 7, and no parameters"
-        );
-        assert_eq!(contents[3] & 0x0f, 0, "no EPS parameters");
-        assert_eq!(
-            contents[3] & 0x10,
-            0,
-            "the E bit must be clear when the parameters list is empty"
-        );
+        assert_eq!(encode_mapped_eps_bearer_context(5, 82), None);
 
         let sess = create_test_sess();
         let msg =
             build_pdu_session_establishment_accept(&sess, &bearer_with_ebi(5, 82)).expect("builds");
-        let (ebi, _, params) = decode_mapped_eps(&msg).expect("the IE is still emitted");
-        assert_eq!(ebi, 5, "the bearer identity is still conveyed");
-        assert!(params.is_empty());
+        assert!(decode_mapped_eps(&msg).is_none());
     }
 }

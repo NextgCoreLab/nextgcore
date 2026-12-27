@@ -666,6 +666,8 @@ impl OAuthVerifier {
 /// - A token that does not verify: [`BearerRefusal::InvalidToken`].
 /// - An `aud` that is neither `expected_audience` nor this NF's own instance ID:
 ///   [`BearerRefusal::ClaimMismatch`].
+/// - An `iss` that is none of the configured NRFs, or a claim about the producer that does not
+///   fit this NF ([`crate::producer_claims`]): [`BearerRefusal::ClaimMismatch`].
 /// - A scope without `required_scope`: [`BearerRefusal::InsufficientScope`].
 /// - The keys unavailable: [`BearerRefusal::KeysUnavailable`].
 /// - The holder: [`check_token_holder`](crate::owner_binding::check_token_holder).
@@ -689,6 +691,8 @@ pub fn bearer_decision(
         }
         Err(e) => return Err(BearerRefusal::KeysUnavailable(e.to_string())),
     };
+    let mismatch = |(claim, detail)| BearerRefusal::ClaimMismatch { claim, detail };
+    crate::producer_claims::check_issuer(&claims).map_err(mismatch)?;
     // TS 33.501 §13.4.1.2: the producer checks that the audience "matches its own identity or
     // the NF type". Its identity is the instance ID this process has resolved, whichever NF
     // it is; without one only the type counts.
@@ -704,6 +708,7 @@ pub fn bearer_decision(
             });
         }
     }
+    crate::producer_claims::check(&claims, required_scope, names_this_nf()).map_err(mismatch)?;
     if let Some(scope) = required_scope {
         if let Err(e) = crate::oauth::check_token_scope(&claims.scope, scope) {
             return Err(BearerRefusal::InsufficientScope {
@@ -3759,6 +3764,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #2913: the claims about the producer are compared with the profile that this NF
+    /// registered. A token without them, or with matching ones, is accepted.
+    #[test]
+    fn the_shared_decision_compares_the_producer_with_the_profile_2913() {
+        let _guard = crate::heartbeat::lock_registration_state_for_test();
+        let own = crate::nf_instance_id::nf_instance_id(NfType::Udm);
+        let decide = |aud: &serde_json::Value, claim: Option<(&str, serde_json::Value)>| {
+            let mut claims = serde_json::json!({
+                "iss": "nrf", "sub": "amf-1", "aud": aud, "scope": "nudm-sdm", "exp": 1
+            });
+            if let Some((name, value)) = claim {
+                claims[name] = value;
+            }
+            let claims = serde_json::from_value(claims).expect("claims");
+            let request = bearing(Some("Bearer x"));
+            match bearer_decision(&request, Ok(claims), Some("UDM"), Some("nudm-sdm")) {
+                Ok(_) => "accepted",
+                Err(BearerRefusal::ClaimMismatch { claim, .. }) => claim,
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        let (any, this) = (serde_json::json!("UDM"), serde_json::json!([own]));
+        let slice = |sst: u8| Some(("producerSnssaiList", serde_json::json!([{ "sst": sst }])));
+        let set = |id: &str| Some(("producerNfSetId", serde_json::json!(id)));
+
+        crate::heartbeat::set_registered_profile(&serde_json::json!({
+            "sNssais": [{"sst": 1}], "nfSetIdList": ["set1"]
+        }));
+        for aud in [&any, &this] {
+            assert_eq!(decide(aud, None), "accepted");
+            assert_eq!(decide(aud, slice(1)), "accepted");
+            assert_eq!(decide(aud, slice(2)), "producerSnssaiList");
+            assert_eq!(decide(aud, set("set1")), "accepted");
+            assert_eq!(decide(aud, set("set2")), "producerNfSetId");
+        }
+
+        // Not registered since the start: only a token for this very NF can be right.
+        crate::heartbeat::clear_registered_profile();
+        assert_eq!(decide(&any, None), "accepted");
+        assert_eq!(decide(&any, set("set1")), "producerNfSetId");
+        assert_eq!(decide(&this, set("set1")), "accepted");
     }
 
     #[tokio::test]

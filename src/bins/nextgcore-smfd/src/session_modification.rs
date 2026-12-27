@@ -122,6 +122,58 @@ pub(crate) fn accepted_by_ran(sm_context_ref: &str) {
     }
 }
 
+/// Change the entry of the modification that runs for the session, if one does.
+fn of_running_modification(sm_context_ref: &str, change: impl FnOnce(&mut GsmProcedureTimer)) {
+    if let Ok(mut timers) = gsm_procedure_timers().lock() {
+        let running = timers.get_mut(sm_context_ref);
+        if let Some(entry) = running.filter(|t| t.timer_id == timer::SmfTimerId::T3591) {
+            change(entry);
+        }
+    }
+}
+
+/// T3591 runs from now on, as for a command that has just been sent.
+fn start_again(entry: &mut GsmProcedureTimer) {
+    let configs = timer::SmfTimerConfigs::default();
+    let duration = configs.get(entry.timer_id).map(|c| c.duration);
+    entry.attempts = 0;
+    entry.deadline = std::time::Instant::now() + duration.unwrap_or_default();
+}
+
+/// The user plane is set up again while a modification runs, which that aborts (TS 24.501
+/// §6.3.2.5 g), #3245). The setup has all of it for the NG-RAN. The UE may still get the
+/// command, from the NG-RAN or from an AMF that kept it while it paged, and its answer counts.
+/// One that does not answer is sent the command again when T3591, started again here, expires.
+pub(crate) fn aborted_by_setup(sm_context_ref: &str) {
+    of_running_modification(sm_context_ref, |entry| {
+        // A QoS Monitoring Request is not in the setup.
+        entry.in_setup = !entry.n2.as_ref().is_some_and(|n2| n2.qos_monitoring);
+        start_again(entry);
+        log::info!("ref={sm_context_ref}: the modification waits for the user plane");
+    });
+}
+
+/// The NG-RAN has set the user plane up, so it has what an aborted modification was to tell
+/// it. T3591 runs for the UE alone. A modification that began after the setup request goes on.
+pub(crate) fn set_up_by_ran(sm_context_ref: &str) {
+    of_running_modification(sm_context_ref, |entry| {
+        if std::mem::take(&mut entry.in_setup) {
+            entry.n2 = None;
+            start_again(entry);
+        }
+    });
+}
+
+/// The UE takes the session over while a modification runs, which ends it (TS 24.501 §6.3.2.5
+/// h)). One that began after the setup for it goes on.
+pub(crate) fn ended_by_takeover(sm_context_ref: &str) {
+    let mut ends = false;
+    of_running_modification(sm_context_ref, |entry| ends = entry.in_setup);
+    if ends {
+        cancel_gsm_timer(sm_context_ref, timer::SmfTimerId::T3591);
+    }
+}
+
 /// The NG-RAN refused the modification (`PDU_RES_MOD_FAIL`), so it did not give the
 /// command to the UE either (TS 23.502 §4.3.3.2 step 7). The procedure ends (TS 24.501
 /// §6.3.2.5 e)), the UPF and the binding go back to the default QoS and Session-AMBR of
@@ -145,6 +197,12 @@ pub(crate) async fn refused_by_ran(sm_context_ref: &str) -> SbiResponse {
         return SbiResponse::with_status(200)
             .with_body(serde_json::json!({}).to_string(), "application/json");
     };
+    if running.n2.is_none() {
+        // #3245: it has it from the setup. The UE did not get this command.
+        log::info!("ref={sm_context_ref}: the NG-RAN refused a modification of before the setup");
+        return SbiResponse::with_status(200)
+            .with_body(serde_json::json!({}).to_string(), "application/json");
+    }
     if replaced_one_refused(sm_context_ref) {
         log::warn!("ref={sm_context_ref}: the NG-RAN refused a modification, the next goes on");
         return SbiResponse::with_status(200)

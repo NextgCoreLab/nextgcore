@@ -155,6 +155,15 @@ pub(crate) fn description_params(five_qi: u8, rates: Option<FlowRates>) -> Vec<Q
     params
 }
 
+/// The EPS bearer `ebi` that a QoS flow is mapped to, as a parameter of its description for the
+/// UE. Without it the UE deletes the mapped EPS bearer context (TS 24.501 §6.4.1.3, #3483).
+pub(crate) fn ebi_param(ebi: u8) -> QosFlowParam {
+    QosFlowParam {
+        identifier: qos_flow_param_id::EPS_BEARER_IDENTITY,
+        data: vec![ebi << 4],
+    }
+}
+
 /// Whether a standardised 5QI is of a GBR or delay-critical GBR resource type (TS 23.501
 /// Table 5.7.4-1); `None` for another one.
 pub(crate) fn is_gbr(five_qi: u8) -> Option<bool> {

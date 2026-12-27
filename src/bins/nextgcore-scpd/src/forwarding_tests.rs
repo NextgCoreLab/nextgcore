@@ -200,6 +200,60 @@ async fn an_open_circuit_is_no_attempt_3078() {
     producer.one();
 }
 
+/// #3647: a consumer that wants no retries learns which producer it was, also when the SCP
+/// sends nothing: the circuit is open, or the producer asked for a pause.
+#[tokio::test]
+async fn a_producer_that_the_scp_holds_back_from_is_named_3647() {
+    let once = || discovery("UDM").with_header(RETRY_INFO, "no-retries");
+    let down = down_port();
+    let busy = SbiResponse::with_status(503).with_header("Retry-After", "7");
+    let busy = Peer::start(busy).await;
+    for (port, sent) in [(down.port(), 0), (busy.port, 1)] {
+        let nrf = nrf_with(&[port]).await;
+        let scp = proxy(ScpProxyConfig {
+            nrf_uri: Some(nrf.uri()),
+            circuit_failure_threshold: if sent == 0 { 1 } else { 100 },
+            ..ScpProxyConfig::default()
+        });
+        for _ in 0..2 {
+            let response = scp.handle(once()).await;
+            assert!(response.status >= 503, "{}", response.status);
+            assert_eq!(
+                header(&response, PRODUCER_ID),
+                Some("nfinst=udm-0; nfservinst=s")
+            );
+        }
+        let response = scp.handle(discovery("UDM")).await;
+        assert_eq!(response.status, 503);
+        assert_eq!(header(&response, PRODUCER_ID), None);
+        assert_eq!(busy.take().len(), sent);
+    }
+}
+
+/// #3647: the producer that the answer names is the one that the answer is about.
+#[tokio::test]
+async fn the_answer_and_the_name_are_of_one_producer_3647() {
+    let once = || discovery("UDM").with_header(RETRY_INFO, "no-retries");
+    let down = down_port();
+    let busy = SbiResponse::with_status(503).with_header("Retry-After", "70");
+    let busy = Peer::start(busy).await;
+    let nrf = nrf_with(&[busy.port, down.port()]).await;
+    let scp = proxy(ScpProxyConfig {
+        nrf_uri: Some(nrf.uri()),
+        circuit_failure_threshold: 1,
+        ..ScpProxyConfig::default()
+    });
+    // The first asks for a pause, the second cannot be reached, and then none gets a request.
+    for (status, udm, waits) in [(503, 0, true), (504, 1, false), (503, 0, true)] {
+        let response = scp.handle(once()).await;
+        assert_eq!(response.status, status);
+        let id = format!("nfinst=udm-{udm}; nfservinst=s");
+        assert_eq!(header(&response, PRODUCER_ID), Some(id.as_str()));
+        assert_eq!(header(&response, "Retry-After").is_some(), waits);
+    }
+    assert_eq!(busy.take().len(), 1);
+}
+
 #[tokio::test]
 async fn an_error_names_the_producers_that_were_tried_3078() {
     let (down, other) = (down_port(), down_port());

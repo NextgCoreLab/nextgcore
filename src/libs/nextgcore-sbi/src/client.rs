@@ -2135,7 +2135,10 @@ impl SbiClient {
             hop.note_overload(&response, Instant::now());
             let failure = match origin {
                 Some(origin) => crate::scp::failure(&response, &hop.origin, origin),
-                None => crate::delegated::failure(&response, &hop.origin),
+                None => {
+                    crate::delegated::note_producer(Some(&response));
+                    crate::delegated::failure(&response, &hop.origin)
+                }
             };
             if let Some(failure) = failure {
                 return Err(failure);

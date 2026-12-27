@@ -71,6 +71,9 @@ pub mod event {
 /// 29.508 Table 5.8-1), as SupportedFeatures bits (TS 29.571 §5.2.2: feature
 /// n is bit n-1). Negotiated per TS 29.500 §6.6.2 (#1390 review m7).
 pub mod feature {
+    /// Feature 3, PduSessionStatus (#2734): the DNN, the type and the addresses of the
+    /// session with `PDU_SES_EST` and `PDU_SES_REL` (§4.2.2.2 items 6 and 13).
+    pub const PDU_SESSION_STATUS: u64 = 1 << 2;
     /// Feature 5, QoSMonitoring: the QOS_MON event's `ulDelays` / `dlDelays` /
     /// `rtDelays` (§4.2.3.2 item 12; Table 5.8-1 NOTE 3: negotiable explicitly
     /// in the Subscribe).
@@ -79,7 +82,7 @@ pub mod feature {
     /// QoSMonitoring.
     pub const PACKET_DELAY_FAILURE_REPORT: u64 = 1 << 19;
     /// Every optional feature this SMF implements.
-    pub const SUPPORTED: u64 = QOS_MONITORING | PACKET_DELAY_FAILURE_REPORT;
+    pub const SUPPORTED: u64 = PDU_SESSION_STATUS | QOS_MONITORING | PACKET_DELAY_FAILURE_REPORT;
 
     /// The features both sides support: the consumer's `supportedFeatures`
     /// (hex) intersected with [`SUPPORTED`]. Absent or unreadable: none (TS
@@ -171,6 +174,12 @@ pub struct EventSession<'a> {
     pub dnn: &'a str,
     pub sst: u8,
     pub sd: Option<&'a str>,
+    /// A [`crate::policy::pdu_session_type`]
+    pub session_type: u8,
+    /// 0.0.0.0 without an IPv4 address
+    pub ipv4: [u8; 4],
+    /// The /64 of the UE
+    pub ipv6: Option<std::net::Ipv6Addr>,
 }
 
 impl<'a> From<&'a crate::context::PolicyBinding> for EventSession<'a> {
@@ -183,6 +192,9 @@ impl<'a> From<&'a crate::context::PolicyBinding> for EventSession<'a> {
             dnn: &b.dnn,
             sst: b.sst,
             sd: b.sd.as_deref(),
+            session_type: b.pdu_session_type,
+            ipv4: b.ue_ip,
+            ipv6: b.ue_ipv6,
         }
     }
 }
@@ -848,6 +860,10 @@ pub(crate) fn matching(event: &str, session: &EventSession<'_>) -> Vec<EventSubs
 /// The UE's identities are those the consumer named; for any UE the SUPI and, if
 /// available, the GPSI (§4.2.3.2 items 8 and 9). A consumer that knows its UE by GPSI
 /// is not told the SUPI.
+///
+/// With PduSessionStatus an establishment and a release have the DNN, the type and the
+/// addresses of the session (items 6 and 13). Their `snssai` needs EneNA, which is not
+/// negotiated.
 pub fn build_notification(
     sub: &EventSubscription,
     event: &str,
@@ -870,6 +886,17 @@ pub fn build_notification(
     }
     if let Some(gpsi) = session.gpsi.filter(|_| any_ue || sub.gpsi.is_some()) {
         entry["gpsi"] = serde_json::json!(gpsi);
+    }
+    let of_the_session = [event::PDU_SES_EST, event::PDU_SES_REL].contains(&event);
+    if of_the_session && sub.supports(feature::PDU_SESSION_STATUS) {
+        entry["dnn"] = session.dnn.into();
+        entry["pduSessType"] = crate::policy::pdu_session_type_name(session.session_type).into();
+        if session.ipv4 != [0; 4] {
+            entry["ipv4Addr"] = std::net::Ipv4Addr::from(session.ipv4).to_string().into();
+        }
+        if let Some(prefix) = session.ipv6 {
+            entry["ipv6Prefixes"] = serde_json::json!([format!("{prefix}/64")]);
+        }
     }
     notification
 }
@@ -1169,6 +1196,9 @@ mod tests {
             dnn: "internet",
             sst: 1,
             sd: Some("0000aB"),
+            session_type: crate::policy::pdu_session_type::IPV4,
+            ipv4: [10, 45, 0, 7],
+            ipv6: None,
         }
     }
 

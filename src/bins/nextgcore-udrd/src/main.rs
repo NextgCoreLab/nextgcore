@@ -5539,6 +5539,16 @@ fn frame_routes(member: &str, routes: &[String]) -> Vec<serde_json::Value> {
     routes.iter().filter_map(prefix).collect()
 }
 
+/// The provisioned addresses of the UE as `staticIpAddress` (TS 29.503 Table 6.1.6.2.9-1,
+/// #2732). An address that is all zeros is none.
+fn static_addresses(ue: &nextgcore_dbi::types::NextgcoreIp) -> Vec<serde_json::Value> {
+    let v4 = std::net::Ipv4Addr::from(ue.addr);
+    let v6 = std::net::Ipv6Addr::from(ue.addr6);
+    let v4 = (ue.ipv4 && !v4.is_unspecified()).then(|| serde_json::json!({ "ipv4Addr": v4 }));
+    let v6 = (ue.ipv6 && !v6.is_unspecified()).then(|| serde_json::json!({ "ipv6Addr": v6 }));
+    v4.into_iter().chain(v6).collect()
+}
+
 fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serde_json::Value {
     let mut sm_data_list = Vec::new();
     for slice in &data.slice {
@@ -5593,6 +5603,10 @@ fn build_sm_data(data: &nextgcore_dbi::types::NextgcoreSubscriptionData) -> serd
                     if !routes.is_empty() {
                         config[list] = routes.into();
                     }
+                }
+                let addresses = static_addresses(&sess.ue_ip);
+                if !addresses.is_empty() {
+                    config["staticIpAddress"] = addresses.into();
                 }
                 dnn_configs.insert(dnn.clone(), config);
             }
@@ -8324,6 +8338,55 @@ udr:
         assert!(modes.contains(&"SSC_MODE_1"), "must include SSC_MODE_1");
         assert!(modes.contains(&"SSC_MODE_2"), "must include SSC_MODE_2");
         assert!(modes.contains(&"SSC_MODE_3"), "must include SSC_MODE_3");
+    }
+
+    /// #2732: the provisioned addresses of the UE are in the session's configuration, and an
+    /// address that is not set, or all zeros, is not.
+    #[test]
+    fn the_address_of_a_ue_is_in_its_sm_data_2732() {
+        use nextgcore_dbi::types::{
+            NextgcoreIp, NextgcoreSNssai, NextgcoreSession, NextgcoreSliceData,
+            NextgcoreSubscriptionData,
+        };
+        let (v4, v6) = ("10.60.9.9", "2001:db8:7:9::5");
+        let one = |v4: Option<&str>, v6: Option<&str>| {
+            let ue_ip = NextgcoreIp {
+                ipv4: v4.is_some(),
+                ipv6: v6.is_some(),
+                addr: v4.map_or(0, |a| a.parse::<std::net::Ipv4Addr>().unwrap().into()),
+                addr6: v6.map_or([0; 16], |a| {
+                    a.parse::<std::net::Ipv6Addr>().unwrap().octets()
+                }),
+            };
+            let session = NextgcoreSession {
+                name: Some("internet".to_string()),
+                ue_ip,
+                ..Default::default()
+            };
+            let data = NextgcoreSubscriptionData {
+                slice: vec![NextgcoreSliceData {
+                    s_nssai: NextgcoreSNssai::new(1, None),
+                    session: vec![session],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let config = &build_sm_data(&data)[0]["dnnConfigurations"]["internet"];
+            config.get("staticIpAddress").cloned()
+        };
+        let (as_v4, as_v6) = (
+            serde_json::json!({ "ipv4Addr": v4 }),
+            serde_json::json!({ "ipv6Addr": v6 }),
+        );
+        for (v4, v6, expected) in [
+            (None, None, None),
+            (Some("0.0.0.0"), Some("::"), None),
+            (Some(v4), None, Some(serde_json::json!([as_v4]))),
+            (None, Some(v6), Some(serde_json::json!([as_v6]))),
+            (Some(v4), Some(v6), Some(serde_json::json!([as_v4, as_v6]))),
+        ] {
+            assert_eq!(one(v4, v6), expected, "{v4:?} {v6:?}");
+        }
     }
 
     // ------------------------------------------------------------------

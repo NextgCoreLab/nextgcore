@@ -54,8 +54,7 @@ async fn register_and_subscribe(of: &str, b: PolicyBinding) {
         return;
     };
     let is_recorded = change_session(of, is_it, |now| {
-        now.sdm_subscription_id = Some(made.id.clone());
-        now.sdm_subscription_udm = made.udm.clone();
+        now.has_sdm_subscription(Some(made.clone()))
     });
     if !is_recorded {
         crate::spawn_create_udm_rollback(&b.supi, b.psi, Some(made));

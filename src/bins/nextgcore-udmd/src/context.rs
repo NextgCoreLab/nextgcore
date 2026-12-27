@@ -503,6 +503,8 @@ pub struct UdmSdmSubscription {
     pub callback_reference: Option<String>,
     /// Monitored resource URIs
     pub monitored_resource_uris: Vec<String>,
+    /// What of the sm-data it is for
+    pub filter: crate::sm_data::SdmFilter,
     /// #1865: the verified NF Instance ID of the consumer that created this
     /// subscription (`nextgcore_sbi::owner_binding`), the only one that may
     /// modify or remove it. Never the self-declared `nfInstanceId`. `None` when
@@ -573,6 +575,7 @@ impl UdmSdmSubscription {
             nf_instance_id: None,
             callback_reference: None,
             monitored_resource_uris: Vec::new(),
+            filter: Default::default(),
             owner: None,
             implicit: false,
             expiry: None,
@@ -597,6 +600,7 @@ impl UdmSdmSubscription {
             nf_instance_id,
             callback_reference,
             monitored_resource_uris,
+            filter: Default::default(),
             owner: None,
             implicit: false,
             expiry: None,

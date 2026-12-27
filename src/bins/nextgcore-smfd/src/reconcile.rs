@@ -488,6 +488,7 @@ async fn attempt(c: &Cleanup) -> Attempt {
             let subscription = crate::udm::SdmSubscription {
                 id: subscription_id.clone(),
                 udm: udm.clone(),
+                expiry: None,
             };
             match tokio::time::timeout(
                 crate::UDM_RELEASE_TIMEOUT,

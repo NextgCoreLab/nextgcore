@@ -317,3 +317,52 @@ fn a_subscriber_is_not_in_the_debug_output_2931() {
     let shown = format!("{:?}", Producer::Delegated(wanted));
     assert!(shown.contains("supi") && !shown.contains("imsi"), "{shown}");
 }
+
+/// #3647: the requests of [`sent_once`] ask for one attempt, and the producer is known also when
+/// the answer of the SCP is an error for the caller.
+#[tokio::test]
+async fn the_producer_of_a_request_that_is_sent_once_is_known_3647() {
+    let named = |response: SbiResponse| response.with_header("3gpp-Sbi-Producer-Id", "nfinst=A-1");
+    let not_reached = || of_scp(problem(504, "TARGET_NF_NOT_REACHABLE"));
+    let retry_info = |request: &SbiRequest| header(request, "3gpp-Sbi-Retry-Info");
+    for (answer, is_answer, expected) in [
+        (named(not_reached()), false, Some("a-1")),
+        (not_reached(), false, None),
+        (named(SbiResponse::with_status(503)), true, Some("a-1")),
+        (named(SbiResponse::with_status(201)), true, Some("a-1")),
+    ] {
+        let relay = Relay::start(vec![answer]).await;
+        let client =
+            client(&relay.uri(), a_udm()).with_oauth2(Arc::new(amf("http://nrf")), NfType::Udm);
+        let send = || client.send_request(SbiRequest::get(PATH));
+        let (result, producer) = sent_once(send()).await;
+        assert_eq!(result.is_ok(), is_answer, "{result:?}");
+        assert_eq!(producer.as_deref(), expected);
+        assert_eq!(retry_info(&relay.got()[0]).as_deref(), Some("no-retries"));
+
+        let _ = send().await;
+        assert_eq!(retry_info(&relay.got()[1]), None);
+    }
+}
+
+/// A request without an answer does not have the producer of the one before.
+#[tokio::test]
+async fn the_producer_is_that_of_the_last_request_3647() {
+    let named = SbiResponse::ok().with_header("3gpp-Sbi-Producer-Id", "nfinst=a-1");
+    let relay = Relay::start(vec![named]).await;
+    let down = down_port();
+    let of = |scp: &str| client(scp, a_udm()).with_oauth2(Arc::new(amf("http://nrf")), NfType::Udm);
+    let (up, gone) = (
+        of(&relay.uri()),
+        of(&format!("http://127.0.0.1:{}", down.port())),
+    );
+    let requests = async {
+        up.send_request(SbiRequest::get(PATH))
+            .await
+            .expect("an answer");
+        gone.send_request(SbiRequest::get(PATH)).await
+    };
+    let (last, producer) = sent_once(requests).await;
+    assert!(matches!(last, Err(SbiError::ScpUnreachable(_))), "{last:?}");
+    assert_eq!(producer, None);
+}

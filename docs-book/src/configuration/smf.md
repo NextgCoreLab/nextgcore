@@ -426,7 +426,7 @@ Not supported: roaming and QoS flow based charging, the charging characteristics
 
 When a UDR has lost data, the UDM tells the SMF which UEs may be affected (TS 23.527 §6.7.2, #3567). The SMF then gives the UDM the registrations and the SDM subscriptions of their PDU sessions again. **Update the UDM before the SMF:** an older UDM ignores that a registration is a restoration.
 
-The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` have the same meaning and defaults as [at the AMF](amf.md#restoration-at-the-udm), for PDU sessions and not for UEs. The defaults are not measured. The pauses, the UEs without a UDM, the limit with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`, and when a session is given up, are described there too.
+The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` have the same meaning and defaults as [at the AMF](amf.md#restoration-at-the-udm), for PDU sessions and not for UEs. The defaults are not measured. The pauses, the UEs without a UDM, what is different with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`, and when a session is given up, are described there too.
 
 - **Alarm on `smf_udm_restoration_waiting_sessions`.** It is the number of PDU sessions that the UDM may not know. It has to go down after a data loss. `smf_udm_restoration_sessions_total{result}` counts the ones that wait no longer: `restored`, `registered_elsewhere` and `given_up`.
 - **A session that is registered elsewhere** has a later registration at another SMF, says the UDM. The session is not released here, as the UDM may have lost what it needs to know that. The SMF registers it as soon as it is active here: its user plane is activated, or the UE asks for a modification.
@@ -473,6 +473,17 @@ smf:
 - A subnet that cannot be read, a gateway outside its subnet, an unknown key and two subnets that overlap stop the start with an error that names the entry.
 - The UPF needs the same subnets: its TUN address, routes and NAT (see [UPF](./upf.md)).
 - After a change of the subnets, a session restored from the state file keeps its address until it ends, also when that is in no pool any more. The log has their number at the start.
+
+### Static addresses
+
+A subscriber can have an IPv4 address, an IPv6 prefix, or both, for a DNN and slice: `staticIpAddress` of the UDM's session management data (#2732). With the `udrd` of this project it is the `ue` object of the session in the subscriber's document: `"ue": {"ipv4": "10.99.0.7", "ipv6": "2001:db8:99:7::"}`. A session gets that address and SSC mode 1, also when the pool is exhausted.
+
+- Use addresses outside the subnets of `smf.session`. One inside a pool can be with another UE when the subscriber comes, and nothing reserves it before that.
+- The UPF needs a route and NAT for these addresses, as for the subnets.
+- One session at a time has the address. A second one is refused with the 5GSM cause #26 and a back-off timer of 30 to 62 s.
+- The UE gets the /64 of an IPv6 address, and chooses the rest itself.
+- A changed address is used from the next session on; the log says so.
+- An address that cannot be read, such as an `ipv6Prefix` that is no /64, refuses the session.
 
 ## Served slices (`smf.served_slices`)
 
@@ -766,6 +777,8 @@ a UE are the `internalGroupIds` in its sm-data. They are read when a session is 
 again when the UDM notifies a change. For a group the maximum number of reports holds for each member
 and event (TS 23.502 §4.15.1), so the subscription stays until it expires or its consumer removes it.
 Without `SMF_UDM=true` the SMF asks no UDM, does not know the groups, and answers a `groupId` with `400`.
+
+With the feature PduSessionStatus (`"supportedFeatures": "4"`), `PDU_SES_EST` and `PDU_SES_REL` also have the DNN, the PDU session type, the IPv4 address and the IPv6 prefix of the session (#2734).
 
 Notifications are sent in order for each subscription, and no session waits for them. After a
 failure the SMF waits 1 s, twice as long after each further one, at most 60 s. Subscriptions and

@@ -88,7 +88,7 @@ impl Session {
             .status
     }
 
-    async fn ue_answers(&self, message_type: u8, tail: &[u8]) -> u16 {
+    pub(super) async fn ue_answers(&self, message_type: u8, tail: &[u8]) -> u16 {
         let psi = self.rig.binding().psi;
         // Of the command that is out.
         let pti = gsm_procedure_timers()
@@ -151,7 +151,7 @@ pub(super) fn failed(qfis: &[u8]) -> Option<g::QosFlowListWithCause> {
 }
 
 /// A PDUSessionResourceModifyResponseTransfer with these flows as failed.
-fn modify_response(qfis: &[u8]) -> Vec<u8> {
+pub(super) fn modify_response(qfis: &[u8]) -> Vec<u8> {
     nextgcore_ngap_gen::encode_contained(&g::PDUSessionResourceModifyResponseTransfer {
         dl_ngu_up_tnl_information: None,
         ul_ngu_up_tnl_information: None,
@@ -206,7 +206,7 @@ pub(super) fn own(id: &str, precedence: u32, direction: &str, five_qi: u8, rates
 
 /// The QoS rule of [`VIDEO`] in both directions (TS 24.501 Figure 9.11.4.13.2): create, one
 /// filter with the IPv4 remote address type, precedence 101.
-fn video_rule(qri: u8, qfi: u8) -> Vec<u8> {
+pub(super) fn video_rule(qri: u8, qfi: u8) -> Vec<u8> {
     let filter = [0x31, 9, 0x10, 192, 0, 2, 1, 255, 255, 255, 255];
     [&[qri, 0, 14, 0x21][..], &filter, &[101, qfi]].concat()
 }
