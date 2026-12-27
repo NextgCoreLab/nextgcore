@@ -29,7 +29,7 @@ The docker deployment does its real configuration on the command line: `command:
 
 ## YAML parameters
 
-The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.eas_policy`, `ees.eec_policy`, `ees.profile`, `ees.ecs` and the `demo:` block (with the keys of a demo the build includes). Everything else, such as capacity, the ECS and NRF URIs or the OAuth2 keys, is a command-line flag below.
+The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.eas_policy`, `ees.eec_policy`, `ees.eec_tokens`, `ees.profile`, `ees.ecs` and the `demo:` block (with the keys of a demo the build includes). Everything else, such as capacity, the ECS and NRF URIs or the OAuth2 keys, is a command-line flag below.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
@@ -37,7 +37,9 @@ The file is read for `logger.level`, `ees.sbi.server[0]`, `ees.peer_ees`, `ees.e
 | `ees.ue_location.nef_uri` | string | unset | The NEF that gives the locations of UEs (`eees-uelocation`, #3044). Without it the API answers **501**. |
 | `ees.ue_location.scs_as_id` | string | `ees` | The `{scsAsId}` of this EES at that NEF. |
 | `ees.eas_policy` | list | not set | Which consumer may register which EAS, and at which addresses; see EAS policy below. Not set: the `production` SBI profile refuses every EAS registration, `dev` admits them all. |
-| `ees.eec_policy` | list | not set | Which consumer may register an EEC for which UE; see EEC policy below. Not set: the `production` SBI profile refuses every EEC registration with a `ueId`, `dev` admits them all. |
+| `ees.eec_policy` | list | not set | Which consumer may register an EEC for which UE; see EEC policy below. Not set: the `production` SBI profile refuses every EEC registration with a `ueId`, `dev` admits them all. An EEC with a token of `ees.eec_tokens` needs no entry. |
+| `ees.eec_tokens.audience` | string | not set | The FQDN of this EES, which the token of an EEC must have in `aud`; see EEC access tokens below. |
+| `ees.eec_tokens.issuers` | list | not set | The ECSs whose tokens an EEC can bring: `issuer`, the FQDN of the ECS, and `jwks_file`, the path of its public keys. |
 | `ees.profile.eec_registration_required` | bool | `true` | `eecRegConf` of the `EESProfile` that this EES registers at its ECS: whether an EEC has to register here to use the edge services. |
 | `ees.profile.provider_id` | string | not set | `provId`: the ECSP that provides this EES. |
 | `ees.profile.dnais` | list | empty | `appLocs`: the DNAIs of this EES. |
@@ -133,6 +135,21 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
   - With a list, also an empty one, a consumer without a verified identity cannot name a UE in any profile.
   - The list is read at start-up only. Registrations are held in memory, so after a restart with another list every EEC registers again under it.
   - The `ueId` of a discovery request or discovery subscription is not checked, as it gives no right: only the EEC of the UE, or an EAS that serves it, gets a choice by the location of the UE (below). EEC contexts from a peer EES rest on `ees.peer_ees`.
+- **EEC access tokens (TS 33.558 §6.2 and §6.3, #3186).** An EEC brings the access token that its ECS gave it for this EES. The token names the UE, so such an EEC needs no entry in `ees.eec_policy`:
+  ```yaml
+  ees:
+    eec_tokens:
+      audience: ees1.operator.example          # the FQDN of this EES
+      issuers:
+        - issuer: ecs.operator.example         # the FQDN of the ECS
+          jwks_file: /etc/nextgcore/ecs.jwks   # its public keys (JWK Set, ES256)
+  ```
+  - The token is a JWT signed with ES256: `iss` the ECS, `client_id` the EEC ID, `sub` the GPSI of the UE, `scope` the EES services, `aud` this EES, `exp`, and `nbf` where the ECS sets it. One that is forged, has ended, is not valid yet or lacks a claim gets **401**. One for another EES or without the service gets **403**.
+  - It opens the services of TS 24.558 only: `eees-eecregistration`, `eees-easdiscovery`, `eees-acrevents`, `eees-appctxtreloc` and `eees-easinfoprov`. The EEC (`eecId`, `requestorId`) and the UE (`ueId`, `ueIds`) of a request must be those of the token, else **403**.
+  - The keys of the ECSs and those of `--oauth2-jwks-file` are apart: a token that names a configured ECS is checked with the keys of that ECS only, and every other token with the other keys only. A key that is in both fails start-up.
+  - What an EEC creates stays its own with its next token. A restart ends the registrations and subscriptions of this EES, and the EEC makes them again.
+  - The block and the key files are read at start-up only: for another key, restart the EES. While an ECS changes its key, the file can have both.
+  - The ECS role of `nextgcore-eesd` does not issue these tokens yet (#3715).
 - **UE locations (`eees-uelocation`, TS 29.558 §5.3, #3044).** The EES asks the NEF of `ees.ue_location` as an AF, over the monitoring event `LOCATION_REPORTING` (TS 29.122 §5.3).
   - An EAS gets the location of a UE that it serves here, and of no other: the caller has registered the EAS, and an EEC of the UE names it, or an ACR or EEC context ties the two. Else **403**. `ueId` is a GPSI (`msisdn-…` or `extid-…`) or the `edgeUeId` that this EES gave the EAS.
   - `POST /fetch` answers with the current location, at most 5 s later. **403** and **404** are those of the NEF; when no location comes, **503**.
@@ -151,7 +168,7 @@ From the clap `Args` struct in `src/bins/nextgcore-eesd/src/main.rs`:
   ```
   - Without it, `production` answers a request that names a `ueId` with **501**. `dev` draws a key at each start, so the identifiers change with a restart.
   - A file that cannot be read or is too short fails start-up. Another key gives every UE another identifier.
-- **OAuth2 is fail-closed and per-operation** (eesd-08, `auth.rs`): every `eees-*` route runs `require_oauth2` *before* method dispatch. No JWKS configured, or a missing/invalid/expired bearer → 401; a valid token whose space-delimited `scope` lacks the per-API scope (the scope string equals the apiName, e.g. `eees-easregistration`) → 403 with `insufficient_scope` in the `WWW-Authenticate` challenge. The rules and answers are those of every NF (TS 29.500 §6.7.3): a token presented over a client certificate must have been issued to the NF instance that the certificate names (TS 33.501 §13.4.1.1.2), else 401. The shipped docker-compose command passes no `--oauth2-jwks-file`, so in that deployment every protected EES operation answers 401; `main.rs` logs a startup warning to that effect.
+- **OAuth2 is fail-closed and per-operation** (eesd-08, `auth.rs`): every `eees-*` route runs `require_oauth2` *before* method dispatch. No JWKS configured (but for a token of `ees.eec_tokens`), or a missing/invalid/expired bearer → 401; a valid token whose space-delimited `scope` lacks the per-API scope (the scope string equals the apiName, e.g. `eees-easregistration`) → 403 with `insufficient_scope` in the `WWW-Authenticate` challenge. The rules and answers are those of every NF (TS 29.500 §6.7.3): a token presented over a client certificate must have been issued to the NF instance that the certificate names (TS 33.501 §13.4.1.1.2), else 401. The shipped docker-compose command passes no `--oauth2-jwks-file`, so in that deployment every protected EES operation answers 401; `main.rs` logs a startup warning to that effect.
 - **ECS, not NRF**: with `--ecs-uri` set, the EES POSTs an `EESRegistration` to `{ecsApiRoot}/eecs-eesregistration/v1/registrations` and, on 200/201, spawns a refresh task that PUTs the resource every 60 s; without `--ecs-uri` the daemon runs standalone. The initial POST is **retried for as long as the process runs** (500 ms, doubled up to 30 s, less a random part of up to a fifth; #3040), the refresh **re-POSTs** on any non-2xx instead of looping on a resource the ECS no longer has, and the body carries live `easIds` and an `expTime` instead of `null` — see *Restoring a lost registration* below. At a clean shutdown the EES removes its registration. With `--ecs-uri` the EES serves `/metrics` (`EES_METRICS_PORT`) with `ees_ecs_registered`, 1 while the ECS holds the registration.
 
 ## Restoring a lost registration, and the ECS role (#107)
