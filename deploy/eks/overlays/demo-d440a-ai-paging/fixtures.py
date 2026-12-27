@@ -12,7 +12,7 @@ the UE answers through gNB 0x6. A mutation breaks one thing (MUTATIONS).
 import os
 import sys
 
-SUPI = "imsi-999700000000001"
+UE = "ue-0a1b2c3d"
 KEY = "d440a-ai-paging"
 GNBS = ["gnb", "gnb-2", "gnb-3", "gnb-4", "gnb-5", "gnb-6"]
 TS = "2026-11-18T10:00:%02d.%03dZ"
@@ -72,10 +72,10 @@ def capture(d, mode, mut=None):
                    "5G-S-TMSI=(1, 1, 0x00000001), attempt 1")
     scope = "recommended" if reco else "registration-area"
     if demo_amf and mut != "no-demo-sent":
-        amf.append(p + f"Paging sent to {len(targets)}/{len(targets)} ue={SUPI} scope={scope} "
+        amf.append(p + f"Paging sent to {len(targets)}/{len(targets)} ue={UE} scope={scope} "
                    f"targets=[{','.join('gNB 0x%x' % t for t in targets)}] attempt 1")
     if demo_amf and mut != "no-demo-answer":
-        amf.append(p + f"page answered ue={SUPI} via gNB 0x6 attempt 1")
+        amf.append(p + f"page answered ue={UE} via gNB 0x6 attempt 1")
     amf.append("INFO Service Request from CM-IDLE: UE 1 -> 2, Service Accept in Initial Context "
                "Setup with 1 PDU session(s) (page answered, T3513 stopped)")
     write(d, "amf.log", stamp(amf))

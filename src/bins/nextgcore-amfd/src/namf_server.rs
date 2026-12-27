@@ -13,6 +13,7 @@
 //! Malformed input returns 400 — handlers never panic on bad bodies.
 
 use nextgcore_sbi::client::SbiClient;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{ProblemDetails, SbiPart, SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{send_error, send_method_not_allowed, send_not_found};
 use serde_json::{json, Value};
@@ -665,10 +666,7 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
 
         _ => {
             // The path may be one of this AMF's token-bearing callbacks (#940).
-            log::warn!(
-                "Unknown AMF SBI request: {method} {}",
-                nextgcore_sbi::log_redact::redact_callback_tokens(&uri)
-            );
+            log::warn!("Unknown AMF SBI request: {method} {}", path_for_log(path));
             send_not_found(
                 &format!("No resource for {method} {path}"),
                 Some("RESOURCE_URI_STRUCTURE_NOT_FOUND"),
@@ -781,13 +779,24 @@ fn is_pei(ue_context_id: &str) -> bool {
         .any(|prefix| ue_context_id.starts_with(prefix))
 }
 
-/// `ue_context_id` for a log line: not a PEI.
-fn shown(ue_context_id: &str) -> &str {
-    if is_pei(ue_context_id) {
-        "a UE without a SUPI"
-    } else {
-        ue_context_id
-    }
+/// `path` of a request for a log line: its identities named as [`log_ue`] does, and no
+/// callback token (#940).
+fn path_for_log(path: &str) -> String {
+    const IDENTITIES: [&str; 13] = [
+        "imsi-", "nai-", "gci-", "gli-", "suci-", "msisdn-", "extid-", "imei-", "imeisv-", "mac-",
+        "eui-", "5g-guti-", "cid-",
+    ];
+    nextgcore_sbi::log_redact::redact_callback_tokens(path)
+        .split('/')
+        .map(|segment| {
+            if IDENTITIES.iter().any(|kind| segment.starts_with(kind)) {
+                log_ue(segment)
+            } else {
+                segment.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// The unauthenticated emergency UEs whose PEI is `pei` and that have PDU session `psi`, the
@@ -1071,13 +1080,14 @@ fn handle_dereg_notify_callback(
         .is_some_and(|(held, got)| nextgcore_sbi::callback_auth::token_eq(held, got))
         && !ue.uecm_registration_running;
     if !current {
-        // The UE's CURRENT token is never logged: with it, anyone who reads the
-        // log and reaches the SBI could forge a notification that acts.
+        // No token is logged: with the current one, anyone who reads the log and
+        // reaches the SBI could forge a notification that acts.
         log::info!(
-            "[{supi}] dereg-notify ({reason_str}) names UECM registration {} which is not \
+            "[{ue}] dereg-notify ({reason_str}) names {} UECM registration, not \
              the UE's current one: it concerns a registration this AMF no longer holds; \
              acknowledged, nothing torn down",
-            token.unwrap_or("<untokened>")
+            if token.is_some() { "an earlier" } else { "no" },
+            ue = log_ue(&supi)
         );
         return SbiResponse::no_content();
     }
@@ -1096,7 +1106,10 @@ fn handle_dereg_notify_callback(
     match namf_handler::handle_dereg_notify(&ue, &data) {
         Ok(()) => SbiResponse::no_content(),
         Err(e) => {
-            log::warn!("[{supi}] dereg-notify handling error: {e:?}");
+            log::warn!(
+                "[{ue}] dereg-notify handling error: {e:?}",
+                ue = log_ue(&supi)
+            );
             send_error(
                 500,
                 "Internal Server Error",
@@ -1166,7 +1179,10 @@ fn handle_sm_context_status_callback(
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    log::info!("[{}] SM context status for PSI {psi}: {state}", shown(supi));
+    log::info!(
+        "[{}] SM context status for PSI {psi}: {state}",
+        log_ue(supi)
+    );
     // #2385: an SMF that took the context over (TS 29.502 §5.2.2.5.1, "UPDATED" with
     // "CHANGED_ANCHOR_SMF") may "carry an updated binding indication in the HTTP
     // headers"; the session's later exchanges are routed by it (TS 29.500 §6.12.1).
@@ -1233,8 +1249,9 @@ fn handle_ue_policy_notify_callback(
     match operation {
         Some("terminate") => {
             log::info!(
-                "[{supi}] Npcf_UEPolicyControl terminate notification (resourceUri={resource_uri}); \
-                 releasing the stored UE policy association id"
+                "[{ue}] Npcf_UEPolicyControl terminate notification (resourceUri={resource_uri}); \
+                 releasing the stored UE policy association id",
+                ue = log_ue(&supi)
             );
             // #1247, TS 29.525 §4.2.4.3: the association is forgotten, and then
             // "any NF service consumer except for the V-PCF shall invoke the
@@ -1261,9 +1278,10 @@ fn handle_ue_policy_notify_callback(
         }
         Some("update") | None => {
             log::info!(
-                "[{supi}] Npcf_UEPolicyControl update notification (resourceUri={resource_uri}); \
+                "[{ue}] Npcf_UEPolicyControl update notification (resourceUri={resource_uri}); \
                  the UE policy itself arrives over N1N2MessageTransfer, so this is acknowledged \
-                 and not forwarded"
+                 and not forwarded",
+                ue = log_ue(&supi)
             );
         }
         Some(other) => {
@@ -1271,8 +1289,9 @@ fn handle_ue_policy_notify_callback(
             // because it means the PCF is using an operation this build does not know
             // about, and answering 204 to it would hide that from both sides.
             log::warn!(
-                "[{supi}] Npcf_UEPolicyControl notification with unknown operation \
-                 '{other}' (resourceUri={resource_uri}); acknowledged without action"
+                "[{ue}] Npcf_UEPolicyControl notification with unknown operation \
+                 '{other}' (resourceUri={resource_uri}); acknowledged without action",
+                ue = log_ue(&supi)
             );
         }
     }
@@ -1442,9 +1461,10 @@ fn handle_sdm_notify_callback(
         }
         Some(Some(Err(refusal))) => {
             log::warn!(
-                "[{supi}] Nudm_SDM data change notification not applied ({}): {}",
+                "[{ue}] Nudm_SDM data change notification not applied ({}): {}",
                 refusal.status(),
-                refusal.detail()
+                refusal.detail(),
+                ue = log_ue(&supi)
             );
             let title = match refusal.status() {
                 404 => "Not Found",
@@ -1537,7 +1557,7 @@ fn serves_tokenless_session(supi: &str, psi: &str) -> bool {
 /// #1518: 404 for a notification to a callback URI whose token this AMF does not
 /// hold for the UE. It names no resource of this AMF.
 fn unknown_callback_token(supi: &str, what: &str) -> SbiResponse {
-    let ue = shown(supi);
+    let ue = log_ue(supi);
     log::warn!("[{ue}] {what} notification on a callback token the UE does not hold; refused");
     send_error(
         404,
@@ -1594,9 +1614,10 @@ fn handle_am_policy_notify_callback(
     }
     let resource_uri = body["resourceUri"].as_str().unwrap_or_default();
     log::info!(
-        "[{supi}] Npcf_AMPolicyControl termination request (resourceUri={resource_uri}, \
+        "[{ue}] Npcf_AMPolicyControl termination request (resourceUri={resource_uri}, \
          cause={})",
-        body["cause"].as_str().unwrap_or("-")
+        body["cause"].as_str().unwrap_or("-"),
+        ue = log_ue(&supi)
     );
     match forget_policy_association(supi, resource_uri, PolicyKind::Am) {
         Ok((id, pcf)) => {
@@ -1721,8 +1742,9 @@ fn forget_policy_association(
     }
     if forgot.is_none() {
         log::warn!(
-            "[{supi}] {kind:?} policy termination for {resource_uri}, which this UE does not \
-             hold; nothing deleted"
+            "[{ue}] {kind:?} policy termination for {resource_uri}, which this UE does not \
+             hold; nothing deleted",
+            ue = log_ue(&supi)
         );
     }
     match forgot {
@@ -4179,7 +4201,7 @@ pub(crate) fn page_for_first_location(ue: &AmfUe, subscription_id: &str) {
     log::info!(
         "[{}] LOCATION_REPORT {subscription_id}: the UE is CM-IDLE, paging it for its \
          current location (TS 29.518 §5.3.2.2.2)",
-        ue.supi.as_deref().unwrap_or("?")
+        ue.log_name()
     );
 }
 
@@ -4242,7 +4264,7 @@ pub(crate) fn first_locations_after_page(
         };
         log::info!(
             "[{}] LOCATION_REPORT {id}: the page {}, its {} location is reported",
-            ue.supi.as_deref().unwrap_or("?"),
+            ue.log_name(),
             if last_known {
                 "was not answered"
             } else {
@@ -5378,8 +5400,9 @@ pub fn take_over_transferred_event_subscriptions(
         // an endpoint the consumer never gave.
         let Some(notify_uri) = entry.get("eventNotifyUri").and_then(Value::as_str) else {
             log::warn!(
-                "[{ue_context_id}] transferred event subscription without `eventNotifyUri`: \
-                 skipped (TS29518_Namf_Communication.yaml:589-593 makes it required)"
+                "[{ue}] transferred event subscription without `eventNotifyUri`: \
+                 skipped (TS29518_Namf_Communication.yaml:589-593 makes it required)",
+                ue = log_ue(&ue_context_id)
             );
             continue;
         };
@@ -5389,7 +5412,8 @@ pub fn take_over_transferred_event_subscriptions(
                 .collect::<Vec<_>>()
         }) else {
             log::warn!(
-                "[{ue_context_id}] transferred event subscription without `eventList`: skipped"
+                "[{ue}] transferred event subscription without `eventList`: skipped",
+                ue = log_ue(&ue_context_id)
             );
             continue;
         };
@@ -5497,9 +5521,10 @@ pub fn take_over_transferred_event_subscriptions(
                     Ok(f) => f,
                     Err(_) => {
                         log::warn!(
-                            "[{ue_context_id}] transferred REACHABILITY_REPORT subscription \
+                            "[{ue}] transferred REACHABILITY_REPORT subscription \
                              with a malformed reachabilityFilter: read as \
-                             UE_REACHABILITY_STATUS_CHANGE"
+                             UE_REACHABILITY_STATUS_CHANGE",
+                            ue = log_ue(&ue_context_id)
                         );
                         None
                     }
@@ -5559,15 +5584,17 @@ pub fn take_over_transferred_event_subscriptions(
                     guard.event_subscription_member_came(&existing, supi, &reports_left(entry));
                 }
                 log::info!(
-                    "[{ue_context_id}] transferred event subscription already taken over as \
-                     {existing}: kept, not duplicated"
+                    "[{ue}] transferred event subscription already taken over as \
+                     {existing}: kept, not duplicated",
+                    ue = log_ue(&ue_context_id)
                 );
                 continue;
             }
             Err(_) => {
                 log::warn!(
-                    "[{ue_context_id}] transferred event subscription {subscription_id} not \
-                     stored"
+                    "[{ue}] transferred event subscription {subscription_id} not \
+                     stored",
+                    ue = log_ue(&ue_context_id)
                 );
                 continue;
             }
@@ -5608,8 +5635,9 @@ pub fn take_over_transferred_event_subscriptions(
             continue;
         };
         log::info!(
-            "[{ue_context_id}] {event_type}: subscription {subscription_id} created from the \
-             transferred UE context (TS 29.518 §5.2.2.2.3.1)"
+            "[{ue}] {event_type}: subscription {subscription_id} created from the \
+             transferred UE context (TS 29.518 §5.2.2.2.3.1)",
+            ue = log_ue(&ue_context_id)
         );
         handle.spawn(async move {
             if let Err(e) = deliver_subscription_id_change(sub, event_type, subscription_uri).await
@@ -6437,7 +6465,8 @@ fn try_positioning_relay(
         };
         if let Some(detail) = refusal {
             log::warn!(
-                "[{ue_context_id}] positioning transfer from LMF {lmf_id:?} refused: {detail}"
+                "[{ue}] positioning transfer from LMF {lmf_id:?} refused: {detail}",
+                ue = log_ue(&ue_context_id)
             );
             return Some(send_error(403, "Forbidden", &detail, Some("UNSPECIFIED")));
         }
@@ -6562,8 +6591,9 @@ fn try_positioning_relay(
         if let (Some(v), Some(d)) = (verified_lmf.as_deref(), declared.as_deref()) {
             if !nextgcore_sbi::owner_binding::same_nf_instance_id(v, d) {
                 log::warn!(
-                    "[{ue_context_id}] NRPPa transfer from LMF {v} declares nrppaInfo.nfId \
-                     {d}: the Routing ID names {v}"
+                    "[{ue}] NRPPa transfer from LMF {v} declares nrppaInfo.nfId \
+                     {d}: the Routing ID names {v}",
+                    ue = log_ue(&ue_context_id)
                 );
             }
         }
@@ -6602,9 +6632,10 @@ fn try_positioning_relay(
             crate::namf_handler::page_idle_ue_for_positioning(ue, failure_uri, &transfer_id)
         else {
             log::info!(
-                "[{ue_context_id}] LCS: the page for the UE already carries {} other \
+                "[{ue}] LCS: the page for the UE already carries {} other \
                  transfers; 409",
-                crate::context::MAX_JOINED_TRANSFERS
+                crate::context::MAX_JOINED_TRANSFERS,
+                ue = log_ue(&ue_context_id)
             );
             return Some(paging_ongoing_error());
         };
@@ -6613,7 +6644,10 @@ fn try_positioning_relay(
                 context.positioning_dl_add(dl);
             }
         }
-        log::info!("[{ue_context_id}] LCS: UE is CM-IDLE, paging it for the positioning transfer");
+        log::info!(
+            "[{ue}] LCS: UE is CM-IDLE, paging it for the positioning transfer",
+            ue = log_ue(&ue_context_id)
+        );
         let body = json!({ "cause": "ATTEMPTING_TO_REACH_UE" });
         return Some(match SbiResponse::with_status(202).with_json_body(&body) {
             Ok(resp) => resp.with_header("location", location),
@@ -6628,7 +6662,10 @@ fn try_positioning_relay(
         for dl in downlinks {
             context.positioning_dl_add(dl);
         }
-        log::info!("[{ue_context_id}] LCS: enqueued {n} positioning downlink(s) for egress");
+        log::info!(
+            "[{ue}] LCS: enqueued {n} positioning downlink(s) for egress",
+            ue = log_ue(&ue_context_id)
+        );
     }
 
     let rsp = json!({ "cause": "N1_N2_TRANSFER_INITIATED" });
@@ -6731,10 +6768,16 @@ fn try_ue_policy_relay(
             crate::gmm_handler::payload_container_type::UE_POLICY_CONTAINER,
             failure_uri,
         ) else {
-            log::info!("[{ue_context_id}] UE policy: the UE is already being paged; 409");
+            log::info!(
+                "[{ue}] UE policy: the UE is already being paged; 409",
+                ue = log_ue(&ue_context_id)
+            );
             return Some(paging_ongoing_error());
         };
-        log::info!("[{ue_context_id}] UE policy: UE is CM-IDLE, paging it for the UPDP");
+        log::info!(
+            "[{ue}] UE policy: UE is CM-IDLE, paging it for the UPDP",
+            ue = log_ue(&ue_context_id)
+        );
         let body = json!({ "cause": "ATTEMPTING_TO_REACH_UE" });
         return Some(match SbiResponse::with_status(202).with_json_body(&body) {
             Ok(resp) => resp.with_header("location", location),
@@ -6747,7 +6790,10 @@ fn try_ue_policy_relay(
             amf_ue_ngap_id: ue.id,
             kind: PositioningDlKind::UePolicyToUe { updp_pdu },
         });
-        log::info!("[{ue_context_id}] UE policy: enqueued UPDP downlink for N1 egress");
+        log::info!(
+            "[{ue}] UE policy: enqueued UPDP downlink for N1 egress",
+            ue = log_ue(&ue_context_id)
+        );
     }
 
     let rsp = json!({ "cause": "N1_N2_TRANSFER_INITIATED" });
@@ -6766,7 +6812,7 @@ pub fn handle_n1_n2_message_transfer_request(
     let Some(ue) = find_ue_of_session_request(ue_context_id, request) else {
         return context_not_found(ue_context_id);
     };
-    let shown_ue = shown(ue_context_id);
+    let shown_ue = log_ue(ue_context_id);
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -7192,8 +7238,9 @@ fn handle_n1n2_subscription_create(ue_context_id: &str, request: &SbiRequest) ->
     }
 
     log::info!(
-        "[{ue_context_id}] N1N2 subscription created: id={subscription_id}, \
-         n1Class={n1_message_class:?}, n2Class={n2_information_class:?}"
+        "[{ue}] N1N2 subscription created: id={subscription_id}, \
+         n1Class={n1_message_class:?}, n2Class={n2_information_class:?}",
+        ue = log_ue(&ue_context_id)
     );
 
     // UeN1N2InfoSubscriptionCreatedData (n1n2NotifySubscriptionId mandatory)
@@ -7234,7 +7281,10 @@ fn handle_n1n2_subscription_delete(
     };
     match removed {
         Some(_) => {
-            log::info!("[{ue_context_id}] N1N2 subscription removed: {subscription_id}");
+            log::info!(
+                "[{ue}] N1N2 subscription removed: {subscription_id}",
+                ue = log_ue(&ue_context_id)
+            );
             SbiResponse::no_content()
         }
         None => send_error(
@@ -7544,8 +7594,9 @@ pub(crate) fn release_all_ebis_on_deregistration(supi: &str) -> usize {
         return 0;
     }
     log::info!(
-        "[{supi}] deregistration freed EPS bearer identities {freed:?}: the UE holds no \
-         PDU sessions, so it holds no EPS bearers"
+        "[{ue}] deregistration freed EPS bearer identities {freed:?}: the UE holds no \
+         PDU sessions, so it holds no EPS bearers",
+        ue = log_ue(&supi)
     );
     freed.len()
 }
@@ -7567,7 +7618,7 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
     let Some(ue) = find_ue_of_session_request(ue_context_id, request) else {
         return context_not_found(ue_context_id);
     };
-    let shown_ue = shown(ue_context_id);
+    let shown_ue = log_ue(ue_context_id);
     let Some(body) = parse_json_body(request) else {
         return malformed_body();
     };
@@ -8029,7 +8080,7 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
     log::info!(
         "[{}] UEContextTransfer: reason={reason}, accessType={access_type}, {} sessions, \
          {subscription_count} event subscription(s)",
-        ue_context_id,
+        log_ue(ue_context_id),
         sessions.len()
     );
     match SbiResponse::ok().with_json_body(&response_body) {
@@ -8547,9 +8598,10 @@ fn record_transferred_sessions(ue_id: u64, ue_context: &Value, ue_context_id: &s
         // SST 0, which no target admits (#743 follow-up; #920 follow-up for SST 0).
         if named.as_ref().is_none_or(|s| s.sst == 0) {
             log::warn!(
-                "UE context {ue_context_id}: PDU session {psi} has no usable sNssai \
+                "UE context {ue}: PDU session {psi} has no usable sNssai \
                  ({named:?}), which TS 29.518 makes mandatory; recorded under the default \
-                 S-NSSAI"
+                 S-NSSAI",
+                ue = log_ue(&ue_context_id)
             );
         }
         // Read through a poisoned lock (#1060 review): falling back to `named` there would
@@ -8565,8 +8617,9 @@ fn record_transferred_sessions(ue_id: u64, ue_context: &Value, ue_context_id: &s
     }
     if recorded > 0 {
         log::info!(
-            "[{ue_context_id}] {recorded} transferred PDU session(s) recorded with the SM \
-             context reference each holds at its SMF"
+            "[{ue}] {recorded} transferred PDU session(s) recorded with the SM \
+             context reference each holds at its SMF",
+            ue = log_ue(&ue_context_id)
         );
     }
     recorded
@@ -8826,9 +8879,10 @@ fn handle_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) -> SbiR
     });
 
     log::info!(
-        "[{ue_context_id}] RelocateUEContext: context relocated in (ue_id={}, {sessions} \
+        "[{ue}] RelocateUEContext: context relocated in (ue_id={}, {sessions} \
          session(s) recorded)",
-        ue.id
+        ue.id,
+        ue = log_ue(&ue_context_id)
     );
     let location = format!("/namf-comm/v1/ue-contexts/{ue_context_id}");
     match SbiResponse::with_status(201).with_json_body(&response_body) {
@@ -8881,8 +8935,9 @@ fn handle_cancel_relocate_ue_context(ue_context_id: &str, request: &SbiRequest) 
     }
 
     log::info!(
-        "[{ue_context_id}] CancelRelocateUEContext: relocated context released (ue_id={})",
-        ue.id
+        "[{ue}] CancelRelocateUEContext: relocated context released (ue_id={})",
+        ue.id,
+        ue = log_ue(&ue_context_id)
     );
     SbiResponse::no_content()
 }
@@ -9309,8 +9364,9 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
         body.get("ueUnawareInd").and_then(Value::as_bool) == Some(true) && !ue_ng_connected(&ue);
     if must_not_page {
         log::info!(
-            "[{ue_context_id}] ProvidePositioningInfo: UE unaware positioning of a CM-IDLE UE; \
-             answering with the stored NGAP location"
+            "[{ue}] ProvidePositioningInfo: UE unaware positioning of a CM-IDLE UE; \
+             answering with the stored NGAP location",
+            ue = log_ue(&ue_context_id)
         );
     }
 
@@ -9325,8 +9381,9 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
                     map.insert("ncgi".to_string(), ncgi_json(&ue.nr_cgi));
                 }
                 log::info!(
-                    "[{ue_context_id}] ProvidePositioningInfo: LMF-derived position \
-                     (TS 23.273 §6.1)"
+                    "[{ue}] ProvidePositioningInfo: LMF-derived position \
+                     (TS 23.273 §6.1)",
+                    ue = log_ue(&ue_context_id)
                 );
                 return match SbiResponse::ok().with_json_body(&location_data) {
                     Ok(resp) => resp,
@@ -9338,8 +9395,9 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
                 // cell identity before must not start getting a 5xx because an LMF is
                 // absent. The reason is logged so the degradation is visible.
                 log::warn!(
-                    "[{ue_context_id}] ProvidePositioningInfo: LMF DetermineLocation \
-                     unavailable ({e}); answering with the stored NGAP location"
+                    "[{ue}] ProvidePositioningInfo: LMF DetermineLocation \
+                     unavailable ({e}); answering with the stored NGAP location",
+                    ue = log_ue(&ue_context_id)
                 );
             }
         }
@@ -9347,8 +9405,9 @@ async fn handle_provide_positioning_info(ue_context_id: &str, request: &SbiReque
 
     let response_body = ngap_provide_pos_info(&ue);
     log::info!(
-        "[{ue_context_id}] ProvidePositioningInfo: NCGI cell=0x{:09X}",
-        ue.nr_cgi.cell_id
+        "[{ue}] ProvidePositioningInfo: NCGI cell=0x{:09X}",
+        ue.nr_cgi.cell_id,
+        ue = log_ue(&ue_context_id)
     );
     match SbiResponse::ok().with_json_body(&response_body) {
         Ok(resp) => resp,
@@ -9425,9 +9484,10 @@ async fn handle_provide_location_info(ue_context_id: &str, request: &SbiRequest)
     // the host's own zone is not the UE's.
 
     log::info!(
-        "[{ue_context_id}] ProvideLocationInfo: NCGI cell=0x{:09X}, currentLoc={current} \
+        "[{ue}] ProvideLocationInfo: NCGI cell=0x{:09X}, currentLoc={current} \
          (TS 29.518 §5.5.2.4.1)",
-        ue.nr_cgi.cell_id
+        ue.nr_cgi.cell_id,
+        ue = log_ue(&ue_context_id)
     );
     match SbiResponse::ok().with_json_body(&response_body) {
         Ok(resp) => resp,
@@ -9515,16 +9575,18 @@ async fn handle_cancel_location(ue_context_id: &str, request: &SbiRequest) -> Sb
 
     if nrppa_periodic {
         log::info!(
-            "[{ue_context_id}] CancelLocation: nrppaPeriodicInd=true, so the cancel-location \
+            "[{ue}] CancelLocation: nrppaPeriodicInd=true, so the cancel-location \
              procedure toward the UE is SKIPPED (TS 29.518 §5.5.2.5.1 step 2a); the LDR \
-             [{ldr_reference}] correlation is dropped"
+             [{ldr_reference}] correlation is dropped",
+            ue = log_ue(&ue_context_id)
         );
     } else if let Some(lmf_id) = lmf_identification {
         match crate::sbi_path::resolve_lmf_by_identification(&lmf_id).await {
             None => log::warn!(
-                "[{ue_context_id}] CancelLocation: LMF [{lmf_id}] holding LDR \
+                "[{ue}] CancelLocation: LMF [{lmf_id}] holding LDR \
                  [{ldr_reference}] is not known to this AMF (not cached, not discoverable); \
-                 the AMF's own correlation is dropped regardless"
+                 the AMF's own correlation is dropped regardless",
+                ue = log_ue(&ue_context_id)
             ),
             Some((host, port)) => match crate::sbi_path::call_lmf_cancel_location(
                 (&host, port),
@@ -9536,13 +9598,15 @@ async fn handle_cancel_location(ue_context_id: &str, request: &SbiRequest) -> Sb
             .await
             {
                 Ok(()) => log::info!(
-                    "[{ue_context_id}] CancelLocation: LDR [{ldr_reference}] cancelled at \
-                     LMF [{lmf_id}]"
+                    "[{ue}] CancelLocation: LDR [{ldr_reference}] cancelled at \
+                     LMF [{lmf_id}]",
+                    ue = log_ue(&ue_context_id)
                 ),
                 Err(e) => log::warn!(
-                    "[{ue_context_id}] CancelLocation: LMF [{lmf_id}] could not be told to \
+                    "[{ue}] CancelLocation: LMF [{lmf_id}] could not be told to \
                      cancel LDR [{ldr_reference}] ({e}); the AMF's own correlation is dropped \
-                     regardless, so this AMF has stopped reporting"
+                     regardless, so this AMF has stopped reporting",
+                    ue = log_ue(&ue_context_id)
                 ),
             },
         }
@@ -9550,8 +9614,9 @@ async fn handle_cancel_location(ue_context_id: &str, request: &SbiRequest) -> Sb
         // Step 5 is conditional on an LMF identification: with none, no LMF holds a
         // request this AMF knows of.
         log::info!(
-            "[{ue_context_id}] CancelLocation: no LMF identification for LDR \
-             [{ldr_reference}]; no Nlmf_Location_CancelLocation (TS 23.273 §6.3.3 step 5)"
+            "[{ue}] CancelLocation: no LMF identification for LDR \
+             [{ldr_reference}]; no Nlmf_Location_CancelLocation (TS 23.273 §6.3.3 step 5)",
+            ue = log_ue(&ue_context_id)
         );
     }
     // Steps 6 to 9: the UE is told as well.
@@ -11140,6 +11205,30 @@ pub(crate) fn pws_queue_test_lock() -> &'static tokio::sync::Mutex<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2656: the path of a refused request is logged without the subscriber or a token.
+    #[test]
+    fn the_path_for_the_log_has_no_identity_2656() {
+        for id in [
+            "imsi-001010000265601",
+            "5g-guti-00101010041265601",
+            "imei-353612345678901",
+        ] {
+            assert_eq!(
+                path_for_log(&format!("/namf-loc/v1/{id}/no-such-operation")),
+                format!("/namf-loc/v1/{}/no-such-operation", log_ue(id))
+            );
+            let of_context = path_for_log(&format!("/namf-comm/v1/ue-contexts/{id}/x"));
+            assert!(!of_context.contains(id), "{of_context}");
+        }
+        let path = path_for_log("/namf-callback/v1/imsi-001010000265601/dereg-notify/tok-2656/x");
+        assert!(
+            !path.contains("imsi-") && !path.contains("tok-2656"),
+            "{path}"
+        );
+        let plain = "/namf-comm/v1/subscriptions";
+        assert_eq!(path_for_log(plain), plain);
+    }
     use crate::context::amf_context_init;
     use nextgcore_sbi::message::SbiPart;
 

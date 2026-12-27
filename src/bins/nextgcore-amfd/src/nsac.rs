@@ -34,6 +34,7 @@
 //! own supervision of its UE lists is what covers that case.
 
 use crate::context::SNssai;
+use nextgcore_sbi::log_redact::log_ue;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -159,9 +160,12 @@ impl Drop for AdmittingSlot {
             leave(&mut lock(ops()), &self.key, None)
         };
         log::warn!(
-            "NSAC admission of {:?} ended unsettled (a panic or a shutdown); parking \
+            "NSAC admission of {} at {} for SST={} SD={:?} ended unsettled (a panic or a shutdown); parking \
              {} owed DECREASE(s)",
-            self.key,
+            log_ue(&self.key.0),
+            self.key.1,
+            self.key.2,
+            self.key.3,
             owed.len() + usize::from(self.own.is_some())
         );
         for a in owed.into_iter().chain(self.own.take()) {
@@ -460,8 +464,9 @@ pub async fn admit_registration(
                 // TS 23.501 §5.15.11: admission control could not be performed, so
                 // the slice is treated as not admitted rather than over quota.
                 log::error!(
-                    "[{supi}] NSACF UE admission query failed for SST={}: {e}",
-                    snssai.sst
+                    "[{ue}] NSACF UE admission query failed for SST={}: {e}",
+                    snssai.sst,
+                    ue = log_ue(&supi)
                 );
                 rejected.push(snssai.clone());
             }
@@ -582,7 +587,7 @@ fn spawn_recount(key: Key) {
         log::warn!(
             "[{}] NSACF DECREASE for SST={} SD={:?} may have landed after its \
              re-registration's INCREASE; counting the UE in again",
-            live.supi,
+            log_ue(&live.supi),
             live.snssai.sst,
             live.snssai.sd
         );
@@ -662,7 +667,7 @@ fn evict(set: &mut VecDeque<Parked>) {
         log::error!(
             "[{}] NSACF DECREASE for SST={} SD={:?} abandoned: {MAX_PENDING} are already \
              pending; the UE stays counted at the NSACF",
-            old.supi,
+            log_ue(&old.supi),
             old.snssai.sst,
             old.snssai.sd
         );
@@ -686,7 +691,7 @@ pub fn park(a: Admission) {
     log::warn!(
         "[{}] NSACF DECREASE for SST={} SD={:?} failed; parked, retried every \
          {RECONCILE_PERIOD:?}",
-        a.supi,
+        log_ue(&a.supi),
         a.snssai.sst,
         a.snssai.sd
     );
@@ -731,7 +736,7 @@ pub async fn reconcile_once() -> usize {
         if p.since.elapsed().unwrap_or_default() > MAX_AGE {
             log::error!(
                 "[{}] parked NSACF DECREASE for SST={} SD={:?} expired after {MAX_AGE:?}",
-                a.supi,
+                log_ue(&a.supi),
                 a.snssai.sst,
                 a.snssai.sd
             );
@@ -777,7 +782,7 @@ pub async fn reconcile_once() -> usize {
         let a = &p.a;
         log::info!(
             "[{}] parked NSACF DECREASE for SST={} SD={:?}: {result}",
-            a.supi,
+            log_ue(&a.supi),
             a.snssai.sst,
             a.snssai.sd
         );

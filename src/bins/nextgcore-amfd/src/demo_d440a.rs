@@ -13,10 +13,10 @@
 //!   paged from attempt 1.
 //! - **Log lines**, `[demo:d440a-ai-paging]`, info level so a release build keeps
 //!   them:
-//!   - `Paging sent to N/M ue=<supi> scope=<scope> targets=[gNB 0x..,..] attempt K`,
+//!   - `Paging sent to N/M ue=<name of log_ue> scope=<scope> targets=[gNB 0x..,..] attempt K`,
 //!     after the base `Paging sent to ...` line, which is unchanged. `<scope>` is
 //!     `recommended` or `registration-area`.
-//!   - `page answered ue=<supi> via gNB 0x.. attempt K`, when a Service Request
+//!   - `page answered ue=<name of log_ue> via gNB 0x.. attempt K`, when a Service Request
 //!     answers the page.
 //! - **`amf_paging_attempts_total{scope}`**: one per PAGING attempt, by scope,
 //!   rendered only while the demo is active.
@@ -29,6 +29,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::context::PagingStrategy;
+use nextgcore_sbi::log_redact::log_ue;
 
 /// The demo key (nextgsim#458 convention), the gNB's key.
 pub const DEMO_KEY: &str = "d440a-ai-paging";
@@ -158,7 +159,7 @@ fn render_attempts(out: &mut String) {
     }
 }
 
-/// `Paging sent to N/M ue=<supi> scope=<scope> targets=[gNB 0x..,..] attempt K`.
+/// `Paging sent to N/M ue=<name of log_ue> scope=<scope> targets=[gNB 0x..,..] attempt K`.
 /// A target whose gNB ID is unknown is `gNB ?`.
 pub fn paging_sent_line(
     sent: usize,
@@ -172,17 +173,19 @@ pub fn paging_sent_line(
         .map(|g| g.map_or_else(|| "gNB ?".to_string(), |g| format!("gNB 0x{g:x}")))
         .collect();
     format!(
-        "Paging sent to {sent}/{} ue={supi} scope={} targets=[{}] attempt {attempt}",
+        "Paging sent to {sent}/{} ue={} scope={} targets=[{}] attempt {attempt}",
         gnb_ids.len(),
+        log_ue(supi),
         scope.as_str(),
         targets.join(",")
     )
 }
 
-/// `page answered ue=<supi> via gNB 0x.. attempt K`.
+/// `page answered ue=<name of log_ue> via gNB 0x.. attempt K`.
 pub fn page_answered_line(supi: &str, gnb_id: Option<u32>, attempt: u32) -> String {
     let via = gnb_id.map_or_else(|| "an unknown gNB".to_string(), |g| format!("gNB 0x{g:x}"));
-    format!("page answered ue={supi} via {via} attempt {attempt}")
+    let ue = log_ue(supi);
+    format!("page answered ue={ue} via {via} attempt {attempt}")
 }
 
 #[cfg(test)]
@@ -267,20 +270,29 @@ mod tests {
     fn the_demo_lines_carry_scope_targets_and_attempt() {
         assert_eq!(
             paging_sent_line(2, "imsi-1", Scope::Recommended, &[Some(0x3), Some(0x4)], 1),
-            "Paging sent to 2/2 ue=imsi-1 scope=recommended targets=[gNB 0x3,gNB 0x4] attempt 1"
+            format!(
+                "Paging sent to 2/2 ue={} scope=recommended targets=[gNB 0x3,gNB 0x4] attempt 1",
+                log_ue("imsi-1")
+            )
         );
         assert_eq!(
             paging_sent_line(5, "imsi-1", Scope::RegistrationArea, &[Some(0x0), None], 2),
-            "Paging sent to 5/2 ue=imsi-1 scope=registration-area targets=[gNB 0x0,gNB ?] attempt 2",
+            format!("Paging sent to 5/2 ue={} scope=registration-area targets=[gNB 0x0,gNB ?] attempt 2", log_ue("imsi-1")),
             "gNB ID 0 is a real ID; an unknown one is `?`"
         );
         assert_eq!(
             page_answered_line("imsi-001010000000001", Some(0x4), 1),
-            "page answered ue=imsi-001010000000001 via gNB 0x4 attempt 1"
+            format!(
+                "page answered ue={} via gNB 0x4 attempt 1",
+                log_ue("imsi-001010000000001")
+            )
         );
         assert_eq!(
             page_answered_line("imsi-1", None, 2),
-            "page answered ue=imsi-1 via an unknown gNB attempt 2"
+            format!(
+                "page answered ue={} via an unknown gNB attempt 2",
+                log_ue("imsi-1")
+            )
         );
     }
 

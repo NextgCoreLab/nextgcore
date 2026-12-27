@@ -16,6 +16,7 @@ use crate::sbi_offload::SbiOutcome;
 use crate::sbi_path::{
     AusfAuthentication, AusfConfirmResponse, EapSessionAnswer, SbiError, SbiResult,
 };
+use nextgcore_sbi::log_redact::log_ue;
 
 /// How long the steps of a registration take together, from its REGISTRATION REQUEST. The
 /// UE gives up after T3510, 15 s (TS 24.501 §10.2): it is to get the reject before that.
@@ -617,7 +618,7 @@ async fn make_completion_calls(
 ) -> std::result::Result<Admission, GmmCause> {
     let supi = done.supi.clone();
     let failed = |what: &str, e: SbiError| {
-        log::error!("[{supi}] {what} failed: {e}");
+        log::error!("[{ue}] {what} failed: {e}", ue = log_ue(&supi));
         gmm_cause_from_sbi_error(&e)
     };
     let (guami_plmn, own_amf_id) = own_guami(&ue.amf_ue);
@@ -881,7 +882,10 @@ async fn select_slices(
     )
     .await
     .unwrap_or_else(|_| {
-        log::warn!("[{supi}] the NSACF did not answer in time: the registration goes on");
+        log::warn!(
+            "[{ue}] the NSACF did not answer in time: the registration goes on",
+            ue = log_ue(&supi)
+        );
         crate::nsac::Admitted {
             granted: true,
             rejected: Vec::new(),
@@ -1269,8 +1273,9 @@ impl NgapServer {
         // on the first denial.
         if let Some(reject) = apply_nsac_outcome(&mut state.amf_ue, &admitted) {
             log::warn!(
-                "[{supi}] NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the \
-                 registration with 5GMM #62"
+                "[{ue}] NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the \
+                 registration with 5GMM #62",
+                ue = log_ue(&supi)
             );
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
@@ -1279,9 +1284,10 @@ impl NgapServer {
         }
         if !admitted.rejected.is_empty() {
             log::warn!(
-                "[{supi}] NSACF denied {:?}; they are rejected and the registration goes on \
+                "[{ue}] NSACF denied {:?}; they are rejected and the registration goes on \
                  with the rest of the Allowed NSSAI",
-                admitted.rejected
+                admitted.rejected,
+                ue = log_ue(&supi)
             );
         }
 
@@ -1594,7 +1600,7 @@ pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutco
             Ok((id, pcf)) => answer.created = Some(UePolicyAssociation { id, pcf, token }),
             Err(e) => log::warn!(
                 "[{}] Npcf_UEPolicyControl_Create failed ({e}); the registration is not affected",
-                job.supi
+                log_ue(&job.supi)
             ),
         }
     }
@@ -1627,8 +1633,9 @@ impl NgapServer {
         let ended = match recorded {
             Some(replaced) => {
                 log::info!(
-                    "[{supi}] UE policy association created after Registration Accept \
-                     (polAssoId={id})"
+                    "[{ue}] UE policy association created after Registration Accept \
+                     (polAssoId={id})",
+                    ue = log_ue(&supi)
                 );
                 replaced
             }

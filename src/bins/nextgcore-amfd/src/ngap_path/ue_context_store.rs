@@ -86,6 +86,7 @@ use crate::context::{
 use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Bson, DateTime, Document};
 use nextgcore_dbi::mongodb::options::{FindOneOptions, ReplaceOptions};
 use nextgcore_dbi::{Collection, DbiError, Store};
+use nextgcore_sbi::log_redact::log_ue;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -1070,7 +1071,7 @@ impl NgapServer {
                 log::info!(
                     "Stored UE context of {} not restored (version {}, another AMF instance: \
                      {}, GUTI served: {serves}, already held: {already})",
-                    rec.supi,
+                    log_ue(&rec.supi),
                     rec.version,
                     rec.amf_instance_id != instance
                 );
@@ -1093,7 +1094,7 @@ impl NgapServer {
             self.point_smfs_at_self(id);
             log::info!(
                 "UE context of {} restored as UE {id}: {} PDU session(s), CM-{} when stored",
-                rec.supi,
+                log_ue(&rec.supi),
                 rec.sessions.len(),
                 if rec.cm_connected {
                     "CONNECTED"
@@ -1146,7 +1147,7 @@ impl NgapServer {
         let Some(state) = restored_ue(id, rec) else {
             log::warn!(
                 "Stored UE context of {} has malformed keys; not restored",
-                rec.supi
+                log_ue(&rec.supi)
             );
             return None;
         };

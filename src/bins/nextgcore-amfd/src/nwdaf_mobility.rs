@@ -33,6 +33,7 @@
 //! The cost of an NWDAF that is down is at most [`HINT_TIMEOUT`] on the first
 //! attempt, against T3513's 5 s.
 
+use nextgcore_sbi::log_redact::log_ue;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -423,27 +424,30 @@ pub fn spawn_hint(amf_ue_ngap_id: u64, supi: String) -> bool {
             Ok(Err(e)) => {
                 count(HintOutcome::Error);
                 log::info!(
-                    "NWDAF UE mobility: ue={supi} no prediction ({e}); paging the registration area"
+                    "NWDAF UE mobility: ue={ue} no prediction ({e}); paging the registration area",
+                    ue = log_ue(&supi)
                 );
                 None
             }
             Err(_) => {
                 count(HintOutcome::Timeout);
                 log::info!(
-                    "NWDAF UE mobility: ue={supi} no answer within {} ms; paging the \
+                    "NWDAF UE mobility: ue={ue} no answer within {} ms; paging the \
                      registration area",
-                    HINT_TIMEOUT.as_millis()
+                    HINT_TIMEOUT.as_millis(),
+                    ue = log_ue(&supi)
                 );
                 None
             }
         };
         match &outcome {
             Some(p) => log::info!(
-                "NWDAF UE mobility: ue={supi} predicted=({}, 0x{:09x}) confidence={}",
+                "NWDAF UE mobility: ue={ue} predicted=({}, 0x{:09x}) confidence={}",
                 plmn_label(&p.plmn_id),
                 p.nci,
                 p.confidence
-                    .map_or_else(|| "-".to_string(), |c| format!("{c}%"))
+                    .map_or_else(|| "-".to_string(), |c| format!("{c}%")),
+                ue = log_ue(&supi)
             ),
             None => log::debug!("NWDAF UE mobility: ue={supi} no predicted cell"),
         }
@@ -457,8 +461,9 @@ pub fn spawn_hint(amf_ue_ngap_id: u64, supi: String) -> bool {
         } else {
             count(HintOutcome::Late);
             log::info!(
-                "NWDAF UE mobility: ue={supi} answer not used: the first PAGING had gone, or the \
-                 page was replaced by a newer one"
+                "NWDAF UE mobility: ue={ue} answer not used: the first PAGING had gone, or the \
+                 page was replaced by a newer one",
+                ue = log_ue(&supi)
             );
         }
     });

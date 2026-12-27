@@ -237,9 +237,9 @@ pub(crate) fn applied(
         } else if names(resource, supi, "smf-select-data") {
             &mut smf
         } else {
-            return Err(NotApplied::NotSubscribed(format!(
-                "{resource} is not a resource this AMF monitors for {supi}"
-            )));
+            return Err(NotApplied::NotSubscribed(
+                "the resourceId is not of a resource this AMF monitors for the UE".to_string(),
+            ));
         };
         let changes = item
             .get("changes")
