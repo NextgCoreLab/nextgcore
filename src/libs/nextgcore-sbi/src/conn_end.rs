@@ -218,14 +218,3 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PeerSpoke<S> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
-
-/// The same rule for a TLS accept that failed before HTTP/2 started: a peer
-/// that closed before finishing the handshake (a `tcpSocket` probe on an `https`
-/// SBI port) is `debug`, any other handshake failure is `warn`.
-pub(crate) fn log_tls_accept_error(peer: &str, err: &io::Error) {
-    if err.kind() == io::ErrorKind::UnexpectedEof {
-        log::debug!("SBI server TLS accept from {peer}: peer closed before the handshake: {err}");
-    } else {
-        log::warn!("SBI server TLS accept from {peer} failed: {err}");
-    }
-}
