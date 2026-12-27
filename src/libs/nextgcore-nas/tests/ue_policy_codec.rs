@@ -505,11 +505,13 @@ mod ue_policy_golden {
     }
 
     #[test]
-    fn mutation_14_unknown_td_component_identifier_rejected() {
+    fn mutation_14_a_rule_with_an_unknown_td_component_is_skipped() {
         let mut v = VEC_A_URSP_RULE_CATCH_ALL.to_vec();
         assert_eq!(v[5], 0x01); // match-all TD component identifier
         v[5] = 0x02; // spare TD identifier (TS 24.526 Table 5.2.1)
-        assert!(decode_ursp_rules(&v).is_err());
+        assert_eq!(decode_ursp_rules(&v).unwrap(), []); // TS 24.526 §4.2.3
+        v.extend(VEC_A_URSP_RULE_CATCH_ALL);
+        assert_eq!(decode_ursp_rules(&v).unwrap(), [catch_all_rule()]);
     }
 
     // =========================================================================

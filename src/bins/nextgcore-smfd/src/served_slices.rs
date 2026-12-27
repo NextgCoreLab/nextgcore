@@ -46,6 +46,21 @@ pub fn parse(entries: Vec<ServedSliceYaml>) -> Result<Vec<ServedSlice>, String> 
     Ok(served)
 }
 
+/// Check `smf.nsi_list`, the network slice instances that this SMF serves (the `nsiList` of the
+/// profile, TS 29.510 §6.1.6.2.2, #3724). The IDs are free text and compared exactly, so each
+/// stays as it is written.
+pub fn parse_nsi_list(ids: Vec<String>) -> Result<Vec<String>, String> {
+    for (n, id) in ids.iter().enumerate() {
+        if id.trim().is_empty() {
+            return Err(format!("entry {}: the NSI ID is empty", n + 1));
+        }
+        if ids[..n].contains(id) {
+            return Err(format!("entry {}: an entry before is the same", n + 1));
+        }
+    }
+    Ok(ids)
+}
+
 /// The `SmfInfo` of the profile: `served`, and for an SMF that is a PGW-C too (`pgw_fqdn`) the
 /// interworking slice. `None` when there is nothing to tell: the SMF is for any slice then.
 pub fn smf_info(served: &[ServedSlice], pgw_fqdn: Option<String>) -> Option<Value> {
@@ -180,5 +195,54 @@ mod tests {
         ctx.write().unwrap().served_slices.clear();
         assert_eq!(info["sNssaiSmfInfoList"].as_array().map(Vec::len), Some(2));
         assert!(info.get("pgwFqdn").is_none());
+    }
+
+    /// #3724: the network slice instances go from the file to the registered profile as they
+    /// are written, and a list that cannot be right stops the start.
+    #[test]
+    fn the_profile_carries_the_configured_instances_3724() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.blocking_lock();
+        let file = std::env::temp_dir().join(format!("n3724-smf-{}.yaml", std::process::id()));
+        let loaded = |list: &str| {
+            std::fs::write(&file, format!("smf:\n  mtu: 1400\n{list}")).unwrap();
+            let config = crate::load_config(file.to_str().unwrap());
+            let _ = std::fs::remove_file(&file);
+            config.map(|c| c.nsi_list).map_err(|e| e.to_string())
+        };
+        let registered = |ids: Vec<String>| {
+            let ctx = crate::context::smf_self();
+            ctx.write().unwrap().nsi_list = ids;
+            let scheme = nextgcore_sbi::types::UriScheme::Http;
+            let profile = crate::build_smf_nf_profile("i", "127.0.0.1", 1, scheme);
+            ctx.write().unwrap().nsi_list.clear();
+            profile.get("nsiList").cloned()
+        };
+        // One text is one ID, whatever it has in it.
+        for (list, expected) in [
+            ("", None),
+            ("  nsi_list:\n", None),
+            ("  nsi_list: []\n", None),
+            ("  nsi_list: [nsi-1]\n", Some(json!(["nsi-1"]))),
+            (
+                "  nsi_list:\n    - Slice A, 1\n    - 007\n    - 1.10\n    - NSI-1\n    - nsi-1\n",
+                Some(json!(["Slice A, 1", "007", "1.10", "NSI-1", "nsi-1"])),
+            ),
+        ] {
+            assert_eq!(registered(loaded(list).unwrap()), expected, "{list:?}");
+        }
+        for (list, error) in [
+            ("[a, '']", "smf.nsi_list entry 2: the NSI ID is empty"),
+            ("[' ']", "smf.nsi_list entry 1: the NSI ID is empty"),
+            ("[a, b, a]", "smf.nsi_list entry 3: an entry before"),
+            (
+                "\n    -\n    - a",
+                "smf.nsi_list entry 1: the NSI ID is empty",
+            ),
+            ("[{id: a}]", "invalid type"),
+            ("nsi-1,nsi-2", "invalid type"),
+        ] {
+            let e = loaded(&format!("  nsi_list: {list}\n")).expect_err(list);
+            assert!(e.contains(error), "{list}: {e}");
+        }
     }
 }

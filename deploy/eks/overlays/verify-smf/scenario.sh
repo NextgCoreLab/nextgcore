@@ -61,6 +61,7 @@
 #                      #3266  their requests still go to the PCF that has the policy association.
 #                             Without it they wait for it, or go to a PCF of the same set. 20
 #                             sessions share its connections.
+#                      #3724  The profile of the SMF has the configured network slice instances.
 #   state-file         #3232  100 creates at once with 1000 and with 10,000 sessions, the state file
 #                      #3237  on a cluster volume: 95 % take less than 0.5 s. p95_without is the
 #                      #3261  same without a state file; if that takes 0.5 s, nothing was measured.

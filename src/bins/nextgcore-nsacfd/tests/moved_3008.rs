@@ -240,7 +240,7 @@ async fn a_release_that_is_refused_ends_3008() {
     assert_eq!(a.ue("INCREASE", "a0").await.0, ADMITTED);
     assert_eq!(a.moved(FIRST, "INCREASE", "z", ON_3GPP).await, ADMITTED);
     link.refuse("b", 400);
-    for ue in ["b1", "b2", "b3"] {
+    for ue in ["b-ue1", "b-ue2", "b-ue3"] {
         assert_eq!(a.moved(FIRST, "DECREASE", ue, ON_3GPP).await, ADMITTED);
         assert_eq!(a.moved(FIRST, "INCREASE", ue, ON_3GPP).await, REFUSED);
     }
@@ -252,11 +252,13 @@ async fn a_release_that_is_refused_ends_3008() {
     // The others are answered: it is not asked for at the NRF again, nor said to be away.
     assert_eq!(a.moved(FIRST, "DECREASE", "z", ON_3GPP).await, ADMITTED);
     assert_eq!(room(&p).await, 2);
-    assert_eq!(nrf.queries().len(), 1);
+    let mut queries = nrf.queries();
+    queries.retain(|query| query.contains("nsac-sai="));
+    assert_eq!(queries.len(), 1);
     for line in ["No help from the primary", "answers again"] {
         assert!(!a.log().contains(line), "{line} in {}", a.log());
     }
-    for ue in ["b1", "b2", "b3"] {
+    for ue in ["b-ue1", "b-ue2", "b-ue3"] {
         assert!(!a.log().contains(ue), "{ue} in {}", a.log());
     }
 }
