@@ -292,6 +292,9 @@ pub(crate) fn modification(
             (crate::UL_PDR_ID, vec![GBR_QER_ID]),
             (crate::DL_PDR_ID, vec![GBR_QER_ID]),
         ];
+        if let Some(ethernet) = &binding.ethernet {
+            ethernet.change_proxy_rules(&mut change.update_pdr_qers);
+        }
         for rule in binding.pcc_sdf.iter().filter(|r| r.flow.is_none()) {
             for pdr in rule.dl_pdr_ids.iter().chain(&rule.ul_pdr_ids) {
                 let qers = vec![rule.qer_id, GBR_QER_ID];

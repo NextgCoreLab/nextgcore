@@ -321,12 +321,12 @@ assert_log_contains "nextgcore-amf" "NG Setup successful" \
 assert_log_contains "nextgcore-amf" "Initial UE Message" \
     "AMF received Initial UE Message"
 
-# ngap_path.rs: "Registration Request: type={}, ngKSI={}/{}, identity_type={}, suci={:?}"
+# ngap_path.rs: "Registration Request: type={}, ngKSI={}/{}, identity_type={}, suci={}"
 assert_log_contains "nextgcore-amf" "Registration Request: type=" \
     "AMF parsed Registration Request (SUCI in initial message)"
 
-# sbi_path.rs: "Calling AUSF authenticate: {host}:{port}, SUCI={suci}, SNN=..."
-assert_log_contains "nextgcore-amf" "SUCI=suci-" \
+# The same line: the SUCI under the name amfd has for it in its log
+assert_log_contains "nextgcore-amf" "suci=ue-" \
     "AMF extracted SUCI from Registration Request"
 
 assert_log_contains "nextgcore-amf" "Calling AUSF authenticate" \
@@ -344,7 +344,7 @@ assert_log_contains "nextgcore-amf" "Calling AUSF 5G-AKA confirmation" \
 assert_log_contains "nextgcore-amf" "AUSF 5G-AKA confirmation: success=true" \
     "AUSF reported AUTHENTICATION_SUCCESS to AMF"
 
-# ngap_path.rs: "[{supi}] keys derived; selected NIA{} / NEA{}"
+# ngap_path.rs: "[{ue}] keys derived; selected NIA{} / NEA{}"
 assert_log_contains "nextgcore-amf" "keys derived; selected NIA" \
     "AMF derived NAS keys (5G-AKA success, algorithms selected)"
 

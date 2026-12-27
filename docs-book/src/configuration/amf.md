@@ -81,9 +81,10 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `time.t3512.value` | u64 (seconds) | `540` | Periodic registration update timer sent to the UE in the Registration Accept (GPRS Timer 3). The mobile-reachable timer is derived from it (T3512 + 240 s) unless `AMF_MOBILE_REACHABLE_SECS` overrides it. |
 | `time.t3502.value` | u64 (seconds) | none | Parsed and stored, but not yet signalled to the UE. |
 | `emergency.allow_unauthenticated` | bool | **`true`** | Whether an EMERGENCY registration the network could not authenticate (e.g. the AUSF is unreachable) proceeds as an unauthenticated, emergency-only registration, or is refused. **This is a regulatory setting** — see [Unauthenticated emergency service](#unauthenticated-emergency-service) below. `AMF_EMERGENCY_ALLOW_UNAUTHENTICATED` overrides it. |
-| `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. See [Handover between AMFs](#handover-between-amfs-2823). |
+| `inter_amf_handover` | bool | `true` | Hand UEs over to the gNBs of other AMFs of the PLMN, and take UEs from them. The same for registrations that go on at another AMF. See [Handover between AMFs](#handover-between-amfs-2823) and [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
 | `emergency.s_nssai` | `{ sst, sd }` | the default S-NSSAI | The S-NSSAI of the AMF's Emergency Configuration Data (TS 23.501 §5.16.4.1). An unauthenticated emergency registration has no Allowed NSSAI, and its NAS Registration Accept carries none (TS 23.502 §4.12.2.3). The NGAP Initial Context Setup Request and Handover Request still need one (TS 38.413, mandatory, 1 to 8 entries), so they name this S-NSSAI (#2033). Without that, the Accept never reached the UE. When unset, the first configured `plmn_support` S-NSSAI is used, else SST 1. Under the production SBI profile, startup logs a warning naming the fallback (#2041). The key is not required: an AMF that offers no emergency service still starts. SST 0 **fails startup**. Emergency requests also go to the SMF on this S-NSSAI (#2041). |
 | `paging.strategy` | `registration-area`, `recommended-first` or `nwdaf-mobility` | `registration-area` | Which gNBs a CM-IDLE UE is paged on (#1442, nextgsim#464). `registration-area` pages every gNB serving the UE's registration area on every attempt. `recommended-first` first pages the gNBs the RAN recommended at the UE's last release. `nwdaf-mobility` first pages the gNB of the cell the NWDAF predicts and the gNB of the UE's last known cell. See [Paging strategy](#paging-strategy). Any other value fails startup. Read at startup only: a change needs a restart. |
+| `udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm) | How fast the UEs are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
 
 ## Command-line flags
 
@@ -99,6 +100,8 @@ The binary also takes flags that are not part of the YAML file:
 Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker builder compiles amfd with it) and `ntn` (non-normative NTN timer extension, see `AMF_NTN_TIMING_ADVANCE_US`).
 | `--no-color` | off | Disable colored log output. |
 | `-d, --daemon` | off | Run in daemon mode. |
+
+At `info` and above the log names no subscriber (#2656): a UE is written as `ue-<8 hex digits>`, a hash with a key made at each start. The name is made of the SUCI until the UE is authenticated and of the SUPI after that. At `debug` one line for each authentication says which SUPI a name stands for. Callback tokens and calculated MACs are logged at no level.
 
 ## Environment overrides
 
@@ -117,6 +120,7 @@ Cargo features: `kernel-sctp` (enables `--sctp-backend kernel`; the Docker build
 | `AMF_RESTART_COUNTER` | TS 23.007 restart counter sent on N26 (u8, default `0` = not available). |
 | `AUSF_SBI_ADDR` / `AUSF_SBI_PORT`, `UDM_SBI_ADDR` / `UDM_SBI_PORT`, `NSSF_SBI_ADDR` / `NSSF_SBI_PORT` | Fallback AUSF, UDM and NSSF when none is discoverable via the NRF. Port default `7777`. Not used with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`: the SCP then finds them ([Discovery by the SCP](overview.md#discovery-by-the-scp)). The same for `PCF_SBI_ADDR` / `PCF_SBI_PORT` and `SMF_SBI_ADDR` / `SMF_SBI_PORT` when a UE registers or asks for a PDU session. |
 | `AMF_PEER_SBI_ADDR` / `AMF_PEER_SBI_PORT` | Fallback peer AMF (UE context transfer by 5G-GUTI) when the NRF cannot discover one. Port default `7777`. |
+| `AMF_UNSAFE_ACCEPT_ANY_AMF` | **Unsafe, for test networks only.** `1`/`true`/`yes`/`on`: take a registration with the keys of the UE from whoever sends it. Off by default; the AMF warns of it at the start. In the `production` profile the start fails when it is set. See [Registration with AMF re-allocation](#registration-with-amf-re-allocation-3274). |
 | `LMF_SBI_ADDR` / `LMF_SBI_PORT` | Fallback LMF when none is discoverable via the NRF. |
 | `NWDAF_SBI_ADDR` / `NWDAF_SBI_PORT` | Fallback NWDAF for `paging.strategy: nwdaf-mobility` when none serving `nnwdaf-analyticsinfo` is discoverable via the NRF (logged when used). Port default `7777`. |
 | `UCMF_SBI_ADDR` / `UCMF_SBI_PORT` | Fallback UCMF for RACS (UE Radio Capability ID resolution) when none is discoverable via the NRF. Port default `7777`. |
@@ -256,7 +260,7 @@ TS 23.502 §4.2.11.2 leaves the AMF's behaviour toward an NSACF that does not an
     - neither the predicted cell nor the last known one is owned by a connected gNB in the area;
     - the answer arrives after the first PAGING. A late answer is not used for that page.
   - **RAN sharing.** A cell whose NCGI carries a broadcast PLMN other than the Global gNB ID's PLMN matches no gNB, so it falls back as above.
-  - **Observability.** `amf_paging_nwdaf_hints_total{outcome}`, with outcome `predicted`, `no_prediction`, `error`, `timeout`, `cap_full` or `late`, is exported only under this strategy. The info lines `NWDAF UE mobility: ue=<supi> predicted=(<plmn>, 0x<nci>) confidence=<n>%` and `... <role> cell 0x.. is served by gNB 0x..` show the prediction and the gNBs it mapped to.
+  - **Observability.** `amf_paging_nwdaf_hints_total{outcome}`, with outcome `predicted`, `no_prediction`, `error`, `timeout`, `cap_full` or `late`, is exported only under this strategy. The info lines `NWDAF UE mobility: ue=ue-<8 hex digits> predicted=(<plmn>, 0x<nci>) confidence=<n>%` and `... <role> cell 0x.. is served by gNB 0x..` show the prediction and the gNBs it mapped to.
   - Assistance Data for Recommended Cells is not sent. Paging Attempt Information is sent; see [Paging Attempt Information](#paging-attempt-information).
 
 The paging log line keeps its prefix in every mode:
@@ -310,6 +314,52 @@ When a gNB asks for a handover to a gNB that is not connected to this AMF, the A
 - **Meanwhile.** An N1N2MessageTransfer and an EBI assignment for the UE get `409` with `TEMPORARY_REJECT_HANDOVER_ONGOING`.
 - **After the HANDOVER COMMAND.** The UE gets no NAS message from this AMF. A deregistration, a configuration update, a message of an SMF or LMF, and the answer to a late message of the UE wait. They are sent when the UE stays, and dropped when it has arrived at the other AMF.
 - **The end.** The other AMF says that the UE has arrived. It has to be the one that got the UE, by its certificate or its access token. This AMF drops the UE, releases the PDU sessions that did not go along, and releases the UE at the gNB after the time in `AMF_HANDOVER_SOURCE_HOLD_MS`. When nothing is heard for 25 s, or the gNB cancels the handover, the other AMF is told to release the UE.
+
+## Registration with AMF re-allocation (#3274)
+
+A UE can ask for a subscribed slice that this AMF does not serve. The AMF asks the NSSF, which can name other AMFs. When one of them serves all slices that the NSSF allows, the registration goes on there (TS 23.502 §4.2.2.2.3 step 7 (A)). `inter_amf_handover: false` turns this off in both directions.
+
+- **Which AMF.** One of `candidateAmfList`, else one of the AMF Set in `targetAmfSet`. The NRF has to have its profile: registered, of a PLMN in `guami`, with the tracking area of the UE and the slices, and with a default notification subscription for `N1_MESSAGES` of the class `5GMM`. An AMF of an earlier release has no such subscription.
+- **What this AMF tells the NRF.** The slices of `plmn_support` as `perPlmnSnssaiList`, the areas of `tai`, and the subscription. The subscription is there only when the AMF can tell who sends a registration: in the `production` profile with an NRF.
+- **What it gets.** An N1MessageNotify with the complete REGISTRATION REQUEST, the UE context with the K_AMF, the answer of the NSSF, and the context of the old AMF when there was one. It goes directly to the AMF, over mutual TLS, never through an SCP. The sender is checked as in a [handover](#handover-between-amfs-2823), before the request is read. Otherwise it is refused with `403`.
+- **The gNB** has to be connected to both AMFs. The first message of the other AMF has the Old AMF IE (TS 38.413 §8.6.2), and a new AMF UE NGAP ID.
+- **When it is not taken.** The other AMF refuses, or cannot be reached, or the TLS handshake with it fails: the registration goes on here with the slices served here.
+- **When there is no answer** within 4 s, or an error `5xx`: the other AMF can have sent something to the UE. This AMF drops the UE and its keys and releases its connection, and the UE has to register again. For 60 s after that this AMF passes no registration to that AMF. Registrations go to another AMF that the NSSF names, or go on here. The pause ends earlier when that AMF answers a registration that was on its way already.
+
+A registration stays here without a question to other AMFs:
+
+- when the UE is registered here already, or its SUPI is;
+- when the UE did not give its PEI in the SECURITY MODE COMPLETE;
+- for an emergency registration, a periodic update, a UE without integrity protection, in an SNPN, or with reduced capability (RedCap).
+
+A registration that came from another AMF is not passed on again. The rerouting through the gNB (step 7 (B)) is not supported.
+
+The `dev` profile has no mutual TLS, so no registration is taken from others. For a test of it set `AMF_UNSAFE_ACCEPT_ANY_AMF=1` at the other AMF, with `sbi.oauth2.require` off. Then anyone who reaches the SBI can give it a UE with keys of their choice.
+
+## Restoration at the UDM
+
+When a UDR has lost data, the UDM tells the AMF which UEs may be affected (TS 23.527 §6.7.2, #3567). The AMF then gives the UDM the registrations and the SDM subscriptions of these UEs again. **Update the UDM before the AMF:** an older UDM ignores that a registration is a restoration.
+
+| Key of `amf.udm_restoration` | Default | Meaning |
+|-----|---------|---------|
+| `at_once` | `8` | Requests that wait for their answer at the same time, 1 to 1000. |
+| `per_second` | `50` | UEs started each second, 0.1 to 100000. |
+| `per_second_at_most` | `500` | The same when the UDM names a time by which all has to be done. The AMF is then as fast as it needs to be, up to this. If it cannot be done in time, it logs one warning. `at_once` rises in the same proportion. |
+| `starts_within_secs` | `10` | The run starts at a random time within this, so that not all AMFs start together. A single UE does not wait. |
+
+**The defaults are not measured.** 50 UEs a second take over half an hour for 100000 UEs. Raise them when the UDM and the UDR have room for it. New registrations do not wait for the run.
+
+- **Alarm on `amf_udm_restoration_waiting_ues`.** It is the number of UEs that the UDM may not know. A call or a message for an idle one of them can fail. It has to go down after a data loss. If it stays, a UDM or its UDR does not answer, or no UDM serves these UEs. The AMF waits without an end.
+- **Each UDM has its own pause.** After `429`, `502`, `503`, `504` or no answer the AMF sends nothing to this UDM for a second, then for twice as long each time, up to a minute, or for as long as `Retry-After` says. Then one UE shows whether the UDM answers again, each time another one. The UEs of the other UDMs are restored at the normal pace meanwhile. A UE goes to another UDM of its group as soon as the NRF lists one that answers.
+- **UEs for which no UDM is found** wait in a list of their own and hold up nobody. One of them looks again after the same pauses, and the others follow when it finds a UDM. With several such groups it can take many of these pauses until it is the turn of a UE whose group has a UDM again.
+- **With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` there is one pause for all UEs**, as the SCP does not say which UDM did not answer. While one UDM group is down, each of its UEs can stop the restoration of all the others for a second or more. With many such UEs the restoration takes hours, and ends when the group is back.
+- The log has a warning when a pause starts, at most one a minute, and one line when all the UDMs answer again.
+- `amf_udm_restoration_ues_total{result}` counts the UEs that wait no longer: `restored`, `registered_elsewhere` and `given_up`. A UE is given up after five answers that are about this UE, such as `USER_NOT_FOUND`. Another failure counts only when the same UDM answers for other UEs in the meantime.
+- **A UE that is registered elsewhere** has a later registration at another AMF, says the UDM. The UE is not released here, as the UDM may have lost what it needs to know that. The AMF registers it as soon as it is active here.
+- **Which UEs are affected:** all identifiers of the notification apply together. The AMF compares the SUPI, the GPSI, the home PLMN, and the subscribed slices and DNNs. It does not know the Reset-ID and the UDM group of a UE, and has no data for any UE, so with `resetIds`, `udmGroupId` or `anyUeInd` each UE matches; the log says so. A registration that was made before `lastReplicationTime` or after `recoveryTime` is not affected. This needs clocks that agree.
+- **A UE that is being handed over to another AMF** waits from the HANDOVER COMMAND on. When it has arrived there, it is not restored here.
+- The UEs that wait are not stored. After a restart the AMF registers each UE with its first message.
+- The AMF is notified at `/namf-callback/v1/data-restoration-notify/{token}`, which is in its NRF profile. Without an access token it takes the notification only from a UDM, by its client certificate and the NRF.
 
 ## Mobility restrictions
 
@@ -397,8 +447,8 @@ amfd reads the shared `demo:` block at the root of its config file (nextgsim#458
 
 | Key | Cargo feature | Modes | Effect |
 |---|---|---|---|
-| `d440a-ai-paging` (nextgsim#462) | `demo-d440a-ai-paging` | `page-all`, `last-served`, `ct`, `lsq`, `onnx` (the gNB's modes, so one block names the arm in every NF) | Every mode forces the effective strategy to `recommended-first` and supersedes `paging.strategy`; amfd logs `[demo:d440a-ai-paging] Paging strategy: ...` at startup. The prediction is the gNB's: amfd follows the RAN's recommendation, and under `page-all` the gNB sends none, so the area is paged from attempt 1. Adds `[demo:d440a-ai-paging] Paging sent to N/M ue=<supi> scope=<recommended\|registration-area> targets=[gNB 0x..] attempt K` and `... page answered ue=<supi> via gNB 0x.. attempt K` lines, and `amf_paging_attempts_total{scope}`. It cannot run beside `d440c-nwdaf-paging`: both at once fail startup (`PagingDemoConflict`). |
-| `d440c-nwdaf-paging` (nextgsim#464) | `demo-d440c-nwdaf-paging` | `nwdaf-mobility`, `registration-area` | The mode sets the effective paging strategy and supersedes `paging.strategy`; amfd logs `[demo:d440c-nwdaf-paging] Paging strategy: ...` at startup. Adds `[demo:d440c-nwdaf-paging] Paging sent to N/M ue=<supi> scope=<scope> targets=[gNB 0x..] attempt K` and `... page answered ue=<supi> via gNB 0x.. attempt K` lines. On an NWDAF-steered first attempt, the PAGING carries the last known cell (as visited) and then the predicted cell as Assistance Data for Recommended Cells. When the AMF knows no last cell, the list holds only the predicted cell: a non-visited cell with no visited cell before it, which §9.3.1.71 does not describe. This is **non-normative**: TS 38.413 §9.3.1.71 makes that IE transparent to the 5GC. `ran-recommendation` is not accepted yet (`UnknownMode`). |
+| `d440a-ai-paging` (nextgsim#462) | `demo-d440a-ai-paging` | `page-all`, `last-served`, `ct`, `lsq`, `onnx` (the gNB's modes, so one block names the arm in every NF) | Every mode forces the effective strategy to `recommended-first` and supersedes `paging.strategy`; amfd logs `[demo:d440a-ai-paging] Paging strategy: ...` at startup. The prediction is the gNB's: amfd follows the RAN's recommendation, and under `page-all` the gNB sends none, so the area is paged from attempt 1. Adds `[demo:d440a-ai-paging] Paging sent to N/M ue=ue-<8 hex digits> scope=<recommended\|registration-area> targets=[gNB 0x..] attempt K` and `... page answered ue=ue-<8 hex digits> via gNB 0x.. attempt K` lines, and `amf_paging_attempts_total{scope}`. It cannot run beside `d440c-nwdaf-paging`: both at once fail startup (`PagingDemoConflict`). |
+| `d440c-nwdaf-paging` (nextgsim#464) | `demo-d440c-nwdaf-paging` | `nwdaf-mobility`, `registration-area` | The mode sets the effective paging strategy and supersedes `paging.strategy`; amfd logs `[demo:d440c-nwdaf-paging] Paging strategy: ...` at startup. Adds `[demo:d440c-nwdaf-paging] Paging sent to N/M ue=ue-<8 hex digits> scope=<scope> targets=[gNB 0x..] attempt K` and `... page answered ue=ue-<8 hex digits> via gNB 0x.. attempt K` lines. On an NWDAF-steered first attempt, the PAGING carries the last known cell (as visited) and then the predicted cell as Assistance Data for Recommended Cells. When the AMF knows no last cell, the list holds only the predicted cell: a non-visited cell with no visited cell before it, which §9.3.1.71 does not describe. This is **non-normative**: TS 38.413 §9.3.1.71 makes that IE transparent to the 5GC. `ran-recommendation` is not accepted yet (`UnknownMode`). |
 
 When a demo is active, amfd logs `WARN DEMO MODE ACTIVE: <key>=<mode>` and exports `nextg_demo_enabled{demo,mode} 1` on `/metrics`. The demo switches only by config plus restart.
 

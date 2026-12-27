@@ -44,8 +44,10 @@ fn tell_broadcast(session: &MbsSession, service_area: bool, qos_flows: bool) {
         // It sees to it: see `create_on_amf`.
         return;
     }
-    if !update_contexts(session.id, service_area, qos_flows) {
-        // It had no service area so far, or no AMF was there.
+    let found = update_contexts(session.id, service_area, qos_flows);
+    if service_area || !found {
+        // The new area can be that of more AMFs (#3117). Or it had no service area so far, or
+        // no AMF was there.
         spawn_detached(crate::create_on_amf(session.id));
     }
 }

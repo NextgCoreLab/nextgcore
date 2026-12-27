@@ -86,6 +86,7 @@ use crate::context::{
 use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Bson, DateTime, Document};
 use nextgcore_dbi::mongodb::options::{FindOneOptions, ReplaceOptions};
 use nextgcore_dbi::{Collection, DbiError, Store};
+use nextgcore_sbi::log_redact::log_ue;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -224,6 +225,11 @@ pub struct StoredUeContext {
     /// The GUAMI of that registration. Absent in a record written before it was stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uecm_guami: Option<crate::context::UecmGuami>,
+    /// `UdmSynchronization::at` of that registration (#3567). Absent in a record written
+    /// before it was stored. `outdated` is not stored: a restored UE is registered with its
+    /// first message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udm_synchronized: Option<i64>,
     /// The key the UE's `smContextStatusUri` tokens derive from (#1518). Absent in
     /// a record written before #1518.
     #[serde(default)]
@@ -889,6 +895,7 @@ impl NgapServer {
             assigned_ebis: ue.assigned_ebis.clone(),
             uecm_dereg_token: ue.uecm_dereg_token.clone(),
             uecm_guami: ue.uecm_guami.clone(),
+            udm_synchronized: ue.udm_synchronization.at,
             sm_context_status_key: ue.sm_context_status_key.clone(),
             // #1518: a context restored from before #1518 keeps its marker through
             // every rewrite until it is moved to tokened URIs (#1625 review m-1).
@@ -1070,7 +1077,7 @@ impl NgapServer {
                 log::info!(
                     "Stored UE context of {} not restored (version {}, another AMF instance: \
                      {}, GUTI served: {serves}, already held: {already})",
-                    rec.supi,
+                    log_ue(&rec.supi),
                     rec.version,
                     rec.amf_instance_id != instance
                 );
@@ -1093,7 +1100,7 @@ impl NgapServer {
             self.point_smfs_at_self(id);
             log::info!(
                 "UE context of {} restored as UE {id}: {} PDU session(s), CM-{} when stored",
-                rec.supi,
+                log_ue(&rec.supi),
                 rec.sessions.len(),
                 if rec.cm_connected {
                     "CONNECTED"
@@ -1146,7 +1153,7 @@ impl NgapServer {
         let Some(state) = restored_ue(id, rec) else {
             log::warn!(
                 "Stored UE context of {} has malformed keys; not restored",
-                rec.supi
+                log_ue(&rec.supi)
             );
             return None;
         };
@@ -1292,6 +1299,10 @@ fn restored_ue(amf_ue_ngap_id: u64, rec: &StoredUeContext) -> Option<UeNasContex
     ue.assigned_ebis = rec.assigned_ebis.clone();
     ue.uecm_dereg_token = rec.uecm_dereg_token.clone();
     ue.uecm_guami = rec.uecm_guami.clone();
+    ue.udm_synchronization = crate::context::UdmSynchronization {
+        at: rec.udm_synchronized,
+        outdated: false,
+    };
     ue.sdm_notify_token = rec.sdm_notify_token.clone();
     ue.am_data = rec.am_data.clone();
     ue.smf_select_data = rec.smf_select_data.clone();

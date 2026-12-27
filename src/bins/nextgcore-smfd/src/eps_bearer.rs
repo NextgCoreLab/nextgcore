@@ -424,6 +424,7 @@ fn downlink_rules(
             destination_interface: Some(0), // Access: toward the SGW-U
             outer_header_creation: Some((ohc, bearer.sgw_s5u_teid, v4, v6)),
             network_instance: None,
+            proxying: 0,
         },
         crate::n4_build::PdrParams {
             pdr_id: dl,

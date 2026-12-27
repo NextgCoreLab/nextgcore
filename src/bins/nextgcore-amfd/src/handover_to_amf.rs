@@ -82,12 +82,31 @@ impl HandoverAway {
         self.arrived = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn of_a_test(commanded: bool, arrived: bool) -> Self {
+        Self {
+            amf: "other-amf".to_string(),
+            token: "token".to_string(),
+            commanded,
+            arrived,
+        }
+    }
+
     pub(crate) fn to(amf: &TargetAmf) -> Self {
         Self {
             amf: amf.nf_instance_id.clone(),
             token: crate::sbi_path::new_callback_token(),
             commanded: false,
             arrived: false,
+        }
+    }
+
+    /// A registration that goes on at `amf` ([`super::amf_reallocation`]). It can be there from
+    /// the first octet on, so no NAS message is sent to the UE from here any more.
+    pub(crate) fn with_registration(amf: &TargetAmf) -> Self {
+        Self {
+            commanded: true,
+            ..Self::to(amf)
         }
     }
 }
@@ -128,15 +147,10 @@ impl Offer {
         if !list.is_empty() {
             ue_context["eventSubscriptionList"] = json!(list);
         }
-        ue_context["seafData"] = json!({
-            "ngKsi": {
-                "tsc": if ue.nas_tsc == 0 { "NATIVE" } else { "MAPPED" },
-                "ksi": ue.nas_ksi,
-            },
-            "keyAmf": { "keyType": "KAMF", "keyVal": hexadecimal(&ue.kamf) },
-            "nh": hexadecimal(&ue.nh),
-            "ncc": ue.nhcc,
-        });
+        let mut seaf_data = seaf_data_json(ue);
+        seaf_data["nh"] = json!(hexadecimal(&ue.nh));
+        seaf_data["ncc"] = json!(ue.nhcc);
+        ue_context["seafData"] = seaf_data;
 
         let mut parts: Vec<SbiPart> = Vec::new();
         let mut content = |kind: &str, id: String, data: &[u8]| {
@@ -207,6 +221,24 @@ fn path_of(supi: &str, what: &str) -> String {
     format!("/namf-comm/v1/ue-contexts/{supi}{what}")
 }
 
+/// The `SeafData` of `ue` without a next hop (TS 29.518 §6.1.6.2.49).
+pub(super) fn seaf_data_json(ue: &AmfUe) -> Value {
+    json!({
+        "ngKsi": {
+            "tsc": if ue.nas_tsc == 0 { "NATIVE" } else { "MAPPED" },
+            "ksi": ue.nas_ksi,
+        },
+        "keyAmf": { "keyType": "KAMF", "keyVal": hexadecimal(&ue.kamf) },
+    })
+}
+
+/// Whether the request that failed with `e` never left this AMF: [`TargetAmf`] uses no SCP, and a
+/// TLS error is one of the configuration or of the handshake.
+pub(super) fn is_not_sent(e: &SbiError) -> bool {
+    use SbiError::{ConnectionError, TlsError, UnexpectedPeer};
+    matches!(e, UnexpectedPeer(_) | ConnectionError(_) | TlsError(_))
+}
+
 fn hexadecimal(key: &[u8]) -> String {
     key.iter().map(|octet| format!("{octet:02x}")).collect()
 }
@@ -216,6 +248,12 @@ impl TargetAmf {
     /// another one. The server has to prove by its certificate to be the instance that the NRF
     /// names. The `dev` profile has no TLS to do that with.
     fn client(&self, wait: std::time::Duration) -> SbiClient {
+        crate::attach_oauth2(self.client_without_token(wait), NfType::Amf)
+    }
+
+    /// [`Self::client`] for a callback, for which the NRF issues no access token (TS 33.501
+    /// §13.4.1).
+    pub(super) fn client_without_token(&self, wait: std::time::Duration) -> SbiClient {
         let profile = SbiProfile::resolve();
         let limit = crate::sbi_path::max_response_body_for(NfType::Amf);
         let config = sbi_client_config_for_profile(&self.host, self.port, profile)
@@ -223,7 +261,6 @@ impl TargetAmf {
             .with_request_timeout(wait)
             .with_max_response_body(limit);
         let client = SbiClient::new(config).without_redirects();
-        let client = crate::attach_oauth2(client, NfType::Amf);
         if profile == SbiProfile::Dev {
             return client;
         }
@@ -244,9 +281,7 @@ impl TargetAmf {
         let answer = tokio::time::timeout(wait, client.send_request(request)).await;
         let response = match answer {
             Err(_) => return Err(NotPrepared::Unknown("it does not answer".into())),
-            Ok(Err(e @ (SbiError::UnexpectedPeer(_) | SbiError::ConnectionError(_)))) => {
-                return Err(NotPrepared::NotSent(e.to_string()))
-            }
+            Ok(Err(e)) if is_not_sent(&e) => return Err(NotPrepared::NotSent(e.to_string())),
             Ok(Err(e)) => return Err(NotPrepared::Unknown(e.to_string())),
             Ok(Ok(response)) => response,
         };

@@ -19,6 +19,7 @@ pub mod pfcp_type {
     pub const ASSOCIATION_UPDATE_RESPONSE: u8 = 8;
     pub const ASSOCIATION_RELEASE_REQUEST: u8 = 9;
     pub const ASSOCIATION_RELEASE_RESPONSE: u8 = 10;
+    pub const VERSION_NOT_SUPPORTED_RESPONSE: u8 = 11;
     pub const SESSION_ESTABLISHMENT_REQUEST: u8 = 50;
     pub const SESSION_ESTABLISHMENT_RESPONSE: u8 = 51;
     pub const SESSION_MODIFICATION_REQUEST: u8 = 52;
@@ -210,6 +211,10 @@ pub mod pfcp_ie {
     pub const PFCPSMREQ_FLAGS: u16 = 49;
     /// Transport Level Marking (TS 29.244 §8.2.12)
     pub const TRANSPORT_LEVEL_MARKING: u16 = 30;
+    /// Application ID (TS 29.244 §8.2.6), #3554.
+    pub const APPLICATION_ID: u16 = 24;
+    /// Proxying (TS 29.244 §8.2.97), #3554.
+    pub const PROXYING: u16 = 137;
     /// Downlink Data Notification Delay (TS 29.244 8.2.28)
     pub const DOWNLINK_DATA_NOTIFICATION_DELAY: u16 = 46;
     /// Update BAR within Session Modification Request (TS 29.244 7.5.4.11)
@@ -1428,14 +1433,13 @@ pub fn parse_create_pdr(data: &[u8]) -> Result<ParsedCreatePdr, &'static str> {
 
     // Precedence (mandatory, §8.2.11: Unsigned32). A shorter one is refused
     // (§7.6.8), not read as precedence 0, the highest (#1616).
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::PRECEDENCE) {
-        pdr.precedence = be_u32(ie, "Precedence shorter than 4 octets")?;
-    }
+    // Nor is one that is not there (#2755).
+    let ie = ParsedIe::find_ie(&ies, pfcp_ie::PRECEDENCE).ok_or("Precedence missing")?;
+    pdr.precedence = be_u32(ie, "Precedence shorter than 4 octets")?;
 
-    // PDI (mandatory)
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::PDI) {
-        pdr.pdi = parse_pdi(&ie.value)?;
-    }
+    // PDI (mandatory). Without one the PDR would match every packet (#2755).
+    let ie = ParsedIe::find_ie(&ies, pfcp_ie::PDI).ok_or("PDI missing")?;
+    pdr.pdi = parse_pdi(&ie.value)?;
 
     // Outer Header Removal
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::OUTER_HEADER_REMOVAL) {
@@ -1609,20 +1613,22 @@ pub struct ParsedPdi {
     /// #3509: ETHI of the Ethernet PDU Session Information (§8.2.103): all downlink frames for
     /// the session.
     pub ethernet_session: bool,
+    /// #3554: it is for Neighbour Solicitations alone, by the Application ID
+    /// [`crate::ethernet::SOLICITATIONS`].
+    pub solicitations: bool,
 }
 
 /// Parse PDI IE
-fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
+pub(crate) fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
     let ies = ParsedIe::parse_all(data);
     let mut pdi = ParsedPdi::default();
 
-    // Source Interface (mandatory)
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::SOURCE_INTERFACE) {
-        if !ie.value.is_empty() {
-            // Bits 5 to 8 are spare (§8.2.2).
-            pdi.source_interface = ie.value[0] & 0x0F;
-        }
-    }
+    // Source Interface (mandatory), not read as Access when it is absent or empty (#2755).
+    let ie =
+        ParsedIe::find_ie(&ies, pfcp_ie::SOURCE_INTERFACE).ok_or("Source Interface missing")?;
+    let interface = ie.value.first().ok_or("Source Interface empty")?;
+    // Bits 5 to 8 are spare (§8.2.2).
+    pdi.source_interface = interface & 0x0F;
 
     // #2208: Source Interface Type (3GPP Interface Type, §8.2.118).
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::TGPP_INTERFACE_TYPE) {
@@ -1665,6 +1671,8 @@ fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
         .collect::<Result<_, _>>()?;
     pdi.ethernet_session = ParsedIe::find_ie(&ies, pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION)
         .is_some_and(|ie| ie.value.first().is_some_and(|v| v & 1 != 0));
+    pdi.solicitations = ParsedIe::find_ie(&ies, pfcp_ie::APPLICATION_ID)
+        .is_some_and(|ie| ie.value == crate::ethernet::SOLICITATIONS.as_bytes());
 
     Ok(pdi)
 }
@@ -1751,11 +1759,12 @@ pub fn parse_create_far(data: &[u8]) -> Result<ParsedCreateFar, &'static str> {
     // codec reads it into the FAR_ACTION_* numbering (octet 5 in the low byte).
     // #1008: this read the two octets big-endian, which swapped them, the mirror of
     // smfd's encoder; a conformant SMF's FORW (`02 00`) read as EDRT.
-    if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::APPLY_ACTION) {
-        if !ie.value.is_empty() {
-            far.apply_action = nextgcore_pfcp::types::ApplyAction::decode_ie(&ie.value).encode();
-        }
+    // #2755: absent or empty it is refused; it was read as no action, which drops.
+    let ie = ParsedIe::find_ie(&ies, pfcp_ie::APPLY_ACTION).ok_or("Apply Action missing")?;
+    if ie.value.is_empty() {
+        return Err("Apply Action empty");
     }
+    far.apply_action = nextgcore_pfcp::types::ApplyAction::decode_ie(&ie.value).encode();
 
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::FORWARDING_PARAMETERS) {
         far.forwarding_parameters = Some(parse_forwarding_parameters(&ie.value)?);
@@ -1788,6 +1797,21 @@ pub struct ParsedForwardingParameters {
     pub outer_header_creation: Option<ParsedOuterHeaderCreation>,
     /// The DSCP of the Transport Level Marking (#2757, §8.2.12).
     pub dscp: Option<u8>,
+    /// The flags of the Proxying IE (#3554, §8.2.97).
+    pub proxying: Option<u8>,
+}
+
+/// The flags of the Proxying IE (TS 29.244 §8.2.97).
+pub mod proxying {
+    pub const ARP: u8 = 0x01;
+    pub const INS: u8 = 0x02;
+}
+
+fn proxying_of(ies: &[ParsedIe]) -> Option<u8> {
+    ParsedIe::find_ie(ies, pfcp_ie::PROXYING)?
+        .value
+        .first()
+        .copied()
 }
 
 /// The DSCP of a Transport Level Marking IE (TS 29.244 §8.2.12): the ToS or Traffic
@@ -1824,6 +1848,7 @@ fn parse_forwarding_parameters(data: &[u8]) -> Result<ParsedForwardingParameters
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::TRANSPORT_LEVEL_MARKING) {
         fp.dscp = Some(parse_transport_level_marking(&ie.value)?);
     }
+    fp.proxying = proxying_of(&ies);
 
     Ok(fp)
 }
@@ -1835,6 +1860,8 @@ pub struct ParsedUpdateFar {
     pub far_id: u32,
     pub apply_action: Option<u16>,
     pub destination_interface: Option<u8>,
+    /// The flags of the Proxying IE (#3554, §8.2.97).
+    pub proxying: Option<u8>,
     pub network_instance: Option<String>,
     /// `Some(None)`: removed (null length).
     pub outer_header_creation: Option<Option<ParsedOuterHeaderCreation>>,
@@ -1887,6 +1914,7 @@ pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
                 Some(parse_transport_level_marking(&ie.value)?)
             });
         }
+        far.proxying = proxying_of(&fp);
         far.send_end_marker = ParsedIe::find_ie(&fp, pfcp_ie::PFCPSMREQ_FLAGS)
             .and_then(|ie| ie.value.first())
             .is_some_and(|flags| flags & pfcpsmreq_flags::SNDEM != 0);

@@ -13,8 +13,10 @@
 //! retained far more widely than the NF that holds the token.
 
 /// Path segments whose NEXT segment is a callback token.
-pub const CALLBACK_TOKEN_SEGMENTS: [&str; 33] = [
+pub const CALLBACK_TOKEN_SEGMENTS: [&str; 34] = [
     "nf-status-notify",
+    // amfd's DATA_RESTORATION_NOTIFICATION callbackUri (#3567).
+    "data-restoration-notify",
     "dereg-notify",
     "amf-location-notify",
     "amf-ues-in-area-notify",
@@ -299,6 +301,17 @@ pub fn redact_last_segment(uri: &str) -> String {
     }
 }
 
+/// The name of a UE for a log line at info level or above (#2656): the same for one
+/// identity (SUPI, SUCI, GPSI or PEI) in all lines of one run of the NF, and it says
+/// nothing of the identity. The key is random and not kept, so nobody can try the
+/// SUPIs one after the other. An NF that uses it logs at debug level which identity a
+/// name stands for.
+pub fn log_ue<S: AsRef<str> + ?Sized>(ue: &S) -> String {
+    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    let name = std::hash::BuildHasher::hash_one(KEY.get_or_init(Default::default), ue.as_ref());
+    format!("ue-{:08x}", name as u32)
+}
+
 /// What a callback URI that cannot be read as `http(s)://authority/...` is
 /// named as: no part of it.
 pub const UNPARSEABLE: &str = "<unparseable callback URI>";
@@ -433,6 +446,23 @@ impl std::fmt::Display for SendFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2656: one name for one identity, with nothing of the identity in it.
+    #[test]
+    fn the_name_of_a_ue_is_stable_and_names_nobody_2656() {
+        for id in [
+            "imsi-001010000002656",
+            "suci-0-001-01-0-0-0-0000002656",
+            "msisdn-491710002656",
+            "",
+        ] {
+            let name = log_ue(id);
+            assert_eq!(name, log_ue(&id.to_string()));
+            assert_ne!(name, log_ue(&format!("{id}7")));
+            let digits = name.strip_prefix("ue-").expect("the prefix");
+            assert!(digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
 
     /// Segments and query keys are compared in lower case, so an entry with a capital
     /// letter would match nothing and its token or identity would be logged.

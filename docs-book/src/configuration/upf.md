@@ -82,7 +82,8 @@ Defaults below are the real clap `default_value`s from the source.
 | `--gtpu-addr6` | IPv6 | unset | IPv6 N3 GTP-U address. When set, a second GTP-U socket is bound on it (same port), and N3 runs over IPv6 in both directions. Downlink to an IPv6 gNB uses it. A local F-TEID the SMF asks for with CH+V6 carries this address. An Error Indication for a G-PDU that arrived over IPv6 names it as the GTP-U Peer Address. Outer DSCP is marked through IPV6_TCLASS. The address is advertised, so it must be a unicast address of this host: `::` and multicast addresses are refused at startup. Unset: downlink to an IPv6 gNB is dropped and counted, and a PDR asking for CH+V6 alone is refused with Rule creation/modification failure (CH+V4+V6 gets the IPv4 address). |
 | `--tun-ifname` | string | `ogstun` | TUN interface name for the user-plane subnet. |
 | `--tun-ip` | IPv4 | `10.45.0.1` | TUN interface IP address (UE subnet gateway). |
-| `--tun-prefix` | u8 | `16` | TUN interface prefix length. |
+| `--tun-prefix` | u8 | `16` | TUN interface prefix length, 0 to 32. The N6 NAT is for the subnet that it gives with `--tun-ip`, such as 10.45.3.0/24 for 10.45.3.1 and 24 (#2767). |
+| `--ue-ipv6-subnets` | list | empty | IPv6 subnets of the UEs, comma-separated, such as `2001:db8:45::/48`: those that the SMF has in `smf.session`. The UPF routes them to its TUN device at its start; if that fails, for example in a kernel without IPv6, it logs a warning and goes on (#3539). `UPF_UE_IPV6_SUBNETS` when the flag is not given. |
 | `--max-sessions` | usize | `1024` | Maximum number of PFCP sessions: the reported load (LCI, NRF `load`) is the session count as a percentage of it, and `0` means no ceiling (the load is then the raw session count). `UPF_MAX_SESSIONS` when the flag is not given (nextgsim#476: a wrapper that execs a fixed command line, like the kind data-plane one, can still set it); a value that is not a non-negative integer refuses startup. |
 | `--workers` | 1 to 64 | `1` | How many tasks forward packets (#2766). Not given: `UPF_WORKERS`, else 1. The uplink packets of one tunnel, and the downlink packets of one session, are always forwarded by the same one, in order, so one UE does not get faster with more. More than the CPUs the process may use does not help. Up to 2 MiB of packets wait for each worker and direction, 256 bytes counted for each packet beside its length, so `N` workers take at most `N` x 4 MiB: 4 MiB with the default. Beyond it a packet is dropped, as `queue_full` in `upf_dataplane_dropped_packets_by_reason_total`; packets for the other workers and GTP-U Echo and Error Indication messages do not wait behind it. |
 | `--no-dataplane` | bool | `false` | Disable the TUN data plane; control-plane-only mode (no user traffic forwarding). |
@@ -120,7 +121,7 @@ Defaults below are the real clap `default_value`s from the source.
 - **Buffered downlink packets** (TS 29.244 §5.2.3.1): a session holds the number of packets its BAR suggests, else 512, within the limits above for all sessions. The first packet of each QoS flow of a FAR with BUFF and NOCP raises a Downlink Data Report (#2750). One that the SMF does not answer, or refuses for a reason that may pass, is raised again while the packets wait: after 2 s, doubled up to 60 s (#2749). After each Session Modification a buffered packet is handled by the FAR of its own PDR as it is then: sent with that flow's QFI and marking and counted by its URRs, kept, or dropped (#2748).
 - **A failed task ends the UPF:** when the data plane, the PFCP server, the session event, the report, the downlink buffer or the URR check task ends while no shutdown was requested, the UPF logs the reason, deregisters from the NRF, shuts down and exits with a failure code, so that its supervisor restarts it (#3142).
 - **Rules that cannot be applied:** a PDR, FAR or URR with an IE that this UPF does not implement and that changes which packets match, or what happens to them (Application ID, Ethernet Packet Filter without `--ethernet-tap`, Framed-Route, Activate Predefined Rules, Redirect Information, Duplicating Parameters, FAR ID for Quota Action and others), is refused with Rule creation/modification failure, naming the rule (#2756). So is a PDR without a local F-TEID in a session without a UE IP address (#2759). Other IEs that are not read, for statistics or reports, are logged once.
-- **Sessions without a UE IP address** (an I-UPF's, a data forwarding tunnel, an MB-SMF's N4mb session) are found by their F-TEIDs. An Access PDR whose FAR forwards to Access is a relay: its G-PDUs go to the tunnel of the FAR, under its QERs and URRs (#2759).
+- **Sessions without a UE IP address** (an I-UPF's, a data forwarding tunnel, an MB-SMF's N4mb session) are found by their F-TEIDs. An Access PDR whose FAR forwards to Access is a relay: its G-PDUs go to the tunnel of the FAR, under its QERs and URRs (#2759). Such a tunnel and an I-UPF send on the GTP-U extension headers that are for the end of the tunnel, such as the PDCP SN of a handover (#3624).
 - **The tunnel to the SMF** (N4-u, TS 29.244 §5.3.1, #2668): a FAR with Destination Interface CP-function sends the packets of its PDR to the GTP-U tunnel of its Outer Header Creation, and a PDR with Source Interface CP-function takes what the SMF sends back, on its own F-TEID. It is for the Router and Neighbor Solicitations of a UE, which the SMF answers. Only what a PDR of the SMF names goes there, and of one session at most 20 packets at once and then 10 a second, uplink and downlink together; the others are dropped as `cp_limit` in `upf_dataplane_dropped_packets_by_reason_total`. A PDR with Source Interface CP-function and no local F-TEID, a FAR to the CP-function without a TEID and an address, and a rule for an interface that this UPF does not have (it has Access, Core and CP-function, and as a destination SGi-LAN/N6-LAN, which is N6 like Core) are refused with Rule creation/modification failure, naming the rule.
 - **Source of uplink packets** (TS 23.501 §5.6.1): of a session with a UE address, only packets from its IPv4 address or its IPv6 prefix are forwarded. Others are dropped as `spoofed`, also IPv6 packets of a session with no IPv6 prefix. A link-local or unspecified IPv6 source is taken only toward the SMF or, on N9, the PSA, and else dropped as `ul_link_local`: that is the UE's own traffic on its link, such as multicast listener reports, and no sign of an attack.
 - **Local F-TEIDs:** the UPF chooses a TEID when a PDR asks for one (CH, or a zero TEID). A TEID the SMF names itself is reserved in the same pool, so the UPF never chooses it for another session. A PDR naming a TEID another session holds is refused with Rule creation/modification failure, naming the PDR. PDRs of one session may share a TEID (#1834). The first TEID and the first UP SEID of a run are random, so a restarted UPF does not give a tunnel that a gNB may still hold to another UE (TS 23.527 §4.3.2, #2747).
@@ -128,6 +129,8 @@ Defaults below are the real clap `default_value`s from the source.
 - **Error Indications received:** the session is found by the TEID and the GTP-U Peer Address together, over every tunnel the UPF sends to (N3, N9, a dedicated bearer's, an indirect forwarding tunnel). One that names no such tunnel, or whose IP source is not the peer it names, is ignored and counted as `unmatched_error_indication` in `upf_dataplane_dropped_packets_by_reason_total` (#2744).
 - **Reports that must not be lost:** a user plane path that failed or recovered, and a tunnel that its peer no longer has (an Error Indication), are kept until they are reported to the CP functions, once for each path and tunnel and with the latest state, also when the queue of the other reports is full (#3242). A report that found no room is counted by kind in `upf_dataplane_reports_without_room_total`. A Downlink Data Report among them is raised again, and an exhausted quota is reported by the periodic check.
 - **End Markers received:** where the UPF forwards a tunnel's G-PDUs over GTP-U (as an I-UPF, or on an indirect forwarding tunnel), it sends the End Marker on after them, once for each tunnel (TS 23.501 §5.8.2.9.1, #2745). Otherwise it is ignored.
+- **Messages with a fault:** a PFCP request in which a length does not fit, that of the message or of an IE at any level, is refused with "Invalid length" and nothing of it is applied (#2753). A PFCP message of another version is answered with Version Not Supported Response (#2754). A rule without one of its mandatory IEs, such as a Create PDR without Precedence, PDI or Source Interface or a Create FAR without Apply Action, is refused with that IE named (#2755).
+- **GTP-U extension headers:** the UPF knows the PDU Session Container. A G-PDU or an Echo Request with another one that it must understand (TS 29.281 §5.2.1: type `11xxxxxx`, and `10xxxxxx` and the PDCP PDU Number, `0xC0`, where the tunnel ends) is dropped as `extension_header`, and the sender gets a Supported Extension Headers Notification. A packet whose Length or extension headers do not fit is dropped as `malformed_gtpu` (#2764). A G-PDU with a PDCP PDU Number goes on over N9 and over an indirect forwarding tunnel, for a source gNB sends it in a handover. These notifications and the Version Not Supported Responses are limited to 20 at once and then 10 a second.
 - **Dropped packets** write no log line each: the first drop of a reason is logged at `info`, later ones at `debug` at most once a second for each reason, with addresses only there (#1345, #2762).
 - **EPC role:** the EPC compose runs a dedicated upfd as PGW-U (`docker/rust/configs/epc/pgwu.yaml`, which it does not parse either; the flags in `docker-compose-epc.yml` drive it).
 - **`--nat-exclude` needs a return route.** The DN sees the UE's own address, so it must route the UE subnet (e.g. `10.45.0.0/16`) back via the UPF's N6 address; without that route the replies go nowhere, and a strict reverse-path filter on the DN may drop even the requests. This is the ordinary "UPF without NAT" DN.
@@ -173,15 +176,47 @@ ip link set tap0 master br0
   go to all sessions.
 - A broadcast from N6 also goes to the sessions of idle UEs, where it is buffered. So an ARP
   request or a Neighbor Solicitation of the data network can raise a Downlink Data Report, and
-  with it paging, for every idle UE of the network instance. The UPF does not answer them in the
-  place of the UEs, as TS 23.501 §5.6.10.2 allows (#3554). Keep the broadcast domain small, or
-  filter such frames before the TAP device. `--ethernet-max-floods` limits them, ten times its
+  with it paging, for every idle UE of the network instance. The UPF can answer in the place of
+  the devices, see below. Beside that, keep the broadcast domain small, or filter such frames
+  before the TAP device. `--ethernet-max-floods` limits them, ten times its
   value for N6.
 - The rules of a session come first: only a frame that its PDRs, QERs and FARs let through is
   learned from, and only one that goes somewhere is counted in its URRs.
 - Frames to the addresses 01-80-C2-00-00-00 to -0F (spanning tree, LLDP, IEEE 802.1X) are not
   forwarded, as by any bridge (IEEE 802.1Q §8.6.3).
 - VLAN tags go through as they are. A rule that is to add or to remove one is refused.
+
+**ARP requests and Neighbour Solicitations** (#3554, TS 23.501 §5.6.10.2). When the SMF asks for
+it with the Proxying IE (`arp_proxy` and `nd_proxy` in
+[`smf.ethernet`](./smf.md#ethernet-sessions-smfethernet), both off by default), the UPF answers an
+ARP request, or an IPv6 Neighbour Solicitation, in the place of the device that has the address.
+The request then goes to nobody else, and no idle UE is paged for it.
+
+- This is for requests that a session with the IE sends, and for those that would go to one, from
+  N6 or from another session. A host behind N6 answers a request from N6 itself; such a request
+  still goes to the sessions too.
+- The UPF learns the IPv4 address of a device from its ARP packets: from one that went to all
+  devices, or from the reply to a request that did. It is known for `--ethernet-ageing-secs` after
+  the last ARP packet of the device, and only as long as the MAC address is. For an address that is
+  not known, the request is forwarded as any broadcast.
+- An address is known in the VLAN and the network instance where it was seen.
+- When two devices have the same address, requests for it are forwarded until the older entry is
+  too old. A probe (sender 0.0.0.0) and an announcement (RFC 5227) are always forwarded, so that
+  devices can notice a conflict. So is a request whose sender uses an address that another device
+  has.
+- For IPv6 (RFC 4861) the address of a device is known only from its reply, an advertisement with
+  the Solicited flag, to a solicitation that went to all: no device objects when another one says
+  in some other message that it has its address. Such a message can still make two devices of one.
+  Duplicate Address Detection (source `::`), a solicitation to one device alone, and an
+  advertisement to all nodes are always forwarded. A message without a hop limit of 255, a right
+  checksum and code 0 teaches nothing and gets no answer. The answer repeats the Router flag of the
+  device and has no Override flag, so an answer of the device itself counts more.
+- One session has at most `--ethernet-max-addresses` IPv4 addresses, and four times as many IPv6
+  addresses, because a device has several. N6 has 16384 and 65536.
+- An ARP packet proves nothing about who has an address, here as in any LAN. A UE can say that it
+  has the address of another device. It gets the frames for it only while the other device is not
+  known, and until that one sends an ARP request: then two have the address, as above.
+  The same holds for a Neighbour Solicitation.
 
 **Which addresses a UE may use.**
 
@@ -194,8 +229,11 @@ ip link set tap0 master br0
   changes the UE is then out of reach until its address is too old.
 
 **Metrics.** They are there with Ethernet only, and have no addresses:
-`upf_ethernet_addresses`, `upf_ethernet_address_moves_total` and
-`upf_ethernet_flooded_frames_total`, for each network instance, and these reasons of
+`upf_ethernet_addresses`, `upf_ethernet_address_moves_total`,
+`upf_ethernet_flooded_frames_total`, `upf_ethernet_arp_addresses` and
+`upf_ethernet_nd_addresses` (the IPv4 and IPv6 addresses that are known),
+`upf_ethernet_arp_answers_total` and `upf_ethernet_nd_answers_total`, for each network instance,
+and these reasons of
 `upf_dataplane_dropped_packets_by_reason_total`:
 
 | Reason | The frame |
@@ -228,7 +266,13 @@ VLAN tags.
 functionality of its association (TS 29.244 §8.2.250). A session for a network instance without
 a TAP device is refused with cause 76, Service not supported. Without `--ethernet-tap` all is as
 in earlier releases: MACD is not set, a PDR for Ethernet is refused with cause 73, and MACAR has no
-effect. ARP and Neighbor Discovery proxying are not implemented (#3554).
+effect. The Proxying IE is applied in an Ethernet PDU session (#3554).
+
+No Ethernet Packet Filter can name Neighbour Solicitations, so TS 29.244 §5.13.3 has the SMF name
+them by an Application ID. This UPF knows one, in the PDI of a PDR for Ethernet, alone or with
+Ethernet Packet Filters: `ipv6-neighbour-solicitation`, for the frames with Ethertype 0x86DD, IPv6
+Next Header 58 and ICMPv6 type 135. An SMF of another vendor can use it with a FAR that has the INS
+flag of the Proxying IE. Any other Application ID is refused with cause 73.
 
 ## Parsed-but-inert summary
 
@@ -238,6 +282,6 @@ effect. ARP and Neighbor Discovery proxying are not implemented (#3554).
 | `global.max.*` | Ignored — use `--max-sessions`. |
 | `upf.pfcp.server` | Ignored — use `--pfcp-addr` / `--pfcp-port`. |
 | `upf.gtpu.server` | Ignored — use `--gtpu-addr` / `--gtpu-port`. |
-| `upf.session` | Ignored — use `--tun-ifname` / `--tun-ip` / `--tun-prefix` (single IPv4 subnet only via CLI; the YAML's IPv6 entry has no CLI equivalent). |
+| `upf.session` | Ignored — use `--tun-ifname` / `--tun-ip` / `--tun-prefix` (a single IPv4 subnet) and `--ue-ipv6-subnets`. |
 | `upf.metrics.server` | Not read, and removed from the shipped config (#1312): use `UPF_METRICS_PORT`. |
 | `upf.tls.*` | Ignored. The file's comment names `TLS_ENABLED` / `SBI_SCHEME`, but no code reads them; the UPF serves no SBI listener (it is only an NRF client when `--nrf-uri` is set). |

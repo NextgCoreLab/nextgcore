@@ -186,9 +186,7 @@ impl Settings {
         }
         for supi in &s.best_effort_supis {
             if s.protected_supis.contains(supi) {
-                return Err(format!(
-                    "pcf.congestion_loop: {supi} is both protected and best-effort"
-                ));
+                return Err("pcf.congestion_loop: a SUPI is both protected and best-effort".into());
             }
         }
         Ok(s)

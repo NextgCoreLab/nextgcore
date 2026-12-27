@@ -459,7 +459,7 @@ pub fn unprotect_nas_message(
     //     COUNT is left untouched, so a forged/replayed frame cannot desync it.
     let mac_input = &message[4..];
     let calculated_mac = ctx.calculate_mac(direction, bearer, count, mac_input)?;
-    if received_mac != calculated_mac {
+    if !nextgcore_crypt::ct::ct_eq(&received_mac, &calculated_mac) {
         return Err(NasError::MacVerificationFailed);
     }
 
@@ -582,6 +582,25 @@ mod tests {
         ));
         assert_eq!((rx.dl_count.overflow, rx.dl_count.sqn), (0, 1));
         assert!(rx.dl_established);
+    }
+
+    /// #2654: a difference in any octet of the MAC counts.
+    #[test]
+    fn each_octet_of_the_mac_counts_2654() {
+        let mut tx = test_ctx();
+        let good = protect_nas_message(&mut tx, 1, &[0x7e, 0x00, 0x01], false).unwrap();
+        for at in 0..4 {
+            let mut bad = good.clone();
+            bad[at] ^= 0x01;
+            assert!(
+                matches!(
+                    unprotect_nas_message(&mut test_ctx(), 1, &bad, false),
+                    Err(NasError::MacVerificationFailed)
+                ),
+                "octet {at}"
+            );
+        }
+        assert!(unprotect_nas_message(&mut test_ctx(), 1, &good, false).is_ok());
     }
 
     #[test]

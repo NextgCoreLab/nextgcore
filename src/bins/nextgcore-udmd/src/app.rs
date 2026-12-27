@@ -14,6 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use clap::Parser;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{
     send_bad_request, SbiServer, SbiServerConfig as NextgcoreSbiServerConfig,
@@ -982,19 +983,26 @@ async fn udm_sbi_route(request: SbiRequest) -> SbiResponse {
     if parts.len() < 3 {
         return unmatched(None, method, uri);
     }
+    // #2656: which UE a name in the other lines stands for; at this level only. The
+    // path of a Nudm resource has no token, a callback path does.
+    if NUDM_SERVICE_NAMES.contains(&parts[0]) {
+        log::debug!("Request for {ue}: {method} {path}", ue = log_ue(parts[2]));
+    }
 
     let service = parts[0];
     let _version = parts[1];
 
+    // Boxed, here and at the handlers, so that a request does not need the stack of all of
+    // them together (#3451).
     match service {
-        "nudm-uecm" => route_nudm_uecm(&parts, method, &request, uri).await,
-        "nudm-sdm" => route_nudm_sdm(&parts, method, &request, uri).await,
-        "nudm-ueau" => route_nudm_ueau(&parts, method, &request, uri).await,
-        "nudm-ee" => route_nudm_ee(&parts, method, &request, uri).await,
-        "nudm-pp" => route_nudm_pp(&parts, method, &request, uri).await,
-        "nudm-mt" => route_nudm_mt(&parts, method, &request, uri).await,
+        "nudm-uecm" => Box::pin(route_nudm_uecm(&parts, method, &request, uri)).await,
+        "nudm-sdm" => Box::pin(route_nudm_sdm(&parts, method, &request, uri)).await,
+        "nudm-ueau" => Box::pin(route_nudm_ueau(&parts, method, &request, uri)).await,
+        "nudm-ee" => Box::pin(route_nudm_ee(&parts, method, &request, uri)).await,
+        "nudm-pp" => Box::pin(route_nudm_pp(&parts, method, &request, uri)).await,
+        "nudm-mt" => Box::pin(route_nudm_mt(&parts, method, &request, uri)).await,
         // Callback endpoints this UDM hands its peers; not a Nudm service.
-        "nudm-callback" => route_nudm_callback(&parts, method, &request, uri).await,
+        "nudm-callback" => Box::pin(route_nudm_callback(&parts, method, &request, uri)).await,
         // Defined by TS 29.503 but not implemented here: the operation is
         // recognised and answered 501, so a consumer can tell "this UDM does not
         // do that yet" from "that is not a Nudm operation".
@@ -1019,7 +1027,10 @@ fn uecm_allowed_methods(parts: &[&str]) -> Option<&'static [&'static str]> {
     match sub {
         "amf-3gpp-access" | "amf-non-3gpp-access" => match tail {
             "" => Some(&["PUT", "PATCH", "GET"]),
-            "dereg-amf" | "pei-update" | "roaming-info-update" => Some(&["POST"]),
+            // Of the registration for 3GPP access only (TS 29.503 Table 6.2.3.1-1, #2779).
+            "dereg-amf" | "pei-update" | "roaming-info-update" if sub == "amf-3gpp-access" => {
+                Some(&["POST"])
+            }
             _ => None,
         },
         "smsf-3gpp-access" | "smsf-non-3gpp-access" if tail.is_empty() => {
@@ -1053,7 +1064,7 @@ fn uecm_writer(
     }
     let sub = parts.get(4).copied()?;
     match (sub, parts.get(5).copied()) {
-        ("amf-3gpp-access" | "amf-non-3gpp-access", Some("dereg-amf")) => {
+        ("amf-3gpp-access", Some("dereg-amf")) => {
             Some((NfType::Hss, "AMF deregistration by the HSS"))
         }
         ("amf-3gpp-access" | "amf-non-3gpp-access", None | Some("")) => {
@@ -1162,33 +1173,35 @@ async fn route_nudm_sdm(
         // by the router, which is why `dataset-names` must be read through the SBI
         // query accessor rather than from the path.
         ("", "", "GET") if !supi.is_empty() => {
-            handle_get_subscription_data_sets(supi, request).await
+            Box::pin(handle_get_subscription_data_sets(supi, request)).await
         }
-        ("am-data", "", "GET") => handle_get_am_data(supi, request).await,
+        ("am-data", "", "GET") => Box::pin(handle_get_am_data(supi, request)).await,
         // udmd#1: SoR / UPU acknowledgement (TS 29.503 5.2.2.6, PUT).
-        ("am-data", "sor-ack", "PUT") => handle_sor_ack(supi, request).await,
-        ("am-data", "upu-ack", "PUT") => handle_upu_ack(supi, request).await,
-        ("smf-select-data", "", "GET") => handle_get_smf_select_data(supi, request).await,
-        ("sm-data", "", "GET") => handle_get_sm_data(supi, request).await,
-        ("nssai", "", "GET") => handle_get_nssai(supi, request).await,
-        ("sdm-subscriptions", "", "POST") => handle_sdm_subscribe(supi, request).await,
+        ("am-data", "sor-ack", "PUT") => Box::pin(handle_sor_ack(supi, request)).await,
+        ("am-data", "upu-ack", "PUT") => Box::pin(handle_upu_ack(supi, request)).await,
+        ("smf-select-data", "", "GET") => Box::pin(handle_get_smf_select_data(supi, request)).await,
+        ("sm-data", "", "GET") => Box::pin(handle_get_sm_data(supi, request)).await,
+        ("nssai", "", "GET") => Box::pin(handle_get_nssai(supi, request)).await,
+        ("sdm-subscriptions", "", "POST") => Box::pin(handle_sdm_subscribe(supi, request)).await,
         ("sdm-subscriptions", subscription_id, "DELETE") if !subscription_id.is_empty() => {
-            handle_sdm_unsubscribe(supi, subscription_id, request).await
+            Box::pin(handle_sdm_unsubscribe(supi, subscription_id, request)).await
         }
         ("sdm-subscriptions", subscription_id, "PATCH") if !subscription_id.is_empty() => {
-            handle_sdm_modify(supi, subscription_id, request).await
+            Box::pin(handle_sdm_modify(supi, subscription_id, request)).await
         }
         // GetSupiOrGpsi (TS 29.503 §5.2.2.2.14 / §6.1.3.16). This is a Nudm_SDM
         // operation, not a UECM one — it was routed under nudm-uecm before #85,
         // where a conformant consumer would never have looked for it.
-        ("id-translation-result", "", "GET") => handle_id_translation_result(supi, request).await,
+        ("id-translation-result", "", "GET") => {
+            Box::pin(handle_id_translation_result(supi, request)).await
+        }
         // #226 criterion 2: UE context in AMF data. The data is already read from
         // the UDR by the UECM path, so this is a read-through rather than new
         // storage — and it is the data set the #83 SDM notification producer
         // reports on every AMF registration and deregistration, so before this a
         // subscriber was told the resource changed and then could not read it.
         ("ue-context-in-amf-data", "", "GET") => {
-            handle_get_ue_context_in_amf_data(supi, request).await
+            Box::pin(handle_get_ue_context_in_amf_data(supi, request)).await
         }
         // #226 criterion 3: the remaining TS 29.503 per-SUPI SDM data sets. Routed
         // as READ-THROUGHS to the UDR rather than answered with a status this UDM
@@ -1197,9 +1210,11 @@ async fn route_nudm_sdm(
         // relay its 404 — which is derived rather than asserted, and starts
         // working the moment udrd grows a source. See the spec for why this is not
         // a 501.
+        ("ue-context-in-smf-data", "", "GET") => {
+            Box::pin(handle_get_ue_context_in_smf_data(supi)).await
+        }
         (
-            "ue-context-in-smf-data"
-            | "ue-context-in-smsf-data"
+            "ue-context-in-smsf-data"
             | "sms-data"
             | "sms-mng-data"
             | "trace-data"
@@ -1210,12 +1225,12 @@ async fn route_nudm_sdm(
             | "mbs-data",
             "",
             "GET",
-        ) => handle_get_sdm_data_set(supi, resource, request).await,
+        ) => Box::pin(handle_get_sdm_data_set(supi, resource, request)).await,
         // #2260: by SUPI or GPSI, at its own UDR resource (TS 29.505
         // `/subscription-data/{ueId}/lcs-privacy-data`), not under
         // provisioned-data.
-        ("lcs-privacy-data", "", "GET") => handle_get_lcs_privacy_data(supi).await,
-        ("uc-data", "", "GET") => handle_get_uc_data(supi, request).await,
+        ("lcs-privacy-data", "", "GET") => Box::pin(handle_get_lcs_privacy_data(supi)).await,
+        ("uc-data", "", "GET") => Box::pin(handle_get_uc_data(supi, request)).await,
         _ => unmatched(sdm_allowed_methods(parts), method, uri),
     }
 }
@@ -1504,7 +1519,7 @@ fn route_nudm_unimplemented(service: &str, parts: &[&str], method: &str, uri: &s
 /// `supi` is mandatory in `IdTranslationResult`, so a translation that cannot
 /// establish one is a `404` rather than a partial answer.
 pub async fn handle_id_translation_result(ue_id: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Id Translation Result: ueId={ue_id}");
+    log::info!("Id Translation Result: {ue}", ue = log_ue(ue_id));
     let requested_gpsi_type = request.http.params.get("requested-gpsi-type").cloned();
     let asked_for_gpsi = ue_id.starts_with("imsi-") || ue_id.starts_with("nai-");
 
@@ -1519,7 +1534,10 @@ pub async fn handle_id_translation_result(ue_id: &str, request: &SbiRequest) -> 
             {
                 Some(v) => v,
                 None => {
-                    log::error!("[{ue_id}] UDR identity-data returned unparseable body");
+                    log::error!(
+                        "[{ue}] UDR identity-data returned unparseable body",
+                        ue = log_ue(ue_id)
+                    );
                     return crate::upstream::failed("UDR", Some(resp.status));
                 }
             };
@@ -1557,11 +1575,18 @@ pub async fn handle_id_translation_result(ue_id: &str, request: &SbiRequest) -> 
             return send_problem(400, "MANDATORY_IE_INCORRECT", "Unsupported ueId");
         }
         Ok(resp) => {
-            log::error!("[{ue_id}] UDR identity-data GET returned {}", resp.status);
+            log::error!(
+                "[{ue}] UDR identity-data GET returned {}",
+                resp.status,
+                ue = log_ue(ue_id)
+            );
             return crate::upstream::failed("UDR", Some(resp.status));
         }
         Err(e) => {
-            log::warn!("[{ue_id}] UDR identity-data GET failed: {e}");
+            log::warn!(
+                "[{ue}] UDR identity-data GET failed: {e}",
+                ue = log_ue(ue_id)
+            );
             return crate::upstream::failed("UDR", None);
         }
     }
@@ -1610,11 +1635,15 @@ pub async fn handle_id_translation_result(ue_id: &str, request: &SbiRequest) -> 
             send_problem(404, "USER_NOT_FOUND", "No subscription data for this UE")
         }
         Ok(resp) => {
-            log::error!("[{ue_id}] UDR am-data GET returned {}", resp.status);
+            log::error!(
+                "[{ue}] UDR am-data GET returned {}",
+                resp.status,
+                ue = log_ue(ue_id)
+            );
             crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
-            log::warn!("[{ue_id}] UDR am-data GET failed: {e}");
+            log::warn!("[{ue}] UDR am-data GET failed: {e}", ue = log_ue(ue_id));
             crate::upstream::failed("UDR", None)
         }
     }
@@ -1686,11 +1715,15 @@ fn pp_read_response(
             &format!("No {resource} provisioned for this UE"),
         ),
         Ok(resp) => {
-            log::error!("[{ue_id}] UDR {resource} GET returned {}", resp.status);
+            log::error!(
+                "[{ue}] UDR {resource} GET returned {}",
+                resp.status,
+                ue = log_ue(ue_id)
+            );
             crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
-            log::warn!("[{ue_id}] UDR {resource} GET failed: {e}");
+            log::warn!("[{ue}] UDR {resource} GET failed: {e}", ue = log_ue(ue_id));
             crate::upstream::failed("UDR", None)
         }
     }
@@ -1698,7 +1731,7 @@ fn pp_read_response(
 
 /// `GET /nudm-pp/v1/{ueId}/pp-data` — Nudm_PP GetPPData (TS 29.503 §5.6.2.3).
 pub async fn handle_get_pp_data(ue_id: &str) -> SbiResponse {
-    log::info!("Get PP Data: ueId={ue_id}");
+    log::info!("Get PP Data: {ue}", ue = log_ue(ue_id));
     pp_read_response(
         ue_id,
         "pp-data",
@@ -1712,7 +1745,7 @@ pub async fn handle_get_pp_data(ue_id: &str) -> SbiResponse {
 /// provisions them once and every later subscription read must see them, so a
 /// UDM-local copy would be lost on restart and invisible to a second UDM.
 pub async fn handle_update_pp_data(ue_id: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Update PP Data: ueId={ue_id}");
+    log::info!("Update PP Data: {ue}", ue = log_ue(ue_id));
     let patch = match parse_request_json(request) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -1733,11 +1766,15 @@ pub async fn handle_update_pp_data(ue_id: &str, request: &SbiRequest) -> SbiResp
             "No subscription data to provision for this UE",
         ),
         Ok(resp) => {
-            log::error!("[{ue_id}] UDR pp-data PATCH returned {}", resp.status);
+            log::error!(
+                "[{ue}] UDR pp-data PATCH returned {}",
+                resp.status,
+                ue = log_ue(ue_id)
+            );
             crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
-            log::warn!("[{ue_id}] UDR pp-data PATCH failed: {e}");
+            log::warn!("[{ue}] UDR pp-data PATCH failed: {e}", ue = log_ue(ue_id));
             crate::upstream::failed("UDR", None)
         }
     }
@@ -1749,7 +1786,10 @@ pub async fn handle_create_pp_data_entry(
     af_instance_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    log::info!("Create PP Data Entry: ueId={ue_id} af={af_instance_id}");
+    log::info!(
+        "Create PP Data Entry: {ue} af={af_instance_id}",
+        ue = log_ue(ue_id)
+    );
     let body = match parse_request_json(request) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -1775,11 +1815,15 @@ pub async fn handle_create_pp_data_entry(
             }
         }
         Ok(resp) => {
-            log::error!("[{ue_id}] UDR {resource} PUT returned {}", resp.status);
+            log::error!(
+                "[{ue}] UDR {resource} PUT returned {}",
+                resp.status,
+                ue = log_ue(ue_id)
+            );
             crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
-            log::warn!("[{ue_id}] UDR {resource} PUT failed: {e}");
+            log::warn!("[{ue}] UDR {resource} PUT failed: {e}", ue = log_ue(ue_id));
             crate::upstream::failed("UDR", None)
         }
     }
@@ -1798,7 +1842,10 @@ pub async fn handle_get_pp_data_entry(ue_id: &str, af_instance_id: &str) -> SbiR
 /// `DELETE /nudm-pp/v1/{ueId}/pp-data-store/{afInstanceId}` — Delete PP Data
 /// Entry.
 pub async fn handle_delete_pp_data_entry(ue_id: &str, af_instance_id: &str) -> SbiResponse {
-    log::info!("Delete PP Data Entry: ueId={ue_id} af={af_instance_id}");
+    log::info!(
+        "Delete PP Data Entry: {ue} af={af_instance_id}",
+        ue = log_ue(ue_id)
+    );
     let resource = pp_data_store_resource(af_instance_id);
     match crate::udm_nudr_dr_send_subscription_data_delete(ue_id, &resource).await {
         Ok(resp) if resp.is_success() => SbiResponse::with_status(204),
@@ -1808,11 +1855,18 @@ pub async fn handle_delete_pp_data_entry(ue_id: &str, af_instance_id: &str) -> S
             "No provisioned entry for this AF instance",
         ),
         Ok(resp) => {
-            log::error!("[{ue_id}] UDR {resource} DELETE returned {}", resp.status);
+            log::error!(
+                "[{ue}] UDR {resource} DELETE returned {}",
+                resp.status,
+                ue = log_ue(ue_id)
+            );
             crate::upstream::failed("UDR", Some(resp.status))
         }
         Err(e) => {
-            log::warn!("[{ue_id}] UDR {resource} DELETE failed: {e}");
+            log::warn!(
+                "[{ue}] UDR {resource} DELETE failed: {e}",
+                ue = log_ue(ue_id)
+            );
             crate::upstream::failed("UDR", None)
         }
     }
@@ -1838,7 +1892,7 @@ const MT_SUPPORTED_FIELDS: [&str; 1] = ["tadsInfo"];
 /// UECM registration and asks that AMF, because the requested information is the
 /// AMF's, not the UDM's.
 pub async fn handle_query_ue_info(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Query UE Info: SUPI={supi}");
+    log::info!("Query UE Info: {ue}", ue = log_ue(supi));
 
     // `fields` is a REQUIRED query parameter (TS 29.503 §6.10.3.1): without it
     // the request does not say what to retrieve.
@@ -1919,11 +1973,11 @@ pub async fn handle_query_ue_info(supi: &str, request: &SbiRequest) -> SbiRespon
             "The serving AMF holds no context for this UE",
         ),
         Ok(resp) => {
-            log::error!("[{supi}] Namf_MT returned {}", resp.status);
+            log::error!("[{ue}] Namf_MT returned {}", resp.status, ue = log_ue(supi));
             crate::upstream::failed("AMF", Some(resp.status))
         }
         Err(e) => {
-            log::warn!("[{supi}] Namf_MT request failed: {e}");
+            log::warn!("[{ue}] Namf_MT request failed: {e}", ue = log_ue(supi));
             crate::upstream::failed("AMF", None)
         }
     }
@@ -1970,6 +2024,10 @@ async fn route_uecm_registrations(
     let sub = parts.get(4).copied().unwrap_or("");
     let tail = parts.get(5).copied().unwrap_or("");
 
+    if uecm_allowed_methods(parts).is_none() {
+        return unmatched(None, method, uri);
+    }
+
     // Before the body or the UDR is read, so a refusal has no effect.
     if let Some((nf_type, what)) = uecm_writer(parts, method) {
         let refused = crate::consumer_gate::registration_refusal(request, nf_type, what).await;
@@ -1980,21 +2038,21 @@ async fn route_uecm_registrations(
 
     // amf-3gpp-access / amf-non-3gpp-access (+ the dereg-amf custom operation).
     if let Some(access) = UecmAccess::from_amf_resource(sub) {
-        // POST .../{amf-resource}/dereg-amf — TS 29.503 §5.3.2.4.2 DeregAMF.
+        // POST .../{amf-resource}/dereg-amf — TS 29.503 §5.3.2.9.2.
         if tail == "dereg-amf" {
             if method != "POST" {
                 return unmatched(uecm_allowed_methods(parts), method, uri);
             }
-            return handle_dereg_amf(supi, request).await;
+            return Box::pin(handle_dereg_amf(supi, request)).await;
         }
         if !tail.is_empty() {
             // pei-update / roaming-info-update and friends are not implemented.
             return send_not_implemented(&format!("{sub}/{tail} is not yet implemented"));
         }
         return match method {
-            "PUT" => handle_amf_registration(supi, request, access).await,
-            "PATCH" => handle_amf_registration_update(supi, request, access).await,
-            "GET" => handle_amf_registration_get(supi, access).await,
+            "PUT" => Box::pin(handle_amf_registration(supi, request, access)).await,
+            "PATCH" => Box::pin(handle_amf_registration_update(supi, request, access)).await,
+            "GET" => Box::pin(handle_amf_registration_get(supi, access)).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         };
     }
@@ -2002,9 +2060,9 @@ async fn route_uecm_registrations(
     // smsf-3gpp-access / smsf-non-3gpp-access.
     if let Some(access) = UecmAccess::from_smsf_resource(sub) {
         return match method {
-            "PUT" => handle_smsf_registration(supi, request, access).await,
-            "GET" => handle_smsf_registration_get(supi, access).await,
-            "DELETE" => handle_smsf_deregistration(supi, request, access).await,
+            "PUT" => Box::pin(handle_smsf_registration(supi, request, access)).await,
+            "GET" => Box::pin(handle_smsf_registration_get(supi, access)).await,
+            "DELETE" => Box::pin(handle_smsf_deregistration(supi, request, access)).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         };
     }
@@ -2012,20 +2070,20 @@ async fn route_uecm_registrations(
     match sub {
         "smf-registrations" => match (method, tail.is_empty()) {
             // Collection GET -> SmfRegistrationInfo (TS 29.503 §5.3.2.5).
-            ("GET", true) => handle_smf_registrations_get(supi).await,
-            ("GET", false) => handle_smf_registration_get(supi, tail).await,
-            ("PUT", false) => handle_smf_registration(supi, tail, request).await,
-            ("DELETE", false) => handle_smf_deregistration(supi, tail, request).await,
+            ("GET", true) => Box::pin(handle_smf_registrations_get(supi)).await,
+            ("GET", false) => Box::pin(handle_smf_registration_get(supi, tail)).await,
+            ("PUT", false) => Box::pin(handle_smf_registration(supi, tail, request)).await,
+            ("DELETE", false) => Box::pin(handle_smf_deregistration(supi, tail, request)).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         },
         "ip-sm-gw" => match method {
-            "PUT" => handle_ip_sm_gw_registration(supi, request).await,
-            "GET" => handle_ip_sm_gw_registration_get(supi).await,
-            "DELETE" => handle_ip_sm_gw_deregistration(supi).await,
+            "PUT" => Box::pin(handle_ip_sm_gw_registration(supi, request)).await,
+            "GET" => Box::pin(handle_ip_sm_gw_registration_get(supi)).await,
+            "DELETE" => Box::pin(handle_ip_sm_gw_deregistration(supi)).await,
             _ => unmatched(uecm_allowed_methods(parts), method, uri),
         },
         // GET .../registrations/location -> LocationInfo (TS 29.503 §5.3.2.5).
-        "location" if method == "GET" => handle_location_info_get(supi).await,
+        "location" if method == "GET" => Box::pin(handle_location_info_get(supi)).await,
         // POST .../registrations/send-routing-info-sm needs the SMS routing
         // information the UDM does not hold (TS 29.503 §5.3.2.7).
         "send-routing-info-sm" if method == "POST" => {
@@ -2040,7 +2098,11 @@ pub async fn handle_amf_registration(
     request: &SbiRequest,
     access: crate::uecm::UecmAccess,
 ) -> SbiResponse {
-    log::info!("AMF Registration ({}): SUPI={supi}", access.amf_resource());
+    log::info!(
+        "AMF Registration ({}): {ue}",
+        access.amf_resource(),
+        ue = log_ue(supi)
+    );
 
     let reg_data = match parse_request_json(request) {
         Ok(v) => v,
@@ -2067,8 +2129,9 @@ pub async fn handle_amf_registration_update(
     access: crate::uecm::UecmAccess,
 ) -> SbiResponse {
     log::info!(
-        "AMF Registration Update ({}): SUPI={supi}",
-        access.amf_resource()
+        "AMF Registration Update ({}): {ue}",
+        access.amf_resource(),
+        ue = log_ue(supi)
     );
 
     let update_data = match parse_request_json(request) {
@@ -2094,15 +2157,16 @@ pub async fn handle_amf_registration_get(
     access: crate::uecm::UecmAccess,
 ) -> SbiResponse {
     log::info!(
-        "AMF Registration Get ({}): SUPI={supi}",
-        access.amf_resource()
+        "AMF Registration Get ({}): {ue}",
+        access.amf_resource(),
+        ue = log_ue(supi)
     );
     crate::uecm::process_amf_registration_get(supi, &crate::uecm::UdrClient::Live, access).await
 }
 
-/// `POST .../registrations/amf-3gpp-access/dereg-amf` — TS 29.503 §5.3.2.4.2.
+/// `POST .../registrations/amf-3gpp-access/dereg-amf` — TS 29.503 §5.3.2.9.2.
 pub async fn handle_dereg_amf(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("AMF Deregistration (dereg-amf): SUPI={supi}");
+    log::info!("AMF Deregistration (dereg-amf): {ue}", ue = log_ue(supi));
     let info = match parse_request_json(request) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -2117,8 +2181,9 @@ pub async fn handle_smsf_registration(
     access: crate::uecm::UecmAccess,
 ) -> SbiResponse {
     log::info!(
-        "SMSF Registration ({}): SUPI={supi}",
-        access.smsf_resource()
+        "SMSF Registration ({}): {ue}",
+        access.smsf_resource(),
+        ue = log_ue(supi)
     );
     let reg_data = match parse_request_json(request) {
         Ok(v) => v,
@@ -2152,8 +2217,9 @@ pub async fn handle_smsf_deregistration(
     access: crate::uecm::UecmAccess,
 ) -> SbiResponse {
     log::info!(
-        "SMSF Deregistration ({}): SUPI={supi}",
-        access.smsf_resource()
+        "SMSF Deregistration ({}): {ue}",
+        access.smsf_resource(),
+        ue = log_ue(supi)
     );
     let client = crate::uecm::UdrClient::Live;
     crate::uecm::process_smsf_deregistration(supi, request, &client, access).await
@@ -2161,7 +2227,7 @@ pub async fn handle_smsf_deregistration(
 
 /// `PUT .../registrations/ip-sm-gw` — IP-SM-GW registration.
 pub async fn handle_ip_sm_gw_registration(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("IP-SM-GW Registration: SUPI={supi}");
+    log::info!("IP-SM-GW Registration: {ue}", ue = log_ue(supi));
     let reg_data = match parse_request_json(request) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -2176,19 +2242,22 @@ pub async fn handle_ip_sm_gw_registration_get(supi: &str) -> SbiResponse {
 
 /// `DELETE .../registrations/ip-sm-gw`.
 pub async fn handle_ip_sm_gw_deregistration(supi: &str) -> SbiResponse {
-    log::info!("IP-SM-GW Deregistration: SUPI={supi}");
+    log::info!("IP-SM-GW Deregistration: {ue}", ue = log_ue(supi));
     crate::uecm::process_ip_sm_gw_deregistration(supi, &crate::uecm::UdrClient::Live).await
 }
 
 /// `GET .../registrations/location` — TS 29.503 §5.3.2.5 `GetLocationInfo`.
 pub async fn handle_location_info_get(supi: &str) -> SbiResponse {
-    log::info!("UECM Location Info Get: SUPI={supi}");
+    log::info!("UECM Location Info Get: {ue}", ue = log_ue(supi));
     crate::uecm::process_location_info_get(supi, &crate::uecm::UdrClient::Live).await
 }
 
 /// `GET .../registrations/smf-registrations` — the collection form.
 pub async fn handle_smf_registrations_get(supi: &str) -> SbiResponse {
-    log::info!("SMF Registrations Get (collection): SUPI={supi}");
+    log::info!(
+        "SMF Registrations Get (collection): {ue}",
+        ue = log_ue(supi)
+    );
     crate::uecm::process_smf_registrations_get(supi, &crate::uecm::UdrClient::Live).await
 }
 
@@ -2203,7 +2272,10 @@ pub async fn handle_smf_registration(
     pdu_session_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    log::info!("SMF Registration: SUPI={supi}, PDU Session={pdu_session_id}");
+    log::info!(
+        "SMF Registration: {ue}, PDU Session={pdu_session_id}",
+        ue = log_ue(supi)
+    );
 
     let reg_data = match parse_request_json(request) {
         Ok(v) => v,
@@ -2234,7 +2306,10 @@ pub async fn handle_smf_deregistration(
     pdu_session_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    log::info!("SMF Deregistration: SUPI={supi}, PDU Session={pdu_session_id}");
+    log::info!(
+        "SMF Deregistration: {ue}, PDU Session={pdu_session_id}",
+        ue = log_ue(supi)
+    );
 
     // udmd-01: DELETE the per-PDU-session UDR context-data before returning 204.
     let client = crate::uecm::UdrClient::Live;
@@ -2282,9 +2357,9 @@ fn sdm_query_params(request: &SbiRequest) -> std::collections::HashMap<String, S
 pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse {
     let (supi, snpn_nid) = split_snpn_supi(supi);
     if let Some(nid) = snpn_nid {
-        log::info!("Get AM Data: SUPI={supi} (SNPN NID={nid})");
+        log::info!("Get AM Data: {ue} (SNPN NID={nid})", ue = log_ue(supi));
     } else {
-        log::info!("Get AM Data: SUPI={supi}");
+        log::info!("Get AM Data: {ue}", ue = log_ue(supi));
     }
 
     // udmd-08: forward query params (plmn-id, dataset-names, supported-features).
@@ -2317,14 +2392,14 @@ pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse
         }
         Ok(udr_response) => {
             log::warn!(
-                "[{}] UDR am-data query returned status {}",
-                supi,
-                udr_response.status
+                "[{ue}] UDR am-data query returned status {}",
+                udr_response.status,
+                ue = log_ue(supi)
             );
             crate::upstream::of_a_read(udr_response.status)
         }
         Err(e) => {
-            log::warn!("[{supi}] UDR am-data query failed: {e}");
+            log::warn!("[{ue}] UDR am-data query failed: {e}", ue = log_ue(supi));
             crate::upstream::failed("UDR", None)
         }
     }
@@ -2342,7 +2417,7 @@ pub async fn handle_get_am_data(supi: &str, request: &SbiRequest) -> SbiResponse
 /// An unrecognised token is refused with 400 naming the accepted set, rather than
 /// silently dropped — a consumer that asked for a data set and got a body without
 /// it would otherwise read the absence as "this subscriber has none".
-const SDM_DATA_SET_NAMES: [&str; 4] = ["AM", "SMF_SEL", "SM", "UEC_AMF"];
+const SDM_DATA_SET_NAMES: [&str; 5] = ["AM", "SMF_SEL", "SM", "UEC_AMF", "UEC_SMF"];
 
 /// `GET /nudm-sdm/v2/{supi}[?dataset-names=…]` — GetSupiInfo / Retrieval of
 /// Multiple Data Sets (TS 29.503 §5.2.2.2.9), answering `SubscriptionDataSets`.
@@ -2353,10 +2428,13 @@ const SDM_DATA_SET_NAMES: [&str; 4] = ["AM", "SMF_SEL", "SM", "UEC_AMF"];
 /// fan-out here would have made two places decide which member name a data set
 /// contributes, and they would eventually disagree.
 ///
-/// `UEC_AMF` is merged in separately: it lives under the UDR's `context-data`, not
-/// `provisioned-data`, so the combined read cannot supply it.
+/// `UEC_AMF` and `UEC_SMF` are merged in separately: they live under the UDR's
+/// `context-data`, not `provisioned-data`, so the combined read cannot supply them.
 pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Get SubscriptionDataSets (multi-data-set): SUPI={supi}");
+    log::info!(
+        "Get SubscriptionDataSets (multi-data-set): {ue}",
+        ue = log_ue(supi)
+    );
 
     let raw = request.http.params.get("dataset-names").cloned();
     let requested: Option<Vec<String>> = match raw.as_deref() {
@@ -2426,7 +2504,10 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
                         }
                     }
                     _ => {
-                        log::error!("[{supi}] UDR combined provisioned-data is not an object");
+                        log::error!(
+                            "[{ue}] UDR combined provisioned-data is not an object",
+                            ue = log_ue(supi)
+                        );
                         return crate::upstream::failed("UDR", Some(resp.status));
                     }
                 }
@@ -2442,13 +2523,17 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
             }
             Ok(resp) => {
                 log::warn!(
-                    "[{supi}] UDR combined provisioned-data returned {}",
-                    resp.status
+                    "[{ue}] UDR combined provisioned-data returned {}",
+                    resp.status,
+                    ue = log_ue(supi)
                 );
                 return crate::upstream::failed("UDR", Some(resp.status));
             }
             Err(e) => {
-                log::warn!("[{supi}] UDR combined provisioned-data query failed: {e}");
+                log::warn!(
+                    "[{ue}] UDR combined provisioned-data query failed: {e}",
+                    ue = log_ue(supi)
+                );
                 return crate::upstream::failed("UDR", None);
             }
         }
@@ -2467,6 +2552,14 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
             Err(unavailable) => return unavailable,
         }
     }
+    if wants("UEC_SMF") {
+        match ue_context_in_smf_data(supi, !provisioned.is_empty()).await {
+            Ok(value) => {
+                sets.insert("uecSmfData".to_string(), value);
+            }
+            Err(refused) => return refused,
+        }
+    }
 
     SbiResponse::with_status(200)
         .with_json_body(&serde_json::Value::Object(sets))
@@ -2475,12 +2568,50 @@ pub async fn handle_get_subscription_data_sets(supi: &str, request: &SbiRequest)
         })
 }
 
+/// The `UeContextInSmfData` of `supi` (#2785). It is empty for a UE without a PDU session, and
+/// 404 for a subscriber that the UDR does not hold (TS 29.503 §5.2.2.2.8 step 2b), unless it
+/// is `known` that the UDR does.
+async fn ue_context_in_smf_data(supi: &str, known: bool) -> Result<serde_json::Value, SbiResponse> {
+    let data = crate::uecm::ue_context_in_smf_data(supi, &crate::uecm::UdrClient::Live).await?;
+    if known || data.as_object().is_some_and(|data| !data.is_empty()) {
+        return Ok(data);
+    }
+    let names = ("dataset-names".to_string(), "AM,SMF_SEL,SM".to_string());
+    let params = std::collections::HashMap::from([names]);
+    match crate::udm_nudr_dr_send_provisioned_data_get_with_params(supi, "", &params).await {
+        Ok(resp) if resp.is_success() => Ok(data),
+        Ok(resp) if resp.status == 404 => Err(nextgcore_sbi::server::send_not_found(
+            "no subscription data for this SUPI",
+            Some("DATA_NOT_FOUND"),
+        )),
+        Ok(resp) => Err(crate::upstream::failed("UDR", Some(resp.status))),
+        Err(e) => {
+            log::warn!(
+                "[{ue}] UDR combined provisioned-data query failed: {e}",
+                ue = log_ue(supi)
+            );
+            Err(crate::upstream::failed("UDR", None))
+        }
+    }
+}
+
+/// `GET /nudm-sdm/v2/{supi}/ue-context-in-smf-data` (#2785).
+async fn handle_get_ue_context_in_smf_data(supi: &str) -> SbiResponse {
+    log::info!("Get UE context in SMF data: {ue}", ue = log_ue(supi));
+    match ue_context_in_smf_data(supi, false).await {
+        Ok(data) => SbiResponse::with_status(200)
+            .with_json_body(&data)
+            .unwrap_or_else(|_| nextgcore_sbi::server::send_internal_error("serialize failed")),
+        Err(refused) => refused,
+    }
+}
+
 /// `GET /nudm-sdm/v2/{supi}/ue-context-in-amf-data` (#226 criterion 2).
 ///
 /// 404 `DATA_NOT_FOUND` when the UE has no AMF registration — the data set does
 /// not exist for that UE, which is different from the operation not existing.
 pub async fn handle_get_ue_context_in_amf_data(supi: &str, _request: &SbiRequest) -> SbiResponse {
-    log::info!("Get UE context in AMF data: SUPI={supi}");
+    log::info!("Get UE context in AMF data: {ue}", ue = log_ue(supi));
     let stored = crate::uecm::ue_context_in_amf_data(supi, &crate::uecm::UdrClient::Live).await;
     match stored {
         Err(unavailable) => unavailable,
@@ -2510,7 +2641,7 @@ pub async fn handle_get_sdm_data_set(
     resource: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    log::info!("Get SDM data set {resource}: SUPI={supi}");
+    log::info!("Get SDM data set {resource}: {ue}", ue = log_ue(supi));
     let params = sdm_query_params(request);
     let udr_result = if params.is_empty() {
         crate::udm_nudr_dr_send_provisioned_data_get(supi, resource, 0, 0).await
@@ -2531,13 +2662,14 @@ pub async fn handle_get_sdm_data_set(
         ),
         Ok(resp) => {
             log::warn!(
-                "[{supi}] UDR {resource} query returned status {}",
-                resp.status
+                "[{ue}] UDR {resource} query returned status {}",
+                resp.status,
+                ue = log_ue(supi)
             );
             crate::upstream::of_a_read(resp.status)
         }
         Err(e) => {
-            log::warn!("[{supi}] UDR {resource} query failed: {e}");
+            log::warn!("[{ue}] UDR {resource} query failed: {e}", ue = log_ue(supi));
             crate::upstream::failed("UDR", None)
         }
     }
@@ -2565,7 +2697,10 @@ pub async fn handle_get_lcs_privacy_data(ue_id: &str) -> SbiResponse {
         ),
         Ok(resp) => crate::upstream::of_a_read(resp.status),
         Err(e) => {
-            log::warn!("[{ue_id}] UDR lcs-privacy-data query failed: {e}");
+            log::warn!(
+                "[{ue}] UDR lcs-privacy-data query failed: {e}",
+                ue = log_ue(ue_id)
+            );
             crate::upstream::failed("UDR", None)
         }
     }
@@ -2611,7 +2746,7 @@ pub async fn handle_get_uc_data(supi: &str, consumer_request: &SbiRequest) -> Sb
 }
 
 pub async fn handle_get_smf_select_data(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Get SMF Select Data: SUPI={supi}");
+    log::info!("Get SMF Select Data: {ue}", ue = log_ue(supi));
 
     // udmd-08: forward query params to UDR.
     let params = sdm_query_params(request);
@@ -2637,14 +2772,14 @@ pub async fn handle_get_smf_select_data(supi: &str, request: &SbiRequest) -> Sbi
         }
         Ok(udr_response) => {
             log::warn!(
-                "[{}] UDR smf-select query returned status {}",
-                supi,
-                udr_response.status
+                "[{ue}] UDR smf-select query returned status {}",
+                udr_response.status,
+                ue = log_ue(supi)
             );
             crate::upstream::of_a_read(udr_response.status)
         }
         Err(e) => {
-            log::warn!("[{supi}] UDR smf-select query failed: {e}");
+            log::warn!("[{ue}] UDR smf-select query failed: {e}", ue = log_ue(supi));
             crate::upstream::failed("UDR", None)
         }
     }
@@ -2687,21 +2822,21 @@ pub async fn handle_get_sm_data(supi: &str, request: &SbiRequest) -> SbiResponse
         }
         Ok(udr_response) => {
             log::warn!(
-                "[{}] UDR sm-data query returned status {}",
-                supi,
-                udr_response.status
+                "[{ue}] UDR sm-data query returned status {}",
+                udr_response.status,
+                ue = log_ue(supi)
             );
             crate::upstream::of_a_read(udr_response.status)
         }
         Err(e) => {
-            log::warn!("[{supi}] UDR sm-data query failed: {e}");
+            log::warn!("[{ue}] UDR sm-data query failed: {e}", ue = log_ue(supi));
             crate::upstream::failed("UDR", None)
         }
     }
 }
 
 pub async fn handle_get_nssai(supi: &str, _request: &SbiRequest) -> SbiResponse {
-    log::info!("Get NSSAI: SUPI={supi}");
+    log::info!("Get NSSAI: {ue}", ue = log_ue(supi));
 
     // Query UDR for am-data which contains NSSAI
     match crate::udm_nudr_dr_send_provisioned_data_get(supi, "am-data", 0, 0).await {
@@ -2720,14 +2855,14 @@ pub async fn handle_get_nssai(supi: &str, _request: &SbiRequest) -> SbiResponse 
         }
         Ok(udr_response) => {
             log::warn!(
-                "[{}] UDR nssai query returned status {}",
-                supi,
-                udr_response.status
+                "[{ue}] UDR nssai query returned status {}",
+                udr_response.status,
+                ue = log_ue(supi)
             );
             crate::upstream::of_a_read(udr_response.status)
         }
         Err(e) => {
-            log::warn!("[{supi}] UDR nssai query failed: {e}");
+            log::warn!("[{ue}] UDR nssai query failed: {e}", ue = log_ue(supi));
             crate::upstream::failed("UDR", None)
         }
     }
@@ -2751,7 +2886,7 @@ pub(crate) fn as_test_consumer(request: &SbiRequest) -> SbiRequest {
 }
 
 pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("SDM Subscribe: SUPI={supi}");
+    log::info!("SDM Subscribe: {ue}", ue = log_ue(supi));
     // #1865: bound to the consumer's verified identity, refused before anything is read or stored.
     let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(request, "SDM Subscribe")
     {
@@ -2804,7 +2939,10 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         (!monitored_resource_uris.is_empty(), "monitoredResourceUris"),
     ] {
         if !value_is_present {
-            log::warn!("SDM Subscribe for {supi} is missing {ie}; refusing");
+            log::warn!(
+                "SDM Subscribe for {ue} is missing {ie}; refusing",
+                ue = log_ue(supi)
+            );
             return send_bad_request(
                 &format!("SdmSubscription is missing mandatory {ie}"),
                 Some("MANDATORY_IE_MISSING"),
@@ -2864,7 +3002,10 @@ pub async fn handle_sdm_subscribe(supi: &str, request: &SbiRequest) -> SbiRespon
         let mut recs = vec![crate::sdm_udr::Rec::Sub(&subscription_id)];
         recs.extend(dropped.iter().map(|d| crate::sdm_udr::Rec::Sub(&d.id)));
         if let Err(e) = crate::sdm_udr::persist_locked(&held, &recs).await {
-            log::error!("[{supi}] SDM subscription not written to the state file: {e}");
+            log::error!(
+                "[{ue}] SDM subscription not written to the state file: {e}",
+                ue = log_ue(supi)
+            );
             if let Ok(context) = udm_self().read() {
                 context.sdm_subscription_remove(&subscription_id);
                 for back in dropped {
@@ -3156,7 +3297,10 @@ pub async fn handle_sdm_unsubscribe(
     subscription_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    log::info!("SDM Unsubscribe: SUPI={supi}, subscriptionId={subscription_id}");
+    log::info!(
+        "SDM Unsubscribe: {ue}, subscriptionId={subscription_id}",
+        ue = log_ue(supi)
+    );
 
     // udmd-07: 404 if the subscription is not found in context. #1865: nor is
     // one that belongs to another SUPI, since the resource is
@@ -3195,7 +3339,10 @@ pub async fn handle_sdm_unsubscribe(
             crate::sdm_udr::persist_locked(&held, &[crate::sdm_udr::Rec::Sub(subscription_id)])
                 .await
         {
-            log::error!("[{supi}] SDM unsubscribe not written to the state file: {e}");
+            log::error!(
+                "[{ue}] SDM unsubscribe not written to the state file: {e}",
+                ue = log_ue(supi)
+            );
             if let (Some(sub), Ok(context)) = (removed, udm_self().read()) {
                 context.sdm_subscription_insert(sub);
             }
@@ -3314,7 +3461,7 @@ async fn ee_subscribed_supi(ue_identity: &str) -> Result<Option<String>, Box<Sbi
 
 /// udmd#0: Nudm_EE CreateEeSubscription (TS 29.503 5.5.2.2 / 6.4).
 pub async fn handle_ee_subscribe(ue_identity: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("EE Subscribe: ueIdentity={ue_identity}");
+    log::info!("EE Subscribe: {ue}", ue = log_ue(ue_identity));
     // #1865: bound to the consumer's verified identity, refused before anything is read or stored.
     let owner = match nextgcore_sbi::owner_binding::owner_for_new_resource(request, "EE Subscribe")
     {
@@ -3412,7 +3559,10 @@ pub async fn handle_ee_unsubscribe(
     subscription_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    log::info!("EE Unsubscribe: ueIdentity={ue_identity}, subscriptionId={subscription_id}");
+    log::info!(
+        "EE Unsubscribe: {ue}, subscriptionId={subscription_id}",
+        ue = log_ue(ue_identity)
+    );
     // #1865: a subscription under another ueIdentity is not this resource.
     let found = {
         let ctx = udm_self();
@@ -3610,7 +3760,10 @@ pub async fn handle_ee_modify(
     subscription_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    log::info!("EE Modify: ueIdentity={ue_identity}, subscriptionId={subscription_id}");
+    log::info!(
+        "EE Modify: {ue}, subscriptionId={subscription_id}",
+        ue = log_ue(ue_identity)
+    );
 
     let Some(mut sub) = ({
         let ctx = udm_self();
@@ -3890,13 +4043,13 @@ fn json_pointer_tokens(path: &str) -> Result<Vec<String>, String> {
 
 /// udmd#1: Nudm_Sdm SoRAckInfo (TS 29.503 5.2.2.6, PUT /am-data/sor-ack).
 pub async fn handle_sor_ack(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("SoR Ack: SUPI={supi}");
+    log::info!("SoR Ack: {ue}", ue = log_ue(supi));
     handle_ack_info(supi, request, "SoR")
 }
 
 /// udmd#1: Nudm_Sdm UpuAck (TS 29.503 5.2.2.6, PUT /am-data/upu-ack).
 pub async fn handle_upu_ack(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("UPU Ack: SUPI={supi}");
+    log::info!("UPU Ack: {ue}", ue = log_ue(supi));
     let context = udm_self().read().ok().and_then(|c| c.ue_find_by_supi(supi));
     let sent = context.and_then(|ue| ue.upu_sent);
     let answer = handle_ack_info(supi, request, "UPU");
@@ -4065,7 +4218,10 @@ pub fn handle_ack_info(supi: &str, request: &SbiRequest, kind: &str) -> SbiRespo
     if ue_not_reachable {
         let counter = expected.map(|(_, c)| c);
         record_ack(kind, supi, &provisioning_time, counter, true);
-        log::info!("[{supi}] {kind} ack recorded (ueNotReachable)");
+        log::info!(
+            "[{ue}] {kind} ack recorded (ueNotReachable)",
+            ue = log_ue(supi)
+        );
         return SbiResponse::with_status(204);
     }
 
@@ -4078,10 +4234,16 @@ pub fn handle_ack_info(supi: &str, request: &SbiRequest, kind: &str) -> SbiRespo
                 // Single-use: record the ack AND clear the expected XMAC so a
                 // replayed identical ack finds nothing to compare and is rejected.
                 record_ack(kind, supi, &provisioning_time, Some(counter), false);
-                log::info!("[{supi}] {kind}-MAC-I_UE verified — ack recorded");
+                log::info!(
+                    "[{ue}] {kind}-MAC-I_UE verified — ack recorded",
+                    ue = log_ue(supi)
+                );
                 SbiResponse::with_status(204)
             } else {
-                log::warn!("[{supi}] {kind}-MAC-I_UE mismatch — ack rejected, state unchanged");
+                log::warn!(
+                    "[{ue}] {kind}-MAC-I_UE mismatch — ack rejected, state unchanged",
+                    ue = log_ue(supi)
+                );
                 send_problem(
                     400,
                     mac_fail_cause,
@@ -4091,7 +4253,10 @@ pub fn handle_ack_info(supi: &str, request: &SbiRequest, kind: &str) -> SbiRespo
         }
         // Outstanding XMAC but the UE sent no MAC → REQUIRE it.
         (Some(_), None) => {
-            log::warn!("[{supi}] {kind} ack missing {mac_field} for a protected update — rejected");
+            log::warn!(
+                "[{ue}] {kind} ack missing {mac_field} for a protected update — rejected",
+                ue = log_ue(supi)
+            );
             send_bad_request(
                 &format!("{mac_field} is required to acknowledge a protected {kind} update"),
                 Some("MANDATORY_IE_MISSING"),
@@ -4099,7 +4264,10 @@ pub fn handle_ack_info(supi: &str, request: &SbiRequest, kind: &str) -> SbiRespo
         }
         // No outstanding XMAC but a MAC was supplied → unexpected ack.
         (None, Some(_)) => {
-            log::warn!("[{supi}] unexpected {kind} ack MAC with no outstanding update — rejected");
+            log::warn!(
+                "[{ue}] unexpected {kind} ack MAC with no outstanding update — rejected",
+                ue = log_ue(supi)
+            );
             send_problem(
                 400,
                 "UNEXPECTED_MESSAGE",
@@ -4108,7 +4276,10 @@ pub fn handle_ack_info(supi: &str, request: &SbiRequest, kind: &str) -> SbiRespo
         }
         // Plain ack, nothing outstanding → 204 (backward-compatible).
         (None, None) => {
-            log::info!("[{supi}] {kind} acknowledgement accepted (no outstanding MAC)");
+            log::info!(
+                "[{ue}] {kind} acknowledgement accepted (no outstanding MAC)",
+                ue = log_ue(supi)
+            );
             SbiResponse::with_status(204)
         }
     }
@@ -4227,11 +4398,13 @@ struct UeAccess<'a> {
     /// `cellCagInfo`; empty without it.
     cell_cags: Vec<&'a str>,
     disaster_roaming: bool,
+    /// Non-seamless WLAN offload (TS 33.501 Annex S).
+    nswo: bool,
 }
 
 impl<'a> UeAccess<'a> {
     /// The answer is a refusal when a member has not its type, or asks for an authentication
-    /// that this UDM does not have: NSWO, AUN3 and N5GC devices.
+    /// that this UDM does not have: AUN3 and N5GC devices.
     fn of(auth_info: &'a serde_json::Value) -> Result<Self, Box<SbiResponse>> {
         let incorrect = |member: &str| {
             let detail = format!("AuthenticationInfoRequest.{member} is not valid");
@@ -4242,7 +4415,8 @@ impl<'a> UeAccess<'a> {
             Some(value) => value.as_bool().ok_or_else(|| incorrect(member)),
         };
         let disaster_roaming = is_set("disasterRoamingInd")?;
-        for member in ["nswoInd", "aun3Ind", "n5gcInd"] {
+        let nswo = is_set("nswoInd")?;
+        for member in ["aun3Ind", "n5gcInd"] {
             if is_set(member)? {
                 return Err(Box::new(send_problem(
                     501,
@@ -4263,6 +4437,7 @@ impl<'a> UeAccess<'a> {
         Ok(Self {
             cell_cags,
             disaster_roaming,
+            nswo,
         })
     }
 }
@@ -4373,22 +4548,27 @@ async fn generate_auth_data(
         }
     };
 
+    // #3202: before anything is read for the UE.
+    let access = match UeAccess::of(&auth_info) {
+        Ok(access) => access,
+        Err(refusal) => return *refusal,
+    };
     // TS 33.501 §6.1.2: verify the serving network name is well-formed before
     // generating any authentication material (anti-bidding-down: a malformed
-    // or non-5G SNN must not yield a 5G AV).
-    if !validate_serving_network_name(serving_network_name) {
+    // or non-5G SNN must not yield a 5G AV). For NSWO it is the Access Network Identity
+    // (Annex S.3.2 step 5), which is for nothing else.
+    let is_valid = if access.nswo {
+        serving_network_name == "5G:NSWO"
+    } else {
+        validate_serving_network_name(serving_network_name)
+    };
+    if !is_valid {
         return send_problem(
             403,
             "SERVING_NETWORK_NOT_AUTHORIZED",
             &format!("Invalid serving network name '{serving_network_name}'"),
         );
     }
-
-    // #3202: before anything is read for the UE.
-    let access = match UeAccess::of(&auth_info) {
-        Ok(access) => access,
-        Err(refusal) => return *refusal,
-    };
     if access.disaster_roaming
         && !udm_self()
             .read()
@@ -4465,6 +4645,19 @@ async fn generate_auth_data(
         .get("authenticationMethod")
         .and_then(|v| v.as_str())
         .unwrap_or("5G_AKA");
+    // TS 33.501 Annex S.3.2 step 7; TS 29.505 Table 5.4.2.2-1: absent is not allowed.
+    if access.nswo && auth_sub_json["nswoAllowed"] != true {
+        return send_problem(
+            403,
+            "AUTHENTICATION_REJECTED",
+            "the subscription does not allow NSWO",
+        );
+    }
+    let auth_method = if access.nswo {
+        "EAP_AKA_PRIME"
+    } else {
+        auth_method
+    };
     if auth_method != "5G_AKA" && auth_method != "EAP_AKA_PRIME" {
         return send_problem(
             501,
@@ -4535,7 +4728,6 @@ async fn generate_auth_data(
         ue.clone()
     };
 
-    ue.serving_network_name = Some(serving_network_name.to_string());
     ue.supi = Some(supi.clone());
     // #115
     ue.algorithm_id = algorithm_id.clone();
@@ -4561,7 +4753,11 @@ async fn generate_auth_data(
     // it. That is the AUSF named here, so record it now — before #84 the IE was
     // validated and then dropped, leaving sor.rs / upu.rs to pick an arbitrary
     // AUSF and produce a MAC the UE cannot verify.
-    ue.ausf_instance_id = Some(ausf_instance_id.to_string());
+    // After NSWO no AUSF has a KAUSF of it: the earlier one still counts (#2657).
+    if !access.nswo {
+        ue.serving_network_name = Some(serving_network_name.to_string());
+        ue.ausf_instance_id = Some(ausf_instance_id.to_string());
+    }
 
     let k_bytes = crate::nudm_handler::hex_to_bytes(k_hex);
     let opc_bytes = crate::nudm_handler::hex_to_bytes(opc_hex);
@@ -4807,7 +5003,7 @@ fn wrong_serving_network() -> SbiResponse {
 }
 
 pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse {
-    log::info!("Auth Event: SUPI={supi}");
+    log::info!("Auth Event: {ue}", ue = log_ue(supi));
 
     let body = match &request.http.content {
         Some(content) => content,
@@ -4883,12 +5079,16 @@ pub async fn handle_auth_event(supi: &str, request: &SbiRequest) -> SbiResponse 
         }
         Ok(r) => {
             log::warn!(
-                "[{supi}] UDR auth-status PUT returned {} (degraded)",
-                r.status
+                "[{ue}] UDR auth-status PUT returned {} (degraded)",
+                r.status,
+                ue = log_ue(supi)
             );
         }
         Err(e) => {
-            log::warn!("[{supi}] UDR auth-status PUT failed: {e} (degraded)");
+            log::warn!(
+                "[{ue}] UDR auth-status PUT failed: {e} (degraded)",
+                ue = log_ue(supi)
+            );
         }
     }
 
@@ -4918,7 +5118,10 @@ pub async fn handle_delete_auth(
     auth_event_id: &str,
     request: &SbiRequest,
 ) -> SbiResponse {
-    log::info!("Delete Auth: SUPI={supi} authEventId={auth_event_id}");
+    log::info!(
+        "Delete Auth: {ue} authEventId={auth_event_id}",
+        ue = log_ue(supi)
+    );
 
     let body = match &request.http.content {
         Some(content) => content,
@@ -6198,30 +6401,40 @@ mod tests {
         assert_eq!(result, (adv_seq << 5) | orig_ind);
     }
 
+    /// #2656: the request log. At info level a UE has a name; the line at debug level
+    /// says whose it is.
+    #[tokio::test]
+    async fn the_log_of_a_request_names_the_ue_at_debug_only_2656() {
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        assert!(
+            nextgcore_core::test_log::init(),
+            "premise: the capture logger"
+        );
+        const SUPI: &str = "imsi-001010000926560";
+        let lines = nextgcore_core::test_log::watch(log_ue(SUPI));
+        let identities = nextgcore_core::test_log::watch(SUPI);
+        let path = format!("/nudm-ueau/v1/{SUPI}/auth-events");
+        let answer = udm_sbi_request_handler(SbiRequest::post(&path)).await;
+        assert_eq!(answer.status, 400, "no body");
+        let lines = lines.records();
+        assert!(
+            lines.iter().any(|line| line.contains("Auth Event: ue-")),
+            "{lines:?}"
+        );
+        let whose = format!("Request for {}: POST {path}", log_ue(SUPI));
+        assert!(lines.iter().any(|line| line.contains(&whose)), "{lines:?}");
+        assert_eq!(identities.records().len(), 1, "{:?}", identities.records());
+
+        // A callback path has a token, so it gets no such line.
+        let token = nextgcore_core::test_log::watch("tok-2656");
+        let path = format!("/nudm-callback/v1/{SUPI}/udr-data-change/tok-2656");
+        udm_sbi_request_handler(SbiRequest::post(&path)).await;
+        assert_eq!(token.records().len(), 0, "{:?}", token.records());
+    }
+
     // ========================================================================
     // udmd-12: send_not_implemented helper
     // ========================================================================
-
-    /// #2656: at info level and above the authentication names no subscriber.
-    #[test]
-    fn the_auth_data_log_names_no_subscriber_2656() {
-        let source = include_str!("app.rs");
-        let from = source.find("\nfn av_error_response(").expect("its start");
-        let to = source
-            .find("\npub async fn handle_auth_event(")
-            .expect("its end");
-        let code = &source[from..to];
-        let mut lines = 0;
-        for level in ["log::info!(", "log::warn!(", "log::error!("] {
-            for (at, _) in code.match_indices(level) {
-                let end = code[at..].find(");").expect("the end of the statement");
-                let line = &code[at..at + end];
-                assert!(!line.contains("supi") && !line.contains("suci"), "{line}");
-                lines += 1;
-            }
-        }
-        assert!(lines > 10, "only {lines} log lines found");
-    }
 
     #[test]
     fn test_send_not_implemented_returns_501_with_cause() {
@@ -8186,6 +8399,150 @@ mod tests {
         udm_self().write().unwrap().set_max_ue(64);
     }
 
+    /// The UE context in SMF data is read (#2785, TS 29.503 §5.2.2.2.8), alone and as the data
+    /// set `UEC_SMF`: 404 for a UE that the UDR does not know, empty without a PDU session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_ue_context_in_smf_data_is_read_2785() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr_server, store) = start_mock_udr_context_data().await;
+        let supi = "imsi-001010000002785";
+        let read = async |rest: &str| {
+            let request = SbiRequest::get(format!("/nudm-sdm/v2/{supi}{rest}"));
+            let resp = Box::pin(udm_sbi_request_handler(request)).await;
+            (resp.status, json_body(&resp))
+        };
+        let (alone, set) = ("/ue-context-in-smf-data", "?dataset-names=UEC_SMF");
+        for path in [alone, set] {
+            let (status, problem) = read(path).await;
+            assert_eq!(
+                (status, &problem["cause"]),
+                (404, &"DATA_NOT_FOUND".into()),
+                "{path}"
+            );
+        }
+        let ue = format!("/nudr-dr/v2/subscription-data/{supi}");
+        let put = |path: &str, doc| store.lock().unwrap().insert(format!("{ue}/{path}"), doc);
+        put("provisioned-data", serde_json::json!({}));
+        assert_eq!(read(alone).await, (200, serde_json::json!({})));
+        let wrapped = serde_json::json!({ "uecSmfData": {} });
+        assert_eq!(read(set).await, (200, wrapped));
+
+        let plmn = serde_json::json!({ "mcc": "001", "mnc": "01" });
+        let session = serde_json::json!({
+            "smfInstanceId": "smf-1", "singleNssai": { "sst": 1 }, "dnn": "internet",
+            "plmnId": plmn,
+        });
+        let mut registration = session.clone();
+        registration["pduSessionId"] = 5.into();
+        registration["deregCallbackUri"] = "http://smf.example.org/dereg".into();
+        put("context-data/smf-registrations/5", registration);
+        let data = serde_json::json!({ "pduSessions": { "5": session } });
+        assert_eq!(read(alone).await, (200, data.clone()));
+        let wrapped = serde_json::json!({ "uecSmfData": data });
+        assert_eq!(read(set).await, (200, wrapped));
+        udr_server.stop().await.expect("stop udr");
+        let (status, _) = read(alone).await;
+        assert_eq!(status, 504, "no answer of the UDR is no empty context");
+    }
+
+    /// #3451: a request does not have the futures of all handlers on the stack.
+    #[test]
+    fn the_future_of_a_request_is_small_3451() {
+        let supi = "imsi-001010000003451";
+        let request = SbiRequest::get(format!("/nudm-uecm/v1/{supi}/registrations"));
+        let parts = ["nudm-uecm", "v1", supi, "registrations"];
+        let uecm = route_uecm_registrations(supi, &parts, "GET", &request, "");
+        assert!(std::mem::size_of_val(&uecm) < 8_000);
+        let sdm = route_nudm_sdm(&parts, "GET", &request, "");
+        assert!(std::mem::size_of_val(&sdm) < 1_000);
+        drop((uecm, sdm));
+        assert!(std::mem::size_of_val(&udm_sbi_request_handler(request)) < 4_000);
+    }
+
+    /// The AMF gets the reason of the HSS (#2779), although its registration is still stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_amf_hears_why_the_hss_ends_its_registration_2779() {
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let (udr_server, store) = start_mock_udr_context_data().await;
+        let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = told.clone();
+        let (amf, addr) =
+            nextgcore_sbi::test_support::sbi_server_on_free_port(move |req: SbiRequest| {
+                let body = req.http.content.as_deref().unwrap_or("null");
+                let body: serde_json::Value = serde_json::from_str(body).expect("json");
+                sink.lock().unwrap().push((req.header.uri.clone(), body));
+                async { SbiResponse::with_status(204) }
+            })
+            .await;
+
+        let supi = "imsi-001010000002779";
+        let mut body = amf_reg_body("amf-hss", "NR");
+        body["deregCallbackUri"] = format!("http://{addr}/dereg").into();
+        let send = async |write: (&str, &str, &serde_json::Value)| {
+            let request = uecm_request(write, supi, None, None);
+            let resp = Box::pin(udm_sbi_request_handler(request)).await;
+            crate::notify_queue::wait_idle(supi).await;
+            resp.status
+        };
+        assert_eq!(send(("PUT", "amf-3gpp-access", &body)).await, 201);
+        let reason = "5GS_TO_EPS_MOBILITY_UE_INITIAL_REGISTRATION";
+        let info = serde_json::json!({ "deregReason": reason });
+        assert_eq!(
+            send(("POST", "amf-3gpp-access/dereg-amf", &info)).await,
+            204
+        );
+        let data = serde_json::json!({ "deregReason": reason, "accessType": "3GPP_ACCESS" });
+        assert_eq!(*told.lock().unwrap(), [("/dereg".to_string(), data)]);
+        let path = format!("/nudr-dr/v2/subscription-data/{supi}/context-data/amf-3gpp-access");
+        assert_eq!(store.lock().unwrap()[&path]["purgeFlag"], true);
+        let read = SbiRequest::get(format!("/nudm-sdm/v2/{supi}/ue-context-in-amf-data"));
+        let resp = Box::pin(udm_sbi_request_handler(read)).await;
+        assert_eq!(resp.status, 404, "no AMF serves the UE");
+        amf.stop().await.expect("stop amf");
+        udr_server.stop().await.expect("stop udr");
+    }
+
+    /// The registration for non-3GPP access has no custom operation (#2779, TS 29.503 Table
+    /// 6.2.3.1-1).
+    #[tokio::test]
+    async fn the_hss_ends_no_non_3gpp_registration_2779() {
+        let none = serde_json::Value::Null;
+        for (operation, status) in [
+            ("dereg-amf", 405),
+            ("pei-update", 501),
+            ("roaming-info-update", 501),
+        ] {
+            for (access, status) in [("amf-non-3gpp-access", 404), ("amf-3gpp-access", status)] {
+                let resource = format!("{access}/{operation}");
+                let request = uecm_request(("GET", &resource, &none), "imsi-1", None, None);
+                let resp = Box::pin(udm_sbi_request_handler(request)).await;
+                assert_eq!(resp.status, status, "{resource}");
+            }
+        }
+        let body = serde_json::json!({ "deregReason": "5GS_TO_EPS_MOBILITY" });
+        let write = ("POST", "amf-non-3gpp-access/dereg-amf", &body);
+        let resp = Box::pin(udm_sbi_request_handler(uecm_request(
+            write, "imsi-1", None, None,
+        )))
+        .await;
+        assert_eq!(
+            (resp.status, &json_body(&resp)["cause"]),
+            (404, &"RESOURCE_URI_NOT_FOUND".into())
+        );
+    }
+
     /// Criterion 3: every remaining TS 29.503 per-SUPI SDM data set is ROUTED, and
     /// answers a data-derived status rather than 405 or 501.
     ///
@@ -8209,7 +8566,6 @@ mod tests {
 
         let supi = "imsi-001010000000228";
         for resource in [
-            "ue-context-in-smf-data",
             "ue-context-in-smsf-data",
             "sms-data",
             "sms-mng-data",
@@ -8248,7 +8604,7 @@ mod tests {
         }
 
         // The complement: a resource that is genuinely not a Nudm_SDM data set is
-        // still 404 RESOURCE_URI_NOT_FOUND, so routing the twelve above did not
+        // still 404 RESOURCE_URI_NOT_FOUND, so routing those above did not
         // turn the router into an accept-anything.
         let resp = client
             .get(&format!("/nudm-sdm/v2/{supi}/not-a-data-set"))
@@ -8637,7 +8993,11 @@ mod tests {
             .get(&reg("amf-3gpp-access"))
             .await
             .expect("GET after dereg");
-        assert_eq!(resp.status, 404, "the 3GPP registration is gone");
+        assert_eq!(
+            (resp.status, &json_body(&resp)["purgeFlag"]),
+            (200, &true.into()),
+            "the 3GPP registration is over"
+        );
         let resp = client
             .get(&reg("amf-non-3gpp-access"))
             .await
@@ -8936,7 +9296,9 @@ mod tests {
         };
         let put = async |psi: u8, body: &serde_json::Value| {
             let resource = format!("smf-registrations/{psi}");
-            let request = uecm_request(("PUT", &resource, body), supi, None, None);
+            let mut body = body.clone();
+            body["pduSessionId"] = psi.into();
+            let request = uecm_request(("PUT", &resource, &body), supi, None, None);
             let status = Box::pin(udm_sbi_request_handler(request)).await.status;
             crate::notify_queue::wait_idle(supi).await;
             status
@@ -9695,6 +10057,8 @@ mod tests {
         /// The answer to a GET of the am-data.
         am_data: std::sync::Mutex<(u16, serde_json::Value)>,
         am_data_reads: std::sync::atomic::AtomicUsize,
+        /// `nswoAllowed` of the authentication subscription.
+        nswo_allowed: std::sync::Mutex<serde_json::Value>,
     }
 
     impl OneUeUdr {
@@ -9736,6 +10100,7 @@ mod tests {
                     "encOpcKey": TEST_OPC_HEX,
                     "authenticationManagementField": "8000",
                     "sequenceNumber": { "sqn": format!("{:012x}", *sqn) },
+                    "nswoAllowed": *self.nswo_allowed.lock().unwrap(),
                 }))
                 .unwrap()
         }
@@ -9829,7 +10194,6 @@ mod tests {
             (one.clone(), json!({ "cellCagInfo": "0000000A" }), INCORRECT),
             (one.clone(), cag(&["0000000A", "A"]), INCORRECT),
             (one.clone(), cag(&["0000000g"]), INCORRECT),
-            (one.clone(), json!({ "nswoInd": true }), UNSUPPORTED),
             (one.clone(), json!({ "aun3Ind": true }), UNSUPPORTED),
             (one.clone(), json!({ "n5gcInd": true }), UNSUPPORTED),
             (one.clone(), json!({ "nswoInd": "true" }), INCORRECT),
@@ -9858,6 +10222,74 @@ mod tests {
         let roaming = ask_for_a_vector(supi, json!({ "disasterRoamingInd": true })).await;
         allow(false);
         assert_eq!(roaming.0, 200, "the operator allows it");
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+        server.stop().await.expect("stop");
+    }
+
+    /// TS 33.501 Annex S.3.2 steps 6 and 7: a WLAN gets an EAP-AKA' vector for the network
+    /// "5G:NSWO", if the subscription allows it, whatever method the UE has in the 5GS. The
+    /// AUSF with the KAUSF stays the one of the 5GS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_wlan_gets_a_vector_of_its_own_2657() {
+        use serde_json::json;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let udr = Arc::new(OneUeUdr::default());
+        let server = udr.start().await;
+        let supi = "imsi-001010000026571";
+        assert_eq!(ask_for_a_vector(supi, json!({})).await.0, 200);
+        let nswo = json!({ "servingNetworkName": "5G:NSWO", "nswoInd": true, "ausfInstanceId": "ausf-wlan" });
+        let other = (403, "SERVING_NETWORK_NOT_AUTHORIZED");
+        let rejected = (403, "AUTHENTICATION_REJECTED");
+        for (allowed, more, expected) in [
+            (json!(null), nswo.clone(), rejected),
+            (json!(false), nswo.clone(), rejected),
+            (json!("true"), nswo.clone(), rejected),
+            (json!(true), json!({ "nswoInd": true }), other),
+            (
+                json!(true),
+                json!({ "servingNetworkName": "5G:NSWO" }),
+                other,
+            ),
+            (
+                json!(true),
+                json!({ "servingNetworkName": "5G:NSWO", "nswoInd": false }),
+                other,
+            ),
+        ] {
+            *udr.nswo_allowed.lock().unwrap() = allowed;
+            let before = *udr.sqn.lock().unwrap();
+            let (status, cause) = ask_for_a_vector(supi, more.clone()).await;
+            assert_eq!((status, &cause[..]), expected, "{more}");
+            assert_eq!(*udr.sqn.lock().unwrap(), before, "{more}: the SQN");
+        }
+
+        let request = SbiRequest::post("/").with_json_body(&nswo).unwrap();
+        let body = json_body(&handle_generate_auth_data(supi, &request).await);
+        assert_eq!(body["authType"], "EAP_AKA_PRIME");
+        assert_eq!(body["supi"], supi);
+        let vector = &body["authenticationVector"];
+        assert_eq!(vector["avType"], "EAP_AKA_PRIME");
+        assert!(vector.get("kausf").is_none());
+        let bytes = |member: &str| unhex(vector[member].as_str().unwrap());
+        let k: [u8; 16] = unhex(TEST_K_HEX).try_into().unwrap();
+        let opc: [u8; 16] = unhex(TEST_OPC_HEX).try_into().unwrap();
+        let rand: [u8; 16] = bytes("rand").try_into().unwrap();
+        let (_, ck, ik, ..) = nextgcore_crypt::milenage::milenage_f2345(&opc, &k, &rand).unwrap();
+        let sqn_ak: [u8; 6] = bytes("autn")[..6].try_into().unwrap();
+        let (ck, ik) =
+            nextgcore_crypt::kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, "5G:NSWO", &sqn_ak);
+        assert_eq!((bytes("ckPrime"), bytes("ikPrime")), (ck.into(), ik.into()));
+
+        let ue = udm_self().read().unwrap().ue_find_by_supi(supi).unwrap();
+        assert_eq!(ue.ausf_instance_id.as_deref(), Some("ausf-3202"));
+        assert_eq!(ue.serving_network_name.as_deref(), Some(TEST_SNN));
         std::env::remove_var("UDR_SBI_ADDR");
         std::env::remove_var("UDR_SBI_PORT");
         server.stop().await.expect("stop");

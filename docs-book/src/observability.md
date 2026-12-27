@@ -88,6 +88,8 @@ Recorded by the shared SBI server and NRF heartbeat worker (`nextgcore-sbi`), so
 | `amf_registered_ue_count` | gauge | | UEs in RM-REGISTERED (Registration Complete received) |
 | `amf_connected_ue_count` | gauge | | UEs with an N1 signalling connection (CM-CONNECTED) |
 | `nextgcore_amf_active_sessions` | gauge | | PDU sessions the AMF holds |
+| `amf_udm_restoration_waiting_ues` | gauge | | UEs whose registration is not yet restored at the UDM after a data loss. Alarm on it, see [the AMF](configuration/amf.md#restoration-at-the-udm) |
+| `amf_udm_restoration_ues_total` | counter | `result` | UEs that left the restoration: `restored`, `registered_elsewhere`, `given_up` |
 | `amf_gnb_count` | gauge | | NG-RAN nodes whose NG Setup succeeded |
 | `amf_gnb_associations` | gauge | | SCTP associations from NG-RAN nodes |
 | `amf_registration_requests_total` | counter | `type` (`initial`, `mobility`, `periodic`, `emergency`, `snpn_onboarding`, `disaster_roaming_mobility`, `disaster_roaming_initial`, `reserved`) | Registration Requests received |
@@ -161,6 +163,8 @@ See [SMF configuration](configuration/smf.md#unconfirmed-session-deletions-2658)
 | `smf_n4_deletions_unconfirmed` | gauge | | Sessions a UPF has or may have and no SM context has, until their deletion is confirmed |
 | `smf_n4_establishments_unanswered` | gauge | | Those of them whose PFCP Session Establishment got no answer |
 | `smf_ipv4_pool_held_addresses` | gauge | | UE addresses of released sessions held for them |
+| `smf_udm_restoration_waiting_sessions` | gauge | | PDU sessions whose registration is not yet restored at the UDM after a data loss. Alarm on it, see [the SMF](configuration/smf.md#restoration-at-the-udm-smfudm_restoration) |
+| `smf_udm_restoration_sessions_total` | counter | `result` | PDU sessions that left the restoration: `restored`, `registered_elsewhere`, `given_up` |
 
 ### NRF families (`src/bins/nextgcore-nrfd/src/metrics.rs`, #1334)
 

@@ -4360,6 +4360,10 @@ async fn only_an_authentication_failure_gives_an_authentication_reject() {
 
     let no_kseaf = r#"{"authResult":"AUTHENTICATION_SUCCESS"}"#;
     let short_kseaf = r#"{"authResult":"AUTHENTICATION_SUCCESS","kseaf":"77"}"#;
+    let long_kseaf = serde_json::json!({
+        "authResult": "AUTHENTICATION_SUCCESS", "kseaf": "77".repeat(33),
+    })
+    .to_string();
     let lost = r#"{"status":404,"cause":"CONTEXT_NOT_FOUND"}"#;
     let failure = r#"{"authResult":"AUTHENTICATION_FAILURE"}"#;
     for (n, (what, status, body, ue_failed)) in [
@@ -4369,6 +4373,7 @@ async fn only_an_authentication_failure_gives_an_authentication_reject() {
         ("no result", 200, "{}", false),
         ("no KSEAF", 200, no_kseaf, false),
         ("short KSEAF", 200, short_kseaf, false),
+        ("long KSEAF", 200, &long_kseaf, false),
         ("no peer", 0, "", false),
         ("the UE failed", 200, failure, true),
     ]

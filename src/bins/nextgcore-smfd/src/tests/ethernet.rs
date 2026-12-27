@@ -22,6 +22,8 @@ fn session(macs: &[Mac], vlans: &[u16], tag_type: TagType) -> Session {
             inactivity_secs: 300,
             ..Default::default()
         }),
+        arp_proxy: false,
+        nd_proxy: false,
     }
 }
 
@@ -84,7 +86,7 @@ fn the_settings_are_checked_3509() {
     let parsed = |yaml: &str| parse(serde_yaml::from_str(yaml).map_err(|e| e.to_string())?);
     let all = parsed(
         "[{dnn: factory, allowed_vlan_tags: [7, 4094], vlan_tag_type: S_TAG}, \
-          {mac_inactivity_time: 60}]",
+          {mac_inactivity_time: 60, arp_proxy: true, nd_proxy: true}]",
     )
     .unwrap();
     let of = |n: usize| all[n].settings.clone();
@@ -95,6 +97,8 @@ fn the_settings_are_checked_3509() {
     assert_eq!(of(0).mac_inactivity_secs, 300);
     assert_eq!((of(1).vlans, of(1).tag_type), (vec![], TagType::CTag));
     assert_eq!(of(1).mac_inactivity_secs, 60);
+    assert_eq!([0, 1].map(|n| of(n).arp_proxy), [false, true]);
+    assert_eq!([0, 1].map(|n| of(n).nd_proxy), [false, true]);
     let many = format!("[{{allowed_vlan_tags: {:?}}}]", Vec::from_iter(1..=17));
     for (wrong, why) in [
         ("[{allowed_vlan_tags: [0]}]", "VLAN ID"),
@@ -419,4 +423,79 @@ fn the_reports_of_the_upf_are_counted_by_vlan_3509() {
     assert!(full.seen(&reported(144, &[of(3)], None)), "known");
     assert!(!full.seen(&reported(144, &[of(MOST_REPORTED)], None)));
     assert_eq!(full.in_use.len(), MOST_REPORTED);
+}
+
+/// The PDRs for ARP packets and Neighbour Solicitations (TS 29.244 §5.13.3): just before PDRs 1
+/// and 2, with their limits.
+#[test]
+fn the_pdrs_for_requests_3554() {
+    let without = session(&[A], &[7, 8], TagType::CTag);
+    let with = Session {
+        arp_proxy: true,
+        nd_proxy: true,
+        ..without.clone()
+    };
+    let pdr = |pdr_id, source_interface| {
+        let mut pdr = PdrParams {
+            pdr_id,
+            precedence: crate::n4_build::MATCH_ALL_PDR_PRECEDENCE,
+            source_interface,
+            far_id: Some(pdr_id.into()),
+            qer_id: Some(1),
+            urr_ids: vec![1],
+            ..Default::default()
+        };
+        with.complete(&mut pdr, "factory");
+        pdr
+    };
+    let of = |vid| [tlv(136, &[8, 6]), tlv(134, &[4, 0, vid])].concat();
+    for (id, interface, macs, urrs) in [(1, 0, of_ue(A), vec![1, 2]), (2, 1, vec![], vec![1])] {
+        let beside = pdr(id, interface);
+        assert!(without.proxy_rules(&beside).is_empty());
+        let [arp, nd] = with.proxy_rules(&beside).try_into().unwrap();
+        // This one has the filters of the other, and the application.
+        assert_eq!((nd.pdr_id, nd.far_id), (id + 7, Some(id.into())));
+        assert_eq!(nd.precedence, beside.precedence - 1);
+        assert_eq!(nd.ethernet_filters, beside.ethernet_filters);
+        assert_eq!(nd.application_id, Some("ipv6-neighbour-solicitation"));
+        assert_eq!((nd.qer_id, &nd.urr_ids), (Some(1), &urrs));
+        assert_eq!((arp.application_id, beside.application_id), (None, None));
+        assert_eq!((arp.pdr_id, arp.far_id), (id + 5, Some(id.into())));
+        assert_eq!(arp.precedence, beside.precedence - 1);
+        assert_eq!((arp.qer_id, arp.urr_ids), (Some(1), urrs));
+        assert_eq!(arp.network_instance, beside.network_instance);
+        assert_eq!(arp.ethernet_session, beside.ethernet_session);
+        let filters = [7, 8].map(|vid| [&macs[..], &of(vid)].concat());
+        assert_eq!(arp.ethernet_filters, filters);
+    }
+    let changed = |session: &Session| {
+        let mut pdrs = vec![(1, vec![1, 9]), (2, vec![9]), (0x200, vec![3])];
+        session.change_proxy_rules(&mut pdrs);
+        pdrs.split_off(3)
+    };
+    let (up, down) = (vec![1, 9], vec![9]);
+    let both = [
+        (6, up.clone()),
+        (8, up.clone()),
+        (7, down.clone()),
+        (9, down),
+    ];
+    assert_eq!(changed(&with), both);
+    let of = |arp_proxy, nd_proxy| Session {
+        arp_proxy,
+        nd_proxy,
+        ..without.clone()
+    };
+    for (one, id, flags) in [(of(true, false), 6, 1), (of(false, true), 8, 2)] {
+        assert_eq!(changed(&one)[0], (id, up.clone()));
+        assert_eq!((changed(&one).len(), one.proxying()), (2, flags));
+    }
+    assert_eq!((with.proxying(), without.proxying()), (3, 0));
+    assert_eq!(changed(&without), []);
+    // A session of a state file from before has none.
+    let mut old = serde_json::to_value(&with).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("arpProxy").is_some());
+    assert!(old.as_object_mut().unwrap().remove("ndProxy").is_some());
+    let old: Session = serde_json::from_value(old).unwrap();
+    assert_eq!(old, without);
 }

@@ -298,6 +298,9 @@ async fn each_peer_is_told_of_the_frames_3509() {
     };
     let to = find_ie(far(1), ie::FORWARDING_PARAMETERS).unwrap();
     assert_eq!(find_ie(to, 22), Some(&b"internet"[..]));
+    // Nobody answers ARP requests for its devices without the setting.
+    assert_eq!(find_ie(to, ie::PROXYING), None);
+    assert_eq!(find_ie(far(2), ie::FORWARDING_PARAMETERS), None);
     assert_eq!(find_ie(far(4), ie::APPLY_ACTION).unwrap()[0], 1, "DROP");
     let urrs = all_of(&body, ie::CREATE_URR);
     let macs = urrs.iter().find(|u| u32_of(find_ie(u, ie::URR_ID)) == 2);
@@ -828,6 +831,90 @@ async fn a_pcc_rule_is_for_frames_3509() {
     pcf.server.stop().await.ok();
 }
 
+/// With `arp_proxy` and `nd_proxy` the UPF is asked to answer ARP requests and Neighbour
+/// Solicitations (TS 29.244 §5.13.3), and what the SMF changes for PDRs 1 and 2 it changes for
+/// the PDRs of these too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_upf_is_asked_to_answer_requests_3554() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let stand_in = stand_in::associated_upf().await;
+    stand_in.client.forwards_ethernet_for_test(true).await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    let _config = Configured::new(POOL, ONLY);
+    let _none = NoSettings;
+    settings("[{dnn: internet, arp_proxy: true, nd_proxy: true}]");
+    let pcf = Pcf::new(json!({ "smPolicyId": "p-3554" })).await;
+    let supi = "imsi-001010000035540";
+    make(supi, 5, Some(ETHERNET)).await;
+    side_effects_settled().await;
+    let (reference, binding) = contexts_of(supi).remove(0);
+
+    let body = stand_in.establishment_bodies().remove(0);
+    let pdrs = create_pdrs(&body);
+    let mut ids = Vec::from_iter(pdrs.iter().map(|p| id_of(p, ie::PDR_ID)));
+    ids.sort();
+    assert_eq!(ids, [1, 2, 6, 7, 8, 9]);
+    let arp = [0, 136, 0, 2, 8, 6];
+    for (id, filters) in [
+        (1, vec![]),
+        (2, vec![]),
+        (6, vec![&arp[..]]),
+        (7, vec![&arp]),
+        (8, vec![]),
+        (9, vec![]),
+    ] {
+        let pdr = pdrs.iter().find(|p| id_of(p, ie::PDR_ID) == id).unwrap();
+        let pdi = find_ie(pdr, ie::PDI).unwrap();
+        assert_eq!(all_of(pdi, 132), filters, "PDR {id}");
+        let application = (id > 7).then_some(&b"ipv6-neighbour-solicitation"[..]);
+        assert_eq!(find_ie(pdi, ie::APPLICATION_ID), application, "PDR {id}");
+    }
+    for id in [1, 2] {
+        let fars = all_of(&body, ie::CREATE_FAR);
+        let far = fars.iter().find(|f| u32_of(find_ie(f, ie::FAR_ID)) == id);
+        let to = find_ie(far.unwrap(), ie::FORWARDING_PARAMETERS).unwrap();
+        assert_eq!(find_ie(to, ie::PROXYING), Some(&[3][..]), "FAR {id}");
+    }
+
+    stand_in.clear_seen();
+    let limit = json!({
+        "sessRules": { "s": { "sessRuleId": "s", "refUmData": "month" } },
+        "umDecs": { "month": { "umId": "month", "volumeThreshold": 5000 } },
+        "policyCtrlReqTriggers": ["US_RE"],
+    });
+    let body = json!({ "smPolicyDecision": limit }).to_string();
+    let request = SbiRequest::post("/").with_body(body, "application/json");
+    let answer = handle_sm_policy_notify(&reference, &request).await;
+    assert!((200..300).contains(&answer.status));
+    let of_pdr = |id: u16| {
+        let bodies = stand_in.modification_bodies();
+        let updates = bodies.iter().flat_map(|b| all_of(b, 9));
+        let mut updates = updates.filter(|u| id_of(u, ie::PDR_ID) == id);
+        let urrs = all_of(updates.next()?, ie::URR_ID).into_iter();
+        Some(Vec::from_iter(urrs.map(|u| u32_of(Some(u)))))
+    };
+    until("the limit at the UPF", || of_pdr(1).is_some()).await;
+    for id in [6, 8] {
+        assert_eq!(of_pdr(id), Some(vec![1, 0x101, 2]));
+        assert_eq!(of_pdr(id + 1), Some(vec![1, 0x101]));
+    }
+
+    // A QER of its own for the default flow, too.
+    let mut wanted = policy::PolicyDecision::config_default();
+    wanted.def_five_qi = 1;
+    let rates = json!({ "gbrUl": "1 Mbps", "gbrDl": "1 Mbps" });
+    wanted.def_rates.merge(&rates);
+    let change = default_flow::modification(Some(&binding), &wanted, binding.qfi);
+    let mut changed = change.update_pdr_qers.clone();
+    changed.sort();
+    assert_eq!(changed, [1, 2, 6, 7, 8, 9].map(|pdr| (pdr, vec![2])));
+    std::env::remove_var("PCF_URI");
+    pcf.server.stop().await.ok();
+}
+
 fn frame(to: [u8; 6], from: [u8; 6]) -> Vec<u8> {
     [&to[..], &from, &[0x88, 0xB5], b"payload"].concat()
 }
@@ -850,6 +937,8 @@ async fn frames_go_both_ways_through_a_real_upf_3509() {
     smf_context_init(64, 256, 512);
     iupf::set(None);
     let _config = Configured::new(POOL, BESIDE);
+    let _none = NoSettings;
+    settings("[{dnn: internet, arp_proxy: true, nd_proxy: true}]");
     let (srv, _, answer, _) = udm_answering().await;
     let data = json!({
         "pduSessionTypes": { "defaultSessionType": "ETHERNET" },
@@ -941,6 +1030,26 @@ async fn frames_go_both_ways_through_a_real_upf_3509() {
     lan.send(&frame(A, HOST)).await.unwrap();
     let got = tokio::time::timeout(wait, at_gnb(&target, 0x902)).await;
     assert_eq!(got.expect("at the target"), frame(A, HOST));
+
+    // #3554: the UPF answers an ARP request for the UE, as the first rules of the SMF had it.
+    let arp = |to: [u8; 6], op, from: ([u8; 6], u8), of: ([u8; 6], u8)| {
+        let head = [&to[..], &from.0, &[8, 6, 0, 1, 8, 0, 6, 4, 0, op]].concat();
+        let ip = |last| [192, 0, 2, last];
+        [&head[..], &from.0, &ip(from.1), &of.0, &ip(of.1)].concat()
+    };
+    let asks = |from, for_ip| arp([0xFF; 6], 1, from, ([0; 6], for_ip));
+    sends(&socket, &asks((A, 1), 9));
+    let n = tokio::time::timeout(wait, lan.recv(&mut buf)).await;
+    let n = n.expect("the request of the UE").unwrap();
+    assert_eq!(buf[..n], asks((A, 1), 9));
+    lan.send(&asks((HOST, 9), 1)).await.unwrap();
+    let n = tokio::time::timeout(wait, lan.recv(&mut buf)).await;
+    let n = n.expect("the answer of the UPF").unwrap();
+    assert_eq!(buf[..n], arp(HOST, 2, (A, 1), (HOST, 9)));
+    // The next frame that the UE gets is the one after the request.
+    lan.send(&frame(A, HOST)).await.unwrap();
+    let got = tokio::time::timeout(wait, at_gnb(&target, 0x902)).await;
+    assert_eq!(got.expect("the frame after it"), frame(A, HOST));
 
     release(&reference).await;
     side_effects_settled().await;

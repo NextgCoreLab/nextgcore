@@ -86,6 +86,14 @@ fn registered_before(id: u64, ran: u32, udm: u16) -> UeNasContext {
     s
 }
 
+/// #3451: the completion does not have all its calls on the stack.
+#[test]
+fn the_futures_of_a_completion_are_small_3451() {
+    let ue = Box::new(registered_at_peers(1, 1));
+    let (all, calls) = crate::ngap_path::registration_steps::completion_sizes(ue);
+    assert!(all < 2_000 && calls < 3_000, "{all} {calls}");
+}
+
 async fn complete(rig: &mut Rig, id: u64, ran: u32) {
     rig.server
         .complete_registration(ASSOC, id, ran)
@@ -477,6 +485,7 @@ async fn a_registration_cut_off_keeps_the_earlier_one() {
     assert_eq!(s.policy_association_id.as_deref(), Some("am-old"));
     let token = s.amf_ue.uecm_dereg_token.clone().expect("a token");
     assert_ne!(token, "token-old");
+    assert!(s.amf_ue.udm_synchronization.at.is_some());
     assert!(!s.amf_ue.uecm_registration_running);
     assert_eq!(
         ended(&seen, 2).await,
@@ -533,6 +542,8 @@ async fn a_failed_registration_leaves_a_registered_ue_as_it_was() {
             assert_eq!(s.policy_association_id.as_deref(), Some("am-old"), "{case}");
             let token = s.amf_ue.uecm_dereg_token.clone().expect("a token");
             assert_eq!(token == "token-old", refuse == "one silent put", "{case}");
+            let synchronized = s.amf_ue.udm_synchronization.at;
+            assert_eq!(synchronized.is_some(), token != "token-old", "{case}");
             let at_udm = seen
                 .lock()
                 .expect("seen")
@@ -605,6 +616,7 @@ async fn completions_of_one_subscriber_follow_each_other() {
     assert_eq!(uecm, ["PUT", "PATCH", "PUT"]);
     let s = rig.server.ue_auth_state.get(second.0).expect("second");
     assert!(s.amf_ue.uecm_dereg_token.is_some());
+    assert!(s.amf_ue.udm_synchronization.at.is_some());
     nf.stop().await.expect("stop");
 }
 

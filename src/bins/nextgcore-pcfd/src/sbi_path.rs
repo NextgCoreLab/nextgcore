@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::{Factor, Producer, Wanted};
 use nextgcore_sbi::error::{SbiError, SbiResult};
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::subscriber::{Subscriber, UE_POLICY_DATA};
 use nextgcore_sbi::types::{NfType, SbiServiceType, UriScheme};
@@ -884,14 +885,15 @@ pub(crate) fn session_data_for_reevaluation(
         Err(e) => {
             let stored = sess.authorised_session_data.clone();
             log::warn!(
-                "[{supi}] {what} for sm_policy_id={}: session data unreadable ({e}); \
+                "[{ue}] {what} for sm_policy_id={}: session data unreadable ({e}); \
                  {}",
                 sess.sm_policy_id,
                 if stored.is_some() {
                     "using the session data the current decision was built from"
                 } else {
                     "nothing stored to fall back to"
-                }
+                },
+                ue = log_ue(supi)
             );
             stored
         }
@@ -935,9 +937,10 @@ pub(crate) fn build_sm_policy_notification(
     };
     let Some(sd) = session_data_for_reevaluation(sess, &supi, "SM policy update notify") else {
         log::warn!(
-            "[{supi}] SM policy update notify for sm_policy_id={}: no session data, so \
+            "[{ue}] SM policy update notify for sm_policy_id={}: no session data, so \
              no notify is sent and the SMF keeps the policy it has",
-            sess.sm_policy_id
+            sess.sm_policy_id,
+            ue = log_ue(&supi)
         );
         return None;
     };
@@ -1053,26 +1056,69 @@ pub(crate) fn apply_policy_dnn_charging(
     chg_decs: &mut serde_json::Value,
     dnn_data: Option<&serde_json::Value>,
 ) -> bool {
-    let Some(d) = dnn_data else {
-        return false;
-    };
-    let online = d.get("online").and_then(|v| v.as_bool());
-    let offline = d.get("offline").and_then(|v| v.as_bool());
-    if online.is_none() && offline.is_none() {
-        return false;
-    }
     let Some(map) = chg_decs.as_object_mut() else {
         return false;
     };
-    for (_id, chg) in map.iter_mut() {
-        if let Some(o) = online {
-            chg["online"] = serde_json::json!(o);
-        }
-        if let Some(o) = offline {
-            chg["offline"] = serde_json::json!(o);
+    let mut any = false;
+    for chg in map.values_mut() {
+        any |= charge_as_the_dnn(chg, dnn_data);
+    }
+    any
+}
+
+/// The same for one `ChargingData`.
+pub(crate) fn charge_as_the_dnn(
+    chg: &mut serde_json::Value,
+    dnn_data: Option<&serde_json::Value>,
+) -> bool {
+    let mut any = false;
+    for flag in ["online", "offline"] {
+        if let Some(charged) = dnn_data.and_then(|d| d[flag].as_bool()) {
+            chg[flag] = charged.into();
+            any = true;
         }
     }
-    true
+    any
+}
+
+/// The decision in force for `sess` (#2849): what its creation and the notifies since then gave
+/// the SMF, less the rules that the SMF reported as not enforced. `sd` is the session data that
+/// it is built from.
+pub(crate) fn decision_in_force(
+    sess: &crate::context::PcfSess,
+    sd: &crate::nudr_handler::SessionData,
+) -> serde_json::Value {
+    let effective = decision_session_data(sess, sd);
+    let parts = crate::sm_policy_build::build_sm_policy_decision(&sess.sm_policy_id, &effective);
+    let mut chg_decs = parts.chg_decs;
+    apply_policy_dnn_charging(&mut chg_decs, sess.policy_dnn_data.as_ref());
+    let mut policy = serde_json::json!({
+        "sessRules": parts.sess_rules,
+        "pccRules": parts.pcc_rules,
+        "qosDecs": parts.qos_decs,
+        "chgDecs": chg_decs,
+        "traffContDecs": parts.traff_cont_decs,
+    });
+    sess.usage
+        .state_in(&mut policy, sess, crate::usage_mon::Statement::Whole);
+    let mut of_the_afs = crate::npcf_handler::build_af_sm_policy_notification(sess);
+    if let Some(policy) = policy.as_object_mut() {
+        crate::usage_mon::merge(of_the_afs["smPolicyDecision"].take(), policy);
+    }
+    sess.ue_rules.state_in(&mut policy);
+    // What a notify withdraws by name is not there.
+    without_nulls(&mut policy);
+    sess.rule_status.leave_out_failed(&mut policy);
+    let triggers = crate::npcf_handler::with_af_triggers(parts.triggers, sess);
+    policy["policyCtrlReqTriggers"] = triggers.into();
+    policy
+}
+
+fn without_nulls(value: &mut serde_json::Value) {
+    if let Some(members) = value.as_object_mut() {
+        members.retain(|_, v| !v.is_null());
+        members.values_mut().for_each(without_nulls);
+    }
 }
 
 /// Send SM policy control update notify to the SMF over HTTP
@@ -2988,7 +3034,10 @@ pub async fn pcf_udr_get_sm_policy_data(
             Ok(Some(json))
         }
         404 => {
-            log::warn!("nudr-dr returned 404 for SUPI {supi}; using config defaults");
+            log::warn!(
+                "nudr-dr returned 404 for {ue}; using config defaults",
+                ue = log_ue(supi)
+            );
             Ok(None)
         }
         other => Err(UdrError::Status(other)),
@@ -3030,8 +3079,11 @@ async fn udr_get_sm_data(
     supi: &str,
     below: &str,
 ) -> Result<Option<serde_json::Value>, UdrError> {
-    let path = sm_data_path(supi) + below;
-    let resp = udr_send(udr, SbiRequest::get(&path)).await;
+    udr_get(udr, &(sm_data_path(supi) + below)).await
+}
+
+async fn udr_get(udr: &Producer, path: &str) -> Result<Option<serde_json::Value>, UdrError> {
+    let resp = udr_send(udr, SbiRequest::get(path)).await;
     let resp = resp.map_err(|e| UdrError::unanswered("nudr-dr read", &e))?;
     match resp.status {
         200 => {
@@ -3048,6 +3100,21 @@ async fn udr_get_sm_data(
 fn sm_data_path(supi: &str) -> String {
     let ue = percent_encode(supi);
     format!("/nudr-dr/v2/policy-data/ues/{ue}/sm-data")
+}
+
+/// GET the `BdtData` of `reference` (#2874, TS 29.519 §5.2.9) at the UDR of `supi`. `Ok(None)`
+/// when it is not there, or there is no UDR.
+pub async fn pcf_udr_get_bdt_data(
+    supi: &str,
+    reference: &str,
+) -> Result<Option<serde_json::Value>, UdrError> {
+    let reference = percent_encode(reference);
+    let path = format!("/nudr-dr/v2/policy-data/bdt-data/{reference}");
+    let read = |udr: Producer| {
+        let path = path.clone();
+        async move { udr_get(&udr, &path).await }
+    };
+    Box::pin(bounded_udr_read(supi, read)).await
 }
 
 /// GET the UsageMonData of the limit `id` (#2873, TS 29.519 §5.2.6).
@@ -3515,17 +3582,19 @@ pub async fn pcf_unsubscribe_ue_policy_notify(
     };
     if selection.is_targeted() {
         log::info!(
-            "[{supi}] UE policy unsubscribe: serving AMF {}:{} selected by {}",
+            "[{ue}] UE policy unsubscribe: serving AMF {}:{} selected by {}",
             ep.host,
             ep.port,
-            selection.reason()
+            selection.reason(),
+            ue = log_ue(supi)
         );
     } else {
         log::warn!(
-            "[{supi}] UE policy unsubscribe: falling back to AMF {}:{} — {}",
+            "[{ue}] UE policy unsubscribe: falling back to AMF {}:{} — {}",
             ep.host,
             ep.port,
-            selection.reason()
+            selection.reason(),
+            ue = log_ue(supi)
         );
     }
     let client = client_for(&ep, NfType::Amf);

@@ -4,21 +4,28 @@
 //! failure, and again when the context is gone: the peer SEPP answered
 //! `CONTEXT_NOT_FOUND` (TS 29.573 Table 6.2.4.2.2-2), for example after a
 //! restart, or ended the context with `n32f-terminate`. It also replaces a PRINS
-//! context before the SEQ values of its keys are used up.
+//! context before the SEQ values of its keys are used up. When this SEPP stops, [`end`]
+//! ends the contexts.
 
 use std::time::Duration;
 
+use nextgcore_sbi::server::SbiServer;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::context::{sepp_self, SeppNode};
 use crate::n32_server::{
-    configure_peer, initiate_n32c_handshake, wait_for_node, HandshakeError, N32TlsConfig,
+    configure_peer, initiate_n32c_handshake, terminate_contexts, wait_for_node, HandshakeError,
+    N32TlsConfig,
 };
 
 /// The time between two handshakes with a peer that this SEPP starts: this at
 /// first, then twice as long each time, up to [`MAX_DELAY`].
 const FIRST_DELAY: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(60);
+
+/// How long the end of this SEPP waits for the answers to `n32f-terminate`.
+const TERMINATE_LIMIT: Duration = Duration::from_secs(2);
 
 /// When the next handshake with a peer may start. A context that is good for
 /// less than [`MAX_DELAY`] counts like a failure: a peer SEPP that answers every
@@ -113,6 +120,21 @@ pub async fn keep_established(fqdn: String, api_root: String, tls: Option<N32Tls
             seen = context.node_find(node_id).map_or(0, |node| node.handshakes);
         }
     }
+}
+
+/// End N32 when this SEPP stops: the tasks of [`keep_established`], the listener, and then
+/// the PRINS contexts. A peer negotiates again as soon as its context has ended, and must
+/// not get another one from this SEPP.
+pub async fn end(links: Vec<JoinHandle<()>>, listener: Option<SbiServer>) {
+    for link in links {
+        link.abort();
+        let _ = link.await;
+    }
+    if let Some(listener) = listener {
+        let _ = listener.stop().await;
+        log::info!("N32 listener stopped");
+    }
+    terminate_contexts(TERMINATE_LIMIT).await;
 }
 
 /// The SEPP's `/metrics` body.

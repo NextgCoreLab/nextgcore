@@ -80,6 +80,7 @@ The typed loader (`SmfYaml`/`SmfConfig` in `src/bins/nextgcore-smfd/src/main.rs`
 | `smf.policy.no_pcf_listed` | `reject` or `local_policy` | `reject` | What a PDU session gets when the NRF answers and lists no PCF for its S-NSSAI, DNN and SUPI (#2726). `reject`: it is refused (504, 5GSM cause #38). `local_policy`: it gets the policy of this SMF, for a network without dynamic PCC. An NRF that does not answer is a failure with both: the PCFs from its earlier answers are used while they are valid, and without any the session is refused. With neither `PCF_URI` nor an NRF the local policy applies always. |
 | `smf.policy.gbr_default_flows` | list | empty | A GBR default QoS flow for the PDU sessions of a DNN that have no PCF (TS 23.501 §5.7.2.7, #2741). Each entry has `dnn`, `five_qi` (a standardised GBR one, for example 87 to 90 for XR), `gfbr_ul`, `gfbr_dl`, `mfbr_ul`, `mfbr_dl` (such as `10 Mbps`) and, optionally, `arp_priority_level` (else the subscribed one). It comes before the subscribed 5QI, which is never a GBR one. With a PCF the PCF's default QoS applies and this is not used. Such a session gets no EPS bearer ID, so it does not move to EPS. An invalid entry, or two for one DNN, stops the start. |
 | `smf.sbi.oauth2.require` | bool | `false` | Opt-in SBI OAuth2 enforcement (TS 33.501 §13.4.1, TS 29.510 §5.4.2, per code comments). Read by a separate generic YAML scan: true if *any* top-level section sets it, or if `NEXTGCORE_SBI_OAUTH2_REQUIRE=1/true/yes`. With no NRF URI configured the producer side fails closed (503). |
+| `smf.udm_restoration` | object | see [Restoration at the UDM](#restoration-at-the-udm-smfudm_restoration) | How fast the PDU sessions are registered again at the UDM after a data loss (#3567). An unknown key, or a value that cannot work, stops the start. |
 
 ### Internal defaults not settable via YAML
 
@@ -443,6 +444,20 @@ A PDU session whose usage is lost counts in `smf_charging_sessions_lost_total`.
 
 Not supported: roaming and QoS flow based charging, the charging characteristics of the UDM, tariff time changes, event based metering, and sessions moved from EPS.
 
+## Restoration at the UDM (`smf.udm_restoration`)
+
+When a UDR has lost data, the UDM tells the SMF which UEs may be affected (TS 23.527 §6.7.2, #3567). The SMF then gives the UDM the registrations and the SDM subscriptions of their PDU sessions again. **Update the UDM before the SMF:** an older UDM ignores that a registration is a restoration.
+
+The keys `at_once`, `per_second`, `per_second_at_most` and `starts_within_secs` have the same meaning and defaults as [at the AMF](amf.md#restoration-at-the-udm), for PDU sessions and not for UEs. The defaults are not measured. The pauses, the UEs without a UDM, the limit with `NEXTGCORE_SBI_SCP_DISCOVERY=scp`, and when a session is given up, are described there too.
+
+- **Alarm on `smf_udm_restoration_waiting_sessions`.** It is the number of PDU sessions that the UDM may not know. It has to go down after a data loss. `smf_udm_restoration_sessions_total{result}` counts the ones that wait no longer: `restored`, `registered_elsewhere` and `given_up`.
+- **A session that is registered elsewhere** has a later registration at another SMF, says the UDM. The session is not released here, as the UDM may have lost what it needs to know that. The SMF registers it as soon as it is active here: its user plane is activated, or the UE asks for a modification.
+- **A session that ends meanwhile** is deregistered again if the UDM may have got it. This is a [release cleanup](#release-cleanup-reconciler-1875).
+- **Which sessions are affected:** all identifiers of the notification apply together. The SMF compares the SUPI, the GPSI and the home PLMN of the UE, and the slice and DNN of the session. It does not know the Reset-ID and the UDM group of a UE, so with `resetIds`, `udmGroupId` or `anyUeInd` each session matches; the log says so.
+- **Sessions from before the update** to this release are not restored: their state file does not say what the UDM has. The same is true for a session whose registration the UDM did not take when it was established.
+- The sessions that wait are not stored. After a restart of the SMF they are not restored until the next notification.
+- The SMF has this only with the UDM interaction on. It is notified at `/nsmf-callback/v1/data-restoration-notify/{token}`, which is in its NRF profile. Without an access token it takes the notification only from a UDM, by its client certificate and the NRF.
+
 ## P-CSCF restoration (#1398)
 
 The SMF offers `suppFeat` `"110"` on the SM policy create: usage monitoring control (UMC) and PCSCF-Restoration-Enhancement, TS 29.512 Table 5.8-1 features 5 and 9. With `smf.qos_monitoring.pcc` it also offers QosMonitoring and PacketDelayFailureReport. When the PCF's UpdateNotify carries `smPolicyDecision.pcscfRestIndication: true` (TS 29.512 §4.2.3.18), the SMF answers 204 and then releases the PDU session for reactivation. The release is the same one a UPF restart triggers:
@@ -528,7 +543,7 @@ To turn IPv6 on:
 
 1. Upgrade the UPFs first. The SMF is the UE's IPv6 router and talks to it through the UPF, which an earlier `upfd` cannot do.
 2. Open UDP port 2152 between the SMF and its UPFs, in both directions.
-3. Route the IPv6 subnet to each UPF, and on it to its TUN device (`ip -6 route add 2001:db8:45::/48 dev ogstun`, IPv6 forwarding on). `upfd` sets up only the IPv4 subnet by itself.
+3. Route the IPv6 subnet to each UPF, turn IPv6 forwarding on there, and give each `upfd` the subnet with `--ue-ipv6-subnets 2001:db8:45::/48` (or `UPF_UE_IPV6_SUBNETS`), so that it routes it to its TUN device. The Helm chart and `k8s/manifests/upf.yaml` turn IPv6 off in the UPF's pod (`disable_ipv6`): change that line of their wrapper first.
 4. Set the three sections above and restart the SMF. It does not start when an IPv6 type is allowed without an IPv6 subnet or without an IPv4 address in `smf.gtpu`.
 
 The subscription (`pduSessionTypes` in the UDM's `sm-data`) can take types away, never add one. What the UE gets:
@@ -588,12 +603,15 @@ smf:
 | `allowed_vlan_tags` | none | At most 16 VLAN IDs, 1 to 4094. With it only frames whose outer tag is one of them pass, in both directions; a frame without a tag does not. |
 | `vlan_tag_type` | `C_TAG` | Whether the allowed tags, also those of the subscription, are C-TAGs (Ethertype 8100) or S-TAGs (88A8). With `C_TAG` a frame with an S-TAG is dropped. |
 | `mac_inactivity_time` | `300` | After so many seconds without a frame from it, a MAC address counts as no longer in use, and the PCF is told. |
+| `arp_proxy` | `false` | The UPF answers ARP requests for devices that it knows, see below. |
+| `nd_proxy` | `false` | The same for IPv6 Neighbour Solicitations. |
 | `dnn`, `s_nssai` | | The sessions the entry is for, as in `smf.session`. |
 
 - **Subscription.** `allowedMacAddresses` (at most 16) are the only source addresses that the UE may use. `vlanTagAllowed` (at most 16) replaces the configured VLAN tags. If one of the two cannot be read or has more entries, or if there is a `vlanTagHandlingInfo`, which this SMF does not support, an Ethernet session is refused with cause #38. Other sessions are not affected. A change of these lists holds for new sessions only.
 - **UPF.** The UPF says at the association that it forwards frames. When it does not, or has no TAP device for the DNN, the UE is refused with cause #26 and a back-off timer of 30 to 62 s, and is given no other type instead. In a build with `compute-aware-upf`, which spreads sessions over several UPFs, one that forwards frames is chosen, so each of those needs a TAP device for each Ethernet DNN.
 - **PCC rules.** `ethFlowDescription` with MAC addresses, Ethertype, VLAN tags and, for IPv4 and IPv6, `fDesc` is enforced at the UPF and told to the UE. A `flowDescription` for any IP packet stands for every frame. A rule is reported to the PCF with `INCOR_FLOW_INFO` when it has another `flowDescription`, a range of MAC addresses, or an address or tag that the session may not have. It is reported with `RES_LIM` when the filters of the session no longer fit into one message to the UPF (32 KiB). With many allowed addresses and tags that can happen from about 10 rules on: each rule has a filter for each tag, with every address.
 - **MAC addresses at the PCF.** When the PCF asks with the trigger `UE_MAC_CH`, it is told of each address that the UE uses, and when it is no longer used, one address in an update. When the PCF cannot be reached, the SMF sends the update again. At most 1024 addresses of a session are kept. No MAC address is in the log at info level or above.
+- **ARP requests and Neighbour Solicitations.** With `arp_proxy: true` the SMF asks the UPF to answer ARP requests from the addresses that it has seen (#3554, TS 23.501 §5.6.10.2), so that a request does not go to every UE and page the idle ones. `nd_proxy: true` does the same for IPv6 Neighbour Solicitations. [The UPF](./upf.md#ethernet-pdu-sessions) says which ones it answers. Both hold for new sessions. Upgrade the UPFs first: one of an earlier release refuses a session with either. For `nd_proxy` the SMF names the solicitations by the application ID `ipv6-neighbour-solicitation` (TS 29.244 §5.13.3), which a UPF of another vendor has to be configured with.
 - **Not supported.** A UE that asks for a QoS rule of its own gets cause #32. An Ethernet session goes without an I-UPF, also where `smf.intermediate_upf` has one for the DNN. It gets no EPS bearer identity and does not move to EPS. Only SSC mode 1 is given, as for every session.
 - **State file.** The sessions are in it. An earlier release of the SMF cannot read an Ethernet session: at its start it drops the session and tells the AMF, but the session stays at the UPF and its policy at the PCF. Release the Ethernet sessions before a downgrade.
 

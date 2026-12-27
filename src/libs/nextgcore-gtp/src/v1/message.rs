@@ -836,13 +836,13 @@ mod tests {
         let expected: &[u8] = &[
             0x32, // version 1, PT=1, S=1
             0x1F, // Supported Extension Headers Notification (31)
-            0x00, 0x09, // length = 4 (opt fields) + 5 (IE 141)
+            0x00, 0x08, // length = 4 (opt fields) + 4 (IE 141)
             0x00, 0x00, 0x00, 0x00, // header TEID = 0
             0x00, 0x00, // sequence number
             0x00, // N-PDU number
             0x00, // next extension header: none
             0x8D, // IE type 141 (Extension Header Type List)
-            0x00, 0x02, // IE length = 2
+            0x02, // IE length = 2, one octet (Figure 8.5-1)
             0x85, 0x84, // the two extension header types
         ];
         assert_eq!(&encoded[..], expected);

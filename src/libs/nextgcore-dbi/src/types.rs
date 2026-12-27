@@ -73,6 +73,8 @@ pub const NEXTGCORE_AUTH_METHOD_STRING: &str = "authenticationMethod";
 /// provisioned and the UDM interprets it — which is why this is a `String` here and a
 /// lookup there, rather than an enum in either place.
 pub const NEXTGCORE_ALGORITHM_ID_STRING: &str = "algorithmId";
+/// TS 29.505 `nswoAllowed` (#2657).
+pub const NEXTGCORE_NSWO_ALLOWED_STRING: &str = "nswoAllowed";
 /// TS 29.505 `AuthenticationSubscription.encTopcKey` (#115): the TUAK operator-variant
 /// field TOPc, the counterpart of MILENAGE's OPc. 256-bit, so 64 hex characters.
 pub const NEXTGCORE_TOPC_STRING: &str = "topc";
@@ -150,6 +152,7 @@ pub const NEXTGCORE_GBR_STRING: &str = "gbr";
 pub const NEXTGCORE_FLOW_STRING: &str = "flow";
 pub const NEXTGCORE_DIRECTION_STRING: &str = "direction";
 pub const NEXTGCORE_DESCRIPTION_STRING: &str = "description";
+pub const NEXTGCORE_ETHERNET_STRING: &str = "ethernet";
 
 // 24-bit unsigned integer (for SD in S-NSSAI)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +304,9 @@ pub enum NextgcoreFlowDirection {
 pub struct NextgcoreFlow {
     pub direction: i32,
     pub description: Option<String>,
+    /// An Ethernet flow instead: an `EthFlowDescription` (TS 29.514) as JSON text.
+    #[serde(default)]
+    pub ethernet: Option<String>,
 }
 
 /// PCC Rule (Policy and Charging Control)

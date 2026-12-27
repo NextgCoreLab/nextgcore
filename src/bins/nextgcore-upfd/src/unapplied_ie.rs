@@ -59,7 +59,7 @@ const PDI_IES: Group = Group {
         pfcp_ie::SDF_FILTER,
     ],
     refused: &[
-        (24, "Application ID"),
+        (pfcp_ie::APPLICATION_ID, "Application ID"),
         (131, "Traffic Endpoint ID"),
         (pfcp_ie::ETHERNET_PACKET_FILTER, "Ethernet Packet Filter"),
         (
@@ -115,7 +115,7 @@ const FORWARDING: Group = Group {
         (41, "Forwarding Policy"),
         (98, "Header Enrichment"),
         (131, "Linked Traffic Endpoint ID"),
-        (137, "Proxying"),
+        (pfcp_ie::PROXYING, "Proxying"),
         (293, "IP Address and Port Number Replacement"),
         (351, "N6 Routing Information"),
         (361, "Header Handling Control Rule"),
@@ -170,14 +170,19 @@ impl Group {
             LazyLock::new(Default::default);
         let mut refusal = None;
         for ie in ies {
-            if ethernet
-                && matches!(
-                    ie.ie_type,
-                    pfcp_ie::ETHERNET_PACKET_FILTER
-                        | pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION
-                        | pfcp_ie::ETHERNET_INACTIVITY_TIMER
-                )
-            {
+            let for_ethernet = match ie.ie_type {
+                pfcp_ie::ETHERNET_PACKET_FILTER
+                | pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION
+                | pfcp_ie::ETHERNET_INACTIVITY_TIMER => true,
+                pfcp_ie::PROXYING => !ie.value.is_empty(),
+                // #3554: the one that it knows.
+                pfcp_ie::APPLICATION_ID => {
+                    self.name == PDI_IES.name
+                        && ie.value == crate::ethernet::SOLICITATIONS.as_bytes()
+                }
+                _ => false,
+            };
+            if ethernet && for_ethernet {
                 continue;
             }
             if let Some((_, name)) = self.refused.iter().find(|(t, _)| *t == ie.ie_type) {
@@ -296,6 +301,22 @@ mod tests {
             first_time(&seen, ("URR", t));
         }
         assert_eq!(seen.lock().unwrap().len(), MAX_LOGGED, "bounded");
+    }
+
+    /// #3554: the one Application ID that this UP function knows, in a PDI of a PDR for
+    /// Ethernet, and none in a URR.
+    #[test]
+    fn an_application_that_is_not_known_is_refused_3554() {
+        let known = crate::ethernet::SOLICITATIONS;
+        assert_eq!(known, "ipv6-neighbour-solicitation", "SMFs have it");
+        let refusal = |group: &Group, id: &str, ethernet| {
+            group.refusal(&[ie(24, id.as_bytes().to_vec())], ethernet)
+        };
+        assert_eq!(refusal(&PDI_IES, known, true), None);
+        for (id, ethernet) in [(known, false), ("video", true), ("", true)] {
+            assert_eq!(refusal(&PDI_IES, id, ethernet), Some("Application ID"));
+        }
+        assert!(refusal(&URR, known, true).is_some());
     }
 
     /// No IE is both read and refused.

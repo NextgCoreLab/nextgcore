@@ -7,7 +7,9 @@ use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::constants::content_type;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::Producer;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
+use nextgcore_sbi::restoration_run::Place;
 use nextgcore_sbi::search_again::SearchAgain;
 use nextgcore_sbi::subscriber::Subscriber;
 
@@ -530,6 +532,9 @@ pub fn amf_nf_profile_json(
     // does not encode the profile's region and set (TS 23.003 §2.10.1), so GUAMIs
     // of another set than the first are left out, with a WARN: one `AmfInfo`
     // describes one AMF Set.
+    if let Some(slices) = served_slices_json() {
+        nf_profile["perPlmnSnssaiList"] = slices;
+    }
     if let Some(amf_info) = amf_info_json() {
         if let Some(obj) = nf_profile.as_object_mut() {
             obj.insert("amfInfo".to_string(), amf_info);
@@ -542,7 +547,52 @@ pub fn amf_nf_profile_json(
         );
     }
 
+    // #3567: the UDMs tell this AMF of a data loss. #3274: other AMFs pass registrations on.
+    let mut notified = vec![nextgcore_sbi::data_restoration::default_subscription(
+        &data_loss_uri(),
+    )];
+    notified.extend(crate::namf_server::amf_reallocation::default_subscription());
+    nf_profile["defaultNotificationSubscriptions"] = notified.into();
+
     nf_profile
+}
+
+/// `perPlmnSnssaiList` (TS 29.510 Table 6.1.6.2.2-1): the slices that this AMF serves, for an AMF
+/// that looks for one of them. `None` when none is configured: it serves any then.
+fn served_slices_json() -> Option<serde_json::Value> {
+    let ctx = crate::context::amf_self();
+    let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+    let list: Vec<serde_json::Value> = ctx
+        .plmn_support
+        .iter()
+        .filter(|p| !p.s_nssai.is_empty())
+        .map(|p| {
+            let slices = p.s_nssai.iter().map(crate::slice_selection::snssai_to_json);
+            serde_json::json!({
+                "plmnId": { "mcc": p.plmn_id.mcc(), "mnc": p.plmn_id.mnc() },
+                "sNssaiList": slices.collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    (!list.is_empty()).then(|| list.into())
+}
+
+/// The token in [`data_loss_uri`]. A new one for each process: the NRF gets the profile again.
+static DATA_LOSS_TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(new_callback_token);
+
+/// Whether `token` is that of [`data_loss_uri`], compared in constant time.
+pub(crate) fn holds_data_loss_token(token: &str) -> bool {
+    nextgcore_sbi::callback_auth::token_eq(&DATA_LOSS_TOKEN, token)
+}
+
+/// Where the UDMs notify a data loss at the UDR (#3567), routed by `namf_server`.
+pub(crate) fn data_loss_uri() -> String {
+    let base = advertised_sbi_base();
+    format!(
+        "{base}{}/{}",
+        crate::namf_server::DATA_LOSS_PATH,
+        *DATA_LOSS_TOKEN
+    )
 }
 
 /// Initialize AMF SBI - build self NF instance and store in SBI context
@@ -3336,8 +3386,9 @@ pub async fn call_ausf_authenticate_with_resync(
     resync: Option<([u8; 16], [u8; 14])>,
 ) -> SbiResult<(AusfAuthentication, (String, u16))> {
     log::info!(
-        "Calling AUSF authenticate: {ausf:?}, SUCI={suci}, SNN={serving_network_name}, resync={}",
-        resync.is_some()
+        "Calling AUSF authenticate: {ausf:?}, SUCI={ue}, SNN={serving_network_name}, resync={}",
+        resync.is_some(),
+        ue = log_ue(&suci)
     );
 
     let client = client_for(ausf, nextgcore_sbi::types::NfType::Ausf, suci);
@@ -3866,6 +3917,72 @@ pub(crate) async fn producer_for(service: SbiServiceType, ue_id: &str) -> SbiRes
     Ok(Producer::At(host, port))
 }
 
+/// Where the data of `supi` can be restored (#3567): each known UDM of its group that has
+/// `service`, the one to take first at the front. The NRF is asked again as `searches` allows.
+pub(crate) async fn udms_for(
+    service: SbiServiceType,
+    supi: &str,
+    searches: &SearchAgain,
+) -> Vec<Place> {
+    let subscriber = Subscriber::named(supi);
+    if found_by_the_scp_for(service, subscriber).is_some() {
+        return vec![Place::Scp];
+    }
+    let of_sbi = match service {
+        SbiServiceType::NudmSdm => nextgcore_sbi::types::SbiServiceType::NudmSdm,
+        _ => nextgcore_sbi::types::SbiServiceType::NudmUecm,
+    };
+    let by_capacity = nextgcore_sbi::selection::Among::ByCapacity;
+    let sbi = global_context();
+    let known = || sbi.find_nf_instances_by_service_among(of_sbi, by_capacity);
+    let any = subscriber.at_a_udm();
+    let serves = |nf: &NfInstance| any.is_served_at(nf) && nf.endpoint_for(of_sbi).is_some();
+    let search = || async {
+        if let Err(e) = amf_nrf_discover("UDM", service.service_name()).await {
+            log::debug!("UDM discovery failed: {e}");
+        }
+    };
+    let known = searches.unless_served_lately(known, serves, search).await;
+    if known.is_empty() && std::env::var_os("UDM_SBI_ADDR").is_some() {
+        return vec![Place::Configured];
+    }
+    let serving = known.into_iter().filter(serves);
+    serving.map(|nf| Place::Nf(nf.id)).collect()
+}
+
+/// Ask the NRF for the UDMs also when some are known.
+pub(crate) async fn renew_udms() {
+    let search = Box::pin(amf_nrf_discover("UDM", "nudm-uecm"));
+    match tokio::time::timeout(std::time::Duration::from_secs(2), search).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::debug!("UDM discovery failed: {e}"),
+        Err(_) => log::debug!("UDM discovery failed: no answer"),
+    }
+}
+
+/// The producer of `service` at a place of [`udms_for`].
+pub(crate) async fn udm_at(
+    place: &Place,
+    service: SbiServiceType,
+    supi: &str,
+) -> SbiResult<Producer> {
+    let of_sbi = match service {
+        SbiServiceType::NudmSdm => nextgcore_sbi::types::SbiServiceType::NudmSdm,
+        _ => nextgcore_sbi::types::SbiServiceType::NudmUecm,
+    };
+    if let Place::Nf(id) = place {
+        let udm = global_context().get_nf_instance(id).await;
+        if let Some((host, port)) = udm.and_then(|udm| udm.endpoint_for(of_sbi)) {
+            return Ok(Producer::At(host, port));
+        }
+    }
+    // Another NF of the network can have this service.
+    match producer_for(service, supi).await? {
+        Producer::At(_, port) if port == NOWHERE.1 => Err(SbiError::NfInstanceNotFound),
+        found => Ok(found),
+    }
+}
+
 /// The UDM for requests of `service` about `supi` after others went to `udm`: the same one,
 /// unless the SCP finds it.
 pub(crate) fn same_udm(udm: &Producer, service: SbiServiceType, supi: &str) -> Producer {
@@ -4135,8 +4252,9 @@ pub async fn call_amf_ue_context_transfer(
 ) -> SbiResult<UeContextTransferResponse> {
     let ue_context_id = guti.to_context_id();
     log::info!(
-        "Calling UEContextTransfer on peer AMF {peer_host}:{peer_port} for {ue_context_id} \
-         (reason={reason}, accessType={access_type})"
+        "Calling UEContextTransfer on peer AMF {peer_host}:{peer_port} for {ue} \
+         (reason={reason}, accessType={access_type})",
+        ue = log_ue(&ue_context_id)
     );
 
     let client = peer_client(nextgcore_sbi::types::NfType::Amf, peer_host, peer_port);
@@ -4174,7 +4292,7 @@ pub async fn call_amf_ue_context_transfer(
         // Request MAC (§5.2.2.2.1.1 step 2a) and is NOT second-guessed here: only
         // the old AMF holds the security context the MAC was computed under.
         return Err(SbiError::RequestFailed(format!(
-            "peer AMF returned status {} for UEContextTransfer of {ue_context_id}",
+            "peer AMF returned status {} for UEContextTransfer",
             response.status
         )));
     }
@@ -4248,7 +4366,8 @@ pub async fn call_amf_registration_status_update(
     };
     log::info!(
         "Calling RegistrationStatusUpdate on peer AMF {peer_host}:{peer_port} for \
-         {ue_context_id} (transferStatus={status})"
+         {ue} (transferStatus={status})",
+        ue = log_ue(&ue_context_id)
     );
 
     let mut body = serde_json::json!({ "transferStatus": status });
@@ -4289,7 +4408,7 @@ pub async fn call_amf_registration_status_update(
 
     if !response.is_success() {
         return Err(SbiError::PeerStatus {
-            what: format!("RegistrationStatusUpdate of {ue_context_id}"),
+            what: "RegistrationStatusUpdate".to_string(),
             status: response.status,
             cause: None,
             retry_after: None,
@@ -5596,19 +5715,12 @@ pub async fn call_udm_uecm_registration(
     pei: Option<&str>,
 ) -> SbiResult<()> {
     use crate::gmm_build::registration_type::{EMERGENCY, INITIAL};
-    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
-
-    let mut body = serde_json::json!({
-        "amfInstanceId": amf_instance_id,
-        // WSB-4: absolute URI (was relative) so udmd can POST the
-        // DeregistrationNotification back (TS 29.503 §5.3.2.3.2).
-        "deregCallbackUri": dereg_callback_uri(supi, dereg_token),
-        "guami": {
-            "plmnId": { "mcc": guami_plmn_mcc, "mnc": guami_plmn_mnc },
-            "amfId": amf_id_hex,
-        },
-        "ratType": "NR"
-    });
+    let guami = crate::context::UecmGuami {
+        mcc: guami_plmn_mcc.to_string(),
+        mnc: guami_plmn_mnc.to_string(),
+        amf_id: amf_id_hex.to_string(),
+    };
+    let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, &guami, pei);
     if matches!(registration_type, Some(INITIAL | EMERGENCY)) {
         body["initialRegistrationInd"] = true.into();
     }
@@ -5616,20 +5728,75 @@ pub async fn call_udm_uecm_registration(
         body["emergencyRegistrationInd"] = true.into();
     }
 
+    put_uecm_registration(udm, supi, &body).await?;
+    let ue = log_ue(supi);
+    log::info!("[{ue}] Nudm_UECM_Registration (amf-3gpp-access) OK");
+    Ok(())
+}
+
+/// The registration that the UDM may have lost (TS 23.527 §6.7.2 step 6, #3567). `since`: when
+/// the UDM got it last, in UNIX seconds; `None` for a UE that is active here.
+pub(crate) async fn restore_udm_uecm_registration(
+    udm: &Producer,
+    supi: &str,
+    amf_instance_id: &str,
+    dereg_token: &str,
+    guami: &crate::context::UecmGuami,
+    pei: Option<&str>,
+    since: Option<i64>,
+) -> SbiResult<()> {
+    let mut body = uecm_registration_body(supi, amf_instance_id, dereg_token, guami, pei);
+    nextgcore_sbi::data_loss::mark_as_restoration(&mut body, since);
+    put_uecm_registration(udm, supi, &body).await
+}
+
+fn uecm_registration_body(
+    supi: &str,
+    amf_instance_id: &str,
+    dereg_token: &str,
+    guami: &crate::context::UecmGuami,
+    pei: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "amfInstanceId": amf_instance_id,
+        // WSB-4: absolute URI (was relative) so udmd can POST the
+        // DeregistrationNotification back (TS 29.503 §5.3.2.3.2).
+        "deregCallbackUri": dereg_callback_uri(supi, dereg_token),
+        "guami": {
+            "plmnId": { "mcc": guami.mcc, "mnc": guami.mnc },
+            "amfId": guami.amf_id,
+        },
+        "ratType": "NR"
+    });
     if let Some(pei) = pei {
         body["pei"] = pei.into();
     }
+    body
+}
 
+/// Why there is no answer of a UDM: the SCP found none, or it did not answer.
+fn udm_failure(what: &str, e: &nextgcore_sbi::SbiError) -> SbiError {
+    match e {
+        nextgcore_sbi::SbiError::NoProducer(_) => SbiError::NfInstanceNotFound,
+        _ => SbiError::RequestFailed(format!("{what} failed: {e}")),
+    }
+}
+
+async fn put_uecm_registration(
+    udm: &Producer,
+    supi: &str,
+    body: &serde_json::Value,
+) -> SbiResult<()> {
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
     let path = format!("/nudm-uecm/v1/{supi}/registrations/amf-3gpp-access");
     let response = client
-        .put_json(&path, &body)
+        .put_json(&path, body)
         .await
-        .map_err(|e| SbiError::RequestFailed(format!("UECM registration failed: {e}")))?;
+        .map_err(|e| udm_failure("UECM registration", &e))?;
 
     if !response.is_success() {
         return Err(peer_status("UECM registration", &response));
     }
-    log::info!("[{supi}] Nudm_UECM_Registration (amf-3gpp-access) OK");
     Ok(())
 }
 
@@ -5753,13 +5920,14 @@ pub async fn call_udm_sdm_get_am_data(udm: &Producer, supi: &str) -> SbiResult<A
         .unwrap_or_default();
 
     log::info!(
-        "[{supi}] Nudm_SDM_Get am-data OK ({} S-NSSAI, gpsi {})",
+        "[{ue}] Nudm_SDM_Get am-data OK ({} S-NSSAI, gpsi {})",
         out.nssai.slices.len(),
         if out.gpsi.is_some() {
             "present"
         } else {
             "absent"
-        }
+        },
+        ue = log_ue(&supi)
     );
     Ok(out)
 }
@@ -5782,6 +5950,26 @@ pub async fn call_udm_sdm_get_smf_select_data(
         .ok()
         .filter(serde_json::Value::is_object)
         .ok_or_else(|| failed("the answer is no SmfSelectionSubscriptionData".to_string()))
+}
+
+/// Nudm_SDM_Get (nssai): GET /nudm-sdm/v2/{supi}/nssai, the subscribed slices alone (TS 29.503
+/// §5.2.2.2.2).
+pub(crate) async fn call_udm_sdm_get_nssai(
+    udm: &Producer,
+    supi: &str,
+) -> SbiResult<crate::slice_selection::Subscription> {
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
+    let failed = |e: String| SbiError::RequestFailed(format!("SDM nssai failed: {e}"));
+    let response = client.get(&format!("/nudm-sdm/v2/{supi}/nssai")).await;
+    let response = response.map_err(|e| failed(e.to_string()))?;
+    if !response.is_success() {
+        return Err(peer_status("SDM nssai", &response));
+    }
+    let body = response.http.content.as_deref().unwrap_or_default();
+    let nssai = serde_json::from_str::<serde_json::Value>(body).ok();
+    let nssai = nssai.filter(serde_json::Value::is_object);
+    let nssai = nssai.ok_or_else(|| failed("the answer is no Nssai".to_string()))?;
+    Ok(crate::slice_selection::Subscription::from_json(&nssai))
 }
 
 /// Decode an `AccessAndMobilitySubscriptionData` body into the subset of it the
@@ -5819,10 +6007,11 @@ pub(crate) fn parse_am_data(json: &serde_json::Value, supi: &str) -> AmDataRespo
             .find_map(validated_gpsi);
         if out.gpsi.is_none() && !list.is_empty() {
             log::warn!(
-                "[{supi}] am-data carried {} gpsis entr{}, none in a recognised \
+                "[{ue}] am-data carried {} gpsis entr{}, none in a recognised \
                  TS 29.571 Gpsi form (msisdn-/extid-); no GPSI stored",
                 list.len(),
-                if list.len() == 1 { "y" } else { "ies" }
+                if list.len() == 1 { "y" } else { "ies" },
+                ue = log_ue(&supi)
             );
         }
     }
@@ -5841,9 +6030,33 @@ pub async fn call_udm_sdm_subscribe(
     amf_instance_id: &str,
     notify_token: &str,
 ) -> SbiResult<(String, Option<(String, u16)>)> {
-    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
+    let body = sdm_subscription_body(supi, amf_instance_id, notify_token);
+    let (sub_id, udm) = post_sdm_subscription(udm, supi, &body).await?;
+    let ue = log_ue(supi);
+    log::info!("[{ue}] Nudm_SDM_Subscribe OK (subscriptionId={sub_id})");
+    Ok((sub_id, udm))
+}
 
-    let body = serde_json::json!({
+/// The subscription that the UDM may have lost, as [`restore_udm_uecm_registration`]. The UDM
+/// replaces the one with the same `callbackReference`.
+pub(crate) async fn restore_udm_sdm_subscription(
+    udm: &Producer,
+    supi: &str,
+    amf_instance_id: &str,
+    notify_token: &str,
+    since: Option<i64>,
+) -> SbiResult<(String, Option<(String, u16)>)> {
+    let mut body = sdm_subscription_body(supi, amf_instance_id, notify_token);
+    nextgcore_sbi::data_loss::mark_as_restoration(&mut body, since);
+    post_sdm_subscription(udm, supi, &body).await
+}
+
+fn sdm_subscription_body(
+    supi: &str,
+    amf_instance_id: &str,
+    notify_token: &str,
+) -> serde_json::Value {
+    serde_json::json!({
         "nfInstanceId": amf_instance_id,
         "callbackReference": sdm_callback_reference(supi, Some(notify_token)),
         "monitoredResourceUris": [
@@ -5852,13 +6065,20 @@ pub async fn call_udm_sdm_subscribe(
         ],
         "implicitUnsubscribe": true,
         "supportedFeatures": SDM_FEATURES,
-    });
+    })
+}
 
+async fn post_sdm_subscription(
+    udm: &Producer,
+    supi: &str,
+    body: &serde_json::Value,
+) -> SbiResult<(String, Option<(String, u16)>)> {
+    let client = client_for(udm, nextgcore_sbi::types::NfType::Udm, supi);
     let path = format!("/nudm-sdm/v2/{supi}/sdm-subscriptions");
     let response = client
-        .post_json(&path, &body)
+        .post_json(&path, body)
         .await
-        .map_err(|e| SbiError::RequestFailed(format!("SDM subscribe failed: {e}")))?;
+        .map_err(|e| udm_failure("SDM subscribe", &e))?;
 
     if !response.is_success() {
         return Err(peer_status("SDM subscribe", &response));
@@ -5878,7 +6098,6 @@ pub async fn call_udm_sdm_subscribe(
         })
         .unwrap_or_else(|| "1".to_string());
 
-    log::info!("[{supi}] Nudm_SDM_Subscribe OK (subscriptionId={sub_id})");
     Ok((sub_id, answered_at(udm, &response)))
 }
 
@@ -6031,7 +6250,10 @@ pub async fn call_pcf_ue_policy_create(
     let service = nextgcore_sbi::types::SbiServiceType::NpcfUePolicyControl;
     let at = made_at(pcf, &response, nextgcore_sbi::types::NfType::Pcf, service).await?;
 
-    log::info!("[{supi}] Npcf_UEPolicyControl_Create OK (polAssoId={assoc_id})");
+    log::info!(
+        "[{ue}] Npcf_UEPolicyControl_Create OK (polAssoId={assoc_id})",
+        ue = log_ue(&supi)
+    );
     Ok((assoc_id, at))
 }
 
@@ -6213,7 +6435,10 @@ pub async fn call_udm_sdm_unsubscribe(
     if !response.is_success() && response.status != 404 {
         return Err(status_failure("SDM unsubscribe", &response));
     }
-    log::info!("[{supi}] Nudm_SDM_Unsubscribe OK (subscriptionId={subscription_id})");
+    log::info!(
+        "[{ue}] Nudm_SDM_Unsubscribe OK (subscriptionId={subscription_id})",
+        ue = log_ue(&supi)
+    );
     Ok(())
 }
 
@@ -6355,7 +6580,8 @@ pub async fn call_nsacf_ue_admission(
     };
 
     log::info!(
-        "Nnsacf UE admission (SST={snssai_sst}, SD={snssai_sd:?}, supi={supi}): admitted={admitted}"
+        "Nnsacf UE admission (SST={snssai_sst}, SD={snssai_sd:?}, supi={ue}): admitted={admitted}",
+        ue = log_ue(&supi)
     );
     Ok(NsacfUeAdmissionResult {
         admitted,
@@ -6415,9 +6641,10 @@ pub(crate) async fn nsacf_ue_decrease_bounded(
         Ok(outcome) => outcome,
         Err(_) => {
             log::warn!(
-                "[{supi}] NSACF DECREASE for SST={snssai_sst} not done within {:?} (token \
+                "[{ue}] NSACF DECREASE for SST={snssai_sst} not done within {:?} (token \
                  fetch included)",
-                crate::nsac::DECREASE_BOUND
+                crate::nsac::DECREASE_BOUND,
+                ue = log_ue(&supi)
             );
             crate::nsac::Outcome::Failed
         }
@@ -6449,27 +6676,33 @@ async fn nsacf_ue_decrease_on(
         Ok(r) if r.is_success() || r.status == 404 => Outcome::Accepted,
         Ok(r) if (r.status == 401 || r.status == 403) && r.is_bearer_refusal() => {
             log::warn!(
-                "[{supi}] NSACF refused the AMF's token for a DECREASE ({})",
-                r.status
+                "[{ue}] NSACF refused the AMF's token for a DECREASE ({})",
+                r.status,
+                ue = log_ue(&supi)
             );
             Outcome::Failed
         }
         Ok(r) if (400..500).contains(&r.status) => {
             log::warn!(
-                "[{supi}] NSACF refused a DECREASE for SST={snssai_sst}: {}",
-                r.status
+                "[{ue}] NSACF refused a DECREASE for SST={snssai_sst}: {}",
+                r.status,
+                ue = log_ue(&supi)
             );
             Outcome::Refused
         }
         Ok(r) => {
             log::warn!(
-                "[{supi}] NSACF DECREASE for SST={snssai_sst} answered {}",
-                r.status
+                "[{ue}] NSACF DECREASE for SST={snssai_sst} answered {}",
+                r.status,
+                ue = log_ue(&supi)
             );
             Outcome::Failed
         }
         Err(e) => {
-            log::warn!("[{supi}] NSACF DECREASE for SST={snssai_sst} failed: {e}");
+            log::warn!(
+                "[{ue}] NSACF DECREASE for SST={snssai_sst} failed: {e}",
+                ue = log_ue(&supi)
+            );
             Outcome::Failed
         }
     }
@@ -6501,13 +6734,19 @@ pub async fn call_udm_uecm_deregistration(
     if response.status == 403
         && problem_cause(response.http.content.as_deref()).as_deref() == Some("INVALID_GUAMI")
     {
-        log::info!("[{supi}] Nudm_UECM amf-3gpp-access: another AMF is registered, none purged");
+        log::info!(
+            "[{ue}] Nudm_UECM amf-3gpp-access: another AMF is registered, none purged",
+            ue = log_ue(&supi)
+        );
         return Ok(());
     }
     if !response.is_success() {
         return Err(status_failure("UECM deregistration", &response));
     }
-    log::info!("[{supi}] Nudm_UECM amf-3gpp-access purge OK");
+    log::info!(
+        "[{ue}] Nudm_UECM amf-3gpp-access purge OK",
+        ue = log_ue(&supi)
+    );
     Ok(())
 }
 
@@ -7197,6 +7436,16 @@ async fn update_sm_context_ho_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SCP that finds no UDM for a UE is told apart from one that does not answer.
+    #[test]
+    fn an_scp_that_finds_no_udm_is_told_apart_3567() {
+        use nextgcore_sbi::SbiError as Sbi;
+        let none = udm_failure("a request", &Sbi::NoProducer(String::new()));
+        assert!(matches!(none, SbiError::NfInstanceNotFound));
+        let failed = udm_failure("a request", &Sbi::ServiceUnavailable(String::new()));
+        assert!(matches!(failed, SbiError::RequestFailed(_)));
+    }
 
     fn at(port: u16) -> Producer {
         Producer::At("127.0.0.1".to_string(), port)

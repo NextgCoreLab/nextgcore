@@ -322,6 +322,7 @@ pub(crate) fn provision_auth_info(supi: &str, p: &NextgcoreDbiAuthProvision) -> 
     }
     entry.sqn = p.sqn;
     entry.authentication_method = p.auth_method.clone();
+    entry.nswo_allowed = p.nswo_allowed;
     Ok(created)
 }
 
@@ -355,6 +356,7 @@ mod tests {
                 algorithm_id: None,
                 topc_hex: None,
                 top_hex: None,
+                nswo_allowed: false,
             },
         )
         .expect("provision");
@@ -406,6 +408,7 @@ mod tests {
                 algorithm_id: None,
                 topc_hex: None,
                 top_hex: None,
+                nswo_allowed: false,
             },
         )
         .expect("re-provision");

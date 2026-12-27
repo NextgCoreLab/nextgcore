@@ -8,6 +8,7 @@
 
 mod client_pool;
 pub mod context;
+mod enc_block_index;
 pub mod event;
 pub mod handshake_sm;
 mod indirect;

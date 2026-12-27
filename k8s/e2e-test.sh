@@ -249,7 +249,7 @@ skip_test "AMF extracted SUCI from Identity Response" \
     "SUCI arrives in the Registration Request instead"
 
 # The SUCI is still asserted -- just from where it actually appears.
-assert_log_contains "amf" "suci=Some" \
+assert_log_contains "amf" "suci=ue-" \
     "AMF extracted SUCI from Registration Request"
 
 assert_log_contains "amf" "Calling AUSF authenticate" \

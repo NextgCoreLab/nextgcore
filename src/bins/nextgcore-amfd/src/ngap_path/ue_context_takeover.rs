@@ -47,6 +47,7 @@
 
 use super::ue_context_store::{off_thread, STmsi, StoredUeContext};
 use super::*;
+use nextgcore_sbi::log_redact::log_ue;
 
 /// The most Initial UE Messages that wait for the lookup of one 5G-S-TMSI (#3164).
 pub(super) const MAX_HELD_MESSAGES: usize = 8;
@@ -304,7 +305,7 @@ impl NgapServer {
                 log::info!(
                     "UE {} registered here while its context was being fetched; the stored one \
                      is not used",
-                    rec.supi
+                    log_ue(&rec.supi)
                 );
             } else if let Some(id) = self.install_restored(&rec) {
                 self.ue_auth_state.with_mut(id, |s| {
@@ -317,7 +318,7 @@ impl NgapServer {
                 log::info!(
                     "UE context of {} taken over from AMF instance it was stored by, as UE {id} \
                      ({} PDU session(s))",
-                    rec.supi,
+                    log_ue(&rec.supi),
                     rec.sessions.len()
                 );
             }
@@ -848,6 +849,7 @@ impl NgapServer {
             self.ue_auth_state.with_mut(id, |s| {
                 s.amf_ue.uecm_dereg_token = Some(answer.token.clone());
                 s.amf_ue.uecm_guami = Some(answer.guami.clone());
+                s.amf_ue.udm_synchronization = crate::context::UdmSynchronization::now();
                 // #1210: this AMF's own SDM subscription replaces the old AMF's.
                 // #1748: and its token replaces the old one, so a notification on the
                 // old subscription's URI is refused from now on.

@@ -920,6 +920,289 @@ async fn the_smf_hears_of_an_address_that_is_not_used_3509() {
     net.end();
 }
 
+type Ip = [u8; 4];
+const IP_A: Ip = [10, 0, 0, 1];
+const IP_B: Ip = [10, 0, 0, 2];
+const IP_HOST: Ip = [10, 0, 0, 9];
+
+/// An ARP packet for Ethernet and IPv4 (RFC 826): a request (1) or a reply (2).
+fn arp(to: Mac, op: u8, sender: (Mac, Ip), target: (Mac, Ip)) -> Vec<u8> {
+    let head = [&to[..], &sender.0, &[8, 6, 0, 1, 8, 0, 6, 4, 0, op]].concat();
+    [&head[..], &sender.0, &sender.1, &target.0, &target.1].concat()
+}
+
+/// A request for `target`, and the reply of its holder.
+fn asks(sender: (Mac, Ip), target: Ip) -> Vec<u8> {
+    arp(ALL, 1, sender, ([0; 6], target))
+}
+
+fn answer(holder: (Mac, Ip), to: (Mac, Ip)) -> Vec<u8> {
+    arp(to.0, 2, holder, to)
+}
+
+/// Proxying (TS 29.244 §8.2.97).
+fn proxying(flags: u8) -> Vec<u8> {
+    tlv(137, &[flags])
+}
+
+impl Net {
+    /// The rules of a session whose FARs have the UPF answer ARP requests, or one of them.
+    fn proxied(&self, gnb: u32, up: bool, down: bool) -> Vec<Vec<u8>> {
+        let mut rules = self.rules(gnb, &uplink(&[]), &downlink(b"factory", &[]));
+        let of = |on: bool| if on { proxying(1) } else { Vec::new() };
+        rules[2] = far(1, FORW, CORE, &[tlv(22, b"factory"), of(up)].concat());
+        rules[3] = far(2, FORW, ACCESS, &[self.tunnel(gnb), of(down)].concat());
+        rules
+    }
+
+    /// The UE of `s` sends `inner`, and gets `reply` alone.
+    async fn is_answered(&self, s: Session, inner: &[u8], reply: &[u8]) {
+        let before = self.drops();
+        self.ue_sends(s, inner).await;
+        assert_eq!(self.arrives(reply, 1, &before).await, Ok(vec![s.gnb]));
+    }
+
+    async fn lan_is_answered(&self, inner: &[u8], reply: &[u8]) {
+        let before = self.drops();
+        self.lan.send(inner).unwrap();
+        assert_eq!(self.arrives(reply, 1, &before).await, Ok(vec![0]));
+    }
+
+    /// How many ARP requests were answered, and how many frames flooded.
+    fn answered(&self) -> (u64, u64) {
+        (self.counts("arp_answers"), self.counts("flooded_frames"))
+    }
+
+    fn counts(&self, name: &str) -> u64 {
+        let metrics = render_prometheus(self.dp.switches());
+        let name = format!("upf_ethernet_{name}_total{{network_instance=\"factory\"}} ");
+        let line = metrics.lines().find_map(|l| l.strip_prefix(&name));
+        line.unwrap().parse().unwrap()
+    }
+}
+
+/// TS 23.501 §5.6.10.2: the UPF answers for a device that it knows, in both directions and
+/// between sessions. Another request is forwarded as any broadcast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_upf_answers_arp_requests_3554() {
+    let mut net = Net::new(Settings::default()).await;
+    let (a, b, host) = ((A, IP_A), (B, IP_B), (HOST, IP_HOST));
+    let rules = net.proxied(1, true, true);
+    let one = net.session(1, &rules).await;
+    let rules = net.proxied(2, true, true);
+    let two = net.session(2, &rules).await;
+    // Nobody has it yet.
+    assert_eq!(net.up(one, &asks(a, IP_HOST), 2).await, Ok(vec![0, 2]));
+    net.lan_is_answered(&asks(host, IP_A), &answer(a, host))
+        .await;
+    // The host is known by its reply to a request that all heard.
+    assert_eq!(net.up(two, &asks(b, IP_HOST), 2).await, Ok(vec![0, 1]));
+    assert_eq!(net.down(&answer(host, b), 1).await, Ok(vec![2]));
+    net.is_answered(one, &asks(a, IP_HOST), &answer(host, a))
+        .await;
+    net.is_answered(two, &asks(b, IP_A), &answer(a, b)).await;
+    assert_eq!(net.answered(), (3, 2));
+    // A probe and an announcement.
+    let probe = asks((B, [0; 4]), IP_A);
+    assert_eq!(net.up(two, &probe, 2).await, Ok(vec![0, 1]));
+    assert_eq!(net.up(two, &asks(b, IP_B), 2).await, Ok(vec![0, 1]));
+    // Two that have the address.
+    assert_eq!(net.up(two, &asks((B, IP_A), IP_A), 2).await, Ok(vec![0, 1]));
+    assert_eq!(net.down(&asks(host, IP_A), 2).await, Ok(vec![1, 2]));
+    // Who asks from an address of another is heard by all, for a known device too.
+    let from_other = asks((HOST, IP_A), IP_B);
+    assert_eq!(net.down(&from_other, 2).await, Ok(vec![1, 2]));
+    // The VLAN of the request is that of the answer, and has its own addresses.
+    let tagged = in_vlan(7, &asks(a, IP_HOST));
+    assert_eq!(net.up(one, &tagged, 1).await, Ok(vec![0]));
+    let reply = in_vlan(7, &answer(a, host));
+    net.lan_is_answered(&in_vlan(7, &asks(host, IP_A)), &reply)
+        .await;
+    assert_eq!(net.answered(), (4, 8));
+    net.end();
+}
+
+/// Without the IE nothing is answered. The one of the FAR toward the UE is for the requests
+/// that would go there, the one of the other FAR for those of the UE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fars_say_which_requests_are_answered_3554() {
+    let mut net = Net::new(Settings::default()).await;
+    let (a, b, host) = ((A, IP_A), (B, IP_B), (HOST, IP_HOST));
+    let one = net.ethernet(1, &[]).await;
+    let two = net.ethernet(2, &[]).await;
+    assert_eq!(net.up(one, &asks(a, IP_HOST), 2).await, Ok(vec![0, 2]));
+    assert_eq!(net.up(two, &asks(b, IP_HOST), 2).await, Ok(vec![0, 1]));
+    assert_eq!(net.down(&asks(host, IP_A), 2).await, Ok(vec![1, 2]));
+    assert_eq!(net.up(two, &asks(b, IP_A), 2).await, Ok(vec![0, 1]));
+    assert_eq!(net.answered(), (0, 4));
+
+    let update = |id: u8, more: &[u8]| {
+        let body = [tlv(108, &[0, 0, 0, id]), tlv(11, more)].concat();
+        [tlv(10, &body)]
+    };
+    // Toward the UE of session 1.
+    assert_eq!(net.modifies(one, &update(2, &proxying(1))).await, ACCEPTED);
+    net.lan_is_answered(&asks(host, IP_A), &answer(a, host))
+        .await;
+    net.is_answered(two, &asks(b, IP_A), &answer(a, b)).await;
+    assert_eq!(net.up(one, &asks(a, IP_HOST), 2).await, Ok(vec![0, 2]));
+    // From it. An update without the IE changes nothing about it.
+    assert_eq!(net.modifies(one, &update(1, &proxying(1))).await, ACCEPTED);
+    assert_eq!(
+        net.modifies(one, &update(1, &tlv(42, &[CORE]))).await,
+        ACCEPTED
+    );
+    net.is_answered(one, &asks(a, IP_HOST), &answer(host, a))
+        .await;
+    net.is_answered(one, &asks(a, IP_B), &answer(b, a)).await;
+    // And off again, for both.
+    for id in [1, 2] {
+        assert_eq!(net.modifies(one, &update(id, &proxying(0))).await, ACCEPTED);
+    }
+    assert_eq!(net.up(one, &asks(a, IP_HOST), 2).await, Ok(vec![0, 2]));
+    assert_eq!(net.down(&asks(host, IP_A), 2).await, Ok(vec![1, 2]));
+    assert_eq!(net.answered(), (4, 7));
+    net.end();
+}
+
+/// A Neighbour Discovery message (RFC 4861) between addresses fe80::<last>, with the link-layer
+/// address of its sender: a solicitation (135) or an advertisement (136) with these flags.
+fn nd(to: (Mac, [u8; 16]), kind: u8, flags: u8, from: (Mac, u8), target: u8) -> Vec<u8> {
+    let head = [kind, 0, 0, 0, flags, 0, 0, 0];
+    let option = [if kind == 135 { 1 } else { 2 }, 1];
+    let mut icmp = [&head[..], &ip6(target), &option, &from.0].concat();
+    let len = [0, icmp.len() as u8];
+    let counted = [&ip6(from.1)[..], &to.1, &len, &[0, 58], &icmp].concat();
+    let words = counted.chunks(2);
+    let sum: u32 = words
+        .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+        .sum();
+    let sum = !((sum & 0xffff) + (sum >> 16)) as u16;
+    icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+    let ethernet = [&to.0[..], &from.0, &[0x86, 0xdd]].concat();
+    let header = [&[0x60, 0, 0, 0][..], &len, &[58, 255], &ip6(from.1), &to.1].concat();
+    [ethernet, header, icmp].concat()
+}
+
+fn ip6(last: u8) -> [u8; 16] {
+    let mut ip = [0; 16];
+    (ip[0], ip[1], ip[15]) = (0xfe, 0x80, last);
+    ip
+}
+
+fn solicits(sender: (Mac, u8), target: u8) -> Vec<u8> {
+    let mut group = [0; 16];
+    (group[0], group[1], group[11], group[12], group[15]) = (0xff, 2, 1, 0xff, target);
+    let mac = [0x33, 0x33, 0xff, 0, 0, target];
+    nd((mac, group), 135, 0, sender, target)
+}
+
+/// The answer to it: solicited, and nothing that overrides.
+fn advertises(holder: (Mac, u8), to: (Mac, u8), router: bool) -> Vec<u8> {
+    let flags = if router { 0xc0 } else { 0x40 };
+    nd((to.0, ip6(to.1)), 136, flags, holder, holder.1)
+}
+
+/// The same for IPv6, with PDRs for the application ID of TS 29.244 §5.13.3: their FARs alone
+/// have the IE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_upf_answers_neighbour_solicitations_3554() {
+    let mut net = Net::new(Settings::default()).await;
+    let (a, b, host) = ((A, 1), (B, 2), (HOST, 9));
+    let plain = net.ethernet(2, &[]).await;
+    let mut rules = net.rules(1, &uplink(&[]), &downlink(b"factory", &[]));
+    rules.extend([
+        far(3, FORW, CORE, &[tlv(22, b"factory"), proxying(2)].concat()),
+        far(4, FORW, ACCESS, &[net.tunnel(1), proxying(2)].concat()),
+    ]);
+    let one = net.session(1, &rules).await;
+    let id = tlv(24, b"ipv6-neighbour-solicitation");
+    // PDRs 3 and 4 come before 1 and 2.
+    let first = |id: u8, pdi: &[Vec<u8>]| {
+        let mut rule = pdr(id, pdi);
+        // The last octet of the precedence, after the headers and the PDR ID.
+        rule[4 + 6 + 7] = 0;
+        rule
+    };
+    let more = [
+        first(3, &one.uplink(std::slice::from_ref(&id))),
+        first(4, &downlink(b"factory", &[id])),
+    ];
+    assert_eq!(net.modifies(one, &more).await, ACCEPTED);
+
+    assert_eq!(net.up(one, &solicits(a, 9), 2).await, Ok(vec![0, 2]));
+    let reply = advertises(host, a, true);
+    assert_eq!(net.down(&reply, 1).await, Ok(vec![1]));
+    net.is_answered(one, &solicits(a, 9), &reply).await;
+    // What the UE asked is no proof that it has its address: the first one goes to all.
+    assert_eq!(net.down(&solicits(host, 1), 2).await, Ok(vec![1, 2]));
+    let reply = advertises(a, host, false);
+    assert_eq!(net.up(one, &reply, 1).await, Ok(vec![0]));
+    net.lan_is_answered(&solicits(host, 1), &reply).await;
+    // Another session asks for the UE; for the host it has no such FAR.
+    net.is_answered(plain, &solicits(b, 1), &advertises(a, b, false))
+        .await;
+    assert_eq!(net.up(plain, &solicits(b, 9), 2).await, Ok(vec![0, 1]));
+    assert_eq!(net.counts("nd_answers"), 3);
+
+    // ARP requests take the other rules.
+    assert_eq!(
+        net.up(one, &asks((A, IP_A), IP_HOST), 2).await,
+        Ok(vec![0, 2])
+    );
+    assert_eq!(
+        net.down(&asks((HOST, IP_HOST), IP_A), 2).await,
+        Ok(vec![1, 2])
+    );
+    assert_eq!(net.counts("arp_answers"), 0);
+    // A FAR for ARP requests alone leaves a solicitation for a known device.
+    let rules = net.proxied(3, true, true);
+    let arp = net.session(3, &rules).await;
+    let c = ([2, 0, 0, 0, 0, 0x33], 3);
+    let heard = net.up(arp, &solicits(c, 9), 3).await;
+    assert_eq!(heard, Ok(vec![0, 1, 2]));
+    assert_eq!(net.counts("nd_answers"), 3);
+    // An application that the UPF does not know.
+    let unknown = pdr(5, &one.uplink(&[tlv(24, b"video")]));
+    let refused = net.modifies(one, &[unknown]).await;
+    assert_eq!(refused, (73, vec![0, 0, 5]));
+    net.end();
+}
+
+/// An idle UE is not paged for a request that the UPF answers, and is for another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_ue_sleeps_on_3554() {
+    let mut net = Net::new(Settings::default()).await;
+    let (a, host) = ((A, IP_A), (HOST, IP_HOST));
+    let mut rules = net.proxied(1, true, true);
+    // As the SMF sets it up: the IE stays when the tunnel comes.
+    rules[3] = far(2, BUFF, ACCESS, &proxying(1));
+    let one = net.session(1, &rules).await;
+    assert_eq!(net.up(one, &asks(a, IP_HOST), 1).await, Ok(vec![0]));
+    net.lan_is_answered(&asks(host, IP_A), &answer(a, host))
+        .await;
+    assert_eq!(net.dp.dl_buffers.bytes(), 0);
+    let to = tlv(11, &[tlv(42, &[ACCESS]), net.tunnel(1)].concat());
+    let active = [tlv(108, &[0, 0, 0, 2]), tlv(44, &[FORW, 0]), to].concat();
+    assert_eq!(net.modifies(one, &[tlv(10, &active)]).await, ACCEPTED);
+    net.lan_is_answered(&asks(host, IP_A), &answer(a, host))
+        .await;
+    let idle = [tlv(108, &[0, 0, 0, 2]), tlv(44, &[BUFF, 0])].concat();
+    assert_eq!(net.modifies(one, &[tlv(10, &idle)]).await, ACCEPTED);
+    net.lan_is_answered(&asks(host, IP_A), &answer(a, host))
+        .await;
+    assert_eq!(net.dp.dl_buffers.bytes(), 0);
+    net.lan.send(&asks(host, IP_B)).unwrap();
+    for _ in 0..500 {
+        if net.dp.dl_buffers.bytes() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(net.dp.dl_buffers.bytes() > 0, "it is paged");
+    net.end();
+}
+
 /// A URR can also measure volume; and MACAR has no effect in an IP session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_urr_for_volume_and_addresses_3509() {

@@ -1,5 +1,6 @@
 //! The body of a status notification (TS 29.510 §6.1.6.2.17 `NotificationData`).
 
+use crate::nnrf_handler::SubscriptionData;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -87,7 +88,7 @@ pub struct Notification {
     pub event: NotificationEventType,
     /// The NF the event is about.
     pub nf_instance_id: String,
-    /// The JSON of the `NotificationData`.
+    /// The JSON of the `NotificationData`, all but its `subscriptionContext`.
     pub text: String,
     /// Later notifications have higher numbers.
     pub number: u64,
@@ -95,7 +96,24 @@ pub struct Notification {
     held: &'static AtomicUsize,
 }
 
+/// The `subscriptionContext` of the notifications of `subscription` as JSON (TS 29.510
+/// §6.1.6.2.107). A subscriber tells its subscriptions apart by it.
+pub fn context_of(subscription: &SubscriptionData) -> String {
+    let mut context = json!({ "subscriptionId": subscription.id });
+    if let Some(condition) = &subscription.subscr_cond {
+        context["subscrCond"] = condition.raw.clone();
+    }
+    context.to_string()
+}
+
 impl Notification {
+    /// The text for the subscription with `context`, its [`context_of`].
+    pub fn text_with(&self, context: &str) -> String {
+        // `text` is an object with members, so its last byte is the closing brace.
+        let members = &self.text[..self.text.len() - 1];
+        format!("{members},\"subscriptionContext\":{context}}}")
+    }
+
     /// Write out `event`; `held` counts the text for as long as it exists.
     pub fn new(event: &StatusEvent, server_uri: &str, held: &'static AtomicUsize) -> Self {
         static NUMBER: AtomicU64 = AtomicU64::new(0);

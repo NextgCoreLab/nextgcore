@@ -10,12 +10,15 @@
 //! The steps of one registration have one time limit ([`REGISTRATION_LIMIT`]). A step that
 //! has no answer by then has failed.
 
+use super::reallocation::{Placed, Placement, PLACEMENT_LIMIT};
 use super::*;
 use crate::configured_nssai::ConfiguredNssai;
+use crate::namf_server::amf_reallocation::{PassedOn, ANSWER_WAIT};
 use crate::sbi_offload::SbiOutcome;
 use crate::sbi_path::{
     AusfAuthentication, AusfConfirmResponse, EapSessionAnswer, SbiError, SbiResult,
 };
+use nextgcore_sbi::log_redact::log_ue;
 
 /// How long the steps of a registration take together, from its REGISTRATION REQUEST. The
 /// UE gives up after T3510, 15 s (TS 24.501 §10.2): it is to get the reject before that.
@@ -60,6 +63,8 @@ pub(super) struct RegistrationProcedure {
     /// The EAP exchange that authenticates the UE. It ends with the procedure, so that a
     /// message or an answer of an earlier one finds nothing.
     pub(super) eap: Option<EapExchange>,
+    /// Which AMF the registration goes on at. From the SECURITY MODE COMPLETE on.
+    pub(super) placement: Option<Box<Placement>>,
 }
 
 /// A step that has no answer yet ([`NgapServer::registration_steps`]).
@@ -83,6 +88,10 @@ pub(super) enum StepKind {
     Completion,
     /// The slices of a registration update that asks for other ones.
     Slices,
+    /// Which AMF serves the slices of the UE.
+    Placement,
+    /// The registration goes on at another AMF.
+    Reallocation,
 }
 
 /// The answer to a step, applied on the NGAP task.
@@ -102,6 +111,8 @@ impl std::fmt::Debug for StepAnswer {
             StepResult::EapSession(_) => StepKind::EapSession,
             StepResult::Completion(_) => StepKind::Completion,
             StepResult::Slices(_) => StepKind::Slices,
+            StepResult::Placement(_) => StepKind::Placement,
+            StepResult::Reallocation(_) => StepKind::Reallocation,
         };
         f.debug_struct("StepAnswer")
             .field("step", &self.step)
@@ -120,6 +131,8 @@ pub(super) enum StepResult {
     Completion(Box<Completed>),
     /// `None`: nothing could be selected, and the UE keeps its slices.
     Slices(Option<Box<Reselected>>),
+    Placement(Box<Placed>),
+    Reallocation(PassedOn),
 }
 
 /// What the old AMF answered, and what is needed to tell it the outcome.
@@ -158,6 +171,12 @@ impl NgapServer {
         let mut deadline = (started + limit).max(now + limit / 4);
         if kind == StepKind::Transfer {
             deadline = deadline.min(now + TRANSFER_LIMIT);
+        }
+        if kind == StepKind::Placement {
+            deadline = deadline.min(now + PLACEMENT_LIMIT);
+        }
+        if kind == StepKind::Reallocation {
+            deadline = now + ANSWER_WAIT;
         }
         let ue = amf_ue_ngap_id;
         self.registration_steps
@@ -222,6 +241,22 @@ impl NgapServer {
                 StepKind::EapSession => {
                     self.registration_offload.cancel_ue(step);
                     StepResult::EapSession(Err(SbiError::Timeout))
+                }
+                StepKind::Placement => {
+                    self.registration_offload.cancel_ue(step);
+                    StepResult::Placement(Box::default())
+                }
+                StepKind::Reallocation => {
+                    // One that has started ends by itself, and says then what is known.
+                    if self.registration_offload.supersede_key((step, 0)) {
+                        StepResult::Reallocation(PassedOn::NotSent("it was not asked".into()))
+                    } else if now < deadline + ANSWER_GRACE {
+                        self.registration_steps
+                            .insert(step, RunningStep { ue, kind, deadline });
+                        continue;
+                    } else {
+                        StepResult::Reallocation(PassedOn::Unknown("no answer".into()))
+                    }
                 }
                 StepKind::Completion | StepKind::Slices => {
                     // One that has started keeps to its deadline itself. What it did is
@@ -296,6 +331,9 @@ impl NgapServer {
                 }
                 StepResult::Completion(done) => self.undo_completion(*done),
                 StepResult::Slices(Some(done)) => self.undo_slice_selection(&done),
+                StepResult::Reallocation(outcome) => {
+                    let _ = self.apply_reallocation(step, ue, None, outcome).await;
+                }
                 _ => {}
             }
             return;
@@ -332,6 +370,13 @@ impl NgapServer {
             }
             StepResult::Slices(done) => {
                 Box::pin(self.apply_slice_selection(association_id, ue, ran_ue_ngap_id, done)).await
+            }
+            StepResult::Placement(placed) => {
+                Box::pin(self.apply_placement(association_id, ue, ran_ue_ngap_id, *placed)).await
+            }
+            StepResult::Reallocation(outcome) => {
+                let connection = Some((association_id, ran_ue_ngap_id));
+                Box::pin(self.apply_reallocation(step, ue, connection, outcome)).await
             }
         };
         if let Err(e) = applied {
@@ -580,8 +625,10 @@ async fn complete_at_peers(
     let mut done = Completed::nothing(supi);
     done.access_type = nsac_access_type(ue.amf_ue.access_type);
     if Instant::now() < deadline {
-        done.outcome =
-            make_completion_calls(&mut done, &mut ue, udm, &emergency, deadline.into()).await;
+        let calls = make_completion_calls(&mut done, &mut ue, udm, &emergency, deadline.into());
+        // Boxed, as the steps below: together they need much of a stack (#3451).
+        let outcome = Box::pin(calls).await;
+        done.outcome = outcome;
     }
     done
 }
@@ -617,7 +664,7 @@ async fn make_completion_calls(
 ) -> std::result::Result<Admission, GmmCause> {
     let supi = done.supi.clone();
     let failed = |what: &str, e: SbiError| {
-        log::error!("[{supi}] {what} failed: {e}");
+        log::error!("[{ue}] {what} failed: {e}", ue = log_ue(&supi));
         gmm_cause_from_sbi_error(&e)
     };
     let (guami_plmn, own_amf_id) = own_guami(&ue.amf_ue);
@@ -629,14 +676,14 @@ async fn make_completion_calls(
     // nfInstanceId and a fresh deregCallbackUri token (#753).
     let registered = within(
         until,
-        register_with_udm_uecm(
+        Box::pin(register_with_udm_uecm(
             &mut ue.amf_ue,
             &udm,
             &supi,
             &guami.mcc,
             &guami.mnc,
             &guami.amf_id,
-        ),
+        )),
     )
     .await;
     if let Err(e) = registered {
@@ -655,9 +702,9 @@ async fn make_completion_calls(
     let (am_data, smf_select_data) = tokio::join!(
         within(
             until,
-            crate::sbi_path::call_udm_sdm_get_am_data(&udm, &supi),
+            Box::pin(crate::sbi_path::call_udm_sdm_get_am_data(&udm, &supi)),
         ),
-        smf_select_data(until, &udm, &supi),
+        Box::pin(smf_select_data(until, &udm, &supi)),
     );
     let am_data = am_data.map_err(|e| failed("Nudm_SDM_Get", e))?;
     ue.amf_ue.smf_select_data = smf_select_data;
@@ -756,8 +803,17 @@ async fn complete_with_subscription(
     // The UE policy association is created after the Registration Accept
     // ([`NgapServer::create_ue_policy_association`], #91).
 
-    let admitted =
-        select_slices(&ue.amf_ue, &supi, &am_data.nssai, until, &mut done.slices).await?;
+    let known = ue.procedure.placement.as_ref();
+    let known = known.and_then(|placement| placement.nssf.as_ref());
+    let admitted = select_slices(
+        &ue.amf_ue,
+        &supi,
+        &am_data.nssai,
+        known,
+        until,
+        &mut done.slices,
+    )
+    .await?;
 
     // The sessions of a UE that comes from another AMF, on the slices it has now.
     let allowed: Vec<SNssai> = done
@@ -787,11 +843,12 @@ async fn complete_with_subscription(
 
 /// Select the slices of the registration, or registration update, of `ue`, whose record names
 /// what it requested: `slices` is what is allowed and rejected, and the answer what the NSACF
-/// admitted of it.
+/// admitted of it. `known` is what the NSSF has answered in this registration already.
 async fn select_slices(
     ue: &crate::context::AmfUe,
     supi: &str,
     subscription: &crate::slice_selection::Subscription,
+    known: Option<&crate::slice_selection::NssfAnswer>,
     until: tokio::time::Instant,
     slices: &mut crate::slice_selection::Selection,
 ) -> std::result::Result<crate::nsac::Admitted, GmmCause> {
@@ -815,11 +872,14 @@ async fn select_slices(
     let subscribed = &subscription.slices;
     *slices = crate::slice_selection::select(requested, subscribed, &supported, add_subscribed);
     let knows_groups = ue.gmm_capability.nssrg;
-    if !slices.rejected_in_area.is_empty() {
+    if known.is_some() || !slices.rejected_in_area.is_empty() {
         // #2815, TS 23.501 §5.15.5.2.1 (B): a requested and subscribed slice this AMF does
         // not serve is the NSSF's to decide.
         let until = until.min(tokio::time::Instant::now() + NSSF_WAIT);
         let answer = within(until, async {
+            if let Some(known) = known {
+                return Ok(known.clone());
+            }
             let service = crate::sbi_path::SbiServiceType::NnssfNsselection;
             let nssf = crate::sbi_path::producer(service).await?;
             crate::slice_selection::ask_nssf(&nssf, &nf_id, ue, subscription).await
@@ -881,7 +941,10 @@ async fn select_slices(
     )
     .await
     .unwrap_or_else(|_| {
-        log::warn!("[{supi}] the NSACF did not answer in time: the registration goes on");
+        log::warn!(
+            "[{ue}] the NSACF did not answer in time: the registration goes on",
+            ue = log_ue(&supi)
+        );
         crate::nsac::Admitted {
             granted: true,
             rejected: Vec::new(),
@@ -932,7 +995,7 @@ async fn reselect_slices(
         }
     };
     let mut slices = crate::slice_selection::Selection::default();
-    let outcome = select_slices(&ue, &supi, &subscription, until, &mut slices).await;
+    let outcome = select_slices(&ue, &supi, &subscription, None, until, &mut slices).await;
     Some(Box::new(Reselected {
         supi,
         access_type: nsac_access_type(ue.access_type),
@@ -1217,6 +1280,7 @@ impl NgapServer {
         if let UecmRegistration::Yes { token, guami } = uecm {
             state.amf_ue.uecm_dereg_token = token;
             state.amf_ue.uecm_guami = Some(guami);
+            state.amf_ue.udm_synchronization = crate::context::UdmSynchronization::now();
         }
         // #2370 review: a UE registering again holds the SDM subscription and the AM policy
         // association of its previous registration. The new ones replace them, and the old
@@ -1269,8 +1333,9 @@ impl NgapServer {
         // on the first denial.
         if let Some(reject) = apply_nsac_outcome(&mut state.amf_ue, &admitted) {
             log::warn!(
-                "[{supi}] NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the \
-                 registration with 5GMM #62"
+                "[{ue}] NSACF admitted no S-NSSAI of the Allowed NSSAI; rejecting the \
+                 registration with 5GMM #62",
+                ue = log_ue(&supi)
             );
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             self.reject_and_release(association_id, amf_ue_ngap_id, ran_ue_ngap_id, &reject, 1)
@@ -1279,9 +1344,10 @@ impl NgapServer {
         }
         if !admitted.rejected.is_empty() {
             log::warn!(
-                "[{supi}] NSACF denied {:?}; they are rejected and the registration goes on \
+                "[{ue}] NSACF denied {:?}; they are rejected and the registration goes on \
                  with the rest of the Allowed NSSAI",
-                admitted.rejected
+                admitted.rejected,
+                ue = log_ue(&supi)
             );
         }
 
@@ -1400,6 +1466,7 @@ impl NgapServer {
                 self.ue_auth_state.with_mut(id, |s| {
                     s.amf_ue.uecm_dereg_token = token;
                     s.amf_ue.uecm_guami = Some(guami);
+                    s.amf_ue.udm_synchronization = crate::context::UdmSynchronization::now();
                 });
             }
             (UecmRegistration::Yes { guami, .. } | UecmRegistration::Unsure { guami }, None) => {
@@ -1594,7 +1661,7 @@ pub(super) async fn create_ue_policy_at_pcf(job: UePolicyJob) -> Option<SbiOutco
             Ok((id, pcf)) => answer.created = Some(UePolicyAssociation { id, pcf, token }),
             Err(e) => log::warn!(
                 "[{}] Npcf_UEPolicyControl_Create failed ({e}); the registration is not affected",
-                job.supi
+                log_ue(&job.supi)
             ),
         }
     }
@@ -1627,8 +1694,9 @@ impl NgapServer {
         let ended = match recorded {
             Some(replaced) => {
                 log::info!(
-                    "[{supi}] UE policy association created after Registration Accept \
-                     (polAssoId={id})"
+                    "[{ue}] UE policy association created after Registration Accept \
+                     (polAssoId={id})",
+                    ue = log_ue(&supi)
                 );
                 replaced
             }
@@ -1638,4 +1706,18 @@ impl NgapServer {
             self.end_policy_association(PolicyKind::Ue, id, pcf);
         }
     }
+}
+
+/// The size of the future that completes the registration of `ue`, and of that of its calls.
+#[cfg(test)]
+pub(super) fn completion_sizes(ue: Box<UeNasContext>) -> (usize, usize) {
+    let emergency = || Emergency {
+        dnn: "sos".to_string(),
+        registered: false,
+    };
+    let now = Instant::now();
+    let all = complete_at_peers(ue.clone(), String::new(), None, emergency(), now);
+    let (mut done, mut ue, emergency) = (Completed::nothing(String::new()), ue, emergency());
+    let calls = make_completion_calls(&mut done, &mut ue, None, &emergency, now.into());
+    (std::mem::size_of_val(&all), std::mem::size_of_val(&calls))
 }

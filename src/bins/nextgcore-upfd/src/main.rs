@@ -128,8 +128,14 @@ struct Args {
     tun_ip: String,
 
     /// TUN interface prefix length
-    #[arg(long, default_value = "16")]
+    #[arg(long, default_value = "16", value_parser = clap::value_parser!(u8).range(0..=32))]
     tun_prefix: u8,
+
+    /// IPv6 subnets of the UEs, comma-separated, such as `2001:db8:45::/48`: those that the SMF
+    /// has in `smf.session`. The UPF routes them to its TUN device at its start.
+    /// `UPF_UE_IPV6_SUBNETS` is read when the flag is not given.
+    #[arg(long, default_value = "")]
+    ue_ipv6_subnets: String,
 
     /// Maximum number of sessions [default: 1024]. The load this UPF reports (Load
     /// Control Information, NRF `load`) is the session count as a percentage of it;
@@ -729,6 +735,11 @@ async fn main() -> Result<()> {
     data_plane.nat_exclude =
         nat_exclude::setting(&args.nat_exclude, std::env::var("UPF_NAT_EXCLUDE").ok())
             .map_err(|e| anyhow::anyhow!("--nat-exclude: {e}"))?;
+    data_plane.ue_ipv6_subnets = ue_ipv6_subnets::setting(
+        &args.ue_ipv6_subnets,
+        std::env::var("UPF_UE_IPV6_SUBNETS").ok(),
+    )
+    .map_err(|e| anyhow::anyhow!("--ue-ipv6-subnets: {e}"))?;
     session_metrics::set_mode(
         session_metrics::Mode::setting(
             args.session_metrics.as_deref(),

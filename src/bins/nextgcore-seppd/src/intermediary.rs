@@ -6,7 +6,7 @@
 //! gives this SEPP the same about the RI of the other side. An RI changes the part of a
 //! message that is in the clear, never an encrypted value.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::Deserialize;
 
@@ -41,6 +41,9 @@ struct Settings {
     /// SEPP lists for the same nodes.
     #[serde(default)]
     peer_nodes: Vec<IpxProviderSecInfo>,
+    /// The IEs that the operators agreed the nodes on the side of the peer SEPP may change.
+    /// Only compared with the policy of the peer SEPP.
+    peer_modifiable: Option<Vec<ApiIeMapping>>,
 }
 
 /// What the operator configured about the RIs between this SEPP and one peer.
@@ -56,6 +59,8 @@ pub struct Intermediaries {
     pub modifiable: Vec<ApiIeMapping>,
     /// The configured keys of nodes on the side of the peer SEPP.
     pub peer_keys: VerifyingKeys,
+    /// The agreed modification policy of the peer SEPP, if it is configured.
+    pub peer_modifiable: Option<Vec<ApiIeMapping>>,
 }
 
 impl Intermediaries {
@@ -68,6 +73,10 @@ impl Intermediaries {
             ("nodes", serde_json::to_value(&settings.nodes)),
             ("peerNodes", serde_json::to_value(&settings.peer_nodes)),
             ("modifiable", serde_json::to_value(&settings.modifiable)),
+            (
+                "peerModifiable",
+                serde_json::to_value(&settings.peer_modifiable),
+            ),
         ] {
             let known = known.map_err(|e| e.to_string())?;
             if let Some(unknown) = input.get(name).and_then(|list| unknown_in(list, &known)) {
@@ -93,7 +102,9 @@ impl Intermediaries {
             None if !settings.nodes.is_empty() || !settings.modifiable.is_empty() => {
                 return Err("nodes and modifiable need an operator".to_string());
             }
-            None if peer_keys.is_empty() => return Err("there is nothing in it".to_string()),
+            None if peer_keys.is_empty() && settings.peer_modifiable.is_none() => {
+                return Err("there is nothing in it".to_string());
+            }
             _ => {}
         }
         let of_operator = |id: &String| operator.as_ref().is_some_and(|o| is_node_of(id, o));
@@ -107,22 +118,17 @@ impl Intermediaries {
         }
         let mut modifiable = settings.modifiable;
         for ie in modifiable.iter_mut().flat_map(|api| &mut api.ie_list) {
-            let name = ie.req_ie.as_ref().or(ie.rsp_ie.as_ref());
-            let name = name.ok_or("an IE without reqIe and rspIe")?;
-            let location = matches!(
-                ie.ie_loc,
-                IeLocation::Header | IeLocation::Body | IeLocation::MultipartBinary
-            );
-            if !location {
-                return Err(format!(
-                    "{name:?}: only headers and the body can be changed"
-                ));
-            }
-            if is_mandatory(&ie.ie_type) {
-                return Err(format!("{name:?} has a type that is always encrypted"));
-            }
+            check_modifiable(ie)?;
             ie.is_modifiable = Some(true);
             ie.is_modifiable_by_ipx = None;
+        }
+        let mut peer_modifiable = settings.peer_modifiable;
+        let of_peer = peer_modifiable.iter_mut().flatten();
+        for ie in of_peer.flat_map(|api| &mut api.ie_list) {
+            check_modifiable(ie)?;
+            if ie.is_modifiable_by_ipx.is_none() {
+                ie.is_modifiable = Some(true);
+            }
         }
         Ok(Self {
             operator,
@@ -130,7 +136,35 @@ impl Intermediaries {
             keys,
             modifiable,
             peer_keys,
+            peer_modifiable,
         })
+    }
+
+    /// How the modification policy of the peer SEPP, whose IEs are `exchanged`
+    /// ([`modifiable_ies`]), differs from the agreed one (TS 33.501 §13.2.3.6). `None` if
+    /// it does not, or if none is configured.
+    pub fn peer_policy_mismatch(&self, exchanged: &[ApiIeMapping]) -> Option<String> {
+        let agreed = permissions(self.peer_modifiable.as_ref()?);
+        let exchanged = permissions(exchanged);
+        let texts: Vec<String> = [
+            ("only configured", agreed.difference(&exchanged)),
+            ("only in its policy", exchanged.difference(&agreed)),
+        ]
+        .into_iter()
+        .filter_map(|(what, entries)| {
+            let entries: Vec<_> = entries.collect();
+            let mut texts: Vec<String> = entries
+                .iter()
+                .take(MAX_LOGGED)
+                .map(|entry| entry.to_string())
+                .collect();
+            if entries.len() > MAX_LOGGED {
+                texts.push(format!("and {} more", entries.len() - MAX_LOGGED));
+            }
+            (!texts.is_empty()).then(|| format!("{what}: {}", texts.join(", ")))
+        })
+        .collect();
+        (!texts.is_empty()).then(|| texts.join("; "))
     }
 
     /// The keys for the nodes on the side of peer SEPP `peer`, which listed
@@ -155,6 +189,114 @@ impl Intermediaries {
         }
         keys
     }
+}
+
+/// How many entries of each kind [`Intermediaries::peer_policy_mismatch`] names, and how
+/// many characters of a text of the peer SEPP.
+const MAX_LOGGED: usize = 8;
+const MAX_LOGGED_TEXT: usize = 100;
+
+/// One IE that intermediaries may change, in requests or in answers.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Permission {
+    method: String,
+    /// The URI or the callback.
+    operation: String,
+    location: &'static str,
+    name: String,
+    in_answer: bool,
+    /// Whether every operator may, and the operators for which it is the other way round.
+    all: bool,
+    others: BTreeSet<String>,
+}
+
+impl std::fmt::Display for Permission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The peer SEPP wrote it, so no control character gets into the log.
+        let text = |text: &str| -> String {
+            let text: String = text.chars().take(MAX_LOGGED_TEXT).collect();
+            text.escape_debug().to_string()
+        };
+        write!(
+            f,
+            "{} {} {} {} {}",
+            text(&self.method),
+            text(&self.operation),
+            if self.in_answer { "answer" } else { "request" },
+            self.location,
+            text(&self.name)
+        )?;
+        if !self.others.is_empty() {
+            let kind = if self.all { "all but" } else { "only" };
+            let others: Vec<&str> = self.others.iter().map(String::as_str).collect();
+            write!(f, " ({kind} {})", text(&others.join(" ")))?;
+        }
+        Ok(())
+    }
+}
+
+/// What `list` permits, without the order and the grouping of its entries.
+fn permissions(list: &[ApiIeMapping]) -> BTreeSet<Permission> {
+    let mut permissions = BTreeSet::new();
+    for (api, ie) in list
+        .iter()
+        .flat_map(|api| api.ie_list.iter().map(move |ie| (api, ie)))
+    {
+        let all = ie.is_modifiable == Some(true);
+        let others: BTreeSet<String> = ie
+            .is_modifiable_by_ipx
+            .iter()
+            .flatten()
+            .filter(|(_, may)| **may != all)
+            .map(|(id, _)| normalized_sepp_fqdn(id))
+            .collect();
+        if !all && others.is_empty() {
+            continue;
+        }
+        for (name, in_answer) in [(&ie.req_ie, false), (&ie.rsp_ie, true)] {
+            let Some(name) = name else { continue };
+            permissions.insert(Permission {
+                method: api.api_method.to_ascii_uppercase(),
+                operation: match &api.api_signature {
+                    ApiSignature::Uri(uri) => uri.clone(),
+                    ApiSignature::Callback { callback_type } => callback_type.clone(),
+                },
+                location: match ie.ie_loc {
+                    IeLocation::Header => "header",
+                    IeLocation::Body => "body",
+                    IeLocation::MultipartBinary => "binary part",
+                    _ => "URI",
+                },
+                name: match ie.ie_loc {
+                    IeLocation::Header => name.to_ascii_lowercase(),
+                    _ => name.clone(),
+                },
+                in_answer,
+                all,
+                others: others.clone(),
+            });
+        }
+    }
+    permissions
+}
+
+/// Whether intermediaries can change `ie` at all.
+fn check_modifiable(ie: &IeInfo) -> Result<(), String> {
+    let name = ie.req_ie.as_ref().or(ie.rsp_ie.as_ref());
+    let name = name.ok_or("an IE without reqIe and rspIe")?;
+    let location = matches!(
+        ie.ie_loc,
+        IeLocation::Header | IeLocation::Body | IeLocation::MultipartBinary
+    );
+    if !location {
+        return Err(format!(
+            "{name:?}: only headers and the body can be changed"
+        ));
+    }
+    if is_mandatory(&ie.ie_type) {
+        return Err(format!("{name:?} has a type that is always encrypted"));
+    }
+    Ok(())
 }
 
 /// The first member of `input` that is not in `known`, which was read from it. The types
@@ -474,6 +616,11 @@ mod tests {
                 ],
             }],
             "peerNodes": [node("n1.ri-b.example", 2)],
+            "peerModifiable": [{
+                "apiSignature": "{apiRoot}/nudm-sdm/v2/{supi}/am-data",
+                "apiMethod": "GET",
+                "IeList": [{ "ieLoc": "BODY", "ieType": "OTHER", "rspIe": "/a" }],
+            }],
         })
     }
 
@@ -511,6 +658,11 @@ mod tests {
                 json!("LOCATION"),
             ),
             ("no name", "/modifiable/0/IeList/0/rspIe", Value::Null),
+            (
+                "the path, of the peer",
+                "/peerModifiable/0/IeList/0/ieLoc",
+                json!("URI_PATH"),
+            ),
         ] {
             let mut changed = settings();
             *changed.pointer_mut(pointer).unwrap() = value;
@@ -521,6 +673,7 @@ mod tests {
             ("a node of the peer", "/peerNodes/0"),
             ("an operation", "/modifiable/0"),
             ("an IE", "/modifiable/0/IeList/0"),
+            ("an IE of the peer", "/peerModifiable/0/IeList/0"),
         ] {
             let mut changed = settings();
             changed.pointer_mut(pointer).unwrap()["reqIE"] = json!("X");
@@ -593,6 +746,104 @@ mod tests {
             ie.is_modifiable = Some(is_mandatory(&ie.ie_type));
         }
         assert!(names(&wrong).is_empty());
+    }
+
+    /// #2958: the policies are the same if they permit the same, however they are written.
+    #[test]
+    fn the_agreed_policy_is_compared_by_what_it_permits_2958() {
+        let api = |uri: &str, ies: Value| json!({ "apiSignature": uri, "apiMethod": "GET", "IeList": ies });
+        let ie = |request: Value, answer: Value| json!({ "ieLoc": "HEADER", "ieType": "OTHER", "reqIe": request, "rspIe": answer });
+        let agreed = json!([
+            api(
+                "/a",
+                json!([
+                    ie(json!("X-1"), json!("X-1")),
+                    ie(json!("X-2"), Value::Null)
+                ])
+            ),
+            api("/b", json!([ie(json!("X-3"), Value::Null)])),
+        ]);
+        let settings = parse(&json!({ "peerModifiable": agreed })).unwrap();
+        let mismatch = |list: Value| {
+            let list: Vec<ApiIeMapping> = serde_json::from_value(list).unwrap();
+            settings.peer_policy_mismatch(&list)
+        };
+        let may = |request: Value, answer: Value| {
+            let mut ie = ie(request, answer);
+            ie["isModifiable"] = json!(true);
+            ie["ieType"] = json!("NONSENSITIVE");
+            ie
+        };
+        let same = json!([
+            api("/b", json!([may(json!("x-3"), Value::Null)])),
+            api(
+                "/a",
+                json!([
+                    may(json!("X-2"), Value::Null),
+                    may(Value::Null, json!("X-1"))
+                ])
+            ),
+            api(
+                "/a",
+                json!([
+                    may(json!("X-1"), Value::Null),
+                    ie(json!("X-9"), Value::Null)
+                ])
+            ),
+        ]);
+        assert_eq!(mismatch(same.clone()), None);
+        let mut answer_only = same.clone();
+        answer_only[2]["IeList"][0] = may(Value::Null, json!("X-1"));
+        assert_eq!(
+            mismatch(answer_only).as_deref(),
+            Some("only configured: GET /a request header x-1")
+        );
+        let mut one_operator = same.clone();
+        one_operator[0]["IeList"][0]["isModifiableByIpx"] =
+            json!({ "RI-A.example": false, "ri-b.example": true });
+        assert_eq!(
+            mismatch(one_operator).as_deref(),
+            Some(
+                "only configured: GET /b request header x-3; \
+                 only in its policy: GET /b request header x-3 (all but ri-a.example)"
+            )
+        );
+        // Nothing is an agreement as well. A text of the peer cannot start a line, and a
+        // long list is cut.
+        let nothing = parse(&json!({ "peerModifiable": [] })).unwrap();
+        assert_eq!(nothing.peer_policy_mismatch(&[]), None);
+        let many: Vec<Value> = (0..11)
+            .map(|n| may(json!(format!("{n:02}\n{}", "x".repeat(200))), Value::Null))
+            .collect();
+        let many: Vec<ApiIeMapping> =
+            serde_json::from_value(json!([api("/a", json!(many))])).unwrap();
+        let text = nothing.peer_policy_mismatch(&many).unwrap();
+        assert!(!text.contains('\n'), "{text}");
+        assert!(text.ends_with(", and 3 more"), "{text}");
+        assert!(text.len() < 8 * 150, "{text}");
+        // Without the setting there is nothing to compare with.
+        let mut without = super::tests::settings();
+        without.as_object_mut().unwrap().remove("peerModifiable");
+        assert_eq!(parse(&without).unwrap().peer_policy_mismatch(&many), None);
+    }
+
+    /// The operators can agree on some intermediaries only.
+    #[test]
+    fn the_agreed_policy_can_name_operators_2958() {
+        let list = |by_name: Value| {
+            json!([{ "apiSignature": "/a", "apiMethod": "GET", "IeList": [{
+                "ieLoc": "BODY", "ieType": "OTHER", "reqIe": "/x", "isModifiableByIpx": by_name,
+            }] }])
+        };
+        let agreed = list(json!({ "ri-b.example": true, "ri-c.example": false }));
+        let settings = parse(&json!({ "peerModifiable": agreed })).unwrap();
+        let mismatch = |by_name: Value| {
+            let list: Vec<ApiIeMapping> = serde_json::from_value(list(by_name)).unwrap();
+            settings.peer_policy_mismatch(&list)
+        };
+        assert_eq!(mismatch(json!({ "RI-B.example.": true })), None);
+        let other = mismatch(json!({ "ri-c.example": true })).unwrap();
+        assert!(other.contains("only in its policy: GET /a request body /x (only ri-c.example)"));
     }
 
     /// `isModifiableByIpx` is for the operator that it names.

@@ -976,9 +976,14 @@ impl AusfContext {
         }
         table.take(id);
         let mut ue = ue.clone();
-        ue.report = crate::udm_report::AuthReport::of(&ue);
+        // TS 33.501 Annex S.3.2 steps 15 and 16: NSWO has no KAUSF for SoR and UPU, and
+        // nothing is linked to its result.
+        let nswo = ue.for_udm.nswo();
+        if !nswo {
+            ue.report = crate::udm_report::AuthReport::of(&ue);
+        }
         table.put(id, ue.clone(), now, true);
-        if ue.auth_result == AuthResult::AuthenticationSuccess {
+        if ue.auth_result == AuthResult::AuthenticationSuccess && !nswo {
             if let (Some(supi), Ok(mut anchors)) = (&ue.supi, self.anchors.write()) {
                 let auth = AnchorAuth {
                     ctx_id: ue.ctx_id.as_str().into(),
