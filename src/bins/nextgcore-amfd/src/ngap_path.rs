@@ -416,6 +416,8 @@ const UE_TIMER_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 /// Non-3GPP access uses 0x02; both match the stored `AmfUe::access_type`.
 const ACCESS_TYPE_3GPP: u8 = 0x01;
 
+/// PDU sessions that an SMF has made and not accepted yet.
+mod accept_to_come;
 /// What a UE is refused where it is.
 mod area_restrictions;
 /// The AS key after a new authentication on a live connection.
@@ -3008,6 +3010,8 @@ pub struct NgapServer {
     /// [`ESTABLISHMENT_RETRY_WINDOW`] has passed. See
     /// [`NgapServer::process_pending_establishments`].
     pending_establishments: HashMap<(u64, u8), PendingEstablishment>,
+    /// The sessions that an SMF has made and not accepted yet.
+    accepts_to_come: HashMap<(u64, u8), accept_to_come::AcceptToCome>,
     /// #1222: the Request type (TS 24.501 §9.11.3.47) of the UL NAS TRANSPORT whose
     /// 5GSM message is being handled, keyed (AMF UE NGAP ID, PSI). Set around the
     /// dispatch only, so the 5GSM layer reads the transport's IE without every 5GSM
@@ -3015,6 +3019,8 @@ pub struct NgapServer {
     ul_request_types: HashMap<(u64, u8), u8>,
     /// #2793: the S-NSSAI (TS 24.501 §9.11.2.8) of that UL NAS TRANSPORT, kept the same way.
     ul_named_slices: HashMap<(u64, u8), SNssai>,
+    /// That UL NAS TRANSPORT itself, for an establishment, kept the same way.
+    ul_transports: HashMap<(u64, u8), Vec<u8>>,
     /// #923: the UE Context Release Commands sent for a UE the AMF keeps
     /// (registered, to go CM-IDLE), keyed by (association, AMF UE NGAP ID), until
     /// their Release Complete. See [`NgapServer::process_release_guards`].
@@ -3117,6 +3123,9 @@ struct PendingEstablishment {
     ran_ue_ngap_id: u32,
     /// The UE's 5GSM message, sent again unchanged.
     sm_pdu: Vec<u8>,
+    /// The UL NAS TRANSPORT it came in. `None` when the UE has sent another one since: which
+    /// of them the SMF answers is not known then.
+    transport: Option<Vec<u8>>,
     dnn_override: Option<String>,
     /// #2793: the session's S-NSSAI ([`crate::slice_selection::session_slice`]), the same on
     /// every attempt.
@@ -3175,6 +3184,7 @@ struct ParkedEstablishment {
     dnn: Option<String>,
     request_type: Option<u8>,
     s_nssai: Option<SNssai>,
+    transport: Option<Vec<u8>>,
 }
 
 /// Source of [`SupersedeBarrier::id`].
@@ -3955,8 +3965,10 @@ impl NgapServer {
             #[cfg(test)]
             instance_override: None,
             pending_establishments: HashMap::new(),
+            accepts_to_come: HashMap::new(),
             ul_request_types: HashMap::new(),
             ul_named_slices: HashMap::new(),
+            ul_transports: HashMap::new(),
             outstanding_releases: HashMap::new(),
             unauthenticated_ues: UeLimit::from_env(MAX_UNAUTHENTICATED_UES_ENV),
             unauthenticated_emergency_ues: UeLimit::from_env(MAX_UNAUTHENTICATED_EMERGENCY_UES_ENV),
@@ -4077,6 +4089,7 @@ impl NgapServer {
         self.process_reallocations().await;
         self.process_departures().await;
         self.process_pending_establishments().await;
+        self.end_late_accepts();
 
         // Relay any PWS warning containers the Namf non-UE N2 transfer handler
         // enqueued (#396, TS 29.518 §5.2.2.4.1.3 / TS 38.413 §8.12) to the
@@ -9506,6 +9519,7 @@ impl NgapServer {
                 })
                 .collect()
         };
+        let ies = self.with_waiting_sessions(amf_ue_ngap_id, ies);
         // The page's own setup transfer rides the ICS as it is (the Service Request's
         // #518 rule): that session is neither released nor activated again.
         let mut activated = Vec::new();
@@ -10805,6 +10819,9 @@ impl NgapServer {
             if let Some(owner) = self.sm_context_smfs.remove(&(old_id, psi)) {
                 self.sm_context_smfs.insert((new_id, psi), owner);
             }
+            if let Some(waits) = self.accepts_to_come.remove(&(old_id, psi)) {
+                self.accepts_to_come.insert((new_id, psi), waits);
+            }
         }
     }
 
@@ -11338,6 +11355,7 @@ impl NgapServer {
                 .retain(|(ue, _), _| *ue != held_id);
             self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
             self.ul_named_slices.retain(|(ue, _), _| *ue != held_id);
+            self.ul_transports.retain(|(ue, _), _| *ue != held_id);
             log::info!(
                 "UE {held_id} is UE {amf_ue_ngap_id} now: a message on its new connection \
                  passed the integrity check (TS 24.501 §4.4.4.3)"
@@ -11779,6 +11797,7 @@ impl NgapServer {
                 .collect()
         };
         let already: Vec<u8> = sessions.iter().map(|s| s.pdu_session_id).collect();
+        let sr_ies = self.with_waiting_sessions(amf_ue_ngap_id, sr_ies);
         let mut plan = plan_service_request_sessions(
             &held.iter().map(|(psi, _, _)| *psi).collect::<Vec<_>>(),
             sr_ies,
@@ -14354,6 +14373,9 @@ impl NgapServer {
                 if let Some(s_nssai) = parked.s_nssai {
                     self.ul_named_slices.insert((ue, psi), s_nssai);
                 }
+                if let Some(transport) = parked.transport {
+                    self.ul_transports.insert((ue, psi), transport);
+                }
                 let handled = self
                     .handle_5gsm_message(
                         association_id,
@@ -14365,6 +14387,7 @@ impl NgapServer {
                     .await;
                 self.ul_request_types.remove(&(ue, psi));
                 self.ul_named_slices.remove(&(ue, psi));
+                self.ul_transports.remove(&(ue, psi));
                 if let Err(e) = handled {
                     log::warn!("UE {ue}: held PDU session establishment PSI={psi} failed: {e}");
                 }
@@ -14605,6 +14628,20 @@ impl NgapServer {
                 {
                     return Ok(());
                 }
+                // Not by TS 24.501 §5.4.5.2.5 a) 12), which has the AMF release the session
+                // and forward the message. While the SMF has not accepted the session yet, the
+                // UE sends its request again each time T3580 runs out, after 16 s (§6.4.1.6
+                // a)). A release at each one would end every exchange that takes longer.
+                // Anything else than the same transport goes by item 12 below.
+                if let Some(&sm_psi) = container.get(1) {
+                    if self.is_request_of_waiting((amf_ue_ngap_id, sm_psi), &nas[3..]) {
+                        log::info!(
+                            "UE {amf_ue_ngap_id}: PDU session establishment PSI={sm_psi} \
+                             retransmitted; its SMF has the request"
+                        );
+                        return Ok(());
+                    }
+                }
                 // #1036, TS 24.501 §5.4.5.2.5 a) 12): an "initial request" for a PSI
                 // the AMF holds a routing context for, e.g. the UE retransmitting its
                 // establishment after the Accept was lost, releases that session
@@ -14630,6 +14667,9 @@ impl NgapServer {
                 if let (Some(key), Some(s_nssai)) = (key, s_nssai) {
                     self.ul_named_slices.insert(key, s_nssai);
                 }
+                if let (Some(key), Some(&0xC1)) = (key, container.get(3)) {
+                    self.ul_transports.insert(key, nas[3..].to_vec());
+                }
                 let handled = self
                     .handle_5gsm_message(
                         association_id,
@@ -14642,6 +14682,7 @@ impl NgapServer {
                 if let Some(key) = key {
                     self.ul_request_types.remove(&key);
                     self.ul_named_slices.remove(&key);
+                    self.ul_transports.remove(&key);
                 }
                 handled?;
             }
@@ -15147,6 +15188,7 @@ impl NgapServer {
                             dnn: dnn_override.map(str::to_string),
                             request_type,
                             s_nssai: self.ul_named_slices.get(&(amf_ue_ngap_id, psi)).cloned(),
+                            transport: self.ul_transports.get(&(amf_ue_ngap_id, psi)).cloned(),
                         },
                     );
                     log::info!(
@@ -15217,6 +15259,9 @@ impl NgapServer {
                             )
                             .await;
                     }
+                    if p.transport.as_ref() != self.ul_transports.get(&(amf_ue_ngap_id, psi)) {
+                        p.transport = None;
+                    }
                     p.sm_pdu = sm_pdu.to_vec();
                     p.dnn_override = dnn;
                     p.s_nssai = s_nssai;
@@ -15261,6 +15306,7 @@ impl NgapServer {
                     association_id,
                     ran_ue_ngap_id,
                     sm_pdu: sm_pdu.to_vec(),
+                    transport: self.ul_transports.get(&(amf_ue_ngap_id, psi)).cloned(),
                     dnn_override: dnn,
                     s_nssai,
                     first_failure: arrived,
@@ -16525,7 +16571,7 @@ impl NgapServer {
         resp: crate::sbi_path::SmContextCreateResponse,
     ) -> Result<()> {
         // #796: an establishment that was waiting for an SMF is done.
-        self.pending_establishments.remove(&(amf_ue_ngap_id, psi));
+        let waited = self.pending_establishments.remove(&(amf_ue_ngap_id, psi));
         log::info!(
             "SMF SM Context Created: ref={}, n1_len={}, n2_len={}",
             resp.sm_context_ref,
@@ -16636,6 +16682,12 @@ impl NgapServer {
                  PSI={psi} on DNN '{}' (TS 23.501 §5.16.4.2)",
                 dnn.unwrap_or(&emergency_dnn)
             );
+        }
+
+        if resp.n1_sm_msg.is_empty() && resp.n2_sm_info.is_empty() {
+            let request = waited.and_then(|p| p.transport);
+            self.await_accept((amf_ue_ngap_id, psi), &resp.sm_context_ref, request);
+            return Ok(());
         }
 
         // N1: PDU Session Establishment Accept via DL NAS
@@ -16792,6 +16844,7 @@ impl NgapServer {
                 association_id,
                 ran_ue_ngap_id,
                 sm_pdu: sm_pdu.to_vec(),
+                transport: None,
                 dnn_override: dnn_override.map(str::to_string),
                 s_nssai,
                 first_failure,
@@ -19321,6 +19374,7 @@ impl NgapServer {
     /// there gave the NG-RAN node the UE-AMBR too.
     fn mark_up_active(&mut self, amf_ue_ngap_id: u64, psi: u8) {
         self.up_active.insert((amf_ue_ngap_id, psi));
+        self.accepts_to_come.remove(&(amf_ue_ngap_id, psi));
         self.ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| s.gnb_has_ue_ambr = true);
     }
@@ -29690,6 +29744,7 @@ fn end_ng_connection(
 
 #[cfg(test)]
 mod tests {
+    mod accept_to_come_tests;
     /// #2832: the AM policy of the PCF.
     mod am_policy_tests;
     /// #3532: the producer that answered in the place of another one.
