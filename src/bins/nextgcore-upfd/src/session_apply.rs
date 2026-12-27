@@ -277,6 +277,7 @@ fn data_plane_pdr_from_parsed(p: &crate::n4_build::ParsedCreatePdr) -> data_plan
         sdf_rules,
         ethernet_filters,
         qfis: p.pdi.qfis.clone(),
+        framed: crate::framed_routes::PdrRoutes::of(&p.pdi),
     }
 }
 
@@ -313,6 +314,7 @@ fn apply_update_pdr(pdr: &mut data_plane::DataPlanePdr, u: &crate::n4_build::Par
         pdr.sdf_rules = fresh.sdf_rules;
         pdr.ethernet_filters = fresh.ethernet_filters;
         pdr.qfis = fresh.qfis;
+        pdr.framed = fresh.framed;
     }
     if let Some(ohr) = u.outer_header_removal {
         pdr.outer_header_removal = ohr;
@@ -1080,6 +1082,7 @@ pub async fn handle_pfcp_session_event(data_plane: &DataPlane, event: PfcpSessio
             if let Some(session) = data_plane.sessions.find_by_seid(upf_seid) {
                 // #2744: an Error Indication is matched against the tunnels as they are now.
                 data_plane.sessions.index_remote_tunnels(&session);
+                data_plane.follow_framed_routes(&session);
                 log_several_qfis(&session);
             }
 

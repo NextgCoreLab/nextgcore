@@ -57,6 +57,10 @@ const PDI_IES: Group = Group {
         pfcp_ie::UE_IP_ADDRESS,
         pfcp_ie::QFI,
         pfcp_ie::SDF_FILTER,
+        pfcp_ie::FRAMED_ROUTE,
+        pfcp_ie::FRAMED_IPV6_ROUTE,
+        // Says nothing to a UP function yet (Table 7.5.2.2-2 NOTE 7).
+        pfcp_ie::FRAMED_ROUTING,
     ],
     refused: &[
         (pfcp_ie::APPLICATION_ID, "Application ID"),
@@ -66,8 +70,6 @@ const PDI_IES: Group = Group {
             pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION,
             "Ethernet PDU Session Information",
         ),
-        (pfcp_ie::FRAMED_ROUTE, "Framed-Route"),
-        (pfcp_ie::FRAMED_IPV6_ROUTE, "Framed-IPv6-Route"),
         (188, "IP Multicast Addressing Info"),
         (255, "Redundant Transmission Detection Parameters"),
         (294, "DNS Query/Response Filter"),

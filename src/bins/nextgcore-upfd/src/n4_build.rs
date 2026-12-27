@@ -198,6 +198,7 @@ pub mod pfcp_ie {
     /// Paging Policy Indicator (TS 29.244 §8.2.116)
     pub const PAGING_POLICY_INDICATOR: u16 = 158;
     pub const FRAMED_ROUTE: u16 = 153;
+    pub const FRAMED_ROUTING: u16 = 154;
     pub const FRAMED_IPV6_ROUTE: u16 = 155;
     pub const APN_DNN: u16 = 159;
     pub const PFCPSEREQ_FLAGS: u16 = 186;
@@ -1620,6 +1621,8 @@ pub struct ParsedPdi {
     /// #3554: it is for Neighbour Solicitations alone, by the Application ID
     /// [`crate::ethernet::SOLICITATIONS`].
     pub solicitations: bool,
+    /// #3563: the Framed-Route and Framed-IPv6-Route IEs, in order.
+    pub framed_routes: Vec<crate::framed_routes::FramedIe>,
 }
 
 /// Parse PDI IE
@@ -1677,6 +1680,16 @@ pub(crate) fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
         .is_some_and(|ie| ie.value.first().is_some_and(|v| v & 1 != 0));
     pdi.solicitations = ParsedIe::find_ie(&ies, pfcp_ie::APPLICATION_ID)
         .is_some_and(|ie| ie.value == crate::ethernet::SOLICITATIONS.as_bytes());
+    for (ie_type, ipv6) in [
+        (pfcp_ie::FRAMED_ROUTE, false),
+        (pfcp_ie::FRAMED_IPV6_ROUTE, true),
+    ] {
+        for ie in ParsedIe::find_all_ies(&ies, ie_type) {
+            let route = crate::framed_routes::Route::parse(&ie.value, ipv6);
+            let framed = crate::framed_routes::FramedIe { ie_type, route };
+            pdi.framed_routes.push(framed);
+        }
+    }
 
     Ok(pdi)
 }
@@ -2371,6 +2384,7 @@ pub struct OptionalFeatures {
 /// - FTUP: F-TEID allocation in the UP function (CHOOSE flag handling)
 /// - EMPU: sending of End Marker packets
 /// - DLBD and DBDM: extended buffering of downlink packets (#3241)
+/// - FRRT: framed routes (#3563, §5.16)
 /// - GPQM, UN6DM and QFQM, only when the operator enabled them ([`OptionalFeatures`]).
 ///
 /// Encoded with the nextgcore-pfcp library codec at minimal length: 8 feature
@@ -2383,6 +2397,7 @@ pub fn upf_function_features(opt: OptionalFeatures) -> Vec<u8> {
         empu: true,
         dlbd: true,
         dbdm: true,
+        frrt: true,
         gpqm: opt.gpqm,
         un6dm: opt.un6dm,
         qfqm: opt.qfqm,
@@ -2746,8 +2761,17 @@ impl FailedRule {
 /// TS 29.244 Tables 7.5.3.1-1 and 7.5.5.1-1 make conditional on that cause. No Offending
 /// IE: those tables include it only when an IE is missing or faulty.
 pub fn build_rule_failure_response(rule: FailedRule) -> Vec<u8> {
+    build_faulty_rule_response(rule, None)
+}
+
+/// [`build_rule_failure_response`] for a rule with a faulty IE, which it names, so that the CP
+/// function can do without it (#3563).
+pub fn build_faulty_rule_response(rule: FailedRule, offending_ie: Option<u16>) -> Vec<u8> {
     let mut builder = PfcpMessageBuilder::new();
     builder.add_cause(PfcpCause::RuleCreationModificationFailure);
+    if let Some(ie_type) = offending_ie {
+        builder.add_u16(pfcp_ie::OFFENDING_IE, ie_type);
+    }
     builder.add_tlv(pfcp_ie::FAILED_RULE_ID, &rule.encode_value());
     builder.build()
 }

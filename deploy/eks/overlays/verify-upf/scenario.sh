@@ -34,6 +34,9 @@
 #   smf-tunnel        #2668  A UE's Router Solicitation goes to the SMF on its tunnel, and the
 #                            answer to the gNB. One with the prefix of another UE is dropped, and
 #                            of 100 at once most are. Rules that lack the tunnel are refused.
+#   framed-routes     #3563  A host in a network behind the UE talks to a server in the UPF's pod,
+#                            one outside of it is dropped. A second session with the same route
+#                            is refused by that IE. At the end the kernel has no route left.
 #   report-refused    #2763  A usage report refused with cause 64: the next one carries its usage
 #                            too. Refused with cause 65: the session is deleted.
 #   dl-buffer         #2748  Two QoS flows of an idle UE: one report each, their packets arrive
@@ -77,6 +80,7 @@ set -uo pipefail
 CASE="${VERIFY_CASE:-all}"
 CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
+CASES+=" framed-routes"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 NAMED="throughput" # not in `all`
 K=(kubectl -n "${NAMESPACE}")
@@ -182,6 +186,21 @@ case_smf-tunnel() {
   passed="$(field passed "${told}")" limited="$(field limited "${told}")"
   number "${passed}" && number "${limited}" && ((passed >= 20 && passed <= 60 && passed + limited == 100)) \
     && [[ "${told}" == "bare=73:0100000004 interface=73:000006 solicitation=501 foreign=none spoofed=1 answer=101 qfi=9 passed="* ]]
+}
+
+# It answers on the UPF's address for the UEs, for a minute.
+ECHO='perl -MIO::Socket::INET -e '"'"'alarm 60;
+$s = IO::Socket::INET->new(LocalAddr => "10.45.0.1", LocalPort => 5003, Proto => "udp") or die $@;
+while (defined($from = recv $s, $p, 1500, 0)) { send $s, "pong-$p", 0, $from }'"'"' >/dev/null 2>&1 &'
+case_framed-routes() {
+  local left
+  upf_sh "${ECHO}"
+  peer framed-routes echo=10.45.0.1
+  sleep "${POLL}"
+  left="$(upf_sh 'ip -4 route show exact 203.0.113.0/24 | wc -l' | xargs)"
+  seen="${told} left=${left:-none}"
+  # 0099: the Offending IE is the Framed-Route.
+  [[ "${left}" == 0 && "${told}" == "behind=yes other=no spoofed=1 second=73:000002:0099 routes=1 missing=0 after=0" ]]
 }
 
 case_report-refused() {

@@ -1213,6 +1213,31 @@ fn note_first_rule_failure(slot: &mut Option<N4Failure>, rule: crate::n4_build::
     }
 }
 
+/// #3563: the answer to a request whose framed route cannot be applied.
+fn framed_route_failure(refusal: &crate::framed_routes::Refusal) -> N4Failure {
+    let rule = crate::n4_build::FailedRule::Pdr(refusal.pdr_id);
+    N4Failure::FaultyRule(rule, refusal.ie_type)
+}
+
+/// The UE's addresses that `pdis` name, as ranges.
+fn ue_addresses<'a>(
+    pdis: impl IntoIterator<Item = &'a crate::n4_build::ParsedPdi>,
+) -> Vec<crate::framed_routes::Route> {
+    pdis.into_iter()
+        .flat_map(|pdi| ue_ranges(update_pdr_ue_ipv4(pdi), pdi_ue_ipv6(pdi)))
+        .collect()
+}
+
+fn ue_ranges(
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<crate::data_plane::UeIpv6Prefix>,
+) -> impl Iterator<Item = crate::framed_routes::Route> {
+    let ipv4 = ipv4.map(|ip| (IpAddr::V4(ip), 32));
+    let ranges = [ipv4, ipv6.map(|p| (IpAddr::V6(p.prefix), p.len))];
+    let ranges = ranges.into_iter().flatten();
+    ranges.filter_map(|(ip, len)| crate::framed_routes::Route::new(ip, len))
+}
+
 /// #2394: the first PDR of `pdrs` (`(PDR ID, its PDI if the IE carries one)`)
 /// whose SDF filters this UP function cannot apply
 /// ([`crate::session_apply::sdf_rules_of`]), as the Failed Rule ID of a "Rule
@@ -1238,7 +1263,8 @@ fn first_unappliable_pdr<'a>(
 /// addresses (#3509).
 fn undetectable_pdr(pdrs: &[crate::n4_build::ParsedCreatePdr], ethernet: bool) -> Option<u16> {
     let ue_named = pdrs.iter().any(|p| {
-        pdi_ue_ipv6(&p.pdi).is_some()
+        !p.pdi.framed_routes.is_empty()
+            || pdi_ue_ipv6(&p.pdi).is_some()
             || p.pdi
                 .ue_ip_address
                 .as_ref()
@@ -1301,6 +1327,8 @@ fn dangling_reference(
 enum N4Failure {
     Ie(PfcpCause, u16),
     Rule(crate::n4_build::FailedRule),
+    /// A rule that cannot be created or modified for one of its IEs, by its type (#3563).
+    FaultyRule(crate::n4_build::FailedRule, u16),
 }
 
 impl N4Failure {
@@ -1308,6 +1336,9 @@ impl N4Failure {
         match self {
             Self::Ie(cause, ie) => build_failure_response(cause, Some(ie)),
             Self::Rule(rule) => crate::n4_build::build_rule_failure_response(rule),
+            Self::FaultyRule(rule, ie) => {
+                crate::n4_build::build_faulty_rule_response(rule, Some(ie))
+            }
         }
     }
 }
@@ -1665,6 +1696,8 @@ pub struct SessionRuleIds {
     /// #3509: the network instance of an Ethernet PDU session, and its filters with an ID.
     pub ethernet: Option<String>,
     pub ethernet_filters: crate::ethernet::NamedFilters,
+    /// #3563: the framed routes of each PDR that has some.
+    pub framed_routes: crate::framed_routes::ByPdr,
 }
 
 /// #1741: whether a Session Modification leaves `id` held: created by it, or held
@@ -2970,6 +3003,10 @@ impl PfcpServer {
             self.publish_associations(&associations);
             previous
         };
+        // #3563: no framed route takes the answer.
+        if let Some(dp) = self.data_plane.read().unwrap().as_ref() {
+            new.addrs.iter().for_each(|ip| dp.keep_reachable(*ip));
+        }
         let mut sessions_retained = false;
         if let Some(prev) = previous {
             if let Some(entities) = &retention {
@@ -3497,6 +3534,18 @@ impl PfcpServer {
             return Ok(());
         }
 
+        // #3563: and so does one with a framed route that cannot be applied, naming its IE.
+        let pdis = create_pdrs.iter().map(|p| (p.pdr_id, &p.pdi));
+        let framed_routes = crate::framed_routes::after(&Default::default(), &[], pdis.clone());
+        if let Some(near) = self.surroundings(pdis.clone(), src_addr).await {
+            let ue = ue_addresses(pdis.clone().map(|(_, pdi)| pdi));
+            if let Some(refusal) = near.first_refusal(pdis, &ue, ethernet.is_some()) {
+                return self
+                    .refuse_framed_route(smf_seid, header.sequence_number, &refusal, src_addr)
+                    .await;
+            }
+        }
+
         // #2668: and so does a rule for an interface this UP function does not have, or for
         // the SMF without a tunnel.
         let pdis = create_pdrs.iter().map(|p| (p.pdr_id, &p.pdi));
@@ -3862,6 +3911,7 @@ impl PfcpServer {
                 bid_sdf_filters,
                 ethernet,
                 ethernet_filters,
+                framed_routes,
             },
             // #321: no bridge until the SMF configures one. An establishment
             // deliberately does not create an empty one — `Some(empty bridge)` and
@@ -3892,7 +3942,21 @@ impl PfcpServer {
                     .map_err(|e| format!("Send error: {e}"))?;
                 return Ok(());
             }
-            match establishment_conflicts(&sessions, &session_info) {
+            let conflicts = establishment_conflicts(&sessions, &session_info);
+            // #3563: a framed route that a session which stays has.
+            if let Ok(stale) = &conflicts {
+                let others = sessions.values().filter(|s| !stale.contains(&s.upf_seid));
+                let others = others.map(|s| &s.rules.framed_routes);
+                let wanted = &session_info.rules.framed_routes;
+                if let Some(refusal) = crate::framed_routes::conflict(wanted, others) {
+                    drop(sessions);
+                    self.release_teids(session_info.rules.held_teids.iter().copied());
+                    return self
+                        .refuse_framed_route(smf_seid, header.sequence_number, &refusal, src_addr)
+                        .await;
+                }
+            }
+            match conflicts {
                 Err((holder, ipv4)) => {
                     drop(sessions);
                     let pdr_id = if ipv4 { ue_ipv4_pdr } else { ue_ipv6_pdr };
@@ -4502,8 +4566,37 @@ impl PfcpServer {
         // Update naming a rule this session does not hold is caught HERE, before a
         // response claiming acceptance has been sent.
         let mut refiltered_pdrs = Vec::new();
+        let pdis = created_pdrs.iter().map(|p| (p.pdr_id, &p.pdi));
+        let pdis = pdis.chain(
+            updated_pdrs
+                .iter()
+                .filter_map(|u| Some((u.pdr_id, u.pdi.as_ref()?))),
+        );
+        let near = self.surroundings(pdis.clone(), src_addr).await;
         let lookup = {
             let mut sessions = self.sessions.write().await;
+            // #3563: the framed routes that the message leaves to the session.
+            let mut framed_routes = Default::default();
+            if let Some(session) = sessions.get(&upf_seid) {
+                let held = &session.rules.framed_routes;
+                framed_routes = crate::framed_routes::after(held, &removed_pdr_ids, pdis.clone());
+                let mut ue = ue_addresses(pdis.clone().map(|(_, pdi)| pdi));
+                ue.extend(ue_ranges(session.ue_ipv4, session.ue_ipv6));
+                let ethernet = session.rules.ethernet.is_some();
+                let refusal = near.and_then(|n| n.first_refusal(pdis, &ue, ethernet));
+                let others = sessions.values().filter(|s| s.upf_seid != upf_seid);
+                let others = others.map(|s| &s.rules.framed_routes);
+                let refusal =
+                    refusal.or_else(|| crate::framed_routes::conflict(&framed_routes, others));
+                if let Some(refusal) = refusal {
+                    log::warn!(
+                        "PDR {} on SEID {upf_seid:#x}: {}; refused",
+                        refusal.pdr_id,
+                        refusal.why
+                    );
+                    failure = failure.or(Some(framed_route_failure(&refusal)));
+                }
+            }
             // #1682: an Update PDR's new F-TEID or UE IP address must not be another
             // session's: that key routes the other session's uplink or downlink, so
             // taking it would hijack its traffic. Checked against every other session
@@ -4835,6 +4928,7 @@ impl PfcpServer {
                     }
 
                     if failure.is_none() {
+                        session.rules.framed_routes = framed_routes;
                         session.rules.bid_sdf_filters = bid_sdf_filters;
                         session.rules.ethernet_filters = ethernet_filters;
                         for id in &removed_far_ids {
@@ -6801,6 +6895,49 @@ impl PfcpServer {
         self.pending_reports.lock().await.len()
     }
 
+    /// #3563: what the framed routes of `pdis`, of a request from `from`, are checked against;
+    /// `None` when there are none.
+    async fn surroundings<'a>(
+        &self,
+        mut pdis: impl Iterator<Item = (u16, &'a crate::n4_build::ParsedPdi)>,
+        from: SocketAddr,
+    ) -> Option<crate::framed_routes::Surroundings> {
+        if !pdis.any(|(_, pdi)| !pdi.framed_routes.is_empty()) {
+            return None;
+        }
+        let associations = self.associations.read().await;
+        let mut n4: Vec<IpAddr> = associations.iter().flat_map(|a| a.addrs.clone()).collect();
+        drop(associations);
+        n4.push(from.ip());
+        let mut near = match self.data_plane.read().unwrap().as_ref() {
+            Some(dp) => dp.surroundings(),
+            None => Default::default(),
+        };
+        near.peers.extend(n4);
+        Some(near)
+    }
+
+    /// #3563: refuse an establishment for a framed route.
+    async fn refuse_framed_route(
+        &self,
+        smf_seid: u64,
+        sequence_number: u32,
+        refusal: &crate::framed_routes::Refusal,
+        to: SocketAddr,
+    ) -> Result<(), String> {
+        log::warn!(
+            "Session Establishment from {to}: PDR {} has {}; refused",
+            refusal.pdr_id,
+            refusal.why
+        );
+        let body = framed_route_failure(refusal).response_body();
+        let response = self.establishment_refusal(smf_seid, sequence_number, &body);
+        self.reply(&response, to)
+            .await
+            .map_err(|e| format!("Send error: {e}"))?;
+        Ok(())
+    }
+
     /// Build PFCP response message
     /// A Session Establishment Response refusing the request: the Node ID, which
     /// Table 7.5.3.1-1 makes mandatory in every one ("M"), then `body` (the Cause
@@ -7705,7 +7842,7 @@ mod tests {
         payload.extend_from_slice(&path_qos_control_ie());
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x01, 0, 0, 0, 0, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x21, 0, 0, 0, 0, 0, 0x02]);
         assert!(!dp.path_qos.lock().unwrap().values().any(|m| m.is_active()));
     }
 
@@ -7750,7 +7887,7 @@ mod tests {
         payload.extend_from_slice(&path_qos_control_ie());
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x01, 0, 0, 0x04, 0, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x21, 0, 0, 0x04, 0, 0, 0x02]);
         assert!(dp.path_qos.lock().unwrap().of(&SMF_NODE_IE).controls()[0].n3);
 
         // Association Update with a periodic control on an explicit peer.
@@ -7950,7 +8087,7 @@ mod tests {
         payload.extend_from_slice(&n6_delay_control_ie(1, [10, 0, 0, 1]));
         let resp = exchange(&smf, addr, &encode_pfcp(5, None, 1, &payload)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x01, 0, 0, 0, 0, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x21, 0, 0, 0, 0, 0, 0x02]);
         assert_eq!(find(&resp, 354), None);
         assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
         let mut upd = crate::n4_build::PfcpMessageBuilder::new();
@@ -7959,7 +8096,7 @@ mod tests {
         upd.extend_from_slice(&n6_delay_control_ie(2, [10, 0, 0, 2]));
         let resp = exchange(&smf, addr, &encode_pfcp(7, None, 2, &upd)).await;
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
-        assert_eq!(up_features(&resp), vec![0x14, 0x01, 0, 0, 0, 0, 0, 0x02]);
+        assert_eq!(up_features(&resp), vec![0x14, 0x21, 0, 0, 0, 0, 0, 0x02]);
         assert_eq!(find(&resp, 354), None);
         assert!(!dp.n6_delay.lock().unwrap().values().any(|m| m.is_active()));
     }
@@ -7982,7 +8119,7 @@ mod tests {
         assert_eq!(response_cause(&resp), PfcpCause::RequestAccepted as u8);
         assert_eq!(
             up_features(&resp),
-            vec![0x14, 0x01, 0, 0, 0, 0, 0, 0x02, 0, 0x02]
+            vec![0x14, 0x21, 0, 0, 0, 0, 0, 0x02, 0, 0x02]
         );
         assert_eq!(find(&resp, 354), Some(vec![0x04]), "STAMP");
         assert_eq!(n6_ids(&dp), vec![1]);
@@ -21047,4 +21184,6 @@ mod tests {
         assert_eq!((f_seid[0], f_seid.len()), (0x01, 1 + 8 + 16));
         assert_eq!(f_seid[9..], std::net::Ipv6Addr::LOCALHOST.octets());
     }
+
+    mod framed_routes;
 }

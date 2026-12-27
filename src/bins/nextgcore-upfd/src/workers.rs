@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -134,15 +134,15 @@ impl DataPlane {
     /// What picks the worker of a downlink packet: its session, which can have both an IPv4
     /// address and an IPv6 prefix. A packet for no session goes to any worker: it is
     /// dropped there.
-    fn downlink_key(&self, pkt: &[u8]) -> u64 {
+    pub(crate) fn downlink_key(&self, pkt: &[u8]) -> u64 {
         let session = match pkt.first().map(|b| b >> 4) {
             Some(IP_VERSION_4) => pkt.get(16..20).and_then(|ip| {
                 let ip: [u8; 4] = ip.try_into().ok()?;
-                self.sessions.find_by_ue_ip(ip.into())
+                self.sessions.find_by_destination(IpAddr::from(ip))
             }),
             Some(IP_VERSION_6) => pkt.get(24..40).and_then(|ip| {
                 let ip: [u8; 16] = ip.try_into().ok()?;
-                self.sessions.find_by_ue_ipv6(ip.into())
+                self.sessions.find_by_destination(IpAddr::from(ip))
             }),
             _ => None,
         };

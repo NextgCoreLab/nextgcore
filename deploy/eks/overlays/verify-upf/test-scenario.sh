@@ -236,6 +236,10 @@ case "$*" in
   *"peer.pl n4mb verify-upf") tell n4mb "sent=3 got=3 errors=0" ;;
   *"peer.pl smf-tunnel verify-upf")
     tell smf-tunnel "bare=73:0100000004 interface=73:000006 solicitation=501 foreign=none spoofed=1 answer=101 qfi=9 passed=25 limited=75" ;;
+  "exec deploy/verify-upf -c upf -- sh -c perl -MIO::Socket::INET"*) ;;
+  *"peer.pl framed-routes verify-upf echo=10.45.0.1")
+    tell framed-routes "behind=yes other=no spoofed=1 second=73:000002:0099 routes=1 missing=0 after=0" ;;
+  "exec deploy/verify-upf -c upf -- sh -c ip -4 route show exact 203.0.113.0/24 | wc -l") tell framed-left 0 ;;
   *"peer.pl report-refused verify-upf") tell report-refused "first=332 second=664 deleted=65 refused=2 unknown=1" ;;
   *"peer.pl dl-buffer verify-upf")
     tell dl-buffer "ping=yes+yes reports=5,9 idle=0 flushed=5:2,9:2 bytes=136 counted=136"
@@ -288,6 +292,7 @@ run() { # NAME CASE [FAULT]
 }
 CASES="n3-address idle-wake error-indication end-marker path-switch dscp rule-ies malformed-messages pdr-order zero-quota n4mb"
 CASES+=" smf-tunnel"
+CASES+=" framed-routes"
 CASES+=" report-refused dl-buffer ddn-lost idle-latency two-smfs report-burst path-failure restart"
 all="$(wc -w <<<"${CASES}" | xargs)"
 f=0
@@ -365,6 +370,13 @@ smf-tunnel smf-tunnel|answer=101 qfi=9|answer=none qfi=none
 smf-tunnel smf-tunnel|qfi=9|qfi=none
 smf-tunnel smf-tunnel|passed=25 limited=75|passed=100 limited=0
 smf-tunnel smf-tunnel|limited=75|limited=none
+framed-routes framed-routes|behind=yes|behind=no
+framed-routes framed-routes|other=no spoofed=1|other=yes spoofed=0
+framed-routes framed-routes|second=73:000002:0099|second=1:none:none
+framed-routes framed-routes|second=73:000002:0099|second=73:000002:none
+framed-routes framed-routes|routes=1 missing=0|routes=1 missing=1
+framed-routes framed-routes|after=0|after=1
+framed-routes framed-left|0|1
 report-refused report-refused|second=664|second=332
 report-refused report-refused|second=664|second=none
 report-refused report-refused|deleted=65|deleted=1

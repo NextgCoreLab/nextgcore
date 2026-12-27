@@ -273,10 +273,10 @@ sub gpdu { my ($teid, $inner, $qfi) = @_; # an uplink PDU Session Container if t
     my $head = defined $qfi ? pack 'nCCCCCC', 0, 0, 0x85, 1, 0x10, $qfi, 0 : '';
     return pack('CCnN', defined $qfi ? 0x34 : 0x30, 255, length($head) + length $inner, $teid) . $head . $inner;
 }
-sub inner { # UE PORT TEXT TOS: an IPv4 UDP packet from the UE to the data network
-    my ($ue, $port, $text, $tos) = @_;
+sub inner { # UE PORT TEXT TOS TO: an IPv4 UDP packet from the UE to the data network
+    my ($ue, $port, $text, $tos, $to) = @_;
     my $udp = pack('nnnn', 4000 + $port % 1000, $port, 8 + length $text, 0) . $text;
-    my $ip = pack('CCnnnCCn', 0x45, $tos // 0, 20 + length $udp, 1, 0, 64, 17, 0) . inet_aton($ue) . inet_aton($me);
+    my $ip = pack('CCnnnCCn', 0x45, $tos // 0, 20 + length $udp, 1, 0, 64, 17, 0) . inet_aton($ue) . inet_aton($to // $me);
     my $sum = unpack '%32n*', $ip;
     $sum = ($sum & 0xFFFF) + ($sum >> 16) for 1, 2;
     substr($ip, 10, 2) = pack 'n', ~$sum & 0xFFFF;
@@ -453,6 +453,32 @@ sub case_dscp {
     my ($n9) = grep { $_->{teid} == 0x301 } seen('gpdu');
     show(ping => $ping, n3 => $dscp->($first), updated => $dscp->($second), n6 => $dscp->($n6), n9 => $dscp->($n9),
         teids => join ',', map { $_ ? sprintf '%x', $_->{teid} : 'none' } $first, $second);
+}
+
+# A host in a network behind the UE, and a server at echo=, in the UPF's pod: its answers come
+# back only by the kernel's route to the TUN device.
+sub case_framed_routes {
+    associate();
+    my $route = ie(153, '203.0.113.0/24 0.0.0.0 1');
+    my $s = session(ue => '10.45.0.7', pdr2 => $route);
+    my $talk = sub { my ($from, $times) = @_;
+        for (1 .. $times) {
+            my $text = 'ping-' . ++$count;
+            $socket{n3}->send(gpdu($s->{teid}, inner($from, 5003, $text, 0, $arg{echo}), 9), 0, $n3_upf);
+            return 'yes' if run(2, sub { grep { $_->{text} eq "pong-$text" && $_->{teid} == 0x101 } seen('gpdu') });
+        }
+        return 'no';
+    };
+    my $behind = $talk->('203.0.113.7', 5);
+    my $before = dropped('spoofed');
+    my $other = $talk->('203.0.114.7', 1);
+    my $spoofed = grown($before, dropped('spoofed'));
+    my ($r) = establish(rules({ ue => '10.45.0.8', gnb_teid => 0x102, gnb => $me, qfi => 9, pdr2 => $route }));
+    my @why = map { $r->{$_} ? unpack 'H*', $r->{$_}[0] : 'none' } 114, 40;
+    my $routes = metric('upf_framed_routes');
+    accepted(request(54, $s->{up}, ''), 'the deletion');
+    show(behind => $behind, other => $other, spoofed => $spoofed, second => join(':', cause($r), @why),
+        routes => $routes, missing => metric('upf_framed_routes_not_installed_total'), after => metric('upf_framed_routes'));
 }
 
 # Rules with an IE the UPF does not apply: an Application ID (24), Redirect Information (38).

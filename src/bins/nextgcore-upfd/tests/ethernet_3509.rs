@@ -707,6 +707,7 @@ async fn a_session_that_the_upf_cannot_have_is_refused_3509() {
     let ue = tlv(93, &[2, 10, 45, 0, 7]);
     let sdf = |rule: &[u8]| tlv(23, &[&[1, 0, 0, rule.len() as u8][..], rule].concat());
     let flow = sdf(b"permit out ip from any to assigned");
+    let framed = tlv(153, b"203.0.113.0/24");
     let ours =
         |net: &Net, more: &[Vec<u8>]| net.rules(1, &uplink(&[]), &downlink(b"factory", more));
     // No TAP device for the network instance, or none is named: "Service not supported".
@@ -720,6 +721,7 @@ async fn a_session_that_the_upf_cannot_have_is_refused_3509() {
     for (what, wrong) in [
         ("a UE address", &ue),
         ("an SDF filter in the PDI", &flow),
+        ("a framed route", &framed),
         ("one that does not compile", &filter(&[sdf(b"nonsense")])),
         ("an unknown filter", &filter(&[tlv(138, &[0, 0, 0, 1])])),
     ] {
