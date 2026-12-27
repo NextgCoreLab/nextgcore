@@ -315,6 +315,10 @@ async fn a_pdn_connection_of_a_lost_upf_keeps_its_prefix_3542() {
     assert_eq!(prefix.len(), 1);
 
     stand_in.client.teardown_association("a test").await;
+    // Another test may have left the process a PGW-C: that one has told no SGW that answers.
+    if let Some(server) = crate::gtp_path::s5s8_server() {
+        server.abandon_outstanding_for_test().await;
+    }
     let port = sgw.socket.local_addr().unwrap().port();
     restoration::release_epc_pdn_connections_via(&sgw.pgw, port, "a test").await;
     assert_eq!(
