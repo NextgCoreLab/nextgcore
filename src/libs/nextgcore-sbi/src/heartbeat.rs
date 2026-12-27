@@ -1087,6 +1087,30 @@ pub async fn patch_nf_status(
     status: crate::context::NfStatus,
     load: u8,
 ) -> Result<(), String> {
+    send_patch(nf_instance_id, &build_status_patch(load, status)).await
+}
+
+/// Set the attribute `member` of this NF's profile to `value`: in the recorded profile
+/// ([`registered_profile`]) first, so that a registration after the NRF has lost the profile
+/// has it, then at the NRF by an NFUpdate (TS 29.510 §5.2.2.3.2). An error is worth another
+/// attempt.
+pub async fn update_profile_member(
+    nf_instance_id: &str,
+    member: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    if let Ok(mut slot) = REGISTERED_PROFILE.lock() {
+        if let Some(profile) = slot.as_mut().and_then(|p| p.as_object_mut()) {
+            profile.insert(member.to_string(), value.clone());
+        }
+    }
+    // `add` replaces a member that is there (RFC 6902 §4.1).
+    let patch = serde_json::json!([{ "op": "add", "path": format!("/{member}"), "value": value }]);
+    send_patch(nf_instance_id, &patch).await
+}
+
+/// NFUpdate with the RFC 6902 `patch`.
+async fn send_patch(nf_instance_id: &str, patch: &serde_json::Value) -> Result<(), String> {
     let ctx = crate::context::global_context();
     let nrf_uri = ctx
         .get_nrf_uri()
@@ -1094,15 +1118,14 @@ pub async fn patch_nf_status(
         .ok_or_else(|| "no NRF URI configured".to_string())?;
     let client = nrf_client(&nrf_uri)?;
     let path = format!("/nnrf-nfm/v1/nf-instances/{nf_instance_id}");
-    let body = build_status_patch(load, status);
     let request = SbiRequest::patch(&path)
-        .with_json_body(&body)
-        .map_err(|e| format!("failed to serialize nfStatus patch: {e}"))?
+        .with_json_body(patch)
+        .map_err(|e| format!("failed to serialize the patch: {e}"))?
         .with_header("Content-Type", "application/json-patch+json");
     match client.send_request(request).await {
         Ok(resp) if resp.status == 200 || resp.status == 204 => Ok(()),
         Ok(resp) => Err(format!("NRF returned status {}", resp.status)),
-        Err(e) => Err(format!("nfStatus PATCH failed: {e}")),
+        Err(e) => Err(format!("PATCH failed: {e}")),
     }
 }
 

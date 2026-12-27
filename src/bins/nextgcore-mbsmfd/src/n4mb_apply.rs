@@ -228,11 +228,12 @@ async fn modify(session: &MbsSession) -> Result<Option<Rules>, N4mbError> {
     result.map(|()| None)
 }
 
-/// Store what the NG-RAN nodes said about their tunnels for the session `id`. A node
+/// Store what the NG-RAN nodes said about their tunnels for the session `id`, through the AMF
+/// whose notifications have the token `token`. A node
 /// without a tunnel is one that does not receive the session. Returns whether
 /// [`apply`] is to tell the MB-UPF: what the nodes say is stored in the order it comes
 /// in, before anything is waited for.
-pub fn store_tunnels(id: u64, nodes: &[(String, Option<Tunnel>)]) -> bool {
+pub fn store_tunnels(id: u64, token: &str, nodes: &[(String, Option<Tunnel>)]) -> bool {
     if nodes.is_empty() {
         return false;
     }
@@ -240,10 +241,7 @@ pub fn store_tunnels(id: u64, nodes: &[(String, Option<Tunnel>)]) -> bool {
         c.session_modify(id, |s| {
             for (node, tunnel) in nodes {
                 log::info!("MBS session {id}: NG-RAN node {node} takes it by {tunnel:?}");
-                match tunnel {
-                    Some(tunnel) => s.ran_tunnels.insert(node.clone(), *tunnel),
-                    None => s.ran_tunnels.remove(node),
-                };
+                s.set_ran_tunnel(Some(token), node, *tunnel);
             }
         })
     });

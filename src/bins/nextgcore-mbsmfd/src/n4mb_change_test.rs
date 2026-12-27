@@ -27,14 +27,14 @@ fn node(gnb: &str) -> Value {
             "gNbId": { "bitLength": 24, "gNBValue": gnb } })
 }
 
-fn area(tac: &str) -> Value {
+pub(crate) fn area(tac: &str) -> Value {
     json!({ "taiList": [{ "plmnId": { "mcc": "001", "mnc": "01" }, "tac": tac }] })
 }
 
 /// `MBSSessionSetupOrModResponseTransfer` by hand (TS 38.413, X.691): `0`, the tunnel is
 /// there `1`, no extensions `0`; location independent `00`, a GTP tunnel `0`, `00`; an
 /// address of 32 bits `0 00011111`, padded; the address; the TEID.
-fn response_transfer(host: u8, teid: u8) -> Vec<u8> {
+pub(crate) fn response_transfer(host: u8, teid: u8) -> Vec<u8> {
     vec![0x40, 0x0f, 0x80, 10, 0, 0, host, 0, 0, 0, teid]
 }
 
@@ -50,7 +50,7 @@ pub(crate) fn tunnel(host: u8, teid: u8) -> OuterHeaderCreation {
 }
 
 /// An `n2MbsSmInfoList` with one entry for each node, its container and the parts.
-fn containers(entries: &[(&str, &str, Vec<u8>)]) -> (Value, Vec<SbiPart>) {
+pub(crate) fn containers(entries: &[(&str, &str, Vec<u8>)]) -> (Value, Vec<SbiPart>) {
     let mut list = Vec::new();
     let mut parts = Vec::new();
     for (i, (kind, gnb, data)) in entries.iter().enumerate() {
@@ -150,7 +150,7 @@ impl Amf {
     }
 }
 
-fn json_of(request: &SbiRequest) -> Value {
+pub(crate) fn json_of(request: &SbiRequest) -> Value {
     serde_json::from_str(request.http.content.as_deref().unwrap()).unwrap()
 }
 
@@ -186,7 +186,7 @@ async fn node_event(indication: &str, gnb: &str) {
     assert_eq!(notify_with(body, vec![]).await.status, 204);
 }
 
-async fn patch(session: &str, operations: Value) -> SbiResponse {
+pub(crate) async fn patch(session: &str, operations: Value) -> SbiResponse {
     let request =
         SbiRequest::patch(session).with_body(operations.to_string(), "application/json-patch+json");
     send(request, NEF).await
@@ -339,7 +339,11 @@ async fn a_change_is_not_refused_for_a_tunnel_that_waits() {
             teid,
         };
         let nodes = [("a", waiting(9, 99)), ("b", waiting(2, 22))];
-        crate::n4mb_apply::store_tunnels(id, &nodes.map(|(n, t)| (n.to_string(), Some(t))));
+        crate::n4mb_apply::store_tunnels(
+            id,
+            "token",
+            &nodes.map(|(n, t)| (n.to_string(), Some(t))),
+        );
         let to_qos =
             json!([{ "op": "add", "path": "/mbsServInfo", "value": service(2, "5 Mbps") }]);
         let rsp = patch(&session, to_qos).await;
@@ -620,7 +624,7 @@ async fn a_change_keeps_what_happened_to_the_session_meanwhile_3115() {
                 addr: [10, 0, 0, 2].into(),
                 teid: 22,
             };
-            crate::n4mb_apply::store_tunnels(id, &[("node".to_string(), Some(tunnel))]);
+            crate::n4mb_apply::store_tunnels(id, "token", &[("node".to_string(), Some(tunnel))]);
         };
         let (rsp, ()) = tokio::join!(patch(&session, to_qos), meanwhile);
         assert_eq!(rsp.status, 204, "{:?}", rsp.http.content);

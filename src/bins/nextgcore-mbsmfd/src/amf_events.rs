@@ -113,13 +113,14 @@ pub fn transport_requests(
 /// data, so where the MB-UPF does not send any it gets a Failure.
 pub async fn answer_transport_requests(
     session_id: u64,
+    token: String,
     requests: Vec<TransportRequest>,
 ) -> (Vec<Value>, Vec<SbiPart>) {
     let mut answers = Vec::new();
     let mut parts = Vec::new();
     for TransportRequest { tmgi, tunnel, node } in requests {
         let key = node_key(node.as_ref().unwrap_or(&Value::Null), Some(&tunnel));
-        let served = serve(session_id, key.unwrap_or_default(), tunnel).await;
+        let served = serve(session_id, Some(&token), key.unwrap_or_default(), tunnel).await;
         let (kind, transfer) = if served {
             (
                 "BC_TRA_RSP",
@@ -156,11 +157,11 @@ pub async fn answer_transport_requests(
     (answers, parts)
 }
 
-/// Give the node `key` of session `id` the session by `tunnel`, when the MB-UPF does.
-/// Returns whether it does.
-pub async fn serve(id: u64, key: String, tunnel: Tunnel) -> bool {
+/// Give the node `key` of session `id` the session by `tunnel`, when the MB-UPF does. `token`
+/// is that of the notification of a broadcast session. Returns whether it does.
+pub async fn serve(id: u64, token: Option<&str>, key: String, tunnel: Tunnel) -> bool {
     let changed = n4mb_apply::change(id, |s| {
-        s.ran_tunnels.insert(key.clone(), tunnel);
+        s.set_ran_tunnel(token, &key, Some(tunnel));
         Ok(())
     })
     .await;
@@ -169,7 +170,7 @@ pub async fn serve(id: u64, key: String, tunnel: Tunnel) -> bool {
         // No MB-UPF has the session: the node is told that it gets no data by this tunnel.
         Ok(changed) => {
             let before = changed.before.ran_tunnels.get(&key).copied();
-            if n4mb_apply::store_tunnels(id, &[(key, before)]) {
+            if n4mb_apply::store_tunnels(id, token.unwrap_or_default(), &[(key, before)]) {
                 n4mb_apply::apply(id).await;
             }
             false
@@ -248,7 +249,7 @@ pub async fn update_context(token: String, scope: UpdateScope) {
             answer.map(|(body, parts)| (session.id, tunnels(session.id, &body, &parts)))
         };
         if let Some((session_id, tunnels)) = answered {
-            if n4mb_apply::store_tunnels(session_id, &tunnels) {
+            if n4mb_apply::store_tunnels(session_id, &token, &tunnels) {
                 n4mb_apply::apply(session_id).await;
             }
             return;
