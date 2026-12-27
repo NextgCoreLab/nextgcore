@@ -151,7 +151,10 @@ async fn ask(slice: &SNssai, counted: Counted, mut info: Value) -> Result<bool, 
     match request(slice, counted, "INCREASE", info, own_id()).await? {
         Answered::Share { higher } => Ok(higher),
         Answered::NothingLeft => Ok(false),
-        Answered::Done => Err(Failure::refused("no limit in the answer".into())),
+        Answered::Done => {
+            let why = "no limit in the answer".to_string();
+            Err(Failure::new(Kind::Refused, why))
+        }
     }
 }
 
@@ -166,62 +169,93 @@ pub enum Answered {
     NothingLeft,
 }
 
+/// Why a request did not do what it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// It was not sent, or not taken: 429 and the like.
+    NotTaken,
+    /// No answer, or a 5xx: it may have done what was asked.
+    Unknown,
+    /// The address is not that of the primary NSACF of the slice.
+    NotPrimary,
+    /// 401 or 403: it takes no request of this NSACF.
+    NotAuthorized,
+    /// It takes other requests, but not this one, also not later.
+    Refused,
+}
+
+impl Kind {
+    fn of(status: u16, cause: &str) -> Self {
+        match status {
+            _ if cause == "SLICE_NOT_FOUND" => Self::NotPrimary,
+            // The path is fixed, so this is no NSACF.
+            404 => Self::NotPrimary,
+            401 | 403 => Self::NotAuthorized,
+            408 | 429 => Self::NotTaken,
+            400..=499 => Self::Refused,
+            500.. => Self::Unknown,
+            _ => Self::NotTaken,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Failure {
-    why: String,
-    /// It may have done what was asked.
-    pub unknown: bool,
-    /// It refused this request, and may do what another one asks.
-    pub refused: bool,
+    pub kind: Kind,
+    pub why: String,
 }
 
 impl Failure {
-    fn refused(why: String) -> Self {
-        Self {
-            why,
-            unknown: false,
-            refused: true,
-        }
-    }
-
-    fn not_sent(why: String) -> Self {
-        Self {
-            why,
-            unknown: false,
-            refused: false,
-        }
-    }
-
-    fn unknown(why: String) -> Self {
-        Self {
-            why,
-            unknown: true,
-            refused: false,
-        }
+    fn new(kind: Kind, why: String) -> Self {
+        Self { kind, why }
     }
 }
 
-/// Log how a request ended: once when the primary NSACF does not answer any more, and once when
-/// it does again. A client that failed is not used again.
+/// Log how a request ended: once when the primary NSACF does not help any more, and once when
+/// it does again. A client that led to no primary NSACF is not used again. That one request is
+/// refused says nothing about the others: it is logged at most once a minute.
 pub fn note<T>(slice: &SNssai, counted: Counted, ended: &Result<T, Failure>, then: &str) {
-    static FAILING: LazyLock<StdMutex<HashSet<(SNssai, Counted)>>> =
-        LazyLock::new(StdMutex::default);
-    let mut failing = FAILING.lock().unwrap_or_else(|e| e.into_inner());
+    #[derive(Default)]
+    struct Noted {
+        failing: HashSet<(SNssai, Counted)>,
+        refused: HashMap<(SNssai, Counted), Instant>,
+    }
+    const QUIET: Duration = Duration::from_secs(60);
+    static NOTED: LazyLock<StdMutex<Noted>> = LazyLock::new(StdMutex::default);
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let key = (slice.clone(), counted);
     let slice_key = slice.to_key();
+    let level = |first: bool| match first {
+        true => log::Level::Warn,
+        false => log::Level::Debug,
+    };
     match ended {
-        Err(Failure { why, .. }) => {
-            let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-            found.remove(slice);
-            let level = match failing.insert(key) {
-                true => log::Level::Warn,
-                false => log::Level::Debug,
-            };
+        Err(Failure {
+            kind: Kind::Refused,
+            why,
+        }) => {
+            let now = Instant::now();
+            let last = noted.refused.get(&key);
+            let first = last.is_none_or(|last| now.duration_since(*last) >= QUIET);
+            if first {
+                noted.refused.insert(key, now);
+            }
             log::log!(
-                level,
+                level(first),
+                "The primary NSACF for S-NSSAI[{slice_key}] refused a request: {why}. {then}"
+            );
+        }
+        Err(Failure { kind, why }) => {
+            if *kind != Kind::NotAuthorized {
+                let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+                found.remove(slice);
+            }
+            log::log!(
+                level(noted.failing.insert(key)),
                 "No help from the primary NSACF for S-NSSAI[{slice_key}]: {why}. {then}"
             );
         }
-        Ok(_) if failing.remove(&key) => {
+        Ok(_) if noted.failing.remove(&key) => {
             log::info!("The primary NSACF for S-NSSAI[{slice_key}] answers again");
         }
         Ok(_) => {}
@@ -255,14 +289,18 @@ pub async fn request(
         body["nsacServiceArea"] = json!(area);
     }
     let post = async {
-        let client = client_of(slice).await.map_err(Failure::not_sent)?;
+        let client = client_of(slice).await;
+        let client = client.map_err(|why| Failure::new(Kind::NotTaken, why))?;
         client
             .post_json(&format!("/nnsacf-nsac/v1/slices/{resource}"), &body)
             .await
-            .map_err(|e| Failure::unknown(e.to_string()))
+            .map_err(|e| Failure::new(Kind::Unknown, e.to_string()))
     };
     let response = tokio::time::timeout(PATIENCE, post).await;
-    let late = |_| Err(Failure::unknown(format!("no answer in {PATIENCE:?}")));
+    let late = |_| {
+        let why = format!("no answer in {PATIENCE:?}");
+        Err(Failure::new(Kind::Unknown, why))
+    };
     let response = response.unwrap_or_else(late)?;
     let answer = response.http.content.as_deref().unwrap_or_default();
     let answer: Value = serde_json::from_str(answer).unwrap_or_default();
@@ -275,16 +313,14 @@ pub async fn request(
     if !matches!(status, 200 | 204) {
         let cause = answer["cause"].as_str().unwrap_or("no cause");
         let slice = slice.to_key();
-        let why = match cause {
-            "SLICE_NOT_FOUND" => {
+        let kind = Kind::of(status, cause);
+        let why = match kind {
+            Kind::NotPrimary => {
                 format!("the NSACF that was asked is not the primary NSACF of S-NSSAI[{slice}]")
             }
             _ => format!("status {status}, {cause}"),
         };
-        return Err(match status {
-            500.. => Failure::unknown(why),
-            _ => Failure::refused(why),
-        });
+        return Err(Failure::new(kind, why));
     }
     let share = answer[admissions].as_array().and_then(|all| {
         let of_slice = |a: &&Value| SNssai::from_json(&a["snssai"]).as_ref() == Some(slice);

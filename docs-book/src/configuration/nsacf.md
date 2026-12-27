@@ -75,7 +75,7 @@ By default an NSACF has the role `independent`: its limits are its own, and it a
 - When the primary has nothing left, or does not answer in one second, the limit counts as reached and the UE is refused. UEs that come meanwhile wait for the same request.
 - A primary NSACF can serve AMFs and SMFs of its own area too. It counts these UEs and sessions itself.
 - A UE that had the slice in another area is not refused when the share of the new area is used up and the primary has nothing more to give: the primary counts it itself, in the reserved part. The AMF has to say so with `ueRegInd`. The distributed NSACF keeps a note of the UE and passes its later requests on.
-- A DECREASE for a UE that the distributed NSACF does not have goes to the primary. Without an answer it is sent again every 5 seconds, also after a restart.
+- A DECREASE for a UE that the distributed NSACF does not have goes to the primary. Without an answer it is sent again every 5 seconds, also after a restart. The same is done when the primary answers 401, 403, 404, 429 or 5xx, as this can change. A release is given up with a warning when the primary refuses it with another 4xx, after 24 hours, and when more than 10000 wait for the slice, the oldest first. The primary may then still count the UE.
 - Both keep the shares over a restart. A distributed NSACF that lost its state file gets the share again that the primary has for it.
 
 An example with the areas north and south, and 1000 UEs together. The primary NSACF, which needs `--state-file`:

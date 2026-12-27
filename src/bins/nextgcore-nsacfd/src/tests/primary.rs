@@ -293,3 +293,22 @@ fn an_old_answer_does_not_lower_the_limit_3008() {
     ctx.configure_role(&own, Role::Distributed, None, None);
     assert_eq!(ctx.held_share(&own, Counted::Ues), Some((own, 10)));
 }
+
+#[test]
+fn what_an_answer_says_about_the_next_request_3008() {
+    for (status, cause, kind) in [
+        (400, "INVALID_MSG_FORMAT", Kind::Refused),
+        (413, "no cause", Kind::Refused),
+        (401, "no cause", Kind::NotAuthorized),
+        (403, "MODIFICATION_NOT_ALLOWED", Kind::NotAuthorized),
+        (403, "SLICE_NOT_FOUND", Kind::NotPrimary),
+        (404, "RESOURCE_URI_STRUCTURE_NOT_FOUND", Kind::NotPrimary),
+        (408, "no cause", Kind::NotTaken),
+        (429, "NF_CONGESTION", Kind::NotTaken),
+        (307, "no cause", Kind::NotTaken),
+        (500, "SYSTEM_FAILURE", Kind::Unknown),
+        (503, "NF_CONGESTION", Kind::Unknown),
+    ] {
+        assert_eq!(Kind::of(status, cause), kind, "{status} {cause}");
+    }
+}

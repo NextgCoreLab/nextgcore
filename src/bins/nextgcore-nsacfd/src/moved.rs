@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nextgcore_sbi::sweep::{sweep, SweepLimits, Verdict};
 use serde_json::{json, Value};
@@ -16,12 +16,18 @@ use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
 use crate::context::{EacTransition, NsacfContext};
-use crate::primary::{note, request, Answered, Waiting, PATIENCE};
+use crate::primary::{note, request, Answered, Kind, Waiting, PATIENCE};
 use crate::shares::Counted;
 use crate::{with_nsacf_context, AccessSet, AdmissionResult, SNssai, UpdateOutcome};
 
 /// When releases that the primary NSACF did not confirm are sent again.
 const AGAIN: Duration = Duration::from_secs(5);
+
+/// When a release that was not confirmed is given up, in seconds.
+const TOO_OLD: u64 = 24 * 3600;
+
+/// How many releases can wait for each slice. The oldest are given up first.
+const MOST: usize = 10_000;
 
 /// Of one pass over them. The peer is the primary NSACF of a slice.
 const LIMITS: SweepLimits = SweepLimits {
@@ -38,7 +44,19 @@ type Entries = BTreeMap<(String, String), AccessSet>;
 pub struct AtPrimary {
     kept: Entries,
     /// To be released there: the primary NSACF did not confirm it yet.
-    owed: Entries,
+    owed: BTreeMap<(String, String), Owed>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Owed {
+    accesses: AccessSet,
+    /// When the UE left, in seconds of the Unix time.
+    since: u64,
+}
+
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_secs())
 }
 
 fn add(entries: &mut Entries, key: (String, String), accesses: AccessSet) {
@@ -86,47 +104,95 @@ impl AtPrimary {
     }
 
     fn keep(&mut self, key: (String, String), accesses: AccessSet) {
-        remove(&mut self.owed, &key, accesses);
+        self.settle(&key, accesses);
         add(&mut self.kept, key, accesses);
     }
 
-    fn owe(&mut self, key: (String, String), accesses: AccessSet) {
+    fn owe(&mut self, key: (String, String), accesses: AccessSet, since: u64) {
         remove(&mut self.kept, &key, accesses);
-        if !accesses.is_empty() {
-            add(&mut self.owed, key, accesses);
+        if accesses.is_empty() {
+            return;
         }
+        let none = AccessSet::empty();
+        let owed = self.owed.entry(key).or_insert(Owed {
+            accesses: none,
+            since,
+        });
+        owed.accesses.insert_all(accesses);
+        owed.since = since;
     }
 
-    /// The members of the state file. None without entries.
-    pub fn save(&self, quota: &mut Value) {
-        let lists = [("uesAtPrimary", &self.kept), ("uesToRelease", &self.owed)];
-        for (member, entries) in lists {
-            if !entries.is_empty() {
-                let entry = |((supi, nf), accesses): (&(String, String), &AccessSet)| {
-                    json!([supi, nf, accesses.to_json()])
-                };
-                quota[member] = entries.iter().map(entry).collect();
+    /// These are not owed any more.
+    fn settle(&mut self, key: &(String, String), accesses: AccessSet) {
+        if let Some(owed) = self.owed.get_mut(key) {
+            owed.accesses.remove_all(accesses);
+            if owed.accesses.is_empty() {
+                self.owed.remove(key);
             }
         }
     }
 
-    pub fn load(quota: &Value) -> Self {
-        let list = |member: &str| -> Entries {
-            let entry = |entry: &Value| {
-                let text = |at: usize| entry.get(at)?.as_str().map(String::from);
-                Some(((text(0)?, text(1)?), AccessSet::from_json(entry.get(2)?)?))
+    /// Give up what is owed for too long, and the oldest of more than [`MOST`]. How many of
+    /// each.
+    fn give_up(&mut self, now: u64) -> (usize, usize) {
+        let before = self.owed.len();
+        self.owed
+            .retain(|_, owed| now.saturating_sub(owed.since) < TOO_OLD);
+        let left = self.owed.len();
+        let too_many = left.saturating_sub(MOST);
+        if too_many > 0 {
+            let mut all: Vec<_> = self
+                .owed
+                .iter()
+                .map(|(k, o)| (o.since, k.clone()))
+                .collect();
+            all.sort();
+            for (_, key) in all.into_iter().take(too_many) {
+                self.owed.remove(&key);
+            }
+        }
+        (before - left, too_many)
+    }
+
+    /// The members of the state file. None without entries.
+    pub fn save(&self, quota: &mut Value) {
+        if !self.kept.is_empty() {
+            let entry = |((supi, nf), accesses): (&(String, String), &AccessSet)| {
+                json!([supi, nf, accesses.to_json()])
             };
+            quota["uesAtPrimary"] = self.kept.iter().map(entry).collect();
+        }
+        if !self.owed.is_empty() {
+            let entry = |((supi, nf), owed): (&(String, String), &Owed)| {
+                json!([supi, nf, owed.accesses.to_json(), owed.since])
+            };
+            quota["uesToRelease"] = self.owed.iter().map(entry).collect();
+        }
+    }
+
+    pub fn load(quota: &Value) -> Self {
+        let entries = |member: &str| {
             let entries = quota.get(member).and_then(Value::as_array);
-            entries.into_iter().flatten().filter_map(entry).collect()
+            entries.into_iter().flatten()
+        };
+        let kept = |entry: &Value| {
+            let text = |at: usize| entry.get(at)?.as_str().map(String::from);
+            Some(((text(0)?, text(1)?), AccessSet::from_json(entry.get(2)?)?))
+        };
+        let owed = |entry: &Value| {
+            let (key, accesses) = kept(entry)?;
+            let since = entry.get(3).and_then(Value::as_u64);
+            let since = since.unwrap_or_else(now);
+            Some((key, Owed { accesses, since }))
         };
         Self {
-            kept: list("uesAtPrimary"),
-            owed: list("uesToRelease"),
+            kept: entries("uesAtPrimary").filter_map(kept).collect(),
+            owed: entries("uesToRelease").filter_map(owed).collect(),
         }
     }
 }
 
-type Owed = (SNssai, (String, String));
+type Due = (SNssai, (String, String));
 
 impl NsacfContext {
     /// Read the entries at the primary NSACF; `None` when this is no distributed one for
@@ -141,7 +207,7 @@ impl NsacfContext {
         self.state_changed();
     }
 
-    fn owed(&self) -> Vec<Owed> {
+    fn owed(&self) -> Vec<Due> {
         let mut all = Vec::new();
         self.change_quotas(|quota| {
             let owed = quota.shares.at_primary.owed.keys();
@@ -281,7 +347,7 @@ impl Waiting {
             if let Some(nf) = at.registered_by(ue.supi, ue.nf_id) {
                 key.1 = nf;
             }
-            at.owe(key.clone(), ue.accesses);
+            at.owe(key.clone(), ue.accesses, now());
         });
         let release = tokio::spawn(async move {
             release(&slice, &key).await;
@@ -321,8 +387,8 @@ async fn place(
         Ok(Answered::NothingLeft) => Placed::No,
         Err(failure) => {
             // The UE is refused, and may have an entry there.
-            if failure.unknown {
-                change(&slice, |at| at.owe(key.clone(), new));
+            if failure.kind == Kind::Unknown {
+                change(&slice, |at| at.owe(key.clone(), new, now()));
                 release_later();
             }
             Placed::No
@@ -330,15 +396,16 @@ async fn place(
     };
     if let Err(Placed::There) = reply.send(placed) {
         // Too late: the UE is refused.
-        change(&slice, |at| at.owe(key, new));
+        change(&slice, |at| at.owe(key, new, now()));
         release_later();
     }
 }
 
-/// Release what is owed for this UE. What the primary NSACF does not confirm stays owed.
+/// Release what is owed for this UE. It stays owed, unless the primary NSACF confirms it or
+/// refuses it in a way that another try does not change.
 async fn release(slice: &SNssai, key: &(String, String)) -> Verdict {
     let _turn = turn_of(slice, &key.0).await;
-    let owed = |at: &AtPrimary| at.owed.get(key).copied();
+    let owed = |at: &AtPrimary| at.owed.get(key).map(|owed| owed.accesses);
     let owed = with_nsacf_context(|c| c.at_primary(slice, owed)).flatten();
     let Some(accesses) = owed.flatten() else {
         return Verdict::Answered;
@@ -349,25 +416,58 @@ async fn release(slice: &SNssai, key: &(String, String)) -> Verdict {
         info["additionalAnType"] = additional.clone();
     }
     let answer = request(slice, Counted::Ues, "DECREASE", info, &key.1).await;
-    note(slice, Counted::Ues, &answer, "It gets the release again");
-    match answer {
-        Ok(Answered::Done) => {
-            change(slice, |at| remove(&mut at.owed, key, accesses));
-            Verdict::Answered
+    let refused = match &answer {
+        Ok(Answered::Done) => None,
+        Ok(_) => Some("it failed for the slice"),
+        Err(failure) if failure.kind == Kind::Refused => Some(failure.why.as_str()),
+        Err(_) => {
+            note(slice, Counted::Ues, &answer, "It gets the release again");
+            return Verdict::PeerDown;
         }
-        Err(failure) if !failure.refused => Verdict::PeerDown,
-        _ => Verdict::Answered,
+    };
+    if let Some(why) = refused {
+        log::warn!(
+            "The primary NSACF for S-NSSAI[{}] refused the release of a UE, which is given up: \
+             {why}",
+            slice.to_key()
+        );
+    } else {
+        note(slice, Counted::Ues, &answer, "");
     }
+    change(slice, |at| at.settle(key, accesses));
+    Verdict::Answered
 }
 
-fn owed() -> Vec<Owed> {
+fn owed() -> Vec<Due> {
     with_nsacf_context(|c| c.owed()).unwrap_or_default()
+}
+
+/// Give up the releases that are too old or too many.
+fn give_up() {
+    let mut slices: Vec<SNssai> = owed().into_iter().map(|(slice, _)| slice).collect();
+    slices.dedup();
+    for slice in slices {
+        let mut given_up = (0, 0);
+        change(&slice, |at| given_up = at.give_up(now()));
+        let (old, many) = given_up;
+        if old + many > 0 {
+            log::warn!(
+                "{} releases of UEs that the primary NSACF for S-NSSAI[{}] did not confirm are \
+                 given up: {old} older than {} hours, {many} over the limit of {MOST}. It may \
+                 still count these UEs",
+                old + many,
+                slice.to_key(),
+                TOO_OLD / 3600
+            );
+        }
+    }
 }
 
 /// Send what is owed once.
 async fn release_owed() {
-    let of_slice = |(slice, key): Owed| (slice.to_key(), (slice, key));
-    let work = |_, (slice, key): Owed, ()| async move { (release(&slice, &key).await, ()) };
+    give_up();
+    let of_slice = |(slice, key): Due| (slice.to_key(), (slice, key));
+    let work = |_, (slice, key): Due, ()| async move { (release(&slice, &key).await, ()) };
     sweep(LIMITS, owed().into_iter().map(of_slice), || (), work).await;
 }
 

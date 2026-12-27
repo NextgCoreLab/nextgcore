@@ -134,6 +134,17 @@ impl Nsacf {
         self.restart().await
     }
 
+    /// As [`Self::restart`], with something changed in the state file.
+    pub async fn restart_with_state(self, change: impl FnOnce(&mut Value)) -> Self {
+        let (tag, id, config) = (self.tag, self.id, self.config);
+        drop(self.process);
+        let file = self.files.0.join("state.json");
+        let mut state = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        change(&mut state);
+        std::fs::write(&file, state.to_string()).unwrap();
+        Self::with_files(self.files, &tag, &id, &config).await
+    }
+
     pub async fn restart_without_state(self) -> Self {
         let (tag, id, config) = (self.tag, self.id, self.config);
         drop(self.process);
@@ -283,7 +294,7 @@ type Received = (String, String, Value);
 struct Passed {
     port: u16,
     hold: Duration,
-    refused: String,
+    refused: Option<(String, u16)>,
     requests: Vec<Received>,
     answers: Vec<Value>,
 }
@@ -327,9 +338,9 @@ impl Link {
         self.passed.lock().unwrap().hold = time;
     }
 
-    /// Answer 400 to each request of a UE whose SUPI begins so.
-    pub fn refuse(&self, supi: &str) {
-        self.passed.lock().unwrap().refused = supi.to_string();
+    /// Answer `status` to each request of a UE whose SUPI begins so.
+    pub fn refuse(&self, supi: &str, status: u16) {
+        self.passed.lock().unwrap().refused = Some((supi.to_string(), status));
     }
 
     pub fn requests(&self) -> Vec<Received> {
@@ -353,9 +364,10 @@ async fn pass_on(request: SbiRequest, passed: Arc<Mutex<Passed>>) -> SbiResponse
         let received = (path.clone(), agent.clone(), body.clone());
         passed.requests.push(received);
         let supi = body["ueACRequestInfo"][0]["supi"].as_str();
-        let refused = &passed.refused;
-        if !refused.is_empty() && supi.is_some_and(|supi| supi.starts_with(refused)) {
-            return SbiResponse::with_status(400);
+        if let Some((of, status)) = &passed.refused {
+            if supi.is_some_and(|supi| supi.starts_with(of)) {
+                return SbiResponse::with_status(*status);
+            }
         }
         passed.port
     };
@@ -436,6 +448,15 @@ impl Nrf {
 
     pub fn profile(&self, id: &str) -> Value {
         self.registry.lock().unwrap().profiles[id].clone()
+    }
+
+    /// Name the address of `link` in the profile `id`.
+    pub fn lead_to(&self, id: &str, link: &Link) {
+        let mut registry = self.registry.lock().unwrap();
+        let profile = registry.profiles.get_mut(id).unwrap();
+        for service in profile["nfServices"].as_array_mut().unwrap() {
+            service["ipEndPoints"] = json!([{ "ipv4Address": "127.0.0.1", "port": link.port() }]);
+        }
     }
 
     pub async fn has_profiles(&self, count: usize) {

@@ -7,7 +7,7 @@ mod peers;
 
 use std::time::Duration;
 
-use peers::{slice, Link, Nsacf};
+use peers::{discovery_nrf, slice, Link, Nsacf};
 use serde_json::{json, Value};
 
 const A: &str = "aaaaaaaa-3008-4000-8000-00000000000a";
@@ -225,21 +225,91 @@ async fn a_request_of_an_nsacf_is_not_passed_on_3008() {
     assert_eq!(to_a.requests().len(), 1);
 }
 
-/// More of them than are sent at once, and all before the other one.
+const REFUSED_RELEASE: &str = "refused the release of a UE, which is given up: status 400";
+
+/// Another try does not change a 400.
 #[tokio::test(flavor = "multi_thread")]
-async fn releases_that_are_refused_do_not_hold_up_another_one_3008() {
-    let (p, link, a) = full_area("refused").await;
+async fn a_release_that_is_refused_ends_3008() {
+    let nrf = discovery_nrf().await;
+    let with_nrf = |slices: String| format!("{slices}  nrf:\n    uri: {}\n", nrf.uri());
+    let p = Nsacf::start("ends-p", P, &with_nrf(primary())).await;
+    let a = Nsacf::start("ends-a", A, &with_nrf(slice("role: distributed"))).await;
+    nrf.has_profiles(2).await;
+    let link = Link::to(&p).await;
+    nrf.lead_to(P, &link);
+    assert_eq!(a.ue("INCREASE", "a0").await.0, ADMITTED);
     assert_eq!(a.moved(FIRST, "INCREASE", "z", ON_3GPP).await, ADMITTED);
-    link.refuse("b");
-    for n in 0..20 {
-        let ue = format!("b{n}");
-        assert_eq!(a.moved(FIRST, "DECREASE", &ue, ON_3GPP).await, ADMITTED);
+    link.refuse("b", 400);
+    for ue in ["b1", "b2", "b3"] {
+        assert_eq!(a.moved(FIRST, "DECREASE", ue, ON_3GPP).await, ADMITTED);
+        assert_eq!(a.moved(FIRST, "INCREASE", ue, ON_3GPP).await, REFUSED);
     }
-    link.lead_to_nothing();
+    a.not_written("uesToRelease").await;
+    let log = a.log();
+    assert_eq!(log.matches(REFUSED_RELEASE).count(), 3, "{log}");
+    // Of the INCREASEs there is one line for a minute.
+    assert_eq!(log.matches("refused a request: status 400").count(), 1);
+    // The others are answered: it is not asked for at the NRF again, nor said to be away.
     assert_eq!(a.moved(FIRST, "DECREASE", "z", ON_3GPP).await, ADMITTED);
-    a.written("z").await;
-    link.lead_to(&p);
-    a.not_written("z").await;
     assert_eq!(room(&p).await, 2);
-    a.written("b19").await;
+    assert_eq!(nrf.queries().len(), 1);
+    for line in ["No help from the primary", "answers again"] {
+        assert!(!a.log().contains(line), "{line} in {}", a.log());
+    }
+    for ue in ["b1", "b2", "b3"] {
+        assert!(!a.log().contains(ue), "{ue} in {}", a.log());
+    }
+}
+
+/// These can end: the token, the load or the configuration can be another one later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_that_can_succeed_later_stays_3008() {
+    let (p, link, a) = full_area("stays").await;
+    assert_eq!(a.moved(FIRST, "INCREASE", "z", ON_3GPP).await, ADMITTED);
+    link.refuse("z", 403);
+    assert_eq!(a.moved(FIRST, "DECREASE", "z", ON_3GPP).await, ADMITTED);
+    a.written("uesToRelease").await;
+    let asked = link.requests().len();
+    let again = async {
+        while link.requests().len() == asked {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let again = tokio::time::timeout(Duration::from_secs(20), again).await;
+    assert!(again.is_ok(), "it is not sent again");
+    assert_eq!(room(&p).await, 1);
+    link.refuse("none", 403);
+    a.not_written("uesToRelease").await;
+    assert_eq!(room(&p).await, 2);
+    assert_eq!(a.log().matches("No help from the primary").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn releases_that_are_too_old_or_too_many_are_given_up_3008() {
+    let (_p, link, a) = full_area("many").await;
+    a.written("a0").await;
+    link.lead_to_nothing();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.unwrap().as_secs();
+    let a = a.restart_with_state(|state| {
+        let entry = |name: String, since: u64| json!([name, FIRST, [ON_3GPP], since]);
+        let mut owed: Vec<Value> = (0..10_003)
+            .map(|n| entry(format!("n{n}"), now - n))
+            .collect();
+        owed.push(entry("old".into(), now - 24 * 3600 - 1));
+        let quotas = state.as_object_mut().unwrap().values_mut();
+        let quota = quotas
+            .filter_map(|v| v.get_mut(0))
+            .find(|q| q.get("role").is_some());
+        quota.unwrap()["uesToRelease"] = json!(owed);
+    });
+    let a = a.await;
+    for gone in ["old", "n10002", "n10001", "n10000"] {
+        a.not_written(gone).await;
+    }
+    a.written("n9999").await;
+    let log = a.log();
+    let line = "4 releases of UEs that the primary NSACF for S-NSSAI[1] did not confirm are given \
+                up: 1 older than 24 hours, 3 over the limit of 10000";
+    assert_eq!(log.matches(line).count(), 1);
 }
