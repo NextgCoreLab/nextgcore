@@ -28,6 +28,7 @@
 //! Tests that read or write the set hold [`crate::context::PROCESS_STATE_TEST_LOCK`],
 //! the crate's one ambient-state lock, which every actuation test already takes.
 
+use nextgcore_core::backoff::ParkedAt;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -63,8 +64,7 @@ fn pending() -> &'static Mutex<VecDeque<Parked>> {
 #[derive(Debug, Clone)]
 struct Parked {
     resource_id: String,
-    /// Wall-clock, so a test can set it back past [`MAX_AGE`].
-    since: std::time::SystemTime,
+    since: ParkedAt,
 }
 
 /// #1961: how long an entry stays parked before it is given up (`expired`): a
@@ -108,7 +108,7 @@ pub fn park(resource_id: String) {
         );
         set.push_back(Parked {
             resource_id,
-            since: std::time::SystemTime::now(),
+            since: ParkedAt::now(),
         });
         evict(&mut set)
     };
@@ -178,7 +178,7 @@ pub async fn reconcile_once() -> usize {
     let mut failed = Vec::new();
     let mut expired = Vec::new();
     for p in batch {
-        if p.since.elapsed().unwrap_or_default() > MAX_AGE {
+        if p.since.elapsed() > MAX_AGE {
             expired.push(p.resource_id);
             continue;
         }
@@ -441,8 +441,9 @@ mod tests {
         crate::actuation::clear_app_sessions_for_test();
         crate::actuation::record_app_session_for_test("r1961-old", "asc-old");
         park("r1961-old".to_string());
-        pending().lock().unwrap()[0].since =
-            std::time::SystemTime::now() - MAX_AGE - Duration::from_secs(1);
+        pending().lock().unwrap()[0]
+            .since
+            .backdate(MAX_AGE + Duration::from_secs(1));
         let before = RECONCILED.get(&["expired"]);
         reconcile_once().await;
         let expired = RECONCILED.get(&["expired"]) - before;
