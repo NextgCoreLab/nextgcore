@@ -98,7 +98,7 @@ async fn the_service_map_feature_is_taken_from_the_request() {
             .await
             .json_body()
             .expect("JSON");
-        assert_eq!(body["nrfSupportedFeatures"], "20");
+        assert_eq!(body["nrfSupportedFeatures"], "8020");
         body["nfInstances"][0].clone()
     };
     let retrieved = |features: &'static str| async move {
