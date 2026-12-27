@@ -19,6 +19,8 @@ scp:
     client:
       nrf:
         - uri: https://172.22.0.10:7777
+        # Further NRFs that a consumer may name in 3gpp-Sbi-Nrf-Uri:
+        # - uri: https://nrf-slice2.example.org
     # TLS configuration (G36: SBI TLS)
     tls:
       enabled: false

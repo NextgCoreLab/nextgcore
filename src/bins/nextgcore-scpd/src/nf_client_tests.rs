@@ -319,10 +319,10 @@ async fn the_scp_finds_the_producer_and_the_token_2931() {
         .keys()
         .map(|name| name.to_ascii_lowercase())
     {
-        let for_the_scp =
-            name.starts_with("3gpp-sbi-discovery-") || name == "3gpp-sbi-client-credentials";
-        assert!(!for_the_scp, "{name}");
+        assert!(!name.starts_with("3gpp-sbi-discovery-"), "{name}");
     }
+    // #3073: the assertion of the AMF is for the UDM too.
+    assert!(got.http.get_header("3gpp-Sbi-Client-Credentials").is_some());
 
     let at_nrf = net.at_nrf.lock().unwrap();
     let at = |path: &str| at_nrf.iter().find(|r| r.header.uri.starts_with(path));
