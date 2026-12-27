@@ -2210,6 +2210,19 @@ async fn delete_session(
     // Record the release on the session the context holds.
     record_eps_release(&mut sess, &req);
 
+    // #3700: with an SM context, as after a move from 5GS, that goes too, and with it the policy
+    // association and the registration at the UDM. It is taken before the
+    // SGW-C has its answer; the rest can take longer.
+    let sm_context = (sess.sm_context_ref.clone())
+        .filter(|reference| crate::lookup_policy_binding(reference).is_some());
+    if let Some(reference) = sm_context {
+        let _running = crate::SideEffectsRunning::begin();
+        let release = crate::release_context(&reference, crate::Release::ByNetwork);
+        let answer = answer_delete_session(server, sequence_number, &sess, &req, peer);
+        tokio::join!(Box::pin(release), answer);
+        return;
+    }
+
     // The user plane. Best-effort for the same reason the 5GC release path is: a UPF that
     // does not answer must not stop the SMF answering the SGW-C, or the SGW-C retransmits
     // into a session that is already half gone.
@@ -2219,14 +2232,22 @@ async fn delete_session(
         log::warn!("S5/S8 Delete Session for TEID {teid_str}: the PGW-U teardown failed ({e})");
     }
 
-    let sgw_teid = sess.sgw_s5c_teid;
     // `sess_remove` releases the UE address back into the pool and drops the bearers.
     if let Ok(ctx) = crate::context::smf_self().read() {
         ctx.sess_remove(sess.id);
     }
+    answer_delete_session(server, sequence_number, &sess, &req, peer).await;
+}
 
+async fn answer_delete_session(
+    server: &crate::gtp_path::S5S8Server,
+    sequence_number: u32,
+    sess: &crate::context::SmfSess,
+    req: &DeleteSessionRequest,
+    peer: std::net::SocketAddr,
+) {
     let response = crate::gtp_build::build_delete_session_response(
-        sgw_teid,
+        sess.sgw_s5c_teid,
         req.pco.as_deref(),
         req.epco.as_deref(),
     );
@@ -2280,6 +2301,18 @@ async fn modify_bearer(
         .await;
         return;
     };
+
+    // #3700: a session that came from 5GS has it with its SM context.
+    let (from_5gs, reference) = (sess.upf_n4_seid == 0, sess.sm_context_ref.as_deref());
+    if let Some(seid) = reference
+        .and_then(crate::lookup_upf_seid)
+        .filter(|_| from_5gs)
+    {
+        if let Ok(ctx) = crate::context::smf_self().read() {
+            ctx.sess_modify(sess.id, |s| s.upf_n4_seid = seid);
+        }
+        sess.upf_n4_seid = seid;
+    }
 
     // The session's stored bearers, by value: the handlers take `&mut [SmfBearer]` and the
     // context hands out clones, so these are written back explicitly below.
@@ -2399,15 +2432,24 @@ async fn modify_bearer(
                     )
                     .await
                     {
-                        // Answered anyway: the SGW-C's alternative is T3 expiry and a
-                        // retransmission into the same failure.
+                        // #3700: a failure of the default bearer is one of the request (TS
+                        // 29.274 §7.2.8). Nothing is stored, so the SGW-C can ask again.
                         log::error!(
                             "S5/S8 Modify Bearer for TEID {teid_str}: the PGW-U downlink was not \
-                             re-pointed ({e}); answering so the SGW-C is not left on T3"
+                             re-pointed ({e}); refused"
                         );
-                    } else if let (Some(ends), Some(tunnel)) =
-                        (sess.router, crate::cp_tunnel::global())
-                    {
+                        reject(
+                            server,
+                            gtp2_message_type::MODIFY_BEARER_RESPONSE,
+                            sess.sgw_s5c_teid,
+                            sequence_number,
+                            peer,
+                            Gtp2Cause::SystemFailure,
+                        )
+                        .await;
+                        return;
+                    }
+                    if let (Some(ends), Some(tunnel)) = (sess.router, crate::cp_tunnel::global()) {
                         // #3542
                         tunnel.advertise(ends.smf_teid).await;
                     }

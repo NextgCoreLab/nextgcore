@@ -6242,6 +6242,19 @@ async fn newer_session_for(supi: &str, psi: u8, wait: std::time::Duration) -> Ne
     }
 }
 
+/// The session that has the (SUPI, PSI) of `old`, whose own context is gone (#3700). One that is
+/// still being created is waited for.
+async fn successor_of(old: &context::PolicyBinding) -> Option<context::PolicyBinding> {
+    newer_session_for(&old.supi, old.psi, ABANDONED_RELEASE_WAITS_FOR_CREATE).await;
+    let handle = smf_self();
+    let ctx = handle.read().ok()?;
+    let bindings = ctx.policy_bindings.read().ok()?;
+    bindings
+        .values()
+        .find(|b| b.supi == old.supi && b.psi == old.psi)
+        .cloned()
+}
+
 /// R27 #1890: a failed create's NSACF DECREASE, unless a newer session for the same
 /// (SUPI, PSI) on the same S-NSSAI holds the NSACF entry it would remove. Call it
 /// after `rollback()` removed this create's own context.
@@ -14399,7 +14412,14 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
             .await
         }
         Release::ByNetwork => {
-            send_sm_context_status_notification(status_uri.as_deref(), "RELEASED", None).await
+            // #3700: under the URI of a newer session, the AMF would end that one.
+            let newer = match &binding {
+                Some(b) => successor_of(b).await,
+                None => None,
+            };
+            if newer.is_none_or(|n| n.sm_context_status_uri != status_uri) {
+                send_sm_context_status_notification(status_uri.as_deref(), "RELEASED", None).await
+            }
         }
     }
 
@@ -14425,8 +14445,16 @@ async fn release_context(sm_context_ref: &str, why: Release<'_>) -> SbiResponse 
             release_udm_cleanup(binding, entry),
         );
         let mut binding = binding.clone();
-        if moved {
-            // The AMF may have given this EBI to the new session of the same ID.
+        // The AMF may have given this EBI to the new session of the same ID.
+        let given_again = match why {
+            Release::MovedAway { .. } => true,
+            Release::ByNetwork if binding.mapped_eps_bearer_id.is_some() => {
+                let newer = successor_of(&binding).await;
+                newer.is_some_and(|n| n.mapped_eps_bearer_id == binding.mapped_eps_bearer_id)
+            }
+            _ => false,
+        };
+        if given_again {
             binding.mapped_eps_bearer_id = None;
         }
         release_side_effects(sm_context_ref, &binding, is_announced).await;
@@ -16903,6 +16931,7 @@ mod tests {
     mod limits;
     mod log_identities;
     mod modification_command;
+    mod moves_to_eps;
     mod non_allowed_area;
     mod online_charging;
     mod pcc_rules;
