@@ -2005,27 +2005,31 @@ impl OAuth2Client {
         .await?;
         let cert = consumer.forwarded_cert.as_deref();
 
-        let (status, body_bytes) = match &self.token_uri {
-            TokenUri::Only(path) => self.post_form(&mut sender, path, &body, cert).await?,
+        let at = |path: &str| format!("{}{path}", self.nrf_uri);
+        let mut answer = match &self.token_uri {
+            TokenUri::Only(path) => {
+                let uri = at(path);
+                self.post_form(&mut sender, &uri, &body, cert).await?
+            }
             TokenUri::StandardThenOld(old) if old.in_use(Instant::now()) => {
                 let answer = self
-                    .post_form(&mut sender, Self::TOKEN_PATH_BESPOKE, &body, cert)
+                    .post_form(&mut sender, &at(Self::TOKEN_PATH_BESPOKE), &body, cert)
                     .await?;
-                if answer.0 == 404 {
+                if answer.status == 404 {
                     old.stop();
                 }
                 answer
             }
             TokenUri::StandardThenOld(old) => {
                 let answer = self
-                    .post_form(&mut sender, Self::TOKEN_PATH_STANDARD, &body, cert)
+                    .post_form(&mut sender, &at(Self::TOKEN_PATH_STANDARD), &body, cert)
                     .await?;
                 // Only an NRF that does not know the URI gets the credentials again.
-                if answer.0 == 404 {
+                if answer.status == 404 {
                     let answer = self
-                        .post_form(&mut sender, Self::TOKEN_PATH_BESPOKE, &body, cert)
+                        .post_form(&mut sender, &at(Self::TOKEN_PATH_BESPOKE), &body, cert)
                         .await?;
-                    if answer.0 != 404 && old.start(Instant::now()) {
+                    if answer.status != 404 && old.start(Instant::now()) {
                         log::info!(
                             "The NRF {} does not serve {}: access tokens are requested at {}",
                             self.nrf_uri,
@@ -2039,6 +2043,17 @@ impl OAuth2Client {
                 }
             }
         };
+        // TS 29.510 §5.4.2.2.1: the NRF may send the request to another NRF instance (#3360).
+        for _ in 0..crate::other_nrfs::MAX_REDIRECTS {
+            let Some(uri) = answer.redirected_to() else {
+                break;
+            };
+            let what = "OAuth2 HTTP/2 connection error";
+            let nrf = Some(self.nrf_uri.as_str());
+            sender = Box::pin(http2_connect(uri, self.tls.as_ref(), nrf, what)).await?;
+            answer = self.post_form(&mut sender, uri, &body, cert).await?;
+        }
+        let (status, body_bytes) = (answer.status, answer.body);
 
         if status != 200 {
             return Err(SbiError::TokenRequestRefused {
@@ -2068,13 +2083,13 @@ impl OAuth2Client {
     async fn post_form(
         &self,
         sender: &mut hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>,
-        path: &str,
+        uri: &str,
         form: &bytes::Bytes,
         forwarded_cert: Option<&str>,
-    ) -> SbiResult<(u16, bytes::Bytes)> {
+    ) -> SbiResult<NrfAnswer> {
         let mut http_request = hyper::Request::builder()
             .method(hyper::Method::POST)
-            .uri(format!("{}{path}", self.nrf_uri))
+            .uri(uri)
             .header("content-type", "application/x-www-form-urlencoded");
         if let Some(cert) = forwarded_cert {
             http_request = http_request.header("x-forwarded-client-cert", cert);
@@ -2694,6 +2709,20 @@ pub const JWKS_MAX_BODY: usize = 256 * 1024;
 /// How long the NRF has to answer a token or key request, body included (#2910).
 const NRF_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What the NRF answered to a token or key request.
+struct NrfAnswer {
+    status: u16,
+    location: Option<String>,
+    body: bytes::Bytes,
+}
+
+impl NrfAnswer {
+    /// The other NRF instance's URI that this answer sends the request to, if it is followed.
+    fn redirected_to(&self) -> Option<&str> {
+        crate::other_nrfs::redirected_to(self.status, self.location.as_deref())
+    }
+}
+
 /// Send `request` and read the whole answer: its status and at most `max` body
 /// bytes, all within `limit` (#2910). The limit used to cover the headers only,
 /// so an NRF that stalled in the body held the caller for ever.
@@ -2703,14 +2732,19 @@ async fn exchange(
     max: usize,
     what: &str,
     limit: Duration,
-) -> SbiResult<(u16, bytes::Bytes)> {
+) -> SbiResult<NrfAnswer> {
     tokio::time::timeout(limit, async {
         let response = sender
             .send_request(request)
             .await
             .map_err(|e| SbiError::HyperError(e.to_string()))?;
         let status = response.status().as_u16();
-        Ok((status, read_bounded_body(response, max, what).await?))
+        let location = response.headers().get(hyper::header::LOCATION);
+        Ok(NrfAnswer {
+            status,
+            location: location.and_then(|l| l.to_str().ok()).map(String::from),
+            body: read_bounded_body(response, max, what).await?,
+        })
     })
     .await
     .map_err(|_| SbiError::Timeout)?
@@ -2755,16 +2789,24 @@ async fn fetch_jwks_from(
     nrf_uri: Option<&str>,
     limit: Duration,
 ) -> SbiResult<serde_json::Value> {
-    let mut sender = http2_connect(jwks_uri, tls, nrf_uri, "JWKS HTTP/2 connection error").await?;
-
-    let http_request = hyper::Request::builder()
-        .method(hyper::Method::GET)
-        .uri(jwks_uri)
-        .body(http_body_util::Full::new(bytes::Bytes::new()))
-        .map_err(|e| SbiError::ClientError(e.to_string()))?;
-
-    let (status, body_bytes) =
-        exchange(&mut sender, http_request, JWKS_MAX_BODY, "JWKS", limit).await?;
+    let get = |uri: String| async move {
+        let what = "JWKS HTTP/2 connection error";
+        let mut sender = http2_connect(&uri, tls, nrf_uri, what).await?;
+        let http_request = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri(uri)
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .map_err(|e| SbiError::ClientError(e.to_string()))?;
+        exchange(&mut sender, http_request, JWKS_MAX_BODY, "JWKS", limit).await
+    };
+    let mut answer = get(jwks_uri.to_string()).await?;
+    for _ in 0..crate::other_nrfs::MAX_REDIRECTS {
+        let Some(uri) = answer.redirected_to().map(String::from) else {
+            break;
+        };
+        answer = get(uri).await?;
+    }
+    let (status, body_bytes) = (answer.status, answer.body);
 
     if status != 200 {
         return Err(SbiError::HttpError {

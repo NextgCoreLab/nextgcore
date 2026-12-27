@@ -73,6 +73,7 @@ pub mod nf_profiles; // #2178: NFProfiles shared by the NF that registers them a
 pub mod nf_status_notify; // the NFStatusNotify sender rule and per-subscription tokens (#2172)
 pub mod nrf_tls; // how this NF dials its NRF: https + client certificate (#1617)
 pub mod oauth;
+pub mod other_nrfs; // the NRF instances that the NRF may redirect to (#3360)
 pub mod overload;
 pub mod owner_binding; // a resource is managed by the consumer that created it (#1865)
 pub mod peer_cert; // NF identity from a verified TLS peer certificate (issue #186)

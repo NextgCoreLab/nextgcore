@@ -3,7 +3,8 @@
 //!
 //! A redirect names an address that nobody has vouched for. It is followed when a
 //! producer known from discovery serves the same API there, and with an access token
-//! only when the token is for that producer.
+//! only when the token is for that producer. One of the NRF is followed to an instance
+//! that the operator lists ([`crate::other_nrfs`]).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -30,6 +31,11 @@ fn path_of(uri: &str) -> &str {
 fn service_of(uri: &str) -> Option<SbiServiceType> {
     let name = path_of(uri).trim_start_matches('/').split('/').next()?;
     SbiServiceType::from_name(name)
+}
+
+/// Whether the NRF serves it. Token requests do not come here ([`crate::oauth`]).
+fn is_of_the_nrf(service: SbiServiceType) -> bool {
+    matches!(service, SbiServiceType::NnrfNfm | SbiServiceType::NnrfDisc)
 }
 
 /// Whether the request goes through an SCP or SEPP: a redirect then concerns the
@@ -89,6 +95,20 @@ pub(crate) async fn admit(
         return Err("the request goes through an SCP");
     }
     let service = service_of(&request.header.uri).ok_or("the request invokes no known API")?;
+    if is_of_the_nrf(service) {
+        // Discovery does not find an NRF: the operator lists the others (#3360).
+        if !crate::other_nrfs::is_one(target) {
+            return Err("no NRF instance is configured there");
+        }
+        let nrf = Producer {
+            nf_type: NfType::Nrf,
+            id: String::new(),
+        };
+        return match token_is_for(request, &nrf) {
+            true => Ok(nrf),
+            false => Err("the access token is not for any NRF"),
+        };
+    }
     let named = redirect
         .http
         .get_header(custom_header::TARGET_NF_ID)
@@ -117,8 +137,7 @@ pub(crate) async fn admit(
                 .first()
                 .map(|i| i.nf_type),
         };
-        // The NRF itself is not found through discovery.
-        if let Some(t) = nf_type.filter(|t| *t != NfType::Nrf) {
+        if let Some(t) = nf_type {
             if ctx.rediscover(t, service.to_name()).await {
                 producer = find().await;
             }
