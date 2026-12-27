@@ -144,7 +144,7 @@ Every refused datagram increments `smf_pfcp_unauthorized_messages_total`. This i
 | `NEXTGCORE_SBI_OAUTH2_REQUIRE` | unset | `1`/`true`/`yes` forces OAuth2 enforcement, taking precedence over the YAML knob. |
 | `NEXTGCORE_SMF_INSTANCE_ID` | generated at each start | The SMF's nfInstanceId (`NEXTGCORE_NF_INSTANCE_ID` takes precedence; smfd has no flag or YAML key for it). A pinned value must be a UUID version 4 (TS 29.571 §5.3.2): smfd refuses to start on one that is not, and names the variable (#2331). Pin it, unique in the network and the same across restarts: an AMF releases a session its SMF lost only on a 404 whose `3gpp-Sbi-Producer-Id` names the session's SMF instance (#2312). |
 | `NEXTGCORE_SMF_STATE_FILE` | unset | JSON snapshot file for PFCP sessions, policy bindings and IPv4-pool allocations (#191). Read only when `--state-file` is absent — the flag wins; an empty value is treated as unset. With neither set the SMF is memory-only, which is the shipped default. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4317` | OpenTelemetry OTLP trace exporter endpoint. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | No effect: no exporter is built in (#2932). |
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 

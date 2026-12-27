@@ -2,7 +2,7 @@
 
 NextGCore ships a Docker-based observability stack (Prometheus, Grafana, Jaeger) alongside its 28 network-function daemons, plus an in-tree metrics/tracing library (`src/libs/nextgcore-metrics/`). This chapter documents what actually works today — which endpoints exist, which are scaffolding, how logging is really configured per NF — and gives a code-grounded troubleshooting table and the one-command E2E recipe.
 
-> **Honesty note:** NextGCore behavior is validated by this project's own unit tests and matched-simulator docker E2E (run nightly by `.github/workflows/ci.yml`), not by third-party conformance certification. The observability stack described here is exactly what ships in this repo — it is **not** a certified telco OAM system. In particular, the library `MetricsServer` and the OpenTelemetry OTLP exporters in `nextgcore-metrics` are **structural stubs**. smfd, upfd, sgwud and the eight 5GC SBI NFs (amfd, nrfd, pcfd, ausfd, udmd, udrd, bsfd, nssfd) serve runtime metrics over HTTP through a separate helper (the 5GC SBI NFs also the families every SBI NF shares, below); every other NF serves no scrapeable metrics yet (#1334 adds them NF by NF), and no NF exports spans. Each gap is called out explicitly below.
+> **Honesty note:** NextGCore behavior is validated by this project's own unit tests and matched-simulator docker E2E (run nightly by `.github/workflows/ci.yml`), not by third-party conformance certification. The observability stack described here is exactly what ships in this repo — it is **not** a certified telco OAM system. In particular, the library `MetricsServer` in `nextgcore-metrics` is a **structural stub**, and no OpenTelemetry exporter is built in. smfd, upfd, sgwud and the eight 5GC SBI NFs (amfd, nrfd, pcfd, ausfd, udmd, udrd, bsfd, nssfd) serve runtime metrics over HTTP through a separate helper (the 5GC SBI NFs also the families every SBI NF shares, below); every other NF serves no scrapeable metrics yet (#1334 adds them NF by NF), and no NF exports spans. Each gap is called out explicitly below.
 
 ## Metrics
 
@@ -43,21 +43,21 @@ The other NF daemons serve **no** Prometheus metrics over HTTP:
 
 | NF daemon | Prometheus metrics served | Notes |
 |---|---|---|
-| `nextgcore-dccfd` | none | Same; `init_otel` in `src/main.rs`. |
-| `nextgcore-eesd` | none | Same. |
-| `nextgcore-hssd` | none | Same. |
-| `nextgcore-lmfd` | none | Same. |
-| `nextgcore-mbsmfd` | none | Same. |
-| `nextgcore-mmed` | none | Same. |
-| `nextgcore-nsacfd` | none by default | Same. SLA-observe gauges with `--features sla-observe` (above). |
-| `nextgcore-nwdafd` | none | Same. |
-| `nextgcore-pcrfd` | none | Same. |
-| `nextgcore-pind` | none | Same. |
-| `nextgcore-scpd` | none | Same. |
-| `nextgcore-sgwcd` | none | Same. |
-| `nextgcore-nefd`, `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | Same. |
+| `nextgcore-dccfd` | none | |
+| `nextgcore-eesd` | none | |
+| `nextgcore-hssd` | none | |
+| `nextgcore-lmfd` | none | |
+| `nextgcore-mbsmfd` | none | |
+| `nextgcore-mmed` | none | |
+| `nextgcore-nsacfd` | none by default | SLA-observe gauges with `--features sla-observe` (above). |
+| `nextgcore-nwdafd` | none | |
+| `nextgcore-pcrfd` | none | |
+| `nextgcore-pind` | none | |
+| `nextgcore-scpd` | none | |
+| `nextgcore-sgwcd` | none | |
+| `nextgcore-nefd`, `nextgcore-tsctsf`, `nextgcore-ucmfd` | none | |
 
-Apart from the `serve_metrics` callers above, the NF crates use `nextgcore-metrics` only for the `init_otel` call (see Tracing).
+Apart from the `serve_metrics` callers above, the NF crates use `nextgcore-metrics` only for the start-up line about OpenTelemetry (see Tracing).
 
 ### Families every SBI NF shares (`src/libs/nextgcore-metrics/src/nf.rs`, #1334)
 
@@ -254,13 +254,16 @@ No daemon reads a `metrics.server` block, and several have no metrics listener a
 
 ## Tracing (OpenTelemetry)
 
-**What exists.** `src/libs/nextgcore-metrics/src/otel.rs` provides `OtelConfig` (service name, OTLP endpoint — default `http://localhost:4317` — 10s export interval, traces/metrics/logs toggles), `OtelProvider`, W3C `traceparent` parse/generate helpers (`OtelSpanContext::from_traceparent`/`to_traceparent`), an `SbiSpan` wrapper with `nf.type`/`sbi.service`/`http.*` attributes, and a `JaegerConfig` (default endpoint `http://localhost:14268/api/traces`, sampling 1.0).
+**No exporter is built in** (#2932): no NF sends a span, a metric or a log over OTLP. 27 of the 28 NF daemons say so when they start (`OpenTelemetry: no exporter is built in`; the AMF has no such line). With `OTEL_EXPORTER_OTLP_ENDPOINT` set the line is a warning that the variable has no effect. The Jaeger all-in-one of the compose stack (UI on `16686`, OTLP gRPC `4317`, OTLP HTTP `4318`) and of the Kubernetes manifests is there for a later exporter and **stays empty until there is one**.
 
-**Startup wiring.** 27 of the 28 NF daemons call `init_otel(OtelConfig::new(env!("CARGO_PKG_NAME")).with_endpoint(...))` at startup, taking the endpoint from the **`OTEL_EXPORTER_OTLP_ENDPOINT`** environment variable and defaulting to **`http://jaeger:4317`** when unset (which resolves to the compose `jaeger` service). The AMF is the exception — it never calls `init_otel`. The shared helper `nf_common_init` in `src/libs/nextgcore-app/src/init.rs` bundles the same logic (same env var, same default) but is currently not called by any NF binary.
+**One trace ID for one procedure.** Each SBI request carries a W3C `traceparent` header (`src/libs/nextgcore-sbi/src/trace_context.rs`):
 
-**No-op behavior — the honest part.** `OtelProvider::init()` is structural: it prints `Initializing OpenTelemetry for service '<name>' (endpoint: <url>)` and per-signal init lines to stderr, but creates **no** actual OTLP exporters (the code comments read "In a real implementation, this would use the opentelemetry crate"). Initialization failure is deliberately non-fatal (`let _ = init_otel(...)` / `.ok()`). Net effect: whether or not a collector is reachable, **no spans, metrics, or logs are ever exported**. The Jaeger all-in-one container in the compose stack (UI on `16686`, OTLP gRPC `4317`, OTLP HTTP `4318`) will show no NextGCore traces.
+- A request that an NF sends while it serves another one has the trace ID and the sampled flag of that one, and a span ID of its own. So a procedure has the same trace ID at every NF it goes through.
+- A served request without a valid `traceparent` starts a new trace for everything it causes. So does each piece of work that an NF starts itself with a message priority (`with_priority`), such as a step of a registration at the AMF.
+- A spawned task goes on with the trace only when it is handed the work with `with_priority(served_priority(), ..)`. Any other task, a timer or a retry queue has a new trace ID for each request.
+- A `traceparent` that the NF code sets itself is left as it is. `tracestate` is not passed on.
 
-**What IS real: wire-level trace propagation.** The SBI client (`src/libs/nextgcore-sbi/src/client.rs`, `prepare_request`) stamps every outbound SBI request with a W3C `traceparent` header — respecting a caller-supplied one, otherwise generating a new sampled root span with CSPRNG-random trace/span IDs — and echoes the inbound correlation ID as `x-request-id`. So cross-NF request correlation works today by grepping IDs across `docker logs`, even without a trace backend.
+The NFs do not log the header. The trace ID is seen in a packet capture of plain HTTP/2, and in the `cid=` of the SBI server's log lines when the request has no `x-request-id`.
 
 ## Logging
 
@@ -289,7 +292,7 @@ Every row below is grounded in a specific file in this repo.
 | Symptom | Likely cause | What to check / fix |
 |---|---|---|
 | Prometheus shows NF targets `DOWN` (`up == 0`), `NfInstanceDown` alerts fire for 8 of the 10 NF jobs | **Expected in the current build**: only smfd and upfd serve `/metrics` on 9090; `MetricsServer::start()` is a stub that never binds | `src/libs/nextgcore-metrics/src/server.rs`, `nes_energy.rs` `serve_metrics`; scrape targets in `docker/rust/configs/observability/prometheus.yml` |
-| Grafana/Jaeger show no NF traces despite "Initializing OpenTelemetry" in NF stderr | `OtelProvider::init()` creates no real OTLP exporter (structural stub); export never happens | `src/libs/nextgcore-metrics/src/otel.rs` (`init_traces`/`init_metrics`/`init_logs` bodies) |
+| Grafana/Jaeger show no NF traces | No OpenTelemetry exporter is built in (#2932) | Expected; see [Tracing](#tracing-opentelemetry) |
 | NF-specific alert rules never fire | Rules reference metric names (`amf_registration_failure_total`, `smf_pfcp_association_up`, …) that no code emits | `docker/rust/configs/observability/alert-rules.yml`; grep the names in `src/` — zero hits |
 | NF starts with built-in defaults although you passed a config file | Lenient config loading: an unreadable or unparsable YAML logs a **warning** and continues with defaults instead of aborting | e.g. amfd `load_config` (`src/bins/nextgcore-amfd/src/lib.rs`): look for `Could not read config file '...'` / `Failed to parse YAML config '...'. Using defaults.` in startup logs |
 | Editing `metrics.server` (or other unknown keys) in `amf.yaml`/`smf.yaml`/`pcf.yaml`/`upf.yaml` changes nothing | Those NFs deserialize only a small typed subset (UPF parses nothing at all — it only logs the file's byte count); serde ignores unknown keys silently. Move the SMF/UPF metrics port with `SMF_METRICS_PORT`/`UPF_METRICS_PORT` | `AmfSection` in `src/bins/nextgcore-amfd/src/lib.rs`; `SmfYaml` in `src/bins/nextgcore-smfd/src/main.rs`; `PcfSection` in `src/bins/nextgcore-pcfd/src/app.rs`; `src/bins/nextgcore-upfd/src/main.rs` (`Configuration file loaded`) |

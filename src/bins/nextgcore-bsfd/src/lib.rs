@@ -255,14 +255,7 @@ pub async fn run() -> Result<()> {
 
     // Initialize logging
     init_logging(&args)?;
-    // G32/G43: Initialize OpenTelemetry tracing (Jaeger/OTLP exporter)
-    let _otel = nextgcore_metrics::otel::init_otel(
-        nextgcore_metrics::otel::OtelConfig::new(env!("CARGO_PKG_NAME")).with_endpoint(
-            std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                .unwrap_or_else(|_| "http://jaeger:4317".to_string()),
-        ),
-    )
-    .ok();
+    nextgcore_metrics::otel::log_otel_state();
 
     log::info!("NextGCore BSF v{} starting...", env!("CARGO_PKG_VERSION"));
 

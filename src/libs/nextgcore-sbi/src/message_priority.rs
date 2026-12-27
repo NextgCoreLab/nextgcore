@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::constants::custom_header::MESSAGE_PRIORITY;
 use crate::message::SbiHttpMessage;
+use crate::trace_context::Trace;
 
 /// The priority of a request without the header (TS 29.500 §6.8.4).
 pub const DEFAULT_PRIORITY: u8 = 24;
@@ -32,11 +33,26 @@ pub fn stated_priority(message: &SbiHttpMessage) -> Option<u8> {
 /// request it serves. An NF does it for a procedure it starts itself. A task spawned
 /// inside `f` does not inherit it.
 ///
+/// The requests of `f` also have one trace ID (#2932): that of the work in which this
+/// function is called, else a new one. So a task spawned with
+/// `with_priority(served_priority(), ..)` goes on with the trace of its parent.
+///
 /// `f` is boxed at once: a whole procedure is large, and is not to be on the stack of each
 /// caller (#3451).
 pub fn with_priority<F: Future>(priority: Option<u8>, f: F) -> impl Future<Output = F::Output> {
+    // Read here and not in the future: that one can run in another task.
+    in_trace(Trace::current_or_new(), priority, f)
+}
+
+/// Run `f` for work of the given priority in `trace`. The SBI server does this with the
+/// trace of each request it serves.
+pub(crate) fn in_trace<F: Future>(
+    trace: Trace,
+    priority: Option<u8>,
+    f: F,
+) -> impl Future<Output = F::Output> {
     let priority = priority.filter(|p| *p <= LOWEST_PRIORITY);
-    SERVED.scope(priority, Box::pin(f))
+    trace.scope(SERVED.scope(priority, Box::pin(f)))
 }
 
 /// The priority of the work this task does, if one was stated.
