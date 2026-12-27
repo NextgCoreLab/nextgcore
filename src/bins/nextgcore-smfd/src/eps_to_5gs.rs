@@ -2026,6 +2026,7 @@ async fn handle_completed_inner(
     }
     crate::udm_restoration::is_active(sm_context_ref);
     if was_eps {
+        crate::moved_to_5gs::announce(sm_context_ref);
         // Execution step 10: *"If the SMF has not yet registered for this PDU Session ID, then
         // the SMF registers with the UDM using Nudm_UECM_Registration"*.
         crate::moved_to_5gs::tell_the_udm(sm_context_ref);
@@ -2218,6 +2219,7 @@ mod tests {
     use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
     use std::time::Duration;
 
+    mod announced;
     mod told_to_the_udm;
 
     const IMSI: &str = "001010000004750";

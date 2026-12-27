@@ -23,7 +23,8 @@
 //! `notifId` so the consumer can correlate it with the subscription it made.
 //!
 //! Which events are emitted: `PDU_SES_EST` and `PDU_SES_REL`, the two occurrences
-//! the live establishment and release paths reach, and `QOS_MON` (#1390, the
+//! the live establishment and release paths reach (for a session that came from EPS see
+//! [`crate::moved_to_5gs`]), and `QOS_MON` (#1390, the
 //! `qos_mon` module) for a consumer that negotiated the QoSMonitoring feature
 //! ([`feature`]). The other values in `SmfEvent` name occurrences this SMF does
 //! not detect (`UP_PATH_CH`, `DISPERSION`, …); subscribing to one is accepted and
@@ -950,11 +951,7 @@ pub fn report_current(id: &str) {
                     (r.clone(), ue, body["eventNotifs"][0].take())
                 })
                 .collect();
-            // Not a PDN connection whose handover from EPS is only prepared.
-            let established = |r: &str| {
-                !ctx.sess_find_by_sm_context_ref(r)
-                    .is_some_and(|s| s.handover.eps_to_5gs)
-            };
+            let established = |r: &str| !crate::moved_to_5gs::is_prepared(&ctx, r);
             Some(
                 covered
                     .into_iter()

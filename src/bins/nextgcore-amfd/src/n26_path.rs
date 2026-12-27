@@ -1397,7 +1397,7 @@ impl N26Server {
                 serving_plmn: served_guami
                     .as_ref()
                     .map(|g| (g.plmn_id.mcc(), g.plmn_id.mnc())),
-                ue_eps_pdn_connection: pdn.contents.clone(),
+                ue_eps_pdn_connection: pdn.ie.clone(),
                 target_id: target_id.clone(),
                 direct_forwarding,
                 indirect_forwarding: !direct_forwarding,
@@ -1931,20 +1931,23 @@ impl N26Server {
                 continue;
             }
 
-            let Ok((smf_host, smf_port)) = crate::sbi_path::resolve_nf_endpoint_async(
-                crate::sbi_path::SbiServiceType::NsmfPdusession,
-            )
-            .await
-            else {
-                log::warn!(
-                    "N26: no SMF endpoint resolvable for PDU session {}; excluded from the \
-                     transfer",
-                    sess.psi
-                );
-                continue;
+            // #3405: the SMF that has the SM context. Another one is selected only for a
+            // session without a record of it.
+            let smf = match crate::ngap_path::named_smf(&sess) {
+                Some(smf) => smf.dial().await,
+                None => {
+                    let service = crate::sbi_path::SbiServiceType::NsmfPdusession;
+                    let Ok(at) = crate::sbi_path::resolve_nf_endpoint_async(service).await else {
+                        log::warn!(
+                            "N26: no SMF endpoint resolvable for PDU session {}; excluded from \
+                             the transfer",
+                            sess.psi
+                        );
+                        continue;
+                    };
+                    crate::sbi_path::DialledSmf::at(at)
+                }
             };
-
-            let smf = crate::sbi_path::DialledSmf::at((smf_host, smf_port));
             match crate::sbi_path::call_smf_retrieve_sm_context(&smf, sm_ref).await {
                 Ok(Some(container)) => match pdn_connection_ie(&container) {
                     Some(pdn) => out.push(pdn),
