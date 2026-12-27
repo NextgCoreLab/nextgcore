@@ -158,6 +158,8 @@ clean. sgwcd 81 → 84 tests, smfd 464 → 466, mmed unchanged at 338.
 - **`sess_find_by_teid` resolves the S5-C TEID only because `sess_add` derives it from the
   SEID** (`context.rs:791-792`). True by construction, not by intent, and commented at the
   call site.
-- **smfd serves IPv4 only**, because `ipv4_pool` is its only pool. An IPv6 or IPv4v6 request
-  now legitimately gets cause 18.
+- **smfd serves IPv4 only**, because `ipv4_pool` is its only pool. An IPv4v6 request gets
+  cause 18. (Corrected by #3542: a request for IPv6 alone got it too, which TS 29.274 §8.4 does
+  not have; it is refused with cause 83 where IPv6 is not allowed. There are IPv6 pools now, see
+  `3542-smfd-ipv6-pdn-connections.md`.)
 - **No E2E.** The Docker jobs are `workflow_dispatch`-only and untouched.

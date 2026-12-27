@@ -613,16 +613,21 @@ pub fn sessions_lost(client: &PfcpClient, why: &str) {
 
 /// Hold the prefixes of the sessions `lost` with `client`'s UPF until [`associated_anew`]. Call
 /// it before they are released.
-pub fn keep_prefixes(client: &PfcpClient, lost: &std::collections::HashSet<String>) {
+pub fn keep_prefixes(client: &PfcpClient, lost: &crate::restoration::SessionScope) {
     let upf = client.recovery_time_stamp_key();
     let prefixes: Vec<(u64, Ipv6Addr)> = {
         let ctx = smf_self();
         let Ok(ctx) = ctx.read() else { return };
         let bindings = ctx.policy_bindings.read();
         let of = |r: &String| bindings.as_ref().ok()?.get(r)?.ue_ipv6;
-        lost.iter()
-            .filter_map(|r| Some((crate::smf_n4_seid_in(&ctx, r), of(r)?)))
-            .collect()
+        let in_5gs = lost.refs.iter();
+        let in_5gs = in_5gs.filter_map(|r| Some((crate::smf_n4_seid_in(&ctx, r), of(r)?)));
+        // #3542
+        let in_eps = lost.epc_sess_ids.iter().filter_map(|id| {
+            let sess = ctx.sess_find_by_id(*id)?;
+            Some((sess.smf_n4_seid, sess.address().v6?))
+        });
+        in_5gs.chain(in_eps).collect()
     };
     for (smf_seid, prefix) in &prefixes {
         let held = hold(SessionAddress {
@@ -988,6 +993,8 @@ pub fn restore(
     in_use: impl Fn(SessionAddress) -> bool,
 ) {
     let mut set = lock();
+    let mut waiting = 0;
+    let mut upfs = std::collections::BTreeSet::new();
     for mut p in pending {
         let held = p.held().hold(ctx);
         p.set_held(held);
@@ -999,7 +1006,17 @@ pub fn restore(
             held.end_hold(ctx);
             continue;
         }
+        if !held.is_none() {
+            waiting += 1;
+            upfs.insert(entry.pending.upf.clone());
+        }
         set.insert(entry.pending.smf_seid, entry);
+    }
+    if waiting > 0 {
+        log::warn!(
+            "{waiting} session(s) of before the restart may still be at UPF(s) {upfs:?}: their UE \
+             addresses are not given out until the UPF confirms the deletion or loses its sessions"
+        );
     }
 }
 
@@ -1278,6 +1295,56 @@ mod tests {
         restore(vec![old(json)], &after, |_| false);
         assert!(snapshot().is_empty(), "it is over");
         assert!(after.ipv4_pool.reserve(ip), "and its address free");
+    }
+
+    /// #3542: an address that waits is named in the log: at the restart, each time the UPF does
+    /// not answer the deletion, and when no other one is left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_upf_that_does_not_answer_is_in_the_log_3542() {
+        use pfcp_path::stand_in;
+        let _state = PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = SeededState::track();
+        assert!(nextgcore_core::test_log::init());
+        smf_context_init(64, 256, 512);
+        let brief = Duration::from_millis(20);
+        let (_, silent) = stand_in::client_with_silent_peer().await;
+        let own = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let to = silent.local_addr().unwrap();
+        let client =
+            PfcpClient::new(own, to, [127, 0, 0, 1]).with_deletion_timer_for_test(brief, 1);
+        let upf = client.recovery_time_stamp_key();
+        let ip = Ipv4Addr::new(10, 45, 9, 107);
+        let pending = Pending {
+            smf_seid: 0x3542,
+            upf_seids: vec![0x99],
+            establishment: None,
+            upf: upf.clone(),
+            address: Some(ip),
+            prefix: None,
+            away: false,
+        };
+        let watch = nextgcore_core::test_log::watch(upf);
+        let said = |what: &str| {
+            let lines = watch.records();
+            lines.iter().filter(|l| l.contains(what)).count()
+        };
+        {
+            let ctx = smf_self();
+            let ctx = ctx.read().unwrap();
+            assert!(ctx.ipv4_pool.reserve(ip));
+            restore(vec![pending], &ctx, |_| false);
+        }
+        assert_eq!(said("1 session(s) of before the restart"), 1);
+
+        for n in 1..=2 {
+            // The silence before has ended the association.
+            client.set_assoc_state_for_test(true, None, None).await;
+            retry(&client).await;
+            assert_eq!(said("session deletions wait for the UPF"), n);
+            assert!(!is_free(ip), "the UPF may still have the session");
+        }
+        log_held_addresses(1);
+        assert_eq!(said("are not given out: UPF(s)"), 1);
     }
 
     /// #2668: nor the prefix of a UPF that is lost. It rests from the next association, also

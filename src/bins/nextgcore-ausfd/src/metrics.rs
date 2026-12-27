@@ -13,7 +13,8 @@
 //! - the UE authentication contexts and stored KAUSF anchors at scrape time;
 //! - `ausf_authentications_dropped_total` and `ausf_kausf_evicted_total`: what the
 //!   two limits cost (#2642);
-//! - `ausf_udm_reports_given_up_total{report}`: results the UDM was not told (#2649).
+//! - `ausf_udm_reports_given_up_total{report}`: results the UDM was not told (#2649);
+//! - `ausf_udm_restoration_*`: results given again after a data loss at the UDR (#3628).
 
 use nextgcore_metrics::nf::{result_of, write_metric, CounterFamily};
 use nextgcore_sbi::message::SbiResponse;
@@ -158,6 +159,7 @@ pub fn render_ausf_families(out: &mut String, census: &AusfCensus) {
     OPERATIONS.render(out);
     RESULTS.render(out);
     GIVEN_UP.render(out);
+    crate::udm_restoration::render(out);
 }
 
 fn census() -> AusfCensus {

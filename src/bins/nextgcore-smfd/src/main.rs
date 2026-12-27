@@ -84,6 +84,7 @@ mod moved_to_5gs; // #3584: a session that came from EPS, at the UDM
 mod pcc_qos_mon; // #2208: the PCF's QoS monitoring policy (qosMonDecs / refQosMon) at the PSA
 mod pcc_sdf; // #2315: the PCF's PCC rules enforced at the UPF (SDF PDRs and QERs)
 mod pcf_selection; // #2725, #2726: the PCF for a new session
+mod pdn_type; // #3542: the type of a PDN connection
 mod pfcp_path;
 mod pfcp_sm;
 mod policy;
@@ -4655,10 +4656,7 @@ fn ue_address_for(sm_context_ref: &str) -> SessionAddress {
         let ctx = smf_self();
         let ctx = ctx.read().ok()?;
         let sess = ctx.sess_find_by_sm_context_ref(sm_context_ref)?;
-        Some(SessionAddress {
-            v4: sess.ipv4_addr,
-            v6: sess.ipv6_prefix.map(|(_, prefix)| prefix),
-        })
+        Some(sess.address())
     };
     let bound = bound.filter(|ue| !ue.is_none());
     bound.or_else(of_session).unwrap_or_default()
@@ -6638,7 +6636,7 @@ async fn establish_sm_context(
         true => pfcp_path::select_ethernet_upf(cfg!(feature = "compute-aware-upf")).await,
         false => None,
     };
-    let short = |why: session_types::Shortage| why.note(&dnn, sst, snssai_sd.as_deref());
+    let short = |why: session_types::Shortage| why.note(&dnn, Some((sst, snssai_sd.as_deref())));
     // Authorise the requested SSC mode instead of echoing it (TS 23.502 §4.3.5).
     let selected_ssc = match authorize_ssc_mode(requested_ssc) {
         Ok(mode) => mode,
@@ -7080,7 +7078,7 @@ async fn establish_sm_context(
                 None
             }
             (true, Some(_)) => {
-                let slice = (sst, snssai_sd.as_deref());
+                let slice = Some((sst, snssai_sd.as_deref()));
                 let prefix = allocate_prefix(registered_sess_id, &dnn, slice, fixed.v6);
                 if prefix.is_none() && fixed.v6.is_some() {
                     return Err(udm::SmDataError::StaticAddressInUse);
@@ -11037,14 +11035,14 @@ async fn upf_with_tunnel(
 fn allocate_prefix(
     sess_id: Option<u64>,
     dnn: &str,
-    (sst, sd): (u8, Option<&str>),
+    slice: Option<(u8, Option<&str>)>,
     fixed: Option<std::net::Ipv6Addr>,
 ) -> Option<std::net::Ipv6Addr> {
     let handle = smf_self();
     let ctx = handle.read().ok()?;
     let prefix = match fixed {
         Some(fixed) => Some(fixed).filter(|a| ctx.ipv6_pool.take(*a))?,
-        None => ctx.ipv6_pool.allocate_for(dnn, Some((sst, sd))).ok()?,
+        None => ctx.ipv6_pool.allocate_for(dnn, slice).ok()?,
     };
     let held = sess_id.and_then(|id| ctx.sess_modify(id, |s| s.set_ipv6_prefix(64, prefix)));
     if held.is_none() {
@@ -11986,11 +11984,11 @@ pub(crate) async fn release_after_path_failure(a: &up_path::Affected, reason: &s
     restoration::release_epc_pdn_connections_in(reason, Some(&scope)).await > 0
 }
 
-/// The PDN address of an EPC session.
-fn epc_address(sess_id: u64) -> Option<std::net::Ipv4Addr> {
+/// The PDN addresses of an EPC session.
+fn epc_address(sess_id: u64) -> SessionAddress {
     let ctx = smf_self();
-    let ctx = ctx.read().ok()?;
-    ctx.sess_find_by_id(sess_id)?.ipv4_addr
+    let sess = ctx.read().ok().and_then(|c| c.sess_find_by_id(sess_id));
+    sess.map(|s| s.address()).unwrap_or_default()
 }
 
 /// N1N2MessageTransfer carrying only an N2 PDU Session Resource Release Command
@@ -13353,12 +13351,12 @@ async fn shutdown_epc_pdn_connections_via(
     sgw_port: u16,
     deadline: tokio::time::Instant,
 ) -> (usize, usize) {
-    let epc: Vec<(u64, u64, Option<std::net::Ipv4Addr>)> = smf_self()
+    let epc: Vec<(u64, u64, SessionAddress)> = smf_self()
         .read()
         .map(|ctx| {
             ctx.sess_find_all_by(|s| s.epc && s.upf_n4_seid != 0)
                 .into_iter()
-                .map(|s| (s.smf_n4_seid, s.upf_n4_seid, s.ipv4_addr))
+                .map(|s| (s.smf_n4_seid, s.upf_n4_seid, s.address()))
                 .collect()
         })
         .unwrap_or_default();
@@ -16900,6 +16898,7 @@ mod tests {
     mod event_targets;
     mod extended_buffering;
     mod gbr_default_flow;
+    mod ipv6_pdn_connections;
     mod ipv6_sessions;
     mod limits;
     mod log_identities;

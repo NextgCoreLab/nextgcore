@@ -233,6 +233,8 @@ pub struct SgwcSess {
     /// on S5/S8, where TS 29.274 Table 7.2.1-1 requires a PAA for an E-UTRAN initial
     /// attach.
     pub requested_paa: Option<nextgcore_gtp::v2::Gtp2PaaIe>,
+    /// The Dual Address Bearer Flag of the MME's Create Session Request (#3542), for S5/S8.
+    pub dual_address_bearer: bool,
     /// APN-AMBR uplink (bps, TS 29.274 Section 8.7)
     pub ambr_ul: u32,
     /// APN-AMBR downlink (bps)
@@ -275,6 +277,7 @@ impl SgwcSess {
             session: SessionConfig::default(),
             paa: Paa::default(),
             requested_paa: None,
+            dual_address_bearer: false,
             ambr_ul: 0,
             ambr_dl: 0,
             bearer_ids: Vec::new(),
