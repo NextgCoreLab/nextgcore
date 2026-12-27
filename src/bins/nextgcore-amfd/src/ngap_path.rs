@@ -22172,11 +22172,17 @@ impl NgapServer {
         // gets its NCC from it (TS 33.501 §6.9.2.3.3): that pair is used as it is.
         // A K_gNB of a new K_AMF that no gNB has yet goes there in place of the next hop. The
         // chain starts from it when the UE arrives, and stays as it is when it does not.
+        let from_peer = self.peer_handovers.get(&required.amf_ue_ngap_id);
+        let nas_container = from_peer.and_then(|p| p.nas_container.map(Vec::from));
+        let key_from_peer = from_peer.and_then(|p| p.new_as_key.clone());
         let ((ho_ncc, ho_nh), new_security_context) = self
             .ue_auth_state
             .with_mut(required.amf_ue_ngap_id, |s| {
                 let is_prepared = s.from_amf == peer_handover::FromAmf::Prepared;
-                let key = s.as_key_for_next_gnb().filter(|_| !is_prepared);
+                let key = match is_prepared {
+                    true => key_from_peer,
+                    false => s.as_key_for_next_gnb(),
+                };
                 let pair = match &key {
                     Some(key) => (0, *key.kgnb),
                     None if is_prepared => (s.amf_ue.nhcc, s.amf_ue.nh),
@@ -22239,6 +22245,7 @@ impl NgapServer {
                 next_hop: ho_nh,
             },
             new_security_context,
+            nas_container,
             pdu_session_list: ready
                 .iter()
                 .map(

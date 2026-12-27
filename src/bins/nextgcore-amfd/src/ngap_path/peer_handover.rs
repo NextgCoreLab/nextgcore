@@ -56,6 +56,10 @@ pub(super) struct PeerHandover {
     notify_uri: Option<String>,
     /// The PDU sessions that this AMF does not take: the other one releases them.
     not_taken: Vec<u8>,
+    /// For the UE, in the HANDOVER REQUEST.
+    pub(super) nas_container: Option<[u8; 7]>,
+    /// For the target gNB in place of the next hop.
+    pub(super) new_as_key: Option<super::as_rekeying::SentAsKey>,
     /// Until it the UE has to be prepared, and after that to arrive.
     deadline: Instant,
     /// Of the CreateUEContext, until it is answered.
@@ -161,7 +165,9 @@ impl NgapServer {
         let ue = &mut state.amf_ue;
         crate::namf_server::apply_ue_context_json(ue, &arrival.ue_context);
         ue.supi = Some(arrival.supi.clone());
-        arrival.security.apply(ue);
+        let for_target = arrival.security.apply(ue);
+        let new_as_key = for_target.new_as_key;
+        let new_as_key = new_as_key.map(|kgnb| super::as_rekeying::SentAsKey::given(ue, kgnb));
         ue.security_context_available = true;
         ue.nr_tai = arrival.tai;
         ue.allowed_nssai = allowed;
@@ -197,6 +203,8 @@ impl NgapServer {
                 ue_context: arrival.ue_context,
                 notify_uri: arrival.notify_uri,
                 not_taken,
+                nas_container: for_target.nas_container,
+                new_as_key,
                 deadline: self.now() + PREPARATION_WAIT,
                 answer: Some(answer),
             },

@@ -316,6 +316,9 @@ pub(crate) fn handover_request(m: &t::HandoverRequest) -> Vec<u8> {
         // ENUMERATED {true, ...}: the extension bit.
         ies.push((41, 0, vec![0x00]));
     }
+    if let Some(container) = &m.nas_container {
+        ies.push((37, 0, crate::aper_golden::open_value(container)));
+    }
     ies.extend([
         (73, 0, sessions.finish()),
         (0, 0, allowed_nssai(&m.allowed_nssai)),
@@ -682,6 +685,7 @@ mod tests {
                 next_hop: [0; 32],
             },
             new_security_context: false,
+            nas_container: None,
             pdu_session_list: vec![t::PduSessionResourceSetupItemHoReq {
                 pdu_session_id: 1,
                 s_nssai: t::SNssai { sst: 1, sd: None },

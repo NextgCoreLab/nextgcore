@@ -36,6 +36,17 @@ impl SentAsKey {
             superseded: false,
         }
     }
+
+    /// The K_gNB of the K_AMF of `ue` that another AMF gave with the UE.
+    pub(super) fn given(ue: &AmfUe, kgnb: [u8; 32]) -> Self {
+        Self {
+            kamf: Zeroizing::new(ue.kamf),
+            kgnb: Zeroizing::new(kgnb),
+            // Only for a key that has to be sent again. This one is in no such list.
+            ul_count: 0,
+            superseded: false,
+        }
+    }
 }
 
 /// What this NG connection still has to do about the AS key. Dropped with the connection.
