@@ -25,6 +25,7 @@ pub use crate::callback_auth::OAuth2CallbackExemption;
 use crate::cert_reload::ServedTls;
 use crate::conn_limits::{Activity, Admitted, ConnectionLimits, ConnectionTable};
 use crate::error::{SbiError, SbiResult};
+use crate::failed_accepts::FailedAccepts;
 use crate::message::{SbiHttpMessage, SbiRequest, SbiResponse, TlsExporterSecret};
 use crate::overload::OverloadReporter;
 use crate::revocation::Revocation;
@@ -1954,6 +1955,7 @@ impl SbiServer {
 
         // #2911: the connections this listener holds.
         let table = ConnectionTable::new(&self.config.connection_limits);
+        let failed_accepts = Arc::new(FailedAccepts::default());
 
         // Spawn the server task
         tokio::spawn(async move {
@@ -1985,6 +1987,7 @@ impl SbiServer {
 
                                 if let Some(ref served) = served_tls {
                                     let acceptor = served.acceptor();
+                                    let failed_accepts = failed_accepts.clone();
                                     tokio::spawn(async move {
                                         // #2911: a handshake ends with `stop()`, and
                                         // by itself when the peer does not go on.
@@ -2141,10 +2144,7 @@ impl SbiServer {
                                                 .await;
                                             }
                                             Err(e) => {
-                                                crate::conn_end::log_tls_accept_error(
-                                                    &peer.to_string(),
-                                                    &e,
-                                                );
+                                                failed_accepts.log("SBI server", peer, &e);
                                             }
                                         }
                                     });
@@ -4917,6 +4917,33 @@ mod accept_path_tests {
                 && records[0].contains("peer closed before the handshake"),
             "a probe on an https port is an orderly close, not a warning: {records:?}"
         );
+        server.stop().await.expect("stop");
+    }
+
+    /// Clients that speak no TLS: the first one is a `warn`, those after it from the same
+    /// address are `debug`, also for another reason (#3151).
+    #[tokio::test]
+    async fn failed_handshakes_of_one_address_are_one_warn_3151() {
+        assert!(nextgcore_core::test_log::init(), "the capture logger");
+        let (_pem_dir, key, cert) = self_signed_pem();
+        let (server, addr) = crate::test_support::sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            |_req: SbiRequest| async { SbiResponse::with_status(200) },
+        )
+        .await;
+        let mut levels = Vec::new();
+        for hello in ["GET / HTTP/1.1\r\n\r\n", "PRI * HTTP/2.0\r\n\r\n", "no TLS"] {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let port = client.local_addr().unwrap();
+            let watch = nextgcore_core::test_log::watch(format!("from {port} failed"));
+            tokio::io::AsyncWriteExt::write_all(&mut client, hello.as_bytes())
+                .await
+                .unwrap();
+            let records = records_matching(&watch).await;
+            assert_eq!(records.len(), 1, "one record: {records:?}");
+            levels.push(records[0].split(' ').next().unwrap_or("").to_string());
+        }
+        assert_eq!(levels, ["WARN", "DEBUG", "DEBUG"]);
         server.stop().await.expect("stop");
     }
 
