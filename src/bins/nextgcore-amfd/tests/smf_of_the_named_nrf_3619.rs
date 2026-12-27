@@ -3,7 +3,7 @@
 //! own, as the list is read once.
 
 use nextgcore_amfd::context::{PlmnId, SNssai, Tai5gs};
-use nextgcore_amfd::sbi_path::SbiError;
+use nextgcore_amfd::sbi_path::{amf_nrf_discover, SbiError};
 use nextgcore_amfd::smf_selection::{select, SessionToServe};
 use nextgcore_sbi::context::global_context;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
@@ -126,6 +126,10 @@ fn smf(port: u16, sst: u8, nsi: &[&str]) -> Value {
 
 /// Where a session on the slice `sst` goes, whose instance is `id` at `nrf`.
 async fn goes_to(sst: u8, id: &str, nrf: &str) -> Result<u16, SbiError> {
+    goes(sst, id, nrf, false).await
+}
+
+async fn goes(sst: u8, id: &str, nrf: &str, emergency: bool) -> Result<u16, SbiError> {
     let session = SessionToServe {
         s_nssai: SNssai { sst, sd: None },
         dnn: Some("internet".to_string()),
@@ -141,7 +145,7 @@ async fn goes_to(sst: u8, id: &str, nrf: &str) -> Result<u16, SbiError> {
             .collect(),
         nrfs: vec![nrf.to_string()],
     };
-    let smf = select(session, false).await?;
+    let smf = select(session, emergency).await?;
     Ok(smf.endpoint().expect("found here").1)
 }
 
@@ -208,6 +212,38 @@ async fn the_smf_comes_from_the_nrf_that_the_nssf_named_3619() {
     // The SMF of the named NRF serves any instance by its profile. A session without that NRF
     // goes to the one of the own NRF all the same, and so do the next ones.
     assert_eq!(goes_to(1, "", &own_uri).await.ok(), Some(4001));
+    // An SMF that both NRFs have, without an `nsiList`. What the own NRF gives serves any
+    // session, also when the other one gave it too, whichever was first.
+    named.has(&[smf(4007, 4, &[])]);
+    own.has(&[smf(4007, 4, &[])]);
+    let asked = || (named.asked().len(), own.asked().len());
+    let without = || async { goes_to(4, "", &own.api()).await.ok() };
+    let with = || async { goes_to(4, "a", &named.api()).await.ok() };
+    asked();
+    // The own NRF first, as at the start of the AMF, and in a search again.
+    for _ in 0..2 {
+        amf_nrf_discover("SMF", "nsmf-pdusession").await.unwrap();
+        assert_eq!(asked(), (0, 1));
+        assert_eq!(with().await, Some(4007));
+        assert_eq!(asked().1, 0);
+        assert_eq!(without().await, Some(4007));
+        assert_eq!(asked(), (0, 0));
+    }
+    // The other one first: the own NRF is asked once whether it has one, and not for an
+    // emergency session.
+    ctx.clear_nf_instances().await;
+    assert_eq!(with().await, Some(4007));
+    assert_eq!(asked(), (1, 0));
+    assert_eq!(goes(4, "", &own.api(), true).await.ok(), Some(4007));
+    assert_eq!(asked(), (0, 0));
+    for questions in [1, 0] {
+        assert_eq!(without().await, Some(4007));
+        assert_eq!(asked(), (0, questions));
+    }
+    own.has(&[smf(4001, 1, &[])]);
+    amf_nrf_discover("SMF", "nsmf-pdusession").await.unwrap();
+    asked();
+
     // One that is not listed, or only for https, is not asked.
     unlisted.has(&[smf(4005, 1, &["b"])]);
     let in_clear = named.api().replace("https", "http");

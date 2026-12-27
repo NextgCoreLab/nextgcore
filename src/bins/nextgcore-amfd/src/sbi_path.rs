@@ -839,6 +839,7 @@ async fn amf_nrf_discover_qualified_at(
 ) -> Result<(), String> {
     // #1617: an NRF named here, or the context's, is dialled with the NRF client
     // TLS; #1674: its answer is capped like every NRF answer.
+    let of_this_amf = nrf_uri.is_none();
     let nrf_uri = match nrf_uri {
         Some(uri) => uri,
         None => match global_context().get_nrf_uri().await {
@@ -847,8 +848,11 @@ async fn amf_nrf_discover_qualified_at(
         },
     };
     let client = capped_nrf_client(&nrf_uri, MAX_NRF_RESPONSE_BODY).ok_or("Invalid NRF URI")?;
-    let found = amf_nrf_discover_with(&client, target_nf_type, service_name, extra).await;
-    found.map(drop)
+    let found = amf_nrf_discover_with(&client, target_nf_type, service_name, extra).await?;
+    if of_this_amf && target_nf_type == "SMF" {
+        crate::smf_selection::own_nrf_gave(found).await;
+    }
+    Ok(())
 }
 
 /// [`amf_nrf_discover_qualified`] at the NRF of `client`. The IDs of the instances it found.

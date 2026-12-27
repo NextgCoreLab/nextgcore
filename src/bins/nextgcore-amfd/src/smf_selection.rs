@@ -387,7 +387,7 @@ enum GivenBy {
     OwnNrf,
     /// One that the NSSF named for the session.
     NamedNrf,
-    /// One that it named for another session only.
+    /// Only one that it named for another session.
     OtherNrf,
 }
 
@@ -416,10 +416,12 @@ struct NamedNrf {
     client: SbiClient,
 }
 
-/// What the other NRFs answered, for the process.
+/// What the NRFs answered, for the process.
 #[derive(Default)]
 struct Asked {
-    /// The IDs of the SMFs that each NRF gave, by its origin.
+    /// The IDs of the SMFs that the NRF of this AMF gave.
+    own: HashSet<String>,
+    /// The IDs of the SMFs that each other NRF gave, by its origin.
     found: HashMap<String, HashSet<String>>,
     /// The NRFs that failed, and the questions that had no use, with the time from which they
     /// are asked again.
@@ -431,16 +433,22 @@ static ASKED: LazyLock<Mutex<Asked>> = LazyLock::new(Mutex::default);
 impl Asked {
     /// Which NRF gave the SMF `id`, for a session whose instance is at `named`.
     fn given_by(&self, named: &[String], id: &str) -> GivenBy {
-        let mut given_by = GivenBy::OwnNrf;
-        for (nrf, found) in &self.found {
-            if found.contains(id) {
-                if named.contains(nrf) {
-                    return GivenBy::NamedNrf;
-                }
-                given_by = GivenBy::OtherNrf;
-            }
+        let gave = |nrf: &String| self.found.get(nrf).is_some_and(|ids| ids.contains(id));
+        if named.iter().any(gave) {
+            GivenBy::NamedNrf
+        } else if !self.own.contains(id) && self.found.keys().any(gave) {
+            GivenBy::OtherNrf
+        } else {
+            GivenBy::OwnNrf
         }
-        given_by
+    }
+
+    /// Forget the SMFs that are not among the `known` ones any more.
+    fn keep(&mut self, known: &HashSet<String>) {
+        self.own.retain(|id| known.contains(id));
+        for found in self.found.values_mut() {
+            found.retain(|id| known.contains(id));
+        }
     }
 
     fn get() -> MutexGuard<'static, Self> {
@@ -461,6 +469,18 @@ impl Asked {
             .get(what)
             .is_some_and(|until| *until > Instant::now())
     }
+}
+
+/// The NRF of this AMF gave the SMFs `ids`, which are known now.
+pub(crate) async fn own_nrf_gave(ids: Vec<String>) {
+    let known = known_ids().await;
+    let mut asked = Asked::get();
+    asked.own.extend(ids);
+    asked.keep(&known);
+}
+
+async fn known_ids() -> HashSet<String> {
+    known_smfs().await.into_iter().map(|smf| smf.id).collect()
 }
 
 #[cfg(test)]
@@ -585,7 +605,8 @@ pub async fn select(mut session: SessionToServe, emergency: bool) -> SbiResult<S
         known = known_smfs().await;
         found = best(&known, &session, emergency);
     }
-    let of_another = matches!(found, Some((_, InstanceFit::Other)));
+    // An emergency session does not wait for a better one.
+    let of_another = !emergency && matches!(found, Some((_, InstanceFit::Other)));
     if of_another || (found.is_none() && nsi_list(&session).is_some()) {
         // When this fails and there is no SMF, the NRF is asked once more.
         ask_for_the_instance(&session, None, of_another).await;
@@ -736,13 +757,17 @@ async fn ask_for_the_instance(
         let Some(other) = other else {
             return sbi_path::amf_nrf_discover_qualified("SMF", PDU_SESSION, &query).await;
         };
+        // One that left and is back by this NRF alone is not of the own NRF.
+        let known = known_ids().await;
+        Asked::get().keep(&known);
         let found = sbi_path::amf_nrf_discover_with(&other.client, "SMF", PDU_SESSION, &query);
         let found = found.await?;
-        let known: HashSet<String> = known_smfs().await.into_iter().map(|smf| smf.id).collect();
         let mut asked = Asked::get();
-        let of_it = asked.found.entry(other.origin.clone()).or_default();
-        of_it.extend(found);
-        of_it.retain(|id| known.contains(id));
+        asked
+            .found
+            .entry(other.origin.clone())
+            .or_default()
+            .extend(found);
         Ok(())
     };
     let answer = tokio::time::timeout(INSTANCE_WAIT, asked).await;
