@@ -2346,12 +2346,7 @@ impl UeNasContext {
     /// §5.4.2.5), while a SECURITY MODE COMMAND is unanswered. Nothing else is taken from
     /// those keys.
     fn security_mode_reject_of_before(&mut self, sec_hdr: u8, nas: &[u8]) -> Option<Vec<u8>> {
-        let is_of_context_in_use = matches!(
-            sec_hdr,
-            security_header::INTEGRITY_PROTECTED
-                | security_header::INTEGRITY_PROTECTED_AND_CIPHERED
-        );
-        if !is_of_context_in_use || !self.awaits_security_mode_complete() {
+        if !self.awaits_security_mode_complete() {
             return None;
         }
         let held = self.keys_of_before()?;
