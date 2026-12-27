@@ -113,7 +113,7 @@ const FORWARDING: Group = Group {
         pfcp_ie::PFCPSMREQ_FLAGS,
     ],
     refused: &[
-        (38, "Redirect Information"),
+        (pfcp_ie::REDIRECT_INFORMATION, "Redirect Information"),
         (41, "Forwarding Policy"),
         (98, "Header Enrichment"),
         (131, "Linked Traffic Endpoint ID"),
@@ -186,6 +186,13 @@ impl Group {
                 _ => false,
             };
             if ethernet && for_ethernet {
+                continue;
+            }
+            // #3626: the URLs that it can redirect to, and none in an Update FAR.
+            if ie.ie_type == pfcp_ie::REDIRECT_INFORMATION && self.name == FORWARDING.name {
+                if !ie.value.is_empty() {
+                    refusal = refusal.or(crate::redirect::url_of(&ie.value).err());
+                }
                 continue;
             }
             if let Some((_, name)) = self.refused.iter().find(|(t, _)| *t == ie.ie_type) {

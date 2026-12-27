@@ -536,6 +536,57 @@ async fn a_session_with_allowed_addresses_3509() {
     net.end();
 }
 
+/// #3626 (TS 29.244 §5.4.7): a connection to a web server is answered in a frame of the same VLAN
+/// that seems to come from there. The FAR forwards to Access, and still the PDR is for what the
+/// UE sends: its addresses stay its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redirection_is_answered_in_a_frame_3626() {
+    let mut net = Net::new(Settings::default()).await;
+    let filters = [filter(&[of_ue(A)])];
+    let mut rules = net.rules(1, &uplink(&filters), &downlink(b"factory", &filters));
+    let url = tlv(38, b"\x02\x00\x09http://p/");
+    rules[2] = far(1, FORW, ACCESS, &url);
+    let one = net.session(1, &rules).await;
+    let two = net.ethernet(2, &[]).await;
+    assert_eq!(
+        net.up(two, &frame(ALL, A), 1).await,
+        dropped("eth_source_taken")
+    );
+    // The first packet of a Linux host for http://198.51.100.1/.
+    let syn = b"\x45\x00\x00\x3c\x4b\x46\x40\x00\x40\x06\xbb\x12\x0a\x2d\x00\x02\xc6\x33\x64\x01\
+        \xcc\x66\x00\x50\xcd\x12\x7f\x25\x00\x00\x00\x00\xa0\x02\xfa\xf0\xc8\x6c\x00\x00\
+        \x02\x04\x05\xb4\x04\x02\x08\x0a\x79\x99\xbd\xb3\x00\x00\x00\x00\x01\x03\x03\x0a";
+    let head = |to: Mac, from: Mac| [&to[..], &from, &[0x81, 0, 0, 7, 8, 0]].concat();
+    // With padding, as in a short frame.
+    let sent = [&head(HOST, A)[..], syn, &[0; 6]].concat();
+    net.ue_sends(one, &sent).await;
+    let mut buf = [0; 2048];
+    let answer = loop {
+        let received = tokio::time::timeout(Duration::from_secs(10), net.gnb.0.recv(&mut buf));
+        let n = received.await.expect("an answer").unwrap();
+        if buf[1] == 0xff {
+            break buf[..n].to_vec();
+        }
+    };
+    let inner = &answer[16..];
+    assert_eq!(answer, gpdu(1, true, inner));
+    assert_eq!(inner[..18], head(A, HOST));
+    let ip = &inner[18..];
+    assert_eq!((ip.len(), &ip[..4]), (44, &[0x45, 0, 0, 44][..]));
+    assert_eq!(
+        ip[12..24],
+        [&syn[16..20], &syn[12..16], &[0, 80, 0xcc, 0x66]].concat()
+    );
+    // SYN and ACK, for the number of the UE.
+    assert_eq!((&ip[28..32], ip[33]), (&[0xcd, 0x12, 0x7f, 0x26][..], 0x12));
+
+    assert_eq!(net.up(one, &frame(HOST, A), 1).await, dropped("far_drop"));
+    // The downlink goes on. No frame of A was let through, so its address is not learned and
+    // the frame goes to both sessions.
+    assert_eq!(net.down(&frame(A, HOST), 2).await, Ok(vec![1, 2]));
+    net.end();
+}
+
 /// The allowed VLANs of a session (TS 29.244 §5.13.7), with a filter that both PDRs name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_with_a_vlan_3509() {

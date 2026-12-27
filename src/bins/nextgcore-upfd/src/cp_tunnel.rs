@@ -19,17 +19,22 @@ use std::time::Instant;
 pub(crate) const BURST: f64 = 20.0;
 pub(crate) const PER_SECOND: f64 = 10.0;
 
-/// The packets that may still go to the SMF, and when that was counted.
+/// The packets that may still go to the SMF, or be answered (#3626), and when that was counted.
 #[derive(Debug, Default)]
 pub(crate) struct Limit(Mutex<Option<(f64, Instant)>>);
 
 impl Limit {
-    /// Whether one more packet may go at `now`.
+    /// Whether one more packet may go to the SMF at `now`.
     pub(crate) fn allows(&self, now: Instant) -> bool {
+        self.allows_of(BURST, PER_SECOND, now)
+    }
+
+    /// Whether one more packet may go at `now`, with `burst` at once and then `per_second`.
+    pub(crate) fn allows_of(&self, burst: f64, per_second: f64, now: Instant) -> bool {
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (left, at) = slot.unwrap_or((BURST, now));
-        let more = now.saturating_duration_since(at).as_secs_f64() * PER_SECOND;
-        let left = (left + more).min(BURST);
+        let (left, at) = slot.unwrap_or((burst, now));
+        let more = now.saturating_duration_since(at).as_secs_f64() * per_second;
+        let left = (left + more).min(burst);
         let allowed = left >= 1.0;
         *slot = Some((if allowed { left - 1.0 } else { left }, now.max(at)));
         allowed

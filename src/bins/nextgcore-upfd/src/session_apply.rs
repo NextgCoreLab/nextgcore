@@ -423,6 +423,7 @@ fn data_plane_far_from_parsed(f: &crate::n4_build::ParsedCreateFar) -> data_plan
         proxying: (f.forwarding_parameters.as_ref())
             .and_then(|fp| fp.proxying)
             .unwrap_or(0),
+        redirect: (f.forwarding_parameters.as_ref()).and_then(|fp| fp.redirect.clone()),
     }
 }
 
@@ -454,6 +455,9 @@ fn apply_update_far(far: &mut data_plane::DataPlaneFar, u: &crate::n4_build::Par
     }
     if let Some(proxying) = u.proxying {
         far.proxying = proxying;
+    }
+    if let Some(redirect) = &u.redirect {
+        far.redirect.clone_from(redirect);
     }
 }
 
@@ -1214,6 +1218,7 @@ mod tests {
                 }),
                 dscp: None,
                 proxying: None,
+                redirect: None,
             }),
             bar_id: None,
         }
@@ -1232,6 +1237,7 @@ mod tests {
             send_end_marker: false,
             dscp: None,
             proxying: None,
+            redirect: None,
         }
     }
 
@@ -1265,6 +1271,7 @@ mod tests {
             outer_header_creation: None,
             dscp: None,
             proxying: None,
+            redirect: None,
         });
         PfcpSessionEvent::SessionEstablished {
             upf_seid: seid,

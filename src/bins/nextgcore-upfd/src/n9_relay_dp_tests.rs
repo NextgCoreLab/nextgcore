@@ -73,6 +73,7 @@ fn far(far_id: u32, destination_interface: u8, teid: u32, ip: Ipv4Addr) -> DataP
         bar_id: None,
         dscp: None,
         proxying: 0,
+        redirect: None,
     }
 }
 
