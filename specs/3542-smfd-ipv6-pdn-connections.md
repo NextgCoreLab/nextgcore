@@ -15,6 +15,8 @@ mmed and sgwcd did not send the Dual Address Bearer Flag, without which a PGW gi
   two were answered with IPv4.
 - **Dual Address Bearer Flag** (TS 23.401 §5.3.2.1, TS 29.274 Table 7.2.1-1): mmed sets it when the UE
   asks for IPv4v6, sgwcd passes it on.
+- **Not changed**: sgwcd answers mmed with cause 16 for 18 and 19 alike, so the UE is told that only
+  the one type is allowed; mmed does not compare the type with the subscribed one (TS 23.401 §5.3.1.1).
 - **PAA**: the /64 and the interface identifier that 5GS gives a UE.
 - **Router.** The N4 session has the rules to and from this SMF that a session in 5GS has (#2668), so
   solicitations are answered through the SGW. The SGW sends the PGW no Modify Bearer Request after an

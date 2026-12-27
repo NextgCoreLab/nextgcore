@@ -637,19 +637,20 @@ The UE may ask for the missing one in a second session. The back-off timer holds
 
 ### IPv6 in EPS
 
-The same entries decide for a PDN connection on S5/S8 (#3542, TS 23.401 §5.3.1.1). An entry with an `s_nssai` does not count there. The subscription is not read for this: the MME checks the PDN type of the subscriber.
+The same entries decide for a PDN connection on S5/S8 (#3542, TS 23.401 §5.3.1.1). An entry with an `s_nssai` does not count there. The PDN type in the subscription does not narrow it: the SMF does not read it in EPS, and `mmed` does not compare it with the request.
 
 | The UE asks for | Answer, with the cause of TS 29.274 §8.4 |
 |---|---|
 | a type that is allowed | that type |
 | IPv4v6, and one of the two is allowed | that one, cause 18 |
-| IPv4v6, and both are allowed but not together, or the MME does not set the Dual Address Bearer Flag | IPv4, cause 19: the UE may ask for a second connection with IPv6 |
+| IPv4v6, and both are allowed but not together, or the MME does not set the Dual Address Bearer Flag | IPv4, cause 19: a second connection with IPv6 is possible |
 | IPv4v6, and there is no free prefix, no UPF that has shown its tunnel, or no free IPv4 address | the other one, cause 18 |
 | IPv4 or IPv6 alone, and it is not allowed; Non-IP; Ethernet | refused, cause 83 |
 | IPv4 or IPv6 alone, and no address of it is free | refused, cause 84 |
 | IPv6 alone, and no UPF has shown its tunnel | refused, cause 73 |
 
 - **Address.** As in 5GS the UE makes its own address in its /64. Its Router Solicitations are answered. The SMF is not told when the UE can be reached after an attach, so it also sends three Router Advertisements unasked, each 3 to 16 s after the one before, and one after a change of the downlink.
+- **What the UE is told.** `sgwcd` answers `mmed` with cause 16 for 18 and 19 alike, so the UE gets "PDN type IPv4 only allowed" or "IPv6 only allowed" and does not ask for the second connection by itself.
 - **Dedicated bearers** are for IPv4 only so far. A connection with IPv6 alone has its default bearer only, and with IPv4v6 all IPv6 packets use the default bearer.
 - **Restart of the SMF.** PDN connections do not outlive it, whatever their type. With a state file the next SMF deletes them at the UPF, and their addresses are free again after that, a prefix 10 minutes later. Without one the UPF deletes them with the new association, before it takes a new session, and their addresses and prefixes can be given out again at once.
 
