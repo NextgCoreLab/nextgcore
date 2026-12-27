@@ -368,9 +368,6 @@ impl NgapServer {
     /// Take the registrations that other AMFs pass on.
     pub(super) async fn process_reallocations(&mut self) {
         for (received, answer) in amf_reallocation::take_asked() {
-            if answer.is_closed() {
-                continue;
-            }
             match self.record_of(*received).await {
                 Err(why) => {
                     let _ = answer.send(Err(why));

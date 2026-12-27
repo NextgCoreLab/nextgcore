@@ -546,7 +546,8 @@ async fn the_other_amf_goes_on_with_the_registration_3274() {
         &nas[6..],
     );
     assert_eq!(nas[2..6], mac[..]);
-    let _ = registration_accept_of(&nas);
+    let accept = registration_accept_of(&nas);
+    assert!(accept.configured_nssai.is_some(), "of the NSSF's answer");
     let named: Vec<_> = sent.iter().filter_map(|pdu| old_amf_of(pdu)).collect();
     assert_eq!(named, vec![(2, 0, "AMF".to_string())], "criticality reject");
     assert_eq!(
@@ -1193,6 +1194,30 @@ async fn a_late_ngap_task_takes_no_ue_3274() {
     rig.server.process_reallocations().await;
     assert!(rig.ues_of(&supi(ue)).is_empty());
     assert!(rig.at_gnb().is_empty());
+}
+
+/// The keys of the UE are not kept with its context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_context_is_kept_without_the_keys_3274() {
+    let ue = 3_274_088;
+    let mut rig = rig().await;
+    let mut request = rig.a_request(ue, &initial()).await;
+    rig.is_the_other();
+    request.oauth2_subject = Some(FIRST_AMF.to_string());
+    let nrf = format!("http://127.0.0.1:{}", rig.port);
+    let taken = async {
+        loop {
+            if let Some((received, _)) = amf_reallocation::take_asked().pop() {
+                return received.ue_context;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (answer, context) = tokio::join!(notified_in(&request, Some(&nrf), false, false), taken);
+    // The NGAP task has dropped the question.
+    assert_eq!(answer.status, 403);
+    assert_eq!(context["supi"], json!(supi(ue)));
+    assert_eq!(context.get("seafData"), None);
 }
 
 /// A registration that the other AMF refuses to the UE: the first message is a DOWNLINK NAS
