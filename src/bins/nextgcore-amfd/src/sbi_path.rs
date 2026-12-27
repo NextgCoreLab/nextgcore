@@ -4074,7 +4074,7 @@ fn guami_json_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 }
 
 /// The `namf-comm` (host, port) of one discovered NF profile.
-fn namf_comm_endpoint(inst: &serde_json::Value) -> Option<(String, u16)> {
+pub(crate) fn namf_comm_endpoint(inst: &serde_json::Value) -> Option<(String, u16)> {
     let services = inst.get("nfServices")?.as_array()?;
     let svc = services.iter().find(|s| {
         s.get("serviceName")
@@ -5412,6 +5412,13 @@ pub fn dereg_callback_uri(supi: &str, token: &str) -> String {
     )
 }
 
+/// The absolute `n2NotifyUri` of a CreateUEContext for the UE with this AMF UE NGAP ID. It
+/// names no subscriber: the other AMF logs it.
+pub(crate) fn n2_notify_uri(amf_ue_ngap_id: u64, token: &str) -> String {
+    let base = advertised_sbi_base();
+    format!("{base}/namf-callback/v1/{amf_ue_ngap_id}/n2-info-notify/{token}")
+}
+
 /// A fresh `deregCallbackUri` token for one Nudm_UECM registration (#753).
 pub fn new_dereg_callback_token() -> String {
     new_callback_token()
@@ -5437,7 +5444,43 @@ pub fn new_dereg_callback_token() -> String {
 pub(crate) fn amf_info_json() -> Option<serde_json::Value> {
     let ctx_arc = crate::context::amf_self();
     let ctx = ctx_arc.read().unwrap_or_else(|e| e.into_inner());
-    amf_info_of(&ctx.served_guami)
+    let info = amf_info_of(&ctx.served_guami)?;
+    Some(with_tai_list(info, &ctx.served_tai))
+}
+
+fn with_tai_list(
+    mut info: serde_json::Value,
+    served: &[crate::context::ServedTai],
+) -> serde_json::Value {
+    let areas = tai_list_of(served);
+    if !areas.is_empty() {
+        // Without it an NRF names this AMF for any tracking area (TS 29.510 Table 6.1.6.2.11-1).
+        info["taiList"] = serde_json::Value::Array(areas);
+    }
+    info
+}
+
+/// The tracking areas that [`crate::context::AmfContext::find_served_tai`] finds, each once.
+fn tai_list_of(served: &[crate::context::ServedTai]) -> Vec<serde_json::Value> {
+    let mut list = Vec::new();
+    for served in served {
+        let of_plmn = served
+            .list0
+            .tac
+            .iter()
+            .map(|tac| (&served.list0.plmn_id, *tac));
+        let others = served.list2.tai.iter().map(|tai| (&tai.plmn_id, tai.tac));
+        for (plmn, tac) in of_plmn.chain(others) {
+            let tai = serde_json::json!({
+                "plmnId": { "mcc": plmn.mcc(), "mnc": plmn.mnc() },
+                "tac": format!("{tac:06x}"),
+            });
+            if !list.contains(&tai) {
+                list.push(tai);
+            }
+        }
+    }
+    list
 }
 
 /// [`amf_info_json`] of `served`.
@@ -9659,6 +9702,44 @@ mod tests_amf_info_2035 {
             .map(|g| g["amfId"].as_str().unwrap())
             .collect();
         assert_eq!(ids, vec!["200041", "200042"], "set 002's GUAMI is left out");
+    }
+
+    /// Another AMF finds this one by the tracking area of a target cell.
+    #[test]
+    fn the_tracking_areas_are_those_that_are_served_2839() {
+        use crate::context::{PlmnId, ServedTai, Tai0List, Tai2List, Tai5gs};
+        let served = |mnc: &str, tac: Vec<u32>, others: &[(&str, u32)]| ServedTai {
+            list0: Tai0List {
+                plmn_id: PlmnId::new("001", mnc),
+                tac,
+            },
+            list2: Tai2List {
+                tai: others
+                    .iter()
+                    .map(|(mnc, tac)| Tai5gs {
+                        plmn_id: PlmnId::new("001", mnc),
+                        tac: *tac,
+                    })
+                    .collect(),
+            },
+            ..Default::default()
+        };
+        let areas = [
+            served("01", vec![1, 0xABCDEF], &[]),
+            served("01", vec![1], &[("001", 7)]),
+        ];
+        let info = with_tai_list(serde_json::json!({ "amfSetId": "001" }), &areas);
+        assert_eq!(info["amfSetId"], "001");
+        let list = info["taiList"].as_array().expect("a list").clone();
+        let tai = |mnc: &str, tac: &str| serde_json::json!({ "plmnId": { "mcc": "001", "mnc": mnc }, "tac": tac });
+        let wanted = [
+            tai("01", "000001"),
+            tai("01", "abcdef"),
+            tai("001", "000007"),
+        ];
+        assert_eq!(list, wanted, "each once");
+        let none = with_tai_list(serde_json::json!({}), &[]);
+        assert_eq!(none, serde_json::json!({}), "an empty list is not allowed");
     }
 }
 

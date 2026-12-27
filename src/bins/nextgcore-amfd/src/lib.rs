@@ -1965,8 +1965,8 @@ pub async fn run() -> Result<()> {
     sbi_path::set_sbi_tls_active(sbi_profile.is_production());
     if !sbi_profile.is_production() && namf_server::inter_amf_handover::is_on() {
         log::warn!(
-            "SBI profile dev: in a handover between AMFs the keys of the UE are taken without \
-             mutual TLS. Never use this outside of a test network"
+            "SBI profile dev: in a handover between AMFs the keys of the UE are given and taken \
+             without mutual TLS. Never use this outside of a test network"
         );
     }
     // #273: perform the producer half of TS 29.500 §6.4. The heartbeat worker

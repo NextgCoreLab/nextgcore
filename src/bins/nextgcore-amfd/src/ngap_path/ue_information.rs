@@ -89,7 +89,8 @@ impl NgapServer {
                 idle && s.registered && !s.mobile_reachable_expired && s.has_registration_area();
             // Not into a registration or another procedure that the UE has to answer first.
             let busy = |r: &NasRetx| r.timer != NasProcTimer::T3555;
-            let is_ready = s.is_bound()
+            let is_ready = !crate::namf_server::handover_to_amf::may_be_elsewhere(&s.amf_ue)
+                && s.is_bound()
                 && s.registered
                 && s.initial_context_setup_response_received
                 && s.procedure.step.is_none()

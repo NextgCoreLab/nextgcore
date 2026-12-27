@@ -36,6 +36,8 @@ use crate::namf_handler::{
 };
 
 /// CreateUEContext and ReleaseUEContext.
+#[path = "handover_to_amf.rs"]
+pub(crate) mod handover_to_amf;
 #[path = "inter_amf_handover.rs"]
 pub(crate) mod inter_amf_handover;
 
@@ -122,6 +124,18 @@ pub fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2Callback
         ue_policy(""),
         ue_policy("/update"),
         ue_policy("/terminate"),
+        // Namf_Communication N2InfoNotify at the end of a handover to another AMF (TS 29.518
+        // §5.2.2.3.6.2).
+        OAuth2CallbackExemption::for_verified_peer(
+            "POST",
+            "/namf-callback/v1/{var}/n2-info-notify/{token}",
+            |cb, peer| async move {
+                let [ue_id] = cb.vars.as_slice() else {
+                    return false;
+                };
+                handover_to_amf::is_from_target(ue_id, &cb.token, &peer)
+            },
+        ),
         // Nsmf_PDUSession SmContextStatusNotify (TS 29.502 §5.2.2.6), #1518.
         OAuth2CallbackExemption::for_verified_peer(
             "POST",
@@ -526,6 +540,12 @@ pub async fn namf_request_handler(request: SbiRequest) -> SbiResponse {
                 && method == "POST" =>
         {
             handle_sdm_notify_callback(parts[2], parts.get(4).copied(), &request)
+        }
+        // Namf_Communication N2InfoNotify of the AMF that a UE is handed over to (TS 29.518
+        // §5.2.2.3.6.2), POSTed to the n2NotifyUri of the CreateUEContext.
+        //   POST /namf-callback/v1/{AMF UE NGAP ID}/n2-info-notify/{token}
+        "namf-callback" if parts.len() == 5 && parts[3] == "n2-info-notify" && method == "POST" => {
+            handover_to_amf::handover_completed(parts[2], parts[4], &request)
         }
         //   POST /namf-callback/v1/{supi}/dereg-notify/{token}   (#753)
         //   POST /namf-callback/v1/{supi}/dereg-notify           (registrations
@@ -6757,6 +6777,14 @@ pub fn handle_n1_n2_message_transfer_request(
         // At least one of N1/N2 content must be present
         return mandatory_ie_missing("n1MessageContainer or n2InfoContainer");
     }
+    if handover_to_amf::is_leaving(&ue) {
+        return n1n2_transfer_error(
+            409,
+            "Conflict",
+            handover_to_amf::HANDOVER_ONGOING,
+            "The UE is being handed over to another AMF",
+        );
+    }
 
     // #1674 (the #1670 review): an N1 longer than a payload container can carry
     // (TS 24.501 §9.11.3.39, 65 535 octets) can never reach the UE. It is refused
@@ -7253,6 +7281,26 @@ fn event_subscriptions_handed_over(ue: &AmfUe) -> Vec<crate::context::EventSubsc
     guard.event_subscriptions_targeting_ue(ue.into())
 }
 
+/// The `eventSubscriptionList` for the AMF that `ue` goes to: `handed_over` without those that
+/// have made all their reports.
+fn event_subscription_list(
+    handed_over: &[crate::context::EventSubscription],
+    ue: &AmfUe,
+) -> Vec<Value> {
+    let has_events = |s: &Value| s["eventList"].as_array().is_none_or(|l| !l.is_empty());
+    let list = handed_over
+        .iter()
+        .map(|s| subscription_transfer_json(s, ue));
+    list.filter(has_events).collect()
+}
+
+/// The IDs of those of `handed_over` that end here when the UE is gone. One for a group stays,
+/// for its other members (TS 29.518 §5.2.2.2.1.1).
+fn own_subscriptions(handed_over: &[crate::context::EventSubscription]) -> Vec<String> {
+    let own = handed_over.iter().filter(|s| s.group().is_none());
+    own.map(|s| s.subscription_id.clone()).collect()
+}
+
 /// Build the UeContext JSON for UEContextTransfer responses
 /// (TS 29.518 Table 6.1.6.2.50-1)
 fn build_ue_context_json(ue: &AmfUe, sessions: &[AmfSess]) -> Value {
@@ -7535,6 +7583,16 @@ fn handle_assign_ebi(ue_context_id: &str, request: &SbiRequest) -> SbiResponse {
         }
         None => return mandatory_ie_missing("pduSessionId"),
     };
+    if handover_to_amf::is_leaving(&ue) {
+        return assign_ebi_error(
+            409,
+            "Conflict",
+            "The UE is being handed over to another AMF",
+            handover_to_amf::HANDOVER_ONGOING,
+            pdu_session_id,
+            &[],
+        );
+    }
 
     // The whole request is read before the UE's EBIs are touched.
     let mut released: Vec<u8> = Vec::new();
@@ -7917,11 +7975,7 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
     // transfer (#1726 M1) records the same set again.
     let handed_over = event_subscriptions_handed_over(&ue);
     // One for a group stays, for its other members (§5.2.2.2.1.1).
-    let handed_over_ids: Vec<String> = handed_over
-        .iter()
-        .filter(|s| s.group().is_none())
-        .map(|s| s.subscription_id.clone())
-        .collect();
+    let handed_over_ids = own_subscriptions(&handed_over);
     let ue = {
         let Ok(guard) = ctx.read() else {
             return send_error(500, "Internal Server Error", "context lock poisoned", None);
@@ -7966,15 +8020,7 @@ fn handle_ue_context_transfer(ue_context_id: &str, request: &SbiRequest) -> SbiR
     // Before, the list was never sent, so between two nextgcore AMFs a consumer's
     // subscription stayed at the old AMF and the UE's reports stopped.
     // #1832: with the remaining maxReports for this UE.
-    let subscriptions: Vec<Value> = handed_over
-        .iter()
-        .map(|s| subscription_transfer_json(s, &ue))
-        .filter(|s| {
-            s.get("eventList")
-                .and_then(Value::as_array)
-                .is_none_or(|l| !l.is_empty())
-        })
-        .collect();
+    let subscriptions = event_subscription_list(&handed_over, &ue);
     let subscription_count = subscriptions.len();
     if !subscriptions.is_empty() {
         ue_context["eventSubscriptionList"] = json!(subscriptions);
@@ -8038,7 +8084,9 @@ fn handle_registration_status_update(ue_context_id: &str, request: &SbiRequest) 
                 taken_over: Vec::new(),
                 smf_changed,
                 end_policies: pcf_reselected,
+                by_handover: false,
             },
+            None,
         )
     } else {
         keep_after_transfer(ue.id);
@@ -8142,24 +8190,38 @@ fn transferred_psis(ue_context: &Value) -> Vec<u8> {
 /// UE `ue_id` is registered at the AMF its context was given to: end the event subscriptions
 /// that went with it, and have the NGAP task drop the UE ([`crate::ngap_path`]). `moved` is
 /// what that AMF said, `to_release` the PDU sessions it does not have. False when the
-/// context was given to none.
-fn complete_move(ue_id: u64, to_release: &[u8], mut moved: crate::context::MovedAway) -> bool {
+/// context was given to none, or not in the handover with `token`.
+fn complete_move(
+    ue_id: u64,
+    to_release: &[u8],
+    mut moved: crate::context::MovedAway,
+    token: Option<&str>,
+) -> bool {
     let ctx = amf_self();
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
     let given = guard
         .amf_ue_with_mut(ue_id, |ue| {
+            if token.is_some_and(|token| !handover_to_amf::is_with_token(ue, token)) {
+                return None;
+            }
             let moving = ue.moving_away.take()?;
+            // In the same step: a handover whose UE has arrived is not given up any more.
+            if let Some(away) = ue.handover_away.as_mut() {
+                away.set_arrived();
+            }
             ue.amf_ue_context_transfer_state =
                 UeContextTransferState::RegistrationStatusUpdateOldAmf;
             Some((
                 moving,
                 std::mem::take(&mut ue.handed_over_event_subscriptions),
+                ue.handover_away.is_some(),
             ))
         })
         .flatten();
-    let Some((moving, subscriptions)) = given else {
+    let Some((moving, subscriptions, by_handover)) = given else {
         return false;
     };
+    moved.by_handover = by_handover;
     // #1727 review M2: the new AMF has created the UE-specific event subscriptions this AMF
     // handed over (TS 29.518 §5.2.2.2.1.1) and serves them now. Only what was handed over: a
     // group subscription is not, and §5.2.2.2.1.1 keeps it until its expiry.
@@ -8195,21 +8257,7 @@ fn keep_after_transfer(ue_id: u64) {
     let guard = ctx.read().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     let (lost, to_correct) = guard
-        .amf_ue_with_mut(ue_id, |ue| {
-            if let Some(moving) = ue.moving_away.as_mut().filter(|m| m.transfers > 1) {
-                moving.transfers -= 1;
-                moving.failed = Some(now);
-                keep_if_nothing_follows(ue_id, now);
-                return (false, 0);
-            }
-            ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
-            ue.handed_over_event_subscriptions.clear();
-            let moving = ue.moving_away.take();
-            match moving.is_some_and(|m| m.other_amf_registered.is_some()) {
-                true => (true, 0),
-                false => (false, std::mem::take(&mut ue.smfs_to_correct)),
-            }
-        })
+        .amf_ue_with_mut(ue_id, |ue| end_transfer(ue_id, ue, now))
         .unwrap_or_default();
     if to_correct != 0 {
         guard.smf_correction_add(ue_id, to_correct);
@@ -8223,6 +8271,28 @@ fn keep_after_transfer(ue_id: u64) {
             sessions_only: false,
             moved: None,
         });
+    }
+}
+
+/// The transfer of the context of `ue` has failed at `now`. Whether the UE is lost, and the PDU
+/// sessions whose SMFs are to be told that this AMF serves it.
+fn end_transfer(
+    ue_id: u64,
+    ue: &mut crate::context::AmfUe,
+    now: std::time::Instant,
+) -> (bool, u16) {
+    if let Some(moving) = ue.moving_away.as_mut().filter(|m| m.transfers > 1) {
+        moving.transfers -= 1;
+        moving.failed = Some(now);
+        keep_if_nothing_follows(ue_id, now);
+        return (false, 0);
+    }
+    ue.amf_ue_context_transfer_state = UeContextTransferState::Initial;
+    ue.handed_over_event_subscriptions.clear();
+    let moving = ue.moving_away.take();
+    match moving.is_some_and(|m| m.other_amf_registered.is_some()) {
+        true => (true, 0),
+        false => (false, std::mem::take(&mut ue.smfs_to_correct)),
     }
 }
 
@@ -8265,14 +8335,20 @@ fn wait_for_status_update(ue_id: u64) -> bool {
     let waits = ctx
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .amf_ue_with_mut(ue_id, |ue| match ue.moving_away.as_mut() {
-            Some(moving) => {
-                moving.other_amf_registered = Some(now);
-                true
+        .amf_ue_with_mut(ue_id, |ue| {
+            // The N2InfoNotify came first: the UE is about to be dropped.
+            if ue.handover_away.as_ref().is_some_and(|away| away.arrived()) {
+                return true;
             }
-            None => {
-                ue.served_elsewhere = true;
-                false
+            match ue.moving_away.as_mut() {
+                Some(moving) => {
+                    moving.other_amf_registered = Some(now);
+                    true
+                }
+                None => {
+                    ue.served_elsewhere = true;
+                    false
+                }
             }
         })
         .unwrap_or(false);
@@ -8294,11 +8370,16 @@ fn wait_for_status_update(ue_id: u64) -> bool {
                     "UE {ue_id}: no RegistrationStatusUpdate from the AMF that serves it: its \
                      context is removed; the PDU sessions that AMF was given stay"
                 );
+                let is_leaving = amf_self()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .amf_ue_with_mut(ue_id, |ue| handover_to_amf::is_leaving(ue));
                 let moved = crate::context::MovedAway {
-                    end_policies: true,
+                    // With a handover the other AMF has taken the policy associations.
+                    end_policies: is_leaving != Some(true),
                     ..Default::default()
                 };
-                complete_move(ue_id, &[], moved);
+                complete_move(ue_id, &[], moved, None);
             }
         });
     }
@@ -13518,6 +13599,7 @@ mod tests {
                 taken_over: vec![12],
                 smf_changed: vec![12],
                 end_policies: true,
+                by_handover: false,
             }
         );
         // The same again, sent by an AMF that did not get the answer.
@@ -14630,6 +14712,38 @@ mod tests {
         );
     }
 
+    /// An N2InfoNotify that comes as the handover is given up takes nothing, and one that takes
+    /// the UE leaves nothing to give up.
+    #[tokio::test]
+    async fn a_ue_arrives_or_stays_2839() {
+        let _queue = dereg_queue_test_lock().lock().await;
+        let ue = setup_ue("imsi-001010000028391", true, true).id;
+        let away = |token: &str| {
+            let mut away = handover_to_amf::HandoverAway::to(&handover_to_amf::TargetAmf {
+                nf_instance_id: "the-other".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 1,
+            });
+            away.token = token.to_string();
+            let ctx = amf_self();
+            let ctx = ctx.read().expect("ctx lock");
+            ctx.amf_ue_with_mut(ue, |ue| ue.handover_away = Some(Box::new(away)));
+            handover_to_amf::may_arrive(ue, vec![1], Vec::new());
+        };
+        let arrives = |token| complete_move(ue, &[], Default::default(), Some(token));
+        away("first");
+        assert!(handover_to_amf::stays(ue));
+        assert!(!arrives("first"), "given up");
+        away("second");
+        assert!(!arrives("first"), "of an earlier handover");
+        assert!(arrives("second"));
+        assert!(!handover_to_amf::stays(ue), "before the UE is dropped");
+        let ctx = amf_self();
+        let queued = ctx.read().expect("ctx lock").network_dereg_drain();
+        let of_ue = queued.iter().filter(|p| p.amf_ue_ngap_id == ue);
+        assert_eq!(of_ue.count(), 1);
+    }
+
     /// #1625 review round 2: no callback token or key shows in a UE's `{:?}`.
     #[test]
     fn the_ue_debug_output_carries_no_callback_secret_1518() {
@@ -14677,6 +14791,7 @@ mod tests {
                 "POST /namf-callback/v1/{var}/ue-policy-notify/{token}",
                 "POST /namf-callback/v1/{var}/ue-policy-notify/{token}/update",
                 "POST /namf-callback/v1/{var}/ue-policy-notify/{token}/terminate",
+                "POST /namf-callback/v1/{var}/n2-info-notify/{token}",
                 "POST /namf-callback/v1/{var}/{var}/sm-context-status/{token}",
                 "POST /namf-callback/v1/nf-status-notify/{token}",
                 "POST /namf-callback/v1/{var}/dereg-notify/{token}",

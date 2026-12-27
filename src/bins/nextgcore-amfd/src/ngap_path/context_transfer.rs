@@ -464,7 +464,20 @@ impl NgapServer {
         // The UE is registered as before, elsewhere: nobody is told that it is gone.
         self.end_ue_work(amf_ue_ngap_id);
         self.remove_ue_record(amf_ue_ngap_id);
-        self.drop_connection_and_entries(amf_ue_ngap_id, &state, true)
+        // The other AMF has the UE: nothing is to be given up there.
+        self.departures.remove(&amf_ue_ngap_id);
+        let hold = self.handover_source_hold;
+        let is_held = moved.by_handover && !state.cm_idle && !hold.is_zero();
+        if is_held {
+            // TS 23.502 §4.9.1.3.3 step 14a: the source gNB can still forward data.
+            self.pending_source_releases.push(PendingSourceRelease {
+                deadline: self.now() + hold,
+                amf_ue_ngap_id,
+                association_id: state.association_id,
+                ran_ue_ngap_id: state.ran_ue_ngap_id,
+            });
+        }
+        self.drop_connection_and_entries(amf_ue_ngap_id, &state, !is_held)
             .await;
     }
 }

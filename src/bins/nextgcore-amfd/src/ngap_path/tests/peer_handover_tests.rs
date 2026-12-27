@@ -107,6 +107,34 @@ async fn rig() -> Rig {
     }
 }
 
+/// A RANStatusTransfer-TransparentContainer.
+pub(super) fn ran_status() -> Vec<u8> {
+    let count = g::COUNTValueForPDCP_SN12 {
+        pdcp_sn12: g::COUNTValueForPDCP_SN12PDCP_SN12(17),
+        hfn_pdcp_sn12: g::COUNTValueForPDCP_SN12HFN_PDCP_SN12(3),
+        ie_extensions: None,
+    };
+    let container = g::RANStatusTransfer_TransparentContainer {
+        dr_bs_subject_to_status_transfer_list: g::DRBsSubjectToStatusTransferList(vec![
+            g::DRBsSubjectToStatusTransferItem {
+                drb_id: g::DRB_ID(1),
+                drb_status_ul: g::DRBStatusUL::DRBStatusUL12(g::DRBStatusUL12 {
+                    ul_count_value: count.clone(),
+                    receive_status_of_ul_pdcp_sd_us: None,
+                    ie_extension: None,
+                }),
+                drb_status_dl: g::DRBStatusDL::DRBStatusDL12(g::DRBStatusDL12 {
+                    dl_count_value: count,
+                    ie_extension: None,
+                }),
+                ie_extension: None,
+            },
+        ]),
+        ie_extensions: None,
+    };
+    nextgcore_ngap_gen::encode_contained(&container).expect("encodes")
+}
+
 fn supi(n: u64) -> String {
     format!("imsi-00101{n:010}")
 }
@@ -1071,30 +1099,7 @@ async fn a_second_request_for_the_ue_2839() {
 async fn the_ran_status_goes_to_the_target_gnb_2839() {
     let mut rig = rig().await;
     let n = 28_390_080;
-    let count = g::COUNTValueForPDCP_SN12 {
-        pdcp_sn12: g::COUNTValueForPDCP_SN12PDCP_SN12(17),
-        hfn_pdcp_sn12: g::COUNTValueForPDCP_SN12HFN_PDCP_SN12(3),
-        ie_extensions: None,
-    };
-    let container = g::RANStatusTransfer_TransparentContainer {
-        dr_bs_subject_to_status_transfer_list: g::DRBsSubjectToStatusTransferList(vec![
-            g::DRBsSubjectToStatusTransferItem {
-                drb_id: g::DRB_ID(1),
-                drb_status_ul: g::DRBStatusUL::DRBStatusUL12(g::DRBStatusUL12 {
-                    ul_count_value: count.clone(),
-                    receive_status_of_ul_pdcp_sd_us: None,
-                    ie_extension: None,
-                }),
-                drb_status_dl: g::DRBStatusDL::DRBStatusDL12(g::DRBStatusDL12 {
-                    dl_count_value: count,
-                    ie_extension: None,
-                }),
-                ie_extension: None,
-            },
-        ]),
-        ie_extensions: None,
-    };
-    let status = nextgcore_ngap_gen::encode_contained(&container).expect("encodes");
+    let status = ran_status();
     let source = Some(SOURCE_AMF);
     assert_eq!(rig.status(source, n, &status).await.0, 404, "no such UE");
     let id = rig.prepared(n, &["keep-1"]).await;

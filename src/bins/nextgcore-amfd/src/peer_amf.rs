@@ -9,7 +9,8 @@ use nextgcore_sbi::owner_binding::{
 };
 use serde_json::Value;
 
-use crate::context::{AmfUe, PlmnId, UeSecurityCapability};
+use crate::context::{AmfUe, PlmnId, Tai5gs, UeSecurityCapability};
+use crate::namf_server::handover_to_amf::TargetAmf;
 
 /// The AMF that sent `request`, by its NF instance ID, or why its keys are not taken.
 ///
@@ -50,27 +51,101 @@ pub(crate) const NRF_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// The profile of the AMF `id` at the NRF (TS 29.510 §6.2.3.2.3.1), within [`NRF_WAIT`].
 /// `None`: it lists none.
 pub(crate) async fn amf_profile(nrf_uri: &str, id: &str) -> Result<Option<Value>, String> {
+    let id_in_query = nextgcore_sbi::uri_encode::encode_query_value(id);
+    let query = format!("target-nf-instance-id={id_in_query}");
+    let profiles = amf_profiles(nrf_uri, &query).await?;
+    let is_it = |p: &Value| {
+        let named = p["nfInstanceId"].as_str();
+        named.is_some_and(|n| same_nf_instance_id(n, id)) && p["nfType"] == "AMF"
+    };
+    Ok(profiles.into_iter().find(is_it))
+}
+
+/// The AMF that serves the target cell of a handover, in the tracking area `tai` (TS 23.502
+/// §4.9.1.3.2 step 2): one of this PLMN and not this one. `None`: the NRF names none.
+///
+/// It gets the keys of the UE, so nothing but the NRF says which one it is: the one at `nrf_uri`,
+/// else the one of this AMF.
+pub(crate) async fn amf_of_tai(
+    nrf_uri: Option<String>,
+    tai: &Tai5gs,
+) -> Result<Option<TargetAmf>, String> {
+    let nrf_uri = match nrf_uri {
+        Some(nrf_uri) => Some(nrf_uri),
+        None => nextgcore_sbi::context::global_context().get_nrf_uri().await,
+    };
+    let nrf_uri = nrf_uri.ok_or("no NRF is configured to find the target AMF")?;
+    let plmns: Vec<PlmnId> = {
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        ctx.served_guami.iter().map(|g| g.plmn_id.clone()).collect()
+    };
+    let own = nextgcore_sbi::context::global_context()
+        .get_self_instance()
+        .await;
+    let own = own.map(|own| own.id);
+    amf_of_tai_at(&nrf_uri, tai, &plmns, own.as_deref()).await
+}
+
+pub(crate) async fn amf_of_tai_at(
+    nrf_uri: &str,
+    tai: &Tai5gs,
+    plmns: &[PlmnId],
+    own: Option<&str>,
+) -> Result<Option<TargetAmf>, String> {
+    if !plmns.contains(&tai.plmn_id) {
+        // An AMF of another PLMN would get the keys (TS 33.501 §6.9.2.3.3 is for one PLMN).
+        return Ok(None);
+    }
+    let area = serde_json::json!({
+        "plmnId": { "mcc": tai.plmn_id.mcc(), "mnc": tai.plmn_id.mnc() },
+        "tac": format!("{:06x}", tai.tac),
+    });
+    let area = nextgcore_sbi::uri_encode::encode_query_value(&area.to_string());
+    let profiles = amf_profiles(nrf_uri, &format!("service-names=namf-comm&tai={area}")).await?;
+    let mut found: Vec<(bool, u64, TargetAmf)> = profiles
+        .iter()
+        .filter(|p| p["nfType"] == "AMF" && p["nfStatus"] == "REGISTERED" && is_of_plmn(p, plmns))
+        .filter_map(|p| {
+            let id = p["nfInstanceId"].as_str()?;
+            if own.is_some_and(|own| same_nf_instance_id(own, id)) {
+                return None;
+            }
+            let (host, port) = crate::sbi_path::namf_comm_endpoint(p)?;
+            // One without tracking areas is named for all of them.
+            let areas = ["taiList", "taiRangeList"].map(|l| p["amfInfo"].get(l).is_some());
+            let priority = p["priority"].as_u64().unwrap_or(u64::MAX);
+            let nf_instance_id = id.to_string();
+            let amf = TargetAmf {
+                nf_instance_id,
+                host,
+                port,
+            };
+            Some((!areas.contains(&true), priority, amf))
+        })
+        .collect();
+    found.sort_by_key(|(any_area, priority, _)| (*any_area, *priority));
+    Ok(found.into_iter().next().map(|(_, _, amf)| amf))
+}
+
+/// The AMFs that the NRF finds with `query`, within [`NRF_WAIT`].
+async fn amf_profiles(nrf_uri: &str, query: &str) -> Result<Vec<Value>, String> {
     let limit = crate::sbi_path::MAX_NRF_RESPONSE_BODY;
     let client = crate::sbi_path::capped_nrf_client(nrf_uri, limit).ok_or("invalid NRF URI")?;
-    let path = format!(
-        "/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=AMF\
-         &target-nf-instance-id={}",
-        nextgcore_sbi::uri_encode::encode_query_value(id)
-    );
+    let path =
+        format!("/nnrf-disc/v1/nf-instances?target-nf-type=AMF&requester-nf-type=AMF&{query}");
     let answer = tokio::time::timeout(NRF_WAIT, client.get(&path)).await;
     let answer = answer.map_err(|_| "the NRF does not answer".to_string())?;
     let answer = answer.map_err(|e| format!("the NRF lookup failed: {e}"))?;
     if answer.status != 200 {
         return Err(format!("the NRF lookup returned {}", answer.status));
     }
-    let body: Value = serde_json::from_str(answer.http.content.as_deref().unwrap_or(""))
+    let mut body: Value = serde_json::from_str(answer.http.content.as_deref().unwrap_or(""))
         .map_err(|e| format!("the NRF lookup answer does not parse: {e}"))?;
-    let is_it = |p: &&Value| {
-        let named = p["nfInstanceId"].as_str();
-        named.is_some_and(|n| same_nf_instance_id(n, id)) && p["nfType"] == "AMF"
-    };
-    let profiles = body["nfInstances"].as_array();
-    Ok(profiles.and_then(|l| l.iter().find(is_it)).cloned())
+    match body["nfInstances"].take() {
+        Value::Array(profiles) => Ok(profiles),
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// Whether `profile` is of one of `plmns`. Without a `plmnList` it is of the PLMN of the NRF
