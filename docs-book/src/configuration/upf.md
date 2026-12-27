@@ -109,7 +109,7 @@ Defaults below are the real clap `default_value`s from the source.
 | `UPF_WORKERS` | unset | `--workers` when the flag is not given. |
 | `UPF_MAX_SESSIONS` | `1024` | `--max-sessions` when the flag is not given. |
 | `UPF_ETHERNET_TAP`, `UPF_ETHERNET_UE_TO_UE`, `UPF_ETHERNET_PIN_ADDRESSES`, `UPF_ETHERNET_MAX_ADDRESSES`, `UPF_ETHERNET_MAX_MOVES`, `UPF_ETHERNET_MAX_FLOODS`, `UPF_ETHERNET_AGEING_SECS` | unset | The `--ethernet-...` flag of the same name when it is not given. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://jaeger:4317` | OTLP endpoint for OpenTelemetry tracing (initialization is best-effort; failure is ignored). |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | No effect: no exporter is built in (#2932). |
 
 > **Clock:** this NF refuses to start when the local clock reads before 2020-01-01, because its PFCP Recovery Time Stamp would be wrong. See [A set clock is required](overview.md#a-set-clock-is-required-pfcp-nfs) for the remedy on RTC-less hosts.
 

@@ -25,8 +25,8 @@ bash docs/scripts/update-api-docs.sh
 
 ## Observability
 
-The shipped configs expose Prometheus metrics on port 9090 (`/metrics`), and NFs export
-OpenTelemetry traces to `OTEL_EXPORTER_OTLP_ENDPOINT` (Jaeger in the Docker/K8s stacks). See
+The shipped configs expose Prometheus metrics on port 9090 (`/metrics`). No OpenTelemetry
+exporter is built in, so the Jaeger of the Docker/K8s stacks stays empty (#2932). See
 [Observability & Troubleshooting](observability.md).
 
 ## Validation status
