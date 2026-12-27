@@ -5903,20 +5903,25 @@ async fn adopt_existing_session(
     let Some(n2) = n2.filter(|_| activated.status == 200) else {
         return refuse(500, "SYSTEM_FAILURE", policy::gsm_cause::NETWORK_FAILURE);
     };
+    let old_uri = binding.sm_context_status_uri.clone();
+    // TS 24.501 §6.3.2.5 h): the accept has what a running modification has for the UE.
+    session_modification::ended_by_takeover(&reference);
+    let taken_over = session_modification::update_binding(&reference, |b| {
+        b.pti = create.n1.pti;
+        b.sm_context_status_uri = create.status_uri.clone();
+        b.qos_unsynced.ue_rules.clear();
+        b.qos_unsynced.ue_flows.clear();
+    });
+    let Some(binding) = taken_over else {
+        return refuse(500, "SYSTEM_FAILURE", policy::gsm_cause::NETWORK_FAILURE);
+    };
     if let Ok(ctx) = smf_self().read() {
-        if let Ok(mut bindings) = ctx.policy_bindings.write() {
-            if let Some(b) = bindings.get_mut(&reference) {
-                b.pti = create.n1.pti;
-                b.sm_context_status_uri = create.status_uri.clone();
-            }
-        }
         ctx.sess_modify_by_sm_context_ref(&reference, |sess| {
             sess.pti = create.n1.pti;
             sess.sm_context_status_uri = create.status_uri.clone();
         });
         ctx.persist();
     }
-    let old_uri = binding.sm_context_status_uri.clone();
     if old_uri != create.status_uri {
         tokio::spawn(async move {
             send_sm_context_status_notification(
@@ -5957,7 +5962,7 @@ async fn adopt_existing_session(
         epco_mtu,
         binding.unless_gbr_default_flow(binding.mapped_eps_bearer_id),
         binding.default_flow_rates(),
-        Default::default(),
+        qos_flow::all_for_ue(&binding.pcc_sdf, &binding.qos_flows),
         always_on::indication(
             &binding.dnn,
             (binding.sst, binding.sd.as_deref()),
@@ -8473,6 +8478,8 @@ async fn activate_user_plane(sm_context_ref: &str) -> SbiResponse {
     // with no N2 at all, so the AMF had nothing to put in the ICS.
     // #1230: a restored context whose uplink endpoint is unknown gets one.
     recover_upf_ul_endpoint(sm_context_ref).await;
+    // Before the setup is built: a modification that begins now is not in it.
+    session_modification::aborted_by_setup(sm_context_ref);
     let resp = activation_response(sm_context_ref);
     // #1606, TS 29.502 §5.2.2.3.2.2 step 2a: "the SMF shall set the
     // upCnxState attribute to ACTIVATING" when it can proceed. The gNB may
@@ -8706,14 +8713,10 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
         });
     let always_on = (after.as_ref()).and_then(|b| always_on::in_modification(b, n1_sm_msg));
     let legs = match qos_changed {
-        Some((before, after)) => default_flow_modification_legs(
-            sm_context_ref,
-            after,
-            pti,
-            default_flow_changed(before, after),
-            always_on,
-        )
-        .map(|legs| (legs.n1, legs.n2, legs.paged)),
+        Some((before, after)) => {
+            { default_flow_modification_legs(sm_context_ref, before, after, pti, always_on) }
+                .map(|legs| (legs.n1, legs.n2, legs.paged))
+        }
         None => build_modify_request_transfer(qfi, ambr_dl, ambr_ul).map(|n2| {
             (
                 policy::build_modification_command_with(
@@ -8724,6 +8727,7 @@ async fn ue_requested_modification(sm_context_ref: &str, n1_sm_msg: &[u8]) -> Sb
                     always_on,
                     qfi,
                     None,
+                    &[],
                     Default::default(),
                 ),
                 n2,
@@ -9818,6 +9822,7 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
                     // installed on it, is now. After an Xn path switch the new gNB
                     // is asked to measure again (review m6).
                     if n2_sm_info_type == "PDU_RES_SETUP_RSP" {
+                        session_modification::set_up_by_ran(sm_context_ref);
                         qos_mon::on_user_plane_active(sm_context_ref);
                         Box::pin(advertise_prefix(sm_context_ref)).await;
                     } else {
@@ -10172,6 +10177,9 @@ struct GsmProcedureTimer {
     /// #2665: the commands this one replaced that the UE may yet answer, the oldest first
     /// and once per transmission. The UE answers in their order.
     earlier: Vec<Vec<u8>>,
+    /// #3245: the user plane is being set up, with all that this modification has for the
+    /// NG-RAN.
+    in_setup: bool,
     attempts: u32,
     deadline: std::time::Instant,
 }
@@ -10300,6 +10308,7 @@ fn arm_gsm_timer_with_n2(
         amf_uri: amf_uri.map(str::to_string),
         n2,
         earlier: Vec::new(),
+        in_setup: false,
         attempts: 0,
         deadline: std::time::Instant::now() + duration,
     };
@@ -15032,16 +15041,18 @@ struct DefaultFlowLegs {
 
 /// Build [`DefaultFlowLegs`] for the default flow of `sm_context_ref` as `after`
 /// holds it, with PTI `pti` (0 for a network-requested modification, the request's
-/// for a UE-requested one). `flow_changed` puts the flow's description in N1.
+/// for a UE-requested one). N1 describes the flow, and its mapped EPS bearer context, when
+/// they are not as in `before`.
 /// Shared by the PCF/UDM notification path ([`signal_policy_change`]) and the
 /// UE-requested modification's RES_MO_RE leg, so both carry the same decision.
 fn default_flow_modification_legs(
     sm_context_ref: &str,
+    before: &context::PolicyBinding,
     after: &context::PolicyBinding,
     pti: u8,
-    mut flow_changed: bool,
     always_on: Option<always_on::Indication>,
 ) -> Result<DefaultFlowLegs, n2_transfer::TransferError> {
+    let mut flow_changed = default_flow_changed(before, after);
     let mut flows: Vec<_> = session_setup_flows(sm_context_ref, after)
         .into_iter()
         .filter(|f| f.qfi == after.qfi)
@@ -15078,7 +15089,9 @@ fn default_flow_modification_legs(
         flow_changed.then_some(policy::ModifiedFlowQos {
             five_qi: after.five_qi,
             gbr: gbr.map(Into::into),
+            ebi: after.unless_gbr_default_flow(after.mapped_eps_bearer_id),
         }),
+        &after.mapped_context_change(before),
         own,
     );
     let paged = own_flows
@@ -15178,7 +15191,7 @@ fn signal_policy_change(sm_context_ref: &str, before: &context::PolicyBinding) {
         );
         return;
     };
-    let legs = match default_flow_modification_legs(sm_context_ref, &after, 0, flow_changed, None) {
+    let legs = match default_flow_modification_legs(sm_context_ref, before, &after, 0, None) {
         Ok(legs) => legs,
         Err(e) => {
             log::error!(
@@ -16584,6 +16597,7 @@ mod tests {
     mod ipv6_sessions;
     mod limits;
     mod log_identities;
+    mod modification_command;
     mod pcc_rules;
     mod pcf_selection_tests;
     mod policy_triggers;
@@ -29516,6 +29530,7 @@ mod tests {
                         amf_uri: Some(amf_uri.to_string()),
                         n2: None,
                         earlier: Vec::new(),
+                        in_setup: false,
                         attempts,
                         deadline: std::time::Instant::now() - std::time::Duration::from_millis(1),
                     },
@@ -29812,6 +29827,7 @@ mod tests {
                     amf_uri: None,
                     n2: None,
                     earlier: Vec::new(),
+                    in_setup: false,
                     attempts: 0,
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                 },
@@ -30384,6 +30400,7 @@ mod tests {
             Some(policy::ModifiedFlowQos {
                 five_qi: 8,
                 gbr: None,
+                ebi: None,
             }),
         );
         assert_eq!(n1, expected_n1, "the default flow is described with 5QI 8");

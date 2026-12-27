@@ -17,7 +17,7 @@ use crate::n4_build::{QerParams, SessionModificationParams};
 use crate::pcc_sdf::FlowRefs;
 use crate::policy::{parse_bitrate, PolicyDecision};
 use crate::qos_flow::{is_gbr, FlowRates};
-use crate::{context, transport_marking, udm};
+use crate::{context, gsm_build, transport_marking, udm};
 
 /// The QER of the Session-AMBR, and that of a GBR default QoS flow.
 const SESSION_QER_ID: u32 = 1;
@@ -103,6 +103,23 @@ impl context::PolicyBinding {
     /// one: such a session does not move to EPS (TS 23.501 §5.7.2.7 NOTE 3).
     pub(crate) fn unless_gbr_default_flow(&self, ebi: Option<u8>) -> Option<u8> {
         ebi.filter(|_| is_gbr(self.five_qi) != Some(true))
+    }
+
+    /// The contents of the Mapped EPS bearer contexts IE that takes the UE from the context of
+    /// `before` to the one of this session (#3483, TS 24.501 §6.3.2.2): empty when it stays as
+    /// it is. A 5QI without a QCI has none.
+    pub(crate) fn mapped_context_change(&self, before: &Self) -> Vec<u8> {
+        let of = |b: &Self| {
+            let ebi = b.unless_gbr_default_flow(b.mapped_eps_bearer_id)?;
+            Some((ebi, gsm_build::qci_for_5qi(b.five_qi)?))
+        };
+        match (of(before), of(self)) {
+            (was, now) if was == now => Vec::new(),
+            // It replaces one with the same identity (§6.3.2.4, "Create new EPS bearer").
+            (_, Some((ebi, _))) => gsm_build::encode_mapped_eps_bearer_context(ebi, self.five_qi),
+            (Some((ebi, _)), None) => gsm_build::delete_mapped_eps_bearer_context(ebi),
+            (None, None) => Vec::new(),
+        }
     }
 }
 

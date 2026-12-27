@@ -736,6 +736,8 @@ pub const IEI_MAPPED_EPS_BEARER_CONTEXTS: u8 = 0x75;
 
 /// Operation code "Create new EPS bearer" (bits 8..7 of octet 7 = `01`).
 const MAPPED_EPS_OP_CREATE: u8 = 0b01 << 6;
+/// "Delete existing EPS bearer".
+const MAPPED_EPS_OP_DELETE: u8 = 0b10 << 6;
 
 /// E bit (bit 5 of octet 7): the parameters list is included.
 const MAPPED_EPS_E_PARAMS_INCLUDED: u8 = 1 << 4;
@@ -805,6 +807,12 @@ pub fn encode_mapped_eps_bearer_context(ebi: u8, five_qi: u8) -> Vec<u8> {
     out.push(octet7);
     out.extend_from_slice(&params);
     out
+}
+
+/// The IE contents that delete the mapped context of the EPS bearer `ebi` (#3483): no
+/// parameters.
+pub fn delete_mapped_eps_bearer_context(ebi: u8) -> Vec<u8> {
+    vec![(ebi & 0x0f) << 4, 0, 1, MAPPED_EPS_OP_DELETE]
 }
 
 /// Emit the Mapped EPS bearer contexts IE onto `builder` when `ebi` is set.

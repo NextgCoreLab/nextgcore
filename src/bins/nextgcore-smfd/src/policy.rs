@@ -2516,15 +2516,32 @@ pub fn build_establishment_accept_with(
     msg.extend_from_slice(&snssai);
     msg.extend(always_on.map(|indication| indication as u8));
 
+    // Mapped EPS bearer contexts (IEI 0x75, TLV-E), TS 24.501 §9.11.4.8 — #117.
+    //
+    // This is the LIVE accept path, and it is the one that matters: the three
+    // `gsm_build` builders the issue names have no production caller (they belong
+    // to the `SmfSess`-based model #223 is about), so emitting the IE only there
+    // would have been a correct encoder no UE would ever receive. Both paths call
+    // the same `encode_mapped_eps_bearer_context`, so they cannot drift.
+    // It comes before the flow descriptions (Table 8.3.2.1.1): the UE ignores an IE that is
+    // out of sequence (§7.6.2).
+    if let Some(ebi) = mapped_eps_bearer_id {
+        let mapped = crate::gsm_build::encode_mapped_eps_bearer_context(ebi, five_qi);
+        push_mapped_eps_bearer_contexts(&mut msg, &mapped);
+    }
+
     // Authorized QoS flow descriptions (IEI 0x79, TLV-E), TS 24.501 §6.4.1.3: of the default
-    // flow when its QFI is not its 5QI, or it is a GBR one, whose bit rates the UE needs.
+    // flow when its QFI is not its 5QI, or it is a GBR one, whose bit rates the UE needs, or
+    // it is mapped to an EPS bearer.
     let mut descriptions = own.descriptions;
-    if qfi != five_qi || default_rates.is_some() {
+    if qfi != five_qi || default_rates.is_some() || mapped_eps_bearer_id.is_some() {
+        let mut params = crate::qos_flow::description_params(five_qi, default_rates);
+        params.extend(mapped_eps_bearer_id.map(crate::qos_flow::ebi_param));
         let desc = QosFlowDescription {
             identifier: qfi & 0x3F,
             code: qos_flow_description_code::CREATE_NEW_QOS_FLOW_DESCRIPTION,
             e_bit: true,
-            params: crate::qos_flow::description_params(five_qi, default_rates),
+            params,
         };
         descriptions.insert(0, desc);
     }
@@ -2556,26 +2573,19 @@ pub fn build_establishment_accept_with(
         }
     }
 
-    // Mapped EPS bearer contexts (IEI 0x75, TLV-E), TS 24.501 §9.11.4.8 — #117.
-    //
-    // This is the LIVE accept path, and it is the one that matters: the three
-    // `gsm_build` builders the issue names have no production caller (they belong
-    // to the `SmfSess`-based model #223 is about), so emitting the IE only there
-    // would have been a correct encoder no UE would ever receive. Both paths call
-    // the same `encode_mapped_eps_bearer_context`, so they cannot drift.
-    if let Some(ebi) = mapped_eps_bearer_id {
-        let mapped = crate::gsm_build::encode_mapped_eps_bearer_context(ebi, five_qi);
-        msg.push(crate::gsm_build::IEI_MAPPED_EPS_BEARER_CONTEXTS);
-        msg.extend_from_slice(&(mapped.len() as u16).to_be_bytes());
-        msg.extend_from_slice(&mapped);
-    }
-
     // DNN (IEI 0x25)
     let dnn_labels = encode_dnn_labels(dnn);
     msg.push(0x25);
     msg.push(dnn_labels.len() as u8);
     msg.extend_from_slice(&dnn_labels);
     msg
+}
+
+/// The Mapped EPS bearer contexts IE (IEI 0x75, TLV-E, TS 24.501 §9.11.4.8).
+fn push_mapped_eps_bearer_contexts(msg: &mut Vec<u8>, contents: &[u8]) {
+    msg.push(crate::gsm_build::IEI_MAPPED_EPS_BEARER_CONTEXTS);
+    msg.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    msg.extend_from_slice(contents);
 }
 
 /// Encode a DNN into the labelled-name form used on the wire: each dot-separated
@@ -2808,6 +2818,8 @@ pub struct ModifiedFlowQos {
     pub five_qi: u8,
     /// Present for a GBR 5QI.
     pub gbr: Option<crate::qos_flow::FlowRates>,
+    /// The EPS bearer it is mapped to.
+    pub ebi: Option<u8>,
 }
 
 /// Build the PDU SESSION MODIFICATION COMMAND of a NETWORK-requested modification
@@ -2850,12 +2862,23 @@ pub fn build_modification_command_for_flow(
     flow: Option<ModifiedFlowQos>,
 ) -> Vec<u8> {
     let own = Default::default();
-    build_modification_command_with(psi, pti, ambr_dl_bps, ambr_ul_bps, None, qfi, flow, own)
+    build_modification_command_with(
+        psi,
+        pti,
+        ambr_dl_bps,
+        ambr_ul_bps,
+        None,
+        qfi,
+        flow,
+        &[],
+        own,
+    )
 }
 
 /// [`build_modification_command_for_flow`] with the changes `own` to the QoS rules and flow
 /// descriptions of the flows besides the default one (#2665), and with the Always-on PDU
-/// session indication (#2664).
+/// session indication (#2664) and the contents of the Mapped EPS bearer contexts IE (#3483),
+/// which is left out when they are empty.
 #[allow(clippy::too_many_arguments)]
 pub fn build_modification_command_with(
     psi: u8,
@@ -2865,6 +2888,7 @@ pub fn build_modification_command_with(
     always_on: Option<always_on::Indication>,
     qfi: u8,
     flow: Option<ModifiedFlowQos>,
+    mapped_eps: &[u8],
     own: crate::qos_flow::AuthorizedQos,
 ) -> Vec<u8> {
     use crate::gsm_build::{
@@ -2880,13 +2904,18 @@ pub fn build_modification_command_with(
         msg.extend_from_slice(&(rules.len() as u16).to_be_bytes());
         msg.extend_from_slice(&rules);
     }
+    if !mapped_eps.is_empty() {
+        push_mapped_eps_bearer_contexts(&mut msg, mapped_eps);
+    }
     let mut descriptions = own.descriptions;
     if let Some(flow) = flow {
+        let mut params = crate::qos_flow::description_params(flow.five_qi, flow.gbr);
+        params.extend(flow.ebi.map(crate::qos_flow::ebi_param));
         let default = QosFlowDescription {
             identifier: qfi,
             code: qos_flow_description_code::CREATE_NEW_QOS_FLOW_DESCRIPTION,
             e_bit: true,
-            params: crate::qos_flow::description_params(flow.five_qi, flow.gbr),
+            params,
         };
         descriptions.insert(0, default);
     }
@@ -3201,9 +3230,13 @@ mod tests {
         let with = build(Some(6));
         assert_eq!(
             with.len(),
-            without.len() + 10,
-            "the IE is IEI + 2-octet length + a 7-octet context"
+            without.len() + 10 + 12,
+            "IEI + 2-octet length + a 7-octet context, and the same around the 9 octets of the \
+             default flow's description, which names the EPS bearer (#3483)"
         );
+        let described = [0x79, 0, 9, 9, 0x20, 0x42, 1, 1, 9, 7, 1, 6 << 4];
+        let describes = |m: &[u8]| m.windows(12).any(|w| w == described);
+        assert!(describes(&with) && !describes(&without));
 
         // Locate and decode it: IEI, two-octet length, then the context.
         let at = with
