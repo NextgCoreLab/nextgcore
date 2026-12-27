@@ -4738,15 +4738,7 @@ pub async fn handle_sm_policy_update_notify(
             let changed = ctx.read().ok().and_then(|context| {
                 context.sess_modify(sess.id, |latest| {
                     let before = crate::bsf_bindings::UeAddresses::of(latest);
-                    // A released address the session has replaced already is not its own.
-                    let held = latest.ipv4addr_string.as_deref();
-                    if text("relIpv4Address").is_some_and(|ip| held == Some(ip)) {
-                        latest.clear_ipv4addr();
-                    }
-                    let held = latest.ipv6prefix_string.as_deref();
-                    if text("relIpv6AddressPrefix").is_some_and(|p| held == Some(p)) {
-                        latest.clear_ipv6prefix();
-                    }
+                    latest.addresses_released(text("relIpv4Address"), text("relIpv6AddressPrefix"));
                     if let Some(ip) = text("ipv4Address") {
                         latest.set_ipv4addr(ip);
                     }
