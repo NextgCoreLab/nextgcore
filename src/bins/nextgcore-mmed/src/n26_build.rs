@@ -500,12 +500,28 @@ pub struct TransferredPdnConnection {
     pub pgw_s5c_ipv4: Option<[u8; 4]>,
     /// The UE's IPv4 address, when the PDN connection has one.
     pub ue_ipv4: Option<[u8; 4]>,
+    /// The UE's IPv6 address, when the PDN connection has one (#3542).
+    pub ue_ipv6: Option<[u8; 16]>,
     /// APN-AMBR uplink, bits per second.
     pub ambr_uplink: u64,
     /// APN-AMBR downlink, bits per second.
     pub ambr_downlink: u64,
     /// Every bearer of this PDN connection, with its QoS.
     pub bearers: Vec<TransferredBearer>,
+}
+
+impl TransferredPdnConnection {
+    /// The PDN type, which the addresses tell (Table 7.3.6-2: one that is not assigned is not
+    /// included). `None` without an address.
+    pub fn pdn_type(&self) -> Option<crate::esm_build::PdnType> {
+        use crate::esm_build::PdnType;
+        match (self.ue_ipv4, self.ue_ipv6) {
+            (Some(_), None) => Some(PdnType::Ipv4),
+            (None, Some(_)) => Some(PdnType::Ipv6),
+            (Some(_), Some(_)) => Some(PdnType::Ipv4v6),
+            (None, None) => None,
+        }
+    }
 }
 
 /// One transferred EPS bearer context (TS 29.274 Table 7.3.6-3).
@@ -584,6 +600,7 @@ pub fn transferred_pdn_connection(
         pgw_s5c_teid: pgw.teid,
         pgw_s5c_ipv4: pgw.ipv4_addr,
         ue_ipv4: pdn.ipv4_address(),
+        ue_ipv6: pdn.ipv6_address(),
         ambr_uplink: u64::from(ambr.uplink) * 1000,
         ambr_downlink: u64::from(ambr.downlink) * 1000,
         bearers,

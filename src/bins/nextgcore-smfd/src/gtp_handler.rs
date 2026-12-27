@@ -2037,6 +2037,13 @@ fn session_for_teid(teid: Option<u32>) -> Option<crate::context::SmfSess> {
         .and_then(|ctx| ctx.sess_find_by_teid(teid))
 }
 
+/// The tunnel for the router's packets of a session. One that came from 5GS has it in its
+/// binding (#3542).
+fn router_of(sess: &crate::context::SmfSess) -> Option<crate::cp_tunnel::Ends> {
+    let binding = || crate::lookup_policy_binding(sess.sm_context_ref.as_deref()?)?.router;
+    sess.router.or_else(binding)
+}
+
 /// The header TEID rendered for a log line, without inventing a value for its absence.
 fn teid_label(teid: Option<u32>) -> String {
     match teid {
@@ -2211,7 +2218,7 @@ async fn delete_session(
     record_eps_release(&mut sess, &req);
 
     // #3700: with an SM context, as after a move from 5GS, that goes too, and with it the policy
-    // association and the registration at the UDM. It is taken before the
+    // association, the registration at the UDM and the router's tunnel. It is taken before the
     // SGW-C has its answer; the rest can take longer.
     let sm_context = (sess.sm_context_ref.clone())
         .filter(|reference| crate::lookup_policy_binding(reference).is_some());
@@ -2449,7 +2456,9 @@ async fn modify_bearer(
                         .await;
                         return;
                     }
-                    if let (Some(ends), Some(tunnel)) = (sess.router, crate::cp_tunnel::global()) {
+                    if let (Some(ends), Some(tunnel)) =
+                        (router_of(&sess), crate::cp_tunnel::global())
+                    {
                         // #3542
                         tunnel.advertise(ends.smf_teid).await;
                     }

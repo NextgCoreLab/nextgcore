@@ -7658,9 +7658,8 @@ async fn establish_sm_context(
     //
     // #2741: none for a session with a GBR default QoS flow, which cannot move to EPS
     // (TS 23.501 §5.7.2.7 NOTE 3).
-    let stays_in_5gs = up_security::integrity_required(up_security) || session_qos.default_rates.is_some()
-        // #2668: the S5/S8 side of this SMF has IPv4 alone.
-        || ue.v6.is_some()
+    let stays_in_5gs = up_security::integrity_required(up_security)
+        || session_qos.default_rates.is_some()
         || ethernet.is_some();
     let mapped_eps_bearer_id = match stays_in_5gs {
         true => None,

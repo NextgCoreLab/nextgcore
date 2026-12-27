@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::context::{PduSessionType, PolicyBinding, SmfBearer, SmfSess};
 use crate::gtp_build::gtp2_f_teid_interface::{S5_S8_PGW_GTP_C, S5_S8_PGW_GTP_U};
+use crate::gtp_build::with_ue_interface_id;
 use crate::{eps_bearer, eps_tft, eps_to_5gs, gsm_build, n2_transfer, up_security};
 
 /// PDN types without an IP address (TS 29.274 Table 8.34-1).
@@ -140,9 +141,19 @@ pub(crate) fn pdn_connection(
 
     let mut pdn = Gtp2PdnConnectionIe::new();
     pdn.add_ie(Gtp2ApnIe::from_string(&full_apn(binding)).to_ie(0));
-    if let (None, Some(ue)) = (pdn_type, sess.ipv4_addr) {
-        let ie = Gtp2Ie::from_slice(Gtp2IeType::IpAddress as u8, 0, &ue.octets());
-        pdn.add_ie(ie);
+    if pdn_type.is_none() {
+        let mut address = |instance, octets: &[u8]| {
+            let ie = Gtp2Ie::from_slice(Gtp2IeType::IpAddress as u8, instance, octets);
+            pdn.add_ie(ie);
+        };
+        let ue = sess.address();
+        if let Some(v4) = ue.v4 {
+            address(0, &v4.octets());
+        }
+        // #3542
+        if let Some(prefix) = ue.v6 {
+            address(1, &with_ue_interface_id(prefix).octets());
+        }
     }
     pdn.add_ie(Gtp2EbiIe::new(default_ebi).to_ie(0));
     // The TEID by which the SGW's Modify Bearer Request finds the session.
