@@ -231,6 +231,8 @@ pub mod f_teid_interface {
     pub const S1U_SGW_GTP_U: u8 = 1;
     /// S5/S8 PGW GTP-U interface (TS 29.274 §8.22 value 5).
     pub const S5_S8_PGW_GTP_U: u8 = 5;
+    /// S5/S8 PGW GTP-C interface (TS 29.274 §8.22 value 7).
+    pub const S5_S8_PGW_GTP_C: u8 = 7;
     /// eNodeB/gNodeB GTP-U interface for DL data forwarding.
     ///
     /// #48: this constant said **4**, which TS 29.274 §8.22 defines as "S5/S8 SGW
@@ -300,14 +302,16 @@ fn sender_fteid(mme_ue: &MmeUe, local: std::net::SocketAddr) -> S11BuildResult<G
     }
 }
 
-/// The Bearer QoS IE for a bearer's subscribed QoS (TS 29.274 §8.15).
+/// The Bearer QoS IE for a bearer's subscribed QoS (TS 29.274 §8.15). The context has its rates
+/// in bit/s, the IE in kbit/s, rounded up (#3703).
 pub(crate) fn bearer_qos(bearer: &MmeBearer) -> Gtp2BearerQosIe {
+    let kbps = |bps: u64| bps.div_ceil(1000);
     let mut qos = Gtp2BearerQosIe::new(
         bearer.qos.qci,
-        bearer.qos.mbr.uplink,
-        bearer.qos.mbr.downlink,
-        bearer.qos.gbr.uplink,
-        bearer.qos.gbr.downlink,
+        kbps(bearer.qos.mbr.uplink),
+        kbps(bearer.qos.mbr.downlink),
+        kbps(bearer.qos.gbr.uplink),
+        kbps(bearer.qos.gbr.downlink),
     );
     qos.pl = bearer.qos.arp.priority_level;
     // The context stores the GTP spelling (TS 29.274 §8.15: PCI/PVI 1 =
@@ -339,8 +343,8 @@ fn enb_s1u_fteid(bearer: &MmeBearer, interface_type: u8) -> Option<Gtp2FTeidIe> 
     fteid_of(interface_type, bearer.enb_s1u_teid, &bearer.enb_s1u_ip)
 }
 
-/// An F-TEID from an explicit TEID and context address, for the data-forwarding
-/// endpoints (which are NOT the bearer's serving S1-U endpoint).
+/// An F-TEID from a TEID and context address that another node gave (the data-forwarding
+/// endpoints, a PGW's), or `None` when it gave none.
 fn forwarding_fteid(
     interface_type: u8,
     teid: u32,
@@ -353,16 +357,22 @@ fn forwarding_fteid(
 }
 
 /// Build Create Session Request (TS 29.274 §7.2.1)
+///
+/// [`GtpCreateAction::TrackingAreaUpdate`] is a PDN connection that exists already and moves to
+/// this Serving GW (#3703, TS 23.401 §5.3.3.1 step 8): the Operation Indication has the Serving
+/// GW tell the PDN GW at once, whose F-TEIDs go with it, and the PAA is the UE's address. It fails
+/// without the PDN GW's F-TEIDs: no other PDN GW has the connection.
 pub fn build_create_session_request(
     sess: &MmeSess,
     mme_ue: &MmeUe,
     sgw_ue: &SgwUe,
-    _create_action: GtpCreateAction,
+    create_action: GtpCreateAction,
     sequence_number: u32,
     bearers: &[&MmeBearer],
     local_s11_addr: std::net::SocketAddr,
 ) -> S11BuildResult<Gtp2Message> {
     log::debug!("Build Create Session Request for APN={}", sess.apn);
+    let moved = create_action == GtpCreateAction::TrackingAreaUpdate;
     let mut msg = new_message(
         message_type::CREATE_SESSION_REQUEST,
         sgw_ue.sgw_s11_teid,
@@ -404,6 +414,17 @@ pub fn build_create_session_request(
     // Sender F-TEID for Control Plane (M)
     msg.add_ie(sender_fteid(mme_ue, local_s11_addr)?.to_ie(0));
 
+    // PGW S5/S8 F-TEID for Control Plane (C) and Linked EPS Bearer ID (C, for a TAU)
+    if moved {
+        let interface = f_teid_interface::S5_S8_PGW_GTP_C;
+        let pgw = forwarding_fteid(interface, sess.pgw_s5c_teid, &sess.pgw_s5c_ip)
+            .ok_or_else(|| missing("the PGW's S5/S8 F-TEID for Control Plane"))?;
+        msg.add_ie(pgw.to_ie(1));
+        let named = sess.linked_ebi.or(bearers.first().map(|b| b.ebi));
+        let linked_ebi = named.ok_or_else(|| missing("a default bearer"))?;
+        msg.add_ie(Gtp2Ie::from_slice(Gtp2IeType::Ebi as u8, 0, &[linked_ebi]));
+    }
+
     // APN (M)
     msg.add_ie(typed_ie(|buf| {
         Gtp2ApnIe::from_string(&sess.apn).encode(buf, 0)
@@ -431,6 +452,7 @@ pub fn build_create_session_request(
     // which the PGW gives one IP version. This MME hands no UE over to an SGSN.
     let indication = Gtp2IndicationIe {
         crsi: true,
+        oi: moved,
         daf: sess.ue_request_pdn_type == crate::esm_build::PdnType::Ipv4v6,
         ..Default::default()
     };
@@ -450,7 +472,12 @@ pub fn build_create_session_request(
     // attach. No static address is held, so this requests DYNAMIC allocation:
     // the address octets are zero and the PGW allocates (TS 23.401 §5.3.2.1
     // step 12). Without it a conformant PGW rejects with cause 109 (#479).
-    msg.add_ie(create_session_paa(gtp_pdn_type).to_ie(0));
+    let paa = if moved {
+        paa_of(&sess.paa, gtp_pdn_type)
+    } else {
+        create_session_paa(gtp_pdn_type)
+    };
+    msg.add_ie(paa.to_ie(0));
 
     // APN-AMBR (C)
     msg.add_ie(typed_ie(|buf| {
@@ -468,6 +495,13 @@ pub fn build_create_session_request(
         let mut bc = Gtp2BearerContextIe::new();
         bc.set_ebi(bearer.ebi);
         bc.set_bearer_qos(&bearer_qos(bearer));
+        if moved {
+            // S5/S8-U PGW F-TEID (C, Table 7.2.1-2)
+            let interface = f_teid_interface::S5_S8_PGW_GTP_U;
+            let pgw_u = forwarding_fteid(interface, bearer.pgw_s5u_teid, &bearer.pgw_s5u_ip)
+                .ok_or_else(|| missing("the PGW's S5/S8 F-TEID for User Plane of a bearer"))?;
+            bc.set_fteid(3, &pgw_u);
+        }
         msg.add_bearer_context(0, &bc);
         created += 1;
     }
@@ -481,6 +515,20 @@ pub fn build_create_session_request(
     }
 
     Ok(msg)
+}
+
+fn missing(what: &str) -> S11BuildError {
+    S11BuildError::MissingRequiredField(format!("a PDN connection that moves needs {what}"))
+}
+
+/// The PAA with the address the UE has already.
+fn paa_of(paa: &crate::context::Paa, gtp_pdn_type: u8) -> Gtp2PaaIe {
+    match gtp_pdn_type {
+        1 => Gtp2PaaIe::ipv4(paa.addr),
+        2 => Gtp2PaaIe::ipv6(64, paa.addr6),
+        3 => Gtp2PaaIe::ipv4v6(paa.addr, 64, paa.addr6),
+        other => create_session_paa(other),
+    }
 }
 
 /// The GTPv2 PDN Type (TS 29.274 §8.34 / Table 8.14-1) for an ESM PDN type
@@ -1120,6 +1168,28 @@ mod tests {
         }
     }
 
+    /// #3703, TS 29.274 §8.15: the rates of the IE are in kbit/s, five octets each and rounded
+    /// up. The context has bit/s.
+    #[test]
+    fn the_rates_of_the_bearer_qos_are_in_kbit_s_3703() {
+        let mut bearer = crate::context::MmeBearer::default();
+        bearer.qos.qci = 1;
+        bearer.qos.mbr.uplink = 256_000;
+        bearer.qos.mbr.downlink = 10_000_000_000;
+        bearer.qos.gbr.uplink = 64_001;
+        bearer.qos.gbr.downlink = 0;
+        let ie = super::typed_ie(|buf| super::bearer_qos(&bearer).encode(buf, 0)).unwrap();
+        assert_eq!(ie.value[1], 1, "QCI");
+        assert_eq!(ie.value[2..7], [0, 0, 0, 1, 0], "MBR uplink: 256");
+        assert_eq!(
+            ie.value[7..12],
+            [0, 0, 0x98, 0x96, 0x80],
+            "MBR downlink: 10 000 000"
+        );
+        assert_eq!(ie.value[12..17], [0, 0, 0, 0, 65], "GBR uplink: rounded up");
+        assert_eq!(ie.value[17..22], [0; 5], "GBR downlink: none");
+    }
+
     /// #1186 review, TS 29.274 §8.16: the Bearer Resource Command's Flow QoS is
     /// QCI then the four rates (21 octets), with no ARP octet.
     #[test]
@@ -1283,6 +1353,48 @@ mod tests {
             .get_ie(Gtp2IeType::Indication as u8, 0)
             .expect("the Indication IE must be present");
         assert!(Gtp2IndicationIe::decode(&indication.value).unwrap().crsi);
+    }
+
+    /// #3703: only a UE from 5GS brings a PDN GW. The request of an attach or of another PDN
+    /// connection names none and does not ask the Serving GW to modify one.
+    #[test]
+    fn a_new_pdn_connection_names_no_pdn_gw_3703() {
+        let mme_ue = MmeUe {
+            imsi_len: 1,
+            ..Default::default()
+        };
+        let sess = MmeSess {
+            apn: "internet".to_string(),
+            linked_ebi: Some(5),
+            pgw_s5c_teid: 0x3703,
+            ..Default::default()
+        };
+        let bearer = MmeBearer {
+            ebi: 5,
+            pgw_s5u_teid: 0x3705,
+            ..Default::default()
+        };
+        for action in [
+            GtpCreateAction::AttachRequest,
+            GtpCreateAction::UplinkNasTransport,
+        ] {
+            let msg = build_create_session_request(
+                &sess,
+                &mme_ue,
+                &SgwUe::default(),
+                action,
+                1,
+                &[&bearer],
+                "127.0.0.1:2123".parse().unwrap(),
+            )
+            .expect("build");
+            let ie = msg.get_ie(Gtp2IeType::Indication as u8, 0).unwrap();
+            assert!(!Gtp2IndicationIe::decode(&ie.value).unwrap().oi);
+            assert!(msg.get_ie(Gtp2IeType::FTeid as u8, 1).is_none());
+            assert!(msg.get_ie(Gtp2IeType::Ebi as u8, 0).is_none());
+            let bearer = msg.bearer_context(0).unwrap().unwrap();
+            assert!(bearer.fteid(3).unwrap().is_none());
+        }
     }
 
     /// #3542, TS 29.274 Table 7.2.1-1: the Dual Address Bearer Flag goes with PDN type IPv4v6,

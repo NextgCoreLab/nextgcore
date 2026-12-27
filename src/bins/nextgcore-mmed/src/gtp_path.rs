@@ -124,12 +124,13 @@ impl Drop for S11TestRoute {
 
 #[cfg(test)]
 fn test_route(ctx: Option<&MmeContext>) -> Option<(&'static GtpcServer, SocketAddr)> {
-    if let Some(ctx) = ctx {
-        if !std::ptr::eq(ctx, crate::context::mme_self()) {
-            return None;
-        }
-    }
-    *S11_TEST_ROUTE.lock().unwrap_or_else(|e| e.into_inner())
+    let route = *S11_TEST_ROUTE.lock().unwrap_or_else(|e| e.into_inner());
+    // A context of a test's own has the route when it names its Serving GW.
+    route.filter(|(_, peer)| {
+        ctx.is_none_or(|ctx| {
+            std::ptr::eq(ctx, crate::context::mme_self()) || ctx.sgwc_list.first() == Some(peer)
+        })
+    })
 }
 
 /// What a sent Create Session Request was for, so its response can continue the
@@ -183,6 +184,16 @@ fn record_pending_create(seq: u32, pending: PendingCreate) {
 /// procedure, which is why the caller treats them the same way.
 pub fn take_pending_create(seq: u32) -> Option<PendingCreate> {
     pending_creates().lock().ok()?.remove(&seq)
+}
+
+/// [`take_pending_create`] for the Create Session Request of a UE that came from 5GS (#3703);
+/// the record of another procedure stays.
+pub fn take_pending_move(seq: u32) -> Option<PendingCreate> {
+    let mut map = pending_creates().lock().ok()?;
+    let moved = map
+        .get(&seq)
+        .is_some_and(|p| p.create_action == GtpCreateAction::TrackingAreaUpdate);
+    moved.then(|| map.remove(&seq)).flatten()
 }
 
 /// Serialises every test that installs the process-wide S11 server, touches the MME
@@ -383,6 +394,7 @@ impl GtpcServer {
                 .spawn(move || {
                     while inner.running.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(20));
+                        crate::moved_ue::expire(crate::context::mme_self(), Instant::now());
                         let poll = {
                             let mut xact = match inner.xact.lock() {
                                 Ok(x) => x,
@@ -451,6 +463,12 @@ impl GtpcServer {
                                 == s11_build::message_type::CHANGE_NOTIFICATION_REQUEST
                             {
                                 take_pending_change_notification(xact.sequence_number);
+                            }
+                            // #3703: a UE from 5GS does not wait for a Serving GW
+                            // that does not answer.
+                            if let Some(pending) = take_pending_move(xact.sequence_number) {
+                                let ctx = crate::context::mme_self();
+                                crate::moved_ue::answered(ctx, pending.sess_id, None);
                             }
                             // #1103: a detach (or a re-attach's Create Session)
                             // does not wait on a Serving GW that does not answer:
@@ -551,7 +569,7 @@ impl GtpcServer {
     /// Exposed for the N26 endpoint (#347), which must advertise the **same** value: §18
     /// makes the counter a property of the *node*, so two interfaces reporting different
     /// numbers would tell a peer the MME had restarted when it had not. That is not
-    /// hypothetical — [`advance_persistent_restart_counter`] INCREMENTS and persists, so
+    /// hypothetical — `advance_persistent_restart_counter` INCREMENTS and persists, so
     /// having N26 call it again at startup would produce exactly that disagreement.
     pub fn restart_counter(&self) -> u8 {
         self.inner.restart_counter
@@ -1130,11 +1148,9 @@ pub fn send_create_session_request(
     )
     .map_err(|e| GtpPathError::BuildError(e.to_string()))?;
     let xact_id = ctx.next_pool_id();
-    send_to_sgwc(ctx, &msg, xact_id)?;
-
-    // #329: record what this request was for BEFORE returning, so the response path
-    // can continue the procedure. Recorded after the send succeeds: a request that
-    // never left would leave a record no response can ever consume.
+    // #329: what this request is for, so the response path can continue the procedure.
+    // Recorded before the send, since the response can come at once (#359), and taken back
+    // when the request does not go out.
     record_pending_create(
         seq,
         PendingCreate {
@@ -1143,6 +1159,10 @@ pub fn send_create_session_request(
             sess_id,
         },
     );
+    if let Err(e) = send_to_sgwc(ctx, &msg, xact_id) {
+        take_pending_create(seq);
+        return Err(e);
+    }
 
     Ok(GtpXactData {
         xact_id,
@@ -1288,7 +1308,7 @@ pub fn send_delete_all_sessions(
 /// A UE-initiated detach (#1103, TS 23.401 §5.3.8.2.1 step 2): a Delete Session
 /// Request, Operation Indication set, for every PDN connection of
 /// `pending.mme_ue_id`, each recorded so that its response or its N3
-/// exhaustion reaches [`crate::nas_dispatch::on_detach_delete_answered`].
+/// exhaustion reaches `crate::nas_dispatch::on_detach_delete_answered`.
 /// Returns how many went out: with none in flight the caller completes the
 /// detach itself.
 pub fn send_delete_all_sessions_for_detach(ctx: &MmeContext, pending: PendingDetach) -> usize {
@@ -1319,6 +1339,9 @@ fn delete_all_sessions(
     pending: Option<&PendingDelete>,
 ) -> GtpPathResult<Vec<GtpXactData>> {
     log::debug!("Sending Delete All Sessions");
+
+    // #3703: a PDN connection that the Serving GW has not answered for is deleted then.
+    crate::moved_ue::stop(ctx, mme_ue_id);
 
     let mme_ue = ctx
         .mme_ue_find_by_id(mme_ue_id)
@@ -1373,6 +1396,45 @@ pub fn send_delete_all_sessions_for_replaced(
     )
 }
 
+/// Delete a PDN connection that no session here stands for (#3703): the Serving GW has it under
+/// `sgw_s11_teid`, with the default bearer `linked_ebi`. Operation Indication is set, so the PDN
+/// GW ends it too. A new PDN connection of `imsi` waits for it, as for a replaced context's.
+pub fn delete_unowned_session(
+    ctx: &MmeContext,
+    imsi: &str,
+    sgw_s11_teid: u32,
+    linked_ebi: u8,
+) -> GtpPathResult<()> {
+    let sgw_ue = crate::context::SgwUe {
+        sgw_s11_teid,
+        ..Default::default()
+    };
+    let seq = sequence()?;
+    let msg = s11_build::build_delete_session_request(
+        &Default::default(),
+        &Default::default(),
+        &sgw_ue,
+        linked_ebi,
+        GtpDeleteAction::NoAction,
+        seq,
+    )
+    .map_err(|e| GtpPathError::BuildError(e.to_string()))?;
+    let pending = PendingDelete::Replaced {
+        imsi: imsi.to_string(),
+    };
+    if let Ok(mut book) = delete_book().lock() {
+        book.pending.insert(seq, pending);
+    }
+    if let Err(e) = send_to_sgwc(ctx, &msg, ctx.next_pool_id()) {
+        if let Ok(mut book) = delete_book().lock() {
+            book.pending.remove(&seq);
+        }
+        return Err(e);
+    }
+    DELETE_SESSION_REQUESTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 /// A UE-initiated detach waiting for its Delete Session Responses before the
 /// DETACH ACCEPT (unless switching off) and the S1 release (#1103, TS 23.401
 /// §5.3.8.2.1 steps 2-8).
@@ -1416,6 +1478,17 @@ struct DeleteBook {
     deferred: HashMap<String, Vec<DeferredCreate>>,
 }
 
+impl DeleteBook {
+    /// Whether a PDN connection of a replaced context of `imsi` is still to be deleted, or can
+    /// still come up and be deleted then (#3703).
+    fn outstanding_for(&self, imsi: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, PendingDelete::Replaced { imsi: i } if i == imsi))
+            || crate::moved_ue::late_answer_to_come(imsi)
+    }
+}
+
 static DELETE_BOOK: OnceLock<Mutex<DeleteBook>> = OnceLock::new();
 
 fn delete_book() -> &'static Mutex<DeleteBook> {
@@ -1425,32 +1498,33 @@ fn delete_book() -> &'static Mutex<DeleteBook> {
 /// The Delete Session Request at `seq` was answered or exhausted its
 /// retransmissions: continue whatever waited on it.
 pub fn on_delete_session_settled(ctx: &MmeContext, seq: u32) {
-    let (settled, creates) = {
+    let settled = {
         let Ok(mut book) = delete_book().lock() else {
             return;
         };
-        let Some(settled) = book.pending.remove(&seq) else {
+        book.pending.remove(&seq)
+    };
+    match settled {
+        Some(PendingDelete::Detach(pending)) => {
+            crate::nas_dispatch::on_detach_delete_answered(ctx, pending);
+        }
+        Some(PendingDelete::Replaced { imsi }) => send_deferred_creates(ctx, &imsi),
+        None => {}
+    }
+}
+
+/// Send the Create Session Requests held for `imsi`, unless one of the deletions they wait for
+/// is still outstanding.
+pub fn send_deferred_creates(ctx: &MmeContext, imsi: &str) {
+    let creates = {
+        let Ok(mut book) = delete_book().lock() else {
             return;
         };
-        let creates = match &settled {
-            PendingDelete::Replaced { imsi } => {
-                let outstanding = book
-                    .pending
-                    .values()
-                    .any(|p| matches!(p, PendingDelete::Replaced { imsi: i } if i == imsi));
-                if outstanding {
-                    Vec::new()
-                } else {
-                    book.deferred.remove(imsi).unwrap_or_default()
-                }
-            }
-            PendingDelete::Detach(_) => Vec::new(),
-        };
-        (settled, creates)
+        if book.outstanding_for(imsi) {
+            return;
+        }
+        book.deferred.remove(imsi).unwrap_or_default()
     };
-    if let PendingDelete::Detach(pending) = settled {
-        crate::nas_dispatch::on_detach_delete_answered(ctx, pending);
-    }
     for create in creates {
         match send_create_session_request(ctx, create.enb_ue_id, create.sess_id, create.action) {
             Ok(_) => log::info!(
@@ -1484,10 +1558,7 @@ pub fn defer_create_while_replaced(
     let Ok(mut book) = delete_book().lock() else {
         return false;
     };
-    let outstanding = book
-        .pending
-        .values()
-        .any(|p| matches!(p, PendingDelete::Replaced { imsi: i } if i == imsi));
+    let outstanding = book.outstanding_for(imsi);
     if outstanding {
         book.deferred
             .entry(imsi.to_string())
@@ -1529,6 +1600,7 @@ pub(crate) fn creates_held_for_test(imsi: &str) -> usize {
 /// context's deletions. Called when the context is removed
 /// (`MmeContext::mme_ue_remove`).
 pub fn forget_ue(mme_ue_id: u64) {
+    crate::moved_ue::forget(mme_ue_id);
     if let Ok(mut book) = delete_book().lock() {
         book.pending
             .retain(|_, p| !matches!(p, PendingDelete::Detach(d) if d.mme_ue_id == mme_ue_id));
@@ -2584,7 +2656,7 @@ pub(crate) fn bearers_of_ue(ctx: &MmeContext, mme_ue_id: u64) -> Vec<crate::cont
 /// falling back to a literal: TS 29.274 Table 7.2.9.1-1 makes the Linked EPS Bearer
 /// ID mandatory and naming the wrong one tears down the wrong PDN connection.
 fn default_bearer_ebi(ctx: &MmeContext, sess: &crate::context::MmeSess) -> Option<u8> {
-    bearers_of_session(ctx, sess).first().map(|b| b.ebi)
+    ctx.default_ebi(sess)
 }
 
 const GTP_CMD_XACT_ID_FLAG: u64 = 0x8000_0000_0000_0000;

@@ -3597,6 +3597,7 @@ dependencies = [
  "nextgcore-gtp",
  "nextgcore-ipfw",
  "nextgcore-metrics",
+ "nextgcore-mmed",
  "nextgcore-nas",
  "nextgcore-ngap-gen",
  "nextgcore-pcfd",

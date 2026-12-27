@@ -21,8 +21,8 @@ session, and the SMF its SM context, for good.
   not deregister at the UDM, and keeps the EPS bearer identity if the AMF gave it to the new session. A
   session that is still being created is waited for, for at most 15 s. This holds for every release
   that the network starts.
-- **An AMF that has dropped the UE.** RELEASED and the return of the identity are sent once, with at most
-  5 s each, whatever the answer.
+- **An AMF that has dropped the UE.** RELEASED and the return of the identity are sent once,
+  whatever the answer. Each has at most 2 s to connect and 3 s for the answer.
 
 ## Not here
 

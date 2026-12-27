@@ -35,7 +35,7 @@
 //! its T3485 / T3486 / T3495. A PTI is held for [`PTI_HOLD`] after it was answered,
 //! which covers the UE's five T3480 / T3481 expiries (TS 24.301 Table 10.3.2).
 //!
-//! Lock order: [`PENDING`] may be held while a context pool lock is taken (the
+//! Lock order: `PENDING` may be held while a context pool lock is taken (the
 //! Command is sent under it, so its triggered message cannot be matched before
 //! its record exists), never the reverse: nothing calls into this module with a
 //! pool lock held.

@@ -10,6 +10,7 @@ pub mod context;
 pub mod dedicated_bearer;
 pub mod event;
 pub mod gtp_path;
+mod moved_session;
 pub mod pfcp_path;
 pub mod pfcp_sm;
 pub mod s11_build;

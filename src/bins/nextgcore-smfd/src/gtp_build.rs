@@ -1175,32 +1175,43 @@ pub fn build_delete_session_response(
 
 /// Build Modify Bearer Response message
 /// Port of smf_s5c_build_modify_bearer_response
+///
+/// `bearers`: the Bearer Contexts modified, those of the request with what became of each
+/// (#3703).
 pub fn build_modify_bearer_response(
     sess: &SmfSess,
-    bearers: &[SmfBearer],
+    bearers: &[(u8, Gtp2Cause)],
     msisdn: Option<&[u8]>,
     sgw_relocation: bool,
 ) -> Vec<u8> {
+    let accepted = |(_, cause): &(u8, Gtp2Cause)| *cause == Gtp2Cause::RequestAccepted;
+    let cause = if bearers.iter().all(accepted) {
+        Gtp2Cause::RequestAccepted
+    } else if bearers.iter().any(accepted) {
+        Gtp2Cause::RequestAcceptedPartially
+    } else {
+        Gtp2Cause::ContextNotFound
+    };
     let mut builder = Gtp2MessageBuilder::new(gtp2_message_type::MODIFY_BEARER_RESPONSE)
         .teid(sess.sgw_s5c_teid)
-        .add_cause(Gtp2Cause::RequestAccepted);
+        .add_cause(cause);
 
     if sgw_relocation {
         // Add MSISDN if present
         if let Some(msisdn_data) = msisdn {
             builder = builder.add_msisdn(msisdn_data);
         }
-
-        // Bearer Contexts modified (instance 0). Cause is mandatory in each one
-        // (TS 29.274 Table 7.2.8-2), and was missing (#1113 audit).
-        for bearer in bearers {
-            let bc_builder = builder
-                .start_bearer_context(0)
-                .add_ebi(bearer.ebi)
-                .add_cause(Gtp2Cause::RequestAccepted)
-                .add_charging_id(sess.charging.id);
-            builder = bc_builder.end();
+    }
+    // Cause is mandatory in each one (TS 29.274 Table 7.2.8-2), and was missing (#1113 audit).
+    for (ebi, cause) in bearers {
+        let mut bc_builder = builder
+            .start_bearer_context(0)
+            .add_ebi(*ebi)
+            .add_cause(*cause);
+        if *cause == Gtp2Cause::RequestAccepted {
+            bc_builder = bc_builder.add_charging_id(sess.charging.id);
         }
+        builder = bc_builder.end();
     }
 
     builder.build()
@@ -1868,7 +1879,12 @@ mod tests {
     #[test]
     fn modify_bearer_response_bearer_context_carries_its_cause() {
         let (sess, bearer) = golden_session(gtp2_rat_type::EUTRAN);
-        let msg = build_modify_bearer_response(&sess, &[bearer], None, true);
+        let msg = build_modify_bearer_response(
+            &sess,
+            &[(bearer.ebi, Gtp2Cause::RequestAccepted)],
+            None,
+            true,
+        );
         #[rustfmt::skip]
         let expected: &[u8] = &[
             // Header: type 35; length 37; SGW S5-C TEID 3.

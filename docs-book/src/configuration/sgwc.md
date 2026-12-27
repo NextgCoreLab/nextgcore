@@ -62,6 +62,14 @@ From the clap `Args` struct in `src/bins/nextgcore-sgwcd/src/main.rs`:
 | `--no-color` | flag | off | Parsed but never read — currently has no effect. |
 | `-d, --daemon` | flag | off | Parsed but never read — currently has no effect. |
 
+## A UE from 5GS
+
+A PDN connection of a UE that comes from 5GS exists at its PDN GW already (TS 23.401 §5.3.3.1, #3703). The MME says so with the Operation Indication of its Create Session Request.
+
+- The SGW-U gets the rules of all bearers first. Then the PDN GW gets a Modify Bearer Request with the tunnels of this SGW, at the address in the request of the MME. The MME gets its answer last.
+- A connection that fails on the way is deleted at the PDN GW too. A dedicated bearer that the PDN GW refuses is removed alone.
+- Update `sgwcd` before `mmed`.
+
 ## Behavior notes
 
 - **Sxa association** (TS 29.244 §6.2.6, #1001):

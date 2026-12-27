@@ -235,6 +235,8 @@ pub struct SgwcSess {
     pub requested_paa: Option<nextgcore_gtp::v2::Gtp2PaaIe>,
     /// The Dual Address Bearer Flag of the MME's Create Session Request (#3542), for S5/S8.
     pub dual_address_bearer: bool,
+    /// It was set up elsewhere and moved to this SGW-C (#3703): the MME named its PGW.
+    pub moved_here: bool,
     /// APN-AMBR uplink (bps, TS 29.274 Section 8.7)
     pub ambr_ul: u32,
     /// APN-AMBR downlink (bps)
@@ -278,6 +280,7 @@ impl SgwcSess {
             paa: Paa::default(),
             requested_paa: None,
             dual_address_bearer: false,
+            moved_here: false,
             ambr_ul: 0,
             ambr_dl: 0,
             bearer_ids: Vec::new(),
@@ -818,6 +821,15 @@ impl SgwcContext {
     /// which this tree does not implement, so one configured peer is the honest model.
     pub fn pgw_s5c_peer(&self) -> Option<std::net::SocketAddr> {
         self.pgw_s5c_peer.read().ok().and_then(|p| *p)
+    }
+
+    /// The PGW of `sess`: the configured one, or for a session that moved here (#3703) the one
+    /// that the MME named.
+    pub fn pgw_peer_of(&self, sess: &SgwcSess) -> Option<std::net::SocketAddr> {
+        if sess.moved_here {
+            return crate::moved_session::pgw_at(sess.pgw_addr, sess.pgw_addr6);
+        }
+        self.pgw_s5c_peer()
     }
 
     /// Set the advertised SGW-U GTP-U address

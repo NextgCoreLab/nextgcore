@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr};
 
 /// The S5/S8 address of the SMF in these tests.
-pub(super) const PGW_C: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)));
+pub(crate) const PGW_C: Option<IpAddr> = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)));
 
 /// A session with EPS bearer 6 on its default flow, and the TEID of its PGW-C F-TEID.
 fn seeded(supi: &str, psi: u8) -> (String, u32) {
@@ -51,7 +51,7 @@ fn json_of(resp: &SbiResponse) -> Value {
 }
 
 /// The octets of the `ueEpsPdnConnection` in an answer.
-pub(super) fn container(resp: &SbiResponse) -> Vec<u8> {
+pub(crate) fn container(resp: &SbiResponse) -> Vec<u8> {
     assert_eq!(resp.status, 200, "{:?}", resp.http.content);
     let body = json_of(resp);
     let encoded = body["ueEpsPdnConnection"].as_str().unwrap();

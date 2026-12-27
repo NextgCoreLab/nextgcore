@@ -645,6 +645,18 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
         return;
     }
 
+    // #3703: a session that moved here is not finished before its PGW knows of this SGW.
+    if let Some(sess) = ctx.sess_find_by_id(sess_id).filter(|s| s.moved_here) {
+        crate::moved_session::tell_pgw(&sess, (peer, seq, teid));
+        return;
+    }
+    log::debug!("SGW-U session {up_f_seid:#x} accepted for session {sess_id}");
+    answer_created(sess_id, (peer, seq, teid));
+}
+
+/// The user plane of `sess_id` is set up: answer the MME's Create Session Request.
+pub(crate) fn answer_created(sess_id: u64, (peer, seq, teid): (std::net::SocketAddr, u32, u32)) {
+    let ctx = sgwc_self();
     // Re-read: `handle_session_establishment_response` stored the SGW-U's SEID.
     let Some(sess) = ctx.sess_find_by_id(sess_id) else {
         log::error!("Session {sess_id} vanished before its Create Session Response");
@@ -678,7 +690,8 @@ fn establishment_response(sess_id: u64, continuation: S11Continuation, body: &[u
             Ok(()) => {
                 log::info!(
                     "Create Session Response to {peer} sent after the SGW-U accepted \
-                     (up_seid=0x{up_f_seid:x})"
+                     (up_seid=0x{:x})",
+                    sess.sgwu_sxa_seid
                 );
                 // #1283: a Create Bearer Request the PGW sent meanwhile goes on now.
                 crate::dedicated_bearer::on_session_established(&server, sess_id);

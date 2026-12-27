@@ -22,15 +22,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Wait for the releases, then for the policy deletions that they start: those count apart.
-async fn ends_settled() {
+pub(super) async fn ends_settled() {
     side_effects_settled().await;
     settle_sm_policy_deletes_for_test().await;
 }
 
 /// An AMF that records its requests.
-struct Amf {
-    server: nextgcore_sbi::server::SbiServer,
-    port: u16,
+pub(super) struct Amf {
+    pub(super) server: nextgcore_sbi::server::SbiServer,
+    pub(super) port: u16,
     posts: Posts,
     /// The EPS bearer identity it gives the next session.
     gives: Arc<AtomicU8>,
@@ -39,7 +39,7 @@ struct Amf {
 }
 
 impl Amf {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let posts: Posts = Default::default();
         let gives = Arc::new(AtomicU8::new(5));
         let answers = Arc::new(AtomicU16::new(204));
@@ -94,7 +94,7 @@ fn request(supi: &str, requested: u8, amf: u16, path: &str) -> SbiRequest {
 }
 
 /// A new session of the type `requested`, and the N1 message that accepts it.
-async fn establish(supi: &str, requested: u8, amf: u16) -> (String, Vec<u8>) {
+pub(super) async fn establish(supi: &str, requested: u8, amf: u16) -> (String, Vec<u8>) {
     let resp = handle_sm_context_create(&request(supi, requested, amf, "/status")).await;
     assert_eq!(resp.status, 201);
     ends_settled().await;
@@ -102,7 +102,7 @@ async fn establish(supi: &str, requested: u8, amf: u16) -> (String, Vec<u8>) {
     (reference, part(&resp, "n1SmMsg").unwrap().to_vec())
 }
 
-fn session_of(reference: &str) -> context::SmfSess {
+pub(super) fn session_of(reference: &str) -> context::SmfSess {
     let ctx = smf_self();
     let ctx = ctx.read().unwrap();
     ctx.sess_find_by_sm_context_ref(reference).unwrap()
@@ -250,6 +250,78 @@ async fn a_downlink_that_the_upf_does_not_take_is_not_accepted_3700() {
     amf.server.stop().await.ok();
 }
 
+/// Give the session of `reference` a dedicated bearer `ebi` with a TFT.
+pub(super) fn with_dedicated_bearer(reference: &str, ebi: u8) {
+    let ctx = smf_self();
+    let ctx = ctx.read().unwrap();
+    let sess = ctx.sess_find_by_sm_context_ref(reference).unwrap();
+    let bearer = ctx.bearer_add(sess.id).unwrap();
+    ctx.bearer_modify(bearer.id, |b| {
+        (b.ebi, b.qfi) = (ebi, ebi);
+        b.qos.index = 1;
+        b.qos.arp_priority_level = 2;
+        (b.qos.mbr_uplink, b.qos.mbr_downlink) = (128_000, 256_000);
+        (b.qos.gbr_uplink, b.qos.gbr_downlink) = (64_000, 96_000);
+    });
+    let mut filter = ctx.pf_add(bearer.id).unwrap();
+    filter.identifier = 1;
+    filter.flow_description = Some("permit out 17 from 192.0.2.1 5000 to assigned".into());
+    assert!(ctx.pf_update(&filter));
+}
+
+/// The Outer Header Creation of a FAR that sends to `teid` at `address`.
+pub(super) fn goes_to(body: &[u8], teid: u32, address: Ipv4Addr) -> bool {
+    let mut ie = vec![0, 84, 0, 10, 1, 0];
+    ie.extend(teid.to_be_bytes());
+    ie.extend(address.octets());
+    body.windows(ie.len()).any(|w| w == ie)
+}
+
+/// The SGW-C names all bearers in one request. The downlink follows the default one, wherever it
+/// stands, and each bearer gets its own cause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_bearer_of_a_moved_session_is_modified_3703() {
+    let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+    let _ambient = crate::context::AmbientRestore::new(&_state);
+    let _seeded = crate::context::SeededState::track();
+    let stand_in = stand_in::associated_upf().await;
+    nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+    smf_context_init(64, 256, 512);
+    eps_iwk::set_for_test(true);
+    let sgw = Sgw::new().await;
+    let amf = Amf::new().await;
+    let (reference, _) = establish("imsi-001010000037032", IPV4, amf.port).await;
+    with_dedicated_bearer(&reference, 7);
+    let teid = moved(&reference).pgw_s5s8_control_fteid().unwrap().teid;
+    let endpoints = || {
+        let bearers = eps_to_5gs::session_bearers(&session_of(&reference)).into_iter();
+        bearers.map(|b| (b.ebi, b.sgw_s5u_teid)).collect::<Vec<_>>()
+    };
+    let to = Ipv4Addr::LOCALHOST;
+    stand_in.clear_seen();
+
+    // Bearer 9 does not exist.
+    let asked = [(7, 0x3707, to), (9, 0x3709, to), (5, 0x3705, to)];
+    let (cause, outcome) = sgw.asked_to_modify_bearers(teid, &asked).await;
+    assert_eq!((cause, outcome), (17, vec![(7, 16), (9, 64), (5, 16)]));
+    assert_eq!(endpoints(), [(5, 0x3705), (7, 0x3707)]);
+    let bodies = stand_in.modification_bodies();
+    assert_eq!(bodies.len(), 1);
+    assert!(goes_to(&bodies[0], 0x3705, to), "the default bearer's");
+
+    // A dedicated bearer alone does not take the downlink of the session with it.
+    let (cause, _) = sgw.asked_to_modify_bearers(teid, &[(7, 0x3717, to)]).await;
+    assert_eq!((cause, stand_in.modification_bodies().len()), (16, 1));
+    assert_eq!(endpoints(), [(5, 0x3705), (7, 0x3717)]);
+
+    let (cause, outcome) = sgw.asked_to_modify_bearers(teid, &[(9, 1, to)]).await;
+    assert_eq!((cause, outcome), (64, vec![(9, 64)]));
+    let released = handle_sm_context_release(&reference, None).await;
+    assert_eq!(released.status, 204);
+    ends_settled().await;
+    amf.server.stop().await.ok();
+}
+
 /// The UE is back in 5GS, with a new session of the same ID, while the old one still ends. Neither
 /// the AMF, the PCF nor the UDM hears anything that would end the new one. In the second case the
 /// AMF knows the sessions apart, by the URI and by the EPS bearer identity.
@@ -340,7 +412,7 @@ async fn an_amf_without_the_ue_does_not_hold_the_end_in_eps_3700() {
         let started = std::time::Instant::now();
         sgw.delete(teid).await;
         assert!(started.elapsed() < Duration::from_secs(2));
-        // Two requests of at most 3 s each.
+        // Two requests, connected at once: at most 3 s each for the answer.
         drain_release_side_effects(Duration::from_secs(9)).await;
         assert_eq!(RELEASE_SIDE_EFFECTS_RUNNING.load(Ordering::SeqCst), 0);
         assert!(contexts_of(&supi).is_empty());

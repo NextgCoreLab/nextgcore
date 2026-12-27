@@ -1188,9 +1188,11 @@ async fn whoever_ends_it_the_last_usage_comes_2737() {
             false => release_for_amf(&r, None),
         };
         assert_eq!(answer.status, 204);
-        // The UPF has deleted the session before the UE answers.
+        // The deletion at the UPF is under way before the UE answers. The end of the SM policy
+        // association comes first, so the usage alone does not tell.
         until("the user plane is released", || {
-            lookup_policy_binding(&r).is_none_or(|b| b.usage.live().next().is_none())
+            lookup_upf_seid(&r).is_none()
+                && lookup_policy_binding(&r).is_none_or(|b| b.usage.live().next().is_none())
         })
         .await;
         abandon_gsm_procedure_for_test(&r).await;
