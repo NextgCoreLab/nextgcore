@@ -71,6 +71,7 @@ fn far(far_id: u32, destination_interface: u8, teid: u32, ip: Ipv4Addr) -> DataP
         ohc_addr: Some(IpAddr::V4(ip)),
         bar_id: None,
         dscp: None,
+        arp_proxy: false,
     }
 }
 

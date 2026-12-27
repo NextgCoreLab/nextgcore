@@ -48,6 +48,9 @@ pub(crate) const MAC_URR_ID: u32 = 2;
 const DROP_UL_PDR_ID: u16 = 4;
 const DROP_DL_PDR_ID: u16 = 5;
 const DROP_FAR_ID: u32 = 4;
+/// The rules for ARP packets where the UPF answers requests, with the FARs of PDRs 1 and 2.
+const ARP_UL_PDR_ID: u16 = 6;
+const ARP_DL_PDR_ID: u16 = 7;
 /// The octets that the packet filters of a session's PCC rules may have in one PFCP message.
 const MOST_FILTER_OCTETS: usize = 32 * 1024;
 
@@ -195,6 +198,8 @@ pub struct EthernetYaml {
     #[serde(default)]
     vlan_tag_type: TagType,
     mac_inactivity_time: Option<u32>,
+    #[serde(default)]
+    arp_proxy: bool,
 }
 
 /// A checked entry.
@@ -211,6 +216,7 @@ pub struct Settings {
     vlans: Vec<u16>,
     tag_type: TagType,
     mac_inactivity_secs: u32,
+    arp_proxy: bool,
 }
 
 impl Default for Settings {
@@ -219,6 +225,7 @@ impl Default for Settings {
             vlans: Vec::new(),
             tag_type: TagType::default(),
             mac_inactivity_secs: MAC_INACTIVITY_SECS,
+            arp_proxy: false,
         }
     }
 }
@@ -256,6 +263,7 @@ pub fn parse(entries: Vec<EthernetYaml>) -> Result<Vec<DnnSettings>, String> {
                 vlans,
                 tag_type: entry.vlan_tag_type,
                 mac_inactivity_secs: secs,
+                arp_proxy: entry.arp_proxy,
             },
         });
     }
@@ -314,6 +322,8 @@ pub struct Session {
     tag_type: TagType,
     /// The UPF reports the addresses: the session has a PCF.
     reports: Option<Reports>,
+    /// The UPF answers ARP requests from what it knows (#3554, TS 23.501 §5.6.10.2).
+    arp_proxy: bool,
 }
 
 /// The addresses that the UPF saw, and those that the PCF knows.
@@ -341,7 +351,13 @@ impl Session {
                 inactivity_secs: settings.mac_inactivity_secs,
                 ..Default::default()
             }),
+            arp_proxy: settings.arp_proxy,
         }
+    }
+
+    /// Whether the FARs of the session have the UPF answer ARP requests.
+    pub(crate) fn arp_proxy(&self) -> bool {
+        self.arp_proxy
     }
 
     /// For the log: how much limits it.
@@ -496,6 +512,34 @@ impl Session {
         Some(([ul, dl], far))
     }
 
+    /// The PDR for ARP packets (TS 29.244 §5.13.3) beside `pdr`, which is PDR 1 or 2 as this
+    /// session has it, if the UPF answers requests. After the PCC rules: their PDRs have the
+    /// same FARs.
+    pub(crate) fn arp_rule(&self, pdr: &PdrParams) -> Option<PdrParams> {
+        let arp = Flow {
+            ethertype: Some(ARP),
+            ..Default::default()
+        };
+        self.arp_proxy.then(|| PdrParams {
+            pdr_id: arp_pdr_beside(pdr.pdr_id).unwrap_or(ARP_UL_PDR_ID),
+            precedence: pdr.precedence - 1,
+            ethernet_filters: self.filters(&arp, pdr.source_interface != CORE),
+            ..pdr.clone()
+        })
+    }
+
+    /// Have a Session Modification change the PDRs for ARP packets as it changes PDRs 1 and 2:
+    /// `pdrs` has the new URRs or QERs of each.
+    pub(crate) fn change_arp_rules(&self, pdrs: &mut Vec<(u16, Vec<u32>)>) {
+        if !self.arp_proxy {
+            return;
+        }
+        let arp = pdrs.iter();
+        let arp = arp.filter_map(|(id, rules)| Some((arp_pdr_beside(*id)?, rules.clone())));
+        let arp: Vec<_> = arp.collect();
+        pdrs.extend(arp);
+    }
+
     /// Whether the filters of PCC rules with the flows `dl` and `ul` still fit into a message.
     pub(crate) fn fits<'a>(
         &self,
@@ -532,7 +576,7 @@ impl Session {
 
     /// The same in the lists of a Session Modification that writes the URRs of PDRs anew.
     pub(crate) fn report_in_all(&self, pdrs: &mut [(u16, Vec<u32>)]) {
-        let uplink = |id: u16| id == 1 || id >= SDF_UL_PDR_BASE;
+        let uplink = |id: u16| matches!(id, 1 | ARP_UL_PDR_ID) || id >= SDF_UL_PDR_BASE;
         for (_, urrs) in pdrs.iter_mut().filter(|(id, _)| uplink(*id)) {
             self.report_in(urrs);
         }
@@ -558,6 +602,16 @@ pub(crate) struct Flow {
     ip: Option<String>,
 }
 
+/// The PDR for the ARP packets that PDR `id` would take.
+fn arp_pdr_beside(id: u16) -> Option<u16> {
+    match id {
+        crate::UL_PDR_ID => Some(ARP_UL_PDR_ID),
+        crate::DL_PDR_ID => Some(ARP_DL_PDR_ID),
+        _ => None,
+    }
+}
+
+const ARP: u16 = 0x0806;
 const IPV4: u16 = 0x0800;
 const IPV6: u16 = 0x86DD;
 

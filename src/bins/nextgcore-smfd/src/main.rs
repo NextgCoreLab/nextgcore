@@ -3981,6 +3981,10 @@ async fn pfcp_session_establish_with(
     }
     let ul_pdr_bytes = n4_build::build_create_pdr(&ul_pdr);
     builder.add_tlv(pfcp_ie::CREATE_PDR, &ul_pdr_bytes);
+    let arp_proxy = ethernet.is_some_and(ethernet::Session::arp_proxy);
+    if let Some(pdr) = ethernet.and_then(|e| e.arp_rule(&ul_pdr)) {
+        builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
+    }
 
     // Create FAR 1 (Uplink): Forward to DN
     let ul_far = FarParams {
@@ -3989,6 +3993,7 @@ async fn pfcp_session_establish_with(
         destination_interface: Some(2), // SGi-LAN/N6 (TS 29.244 8.2.25)
         // #3509: which of the UPF's networks the frames go to.
         network_instance: ethernet.map(|_| dnn.to_string()),
+        arp_proxy,
         ..Default::default()
     };
     let ul_far_bytes = n4_build::build_create_far(&ul_far);
@@ -4011,12 +4016,16 @@ async fn pfcp_session_establish_with(
     });
     let dl_pdr_bytes = n4_build::build_create_pdr(&dl_pdr);
     builder.add_tlv(pfcp_ie::CREATE_PDR, &dl_pdr_bytes);
+    if let Some(pdr) = ethernet.and_then(|e| e.arp_rule(&dl_pdr)) {
+        builder.add_tlv(pfcp_ie::CREATE_PDR, &n4_build::build_create_pdr(&pdr));
+    }
 
     // Create FAR 2 (Downlink): Buffer initially (will be updated with gNB TEID)
     let dl_far = FarParams {
         far_id: 2,
         apply_action: 0x04,             // BUFF (buffer)
         destination_interface: Some(0), // Access
+        arp_proxy,
         ..Default::default()
     };
     let dl_far_bytes = n4_build::build_create_far(&dl_far);
@@ -5128,6 +5137,7 @@ async fn split_pdu_session_modification(
                 destination_interface: Some(0),
                 outer_header_creation: ohc_of(far),
                 network_instance: None,
+                arp_proxy: false,
             })
             .collect(),
         replace_pdrs: dedicated
@@ -25739,6 +25749,7 @@ mod tests {
             destination_interface: Some(0),
             outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
             network_instance: None,
+            arp_proxy: false,
         });
         let mut est = crate::n4_build::PfcpMessageBuilder::new();
         est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);
@@ -25844,6 +25855,7 @@ mod tests {
             destination_interface: Some(0),
             outer_header_creation: Some((0x0100, 0x77, Some([10, 0, 0, 5]), None)),
             network_instance: None,
+            arp_proxy: false,
         });
         let mut est = crate::n4_build::PfcpMessageBuilder::new();
         est.add_tlv(crate::n4_build::pfcp_ie::CREATE_FAR, &far);
