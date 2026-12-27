@@ -63,6 +63,25 @@ pub(crate) fn body_too_deep_response() -> SbiResponse {
     SbiResponse::with_status(400).with_body(body, "application/problem+json")
 }
 
+/// The answer to a request whose body has a content coding, when it has one: no NF undoes one,
+/// so it is 415 with the codings that it takes, which are none (TS 29.500 §6.9.2.1, RFC 9110
+/// §12.5.3).
+pub(crate) fn content_coding_refusal(http: &SbiHttpMessage) -> Option<SbiResponse> {
+    let codings = http.get_header("content-encoding")?.split(',');
+    let mut codings = codings.map(str::trim).filter(|coding| !coding.is_empty());
+    if codings.all(|coding| coding.eq_ignore_ascii_case("identity")) {
+        return None;
+    }
+    let body = serde_json::json!({
+        "title": "Unsupported Media Type",
+        "status": 415,
+        "detail": "a request body with a content coding is not supported",
+    })
+    .to_string();
+    let refusal = SbiResponse::with_status(415).with_body(body, "application/problem+json");
+    Some(refusal.with_header(crate::constants::header::ACCEPT_ENCODING, "identity"))
+}
+
 /// The answer to a request whose body did not arrive within `limit` (#2911): 408,
 /// which TS 29.500 Table 5.2.7.1-1 lists for every method and Table 5.2.7.2-1 has
 /// no cause for.
@@ -539,7 +558,7 @@ enum OAuthKeySource {
 
 /// OAuth2 enforcement for incoming requests: a key source plus the optional
 /// expected `aud` claim (T1.2).
-struct OAuthVerifier {
+pub(crate) struct OAuthVerifier {
     keys: OAuthKeySource,
     /// Expected audience (the NF's own type/instanceId); `None` skips the
     /// audience check, preserving prior behaviour.
@@ -557,7 +576,7 @@ struct OAuthVerifier {
 impl OAuthVerifier {
     /// Resolve the verification source from the server config, or `None`
     /// when OAuth2 enforcement is disabled.
-    fn from_config(config: &SbiServerConfig) -> Option<Self> {
+    pub(crate) fn from_config(config: &SbiServerConfig) -> Option<Self> {
         if !config.require_oauth2 {
             return None;
         }
@@ -580,6 +599,76 @@ impl OAuthVerifier {
             resource_scopes: config.oauth2_resource_scopes,
             service_scopes: config.oauth2_service_scopes,
         })
+    }
+
+    /// What every SBI server does before its handler gets `request` (#3500): let it pass, with
+    /// the identity and the scope of its token noted in it, or give the answer that refuses it.
+    pub(crate) async fn admit(&self, request: &mut SbiRequest) -> Result<(), SbiResponse> {
+        // #1421: a notification to a callback route this NF registered, whose
+        // path carries a callback token the NF holds, is not an OAuth 2.0
+        // protected access (TS 33.501 §13.4.1, TS 29.500 §6.10.7 NOTE): it is
+        // authenticated by that token, and the bearer is not consulted.
+        // #1522: an exemption may also require the connection's verified
+        // mutual-TLS peer: its NF Instance ID and RFC 9310 NF types, both read
+        // only from a client certificate rustls verified.
+        let peer = request.peer_cert_nf_instance_id.as_ref().map(|id| {
+            crate::callback_auth::VerifiedPeer {
+                nf_instance_id: id.clone(),
+                nf_types: request.peer_cert_nf_types.clone(),
+            }
+        });
+        let exempt = crate::callback_auth::admits_without_bearer_from(
+            &self.callback_exemptions,
+            &request.header.method,
+            &request.header.uri,
+            peer.as_ref(),
+        )
+        .await;
+        if exempt {
+            log::debug!(
+                "cid={} {} {}: callback admitted on its callback token, no bearer required",
+                request.correlation_id,
+                request.header.method,
+                crate::log_redact::redact_uri(&request.header.uri)
+            );
+            return Ok(());
+        }
+        // TS 33.501 §13.4.1.2: reject a token whose scope does not
+        // authorize the invoked service (the decomposed apiName, or
+        // #2640 the scope the NF set for an API that defines none). A path
+        // that names no service needs a scope that no token has.
+        let required_scope = self
+            .service_scopes
+            .and_then(|scope_for| scope_for(&request.header.uri))
+            .or(request.header.service_name.as_deref())
+            .unwrap_or_default();
+        // #1811: and the resource-level scope the resource needs, if any.
+        let resource_scope = self
+            .resource_scopes
+            .and_then(|scope_for| scope_for(&request.header.method, &request.header.uri));
+        let authorized = self
+            .authorize(request, Some(required_scope), resource_scope)
+            .await;
+        match authorized {
+            // Record the identity THIS PROCESS verified, so a producer can
+            // bind authorization to the caller (issue #94).
+            Ok((sub, scope)) => {
+                request.oauth2_subject = Some(sub);
+                // #1918: and the verified scope, for an operation a
+                // producer admits on a resource scope it does not require.
+                request.oauth2_scope = Some(scope);
+                Ok(())
+            }
+            Err(refusal) => {
+                // #2320: counted and logged, so a producer keeps a trace of
+                // the access it denied.
+                refusal.note(request);
+                // #1766: TS 29.500 §6.7.3 / RFC 6750 §3.1 -- 401 with no
+                // `error` for no token, 401 invalid_token for a bad one,
+                // 403 for a good token that is not for this request.
+                Err(refusal.into_response())
+            }
+        }
     }
 
     /// Verify the bearer token's signature, expiry and (when configured)
@@ -1041,6 +1130,13 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                     request.peer_addr = Some(peer_addr);
                     request
                 }
+                Err(ConvertRequestError::ContentCoding(resp)) => {
+                    return Ok(convert_response_with_identity(
+                        resp,
+                        server_identity.as_ref(),
+                        overload_reporter.as_ref(),
+                    ));
+                }
                 Err(ConvertRequestError::BodyTooLarge) => {
                     let resp = body_too_large_response(max_body);
                     return Ok(convert_response_with_identity(
@@ -1107,87 +1203,13 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                 ));
             }
 
-            // OAuth2 enforcement (opt-in). Verify the bearer token against the
-            // configured key material before dispatching to the NF handler.
-            // An invalid token is the caller's fault (401); not being able to
-            // obtain verification keys is ours (503).
-            // #1421: a notification to a callback route this NF registered, whose
-            // path carries a callback token the NF holds, is not an OAuth 2.0
-            // protected access (TS 33.501 §13.4.1, TS 29.500 §6.10.7 NOTE): it is
-            // authenticated by that token, and the bearer is not consulted.
-            // #1522: an exemption may also require the connection's verified
-            // mutual-TLS peer: its NF Instance ID and RFC 9310 NF types, both read
-            // only from a client certificate rustls verified.
-            let exempt = match &oauth {
-                Some(verifier) => {
-                    let peer = sbi_request.peer_cert_nf_instance_id.as_ref().map(|id| {
-                        crate::callback_auth::VerifiedPeer {
-                            nf_instance_id: id.clone(),
-                            nf_types: peer_cert_nf_types.clone(),
-                        }
-                    });
-                    crate::callback_auth::admits_without_bearer_from(
-                        &verifier.callback_exemptions,
-                        &sbi_request.header.method,
-                        &sbi_request.header.uri,
-                        peer.as_ref(),
-                    )
-                    .await
-                }
-                None => false,
-            };
-            let oauth = oauth.filter(|_| {
-                if exempt {
-                    log::debug!(
-                        "cid={} {} {}: callback admitted on its callback token, no bearer \
-                         required",
-                        sbi_request.correlation_id,
-                        sbi_request.header.method,
-                        crate::log_redact::redact_uri(&sbi_request.header.uri)
-                    );
-                }
-                !exempt
-            });
             if let Some(verifier) = &oauth {
-                // TS 33.501 §13.4.1.2: reject a token whose scope does not
-                // authorize the invoked service (the decomposed apiName, or
-                // #2640 the scope the NF set for an API that defines none). A path
-                // that names no service needs a scope that no token has.
-                let required_scope = verifier
-                    .service_scopes
-                    .and_then(|scope_for| scope_for(&sbi_request.header.uri))
-                    .or(sbi_request.header.service_name.as_deref())
-                    .unwrap_or_default();
-                // #1811: and the resource-level scope the resource needs, if any.
-                let resource_scope = verifier.resource_scopes.and_then(|scope_for| {
-                    scope_for(&sbi_request.header.method, &sbi_request.header.uri)
-                });
-                let authorized = verifier
-                    .authorize(&sbi_request, Some(required_scope), resource_scope)
-                    .await;
-                match authorized {
-                    // Record the identity THIS PROCESS verified, so a producer can
-                    // bind authorization to the caller (issue #94).
-                    Ok((sub, scope)) => {
-                        sbi_request.oauth2_subject = Some(sub);
-                        // #1918: and the verified scope, for an operation a
-                        // producer admits on a resource scope it does not require.
-                        sbi_request.oauth2_scope = Some(scope);
-                    }
-                    Err(refusal) => {
-                        // #2320: counted and logged, so a producer keeps a trace of
-                        // the access it denied.
-                        refusal.note(&sbi_request);
-                        // #1766: TS 29.500 §6.7.3 / RFC 6750 §3.1 -- 401 with no
-                        // `error` for no token, 401 invalid_token for a bad one,
-                        // 403 for a good token that is not for this request.
-                        let resp = refusal.into_response();
-                        return Ok(convert_response_with_identity(
-                            resp,
-                            server_identity.as_ref(),
-                            overload_reporter.as_ref(),
-                        ));
-                    }
+                if let Err(resp) = verifier.admit(&mut sbi_request).await {
+                    return Ok(convert_response_with_identity(
+                        resp,
+                        server_identity.as_ref(),
+                        overload_reporter.as_ref(),
+                    ));
                 }
             }
 
@@ -1281,6 +1303,8 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 
 /// Why [`convert_request`] could not produce an `SbiRequest`.
 enum ConvertRequestError {
+    /// The body has a content coding: the answer to it.
+    ContentCoding(SbiResponse),
     /// The request body exceeded the configured maximum size (T1.4).
     BodyTooLarge,
     /// The body could not be read: the peer reset the stream or the connection
@@ -1476,6 +1500,11 @@ async fn convert_request(
                 crate::uri_encode::decode_query_value(value),
             );
         }
+    }
+
+    // A proxy sends the body on as it is.
+    if let Some(refusal) = content_coding_refusal(&http).filter(|_| !raw_body) {
+        return Err(ConvertRequestError::ContentCoding(refusal));
     }
 
     // Read body under a size cap. multipart/related bodies (N1/N2 binary
@@ -3264,6 +3293,42 @@ mod tests {
             }
             assert!(client.get("/answer/64").await.is_ok());
             assert_eq!(client.get("/answer/65").await.is_ok(), raw);
+            server.stop().await.expect("stop");
+        }
+    }
+
+    /// #2927: a body with a content coding is refused, and a proxy gets it as it is.
+    #[tokio::test]
+    async fn a_body_with_a_content_coding_is_refused_2927() {
+        use crate::client::{SbiClient, SbiClientConfig};
+        for raw in [false, true] {
+            let mut config = SbiServerConfig::default();
+            config.raw_body = raw;
+            let (server, port) = start_test_server(config, |_req: SbiRequest| async move {
+                SbiResponse::with_status(204)
+            })
+            .await;
+            let client = SbiClient::new(SbiClientConfig::new("127.0.0.1", port));
+            for (coding, taken) in [
+                ("gzip", false),
+                ("identity, GZIP", false),
+                ("Identity", true),
+                ("", true),
+            ] {
+                let request = SbiRequest::post("/x")
+                    .with_body("{}", "application/json")
+                    .with_header("Content-Encoding", coding);
+                let answer = client.send_request(request).await.expect("an answer");
+                if taken || raw {
+                    assert_eq!(answer.status, 204, "{coding} raw={raw}");
+                    continue;
+                }
+                assert_eq!(answer.status, 415, "{coding}");
+                let codings = answer.http.get_header("accept-encoding");
+                assert_eq!(codings.map(String::as_str), Some("identity"));
+                let problem = answer.http.content.unwrap_or_default();
+                assert!(problem.contains("\"status\":415"), "{problem}");
+            }
             server.stop().await.expect("stop");
         }
     }
