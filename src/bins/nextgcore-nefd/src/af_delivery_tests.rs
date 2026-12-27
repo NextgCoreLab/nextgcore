@@ -4,7 +4,8 @@ use crate::tests::{block_on, lock_globals, reset_context};
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::server::{SbiServer, SbiServerConfig};
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 /// An AF that gives `answers` one by one, then 204, and keeps the bodies it got.
 struct Af {
@@ -60,7 +61,7 @@ fn status(status: u16) -> SbiResponse {
 /// Until nothing waits for `sub_id`.
 async fn sent(sub_id: &str) {
     for _ in 0..1000 {
-        if !queues().contains_key(sub_id) {
+        if !DELIVERY.is_busy(sub_id) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -134,7 +135,7 @@ fn a_silent_af_is_given_up_and_holds_up_nobody_2638() {
         assert_eq!(other.got(), [json!(3)]);
         assert_eq!(away.got(), [1, 1, 1, 1, 1, 2].map(|n| json!(n)));
         assert_eq!(given_up("no_success"), before + 1);
-        assert!(queues().contains_key("slow"), "still waiting");
+        assert!(DELIVERY.is_busy("slow"), "still waiting");
         // The AF deletes its subscription meanwhile.
         slow.notify("slow", json!(4));
         forget("slow");
@@ -153,13 +154,13 @@ fn a_full_queue_loses_the_oldest_2638() {
         while af.got().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        for n in 1..=WAITING + 2 {
+        for n in 1..=LIMITS.waiting + 2 {
             af.notify("full", json!(n));
         }
         sent("full").await;
         assert_eq!(given_up("queue_full"), before + 2);
         let mut wanted = vec![json!(0), json!(0)];
-        wanted.extend((3..=WAITING + 2).map(|n| json!(n)));
+        wanted.extend((3..=LIMITS.waiting + 2).map(|n| json!(n)));
         assert_eq!(af.got(), wanted);
     });
 }

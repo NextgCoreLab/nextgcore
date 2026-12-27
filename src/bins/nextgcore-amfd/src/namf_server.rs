@@ -2733,9 +2733,7 @@ fn spawn_periodic_reports(sub: &EventSubscription) {
             // (every UE of an any-UE subscription). #1832: each is claimed against
             // maxReports, in order.
             if !reports.is_empty() {
-                if let Err(e) = deliver_event_notifications(sub.clone(), reports).await {
-                    log::warn!("Periodic event notification delivery failed (sub={task_id}): {e}");
-                }
+                deliver_event_notifications(&sub, reports);
             }
         }
         // R27: only this task's own entry (a respawn may have replaced it).
@@ -3033,6 +3031,12 @@ fn first_reports(sub: &mut EventSubscription, immediate_types: &[String]) -> Fir
 /// it ended by its `maxReports`.
 fn deliver_first_reports(sub: &EventSubscription, first: &mut FirstReports) -> bool {
     let subscription_id = &sub.subscription_id;
+    // #1832: the reports in the response count against maxReports, before those that follow
+    // them; the last one ends the subscription.
+    let mut ended = false;
+    for report in &first.in_answer {
+        ended |= claim_report(sub, report) == crate::context::ReportClaim::Granted { ended: true };
+    }
     // #1760: a ONE_TIME subscription is told once, by whichever report comes first.
     let mut reported = !first.in_answer.is_empty();
     for first in std::mem::take(&mut first.reachability) {
@@ -3060,12 +3064,6 @@ fn deliver_first_reports(sub: &EventSubscription, first: &mut FirstReports) -> b
             guard.event_subscription_remove(subscription_id);
         }
         log::info!("Event subscription {subscription_id} is ONE_TIME and was reported: removed");
-    }
-    // #1832: the reports in the response count against maxReports; the last one
-    // ends the subscription.
-    let mut ended = false;
-    for report in &first.in_answer {
-        ended |= claim_report(sub, report) == crate::context::ReportClaim::Granted { ended: true };
     }
     ended
 }
@@ -3704,6 +3702,8 @@ fn handle_event_subscription_delete(subscription_id: &str, request: &SbiRequest)
     };
     // #1819: its PERIODIC LOCATION_REPORT timer stops with it.
     cancel_periodic_location_reports(subscription_id);
+    // The consumer gets nothing more, also not what still waits (#2638).
+    crate::event_delivery::forget(subscription_id);
     match removed {
         Some(_) => {
             log::info!("Event subscription removed: {subscription_id}");
@@ -3783,14 +3783,9 @@ fn build_event_report(event_type: &str, supi: Option<&str>, extra: Value) -> Val
     report
 }
 
-/// POST one AmfEventNotification to a subscriber's notify URI with bounded
-/// timeouts. Returns Err on any delivery failure.
-async fn deliver_event_notification(sub: EventSubscription, report: Value) -> Result<(), String> {
-    deliver_event_notifications(sub, vec![report]).await
-}
-
-/// One notification carrying `reports` in its `reportList` (R27: a periodic tick of
-/// an any-UE subscription is one POST, not one per UE).
+/// Send `sub` one notification with `reports` in its `reportList` (R27: a periodic tick of
+/// an any-UE subscription is one POST, not one per UE), after what already waits for it
+/// (#2638, [`crate::event_delivery`]). Needs a runtime.
 ///
 /// #1832: every notification goes through here, so maxReports is enforced here.
 /// A report counts when it is GENERATED, as Table 6.2.6.2.6-1 words it ("the
@@ -3798,10 +3793,7 @@ async fn deliver_event_notification(sub: EventSubscription, report: Value) -> Re
 /// a consumer that cannot be reached does not get more reports for it (R27).
 /// each report is claimed, and a refused one is left out. Nothing left, nothing
 /// is sent.
-async fn deliver_event_notifications(
-    sub: EventSubscription,
-    reports: Vec<Value>,
-) -> Result<(), String> {
+fn deliver_event_notifications(sub: &EventSubscription, reports: Vec<Value>) {
     let mut granted = Vec::with_capacity(reports.len());
     for mut report in reports {
         // Table 6.2.6.2.5-1: "if the event subscription is a bulk subscription for number of
@@ -3809,7 +3801,7 @@ async fn deliver_event_notifications(
         if sub.any_ue || sub.group().is_some() {
             report["anyUe"] = json!(true);
         }
-        match claim_report(&sub, &report) {
+        match claim_report(sub, &report) {
             crate::context::ReportClaim::Refused => {
                 log::debug!(
                     "Event report not sent (sub={}): its maxReports is reached",
@@ -3819,8 +3811,7 @@ async fn deliver_event_notifications(
             crate::context::ReportClaim::Granted { ended } => {
                 if ended {
                     // A PERIODIC timer stops at its next tick, finding the
-                    // subscription gone; aborting it here could cancel this, its
-                    // last report.
+                    // subscription gone.
                     log::info!(
                         "Event subscription {} made its maxReports: ended",
                         sub.subscription_id
@@ -3831,60 +3822,13 @@ async fn deliver_event_notifications(
         }
     }
     if granted.is_empty() {
-        return Ok(());
+        return;
     }
-    let reports = granted;
-    // #2575: the eventNotifyUri carries the consumer's callback token (nwdafd's
-    // `amf-location-notify/{token}`, udmd's, nefd's, any third party's), and
-    // every caller logs the Err returned here. So the URI is named redacted,
-    // and the client's error by its kind only: an invalid-URI error quotes the
-    // whole URI.
-    let logged_uri = nextgcore_sbi::log_redact::redact_callback_uri(&sub.notify_uri);
-    let callback =
-        CallbackUri::new(&sub.notify_uri).map_err(|why| format!("bad URI {logged_uri}: {why}"))?;
-
     let body = json!({
         "notifyCorrelationId": sub.notify_correlation_id,
-        "subsChangeNotifyCorrelationId": Value::Null,
-        "reportList": reports,
+        "reportList": granted,
     });
-    // Strip the null field (serde_json keeps explicit nulls)
-    let mut body = body;
-    if let Value::Object(map) = &mut body {
-        map.remove("subsChangeNotifyCorrelationId");
-    }
-
-    let client = notify_client(&callback);
-
-    let response = client
-        .notify_json(
-            nextgcore_sbi::callback::Callback::NAMF_EVENT_EXPOSURE,
-            callback.path(),
-            &body,
-        )
-        .await
-        .map_err(|e| {
-            format!(
-                "notify POST to {logged_uri} failed: {}",
-                nextgcore_sbi::log_redact::SendFailure::of(&e)
-            )
-        })?;
-
-    if response.is_success() {
-        // INFO, like N1MessageNotify's delivery line: the operator's record
-        // that a Namf_EventExposure notify reached its consumer (#1433).
-        log::info!(
-            "Event notification delivered: sub={}, status={}",
-            sub.subscription_id,
-            response.status
-        );
-        Ok(())
-    } else {
-        Err(format!(
-            "notify POST to {logged_uri} failed: {}",
-            nextgcore_sbi::log_redact::SendFailure::Status(response.status)
-        ))
-    }
+    crate::event_delivery::send(sub, body);
 }
 
 /// Fire an AMF event: collect matching subscriptions (expired ones are
@@ -3946,10 +3890,10 @@ fn fire_amf_event_matching(
     if subs.is_empty() {
         return;
     }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+    if tokio::runtime::Handle::try_current().is_err() {
         log::debug!("fire_amf_event({event_type}): no tokio runtime, skipping delivery");
         return;
-    };
+    }
     let mut report = build_event_report(event_type, ue.supi, extra);
     if let Some(gpsi) = ue.gpsi {
         report["gpsi"] = json!(gpsi);
@@ -3958,13 +3902,7 @@ fn fire_amf_event_matching(
         report["pei"] = json!(pei);
     }
     for sub in subs {
-        let report = report.clone();
-        let sub_id = sub.subscription_id.clone();
-        handle.spawn(async move {
-            if let Err(e) = deliver_event_notification(sub, report).await {
-                log::warn!("Event notification delivery failed (sub={sub_id}): {e}");
-            }
-        });
+        deliver_event_notifications(&sub, vec![report.clone()]);
     }
 }
 
@@ -4378,16 +4316,11 @@ pub(crate) fn first_locations_after_page(
 
 /// Send a notification with these LOCATION_REPORTs to `sub` (#1737).
 fn deliver_location_reports(sub: EventSubscription, reports: Vec<Value>) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+    if tokio::runtime::Handle::try_current().is_err() {
         log::debug!("LOCATION_REPORT: no tokio runtime, skipping delivery");
         return;
-    };
-    let sub_id = sub.subscription_id.clone();
-    handle.spawn(async move {
-        if let Err(e) = deliver_event_notifications(sub, reports).await {
-            log::warn!("Event notification delivery failed (sub={sub_id}): {e}");
-        }
-    });
+    }
+    deliver_event_notifications(&sub, reports);
 }
 
 /// What [`first_reachability_report`] decided, for after the subscription is stored.
@@ -4437,18 +4370,13 @@ fn reachability_report_for(ue: &AmfUe, state: &str) -> Value {
 }
 
 fn deliver_reachability_report(sub: EventSubscription, report: Value) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+    if tokio::runtime::Handle::try_current().is_err() {
         log::debug!("REACHABILITY_REPORT: no tokio runtime, skipping delivery");
         return;
-    };
+    }
     #[cfg(test)]
     REACHABILITY_REPORTS_ON_THIS_THREAD.with(|c| c.set(c.get() + 1));
-    let sub_id = sub.subscription_id.clone();
-    handle.spawn(async move {
-        if let Err(e) = deliver_event_notification(sub, report).await {
-            log::warn!("Event notification delivery failed (sub={sub_id}): {e}");
-        }
-    });
+    deliver_event_notifications(&sub, vec![report]);
 }
 
 /// #1641: report `ue`'s reachability `state` to the subscriptions that want it
@@ -4571,9 +4499,9 @@ pub fn fire_connectivity_state_report(ue: &AmfUe, connected: bool) {
         guard.event_subscriptions_remove_expired();
         guard.event_subscriptions_matching_ue("CONNECTIVITY_STATE_REPORT", ue.into())
     };
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+    if tokio::runtime::Handle::try_current().is_err() {
         return;
-    };
+    }
     let mut report = build_event_report("CONNECTIVITY_STATE_REPORT", ue.supi.as_deref(), extra);
     if let Some(gpsi) = ue.gpsi.as_deref() {
         report["gpsi"] = json!(gpsi);
@@ -4593,13 +4521,7 @@ pub fn fire_connectivity_state_report(ue: &AmfUe, connected: bool) {
         }
         #[cfg(test)]
         CONNECTIVITY_DELIVERIES_ON_THIS_THREAD.with(|c| c.set(c.get() + 1));
-        let report = report.clone();
-        let sub_id = sub.subscription_id.clone();
-        handle.spawn(async move {
-            if let Err(e) = deliver_event_notification(sub, report).await {
-                log::warn!("Event notification delivery failed (sub={sub_id}): {e}");
-            }
-        });
+        deliver_event_notifications(&sub, vec![report.clone()]);
     }
 }
 
@@ -4962,10 +4884,10 @@ pub(crate) fn fire_reported_presence(
     if subs.is_empty() {
         return;
     }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+    if tokio::runtime::Handle::try_current().is_err() {
         log::debug!("fire_presence_in_aoi_report: no tokio runtime, skipping delivery");
         return;
-    };
+    }
 
     for sub in subs {
         if sub.areas.is_empty() {
@@ -5019,12 +4941,7 @@ pub(crate) fn fire_reported_presence(
         if let Some(pei) = ue.pei.as_deref() {
             report["pei"] = json!(pei);
         }
-        let sub_id = sub.subscription_id.clone();
-        handle.spawn(async move {
-            if let Err(e) = deliver_event_notification(sub, report).await {
-                log::warn!("PRESENCE_IN_AOI_REPORT delivery failed (sub={sub_id}): {e}");
-            }
-        });
+        deliver_event_notifications(&sub, vec![report]);
     }
 }
 
@@ -5136,10 +5053,10 @@ pub fn fire_ues_in_area_report() {
     if subs.is_empty() {
         return;
     }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+    if tokio::runtime::Handle::try_current().is_err() {
         log::debug!("fire_ues_in_area_report: no tokio runtime, skipping delivery");
         return;
-    };
+    }
 
     // One snapshot for every subscription and every area, so all the counts in this
     // round describe ONE consistent view of the store rather than a moving one.
@@ -5195,12 +5112,7 @@ pub fn fire_ues_in_area_report() {
         // `anyUe` is the honest description of this report's scope — it is about every
         // UE the AMF serves, which is what the type's `UE Type: any UE` means.
         report["anyUe"] = json!(true);
-        let sub_id = sub.subscription_id.clone();
-        handle.spawn(async move {
-            if let Err(e) = deliver_event_notification(sub, report).await {
-                log::warn!("UES_IN_AREA_REPORT delivery failed (sub={sub_id}): {e}");
-            }
-        });
+        deliver_event_notifications(&sub, vec![report]);
     }
 }
 
@@ -12072,7 +11984,7 @@ mod tests {
         let records = delivered.records();
         assert_eq!(records.len(), 1, "{records:?}");
         assert!(
-            records[0].starts_with("INFO nextgcore_amfd::namf_server: "),
+            records[0].starts_with("INFO nextgcore_amfd::event_delivery: "),
             "{records:?}"
         );
 

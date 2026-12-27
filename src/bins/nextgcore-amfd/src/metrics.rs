@@ -1181,6 +1181,7 @@ pub fn render_amf_families(out: &mut String, census: &AmfCensus) {
     );
     // #1876: NSAC UE admissions and the DECREASE reconciler.
     crate::nsac::render(out);
+    crate::event_delivery::GIVEN_UP.render(out);
     // nextgsim#464: rendered only under `paging.strategy: nwdaf-mobility`.
     crate::nwdaf_mobility::render_metrics(out);
     // nextgsim#462: rendered only while demo d440a-ai-paging is active.
@@ -1393,8 +1394,10 @@ mod tests {
             GlobalMetric::UnauthenticatedEmergencyUeDropped.name(),
             "amf_unauthenticated_emergency_ue_dropped"
         );
+        crate::event_delivery::GIVEN_UP.inc(&["stopped"]);
         let mut out = String::new();
         render_amf_families(&mut out, &AmfCensus::default());
+        assert!(out.contains("\namf_event_notifications_given_up_total{reason=\"stopped\"} "));
         assert!(nextgcore_metrics::nf::has_series(
             &out,
             "amf_unauthenticated_ue_dropped"
