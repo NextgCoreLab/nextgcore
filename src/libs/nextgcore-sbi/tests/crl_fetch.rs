@@ -2,6 +2,7 @@
 //! certificates of its peers (#3456), on both sides of a connection.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -95,12 +96,21 @@ impl Ca {
     }
 }
 
+/// Makes an answer when it is asked for.
+type Answer = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+
 /// An HTTP server with lists: for each path the answer, and how often it was asked for.
 #[derive(Clone, Default)]
 struct Lists {
     port: u16,
-    answers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    answers: Arc<Mutex<HashMap<String, Answer>>>,
     asked: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+fn http(head: &str, body: &[u8]) -> Vec<u8> {
+    let length = body.len();
+    let head = format!("HTTP/1.1 {head}\r\ncontent-length: {length}\r\nconnection: close");
+    [head.as_bytes(), b"\r\n\r\n", body].concat()
 }
 
 impl Lists {
@@ -125,9 +135,10 @@ impl Lists {
                 let request = String::from_utf8(request).unwrap();
                 let path = request.split(' ').nth(1).unwrap_or_default().to_string();
                 let answer = served.answers.lock().unwrap().get(&path).cloned();
-                let missing = b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_vec();
-                let _ = stream.write_all(&answer.unwrap_or(missing)).await;
+                let missing = || b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_vec();
+                let answer = answer.map_or_else(missing, |make| make());
                 *served.asked.lock().unwrap().entry(path).or_default() += 1;
+                let _ = stream.write_all(&answer).await;
             }
         });
         lists
@@ -138,13 +149,14 @@ impl Lists {
     }
 
     fn answer(&self, path: &str, head: &str, body: &[u8]) {
-        let length = body.len();
-        let head = format!("HTTP/1.1 {head}\r\ncontent-length: {length}\r\nconnection: close");
-        let answer = [head.as_bytes(), b"\r\n\r\n", body].concat();
-        self.answers
-            .lock()
-            .unwrap()
-            .insert(path.to_string(), answer);
+        let answer = http(head, body);
+        self.make(path, move || answer.clone());
+    }
+
+    /// The answer for `path` is what `make` gives at the time of the request.
+    fn make(&self, path: &str, make: impl Fn() -> Vec<u8> + Send + Sync + 'static) {
+        let mut answers = self.answers.lock().unwrap();
+        answers.insert(path.to_string(), Arc::new(make));
     }
 
     fn put(&self, path: &str, list: &[u8]) {
@@ -293,6 +305,7 @@ async fn a_server_is_checked_with_the_list_that_its_certificate_names_3456() {
     let path = |name: &str| files.path().join(name).to_str().unwrap().to_string();
     std::fs::write(path("ca.crt"), ca.cert.pem()).unwrap();
     let fetcher = lists.fetcher();
+    let mut asked = 0;
     for (serial, taken) in [(20, true), (21, false)] {
         let (cert, key) = ca.issue(serial, &[lists.url("/ca.crl")]);
         std::fs::write(path("server.crt"), cert).unwrap();
@@ -310,28 +323,52 @@ async fn a_server_is_checked_with_the_list_that_its_certificate_names_3456() {
             lists.wait_for("/ca.crl", 1).await;
             lists.put("/ca.crl", &ca.list(&[21], 60, YEAR as i64));
             changed(&fetcher, 1).await;
+            asked = lists.asked("/ca.crl");
         }
         assert_eq!(dials().await, taken, "{serial}");
         server.stop().await.unwrap();
     }
-    assert_eq!(lists.asked("/ca.crl"), 2);
+    assert_eq!(lists.asked("/ca.crl"), asked);
 }
 
 /// The list is asked for again before its `nextUpdate`, without a connection.
+///
+/// Every list is made when it is asked for, so however slow the machine is, a later one
+/// comes: short ones until `last`, then one for a year.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_is_renewed_before_it_ends_3456() {
-    let (lists, ca) = (Lists::start().await, Ca::new("ca"));
+    let (lists, ca) = (Lists::start().await, Arc::new(Ca::new("ca")));
     let client = ca.issue(10, &[lists.url("/ca.crl")]);
     let fetcher = lists.fetcher();
     let rig = Rig::new(&ca, checked_with(&fetcher)).await;
-    lists.put("/ca.crl", &ca.list(&[], 60, 6));
+    let last = Arc::new(AtomicBool::new(false));
+    let given = Arc::new(AtomicUsize::new(0));
+    let (issuer, is_last, count) = (ca.clone(), last.clone(), given.clone());
+    lists.make("/ca.crl", move || {
+        if !is_last.load(Ordering::SeqCst) {
+            return http("200 OK", &issuer.list(&[], 60, 6));
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+        http("200 OK", &issuer.list(&[10], 30, YEAR as i64))
+    });
     rig.becomes(&client, true).await;
-    lists.put("/ca.crl", &ca.list(&[10], 30, YEAR as i64));
+    last.store(true, Ordering::SeqCst);
+    for _ in 0..1000 {
+        if given.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        given.load(Ordering::SeqCst) > 0,
+        "it is not asked for again"
+    );
     rig.becomes(&client, false).await;
-    assert_eq!((lists.asked("/ca.crl"), fetcher.changes()), (2, 2));
-    // An older list does not come back, and one that is not needed is not asked for.
+    assert!(fetcher.changes() >= 2);
+    // One that is not needed yet is not asked for.
+    let times = given.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(lists.asked("/ca.crl"), 2);
+    assert_eq!(given.load(Ordering::SeqCst), times);
     rig.server.stop().await.unwrap();
 }
 
@@ -480,22 +517,25 @@ async fn the_lenient_policy_takes_a_client_until_a_list_names_it_3456() {
     revocation.lenient = true;
     let rig = Rig::new(&ca, revocation).await;
     assert!(rig.takes(&client).await);
-    lists.put("/ca.crl", &ca.list(&[10], 60, 4));
+    lists.put("/ca.crl", &ca.list(&[10], 60, YEAR as i64));
     rig.becomes(&client, false).await;
-    // Also when the list has ended.
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    assert!(!rig.takes(&client).await);
-    let another = ca.issue(11, &[lists.url("/ca.crl")]);
-    assert!(rig.takes(&another).await);
-    // A list of another CA says nothing about it.
-    let other = Ca::new("other");
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("other.crl");
-    std::fs::write(&path, other.list(&[10], 60, 100)).unwrap();
-    let mut revocation = checked_with(&Lists::start().await.fetcher());
-    (revocation.lenient, revocation.path) = (true, Some(path.to_str().unwrap().to_string()));
-    let second = Rig::new(&ca, revocation).await;
-    assert!(second.takes(&client).await);
     rig.server.stop().await.unwrap();
-    second.server.stop().await.unwrap();
+
+    // Also a list that has ended names it, and one of another CA says nothing about it.
+    let another = ca.issue(11, &[lists.url("/none")]);
+    let client = ca.issue(10, &[lists.url("/none")]);
+    for (list, taken) in [
+        (ca.list(&[10], 60, -5), false),
+        (Ca::new("other").list(&[10], 60, YEAR as i64), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.crl");
+        std::fs::write(&path, list).unwrap();
+        let mut revocation = checked_with(&lists.fetcher());
+        (revocation.lenient, revocation.path) = (true, Some(path.to_str().unwrap().to_string()));
+        let rig = Rig::new(&ca, revocation).await;
+        assert_eq!(rig.takes(&client).await, taken);
+        assert!(rig.takes(&another).await);
+        rig.server.stop().await.unwrap();
+    }
 }

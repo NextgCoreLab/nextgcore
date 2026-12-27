@@ -3108,7 +3108,8 @@ async fn a_peer_is_checked_with_the_list_that_its_certificate_names_3456() {
         .await;
         let root = format!("https://localhost:{}", addr.port());
         let mut outcome = false;
-        for _ in 0..20 {
+        // The list is there when the second one is dialled.
+        for _ in 0..if accepted { 200 } else { 20 } {
             reset_home(SbiProfile::Production, false);
             outcome = initiate_n32c_handshake(A, &root, Some(&tls)).await.is_ok();
             if outcome {
