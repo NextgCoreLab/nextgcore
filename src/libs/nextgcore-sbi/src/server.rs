@@ -1132,7 +1132,7 @@ impl<H: SbiRequestHandler> Service<Request<Incoming>> for SbiService<H> {
                 }
                 Err(ConvertRequestError::ContentCoding(resp)) => {
                     return Ok(convert_response_with_identity(
-                        resp,
+                        *resp,
                         server_identity.as_ref(),
                         overload_reporter.as_ref(),
                     ));
@@ -1304,7 +1304,7 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 /// Why [`convert_request`] could not produce an `SbiRequest`.
 enum ConvertRequestError {
     /// The body has a content coding: the answer to it.
-    ContentCoding(SbiResponse),
+    ContentCoding(Box<SbiResponse>),
     /// The request body exceeded the configured maximum size (T1.4).
     BodyTooLarge,
     /// The body could not be read: the peer reset the stream or the connection
@@ -1504,7 +1504,7 @@ async fn convert_request(
 
     // A proxy sends the body on as it is.
     if let Some(refusal) = content_coding_refusal(&http).filter(|_| !raw_body) {
-        return Err(ConvertRequestError::ContentCoding(refusal));
+        return Err(ConvertRequestError::ContentCoding(Box::new(refusal)));
     }
 
     // Read body under a size cap. multipart/related bodies (N1/N2 binary
