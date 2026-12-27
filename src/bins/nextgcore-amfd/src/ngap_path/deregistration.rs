@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::operator_barring::Bar;
+use nextgcore_sbi::log_redact::log_ue;
 
 /// A UE to deregister that was in CM-IDLE when that was asked for, or used emergency services.
 pub(super) struct HeldDeregistration {
@@ -64,7 +65,10 @@ impl NgapServer {
                 if let Err(e) =
                     crate::sbi_path::call_udm_sdm_unsubscribe(&udm, &supi, &subscription).await
                 {
-                    log::warn!("[{supi}] Nudm_SDM_Unsubscribe({subscription}) failed: {e}");
+                    log::warn!(
+                        "[{ue}] Nudm_SDM_Unsubscribe({subscription}) failed: {e}",
+                        ue = log_ue(&supi)
+                    );
                 }
             }));
         }

@@ -15,8 +15,8 @@ log:
             mode, and "serving the registration area" on all six gNBs for page-all
             and off
   amf-demo  (all but off) the forced strategy at startup, then
-            [demo:d440a-ai-paging] Paging sent to ... ue=<supi> scope=<recommended
-            | registration-area> targets=[...] attempt 1 -> page answered ue=<supi>
+            [demo:d440a-ai-paging] Paging sent to ... ue=<ue-name> scope=<recommended
+            | registration-area> targets=[...] attempt 1 -> page answered ue=<ue-name>
             via gNB 0x.. attempt K. off: no [demo: line in amfd
   serving   (predictor modes) the serving gNB's paging recommendation, then its
             UE Context Release Complete with nodes=[0x<serving>(visited),...];
@@ -50,7 +50,8 @@ import os
 import re
 import sys
 
-SUPI = "imsi-999700000000001"
+# amfd names no subscriber at info level (#2656). There is one UE in the demo.
+UE = r"ue-[0-9a-f]{8}"
 KEY = "d440a-ai-paging"
 GNBS = ["gnb", "gnb-2", "gnb-3", "gnb-4", "gnb-5", "gnb-6"]
 GNB_ID = {g: i + 1 for i, g in enumerate(GNBS)}
@@ -150,8 +151,8 @@ def analyze(d, mode, variant):
 
     demo_scope = "recommended" if predictor else "registration-area"
     sent_rx = (r"\[demo:%s\] Paging sent to (\d+)/(\d+) ue=%s scope=%s targets=\[([^]]*)\] attempt 1$"
-               % (KEY, SUPI, demo_scope))
-    answered_rx = r"\[demo:%s\] page answered ue=%s via gNB 0x([0-9a-f]+) attempt (\d+)$" % (KEY, SUPI)
+               % (KEY, UE, demo_scope))
+    answered_rx = r"\[demo:%s\] page answered ue=%s via gNB 0x([0-9a-f]+) attempt (\d+)$" % (KEY, UE)
     if amf_demo_on:
         chain(r, "amf-demo", amf, [
             r"\[demo:%s\] Paging strategy: recommended-first \(mode %s supersedes" % (KEY, re.escape(mode)),

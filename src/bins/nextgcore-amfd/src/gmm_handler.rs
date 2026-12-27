@@ -6,6 +6,7 @@ use crate::context::{
     AmfUe, Guti5gs, PlmnId, RanUe, UeSecurityCapability, NEXTGCORE_NAS_KSI_NO_KEY_IS_AVAILABLE,
 };
 use crate::gmm_build::{mobile_identity_type, GmmCause};
+use nextgcore_sbi::log_redact::log_ue;
 
 // ============================================================================
 // Constants
@@ -100,7 +101,7 @@ pub fn handle_registration_request(
         mobile_identity_type::SUCI => {
             if let Some(ref suci) = request.suci {
                 amf_ue.suci = Some(suci.clone());
-                log::info!("[{suci}] SUCI received");
+                log::info!("[{ue}] SUCI received", ue = log_ue(&suci));
             }
             if let Some(ref plmn_id) = request.home_plmn_id {
                 amf_ue.home_plmn_id = plmn_id.clone();
@@ -336,10 +337,7 @@ pub fn handle_deregistration_request(
     // `ngap_path::finish_deregistration`, the common tail of both deregistration
     // directions -- see the note in `handle_registration_request`.
 
-    log::info!(
-        "[{}] Deregistration request",
-        amf_ue.supi.as_deref().unwrap_or("Unknown")
-    );
+    log::info!("[{}] Deregistration request", amf_ue.log_name());
 
     Ok(())
 }
@@ -374,10 +372,7 @@ pub fn handle_authentication_response(
     // INFO, not DEBUG: receiving the Authentication Response is a milestone in
     // the registration procedure, and the default deployment log level is info,
     // so at debug this step was invisible in an otherwise complete auth trace.
-    log::info!(
-        "[{}] Received Authentication Response",
-        amf_ue.suci.as_deref().unwrap_or("Unknown")
-    );
+    log::info!("[{}] Received Authentication Response", amf_ue.log_name());
 
     // Clear T3560 timer
     amf_ue.t3560_running = false;
@@ -388,10 +383,7 @@ pub fn handle_authentication_response(
         return Err(GmmCause::MacFailure);
     }
 
-    // Compute HXRES* and compare
-    let hxres_star = compute_hxres_star(&amf_ue.rand, &response.res_star);
-
-    if hxres_star != amf_ue.hxres_star {
+    if !is_res_star_right(amf_ue, &response.res_star) {
         log::error!("HXRES* mismatch - MAC failure");
         return Err(GmmCause::MacFailure);
     }
@@ -399,15 +391,19 @@ pub fn handle_authentication_response(
     // point where the AMF decides the UE proved knowledge of K (TS 33.501
     // §6.1.3.2), so "it passed" is exactly as diagnostic as "it failed" -- and
     // previously only the failure branch was observable.
-    log::info!(
-        "[{}] HXRES* verification passed",
-        amf_ue.suci.as_deref().unwrap_or("Unknown")
-    );
+    log::info!("[{}] HXRES* verification passed", amf_ue.log_name());
 
     // Store XRES*
     amf_ue.xres_star.copy_from_slice(&response.res_star);
 
     Ok(())
+}
+
+/// Whether the HRES* of `res_star` is the HXRES* of the AUSF (TS 33.501 §6.1.3.2.0), compared
+/// in constant time.
+pub(crate) fn is_res_star_right(ue: &AmfUe, res_star: &[u8]) -> bool {
+    let hres_star = compute_hxres_star(&ue.rand, res_star);
+    nextgcore_crypt::ct::ct_eq(&hres_star, &ue.hxres_star)
 }
 
 /// Compute HXRES* from RAND and RES*
@@ -445,7 +441,7 @@ pub fn handle_identity_response(amf_ue: &mut AmfUe, response: &IdentityResponse)
         mobile_identity_type::SUCI => {
             if let Some(ref suci) = response.suci {
                 amf_ue.suci = Some(suci.clone());
-                log::info!("[{suci}] SUCI from identity response");
+                log::info!("[{ue}] SUCI from identity response", ue = log_ue(&suci));
             }
             if let Some(ref plmn_id) = response.home_plmn_id {
                 amf_ue.home_plmn_id = plmn_id.clone();
@@ -621,7 +617,7 @@ pub fn handle_ul_nas_transport(
             // association yet, falls back to the #90 abnormal action).
             log::info!(
                 "[{}] UL NAS Transport - LPP positioning container ({} bytes) for the LMF",
-                amf_ue.supi.as_deref().unwrap_or("Unknown"),
+                amf_ue.log_name(),
                 transport.payload_container.len()
             );
             Ok(UlTransportAction::ForwardLppToLmf {
@@ -631,7 +627,7 @@ pub fn handle_ul_nas_transport(
         payload_container_type::SLPP => {
             log::info!(
                 "[{}] UL NAS Transport - SLPP container ({} bytes) for the LMF",
-                amf_ue.supi.as_deref().unwrap_or("Unknown"),
+                amf_ue.log_name(),
                 transport.payload_container.len()
             );
             Ok(UlTransportAction::ForwardSlppToLmf {
@@ -651,7 +647,7 @@ pub fn handle_ul_nas_transport(
             // byte-identical to the pre-E6 default).
             log::info!(
                 "[{}] UL NAS Transport - UE policy container ({} bytes) for the PCF",
-                amf_ue.supi.as_deref().unwrap_or("Unknown"),
+                amf_ue.log_name(),
                 transport.payload_container.len()
             );
             Ok(UlTransportAction::ForwardUpdpToPcf {
@@ -665,7 +661,7 @@ pub fn handle_ul_nas_transport(
             log::info!(
                 "[{}] UL NAS Transport container type {} has no forwarding target; \
                  responding with 5GMM cause #90 (payload was not forwarded)",
-                amf_ue.supi.as_deref().unwrap_or("Unknown"),
+                amf_ue.log_name(),
                 transport.payload_container_type
             );
             Ok(UlTransportAction::PayloadNotForwarded)
@@ -1188,6 +1184,22 @@ mod tests {
 
         // GUTI matches served GUAMI, so it's from same AMF
         assert!(!registration_request_from_old_amf(&amf_ue, &served_guami));
+    }
+
+    /// #2654: only the RES* of the challenge is right, wherever another one differs.
+    #[test]
+    fn a_res_star_is_right_in_every_octet_2654() {
+        let mut ue = AmfUe::default();
+        ue.rand = [0x3C; 16];
+        ue.hxres_star = compute_hxres_star(&ue.rand, &[7; 16]);
+        assert!(is_res_star_right(&ue, &[7; 16]));
+        assert!(!is_res_star_right(&ue, &[7; 15]));
+        assert!(!is_res_star_right(&ue, &[]));
+        for at in 0..16 {
+            let mut other = ue.clone();
+            other.hxres_star[at] ^= 1;
+            assert!(!is_res_star_right(&other, &[7; 16]), "octet {at}");
+        }
     }
 
     #[test]

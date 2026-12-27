@@ -7,6 +7,7 @@ use nextgcore_sbi::client::SbiClient;
 use nextgcore_sbi::constants::content_type;
 use nextgcore_sbi::context::{global_context, NfInstance, NfService};
 use nextgcore_sbi::delegated::Producer;
+use nextgcore_sbi::log_redact::log_ue;
 use nextgcore_sbi::message::{SbiPart, SbiRequest, SbiResponse};
 use nextgcore_sbi::restoration_run::Place;
 use nextgcore_sbi::search_again::SearchAgain;
@@ -3385,8 +3386,9 @@ pub async fn call_ausf_authenticate_with_resync(
     resync: Option<([u8; 16], [u8; 14])>,
 ) -> SbiResult<(AusfAuthentication, (String, u16))> {
     log::info!(
-        "Calling AUSF authenticate: {ausf:?}, SUCI={suci}, SNN={serving_network_name}, resync={}",
-        resync.is_some()
+        "Calling AUSF authenticate: {ausf:?}, SUCI={ue}, SNN={serving_network_name}, resync={}",
+        resync.is_some(),
+        ue = log_ue(&suci)
     );
 
     let client = client_for(ausf, nextgcore_sbi::types::NfType::Ausf, suci);
@@ -4250,8 +4252,9 @@ pub async fn call_amf_ue_context_transfer(
 ) -> SbiResult<UeContextTransferResponse> {
     let ue_context_id = guti.to_context_id();
     log::info!(
-        "Calling UEContextTransfer on peer AMF {peer_host}:{peer_port} for {ue_context_id} \
-         (reason={reason}, accessType={access_type})"
+        "Calling UEContextTransfer on peer AMF {peer_host}:{peer_port} for {ue} \
+         (reason={reason}, accessType={access_type})",
+        ue = log_ue(&ue_context_id)
     );
 
     let client = peer_client(nextgcore_sbi::types::NfType::Amf, peer_host, peer_port);
@@ -4289,7 +4292,7 @@ pub async fn call_amf_ue_context_transfer(
         // Request MAC (§5.2.2.2.1.1 step 2a) and is NOT second-guessed here: only
         // the old AMF holds the security context the MAC was computed under.
         return Err(SbiError::RequestFailed(format!(
-            "peer AMF returned status {} for UEContextTransfer of {ue_context_id}",
+            "peer AMF returned status {} for UEContextTransfer",
             response.status
         )));
     }
@@ -4363,7 +4366,8 @@ pub async fn call_amf_registration_status_update(
     };
     log::info!(
         "Calling RegistrationStatusUpdate on peer AMF {peer_host}:{peer_port} for \
-         {ue_context_id} (transferStatus={status})"
+         {ue} (transferStatus={status})",
+        ue = log_ue(&ue_context_id)
     );
 
     let mut body = serde_json::json!({ "transferStatus": status });
@@ -4404,7 +4408,7 @@ pub async fn call_amf_registration_status_update(
 
     if !response.is_success() {
         return Err(SbiError::PeerStatus {
-            what: format!("RegistrationStatusUpdate of {ue_context_id}"),
+            what: "RegistrationStatusUpdate".to_string(),
             status: response.status,
             cause: None,
             retry_after: None,
@@ -5725,7 +5729,8 @@ pub async fn call_udm_uecm_registration(
     }
 
     put_uecm_registration(udm, supi, &body).await?;
-    log::info!("[{supi}] Nudm_UECM_Registration (amf-3gpp-access) OK");
+    let ue = log_ue(supi);
+    log::info!("[{ue}] Nudm_UECM_Registration (amf-3gpp-access) OK");
     Ok(())
 }
 
@@ -5923,13 +5928,14 @@ pub async fn call_udm_sdm_get_am_data(udm: &Producer, supi: &str) -> SbiResult<A
         .unwrap_or_default();
 
     log::info!(
-        "[{supi}] Nudm_SDM_Get am-data OK ({} S-NSSAI, gpsi {})",
+        "[{ue}] Nudm_SDM_Get am-data OK ({} S-NSSAI, gpsi {})",
         out.nssai.slices.len(),
         if out.gpsi.is_some() {
             "present"
         } else {
             "absent"
-        }
+        },
+        ue = log_ue(&supi)
     );
     Ok(out)
 }
@@ -6009,10 +6015,11 @@ pub(crate) fn parse_am_data(json: &serde_json::Value, supi: &str) -> AmDataRespo
             .find_map(validated_gpsi);
         if out.gpsi.is_none() && !list.is_empty() {
             log::warn!(
-                "[{supi}] am-data carried {} gpsis entr{}, none in a recognised \
+                "[{ue}] am-data carried {} gpsis entr{}, none in a recognised \
                  TS 29.571 Gpsi form (msisdn-/extid-); no GPSI stored",
                 list.len(),
-                if list.len() == 1 { "y" } else { "ies" }
+                if list.len() == 1 { "y" } else { "ies" },
+                ue = log_ue(&supi)
             );
         }
     }
@@ -6033,7 +6040,8 @@ pub async fn call_udm_sdm_subscribe(
 ) -> SbiResult<(String, Option<(String, u16)>)> {
     let body = sdm_subscription_body(supi, amf_instance_id, notify_token);
     let (sub_id, udm) = post_sdm_subscription(udm, supi, &body).await?;
-    log::info!("[{supi}] Nudm_SDM_Subscribe OK (subscriptionId={sub_id})");
+    let ue = log_ue(supi);
+    log::info!("[{ue}] Nudm_SDM_Subscribe OK (subscriptionId={sub_id})");
     Ok((sub_id, udm))
 }
 
@@ -6250,7 +6258,10 @@ pub async fn call_pcf_ue_policy_create(
     let service = nextgcore_sbi::types::SbiServiceType::NpcfUePolicyControl;
     let at = made_at(pcf, &response, nextgcore_sbi::types::NfType::Pcf, service).await?;
 
-    log::info!("[{supi}] Npcf_UEPolicyControl_Create OK (polAssoId={assoc_id})");
+    log::info!(
+        "[{ue}] Npcf_UEPolicyControl_Create OK (polAssoId={assoc_id})",
+        ue = log_ue(&supi)
+    );
     Ok((assoc_id, at))
 }
 
@@ -6432,7 +6443,10 @@ pub async fn call_udm_sdm_unsubscribe(
     if !response.is_success() && response.status != 404 {
         return Err(status_failure("SDM unsubscribe", &response));
     }
-    log::info!("[{supi}] Nudm_SDM_Unsubscribe OK (subscriptionId={subscription_id})");
+    log::info!(
+        "[{ue}] Nudm_SDM_Unsubscribe OK (subscriptionId={subscription_id})",
+        ue = log_ue(&supi)
+    );
     Ok(())
 }
 
@@ -6574,7 +6588,8 @@ pub async fn call_nsacf_ue_admission(
     };
 
     log::info!(
-        "Nnsacf UE admission (SST={snssai_sst}, SD={snssai_sd:?}, supi={supi}): admitted={admitted}"
+        "Nnsacf UE admission (SST={snssai_sst}, SD={snssai_sd:?}, supi={ue}): admitted={admitted}",
+        ue = log_ue(&supi)
     );
     Ok(NsacfUeAdmissionResult {
         admitted,
@@ -6634,9 +6649,10 @@ pub(crate) async fn nsacf_ue_decrease_bounded(
         Ok(outcome) => outcome,
         Err(_) => {
             log::warn!(
-                "[{supi}] NSACF DECREASE for SST={snssai_sst} not done within {:?} (token \
+                "[{ue}] NSACF DECREASE for SST={snssai_sst} not done within {:?} (token \
                  fetch included)",
-                crate::nsac::DECREASE_BOUND
+                crate::nsac::DECREASE_BOUND,
+                ue = log_ue(&supi)
             );
             crate::nsac::Outcome::Failed
         }
@@ -6668,27 +6684,33 @@ async fn nsacf_ue_decrease_on(
         Ok(r) if r.is_success() || r.status == 404 => Outcome::Accepted,
         Ok(r) if (r.status == 401 || r.status == 403) && r.is_bearer_refusal() => {
             log::warn!(
-                "[{supi}] NSACF refused the AMF's token for a DECREASE ({})",
-                r.status
+                "[{ue}] NSACF refused the AMF's token for a DECREASE ({})",
+                r.status,
+                ue = log_ue(&supi)
             );
             Outcome::Failed
         }
         Ok(r) if (400..500).contains(&r.status) => {
             log::warn!(
-                "[{supi}] NSACF refused a DECREASE for SST={snssai_sst}: {}",
-                r.status
+                "[{ue}] NSACF refused a DECREASE for SST={snssai_sst}: {}",
+                r.status,
+                ue = log_ue(&supi)
             );
             Outcome::Refused
         }
         Ok(r) => {
             log::warn!(
-                "[{supi}] NSACF DECREASE for SST={snssai_sst} answered {}",
-                r.status
+                "[{ue}] NSACF DECREASE for SST={snssai_sst} answered {}",
+                r.status,
+                ue = log_ue(&supi)
             );
             Outcome::Failed
         }
         Err(e) => {
-            log::warn!("[{supi}] NSACF DECREASE for SST={snssai_sst} failed: {e}");
+            log::warn!(
+                "[{ue}] NSACF DECREASE for SST={snssai_sst} failed: {e}",
+                ue = log_ue(&supi)
+            );
             Outcome::Failed
         }
     }
@@ -6720,13 +6742,19 @@ pub async fn call_udm_uecm_deregistration(
     if response.status == 403
         && problem_cause(response.http.content.as_deref()).as_deref() == Some("INVALID_GUAMI")
     {
-        log::info!("[{supi}] Nudm_UECM amf-3gpp-access: another AMF is registered, none purged");
+        log::info!(
+            "[{ue}] Nudm_UECM amf-3gpp-access: another AMF is registered, none purged",
+            ue = log_ue(&supi)
+        );
         return Ok(());
     }
     if !response.is_success() {
         return Err(status_failure("UECM deregistration", &response));
     }
-    log::info!("[{supi}] Nudm_UECM amf-3gpp-access purge OK");
+    log::info!(
+        "[{ue}] Nudm_UECM amf-3gpp-access purge OK",
+        ue = log_ue(&supi)
+    );
     Ok(())
 }
 

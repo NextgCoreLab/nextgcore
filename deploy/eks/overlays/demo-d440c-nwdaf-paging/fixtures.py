@@ -34,6 +34,7 @@ from datetime import datetime, timedelta
 
 T0 = datetime(2026, 11, 13, 10, 0, 0)
 SUPI = "imsi-999700000000001"
+UE = "ue-0a1b2c3d"
 KEY = "d440c-nwdaf-paging"
 
 
@@ -136,9 +137,9 @@ def build(arm):
     f["smf"].append(core(280.11, "smfd", "PFCP Session Report Response sent: SEID=0x2, seq=7, peer=10.0.4.17:8805"))
     third = {"registration-area": "registration-area", "off": None}.get(arm, "nwdaf")
     if arm == "nwdaf-mobility" or extra == "queried":
-        amfn(280.13, "NWDAF UE mobility: ue=%s predicted=(999-70, 0x000000020) confidence=75%%" % SUPI)
+        amfn(280.13, "NWDAF UE mobility: ue=%s predicted=(999-70, 0x000000020) confidence=75%%" % UE)
     if arm == "revert" and extra == "timeout":
-        amfn(280.42, "NWDAF UE mobility: ue=%s no answer within 300 ms; paging the registration area" % SUPI)
+        amfn(280.42, "NWDAF UE mobility: ue=%s no answer within 300 ms; paging the registration area" % UE)
     if arm == "nwdaf-mobility":
         # send_paging maps each cell to the gNB that owns it (ngap_path.rs
         # cell_owner_associations), the predicted cell first.
@@ -147,7 +148,7 @@ def build(arm):
         targets, base = ["gnb-b", "gnb-a"], "predicted by NWDAF UE mobility in the registration area"
     elif arm == "nwdaf-down":
         amfn(280.12, "NWDAF UE mobility: ue=%s no prediction (no NWDAF (NRF discovery found none, "
-                     "NWDAF_SBI_ADDR unset)); paging the registration area" % SUPI)
+                     "NWDAF_SBI_ADDR unset)); paging the registration area" % UE)
         targets, base = ["gnb-a", "gnb-b", "gnb-c"], "serving the registration area"
     else:
         targets, base = ["gnb-a", "gnb-b", "gnb-c"], "serving the registration area"
@@ -157,7 +158,7 @@ def build(arm):
     if demo:
         scope = "nwdaf-mobility" if arm == "nwdaf-mobility" else "registration-area"
         amfd(280.20, "Paging sent to %d/%d ue=%s scope=%s targets=[%s] attempt 1" % (
-            len(targets), len(targets), SUPI, scope, ",".join("gNB " + gid[g] for g in targets)))
+            len(targets), len(targets), UE, scope, ",".join("gNB " + gid[g] for g in targets)))
     paged = targets + (["gnb-c"] if extra == "paged-c" else [])
     if extra == "unpaged-c":
         paged = [g for g in paged if g != "gnb-c"]
@@ -177,7 +178,7 @@ def build(arm):
         all3 = ["gnb-a", "gnb-b", "gnb-c"]
         amf(285.20, "Paging sent to 3/3 gNB(s) serving the registration area: 5G-S-TMSI=(1, 0, 0xc0000002), attempt 2")
         if demo:
-            amfd(285.20, "Paging sent to 3/3 ue=%s scope=registration-area targets=[gNB 0x1,gNB 0x2,gNB 0x3] attempt 2" % SUPI)
+            amfd(285.20, "Paging sent to 3/3 ue=%s scope=registration-area targets=[gNB 0x1,gNB 0x2,gNB 0x3] attempt 2" % UE)
         for g in all3:
             gnb(g, 285.199, "PAGING from AMF[0]: matched 1 served TAI(s); triggering RRC Paging")
     ue(280.25 + t_ans, "nextgsim_ue::rrc::task", "Paged by cell 0 in RRC_IDLE: 5G-S-TMSI [01, 00, c0, 00, 00, 02]")
@@ -188,7 +189,7 @@ def build(arm):
     amf(280.33 + t_ans, "Service Request from CM-IDLE: UE 2 -> 3, Service Accept in Initial Context Setup with 1 "
                 "PDU session(s) (page answered, T3513 stopped)")
     if demo:
-        amfd(280.33 + t_ans, "page answered ue=%s via gNB 0x2 attempt %d" % (SUPI, 2 if t_ans else 1))
+        amfd(280.33 + t_ans, "page answered ue=%s via gNB 0x2 attempt %d" % (UE, 2 if t_ans else 1))
     ue(280.40 + t_ans, "nextgsim_ue::nas::mm::orchestrator", "Service Accept received")
     files = {"%s.log" % k: "\n".join(v) + "\n" for k, v in f.items()}
     files["ping.txt"] = ("PING 10.45.0.2 (10.45.0.2) 56(84) bytes of data.\n"

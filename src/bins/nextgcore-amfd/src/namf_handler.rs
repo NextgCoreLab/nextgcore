@@ -3,6 +3,7 @@
 //! Port of src/amf/namf-handler.c - Namf-comm service handlers
 
 use crate::context::{amf_self, AmfSess, AmfUe, PagingContext, RanUe, ResourceStatus};
+use nextgcore_sbi::log_redact::log_ue;
 
 // ============================================================================
 // N1N2 Message Transfer Types
@@ -562,7 +563,7 @@ pub fn handle_sm_context_status(
 ) -> NamfHandlerResult<()> {
     log::info!(
         "[{}:{}] SM context status: {:?}",
-        amf_ue.supi.as_deref().unwrap_or("unknown"),
+        amf_ue.log_name(),
         sess.psi,
         notification.resource_status
     );
@@ -576,7 +577,7 @@ pub fn handle_sm_context_status(
     {
         log::info!(
             "[{}:{}] Session fully released",
-            amf_ue.supi.as_deref().unwrap_or("unknown"),
+            amf_ue.log_name(),
             sess.psi
         );
         // Note: Trigger session removal
@@ -652,7 +653,7 @@ pub fn dereg_reason_is_local(reason: DeregistrationReason) -> bool {
 pub fn handle_dereg_notify(amf_ue: &AmfUe, data: &DeregistrationData) -> NamfHandlerResult<()> {
     log::info!(
         "[{}] Deregistration notify: reason={:?}, access={:?}",
-        amf_ue.supi.as_deref().unwrap_or("unknown"),
+        amf_ue.log_name(),
         data.dereg_reason,
         data.access_type
     );
@@ -660,7 +661,7 @@ pub fn handle_dereg_notify(amf_ue: &AmfUe, data: &DeregistrationData) -> NamfHan
     if data.access_type != AccessType::ThreeGppAccess {
         log::info!(
             "[{}] Non-3GPP-access dereg-notify accepted without 3GPP action",
-            amf_ue.supi.as_deref().unwrap_or("unknown")
+            amf_ue.log_name()
         );
         return Ok(());
     }
@@ -680,7 +681,7 @@ pub fn handle_dereg_notify(amf_ue: &AmfUe, data: &DeregistrationData) -> NamfHan
     }
     log::info!(
         "[{}] {} deregistration enqueued (reregistration_required={})",
-        amf_ue.supi.as_deref().unwrap_or("unknown"),
+        amf_ue.log_name(),
         if local { "Local" } else { "Network-initiated" },
         reregistration_required
     );
@@ -795,7 +796,7 @@ pub fn send_event_notification(
 ) -> NamfHandlerResult<()> {
     log::info!(
         "[{}] Sending event notification: type={:?}, state={:?}",
-        notification.supi,
+        log_ue(&notification.supi),
         notification.event_type,
         notification.state
     );
@@ -952,7 +953,7 @@ fn queue_idle_ue_page(
 
     log::info!(
         "[{}] Paging initiated: TMSI=0x{:08x}, TAC={}, PSI={:?}",
-        amf_ue.supi.as_deref().unwrap_or("unknown"),
+        amf_ue.log_name(),
         tmsi,
         tac,
         pdu_session_id
@@ -1128,7 +1129,7 @@ pub fn page_idle_ue_for_positioning(
             start_paging_nwdaf_hint(amf_ue);
             log::info!(
                 "[{}] Paging initiated for a positioning transfer",
-                amf_ue.supi.as_deref().unwrap_or("unknown")
+                amf_ue.log_name()
             );
         }
         crate::context::PagingJoin::Joined => {}

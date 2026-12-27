@@ -14,10 +14,10 @@
 //!   it names.
 //! - **Log lines**, `[demo:d440c-nwdaf-paging]`, info level so a release build
 //!   keeps them:
-//!   - `Paging sent to N/M ue=<supi> scope=<scope> targets=[gNB 0x..,..] attempt K`, after
+//!   - `Paging sent to N/M ue=<name of log_ue> scope=<scope> targets=[gNB 0x..,..] attempt K`, after
 //!     the base `Paging sent to ...` line, which is unchanged. `<scope>` is one
 //!     of `nwdaf-mobility`, `last-known`, `recommended` or `registration-area`.
-//!   - `page answered ue=<supi> via gNB 0x.. attempt K`, when a Service Request
+//!   - `page answered ue=<name of log_ue> via gNB 0x.. attempt K`, when a Service Request
 //!     answers the page.
 //! - **Assistance Data for Recommended Cells, built from the prediction.** On a
 //!   first attempt steered by the NWDAF, the PAGING's Assistance Data for Paging
@@ -36,6 +36,7 @@
 //! `nextgcore_metrics::nf::render_common`, and `install` logs the banner.
 
 use crate::context::{PagingStrategy, PlmnId};
+use nextgcore_sbi::log_redact::log_ue;
 
 /// The demo key (nextgsim#458 convention).
 pub const DEMO_KEY: &str = "d440c-nwdaf-paging";
@@ -123,7 +124,7 @@ impl Scope {
     }
 }
 
-/// `Paging sent to N/M ue=<supi> scope=<scope> targets=[gNB 0x..,..] attempt K`.
+/// `Paging sent to N/M ue=<name of log_ue> scope=<scope> targets=[gNB 0x..,..] attempt K`.
 /// A target whose gNB ID is unknown is `gNB ?`.
 pub fn paging_sent_line(
     sent: usize,
@@ -137,17 +138,19 @@ pub fn paging_sent_line(
         .map(|g| g.map_or_else(|| "gNB ?".to_string(), |g| format!("gNB 0x{g:x}")))
         .collect();
     format!(
-        "Paging sent to {sent}/{} ue={supi} scope={} targets=[{}] attempt {attempt}",
+        "Paging sent to {sent}/{} ue={} scope={} targets=[{}] attempt {attempt}",
         gnb_ids.len(),
+        log_ue(supi),
         scope.as_str(),
         targets.join(",")
     )
 }
 
-/// `page answered ue=<supi> via gNB 0x.. attempt K`.
+/// `page answered ue=<name of log_ue> via gNB 0x.. attempt K`.
 pub fn page_answered_line(supi: &str, gnb_id: Option<u32>, attempt: u32) -> String {
     let via = gnb_id.map_or_else(|| "an unknown gNB".to_string(), |g| format!("gNB 0x{g:x}"));
-    format!("page answered ue={supi} via {via} attempt {attempt}")
+    let ue = log_ue(supi);
+    format!("page answered ue={ue} via {via} attempt {attempt}")
 }
 
 /// The Recommended Cells for Paging the demo sends on an NWDAF-steered first
@@ -255,20 +258,29 @@ mod tests {
     fn the_demo_lines_carry_scope_targets_and_attempt() {
         assert_eq!(
             paging_sent_line(1, "imsi-1", Scope::NwdafMobility, &[Some(0x2)], 1),
-            "Paging sent to 1/1 ue=imsi-1 scope=nwdaf-mobility targets=[gNB 0x2] attempt 1"
+            format!(
+                "Paging sent to 1/1 ue={} scope=nwdaf-mobility targets=[gNB 0x2] attempt 1",
+                log_ue("imsi-1")
+            )
         );
         assert_eq!(
             paging_sent_line(2, "imsi-1", Scope::RegistrationArea, &[Some(0x0), None], 2),
-            "Paging sent to 2/2 ue=imsi-1 scope=registration-area targets=[gNB 0x0,gNB ?] attempt 2",
+            format!("Paging sent to 2/2 ue={} scope=registration-area targets=[gNB 0x0,gNB ?] attempt 2", log_ue("imsi-1")),
             "gNB ID 0 is a real ID; an unknown one is `?`"
         );
         assert_eq!(
             page_answered_line("imsi-001010000000001", Some(0x2), 1),
-            "page answered ue=imsi-001010000000001 via gNB 0x2 attempt 1"
+            format!(
+                "page answered ue={} via gNB 0x2 attempt 1",
+                log_ue("imsi-001010000000001")
+            )
         );
         assert_eq!(
             page_answered_line("imsi-1", Some(0x0), 1),
-            "page answered ue=imsi-1 via gNB 0x0 attempt 1"
+            format!(
+                "page answered ue={} via gNB 0x0 attempt 1",
+                log_ue("imsi-1")
+            )
         );
     }
 

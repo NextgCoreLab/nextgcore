@@ -215,7 +215,7 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
      permitted selection, so an empty NEA intersection stays NEA0.
    - `Knas_int / Knas_enc = nextgcore_kdf_nas_5gs(0x02 | 0x01, alg, Kamf)`.
 
-   Logs the E2E anchor `[{supi}] keys derived; selected NIA{} / NEA{}`.
+   Logs the E2E anchor `[{ue}] keys derived; selected NIA{} / NEA{}`.
 
 10. **AMF → UE: Security Mode Command (protected).** The plain SMC is built by
     `gmm_build::build_security_mode_command` (replaying the UE's *actual*
@@ -312,7 +312,7 @@ UE            gNB           AMF(amfd)        AUSF(ausfd)      UDM(udmd)     UDR(
     (`gmm_fsm.transition_to_registered`). The UE's NAS **Registration Complete**
     (handled in `handle_uplink_nas_transport`, `REGISTRATION_COMPLETE` arm) sets
     `registered = true` and promotes `next_guti` to the current 5G-GUTI, logging
-    `[{suci}] Registration Complete (5G-TMSI=0x…)`.
+    `[{ue}] Registration Complete (5G-TMSI=0x…)`.
 
 ## Post-registration: UE policy / URSP delivery
 

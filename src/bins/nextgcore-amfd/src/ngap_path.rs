@@ -11,6 +11,8 @@
 //! This implementation uses sctp-proto, which is wire-compatible with nextgsim's
 //! SCTP implementation. Both use SCTP-over-UDP (RFC 6951).
 
+use crate::context::log_name;
+use nextgcore_sbi::log_redact::log_ue;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -673,7 +675,7 @@ fn spawn_registration_status_update(
                         "[{}] RegistrationStatusUpdate to {}:{} failed ({e}); the old AMF \
                          releases its copy on its own guard timer (TS 23.502 §4.2.2.2.2 \
                          step 5)",
-                        pending.supi,
+                        log_ue(&pending.supi),
                         pending.peer_host,
                         pending.peer_port
                     );
@@ -713,7 +715,7 @@ fn spawn_registration_status_update(
             log::info!(
                 "[{}] RegistrationStatusUpdate to {}:{} re-sent ({resends}): an earlier \
                  unanswered update may have landed after it (#1820)",
-                pending.supi,
+                log_ue(&pending.supi),
                 pending.peer_host,
                 pending.peer_port
             );
@@ -2498,6 +2500,8 @@ impl UeNasContext {
 
     /// The identity of `claim` is this UE's.
     fn take_identity(&mut self, claim: ClaimedIdentity) {
+        let ue = log_ue(&claim.supi);
+        log::debug!("UE {}: {ue} in the log is {}", self.amf_ue.id, claim.supi);
         if self.amf_ue.supi.is_none() {
             // A SUCI sent before the claim may be another subscriber's.
             self.suci.clear();
@@ -2521,6 +2525,12 @@ impl UeNasContext {
     /// The AUSF confirmed that the UE on this connection is `supi`. What was claimed is
     /// the UE's if it was that subscriber's, and is dropped otherwise.
     fn authenticated_as(&mut self, supi: &str) {
+        log::debug!(
+            "UE {}, {} so far, is {} in the log from now on: {supi}",
+            self.amf_ue.id,
+            self.amf_ue.log_name(),
+            log_ue(supi)
+        );
         if let Some(claim) = self.claimed_identity.take() {
             if claim.supi == supi {
                 self.take_identity(*claim);
@@ -3416,7 +3426,10 @@ async fn restore_udm_registration(
     wanted: &tokio::sync::Notify,
     waited: bool,
 ) {
-    let what = format!("[{supi}] the restore of the registration at the UDM");
+    let what = format!(
+        "[{}] the restore of the registration at the UDM",
+        log_ue(supi)
+    );
     let mut n = 1;
     loop {
         let restored = crate::sbi_path::call_udm_uecm_registration(
@@ -6574,7 +6587,7 @@ impl NgapServer {
                     state.guti_is_accepted();
                     log::info!(
                         "[{}] Registration Complete (5G-TMSI=0x{:08x})",
-                        state.suci,
+                        state.amf_ue.log_name(),
                         state.amf_ue.current_guti.tmsi
                     );
                 });
@@ -6634,13 +6647,13 @@ impl NgapServer {
                             log::info!(
                                 "[{}] Configuration Update Complete: 5G-GUTI reallocated \
                                  (5G-TMSI=0x{:08x})",
-                                state.suci,
+                                state.amf_ue.log_name(),
                                 state.amf_ue.current_guti.tmsi
                             );
                         } else {
                             log::info!(
                                 "[{}] Configuration Update Complete: T3555 stopped",
-                                state.suci
+                                state.amf_ue.log_name()
                             );
                         }
                     } else {
@@ -7027,12 +7040,12 @@ impl NgapServer {
         });
 
         log::info!(
-            "Registration Request: type={}, ngKSI={}/{}, identity_type={}, suci={:?}",
+            "Registration Request: type={}, ngKSI={}/{}, identity_type={}, suci={}",
             req.registration_type,
             req.tsc,
             req.ksi,
             req.identity_type,
-            req.suci
+            log_name(req.suci.as_deref())
         );
 
         // TS 23.501 §5.40. Served as an ordinary registration, by the same checks.
@@ -7672,17 +7685,19 @@ impl NgapServer {
 
         if matched_next_guti {
             log::info!(
-                "[{supi}] Registration presents the REALLOCATED 5G-GUTI \
+                "[{ue}] Registration presents the REALLOCATED 5G-GUTI \
                  (5G-TMSI=0x{:08x}), which the UE never acknowledged: once the UE is \
                  authenticated, the old one is invalid (TS 24.501 §5.4.4.6 b)-1) ii))",
-                presented.tmsi
+                presented.tmsi,
+                ue = log_ue(&supi)
             );
         } else {
             log::info!(
-                "[{supi}] Registration with a 5G-GUTI this AMF issued \
+                "[{ue}] Registration with a 5G-GUTI this AMF issued \
                  (5G-TMSI=0x{:08x}): UE identified from the held context, to be \
                  authenticated; no Identity Request needed (TS 23.502 §4.2.2.2.2)",
-                presented.tmsi
+                presented.tmsi,
+                ue = log_ue(&supi)
             );
         }
 
@@ -8053,7 +8068,10 @@ impl NgapServer {
                 log::info!("Authentication Request sent to UE {amf_ue_ngap_id}");
             }
             Err(e) => {
-                log::error!("AUSF authentication failed for {}: {e}", state.suci);
+                log::error!(
+                    "AUSF authentication failed for {}: {e}",
+                    log_name(Some(&state.authentication_identity()))
+                );
                 self.authentication_not_performed(
                     association_id,
                     amf_ue_ngap_id,
@@ -8437,17 +8455,7 @@ impl NgapServer {
         }
 
         // Verify HRES* against HXRES* (TS 33.501 Section 6.1.3.2.0)
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(state.amf_ue.rand);
-        hasher.update(rs);
-        let digest = hasher.finalize();
-        let mut hres_star = [0u8; 16];
-        hres_star.copy_from_slice(&digest[16..32]);
-        let mut expected = [0u8; 16];
-        expected.copy_from_slice(&state.amf_ue.hxres_star[..16]);
-
-        if hres_star != expected {
+        if !crate::gmm_handler::is_res_star_right(&state.amf_ue, &rs) {
             log::error!("UE {amf_ue_ngap_id}: HXRES* verification failed");
             self.ue_auth_state.insert(amf_ue_ngap_id, state);
             return self
@@ -8746,9 +8754,10 @@ impl NgapServer {
         state.amf_ue.knas_enc.copy_from_slice(&knas_enc);
 
         log::info!(
-            "[{supi}] keys derived; selected NIA{} / NEA{}",
+            "[{ue}] keys derived; selected NIA{} / NEA{}",
             state.amf_ue.selected_int_algorithm,
-            state.amf_ue.selected_enc_algorithm
+            state.amf_ue.selected_enc_algorithm,
+            ue = log_ue(&supi)
         );
 
         // Security Mode Command: plain inner built by gmm_build (replaying the
@@ -8934,7 +8943,7 @@ impl NgapServer {
         match id_type {
             t if t == mobile_identity_type::SUCI => {
                 if let Some((suci, plmn)) = parse_suci_identity(content) {
-                    log::info!("Identity Response: SUCI {suci}");
+                    log::info!("Identity Response: SUCI {ue}", ue = log_ue(&suci));
                     self.ue_auth_state.with_mut(amf_ue_ngap_id, |state| {
                         // The UE is now authenticated by this SUCI, not by a 5G-GUTI.
                         state.drop_claim();
@@ -11113,8 +11122,9 @@ impl NgapServer {
             .filter(|s| s.registered && s.amf_ue.supi.as_deref() == Some(supi))
         else {
             log::warn!(
-                "UE {amf_ue_ngap_id} authenticated as {supi}, but UE {old_id}, whose context \
-                 it stood in for, no longer holds a registered context of that subscriber"
+                "UE {amf_ue_ngap_id} authenticated as {ue}, but UE {old_id}, whose context \
+                 it stood in for, no longer holds a registered context of that subscriber",
+                ue = log_ue(&supi)
             );
             return false;
         };
@@ -11134,8 +11144,9 @@ impl NgapServer {
         self.ue_auth_state.insert(amf_ue_ngap_id, live);
         self.rekey_ue_sessions(old_id, amf_ue_ngap_id);
         log::info!(
-            "[{supi}] authenticated and secured: the context of UE {old_id} moves to UE \
-             {amf_ue_ngap_id} (TS 24.501 §4.4.4.3)"
+            "[{ue}] authenticated and secured: the context of UE {old_id} moves to UE \
+             {amf_ue_ngap_id} (TS 24.501 §4.4.4.3)",
+            ue = log_ue(&supi)
         );
         if !old.cm_idle {
             self.release_old_connection(
@@ -13976,7 +13987,7 @@ impl NgapServer {
         log::info!(
             "[{}] Local deregistration of UE {amf_ue_ngap_id}: a new AMF serves it \
              (TS 23.502 §4.2.2.2.2 step 14d); no NAS is sent",
-            state.amf_ue.supi.as_deref().unwrap_or("unknown")
+            state.amf_ue.log_name()
         );
         self.drop_registration_locally(amf_ue_ngap_id, &state, true, None)
             .await;
@@ -14108,7 +14119,7 @@ impl NgapServer {
                 && old.association_id == association_id
                 && old.ran_ue_ngap_id == ran_ue_ngap_id;
             log::info!(
-                "[{supi}] Initial registration of a genuine UE (now UE {amf_ue_ngap_id}): \
+                "[{ue}] Initial registration of a genuine UE (now UE {amf_ue_ngap_id}): \
                  deleting its earlier context UE {old_id} ({}, {} PDU session(s)) and \
                  releasing its sessions at the SMF (TS 24.501 §5.5.1.2.8 f), TS 23.502 \
                  §4.2.2.2.2 step 14d)",
@@ -14119,7 +14130,8 @@ impl NgapServer {
                 } else {
                     "CM-CONNECTED, N2 connection released"
                 },
-                self.held_session_count(old_id)
+                self.held_session_count(old_id),
+                ue = log_ue(&supi)
             );
             self.drop_registration_locally(old_id, &old, !n2_reused, Some(amf_ue_ngap_id))
                 .await;
@@ -14128,9 +14140,10 @@ impl NgapServer {
         let carried = self.held_session_count(amf_ue_ngap_id);
         if carried > 0 {
             log::info!(
-                "[{supi}] Initial registration of UE {amf_ue_ngap_id} carries {carried} PDU \
+                "[{ue}] Initial registration of UE {amf_ue_ngap_id} carries {carried} PDU \
                  session(s) from its earlier registration: released at the SMF \
-                 (TS 23.502 §4.2.2.2.2 step 14d)"
+                 (TS 23.502 §4.2.2.2.2 step 14d)",
+                ue = log_ue(&supi)
             );
             self.offload_superseded_releases(amf_ue_ngap_id, amf_ue_ngap_id);
             self.forget_ue_sessions(amf_ue_ngap_id);
@@ -18639,9 +18652,10 @@ impl NgapServer {
             UL_NRPPA_DROPPED_NO_CONSUMER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             log::warn!(
                 "Uplink UE-associated NRPPa (association {association_id}, \
-                 amf_ue_ngap_id {amf_ue_ngap_id}, supi {supi:?}, Routing ID LMF \
+                 amf_ue_ngap_id {amf_ue_ngap_id}, {}, Routing ID LMF \
                  {named_lmf:?}) dropped: no LMF N2 'NRPPa' subscription it can be \
-                 (no ErrorIndication sent — transparent relay, TS 23.273 Section 6.11)"
+                 (no ErrorIndication sent — transparent relay, TS 23.273 Section 6.11)",
+                log_name(supi.as_deref())
             );
             return Ok(());
         };
@@ -20446,7 +20460,10 @@ impl NgapServer {
             }
             if let Err(e) = crate::sbi_path::call_udm_uecm_deregistration(&udm, &supi, &guami).await
             {
-                log::warn!("[{supi}] UDM purge for a registration that ended failed: {e}");
+                log::warn!(
+                    "[{ue}] UDM purge for a registration that ended failed: {e}",
+                    ue = log_ue(&supi)
+                );
             }
         }));
     }
@@ -23330,10 +23347,10 @@ impl NgapServer {
         let Some(amf_ue_ngap_id) = found else {
             log::warn!(
                 "EPS→5GS: Relocation Cancel Request (seq={}) from MME {} names no preparation \
-                 here ({:?}, TEID {:#x}); answering 'IMSI/IMEI not known'",
+                 here ({}, TEID {:#x}); answering 'IMSI/IMEI not known'",
                 cancel.seq,
                 cancel.mme_peer,
-                cancel.supi,
+                log_name(cancel.supi.as_deref()),
                 cancel.amf_teid
             );
             cancel
@@ -26640,7 +26657,7 @@ impl NgapServer {
                 "NWDAF UE mobility: ue={} neither predicted=({}, 0x{:09x}) nor the last \
                  known cell is owned by a connected gNB serving the registration area; \
                  paging the area",
-                paging.supi.as_deref().unwrap_or("unknown"),
+                log_name(paging.supi.as_deref()),
                 crate::nwdaf_mobility::plmn_label(&cell.plmn_id),
                 cell.nci
             );
@@ -27181,7 +27198,10 @@ async fn subscribe_to_udm_sdm(
 /// UE. A failure is logged: the registration has its new subscription either way.
 async fn end_replaced_sdm_subscription(udm: &Producer, supi: &str, old: &str) {
     if let Err(e) = crate::sbi_path::call_udm_sdm_unsubscribe(udm, supi, old).await {
-        log::warn!("[{supi}] Nudm_SDM_Unsubscribe({old}) of the replaced subscription failed: {e}");
+        log::warn!(
+            "[{ue}] Nudm_SDM_Unsubscribe({old}) of the replaced subscription failed: {e}",
+            ue = log_ue(&supi)
+        );
     }
 }
 
@@ -27600,7 +27620,10 @@ fn uav_geofence_config() -> (f64, f64, f64, f64, f64, f64) {
 /// authorization rather than calling an external NF. Replace with a real USS
 /// client when the UTM interface is productionized.
 fn notify_uss_authorization(caa_id: &str, suci: &str) {
-    log::info!("[UAV UTM stub] USS authorization accepted (stub): CAA-ID={caa_id}, SUCI={suci}");
+    log::info!(
+        "[UAV UTM stub] USS authorization accepted (stub): CAA-ID={caa_id}, SUCI={ue}",
+        ue = log_ue(&suci)
+    );
 }
 
 /// Whether a UEContextReleaseRequest Cause is a COMMUNICATION FAILURE rather than an
@@ -33059,7 +33082,8 @@ mod tests {
             });
             let ue = 464_301u64 + i as u64;
             let supi = format!("imsi-00101000046430{i}");
-            let lines = nextgcore_core::test_log::watch(format!("ue={supi} "));
+            let name = log_ue(&supi);
+            let lines = nextgcore_core::test_log::watch(format!("ue={name} "));
             insert_nwdaf_ue(&ngap, ue, base + 1, Some(&supi), Some(1));
             queue_paging(&ngap, ue);
             assert!(nwdaf_answer_applied(ue).await, "released");
@@ -33100,14 +33124,14 @@ mod tests {
                 assert_eq!(demo.len(), 2, "{demo:?}");
                 assert!(
                     demo[0].ends_with(&format!(
-                        "[demo:d440c-nwdaf-paging] Paging sent to 2/2 ue={supi} \
+                        "[demo:d440c-nwdaf-paging] Paging sent to 2/2 ue={name} \
                          scope=nwdaf-mobility targets=[gNB 0x2,gNB 0x1] attempt 1"
                     )),
                     "{demo:?}"
                 );
                 assert!(
                     demo[1].contains(&format!(
-                        "[demo:d440c-nwdaf-paging] Paging sent to 4/4 ue={supi} \
+                        "[demo:d440c-nwdaf-paging] Paging sent to 4/4 ue={name} \
                          scope=registration-area targets=["
                     )) && demo[1].ends_with("] attempt 2"),
                     "{demo:?}"
@@ -33146,7 +33170,8 @@ mod tests {
         let ue = 464_321u64;
         let supi = "imsi-001010000464321";
         nextgcore_core::test_log::init();
-        let lines = nextgcore_core::test_log::watch(format!("ue={supi} "));
+        let name = log_ue(&supi);
+        let lines = nextgcore_core::test_log::watch(format!("ue={name} "));
         insert_nwdaf_ue(&ngap, ue, base + 1, Some(supi), Some(1));
         queue_paging(&ngap, ue);
         assert!(nwdaf_answer_applied(ue).await, "released");
@@ -33164,7 +33189,7 @@ mod tests {
         assert_eq!(demo.len(), 1, "{demo:?}");
         assert!(
             demo[0].ends_with(&format!(
-                "[demo:d440c-nwdaf-paging] Paging sent to 1/1 ue={supi} scope=last-known \
+                "[demo:d440c-nwdaf-paging] Paging sent to 1/1 ue={name} scope=last-known \
                  targets=[gNB 0x1] attempt 1"
             )),
             "{demo:?}"
@@ -33215,7 +33240,8 @@ mod tests {
                 .read()
                 .unwrap()
                 .paging_add(paging);
-            let lines = nextgcore_core::test_log::watch(format!("page answered ue={supi} "));
+            let name = log_ue(&supi);
+            let lines = nextgcore_core::test_log::watch(format!("page answered ue={name} "));
 
             let pdu = service_request_initial_ue(protected_service_request([0; 4], old_id as u32));
             let _ = ngap.handle_initial_ue_message(assoc, &pdu).await;
@@ -33232,7 +33258,7 @@ mod tests {
                 assert_eq!(answered.len(), 1, "{answered:?}");
                 assert!(
                     answered[0].ends_with(&format!(
-                        "[demo:d440c-nwdaf-paging] page answered ue={supi} via gNB 0x7 attempt 2"
+                        "[demo:d440c-nwdaf-paging] page answered ue={name} via gNB 0x7 attempt 2"
                     )),
                     "{answered:?}"
                 );
@@ -33309,7 +33335,8 @@ mod tests {
             insert_connected_ue(&ngap, ue, ran, base + 1);
             ngap.ue_auth_state
                 .with_mut(ue, |s| s.amf_ue.supi = Some(supi.clone()));
-            let lines = nextgcore_core::test_log::watch(format!("ue={supi} "));
+            let name = log_ue(&supi);
+            let lines = nextgcore_core::test_log::watch(format!("ue={name} "));
             ngap.handle_ue_context_release_complete(
                 base + 1,
                 &release_complete_with(ue, ran, Some(nextgsim_recommendation())),
@@ -33346,14 +33373,14 @@ mod tests {
                 assert_eq!(demo.len(), 2, "{demo:?}");
                 assert!(
                     demo[0].ends_with(&format!(
-                        "[demo:d440a-ai-paging] Paging sent to 2/2 ue={supi} \
+                        "[demo:d440a-ai-paging] Paging sent to 2/2 ue={name} \
                          scope=recommended targets=[gNB 0x1,gNB 0x2] attempt 1"
                     )),
                     "{demo:?}"
                 );
                 assert!(
                     demo[1].contains(&format!(
-                        "[demo:d440a-ai-paging] Paging sent to 3/3 ue={supi} \
+                        "[demo:d440a-ai-paging] Paging sent to 3/3 ue={name} \
                          scope=registration-area targets=["
                     )) && demo[1].ends_with("] attempt 2"),
                     "{demo:?}"
@@ -33393,7 +33420,8 @@ mod tests {
         ngap.ue_auth_state
             .with_mut(ue, |s| s.amf_ue.supi = Some(supi.to_string()));
         nextgcore_core::test_log::init();
-        let lines = nextgcore_core::test_log::watch(format!("ue={supi} "));
+        let name = log_ue(&supi);
+        let lines = nextgcore_core::test_log::watch(format!("ue={name} "));
         ngap.handle_ue_context_release_complete(base + 1, &release_complete_with(ue, 73, None))
             .await
             .expect("handled");
@@ -33412,7 +33440,7 @@ mod tests {
         assert_eq!(demo.len(), 1, "{demo:?}");
         assert!(
             demo[0].contains(&format!(
-                "[demo:d440a-ai-paging] Paging sent to 3/3 ue={supi} scope=registration-area \
+                "[demo:d440a-ai-paging] Paging sent to 3/3 ue={name} scope=registration-area \
                  targets=["
             )) && demo[0].ends_with("] attempt 1"),
             "{demo:?}"
@@ -33457,7 +33485,8 @@ mod tests {
                 .read()
                 .unwrap()
                 .paging_add(paging);
-            let lines = nextgcore_core::test_log::watch(format!("page answered ue={supi} "));
+            let name = log_ue(&supi);
+            let lines = nextgcore_core::test_log::watch(format!("page answered ue={name} "));
 
             let pdu = service_request_initial_ue(protected_service_request([0; 4], old_id as u32));
             let _ = ngap.handle_initial_ue_message(assoc, &pdu).await;
@@ -33474,7 +33503,7 @@ mod tests {
                 assert_eq!(answered.len(), 1, "{answered:?}");
                 assert!(
                     answered[0].ends_with(&format!(
-                        "[demo:d440a-ai-paging] page answered ue={supi} via gNB 0x6 attempt 1"
+                        "[demo:d440a-ai-paging] page answered ue={name} via gNB 0x6 attempt 1"
                     )),
                     "{answered:?}"
                 );
