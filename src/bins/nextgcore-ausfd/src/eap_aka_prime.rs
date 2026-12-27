@@ -598,8 +598,10 @@ pub struct EapAkaSession {
     pub ck_prime: [u8; 16],
     /// IK' (from the UDM transformed AV)
     pub ik_prime: [u8; 16],
-    /// KAUSF (MSB 256 bits of EMSK per TS 33.501 Annex F)
+    /// KAUSF (MSB 256 bits of EMSK per TS 33.501 Annex F). Zero for NSWO, which has none.
     pub kausf: [u8; 32],
+    /// The MSK (RFC 9048 §3.3), only for NSWO (TS 33.501 Annex S.3.2 step 15)
+    pub msk: Option<[u8; 64]>,
     /// K_aut for AT_MAC computation (RFC 5448 key hierarchy)
     pub k_aut: [u8; 32],
     /// The SUPI, in its TS 29.571 form; the keys use its [`key_identity`]
@@ -614,7 +616,7 @@ pub struct EapAkaSession {
 }
 
 /// Manual `Debug` (no-auth-material-in-logs): the authentication material in
-/// this type (rand, autn, xres, ck_prime, ik_prime, kausf, k_aut) prints as `<redacted>`, so a future
+/// this type (rand, autn, xres, ck_prime, ik_prime, kausf, msk, k_aut) prints as `<redacted>`, so a future
 /// `{:?}` in a log line cannot leak it.
 impl std::fmt::Debug for EapAkaSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -627,6 +629,7 @@ impl std::fmt::Debug for EapAkaSession {
         d.field("ck_prime", &"<redacted>");
         d.field("ik_prime", &"<redacted>");
         d.field("kausf", &"<redacted>");
+        d.field("msk", &"<redacted>");
         d.field("k_aut", &"<redacted>");
         d.field("identity", &self.identity);
         d.field("serving_network_name", &self.serving_network_name);
@@ -646,6 +649,7 @@ impl Drop for EapAkaSession {
         self.ck_prime.zeroize();
         self.ik_prime.zeroize();
         self.kausf.zeroize();
+        self.msk.zeroize();
         self.k_aut.zeroize();
     }
 }
@@ -662,6 +666,7 @@ impl EapAkaSession {
             ck_prime: [0u8; 16],
             ik_prime: [0u8; 16],
             kausf: [0u8; 32],
+            msk: None,
             k_aut: [0u8; 32],
             identity: String::new(),
             serving_network_name: serving_network_name.to_string(),
@@ -710,7 +715,8 @@ impl EapAkaSession {
     /// received from the UDM (TS 33.501 §6.1.3.1: RAND, AUTN, XRES, CK', IK').
     ///
     /// Derives the RFC 5448 key hierarchy from CK'/IK' and the
-    /// [`key_identity`] of `supi`, sets K_aut for AT_MAC and KAUSF = MSB256(EMSK).
+    /// [`key_identity`] of `supi`, sets K_aut for AT_MAC and KAUSF = MSB256(EMSK),
+    /// or for NSWO the MSK alone.
     pub fn init_from_transformed_av(
         &mut self,
         rand: &[u8; 16],
@@ -729,7 +735,11 @@ impl EapAkaSession {
 
         let keys = derive_keys_aka_prime(ck_prime, ik_prime, key_identity(supi));
         self.k_aut = keys.k_aut;
-        self.kausf = kausf_from_emsk(&keys.emsk);
+        if self.serving_network_name == crate::nausf_handler::NSWO_NETWORK {
+            self.msk = Some(keys.msk);
+        } else {
+            self.kausf = kausf_from_emsk(&keys.emsk);
+        }
 
         self.state = EapAkaState::Challenge;
         self.identifier = self.identifier.wrapping_add(1);

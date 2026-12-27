@@ -4398,11 +4398,13 @@ struct UeAccess<'a> {
     /// `cellCagInfo`; empty without it.
     cell_cags: Vec<&'a str>,
     disaster_roaming: bool,
+    /// Non-seamless WLAN offload (TS 33.501 Annex S).
+    nswo: bool,
 }
 
 impl<'a> UeAccess<'a> {
     /// The answer is a refusal when a member has not its type, or asks for an authentication
-    /// that this UDM does not have: NSWO, AUN3 and N5GC devices.
+    /// that this UDM does not have: AUN3 and N5GC devices.
     fn of(auth_info: &'a serde_json::Value) -> Result<Self, Box<SbiResponse>> {
         let incorrect = |member: &str| {
             let detail = format!("AuthenticationInfoRequest.{member} is not valid");
@@ -4413,7 +4415,8 @@ impl<'a> UeAccess<'a> {
             Some(value) => value.as_bool().ok_or_else(|| incorrect(member)),
         };
         let disaster_roaming = is_set("disasterRoamingInd")?;
-        for member in ["nswoInd", "aun3Ind", "n5gcInd"] {
+        let nswo = is_set("nswoInd")?;
+        for member in ["aun3Ind", "n5gcInd"] {
             if is_set(member)? {
                 return Err(Box::new(send_problem(
                     501,
@@ -4434,6 +4437,7 @@ impl<'a> UeAccess<'a> {
         Ok(Self {
             cell_cags,
             disaster_roaming,
+            nswo,
         })
     }
 }
@@ -4544,22 +4548,27 @@ async fn generate_auth_data(
         }
     };
 
+    // #3202: before anything is read for the UE.
+    let access = match UeAccess::of(&auth_info) {
+        Ok(access) => access,
+        Err(refusal) => return *refusal,
+    };
     // TS 33.501 §6.1.2: verify the serving network name is well-formed before
     // generating any authentication material (anti-bidding-down: a malformed
-    // or non-5G SNN must not yield a 5G AV).
-    if !validate_serving_network_name(serving_network_name) {
+    // or non-5G SNN must not yield a 5G AV). For NSWO it is the Access Network Identity
+    // (Annex S.3.2 step 5), which is for nothing else.
+    let is_valid = if access.nswo {
+        serving_network_name == "5G:NSWO"
+    } else {
+        validate_serving_network_name(serving_network_name)
+    };
+    if !is_valid {
         return send_problem(
             403,
             "SERVING_NETWORK_NOT_AUTHORIZED",
             &format!("Invalid serving network name '{serving_network_name}'"),
         );
     }
-
-    // #3202: before anything is read for the UE.
-    let access = match UeAccess::of(&auth_info) {
-        Ok(access) => access,
-        Err(refusal) => return *refusal,
-    };
     if access.disaster_roaming
         && !udm_self()
             .read()
@@ -4636,6 +4645,19 @@ async fn generate_auth_data(
         .get("authenticationMethod")
         .and_then(|v| v.as_str())
         .unwrap_or("5G_AKA");
+    // TS 33.501 Annex S.3.2 step 7; TS 29.505 Table 5.4.2.2-1: absent is not allowed.
+    if access.nswo && auth_sub_json["nswoAllowed"] != true {
+        return send_problem(
+            403,
+            "AUTHENTICATION_REJECTED",
+            "the subscription does not allow NSWO",
+        );
+    }
+    let auth_method = if access.nswo {
+        "EAP_AKA_PRIME"
+    } else {
+        auth_method
+    };
     if auth_method != "5G_AKA" && auth_method != "EAP_AKA_PRIME" {
         return send_problem(
             501,
@@ -4706,7 +4728,6 @@ async fn generate_auth_data(
         ue.clone()
     };
 
-    ue.serving_network_name = Some(serving_network_name.to_string());
     ue.supi = Some(supi.clone());
     // #115
     ue.algorithm_id = algorithm_id.clone();
@@ -4732,7 +4753,11 @@ async fn generate_auth_data(
     // it. That is the AUSF named here, so record it now — before #84 the IE was
     // validated and then dropped, leaving sor.rs / upu.rs to pick an arbitrary
     // AUSF and produce a MAC the UE cannot verify.
-    ue.ausf_instance_id = Some(ausf_instance_id.to_string());
+    // After NSWO no AUSF has a KAUSF of it: the earlier one still counts (#2657).
+    if !access.nswo {
+        ue.serving_network_name = Some(serving_network_name.to_string());
+        ue.ausf_instance_id = Some(ausf_instance_id.to_string());
+    }
 
     let k_bytes = crate::nudm_handler::hex_to_bytes(k_hex);
     let opc_bytes = crate::nudm_handler::hex_to_bytes(opc_hex);
@@ -10032,6 +10057,8 @@ mod tests {
         /// The answer to a GET of the am-data.
         am_data: std::sync::Mutex<(u16, serde_json::Value)>,
         am_data_reads: std::sync::atomic::AtomicUsize,
+        /// `nswoAllowed` of the authentication subscription.
+        nswo_allowed: std::sync::Mutex<serde_json::Value>,
     }
 
     impl OneUeUdr {
@@ -10073,6 +10100,7 @@ mod tests {
                     "encOpcKey": TEST_OPC_HEX,
                     "authenticationManagementField": "8000",
                     "sequenceNumber": { "sqn": format!("{:012x}", *sqn) },
+                    "nswoAllowed": *self.nswo_allowed.lock().unwrap(),
                 }))
                 .unwrap()
         }
@@ -10166,7 +10194,6 @@ mod tests {
             (one.clone(), json!({ "cellCagInfo": "0000000A" }), INCORRECT),
             (one.clone(), cag(&["0000000A", "A"]), INCORRECT),
             (one.clone(), cag(&["0000000g"]), INCORRECT),
-            (one.clone(), json!({ "nswoInd": true }), UNSUPPORTED),
             (one.clone(), json!({ "aun3Ind": true }), UNSUPPORTED),
             (one.clone(), json!({ "n5gcInd": true }), UNSUPPORTED),
             (one.clone(), json!({ "nswoInd": "true" }), INCORRECT),
@@ -10195,6 +10222,74 @@ mod tests {
         let roaming = ask_for_a_vector(supi, json!({ "disasterRoamingInd": true })).await;
         allow(false);
         assert_eq!(roaming.0, 200, "the operator allows it");
+        std::env::remove_var("UDR_SBI_ADDR");
+        std::env::remove_var("UDR_SBI_PORT");
+        server.stop().await.expect("stop");
+    }
+
+    /// TS 33.501 Annex S.3.2 steps 6 and 7: a WLAN gets an EAP-AKA' vector for the network
+    /// "5G:NSWO", if the subscription allows it, whatever method the UE has in the 5GS. The
+    /// AUSF with the KAUSF stays the one of the 5GS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
+    async fn a_wlan_gets_a_vector_of_its_own_2657() {
+        use serde_json::json;
+        let _udr_env = crate::sbi_path::UDR_ENV_TEST_LOCK.lock().await;
+        nextgcore_sbi::security::set_sbi_profile_override(nextgcore_sbi::security::SbiProfile::Dev);
+        let _guard = crate::test_support::CONTEXT_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        udm_context_init(64, 64);
+        let udr = Arc::new(OneUeUdr::default());
+        let server = udr.start().await;
+        let supi = "imsi-001010000026571";
+        assert_eq!(ask_for_a_vector(supi, json!({})).await.0, 200);
+        let nswo = json!({ "servingNetworkName": "5G:NSWO", "nswoInd": true, "ausfInstanceId": "ausf-wlan" });
+        let other = (403, "SERVING_NETWORK_NOT_AUTHORIZED");
+        let rejected = (403, "AUTHENTICATION_REJECTED");
+        for (allowed, more, expected) in [
+            (json!(null), nswo.clone(), rejected),
+            (json!(false), nswo.clone(), rejected),
+            (json!("true"), nswo.clone(), rejected),
+            (json!(true), json!({ "nswoInd": true }), other),
+            (
+                json!(true),
+                json!({ "servingNetworkName": "5G:NSWO" }),
+                other,
+            ),
+            (
+                json!(true),
+                json!({ "servingNetworkName": "5G:NSWO", "nswoInd": false }),
+                other,
+            ),
+        ] {
+            *udr.nswo_allowed.lock().unwrap() = allowed;
+            let before = *udr.sqn.lock().unwrap();
+            let (status, cause) = ask_for_a_vector(supi, more.clone()).await;
+            assert_eq!((status, &cause[..]), expected, "{more}");
+            assert_eq!(*udr.sqn.lock().unwrap(), before, "{more}: the SQN");
+        }
+
+        let request = SbiRequest::post("/").with_json_body(&nswo).unwrap();
+        let body = json_body(&handle_generate_auth_data(supi, &request).await);
+        assert_eq!(body["authType"], "EAP_AKA_PRIME");
+        assert_eq!(body["supi"], supi);
+        let vector = &body["authenticationVector"];
+        assert_eq!(vector["avType"], "EAP_AKA_PRIME");
+        assert!(vector.get("kausf").is_none());
+        let bytes = |member: &str| unhex(vector[member].as_str().unwrap());
+        let k: [u8; 16] = unhex(TEST_K_HEX).try_into().unwrap();
+        let opc: [u8; 16] = unhex(TEST_OPC_HEX).try_into().unwrap();
+        let rand: [u8; 16] = bytes("rand").try_into().unwrap();
+        let (_, ck, ik, ..) = nextgcore_crypt::milenage::milenage_f2345(&opc, &k, &rand).unwrap();
+        let sqn_ak: [u8; 6] = bytes("autn")[..6].try_into().unwrap();
+        let (ck, ik) =
+            nextgcore_crypt::kdf::nextgcore_kdf_ck_ik_prime(&ck, &ik, "5G:NSWO", &sqn_ak);
+        assert_eq!((bytes("ckPrime"), bytes("ikPrime")), (ck.into(), ik.into()));
+
+        let ue = udm_self().read().unwrap().ue_find_by_supi(supi).unwrap();
+        assert_eq!(ue.ausf_instance_id.as_deref(), Some("ausf-3202"));
+        assert_eq!(ue.serving_network_name.as_deref(), Some(TEST_SNN));
         std::env::remove_var("UDR_SBI_ADDR");
         std::env::remove_var("UDR_SBI_PORT");
         server.stop().await.expect("stop");

@@ -1847,6 +1847,18 @@ async fn handle_auth_data(
                     Ok(v) => v,
                     Err(resp) => return *resp,
                 },
+                nswo_allowed: match body.get("nswoAllowed").map(serde_json::Value::as_bool) {
+                    None => false,
+                    Some(Some(allowed)) => allowed,
+                    Some(None) => {
+                        return send_error(
+                            400,
+                            "Bad Request",
+                            "nswoAllowed is not a boolean",
+                            Some("OPTIONAL_IE_INCORRECT"),
+                        )
+                    }
+                },
             };
             match nextgcore_dbi::subscription::nextgcore_dbi_provision_auth_info_async(
                 supi.to_string(),
@@ -5691,6 +5703,10 @@ fn build_auth_subscription_json(
                 serde_json::json!(bytes_to_hex(&auth_info.topc)),
             );
         }
+        // #2657: absent is not allowed.
+        if auth_info.nswo_allowed {
+            obj.insert("nswoAllowed".to_string(), true.into());
+        }
     }
     out
 }
@@ -6502,6 +6518,44 @@ mod tests {
         assert_eq!(refused.status, 403);
         assert_eq!(served.status, 200, "{:?}", served.http.content);
         assert!(served.http.content.as_deref().unwrap_or("").contains(k));
+    }
+
+    /// #2657: `nswoAllowed` (TS 29.505 Table 5.4.2.2-1) comes back as it was provisioned. A
+    /// new subscription without it takes the permission back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_permission_for_nswo_is_stored_2657() {
+        let _store = DbiTestStore::enable().await;
+        let path = "/nudr-dr/v2/subscription-data/imsi-001010000026570/authentication-data/\
+                    authentication-subscription";
+        let put = |allowed: Option<serde_json::Value>| {
+            let mut body = json!({
+                "authenticationMethod": "5G_AKA",
+                "encPermanentKey": "465b5ce8b199b49faa5f0a2ee238a6bc",
+                "encOpcKey": "e8ed289deba952e4283b54e88e6183ca",
+                "authenticationManagementField": "8000",
+                "sequenceNumber": {"sqnScheme": "NON_TIME_BASED", "sqn": "000000000020"}
+            });
+            if let Some(allowed) = allowed {
+                body["nswoAllowed"] = allowed;
+            }
+            udr_sbi_request_handler(SbiRequest::put(path).with_json_body(&body).unwrap())
+        };
+        for (allowed, status, served) in [
+            (Some(json!(true)), 201, Some(true)),
+            (Some(json!("yes")), 400, Some(true)),
+            (Some(json!(null)), 400, Some(true)),
+            (None, 204, None),
+            (Some(json!(true)), 204, Some(true)),
+            (Some(json!(false)), 204, None),
+        ] {
+            assert_eq!(put(allowed.clone()).await.status, status, "{allowed:?}");
+            let got = udr_sbi_request_handler(SbiRequest::get(path)).await;
+            assert_eq!(
+                json_of(&got)["nswoAllowed"].as_bool(),
+                served,
+                "{allowed:?}"
+            );
+        }
     }
 
     /// #3287: a path whose service name or version is encoded is not served, whatever the
@@ -12348,6 +12402,7 @@ udr:
             topc: [0u8; 32],
             top: [0u8; 32],
             use_topc: false,
+            nswo_allowed: false,
         };
         if let Some(topc) = topc {
             info.topc = topc;

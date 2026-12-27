@@ -836,13 +836,19 @@ fn db_create_subscriber(coll: &Collection, sub: &Subscriber) -> Result<bool> {
 }
 
 /// `false`: no such subscriber. One that has these values already is found: the update
-/// before may have got no answer in time (#2930).
+/// before may have got no answer in time (#2930). What a [`Subscriber`] has no member for
+/// stays in the record, such as `security.nswoAllowed` (#2657).
 fn db_update_subscriber(coll: &Collection, imsi: &str, sub: &Subscriber) -> Result<bool> {
     let filter = mongodb::bson::doc! { "imsi": imsi };
-    let doc = mongodb::bson::to_document(sub).context("serialize subscriber")?;
+    let mut doc = mongodb::bson::to_document(sub).context("serialize subscriber")?;
+    if let Some(mongodb::bson::Bson::Document(security)) = doc.remove("security") {
+        for (member, value) in security {
+            doc.insert(format!("security.{member}"), value);
+        }
+    }
     let result = coll
-        .replace_one(filter, doc, None)
-        .context("replace_one failed")?;
+        .update_one(filter, mongodb::bson::doc! { "$set": doc }, None)
+        .context("update_one failed")?;
     Ok(result.matched_count > 0)
 }
 
@@ -1772,6 +1778,32 @@ mod tests {
             // The second one changes nothing of what is there.
             assert_eq!(operators.collect::<Vec<_>>(), ["$setOnInsert"]);
         }
+        // #2657: the update leaves what it does not know, in `security` too.
+        let update = writes[2].get_array("updates").unwrap()[0].as_document();
+        let change = update.unwrap().get_document("u").unwrap();
+        assert_eq!(change.keys().collect::<Vec<_>>(), ["$set"]);
+        let set = change.get_document("$set").unwrap();
+        assert!(!set.contains_key("security"), "{set:?}");
+        assert!(set.contains_key("security.k") && set.contains_key("security.sqn"));
+        assert!(set.contains_key("slice") && !set.contains_key("security.nswoAllowed"));
+        let known = doc! { "k": "old", "nswoAllowed": true, "other": 7 };
+        let mut record = doc! { "security": known, "unknown": "kept", "slice": [] };
+        for (path, value) in set.clone() {
+            match path.split_once('.') {
+                Some((outer, member)) => {
+                    let outer = record.get_document_mut(outer).unwrap();
+                    outer.insert(member, value);
+                }
+                None => {
+                    record.insert(path, value);
+                }
+            }
+        }
+        let security = record.get_document("security").unwrap();
+        assert_eq!(security.get("k"), set.get("security.k"));
+        assert!(security.get_bool("nswoAllowed").unwrap());
+        assert_eq!(security.get_i32("other"), Ok(7));
+        assert_eq!(record.get_str("unknown"), Ok("kept"));
     }
 
     /// #2930: a store that hangs gives an error in time, which for a write says that the

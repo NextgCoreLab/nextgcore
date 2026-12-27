@@ -87,7 +87,7 @@ fn is_leap_year(year: u64) -> bool {
 
 /// What the AMF's `AuthenticationInfo` (TS 29.509 Table 6.1.6.2.2-1) says that
 /// the UDM's `AuthenticationInfoRequest` (TS 29.503 Table 6.3.6.2.2-1) has a
-/// place for. The AUSF passes it on and acts on none of it (#2651).
+/// place for. The AUSF passes it on (#2651).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForUdm {
     /// `cellCagInfo`: the CAG IDs of the cell, 8 hexadecimal digits each
@@ -120,6 +120,11 @@ impl ForUdm {
             }
         }
         Ok(parsed)
+    }
+
+    /// Whether it is for non-seamless WLAN offload.
+    pub fn nswo(&self) -> bool {
+        self.indications[1] == Some(true)
     }
 
     /// Whether the AMF asks for disaster roaming.
@@ -199,6 +204,8 @@ mod tests {
             assert_eq!(out(&info), info);
             let asked = info["disasterRoamingInd"] == true;
             assert_eq!(ForUdm::parse(&info).unwrap().disaster_roaming(), asked);
+            let nswo = info["nswoInd"] == true;
+            assert_eq!(ForUdm::parse(&info).unwrap().nswo(), nswo);
         }
         for (info, name) in [
             (json!({"cellCagInfo": []}), "cellCagInfo"),

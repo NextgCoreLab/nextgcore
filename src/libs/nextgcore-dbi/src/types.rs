@@ -73,6 +73,8 @@ pub const NEXTGCORE_AUTH_METHOD_STRING: &str = "authenticationMethod";
 /// provisioned and the UDM interprets it — which is why this is a `String` here and a
 /// lookup there, rather than an enum in either place.
 pub const NEXTGCORE_ALGORITHM_ID_STRING: &str = "algorithmId";
+/// TS 29.505 `nswoAllowed` (#2657).
+pub const NEXTGCORE_NSWO_ALLOWED_STRING: &str = "nswoAllowed";
 /// TS 29.505 `AuthenticationSubscription.encTopcKey` (#115): the TUAK operator-variant
 /// field TOPc, the counterpart of MILENAGE's OPc. 256-bit, so 64 hex characters.
 pub const NEXTGCORE_TOPC_STRING: &str = "topc";
