@@ -225,12 +225,12 @@ A UE that supports the groups (5GMM capability, NSSRG bit) gets every S-NSSAI an
 
 ## What the NSSF says about the slices (#3393)
 
-By default (`ask_nssf: when-needed`) the AMF asks the NSSF only when a UE requests a subscribed S-NSSAI that this AMF does not serve. For most UEs it never asks, so **slice groups need `ask_nssf: always` to reach most UEs**. With `always` it asks
+By default (`ask_nssf: when-needed`) the AMF asks the NSSF only when a UE requests a subscribed S-NSSAI that this AMF does not serve. For most UEs it never asks, so **slice groups and network slice instances (NSI IDs) need `ask_nssf: always` to reach most UEs**. With `always` it asks
 
 - at each initial registration, except one for emergency services;
 - at a mobility registration update in another tracking area than the last answer was for. When the update asks for no other slices, the slices of the UE stay as they are.
 
-This costs one more request each time. Without an answer within 2 s the registration goes on as with `when-needed`, and the UE keeps the slice groups that it has. The AMF asks again at the next mobility registration update.
+This costs one more request each time. Without an answer within 2 s the registration goes on as with `when-needed`, and the UE keeps the slice groups and the NSI IDs that it has. The AMF asks again at the next mobility registration update.
 
 An answer has the same effect on the Allowed NSSAI in both cases. When the NSSF allows at least one of the S-NSSAIs that the AMF selected, the ones that it does not allow are left out. When it allows none of them, the selection of the AMF stands. So with `always` the NSSF has to know the slices of all AMFs.
 
@@ -241,6 +241,8 @@ An answer has the same effect on the Allowed NSSAI in both cases. When the NSSF 
 - At most 32 groups fit, and 4 of them with tracking areas. The groups with the lowest priority are left out, with a warning.
 - A `taiRangeList` cannot be told to a UE. It gets the tracking area it is in instead.
 - A change at the NSSF reaches a UE with its next question, not at once.
+
+**Network slice instances (NSI, TS 23.501 §5.15.5.2.1, #3619).** The AMF keeps the `nsiInformationList` that comes with each allowed S-NSSAI, also over a restart. It uses the NSI IDs to select the SMF of a new PDU session, see [SMF selection](#smf-selection). The UE is not told. When the UE moves to another AMF, the UE context names the IDs without their S-NSSAI (`nsInstanceList`), so the new AMF uses them only when the UE is allowed a single S-NSSAI, and otherwise has none until it asks the NSSF itself. The `nrfId` of an instance is not used yet: the AMF asks its own NRF.
 
 ## Network Slice Admission Control (#1876)
 
@@ -505,6 +507,14 @@ When a demo is active, amfd logs `WARN DEMO MODE ACTIVE: <key>=<mode>` and expor
 ## SMF selection
 
 A new PDU session goes to an SMF that serves its S-NSSAI, DNN and TAI (TS 23.501 §6.3.2). The AMF reads this from the NF profile: `smfInfo` and `smfInfoList`, or, for an SMF without them, `sNssais` and `perPlmnSnssaiList`. An SMF whose profile has none of them serves every session. Among several, the priority of the profile decides, then that of the `SmfInfo`. When the AMF knows no such SMF it asks the NRF with `snssais`, `dnn` and `tai`.
+
+**Network slice instance (#3619).** When the NSSF gave NSI IDs for the S-NSSAI, they go before the priority. The AMF takes an SMF whose `nsiList` has one of them, else one without an `nsiList`, which serves any instance (TS 29.510 §6.1.6.2.2), and else one that lists only other instances. So a session is never refused for want of an instance. To bind the sessions to their instance, give each SMF an `nsiList`.
+
+- The NRF is asked with `nsi-list` when the AMF knows no SMF for the session, or only ones that list other instances. That takes 2 s at most.
+- An NSI ID may have a comma, and `nsi-list` is separated by commas. For such an ID the NRF is asked without `nsi-list`, and the AMF compares the profiles itself.
+- The log says for each session which of the three it was: `the SMF is one of network slice instance`, `the SMF lists no network slice instance`, or the warning `no SMF of network slice instance ... is known or can be reached`.
+- When the selected SMF cannot be reached, the request goes to another SMF that serves the session, of any instance.
+- An emergency session does not look at the instance. With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP selects the SMF, and is not told of it.
 
 When SMFs are known, none serves the session and the NRF has none that does, the AMF sends the UE its request back at once. No other SMF gets the session. The 5GMM cause says what the UE does next (TS 24.501 §5.4.5.3.1 e), §6.4.1.4):
 

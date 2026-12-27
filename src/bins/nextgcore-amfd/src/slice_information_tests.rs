@@ -247,3 +247,110 @@ fn a_new_configured_nssai_has_the_groups_with_it() {
     let ie = [0x7C, 0, 6, 5, 7, 2, 1, 1, 255];
     assert_eq!(accept_ie(&ue, &Priorities::new()).as_deref(), Some(&ie[..]));
 }
+
+fn instance(sst: u8, id: Option<&str>, nrf: Option<&str>) -> SliceInstance {
+    SliceInstance {
+        s_nssai: s(sst),
+        id: id.map(str::to_string),
+        nrf: nrf.map(str::to_string),
+    }
+}
+
+/// **#3619, TS 29.531 §6.1.6.2.5, §6.1.6.2.7.** The instances of an allowed S-NSSAI.
+#[test]
+fn the_instances_of_an_allowed_slice_are_read() {
+    let nrf = "http://192.0.2.1:7777/nnrf-disc/v1";
+    let of = |list: Value| {
+        let entry = json!({ "allowedSnssai": { "sst": 1 }, "nsiInformationList": list });
+        SliceInstance::of_allowed(&entry)
+    };
+    let both = json!({ "nrfId": nrf, "nsiId": "a" });
+    let got = of(json!([both, { "nrfId": nrf }]));
+    assert_eq!(
+        got,
+        [
+            instance(1, Some("a"), Some(nrf)),
+            instance(1, None, Some(nrf))
+        ]
+    );
+    let json: Vec<_> = got.iter().map(SliceInstance::to_json).collect();
+    assert_eq!(json, [Some(both), Some(json!({ "nrfId": nrf }))]);
+    // Without the NRF, which is mandatory, the ID is still of use.
+    let got = of(json!([{ "nsiId": "a" }]));
+    assert_eq!(got, [instance(1, Some("a"), None)]);
+    assert_eq!(got[0].to_json(), None);
+    for nothing in [
+        json!(null),
+        json!([]),
+        json!("a"),
+        json!([{}, "a", { "nsiId": "", "nrfId": 1 }]),
+    ] {
+        assert_eq!(of(nothing.clone()), [], "{nothing}");
+    }
+    let no_slice = json!({ "nsiInformationList": [{ "nrfId": nrf, "nsiId": "a" }] });
+    assert_eq!(SliceInstance::of_allowed(&no_slice), []);
+}
+
+/// **#3619.** The IDs of one slice, each once.
+#[test]
+fn the_instances_are_found_by_their_slice() {
+    let mut ue = ue();
+    assert_eq!(instance_ids(&ue, &s(1)), [""; 0]);
+    let list = [
+        instance(1, Some("a"), None),
+        instance(2, Some("b"), None),
+        instance(1, None, Some("http://192.0.2.1")),
+        instance(1, Some("c"), None),
+        instance(1, Some("a"), None),
+    ];
+    ue.slice_information = Some(SliceInformation::as_held(&ue).with_instances(&list));
+    assert_eq!(instance_ids(&ue, &s(1)), ["a", "c"]);
+    // "ffffff" is no SD.
+    let no_sd = SNssai {
+        sst: 2,
+        sd: Some(0x00FF_FFFF),
+    };
+    assert_eq!(instance_ids(&ue, &no_sd), ["b"]);
+    let sd = SNssai {
+        sst: 2,
+        sd: Some(1),
+    };
+    assert_eq!(instance_ids(&ue, &sd), [""; 0]);
+}
+
+/// **#3619, TS 29.518 Table 6.1.6.2.34-1.** The UE context has a list without the slices. The
+/// next AMF uses it when there is one slice only. It asks the NSSF as if it had no answer.
+#[test]
+fn the_instances_go_to_another_amf() {
+    let mut from = ue();
+    let list = [
+        instance(1, Some("a"), None),
+        instance(1, Some("b"), None),
+        instance(2, Some("a"), None),
+        instance(3, Some("c"), None),
+    ];
+    from.slice_information = Some(SliceInformation::as_held(&from).with_instances(&list));
+    assert_eq!(for_another_amf(&from), [""; 0]);
+    from.allowed_nssai = vec![s(1), s(2)];
+    assert_eq!(for_another_amf(&from), ["a", "b"]);
+
+    let one = json!([{ "sst": 1 }]);
+    for (allowed, ids, taken) in [
+        (one.clone(), json!(["a", "b"]), &["a", "b"][..]),
+        (one.clone(), json!(["", 1, "b"]), &["b"]),
+        (one.clone(), json!([]), &[]),
+        (one, json!(null), &[]),
+        (json!([{ "sst": 1 }, { "sst": 2 }]), json!(["a"]), &[]),
+        (json!([{}]), json!(["a"]), &[]),
+        (json!(null), json!(["a"]), &[]),
+    ] {
+        let mut to = ue();
+        take_over(
+            &mut to,
+            &json!({ "allowedNssai": allowed, "nsInstanceList": ids }),
+        );
+        assert_eq!(instance_ids(&to, &s(1)), taken, "{allowed} {ids}");
+        assert_eq!(to.slice_information.is_some(), !taken.is_empty());
+        assert!(is_in_a_new_area(&to), "{allowed} {ids}");
+    }
+}
