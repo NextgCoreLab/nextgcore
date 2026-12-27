@@ -124,6 +124,9 @@ fn obstacle(state: &UeNasContext) -> Option<(CauseRadioNetwork, &'static str)> {
         // The other AMF does not know of the procedure, and cannot end it.
         return Some((OTHER_PROCEDURE, "a NAS procedure runs"));
     }
+    if is_elsewhere(ue) {
+        return Some((OTHER_PROCEDURE, "another AMF serves it"));
+    }
     if ue.moving_away.is_some() {
         return Some((OTHER_PROCEDURE, "another AMF has asked for its context"));
     }
@@ -135,9 +138,6 @@ impl Departure {
     fn obstacle(&self, state: &UeNasContext) -> Option<(CauseRadioNetwork, &'static str)> {
         if !self.is_of_connection_of(state) {
             return Some((OTHER_PROCEDURE, "its connection has changed"));
-        }
-        if is_elsewhere(&state.amf_ue) {
-            return Some((OTHER_PROCEDURE, "another AMF serves it"));
         }
         obstacle(state)
     }
@@ -209,11 +209,9 @@ impl NgapServer {
         self.supersede_handover_in_progress(id).await;
         self.forget_handover_preparation(id);
         let state = self.ue_auth_state.get(id);
-        let obstacle_now = |s: &UeNasContext| match s.amf_ue.handover_away {
-            // It could not be given up: the other AMF has the UE.
-            Some(_) => Some((OTHER_PROCEDURE, "it has arrived at another AMF")),
-            None if awaits_smf => Some((OTHER_PROCEDURE, AWAITS_SMF)),
-            None => obstacle(s),
+        let obstacle_now = |s: &UeNasContext| match awaits_smf {
+            true => Some((OTHER_PROCEDURE, AWAITS_SMF)),
+            false => obstacle(s),
         };
         if let Some((cause, why)) = state.as_ref().and_then(obstacle_now) {
             log::warn!("UE {id}: no handover to another AMF: {why}");
