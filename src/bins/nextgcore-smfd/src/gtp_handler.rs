@@ -1642,6 +1642,22 @@ async fn create_session(
         return;
     }
 
+    // #2670: this PGW-C has no secondary authentication for it, and does not let the UE around
+    // the one that it has with 5GS.
+    if crate::secondary_auth::refuses_pdn_connection(&buffer_to_bcd(&req.imsi), &apn).await {
+        log::warn!(
+            "S5/S8 Create Session Request from {peer}, APN '{apn}' refused: a PDU session to it \
+             needs a secondary authentication"
+        );
+        let response = crate::gtp_build::build_error_message(
+            gtp2_message_type::CREATE_SESSION_RESPONSE,
+            0,
+            Gtp2Cause::UserAuthenticationFailed,
+        );
+        server.send_response_public(peer, &response).await;
+        return;
+    }
+
     // The PDN Address. Allocated HERE, by the anchor, which is the whole point.
     let given = context.read().map_or(Err(NoAddress::Exhausted), |ctx| {
         ctx.ipv4_pool.allocate_for(&apn, None)
@@ -3128,6 +3144,35 @@ mod tests {
             let resp = nextgcore_gtp::v2::Gtp2Message::decode(&mut bytes).unwrap();
             let got = resp.get_ie(Gtp2IeType::Cause as u8, 0).unwrap().value[0];
             assert_eq!(got, cause, "{dnn} is protected");
+        }
+        server.close();
+    }
+
+    /// #2670: no PDN connection where a PDU session needs a secondary authentication; another
+    /// APN is served.
+    #[tokio::test]
+    async fn a_pdn_connection_that_needs_an_authentication_is_refused_2670() {
+        let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
+        let _seeded = crate::context::SeededState::track();
+        let _upf = crate::pfcp_path::stand_in::associated_upf().await;
+        crate::context::smf_context_init(64, 256, 512);
+        let server = crate::gtp_path::S5S8Server::open("127.0.0.1:0".parse().unwrap(), 3)
+            .await
+            .expect("bind");
+        let sgw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let nobody = "127.0.0.1:9".parse().unwrap();
+        for (seq, set, cause) in [(0x7A, true, 92), (0x7B, false, 16)] {
+            let _set = set.then(|| crate::tests::secondary_auth::Set::new("always", nobody));
+            let request = s5c_csr(seq, 0x0A0A_0A0C, [0; 4]);
+            sgw.send_to(&request, server.local_addr()).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let answer =
+                tokio::time::timeout(std::time::Duration::from_secs(3), sgw.recv_from(&mut buf));
+            let (len, _) = answer.await.expect("an answer").unwrap();
+            let mut bytes = bytes::Bytes::copy_from_slice(&buf[..len]);
+            let resp = nextgcore_gtp::v2::Gtp2Message::decode(&mut bytes).unwrap();
+            let got = resp.get_ie(Gtp2IeType::Cause as u8, 0).unwrap().value[0];
+            assert_eq!(got, cause, "set: {set}");
         }
         server.close();
     }

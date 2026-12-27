@@ -46,6 +46,8 @@ nextgcore-gtp = { workspace = true }
 nextgcore-ipfw = { workspace = true }
 nextgcore-sbi = { workspace = true }
 nextgcore-metrics = { workspace = true }
+# #2670: the RADIUS client for the DN-AAA servers.
+nextgcore-radius = { workspace = true }
 nextgcore-diameter = { workspace = true }
 nextgcore-app = { workspace = true }
 # The demo: config block (nextgsim#458). Read by every build, so a demo block
@@ -69,6 +71,9 @@ regex = { version = "1.12", default-features = false, features = ["std", "perf"]
 thiserror.workspace = true
 
 [dev-dependencies]
+# #2670: a DN-AAA server that signs its answers.
+hmac.workspace = true
+md-5.workspace = true
 # #2221: the end to end runs this SMF's PCF client and QoS monitoring path against
 # the REAL pcfd router, so the producer and the consumer of `qosMonDecs` cannot
 # drift. Dev-only, not linked into the binary.

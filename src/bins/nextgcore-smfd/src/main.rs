@@ -96,6 +96,7 @@ mod remote_anchor; // #2738: a create for a session whose anchor is another SMF
 mod restoration; // #193: restoration signalling for resources the UPF no longer holds
 mod revalidation; // #2727: the time by which the PCF wants to be asked again
 mod sdm_renewal; // #2733: the UDM subscriptions are renewed before they expire
+mod secondary_auth; // #2670: authentication by a DN-AAA server (TS 23.502 §4.3.2.3)
 mod served_slices; // #2813: the slices and DNNs of the smfInfo
 mod serving_smf_change; // #2777: another SMF has the PDU session (TS 29.503 §5.3.2.3.2)
 mod session_address; // #2668: the addresses of a session
@@ -197,6 +198,7 @@ fn render_metrics() -> String {
     charging::render(&mut out);
     charging_session::render(&mut out);
     udm_restoration::render(&mut out);
+    secondary_auth::render(&mut out);
     out.push_str(&render_smf_families());
     n6_delay::render(&mut out);
     #[cfg(feature = "demo-d443f-compute-upf")]
@@ -917,6 +919,8 @@ struct SmfSection {
     up_security: Option<Vec<up_security::UpSecurityYaml>>,
     /// #2664: the always-on PDU sessions per DNN and S-NSSAI.
     always_on: Option<Vec<always_on::AlwaysOnYaml>>,
+    /// #2670: the data networks whose PDU sessions a DN-AAA server authenticates.
+    secondary_authentication: Option<Vec<secondary_auth::SecondaryAuthYaml>>,
     /// #2813: the slices and DNNs that the NRF is told.
     served_slices: Option<Vec<served_slices::ServedSliceYaml>>,
     /// #619: PCC rules this PGW-C activates locally as dedicated EPS bearers.
@@ -1016,6 +1020,8 @@ struct SmfConfig {
     up_security: Vec<up_security::LocalPolicy>,
     /// `smf.always_on`.
     always_on: Vec<always_on::Entry>,
+    /// `smf.secondary_authentication`.
+    secondary_auth: Vec<secondary_auth::Entry>,
     /// `smf.served_slices`.
     served_slices: Vec<served_slices::ServedSlice>,
     /// S5/S8 GTP-C bind address, from `smf.gtpc.server[0]` (#52). `None` leaves the
@@ -1064,6 +1070,7 @@ impl Default for SmfConfig {
             mtu: None,
             up_security: Vec::new(),
             always_on: Vec::new(),
+            secondary_auth: Vec::new(),
             served_slices: Vec::new(),
             pools: Default::default(),
             session_types: Vec::new(),
@@ -1178,6 +1185,10 @@ fn load_config(path: &str) -> anyhow::Result<SmfConfig> {
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.up_security {e}"))?;
         config.always_on = always_on::parse(smf.always_on.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.always_on {e}"))?;
+        let entries = smf.secondary_authentication.unwrap_or_default();
+        config.secondary_auth = secondary_auth::parse(entries).map_err(|e| {
+            anyhow::anyhow!("SMF config '{path}': smf.secondary_authentication {e}")
+        })?;
         config.served_slices = served_slices::parse(smf.served_slices.unwrap_or_default())
             .map_err(|e| anyhow::anyhow!("SMF config '{path}': smf.served_slices {e}"))?;
         // #1538: a non-GBR rule's MBR/GBR is dropped here, with one WARN per rule.
@@ -1603,6 +1614,13 @@ async fn main() -> Result<()> {
     if let Ok(mut ctx) = smf_self().write() {
         ctx.up_security = config.up_security.clone();
         ctx.always_on = config.always_on.clone();
+        ctx.secondary_auth = config.secondary_auth.clone();
+        if secondary_auth::follows_subscription(&ctx.secondary_auth) && !udm::enabled() {
+            log::warn!(
+                "smf.secondary_authentication has an entry with `when: subscribed`, and the \
+                 subscription is not read without SMF_UDM: it applies to no session"
+            );
+        }
         ctx.served_slices = config.served_slices.clone();
         let warning = served_slices::warning(&ctx.served_slices, udm::configured_pgw_fqdn());
         if let Some(text) = warning {
@@ -5456,6 +5474,13 @@ fn subscription_refusal(
         E::SscNotSubscribed { allowed } => {
             return sm_context_create_ssc_error("SSC_DENIED", psi, pti, allowed)
         }
+        E::NotAuthenticated(eap_failure) => {
+            let cause = gsm::USER_AUTHENTICATION_OR_AUTHORIZATION_FAILED;
+            // It has neither of the IEs that come before the EAP message.
+            let mut n1 = policy::build_establishment_reject_ext(psi, pti, cause, None, reject_to);
+            n1.extend(eap_failure.into_iter().flat_map(secondary_auth::eap_ie));
+            return sm_context_create_error_with_n1(403, "SUBSCRIPTION_DENIED", &n1);
+        }
     };
     sm_context_create_error(status, cause, psi, pti, gsm_cause, reject_to)
 }
@@ -5553,7 +5578,8 @@ fn validate_sm_context_create_data(body: &serde_json::Value) -> Option<&'static 
 async fn handle_sm_context_create(request: &SbiRequest) -> SbiResponse {
     let establishment = session_metrics::is_establishment(request);
     let response = handle_sm_context_create_inner(request).await;
-    if establishment {
+    // Else it is counted when the UE gets its answer.
+    if establishment && !session_metrics::is_early(&response) {
         session_metrics::observe_establishment(&response);
     }
     response
@@ -5631,6 +5657,25 @@ async fn handle_sm_context_create_inner(request: &SbiRequest) -> SbiResponse {
         };
         if create.existing {
             return adopt_existing_session(&create, reject_to).await;
+        }
+        let n1 = resolve_binary_ref(request, &req_body["n1SmMsg"]).unwrap_or_default();
+        let session = (create.supi.as_str(), create.psi);
+        let limit = turn_limit(create.emergency);
+        match secondary_auth::before_create(session, &n1, &req_body, limit).await {
+            secondary_auth::Earlier::Nothing => {}
+            secondary_auth::Earlier::Same(answer) => return *answer,
+            secondary_auth::Earlier::Stuck => {
+                log::warn!(
+                    "PSI {}: refused, an earlier create does not end",
+                    create.psi
+                );
+                return create.refuse(
+                    500,
+                    "SYSTEM_FAILURE",
+                    policy::gsm_cause::NETWORK_FAILURE,
+                    reject_to,
+                );
+            }
         }
         create.release_replaced().await;
         establish_detached(request.clone(), req_body.clone()).await
@@ -6005,6 +6050,7 @@ async fn adopt_existing_session(
             (binding.sst, binding.sd.as_deref()),
             create.n1.always_on_requested,
         ),
+        None,
     );
     log::info!(
         "ref={reference} (PSI {}): existing PDU session taken over",
@@ -6283,16 +6329,23 @@ impl Drop for CreateAbandonGuard {
 /// its own (N4 session, SM policy, address, SDM subscription, DNS context) and
 /// leaves the pair's NSACF entry, UECM registration and event state to the newer
 /// session ([`newer_session_for`]).
+///
+/// #2670: with a secondary authentication the create is answered before the establishment has
+/// ended, which goes on in its task and tells the UE and the AMF how it ended.
 async fn establish_detached(request: SbiRequest, req_body: serde_json::Value) -> SbiResponse {
     let handoff = std::sync::Arc::new(std::sync::Mutex::new(CreateHandoff::Pending));
     let mut guard = CreateAbandonGuard {
         handoff: handoff.clone(),
         answered: false,
     };
+    let (early, early_answer) = tokio::sync::oneshot::channel();
+    let mut later = secondary_auth::Later::new(early);
     let establishment = async move {
-        let response = state_writer::on_disk(establish_sm_context(&request, req_body)).await;
+        let established = establish_sm_context(&request, req_body, &mut later);
+        let response = state_writer::on_disk(established).await;
+        let response = Box::pin(later.finish(response)).await?;
         CreateHandoff::finish(&handoff, &response);
-        response
+        Some(response)
     };
     #[cfg(test)]
     let task = match TEST_OAUTH2_CLIENT.try_with(Arc::clone) {
@@ -6301,12 +6354,19 @@ async fn establish_detached(request: SbiRequest, req_body: serde_json::Value) ->
     };
     #[cfg(not(test))]
     let task = tokio::spawn(establishment);
+    if let Ok(early) = early_answer.await {
+        guard.answered = true;
+        let _ = early.taken.send(());
+        return early.response;
+    }
     let result = task.await;
     guard.answered = true;
     match result {
-        Ok(response) => response,
-        Err(e) => {
-            log::error!("SM context establishment task failed: {e}");
+        Ok(Some(response)) => response,
+        failed => {
+            if let Err(e) = failed {
+                log::error!("SM context establishment task failed: {e}");
+            }
             eps_to_5gs::sm_context_error(500, "SYSTEM_FAILURE", "the establishment failed")
         }
     }
@@ -6314,7 +6374,11 @@ async fn establish_detached(request: SbiRequest, req_body: serde_json::Value) ->
 
 /// The establishment half of CreateSMContext (TS 29.502 §5.2.2.2.1, TS 23.502
 /// §4.3.2.2.1), run on its own task by [`establish_detached`] (#1874).
-async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value) -> SbiResponse {
+async fn establish_sm_context(
+    request: &SbiRequest,
+    req_body: serde_json::Value,
+    later: &mut secondary_auth::Later,
+) -> SbiResponse {
     // ---- Strict mandatory/conditional IE validation (smfd-06) ----
     // Reject genuinely-missing mandatory IEs up front with the correct
     // ProblemDetails cause (default-permissive on supi/anType, which the
@@ -6966,6 +7030,32 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         let ethernet = sub.ethernet.clone();
         Ok((subscribed, ssc, security, types, Some(ethernet)))
     });
+    // #2670, TS 23.502 §4.3.2.2.1 step 6: before anything is asked of the PCF and the UPF.
+    let mut eap_success = None;
+    let checked = match checked {
+        Ok(checked) if !emergency => {
+            let n1 = resolve_binary_ref(request, &req_body["n1SmMsg"]).unwrap_or_default();
+            let candidate = secondary_auth::Candidate {
+                sm_context_ref: &sm_context_ref,
+                supi: &supi,
+                gpsi: gpsi.as_deref(),
+                psi: pdu_session_id,
+                dnn: &dnn,
+                slice: (sst, snssai_sd.as_deref()),
+                subscribed: checked.0.as_ref().is_some_and(|s| s.secondary_auth),
+                n1: &n1,
+                req_body: &req_body,
+            };
+            match Box::pin(later.authenticate(&candidate)).await {
+                Ok(eap) => {
+                    eap_success = eap;
+                    Ok(checked)
+                }
+                Err(eap_failure) => Err(udm::SmDataError::NotAuthenticated(eap_failure)),
+            }
+        }
+        other => other,
+    };
     // #2668: the type, by what is allowed and what there is. The session holds its prefix, and
     // frees it when it ends.
     let checked = checked.and_then(|(subscribed, ssc, security, allowed, for_ethernet)| {
@@ -7858,6 +7948,7 @@ async fn establish_sm_context(request: &SbiRequest, req_body: serde_json::Value)
         session_qos.default_rates,
         qos_flow::all_for_ue(&sdf_rules, &qos_flows),
         always_on::indication(&dnn, (sst, snssai_sd.as_deref()), always_on_requested),
+        eap_success,
     );
 
     // ---- N2 SM Information: real-APER PDUSessionResourceSetupRequestTransfer ----
@@ -9686,6 +9777,11 @@ async fn handle_sm_context_update_inner(sm_context_ref: &str, request: &SbiReque
             "CONTEXT_NOT_FOUND",
             "No SM context for this smContextRef",
         );
+    }
+
+    // #2670: its establishment waits for the authentication of the UE.
+    if let Some(answer) = secondary_auth::update(sm_context_ref, request, &req_body) {
+        return answer;
     }
 
     let n2_sm_info_type = req_body["n2SmInfoType"].as_str().unwrap_or("");
@@ -13499,8 +13595,8 @@ enum N1SmIntent {
     /// 5GSM STATUS (§6.5): the UE reports an error condition.
     Status { cause: Option<u8> },
     /// PDU SESSION AUTHENTICATION COMPLETE (§6.3.1) or SERVICE-LEVEL
-    /// AUTHENTICATION COMPLETE (§6.4.3): the answer to a command this SMF never
-    /// sends, as it runs neither procedure (#1471).
+    /// AUTHENTICATION COMPLETE (§6.4.3), for a session that waits for no authentication
+    /// (#1471).
     AuthenticationComplete { psi: u8, pti: u8, message_type: u8 },
     /// REMOTE UE REPORT (§6.6.2): a 5G ProSe UE-to-network relay UE reports its
     /// remote UEs (#1471).
@@ -13787,8 +13883,19 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
             SbiResponse::with_status(204)
         }
 
-        // #1471. This SMF sends no PDU SESSION AUTHENTICATION COMMAND and no
-        // SERVICE-LEVEL AUTHENTICATION COMMAND, so it implements neither COMPLETE.
+        // #2670: no exchange waits for it (`secondary_auth`): it has ended, or this came twice.
+        // TS 24.501 §7.4: for a message not compatible with the protocol state, "the network
+        // actions are implementation dependent". A STATUS could end what the UE does next.
+        N1SmIntent::AuthenticationComplete {
+            pti: PTI_UNASSIGNED,
+            message_type: gsm_build::message_type::PDU_SESSION_AUTHENTICATION_COMPLETE,
+            ..
+        } => {
+            log::info!("ref={sm_context_ref}: a PDU SESSION AUTHENTICATION COMPLETE is too late");
+            SbiResponse::with_status(204)
+        }
+
+        // #1471. This SMF sends no SERVICE-LEVEL AUTHENTICATION COMMAND.
         // - TS 24.501 §7.3.1 b): an assigned PTI is answered 5GSM STATUS #81 "invalid PTI
         //   value".
         // - §7.4 otherwise: a message type "not implemented by the receiver" is
@@ -13806,7 +13913,7 @@ async fn handle_n1_sm_message(sm_context_ref: &str, n1: &[u8]) -> SbiResponse {
             };
             log::warn!(
                 "ref={sm_context_ref}: 5GSM {message_type:#04x} (PTI={pti}) for an \
-                 authentication this SMF never started; answering 5GSM STATUS #{cause}"
+                 authentication that does not run; answering 5GSM STATUS #{cause}"
             );
             let status = policy::build_gsm_status(psi, pti, cause);
             sbi_response_with_n1(200, serde_json::json!({}), &status)
@@ -14166,6 +14273,9 @@ async fn handle_sm_context_release(
         );
     }
 
+    if secondary_auth::release(sm_context_ref) {
+        return SbiResponse::with_status(204);
+    }
     release_context(sm_context_ref, Release::ByAmf).await
 }
 
@@ -14359,6 +14469,7 @@ fn bind_created_sm_context(resp: &SbiResponse, owner: Option<String>) {
     else {
         return;
     };
+    secondary_auth::set_owner(&reference, &owner);
     let handle = smf_self();
     let Ok(ctx) = handle.read() else {
         return;
@@ -14373,10 +14484,13 @@ fn bind_created_sm_context(resp: &SbiResponse, owner: Option<String>) {
 
 /// #1860: the SM context's bound serving AMF, `None` when it has none.
 fn sm_context_owner(sm_context_ref: &str) -> Option<String> {
-    let handle = smf_self();
-    let ctx = handle.read().ok()?;
-    let bindings = ctx.policy_bindings.read().ok()?;
-    bindings.get(sm_context_ref)?.serving_amf.clone()
+    let bound = || {
+        let handle = smf_self();
+        let ctx = handle.read().ok()?;
+        let bindings = ctx.policy_bindings.read().ok()?;
+        bindings.get(sm_context_ref)?.serving_amf.clone()
+    };
+    bound().or_else(|| secondary_auth::owner(sm_context_ref))
 }
 
 /// #1860, TS 29.502 §5.2.2.3-§5.2.2.5 / TS 33.501 §13.4.1: only the serving AMF
@@ -16777,6 +16891,7 @@ mod tests {
     mod qos_notification;
     mod remote_anchor;
     mod restored;
+    pub(crate) mod secondary_auth;
     mod serving_smf_change;
     mod session_modification;
     mod session_release;
@@ -31410,11 +31525,10 @@ mod tests {
             .map(|p| p.data.to_vec())
     }
 
-    /// **#1471.** This SMF runs no secondary or service-level authentication, so a
-    /// PDU SESSION AUTHENTICATION COMPLETE (0xC6) or a SERVICE-LEVEL
-    /// AUTHENTICATION COMPLETE (0xD9) answers a command it never sent.
-    /// - TS 24.501 §7.4: with no PTI it is a message type not implemented,
-    ///   answered with 5GSM STATUS #97.
+    /// **#1471.** A PDU SESSION AUTHENTICATION COMPLETE (0xC6) or a SERVICE-LEVEL
+    /// AUTHENTICATION COMPLETE (0xD9) for a session that waits for none.
+    /// - TS 24.501 §7.4: with no PTI, the first is late (#2670), and the second is a
+    ///   message type not implemented, answered with 5GSM STATUS #97.
     /// - §7.3.1 b): with an assigned PTI, 5GSM STATUS #81.
     /// - §7.3.1 d): with the reserved PTI, ignored.
     ///
@@ -31439,6 +31553,19 @@ mod tests {
                 (9, policy::gsm_cause::INVALID_PTI_VALUE),
             ] {
                 let resp = handle_n1_sm_message(reference, &n1(6, pti, mt, &eap)).await;
+                if (pti, mt)
+                    == (
+                        0,
+                        gsm_build::message_type::PDU_SESSION_AUTHENTICATION_COMPLETE,
+                    )
+                {
+                    assert_eq!(
+                        (resp.status, answered_n1(&resp)),
+                        (204, None),
+                        "too late (#2670)"
+                    );
+                    continue;
+                }
                 assert_eq!(resp.status, 200, "{mt:#04x} PTI {pti}");
                 assert_eq!(
                     answered_n1(&resp),
