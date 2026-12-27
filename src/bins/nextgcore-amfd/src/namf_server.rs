@@ -14838,9 +14838,12 @@ mod tests {
                 port: 1,
             });
             away.token = token.to_string();
-            let ctx = amf_self();
-            let ctx = ctx.read().expect("ctx lock");
-            ctx.amf_ue_with_mut(ue, |ue| ue.handover_away = Some(Box::new(away)));
+            {
+                // Not held below: a second read waits for a writer that waits for the first.
+                let ctx = amf_self();
+                let ctx = ctx.read().expect("ctx lock");
+                ctx.amf_ue_with_mut(ue, |ue| ue.handover_away = Some(Box::new(away)));
+            }
             handover_to_amf::may_arrive(ue, vec![1], Vec::new());
         };
         let arrives = |token| complete_move(ue, &[], Default::default(), Some(token));
