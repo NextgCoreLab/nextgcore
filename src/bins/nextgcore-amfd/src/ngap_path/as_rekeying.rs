@@ -2,20 +2,40 @@
 //! §6.9.4.4).
 //!
 //! After the SECURITY MODE COMPLETE the AMF gives the gNB a K_gNB of the new K_AMF in a UE
-//! CONTEXT MODIFICATION REQUEST. Until the gNB confirms it, the AS keys, and with them the
-//! NH of a handover, stay on the K_AMF of before ([`AmfUe::replace_kamf`]).
+//! CONTEXT MODIFICATION REQUEST. When the UE goes to another gNB first, that one gets the key,
+//! as {NH, NCC} with a New Security Context Indicator (§6.9.2.3.2, §6.9.2.3.3). Until a gNB has
+//! it, the AS keys, and with them the NH of a handover, stay on the K_AMF of before
+//! ([`AmfUe::replace_kamf`]).
 
 use super::*;
 use zeroize::Zeroizing;
 
-/// An AS key the gNB was sent and has not confirmed.
+/// An AS key that a gNB was sent, or is about to be.
 #[derive(Clone)]
-struct SentAsKey {
+pub(super) struct SentAsKey {
     kamf: Zeroizing<[u8; 32]>,
-    kgnb: Zeroizing<[u8; 32]>,
+    pub(super) kgnb: Zeroizing<[u8; 32]>,
     ul_count: u32,
     /// Another K_AMF is in use since.
     superseded: bool,
+}
+
+impl SentAsKey {
+    /// The initial K_gNB of the K_AMF of `ue` and the uplink NAS COUNT `ul_count` (Annex A.9).
+    fn of(ue: &AmfUe, ul_count: u32) -> Self {
+        let access_type = match ue.access_type {
+            0 => ACCESS_TYPE_3GPP,
+            other => other,
+        };
+        let kgnb =
+            nextgcore_crypt::kdf::nextgcore_kdf_kgnb_and_kn3iwf(&ue.kamf, ul_count, access_type);
+        Self {
+            kamf: Zeroizing::new(ue.kamf),
+            kgnb: Zeroizing::new(kgnb),
+            ul_count,
+            superseded: false,
+        }
+    }
 }
 
 /// What this NG connection still has to do about the AS key. Dropped with the connection.
@@ -23,12 +43,14 @@ struct SentAsKey {
 pub(super) struct AsRekeying {
     /// The uplink NAS COUNT of the SECURITY MODE COMPLETE that took the new K_AMF into use,
     /// while the gNB was not sent the new key.
-    due: Option<u32>,
+    pub(super) due: Option<u32>,
     /// The same COUNT, when the gNB refused the key: the next gNB gets it.
     not_taken: Option<u32>,
     /// The UE CONTEXT MODIFICATION REQUESTs without an answer, in the order they were sent,
     /// each with the AS key it carried. The answer does not say which request it is for.
     unanswered: std::collections::VecDeque<Option<SentAsKey>>,
+    /// The key that the target gNB of the handover was given.
+    at_target: Option<Box<SentAsKey>>,
 }
 
 impl AsRekeying {
@@ -51,21 +73,49 @@ impl AsRekeying {
         self.unanswered.iter().any(Option::is_some)
     }
 
-    /// The UE is at another gNB, on the AS keys of the handover. The gNB before does not
-    /// answer any more, and a key it did not take is due again.
-    pub(super) fn gnb_changed(&mut self) {
-        let mut open = self
-            .unanswered
-            .drain(..)
-            .flatten()
-            .filter(|key| !key.superseded);
-        let open = open.next_back().map(|key| key.ul_count);
-        let not_taken = self.not_taken.take();
-        self.due = self.due.or(open).or(not_taken);
+    /// The uplink NAS COUNT of the key that no gNB has confirmed.
+    fn not_confirmed(&self) -> Option<u32> {
+        let open = self.unanswered.iter().flatten();
+        let open = open.rev().find(|key| !key.superseded);
+        self.due.or(open.map(|key| key.ul_count)).or(self.not_taken)
+    }
+
+    /// The target gNB is given `key` as its {NH, NCC}, or the next hop of the chain.
+    pub(super) fn target_is_given(&mut self, key: Option<SentAsKey>) {
+        self.at_target = key.map(Box::new);
+    }
+}
+
+impl UeNasContext {
+    /// The K_gNB that the next gNB of the UE has to get in place of the next hop: the UE has
+    /// taken a new K_AMF into use, and its gNB has not confirmed the key of it (§6.9.2.3.2,
+    /// §6.9.2.3.3). Not while a NAS security mode control runs (§6.9.5.1 rule 1): the gNB gets
+    /// the next hop then, and the key after the control.
+    pub(super) fn as_key_for_next_gnb(&self) -> Option<SentAsKey> {
+        self.amf_ue.as_kamf?;
+        let ul_count = self.as_rekeying.not_confirmed()?;
+        (!self.awaits_security_mode_complete()).then(|| SentAsKey::of(&self.amf_ue, ul_count))
+    }
+
+    /// The UE is at another gNB. The gNB before does not answer any more. The new one has the
+    /// key it was given; when that was the next hop, a key that was not confirmed is due.
+    pub(super) fn as_keys_at_new_gnb(&mut self) {
+        let before = std::mem::take(&mut self.as_rekeying);
+        match &before.at_target {
+            Some(key) => self.amf_ue.take_as_key(&key.kamf, &key.kgnb),
+            None => self.as_rekeying.due = before.not_confirmed(),
+        }
     }
 }
 
 impl NgapServer {
+    /// Whether a PATH SWITCH REQUEST of the UE waits for its SMFs.
+    fn path_switch_runs(&self, amf_ue_ngap_id: u64) -> bool {
+        self.smf_joins.values().any(|join| {
+            join.amf_ue_ngap_id == amf_ue_ngap_id && matches!(join.then, JoinThen::PathSwitch(_))
+        })
+    }
+
     /// The SECURITY MODE COMPLETE of the UE arrived. When it took a new K_AMF into use, the
     /// gNB needs a key of it, if it has a UE context.
     pub(super) async fn as_key_after_security_mode(&mut self, amf_ue_ngap_id: u64) {
@@ -90,10 +140,10 @@ impl NgapServer {
 
     /// Take the NAS security context of `state`, whose K_AMF is new, into use with the SECURITY
     /// MODE COMMAND `plain`. Not while an N2 procedure with a key runs for the UE (§6.9.5.1
-    /// rule 2): the INITIAL CONTEXT SETUP, a handover, or a UE CONTEXT MODIFICATION with a
-    /// K_gNB. The command waits for its end then, as long as a command that the UE does not
-    /// answer lasts: all runs of T3560. After that the procedure is aborted like that one,
-    /// which releases the connection.
+    /// rule 2): the INITIAL CONTEXT SETUP, a handover, a path switch, or a UE CONTEXT
+    /// MODIFICATION with a K_gNB. The command waits for its end then, as long as a command that
+    /// the UE does not answer lasts: all runs of T3560. After that the procedure is aborted
+    /// like that one, which releases the connection.
     pub(super) async fn start_security_mode_control(
         &mut self,
         amf_ue_ngap_id: u64,
@@ -142,7 +192,11 @@ impl NgapServer {
         };
         let being_set_up = state.initial_context_setup_request_sent
             && !state.initial_context_setup_response_received;
-        if being_set_up || state.as_rekeying.key_is_open() || self.handover_runs(amf_ue_ngap_id) {
+        if being_set_up
+            || state.as_rekeying.key_is_open()
+            || self.handover_runs(amf_ue_ngap_id)
+            || self.path_switch_runs(amf_ue_ngap_id)
+        {
             if self.waiting_as_keys.insert(amf_ue_ngap_id) {
                 log::debug!("UE {amf_ue_ngap_id}: the Security Mode Command waits for the gNB");
             }
@@ -173,8 +227,8 @@ impl NgapServer {
     }
 
     /// Send the gNB the AS key that is due. Not while the UE context is being set up, the UE
-    /// is being handed over or a NAS security mode control runs (§6.9.5.1 rule 1): then it
-    /// waits until that has ended.
+    /// is on its way to another gNB or a NAS security mode control runs (§6.9.5.1 rule 1):
+    /// then it waits until that has ended.
     async fn send_due_as_key(&mut self, amf_ue_ngap_id: u64) {
         let wait = match self.ue_auth_state.get(amf_ue_ngap_id) {
             Some(s) if s.as_rekeying.due.is_some() => {
@@ -182,7 +236,7 @@ impl NgapServer {
             }
             _ => return,
         };
-        if wait || self.handover_runs(amf_ue_ngap_id) {
+        if wait || self.handover_runs(amf_ue_ngap_id) || self.path_switch_runs(amf_ue_ngap_id) {
             self.waiting_as_keys.insert(amf_ue_ngap_id);
             return;
         }
@@ -191,27 +245,14 @@ impl NgapServer {
             if s.is_cm_idle() || !s.is_bound() {
                 return None;
             }
-            let access_type = match s.amf_ue.access_type {
-                0 => ACCESS_TYPE_3GPP,
-                other => other,
-            };
-            let kgnb = Zeroizing::new(nextgcore_crypt::kdf::nextgcore_kdf_kgnb_and_kn3iwf(
-                &s.amf_ue.kamf,
-                ul_count,
-                access_type,
-            ));
+            let key = SentAsKey::of(&s.amf_ue, ul_count);
             let capabilities = ue_caps_to_ngap_for_ue(&s.amf_ue);
             let pdu = crate::ngap_asn1::build_ue_context_modification_request_asn1(
                 amf_ue_ngap_id,
                 s.ran_ue_ngap_id,
-                &crate::ngap_asn1::UeContextChange::AsKey(&kgnb, &capabilities),
+                &crate::ngap_asn1::UeContextChange::AsKey(&key.kgnb, &capabilities),
             )?;
-            s.as_rekeying.unanswered.push_back(Some(SentAsKey {
-                kamf: Zeroizing::new(s.amf_ue.kamf),
-                kgnb,
-                ul_count,
-                superseded: false,
-            }));
+            s.as_rekeying.unanswered.push_back(Some(key));
             Some((s.association_id, pdu))
         });
         let Some(Some((association_id, pdu))) = sent else {
