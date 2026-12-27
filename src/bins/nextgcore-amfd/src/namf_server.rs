@@ -1188,13 +1188,13 @@ fn handle_sm_context_status_callback(
     token: Option<&str>,
     request: &SbiRequest,
 ) -> SbiResponse {
-    let ue = match token {
-        Some(token) => ue_of_sm_context_status_token(supi, psi, token),
+    let of_session = match token {
+        Some(token) => session_of_status_token(supi, psi, token),
         None => serves_tokenless_session(supi, psi)
-            .then(|| find_ue_by_context_id(supi))
+            .then(|| find_ue_by_context_id(supi).zip(psi.parse().ok()))
             .flatten(),
     };
-    let Some(ue) = ue else {
+    let Some((ue, psi)) = of_session else {
         return unknown_callback_token(supi, "SM context status");
     };
     let state = parse_json_body(request)
@@ -1211,7 +1211,7 @@ fn handle_sm_context_status_callback(
     // #2385: an SMF that took the context over (TS 29.502 §5.2.2.5.1, "UPDATED" with
     // "CHANGED_ANCHOR_SMF") may "carry an updated binding indication in the HTTP
     // headers"; the session's later exchanges are routed by it (TS 29.500 §6.12.1).
-    if let (Some(binding), Ok(psi)) = (request.http.binding(), psi.parse::<u8>()) {
+    if let Some(binding) = request.http.binding() {
         if state != "RELEASED" {
             crate::sbi_path::note_sm_context_binding(crate::sbi_path::SmContextBinding {
                 of: if is_pei(supi) {
@@ -1227,11 +1227,9 @@ fn handle_sm_context_status_callback(
         }
     }
     if state == "RELEASED" {
-        if let Ok(psi) = psi.parse::<u8>() {
-            if let Ok(guard) = amf_self().read() {
-                if let Some(sess) = guard.sess_find_by_psi(ue.id, psi) {
-                    guard.sess_remove(sess.id);
-                }
+        if let Ok(guard) = amf_self().read() {
+            if let Some(sess) = guard.sess_find_by_psi(ue.id, psi) {
+                guard.sess_remove(sess.id);
             }
         }
     }
@@ -1548,19 +1546,30 @@ fn holds_callback_token(
 /// session `psi` of the UE `supi` (its key and the session's nonce), compared in
 /// constant time. `false` for a session this AMF does not hold.
 fn holds_sm_context_status_token(supi: &str, psi: &str, token: &str) -> bool {
-    ue_of_sm_context_status_token(supi, psi, token).is_some()
+    session_of_status_token(supi, psi, token).is_some()
 }
 
-/// The UE that [`holds_sm_context_status_token`]. For a PEI (#2730) the token decides which
-/// of the UEs that claim it is meant.
-fn ue_of_sm_context_status_token(ue_id: &str, psi: &str, token: &str) -> Option<AmfUe> {
+/// The UE, and the PDU session of it, that [`holds_sm_context_status_token`]. The token decides
+/// which of the UEs that claim a PEI is meant (#2730), and which record of a subscriber: a UE
+/// that is back from the EPS can have an older one too. It also decides which session a URI
+/// without a PDU session ID is of ([`crate::sbi_path::NO_PSI`], #3747).
+fn session_of_status_token(ue_id: &str, psi: &str, token: &str) -> Option<(AmfUe, u8)> {
     let psi = psi.parse::<u8>().ok()?;
     let sessions = if is_pei(ue_id) {
         emergency_sessions_of_pei(ue_id, psi)
     } else {
-        let ue = find_ue_by_context_id(ue_id)?;
-        let sess = amf_self().read().ok()?.sess_find_by_psi(ue.id, psi)?;
-        vec![(ue, sess)]
+        let mut ues = subscriber_records(ue_id);
+        if ues.is_empty() {
+            ues.extend(find_ue_by_context_id(ue_id));
+        }
+        let ctx = amf_self();
+        let ctx = ctx.read().ok()?;
+        let of_ue = |ue: AmfUe| {
+            let mut sessions = ctx.sess_list_for_ue(ue.id);
+            sessions.retain(|s| psi == crate::sbi_path::NO_PSI || s.psi == psi);
+            sessions.into_iter().map(move |s| (ue.clone(), s))
+        };
+        ues.into_iter().flat_map(of_ue).collect()
     };
     let held = |(ue, sess): &(AmfUe, crate::context::AmfSess)| {
         ue.sm_context_status_key
@@ -1573,7 +1582,18 @@ fn ue_of_sm_context_status_token(ue_id: &str, psi: &str, token: &str) -> Option<
                 )
             })
     };
-    sessions.into_iter().find(held).map(|(ue, _)| ue)
+    let (ue, sess) = sessions.into_iter().find(held)?;
+    Some((ue, sess.psi))
+}
+
+/// Every record of the subscriber `supi`.
+fn subscriber_records(supi: &str) -> Vec<AmfUe> {
+    let ctx = amf_self();
+    let Ok(ctx) = ctx.read() else {
+        return Vec::new();
+    };
+    let records = ctx.ue_store().find_all_by_supi(supi);
+    records.into_iter().map(|(_, ue)| ue.amf_ue).collect()
 }
 
 /// #1518: whether the token-less callback URI of before #1518 is still served for
@@ -14865,6 +14885,55 @@ mod tests {
             post(crate::sbi_path::sm_context_status_token(&key, 5, "second")).await,
             204
         );
+    }
+
+    /// #3747: the SMF of a session that came from the EPS has a URI without its ID. The token says
+    /// which session it is, and of which record: the UE can have one of before it went to the EPS.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_from_the_eps_is_released_by_its_token_3747() {
+        let _serial = dereg_queue_test_lock().lock().await;
+        let supi = "imsi-001010000037471";
+        let earlier = setup_ue(supi, false, true);
+        let ue = setup_ue(supi, true, true);
+        let key = "key-3747".to_string();
+        {
+            let ctx = amf_self();
+            let ctx = ctx.read().expect("ctx");
+            ctx.amf_ue_with_mut(ue.id, |ue| ue.sm_context_status_key = Some(key.clone()));
+        }
+        let of = |ue: &AmfUe| {
+            let ctx = amf_self();
+            let sessions = ctx.read().expect("ctx").sess_list_for_ue(ue.id);
+            let mut psis: Vec<u8> = sessions.iter().map(|s| s.psi).collect();
+            psis.sort_unstable();
+            psis
+        };
+        for ue in [&earlier, &ue] {
+            for psi in [5, 6] {
+                setup_sess(ue, psi);
+            }
+        }
+        let token = |key: &str, psi| crate::sbi_path::sm_context_status_token(key, psi, "n-6");
+        let notify = |psi: u8, token: String| async move {
+            let uri = crate::sbi_path::sm_context_status_uri(supi, psi, Some(&token));
+            let path = uri.split_once("/namf-callback").expect("the callback").1;
+            let mut req = SbiRequest::post(format!("/namf-callback{path}"))
+                .with_json_body(&json!({"statusInfo": {"resourceStatus": "RELEASED"}}))
+                .expect("json");
+            req.header.uri = format!("/namf-callback{path}");
+            namf_request_handler(req).await.status
+        };
+        for (psi, wrong) in [
+            (0, token("another key", 0)),
+            (0, token(&key, 6)),
+            (6, token(&key, 0)),
+        ] {
+            assert_eq!(notify(psi, wrong).await, 404);
+        }
+        assert_eq!((of(&earlier), of(&ue)), (vec![5, 6], vec![5, 6]));
+        assert_eq!(notify(0, token(&key, 0)).await, 204);
+        assert_eq!((of(&earlier), of(&ue)), (vec![5, 6], vec![5]));
+        assert_eq!(notify(0, token(&key, 0)).await, 404, "it is gone");
     }
 
     /// #2385, TS 29.502 §5.2.2.5.1: an SMF that took a session over notifies it

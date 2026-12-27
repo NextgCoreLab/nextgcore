@@ -2689,6 +2689,13 @@ impl AmfContext {
         moved
     }
 
+    /// Run `change` on every session of a UE.
+    pub(crate) fn sess_for_ue_with_mut(&self, amf_ue_id: u64, change: impl FnMut(&mut AmfSess)) {
+        let mut sessions = self.sess_list.write().unwrap_or_else(|e| e.into_inner());
+        let of_ue = sessions.values_mut().filter(|s| s.amf_ue_id == amf_ue_id);
+        of_ue.for_each(change);
+    }
+
     /// Every session in the table (#756's orphan sweep).
     pub fn sess_list_snapshot(&self) -> Vec<AmfSess> {
         match self.sess_list.read() {
@@ -7214,6 +7221,8 @@ pub struct AmfSess {
     /// established, so a re-created PSI does not inherit the old session's token.
     /// `None` until the AMF hands this session a tokened URI.
     pub sm_context_status_nonce: Option<String>,
+    /// Whether the session went to the EPS with the UE (#3746).
+    pub eps_move: crate::n26_moved::EpsMove,
 }
 
 impl AmfSess {
@@ -7251,6 +7260,7 @@ impl AmfSess {
             lbo_roaming_allowed: false,
             sm_context_in_smf: false,
             sm_context_status_nonce: None,
+            eps_move: Default::default(),
         }
     }
 

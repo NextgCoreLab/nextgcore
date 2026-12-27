@@ -83,6 +83,7 @@ use crate::context::{
     AssignedEbi, Bitrate, GmmCapability, Guti5gs, NgranCgi, PlmnId, PolicyAssociation, SNssai,
     Tai5gs, UeNetworkCapability, UeSecurityCapability,
 };
+use crate::n26_moved::EpsMove;
 use nextgcore_dbi::mongodb::bson::{doc, from_bson, to_bson, Bson, DateTime, Document};
 use nextgcore_dbi::mongodb::options::{FindOneOptions, ReplaceOptions};
 use nextgcore_dbi::{Collection, DbiError, Store};
@@ -154,6 +155,9 @@ pub struct StoredSession {
     /// session given the token-less URI, or written before #1518.
     #[serde(default)]
     pub status_nonce: Option<String>,
+    /// The session went to the EPS with the UE (#3746); false when written before.
+    #[serde(default)]
+    pub moved_to_eps: bool,
 }
 
 /// The 5G NAS security context of a stored UE (TS 33.501 §6.3, TS 24.501 §4.4.2).
@@ -841,6 +845,7 @@ impl NgapServer {
                 status_nonce: sess
                     .as_ref()
                     .and_then(|s| s.sm_context_status_nonce.clone()),
+                moved_to_eps: (sess.as_ref()).is_some_and(|s| s.eps_move == EpsMove::Moved),
                 dnn: sess.and_then(|s| s.dnn),
             });
         }
@@ -1195,6 +1200,9 @@ impl NgapServer {
                 sess.s_nssai = s.s_nssai.clone();
                 sess.dnn = s.dnn.clone();
                 sess.sm_context_status_nonce = s.status_nonce.clone();
+                if s.moved_to_eps {
+                    sess.eps_move = EpsMove::Moved;
+                }
                 // #2385: and its SMF, for a UE context transfer to name.
                 if let Some(smf) = self.sm_context_smfs.get(&(id, s.psi)) {
                     super::note_session_smf(&mut sess, smf, &s.sm_context_ref);

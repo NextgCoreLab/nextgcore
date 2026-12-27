@@ -31,6 +31,7 @@ use crate::event::AmfEvent;
 use crate::gmm_build::{self, message_type, mobile_identity_type, security_header, GmmCause};
 use crate::gmm_handler::payload_container_type;
 use crate::gmm_sm::GmmFsm;
+use crate::n26_moved::EpsMove;
 use crate::n2_security::N2Dtls;
 use crate::nas_security;
 use crate::ngap_asn1;
@@ -1418,6 +1419,7 @@ fn record_amf_session(
             sess.sm_context_ref = Some(sm_context_ref.to_string());
             sess.s_nssai.sst = sst;
             sess.s_nssai.sd = sd;
+            sess.eps_move = Default::default();
             guard.sess_update(&sess);
             true
         }
@@ -10148,6 +10150,7 @@ impl NgapServer {
         ul_count: u32,
     ) -> Result<()> {
         state.sessions_moved_in = None;
+        crate::n26_moved::is_in_5gs(amf_ue_ngap_id);
         // The UE is here, whatever AMF asked for its context before. An SMF can have that AMF
         // as the serving one (#3301). When it says that the move failed, they are told again:
         // its own updates may still have been under way.
@@ -10943,6 +10946,7 @@ impl NgapServer {
         }
         self.ue_auth_state.insert(amf_ue_ngap_id, state);
         self.rekey_ue_sessions(old_id, amf_ue_ngap_id);
+        crate::n26_moved::is_in_5gs(amf_ue_ngap_id);
         self.handle_deregistration_request_nas(
             association_id,
             amf_ue_ngap_id,
@@ -11778,6 +11782,7 @@ impl NgapServer {
         // The UE's PDU sessions are keyed by its AMF-UE-NGAP-ID; move them to the
         // new one, or every later lookup (and this one) misses them (#518).
         self.rekey_ue_sessions(old_id, amf_ue_ngap_id);
+        crate::n26_moved::is_in_5gs(amf_ue_ngap_id);
 
         // TS 24.501 §5.6.1.4.1 / TS 23.502 §4.2.3.2 steps 4-12: release what the UE
         // no longer has, re-activate what it has uplink data for (#518).
@@ -14274,6 +14279,8 @@ impl NgapServer {
             guard
                 .sess_list_for_ue(amf_ue_id)
                 .iter()
+                // One that went to the EPS is not this AMF's any more (#3746).
+                .filter(|sess| sess.eps_move != EpsMove::Moved)
                 .filter_map(|sess| {
                     let sm_ref = sess.sm_context_ref.clone()?;
                     // #669: each context is released at the SMF that holds it.
@@ -19958,6 +19965,8 @@ impl NgapServer {
     /// Release every PDU session of a UE at the SMF
     /// (Nsmf_PDUSession_ReleaseSMContext)
     ///
+    /// Not of one that went to the EPS: it is not this AMF's any more (#3746).
+    ///
     /// #922: each release runs off the NGAP task, durable and keyed on its session.
     /// It reaches the SMF whatever the UE does next (the callers forget the UE right
     /// after), and before any later exchange for the session.
@@ -19973,6 +19982,9 @@ impl NgapServer {
                     .map(|ran_ue| ran_ue.amf_ue_id)
                     .unwrap_or(amf_ue_ngap_id);
                 for sess in context.sess_list_for_ue(amf_ue_id).iter() {
+                    if sess.eps_move == EpsMove::Moved {
+                        continue;
+                    }
                     if let Some(ref r) = sess.sm_context_ref {
                         refs.push((sess.psi, r.clone()));
                     }
@@ -23369,6 +23381,7 @@ pub(crate) fn seed_eps_to_5gs_ue(ue: &mut AmfUe, prep: &crate::n26_path::EpsToFi
     let m = &prep.mapped;
     ue.supi = prep.supi.clone();
     ue.pei = prep.pei.clone();
+    ue.sm_context_status_key = Some(prep.status_key.clone());
     ue.kamf = m.kamf;
     ue.knas_int = m.knas_int;
     ue.knas_enc = m.knas_enc;
@@ -23898,6 +23911,7 @@ impl NgapServer {
             if let Some(mut amf_sess) = guard.sess_add(amf_ue_ngap_id, sess.created.pdu_session_id)
             {
                 amf_sess.sm_context_ref = Some(sess.created.sm_context_ref.clone());
+                amf_sess.sm_context_status_nonce = Some(sess.status_nonce.clone());
                 if let Some(s_nssai) = used {
                     amf_sess.s_nssai = s_nssai;
                 }
@@ -38665,8 +38679,9 @@ mod tests {
         let n26 = crate::n26_path::N26Server::open("127.0.0.1:0".parse().unwrap(), 1)
             .await
             .expect("N26");
-        let pdns = n26.retrieve_pdn_connections(&ue).await;
+        let (psis, pdns) = n26.retrieve_pdn_connections(&ue).await;
         assert_eq!(pdns.len(), 2, "the two usable containers");
+        assert_eq!(psis.len(), 2);
 
         let request = crate::n26_build::build_forward_relocation_request(
             1,
@@ -55563,6 +55578,7 @@ mod eps_to_5gs_tests {
                 smf_authority: Some(format!("127.0.0.1:{port}")),
                 ..Default::default()
             },
+            status_nonce: String::new(),
         }
     }
 
@@ -56043,6 +56059,7 @@ mod eps_to_5gs_tests {
                 allocated_ebis: vec![psi],
                 ..Default::default()
             },
+            status_nonce: String::new(),
         }
     }
 
@@ -56187,6 +56204,11 @@ mod eps_to_5gs_tests {
             "22 bits render as 6 hex digits"
         );
         assert_eq!(body["targetId"]["tai"]["tac"], "000001");
+        let status_uri = body["smContextStatusUri"].as_str().expect("mandatory");
+        let (_, status_path) = status_uri
+            .split_once("/namf-callback")
+            .expect("of this AMF");
+        let status_path = format!("/namf-callback{status_path}");
         assert!(body.get("pduSessionId").is_none() && body.get("n1SmMsg").is_none());
         assert!(parts.is_empty());
 
@@ -56556,6 +56578,18 @@ mod eps_to_5gs_tests {
             "and only once"
         );
         drop(dl_traffic);
+
+        // #3747: the SMF ends the session, and says so at the URI of the create.
+        let ended = SbiRequest::post(status_path)
+            .with_json_body(&serde_json::json!({ "statusInfo": { "resourceStatus": "RELEASED" } }))
+            .expect("a notification");
+        let answer = crate::namf_server::namf_request_handler(ended).await;
+        assert_eq!(answer.status, 204);
+        let left = crate::context::amf_self()
+            .read()
+            .unwrap()
+            .sess_list_for_ue(amf_ue_ngap_id);
+        assert!(left.is_empty());
 
         crate::sbi_path::set_pgw_discovery_nrf_for_test(None);
         ngap.ue_auth_state.remove(amf_ue_ngap_id);

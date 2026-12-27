@@ -218,9 +218,12 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
     let mut before = storing_server(&backend).await;
     seed_registered_ue(&mut before, old_id, tmsi, supi, "ref-686-a", port, false);
     let original = before.ue_auth_state.get(old_id).expect("seeded");
+    crate::n26_moved::offer(old_id, &[5]);
+    crate::n26_moved::has_moved(old_id, None);
     store_now(&mut before).await;
     let stored = backend.get(supi).expect("the registered UE is stored");
     assert_eq!(stored.version, RECORD_VERSION);
+    assert!(stored.sessions[0].moved_to_eps, "#3746");
     assert_eq!(stored.sessions.len(), 1);
     assert_eq!(stored.sessions[0].sm_context_ref, "ref-686-a");
     assert_eq!(
@@ -247,6 +250,16 @@ async fn a_restored_ue_s_service_request_reactivates_its_stored_session() {
         .ue_auth_state
         .find_by_supi(supi)
         .expect("the UE is restored");
+    let session = || {
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap();
+        ctx.sess_find_by_psi(new_id, 5).expect("the session")
+    };
+    assert_eq!(
+        session().eps_move,
+        crate::n26_moved::EpsMove::Moved,
+        "#3746"
+    );
     assert!(restored.registered && restored.cm_idle && restored.restored);
     assert!(
         restored.reachability.is_some(),
@@ -498,6 +511,7 @@ async fn a_restored_session_keeps_its_smf_instance_2309() {
             "dnn": null,
         }))
         .expect("a pre-#2309 session reads");
+    assert!(!old.moved_to_eps);
     assert_eq!((old.smf_instance, old.smf_shared), (None, false));
     assert_eq!((old.smf_api_root, old.smf_binding), (None, None));
 }
