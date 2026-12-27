@@ -31,10 +31,12 @@ pub fn stated_priority(message: &SbiHttpMessage) -> Option<u8> {
 /// unless the request has a priority of its own. The SBI server does this for each
 /// request it serves. An NF does it for a procedure it starts itself. A task spawned
 /// inside `f` does not inherit it.
-pub async fn with_priority<F: Future>(priority: Option<u8>, f: F) -> F::Output {
-    SERVED
-        .scope(priority.filter(|p| *p <= LOWEST_PRIORITY), f)
-        .await
+///
+/// `f` is boxed at once: a whole procedure is large, and is not to be on the stack of each
+/// caller (#3451).
+pub fn with_priority<F: Future>(priority: Option<u8>, f: F) -> impl Future<Output = F::Output> {
+    let priority = priority.filter(|p| *p <= LOWEST_PRIORITY);
+    SERVED.scope(priority, Box::pin(f))
 }
 
 /// The priority of the work this task does, if one was stated.
@@ -177,6 +179,19 @@ mod tests {
         .await;
         with_priority(Some(40), async { assert_eq!(served_priority(), None) }).await;
         assert_eq!(served_priority(), None);
+    }
+
+    /// #3451: the work is not on the stack of its caller, however large it is.
+    #[tokio::test]
+    async fn the_work_is_not_in_the_future_3451() {
+        let work = async {
+            let large = [1u8; 100_000];
+            tokio::task::yield_now().await;
+            large.len()
+        };
+        let with = with_priority(Some(3), work);
+        assert!(std::mem::size_of_val(&with) < 1_000);
+        assert_eq!(with.await, 100_000);
     }
 
     /// 100 requests, `high` of them of priority 8.

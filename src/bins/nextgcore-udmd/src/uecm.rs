@@ -46,6 +46,15 @@ impl ProblemDetails {
         }
     }
 
+    /// A `400` problem of a member that is there but not usable (TS 29.500).
+    fn incorrect_ie(cause: &str, detail: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            cause: cause.to_string(),
+            detail: detail.into(),
+        }
+    }
+
     /// Render the problem as an SBI response body.
     pub fn into_response(self) -> SbiResponse {
         SbiResponse::with_status(self.status)
@@ -279,22 +288,36 @@ pub fn validate_ip_sm_gw_registration(body: &Value) -> Result<(), ProblemDetails
     Ok(())
 }
 
-/// Validate the mandatory IEs of an `SmfRegistration` (TS 29.503 §6.2.x):
-/// `smfInstanceId`, `pduSessionId`, `singleNssai`, `dnn`.
-pub fn validate_smf_registration(body: &Value) -> Result<(), ProblemDetails> {
+/// Validate an `SmfRegistration` for the PDU session `pdu_session_id` of the path (TS 29.503
+/// §6.2.6.2.4, #2780). An emergency session, for one, has no `dnn`.
+pub fn validate_smf_registration(pdu_session_id: &str, body: &Value) -> Result<(), ProblemDetails> {
     require_str(body, "smfInstanceId", "SmfRegistration.smfInstanceId")?;
-    let psi_ok = body
-        .get("pduSessionId")
-        .map(|v| v.is_number() || v.is_string())
-        .unwrap_or(false);
-    if !psi_ok {
-        return Err(ProblemDetails::mandatory_ie_missing(
-            "SmfRegistration.pduSessionId is missing",
+    let id = match body.get("pduSessionId") {
+        None | Some(Value::Null) => {
+            return Err(ProblemDetails::mandatory_ie_missing(
+                "SmfRegistration.pduSessionId is missing",
+            ))
+        }
+        Some(id) => id.as_u64().filter(|id| *id <= 255),
+    };
+    if id.map(|id| id.to_string()).as_deref() != Some(pdu_session_id) {
+        return Err(ProblemDetails::incorrect_ie(
+            "MANDATORY_IE_INCORRECT",
+            "SmfRegistration.pduSessionId is not the PDU session ID of the path",
         ));
     }
     require_obj(body, "singleNssai", "SmfRegistration.singleNssai")?;
-    require_str(body, "dnn", "SmfRegistration.dnn")?;
-    Ok(())
+    let plmn = require_obj(body, "plmnId", "SmfRegistration.plmnId")?;
+    require_str(plmn, "mcc", "SmfRegistration.plmnId.mcc")?;
+    require_str(plmn, "mnc", "SmfRegistration.plmnId.mnc")?;
+    match body.get("dnn") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(dnn)) if !dnn.is_empty() => Ok(()),
+        Some(_) => Err(ProblemDetails::incorrect_ie(
+            "OPTIONAL_IE_INCORRECT",
+            "SmfRegistration.dnn is not a DNN",
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -380,17 +403,16 @@ impl UdrClient {
         }
     }
 
-    /// Tell the AMF `amf_id` that it does not serve `supi` over
-    /// `access` any more; `initial` as for [`build_dereg_notification_body`].
+    /// Tell the AMF `amf_id` that it does not serve `supi` over `access` any more. `body`
+    /// is a `DeregistrationData`.
     fn tell_old_amf(
         &self,
         supi: &str,
         access: UecmAccess,
-        initial: bool,
+        body: Value,
         amf_id: &str,
         callback_uri: &str,
     ) {
-        let body = build_dereg_notification_body(access, initial);
         match self {
             UdrClient::Live => {
                 crate::notify_queue::send(crate::notify_queue::Notification {
@@ -435,6 +457,23 @@ impl UdrClient {
 // Live UECM handlers (validate -> persist -> notify)
 // ---------------------------------------------------------------------------
 
+/// Whether the AMF registration `doc` is over: the HSS ended it, and it is only kept with
+/// its `purgeFlag` (#2779, TS 29.503 §5.3.2.9.2).
+fn is_purged(doc: &Value) -> bool {
+    doc["purgeFlag"] == true
+}
+
+/// The registration of the AMF that serves `supi` over `access`, as the UDR has it. A purged
+/// one is none.
+async fn read_amf_registration(
+    supi: &str,
+    client: &UdrClient,
+    access: UecmAccess,
+) -> Result<Option<Value>, SbiResponse> {
+    let stored = read_context_resource(supi, client, access.amf_resource()).await?;
+    Ok(stored.filter(|doc| !is_purged(doc)))
+}
+
 /// Read the prior AMF registration for `access`: UDR first (udmd-02), then the
 /// local cache when the UDR has none. `Err`: the UDR could not answer, and
 /// nothing may be written. The cache cannot stand in for it (#2769): the UE's
@@ -444,7 +483,7 @@ async fn read_prior_amf_registration(
     client: &UdrClient,
     access: UecmAccess,
 ) -> Result<Option<Value>, SbiResponse> {
-    Ok(read_context_resource(supi, client, access.amf_resource())
+    Ok(read_amf_registration(supi, client, access)
         .await?
         .or_else(|| cached_prior_amf_registration(supi, access)))
 }
@@ -460,7 +499,7 @@ pub(crate) async fn ue_context_in_amf_data(
     let mut data = json!({});
     let mut amfs = Vec::new();
     for access in [UecmAccess::ThreeGpp, UecmAccess::Non3Gpp] {
-        let Some(stored) = read_context_resource(supi, client, access.amf_resource()).await? else {
+        let Some(stored) = read_amf_registration(supi, client, access).await? else {
             continue;
         };
         amfs.push(json!({
@@ -491,8 +530,7 @@ pub(crate) async fn serving_amf(supi: &str) -> Result<Option<String>, SbiRespons
     if cached.is_some() {
         return Ok(cached);
     }
-    let resource = UecmAccess::ThreeGpp.amf_resource();
-    let stored = read_context_resource(supi, &UdrClient::Live, resource).await?;
+    let stored = read_amf_registration(supi, &UdrClient::Live, UecmAccess::ThreeGpp).await?;
     Ok(stored.and_then(|doc| Some(doc.get("amfInstanceId")?.as_str()?.to_string())))
 }
 
@@ -620,10 +658,9 @@ pub(crate) async fn nf_registration(
             Ok(doc) => doc.into_iter().collect(),
             Err(_) => return NfRegistration::Unknown,
         };
-        if docs
-            .iter()
-            .any(|doc| names(&doc.get(member).and_then(|v| v.as_str()).map(String::from)))
-        {
+        if docs.iter().any(|doc| {
+            !is_purged(doc) && names(&doc.get(member).and_then(|v| v.as_str()).map(String::from))
+        }) {
             return NfRegistration::Registered;
         }
     }
@@ -643,17 +680,15 @@ pub(crate) struct RegisteredAmf {
 pub(crate) async fn registered_amfs(supi: &str, client: &UdrClient) -> Option<Vec<RegisteredAmf>> {
     let mut amfs = Vec::new();
     for access in [UecmAccess::ThreeGpp, UecmAccess::Non3Gpp] {
-        let doc = read_context_resource(supi, client, access.amf_resource()).await;
+        let doc = read_amf_registration(supi, client, access).await;
         let Some(doc) = doc.ok()? else {
             continue;
         };
         let member = |name: &str| doc.get(name).and_then(Value::as_str).map(String::from);
-        if doc.get("purgeFlag").and_then(Value::as_bool) != Some(true) {
-            amfs.extend(member("amfInstanceId").map(|id| RegisteredAmf {
-                id,
-                pei: member("pei"),
-            }));
-        }
+        amfs.extend(member("amfInstanceId").map(|id| RegisteredAmf {
+            id,
+            pei: member("pei"),
+        }));
     }
     Some(amfs)
 }
@@ -705,7 +740,8 @@ fn notify_old_amf_if_changed(
         return;
     }
     let initial = new["initialRegistrationInd"] == true;
-    client.tell_old_amf(supi, access, initial, old_id, old_uri);
+    let body = build_dereg_notification_body(access, initial);
+    client.tell_old_amf(supi, access, body, old_id, old_uri);
 }
 
 /// Map a UDR write response: `None` when the UDR stored it (2xx), else the
@@ -861,7 +897,7 @@ pub async fn process_amf_registration(
 
     let _one_at_a_time = amf_registration_lock(supi).await;
     // udmd-02: read the prior registration before overwriting.
-    let prior = match read_context_resource(supi, client, resource).await {
+    let prior = match read_amf_registration(supi, client, access).await {
         Ok(Some(stored)) => Some(stored),
         // As `read_prior_amf_registration`. But an AMF that restores its registration may be
         // the outdated one: an AMF that the cache names without a time is not told to release
@@ -1047,10 +1083,12 @@ pub async fn process_amf_registration_update(
         return problem.into_response();
     }
     let _one_at_a_time = amf_registration_lock(supi).await;
-    // Read the stored registration.
+    let purge = body.get("purgeFlag").and_then(|v| v.as_bool()) == Some(true);
+    // Read the stored registration. After the HSS ended it (#2779) the AMF, which releases
+    // the UE then, can only purge it.
     let stored = match read_context_resource(supi, client, access.amf_resource()).await {
-        Ok(Some(v)) => v,
-        Ok(None) => {
+        Ok(Some(v)) if purge || !is_purged(&v) => v,
+        Ok(_) => {
             return ProblemDetails {
                 status: 404,
                 cause: "CONTEXT_NOT_FOUND".to_string(),
@@ -1062,7 +1100,6 @@ pub async fn process_amf_registration_update(
     };
 
     // Another AMF has registered since (TS 29.503 §5.3.2.4.2 step 2b).
-    let purge = body.get("purgeFlag").and_then(|v| v.as_bool()) == Some(true);
     if !guami_matches(&stored["guami"], &body["guami"], purge) {
         log::warn!("[{ue}] PATCH rejected: GUAMI mismatch", ue = log_ue(supi));
         return ProblemDetails {
@@ -1080,13 +1117,16 @@ pub async fn process_amf_registration_update(
 
     // purgeFlag == true is a deregistration (TS 29.503 §5.3.2.4.2), so the
     // resource is removed rather than patched.
+    if purge && is_purged(&stored) {
+        return SbiResponse::with_status(204);
+    }
     if purge {
         log::info!(
             "[{ue}] UECM PATCH carries purgeFlag -> deregistering {}",
             access.amf_resource(),
             ue = log_ue(supi)
         );
-        return deregister_amf(supi, client, access).await;
+        return deregister_amf(supi, client, access, After::Removed).await;
     }
 
     // Apply the PATCH to UDR, without the GUAMI, which says who asks.
@@ -1107,31 +1147,44 @@ pub async fn process_amf_registration_update(
     SbiResponse::with_status(204)
 }
 
-/// Process a `POST .../registrations/amf-3gpp-access/dereg-amf` (TS 29.503
-/// §5.3.2.4.2 `DeregAMF`), the spec-defined AMF deregistration.
-///
-/// The body is an `AmfDeregInfo`, whose only member — `deregReason` — is
-/// mandatory. It is validated rather than ignored because the reason is the
-/// only thing distinguishing this from an accidental POST, and a 204 for a
-/// bodyless request would report a deregistration the consumer did not describe.
+/// Process a `POST .../registrations/amf-3gpp-access/dereg-amf` (TS 29.503 §5.3.2.9.2): the
+/// HSS says that the UE is not served by 5GS any more. The registration gets its `purgeFlag`,
+/// and the AMF is told the reason of the HSS, `AmfDeregInfo.deregReason`.
 pub async fn process_dereg_amf(supi: &str, body: &Value, client: &UdrClient) -> SbiResponse {
-    if let Err(problem) = require_str(body, "deregReason", "AmfDeregInfo.deregReason") {
-        log::warn!(
-            "[{ue}] dereg-amf rejected: {}",
-            problem.detail,
-            ue = log_ue(supi)
-        );
-        return problem.into_response();
-    }
-    let reason = body
-        .get("deregReason")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
+    let reason = match require_str(body, "deregReason", "AmfDeregInfo.deregReason") {
+        Ok(reason) => reason,
+        Err(problem) => {
+            log::warn!(
+                "[{ue}] dereg-amf rejected: {}",
+                problem.detail,
+                ue = log_ue(supi)
+            );
+            return problem.into_response();
+        }
+    };
     log::info!(
         "[{ue}] UECM dereg-amf (deregReason={reason})",
         ue = log_ue(supi)
     );
-    process_amf_deregistration(supi, client, UecmAccess::ThreeGpp).await
+    let access = UecmAccess::ThreeGpp;
+    let _one_at_a_time = amf_registration_lock(supi).await;
+    let stored = match read_context_resource(supi, client, access.amf_resource()).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return context_not_found(access.amf_resource()),
+        Err(unavailable) => return unavailable,
+    };
+    if is_purged(&stored) {
+        return SbiResponse::with_status(204);
+    }
+    let answer = deregister_amf(supi, client, access, After::Purged).await;
+    let callback = nf_of(&stored, "deregCallbackUri").filter(|uri| !uri.is_empty());
+    if let (204, Some(amf), Some(callback)) =
+        (answer.status, nf_of(&stored, "amfInstanceId"), callback)
+    {
+        let body = json!({ "deregReason": reason, "accessType": access.access_type() });
+        client.tell_old_amf(supi, access, body, &amf, &callback);
+    }
+    answer
 }
 
 /// The NF instance that `member` of the registration `doc` names.
@@ -1252,7 +1305,7 @@ pub async fn process_smf_registration(
     client: &UdrClient,
 ) -> SbiResponse {
     // udmd-03: reject payloads missing any mandatory IE.
-    if let Err(problem) = validate_smf_registration(body) {
+    if let Err(problem) = validate_smf_registration(pdu_session_id, body) {
         log::warn!(
             "[{ue}] SMF registration rejected: {}",
             problem.detail,
@@ -1316,12 +1369,7 @@ pub async fn process_smf_registration(
     // udmd-06: 201 on create, 200 on update.
     let status = if is_update { 200 } else { 201 };
     let mut resp = SbiResponse::with_status(status)
-        .with_json_body(&json!({
-            "smfInstanceId": body.get("smfInstanceId"),
-            "pduSessionId": body.get("pduSessionId"),
-            "singleNssai": body.get("singleNssai"),
-            "dnn": body.get("dnn"),
-        }))
+        .with_json_body(&stored)
         .unwrap_or_else(|_| SbiResponse::with_status(status));
     if status == 201 {
         resp = resp.with_header(
@@ -1349,11 +1397,25 @@ pub async fn process_amf_deregistration(
     access: UecmAccess,
 ) -> SbiResponse {
     let _one_at_a_time = amf_registration_lock(supi).await;
-    deregister_amf(supi, client, access).await
+    deregister_amf(supi, client, access, After::Removed).await
+}
+
+/// What is left of an AMF registration at the UDR when it ends.
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    /// Nothing: the AMF ended it.
+    Removed,
+    /// The registration with its `purgeFlag` (TS 29.503 §5.3.2.9.2).
+    Purged,
 }
 
 /// [`process_amf_deregistration`], under [`amf_registration_lock`].
-async fn deregister_amf(supi: &str, client: &UdrClient, access: UecmAccess) -> SbiResponse {
+async fn deregister_amf(
+    supi: &str,
+    client: &UdrClient,
+    access: UecmAccess,
+    after: After,
+) -> SbiResponse {
     let left = leaving_nf(supi, client, access.amf_resource(), "amfInstanceId").await;
     let left = left.or_else(|| {
         nf_of(
@@ -1361,11 +1423,18 @@ async fn deregister_amf(supi: &str, client: &UdrClient, access: UecmAccess) -> S
             "amfInstanceId",
         )
     });
-    if let Some(resp) = udr_write_outcome(
-        supi,
-        "AMF context DELETE",
-        client.context_delete(supi, access.amf_resource()).await,
-    ) {
+    let (op, written) = match after {
+        After::Removed => (
+            "AMF context DELETE",
+            client.context_delete(supi, access.amf_resource()).await,
+        ),
+        After::Purged => {
+            let flag = json!({ "purgeFlag": true });
+            let written = client.context_patch(supi, access.amf_resource(), &flag);
+            ("AMF context PATCH", written.await)
+        }
+    };
+    if let Some(resp) = udr_write_outcome(supi, op, written) {
         return resp;
     }
 
@@ -1448,6 +1517,28 @@ pub async fn process_smf_registration_get(
     }
 }
 
+/// The SMF registrations of `supi`, one for each PDU session.
+async fn smf_registrations(supi: &str, client: &UdrClient) -> Result<Vec<Value>, SbiResponse> {
+    match read_context_resource(supi, client, "smf-registrations").await? {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items),
+        // Accept an already-wrapped object too, so a UDR that grows the object form later
+        // does not double-wrap.
+        Some(Value::Object(mut doc)) => match doc.remove("smfRegistrationList") {
+            Some(Value::Array(items)) => Ok(items),
+            // A single SmfRegistration document: treat as a one-element list.
+            _ => Ok(vec![Value::Object(doc)]),
+        },
+        Some(_) => {
+            log::error!(
+                "[{ue}] UDR smf-registrations returned neither array nor object",
+                ue = log_ue(supi)
+            );
+            Err(crate::upstream::failed("UDR", Some(200)))
+        }
+    }
+}
+
 /// Process a GET of the SMF-registration **collection** (TS 29.503 §5.3.2.5
 /// `GetSmfRegistration`), returning an `SmfRegistrationInfo`.
 ///
@@ -1458,27 +1549,9 @@ pub async fn process_smf_registration_get(
 /// a 404: `smfRegistrationList` has `minItems: 1`, so "registered for nothing"
 /// is not a representable answer.
 pub async fn process_smf_registrations_get(supi: &str, client: &UdrClient) -> SbiResponse {
-    let doc = match read_context_resource(supi, client, "smf-registrations").await {
-        Ok(Some(doc)) => doc,
-        Ok(None) => return context_not_found("smf-registrations"),
+    let list = match smf_registrations(supi, client).await {
+        Ok(list) => list,
         Err(resp) => return resp,
-    };
-    // Accept both the UDR array form and an already-wrapped object, so a UDR
-    // that grows the object form later does not double-wrap.
-    let list = match &doc {
-        Value::Array(items) => items.clone(),
-        Value::Object(_) => match doc.get("smfRegistrationList").and_then(|v| v.as_array()) {
-            Some(items) => items.clone(),
-            // A single SmfRegistration document: treat as a one-element list.
-            None => vec![doc.clone()],
-        },
-        _ => {
-            log::error!(
-                "[{ue}] UDR smf-registrations returned neither array nor object",
-                ue = log_ue(supi)
-            );
-            return crate::upstream::failed("UDR", Some(200));
-        }
     };
     if list.is_empty() {
         return context_not_found("smf-registrations");
@@ -1486,6 +1559,68 @@ pub async fn process_smf_registrations_get(supi: &str, client: &UdrClient) -> Sb
     SbiResponse::with_status(200)
         .with_json_body(&json!({ "smfRegistrationList": list }))
         .unwrap_or_else(|_| nextgcore_sbi::server::send_internal_error("serialize failed"))
+}
+
+/// The members of `doc` that `names` has, but for those that are missing or `null`.
+fn members(doc: &Value, names: &[&str]) -> Value {
+    let there = names.iter().filter(|name| !doc[**name].is_null());
+    there
+        .map(|name| (name.to_string(), doc[*name].clone()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// The `UeContextInSmfData` of `supi` (#2785, TS 29.503 §5.2.2.2.8, §6.1.6.2.16), from its SMF
+/// registrations; empty without one. A `PduSession` and a `PgwInfo` must name the DNN, so a
+/// registration without it is not in those. The callback URIs of an SMF stay in the UDM.
+pub(crate) async fn ue_context_in_smf_data(
+    supi: &str,
+    client: &UdrClient,
+) -> Result<Value, SbiResponse> {
+    let mut data = json!({});
+    let mut pgws = Vec::new();
+    for registration in smf_registrations(supi, client).await? {
+        let has = |names: &[&str]| names.iter().all(|name| !registration[*name].is_null());
+        if has(&["pduSessionId", "dnn", "smfInstanceId", "plmnId"]) {
+            let id = registration["pduSessionId"].to_string();
+            let names = ["dnn", "smfInstanceId", "plmnId", "singleNssai"];
+            data["pduSessions"][id] = members(&registration, &names);
+        }
+        if registration["emergencyServices"] == true {
+            // An `EmergencyInfo` has the FQDN or the address of the PGW, not both.
+            let names = ["smfInstanceId", "epdgInd", "plmnId"];
+            let mut info = members(&registration, &names);
+            if has(&["pgwFqdn"]) {
+                info["pgwFqdn"] = registration["pgwFqdn"].clone();
+            } else if has(&["pgwIpAddr"]) {
+                info["pgwIpAddress"] = registration["pgwIpAddr"].clone();
+            } else {
+                continue;
+            }
+            if has(&["registrationTime"]) {
+                info["emergencyRegistrationTime"] = registration["registrationTime"].clone();
+            }
+            data["emergencyInfo"] = info;
+        } else if has(&["dnn", "pgwFqdn"]) {
+            pgws.push(members(
+                &registration,
+                &[
+                    "dnn",
+                    "pgwFqdn",
+                    "pgwIpAddr",
+                    "plmnId",
+                    "epdgInd",
+                    "pcfId",
+                    "registrationTime",
+                    "wildcardInd",
+                ],
+            ));
+        }
+    }
+    if !pgws.is_empty() {
+        data["pgwInfo"] = pgws.into();
+    }
+    Ok(data)
 }
 
 /// Process a GET of the UE's location information (TS 29.503 §5.3.2.5
@@ -1498,8 +1633,8 @@ pub async fn process_smf_registrations_get(supi: &str, client: &UdrClient) -> Sb
 /// entry with two `accessTypeList` members — not two entries — which is also
 /// what keeps the list inside its `maxItems: 2` bound.
 pub async fn process_location_info_get(supi: &str, client: &UdrClient) -> SbiResponse {
-    let three_gpp = read_context_resource(supi, client, UecmAccess::ThreeGpp.amf_resource()).await;
-    let non_3gpp = read_context_resource(supi, client, UecmAccess::Non3Gpp.amf_resource()).await;
+    let three_gpp = read_amf_registration(supi, client, UecmAccess::ThreeGpp).await;
+    let non_3gpp = read_amf_registration(supi, client, UecmAccess::Non3Gpp).await;
     // A UDR fault on either read is reported as such: answering with a partial
     // location would claim the UE is registered over one access only.
     let three_gpp = match three_gpp {
@@ -1832,6 +1967,11 @@ impl MockUdr {
         self
     }
 
+    fn with_patch_status(mut self, status: u16) -> Self {
+        self.patch_status = status;
+        self
+    }
+
     /// Every `context_get` is answered `status`; 0: not at all.
     fn with_get_status(mut self, status: u16) -> Self {
         self.get_status = Some(status);
@@ -1903,6 +2043,12 @@ impl MockUdr {
             resource: resource.to_string(),
             body: body.clone(),
         });
+        let mut stored = self.stored.lock().unwrap();
+        if let (204, Some(doc)) = (self.patch_status, stored.get_mut(resource)) {
+            for (member, value) in body.as_object().unwrap() {
+                doc[member] = value.clone();
+            }
+        }
         SbiResponse::with_status(self.patch_status)
     }
 
@@ -1950,7 +2096,8 @@ mod tests {
         let mut amf = nextgcore_sbi::test_support::CallbackSink::start().await;
         let access = super::UecmAccess::ThreeGpp;
         let supi = "imsi-001010000034450";
-        super::UdrClient::Live.tell_old_amf(supi, access, false, "amf-old", &amf.uri());
+        let body = build_dereg_notification_body(access, false);
+        super::UdrClient::Live.tell_old_amf(supi, access, body, "amf-old", &amf.uri());
         assert_eq!(amf.next().await, "Nudm_UECM_DeregistrationNotification");
     }
 
@@ -2005,7 +2152,8 @@ mod tests {
             "smfInstanceId": "smf-0001",
             "pduSessionId": 5,
             "singleNssai": { "sst": 1, "sd": "000001" },
-            "dnn": "internet"
+            "dnn": "internet",
+            "plmnId": { "mcc": "001", "mnc": "01" },
         })
     }
 
@@ -2182,7 +2330,11 @@ mod tests {
             (503, 502, "INBOUND_SERVER_ERROR"),
         ] {
             let supi = format!("imsi-00101000002109{}", udr % 10);
-            let mock = Arc::new(MockUdr::new().with_delete_status(udr));
+            let mock = Arc::new(
+                MockUdr::new()
+                    .with_delete_status(udr)
+                    .with_patch_status(udr),
+            );
             let client = UdrClient::Mock(mock.clone());
             let access = UecmAccess::ThreeGpp;
             let reg = process_amf_registration(&supi, &valid_amf_body(), &client, access).await;
@@ -2426,7 +2578,9 @@ mod tests {
             &["smfInstanceId"],
             &["pduSessionId"],
             &["singleNssai"],
-            &["dnn"],
+            &["plmnId"],
+            &["plmnId", "mcc"],
+            &["plmnId", "mnc"],
         ];
         for path in missing {
             let body = remove_path(valid_smf_body(), path);
@@ -2821,10 +2975,12 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(patches, [pei]);
+            assert_eq!(patches, std::slice::from_ref(&pei));
+            let mut with_pei = new;
+            with_pei["pei"] = pei["pei"].clone();
             assert_eq!(
                 mock.stored_doc(resource).map(as_sent),
-                Some(new),
+                Some(with_pei),
                 "AMF 2 is registered"
             );
 
@@ -4577,42 +4733,240 @@ mod tests {
 
     // ----- #84 gap 3: spec deregistration -----------------------------------
 
-    /// `POST .../amf-3gpp-access/dereg-amf` is the spec deregistration: it needs
-    /// an `AmfDeregInfo.deregReason` and it removes the registration.
+    /// The HSS ends a registration (TS 29.503 §5.3.2.9.2, #2779): it stays with its
+    /// `purgeFlag`, no AMF serves the UE any more, and the AMF is told the reason.
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM state
-    async fn dereg_amf_requires_a_reason_and_deletes_the_registration() {
+    async fn the_hss_ends_a_registration_and_the_amf_is_told_2779() {
         let _guard = crate::test_support::CONTEXT_GUARD
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::context::udm_context_init(1024, 4096);
         let supi = "imsi-001010000000843";
-        let mock = Arc::new(MockUdr::with_prior(valid_amf_body()));
+        let mock = Arc::new(MockUdr::new());
         let client = UdrClient::Mock(mock.clone());
+        let access = UecmAccess::ThreeGpp;
+        let resource = access.amf_resource();
+        let reason = json!({ "deregReason": "5GS_TO_EPS_MOBILITY" });
+        let told = || {
+            let calls = mock.calls().into_iter();
+            calls
+                .filter_map(|call| match call {
+                    UdrCall::DeregNotify { callback_uri, body } => Some((callback_uri, body)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
 
-        // No deregReason -> 400, and nothing deleted.
-        let resp = process_dereg_amf(supi, &json!({}), &client).await;
-        assert_eq!(resp.status, 400);
+        let resp = process_dereg_amf(supi, &reason, &client).await;
+        let cause = problem_cause(&resp);
         assert_eq!(
-            problem_cause(&resp).as_deref(),
-            Some("MANDATORY_IE_MISSING")
-        );
-        assert!(
-            mock.stored_doc("amf-3gpp-access").is_some(),
-            "a rejected dereg-amf must not delete the registration"
+            (resp.status, cause.as_deref()),
+            (404, Some("CONTEXT_NOT_FOUND"))
         );
 
-        let resp = process_dereg_amf(
-            supi,
-            &json!({ "deregReason": "SUBSCRIPTION_WITHDRAWN" }),
-            &client,
-        )
-        .await;
-        assert_eq!(resp.status, 204);
-        assert!(
-            mock.stored_doc("amf-3gpp-access").is_none(),
-            "dereg-amf removes the UDR context-data resource"
+        let register = process_amf_registration(supi, &valid_amf_body(), &client, access).await;
+        assert_eq!(register.status, 201);
+        let before = mock.stored_doc(resource).expect("registered");
+        let resp = process_dereg_amf(supi, &json!({}), &client).await;
+        let cause = problem_cause(&resp);
+        assert_eq!(
+            (resp.status, cause.as_deref()),
+            (400, Some("MANDATORY_IE_MISSING"))
         );
+        assert_eq!(mock.stored_doc(resource), Some(before.clone()));
+        assert_eq!(told(), []);
+
+        let mut purged = before;
+        purged["purgeFlag"] = true.into();
+        let body = json!({
+            "deregReason": "5GS_TO_EPS_MOBILITY", "accessType": "3GPP_ACCESS",
+        });
+        let once = [(
+            valid_amf_body()["deregCallbackUri"]
+                .as_str()
+                .unwrap()
+                .into(),
+            body,
+        )];
+        // The HSS may ask again, and the AMF purges after it released the UE.
+        let purge = json!({ "guami": valid_amf_body()["guami"], "purgeFlag": true });
+        for by_the_amf in [false, false, true] {
+            let resp = if by_the_amf {
+                process_amf_registration_update(supi, &purge, &anyone(), &client, access).await
+            } else {
+                process_dereg_amf(supi, &reason, &client).await
+            };
+            assert_eq!(resp.status, 204, "by the AMF: {by_the_amf}");
+            assert_eq!(mock.stored_doc(resource), Some(purged.clone()));
+            assert_eq!(told(), once);
+        }
+
+        // Nobody finds a serving AMF.
+        let ue = udm_self().read().unwrap().ue_find_by_supi(supi);
+        assert!(!ue.is_some_and(|ue| ue.is_amf_registered()));
+        let other = json!({ "guami": valid_amf_body()["guami"], "pei": "imeisv-1234567890123456" });
+        let resp = process_amf_registration_update(supi, &other, &anyone(), &client, access).await;
+        assert_eq!(resp.status, 404, "a modification");
+        let resp = process_location_info_get(supi, &client).await;
+        assert_eq!(resp.status, 404, "the location");
+        let prior = read_prior_amf_registration(supi, &client, access).await;
+        assert!(prior.unwrap().is_none());
+
+        // The next AMF registers; the one before was told already.
+        let mut next = valid_amf_body();
+        next["amfInstanceId"] = "amf-b-0002".into();
+        next["deregCallbackUri"] = "http://amf-b.example.org:7777/dereg".into();
+        let resp = process_amf_registration(supi, &next, &client, access).await;
+        assert_eq!(resp.status, 201);
+        assert_eq!(told(), once);
+        let stored = mock.stored_doc(resource).expect("registered");
+        assert_eq!(stored["amfInstanceId"], "amf-b-0002");
+        assert!(!is_purged(&stored));
+    }
+
+    /// What an `SmfRegistration` needs (#2780, TS 29.503 Table 6.2.6.2.4-1), and that all of
+    /// it comes back.
+    #[tokio::test]
+    async fn an_smf_registration_is_checked_and_returned_whole_2780() {
+        let supi = "imsi-001010000002780";
+        for (id, member, value, cause) in [
+            (
+                "5",
+                "pduSessionId",
+                json!(6),
+                Some("MANDATORY_IE_INCORRECT"),
+            ),
+            (
+                "5",
+                "pduSessionId",
+                json!("5"),
+                Some("MANDATORY_IE_INCORRECT"),
+            ),
+            (
+                "5",
+                "pduSessionId",
+                json!(5.5),
+                Some("MANDATORY_IE_INCORRECT"),
+            ),
+            (
+                "256",
+                "pduSessionId",
+                json!(256),
+                Some("MANDATORY_IE_INCORRECT"),
+            ),
+            (
+                "05",
+                "pduSessionId",
+                json!(5),
+                Some("MANDATORY_IE_INCORRECT"),
+            ),
+            (
+                "5",
+                "pduSessionId",
+                Value::Null,
+                Some("MANDATORY_IE_MISSING"),
+            ),
+            ("5", "dnn", json!(""), Some("OPTIONAL_IE_INCORRECT")),
+            ("5", "dnn", json!(7), Some("OPTIONAL_IE_INCORRECT")),
+            ("0", "pduSessionId", json!(0), None),
+            ("255", "pduSessionId", json!(255), None),
+            ("5", "emergencyServices", json!(true), None),
+        ] {
+            let mock = Arc::new(MockUdr::new());
+            let client = UdrClient::Mock(mock.clone());
+            let mut body = valid_smf_body();
+            body[member] = value;
+            if member == "emergencyServices" {
+                body.as_object_mut().unwrap().remove("dnn");
+            }
+            let resp = process_smf_registration(supi, id, &body, &client).await;
+            assert_eq!(problem_cause(&resp).as_deref(), cause, "{id} {body}");
+            let stored = mock.stored_doc(&smf_registration_resource(id));
+            assert_eq!(resp.status, if cause.is_some() { 400 } else { 201 });
+            assert_eq!(stored.is_some(), cause.is_none());
+            if let Some(stored) = stored {
+                let answer: Value =
+                    serde_json::from_str(resp.http.content.as_deref().unwrap()).unwrap();
+                assert_eq!(answer, stored);
+                for (name, value) in body.as_object().unwrap() {
+                    assert_eq!(&answer[name], value, "{name}");
+                }
+            }
+        }
+    }
+
+    /// The `UeContextInSmfData` of each kind of registration (#2785, TS 29.503 §6.1.6.2.16).
+    #[tokio::test]
+    async fn the_smf_registrations_make_the_context_in_smf_data_2785() {
+        let plmn = json!({ "mcc": "001", "mnc": "01" });
+        let nssai = json!({ "sst": 1 });
+        let registration = |id: u8, more: Value| {
+            let mut doc = json!({
+                "smfInstanceId": format!("smf-{id}"), "pduSessionId": id, "singleNssai": nssai,
+                "plmnId": plmn, "deregCallbackUri": "http://smf.example.org/dereg",
+                "registrationTime": "2026-12-26T10:00:00Z",
+            });
+            for (name, value) in more.as_object().unwrap() {
+                doc[name] = value.clone();
+            }
+            doc
+        };
+        let session = |id: u8| {
+            json!({
+                "dnn": "internet", "smfInstanceId": format!("smf-{id}"), "plmnId": plmn,
+                "singleNssai": nssai,
+            })
+        };
+        let time = "2026-12-26T10:00:00Z";
+        for (stored, expected) in [
+            (json!([]), json!({})),
+            (
+                json!([
+                    registration(5, json!({ "dnn": "internet" })),
+                    registration(
+                        6,
+                        json!({ "dnn": "internet", "pgwFqdn": "pgw.example.org",
+                        "pcfId": "pcf-1", "epdgInd": null })
+                    ),
+                    registration(7, json!({})),
+                ]),
+                json!({
+                    "pduSessions": { "5": session(5), "6": session(6) },
+                    "pgwInfo": [{ "dnn": "internet", "pgwFqdn": "pgw.example.org",
+                        "plmnId": plmn, "pcfId": "pcf-1", "registrationTime": time }],
+                }),
+            ),
+            (
+                json!([registration(
+                    8,
+                    json!({ "emergencyServices": true,
+                    "pgwFqdn": "sos.example.org", "pgwIpAddr": { "ipv4Addr": "10.0.0.8" } })
+                )]),
+                json!({ "emergencyInfo": { "smfInstanceId": "smf-8", "plmnId": plmn,
+                    "pgwFqdn": "sos.example.org", "emergencyRegistrationTime": time } }),
+            ),
+            (
+                json!([registration(
+                    8,
+                    json!({ "emergencyServices": true,
+                    "pgwIpAddr": { "ipv4Addr": "10.0.0.8" } })
+                )]),
+                json!({ "emergencyInfo": { "smfInstanceId": "smf-8", "plmnId": plmn,
+                    "pgwIpAddress": { "ipv4Addr": "10.0.0.8" },
+                    "emergencyRegistrationTime": time } }),
+            ),
+            (
+                json!([registration(8, json!({ "emergencyServices": true }))]),
+                json!({}),
+            ),
+        ] {
+            let mock = Arc::new(MockUdr::new());
+            let resource = "smf-registrations".to_string();
+            mock.stored.lock().unwrap().insert(resource, stored.clone());
+            let data = ue_context_in_smf_data("imsi-1", &UdrClient::Mock(mock)).await;
+            assert_eq!(data.expect("data"), expected, "{stored}");
+        }
     }
 
     /// `purgeFlag: true` on the update PATCH is a deregistration
