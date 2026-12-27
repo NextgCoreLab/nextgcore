@@ -292,11 +292,49 @@ async fn a_connected_ues_location_and_domain_selection_info_say_it_is_attached()
         .with_param("info-class", "TADS");
     let resp = crate::namf_server::test_namf_request_handler(req).await;
     assert_eq!(resp.status, 200, "{}", json_of(&resp));
-    assert!(
-        json_of(&resp).get("lastActTime").is_some(),
-        "{}",
-        json_of(&resp)
-    );
+    let told = serde_json::json!({
+        "supportVoPS": false,
+        "lastActTime": "2023-11-14T22:13:20Z",
+        "accessType": "3GPP_ACCESS",
+        "ratType": "NR",
+    });
+    assert_eq!(json_of(&resp), told);
+
+    // #2837: the same for the UE in idle mode, whose last contact was then.
+    server.ue_auth_state.with_mut(ue, |s| s.cm_idle = true);
+    let ask = |class: Option<&str>| {
+        let req = nextgcore_sbi::SbiRequest::get(format!("/namf-mt/v1/ue-contexts/{supi}"));
+        match class {
+            Some(class) => req.with_param("info-class", class),
+            None => req,
+        }
+    };
+    let resp = crate::namf_server::test_namf_request_handler(ask(Some("TADS"))).await;
+    assert_eq!(json_of(&resp), told);
+
+    // The Registration Accept says the same about IMS voice.
+    let mut of_ue = server.ue_auth_state.get(ue).expect("the UE").amf_ue;
+    of_ue.gmm_capability.s1_mode = true;
+    let accept = crate::gmm_build::build_registration_accept(&of_ue).expect("it encodes");
+    let accept = nextgcore_nas::fiveg::message::parse_5gmm_message(&mut accept.into());
+    let Ok(nextgcore_nas::fiveg::message::FiveGmmMessage::RegistrationAccept(accept)) = accept
+    else {
+        panic!("a REGISTRATION ACCEPT");
+    };
+    let features = accept
+        .network_feature_support
+        .expect("to a UE with S1 mode");
+    assert_eq!(told["supportVoPS"], features.ims_vops_3gpp);
+
+    for (class, cause) in [
+        (None, "MANDATORY_QUERY_PARAM_MISSING"),
+        (Some("tads"), "MANDATORY_QUERY_PARAM_INCORRECT"),
+        (Some(""), "MANDATORY_QUERY_PARAM_INCORRECT"),
+    ] {
+        let resp = crate::namf_server::test_namf_request_handler(ask(class)).await;
+        let got = (resp.status, json_of(&resp)["cause"].take());
+        assert_eq!(got, (400, cause.into()), "{class:?}");
+    }
     server.forget_ue(ue);
 }
 

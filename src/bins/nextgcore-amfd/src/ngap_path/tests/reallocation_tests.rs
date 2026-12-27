@@ -505,7 +505,7 @@ async fn a_registration_goes_to_the_amf_of_its_slices_3274() {
         (&json!(9), &json!(6))
     );
     let location = container["userLocation"]["nrLocation"].take();
-    assert_eq!(location["tai"]["tac"], "0001");
+    assert_eq!(location["tai"]["tac"], "000001");
     assert_eq!(location["ncgi"]["nrCellId"], "000012345");
     container["userLocation"] = Value::Null;
     container["ranNodeId"]["gNbId"]["gNBValue"]
@@ -1166,6 +1166,35 @@ async fn a_registration_is_taken_from_an_amf_of_the_plmn_only_3274() {
         assert_eq!(answer.status, status, "{what}");
     }
     assert!(amf_reallocation::take_asked().is_empty());
+}
+
+/// A congested AMF goes on with the registration of another AMF only when congestion control
+/// does not apply to the UE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_congested_amf_takes_an_exempt_ue_2809() {
+    let _posture = crate::congestion::congestion_test_guard().await;
+    let ue = 3_274_091;
+    let mut rig = rig().await;
+    let request = rig.a_request(ue, &initial()).await;
+    rig.is_the_other();
+    crate::congestion::set_forced(true);
+    let with_cause = |cause: Option<&str>| {
+        with_body(&request, |body| {
+            let container = body["registrationCtxtContainer"].as_object_mut();
+            let container = container.expect("an object");
+            container.remove("rrcEstCause");
+            container.extend(cause.map(|cause| ("rrcEstCause".to_string(), json!(cause))));
+        })
+    };
+    for cause in [None, Some("03")] {
+        let answer = rig.takes(&with_cause(cause)).await;
+        assert_eq!(answer.status, 403, "{cause:?}");
+    }
+    assert!(rig.ues_of(&supi(ue)).is_empty());
+    assert_eq!(rig.takes(&with_cause(Some("08"))).await.status, 204);
+    let ues = rig.ues_of(&supi(ue));
+    assert_eq!(ues.len(), 1);
+    rig.forget(&ues);
 }
 
 /// A request that this AMF cannot go on with is refused before the UE gets anything.

@@ -73,6 +73,7 @@ All keys live under the top-level `amf:` section. Types and defaults below come 
 | `plmn_support[].s_nssai` | list | empty list | Slices for the PLMN. |
 | `plmn_support[].s_nssai[].sst` | u8 | `1` | Slice/Service Type. |
 | `plmn_support[].s_nssai[].sd` | u32 | none | Slice Differentiator (optional; omitted = no SD). |
+| `plmn_support[].equivalent_plmns` | list of `{ mcc, mnc }` | empty list | The PLMNs that are equivalent to this one (#3522), 15 at most. A UE that it serves gets them in the Registration Accept, and its gNB in the Mobility Restriction List, so that both may take the UE there. The subscription's RAT restrictions and an EPC restriction are told to the gNB for each of them; forbidden areas and service areas are of the serving PLMN only. A UE in an SNPN gets none (TS 24.501 §5.5.1.2.4). The PLMN of the entry itself, one named twice, more than 15, and an incomplete or malformed one **fail the load**. |
 | `security.integrity_order` | list of strings | empty list | NAS integrity preference order. Recognized: `NIA0`–`NIA3` (with or without `128-` prefix); unknown names fall back to `0` (NIA0). |
 | `security.ciphering_order` | list of strings | empty list | NAS ciphering preference order. Recognized: `NEA0`–`NEA3`; unknown names fall back to `0` (NEA0). |
 | `security.horizontal_derivation_at_handover` | bool | `false` | In a handover to another AMF, give it a K_AMF derived from the one in use and not that one itself (TS 33.501 §6.9.2.3.3, #3578). See [below](#from-this-amf-to-another-one-2839). |
@@ -132,7 +133,8 @@ At `info` and above the log names no subscriber (#2656): a UE is written as `ue-
 | `AMF_GUTI_REALLOCATION` | Truthy (`1`/`true`/`yes`/`on`): a UE gets a new 5G-GUTI also after a Service Request that answers no page. Default off. A registration, a registration update and a Service Request that answers a page always give one (TS 33.501 §6.12.3). |
 | `AMF_T3513_SECS` | Paging timer T3513, default `5` s. |
 | `AMF_MOBILE_REACHABLE_SECS` / `AMF_IMPLICIT_DEREG_SECS` | Override the mobile-reachable timer (default T3512 + 240 s) and implicit-deregistration timer (default 240 s). `0` disables a timer. A disabled mobile-reachable timer arms no supervision at a release, but the CM-IDLE `CONNECTIVITY_STATE_REPORT` still fires (#1701). |
-| `AMF_NAS_CONGESTION_THRESHOLD` / `AMF_T3346_SECS` | Registered-UE count above which NAS congestion is declared (unset or `0` = off), and the T3346 back-off imposed while congested. |
+| `AMF_NAS_CONGESTION_THRESHOLD` / `AMF_T3346_SECS` | Registered-UE count from which NAS congestion is declared (unset or `0` = off), and the T3346 back-off imposed while congested, default `60` s. A registration is not refused (TS 24.501 §5.3.9) when it is for emergency services, when the UE connected with RRC cause emergency, mt-Access, highPriorityAccess, mps-PriorityAccess or mcs-PriorityAccess, when the UE is paged, and when the integrity of the request is verified and the UE holds an MPS/MCX subscription. |
+| `AMF_T3346_SPREAD_PERCENT` | How far T3346 may be from `AMF_T3346_SECS`, in percent of it: `0` (every UE gets the same value) to `100`, default `25`. Each refused UE gets a random one of the values in that range that the timer can have (2 s steps up to 62 s, minutes up to 31, then 6-minute steps), so that they do not come back together. |
 | `AMF_MAX_UNAUTHENTICATED_UES` | How many UEs that have not authenticated yet the AMF holds at once, default `4096` (about 35 MiB). When one more connects, the oldest of them is released, and `amf_unauthenticated_ue_dropped` counts it. Registered and authenticated UEs are not counted and never dropped; emergency registrations have the limit below. `0` or an invalid value is logged and the default used. |
 | `AMF_MAX_UNAUTHENTICATED_EMERGENCY_UES` | The same for UEs registered for emergency services unauthenticated, counted apart, default `4096` (about 35 MiB). The oldest without a PDU session is released, and `amf_unauthenticated_emergency_ue_dropped` counts it. One with a PDU session is never dropped, and a new emergency registration is always served; the limit is then exceeded, which is logged. |
 | `AMF_OVERLOAD_REDUCE_PERCENT` | Traffic reduction requested in NGAP Overload Start while congested, default `50`. Each gNB is told on its own: one whose message could not be sent is told again after 1 s, and one that sets NG up during the congestion right after the NG SETUP RESPONSE (#2680). |
@@ -491,6 +493,12 @@ With `NEXTGCORE_SBI_SCP_DISCOVERY=scp` the SCP selects the SMF, from the profile
 - The SMF is the one that the answer names. When it names none, the session is refused with #90, and `amf_sbi_producer_not_named` counts it. The SCP of this project always names it.
 
 A deployment with one SMF whose profile states no slices works as before, and so does one without an NRF, with `SMF_SBI_ADDR` and `SMF_SBI_PORT`. An smfd with `SMF_PGW_FQDN` set needs its other slices in [`smf.served_slices`](./smf.md): without them it is selected for the EPS interworking slice only.
+
+### A session that the SMF accepts later
+
+An SMF can make the SM context first and accept or reject the PDU session later, after an exchange with the UE (TS 23.502 §4.3.2.2.1, steps 5 and 11). The AMF waits up to 90 seconds for it, then it releases the SM context.
+
+Known deviation: while the AMF waits, it drops the request that the UE sends again. TS 24.501 §5.4.5.2.5 a) 12) has the AMF release the session and start again for each "initial request" with a PDU session ID that it holds. The UE repeats its request every 16 seconds (T3580, §6.4.1.6 a)), so no exchange longer than that would come to its end. Only the same 5GSM message with the same request type, S-NSSAI and DNN is dropped. For any other request, and for a session that is accepted, the AMF does what the clause says.
 
 ## Unauthenticated emergency service
 

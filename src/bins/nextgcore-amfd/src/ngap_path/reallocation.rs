@@ -486,7 +486,9 @@ impl NgapServer {
         if !matches!(kind, INITIAL | MOBILITY_UPDATING) {
             return Err("this type of registration stays at its AMF");
         }
-        if self.nas_congestion_backoff().is_some() {
+        let cause = received.rrc_establishment_cause;
+        let exempt = cause.and_then(exempt_establishment_cause).is_some();
+        if self.nas_congestion_backoff().is_some() && !exempt {
             return Err("this AMF is congested");
         }
         let association_id = {

@@ -14,6 +14,7 @@ members = [
     "libs/nextgcore-nas",
     "libs/nextgcore-sbi",
     "libs/nextgcore-diameter",
+    "libs/nextgcore-radius",
     "libs/nextgcore-sctp",
     "libs/nextgcore-ngap-gen",
     "libs/nextgcore-lpp-gen",
@@ -126,6 +127,7 @@ aes = "0.8"
 aes-gcm = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
+md-5 = "0.10"                  # only for nextgcore-radius: RFC 2865 and RFC 3579 have no other hash
 zeroize = "1.8"
 hmac = "0.12"
 cmac = "0.7"
@@ -208,6 +210,7 @@ nextgcore-pfcp = { path = "libs/nextgcore-pfcp" }
 nextgcore-nas = { path = "libs/nextgcore-nas" }
 nextgcore-sbi = { path = "libs/nextgcore-sbi" }
 nextgcore-diameter = { path = "libs/nextgcore-diameter" }
+nextgcore-radius = { path = "libs/nextgcore-radius" }
 nextgcore-sctp = { path = "libs/nextgcore-sctp" }
 nextgcore-ngap-gen = { path = "libs/nextgcore-ngap-gen" }
 nextgcore-lpp-gen = { path = "libs/nextgcore-lpp-gen" }

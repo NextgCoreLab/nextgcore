@@ -416,6 +416,8 @@ const UE_TIMER_SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 /// Non-3GPP access uses 0x02; both match the stored `AmfUe::access_type`.
 const ACCESS_TYPE_3GPP: u8 = 0x01;
 
+/// PDU sessions that an SMF has made and not accepted yet.
+mod accept_to_come;
 /// What a UE is refused where it is.
 mod area_restrictions;
 /// The AS key after a new authentication on a live connection.
@@ -3008,6 +3010,8 @@ pub struct NgapServer {
     /// [`ESTABLISHMENT_RETRY_WINDOW`] has passed. See
     /// [`NgapServer::process_pending_establishments`].
     pending_establishments: HashMap<(u64, u8), PendingEstablishment>,
+    /// The sessions that an SMF has made and not accepted yet.
+    accepts_to_come: HashMap<(u64, u8), accept_to_come::AcceptToCome>,
     /// #1222: the Request type (TS 24.501 §9.11.3.47) of the UL NAS TRANSPORT whose
     /// 5GSM message is being handled, keyed (AMF UE NGAP ID, PSI). Set around the
     /// dispatch only, so the 5GSM layer reads the transport's IE without every 5GSM
@@ -3015,6 +3019,8 @@ pub struct NgapServer {
     ul_request_types: HashMap<(u64, u8), u8>,
     /// #2793: the S-NSSAI (TS 24.501 §9.11.2.8) of that UL NAS TRANSPORT, kept the same way.
     ul_named_slices: HashMap<(u64, u8), SNssai>,
+    /// That UL NAS TRANSPORT itself, for an establishment, kept the same way.
+    ul_transports: HashMap<(u64, u8), Vec<u8>>,
     /// #923: the UE Context Release Commands sent for a UE the AMF keeps
     /// (registered, to go CM-IDLE), keyed by (association, AMF UE NGAP ID), until
     /// their Release Complete. See [`NgapServer::process_release_guards`].
@@ -3117,6 +3123,9 @@ struct PendingEstablishment {
     ran_ue_ngap_id: u32,
     /// The UE's 5GSM message, sent again unchanged.
     sm_pdu: Vec<u8>,
+    /// The UL NAS TRANSPORT it came in. `None` when the UE has sent another one since: which
+    /// of them the SMF answers is not known then.
+    transport: Option<Vec<u8>>,
     dnn_override: Option<String>,
     /// #2793: the session's S-NSSAI ([`crate::slice_selection::session_slice`]), the same on
     /// every attempt.
@@ -3175,6 +3184,7 @@ struct ParkedEstablishment {
     dnn: Option<String>,
     request_type: Option<u8>,
     s_nssai: Option<SNssai>,
+    transport: Option<Vec<u8>>,
 }
 
 /// Source of [`SupersedeBarrier::id`].
@@ -3550,6 +3560,22 @@ fn is_emergency_request_type(request_type: Option<u8>) -> bool {
 }
 /// The spacing of the re-selection attempts within the window.
 const ESTABLISHMENT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Why NAS congestion control does not refuse a UE that connected with this RRC Establishment
+/// Cause (TS 24.501 §5.3.9 c), e) and f)).
+fn exempt_establishment_cause(cause: u8) -> Option<&'static str> {
+    use crate::ngap_types::RrcEstablishmentCause as C;
+    let is = |of: C| cause == of as u8;
+    if is(C::Emergency) {
+        Some("the lower layers indicate an emergency")
+    } else if is(C::MtAccess) {
+        Some("the UE answers a page")
+    } else if is(C::HighPriorityAccess) || is(C::MpsPriorityAccess) || is(C::McsPriorityAccess) {
+        Some("the UE connected with high priority access")
+    } else {
+        None
+    }
+}
+
 /// Record the RRC Establishment Cause of the connection `ue` is on
 /// ([`NgapServer::note_establishment_cause`]).
 fn set_establishment_cause(ue: &mut AmfUe, rrc_establishment_cause: u8) {
@@ -3929,8 +3955,10 @@ impl NgapServer {
             #[cfg(test)]
             instance_override: None,
             pending_establishments: HashMap::new(),
+            accepts_to_come: HashMap::new(),
             ul_request_types: HashMap::new(),
             ul_named_slices: HashMap::new(),
+            ul_transports: HashMap::new(),
             outstanding_releases: HashMap::new(),
             unauthenticated_ues: UeLimit::from_env(MAX_UNAUTHENTICATED_UES_ENV),
             unauthenticated_emergency_ues: UeLimit::from_env(MAX_UNAUTHENTICATED_EMERGENCY_UES_ENV),
@@ -4051,6 +4079,7 @@ impl NgapServer {
         self.process_reallocations().await;
         self.process_departures().await;
         self.process_pending_establishments().await;
+        self.end_late_accepts();
 
         // Relay any PWS warning containers the Namf non-UE N2 transfer handler
         // enqueued (#396, TS 29.518 §5.2.2.4.1.3 / TS 38.413 §8.12) to the
@@ -6993,19 +7022,21 @@ impl NgapServer {
             return Ok(());
         }
 
-        // TS 24.501 §5.3.5: NAS-level congestion control. Under overload the AMF sheds
+        // TS 24.501 §5.3.9: NAS-level congestion control. Under overload the AMF sheds
         // load by refusing the registration with 5GMM cause #22 and a T3346 back-off, so
         // the UE waits instead of retrying immediately. Without it the AMF has no
         // NAS-level defence at all: every refused UE comes straight back.
-        //
-        // EMERGENCY registrations are exempt, and that exemption is the reason this check
-        // is here rather than at the reject sites: §5.3.5 forbids applying congestion
-        // control to emergency services, and a regulatory obligation must not be shed.
-        if req.registration_type != crate::gmm_build::registration_type::EMERGENCY {
-            if let Some(backoff) = self.nas_congestion_backoff() {
+        if let Some(backoff) = self.nas_congestion_backoff() {
+            let exempt = self.congestion_exemption(amf_ue_ngap_id, &req, integrity_protected);
+            if let Some(why) = exempt {
+                log::info!(
+                    "NAS congestion: the registration of UE {amf_ue_ngap_id} goes on: {why} \
+                     (TS 24.501 §5.3.9)"
+                );
+            } else {
                 log::warn!(
                     "NAS congestion: rejecting registration from UE {amf_ue_ngap_id} with \
-                     5GMM #22 and a {backoff}s T3346 back-off (TS 24.501 §5.3.5)"
+                     5GMM #22 and a {backoff}s T3346 back-off (TS 24.501 §5.3.9)"
                 );
                 let reject = gmm_build::build_registration_reject_with_backoff(
                     GmmCause::Congestion,
@@ -9480,6 +9511,7 @@ impl NgapServer {
                 })
                 .collect()
         };
+        let ies = self.with_waiting_sessions(amf_ue_ngap_id, ies);
         // The page's own setup transfer rides the ICS as it is (the Service Request's
         // #518 rule): that session is neither released nor activated again.
         let mut activated = Vec::new();
@@ -10779,6 +10811,9 @@ impl NgapServer {
             if let Some(owner) = self.sm_context_smfs.remove(&(old_id, psi)) {
                 self.sm_context_smfs.insert((new_id, psi), owner);
             }
+            if let Some(waits) = self.accepts_to_come.remove(&(old_id, psi)) {
+                self.accepts_to_come.insert((new_id, psi), waits);
+            }
         }
     }
 
@@ -11312,6 +11347,7 @@ impl NgapServer {
                 .retain(|(ue, _), _| *ue != held_id);
             self.ul_request_types.retain(|(ue, _), _| *ue != held_id);
             self.ul_named_slices.retain(|(ue, _), _| *ue != held_id);
+            self.ul_transports.retain(|(ue, _), _| *ue != held_id);
             log::info!(
                 "UE {held_id} is UE {amf_ue_ngap_id} now: a message on its new connection \
                  passed the integrity check (TS 24.501 §4.4.4.3)"
@@ -11753,6 +11789,7 @@ impl NgapServer {
                 .collect()
         };
         let already: Vec<u8> = sessions.iter().map(|s| s.pdu_session_id).collect();
+        let sr_ies = self.with_waiting_sessions(amf_ue_ngap_id, sr_ies);
         let mut plan = plan_service_request_sessions(
             &held.iter().map(|(psi, _, _)| *psi).collect::<Vec<_>>(),
             sr_ies,
@@ -14328,6 +14365,9 @@ impl NgapServer {
                 if let Some(s_nssai) = parked.s_nssai {
                     self.ul_named_slices.insert((ue, psi), s_nssai);
                 }
+                if let Some(transport) = parked.transport {
+                    self.ul_transports.insert((ue, psi), transport);
+                }
                 let handled = self
                     .handle_5gsm_message(
                         association_id,
@@ -14339,6 +14379,7 @@ impl NgapServer {
                     .await;
                 self.ul_request_types.remove(&(ue, psi));
                 self.ul_named_slices.remove(&(ue, psi));
+                self.ul_transports.remove(&(ue, psi));
                 if let Err(e) = handled {
                     log::warn!("UE {ue}: held PDU session establishment PSI={psi} failed: {e}");
                 }
@@ -14579,6 +14620,20 @@ impl NgapServer {
                 {
                     return Ok(());
                 }
+                // Not by TS 24.501 §5.4.5.2.5 a) 12), which has the AMF release the session
+                // and forward the message. While the SMF has not accepted the session yet, the
+                // UE sends its request again each time T3580 runs out, after 16 s (§6.4.1.6
+                // a)). A release at each one would end every exchange that takes longer.
+                // Anything else than the same transport goes by item 12 below.
+                if let Some(&sm_psi) = container.get(1) {
+                    if self.is_request_of_waiting((amf_ue_ngap_id, sm_psi), &nas[3..]) {
+                        log::info!(
+                            "UE {amf_ue_ngap_id}: PDU session establishment PSI={sm_psi} \
+                             retransmitted; its SMF has the request"
+                        );
+                        return Ok(());
+                    }
+                }
                 // #1036, TS 24.501 §5.4.5.2.5 a) 12): an "initial request" for a PSI
                 // the AMF holds a routing context for, e.g. the UE retransmitting its
                 // establishment after the Accept was lost, releases that session
@@ -14604,6 +14659,9 @@ impl NgapServer {
                 if let (Some(key), Some(s_nssai)) = (key, s_nssai) {
                     self.ul_named_slices.insert(key, s_nssai);
                 }
+                if let (Some(key), Some(&0xC1)) = (key, container.get(3)) {
+                    self.ul_transports.insert(key, nas[3..].to_vec());
+                }
                 let handled = self
                     .handle_5gsm_message(
                         association_id,
@@ -14616,6 +14674,7 @@ impl NgapServer {
                 if let Some(key) = key {
                     self.ul_request_types.remove(&key);
                     self.ul_named_slices.remove(&key);
+                    self.ul_transports.remove(&key);
                 }
                 handled?;
             }
@@ -15121,6 +15180,7 @@ impl NgapServer {
                             dnn: dnn_override.map(str::to_string),
                             request_type,
                             s_nssai: self.ul_named_slices.get(&(amf_ue_ngap_id, psi)).cloned(),
+                            transport: self.ul_transports.get(&(amf_ue_ngap_id, psi)).cloned(),
                         },
                     );
                     log::info!(
@@ -15191,6 +15251,9 @@ impl NgapServer {
                             )
                             .await;
                     }
+                    if p.transport.as_ref() != self.ul_transports.get(&(amf_ue_ngap_id, psi)) {
+                        p.transport = None;
+                    }
                     p.sm_pdu = sm_pdu.to_vec();
                     p.dnn_override = dnn;
                     p.s_nssai = s_nssai;
@@ -15235,6 +15298,7 @@ impl NgapServer {
                     association_id,
                     ran_ue_ngap_id,
                     sm_pdu: sm_pdu.to_vec(),
+                    transport: self.ul_transports.get(&(amf_ue_ngap_id, psi)).cloned(),
                     dnn_override: dnn,
                     s_nssai,
                     first_failure: arrived,
@@ -16499,7 +16563,7 @@ impl NgapServer {
         resp: crate::sbi_path::SmContextCreateResponse,
     ) -> Result<()> {
         // #796: an establishment that was waiting for an SMF is done.
-        self.pending_establishments.remove(&(amf_ue_ngap_id, psi));
+        let waited = self.pending_establishments.remove(&(amf_ue_ngap_id, psi));
         log::info!(
             "SMF SM Context Created: ref={}, n1_len={}, n2_len={}",
             resp.sm_context_ref,
@@ -16610,6 +16674,12 @@ impl NgapServer {
                  PSI={psi} on DNN '{}' (TS 23.501 §5.16.4.2)",
                 dnn.unwrap_or(&emergency_dnn)
             );
+        }
+
+        if resp.n1_sm_msg.is_empty() && resp.n2_sm_info.is_empty() {
+            let request = waited.and_then(|p| p.transport);
+            self.await_accept((amf_ue_ngap_id, psi), &resp.sm_context_ref, request);
+            return Ok(());
         }
 
         // N1: PDU Session Establishment Accept via DL NAS
@@ -16766,6 +16836,7 @@ impl NgapServer {
                 association_id,
                 ran_ue_ngap_id,
                 sm_pdu: sm_pdu.to_vec(),
+                transport: None,
                 dnn_override: dnn_override.map(str::to_string),
                 s_nssai,
                 first_failure,
@@ -19014,6 +19085,39 @@ impl NgapServer {
         }
     }
 
+    /// Why congestion control does not refuse the registration `req` of UE `amf_ue_ngap_id`,
+    /// if one of the cases of TS 24.501 §5.3.9 a), c), e) and f) applies. A UE that has no
+    /// verified request yet is known by its establishment cause only, not by its subscription.
+    fn congestion_exemption(
+        &self,
+        amf_ue_ngap_id: u64,
+        req: &ParsedRegistrationRequest,
+        integrity_protected: bool,
+    ) -> Option<&'static str> {
+        if req.registration_type == crate::gmm_build::registration_type::EMERGENCY {
+            return Some("it is for emergency services");
+        }
+        let of_ue = self.ue_auth_state.with_mut(amf_ue_ngap_id, |s| {
+            let ue = &s.amf_ue;
+            (
+                ue.rrc_establishment_cause,
+                integrity_protected && ue.priority_subscription,
+            )
+        });
+        let (cause, priority_subscription) = of_ue.unwrap_or_default();
+        if let Some(why) = cause.and_then(exempt_establishment_cause) {
+            return Some(why);
+        }
+        if priority_subscription {
+            return Some("the UE has a priority subscription");
+        }
+        let guti = req.guti.as_ref()?;
+        let ctx = crate::context::amf_self();
+        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
+        ctx.paging_is_running_for(guti.amf_set_id, guti.amf_pointer, guti.tmsi)
+            .then_some("the UE answers a page")
+    }
+
     /// Handle a UE Context Release Complete from a gNB (TS 38.413 §8.3.3.2).
     ///
     /// Decoded with the generated codec (#417 stage 4), which applies the §10.3.4.2
@@ -19295,6 +19399,7 @@ impl NgapServer {
     /// there gave the NG-RAN node the UE-AMBR too.
     fn mark_up_active(&mut self, amf_ue_ngap_id: u64, psi: u8) {
         self.up_active.insert((amf_ue_ngap_id, psi));
+        self.accepts_to_come.remove(&(amf_ue_ngap_id, psi));
         self.ue_auth_state
             .with_mut(amf_ue_ngap_id, |s| s.gnb_has_ue_ambr = true);
     }
@@ -27588,16 +27693,10 @@ fn build_sm_context_identity(
         .map(|s| &s.amf_ue)
         .filter(|ue| ue.nr_tai.plmn_id != PlmnId::default() && ue.nr_cgi.cell_id != 0)
         .map(|ue| {
-            let (tai, cgi) = (&ue.nr_tai, &ue.nr_cgi);
+            let cgi = &ue.nr_cgi;
             serde_json::json!({
                 cgi.location_member(): {
-                    "tai": {
-                        "plmnId": {
-                            "mcc": tai.plmn_id.mcc(),
-                            "mnc": tai.plmn_id.mnc(),
-                        },
-                        "tac": format!("{:06x}", tai.tac),
-                    },
+                    "tai": crate::namf_server::tai_json(&ue.nr_tai),
                     cgi.member(): cgi.to_json(),
                 }
             })
@@ -29464,7 +29563,7 @@ fn handover_target_id_json(target: &crate::ngap_types::TargetId) -> Option<serde
         "ranNodeId": crate::namf_server::global_ran_node_id_json(&plmn, *gnb_id, *gnb_id_len),
         "tai": {
             "plmnId": { "mcc": tai_plmn.mcc(), "mnc": tai_plmn.mnc() },
-            "tac": format!("{tac:06x}"),
+            "tac": crate::namf_server::tac_hex(tac),
         },
     }))
 }
@@ -29696,6 +29795,7 @@ fn end_ng_connection(
 
 #[cfg(test)]
 mod tests {
+    mod accept_to_come_tests;
     /// #2832: the AM policy of the PCF.
     mod am_policy_tests;
     /// #3532: the producer that answered in the place of another one.
@@ -29744,6 +29844,8 @@ mod tests {
     pub(super) mod mobility_restriction_tests;
     mod move_to_eps_tests;
     mod n2_dtls_tests;
+    // #2809, #2812: which registrations NAS congestion control refuses, and for how long.
+    mod nas_congestion_tests;
     mod new_guti_tests;
     mod ng_interface_tests;
     // #2691: a gNB that removes the NG interface.
@@ -44781,12 +44883,12 @@ mod tests {
         assert_eq!(got_supi, supi, "the report names THIS UE");
         assert_eq!(
             (tac.as_str(), cell.as_str()),
-            ("0001", "000000042"),
+            ("000001", "000000042"),
             "the TARGET's TAI and cell, from the HandoverNotify's ULI, not the source's \
              TAC 0466 / cell 000033333"
         );
         let (_, tac, cell) = next_location_report(&mut cell_rx).await;
-        assert_eq!((tac.as_str(), cell.as_str()), ("0001", "000000042"));
+        assert_eq!((tac.as_str(), cell.as_str()), ("000001", "000000042"));
         sink.stop().await.expect("sink stop");
         cell_sink.stop().await.expect("sink stop");
     }
@@ -44836,7 +44938,7 @@ mod tests {
             .expect("handled");
 
         let (_, tac, nci) = next_location_report(&mut cell_rx).await;
-        assert_eq!((tac.as_str(), nci.as_str()), ("0001", "000000042"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000001", "000000042"));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(500), plain_rx.recv())
                 .await
@@ -45220,7 +45322,7 @@ mod tests {
 
         let (got, tac, nci) = next_location_report(&mut cell_rx).await;
         assert_eq!(got, supi);
-        assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         assert!(
             tokio::time::timeout(Duration::from_millis(500), plain_rx.recv())
                 .await
@@ -45309,7 +45411,7 @@ mod tests {
         assert_eq!(first["type"], "LOCATION_REPORT", "{first}");
         assert_eq!(first["supi"], supi);
         let nr = &first["location"]["nrLocation"];
-        assert_eq!(nr["tai"]["tac"], "1737", "{first}");
+        assert_eq!(nr["tai"]["tac"], "001737", "{first}");
         assert_eq!(nr["ncgi"]["nrCellId"], "000017371", "{first}");
         assert!(
             nr.get("ageOfLocationInformation").is_none(),
@@ -45473,7 +45575,7 @@ mod tests {
 
         let (got, tac, nci) = next_location_report(&mut rx).await;
         assert_eq!(got, supi);
-        assert_eq!((tac.as_str(), nci.as_str()), ("1819", "000018191"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("001819", "000018191"));
         let started = std::time::Instant::now();
         let body = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -45573,7 +45675,10 @@ mod tests {
             &now,
         );
         let (_, tac, _) = next_location_report(&mut crx).await;
-        assert_eq!(tac, "181A", "the CONTINUOUS subscriber is told the change");
+        assert_eq!(
+            tac, "00181A",
+            "the CONTINUOUS subscriber is told the change"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(500), prx.recv())
                 .await
@@ -45773,7 +45878,7 @@ mod tests {
         next_location_report(&mut rx).await;
         move_ue_1832(supi, 0x1833);
         let (_, tac, _) = next_location_report(&mut rx).await;
-        assert_eq!(tac, "1833");
+        assert_eq!(tac, "001833");
         let mut ended = false;
         for _ in 0..50 {
             if !sub_stored_1832(&sub_id) {
@@ -46358,7 +46463,7 @@ mod tests {
         assert_eq!(v["reportList"][0]["supi"], supi);
         assert_eq!(
             (nr["tai"]["tac"].as_str(), nr["ncgi"]["nrCellId"].as_str()),
-            (Some("0074"), Some("000051200")),
+            (Some("000074"), Some("000051200")),
             "the UE answered: its current location"
         );
         assert!(
@@ -46448,7 +46553,7 @@ mod tests {
         let (_, tac, nci) = next_location_report(&mut rx).await;
         assert_eq!(
             (tac.as_str(), nci.as_str()),
-            ("0075", "000051300"),
+            ("000075", "000051300"),
             "the last known location"
         );
 
@@ -46457,7 +46562,7 @@ mod tests {
         let _ = ngap.handle_initial_ue_message(1, &pdu).await;
         assert!(ngap.ue_auth_state.get(new_id).is_some(), "the UE is back");
         let (_, tac, nci) = next_location_report(&mut rx).await;
-        assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         ngap.ue_auth_state.remove(new_id);
         sink.stop().await.expect("sink stop");
     }
@@ -46589,7 +46694,7 @@ mod tests {
         );
         let moved = recv(&mut cont_rx).await;
         assert_eq!(
-            moved["reportList"][0]["location"]["nrLocation"]["tai"]["tac"], "1761",
+            moved["reportList"][0]["location"]["nrLocation"]["tai"]["tac"], "001761",
             "the positive control is told"
         );
         assert!(
@@ -46722,7 +46827,7 @@ mod tests {
         for rx in [&mut once_rx, &mut cont_rx] {
             let (got, tac, nci) = next_location_report(rx).await;
             assert_eq!(got, supi);
-            assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+            assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         }
         assert!(
             crate::context::amf_self()
@@ -46867,7 +46972,7 @@ mod tests {
         );
         let (got, tac, nci) = next_location_report(&mut rx).await;
         assert_eq!(got, supi);
-        assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         assert!(page().is_none(), "the page was answered");
         ngap.ue_auth_state.remove(new_id);
         sink.stop().await.expect("sink stop");
@@ -47041,7 +47146,7 @@ mod tests {
 
         let (got, tac, nci) = next_location_report(&mut cell_rx).await;
         assert_eq!(got, supi);
-        assert_eq!((tac.as_str(), nci.as_str()), ("0074", "000051200"));
+        assert_eq!((tac.as_str(), nci.as_str()), ("000074", "000051200"));
         assert!(
             tokio::time::timeout(Duration::from_millis(500), plain_rx.recv())
                 .await
@@ -48261,19 +48366,19 @@ mod tests {
 
         // No baseline: the first evaluation is a report to both.
         ngap.report_location_change(ue);
-        assert_eq!(next_location_report(&mut plain_rx).await.1, "000A");
-        assert_eq!(next_location_report(&mut ran_rx).await.1, "000A");
+        assert_eq!(next_location_report(&mut plain_rx).await.1, "00000A");
+        assert_eq!(next_location_report(&mut ran_rx).await.1, "00000A");
 
         // A new TA on the same association: the TA subscriber only.
         ngap.ue_auth_state
             .with_mut(ue, |s| s.amf_ue.nr_tai.tac = 0x0B);
         ngap.report_location_change(ue);
-        assert_eq!(next_location_report(&mut plain_rx).await.1, "000B");
+        assert_eq!(next_location_report(&mut plain_rx).await.1, "00000B");
 
         // Same TA, another association: the RAN_NODE subscriber only.
         ngap.ue_auth_state.with_mut(ue, |s| s.association_id = 2);
         ngap.report_location_change(ue);
-        assert_eq!(next_location_report(&mut ran_rx).await.1, "000B");
+        assert_eq!(next_location_report(&mut ran_rx).await.1, "00000B");
         assert!(
             tokio::time::timeout(Duration::from_millis(500), plain_rx.recv())
                 .await

@@ -311,6 +311,7 @@ pub mod test_support {
 use anyhow::Result;
 use clap::Parser;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -320,7 +321,11 @@ use tokio::sync::mpsc;
 // Typed YAML configuration structs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Deserialize)]
+/// `maxnoofEPLMNs` (TS 38.413 §9.3.1.85), and the room of the PLMN list for the UE (TS 24.008
+/// §10.5.1.13).
+const MAX_EQUIVALENT_PLMNS: usize = 15;
+
+#[derive(Debug, Default, Clone, Deserialize)]
 struct PlmnIdYaml {
     mcc: Option<serde_yaml::Value>,
     mnc: Option<serde_yaml::Value>,
@@ -362,6 +367,7 @@ struct DefaultDnnYaml {
 struct PlmnSupportYaml {
     plmn_id: Option<PlmnIdYaml>,
     s_nssai: Option<Vec<SNssaiYaml>>,
+    equivalent_plmns: Option<Vec<PlmnIdYaml>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -515,6 +521,7 @@ struct ResolvedLists {
     guami: Option<Vec<context::Guami>>,
     tai: Option<Vec<context::ServedTai>>,
     plmn_support: Option<Vec<context::PlmnSupport>>,
+    equivalent_plmns: HashMap<context::PlmnId, Vec<context::PlmnId>>,
     /// `amf.security.integrity_order`, as NIA numbers (#2402).
     integrity_order: Option<Vec<u8>>,
     /// `amf.security.ciphering_order`, as NEA numbers (#2402).
@@ -1135,6 +1142,7 @@ impl AmfApp {
             }
             ctx.num_of_plmn_support = plmns.len();
             ctx.plmn_support = plmns;
+            ctx.equivalent_plmns = lists.equivalent_plmns;
         }
         ctx.allow_all_subscribed_nssai = amf_section.allow_all_subscribed_nssai.unwrap_or(false);
         ctx.inter_amf_handover = amf_section.inter_amf_handover.unwrap_or(true);
@@ -1352,6 +1360,8 @@ impl AmfApp {
             .take()
             .map(|entries| Self::resolve_entries(entries, Self::resolve_tai))
             .transpose()?;
+        let entries = section.plmn_support.as_deref();
+        let equivalent_plmns = Self::resolve_equivalent_plmns(entries.unwrap_or_default())?;
         let plmn_support = match section.plmn_support.take() {
             None => None,
             Some(entries) => {
@@ -1394,6 +1404,7 @@ impl AmfApp {
             guami,
             tai,
             plmn_support,
+            equivalent_plmns,
             integrity_order,
             ciphering_order,
         })
@@ -1471,6 +1482,52 @@ impl AmfApp {
             num_of_s_nssai,
             s_nssai: s_nssai_list,
         }))
+    }
+
+    /// The `equivalent_plmns` of the `plmn_support` entries, by the PLMN of the entry. One that
+    /// cannot be sent as it is fails the load.
+    fn resolve_equivalent_plmns(
+        entries: &[PlmnSupportYaml],
+    ) -> Result<HashMap<context::PlmnId, Vec<context::PlmnId>>, String> {
+        let mut of_plmns = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let listed = entry.equivalent_plmns.as_deref().unwrap_or_default();
+            if listed.is_empty() {
+                continue;
+            }
+            let key = format!("amf.plmn_support[{index}]");
+            let serving = entry.plmn_id.clone().unwrap_or_default();
+            let Some(serving) = Self::resolve_plmn_id(&format!("{key}.plmn_id"), serving)? else {
+                return Err(format!("{key} has equivalent_plmns and no plmn_id"));
+            };
+            let mut equivalent = Vec::new();
+            for (n, plmn) in listed.iter().enumerate() {
+                let key = format!("{key}.equivalent_plmns[{n}]");
+                let plmn = Self::resolve_plmn_id(&key, plmn.clone())?
+                    .ok_or_else(|| format!("{key} needs an mcc and an mnc"))?;
+                if plmn == serving || equivalent.contains(&plmn) {
+                    return Err(format!(
+                        "{key} is {}/{}, which is the PLMN of the entry or named twice",
+                        plmn.mcc(),
+                        plmn.mnc()
+                    ));
+                }
+                equivalent.push(plmn);
+            }
+            if equivalent.len() > MAX_EQUIVALENT_PLMNS {
+                return Err(format!(
+                    "{key}.equivalent_plmns has {} entries, and a UE takes \
+                     {MAX_EQUIVALENT_PLMNS} (TS 24.008 §10.5.1.13, TS 38.413 §9.3.1.85)",
+                    equivalent.len()
+                ));
+            }
+            if of_plmns.insert(serving, equivalent).is_some() {
+                return Err(format!(
+                    "{key}: another entry of the same PLMN has equivalent_plmns already"
+                ));
+            }
+        }
+        Ok(of_plmns)
     }
 
     /// The NIA number an `integrity_order` name stands for (case-insensitive), or
@@ -3000,6 +3057,9 @@ amf:
     - plmn_id: { mcc: 001, mnc: 01 }
       tac: 363
   plmn_support:
+    - plmn_id: { mcc: "228", mnc: "03" }
+      s_nssai: [ { sst: 1 } ]
+      equivalent_plmns: [ { mcc: "262", mnc: "02" } ]
     - plmn_id: { mcc: 001, mnc: 01 }
       s_nssai:
         - sst: 3
@@ -3108,10 +3168,15 @@ amf:
                 "plmn_support must reach the global context: it is the PLMN default the \
                  Allowed NSSAI selection falls back to"
             );
+            // Of a PLMN that no other test has a UE in.
+            let equivalent = c.equivalent_plmns.get(&context::PlmnId::new("228", "03"));
+            let expected = vec![context::PlmnId::new("262", "02")];
+            assert_eq!(equivalent, Some(&expected), "#3522");
         }
 
         {
             let mut c = ctx_arc.write().unwrap_or_else(|e| e.into_inner());
+            c.equivalent_plmns.clear();
             c.integrity_order = saved.0;
             c.ciphering_order = saved.1;
             c.served_guami = saved.2;
@@ -3192,6 +3257,54 @@ amf:
                 .map(|p| format!("plmn {}/{}", p.plmn_id.mcc(), p.plmn_id.mnc())),
         );
         out
+    }
+
+    /// The equivalent PLMNs of each served PLMN, and the lists that fail the load (#3522).
+    #[test]
+    fn the_equivalent_plmns_are_checked_at_the_load_3522() {
+        let load = |of_first: &str, of_second: &str| {
+            let entry = |plmn: &str, equivalent: &str| {
+                format!(
+                    "  - plmn_id: {plmn}\n    s_nssai: [ {{ sst: 1 }} ]\n    \
+                     equivalent_plmns: [{equivalent}]\n"
+                )
+            };
+            let first = entry("{ mcc: \"001\", mnc: \"01\" }", of_first);
+            let second = entry("{ mcc: \"310\", mnc: \"410\" }", of_second);
+            let yaml = format!("plmn_support:\n{first}{second}");
+            let mut section: AmfSection = serde_yaml::from_str(&yaml).expect("yaml");
+            AmfApp::resolve_lists(&mut section).map(|lists| lists.equivalent_plmns)
+        };
+        let plmn = |mcc: &str, mnc: &str| format!("{{ mcc: \"{mcc}\", mnc: \"{mnc}\" }}");
+        let id = context::PlmnId::new;
+        assert_eq!(load("", ""), Ok(HashMap::new()));
+        let two = format!("{}, {}", plmn("310", "410"), plmn("262", "02"));
+        let expected = HashMap::from([
+            (id("001", "01"), vec![id("310", "410"), id("262", "02")]),
+            (id("310", "410"), vec![id("001", "01")]),
+        ]);
+        assert_eq!(load(&two, &plmn("001", "01")), Ok(expected));
+
+        let many = |n: u32| {
+            let plmns = (100..100 + n).map(|mnc| plmn("310", &mnc.to_string()));
+            plmns.collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(
+            load(&many(15), "").map(|of| of[&id("001", "01")].len()),
+            Ok(15)
+        );
+        let twice = format!("{0}, {0}", plmn("262", "02"));
+        for (listed, why) in [
+            (plmn("001", "01"), "is the PLMN of the entry or named twice"),
+            (twice, "is the PLMN of the entry or named twice"),
+            (many(16), "has 16 entries"),
+            ("{ mcc: \"262\" }".to_string(), "needs an mcc and an mnc"),
+            (plmn("26", "02"), "amf.plmn_support[0].equivalent_plmns[0]"),
+            ("{ mcc: 262, mnc: \"02\" }".to_string(), "not a string"),
+        ] {
+            let refused = load(&listed, "").expect_err(&listed);
+            assert!(refused.contains(why), "{listed}: {refused}");
+        }
     }
 
     /// **#1070 re-review m2.** A `plmn_support` or `guami` list that resolves to nothing

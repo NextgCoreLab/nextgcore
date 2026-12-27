@@ -1219,7 +1219,8 @@ pub fn amf_sess_have_session_release_pending(_sess: &AmfSess) -> bool {
 /// SM Context Create response from SMF
 #[derive(Debug, Default)]
 pub struct SmContextCreateResponse {
-    /// N1 SM message (NAS PDU Session Establishment Accept)
+    /// N1 SM message (NAS PDU Session Establishment Accept). Empty, as `n2_sm_info` then,
+    /// when the SMF has not decided yet.
     pub n1_sm_msg: Vec<u8>,
     /// N2 SM Information (UPF tunnel endpoint)
     pub n2_sm_info: Vec<u8>,
@@ -2327,11 +2328,19 @@ pub async fn call_smf_create_sm_context(
     // tunnel info) from the SMF response: multipart 5gnas/ngap binary parts
     // (smfd-01) or, from a legacy SMF, base64-in-JSON. `extract_binary_ref`
     // accepts both.
-    let n1_sm_msg = extract_binary_ref(&response, &response_body, "n1SmMsg")
-        .ok_or_else(|| SbiError::ResponseParseError("SMF response missing n1SmMsg".to_string()))?;
-
-    let n2_sm_info = extract_binary_ref(&response, &response_body, "n2SmInfo")
-        .ok_or_else(|| SbiError::ResponseParseError("SMF response missing n2SmInfo".to_string()))?;
+    // Without both, the accept or the reject comes later (TS 23.502 §4.3.2.2.1 steps 5, 11).
+    let decided = ["n1SmMsg", "n2SmInfo"]
+        .iter()
+        .any(|name| !response_body[*name].is_null());
+    let binary = |name: &str| {
+        if !decided {
+            return Ok(Vec::new());
+        }
+        extract_binary_ref(&response, &response_body, name)
+            .ok_or_else(|| SbiError::ResponseParseError(format!("SMF response missing {name}")))
+    };
+    let n1_sm_msg = binary("n1SmMsg")?;
+    let n2_sm_info = binary("n2SmInfo")?;
 
     log::info!(
         "SMF SM Context Created: ref={}, n1_len={}, n2_len={}",
@@ -4591,7 +4600,7 @@ impl LmfSelectionInput {
     fn tai_json(&self) -> serde_json::Value {
         serde_json::json!({
             "plmnId": { "mcc": self.mcc, "mnc": self.mnc },
-            "tac": format!("{:06X}", self.tac),
+            "tac": crate::namf_server::tac_hex(self.tac),
         })
     }
 }
@@ -5638,7 +5647,7 @@ fn tai_list_of(served: &[crate::context::ServedTai]) -> Vec<serde_json::Value> {
         for (plmn, tac) in of_plmn.chain(others) {
             let tai = serde_json::json!({
                 "plmnId": { "mcc": plmn.mcc(), "mnc": plmn.mnc() },
-                "tac": format!("{tac:06x}"),
+                "tac": crate::namf_server::tac_hex(tac),
             });
             if !list.contains(&tai) {
                 list.push(tai);
@@ -10031,7 +10040,7 @@ mod tests_amf_info_2035 {
         let tai = |mnc: &str, tac: &str| serde_json::json!({ "plmnId": { "mcc": "001", "mnc": mnc }, "tac": tac });
         let wanted = [
             tai("01", "000001"),
-            tai("01", "abcdef"),
+            tai("01", "ABCDEF"),
             tai("001", "000007"),
         ];
         assert_eq!(list, wanted, "each once");
