@@ -142,15 +142,8 @@ pub(crate) async fn udm(service: SbiServiceType, ue_id: &str) -> Result<Peer, Mi
         let wanted = Wanted::new(NfType::Udm, service);
         return Ok(Peer::Delegated(subscriber.add_to(wanted)));
     }
-    static SEARCHES: SearchAgain = SearchAgain::new();
-    let sbi = global_context();
-    let known = || sbi.find_nf_instances_by_service(service);
-    let serves =
-        |nf: &NfInstance| subscriber.is_served_at(nf) && nf.endpoint_for(service).is_some();
-    let udms = SEARCHES
-        .unless_served(known, serves, || search(NfType::Udm))
-        .await;
-    match udms.iter().find(|nf| serves(nf)) {
+    let udms = known_udms(service, subscriber).await;
+    match udms.iter().find(|nf| serves(nf, service, subscriber)) {
         Some(udm) => found(udm, service, subscriber.instances()),
         None if udms.is_empty() => Err(Missing::NotKnown(format!(
             "the NRF knows no UDM with {}",
@@ -161,6 +154,43 @@ pub(crate) async fn udm(service: SbiServiceType, ue_id: &str) -> Result<Peer, Mi
             udms.len()
         ))),
     }
+}
+
+/// Whether `nf` has `service` for the subscriber.
+fn serves(nf: &NfInstance, service: SbiServiceType, subscriber: Subscriber<'_>) -> bool {
+    subscriber.is_served_at(nf) && nf.endpoint_for(service).is_some()
+}
+
+/// The UDMs that the NRF listed. When none of them serves the subscriber, the NRF is asked
+/// again before.
+async fn known_udms(service: SbiServiceType, subscriber: Subscriber<'_>) -> Vec<NfInstance> {
+    static SEARCHES: SearchAgain = SearchAgain::new();
+    let sbi = global_context();
+    let known = || sbi.find_nf_instances_by_service(service);
+    let serves = |nf: &NfInstance| serves(nf, service, subscriber);
+    let search = || search(NfType::Udm);
+    SEARCHES.unless_served(known, serves, search).await
+}
+
+/// The UDMs that the NRF lists for the events of `ue_id`: the instance ID and
+/// the authority of each.
+pub(crate) async fn udms_with_events_of(ue_id: &str) -> Vec<(String, String)> {
+    let (service, subscriber) = (SbiServiceType::NudmEe, Subscriber::named(ue_id));
+    let udms = known_udms(service, subscriber).await;
+    let serving = udms.iter().filter(|nf| serves(nf, service, subscriber));
+    let at = serving.filter_map(|nf| {
+        let (host, port) = nf.endpoint_for(service)?;
+        Some((nf.id.clone(), uri_authority(&host, port)))
+    });
+    at.collect()
+}
+
+/// The UDM with this instance ID, for the events of `ue_id`.
+pub(crate) async fn udm_with_events(nf_instance_id: &str, ue_id: &str) -> Result<Peer, Missing> {
+    let udm = global_context().get_nf_instance(nf_instance_id).await;
+    let udm = udm.ok_or_else(|| Missing::NotKnown("the UDM is not listed".to_string()))?;
+    let others = Subscriber::named(ue_id).instances();
+    found(&udm, SbiServiceType::NudmEe, others)
 }
 
 fn found(
@@ -306,7 +336,7 @@ pub(crate) fn search_again_after_failures() {
 }
 
 /// Ask the NRF for the UDMs or the UDRs. No subscriber is named.
-async fn search(nf: NfType) {
+pub(crate) async fn search(nf: NfType) {
     match tokio::time::timeout(SEARCH_TIMEOUT, discover(nf)).await {
         Ok(Ok(())) => {}
         Ok(Err(why)) => log::warn!("{} discovery: {why}", nf.to_str()),

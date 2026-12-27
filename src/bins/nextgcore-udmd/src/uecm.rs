@@ -18,6 +18,7 @@ use nextgcore_sbi::types::NfType;
 use serde_json::{json, Value};
 
 mod restored;
+pub(crate) use restored::{Reason, REQUEST_ONLY};
 #[cfg(test)]
 mod restored_tests;
 
@@ -950,6 +951,8 @@ pub async fn process_amf_registration(
     // registration is the cached serving AMF `ee_amf` reads.
     if access == UecmAccess::ThreeGpp {
         crate::ee_amf::on_amf_registered(supi);
+        let restored = reason != restored::Reason::New;
+        crate::data_restoration::event_exposure::amf_registered(supi, restored);
     }
 
     // #83: the UE's AMF context data set just changed, so SDM subscribers

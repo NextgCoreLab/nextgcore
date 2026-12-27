@@ -9,16 +9,21 @@
 //!
 //! The UDM may have stored a result whose answer was lost. To remove one, the
 //! AUSF then sends the result again: the answer says where it is (#3293).
+//!
+//! After a data loss at the UDR a result is given again (#3628), in the same order
+//! with the others.
 
 use crate::context::{AusfUe, AuthResult, AuthType};
+use nextgcore_sbi::data_loss::mark_as_restoration;
 use nextgcore_sbi::delegated::Producer;
 use nextgcore_sbi::error::SbiResult;
 use nextgcore_sbi::message::SbiResponse;
+use nextgcore_sbi::restoration_run::Outcome;
 use nextgcore_sbi::subscriber::Subscriber;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 /// The pause before each new try. The numbers are this implementation's choice.
 #[cfg(not(test))]
@@ -54,6 +59,8 @@ pub struct AuthReport {
     /// When the authentication ended, not when the report goes out
     time_stamp: String,
     stored: Mutex<Stored>,
+    /// When a UDM took the result last, in UNIX seconds
+    told_at: Mutex<Option<i64>>,
 }
 
 /// The subscriber is not in it.
@@ -79,7 +86,16 @@ enum Stored {
 }
 
 impl AuthReport {
-    fn subscriber(&self) -> Subscriber<'_> {
+    pub(crate) fn supi(&self) -> &str {
+        &self.supi
+    }
+
+    /// When a UDM took the result last, in UNIX seconds.
+    pub(crate) fn told_at(&self) -> Option<i64> {
+        *lock(&self.told_at)
+    }
+
+    pub(crate) fn subscriber(&self) -> Subscriber<'_> {
         Subscriber {
             routing_indicator: self.routing_indicator.as_deref(),
             ..Subscriber::named(&self.supi)
@@ -102,7 +118,17 @@ impl AuthReport {
             success: ue.auth_result == AuthResult::AuthenticationSuccess,
             time_stamp: crate::nudm_build::get_current_timestamp(),
             stored: Mutex::new(Stored::No),
+            told_at: Mutex::default(),
         }))
+    }
+
+    /// `udm` took the result with this answer.
+    fn is_told(&self, udm: &Producer, response: &SbiResponse) {
+        *lock(&self.stored) = event_path(response).map_or(Stored::Maybe, |path| {
+            Stored::At(udm.of_answer(response), path)
+        });
+        let now = nextgcore_sbi::datetime::now_epoch_secs();
+        *lock(&self.told_at) = i64::try_from(now).ok();
     }
 
     /// A request with the result has no answer: the UDM may have it. A path that
@@ -132,12 +158,14 @@ enum Step {
     Tell(Arc<AuthReport>),
     /// That it no longer counts
     Withdraw(Arc<AuthReport>),
+    /// The result again, once, to this UDM ([`restore`])
+    Restore(Arc<AuthReport>, Producer, oneshot::Sender<Outcome>),
 }
 
 impl Step {
     fn report(&self) -> &Arc<AuthReport> {
         match self {
-            Self::Tell(report) | Self::Withdraw(report) => report,
+            Self::Tell(report) | Self::Withdraw(report) | Self::Restore(report, ..) => report,
         }
     }
 
@@ -145,6 +173,7 @@ impl Step {
         match self {
             Self::Tell(_) => "result",
             Self::Withdraw(_) => "removal",
+            Self::Restore(..) => "restored result",
         }
     }
 
@@ -155,8 +184,12 @@ impl Step {
     fn replaced_by(&self, later: &Step) -> bool {
         match (self, later) {
             (_, Self::Tell(_)) => true,
-            (Self::Tell(told), Self::Withdraw(withdrawn)) => Arc::ptr_eq(told, withdrawn),
+            (Self::Tell(told) | Self::Restore(told, ..), Self::Withdraw(withdrawn)) => {
+                Arc::ptr_eq(told, withdrawn)
+            }
             (Self::Withdraw(_), Self::Withdraw(_)) => false,
+            // It does not come while anything waits.
+            (_, Self::Restore(..)) => false,
         }
     }
 }
@@ -183,6 +216,18 @@ pub(crate) fn tell(report: Arc<AuthReport>) {
 /// holds if the UDM has not answered [`tell`] yet.
 pub(crate) fn withdraw(report: Arc<AuthReport>) {
     add(Step::Withdraw(report));
+}
+
+/// Give `udm` the result again after a data loss, once. [`Outcome::Later`] while something else
+/// is told about the same subscriber, [`Outcome::Nothing`] when that made it pointless.
+pub(crate) async fn restore(report: Arc<AuthReport>, udm: Producer) -> Outcome {
+    let key = (report.supi.clone(), report.serving_network_name.clone());
+    if lock(&QUEUES).contains_key(&key) {
+        return Outcome::Later;
+    }
+    let (done, outcome) = oneshot::channel();
+    add(Step::Restore(report, udm, done));
+    outcome.await.unwrap_or(Outcome::Nothing)
 }
 
 fn add(step: Step) {
@@ -253,6 +298,13 @@ impl Drop for Worker {
 
 async fn work(worker: Worker) {
     while let Some(step) = worker.next() {
+        let step = match step {
+            Step::Restore(report, udm, done) => {
+                let _ = done.send(send_again(&report, &udm).await);
+                continue;
+            }
+            step => step,
+        };
         let (what, ctx_id) = (step.name(), &step.report().ctx_id);
         let mut pauses = PAUSES.into_iter();
         let mut first = true;
@@ -305,7 +357,33 @@ async fn send(step: &Step, first: bool) -> Result<(), Failure> {
     match step {
         Step::Tell(report) => send_result(report).await,
         Step::Withdraw(report) => send_removal(report, first).await,
+        // It is sent by `work`, and not tried again here.
+        Step::Restore(..) => Ok(()),
     }
+}
+
+/// The result of an authentication for a UDM that may have lost it (TS 23.527 §6.7.2).
+async fn send_again(report: &AuthReport, udm: &Producer) -> Outcome {
+    let client = crate::app::udm_client(udm, report.subscriber()).await;
+    let mut event = report.event().await;
+    mark_as_restoration(&mut event, report.told_at());
+    let path = format!("/nudm-ueau/v1/{}/auth-events", report.supi);
+    let result = answer(client.post_json(&path, &event)).await;
+    let outcome = Outcome::of_answer(&result);
+    match result {
+        Ok(response) if outcome == Outcome::Done => report.is_told(udm, &response),
+        // Another AUSF has authenticated the UE since.
+        Ok(response) if is_outdated(&response) => return Outcome::Outdated,
+        _ => {}
+    }
+    outcome
+}
+
+/// TS 29.503 names no cause for this; it is one of TS 29.500 Table 5.2.7.2-1.
+fn is_outdated(response: &SbiResponse) -> bool {
+    let body = response.http.content.as_deref().unwrap_or_default();
+    let problem: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    response.status == 403 && problem["cause"] == "MODIFICATION_NOT_ALLOWED"
 }
 
 /// `POST {supi}/auth-events`. The `Location` of the answer is kept.
@@ -333,9 +411,7 @@ async fn send_result(report: &AuthReport) -> Result<(), Failure> {
         }
         return Err(Failure::of_status(response.status));
     }
-    *lock(&report.stored) = event_path(&response).map_or(Stored::Maybe, |path| {
-        Stored::At(udm.of_answer(&response), path)
-    });
+    report.is_told(&udm, &response);
     Ok(())
 }
 

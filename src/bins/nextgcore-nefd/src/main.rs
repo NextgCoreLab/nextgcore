@@ -80,6 +80,7 @@ mod southbound_reconcile; // #1877: failed southbound unsubscribes, retried unti
 mod t8_features; // #3020: the T8 features this NEF supports
 #[cfg(test)]
 mod t8_monitoring_tests;
+mod udm_restoration;
 /// nextgsim#480 (demo d445a-fl-t8): TS 29.522 UE ID retrieval for an AF.
 #[cfg(feature = "demo-d445a-fl-t8")]
 mod ueid;
@@ -560,6 +561,9 @@ async fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     let af_qos = af_qos::AfQosPolicies::from_root(&config_root)
         .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
+    // #3628: how fast the subscriptions are restored at the UDM after a data loss.
+    udm_restoration::configure(&config_root)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
     // #3600: whether a location goes to an AF only with the user's consent.
     let consent_required =
         consent::required(&config_root).map_err(|e| anyhow::anyhow!("{}: {e}", args.config))?;
@@ -1005,6 +1009,13 @@ async fn nef_sbi_request_handler(request: SbiRequest) -> SbiResponse {
             "POST" => consent::handle_change(token, &request),
             _ => send_method_not_allowed(method, "notify/sdm-notify/{token}"),
         },
+        // #3628: a data loss at the UDR.
+        ["nnef-eventexposure", "v1", "notify", udm_restoration::CALLBACK_SEGMENT, token] => {
+            match method {
+                "POST" => udm_restoration::handle_notification(token, &request),
+                _ => send_method_not_allowed(method, "notify/data-restoration-notify/{token}"),
+            }
+        }
         // The token-less URI of before #1518: served only for a subscription
         // persisted from then (`admits_notify`).
         ["nnef-eventexposure", "v1", "notify", nef_sub_id] => match method {
@@ -2262,6 +2273,7 @@ fn oauth2_callback_exemptions() -> Vec<nextgcore_sbi::server::OAuth2CallbackExem
     ];
     exemptions.extend(af_qos::oauth2_callback_exemptions());
     exemptions.push(consent::oauth2_callback_exemption());
+    exemptions.push(udm_restoration::oauth2_callback_exemption());
     exemptions
 }
 
@@ -3022,6 +3034,10 @@ pub async fn refresh_live_subscriptions_with(
         let Some(southbound) = sub.southbound.as_ref() else {
             continue;
         };
+        if udm_restoration::is_waiting(&sub.id) {
+            report.skipped += 1;
+            continue;
+        }
         match producer::key_of_leg(southbound) {
             Some(base) => by_producer.entry(base).or_default().push(sub),
             None => {
@@ -3245,7 +3261,8 @@ async fn refresh_one_leg(
             }
             (Verdict::Answered, out)
         }
-        Ok(resp) if resp.status == 404 => {
+        // #3628: a UDM that lost it is given it again.
+        Ok(resp) if resp.status == 404 && !udm_restoration::is_waiting(&sub.id) => {
             gone("is gone at the producer (404 on refresh)");
             // #2133: and the AF is told (cancelInd).
             remove_and_tell_af(&sub.id);
@@ -4146,6 +4163,7 @@ fn render_prometheus() -> String {
     DROPPED_PRODUCER_REPORTS.render(&mut out);
     af_delivery::GIVEN_UP.render(&mut out);
     southbound_reconcile::render(&mut out);
+    udm_restoration::render(&mut out);
     ueid::render_metrics(&mut out);
     out
 }
@@ -4240,10 +4258,10 @@ fn build_nf_profile(
     if ueid::serving() {
         ueid::admit_af(&mut profile);
     }
-    nextgcore_sbi::nf_addressing::classify_profile_host(
+    udm_restoration::subscribed(nextgcore_sbi::nf_addressing::classify_profile_host(
         nextgcore_sbi::nf_profiles::visible_to_nwdaf(profile),
         sbi_addr,
-    )
+    ))
 }
 
 /// Register NEF with NRF (PUT /nnrf-nfm/v1/nf-instances/{id}, nwdafd
@@ -8329,7 +8347,8 @@ mod tests {
     }
 
     /// #1518: the composition root registers the tokened producer route, #3025 the PCF's
-    /// two, each behind a verified peer, #3600 the UDM's, and nothing else.
+    /// two, each behind a verified peer, #3600 the UDM's, #3628 that of a data loss, and
+    /// nothing else.
     #[test]
     fn the_nef_registers_its_callback_exemption_1518() {
         let routes: Vec<String> = oauth2_callback_exemptions()
@@ -8343,6 +8362,7 @@ mod tests {
                 "POST /nef-qos-callback/v1/{var}/nef-ee-notify/{token}/notify",
                 "POST /nef-qos-callback/v1/{var}/nef-ee-notify/{token}/terminate",
                 "POST /nnef-eventexposure/v1/notify/sdm-notify/{token}",
+                "POST /nnef-eventexposure/v1/notify/data-restoration-notify/{token}",
             ]
         );
     }

@@ -24,6 +24,7 @@ pub mod sbi_path;
 pub mod sor_protection;
 pub mod timer;
 pub mod udm_report;
+mod udm_restoration;
 pub mod upu_protection;
 
 // Re-export commonly used types

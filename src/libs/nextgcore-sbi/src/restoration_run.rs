@@ -693,6 +693,11 @@ impl<K: Clone + Eq + Hash + Send + Sync + 'static> Run<K> {
         }
     }
 
+    /// Whether `key` is not restored yet, and is still tried.
+    pub fn is_waiting(&self, key: &K) -> bool {
+        self.state().open.contains_key(key)
+    }
+
     /// `key` needs no restoration any more: its UE registered by itself, or left.
     pub fn forget(&self, key: &K) {
         let mut state = self.state();

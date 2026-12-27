@@ -2,7 +2,11 @@
 //!
 //! The UDM asks for this with a default notification subscription in its NRF profile. On the
 //! notification it audits its subscriptions at the UDR at once, which makes the lost ones
-//! again, and tells its own consumers that ask for it (TS 29.503 §5.3.2.12).
+//! again, and tells its own consumers that ask for it (TS 29.503 §5.3.2.12): the NEF after
+//! the others ([`event_exposure`]).
+//!
+//! The SMSF is told as well. Its registration is taken with `udrRestartInd` as that of an AMF
+//! or SMF is.
 
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -16,17 +20,16 @@ use nextgcore_sbi::server::{send_bad_request, send_error, send_not_found};
 use nextgcore_sbi::types::NfType;
 use serde_json::{Map, Value};
 
+pub(crate) mod event_exposure;
+
 /// `POST /nudm-callback/v1/udr-data-restoration/{token}`.
 pub const SEGMENT: &str = "udr-data-restoration";
 
-/// TS 23.527 §6.7.1: the consumers of the UDM that restore their data.
-const CONSUMERS: &[NfType] = &[
-    NfType::Amf,
-    NfType::Smf,
-    NfType::Smsf,
-    NfType::Ausf,
-    NfType::Nef,
-];
+/// TS 23.527 §6.7.1: the consumers of the UDM that restore their data, but the NEF.
+const CONSUMERS: &[NfType] = &[NfType::Amf, NfType::Smf, NfType::Smsf, NfType::Ausf];
+
+/// The consumers that restore subscriptions to events.
+const EVENT_EXPOSURE: &[NfType] = &[NfType::Nef];
 
 /// The attributes that TS 29.503 §6.2.6.2.25 has too, with the same meaning.
 const FORWARDED: [&str; 8] = [
@@ -57,7 +60,7 @@ static WAITING: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
 /// Tests: until every notification is worked off.
 #[cfg(test)]
 pub(crate) async fn settled() {
-    while !waiting().is_empty() {
+    while !waiting().is_empty() || event_exposure::is_held() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
@@ -143,15 +146,30 @@ async fn restore(lost: &Value) {
         .filter_map(|name| member(name, name))
         .chain(member("dataToResync", "udmDataToResync"));
     let body = Value::Object(members.collect::<Map<_, _>>());
+    match event_exposure::hold(&body) {
+        Some(hold) => {
+            let later = event_exposure::tell_later(hold, nrf_uri.clone(), body.clone());
+            tokio::spawn(later);
+            tell(&nrf_uri, CONSUMERS, body, TRIES).await;
+        }
+        None => {
+            tell(&nrf_uri, CONSUMERS, body.clone(), TRIES).await;
+            tell(&nrf_uri, EVENT_EXPOSURE, body, TRIES).await;
+        }
+    }
+}
+
+/// Send `body` to each of the `consumers` that asks for it, again to those that do not answer.
+async fn tell(nrf_uri: &str, consumers: &'static [NfType], body: Value, tries: usize) {
     let callback = Callback::NUDM_DATA_RESTORATION;
-    let mut tell = Tell::new(NfType::Udm, CONSUMERS, callback, body);
-    for attempt in 1..=TRIES {
-        match tell.round(&nrf_uri).await {
+    let mut tell = Tell::new(NfType::Udm, consumers, callback, body);
+    for attempt in 1..=tries {
+        match tell.round(nrf_uri).await {
             Ok(0) => return,
             Ok(_) => {}
             Err(e) => log::warn!("The consumers of the UDM are not told of the data loss: {e}"),
         }
-        if attempt < TRIES {
+        if attempt < tries {
             tokio::time::sleep(AGAIN_AFTER).await;
         }
     }

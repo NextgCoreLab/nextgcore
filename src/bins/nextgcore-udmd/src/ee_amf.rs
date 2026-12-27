@@ -375,7 +375,12 @@ pub(crate) fn subscribe_body_at(
             json!(format!("{base}{}", subs_change_path(&sub.id, change_token)));
         subscription["subsChangeNotifyCorrelationId"] = json!(sub.id);
     }
-    json!({ "subscription": subscription })
+    let mut body = json!({ "subscription": subscription });
+    if sub.restored {
+        // TS 29.518 Table 6.2.6.2.12-1: the AMF may have the subscription already.
+        body["udrRestartInd"] = true.into();
+    }
+    body
 }
 
 /// #2149: move an AMF leg's expiry to `expiry` (TS 29.518 §6.2.6.2.7
@@ -1851,6 +1856,74 @@ mod tests {
             amf_subscription(&leg.subscription_uri).is_none(),
             "deleted at the AMF"
         );
+    }
+
+    /// #3628: a consumer gives its subscription again after a data loss. It keeps its ID and
+    /// what the AMF has for it. A new one, of a UDM that does not have it, is marked to the AMF.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // std guard held across .await to serialize global UDM/AMF state
+    async fn a_restored_subscription_takes_its_old_place_3628() {
+        let supi = "imsi-001010000003628";
+        let _guard = setup(supi);
+        let (_amf, _) = real_amf("amf-3628").await;
+        let (_nef, nef_uri, _seen) = nef_stub("n3628").await;
+        assert_eq!(register(supi, "amf-3628", &mock_udr()).await, 201);
+        let id = ee_subscribe(supi, &nef_uri, loc()).await;
+        let leg = leg_of(&id).expect("at the AMF").subscription_uri;
+
+        let again = |callback: &str, more: Value, consumer: Option<&str>| {
+            let mut body = json!({ "callbackReference": callback,
+                "monitoringConfigurations": loc() });
+            for (member, value) in more.as_object().expect("members") {
+                body[member] = value.clone();
+            }
+            let mut request = SbiRequest::post("/").with_json_body(&body).expect("json");
+            request.oauth2_subject = consumer.map(str::to_string);
+            async move {
+                let request = crate::app::as_test_consumer(&request);
+                let answer = crate::app::handle_ee_subscribe(supi, &request).await;
+                wait_idle().await;
+                let body = answer.http.content.as_deref().unwrap_or("null");
+                let body: Value = serde_json::from_str(body).expect("json");
+                let id = body["eeSubscription"]["subscriptionId"].as_str();
+                (answer.status, id.unwrap_or_default().to_string())
+            }
+        };
+        let marked = |id: &str| {
+            json!({ "udrRestartInd": true, "subscriptionId": id,
+                "lastSynchronizationTime": "2026-01-01T00:00:00Z" })
+        };
+        // By its callback, then by its ID with another callback, and back.
+        let moved = format!("{nef_uri}-moved");
+        for (callback, old) in [(&nef_uri, "unknown"), (&moved, &id), (&nef_uri, &id)] {
+            assert_eq!(again(callback, marked(old), None).await, (201, id.clone()));
+            let held = stored(&id).expect("held");
+            assert_eq!(&held.callback_reference, callback);
+            assert!(!held.raw.contains("udrRestartInd"), "{}", held.raw);
+            assert!(!held.raw.contains("lastSynchronizationTime"));
+            assert!(!held.restored, "the AMF has it");
+            if old == "unknown" {
+                assert_eq!(leg_of(&id).expect("kept").subscription_uri, leg);
+            }
+            assert_eq!(amf_subscriptions_to(supi, callback), 1);
+        }
+        assert_eq!(amf_subscriptions_to(supi, &moved), 0);
+
+        // Not marked, or of another consumer: another subscription.
+        let (status, new) = again(&nef_uri, json!({}), None).await;
+        assert!(status == 201 && new != id);
+        let (status, other) = again(&nef_uri, marked(&id), Some("another-nef")).await;
+        assert!(status == 201 && other != id && other != new);
+        let (status, _) = again(&nef_uri, json!({ "udrRestartInd": "yes" }), None).await;
+        assert_eq!(status, 400);
+
+        let mut sub = stored(&id).expect("held");
+        let body = |sub: &UdmEeSubscription| subscribe_body(sub, &[], "token");
+        assert_eq!(body(&sub).get("udrRestartInd"), None);
+        sub.restored = true;
+        assert_eq!(body(&sub)["udrRestartInd"], true);
+        assert_eq!(body(&sub)["subscription"].get("udrRestartInd"), None);
+        clear(supi);
     }
 
     /// **#1449 review 5.** The subscribe answers at once even when the serving AMF

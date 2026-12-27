@@ -20,7 +20,7 @@ use serde_json::Value;
 use super::{guami_matches, nf_of, ProblemDetails};
 
 /// Members of a request on Nudm only: they are not stored at the UDR.
-pub(super) const REQUEST_ONLY: [&str; 2] = ["udrRestartInd", "lastSynchronizationTime"];
+pub(crate) const REQUEST_ONLY: [&str; 2] = ["udrRestartInd", "lastSynchronizationTime"];
 
 /// The most restored registrations that are remembered, and for how long.
 const MAX: usize = if cfg!(test) { 4 } else { 65_536 };
@@ -52,7 +52,7 @@ fn key(supi: &str, resource: &str) -> Key {
 
 /// Why an NF registers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Reason {
+pub(crate) enum Reason {
     /// The UE, or its PDU session, came to the NF.
     New,
     /// The UDR lost data, and the NF knows that it serves the UE: the UE is active there.
@@ -62,7 +62,7 @@ pub(super) enum Reason {
 }
 
 impl Reason {
-    pub(super) fn of(body: &Value) -> Result<Self, ProblemDetails> {
+    pub(crate) fn of(body: &Value) -> Result<Self, ProblemDetails> {
         let incorrect = |member: &str| ProblemDetails {
             status: 400,
             cause: "OPTIONAL_IE_INCORRECT".to_string(),

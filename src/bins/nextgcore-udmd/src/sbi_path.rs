@@ -190,48 +190,6 @@ pub async fn udm_sbi_open(config: Option<SbiServerConfig>) -> Result<(), String>
 // `app::build_udm_nf_profile` delegates to, and the ONE place the advertised
 // service list is rendered.
 
-/// Send NRF heartbeat (PATCH to NRF)
-pub async fn udm_nrf_heartbeat(nrf_host: &str, nrf_port: u16) -> Result<(), String> {
-    let sbi_ctx = global_context();
-    let self_instance = sbi_ctx
-        .get_self_instance()
-        .await
-        .ok_or("Self NF instance not initialized")?;
-
-    let client = sbi_ctx.get_client(nrf_host, nrf_port).await;
-
-    let path = format!("/nnrf-nfm/v1/nf-instances/{}", self_instance.id);
-
-    let update = serde_json::json!([{
-        "op": "replace",
-        "path": "/nfStatus",
-        "value": "REGISTERED"
-    }, {
-        "op": "replace",
-        "path": "/load",
-        "value": crate::context::get_ue_load()
-    }]);
-
-    let request = SbiRequest::patch(&path)
-        .with_json_body(&update)
-        .map_err(|e| format!("Failed to serialize heartbeat: {e}"))?;
-
-    let response = client
-        .send_request(request)
-        .await
-        .map_err(|e| format!("NRF heartbeat request failed: {e}"))?;
-
-    if response.is_success() {
-        log::debug!("NRF heartbeat OK (status={})", response.status);
-        Ok(())
-    } else {
-        Err(format!(
-            "NRF heartbeat failed with status {}",
-            response.status
-        ))
-    }
-}
-
 /// The instance an NRF `NFProfile` describes, with its addresses and services.
 /// `None` for a profile without an `nfInstanceId`.
 fn instance_from_profile(profile: &serde_json::Value, nf_type: NfType) -> Option<NfInstance> {

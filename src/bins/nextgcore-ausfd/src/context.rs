@@ -1036,6 +1036,20 @@ impl AusfContext {
         Some(Deleted { report })
     }
 
+    /// #3628: the report of the latest successful authentication of `supi`, unless the AMF
+    /// has deleted it.
+    pub(crate) fn kept_report(&self, supi: &str) -> Option<Arc<crate::udm_report::AuthReport>> {
+        let anchors = self.anchors.read().ok()?;
+        anchors.anchors.get(supi)?.auth.as_ref()?.report.clone()
+    }
+
+    /// #3628: each [`Self::kept_report`].
+    pub(crate) fn each_kept_report(&self, mut f: impl FnMut(&crate::udm_report::AuthReport)) {
+        let anchors = self.anchors.read().unwrap_or_else(|e| e.into_inner());
+        let auths = anchors.anchors.values().filter_map(|a| a.auth.as_ref());
+        auths.filter_map(|a| a.report.as_deref()).for_each(&mut f);
+    }
+
     /// What is held for `supi` now.
     pub fn supi_auths(&self, supi: &str) -> SupiAuths {
         let mut held = SupiAuths::default();
