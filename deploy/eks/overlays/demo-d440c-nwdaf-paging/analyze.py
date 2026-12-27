@@ -45,6 +45,8 @@ import sys
 from datetime import datetime
 
 SUPI = "imsi-999700000000001"
+# amfd names no subscriber at info level (#2656). There is one UE in the demo.
+UE = r"ue-[0-9a-f]{8}"
 KEY = "d440c-nwdaf-paging"
 CELL = {"A": "000000010", "B": "000000020", "C": "000000030"}
 PAGING_BUDGET_MS = 2000
@@ -212,15 +214,15 @@ def analyze(d, mode, variant):
     assist = {g: [l for _, l in r.every(g, r"\[demo:%s\] PAGING assistance: " % KEY, after=t_rel)]
               for g in per_gnb}
     demo_sent = r.find("amf", r"\[demo:%s\] Paging sent to " % KEY, after=t_rel)
-    demo_answer = r.find("amf", r"\[demo:%s\] page answered ue=%s via gNB 0x(\w+) attempt (\d+)" % (KEY, SUPI),
+    demo_answer = r.find("amf", r"\[demo:%s\] page answered ue=%s via gNB 0x(\w+) attempt (\d+)" % (KEY, UE),
                          after=t_page)
     # nwdafd logs `Analytics Info Query: <path>` without the query string, and
     # pcfd's intent loop polls the same path, so nwdafd's log cannot tell an
     # amfd UE_MOBILITY query apart. amfd's side is the evidence: its
     # `NWDAF UE mobility:` lines and amf_paging_nwdaf_hints_total. A
     # `predicted=` line is logged only for a 200 whose body names a cell.
-    nwdaf_lines = r.every("amf", r"NWDAF UE mobility: ue=%s " % SUPI, after=t_rel)
-    predicted = r.find("amf", r"NWDAF UE mobility: ue=%s predicted=\((\S+), 0x(\w+)\) confidence=(\S+)" % SUPI,
+    nwdaf_lines = r.every("amf", r"NWDAF UE mobility: ue=%s " % UE, after=t_rel)
+    predicted = r.find("amf", r"NWDAF UE mobility: ue=%s predicted=\((\S+), 0x(\w+)\) confidence=(\S+)" % UE,
                        after=t_rel)
     r.result["amf_nwdaf_lines"] = len(nwdaf_lines)
     r.result["attempt1_hit"] = bool(initial and answered and len(sent) == 1)
@@ -254,7 +256,7 @@ def analyze(d, mode, variant):
                 "corroboration: scenario's own UE_MOBILITY GET before the downlink: 200 predicting cell %s (got %s)"
                 % (CELL["B"], http[0].strip()))
 
-    want_answer = (r"page answered ue=%s via gNB 0x2 attempt 1" % SUPI)
+    want_answer = (r"page answered ue=%s via gNB 0x2 attempt 1" % UE)
     if mode == "off":
         r.check(per_gnb == {"gnb-a": 1, "gnb-b": 1, "gnb-c": 1}, "off: every gNB got one PAGING (%s)" % per_gnb)
         r.check(m is not None and m.group(1) == "3" and m.group(3) == "serving the registration area",
@@ -283,7 +285,7 @@ def analyze(d, mode, variant):
         if predicted:
             r.result["confidence"] = predicted[1] and re.search(r"confidence=(\S+)", predicted[1]).group(1)
     elif mode == "nwdaf-mobility" and variant in ("nwdaf-down", "revert"):
-        fail_open = r.find("amf", r"NWDAF UE mobility: ue=%s (no prediction \(|no answer within)" % SUPI,
+        fail_open = r.find("amf", r"NWDAF UE mobility: ue=%s (no prediction \(|no answer within)" % UE,
                            after=t_rel)
         if variant == "nwdaf-down":
             r.check(fail_open is not None, "nwdaf-down: amfd logged a fail-open reason")
@@ -338,8 +340,8 @@ def success_chain(r, t_rel, report, predicted, demo_sent, assist, demo_answer, w
         return "no amfd `NWDAF UE mobility: ... predicted=` line"
     if not re.search(r"predicted=\(999-70, 0x0000000?20\) confidence=\d+%", predicted[1]):
         return "amfd predicted another cell: " + predicted[1]
-    want = "Paging sent to 2/2 ue=%s scope=nwdaf-mobility targets=[gNB 0x2,gNB 0x1] attempt 1" % SUPI
-    if demo_sent is None or want not in demo_sent[1]:
+    want = r"Paging sent to 2/2 ue=%s scope=nwdaf-mobility targets=\[gNB 0x2,gNB 0x1\] attempt 1" % UE
+    if demo_sent is None or not re.search(want, demo_sent[1]):
         return "no `%s` (got %s)" % (want, demo_sent[1] if demo_sent else "none")
     b = [l for l in assist["gnb-b"] if "cells=[0x10,0x20] attempt 1/5 next-scope=changed" in l]
     if not b:

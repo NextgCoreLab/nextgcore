@@ -211,6 +211,8 @@ pub mod pfcp_ie {
     pub const PFCPSMREQ_FLAGS: u16 = 49;
     /// Transport Level Marking (TS 29.244 §8.2.12)
     pub const TRANSPORT_LEVEL_MARKING: u16 = 30;
+    /// Application ID (TS 29.244 §8.2.6), #3554.
+    pub const APPLICATION_ID: u16 = 24;
     /// Proxying (TS 29.244 §8.2.97), #3554.
     pub const PROXYING: u16 = 137;
     /// Downlink Data Notification Delay (TS 29.244 8.2.28)
@@ -1611,10 +1613,13 @@ pub struct ParsedPdi {
     /// #3509: ETHI of the Ethernet PDU Session Information (§8.2.103): all downlink frames for
     /// the session.
     pub ethernet_session: bool,
+    /// #3554: it is for Neighbour Solicitations alone, by the Application ID
+    /// [`crate::ethernet::SOLICITATIONS`].
+    pub solicitations: bool,
 }
 
 /// Parse PDI IE
-fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
+pub(crate) fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
     let ies = ParsedIe::parse_all(data);
     let mut pdi = ParsedPdi::default();
 
@@ -1666,6 +1671,8 @@ fn parse_pdi(data: &[u8]) -> Result<ParsedPdi, &'static str> {
         .collect::<Result<_, _>>()?;
     pdi.ethernet_session = ParsedIe::find_ie(&ies, pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION)
         .is_some_and(|ie| ie.value.first().is_some_and(|v| v & 1 != 0));
+    pdi.solicitations = ParsedIe::find_ie(&ies, pfcp_ie::APPLICATION_ID)
+        .is_some_and(|ie| ie.value == crate::ethernet::SOLICITATIONS.as_bytes());
 
     Ok(pdi)
 }
@@ -1790,8 +1797,8 @@ pub struct ParsedForwardingParameters {
     pub outer_header_creation: Option<ParsedOuterHeaderCreation>,
     /// The DSCP of the Transport Level Marking (#2757, §8.2.12).
     pub dscp: Option<u8>,
-    /// The ARP flag of the Proxying IE (#3554, §8.2.97).
-    pub arp_proxy: Option<bool>,
+    /// The flags of the Proxying IE (#3554, §8.2.97).
+    pub proxying: Option<u8>,
 }
 
 /// The flags of the Proxying IE (TS 29.244 §8.2.97).
@@ -1800,9 +1807,11 @@ pub mod proxying {
     pub const INS: u8 = 0x02;
 }
 
-fn arp_proxy_of(ies: &[ParsedIe]) -> Option<bool> {
-    let flags = ParsedIe::find_ie(ies, pfcp_ie::PROXYING)?.value.first()?;
-    Some(flags & proxying::ARP != 0)
+fn proxying_of(ies: &[ParsedIe]) -> Option<u8> {
+    ParsedIe::find_ie(ies, pfcp_ie::PROXYING)?
+        .value
+        .first()
+        .copied()
 }
 
 /// The DSCP of a Transport Level Marking IE (TS 29.244 §8.2.12): the ToS or Traffic
@@ -1839,7 +1848,7 @@ fn parse_forwarding_parameters(data: &[u8]) -> Result<ParsedForwardingParameters
     if let Some(ie) = ParsedIe::find_ie(&ies, pfcp_ie::TRANSPORT_LEVEL_MARKING) {
         fp.dscp = Some(parse_transport_level_marking(&ie.value)?);
     }
-    fp.arp_proxy = arp_proxy_of(&ies);
+    fp.proxying = proxying_of(&ies);
 
     Ok(fp)
 }
@@ -1851,8 +1860,8 @@ pub struct ParsedUpdateFar {
     pub far_id: u32,
     pub apply_action: Option<u16>,
     pub destination_interface: Option<u8>,
-    /// The ARP flag of the Proxying IE (#3554, §8.2.97).
-    pub arp_proxy: Option<bool>,
+    /// The flags of the Proxying IE (#3554, §8.2.97).
+    pub proxying: Option<u8>,
     pub network_instance: Option<String>,
     /// `Some(None)`: removed (null length).
     pub outer_header_creation: Option<Option<ParsedOuterHeaderCreation>>,
@@ -1905,7 +1914,7 @@ pub fn parse_update_far(data: &[u8]) -> Result<ParsedUpdateFar, &'static str> {
                 Some(parse_transport_level_marking(&ie.value)?)
             });
         }
-        far.arp_proxy = arp_proxy_of(&fp);
+        far.proxying = proxying_of(&fp);
         far.send_end_marker = ParsedIe::find_ie(&fp, pfcp_ie::PFCPSMREQ_FLAGS)
             .and_then(|ie| ie.value.first())
             .is_some_and(|flags| flags & pfcpsmreq_flags::SNDEM != 0);

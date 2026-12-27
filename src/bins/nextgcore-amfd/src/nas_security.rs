@@ -536,11 +536,14 @@ fn nas_5gs_security_decode_legacy(
             &mac_data,
         );
 
-        if calculated_mac != header.message_authentication_code {
+        let received = &header.message_authentication_code;
+        if !nextgcore_crypt::ct::ct_eq(&calculated_mac, received) {
+            // Not the calculated one: it is valid for this message (#2811).
             log::warn!(
-                "NAS MAC verification failed: expected {:02x?}, got {:02x?}; discarding",
-                calculated_mac,
-                header.message_authentication_code
+                "UE {}: NAS MAC verification failed (NIA{}, uplink COUNT 0x{candidate:06x}, \
+                 got {received:02x?}); discarding",
+                amf_ue.id,
+                amf_ue.selected_int_algorithm,
             );
             amf_ue.mac_failed = true;
             return Err(NasSecurityError::MacVerificationFailed);
@@ -1247,7 +1250,7 @@ pub fn select_security_algorithms_with_policy(
     if let Err(reason) = validate_algorithm_policy(selected_enc, selected_int, policy) {
         log::warn!(
             "[{}] NAS algorithm policy violation: {} (enc={}, int={})",
-            amf_ue.supi.as_deref().unwrap_or("unknown"),
+            amf_ue.log_name(),
             reason,
             get_encryption_algorithm_name(selected_enc),
             get_integrity_algorithm_name(selected_int),
@@ -1263,21 +1266,21 @@ pub fn select_security_algorithms_with_policy(
             amf_ue.selected_int_algorithm = 2; // Force NIA2 (AES-CMAC)
             log::info!(
                 "[{}] Forced integrity algorithm to NIA2 (AES-CMAC)",
-                amf_ue.supi.as_deref().unwrap_or("unknown"),
+                amf_ue.log_name(),
             );
         }
         if selected_enc == 0 && policy == NasCipheringPolicy::RejectAllNull {
             amf_ue.selected_enc_algorithm = 2; // Force NEA2 (AES-CTR)
             log::info!(
                 "[{}] Forced encryption algorithm to NEA2 (AES-CTR)",
-                amf_ue.supi.as_deref().unwrap_or("unknown"),
+                amf_ue.log_name(),
             );
         }
     }
 
     log::info!(
         "[{}] Selected security algorithms: enc={}EA{}, int={}IA{}",
-        amf_ue.supi.as_deref().unwrap_or("unknown"),
+        amf_ue.log_name(),
         if amf_ue.selected_enc_algorithm == 0 {
             "N"
         } else {
@@ -2527,6 +2530,37 @@ mod tests {
             !ue.ul_count_established,
             "no baseline established on failure"
         );
+    }
+
+    /// #2811: the log names the UE, the algorithm and the COUNT of a message with a wrong MAC,
+    /// and not the MAC that would be right. #2654: each octet of the MAC counts.
+    #[test]
+    fn the_right_mac_is_not_logged_2811() {
+        nextgcore_core::test_log::init();
+        let mut ue = create_test_ue();
+        ue.id = 28_110_001;
+        ue.ul_count = 0;
+        let sht = security_header::INTEGRITY_PROTECTED_AND_CIPHERED;
+        let good = make_legacy_uplink_frame(&ue, &[0x7e, 0x00, 0x43, 0x02], sht, 5);
+        let right = format!("{:02x?}", &good[2..6]);
+        let of_mac = nextgcore_core::test_log::watch(right.trim_matches(['[', ']']));
+        let of_ue = nextgcore_core::test_log::watch("UE 28110001: ");
+        for at in 2..6 {
+            let mut bad = good.clone();
+            bad[at] ^= 0x01;
+            assert!(
+                nas_5gs_security_decode(&mut ue, sht, &bad).is_err(),
+                "octet {at}"
+            );
+        }
+        assert_eq!(of_mac.records(), Vec::<String>::new());
+        let lines = of_ue.records();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines[0].contains("NIA") && lines[0].contains("0x000005"),
+            "{lines:?}"
+        );
+        nas_5gs_security_decode(&mut ue, sht, &good).expect("the right one");
     }
 
     /// amfd-04: an exact replay (non-advancing COUNT) is rejected once a

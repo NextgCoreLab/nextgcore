@@ -831,10 +831,11 @@ async fn a_pcc_rule_is_for_frames_3509() {
     pcf.server.stop().await.ok();
 }
 
-/// With `arp_proxy` the UPF is asked to answer ARP requests (TS 29.244 §5.13.3), and what the
-/// SMF changes for PDRs 1 and 2 it changes for those of ARP too.
+/// With `arp_proxy` and `nd_proxy` the UPF is asked to answer ARP requests and Neighbour
+/// Solicitations (TS 29.244 §5.13.3), and what the SMF changes for PDRs 1 and 2 it changes for
+/// the PDRs of these too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_upf_is_asked_to_answer_arp_requests_3554() {
+async fn the_upf_is_asked_to_answer_requests_3554() {
     let _state = crate::context::PROCESS_STATE_TEST_LOCK.lock().await;
     let _ambient = crate::context::AmbientRestore::new(&_state);
     let _seeded = crate::context::SeededState::track();
@@ -844,7 +845,7 @@ async fn the_upf_is_asked_to_answer_arp_requests_3554() {
     smf_context_init(64, 256, 512);
     let _config = Configured::new(POOL, ONLY);
     let _none = NoSettings;
-    settings("[{dnn: internet, arp_proxy: true}]");
+    settings("[{dnn: internet, arp_proxy: true, nd_proxy: true}]");
     let pcf = Pcf::new(json!({ "smPolicyId": "p-3554" })).await;
     let supi = "imsi-001010000035540";
     make(supi, 5, Some(ETHERNET)).await;
@@ -855,23 +856,27 @@ async fn the_upf_is_asked_to_answer_arp_requests_3554() {
     let pdrs = create_pdrs(&body);
     let mut ids = Vec::from_iter(pdrs.iter().map(|p| id_of(p, ie::PDR_ID)));
     ids.sort();
-    assert_eq!(ids, [1, 2, 6, 7]);
+    assert_eq!(ids, [1, 2, 6, 7, 8, 9]);
     let arp = [0, 136, 0, 2, 8, 6];
     for (id, filters) in [
         (1, vec![]),
         (2, vec![]),
         (6, vec![&arp[..]]),
         (7, vec![&arp]),
+        (8, vec![]),
+        (9, vec![]),
     ] {
         let pdr = pdrs.iter().find(|p| id_of(p, ie::PDR_ID) == id).unwrap();
         let pdi = find_ie(pdr, ie::PDI).unwrap();
         assert_eq!(all_of(pdi, 132), filters, "PDR {id}");
+        let application = (id > 7).then_some(&b"ipv6-neighbour-solicitation"[..]);
+        assert_eq!(find_ie(pdi, ie::APPLICATION_ID), application, "PDR {id}");
     }
     for id in [1, 2] {
         let fars = all_of(&body, ie::CREATE_FAR);
         let far = fars.iter().find(|f| u32_of(find_ie(f, ie::FAR_ID)) == id);
         let to = find_ie(far.unwrap(), ie::FORWARDING_PARAMETERS).unwrap();
-        assert_eq!(find_ie(to, ie::PROXYING), Some(&[1][..]), "FAR {id}");
+        assert_eq!(find_ie(to, ie::PROXYING), Some(&[3][..]), "FAR {id}");
     }
 
     stand_in.clear_seen();
@@ -892,8 +897,10 @@ async fn the_upf_is_asked_to_answer_arp_requests_3554() {
         Some(Vec::from_iter(urrs.map(|u| u32_of(Some(u)))))
     };
     until("the limit at the UPF", || of_pdr(1).is_some()).await;
-    assert_eq!(of_pdr(6), Some(vec![1, 0x101, 2]));
-    assert_eq!(of_pdr(7), Some(vec![1, 0x101]));
+    for id in [6, 8] {
+        assert_eq!(of_pdr(id), Some(vec![1, 0x101, 2]));
+        assert_eq!(of_pdr(id + 1), Some(vec![1, 0x101]));
+    }
 
     // A QER of its own for the default flow, too.
     let mut wanted = policy::PolicyDecision::config_default();
@@ -903,7 +910,7 @@ async fn the_upf_is_asked_to_answer_arp_requests_3554() {
     let change = default_flow::modification(Some(&binding), &wanted, binding.qfi);
     let mut changed = change.update_pdr_qers.clone();
     changed.sort();
-    assert_eq!(changed, [1, 2, 6, 7].map(|pdr| (pdr, vec![2])));
+    assert_eq!(changed, [1, 2, 6, 7, 8, 9].map(|pdr| (pdr, vec![2])));
     std::env::remove_var("PCF_URI");
     pcf.server.stop().await.ok();
 }
@@ -931,7 +938,7 @@ async fn frames_go_both_ways_through_a_real_upf_3509() {
     iupf::set(None);
     let _config = Configured::new(POOL, BESIDE);
     let _none = NoSettings;
-    settings("[{dnn: internet, arp_proxy: true}]");
+    settings("[{dnn: internet, arp_proxy: true, nd_proxy: true}]");
     let (srv, _, answer, _) = udm_answering().await;
     let data = json!({
         "pduSessionTypes": { "defaultSessionType": "ETHERNET" },

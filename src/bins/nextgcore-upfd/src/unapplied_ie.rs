@@ -7,7 +7,7 @@
 //! a PDR for one application would match all traffic of the UE. Any other IE that
 //! is not read (statistics, reports) is logged once.
 
-use crate::n4_build::{pfcp_ie, proxying, FailedRule, ParsedIe};
+use crate::n4_build::{pfcp_ie, FailedRule, ParsedIe};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
@@ -59,7 +59,7 @@ const PDI_IES: Group = Group {
         pfcp_ie::SDF_FILTER,
     ],
     refused: &[
-        (24, "Application ID"),
+        (pfcp_ie::APPLICATION_ID, "Application ID"),
         (131, "Traffic Endpoint ID"),
         (pfcp_ie::ETHERNET_PACKET_FILTER, "Ethernet Packet Filter"),
         (
@@ -174,9 +174,11 @@ impl Group {
                 pfcp_ie::ETHERNET_PACKET_FILTER
                 | pfcp_ie::ETHERNET_PDU_SESSION_INFORMATION
                 | pfcp_ie::ETHERNET_INACTIVITY_TIMER => true,
-                // #3554: for ARP, not for IPv6 Neighbour Solicitations.
-                pfcp_ie::PROXYING => {
-                    (ie.value.first()).is_some_and(|flags| flags & proxying::INS == 0)
+                pfcp_ie::PROXYING => !ie.value.is_empty(),
+                // #3554: the one that it knows.
+                pfcp_ie::APPLICATION_ID => {
+                    self.name == PDI_IES.name
+                        && ie.value == crate::ethernet::SOLICITATIONS.as_bytes()
                 }
                 _ => false,
             };
@@ -299,6 +301,22 @@ mod tests {
             first_time(&seen, ("URR", t));
         }
         assert_eq!(seen.lock().unwrap().len(), MAX_LOGGED, "bounded");
+    }
+
+    /// #3554: the one Application ID that this UP function knows, in a PDI of a PDR for
+    /// Ethernet, and none in a URR.
+    #[test]
+    fn an_application_that_is_not_known_is_refused_3554() {
+        let known = crate::ethernet::SOLICITATIONS;
+        assert_eq!(known, "ipv6-neighbour-solicitation", "SMFs have it");
+        let refusal = |group: &Group, id: &str, ethernet| {
+            group.refusal(&[ie(24, id.as_bytes().to_vec())], ethernet)
+        };
+        assert_eq!(refusal(&PDI_IES, known, true), None);
+        for (id, ethernet) in [(known, false), ("video", true), ("", true)] {
+            assert_eq!(refusal(&PDI_IES, id, ethernet), Some("Application ID"));
+        }
+        assert!(refusal(&URR, known, true).is_some());
     }
 
     /// No IE is both read and refused.

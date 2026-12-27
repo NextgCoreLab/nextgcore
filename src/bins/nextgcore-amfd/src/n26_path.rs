@@ -28,6 +28,7 @@
 //! two established patterns, chosen by the surrounding code rather than invented.
 
 use crate::context::amf_self;
+use crate::context::log_name;
 use nextgcore_gtp::v2::xact::{Gtp2XactConfig, Gtp2XactMgr};
 use nextgcore_gtp::v2::{
     Gtp2CauseIe, Gtp2FTeidIe, Gtp2Header, Gtp2Ie, Gtp2IeType, Gtp2Message, Gtp2MessageType,
@@ -1271,7 +1272,8 @@ impl N26Server {
             // §8.4's cause 110 is defined for a bearer procedure initiated by the PGW.
             log::warn!(
                 "N26 Forward Relocation Request from MME {peer} (seq={seq}) for \
-                 {in_progress_supi:?} while a preparation for it is in progress; refused"
+                 {} while a preparation for it is in progress; refused",
+                log_name(in_progress_supi.as_deref())
             );
             self.send(peer, &refuse(eps::CAUSE_RELOCATION_FAILURE))
                 .await;
@@ -1505,8 +1507,9 @@ impl N26Server {
         match routed {
             CancelOnN26::MarkedInProgress { mme_teid } => {
                 log::info!(
-                    "N26 Relocation Cancel Request from MME {peer} (seq={seq}) for {supi:?}: the \
-                     preparation is still at its SMFs and will be abandoned there"
+                    "N26 Relocation Cancel Request from MME {peer} (seq={seq}) for {}: the \
+                     preparation is still at its SMFs and will be abandoned there",
+                    log_name(supi.as_deref())
                 );
                 self.send(
                     peer,
@@ -1519,8 +1522,9 @@ impl N26Server {
                 .await;
             }
             CancelOnN26::Queued => log::info!(
-                "N26 Relocation Cancel Request from MME {peer} (seq={seq}) for {supi:?}: handed \
-                 to the NGAP layer"
+                "N26 Relocation Cancel Request from MME {peer} (seq={seq}) for {}: handed \
+                 to the NGAP layer",
+                log_name(supi.as_deref())
             ),
         }
     }
@@ -1864,10 +1868,10 @@ impl N26Server {
             // that are all untransferable (no EBI) is the same case for this purpose:
             // §4.11.1.3.2 step 5a has the AMF not retrieve context for them at all.
             log::info!(
-                "N26 Context Request for SUPI={:?}: no transferable PDU session (no EBI \
+                "N26 Context Request for {}: no transferable PDU session (no EBI \
                  assigned, or every SMF retrieval failed), so TS 29.274 §7.3.6 requires \
                  'Request Rejected' rather than an accept with nothing in it",
-                ue.supi
+                ue.log_name()
             );
             self.send(
                 peer,
@@ -1880,9 +1884,9 @@ impl N26Server {
         let response =
             build_context_response(seq, mme_teid, &ue, self.local_addr, &pdn_connections);
         log::info!(
-            "N26 Context Response to MME {peer} (seq={seq}): SUPI={:?} with a mapped EPS \
+            "N26 Context Response to MME {peer} (seq={seq}): {} with a mapped EPS \
              security context and {} PDN connection(s) (TS 23.502 §4.11.1.3.2 step 6)",
-            ue.supi,
+            ue.log_name(),
             pdn_connections.len()
         );
         self.send(peer, &response).await;

@@ -1830,7 +1830,10 @@ async fn the_keys_go_to_the_right_amf_only_2839() {
     let key = rcgen::KeyPair::generate().expect("a key");
     let cert = params.self_signed(&key).expect("a CA");
     std::fs::write(dir.join("ca.crt"), cert.pem()).expect("write");
+    let other_ca = rcgen::KeyPair::generate().expect("a key");
+    let other_ca = rcgen::Issuer::new(params.clone(), other_ca);
     let ca = rcgen::Issuer::new(params, key);
+    certificate(&other_ca, &dir, "other-ca", TARGET_AMF, "AMF");
     certificate(&ca, &dir, "own", OWN_AMF, "AMF");
     certificate(&ca, &dir, "right", TARGET_AMF, "AMF");
     certificate(&ca, &dir, "wrong", OTHER_AMF, "AMF");
@@ -1887,7 +1890,12 @@ async fn in_production_2839() {
         crate::ngap_asn1::NasTransportDecode::Proceed { message, .. } => message,
         _ => panic!("no HANDOVER REQUIRED"),
     };
-    for (name, is_right) in [("right", true), ("wrong", false), ("scp", false)] {
+    for (name, is_right) in [
+        ("right", true),
+        ("wrong", false),
+        ("scp", false),
+        ("other-ca", false),
+    ] {
         let got: Arc<std::sync::Mutex<Vec<SbiRequest>>> = Arc::default();
         let sink = Arc::clone(&got);
         let (listener, addr) = nextgcore_sbi::test_support::bound_listener().into_parts();
@@ -1939,4 +1947,5 @@ async fn in_production_2839() {
     let offer = Offer::new(&ue_of(&server, ue), &away, &required, json!({})).expect("an offer");
     let answer = amf.create(offer, Duration::from_secs(5)).await;
     assert!(matches!(answer, Err(NotPrepared::NotSent(_))), "{answer:?}");
+    super::reallocation_tests::passes_on_in_production(&dir, TARGET_AMF).await;
 }

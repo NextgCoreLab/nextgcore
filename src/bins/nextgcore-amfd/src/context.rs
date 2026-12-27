@@ -3,6 +3,7 @@
 //! Port of src/amf/context.c, src/amf/context.h - AMF context with gNB list, UE list, session list, and hash tables
 
 use crate::event_targets::EventUe;
+use nextgcore_sbi::log_redact::log_ue;
 use std::collections::HashMap;
 // #341: the derived resolvers read the UE identity off a live-store record.
 use crate::ue_store::UeIdentity;
@@ -5561,6 +5562,11 @@ pub struct AmfUe {
     pub priority_access_cause: bool,
     /// The same for the cause `emergency` (#3281).
     pub emergency_access_cause: bool,
+    /// The RRC Establishment Cause itself (TS 38.413 §9.3.1.111), for the AMF that the
+    /// registration can go to.
+    pub rrc_establishment_cause: Option<u8>,
+    /// The gNB asked for the UE context (UE Context Request, TS 38.413 §9.2.5.1).
+    pub ue_context_request: bool,
     /// #1222: the UDM's AM data marks the subscriber for MPS (`mpsPriority`) or MCX
     /// (`mcsPriority`) (TS 29.503 §6.1.6.2.4).
     pub priority_subscription: bool,
@@ -5736,6 +5742,8 @@ impl std::fmt::Debug for AmfUe {
         d.field("redcap_indication", &self.redcap_indication);
         d.field("priority_access_cause", &self.priority_access_cause);
         d.field("emergency_access_cause", &self.emergency_access_cause);
+        d.field("rrc_establishment_cause", &self.rrc_establishment_cause);
+        d.field("ue_context_request", &self.ue_context_request);
         d.field("priority_subscription", &self.priority_subscription);
         d.field("snpn_nid", &self.snpn_nid);
         d.field("disaster_roaming", &self.disaster_roaming);
@@ -6049,7 +6057,19 @@ impl UavAuthorizationContext {
 /// subscription changes it (#1776 review).
 pub const REDCAP_UE_AMBR_CAP_BPS: (u64, u64) = (150_000_000, 50_000_000);
 
+/// The name of a UE for a log line at info level or above (#2656), see
+/// [`nextgcore_sbi::log_redact::log_ue`]; `id` is its SUPI or SUCI.
+pub(crate) fn log_name(id: Option<&str>) -> String {
+    let id = id.filter(|id| !id.is_empty());
+    id.map_or_else(|| "a UE without a SUPI".to_string(), log_ue)
+}
+
 impl AmfUe {
+    /// [`log_name`] of this UE: of its SUPI, or of its SUCI as long as there is no SUPI.
+    pub(crate) fn log_name(&self) -> String {
+        log_name(self.supi.as_deref().or(self.suci.as_deref()))
+    }
+
     /// Cap the held UE-AMBR at [`REDCAP_UE_AMBR_CAP_BPS`] for a RedCap UE; no-op for
     /// any other UE.
     pub fn cap_ue_ambr_for_redcap(&mut self) {
@@ -6259,6 +6279,8 @@ impl AmfUe {
             redcap_indication: false,
             priority_access_cause: false,
             emergency_access_cause: false,
+            rrc_establishment_cause: None,
+            ue_context_request: false,
             priority_subscription: false,
             snpn_nid: None,
             disaster_roaming: false,
@@ -7499,6 +7521,20 @@ mod tmsi_registry_tests_1692 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2656: a UE is named by its SUPI, else by its SUCI, and neither is in the name.
+    #[test]
+    fn the_name_for_the_log_2656() {
+        let mut ue = AmfUe::default();
+        assert_eq!(ue.log_name(), "a UE without a SUPI");
+        assert_eq!(log_name(Some("")), "a UE without a SUPI");
+        ue.suci = Some("suci-0-001-01-0000-0-0-0000265602".to_string());
+        let concealed = ue.log_name();
+        assert_eq!(concealed, log_ue("suci-0-001-01-0000-0-0-0000265602"));
+        ue.supi = Some("imsi-001010000265602".to_string());
+        assert_eq!(ue.log_name(), log_ue("imsi-001010000265602"));
+        assert_ne!(ue.log_name(), concealed);
+    }
 
     /// **#920 follow-up.** The default S-NSSAI is the first configured one that names a
     /// slice, else SST 1; `usable_s_nssai` keeps a usable candidate and replaces a missing

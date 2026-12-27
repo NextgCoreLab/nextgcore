@@ -291,6 +291,9 @@ pub struct NssfAnswer {
     pub rejected_in_ta: Vec<SNssai>,
     /// `configuredNssai`, for the UE.
     pub configured: Vec<ConfiguredSlice>,
+    /// `candidateAmfList`, `targetAmfSet`: the AMFs for the UE.
+    pub candidate_amfs: Vec<String>,
+    pub target_amf_set: Option<String>,
 }
 
 impl NssfAnswer {
@@ -326,7 +329,52 @@ impl NssfAnswer {
                     })
                 })
                 .collect(),
+            candidate_amfs: v["candidateAmfList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect(),
+            target_amf_set: v["targetAmfSet"].as_str().map(str::to_string),
         }
+    }
+
+    /// Put the slices into a `RegistrationContextContainer` (TS 29.518 §6.1.6.2.42).
+    pub(crate) fn add_to_container(&self, container: &mut serde_json::Value) {
+        use serde_json::{json, Value};
+        let slices = |list: &[SNssai]| -> Vec<Value> { list.iter().map(snssai_to_json).collect() };
+        let allowed: Vec<Value> = slices(&self.allowed)
+            .into_iter()
+            .map(|s| json!({ "allowedSnssai": s }))
+            .collect();
+        if !allowed.is_empty() {
+            container["allowedNssai"] =
+                json!({ "allowedSnssaiList": allowed, "accessType": "3GPP_ACCESS" });
+        }
+        let configured = self.configured.iter().map(|c| {
+            let mut one = json!({ "configuredSnssai": snssai_to_json(&c.s_nssai) });
+            if let Some(home) = &c.home {
+                one["mappedHomeSnssai"] = snssai_to_json(home);
+            }
+            one
+        });
+        for (name, list) in [
+            ("configuredNssai", configured.collect()),
+            ("rejectedNssaiInPlmn", slices(&self.rejected_in_plmn)),
+            ("rejectedNssaiInTa", slices(&self.rejected_in_ta)),
+        ] {
+            if !list.is_empty() {
+                container[name] = list.into();
+            }
+        }
+    }
+
+    /// The reverse of [`Self::add_to_container`]. `None` without an Allowed NSSAI: the AMF asks
+    /// the NSSF itself then.
+    pub(crate) fn from_container(container: &serde_json::Value) -> Option<Self> {
+        let mut answer = container.clone();
+        answer["allowedNssaiList"] = serde_json::json!([container.get("allowedNssai")?]);
+        Some(Self::from_json(&answer)).filter(|answer| !answer.allowed.is_empty())
     }
 }
 

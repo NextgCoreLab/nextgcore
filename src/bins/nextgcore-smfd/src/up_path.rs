@@ -1046,7 +1046,7 @@ mod tests {
             destination_interface: Some(di),
             outer_header_creation: Some((0x0100, 0x1000 + id, Some(ip), None)),
             network_instance: None,
-            arp_proxy: false,
+            proxying: 0,
         });
         let mut b = PfcpMessageBuilder::new();
         b.add_tlv(pfcp_ie::CREATE_FAR, &far);

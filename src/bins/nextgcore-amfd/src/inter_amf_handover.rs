@@ -134,11 +134,7 @@ pub(crate) async fn create_ue_context_in(
         return refused(403, "Forbidden", "Handovers between AMFs are off");
     }
     // The body has the keys of the UE: who sent it is checked before it is read.
-    let plmns: Vec<PlmnId> = {
-        let ctx = amf_self();
-        let ctx = ctx.read().unwrap_or_else(|e| e.into_inner());
-        ctx.served_guami.iter().map(|g| g.plmn_id.clone()).collect()
-    };
+    let plmns = crate::peer_amf::own_plmns();
     let source_amf =
         match crate::peer_amf::verified_peer_amf(request, nrf_uri, &plmns, tls_required).await {
             Ok(source_amf) => source_amf,
@@ -271,7 +267,7 @@ pub(crate) async fn ran_status_transfer(
 
 /// Why an [`Arrival`] cannot be read.
 #[derive(Debug)]
-enum Unusable {
+pub(super) enum Unusable {
     Malformed(Box<SbiResponse>),
     /// The request is well formed, but this AMF cannot go on with the UE.
     NotPossible(&'static str),

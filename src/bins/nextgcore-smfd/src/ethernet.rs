@@ -25,7 +25,8 @@ use crate::address_pools::{rank, Slice, SnssaiYaml};
 use crate::context::PolicyBinding;
 use crate::gsm_build::{pf_component_type as nas, PacketFilterComponent, PacketFilterContent};
 use crate::n4_build::{
-    apply_action, pfcp_ie, reporting_trigger, FarParams, PdrParams, PfcpMessageBuilder, UrrParams,
+    apply_action, pfcp_ie, proxying, reporting_trigger, FarParams, PdrParams, PfcpMessageBuilder,
+    UrrParams,
 };
 use crate::pcc_sdf::SDF_UL_PDR_BASE;
 use crate::pfcp_path::find_ie;
@@ -51,6 +52,11 @@ const DROP_FAR_ID: u32 = 4;
 /// The rules for ARP packets where the UPF answers requests, with the FARs of PDRs 1 and 2.
 const ARP_UL_PDR_ID: u16 = 6;
 const ARP_DL_PDR_ID: u16 = 7;
+/// The same for IPv6 Neighbour Solicitations.
+const ND_UL_PDR_ID: u16 = 8;
+const ND_DL_PDR_ID: u16 = 9;
+/// The application that these PDRs are for (TS 29.244 §5.13.3), by the name that the UPF has.
+const SOLICITATIONS: &str = "ipv6-neighbour-solicitation";
 /// The octets that the packet filters of a session's PCC rules may have in one PFCP message.
 const MOST_FILTER_OCTETS: usize = 32 * 1024;
 
@@ -200,6 +206,8 @@ pub struct EthernetYaml {
     mac_inactivity_time: Option<u32>,
     #[serde(default)]
     arp_proxy: bool,
+    #[serde(default)]
+    nd_proxy: bool,
 }
 
 /// A checked entry.
@@ -217,6 +225,7 @@ pub struct Settings {
     tag_type: TagType,
     mac_inactivity_secs: u32,
     arp_proxy: bool,
+    nd_proxy: bool,
 }
 
 impl Default for Settings {
@@ -226,6 +235,7 @@ impl Default for Settings {
             tag_type: TagType::default(),
             mac_inactivity_secs: MAC_INACTIVITY_SECS,
             arp_proxy: false,
+            nd_proxy: false,
         }
     }
 }
@@ -264,6 +274,7 @@ pub fn parse(entries: Vec<EthernetYaml>) -> Result<Vec<DnnSettings>, String> {
                 tag_type: entry.vlan_tag_type,
                 mac_inactivity_secs: secs,
                 arp_proxy: entry.arp_proxy,
+                nd_proxy: entry.nd_proxy,
             },
         });
     }
@@ -322,8 +333,10 @@ pub struct Session {
     tag_type: TagType,
     /// The UPF reports the addresses: the session has a PCF.
     reports: Option<Reports>,
-    /// The UPF answers ARP requests from what it knows (#3554, TS 23.501 §5.6.10.2).
+    /// The UPF answers ARP requests, and IPv6 Neighbour Solicitations, from what it knows (#3554,
+    /// TS 23.501 §5.6.10.2).
     arp_proxy: bool,
+    nd_proxy: bool,
 }
 
 /// The addresses that the UPF saw, and those that the PCF knows.
@@ -352,12 +365,14 @@ impl Session {
                 ..Default::default()
             }),
             arp_proxy: settings.arp_proxy,
+            nd_proxy: settings.nd_proxy,
         }
     }
 
-    /// Whether the FARs of the session have the UPF answer ARP requests.
-    pub(crate) fn arp_proxy(&self) -> bool {
-        self.arp_proxy
+    /// The requests that the FARs of the session have the UPF answer: [`FarParams::proxying`].
+    pub(crate) fn proxying(&self) -> u8 {
+        let flag = |on: bool, flag| if on { flag } else { 0 };
+        flag(self.arp_proxy, proxying::ARP) | flag(self.nd_proxy, proxying::INS)
     }
 
     /// For the log: how much limits it.
@@ -512,32 +527,52 @@ impl Session {
         Some(([ul, dl], far))
     }
 
-    /// The PDR for ARP packets (TS 29.244 §5.13.3) beside `pdr`, which is PDR 1 or 2 as this
-    /// session has it, if the UPF answers requests. After the PCC rules: their PDRs have the
-    /// same FARs.
-    pub(crate) fn arp_rule(&self, pdr: &PdrParams) -> Option<PdrParams> {
-        let arp = Flow {
-            ethertype: Some(ARP),
-            ..Default::default()
-        };
-        self.arp_proxy.then(|| PdrParams {
-            pdr_id: arp_pdr_beside(pdr.pdr_id).unwrap_or(ARP_UL_PDR_ID),
+    /// The PDRs for the requests that the UPF answers (TS 29.244 §5.13.3) beside `pdr`, which is
+    /// PDR 1 or 2 as this session has it. After the PCC rules: their PDRs have the same FARs.
+    pub(crate) fn proxy_rules(&self, pdr: &PdrParams) -> Vec<PdrParams> {
+        let beside = |id| PdrParams {
+            pdr_id: id,
             precedence: pdr.precedence - 1,
-            ethernet_filters: self.filters(&arp, pdr.source_interface != CORE),
             ..pdr.clone()
-        })
+        };
+        let [arp, nd] = self.proxy_pdrs_beside(pdr.pdr_id);
+        let arp = arp.map(|id| {
+            let flow = Flow {
+                ethertype: Some(ARP),
+                ..Default::default()
+            };
+            PdrParams {
+                ethernet_filters: self.filters(&flow, pdr.source_interface != CORE),
+                ..beside(id)
+            }
+        });
+        // No Ethernet Packet Filter names these: with those that `pdr` has.
+        let nd = nd.map(|id| PdrParams {
+            application_id: Some(SOLICITATIONS),
+            ..beside(id)
+        });
+        arp.into_iter().chain(nd).collect()
     }
 
-    /// Have a Session Modification change the PDRs for ARP packets as it changes PDRs 1 and 2:
-    /// `pdrs` has the new URRs or QERs of each.
-    pub(crate) fn change_arp_rules(&self, pdrs: &mut Vec<(u16, Vec<u32>)>) {
-        if !self.arp_proxy {
-            return;
-        }
-        let arp = pdrs.iter();
-        let arp = arp.filter_map(|(id, rules)| Some((arp_pdr_beside(*id)?, rules.clone())));
-        let arp: Vec<_> = arp.collect();
-        pdrs.extend(arp);
+    /// The PDRs for ARP and for Neighbour Solicitations that PDR `id` would take.
+    fn proxy_pdrs_beside(&self, id: u16) -> [Option<u16>; 2] {
+        let [arp, nd] = match id {
+            crate::UL_PDR_ID => [ARP_UL_PDR_ID, ND_UL_PDR_ID],
+            crate::DL_PDR_ID => [ARP_DL_PDR_ID, ND_DL_PDR_ID],
+            _ => return [None; 2],
+        };
+        [self.arp_proxy.then_some(arp), self.nd_proxy.then_some(nd)]
+    }
+
+    /// Have a Session Modification change the PDRs of [`Self::proxy_rules`] as it changes PDRs 1
+    /// and 2: `pdrs` has the new URRs or QERs of each.
+    pub(crate) fn change_proxy_rules(&self, pdrs: &mut Vec<(u16, Vec<u32>)>) {
+        let more = pdrs.iter().flat_map(|(id, rules)| {
+            let beside = self.proxy_pdrs_beside(*id).into_iter().flatten();
+            beside.map(|id| (id, rules.clone()))
+        });
+        let more: Vec<_> = more.collect();
+        pdrs.extend(more);
     }
 
     /// Whether the filters of PCC rules with the flows `dl` and `ul` still fit into a message.
@@ -576,7 +611,8 @@ impl Session {
 
     /// The same in the lists of a Session Modification that writes the URRs of PDRs anew.
     pub(crate) fn report_in_all(&self, pdrs: &mut [(u16, Vec<u32>)]) {
-        let uplink = |id: u16| matches!(id, 1 | ARP_UL_PDR_ID) || id >= SDF_UL_PDR_BASE;
+        let uplink =
+            |id: u16| matches!(id, 1 | ARP_UL_PDR_ID | ND_UL_PDR_ID) || id >= SDF_UL_PDR_BASE;
         for (_, urrs) in pdrs.iter_mut().filter(|(id, _)| uplink(*id)) {
             self.report_in(urrs);
         }
@@ -600,15 +636,6 @@ pub(crate) struct Flow {
     s_tag: Option<Tag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ip: Option<String>,
-}
-
-/// The PDR for the ARP packets that PDR `id` would take.
-fn arp_pdr_beside(id: u16) -> Option<u16> {
-    match id {
-        crate::UL_PDR_ID => Some(ARP_UL_PDR_ID),
-        crate::DL_PDR_ID => Some(ARP_DL_PDR_ID),
-        _ => None,
-    }
 }
 
 const ARP: u16 = 0x0806;

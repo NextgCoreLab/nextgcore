@@ -40,6 +40,7 @@ impl Callback {
 /// The names made by the rule under Table B-1: the API, and the callback in its OpenAPI
 /// file.
 impl Callback {
+    pub const NAMF_COMMUNICATION_N1_MESSAGE: Self = v1("Namf_Communication_onN1MessageNotify");
     pub const NAMF_COMMUNICATION_N1N2_MESSAGE: Self = v1("Namf_Communication_onN1N2MessageNotify");
     pub const NAMF_COMMUNICATION_N1N2_TRANSFER_FAILURE: Self =
         v1("Namf_Communication_onN1N2TransferFailure");
