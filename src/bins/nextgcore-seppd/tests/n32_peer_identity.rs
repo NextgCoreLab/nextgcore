@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nextgcore_sbi::client::{SbiClient, SbiClientConfig};
+use nextgcore_sbi::crl_fetch::CrlFetcher;
 use nextgcore_sbi::message::{SbiRequest, SbiResponse};
 use nextgcore_sbi::revocation::Revocation;
 use nextgcore_sbi::security::{set_sbi_profile_override, SbiProfile};
@@ -61,6 +62,8 @@ struct Pki {
     dir: PathBuf,
     ca: rcgen::Certificate,
     ca_key: rcgen::KeyPair,
+    /// Where the certificates say that the list of this CA is.
+    lists_at: Option<rcgen::CrlDistributionPoint>,
 }
 
 impl Pki {
@@ -80,7 +83,19 @@ impl Pki {
             .push(rcgen::DnType::CommonName, format!("test CA {number}"));
         let ca = params.self_signed(&ca_key).unwrap();
         std::fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
-        Self { dir, ca, ca_key }
+        Self {
+            dir,
+            ca,
+            ca_key,
+            lists_at: None,
+        }
+    }
+
+    /// A CA whose certificates have its list at `url`.
+    fn with_lists_at(url: String) -> Self {
+        let mut pki = Self::new();
+        pki.lists_at = Some(rcgen::CrlDistributionPoint { uris: vec![url] });
+        pki
     }
 
     fn path(&self, file: &str) -> String {
@@ -107,6 +122,7 @@ impl Pki {
                 params.subject_alt_names.push(urn);
             }
             params.serial_number = Some(number);
+            params.crl_distribution_points = self.lists_at.iter().cloned().collect();
             let issued = params.signed_by(&pair, &self.ca, &self.ca_key).unwrap();
             std::fs::write(&key, pair.serialize_pem()).unwrap();
             std::fs::write(&cert, issued.pem()).unwrap();
@@ -124,17 +140,23 @@ fn serial(names: &[&str]) -> rcgen::SerialNumber {
 impl Pki {
     /// The revocation list of this CA, naming the certificate with `names`.
     fn revoke(&self, names: &[&str]) -> Revocation {
+        self.revoke_all(&[names])
+    }
+
+    /// The same for several certificates.
+    fn revoke_all(&self, certificates: &[&[&str]]) -> Revocation {
+        let revoked = certificates.iter().map(|names| rcgen::RevokedCertParams {
+            serial_number: serial(names),
+            revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+            reason_code: None,
+            invalidity_date: None,
+        });
         let list = rcgen::CertificateRevocationListParams {
             this_update: rcgen::date_time_ymd(2020, 1, 1),
             next_update: rcgen::date_time_ymd(2090, 1, 1),
             crl_number: rcgen::SerialNumber::from(1),
             issuing_distribution_point: None,
-            revoked_certs: vec![rcgen::RevokedCertParams {
-                serial_number: serial(names),
-                revocation_time: rcgen::date_time_ymd(2020, 1, 1),
-                reason_code: None,
-                invalidity_date: None,
-            }],
+            revoked_certs: revoked.collect(),
             key_identifier_method: rcgen::KeyIdMethod::Sha256,
         }
         .signed_by(&self.ca, &self.ca_key)
@@ -144,6 +166,7 @@ impl Pki {
         Revocation {
             path: Some(path),
             lenient: false,
+            fetcher: None,
         }
     }
 }
@@ -3015,6 +3038,85 @@ async fn a_dialled_peer_with_a_revoked_certificate_is_refused() {
         };
         let outcome = initiate_n32c_handshake(B, &root, Some(&tls)).await;
         assert_eq!(outcome.is_ok(), accepted, "{revocation:?}: {outcome:?}");
+    }
+}
+
+/// #3456, TS 33.310 §6.1a: the list is fetched from where the certificate of the peer names
+/// it, on both sides. The peer is refused until it is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_is_checked_with_the_list_that_its_certificate_names_3456() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let lists = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = lists.local_addr().unwrap().to_string();
+    let common = Pki::new();
+    let ca = Arc::new(Pki::with_lists_at(format!("http://{host}/ca.crl")));
+    // It names both the client certificate and the server certificate of the peer.
+    let (client, server) = ([A, "old.a.example"], ["localhost", "old.a.example", A]);
+    let list = std::fs::read(ca.revoke_all(&[&client, &server]).path.unwrap()).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in lists.incoming().flatten() {
+            let _ = stream.read(&mut [0; 1024]);
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n", list.len());
+            let _ = stream.write_all(&[head.as_bytes(), b"\r\n", &list].concat());
+        }
+    });
+    let fetching = || Revocation {
+        fetcher: Some(CrlFetcher::new(&[&host]).unwrap()),
+        ..Revocation::off()
+    };
+
+    let (cert, key) = common.issue(&["localhost", HOME]);
+    reset_home(SbiProfile::Production, false);
+    set_peer_cas(&[(A, &ca)]);
+    let tls = N32TlsConfig {
+        cert: Some(cert),
+        key: Some(key),
+        revocation: fetching(),
+        ..Default::default()
+    };
+    let (port, _n32) = listen(Some(&tls)).await;
+    let peer = |names: &[&str]| Peer::of(&ca, names, port, &common);
+    let mut answer = None;
+    for _ in 0..100 {
+        answer = peer(&[A]).try_negotiate(A).await;
+        if answer.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(answer, Some(200));
+    assert_eq!(peer(&client).try_negotiate(A).await, None);
+
+    let (client_cert, client_key) = common.issue(&[HOME]);
+    let tls = N32TlsConfig {
+        client_cert: Some(client_cert),
+        client_key: Some(client_key),
+        ca_cert: Some(ca.path("ca.crt")),
+        revocation: fetching(),
+        ..Default::default()
+    };
+    for (names, accepted) in [(&["localhost", A][..], true), (&server[..], false)] {
+        let (cert, key) = ca.issue(names);
+        let (_server, addr) = sbi_server_on_free_port_with(
+            |addr| SbiServerConfig::new(addr).with_tls(key, cert),
+            move |_req: SbiRequest| async move {
+                let answer = json!({ "sender": A, "selectedSecCapability": "TLS" });
+                SbiResponse::ok().with_json_body(&answer).unwrap()
+            },
+        )
+        .await;
+        let root = format!("https://localhost:{}", addr.port());
+        let mut outcome = false;
+        for _ in 0..20 {
+            reset_home(SbiProfile::Production, false);
+            outcome = initiate_n32c_handshake(A, &root, Some(&tls)).await.is_ok();
+            if outcome {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(outcome, accepted, "{names:?}");
     }
 }
 

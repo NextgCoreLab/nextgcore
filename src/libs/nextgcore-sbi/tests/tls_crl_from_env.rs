@@ -18,6 +18,7 @@ fn the_environment_sets_the_lists_of_every_sbi_connection() {
     let set = Revocation {
         path: Some(path("missing.crl")),
         lenient: false,
+        fetcher: None,
     };
     assert_eq!(SbiServerConfig::default().revocation, set);
     assert_eq!(SbiClientConfig::default().revocation, set);

@@ -64,6 +64,9 @@ pub use timer::{sepp_timer_get_name, timer_manager, TimerConfig, TimerManager};
 #[command(author = "NextGCore")]
 #[command(version = env!("CARGO_PKG_VERSION"))]
 #[command(about = "5G Core Security Edge Protection Proxy", long_about = None)]
+#[command(group(
+    clap::ArgGroup::new("n32_lists").args(["n32_crl", "n32_crl_host"]).multiple(true)
+))]
 struct Args {
     /// Configuration file path
     #[arg(short = 'c', long, default_value = "/etc/nextgcore/sepp.yaml")]
@@ -211,15 +214,22 @@ struct Args {
     /// or a directory of them, read again when it changes. A peer is refused when
     /// its certificate is revoked, and when the check cannot be made: a list that
     /// cannot be read or is past its nextUpdate, or none from the peer's CA.
-    /// The `production` SBI profile does not start without this option; under `dev`
-    /// nothing is checked for revocation then.
+    /// The `production` SBI profile does not start without this option or
+    /// --n32-crl-host; under `dev` nothing is checked for revocation then.
     #[arg(long)]
     n32_crl: Option<String>,
 
-    /// Accept a peer SEPP when the check with --n32-crl cannot be made (LAB USE
+    /// A host of a CRL distribution point, as host or host:port (repeatable):
+    /// the revocation lists that the certificates of peer SEPPs name there are
+    /// fetched over HTTP and renewed (TS 33.310 6.1a). Besides or instead of
+    /// --n32-crl. A peer is refused until its list is there.
+    #[arg(long)]
+    n32_crl_host: Vec<String>,
+
+    /// Accept a peer SEPP when the check for revocation cannot be made (LAB USE
     /// ONLY; a revoked certificate is still refused). Refused at startup under
     /// the `production` SBI profile.
-    #[arg(long, requires = "n32_crl")]
+    #[arg(long, requires = "n32_lists")]
     n32_allow_insecure_crl_failure: bool,
 
     /// Disable mandatory mTLS on the N32-c listener (LAB USE ONLY). N32-c is
@@ -352,7 +362,8 @@ fn refuse_lab_flags_under_production(
 /// - the peer is verified against `--n32-ca-cert`, else the profile's CA,
 ///   and only that CA: with a CA configured the client never falls back to
 ///   the public web roots;
-/// - the peer is checked for revocation, so `--n32-crl` is set (#3340);
+/// - the peer is checked for revocation, so `--n32-crl` (#3340) or `--n32-crl-host`
+///   (#3456) is set;
 /// - each of those files must exist, named when one does not.
 ///
 /// `Ok(Some)` is the TLS to dial with (whatever `--tls` says, which governs the
@@ -414,12 +425,13 @@ fn n32_peer_client_tls(
                  not exist"
             ))
         }
+        None if tls.revocation.fetcher.is_some() => {}
         None => {
             return Err(
                 "the SBI profile is production and no revocation lists for N32 are configured: \
                  the certificate of a peer SEPP must be checked for revocation (TS 33.310 \
                  §5.2.2.2). Set --n32-crl to a file or a directory with a list of the CA of \
-                 every peer"
+                 every peer, or --n32-crl-host to the hosts that they are fetched from"
                     .to_string(),
             )
         }
@@ -839,6 +851,10 @@ async fn main() -> Result<()> {
     // Mark SBI state open (context-level bookkeeping)
     sepp_sbi_open(Some(sbi_config)).map_err(|e| anyhow::anyhow!(e))?;
 
+    let crl_fetcher = (!args.n32_crl_host.is_empty())
+        .then(|| nextgcore_sbi::crl_fetch::CrlFetcher::new(&args.n32_crl_host))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("--n32-crl-host: {e}"))?;
     // N32 TLS/mTLS settings shared by the listener and the N32-c client.
     // mTLS is mandatory by default whenever TLS is enabled (TS 33.501).
     let n32_tls = n32_server::N32TlsConfig {
@@ -852,6 +868,7 @@ async fn main() -> Result<()> {
         revocation: nextgcore_sbi::revocation::Revocation {
             path: args.n32_crl.clone(),
             lenient: args.n32_allow_insecure_crl_failure,
+            fetcher: crl_fetcher,
         },
     };
     let n32_tls_opt = if args.tls { Some(&n32_tls) } else { None };
@@ -867,10 +884,10 @@ async fn main() -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!(e))?;
     let peer_tls_opt = peer_tls.as_ref().or(n32_tls_opt);
-    if peer_tls_opt.is_some_and(|tls| tls.revocation.path.is_none()) {
+    if peer_tls_opt.is_some_and(|tls| tls.revocation.is_off()) {
         log::warn!(
             "N32: the certificates of peer SEPPs are not checked for revocation, which TS 33.310 \
-             §5.2.2.2 requires; set --n32-crl"
+             §5.2.2.2 requires; set --n32-crl or --n32-crl-host"
         );
     }
     // #1870 (R26 on #1881): the n32f-error report and the SBI-side forward dial
@@ -1137,6 +1154,7 @@ mod lab_flag_tests_1848 {
         nextgcore_sbi::revocation::Revocation {
             path: Some(path.display().to_string()),
             lenient: false,
+            fetcher: None,
         }
     }
 
@@ -1162,6 +1180,11 @@ mod lab_flag_tests_1848 {
             let used = tls(&peer, &given, SbiProfile::Production).unwrap().unwrap();
             assert_eq!(used.revocation, given.revocation);
         }
+        // #3456: or the hosts that they are fetched from.
+        let fetcher = nextgcore_sbi::crl_fetch::CrlFetcher::new(&["crl.peer.example"]).unwrap();
+        (given.revocation.path, given.revocation.fetcher) = (None, Some(fetcher));
+        let used = tls(&peer, &given, SbiProfile::Production).unwrap().unwrap();
+        assert_eq!(used.revocation, given.revocation);
         given.revocation = lists_at(&dir.join("absent.crl"));
         let err = tls(&peer, &given, SbiProfile::Production).expect_err("no such file");
         assert!(err.contains("absent.crl do not exist"), "{err}");

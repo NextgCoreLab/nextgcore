@@ -15,9 +15,9 @@ use std::io::BufReader;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rustls::client::danger::HandshakeSignatureValid;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{
@@ -25,6 +25,7 @@ use rustls::{
     SignatureScheme,
 };
 
+use crate::crl_fetch::Checked;
 use crate::error::{SbiError, SbiResult};
 use crate::revocation::{check_revocation, Crls};
 
@@ -284,6 +285,7 @@ pub fn build_server_config_client_auth_with_pqc(
     pqc_config: &PqcTlsConfig,
 ) -> SbiResult<ServerConfig> {
     let root_store = load_root_store(client_ca_path)?;
+    let roots = root_store.roots.clone();
 
     // builder() would resolve the ambient process-default CryptoProvider,
     // which is ambiguous in this workspace (tokio-rustls enables aws-lc-rs
@@ -305,6 +307,7 @@ pub fn build_server_config_client_auth_with_pqc(
     let client_verifier = builder
         .build()
         .map_err(|e| SbiError::TlsError(format!("Failed to build client verifier: {e}")))?;
+    let client_verifier = with_fetched_lists(client_verifier, roots, crls);
 
     let config = ServerConfig::builder_with_provider(select_provider(pqc_config))
         .with_safe_default_protocol_versions()
@@ -324,6 +327,19 @@ pub fn build_server_config_client_auth_with_pqc(
     }
 
     Ok(config)
+}
+
+/// `verifier` for clients of `roots`, with the check against lists that are fetched if
+/// `crls` has some.
+fn with_fetched_lists(
+    verifier: Arc<dyn ClientCertVerifier>,
+    roots: Vec<TrustAnchor<'static>>,
+    crls: &Crls,
+) -> Arc<dyn ClientCertVerifier> {
+    match crls.fetcher() {
+        Some(fetcher) => Arc::new(Checked::new(verifier, roots, crls, fetcher)),
+        None => verifier,
+    }
 }
 
 /// The roots for the client certificates that name one of `names`.
@@ -432,10 +448,10 @@ impl AnchoredClientVerifier {
         let provider = provider();
         let mut root_hints: Vec<DistinguishedName> = Vec::new();
         let mut load = |path: &str| -> SbiResult<Arc<dyn ClientCertVerifier>> {
-            let builder = WebPkiClientVerifier::builder_with_provider(
-                Arc::new(load_root_store(path)?),
-                provider.clone(),
-            );
+            let store = load_root_store(path)?;
+            let roots = store.roots.clone();
+            let builder =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider.clone());
             let verifier = check_revocation!(builder, crls)
                 .build()
                 .map_err(|e| SbiError::TlsError(format!("Failed to build client verifier: {e}")))?;
@@ -444,7 +460,7 @@ impl AnchoredClientVerifier {
                     root_hints.push(subject.clone());
                 }
             }
-            Ok(verifier)
+            Ok(with_fetched_lists(verifier, roots, crls))
         };
         let mut paths = vec![common_ca_path];
         let mut verifiers = vec![common_ca_path.map(&mut load).transpose()?];
@@ -556,16 +572,21 @@ fn server_verifier(
     ca_path: Option<&str>,
     crls: &Crls,
     pqc_config: &PqcTlsConfig,
-) -> SbiResult<Arc<WebPkiServerVerifier>> {
-    let roots = match ca_path {
+) -> SbiResult<Arc<dyn ServerCertVerifier>> {
+    let store: RootCertStore = match ca_path {
         Some(ca) => load_root_store(ca)?,
         None => webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect(),
     };
+    let roots = store.roots.clone();
     let builder =
-        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), select_provider(pqc_config));
-    check_revocation!(builder, crls)
+        WebPkiServerVerifier::builder_with_provider(Arc::new(store), select_provider(pqc_config));
+    let verifier: Arc<dyn ServerCertVerifier> = check_revocation!(builder, crls)
         .build()
-        .map_err(|e| SbiError::TlsError(format!("Failed to build server verifier: {e}")))
+        .map_err(|e| SbiError::TlsError(format!("Failed to build server verifier: {e}")))?;
+    Ok(match crls.fetcher() {
+        Some(fetcher) => Arc::new(Checked::new(verifier, roots, crls, fetcher)),
+        None => verifier,
+    })
 }
 
 /// The client-side TLS config of an NF: `pair` is its certificate and key file,
@@ -614,7 +635,8 @@ pub fn build_client_config_with_pqc(
     let mut config = ClientConfig::builder_with_provider(select_provider(pqc_config))
         .with_safe_default_protocol_versions()
         .map_err(|e| SbiError::TlsError(format!("Failed to set protocol versions: {e}")))?
-        .with_webpki_verifier(server_verifier(ca_path, crls, pqc_config)?)
+        .dangerous()
+        .with_custom_certificate_verifier(server_verifier(ca_path, crls, pqc_config)?)
         .with_no_client_auth();
 
     config.alpn_protocols = vec![b"h2".to_vec()];
@@ -649,7 +671,8 @@ pub fn build_client_config_mtls_with_pqc(
     let mut config = ClientConfig::builder_with_provider(select_provider(pqc_config))
         .with_safe_default_protocol_versions()
         .map_err(|e| SbiError::TlsError(format!("Failed to set protocol versions: {e}")))?
-        .with_webpki_verifier(server_verifier(ca_path, crls, pqc_config)?)
+        .dangerous()
+        .with_custom_certificate_verifier(server_verifier(ca_path, crls, pqc_config)?)
         .with_client_auth_cert(certs, key)
         .map_err(|e| SbiError::TlsError(format!("Failed to set client cert: {e}")))?;
 

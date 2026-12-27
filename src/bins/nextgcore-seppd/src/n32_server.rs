@@ -102,7 +102,7 @@ pub struct N32TlsConfig {
     /// is for constrained lab setups only.
     pub allow_insecure_no_mtls: bool,
     /// The revocation lists the certificates of peer SEPPs are checked with, in
-    /// both directions (TS 33.310 §5.2.2.2). The lists of the SBI
+    /// both directions (TS 33.310 §5.2.2.2), given or fetched. The lists of the SBI
     /// (`NEXTGCORE_SBI_TLS_CRL`) are not used: a peer has a CA of its operator.
     pub revocation: Revocation,
 }
